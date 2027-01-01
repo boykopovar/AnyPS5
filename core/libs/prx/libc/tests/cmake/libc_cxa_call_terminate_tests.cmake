@@ -1,7 +1,7 @@
 if(BUILD_TESTING AND Python3_Interpreter_FOUND)
     add_test_executable(libc_cxa_call_terminate_tests tests/CxaCallTerminate.cpp)
     target_include_directories(libc_cxa_call_terminate_tests PRIVATE ${LIBS_INCLUDE_DIR})
-    target_link_libraries(libc_cxa_call_terminate_tests PRIVATE libc)
+    target_link_libraries(libc_cxa_call_terminate_tests PRIVATE libc ${CMAKE_DL_LIBS})
     configure_windows_unwind(libc_cxa_call_terminate_tests)
     add_test(NAME libc_cxa_call_terminate COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/CxaCallTerminate.py $<TARGET_FILE:libc_cxa_call_terminate_tests>)
     set_tests_properties(libc_cxa_call_terminate PROPERTIES TIMEOUT 30)

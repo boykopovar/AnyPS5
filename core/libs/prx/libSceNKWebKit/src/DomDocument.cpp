@@ -231,6 +231,7 @@ void InitializeSecurityContext(Document& document) {
     document.cookieURL = page ? CopyOf(document.url) : ParseUrl(WtfAbi::URL{}, String(WtfAbi::EmptyStringImpl()));
     const bool isBlob = page && _ZNK3WTF3URL10protocolIsEPKc(&document.url, "blob");
     UnsupportedStateOf(document).isOriginUnknown = isBlob;
+    UnsupportedStateOf(document).hasContentSecurityPolicy = page && page->hasContentSecurityPolicy;
     auto origin = page && !isBlob ? _ZN7WebCore14SecurityOrigin6createERKN3WTF3URLE(&document.url) : _ZN7WebCore14SecurityOrigin12createUniqueEv();
     if (page) ApplySettings(*origin.m_ptr, page->originSettings);
     document.context.securityOriginPolicy = new (_ZN3WTF10fastMallocEm(sizeof(SecurityOriginPolicy))) SecurityOriginPolicy{1, std::exchange(origin.m_ptr, nullptr)};
@@ -322,6 +323,7 @@ void InitializeDocument(Document& document, const WtfAbi::URL& url, std::uint16_
     AllDocumentsMap().Add(document.context.identifier).entry->document = &document;
     if (!IsEmpty(url)) SetDocumentUrl(document, url);
     InitializeSecurityContext(document);
+    if (const LoadedPage* page = LoadedPageOf(document)) document.contentLanguage = page->contentLanguage;
 }
 
 void DestroyDocumentMembers(Document& document) {

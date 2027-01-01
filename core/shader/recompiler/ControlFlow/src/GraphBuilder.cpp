@@ -2225,7 +2225,7 @@ std::optional<std::string> decodeSplitCalleeRefusal(const TableCallee& callee, c
     return std::nullopt;
 }
 
-template <typename Value>
+template <typename Value, std::size_t OlderLimit = 0>
 class SplitCalleeAnalyses {
 public:
     using Owner = std::array<std::uint64_t, 6>;
@@ -2238,6 +2238,10 @@ public:
     SplitCalleeAnalyses(const SplitCalleeAnalyses&) = delete;
     SplitCalleeAnalyses& operator=(const SplitCalleeAnalyses&) = delete;
     ~SplitCalleeAnalyses() {
+        if constexpr (OlderLimit != 0) {
+            if (previous && !analysed) return;
+            if (previous && previous->size() < OlderLimit) current->insert(previous->begin(), previous->end());
+        }
         std::lock_guard lock(mutex);
         slot->swap(current);
     }
@@ -2248,6 +2252,7 @@ public:
         if (previous) {
             if (const auto found = previous->find(key); found != previous->end()) return *current->insert(*found).first->second;
         }
+        analysed = true;
         return *current->emplace(key, std::make_shared<const Value>(analyze())).first->second;
     }
 
@@ -2258,7 +2263,10 @@ private:
     std::shared_ptr<List>* slot = nullptr;
     std::shared_ptr<const List> previous;
     std::shared_ptr<List> current = std::make_shared<List>();
+    bool analysed = false;
 };
+
+constexpr std::size_t SplitCalleeHistory = 65536;
 
 struct SplitCalleeVerdict {
     std::optional<std::string> refusal;
@@ -2267,7 +2275,7 @@ struct SplitCalleeVerdict {
 };
 
 std::optional<std::string> splitCalleesRefusal(const RdnaProgram& program, const TableCall& call, std::span<const TableCallee> callees, SplitRegisters& written, SplitVectors& vectors) {
-    SplitCalleeAnalyses<SplitCalleeVerdict> verdicts({hashSplitWords(0xcbf29ce484222325ull, program.code), program.code.size(), call.programCounter, call.linkRegister});
+    SplitCalleeAnalyses<SplitCalleeVerdict, SplitCalleeHistory> verdicts({hashSplitWords(0xcbf29ce484222325ull, program.code), program.code.size(), call.programCounter, call.linkRegister});
     for (const auto& callee : callees) {
         const auto& verdict = verdicts.Get(callee, [&] {
             SplitCalleeVerdict result;
@@ -3372,7 +3380,7 @@ std::optional<MergedTableCalls> MergeTableCalls(const RdnaProgram& program, std:
     bool calleeReadsScc = false;
     SplitRegisters used;
     {
-        SplitCalleeAnalyses<MergedCalleeRegisters> analyses({hashSplitWords(0xcbf29ce484222325ull, program.code), program.code.size()});
+        SplitCalleeAnalyses<MergedCalleeRegisters, SplitCalleeHistory> analyses({hashSplitWords(0xcbf29ce484222325ull, program.code), program.code.size()});
         for (const auto& callee : callees) {
             const auto& registers = analyses.Get(callee, [&] { return mergedCalleeRegisters(callee); });
             calleeReadsScc |= registers.readsScc;

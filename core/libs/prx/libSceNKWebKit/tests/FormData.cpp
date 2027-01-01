@@ -496,8 +496,8 @@ static void TestLengthInBytes() {
 
     formData = Create("abc", 3);
     PushFile(formData, file, 0, -1);
-    Require(Throws<std::logic_error>([&] { _ZNK7WebCore8FormData13lengthInBytesEv(formData); }));
-    Require(!formData->hasLengthInBytes);
+    Require(_ZNK7WebCore8FormData13lengthInBytesEv(formData) == 3);
+    Require(formData->hasLengthInBytes);
     Free(formData);
 
     formData = Create("abc", 3);

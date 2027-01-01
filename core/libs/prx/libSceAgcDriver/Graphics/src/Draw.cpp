@@ -4540,7 +4540,7 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
             }
             if (depthLocations) {
                 RecordDepthSampleLocations(context, passCommands, *depthLocations);
-                Recorder::CountBarriers(Recorder::CommandClass::Draw, 2);
+                Recorder::CountBarriers(Recorder::CommandClass::Draw, 3);
                 recorder->Keep(depthLocations->keep);
             }
         };
@@ -5656,12 +5656,17 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
             const auto keys = CurrentDccKeys(color.dccAddress, color.bytes);
             if (IsDccClear(keys) || keys == DccKeys::ClearSingle) RequireDccKeysWritable(color.dccAddress, color.bytes, keyCount);
         }
+        std::vector<std::shared_ptr<void>> bound;
+        for (const auto& color : state.colors) {
+            if (color.samples > 1) bound.push_back(ResidentMultisampleOwner(context, color.staged ? StagedMergeTarget(color) : color));
+        }
         for (std::size_t index = 0; index < state.colors.size(); ++index) {
             auto& binding = targets[index];
             binding.color = state.colors[index];
             const auto& color = binding.color;
             binding.gpuTiling = color.tileMode == ColorTileMode::RenderTarget && context.detiler != nullptr;
             if (color.samples > 1) {
+                const DrawMultisampleAttachments attachments(bound);
                 binding.multisampled = true;
                 timer.phase(PhaseSetup);
                 if (color.staged) {
@@ -5669,6 +5674,7 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
                     binding.stagedTemporary = AcquireStagedTemporary(context, color.extent, color.samples);
                     PrepareMultisampleTargetForDraw_nid_no_patch(context, packed);
                     static_cast<void>(MultisampleTargetView(context, packed, binding.multisampleOwner, &binding.multisampleImage));
+                    bound.push_back(binding.multisampleOwner);
                     binding.stagedTarget = MultisampleTargetStorageView(context, TargetMergeSurface(packed));
                     Require(MultisampleTargetStorable(context, packed), "a partial write of a multisampled packed color target needs a multisample image of this form to allow storage");
                     targetViews.push_back(binding.stagedTemporary->View());
@@ -5677,6 +5683,7 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
                 }
                 PrepareMultisampleTargetForDraw_nid_no_patch(context, color);
                 targetViews.push_back(MultisampleTargetView(context, color, binding.multisampleOwner, &binding.multisampleImage));
+                bound.push_back(binding.multisampleOwner);
                 timer.phase(PhaseReadTarget);
                 continue;
             }
@@ -6566,7 +6573,7 @@ void recordDrawWork(const Context& context, const State& state, const Pm4::DrawP
     RecordSampleOrder(context, recording, reorderPass, reordered, false, reorderKept);
     if (depthLocations) {
         RecordDepthSampleLocations(context, commands, *depthLocations);
-        countBarrier(2);
+        countBarrier(3);
         reorderKept.push_back(depthLocations->keep);
     }
     if (recorded) {
@@ -7315,7 +7322,7 @@ void RunColorMetadataPass(const Context& context, const ColorMetadataPass& pass)
         const auto resident = CachedStorageSurface(context, surface);
         Require(resident->Attachable(), "storage format cannot be a color attachment");
         resident->RequireDccKeysWritableForFirstWrite();
-        PrepareMultisampleTargetForDraw_nid_no_patch(context, *pass.source);
+        PrepareMultisampleTargetForDraw_nid_no_patch(context, *pass.source, false);
         ResolveMultisampleTarget(context, *pass.source, *resident, destination.format, destination.mip, destination.depthSlice);
         return;
     }
