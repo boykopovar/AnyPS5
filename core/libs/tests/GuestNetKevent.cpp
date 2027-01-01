@@ -154,8 +154,14 @@ static void CheckStream() {
     Require(Collect(queue, event, 50) == 0);
     Send(server, "de");
     Require(Collect(queue, event, 5000) == 1 && event.data == 5);
-    Require(Shutdown(client, 0) == 0);
+    char received[8]{};
+    Require(Receive(client, received, sizeof(received)) == 5);
+    std::thread late([client] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        Require(Shutdown(client, 0) == 0);
+    });
     Require(Collect(queue, event, 5000) == 1 && (event.flags & EV_EOF) != 0);
+    late.join();
     Require(Close(client) == 0 && Close(server) == 0 && Close(listener) == 0 && close_nid_postfix(queue) == 0);
 }
 
