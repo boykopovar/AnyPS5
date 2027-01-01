@@ -799,5 +799,27 @@ int main() {
     IteratorText();
     GuestStatusPointers();
     NestedStatusFaults();
+    {
+        alignas(16) std::uint8_t unicodeStorage[StructSize];
+        std::int32_t openStatus = ZeroError;
+        const auto* const badUnicode = reinterpret_cast<const void*>(std::uintptr_t{0x10});
+        RequireGuestFault([&] { utext_openConstUnicodeString_nid_postfix(Prepare(unicodeStorage), badUnicode, &openStatus); },
+            "utext_openConstUnicodeString_nid_postfix");
+        alignas(16) std::uint8_t validUnicode[64]{};
+        constexpr std::int16_t inlineTwoUnits = (2 << 5) | 2;
+        std::memcpy(validUnicode + 8, &inlineTwoUnits, sizeof(inlineTwoUnits));
+        validUnicode[10] = 'a';
+        validUnicode[12] = 'b';
+        openStatus = ZeroError;
+        UText* const opened = utext_openConstUnicodeString_nid_postfix(Prepare(unicodeStorage), validUnicode, &openStatus);
+        Require(opened && openStatus == ZeroError, "valid UnicodeString open failed");
+        opened->context = const_cast<void*>(badUnicode);
+        RequireGuestFault([&] { utext_nativeLength_nid_postfix(opened); }, "utext_nativeLength_nid_postfix");
+        char16_t out[4]{};
+        std::int32_t extractStatus = ZeroError;
+        RequireGuestFault([&] { utext_extract_nid_postfix(opened, 0, 1, out, 4, &extractStatus); },
+            "utext_extract_nid_postfix");
+        utext_close(opened);
+    }
     return 0;
 }
