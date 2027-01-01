@@ -86,9 +86,12 @@ static void CheckWakes(int how) {
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
         Shut(connection.socket, how);
     });
+    const auto started = std::chrono::steady_clock::now();
     const int ready = sceNetEpollWait(epoll, &event, 1, WaitMicroseconds);
+    const auto waited = std::chrono::steady_clock::now() - started;
     shutting.join();
     Require(ready == 1);
+    Require(waited < std::chrono::microseconds(WaitMicroseconds) * 2 / 3);
     Require((event.events & Readable) != 0);
     Close(connection, epoll);
 }
