@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
@@ -50,6 +51,24 @@ alignas(256) constexpr std::array<std::uint32_t, 12> StoreTwoLayersCode{
     0x7e020280, 0x7e0602f2, 0x7e0802f2, 0x7e0a02f2, 0x7e0c02f2, 0x7e040280, 0xf0201f28, 0x00010300, 0x7e040281, 0xf0201f28, 0x00010300, 0xbf810000,
 };
 
+alignas(256) constexpr std::array<std::uint32_t, 10> StoreTwoImagesCode{
+    0x7e020280, 0x7e0402f4, 0x7e0602f4, 0x7e0802f4, 0x7e0a02f4, 0xf0201f08, 0x00010200, 0xf0201f08, 0x00030200, 0xbf810000,
+};
+
+constexpr std::uint32_t DrawSide = 64;
+
+constexpr std::array<std::array<float, 4>, 3> DrawVertices{{
+    {-1.0f, -1.0f, 0.5f, 1.0f}, {3.0f, -1.0f, 0.5f, 1.0f}, {-1.0f, 3.0f, 0.5f, 1.0f},
+}};
+
+alignas(256) constexpr std::array<std::uint32_t, 6> DrawVertexCode{
+    0xe0382000, 0x80000005, 0xbf8c3f70, 0xf80008cf, 0x03020100, 0xbf810000,
+};
+
+alignas(256) constexpr std::array<std::uint32_t, 14> DrawTwoImagesCode{
+    0x7e3c0f00, 0x7e3e0f01, 0x7e2802f4, 0x7e2a02f4, 0x7e2c02f4, 0x7e2e02f4, 0xf0201f08, 0x0001141e, 0xf0201f08, 0x0003141e, 0x7e0e02f2, 0xf800180f, 0x07070707, 0xbf810000,
+};
+
 std::uint32_t Marker(std::uint32_t surface) {
     return 0x5a000000u | surface;
 }
@@ -67,11 +86,7 @@ std::array<std::uint32_t, 8> TextureDescriptor(std::uint64_t address, std::uint3
     };
 }
 
-void Record(AgcDriver::VulkanDevice& device, std::uint64_t address, std::uint32_t layers = 1) {
-    std::vector<std::uint32_t> userData(16, 0u);
-    const auto texture = TextureDescriptor(address, layers);
-    std::copy(texture.begin(), texture.end(), userData.begin() + 4);
-    const auto code = layers > 1u ? std::span<const std::uint32_t>(StoreTwoLayersCode) : std::span<const std::uint32_t>(StoreCode);
+void RecordCode(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, const std::vector<std::uint32_t>& userData) {
     const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)}}};
     const ShaderRecompiler::ShaderComputeStageInfo compute{{32, 1, 1}, 0u, {false, false, false}, false, 1};
     ShaderRecompiler::RecompileRequest request{
@@ -86,6 +101,26 @@ void Record(AgcDriver::VulkanDevice& device, std::uint64_t address, std::uint32_
     device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
 }
 
+void Record(AgcDriver::VulkanDevice& device, std::uint64_t address, std::uint32_t layers = 1) {
+    std::vector<std::uint32_t> userData(16, 0u);
+    const auto texture = TextureDescriptor(address, layers);
+    std::copy(texture.begin(), texture.end(), userData.begin() + 4);
+    RecordCode(device, layers > 1u ? std::span<const std::uint32_t>(StoreTwoLayersCode) : std::span<const std::uint32_t>(StoreCode), userData);
+}
+
+std::vector<std::uint32_t> TwoImageUserData(std::uint64_t first, std::uint64_t second) {
+    std::vector<std::uint32_t> userData(20, 0u);
+    const auto firstTexture = TextureDescriptor(first, 1);
+    const auto secondTexture = TextureDescriptor(second, 1);
+    std::copy(firstTexture.begin(), firstTexture.end(), userData.begin() + 4);
+    std::copy(secondTexture.begin(), secondTexture.end(), userData.begin() + 12);
+    return userData;
+}
+
+void RecordTwoImages(AgcDriver::VulkanDevice& device, std::uint64_t first, std::uint64_t second) {
+    RecordCode(device, StoreTwoImagesCode, TwoImageUserData(first, second));
+}
+
 std::shared_ptr<StorageTexture> Store(AgcDriver::VulkanDevice& device, std::uint64_t base, std::uint32_t surface, bool flush = true) {
     const auto address = base + surface * Stride;
     Record(device, address);
@@ -94,6 +129,82 @@ std::shared_ptr<StorageTexture> Store(AgcDriver::VulkanDevice& device, std::uint
     StorageTexture::FlushPending(address, static_cast<std::size_t>(SurfaceBytes), nullptr, "test");
     device.WaitIdle();
     return StorageTexture::FindLive(address, SurfaceBytes);
+}
+
+void DrawTwoImages(AgcDriver::VulkanDevice& device, std::uint64_t first, std::uint64_t second, std::uint64_t pixels) {
+    constexpr std::uint32_t waveSize = 64;
+    const auto& target = device.Target();
+    const auto vertices = reinterpret_cast<std::uintptr_t>(DrawVertices.data());
+    const std::vector<std::uint32_t> vertexUserData{static_cast<std::uint32_t>(vertices), static_cast<std::uint32_t>((vertices >> 32u) & 0xffffu) | (16u << 16u), static_cast<std::uint32_t>(DrawVertices.size()), 0x01016facu};
+    const std::array<ShaderRecompiler::MemoryRegion, 1> vertexMemory{{{reinterpret_cast<std::uintptr_t>(DrawVertexCode.data()), std::as_bytes(std::span(DrawVertexCode))}}};
+    ShaderRecompiler::RecompileRequest vertex{
+        {ShaderStage::Vertex, reinterpret_cast<std::uintptr_t>(DrawVertexCode.data()), DrawVertexCode, 0, {}},
+        {waveSize, 0, vertexUserData, std::nullopt, std::nullopt, ShaderRecompiler::ShaderVertexStageInfo{}, vertexMemory},
+        target,
+        {0, 0, 0, 64}
+    };
+    const auto vertexResult = ShaderRecompiler::Recompile(vertex);
+    const auto vertexPush = static_cast<std::uint32_t>(vertexResult.pushConstants.size());
+    ShaderRecompiler::ShaderPixelStageInfo pixel{};
+    pixel.inputAddr = ShaderRecompiler::PixelInputBit(ShaderRecompiler::PixelInput::PositionX) | ShaderRecompiler::PixelInputBit(ShaderRecompiler::PixelInput::PositionY);
+    pixel.posX = true;
+    pixel.posY = true;
+    pixel.targetOutputMode[0] = 9;
+    pixel.targetExportMapping.fill(0xe4u);
+    const auto pixelUserData = TwoImageUserData(first, second);
+    const std::array<ShaderRecompiler::MemoryRegion, 1> pixelMemory{{{reinterpret_cast<std::uintptr_t>(DrawTwoImagesCode.data()), std::as_bytes(std::span(DrawTwoImagesCode))}}};
+    ShaderRecompiler::RecompileRequest fragment{
+        {ShaderStage::Fragment, reinterpret_cast<std::uintptr_t>(DrawTwoImagesCode.data()), DrawTwoImagesCode, 0, {}},
+        {waveSize, 0, pixelUserData, std::nullopt, pixel, std::nullopt, pixelMemory},
+        target,
+        PixelPushLayout(vertexPush, target)
+    };
+    const auto pixelResult = ShaderRecompiler::Recompile(fragment);
+    const std::array<AgcDriver::Graphics::CompiledShader, 2> shaders{{
+        {ShaderStage::Vertex, &vertexResult, 0},
+        {ShaderStage::Fragment, &pixelResult, PixelPushOffset(vertexPush, target)}
+    }};
+    AgcDriver::Graphics::State state{};
+    state.stages = {AgcDriver::Graphics::ShaderPath::Vertex, 0u, waveSize, waveSize, std::nullopt, std::nullopt};
+    state.color = {pixels, {DrawSide, DrawSide}, VK_FORMAT_R8G8B8A8_UNORM, DrawSide * DrawSide * 4u, 0xe4u};
+    state.colors = {state.color};
+    state.hasColorTarget = true;
+    state.renderExtent = {DrawSide, DrawSide};
+    state.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    state.viewport = {0, static_cast<float>(DrawSide), static_cast<float>(DrawSide), -static_cast<float>(DrawSide), 0, 1};
+    state.scissor = {{0, 0}, {DrawSide, DrawSide}};
+    state.cullMode = VK_CULL_MODE_NONE;
+    state.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    state.blend.colorWriteMask = 15;
+    state.blends = {state.blend};
+    const AgcDriver::Pm4::DrawParameters draw{0, static_cast<std::uint32_t>(DrawVertices.size()), 0, 1, 0, false};
+    device.Draw(state, draw, shaders);
+}
+
+void EvictedImageStore(AgcDriver::VulkanDevice& device, std::uint64_t base, bool draw) {
+    const auto second = base + SurfaceBytes;
+    const auto cached = [](std::uint64_t address) { return StorageTexture::FindLive(address, SurfaceBytes) != nullptr; };
+    const auto holding = [](std::uint64_t address, std::uint32_t value) {
+        return std::ranges::count(std::span(reinterpret_cast<const std::uint32_t*>(address), SurfaceBytes / 4u), value);
+    };
+    constexpr std::uint32_t FirstStore = 0x3f800000;
+    constexpr std::uint32_t SecondStore = 0x40000000;
+    const auto bytes = Store(device, base, 0)->BudgetBytes();
+    const auto texels = draw ? static_cast<std::ptrdiff_t>(DrawSide * DrawSide) : holding(base, FirstStore);
+    Require(holding(base, FirstStore) != 0 && holding(base, SecondStore) == 0, "the first dispatch did not store its value alone");
+    if (draw) {
+        DrawTwoImages(device, base, second, second + SurfaceBytes);
+    } else {
+        for (int present = 0; present < 4; ++present) Recorder::CountPresent();
+        AgcDriver::Graphics::OverrideCacheBudgetForTest(bytes);
+        RecordTwoImages(device, base, second);
+    }
+    Require(!cached(base) && cached(second), "the second image did not evict the first while the work was built, so the case tests nothing");
+    device.WaitIdle();
+    for (const auto address : {base, second}) StorageTexture::FlushPending(address, static_cast<std::size_t>(SurfaceBytes), nullptr, "test");
+    device.WaitIdle();
+    Require(holding(second, SecondStore) == texels, "the image made last lost its results");
+    Require(holding(base, SecondStore) == texels, "the image evicted before the work was recorded lost its results");
 }
 
 void RetainedImageBudget(AgcDriver::VulkanDevice& device, std::uint64_t base) {
@@ -462,11 +573,13 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string(argv[1]) == "--stalled-unset") return Stalled(false);
         const bool budgetOnly = argc == 2 && std::string(argv[1]) == "--budget-only";
         const bool retainedImageBudget = argc == 2 && std::string(argv[1]) == "--retained-image-budget";
+        const bool evictedStoreDraw = argc == 2 && std::string(argv[1]) == "--evicted-image-store-draw";
+        const bool evictedStore = evictedStoreDraw || (argc == 2 && std::string(argv[1]) == "--evicted-image-store");
         const bool cachedCompletedDirtyImage = argc == 2 && std::string(argv[1]) == "--completed-dirty-image-cached";
         const bool completedDirtyImage = argc == 2 && std::string(argv[1]) == "--completed-dirty-image";
         const bool sharedImageReclaim = argc == 2 && std::string(argv[1]) == "--shared-image-reclaim";
         const bool releaseWhileStoring = argc == 2 && std::string(argv[1]) == "--release-while-storing";
-        Require(argc == 1 || budgetOnly || retainedImageBudget || completedDirtyImage || cachedCompletedDirtyImage || sharedImageReclaim || releaseWhileStoring, "storage cache budget: unknown arguments");
+        Require(argc == 1 || budgetOnly || retainedImageBudget || evictedStore || completedDirtyImage || cachedCompletedDirtyImage || sharedImageReclaim || releaseWhileStoring, "storage cache budget: unknown arguments");
 #ifdef _WIN32
         Require(_putenv_s("APS5_TEXTURE_CACHE_MIB", "32") == 0, "cannot set the test cache budget");
 #else
@@ -502,6 +615,11 @@ int main(int argc, char** argv) {
             }
             if (releaseWhileStoring) {
                 ReleaseWhileStoringLayer(*device, base);
+                release();
+                return 0;
+            }
+            if (evictedStore) {
+                EvictedImageStore(*device, base, evictedStoreDraw);
                 release();
                 return 0;
             }

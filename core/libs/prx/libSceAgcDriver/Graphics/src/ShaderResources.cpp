@@ -10828,6 +10828,7 @@ void ShaderResources::WriteBack() {
             storageTextures[index]->MarkDirty();
             static_cast<void>(DepthSurfaceStoreBack(context, *storageTextures[index]));
         }
+        StoreEvictedImages();
     }
     if (unaligned) std::rethrow_exception(unaligned);
 }
@@ -10993,6 +10994,14 @@ void ShaderResources::MarkGpuWrites(Recorder& recorder, const DrawBindings* draw
     const auto readOnly = counters.readOnly.load();
     AgcDriver::ProfilePrint_nid_no_patch("[buffers] descriptor elements bound (cumulative): %llu total, %llu written, %llu read-only; %llu pending-write notes skipped\n", static_cast<unsigned long long>(elements), static_cast<unsigned long long>(elements - readOnly), static_cast<unsigned long long>(readOnly), static_cast<unsigned long long>(counters.notesSkipped.load()));
     AgcDriver::ProfilePrint_nid_no_patch("[buffers] moved read-only elements under a recorded GPU write (cumulative): %llu read in place on a cached set, %llu refused and rebuilt\n", static_cast<unsigned long long>(MovedInPlace().taken.load()), static_cast<unsigned long long>(MovedInPlace().refused.load()));
+}
+
+void ShaderResources::StoreEvictedImages() const {
+    if (SkipWriteBack()) return;
+    for (std::size_t index = 0; index < storageTextures.size(); ++index) {
+        const auto& image = storageTextures[index];
+        if (storageWritten[index] && image != nullptr && image->LeftCache()) image->Flush("cache eviction");
+    }
 }
 
 void ShaderResources::CheckFaults() const {

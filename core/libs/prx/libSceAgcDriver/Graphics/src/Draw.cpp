@@ -3811,6 +3811,7 @@ void keepRecordedDraw(Recorder& recorder, const std::shared_ptr<ShaderResources>
     for (std::size_t index = 0; index < residents.size(); ++index) {
         if (storeNow[index]) StorageTexture::FlushPending(residents[index]->Descriptor().baseAddress, static_cast<std::size_t>(residents[index]->GuestBytes()), nullptr, "linear target");
     }
+    resources->StoreEvictedImages();
 }
 
 // What recordDraw records from: the recorder, the resources, the pipeline and framebuffer, the
