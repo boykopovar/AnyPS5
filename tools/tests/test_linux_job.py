@@ -197,6 +197,18 @@ class ContainerTests(unittest.TestCase):
             self.assertFalse([path for path in inputs.rglob("*") if path.is_file() and b"secret" in path.read_bytes()])
             self.assertTrue(all(path.stat().st_mode & 0o004 for path in [inputs, *inputs.rglob("*")]))
 
+    def test_the_results_go_to_a_folder_that_does_not_exist_yet(self):
+        with tempfile.TemporaryDirectory() as folder:
+            engine, results = Path(folder) / "engine", Path(folder) / "missing" / "results"
+            engine.write_text('#!/bin/sh\ncase $1 in run) exit 1;; cp) mkdir "$3" && echo {} > "$3/summary.json";; esac\n', encoding="utf-8")
+            engine.chmod(0o755)
+            with mock.patch.object(run, "device", return_value=[]), mock.patch.object(run, "stage"), mock.patch.object(run, "output", return_value="c" * 40), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(run.main(["--engine", str(engine), "--output", str(results)]), run.FAILED)
+            self.assertTrue((results / "summary.json").exists())
+
+    def test_keeps_the_bytes_of_a_path(self):
+        self.assertEqual(run.output("printf", r"caf\351").encode("utf-8", "surrogateescape"), b"caf\xe9")
+
     def test_an_unknown_commit_is_not_tested(self):
         with contextlib.redirect_stderr(io.StringIO()) as errors:
             self.assertEqual(run.main(["not-a-commit", "--repo", str(ROOT)]), run.NOT_TESTED)

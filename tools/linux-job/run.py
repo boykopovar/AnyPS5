@@ -24,7 +24,7 @@ class NotTested(Exception):
 
 
 def output(*command, cwd=None):
-    result = subprocess.run(command, cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    result = subprocess.run(command, cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="surrogateescape")
     if result.returncode:
         raise NotTested(f"{' '.join(map(str, command))}: {result.stderr.strip() or result.stdout.strip()}")
     return result.stdout.strip()
@@ -94,6 +94,7 @@ def test(options):
     results = Path(options.output or f"linux-job-{commit[:12]}").resolve()
     if results.exists():
         raise NotTested(f"{results} already exists")
+    results.parent.mkdir(parents=True, exist_ok=True)
     devices = device(options.engine)
     tag = image(options.engine, options.rebuild_image)
     name = f"anyps5-linux-job-{commit[:12]}-{uuid.uuid4().hex[:12]}"
