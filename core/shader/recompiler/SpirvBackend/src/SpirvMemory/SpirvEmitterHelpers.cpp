@@ -135,6 +135,7 @@ std::uint32_t BuiltInForInput(StageInputKind kind) {
     case StageInputKind::FrontFacing: return spv::BuiltInFrontFacing;
     case StageInputKind::HelperInvocation: return spv::BuiltInHelperInvocation;
     case StageInputKind::Layer: return spv::BuiltInLayer;
+    case StageInputKind::ViewportIndex: return spv::BuiltInViewportIndex;
     case StageInputKind::SampleId: return spv::BuiltInSampleId;
     case StageInputKind::SampleMask: return spv::BuiltInSampleMask;
     case StageInputKind::BaryCoordSmooth: return spv::BuiltInBaryCoordKHR;
@@ -362,6 +363,7 @@ void DefineInputs(SpirvEmitterState& state) {
                 continue;
             }
         }
+        if (input.kind == StageInputKind::ViewportIndex && std::ranges::find(state.supportedCapabilities, static_cast<std::uint32_t>(spv::CapabilityMultiViewport)) == state.supportedCapabilities.end()) continue;
         std::uint32_t type = TypeU32(state);
         switch (input.kind) {
         case StageInputKind::VertexIndex:
@@ -370,6 +372,7 @@ void DefineInputs(SpirvEmitterState& state) {
         case StageInputKind::InstanceIndex:
         case StageInputKind::BaseInstance:
         case StageInputKind::Layer:
+        case StageInputKind::ViewportIndex:
         case StageInputKind::SampleId:
             type = TypeI32(state);
             break;
@@ -410,7 +413,7 @@ void DefineInputs(SpirvEmitterState& state) {
             break;
         }
         input.variableId = DefineInterfaceVariable(state, type, spv::StorageClassInput, input.debugName.c_str());
-        if (input.kind == StageInputKind::Layer || input.kind == StageInputKind::SampleId || input.kind == StageInputKind::SampleMask) {
+        if (input.kind == StageInputKind::Layer || input.kind == StageInputKind::ViewportIndex || input.kind == StageInputKind::SampleId || input.kind == StageInputKind::SampleMask) {
             state.module.AddAnnotation(spv::OpDecorate, input.variableId, spv::DecorationFlat);
         }
         if (input.kind == StageInputKind::Parameter) {

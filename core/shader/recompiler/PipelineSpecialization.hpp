@@ -53,6 +53,7 @@ inline constexpr std::uint32_t AtomicLockTableBase = 8244u;
 inline constexpr std::uint32_t AtomicLockTableWords = 2u;
 inline constexpr std::uint32_t SampleCounterBase = 8246u;
 inline constexpr std::uint32_t SampleCounterWords = 2u;
+inline constexpr std::uint32_t HardwareStereo = 8248u;
 inline constexpr std::uint32_t HeapCountBase = 8256u;
 inline constexpr std::uint32_t MipCountBase = 8320u;
 inline constexpr std::uint32_t CubeFaceLimitBase = 8448u;

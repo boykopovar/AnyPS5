@@ -15,7 +15,7 @@ namespace {
 using namespace ShaderRecompiler;
 
 constexpr std::array<std::uint32_t, 9> FragmentCode{
-    0xbefc0300u, 0x7e028700u, 0xd5480001u, 0x02111101u,
+    0xbefc0300u, 0x7e028700u, 0xd5480001u, 0x02352101u,
     0x7e020d01u, 0x060202f2u, 0xf800180fu, 0x01010101u, 0xbf810000u
 };
 

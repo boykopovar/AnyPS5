@@ -56,6 +56,8 @@ enum class StageInputKind {
     BaryCoordSmoothSample,
     BaryCoordNoPerspectiveSample,
     SampleMask,
+    ViewportIndex,
+    HardwareStereo,
 };
 
 constexpr StageInputKind BarycentricInputOf(StageInputKind kind) {
