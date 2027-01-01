@@ -79,7 +79,7 @@ bool LengthWithin(const char* text, std::size_t limit) {
 OpenUrlGateOutcome OpenPageOnHost(const void* param, const char* caller) {
     WebBrowserDialogParam local{};
     if (!CopyIn(&local, param, sizeof(local))) return OpenUrlGateOutcome::Rejected;
-    if (!ValidateCommonDialogBaseParam(local.base, reinterpret_cast<std::uintptr_t>(param)) || local.size != sizeof(local)) return OpenUrlGateOutcome::Rejected;
+    if (local.size != sizeof(local)) return OpenUrlGateOutcome::Rejected;
     const int savedErrno = errno;
     std::string url;
     const bool copied = CopyGuestString_nid_no_patch(local.url, HOST_URL_MAX_LENGTH + 1, url) == 0;
@@ -100,8 +100,9 @@ int OpenDialog(const void* param, const char* caller) {
         if (g_status == COMMON_DIALOG_STATUS_NONE) return COMMON_DIALOG_ERROR_NOT_INITIALIZED;
         if (g_status == COMMON_DIALOG_STATUS_RUNNING) return COMMON_DIALOG_ERROR_INVALID_STATE;
         if (param == nullptr) return COMMON_DIALOG_ERROR_ARG_NULL;
-        std::uint8_t probe = 0;
-        if (!CopyIn(&probe, param, 1)) return COMMON_DIALOG_ERROR_ARG_NULL;
+        CommonDialogBaseParam base{};
+        if (!CopyIn(&base, param, sizeof(base))) return COMMON_DIALOG_ERROR_ARG_NULL;
+        if (!ValidateCommonDialogBaseParam(base, reinterpret_cast<std::uintptr_t>(param))) return COMMON_DIALOG_ERROR_PARAMETER;
         g_status = COMMON_DIALOG_STATUS_FINISHED;
         g_open = true;
     }

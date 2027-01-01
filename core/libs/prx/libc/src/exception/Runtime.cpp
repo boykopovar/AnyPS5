@@ -697,6 +697,9 @@ void APS5_VABI __cxa_end_catch_nid_postfix() {
 [[noreturn]] void APS5_VABI __cxa_rethrow_nid_no_patch() {
     using namespace LibcException;
     auto* header = globals.caught;
+#ifdef __APPLE__
+    if (!header && abi::__cxa_current_exception_type()) abi::__cxa_rethrow();
+#endif
     if (!header) Terminate();
 #ifdef __APPLE__
     if (header->hostCatch) RethrowHostCatch();

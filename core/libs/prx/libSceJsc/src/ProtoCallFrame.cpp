@@ -94,9 +94,11 @@ constexpr unsigned kStackAlignmentRegisters = 16 / sizeof(std::uint64_t);
 constexpr unsigned kCallFrameHeaderSizeInRegisters = 5;
 
 template <typename Frame>
-Frame& Checked(Frame* self, const char* function) {
+Frame LoadFrame(const Frame* self, const char* function) {
     if (!self) throw std::invalid_argument(std::string(function) + " requires a ProtoCallFrame");
-    return *self;
+    Frame value{};
+    if (!GuestCopyIn_nid_no_patch(&value, self, sizeof(value))) GuestFault_nid_no_patch(function);
+    return value;
 }
 
 unsigned RoundArgumentCountToAlignFrame(unsigned argumentCount) {
@@ -114,27 +116,36 @@ std::uint64_t Bits(const void* pointer) {
 extern "C" {
 
 void* APS5_VABI _ZNK3JSC14ProtoCallFrame9codeBlockEv(const ProtoCallFrame* self) {
-    return reinterpret_cast<void*>(static_cast<std::uintptr_t>(Checked(self, __func__).codeBlockValue));
+    return reinterpret_cast<void*>(static_cast<std::uintptr_t>(LoadFrame(self, __func__).codeBlockValue));
 }
 
 bool APS5_VABI _ZN3JSC14ProtoCallFrame14needArityCheckEv(ProtoCallFrame* self) {
-    return Checked(self, __func__).hasArityMismatch;
+    return LoadFrame(self, __func__).hasArityMismatch;
 }
 
 void APS5_VABI _ZN3JSC14ProtoCallFrame4initEPNS_9CodeBlockEPNS_14JSGlobalObjectEPNS_8JSObjectENS_7JSValueEiPS7_(
     ProtoCallFrame* self, void* codeBlock, void* globalObject, void* callee, std::uint64_t thisValue,
     int argCountIncludingThis, std::uint64_t* otherArgs) {
-    ProtoCallFrame& frame = Checked(self, __func__);
+    if (!self) throw std::invalid_argument(std::string(__func__) + " requires a ProtoCallFrame");
     if (codeBlock) NotImplemented_nid_no_patch(__func__);
-    frame.args = otherArgs;
+    ProtoCallFrame frame{};
     frame.codeBlockValue = Bits(codeBlock);
     frame.calleeValue = Bits(callee);
     frame.globalObject = Bits(globalObject);
     frame.argCountAndCodeOriginValue.payload = argCountIncludingThis;
-    frame.hasArityMismatch = false;
-    frame.paddedArgCount = RoundArgumentCountToAlignFrame(static_cast<unsigned>(argCountIncludingThis));
     frame.argCountAndCodeOriginValue.tag = 0;
     frame.thisArg = thisValue;
+    frame.paddedArgCount = RoundArgumentCountToAlignFrame(static_cast<unsigned>(argCountIncludingThis));
+    frame.hasArityMismatch = false;
+    frame.args = otherArgs;
+    constexpr std::size_t headSize = offsetof(ProtoCallFrame, hasArityMismatch) + sizeof(frame.hasArityMismatch);
+    constexpr std::size_t tailOffset = offsetof(ProtoCallFrame, args);
+    static_assert(headSize <= tailOffset);
+    auto* const bytes = reinterpret_cast<std::byte*>(self);
+    const auto* const local = reinterpret_cast<const std::byte*>(&frame);
+    if (!GuestCopyOut_nid_no_patch(bytes, local, headSize) ||
+        !GuestCopyOut_nid_no_patch(bytes + tailOffset, local + tailOffset, sizeof(frame) - tailOffset))
+        GuestFault_nid_no_patch(__func__);
 }
 
 }
