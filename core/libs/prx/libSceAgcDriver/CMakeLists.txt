@@ -944,6 +944,7 @@ foreach(agcExecutionTestSource IN LISTS agcExecutionTestSources)
             OR agcExecutionTestName STREQUAL "UploadCacheUnreadablePiece"
             OR agcExecutionTestName STREQUAL "TransferBytesSummary"
             OR agcExecutionTestName STREQUAL "LabelReadTrapStores"
+            OR agcExecutionTestName STREQUAL "StorageComparedShared"
             OR agcExecutionTestName STREQUAL "MemoryTypes"))
         continue()
     endif()

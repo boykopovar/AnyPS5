@@ -4661,7 +4661,7 @@ void StorageTexture::upload(const std::vector<bool>* layers) {
     if (!segments.empty()) {
         const auto* import = segments.front().import;
         now = GuestMemory::CollectWrites(descriptor.baseAddress, static_cast<std::size_t>(guestBytes));
-        if (GuestMemory::Watched(descriptor.baseAddress, static_cast<std::size_t>(guestBytes))) {
+        if (now != 0 && GuestMemory::Watched(descriptor.baseAddress, static_cast<std::size_t>(guestBytes))) {
             layerOriginal.assign(trackedLayers, false);
             cancelStoredSaves();
             releaseUnheldOriginal();
