@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/SynchronizationStatistics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
@@ -15,6 +16,7 @@
 #include <windows.h>
 #endif
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -217,6 +219,16 @@ std::array<std::uint32_t, CounterBytes / 4> Counters(const std::uint8_t* memory)
     return counters;
 }
 
+std::uint64_t OrderedStores() {
+    using namespace AgcDriver::DriverDetail;
+    return storesOnGpu.load() + storesBehindCompletions.load() + storesOnCpu.load() + storesSyncedUnimported.load() + storesDrained.load();
+}
+
+bool FillLanded(std::uint32_t value) {
+    auto* counter = reinterpret_cast<std::uint32_t*>(static_cast<std::uintptr_t>(AgcDriver::Pm4::GdsAddress() + CounterOffset));
+    return std::atomic_ref(*counter).load() == value;
+}
+
 void Start() {
     std::vector<std::uint32_t> words;
     Append(words, FillGds(500u, CounterOffset, CounterBytes));
@@ -233,6 +245,10 @@ int main() {
             if (!device) return VulkanTestSkipped;
             if (AgcDriver::VulkanDeviceTestAccess::ContextOf(*device).hostImportAlignment == 0 || std::getenv("APS5_NO_SHARED_GDS") != nullptr) {
                 std::puts("skipped, the GPU cannot import the GDS");
+                return VulkanTestSkipped;
+            }
+            if (const auto* active = AgcDriver::Graphics::Recorder::Active(); active == nullptr || !active->HasTimeline()) {
+                std::puts("skipped, the device has no timeline semaphores to hold a batch on the GPU");
                 return VulkanTestSkipped;
             }
         }
@@ -298,8 +314,12 @@ int main() {
             check(written(), "the program's batch never finished");
             words.clear();
             Append(words, FillGds(0x0badf00du, CounterOffset, CounterBytes));
+            const auto orderedBefore = OrderedStores();
             Submit(std::move(words));
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            const auto ordered = [&] { return OrderedStores() != orderedBefore || FillLanded(0x0badf00du); };
+            const auto orderDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            while (!ordered() && std::chrono::steady_clock::now() < orderDeadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            check(ordered(), "the fill never reached the ordering check while the copy was held");
             copy.Finish();
             AgcDriverWaitIdle_nid_postfix();
             const auto seen = Counters(copied);
