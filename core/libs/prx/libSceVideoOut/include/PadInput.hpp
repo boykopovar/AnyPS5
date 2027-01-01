@@ -55,6 +55,8 @@ private:
         LightBarPacer lightBar;
         TriggerEffectCache triggerEffect;
         std::uint32_t heldThroughCapture = 0;
+        bool heldTouchLeft = false;
+        bool heldTouchRight = false;
         bool intercepted = false;
         bool touchFromButton = false;
         bool microphoneMuted = false;

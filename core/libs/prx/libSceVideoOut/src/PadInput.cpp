@@ -869,6 +869,8 @@ PadInputState PadInput::handOff(int slot, PadInputState state) {
         if (slot == 0 && imeCaptures) ImePublishPad_nid_postfix({state.buttons, state.sticks[0], state.sticks[1], state.analogButtonsL2});
         else if (slot == 0) ModalDialogPublishPad_nid_postfix({state.buttons, state.sticks[0], state.sticks[1], state.analogButtonsL2});
         held = state.buttons;
+        slots[slot].heldTouchLeft = state.touchLeft;
+        slots[slot].heldTouchRight = state.touchRight;
         PadInputState neutral;
         neutral.hasMotion = false;
         neutral.deviceKind = state.deviceKind;
@@ -877,6 +879,10 @@ PadInputState PadInput::handOff(int slot, PadInputState state) {
     }
     held &= state.buttons;
     state.buttons &= ~held;
+    slots[slot].heldTouchLeft &= state.touchLeft;
+    slots[slot].heldTouchRight &= state.touchRight;
+    if (slots[slot].heldTouchLeft) state.touchLeft = false;
+    if (slots[slot].heldTouchRight) state.touchRight = false;
     if ((held & static_cast<std::uint32_t>(Pad::PadButton::L2)) != 0) state.analogButtonsL2 = 0;
     if ((held & static_cast<std::uint32_t>(Pad::PadButton::R2)) != 0) state.analogButtonsR2 = 0;
     return state;
