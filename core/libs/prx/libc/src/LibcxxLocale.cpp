@@ -59,8 +59,11 @@ LibcxxLocaleId* const classicFacetIds[] {
 };
 
 bool IsInstallableFacet(const LibcxxFacet* facet) {
-    return facet != nullptr && reinterpret_cast<std::uintptr_t>(facet) % alignof(std::int64_t) == 0
-        && facet->vtable != nullptr && facet->vtable->onZeroShared != nullptr;
+    if (facet == nullptr || reinterpret_cast<std::uintptr_t>(facet) % alignof(std::int64_t) != 0) return false;
+    const GuestLocale::LibcxxFacetVtable* vtable = nullptr;
+    if (!GuestPtr<const GuestLocale::LibcxxFacetVtable* const>(&facet->vtable).CopyIn(vtable) || vtable == nullptr) return false;
+    decltype(GuestLocale::LibcxxFacetVtable::onZeroShared) onZeroShared = nullptr;
+    return GuestPtr<const decltype(onZeroShared)>(&vtable->onZeroShared).CopyIn(onZeroShared) && onZeroShared != nullptr;
 }
 
 void AddShared(LibcxxFacet* facet) {
@@ -210,8 +213,14 @@ std::string ReadLibcxxString(const void* string) {
 }
 
 LibcxxLocaleImp* ImpOf(const LibcxxLocale* locale) {
-    if (locale == nullptr || locale->imp == nullptr) APS5_INVALID_ARG_EX;
-    return locale->imp;
+    if (locale == nullptr) APS5_INVALID_ARG_EX;
+    LibcxxLocaleImp* imp = nullptr;
+    if (!GuestPtr<LibcxxLocaleImp* const>(&locale->imp).CopyIn(imp) || imp == nullptr) APS5_INVALID_ARG_EX;
+    return imp;
+}
+
+void WriteImp(LibcxxLocale* locale, LibcxxLocaleImp* imp) {
+    if (locale == nullptr || !GuestPtr<LibcxxLocaleImp*>(&locale->imp).CopyOut(imp)) APS5_INVALID_ARG_EX;
 }
 
 LibcxxFacet* FacetAt(const LibcxxLocale* locale, LibcxxLocaleId* id) {
@@ -304,7 +313,13 @@ extern "C" {
 
 void APS5_VABI _ZNSt3__16localeC1Ev_nid_postfix(LibcxxLocale* self) {
     if (self == nullptr) APS5_INVALID_ARG_EX;
-    self->imp = AcquireGlobal();
+    LibcxxLocaleImp* imp = AcquireGlobal();
+    try {
+        WriteImp(self, imp);
+    } catch (...) {
+        Release(imp);
+        throw;
+    }
 }
 
 void APS5_VABI _ZNSt3__16localeC1EPKc_nid_postfix(LibcxxLocale* self, const char* name) {
@@ -318,23 +333,42 @@ void APS5_VABI _ZNSt3__16localeC1EPKc_nid_postfix(LibcxxLocale* self, const char
         maximum *= 2;
     } while (error == NameTooLong);
     if (error != 0) APS5_INVALID_ARG_EX;
-    self->imp = MakeNamed(text);
+    LibcxxLocaleImp* imp = MakeNamed(text);
+    try {
+        WriteImp(self, imp);
+    } catch (...) {
+        Release(imp);
+        throw;
+    }
 }
 
 void APS5_VABI _ZNSt3__16localeC1ERKNS_12basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEE_nid_postfix(LibcxxLocale* self, const void* name) {
     if (self == nullptr) APS5_INVALID_ARG_EX;
     const std::string text = ReadLibcxxString(name);
     if (text.find('\0') != std::string::npos) NotImplemented_nid_no_patch(__func__);
-    self->imp = MakeNamed(text);
+    LibcxxLocaleImp* imp = MakeNamed(text);
+    try {
+        WriteImp(self, imp);
+    } catch (...) {
+        Release(imp);
+        throw;
+    }
 }
 
 LibcxxLocale* APS5_VABI _ZNSt3__16locale6globalERKS0__nid_postfix(LibcxxLocale* result, const LibcxxLocale* locale) {
     if (result == nullptr) APS5_INVALID_ARG_EX;
     LibcxxLocaleImp* const imp = ImpOf(locale);
     Acquire(imp);
+    LibcxxLocaleImp* previous = nullptr;
     {
         const std::lock_guard lock(globalMutex);
-        result->imp = std::exchange(Global().imp, imp);
+        previous = std::exchange(Global().imp, imp);
+    }
+    try {
+        WriteImp(result, previous);
+    } catch (...) {
+        Release(previous);
+        throw;
     }
     if (std::strcmp(imp->name, "*") != 0) setlocale_nid_postfix(0, imp->name);
     return result;
@@ -343,7 +377,7 @@ LibcxxLocale* APS5_VABI _ZNSt3__16locale6globalERKS0__nid_postfix(LibcxxLocale* 
 void APS5_VABI _ZNSt3__16localeC1ERKS0__nid_postfix(LibcxxLocale* self, const LibcxxLocale* other) {
     if (self == nullptr) APS5_INVALID_ARG_EX;
     LibcxxLocaleImp* imp = ImpOf(other);
-    self->imp = imp;
+    WriteImp(self, imp);
     Acquire(imp);
 }
 
@@ -355,7 +389,12 @@ const LibcxxLocale* APS5_VABI _ZNSt3__16localeaSERKS0__nid_postfix(LibcxxLocale*
     LibcxxLocaleImp* previous = ImpOf(self);
     LibcxxLocaleImp* imp = ImpOf(other);
     Acquire(imp);
-    self->imp = imp;
+    try {
+        WriteImp(self, imp);
+    } catch (...) {
+        Release(imp);
+        throw;
+    }
     Release(previous);
     return self;
 }
@@ -364,10 +403,10 @@ void APS5_VABI _ZNSt3__16locale14__install_ctorERKS0_PNS0_5facetEl_nid_postfix(
     LibcxxLocale* self, const LibcxxLocale* other, LibcxxFacet* facet, std::int64_t id
 ) {
     if (self == nullptr) APS5_INVALID_ARG_EX;
-    const LibcxxLocaleImp* source = ImpOf(other);
+    LibcxxLocaleImp* source = ImpOf(other);
     if (facet == nullptr) {
-        self->imp = other->imp;
-        Acquire(self->imp);
+        WriteImp(self, source);
+        Acquire(source);
         return;
     }
     if (!IsInstallableFacet(facet) || id < 0) APS5_INVALID_ARG_EX;
@@ -386,7 +425,13 @@ void APS5_VABI _ZNSt3__16locale14__install_ctorERKS0_PNS0_5facetEl_nid_postfix(
     AddShared(facet);
     LibcxxFacet* replaced = std::exchange(imp->facets[index], facet);
     if (replaced != nullptr) ReleaseShared(replaced);
-    self->imp = imp.release();
+    LibcxxLocaleImp* raw = imp.release();
+    try {
+        WriteImp(self, raw);
+    } catch (...) {
+        Release(raw);
+        throw;
+    }
 }
 
 const LibcxxLocale* APS5_VABI _ZNSt3__16locale7classicEv_nid_postfix() {
