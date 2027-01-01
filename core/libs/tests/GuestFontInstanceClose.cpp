@@ -4,11 +4,11 @@
 #include "prx/libSceFont/include/FontTypes.hpp"
 #include "prx/libSceFontFt/include/Api.hpp"
 #include <atomic>
-#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <dlfcn.h>
 #include <pthread.h>
 #include <thread>
@@ -25,18 +25,20 @@ void Check(bool value, int line) {
 
 bool g_closeDuringNextInstance = false;
 thread_local bool t_closeAtNextUnlock = false;
+thread_local bool t_closingSource = false;
 FontHandle g_source = nullptr;
 std::thread g_closer;
 std::atomic<bool> g_closed{false};
+std::atomic<bool> g_closerWaiting{false};
 int g_closeResult = -1;
 
 void CloseSourceFromAnotherThread() {
     g_closer = std::thread([] {
+        t_closingSource = true;
         g_closeResult = sceFontCloseFont(g_source);
         g_closed.store(true);
     });
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
-    while (!g_closed.load() && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    while (!g_closed.load() && !g_closerWaiting.load()) std::this_thread::yield();
 }
 
 void* APS5_VABI Allocate(void*, std::uint32_t size) {
@@ -51,6 +53,12 @@ void APS5_VABI Release(void*, void* pointer) {
     std::free(pointer);
 }
 
+}
+
+extern "C" int clock_nanosleep(clockid_t clock, int flags, const timespec* request, timespec* remaining) {
+    static const auto actual = reinterpret_cast<decltype(&clock_nanosleep)>(dlsym(RTLD_NEXT, "clock_nanosleep"));
+    if (t_closingSource) g_closerWaiting.store(true);
+    return actual(clock, flags, request, remaining);
 }
 
 extern "C" int pthread_mutex_unlock(pthread_mutex_t* mutex) noexcept {
