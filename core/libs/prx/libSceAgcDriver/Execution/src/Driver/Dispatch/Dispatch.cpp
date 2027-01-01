@@ -1390,7 +1390,13 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         GuestMemory::TagGpuLockSite(indirectArguments != 0 ? GuestMemory::GpuLockSite::Indirect : GuestMemory::GpuLockSite::Dispatch);
         std::unique_lock gpuLock(GuestMemory::GpuMutex());
         phaseTiming.Phase(PhaseLockWait);
-        if (VulkanDevice::AwaitHeldStore(compiled, gpuLock)) {
+        bool awaited = false;
+        try {
+            awaited = VulkanDevice::AwaitHeldStore(compiled, gpuLock);
+        } catch (const std::exception& error) {
+            if (rethrow(error)) return;
+        }
+        if (awaited) {
             captureChecked = fromAhead;
             continue;
         }

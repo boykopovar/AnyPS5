@@ -8303,8 +8303,8 @@ std::vector<std::shared_ptr<StorageTexture>> StorageTexture::overlappingPending(
     return overlapping;
 }
 
-std::shared_ptr<StorageTexture> StorageTexture::StoreForQueuedReads(const GuestTextureResource& used) {
-    for (const auto& image : overlappingPending(used.baseAddress, static_cast<std::size_t>(SurfaceGuestBytes(used)))) {
+std::shared_ptr<StorageTexture> StorageTexture::StoreForQueuedReads(const GuestTextureResource& used, std::uint64_t usedBytes) {
+    for (const auto& image : overlappingPending(used.baseAddress, static_cast<std::size_t>(usedBytes))) {
         const auto& own = image->descriptor;
         const bool same = own.baseAddress == used.baseAddress && own.width == used.width && own.height == used.height && own.depthOrLastArray == used.depthOrLastArray && own.baseArray == used.baseArray && own.mipCount == used.mipCount && own.tileMode == used.tileMode && own.dimension == used.dimension && own.format == used.format;
         const auto bytes = static_cast<std::size_t>(image->guestBytes);

@@ -8595,15 +8595,26 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::computePipeline(const Grap
     return finish(std::move(objects), nullptr);
 }
 
+static std::optional<std::pair<Graphics::GuestTextureResource, std::uint64_t>> boundSurface(std::span<const std::uint32_t> words, bool sampled) {
+    try {
+        if (sampled ? Graphics::IsNullSampledTextureResource(words) : Graphics::IsNullTextureResource(words)) return std::nullopt;
+        const auto surface = Graphics::DecodeTextureResource(words);
+        return std::pair{surface, Graphics::SurfaceGuestBytes(surface)};
+    } catch (const std::exception&) {
+        return std::nullopt;
+    }
+}
+
 static std::shared_ptr<Graphics::StorageTexture> storeForQueuedReads(const ShaderRecompiler::RecompileResult& shader) {
     const auto& queue = DriverDetail::DrawPipeline::Queue0();
     if (!queue.Busy() || queue.OnCommitter()) return nullptr;
     for (const auto& binding : shader.bindings) {
-        if (binding.role != ShaderRecompiler::DescriptorRole::GuestImages) continue;
+        const bool sampled = binding.kind == ShaderRecompiler::DescriptorKind::SampledImage;
+        if (binding.role != ShaderRecompiler::DescriptorRole::GuestImages || (!sampled && binding.kind != ShaderRecompiler::DescriptorKind::StorageImage)) continue;
         for (std::size_t at = 0; at + 8u <= binding.guestDescriptor.size(); at += 8u) {
-            const auto words = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(at, 8u);
-            if (Graphics::IsNullTextureResource(words)) continue;
-            if (auto held = Graphics::StorageTexture::StoreForQueuedReads(Graphics::DecodeTextureResource(words))) return held;
+            const auto surface = boundSurface(std::span<const std::uint32_t>(binding.guestDescriptor).subspan(at, 8u), sampled);
+            if (!surface) continue;
+            if (auto held = Graphics::StorageTexture::StoreForQueuedReads(surface->first, surface->second)) return held;
         }
     }
     return nullptr;
