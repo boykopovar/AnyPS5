@@ -67,7 +67,9 @@
 #include "prx/libSceNKWebKit/include/JsonExports.hpp"
 #include "prx/libSceNKWebKit/src/WtfJsonAccess.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <new>
@@ -82,6 +84,35 @@ namespace {
 using NKWebKit::InspectorAbi::ScriptCallFrame;
 using NKWebKit::InspectorAbi::WithScriptCallFrameLayout;
 using NKWebKit::WtfAbi::String;
+using NKWebKit::WtfAbi::StringImpl;
+
+struct ErrnoGuard {
+    int savedErrno = errno;
+    ~ErrnoGuard() noexcept { errno = savedErrno; }
+};
+
+template<typename T>
+T ReadGuest(const T* source, const char* caller) {
+    T value{};
+    const ErrnoGuard saved;
+    if (!GuestCopyIn_nid_no_patch(&value, source, sizeof(value)))
+        GuestFault_nid_no_patch(caller);
+    return value;
+}
+
+void CopyGuestInBytes(void* destination, const void* source, std::size_t size, const char* caller) {
+    if (!size) return;
+    const ErrnoGuard saved;
+    if (!GuestCopyIn_nid_no_patch(destination, source, size))
+        GuestFault_nid_no_patch(caller);
+}
+
+void RequireWritable(void* destination, std::size_t size, const char* caller) {
+    const ErrnoGuard saved;
+    const GuestArena::HostWrite guard(destination, size);
+    if (!guard.Open() || !GuestWritable_nid_no_patch(destination, size))
+        GuestFault_nid_no_patch(caller);
+}
 
 ScriptCallFrame& Checked(ScriptCallFrame* frame) {
     if (!frame) throw std::invalid_argument("null Inspector::ScriptCallFrame");
@@ -93,8 +124,13 @@ const ScriptCallFrame& Checked(const ScriptCallFrame* frame) {
     return *frame;
 }
 
-void Destroy(ScriptCallFrame& frame) {
-    WithScriptCallFrameLayout([&frame]<typename Frame>(std::type_identity<Frame>) { reinterpret_cast<Frame&>(frame).~Frame(); });
+void Destroy(ScriptCallFrame* frame, const char* caller) {
+    Checked(frame);
+    WithScriptCallFrameLayout([frame, caller]<typename Frame>(std::type_identity<Frame>) {
+        constexpr std::size_t frameFieldBytes = offsetof(Frame, column) + sizeof(unsigned);
+        RequireWritable(frame, frameFieldBytes, caller);
+        reinterpret_cast<Frame*>(frame)->~Frame();
+    });
 }
 
 bool CopyConstruct(ScriptCallFrame* self, const ScriptCallFrame* other) {
@@ -102,6 +138,7 @@ bool CopyConstruct(ScriptCallFrame* self, const ScriptCallFrame* other) {
     return WithScriptCallFrameLayout([self, other]<typename Frame>(std::type_identity<Frame>) {
         constexpr std::size_t frameFieldBytes = offsetof(Frame, column) + sizeof(unsigned);
         alignas(Frame) unsigned char source[sizeof(Frame)];
+        const ErrnoGuard saved;
         if (!GuestCopyIn_nid_no_patch(source, other, frameFieldBytes)) return false;
         alignas(Frame) unsigned char copy[sizeof(Frame)];
         auto* frame = ::new (static_cast<void*>(copy)) Frame(*reinterpret_cast<const Frame*>(source));
@@ -154,28 +191,39 @@ void APS5_VABI _ZN9Inspector15ScriptCallFrameC2ERKS0_(ScriptCallFrame* self, con
 }
 
 void APS5_VABI _ZN9Inspector15ScriptCallFrameD1Ev(ScriptCallFrame* self) {
-    Destroy(Checked(self));
+    Destroy(self, __func__);
 }
 
 void APS5_VABI _ZN9Inspector15ScriptCallFrameD2Ev(ScriptCallFrame* self) {
-    Destroy(Checked(self));
+    Destroy(self, __func__);
 }
 
 ScriptCallFrame& APS5_VABI _ZN9Inspector15ScriptCallFrameaSERKS0_(ScriptCallFrame* self, const ScriptCallFrame* other) {
     auto& frame = Checked(self);
     const auto& source = Checked(other);
-    WithScriptCallFrameLayout([&]<typename Frame>(std::type_identity<Frame>) { reinterpret_cast<Frame&>(frame) = reinterpret_cast<const Frame&>(source); });
+    const char* const caller = __func__;
+    WithScriptCallFrameLayout([&]<typename Frame>(std::type_identity<Frame>) {
+        constexpr std::size_t frameFieldBytes = offsetof(Frame, column) + sizeof(unsigned);
+        alignas(Frame) unsigned char sourceBytes[sizeof(Frame)]{};
+        CopyGuestInBytes(sourceBytes, &source, frameFieldBytes, caller);
+        RequireWritable(&frame, frameFieldBytes, caller);
+        reinterpret_cast<Frame&>(frame) = *reinterpret_cast<const Frame*>(sourceBytes);
+    });
     return frame;
 }
 
 NKWebKit::JsonAbi::Ref<NKWebKit::JsonAbi::Object> APS5_VABI _ZNK9Inspector15ScriptCallFrame20buildInspectorObjectEv(const ScriptCallFrame* self) {
     const auto& checked = Checked(self);
+    const char* const caller = __func__;
     auto object = _ZN3WTF8JSONImpl6Object6createEv();
     const auto set = [&object](std::string_view name, NKWebKit::JsonAbi::Ref<NKWebKit::JsonAbi::Value>&& value) {
         NKWebKit::JsonAbi::SetValue(*object, NKWebKit::JsonAbi::MakeString({name}), std::move(value));
     };
     WithScriptCallFrameLayout([&]<typename Frame>(std::type_identity<Frame>) {
-        const auto& frame = reinterpret_cast<const Frame&>(checked);
+        constexpr std::size_t frameFieldBytes = offsetof(Frame, column) + sizeof(unsigned);
+        alignas(Frame) unsigned char frameBytes[sizeof(Frame)]{};
+        CopyGuestInBytes(frameBytes, &checked, frameFieldBytes, caller);
+        const auto& frame = *reinterpret_cast<const Frame*>(frameBytes);
         set("functionName", _ZN3WTF8JSONImpl5Value6createERKNS_6StringE(frame.functionName));
         set("url", _ZN3WTF8JSONImpl5Value6createERKNS_6StringE(frame.scriptName));
         set("scriptId", _ZN3WTF8JSONImpl5Value6createERKNS_6StringE(NKWebKit::JsonAbi::MakeString({std::string_view(std::to_string(frame.sourceID))})));
@@ -187,11 +235,21 @@ NKWebKit::JsonAbi::Ref<NKWebKit::JsonAbi::Object> APS5_VABI _ZNK9Inspector15Scri
 
 bool APS5_VABI _ZNK9Inspector15ScriptCallFrame7isEqualERKS0_(const ScriptCallFrame* self, const ScriptCallFrame& other) {
     const auto& frame = Checked(self);
-    return WithScriptCallFrameLayout([&]<typename Frame>(std::type_identity<Frame>) { return NKWebKit::InspectorAbi::FramesEqual(reinterpret_cast<const Frame&>(frame), reinterpret_cast<const Frame&>(other)); });
+    const char* const caller = __func__;
+    return WithScriptCallFrameLayout([&]<typename Frame>(std::type_identity<Frame>) {
+        constexpr std::size_t frameFieldBytes = offsetof(Frame, column) + sizeof(unsigned);
+        alignas(Frame) unsigned char leftBytes[sizeof(Frame)]{};
+        alignas(Frame) unsigned char rightBytes[sizeof(Frame)]{};
+        CopyGuestInBytes(leftBytes, &frame, frameFieldBytes, caller);
+        CopyGuestInBytes(rightBytes, &other, frameFieldBytes, caller);
+        return NKWebKit::InspectorAbi::FramesEqual(*reinterpret_cast<const Frame*>(leftBytes), *reinterpret_cast<const Frame*>(rightBytes));
+    });
 }
 
 bool APS5_VABI _ZNK9Inspector15ScriptCallFrame8isNativeEv(const ScriptCallFrame* self) {
-    return NKWebKit::InspectorAbi::IsNative(Checked(self).scriptName);
+    StringImpl* const impl = ReadGuest(&Checked(self).scriptName.impl, __func__);
+    static constexpr unsigned char nativeCode[] = "[native code]";
+    return _ZN3WTF5equalEPKNS_10StringImplEPKhj(impl, nativeCode, 13);
 }
 
 }

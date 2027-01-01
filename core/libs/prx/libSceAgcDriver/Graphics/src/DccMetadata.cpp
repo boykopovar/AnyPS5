@@ -427,6 +427,7 @@ bool LayoutFor(VkFormat format, Layout& layout) {
         case VK_FORMAT_R16G16_SINT: layout = {2, {16, 16}, Kind::Sint}; return true;
         case VK_FORMAT_R16G16_SFLOAT: layout = {2, {16, 16}, Kind::Float}; return true;
         case VK_FORMAT_B10G11R11_UFLOAT_PACK32: layout = {3, {11, 11, 10}, Kind::Float}; return true;
+        case VK_FORMAT_A1R5G5B5_UNORM_PACK16: layout = {4, {5, 5, 5, 1}, Kind::Unorm}; return true;
         case VK_FORMAT_R5G6B5_UNORM_PACK16: layout = {3, {5, 6, 5}, Kind::Unorm}; return true;
         case VK_FORMAT_R5G5B5A1_UNORM_PACK16: layout = {4, {1, 5, 5, 5}, Kind::Unorm}; return true;
         case VK_FORMAT_R4G4B4A4_UNORM_PACK16: case VK_FORMAT_B4G4R4A4_UNORM_PACK16: layout = {4, {4, 4, 4, 4}, Kind::Unorm}; return true;
@@ -570,7 +571,7 @@ DccKeys textureClearKeys(const GuestTextureResource& resource, std::uint64_t gue
     if (const auto known = WaitForKeyWriters(resource, guestBytes)) keys = *known;
     else keys = currentDccKeys(resource.dccAddress, DccKeyBytes(guestBytes), memoized);
     if (keys == DccKeys::Uncompressed || (keys == DccKeys::ClearSingle && SingleKeysReadable(resource))) return keys;
-    if (DccClearTextureFormat(resource.format) == ResolveTextureFormat(resource.format) && IsConvertedTextureFormat(resource.format) && (keys == DccKeys::Clear0001 || keys == DccKeys::Clear1110 || (keys == DccKeys::Clear1111 && (resource.format == static_cast<std::uint32_t>(ShaderRecompiler::IrBufferFormat::Format6E4Float) || ShaderRecompiler::IsConvertedSignedTextureFormat(static_cast<ShaderRecompiler::IrBufferFormat>(resource.format)) || ShaderRecompiler::IsConvertedScaledTextureFormat(static_cast<ShaderRecompiler::IrBufferFormat>(resource.format)))))) throw std::runtime_error(std::string("AGC graphics: DCC clear code ") + DccKeysName(keys) + " of converted texture format " + std::to_string(resource.format) + " is not implemented");
+    RequireConvertedDccClearEncodable(resource.format, keys);
     std::byte probe[16]{};
     if (!IsDccClear(keys) || !FillDccClear(DccClearTextureFormat(resource.format), keys, resource.dccAlphaOnMsb, std::span(probe, std::min<std::size_t>(sizeof(probe), BytesPerElement(resource.format))))) {
         static AgcDriver::Mutex reportedMutex;
@@ -731,6 +732,10 @@ void MarkDccUncompressed(const Context& context, std::uint64_t metaAddress, std:
     if (!pending && AlreadyUncompressed(metaAddress, count)) return;
     if (recorder != nullptr && StoreUncompressedOnGpu(context, *recorder, metaAddress, count)) return;
     StoreUncompressedOnCpu(metaAddress, count);
+}
+
+void RequireConvertedDccClearEncodable(std::uint32_t guestFormat, DccKeys keys) {
+    if (DccClearTextureFormat(guestFormat) == ResolveTextureFormat(guestFormat) && IsConvertedTextureFormat(guestFormat) && (keys == DccKeys::Clear0001 || keys == DccKeys::Clear1110 || (keys == DccKeys::Clear1111 && (guestFormat == static_cast<std::uint32_t>(ShaderRecompiler::IrBufferFormat::Format6E4Float) || ShaderRecompiler::IsConvertedSignedTextureFormat(static_cast<ShaderRecompiler::IrBufferFormat>(guestFormat)) || ShaderRecompiler::IsConvertedScaledTextureFormat(static_cast<ShaderRecompiler::IrBufferFormat>(guestFormat)))))) throw std::runtime_error(std::string("AGC graphics: DCC clear code ") + DccKeysName(keys) + " of converted texture format " + std::to_string(guestFormat) + " is not implemented");
 }
 
 bool FillDccClear(VkFormat format, DccKeys keys, bool alphaOnMsb, std::span<std::byte> bytes) {

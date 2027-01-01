@@ -126,9 +126,9 @@ void APS5_VABI u_setAtomicIncDecFunctions_nid_postfix(const void*, const void*, 
 
 void APS5_VABI u_setMemoryFunctions_nid_postfix(const void* context, Icu::MemoryAllocate allocate, Icu::MemoryReallocate reallocate,
                                                 Icu::MemoryFree release, std::int32_t* status) {
-    if (Icu::Failure(status)) return;
+    if (ReadStatus(status, __func__) > 0) return;
     if (!allocate || !reallocate || !release) {
-        *status = Icu::IllegalArgument;
+        WriteStatus(status, Icu::IllegalArgument, __func__);
         return;
     }
     const std::lock_guard lock(MemoryLock);

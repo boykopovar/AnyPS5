@@ -19,7 +19,7 @@ namespace {
 using AgcDriver::Graphics::Require;
 using ShaderRecompiler::ShaderStage;
 
-enum class Op { LoadDword, LoadDwordx4, LoadFormatXyzw, StoreDwordx4, StoreFormatXyzw };
+enum class Op { LoadDword, LoadDwordx4, LoadFormatX, LoadFormatXyzw, StoreDwordx4, StoreFormatXyzw };
 
 struct LoadRow {
     Op op;
@@ -39,7 +39,12 @@ struct StoreRow {
     std::uint32_t pastRange;
 };
 
-constexpr std::array<LoadRow, 188> LoadRows{{
+constexpr std::array<LoadRow, 193> LoadRows{{
+    {Op::LoadFormatX, 0x00000000u, 6u, 0x3103efacu, 0x00000000u, {0u}, 0x0u},
+    {Op::LoadFormatX, 0x00000000u, 8u, 0x3103efacu, 0x00000000u, {0x80ff7f00u}, 0x0u},
+    {Op::LoadFormatX, 0x00000000u, 8u, 0x3103efacu, 0x00000004u, {0u}, 0x0u},
+    {Op::LoadFormatX, 0x00000000u, 12u, 0x3103efacu, 0x00000004u, {0x81017f80u}, 0x0u},
+    {Op::LoadFormatX, 0x00000000u, 6u, 0x3103efa9u, 0x00000000u, {1u}, 0x0u},
     {Op::LoadDword, 0x00100000u, 4u, 0x01014facu, 0x0000300cu, {0x3f3e3d3cu, 0x00000000u, 0x00000000u, 0x00000000u}, 0x0u},
     {Op::LoadDword, 0x00100000u, 4u, 0x01014facu, 0x00003010u, {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u}, 0x0u},
     {Op::LoadDword, 0x00100000u, 4u, 0x01014facu, 0x00004000u, {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u}, 0x0u},
@@ -309,6 +314,7 @@ std::span<const std::uint32_t> Program(Op op) {
     switch (op) {
     case Op::LoadDword: return LoadCode<12u>;
     case Op::LoadDwordx4: return LoadCode<14u>;
+    case Op::LoadFormatX: return LoadCode<0u>;
     case Op::LoadFormatXyzw: return LoadCode<3u>;
     case Op::StoreDwordx4: return StoreCode<30u>;
     case Op::StoreFormatXyzw: return StoreCode<7u>;
@@ -320,6 +326,7 @@ const char* Name(Op op) {
     switch (op) {
     case Op::LoadDword: return "buffer_load_dword";
     case Op::LoadDwordx4: return "buffer_load_dwordx4";
+    case Op::LoadFormatX: return "buffer_load_format_x";
     case Op::LoadFormatXyzw: return "buffer_load_format_xyzw";
     case Op::StoreDwordx4: return "buffer_store_dwordx4";
     case Op::StoreFormatXyzw: return "buffer_store_format_xyzw";
@@ -397,7 +404,7 @@ void Loads(AgcDriver::VulkanDevice& device, std::span<const LoadRow> table) {
         Dispatch(device, op, Descriptor(Data.data(), word1, records, word3), soffset, Lanes, records != 0u);
         for (std::size_t lane = 0; lane < rows.size(); ++lane) {
             const auto& row = *rows[lane];
-            for (std::uint32_t component = 0; component < (op == Op::LoadDword ? 1u : 4u); ++component) {
+            for (std::uint32_t component = 0; component < (op == Op::LoadDword || op == Op::LoadFormatX ? 1u : 4u); ++component) {
                 if (((row.pastRange >> component) & 1u) != 0u) continue;
                 const auto value = Output[lane * 4u + component];
                 if (value == row.expected[component]) continue;

@@ -35,6 +35,20 @@ test('first visits use English while valid saved language preferences are retain
     for (const locale of locales) assert.equal(initialLocale(locale.code), locale.code);
 });
 
+test('every language translates the controller scope and the key capture controls', () => {
+    const keys = ['controllerRemapScope', 'allControllers', 'skip', 'mainNav', 'groups', 'find', 'clock', 'output', 'captureHelp', 'captureCancelled', 'captureBlur', 'captured', 'resetDone', 'noDefault', 'bindingLabel', 'typeLabel', 'valueLabel', 'addLabel', 'captureLabel', 'removeLabel'];
+    const placeholders = text => (text.match(/\{\w+\}/gu) ?? []).sort();
+    for (const {code} of locales) {
+        for (const key of keys) {
+            const text = messages[code][key];
+            assert.ok(text?.trim(), `${code}: ${key}`);
+            if (code !== 'en') assert.notEqual(text, messages.en[key], `${code}: ${key}`);
+            assert.deepEqual(placeholders(text), placeholders(messages.en[key]), `${code}: ${key}`);
+        }
+        assert.notEqual(messages[code].controllerRemapScope, messages[code].allControllers, code);
+    }
+});
+
 test('language substitution preserves canonical inputs and exported INI bytes', () => {
     const source = 'Cross = KEY:F\nCross = KEY:Space\nToggleMouse = MOUSE:X1\n';
     const entries = parseIni(source).entries;

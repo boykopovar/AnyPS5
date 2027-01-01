@@ -95,6 +95,11 @@ static void CheckGuardedBuffers() {
     alignas(16) std::uint8_t reversed[40] = {};
     Require(Faults([&] { inet6_rth_reverse_nid_postfix(partial, reversed); }) && reversed[1] == 0);
     Require(Faults([&] { inet6_rth_init_nid_postfix(partial, 40, 0, 2); }));
+    std::uint8_t kept[24];
+    std::memcpy(kept, partial, sizeof(kept));
+    header[4] = 0x5a;
+    Require(Faults([&] { inet6_rth_reverse_nid_postfix(header, partial); }) && std::memcmp(partial, kept, sizeof(kept)) == 0);
+    header[4] = 0;
 
     GuardedBuffer large;
     auto* const whole = large.Front();

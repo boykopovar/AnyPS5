@@ -58,11 +58,12 @@ public:
 
 class CapacityRetry {
 public:
-    DecodeResult Decode(Decoder& decoder, const std::uint8_t* au, std::size_t auSize, std::vector<std::uint8_t>& pcm, std::size_t pcmSize);
     void Clear();
     DecodeResult DecodeReplacing(Decoder& decoder, const std::uint8_t* au, std::size_t auSize, std::vector<std::uint8_t>& pcm, std::size_t pcmSize);
 
 private:
+    DecodeResult Decode(Decoder& decoder, const std::uint8_t* au, std::size_t auSize, std::vector<std::uint8_t>& pcm, std::size_t pcmSize);
+
     std::vector<std::uint8_t> pendingAu;
     std::vector<std::uint8_t> pendingPcm;
     DecodeResult pendingResult{};

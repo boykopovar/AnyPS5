@@ -421,6 +421,18 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertEqual(result["comparability"], "incomparable")
         self.assertEqual(result["configuration_differences"]["window.spec"], ["summary_every 30", "frames 600:3"])
 
+    def test_compare_interval_build_state(self):
+        before, after = self.folder / "before.jsonl", self.folder / "after.jsonl"
+        env = dict(SUMMARY["env"], APS5_TRACE_SUMMARY_EVERY="30")
+        note = "Source tree state differs, the commit alone does not identify the build"
+        before.write_text(json.dumps(interval_line(0, 30, 20, 5, env=env)), encoding="utf8")
+        for dirty, expected in ((True, True), (None, True), (False, False)):
+            after.write_text(json.dumps(interval_line(30, 60, 22, 6, env=env, commit="def", dirty=dirty)), encoding="utf8")
+            result = self.cli("compare", before, after)
+            self.assertEqual(result["comparisons"][0]["configuration_differences"], {})
+            self.assertEqual(result["comparisons"][0]["comparability"], "unverified")
+            self.assertEqual(note in result["limitations"], expected)
+
     def test_summary_byte_order_mark(self):
         path = self.folder / "aps5-summary.jsonl"
         path.write_text(json.dumps(SUMMARY) + "\n", encoding="utf-8-sig")
@@ -614,6 +626,28 @@ class DiagnosticsTests(unittest.TestCase):
                            ({"new": ["audio/a", 1], "no_longer_observed": None}, {"new": ["audio[redacted]", 1], "no_longer_observed": None})):
             self.assertEqual(engine.sanitize({"comparisons": [row]}), {"comparisons": [clean]})
 
+    def test_sanitize_keeps_repository_links(self):
+        links = {"debt": "docs/dev/debt/libSceUserService.md",
+                 "declaration": "core/libs/prx/libSceUserService/Export.cpp:12"}
+        for value in (*links.values(), "docs/dev/debt/libSceNet.md", "docs/dev/debt/libSceAjm.native.md",
+                      "core/libs/prx/libSceAjm.native/Export.cpp:7",
+                      "core/libs/prx/libkernel/SysExports.Mapper.cpp:9", "core/libs/prx/libSceHttp2/Cookies.cpp:3"):
+            self.assertEqual(engine.sanitize(value), value)
+        for value in ("core/libs/prx/libSceUserService/private.cpp", "docs/dev/debt/user_alice.md"):
+            self.assertEqual(engine.sanitize(value), "[redacted]")
+        for value in ("core/../private.cpp", "core/.private/file.cpp", "docs/private/alice.md",
+                      "docs/dev/debt/../private.md", "/home/private/docs/dev/debt/libSceNet.md"):
+            self.assertNotIn("private", engine.sanitize(value))
+            self.assertIn("[redacted]", engine.sanitize(value))
+        data = json.loads((FIXTURES / "stop-missing-function.json").read_text(encoding="utf8"))
+        data["missing"]["functions"] = [dict(library="libSceUserService", name="sceUserServiceGetEvent", calls=1)]
+        report = self.folder / "report.json"
+        report.write_text(json.dumps(data), encoding="utf8")
+        plain, clean = (self.cli("aggregate", report, "--full", *flags)["evidence"][0]["finding"]["evidence"]["links"]
+                        for flags in ((), ("--sanitize",)))
+        self.assertEqual(plain["debt"], links["debt"])
+        self.assertEqual(clean, plain)
+
     def test_sanitize_splits_the_category_of_comparison_findings_only_once(self):
         def compared(finding):
             return engine.sanitize({"comparisons": [{"comparability": "unverified", "new": [finding],
@@ -625,6 +659,34 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertEqual(compared("stop/" * 5000 + "crash"), "stop/stop[redacted]")
         self.assertEqual(compared("stop/" + "a" * 1000000), "stop/" + "a" * 1000000)
         self.assertEqual(engine.sanitize("written by alice.b+c@example.com today"), "written by [redacted]")
+
+    def test_sanitized_history_and_comparison_keep_finding_labels(self):
+        data = json.loads((FIXTURES / "stop-missing-function.json").read_text(encoding="utf8"))
+        functions = ("libSceNpTrophy!sceNpTrophyCreateContext", "libSceUserService!sceUserServiceGetEvent")
+        paths = []
+        for number, names in enumerate((functions, functions[1:], functions)):
+            data["run"]["id"] = f"{number:032x}"
+            data["missing"]["functions"] = [dict(zip(("library", "name"), name.split("!")), calls=1) for name in names]
+            paths.append(self.folder / f"{number}.json")
+            paths[-1].write_text(json.dumps(data), encoding="utf8")
+        data["truncated"]["functions"] = 1
+        data["run"]["id"] = f"{3:032x}"
+        data["missing"]["functions"] = []
+        partial = self.folder / "partial.json"
+        partial.write_text(json.dumps(data), encoding="utf8")
+        plain, clean = (self.cli("history", *paths, partial, *flags, code=7)["transitions"]
+                        for flags in ((), ("--sanitize",)))
+        self.assertEqual(clean, plain)
+        self.assertEqual(clean[1]["seen_again"], ["missing/" + functions[0]])
+        self.assertIn("missing/" + functions[1], clean[2]["unconfirmed"])
+        for files in (paths[:2], paths[1::-1], (FIXTURES / "stop-none.json", paths[1])):
+            plain, clean = (self.cli("compare", *files, *flags)["comparisons"][0] for flags in ((), ("--sanitize",)))
+            for key in ("new", "new_missing", "no_longer_observed", "no_longer_observed_missing"):
+                self.assertEqual(clean[key], plain[key])
+        private = {"label": "missing/password=private", "name": "password=private"}
+        safe = engine.sanitize({"transitions": [{"persistent": ["stop//home/private"]}],
+                                "comparisons": [{"new": [], "new_missing": [private]}]})
+        self.assertNotIn("private", json.dumps(safe))
 
     def test_summary_findings_keep_most_called_functions(self):
         data = json.loads((FIXTURES / "stop-missing-function.json").read_text(encoding="utf8"))
@@ -715,6 +777,27 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertEqual(result["runs"], 2)
         self.assertEqual(result["total_groups"], 2)
         self.assertEqual(len(result["errors"]), 2)
+
+    def test_audio_log_keeps_memory_without_matching_mappings(self):
+        log = self.folder / "run.log"
+        audio = "[audioout] port 1: device 3 did not drain in 200 ms\n"
+        empty = {"events": [], "omitted": 0, "operations": {}}
+        for lines, expected in ((audio + "[memory] map anon 0x100+0x20\n", empty), (audio, None)):
+            log.write_text(lines, encoding="utf8")
+            artifact = self.cli("analyze", log, "--address", "0x9000")["artifacts"][0]
+            self.assertEqual(artifact.get("memory"), expected)
+            self.assertIn("did not drain", artifact["audio"])
+
+    def test_aggregate_counts_duplicates_of_each_conflicting_report(self):
+        folder = self.folder / "reports"
+        folder.mkdir()
+        data = json.loads((FIXTURES / "stop-none.json").read_text(encoding="utf8"))
+        for index, calls in enumerate((2, 7, 7, 2)):
+            data["missing"]["functions"] = [dict(library="libSample", name="paint", calls=calls)]
+            (folder / f"{index}.json").write_text(json.dumps(data), encoding="utf8")
+        result = self.cli("aggregate", folder, code=7)
+        self.assertEqual(result["duplicates"], 2)
+        self.assertEqual((result["runs"], result["groups"], len(result["errors"])), (0, [], 1))
 
     def test_evidence_index(self):
         import diagnostic_history as history

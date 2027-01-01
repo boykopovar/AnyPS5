@@ -88,6 +88,10 @@ public:
 };
 
 class CertificateInfo final : public ObjectOf<ObjectType::CertificateInfo> {
+public:
+    static void RequireEmptyChain(const void* certificateInfoRef, const char* function);
+
+    bool hasServerCertificates = false;
 };
 
 template<ObjectType kind, typename Value>

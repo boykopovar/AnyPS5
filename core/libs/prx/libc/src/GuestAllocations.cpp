@@ -320,6 +320,8 @@ std::atomic<void (*)(const Mapped&, std::uint64_t)> gpuMapObserver{nullptr};
 std::atomic<void (*)(std::uintptr_t, std::size_t)> unmapObserver{nullptr};
 std::atomic<std::uint32_t> gpuMapObserverCalls{0};
 
+constexpr int PinWaiterRounds = 512;
+
 std::chrono::milliseconds pinWait() {
     static const std::chrono::milliseconds value{[] {
         const char* text = std::getenv("APS5_PIN_WAIT_MS");
@@ -348,6 +350,7 @@ struct MutationState {
     std::vector<std::pair<std::uintptr_t, std::uintptr_t>> retired;
     std::vector<std::pair<std::uintptr_t, std::uintptr_t>> waiting;
     int syncedRounds = 0;
+    int waiterRounds = 0;
     std::vector<AnnouncedRetiring> retiring;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> replaced;
     std::vector<std::pair<std::uintptr_t, std::size_t>> untrapped;
@@ -938,6 +941,7 @@ bool GuestAllocationsWaitedForPins_nid_postfix(void* mutation, const std::pair<s
     if (pinned == spans.end()) {
         if (state != nullptr) {
             state->syncedRounds = 0;
+            state->waiterRounds = 0;
             for (const auto& span : spans) {
                 if (span.second != 0) state->unpinned.push_back(span);
             }
@@ -950,7 +954,9 @@ bool GuestAllocationsWaitedForPins_nid_postfix(void* mutation, const std::pair<s
         return false;
     }
     const auto [address, bytes] = *pinned;
-    if (std::chrono::steady_clock::now() >= deadline) {
+    const auto waiter = pinWaiter.load(std::memory_order_acquire);
+    const bool answered = waiter == nullptr || state == nullptr || !state->lock.owns_lock() || state->waiterRounds >= PinWaiterRounds;
+    if (answered && std::chrono::steady_clock::now() >= deadline) {
         if (state != nullptr && state->lock.owns_lock()) releaseWaiting(state, {});
         PinnedFailure(address, bytes, ("waited " + std::to_string(pinWait().count()) + " ms for the lease (APS5_PIN_WAIT_MS)").c_str());
     }
@@ -962,7 +968,6 @@ bool GuestAllocationsWaitedForPins_nid_postfix(void* mutation, const std::pair<s
     releaseWaiting(state, spans);
     announceRetired(state);
     logUnfinished(*state);
-    const auto waiter = pinWaiter.load(std::memory_order_acquire);
     bool progressed = false;
     state->lock.unlock();
     try {
@@ -974,6 +979,7 @@ bool GuestAllocationsWaitedForPins_nid_postfix(void* mutation, const std::pair<s
         throw;
     }
     state->lock.lock();
+    ++state->waiterRounds;
     if (progressed && ++state->syncedRounds == 8) std::fprintf(stderr, "[gpu] leased allocation 0x%llx+0x%llx still pinned after %d recorder syncs\n", static_cast<unsigned long long>(address), static_cast<unsigned long long>(bytes), state->syncedRounds);
     return true;
 }

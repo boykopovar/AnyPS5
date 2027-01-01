@@ -653,16 +653,22 @@ char16_t* APS5_VABI fgetws_nid_postfix(char16_t* buffer, int size, FileStream* s
     const FileStreamOperation_nid_no_patch operation(stream);
     if (!operation.Valid()) { errno = 9; return nullptr; }
     stream->Orientation(1);
-    std::u16string line;
-    while (line.size() < static_cast<std::size_t>(size - 1)) {
+    std::size_t stored = 0;
+    while (stored < static_cast<std::size_t>(size - 1)) {
         const std::int32_t character = fgetwc_nid_postfix(stream);
         if (character == -1) break;
-        line.push_back(static_cast<char16_t>(character));
+        const char16_t unit = static_cast<char16_t>(character);
+        const int savedErrno = errno;
+        const bool copied = GuestCopyOut_nid_no_patch(buffer == nullptr ? nullptr : buffer + stored, &unit, sizeof(unit));
+        errno = savedErrno;
+        if (!copied) GuestFault_nid_no_patch(__func__);
+        ++stored;
         if (character == static_cast<std::int32_t>(u'\n')) break;
     }
-    if (line.empty()) return nullptr;
+    if (stored == 0) return nullptr;
+    const char16_t terminator = 0;
     const int savedErrno = errno;
-    const bool copied = GuestCopyOut_nid_no_patch(buffer, line.c_str(), (line.size() + 1) * sizeof(char16_t));
+    const bool copied = GuestCopyOut_nid_no_patch(buffer + stored, &terminator, sizeof(terminator));
     errno = savedErrno;
     if (!copied) GuestFault_nid_no_patch(__func__);
     return buffer;
