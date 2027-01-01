@@ -1597,10 +1597,15 @@ void APS5_VABI DecideV2(const void* page, const void* frame, std::uint32_t type,
     PolicySceneOf(clientInfo).Asked("v2", page, frame, type, modifiers, button, originatingFrame, originalRequest, request, listener);
 }
 
+void APS5_VABI UnusedResponseV0(const void*, const void*, const void*, const void*, const void*, const void*, const void*) { std::abort(); }
+void APS5_VABI UnusedResponseV1(const void*, const void*, const void*, const void*, bool, const void*, const void*, const void*) { std::abort(); }
+
 void PolicyScene::ListenToPolicy(int version, bool hasV0, bool hasV1, bool hasV2, bool hasUnable) {
     WKPagePolicyClientV2 client{};
     client.base = {version, this};
-    client.decidePolicyForNewWindowAction = client.decidePolicyForResponse_deprecatedForUseWithV0 = client.decidePolicyForResponse = &Unused;
+    client.decidePolicyForNewWindowAction = &Unused;
+    client.decidePolicyForResponse_deprecatedForUseWithV0 = &UnusedResponseV0;
+    client.decidePolicyForResponse = &UnusedResponseV1;
     if (hasUnable) client.unableToImplementPolicy = &Unused;
     if (hasV0) client.decidePolicyForNavigationAction_deprecatedForUseWithV0 = &DecideV0;
     if (hasV1) client.decidePolicyForNavigationAction_deprecatedForUseWithV1 = &DecideV1;
@@ -4884,6 +4889,29 @@ void TestCallbacksThatThrow() {
     }
 }
 
+void APS5_VABI ThrowAtAListChange(const void* page, const void*, const void*, const void*) {
+    WKPageSetPageLoaderClient(page, nullptr);
+    throw std::runtime_error("list");
+}
+
+void TestLoadAfterAMoveThatThrew() {
+    for (const auto version : kSdkVersions) {
+        const ProgramOf program(version);
+        ItemScene scene("a load after a move in the list whose callback threw", {"https://example.test/x", "https://example.test/y"}, nullptr, false);
+        WKPageLoaderClientV6 client{};
+        client.base = {6, &scene};
+        client.didChangeBackForwardList = &ThrowAtAListChange;
+        WKPageSetPageLoaderClient(scene.page, &client.base);
+        WKPageGoBack(scene.page);
+        Require(ErrorOf(&RunUntilIdle) == "list" && ErrorOf(&RunUntilIdle) == "no error");
+        scene.navigationType = 5;
+        WKPageSetPageNavigationClient(scene.page, nullptr);
+        WKPageLoadPlainTextString(scene.page, Text("z").Get());
+        scene.Turn();
+        Require(ContentsOf(scene.page) == "'z'");
+    }
+}
+
 void APS5_VABI PresentedAndThrew(const void*, void* context) {
     static_cast<Scene*>(context)->Add("presented");
     throw std::runtime_error("presented");
@@ -7102,6 +7130,7 @@ int main() {
     TestProgramOfWebKit610();
     TestAnswersAtACommit();
     TestCallbacksThatThrow();
+    TestLoadAfterAMoveThatThrew();
     TestPageControlsAfterACallbackThrew();
     TestAnswersAtAProcessStart();
     TestCallsThatStop();

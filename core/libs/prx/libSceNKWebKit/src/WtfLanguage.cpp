@@ -328,4 +328,17 @@ bool UserPrefersSimplifiedChinese_nid_no_patch() {
     return prefers;
 }
 
+std::string PreferredLanguages_nid_no_patch() {
+    std::lock_guard<std::mutex> locker(languagesLock);
+    const StringVector& languages = PreferredLanguagesOverride();
+    char buffer[16];
+    if (!languages.size) return GetenvNp_nid_no_patch("SYSTEM_LANGUAGE", buffer, sizeof(buffer)) ? std::string() : std::string(buffer);
+    std::string joined;
+    for (unsigned i = 0; i < languages.size; ++i) {
+        if (i) joined += ", ";
+        for (unsigned index = 0; index < Length(languages.buffer[i]); ++index) joined += static_cast<char>(Character(languages.buffer[i], index));
+    }
+    return joined;
+}
+
 }  // namespace NKWebKit
