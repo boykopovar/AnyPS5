@@ -85,6 +85,7 @@ namespace {
         std::uint64_t lastReadAt = 0;
         std::uint64_t readInterval = 0;
         bool connected = false;
+        bool usb = false;
         bool newConnection = true;
         std::uint8_t connectedCount = 0;
     };
@@ -1038,6 +1039,12 @@ bool Pad::IsConnected(int port) {
     return slots[port].connected;
 }
 
+bool Pad::IsUsb(int port) {
+    if (port < 0 || port >= PAD_MAX_CONTROLLERS) return false;
+    std::lock_guard lock(stateMutex);
+    return slots[port].usb;
+}
+
 extern "C" void PadPublishInputForPort_nid_postfix(int port, const PadInputState& published) {
     if (port < 0 || port >= PAD_MAX_CONTROLLERS) return;
     std::lock_guard lock(stateMutex);
@@ -1210,6 +1217,12 @@ extern "C" void PadSubmitAudioHaptics_nid_postfix(std::uint8_t large, std::uint8
 
 extern "C" void PadSetPortConnected_nid_postfix(int port, bool connected) {
     Pad::SetConnected(port, connected);
+}
+
+extern "C" void PadSetPortUsb_nid_postfix(int port, bool usb) {
+    if (port < 0 || port >= PAD_MAX_CONTROLLERS) return;
+    std::lock_guard lock(stateMutex);
+    slots[port].usb = usb;
 }
 
 extern "C" void PadSetHapticStreamOpen_nid_postfix(bool open) {

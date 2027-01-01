@@ -1,6 +1,7 @@
 #include "SceTypes.hpp"
 #include "prx/libScePad/include/Pad.hpp"
 #include "prx/libScePad/include/PadState.hpp"
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <cstddef>
@@ -86,6 +87,24 @@ static void TestDualSense(std::int32_t deviceId) {
     errno = 71;
     Require(scePadGetDeviceInfo(deviceId, reinterpret_cast<PadDeviceInfo*>(0x10)) == PAD_ERROR_INVALID_ARG);
     Require(errno == 71);
+}
+
+static void TestUsbDualSense(std::int32_t deviceId) {
+    std::array<std::uint8_t, sizeof(PadDeviceInfo)> bluetooth{};
+    std::array<std::uint8_t, sizeof(PadDeviceInfo)> usb{};
+    Require(scePadGetDeviceInfo(deviceId, reinterpret_cast<PadDeviceInfo*>(bluetooth.data())) == PAD_OK);
+    PadSetPortUsb_nid_postfix(1, true);
+    PadUsbDetectionState state{7};
+    Require(scePadGetUsbDetectionState(deviceId, &state) == PAD_OK && state.state == 0);
+    PadSetPortUsb_nid_postfix(0, true);
+    Require(scePadGetUsbDetectionState(deviceId, &state) == PAD_OK && state.state == 3);
+    Require(scePadGetDeviceInfo(deviceId, reinterpret_cast<PadDeviceInfo*>(usb.data())) == PAD_OK);
+    bluetooth[0] = 0;
+    bluetooth[0x16] = 3;
+    std::fill_n(bluetooth.begin() + 0x17, 4, std::uint8_t{2});
+    Require(usb == bluetooth);
+    PadSetPortUsb_nid_postfix(0, false);
+    PadSetPortUsb_nid_postfix(1, false);
 }
 
 static void TestIdleCount() {
@@ -194,6 +213,7 @@ int main() {
     for (const std::uint8_t value : vrUsb.values) Require(value == 0);
     Require(scePadGetDeviceId(handle, &deviceId) == PAD_OK && deviceId != -1);
     TestDualSense(deviceId);
+    TestUsbDualSense(deviceId);
     for (const std::int32_t unknown : {0, -1, handle, deviceId + 1, deviceId + PAD_MAX_CONTROLLERS}) TestUnknownDevice(unknown);
     TestIdleCount();
     PadSetPortConnected_nid_postfix(0, false);

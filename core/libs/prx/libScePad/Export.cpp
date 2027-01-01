@@ -214,9 +214,14 @@ int CopyAnswer(Answer* output, const Answer& answer) {
     return copied ? PAD_OK : PAD_ERROR_INVALID_ARG;
 }
 
+std::uint8_t ConnectType(int port) {
+    return Pad::IsUsb(port) ? PAD_CONNECT_TYPE_USB : PAD_CONNECT_TYPE_BLUETOOTH;
+}
+
 PadDeviceInfo DualSenseInfo(int deviceId, int port) {
     PadDeviceInfo info{};
-    info.busType = 1;
+    const bool usb = Pad::IsUsb(port);
+    info.busType = usb ? 0 : 1;
     info.reserved0[0] = 1;
     info.deviceId = deviceId;
     std::reverse_copy(std::begin(PAD_BD_ADDRESS), std::end(PAD_BD_ADDRESS), info.bluetoothAddress);
@@ -224,6 +229,10 @@ PadDeviceInfo DualSenseInfo(int deviceId, int port) {
     info.vendorId = 0x054c;
     info.productId = 0x0ce6;
     info.reserved2[1] = 1;
+    if (usb) {
+        info.reserved2[2] = 3;
+        std::fill_n(info.reserved2 + 3, 4, std::uint8_t{2});
+    }
     info.version = DUAL_SENSE_VERSION;
     info.capability = DUAL_SENSE_CAPABILITY;
     info.touchPixelDensity = 4486;
@@ -499,7 +508,7 @@ int APS5_VABI scePadGetInfo_nid_postfix(PadInfo* info) {
    slot.connectPort = static_cast<std::uint8_t>(port);
    slot.status = 1;
    slot.deviceType = PAD_DEVICE_TYPE_DUAL_SENSE;
-   slot.connectType = PAD_CONNECT_TYPE_BLUETOOTH;
+   slot.connectType = ConnectType(port);
    std::uint8_t mac[6];
    std::memcpy(mac, PAD_BD_ADDRESS, sizeof(mac));
    mac[5] = static_cast<std::uint8_t>(mac[5] + port);
@@ -561,7 +570,7 @@ int APS5_VABI scePadGetControllerBusType(int handle, int* busType) {
  if (busType == nullptr) return PAD_ERROR_INVALID_ARG;
  const int device = DeviceOf(handle);
  if (device != PAD_OK) return device;
- const int type = PAD_CONNECT_TYPE_BLUETOOTH;
+ const int type = ConnectType(PortOf(handle));
  const int savedErrno = errno;
  const bool copied = GuestCopyOut_nid_no_patch(busType, &type, sizeof(type));
  errno = savedErrno;
@@ -1336,8 +1345,9 @@ int APS5_VABI scePadSetLotusDisableIrKey(std::int32_t handle) {
 int APS5_VABI scePadGetUsbDetectionState(std::int32_t deviceId, PadUsbDetectionState* state) {
     if (!Pad::IsInitialized()) return PAD_ERROR_NOT_INITIALIZED;
     if (state == nullptr) return PAD_ERROR_INVALID_ARG;
-    if (PortOfDevice(deviceId) < 0) return PAD_ERROR_DEVICE_NOT_CONNECTED;
-    return CopyAnswer(state, PadUsbDetectionState{});
+    const int port = PortOfDevice(deviceId);
+    if (port < 0) return PAD_ERROR_DEVICE_NOT_CONNECTED;
+    return CopyAnswer(state, PadUsbDetectionState{Pad::IsUsb(port) ? 3 : 0});
 }
 
 int APS5_VABI scePadUiReadState(std::int32_t handle, PadUiData* data) {

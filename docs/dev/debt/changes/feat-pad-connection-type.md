@@ -1,0 +1,5 @@
+# libScePad
+
+## change [scePadGetParticularMode, scePadGetControllerBusType, scePadIsControllerUpdateRequired and scePadGetContainerIdInformation]
+
+- [scePadGetParticularMode, scePadGetControllerBusType, scePadIsControllerUpdateRequired and scePadGetContainerIdInformation](../../../core/libs/prx/libScePad/Export.cpp) (libScePad) - the console's answers are not measured; signatures, the 0x2004-byte container record and the bus values (USB 1, Bluetooth 2) come from [duaLib](https://github.com/WujekFoliarz/duaLib/blob/master/src/include/duaLib.h), which reimplements the PC `libScePad.dll`. The bus is USB when SDL lists the Sony controller of the port with a USB interface number, else Bluetooth, also for another maker's controller. No headset (state 0), no update required and an empty container id are reported (duaLib fills it on Windows only). A special handle and a disconnected port answer `DEVICE_NOT_CONNECTED`, as in duaLib. `scePadSetParticularMode` only stores its argument for the getter: duaLib exposes the Share and PS buttons with it, which is not modelled. The null check before the handle check follows the other pad queries

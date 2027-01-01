@@ -82,6 +82,18 @@ void stopRumble(SDL_GameController* controller) {
     if (SDL_GameControllerHasRumbleTriggers(controller) == SDL_TRUE) SDL_GameControllerRumbleTriggers(controller, 0, 0, 0);
 }
 
+std::optional<bool> SonyPadOnBluetooth(SDL_GameController* controller) {
+    const char* path = SDL_GameControllerPath(controller);
+    if (path == nullptr) return std::nullopt;
+    std::optional<bool> bluetooth;
+    SDL_hid_device_info* devices = SDL_hid_enumerate(0x054c, 0);
+    for (auto* device = devices; device != nullptr; device = device->next) {
+        if (device->path != nullptr && std::strcmp(device->path, path) == 0) bluetooth = device->interface_number == -1;
+    }
+    SDL_hid_free_enumeration(devices);
+    return bluetooth;
+}
+
 bool publishInputMapping(Pad::InputMappingStore& mappings, const std::string& titleId) {
     Pad::InputConfiguration configuration;
     std::string error;
@@ -202,12 +214,15 @@ void PadInput::openController(int deviceIndex) {
         }
     }
     enableSensors(slot);
+    const auto bluetooth = SonyPadOnBluetooth(gc);
+    PadSetPortUsb_nid_postfix(slot, bluetooth == false);
+    if (bluetooth.has_value()) APS5_LOG_OUT("Pad: the controller in slot %d is connected over %s", slot, *bluetooth ? "Bluetooth" : "USB");
     if (slot > 0) {
         PadPublishInputForPort_nid_postfix(slot, handOff(slot, slots[slot].state));
         PadSetPortConnected_nid_postfix(slot, true);
         UserServiceSetUserConnected_nid_postfix(slot, true);
     }
-    if (slot == 0) openHaptics(gc);
+    if (slot == 0 && bluetooth == true) openHaptics(gc);
 }
 
 void PadInput::enableSensors(int slot) {
@@ -289,13 +304,6 @@ void PadInput::openHaptics(SDL_GameController* controller) {
     if (controller == nullptr || SDL_GameControllerGetType(controller) != SDL_CONTROLLER_TYPE_PS5) return;
     const char* path = SDL_GameControllerPath(controller);
     if (path == nullptr) return;
-    bool bluetooth = false;
-    SDL_hid_device_info* devices = SDL_hid_enumerate(0x054c, 0);
-    for (auto* device = devices; device != nullptr; device = device->next) {
-        if (device->path != nullptr && std::strcmp(device->path, path) == 0) bluetooth = device->interface_number == -1;
-    }
-    SDL_hid_free_enumeration(devices);
-    if (!bluetooth) return;
     haptics = SDL_hid_open_path(path, 0);
     if (haptics == nullptr) {
         APS5_LOG_ERR("Pad: could not open the Bluetooth DualSense for haptics: %s", SDL_GetError());
@@ -349,6 +357,7 @@ void PadInput::closeController(int slot) {
     if (slot == 0) closeHaptics();
     if (slots[slot].controller == nullptr) return;
     controllerAssignment.Disconnect(slot);
+    PadSetPortUsb_nid_postfix(slot, false);
     if (slots[slot].microphoneMuted && SDL_GameControllerGetType(slots[slot].controller) == SDL_CONTROLLER_TYPE_PS5) {
         const auto effect = DualSenseMicrophone::MuteEffect(false);
         SDL_GameControllerSendEffect(slots[slot].controller, effect.data(), static_cast<int>(effect.size()));
