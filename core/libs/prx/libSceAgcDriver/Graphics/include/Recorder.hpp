@@ -656,6 +656,7 @@ public:
     struct OwnLabel {
         std::uint64_t value = 0;
         std::uint64_t mask = 0;
+        std::array<std::vector<std::uint32_t>, 2> sinceCovered;
     };
     static OwnLabel UnlandedOwnLabel(std::uint64_t address, std::size_t bytes, std::uint32_t queue);
     static bool WideLabelIn(std::uint64_t address, std::size_t bytes);
@@ -1321,6 +1322,9 @@ private:
     bool storedBytesLocked(std::uint64_t address, std::span<std::byte> bytes) const;
     OwnLabel unlandedOwnLabel(std::uint64_t address, std::size_t bytes, std::uint32_t queue) const;
     std::optional<LabelEntry> wideLabelDword(std::uint64_t dword) const;
+    static LabelEntry wideLabelEntry(const std::pair<const std::uint64_t, WideLabel>& label, std::uint64_t dword);
+    std::vector<std::uint32_t> valuesSinceOwn(std::uint64_t dword, std::uint32_t queue) const;
+    void coverLabel(const std::pair<const std::uint64_t, LabelEntry>& label);
     // Whether the in-flight batch with that serial has not signaled its fence (false when it is
     // not in flight any more): what makes a wait for it a real GPU wait (ThreadHookWaits).
     bool unsignaled(std::uint64_t serial) const;
@@ -1347,6 +1351,7 @@ private:
     // The queued entries (batch always null), by dword; a lookup on the noting queue's thread
     // prefers them (its newest store in program order), every other lookup sees `labels` alone.
     std::map<std::uint64_t, LabelEntry> queuedLabels;
+    std::multimap<std::uint64_t, LabelEntry> coveredLabels;
     std::multimap<std::uint64_t, WideLabel> wideLabels;
     std::uint64_t wideLabelBytes = 0;
     std::uint64_t wideLabelSequence = 0;

@@ -837,7 +837,10 @@ int APS5_VABI sceNpStrcpyToBuf(char* dst, std::size_t size, const char* src) {
 }
 
 int APS5_VABI sceNpStrncpyToBuf(char* dst, std::size_t size, const char* src, std::size_t maxLength) {
-    if (src == nullptr && maxLength == 0) return CopyToBuffer(dst, size, "", 0);
+    if (src == nullptr && maxLength == 0) {
+        if (size > 1) GuestFault_nid_no_patch(__func__);
+        return CopyToBuffer(dst, size, "", 0);
+    }
     if (src == nullptr) return NP_UTIL_ERROR_INVALID_ARGUMENT;
     if (size == 0) return NP_ERROR_BUFFER_TOO_SMALL;
     const std::size_t window = std::min(maxLength, size);
