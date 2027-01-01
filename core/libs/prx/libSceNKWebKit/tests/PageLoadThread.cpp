@@ -5,6 +5,7 @@
 #include <atomic>
 #include <list>
 #include <memory>
+#include <tuple>
 
 namespace {
 
@@ -63,6 +64,65 @@ void TestCallsOfAnotherThread() {
         }
         RequireText(TitleOf(shown), "Shown");
     }
+}
+
+struct ReachedSteps {
+    template <std::atomic<int> ReachedSteps::*kStep, typename... TArguments>
+    static void APS5_VABI Count(TArguments... arguments) {
+        ++(static_cast<ReachedSteps*>(const_cast<void*>(std::get<sizeof...(arguments) - 1>(std::tuple(arguments...))))->*kStep);
+    }
+
+    std::atomic<int> redirected{0};
+    std::atomic<int> failed{0};
+    std::atomic<int> broken{0};
+    std::atomic<int> finished{0};
+};
+
+void TestLoadsThatInterruptEachOther() {
+    server->Serve("moving.html", {RedirectTo("/moved-page.html")});
+    server->Serve("moved-page.html", {PageOf("<title>Moved</title>")});
+    server->Serve("cut.html", {PartOf("<title>Cut</title>x", false)});
+    server->Serve("last.html", {PageOf("<title>Last</title>")});
+    struct Case {
+        void (*load)(NetworkScene& scene);
+        std::atomic<int> ReachedSteps::*reaches;
+    };
+    constexpr Case cases[] = {
+        {[](NetworkScene& scene) { scene.Load("file:///page/in/b.html"); }, &ReachedSteps::finished},
+        {[](NetworkScene& scene) { scene.LoadURL("file:///page/in/b.html"); }, &ReachedSteps::finished},
+        {[](NetworkScene& scene) { scene.LoadURL("moving.html"); }, &ReachedSteps::redirected},
+        {[](NetworkScene& scene) { scene.LoadURL("cut.html"); }, &ReachedSteps::broken},
+        {[](NetworkScene& scene) { scene.Load("file:///page/in/missing.html"); }, &ReachedSteps::failed},
+    };
+    constexpr decltype(&WKPageCopyTitle) copies[] = {&WKPageCopyTitle, &WKPageCopyActiveURL, &WKPageCopyProvisionalURL, &WKPageCopyCommittedURL, &WKPageCopyPendingAPIRequestURL};
+    constexpr int kRounds = 12;
+    ReachedSteps steps;
+    NetworkScene scene;
+    WKPageNavigationClientV3 client{};
+    client.base = {3, &steps};
+    client.didReceiveServerRedirectForProvisionalNavigation = &ReachedSteps::Count<&ReachedSteps::redirected>;
+    client.didFailProvisionalNavigation = &ReachedSteps::Count<&ReachedSteps::failed>;
+    client.didFailNavigation = &ReachedSteps::Count<&ReachedSteps::broken>;
+    client.didFinishNavigation = &ReachedSteps::Count<&ReachedSteps::finished>;
+    WKPageSetPageNavigationClient(scene.page, &client.base);
+    std::atomic<bool> isDone{false};
+    std::thread caller([&] {
+        for (int round = 0; round < kRounds; ++round) {
+            for (const auto& [load, reaches] : cases) {
+                const int before = steps.*reaches;
+                load(scene);
+                do {
+                    for (const auto copy : copies) const Owned read(copy(scene.page));
+                } while (round % 3 && steps.*reaches == before);
+            }
+        }
+        scene.LoadURL("last.html");
+        isDone = true;
+    });
+    WaitUntil([&] { return isDone && TitleOf(scene) == "Last"; });
+    caller.join();
+    RunUntilIdle();
+    Require(AddressOf(Owned(WKPageCopyCommittedURL(scene.page))) == "last.html" && !Owned(WKPageCopyPendingAPIRequestURL(scene.page)).Get());
 }
 
 void TestStateClientOfAnotherThread() {
@@ -263,5 +323,5 @@ void TestEndsOnAnotherThread() {
 }  // namespace
 
 int main() {
-    RunNetworkTests({&TestCallsOfAnotherThread, &TestStateClientOfAnotherThread, &TestAnswersOfAnotherThread, &TestProcessSwapOfAnotherThread, &TestEndsOnAnotherThread});
+    RunNetworkTests({&TestCallsOfAnotherThread, &TestLoadsThatInterruptEachOther, &TestStateClientOfAnotherThread, &TestAnswersOfAnotherThread, &TestProcessSwapOfAnotherThread, &TestEndsOnAnotherThread});
 }

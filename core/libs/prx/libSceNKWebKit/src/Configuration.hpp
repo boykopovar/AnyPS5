@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -84,6 +85,7 @@ public:
     std::optional<float> customDeviceScaleFactor;
     bool isClosed = false;
     bool activeDOMObjectsAndAnimationsSuspended = false;
+    mutable std::mutex loadStateMutex;
     std::optional<std::u16string> title;
     Retained<URL> activeURL;
     Retained<URL> provisionalURL;

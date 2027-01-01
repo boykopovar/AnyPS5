@@ -35,6 +35,7 @@
 #include "prx/libSceNKWebKit/src/DomDocument.hpp"
 #include "prx/libSceNKWebKit/src/DomExportSupport.hpp"
 #include "prx/libSceNKWebKit/src/ElementAttributes.hpp"
+#include "prx/libSceNKWebKit/src/WebCoreSettings.hpp"
 #include "prx/libSceNKWebKit/src/WtfAtomString.hpp"
 
 #include <cmath>
@@ -201,6 +202,13 @@ void APS5_VABI _ZN7WebCore8Document10setCharsetERKN3WTF6StringE(Document* self, 
     Checked(charset, __func__);
     if (document.decoder) NotImplemented_nid_no_patch("WebCore::TextResourceDecoder::setEncoding");
     RequireNoPage(document, "WebCore::TextResourceDecoder::setEncoding");
+}
+
+String APS5_VABI _ZNK7WebCore8Document31defaultCharsetForLegacyBindingsEv(const Document* self) {
+    const Document& document = CheckedDocument(self, __func__);
+    if (!document.settings) NotImplemented_nid_no_patch(__func__);
+    const Settings& settings = Dom::Readable(static_cast<const Settings*>(document.settings), __func__);
+    return settings.values.defaultTextEncodingName;
 }
 
 String APS5_VABI _ZNK7WebCore8Document28characterSetWithUTF8FallbackEv(const Document* self) {

@@ -903,7 +903,6 @@ int APS5_VABI kevent_nid_postfix(int descriptor, const KernelEvent* changelist, 
         if (!GuestCopyIn_nid_no_patch(&limit, timeout, sizeof(limit))) {
             return PosixFailure(GUEST_EFAULT);
         }
-        timeout = &limit;
     }
     const auto queue = FindKqueue(descriptor);
     if (!queue) {
@@ -956,12 +955,12 @@ int APS5_VABI kevent_nid_postfix(int descriptor, const KernelEvent* changelist, 
     std::optional<std::uint64_t> deadline;
     bool poll = false;
     if (timeout != nullptr) {
-        if (timeout->tv_sec < 0 || timeout->tv_nsec < 0 || timeout->tv_nsec >= 1000000000LL) {
+        if (limit.tv_sec < 0 || limit.tv_nsec < 0 || limit.tv_nsec >= 1000000000LL) {
             return PosixFailure(GUEST_EINVAL);
         }
-        poll = timeout->tv_sec == 0 && timeout->tv_nsec == 0;
+        poll = limit.tv_sec == 0 && limit.tv_nsec == 0;
         if (!poll) {
-            deadline = ScanDeadline(*timeout);
+            deadline = ScanDeadline(limit);
         }
     }
     KernelEvent scratch[KQ_STACK_EVENTS];
