@@ -92,7 +92,7 @@ ArrayBufferContents LoadContents(const ArrayBufferContents* self, const char* fu
     const int savedErrno = errno;
     const bool ok = GuestCopyIn_nid_no_patch(&local, self, sizeof(local));
     errno = savedErrno;
-    if (!ok) throw std::invalid_argument(std::string(function) + " requires a readable ArrayBufferContents");
+    if (!ok) GuestFault_nid_no_patch(function);
     return local;
 }
 
@@ -100,23 +100,17 @@ void StoreContents(ArrayBufferContents* self, const ArrayBufferContents& local, 
     const int savedErrno = errno;
     const bool ok = GuestCopyOut_nid_no_patch(self, &local, sizeof(local));
     errno = savedErrno;
-    if (!ok) throw std::invalid_argument(std::string(function) + " requires a writable ArrayBufferContents");
+    if (!ok) GuestFault_nid_no_patch(function);
 }
 
 void Destroy(ArrayBufferContents& self) {
     if (SharedTask* destructor = LoadPacked<SharedTask>(self.destructor)) destructor->vptr->run(destructor, self.data);
 }
 
-void Reset(ArrayBufferContents& self) {
-    self.data = nullptr;
-    Deref(ExchangePacked<SharedTask>(self.destructor, nullptr));
-    Deref(ExchangePacked<SharedArrayBufferContents>(self.shared, nullptr));
-    self.sizeInBytes = 0;
-}
-
 void Clear(ArrayBufferContents* self, const char* function) {
     ArrayBufferContents local = LoadContents(self, function);
     Destroy(local);
+    local = LoadContents(self, function);
     local.data = nullptr;
     SharedTask* destructor = ExchangePacked<SharedTask>(local.destructor, nullptr);
     SharedArrayBufferContents* shared = ExchangePacked<SharedArrayBufferContents>(local.shared, nullptr);
@@ -173,6 +167,7 @@ void Destruct(ArrayBufferContents* self, const char* function) {
     ArrayBufferContents* contents = Checked(self, function);
     ArrayBufferContents local = LoadContents(contents, function);
     Destroy(local);
+    local = LoadContents(contents, function);
     SharedArrayBufferContents* shared = ExchangePacked<SharedArrayBufferContents>(local.shared, nullptr);
     SharedTask* destructor = ExchangePacked<SharedTask>(local.destructor, nullptr);
     StoreContents(contents, local, function);
