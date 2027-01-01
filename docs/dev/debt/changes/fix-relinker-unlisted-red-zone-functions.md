@@ -1,0 +1,5 @@
+# relinker
+
+## add Functional
+
+- In an image that has FDEs, `--frame-red-zone` also frames functions no FDE covers ([search](../../../core/relinker/codegen/src/x86/UnlistedFunctions.cpp)). Code between the FDEs and the known data is cut at int3 padding. Inside such a stretch a function starts at the target of a direct call and, after an exit, at `push rbp; mov rbp, rsp`, at an address that a RIP-relative `lea` loads or that the file stores in an aligned 8-byte word, and at a 16-byte aligned instruction that no branch of the stretch enters. The last rule does not apply after the start of a stretch with an indirect jump, whose targets are not known. Code that does not decode, holds an instruction that always faults in a title, or ends without an exit is left alone. A function can be taken for the end of the one before it when it is entered only by a jump from there or follows an indirect jump, has no frame pointer, and no address of it is seen. An image without any FDE is still not framed.

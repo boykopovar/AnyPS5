@@ -286,13 +286,16 @@ def lea_fixture(target, gap_bytes):
     return image, plt
 
 
-def red_zone_fixture(switch=False, gap_data=False, decodable_tail=False):
+def red_zone_fixture(switch=False, gap_data=False, decodable_tail=False, listed=True):
     leaf = FUNCTION + 0x40 if switch else FUNCTION
-    functions = ([(FUNCTION, len(SWITCH))] if switch else []) + ([(EARLY_FUNCTION, FUNCTION_SIZE)] if gap_data else []) + [(leaf, 0x20)]
+    functions = ([(FUNCTION, len(SWITCH))] if switch else []) + ([(EARLY_FUNCTION, FUNCTION_SIZE)] if gap_data else []) + [(leaf, 0x20 if listed else FUNCTION_SIZE)]
     image, plt = fixture(gap=0x80, functions=functions)
     if switch:
         image[FUNCTION:FUNCTION + len(SWITCH)] = SWITCH
-    image[leaf:leaf + len(RED_ZONE_LEAF)] = RED_ZONE_LEAF
+    if listed:
+        image[leaf:leaf + len(RED_ZONE_LEAF)] = RED_ZONE_LEAF
+    else:
+        image[leaf:leaf + 0x40] = b"\xc3".ljust(0x10, b"\xcc") + RED_ZONE_LEAF.ljust(0x30, b"\xcc")
     if gap_data:
         image[EARLY_FUNCTION + 0x20:EARLY_FUNCTION + 0x20 + len(OVERLONG)] = OVERLONG
     if decodable_tail:
@@ -443,6 +446,9 @@ def main():
             run(relinker, work, "sce-red-zone-" + name, red_zone_fixture(switch, gap_data), flags=["--windows", "--frame-red-zone"],
                 expected_output=red_zone_framed(2 if switch or gap_data else 1))
             assert red_zone_record(work / ("sce-red-zone-" + name + ".out")) == (1, 0, 0), name
+        run(relinker, work, "sce-red-zone-unlisted", red_zone_fixture(listed=False), flags=["--windows", "--frame-red-zone"],
+            expected_output=red_zone_framed(2))
+        assert red_zone_record(work / "sce-red-zone-unlisted.out") == (1, 0, 0)
         run(relinker, work, "sce-red-zone-without-framing", red_zone_fixture(False, False), flags=["--windows"])
         assert red_zone_record(work / "sce-red-zone-without-framing.out") is None
         run(relinker, work, "sce-red-zone-jump-table-to-intel", red_zone_fixture(switch=True, decodable_tail=True),

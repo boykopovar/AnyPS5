@@ -2,7 +2,7 @@
 
 ## change function bounds come from the executable's
 
-- In `--frame-red-zone`, function bounds come from the executable's `.eh_frame` FDEs: each function is decoded from its FDE start to its FDE end, or to int3 padding or a relative jump table before it, and the relinker stops with an error when the executable has none. Code outside every FDE, such as a function without unwind information, is not framed, nor is a function whose FDE holds a jump table ([framer](../../../core/relinker/codegen/src/x86/RedZoneFramer.cpp)).
+- In `--frame-red-zone`, function bounds come from the executable's `.eh_frame` FDEs: each function is decoded from its FDE start to its FDE end, or to int3 padding or a relative jump table before it, and the relinker stops with an error when the executable has none. Code outside every FDE is framed only where the [function search](../../../core/relinker/codegen/src/x86/UnlistedFunctions.cpp) finds a whole function; a function whose FDE holds a jump table is not framed ([framer](../../../core/relinker/codegen/src/x86/RedZoneFramer.cpp)).
 
 ## add Functional
 

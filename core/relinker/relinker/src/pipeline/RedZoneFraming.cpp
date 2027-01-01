@@ -1,5 +1,6 @@
 #include <relinker/pipeline/RedZoneFraming.hpp>
 #include <relinker/analysis/UnusedNidFilter/EhFrameReader.hpp>
+#include <codegen/x86/UnlistedFunctions.hpp>
 #include <io/BufferUtils.hpp>
 #include <algorithm>
 #include <iterator>
@@ -22,6 +23,11 @@ std::vector<Codegen::RedZoneDisplacement> FrameImageRedZone(std::vector<std::uin
         ++coverage.ImagesWithoutBounds;
         message("Red-zone framing: " + label + " has no function bounds in .eh_frame and is not framed\n");
         return {};
+    }
+    const auto unlisted = Codegen::FindUnlistedFunctions(bytes, codeSegments, functions, tables);
+    if (!unlisted.empty()) {
+        message("Red-zone framing: " + std::to_string(unlisted.size()) + " functions found in code that .eh_frame does not list in " + label + '\n');
+        functions.insert(functions.end(), unlisted.begin(), unlisted.end());
     }
     Codegen::RedZoneFrameReport report;
     std::vector<Codegen::RedZoneDisplacement> displacements;
