@@ -137,6 +137,22 @@ int main() {
     Require(ecma->decimalInShortestLow == -6);
     Require(ecma->decimalInShortestHigh == 21);
 
+    const DoubleToStringConverter* css = _ZN3WTF17double_conversion23DoubleToStringConverter12CSSConverterEv();
+    Require(css != nullptr);
+    Require(css == _ZN3WTF17double_conversion23DoubleToStringConverter12CSSConverterEv());
+    Require(css->flags == 9);
+    Require(std::string_view(css->infinitySymbol) == "infinity");
+    Require(std::string_view(css->nanSymbol) == "NaN");
+    Require(css->exponentCharacter == 'e');
+    Require(css->decimalInShortestLow == -6);
+    Require(css->decimalInShortestHigh == 21);
+    Require(css->maxLeadingPaddingZeroesInPrecisionMode == 6);
+    Require(css->maxTrailingPaddingZeroesInPrecisionMode == 0);
+
+    Require(FormatExponential(css, std::numeric_limits<double>::infinity(), -1) == "infinity");
+    Require(FormatExponential(css, -std::numeric_limits<double>::infinity(), -1) == "-infinity");
+    Require(FormatExponential(css, std::numeric_limits<double>::quiet_NaN(), -1) == "NaN");
+
     Require(FormatExponential(ecma, 3.1415, -1) == "3.1415e+0");
     Require(FormatExponential(ecma, 3.1415, 0) == "3e+0");
     Require(FormatExponential(ecma, 3.1415, 3) == "3.142e+0");

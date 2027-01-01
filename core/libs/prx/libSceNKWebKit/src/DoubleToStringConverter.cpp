@@ -156,6 +156,21 @@ _ZN3WTF17double_conversion23DoubleToStringConverter19EcmaScriptConverterEv() {
     return &converter;
 }
 
+const DoubleToStringConverter* APS5_VABI
+_ZN3WTF17double_conversion23DoubleToStringConverter12CSSConverterEv() {
+    static constexpr DoubleToStringConverter converter{
+        kUniqueZero | kEmitPositiveExponentSign,
+        "infinity",
+        "NaN",
+        'e',
+        -6,
+        21,
+        6,
+        0,
+    };
+    return &converter;
+}
+
 bool APS5_VABI
 _ZNK3WTF17double_conversion23DoubleToStringConverter13ToExponentialEdiPNS0_13StringBuilderE(
     const DoubleToStringConverter* self,
