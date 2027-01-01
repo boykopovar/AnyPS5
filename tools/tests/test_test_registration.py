@@ -812,6 +812,24 @@ class ScriptRegistrationTests(unittest.TestCase):
                 workflow = f"jobs:\n  t:\n    steps:\n      - shell: bash\n        run: {json.dumps(command)}\n"
                 self.assertEqual(self.unrun({".github/workflows/ci.yml": workflow, script: ""}), [script])
 
+    def test_workflow_yaml_redirections_preserve_non_shell_whitespace(self):
+        script = "tools/tests/test_a.py"
+        for character in ("\r", "\v", "\f", "\xa0"):
+            for command, missing in ((f"python3 >out{character} {script}", []),
+                                     (f"python3 >{character} {script}", []),
+                                     (f"python3 >out{character}{script}", [script])):
+                with self.subTest(command=command):
+                    workflow = f"jobs:\n  t:\n    steps:\n      - shell: bash\n        run: {json.dumps(command)}\n"
+                    self.assertEqual(self.unrun({".github/workflows/ci.yml": workflow, script: ""}), missing)
+
+    def test_workflow_yaml_continuations_preserve_comment_boundaries(self):
+        script = "tools/tests/test_a.py"
+        for prefix, missing in (("echo x\\\n# note; ", []), ("echo x\\\n # note; ", [script]),
+                                ("echo \\\n# note; ", [script]), ("# note\\\n", [])):
+            with self.subTest(prefix=prefix):
+                workflow = f"jobs:\n  t:\n    steps:\n      - shell: bash\n        run: {json.dumps(prefix + 'python3 ' + script)}\n"
+                self.assertEqual(self.unrun({".github/workflows/ci.yml": workflow, script: ""}), missing)
+
     def test_workflow_keyword_filters_register_explicit_paths(self):
         script = "tools/tests/test_a.py"
         for runner in ("pytest", "unittest"):
@@ -1494,9 +1512,63 @@ class ScriptClassSelectionTests(unittest.TestCase):
                     self.assertEqual(self.unselected({".github/workflows/ci.yml": workflow, script: cases}),
                                      {script: missing})
 
+    def test_unittest_explicit_methods_ignore_keyword_filters(self):
+        script = "tools/tests/test_a.py"
+        for selectors, missing in (("ATests.test_a BTests.test_b", []),
+                                   ("ATests.test_a BTests", ["BTests"]),
+                                   ("ATests BTests.test_b", ["ATests"]),
+                                   ("ATests BTests", ["ATests", "BTests"])):
+            for arguments in (f"{selectors} -k missing", f"-k missing {selectors}"):
+                registrations = {
+                    ".github/workflows/ci.yml": f"jobs:\n  t:\n    steps:\n      - run: python3 {script} {arguments}\n",
+                    "CMakeLists.txt": f"add_test(NAME a COMMAND python3 {self.SCRIPT} {arguments})\n",
+                }
+                for name, content in registrations.items():
+                    with self.subTest(arguments=arguments, registration=name):
+                        self.assertEqual(self.unselected({name: content, script: self.CASES}),
+                                         {script: missing} if missing else {})
+
+    def test_unittest_explicit_methods_keep_incomplete_class_coverage(self):
+        script = "tools/tests/test_a.py"
+        more_methods = self.CASES.replace("    def test_a(self):", "    def test_extra(self):\n        pass\n    def test_a(self):")
+        inherited = more_methods.replace("ATests(unittest.TestCase)", "ATests(ExternalMixin, unittest.TestCase)")
+        inherited = inherited.replace("import unittest", "import unittest\nfrom external import ExternalMixin")
+        for cases, selectors in ((more_methods, "ATests.test_a BTests.test_b"),
+                                 (inherited, "ATests.test_a ATests.test_extra BTests.test_b")):
+            arguments = f"{selectors} -k missing"
+            registrations = {
+                ".github/workflows/ci.yml": f"jobs:\n  t:\n    steps:\n      - run: python3 {script} {arguments}\n",
+                "CMakeLists.txt": f"add_test(NAME a COMMAND python3 {self.SCRIPT} {arguments})\n",
+            }
+            for name, content in registrations.items():
+                with self.subTest(cases=cases, registration=name):
+                    self.assertEqual(self.unselected({name: content, script: cases}), {script: ["ATests"]})
+
+    def test_workflow_pytest_simple_keyword_filters_preserve_known_coverage(self):
+        script = "tools/tests/test_a.py"
+        cases = self.CASES.replace("    def test_a(self):", "    def test_extra(self):\n        pass\n    def test_a(self):")
+        for options, missing, scoped_missing in (("-k ''", [], ["BTests"]), ("-k=", [], ["BTests"]),
+                                                 ("-k ' '", [], ["BTests"]),
+                                                 ("-k ATests", ["BTests"], ["BTests"]),
+                                                 ("-kATests", ["BTests"], ["BTests"]),
+                                                 ("-k=ATests", ["BTests"], ["BTests"]),
+                                                 ("-k atests", ["BTests"], ["BTests"]),
+                                                 ("-k ATe", ["BTests"], ["BTests"]),
+                                                 ("-k extra", ["ATests", "BTests"], ["ATests", "BTests"]),
+                                                 ("-k missing", ["ATests", "BTests"], ["ATests", "BTests"]),
+                                                 ("-k ATests -k BTests", ["ATests"], ["ATests", "BTests"]),
+                                                 ("-k 'ATests or BTests' -k ATests", ["BTests"], ["BTests"]),
+                                                 ("-k ATests -k ''", [], ["BTests"])):
+            for arguments, expected in ((f"{script} {options}", missing), (f"{options} {script}", missing),
+                                         (f"{script}::ATests {options}", scoped_missing)):
+                with self.subTest(arguments=arguments):
+                    workflow = f"jobs:\n  t:\n    steps:\n      - run: python3 -m pytest {arguments}\n"
+                    self.assertEqual(self.unselected({".github/workflows/ci.yml": workflow, script: cases}),
+                                     {script: expected} if expected else {})
+
     def test_workflow_pytest_keyword_filters_keep_class_coverage_partial(self):
         script = "tools/tests/test_a.py"
-        for options in ("-k ATests", "-k 'ATests and not BTests'", "-kATests", "-k=ATests", "-k 'ATests or BTests'"):
+        for options in ("-k 'ATests and not BTests'", "-k 'ATests or BTests'", "-k 'not BTests'"):
             for arguments in (f"{script} {options}", f"{options} {script}", f"{script}::ATests {options}"):
                 with self.subTest(arguments=arguments):
                     workflow = f"jobs:\n  t:\n    steps:\n      - run: python3 -m pytest {arguments}\n"
