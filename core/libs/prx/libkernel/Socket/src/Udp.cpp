@@ -453,6 +453,30 @@ Forwarded ForwardsFor(int descriptor) {
     const int family = forwards == nullptr ? 0 : forwards->family(descriptor);
     return family == 0 ? Forwarded{} : Forwarded{forwards, family};
 }
+std::shared_ptr<Socket> Borrow(int descriptor) {
+    {
+        std::lock_guard lock(socketsMutex);
+        const auto found = sockets.find(descriptor);
+        if (found != sockets.end()) return found->second;
+    }
+    std::shared_ptr<void> owner;
+    std::uintptr_t native = 0;
+    if (!KernelFindSocketNative_nid_no_patch(descriptor, &owner, &native)) return nullptr;
+    int type = 0;
+    socklen_t length = sizeof(type);
+    if (::getsockopt(static_cast<NativeSocket>(native), SOL_SOCKET, SO_TYPE, reinterpret_cast<char*>(&type), &length) != 0)
+        throw std::runtime_error("kevent: reading the type of socket " + std::to_string(descriptor) + " failed, guest errno " + std::to_string(NativeError()));
+    const unsigned shut = static_cast<const KernelSocketPoll::NativeOwner*>(owner.get())->shutdownFlags.load();
+    auto borrowed = std::make_unique<Socket>(Invalid, ForwardsFor(descriptor).family, type);
+    std::shared_ptr<Socket> socket(borrowed.release(), [owner](Socket* view) {
+        view->value = Invalid;
+        delete view;
+    });
+    socket->value = static_cast<NativeSocket>(native);
+    socket->receiveShut = (shut & KernelSocketPoll::ReceiveShut) != 0;
+    socket->sendShut = (shut & KernelSocketPoll::SendShut) != 0;
+    return socket;
+}
 std::shared_ptr<Socket> Lookup(int descriptor) {
     std::lock_guard lock(socketsMutex);
     const auto found = sockets.find(descriptor);
@@ -847,6 +871,7 @@ bool GuestSockets::WaitAny(const std::vector<Interest>& interests, std::uint64_t
     std::vector<WSAPOLLFD> entries;
     constexpr SHORT ReadMask = POLLRDNORM;
     constexpr SHORT WriteMask = POLLWRNORM;
+    std::vector<Interest> unheld;
     bool pipes = false;
 #else
     std::vector<pollfd> entries;
@@ -859,7 +884,7 @@ bool GuestSockets::WaitAny(const std::vector<Interest>& interests, std::uint64_t
             const auto found = sockets.find(interest.descriptor);
             if (found == sockets.end()) {
 #ifdef _WIN32
-                pipes = true;
+                unheld.push_back(interest);
 #else
                 entries.push_back({interest.descriptor, interest.write ? WriteMask : ReadMask, 0});
 #endif
@@ -869,6 +894,16 @@ bool GuestSockets::WaitAny(const std::vector<Interest>& interests, std::uint64_t
             entries.push_back({found->second->value, interest.write ? WriteMask : ReadMask, 0});
         }
     }
+#ifdef _WIN32
+    for (const auto& interest : unheld) {
+        if (auto socket = Borrow(interest.descriptor)) {
+            entries.push_back({socket->value, interest.write ? WriteMask : ReadMask, 0});
+            held.push_back(std::move(socket));
+        } else {
+            pipes = true;
+        }
+    }
+#endif
     entries.push_back({waker, ReadMask, 0});
     std::uint64_t remaining = 0;
     if (deadlineNanos != 0) {
@@ -900,9 +935,12 @@ bool GuestSockets::WaitAny(const std::vector<Interest>& interests, std::uint64_t
 }
 
 std::intptr_t GuestSockets::NativeDescriptor(int descriptor) {
-    std::lock_guard lock(socketsMutex);
-    const auto found = sockets.find(descriptor);
-    return found == sockets.end() ? -1 : static_cast<std::intptr_t>(found->second->value);
+    const auto socket = Borrow(descriptor);
+    return socket ? static_cast<std::intptr_t>(socket->value) : -1;
+}
+
+bool GuestSockets::IsSocket(int descriptor) {
+    return static_cast<bool>(Borrow(descriptor));
 }
 
 bool GuestSockets::IsOpen(int descriptor) {
@@ -910,34 +948,20 @@ bool GuestSockets::IsOpen(int descriptor) {
     return sockets.contains(descriptor);
 }
 int GuestSockets::Family(int descriptor) {
-    std::lock_guard lock(socketsMutex);
-    const auto found = sockets.find(descriptor);
-    return found == sockets.end() ? -1 : found->second->family;
+    const auto socket = Borrow(descriptor);
+    return socket ? socket->family : -1;
 }
 int GuestSockets::Type(int descriptor) {
-    std::lock_guard lock(socketsMutex);
-    const auto found = sockets.find(descriptor);
-    return found == sockets.end() ? -1 : found->second->type;
+    const auto socket = Borrow(descriptor);
+    return socket ? socket->type : -1;
 }
 bool GuestSockets::Listening(int descriptor) {
-    std::shared_ptr<Socket> socket;
-    {
-        std::lock_guard lock(socketsMutex);
-        const auto found = sockets.find(descriptor);
-        if (found == sockets.end()) return false;
-        socket = found->second;
-    }
-    return Listening(*socket);
+    const auto socket = Borrow(descriptor);
+    return socket && Listening(*socket);
 }
 bool GuestSockets::Sendable(int descriptor) {
-    std::shared_ptr<Socket> socket;
-    {
-        std::lock_guard lock(socketsMutex);
-        const auto found = sockets.find(descriptor);
-        if (found == sockets.end()) return false;
-        socket = found->second;
-    }
-    return socket->type == 2 || PeerConnected(*socket);
+    const auto socket = Borrow(descriptor);
+    return socket && (socket->type == 2 || PeerConnected(*socket));
 }
 
 extern "C" bool GuestSocketIsOpen_nid_no_patch(int descriptor) {
@@ -953,7 +977,9 @@ extern "C" int KernelReserveSocketNumber_nid_no_patch(std::uintptr_t native) {
 
 extern "C" void KernelReleaseSocketNumber_nid_no_patch(int number) {
     File::ForgetDescriptor(number);
-    ReleaseNumber(number);
+    MarkReleasing(number);
+    EqueueDescriptorClosed(number);
+    ReleaseMarkedNumber(number);
 }
 
 extern "C" void KernelSetSocketForwards_nid_no_patch(const KernelSocketPoll::Forwards* forwards) {
@@ -2082,12 +2108,7 @@ std::int64_t NextDatagramSize(const Socket& socket, std::int64_t queued) {
 }
 
 bool GuestSockets::Ready(int descriptor, bool write, std::int64_t* data, bool* eof) {
-    std::shared_ptr<Socket> socket;
-    {
-        std::lock_guard lock(socketsMutex);
-        const auto found = sockets.find(descriptor);
-        if (found != sockets.end()) socket = found->second;
-    }
+    const auto socket = Borrow(descriptor);
     if (!socket && !write) return PipeReadState(descriptor, data, eof) && (*data > 0 || *eof);
     if (!socket) {
         bool writable = false;
