@@ -232,6 +232,7 @@ static std::int64_t NativeWrite(int fd, const void* buf, std::size_t n) {
         return -1;
     }
     const bool parts = NativeTransfersInParts(handle, n, "sceKernelWrite");
+    if (File::RefusesConsoleSource(fd, handle, buf, n)) return -1;
     std::size_t done = 0;
     do {
         const auto part = parts ? File::TransferPartBytes(n, done) : n;

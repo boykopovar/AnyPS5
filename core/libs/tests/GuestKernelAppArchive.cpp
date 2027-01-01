@@ -1035,11 +1035,7 @@ std::int64_t MappingPartialRead(const char* path) {
         Check(read == 77 && std::memcmp(bytes + MapPage - 77, AppArchiveFixture::Pattern(77).data(), 77) == 0);
         Check(sceKernelLseek(fd, 0, 1) == read);
     } else {
-#ifdef _WIN32
-        Check(read == static_cast<std::int64_t>(SCE_KERNEL_ERROR_EINVAL));
-#else
         Check(read == static_cast<std::int64_t>(SCE_KERNEL_ERROR_EFAULT));
-#endif
         Check(sceKernelLseek(fd, 0, 1) == 0);
     }
     Check(sceKernelClose(fd) == 0 && munmap_nid_postfix(mapping.address, MapPage * 2) == 0);
@@ -1478,7 +1474,7 @@ void Mappings(const std::filesystem::path& root) {
     const auto archivePartial = MappingPartialRead(("/app0/Mapped/" + std::to_string(BigSize) + ".bin").c_str());
     const auto plainPartial = MappingPartialRead(("/app0/Reference/" + std::to_string(BigSize) + ".bin").c_str());
 #ifdef _WIN32
-    Check(archivePartial == 77 && plainPartial == static_cast<std::int64_t>(SCE_KERNEL_ERROR_EINVAL));
+    Check(archivePartial == 77 && plainPartial == static_cast<std::int64_t>(SCE_KERNEL_ERROR_EFAULT));
 #else
     Check(archivePartial == plainPartial);
 #endif

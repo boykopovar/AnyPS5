@@ -1,4 +1,5 @@
 #include "prx/libSceNKWebKitRequirements/include/Sqlite.hpp"
+#include "prx/libc/include/AppArchive.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 
@@ -13,6 +14,7 @@
 #include <limits>
 #include <new>
 #include <string>
+#include <system_error>
 #include <vector>
 
 #ifdef _WIN32
@@ -39,7 +41,7 @@ int ForwardVfs(sqlite3_vfs* vfs, TArgs... arguments) {
 int GuestFullPathname(sqlite3_vfs* vfs, const char* name, int size, char* result) {
     auto* native = NativeVfs(vfs);
     try {
-        const auto host = ResolvePath_nid_no_patch(name).u8string();
+        const auto host = ResolveArchivedPath_nid_no_patch(name).u8string();
         return native->xFullPathname(native, reinterpret_cast<const char*>(host.c_str()), size, result);
     } catch (const std::bad_alloc&) {
         return SQLITE_NOMEM;
@@ -48,10 +50,74 @@ int GuestFullPathname(sqlite3_vfs* vfs, const char* name, int size, char* result
     }
 }
 
+struct ArchiveFile : sqlite3_file {
+    AppArchiveNode node;
+};
+
+int ArchiveRead(sqlite3_file* file, void* buffer, int amount, sqlite3_int64 offset) {
+    const auto& node = static_cast<ArchiveFile*>(file)->node;
+    try {
+        const auto read = AppArchiveRead_nid_no_patch(node.Handle, offset, buffer, amount);
+        if (read == static_cast<std::uint64_t>(amount)) return SQLITE_OK;
+        std::memset(static_cast<char*>(buffer) + read, 0, amount - read);
+        return SQLITE_IOERR_SHORT_READ;
+    } catch (const std::bad_alloc&) {
+        return SQLITE_IOERR_NOMEM;
+    } catch (...) {
+        return SQLITE_IOERR_READ;
+    }
+}
+
+const sqlite3_io_methods ArchiveMethods{
+    1,
+    [](sqlite3_file* file) { file->pMethods = nullptr; return SQLITE_OK; },
+    ArchiveRead,
+    [](sqlite3_file*, const void*, int, sqlite3_int64) { return SQLITE_READONLY; },
+    [](sqlite3_file*, sqlite3_int64) { return SQLITE_READONLY; },
+    [](sqlite3_file*, int) { return SQLITE_OK; },
+    [](sqlite3_file* file, sqlite3_int64* size) {
+        *size = static_cast<sqlite3_int64>(static_cast<ArchiveFile*>(file)->node.Size);
+        return SQLITE_OK;
+    },
+    [](sqlite3_file*, int) { return SQLITE_OK; },
+    [](sqlite3_file*, int) { return SQLITE_OK; },
+    [](sqlite3_file*, int* reserved) { *reserved = 0; return SQLITE_OK; },
+    [](sqlite3_file*, int, void*) { return SQLITE_NOTFOUND; },
+    [](sqlite3_file*) { return 0; },
+    [](sqlite3_file*) { return SQLITE_IOCAP_IMMUTABLE; },
+};
+
+bool PendingSidecar(std::filesystem::path sidecar, const char* suffix) {
+    sidecar += suffix;
+    AppArchiveNode node{};
+    if (AppArchiveOnly_nid_no_patch(sidecar)) return AppArchiveLookup_nid_no_patch(sidecar, &node) && node.Size != 0;
+    std::error_code error;
+    const auto size = std::filesystem::file_size(sidecar, error);
+    return !error && size != 0;
+}
+
 int GuestFileOpen(sqlite3_vfs* vfs, sqlite3_filename name, sqlite3_file* file, int flags, int* outFlags) {
     auto* native = NativeVfs(vfs);
     int openedFlags = 0;
     int* actualFlags = outFlags ? outFlags : &openedFlags;
+    if (name && (flags & SQLITE_OPEN_MAIN_DB)) {
+        try {
+            const std::filesystem::path host(std::u8string(name, name + std::strlen(name)));
+            if (AppArchiveOnly_nid_no_patch(host)) {
+                AppArchiveNode node{};
+                if (!AppArchiveLookup_nid_no_patch(host, &node) || node.Directory ||
+                    node.Size > std::numeric_limits<sqlite3_int64>::max()) return SQLITE_CANTOPEN;
+                if (PendingSidecar(host, "-wal") || PendingSidecar(host, "-journal")) return SQLITE_CANTOPEN;
+                new (file) ArchiveFile{{&ArchiveMethods}, node};
+                *actualFlags = (flags & ~(SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE)) | SQLITE_OPEN_READONLY;
+                return SQLITE_OK;
+            }
+        } catch (const std::bad_alloc&) {
+            return SQLITE_NOMEM;
+        } catch (...) {
+            return SQLITE_CANTOPEN;
+        }
+    }
     const int result = native->xOpen(native, name, file, flags, actualFlags);
     if (result != SQLITE_OK || !name || !(flags & SQLITE_OPEN_MAIN_DB) || !(*actualFlags & SQLITE_OPEN_READWRITE)) {
         return result;
@@ -80,7 +146,7 @@ int RegisterGuestVfs() {
     if (!native) return SQLITE_CANTOPEN;
     static sqlite3_vfs guest{};
     guest.iVersion = native->iVersion >= 2 && native->xCurrentTimeInt64 ? 2 : 1;
-    guest.szOsFile = native->szOsFile;
+    guest.szOsFile = std::max(native->szOsFile, static_cast<int>(sizeof(ArchiveFile)));
     guest.mxPathname = native->mxPathname;
     guest.zName = native->zName;
     guest.pAppData = native;

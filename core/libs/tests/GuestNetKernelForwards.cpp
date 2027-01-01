@@ -190,6 +190,23 @@ static Stream OpenStream(bool net, std::uint32_t peerCapacity = 16, int family =
     return stream;
 }
 
+static void CheckLingerClose(bool net) {
+    for (const bool reset : {true, false}) {
+        for (const bool kernelClose : {true, false}) {
+            const auto stream = OpenStream(net);
+            const std::array<int, 2> linger{reset ? 1 : 0, 0};
+            Require(setsockopt_nid_postfix(stream.client, 0xffff, 0x80, linger.data(), sizeof(linger)) == 0);
+            Require((kernelClose ? close_nid_postfix(stream.client) : Close(net, stream.client)) == 0);
+            GuestPollDescriptor entry{stream.accepted, 0x0001, 0};
+            Require(poll_nid_postfix(&entry, 1, 2000) == 1);
+            char byte = 0;
+            if (reset) Require(Failed(recv_nid_postfix(stream.accepted, &byte, 1, 0), 54));
+            else Require(recv_nid_postfix(stream.accepted, &byte, 1, 0) == 0);
+            Require(Close(net, stream.accepted) == 0 && Close(net, stream.listener) == 0);
+        }
+    }
+}
+
 static void CheckStreamWaitAll(bool net) {
     const int unconnected = Open(net, 1);
     char unused = 0;
@@ -308,6 +325,58 @@ static void CheckUnknownDescriptor() {
     Require(Failed(recvfrom_nid_postfix(unknown, &byte, 1, 0, nullptr, nullptr), 9));
 }
 
+static void CheckReadiness(int descriptor, short expectedPoll, bool expectedReadable, bool expectedWritable) {
+    constexpr short Requested = 0x0045;
+    GuestPollDescriptor entry{descriptor, Requested, 0};
+    for (int attempt = 0; attempt < 200; ++attempt) {
+        Require(poll_nid_postfix(&entry, 1, 0) >= 0);
+        if (entry.revents == expectedPoll) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    Require(entry.revents == expectedPoll);
+    std::array<std::uint64_t, 16> readable{};
+    std::array<std::uint64_t, 16> writable{};
+    const auto word = static_cast<std::size_t>(descriptor / 64);
+    const std::uint64_t bit = std::uint64_t{1} << (descriptor % 64);
+    readable[word] = bit;
+    writable[word] = bit;
+    const std::int64_t immediate[2]{};
+    Require(select_nid_postfix(descriptor + 1, readable.data(), writable.data(), nullptr, immediate) == static_cast<int>(expectedReadable) + static_cast<int>(expectedWritable));
+    Require(((readable[word] & bit) != 0) == expectedReadable && ((writable[word] & bit) != 0) == expectedWritable);
+}
+
+static void CheckClosedStreamReadiness(bool net) {
+    constexpr short Out = 0x0004;
+    constexpr short HangUp = 0x0010;
+    constexpr short In = 0x0041;
+    const auto check = [net](auto change, short expectedPoll, bool readable) {
+        const auto stream = OpenStream(net);
+        change(stream);
+        CheckReadiness(stream.accepted, expectedPoll, readable, true);
+        Close(net, stream.accepted);
+        Close(net, stream.client);
+        Close(net, stream.listener);
+    };
+    check([](const auto&) {}, Out, false);
+    check([](const auto& stream) { Require(shutdown_nid_postfix(stream.client, 1) == 0); }, In | Out, true);
+    check([net](const auto& stream) { Require(Close(net, stream.client) == 0); }, In | Out, true);
+    check([](const auto& stream) { Require(send_nid_postfix(stream.client, "x", 1, 0) == 1 && shutdown_nid_postfix(stream.client, 1) == 0); }, In | Out, true);
+    check([](const auto& stream) { Require(shutdown_nid_postfix(stream.accepted, 1) == 0); }, Out, false);
+    check([](const auto& stream) { Require(shutdown_nid_postfix(stream.accepted, 0) == 0); }, In | Out, true);
+    check([](const auto& stream) { Require(shutdown_nid_postfix(stream.accepted, 2) == 0); }, In | HangUp, true);
+    check([](const auto& stream) { Require(shutdown_nid_postfix(stream.client, 1) == 0 && shutdown_nid_postfix(stream.accepted, 1) == 0); }, In | HangUp, true);
+#ifdef _WIN32
+    const int listener = Open(net, 1);
+    const int refused = Open(net, 1);
+    std::array<unsigned char, 16> address{16, 2, 0, 0, 127, 0, 0, 1};
+    std::uint32_t size = address.size();
+    Require(bind_nid_postfix(listener, address.data(), size) == 0 && getsockname_nid_postfix(listener, address.data(), &size) == 0 && Close(net, listener) == 0);
+    Require(Failed(connect_nid_postfix(refused, address.data(), size), 61));
+    CheckReadiness(refused, In | HangUp, true, true);
+    Require(Close(net, refused) == 0);
+#endif
+}
+
 static void CheckConnectedDatagramTransfer(bool net) {
     const int receiver = Open(net, 2);
     const int sender = Open(net, 2);
@@ -401,9 +470,11 @@ int main() {
         CheckDatagram(net);
         CheckArguments(net);
         CheckStreamWaitAll(net);
+        CheckLingerClose(net);
         CheckShutdownPoll(net, 1);
         CheckShutdownPoll(net, 0);
         CheckPollIgnoringEof(net);
+        CheckClosedStreamReadiness(net);
         CheckConnectedDatagramTransfer(net);
         CheckStreamTransfer(net);
         CheckFileAndMessageCalls(net);
