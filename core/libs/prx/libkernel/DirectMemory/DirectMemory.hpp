@@ -40,6 +40,7 @@ void DirectMemoryWakeReleaseClaims();
 void CreateDirectMemoryBacking(int64_t start, size_t len);
 bool QueryDirectMapping(std::uintptr_t address, std::uintptr_t* start, std::uintptr_t* end, std::uint64_t* offset, int* memoryType, std::uintptr_t mapStart = 0, std::uintptr_t mapEnd = 0);
 bool QueryNextDirectMapping(std::uintptr_t address, std::uintptr_t limit, std::uintptr_t* start, std::uintptr_t* end, std::uint64_t* offset);
+extern "C" bool KernelDirectReadWriteView_nid_no_patch(std::uintptr_t address, std::uintptr_t* end, std::uint64_t* offset);
 bool QuerySharedMapping(std::uintptr_t start, std::uintptr_t end);
 bool DirectMemoryAliased(std::uintptr_t address, std::size_t bytes);
 std::size_t DirectMemoryAliases(std::uintptr_t address, std::size_t bytes, DirectMemoryAlias* aliases, std::size_t capacity);

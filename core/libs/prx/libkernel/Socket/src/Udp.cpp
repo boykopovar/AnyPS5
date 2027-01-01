@@ -1029,13 +1029,22 @@ constexpr short GuestPollVnodeReady = GuestPollReadable | GuestPollWritable;
 constexpr short GuestPollHangUp = 0x10;
 constexpr short GuestPollError = 0x8;
 #ifdef _WIN32
+short ClosedStreamEvents(bool sendShut, short revents, short requested) {
+    if ((revents & (POLLHUP | POLLERR)) != POLLHUP) return revents;
+    revents = static_cast<short>(revents | (requested & POLLRDNORM));
+    return sendShut ? revents : static_cast<short>((revents & ~POLLHUP) | (requested & POLLOUT));
+}
 short ClosedStreamEvents(int descriptor, short revents, short requested) {
     if ((revents & (POLLHUP | POLLERR)) != POLLHUP) return revents;
     const auto socket = Find(descriptor);
     if (!socket || socket->type != 1) return revents;
-    revents = static_cast<short>(revents | (requested & POLLRDNORM));
     std::lock_guard lock(socket->modeMutex);
-    return socket->sendShut ? revents : static_cast<short>((revents & ~POLLHUP) | (requested & POLLOUT));
+    return ClosedStreamEvents(socket->sendShut, revents, requested);
+}
+bool NativeStream(NativeSocket value) {
+    int type = 0;
+    int length = sizeof(type);
+    return ::getsockopt(value, SOL_SOCKET, SO_TYPE, reinterpret_cast<char*>(&type), &length) == 0 && type == SOCK_STREAM;
 }
 #elif defined(__APPLE__)
 short ClosedStreamEvents(int descriptor, short revents, short requested) {
@@ -4550,6 +4559,14 @@ static int PollDescriptors(GuestPollDescriptor* descriptors, std::uint32_t count
             return;
         }
         const short host = native[i].revents;
+        bool forwardedStream = false;
+#ifdef _WIN32
+        forwardedStream = !guestAt[i] && (host & (POLLHUP | POLLERR)) != 0 && NativeStream(native[i].fd);
+        if (forwardedStream) {
+            const bool sendShut = (static_cast<const KernelSocketPoll::NativeOwner*>(held[i].get())->shutdownFlags.load() & KernelSocketPoll::SendShut) != 0;
+            native[i].revents = ClosedStreamEvents(sendShut, host, native[i].events);
+        }
+#endif
 #if defined(_WIN32) || defined(__APPLE__)
         if (!pipe) native[i].revents = ClosedStreamEvents(entry.descriptor, native[i].revents, native[i].events);
 #elif defined(__linux__)
@@ -4571,7 +4588,7 @@ static int PollDescriptors(GuestPollDescriptor* descriptors, std::uint32_t count
         if (!pipe && (entry.events & GuestPollReadBand) && (revents & POLLPRI)) entry.revents = static_cast<short>(entry.revents | GuestPollReadBand);
 #endif
         Socket* const socket = pipe ? nullptr : guestAt[i];
-        const bool stream = socket && socket->type == 1;
+        const bool stream = socket ? socket->type == 1 : forwardedStream;
         if ((pipe || stream) && (entry.revents & GuestPollError)) entry.revents = static_cast<short>((entry.revents & ~GuestPollError) | GuestPollHangUp);
         if ((pipe || stream) && (entry.revents & GuestPollHangUp))
             entry.revents = static_cast<short>((entry.revents & ~GuestPollWritable) | (entry.events & GuestPollReadable));
