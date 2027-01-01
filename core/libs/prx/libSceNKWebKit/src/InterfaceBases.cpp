@@ -3,10 +3,14 @@
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
+#include <cerrno>
 #include <cstddef>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 namespace {
 
@@ -19,8 +23,38 @@ template<std::size_t SlotCount> struct Vtable {
     const void* slots[SlotCount];
 };
 
-template<typename T> T& Checked(T* object, const char* function) {
+struct ErrnoGuard {
+    int savedErrno = errno;
+    ~ErrnoGuard() noexcept { errno = savedErrno; }
+};
+
+template<typename T>
+void WriteGuest(T* destination, const T& value, const char* caller) {
+    const ErrnoGuard saved;
+    if (!GuestCopyOut_nid_no_patch(destination, &value, sizeof(value)))
+        GuestFault_nid_no_patch(caller);
+}
+
+void RequireReadable(const void* source, std::size_t size, const char* caller) {
+    if (!size) return;
+    const ErrnoGuard saved;
+    if (!GuestReadable_nid_no_patch(source, size))
+        GuestFault_nid_no_patch(caller);
+}
+
+void RequireWritable(void* destination, std::size_t size, const char* caller) {
+    const ErrnoGuard saved;
+    const GuestArena::HostWrite guard(destination, size);
+    if (!guard.Open() || !GuestWritable_nid_no_patch(destination, size))
+        GuestFault_nid_no_patch(caller);
+}
+
+template<typename T> T& Checked(T* object, const char* function, const char* caller) {
     if (!object) throw std::invalid_argument(std::string(function) + " requires an object");
+    if constexpr (std::is_const_v<T>)
+        RequireReadable(object, sizeof(*object), caller);
+    else
+        RequireWritable(object, sizeof(*object), caller);
     return *object;
 }
 
@@ -29,7 +63,7 @@ template<typename Function> const void* Slot(Function function) {
 }
 
 void APS5_VABI EmptyDestructor(InterfaceBase* self) {
-    Checked(self, "interface destructor");
+    Checked(self, "interface destructor", __func__);
 }
 
 void APS5_VABI GlobalDeletingDestructor(InterfaceBase* self) {
@@ -65,27 +99,27 @@ const Vtable<2> MediaRecorderProviderTable = {0, nullptr, {Slot(&EmptyDestructor
 
 const Vtable<3> SceneIntegrationClientTable = {0, nullptr, {Slot(&EmptyDestructor), Slot(&GlobalDeletingDestructor), PureVirtual()}};
 
-void Install(InterfaceBase* self, const void* const* vtable, const char* function) {
-    Checked(self, function).vptr = vtable;
+void Install(InterfaceBase* self, const void* const* vtable, const char* function, const char* caller) {
+    WriteGuest(&Checked(self, function, caller).vptr, vtable, caller);
 }
 
-void CopyInstall(InterfaceBase* self, const InterfaceBase* other, const void* const* vtable, const char* function) {
-    Checked(other, function);
-    Install(self, vtable, function);
+void CopyInstall(InterfaceBase* self, const InterfaceBase* other, const void* const* vtable, const char* function, const char* caller) {
+    Checked(other, function, caller);
+    Install(self, vtable, function, caller);
 }
 
-void ConstructRefCounted(RefCountedInterfaceBase* self, const void* const* vtable, const char* function) {
-    auto& object = Checked(self, function);
-    object.vptr = vtable;
-    object.refCount = 1;
+void ConstructRefCounted(RefCountedInterfaceBase* self, const void* const* vtable, const char* function, const char* caller) {
+    auto& object = Checked(self, function, caller);
+    WriteGuest(&object.vptr, vtable, caller);
+    WriteGuest(&object.refCount, decltype(object.refCount){1}, caller);
 }
 
 bool IsFunctionDispatcherRefCounted() {
     return NKWebKit::ProgramWebKitVersion() != NKWebKit::WebKitVersion::V616;
 }
 
-void ConstructDatabaseProvider(RefCountedInterfaceBase* self) {
-    ConstructRefCounted(self, DatabaseProviderTable.slots, "WebCore::DatabaseProvider::DatabaseProvider");
+void ConstructDatabaseProvider(RefCountedInterfaceBase* self, const char* caller) {
+    ConstructRefCounted(self, DatabaseProviderTable.slots, "WebCore::DatabaseProvider::DatabaseProvider", caller);
 }
 
 }  // namespace
@@ -121,11 +155,11 @@ const void* const* SceneIntegrationClientVtable() {
 extern "C" {
 
 void APS5_VABI _ZN7WebCore12BlobRegistryC2Ev(InterfaceBase* self) {
-    Install(self, BlobRegistryTable.slots, "WebCore::BlobRegistry::BlobRegistry");
+    Install(self, BlobRegistryTable.slots, "WebCore::BlobRegistry::BlobRegistry", __func__);
 }
 
 void APS5_VABI _ZN7WebCore12BlobRegistryC2ERKS0_(InterfaceBase* self, const InterfaceBase* other) {
-    CopyInstall(self, other, BlobRegistryTable.slots, "WebCore::BlobRegistry::BlobRegistry");
+    CopyInstall(self, other, BlobRegistryTable.slots, "WebCore::BlobRegistry::BlobRegistry", __func__);
 }
 
 void APS5_VABI _ZN7WebCore12BlobRegistryD0Ev(InterfaceBase* self) {
@@ -133,11 +167,11 @@ void APS5_VABI _ZN7WebCore12BlobRegistryD0Ev(InterfaceBase* self) {
 }
 
 void APS5_VABI _ZN7WebCore16DatabaseProviderC1Ev(RefCountedInterfaceBase* self) {
-    ConstructDatabaseProvider(self);
+    ConstructDatabaseProvider(self, __func__);
 }
 
 void APS5_VABI _ZN7WebCore16DatabaseProviderC2Ev(RefCountedInterfaceBase* self) {
-    ConstructDatabaseProvider(self);
+    ConstructDatabaseProvider(self, __func__);
 }
 
 void APS5_VABI _ZN7WebCore16DatabaseProviderD0Ev(RefCountedInterfaceBase* self) {
@@ -145,8 +179,8 @@ void APS5_VABI _ZN7WebCore16DatabaseProviderD0Ev(RefCountedInterfaceBase* self) 
 }
 
 void APS5_VABI _ZN3WTF18FunctionDispatcherC2Ev(InterfaceBase* self) {
-    if (IsFunctionDispatcherRefCounted()) ConstructRefCounted(reinterpret_cast<RefCountedInterfaceBase*>(self), RefCountedFunctionDispatcherTable.slots, __func__);
-    else Install(self, FunctionDispatcherTable.slots, __func__);
+    if (IsFunctionDispatcherRefCounted()) ConstructRefCounted(reinterpret_cast<RefCountedInterfaceBase*>(self), RefCountedFunctionDispatcherTable.slots, __func__, __func__);
+    else Install(self, FunctionDispatcherTable.slots, __func__, __func__);
 }
 
 void APS5_VABI _ZN3WTF18FunctionDispatcherD0Ev(InterfaceBase* self) {
@@ -155,11 +189,11 @@ void APS5_VABI _ZN3WTF18FunctionDispatcherD0Ev(InterfaceBase* self) {
 }
 
 void APS5_VABI _ZN3JSC12HeapAnalyzerC2Ev(InterfaceBase* self) {
-    Install(self, HeapAnalyzerTable.slots, "JSC::HeapAnalyzer::HeapAnalyzer");
+    Install(self, HeapAnalyzerTable.slots, "JSC::HeapAnalyzer::HeapAnalyzer", __func__);
 }
 
 void APS5_VABI _ZN3JSC12HeapAnalyzerC2ERKS0_(InterfaceBase* self, const InterfaceBase* other) {
-    CopyInstall(self, other, HeapAnalyzerTable.slots, "JSC::HeapAnalyzer::HeapAnalyzer");
+    CopyInstall(self, other, HeapAnalyzerTable.slots, "JSC::HeapAnalyzer::HeapAnalyzer", __func__);
 }
 
 void APS5_VABI _ZN3JSC12HeapAnalyzerD0Ev(InterfaceBase* self) {
@@ -171,27 +205,27 @@ void APS5_VABI _ZN3JSC12HeapAnalyzerD1Ev(InterfaceBase* self) {
 }
 
 void APS5_VABI _ZN7WebCore21MediaRecorderProviderC1Ev(InterfaceBase* self) {
-    Install(self, MediaRecorderProviderTable.slots, "WebCore::MediaRecorderProvider::MediaRecorderProvider");
+    Install(self, MediaRecorderProviderTable.slots, "WebCore::MediaRecorderProvider::MediaRecorderProvider", __func__);
 }
 
 void APS5_VABI _ZN7WebCore21MediaRecorderProviderC2Ev(InterfaceBase* self) {
-    Install(self, MediaRecorderProviderTable.slots, "WebCore::MediaRecorderProvider::MediaRecorderProvider");
+    Install(self, MediaRecorderProviderTable.slots, "WebCore::MediaRecorderProvider::MediaRecorderProvider", __func__);
 }
 
 void APS5_VABI _ZN7WebCore21MediaRecorderProviderC1ERKS0_(InterfaceBase* self, const InterfaceBase* other) {
-    CopyInstall(self, other, MediaRecorderProviderTable.slots, "WebCore::MediaRecorderProvider::MediaRecorderProvider");
+    CopyInstall(self, other, MediaRecorderProviderTable.slots, "WebCore::MediaRecorderProvider::MediaRecorderProvider", __func__);
 }
 
 void APS5_VABI _ZN7WebCore21MediaRecorderProviderC2ERKS0_(InterfaceBase* self, const InterfaceBase* other) {
-    CopyInstall(self, other, MediaRecorderProviderTable.slots, "WebCore::MediaRecorderProvider::MediaRecorderProvider");
+    CopyInstall(self, other, MediaRecorderProviderTable.slots, "WebCore::MediaRecorderProvider::MediaRecorderProvider", __func__);
 }
 
 void APS5_VABI _ZN7Nicosia16SceneIntegration6ClientC2Ev(InterfaceBase* self) {
-    Install(self, SceneIntegrationClientTable.slots, "Nicosia::SceneIntegration::Client::Client");
+    Install(self, SceneIntegrationClientTable.slots, "Nicosia::SceneIntegration::Client::Client", __func__);
 }
 
 void APS5_VABI _ZN7Nicosia16SceneIntegration6ClientC2ERKS1_(InterfaceBase* self, const InterfaceBase* other) {
-    CopyInstall(self, other, SceneIntegrationClientTable.slots, "Nicosia::SceneIntegration::Client::Client");
+    CopyInstall(self, other, SceneIntegrationClientTable.slots, "Nicosia::SceneIntegration::Client::Client", __func__);
 }
 
 void APS5_VABI _ZN7Nicosia16SceneIntegration6ClientD0Ev(InterfaceBase* self) {
