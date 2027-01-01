@@ -4,6 +4,7 @@
 #include <atomic>
 #include <chrono>
 #include <csignal>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -19,7 +20,7 @@
 
 namespace {
 
-constexpr unsigned long InitFailed = 4;
+constexpr std::uint64_t InitFailed = 4;
 
 void Require(bool condition, const char* message) {
     if (condition) return;
@@ -98,6 +99,10 @@ int main(int argc, char** argv) {
     Require(waiterPending == 0, "the waiting caller sees the initialization done");
     Require(reinterpret_cast<std::uintptr_t>(once) == 2, "a completed initialization marks the object");
     Require(Begin(&once) == 0, "a later caller does not run the initialization");
+    alignas(8) void* wideFlags = nullptr;
+    Require(Begin(&wideFlags) == 1, "the first caller of a second object runs the initialization");
+    Require(__std_init_once_complete_clr_nid_postfix(&wideFlags, (std::uint64_t{1} << 32) | InitFailed, nullptr) == 1, "complete with a flag above 32 bits");
+    Require(reinterpret_cast<std::uintptr_t>(wideFlags) == 2, "only the exact failure flag resets the object");
     RequireLinkAlternateNamesAborts();
     return 0;
 }

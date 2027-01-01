@@ -22,7 +22,7 @@ int Report(int* pending, int value, const char* function) {
 
 extern "C" {
 
-int APS5_VABI __std_init_once_begin_initialize_clr_nid_postfix(void** once, unsigned long flags, int* pending, void** context) {
+int APS5_VABI __std_init_once_begin_initialize_clr_nid_postfix(void** once, std::uint64_t flags, int* pending, void** context) {
     static_cast<void>(flags);
     static_cast<void>(context);
     std::atomic_ref<std::uint64_t> state(*reinterpret_cast<std::uint64_t*>(once));
@@ -36,7 +36,7 @@ int APS5_VABI __std_init_once_begin_initialize_clr_nid_postfix(void** once, unsi
     }
 }
 
-int APS5_VABI __std_init_once_complete_clr_nid_postfix(void** once, unsigned long flags, void* context) {
+int APS5_VABI __std_init_once_complete_clr_nid_postfix(void** once, std::uint64_t flags, void* context) {
     static_cast<void>(context);
     std::atomic_ref<std::uint64_t>(*reinterpret_cast<std::uint64_t*>(once)).store(flags == InitFailed ? OnceIdle : OnceDone, std::memory_order_release);
     __std_atomic_notify_all_direct_nid_postfix(once);
