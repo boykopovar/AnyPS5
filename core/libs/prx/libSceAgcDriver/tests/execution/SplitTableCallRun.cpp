@@ -155,6 +155,20 @@ std::vector<std::uint32_t> LoopCaller() {
     return code;
 }
 
+std::vector<std::uint32_t> SpillCaller() {
+    auto code = LoopCaller();
+    const auto loop = std::ranges::find(code, 0x8f148416u);
+    const std::vector<std::uint32_t> spill{
+        0xbf078016u, 0xbf850006u, 0xf40005c6u, 0xfa000270u, 0xbf8cc07fu, 0x80171617u, 0xd7610014u, 0x00010417u,
+        0xd7600018u, 0x00010514u, 0xf4000646u, 0xfa000270u, 0xbf8cc07fu, 0x80981918u, 0x4a020218u,
+        0xbf078016u, 0xbf850001u, 0xbf800000u,
+    };
+    code.insert(loop, spill.begin(), spill.end());
+    const auto back = std::ranges::find_if(code, [](std::uint32_t word) { return (word & 0xffff0000u) == 0xbf890000u; });
+    *back -= static_cast<std::uint32_t>(spill.size());
+    return code;
+}
+
 std::uint32_t Served(std::uint32_t value, std::uint32_t callee) {
     switch (callee % 3u) {
         case 0: return value + 5u;
@@ -650,6 +664,14 @@ int main(int argc, char** argv) {
             for (const auto& part : continued.callees) RequireChainBeforeCallee(part->code);
             RunContinued(*device, target, continued);
             RunContinued(*device, target, continued, true);
+            const auto spillCaller = SpillCaller();
+            const auto spillProgram = ShaderRecompiler::RdnaInstructionDecoder{}.Decode(spillCaller);
+            const auto spillCalls = ShaderRecompiler::FindTableCalls(spillProgram, swappc);
+            Require(spillCalls.size() == 1u, "the caller that spills to a lane holds " + std::to_string(spillCalls.size()) + " table calls");
+            RunLinked(*device, target, spillProgram, spillCalls[0], ExpectedLoop);
+            const auto spillContinuation = ShaderRecompiler::ContinueTableCall(spillProgram, spillCalls[0], Callees(), Vectors, loopRefusal);
+            Require(spillContinuation.has_value(), "the caller that spills to a lane cannot continue: " + loopRefusal);
+            RunContinued(*device, target, ShaderRecompiler::BuildTableCallContinuation(spillProgram, spillCalls[0], Callees(), *spillContinuation));
             std::printf("wave%u on host subgroup %u passed\n", lanes, target.subgroupSize);
         }
         std::puts("split table call run tests passed");
