@@ -2876,6 +2876,13 @@ add_test_executable(guest_thermal_sensors_tests ${LIBS_INCLUDE_DIR}/tests/GuestT
         set_tests_properties(guest_kqueue guest_kqueue_cleared_race guest_kqueue_edges PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
     endif()
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_test_executable(guest_kqueue_interrupted_pipe_tests ${LIBS_INCLUDE_DIR}/tests/GuestKqueueInterruptedPipe.cpp)
+        target_include_directories(guest_kqueue_interrupted_pipe_tests PRIVATE ${LIBS_INCLUDE_DIR})
+        target_link_libraries(guest_kqueue_interrupted_pipe_tests PRIVATE libkernel libc ${CMAKE_DL_LIBS})
+        add_test(NAME guest_kqueue_interrupted_pipe COMMAND guest_kqueue_interrupted_pipe_tests)
+        set_tests_properties(guest_kqueue_interrupted_pipe PROPERTIES TIMEOUT 20)
+    endif()
     add_test_executable(guest_socket_descriptors_tests ${LIBS_INCLUDE_DIR}/tests/GuestSocketDescriptors.cpp)
     target_include_directories(guest_socket_descriptors_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_socket_descriptors_tests PRIVATE libkernel libc)
@@ -3593,6 +3600,13 @@ add_test_executable(guest_thermal_sensors_tests ${LIBS_INCLUDE_DIR}/tests/GuestT
         configure_windows_unwind(guest_raise_in_host_code_tests)
         add_test(NAME guest_raise_in_host_code COMMAND guest_raise_in_host_code_tests)
         set_tests_properties(guest_raise_in_host_code PROPERTIES TIMEOUT 30 ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
+        add_test_executable(guest_raise_in_host_stub_tests ${LIBS_INCLUDE_DIR}/tests/GuestRaiseInHostStub.cpp)
+        target_include_directories(guest_raise_in_host_stub_tests PRIVATE ${LIBS_INCLUDE_DIR})
+        target_link_libraries(guest_raise_in_host_stub_tests PRIVATE libkernel libkernel_sys libc)
+        configure_windows_unwind(guest_raise_in_host_stub_tests)
+        add_test(NAME guest_raise_in_host_stub COMMAND guest_raise_in_host_stub_tests)
+        set_tests_properties(guest_raise_in_host_stub PROPERTIES TIMEOUT 60 ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
         add_test_executable(guest_raise_leaves_host_code_tests ${LIBS_INCLUDE_DIR}/tests/GuestRaiseLeavesHostCode.cpp)
         target_include_directories(guest_raise_leaves_host_code_tests PRIVATE ${LIBS_INCLUDE_DIR})
