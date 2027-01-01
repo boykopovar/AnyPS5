@@ -446,6 +446,7 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
         const bool oneSubgroup = state.laneCount == 2u || state.spannedWave || (program.WaveSize() == workgroup->hostSubgroupSize && workgroup->hostSubgroupSize <= 32u);
         state.tableIndexNonUniform = threads > program.WaveSize() || !oneSubgroup;
     }
+    if (std::ranges::any_of(program.Resources().descriptorSources, [](const DescriptorSource& source) { return source.tableColumn.has_value() && source.tableColumn->laneKey; })) state.tableIndexNonUniform = true;
     state.waveLdsScope = WaveLdsScope(program, workgroup, state.hostSubgroupSize, state.laneCount, state.spannedWave);
     if (state.requirements.orderedWriteExchange && OrderedWriteExchangeActive(state)) {
         state.requirements.subgroupBallot = true;

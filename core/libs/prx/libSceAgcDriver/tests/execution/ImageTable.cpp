@@ -3707,6 +3707,13 @@ void RunPointerChaseTests(AgcDriver::VulkanDevice& device) {
     Require(!Faulted(moved), name + ": the T# behind a moved chase link faulted:\n" + moved.log);
     Require(moved.artifactId == taken.artifactId, name + ": moving a chased link recompiled the shader");
     for (std::uint32_t group = 0; group < 4u; ++group) RequireRed(moved, group, Lanes, sampled(group), name + ": the T# after node 0's link moved to node 3 in group " + std::to_string(group));
+    for (std::uint32_t lowBits = 1u; lowBits < 4u; ++lowBits) {
+        for (auto& node : nodes) node[0x60u / 4u] |= lowBits;
+        const auto rounded = run(PointerChaseCode);
+        for (auto& node : nodes) node[0x60u / 4u] &= ~3u;
+        Require(!Faulted(rounded), name + ": V#s with a base " + std::to_string(lowBits) + " bytes past a dword on the steps taken faulted:\n" + rounded.log);
+        Require(rounded.words == moved.words, name + ": V#s with a base " + std::to_string(lowBits) + " bytes past a dword were not read from the dword below");
+    }
     chase(0u, 1u, links[0].data());
     chase(1u, 3u, unsnapshotted.data());
     const auto outside = run(PointerChaseCode);
