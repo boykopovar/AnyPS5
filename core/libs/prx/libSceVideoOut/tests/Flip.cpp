@@ -2095,6 +2095,8 @@ void testOutputResolutionOverride() {
         check(sceVideoOutGetOutputStatusWithVrr(handle, raw.data()) == 0, "the VRR status was not returned");
         std::memcpy(&withVrr, raw.data(), sizeof(withVrr));
         check(withVrr.resolution == expected,(std::string("the override ") + value + " did not reach the VRR status").c_str());
+        const int unknownExpected = expected == 1u ? 0 : VIDEO_OUT_ERROR_UNKNOWN_OUTPUT_MODE;
+        check(sceVideoOutIsOutputSupported(handle, 0xd000000aull, nullptr, nullptr, 0) == unknownExpected, (std::string("the override ") + value + " did not update unknown output mode support").c_str());
     }
     for (const char* value : {"1920", "1920x", "x1080", "0x1080", "1920x0", "1920x1080x2", " 1920x1080", "1920x1080 ", "-1920x1080", "1920*1080", "4294967296x1080", "high"}) {
         setOutputResolution(value);
