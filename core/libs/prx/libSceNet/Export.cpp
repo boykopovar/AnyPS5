@@ -56,6 +56,7 @@
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestHeap.hpp"
 #include "prx/libc/include/HostThread.hpp"
+#include "prx/libkernel/Socket/include/PendingConnect.hpp"
 #include "prx/libkernel/Socket/include/SocketError.hpp"
 #include "prx/libkernel/Socket/include/SocketPoll.hpp"
 #include "prx/libkernel/Socket/include/SocketRuntime.hpp"
@@ -1345,10 +1346,42 @@ int wait_for_datagram(const Sock& socket, std::chrono::steady_clock::time_point 
 #endif
 }
 
+#ifdef _WIN32
+int await_connection(int s, const Sock& socket, int flags) {
+    if (!socket.connectPending && !socket.connectRefused) return 0;
+    const int timeout = socket.native->receiveTimeout;
+    const auto deadline = timeout > 0
+        ? std::chrono::steady_clock::now() + std::chrono::microseconds(timeout)
+        : std::chrono::steady_clock::time_point::max();
+    for (;;) {
+        const bool waits = !socket.native->nonblock.load() && (flags & NET_MSG_DONTWAIT) == 0;
+        int failure = 0;
+        const auto progress = GuestSockets::CheckPendingConnect(socket.native->value, waits ? 10 : 0, failure);
+        {
+            std::lock_guard lk(g_mutex);
+            const auto it = g_socks.find(s);
+            if (it == g_socks.end() || it->second.native != socket.native || it->second.aborted) return 0;
+            if ((socket.native->shutdownFlags.load() & KernelSocketPoll::ReceiveShut) != 0) return RECEIVE_NOTHING;
+            if (progress == GuestSockets::ConnectProgress::Connected) {
+                it->second.connectPending = false;
+                return it->second.connectRefused ? RECEIVE_NOTHING : 0;
+            }
+            if (progress == GuestSockets::ConnectProgress::Failed) {
+                it->second.connectPending = false;
+                it->second.connectRefused = true;
+                return std::exchange(it->second.reported_error, failure) == failure ? RECEIVE_NOTHING : net_error(failure);
+            }
+        }
+        if (!waits || std::chrono::steady_clock::now() >= deadline) return NET_EAGAIN;
+        KernelReapRaisedDeliveries_nid_no_patch();
+    }
+}
+#endif
+
 int wait_for_local_address(int s, const Sock& socket, bool empty, int flags) {
     if (socket.type == NET_SOCK_STREAM) {
 #ifdef _WIN32
-        return empty ? empty_stream_receive(socket) : 0;
+        return empty ? empty_stream_receive(socket) : await_connection(s, socket, flags);
 #else
         return 0;
 #endif

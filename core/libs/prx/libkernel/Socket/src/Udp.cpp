@@ -64,6 +64,7 @@
 #include "prx/libkernel/Time/include/TimedWait.hpp"
 #include "prx/libkernel/Socket/include/SocketPoll.hpp"
 #include "prx/libkernel/Socket/include/SocketBorrow.hpp"
+#include "prx/libkernel/Socket/include/PendingConnect.hpp"
 #include "prx/libkernel/Socket/include/SocketConnect.hpp"
 #include "prx/libkernel/Socket/include/SubmittedRecords.hpp"
 #include <algorithm>
@@ -84,6 +85,7 @@
 #include <deque>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #ifdef __APPLE__
@@ -1400,6 +1402,9 @@ bool SendBeforeConnect(Socket& socket) {
         if (ready == 0) return true;
         socket.connectPending = false;
     }
+#elif defined(_WIN32)
+    int failure = 0;
+    if (socket.connecting && GuestSockets::CheckPendingConnect(socket.value, 0, failure) == GuestSockets::ConnectProgress::Waiting) return true;
 #endif
     return !socket.connectStarted;
 }
@@ -1447,8 +1452,46 @@ bool NeverWaits(Socket& socket, int flags) {
     std::lock_guard lock(socket.modeMutex);
     return socket.options.nonblocking || (flags & GuestDontWait) != 0;
 }
+#ifdef _WIN32
+int AwaitConnection(Socket& socket, int flags) {
+    if (socket.type != 1) return 0;
+    std::int64_t timeout;
+    {
+        std::lock_guard lock(socket.modeMutex);
+        if (!socket.connectStarted) return 57;
+        if (!socket.connecting && !socket.connectFailure) return 0;
+        timeout = socket.options.receiveTimeout;
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(timeout >> 32) +
+        std::chrono::nanoseconds((static_cast<std::int64_t>(static_cast<std::uint32_t>(timeout)) * 1000000000) >> 32);
+    for (;;) {
+        const bool waits = !NeverWaits(socket, flags);
+        int failure = 0;
+        const auto progress = GuestSockets::CheckPendingConnect(socket.value, waits ? SocketCloseCheckMilliseconds : 0, failure);
+        if (progress == GuestSockets::ConnectProgress::Waiting) {
+            if (!waits || (timeout != 0 && std::chrono::steady_clock::now() >= deadline)) return 35;
+            if (ReceiveEnded(socket)) return 0;
+            TimedWait::ReapDeliveryDrain();
+            continue;
+        }
+        std::lock_guard lock(socket.modeMutex);
+        socket.connecting = false;
+        if (progress == GuestSockets::ConnectProgress::Failed) socket.connectFailure = GuestSockets::GuestErrorFromHost(WSAECONNREFUSED);
+        socket.receiveShut = socket.receiveShut || socket.connectFailure != 0;
+        if (progress == GuestSockets::ConnectProgress::Connected) return 0;
+        if (std::exchange(socket.options.reportedError, failure) == failure) return 0;
+        return GuestSockets::GuestErrorFromHost(failure);
+    }
+}
+#endif
 int WaitForTransfer(Socket& socket, bool send, int flags, int receiver = -1, bool remainder = false) {
     if (send && LocalDatagram(socket)) return 0;
+#ifdef _WIN32
+    if (!send && !remainder) {
+        if (const int unconnected = AwaitConnection(socket, flags)) return unconnected;
+        if (ReceiveEnded(socket)) return 0;
+    }
+#endif
     if (!remainder && (flags & GuestDontWait) != 0) {
 #ifdef _WIN32
         NativePollDescriptor entry{};
