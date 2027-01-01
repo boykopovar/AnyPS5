@@ -793,6 +793,17 @@ void TestErrorOutputAliasesErrno() {
     check(_ZNSt8__sce_v28_StoullxEPKcPPciPi_nid_postfix, "sce v2 _Stoullx leaves its status when the output is errno");
     check(_ZNSt8__sce_v26_StolxEPKcPPciPi_nid_postfix, "sce v2 _Stolx leaves its status when the output is errno");
     check(_ZNSt8__sce_v27_StoulxEPKcPPciPi_nid_postfix, "sce v2 _Stoulx leaves its status when the output is errno");
+    Require(left(_Stodx_nid_postfix, "1.5", 0) == 77 && left(_Stodx_nid_postfix, "1e400", 0) == 1, "_Stodx keeps errno or leaves its status when the output is errno");
+    Require(left(_Stoldx_nid_postfix, "1.5", 0) == 77 && left(_Stoldx_nid_postfix, "1e9999", 0) == 1, "_Stoldx keeps errno or leaves its status when the output is errno");
+    Require(left(_Stofx_nid_postfix, "1e400", 0) == 1, "_Stofx leaves its status when the output is errno");
+    guestErrno = 77;
+    bool threw = false;
+    try {
+        _Stodx_nid_postfix("1e400", reinterpret_cast<char**>(std::uintptr_t{0x10}), 0, &guestErrno);
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    Require(threw && guestErrno == 77, "an unwritable end keeps errno when the error output is errno");
 }
 
 void TestFloatingRounds() {

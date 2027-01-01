@@ -45,6 +45,7 @@
 namespace {
 
 using NKWebKit::WebCoreAbi::CachedPage;
+using NKWebKit::WebCoreAbi::GenerateSequenceNumber;
 using NKWebKit::WebCoreAbi::HistoryItem;
 using NKWebKit::WebCoreAbi::HistoryItemVectorStorage;
 using NKWebKit::WebCoreAbi::historyItemChangedHook;
@@ -243,13 +244,6 @@ void HistoryItemChangedNoOp(HistoryItem*) {
 
 std::once_flag sequenceNumberOnce;
 std::int64_t sequenceNumberNext = 0;
-
-std::int64_t GenerateSequenceNumber() {
-    std::call_once(sequenceNumberOnce, [] {
-        sequenceNumberNext = static_cast<std::int64_t>(_ZN3WTF8WallTime3nowEv().m_value * 1000.0 * 1000.0);
-    });
-    return ++sequenceNumberNext;
-}
 
 void Construct(HistoryItem* self, const String* urlString, const String* title, const String* alternateTitle, const NKWebKit::WebCoreAbi::BackForwardItemIdentifier& identifier, const char* function) {
     if (!self) throw std::invalid_argument("null WebCore::HistoryItem");
@@ -459,6 +453,13 @@ void WriteScalarField(HistoryItem* self, std::size_t fieldOffset, const T& value
 namespace NKWebKit::WebCoreAbi {
 
 HistoryItemChangedHook historyItemChangedHook = &HistoryItemChangedNoOp;
+
+std::int64_t GenerateSequenceNumber() {
+    std::call_once(sequenceNumberOnce, [] {
+        sequenceNumberNext = static_cast<std::int64_t>(_ZN3WTF8WallTime3nowEv().m_value * 1000.0 * 1000.0);
+    });
+    return ++sequenceNumberNext;
+}
 
 }
 

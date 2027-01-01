@@ -61,13 +61,15 @@ struct LegacyVaryingRequestHeader {
 
 struct LegacyCookieJar;
 
+template<typename Frame, typename Page>
+using CookieRequestHeaderFieldValueFunction = LegacyCookieRequestHeaderFieldValue (APS5_VABI *)(
+    const LegacyCookieJar*, const WtfAbi::URL* firstParty, const LegacySameSiteInfo*, const WtfAbi::URL*, Frame frame, Page page, bool includeSecureCookies);
+
 struct LegacyCookieJarVtable {
     void* cookies;
     void* setCookies;
     void* cookiesEnabled;
-    LegacyCookieRequestHeaderFieldValue (APS5_VABI *cookieRequestHeaderFieldValue)(
-        const LegacyCookieJar*, const WtfAbi::URL* firstParty, const LegacySameSiteInfo*, const WtfAbi::URL*, const LegacyOptionalIdentifier* frame,
-        const LegacyOptionalIdentifier* page, bool includeSecureCookies);
+    void* cookieRequestHeaderFieldValue;
     void* getRawCookies;
     void* setRawCookie;
     void* deleteCookie;

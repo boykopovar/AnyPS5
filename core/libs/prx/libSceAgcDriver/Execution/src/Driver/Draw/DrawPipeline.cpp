@@ -941,7 +941,7 @@ std::uint64_t DrawPipeline::StreamPosition() {
     return committerPipeline == &pipeline ? committed + 1 : committed + pipeline.items.size();
 }
 
-bool DrawPipeline::HeldReads(std::uint64_t address, std::size_t bytes, std::uint64_t writePosition) {
+bool DrawPipeline::HeldReads(std::uint64_t address, std::size_t bytes, std::uint64_t writePosition, std::uint64_t after) {
     static const bool unordered = std::getenv("APS5_NO_QUEUED_DRAW_READ_ORDER") != nullptr;
     if (bytes == 0 || unordered) return false;
     const auto end = address + bytes;
@@ -953,7 +953,7 @@ bool DrawPipeline::HeldReads(std::uint64_t address, std::size_t bytes, std::uint
     for (const auto& item : pipeline.items) {
         if (++position > writePosition) break;
         for (const auto& [begin, limit] : item.reads) {
-            if (address >= limit || begin >= end) continue;
+            if (position <= after || address >= limit || begin >= end) continue;
             heldReadHits.Add(1);
             return true;
         }

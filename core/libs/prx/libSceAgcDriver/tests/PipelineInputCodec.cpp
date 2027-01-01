@@ -1,13 +1,18 @@
 #include "prx/libSceAgcDriver/Graphics/include/PipelineInputs.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
+#include "prx/libSceAgcDriver/Graphics/src/CacheFileLock.hpp"
 #include "ShaderCacheDirectory.hpp"
 #include <algorithm>
+#include <array>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <future>
 #include <iterator>
 #include <limits>
+#include <optional>
 #include <random>
 #include <stdexcept>
 #include <zstd.h>
@@ -57,6 +62,7 @@ void CheckPortableCompute(const std::filesystem::path& path) {
     destination.maxImageArrayLayers = 256;
     destination.subgroupSize = 32;
     destination.shaderImageMinLod = true;
+    destination.sharedInt64Atomics = true;
     const auto rebased = DecodePipelineInputForTarget(exact, destination);
     Require(rebased.request.target.maxImageArrayLayers == 256 && rebased.request.target.subgroupSize == 32 &&
             rebased.request.target.shaderImageMinLod && rebased.request.target.supportedCapabilities.data() == capabilities.data() &&
@@ -91,7 +97,8 @@ void CheckPortableCompute(const std::filesystem::path& path) {
             resolved.request->request.shader.headerAddress == relocated.headerAddress &&
             resolved.request->request.shader.code.data() == code.data() &&
             resolved.request->request.shader.header.data() == headerBytes.data() &&
-            resolved.request->request.target.maxImageArrayLayers == destination.maxImageArrayLayers,
+            resolved.request->request.target.maxImageArrayLayers == destination.maxImageArrayLayers &&
+            !stripped.request.target.sharedInt64Atomics && resolved.request->request.target.sharedInt64Atomics,
         "resolved compute shader did not relocate or inject local target");
 
     Require(ResolvePortableComputeInput(portable, nullptr, destination, false).status == PortableResolveStatus::MissingShader,
@@ -948,6 +955,17 @@ void CheckBothFamilies(const std::filesystem::path& directory) {
     SetInputStoreLimit("");
     Require(FileBytes(current).starts_with(before) && ReadPipelineInputs(current).portableCompute.size() == 2, "a refused portable record changed the store");
     Require(AppendPortableComputeInput(current, large), "a portable record was refused below the size limit");
+
+    const auto started = directory / "portable-generation";
+    Require(AppendPortableComputeInput(started, portableCompute), "a portable record did not start a store");
+    const auto generation = ReadPipelineInputs(started).generation;
+    Require(generation != 0 && AppendPortableComputeInput(started, otherCompute) && ReadPipelineInputs(started).generation == generation,
+        "a portable append did not give a new store a generation or changed it later");
+    const std::array lost{generation};
+    Require(MarkPipelineInputsIncomplete(started, 1u, lost), "the portable store was not marked incomplete");
+    const auto marked = ReadPipelineInputs(started);
+    Require(marked.portableCompute.size() == 2 && marked.skipped.size() == 1 && !SkipsOnlyPortableInputs(marked, marked.skipped.begin()->first),
+        "an interrupted writer's mark was lost or taken for a skipped portable record");
 }
 
 void CheckPortablePipelineBound(const std::filesystem::path& directory) {
@@ -1015,6 +1033,59 @@ void RehashRecordHeader(std::vector<std::byte>& record) {
     std::memcpy(record.data() + hashedBytes, &hash, sizeof(hash));
 }
 
+
+void CheckTargetFlagInputs(const std::filesystem::path& path) {
+    using namespace ShaderRecompiler;
+    for (const auto stage : {ShaderStage::Compute, ShaderStage::Fragment}) {
+        std::vector<PipelineInputRequest> inputs;
+        std::vector<std::vector<std::byte>> records;
+        const auto record = [&](const SpirvTarget& target) {
+            RecompileRequest request{};
+            request.shader.stage = stage;
+            request.context.waveSize = 64;
+            if (stage == ShaderStage::Compute) {
+                request.context.compute.emplace();
+            } else {
+                request.context.pixel.emplace();
+                request.graphics.emplace();
+                request.graphics->specializedImageSelectors = true;
+            }
+            request.target = target;
+            PipelineInputRequest input{};
+            input.stage = stage;
+            input.request = RequestSerializer{}.Serialize(request);
+            input.id = PipelineRequestInputId(input);
+            Require(RequestSerializer::Version(input.request) == GraphicsFieldsRequestVersion || (stage == ShaderStage::Compute && !PipelineSpecialization::RuntimeGraphicsFields(false)),
+                "a rebuilt graphics stage was not recorded in the graphics fields request version");
+            Require(std::ranges::find(inputs, input.id, &PipelineInputRequest::id) == inputs.end(), "a target flag did not change the ID of a recorded input");
+            records.push_back(EncodePipelineInputRequest(input));
+            inputs.push_back(std::move(input));
+        };
+        record({});
+        for (const auto& flag : GraphicsFieldsTargetFlags) {
+            SpirvTarget target{};
+            target.*flag.member = true;
+            record(target);
+        }
+        WriteRecords(path, records);
+        const auto contents = ReadPipelineInputs(path);
+        Require(contents.headerValid && contents.recordErrors == 0 && contents.requests.size() == inputs.size(), "the recorded inputs with target flags were not read");
+        for (std::size_t index = 0; index < inputs.size(); ++index) {
+            const auto stored = std::ranges::find(contents.requests, inputs[index].id, &PipelineInputRequest::id);
+            Require(stored != contents.requests.end() && stored->request == inputs[index].request, "a recorded input with a target flag changed");
+            const auto decoded = RequestSerializer{}.Deserialize(stored->request);
+            Require(stage == ShaderStage::Compute || decoded.request.graphics->specializedImageSelectors, "a rebuilt graphics stage lost its specialized selectors");
+            for (std::size_t position = 0; position < GraphicsFieldsTargetFlags.size(); ++position) {
+                const auto member = GraphicsFieldsTargetFlags[position].member;
+                const bool set = position + 1u == index;
+                Require(decoded.request.target.*member == set, "a recorded input changed a flag of its target");
+                SpirvTarget local{};
+                local.*member = !set;
+                Require(DecodePipelineInputForTarget(*stored, local).request.target.*member == !set, "a retargeted input kept a target flag of its origin");
+            }
+        }
+    }
+}
 }
 
 void CheckRecordedOptionalTarget(const std::string& name, bool ShaderRecompiler::SpirvTarget::*member) {
@@ -1074,6 +1145,7 @@ int main() try {
             std::filesystem::remove_all(root, error);
         }
     } cleanup{root};
+    CheckTargetFlagInputs(root / "target-flag-inputs");
     const auto file = root / "pipeline-inputs";
     PipelineInputRequest request{};
     request.request = "translation request fixture";
@@ -1265,6 +1337,15 @@ int main() try {
     CheckPortablePipelineBound(root);
     {
         std::ofstream out(file, std::ios::binary | std::ios::trunc);
+        const auto header = EncodePipelineInputsHeader(0x1234u);
+        out.write(reinterpret_cast<const char*>(header.data()), static_cast<std::streamsize>(header.size()));
+        out.close();
+        Require(static_cast<bool>(out) && ReadPipelineInputsGeneration(file) == 0x1234u, "the store header did not report its generation");
+        std::filesystem::resize_file(file, header.size() - 1u);
+        Require(!ReadPipelineInputsGeneration(file), "a short store header reported a generation");
+    }
+    {
+        std::ofstream out(file, std::ios::binary | std::ios::trunc);
         const auto header = EncodePipelineInputsHeader();
         const auto prefix = EncodePipelineInputRequest(request);
         auto damaged = EncodePipelineInputCompute(compute);
@@ -1334,6 +1415,23 @@ int main() try {
                      "the reader kept a graphics recipe past its memory limit");
         Require(visitedGraphics == 1u && !streamedGraphics.recordErrors && streamedGraphics.graphics.empty(),
                      "streaming graphics records counted their recipes against the memory limit");
+    }
+    {
+        const auto marked = root / "marked-inputs";
+        auto lockPath = marked;
+        lockPath += ".incomplete.lock";
+        const std::array<std::uint64_t, 1> lost{7u};
+        std::future<bool> marking;
+        std::optional<CacheFileLock> held(std::in_place, lockPath);
+        Require(held->Held(), "could not hold the shutdown marker lock");
+        marking = std::async(std::launch::async, [&] { return MarkPipelineInputsIncomplete(marked, 1u, lost); });
+        Require(marking.wait_for(std::chrono::milliseconds(100)) == std::future_status::timeout,
+                     "the shutdown marker was written while another writer held its lock");
+        held.reset();
+        Require(marking.get(), "the shutdown marker was not written after its lock was released");
+        const auto read = ReadPipelineInputs(marked);
+        Require(std::ranges::any_of(read.skipped, [](const auto& entry) { return entry.first.starts_with("incomplete:"); }),
+                     "the shutdown marker written after the lock was released is not reported");
     }
     return 0;
 } catch (const std::exception& error) {

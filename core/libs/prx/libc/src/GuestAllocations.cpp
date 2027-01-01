@@ -71,6 +71,11 @@ Registry& registry() {
     return *value;
 }
 
+const bool registryReady = [] {
+    const std::lock_guard lock(registry().mutex);
+    return true;
+}();
+
 std::uint64_t freshBacking() {
     return ++registry().backingSerials;
 }
@@ -315,6 +320,8 @@ std::atomic<void (*)(const Mapped&, std::uint64_t)> gpuMapObserver{nullptr};
 std::atomic<void (*)(std::uintptr_t, std::size_t)> unmapObserver{nullptr};
 std::atomic<std::uint32_t> gpuMapObserverCalls{0};
 
+constexpr int PinWaiterRounds = 512;
+
 std::chrono::milliseconds pinWait() {
     static const std::chrono::milliseconds value{[] {
         const char* text = std::getenv("APS5_PIN_WAIT_MS");
@@ -330,6 +337,11 @@ void require(bool condition, const char* reason) {
 // A mutation holds the registry lock and remembers the ranges it changed, which are reported to the
 // invalidator once the generation has moved on, so a cache that observed the old state meanwhile
 // notices either way.
+struct AnnouncedRetiring {
+    std::pair<std::uint64_t, std::uint64_t> span;
+    std::pair<std::uint64_t, std::uint64_t> logged;
+};
+
 struct MutationState {
     std::unique_lock<std::mutex> lock;
     std::vector<std::pair<std::uintptr_t, std::size_t>> changed;
@@ -338,19 +350,56 @@ struct MutationState {
     std::vector<std::pair<std::uintptr_t, std::uintptr_t>> retired;
     std::vector<std::pair<std::uintptr_t, std::uintptr_t>> waiting;
     int syncedRounds = 0;
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> retiring;
+    int waiterRounds = 0;
+    std::vector<AnnouncedRetiring> retiring;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> replaced;
     std::vector<std::pair<std::uintptr_t, std::size_t>> untrapped;
     bool untracked = false;
     bool mapChanged = false;
+    std::size_t changedLogged = 0;
+    std::size_t replacedLogged = 0;
 };
+
+void logUnfinished(MutationState& state) noexcept {
+    if (state.changedLogged == state.changed.size() && state.replacedLogged == state.replaced.size()) return;
+    auto& log = changeLog();
+    std::lock_guard lock(log.mutex);
+    const auto ending = generation.load(std::memory_order_acquire) + 1;
+    try {
+        for (; state.changedLogged < state.changed.size(); ++state.changedLogged) {
+            const auto [address, bytes] = state.changed[state.changedLogged];
+            log.entries.push_back({ending, address, address + bytes});
+        }
+        for (; state.replacedLogged < state.replaced.size(); ++state.replacedLogged) {
+            const auto [begin, end] = state.replaced[state.replacedLogged];
+            log.entries.push_back({ending, begin, end});
+        }
+    } catch (...) {
+        log.incompleteThrough = ending;
+    }
+}
+
+std::pair<std::uint64_t, std::uint64_t> rangesOver(std::uint64_t address, std::uint64_t end) {
+    const auto& ranges = registry().ranges;
+    std::pair extent{address, end};
+    auto it = ranges.upper_bound(address);
+    if (it != ranges.begin()) --it;
+    for (; it != ranges.end() && it->first < end; ++it) {
+        const auto finish = it->first + it->second->bytes;
+        if (finish <= address) continue;
+        extent.first = std::min(extent.first, it->first);
+        extent.second = std::max(extent.second, finish);
+    }
+    return extent;
+}
 
 void announceRetired(MutationState* state) {
     for (const auto& [begin, end] : state->retired) {
         const std::pair<std::uint64_t, std::uint64_t> span{begin, end};
-        if (std::find(state->retiring.begin(), state->retiring.end(), span) != state->retiring.end()) continue;
-        state->retiring.push_back(span);
-        logRetiring(begin, end);
+        if (std::any_of(state->retiring.begin(), state->retiring.end(), [&](const AnnouncedRetiring& announced) { return announced.span == span; })) continue;
+        const auto logged = rangesOver(begin, end);
+        state->retiring.push_back({span, logged});
+        logRetiring(logged.first, logged.second);
     }
 }
 
@@ -373,6 +422,7 @@ bool resolveTrapsUnlocked(MutationState* state, std::uintptr_t address, std::siz
     bool released = false;
     if (!GuestWriteWatch::GuestWriteWatchBeginUntrappedAccess_nid_postfix(pointer, span)) {
         announceRetired(state);
+        logUnfinished(*state);
         released = true;
         state->lock.unlock();
         try {
@@ -422,10 +472,12 @@ void releaseWaiting(MutationState* state, std::span<const std::pair<std::uintptr
     if (released == state->waiting.end()) return;
     for (auto it = released; it != state->waiting.end(); ++it) {
         unretire(*it);
-        const auto announced = std::find(state->retiring.begin(), state->retiring.end(), std::pair<std::uint64_t, std::uint64_t>{it->first, it->second});
+        const std::pair<std::uint64_t, std::uint64_t> span{it->first, it->second};
+        const auto announced = std::find_if(state->retiring.begin(), state->retiring.end(), [&](const AnnouncedRetiring& item) { return item.span == span; });
         if (announced != state->retiring.end()) {
+            const auto logged = announced->logged;
             state->retiring.erase(announced);
-            logRetired(it->first, it->second);
+            logRetired(logged.first, logged.second);
         }
         state->retired.erase(std::find(state->retired.begin(), state->retired.end(), *it));
     }
@@ -525,7 +577,7 @@ void GuestAllocationsEnd_nid_postfix(void* mutation) noexcept {
         complete = false;
     }
     if (state->mapChanged) mapGeneration.fetch_add(1, std::memory_order_release);
-    for (const auto& [begin, end] : state->retiring) logRetired(begin, end);
+    for (const auto& announced : state->retiring) logRetired(announced.logged.first, announced.logged.second);
     const auto ended = logChanges(spans, complete);
     if (const auto callback = invalidator.load(std::memory_order_acquire)) {
         for (const auto& [address, bytes] : state->changed) callback(address, bytes);
@@ -889,6 +941,7 @@ bool GuestAllocationsWaitedForPins_nid_postfix(void* mutation, const std::pair<s
     if (pinned == spans.end()) {
         if (state != nullptr) {
             state->syncedRounds = 0;
+            state->waiterRounds = 0;
             for (const auto& span : spans) {
                 if (span.second != 0) state->unpinned.push_back(span);
             }
@@ -901,7 +954,9 @@ bool GuestAllocationsWaitedForPins_nid_postfix(void* mutation, const std::pair<s
         return false;
     }
     const auto [address, bytes] = *pinned;
-    if (std::chrono::steady_clock::now() >= deadline) {
+    const auto waiter = pinWaiter.load(std::memory_order_acquire);
+    const bool answered = waiter == nullptr || state == nullptr || !state->lock.owns_lock() || state->waiterRounds >= PinWaiterRounds;
+    if (answered && std::chrono::steady_clock::now() >= deadline) {
         if (state != nullptr && state->lock.owns_lock()) releaseWaiting(state, {});
         PinnedFailure(address, bytes, ("waited " + std::to_string(pinWait().count()) + " ms for the lease (APS5_PIN_WAIT_MS)").c_str());
     }
@@ -912,7 +967,7 @@ bool GuestAllocationsWaitedForPins_nid_postfix(void* mutation, const std::pair<s
     retire(state, spans, true);
     releaseWaiting(state, spans);
     announceRetired(state);
-    const auto waiter = pinWaiter.load(std::memory_order_acquire);
+    logUnfinished(*state);
     bool progressed = false;
     state->lock.unlock();
     try {
@@ -924,6 +979,7 @@ bool GuestAllocationsWaitedForPins_nid_postfix(void* mutation, const std::pair<s
         throw;
     }
     state->lock.lock();
+    ++state->waiterRounds;
     if (progressed && ++state->syncedRounds == 8) std::fprintf(stderr, "[gpu] leased allocation 0x%llx+0x%llx still pinned after %d recorder syncs\n", static_cast<unsigned long long>(address), static_cast<unsigned long long>(bytes), state->syncedRounds);
     return true;
 }
@@ -1371,6 +1427,11 @@ std::shared_ptr<const Range> GuestAllocationsReadablePart_nid_no_patch(std::uint
         if (address < end && begin < address + bytes) return nullptr;
     }
     return range;
+}
+
+bool GuestAllocationsTryContains_nid_no_patch(std::uintptr_t address) {
+    const std::unique_lock lock(registry().mutex, std::try_to_lock);
+    return lock.owns_lock() && lookupLocked(address, false) != nullptr;
 }
 
 bool GuestAllocationsRetiring_nid_no_patch() {

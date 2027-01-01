@@ -1,5 +1,6 @@
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
 #include "ProgramSdkVersion.hpp"
+#include "ResourceRequestPrograms.hpp"
 
 #include <array>
 #include <bit>
@@ -666,6 +667,8 @@ void TestCookieBlocking() {
     constexpr std::string_view site = "https://www.site.example/page";
     constexpr std::string_view tracker = "https://cdn.tracker.example/pixel";
     Require(!BlocksCookies(session, site, tracker));
+    const auto* const marked = ResourceRequestPrograms::MarkedRequest<LegacyResourceRequestBase>();
+    Require(!_ZNK7WebCore21NetworkStorageSession18shouldBlockCookiesERKNS_15ResourceRequestEN3WTF8OptionalINS4_16ObjectIdentifierINS_19FrameIdentifierTypeEEEEENS5_INS6_INS_18PageIdentifierTypeEEEEENS_35ShouldRelaxThirdPartyCookieBlockingE(session, marked, &None, &None, false));
     session.bytes[40] = std::byte{1};
     Require(BlocksCookies(session, site, tracker) && !BlocksCookies(session, site, tracker, None, None, true));
     Require(!BlocksCookies(session, site, "https://static.site.example/") && !BlocksCookies(session, "about:blank", tracker) && !BlocksCookies(session, site, "data:,x"));

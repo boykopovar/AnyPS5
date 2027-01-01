@@ -1,0 +1,9 @@
+# libSceAudioOut
+
+## change [sceAudioOut2ContextGetQueueLevel guest outputs]
+
+- [sceAudioOut2ContextGetQueueLevel guest outputs](../../../core/libs/prx/libSceAudioOut/src/AudioOut2Context.cpp) (libSceAudioOut) - [one payload run](https://github.com/project-oops/obSCEne/blob/de5efc406319ade18df00654025494804405a7fb/reports/hardware/report-20261013-172400.log#L2545-L2550) and [another](https://github.com/project-oops/obSCEne/blob/de5efc406319ade18df00654025494804405a7fb/reports/hardware/report-20261014-004800.log#L876-L881) show an empty live context accepts either output alone and rejects two null outputs with 0x80268001. Handles 1 and -1 also returned that code with valid outputs. AnyPS5 still checks handles first and returns its invalid-handle error. The low-latency call accepts two null outputs. An unwritable output returns 0x80260502 and preserves errno. The first write can precede a failed second one. Low-latency behavior, error order and failed-copy code remain unmeasured.
+
+## change [sceAudioOut2LoInit, sceAudioOut2LoContext* and sceAudioOut2LoPort* calls]
+
+- [sceAudioOut2LoInit, sceAudioOut2LoContext* and sceAudioOut2LoPort* calls](../../../core/libs/prx/libSceAudioOut/src/AudioOut2Low.cpp) (libSceAudioOut) use the same playback path, grain, depth and 40 ms cushion as ordinary calls. LoInit only marks initialized. LoContextGetQueueLevel still permits two null outputs. [SharpProspero](https://github.com/SvenGDK/SharpProspero/blob/5dfdb4b0b166e83dc9ae275001afb695f12c7174/src/SharpProspero/Interop/Audio/AudioOut2.cs#L489-L545) only says each call takes the same handles and parameter blocks as its counterpart and drives the low-latency clock with a shallow queue and a small grain ([docs](https://github.com/SvenGDK/SharpProspero/blob/5dfdb4b0b166e83dc9ae275001afb695f12c7174/docs/audio.md#L662-L668)). The console grain and depth limits, cross-service handles (accepted here) and repeated LoInit result (0 here) remain unverified.

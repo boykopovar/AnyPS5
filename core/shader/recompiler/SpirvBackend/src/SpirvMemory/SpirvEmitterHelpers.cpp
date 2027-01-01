@@ -91,6 +91,14 @@ bool OrderedLdsLanesActive(const SpirvEmitterState& state) {
     return OrderedLdsLanesActive(state.program.WaveSize(), state.hostSubgroupSize, state.laneCount);
 }
 
+bool OrderedWriteExchangeActive(const SpirvEmitterState& state) {
+    if (state.program.Resources().stage != IrShaderStage::Compute || state.waveLdsScope != spv::ScopeSubgroup) return false;
+    if (state.hostSubgroupSize == 0u) return false;
+    if (!state.waveLdsMemoryBarriers && state.program.WaveSize() >= state.hostSubgroupSize) return false;
+    const std::uint32_t hostPerWave = std::max(1u, state.program.WaveSize() / state.laneCount);
+    return state.hostSubgroupSize >= hostPerWave && state.hostSubgroupSize % hostPerWave == 0u;
+}
+
 std::uint32_t OrderedLdsScratchDwords(const ShaderWorkgroupInputInfo& workgroup, std::uint32_t waveSize, std::uint32_t hostSubgroupSize, std::uint32_t laneCount, bool computeDerivatives, bool spannedWave, bool hasOrderedExchange, IrShaderStage stage) {
     if (!hasOrderedExchange || stage != IrShaderStage::Compute || !OrderedLdsLanesActive(waveSize, hostSubgroupSize, laneCount)) return 0u;
     const auto localSize = WorkgroupLocalSize(workgroup, computeDerivatives, spannedWave, laneCount);

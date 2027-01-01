@@ -2,7 +2,7 @@
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
 #include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 #include "prx/libSceNKWebKit/tests/ProgramOrigin.hpp"
-#include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
+#include "prx/libSceNKWebKit/tests/ResourceRequestPrograms.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -94,7 +94,7 @@ struct Request {
         base.sameSiteDisposition = 2;
         base.priority = 2;
         base.requester = 4;
-        base.inspectorInitiatorNodeIdentifier = {true, 7};
+        ResourceRequestPrograms::SetNodeIdentifier(base, 7);
         base.allowCookies = true;
         base.resourceRequestUpdated = true;
         base.platformRequestUpdated = true;
@@ -108,6 +108,7 @@ struct Request {
         ReleaseHeaders(Map(base).common);
         ReleaseHeaders(Map(base).uncommon);
         NKWebKit::WtfAbi::Release(base.url.impl);
+        NKWebKit::WtfAbi::Release(base.firstPartyForCookies.impl);
     }
 
     Request& Set(const String& name, std::string_view value) {
@@ -126,8 +127,10 @@ static ProgramOrigin Origin() {
 struct Preflight {
     LegacyResourceRequestBase base;
 
-    Preflight(const Request& request, const String& referrer)
-        : base(_ZN7WebCore35createAccessControlPreflightRequestERKNS_15ResourceRequestERNS_14SecurityOriginERKN3WTF6StringE(&request.base, Origin().Get(), &referrer)) {
+    Preflight(const LegacyResourceRequestBase* request, const String& referrer)
+        : base(_ZN7WebCore35createAccessControlPreflightRequestERKNS_15ResourceRequestERNS_14SecurityOriginERKN3WTF6StringE(request, Origin().Get(), &referrer)) {
+    }
+    Preflight(const Request& request, const String& referrer) : Preflight(&request.base, referrer) {
     }
     explicit Preflight(const Request& request) : Preflight(request, String()) {
     }
@@ -137,6 +140,7 @@ struct Preflight {
         ReleaseHeaders(Map(base).common);
         ReleaseHeaders(Map(base).uncommon);
         NKWebKit::WtfAbi::Release(base.url.impl);
+        NKWebKit::WtfAbi::Release(base.firstPartyForCookies.impl);
     }
 
     std::string Headers() {
@@ -168,10 +172,13 @@ struct Preflight {
 static constexpr std::string_view kBasic = "Origin: https://example.com\nAccess-Control-Request-Method: PUT\n";
 
 static void TestFields() {
+    const bool sinceWebKit613 = !ResourceRequestPrograms::IsWebKit610();
     Request request;
     request.base.resourceRequestUpdated = false;
+    request.base.firstPartyForCookies = Parse("https://first.example/");
     const unsigned urlReferences = request.base.url.impl->refCount;
     const unsigned methodReferences = request.base.httpMethod.impl->refCount;
+    const unsigned firstPartyReferences = request.base.firstPartyForCookies.impl->refCount;
     {
         Preflight preflight(request);
         const auto& base = preflight.base;
@@ -179,7 +186,13 @@ static void TestFields() {
         Require(base.url.impl == request.base.url.impl && request.base.url.impl->refCount == urlReferences + 2);
         Require(std::memcmp(&base.url, &request.base.url, sizeof(URL)) == 0);
         Require(base.timeoutInterval == 0);
-        Require(base.firstPartyForCookies.impl == nullptr && base.firstPartyForCookies.bits == 0);
+        if (sinceWebKit613) {
+            Require(std::memcmp(&base.firstPartyForCookies, &request.base.firstPartyForCookies, sizeof(URL)) == 0);
+            Require(request.base.firstPartyForCookies.impl->refCount == firstPartyReferences + 2);
+        } else {
+            Require(base.firstPartyForCookies.impl == nullptr && base.firstPartyForCookies.bits == 0);
+        }
+        Require(!base.isAppInitiated);
         Require(Contents(base.httpMethod.impl) == "OPTIONS" && base.httpMethod.impl->refCount == 2 && (base.httpMethod.impl->hashAndFlags & 4));
         Require(base.initiatorIdentifier.impl == nullptr);
         Require(base.cachePartition.impl == NKWebKit::WtfAbi::EmptyStringImpl());
@@ -189,13 +202,16 @@ static void TestFields() {
         Require(base.responseContentDispositionEncodingFallbackArray.buffer == nullptr && base.responseContentDispositionEncodingFallbackArray.size == 0);
         Require(base.httpBody == nullptr);
         Require(base.cachePolicy == 0 && base.sameSiteDisposition == 0 && base.priority == 2 && base.requester == 0);
-        Require(!base.inspectorInitiatorNodeIdentifier.engaged);
+        Require(!ResourceRequestPrograms::NodeIdentifier(base));
         Require(!base.allowCookies && base.resourceRequestUpdated && !base.platformRequestUpdated);
         Require(base.resourceRequestBodyUpdated && !base.platformRequestBodyUpdated && !base.hiddenFromInspector && !base.isTopSite);
     }
     Require(request.base.url.impl->refCount == urlReferences);
     Require(request.base.httpMethod.impl->refCount == methodReferences);
     Require(Contents(request.base.httpMethod.impl) == "PUT" && request.base.timeoutInterval == 30 && request.base.allowCookies);
+
+    request.base.isAppInitiated = true;
+    Require(Preflight(request).base.isAppInitiated == sinceWebKit613);
 
     for (unsigned priority : {0u, 1u, 3u, 4u, 200u}) {
         Request other;
@@ -207,7 +223,10 @@ static void TestFields() {
     Request nullMethod;
     nullMethod.base.httpMethod = String();
     Preflight preflight(nullMethod);
-    Require(preflight.Headers() == "Origin: https://example.com\nAccess-Control-Request-Method: <null>\n");
+    const std::string withoutMethod = "Origin: https://example.com\nAccess-Control-Request-Method: <null>\n";
+    Require(preflight.Headers() == withoutMethod);
+    Preflight marked(ResourceRequestPrograms::MarkedRequest<LegacyResourceRequestBase>(), String());
+    Require(marked.Headers() == withoutMethod);
 }
 
 static void TestCredentials() {
@@ -253,8 +272,41 @@ static void TestReferrer() {
         Preflight preflight(request, referrer);
         Require(preflight.Headers() == std::string(kBasic) + "Referer: r\nAccess-Control-Request-Headers: x-custom\n");
     }
-    const String tooLong = Text(std::string(4097, 'a'));
-    Require(Throws<std::logic_error>([&] { Preflight preflight(request, tooLong); }));
+}
+
+static void TestLongReferrer() {
+    const std::string end = ResourceRequestPrograms::IsWebKit610() ? "" : "/";
+    const std::string path(4096, 'a');
+    Request request;
+    request.Set("X-Custom", "v");
+    const auto headers = [&](const String& referrer) { return Preflight(request, referrer).Headers(); };
+    const auto expected = [](const std::string& origin) {
+        return std::string(kBasic) + "Referer: " + origin + "\nAccess-Control-Request-Headers: x-custom\n";
+    };
+    for (const bool wide : {false, true}) {
+        const String page = Text("https://user:pass@a.example:8443/" + path, wide);
+        const unsigned references = page.impl->refCount;
+        request.base.resourceRequestUpdated = false;
+        Require(headers(page) == expected("https://a.example:8443" + end));
+        Require(request.base.resourceRequestUpdated && page.impl->refCount == references);
+    }
+    Require(headers(Text("http://a.example:80/" + path)) == expected("http://a.example" + end));
+    Require(headers(Text("data:text/plain," + path)) == expected("null"));
+    Require(headers(Text(path + "a")) == expected("null"));
+
+    const std::string withoutReferrer = std::string(kBasic) + "Access-Control-Request-Headers: x-custom\n";
+    const auto originOfLength = [](std::size_t length) {
+        const std::string scheme = "https://";
+        return scheme + std::string(length - scheme.size(), 'h');
+    };
+    Require(headers(Text(originOfLength(4095) + "/page")) == expected(originOfLength(4095) + end));
+    Require(headers(Text(originOfLength(4096) + "/page")) == (end.empty() ? expected(originOfLength(4096)) : withoutReferrer));
+    Require(headers(Text(originOfLength(4097) + "/page")) == withoutReferrer);
+
+    request.base.resourceRequestUpdated = false;
+    const String blob = Text("blob:https://a.example/" + path);
+    Require(Throws<std::runtime_error>([&] { headers(blob); }));
+    Require(!request.base.resourceRequestUpdated);
 }
 
 static void TestRequestHeaders() {
@@ -373,14 +425,16 @@ static void TestArguments() {
 }
 
 int main() {
-    for (const auto version : {0x03000000u, 0x08000000u, 0x09000000u}) {
+    for (const auto version : {0x03000000u, 0x05000000u, 0x08000000u, 0u, 0x09000000u}) {
         ProgramSdkVersion::Set(version);
         TestFields();
         TestCredentials();
         TestReferrer();
+        TestLongReferrer();
         TestRequestHeaders();
         TestArguments();
     }
+    ProgramSdkVersion::Set(0x03000000u);
     std::puts("libSceNKWebKit CORS preflight request tests passed");
     return 0;
 }

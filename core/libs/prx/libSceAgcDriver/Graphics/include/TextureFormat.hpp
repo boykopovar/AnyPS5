@@ -14,8 +14,10 @@ struct Context;
 
 enum class TextureRepack : std::uint32_t { Float10_11_11, DepthToFloat, Rotate1_5_5_5, Depth32Stride, DepthStencilToFloat, DepthStencilToUint, StencilDepthToFloat, StencilDepthToUint, Stencil32Stride };
 
+VkFormat ProbeTextureFormat(std::uint32_t guestFormat);
 VkFormat ResolveTextureFormat(std::uint32_t guestFormat);
 VkFormat DccClearTextureFormat(std::uint32_t guestFormat);
+VkFormat PackedStorageViewFormat(VkFormat format);
 VkComponentSwizzle TextureComponentChannel(std::uint32_t guestFormat, VkComponentSwizzle component);
 std::uint32_t SrgbDecodeFormats(PFN_vkGetPhysicalDeviceFormatProperties formatProperties, VkPhysicalDevice physical);
 std::uint32_t ScaledSampledFormats(PFN_vkGetPhysicalDeviceFormatProperties formatProperties, VkPhysicalDevice physical);
