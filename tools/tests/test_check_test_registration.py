@@ -80,6 +80,53 @@ class CheckTestRegistrationTests(unittest.TestCase):
         lines = [line.strip() for line in check_test_registration.workflow_run_lines(content)]
         self.assertEqual(lines, ["python3 a.py", "python3 b.py", "echo hi"])
 
+    def test_workflow_run_lines_decodes_yaml_quoted_scalars(self):
+        cases = {
+            r'"python3 test_a.py\npython3 test_b.py"': "python3 test_a.py\npython3 test_b.py",
+            r'"echo \\n"': r"echo \n",
+            r'"python3\x20test_a.py \u0041Tests"': "python3 test_a.py ATests",
+            r'"echo \"caf\u00e9\U0001f600\"" # scalar comment': 'echo "caf\u00e9\U0001f600"',
+            '"echo café😀"': "echo café😀",
+            "'python3 test_a.py ''ATests'''": "python3 test_a.py 'ATests'",
+            r'"echo \0\a\b\t\n\v\f\r\e\ \"\/\\\N\_\L\P"': 'echo \0\a\b\t\n\v\f\r\x1b "/\\\x85\xa0\u2028\u2029',
+        }
+        for scalar, expected in cases.items():
+            with self.subTest(scalar=scalar):
+                content = f"jobs:\n  t:\n    steps:\n      - run: {scalar}\n"
+                self.assertEqual(list(check_test_registration.workflow_run_lines(content)), [expected])
+        for scalar in (r'"python3 test_a.py\q"', '"python3 test_a.py" trailing', '"python3 test_a.py'):
+            with self.subTest(scalar=scalar):
+                content = f"jobs:\n  t:\n    steps:\n      - run: {scalar}\n"
+                self.assertEqual(list(check_test_registration.workflow_run_lines(content)), [])
+
+    def test_workflow_scalars_leave_non_yaml_escapes_unchanged(self):
+        command = r"python3 test_a.py\npython3 test_b.py"
+        for scalar in (command, f"'{command}'"):
+            with self.subTest(scalar=scalar):
+                content = f"jobs:\n  t:\n    steps:\n      - run: {scalar}\n"
+                self.assertEqual(list(check_test_registration.workflow_run_lines(content)), [command])
+        content = f"jobs:\n  t:\n    steps:\n      - run: |\n          {command}\n"
+        self.assertEqual([line.strip() for line in check_test_registration.workflow_run_lines(content)], [command])
+
+    def test_workflow_commands_preserve_quoted_newlines(self):
+        commands = ["python3 test_a.py ATests", "python3 test_b.py"]
+        self.assertEqual(list(check_test_registration.workflow_commands("\n".join(commands))), commands)
+        command = "printf 'python3 test_a.py\npython3 test_b.py'"
+        self.assertEqual(list(check_test_registration.workflow_commands(command)), [command])
+        line = "python3 test_a.py ATests # python3 test_c.py\npython3 test_b.py"
+        self.assertEqual([command.strip() for command in check_test_registration.workflow_commands(line) if command.strip()],
+                         commands)
+        command = "echo python3\u2028test_a.py\u2029test_b.py"
+        self.assertEqual(list(check_test_registration.workflow_commands(command)), [command])
+        command = 'python3 test_a.py -k "one\'two" \\\n-k "three\'four"'
+        self.assertEqual(list(check_test_registration.workflow_script_invocations(command)),
+                         [["test_a.py", "-k", "one'two", "-k", "three'four"]])
+        command = 'python3 "test_\\\na.py"'
+        self.assertEqual(list(check_test_registration.workflow_script_invocations(command)), [["test_a.py"]])
+        command = "pyth\\\non3 test_a.py"
+        self.assertEqual(list(check_test_registration.workflow_script_invocations(command)), [["test_a.py"]])
+        command = "python3 'test_\\\na.py'"
+        self.assertEqual(list(check_test_registration.workflow_script_invocations(command)), [])
 
     def test_workflow_run_lines_joins_bash_line_continuations_within_a_step(self):
         content = (

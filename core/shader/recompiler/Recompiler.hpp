@@ -484,6 +484,7 @@ struct SpirvTarget {
     std::uint32_t pixelFunctionStorageDwords = 4096u;
     bool deviceScopeLdsMemoryBarriers = false;
     bool ldsLockFences = false;
+    bool laneOrderedLdsAtomics = false;
     bool deviceAtomicWorkgroupMemoryBarriers = false;
     bool coherentLoopLoadBarriers = false;
     bool fragmentBarycentricBuiltins = false;
@@ -562,6 +563,7 @@ struct TessellationConfiguration {
     std::uint32_t instancePatches = 0;
     bool drawParameters = false;
     bool mergedHull = false;
+    bool onChip = false;
 };
 
 inline constexpr std::uint32_t MeshDrawPushOffsetBytes = 104;
