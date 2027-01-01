@@ -32,6 +32,7 @@ struct DriverTestAccess {
         auto& label = labels.labels.emplace_back();
         label.address = address;
         label.size = sizeof(value);
+        label.width = sizeof(value);
         std::memcpy(label.bytes.data(), &value, sizeof(value));
         labels.since = std::chrono::steady_clock::now();
         Execute(command);
