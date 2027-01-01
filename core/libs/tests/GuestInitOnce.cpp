@@ -1,4 +1,5 @@
-#include "prx/libSceLibcInternal/include/Api.hpp"
+#include "prx/libc/include/Api.hpp"
+#include "prx/libkernel/include/Api.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <atomic>
 #include <chrono>
@@ -66,6 +67,7 @@ void RequireLinkAlternateNamesAborts() {
 }
 
 int main(int argc, char** argv) {
+    Require(getpid_nid_postfix() > 0, "libkernel is loaded");
 #ifdef _WIN32
     if (argc == 2 && std::strcmp(argv[1], "--abort-child") == 0) {
         SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
