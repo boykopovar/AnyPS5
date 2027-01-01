@@ -85,7 +85,6 @@
 #include <deque>
 #include <stdexcept>
 #include <string>
-#include <utility>
 #include <vector>
 
 #ifdef __APPLE__
@@ -1477,9 +1476,12 @@ int AwaitConnection(Socket& socket, int flags) {
         std::lock_guard lock(socket.modeMutex);
         socket.connecting = false;
         if (progress == GuestSockets::ConnectProgress::Failed) socket.connectFailure = GuestSockets::GuestErrorFromHost(WSAECONNREFUSED);
+        const bool unreported = progress == GuestSockets::ConnectProgress::Failed && socket.options.reportedError != failure;
+        if (unreported && (flags & GuestPeek) != 0) return GuestSockets::GuestErrorFromHost(failure);
         socket.receiveShut = socket.receiveShut || socket.connectFailure != 0;
         if (progress == GuestSockets::ConnectProgress::Connected) return 0;
-        if (std::exchange(socket.options.reportedError, failure) == failure) return 0;
+        if (!unreported) return 0;
+        socket.options.reportedError = failure;
         return GuestSockets::GuestErrorFromHost(failure);
     }
 }

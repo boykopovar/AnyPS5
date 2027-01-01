@@ -1369,7 +1369,9 @@ int await_connection(int s, const Sock& socket, int flags) {
             if (progress == GuestSockets::ConnectProgress::Failed) {
                 it->second.connectPending = false;
                 it->second.connectRefused = true;
-                return std::exchange(it->second.reported_error, failure) == failure ? RECEIVE_NOTHING : net_error(failure);
+                if (it->second.reported_error == failure) return RECEIVE_NOTHING;
+                if ((flags & NET_MSG_PEEK) == 0) it->second.reported_error = failure;
+                return net_error(failure);
             }
         }
         if (!waits || std::chrono::steady_clock::now() >= deadline) return NET_EAGAIN;

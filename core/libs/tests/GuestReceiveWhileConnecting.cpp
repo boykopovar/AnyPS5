@@ -25,6 +25,7 @@ static constexpr int NonBlockingOption = 0x1200;
 static constexpr int ReceiveTimeoutOption = 0x1006;
 static constexpr int ErrorOption = 0x1007;
 static constexpr int DontWait = 0x80;
+static constexpr int Peek = 0x2;
 static constexpr int WouldBlock = 35;
 static constexpr int NotConnected = 57;
 static constexpr int ConnectionRefused = 61;
@@ -96,6 +97,11 @@ static void CheckUnconnected() {
 
 static void CheckRefused() {
     int socket = StartRefused();
+#ifdef _WIN32
+    Require((g_net ? sceNetSend(socket, "x", 1, 0) : send_nid_postfix(socket, "x", 1, 0)) < 0);
+    Require(ReceiveFails(socket, Peek, ConnectionRefused));
+    Require(ReceiveFails(socket, Peek | DontWait, ConnectionRefused));
+#endif
     Require(ReceiveFails(socket, 0, ConnectionRefused));
 #ifdef _WIN32
     Require(Receive(socket, 0) == 0 && Receive(socket, DontWait) == 0);
