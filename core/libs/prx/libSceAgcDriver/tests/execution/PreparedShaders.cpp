@@ -30,6 +30,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 #include <future>
 #include <barrier>
@@ -1042,6 +1043,11 @@ void Registration(bool indirect) {
     header.registers[threadRegisterIndex].value = 0;
     ExpectFailure([&] { AgcDriverRegisterShader_nid_postfix(&header.shader); }, "must be nonzero");
     header.registers[threadRegisterIndex].value = 1;
+    for (auto* reg : {&header.registers.front(), &header.registers.back(), &header.context.back(), &header.specials.vgt_shader_stages_en, &header.specials.vgt_gs_out_prim_type, &header.specials.ge_cntl, &header.specials.ge_user_vgpr_en}) {
+        const auto inside = std::exchange(reg->offset, 0x10000u);
+        ExpectFailure([&] { AgcDriverRegisterShader_nid_postfix(&header.shader); }, "names a register outside the register space");
+        reg->offset = inside;
+    }
     const auto program = code[0];
     code[0] = 0xffffffffu;
     AgcDriverRegisterShader_nid_postfix(&header.shader);
