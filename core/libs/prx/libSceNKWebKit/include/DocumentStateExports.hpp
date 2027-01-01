@@ -4,11 +4,14 @@
 #include "prx/libSceNKWebKit/include/TreeWalkerExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfValueExports.hpp"
 #include "prx/libSceNKWebKit/src/DocumentAbi.hpp"
-#include "prx/libSceNKWebKit/src/RegistrableDomainAbi.hpp"
 
 #include <cstddef>
 
 namespace NKWebKit::WebCoreAbi {
+
+struct RegistrableDomain {
+    WtfAbi::String domain;
+};
 
 struct ExceptionOrVoid {
     DomException exception{};
@@ -21,6 +24,7 @@ struct ExceptionOrVoid {
     ~ExceptionOrVoid() { WtfAbi::Release(exception.message); }
 };
 
+static_assert(sizeof(RegistrableDomain) == 8);
 static_assert(sizeof(ExceptionOrVoid) == 24);
 static_assert(offsetof(ExceptionOrVoid, hasValue) == 16);
 

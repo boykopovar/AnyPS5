@@ -10709,6 +10709,10 @@ int APS5_VABI _ZN7WebCore10inSameLineERKNS_15VisiblePositionES2_() {
     NotImplemented_nid_no_patch(__func__);
 }
 
+int APS5_VABI _ZN7WebCore10resolveDNSERKN3WTF6StringEmONS0_17CompletionHandlerIFvONSt12experimental15fundamentals_v38expectedINS0_6VectorINS_9IPAddressELm0ENS0_15CrashOnOverflowELm16ENS0_10FastMallocEEENS_8DNSErrorEEEEEE() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
 int APS5_VABI _ZN7WebCore11BitmapImageC1EPNS_13ImageObserverE() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -12457,6 +12461,18 @@ int APS5_VABI _ZN7WebCore14LoaderStrategyC2Ev() {
 }
 
 int APS5_VABI _ZN7WebCore14LoaderStrategyD0Ev() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZN7WebCore14LoggedInStatus13setTimeToLiveEN3WTF7SecondsE() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZN7WebCore14LoggedInStatus6createERKNS_17RegistrableDomainERKN3WTF6StringENS0_19CredentialTokenTypeENS0_18AuthenticationTypeE() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZN7WebCore14LoggedInStatus6createERKNS_17RegistrableDomainERKN3WTF6StringENS0_19CredentialTokenTypeENS0_18AuthenticationTypeENS4_7SecondsE() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -20466,6 +20482,14 @@ int APS5_VABI _ZNK7WebCore14HTMLCollection13namedItemSlowERKN3WTF10AtomStringE()
 
 
 int APS5_VABI _ZNK7WebCore14LoaderStrategy12ongoingLoadsEv() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZNK7WebCore14LoggedInStatus10hasExpiredEv() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZNK7WebCore14LoggedInStatus6expiryEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
