@@ -191,6 +191,7 @@ struct Socket : KernelSocketPoll::NativeOwner {
     bool connectPending = false;
     int connectsInHost = 0;
     int connectFailure = 0;
+    std::mutex peekMutex;
 #endif
     std::uint32_t inode = 0;
     std::weak_ptr<Socket> peer;
@@ -445,6 +446,9 @@ std::atomic<const KernelSocketPoll::Forwards*> socketForwards{nullptr};
 std::atomic<void (*)(int)> g_connectStartForTests{nullptr};
 std::atomic<void (*)(int)> g_closingForTests{nullptr};
 std::atomic<void (*)()> g_waitEnteredForTests{nullptr};
+std::atomic<void (*)()> g_pollRecordScanForTests{nullptr};
+std::atomic<void (*)()> g_pollRecordScanBlockedForTests{nullptr};
+std::atomic<void (*)()> g_receiveHeldForTests{nullptr};
 struct Forwarded {
     const KernelSocketPoll::Forwards* forwards = nullptr;
     int family = 0;
@@ -1564,7 +1568,11 @@ int WaitForTransfer(Socket& socket, bool send, int flags, int receiver = -1, boo
     static_cast<void>(receiver);
     constexpr bool watched = false;
 #endif
+#ifdef __linux__
+    if (timeout == 0 && !remainder && (send || socket.type == 1)) return 0;
+#else
     if (timeout == 0 && !watched && !remainder) return 0;
+#endif
     const ReadWatch watch(watched ? std::vector<int>{receiver} : std::vector<int>{});
     const auto deadline = started + std::chrono::seconds(timeout >> 32) +
         std::chrono::nanoseconds((static_cast<std::int64_t>(static_cast<std::uint32_t>(timeout)) * 1000000000) >> 32);
@@ -1916,6 +1924,9 @@ int FirstReceiveFlags(Socket& socket, int flags) {
         std::lock_guard lock(socket.modeMutex);
         if (socket.options.receiveTimeout != 0) first |= GuestDontWait;
     }
+#ifdef __linux__
+    if (socket.type != 1) first |= GuestDontWait;
+#endif
 #endif
     return NativeReceiveFlags(first, socket.type);
 }
@@ -1932,6 +1943,9 @@ bool WaitsAgain(Socket& socket, int flags) {
     return true;
 #else
     std::lock_guard lock(socket.modeMutex);
+#ifdef __linux__
+    if (socket.type != 1) return true;
+#endif
     return socket.options.receiveTimeout != 0;
 #endif
 }
@@ -1963,6 +1977,13 @@ std::int64_t ReceiveFirst(Socket& socket, int flags, int receiver, TReceive rece
     if (FailsWithKeptError(socket, flags)) return -1;
 #endif
     const auto attempt = [&] {
+#ifdef __linux__
+        std::unique_lock<std::mutex> peekLock;
+        if (socket.type != 1) {
+            peekLock = std::unique_lock<std::mutex>(socket.peekMutex);
+            if (const auto hook = g_receiveHeldForTests.load()) hook();
+        }
+#endif
         std::int64_t result = CountReceive(socket, flags, receive);
 #ifdef _WIN32
         if (result < 0 && WSAGetLastError() == WSAEINVAL && InternetDatagram(socket)) {
@@ -4376,7 +4397,98 @@ static bool SocketStillHeld(int descriptor, const void* owner) {
     throw std::runtime_error("poll: unsupported event flags " + std::to_string(events) + " on " + kind);
 }
 
-static bool PollDataQueued(std::uintptr_t value, bool pipe, short host, int lowWater) {
+static int PollMinimumRecordBytes(const Socket& socket) {
+    if (socket.family == 1) return 16;
+    return socket.family == 28 ? 28 : 16;
+}
+
+static long long PollQueuedBytes(NativeSocket descriptor) {
+#ifdef _WIN32
+    unsigned long queued = 0;
+    if (::ioctlsocket(descriptor, FIONREAD, &queued) != 0)
+#else
+    int queued = 0;
+    if (::ioctl(descriptor, FIONREAD, &queued) != 0)
+#endif
+        throw std::runtime_error("poll: querying the receive buffer of a socket failed, errno " + std::to_string(NativeError()));
+    return static_cast<long long>(queued);
+}
+
+#ifdef __linux__
+#ifdef SO_PEEK_OFF
+constexpr int HostPeekOffset = SO_PEEK_OFF;
+#else
+constexpr int HostPeekOffset = 42;
+#endif
+
+struct PollPeekOffset {
+    NativeSocket descriptor;
+    int offset;
+    ~PollPeekOffset() {
+        ::setsockopt(descriptor, SOL_SOCKET, HostPeekOffset, &offset, sizeof(offset));
+    }
+};
+
+static int PollRecordAddressBytes(const Socket& socket, socklen_t nameLength) {
+    if (socket.family == 1) {
+        if (socket.type == 5) return 16;
+        return nameLength <= 2 ? 16 : static_cast<int>(nameLength);
+    }
+    return socket.family == 28 ? 28 : 16;
+}
+
+static bool PollPeekRecord(const Socket& socket, int offset, ssize_t& length, int& addressBytes) {
+    if (::setsockopt(socket.value, SOL_SOCKET, HostPeekOffset, &offset, sizeof(offset)) != 0)
+        throw std::runtime_error("poll: setting the peek offset of socket descriptor " + std::to_string(socket.value) + " failed, host errno " + std::to_string(errno));
+    for (;;) {
+        unsigned char probe = 0;
+        iovec vector{&probe, sizeof(probe)};
+        sockaddr_storage address{};
+        msghdr message{};
+        message.msg_name = &address;
+        message.msg_namelen = sizeof(address);
+        message.msg_iov = &vector;
+        message.msg_iovlen = 1;
+        length = ::recvmsg(socket.value, &message, MSG_PEEK | MSG_DONTWAIT | MSG_TRUNC);
+        if (length < 0 && errno == EINTR) continue;
+        if (length < 0) return false;
+        addressBytes = PollRecordAddressBytes(socket, message.msg_namelen);
+        return true;
+    }
+}
+
+static bool PollScannedDataQueued(Socket& socket, int lowWater) {
+    std::unique_lock<std::mutex> peekLock(socket.peekMutex, std::defer_lock);
+    if (const auto hook = g_pollRecordScanBlockedForTests.load()) {
+        while (!peekLock.try_lock()) hook();
+    } else {
+        peekLock.lock();
+    }
+    int savedOffset = -1;
+    socklen_t savedLength = sizeof(savedOffset);
+    if (::getsockopt(socket.value, SOL_SOCKET, HostPeekOffset, &savedOffset, &savedLength) != 0)
+        throw std::runtime_error("poll: querying the peek offset of socket descriptor " + std::to_string(socket.value) + " failed, host errno " + std::to_string(errno));
+    const PollPeekOffset restore{socket.value, savedOffset};
+    ssize_t length = 0;
+    int addressBytes = 0;
+    if (!PollPeekRecord(socket, -1, length, addressBytes)) return false;
+    long long total = length + addressBytes;
+    if (total >= lowWater) return true;
+    const long long queuedData = socket.type == 5 ? PollQueuedBytes(socket.value) : -1;
+    long long dataOffset = length;
+    if (const auto hook = g_pollRecordScanForTests.load()) hook();
+    for (;;) {
+        if (queuedData >= 0 && dataOffset >= queuedData) return false;
+        if (dataOffset > INT_MAX) return false;
+        if (!PollPeekRecord(socket, static_cast<int>(dataOffset), length, addressBytes)) return false;
+        total += length + addressBytes;
+        dataOffset += length;
+        if (total >= lowWater) return true;
+    }
+}
+#endif
+
+static bool PollDataQueued(std::uintptr_t value, bool pipe, short host, int lowWater, Socket* socket) {
     const auto descriptor = static_cast<NativeSocket>(value);
 #ifndef _WIN32
     int queued = 0;
@@ -4390,19 +4502,36 @@ static bool PollDataQueued(std::uintptr_t value, bool pipe, short host, int lowW
 #endif
     bool listening = false;
     if (GuestSockets::NativeListening(value, listening) && listening) return true;
+    if (socket && socket->type == 2) {
+        if (lowWater <= PollMinimumRecordBytes(*socket)) return (host & (NativePollIn | POLLRDNORM)) != 0;
+#ifdef __linux__
+        return PollScannedDataQueued(*socket, lowWater);
+#else
+        NotImplemented_nid_no_patch("poll: POLLINIGNEOF on a datagram socket whose SO_RCVLOWAT is above the sender-address bytes of a queued datagram");
+#endif
+    }
+    if (socket && socket->type == 5) {
+        if (PollQueuedBytes(descriptor) <= 0) return false;
+        if (lowWater <= PollMinimumRecordBytes(*socket)) return true;
+#ifdef __linux__
+        return PollScannedDataQueued(*socket, lowWater);
+#else
+        NotImplemented_nid_no_patch("poll: POLLINIGNEOF on a sequenced-packet socket whose SO_RCVLOWAT is above the sender-address bytes of a queued record");
+#endif
+    }
     int type = 0;
 #ifdef _WIN32
     static_cast<void>(pipe);
     int length = sizeof(type);
-    unsigned long queued = 0;
-    if (::getsockopt(descriptor, SOL_SOCKET, SO_TYPE, reinterpret_cast<char*>(&type), &length) != 0 || ::ioctlsocket(descriptor, FIONREAD, &queued) != 0)
+    if (::getsockopt(descriptor, SOL_SOCKET, SO_TYPE, reinterpret_cast<char*>(&type), &length) != 0)
 #else
     socklen_t length = sizeof(type);
-    if (::getsockopt(descriptor, SOL_SOCKET, SO_TYPE, &type, &length) != 0 || ::ioctl(descriptor, FIONREAD, &queued) != 0)
+    if (::getsockopt(descriptor, SOL_SOCKET, SO_TYPE, &type, &length) != 0)
 #endif
         throw std::runtime_error("poll: querying the receive buffer of a socket failed, errno " + std::to_string(NativeError()));
+    const auto queuedBytes = PollQueuedBytes(descriptor);
     if (type == SOCK_DGRAM) return (host & (NativePollIn | POLLRDNORM)) != 0;
-    return queued >= static_cast<decltype(queued)>(type == SOCK_STREAM ? lowWater : 1);
+    return queuedBytes >= static_cast<long long>(type == SOCK_STREAM ? lowWater : 1);
 }
 
 #ifdef __APPLE__
@@ -4683,9 +4812,7 @@ static int PollDescriptors(GuestPollDescriptor* descriptors, std::uint32_t count
                     std::lock_guard lock(socket->modeMutex);
                     lowWater = std::max(1, socket->options.receiveLowWater);
                 }
-                if (!receiveShut && lowWater > 1 && socket->type != 1 && !Listening(*socket))
-                    NotImplemented_nid_no_patch("poll: POLLINIGNEOF on a datagram or sequenced-packet socket whose SO_RCVLOWAT is above 1");
-                if (receiveShut || !PollDataQueued(static_cast<std::uintptr_t>(native[i].fd), pipe, host, lowWater))
+                if (receiveShut || !PollDataQueued(static_cast<std::uintptr_t>(native[i].fd), pipe, host, lowWater, socket))
                     entry.revents = static_cast<short>(entry.revents & ~GuestPollReadable);
             }
             if (!entry.revents) readinessDropped = true;
@@ -4848,6 +4975,18 @@ extern "C" void GuestSocketClosingForTests_nid_no_patch(void (*hook)(int descrip
 
 extern "C" void GuestSocketWaitEnteredForTests_nid_no_patch(void (*hook)()) {
     g_waitEnteredForTests.store(hook);
+}
+
+extern "C" void GuestSocketPollRecordScanForTests_nid_no_patch(void (*hook)()) {
+    g_pollRecordScanForTests.store(hook);
+}
+
+extern "C" void GuestSocketPollScanBlockedForTests_nid_no_patch(void (*hook)()) {
+    g_pollRecordScanBlockedForTests.store(hook);
+}
+
+extern "C" void GuestSocketReceiveHeldForTests_nid_no_patch(void (*hook)()) {
+    g_receiveHeldForTests.store(hook);
 }
 
 std::int64_t GuestSockets::Read(int descriptor, void* buffer, std::size_t length) {
