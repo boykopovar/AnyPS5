@@ -1,7 +1,7 @@
 #pragma once
 #ifdef _WIN32
 #include <winsock2.h>
-#include <ws2tcpip.h>
+#include <mswsock.h>
 
 #include <algorithm>
 #include <chrono>
@@ -11,12 +11,13 @@
 
 namespace GuestSockets {
 inline bool UnconnectedStream(SOCKET socket) {
+    constexpr DWORD neverConnected = ~DWORD{0};
+    DWORD seconds = 0;
+    int length = sizeof(seconds);
     int type = 0;
-    int length = sizeof(type);
-    sockaddr_storage peer{};
-    int size = sizeof(peer);
-    return ::getpeername(socket, reinterpret_cast<sockaddr*>(&peer), &size) != 0 &&
-        ::getsockopt(socket, SOL_SOCKET, SO_TYPE, reinterpret_cast<char*>(&type), &length) == 0 && type == SOCK_STREAM;
+    int size = sizeof(type);
+    return ::getsockopt(socket, SOL_SOCKET, SO_CONNECT_TIME, reinterpret_cast<char*>(&seconds), &length) == 0 && seconds == neverConnected &&
+        ::getsockopt(socket, SOL_SOCKET, SO_TYPE, reinterpret_cast<char*>(&type), &size) == 0 && type == SOCK_STREAM;
 }
 
 inline int PollWithRefusals(WSAPOLLFD* entries, std::size_t count, int timeoutMilliseconds) {
