@@ -22,7 +22,6 @@ extern "C" void NetCtlSetStunServers_nid_no_patch(const sockaddr_in*, std::size_
 static constexpr int SigUsr1 = 30;
 static constexpr int InfoIpAddress = 14;
 static constexpr int NotConnected = static_cast<int>(0x80412108);
-static constexpr int StunFailed = 1;
 static constexpr int StunOk = 2;
 static constexpr std::size_t StunHeaderSize = 20;
 
@@ -61,6 +60,16 @@ static void RaiseAndWait(Pthread thread) {
     }
 }
 
+static int OpenServer(sockaddr_in& address) {
+    const int server = ::socket(AF_INET, SOCK_DGRAM, 0);
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t length = sizeof(address);
+    Require(server >= 0 && ::bind(server, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == 0 &&
+        ::getsockname(server, reinterpret_cast<sockaddr*>(&address), &length) == 0, "open a server");
+    return server;
+}
+
 static std::array<std::uint8_t, StunHeaderSize> ReceiveRequest(int server, sockaddr_in& client) {
     pollfd entry{server, POLLIN, 0};
     Require(::poll(&entry, 1, 5000) == 1, "no binding request arrived");
@@ -92,14 +101,11 @@ int main(int argc, char** argv) {
     in_addr host{};
     Require(::inet_pton(AF_INET, reinterpret_cast<const char*>(&info), &host) == 1, "read the host address");
 
-    const int server = ::socket(AF_INET, SOCK_DGRAM, 0);
-    sockaddr_in address{};
-    address.sin_family = AF_INET;
-    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    socklen_t length = sizeof(address);
-    Require(server >= 0 && ::bind(server, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == 0 &&
-        ::getsockname(server, reinterpret_cast<sockaddr*>(&address), &length) == 0, "open the server");
-    NetCtlSetStunServers_nid_no_patch(&address, 1, 900);
+    std::array<sockaddr_in, 2> addresses{};
+    const int server = OpenServer(addresses[0]);
+    const int nextServer = OpenServer(addresses[1]);
+    constexpr std::chrono::milliseconds silence{300};
+    NetCtlSetStunServers_nid_no_patch(addresses.data(), answers ? 1 : 2, answers ? 900 : static_cast<int>(silence.count()));
 
     Require(sceKernelInstallExceptionHandler(SigUsr1, reinterpret_cast<void*>(&Handler)) == 0, "sceKernelInstallExceptionHandler failed");
     const auto start = std::chrono::steady_clock::now();
@@ -114,21 +120,19 @@ int main(int argc, char** argv) {
         }
         Answer(server, client, host, request);
     } else {
-        while (std::chrono::steady_clock::now() < start + std::chrono::milliseconds(300)) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        pollfd entry{nextServer, POLLIN, 0};
+        while (::poll(&entry, 1, 50) == 0) {
+            Require(!returned.load(), "every raise started the time-out again, the next server was never asked");
             RaiseAndWait(thread);
         }
-        Require(!returned.load(), "a raise ended the wait before its time-out");
-        while (!returned.load()) {
-            Require(std::chrono::steady_clock::now() < start + std::chrono::seconds(5), "every raise started the time-out again");
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
-            Require(sceKernelRaiseException(thread, SigUsr1) == 0, "sceKernelRaiseException failed");
-        }
+        Require(std::chrono::steady_clock::now() - start >= silence, "a raise ended the wait before its time-out");
+        const auto nextRequest = ReceiveRequest(nextServer, client);
+        Answer(nextServer, client, host, nextRequest);
     }
     finish.store(true);
     Require(scePthreadJoin(thread, nullptr) == 0, "scePthreadJoin failed");
     Require(natInfoResult == 0, "sceNetCtlGetNatInfo failed");
-    Require(natInfo.stun_status == (answers ? StunOk : StunFailed), answers ? "a raise ended the wait for the server's answer" : "a silent server gave an answer");
+    Require(natInfo.stun_status == StunOk, answers ? "a raise ended the wait for the server's answer" : "the next server's answer was lost");
     std::printf("%s: %d raises, status %d\n", argv[1], deliveries.load(), natInfo.stun_status);
     return 0;
 }
