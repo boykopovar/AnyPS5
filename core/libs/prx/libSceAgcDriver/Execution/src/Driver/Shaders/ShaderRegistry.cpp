@@ -1599,7 +1599,7 @@ std::shared_ptr<SplitTableCallParts> SplitTableCallPartsFor(const ShaderRecompil
             if (!merged) return nullptr;
             auto decodedMerged = ShaderRecompiler::RdnaInstructionDecoder{}.Decode(merged->code);
             std::string continuationRefusal;
-            if (!whole && !ShaderRecompiler::ContinueTableCall(decodedMerged, merged->call, callees, vectorCount, continuationRefusal)) continue;
+            if (!whole && !ShaderRecompiler::ContinueTableCall(decodedMerged, merged->call, callees, vectorCount, continuationRefusal, request.context.waveSize)) continue;
             std::fprintf(stderr, "[gpu] compute shader 0x%llx: %zu table call sites merged into one at pc 0x%x, selecting the site in s%u%s\n", static_cast<unsigned long long>(request.shader.codeAddress), site->calls.size(), merged->call.programCounter, merged->selector, whole ? ", the whole program after its first two instructions continued" : "");
             mergedCode = std::move(merged->code);
             mergedProgram = std::move(decodedMerged);
@@ -1624,7 +1624,7 @@ std::shared_ptr<SplitTableCallParts> SplitTableCallPartsFor(const ShaderRecompil
         parts->continuation = built.continuation;
     } else {
         std::string continuationRefusal;
-        const auto continuation = ShaderRecompiler::ContinueTableCall(program, call, callees, vectorCount, continuationRefusal);
+        const auto continuation = ShaderRecompiler::ContinueTableCall(program, call, callees, vectorCount, continuationRefusal, request.context.waveSize);
         static std::mutex reportMutex;
         static std::set<std::array<std::uint64_t, 3>> reported;
         {

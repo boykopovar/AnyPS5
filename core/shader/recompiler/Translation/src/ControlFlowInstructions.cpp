@@ -506,6 +506,8 @@ void TranslationContext::TranslateSplitState(const SplitStateAbi::Plan& plan, co
         for (std::uint32_t slot = 0; slot < plan.vectorCount; ++slot) store(base + slot, ir.GetVectorReg(static_cast<VectorReg>(plan.registers[slot])), enabled);
     };
     switch (point.action) {
+    case Action::KeepMemory:
+        return;
     case Action::ClearTarget:
         store(target, ir.Constant(0u), always);
         store(target + 1u, ir.Constant(0u), always);
@@ -589,7 +591,16 @@ void TranslationContext::TranslateSplitState(const SplitStateAbi::Plan& plan, co
         const auto set = [&](std::uint32_t slot, std::uint32_t mask) -> IrValue& { return ir.INotEqual(ir.BitwiseAnd(load(slot), ir.Constant(mask)), ir.Constant(0u)); };
         auto slot = base;
         for (const auto reg : plan.registers) {
-            if (reg < VectorRegisters) {
+            if (const auto kept = std::ranges::find(plan.lanes, reg, &LaneMask::reg); reg < VectorRegisters && kept != plan.lanes.end()) {
+                IrValue& saved = load(slot);
+                IrValue* value = &ir.GetVectorReg(static_cast<VectorReg>(reg));
+                for (std::uint32_t lane = 0; lane < 32u; ++lane) {
+                    if ((kept->lanes >> lane & 1u) == 0u) continue;
+                    IrValue& single = ir.Emit(IrOpcode::ReadLane, IrType::U32, {&saved, &ir.Constant(lane)});
+                    value = &ir.Emit(IrOpcode::WriteLane, IrType::U32, {&single, &ir.Constant(lane), value});
+                }
+                ir.SetVectorReg(static_cast<VectorReg>(reg), *value);
+            } else if (reg < VectorRegisters) {
                 ir.SetVectorReg(static_cast<VectorReg>(reg), load(slot));
             } else if (reg < ExecRegister) {
                 const auto scalar = static_cast<ScalarReg>(reg - ScalarBase);

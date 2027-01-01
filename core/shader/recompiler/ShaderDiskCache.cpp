@@ -879,6 +879,7 @@ void encodeArtifact(Writer& writer, const CompiledShaderArtifact& result, bool c
     writer.Value(result.meshWindowBuffer);
     writer.Value(result.dispatchThreadLimit);
     writer.Value(result.splitStateLanes);
+    writer.Value(result.splitMemoryDwords);
     writer.Value(result.scratchPoolSlotDwords);
     writer.Value(result.orderedAppend);
     writer.Value(result.geometryItemDwords);
@@ -957,6 +958,7 @@ void decodeArtifact(Reader& reader, CompiledShaderArtifact& result) {
     reader.Value(result.meshWindowBuffer);
     reader.Value(result.dispatchThreadLimit);
     reader.Value(result.splitStateLanes);
+    reader.Value(result.splitMemoryDwords);
     reader.Value(result.scratchPoolSlotDwords);
     reader.Value(result.orderedAppend);
     reader.Value(result.geometryItemDwords);

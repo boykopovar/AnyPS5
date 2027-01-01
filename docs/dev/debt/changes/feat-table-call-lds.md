@@ -1,0 +1,9 @@
+# shader
+
+## change [Split table calls]
+
+- [Split table calls](../../../core/shader/recompiler/ControlFlow/src/GraphBuilder.cpp) - with `APS5_SPLIT_TABLE_CALLS`, a compute table call in a waterfall loop runs as an entry part, one part per callee and a resume part, in slices whose saved state fits in `APS5_SPLIT_STATE_BYTES`, with compute barriers between parts that the console lacks. An indirect dispatch runs `APS5_SPLIT_SLICES` slices, so its groups past them are not run. Not handled: a callee that writes a register the loop reads (the replay runs the loop without the other callees, so its picks can differ), and code after the loop that reads a scalar register a callee wrote (it sees the earlier value). Goto variables are not saved. Every part stops with a reported fault after 2^12 loop exits per invocation, so a longer loop is cut short. A part whose LDS or scratch is in device memory, unless the call continues, or whose state exceeds `maxStorageBufferRange`, throws. Split dispatches use no recipes and no dispatch cache.
+
+## add Functional
+
+- [LDS, scratch and stores of continued table calls](../../../core/shader/recompiler/ControlFlow/src/GraphBuilder.cpp) - with `APS5_SPLIT_TABLE_CALLS`, a call that continues across dispatches keeps its LDS and scratch in the saved state. Later rounds run the code before the loop again without its stores, atomics, LDS, scratch and clock reads and restore what depends on vector data; a scalar written under a branch on vector data that differs stops with a reported fault. Scalar loads there are read again, so a shader that overwrites the constants it loads before the loop sees the new ones. Refused: `s_barrier`, GDS, `ds_condxchg32_rtn_b64` and a callee that accesses LDS. A float mode written inside the loop is lost in the next round. Waves that wait for each other through LDS without an `s_barrier` can run in different parts and then stop at the round limit.

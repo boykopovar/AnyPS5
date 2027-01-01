@@ -49,7 +49,31 @@ std::uint32_t LinearWorkgroupId(SpirvEmitterState& state) {
 }
 
 bool ScratchPoolActive(const SpirvEmitterState& state) {
-    return state.requirements.functionScratch && state.program.Resources().stage == IrShaderStage::Compute;
+    return state.requirements.functionScratch && state.program.Resources().stage == IrShaderStage::Compute && state.splitMemorySlot == 0u;
+}
+
+bool ScratchInBuffer(const SpirvEmitterState& state) {
+    return ScratchPoolActive(state) || state.splitMemorySlot != 0u;
+}
+
+std::uint32_t SplitMemoryDwords(const SpirvEmitterState& state) {
+    if (state.splitMemorySlot == 0u) return 0u;
+    return WorkgroupMemoryStrideDwords(state.program.Info()) + state.laneCount * InvocationsPerGroup(state) * state.program.Info().scratchDwords;
+}
+
+void EmitSplitMemoryBases(SpirvEmitterState& state) {
+    if (state.splitMemorySlot == 0u) return;
+    const auto stride = WorkgroupMemoryStrideDwords(state.program.Info());
+    const auto scratchDwords = state.program.Info().scratchDwords;
+    const auto slots = EmitBinaryU32(state, spv::OpIMul, LoadSplitStateWord(state, ConstantU32(state, SplitStateCapacityDword)), ConstantU32(state, state.splitMemorySlot));
+    const auto group = EmitBinaryU32(state, spv::OpIMul, SplitSliceGroup(state), ConstantU32(state, SplitMemoryDwords(state)));
+    state.ldsBufferBase = EmitAddU32(state, EmitAddU32(state, slots, group), ConstantU32(state, SplitStateHeaderDwords));
+    const auto lanes = EmitAddU32(state, state.ldsBufferBase, ConstantU32(state, stride));
+    const auto index = LoadU32(state, InputVariableForKind(state, StageInputKind::LocalInvocationIndex));
+    const auto lane = EmitBinaryU32(state, spv::OpIMul, index, ConstantU32(state, state.laneCount));
+    for (std::uint32_t half = 0; half < state.laneCount; half++) {
+        state.scratchPoolLaneBase.at(half) = EmitAddU32(state, lanes, EmitBinaryU32(state, spv::OpIMul, EmitAddU32(state, lane, ConstantU32(state, half)), ConstantU32(state, scratchDwords)));
+    }
 }
 
 std::uint32_t ScratchPoolSlotDwords(const SpirvEmitterState& state) {

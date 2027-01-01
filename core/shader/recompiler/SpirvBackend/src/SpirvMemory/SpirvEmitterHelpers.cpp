@@ -281,7 +281,7 @@ void DefineInputs(SpirvEmitterState& state) {
     })) {
         state.inputs.push_back(SpirvInputBinding {{StageInputKind::LocalInvocationIndex, 0u, 1u, "gl_LocalInvocationIndex", false}});
     }
-    if (LdsInDeviceMemory(state) || ScratchPoolActive(state)) {
+    if ((LdsInDeviceMemory(state) && state.splitMemorySlot == 0u) || ScratchPoolActive(state)) {
         if (std::none_of(state.inputs.begin(), state.inputs.end(), [](const SpirvInputBinding& input) {
             return input.kind == StageInputKind::WorkgroupId;
         })) {
@@ -774,7 +774,7 @@ void DefineDescriptors(SpirvEmitterState& state) {
         if (sampled) state.bindlessSamplerVariable = define(state.module.Type(spv::OpTypeRuntimeArray, state.module.Type(spv::OpTypeSampler)), "bindless_samplers", spv::StorageClassUniformConstant, BindlessImageAbi::SamplerBinding);
         state.bindlessHeaderVariable = define(StorageBufferBlockType(state), "bindless_header", spv::StorageClassStorageBuffer, BindlessImageAbi::HeaderBinding);
     }
-    if (LdsInDeviceMemory(state)) {
+    if (LdsInDeviceMemory(state) && state.splitMemorySlot == 0u) {
         state.ldsBufferVariable = state.module.DefineGlobalVariable(TypePointer(state, spv::StorageClassStorageBuffer, StorageBufferBlockType(state)), spv::StorageClassStorageBuffer);
         state.module.AddName(state.ldsBufferVariable, "workgroup_memory");
         state.module.AddAnnotation(spv::OpDecorate, state.ldsBufferVariable, spv::DecorationDescriptorSet, WorkgroupMemoryDescriptorSet);
@@ -810,6 +810,11 @@ void DefineDescriptors(SpirvEmitterState& state) {
         state.module.AddAnnotation(spv::OpDecorate, state.splitStateVariable, spv::DecorationDescriptorSet, SplitStateDescriptorSet);
         state.module.AddAnnotation(spv::OpDecorate, state.splitStateVariable, spv::DecorationBinding, 0u);
         state.module.AddAnnotation(spv::OpDecorate, state.splitStateVariable, spv::DecorationRestrict);
+        if (state.splitMemorySlot != 0u) {
+            state.module.AddAnnotation(spv::OpDecorate, state.splitStateVariable, spv::DecorationCoherent);
+            state.ldsBufferVariable = state.splitStateVariable;
+            state.scratchPoolVariable = state.splitStateVariable;
+        }
         if (state.spirvVersion >= 0x00010400u) state.interfaceVariables.push_back(state.splitStateVariable);
     }
     if (state.pixelFunctionLdsBuffer) {

@@ -396,7 +396,9 @@ IrProgram BuildResourceProgram(const RecompileRequest& request, ShaderPreparatio
         splitState.plan.points = splitState.points;
         splitState.plan.registers = splitState.registers;
         splitState.plan.assumed = splitState.assumed;
+        splitState.plan.lanes = splitState.lanes;
         translateOptions.splitState = &splitState.plan;
+        if (splitState.plan.KeepsMemory() && request.context.compute.has_value()) translateOptions.sharedMemoryBytes = request.context.compute->ldsSizeDwords * 4u;
     }
     if (!request.context.liftedOffsets.empty() && stageKind != ShaderStageKind::Compute) throw LiftedOffsetError("only a compute program lifts load offsets");
     translateOptions.liftedOffsets = request.context.liftedOffsets;
@@ -1333,6 +1335,7 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     result.meshWindowBuffer = emitted.meshWindowBuffer;
     result.dispatchThreadLimit = bindings.layout.dispatchThreadLimit;
     result.splitStateLanes = emitted.splitStateLanes;
+    result.splitMemoryDwords = emitted.splitMemoryDwords;
     result.scratchPoolSlotDwords = emitted.scratchPoolSlotDwords;
     result.meshLayerLocation = emitted.meshLayerLocation;
     result.orderedAppend = emitted.orderedAppend;
@@ -2249,6 +2252,7 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
         .orderedAppend = artifact.orderedAppend,
         .dispatchThreadLimit = artifact.dispatchThreadLimit,
         .splitStateLanes = artifact.splitStateLanes,
+        .splitMemoryDwords = artifact.splitMemoryDwords,
         .scratchPoolSlotDwords = artifact.scratchPoolSlotDwords,
         .geometryItemDwords = artifact.geometryItemDwords,
         .parameterExports = artifact.parameterExports,
@@ -2404,7 +2408,7 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
     BindingAllocationResult bindings;
     DescriptorBindingBuilder{}.Populate(bindings, variant.bindings, *bindingPlan, variant.info.userDataBase, snapshot, partialThreads(request), &tables);
     if (patch != nullptr) recordMemoPatch(*patch, *bindingPlan, variant);
-    result.workgroupMemoryDwords = WorkgroupMemoryStrideDwords(variant.info.info);
+    result.workgroupMemoryDwords = artifact.splitMemoryDwords != 0u ? 0u : WorkgroupMemoryStrideDwords(variant.info.info);
     result.bindings = std::move(bindings.bindings);
     static const bool reporting = [] {
         const auto* sink = Diagnostics();

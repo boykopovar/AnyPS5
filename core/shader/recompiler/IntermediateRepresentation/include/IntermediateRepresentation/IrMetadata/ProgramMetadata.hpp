@@ -68,6 +68,7 @@ struct IrProgramMetadata {
     std::uint32_t vectorWindowIndexedReadSlot = 0;
     std::uint32_t vectorWindowIndexedWriteSlot = 0;
     bool splitState = false;
+    std::uint32_t splitMemorySlot = 0;
     bool computeSamplesBaseLevel = false;
     std::vector<std::uint32_t> liftedOffsets;
     std::vector<std::uint32_t> liftedOffsetValues;

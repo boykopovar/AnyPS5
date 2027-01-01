@@ -365,7 +365,7 @@ void DefineModule(SpirvEmitterState& state) {
     if (ScratchPoolActive(state)) {
         state.scratchPoolCandidateVariable = state.module.AllocateId();
         state.scratchPoolWonVariable = state.module.AllocateId();
-    } else if (state.requirements.functionScratch) {
+    } else if (state.requirements.functionScratch && state.splitMemorySlot == 0u) {
         for (std::uint32_t half = 0; half < state.laneCount; half++) {
             state.scratchVariable.at(half) = state.module.AllocateId();
         }
@@ -592,7 +592,7 @@ void DefineModule(SpirvEmitterState& state) {
     if (ScratchPoolActive(state)) {
         state.module.AddName(state.scratchPoolCandidateVariable, "scratch_pool_candidate");
         state.module.AddName(state.scratchPoolWonVariable, "scratch_pool_won");
-    } else if (state.requirements.functionScratch) {
+    } else if (state.requirements.functionScratch && state.splitMemorySlot == 0u) {
         for (std::uint32_t half = 0; half < state.laneCount; half++) {
             state.module.AddName(state.scratchVariable.at(half), "scratch_dwords");
         }

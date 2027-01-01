@@ -105,9 +105,13 @@ struct TableCallContinuation {
     std::uint32_t callProgramCounter = 0;
     std::vector<std::uint32_t> registers;
     std::vector<std::uint32_t> assumed;
+    std::vector<std::uint32_t> skipped;
+    std::vector<std::uint32_t> guarded;
+    std::vector<SplitStateAbi::LaneMask> lanes;
+    bool keepsMemory = false;
 };
 
-[[nodiscard]] std::optional<TableCallContinuation> ContinueTableCall(const RdnaProgram& program, const TableCall& call, std::span<const TableCallee> callees, std::uint32_t vectorCount, std::string& refusal);
+[[nodiscard]] std::optional<TableCallContinuation> ContinueTableCall(const RdnaProgram& program, const TableCall& call, std::span<const TableCallee> callees, std::uint32_t vectorCount, std::string& refusal, std::uint32_t waveSize = 0u);
 [[nodiscard]] SplitTableCallPrograms BuildTableCallContinuation(const RdnaProgram& program, const TableCall& call, std::span<const TableCallee> callees, const TableCallContinuation& continuation);
 
 struct TableCallContinuationFrame {

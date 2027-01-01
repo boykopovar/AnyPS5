@@ -2329,7 +2329,7 @@ void EmitProgram(SpirvEmitterState& state) {
     if (ScratchPoolActive(state)) {
         state.module.AddFunction(spv::OpVariable, TypePointer(state, spv::StorageClassFunction, TypeU32(state)), state.scratchPoolCandidateVariable, spv::StorageClassFunction);
         state.module.AddFunction(spv::OpVariable, TypePointer(state, spv::StorageClassFunction, TypeU32(state)), state.scratchPoolWonVariable, spv::StorageClassFunction);
-    } else if (state.requirements.functionScratch) {
+    } else if (state.requirements.functionScratch && state.splitMemorySlot == 0u) {
         for (std::uint32_t half = 0; half < state.laneCount; half++) {
             state.module.AddFunction(spv::OpVariable, TypeU32ArrayPointer(state, spv::StorageClassFunction, state.program.Info().scratchDwords), state.scratchVariable.at(half), spv::StorageClassFunction);
         }
@@ -2402,6 +2402,7 @@ void EmitProgram(SpirvEmitterState& state) {
         EmitLabel(state, run);
     }
     EmitLdsBufferBase(state);
+    EmitSplitMemoryBases(state);
     if (!HostSubgroupSingleLane(state) && state.subgroupLocalInvocationIdVariable != 0u) {
         const auto invocation = state.module.AllocateId();
         state.module.AddFunction(spv::OpLoad, TypeU32(state), invocation, state.subgroupLocalInvocationIdVariable);

@@ -1108,6 +1108,7 @@ IrProgram InstructionTranslator::Translate(const RdnaProgram& decoded, const Con
 
     program.Metadata().blockInfo = std::move(blockInfos);
     program.Metadata().splitState = options.splitState != nullptr;
+    program.Metadata().splitMemorySlot = options.splitState != nullptr && options.splitState->KeepsMemory() ? SplitStateAbi::TotalSlots(options.splitState->vectorCount) : 0u;
     program.BlockOrder() = blocks;
 
     ValidateProgram(program, false);
