@@ -568,28 +568,36 @@ void RequireFailedParseDropsStream(const std::vector<std::uint8_t>& jpeg, std::u
     JpegHandle concurrent(width);
     std::atomic<bool> start{false};
     std::atomic<bool> done{false};
+    std::atomic<std::size_t> decodeAttempts{0};
     std::thread parser([&] {
-        while (!start.load(std::memory_order_acquire)) {}
-        for (int i = 0; i < 256; ++i) {
+        while (!start.load(std::memory_order_acquire)) std::this_thread::yield();
+        const auto parseOnce = [&] {
             Source failSource{jpeg, 512};
             JpegDecInputControlParam parse = StreamParam(0x10, failSource);
             Require(sceJpegDecDecodeWithInputControl(concurrent.handle, &parse, readOnlyInfo.Pointer()) == invalidAddr);
+        };
+        for (int i = 0; i < 256; ++i) parseOnce();
+        while (decodeAttempts.load(std::memory_order_acquire) == 0) {
+            parseOnce();
+            std::this_thread::yield();
         }
         done.store(true, std::memory_order_release);
     });
     std::vector<std::uint8_t> concurrentImage(reference.size(), 0xCC);
     std::thread decoderThread([&] {
         start.store(true, std::memory_order_release);
-        while (!done.load(std::memory_order_acquire)) {
+        while (!done.load(std::memory_order_acquire) || decodeAttempts.load(std::memory_order_acquire) == 0) {
             Source src{jpeg, 512};
             JpegDecInputControlParam decode = StreamParam(0x20, src);
             decode.image_mem_addr = concurrentImage.data();
             decode.image_mem_size = static_cast<std::uint32_t>(concurrentImage.size());
             Require(ThrowsRuntimeError([&] { sceJpegDecDecodeWithInputControl(concurrent.handle, &decode, nullptr); }));
+            decodeAttempts.fetch_add(1, std::memory_order_release);
         }
     });
     parser.join();
     decoderThread.join();
+    Require(decodeAttempts.load(std::memory_order_acquire) > 0);
     Require(std::all_of(concurrentImage.begin(), concurrentImage.end(), [](std::uint8_t byte) { return byte == 0xCC; }));
     Require(sceJpegDecDelete(concurrent.handle) == 0);
 }
