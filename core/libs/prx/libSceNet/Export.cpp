@@ -63,6 +63,7 @@
 #include "prx/libkernel/Socket/include/SocketError.hpp"
 #include "prx/libkernel/Socket/include/SocketPoll.hpp"
 #include "prx/libkernel/Socket/include/SocketRuntime.hpp"
+#include "prx/libkernel/Socket/include/SocketReset.hpp"
 #include "prx/libkernel/Socket/include/SocketOptions.hpp"
 #include "prx/libkernel/Time/include/Time.hpp"
 #include "prx/libkernel/Pthread/include/ThreadLifecycle.hpp"
@@ -3890,6 +3891,7 @@ int APS5_VABI sceNetGetsockopt(int s, int level, int optname, void* optval, uint
             if (::getsockopt(socket.native->value, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&pending), &size) != 0)
                 return fail(native_error());
 #ifdef _WIN32
+            if (pending == 0 && socket.type == NET_SOCK_STREAM) pending = GuestSockets::StreamResetError(socket.native->value);
             std::lock_guard lk(g_mutex);
             auto it = g_socks.find(s);
             if (it == g_socks.end()) return fail(NET_EBADF);

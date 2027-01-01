@@ -15,6 +15,7 @@
 #include "prx/libkernel/Socket/include/HostInterfaces.hpp"
 #include "prx/libkernel/Socket/include/SocketError.hpp"
 #include "prx/libkernel/Socket/include/SocketOptions.hpp"
+#include "prx/libkernel/Socket/include/SocketReset.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include <algorithm>
@@ -387,6 +388,7 @@ int GetSocketLevelOption(std::uintptr_t native, SocketOptionState& state, int fa
         socklen_t size = sizeof(pending);
         if (::getsockopt(handle, SOL_SOCKET, SO_ERROR, reinterpret_cast<NativeOptionOutput>(&pending), &size)) return HostError();
 #ifdef _WIN32
+        if (pending == 0 && type == 1) pending = GuestSockets::StreamResetError(handle);
         if (pending != 0 && pending == state.reportedError) pending = 0;
         else if (pending != 0) state.reportedError = pending;
 #else
