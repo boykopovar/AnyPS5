@@ -62,6 +62,7 @@
 #include "prx/libc/include/HostThread.hpp"
 #include "prx/libkernel/Socket/include/SocketError.hpp"
 #include "prx/libkernel/Socket/include/SocketPoll.hpp"
+#include "prx/libkernel/Socket/include/SocketDiscard.hpp"
 #include "prx/libkernel/Socket/include/SocketRuntime.hpp"
 #include "prx/libkernel/Socket/include/SocketOptions.hpp"
 #include "prx/libkernel/Time/include/Time.hpp"
@@ -1928,6 +1929,7 @@ int APS5_VABI sceNetSocketClose(int s) {
     KernelReleaseSocketNumber_nid_no_patch(s);
     if (native) {
 #ifdef _WIN32
+        if (native->stream && native.use_count() == 1) GuestSockets::DiscardUnreadStream(native->value);
         ::shutdown(native->value, SD_BOTH);
 #else
         ::shutdown(native->value, SHUT_RDWR);
