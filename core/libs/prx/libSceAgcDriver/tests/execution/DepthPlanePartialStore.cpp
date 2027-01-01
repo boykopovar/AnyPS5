@@ -8,6 +8,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/UnitShadow.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
@@ -125,6 +126,12 @@ DepthPlaneStoreStatistics Since(const DepthPlaneStoreStatistics& before) {
     difference.units = now.units - before.units;
     difference.bytes = now.bytes - before.bytes;
     return difference;
+}
+
+int FailedCollects = 0;
+
+void CountFailedCollect(int point) {
+    if (point == 2 && --FailedCollects == 0) AgcDriver::GuestMemory::SetObservationFailureForTest(false);
 }
 
 std::vector<std::pair<std::uint64_t, std::uint64_t>> ReadStart(AgcDriver::VulkanDevice& device, std::uint64_t base) {
@@ -391,6 +398,69 @@ int main(int argc, char** argv) {
             device->WaitIdle();
             for (std::size_t unit = 0; unit < Units; ++unit) RequireUnit(plane, unit, 0.25f, UnitTexels, "a CPU store made after the idle flush returned was overwritten by its depth plane store");
             std::puts("depth plane CPU store after idle flush test passed");
+            return 0;
+        }
+
+        if (argc == 2 && std::string_view(argv[1]) == "--drawn-over-stored-plane-partial-unwatch") {
+            if (!AgcDriver::GuestMemory::WriteWatched() || !AgcDriver::GuestMemory::Watched(base, PlaneBytes)) return VulkanTestSkipped;
+            constexpr std::size_t DrawnUnits = 3;
+            const auto writeDepth = [&](float value, std::uint32_t rows) {
+                return draw(depth, {.depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS, .minDepth = value, .maxDepth = value, .scissor = VkRect2D{{0, 0}, {PlaneWidth, rows}}});
+            };
+            Fill(plane, 1.0f);
+            Require(writeDepth(0.75f, PlaneHeight) == PlaneTexels, "the draw before the store for sampling did not cover the plane");
+            {
+                const std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+                Require(!AgcDriver::Graphics::FlushDepthPlanes(base, PlaneBytes, AgcDriver::Graphics::DepthPlaneScope::Whole, AgcDriver::Graphics::PublishScope::None).empty(), "the store for sampling stored no depth unit");
+            }
+            if (!AgcDriver::GuestMemory::Watched(base, PlaneBytes)) return VulkanTestSkipped;
+            const bool shadowed = AgcDriver::Graphics::AnyShadowedOverlaps(base, PlaneBytes);
+            if (!shadowed) std::puts("the store for sampling reached guest memory at once here: a stored unit that is not published yet is not exercised");
+            Require(writeDepth(0.25f, 128u) == DrawnUnits * UnitTexels, "the draw after the store for sampling did not cover the first three units");
+            AgcDriver::GuestMemory::Unwatch(base + 5u * Block, Block);
+            Require(!AgcDriver::GuestMemory::Watched(base, PlaneBytes) && AgcDriver::GuestMemory::Watched(base, 5u * Block), "only the last unit was to leave the write watch");
+            Require(!shadowed || AgcDriver::Graphics::AnyShadowedOverlaps(base, DrawnUnits * Block), "the drawn units were published with the unit that left the write watch");
+            AgcDriver::GuestMemory::BumpCollectEpoch();
+            for (int round = 0; round < 2; ++round) {
+                const auto behind = draw(depth, {});
+                Require(behind == PlaneTexels - DrawnUnits * UnitTexels, "after another unit left the write watch, " + std::to_string(behind) + " texels lie behind depth 0.5 instead of " + std::to_string(PlaneTexels - DrawnUnits * UnitTexels));
+            }
+            static_cast<void>(AgcDriver::Graphics::FlushDepthPlanes(base, PlaneBytes));
+            device->WaitIdle();
+            for (std::size_t unit = 0; unit < Units; ++unit) RequireUnit(plane, unit, unit < DrawnUnits ? 0.25f : 0.75f, Texels(unit), "the plane drawn after the store for sampling");
+            std::puts("depth plane drawn over its store with another unit out of the write watch tests passed");
+            return 0;
+        }
+
+        if (argc == 2 && std::string_view(argv[1]) == "--drawn-over-stored-plane-failed-collect") {
+            if (!AgcDriver::GuestMemory::WriteWatched() || !AgcDriver::GuestMemory::Watched(base, PlaneBytes)) return VulkanTestSkipped;
+            const auto writeDepth = [&](float value) {
+                Require(draw(depth, {.depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS, .minDepth = value, .maxDepth = value}) == PlaneTexels, "a depth draw around the store for sampling did not cover the plane");
+            };
+            Fill(plane, 1.0f);
+            writeDepth(0.75f);
+            {
+                const std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+                Require(!AgcDriver::Graphics::FlushDepthPlanes(base, PlaneBytes, AgcDriver::Graphics::DepthPlaneScope::Whole, AgcDriver::Graphics::PublishScope::None).empty(), "the store for sampling stored no depth unit");
+            }
+            if (!AgcDriver::GuestMemory::Watched(base, PlaneBytes) || !AgcDriver::Graphics::AnyShadowedOverlaps(base, PlaneBytes)) return VulkanTestSkipped;
+            writeDepth(0.25f);
+            Require(AgcDriver::Graphics::AnyShadowedOverlaps(base, PlaneBytes), "the stored units were published by the draw over them");
+            AgcDriver::GuestMemory::BumpCollectEpoch();
+            {
+                const std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+                FailedCollects = 2;
+                AgcDriver::GuestMemory::SetObservationHookForTest(CountFailedCollect);
+                AgcDriver::GuestMemory::SetObservationFailureForTest(true);
+                const auto stores = AgcDriver::Graphics::FlushDepthPlanes(base, PlaneBytes);
+                AgcDriver::GuestMemory::SetObservationFailureForTest(false);
+                AgcDriver::GuestMemory::SetObservationHookForTest(nullptr);
+                Require(FailedCollects <= 0, "the whole-plane collect did not fail");
+                Require(!stores.empty(), "the depth drawn after the store for sampling was dropped when the collect of the whole plane failed");
+            }
+            device->WaitIdle();
+            for (std::size_t unit = 0; unit < Units; ++unit) RequireUnit(plane, unit, 0.25f, Texels(unit), "the plane drawn after the store for sampling, with a failed collect");
+            std::puts("depth plane drawn over its store with a failed collect tests passed");
             return 0;
         }
 

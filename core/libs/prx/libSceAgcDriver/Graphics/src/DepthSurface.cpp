@@ -13,6 +13,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuardSpans.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/MapImportGate.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MultisampleTextureLayout.hpp"
@@ -1074,6 +1075,98 @@ void noteDepthProducer();
 float quantizeDepth(VkFormat format, VkFormat hostFormat, float depth) {
     if (format != VK_FORMAT_D16_UNORM_S8_UINT || hostFormat == format) return depth;
     return std::rint(std::clamp(depth, 0.0f, 1.0f) * 65535.0f) * (1.0f / 65535.0f);
+}
+
+struct DepthGuestSnapshot {
+    struct DueUnit {
+        std::size_t bytes = 0;
+        std::uint64_t generation = 0;
+        bool written = false;
+    };
+    std::vector<std::byte> bytes;
+    std::shared_ptr<TextureWriteBackObserver> writeBacks;
+    Recorder* recorder = nullptr;
+    std::uint64_t address = 0;
+    std::map<std::size_t, DueUnit> due;
+
+    bool InFlight() const {
+        return recorder != nullptr && recorder->PendingWriteOverlaps(address, bytes.size());
+    }
+
+    void Take(std::uint64_t begin, std::uint64_t end, bool proven) {
+        for (auto entry = due.begin(); entry != due.end();) {
+            auto& [offset, unit] = *entry;
+            const auto from = address + offset;
+            const bool taken = !unit.written && from < end && begin < from + unit.bytes && TakeUnit(offset, unit, proven);
+            entry = taken ? due.erase(entry) : std::next(entry);
+        }
+    }
+
+private:
+    bool TakeUnit(std::size_t offset, DueUnit& unit, bool proven) {
+        unit.written = !proven;
+        if (unit.written) return false;
+        const auto from = address + offset;
+        if (AnyShadowedOverlaps(from, unit.bytes)) PublishShadow(from, unit.bytes, PublishScope::Whole, PublishReason::Hook);
+        unit.written = AnyShadowedOverlaps(from, unit.bytes);
+        if (unit.written) return false;
+        if (recorder != nullptr) recorder->WaitForWrites(from, unit.bytes);
+        std::vector<std::byte> current(unit.bytes);
+        GuestMemory::ReadCommittedCheckedUnsynced(from, current);
+        unit.written = GuestMemory::CollectWritesUncached(from, unit.bytes) == 0u || GuestMemory::WrittenSince(from, unit.bytes, unit.generation);
+        if (unit.written) return false;
+        std::copy(current.begin(), current.end(), bytes.begin() + static_cast<std::ptrdiff_t>(offset));
+        return true;
+    }
+};
+
+struct DueDepthSnapshots {
+    struct Entry {
+        std::uint64_t begin = 0;
+        std::uint64_t end = 0;
+        std::weak_ptr<DepthGuestSnapshot> snapshot;
+    };
+    std::mutex mutex;
+    std::vector<Entry> entries;
+};
+
+DueDepthSnapshots& dueDepthSnapshots() {
+    static auto* due = new DueDepthSnapshots;
+    return *due;
+}
+
+std::vector<std::shared_ptr<DepthGuestSnapshot>> dueDepthSnapshotsIn(std::uint64_t begin, std::uint64_t end) {
+    std::vector<std::shared_ptr<DepthGuestSnapshot>> found;
+    auto& due = dueDepthSnapshots();
+    std::lock_guard lock(due.mutex);
+    for (const auto& entry : due.entries) {
+        if (entry.begin >= end || begin >= entry.end) continue;
+        if (auto snapshot = entry.snapshot.lock()) found.push_back(std::move(snapshot));
+    }
+    return found;
+}
+
+std::atomic<void (*)(std::uint64_t)> depthSnapshotDueHookForTest{nullptr};
+
+bool deferDepthSnapshot(const std::shared_ptr<DepthGuestSnapshot>& snapshot, std::uint64_t address, Recorder* recorder, std::span<const std::size_t> offsets, std::uint64_t unitBytes, std::uint64_t generation) {
+    if (offsets.empty()) return true;
+    StorageTexture::InstallUnwatchHook();
+    if (const auto hook = depthSnapshotDueHookForTest.load(std::memory_order_acquire)) hook(address);
+    const MapImportGate::PublishHold publication(address, snapshot->bytes.size());
+    const auto [first, last] = std::minmax_element(offsets.begin(), offsets.end());
+    const bool watched = GuestMemory::Watched(address + *first, static_cast<std::size_t>(std::min<std::uint64_t>(*last + unitBytes, snapshot->bytes.size()) - *first));
+    snapshot->address = address;
+    snapshot->recorder = recorder;
+    for (const auto offset : offsets) snapshot->due[offset] = {static_cast<std::size_t>(std::min<std::uint64_t>(unitBytes, snapshot->bytes.size() - offset)), generation, !watched};
+    if (!watched) return false;
+    auto& due = dueDepthSnapshots();
+    std::lock_guard lock(due.mutex);
+    std::erase_if(due.entries, [&](const auto& entry) {
+        const auto held = entry.snapshot.lock();
+        return held == nullptr || held == snapshot;
+    });
+    due.entries.push_back({address, address + snapshot->bytes.size(), snapshot});
+    return true;
 }
 
 class DepthSurface {
@@ -2303,7 +2396,7 @@ public:
         staleCount = 0;
         unitGeneration.assign(count, 0);
         unitDrawn.assign(count, 0);
-        guestSnapshot = std::make_shared<GuestSnapshot>();
+        guestSnapshot = std::make_shared<DepthGuestSnapshot>();
         unitBacking.assign(count, 0);
         backingGeneration = 0;
     }
@@ -2418,9 +2511,15 @@ public:
         return {target.address + first, target.address + std::max(first, last)};
     }
 
+    void noteUnitCurrent(std::size_t unit, std::uint64_t generation) {
+        unitGeneration[unit] = generation;
+        if (guestSnapshot == nullptr) return;
+        if (const auto found = guestSnapshot->due.find(static_cast<std::size_t>(unit * unitBytes)); found != guestSnapshot->due.end() && !found->second.written) found->second.generation = generation;
+    }
+
     void NoteStored(const std::vector<bool>& units, std::uint64_t generation) {
         for (std::size_t unit = 0; unit < units.size() && unit < unitGeneration.size(); ++unit) {
-            if (units[unit]) unitGeneration[unit] = generation;
+            if (units[unit]) noteUnitCurrent(unit, generation);
         }
     }
 
@@ -2429,7 +2528,7 @@ public:
         std::unique_ptr<std::byte[]> packed;
     };
 
-    std::vector<bool> WrittenUnits(const GuestTextureResource& resource, std::uint64_t& generation, ObservedUnits* observed = nullptr) {
+    std::vector<bool> WrittenUnits(const GuestTextureResource& resource, std::uint64_t& generation, ObservedUnits* observed = nullptr, bool* deferred = nullptr) {
         Syncing guard{syncing};
         const auto bytes = static_cast<std::size_t>(MirrorBytes());
         Require(bytes <= std::numeric_limits<std::uint64_t>::max() - resource.baseAddress, "depth memory range overflow");
@@ -2455,6 +2554,7 @@ public:
             for (std::size_t unit = 0; unit < unitGeneration.size(); ++unit) {
                 const auto offset = unit * unitBytes;
                 const auto address = resource.baseAddress + offset;
+                if (snapshotMissesWrite(unit)) mark(unit);
                 const auto length = static_cast<std::size_t>(std::min<std::uint64_t>(unitBytes, bytes - offset));
                 if (GuestMemory::CollectWritesUncached(address, length) != 0u) {
                     if (unitGeneration[unit] != 0u && writtenSince(address, length, unitGeneration[unit])) mark(unit);
@@ -2488,11 +2588,13 @@ public:
                 }
             }
         }
+        const bool defers = collected != 0u && unitGeneration.size() == 1u;
         if (collected == 0u) {
             GuestMemory::FlushGpuWrites(resource.baseAddress, bytes);
             Require(awaitGuestSnapshot(), "depth memory cannot be compared during its write-back completion");
+            readDueSnapshots();
             observeComparedUnits(resource.baseAddress, bytes, changed, observed != nullptr ? &observed->plane : nullptr);
-        } else if (observed != nullptr && anyUnit(changed)) {
+        } else if (!defers && observed != nullptr && anyUnit(changed)) {
             if (RuntimeSwitches::Set(RuntimeSwitch::NoDepthUnitRead)) {
                 observed->plane.resize(bytes);
                 GuestMemory::ReadCommittedCheckedUnsynced(resource.baseAddress, observed->plane);
@@ -2500,6 +2602,7 @@ public:
                 observed->packed = readUnits(resource.baseAddress, changed);
             }
         }
+        if (deferred != nullptr) *deferred = defers;
         return changed;
     }
 
@@ -2580,22 +2683,26 @@ public:
         Syncing guard{syncing};
         std::uint64_t generation = 0;
         ObservedUnits observed;
-        auto changed = WrittenUnits(resource, generation, &observed);
+        bool deferred = false;
+        auto changed = WrittenUnits(resource, generation, &observed, &deferred);
         if ((unloadedPlanes & VK_IMAGE_ASPECT_DEPTH_BIT) != 0) {
             changed.assign(unitGeneration.size(), true);
-            observed.packed.reset();
-            observed.plane.resize(static_cast<std::size_t>(planeBytes));
-            GuestMemory::FlushGpuWrites(resource.baseAddress, observed.plane.size());
-            GuestMemory::ReadCommittedCheckedUnsynced(resource.baseAddress, observed.plane);
+            if (!deferred) {
+                observed.packed.reset();
+                observed.plane.resize(static_cast<std::size_t>(planeBytes));
+                GuestMemory::FlushGpuWrites(resource.baseAddress, observed.plane.size());
+                GuestMemory::ReadCommittedCheckedUnsynced(resource.baseAddress, observed.plane);
+            }
         }
         // The registry generation moves on every mapping mutation, so an unchanged value means every recorded backing is still current. Read it before the lookups: a mutation racing them leaves the stored value old and the next sync refreshes again.
         if (const auto registryGeneration = GuestAllocations::GuestAllocationsGeneration_nid_postfix(); registryGeneration != backingGeneration) {
             for (std::size_t unit = 0; unit < unitBacking.size(); ++unit) unitBacking[unit] = RegisteredBacking(target.address + unit * unitBytes);
             backingGeneration = registryGeneration;
         }
+        if (deferred) deferGuestSnapshot(changed, generation);
         const bool clearing = (pendingClear & VK_IMAGE_ASPECT_DEPTH_BIT) != 0;
         if (depthCleared || (clearing && !storing) || !anyUnit(changed)) {
-            commitGuestSnapshot(changed, observed);
+            if (!deferred) commitGuestSnapshot(changed, observed);
             unitGeneration.assign(unitGeneration.size(), generation);
             unloadedPlanes &= ~VK_IMAGE_ASPECT_DEPTH_BIT;
             return {std::move(changed), generation};
@@ -2643,7 +2750,7 @@ public:
             ClearStale();
             copyPlane(mirrorPlane, mirror, false, false, true);
         }
-        commitGuestSnapshot(changed, observed);
+        if (!deferred) commitGuestSnapshot(changed, observed);
         unloadedPlanes &= ~VK_IMAGE_ASPECT_DEPTH_BIT;
         written = ++depthWrites;
         return {std::move(changed), generation};
@@ -2982,11 +3089,7 @@ private:
         explicit Syncing(bool& flag) : flag(flag), previous(flag) { flag = true; }
         ~Syncing() { flag = previous; }
     };
-    struct GuestSnapshot {
-        std::vector<std::byte> bytes;
-        std::shared_ptr<TextureWriteBackObserver> writeBacks;
-    };
-    std::shared_ptr<GuestSnapshot> guestSnapshot;
+    std::shared_ptr<DepthGuestSnapshot> guestSnapshot;
 
     void observeMirror(const std::shared_ptr<StorageTexture>& mirror) {
         if (!guestSnapshot->writeBacks) {
@@ -2994,6 +3097,17 @@ private:
                 const auto alive = snapshot.lock();
                 if (alive == nullptr || begin < address || begin - address > alive->bytes.size() || bytes.size() > alive->bytes.size() - (begin - address)) return;
                 std::memcpy(alive->bytes.data() + (begin - address), bytes.data(), bytes.size());
+            }, [snapshot = std::weak_ptr(guestSnapshot), address = target.address, unitBytes = unitBytes, recorder = context.recorder](std::span<const std::pair<std::uint64_t, std::uint64_t>> stored) {
+                const auto alive = snapshot.lock();
+                if (alive == nullptr) return;
+                const auto end = address + alive->bytes.size();
+                std::vector<std::size_t> offsets;
+                for (const auto& [from, to] : stored) {
+                    if (to <= address || from >= end) continue;
+                    const auto last = (std::min(to, end) - 1 - address) / unitBytes;
+                    for (auto unit = (std::max(from, address) - address) / unitBytes; unit <= last; ++unit) offsets.push_back(static_cast<std::size_t>(unit * unitBytes));
+                }
+                deferDepthSnapshot(alive, address, recorder, offsets, unitBytes, GuestMemory::TrackerGeneration());
             });
         }
         mirror->ShareWriteBackObserver(guestSnapshot->writeBacks);
@@ -3001,12 +3115,19 @@ private:
 
     bool awaitGuestSnapshot() {
         const auto writes = guestSnapshot->writeBacks;
-        return !writes || writes->Await();
+        if (writes && !writes->Await()) return false;
+        if (guestSnapshot->due.empty() || !guestSnapshot->InFlight() || GuestMemory::Watched(target.address, guestSnapshot->bytes.size())) return true;
+        if (Recorder::InCompletion()) return false;
+        guestSnapshot->recorder->SyncThrough(target.address, guestSnapshot->bytes.size());
+        return true;
     }
 
     bool snapshotHolds(std::uint64_t address, std::size_t bytes) {
         GuestMemory::FlushGpuWrites(address, bytes);
         Require(awaitGuestSnapshot(), "depth memory cannot be compared during its write-back completion");
+        const auto unit = static_cast<std::size_t>((address - target.address) / unitBytes);
+        if (snapshotMissesWrite(unit)) return false;
+        if (guestSnapshot->due.contains(unit * unitBytes)) readSnapshotUnit(unit);
         return GuestMemory::EqualsCommittedUnsynced(address, std::span<const std::byte>(guestSnapshot->bytes).subspan(static_cast<std::size_t>(address - target.address), bytes));
     }
 
@@ -3035,7 +3156,58 @@ private:
             const auto length = unitLength(unit);
             std::memcpy(guestSnapshot->bytes.data() + offset, packed != nullptr ? packed : observed.plane.data() + offset, length);
             if (packed != nullptr) packed += length;
+            guestSnapshot->due.erase(offset);
         }
+    }
+
+    void deferGuestSnapshot(const std::vector<bool>& units, std::uint64_t generation) {
+        if (!anyUnit(units)) return;
+        std::vector<std::size_t> offsets;
+        for (std::size_t unit = 0; unit < units.size(); ++unit) {
+            if (units[unit]) offsets.push_back(static_cast<std::size_t>(unit * unitBytes));
+        }
+        if (GuestMemory::Watched(target.address, guestSnapshot->bytes.size()) && deferDepthSnapshot(guestSnapshot, target.address, context.recorder, offsets, unitBytes, generation)) return;
+        GuestMemory::FlushGpuWrites(target.address, guestSnapshot->bytes.size());
+        for (std::size_t unit = 0; unit < units.size(); ++unit) {
+            if (units[unit]) readSnapshotUnit(unit);
+        }
+    }
+
+    bool snapshotMissesWrite(std::size_t unit) {
+        const auto offset = static_cast<std::size_t>(unit * unitBytes);
+        const auto found = guestSnapshot->due.find(offset);
+        if (found == guestSnapshot->due.end()) return false;
+        if (found->second.written || unit >= staleUnits.size() || !staleUnits[unit]) return true;
+        found->second.written = !writesObserved(target.address + offset, found->second.bytes);
+        return found->second.written;
+    }
+
+    void readDueSnapshots() {
+        std::erase_if(guestSnapshot->due, [&](const auto& entry) {
+            const auto& [offset, unit] = entry;
+            if (unit.written) return false;
+            GuestMemory::ReadCommittedCheckedUnsynced(target.address + offset, std::span(guestSnapshot->bytes).subspan(offset, unit.bytes));
+            return true;
+        });
+    }
+
+    static bool writesObserved(std::uint64_t address, std::size_t bytes) {
+        if (GuestMemory::CollectWritesUncached(address, bytes) != 0u) return true;
+        constexpr std::uint64_t pageBytes = 4096u;
+        const auto end = address + bytes;
+        for (auto page = address; page < end;) {
+            const auto next = std::min(end, (page / pageBytes + 1u) * pageBytes);
+            if (GuestMemory::CollectWritesUncached(page, static_cast<std::size_t>(next - page)) == 0u) return false;
+            page = next;
+        }
+        return true;
+    }
+
+    void readSnapshotUnit(std::size_t unit) {
+        const auto offset = static_cast<std::size_t>(unit * unitBytes);
+        const auto length = static_cast<std::size_t>(std::min<std::uint64_t>(unitBytes, guestSnapshot->bytes.size() - offset));
+        GuestMemory::ReadCommittedCheckedUnsynced(target.address + offset, std::span(guestSnapshot->bytes).subspan(offset, length));
+        guestSnapshot->due.erase(offset);
     }
 
     void observeComparedUnits(std::uint64_t address, std::size_t bytes, std::vector<bool>& changed, std::vector<std::byte>* observed);
@@ -7232,7 +7404,7 @@ std::uint64_t KeepNewerDepthUnits(std::uint64_t address, std::size_t bytes, std:
         if (std::none_of(surfaces().begin(), surfaces().end(), [&](const auto& surface) { return surface.get() == entry.surface; })) continue;
         auto& surface = *entry.surface;
         if (entry.unit >= surface.staleUnits.size() || entry.unit >= surface.unitGeneration.size() || !surface.staleUnits[entry.unit] || surface.unitGeneration[entry.unit] != entry.since) continue;
-        if (GuestMemory::UnchangedSinceCollected(entry.from, entry.bytes, entry.since)) surface.unitGeneration[entry.unit] = std::max(entry.since, generation);
+        if (GuestMemory::UnchangedSinceCollected(entry.from, entry.bytes, entry.since)) surface.noteUnitCurrent(entry.unit, std::max(entry.since, generation));
     }
     return generation;
 }
@@ -7487,6 +7659,30 @@ void SaveStencilBeforeUnwatch(std::uint64_t address, std::size_t bytes) {
         }
         surface->stencilBaseline = std::move(leaving);
     }
+}
+
+bool DepthSnapshotUnwatchLocksGpu(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
+    return std::any_of(ranges.begin(), ranges.end(), [](const auto& range) { return range.first < range.second && !dueDepthSnapshotsIn(range.first, range.second).empty(); });
+}
+
+void SaveDepthSnapshotsBeforeUnwatch(std::uint64_t address, std::size_t bytes) {
+    if (bytes == 0 || bytes > std::numeric_limits<std::uint64_t>::max() - address) return;
+    const auto end = address + bytes;
+    const auto found = dueDepthSnapshotsIn(address, end);
+    if (found.empty()) return;
+    RequireGpuLockBeforeImports("the depth snapshot unwatch hook");
+    std::lock_guard gpu(GuestMemory::GpuMutex());
+    for (const auto& snapshot : found) snapshot->Take(address, end, GuestMemory::UnwatchWritesProven());
+    auto& due = dueDepthSnapshots();
+    std::lock_guard lock(due.mutex);
+    std::erase_if(due.entries, [](const auto& entry) {
+        const auto snapshot = entry.snapshot.lock();
+        return snapshot == nullptr || snapshot->due.empty();
+    });
+}
+
+void SetDepthSnapshotDueHookForTest(void (*hook)(std::uint64_t address)) {
+    depthSnapshotDueHookForTest.store(hook, std::memory_order_release);
 }
 
 DepthPlaneStoreStatistics DepthPlaneStoreCounts() {

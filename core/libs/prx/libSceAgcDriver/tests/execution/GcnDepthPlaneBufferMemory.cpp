@@ -1,7 +1,10 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/MapImportGate.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
@@ -19,15 +22,18 @@
 #endif
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <iostream>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
+#include <thread>
 
 namespace AgcDriver {
 
@@ -318,8 +324,7 @@ void TakenPlaneOverRetiredTiling(AgcDriver::VulkanDevice& device, const DepthFas
 struct PlaneStore {
     std::byte* plane = nullptr;
     std::size_t offset = 0;
-    std::size_t beforeRead = 0;
-    std::size_t reads = 0;
+    std::size_t loads = 0;
 };
 
 PlaneStore planeStore;
@@ -329,8 +334,8 @@ void StoreTexel(std::byte* plane, std::size_t offset, float value) {
     AgcDriver::GuestMemory::BumpCollectEpoch();
 }
 
-void StoreBeforePlaneRead(std::uint64_t address, std::size_t) {
-    if (address != reinterpret_cast<std::uintptr_t>(planeStore.plane) || ++planeStore.reads != planeStore.beforeRead) return;
+void StoreDuringPlaneLoad(std::uint64_t address) {
+    if (address != reinterpret_cast<std::uintptr_t>(planeStore.plane) || ++planeStore.loads != 1u) return;
     StoreTexel(planeStore.plane, planeStore.offset, 0.875f);
 }
 
@@ -353,11 +358,12 @@ void StoreDuringReload(AgcDriver::VulkanDevice& device, const DepthFastClearHarn
     static_cast<void>(AgcDriver::Graphics::FlushDepthPlanes(address, Block));
     device.WaitIdle();
     StoreTexel(plane, TexelOffset(layout, 1u, 1u), 0.875f);
-    planeStore = {plane, TexelOffset(layout, 2u, 1u), 2u, 0u};
-    AgcDriver::GuestMemory::SetReadGuards(nullptr, &StoreBeforePlaneRead);
+    if (!AgcDriver::GuestMemory::Watched(address, Block)) return;
+    planeStore = {plane, TexelOffset(layout, 2u, 1u)};
+    AgcDriver::Graphics::SetDepthSnapshotDueHookForTest(&StoreDuringPlaneLoad);
     Draw(device, shaders, taking, {}, extent, pixels);
-    AgcDriver::GuestMemory::SetReadGuards(nullptr, nullptr);
-    Require(planeStore.reads == 2u, what + ": the bind read the plane " + std::to_string(planeStore.reads) + " times, not once for the written unit and once for the reload");
+    AgcDriver::Graphics::SetDepthSnapshotDueHookForTest(nullptr);
+    Require(planeStore.loads >= 2u, what + ": the bind loaded the plane " + std::to_string(planeStore.loads) + " times, not once more for the store that came during the load");
     RequireDrawAgainstPlane(pixels, plane, layout, what);
     AgcDriver::GuestMemory::Unwatch(address, Block);
     AgcDriver::GuestMemory::BumpCollectEpoch();
@@ -384,11 +390,12 @@ void DrawDuringReload(AgcDriver::VulkanDevice& device, const DepthFastClearHarne
     static_cast<void>(AgcDriver::Graphics::FlushDepthPlanes(address, Block));
     device.WaitIdle();
     StoreTexel(plane, TexelOffset(layout, 1u, 1u), 0.875f);
-    planeStore = {plane, TexelOffset(layout, 2u, 1u), 2u, 0u};
-    AgcDriver::GuestMemory::SetReadGuards(nullptr, &StoreBeforePlaneRead);
+    if (!AgcDriver::GuestMemory::Watched(address, Block)) return;
+    planeStore = {plane, TexelOffset(layout, 2u, 1u)};
+    AgcDriver::Graphics::SetDepthSnapshotDueHookForTest(&StoreDuringPlaneLoad);
     Draw(device, shaders, taking, {.depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS, .minDepth = 0.75f, .maxDepth = 0.75f}, extent, pixels);
-    AgcDriver::GuestMemory::SetReadGuards(nullptr, nullptr);
-    Require(planeStore.reads >= 2u, "the bind that draws did not reload the plane");
+    AgcDriver::Graphics::SetDepthSnapshotDueHookForTest(nullptr);
+    Require(planeStore.loads >= 2u, "the bind that draws did not reload the plane after the store that came during the load");
     if (leavesWatch) AgcDriver::GuestMemory::Unwatch(address, Block);
     AgcDriver::GuestMemory::BumpCollectEpoch();
     Draw(device, shaders, taking, {.depthCompare = VK_COMPARE_OP_EQUAL, .minDepth = 0.75f, .maxDepth = 0.75f}, extent, pixels);
@@ -419,6 +426,354 @@ void UnwatchedTileModeSwitch(AgcDriver::VulkanDevice& device, const DepthFastCle
     RequireDrawAgainstPlane(pixels, plane, secondLayout, what + ": in the second tiling");
 }
 
+void FillPlane(std::byte* plane, const Layout& layout, float left, float right) {
+    for (std::uint32_t y = 0; y < layout.extent.height; ++y) {
+        for (std::uint32_t x = 0; x < layout.extent.width; ++x) {
+            const float value = x < layout.extent.width / 2u ? left : right;
+            std::memcpy(plane + TexelOffset(layout, x, y), &value, sizeof(value));
+        }
+    }
+}
+
+std::uintptr_t CountedPlane = 0;
+std::size_t PlaneBytesRead = 0;
+
+void CountPlaneRead(std::uint64_t address, std::size_t bytes) {
+    const auto begin = std::max<std::uint64_t>(address, CountedPlane);
+    const auto end = std::min<std::uint64_t>(address + bytes, CountedPlane + Block);
+    if (begin < end) PlaneBytesRead += static_cast<std::size_t>(end - begin);
+}
+
+void (*ForwardedFlushHook)(std::uint64_t, std::size_t) = nullptr;
+
+void ObserveAfterPlaneFlush(std::uint64_t address, std::size_t bytes) {
+    if (address < CountedPlane + Block && CountedPlane < address + bytes) AgcDriver::GuestMemory::SetObservationFailureForTest(false);
+    ForwardedFlushHook(address, bytes);
+}
+
+void RewrittenPlaneSnapshot(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, TextureTileMode mode) {
+    constexpr VkExtent2D extent{512, 256};
+    const auto layout = Describe(mode, extent);
+    const std::string what = "PS4 depth plane rewritten under the write watch";
+    const std::span<std::byte> pixels(Pixels.data(), static_cast<std::size_t>(extent.width) * extent.height * 4u);
+    const auto prepare = [&](Surface& depth) -> std::byte* {
+        auto* plane = static_cast<std::byte*>(AllocateWatched(Block));
+        const auto address = reinterpret_cast<std::uintptr_t>(plane);
+        if (!AgcDriver::GuestMemory::WriteWatched() || !AgcDriver::GuestMemory::Watched(address, Block)) return nullptr;
+        depth = Surface{address, 0, 0, false, VK_FORMAT_D32_SFLOAT};
+        depth.gcnTileMode = mode;
+        DrawPattern(device, shaders, depth, extent, pixels);
+        FillPlane(plane, layout, 0.25f, 0.75f);
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        Draw(device, shaders, depth, {}, extent, pixels);
+        RequireDrawAgainstPlane(pixels, plane, layout, what);
+        return plane;
+    };
+    Surface depth{};
+    auto* plane = prepare(depth);
+    if (plane == nullptr) {
+        std::puts("guest memory is not write-watched here: the snapshot of a rewritten PS4 depth plane is not exercised");
+        return;
+    }
+    CountedPlane = depth.depth;
+    PlaneBytesRead = 0;
+    AgcDriver::GuestMemory::SetReadGuards(nullptr, CountPlaneRead);
+    for (const auto [left, right] : {std::pair{0.75f, 0.25f}, std::pair{0.25f, 0.75f}, std::pair{0.75f, 0.25f}}) {
+        FillPlane(plane, layout, left, right);
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        Draw(device, shaders, depth, {}, extent, pixels);
+        RequireDrawAgainstPlane(pixels, plane, layout, what + ", again");
+    }
+    AgcDriver::GuestMemory::SetReadGuards(nullptr, nullptr);
+    Require(PlaneBytesRead == 0u || !AgcDriver::GuestMemory::Watched(depth.depth, Block), what + ": reloading it read " + std::to_string(PlaneBytesRead) + " bytes of it on the CPU");
+
+    AgcDriver::GuestMemory::Unwatch(depth.depth, Block);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    DrawPattern(device, shaders, depth, extent, pixels);
+    Draw(device, Compile(device, plane), depth, {.depthTest = false}, extent, pixels);
+    RequirePattern(plane, layout, what + ": drawn after the memory left the watch, after a buffer read");
+
+    plane = prepare(depth);
+    Require(plane != nullptr, what + ": the second plane is not watched");
+    AgcDriver::GuestMemory::Unwatch(depth.depth, Block);
+    FillPlane(plane, layout, 0.75f, 0.25f);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    Draw(device, shaders, depth, {}, extent, pixels);
+    RequireDrawAgainstPlane(pixels, plane, layout, what + ": written after the memory left the watch");
+
+    plane = prepare(depth);
+    Require(plane != nullptr, what + ": the third plane is not watched");
+    FillPlane(plane, layout, 0.75f, 0.25f);
+    AgcDriver::GuestMemory::Unwatch(depth.depth, Block);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    Draw(device, shaders, depth, {}, extent, pixels);
+    RequireDrawAgainstPlane(pixels, plane, layout, what + ": written just before the memory left the watch");
+
+    struct Reset {
+        ~Reset() { AgcDriver::GuestMemory::SetObservationFailureForTest(false); }
+    } reset;
+    plane = prepare(depth);
+    Require(plane != nullptr, what + ": the fourth plane is not watched");
+    FillPlane(plane, layout, 0.75f, 0.25f);
+    AgcDriver::GuestMemory::SetObservationFailureForTest(true);
+    AgcDriver::GuestMemory::Unwatch(depth.depth, Block);
+    AgcDriver::GuestMemory::SetObservationFailureForTest(false);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    Draw(device, shaders, depth, {}, extent, pixels);
+    RequireDrawAgainstPlane(pixels, plane, layout, what + ": written before the memory left the watch without an observation");
+
+    plane = prepare(depth);
+    Require(plane != nullptr, what + ": the fifth plane is not watched");
+    DrawPattern(device, shaders, depth, extent, pixels);
+    FillPlane(plane, layout, 0.75f, 0.25f);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    CountedPlane = depth.depth;
+    ForwardedFlushHook = AgcDriver::GuestMemory::CurrentFlushHook();
+    AgcDriver::GuestMemory::SetFlushHook(ObserveAfterPlaneFlush);
+    AgcDriver::GuestMemory::SetObservationFailureForTest(true);
+    Draw(device, shaders, depth, {}, extent, pixels);
+    AgcDriver::GuestMemory::SetObservationFailureForTest(false);
+    AgcDriver::GuestMemory::SetFlushHook(ForwardedFlushHook);
+    RequireDrawAgainstPlane(pixels, plane, layout, what + ": written over a drawn plane without an observation");
+}
+
+std::size_t PlaneCompares = 0;
+
+void CountPlaneCompare(std::uint64_t address, std::size_t bytes) {
+    if (address < CountedPlane + 4u * Block && CountedPlane < address + bytes && AgcDriver::GuestMemory::CurrentReadSite() == AgcDriver::GuestMemory::ReadSite::TextureCompare) ++PlaneCompares;
+    ForwardedFlushHook(address, bytes);
+}
+
+void StoredPlaneSnapshot(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, TextureTileMode mode) {
+    constexpr VkExtent2D extent{1024, 512};
+    constexpr std::size_t planeBlock = 4u * Block;
+    const auto layout = Describe(mode, extent);
+    const std::string what = "PS4 depth plane stored under the write watch";
+    alignas(256) static std::array<std::byte, static_cast<std::size_t>(extent.width) * extent.height * 4u> pixels{};
+    Require(layout.mip.tiledSize > Block && layout.mip.tiledSize <= planeBlock, what + ": the surface does not fit the test block");
+    auto* plane = static_cast<std::byte*>(AllocateWatched(planeBlock));
+    const auto address = reinterpret_cast<std::uintptr_t>(plane);
+    const auto reader = Compile(device, plane);
+    Surface depth{address, 0, 0, false, VK_FORMAT_D32_SFLOAT};
+    depth.gcnTileMode = mode;
+    const auto store = [&](const std::string& when) {
+        DrawPattern(device, shaders, depth, extent, pixels);
+        Draw(device, reader, depth, {.depthTest = false}, extent, pixels);
+        RequirePattern(plane, layout, what + ": " + when);
+    };
+    const auto rewrite = [&](const std::string& when) {
+        FillPlane(plane, layout, 0.75f, 0.25f);
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        Draw(device, shaders, depth, {}, extent, pixels);
+        RequireDrawAgainstPlane(pixels, plane, layout, what + ": " + when);
+    };
+    store("after a buffer read");
+    if (!AgcDriver::GuestMemory::WriteWatched() || !AgcDriver::GuestMemory::Watched(address, planeBlock)) {
+        std::puts("the stored PS4 depth plane is not write-watched here: its snapshot is not exercised");
+        return;
+    }
+    CountedPlane = address;
+    PlaneCompares = 0;
+    ForwardedFlushHook = AgcDriver::GuestMemory::CurrentFlushHook();
+    AgcDriver::GuestMemory::SetFlushHook(CountPlaneCompare);
+    for (int round = 0; round < 3; ++round) {
+        rewrite("rewritten after a store");
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        store("stored again");
+    }
+    AgcDriver::GuestMemory::SetFlushHook(ForwardedFlushHook);
+    const bool imported = AgcDriver::Graphics::ExistingHostImportFor(AgcDriver::VulkanDeviceTestAccess::ContextOf(device), address, planeBlock) != nullptr;
+    if (!imported) std::puts("the stored PS4 depth plane is not imported here: its GPU stores are not exercised");
+    Require(!imported || PlaneCompares == 0u, what + ": the CPU waited for the GPU " + std::to_string(PlaneCompares) + " times to compare it with its last store");
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    Draw(device, shaders, depth, {}, extent, pixels);
+    DepthFastClearHarness::RecordDraw(device, shaders, depth, {.depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS, .minDepth = 0.75f, .maxDepth = 0.75f}, extent, pixels);
+    {
+        const std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        AgcDriver::Graphics::FlushDepthPlanes(address, planeBlock, AgcDriver::Graphics::DepthPlaneScope::Whole);
+        const auto* recorder = AgcDriver::VulkanDeviceTestAccess::ContextOf(device).recorder;
+        Require(!imported || (recorder != nullptr && recorder->PendingWriteOverlaps(address, planeBlock)), what + ": the store finished before the memory left the watch");
+        AgcDriver::GuestMemory::Unwatch(address, planeBlock);
+        for (std::uint32_t y = 0; imported && y < extent.height; ++y) {
+            for (std::uint32_t x = 0; x < extent.width; ++x) Require(TexelAt(plane, layout, x, y) == 0.75f, what + ": the memory left the watch before the store finished");
+        }
+    }
+    Draw(device, shaders, depth, {.depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS, .minDepth = 0.625f, .maxDepth = 0.625f}, extent, pixels);
+    Draw(device, reader, depth, {.depthTest = false}, extent, pixels);
+    for (std::uint32_t y = 0; y < extent.height; ++y) {
+        for (std::uint32_t x = 0; x < extent.width; ++x) Require(TexelAt(plane, layout, x, y) == 0.625f, what + ": a draw was lost after the memory left the watch behind a store");
+    }
+    store("stored after the memory left the watch");
+    rewrite("rewritten after the memory left the watch");
+}
+
+enum class GpuWrite { Store, Fill, StoreBehindFailedWalk };
+
+void RewrittenBehindGpuWrite(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, TextureTileMode mode, GpuWrite write) {
+    constexpr VkExtent2D extent{1024, 512};
+    constexpr std::size_t planeBlock = 4u * Block;
+    const auto layout = Describe(mode, extent);
+    const std::string what = std::string("PS4 depth plane rewritten behind a ") + (write == GpuWrite::Fill ? "buffer fill" : write == GpuWrite::Store ? "store" : "store when the write watch failed");
+    alignas(256) static std::array<std::byte, static_cast<std::size_t>(extent.width) * extent.height * 4u> pixels{};
+    const std::span<std::byte> resident(static_cast<std::byte*>(AllocateWatched(pixels.size())), pixels.size());
+    Require(layout.mip.tiledSize <= planeBlock, what + ": the surface does not fit the test block");
+    auto* plane = static_cast<std::byte*>(AllocateWatched(planeBlock));
+    const auto address = reinterpret_cast<std::uintptr_t>(plane);
+    const auto reader = Compile(device, plane);
+    Surface depth{address, 0, 0, false, VK_FORMAT_D32_SFLOAT};
+    depth.gcnTileMode = mode;
+    const auto record = [&](float value, std::span<std::byte> color) {
+        DepthFastClearHarness::RecordDraw(device, shaders, depth, {.depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS, .minDepth = value, .maxDepth = value}, extent, color);
+    };
+    DrawPattern(device, shaders, depth, extent, pixels);
+    Draw(device, reader, depth, {.depthTest = false}, extent, pixels);
+    RequirePattern(plane, layout, what + ": after a buffer read");
+    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    if (context.recorder == nullptr || !AgcDriver::GuestMemory::Watched(address, planeBlock) || AgcDriver::Graphics::ExistingHostImportFor(context, address, planeBlock) == nullptr) {
+        std::puts("the PS4 depth plane is not both write-watched and imported here: a CPU write behind a GPU write is not exercised");
+        return;
+    }
+    FillPlane(plane, layout, 0.25f, 0.75f);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    Draw(device, shaders, depth, {}, extent, pixels);
+    RequireDrawAgainstPlane(pixels, plane, layout, what + ": before the store");
+    if (write == GpuWrite::Fill) {
+        std::array<std::uint32_t, 4> pattern{};
+        pattern.fill(std::bit_cast<std::uint32_t>(0.75f));
+        Require(device.FillBuffer(address, planeBlock, pattern), what + ": the fill was not recorded");
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        DepthFastClearHarness::RecordDraw(device, shaders, depth, {}, extent, resident);
+    } else {
+        record(0.75f, pixels);
+        const std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        AgcDriver::Graphics::FlushDepthPlanes(address, planeBlock, AgcDriver::Graphics::DepthPlaneScope::Whole);
+    }
+    record(0.625f, resident);
+    {
+        const std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        Require(context.recorder->PendingWriteOverlaps(address, planeBlock), what + ": the GPU write finished before the memory left the watch");
+        if (write == GpuWrite::StoreBehindFailedWalk) {
+            struct Reset {
+                ~Reset() { AgcDriver::GuestMemory::SetImportWalkFailureForTest(0); }
+            } reset;
+            AgcDriver::GuestMemory::SetImportWalkFailureForTest(1);
+            Require(AgcDriver::GuestMemory::ImportWatched(address, planeBlock, [] { return true; }), what + ": the import failed");
+        } else {
+            AgcDriver::GuestMemory::Unwatch(address, planeBlock);
+        }
+        Require(!AgcDriver::GuestMemory::Watched(address, planeBlock), what + ": the memory is still watched");
+        context.recorder->Submit();
+        Require(context.Function<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(context.device) == VK_SUCCESS, what + ": the submitted work did not finish");
+    }
+    FillPlane(plane, layout, 0.75f, 0.25f);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    Draw(device, shaders, depth, {}, extent, pixels);
+    RequireDrawAgainstPlane(pixels, plane, layout, what);
+    Draw(device, reader, depth, {.depthTest = false}, extent, pixels);
+    for (std::uint32_t y = 0; y < extent.height; ++y) {
+        for (std::uint32_t x = 0; x < extent.width; ++x) Require(TexelAt(plane, layout, x, y) == (x < extent.width / 2u ? 0.75f : 0.25f), what + ": the CPU's plane was overwritten");
+    }
+}
+
+std::uint64_t MapImportPlane = 0;
+std::atomic<int> MapImportStage{0};
+
+void StartMapImport(std::uint64_t address) {
+    int idle = 0;
+    if (address != MapImportPlane || !MapImportStage.compare_exchange_strong(idle, 1)) return;
+    while (MapImportStage.load() == 1) std::this_thread::yield();
+}
+
+void SnapshotDuringMapImport(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, TextureTileMode mode, bool store) {
+    namespace Gate = AgcDriver::Graphics::MapImportGate;
+    constexpr VkExtent2D extent{512, 256};
+    const auto layout = Describe(mode, extent);
+    const std::string what = std::string("PS4 depth plane ") + (store ? "stored" : "reloaded") + " during a map-time import";
+    const std::span<std::byte> pixels(Pixels.data(), static_cast<std::size_t>(extent.width) * extent.height * 4u);
+    auto* plane = static_cast<std::byte*>(AllocateWatched(Block));
+    const auto address = reinterpret_cast<std::uintptr_t>(plane);
+    const auto reader = Compile(device, plane);
+    Surface depth{address, 0, 0, false, VK_FORMAT_D32_SFLOAT};
+    depth.gcnTileMode = mode;
+    const auto draw = [&] {
+        if (store) DrawPattern(device, shaders, depth, extent, pixels);
+        else FillPlane(plane, layout, 0.25f, 0.75f);
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        if (store) Draw(device, reader, depth, {.depthTest = false}, extent, pixels);
+        else Draw(device, shaders, depth, {}, extent, pixels);
+    };
+    const auto check = [&](const std::string& when) {
+        if (store) RequirePattern(plane, layout, what + when);
+        else RequireDrawAgainstPlane(pixels, plane, layout, what + when);
+    };
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span{{{address, address + Block}}};
+    DrawPattern(device, shaders, depth, extent, pixels);
+    Draw(device, reader, depth, {.depthTest = false}, extent, pixels);
+    draw();
+    FillPlane(plane, layout, 0.25f, 0.75f);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    Draw(device, shaders, depth, {}, extent, pixels);
+    if (!AgcDriver::GuestMemory::WriteWatched() || !AgcDriver::GuestMemory::Watched(address, Block) || !AgcDriver::Graphics::DepthSnapshotUnwatchLocksGpu(span)) {
+        std::puts((what + " is not exercised: its memory does not stay write-watched here").c_str());
+        return;
+    }
+    {
+        const std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        AgcDriver::Graphics::StorageTexture::SaveBeforeUnwatch(address, Block);
+    }
+    Require(!AgcDriver::Graphics::DepthSnapshotUnwatchLocksGpu(span), what + ": its snapshot is still due after it was taken");
+    Require(store || !AgcDriver::Graphics::StorageTexture::UnwatchHookLocksGpu(span), what + ": its results are still to be stored before the import");
+    if (store && AgcDriver::Graphics::ExistingHostImportFor(AgcDriver::VulkanDeviceTestAccess::ContextOf(device), address, Block) == nullptr) {
+        std::puts((what + " is not exercised: its memory is not imported here").c_str());
+        return;
+    }
+    bool waited = false;
+    bool unwatched = false;
+    MapImportPlane = address;
+    MapImportStage.store(0);
+    std::thread mapping([&] {
+        int stage = 0;
+        while ((stage = MapImportStage.load()) == 0) std::this_thread::yield();
+        if (stage != 1) return;
+        const Gate::ImportHold hold(Gate::StripesOf(address, address + Block));
+        MapImportStage.store(2);
+        while (Gate::WaitingPublishersForTest() == 0 && MapImportStage.load() == 2) std::this_thread::yield();
+        waited = Gate::WaitingPublishersForTest() != 0;
+        if (!waited || AgcDriver::Graphics::StorageTexture::UnwatchHookLocksGpu(span)) return;
+        AgcDriver::GuestMemory::Unwatch(address, Block);
+        unwatched = true;
+        if (!store) FillPlane(plane, layout, 0.75f, 0.25f);
+    });
+    AgcDriver::Graphics::SetDepthSnapshotDueHookForTest(&StartMapImport);
+    std::string failure;
+    try {
+        draw();
+    } catch (const std::exception& error) {
+        failure = error.what();
+    }
+    AgcDriver::Graphics::SetDepthSnapshotDueHookForTest(nullptr);
+    const bool reached = MapImportStage.exchange(3) == 2;
+    mapping.join();
+    Require(failure.empty(), what + ": " + failure);
+    Require(reached, what + ": its snapshot did not become due");
+    Require(waited, what + ": its snapshot became due without waiting for the import");
+    Require(unwatched || store, what + ": the import did not take its memory out of the watch");
+    if (!unwatched) {
+        const std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        AgcDriver::GuestMemory::Unwatch(address, Block);
+    }
+    Require(!AgcDriver::GuestMemory::Watched(address, Block), what + ": its memory is still watched");
+    if (!store) {
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        Draw(device, shaders, depth, {}, extent, pixels);
+    }
+    check(store ? "" : ", then drawn");
+    FillPlane(plane, layout, 0.25f, 0.75f);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    Draw(device, shaders, depth, {}, extent, pixels);
+    RequireDrawAgainstPlane(pixels, plane, layout, what + ", then rewritten");
+}
+
 }
 
 int main() {
@@ -444,6 +799,14 @@ int main() {
             DrawDuringReload(*device, shaders, Modes[1], Modes[0], leavesWatch);
         }
         UnwatchedTileModeSwitch(*device, shaders, Modes[0], Modes[1]);
+        for (const auto mode : Modes) RewrittenPlaneSnapshot(*device, shaders, mode);
+        for (const auto mode : Modes) StoredPlaneSnapshot(*device, shaders, mode);
+        for (const auto mode : Modes) {
+            for (const bool store : {false, true}) SnapshotDuringMapImport(*device, shaders, mode, store);
+        }
+        for (const auto mode : Modes) {
+            for (const auto write : {GpuWrite::Store, GpuWrite::Fill, GpuWrite::StoreBehindFailedWalk}) RewrittenBehindGpuWrite(*device, shaders, mode, write);
+        }
         if (!AgcDriver::GuestMemory::WriteWatched()) std::puts("guest memory is not write-watched here: a guest write into a PS4 depth plane is not exercised");
         std::puts("GCN depth plane buffer memory tests passed");
         return 0;

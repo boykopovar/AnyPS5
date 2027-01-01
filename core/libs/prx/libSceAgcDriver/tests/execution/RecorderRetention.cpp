@@ -379,6 +379,7 @@ std::atomic<unsigned> idleCalls{0};
 std::atomic<bool> idleProves{false};
 std::atomic<bool> idleSettled{false};
 std::atomic<bool> loseFenceStatus{false};
+std::atomic<bool> loseFenceWait{false};
 std::atomic<unsigned> missingLookups{0};
 PFN_vkGetQueryPoolResults originalGetQueryPoolResults = nullptr;
 PFN_vkGetFenceStatus originalGetFenceStatus = nullptr;
@@ -429,7 +430,8 @@ VKAPI_ATTR VkResult VKAPI_CALL WaitForFences(VkDevice device, std::uint32_t coun
         return VK_ERROR_OUT_OF_HOST_MEMORY;
     }
     NoteWait();
-    return originalWaitForFences(device, count, fences, waitAll, timeout);
+    const auto result = originalWaitForFences(device, count, fences, waitAll, timeout);
+    return result == VK_SUCCESS && loseFenceWait.load() ? VK_ERROR_DEVICE_LOST : result;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL GetFenceStatus(VkDevice device, VkFence fence) {
@@ -905,6 +907,27 @@ void LossInCommandBatch(const Graphics::Context& context, const Graphics::Contex
     loseFenceStatus.store(false);
     if (!recorder.DeviceLost()) Fail("a command batch without a recorder in its context: the active recorder did not note the device loss");
     std::printf("a command batch: its device loss reached the active recorder\n");
+}
+
+void LossInWriteWait(const Graphics::Context& probed) {
+    const std::string what = "a wait for pending writes without a timeline";
+    Graphics::Recorder recorder(probed, false);
+    recorder.Activate();
+    KeepSentinel(recorder);
+    recorder.NotePendingWrite(HeldWrite, 256);
+    recorder.Submit();
+    Graphics::SetDeviceLostHook({});
+    bool threw = false;
+    loseFenceWait.store(true);
+    try {
+        recorder.WaitForWrites(HeldWrite, 256);
+    } catch (const std::exception&) {
+        threw = true;
+    }
+    loseFenceWait.store(false);
+    if (!threw) Fail(what + ": the wait did not report the device loss");
+    if (!recorder.DeviceLost()) Fail(what + ": the recorder did not note the device loss");
+    std::printf("%s: its device loss reached the recorder\n", what.c_str());
 }
 
 void ProfiledWaitSweep(const Graphics::Context& context) {
@@ -1411,6 +1434,7 @@ int main(int argc, char** argv) {
             Timed("missing wait function", [&] { FailedWait(context, probed, true, true); });
             Timed("failed wait, idle proves completion", [&] { IdleProvedWait(probed); });
             Timed("device loss in a command batch", [&] { LossInCommandBatch(context, probed); });
+            Timed("device loss in a write wait", [&] { LossInWriteWait(probed); });
         }
         if (part == "profile") {
             ran = true;
