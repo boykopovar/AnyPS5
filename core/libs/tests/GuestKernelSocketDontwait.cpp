@@ -15,7 +15,8 @@ static void Require(bool value) { if (!value) std::abort(); }
 constexpr int DontWait = 0x80;
 constexpr int WouldBlock = 35;
 
-static void CompetingReaders(int receiver, int sender) {
+static void CompeteForByte(int receiver, int sender, int flags) {
+    const char* mode = flags == DontWait ? "MSG_DONTWAIT" : "O_NONBLOCK";
     constexpr int Readers = 8;
     for (int round = 0; round < 8; ++round) {
         Require(send_nid_postfix(sender, "x", 1, 0) == 1);
@@ -29,11 +30,11 @@ static void CompetingReaders(int receiver, int sender) {
                 char byte = 0;
                 *__error_nid_postfix() = 0;
                 start.arrive_and_wait();
-                const auto result = recv_nid_postfix(receiver, &byte, 1, DontWait);
+                const auto result = recv_nid_postfix(receiver, &byte, 1, flags);
                 if (result == 1 && byte == 'x') return true;
                 const int error = *__error_nid_postfix();
                 if (result != -1 || error != WouldBlock) {
-                    std::fprintf(stderr, "MSG_DONTWAIT returned %lld with errno %d in round %d\n",
+                    std::fprintf(stderr, "%s returned %lld with errno %d in round %d\n", mode,
                                  static_cast<long long>(result), error, round);
                     std::abort();
                 }
@@ -45,13 +46,19 @@ static void CompetingReaders(int receiver, int sender) {
         int received = 0;
         for (auto& reader : readers) {
             if (reader.wait_until(deadline) != std::future_status::ready) {
-                std::fprintf(stderr, "MSG_DONTWAIT reader still waiting for a consumed byte in round %d\n", round);
+                std::fprintf(stderr, "%s reader still waiting for a consumed byte in round %d\n", mode, round);
                 std::abort();
             }
             if (reader.get()) ++received;
         }
         Require(received == 1);
     }
+}
+
+static void CompetingReaders(int receiver, int sender) {
+    CompeteForByte(receiver, sender, DontWait);
+    Require(fcntl_nid_postfix(receiver, 4, 4) == 0);
+    CompeteForByte(receiver, sender, 0);
 }
 
 static void TcpLoopback() {

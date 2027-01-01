@@ -1995,8 +1995,8 @@ std::int64_t ReceiveFirst(Socket& socket, int flags, int receiver, TReceive rece
         return result;
     };
     std::int64_t received = attempt();
-    while (received < 0 && LastWouldBlock() && WaitsAgain(socket, flags)) {
-        if (WaitForTransfer(socket, false, flags, receiver)) {
+    while (received < 0 && LastWouldBlock()) {
+        if (!WaitsAgain(socket, flags) || WaitForTransfer(socket, false, flags, receiver)) {
 #ifdef _WIN32
             WSASetLastError(WSAEWOULDBLOCK);
 #else
