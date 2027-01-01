@@ -677,6 +677,27 @@ void refusesRelocatingSwitchDispatches() {
     require(sites.empty() && report.Relocated == 0, "a leaf jumping through an indexed table was relocated, leaving its cases in the original code");
 }
 
+void refusesRelocatingSwitchesDispatchedFarFromTheirTableRead() {
+    const std::vector<std::uint8_t> tableRead{0x48, 0x8d, 0x15, 0x00, 0x00, 0x00, 0x00, 0x48, 0x63, 0x0c, 0xb2, 0x48, 0x01, 0xd1};
+    const std::vector<std::uint8_t> jumpThroughRcx{0xff, 0xe1};
+    const std::vector<std::uint8_t> padding{0x66, 0x90, 0x0f, 0x1f, 0x40, 0x00, 0xcc, 0x0f, 0x0b};
+    std::vector<std::uint8_t> body = StoreBelowRsp;
+    append(body, tableRead);
+    for (int copy = 0; copy < 8; ++copy) append(body, {0x48, 0x89, 0xf0});
+    append(body, LoadBelowRsp);
+    append(body, jumpThroughRcx);
+    append(body, padding);
+    const auto relocate = [](const Image& input, Codegen::RedZoneFrameReport& report) {
+        std::vector<Codegen::RedZoneDisplacement> displacements;
+        return Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {}, report, displacements, {}, true).size();
+    };
+    Codegen::RedZoneFrameReport padded;
+    require(relocate(image({framelessLeaf({}, body, {})}), padded) == 1 && padded.Relocated == 1, "a leaf with only padding after its indirect jump was not relocated");
+    append(body, LoadBelowRsp);
+    Codegen::RedZoneFrameReport cases;
+    require(relocate(image({framelessLeaf({}, body, Ret)}), cases) == 0 && cases.Relocated == 0 && cases.NotRelocated.at("switch dispatch, whose cases would run in the original code unframed") == 1, "a leaf with cases only its indirect jump reaches was relocated, leaving them in the original code");
+}
+
 void refusesRelocatingLeavesWithCodeAfterData() {
     std::vector<std::uint8_t> body = StoreBelowRsp;
     append(body, LoadBelowRsp);
@@ -1365,6 +1386,33 @@ void skipsSitesTakenByOtherStubs() {
     std::vector<Codegen::RedZoneDisplacement> displacements;
     const auto sites = Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {other}, report, displacements);
     require(sites.empty() && report.Skipped.at("overlaps another stub") == 1, "a site over another stub was framed");
+}
+
+void comparesSitesWithOtherStubsByTheirBytes() {
+    const auto input = image({leaf(StoreBelowPushes)});
+    const auto entry = Base + 0x40;
+    const auto body = entry + Prologue.size();
+    const auto exit = body + StoreBelowPushes.size();
+    const auto end = exit + Exit.size();
+    struct Case {
+        std::uint64_t Address;
+        std::size_t Length;
+        bool Framed;
+    };
+    const std::vector<Case> cases{
+        {entry - 5, 5, true}, {entry - 4, 5, false}, {body - 1, 1, false}, {body, exit - body, true}, {exit - 4, 5, false},
+        {end - 1, 5, false}, {end, 5, true}, {end, 0x1000, true}, {entry - 1, 0x1000, false},
+    };
+    for (const auto& item : cases) {
+        Codegen::TrampolineSite other{};
+        other.Address = item.Address;
+        other.Length = item.Length;
+        Codegen::RedZoneFrameReport report;
+        std::vector<Codegen::RedZoneDisplacement> displacements;
+        const auto sites = Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {other}, report, displacements);
+        require(sites.size() == (item.Framed ? 2 : 0) && report.Skipped.contains("overlaps another stub") != item.Framed,
+            "a leaf was not checked against the " + std::to_string(item.Length) + " bytes of another stub at offset " + std::to_string(item.Address - Base));
+    }
 }
 
 void framesAPointerOnlyFunctionByItsOwnBounds() {
@@ -2865,6 +2913,7 @@ int main() {
         framesRedZoneLeaf();
         leavesOtherFunctions();
         skipsSitesTakenByOtherStubs();
+        comparesSitesWithOtherStubsByTheirBytes();
         framesLeafWithoutFramePointer();
         shiftsByTheDeepestOperandBelowRsp();
         movesPositiveOperandsThatFitAfterTheShift();
@@ -2907,6 +2956,7 @@ int main() {
         readsAhAsAByteRegisterNotRsp();
         refusesRelocatingIndirectJumpsAfterPushesAndAllocations();
         refusesRelocatingSwitchDispatches();
+    refusesRelocatingSwitchesDispatchedFarFromTheirTableRead();
         refusesRelocatingLeavesWithCodeAfterData();
         refusesRelocatingLeavesEnteredMidwayFromElsewhere();
         refusesRelocatingSixteenBitPushesAndPops();

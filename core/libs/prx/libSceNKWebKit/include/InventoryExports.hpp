@@ -4107,7 +4107,6 @@ int APS5_VABI _ZNK7WebCore8Document19useSystemAppearanceEv();
 int APS5_VABI _ZNK7WebCore8Document21haveStylesheetsLoadedEv();
 int APS5_VABI _ZNK7WebCore8Document22touchEventHandlerCountEv();
 int APS5_VABI _ZNK7WebCore8Document29useElevatedUserInterfaceLevelEv();
-int APS5_VABI _ZNK7WebCore8Document31defaultCharsetForLegacyBindingsEv();
 int APS5_VABI _ZNK7WebCore8Document42shouldBypassMainWorldContentSecurityPolicyEv();
 int APS5_VABI _ZNK7WebCore8Document6hiddenEv();
 int APS5_VABI _ZNK7WebCore8Document6loaderEv();

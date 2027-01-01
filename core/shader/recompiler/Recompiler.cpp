@@ -2056,6 +2056,10 @@ std::string SpecializationConstantName(std::uint32_t id) {
     return std::string(range->name) + "[" + std::to_string(offset) + "]";
 }
 
+std::uint64_t NextVariantId() {
+    return nextVariantId();
+}
+
 namespace {
 
 std::map<std::uint32_t, std::pair<std::optional<std::uint32_t>, std::optional<std::uint32_t>>> specializationValues(std::span<const std::uint64_t> key, std::span<const std::uint64_t> neighbourKey) {
@@ -3309,6 +3313,7 @@ std::uint64_t snapshotHash(const RecompileRequest& request, const ResourceSnapsh
         mix(table.fault);
         mix(table.outside ? 1u : 0u);
         mix(table.nested ? 1u : 0u);
+        mix(table.sharedMode ? 1u : 0u);
         mix(table.pointerKeyed ? 1u : 0u);
         mix(table.pointers.Hash());
         mix(table.codes.Hash());
