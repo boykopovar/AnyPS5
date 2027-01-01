@@ -1080,6 +1080,12 @@ foreach(agcExecutionTestName IN LISTS ANYPS5_AGC_EXECUTION_TESTS)
 endforeach()
 option(ANYPS5_REQUIRE_CPU_LEAD_TEST "Register agc_driver_sparse_dma_buf_cpu_lead, which fails instead of skipping when the nonzero-lead dma-buf CPU publish cannot run (bench only)" OFF)
 
+add_library(agc_allocation_failure_test_objects OBJECT EXCLUDE_FROM_ALL
+        tests/AllocationFailure.cpp
+)
+target_include_directories(agc_allocation_failure_test_objects PRIVATE ${LIBS_INCLUDE_DIR})
+set_target_properties(agc_allocation_failure_test_objects PROPERTIES CXX_EXTENSIONS OFF)
+
 if(BUILD_TESTING)
     if(MINGW)
         target_sources(libSceAgcDriver PRIVATE tests/AllocationCounter.cpp)
@@ -1572,4 +1578,4 @@ if(BUILD_TESTING)
     endif()
 endif()
 
-target_sources(agc_driver_scattered_runs_tests PRIVATE tests/AllocationFailure.cpp)
+target_sources(agc_driver_scattered_runs_tests PRIVATE $<TARGET_OBJECTS:agc_allocation_failure_test_objects>)
