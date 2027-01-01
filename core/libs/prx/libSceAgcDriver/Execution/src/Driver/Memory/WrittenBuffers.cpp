@@ -34,6 +34,38 @@ void visitWrittenBuffers(const ShaderRecompiler::RecompileResult& compiled, TVis
     }
 }
 
+std::vector<std::pair<std::uint64_t, std::uint64_t>> dispatchWrites(const ShaderRecompiler::RecompileResult& compiled, bool& bounded, bool skipUndecodable) {
+    bounded = true;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+    constexpr std::uint64_t UnknownImageBytes = 64ull * 1024 * 1024;
+    for (const auto& binding : compiled.bindings) {
+        if (binding.role == ShaderRecompiler::DescriptorRole::BdaPagetable && Graphics::ProgramStoresThroughAddresses(compiled)) bounded = false;
+        if (binding.role == ShaderRecompiler::DescriptorRole::Gds) ranges.emplace_back(Pm4::GdsAddress(), Pm4::GdsAddress() + Pm4::GdsBytes);
+        if (binding.role != ShaderRecompiler::DescriptorRole::GuestImages || binding.kind != ShaderRecompiler::DescriptorKind::StorageImage) continue;
+        for (std::uint32_t element = 0; element < binding.count; ++element) {
+            const bool written = element >= binding.imageWritten.size() || binding.imageWritten[element];
+            if (!written) continue;
+            if (binding.guestDescriptor.size() < (static_cast<std::size_t>(element) + 1) * 8) {
+                bounded = false;
+                continue;
+            }
+            const auto words = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(element) * 8, 8);
+            if (Graphics::IsNullTextureResource(words)) continue;
+            try {
+                const auto resource = Graphics::DecodeTextureResource(words);
+                const auto surfaceBytes = Graphics::SurfaceGuestBytes(resource);
+                ranges.emplace_back(resource.baseAddress, resource.baseAddress + (surfaceBytes != 0 ? surfaceBytes : UnknownImageBytes));
+                if (resource.dccAddress != 0) ranges.emplace_back(resource.dccAddress, resource.dccAddress + (surfaceBytes != 0 ? surfaceBytes / 256 + 1 : UnknownImageBytes));
+            } catch (const std::runtime_error&) {
+                if (!skipUndecodable) throw;
+                bounded = false;
+            }
+        }
+    }
+    visitWrittenBuffers(compiled, [&](std::uint32_t, std::uint64_t begin, std::uint64_t end, bool) { ranges.emplace_back(begin, end); });
+    return ranges;
+}
+
 }
 
 template<typename TVisit>
@@ -54,30 +86,12 @@ void Driver::noteWrittenBuffers(std::uint64_t program, std::uint32_t queue, cons
 }
 
 std::vector<std::pair<std::uint64_t, std::uint64_t>> DispatchWriteRanges(const ShaderRecompiler::RecompileResult& compiled, bool& bounded) {
-    bounded = true;
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
-    constexpr std::uint64_t UnknownImageBytes = 64ull * 1024 * 1024;
-    for (const auto& binding : compiled.bindings) {
-        if (binding.role == ShaderRecompiler::DescriptorRole::BdaPagetable && Graphics::ProgramStoresThroughAddresses(compiled)) bounded = false;
-        if (binding.role == ShaderRecompiler::DescriptorRole::Gds) ranges.emplace_back(Pm4::GdsAddress(), Pm4::GdsAddress() + Pm4::GdsBytes);
-        if (binding.role != ShaderRecompiler::DescriptorRole::GuestImages || binding.kind != ShaderRecompiler::DescriptorKind::StorageImage) continue;
-        for (std::uint32_t element = 0; element < binding.count; ++element) {
-            const bool written = element >= binding.imageWritten.size() || binding.imageWritten[element];
-            if (!written) continue;
-            if (binding.guestDescriptor.size() < (static_cast<std::size_t>(element) + 1) * 8) {
-                bounded = false;
-                continue;
-            }
-            const auto words = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(element) * 8, 8);
-            if (Graphics::IsNullTextureResource(words)) continue;
-            const auto resource = Graphics::DecodeTextureResource(words);
-            const auto surfaceBytes = Graphics::SurfaceGuestBytes(resource);
-            ranges.emplace_back(resource.baseAddress, resource.baseAddress + (surfaceBytes != 0 ? surfaceBytes : UnknownImageBytes));
-            if (resource.dccAddress != 0) ranges.emplace_back(resource.dccAddress, resource.dccAddress + (surfaceBytes != 0 ? surfaceBytes / 256 + 1 : UnknownImageBytes));
-        }
-    }
-    visitWrittenBuffers(compiled, [&](std::uint32_t, std::uint64_t begin, std::uint64_t end, bool) { ranges.emplace_back(begin, end); });
-    return ranges;
+    return dispatchWrites(compiled, bounded, false);
+}
+
+std::vector<std::pair<std::uint64_t, std::uint64_t>> LocatedDispatchWriteRanges(const ShaderRecompiler::RecompileResult& compiled) {
+    bool bounded = true;
+    return dispatchWrites(compiled, bounded, true);
 }
 
 std::vector<std::pair<std::uint64_t, std::uint64_t>> DispatchReadRanges(const ShaderRecompiler::RecompileResult& compiled) {
@@ -106,12 +120,15 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> DispatchReadRanges(const Sh
     return ranges;
 }
 
-void SkippedWrites::Note(std::uint64_t program, const Ranges& ranges, std::uint64_t frame) {
+void SkippedWrites::Note(std::uint64_t program, const Ranges& ranges, std::uint64_t frame, std::optional<std::uint64_t> cause) {
     if (ranges.empty()) return;
     std::lock_guard lock(mutex);
-    auto& noted = writes[program];
-    std::erase_if(noted, [&](const auto& entry) { return entry.second < frame; });
-    for (const auto& range : ranges) noted[range] = frame;
+    const auto [found, inserted] = writes.try_emplace(program);
+    auto& skipped = found->second;
+    if (inserted) skipped.order = ++noted;
+    skipped.cause = cause.value_or(program);
+    std::erase_if(skipped.ranges, [&](const auto& entry) { return entry.second < frame; });
+    for (const auto& range : ranges) skipped.ranges[range] = frame;
     any.store(true, std::memory_order_release);
 }
 
@@ -120,22 +137,33 @@ void SkippedWrites::Forget(std::uint64_t program, const Ranges& written) {
     std::lock_guard lock(mutex);
     const auto found = writes.find(program);
     if (found == writes.end()) return;
-    for (const auto& range : written) found->second.erase(range);
-    if (found->second.empty()) writes.erase(found);
+    std::erase_if(found->second.ranges, [&](const auto& entry) {
+        return std::ranges::any_of(written, [&](const auto& range) { return range.first <= entry.first.first && entry.first.second <= range.second; });
+    });
+    if (found->second.ranges.empty()) writes.erase(found);
     any.store(!writes.empty(), std::memory_order_release);
 }
 
-std::optional<std::uint64_t> SkippedWrites::Writer(std::uint64_t reader, const Ranges& reads, std::uint64_t frame) {
+bool SkippedWrites::holds(std::uint64_t program, const Skipped& skipped, std::uint64_t reader) const {
+    if (program == reader || skipped.cause == reader) return false;
+    if (skipped.cause == program) return true;
+    const auto own = writes.find(reader);
+    if (own == writes.end() || skipped.order < own->second.order) return true;
+    const auto cause = writes.find(skipped.cause);
+    return cause != writes.end() && cause->second.cause == skipped.cause;
+}
+
+std::optional<SkippedWrites::Missing> SkippedWrites::Writer(std::uint64_t reader, const Ranges& reads, std::uint64_t frame) {
     if (Empty()) return std::nullopt;
     std::lock_guard lock(mutex);
-    for (auto& [program, noted] : writes) std::erase_if(noted, [&](const auto& entry) { return entry.second < frame; });
-    std::erase_if(writes, [](const auto& entry) { return entry.second.empty(); });
+    for (auto& [program, skipped] : writes) std::erase_if(skipped.ranges, [&](const auto& entry) { return entry.second < frame; });
+    std::erase_if(writes, [](const auto& entry) { return entry.second.ranges.empty(); });
     any.store(!writes.empty(), std::memory_order_release);
-    for (const auto& [program, noted] : writes) {
-        if (program == reader) continue;
-        for (const auto& [written, noteFrame] : noted) {
+    for (const auto& [program, skipped] : writes) {
+        if (!holds(program, skipped, reader)) continue;
+        for (const auto& [written, noteFrame] : skipped.ranges) {
             for (const auto& read : reads) {
-                if (read.first < written.second && written.first < read.second) return program;
+                if (read.first < written.second && written.first < read.second) return Missing{program, skipped.cause, noteFrame};
             }
         }
     }

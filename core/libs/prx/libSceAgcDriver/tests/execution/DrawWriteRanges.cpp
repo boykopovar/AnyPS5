@@ -289,19 +289,63 @@ int main() {
                 Require(AgcDriver::DriverDetail::DispatchReadRanges(empty).empty(), "an image without a usable format is a dispatch read range");
             }
         }
+        auto partly = program;
+        partly.bindings[0].count = 1;
+        partly.bindings[0].guestDescriptor[1] &= ~(0x1ffu << 20u);
+        partly.bindings.push_back(bound(ShaderRecompiler::DescriptorRole::Gds));
+        const auto located = AgcDriver::DriverDetail::LocatedDispatchWriteRanges(partly);
+        Require(!Contains(located, written, written + surfaceBytes), "a written image without a usable format has a write range");
+        Require(Contains(located, AgcDriver::Pm4::GdsAddress(), AgcDriver::Pm4::GdsAddress() + AgcDriver::Pm4::GdsBytes), "a written image without a usable format hides the other writes of its dispatch");
         AgcDriver::DriverDetail::SkippedWrites skipped;
-        constexpr std::uint64_t writer = 0x1000;
+        constexpr std::uint64_t writer = 0x3000;
         constexpr std::uint64_t reader = 0x2000;
+        constexpr std::uint64_t other = 0x1000;
+        constexpr std::uint64_t later = 0x4000;
+        using Reads = AgcDriver::DriverDetail::SkippedWrites::Ranges;
+        const auto holder = [&](std::uint64_t program, const Reads& reads, std::uint64_t frame) -> std::uint64_t {
+            const auto missing = skipped.Writer(program, reads, frame);
+            return missing ? missing->writer : 0u;
+        };
+        const auto hold = [&](std::uint64_t program, const Reads& ranges) {
+            const auto missing = skipped.Writer(program, ranges, 5);
+            if (missing) skipped.Note(program, ranges, missing->frame, missing->cause);
+            return missing.has_value();
+        };
         skipped.Note(writer, {{0x100, 0x200}}, 5);
-        Require(skipped.Writer(reader, {{0x1ff, 0x300}}, 5) == writer, "a reader of a skipped dispatch's output is not held");
-        Require(!skipped.Writer(reader, {{0x200, 0x300}}, 5), "a reader next to a skipped dispatch's output is held");
-        Require(!skipped.Writer(writer, {{0x100, 0x200}}, 5), "a dispatch is held by its own skipped output");
-        Require(!skipped.Writer(reader, {{0x100, 0x200}}, 6) && skipped.Empty(), "a reader that comes before the skipped dispatch in the next frame is held");
+        Require(holder(reader, {{0x1ff, 0x300}}, 5) == writer, "a reader of a skipped dispatch's output is not held");
+        Require(holder(reader, {{0x200, 0x300}}, 5) == 0u, "a reader next to a skipped dispatch's output is held");
+        Require(holder(writer, {{0x100, 0x200}}, 5) == 0u, "a dispatch is held by its own skipped output");
+        Require(holder(reader, {{0x100, 0x200}}, 6) == 0u && skipped.Empty(), "a reader that comes before the skipped dispatch in the next frame is held");
         skipped.Note(writer, {{0x100, 0x200}}, 5);
         skipped.Note(writer, {{0x400, 0x500}}, 5);
         skipped.Forget(writer, {{0x100, 0x200}});
-        Require(skipped.Writer(reader, {{0x400, 0x500}}, 5) == writer, "running a dispatch releases an output it did not write");
-        Require(!skipped.Writer(reader, {{0x100, 0x200}}, 5), "a reader stays held once the skipped dispatch ran");
+        Require(holder(reader, {{0x400, 0x500}}, 5) == writer, "running a dispatch releases an output it did not write");
+        Require(holder(reader, {{0x100, 0x200}}, 5) == 0u, "a reader stays held once the skipped dispatch ran");
+        skipped.Forget(writer, {{0x480, 0x600}});
+        Require(holder(reader, {{0x400, 0x500}}, 5) == writer, "a write over a part of a missing output releases all of it");
+        skipped.Forget(writer, {{0x300, 0x600}});
+        Require(holder(reader, {{0x400, 0x500}}, 5) == 0u && skipped.Empty(), "a write that covers a missing output does not release it");
+
+        const Reads shared{{0x100, 0x200}};
+        skipped.Note(writer, shared, 5);
+        Require(hold(reader, shared) && hold(other, shared), "dispatches that read a skipped dispatch's output are not held");
+        Require(!hold(writer, shared), "a dispatch whose pipeline is ready is held by the dispatches that wait for it");
+        Require(hold(later, shared), "a dispatch runs before the held dispatches it reads");
+        skipped.Forget(writer, shared);
+        Require(hold(other, shared) && !hold(reader, shared), "the dispatches held by one that ran are not released in the order they were held");
+        skipped.Forget(reader, shared);
+        Require(!hold(other, shared), "a dispatch stays held once every dispatch before it ran");
+        skipped.Forget(other, shared);
+        skipped.Forget(later, shared);
+        Require(skipped.Empty(), "a missing output outlives the dispatches that missed it");
+
+        skipped.Note(reader, {{0x100, 0x200}, {0x600, 0x700}}, 5);
+        skipped.Note(writer, {{0x400, 0x500}}, 5);
+        Require(hold(other, {{0x100, 0x200}, {0x400, 0x500}}), "a dispatch that reads two skipped dispatches is not held");
+        skipped.Forget(reader, shared);
+        Require(hold(other, {{0x100, 0x200}, {0x400, 0x500}}) && holder(reader, shared, 5) == other, "a dispatch reads the missing output of one that waits for another pipeline");
+        skipped.Forget(writer, {{0x400, 0x500}});
+        Require(holder(reader, shared, 5) == 0u, "a dispatch stays held by a later one whose pipeline is ready");
         missingWords.bindings[0].imageWritten = {true, false, true};
         auto missingReadOnly = missingWords;
         missingReadOnly.bindings[0].imageWritten = {true, false, false};
