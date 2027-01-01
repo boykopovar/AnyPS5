@@ -319,7 +319,12 @@ class ProgressHistoryTests(unittest.TestCase):
                 self.assertEqual([point["date"] for point in points], ["2026-01-01", "2026-01-02"])
                 self.assertEqual(points[-1]["commit"], sha)
 
-    def test_transient_library_scan_failure_preserves_cache_and_reports_until_retry(self):
+    def test_transient_scan_failure_preserves_cache_and_reports_until_retry(self):
+        for scanner in ("collect_libraries", "collect_shader_source", "collect_shaders"):
+            with self.subTest(scanner=scanner):
+                self.check_scan_failure_retry(scanner)
+
+    def check_scan_failure_retry(self, scanner):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             output = root / "reports"
@@ -334,7 +339,7 @@ class ProgressHistoryTests(unittest.TestCase):
                 commit(root, "2026-01-02", "second", "int APS5_VABI B() { return 0; }\n")
                 sha = progress_history.daily_commits("HEAD")[-1][1]
                 stderr = io.StringIO()
-                with patch.object(progress, "collect_libraries", side_effect=OSError("temporary read failure")), \
+                with patch.object(progress, scanner, side_effect=OSError("temporary read failure")), \
                         contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as raised:
                     progress_history.main(args)
                 self.assertEqual(raised.exception.code, 2)

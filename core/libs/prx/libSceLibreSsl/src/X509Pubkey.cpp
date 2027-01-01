@@ -124,6 +124,7 @@
 #include "prx/libSceLibreSsl/include/Ec.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "PkeyEc.hpp"
 #include <atomic>
 #include <cstddef>
@@ -673,21 +674,26 @@ bool EcPubDecode(void* pkey, LibreSslX509PublicKey* key) {
 
 void* PubkeyGet(LibreSslX509PublicKey* key) {
     if (!key) return nullptr;
-    std::atomic_ref<void*> cache(key->key);
-    void* cached = cache.load(std::memory_order_acquire);
-    if (cached) {
+    const char* const function = "X509_get_pubkey_nid_postfix";
+    LibreSslX509PublicKey localKey{};
+    if (!GuestCopyIn_nid_no_patch(&localKey, key, sizeof(localKey))) GuestFault_nid_no_patch(function);
+    const auto loadCached = [&localKey]() -> void* { return localKey.key; };
+    if (void* cached = loadCached()) {
         AddReference(cached);
         return cached;
     }
-    if (!key->publicKey) return nullptr;
-    if (!key->algorithm || !key->algorithm->algorithm) throw std::invalid_argument("X509_get_pubkey: public key without an algorithm");
+    if (!localKey.publicKey) return nullptr;
+    LibreSslX509Algorithm algorithm{};
+    if (!localKey.algorithm) throw std::invalid_argument("X509_get_pubkey: public key without an algorithm");
+    if (!GuestCopyIn_nid_no_patch(&algorithm, localKey.algorithm, sizeof(algorithm))) GuestFault_nid_no_patch(function);
+    if (!algorithm.algorithm) throw std::invalid_argument("X509_get_pubkey: public key without an algorithm");
     void* pkey = EVP_PKEY_new_nid_postfix();
     if (!pkey) {
         Queue(X509Library, MallocFailure);
         return nullptr;
     }
     try {
-        const int nid = OBJ_obj2nid_nid_postfix(key->algorithm->algorithm);
+        const int nid = OBJ_obj2nid_nid_postfix(algorithm.algorithm);
         const bool rsaKey = nid == RsaEncryptionNid;
         if (rsaKey || nid == IdEcPublicKeyNid) {
             const bool decoded = rsaKey ? RsaPubDecode(pkey, key) : EcPubDecode(pkey, key);
@@ -709,7 +715,14 @@ void* PubkeyGet(LibreSslX509PublicKey* key) {
         throw;
     }
     void* expected = nullptr;
-    if (!cache.compare_exchange_strong(expected, pkey, std::memory_order_acq_rel, std::memory_order_acquire)) {
+    bool installed = false;
+    {
+        const GuestArena::HostWrite write(&key->key, sizeof(key->key));
+        if (!write.Open() || !GuestWritable_nid_no_patch(&key->key, sizeof(key->key))) GuestFault_nid_no_patch(function);
+        std::atomic_ref<void*> cache(key->key);
+        installed = cache.compare_exchange_strong(expected, pkey, std::memory_order_acq_rel, std::memory_order_acquire);
+    }
+    if (!installed) {
         EVP_PKEY_free_nid_postfix(pkey);
         pkey = expected;
     }
@@ -722,8 +735,13 @@ void* PubkeyGet(LibreSslX509PublicKey* key) {
 extern "C" {
 
 void* APS5_VABI X509_get_pubkey_nid_postfix(LibreSslX509* certificate) {
-    if (!certificate || !certificate->certificateInfo) return nullptr;
-    return PubkeyGet(certificate->certificateInfo->key);
+    if (!certificate) return nullptr;
+    LibreSslX509CertInfo* certInfo = nullptr;
+    if (!GuestCopyIn_nid_no_patch(&certInfo, &certificate->certificateInfo, sizeof(certInfo))) GuestFault_nid_no_patch(__func__);
+    if (!certInfo) return nullptr;
+    LibreSslX509PublicKey* key = nullptr;
+    if (!GuestCopyIn_nid_no_patch(&key, &certInfo->key, sizeof(key))) GuestFault_nid_no_patch(__func__);
+    return PubkeyGet(key);
 }
 
 }

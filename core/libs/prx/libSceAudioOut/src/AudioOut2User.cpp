@@ -57,6 +57,7 @@ int APS5_VABI sceAudioOut2UserCreateEx(uint32_t user_id, const void* attributes,
 }
 
 int APS5_VABI sceAudioOut2UserDestroy(AudioOut2UserHandle handle) {
+    if (handle == 0) return static_cast<int>(0x80268010);
     std::lock_guard lock(g_usersLock);
     g_users.erase(handle);
     return 0;

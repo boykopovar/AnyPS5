@@ -1,0 +1,5 @@
+# libc
+
+## change [Writes on an update stream]
+
+- [Writes on an update stream](../../../core/libs/prx/libc/include/FileStream.hpp) (libc) directly after a read differ from the console in where they land past the host's read-ahead buffer. Windows and Linux glibc follow FreeBSD 11.4's [`__swsetup`](https://github.com/freebsd/freebsd-src/blob/d106002967eff712894ab8b5337bbbff106ce5e0/lib/libc/stdio/wsetup.c#L59-L74): the read buffer and `ungetc` data are dropped and the write goes to the descriptor's offset, past the host's read-ahead (4096 bytes by default on UCRT, `BUFSIZ` / `st_blksize` on glibc) where the console reads `st_blksize` bytes, so they agree while the rest of the file fits in both. On Linux glibc, `fseeko` records the read pointers. An unpositioned write after a read drops the buffer and any backup area unless the read pointers still match, as after `ungetc` or a refill. Unbuffered streams match: `setvbuf` cuts the UCRT's two-byte buffer to FreeBSD's one. Reads directly after writes follow FreeBSD's `__srefill`
