@@ -1,9 +1,9 @@
 #pragma once
 
-#include "prx/libSceNKWebKit/src/WtfStringAbi.hpp"
+#include "prx/libSceNKWebKit/src/HtmlElementAbi.hpp"
 
 namespace NKWebKit::Dom {
 
-WtfAbi::String AutofillValue(const WtfAbi::StringImpl* autocomplete, bool isHidden);
+WebCoreAbi::AutofillData AutofillDataFor(const WtfAbi::StringImpl* autocomplete, bool isHidden, bool isFormOff);
 
 }

@@ -5,6 +5,7 @@
 #include "prx/libc/include/GuestTime.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <array>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -141,6 +142,37 @@ int main() {
     Check<char16_t>(wide, "wide %Y", 'Y', 0, u"2024");
     Check<char16_t>(wide, "wide %B", 'B', 0, u"February");
     Check<char16_t>(wide, "wide %c writes nothing, as wcsftime fills a 16-unit buffer with only the leading mark", 'c', 0, u"");
+
+#ifndef _WIN32
+    const char* oldZone = getenv_nid_postfix("TZ");
+    const bool hadZone = oldZone != nullptr;
+    const std::string savedZone = hadZone ? oldZone : "";
+    Require(setenv_nid_postfix("TZ", "ABCDEFGHIJKLMNO0", 1) == 0, "time_put<wchar_t> sets a 15-letter zone name");
+    wide.stream.state = 0;
+    wide.stream.exceptions = 0;
+    Arm(wide, static_cast<std::int32_t>(wide.sink.storage.size()));
+    *__error_nid_postfix() = EINVAL;
+    const auto unthrown = Slot<Put<char16_t>>(wide.facet, 4)(wide.facet, {false, &wide.sink.buffer}, &wide.stream, u'*', &time, 'Z', 0);
+    Require(!unthrown.failed && unthrown.buffer == &wide.sink.buffer && wide.sink.next == wide.sink.storage.data(), "time_put<wchar_t> returns the iterator without output when wcsftime reports EINVAL without an exception mask");
+    Require(wide.stream.state == 0x4 && *__error_nid_postfix() == EINVAL, "time_put<wchar_t> sets badbit and keeps EINVAL without an exception mask");
+    wide.stream.state = 0;
+    wide.stream.exceptions = 0x4;
+    Arm(wide, static_cast<std::int32_t>(wide.sink.storage.size()));
+    *__error_nid_postfix() = EINVAL;
+    bool threw = false;
+    const char* thrownType = nullptr;
+    try {
+        Slot<Put<char16_t>>(wide.facet, 4)(wide.facet, {false, &wide.sink.buffer}, &wide.stream, u'*', &time, 'Z', 0);
+    } catch (...) {
+        threw = true;
+        const auto* type = reinterpret_cast<const LibcException::TypeRecord*>(__cxa_current_exception_type_nid_postfix());
+        if (type != nullptr) thrownType = type->name;
+    }
+    Require(threw, "time_put<wchar_t> throws when wcsftime reports EINVAL and an exception mask bit matches");
+    Require(thrownType != nullptr && std::strcmp(thrownType, "NSt8__sce_v28ios_base7failureE") == 0, "time_put<wchar_t> throws std::__sce_v2::ios_base::failure");
+    Require(wide.stream.state == 0x4 && wide.sink.next == wide.sink.storage.data(), "time_put<wchar_t> sets badbit and writes nothing when it throws");
+    Require((hadZone ? setenv_nid_postfix("TZ", savedZone.c_str(), 1) : unsetenv_nid_postfix("TZ")) == 0, "time_put<wchar_t> restores the zone name");
+#endif
 
     if (failures != 0) std::fprintf(stderr, "%u failures\n", failures);
     std::fflush(stderr);
