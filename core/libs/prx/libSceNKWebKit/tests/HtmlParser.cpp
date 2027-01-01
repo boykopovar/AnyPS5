@@ -31,7 +31,7 @@ struct PrefixCase {
 };
 
 constexpr ParserCase Cases[] = {
-    {u"<!DOCTYPE html><html lang=en><head><meta charset=utf-8><title>Hello &amp; welcome</title><link rel=stylesheet href=a.css></head><body class=\"main page\"><h1>Hi</h1><p>One<p>Two<br>three<img src=x alt=\"a b\"></body></html>\n"sv, "noquirks <!html - -> html[lang=en](head(meta[charset=utf-8] title('Hello & welcome') link[rel=stylesheet href=a.css]) body[class=main page](h1('Hi') p('One') p('Two' br 'three' img[src=x alt=a b] '\\n')))"},
+    {u"<!DOCTYPE html><html lang=en><head><meta charset=utf-8><title>Hello &amp; welcome</title><link rel=stylesheet href=a.css></head><body class=\"main page\"><h1>Hi</h1><p>One<p>Two<br>three<img src=x alt=\"a b\"></body></html>\n"sv, "noquirks <!html - -> html[lang=en](head(meta[charset=utf-8] title('Hello & welcome') link[rel=stylesheet href=a.css]) body[class=main\\u0020page](h1('Hi') p('One') p('Two' br 'three' img[src=x alt=a\\u0020b] '\\n')))"},
     {u"<!doctype html>\n<html>\n<head>\n<title>T</title>\n</head>\n<body>\n<ul>\n<li>a\n<li>b\n</ul>\n</body>\n</html>\n<!-- end -->\n"sv, "noquirks <!html - -> html(head('\\n' title('T') '\\n') '\\n' body('\\n' ul('\\n' li('a\\n') li('b\\n')) '\\n\\n\\n' <!-- end --> '\\n'))"},
     {u"<!DOCTYPE html><form action=/a method=post><label for=n>Name</label><input id=n name=n><select name=s><optgroup label=g><option value=1 selected>One<option>Two</optgroup></select><textarea>\n\nx</textarea><button type=submit>Go</button></form>"sv, "noquirks <!html - -> html(head body(form[action=/a method=post](label[for=n]('Name') input[id=n name=n] select[name=s](optgroup[label=g](option[value=1 selected=]('One') option('Two'))) textarea('\\nx') button[type=submit]('Go'))))"},
     {u"<!DOCTYPE html><article><header><h2>A</h2></header><section><p>text <em>em <strong>strong</strong></em></p></section><footer>f</footer></article><aside>x</aside><nav><a href=\"/\">home</a></nav>"sv, "noquirks <!html - -> html(head body(article(header(h2('A')) section(p('text ' em('em ' strong('strong')))) footer('f')) aside('x') nav(a[href=/]('home'))))"},
@@ -168,7 +168,7 @@ constexpr ParserCase Cases[] = {
     {u"<plaintext><b>x</plaintext>y"sv, "quirks html(head body(plaintext('<b>x</plaintext>y')))"},
     {u"<script></script ><p>a</SCRIPT>b"sv, "quirks html(head(script) body(p('ab')))"},
     {u"<svg><script>a<b></b></script></svg>c"sv, "quirks html(head body(svg svg(svg script('a')) b 'c'))"},
-    {u"<svg viewbox=\"0 0 1 1\"><foreignobject><p>x</foreignobject><lineargradient gradientunits=u></svg>y"sv, "quirks html(head body(svg svg[viewBox=0 0 1 1](svg foreignObject(p('x' lineargradient[gradientunits=u]('y'))))))"},
+    {u"<svg viewbox=\"0 0 1 1\"><foreignobject><p>x</foreignobject><lineargradient gradientunits=u></svg>y"sv, "quirks html(head body(svg svg[viewBox=0\\u00200\\u00201\\u00201](svg foreignObject(p('x' lineargradient[gradientunits=u]('y'))))))"},
     {u"<math definitionurl=a><mi>x<b>y</mi><mo><mglyph></math>"sv, "quirks html(head body(math math[definitionURL=a](math mi('x' b('y' mo(mglyph))))))"},
     {u"<svg xlink:href=a xml:lang=b xmlns:xlink=c xmlns=d xlink:foo=e><use xlink:href=\"#a\"/></svg>"sv, "quirks html(head body(svg svg[xlink:href=a xml:lang=b xmlns:xlink=c xmlns=d xlink:foo=e](svg use[xlink:href=#a])))"},
     {u"<svg><desc><b>a</desc><title><i>b</title><p>c"sv, "quirks html(head body(svg svg(svg desc(b('a' title('<i>b') p('c'))))))"},
@@ -620,6 +620,23 @@ void TestCdataEndings() {
     ProgramSdkVersion::Set(0);
 }
 
+void TestFormEndTags() {
+    const struct {
+        std::u16string_view input;
+        std::string_view before616;
+        std::string_view since616;
+    } cases[] = {
+        {u"<template><form><form></form><i></i></form></template>", "quirks html(head(template({form(form) i})) body)", "quirks html(head(template({form(form i)})) body)"},
+        {u"<form><table><td></form></table><form></form><i>", "quirks html(head body(form(table(tbody(tr(td))) form) i))", "quirks html(head body(form(table(tbody(tr(td))) form i)))"},
+        {u"<form><p></form><i>", "quirks html(head body(form(p) i))", "quirks html(head body(form(p) i))"},
+    };
+    for (const std::uint32_t sdkVersion : {0u, 0x05500000u, 0x06000000u, 0x08600000u, 0x09000000u}) {
+        ProgramSdkVersion::Set(sdkVersion);
+        for (const auto& test : cases) Require(ParseWhole(test.input) == (sdkVersion == 0x09000000u ? test.since616 : test.before616));
+    }
+    ProgramSdkVersion::Set(0);
+}
+
 int SiblingCount(const Dom::Node& parent) {
     int count = 0;
     for (const Dom::Node* child = Dom::FirstChild(parent); child; child = child->next) ++count;
@@ -770,7 +787,7 @@ struct ThreadExitMemory {
 void TestTextDocuments() {
     constexpr ParserCase documents[] = {
         {u""sv, "quirks html(head body)"},
-        {u"\n<b>&amp;\r\n"sv, "quirks html(head body(pre[style=word-wrap: break-word; white-space: pre-wrap;]('\\n<b>&amp;\\n')))"},
+        {u"\n<b>&amp;\r\n"sv, "quirks html(head body(pre[style=word-wrap:\\u0020break-word;\\u0020white-space:\\u0020pre-wrap;]('\\n<b>&amp;\\n')))"},
     };
     for (const auto& [input, tree] : documents) {
         const auto document = Html::ParseTextDocument(input, {}, {});
@@ -814,6 +831,7 @@ int main() {
         TestScriptingFlag();
         TestScripts();
         TestCdataEndings();
+        TestFormEndTags();
         TestLimits();
         TestReferenceAtTheEndOfAPiece();
         TestNodeLifetime();

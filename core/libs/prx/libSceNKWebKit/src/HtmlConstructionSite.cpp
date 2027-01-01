@@ -29,6 +29,7 @@
 #include "prx/libSceNKWebKit/src/HtmlConstructionSite.hpp"
 
 #include "prx/libSceNKWebKit/include/GraphemeClusterExports.hpp"
+#include "prx/libSceNKWebKit/src/HtmlFormOwner.hpp"
 #include "prx/libSceNKWebKit/src/WtfAtomString.hpp"
 #include "prx/libSceNKWebKit/src/WtfLettersLiteral.hpp"
 
@@ -405,6 +406,7 @@ Dom::Ref<Dom::Element> ConstructionSite::createElement(const Token& token, Names
         ? Markup::NameForNode(elementName)
         : Markup::Name(WtfAbi::String(), token.Name(), Markup::NamespaceURI(nodeNamespace));
     Dom::Ref<Dom::Element> element = Dom::CreateElement(ownerDocumentForCurrentNode(), name);
+    Dom::SetParserForm(*element, form.Get());
     SetAttributes(*element, token);
     return element;
 }

@@ -444,12 +444,13 @@ auto WithCheckedOutputs(char** end, int* error, TConvert convert) {
     const int saved = guestErrno;
     char* stop = nullptr;
     int status = 0;
-    const auto value = convert(&stop, &status);
+    const bool aliased = error == &guestErrno;
+    const auto value = convert(&stop, aliased ? error : &status);
     const int converted = guestErrno;
     guestErrno = saved;
-    StoreError(error, status);
+    if (!aliased) StoreError(error, status);
     StoreEnd(end, stop);
-    guestErrno = error == &guestErrno ? status : converted;
+    guestErrno = converted;
     return value;
 }
 

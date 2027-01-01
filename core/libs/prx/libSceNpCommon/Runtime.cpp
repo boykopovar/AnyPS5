@@ -143,7 +143,7 @@ int ReadClock(RtcTick* time, int result) {
 }
 
 void RequireTimeAdd(int result, const char* function) {
-    if (result < 0) throw std::invalid_argument(std::string(function) + ": the tick is out of range");
+    if (result < 0) GuestFault_nid_no_patch(function);
 }
 
 std::uint64_t LoadTick(const RtcTick* value, const char* function) {
@@ -517,7 +517,7 @@ void RequireMutexInit(const NpMutexObject* self, const char* function) {
 }
 
 void RequireMutexResult(int result, const char* function) {
-    if (result != 0) throw std::runtime_error(std::string(function) + ": the kernel mutex call failed");
+    if (result != 0) GuestFault_nid_no_patch(function);
 }
 
 constexpr int NP_ERROR_STREAM_BUFFER_TOO_SMALL = static_cast<int>(0x80559E0D);
