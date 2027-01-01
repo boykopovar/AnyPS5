@@ -2,7 +2,7 @@
 
 ## change [libSceHttp2 transport]
 
-- [libSceHttp2 transport](../../../core/libs/prx/libSceHttp2/Transport.cpp) - synchronous version 1/2 requests use HTTP/1.0 or HTTP/1.1 over HTTP or HTTPS; version 3 offers ALPN `h2,http/1.1` over HTTPS, falling back to HTTP/1.1 when the server selects `http/1.1` or omits ALPN, and uses HTTP/1.1 over HTTP. HTTP/1.x supports fixed-length, chunked and close-delimited responses; chunk trailers are validated and stored. Connection reuse, multiplexing across requests, CONNECT and authentication challenges throw. Nonempty HTTP/1.0 uploads without Content-Length also throw. HTTP/1.x framing follows [RFC 9112](https://www.rfc-editor.org/rfc/rfc9112.html); HTTP/2 follows [RFC 9113](https://www.rfc-editor.org/rfc/rfc9113.html). Native behavior remains unverified. Closes when: measured on a PS5
+- [libSceHttp2 transport](../../../core/libs/prx/libSceHttp2/Transport.cpp) - synchronous version 1/2 requests use HTTP/1.0 or HTTP/1.1 over HTTP or HTTPS; version 3 offers ALPN `h2,http/1.1` over HTTPS, falling back to HTTP/1.1 when the server selects `http/1.1` or omits ALPN, and uses HTTP/1.1 over HTTP. HTTP/1.x supports fixed-length, chunked and close-delimited responses; chunk trailers are validated and stored. Connection reuse, multiplexing across requests and CONNECT throw. Nonempty HTTP/1.0 uploads without Content-Length also throw. HTTP/1.x framing follows [RFC 9112](https://www.rfc-editor.org/rfc/rfc9112.html); HTTP/2 follows [RFC 9113](https://www.rfc-editor.org/rfc/rfc9113.html). Native behavior remains unverified. Closes when: measured on a PS5
 
 ## change [libSceHttp2 version 3 over HTTP]
 

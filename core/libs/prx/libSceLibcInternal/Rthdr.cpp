@@ -33,6 +33,7 @@
 /* Adapted from FreeBSD release/11.4.0 lib/libc/net/rthdr.c: https://github.com/freebsd/freebsd-src/blob/8c639945a44588f6cfdddfb057bb5aad88735da0/lib/libc/net/rthdr.c */
 #include "prx/libSceLibcInternal/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <algorithm>
 #include <array>
@@ -248,6 +249,10 @@ extern "C" int APS5_VABI inet6_rth_reverse_nid_postfix(const void* in, void* out
         if (segments != 0 && !GuestCopyIn_nid_no_patch(addresses.data(), At(in, Rthdr0HeaderBytes, __func__), segments * InAddr6Bytes)) GuestFault_nid_no_patch(__func__);
         std::reverse(addresses.begin(), addresses.begin() + static_cast<std::ptrdiff_t>(segments));
         header.ip6r0_segleft = static_cast<std::uint8_t>(segments);
+        const std::size_t bytes = Rthdr0HeaderBytes + segments * InAddr6Bytes;
+        At(out, bytes, __func__);
+        const GuestArena::HostWrite guard(out, bytes);
+        if (!guard.Open() || !GuestWritable_nid_no_patch(out, bytes)) GuestFault_nid_no_patch(__func__);
         Store(out, 0, &header, sizeof(header), __func__);
         if (segments != 0) Store(out, Rthdr0HeaderBytes, addresses.data(), segments * InAddr6Bytes, __func__);
         break;

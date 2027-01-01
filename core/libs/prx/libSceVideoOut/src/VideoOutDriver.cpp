@@ -1258,6 +1258,7 @@ void VideoOutDriver::presentLoop(std::stop_token token, std::promise<void>& star
 
             std::vector<HostPause::Change> pauseChanges;
             const bool quit = OnMainThread([&] {
+                if (window.Handle() != nullptr) keyboardInput->UpdateCapture();
                 SDL_Event event;
                 while (SDL_PollEvent(&event)) {
                     const std::unique_ptr<char, decltype(&SDL_free)> extendedText(event.type == SDL_TEXTEDITING_EXT ? event.editExt.text : nullptr, SDL_free);

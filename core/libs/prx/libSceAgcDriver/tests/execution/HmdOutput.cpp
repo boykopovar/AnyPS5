@@ -183,6 +183,69 @@ void Expect(const std::vector<std::uint32_t>& texels, VkExtent2D extent, std::ui
     }
 }
 
+void InputTests() {
+    Hmd::SetSession(true);
+    float poses[21];
+    AgcDriverHmdController controller{};
+    Require(!AgcDriverHmdHeadPoses_nid_no_patch(poses) && !AgcDriverHmdController_nid_no_patch(0, &controller), "a new session has head or controller data");
+    Require(Hmd::TakeHaptic(0) < 0.0f && !Hmd::TakeRecenter(), "a new session has a vibration or recenter request");
+    Hmd::HeadPoses head{};
+    head.eyes[1].position[0] = 0.25f;
+    Hmd::SetHeadPoses(&head);
+    controller.buttons = Hmd::ControllerMenu;
+    Hmd::SetController(1, controller, false);
+    Require(AgcDriverHmdHeadPoses_nid_no_patch(poses) && poses[14] == 0.25f, "the right eye's position is not at its place");
+    AgcDriverHmdController read{};
+    Require(!AgcDriverHmdController_nid_no_patch(0, &read) && !AgcDriverHmdController_nid_no_patch(2, &read), "a controller without data is reported");
+    Require(AgcDriverHmdController_nid_no_patch(1, &read) && read.buttons == Hmd::ControllerMenu, "the right controller's buttons are lost");
+    AgcDriverHmdHaptic_nid_no_patch(1, 0.5f);
+    Require(Hmd::TakeHaptic(0) < 0.0f && Hmd::TakeHaptic(1) == 0.5f && Hmd::TakeHaptic(1) < 0.0f, "a vibration is not taken once by its controller");
+    AgcDriverHmdRecenter_nid_no_patch();
+    Require(Hmd::TakeRecenter() && !Hmd::TakeRecenter(), "a recenter request is not taken once");
+    Hmd::SetHeadPoses(nullptr);
+    Require(!AgcDriverHmdHeadPoses_nid_no_patch(poses), "a lost head pose is still reported");
+    Hmd::SetHeadPoses(&head);
+    const auto held = [&](float value) {
+        controller.trigger = controller.squeeze = value;
+        Hmd::SetController(1, controller, false);
+        return AgcDriverHmdController_nid_no_patch(1, &read) ? read.buttons & (Hmd::ControllerGripHeld | Hmd::ControllerTriggerHeld) : 0u;
+    };
+    constexpr std::uint32_t both = Hmd::ControllerGripHeld | Hmd::ControllerTriggerHeld;
+    Require(held(0.7f) == 0 && held(0.9f) == both && held(0.7f) == both && held(0.5f) == 0, "the grip or trigger does not press at 0.8 and release at 0.6");
+    Require(held(0.9f) == both, "the grip or trigger is not pressed again");
+    AgcDriverHmdHaptic_nid_no_patch(1, 0.5f);
+    Hmd::ReleaseControllers();
+    Require(!AgcDriverHmdController_nid_no_patch(1, &read) && Hmd::TakeHaptic(1) < 0.0f, "a controller stays held without input focus");
+    Require(held(0.7f) == 0, "a released trigger stays held");
+    AgcDriverHmdRecenter_nid_no_patch();
+    AgcDriverHmdTrackHead_nid_no_patch(true);
+    Require(!AgcDriverHmdController_nid_no_patch(1, &read), "a controller keeps its pose from before the headset is registered");
+    Hmd::SetController(1, controller, false);
+    Require(!AgcDriverHmdController_nid_no_patch(1, &read), "a late controller pose relative to the head is accepted");
+    Hmd::SetController(1, controller, true);
+    Require(AgcDriverHmdController_nid_no_patch(1, &read), "a controller pose is refused after the headset is registered");
+    AgcDriverHmdTrackHead_nid_no_patch(false);
+    Require(!AgcDriverHmdController_nid_no_patch(1, &read) && !Hmd::TakeRecenter(), "a recenter request or controller pose outlives the headset's registration");
+    Hmd::SetController(1, controller, false);
+    float direction[3];
+    Require(!AgcDriverHmdGaze_nid_no_patch(direction), "a new session has a gaze direction");
+    constexpr float forward[3] = {0.0f, 0.25f, -1.0f};
+    Hmd::SetGaze(forward);
+    Require(AgcDriverHmdGaze_nid_no_patch(direction) && direction[1] == 0.25f && direction[2] == -1.0f, "the gaze direction is lost");
+    Hmd::SetGaze(nullptr);
+    Require(!AgcDriverHmdGaze_nid_no_patch(direction), "a lost gaze is still reported");
+    Hmd::SetGaze(forward);
+    AgcDriverHmdHaptic_nid_no_patch(0, 0.5f);
+    AgcDriverHmdRecenter_nid_no_patch();
+    Hmd::SetSession(false);
+    Require(!AgcDriverHmdHeadPoses_nid_no_patch(poses) && !AgcDriverHmdController_nid_no_patch(1, &read) && !AgcDriverHmdGaze_nid_no_patch(direction) && Hmd::TakeHaptic(0) < 0.0f && !Hmd::TakeRecenter(), "input outlives its session");
+    AgcDriverHmdHaptic_nid_no_patch(0, 0.5f);
+    AgcDriverHmdRecenter_nid_no_patch();
+    Hmd::SetSession(true);
+    Require(Hmd::TakeHaptic(0) < 0.0f && !Hmd::TakeRecenter(), "a request made without a session reaches the next one");
+    Hmd::SetSession(false);
+}
+
 void CopyTests(AgcDriver::VulkanDevice& device) {
     GuestBlock block;
     const auto buffer = Prepare(block.Data());
@@ -224,6 +287,7 @@ int main() {
     try {
         RegionTests();
         BufferTests();
+        InputTests();
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         CopyTests(*device);

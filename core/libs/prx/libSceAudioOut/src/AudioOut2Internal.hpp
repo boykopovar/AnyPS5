@@ -119,6 +119,7 @@ struct AudioOut2Context {
     std::vector<float> mix;
     // Mixed stereo frames the device has not played yet; it plays silence until the cushion is mixed.
     std::deque<float> output;
+    std::optional<std::chrono::steady_clock::time_point> fallbackOutputEnd;
     bool priming = true;
     std::chrono::steady_clock::time_point lastPush{};
     bool advancedMode = false;

@@ -93,15 +93,22 @@
  */
 
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/GuestFilesystemPrimitives.hpp"
 #include "prx/libSceNKWebKit/include/FormDataExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfValueExports.hpp"
+#include "prx/libSceNKWebKit/src/FormData.hpp"
+#include "prx/libSceNKWebKit/src/GuestValue.hpp"
+#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
+#include "prx/libSceNKWebKit/src/RequiredWebKitVersion.hpp"
+#include "prx/libSceNKWebKit/src/WtfFileSystem.hpp"
 
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <limits>
 #include <new>
+#include <optional>
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
@@ -111,6 +118,7 @@ namespace {
 using NKWebKit::WebCoreAbi::FormData;
 using NKWebKit::WebCoreAbi::FormDataByteVector;
 using NKWebKit::WebCoreAbi::FormDataElement;
+using NKWebKit::WebCoreAbi::LegacyFormData;
 using NKWebKit::WtfAbi::StringImpl;
 using NKWebKit::WtfAbi::URL;
 
@@ -219,6 +227,11 @@ void AppendData(FormData& formData, const void* data, std::size_t size) {
     ++formData.elements.size;
 }
 
+std::uint64_t& LengthInBytes(const FormData& formData) {
+    if (NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V610) return static_cast<const LegacyFormData&>(formData).lengthInBytes;
+    return formData.lengthInBytes;
+}
+
 void Destroy(FormData& formData) {
     _ZN3WTF8fastFreeEPv(formData.boundary.buffer);
     formData.boundary = {};
@@ -242,10 +255,12 @@ void Destroy(FormData& formData) {
 }
 
 FormData* NewFormData() {
-    void* storage = _ZN3WTF10fastMallocEm(sizeof(FormData));
-    auto* formData = new (storage) FormData{};
-    formData->refCount = 1;
-    return formData;
+    return NKWebKit::WithProgramLayout<LegacyFormData, FormData, FormData>([]<typename Form>(std::type_identity<Form>) -> FormData* {
+        void* storage = _ZN3WTF10fastMallocEm(sizeof(Form));
+        auto* formData = new (storage) Form{};
+        formData->refCount = 1;
+        return formData;
+    });
 }
 
 void Discard(FormData* formData) {
@@ -257,17 +272,24 @@ WebCore::Ref<FormData> Adopt(FormData* formData) {
     return WebCore::Ref<FormData>(*formData);
 }
 
+std::uint64_t FileSize(StringImpl* filename) {
+    const Borrowed path(filename);
+    FileStat status{};
+    if (!NKWebKit::WtfAbi::Status(path.value, status, true)) return 0;
+    const bool isRegular = GuestFilesystem::TypeOfMode(status.st_mode) == GuestFilesystem::TypeRegular;
+    if (!isRegular && NKWebKit::ProgramWebKitVersion() != NKWebKit::WebKitVersion::V610) return 0;
+    return static_cast<std::uint64_t>(status.st_size);
+}
+
 void CopyElement(FormDataElement& destination, const FormDataElement& source) {
     switch (Kind(source)) {
     case kBytes:
         destination.storage.bytes = ExactBytes(source.storage.bytes.buffer, source.storage.bytes.size);
         break;
-    case kFile: {
-        auto& file = destination.storage.file;
-        file = source.storage.file;
-        file.filename = IsolatedCopy(source.storage.file.filename);
+    case kFile:
+        destination.storage = source.storage;
+        destination.storage.file.filename = IsolatedCopy(source.storage.file.filename);
         break;
-    }
     case kBlob: {
         auto& blob = destination.storage.blob;
         blob = source.storage.blob;
@@ -276,6 +298,24 @@ void CopyElement(FormDataElement& destination, const FormDataElement& source) {
     }
     }
     destination.index = source.index & 0xFF;
+}
+
+}
+
+namespace NKWebKit {
+
+void AppendFileRange(WebCoreAbi::FormData& formData, WtfAbi::StringImpl* filename, std::int64_t start, std::int64_t length, std::optional<double> expectedModificationTime) {
+    const double time = expectedModificationTime.value_or(0);
+    const std::uint8_t hasTime = expectedModificationTime.has_value();
+    auto& slot = NextSlot(formData);
+    Retain(filename);
+    if (ProgramWebKitVersion() == WebKitVersion::V610)
+        slot.storage.legacyFile = {filename, start, length, hasTime, time};
+    else
+        slot.storage.file = {filename, start, length, time, hasTime};
+    slot.index = kFile;
+    ++formData.elements.size;
+    formData.hasLengthInBytes = false;
 }
 
 }
@@ -329,6 +369,17 @@ void APS5_VABI _ZN7WebCore8FormData10appendBlobERKN3WTF3URLE(FormData* self, con
     formData.hasLengthInBytes = false;
 }
 
+void APS5_VABI _ZN7WebCore8FormData15appendFileRangeERKN3WTF6StringExxNS1_8OptionalINS1_8WallTimeEEE(
+    FormData* self, const NKWebKit::WtfAbi::String* filename, long long start, long long length, const NKWebKit::WebCoreAbi::OptionalWallTime* expectedModificationTime) {
+    NKWebKit::RequireWebKit610(__func__);
+    auto& formData = Checked(self);
+    StringImpl* const name = NKWebKit::CheckedGuest(filename, __func__).impl;
+    const auto& expected = NKWebKit::CheckedGuest(expectedModificationTime, __func__);
+    std::uint8_t hasTime;
+    std::memcpy(&hasTime, &expected.hasValue, sizeof(hasTime));
+    NKWebKit::AppendFileRange(formData, name, start, length, hasTime ? std::optional(expected.value) : std::nullopt);
+}
+
 void APS5_VABI _ZN7WebCore8FormDataD1Ev(FormData* self) {
     auto& formData = Checked(self);
     Validate(formData.elements);
@@ -350,7 +401,7 @@ WebCore::Ref<FormData> APS5_VABI _ZNK7WebCore8FormData12isolatedCopyEv(const For
     Validate(source.elements);
     auto* copy = NewFormData();
     try {
-        copy->alwaysStream = source.alwaysStream;
+        copy->alwaysStream = source.alwaysStream != 0;
         if (source.elements.size) {
             copy->elements.buffer = static_cast<FormDataElement*>(_ZN3WTF10fastMallocEm(std::size_t(source.elements.size) * sizeof(FormDataElement)));
             copy->elements.capacity = source.elements.size;
@@ -391,7 +442,7 @@ URL APS5_VABI _ZNK7WebCore8FormData9asBlobURLEv(const FormData* self) {
 
 std::uint64_t APS5_VABI _ZNK7WebCore8FormData13lengthInBytesEv(const FormData* self) {
     const auto& formData = Checked(self);
-    if (formData.hasLengthInBytes) return formData.lengthInBytes;
+    if (formData.hasLengthInBytes) return LengthInBytes(formData);
     Validate(formData.elements);
     std::uint64_t length = 0;
     for (unsigned i = 0; i < formData.elements.size; ++i) {
@@ -401,14 +452,13 @@ std::uint64_t APS5_VABI _ZNK7WebCore8FormData13lengthInBytesEv(const FormData* s
             length += element.storage.bytes.size;
             break;
         case kFile:
-            if (element.storage.file.fileLength == kToEndOfFile) throw std::logic_error("WebCore::FormData file range to the end of the file needs FileSystem::fileSize");
-            length += static_cast<std::uint64_t>(element.storage.file.fileLength);
+            length += element.storage.file.fileLength == kToEndOfFile ? FileSize(element.storage.file.filename) : static_cast<std::uint64_t>(element.storage.file.fileLength);
             break;
         case kBlob:
             throw std::logic_error("WebCore::FormData blob length needs ThreadableBlobRegistry::blobSize");
         }
     }
-    formData.lengthInBytes = length;
+    LengthInBytes(formData) = length;
     formData.hasLengthInBytes = true;
     return length;
 }

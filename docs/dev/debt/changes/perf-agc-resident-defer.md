@@ -1,0 +1,5 @@
+# libSceAgcDriver
+
+## add Functional
+
+- [Deferred resident copy-backs](../../../core/libs/prx/libSceAgcDriver/Graphics/src/GuestBufferMemory.cpp) (`APS5_RESIDENT_DEFER`, off by default) - results of dispatches over a resident-only range reach guest memory once per batch, label or in-place consumer. Without a label between them, a CPU that polls memory a later dispatch wrote in place can see that write before the deferred results of an earlier one. New GPU work that touches guest memory in place has to land what it overlaps before it is recorded; only `APS5_BARRIER_VALIDATE` finds a miss, and only for work that notes its access. A copy-back keeps a byte the CPU stored only if it differs from the snapshot, so a CPU store that gives a changed byte its old value back is lost until the results land; without the setting only until the copy-back of that dispatch. The range shares `APS5_RESIDENT_BUDGET_MIB` with all resident ranges: one it does not fit is bound in place without a message. Measured with one title on one NVIDIA GPU.
