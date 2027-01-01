@@ -33,6 +33,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -82,6 +83,10 @@ void FullURL(const URLDecomposition* self, const char* caller, const char* expor
     const void* const entry = ReadGuest(&vtable[FullURLSlot], exportCaller);
     using Function = void (APS5_VABI*)(URL*, const URLDecomposition*);
     reinterpret_cast<Function>(const_cast<void*>(entry))(&result.url, self);
+    if (auto* const impl = std::exchange(result.url.impl, nullptr)) {
+        static_cast<void>(ReadGuest(impl, exportCaller));
+        result.url.impl = impl;
+    }
 }
 
 std::vector<char16_t> LoadUnits(StringView view, const char* caller) {
