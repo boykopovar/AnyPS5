@@ -953,21 +953,30 @@ public:
         flushRw();
     }
 
-    void NoteReadTrapBypass(std::uintptr_t page) {
-        const auto act = [&] {
+    bool OpenReadTrapBypass(std::uintptr_t page) {
+        const auto act = [&]() -> bool {
             const auto base = page & ~(pageBytes - 1);
             const auto found = views.find(base);
-            if (found == views.end() || found->second.resident || found->second.page == nullptr) return;
-            const auto bit = subpagesOf(base, page, page + subpageBytes);
-            found->second.armed &= static_cast<std::uint8_t>(~bit);
-            found->second.readTrapOpen |= bit;
-            invalidate(*found->second.page, bit);
+            DWORD prot = PAGE_READWRITE;
+            const bool shared = found != views.end() && !found->second.resident && found->second.page != nullptr;
+            if (shared && found->second.page->fences != 0 && found->second.page->pins == 0) {
+                prot = found->second.protection == PAGE_EXECUTE_READWRITE ? PAGE_EXECUTE_READ : PAGE_READONLY;
+            }
+            MEMORY_BASIC_INFORMATION memory{};
+            if (VirtualQuery(reinterpret_cast<const void*>(page), &memory, sizeof(memory)) != sizeof(memory) || memory.State != MEM_COMMIT) return false;
+            DWORD previous = 0;
+            if (!VirtualProtect(reinterpret_cast<void*>(page), subpageBytes, prot, &previous)) return false;
+            if (shared) {
+                const auto bit = subpagesOf(base, page, page + subpageBytes);
+                found->second.armed &= static_cast<std::uint8_t>(~bit);
+                found->second.readTrapOpen |= bit;
+                invalidate(*found->second.page, bit);
+            }
+            return true;
         };
-        if (mutex.HeldByThisThread()) act();
-        else {
-            std::lock_guard lock(mutex);
-            act();
-        }
+        if (mutex.HeldByThisThread()) return act();
+        std::lock_guard lock(mutex);
+        return act();
     }
 
     bool Protection(std::uintptr_t address, std::uint32_t* protection) {
@@ -1659,7 +1668,7 @@ private:
     static void addFencePieces(std::vector<FencePiece>& pieces, std::uintptr_t base, const View& view) {
         if (!writable(view.protection)) return;
         for (std::size_t sub = 0; sub < subpages; ++sub) {
-            if ((view.armed & (1u << sub)) != 0 || (view.readTrapped & (1u << sub)) != 0) continue;
+            if ((view.armed & (1u << sub)) != 0 || ((view.readTrapped & ~view.readTrapOpen) & (1u << sub)) != 0) continue;
             const auto start = base + sub * subpageBytes;
             if (!pieces.empty() && pieces.back().end == start && pieces.back().protection == view.protection) pieces.back().end += subpageBytes;
             else pieces.push_back({start, start + subpageBytes, view.protection});

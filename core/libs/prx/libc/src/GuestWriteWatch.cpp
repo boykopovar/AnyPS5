@@ -2924,8 +2924,7 @@ public:
                         _openedTraps.fetch_add(1, std::memory_order_release);
                     }
                 }
-                GuestArena::WindowsMappings::Get().NoteReadTrapBypass(page);
-                const bool opened = protect(page, page + PageBytes, PAGE_READWRITE);
+                const bool opened = GuestArena::WindowsMappings::Get().OpenReadTrapBypass(page);
                 ++_generation;
                 return opened;
             }

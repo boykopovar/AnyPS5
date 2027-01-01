@@ -696,9 +696,63 @@ void CheckSharedPin() {
     CloseHandle(section);
 }
 
+void CheckSharedFenceBypass() {
+    GuestWriteWatchSetReadTrapBypass_nid_postfix(+[] { return bypassing; });
+    const HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE, 0, static_cast<DWORD>(Block), nullptr);
+    Require(section != nullptr, "cannot create shared section");
+    auto* base = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(Block, Block));
+    Require(base != nullptr, "cannot reserve guest memory");
+    GuestArena::GuestArenaMap_nid_postfix(base, Block, section, 0, PAGE_READWRITE);
+    std::memset(base, 0x22, Block);
+    const auto addr = reinterpret_cast<std::uintptr_t>(base);
+
+    resolved.store(0);
+    Require(GuestWriteWatchTrapReads_nid_postfix(addr, Page), "cannot trap shared page for case A");
+    Require(Protection(base) == PAGE_NOACCESS, "trapped shared page is not PAGE_NOACCESS");
+    std::uint8_t seen = 0;
+    std::thread readerA([&] {
+        bypassing = true;
+        seen = static_cast<volatile std::uint8_t*>(base)[0];
+    });
+    readerA.join();
+    Require(seen == 0x22, ("bypass read did not see shared page bytes in case A: seen=" + std::to_string(seen) + " resolved=" + std::to_string(resolved.load())).c_str());
+    Require(resolved.load() == 0, "bypass read resolved trap in case A");
+    Require(Protection(base) == PAGE_READWRITE, "bypass-opened shared subpage is not PAGE_READWRITE");
+    Require(GuestArena::GuestArenaBeginPointerImport_nid_no_patch(base, Block, true), "BeginPointerImport failed in case A");
+    Require(Protection(base) == PAGE_READONLY, "bypass-opened shared subpage was not fenced to PAGE_READONLY");
+    GuestArena::GuestArenaEndPointerImport_nid_no_patch(base, Block);
+    Require(Protection(base) == PAGE_READWRITE, "bypass-opened shared subpage was not restored to PAGE_READWRITE");
+    GuestWriteWatchReleaseReads_nid_postfix(addr, Page);
+
+    resolved.store(0);
+    Require(GuestWriteWatchTrapReads_nid_postfix(addr, Page), "cannot trap shared page for case B");
+    Require(Protection(base) == PAGE_NOACCESS, "trapped shared page is not PAGE_NOACCESS in case B");
+    Require(GuestArena::GuestArenaBeginPointerImport_nid_no_patch(base, Block, true), "BeginPointerImport failed in case B");
+    Require(Protection(base) == PAGE_NOACCESS, "trapped shared subpage did not stay PAGE_NOACCESS during fence");
+    Require(Protection(base + Page) == PAGE_READONLY, "neighbor shared subpage was not fenced to PAGE_READONLY");
+    seen = 0;
+    std::thread readerB([&] {
+        bypassing = true;
+        seen = static_cast<volatile std::uint8_t*>(base)[0];
+    });
+    readerB.join();
+    Require(seen == 0x22, "bypass read did not see shared page bytes in case B");
+    Require(resolved.load() == 0, "bypass read resolved trap in case B");
+    Require(Protection(base) == PAGE_READONLY, "bypass read opened a fenced shared subpage to PAGE_READWRITE");
+    GuestArena::GuestArenaEndPointerImport_nid_no_patch(base, Block);
+    Require(Protection(base) == PAGE_READWRITE, "shared subpage was not restored to PAGE_READWRITE after EndPointerImport");
+    Require(Protection(base + Page) == PAGE_READWRITE, "neighbor shared subpage was not restored after EndPointerImport");
+    GuestWriteWatchReleaseReads_nid_postfix(addr, Page);
+
+    GuestArena::GuestArenaReset_nid_postfix(base, Block);
+    GuestArena::GuestArenaRelease_nid_postfix(base, Block);
+    GuestArena::GuestArenaForgetSection_nid_postfix(section);
+    CloseHandle(section);
+}
+
 int main(int argc, char** argv) {
     try {
-        Require(argc == 2, "expected trap, release, host, arenahost, unknown, reset, alias, trapped, generation, untrapped, holder, unmaplock, threads, store, onepage, bypassonly, releasewatch, rearm, multigranule, sharedpartialreset, sharedalias, sharedbypasscollect, sharedunmaplock, sharedaliasimport or sharedpin");
+        Require(argc == 2, "expected trap, release, host, arenahost, unknown, reset, alias, trapped, generation, untrapped, holder, unmaplock, threads, store, onepage, bypassonly, releasewatch, rearm, multigranule, sharedpartialreset, sharedalias, sharedbypasscollect, sharedunmaplock, sharedaliasimport, sharedpin or sharedfencebypass");
         const std::string mode = argv[1];
         if (mode == "holder") {
             CheckHolder();
@@ -745,6 +799,7 @@ int main(int argc, char** argv) {
         else if (mode == "sharedbypasscollect") CheckSharedBypassCollect();
         else if (mode == "sharedaliasimport") CheckSharedAliasImport();
         else if (mode == "sharedpin") CheckSharedPin();
+        else if (mode == "sharedfencebypass") CheckSharedFenceBypass();
         else throw std::runtime_error("unknown mode");
         return 0;
     } catch (const std::exception& error) {
