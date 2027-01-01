@@ -210,6 +210,7 @@ std::shared_ptr<DrawDecode> Driver::decodeDraw(const QueueState& queue, const Su
         }
     }
     product->pixel = Graphics::DecodePixelStageInfo(queue.context, Graphics::ExportMappings(product->state), Graphics::PixelProgramSkipped(queue), fragmentHeader);
+    if (!Graphics::PixelProgramSkipped(queue)) Graphics::DecodePixelScratch(product->pixel, queue.shader, queue.context);
     Graphics::NormalizeUnusedViewportDepth(product->state, product->pixel);
     Graphics::ApplyViewportIndex(context, product->state);
     Graphics::ApplyDepthRemap(context, product->state);

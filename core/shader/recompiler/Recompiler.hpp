@@ -308,6 +308,8 @@ struct ShaderPixelStageInfo {
     std::array<std::uint8_t, 32> sampleLocations{};
     std::vector<TargetMerge> targetMerges{};
     std::array<std::uint32_t, 4> sampleOrder{};
+    std::uint32_t scratchOffsetSgpr = 0;
+    std::uint32_t scratchLaneDwords = 0;
 
     [[nodiscard]] std::optional<std::uint8_t> RuntimeQuadPixelMask() const {
         if (quadPixelMask == 0xfu || quadSampleMask != std::array<std::uint16_t, 4>{0xffffu, 0xffffu, 0xffffu, 0xffffu}) return std::nullopt;

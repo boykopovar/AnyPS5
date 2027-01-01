@@ -2379,10 +2379,58 @@ void VerifyTargetOptionsField() {
     }
 }
 
+void VerifyPixelScratchField() {
+    using namespace ShaderRecompiler;
+    const RequestSerializer serializer;
+    for (const auto [heap, gcn] : {std::pair{false, false}, std::pair{false, true}, std::pair{true, false}, std::pair{true, true}}) {
+        for (const auto [atomics, coupled] : {std::pair{false, false}, std::pair{true, false}, std::pair{false, true}, std::pair{true, true}}) {
+            for (const bool barycentrics : {false, true}) {
+                RecompileRequest request{};
+                request.context.pixel.emplace();
+                request.context.pixel->scratchOffsetSgpr = 5u;
+                request.context.pixel->scratchLaneDwords = 12u;
+                request.target.bindlessImages = heap;
+                request.target.sharedInt64Atomics = atomics;
+                request.target.coupledF16F64Denorms = coupled;
+                request.graphics.emplace();
+                request.graphics->emulateBarycentrics = barycentrics;
+                if (gcn) request.gcnGuestShaders = true;
+                const auto encoded = serializer.Serialize(request);
+                Require(DecodeBase64(encoded)[4] == FieldListRequestVersion);
+                const auto replay = serializer.Deserialize(encoded);
+                Require(replay.request.context.pixel.has_value() && replay.request.context.pixel->scratchOffsetSgpr == 5u && replay.request.context.pixel->scratchLaneDwords == 12u);
+                Require(replay.request.graphics.has_value() && replay.request.graphics->emulateBarycentrics == barycentrics);
+                Require(replay.request.gcnGuestShaders == (gcn ? std::optional<bool>(true) : std::nullopt));
+                Require(replay.request.target.bindlessImages == heap && replay.request.target.sharedInt64Atomics == atomics && replay.request.target.coupledF16F64Denorms == coupled);
+                Require(serializer.Serialize(replay.request) == encoded);
+            }
+        }
+    }
+    for (const std::uint32_t invalid : {104u, 105u, 0xffffffffu}) {
+        RecompileRequest request{};
+        request.context.pixel.emplace();
+        request.context.pixel->scratchOffsetSgpr = invalid;
+        request.context.pixel->scratchLaneDwords = 12u;
+        bool rejected = false;
+        try {
+            static_cast<void>(serializer.Deserialize(serializer.Serialize(request)));
+        } catch (const std::runtime_error&) {
+            rejected = true;
+        }
+        Require(rejected);
+    }
+    RecompileRequest unset{};
+    unset.context.pixel.emplace();
+    const auto encoded = serializer.Serialize(unset);
+    const auto replay = serializer.Deserialize(encoded);
+    Require(DecodeBase64(encoded)[4] != FieldListRequestVersion && replay.request.context.pixel->scratchOffsetSgpr == 0u && replay.request.context.pixel->scratchLaneDwords == 0u);
+}
+
 int main(int argc, char** argv) {
     VerifyGraphicsFields();
     VerifyRequestLayouts();
     VerifyTargetOptionsField();
+    VerifyPixelScratchField();
     if (argc == 2 && std::string_view(argv[1]) == "--layouts") return 0;
     VerifyGraphicsFieldsTarget();
     VerifyLiftedOffsets();

@@ -366,6 +366,9 @@ void TestAllStageRoundtrip(const std::filesystem::path& dir) {
     Require(writer.Record(vsReq), "vertex instance step rate variant was not recorded");
     meshReq.graphics->meshLayerLocation = 5u;
     Require(writer.Record(meshReq), "mesh layer location variant was not recorded");
+    psReq.context.pixel->scratchOffsetSgpr = 9u;
+    psReq.context.pixel->scratchLaneDwords = 12u;
+    Require(writer.Record(psReq), "pixel scratch variant was not recorded");
 
     Require(IsShaderRequestJournalFile(path), "journal magic not detected");
     std::vector<JournaledShaderRequest> loaded;
@@ -373,9 +376,9 @@ void TestAllStageRoundtrip(const std::filesystem::path& dir) {
     Require(LoadShaderRequestJournal(path, loaded, &stats), "roundtrip journal failed to load");
     Require(stats.headerValid, "roundtrip header not valid");
     Require(stats.codeRecords == 5u, "unexpected code record count");
-    Require(stats.requestRecords == 8u, "unexpected request record count");
+    Require(stats.requestRecords == 9u, "unexpected request record count");
     Require(stats.droppedRecords == 0u, "unexpected dropped records");
-    Require(loaded.size() == 8u, "unexpected loaded request count");
+    Require(loaded.size() == 9u, "unexpected loaded request count");
 
     const auto& cs = loaded[0];
     Require(cs.stage == ShaderStage::Compute && !cs.gcnGuestShaders && cs.codeAddress == 0x10001000ull, "compute header mismatch");
@@ -421,6 +424,11 @@ void TestAllStageRoundtrip(const std::filesystem::path& dir) {
     const auto& layered = loaded[7];
     Require(layered.graphics && layered.graphics->meshLayerLocation == 5u && layered.requestId != variant.requestId, "mesh layer location mismatch");
     Require(layered.graphics->mesh && layered.graphics->mesh->verticesPerPrimitive == 2u && layered.graphics->meshBarycentrics == meshGraphics.meshBarycentrics, "mesh layer location variant fields mismatch");
+
+    Require(ps.pixel->scratchOffsetSgpr == 0u && ps.pixel->scratchLaneDwords == 0u, "absent pixel scratch mismatch");
+    const auto& scratched = loaded[8];
+    Require(scratched.pixel && scratched.pixel->scratchOffsetSgpr == 9u && scratched.pixel->scratchLaneDwords == 12u && scratched.requestId != ps.requestId, "pixel scratch mismatch");
+    Require(scratched.codeId == ps.codeId && scratched.pixel->interpolatorCount == ps.pixel->interpolatorCount && scratched.graphics.has_value(), "pixel scratch variant fields mismatch");
 
     const auto& tess = loaded[4];
     Require(tess.stage == ShaderStage::TessellationControl && tess.gcnGuestShaders, "tessellation GCN flag mismatch");

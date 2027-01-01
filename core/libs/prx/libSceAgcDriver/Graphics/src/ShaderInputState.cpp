@@ -26,6 +26,9 @@ constexpr std::uint32_t computePgmRsrc1 = 0x212;
 constexpr std::uint32_t computePgmRsrc2 = 0x213;
 constexpr std::uint32_t computePgmRsrc3 = 0x228;
 
+constexpr std::uint32_t spiShaderPgmRsrc1Ps = 0x00A;
+constexpr std::uint32_t spiShaderPgmRsrc2Ps = 0x00B;
+constexpr std::uint32_t spiTmpringSize = 0x1BA;
 constexpr std::uint32_t spiPsInputCntl0 = 0x191;
 constexpr std::uint32_t spiPsInputEna = 0x1B3;
 constexpr std::uint32_t spiPsInputAddr = 0x1B4;
@@ -117,6 +120,26 @@ ShaderRecompiler::ShaderPixelStageInfo DefaultUnexportedInputs(ShaderRecompiler:
         if ((setting & 0x80000u) != 0u) setting = (setting & ~0x600000u) | 0x100000u;
     }
     return pixel;
+}
+
+void DecodePixelScratch(ShaderRecompiler::ShaderPixelStageInfo& pixel, const Registers& shader, const Registers& context) {
+    const auto find = [](const Registers& registers, std::uint32_t offset, RegisterBank bank) {
+        NoteRegisterRead(bank, offset);
+        const auto it = registers.find(offset);
+        return it == registers.end() ? 0u : it->second;
+    };
+    const auto bit = [](std::uint32_t value, std::uint32_t index) { return (value >> index) & 1u; };
+    const auto rsrc2 = find(shader, spiShaderPgmRsrc2Ps, RegisterBank::Shader);
+    const bool scratchEnabled = bit(rsrc2, 0u) != 0u;
+    const bool unplacedSgpr = bit(rsrc2, 7u) != 0u || bit(rsrc2, 26u) != 0u;
+    if (!scratchEnabled || unplacedSgpr) return;
+    const auto userSgprs = ((rsrc2 >> 1u) & 0x1fu) | (bit(rsrc2, 27u) << 5u);
+    constexpr std::uint32_t primMask = 1u;
+    const auto collisionWave = bit(rsrc2, 25u);
+    const auto provokingVertex = bit(find(shader, spiShaderPgmRsrc1Ps, RegisterBank::Shader), 27u);
+    pixel.scratchOffsetSgpr = userSgprs + primMask + collisionWave + provokingVertex;
+    const auto waveKilobytes = (find(context, spiTmpringSize, RegisterBank::Context) >> 12u) & 0x1fffu;
+    pixel.scratchLaneDwords = waveKilobytes * 256u / (pixel.wave32 ? 32u : 64u);
 }
 
 ShaderRecompiler::ShaderPixelStageInfo DecodePixelStageInfo(const Registers& context, const std::array<std::uint8_t, 8>& exportMappings, bool nullProgram, std::span<const std::byte> shaderHeader) {
