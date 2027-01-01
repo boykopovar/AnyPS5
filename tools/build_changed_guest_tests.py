@@ -328,8 +328,6 @@ def narrowed_changes(build_dir, source_root, targets, targets_by_name, changed_p
     if changed_paths is None:
         return None
     changed = [Path(path).as_posix() for path in changed_paths if path]
-    if not broad_guest_change(set(changed)):
-        return changed_paths
     try:
         commands = registered_test_commands(build_dir)
         reached = changed_targets(build_dir, source_root, targets, targets_by_name, changed, commands)

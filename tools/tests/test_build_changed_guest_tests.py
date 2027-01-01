@@ -541,15 +541,15 @@ class NarrowedChanges(unittest.TestCase):
 
     def test_a_path_that_leads_to_no_target_selects_everything(self):
         header, source = "core/libs/tests/Wait.hpp", "core/libs/prx/libSceOne/src/Gone.cpp"
-        self.files.update({header: "", source: '#include "tests/Wait.hpp"\n'})
-        for changes in ({header: None, source: None}, {self.fragment: None}, {self.fragment.replace("state", "note"): "# text\n"}):
+        self.files.update({header: "", source: '#include "tests/Wait.hpp"\n', "core/libs/data.txt": ""})
+        for changes in ({header: None, source: None}, {source: None}, {self.fragment: None}, {self.fragment.replace("state", "note"): "# text\n"}, {"core/libs/data.txt": "changed"}):
             with self.subTest(changes=changes):
                 self.assertIsNone(self.reached(changes))
 
     def test_a_file_that_this_build_does_not_compile_selects_nothing(self):
         header, source = "core/libs/tests/Wait.hpp", "core/libs/tests/OnlyElsewhere.cpp"
         self.files.update({header: "", source: '#include "Wait.hpp"\n'})
-        for changes in ({header: "int changed;\n"}, {header: "int changed;\n", "core/libs/tests/check.py": None, "core/libs/README.md": ""}):
+        for changes in ({header: "int changed;\n"}, {source: ""}, {"core/libs/tests/check.py": ""}, {"core/libs/tests/check.py": None}, {"core/libs/README.md": ""}):
             with self.subTest(changes=changes):
                 self.assertEqual(self.reached(changes), set())
 
@@ -594,6 +594,23 @@ class NarrowedChanges(unittest.TestCase):
             with (self.subTest(error=error), mock.patch.object(build_changed_guest_tests.host_only, "read_reply", side_effect=error),
                   contextlib.redirect_stderr(io.StringIO())):
                 self.assertEqual(build_changed_guest_tests.main([str(self.root)]), 1)
+
+    def test_a_source_reaches_the_tests_that_load_or_start_what_it_builds(self):
+        self.targets += [self.target("one_tool", "core/libs/prx/libSceOne", "core/libs/prx/libSceOne/tools/Tool.cpp"),
+                         self.target("one_tool_tests", "core/libs/prx/libSceOne", "core/libs/prx/libSceOne/tests/Tool.cpp", uses=["one_tool"])]
+        self.assertEqual(self.reached({"core/libs/prx/libSceOne/tools/Tool.cpp": ""}), {"one_tool", "one_tool_tests"})
+        self.assertEqual(self.reached({"core/libs/prx/libSceOne/Export.cpp": ""}), {"libSceOne", "one_tests", "one_state_tests", "one_packed_tests"})
+        self.assertEqual(self.reached({"core/libs/tests/Two.cpp": ""}), {"two_tests"})
+        self.assertEqual(self.reached({"core/libs/tests/Two.cpp": "", self.fragment: self.registration + "set_tests_properties(one_state PROPERTIES TIMEOUT 9)\n"}),
+                         {"two_tests", "one_state_tests"})
+        header = "core/libs/prx/libSceOne/tools/Tool.hpp"
+        self.files.update({header: "", "core/libs/prx/libSceOne/tools/Tool.cpp": '#include "Tool.hpp"\n'})
+        self.commands["two"] = f'{self.program("two_tests")} {self.program("one_tool")}'
+        self.assertEqual(self.reached({header: "int changed;\n"}), {"one_tool_tests", "two_tests"})
+        self.targets[-3]["paths"]["source"] = "core/relinker"
+        self.assertEqual(self.reached({header: "int changed;\n"}), {"one_tool_tests"})
+        self.targets.append(self.target("libSceMade", "core/libs/prx/libSceMade", None, "SHARED_LIBRARY", ["one_tool"]))
+        self.assertIsNone(self.reached({"core/libs/prx/libSceOne/tools/Tool.cpp": ""}))
 
 
 class PhaseReport(unittest.TestCase):
