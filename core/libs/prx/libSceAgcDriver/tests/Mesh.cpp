@@ -92,6 +92,7 @@ std::size_t CellPixel(std::uint32_t triangle) {
 
 alignas(256) std::array<Vertex, 3 * Triangles> Scrambled{};
 alignas(256) std::array<std::uint16_t, 3 * Triangles> Indices{};
+alignas(256) std::array<std::uint16_t, 3 * Triangles + 1> OddIndices{};
 alignas(256) std::array<Vertex, 3 * Triangles> Ordered{};
 constexpr std::uint32_t WideFastLaunchSkipped = 65535;
 alignas(256) std::array<Vertex, 3 * (WideFastLaunchSkipped + Triangles)> WideFastLaunch{};
@@ -336,6 +337,7 @@ int main() {
                 const auto slot = 3 * (Triangles - 1 - triangle) + (k + 1) % 3;
                 Scrambled[slot] = vertices[k];
                 Indices[3 * triangle + k] = static_cast<std::uint16_t>(slot);
+                OddIndices[3 * triangle + k + 1] = static_cast<std::uint16_t>(slot);
             }
         }
         const std::array<float, 4> stripColor{128.0f / 255.0f, 1.0f, 64.0f / 255.0f, 1.0f};
@@ -404,6 +406,10 @@ int main() {
             ClearPixels();
             DrawMesh(device, {subgroup, {reinterpret_cast<std::uintptr_t>(Indices.data()), static_cast<std::uint32_t>(Indices.size()), 2, 1, 0, true}, VertexBufferDescriptor(Scrambled.data(), static_cast<std::uint32_t>(Scrambled.size()))});
             CheckTriangles((std::string("indexed triangle list, ") + name).c_str());
+
+            ClearPixels();
+            DrawMesh(device, {subgroup, {reinterpret_cast<std::uintptr_t>(OddIndices.data() + 1), static_cast<std::uint32_t>(Indices.size()), 2, 1, 0, true}, VertexBufferDescriptor(Scrambled.data(), static_cast<std::uint32_t>(Scrambled.size()))});
+            CheckTriangles((std::string("indexed triangle list from an odd 16-bit index, ") + name).c_str());
 
             ClearPixels();
             DrawMesh(device, {subgroup, {0, static_cast<std::uint32_t>(Ordered.size()), 0, 1, 0, false}, VertexBufferDescriptor(Ordered.data(), static_cast<std::uint32_t>(Ordered.size()))});
@@ -604,6 +610,36 @@ int main() {
         ClearPixels();
         DrawMesh(device, {FastLaunchSubgroup, wideFastLaunchDraw, VertexBufferDescriptor(WideFastLaunch.data(), static_cast<std::uint32_t>(WideFastLaunch.size())), ShaderRecompiler::MeshDrawPushOffsetBytes, false, 32u, VK_CULL_MODE_NONE, FastLaunchCode, 0x482030u});
         CheckTriangles("indirect fast-launch draw of 65,575 one-primitive groups");
+
+        alignas(4) static std::array<std::uint16_t, Indices.size() + 6u> oddList{};
+        alignas(4) static std::array<std::uint16_t, Indices.size() + 6u> evenList{};
+        std::size_t listEnd = 1;
+        for (std::uint32_t triangle = 0; triangle < Triangles; ++triangle) {
+            const std::uint32_t unfinished = triangle == 5u ? 1u : triangle == 11u ? 2u : 0u;
+            for (std::uint32_t corner = 0; corner < unfinished; ++corner) oddList[listEnd++] = Indices[corner];
+            if (unfinished != 0u) oddList[listEnd++] = 0xffffu;
+            for (std::uint32_t corner = 0; corner < 3u; ++corner) oddList[listEnd++] = Indices[3u * triangle + corner];
+        }
+        std::copy(oddList.begin() + 1, oddList.end(), evenList.begin());
+        const auto listLength = static_cast<std::uint32_t>(listEnd - 1u);
+        for (const bool odd : {false, true}) {
+            const auto* list = odd ? oddList.data() + 1 : evenList.data();
+            const std::string name = std::string("triangle list with restarts from an ") + (odd ? "odd" : "even") + " 16-bit index";
+            AgcDriver::Pm4::DrawParameters draw{reinterpret_cast<std::uintptr_t>(list), listLength, 2, 1, 0, true};
+            const auto drawList = [&] {
+                ClearPixels();
+                DrawMesh(device, {WideSubgroup, draw, VertexBufferDescriptor(Scrambled.data(), static_cast<std::uint32_t>(Scrambled.size())), ShaderRecompiler::MeshDrawPushOffsetBytes, true});
+            };
+            drawList();
+            checkRange(0, Triangles, name);
+            draw.indirect = AgcDriver::Pm4::DrawParameters::IndirectDraw{reinterpret_cast<std::uintptr_t>(record), 0x25u, 20u, 20u, 1u, false, 0u, 0x280u, 0x280u, 0x280u, false, 0u};
+            for (const std::uint32_t first : {0u, 15u}) {
+                const std::array<std::uint32_t, 5> words{listLength - first, 1u, first, 0u, 0u};
+                std::copy(words.begin(), words.end(), record);
+                drawList();
+                checkRange(first / 3u, Triangles, "indirect " + name + ", first index " + std::to_string(first));
+            }
+        }
 
         ClearPixels();
         DrawMesh(device, {SmallSubgroup, {0, static_cast<std::uint32_t>(Ordered.size()), 0, 1, 0, false}, VertexBufferDescriptor(Ordered.data(), static_cast<std::uint32_t>(Ordered.size())), 0});

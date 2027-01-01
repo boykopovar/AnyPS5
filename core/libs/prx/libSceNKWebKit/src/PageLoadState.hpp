@@ -31,6 +31,7 @@
 
 #include <cstdint>
 #include <exception>
+#include <mutex>
 #include <optional>
 #include <string>
 
@@ -65,17 +66,18 @@ public:
     void CommitChanges();
     void Reset();
 
-    const std::optional<std::string>& CommittedURL() const { return committed.url; }
-    const std::optional<std::string>& PendingAPIRequestURL() const { return committed.pendingAPIRequest.url; }
-    std::uint64_t PendingAPIRequestID() const { return committed.pendingAPIRequest.navigationID; }
+    std::optional<std::string> CommittedURL() const;
 
     void SetPendingAPIRequest(PendingAPIRequest request);
     void ClearPendingAPIRequest();
+    void ClearPendingAPIRequestOf(std::uint64_t navigationID);
+    void ClearPendingAPIRequestUnlessFor(const std::string& url);
     void SetUnreachableURL(std::optional<std::string> unreachableURL);
     void DidStartProvisionalLoad(const std::string& url, std::optional<std::string> unreachableURL);
     void DidFailProvisionalLoad();
     void DidCommitLoad(Retained<CertificateInfo> certificateInfo);
     void DidFinishLoad();
+    void DidDisplayInsecureContent();
     void SetTitle(std::optional<std::u16string> title);
     void SetCanGoBack(bool canGoBack);
     void SetCanGoForward(bool canGoForward);
@@ -90,6 +92,7 @@ private:
         PendingAPIRequest pendingAPIRequest;
         std::optional<std::string> provisionalURL;
         std::optional<std::string> url;
+        bool hasInsecureContent = false;
         std::optional<std::string> unreachableURL;
         std::optional<std::u16string> title;
         bool canGoBack = false;
@@ -104,9 +107,12 @@ private:
     static bool hasOnlySecureContent(const Data& data);
     static double estimatedProgress(const Data& data);
 
+    std::unique_lock<std::mutex> lockState() const;
     Data& uncommittedChanges();
+    void setUnreachableURL(std::optional<std::string> unreachableURL);
+    void commitChanges(std::unique_lock<std::mutex>& lock);
     void publish();
-    void callClient(WKPageStateCallback WKPageStateClientV0::*callback);
+    void callClient(std::unique_lock<std::mutex>& lock, WKPageStateCallback WKPageStateClientV0::*callback);
 
     Page& page;
     WKPageStateClientV0 client{};

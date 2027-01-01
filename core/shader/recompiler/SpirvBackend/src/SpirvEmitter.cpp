@@ -446,7 +446,13 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
         const bool oneSubgroup = state.laneCount == 2u || state.spannedWave || (program.WaveSize() == workgroup->hostSubgroupSize && workgroup->hostSubgroupSize <= 32u);
         state.tableIndexNonUniform = threads > program.WaveSize() || !oneSubgroup;
     }
+    if (std::ranges::any_of(program.Resources().descriptorSources, [](const DescriptorSource& source) { return source.tableColumn.has_value() && source.tableColumn->laneKey; })) state.tableIndexNonUniform = true;
     state.waveLdsScope = WaveLdsScope(program, workgroup, state.hostSubgroupSize, state.laneCount, state.spannedWave);
+    if (state.requirements.orderedWriteExchange && OrderedWriteExchangeActive(state)) {
+        state.requirements.subgroupBallot = true;
+        state.requirements.subgroupShuffle = true;
+        state.requirements.subgroupLocalInvocationId = true;
+    }
     state.waveStoreBarriers = state.spannedWave && (state.splitWaves > 1u || spannedThreads == 64u) && WaitsForWaveStores(program);
     if (const char* guard = std::getenv("APS5_LOOP_GUARD")) state.loopGuardLimit = static_cast<std::uint32_t>(std::strtoul(guard, nullptr, 0));
     // Stopped invocations would leave the wave LDS barriers incomplete.
@@ -454,6 +460,8 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
     state.meshWindowBuffer = target.meshWindowBuffer && program.Resources().stage == IrShaderStage::Mesh && program.Metadata().vectorWindowSize != 0u && state.laneCount * MeshWindowInvocations(state) * program.Metadata().vectorWindowSize <= MeshWindowSlotDwords;
     if (target.meshInlineFunctions && program.Resources().stage == IrShaderStage::Mesh) state.module.InlineFunctions();
     state.splitState = program.Metadata().splitState && program.Resources().stage == IrShaderStage::Compute;
+    static const bool separateReadSites = std::getenv("APS5_NO_SPLIT_READ_SHARING") != nullptr;
+    state.sharesReadSites = state.splitState && !separateReadSites;
     if (state.splitState && state.loopGuardLimit == 0) state.loopGuardLimit = SplitLoopGuardLimit;
     const bool waveOperations = state.laneCount != 1u || state.requirements.subgroupBallot || state.requirements.subgroupShuffle;
     const bool barrierCompute = !state.bdaStopsInvocations && program.Resources().stage == IrShaderStage::Compute;

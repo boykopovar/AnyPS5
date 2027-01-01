@@ -1,3 +1,4 @@
+#include "tests/AppArchiveFixture.hpp"
 #include "prx/libSceNpTrophy/include/Api.hpp"
 #include <cerrno>
 #include "prx/libc/include/general/VabiMacros.hpp"
@@ -10,7 +11,9 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
-#include <random>
+#ifdef _WIN32
+#include <process.h>
+#endif
 #include <string>
 #include <vector>
 
@@ -43,7 +46,7 @@ void PutBigEndian(std::vector<std::uint8_t>& bytes, std::size_t at, std::uint64_
     for (int i = 0; i < width; ++i) bytes[at + i] = static_cast<std::uint8_t>(value >> (8 * (width - 1 - i)));
 }
 
-void WritePackage(const std::filesystem::path& path, const std::vector<std::pair<std::string, std::string>>& files) {
+std::vector<std::uint8_t> Package(const std::vector<std::pair<std::string, std::string>>& files) {
     const std::size_t header = 0x60, entry = 0x40;
     std::vector<std::uint8_t> bytes(header + entry * files.size());
     PutBigEndian(bytes, 0, 0xdca24d00u, 4);
@@ -56,6 +59,11 @@ void WritePackage(const std::filesystem::path& path, const std::vector<std::pair
         PutBigEndian(bytes, at + 40, files[i].second.size(), 8);
         bytes.insert(bytes.end(), files[i].second.begin(), files[i].second.end());
     }
+    return bytes;
+}
+
+void WritePackage(const std::filesystem::path& path, const std::vector<std::pair<std::string, std::string>>& files) {
+    const auto bytes = Package(files);
     std::filesystem::create_directories(path.parent_path());
     std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
 }
@@ -118,15 +126,36 @@ void TestPackageBounds() {
 
 }
 
-int main() {
-    const auto root = std::filesystem::temp_directory_path() / ("anyps5-np-trophy-" + std::to_string(std::random_device{}()));
-    std::filesystem::remove_all(root);
+int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
+    const auto previous = std::filesystem::current_path();
+#ifdef _WIN32
+    if (argc == 1) {
+        const auto executable = std::filesystem::absolute(argv[0]);
+        const auto directory = AppArchiveFixture::EnterFreshRoot("anyps5-np-trophy");
+        const wchar_t* arguments[] = {L"GuestNpTrophy", L"--archive", nullptr};
+        const auto status = _wspawnv(_P_WAIT, executable.c_str(), arguments);
+        std::filesystem::current_path(previous);
+        std::filesystem::remove_all(directory);
+        return status == 0 ? 0 : 1;
+    }
+    if (argc != 2 || std::strcmp(argv[1], "--archive") != 0) return 2;
+    const auto root = previous / "fixture";
+    if (!std::filesystem::create_directory(root)) return 2;
+    std::filesystem::current_path(root);
+#else
+    const auto root = AppArchiveFixture::EnterFreshRoot("anyps5-np-trophy");
+#endif
     WritePackage(root / "app0/sce_sys/trophy/trophy00.trp", {
         {"TROPCONF.ESFM", "conf"}, {"ICON0.PNG", "game-icon"},
         {"TROP000.PNG", "first"}, {"TROP001.PNG", "second"},
         {"GR2147483647.PN", "truncated"}, {"GR2147483647.PNG", "full"},
     });
-    std::filesystem::current_path(root);
+    const auto package = Package({{"ICON0.PNG", "game"}, {"GR000.PNG", "group"}, {"TROP000.PNG", "trophy"}});
+    AppArchiveFixture::WriteArchive(root / "app0.zar", {
+        {"sce_sys/trophy/trophy00.trp", {'x'}},
+        {"sce_sys/trophy/trophy03.trp", {package.begin(), package.end()}},
+        {"sce_sys/trophy/trophy04.trp", {'x'}},
+    });
 
     int context = 0, handle = 0, missing = 0, platinum = 0;
     Require(sceNpTrophyCreateContext(nullptr, 1, 0, 0) == InvalidArgument, "null context");
@@ -137,6 +166,20 @@ int main() {
     Require(sceNpTrophyCreateContext(&context, 1, 0, 0) == 0, "create the context");
     Require(sceNpTrophyCreateContext(&missing, 1, 0, 0) == ContextAlreadyExists, "second context for the same user and label");
     Require(sceNpTrophyCreateHandle(&handle) == 0, "create the handle");
+    int archived = 0;
+    Require(sceNpTrophyCreateContext(&archived, 1, 3, 0) == 0 && sceNpTrophyRegisterContext(archived, handle, 0) == 0, "register archived package");
+    char archivedIcon[8]{};
+    std::uint64_t capacity = sizeof(archivedIcon);
+    Require(sceNpTrophyGetGameIcon(archived, handle, archivedIcon, &capacity) == 0 && capacity == 4 && std::memcmp(archivedIcon, "game", 4) == 0, "archived game icon");
+    capacity = sizeof(archivedIcon);
+    Require(sceNpTrophyGetGroupIcon(archived, handle, 0, archivedIcon, &capacity) == 0 && capacity == 5 && std::memcmp(archivedIcon, "group", 5) == 0, "archived group icon");
+    capacity = sizeof(archivedIcon);
+    Require(sceNpTrophyGetTrophyIcon(archived, handle, 0, archivedIcon, &capacity) == TrophyNotUnlocked, "locked archived trophy");
+    Require(sceNpTrophyUnlockTrophy(archived, handle, 0, &platinum) == 0, "unlock archived trophy");
+    Require(sceNpTrophyGetTrophyIcon(archived, handle, 0, archivedIcon, &capacity) == 0 && capacity == 6 && std::memcmp(archivedIcon, "trophy", 6) == 0, "archived trophy icon");
+    Require(sceNpTrophyDestroyContext(archived) == 0, "destroy archived context");
+    Require(sceNpTrophyCreateContext(&archived, 1, 4, 0) == 0 && sceNpTrophyRegisterContext(archived, handle, 0) == InvalidTrpFileFormat, "reject short archived package");
+    Require(sceNpTrophyDestroyContext(archived) == 0, "destroy invalid archive context");
 
     std::uint32_t flags[4] = {}, count = 0;
     Require(sceNpTrophyGetTrophyUnlockState(context, handle, reinterpret_cast<TrophyFlagArray*>(flags), &count) == NotRegistered, "state before registration");
@@ -284,8 +327,9 @@ int main() {
 
     TestPackageBounds();
 
-    std::filesystem::current_path(root.parent_path());
-    std::error_code error;
-    std::filesystem::remove_all(root, error);
+#ifndef _WIN32
+    std::filesystem::current_path(previous);
+    std::filesystem::remove_all(root);
+#endif
     return 0;
 }

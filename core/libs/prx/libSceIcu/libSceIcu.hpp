@@ -81,6 +81,7 @@
 #include "Compare.hpp"
 #include "Search.hpp"
 #include "Character.hpp"
+#include "CharacterNames.hpp"
 #include "Configuration.hpp"
 #include "Trace.hpp"
 #include "DataInfo.hpp"
@@ -95,3 +96,4 @@
 #include "NormalizationObjects.hpp"
 #include "CanonicalIteratorObject.hpp"
 #include "BreakIterator.hpp"
+#include "Titlecase.hpp"

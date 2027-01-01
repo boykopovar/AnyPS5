@@ -123,7 +123,7 @@ def load_known(path):
 
 
 def different_values(detail):
-    return " ".join(f"{field}={value}" for field, value in re.findall(r" (retn?|a\d+) console=\S+ anyps5=(\S+)", detail))
+    return " ".join(f"{field}={value}" for field, value in re.findall(r" (retn?|errno|a\d+) console=\S+ anyps5=(\S+)", detail))
 
 
 def is_known(entry, kind, detail):

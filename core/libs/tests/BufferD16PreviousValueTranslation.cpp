@@ -96,7 +96,7 @@ void CheckLdsTranslation() {
     }
     Require(load != nullptr && load->ArgumentCount() == 6u, "an LDS-target load was not emitted with a previous-value operand");
     const auto flags = load->Flags<MemoryFlags>();
-    Require(flags.index < program.Resources().memoryInfo.size() && program.Resources().memoryInfo[flags.index].lds, "an LDS-target load did not mark its memory info as LDS");
+    Require(flags.index < program.Resources().memoryInfo.size() && program.Resources().memoryInfo[flags.index].ignoresPrevious, "an LDS-target load did not mark its memory info as ignoring the previous value");
 }
 
 int main() {

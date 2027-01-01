@@ -609,7 +609,7 @@ int OpenNamedFile(const char* path, int flags, int mode, HostSharedMemoryKind ki
     if (descriptor >= 0) {
         if (kind == HostSharedMemoryKind::Physical) File::TrackPhysicalSharedMemoryDescriptor_nid_no_patch(descriptor, readWrite, false);
         else File::TrackSharedMemoryDescriptor_nid_no_patch(descriptor, readWrite);
-        if (kind == HostSharedMemoryKind::Physical) File::RememberDescriptor(descriptor, flags | GuestCloseOnExec, true);
+        File::RememberDescriptor(descriptor, flags | GuestCloseOnExec, kind == HostSharedMemoryKind::Physical);
         errno = savedError;
         return descriptor;
     }
@@ -1340,7 +1340,7 @@ extern "C" int APS5_VABI shm_open_nid_postfix(const char* path, int flags, int m
     const int descriptor = CreateAnonymousFile(HostSharedMemoryKind::Shared);
     if (descriptor >= 0) {
 #ifdef _WIN32
-        File::RememberDescriptor(descriptor, flags, true);
+        File::RememberDescriptor(descriptor, flags | GuestCloseOnExec, true);
 #endif
         return descriptor;
     }
