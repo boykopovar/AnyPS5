@@ -25,6 +25,7 @@
 #include <optional>
 #include <set>
 #include <stdexcept>
+#include <tuple>
 
 namespace AgcDriver::Graphics {
 
@@ -83,6 +84,8 @@ Statistics& Stats() {
     return statistics;
 }
 
+std::atomic<std::uint64_t> unitSerial{0};
+
 struct UnitShadow {
     Context context;
     // The import's range, buffer and lead (taken at creation: a publish under the import table's
@@ -130,10 +133,12 @@ struct UnitShadow {
     std::pair<std::uint64_t, std::uint64_t> UnitRange(std::uint64_t unit) const { return {std::max(UnitBegin(unit), importBase), std::min(UnitBegin(unit + 1), ImportEnd())}; }
     bool Live(std::uint64_t unit) const { return generation[unit] != 0 && published[unit] == 0; }
     void DirtySlab(std::uint64_t unit) {
+        unitSerial.fetch_add(1, std::memory_order_release);
         const auto idx = static_cast<std::size_t>(unit / SlabUnits());
         if (idx < slabCache.size()) slabCache[idx].dirty = true;
     }
     void DirtySlabs(std::uint64_t first, std::uint64_t last) {
+        unitSerial.fetch_add(1, std::memory_order_release);
         if (first > last || slabCache.empty()) return;
         const auto s0 = static_cast<std::size_t>(first / SlabUnits());
         const auto s1 = std::min(slabCache.size() - 1, static_cast<std::size_t>(last / SlabUnits()));
@@ -210,6 +215,11 @@ struct Shadows {
     std::uint32_t liveSlabs = 0;
     // Counted for the [storage] segment: shadows retired and the slab bytes they returned.
     std::uint64_t retired = 0;
+    struct KnownOverlays {
+        std::array<std::uint64_t, 5> state{};
+        std::vector<ShadowBdaOverlay> list;
+    };
+    std::map<std::tuple<VkDevice, std::uint64_t, std::uint64_t>, KnownOverlays> overlays;
 };
 
 Shadows& Registry() {
@@ -227,6 +237,7 @@ AtomicSharedPtr<const LiveRanges> publishedLive;
 
 void liveChanged() {
     liveSerial.fetch_add(1, std::memory_order_release);
+    Registry().overlays.clear();
 }
 
 VkDeviceSize SlabBytes(const ShadowSlab& slab) {
@@ -1221,6 +1232,18 @@ std::vector<ShadowBdaOverlay> CollectShadowBdaOverlays(VkDevice device, std::uin
     const auto end = bytes > std::numeric_limits<std::uint64_t>::max() - address ? std::numeric_limits<std::uint64_t>::max() : address + bytes;
     if (end <= address) return {};
     const bool useCache = !RuntimeSwitches::Set(RuntimeSwitch::NoShadowOverlayCache);
+    const std::tuple key{device, address, static_cast<std::uint64_t>(bytes)};
+    const auto state = [] { return std::array<std::uint64_t, 5>{GuestMemory::CollectEpoch(), GuestMemory::ProofSerial(), GuestMemory::UnwatchSerial(), GuestAllocations::GuestAllocationsGeneration_nid_postfix(), unitSerial.load(std::memory_order_acquire)}; };
+    const auto before = state();
+    const bool reusable = useCache && !writable && before[0] != 0;
+    if (reusable) {
+        auto& registry = Registry();
+        std::lock_guard lock(registry.mutex);
+        if (const auto known = registry.overlays.find(key); known != registry.overlays.end() && known->second.state == before) {
+            for (const auto& overlay : known->second.list) overlay.slab->lastUse = Recorder::Presents();
+            return known->second.list;
+        }
+    }
     struct LiveCandidate {
         std::shared_ptr<UnitShadow> shadow;
         std::uint64_t first = 0;
@@ -1480,6 +1503,14 @@ std::vector<ShadowBdaOverlay> CollectShadowBdaOverlays(VkDevice device, std::uin
     }
     for (const auto& fb : fallbacks) publishUnits(fb.shadow, fb.first, fb.last, fb.selected, PublishReason::Address);
     std::sort(overlays.begin(), overlays.end(), [](const ShadowBdaOverlay& a, const ShadowBdaOverlay& b) { return a.begin < b.begin; });
+    if (reusable && fallbacks.empty()) {
+        auto& registry = Registry();
+        std::lock_guard lock(registry.mutex);
+        if (state() == before) {
+            if (registry.overlays.size() >= 64u) registry.overlays.clear();
+            registry.overlays.insert_or_assign(key, Shadows::KnownOverlays{before, overlays});
+        }
+    }
     return overlays;
 }
 

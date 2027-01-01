@@ -700,6 +700,25 @@ int main() {
                 afterPublish = CollectShadowBdaOverlays(context.device, guest.Address(), guest.Bytes(), false);
             }
             Require(afterPublish.size() == 1 && afterPublish.front().begin == unit6Begin && afterPublish.front().end == unit6Begin + Unit, "BDA shadow overlay cache: PublishShadowsOnly did not invalidate unit 5 in slab cache");
+            {
+                const auto collect = [&](bool uncached) {
+                    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+                    RuntimeSwitches::Assign(RuntimeSwitch::NoShadowOverlayCache, uncached);
+                    auto overlays = CollectShadowBdaOverlays(context.device, guest.Address(), guest.Bytes(), false);
+                    RuntimeSwitches::Assign(RuntimeSwitch::NoShadowOverlayCache, false);
+                    return overlays;
+                };
+                AgcDriver::GuestMemory::BumpCollectEpoch();
+                ShadowFillRange(context, *import, unit5Begin, Unit, ShadowUnit1);
+                const auto known = collect(false);
+                Require(!known.empty() && known.front().begin == unit5Begin && sameOverlays(known, collect(false)), "BDA shadow overlay reuse: an unchanged range gave another list");
+                ShadowFillRange(context, *import, unit5Begin, Unit, ShadowUnit2);
+                const auto rewritten = collect(false);
+                Require(sameOverlays(rewritten, collect(true)), "BDA shadow overlay reuse: a live unit written again kept the earlier list");
+                static_cast<void>(AgcDriver::GuestMemory::MarkWritten(unit5Begin + 16u, 4u));
+                const auto stored = collect(false);
+                Require(stored.size() == 1 && stored.front().begin == unit6Begin && sameOverlays(stored, collect(true)), "BDA shadow overlay reuse: a driver store in the same epoch kept the earlier list");
+            }
             Require(StorageTexture::PublishShadowsOnly(unit6Begin, Unit, PublishScope::Whole, "memory access"), "BDA shadow overlay cache: publish of unit 6 failed");
             SyncRecorder();
         }
