@@ -997,7 +997,7 @@ int main() {
             exp.compr = compr;
             b.program.Metadata().exportInfo.push_back(exp);
             auto& repaired = f16Source
-                ? b.conditionalNanRule16(b.unknown(), b.unknown(), b.emit(IrOpcode::IEqual32, IrType::Bool, {&b.unknown(), &b.constant(0u)}))
+                ? b.convertF16BitsFromF32(b.f32(b.conditionalNanRule(b.unknown(), b.unknown())))
                 : b.conditionalNanRule(b.unknown(), b.unknown());
             auto& vec = b.emit(IrOpcode::CompositeConstructU32x4, IrType::U32x4, {&repaired, &b.constant(0u), &b.constant(0u), &b.constant(0u)});
             ExportFlags flags{0u, 0u};
@@ -1014,9 +1014,11 @@ int main() {
         };
         const auto f32IntoCompressed = runCase(true, 4u, false);
         const auto f16IntoUncompressed = runCase(false, 9u, true);
+        const auto f16IntoCompressed = runCase(true, 4u, true);
         const auto f32IntoUncompressed = runCase(false, 9u, false);
         return f32IntoCompressed.first == 0u && f32IntoCompressed.second == 0u &&
                f16IntoUncompressed.first == 0u && f16IntoUncompressed.second == 0u &&
+               f16IntoCompressed.first == 1u &&
                f32IntoUncompressed.first == 1u;
     });
 

@@ -7530,6 +7530,17 @@ void AlphaToCoverageTests() {
         packedUnorm.packing = ShaderRecompiler::ColorExportPacking::Unorm10_11_11;
         maskState.colors = {unorm, fp16, uintTarget, packedUnorm};
         Require(AgcDriver::Graphics::ExportNanPayloadMask(maskState) == ((1u << 1u) | (1u << 2u)), "ExportNanPayloadMask did not clear UNORM/packed-UNORM bits and keep float/UINT bits");
+        AgcDriver::Graphics::State dualFloat{};
+        dualFloat.dualSourceBlend = true;
+        AgcDriver::Graphics::ColorTarget mrt0Float{};
+        mrt0Float.exportIndex = 0u;
+        mrt0Float.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+        dualFloat.colors = {mrt0Float};
+        Require(AgcDriver::Graphics::ExportNanPayloadMask(dualFloat) == ((1u << 0u) | (1u << 1u)), "ExportNanPayloadMask did not keep bit 1 for dual-source blending into a float MRT0");
+        AgcDriver::Graphics::State dualUnorm{};
+        dualUnorm.dualSourceBlend = true;
+        dualUnorm.colors = {unorm};
+        Require(AgcDriver::Graphics::ExportNanPayloadMask(dualUnorm) == 0u, "ExportNanPayloadMask kept bits for dual-source blending into a UNORM MRT0");
     }
 }
 

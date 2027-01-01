@@ -2669,6 +2669,7 @@ std::uint8_t ExportNanPayloadMask(const State& state) {
         if (IsNormalizedFixedPointColorFormat(color.format) || IsNormalizedColorExportPacking(color.packing)) continue;
         mask |= static_cast<std::uint8_t>(1u << color.exportIndex);
     }
+    if (state.dualSourceBlend && (mask & 1u) != 0u) mask |= 2u;
     return mask;
 }
 
