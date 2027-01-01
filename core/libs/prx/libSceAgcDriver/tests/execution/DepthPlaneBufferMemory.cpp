@@ -9,6 +9,7 @@
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #include "DepthFastClearHarness.hpp"
+#include "HostImportWatch.hpp"
 #include "VulkanDeviceContext.hpp"
 #include "VulkanTestDevice.hpp"
 #ifdef _WIN32
@@ -697,10 +698,6 @@ void DrawTwiceOverHeldStores(AgcDriver::VulkanDevice& device, const DepthFastCle
     }
     static_cast<void>(AgcDriver::Graphics::StorageTexture::FlushPending(target.depth, depthBytes));
     device.WaitIdle();
-    if (std::getenv("APS5_NO_HOST_IMPORT") == nullptr && !AgcDriver::GuestMemory::Watched(target.depth, depthBytes)) {
-        std::puts("host imports are compared here instead of watched: two draws over two stores that a queued read held back are not checked");
-        return;
-    }
     const auto last = std::ranges::count(plane, 0.75f);
     const auto first = std::ranges::count(plane, 0.5f);
     Require(static_cast<std::size_t>(last) == plane.size(), "after two draws over two stores that a queued read held back, " + std::to_string(last) + " of " + std::to_string(plane.size()) + " texels are in memory from the last draw and " + std::to_string(first) + " from the first");
@@ -1385,7 +1382,7 @@ int main(int argc, char** argv) {
             }
         }
         drawBesideQueuedReads();
-        DrawTwiceOverHeldStores(*device, shaders, depth);
+        if (std::getenv("APS5_NO_HOST_IMPORT") != nullptr || HostImportStoresKeepWriteWatch(AgcDriver::VulkanDeviceTestAccess::ContextOf(*device))) DrawTwiceOverHeldStores(*device, shaders, depth);
         if (std::getenv("APS5_NO_HOST_IMPORT") != nullptr) DrawHalfOverHeldDraw(*device, shaders, depth);
         for (const std::size_t mappings : {1u, 2u}) DrawSmallerAroundHeldDraw(*device, shaders, depth, mappings);
         for (const std::uint32_t first : {256u, 255u}) {
