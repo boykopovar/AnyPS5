@@ -5,8 +5,12 @@
 #include <memory>
 #include <mutex>
 #include <utility>
+#ifdef _WIN32
+#include <shared_mutex>
+#include "prx/libc/include/PrimedSharedMutex.hpp"
+#endif
 
-template <class T>
+template <class T, class Mutex = std::mutex, class LoadLock = std::lock_guard<Mutex>>
 class AtomicSharedPtrFallback {
 public:
     AtomicSharedPtrFallback() noexcept = default;
@@ -15,7 +19,7 @@ public:
     AtomicSharedPtrFallback& operator=(const AtomicSharedPtrFallback&) = delete;
 
     std::shared_ptr<T> load(std::memory_order = std::memory_order_seq_cst) const noexcept {
-        std::lock_guard lock(mutex);
+        LoadLock lock(mutex);
         return value;
     }
     void store(std::shared_ptr<T> desired, std::memory_order order = std::memory_order_seq_cst) noexcept {
@@ -54,11 +58,14 @@ public:
     void operator=(std::shared_ptr<T> desired) noexcept { store(std::move(desired)); }
 
 private:
-    mutable std::mutex mutex;
+    mutable Mutex mutex;
     std::shared_ptr<T> value;
 };
 
-#if defined(__cpp_lib_atomic_shared_ptr)
+#if defined(_WIN32)
+template <class T>
+using AtomicSharedPtr = AtomicSharedPtrFallback<T, PrimedSharedMutex, std::shared_lock<PrimedSharedMutex>>;
+#elif defined(__cpp_lib_atomic_shared_ptr)
 template <class T>
 using AtomicSharedPtr = std::atomic<std::shared_ptr<T>>;
 #else

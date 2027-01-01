@@ -2,11 +2,14 @@
 #include "prx/libc/include/general/AtomicSharedPtr.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <string>
+#include <thread>
+#include <vector>
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -259,6 +262,78 @@ ChildResult SpawnDeletedVirtualChild(const char* mode) {
     return outcome;
 }
 
+template <typename AtomicPtr>
+void test_concurrent_exchanges() {
+    AtomicPtr shared(std::make_shared<int>(0));
+    std::atomic<bool> older {false};
+    std::vector<std::thread> threads;
+    for (int index = 0; index < 4; ++index) {
+        threads.emplace_back([&] {
+            for (int round = 0; round < 2000; ++round) {
+                auto seen = shared.load();
+                while (!shared.compare_exchange_weak(seen, std::make_shared<int>(*seen + 1))) {
+                }
+            }
+        });
+        threads.emplace_back([&] {
+            int newest = 0;
+            for (int round = 0; round < 2000; ++round) {
+                const auto seen = shared.load();
+                if (*seen < newest) older.store(true);
+                newest = *seen;
+            }
+        });
+    }
+    for (auto& thread : threads) thread.join();
+    REQUIRE_MSG(!older.load(), "a load returned an older pointer than the load before it");
+    REQUIRE_MSG(*shared.load() == 8000, "concurrent exchanges lost a pointer");
+}
+
+#ifdef _WIN32
+
+void test_preempted_holder_runs(bool stores) {
+    AtomicSharedPtr<int> shared(std::make_shared<int>(1));
+    const auto value = shared.load();
+    DWORD_PTR process = 0;
+    DWORD_PTR system = 0;
+    REQUIRE_MSG(GetProcessAffinityMask(GetCurrentProcess(), &process, &system) != FALSE && process != 0, "the process affinity is unknown");
+    const auto one = process & (~process + 1);
+    std::atomic<bool> stop {false};
+    std::thread holder([&] {
+        SetThreadAffinityMask(GetCurrentThread(), one);
+        while (!stop.load()) {
+            if (stores) shared.store(value);
+            else static_cast<void>(shared.load());
+        }
+    });
+    double busy = 0.0;
+    double elapsed = 0.0;
+    std::thread loader([&] {
+        SetThreadAffinityMask(GetCurrentThread(), one);
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+        const auto begin = std::chrono::steady_clock::now();
+        for (int round = 0; round < 200 && elapsed < 2.0; ++round) {
+            static_cast<void>(shared.load());
+            Sleep(1);
+            elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count();
+        }
+        FILETIME created {};
+        FILETIME exited {};
+        FILETIME kernel {};
+        FILETIME user {};
+        GetThreadTimes(GetCurrentThread(), &created, &exited, &kernel, &user);
+        const auto seconds = [](const FILETIME& time) { return static_cast<double>((static_cast<unsigned long long>(time.dwHighDateTime) << 32u) | time.dwLowDateTime) * 1e-7; };
+        busy = seconds(kernel) + seconds(user);
+    });
+    loader.join();
+    stop.store(true);
+    holder.join();
+    std::printf("a loader of higher priority ran %.3f s of %.3f s beside a preempted %s\n", busy, elapsed, stores ? "store" : "load");
+    REQUIRE_MSG(busy < elapsed * 0.25, "a load of higher priority spins while the preempted holder of the pointer cannot run");
+}
+
+#endif
+
 void test_cxa_deleted_virtual() {
     const auto custom = SpawnDeletedVirtualChild("--deleted-virtual-custom");
     REQUIRE_MSG(custom.exitedCleanly && custom.exitCode == 42, "__cxa_deleted_virtual must invoke custom terminate handler");
@@ -301,6 +376,12 @@ int main(int argc, char** argv) {
         std::fputs("AtomicSharedPtrFallback unlock-before-destroy CAS failure check failed\n", stderr);
         return EXIT_FAILURE;
     }
+    test_concurrent_exchanges<AtomicSharedPtrFallback<int>>();
+    test_concurrent_exchanges<AtomicSharedPtr<int>>();
+#ifdef _WIN32
+    test_preempted_holder_runs(false);
+    test_preempted_holder_runs(true);
+#endif
     test_cxa_deleted_virtual();
     std::puts("libc AtomicSharedPtr tests PASS");
     return EXIT_SUCCESS;
