@@ -579,6 +579,13 @@ void GuestPointers() {
     RequireGuestFault([&] { uhash_deleteHashtable_nid_postfix(unmappedHash); }, "uhash_deleteHashtable_nid_postfix");
     RequireGuestFault([&] { uhash_equals_nid_postfix(unmappedHash, hash); }, "uhash_equals_nid_postfix");
     RequireGuestFault([&] { uhash_equals_nid_postfix(hash, unmappedHash); }, "uhash_equals_nid_postfix");
+    auto* unmappedElement = reinterpret_cast<const UHashElement*>(static_cast<std::uintptr_t>(16));
+    RequireGuestFault([&] { uhash_removeElement_nid_postfix(hash, unmappedElement); }, "uhash_removeElement_nid_postfix");
+    UHashtable fake = *hash;
+    fake.elements = reinterpret_cast<UHashElement*>(static_cast<std::uintptr_t>(16));
+    position = -1;
+    RequireGuestFault([&] { uhash_nextElement_nid_postfix(&fake, &position); }, "uhash_nextElement_nid_postfix");
+    RequireGuestFault([&] { uhash_get_nid_postfix(&fake, "a"); }, "uhash_get_nid_postfix");
 
     GuardedBuffer readOnlyHash;
     UHashtable* mapped = PlaceTable(readOnlyHash, *hash);
