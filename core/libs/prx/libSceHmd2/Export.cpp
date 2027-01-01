@@ -429,7 +429,6 @@ int APS5_VABI sceHmd2ReprojectionSetRenderConfig(std::uint64_t flags, std::uint6
     if (reprojectionState == nullptr) return Hmd2::ReprojectionNotInitialized;
     if ((flags & ~(1ull | (1ull << 32))) != 0 || reserved != 0 || reserved2 != 0) return Hmd2::ParameterInvalid;
     if (!AgcDriverOpenXrHeadsetAvailable_nid_no_patch()) NotImplemented_nid_no_patch(__func__);
-    AgcDriverHmdSetMonoscopic_nid_no_patch((flags & 1ull) != 0);
     return 0;
 }
 
@@ -452,7 +451,6 @@ int APS5_VABI sceHmd2ReprojectionTerminate() {
     std::lock_guard lock(reprojectionMutex);
     reprojectionState = nullptr;
     AgcDriverHmdSetVrMode_nid_no_patch(false);
-    AgcDriverHmdSetMonoscopic_nid_no_patch(false);
     return 0;
 }
 

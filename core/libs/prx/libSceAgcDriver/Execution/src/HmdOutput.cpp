@@ -2,7 +2,6 @@
 #include "prx/libc/include/general/LogMacros.hpp"
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <cmath>
 #include <deque>
 #include <mutex>
@@ -15,7 +14,6 @@ namespace {
 
 std::mutex mutex;
 std::mutex copyMutex;
-std::atomic<bool> monoscopic{false};
 std::array<std::optional<DisplayBuffer>, MaxBuffers> buffers;
 struct Frame {
     std::uint32_t index;
@@ -55,13 +53,9 @@ bool ValidPose(const Pose& pose) {
 
 }
 
-Region RegionOf(std::uint32_t eye, bool monoscopic, std::uint32_t width, std::uint32_t targetWidth) {
+Region RegionOf(std::uint32_t eye, std::uint32_t width) {
     const auto half = static_cast<std::int32_t>(width / 2);
-    const auto target = static_cast<std::int32_t>(targetWidth);
-    if (!monoscopic) return {static_cast<std::int32_t>(eye) * half, static_cast<std::int32_t>(eye + 1) * half, target};
-    if (eye == 0) return {0, half, target};
-    const auto shift = static_cast<std::int32_t>(std::lround((TanOut - TanIn) / (TanOut + TanIn) * static_cast<float>(half)));
-    return {shift, half, static_cast<std::int32_t>(std::lround(static_cast<double>(target) * (half - shift) / half))};
+    return {static_cast<std::int32_t>(eye) * half, static_cast<std::int32_t>(eye + 1) * half};
 }
 
 Pose Combine(const Pose& parent, const Pose& child) {
@@ -71,15 +65,6 @@ Pose Combine(const Pose& parent, const Pose& child) {
     const float t[3] = {2.0f * (p[1] * v[2] - p[2] * v[1]), 2.0f * (p[2] * v[0] - p[0] * v[2]), 2.0f * (p[0] * v[1] - p[1] * v[0])};
     return {{parent.position[0] + v[0] + p[3] * t[0] + p[1] * t[2] - p[2] * t[1], parent.position[1] + v[1] + p[3] * t[1] + p[2] * t[0] - p[0] * t[2], parent.position[2] + v[2] + p[3] * t[2] + p[0] * t[1] - p[1] * t[0]},
             {p[3] * c[0] + p[0] * c[3] + p[1] * c[2] - p[2] * c[1], p[3] * c[1] - p[0] * c[2] + p[1] * c[3] + p[2] * c[0], p[3] * c[2] + p[0] * c[1] - p[1] * c[0] + p[2] * c[3], p[3] * c[3] - p[0] * c[0] - p[1] * c[1] - p[2] * c[2]}};
-}
-
-void SetMonoscopic(bool enabled) {
-    std::lock_guard lock(mutex);
-    if (monoscopic.exchange(enabled) != enabled) ++serial;
-}
-
-bool Monoscopic() {
-    return monoscopic;
 }
 
 void SetHeadPoses(const HeadPoses* poses) {
@@ -256,10 +241,6 @@ extern "C" bool AgcDriverHmdHeadPoses_nid_no_patch(float* out) {
         std::copy_n(all[i]->orientation, 4, out + i * 7 + 3);
     }
     return true;
-}
-
-extern "C" void AgcDriverHmdSetMonoscopic_nid_no_patch(bool enabled) {
-    AgcDriver::Hmd::SetMonoscopic(enabled);
 }
 
 extern "C" bool AgcDriverHmdController_nid_no_patch(std::uint32_t hand, AgcDriverHmdController* out) {

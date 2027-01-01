@@ -47,7 +47,6 @@ constexpr std::uint32_t Yellow = 0xff806000u;
 constexpr std::uint32_t Green = 0xff00ff00u;
 constexpr std::uint32_t Blue = 0xff204080u;
 constexpr std::uint32_t White = 0xffffffffu;
-constexpr std::uint32_t Cleared = 0u;
 constexpr std::array<VkExtent2D, 2> Extents{VkExtent2D{96, 48}, VkExtent2D{64, 80}};
 
 class GuestBlock {
@@ -81,13 +80,10 @@ private:
 };
 
 void RegionTests() {
-    Require(Hmd::RegionOf(0, false, 4000, 2000) == Hmd::Region{0, 2000, 2000}, "the left eye does not show the left half");
-    Require(Hmd::RegionOf(1, false, 4000, 1800) == Hmd::Region{2000, 4000, 1800}, "the right eye does not show the right half");
-    Require(Hmd::RegionOf(0, false, 4001, 2000) == Hmd::Region{0, 2000, 2000}, "an odd width moves the left eye");
-    Require(Hmd::RegionOf(1, false, 4001, 2000) == Hmd::Region{2000, 4000, 2000}, "an odd width moves the right eye");
-    Require(Hmd::RegionOf(0, true, 4000, 2000) == Hmd::Region{0, 2000, 2000}, "the left eye of a monoscopic picture is not the left half");
-    Require(Hmd::RegionOf(1, true, 4000, 2000) == Hmd::Region{642, 2000, 1358}, "the right eye of a monoscopic picture is not the shifted left half");
-    Require(Hmd::RegionOf(1, true, 4001, 1000) == Hmd::Region{642, 2000, 679}, "an odd width moves the right eye of a monoscopic picture");
+    Require(Hmd::RegionOf(0, 4000) == Hmd::Region{0, 2000}, "the left eye does not show the left half");
+    Require(Hmd::RegionOf(1, 4000) == Hmd::Region{2000, 4000}, "the right eye does not show the right half");
+    Require(Hmd::RegionOf(0, 4001) == Hmd::Region{0, 2000}, "an odd width moves the left eye");
+    Require(Hmd::RegionOf(1, 4001) == Hmd::Region{2000, 4000}, "an odd width moves the right eye");
 }
 
 std::uint64_t Shown() {
@@ -325,15 +321,6 @@ void CopyTests(AgcDriver::VulkanDevice& device, VkFormat format) {
     Require(device.HmdBlit(buffer, eyes, Extents, format), "the eye buffer is not copied");
     Expect(Read(context, eyes[0], Extents[0], format), Extents[0], 0, Extents[0].width - 1, Red, Yellow, "left eye");
     Expect(Read(context, eyes[1], Extents[1], format), Extents[1], 1, Extents[1].width - 1, Green, Blue, "right eye");
-
-    Hmd::SetMonoscopic(true);
-    Require(device.HmdBlit(buffer, eyes, Extents, format), "the monoscopic eye buffer is not copied");
-    Hmd::SetMonoscopic(false);
-    const auto shown = static_cast<std::uint32_t>(Hmd::RegionOf(1, true, Width, Extents[1].width).targetWidth);
-    Expect(Read(context, eyes[0], Extents[0], format), Extents[0], 0, Extents[0].width - 1, Red, Yellow, "left eye, monoscopic");
-    const auto mirrored = Read(context, eyes[1], Extents[1], format);
-    Expect(mirrored, Extents[1], 0, shown - 1, Red, Yellow, "right eye, monoscopic");
-    Expect(mirrored, Extents[1], shown, Extents[1].width, Cleared, Cleared, "right eye outside the monoscopic picture");
 
     auto linear = buffer;
     linear.tilingMode = 1;

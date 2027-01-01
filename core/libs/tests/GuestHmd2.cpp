@@ -555,7 +555,6 @@ void TestReprojection() {
     Require(cleared.size == Hmd2::ReprojectionBufferSize && cleared.align == Hmd2::ReprojectionBufferAlign,
             "clearing the positional setting did not restore the work-size answer");
     TestGatedCallsInsideReprojectionSession();
-    AgcDriverHmdSetMonoscopic_nid_no_patch(true);
     Require(sceHmd2ReprojectionTerminate() == 0, "terminate did not succeed");
     TestCallsWithoutReprojectionSession();
     Require(sceHmd2ReprojectionSetTiming(3000) == Hmd2::ReprojectionNotInitialized,
@@ -563,7 +562,6 @@ void TestReprojection() {
     Require(sceHmd2ReprojectionEnableVrMode(Hmd2::OutputMode89_91Hz) == Hmd2::ReprojectionNotInitialized,
             "enabling VR mode after terminate");
     Require(sceHmd2ReprojectionInitialize(&initParam, nullptr) == 0, "re-initialization after terminate");
-    Require(!AgcDriver::Hmd::Monoscopic(), "a new reprojection session kept the previous monoscopic setting");
     Require(state->outputMode == 0 && state->timingUs == Hmd2::ReprojectionTimingDefault,
             "the re-initialized state carries the default timing");
 }

@@ -28,12 +28,11 @@ inline constexpr float TanBottom = 1.32898104f;
 struct Region {
     std::int32_t sourceLeft;
     std::int32_t sourceRight;
-    std::int32_t targetWidth;
 
     bool operator==(const Region&) const = default;
 };
 
-Region RegionOf(std::uint32_t eye, bool monoscopic, std::uint32_t width, std::uint32_t targetWidth);
+Region RegionOf(std::uint32_t eye, std::uint32_t width);
 
 struct Pose {
     float position[3];
@@ -51,9 +50,6 @@ struct ShownFrame {
 };
 
 Pose Combine(const Pose& parent, const Pose& child);
-
-void SetMonoscopic(bool enabled);
-bool Monoscopic();
 
 bool RegisterBuffer(std::uint32_t index, const DisplayBuffer& buffer);
 void UnregisterBuffer(std::uint32_t index);
@@ -92,7 +88,6 @@ extern "C" bool AgcDriverHmdSubmit_nid_no_patch(std::uint32_t index, std::uint64
 extern "C" void AgcDriverHmdFlip_nid_no_patch(std::int32_t index, std::uint64_t frame);
 extern "C" void AgcDriverHmdSetVrMode_nid_no_patch(bool enabled);
 extern "C" void AgcDriverHmdWaitUnused_nid_no_patch();
-extern "C" void AgcDriverHmdSetMonoscopic_nid_no_patch(bool enabled);
 
 extern "C" bool AgcDriverHmdController_nid_no_patch(std::uint32_t hand, AgcDriverHmdController* out);
 extern "C" void AgcDriverHmdHaptic_nid_no_patch(std::uint32_t hand, float amplitude);
