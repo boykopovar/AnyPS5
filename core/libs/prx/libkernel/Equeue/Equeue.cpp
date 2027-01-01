@@ -251,25 +251,68 @@ void KernelEqueuePrivate::MeasureFiles(std::unique_lock<std::mutex>& lock, std::
         KernelEqueuePrivate& queue;
         std::unique_lock<std::mutex>& lock;
         const std::vector<std::pair<int, std::shared_ptr<void>>>& files;
-        ~Measuring() {
-            if (!lock.owns_lock()) {
-                lock.lock();
-            }
+        bool active = false;
+        TimedWait::ThreadExitCleanup exitCleanup;
+
+        Measuring(KernelEqueuePrivate& queue, std::unique_lock<std::mutex>& lock, const std::vector<std::pair<int, std::shared_ptr<void>>>& files)
+            : queue(queue), lock(lock), files(files) {}
+
+        ~Measuring() { Release(); }
+        Measuring(const Measuring&) = delete;
+        Measuring& operator=(const Measuring&) = delete;
+
+        void Activate() {
+            active = true;
+            exitCleanup.Register(&RemoveOnThreadExit, this);
+        }
+
+        void EraseLocked() {
             for (const auto& [file, owner] : files) {
-                queue.m_measuring.erase(std::find(queue.m_measuring.begin(), queue.m_measuring.end(), file));
+                const auto found = std::find(queue.m_measuring.begin(), queue.m_measuring.end(), file);
+                if (found != queue.m_measuring.end()) {
+                    queue.m_measuring.erase(found);
+                }
             }
             queue.m_measured.notify_all();
         }
+
+        void Release() {
+            if (!active) return;
+            TimedWait::DeliveryDeferral deferral;
+            if (!active) return;
+            exitCleanup.Unregister();
+            active = false;
+            if (!lock.owns_lock()) {
+                lock.lock();
+            }
+            EraseLocked();
+        }
+
+        static void RemoveOnThreadExit(void* raw) {
+            auto* self = static_cast<Measuring*>(raw);
+            if (!self->active) return;
+            self->active = false;
+            std::lock_guard guard(self->queue.m_mutex);
+            self->EraseLocked();
+        }
     };
-    for (const auto& [file, owner] : files) {
-        m_measuring.push_back(file);
+    Measuring measuring{*this, lock, files};
+    {
+        TimedWait::DeliveryDeferral deferral;
+        for (const auto& [file, owner] : files) {
+            m_measuring.push_back(file);
+        }
+        measuring.Activate();
+        lock.unlock();
     }
-    const Measuring measuring{*this, lock, files};
-    lock.unlock();
     for (const auto& [file, owner] : files) {
         measured.push_back(UnreadFileBytes(file));
     }
-    lock.lock();
+    {
+        TimedWait::DeliveryDeferral deferral;
+        lock.lock();
+        measuring.Release();
+    }
     for (std::size_t i = 0; i < files.size(); ++i) {
         *static_cast<UnreadFile*>(files[i].second.get()) = measured[i];
     }
@@ -320,6 +363,7 @@ void KernelEqueuePrivate::GatherInterests(WaitSet& wait, GuestSockets::WakerStat
 }
 
 void KernelEqueuePrivate::GatherWatched(WaitSet& wait, const std::shared_ptr<KernelEqueuePrivate>& queue, GuestSockets::WakerState* waker) {
+    TimedWait::DeliveryDeferral deferral;
     std::lock_guard lock(queue->m_mutex);
     if (queue->m_closed) {
         return;
@@ -330,6 +374,7 @@ void KernelEqueuePrivate::GatherWatched(WaitSet& wait, const std::shared_ptr<Ker
 }
 
 void KernelEqueuePrivate::ReleaseWatched(WaitSet& wait, GuestSockets::WakerState* waker) {
+    TimedWait::DeliveryDeferral deferral;
     for (const auto& queue : wait.queues) {
         std::lock_guard lock(queue->m_mutex);
         RemovePoller(queue->m_pollers, waker);
@@ -340,41 +385,106 @@ void KernelEqueuePrivate::ReleaseWatched(WaitSet& wait, GuestSockets::WakerState
 void KernelEqueuePrivate::WaitForDescriptors(std::unique_lock<std::mutex>& lock, std::uint64_t deadlineNanos) {
     GuestSockets::WakerState* const waker = GuestSockets::CurrentWaker();
     WaitSet wait;
-    GatherInterests(wait, waker, false);
-    if (wait.repoll) {
-        const std::uint64_t soon = TimedWait::NowNanos() + FileRepollNs;
-        if (deadlineNanos == 0 || deadlineNanos > soon) {
-            deadlineNanos = soon;
+    struct PollWaiter {
+        KernelEqueuePrivate& queue;
+        std::unique_lock<std::mutex>& lock;
+        WaitSet& wait;
+        GuestSockets::WakerState* waker;
+        bool active = false;
+        bool pollerAdded = false;
+        TimedWait::ThreadExitCleanup exitCleanup;
+
+        PollWaiter(KernelEqueuePrivate& queue, std::unique_lock<std::mutex>& lock, WaitSet& wait, GuestSockets::WakerState* waker)
+            : queue(queue), lock(lock), wait(wait), waker(waker) {}
+
+        ~PollWaiter() {
+            if (!active && !pollerAdded && wait.queues.empty()) {
+                return;
+            }
+            Release();
         }
+
+        PollWaiter(const PollWaiter&) = delete;
+        PollWaiter& operator=(const PollWaiter&) = delete;
+
+        void Activate() {
+            active = true;
+            exitCleanup.Register(&RemoveOnThreadExit, this);
+        }
+
+        void Release() {
+            TimedWait::DeliveryDeferral deferral;
+            if (active) {
+                exitCleanup.Unregister();
+                active = false;
+            }
+            if (lock.owns_lock()) {
+                if (pollerAdded) {
+                    RemovePoller(queue.m_pollers, waker);
+                    pollerAdded = false;
+                }
+                ReleaseWatched(wait, waker);
+            } else {
+                ReleaseWatched(wait, waker);
+                lock.lock();
+                if (pollerAdded) {
+                    RemovePoller(queue.m_pollers, waker);
+                    pollerAdded = false;
+                }
+            }
+            wait.held.clear();
+        }
+
+        static void RemoveOnThreadExit(void* raw) {
+            auto* self = static_cast<PollWaiter*>(raw);
+            if (!self->active) return;
+            self->active = false;
+            ReleaseWatched(self->wait, self->waker);
+            if (self->pollerAdded) {
+                std::lock_guard guard(self->queue.m_mutex);
+                RemovePoller(self->queue.m_pollers, self->waker);
+                self->pollerAdded = false;
+            }
+            self->wait.held.clear();
+        }
+    };
+    PollWaiter waiter{*this, lock, wait, waker};
+    {
+        TimedWait::DeliveryDeferral deferral;
+        GatherInterests(wait, waker, false);
+        if (wait.repoll) {
+            const std::uint64_t soon = TimedWait::NowNanos() + FileRepollNs;
+            if (deadlineNanos == 0 || deadlineNanos > soon) {
+                deadlineNanos = soon;
+            }
+        }
+        m_pollers.push_back(waker->weak_from_this());
+        waiter.pollerAdded = true;
+        waiter.Activate();
+        if (!wait.queues.empty()) {
+            PollEvents();
+            if (std::any_of(m_events.begin(), m_events.end(), [](const KernelEqueueEvent& event) { return event.enabled && event.triggered; })) {
+                waiter.Release();
+                return;
+            }
+            if (wait.nearestTimerNs != std::numeric_limits<uint64_t>::max()) {
+                const uint64_t nowMonotonic = MonotonicNs();
+                const uint64_t remainingNs = wait.nearestTimerNs > nowMonotonic ? wait.nearestTimerNs - nowMonotonic : 0;
+                const uint64_t timerDeadline = TimedWait::NowNanos() + std::clamp<uint64_t>(remainingNs, 1000, static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()) * 1000ULL);
+                deadlineNanos = deadlineNanos == 0 ? timerDeadline : std::min(deadlineNanos, timerDeadline);
+            }
+        }
+        lock.unlock();
     }
-    m_pollers.push_back(waker->weak_from_this());
-    if (!wait.queues.empty()) {
-        PollEvents();
-        if (std::any_of(m_events.begin(), m_events.end(), [](const KernelEqueueEvent& event) { return event.enabled && event.triggered; })) {
-            RemovePoller(m_pollers, waker);
-            ReleaseWatched(wait, waker);
-            return;
-        }
-        if (wait.nearestTimerNs != std::numeric_limits<uint64_t>::max()) {
-            const uint64_t nowMonotonic = MonotonicNs();
-            const uint64_t remainingNs = wait.nearestTimerNs > nowMonotonic ? wait.nearestTimerNs - nowMonotonic : 0;
-            const uint64_t timerDeadline = TimedWait::NowNanos() + std::clamp<uint64_t>(remainingNs, 1000, static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()) * 1000ULL);
-            deadlineNanos = deadlineNanos == 0 ? timerDeadline : std::min(deadlineNanos, timerDeadline);
-        }
-    }
-    lock.unlock();
+    TimedWait::DeliverDeferred();
     bool waited = false;
     try {
         waited = GuestSockets::WaitAny(wait.interests, deadlineNanos);
     } catch (...) {
-        ReleaseWatched(wait, waker);
-        lock.lock();
-        RemovePoller(m_pollers, waker);
+        waiter.Release();
         throw;
     }
-    ReleaseWatched(wait, waker);
-    lock.lock();
-    RemovePoller(m_pollers, waker);
+    waiter.Release();
     if (!waited) {
         m_cond.WaitUntil(lock, deadlineNanos);
     }
@@ -483,6 +593,11 @@ int KernelEqueuePrivate::CollectOncePerWait(KernelEvent* ev, int num) {
 }
 
 int KernelEqueuePrivate::GetTriggeredEvents(KernelEvent* ev, int num) {
+#ifndef _WIN32
+    struct DeliverAfterUnlock {
+        ~DeliverAfterUnlock() { TimedWait::DeliverDeferred(); }
+    } deliverAfterUnlock;
+#endif
     std::unique_lock lock(m_mutex);
     if (m_closed) {
         return SCE_KERNEL_ERROR_EBADF;
@@ -538,6 +653,11 @@ int KernelEqueuePrivate::WaitForEvents(KernelEvent* ev, int num, uint32_t micros
 }
 
 int KernelEqueuePrivate::WaitForEventsUntil(KernelEvent* ev, int num, std::uint64_t deadline) {
+#ifndef _WIN32
+    struct DeliverAfterUnlock {
+        ~DeliverAfterUnlock() { TimedWait::DeliverDeferred(); }
+    } deliverAfterUnlock;
+#endif
     std::unique_lock lock(m_mutex);
     if (m_closed) {
         return SCE_KERNEL_ERROR_EBADF;

@@ -18,6 +18,7 @@ struct DeferredLabel {
     std::size_t width;
     bool completion;
     std::array<std::byte, Capacity> bytes;
+    std::uint64_t issued = 0;
 };
 
 struct DeferredLabels {

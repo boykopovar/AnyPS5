@@ -773,9 +773,7 @@ static int PosixFailure(int error) {
     return -1;
 }
 
-static bool ExceedsTransferLimit(std::uint64_t bytes) {
-    return bytes > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
-}
+using File::ExceedsTransferLimit;
 
 static int PosixResult(int result) {
     return result < 0 ? PosixFailure(result & 0xffff) : result;
@@ -2437,11 +2435,11 @@ static int64_t KernelPwritev(int d, const KernelIovec* guestIov, int iovcnt, int
 #endif
 
 int64_t APS5_VABI sceKernelPread(int d, void* buf, size_t nbytes, int64_t offset) {
-    return File::RunKernelFileCall([&] { return KernelPread(d, buf, nbytes, offset); });
+    return File::RunKernelFileCall([&] { return ExceedsTransferLimit(nbytes) ? SceErrorFromErrno(GUEST_EINVAL) : KernelPread(d, buf, nbytes, offset); });
 }
 
 int64_t APS5_VABI sceKernelPwrite(int d, const void* buf, size_t nbytes, int64_t offset) {
-    return File::RunKernelFileCall([&] { return KernelPwrite(d, buf, nbytes, offset); });
+    return File::RunKernelFileCall([&] { return ExceedsTransferLimit(nbytes) ? SceErrorFromErrno(GUEST_EINVAL) : KernelPwrite(d, buf, nbytes, offset); });
 }
 
 int64_t APS5_VABI sceKernelReadv(int d, const KernelIovec* iov, int iovcnt) {
