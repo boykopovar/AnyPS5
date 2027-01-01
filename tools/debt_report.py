@@ -11,7 +11,7 @@ from typing import Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from check_conventions import DEBT, DEBT_CHANGES, DEBT_DIR, DEBT_LABELS, DEBT_TARGET, debt_labels
-from debt_fold import FoldError, debt_file, fold, parse, units
+from debt_fold import FoldError, debt_file, fold_origins, parse, units
 
 ROOT = Path(__file__).resolve().parent.parent
 SOURCES = {".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".inl", ".ipp"}
@@ -19,7 +19,8 @@ _TEST_SOURCES = SOURCES | {".py"}
 LINK = re.compile(r"\[([^\]]+)\]\((?:\.\./)+core/[^)#\s]+")
 TICKED = re.compile(r"`([a-z_][A-Za-z0-9_]*)`")
 WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
-SEPARATOR = re.compile(r",\s*|\s+and\s+|\s+or\s+")
+SEPARATOR = re.compile(r",\s*(?:(?:and|or)\s+)?|\s+(?:and|or|/)\s+")
+FUNCTION_NAME = re.compile(r"(?<![\w:])(?=\w*(?:_|[a-z][A-Z]))[A-Za-z_]\w*(?!\w|::)")
 TABLE_DELIMITER = re.compile(r"\|(?:[ \t]*:?-+:?[ \t]*\|)+")
 HELPER_SUFFIX = re.compile(r"_nid_(?:postfix|no_patch(?:_cut)?)$")
 _HELPER_SUFFIXES = ("_nid_postfix", "_nid_no_patch_cut", "_nid_no_patch")
@@ -34,15 +35,38 @@ GENERIC = {"int", "void", "char", "bool", "float", "double", "size_t", "ssize_t"
            "int8_t", "int16_t", "int32_t", "int64_t", "uint8_t", "uint16_t", "uint32_t", "uint64_t",
            "nullptr", "true", "false", "errno", "main", "this"}
 CLOSES = re.compile(r"Closes when:(.*)", re.S)
+SENTENCE_CHAR = r"(?:[^.]|\.(?!\s|$))"
+SENTENCE = SENTENCE_CHAR + "*"
+CLAUSE = r"(?:[^.;:]|[.:](?!\s|$))*"
+ON_CONSOLE = r"\b(?:PS5|console)\b"
+HOST_CONTRAST = re.compile(r"\b(?:but|while|whereas)\s+(?=(?:(?:the|a)\s+)?(?:host|Linux|Windows|macOS)\b)", re.I)
+MEASURED_ON_CONSOLE = re.compile(rf"\b(?:measured|measurement)\b{SENTENCE}{ON_CONSOLE}", re.I)
+NOT_MEASURED = (rf"(?:no|not|none|neither|nor|nothing|never|only|until|needs?|requires?|closes when)\b[^.,;:()]*\b(?:measured|measurement)\b{CLAUSE}{ON_CONSOLE}"
+                rf"|(?:measured|measurement)\b{CLAUSE}\b(?:not|nor) (?:on\b[^.,;:()]*|in |the |an? )?{ON_CONSOLE}"
+                r"|(?:no|not|without)(?: an?| new)? (?:PS5|console)[- ](?:measured|measurement)")
+OPEN_QUESTION = re.compile(r"\b(?:(?:is|are|was|were|stays?|remains?)(?: \w+)? (?:unknown|unverified|unmeasured|unchecked|untested|assumed|inferred)"
+                           r"|(?:is|are|was|were|has|have) not(?: been)? (?:known|verified|checked|tested|measured|swept|covered|compared|established)"
+                           r"|(?:is|are) not(?=[.;,])|(?:an unknown|unverified) (?:layout|signature|meaning)|argument unknown|may differ)\b", re.I)
+_CHECKED = r"(?:compared|run|checked|verified|confirmed|validated|tested|exercised|known|established)"
+NOT_CHECKED = (rf"(?:not|never|nor)(?: (?:yet|been|independently|separately|directly))* {_CHECKED}\b{CLAUSE}{ON_CONSOLE}"
+               rf"|(?:unchecked|unverified|untested|unconfirmed) (?:on|against|with) (?:a |the |any )?{ON_CONSOLE}"
+               rf"|(?:PS5|console)\b{CLAUSE}\b(?:is|are|remains?|has|have)(?: \w+)? (?:unverified|unchecked|unknown|unconfirmed|untested|not (?:been )?{_CHECKED})\b"
+               r"|(?:no|without)(?: \w+)? (?:PS5|console)(?: \w+)? (?:check|comparison|verification|validation|execution|run|test)s?\b")
+SIGNATURE_PHRASE = (r"(?=,| (?:and|or|of|for) )"
+                    r"(?:,? (?:and |or )?(?!(?:is|are|remains?|but|while|whereas)\b)(?:[\w-]+|`[\w-]+`)){1,5}")
+SIGNATURE = (rf"(?:signatures?|prototypes?)(?: (?:itself|themselves)|{SIGNATURE_PHRASE})?"
+             r" (?:are|is|remains?) (?:unknown|unverified)\b")
+PARAMETER_LIST = (rf"parameter lists?\b(?:(?!\b(?:known|verified|confirmed|but|while|whereas)\b){SENTENCE_CHAR})*\b"
+                  r"(?:(?:known,? )?but (?:(?:is|are|remains?|stays?) )?(?:still )?)?(?:unverified|unknown)\b")
 GPU_NAME = r"(?:an? )?(?:RADV|AMD|NVIDIA|Intel|MoltenVK|lavapipe|Radeon|RTX|GeForce|RDNA ?\d?|GCN)"
 CLOSERS = (
     ("gpu", re.compile(rf"\b(?:other (?:GPUs|drivers|devices|vendors)\b|fails on {GPU_NAME}|only (?:measured|tested|verified) on {GPU_NAME}|(?:not|never) (?:measured|tested|verified) on {GPU_NAME})")),
-    ("firmware", re.compile(r"\b(?:unknown signatures?\b|signatures?(?: and behaviou?r)? (?:are |is )?(?:unknown|unverified)\b|prototypes?(?: and behaviou?r)? (?:are |is )?(?:unknown|unverified)\b"
-                            r"|no credible prototype|parameter lists?\b[^.]*\b(?:unverified|unknown)\b|import[- ]resolution\b|declared without parameters\b|parameterless\b"
-                            r"|unidentified export\b|signature\b[^.]*\binferred from\b|meanings? (?:remain |are |is )?(?:unresolved|unknown)\b)", re.I)),
-    ("console", re.compile(r"\b(?:(?:measured|measurement)\b[^.]*\b(?:PS5|console)\b|unmeasured\b|not (?:been )?measured\b|unverified on (?:a |the )?(?:PS5|console)\b"
+    ("firmware", re.compile(rf"\b(?:unknown signatures?\b|{SIGNATURE}|signatures?(?: and behaviou?r)? (?:are |is )?(?:unknown|unverified)\b|prototypes?(?: and behaviou?r)? (?:are |is )?(?:unknown|unverified)\b"
+                            rf"|no credible prototype|{PARAMETER_LIST}|import[- ]resolution\b|declared without parameters\b|parameterless\b"
+                            rf"|unidentified export\b|signature\b{SENTENCE}\binferred from\b|meanings? (?:remain |are |is )?(?:unresolved|unknown)\b)", re.I)),
+    ("console", re.compile(rf"\b(?:{NOT_MEASURED}|unmeasured\b|not (?:been )?measured\b|{NOT_CHECKED}"
                            r"|(?:not|never) (?:confirmed|verified|checked) on (?:a |the )?(?:PS5|console|hardware)\b|nothing is checked on the console\b|no console\b"
-                           r"|console's\b[^.]*\b(?:not known|unknown|unverified)\b|(?:not known|unknown|unresolved|unverified)\b[^.]*\bon (?:a |the )?console\b"
+                           rf"|console's\b{SENTENCE}\b(?:not known|unknown|unverified)\b|(?:not known|unknown|unresolved|unverified)\b{SENTENCE}\bon (?:a |the )?console\b"
                            r"|measured in an emulator\b|neither documented nor measured\b|unverified console\b|uncited assumption\b)", re.I)),
     ("firmware", re.compile(r"\b(?:needs? (?:the |a )?(?:firmware|module|disassembly)\b|firmware (?:module )?readings?\b|from the firmware module\b|read from the module\b)", re.I)),
 )
@@ -59,6 +83,7 @@ class Entry:
     line: int
     section: Optional[str]
     text: str
+    source: str
 
 
 def _strip_helper(name):
@@ -101,7 +126,7 @@ def _undecodable(root):
 
 def entries(root, libraries=None):
     try:
-        folded, _ = fold(root, write=False)
+        folded, origins = fold_origins(root)
     except FoldError as error:
         message = re.sub(r"(?m)^(docs/dev/[^\s:]+\.md):", lambda match: f"{root / match.group(1)}:", str(error))
         raise ValueError(message) from error
@@ -119,6 +144,7 @@ def entries(root, libraries=None):
             raise ValueError(f"{path}: {error}") from error
         rel = path.relative_to(root).as_posix()
         items = units(text)
+        moved = origins.get(path.stem, {})
         section = None
         export_table = False
         for number, line in enumerate(text.split("\n"), 1):
@@ -131,24 +157,29 @@ def entries(root, libraries=None):
             elif export_table and TABLE_DELIMITER.fullmatch(line):
                 continue
             if number in items and (export_table or line.startswith("- ")):
-                found.append(Entry(rel, number, section, items[number]))
+                file, written = moved.get(number, (rel, number))
+                found.append(Entry(rel, number, section, items[number], f"{file}:{written}"))
     return found
 
 
-def subjects(text):
+def subjects(text, exported=frozenset()):
     if "](" not in text:
         return []
     found = []
     for label in LINK.findall(text):
-        found += [piece for piece in SEPARATOR.split(label.replace("`", "").strip()) if WORD.fullmatch(piece)]
+        for piece in SEPARATOR.split(label.replace("`", "").strip()):
+            if WORD.fullmatch(piece):
+                found.append(piece)
+            else:
+                found += [name for name in FUNCTION_NAME.findall(piece) if _strip_helper(name) in exported]
     return list(dict.fromkeys(found))
 
 
-def entry_names(text):
+def entry_names(text, exported=frozenset()):
     if text.startswith("| "):
         name = text.split("|", 2)[1].strip().strip("`")
         return [name] if name != "Unknown" and WORD.fullmatch(name) else []
-    found = subjects(text)
+    found = subjects(text, exported)
     if "`" in text:
         found += TICKED.findall(text)
     return [name for name in dict.fromkeys(found) if name not in GENERIC and not name.startswith(("lib", "_nid"))]
@@ -159,8 +190,10 @@ def closer(text):
     has_closes = index != -1
     scope = text[index + 12:] if has_closes else text
     for label, pattern in CLOSERS:
-        if pattern.search(scope):
-            return label
+        parts = HOST_CONTRAST.split(scope) if label == "console" else (scope,)
+        for part in parts:
+            if pattern.search(part) or label == "console" and MEASURED_ON_CONSOLE.search(part) and (has_closes or OPEN_QUESTION.search(part)):
+                return label
     if has_closes:
         return "title" if TITLE_CLOSE.search(scope) else "code"
     return "title" if (not scope.isascii() or "title" in scope.lower()) and TITLE_GAP.search(scope) else "code"
@@ -258,7 +291,7 @@ def _untested_names(names, words, exported=frozenset()):
 
 
 def untested(text, words, exported=frozenset()):
-    return _untested_names(entry_names(text), words, exported)
+    return _untested_names(entry_names(text, exported), words, exported)
 
 
 def _stale_cached(text, root, exists_cache):
@@ -310,9 +343,9 @@ def report(root, libraries=None):
     exists_cache = {}
     rows = []
     for entry in found_entries:
-        names = entry_names(entry.text)
+        names = entry_names(entry.text, exported)
         found, reason = _entry_labels(entry.text, root, words, exported, names, exists_cache)
-        rows.append({"file": entry.file, "line": entry.line, "section": entry.section, "names": names, "labels": found, "reason": reason})
+        rows.append({"file": entry.file, "line": entry.line, "source": entry.source, "section": entry.section, "names": names, "labels": found, "reason": reason})
     return rows
 
 
@@ -320,7 +353,7 @@ def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="backslashreplace")
-    parser = argparse.ArgumentParser(description="Label technical debt entries: who can close them (console, firmware, gpu, title or code), no-test when no test names what they name, stale? when they link a file that no longer exists, and the platforms they name. A Labels: trailer on an entry replaces the inferred labels of its family. A valid report exits 0 even when no entries match.")
+    parser = argparse.ArgumentParser(description="Label technical debt entries: who can close them (console, firmware, gpu, title or code), no-test when no test names what they name, stale? when they link a file that no longer exists, and the platforms they name. A Labels: trailer on an entry replaces the inferred labels of its family. Line numbers count the debt file with its pending fragments applied, as debt_fold.py --show prints it; where the entry is written now follows in brackets when that differs, and as source in the JSON. A valid report exits 0 even when no entries match.")
     parser.add_argument("libraries", nargs="*", help="debt file names without .md, such as libkernel or TechnicalDebt (default: all)")
     report_labels = {"stale?"} | {label for family in DEBT_LABELS.values() for label in family if label != "tested"}
     parser.add_argument("--label", action="append", choices=sorted(report_labels), default=[],
@@ -342,7 +375,8 @@ def main(argv=None):
             return 0
         for row in rows:
             reason = f" ({row['reason']})" if row["reason"] else ""
-            print(f"{row['file']}:{row['line']}: {', '.join(row['names'][:3]) or '-'}: {', '.join(row['labels'])}{reason}")
+            place = f" [{row['source']}]" if row["source"] != f"{row['file']}:{row['line']}" else ""
+            print(f"{row['file']}:{row['line']}: {', '.join(row['names'][:3]) or '-'}: {', '.join(row['labels'])}{reason}{place}")
         counts = Counter(label for row in rows for label in row["labels"])
         print(f"{len(rows)} entries: " + ", ".join(f"{count} {label}" for label, count in counts.most_common()))
         sys.stdout.flush()

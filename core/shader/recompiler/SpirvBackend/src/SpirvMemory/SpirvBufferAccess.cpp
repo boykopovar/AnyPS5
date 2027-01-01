@@ -219,6 +219,7 @@ std::uint32_t EmitLdsSharedU64Pointer(SpirvEmitterState& state, std::uint32_t in
 
 std::uint32_t DefineWorkgroupU32Array(SpirvEmitterState& state, const char* name, std::uint32_t count) {
     const auto elements = std::max(count, 1u);
+    state.workgroupArrayBytes += static_cast<std::uint64_t>(elements) * 4u;
     if (state.requirements.ldsSharedInt64Atomics) {
         const auto offset = state.nextWorkgroupOffset;
         state.nextWorkgroupOffset += elements * 4u;

@@ -145,6 +145,17 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertEqual(report["artifacts"][0]["artifact"], self.trace.name)
         self.assertEqual(report["errors"][0]["artifact"], broken.name)
 
+    def test_run_directory_with_recipe(self):
+        directory = self.folder / "run"
+        directory.mkdir()
+        report = directory / "anyps5-report.json"
+        report.write_bytes((FIXTURES / "stop-none.json").read_bytes())
+        recipe = directory / "anyps5-recipe.json"
+        run_id = json.loads(report.read_bytes())["run"]["id"]
+        recipe.write_text(json.dumps({"format": "anyps5-recipe", "version": 1, "run": {"id": run_id}}), encoding="utf8")
+        self.assertEqual(self.cli("analyze", directory), self.cli("analyze", report))
+        self.cli("analyze", recipe, code=3)
+
     def test_worker_totals(self):
         threads = [{"thread": "worker", "busy_ms_per_frame": i, "wait_ms_per_frame": i + 1} for i in (1, 3)]
         for area in ("cpu", "gpu"):
@@ -410,6 +421,18 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertEqual(result["comparability"], "incomparable")
         self.assertEqual(result["configuration_differences"]["window.spec"], ["summary_every 30", "frames 600:3"])
 
+    def test_compare_interval_build_state(self):
+        before, after = self.folder / "before.jsonl", self.folder / "after.jsonl"
+        env = dict(SUMMARY["env"], APS5_TRACE_SUMMARY_EVERY="30")
+        note = "Source tree state differs, the commit alone does not identify the build"
+        before.write_text(json.dumps(interval_line(0, 30, 20, 5, env=env)), encoding="utf8")
+        for dirty, expected in ((True, True), (None, True), (False, False)):
+            after.write_text(json.dumps(interval_line(30, 60, 22, 6, env=env, commit="def", dirty=dirty)), encoding="utf8")
+            result = self.cli("compare", before, after)
+            self.assertEqual(result["comparisons"][0]["configuration_differences"], {})
+            self.assertEqual(result["comparisons"][0]["comparability"], "unverified")
+            self.assertEqual(note in result["limitations"], expected)
+
     def test_summary_byte_order_mark(self):
         path = self.folder / "aps5-summary.jsonl"
         path.write_text(json.dumps(SUMMARY) + "\n", encoding="utf-8-sig")
@@ -545,6 +568,16 @@ class DiagnosticsTests(unittest.TestCase):
         item = self.cli("analyze", path, "--section", "gpu")["artifacts"][0]
         self.assertEqual(item["gpu"], {"descriptors": []})
 
+    def test_unrecorded_milestones_are_not_zero_presents(self):
+        uncovered = FIXTURES / "missing-metadata-gpu.json"
+        measured = FIXTURES / "zero-present.json"
+        item = self.cli("summary", uncovered)["artifacts"][0]
+        self.assertIsNone(item["outcome"]["framesPresented"])
+        self.assertIn("Milestone data was not collected", item["quality"]["unavailable"])
+        self.assertNotIn("startup", self.cli("guide", "--input", uncovered)["suggested_topics"])
+        self.assertEqual(self.cli("summary", measured)["artifacts"][0]["outcome"]["framesPresented"], 0)
+        self.assertIn("startup", self.cli("guide", "--input", measured)["suggested_topics"])
+
     def test_reports(self):
         path = FIXTURES / "stop-missing-function.json"
         data = json.loads(path.read_text(encoding="utf8"))
@@ -593,6 +626,28 @@ class DiagnosticsTests(unittest.TestCase):
                            ({"new": ["audio/a", 1], "no_longer_observed": None}, {"new": ["audio[redacted]", 1], "no_longer_observed": None})):
             self.assertEqual(engine.sanitize({"comparisons": [row]}), {"comparisons": [clean]})
 
+    def test_sanitize_keeps_repository_links(self):
+        links = {"debt": "docs/dev/debt/libSceUserService.md",
+                 "declaration": "core/libs/prx/libSceUserService/Export.cpp:12"}
+        for value in (*links.values(), "docs/dev/debt/libSceNet.md", "docs/dev/debt/libSceAjm.native.md",
+                      "core/libs/prx/libSceAjm.native/Export.cpp:7",
+                      "core/libs/prx/libkernel/SysExports.Mapper.cpp:9", "core/libs/prx/libSceHttp2/Cookies.cpp:3"):
+            self.assertEqual(engine.sanitize(value), value)
+        for value in ("core/libs/prx/libSceUserService/private.cpp", "docs/dev/debt/user_alice.md"):
+            self.assertEqual(engine.sanitize(value), "[redacted]")
+        for value in ("core/../private.cpp", "core/.private/file.cpp", "docs/private/alice.md",
+                      "docs/dev/debt/../private.md", "/home/private/docs/dev/debt/libSceNet.md"):
+            self.assertNotIn("private", engine.sanitize(value))
+            self.assertIn("[redacted]", engine.sanitize(value))
+        data = json.loads((FIXTURES / "stop-missing-function.json").read_text(encoding="utf8"))
+        data["missing"]["functions"] = [dict(library="libSceUserService", name="sceUserServiceGetEvent", calls=1)]
+        report = self.folder / "report.json"
+        report.write_text(json.dumps(data), encoding="utf8")
+        plain, clean = (self.cli("aggregate", report, "--full", *flags)["evidence"][0]["finding"]["evidence"]["links"]
+                        for flags in ((), ("--sanitize",)))
+        self.assertEqual(plain["debt"], links["debt"])
+        self.assertEqual(clean, plain)
+
     def test_sanitize_splits_the_category_of_comparison_findings_only_once(self):
         def compared(finding):
             return engine.sanitize({"comparisons": [{"comparability": "unverified", "new": [finding],
@@ -604,6 +659,34 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertEqual(compared("stop/" * 5000 + "crash"), "stop/stop[redacted]")
         self.assertEqual(compared("stop/" + "a" * 1000000), "stop/" + "a" * 1000000)
         self.assertEqual(engine.sanitize("written by alice.b+c@example.com today"), "written by [redacted]")
+
+    def test_sanitized_history_and_comparison_keep_finding_labels(self):
+        data = json.loads((FIXTURES / "stop-missing-function.json").read_text(encoding="utf8"))
+        functions = ("libSceNpTrophy!sceNpTrophyCreateContext", "libSceUserService!sceUserServiceGetEvent")
+        paths = []
+        for number, names in enumerate((functions, functions[1:], functions)):
+            data["run"]["id"] = f"{number:032x}"
+            data["missing"]["functions"] = [dict(zip(("library", "name"), name.split("!")), calls=1) for name in names]
+            paths.append(self.folder / f"{number}.json")
+            paths[-1].write_text(json.dumps(data), encoding="utf8")
+        data["truncated"]["functions"] = 1
+        data["run"]["id"] = f"{3:032x}"
+        data["missing"]["functions"] = []
+        partial = self.folder / "partial.json"
+        partial.write_text(json.dumps(data), encoding="utf8")
+        plain, clean = (self.cli("history", *paths, partial, *flags, code=7)["transitions"]
+                        for flags in ((), ("--sanitize",)))
+        self.assertEqual(clean, plain)
+        self.assertEqual(clean[1]["seen_again"], ["missing/" + functions[0]])
+        self.assertIn("missing/" + functions[1], clean[2]["unconfirmed"])
+        for files in (paths[:2], paths[1::-1], (FIXTURES / "stop-none.json", paths[1])):
+            plain, clean = (self.cli("compare", *files, *flags)["comparisons"][0] for flags in ((), ("--sanitize",)))
+            for key in ("new", "new_missing", "no_longer_observed", "no_longer_observed_missing"):
+                self.assertEqual(clean[key], plain[key])
+        private = {"label": "missing/password=private", "name": "password=private"}
+        safe = engine.sanitize({"transitions": [{"persistent": ["stop//home/private"]}],
+                                "comparisons": [{"new": [], "new_missing": [private]}]})
+        self.assertNotIn("private", json.dumps(safe))
 
     def test_summary_findings_keep_most_called_functions(self):
         data = json.loads((FIXTURES / "stop-missing-function.json").read_text(encoding="utf8"))
@@ -620,6 +703,9 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertEqual([item["subject"] for item in summary["findings"]][1:], [
             "libSceGnmDriver!sceGnmDrawIndexAuto", "libSceNpCommon!sceNpCommonFoo"])
         self.assertEqual(summary["omitted"], {"/findings": 3})
+        guide = self.cli("guide", "--input", path, "--top", "3")
+        self.assertEqual([row["id"] for row in guide["findings"]], [row["id"] for row in summary["findings"]])
+        self.assertEqual(guide["findings_omitted"], 3)
 
     def test_timeline_thread_filter_preserves_capture_window(self):
         events = [
@@ -647,6 +733,15 @@ class DiagnosticsTests(unittest.TestCase):
         result = self.cli("timeline", self.trace, "--thread", "presenter", "--output", filtered)
         self.assertEqual(result["status"], "complete")
         self.assertIn("0 recorded lost events", filtered.read_text(encoding="utf8"))
+
+    def test_timeline_preserves_fractional_slice_ends(self):
+        events = [{"ph": "X", "tid": 1, "name": "last", "ts": 20000.1, "dur": 1.1}]
+        self.trace.write_bytes(gzip.compress(json.dumps(events).encode()))
+        output = self.folder / "fractional.html"
+        self.assertEqual(self.cli("timeline", self.trace, "--output", output)["bars"], 1)
+        page = output.read_text(encoding="utf8")
+        self.assertIn("<title>last (", page)
+        self.assertNotIn("clipped", page)
 
     def test_timeline(self):
         output = self.folder / "page.html"
@@ -682,6 +777,27 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertEqual(result["runs"], 2)
         self.assertEqual(result["total_groups"], 2)
         self.assertEqual(len(result["errors"]), 2)
+
+    def test_audio_log_keeps_memory_without_matching_mappings(self):
+        log = self.folder / "run.log"
+        audio = "[audioout] port 1: device 3 did not drain in 200 ms\n"
+        empty = {"events": [], "omitted": 0, "operations": {}}
+        for lines, expected in ((audio + "[memory] map anon 0x100+0x20\n", empty), (audio, None)):
+            log.write_text(lines, encoding="utf8")
+            artifact = self.cli("analyze", log, "--address", "0x9000")["artifacts"][0]
+            self.assertEqual(artifact.get("memory"), expected)
+            self.assertIn("did not drain", artifact["audio"])
+
+    def test_aggregate_counts_duplicates_of_each_conflicting_report(self):
+        folder = self.folder / "reports"
+        folder.mkdir()
+        data = json.loads((FIXTURES / "stop-none.json").read_text(encoding="utf8"))
+        for index, calls in enumerate((2, 7, 7, 2)):
+            data["missing"]["functions"] = [dict(library="libSample", name="paint", calls=calls)]
+            (folder / f"{index}.json").write_text(json.dumps(data), encoding="utf8")
+        result = self.cli("aggregate", folder, code=7)
+        self.assertEqual(result["duplicates"], 2)
+        self.assertEqual((result["runs"], result["groups"], len(result["errors"])), (0, [], 1))
 
     def test_evidence_index(self):
         import diagnostic_history as history
@@ -1063,6 +1179,112 @@ summary['trace'] = f"aps5-trace-native123-{pid}.json.gz"
         with mock.patch.object(window, "start") as start:
             window.summary()
             start.assert_called_once_with("summary", str(self.trace))
+
+
+@unittest.skipUnless(os.environ.get("DIAGNOSTICS_GUI_TEST"), "requires a desktop")
+class DiagnosticsTableTests(unittest.TestCase):
+    def setUp(self):
+        import diagnostics_gui as gui
+        root = gui.tk.Tk()
+        root.withdraw()
+        self.addCleanup(root.destroy)
+        with mock.patch.object(gui.Window, "start"):
+            self.window = gui.Window(root)
+        root.update_idletasks()
+
+    def test_gui_sort_full_values(self):
+        window = self.window
+        window.report = {"findings": [dict(subject=name, evidence={"detail": "x" * 500 + name})
+                                      for name in ("Bravo", "Alpha")]}
+        window.populate()
+        tree = window.table
+        first, second = tree.get_children()
+        self.assertEqual(tree.set(first, "evidence"), tree.set(second, "evidence"))
+        window.sort(tree, "evidence")
+        self.assertEqual(tree.get_children(), (second, first))
+        window.sort(tree, "evidence")
+        self.assertEqual(tree.get_children(), (first, second))
+
+    def test_gui_filter_text(self):
+        window = self.window
+        window.tools = [dict(name="Inspector", description=r'Samples\Résumé "One"', status="available")]
+        window.report = {"findings": [dict(id="hidden", subject="paint", evidence={"calls": 42})]}
+        for query, tree in ((r"samples\résumé", window.extra), ('Résumé "one"', window.extra),
+                            ("'calls': 42", window.table), ("hidden", window.table)):
+            with self.subTest(query=query):
+                window.filter.set(query)
+                self.assertEqual(len(tree.get_children()), 1)
+        window.filter.set("unmatched")
+        self.assertFalse(window.table.get_children() or window.extra.get_children())
+
+    def test_gui_filter_keeps_sort(self):
+        window = self.window
+        names = ["item B", "item C", "item A", "other"]
+        window.report = {"findings": [dict(subject=name) for name in names]}
+        window.tools = [dict(name=name, status="available") for name in names]
+        window.populate()
+        window.sort(window.table, "subject")
+        window.sort(window.extra, "name")
+        window.sort(window.extra, "name")
+        for query in ("item", ""):
+            window.filter.set(query)
+            expected = sorted(name for name in names if query in name)
+            self.assertEqual([window.table.set(k, "subject") for k in window.table.get_children()], expected)
+            self.assertEqual([window.extra.set(k, "name") for k in window.extra.get_children()], expected[::-1])
+
+    def test_gui_filter_keeps_selection(self):
+        window = self.window
+        rows = [dict(subject=name, id=i) for i, name in enumerate(("paint", "resize", "paint"))]
+        window.report = {"findings": rows}
+        window.populate()
+        window.tabs.select(1)
+        tree = window.table
+        _, hidden, chosen = tree.get_children()
+        tree.selection_set(hidden, chosen)
+        tree.focus(chosen)
+        window.filter.set("paint")
+        self.assertEqual(window.selection(), [rows[2]])
+        self.assertIs(tree.data[tree.focus()], rows[2])
+        window.filter.set("")
+        self.assertEqual(window.selection(), [rows[2]])
+        window.report = {"findings": [row.copy() for row in rows]}
+        window.populate()
+        self.assertEqual(window.selection(), [])
+        self.assertFalse(tree.focus())
+
+    def test_gui_row_details(self):
+        window = self.window
+        window.tools = [dict(name=name, status="available") for name in ("first", "second")]
+        window.populate()
+        tree = window.extra
+        first, second = tree.get_children()
+        for i, region in enumerate(("heading", "nothing", "cell"), 1):
+            with self.subTest(region=region), mock.patch.object(tree, "identify_region", return_value=region), \
+                    mock.patch.object(tree, "identify_row", return_value=second if region == "cell" else ""):
+                window.tabs.select(3)
+                tree.selection_set(first)
+                for stamp in (i * 1000, i * 1000 + 100):
+                    tree.event_generate("<ButtonPress-1>", x=5, y=5, time=stamp)
+                    tree.event_generate("<ButtonRelease-1>", x=5, y=5, time=stamp + 20)
+                self.assertEqual(window.tabs.index("current"), 2 if region == "cell" else 3)
+                if region == "cell":
+                    self.assertEqual(json.loads(window.details.get("1.0", "end")), [window.tools[1]])
+
+    def test_gui_reports_shortened_details(self):
+        window = self.window
+        row = dict(name="sample", status="output", value="")
+        padding = 250000 - len(json.dumps([row], indent=2))
+        for extra in (0, 1):
+            with self.subTest(extra=extra):
+                row["value"] = "é" * (padding + extra)
+                window.tools = [row]
+                window.populate()
+                window.tabs.select(3)
+                window.extra.selection_set(window.extra.get_children())
+                window.show_selection()
+                full = json.dumps([row], indent=2, ensure_ascii=False)
+                notice = "Showing the first 250,000 of 250,001 characters.\n\n" if extra else ""
+                self.assertEqual(window.details.get("1.0", "end-1c"), notice + full[:250000])
 
 
 if __name__ == "__main__":

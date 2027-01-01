@@ -797,6 +797,9 @@ void EraseMappings(std::uintptr_t start, std::uintptr_t end) {
     auto it = g_directMappings.lower_bound(start);
     if (it != g_directMappings.begin() && std::prev(it)->second.end > start) --it;
     if (it == g_directMappings.end() || it->first >= end) return;
+#if defined(__linux__)
+    GuestWriteWatch::GuestWriteWatchHandOverWrites_nid_postfix(start, end - start);
+#endif
     const auto headPhys = it->second.phys + (start - it->first);
     if (it->first < start) SplitPhysicalSpan(headPhys);
     const auto& [lastBase, last] = *std::prev(g_directMappings.lower_bound(end));
@@ -2959,6 +2962,28 @@ bool DirectMemoryUse(const std::uintptr_t* bounds, std::size_t count, std::uint6
     return true;
 }
 
+bool DirectMemoryTypeTotals(int* types, std::uint64_t* bytes, std::size_t capacity, std::size_t* count) {
+    std::vector<std::pair<int, std::uint64_t>> totals;
+    std::int64_t offset = 0;
+    std::int64_t start = 0;
+    std::int64_t end = 0;
+    int type = 0;
+    while (offset < static_cast<std::int64_t>(DIRECT_MEMORY_SIZE) && DirectMemoryFind(offset, true, &start, &end, &type)) {
+        const auto found = std::find_if(totals.begin(), totals.end(), [type](const auto& total) { return total.first == type; });
+        if (found != totals.end()) found->second += static_cast<std::uint64_t>(end - start);
+        else totals.emplace_back(type, static_cast<std::uint64_t>(end - start));
+        offset = end;
+    }
+    std::sort(totals.begin(), totals.end());
+    *count = totals.size();
+    if (totals.size() > capacity) return false;
+    for (std::size_t index = 0; index < totals.size(); ++index) {
+        types[index] = totals[index].first;
+        bytes[index] = totals[index].second;
+    }
+    return true;
+}
+
 bool DirectMemoryAliased(std::uintptr_t address, std::size_t bytes) {
     const auto end = address + bytes;
     std::lock_guard lock(g_directLock);
@@ -2972,6 +2997,32 @@ bool DirectMemoryAliased(std::uintptr_t address, std::size_t bytes) {
         if (MappingsSharingPhys(phys, phys + (last - first)).size() > 1) return true;
     }
     return false;
+}
+
+std::size_t DirectMemoryAliases(std::uintptr_t address, std::size_t bytes, DirectMemoryAlias* aliases, std::size_t capacity) {
+    const auto end = address + bytes;
+    std::size_t count = 0;
+    std::lock_guard lock(g_directLock);
+    auto it = g_directMappings.upper_bound(address);
+    if (it != g_directMappings.begin()) --it;
+    for (; it != g_directMappings.end() && it->first < end; ++it) {
+        if (it->second.end <= address) continue;
+        const auto low = std::max<std::uintptr_t>(address, it->first);
+        const auto high = std::min<std::uintptr_t>(end, it->second.end);
+        const auto phys = it->second.phys + (low - it->first);
+        const auto physEnd = phys + (high - low);
+        for (const auto base : MappingsSharingPhys(phys, physEnd)) {
+            if (base == it->first) continue;
+            const auto& other = g_directMappings.at(base);
+            if (other.backing != it->second.backing) continue;
+            const auto first = std::max<std::uint64_t>(phys, other.phys);
+            const auto last = std::min<std::uint64_t>(physEnd, other.phys + (other.end - base));
+            if (first >= last) continue;
+            if (count < capacity) aliases[count] = {low + (first - phys), base + (first - other.phys), static_cast<std::size_t>(last - first)};
+            ++count;
+        }
+    }
+    return count;
 }
 
 void UnmapDirectMemoryRange(int64_t start, size_t len) {
