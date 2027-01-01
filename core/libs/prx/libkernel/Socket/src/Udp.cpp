@@ -1109,6 +1109,7 @@ bool QueryPipe(int descriptor, const char* function, ACCESS_MASK& access, PipeLo
         const auto handle = WindowsDescriptorHandle_nid_no_patch(descriptor);
         if (handle == INVALID_HANDLE_VALUE || GetFileType(handle) != FILE_TYPE_PIPE) return false;
         if (QueryPipeHandle(handle, function, access, pipe)) return true;
+        if (WindowsDescriptorHandle_nid_no_patch(descriptor) != handle || GetFileType(handle) != FILE_TYPE_PIPE) return false;
     }
     throw std::runtime_error(std::string(function) + ": querying pipe descriptor " + std::to_string(descriptor) + " failed");
 }
