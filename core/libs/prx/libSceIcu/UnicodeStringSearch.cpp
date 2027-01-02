@@ -10,6 +10,7 @@
 
 #include "prx/libSceIcu/UnicodeStringSearch.hpp"
 #include "prx/libSceIcu/GuestUnicodeString.hpp"
+#include "prx/libSceIcu/include/LegacyExports.hpp"
 #include "prx/libSceIcu/Utf16Search.hpp"
 #include <algorithm>
 #include <cstdint>
@@ -50,6 +51,14 @@ std::int32_t APS5_VABI _ZNK6icu_6813UnicodeString11lastIndexOfEPKDsii_nid_postfi
     const char16_t* array = text.getBuffer();
     const char16_t* match = u_strFindLast_nid_postfix(array + start, text.length() - start, source, sourceLength);
     return match ? static_cast<std::int32_t>(match - array) : -1;
+}
+
+bool APS5_VABI _ZNK6icu_6813UnicodeStringeqERKS0__nid_postfix(const Icu::UnicodeString* self, const Icu::UnicodeString* other) {
+    return Read(self, __func__) == Read(other, __func__);
+}
+
+bool APS5_VABI _ZNK6icu_6813UnicodeStringneERKS0__nid_postfix(const Icu::UnicodeString* self, const Icu::UnicodeString* other) {
+    return Read(self, __func__) != Read(other, __func__);
 }
 
 std::int32_t APS5_VABI _ZNK6icu_6813UnicodeString11lastIndexOfERKS0__nid_postfix(const Icu::UnicodeString* self,

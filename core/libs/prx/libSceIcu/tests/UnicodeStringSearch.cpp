@@ -1,4 +1,5 @@
 #include "prx/libSceIcu/UnicodeStringSearch.hpp"
+#include "prx/libSceIcu/include/LegacyExports.hpp"
 #include "prx/libSceIcu/tests/RecoveredSignatureChecks.hpp"
 #include "tests/GuardedBuffer.hpp"
 #include "unicode/unistr.h"
@@ -97,6 +98,16 @@ void SpecialStrings() {
     const icu::UnicodeString text(u"abc");
     icu::UnicodeString bogus;
     bogus.setToBogus();
+    constexpr auto equal = _ZNK6icu_6813UnicodeStringeqERKS0__nid_postfix;
+    constexpr auto different = _ZNK6icu_6813UnicodeStringneERKS0__nid_postfix;
+    const icu::UnicodeString same(u"abc");
+    const icu::UnicodeString embedded(u"abc\0x", 5);
+    Require(equal(Guest(text), Guest(same)));
+    Require(!different(Guest(text), Guest(same)));
+    Require(!equal(Guest(text), Guest(embedded)));
+    Require(different(Guest(embedded), Guest(text)));
+    Require(equal(Guest(bogus), Guest(bogus)));
+    Require(different(Guest(text), Guest(bogus)));
     Require(LastText(Guest(text), Guest(bogus)) == -1);
     Require(LastTextIn(Guest(text), Guest(bogus), 0, 3) == -1);
     icu::UnicodeString open(u"abc");
