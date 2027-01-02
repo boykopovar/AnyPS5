@@ -1413,6 +1413,52 @@ void CheckNestedRollbackCaret() {
     Require(sceImeClose_nid_postfix() == 0, "close after nested rollback");
 }
 
+int32_t APS5_VABI RestoreAfterCaretChange(char16_t* outText, uint32_t* outTextLength, const char16_t* sourceText,
+                                          uint32_t sourceTextLength) {
+    const std::u16string_view text(sourceText, sourceTextLength);
+    if (text == u"a\rZa\n\r\nb" || text == u"a\rZ\n\r\nba") {
+        Caret caret{};
+        caret.index = 3;
+        Require(sceImeSetCaret(&caret) == 0, "place the caret after Z inside the filter");
+    }
+    Require(sceImeUpdate(Record) == 0, "process nested input after setting the caret");
+    const std::u16string_view restored = text == u"a\rZ\n\r\nb" ? u"a\rZa\n\r\nb" : u"a\rZ\n\r\nb";
+    std::memcpy(outText, restored.data(), restored.size() * sizeof(char16_t));
+    *outTextLength = static_cast<uint32_t>(restored.size());
+    return 0;
+}
+
+void CheckNestedRollbackAfterCaretChange() {
+    Buffers buffers;
+    Param param = MakeParam(buffers, 16);
+    param.option = 1;
+    param.filter = reinterpret_cast<ImeTextFilter>(&RestoreAfterCaretChange);
+    Require(sceImeOpen_nid_postfix(&param, nullptr) == 0, "open for nested rollback after setting the caret");
+    Drain();
+    Require(sceImeSetText(u"a\rZ\n\r\nb", 7) == 0, "set separated and paired breaks");
+    Caret caret{};
+    caret.index = 3;
+    Require(sceImeSetCaret(&caret) == 0, "start after Z");
+    Publish(ImeHostInputKind::Text, "a");
+    Publish(ImeHostInputKind::Delete);
+    Publish(ImeHostInputKind::Backspace);
+    Publish(ImeHostInputKind::Right);
+    const auto events = Drain();
+    ImeKeyboardView view;
+    Require(ImeReadKeyboardView_nid_postfix(view) && view.text == u"a\rZ\n\r\nb" && view.caret == 4,
+            "nested rollback restores the text and places the host caret after LF");
+    Require(events.size() == 3, "rollback must correct the guest caret after setting it in a filter");
+    RequireCaretSteps({events[0], events[1]}, 2, 2);
+    RequireCaretSteps({events[2]}, 1, 1);
+    caret.index = 7;
+    Require(sceImeSetCaret(&caret) == 0, "start at the end");
+    Publish(ImeHostInputKind::Text, "a");
+    Require(Drain().empty(), "setting the caret inside a filter needs no extra steps");
+    Require(ImeReadKeyboardView_nid_postfix(view) && view.text == u"a\rZ\n\r\nb" && view.caret == 3,
+            "rollback keeps the explicit caret after Z");
+    Require(sceImeClose_nid_postfix() == 0, "close after nested rollback with a caret change");
+}
+
 void CheckNestedEraseAtJoinedBreak() {
     Buffers buffers;
     Param param = MakeParam(buffers, 16);
@@ -1820,6 +1866,7 @@ int main() {
     CheckRefusedFilterKeepsNestedCommit();
     CheckNestedEraseAtJoinedBreak();
     CheckNestedRollbackCaret();
+    CheckNestedRollbackAfterCaretChange();
     CheckStaleOuterFilterAfterNestedCommit();
     CheckHostEvents();
     CheckMultilineHostNavigation();

@@ -336,6 +336,14 @@ void MoveCaretOutOfCrLf(const std::u16string& text, std::uint32_t& caret) {
     if (caret > 0 && caret < text.size() && text[caret - 1] == u'\r' && text[caret] == u'\n') --caret;
 }
 
+void ReconcileReportedCaret(Session& session) {
+    const auto reported = session.reportedCaret;
+    if (session.filterDepth == 0 && reported != session.caret) {
+        if (reported > session.caret) QueueCaretSteps(session, CaretMoveLeft, reported - session.caret);
+        else QueueCaretSteps(session, CaretMoveRight, session.caret - reported);
+    }
+}
+
 void RestoreRefusedFilteredEdit(Session& session, const std::u16string& oldText, std::uint32_t oldCaret,
                                 std::uint32_t tentativeCaret, std::uint32_t currentCaret) {
     const std::int64_t navigated =
@@ -346,11 +354,7 @@ void RestoreRefusedFilteredEdit(Session& session, const std::u16string& oldText,
     session.caret = static_cast<std::uint32_t>(restored);
     if (navigated != 0) MoveCaretOutOfCrLf(session.text, session.caret);
     NormalizeCaret(session);
-    const auto reported = session.reportedCaret;
-    if (session.filterDepth == 0 && reported != session.caret) {
-        if (reported > session.caret) QueueCaretSteps(session, CaretMoveLeft, reported - session.caret);
-        else QueueCaretSteps(session, CaretMoveRight, session.caret - reported);
-    }
+    ReconcileReportedCaret(session);
 }
 
 bool CommitFilteredEdit(Session& session, const std::u16string* filtered, const std::u16string& oldText,
@@ -1226,6 +1230,7 @@ int APS5_VABI sceImeSetCaret(const Caret* caret) {
     if (localCaret.index > g_session->text.size()) return ErrorInvalidParam;
     g_session->caret = localCaret.index;
     NormalizeCaret(*g_session);
+    g_session->reportedCaret = std::min(g_session->caret, static_cast<std::uint32_t>(g_session->committedText.size()));
     RefreshProjectedAfterMutation(*g_session);
     ++g_session->revision;
     return 0;
@@ -1352,6 +1357,7 @@ int APS5_VABI sceImeUpdate(EventHandler handler) {
                     if (g_session->committedRevision == sessionCommittedRevision && g_session->text == filterText) {
                         g_session->text = filterOldText;
                         NormalizeCaret(*g_session);
+                        ReconcileReportedCaret(*g_session);
                     }
                     const bool nestedCommit = g_session->revision == sessionRevision;
                     ReconcileOneShotShift(*g_session, filterOneShotShift, filterShiftEpoch,
