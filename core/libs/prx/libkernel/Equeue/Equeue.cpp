@@ -887,45 +887,54 @@ int KernelEqueuePrivate::DeleteEvent(uintptr_t ident, int16_t filter, const std:
 }
 
 void KernelEqueuePrivate::RemoveDescriptorEvents(uintptr_t ident) {
-#ifndef _WIN32
-    struct DeliverAfterUnlock {
-        ~DeliverAfterUnlock() { TimedWait::DeliverDeferred(); }
-    } deliverAfterUnlock;
-#endif
-    std::unique_lock lock(m_mutex);
-    {
-        TimedWait::DeliveryDeferral deferral;
-        bool removed = false;
-        for (auto it = m_events.begin(); it != m_events.end();) {
-            if (it->event.ident != ident || (it->event.filter != EVFILT_READ && it->event.filter != EVFILT_WRITE && it->event.filter != EVFILT_VNODE)) {
-                ++it;
-                continue;
-            }
-            if (it->filter.deleteEventFunc != nullptr) {
-                auto owner = it->filter.owner;
-                it->filter.deleteEventFunc(m_handle, &*it);
-            }
-            it = m_events.erase(it);
-            removed = true;
-        }
-        if (removed) {
-            WakePollers();
-        }
-        if (std::find(m_measuring.begin(), m_measuring.end(), static_cast<int>(ident)) == m_measuring.end()) {
-            lock.unlock();
-            return;
-        }
-    }
-    struct WaitLock {
-        std::unique_lock<std::mutex>& inner;
+    struct WaitStateLock {
+        std::mutex& mutex;
         int ident;
-        void lock() { inner.lock(); }
-        void unlock() {
-            inner.unlock();
-            if (const auto hook = g_measureWaitEnteredForTests.load(std::memory_order_acquire)) hook(ident);
+        bool waiting = false;
+#ifndef _WIN32
+        std::optional<TimedWait::DeliveryDeferral> deferral{};
+#endif
+        void lock() {
+#ifndef _WIN32
+            deferral.emplace();
+#endif
+            mutex.lock();
         }
-    } waitLock{lock, static_cast<int>(ident)};
-    m_measured.Wait(waitLock, [&] { return std::find(m_measuring.begin(), m_measuring.end(), static_cast<int>(ident)) == m_measuring.end(); });
+        void unlock() {
+            mutex.unlock();
+#ifndef _WIN32
+            deferral.reset();
+            TimedWait::DeliverDeferred();
+#endif
+            if (waiting) {
+                waiting = false;
+                if (const auto hook = g_measureWaitEnteredForTests.load(std::memory_order_acquire)) hook(ident);
+            }
+        }
+    };
+    WaitStateLock waitState{m_mutex, static_cast<int>(ident)};
+    std::unique_lock<WaitStateLock> lock(waitState);
+    bool removed = false;
+    for (auto it = m_events.begin(); it != m_events.end();) {
+        if (it->event.ident != ident || (it->event.filter != EVFILT_READ && it->event.filter != EVFILT_WRITE && it->event.filter != EVFILT_VNODE)) {
+            ++it;
+            continue;
+        }
+        if (it->filter.deleteEventFunc != nullptr) {
+            auto owner = it->filter.owner;
+            it->filter.deleteEventFunc(m_handle, &*it);
+        }
+        it = m_events.erase(it);
+        removed = true;
+    }
+    if (removed) {
+        WakePollers();
+    }
+    if (std::find(m_measuring.begin(), m_measuring.end(), static_cast<int>(ident)) == m_measuring.end()) {
+        return;
+    }
+    waitState.waiting = true;
+    m_measured.Wait(lock, [&] { return std::find(m_measuring.begin(), m_measuring.end(), static_cast<int>(ident)) == m_measuring.end(); });
 }
 
 void KernelEqueuePrivate::WakeReadWaiters(uintptr_t ident) {

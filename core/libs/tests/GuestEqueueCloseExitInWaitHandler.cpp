@@ -222,6 +222,40 @@ void TestMeasureExit() {
     Check(sceKernelDeleteEqueue(eq) == 0, "delete equeue");
 }
 
+void TestCloseDeletedExit() {
+    TempFile file("anyps5-equeue-close-deleted-exit");
+    ResetFlags(file.fd);
+    KernelEqueue eq = 0;
+    Check(sceKernelCreateEqueue(&eq, "close deleted exit") == 0, "create equeue");
+    const std::weak_ptr<KernelEqueuePrivate> weak = EqueuePin_nid_postfix(eq);
+    Check(!weak.expired(), "pin equeue");
+    Check(sceKernelAddReadEvent(eq, file.fd, 1, nullptr) == 0, "add read event");
+    EqueueMeasureFileEnteredForTests_nid_no_patch(&MeasureHook);
+    EqueueMeasureWaitEnteredForTests_nid_no_patch(&MeasureWaitHook);
+
+    Worker measurer, exitingCloser;
+    measurer.eq = exitingCloser.eq = eq;
+    measurer.fd = exitingCloser.fd = file.fd;
+
+    Check(scePthreadCreate(&measurer.thread, nullptr, Measurer, &measurer, "measurer") == 0, "create measurer");
+    Await(measurer.started, "measurer did not start");
+    Await(measureEntered, "measurer did not enter MeasureFiles");
+    EqueueMeasureFileEnteredForTests_nid_no_patch(nullptr);
+
+    Check(scePthreadCreate(&exitingCloser.thread, nullptr, Closer, &exitingCloser, "exiting closer") == 0, "create exiting closer");
+    Await(exitingCloser.started, "exiting closer did not start");
+    AwaitCount(measureWaitEntered, 1, "exiting closer did not enter m_measured wait");
+    EqueueMeasureWaitEnteredForTests_nid_no_patch(nullptr);
+    Check(!exitingCloser.done.load(), "exiting closer returned during measure");
+
+    Check(sceKernelDeleteEqueue(eq) == 0, "delete equeue while closer waits");
+    RaiseAndExit(exitingCloser.thread, exitingCloser.done, "handler did not run in deleted-queue close wait");
+    measureMayExit.store(true);
+    Await(measurer.done, "measurer did not finish after deleted-queue close exit");
+    Check(scePthreadJoin(measurer.thread, nullptr) == 0, "join measurer");
+    Check(weak.expired(), "deleted equeue was not destroyed after exiting closer");
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -232,6 +266,7 @@ int main(int argc, char** argv) {
     const std::string_view mode = argc > 1 ? std::string_view(argv[1]) : std::string_view("all");
     if (mode == "all" || mode == "close_exit") TestCloseExit();
     if (mode == "all" || mode == "measure_exit") TestMeasureExit();
+    if (mode == "all" || mode == "close_deleted_exit") TestCloseDeletedExit();
     Check(sceKernelRemoveExceptionHandler(SigUsr1) == 0, "remove handler");
     return 0;
 }
