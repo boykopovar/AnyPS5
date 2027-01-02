@@ -7960,9 +7960,8 @@ std::uint64_t StorageTexture::EightBitWrites() {
     return eightBitWrites().load(std::memory_order_acquire);
 }
 
-std::shared_ptr<StorageTexture> StorageTexture::FindPending(std::uint64_t address, std::uint64_t bytes, bool newest) {
+StorageTexture* StorageTexture::registeredPending(std::uint64_t address, std::uint64_t bytes, bool newest) {
     auto& pending = Pending();
-    std::lock_guard lock(pending.mutex);
     StorageTexture* exact = nullptr;
     StorageTexture* containing = nullptr;
     const auto recorded = [](StorageTexture& texture) {
@@ -7976,7 +7975,7 @@ std::shared_ptr<StorageTexture> StorageTexture::FindPending(std::uint64_t addres
         if (texture->descriptor.baseAddress != address || texture->guestBytes < bytes) continue;
         if (!texture->pendingOverlapsRange(address, static_cast<std::size_t>(bytes))) continue;
         if (texture->guestBytes == bytes) {
-            if (!newest) return texture->weak_from_this().lock();
+            if (!newest) return texture;
             if (exact == nullptr || recorded(*exact) <= recorded(*texture)) exact = texture;
             continue;
         }
@@ -7984,8 +7983,13 @@ std::shared_ptr<StorageTexture> StorageTexture::FindPending(std::uint64_t addres
         // shorter) is served by the chain's image; CanCopyFrom then checks the geometry.
         if (containing == nullptr) containing = texture;
     }
-    if (exact != nullptr) return exact->weak_from_this().lock();
-    return containing != nullptr ? containing->weak_from_this().lock() : nullptr;
+    return exact != nullptr ? exact : containing;
+}
+
+std::shared_ptr<StorageTexture> StorageTexture::FindPending(std::uint64_t address, std::uint64_t bytes, bool newest) {
+    std::lock_guard lock(Pending().mutex);
+    auto* texture = registeredPending(address, bytes, newest);
+    return texture != nullptr ? texture->weak_from_this().lock() : nullptr;
 }
 
 bool StorageTexture::IsPendingAlias(const StorageTexture& pending) const {
@@ -8734,7 +8738,7 @@ bool StorageTexture::ScanPending(std::span<PendingQuery> queries) {
         if (pending.textures.MayOverlap(query.begin, bytes)) {
             for (const auto* texture : pending.textures) {
                 if (!texture->pendingOverlapsRange(query.begin, bytes)) continue;
-                if (query.found == nullptr && texture->descriptor.baseAddress == query.begin && texture->guestBytes >= bytes) query.found = texture;
+                if (query.found == nullptr && texture->descriptor.baseAddress == query.begin && texture->guestBytes >= bytes) query.found = registeredPending(query.begin, bytes, true);
                 if (texture != query.except) query.overlaps = true;
             }
         }

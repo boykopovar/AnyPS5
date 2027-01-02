@@ -993,6 +993,7 @@ private:
     // The pending images FlushPending(address, bytes) would store (not the one a Refresh validates,
     // a pending unit inside the range), kept alive across the caller's use.
     static std::vector<std::shared_ptr<StorageTexture>> overlappingPending(std::uint64_t address, std::size_t bytes);
+    static StorageTexture* registeredPending(std::uint64_t address, std::uint64_t bytes, bool newest);
     static bool blocksKept(std::span<const std::shared_ptr<StorageTexture>> images, std::uint64_t address, std::size_t bytes);
     // Under GuestMemory::GpuMutex, after blocksKept approved the access: the layers a write-back for
     // it would select (see writeBack; every pending one of an image no consumer proved current for

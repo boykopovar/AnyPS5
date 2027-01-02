@@ -1104,6 +1104,23 @@ void KeepRowsOfEveryImage(AgcDriver::VulkanDevice& device, const RowOrder& order
     Require(storedTexels() == stores * LoadThreads, "memory holds " + std::to_string(storedTexels()) + " of " + std::to_string(stores * LoadThreads) + " stored texels" + name);
 }
 
+void ScanNamesNewestPendingImage(AgcDriver::VulkanDevice& device) {
+    constexpr std::uint32_t swizzle = 27;
+    constexpr std::size_t bytes = 4u * Block;
+    const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(AllocateWatched(bytes)));
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const QueuedRead queued(address, bytes);
+    std::lock_guard gpuLock(AgcDriver::GuestMemory::GpuMutex());
+    for (const std::uint32_t format : {22u, 20u, 22u}) {
+        static_cast<void>(RunRow(device, StoreDepthCode, address, 256u, 256u, swizzle, format, 0u));
+        const auto newest = AgcDriver::Graphics::StorageTexture::FindPending(address, bytes, true);
+        Require(newest != nullptr && newest->Descriptor().format == format, "the newest pending image is not the one of format " + std::to_string(format));
+        AgcDriver::Graphics::StorageTexture::PendingQuery query{address, address + bytes, nullptr, nullptr, false};
+        static_cast<void>(AgcDriver::Graphics::StorageTexture::ScanPending(std::span(&query, 1)));
+        Require(query.overlaps && query.found == newest.get(), "a scan does not name the newest pending image, the one of format " + std::to_string(format));
+    }
+}
+
 void ResizedDrawAfterPlainStore(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, const Surface& any, std::uint32_t slice) {
     constexpr VkExtent2D extent{256, 256};
     constexpr VkExtent2D narrower{255, 256};
@@ -1408,6 +1425,7 @@ int main(int argc, char** argv) {
             }
         }
         for (const auto& order : RowOrders()) KeepRowsOfEveryImage(*device, order);
+        ScanNamesNewestPendingImage(*device);
         if (std::getenv("APS5_NO_HOST_IMPORT") != nullptr) {
             for (const std::uint32_t slice : {0u, 1u}) {
                 for (const std::uint32_t reads : {0u, 1u, 2u}) Require(StencilStoreBehindQueuedRead(*device, shaders, depth, slice, reads), "no CPU store came before read " + std::to_string(reads) + " of the stencil plane of slice " + std::to_string(slice));
