@@ -16,6 +16,34 @@ from test_ab_split import log, plan_log
 
 
 class AbCsvTests(unittest.TestCase):
+    def test_phase_export_keeps_unfinished_rows_and_distinguishes_zero_from_missing(self):
+        lines = plan_log(["A", "B"], False, 1, {})
+        lines.append("[ab] phase A 2 begins at present 180 (t 70.000 s): APS5_NO_BARRIER_BATCH set\n")
+        result = ab_split.split(lines)
+        result["phases"][0]["metrics"]["sample"] = 0.0
+        rows = list(csv.DictReader(io.StringIO(ab_split_csv.render(result, phase_rows=True), newline="")))
+        sample_rows = [row for row in rows if row["metric"] == "sample"]
+        self.assertEqual([(row["arm"], row["phase_index"], row["value"]) for row in sample_rows],
+                         [("A", "0", "0.0"), ("B", "1", ""), ("A", "2", "")])
+        unfinished = next(row for row in sample_rows if row["phase_index"] == "2")
+        self.assertEqual(unfinished["end_present"], "")
+        self.assertEqual(unfinished["settled_present"], "")
+
+    def test_phase_export_cli_and_spreadsheet_safe_mode_are_opt_in(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "capture.txt"
+            lines = plan_log(["A", "B"], False, 1, {})
+            lines.append("[ab] phase A 2 begins at present 180 (t 70.000 s): APS5_NO_BARRIER_BATCH set\n")
+            path.write_text("".join(lines), encoding="utf-8")
+            tool = Path(ab_split_csv.__file__)
+            result = subprocess.run([sys.executable, str(tool), str(path), "--phases", "--spreadsheet-safe"],
+                                    capture_output=True, text=True, encoding="utf-8", timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            rows = list(csv.DictReader(io.StringIO(result.stdout, newline="")))
+            self.assertIn("arm", rows[0])
+            self.assertEqual(rows[-1]["phase_index"], "2")
+            self.assertEqual(rows[-1]["end_present"], "")
+
     def test_metrics_and_noise_reuse_the_existing_producer(self):
         result = ab_split.split(log(), ["0x1000"], ["staging-in"])
         rows = list(csv.DictReader(io.StringIO(ab_split_csv.render(result), newline="")))
