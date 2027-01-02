@@ -1111,6 +1111,8 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
     overrideNoCull = renderOverride.disableCull;
     overrideNoDepthTest = renderOverride.disableDepthTest;
     overrideDepthWrite = renderOverride.forceDepthWrite;
+    const bool alternateAlpha = SplitsAlternateAlpha(state);
+    Require(!alternateAlpha || !state.countsSamples || !ShadersCountSamples(shaders), "shader sample counting with a split second color channel is not implemented");
     PerformanceTimer timing("Vulkan.GraphicsPipeline");
     if (!prebuilding) pipelinesConstructed.fetch_add(1, std::memory_order_relaxed);
     if (!prebuilding && buildingRequest) pipelinesConstructedForRequests.fetch_add(1, std::memory_order_relaxed);
@@ -1385,7 +1387,6 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
         const VkSampleMask sampleMask = HostSampleMask(state);
         if (PartialSampleMask(state) && UniformSampleMask(state) && !SampleMaskInShader(state, sampleOrder, context.staticSampleMaskStopsShading)) samples.pSampleMask = &sampleMask;
         VkPipelineColorBlendStateCreateInfo blend{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
-        const bool alternateAlpha = SplitsAlternateAlpha(state);
         std::vector<VkPipelineColorBlendAttachmentState> firstChannels(state.blends.begin(), state.blends.end());
         std::vector<VkPipelineColorBlendAttachmentState> secondChannels(state.blends.begin(), state.blends.end());
         for (const auto& merged : state.colors) {
