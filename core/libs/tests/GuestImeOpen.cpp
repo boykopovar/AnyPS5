@@ -1417,6 +1417,10 @@ int32_t APS5_VABI UpdateOnJoinedBreak(char16_t* outText, uint32_t* outTextLength
     }
     if (text == u"a\r\n\r\nb") text = u"a\rZ\n\r\nb";
     if (text == u"ab\r\nb") text.remove_prefix(2);
+    if (text == u"abc\r\ny") {
+        g_nestedUpdateRc = sceImeUpdate(Record);
+        text = u"abc\ny";
+    }
     std::memcpy(outText, text.data(), text.size() * sizeof(char16_t));
     *outTextLength = static_cast<uint32_t>(text.size());
     return 0;
@@ -1498,6 +1502,43 @@ void CheckNestedRollbackAfterCaretChange() {
     Require(ImeReadKeyboardView_nid_postfix(view) && view.text == u"a\rZ\n\r\nb" && view.caret == 3,
             "rollback keeps the explicit caret after Z");
     Require(sceImeClose_nid_postfix() == 0, "close after nested rollback with a caret change");
+}
+
+void CheckDiscardedCrInsertion() {
+    Buffers buffers;
+    Param param = MakeParam(buffers, 16);
+    param.option = 1;
+    param.filter = reinterpret_cast<ImeTextFilter>(&UpdateOnJoinedBreak);
+    Require(sceImeOpen_nid_postfix(&param, nullptr) == 0, "open for discarded insertion");
+    Drain();
+    for (const auto move : {ImeHostInputKind::Right, ImeHostInputKind::Left}) {
+        Require(sceImeSetText(u"abc\ny", 5) == 0, "set text with LF");
+        Caret caret{};
+        caret.index = 3;
+        Require(sceImeSetCaret(&caret) == 0, "place caret before LF");
+        g_nestedUpdateRc = -1;
+        Publish(ImeHostInputKind::Text, "\r");
+        Publish(move);
+        const auto events = Drain();
+        Require(g_nestedUpdateRc == 0, "navigate during filter");
+        const bool left = move == ImeHostInputKind::Left;
+        const uint32_t index = left ? 2 : 4;
+        ImeKeyboardView view;
+        Require(ImeReadKeyboardView_nid_postfix(view) && view.text == u"abc\ny" && view.caret == index,
+                "discarded CR preserves one navigation step");
+        if (left) {
+            Require(events.size() == 3, "compensate the two steps across tentative CRLF");
+            RequireCaretSteps({events[0], events[1]}, 1, 2);
+            RequireCaretSteps({events[2]}, 2, 1);
+        } else {
+            RequireCaretSteps(events, 2, 1);
+        }
+        Publish(ImeHostInputKind::Text, "X");
+        const auto marker = Drain();
+        Require(marker.size() == 1, "only the marker updates text");
+        RequireText(marker[0], EventUpdateText, left ? u"abXc\ny" : u"abc\nXy", index + 1, index, 1);
+    }
+    Require(sceImeClose_nid_postfix() == 0, "close after discarded insertion");
 }
 
 void CheckNestedEraseAtJoinedBreak() {
@@ -1905,6 +1946,7 @@ int main() {
     CheckTextFilter();
     CheckRefusedFilterKeepsCaret();
     CheckRefusedFilterKeepsNestedCommit();
+    CheckDiscardedCrInsertion();
     CheckNestedEraseAtJoinedBreak();
     CheckNestedRollbackCaret();
     CheckNestedRollbackAfterCaretChange();

@@ -364,9 +364,10 @@ bool CommitFilteredEdit(Session& session, const std::u16string* filtered, const 
                         std::uint32_t oldCaret, std::uint32_t tentativeCaret, std::uint32_t editCaret) {
     const std::uint32_t currentCaret = session.caret;
     const bool erased = session.text.size() < oldText.size();
+    const auto rollbackOrigin = editCaret < tentativeCaret && currentCaret < editCaret ? editCaret : tentativeCaret;
     if (filtered) {
         if (!TextDestinationsWritable(session, filtered->size() + 1)) {
-            RestoreRefusedFilteredEdit(session, oldText, oldCaret, tentativeCaret, currentCaret);
+            RestoreRefusedFilteredEdit(session, oldText, oldCaret, rollbackOrigin, currentCaret);
             return false;
         }
         session.text = *filtered;
@@ -374,11 +375,11 @@ bool CommitFilteredEdit(Session& session, const std::u16string* filtered, const 
         NormalizeCaret(session);
     }
     if (session.text == oldText) {
-        RestoreRefusedFilteredEdit(session, oldText, oldCaret, tentativeCaret, currentCaret);
+        RestoreRefusedFilteredEdit(session, oldText, oldCaret, rollbackOrigin, currentCaret);
         return true;
     }
     if (!SyncBuffers(session)) {
-        RestoreRefusedFilteredEdit(session, oldText, oldCaret, tentativeCaret, currentCaret);
+        RestoreRefusedFilteredEdit(session, oldText, oldCaret, rollbackOrigin, currentCaret);
         return false;
     }
     MoveCaretOutOfCrLf(session.text, session.caret, erased ? CaretMoveLeft : CaretMoveRight);
