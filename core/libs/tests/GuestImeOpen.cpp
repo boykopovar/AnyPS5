@@ -1368,6 +1368,61 @@ int32_t APS5_VABI NestedCommitFilter(char16_t* outText, uint32_t* outTextLength,
     return StripXFilter(outText, outTextLength, sourceText, sourceTextLength);
 }
 
+int32_t APS5_VABI UpdateOnJoinedBreak(char16_t* outText, uint32_t* outTextLength, const char16_t* sourceText,
+                                      uint32_t sourceTextLength) {
+    std::u16string_view text(sourceText, sourceTextLength);
+    if (text == u"a\r\nb" || text == u"a\r\n\r\nb" || text == u"ab\r\nb") g_nestedUpdateRc = sceImeUpdate(Record);
+    if (text == u"a\r\n\r\nb") text = u"a\rZ\n\r\nb";
+    if (text == u"ab\r\nb") text.remove_prefix(2);
+    std::memcpy(outText, text.data(), text.size() * sizeof(char16_t));
+    *outTextLength = static_cast<uint32_t>(text.size());
+    return 0;
+}
+
+void CheckNestedEraseAtJoinedBreak() {
+    Buffers buffers;
+    Param param = MakeParam(buffers, 16);
+    param.option = 1;
+    param.filter = reinterpret_cast<ImeTextFilter>(&UpdateOnJoinedBreak);
+    Require(sceImeOpen_nid_postfix(&param, nullptr) == 0, "open for nested erase");
+    Drain();
+    for (const auto second : {ImeHostInputKind::Backspace, ImeHostInputKind::Delete}) {
+        Require(sceImeSetText(u"a\rZ\nb", 5) == 0, "set separated CR and LF");
+        Caret caret{};
+        caret.index = 3;
+        Require(sceImeSetCaret(&caret) == 0, "set caret after Z");
+        g_nestedUpdateRc = -1;
+        Publish(ImeHostInputKind::Backspace);
+        Publish(second);
+        const auto events = Drain();
+        Require(g_nestedUpdateRc == 0 && events.size() == 1, "only the nested erase commits");
+        if (second == ImeHostInputKind::Backspace) RequireText(events[0], EventUpdateText, u"\r\nb", 0, 0, -1);
+        else RequireText(events[0], EventUpdateText, u"ab", 1, 1, -2);
+    }
+    Require(sceImeSetText(u"a\rZ\n\r\nb", 7) == 0, "set separated and paired breaks");
+    Caret caret{};
+    caret.index = 3;
+    Require(sceImeSetCaret(&caret) == 0, "set caret before refused erase");
+    g_nestedUpdateRc = -1;
+    Publish(ImeHostInputKind::Backspace);
+    Publish(ImeHostInputKind::Right);
+    Drain();
+    Require(g_nestedUpdateRc == 0, "nested navigation ran");
+    Publish(ImeHostInputKind::Text, "X");
+    Drain();
+    Require(std::u16string(buffers.text) == u"a\rZ\nX\r\nb", "rollback preserves the adjacent CRLF");
+    Require(sceImeSetText(u"ab\rZ\nb", 6) == 0, "set text before filtered removal");
+    caret.index = 4;
+    Require(sceImeSetCaret(&caret) == 0, "set caret before filtered removal");
+    g_nestedUpdateRc = -1;
+    Publish(ImeHostInputKind::Backspace);
+    Publish(ImeHostInputKind::Left);
+    const auto filtered = Drain();
+    Require(g_nestedUpdateRc == 0 && !filtered.empty(), "nested navigation before filtering");
+    RequireText(filtered.back(), EventUpdateText, u"\r\nb", 0, 0, -3);
+    Require(sceImeClose_nid_postfix() == 0, "close after nested erase");
+}
+
 void CheckStaleOuterFilterAfterNestedCommit() {
     const OuterFilterResult cases[] = {
         OuterFilterResult::StripToOldText,
@@ -1702,6 +1757,7 @@ int main() {
     CheckTextFilter();
     CheckRefusedFilterKeepsCaret();
     CheckRefusedFilterKeepsNestedCommit();
+    CheckNestedEraseAtJoinedBreak();
     CheckStaleOuterFilterAfterNestedCommit();
     CheckHostEvents();
     CheckMultilineHostNavigation();
