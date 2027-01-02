@@ -487,6 +487,13 @@ auto& PadReplay() {
     return *replay;
 }
 
+std::optional<std::uint64_t> firstPadReadAt;
+
+void StartPadRecording(std::uint64_t now) {
+    PadReplay().first.Start(now);
+    if (!firstPadReadAt) firstPadReadAt = now;
+}
+
 void ApplyRecording(PadData& data, std::uint64_t now) {
     static std::optional<std::uint64_t> recordedAt;
     auto& [player, replayPath] = PadReplay();
@@ -518,6 +525,7 @@ void ApplyRecording(PadData& data, std::uint64_t now) {
     }
     if (recordedAt && now < *recordedAt) return;
     recordedAt = now;
+    now = std::max(now, *firstPadReadAt);
     const Pad::RecordedState state{data.buttons, {data.left_stick_x, data.left_stick_y, data.right_stick_x, data.right_stick_y}, {data.analog_buttons_l2, data.analog_buttons_r2}};
     if (writer->Active()) writer->Record(now, state);
     if (!reported) return;
@@ -628,7 +636,7 @@ void Pad::ReadState(int port, PadData& data) {
     if (slot.lastReadAt != 0) slot.readInterval = now - slot.lastReadAt;
     slot.lastReadAt = now;
     if (port == 0 && !withdrawn) {
-        PadReplay().first.Start(now);
+        StartPadRecording(now);
         if (!InjectedCommands().Empty()) {
             const auto delivered = forwardedAt;
             for (const auto& change : InjectedCommands().PendingTransitions(now)) {
@@ -666,7 +674,7 @@ int Pad::Read(PadData* data, int num, int port) {
         FillWithdrawnData(data[0], slot);
         return 1;
     }
-    if (port == 0) PadReplay().first.Start(now);
+    if (port == 0) StartPadRecording(now);
     if (slot.queue.empty()) {
         if (hasCommands) {
             const auto changes = InjectedCommands().TakeTransitions(now);

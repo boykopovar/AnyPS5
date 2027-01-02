@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <numbers>
 #include <string_view>
 
@@ -32,6 +33,7 @@ constexpr ExpiryCase Cases[] = {
 
 std::uint64_t nowUs = 1000000;
 unsigned failures = 0;
+std::string_view expectedReport;
 
 void Publish(std::uint32_t buttons, std::uint8_t r2 = 0, std::uint8_t l2 = 0, bool intercepted = false, int port = 0) {
     PadInputState state;
@@ -56,6 +58,8 @@ void Expect(const char* name, std::uint32_t buttons, unsigned r2 = 0, unsigned l
 }
 
 void CheckReplayOrigin() {
+    const auto* path = std::getenv("APS5_PAD_RECORD");
+    if (!path || !*path) expectedReport = "APS5_PAD_RECORDING 1\n0 4000 128 128 128 128 0 0\n150 0 128 128 128 128 0 0\n";
     Publish(Circle);
     nowUs += 300000;
     Publish(0);
@@ -75,6 +79,10 @@ void CheckReplayOrigin() {
     if (Pad::Read(samples, 8) != 2 || samples[0].buttons != Cross || samples[1].buttons != 0) {
         ++failures;
         std::fprintf(stderr, "buffered input lost the replay release boundary\n");
+    }
+    if (!expectedReport.empty()) {
+        ++failures;
+        std::fprintf(stderr, "missing recorded input at the replay boundary\n");
     }
 }
 
@@ -743,8 +751,16 @@ void CheckTouchpad() {
 }
 
 extern "C" std::uint64_t APS5_VABI sceKernelGetProcessTime() { return nowUs; }
-extern "C" bool LibcRunReportEnabled_nid_no_patch() noexcept { return false; }
-extern "C" void LibcRunReportPadInput_nid_no_patch(const char*, unsigned long long) noexcept {}
+extern "C" bool LibcRunReportEnabled_nid_no_patch() noexcept { return !expectedReport.empty(); }
+extern "C" void LibcRunReportPadInput_nid_no_patch(const char* text, unsigned long long size) noexcept {
+    const std::string_view chunk(text, static_cast<std::size_t>(size));
+    if (!expectedReport.starts_with(chunk)) {
+        ++failures;
+        std::fprintf(stderr, "unexpected recorded input: %.*s", static_cast<int>(chunk.size()), text);
+        return;
+    }
+    expectedReport.remove_prefix(chunk.size());
+}
 
 int main(int argc, char** argv) {
     Pad::Initialize();
