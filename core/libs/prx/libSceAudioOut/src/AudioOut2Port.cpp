@@ -276,7 +276,7 @@ static bool MarkBufferReused(const AudioOut2Port& setter) {
     if (setter.data == nullptr) return false;
     bool shared = false;
     for (auto& port : g_ports) {
-        if (!port.used || port.context != setter.context) continue;
+        if (!port.used) continue;
         for (auto& queued : port.queuedData) {
             if (queued.data != setter.data) continue;
             queued.reused = true;
