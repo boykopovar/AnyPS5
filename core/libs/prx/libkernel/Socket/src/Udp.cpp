@@ -237,19 +237,18 @@ struct Socket : KernelSocketPoll::NativeOwner {
 #endif
 };
 #ifdef _WIN32
-bool StreamIdle(const Socket& socket) {
+bool ReceiveIdle(const Socket& socket) {
     WSAPOLLFD entry{};
     entry.fd = socket.value;
     entry.events = POLLRDNORM;
     sockaddr_storage peer{};
     socklen_t size = sizeof(peer);
-    return WSAPoll(&entry, 1, 0) == 0 && ::getpeername(socket.value, reinterpret_cast<sockaddr*>(&peer), &size) == 0;
+    return WSAPoll(&entry, 1, 0) == 0 && (socket.type != 1 || ::getpeername(socket.value, reinterpret_cast<sockaddr*>(&peer), &size) == 0);
 }
 template <typename TReceive>
 auto ReceiveInOrder(const Socket& socket, TReceive receive) {
-    if (socket.type != 1) return receive();
     const std::lock_guard order(socket.receiveOrder);
-    if (!StreamIdle(socket)) return receive();
+    if (!ReceiveIdle(socket)) return receive();
     WSASetLastError(WSAEWOULDBLOCK);
     return decltype(receive()){-1};
 }
@@ -257,7 +256,7 @@ auto ReceiveInOrder(const Socket& socket, TReceive receive) {
 template <typename TReceive>
 auto CountReceive(const Socket& socket, int flags, TReceive receive) {
 #ifdef _WIN32
-    if ((flags & GuestPeek) != 0) return receive();
+    if ((flags & GuestPeek) != 0) return ReceiveInOrder(socket, receive);
     ArrivalCount::Transfer transfer(socket.arrivals);
     const auto result = ReceiveInOrder(socket, receive);
     EdgeWatch::RunRaceHook();
