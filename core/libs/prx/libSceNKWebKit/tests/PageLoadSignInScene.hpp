@@ -76,10 +76,25 @@ struct SignInScene : NetworkScene {
     }
 
     std::string Visit(const std::string& address, std::deque<SignInAnswer> given = {}) {
+        return Summary(std::move(given), [&] { LoadURL(address); });
+    }
+
+    std::string VisitAgain(decltype(&WKPageReload) reload, std::deque<SignInAnswer> given = {}) {
+        return Summary(std::move(given), [&] { reload(page); });
+    }
+
+    std::string VisitItem(int offset, std::deque<SignInAnswer> given = {}) {
+        WKPageTerminate(page);
+        RunUntilIdle();
+        return Summary(std::move(given), [&] { WKPageGoToBackForwardListItem(page, WKBackForwardListGetItemAtIndex(WKPageGetBackForwardList(page), offset)); });
+    }
+
+    std::string Summary(std::deque<SignInAnswer> given, const std::function<void()>& load) {
         Take();
         answers = std::move(given);
         server->TakeRequests();
-        const auto reached = RunURL(address);
+        load();
+        const auto reached = Wait();
         Require(answers.empty());
         std::string summary;
         for (std::size_t start = 1, end = 0; end != std::string::npos; start = end + 1) {
@@ -87,12 +102,15 @@ struct SignInScene : NetworkScene {
             const auto line = reached.substr(start, reached.find(" | ", start) - start);
             if (line.starts_with("sign ") || line.starts_with("fail ") || line == "redirect") summary += line + "\n";
         }
-        return summary + Requests() + TitleOf(*this);
+        lastRequests = server->TakeRequests();
+        return summary + TextOfRequests(lastRequests) + TitleOf(*this);
     }
 
-    static std::string Requests() {
+    static std::string Requests() { return TextOfRequests(server->TakeRequests()); }
+
+    static std::string TextOfRequests(const std::vector<std::string>& requests) {
         std::string text;
-        for (const auto& request : server->TakeRequests()) {
+        for (const auto& request : requests) {
             const auto target = request.find(' ') + 1;
             text += request.substr(target, request.find(" HTTP/") - target);
             for (const auto* const name : {"Authorization", "Proxy-Authorization"}) {
@@ -113,6 +131,7 @@ struct SignInScene : NetworkScene {
     }
 
     std::deque<SignInAnswer> answers;
+    std::vector<std::string> lastRequests;
     std::vector<const void*> kept;
     std::string asked;
     bool maySignIn = true;

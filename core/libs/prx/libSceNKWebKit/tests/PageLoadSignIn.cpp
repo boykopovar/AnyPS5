@@ -39,6 +39,59 @@ void TestKeptLogin() {
     RequireText(SignInScene::Requests(), "/one/b.html" + Known() + "\n");
 }
 
+void TestReloads() {
+    const std::string path = "k/a.html", plain = "/k/a.html\n", known = "/k/a.html" + Known() + "\n", question = AskedIn(path, "k");
+    const auto requireHeader = [](const SignInScene& scene, const char* name, const std::string& value, std::size_t count) {
+        Require(scene.lastRequests.size() == count);
+        for (const auto& request : scene.lastRequests) RequireText(LineOf(request, name), value);
+    };
+    for (const bool isKept : {true, false}) {
+        const Store store;
+        SignInScene scene(store.Get());
+        const auto use = Use("name", "word", isKept ? 1 : 0);
+        const auto answers = isKept ? std::deque<SignInAnswer>{} : std::deque{use};
+        const auto again = (isKept ? "" : question + plain) + known + "In";
+        const auto serve = [&] {
+            if (isKept) server->Serve(path, {PageOf("<title>In</title>")});
+            else ServeRefused(path, "k");
+        };
+        ServeRefused(path, "k");
+        RequireText(scene.Visit(path, {use}), question + plain + known + "In");
+        requireHeader(scene, "Cache-Control", "-", 2);
+        const auto requireVisit = [&](const auto& visit, const char* header) {
+            serve();
+            RequireText(visit(), again);
+            requireHeader(scene, "Cache-Control", header, isKept ? 1 : 2);
+        };
+        const bool sendsMore = Program() >= ProgramSdk::Sdk900;
+        requireVisit([&] { return scene.VisitAgain(&WKPageReload, answers); }, "-");
+        requireVisit([&] { return scene.Visit(path, answers); }, "max-age=0");
+        requireVisit([&] { return scene.VisitAgain(&WKPageReloadFromOrigin, answers); }, sendsMore ? "no-cache" : "-");
+        requireVisit([&] { return scene.Visit(path, answers); }, "no-cache");
+        scene.Visit("a.html");
+        serve();
+        RequireText(scene.VisitItem(-1, answers), again);
+        scene.VisitItem(1);
+        serve();
+        RequireText(scene.VisitItem(-1, answers), again);
+    }
+
+    const Store store;
+    SignInScene scene(store.Get());
+    ServeRefused(path, "k", 2);
+    RequireText(scene.Visit(path, {&Reject}), question + plain + "Refused");
+    RequireText(scene.VisitAgain(&WKPageReload, {Use("name", "word", 0)}), question + plain + known + "In");
+    const auto named = AddressWithName(path);
+    const auto requireIn = [&](const auto& visit) {
+        ServeRefused(path, "k");
+        RequireText(visit(), plain + known + "In");
+    };
+    requireIn([&] { return scene.Visit(named); });
+    requireIn([&] { return scene.VisitAgain(&WKPageReload); });
+    scene.Visit("a.html");
+    requireIn([&] { return scene.VisitItem(-1); });
+}
+
 void TestAnswers() {
     const Store store;
     SignInScene scene(store.Get());
@@ -251,5 +304,5 @@ void TestExit() {
 }  // namespace
 
 int main() {
-    RunNetworkTests({&TestKeptLogin, &TestAnswers, &TestOpenQuestion, &TestMethods, &TestRealms, &TestCookies, &TestClear, &TestExit});
+    RunNetworkTests({&TestKeptLogin, &TestReloads, &TestAnswers, &TestOpenQuestion, &TestMethods, &TestRealms, &TestCookies, &TestClear, &TestExit});
 }
