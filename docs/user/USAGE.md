@@ -646,7 +646,7 @@ A missing or malformed `trophyNN.ucp` or `udsNN.ucp` turns off only what it prov
 
 If a title skips content or keeps looking for more chunks, check which PlayGo files the dump contains before setting `APS5_PLAYGO_UNLISTED_CHUNKS`.
 
-AnyPS5 first reads `playgo-chunkdefs.xml` at the root of `app0/` or `app0.zar` (loose file first), then falls back to `sce_sys/playgo-chunk.dat`. If either supplies a chunk list, the setting has no effect.
+AnyPS5 first reads `playgo-chunkdefs.xml` at the root of `app0/` or `app0.zar` (loose file first), then falls back to `sce_sys/playgo-chunk.dat`. If either supplies a chunk list, the setting has no effect. AnyPS5 moves past a file only when it is missing: a malformed `playgo-chunkdefs.xml` or `playgo-chunk.dat` stops the app with an error.
 
 If neither file supplies a list, the answer depends on what remains in `sce_sys/`.
 
