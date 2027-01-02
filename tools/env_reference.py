@@ -401,15 +401,24 @@ def cpp_reads(text):
     return _scan_cpp(text, blank_raw_char=True, blank_string=False, preserve_eol=True)
 
 
-def python_reads(text):
+def python_tokens(text):
     offsets = [0] + [index + 1 for index, char in enumerate(text) if char == "\n"]
     result = list(text)
+    strings = []
     for token in tokenize.generate_tokens(io.StringIO(text).readline):
-        if token.type == tokenize.COMMENT:
-            start = offsets[token.start[0] - 1] + token.start[1]
-            end = offsets[token.end[0] - 1] + token.end[1]
+        if token.type not in (tokenize.STRING, tokenize.COMMENT):
+            continue
+        start = offsets[token.start[0] - 1] + token.start[1]
+        end = offsets[token.end[0] - 1] + token.end[1]
+        if token.type == tokenize.STRING:
+            strings.append((start, end))
+        else:
             result[start:end] = " " * (end - start)
-    return "".join(result)
+    return "".join(result), strings
+
+
+def python_reads(text):
+    return python_tokens(text)[0]
 
 
 def _blank_non_code(text):
@@ -843,6 +852,7 @@ def reads_from_sources(raw_sources, prefixes=PREFIXES):
     prefixes = tuple(prefixes)
     raw_by_path = dict(raw_sources)
     cleaned = {}
+    python_string_spans = {}
     uncommented_cache = {}
 
     def text_of(path):
@@ -850,7 +860,10 @@ def reads_from_sources(raw_sources, prefixes=PREFIXES):
         if text is None:
             raw = raw_by_path[path]
             try:
-                text = python_reads(raw) if path.suffix == ".py" else cpp_reads(raw)
+                if path.suffix == ".py":
+                    text, python_string_spans[path] = python_tokens(raw)
+                else:
+                    text = cpp_reads(raw)
             except (tokenize.TokenError, IndentationError, SyntaxError) as error:
                 raise ValueError(f"cannot tokenize {path.as_posix()}: {error}") from error
             cleaned[path] = text
@@ -919,6 +932,10 @@ def reads_from_sources(raw_sources, prefixes=PREFIXES):
             if code is None:
                 code = _blank_non_code(text)
             matches += lambda_wrapper_reads(text, code, prefixes)
+        if path.suffix == ".py" and matches:
+            spans = python_string_spans[path]
+            matches = [(reader, match) for reader, match in matches
+                       if not any(start <= match.start() < end for start, end in spans)]
         if not matches:
             continue
         text = text_of(path)

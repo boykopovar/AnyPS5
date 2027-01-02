@@ -35,6 +35,10 @@ RETRY_DELAYS = (2, 5, 10, 20)
 UNAVAILABLE = (urllib.error.URLError, http.client.HTTPException, TimeoutError, ConnectionError)
 
 
+class CacheMiss(Exception):
+    pass
+
+
 def cache_directory(environment):
     if environment.get("LIBRARY_ORACLE_CACHE"):
         return Path(environment["LIBRARY_ORACLE_CACHE"])
@@ -88,11 +92,21 @@ def download(url, opener):
             time.sleep(delay)
 
 
-def fetch(family, cache, opener=urllib.request.urlopen):
+def fetch(family, cache, opener=urllib.request.urlopen, *, cache_only=False):
     if family in LOCAL:
         return LOCAL[family]
     path = cache / f"{family}-{FAMILIES[family][:12]}.golden.tsv"
-    if cached(family, path):
+    if not cache_only and cached(family, path):
+        return path
+    if cache_only:
+        try:
+            data = path.read_bytes()
+        except FileNotFoundError:
+            raise CacheMiss(str(path)) from None
+        except OSError as error:
+            raise SystemExit(f"{family}: cached measurements at {path} are unreadable: {error}") from None
+        if hashlib.sha256(data).hexdigest() != FAMILIES[family]:
+            raise SystemExit(f"{family}: cached measurements at {path} do not match the pinned digest")
         return path
     try:
         data = download(SOURCE.format(family), opener)
@@ -123,7 +137,7 @@ def load_known(path):
 
 
 def different_values(detail):
-    return " ".join(f"{field}={value}" for field, value in re.findall(r" (retn?|a\d+) console=\S+ anyps5=(\S+)", detail))
+    return " ".join(f"{field}={value}" for field, value in re.findall(r" (retn?|errno|a\d+) console=\S+ anyps5=(\S+)", detail))
 
 
 def is_known(entry, kind, detail):
@@ -301,6 +315,7 @@ def main(argv=None):
     parser.add_argument("--known", type=Path, default=HERE / "known.tsv")
     parser.add_argument("--timeout", type=positive_seconds, default=60)
     parser.add_argument("--skip-offline", action="store_true", help=f"exit with {SKIPPED} when the measurements are not cached and cannot be downloaded, except when CI=true")
+    parser.add_argument("--cache-only", action="store_true", help="use validated cached measurements without downloading missing families")
     parser.add_argument("--write-known", action="store_true", help="record every current finding in the known file, keeping existing reasons")
     args = parser.parse_args(argv)
     unknown = sorted(set(args.families) - {*FAMILIES, *LOCAL})
@@ -318,7 +333,11 @@ def main(argv=None):
     findings, finding_families, ran_cases, offline, idle = {}, {}, set(), [], []
     for family in families:
         try:
-            golden = fetch(family, cache)
+            golden = fetch(family, cache, cache_only=True) if args.cache_only else fetch(family, cache)
+        except CacheMiss as error:
+            print(f"{family}: unrun, cache-only input is missing: {error}")
+            offline.append(family)
+            continue
         except UNAVAILABLE as error:
             if not args.skip_offline or continuous_integration():
                 raise

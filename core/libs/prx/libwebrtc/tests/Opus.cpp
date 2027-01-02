@@ -1,15 +1,68 @@
 #include "prx/libwebrtc/libwebrtc.hpp"
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <new>
 #include <opus.h>
 #include <source_location>
+#include <stdexcept>
 #include <vector>
+
+#ifndef _WIN32
+std::size_t hostAllocations = 0;
+std::size_t hostFrees = 0;
+
+void* operator new(std::size_t bytes) {
+    if (void* pointer = std::malloc(bytes ? bytes : 1)) {
+        ++hostAllocations;
+        return pointer;
+    }
+    throw std::bad_alloc();
+}
+
+void* operator new(std::size_t bytes, const std::nothrow_t&) noexcept {
+    if (void* pointer = std::malloc(bytes ? bytes : 1)) {
+        ++hostAllocations;
+        return pointer;
+    }
+    return nullptr;
+}
+
+void operator delete(void* pointer) noexcept {
+    if (!pointer) return;
+    ++hostFrees;
+    std::free(pointer);
+}
+
+void operator delete(void* pointer, std::size_t) noexcept {
+    if (!pointer) return;
+    ++hostFrees;
+    std::free(pointer);
+}
+
+void operator delete(void* pointer, const std::nothrow_t&) noexcept {
+    if (!pointer) return;
+    ++hostFrees;
+    std::free(pointer);
+}
+#endif
 
 namespace {
 
@@ -23,6 +76,83 @@ void Require(bool condition, std::source_location location = std::source_locatio
     if (condition) return;
     std::fprintf(stderr, "libwebrtc Opus check failed at line %u\n", location.line());
     std::abort();
+}
+
+struct GuardedPage {
+    void* base = nullptr;
+    std::size_t size = 0;
+
+    GuardedPage() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        size = info.dwPageSize;
+        base = VirtualAlloc(nullptr, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+#else
+        size = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+        base = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (base == MAP_FAILED) base = nullptr;
+#endif
+        Require(base != nullptr);
+    }
+
+    ~GuardedPage() {
+        if (!base) return;
+#ifdef _WIN32
+        VirtualFree(base, 0, MEM_RELEASE);
+#else
+        munmap(base, size);
+#endif
+    }
+
+    GuardedPage(const GuardedPage&) = delete;
+    GuardedPage& operator=(const GuardedPage&) = delete;
+
+    template<typename T> T* As() const { return static_cast<T*>(base); }
+
+    void SetReadOnly() const {
+#ifdef _WIN32
+        DWORD previous = 0;
+        Require(VirtualProtect(base, size, PAGE_READONLY, &previous) != 0);
+#else
+        Require(mprotect(base, size, PROT_READ) == 0);
+#endif
+    }
+
+    void SetInaccessible() const {
+#ifdef _WIN32
+        DWORD previous = 0;
+        Require(VirtualProtect(base, size, PAGE_NOACCESS, &previous) != 0);
+#else
+        Require(mprotect(base, size, PROT_NONE) == 0);
+#endif
+    }
+};
+
+template <typename Call>
+void RequireInvalidArgumentKeepingErrno(Call call, std::source_location location = std::source_location::current()) {
+    errno = 71;
+    try {
+        call();
+    } catch (const std::invalid_argument&) {
+        Require(errno == 71, location);
+        return;
+    }
+    Require(false, location);
+}
+
+void RequireCreateFails(WebRtcOpusEncInst** slot) {
+#ifndef _WIN32
+    const std::size_t allocationsBefore = hostAllocations;
+    const std::size_t freesBefore = hostFrees;
+#endif
+    errno = 71;
+    Require(WebRtcOpus_EncoderCreate_nid_postfix(slot, 1, Voip, SampleRate) == -1);
+    Require(errno == 71);
+#ifndef _WIN32
+    Require(hostAllocations > allocationsBefore && hostFrees > freesBefore);
+    Require(hostAllocations - allocationsBefore == hostFrees - freesBefore);
+#endif
 }
 
 WebRtcOpusEncInst* Create(std::size_t channels, std::int32_t application) {
@@ -254,6 +384,49 @@ void TestErrors() {
     Require(WebRtcOpus_EncoderFree_nid_postfix(inst) == 0);
 }
 
+void TestGuardedPointers() {
+    GuardedPage guard;
+    guard.SetInaccessible();
+    auto* const unmapped = reinterpret_cast<WebRtcOpusEncInst*>(static_cast<std::uintptr_t>(0x10));
+    std::array<std::uint8_t, PacketCapacity> packet {};
+    std::vector<std::int16_t> pcm(FrameSamples, 0);
+    for (WebRtcOpusEncInst* unreadable : {unmapped, guard.As<WebRtcOpusEncInst>()}) {
+        errno = 71;
+        Require(WebRtcOpus_EncoderFree_nid_postfix(unreadable) == -1);
+        Require(errno == 71);
+        errno = 71;
+        Require(WebRtcOpus_SetBitRate_nid_postfix(unreadable, 32000) == -1);
+        Require(errno == 71);
+        RequireInvalidArgumentKeepingErrno([&] { WebRtcOpus_Encode_nid_postfix(unreadable, pcm.data(), FrameSamples, packet.size(), packet.data()); });
+    }
+    {
+        GuardedPage slotPage;
+        auto* slot = slotPage.As<WebRtcOpusEncInst*>();
+        const auto sentinel = reinterpret_cast<WebRtcOpusEncInst*>(static_cast<std::uintptr_t>(0x1234));
+        *slot = sentinel;
+        slotPage.SetReadOnly();
+        RequireCreateFails(slot);
+        Require(*slot == sentinel);
+    }
+    RequireCreateFails(guard.As<WebRtcOpusEncInst*>());
+    RequireCreateFails(reinterpret_cast<WebRtcOpusEncInst**>(static_cast<std::uintptr_t>(0x10)));
+    {
+        auto* inst = Create(1, Audio);
+        for (const std::int16_t* unreadable : {reinterpret_cast<const std::int16_t*>(static_cast<std::uintptr_t>(0x10)), guard.As<const std::int16_t>()}) {
+            RequireInvalidArgumentKeepingErrno([&] { WebRtcOpus_Encode_nid_postfix(inst, unreadable, FrameSamples, packet.size(), packet.data()); });
+        }
+        GuardedPage outputPage;
+        std::memset(outputPage.As<void>(), 0xa5, PacketCapacity);
+        std::array<std::uint8_t, PacketCapacity> saved {};
+        std::memcpy(saved.data(), outputPage.As<std::uint8_t>(), saved.size());
+        outputPage.SetReadOnly();
+        const auto tone = ToneFrame(0, 440.0);
+        RequireInvalidArgumentKeepingErrno([&] { WebRtcOpus_Encode_nid_postfix(inst, tone.data(), FrameSamples, PacketCapacity, outputPage.As<std::uint8_t>()); });
+        Require(std::memcmp(outputPage.As<void>(), saved.data(), saved.size()) == 0);
+        Require(WebRtcOpus_EncoderFree_nid_postfix(inst) == 0);
+    }
+}
+
 }
 
 int main() {
@@ -264,5 +437,6 @@ int main() {
     TestBandwidth();
     TestFec();
     TestErrors();
+    TestGuardedPointers();
     std::puts("libwebrtc Opus tests passed");
 }

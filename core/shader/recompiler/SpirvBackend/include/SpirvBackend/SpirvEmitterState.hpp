@@ -188,6 +188,9 @@ struct SpirvEmitterState {
     std::uint32_t condxchgScratchVariable = 0;
     std::uint32_t condxchgBaseVariable = 0;
     std::uint32_t condxchgResultVariable = 0;
+    std::array<std::uint32_t, 2> wrxchgTmpVariables{};
+    std::array<std::array<std::uint32_t, 2>, 2> wrxchgRes32Variables{};
+    std::array<std::array<std::uint32_t, 2>, 2> wrxchgRes64Variables{};
     std::uint32_t spannedBallotVariable = 0;
     std::uint32_t spannedBallotParityVariable = 0;
     bool narrowSubgroupClock = false;
@@ -225,6 +228,8 @@ struct SpirvEmitterState {
     bool waveLdsMemoryBarriers = false;
     bool deviceScopeLdsMemoryBarriers = false;
     bool ldsLockFences = false;
+    bool laneOrderedLdsAtomics = false;
+    bool laneOrderRounds = false;
     bool deviceAtomicWorkgroupMemoryBarriers = false;
     bool coherentLoopLoadBarriers = false;
     bool float16WidenNans = false;
@@ -246,6 +251,7 @@ struct SpirvEmitterState {
     std::vector<std::uint32_t> memoryByteOffsets;
     std::map<std::array<std::uint32_t, 8>, std::uint32_t> formattedBufferFunctions;
     std::map<std::array<std::uint32_t, 8>, std::uint32_t> formattedGpuBufferFunctions;
+    std::unordered_map<const IrValue*, std::uint32_t> formattedLoopLoads;
     struct FaultCheckEntry {
         const IrBlock* block = nullptr;
         std::uint32_t guard = 0;
@@ -314,12 +320,14 @@ struct SpirvEmitterState {
     std::array<std::array<std::uint32_t, 3>, 2> bdaDwordReadFunctions {};
     std::array<std::array<std::uint32_t, 3>, 2> bdaSpanReadFunctions {};
     std::unordered_map<const IrValue*, std::pair<std::uint32_t, std::uint32_t>> bdaGroupedLoads;
+    std::unordered_map<const IrValue*, std::pair<std::uint32_t, std::uint32_t>> bdaLoopGroupedLoads;
     struct BdaAnchor {
         std::uint32_t lowRegister = 0;
         std::uint32_t highRegister = 0;
         std::uint32_t size = 0;
         std::uint32_t device = 0;
         std::uint32_t offset = 0;
+        std::uint32_t dwordOffset = 0;
     };
     std::vector<BdaAnchor> bdaAnchors;
     std::uint32_t bdaAnchorFunction = 0;
@@ -344,6 +352,7 @@ struct SpirvEmitterState {
     std::uint32_t loopGuardPc = 0;
     std::uint32_t srgbTableVariable = 0;
     std::uint32_t gcnBufferFormatFunction = 0;
+    std::uint32_t imageStoreChannelsFunction = 0;
     std::uint32_t gdsU64Variable = 0;
     std::uint32_t gdsVariable = 0;
     std::uint32_t gdsLength = 0;
@@ -354,6 +363,8 @@ struct SpirvEmitterState {
     std::uint32_t ldsVariable = 0;
     std::uint32_t ldsU64Variable = 0;
     std::uint32_t nextWorkgroupOffset = 0;
+    std::uint64_t workgroupArrayBytes = 0;
+    std::uint64_t meshWorkgroupBytes = 0;
     std::uint32_t ldsBufferVariable = 0;
     std::uint32_t ldsBufferU64Variable = 0;
     std::uint32_t ldsBufferBase = 0;
@@ -375,6 +386,7 @@ struct SpirvEmitterState {
     std::array<std::vector<std::uint32_t>, 2> vectorWindowSlots {};
     bool meshWindowBuffer = false;
     bool splitState = false;
+    bool sharesReadSites = false;
     std::uint32_t splitStateVariable = 0;
     std::uint32_t meshWindowBufferVariable = 0;
     std::uint32_t meshWindowSlotVariable = 0;

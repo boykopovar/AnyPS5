@@ -1031,6 +1031,43 @@ void TestChallenges(const ChallengeOffsets& offsets) {
     filled.response.CheckReleased();
 }
 
+void TestConditionalRequests() {
+    const HTTPHeaderName conditional[] = {HTTPHeaderName::IfMatch, HTTPHeaderName::IfModifiedSince, HTTPHeaderName::IfNoneMatch, HTTPHeaderName::IfRange, HTTPHeaderName::IfUnmodifiedSince};
+    const String value = Text("x");
+    for (const auto& [sdk, headersOffset] : {std::pair<std::uint32_t, std::size_t>{Sdk300, 112}, std::pair<std::uint32_t, std::size_t>{Sdk400, 112}, std::pair<std::uint32_t, std::size_t>{Sdk800, 112}, std::pair<std::uint32_t, std::size_t>{Sdk900, 96}}) {
+        UseSdk(sdk);
+        const auto useEmptyRequest = [&](Memory& memory) {
+            memory.bytes.fill(0);
+            if (sdk == Sdk900) static_cast<NKWebKit::WebCoreAbi::ResourceRequestBase*>(memory.Get())->resourceRequestUpdated = true;
+            else static_cast<NKWebKit::WebCoreAbi::LegacyResourceRequestBase*>(memory.Get())->resourceRequestUpdated = true;
+        };
+        for (unsigned index = 0; index < NKWebKit::HttpAbi::headerNames.size(); ++index) {
+            const auto name = static_cast<HTTPHeaderName>(index);
+            Memory memory;
+            useEmptyRequest(memory);
+            const String text = Text(NKWebKit::HttpAbi::headerNames[index]);
+            _ZN7WebCore13HTTPHeaderMap3setERKN3WTF6StringES4_(&HeadersAt(memory, headersOffset), text, value);
+            Require(_ZNK7WebCore19ResourceRequestBase13isConditionalEv(memory.Get()) == (std::ranges::find(conditional, name) != std::end(conditional)));
+            DestroyHeaders(HeadersAt(memory, headersOffset));
+            Require(!_ZNK7WebCore19ResourceRequestBase13isConditionalEv(memory.Get()));
+        }
+        Memory memory;
+        useEmptyRequest(memory);
+        const String name = Text("X-If-Match");
+        _ZN7WebCore13HTTPHeaderMap3setERKN3WTF6StringES4_(&HeadersAt(memory, headersOffset), name, value);
+        Require(!_ZNK7WebCore19ResourceRequestBase13isConditionalEv(memory.Get()));
+        DestroyHeaders(HeadersAt(memory, headersOffset));
+        for (const HTTPHeaderName header : conditional) {
+            Memory request;
+            useEmptyRequest(request);
+            _ZN7WebCore19ResourceRequestBase18setHTTPHeaderFieldENS_14HTTPHeaderNameERKN3WTF6StringE(request.Get(), header, &value);
+            Require(_ZNK7WebCore19ResourceRequestBase13isConditionalEv(request.Get()));
+            DestroyHeaders(HeadersAt(request, headersOffset));
+        }
+    }
+    Require(ThrowsInvalidArgument([] { _ZNK7WebCore19ResourceRequestBase13isConditionalEv(nullptr); }));
+}
+
 }  // namespace
 
 int main() {
@@ -1053,6 +1090,8 @@ int main() {
     for (const auto* offsets : {&Error610, &Error400, &Error613, &Error616}) TestErrors(*offsets);
     TestCertificates();
     for (const auto* offsets : {&Challenge610, &Challenge400, &Challenge613, &Challenge616}) TestChallenges(*offsets);
+    TestConditionalRequests();
+    UseSdk(0x01000000u);
     std::puts("network values: ok");
     return 0;
 }

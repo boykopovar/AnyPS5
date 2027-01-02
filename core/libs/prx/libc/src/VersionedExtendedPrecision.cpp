@@ -1,5 +1,6 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ExtendedPrecisionParts.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestErrno.hpp"
 
 #include <array>
@@ -25,9 +26,9 @@ struct LibcDetail::Precision<double> {
     static constexpr std::int64_t FirstExponent = 0x800;
     static constexpr Bits NanBits = 0x7ff8000000000000ull;
     static short Test(double* value) { return _Dtest_nid_postfix(value); }
-    static short Unscale(short* exponent, double* value) { return _ZNSt8__sce_v29_DunscaleEPsPd_nid_postfix(exponent, value); }
-    static void Truncate(double* value, short bits) { _ZNSt8__sce_v25_DintEPds_nid_postfix(value, bits); }
-    static void Scale(double* value, std::int64_t exponent) { _ZNSt8__sce_v27_DscaleEPdl_nid_postfix(value, exponent); }
+    static short Unscale(short* exponent, double* value) { return UnscaleDoubleBits_nid_no_patch(exponent, value); }
+    static void Truncate(double* value, short bits) { TruncateDouble_nid_no_patch(value, bits); }
+    static void Scale(double* value, std::int64_t exponent) { ScaleFieldBits<Bits, 52, 11>(value, exponent); }
     static double Ldexp(double value, int exponent) { return ldexp_nid_postfix(value, exponent); }
     static void Raise(int exceptions) { _ZNSt8__sce_v28_FeraiseEi_nid_postfix(exceptions); }
 };
@@ -39,9 +40,9 @@ struct LibcDetail::Precision<float> {
     static constexpr std::int64_t FirstExponent = 0x100;
     static constexpr Bits NanBits = 0x7fc00000u;
     static short Test(float* value) { return _FDtest_nid_postfix(value); }
-    static short Unscale(short* exponent, float* value) { return _ZNSt8__sce_v210_FDunscaleEPsPf_nid_postfix(exponent, value); }
-    static void Truncate(float* value, short bits) { _ZNSt8__sce_v26_FDintEPfs_nid_postfix(value, bits); }
-    static void Scale(float* value, std::int64_t exponent) { _ZNSt8__sce_v28_FDscaleEPfl_nid_postfix(value, exponent); }
+    static short Unscale(short* exponent, float* value) { return UnscaleFloatBits_nid_no_patch(exponent, value); }
+    static void Truncate(float* value, short bits) { TruncateFloat_nid_no_patch(value, bits); }
+    static void Scale(float* value, std::int64_t exponent) { ScaleFieldBits<Bits, 23, 8>(value, exponent); }
     static float Ldexp(float value, int exponent) { return ldexpf_nid_postfix(value, exponent); }
     static void Raise(int exceptions) { _ZNSt8__sce_v28_FeraiseEi_nid_postfix(exceptions); }
 };

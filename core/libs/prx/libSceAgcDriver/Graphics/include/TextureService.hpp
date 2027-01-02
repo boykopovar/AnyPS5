@@ -56,6 +56,8 @@ struct BindlessPrepared {
     std::uint64_t bytes = 0;
     std::uint64_t generation = 0;
     std::shared_ptr<void> state;
+    std::uint32_t failedAllocations = 0;
+    std::uint64_t retryFrame = 0;
 };
 
 struct BindlessBacking {
@@ -233,7 +235,7 @@ public:
     bool Primed(std::uint64_t id) const;
     std::vector<BindlessTableRegistration> Registrations() const;
     bool WaitPrimed(std::uint64_t id, std::uint32_t milliseconds);
-    void Serve(std::span<const std::uint64_t> ids, Recorder& recorder);
+    void Serve(std::span<const std::uint64_t> ids, Recorder& recorder, std::uint64_t guestDispatch = 0);
     void Publish(Recorder& recorder);
     std::uint64_t PresentSerial(Recorder& recorder);
     void AfterPresentWait(Recorder& recorder, std::uint64_t waitedNanoseconds);
@@ -267,6 +269,7 @@ private:
         std::uint64_t span = 0;
         std::vector<BindlessPrepared> pending;
         std::uint64_t lastUsed = 0;
+        std::uint64_t servedDispatch = 0;
         std::uint64_t primedSerial = 0;
         std::uint64_t evictionEpoch = 0;
         std::uint64_t surfaceEpoch = ~std::uint64_t{0};
@@ -389,6 +392,7 @@ private:
     std::set<DeviceImageKeys::Key> missPendingKeys;
     std::unordered_map<DeviceImageKeys::Key, Entry, KeyHash> entries;
     std::unordered_set<DeviceImageKeys::Key, KeyHash> missedKeys;
+    std::set<DeviceImageKeys::Key> producerWaits;
     std::map<VkImageView, SlotRef> imageSlots;
     std::map<VkSampler, SlotRef> samplerSlots;
     std::map<const void*, BackingRef> backings;
@@ -444,7 +448,7 @@ private:
 
 std::vector<std::pair<std::uint64_t, std::uint64_t>> BindlessReadableRanges(const ShaderRecompiler::RecompileResult& program);
 void PrimeBindlessTables(const Context& context, std::span<const BindlessTableRegistration> tables);
-void ServeBindlessTables(const Context& context, Recorder& recorder, std::span<const BindlessTableRegistration> tables);
+void ServeBindlessTables(const Context& context, Recorder& recorder, std::span<const BindlessTableRegistration> tables, std::uint64_t guestDispatch = 0);
 std::uint64_t BindlessOldPathNanoseconds();
 void AddBindlessOldPathNanoseconds(std::uint64_t nanoseconds);
 bool BindlessStatsRequested();

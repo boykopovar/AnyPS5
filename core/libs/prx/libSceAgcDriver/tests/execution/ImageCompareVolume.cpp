@@ -15,6 +15,7 @@
 #include <limits>
 #include <optional>
 #include <random>
+#include <set>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -211,7 +212,7 @@ bool Passes(std::uint32_t function, float reference, float texel) {
 
 double Expected(std::uint32_t tid, const Variant& variant) {
     const auto& volume = variant.volume;
-    if (!variant.null && (volume.swizzle & 7u) == 1u) return 1.0;
+    if (!variant.null && (volume.swizzle & 7u) == 1u) return volume.format == Format8888UNorm ? std::bit_cast<float>(1u) : 1.0;
     if (variant.null || (volume.swizzle & 7u) == 0u || volume.format == Format8888UNorm) return 0.0;
     const auto* row = Input.data() + tid * InputWords;
     float reference = std::bit_cast<float>(row[1]);
@@ -267,12 +268,16 @@ ShaderRecompiler::RecompileResult Compile(AgcDriver::VulkanDevice& device, const
 }
 
 void RequireNoNativeComparison(std::span<const std::uint32_t> words, const std::string& name) {
-    constexpr std::uint32_t OpImageSampleDrefImplicitLod = 89, OpImageSampleDrefExplicitLod = 90;
+    constexpr std::uint32_t OpTypeImage = 25, OpTypeSampledImage = 27, OpSampledImage = 86, OpImageSampleDrefImplicitLod = 89, OpImageSampleDrefExplicitLod = 90, Dim3D = 2;
+    std::set<std::uint32_t> volumes;
     for (std::size_t offset = 5; offset < words.size();) {
         const auto count = words[offset] >> 16u;
         const auto opcode = words[offset] & 0xffffu;
         Require(count != 0u && offset + count <= words.size(), name + ": the SPIR-V module is malformed");
-        Require(opcode != OpImageSampleDrefImplicitLod && opcode != OpImageSampleDrefExplicitLod, name + ": the module holds a native comparison of a 3D image, which Vulkan forbids (VUID-StandaloneSpirv-OpImage-04777)");
+        if (opcode == OpTypeImage && words[offset + 3u] == Dim3D) volumes.insert(words[offset + 1u]);
+        if (opcode == OpTypeSampledImage && volumes.contains(words[offset + 2u])) volumes.insert(words[offset + 1u]);
+        if (opcode == OpSampledImage && volumes.contains(words[offset + 1u])) volumes.insert(words[offset + 2u]);
+        Require((opcode != OpImageSampleDrefImplicitLod && opcode != OpImageSampleDrefExplicitLod) || !volumes.contains(words[offset + 3u]), name + ": the module holds a native comparison of a 3D image, which Vulkan forbids (VUID-StandaloneSpirv-OpImage-04777)");
         offset += count;
     }
 }
@@ -341,6 +346,11 @@ void Run(AgcDriver::VulkanDevice& device, const Variant& variant, std::uint32_t 
     device.WaitIdle();
     for (std::uint32_t tid = 0; tid < Threads; ++tid) {
         const auto expected = Expected(tid, variant);
+        if (variant.volume.format == Format8888UNorm) {
+            const auto bits = std::bit_cast<std::uint32_t>(Output[tid]);
+            const auto expectedBits = std::bit_cast<std::uint32_t>(static_cast<float>(expected));
+            Require(bits == expectedBits, variant.name + ": thread " + std::to_string(tid) + " has the bits " + std::to_string(bits) + ", expected " + std::to_string(expectedBits));
+        }
         Require(std::fabs(static_cast<double>(Output[tid]) - expected) < 1e-5, variant.name + ": thread " + std::to_string(tid) + " is " + std::to_string(Output[tid]) + ", expected " + std::to_string(expected));
     }
 }
@@ -395,6 +405,9 @@ int main() {
         Run(*device, {PixelCompareLevelZero, {Format8888UNorm, 8, 4, 4}, {0u, 2u, 6u}, 2u, 7u, filters[5], "a color format compares to 0 in a pixel shader"}, 905u);
         Run(*device, {PixelCompareLevelZero, volumes[0], {0u, 0u, 0u}, 0u, 7u, filters[5], "a null image compares to 0 in a pixel shader", true}, 906u);
         Run(*device, {CompareLevelZero, {Format8888UNorm, 8, 4, 4}, {0u, 2u, 6u}, 2u, 7u, filters[5], "a color format compares to 0"}, 900u);
+        for (const std::span<const std::uint32_t> code : {std::span<const std::uint32_t>(CompareLevelZero), std::span<const std::uint32_t>(PixelCompareLevelZero)}) {
+            Run(*device, {code, {Format8888UNorm, 8, 4, 4, 0u, 0x921u}, {0u, 2u, 6u}, 2u, 7u, filters[5], "a constant one in the read channel of a color format is an integer"}, 907u);
+        }
         Run(*device, {CompareLevelZero, volumes[0], {0u, 0u, 0u}, 0u, 7u, filters[5], "a null image compares to 0", true}, 901u);
         Run(*device, {CompareLevelZero, {Format32Float, 8, 4, 4, 0u, 0x924u}, {0u, 1u, 2u}, 0u, 3u, filters[5], "red in every channel"}, 902u);
         Run(*device, {CompareLevelZero, {Format32Float, 8, 4, 4, 0u, 0x921u}, {0u, 1u, 2u}, 0u, 3u, filters[5], "a constant one in the read channel"}, 903u);

@@ -19,6 +19,7 @@ public:
     void TranslateInstruction(const RdnaInstruction& instruction);
     void SetSmallComputeSubgroup(bool enabled) { smallComputeSubgroup = enabled; }
     void SetBufferLdsSize(std::uint32_t bytes) { bufferLdsBytes = bytes; }
+    void SetBufferLoadsIgnorePrevious(bool enabled) { bufferLoadsIgnorePrevious = enabled; }
     void SetPixelInput(const ShaderPixelInputInfo* info, bool barycentricEnabled, std::uint32_t hostInputs) {
         pixelInput = info;
         fragmentShaderBarycentricEnabled = barycentricEnabled;
@@ -320,7 +321,7 @@ private:
     void emitFloat16ClassCompare(const RdnaInstruction& inst, bool cmpx);
     bool float64Operation(const RdnaInstruction& inst, IrOpcode opcode);
     bool minMaxF64(const RdnaInstruction& inst, IrOpcode opcode);
-    bool float64Unary(const RdnaInstruction& inst, IrOpcode opcode);
+    bool float64Unary(const RdnaInstruction& inst, IrOpcode opcode, bool clampInfinity = false);
     bool vCvtF64F32(const RdnaInstruction& inst);
     void writeF64Result(const RdnaOperand& operand, IrValue& value);
     bool vDivScaleF64(const RdnaInstruction& inst);
@@ -457,6 +458,7 @@ private:
     [[nodiscard]] bool hostInterpolated(std::uint32_t input) const { return !fragmentShaderBarycentricEnabled || (input < 32u && (hostInterpolatedInputs >> input & 1u) != 0u); }
 
     std::uint32_t bufferLdsBytes = 0u;
+    bool bufferLoadsIgnorePrevious = false;
     IrProgram& program;
     const ShaderPixelInputInfo* pixelInput = nullptr;
     bool smallComputeSubgroup = false;

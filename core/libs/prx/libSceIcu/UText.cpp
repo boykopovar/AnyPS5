@@ -3,7 +3,6 @@
 #include "prx/libc/include/General.hpp"
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 
 namespace {
 
@@ -23,13 +22,15 @@ using CloseFunction = void (APS5_VABI*)(UText*);
 template <typename T>
 T Field(const UText* text, std::size_t offset) {
     T value{};
-    std::memcpy(&value, reinterpret_cast<const std::uint8_t*>(text) + offset, sizeof(value));
+    if (!GuestCopyIn_nid_no_patch(&value, reinterpret_cast<const std::uint8_t*>(text) + offset, sizeof(value)))
+        GuestFault_nid_no_patch("utext_close");
     return value;
 }
 
 template <typename T>
 void SetField(UText* text, std::size_t offset, T value) {
-    std::memcpy(reinterpret_cast<std::uint8_t*>(text) + offset, &value, sizeof(value));
+    if (!GuestCopyOut_nid_no_patch(reinterpret_cast<std::uint8_t*>(text) + offset, &value, sizeof(value)))
+        GuestFault_nid_no_patch("utext_close");
 }
 
 }
@@ -41,7 +42,8 @@ UText* APS5_VABI utext_close(UText* ut) {
     if (Field<std::uint32_t>(ut, MagicOffset) != UtextMagic || (Field<std::int32_t>(ut, FlagsOffset) & UtextOpen) == 0) return ut;
     const auto* functions = Field<const std::uint8_t*>(ut, FunctionsOffset);
     CloseFunction close = nullptr;
-    std::memcpy(&close, functions + CloseOffset, sizeof(close));
+    if (!functions || !GuestCopyIn_nid_no_patch(&close, functions + CloseOffset, sizeof(close)))
+        GuestFault_nid_no_patch(__func__);
     if (close != nullptr) close(ut);
     std::int32_t flags = Field<std::int32_t>(ut, FlagsOffset) & ~UtextOpen;
     SetField<std::int32_t>(ut, FlagsOffset, flags);

@@ -7,6 +7,7 @@
 #include "prx/libc/include/GuestLocale.hpp"
 #include "prx/libc/include/SonyCrt.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include "tests/GuardedBuffer.hpp"
 #include <array>
 #include <cerrno>
 #include <cmath>
@@ -479,6 +480,104 @@ void CheckGuardedGuestPointers() {
     Require(errno == 71, "guarded pointer checks preserve errno");
 }
 
+void CheckUnreadableInputs() {
+    const auto doGet = &_ZNKSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE6do_getES3_S3_bRSt8ios_baseRNSt5_IosbIiE8_IostateERe_nid_postfix;
+    const auto doGetString = &_ZNKSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE6do_getES3_S3_bRSt8ios_baseRNSt5_IosbIiE8_IostateERSbIwS2_SaIwEE_nid_postfix;
+    const auto getField = &_ZNKSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE8_GetmfldERS3_S5_bRSt8ios_basePw_nid_postfix;
+    const GuestLocale::Facet facet{&g_testFacet, 1, 0};
+    const auto requireFault = [&](WideTestStreambuf& sb, GuestLocale::IosBase& stream, const char* message) {
+        std::int32_t state = 4;
+        long double value = 99.0L;
+        errno = 71;
+        Require(ThrowsGuestFault([&] { doGet(&facet, MakeWideIter(&sb.buffer), MakeWideIter(nullptr), false, &stream, &state, &value); }), message);
+        Require(state == 4 && value == 99.0L && errno == 71, "a faulting do_get keeps the state, the value and errno");
+    };
+    GuardedBuffer unreadable;
+    unreadable.NoAccess();
+    GuestLocale::IosBase plain{};
+
+    {
+        auto sb = MakeVirtualWide(AsciiToWide("-7"));
+        sb.buffer.reserved[6] = unreadable.Front<char*>();
+        sb.buffer.reservedCounts[2] = &sb.endPtr;
+        requireFault(sb, plain, "do_get faults on an unreadable get pointer slot");
+    }
+    {
+        auto sb = MakeBufferedWide(AsciiToWide("-7"));
+        BindBufferedWide(sb);
+        sb.nextPtr = unreadable.Front<char>();
+        sb.endPtr = sb.nextPtr + 2 * sizeof(std::uint16_t);
+        requireFault(sb, plain, "do_get faults on an unreadable get area");
+    }
+    {
+        auto sb = MakeBufferedWide(AsciiToWide("-7"));
+        BindBufferedWide(sb);
+        GuardedBuffer slotPage;
+        auto** const slot = slotPage.Front<char*>();
+        *slot = sb.nextPtr;
+        slotPage.ReadOnly();
+        sb.buffer.reserved[6] = slot;
+        requireFault(sb, plain, "do_get faults on a get pointer it cannot advance");
+    }
+    {
+        auto sb = MakeVirtualWide(AsciiToWide("-7"));
+        const WideInputStreambufVtable vtable{{}, WideTestUnderflow, reinterpret_cast<int (APS5_VABI*)(GuestLocale::Streambuf*)>(unreadable.Front())};
+        sb.buffer.vtable = reinterpret_cast<const GuestLocale::StreambufVtable*>(&vtable);
+        requireFault(sb, plain, "do_get faults on a non-executable uflow callback");
+    }
+
+    const std::uint64_t savedCtypeId = _ZNSt5ctypeIwE2idE_nid_postfix;
+    if (savedCtypeId == 0) _ZNSt5ctypeIwE2idE_nid_postfix = 1;
+    const std::uint64_t ctypeId = _ZNSt5ctypeIwE2idE_nid_postfix;
+    GuestLocale::Facet ctype{unreadable.Front<GuestLocale::FacetVtable>(), 1, 0};
+    std::vector<GuestLocale::Facet*> facets(ctypeId + 1, nullptr);
+    facets[ctypeId] = &ctype;
+    GuestLocale::Implementation brokenCtype{{&g_testFacet, 1, 0}, facets.data(), facets.size(), 0x3f, false, "C"};
+    GuestLocale::Implementation brokenTable{{&g_testFacet, 1, 0}, unreadable.Front<GuestLocale::Facet*>(), facets.size(), 0x3f, false, "C"};
+    GuestLocale::Implementation* ctypePointer = &brokenCtype;
+    GuestLocale::Implementation* tablePointer = &brokenTable;
+    GuestLocale::Implementation* implementationPointer = unreadable.Front<GuestLocale::Implementation>();
+    const struct {
+        GuestLocale::Implementation** locale;
+        const char* message;
+    } locales[] = {
+        {unreadable.Front<GuestLocale::Implementation*>(), "do_get faults on an unreadable locale"},
+        {&implementationPointer, "do_get faults on an unreadable locale implementation"},
+        {&tablePointer, "do_get faults on an unreadable facet table"},
+        {&ctypePointer, "do_get faults on an unreadable ctype vtable"},
+    };
+    for (const auto& entry : locales) {
+        auto sb = MakeBufferedWide(AsciiToWide("-7"));
+        BindBufferedWide(sb);
+        GuestLocale::IosBase stream{};
+        stream.locale = entry.locale;
+        requireFault(sb, stream, entry.message);
+    }
+    _ZNSt5ctypeIwE2idE_nid_postfix = savedCtypeId;
+
+    auto sb = MakeBufferedWide(AsciiToWide("-7"));
+    BindBufferedWide(sb);
+    char* const start = sb.nextPtr;
+    std::int32_t state = 4;
+    GuestLocale::String text = MakeEmptyWideGuestString();
+    errno = 71;
+    Require(ThrowsGuestFault([&] { doGetString(&facet, MakeWideIter(&sb.buffer), MakeWideIter(nullptr), false, unreadable.Front<GuestLocale::IosBase>(), &state, &text); }), "do_get(wstring) faults on an unreadable stream");
+    Require(state == 4 && text.size == 0 && sb.nextPtr == start && errno == 71, "do_get(wstring) reads nothing from the buffer before that fault");
+
+    GuardedBuffer readOnly;
+    readOnly.ReadOnly();
+    GuestLocale::InputIterator first = MakeWideIter(&sb.buffer);
+    GuestLocale::InputIterator last = MakeWideIter(nullptr);
+    std::uint16_t units[11]{};
+    Require(ThrowsGuestFault([&] { getField(readOnly.Front<GuestLocale::String>(), &facet, &first, &last, false, &plain, units); }), "_Getmfld faults on a read-only result");
+    Require(sb.nextPtr == start && units[0] == 0 && errno == 71, "_Getmfld checks its outputs before it reads the buffer");
+
+    text.pointer = readOnly.Front<char>();
+    text.capacity = 15;
+    Require(ThrowsGuestFault([&] { doGetString(&facet, MakeWideIter(&sb.buffer), MakeWideIter(nullptr), false, &plain, &state, &text); }), "do_get(wstring) faults on read-only string storage");
+    Require(state == 4 && text.size == 0 && errno == 71, "do_get(wstring) keeps the state and the string when its storage is read-only");
+}
+
 void CheckShowbaseTrailingSymbol() {
     GuestLocale::Facet moneyFacet{};
     _ZNSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEEC2Em_nid_postfix(&moneyFacet, 1);
@@ -555,6 +654,7 @@ int main() {
     CheckEndToEndDispatchAndParsing();
     CheckCustomWideCtype();
     CheckGuardedGuestPointers();
+    CheckUnreadableInputs();
     CheckShowbaseTrailingSymbol();
 
     std::puts("libc internal money_get<wchar_t> checks passed");

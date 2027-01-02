@@ -280,6 +280,16 @@ void navigation() {
     check(stick.SelectedLabel() == u"h", "the stick moves once past the threshold");
     for (int i = 0; i < 20; ++i) stick.Step(0, 255, 128);
     check(stick.SelectedLabel() != u"h", "a held stick repeats");
+    for (double elapsed : {0.208, 0.210}) {
+        Driver turn;
+        turn.Step(0);
+        turn.Step(0, 224, 196);
+        check(turn.SelectedLabel() == u"h", "the diagonal starts moving right");
+        turn.Step(0, 196, 224, 0, elapsed);
+        check(turn.SelectedLabel() == u"n", "a diagonal turn moves down even when right was due to repeat");
+        turn.Step(0, 196, 224, 0, 0.18);
+        check(turn.Step(PadButtonCross).text == u"n", "the new direction gets its own initial repeat delay");
+    }
     for (bool useStick : {false, true}) {
         Driver held;
         held.Step(0);
