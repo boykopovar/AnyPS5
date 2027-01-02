@@ -178,6 +178,7 @@ void PadInput::openController(int deviceIndex) {
     slots[slot].remappedHeldButtons = 0;
     slots[slot].uncapturedHostButtons = 0;
     slots[slot].heldHostL2 = 0;
+    slots[slot].activeHostAxes = {};
     slots[slot].heldHostAxes = {};
     readBindings(slot);
     readHost(slot);
@@ -368,6 +369,7 @@ void PadInput::closeController(int slot) {
     slots[slot].remappedHeldButtons = 0;
     slots[slot].uncapturedHostButtons = 0;
     slots[slot].heldHostL2 = 0;
+    slots[slot].activeHostAxes = {};
     slots[slot].heldHostAxes = {};
     slots[slot].outputState = {};
     slots[slot].outputPending = false;
@@ -905,6 +907,12 @@ PadInputState PadInput::handOff(int slot, PadInputState state) {
     const bool imeCaptures = ImeCapturesPad_nid_postfix();
     slots[slot].intercepted = imeCaptures || ModalDialogCapturesInput_nid_postfix();
     if (slots[slot].intercepted) {
+        if (slot == 0) {
+            heldKeyboardTriggers = 0;
+            if (state.analogButtonsL2 != 0) heldKeyboardTriggers |= static_cast<std::uint32_t>(Pad::PadButton::L2);
+            if (state.analogButtonsR2 != 0) heldKeyboardTriggers |= static_cast<std::uint32_t>(Pad::PadButton::R2);
+            state.analogButtonsL2 = std::max(state.analogButtonsL2, slots[slot].state.analogButtonsL2);
+        }
         state.buttons |= slots[slot].remappedHeldButtons;
         state.analogButtonsL2 = std::max(state.analogButtonsL2, slots[slot].heldHostL2);
         if (slot == 0) PadApplyInjectedInput_nid_postfix(&state);
@@ -924,8 +932,20 @@ PadInputState PadInput::handOff(int slot, PadInputState state) {
         neutral.intercepted = true;
         return neutral;
     }
+    std::uint32_t freshTriggers = 0;
+    if (slot == 0 && port0.Connected()) {
+        const auto merge = [&](Pad::PadButton button, std::uint8_t controller, std::uint8_t& keyboard) {
+            const auto mask = static_cast<std::uint32_t>(button);
+            if (keyboard == 0) heldKeyboardTriggers &= ~mask;
+            else if ((heldKeyboardTriggers & mask) != 0) keyboard = 0;
+            else freshTriggers |= mask;
+            keyboard = std::max(keyboard, controller);
+        };
+        merge(Pad::PadButton::L2, slots[slot].state.analogButtonsL2, state.analogButtonsL2);
+        merge(Pad::PadButton::R2, slots[slot].state.analogButtonsR2, state.analogButtonsR2);
+    }
     held &= state.buttons;
-    const auto suppressed = held & ~slots[slot].uncapturedHostButtons;
+    const auto suppressed = held & ~(slots[slot].uncapturedHostButtons | freshTriggers);
     state.buttons &= ~suppressed;
     slots[slot].heldTouchLeft &= state.touchLeft;
     slots[slot].heldTouchRight &= state.touchRight;
@@ -942,6 +962,8 @@ void PadInput::publish(std::uint64_t frame, int slot) {
     const auto suppressed = slots[slot].heldThroughCapture & ~slots[slot].uncapturedHostButtons;
     if (slots[slot].touchFromButton && (suppressed & static_cast<std::uint32_t>(Pad::PadButton::TouchPad)) != 0) controller.touch = {};
     if (slot == 0) {
+        controller.analogButtonsL2 = 0;
+        controller.analogButtonsR2 = 0;
         const auto composed = port0.Connected() ? keyboardMouse.Compose(controller) : PadInputState{};
         const auto state = handOff(0, composed);
         PadPublishInput_nid_postfix(state);

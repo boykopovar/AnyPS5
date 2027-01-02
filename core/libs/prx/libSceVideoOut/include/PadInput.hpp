@@ -111,6 +111,7 @@ private:
     Pad::InputMappingStore mappings;
     std::shared_ptr<const Pad::InputConfiguration> appliedMapping;
     Pad::KeyboardMouse keyboardMouse;
+    std::uint32_t heldKeyboardTriggers = 0;
     Pad::IdentifyMode identifyMode = Pad::IdentifyMode::Off;
     Pad::ControllerAssignment controllerAssignment = Pad::ControllerAssignment::FromEnvironment();
     std::array<ControllerSlot, PAD_MAX_CONTROLLERS> slots{};

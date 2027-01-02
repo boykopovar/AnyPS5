@@ -597,6 +597,31 @@ void ControllerHotkeysAfterModal(PadInput& padInput, DisplayWindow& window, int 
     trigger(false);
     Require(Pad::ReadState(0).analog_buttons_l2 == 0);
     button(SDL_CONTROLLER_BUTTON_A, false);
+    writeConfig("Circle\nL2 = KEY:R");
+    reloadMapping();
+    const auto keyR = [&](bool down) {
+        SDL_Event event{};
+        event.type = down ? SDL_KEYDOWN : SDL_KEYUP;
+        event.key.keysym.scancode = SDL_SCANCODE_R;
+        padInput.HandleEvent(event, window);
+    };
+    keyR(true);
+    Require(Pad::ReadState(0).analog_buttons_l2 == 255);
+    Require(ModalDialogOpen_nid_postfix(request));
+    padInput.Update(window);
+    ModalDialogClose_nid_postfix();
+    Require(SDL_JoystickSetVirtualAxis(joystick, SDL_CONTROLLER_AXIS_TRIGGERLEFT, 0) == 0);
+    SDL_JoystickUpdate();
+    padInput.Update(window);
+    Require(Pad::ReadState(0).analog_buttons_l2 == pressure);
+    keyR(false);
+    Require(Pad::ReadState(0).analog_buttons_l2 == pressure);
+    keyR(true);
+    Require(Pad::ReadState(0).analog_buttons_l2 == 255);
+    trigger(false);
+    Require(Pad::ReadState(0).analog_buttons_l2 == 255);
+    keyR(false);
+    Require(Pad::ReadState(0).analog_buttons_l2 == 0);
     for (bool capture : {false, true}) {
         writeConfig("Circle");
         reloadMapping();
@@ -1507,7 +1532,23 @@ int main(int argc, char** argv) {
     Require(Pad::ReadState(3).buttons == 0);
 
     Require(SDL_GameControllerFromInstanceID(nextSpare) == nullptr);
+    const auto pull = [&](SDL_Joystick* pad, Sint16 value) {
+        Require(pad != nullptr);
+        Require(SDL_JoystickSetVirtualAxis(pad, SDL_CONTROLLER_AXIS_TRIGGERLEFT, value) == 0);
+        SDL_JoystickUpdate();
+        padInput.Update(window);
+        return Pad::ReadState(2).analog_buttons_l2;
+    };
+    Require(pull(replacement, SDL_JOYSTICK_AXIS_MAX) == 255);
+    ModalDialogSetPresenter_nid_postfix(true);
+    ModalDialogRequest request;
+    request.message = u"Continue?";
+    request.buttons = {u"OK"};
+    Require(ModalDialogOpen_nid_postfix(request));
     detach(spare);
+    ModalDialogClose_nid_postfix();
+    ModalDialogSetPresenter_nid_postfix(false);
+    Require(pull(SDL_JoystickFromInstanceID(nextSpare), SDL_JOYSTICK_AXIS_MAX) == 255);
     Require(padInput.SlotOccupied(2));
     Require(SDL_GameControllerFromInstanceID(nextSpare) != nullptr);
     detach(nextSpare);
