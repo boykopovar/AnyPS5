@@ -1625,6 +1625,40 @@ void TestPlayback() {
     Check(allocations.textures >= 4, "video buffers not allocated as textures");
 }
 
+void TestLeftCrop() {
+    auto movie = Movie;
+    constexpr std::size_t spsOffset = 559;
+    movie[spsOffset + 8] = 0x9c;
+    movie[spsOffset + 9] = 0xfb;
+    std::ofstream("app0/left-crop.mp4", std::ios::binary).write(reinterpret_cast<const char*>(movie.data()), static_cast<std::streamsize>(movie.size()));
+
+    Events events;
+    auto init = InitData(&events);
+    auto* player = sceAvPlayerInit(&init);
+    Check(player != nullptr, "left crop init failed");
+    Check(sceAvPlayerAddSource(player, "/app0/left-crop.mp4") == 0, "left crop add source failed");
+    Check(WaitFor([&] { return events.Seen(EventReady); }), "left crop ready event missing");
+    AvPlayerStreamInfoEx stream{};
+    stream.this_size = sizeof(stream);
+    Check(sceAvPlayerGetStreamInfoEx(player, VideoStream, &stream) == 0, "left crop stream info failed");
+    CheckCroppedSize(stream.details.video, Width, Height);
+    Check(sceAvPlayerEnableStream(player, VideoStream) == 0, "left crop enable video failed");
+    Check(sceAvPlayerSetAvSyncMode(player, 1) == 0, "left crop no-sync mode rejected");
+    Check(sceAvPlayerStart(player) == 0, "left crop start failed");
+    AvPlayerFrameInfoEx frame{};
+    Check(WaitFor([&] { return sceAvPlayerGetVideoDataEx(player, &frame) != 0; }), "left crop frame missing");
+    const auto& video = frame.details.video;
+    const auto visible = video.pitch - video.crop_left_offset - video.crop_right_offset;
+    Check(visible == Width, "left crop produced a picture " + std::to_string(visible) + " pixels wide");
+    CheckVideoPicture(frame);
+    const auto* luma = static_cast<const std::uint8_t*>(frame.p_data);
+    constexpr int originalBoundary = 48;
+    constexpr int leftCrop = 12;
+    constexpr int boundary = originalBoundary - leftCrop;
+    Check(std::abs(luma[boundary - 1] - LumaFor(0)) <= 6 && std::abs(luma[boundary] - (255 - LumaFor(0))) <= 6, "the left crop did not shift the picture");
+    Check(sceAvPlayerClose(player) == 0, "left crop close failed");
+}
+
 void TestVp9OpusPlayback() {
     {
         std::ofstream file(WebmPath, std::ios::binary | std::ios::trunc);
@@ -4284,6 +4318,7 @@ int main(int argc, char** argv) {
         TestChangeStream();
         TestSeekDuringStreamChange();
         TestExtendedExports();
+        TestLeftCrop();
         TestSampleAspect();
         TestVariableDurationVideoSeek();
         TestFullRangeVideo();

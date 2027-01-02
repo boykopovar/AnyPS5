@@ -3,6 +3,7 @@
 
 #include "prx/libSceVdecCore/include/Api.hpp"
 #include "prx/libSceVdecCore/include/Decoder.hpp"
+#include "common/VideoFrameCrop.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -184,6 +185,7 @@ void OpenCodec(Decoder& decoder) {
     if (decoder.context == nullptr) throw std::runtime_error("VdecCore: cannot allocate codec context");
     decoder.context->width = static_cast<int>(decoder.geometry.width);
     decoder.context->height = static_cast<int>(decoder.geometry.height);
+    decoder.context->apply_cropping = 0;
     decoder.context->flags |= AV_CODEC_FLAG_COPY_OPAQUE;
     if (avcodec_open2(decoder.context, codec, nullptr) < 0) throw std::runtime_error("VdecCore: cannot open decoder");
 }
@@ -490,7 +492,7 @@ int APS5_VABI sceVdecCoreGetDecodeOutput(void* decoder, VdecCoreFrameBuffer* fra
         AVFrame*& frame;
         ~Release() { av_frame_free(&frame); }
     } release{frame};
-    if (frame->width <= 0 || frame->height <= 0) return VdecCoreErrorFatal;
+    if (!VideoFrameCrop::Apply(frame) || frame->width <= 0 || frame->height <= 0) return VdecCoreErrorFatal;
     PictureTimestamps timestamps{
         frame->pts == AV_NOPTS_VALUE ? VdecCorePtsInvalid : frame->pts,
         frame->pkt_dts == AV_NOPTS_VALUE ? VdecCorePtsInvalid : frame->pkt_dts,
