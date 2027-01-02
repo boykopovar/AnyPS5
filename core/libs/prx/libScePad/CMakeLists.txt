@@ -483,3 +483,10 @@ if(BUILD_TESTING)
     set_tests_properties(pad_command_timestamps PROPERTIES TIMEOUT 20 ENVIRONMENT
         "APS5_PAD_SCRIPT=;APS5_PAD_INPUT_FILE=pad-cmd-times.commands;APS5_PAD_SCRIPT_LIVE=;APS5_PAD_SCRIPT_LOOP_MS=0;APS5_PAD_RECORD=;APS5_PAD_REPLAY=")
 endif()
+
+if(BUILD_TESTING)
+    add_test_executable(pad_haptic_queue_eviction_tests tests/PadHapticQueueEviction.cpp)
+    target_include_directories(pad_haptic_queue_eviction_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    configure_host_test_executable(pad_haptic_queue_eviction_tests)
+    add_test(NAME pad_haptic_queue_eviction COMMAND pad_haptic_queue_eviction_tests)
+endif()
