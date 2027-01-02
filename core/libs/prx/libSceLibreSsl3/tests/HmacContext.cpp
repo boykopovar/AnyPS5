@@ -163,6 +163,25 @@ void FreeKeyedContext() {
     Require(allocations.empty());
 }
 
+void NullKeyIsEmpty() {
+    constexpr std::array<unsigned char, 32> emptyKeyDigest = {
+        0xfd, 0x7a, 0xdb, 0x15, 0x2c, 0x05, 0xef, 0x80, 0xdc, 0xcf, 0x50, 0xa1, 0xfa, 0x4c, 0x05, 0xd5,
+        0xa3, 0xec, 0x6d, 0xa9, 0x55, 0x75, 0xfc, 0x31, 0x2a, 0xe7, 0xc5, 0xd0, 0x91, 0x83, 0x63, 0x51};
+    constexpr unsigned char text[] = {'a', 'b', 'c'};
+    const auto compute = [](const void* key, int keyLength, const unsigned char* data, std::size_t length, const std::array<unsigned char, 32>& expected) {
+        std::array<unsigned char, 64> digest {};
+        std::uint32_t digestLength = 0;
+        Require(HMAC_nid_disambig1_nid_postfix(EVP_sha256_nid_postfix(), key, keyLength, data, length, digest.data(), &digestLength) == digest.data());
+        Require(digestLength == expected.size() && std::memcmp(digest.data(), expected.data(), digestLength) == 0);
+    };
+    compute(nullptr, 0, text, sizeof(text), emptyKeyDigest);
+    compute(nullptr, 16, text, sizeof(text), emptyKeyDigest);
+    compute("", 0, text, sizeof(text), emptyKeyDigest);
+    const auto key = FilledKey<20>(0x0b);
+    compute(key.data(), static_cast<int>(key.size()), Message, sizeof(Message), Rfc4231Case1Sha256);
+    Require(allocations.empty());
+}
+
 void HkdfDigestBoundsAndDerivation() {
     const std::array<std::uint8_t, 22> ikm = {
         0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b,
@@ -205,6 +224,7 @@ int main() {
     RoundTrip();
     RekeyFromLongToShortKey();
     FreeKeyedContext();
+    NullKeyIsEmpty();
     HkdfDigestBoundsAndDerivation();
     std::puts("libSceLibreSsl3 HMAC_CTX tests passed");
 }
