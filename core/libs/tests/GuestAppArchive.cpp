@@ -285,12 +285,14 @@ void Present(const std::filesystem::path& root) {
 
 void Names(const std::filesystem::path& root) {
     const std::string privateUse = "\xEF\x80\xBA";
-    const std::map<std::string, std::uint64_t> sizes{{"a" + privateUse + "b.txt", 1}, {"c:d.txt", 2}, {"both" + privateUse + ".txt", 3}, {"both:.txt", 4}, {"plain.txt", 5}};
+    const std::string oneByteLength = std::string(123, 's') + ".txt";
+    const std::string twoByteLength = std::string(124, 't') + ".txt";
+    const std::map<std::string, std::uint64_t> sizes{{"a" + privateUse + "b.txt", 1}, {"c:d.txt", 2}, {"both" + privateUse + ".txt", 3}, {"both:.txt", 4}, {"plain.txt", 5}, {oneByteLength, 6}, {twoByteLength, 7}};
     std::map<std::string, std::vector<char>> contents;
     for (const auto& [name, size] : sizes) contents["Odd:/" + name] = std::vector<char>(size, 'x');
     AppArchiveFixture::WriteArchive(root / "app0.zar", contents);
     AppArchiveNode node{};
-    for (const std::string name : {"a" + privateUse + "b.txt", std::string("c:d.txt"), "both" + privateUse + ".txt", std::string("plain.txt")})
+    for (const std::string name : {"a" + privateUse + "b.txt", std::string("c:d.txt"), "both" + privateUse + ".txt", std::string("plain.txt"), oneByteLength, twoByteLength})
         Require(Lookup(("/app0/Odd:/" + name).c_str(), node) && node.Size == sizes.at(name), ("the archive member " + name + " was not found").c_str());
     std::map<std::string, std::uint64_t> listed;
     for (const auto& entry : AppArchiveListDirectory_nid_no_patch(ResolveArchivedPath_nid_no_patch("/app0/Odd:"))) listed[entry.Name] = entry.Size;

@@ -64,6 +64,7 @@
  */
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
 #include "prx/libSceLibreSsl/include/Ec.hpp"
+#include "prx/libc/include/General.hpp"
 
 #include <stdexcept>
 
@@ -91,12 +92,22 @@ extern "C" {
 
 int APS5_VABI EC_GROUP_order_bits_nid_postfix(const EcGroup* group) {
     if (group == nullptr) throw std::invalid_argument("EC_GROUP_order_bits requires a group");
-    return static_cast<int>(group->group.nbits);
+    std::size_t nbits = 0;
+    if (!GuestCopyIn_nid_no_patch(&nbits, &group->group.nbits, sizeof(nbits)))
+        GuestFault_nid_no_patch("libSceLibreSsl3: unreadable EC_GROUP");
+    return static_cast<int>(nbits);
 }
 
 int APS5_VABI EC_GROUP_cmp_nid_postfix(const EcGroup* a, const EcGroup* b, void*) {
     if (!a || !b) throw std::invalid_argument("EC_GROUP_cmp requires two groups");
-    if (a->curve.nid != 0 && b->curve.nid != 0 && a->curve.nid != b->curve.nid) return 1;
+    int nidA = 0;
+    int nidB = 0;
+    if (!GuestCopyIn_nid_no_patch(&nidA, &a->curve.nid, sizeof(nidA)) ||
+        !GuestCopyIn_nid_no_patch(&nidB, &b->curve.nid, sizeof(nidB)) ||
+        !GuestReadable_nid_no_patch(a, sizeof(*a)) ||
+        !GuestReadable_nid_no_patch(b, sizeof(*b)))
+        GuestFault_nid_no_patch("libSceLibreSsl3: unreadable EC_GROUP");
+    if (nidA != 0 && nidB != 0 && nidA != nidB) return 1;
     const mbedtls_ecp_group& left = a->group;
     const mbedtls_ecp_group& right = b->group;
     if (mbedtls_mpi_cmp_mpi(&left.P, &right.P) != 0 || !SameA(left, right) || mbedtls_mpi_cmp_mpi(&left.B, &right.B) != 0) return 1;

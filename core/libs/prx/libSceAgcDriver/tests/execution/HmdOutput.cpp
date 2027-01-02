@@ -12,6 +12,7 @@
 #include <windows.h>
 #endif
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -91,43 +92,99 @@ void RegionTests() {
 
 std::uint64_t Shown() {
     std::uint64_t address = 0;
-    const bool shown = Hmd::Show([&](const DisplayBuffer& buffer) {
+    const auto shown = Hmd::Show([&](const DisplayBuffer& buffer) {
         address = buffer.address;
         return true;
     });
-    Require(shown == (address != 0), "the result of the copy is not returned");
+    Require(shown.has_value() == (address != 0), "the result of the copy is not returned");
     return address;
+}
+
+bool SubmitAndFlip(std::uint32_t index) {
+    static std::uint64_t frame = 100;
+    ++frame;
+    const bool accepted = Hmd::Submit(index, frame, nullptr);
+    Hmd::Flip(static_cast<std::int32_t>(index), frame);
+    return accepted;
 }
 
 void BufferTests() {
     const DisplayBuffer first{0x10000, Bgra8, 64, 64};
     const DisplayBuffer last{0x20000, Bgra8, 64, 64};
-    Require(!Hmd::Submit(0) && Shown() == 0, "an unregistered buffer is shown");
+    Require(!SubmitAndFlip(0) && Shown() == 0, "an unregistered buffer is shown");
     Require(Hmd::RegisterBuffer(0, first) && Hmd::RegisterBuffer(Hmd::MaxBuffers - 1, last), "a buffer in range is refused");
     Require(!Hmd::RegisterBuffer(Hmd::MaxBuffers, first), "a buffer past the last slot is registered");
-    Require(!Hmd::Submit(0), "a buffer is accepted without a session");
+    Require(!SubmitAndFlip(0), "a buffer is accepted without a session");
     Hmd::SetVrMode(true);
-    Require(!Hmd::Submit(0), "a buffer is accepted with VR mode but no session");
+    Require(!SubmitAndFlip(0), "a buffer is accepted with VR mode but no session");
     Hmd::SetVrMode(false);
     Hmd::SetSession(true);
-    Require(!Hmd::Submit(0), "a buffer is accepted with a session but no VR mode");
+    Require(!SubmitAndFlip(0), "a buffer is accepted with a session but no VR mode");
     Hmd::SetVrMode(true);
     Require(Shown() == 0, "a registered buffer is shown before it is submitted");
-    Require(Hmd::Submit(Hmd::MaxBuffers - 1) && Shown() == last.address, "the last slot is not shown");
-    Require(!Hmd::Submit(1) && !Hmd::Submit(Hmd::MaxBuffers) && !Hmd::Submit(0xffffffffu), "an unregistered buffer is accepted");
+    Require(SubmitAndFlip(Hmd::MaxBuffers - 1) && Shown() == last.address, "the last slot is not shown");
+    Require(!SubmitAndFlip(1) && !SubmitAndFlip(Hmd::MaxBuffers) && !SubmitAndFlip(0xffffffffu), "an unregistered buffer is accepted");
     Require(Shown() == last.address, "a refused buffer replaces the shown one");
     Hmd::UnregisterBuffer(0);
     Require(Shown() == last.address, "unregistering another buffer hides the shown one");
     Hmd::SetVrMode(false);
     Hmd::SetVrMode(true);
-    Require(Shown() == 0 && Hmd::Submit(Hmd::MaxBuffers - 1), "leaving VR mode keeps the buffer shown");
+    Require(Shown() == 0 && SubmitAndFlip(Hmd::MaxBuffers - 1), "leaving VR mode keeps the buffer shown");
     Hmd::SetSession(false);
     Hmd::SetSession(true);
     Require(Shown() == 0, "a new session shows the buffer of the last one");
-    Require(Hmd::Submit(Hmd::MaxBuffers - 1) && Shown() == last.address, "a buffer cannot be shown in a new session");
+    Require(SubmitAndFlip(Hmd::MaxBuffers - 1) && Shown() == last.address, "a buffer cannot be shown in a new session");
     Hmd::UnregisterBuffer(Hmd::MaxBuffers - 1);
     Hmd::WaitUnused();
-    Require(Shown() == 0 && !Hmd::Submit(Hmd::MaxBuffers - 1), "an unregistered buffer stays shown");
+    Require(Shown() == 0 && !SubmitAndFlip(Hmd::MaxBuffers - 1), "an unregistered buffer stays shown");
+}
+
+void FrameTests() {
+    const DisplayBuffer first{0x10000, Bgra8, 64, 64};
+    const DisplayBuffer second{0x20000, Bgra8, 64, 64};
+    Hmd::SetSession(true);
+    Hmd::SetVrMode(true);
+    Hmd::RegisterBuffer(0, first);
+    Hmd::RegisterBuffer(1, second);
+    AgcDriverHmdTrackHead_nid_no_patch(true);
+    const float head[7] = {1.0f, 2.0f, 3.0f, 0.0f, 0.6f, 0.0f, 0.8f};
+    Require(AgcDriverHmdSubmit_nid_no_patch(0, 7, head) && Shown() == 0 && !Hmd::Current(), "a frame is shown before it is flipped");
+    Hmd::Flip(1, 7);
+    Hmd::Flip(0, 8);
+    Hmd::Flip(-1, 7);
+    Require(Shown() == 0, "the flip of another buffer or frame shows a frame");
+    AgcDriverHmdFlip_nid_no_patch(0, 7);
+    const auto shown = Hmd::Current();
+    Require(Shown() == first.address && shown && shown->head && shown->head->position[2] == 3.0f && shown->head->orientation[1] == 0.6f, "a flipped frame is not shown with its head pose");
+    Require(Hmd::Current()->serial == shown->serial, "a shown frame changes without a flip");
+    constexpr float invalid[7] = {};
+    Require(AgcDriverHmdSubmit_nid_no_patch(1, 8, invalid) && AgcDriverHmdSubmit_nid_no_patch(0, 9, head) && Shown() == first.address, "a submitted frame replaces the shown one before its flip");
+    Hmd::Flip(1, 8);
+    Require(Shown() == second.address && !Hmd::Current()->head && Hmd::Current()->serial != shown->serial, "a frame without a valid head pose is not shown without one");
+    Hmd::Flip(0, 9);
+    Hmd::Flip(1, 8);
+    Require(Shown() == first.address, "an older frame is shown again");
+    const auto before = Hmd::Current()->serial;
+    Hmd::RegisterBuffer(0, first);
+    Require(Hmd::Current()->serial != before, "a changed buffer is not copied again");
+    AgcDriverHmdTrackHead_nid_no_patch(false);
+    Require(AgcDriverHmdSubmit_nid_no_patch(1, 10, head), "a frame is refused without head tracking");
+    Hmd::Flip(1, 10);
+    Require(Shown() == second.address && !Hmd::Current()->head, "a frame drawn without head tracking is placed in the world");
+    Require(Hmd::Submit(0, 11, nullptr), "a frame without a pose is refused");
+    Hmd::UnregisterBuffer(0);
+    Hmd::RegisterBuffer(0, first);
+    Hmd::Flip(0, 11);
+    Require(Shown() == second.address, "a frame outlives the buffer it was submitted for");
+    Hmd::UnregisterBuffer(0);
+    Hmd::UnregisterBuffer(1);
+    Hmd::SetVrMode(false);
+    Hmd::SetSession(false);
+
+    constexpr float s = 0.70710678f;
+    const auto placed = Hmd::Combine({{1.0f, 2.0f, 3.0f}, {0.0f, s, 0.0f, s}}, {{0.5f, 0.25f, 0.0f}, {s, 0.0f, 0.0f, s}});
+    const float expected[7] = {1.0f, 2.25f, 2.5f, 0.5f, 0.5f, -0.5f, 0.5f};
+    for (int i = 0; i < 7; ++i) Require(std::abs((i < 3 ? placed.position[i] : placed.orientation[i - 3]) - expected[i]) < 1e-5f, "an eye is not placed relative to the head");
 }
 
 DisplayBuffer Prepare(std::uint8_t* memory) {
@@ -227,10 +284,18 @@ void InputTests() {
     AgcDriverHmdTrackHead_nid_no_patch(false);
     Require(!AgcDriverHmdController_nid_no_patch(1, &read) && !Hmd::TakeRecenter(), "a recenter request or controller pose outlives the headset's registration");
     Hmd::SetController(1, controller, false);
+    float direction[3];
+    Require(!AgcDriverHmdGaze_nid_no_patch(direction), "a new session has a gaze direction");
+    constexpr float forward[3] = {0.0f, 0.25f, -1.0f};
+    Hmd::SetGaze(forward);
+    Require(AgcDriverHmdGaze_nid_no_patch(direction) && direction[1] == 0.25f && direction[2] == -1.0f, "the gaze direction is lost");
+    Hmd::SetGaze(nullptr);
+    Require(!AgcDriverHmdGaze_nid_no_patch(direction), "a lost gaze is still reported");
+    Hmd::SetGaze(forward);
     AgcDriverHmdHaptic_nid_no_patch(0, 0.5f);
     AgcDriverHmdRecenter_nid_no_patch();
     Hmd::SetSession(false);
-    Require(!AgcDriverHmdHeadPoses_nid_no_patch(poses) && !AgcDriverHmdController_nid_no_patch(1, &read) && Hmd::TakeHaptic(0) < 0.0f && !Hmd::TakeRecenter(), "input outlives its session");
+    Require(!AgcDriverHmdHeadPoses_nid_no_patch(poses) && !AgcDriverHmdController_nid_no_patch(1, &read) && !AgcDriverHmdGaze_nid_no_patch(direction) && Hmd::TakeHaptic(0) < 0.0f && !Hmd::TakeRecenter(), "input outlives its session");
     AgcDriverHmdHaptic_nid_no_patch(0, 0.5f);
     AgcDriverHmdRecenter_nid_no_patch();
     Hmd::SetSession(true);
@@ -279,6 +344,7 @@ int main() {
     try {
         RegionTests();
         BufferTests();
+        FrameTests();
         InputTests();
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;

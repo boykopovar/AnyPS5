@@ -4,10 +4,15 @@
 #include "prx/libSceAgc/Command/include/RegisterDefaults.hpp"
 #include <cstdint>
 #include "SceTypes.hpp"
+#include "prx/libc/include/General.hpp"
 
 extern "C" {
 
 uint32_t* APS5_VABI sceAgcDcbContextStateOp(CommandBuffer* buf, uint32_t operation) {
+#ifdef APS5_AGC_VSH
+    GuestFault_nid_no_patch(__func__);
+    return nullptr;
+#else
     if (operation == 3) {
         Agc::Command::Require(buf != nullptr, __func__, "null command buffer");
         const Agc::Command::CommandBufferAllocationScope allocation(buf);
@@ -34,6 +39,7 @@ uint32_t* APS5_VABI sceAgcDcbContextStateOp(CommandBuffer* buf, uint32_t operati
     auto* first = Agc::Command::Emit(buf, 0x28u, {0u, 0x80018001u}, __func__);
     Agc::Command::Emit(buf, 0x12u, {operation}, __func__);
     return first;
+#endif
 }
 
 uint64_t APS5_VABI sceAgcDcbContextStateOpGetSize(uint32_t operation) {
