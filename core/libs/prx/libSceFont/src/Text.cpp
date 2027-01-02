@@ -164,6 +164,33 @@ void ReleaseViews(FontStringData& data) {
     }
 }
 
+bool ResolveLineBreaks(UBiDi* bidi, const UChar* text, int length, const UBiDiLevel* levels, std::vector<UBiDiLevel>& lineLevels) {
+    UErrorCode status = U_ZERO_ERROR;
+    std::unique_ptr<UBiDi, decltype(&ubidi_close)> line(nullptr, ubidi_close);
+    int start = 0;
+    for (int i = 0; i < length; ++i) {
+        if (text[i] != 0x2028 && text[i] != u'\v' && text[i] != u'\f') continue;
+        if (!line) {
+            line.reset(ubidi_open());
+            if (!line) return false;
+            lineLevels.assign(levels, levels + length);
+        }
+        std::int32_t paragraphStart = 0;
+        ubidi_getParagraph(bidi, i, &paragraphStart, nullptr, nullptr, &status);
+        if (U_FAILURE(status)) return false;
+        start = std::max(start, paragraphStart);
+        if (start < i) {
+            ubidi_setLine(bidi, start, i, line.get(), &status);
+            const auto* resolved = ubidi_getLevels(line.get(), &status);
+            if (U_FAILURE(status) || !resolved) return false;
+            std::copy_n(resolved, i - start, lineLevels.begin() + start);
+        }
+        lineLevels[i] = 0;
+        start = i + 1;
+    }
+    return true;
+}
+
 bool LayoutVisual(FontStringData& data, bool arabic) {
     const int n = static_cast<int>(data.textCount);
     std::vector<UChar> text(arabic ? n + 1 : 2 * n), shaped;
@@ -189,17 +216,22 @@ bool LayoutVisual(FontStringData& data, bool arabic) {
     ubidi_setPara(bidi.get(), text.data(), length, data.writingForm == WRITING_FORM_HORIZONTAL_RTL, nullptr, &status);
     const auto* levels = ubidi_getLevels(bidi.get(), &status);
     if (U_FAILURE(status) || !levels) return false;
+    std::vector<UBiDiLevel> lineLevels;
+    if (!ResolveLineBreaks(bidi.get(), text.data(), length, levels, lineLevels)) return false;
+    if (!lineLevels.empty()) levels = lineLevels.data();
     std::vector<UBiDiLevel> characterLevels;
-    if (length == n) {
+    if (length == n && lineLevels.empty()) {
         ubidi_getVisualMap(bidi.get(), order.data(), &status);
         if (U_FAILURE(status)) return false;
     } else {
-        characterLevels.reserve(n);
-        for (int unit = 0; unit < length;) {
-            characterLevels.push_back(levels[unit]);
-            U16_FWD_1(text, unit, length);
+        if (length != n) {
+            characterLevels.reserve(n);
+            for (int unit = 0; unit < length;) {
+                characterLevels.push_back(levels[unit]);
+                U16_FWD_1(text, unit, length);
+            }
+            levels = characterLevels.data();
         }
-        levels = characterLevels.data();
         ubidi_reorderVisual(levels, n, order.data());
     }
     const auto isMark = [&](int j) {

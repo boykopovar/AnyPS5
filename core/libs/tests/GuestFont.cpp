@@ -616,6 +616,21 @@ static void CheckTextCodes(const FontMemory* memory, FontHandle font) {
     const std::uint32_t arabicLinesVisual[]{0xFE96, 0xFE91, '\n', 0xFEE2, 0xFE9F};
     checkVisual(arabicLines, arabicLinesVisual, lineOrder, 5, 0x11);
 
+    for (const std::uint32_t separator : {0x2028, 0x000B, 0x000C}) {
+        const std::uint32_t lines[]{0x0628, 0x062A, separator, 0x062C, 0x0645};
+        const std::uint32_t visual[]{0xFE96, 0xFE91, separator, 0xFEE2, 0xFE9F};
+        checkVisual(lines, visual, lineOrder, 5, 0x10);
+    }
+    const std::uint32_t splitRun[]{0x1E900, 0x1E901, ' ', 0x2028, 0x05E9, 0x05DC, '!'};
+    const std::uint32_t splitVisual[]{0x1E901, 0x1E900, ' ', 0x2028, 0x05DC, 0x05E9, '!'};
+    const unsigned splitOrder[]{1, 0, 2, 3, 5, 4, 6};
+    checkVisual(splitRun, splitVisual, splitOrder, 7, 0x12);
+
+    const std::uint32_t blankLine[]{0x05E9, '\n', 0x05D0, 0x05D1, 0x2028, 0x2028, 0x05DC};
+    const std::uint32_t blankVisual[]{0x05E9, '\n', 0x05D1, 0x05D0, 0x2028, 0x2028, 0x05DC};
+    const unsigned blankOrder[]{0, 1, 3, 2, 4, 5, 6};
+    checkVisual(blankLine, blankVisual, blankOrder, 7, 0x10);
+
     const std::uint32_t mixedCrlf[]{0x05E9, 0x05DC, '\r', '\n', 0x0641, 0x062D, 0x0635};
     const std::uint32_t mixedCrlfVisual[]{0x05DC, 0x05E9, '\r', '\n', 0xFEBA, 0xFEA4, 0xFED3};
     const unsigned mixedCrlfOrder[]{1, 0, 2, 3, 6, 5, 4};
