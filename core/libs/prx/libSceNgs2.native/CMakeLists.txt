@@ -46,7 +46,7 @@ if(BUILD_TESTING)
         set_tests_properties(ngs2_archived_waveform PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceNgs2.native>")
     endif()
-    target_compile_options(ngs2_filter_tests PRIVATE $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-ffp-contract=off> $<$<CXX_COMPILER_ID:MSVC>:/fp:strict>)
+    target_compile_options(ngs2_filter_tests PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/fp:strict>)
     add_sce_ngs2_test(libSceNgs2.native ngs2_pcm Ngs2Pcm.cpp)
     if(WIN32)
         add_test_executable(ngs2_raise_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/Ngs2Raise.cpp)

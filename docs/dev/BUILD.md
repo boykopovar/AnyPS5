@@ -264,7 +264,7 @@ Project switches accept `ON` or `OFF`:
 | `-DANYPS5_LIBRESSL_ORACLE=ON`    | `OFF`   | With `BUILD_TESTING=ON`, download LibreSSL 2.5.4 from ftp.openbsd.org at build time, check its SHA-256 and register `guest_libressl_oracle`, which compares `libSceLibreSsl` and `libSceLibreSsl3` exports with it and prints the cases and differences per function. Without the flag nothing is downloaded. |
 | `-DANYPS5_LTO=ON`                | `OFF`   | Build targets with GCC link-time optimization (`-flto`, `-fno-fat-lto-objects`), except targets in `ANYPS5_LTO_EXCLUDE`; requires GCC (`FATAL_ERROR` on other compilers). Intended for local and release GCC builds; default builds and CI keep it off. |
 
-GCC and Clang compile libc with `-ffp-contract=off` whatever the target CPU. Toolchains that default to x86-64-v3, such as GCC 15 on Ubuntu 26.04, would otherwise fuse `a * b + c` into FMA instructions, which changes the last bit of math results that must match the console.
+GCC and Clang compile everything with `-ffp-contract=off` whatever the target CPU. Toolchains that default to x86-64-v3, such as GCC 15 on the x86-64-v3 variant of Ubuntu 26.04, and builds with `-DANYPS5_MARCH=x86-64-v3` would otherwise fuse `a * b + c` into FMA instructions, which changes the last bit of results that must match the console. Code that needs a fused result calls `std::fma`.
 
 GCC compiles the project's own sources, but not those under `3rdparty/`, with `-fzero-init-padding-bits=all` when it accepts the option. Since GCC 15, `T value{}` no longer zeroes the padding of every structure, so copying such a structure into guest memory would expose host stack bytes to the guest.
 
@@ -352,7 +352,7 @@ The AGC driver's hot paths (the queue worker, the draw finisher and the draw com
 2. Play the scenes to optimize for. The instrumented driver writes its `.gcda` files next to its objects every 20 seconds and resets its counters, so a session ended by closing the emulator keeps everything up to the last dump. The driver's shutdown stops that thread and dumps once more. Check that the session reached the scenes before you build with the profile: a session that stayed in a menu still leaves `.gcda` files and the `use` build reports nothing (`-Wno-missing-profile`), but the driver is then laid out for the menu and can run the scenes slower than a plain build. The draw commits on the `[commits]` lines (`APS5_PROFILE_DRAW=1`) show whether the session drew the scenes. `APS5_PIPELINE_STATS=1` prints these lines too, but it disables graphics pipeline libraries, so a session recorded with it takes another path than a normal one. Delete the old `.gcda` files before recording again: a later session adds its counts to them.
 3. Configure the same directory with `-DAPS5_AGC_PROFILE=use` and build `libs` again. Functions changed after the recording lose their profile (`-Wno-coverage-mismatch`), so record again after large changes.
 
-`-DCMAKE_CXX_FLAGS="-march=x86-64-v3"` adds a further small gain on CPUs that have AVX2; such a build does not run on older CPUs. libc keeps `-ffp-contract=off` either way.
+`-DCMAKE_CXX_FLAGS="-march=x86-64-v3"` adds a further small gain on CPUs that have AVX2; such a build does not run on older CPUs. `-ffp-contract=off` stays in effect.
 
 ## Save transaction restart check
 

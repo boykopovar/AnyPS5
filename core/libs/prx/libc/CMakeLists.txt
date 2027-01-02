@@ -398,7 +398,7 @@ set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/src/MathExact.cpp
 set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/src/VersionedExtendedPrecision.cpp
         TARGET_DIRECTORY libc PROPERTIES COMPILE_OPTIONS "-frounding-math")
 set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/src/MathExpf.cpp
-        TARGET_DIRECTORY libc PROPERTIES COMPILE_OPTIONS "-frounding-math;-ffp-contract=off")
+        TARGET_DIRECTORY libc PROPERTIES COMPILE_OPTIONS "-frounding-math")
 set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/src/GuestWriteWatch.cpp
         DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} TARGET_DIRECTORY libc PROPERTIES COMPILE_OPTIONS
         "$<$<AND:$<CXX_COMPILER_ID:GNU>,$<VERSION_GREATER_EQUAL:$<CXX_COMPILER_VERSION>,14>,$<VERSION_LESS:$<CXX_COMPILER_VERSION>,15>>:-fno-ipa-modref>")
@@ -462,17 +462,7 @@ target_include_directories(libc PRIVATE
 
 target_link_libraries(libc PRIVATE zarchive)
 
-if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    target_compile_options(libc PRIVATE -ffp-contract=off $<$<CXX_COMPILER_ID:Clang,AppleClang>:-fno-slp-vectorize>)
-    if(BUILD_TESTING AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND NOT MSVC)
-        add_test(NAME libc_floating_point_contraction
-                COMMAND ${CMAKE_COMMAND} -DCOMPILER=${CMAKE_CXX_COMPILER}
-                    "-DARCHITECTURES=${CMAKE_OSX_ARCHITECTURES}"
-                    "-DOPTIONS=$<JOIN:$<TARGET_PROPERTY:libc,COMPILE_OPTIONS>, >"
-                    -DWORK=${CMAKE_CURRENT_BINARY_DIR}/libc_floating_point_contraction
-                    -P ${LIBS_INCLUDE_DIR}/tests/LibcFloatingPointContraction.cmake)
-    endif()
-endif()
+target_compile_options(libc PRIVATE $<$<CXX_COMPILER_ID:Clang,AppleClang>:-fno-slp-vectorize>)
 
 if(WIN32)
     target_link_libraries(libc PRIVATE shell32)

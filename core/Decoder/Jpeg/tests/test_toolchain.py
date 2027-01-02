@@ -1,3 +1,4 @@
+import json
 import pathlib
 import shutil
 import subprocess
@@ -29,6 +30,10 @@ class JpegToolchainFixture(unittest.TestCase):
             sources = "probe.c probe.cpp" if launcher else "probe.c"
             (jpeg / "CMakeLists.txt").write_text(f"""cmake_minimum_required(VERSION 3.20)
 project(JpegToolchainChild LANGUAGES {languages})
+if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang" AND CMAKE_GENERATOR MATCHES "Ninja|Makefiles")
+    set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+    install(FILES ${{CMAKE_BINARY_DIR}}/compile_commands.json DESTINATION .)
+endif()
 add_library(turbojpeg STATIC {sources})
 if(MSVC)
     set_target_properties(turbojpeg PROPERTIES OUTPUT_NAME turbojpeg-static)
@@ -70,6 +75,10 @@ add_jpeg_decoder(probe_decoder probe_runtime)
             archives = list((root / "build/libjpeg-turbo/lib").glob("*turbojpeg*"))
             self.assertTrue(archives)
             self.assertTrue(all(path.stat().st_size > 0 for path in archives))
+            commands = root / "build/libjpeg-turbo/compile_commands.json"
+            if commands.is_file():
+                for entry in json.loads(commands.read_text(encoding="utf-8")):
+                    self.assertIn("-ffp-contract=off", entry["command"], entry["file"])
             if launcher:
                 self.assertTrue((root / "C marker").is_file())
                 self.assertTrue((root / "CXX marker").is_file())
