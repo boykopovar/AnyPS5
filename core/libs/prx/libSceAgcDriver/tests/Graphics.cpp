@@ -5614,8 +5614,7 @@ void multisampleTests() {
             change(refused);
             expectFailure([&] { DecodeState(refused); }, reason);
         };
-        constexpr std::string_view writes = "fewer samples than the rasterizer is unsupported for color-writing draws that write or clear depth";
-        constexpr std::string_view tests = "fewer samples than the rasterizer is unsupported for color-writing draws with a depth or depth-bounds test";
+        constexpr std::string_view tests = "fewer samples than the rasterizer is unsupported for color-writing draws with a depth-bounds test";
         const auto stencilWriting = [&](auto change, const std::string& what) {
             auto writing = anchored;
             change(writing);
@@ -5645,6 +5644,14 @@ void multisampleTests() {
             anchorSampledCounts = VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT;
             const auto readOnly = DecodeState(anchored);
             Require(AgcDriver::Graphics::DepthAnchorRefusal(writeBack, state).empty() && AgcDriver::Graphics::DepthAnchorRefusal(writeBack, readOnly).empty(), "a device that samples depth and stencil at two and four samples refused a color-writing draw over a two-sample depth target: " + AgcDriver::Graphics::DepthAnchorRefusal(writeBack, state));
+            auto varying = anchored;
+            varying.context[0x302] = 0xe2c4a66au;
+            const auto untested = DecodeState(varying);
+            Require(untested.sampleLocationGrid && AgcDriver::Graphics::DepthAnchorRefusal(writeBack, untested).empty(), "a stencil-tested color draw whose coverage locations vary between pixels was refused over a two-sample depth target on a device without a 2x2 sample location grid");
+            varying.context[0x200] = 0x005005e3u;
+            const auto tested = DecodeState(varying);
+            Require(anchoredMap(tested, 0) == 0x76540010u && anchoredMap(tested, 1) == 0x76541110u && tested.sampleLocationGrid, "coverage samples of two pixels nearest different stored samples were not placed at different locations");
+            Require(AgcDriver::Graphics::DepthAnchorRefusal(writeBack, tested).find("its depth-tested sample locations differ between the pixels") != std::string::npos, "a depth-tested color draw whose stored-sample locations vary between pixels was not refused over a two-sample depth target on a device without a 2x2 sample location grid");
             anchorSampledCounts = VK_SAMPLE_COUNT_2_BIT;
             Require(AgcDriver::Graphics::DepthAnchorRefusal(writeBack, state).find("cannot be sampled at 4 samples to write the stored samples back") != std::string::npos, "a stencil-writing color draw over a two-sample depth target was not refused on a device that cannot sample its four-sample copy");
             Require(AgcDriver::Graphics::DepthAnchorRefusal(writeBack, readOnly).empty(), "a stencil-testing color draw that writes no stencil was refused for a four-sample copy it never samples");
@@ -5653,7 +5660,6 @@ void multisampleTests() {
             Require(AgcDriver::Graphics::DepthAnchorRefusal(writeBack, state).find("its stencil cannot be sampled at 4 samples to write the stored samples back") != std::string::npos, "a stencil-writing color draw over a two-sample depth target was not refused on a device that cannot sample four-sample stencil");
             anchorSampledCounts = savedSampled;
         }
-        anchorRefuses([](auto& refused) { refused.context[0x000] = 3u; }, writes);
         auto frontOnly = anchored;
         frontOnly.context[0x200] = 0x00300341u;
         frontOnly.context[0x10b] = 0x30000u;
@@ -5665,13 +5671,20 @@ void multisampleTests() {
         unmasked.context[0x10d] = 0x0000ff80u;
         state = DecodeState(unmasked);
         Require(state.depthAnchorSamples == 2 && state.stencilFront.writeMask == 0u && state.stencilBack.writeMask == 0u, "REPLACE under a stencil write mask of 0 was refused as a stencil write for a color-writing draw over a two-sample depth target");
-        anchorRefuses([](auto& refused) { refused.context[0x200] = 0x003003c3u; }, tests);
-        anchorRefuses([](auto& refused) { refused.context[0x200] = 0x003003c7u; }, writes);
-        anchorRefuses([](auto& refused) { refused.context[0x200] = 0x003003c7u; refused.context[0x10b] = 0x30u; }, writes);
+        for (const std::uint32_t control : {0x005005e3u, 0x005005e7u}) {
+            auto tested = anchored;
+            tested.context[0x200] = control;
+            state = DecodeState(tested);
+            Require(state.depthAnchorSamples == 2 && state.depthTest && state.depthWrite == (control == 0x005005e7u) && state.depthCompare == VK_COMPARE_OP_GREATER_OR_EQUAL && !state.leadingSamples && state.samples == 4 && state.customSampleLocations && !state.sampleLocationGrid, "a GEQUAL depth-tested color draw over a two-sample depth target (PPSA01317) was not drawn at the four coverage samples");
+            constexpr std::array<std::uint8_t, 4> storedLocations{0x6au, 0xa6u, 0x6au, 0x6au};
+            for (std::uint32_t pixel = 0; pixel < 4; ++pixel) {
+                for (std::uint32_t sample = 0; sample < 4; ++sample) Require(state.sampleLocations[pixel * 8u + sample] == storedLocations[sample], "the depth-tested color draw did not place each coverage sample at its stored sample's location");
+            }
+        }
+        anchorRefuses([](auto& refused) { refused.context[0x200] = 0x005005e3u; refused.context[0x201] = 0x00012202u; }, "with a depth test and without compressed Z interpolation (DB_EQAA.INTERPOLATE_COMP_Z)");
+        anchorRefuses([](auto& refused) { refused.context[0x200] = 0x005005e3u; refused.context[0x201] = 0x000d2202u; }, "with a depth test and source Z interpolation (DB_EQAA.INTERPOLATE_SRC_Z)");
         anchorRefuses([](auto& refused) { refused.context[0x200] = 0x003003c9u; refused.context[0x008] = 0u; refused.context[0x009] = 0x3f800000u; }, tests);
-        anchorRefuses([](auto& refused) { refused.context[0x000] = 1u; }, writes);
         anchorRefuses([](auto& refused) { refused.context[0x200] = 0x003003c9u; refused.context[0x10b] = 0x30u; refused.context[0x008] = 0u; refused.context[0x009] = 0x3f800000u; }, tests);
-        anchorRefuses([](auto& refused) { refused.context[0x200] = 0x003003c3u; refused.context[0x10b] = 0x30u; }, tests);
         auto writeWithoutTest = anchored;
         writeWithoutTest.context[0x200] = 0x003003c5u;
         state = DecodeState(writeWithoutTest);

@@ -6222,13 +6222,15 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
     }
     if (prepared.anchor) {
         Require(!pipeline->ReordersSamples(), "a depth target with fewer samples than the rasterizer is unsupported for color-writing draws on a device that puts the guest's samples in order");
+        Require(!pipelineState.depthTest || pipeline->SampleLocationsEnabled(), "a depth target with fewer samples than the rasterizer is unsupported for depth-tested color-writing draws when the pipeline cannot place coverage samples at their stored samples' locations");
         auto& anchor = *prepared.anchor;
         anchor.map = pipelineState.depthAnchorMap;
         anchor.region = {std::min({pipelineState.renderExtent.width, anchor.source.extent.width, anchor.twin.extent.width}), std::min({pipelineState.renderExtent.height, anchor.source.extent.height, anchor.twin.extent.height})};
         anchor.sourcePass = DepthAnchorSourcePass(anchor.sourceRendered, anchor.source.samples, anchor.region);
         anchor.twinPass = {SampleOrder{}, anchor.region, SampleLocations(pipelineState), pipeline->SampleLocationsEnabled()};
         anchor.collapse = rendersDepthTarget(state);
-        if (anchor.collapse) Require(anchor.sourcePass.grid.width == 1u && anchor.sourcePass.grid.height == 1u, "a depth target with fewer samples than the rasterizer is unsupported for color-writing draws that write stencil when its stored samples were rendered at sample locations that vary between pixels: they are written back at one pixel's locations");
+        anchor.collapseDepth = anchor.collapse && state.depthWrite;
+        if (anchor.collapse) Require(anchor.sourcePass.grid.width == 1u && anchor.sourcePass.grid.height == 1u, "a depth target with fewer samples than the rasterizer is unsupported for color-writing draws that write depth or stencil when its stored samples were rendered at sample locations that vary between pixels: they are written back at one pixel's locations");
     }
     prepared.depthLocations = passDepthLocations(context, pipelineState, *pipeline);
     noteDepthRendered(context, pipelineState, *pipeline);

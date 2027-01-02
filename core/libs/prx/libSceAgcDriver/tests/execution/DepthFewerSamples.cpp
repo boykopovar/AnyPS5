@@ -790,6 +790,39 @@ void StencilWritingColorCollapses(std::uint32_t locations, const std::string& wh
     }
 }
 
+void DepthWritingColorCollapses(std::uint32_t locations, const std::string& what) {
+    constexpr std::uint32_t greaterEqualWrite = 0x66u;
+    const AnchorTarget target{PlainColor, Rgba8Blended, FourFragments, nullptr, nullptr, "a four-sample color target"};
+    const auto registers = TargetRegisters(target);
+    const auto color = reinterpret_cast<std::uintptr_t>(target.color);
+    ClearPlanes();
+    std::vector<std::uint32_t> commands;
+    AppendDraw(commands, {.color = reinterpret_cast<std::uintptr_t>(Unused.data()), .targetMask = 0, .depthControl = DepthWriteAlways, .coverAll = true, .aaConfig = TwoSamples, .locations = locations & 0xffffu, .depth = 0.25f});
+    AppendDraw(commands, {.color = color, .colorInfo = target.info, .coverAll = true, .aaConfig = FourSamples, .locations = locations, .pixel = ConstantCode[Black].data(), .extra = registers});
+    AppendDraw(commands, {.color = color, .colorInfo = target.info, .depthControl = greaterEqualWrite, .shiftX = WritingShift, .aaConfig = FourSamples, .eqaa = EqaaAnchors, .locations = locations, .pixel = ConstantCode[Black].data(), .extra = registers, .depth = 0.5f});
+    AppendDraw(commands, {.color = color, .colorInfo = target.info, .depthControl = greaterEqualWrite, .coverAll = true, .aaConfig = FourSamples, .eqaa = EqaaAnchors, .locations = locations, .pixel = ConstantCode[White].data(), .extra = registers, .depth = 0.375f});
+    AppendDraw(commands, {.color = color, .colorInfo = target.info, .targetMask = 0xff, .coverAll = true, .aaConfig = FourSamples, .locations = locations, .extra = ResolveRegisters(target)});
+    std::fill(Resolved, Resolved + ColorBlockBytes, std::byte{Untouched});
+    Packet packet{commands.data(), static_cast<std::uint32_t>(commands.size()), 0, {}};
+    Require(sceAgcDriverSubmitDcb(&packet) == 0, what + ": the depth fill, the two depth-writing color draws and the CB resolve were not submitted");
+    AgcDriverWaitIdle_nid_postfix();
+    const auto drawn = [&](std::size_t index, std::uint32_t sample) {
+        const auto [x, y] = Location(locations, sample);
+        return InsideTestDraw(static_cast<std::uint32_t>(index % Width), static_cast<std::uint32_t>(index / Width), x, y, what, WritingShift);
+    };
+    const auto stored = CopiedDepth(what);
+    std::size_t different = 0;
+    for (std::size_t index = 0; index < Width * Height; ++index) {
+        different += drawn(index, 0) != drawn(index, 1);
+        for (std::uint32_t sample = 0; sample < 2; ++sample) {
+            const auto expected = drawn(index, sample) ? 0.5f : 0.375f;
+            Require(stored[sample][index] == expected, what + ": stored depth sample " + std::to_string(sample) + " holds " + std::to_string(stored[sample][index]) + " at texel " + std::to_string(index) + ", expected " + std::to_string(expected));
+        }
+    }
+    Require(different != 0, what + ": the depth-writing color draw covers both stored samples of every texel alike");
+    RequireResolve(what + ", the depth-tested color draw", [&](std::size_t index, std::uint32_t sample) { return !drawn(index, Anchor(locations, sample)); });
+}
+
 constexpr std::uint32_t TallerHeight = 8;
 constexpr std::string_view UnrecordedLocationsRefusal = "when no draw since its last other write recorded the sample locations it was rendered with";
 
@@ -973,6 +1006,7 @@ int main(int argc, char** argv) {
             if (Runs(Placed(StandardFourSampleLocations, 2u), "the standard four-sample locations case of the stencil-testing color draws is skipped, the device lacks VK_EXT_sample_locations for its leading two samples")) CoverFollowsAnchoredStencil(StandardFourSampleLocations, "the standard four-sample locations");
             if (Runs(Placed(0x4cc4a66au, 2u) && Placed(0x4cc4a66au, 4u), "the custom (-6,6), (6,-6), (4,-4), (-4,4) locations case of the stencil-testing color draws is skipped, the device lacks VK_EXT_sample_locations for its sample counts")) CoverFollowsAnchoredStencil(0x4cc4a66au, "four coverage samples at (-6,6), (6,-6), (4,-4) and (-4,4), each nearer one stored sample");
             if (Runs(Placed(0x22eea66au, 2u) && Placed(0x22eea66au, 4u), "the custom (-6,6), (6,-6), (-2,-2), (2,2) locations case of the stencil-testing color draws is skipped, the device lacks VK_EXT_sample_locations for its sample counts")) CoverFollowsAnchoredStencil(0x22eea66au, "four coverage samples at (-6,6), (6,-6), (-2,-2) and (2,2) (PPSA01317), whose samples 2 and 3 are assumed to take the lower stored sample of a tie");
+            if (Runs(Placed(0x22eea66au, 2u) && Placed(0x22eea66au, 4u), "the depth-writing color draws are skipped, the device lacks VK_EXT_sample_locations for its sample counts")) DepthWritingColorCollapses(0x22eea66au, "two depth-writing color draws over a two-sample depth target");
             ReusedTwinFollowsEachSource(StandardFourSampleLocations, "two color draws in one submission reusing one expanded depth target after different stencil fills");
             if (Runs(Placed(0xa66au, 2u), "the custom two-sample source locations case is skipped, the device lacks VK_EXT_sample_locations for two samples")) SourceCopyNamesItsRenderedLocations(0xa66au, true, StandardTwoSampleLocations, StandardFourSampleLocations, "a target stored at two samples at (-6,6) and (6,-6), then drawn over by a stencil-writing draw under rasterizer discard at the standard two-sample locations, read by a color draw at the standard four-sample locations");
             if (Runs(Placed(0xa66au, 2u) && Placed(0x22eea66au, 4u), "the custom (-6,6), (6,-6), (-2,-2), (2,2) locations case of the stored-sample copy is skipped, the device lacks VK_EXT_sample_locations for its sample counts")) SourceCopyNamesItsRenderedLocations(StandardTwoSampleLocations, false, 0xa66au, 0x22eea66au, "a target stored at the standard two-sample locations, then drawn over by a stencil-writing draw under rasterizer discard at (-6,6) and (6,-6), read by a color draw at (-6,6), (6,-6), (-2,-2) and (2,2)");
