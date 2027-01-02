@@ -248,6 +248,10 @@ void APS5_VABI _ZNK6icu_6813UnicodeString10pinIndicesERiS1__nid_postfix(const vo
     if (count != initialCount && !GuestCopyOut_nid_no_patch(size, &count, sizeof(count))) APS5_INVALID_ARG_EX;
 }
 
+std::int32_t APS5_VABI _ZNK6icu_6813UnicodeString10doHashCodeEv_nid_postfix(const void* self) {
+    return ReadGuest(self, __func__).hashCode();
+}
+
 std::int32_t APS5_VABI uhash_hashUnicodeString_nid_postfix(Icu::Element key) {
     if (!key.pointer) return 0;
     return ReadGuest(key.pointer, __func__).hashCode();

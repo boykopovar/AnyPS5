@@ -1,4 +1,5 @@
 #include "prx/libSceIcu/UnicodeStringSearch.hpp"
+#include "prx/libSceIcu/include/LegacyExports.hpp"
 #include "prx/libSceIcu/tests/RecoveredSignatureChecks.hpp"
 #include "tests/GuardedBuffer.hpp"
 #include "unicode/unistr.h"
@@ -69,6 +70,7 @@ void MatchesIcu() {
     const std::vector<std::int32_t> positions = {Minimum, -1, 0, 1, 2, 3, 5, 8, 1101, Maximum};
     for (const auto& content : texts) {
         const auto text = Native(content);
+        Require(_ZNK6icu_6813UnicodeString10doHashCodeEv_nid_postfix(Guest(text)) == text.hashCode());
         for (const std::int32_t value : std::initializer_list<std::int32_t>{0, 'a', 'b', 0xd83d, 0xde42, 0x1f642, 0x110000, -1}) {
             Require(LastUnit(Guest(text), static_cast<char16_t>(value)) == text.lastIndexOf(static_cast<char16_t>(value)));
             Require(LastCodePoint(Guest(text), value) == text.lastIndexOf(static_cast<UChar32>(value)));
