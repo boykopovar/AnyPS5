@@ -90,4 +90,24 @@ std::int8_t APS5_VABI _ZNK6icu_6813UnicodeString8endsWithEPKDsii_nid_postfix(con
     return text.endsWith(suffix.data(), 0, static_cast<std::int32_t>(suffix.size()));
 }
 
+std::int8_t APS5_VABI _ZNK6icu_6813UnicodeString7compareEiiRKS0_ii_nid_postfix(const void* self, std::int32_t start, std::int32_t length,
+    const void* other, std::int32_t offset, std::int32_t count) {
+    return ReadString(self, __func__).compare(start, length, ReadString(other, __func__), offset, count);
+}
+
+std::int8_t APS5_VABI _ZNK6icu_6813UnicodeString7compareEiiRKS0__nid_postfix(const void* self, std::int32_t start, std::int32_t length, const void* other) {
+    return ReadString(self, __func__).compare(start, length, ReadString(other, __func__));
+}
+
+std::int8_t APS5_VABI _ZNK6icu_6813UnicodeString7compareENS_14ConstChar16PtrEi_nid_postfix(const void* self, const char16_t* const* source, std::int32_t count) {
+    const auto text = ReadString(self, __func__);
+    const char16_t* pointer = nullptr;
+    if (!GuestCopyIn_nid_no_patch(&pointer, source, sizeof(pointer))) GuestFault_nid_no_patch(__func__);
+    if (!pointer || count == 0 || text.isBogus()) return text.compare(pointer, count);
+    const auto limit = text.length();
+    const auto units = count < 0 ? -1 : (std::min)(count, limit + 1);
+    const auto pattern = ReadPattern(pointer, 0, units, limit, __func__);
+    return text.compare(pattern.data(), static_cast<std::int32_t>(pattern.size()));
+}
+
 }

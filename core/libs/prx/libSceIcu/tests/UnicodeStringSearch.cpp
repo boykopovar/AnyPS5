@@ -1,4 +1,5 @@
 #include "prx/libSceIcu/UnicodeStringSearch.hpp"
+#include "prx/libSceIcu/include/LegacyExports.hpp"
 #include "prx/libSceIcu/tests/RecoveredSignatureChecks.hpp"
 #include "tests/GuardedBuffer.hpp"
 #include "unicode/unistr.h"
@@ -151,6 +152,18 @@ void GuestMemory() {
 int main() {
     Expected();
     MatchesIcu();
+    const icu::UnicodeString lhs(u"banana");
+    const icu::UnicodeString rhs(u"ana");
+    constexpr auto compareRanges = _ZNK6icu_6813UnicodeString7compareEiiRKS0_ii_nid_postfix;
+    constexpr auto compareString = _ZNK6icu_6813UnicodeString7compareEiiRKS0__nid_postfix;
+    constexpr auto compareUnits = _ZNK6icu_6813UnicodeString7compareENS_14ConstChar16PtrEi_nid_postfix;
+    Require(compareRanges(Guest(lhs), 2, 2, Guest(rhs), 1, 2) == 0);
+    Require(compareString(Guest(lhs), 1, 3, Guest(rhs)) == 0);
+    Require(compareString(Guest(lhs), 20, 2, Guest(rhs)) < 0);
+    const char16_t* value = u"banana!";
+    Require(compareUnits(Guest(lhs), &value, 6) == 0);
+    Require(compareUnits(Guest(lhs), &value, -1) < 0);
+    Require(compareUnits(Guest(lhs), &value, 3) > 0);
     SpecialStrings();
     GuestMemory();
 }

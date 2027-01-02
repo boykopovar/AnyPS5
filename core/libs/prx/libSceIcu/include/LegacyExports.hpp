@@ -545,7 +545,7 @@ int APS5_VABI _ZNK6icu_686Locale18getDisplayLanguageERKS0_RNS_13UnicodeStringE_n
 int APS5_VABI _ZN6icu_6813UnicodeString14findAndReplaceEiiRKS0_iiS2_ii_nid_postfix();
 int APS5_VABI _ZN6icu_6812ResourceSinkD2Ev_nid_postfix();
 void APS5_VABI ulocimp_toLanguageTag_nid_postfix(const char*, Icu::LocaleByteSink*, std::int8_t, std::int32_t*);
-int APS5_VABI _ZNK6icu_6813UnicodeString7compareENS_14ConstChar16PtrEi_nid_postfix();
+std::int8_t APS5_VABI _ZNK6icu_6813UnicodeString7compareENS_14ConstChar16PtrEi_nid_postfix(const void* self, const char16_t* const* source, std::int32_t count);
 int APS5_VABI _ZNK6icu_689LocaleKey9currentIDERNS_13UnicodeStringE_nid_postfix();
 int APS5_VABI _ZNK6icu_6819FilteredNormalizer26appendERNS_13UnicodeStringERKS1_R10UErrorCode_nid_postfix();
 std::int32_t APS5_VABI uhash_hashUnicodeString_nid_postfix(Icu::Element key);
@@ -1042,7 +1042,8 @@ int APS5_VABI _ZN6icu_6822BytesDictionaryMatcherD2Ev_nid_postfix();
 int APS5_VABI _ZN6icu_6813UnicodeStringC2ERKS0__nid_postfix();
 int APS5_VABI _ZN6icu_6820StackUResourceBundle3refEv_nid_postfix();
 int APS5_VABI _ZN6icu_6814UnicodeMatcherC2Ev_nid_postfix();
-int APS5_VABI _ZNK6icu_6813UnicodeString7compareEiiRKS0_ii_nid_postfix();
+std::int8_t APS5_VABI _ZNK6icu_6813UnicodeString7compareEiiRKS0_ii_nid_postfix(const void* self, std::int32_t start, std::int32_t length,
+    const void* other, std::int32_t offset, std::int32_t count);
 int APS5_VABI _ZN6icu_6812ByteSinkUtil12appendChangeEPKhS2_PKDsiRNS_8ByteSinkEPNS_5EditsER10UErrorCode_nid_postfix();
 int APS5_VABI _ZNK6icu_6815Normalizer2Impl21isDecompNoAlgorithmicEt_nid_postfix();
 int APS5_VABI _ZN6icu_6816ReorderingBuffer11setIteratorEv_nid_postfix();
@@ -1059,7 +1060,7 @@ int APS5_VABI sceIcuLegacyUnknown_oL_plus_GQoE8gsY_nid_no_patch();
 int APS5_VABI sceIcuLegacyUnknown_oLcBypHdLGY_nid_no_patch();
 int APS5_VABI _ZNK6icu_6819FilteredNormalizer29normalizeERKNS_13UnicodeStringERS1_R10UErrorCode_nid_postfix();
 int APS5_VABI _ZN6icu_6813EventListeneraSERKS0__nid_postfix();
-int APS5_VABI _ZNK6icu_6813UnicodeString7compareEiiRKS0__nid_postfix();
+std::int8_t APS5_VABI _ZNK6icu_6813UnicodeString7compareEiiRKS0__nid_postfix(const void* self, std::int32_t start, std::int32_t length, const void* other);
 void APS5_VABI ulocimp_getName_nid_postfix(const char*, Icu::LocaleByteSink*, std::int32_t*);
 int APS5_VABI sceIcuLegacyUnknown_oYNijK1VQbk_nid_no_patch();
 int APS5_VABI sceIcuLegacyUnknown_osoom0ghhoE_nid_no_patch();
