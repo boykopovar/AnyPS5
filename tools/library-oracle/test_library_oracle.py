@@ -288,6 +288,32 @@ class LibcComparisonTests(unittest.TestCase):
 
 
 class KnownTests(unittest.TestCase):
+    def test_expected_fault_transitions_are_reported_without_changing_the_verdict(self):
+        cases = (("crash", "hang", "TRANSITION\tcase_a\tcrash -> hang"),
+                 ("hang", "crash", "TRANSITION\tcase_a\thang -> crash"),
+                 ("crash", "crash", None))
+        for expected, observed, transition in cases:
+            with self.subTest(expected=expected, observed=observed), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                known = root / "known.tsv"
+                known.write_text(f"case_a\t{expected}\tknown failure\n", encoding="utf-8")
+                golden = root / "libc.golden.tsv"
+                golden.write_text("case_a\tfixture\n", encoding="utf-8")
+                replay = root / "library_oracle_replay"
+                replay.write_bytes(b"runner")
+                findings = {"case_a": (observed, "timed out" if observed == "hang" else "crashed")}
+                output = io.StringIO()
+                with mock.patch.object(library_oracle, "fetch", return_value=golden), \
+                        mock.patch.object(library_oracle, "replay", return_value=(findings, "compared 1")), \
+                        mock.patch.object(library_oracle, "missing_warning", return_value=None), \
+                        mock.patch("sys.stdout", output):
+                    status = library_oracle.main(["libc", "--replay", str(replay), "--known", str(known)])
+                self.assertEqual(status, 0)
+                if transition:
+                    self.assertIn(transition, output.getvalue().splitlines())
+                else:
+                    self.assertFalse(any(line.startswith("TRANSITION\t") for line in output.getvalue().splitlines()))
+
     def test_classify_separates_new_known_and_now_matching_findings(self):
         known = {"a": ("diff", "#1", "ret=0x1"), "b": ("crash", "#2", ""), "c": ("diff", "#3", "ret=0x3"), "e": ("crash", "#4", ""), "s": ("skip", "env", "")}
         findings = {"a": ("diff", "f() ret console=0x0 anyps5=0x1"), "b": ("diff", "y"), "d": ("hang", "z"), "e": ("hang", "w")}

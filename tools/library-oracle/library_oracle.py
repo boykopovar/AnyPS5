@@ -238,6 +238,11 @@ def classify(known, findings, ran_cases):
     return new, expected, stale
 
 
+def expected_transitions(known, findings):
+    return [(case, known[case][0], kind) for case, (kind, detail) in sorted(findings.items())
+            if case in known and known[case][0] != kind and is_known(known[case], kind, detail)]
+
+
 def case_ids(golden):
     ids = set()
     for line in Path(golden).read_text(encoding="utf-8", errors="replace").splitlines():
@@ -369,6 +374,8 @@ def main(argv=None):
         print(f"wrote {len(findings)} findings to {args.known}")
         return SKIPPED if offline else 0
     new, expected, stale = classify(known, findings, ran_cases)
+    for case, old_kind, new_kind in expected_transitions(known, findings):
+        print(f"TRANSITION\t{case}\t{old_kind} -> {new_kind}")
     for case, kind, detail, note in new:
         print(f"NEW {kind}\t{case}\t{detail}" + (f"\t(known as something else, {note})" if note else ""))
     for case, kind, reason in stale:
