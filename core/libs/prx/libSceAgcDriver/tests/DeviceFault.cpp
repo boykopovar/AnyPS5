@@ -1329,6 +1329,24 @@ void StalledBatchForgotten() {
     Require(stalled.Progress().stalled == 10 && stalled.Progress().stalledMs == 2000, "the batch a timed-out wait saw unfinished was not kept");
 }
 
+void StalledBatchWithSubmitUnderway() {
+    using namespace std::chrono_literals;
+    AgcDriver::StalledBatches stalled;
+    const AgcDriver::StalledBatches::Clock::time_point start{};
+    stalled.NoteSubmitted(1, start);
+    stalled.NoteSubmitted(2, start);
+    stalled.NoteReached(1, start + 1ms);
+    stalled.NoteAttempted(3);
+    stalled.NoteReached(2, start + 3s);
+    stalled.NoteSubmitted(3, start + 3s + 1ms);
+    stalled.NoteReached(3, start + 3s + 2ms);
+    Require(stalled.Progress().stalled == 2, "a batch handed to the queue before the stall ended, but not yet noted as submitted, cleared it");
+    stalled.NoteAttempted(4);
+    stalled.NoteSubmitted(4, start + 3s + 3ms);
+    stalled.NoteReached(4, start + 3s + 4ms);
+    Require(stalled.Progress().stalled == 0, "a batch handed to the queue after the stall ended did not clear it");
+}
+
 void LastWorkInferredFirstUnfinished() {
     const auto ring = std::make_unique<AgcDriver::FaultTokenRing>();
     AgcDriver::StalledBatches stalled;
@@ -1453,6 +1471,7 @@ int main() {
         LastWorkStalledThenAllFinished();
         StalledBatchSeenByWatcher();
         StalledBatchForgotten();
+        StalledBatchWithSubmitUnderway();
         LastWorkSubmitAttempt();
         EffectiveBracketFromCheckpoint();
     } catch (const std::exception& error) {

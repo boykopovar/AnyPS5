@@ -211,7 +211,7 @@ private:
         if (keepStalled && unfinished != 0 && outstandingSince && now - *outstandingSince >= StallTime) {
             stalledSerial = unfinished;
             stalledMs = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(now - *outstandingSince).count());
-            submittedAtStall = submitted;
+            submittedAtStall = std::max(submitted, attemptedSerial.load(std::memory_order_acquire));
         } else if (!keepStalled || serial > submittedAtStall + 1) {
             stalledSerial = 0;
             stalledMs = 0;
