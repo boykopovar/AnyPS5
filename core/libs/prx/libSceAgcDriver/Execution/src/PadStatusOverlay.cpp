@@ -31,6 +31,7 @@ bool batteryDropped(PadPower before, PadPower after) {
 bool padEvent(const PadSlotStatus& before, const PadSlotStatus& after) {
     if (after.connected != before.connected) return true;
     if (!after.connected) return false;
+    if (after.instanceId != before.instanceId) return true;
     return after.kind != before.kind || after.name != before.name || batteryDropped(before.power, after.power);
 }
 
