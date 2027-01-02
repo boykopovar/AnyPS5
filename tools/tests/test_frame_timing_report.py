@@ -297,6 +297,62 @@ class FrameTimingReportTest(unittest.TestCase):
             self.assertIn('line 3: malformed frame timing metric', error.getvalue())
             self.assertEqual(output.getvalue(), '')
 
+    def test_budget_counts_misses_excess_and_longest_streak(self):
+        from decimal import Decimal
+        values = [16, 20, 24, 16, 40]
+        lines = [frame(1000 + 10 * index, [], number=index + 1, output=7, interval=str(value))
+                 for index, value in enumerate(values)]
+        report = frame_timing_report.summarize(lines, budget=Decimal('16'))
+        entry = report['budget']['outputs'][0]
+        self.assertEqual(report['budget']['budget_ms'], 16.0)
+        self.assertEqual((entry['measured_intervals'], entry['over_budget']), (5, 3))
+        self.assertEqual(entry['excess_ms'], 36.0)
+        self.assertEqual(entry['longest_streak'], {'frames': 2, 'excess_ms': 12.0, 'start_frame': 2, 'end_frame': 3,
+                                                   'start_offset_s': 0.01, 'end_offset_s': 0.02})
+
+        without_middle = [line for index, line in enumerate(lines) if index != 2]
+        entry = frame_timing_report.summarize(without_middle, budget=Decimal('16'))['budget']['outputs'][0]
+        self.assertEqual(entry['over_budget'], 2)
+        self.assertEqual(entry['longest_streak']['frames'], 1)
+
+    def test_budget_streak_breaks_on_missing_interval_and_frame_gap(self):
+        from decimal import Decimal
+        missing = [frame(1000, [], number=1, output=7, interval='20'),
+                   frame(1010, [], number=2, output=7), frame(1020, [], number=3, output=7, interval='24')]
+        entry = frame_timing_report.summarize(missing, budget=Decimal('16'))['budget']['outputs'][0]
+        self.assertEqual((entry['over_budget'], entry['longest_streak']['frames']), (2, 1))
+        gap = [frame(1000, [], number=1, output=7, interval='20'), frame(1010, [], number=2, output=7, interval='24'),
+               frame(1020, [], number=4, output=7, interval='24')]
+        entry = frame_timing_report.summarize(gap, budget=Decimal('16'))['budget']['outputs'][0]
+        self.assertEqual(entry['longest_streak']['frames'], 2)
+        self.assertEqual(entry['longest_streak']['start_frame'], 1)
+        self.assertEqual(entry['longest_streak']['end_frame'], 2)
+
+    def test_budget_is_tracked_per_output_and_equal_interval_is_not_a_miss(self):
+        from decimal import Decimal
+        lines = [frame(1000, [], number=1, output=7, interval='20'), frame(1010, [], number=1, output=9, interval='16'),
+                 frame(1020, [], number=2, output=7, interval='21')]
+        budgets = frame_timing_report.summarize(lines, budget=Decimal('16'))['budget']['outputs']
+        self.assertEqual([(entry['output'], entry['over_budget']) for entry in budgets], [(7, 2), (9, 0)])
+        self.assertIsNone(budgets[1]['longest_streak'])
+
+    def test_cli_budget_text_and_json(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'frame-timing.log'
+            path.write_text(''.join(frame(1000 + 16 * index, [], number=index + 1, interval=str(value))
+                                    for index, value in enumerate((16, 20, 24))), encoding='utf-8')
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(frame_timing_report.main([str(path), '--budget-ms', '16', '--json']), 0)
+            entry = json.loads(output.getvalue())['budget']['outputs'][0]
+            self.assertEqual((entry['over_budget'], entry['longest_streak']['frames']), (2, 2))
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                frame_timing_report.main([str(path), '--budget-ms', '16'])
+            self.assertIn('output -: 2 of 3 intervals over budget, 12.000 ms excess; longest streak 2 frames', output.getvalue())
+            with contextlib.redirect_stderr(io.StringIO()) as error, self.assertRaises(SystemExit) as status:
+                frame_timing_report.main([str(path), '--budget-ms', '0'])
+            self.assertEqual(status.exception.code, 2)
+            self.assertIn('positive decimal number of milliseconds', error.getvalue())
+
     def test_cli_skips_unterminated_last_record(self):
         complete = frame(1016.0, [('Driver.Draw.total', '(10,7.000,2.000)')])
         tails = (

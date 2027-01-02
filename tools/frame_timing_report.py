@@ -15,17 +15,88 @@ FLIP_INTERVAL = re.compile(r' flip_interval_ms=(\S*)')
 FRAME_FIELDS = re.compile(r' (frame|output)=([0-9]+)(?=\s|$)')
 
 
-def record_outlier(heap, limit, line_number, line, offset, metrics):
+def flip_interval(line, line_number):
     match = FLIP_INTERVAL.search(line)
     if match is None:
-        return
+        return None
     try:
         interval = Decimal(match.group(1))
-        interval_ms = float(interval)
-        if not math.isfinite(interval_ms) or interval < 0:
+        if not math.isfinite(float(interval)) or interval < 0:
             raise ValueError
     except (InvalidOperation, ValueError):
         raise ValueError(f'line {line_number}: invalid flip_interval_ms') from None
+    return interval
+
+
+class FrameBudget:
+    def __init__(self, budget):
+        self.budget = budget
+        self.outputs = {}
+
+    def _state(self, output):
+        return self.outputs.setdefault(output, {'measured': 0, 'misses': 0, 'excess': Decimal(0),
+                                                'last_frame': None, 'run': None, 'best': None})
+
+    @staticmethod
+    def _close(state):
+        run = state['run']
+        if run is not None and (state['best'] is None or run['frames'] > state['best']['frames']):
+            state['best'] = run
+        state['run'] = None
+
+    def observe(self, output, frame, offset, interval):
+        state = self._state(output)
+        contiguous = frame is None or state['last_frame'] is None or frame == state['last_frame'] + 1
+        if frame is not None:
+            state['last_frame'] = frame
+        if not contiguous or interval is None:
+            self._close(state)
+        if interval is None:
+            return
+        state['measured'] += 1
+        if interval <= self.budget:
+            self._close(state)
+            return
+        excess = interval - self.budget
+        state['misses'] += 1
+        state['excess'] += excess
+        run = state['run']
+        if run is None:
+            run = state['run'] = {'frames': 0, 'excess': Decimal(0), 'start_frame': frame, 'start_offset': offset}
+        run['frames'] += 1
+        run['excess'] += excess
+        run['end_frame'] = frame
+        run['end_offset'] = offset
+
+    def report(self):
+        outputs = []
+        for output in sorted(self.outputs, key=lambda value: (value is not None, value or 0)):
+            state = self.outputs[output]
+            best = state['best']
+            if state['run'] is not None and (best is None or state['run']['frames'] > best['frames']):
+                best = state['run']
+            outputs.append({
+                'output': output,
+                'measured_intervals': state['measured'],
+                'over_budget': state['misses'],
+                'excess_ms': float(state['excess']),
+                'longest_streak': None if best is None else {
+                    'frames': best['frames'],
+                    'excess_ms': float(best['excess']),
+                    'start_frame': best['start_frame'],
+                    'end_frame': best['end_frame'],
+                    'start_offset_s': float(best['start_offset']),
+                    'end_offset_s': float(best['end_offset']),
+                },
+            })
+        return {'budget_ms': float(self.budget), 'outputs': outputs}
+
+
+def record_outlier(heap, limit, line_number, line, offset, metrics):
+    interval = flip_interval(line, line_number)
+    if interval is None:
+        return
+    interval_ms = float(interval)
     key = (interval, -line_number)
     if len(heap) == limit and key <= heap[0][:2]:
         return
@@ -49,7 +120,7 @@ def record_outlier(heap, limit, line_number, line, offset, metrics):
         heapq.heappush(heap, entry)
 
 
-def summarize(lines, start=0.0, end=None, *, outlier_limit=None, output_handle=None):
+def summarize(lines, start=0.0, end=None, *, outlier_limit=None, output_handle=None, budget=None):
     start = Decimal(str(start))
     if end is not None:
         end = Decimal(str(end))
@@ -57,6 +128,7 @@ def summarize(lines, start=0.0, end=None, *, outlier_limit=None, output_handle=N
     frames = 0
     stages = {}
     outliers = []
+    tracker = None if budget is None else FrameBudget(budget)
     for line_number, line in enumerate(lines, 1):
         if not line.startswith('[FrameTiming]'):
             continue
@@ -74,14 +146,18 @@ def summarize(lines, start=0.0, end=None, *, outlier_limit=None, output_handle=N
         offset = (at - first) / 1000
         if offset < start or (end is not None and offset > end):
             continue
+        fields = dict(FRAME_FIELDS.findall(line))
         if output_handle is not None:
-            fields = dict(FRAME_FIELDS.findall(line))
             if 'output' not in fields or int(fields['output']) != output_handle:
                 continue
         frames += 1
         metrics = METRIC.findall(line)
         if len(metrics) != line.count('=('):
             raise ValueError(f'line {line_number}: malformed frame timing metric')
+        if tracker is not None:
+            tracker.observe(int(fields['output']) if 'output' in fields else None,
+                            int(fields['frame']) if 'frame' in fields else None,
+                            offset, flip_interval(line, line_number))
         if outlier_limit:
             record_outlier(outliers, outlier_limit, line_number, line, offset, metrics)
         for name, count, total, maximum, size in metrics:
@@ -108,6 +184,8 @@ def summarize(lines, start=0.0, end=None, *, outlier_limit=None, output_handle=N
         report['output'] = output_handle
     if outlier_limit is not None:
         report['outliers'] = [entry[2] for entry in sorted(outliers, reverse=True)]
+    if tracker is not None:
+        report['budget'] = tracker.report()
     return report
 
 
@@ -119,6 +197,16 @@ def window_bound(value):
     if not bound.is_finite():
         raise argparse.ArgumentTypeError('expected a decimal number of seconds')
     return bound
+
+
+def budget_bound(value):
+    try:
+        budget = Decimal(value)
+    except InvalidOperation:
+        raise argparse.ArgumentTypeError('expected a positive decimal number of milliseconds') from None
+    if not budget.is_finite() or budget <= 0:
+        raise argparse.ArgumentTypeError('expected a positive decimal number of milliseconds')
+    return budget
 
 
 def main(argv=None):
@@ -143,6 +231,9 @@ def main(argv=None):
     parser.add_argument('--top', type=int, default=30)
     parser.add_argument('--match', default=None, help='keep stages whose name contains this text')
     parser.add_argument('--outliers', type=int, metavar='N', help='also show the N longest logged flip intervals')
+    parser.add_argument('--budget-ms', type=budget_bound, default=None, metavar='MS',
+                        help='report consecutive logged flip intervals above this frame budget, per output; '
+                             'an interval equal to the budget is not a miss')
     parser.add_argument('--json', action='store_true')
     args = parser.parse_args(normalized)
     if args.output_handle is not None and not 0 <= args.output_handle <= 0xffffffff:
@@ -156,7 +247,7 @@ def main(argv=None):
     try:
         with open(args.log, encoding='utf-8-sig', errors='replace') as handle:
             report = summarize(handle, args.start, args.end, outlier_limit=args.outliers,
-                               output_handle=args.output_handle)
+                               output_handle=args.output_handle, budget=args.budget_ms)
     except OSError as error:
         parser.error(f"{args.log}: {error.strerror or error}")
     except (ValueError, InvalidOperation) as error:
@@ -176,6 +267,16 @@ def main(argv=None):
             print(f"{report['frames']} frames{selection}")
             for row in report['stages']:
                 print(f"{row['ms_per_frame']:9.3f} ms/frame {row['calls_per_frame']:9.1f} calls/frame {row['us_per_call']:9.2f} us/call  {row['stage']}")
+            if 'budget' in report:
+                print(f"\nbudget {report['budget']['budget_ms']:g} ms")
+                for entry in report['budget']['outputs']:
+                    output = '-' if entry['output'] is None else entry['output']
+                    streak = entry['longest_streak']
+                    longest = 'none' if streak is None else (
+                        f"{streak['frames']} frames, {streak['excess_ms']:.3f} ms excess, "
+                        f"frames {streak['start_frame']}-{streak['end_frame']}")
+                    print(f"output {output}: {entry['over_budget']} of {entry['measured_intervals']} intervals over budget, "
+                          f"{entry['excess_ms']:.3f} ms excess; longest streak {longest}")
             if args.outliers is not None:
                 print(f'\n{len(outliers)} longest logged flip intervals')
                 for outlier in outliers:
