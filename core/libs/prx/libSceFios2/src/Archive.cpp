@@ -4,6 +4,8 @@
 #include "prx/libkernel/File/include/File.hpp"
 #include "prx/libkernel/File/include/FileFlags.hpp"
 #include <zlib.h>
+#include <LzmaDec.h>
+#include <cstdlib>
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -128,7 +130,6 @@ bool ParseHeader(const std::uint8_t* raw, PsarcHeader& header) {
     if (header.blockSize == 0 || header.blockSize > MaxBlockSize) return false;
     const std::uint64_t entriesBytes = static_cast<std::uint64_t>(header.tocEntries) * header.tocEntrySize;
     if (entriesBytes > header.tocLength - PsarcHeaderBytes) return false;
-    if (header.compression == PsarcCompressionLzma) NotImplemented_nid_no_patch(__func__);
     return true;
 }
 
@@ -140,6 +141,26 @@ bool ReadExactKernel(int descriptor, void* buffer, std::size_t length, std::int6
         done += static_cast<std::size_t>(count);
     }
     return true;
+}
+
+bool DecodeLzmaBlock(const std::vector<std::uint8_t>& input, std::vector<std::uint8_t>& output) {
+    constexpr std::size_t headerSize = LZMA_PROPS_SIZE + sizeof(std::uint64_t);
+    if (input.size() <= headerSize) return false;
+    std::uint64_t declared = 0;
+    for (unsigned i = 0; i < 8; ++i) declared |= std::uint64_t{input[LZMA_PROPS_SIZE + i]} << (8 * i);
+    const bool unknownSize = declared == UINT64_MAX;
+    if (!unknownSize && declared != output.size()) return false;
+    const ISzAlloc allocator{
+        [](ISzAllocPtr, std::size_t bytes) { return std::malloc(bytes); },
+        [](ISzAllocPtr, void* pointer) { std::free(pointer); }
+    };
+    SizeT consumed = input.size() - headerSize;
+    SizeT written = output.size();
+    ELzmaStatus status = LZMA_STATUS_NOT_SPECIFIED;
+    const auto result = LzmaDecode(output.data(), &written, input.data() + headerSize, &consumed,
+                                   input.data(), LZMA_PROPS_SIZE, LZMA_FINISH_END, &status, &allocator);
+    if (result != SZ_OK || written != output.size() || consumed != input.size() - headerSize) return false;
+    return status == LZMA_STATUS_FINISHED_WITH_MARK || (!unknownSize && status == LZMA_STATUS_MAYBE_FINISHED_WITHOUT_MARK);
 }
 
 bool HasZlibHeader(const std::uint8_t* data, std::size_t size) {
@@ -164,6 +185,7 @@ struct MountedArchive {
     std::mutex ioMutex;
     std::string mountPath;
     bool ignoreCase = false;
+    bool lzma = false;
     std::uint32_t blockSize = 0;
     std::vector<PsarcEntry> entries;
     std::vector<std::uint32_t> blockSizes;
@@ -221,7 +243,9 @@ struct MountedArchive {
                 compressed.resize(static_cast<std::size_t>(storedSize));
                 if (!ReadExactKernel(descriptor, compressed.data(), compressed.size(), static_cast<std::int64_t>(diskOffset))) return false;
                 blockBuffer.resize(static_cast<std::size_t>(expectedSize));
-                if (HasZlibHeader(compressed.data(), compressed.size())) {
+                if (lzma) {
+                    if (!DecodeLzmaBlock(compressed, blockBuffer)) return false;
+                } else if (HasZlibHeader(compressed.data(), compressed.size())) {
                     uLongf destLen = static_cast<uLongf>(expectedSize);
                     const int zres = uncompress(blockBuffer.data(), &destLen, compressed.data(), static_cast<uLong>(compressed.size()));
                     if (zres != Z_OK || destLen != expectedSize) return false;
@@ -347,6 +371,7 @@ std::int32_t ArchiveMount(const std::string& archivePath, const std::string& mou
     archive->mountPath = CleanPath(mountPath);
     archive->ignoreCase = (header.flags & PsarcFlagIgnoreCase) != 0;
     archive->blockSize = header.blockSize;
+    archive->lzma = header.compression == PsarcCompressionLzma;
     archive->entries.resize(header.tocEntries);
 
     for (std::uint32_t i = 0; i < header.tocEntries; ++i) {
