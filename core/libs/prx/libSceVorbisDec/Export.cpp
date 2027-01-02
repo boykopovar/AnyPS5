@@ -13,6 +13,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -163,6 +164,13 @@ bool CopyGuestIn(void* destination, const void* source, std::size_t size) {
     return ok;
 }
 
+bool ReadableGuest(const void* source, std::size_t size) {
+    const int saved = errno;
+    const bool ok = GuestReadable_nid_no_patch(source, size);
+    errno = saved;
+    return ok;
+}
+
 bool CopyGuestOut(void* destination, const void* source, std::size_t size) {
     const int saved = errno;
     const bool ok = GuestCopyOut_nid_no_patch(destination, source, size);
@@ -207,12 +215,21 @@ extern "C" {
 
 int APS5_VABI sceVorbisDecOpenCallbacks(void* datasource, void* vf, const char* initial, std::int64_t ibytes, GuestCallbacks callbacks) {
     RequireFile(vf, __func__);
+    if (initial && ibytes > 0) {
+        if (static_cast<std::uint64_t>(ibytes) > std::numeric_limits<std::size_t>::max()) return OV_EFAULT;
+        if (!ReadableGuest(initial, static_cast<std::size_t>(ibytes))) return OV_EFAULT;
+    }
     if (initial && (ibytes < std::numeric_limits<long>::min() || ibytes > std::numeric_limits<long>::max())) {
         throw std::runtime_error(std::string(__func__) + ": an initial byte count outside the host long range is not implemented");
     }
     std::vector<char> initialCopy;
     if (initial && ibytes > 0) {
-        initialCopy.resize(static_cast<std::size_t>(ibytes));
+        try {
+            initialCopy.resize(static_cast<std::size_t>(ibytes));
+        } catch (const std::bad_alloc&) {
+            if (!ReadableGuest(initial, static_cast<std::size_t>(ibytes))) return OV_EFAULT;
+            throw;
+        }
         if (!CopyGuestIn(initialCopy.data(), initial, initialCopy.size())) return OV_EFAULT;
     }
     Take(vf).reset();

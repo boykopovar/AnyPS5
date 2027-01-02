@@ -1,10 +1,12 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ResultWarnings.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/DeferredLabels.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/LabelDeadlines.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/SynchronizationStatistics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/FrameRecorder.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/LabelDemand.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
 #include "prx/libc/include/HostThreadSlot.hpp"
@@ -16,6 +18,14 @@
 #include <vector>
 
 namespace AgcDriver::DriverDetail {
+
+void AddActiveLabelWaiter() {
+    activeLabelWaiters.fetch_add(1u, std::memory_order_relaxed);
+}
+
+void RemoveActiveLabelWaiter() {
+    activeLabelWaiters.fetch_sub(1u, std::memory_order_relaxed);
+}
 
 DeferredLabels& deferredLabels() {
     struct Slot {};
@@ -85,6 +95,10 @@ std::chrono::microseconds Driver::labelFlushDeadline() {
 }
 
 std::chrono::microseconds Driver::labelIdleDeadline() {
+    return EffectiveLabelIdleDeadline(labelDeadlines());
+}
+
+std::chrono::microseconds Driver::labelIdleFallbackDeadline() {
     return labelDeadlines().idle;
 }
 
@@ -136,6 +150,32 @@ std::uint64_t Driver::batchCap() {
     return value;
 }
 
+bool Driver::submitIfGpuIdle(VulkanDevice& localDevice, bool draws) {
+    if (!Graphics::Recorder::IdleProbeDue(batchIdleCap())) return false;
+    Graphics::Recorder::NoteIdleProbe();
+    if (localDevice.SubmittedWorkRunning()) return false;
+    const PerformanceTrace::SubmitCauseScope cause(SubmitCause::GpuIdle);
+    localDevice.SubmitRecorded(draws);
+    Graphics::Recorder::NoteEarlySubmit();
+    return true;
+}
+
+bool Driver::submitStrandedWork(VulkanDevice& localDevice) {
+    if (!localDevice.OpenCompletionPending() || runningWorkers.load(std::memory_order_acquire) != 0) return false;
+    if (DrawPipeline::Queue0().Busy() || DrawFinisher::Busy() || localDevice.SubmittedWorkRunning()) return false;
+    const PerformanceTrace::SubmitCauseScope cause(SubmitCause::GpuIdle);
+    localDevice.SubmitRecorded(false);
+    return true;
+}
+
+std::uint64_t Driver::batchIdleCap() {
+    static const std::uint64_t value = [] {
+        const char* text = std::getenv("APS5_BATCH_IDLE_CAP");
+        return text ? std::strtoull(text, nullptr, 10) : 0ull;
+    }();
+    return value;
+}
+
 void Driver::recordDeferredLabels(VulkanDevice* localDevice, std::uint32_t queue) {
     auto& deferred = deferredLabels();
     if (deferred.labels.empty()) return;
@@ -150,6 +190,7 @@ void Driver::recordDeferredLabels(VulkanDevice* localDevice, std::uint32_t queue
         VulkanDevice* device;
         ~Clear() {
             const bool failed = std::uncaught_exceptions() != 0;
+            if (failed) NoteResultWarning(ResultWarning::LabelsDropped);
             if (failed) std::fprintf(stderr, "[gpu] queue 0x%x dropped %zu queued labels: their record failed\n", queue, labels.size());
             if (failed && device != nullptr) {
                 device->DropEarlyLabelReap();
@@ -167,17 +208,17 @@ void Driver::recordDeferredLabels(VulkanDevice* localDevice, std::uint32_t queue
         const auto bytes = std::span<const std::byte>(label.bytes).first(label.size);
         const auto stamp = ++eventSerial;
         const auto kind = label.completion ? LabelWriteKind::Completion : LabelWriteKind::Store;
-        const int reason = localDevice != nullptr ? localDevice->WriteLabelOnGpu(label.address, bytes, stamp, queue, first, kind) : 4;
+        const int reason = localDevice != nullptr ? localDevice->WriteLabelOnGpu(label.address, bytes, label.width, stamp, queue, first, kind) : 4;
         first = false;
         countLabelOutcome(reason);
         if (reason != 0 && reason != 5) {
             if (reason != 1 && reason != 7 && localDevice != nullptr) localDevice->WaitIdle();
-            FrameRecorder::StoreGpuBytes(label.address, bytes, 4);
+            FrameRecorder::StoreGpuLabels(label.address, bytes, label.width);
             KernelWakeSleepers_nid_no_patch();
         } else {
             FrameRecorder::NoteGpuStore(label.address, bytes);
         }
-        noteLabelStore(label.address, bytes, stamp, queue);
+        noteLabelStore(label.address, bytes, stamp, queue, true, label.issued);
     }
     if (localDevice != nullptr) {
         localDevice->ReapAfterEarlyLabel(queue);
@@ -347,6 +388,19 @@ Driver::RecaptureScope::RecaptureScope() {
 
 Driver::RecaptureScope::~RecaptureScope() {
     Recapturing::Set(false);
+}
+
+bool& Driver::specializedImageSelectors() {
+    thread_local bool specialized = false;
+    return specialized;
+}
+
+Driver::SpecializedSelectorsScope::SpecializedSelectorsScope() : previous(specializedImageSelectors()) {
+    specializedImageSelectors() = true;
+}
+
+Driver::SpecializedSelectorsScope::~SpecializedSelectorsScope() {
+    specializedImageSelectors() = previous;
 }
 
 void Driver::noteQueuedLabels(std::uint32_t queue) {

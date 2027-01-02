@@ -416,6 +416,9 @@ def convert(relinker, source, work, arguments):
     code, stdout, stderr, wall, cpu, peak, commit = measure([str(relinker), *arguments, str(source), str(output)])
     if code != 0:
         raise RuntimeError("%s exited with %d\n%s\n%s" % (relinker, code, stdout.decode(errors="replace")[-4000:], stderr.decode(errors="replace")[-4000:]))
+    if not output.is_file() or output.stat().st_size == 0:
+        raise RuntimeError("%s exited with 0 but produced no nonempty %s (arm: %s)"
+                           % (relinker, output.name, " ".join(arguments)))
     outputs = {path.name: describe(path.read_bytes()) for path in sorted(work.iterdir()) if path != source}
     for path in work.iterdir():
         if path != source:

@@ -162,7 +162,7 @@ struct PathSegment {
     std::uint8_t padding[3];
 };
 
-struct Path {
+struct DragImagePath {
     union {
         std::uint8_t empty{0};
         PathSegment segment;
@@ -195,7 +195,7 @@ struct Optional {
 struct DragImage {
     WtfAbi::RefPtr<CairoSurface> m_dragImageRef;
     Optional<TextIndicatorData> m_indicatorData;
-    Optional<Path> m_visiblePath;
+    Optional<DragImagePath> m_visiblePath;
 };
 
 static_assert(sizeof(PathMoveTo) == 8);
@@ -207,8 +207,8 @@ static_assert(sizeof(PathDataArc) == 28);
 static_assert(sizeof(PathCloseSubpath) == 1);
 static_assert(sizeof(PathSegment) == 56);
 static_assert(offsetof(PathSegment, index) == 52);
-static_assert(sizeof(Path) == 64);
-static_assert(offsetof(Path, index) == 56);
+static_assert(sizeof(DragImagePath) == 64);
+static_assert(offsetof(DragImagePath, index) == 56);
 static_assert(sizeof(TextIndicatorData) == 112);
 static_assert(offsetof(TextIndicatorData, textRectsInBoundingRectCoordinates) == 48);
 static_assert(offsetof(TextIndicatorData, contentImageScaleFactor) == 64);
@@ -220,8 +220,8 @@ static_assert(offsetof(TextIndicatorData, presentationTransition) == 104);
 static_assert(offsetof(TextIndicatorData, options) == 106);
 static_assert(sizeof(Optional<TextIndicatorData>) == 120);
 static_assert(offsetof(Optional<TextIndicatorData>, engaged) == 112);
-static_assert(sizeof(Optional<Path>) == 72);
-static_assert(offsetof(Optional<Path>, engaged) == 64);
+static_assert(sizeof(Optional<DragImagePath>) == 72);
+static_assert(offsetof(Optional<DragImagePath>, engaged) == 64);
 static_assert(sizeof(DragImage) == 200);
 static_assert(offsetof(DragImage, m_dragImageRef) == 0);
 static_assert(offsetof(DragImage, m_indicatorData) == 8);

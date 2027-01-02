@@ -15,6 +15,7 @@
 #include <list>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <stop_token>
 #include <string>
 #include <system_error>
@@ -433,29 +434,51 @@ public:
         Background* held;
     };
 
+    class Batch {
+    public:
+        Batch() : outer(batched) { batched = true; }
+        ~Batch() { batched = outer; }
+
+        Batch(const Batch&) = delete;
+        Batch& operator=(const Batch&) = delete;
+
+    private:
+        bool outer;
+    };
+
     explicit CompileMemory(Headroom headroom, std::chrono::milliseconds poll = std::chrono::milliseconds(500), std::uint64_t reserve = 0, Headroom jobHeadroom = {}, std::chrono::milliseconds retryDrainTimeout = RetryDrainTimeout) : headroom(std::move(headroom)), jobHeadroom(std::move(jobHeadroom)), poll(poll), retryDrainTimeout(retryDrainTimeout), reserve(reserve) {}
 
     VkResult Compile(std::uint64_t spirvBytes, const char* what, const std::function<VkResult()>& create) {
         if (current != nullptr && &current->memory == this) return create();
         const auto bytes = EstimateHostBytes(spirvBytes);
+        const auto inBatch = batched;
         {
             std::lock_guard lock(mutex);
+            if (inBatch) batchActive.insert(bytes);
             ++foreground;
             foregroundBytes += bytes;
-            largest = std::max(largest, foregroundBytes);
+            if (inBatch) batchBytes += bytes;
+            largest = std::max(largest, foregroundBytes - batchBytes + (batchActive.empty() ? 0 : *batchActive.rbegin()));
         }
         struct Leave {
             CompileMemory& memory;
             std::uint64_t bytes;
+            bool inBatch;
             bool retrying = false;
             ~Leave() {
-                if (retrying) {
+                {
                     std::lock_guard lock(memory.mutex);
-                    --memory.retrying;
+                    if (retrying) --memory.retrying;
+                    if (inBatch) {
+                        memory.batchBytes -= bytes;
+                        memory.batchActive.erase(memory.batchActive.find(bytes));
+                    }
+                    --memory.foreground;
+                    memory.foregroundBytes -= bytes;
                 }
-                memory.leave(memory.foreground, memory.foregroundBytes, bytes);
+                memory.changed.notify_all();
             }
-        } leave{*this, bytes};
+        } leave{*this, bytes, inBatch};
         const auto result = create();
         if (result != VK_ERROR_UNKNOWN && result != VK_ERROR_OUT_OF_HOST_MEMORY) return result;
         {
@@ -515,6 +538,7 @@ private:
     }
 
     static inline thread_local Background* current = nullptr;
+    static inline thread_local bool batched = false;
     mutable std::mutex mutex;
     std::condition_variable_any changed;
     Headroom headroom;
@@ -527,6 +551,8 @@ private:
     std::uint64_t backgroundBytes = 0;
     std::uint64_t foreground = 0;
     std::uint64_t foregroundBytes = 0;
+    std::uint64_t batchBytes = 0;
+    std::multiset<std::uint64_t> batchActive;
     std::uint64_t retrying = 0;
     std::uint64_t retries = 0;
     std::uint64_t drainedRetries = 0;

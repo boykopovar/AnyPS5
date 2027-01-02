@@ -574,11 +574,13 @@ TFloat ParseFloatHost(const char* text, char** end, TFloat (*parse)(const char*,
     if (*subject == '+' || *subject == '-') ++subject;
     const bool hexadecimal = subject[0] == '0' && (subject[1] == 'x' || subject[1] == 'X') && parsedEnd > subject + 2;
     if constexpr (std::is_same_v<TFloat, float>) {
-        const float magnitude = value < 0 ? -value : value;
-        if (value != 0 && magnitude < std::numeric_limits<float>::min()) {
-            const long double exact = std::strtold(text, nullptr);
-            const bool roundedUp = magnitude == std::numeric_limits<float>::denorm_min() && (exact < 0 ? -exact : exact) < magnitude;
-            errno = hexadecimal ? (roundedUp ? ERANGE : saved) : (static_cast<long double>(value) != exact ? ERANGE : saved);
+        constexpr auto minimumNormalBits = std::bit_cast<std::uint32_t>(std::numeric_limits<float>::min());
+        const std::uint32_t magnitude = std::bit_cast<std::uint32_t>(value) & 0x7fffffffu;
+        if (magnitude - 1u < minimumNormalBits - 1u) {
+            const long double exact = std::fabs(std::strtold(text, nullptr));
+            const long double parsed = std::ldexp(static_cast<long double>(magnitude), -149);
+            const bool roundedUp = magnitude == 1 && exact < parsed;
+            errno = hexadecimal ? (roundedUp ? ERANGE : saved) : (parsed != exact ? ERANGE : saved);
         }
         return value;
     }
@@ -632,8 +634,7 @@ bool HasHexadecimalPrefix(const char* text, const char* parsedEnd) {
 double SonyStrtodHost_nid_no_patch(const char* str, char** end) {
     char* parsedEnd = nullptr;
     const double value = ParseFloatHost<double>(str, &parsedEnd, std::strtod);
-    const double magnitude = value < 0 ? -value : value;
-    if (parsedEnd != str && !HasHexadecimalPrefix(str, parsedEnd) && value != 0 && magnitude < std::numeric_limits<double>::min()) errno = ERANGE;
+    if (parsedEnd != str && !HasHexadecimalPrefix(str, parsedEnd) && std::fpclassify(value) == FP_SUBNORMAL) errno = ERANGE;
     SonyStoreHostEnd(end, parsedEnd);
     return value;
 }
@@ -898,6 +899,21 @@ size_t APS5_VABI strlcpy_nid_postfix(char* dest, const char* src, size_t size) {
     return strlcpy_nid_no_patch(dest, src, size);
 }
 
+bool StopAtRejectedSign_nid_no_patch(const char* str, char** endptr) {
+    const auto space = [](char c) { return c == ' ' || (c >= '\t' && c <= '\r'); };
+    auto cursor = reinterpret_cast<std::uintptr_t>(str);
+    char c;
+    do {
+        if (!GuestCopyIn_nid_no_patch(&c, reinterpret_cast<const void*>(cursor), 1)) return false;
+        ++cursor;
+    } while (space(c));
+    if (c != '+' && c != '-') return false;
+    if (!GuestCopyIn_nid_no_patch(&c, reinterpret_cast<const void*>(cursor), 1)) return false;
+    if (c != '+' && c != '-' && !space(c)) return false;
+    SonyStoreEnd(endptr, const_cast<char*>(str));
+    return true;
+}
+
 bool StopAtPrefixLetter_nid_no_patch(const char* str, char** endptr, int base) {
     if (base != 0 && base != 2 && base != 16) return false;
     const char* const start = str;
@@ -921,6 +937,7 @@ bool RejectIntegerBase_nid_no_patch(const char* str, char** endptr, int base, bo
 }
 
 std::int64_t APS5_VABI strtol_nid_no_patch(const char* str, char** endptr, int base) {
+    if ((base < 0 || base == 1 || base > 36) && StopAtRejectedSign_nid_no_patch(str, endptr)) return 0;
     return ParseInteger<long long>(str, endptr, base, std::strtoll);
 }
 
@@ -934,7 +951,7 @@ std::uint64_t APS5_VABI strtoul_nid_postfix(const char* str, char** endptr, int 
 }
 
 long long APS5_VABI strtoll_nid_no_patch(const char* str, char** endptr, int base) {
-    return ParseInteger<long long>(str, endptr, base, std::strtoll);
+    return strtol_nid_no_patch(str, endptr, base);
 }
 
 
@@ -1620,7 +1637,7 @@ double APS5_VABI _WStod_nid_postfix(const char16_t* str, char16_t** endptr, std:
 }
 
 float APS5_VABI _WStof_nid_postfix(const char16_t* str, char16_t** endptr, std::int64_t pten) {
-    return ParseAsciiPrefix(str, endptr, [pten](const char* text, char** end) { return _Stofx_nid_postfix(text, end, pten, nullptr); });
+    return ParseAsciiPrefix(str, endptr, [pten](const char* text, char** end) { return SonyWideStofHost_nid_no_patch(text, end, pten); });
 }
 
 long double APS5_VABI _WStold_nid_postfix(const char16_t* str, char16_t** endptr, std::int64_t pten) {

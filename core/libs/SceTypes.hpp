@@ -1790,6 +1790,13 @@ struct SaveDataMemorySet2 {
     std::uint8_t reserved[24];
 };
 
+struct SaveDataMemorySync {
+    std::int32_t user_id;
+    std::uint32_t slot_id;
+    std::uint32_t option;
+    std::uint8_t reserved[28];
+};
+
 struct SaveDataTransferringMount {
     std::int32_t user_id;
     const SceSaveDataTitleId* title_id;

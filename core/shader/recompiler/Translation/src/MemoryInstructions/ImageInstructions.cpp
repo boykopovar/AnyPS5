@@ -1,5 +1,6 @@
 #include "Translation/TranslationContext.hpp"
 #include "Recompiler.hpp"
+#include <array>
 #include <stdexcept>
 
 namespace ShaderRecompiler {
@@ -148,7 +149,9 @@ bool TranslationContext::imageBy(const RdnaInstruction& inst) {
     memory.imageHasMip = packed ? id == 0x73u || id == 0x74u || id == 0x79u || id == 0x7au : (id & 8u) != 0u;
     memory.imagePacked = packed;
     memory.imageByElements = packed ? (id == 0x71u || id == 0x74u || id == 0x77u || id == 0x7au ? 4u : 2u) : (id & 1u) != 0u ? 4u : 2u;
-    if (packed && !store && memory.dmask != 1u) {
+    const bool covered = packed ? store || memory.dmask == 1u : memory.dmask == 15u || (memory.dmask == 3u && memory.imageByElements == 2u);
+    if (!covered) {
+        if (store) return true;
         for (std::uint32_t index = 0u; index < memory.dataDwords; ++index) writeOperand(offsetOperand(inst.destination, index), &ir.Constant(0u));
         return true;
     }
@@ -160,7 +163,9 @@ bool TranslationContext::imageBy(const RdnaInstruction& inst) {
         (void)ir.Emit(IrOpcode::ImageWrite, IrOpcodeType(IrOpcode::ImageWrite), {resource, address, data, &exec}, addMemoryInfo(memory, inst.programCounter));
         return true;
     }
-    IrValue& result = ir.Emit(IrOpcode::ImageRead, IrOpcodeType(IrOpcode::ImageRead), {resource, address, &exec}, addMemoryInfo(memory, inst.programCounter));
+    IrValue* zero = &ir.Constant(0u);
+    IrValue& empty = ir.Emit(IrOpcode::CompositeConstructU32x4, IrOpcodeType(IrOpcode::CompositeConstructU32x4), {zero, zero, zero, zero});
+    IrValue& result = ir.Emit(IrOpcode::ImageRead, IrOpcodeType(IrOpcode::ImageRead), {resource, address, &empty, &exec}, addMemoryInfo(memory, inst.programCounter));
     writeImageComponents(inst.destination, &result, memory, 4u);
     return true;
 }
@@ -169,22 +174,62 @@ bool TranslationContext::imageLoad(const RdnaInstruction& inst) {
     const MemoryInfo memory = imageMemoryInfoFromInstruction(inst);
     IrValue* resource = getImageResource(memory);
     IrValue* address = makeImageAddress(inst, inst.source0);
+    std::array<IrValue*, 4> previous{&ir.Constant(0u), &ir.Constant(0u), &ir.Constant(0u), &ir.Constant(0u)};
+    if (!memory.imagePacked && memory.imageByElements == 0u) {
+        if (memory.dataBits == 16u) {
+            for (std::uint32_t index = 0; index < memory.dataDwords && index < 4u; ++index) {
+                previous[index] = &readRawU32(offsetOperand(inst.destination, index)).Value();
+            }
+        } else {
+            const std::uint32_t mask = memory.dmask != 0u ? memory.dmask : 1u;
+            std::uint32_t dstIndex = 0;
+            for (std::uint32_t component = 0; component < 4u; ++component) {
+                if (((mask >> component) & 1u) != 0u) {
+                    previous[component] = &readRawU32(offsetOperand(inst.destination, dstIndex++)).Value();
+                }
+            }
+        }
+    }
+    IrValue& old = ir.Emit(IrOpcode::CompositeConstructU32x4, IrOpcodeType(IrOpcode::CompositeConstructU32x4), {previous[0], previous[1], previous[2], previous[3]});
     IrValue& exec = ir.GetExec();
-    IrValue& result = ir.Emit(IrOpcode::ImageRead, IrOpcodeType(IrOpcode::ImageRead), {resource, address, &exec}, addMemoryInfo(memory, inst.programCounter));
+    IrValue& result = ir.Emit(IrOpcode::ImageRead, IrOpcodeType(IrOpcode::ImageRead), {resource, address, &old, &exec}, addMemoryInfo(memory, inst.programCounter));
     writeImageComponents(inst.destination, &result, memory, 4u);
     return true;
 }
 
 bool TranslationContext::imageMsaaLoad(const RdnaInstruction& inst) {
     MemoryInfo memory = imageMemoryInfoFromInstruction(inst);
+    memory.dmask = 1u;
     memory.dataDwords = 1u;
     memory.componentCount = 1u;
     IrValue* resource = getImageResource(memory);
     IrValue& exec = ir.GetExec();
+    std::array<IrValue*, 4> data{};
+    std::uint32_t count = 0u;
     for (std::uint32_t fragment = 0u; fragment < 4u; ++fragment) {
+        if (((inst.imageDmask >> fragment) & 1u) == 0u) {
+            continue;
+        }
         IrValue* address = makeImageAddress(inst, inst.source0, fragment);
-        IrValue& result = ir.Emit(IrOpcode::ImageRead, IrOpcodeType(IrOpcode::ImageRead), {resource, address, &exec}, addMemoryInfo(memory, inst.programCounter));
-        writeImageComponents(offsetOperand(inst.destination, fragment), &result, memory, 4u);
+        IrValue* zero = &ir.Constant(0u);
+        IrValue& empty = ir.Emit(IrOpcode::CompositeConstructU32x4, IrOpcodeType(IrOpcode::CompositeConstructU32x4), {zero, zero, zero, zero});
+        IrValue& result = ir.Emit(IrOpcode::ImageRead, IrOpcodeType(IrOpcode::ImageRead), {resource, address, &empty, &exec}, addMemoryInfo(memory, inst.programCounter));
+        IrValue& value = ir.CompositeExtract(result, 0u);
+        if (!inst.imageD16) {
+            data[count] = &value;
+        } else if (count % 2u == 0u) {
+            data[count / 2u] = &value;
+        } else {
+            data[count / 2u] = &ir.BitwiseOr(*data[count / 2u], ir.ShiftLeftLogical(value, ir.Constant(16u)));
+        }
+        ++count;
+    }
+    if (inst.imageD16 && count % 2u != 0u) {
+        IrValue& previous = readRawU32(offsetOperand(inst.destination, count / 2u)).Value();
+        data[count / 2u] = &ir.BitwiseOr(*data[count / 2u], ir.BitwiseAnd(previous, ir.Constant(0xffff0000u)));
+    }
+    for (std::uint32_t index = 0u; index < inst.dataDwordCount; ++index) {
+        writeOperand(offsetOperand(inst.destination, index), data[index]);
     }
     return true;
 }

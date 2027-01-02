@@ -18,6 +18,7 @@ inline constexpr std::uint32_t FirstImageBinding = 1u;
 inline constexpr std::uint32_t FirstComparisonImageBinding = 22u;
 inline constexpr std::uint32_t FirstStorageImageBinding = 29u;
 inline constexpr std::uint32_t ImageBindingCount = 56u;
+inline constexpr std::uint32_t GdsMetadataDwords = 2u;
 
 enum class Binding : std::uint32_t {
     Buffers = 0u,
@@ -47,13 +48,15 @@ inline constexpr std::uint32_t SamplerHeapCapacity = 64u;
 inline constexpr std::uint32_t AtomicLockCount = 1u << 20u;
 inline constexpr std::uint32_t StateExportMappings = 0u;
 inline constexpr std::uint32_t StateDwords = 2u;
+inline constexpr std::uint32_t StateQuadPixelMaskDwords = 1u;
 inline constexpr std::uint32_t StateVertexSelectors = 0u;
 inline constexpr std::uint32_t VertexSelectorsPerDword = 2u;
 inline constexpr std::uint32_t ImageModeMask = 0xffu;
 inline constexpr std::uint32_t CompareStateShift = 9u;
-inline constexpr std::uint32_t CompareStateMask = 0x1fffu;
+inline constexpr std::uint32_t CompareStateMask = 0x3ffffu;
 
 inline constexpr std::uint32_t SampledImageComponentShift = 12u;
+inline constexpr std::uint32_t SampledImageFormatShift = 22u;
 
 struct ResourceMetadata {
     std::uint32_t binding;

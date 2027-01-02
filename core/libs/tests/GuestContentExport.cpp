@@ -254,6 +254,8 @@ int main() {
     Require(std::filesystem::create_directory(testDirectory));
     std::filesystem::current_path(testDirectory);
     ContentExportInitParam initParam{&MockMalloc, &MockFree, nullptr};
+    Require(sceContentExportFinish(1) == static_cast<int>(0x809D3004u));
+    Require(sceContentExportCancel(1) == static_cast<int>(0x809D3004u));
     Require(Throws([] { sceContentExportInit(nullptr); }));
     errno = 71;
     Require(Throws([] { sceContentExportInit(reinterpret_cast<const ContentExportInitParam*>(0x10)); }));

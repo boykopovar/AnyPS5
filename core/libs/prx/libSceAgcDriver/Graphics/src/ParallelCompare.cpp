@@ -108,9 +108,10 @@ private:
             const bool gpuHolder = jobGpuHolder;
             ++working;
             lock.unlock();
-            servingGpuHolder = gpuHolder;
-            drain(spans, equal, task, count);
-            servingGpuHolder = false;
+            {
+                const CompareHelperScope scope(gpuHolder);
+                drain(spans, equal, task, count);
+            }
             lock.lock();
             --working;
             if (working == 0) finished.notify_all();
@@ -199,6 +200,14 @@ void StopCompareHelpers() {
 
 bool CompareHelperServesGpuHolder() {
     return servingGpuHolder;
+}
+
+CompareHelperScope::CompareHelperScope(bool gpuHolder) {
+    servingGpuHolder = gpuHolder;
+}
+
+CompareHelperScope::~CompareHelperScope() {
+    servingGpuHolder = false;
 }
 
 unsigned CompareHelpersRunning() {

@@ -103,6 +103,100 @@ test("the language selector restores the preference and opens any language direc
   assert.equal(storage.get("anyps5.converter.locale"), "es");
 });
 
+function droppedFile(name) {
+  return { kind: "file", getAsFile: () => ({ name }), webkitGetAsEntry: () => ({ name, isFile: true, isDirectory: false }) };
+}
+
+function fileEntry(fullPath, read = resolve => resolve({ name: fullPath })) {
+  return { name: fullPath.split("/").at(-1), fullPath, isFile: true, isDirectory: false, file: read };
+}
+
+function folderEntry(fullPath, batches) {
+  return {
+    name: fullPath.split("/").at(-1), fullPath, isFile: false, isDirectory: true,
+    createReader() {
+      const pending = [...batches];
+      return { readEntries: resolve => resolve(pending.shift() ?? []) };
+    }
+  };
+}
+
+function drop(get, items) {
+  get("drop").classList = { add() {}, remove() {} };
+  get("drop").ondrop({ preventDefault() {}, dataTransfer: { items, files: items.filter(item => item.kind === "file").map(item => item.getAsFile()) } });
+}
+
+const droppedFolder = entry => ({ kind: "file", getAsFile: () => ({ name: entry.name }), webkitGetAsEntry: () => entry });
+
+test("a dropped folder is inspected with every file below it", async t => {
+  const { get, workers } = await setup(t, "drop-folder");
+  const media = Array.from({ length: 150 }, (_, index) => fileEntry(`/app/Media/${index}.dat`));
+  drop(get, [droppedFolder(folderEntry("/app", [
+    [fileEntry("/app/eboot.bin"), folderEntry("/app/sce_sys", [[fileEntry("/app/sce_sys/icon0.png")]])],
+    [folderEntry("/app/Media", [media.slice(0, 100), media.slice(100)]), folderEntry("/app/empty", [])]
+  ]))]);
+  assert.equal(get("error").hidden, true);
+  assert.equal(get("cancel").hidden, false);
+  assert.equal(get("choose").disabled, true);
+  await setImmediate();
+  const [{ type, inputs }] = workers[0].messages;
+  assert.equal(type, "inspect");
+  assert.deepEqual(inputs.map(input => input.name), ["app"]);
+  assert.deepEqual(new Set(inputs[0].files.map(({ path }) => path)),
+    new Set(["app/eboot.bin", "app/sce_sys/icon0.png", ...media.map(entry => entry.fullPath.slice(1))]));
+  assert.ok(inputs[0].files.every(({ path, file }) => file.name === `/${path}`));
+  await inspect(workers[0], 1);
+  assert.equal(get("archive-name").textContent, "app");
+});
+
+test("dropped ZIP files are inspected and other dropped content is ignored", async t => {
+  const { get, workers } = await setup(t, "drop-zip");
+  drop(get, [{ kind: "string", getAsFile: () => null, webkitGetAsEntry: () => null }]);
+  assert.equal(workers.length, 0);
+  assert.equal(get("error").hidden, true);
+  drop(get, [droppedFile("first.zip"), droppedFile("second.zip")]);
+  assert.deepEqual(workers[0].messages[0].inputs, ["first.zip", "second.zip"].map(name => ({ name, file: { name } })));
+});
+
+for (const other of ["zip", "folder"]) {
+  test(`a folder dropped with another ${other} is refused`, async t => {
+    const { get, workers } = await setup(t, `drop-mixed-${other}`);
+    drop(get, [droppedFolder(folderEntry("/app", [])), other === "zip" ? droppedFile("other.zip") : droppedFolder(folderEntry("/other", []))]);
+    await setImmediate();
+    assert.equal(workers.length, 0);
+    assert.equal(get("error").children[0].textContent, translate("en", "batchZipOnly"));
+  });
+}
+
+for (const outcome of ["finishes", "fails"]) {
+  test(`cancelling a dropped folder holds when its read ${outcome} later`, async t => {
+    const { get, workers } = await setup(t, `drop-cancel-${outcome}`);
+    const pending = deferred();
+    drop(get, [droppedFolder(folderEntry("/app", [[fileEntry("/app/eboot.bin", (resolve, reject) => { pending.promise.then(resolve, reject); })]]))]);
+    await setImmediate();
+    await get("cancel").onclick();
+    if (outcome === "finishes") pending.resolve({ name: "eboot.bin" });
+    else pending.reject(new DOMException("late failure", "NotReadableError"));
+    await setImmediate();
+    assert.equal(workers[0].terminated, true);
+    assert.deepEqual(workers[0].messages, []);
+    assert.equal(get("error").children[0].textContent, translate("en", "cancelled"));
+    assert.equal(get("drop").hidden, false);
+    assert.equal(get("choose").disabled, false);
+  });
+}
+
+test("a dropped folder that cannot be read reports the cause and permits retry", async t => {
+  const { get, workers } = await setup(t, "drop-unreadable");
+  drop(get, [droppedFolder(folderEntry("/app", [[fileEntry("/app/eboot.bin", (_resolve, reject) => reject(new DOMException("file is gone", "NotFoundError")))]]))]);
+  await setImmediate();
+  assert.equal(workers[0].terminated, true);
+  assert.equal(get("error").hidden, false);
+  assert.equal(get("error").children[0].textContent, "file is gone");
+  drop(get, [droppedFile("replacement.zip")]);
+  assert.equal(workers[1].messages[0].inputs[0].name, "replacement.zip");
+});
+
 async function inspect(worker, count, warnings = [{ key: "warnModulesMissing" }]) {
   for (let index = 0; index < count; index++) {
     await worker.onmessage({ data: {
@@ -1312,6 +1406,31 @@ test("expanded failure details stay open across interface updates", async t => {
   assert.equal(Boolean(error.children[1].open), false);
 });
 
+for (const phaseKey of ["phaseDownloadingLibraries", "phaseLoadingConverter"]) {
+  for (const count of [1, 2]) {
+    test(`failure details retain the selection during ${phaseKey} for ${count} ZIPs`, async t => {
+      const { get, workers } = await setup(t, `job-progress-${phaseKey}-${count}`);
+      get("file").files = [{ name: "first.zip" }, { name: "second.zip" }].slice(0, count);
+      get("file").onchange();
+      const worker = workers[0];
+      await inspect(worker, count, []);
+      await get("convert").onclick();
+      assert.equal(worker.messages.at(-1).type, "convert");
+      await worker.onmessage({ data: { type: "progress", phaseKey: "phaseDownloadingLibraries", completed: 1, total: 2 } });
+      if (phaseKey === "phaseLoadingConverter") await worker.onmessage({ data: { type: "progress", phaseKey } });
+      await worker.onmessage({ data: { type: "error", message: "worker failed" } });
+      const report = get("error").children[1].children[1];
+      for (const locale of ["en", "de"]) {
+        selectLanguage(get, locale);
+        const input = count === 1 ? "first.zip" : translate(locale, "batchArchiveName", { count });
+        assert.ok(report.textContent.includes(translate(locale, "reportPhase", { phase: translate(locale, phaseKey) })));
+        assert.ok(report.textContent.includes(translate(locale, "reportInput", { input })));
+        if (count > 1) assert.doesNotMatch(report.textContent, /first\.zip|second\.zip/u);
+      }
+    });
+  }
+}
+
 for (const stage of ["inspection", "conversion"]) {
   test(`failure details translate the recorded ${stage} progress`, async t => {
     const { get, workers } = await setup(t, `locale-failure-progress-${stage}`);
@@ -1323,6 +1442,7 @@ for (const stage of ["inspection", "conversion"]) {
       get("acknowledge").checked = true;
       get("acknowledge").listeners.get("change")();
       await get("convert").onclick();
+      await worker.onmessage({ data: { type: "progress", phaseKey: "phaseLoadingConverter" } });
       await worker.onmessage({ data: { type: "progress", stage: 0, appCount: 2, appIndex: 1, appName: "second.zip", input: "eboot.bin" } });
     }
     await worker.onmessage({ data: { type: "error", message: "worker failed" } });
@@ -1512,6 +1632,71 @@ for (const stage of ["waiting for the lock", "creating the folder"]) {
     assert.deepEqual(removed, waitsForLock ? [] : [["first-linux", { recursive: true }]]);
     assert.deepEqual(original.messages.map(message => message.type), ["inspect"]);
     assert.equal(get("archive-name").textContent, "replacement.zip");
+  });
+}
+
+for (const stage of ["during creation", "on lock release", "after replacement", "after replacement failure"]) {
+  test(`failed folder removal after cancellation ${stage}`, async t => {
+    const waiting = deferred();
+    const resume = deferred();
+    const removed = [];
+    const parent = {
+      async getDirectoryHandle(name, options) {
+        if (!options?.create) throw new DOMException("Folder not found", "NotFoundError");
+        if (stage !== "on lock release") {
+          waiting.resolve();
+          await resume.promise;
+        }
+        return { name };
+      },
+      async removeEntry(name, options) {
+        removed.push([name, options]);
+        throw new Error("busy");
+      }
+    };
+    const { get, workers } = await setup(t, `cancel-removal-${stage}`, {
+      showDirectoryPicker: async () => parent,
+      navigator: { locks: { async request(_name, acquire) {
+        const transaction = await acquire();
+        if (stage === "on lock release") {
+          waiting.resolve();
+          await resume.promise;
+        }
+        return transaction;
+      } } }
+    });
+    const original = await selected(get, workers, "app.zip");
+    get("save").value = "disk";
+    get("save").listeners.get("change")();
+    const converting = get("convert").onclick();
+    await waiting.promise;
+    await get("cancel").onclick();
+    assert.equal(original.terminated, true);
+    const error = get("error");
+    assert.equal(error.children[0].textContent, translate("en", "cancelled"));
+    const replacement = stage.startsWith("after replacement") && await selected(get, workers, "replacement.zip");
+    if (stage === "after replacement failure") await replacement.onerror({ message: "replacement failed" });
+    resume.resolve();
+    await converting;
+    assert.deepEqual(removed, [["app-linux", { recursive: true }]]);
+    if (stage === "after replacement failure") {
+      assert.equal(error.hidden, false);
+      assert.equal(error.children[0].textContent, "replacement failed");
+      return;
+    }
+    if (replacement) {
+      assert.equal(replacement.terminated, false);
+      assert.equal(get("archive-name").textContent, "replacement.zip");
+      assert.equal(error.hidden, true);
+      return;
+    }
+    for (const locale of ["en", "de"]) {
+      if (locale !== "en") selectLanguage(get, locale);
+      const warning = translate(locale, "discardFolderFailed", { name: "app-linux", message: "busy" });
+      assert.equal(error.hidden, false);
+      assert.equal(error.children[0].textContent, translate(locale, "cancelled") + "\n" + warning);
+      assert.ok(error.children[1].children[1].textContent.includes(warning));
+    }
   });
 }
 
@@ -1838,20 +2023,32 @@ test("changing input after completion clears previous logs before a later error"
   assert.match(report, /Input: notes\.txt/u);
 });
 
-test("patch preflight failure reports the patch filename without stale inspection phase", async t => {
-  const { get, workers } = await setup(t, "patch-failure-context");
-  get("file").files = [{ name: "app.zip" }];
-  get("file").onchange();
-  await workers[0].onmessage({ data: { type: "progress", phaseKey: "inspectingFiles", appName: "app.zip", input: "sce_module/lib.prx", completed: 1, total: 1 } });
-  await inspect(workers[0], 1, []);
-  get("patch").files = [new File([new Uint8Array([0xff, 0xfe])], "broken.toml")];
-  await get("patch").onchange();
-  await get("convert").onclick();
-  const report = get("error").children[1].children[1].textContent;
-  assert.match(report, /Input: broken\.toml/u);
-  assert.doesNotMatch(report, /sce_module\/lib\.prx/u);
-  assert.doesNotMatch(report, /Phase:/u);
-});
+for (const mode of [null, "zip", "disk"]) {
+  test(`patch preflight reports only the patch after ${mode ? mode + " picker dismissal" : "inspection"}`, async t => {
+    const dismiss = async () => { throw new DOMException("cancelled", "AbortError"); };
+    const { get, workers } = await setup(t, `patch-failure-context-${mode}`, {
+      showSaveFilePicker: dismiss,
+      showDirectoryPicker: dismiss
+    });
+    get("file").files = [{ name: "app.zip" }];
+    get("file").onchange();
+    await workers[0].onmessage({ data: { type: "progress", phaseKey: "inspectingFiles", appName: "app.zip", input: "sce_module/lib.prx", completed: 1, total: 1 } });
+    await inspect(workers[0], 1, []);
+    if (mode) {
+      get("save").value = mode;
+      get("save").listeners.get("change")();
+      await get("convert").onclick();
+      assert.equal(get("error").hidden, true);
+    }
+    get("patch").files = [new File([new Uint8Array([0xff, 0xfe])], "broken.toml")];
+    await get("patch").onchange();
+    await get("convert").onclick();
+    const report = get("error").children[1].children[1].textContent;
+    assert.match(report, /Input: broken\.toml/u);
+    assert.doesNotMatch(report, /sce_module\/lib\.prx/u);
+    assert.doesNotMatch(report, /Phase:/u);
+  });
+}
 
 test("worker messageerror fails cleanly and restores selection", async t => {
   const { get, workers } = await setup(t, "worker-messageerror");
