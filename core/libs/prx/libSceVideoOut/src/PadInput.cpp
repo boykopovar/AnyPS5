@@ -882,10 +882,26 @@ PadInputState PadInput::handOff(int slot, PadInputState state) {
     auto& held = slots[slot].heldThroughCapture;
     const bool imeCaptures = ImeCapturesPad_nid_postfix();
     slots[slot].intercepted = imeCaptures || ModalDialogCapturesInput_nid_postfix();
+    if (slot == 0) {
+        constexpr std::uint32_t directions = 0x00F0;
+        const int stick = ModalDialogStickDirection(state.sticks[0]);
+        if (!slots[slot].intercepted || imeCaptures) {
+            heldModalDirections = state.buttons & directions;
+            heldModalStick = stick;
+        } else {
+            heldModalDirections &= state.buttons;
+            state.buttons &= ~heldModalDirections;
+            if (stick != heldModalStick) heldModalStick = 0;
+            if (heldModalStick != 0) state.sticks[0] = 128;
+        }
+    }
     if (slots[slot].intercepted) {
         if (slot == 0) PadApplyInjectedInput_nid_postfix(&state);
         if (slot == 0 && imeCaptures) ImePublishPad_nid_postfix({state.buttons, state.sticks[0], state.sticks[1], state.analogButtonsL2});
-        else if (slot == 0) ModalDialogPublishPad_nid_postfix({state.buttons, state.sticks[0], state.sticks[1], state.analogButtonsL2});
+        else if (slot == 0) {
+            ModalDialogPublishPad_nid_postfix({state.buttons, state.sticks[0], state.sticks[1], state.analogButtonsL2});
+            state.buttons |= heldModalDirections;
+        }
         held = state.buttons;
         PadInputState neutral;
         neutral.hasMotion = false;

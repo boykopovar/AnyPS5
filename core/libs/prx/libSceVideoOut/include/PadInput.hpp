@@ -108,6 +108,8 @@ private:
     std::array<ControllerSlot, PAD_MAX_CONTROLLERS> slots{};
     VideoOutTelemetry::PadChangeFilter telemetryFilter;
     AgcDriver::PadStatusProvider statusProvider;
+    std::uint32_t heldModalDirections = 0;
+    int heldModalStick = 0;
     Port0Presence::Mode port0Mode;
     Port0Presence::Presence port0;
     bool controllerSubsystem = false;
