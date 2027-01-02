@@ -221,6 +221,61 @@ class UnwrapTest(unittest.TestCase):
         self.assertEqual(len(data), library_data[2] + library_data[5])
         self.assertEqual(data[headers[0][2]:headers[0][2] + 0x100], pattern(1, 0x100))
 
+    def test_tls_at_virtual_address_zero_after_a_recorded_segment_keeps_its_template(self):
+        load_payload = (b"the quick brown fox jumps over the lazy dog 012345" * 6)[:0x100]
+        tdata = load_payload[:0x20]
+        library_payload = pattern(11, 0x40)
+        container_marker = pattern(13, 0x20)
+        for library_kind in (SCE_DYNLIBDATA, SCE_COMMENT):
+            for load_flags in (0x800, 0):
+                with self.subTest(library=hex(library_kind), load_flags=hex(load_flags)):
+                    segments = [(PT_LOAD, 5, 0x1000, 0, 0x100, PAGE),
+                                (PT_TLS, 4, 0x900, 0, len(tdata), 8),
+                                (library_kind, 4, 0x300, 0, 0x40, 0x10)]
+                    load_record = (load_flags, 0x800, len(load_payload))
+                    library_record = (0x200800, 0xAA0, 0x40)
+                    payloads = {0x800: load_payload, 0xAA0: library_payload + container_marker}
+                    container = build_container(segments, [load_record, library_record], payloads)
+                    result, output = self.convert(container)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    data, headers = read_program_headers(output)
+                    load, tls, library = headers
+                    self.assertEqual(tls[2], load[2])
+                    self.assertEqual(tls[5:7], (len(tdata), len(tdata)))
+                    self.assertEqual(data[tls[2]:tls[2] + tls[5]], tdata)
+                    self.assertEqual(data[load[2]:load[2] + load[5]], load_payload)
+                    self.assertEqual(data[library[2]:library[2] + library[5]], library_payload)
+                    self.assertEqual((Path(self.directory) / "input.self").read_bytes(), container)
+
+    def test_phdr_at_virtual_address_zero_after_a_recorded_segment_uses_its_load(self):
+        for library_kind in (SCE_DYNLIBDATA, SCE_COMMENT):
+            for load_alignment in (PAGE, 0x40):
+                with self.subTest(library=hex(library_kind), alignment=hex(load_alignment)):
+                    table_size = 3 * 56
+                    segments = [(PT_PHDR, 4, 0x900, 0, table_size, 8),
+                                (PT_LOAD, 5, 0x1000, 0, 0x200, load_alignment),
+                                (library_kind, 4, 0x300, 0, 0x40, 0x10)]
+                    table = b"".join(struct.pack("<IIQQQQQQ", kind, flags, offset, va, va, size, size, align)
+                                     for kind, flags, offset, va, size, align in segments)
+                    load_payload = bytearray(pattern(3, 0x200))
+                    load_payload[0:table_size] = table
+                    load_payload = bytes(load_payload)
+                    records = [(0x100800, 0x800, len(load_payload)), (0x200800, 0xAA0, 0x40)]
+                    payloads = {0x800: load_payload, 0xAA0: pattern(11, 0x40)}
+                    container = build_container(segments, records, payloads)
+                    result, output = self.convert(container)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    data, headers = read_program_headers(output)
+                    phdr, load = headers[:2]
+                    self.assertEqual(phdr[2], load[2])
+                    self.assertEqual(phdr[3], 0)
+                    self.assertEqual(phdr[5], table_size)
+                    self.assertEqual(struct.unpack_from("<Q", data, 0x20)[0], phdr[2])
+                    expected = b"".join(struct.pack("<IIQQQQQQ", *header) for header in headers)
+                    self.assertEqual(data[phdr[2]:phdr[2] + table_size], expected)
+                    self.assertEqual(data[phdr[2] + table_size:load[2] + load[5]], load_payload[table_size:])
+                    self.assertEqual((Path(self.directory) / "input.self").read_bytes(), container)
+
     def test_unsupported_inner_elf_machines_are_refused(self):
         for machine in (0, 3, 40, 183, 0x3E00, 0xFFFF):
             with self.subTest(machine=machine):

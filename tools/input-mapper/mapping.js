@@ -28,6 +28,12 @@ export const defaults = {
 export function actionsForInput(search, bindings) {
     let query = search.trim().toLowerCase().replace(/^(key|mouse|wheel|pad)\s*:\s*/u, '$1:');
     if (!query) return new Set();
+    const turbo = query.match(/^turbo[ \t]+(key|mouse)\s*:\s*(.+)$/u);
+    if (turbo) {
+        const source = `${turbo[1]}:${turbo[2]}`;
+        return new Set(bindings.filter(({mode, type, value}) =>
+            mode === 'TURBO' && `${type}:${value}`.toLowerCase() === source).map(binding => binding.action));
+    }
     if (query.startsWith('pad:')) {
         const chord = canonicalChord(query.slice(4));
         if (chord === undefined) return new Set();

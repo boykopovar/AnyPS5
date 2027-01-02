@@ -65,29 +65,39 @@ The report is written once, when the run ends through the guest's `exit` or `_ex
 
 ## Unknown is null
 
-A value the runtime cannot know is `null`, never a guess. This applies to `anyps5.*`, every `game.*` and `system.*` field, the whole `system.gpu` object `run.exitCode`, `stop.source`, and instruction details. Read null as "unknown", not as false or zero.
+A value the runtime cannot know is `null`, never a guess. This applies to `anyps5.*`, every `game.*` and `system.*` field, the whole `system.gpu` object, `run.exitCode`, `stop.source`, and instruction details. Read null as "unknown", not as false or zero.
 
-Every text value in the report goes through the same filter for user names, host names, addresses and account numbers. A version made of four numbers separated by dots (`1.2.3.4`) looks like an IPv4 address, so it is left out (null) rather than risk writing an address; versions of three numbers (`01.002.000`) and release tags (`v0.1.3`) are kept. The commit and the run id are fixed-length hex and are checked by their pattern only, so the build identity is always there.
+Every text value in the report goes through the same filter for user names, host names, addresses and account numbers. A version made of four numbers separated by dots (`1.2.3.4`) looks like an IPv4 address, so it is left out (null) rather than risk writing an address; versions of three numbers (`01.002.000`) and release tags (`v0.1.3`) are kept.
+
+The run ID and commit are checked only against their hexadecimal patterns. The report always includes `run.id`. The build commit `anyps5.commit` can be `null`. When known, the commit has 40 hexadecimal digits in the report and the summary shows the first 12. If the commit, release and modification state are all unknown, as in `missing-metadata-gpu.json`, the summary has no `Build` line.
 
 `game.titleId` is copied only when it matches `PPSA` or `CUSA` style (four capital letters and five digits); otherwise it is null.
 
 ## Run
 
+The summary pairs the furthest stage with the total run time. In `stop-none.json`, `Progress: presents after 312.4 seconds` means the run lasted 312.4 seconds. The first frame was presented at 9.3 seconds (`milestones.firstPresent`), and the window used to calculate average FPS lasted 303.1 seconds (`fpsWindowSeconds`).
+
+The same example shows `Rendering: 12580 frames, 41.50 average FPS` without a `Frame times` line. The fields `frameMs` and `longestFrameMs` are optional in version 1. The summary shows whichever measurements are available and omits the line if both fields are absent or `null`.
+
 | Field | Meaning |
 |---|---|
+| `seconds` | Total elapsed time in seconds from the start of the run. |
 | `stage` | The furthest milestone the runtime observed. `unknown` is the starting value. The runtime never claims `converts`: conversion happens in the converter. |
 | `loads` | The entry bridge reached its startup handoff. On Windows this is after loading the startup libraries and resolving required eager imports. Imports can still load later. |
 | `starts` | The entry bridge reached the call to the app's main entry point. |
 | `first-draw` | The app submitted a draw or dispatch to the GPU. |
 | `presents` | The GPU accepted a frame from the app for display. This does not prove the frame was visible or not black. |
 | `milestones` | Seconds since start for each observed milestone. |
-| `exit` | `clean`, `crash`, `abort` or `killed`. A non-zero exit code from the app is not automatically a crash. |
+| `exit` | The schema accepts `clean`, `crash`, `abort` or `killed`. A non-zero exit code from the app is not automatically a crash. |
 | `exitCode` | The process exit code when known, otherwise null. |
-| `averageFps`, `fpsWindowSeconds` | Frames per second measured from the first presented frame to the last, and the length of that window. Both are null with fewer than two presented frames. |
+| `averageFps`, `fpsWindowSeconds` | Frames per second measured from the first presented frame to the last, and the length of that window in seconds. Both are null with fewer than two presented frames. |
 | `frameMs` | Frame-time percentiles in milliseconds: `p50`, `p90` and `p99` of the intervals between presented frames, over the most recent 2,048 intervals. Null with fewer than two presented frames, or when milestones are not covered. For `n` sorted intervals, percentile `p` is the value at zero-based position `floor(p * n)`, or the last value when that position is past the end. This is the same math the optional performance trace uses. It is not nearest-rank: with 10 intervals, `p50` is the 6th value and `p90` the 10th, where nearest-rank gives the 5th and the 9th. `tools/presentmon_compare.py` reports nearest-rank, so its `p99` can be one rank lower than this one for the same frames. |
 | `longestFrameMs` | The longest interval between two presented frames over the whole run, in milliseconds. A frame that stays on screen for most of the run, because the app froze or sat on a screen that does not redraw, shows here even when `averageFps` and `frameMs` look ordinary. Null with fewer than two presented frames, or when milestones are not covered. Reports from builds before this field have no `longestFrameMs`. |
 | `redZone` | Red-zone framing counts read from the executable's `.rzframe` section on Windows: `leaves` (red-zone leaves found), `unframed` (leaves left unframed), and `imagesWithoutBounds` (images without `.eh_frame` bounds). Omitted on other platforms or when the executable has no `.rzframe` section. |
-| `recovered`, `incomplete` | `incomplete` is true when an observation had to be dropped. |
+| `recovered` | True for a report reconstructed after the run ended without writing one. In that case the version 1 schema requires `exit` to be `killed`, `exitCode` to be `null` and `stop.reason` to be `unclean-unknown`. |
+| `incomplete` | The runtime sets this flag when it drops an observation. The schema also requires it to be true for every recovered report. |
+
+The current runtime writes no report when a run is killed or crashes. The synthetic example `killed-recovered.json` illustrates a recovered report that the version 1 schema accepts. The summary tool reads this example and prints `Result: killed` and a recovery warning.
 
 ## Run recipe
 
@@ -115,7 +125,9 @@ Values pass through the same text filter as the report, so a path or a user name
 | Windows | recorded with a recent relinker and a runtime that supports the report hook | recorded | recorded |
 | macOS | recorded | recorded | recorded |
 
-`coverage.milestones` is true on every system; it means the stage, the milestones the system records and the frame counts were collected. A missing milestone can mean the run ended earlier or that the system or conversion lacks support for it. Linux and older Windows conversions can reach `first-draw` or `presents` with no `loaded` or `started`. `firstDraw` in particular is not set by compute work that is submitted and waited for on its own.
+The current runtime sets `coverage.milestones` to true on every system in the table. A missing milestone can mean the run ended earlier or that the system or conversion lacks support for it. Linux and older Windows conversions can reach `first-draw` or `presents` with no `loaded` or `started`. `firstDraw` in particular is not set by compute work that is submitted and waited for on its own.
+
+Check `coverage.milestones` before interpreting a zero in `run.framesPresented`. When coverage is false, as in `missing-metadata-gpu.json`, the stage is `unknown`, the milestones are empty and the zero is a placeholder. The summary says `Rendering: milestone data was not collected`. With coverage enabled, `zero-present.json` records a measured zero and the summary says `Rendering: 0 frames`.
 
 ## What the runtime counts
 
@@ -124,7 +136,7 @@ Values pass through the same text filter as the report, so a path or a user name
 - `shaders.compiled` and `failed` count compilations where they happen (once per variant); reuse of a variant, in memory or from the disk cache, counts as a cache hit.
 - `shaders.compileMs` is the total wall time spent in those compilations, failed ones included, in milliseconds. `shaders.slowCompiles` counts compilations that took more than 100 ms. Both are left out when shader coverage is off. These are measured on the machine that ran the app, so compare them only on the same machine.
 - `shaders.unsupported` lists instructions the recompiler could not translate, by encoding family and numeric opcode (the name is null). It also lists instructions met in shaders that were prepared and never used, so an entry does not by itself mean the run stopped on it; the stop says that.
-- `shaders.imageFormats` counts guest format lookups, internal ones included, with the use shown as `other`, plus the formats the runtime rejected. It measures how often a format was looked up, not how many images used it. `shaders.descriptors` counts the bindings of shaders as they were prepared for a draw; the count measures use, not distinct shaders.
+- `shaders.imageFormats` counts guest format lookups, excluding device capability checks at startup, with the use shown as `other`, plus the formats the runtime rejected. It measures how often a format was looked up, not how many images used it. `shaders.descriptors` counts the bindings of shaders as they were prepared for a draw; the count measures use, not distinct shaders.
 - `truncated` counts entries (a function, an instruction, a format, a binding kind) that were dropped, once each however many calls they made. When a hook had to give up an observation because the collector was busy, the matching count is at least 1 and the report is marked `incomplete`.
 - Nothing in this list is collected, counted or scanned when the report is off.
 
@@ -152,7 +164,8 @@ Values pass through the same text filter as the report, so a path or a user name
 ## Lists, coverage and truncation
 
 - `missing.functions[]`: `library` can be null. `calls` counts calls that reached the missing function. The first one usually ends the run, so 1 is common; this is not a list of everything unimplemented.
-- `shaders.compiled` and `failed` count real compilations; cache hits are not compilations (`cacheHits` is optional). `unsupported[]` has `encoding`, `opcode` (name) and `modifiers`, each null when the failure can't be pinned to one guest instruction. An unknown numeric opcode keeps its number in `opcodeValue` with a null `opcode`.
+- When `coverage.shaders` is true, `shaders.compiled` and `failed` count compilations, excluding cache hits. In `missing-metadata-gpu.json` the summary shows `Shaders: 0 compiled, 0 failures` even though the optional fields `cacheHits`, `compileMs` and `slowCompiles` are absent. When coverage is false, both counts are zero placeholders and the summary says `Shaders: compilation data was not collected`.
+- `shaders.unsupported[]` has `encoding`, `opcode` (name) and `modifiers`, each null when the failure can't be pinned to one guest instruction. An unknown numeric opcode keeps its number in `opcodeValue` with a null `opcode`.
 - `shaders.imageFormats[]` and `descriptors[]` have `status` (`accepted`, `rejected` or `unknown`), `usage` and `count`. `count` counts checks, not pixels. Accepted does not prove every use works.
   - Image format `usage`: `sampled`, `storage`, `color-target`, `depth-target`, `transfer`, `other`.
   - Descriptor `usage` is the access: `read`, `write`, `atomic`, `other`.

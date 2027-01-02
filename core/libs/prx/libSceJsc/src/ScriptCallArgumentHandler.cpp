@@ -78,8 +78,13 @@
 
 #include "prx/libSceJsc/include/ScriptCallArgumentHandlerExports.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 #include <bit>
+#include <cerrno>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -99,31 +104,75 @@ template<typename T> std::uint64_t EncodeNumber(T value) {
     return std::bit_cast<std::uint64_t>(static_cast<double>(value)) + DoubleEncodeOffset;
 }
 
-ScriptCallArgumentHandler& Checked(ScriptCallArgumentHandler* self, const char* function) {
+struct ErrnoGuard {
+    int savedErrno = errno;
+    ~ErrnoGuard() noexcept { errno = savedErrno; }
+};
+
+bool ValidSpan(const void* pointer, std::size_t bytes) {
+    if (bytes == 0) return true;
+    if (!pointer) return false;
+    const auto address = reinterpret_cast<std::uintptr_t>(pointer);
+    return bytes - 1 <= std::numeric_limits<std::uintptr_t>::max() - address;
+}
+
+bool CopyInBytes(void* destination, const void* source, std::size_t bytes) {
+    if (bytes == 0) return true;
+    if (!ValidSpan(source, bytes)) return false;
+    const ErrnoGuard savedErrno;
+    GuestArena::GuestArenaPrepareHostRead_nid_no_patch(source, bytes);
+    return GuestReadable_nid_no_patch(source, bytes) &&
+        GuestCopyIn_nid_no_patch(destination, source, bytes);
+}
+
+bool CopyOutBytes(void* destination, const void* source, std::size_t bytes) {
+    if (bytes == 0) return true;
+    if (!ValidSpan(destination, bytes)) return false;
+    const ErrnoGuard savedErrno;
+    const GuestArena::HostWrite write(destination, bytes);
+    return write.Open() && GuestWritable_nid_no_patch(destination, bytes) &&
+        GuestCopyOut_nid_no_patch(destination, source, bytes);
+}
+
+std::uint64_t* InlineSlots(ScriptCallArgumentHandler* self) {
+    return reinterpret_cast<std::uint64_t*>(reinterpret_cast<unsigned char*>(self) + offsetof(ScriptCallArgumentHandler, arguments) + offsetof(Jsc::ScriptCallAbi::MarkedArgumentBuffer, inlineBuffer));
+}
+
+ScriptCallArgumentHandler Load(ScriptCallArgumentHandler* self, const char* function) {
     if (!self) throw std::invalid_argument(std::string(function) + ": null this");
-    return *self;
+    ScriptCallArgumentHandler local{};
+    if (!CopyInBytes(&local, self, sizeof(local))) GuestFault_nid_no_patch(function);
+    return local;
+}
+
+void Store(ScriptCallArgumentHandler* self, const ScriptCallArgumentHandler& local, const char* function) {
+    if (!CopyOutBytes(self, &local, sizeof(local))) GuestFault_nid_no_patch(function);
 }
 
 void Construct(ScriptCallArgumentHandler* self, void* globalObject, const char* function) {
-    auto& arguments = Checked(self, function).arguments;
-    arguments.overflowed = 0;
-    arguments.size = 0;
-    arguments.capacity = InlineCapacity;
-    arguments.buffer = arguments.inlineBuffer;
-    arguments.markSet = nullptr;
-    self->globalObject = globalObject;
+    auto local = Load(self, function);
+    local.arguments.overflowed = 0;
+    local.arguments.size = 0;
+    local.arguments.capacity = InlineCapacity;
+    local.arguments.buffer = InlineSlots(self);
+    local.arguments.markSet = nullptr;
+    local.globalObject = globalObject;
+    Store(self, local, function);
 }
 
 void Destroy(ScriptCallArgumentHandler* self, const char* function) {
-    auto& arguments = Checked(self, function).arguments;
-    if (arguments.markSet || arguments.buffer != arguments.inlineBuffer) NotImplemented_nid_no_patch(function);
+    const auto local = Load(self, function);
+    if (local.arguments.markSet || local.arguments.buffer != InlineSlots(self)) NotImplemented_nid_no_patch(function);
 }
 
 void Append(ScriptCallArgumentHandler* self, std::uint64_t value, const char* function) {
-    auto& arguments = Checked(self, function).arguments;
+    auto local = Load(self, function);
+    auto& arguments = local.arguments;
     if (arguments.size < 0 || arguments.size > arguments.capacity) throw std::invalid_argument(std::string(function) + ": corrupt argument buffer");
-    if (arguments.size == arguments.capacity || arguments.buffer != arguments.inlineBuffer) NotImplemented_nid_no_patch(function);
-    arguments.buffer[arguments.size++] = value;
+    if (arguments.size == arguments.capacity || arguments.buffer != InlineSlots(self)) NotImplemented_nid_no_patch(function);
+    if (arguments.size >= InlineCapacity) throw std::invalid_argument(std::string(function) + ": corrupt argument buffer");
+    arguments.inlineBuffer[arguments.size++] = value;
+    Store(self, local, function);
 }
 
 } // namespace

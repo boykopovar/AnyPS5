@@ -28,6 +28,7 @@ if(BUILD_TESTING)
     add_test(NAME guest_avplayer_buffer_wait_accuracy COMMAND guest_avplayer_tests --buffer-wait-accuracy)
     set_tests_properties(guest_avplayer_buffer_wait_accuracy PROPERTIES
         WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/guest_avplayer_buffer_wait_accuracy TIMEOUT 15 RUN_SERIAL TRUE)
+    file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/guest_avplayer_callback_close)
     add_test(NAME guest_avplayer_callback_close COMMAND guest_avplayer_tests --callback-close)
     file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/guest_avplayer_audio_joins_loop)
     add_test(NAME guest_avplayer_audio_joins_loop COMMAND guest_avplayer_tests --audio-joins-loop)
@@ -111,8 +112,8 @@ if(BUILD_TESTING)
         WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/guest_avplayer
         TIMEOUT 60)
     set_tests_properties(guest_avplayer_callback_close PROPERTIES
-        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/guest_avplayer
-        TIMEOUT 20 RUN_SERIAL TRUE)
+        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/guest_avplayer_callback_close
+        TIMEOUT 20)
     if(WIN32)
         if(TEST guest_avplayer_http)
             set_tests_properties(guest_avplayer_http avplayer_http_transport avplayer_https_transport PROPERTIES ENVIRONMENT_MODIFICATION

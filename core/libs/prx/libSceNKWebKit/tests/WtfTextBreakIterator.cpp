@@ -1,6 +1,7 @@
 #include "prx/libSceIcu/BreakIterator.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfTextBreakIteratorExports.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
 #include "tests/GuardedBuffer.hpp"
 
 #include <algorithm>
@@ -14,6 +15,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 namespace {
@@ -96,8 +98,18 @@ void TestPositionsOutsideTheText() {
     }
 }
 
-GraphemeClusterIterator MakeIterator(StringView string, unsigned index) {
-    auto* impl = new (_ZN3WTF10fastMallocEm(sizeof(GraphemeClusterIteratorImpl))) GraphemeClusterIteratorImpl{string, {}, index, 0};
+template<typename Impl>
+Impl* MakeImpl(const StringView& string, unsigned index, unsigned indexEnd) {
+    void* storage = _ZN3WTF10fastMallocEm(sizeof(Impl));
+    if constexpr (std::is_same_v<Impl, GraphemeClusterIteratorImpl610>)
+        return new (storage) Impl{&string, {}, index, indexEnd};
+    else
+        return new (storage) Impl{string, {}, index, indexEnd};
+}
+
+template<typename Impl>
+GraphemeClusterIterator MakeIterator(const StringView& string, unsigned index) {
+    auto* impl = MakeImpl<Impl>(string, index, 0);
     if (string.data) {
         _ZN3WTF31NonSharedCharacterBreakIteratorC1ENS_10StringViewE(&impl->iterator.value, string);
         impl->iterator.hasValue = true;
@@ -106,26 +118,30 @@ GraphemeClusterIterator MakeIterator(StringView string, unsigned index) {
     return {impl};
 }
 
+template<typename Impl>
 void TestIncrementWithoutAnIterator() {
-    auto* impl = new (_ZN3WTF10fastMallocEm(sizeof(GraphemeClusterIteratorImpl))) GraphemeClusterIteratorImpl{View("abc"), {}, 1, 3};
+    const StringView string = View("abc");
+    auto* impl = MakeImpl<Impl>(string, 1, 3);
     GraphemeClusterIterator iterator{impl};
     _ZN3WTF10StringView16GraphemeClusters8IteratorppEv(&iterator);
     Require(impl->index == 3 && impl->indexEnd == 0, "an increment without a break iterator ends at 0");
     _ZN3WTF10StringView16GraphemeClusters8IteratorD1Ev(&iterator);
 }
 
+template<typename Impl>
 std::vector<unsigned> ClusterLengths(StringView string) {
     std::vector<unsigned> lengths;
-    GraphemeClusterIterator made = MakeIterator(string, 0);
+    GraphemeClusterIterator made = MakeIterator<Impl>(string, 0);
     GraphemeClusterIterator iterator;
     _ZN3WTF10StringView16GraphemeClusters8IteratorC1EOS2_(&iterator, &made);
     Require(!made.impl, "moving empties the source");
     _ZN3WTF10StringView16GraphemeClusters8IteratorD1Ev(&made);
-    GraphemeClusterIterator end = MakeIterator(string, string.length);
+    GraphemeClusterIterator end = MakeIterator<Impl>(string, string.length);
     const char* expected = static_cast<const char*>(string.data);
     while (!_ZNK3WTF10StringView16GraphemeClusters8IteratoreqERKS2_(&iterator, &end)) {
         const StringView cluster = _ZNK3WTF10StringView16GraphemeClusters8IteratordeEv(&iterator);
         Require(cluster.data == expected && cluster.is8Bit == string.is8Bit, "clusters follow each other");
+        Require(cluster.length && cluster.length <= string.length, "increment consumes a cluster");
         expected += cluster.length * (string.is8Bit ? 1 : 2);
         lengths.push_back(cluster.length);
         Require(_ZN3WTF10StringView16GraphemeClusters8IteratorppEv(&iterator) == &iterator, "increment returns the iterator");
@@ -135,13 +151,31 @@ std::vector<unsigned> ClusterLengths(StringView string) {
     return lengths;
 }
 
+template<typename Impl>
+void TestGraphemeDestruction() {
+    const StringView string = View("ab");
+    for (auto destroy : {&_ZN3WTF10StringView16GraphemeClusters8IteratorD1Ev, &_ZN3WTF10StringView16GraphemeClusters8IteratorD2Ev}) {
+        auto iterator = MakeIterator<Impl>(string, 0);
+        auto* cached = static_cast<Impl*>(iterator.impl)->iterator.value.iterator;
+        destroy(&iterator);
+        Require(!iterator.impl, "destruction clears the owner");
+        NonSharedCharacterBreakIterator next;
+        _ZN3WTF31NonSharedCharacterBreakIteratorC1ENS_10StringViewE(&next, string);
+        Require(cached && next.iterator == cached, "grapheme destruction returns the character iterator to the cache");
+        _ZN3WTF31NonSharedCharacterBreakIteratorD1Ev(&next);
+    }
+}
+
+template<typename Impl>
 void TestGraphemeClusters() {
-    Require(ClusterLengths(View(std::string_view("a\r\nb"))) == std::vector<unsigned>{1, 2, 1}, "8-bit clusters");
+    TestIncrementWithoutAnIterator<Impl>();
+    TestGraphemeDestruction<Impl>();
+    Require(ClusterLengths<Impl>(View(std::string_view("a\r\nb"))) == std::vector<unsigned>{1, 2, 1}, "8-bit clusters");
     const std::u16string_view wide = u"e\u0301\U0001F469\u200D\U0001F4BB\U0001F1E9\U0001F1EAx";
-    Require(ClusterLengths(View(wide)) == std::vector<unsigned>{2, 5, 4, 1}, "16-bit clusters");
-    Require(ClusterLengths({nullptr, 0, true}).empty(), "a null string has no clusters");
+    Require(ClusterLengths<Impl>(View(wide)) == std::vector<unsigned>{2, 5, 4, 1}, "16-bit clusters");
+    Require(ClusterLengths<Impl>({nullptr, 0, true}).empty(), "a null string has no clusters");
     const std::string longText(1000, 'q');
-    Require(ClusterLengths(View(longText)).size() == 1000, "clusters across many chunks");
+    Require(ClusterLengths<Impl>(View(longText)).size() == 1000, "clusters across many chunks");
 }
 
 void TestCharacterIteratorReuse() {
@@ -199,11 +233,18 @@ void TestCache() {
 
 int main() {
     try {
+        ProgramSdkVersion::Set(0);
         TestWords();
         TestSentences();
         TestPositionsOutsideTheText();
-        TestGraphemeClusters();
-        TestIncrementWithoutAnIterator();
+        for (auto sdk : {0x01000000u, 0x03000000u, 0x05ffffffu}) {
+            ProgramSdkVersion::Set(sdk);
+            TestGraphemeClusters<GraphemeClusterIteratorImpl610>();
+        }
+        for (auto sdk : {0x06000000u, 0x09000000u, 0u}) {
+            ProgramSdkVersion::Set(sdk);
+            TestGraphemeClusters<GraphemeClusterIteratorImpl>();
+        }
         TestCharacterIteratorReuse();
         TestThreads();
         TestCache();

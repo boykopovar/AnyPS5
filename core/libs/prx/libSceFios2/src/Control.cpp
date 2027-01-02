@@ -155,16 +155,19 @@ std::optional<std::string> OverlayTarget(const std::string& path, std::int32_t f
         const std::string& destination = overlay.destination;
         if (!normalized.starts_with(destination)) continue;
         std::string_view suffix = std::string_view(normalized).substr(destination.size());
-        if (!suffix.empty() && destination != "/") {
+        if (destination.empty()) {
+            if (path.empty() || suffix.starts_with('/')) continue;
+        } else if (!suffix.empty() && destination != "/") {
             if (suffix.front() != '/') continue;
             suffix.remove_prefix(1);
         }
         std::string candidate = overlay.source;
         if (!suffix.empty()) {
-            if (candidate != "/") candidate += '/';
+            if (!candidate.empty() && candidate != "/") candidate += '/';
             candidate += suffix;
         }
-        if (OverlayTakesSource(overlay.type, flag, candidate, normalized)) return candidate;
+        if (candidate.empty()) candidate = ".";
+        if (OverlayTakesSource(overlay.type, flag, candidate, normalized.empty() ? path : normalized)) return candidate;
     }
     return std::nullopt;
 }

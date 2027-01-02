@@ -8,6 +8,7 @@
 #include <cstring>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/AppArchive.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
@@ -34,6 +35,7 @@
 #include <algorithm>
 #include <cassert>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -58,11 +60,22 @@ void TraceTruncatedQuery(const char* function, std::atomic<std::uint64_t>& trunc
     std::fprintf(stderr, "[memory] %s: info_size 0x%llx is below the 0x%zx-byte result; copied the first 0x%llx bytes (truncation %llu)\n", function, static_cast<unsigned long long>(requested), full, static_cast<unsigned long long>(requested), static_cast<unsigned long long>(truncation));
 }
 
+std::optional<std::uint64_t> FlexibleMemorySetting() {
+    const auto path = ResolveArchivedPath_nid_no_patch("/app0/sce_sys/param.json");
+    if (std::filesystem::exists(path)) return parseParamJson(path).flexibleMemorySizeBytes;
+    if (!AppArchiveOnly_nid_no_patch(path)) return std::nullopt;
+    AppArchiveNode node{};
+    if (!AppArchiveLookup_nid_no_patch(path, &node) || node.Directory) throw std::runtime_error("failed to open param.json");
+    std::string text(node.Size, '\0');
+    if (AppArchiveRead_nid_no_patch(node.Handle, 0, text.data(), node.Size) != node.Size)
+        throw std::runtime_error("failed to read param.json from app0.zar");
+    return parseParamJsonText(text).flexibleMemorySizeBytes;
+}
+
 size_t _configuredFlexibleSize() {
     static const size_t size = [] {
         constexpr std::uint64_t defaultSize = 448ULL * 1024 * 1024;
-        const auto path = ResolvePath_nid_no_patch("/app0/sce_sys/param.json");
-        const auto bytes = std::filesystem::exists(path) ? parseParamJson(path).flexibleMemorySizeBytes.value_or(defaultSize) : defaultSize;
+        const auto bytes = FlexibleMemorySetting().value_or(defaultSize);
         if (bytes > std::numeric_limits<size_t>::max())
             throw std::runtime_error("param.json kernel.flexibleMemorySize exceeds host size range");
         std::fprintf(stderr, "[memory] configured flexible memory: 0x%llx bytes (%llu MiB)\n", static_cast<unsigned long long>(bytes), static_cast<unsigned long long>(bytes >> 20));
@@ -335,6 +348,10 @@ void ReleaseFlexibleMappingRange(std::uintptr_t address, size_t len) {
 void DropRangeNames(std::uintptr_t address, size_t len) {
  std::lock_guard lock(RangeNames().lock);
  EraseRangeNames(address, address + len);
+}
+
+void NameRangeAfterCaller(std::uintptr_t address, size_t len, const void* returnAddress) {
+ NameUnnamedRange(reinterpret_cast<const void*>(address), len, CallerRangeName(returnAddress));
 }
 
 static size_t DirectMemoryLimit() {
@@ -634,11 +651,14 @@ int APS5_VABI sceKernelReleaseDirectMemory(int64_t start, size_t len) {
 }
 
 int APS5_VABI sceKernelReserveVirtualRange(void** addr, size_t len, int flags, size_t alignment) {
+ auto unnamed = CallerRangeName(__builtin_return_address(0));
  void* hint = nullptr;
  if (const int error = ReadMapSlot(addr, hint)) return error;
  bool refinedReservation = false;
  const int result = DoReserveVirtual(addr ? &hint : nullptr, len, flags, alignment, &refinedReservation);
- if (result != 0 || refinedReservation) return result;
+ if (result != 0) return result;
+ NameUnnamedRange(hint, len, std::move(unnamed));
+ if (refinedReservation) return 0;
  _releaseFlexible(reinterpret_cast<uintptr_t>(hint), len);
  return WriteMapSlot(addr, hint);
 }
@@ -666,12 +686,14 @@ static int QueryVirtualRange(const void* addr, int flags, VirtualQueryInfo* info
  if (GuestReservation(address, &reservedStart, &reservedEnd)) {
   info->start = reservedStart;
   info->end = reservedEnd;
+  ApplyRangeName(std::max<uintptr_t>(address, info->start), info);
   return 0;
  }
  const auto best = GuestAllocations::GuestAllocationsLookup_nid_postfix(address, (flags & findNext) != 0);
  if (best != nullptr && best->address > address && GuestReservation(best->address, &reservedStart, &reservedEnd)) {
   info->start = reservedStart;
   info->end = reservedEnd;
+  ApplyRangeName(std::max<uintptr_t>(address, info->start), info);
   return 0;
  }
  if (best != nullptr) {
@@ -1250,8 +1272,24 @@ bool APS5_VABI DirectMemoryAliased_nid_postfix(std::uintptr_t address, std::size
     return DirectMemoryAliased(address, bytes);
 }
 
+std::size_t APS5_VABI DirectMemoryAliases_nid_postfix(std::uintptr_t address, std::size_t bytes, DirectMemoryAlias* aliases, std::size_t capacity) {
+    return DirectMemoryAliases(address, bytes, aliases, capacity);
+}
+
 bool APS5_VABI DirectMemoryUse_nid_no_patch(const std::uintptr_t* bounds, std::size_t count, std::uint64_t* direct, std::uint64_t* mapped) {
     return DirectMemoryUse(bounds, count, direct, mapped);
+}
+
+bool APS5_VABI DirectMemoryTypeOf_nid_no_patch(std::uintptr_t address, std::uintptr_t limit, std::uintptr_t* start, std::uintptr_t* end, std::uint64_t* offset, int* memoryType) {
+    std::uintptr_t mappingStart = 0;
+    std::uintptr_t mappingEnd = 0;
+    std::uint64_t mappingOffset = 0;
+    if (!QueryNextDirectMapping(address, limit, &mappingStart, &mappingEnd, &mappingOffset)) return false;
+    return QueryDirectMapping(std::max(address, mappingStart), start, end, offset, memoryType);
+}
+
+bool APS5_VABI DirectMemoryTypeTotals_nid_no_patch(int* types, std::uint64_t* bytes, std::size_t capacity, std::size_t* count) {
+    return DirectMemoryTypeTotals(types, bytes, capacity, count);
 }
 
 int APS5_VABI sceKernelMlock_nid_postfix(void* address, std::uint64_t length) {

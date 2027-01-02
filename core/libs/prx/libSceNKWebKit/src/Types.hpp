@@ -87,14 +87,11 @@ public:
         : data(std::move(str)), kind(k) {}
 };
 
-class SessionState final : public ObjectOf<ObjectType::SessionState> {
-public:
-    explicit SessionState(std::vector<std::uint8_t> data) : data(std::move(data)) {}
-
-    std::vector<std::uint8_t> data;
-};
-
 class CertificateInfo final : public ObjectOf<ObjectType::CertificateInfo> {
+public:
+    static void RequireEmptyChain(const void* certificateInfoRef, const char* function);
+
+    bool hasServerCertificates = false;
 };
 
 template<ObjectType kind, typename Value>

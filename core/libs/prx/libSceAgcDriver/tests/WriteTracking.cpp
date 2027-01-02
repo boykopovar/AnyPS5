@@ -882,6 +882,7 @@ void CheckFailedWalkStoresAreUnproven() {
     CollectWrittenBlocks(base, bytes, since, written, false, &unproven);
     Require(written.size() == 1 && written[0].first <= base + 0x4000 && written[0].second >= base + 0x5000 && written[0].second <= base + Block, "a store beside a failed walk was not listed as written, or blocks the walk never reached were");
     Require(unproven == Ranges{{base + Block, base + bytes}}, "the blocks a failed walk never reached were not listed as unproven");
+    Require(CpuStoredSince(base, Block, since) && !CpuStoredSince(base + Block, bytes - Block, since), "blocks a failed walk never reached were reported as CPU stores, or the store beside them was not");
     guest[2 * Block + 0x4123] = 0x6d;
     CollectWrittenBlocks(base, bytes, since, written, false, &unproven);
     Require(std::ranges::any_of(written, [&](const auto& range) { return range.first <= base + 2 * Block + 0x4000 && range.second >= base + 2 * Block + 0x5000; }), "a store in a block an earlier walk never reached was not listed as written");
@@ -979,6 +980,57 @@ void CheckUnwatch() {
     static_cast<volatile std::uint8_t*>(memory)[0] = 0x33;
     CollectWritesUncached(base, Block);
     Require(!UnchangedSince(base, Block, adjacent), "unwatch hid a CPU edit in unrelated memory");
+}
+
+void CheckCpuStoresOutliveTheWatch() {
+    constexpr std::size_t page = 4096;
+    const auto store = [](std::uint64_t address) { *reinterpret_cast<volatile std::uint8_t*>(address) = 0x11; };
+    const auto leave = [](std::uint64_t address, std::size_t bytes, bool staysWatched) { Require(ImportWatched(address, bytes, [] { return true; }, staysWatched), "an import over a watched range failed"); };
+    for (const bool staysWatched : {false, true}) {
+        const std::string name = staysWatched ? " (import that stays watched)" : " (import that leaves the watch)";
+        void* memory = AllocateWatched(2 * Block);
+        const auto base = reinterpret_cast<std::uint64_t>(memory);
+        std::memset(memory, 0x11, 2 * Block);
+        CollectWritesUncached(base, 2 * Block);
+        const auto since = TrackerGeneration();
+        leave(base, page, false);
+        store(base + 5 * page);
+        leave(base, Block, staysWatched);
+        Require(!Watched(base + 5 * page, page), "a block with an unwatched page stayed watched over an import" + name);
+        Require(CpuStoredSince(base, Block, since) && CpuStoredSince(base + 5 * page, 1, since), "a CPU store beside an unwatched page of its block was lost with an import" + name);
+        Require(!CpuStoredSince(base, 5 * page, since) && !CpuStoredSince(base + 6 * page, 2 * Block - 6 * page, since), "a CPU store was reported for other pages of its block" + name);
+        Require(!CpuStoredSince(base, Block, TrackerGeneration()), "a CPU store was reported after it had been taken" + name);
+    }
+    void* memory = AllocateWatched(4 * Block);
+    const auto base = reinterpret_cast<std::uint64_t>(memory);
+    std::memset(memory, 0x11, 4 * Block);
+    CollectWritesUncached(base, 4 * Block);
+    const auto since = TrackerGeneration();
+    MarkWritten(base, page);
+    leave(base, Block, false);
+    Require(!CpuStoredSince(base, Block, since), "a driver store was reported as a CPU store");
+    leave(base + Block, page, false);
+    store(base + Block + 5 * page);
+    CollectWatchedParts(base + Block, Block);
+    Require(CpuStoredSince(base + Block, Block, since), "a CPU store to the watched part of a block was not collected");
+    const auto own = base + 2 * Block;
+    leave(own, page, false);
+    StoreOwnBytes(own, 2 * page, [&] { std::memset(reinterpret_cast<void*>(own), 0x11, 2 * page); });
+    CollectWatchedParts(own, Block);
+    Require(!CpuStoredSince(own, Block, since), "the driver's own copy over the edge of the write watch was reported as a CPU store");
+    store(own + page + 128);
+    StoreOwnBytes(own, page + 64, [&] { std::memset(reinterpret_cast<void*>(own), 0x11, page + 64); });
+    Require(CpuStoredSince(own + page, page, since), "a CPU store in the page where the driver's own copy ends was lost");
+    Require(!CpuStoredSince(own, page, since), "the driver's own copy into an unwatched page was reported as a CPU store");
+    if (!RewatchSupported()) return;
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> last{{{base + 3 * Block, base + 4 * Block}}};
+    store(last[0].first + 5 * page);
+    leave(last[0].first, Block, false);
+    Rewatch(last);
+    Require(Watched(last[0].first, Block), "an unwatched block did not return to the write watch");
+    leave(last[0].first, Block, false);
+    Require(CpuStoredSince(last[0].first, Block, since), "a return to the write watch hid an earlier CPU store");
+    Require(!CpuStoredSince(last[0].first, 5 * page, since), "a return to the write watch was reported as a CPU store");
 }
 
 void CheckNewestStamp() {
@@ -1122,6 +1174,7 @@ void CheckDeferredSharedImports() {
     Require(MarkWritten(second, 4) != 0, "GPU write next to fresh pages failed");
     Require(UnchangedSinceCollected(second, 4, before), "fresh neighbors were stamped as new CPU writes over a collected page");
     Require(StoredOver(second + 8 * 4096, 4096, before), "fresh neighbor history was lost");
+    Require(!CpuStoredSince(second, Block, before), "fresh neighbors of a GPU write were reported as CPU stores");
     const std::array<std::uint64_t, 1> generations{before};
     std::array<std::uint8_t, 1> changed{};
     std::array<std::uint8_t, 1> cpu{};
@@ -1592,7 +1645,8 @@ void CheckStoredBlockStaysComparable(bool privateWalk) {
     RewatchedBlocks(import, Block, ungenerated, rewatched);
     Require(rewatched[0] == 1, "a block whose CPU store the rewatch collected is not offered for comparison to a copy made while it was out of the watch");
     RewatchedBlocks(import, Block, generated, rewatched);
-    Require(rewatched[0] == 0, "a block whose CPU store the rewatch collected reads as only rewatched since a generation");
+    if (privateWalk) Require(rewatched[0] == 0, "a block whose CPU store the private rewatch collected reads as only rewatched since a generation");
+    else Require(rewatched[0] == 1, "a block stored to only outside the watch is not offered for comparison after a rewatch");
 }
 
 void CheckStoredBlockStaysComparableAfterRewatch() {
@@ -1601,6 +1655,19 @@ void CheckStoredBlockStaysComparableAfterRewatch() {
 
 void CheckStoredBlockStaysComparableAfterPrivateRewatch() {
     CheckStoredBlockStaysComparable(true);
+}
+
+void CheckPrivateRewatchProvesOnlyWatchedStores() {
+    ImportFixture fixture(2 * Block, 2 * Block);
+    const auto import = fixture.Base();
+    const auto since = TrackerGeneration();
+    UnwatchImport(import, 4096);
+    *reinterpret_cast<volatile std::uint8_t*>(import) = 0x22;
+    *reinterpret_cast<volatile std::uint8_t*>(import + 8192) = 0x22;
+    Require(RewatchPrivate(import, Block), "a partly watched private block did not return to the write watch");
+    Require(!UnchangedSince(import, 4096, since), "a store made outside the watch was lost by a private rewatch");
+    Require(CpuStoredSince(import + 8192, 4096, since), "a CPU store to a watched page was not reported after a private rewatch");
+    Require(!CpuStoredSince(import, 4096, since), "a store made outside the watch was reported as a CPU store after a private rewatch");
 }
 
 void ReleaseToPlaceholder(void* granule, std::size_t bytes) {
@@ -1728,6 +1795,12 @@ void CheckUnwatchedStoreIsToldFromWatchedStore() {
     Rewatch(PageSpan(import, 4096));
     Require(!OnlyRewatchedSince(import, 4096, since), "a page stored to outside the watch reads as only rewatched");
     Require(StoredOnlyUnwatchedSince(import, 4096, since), "a page stored to outside the watch does not read as stored only there");
+    {
+        const std::array<std::uint64_t, 1> generated{since};
+        std::array<std::uint8_t, 1> rewatched{};
+        RewatchedBlocks(import, Block, generated, rewatched);
+        Require(rewatched[0] == 1, "a block stored to only outside the watch is not offered for comparison after a rewatch");
+    }
     since = TrackerGeneration();
     *reinterpret_cast<volatile std::uint8_t*>(import) = 0x33;
     BumpCollectEpoch();
@@ -1812,7 +1885,7 @@ void CheckRewatchImportPages() {
     CheckRewatchImportBesideUnwatchedImport();
     CheckRewatchIsNotListedAsAStore();
     std::string failures;
-    for (const auto check : {&CheckRewatchesOfOneBlockAreNotListed, &CheckRewatchBeforeSecondUnwatchIsListed, &CheckUnwatchKeepsRewatchOfOtherPages, &CheckUnwatchKeepsRewatchProofOfOtherPages, &CheckUnwatchedStoreIsToldFromWatchedStore, &CheckStoreWhileUnwatchedIsListedAfterRewatch, &CheckStoreBesideWatchedPageIsListedAfterRewatch, &CheckStoreWhileUnwatchedIsListedAfterPrivateRewatch, &CheckStoredBlockStaysComparableAfterRewatch, &CheckStoredBlockStaysComparableAfterPrivateRewatch, &CheckRefusedPrivateRewatchKeepsStore, &CheckThrowingPrivateRewatchKeepsStore, &CheckPrivateRewatchHonorsExplicitUnwatch, &CheckRewatchShowsDriverStores, &CheckPrivateRewatchShowsDriverStores}) {
+    for (const auto check : {&CheckRewatchesOfOneBlockAreNotListed, &CheckRewatchBeforeSecondUnwatchIsListed, &CheckUnwatchKeepsRewatchOfOtherPages, &CheckUnwatchKeepsRewatchProofOfOtherPages, &CheckUnwatchedStoreIsToldFromWatchedStore, &CheckStoreWhileUnwatchedIsListedAfterRewatch, &CheckStoreBesideWatchedPageIsListedAfterRewatch, &CheckStoreWhileUnwatchedIsListedAfterPrivateRewatch, &CheckStoredBlockStaysComparableAfterRewatch, &CheckStoredBlockStaysComparableAfterPrivateRewatch, &CheckPrivateRewatchProvesOnlyWatchedStores, &CheckRefusedPrivateRewatchKeepsStore, &CheckThrowingPrivateRewatchKeepsStore, &CheckPrivateRewatchHonorsExplicitUnwatch, &CheckRewatchShowsDriverStores, &CheckPrivateRewatchShowsDriverStores}) {
         try {
             check();
         } catch (const std::exception& error) {
@@ -3116,6 +3189,17 @@ void CheckImportWindowOverAlias() {
         const auto synced = CollectWritesUncached(low, 2 * Block);
         Require(synced != 0, "the aliased import window is not collected");
         Require(ImportWatched(high, Block, [&] {
+            bytes[0x100] = 0x11;
+            return true;
+        }, true, false), "the aliased import window touch import failed");
+        Require(!WrittenSince(high, Block, synced) && !WrittenSince(low, Block, synced), "a page an import window resolved without changing its bytes reads as stored at one of its views");
+        Require(ImportWatched(high, Block, [&] {
+            reinterpret_cast<volatile std::uint8_t*>(high)[0x100] = 0x11;
+            return mprotect(reinterpret_cast<void*>(low), Block, PROT_NONE) == 0;
+        }, true, false), "the import window touch import beside an unreadable view failed");
+        Require(mprotect(reinterpret_cast<void*>(low), Block, PROT_READ | PROT_WRITE) == 0, "cannot make the import window alias readable again");
+        Require(!WrittenSince(high, Block, synced) && !WrittenSince(low, Block, synced), "a page an import window resolved reads as stored while its other view is unreadable");
+        Require(ImportWatched(high, Block, [&] {
             bytes[0x100] = 0x22;
             return true;
         }, true, false), "the aliased import window import failed");
@@ -4243,6 +4327,7 @@ int main(int argc, char** argv) {
         CheckOwnStore();
         CheckGpuWriteNotListed();
         CheckUnwatch();
+        CheckCpuStoresOutliveTheWatch();
         CheckNewestStamp();
         CheckPartlyWatchedStore();
 #ifndef _WIN32
