@@ -27,9 +27,11 @@ void Pad::MouseStick::Move(int deltaX, int deltaY) {
     ++pendingReports;
 }
 
-void Pad::MouseStick::measureReportRate(double step, bool moved) {
-    if (moved) {
-        rateSeconds += std::min(idleSeconds + step, MouseRateGapSeconds);
+void Pad::MouseStick::measureReportRate(double step) {
+    reportGapSeconds = std::min(reportGapSeconds + step, MouseRateGapSeconds);
+    if (pendingReports > 0) {
+        rateSeconds += reportGapSeconds;
+        reportGapSeconds = 0.0;
         rateCounts += pendingCounts;
         rateReports += pendingReports;
     }
@@ -63,7 +65,7 @@ void Pad::MouseStick::Advance(double seconds) {
     const double targetY = pendingY * scale * settings.mouseVerticalScale;
     pendingX = 0.0;
     pendingY = 0.0;
-    measureReportRate(step, moved);
+    measureReportRate(step);
     idleSeconds = moved ? 0.0 : idleSeconds + step;
     if (idleSeconds * 1000.0 >= settings.mouseDecayMs) {
         speedX = 0.0;
@@ -87,6 +89,7 @@ void Pad::MouseStick::Reset() {
     pendingSeconds = 0.0;
     pendingCounts = 0.0;
     pendingReports = 0;
+    reportGapSeconds = 0.0;
     rateSeconds = 0.0;
     rateCounts = 0.0;
     rateReports = 0;

@@ -37,7 +37,7 @@ public:
     std::array<double, 2> Deflection() const;
 
 private:
-    void measureReportRate(double step, bool moved);
+    void measureReportRate(double step);
 
     InputSettings settings;
     double pendingX = 0.0;
@@ -48,6 +48,7 @@ private:
     double speedX = 0.0;
     double speedY = 0.0;
     double idleSeconds = 0.0;
+    double reportGapSeconds = 0.0;
     double rateSeconds = 0.0;
     double rateCounts = 0.0;
     int rateReports = 0;
