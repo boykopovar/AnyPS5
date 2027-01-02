@@ -95,6 +95,10 @@ bool BackForwardListItem::AnyOf(const std::function<bool(const std::string& url)
     });
 }
 
+BackForwardListItem::BackForwardListItem(SessionItem saved) : state(std::move(saved)) {
+    if (state.mainFrame.pageScaleFactor != 0) pageScaleFactor = state.mainFrame.pageScaleFactor;
+}
+
 BackForwardListItem::BackForwardListItem(const std::optional<std::string>& url, const Retained<String>& title, const std::optional<std::string>& originalURL)
     : BackForwardListItem(StateOf(url, title, originalURL)) {}
 
@@ -104,6 +108,10 @@ std::optional<std::string> BackForwardListItem::Address() const {
 
 std::optional<std::string> BackForwardListItem::OriginalAddress() const {
     return AddressOfText(state.mainFrame.originalURL);
+}
+
+void BackForwardListItem::SendPolicy() {
+    if (unsentPolicy) state.externalURLsPolicy = *std::exchange(unsentPolicy, std::nullopt);
 }
 
 std::size_t BackForwardList::BackCount() const {

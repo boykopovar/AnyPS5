@@ -24,6 +24,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <thread>
 
@@ -69,6 +70,7 @@ struct Runtime {
     XrSpace space = XR_NULL_HANDLE;
     XrSpace viewSpace = XR_NULL_HANDLE;
     std::array<Eye, kEyes> eyes;
+    std::optional<Hmd::ShownFrame> shown;
     XrActionSet actionSet = XR_NULL_HANDLE;
     std::array<XrPath, 2> hands{};
     XrAction gripPose = XR_NULL_HANDLE;
@@ -383,8 +385,7 @@ bool LocateHead(Runtime& rt, XrTime time, std::array<XrView, kEyes>& views, bool
     return true;
 }
 
-bool RenderFrame(Runtime& rt, const XrFrameState& frame, const std::array<XrView, kEyes>& views) {
-    std::array<XrCompositionLayerProjectionView, kEyes> projection{};
+bool CopyEyes(Runtime& rt) {
     std::array<VkImage, kEyes> images{};
     for (std::uint32_t eye = 0; eye < kEyes; ++eye) {
         Eye& target = rt.eyes[eye];
@@ -395,10 +396,10 @@ bool RenderFrame(Runtime& rt, const XrFrameState& frame, const std::array<XrView
         if (!Check(rt.xrWaitSwapchainImage(target.swapchain, &wait), "xrWaitSwapchainImage")) return false;
         images[eye] = target.images[index];
     }
-    bool drawn = false;
+    rt.shown.reset();
     try {
         const std::array<VkExtent2D, kEyes> extents{VkExtent2D{rt.eyes[0].width, rt.eyes[0].height}, VkExtent2D{rt.eyes[1].width, rt.eyes[1].height}};
-        drawn = Hmd::Show([&](const DisplayBuffer& buffer) { return DriverDetail::Driver::Get().HmdBlit(buffer, images, extents); });
+        rt.shown = Hmd::Show([&](const DisplayBuffer& buffer) { return DriverDetail::Driver::Get().HmdBlit(buffer, images, extents); });
     } catch (const ProcessShutdown&) {
         return false;
     } catch (const std::exception& error) {
@@ -406,17 +407,29 @@ bool RenderFrame(Runtime& rt, const XrFrameState& frame, const std::array<XrView
         if (!reported.exchange(true)) APS5_LOG_OUT("[openxr] eye image copy failed: %s", error.what());
     }
     static bool reportedFirst = false;
-    if (drawn && !reportedFirst) {
+    if (rt.shown && !reportedFirst) {
         reportedFirst = true;
         APS5_LOG_OUT("[openxr] first eye image copied into the headset", 0);
     }
     bool cleared = true;
-    if (!drawn) {
+    if (!rt.shown) {
         for (std::uint32_t eye = 0; eye < kEyes; ++eye) cleared = ClearBlack(rt, images[eye]) && cleared;
     }
     for (std::uint32_t eye = 0; eye < kEyes; ++eye) {
         Eye& target = rt.eyes[eye];
         if (!Release(rt, target) || !cleared) return false;
+    }
+    return true;
+}
+
+bool RenderFrame(Runtime& rt, const XrFrameState& frame, const std::array<XrView, kEyes>& views) {
+    const auto current = Hmd::Current();
+    const bool copied = rt.shown && current && rt.shown->serial == current->serial;
+    if (!copied && !CopyEyes(rt)) return false;
+    const bool drawn = rt.shown.has_value();
+    std::array<XrCompositionLayerProjectionView, kEyes> projection{};
+    for (std::uint32_t eye = 0; eye < kEyes; ++eye) {
+        const Eye& target = rt.eyes[eye];
         projection[eye].type = XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW;
         projection[eye].pose = views[eye].pose;
         projection[eye].fov = views[eye].fov;
@@ -439,8 +452,14 @@ bool RenderFrame(Runtime& rt, const XrFrameState& frame, const std::array<XrView
         XrViewState headState{XR_TYPE_VIEW_STATE};
         std::uint32_t headLocated = 0;
         if (XR_SUCCEEDED(rt.xrLocateViews(rt.session, &headLocate, &headState, kEyes, &headLocated, headViews.data())) && headLocated == kEyes && (headState.viewStateFlags & ValidViews) == ValidViews) {
-            layer.space = rt.viewSpace;
-            for (std::uint32_t eye = 0; eye < kEyes; ++eye) projection[eye].pose = headViews[eye].pose;
+            layer.space = rt.shown->head ? rt.space : rt.viewSpace;
+            for (std::uint32_t eye = 0; eye < kEyes; ++eye) {
+                const auto& eyePose = headViews[eye].pose;
+                projection[eye].pose = eyePose;
+                if (!rt.shown->head) continue;
+                const auto placed = Hmd::Combine(*rt.shown->head, {{eyePose.position.x, eyePose.position.y, eyePose.position.z}, {eyePose.orientation.x, eyePose.orientation.y, eyePose.orientation.z, eyePose.orientation.w}});
+                projection[eye].pose = {{placed.orientation[0], placed.orientation[1], placed.orientation[2], placed.orientation[3]}, {placed.position[0], placed.position[1], placed.position[2]}};
+            }
         }
     }
     layer.viewCount = kEyes;

@@ -699,6 +699,7 @@ struct Request::State {
 #else
                 pollfd entry{static_cast<int>(native), static_cast<short>(both ? POLLOUT | POLLIN : write ? POLLOUT : POLLIN), 0};
                 result = ::poll(&entry, 1, 5);
+                if (result < 0 && errno == EINTR) result = 0;
 #endif
             }
             Require(result >= 0, "sceHttp2: host poll failed");
