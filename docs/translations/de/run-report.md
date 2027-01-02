@@ -67,27 +67,37 @@ Der Bericht wird einmal geschrieben, wenn der Lauf über `exit` oder `_exit` des
 
 Ein Wert, den die Laufzeitumgebung nicht kennen kann, ist `null`, nie eine Schätzung. Das gilt für `anyps5.*`, jedes Feld unter `game.*` und `system.*`, das ganze Objekt `system.gpu`, `run.exitCode`, `stop.source` und Angaben zu Instruktionen. Lies null als „unbekannt“, nicht als false oder 0.
 
-Jeder Textwert im Bericht durchläuft denselben Filter für Benutzernamen, Hostnamen, Adressen und Kontonummern. Eine Version aus vier durch Punkte getrennten Zahlen (`1.2.3.4`) sieht wie eine IPv4-Adresse aus und wird daher weggelassen (null), statt zu riskieren, eine Adresse zu schreiben; Versionen aus drei Zahlen (`01.002.000`) und Release-Tags (`v0.1.3`) bleiben erhalten. Commit und Lauf-ID sind Hexwerte fester Länge und werden nur anhand ihres Musters geprüft, sodass die Build-Identität immer vorhanden ist.
+Jeder Textwert im Bericht durchläuft denselben Filter für Benutzernamen, Hostnamen, Adressen und Kontonummern. Eine Version aus vier durch Punkte getrennten Zahlen (`1.2.3.4`) sieht wie eine IPv4-Adresse aus und wird daher weggelassen (null), statt zu riskieren, eine Adresse zu schreiben; Versionen aus drei Zahlen (`01.002.000`) und Release-Tags (`v0.1.3`) bleiben erhalten.
+
+Lauf-ID und Commit werden nur anhand ihrer Hexadezimalmuster geprüft. Der Bericht enthält immer `run.id`. Der Build-Commit `anyps5.commit` kann `null` sein. Ist er bekannt, hat er im Bericht 40 Hexadezimalzeichen, und die Zusammenfassung zeigt die ersten 12. Sind Commit, Release und Änderungsstatus alle unbekannt, wie in `missing-metadata-gpu.json`, hat die Zusammenfassung keine Zeile `Build`.
 
 `game.titleId` wird nur übernommen, wenn sie dem Muster von `PPSA` oder `CUSA` entspricht (vier Großbuchstaben und fünf Ziffern); sonst ist sie null.
 
 ## Lauf
 
+Die Zusammenfassung stellt die am weitesten fortgeschrittene Stufe neben die gesamte Laufzeit. In `stop-none.json` bedeutet `Progress: presents after 312.4 seconds`, dass der Lauf 312,4 Sekunden dauerte. Der erste Frame wurde nach 9,3 Sekunden dargestellt (`milestones.firstPresent`), und das Fenster zur Berechnung der durchschnittlichen FPS dauerte 303,1 Sekunden (`fpsWindowSeconds`).
+
+Dasselbe Beispiel zeigt `Rendering: 12580 frames, 41.50 average FPS` ohne Zeile `Frame times`. Die Felder `frameMs` und `longestFrameMs` sind in Version 1 optional. Die Zusammenfassung zeigt alle verfügbaren Messwerte und lässt die Zeile weg, wenn beide Felder fehlen oder `null` sind.
+
 | Feld | Bedeutung |
 |---|---|
+| `seconds` | Gesamte seit Beginn des Laufs verstrichene Zeit in Sekunden. |
 | `stage` | Der am weitesten fortgeschrittene Meilenstein, den die Laufzeitumgebung beobachtet hat. `unknown` ist der Startwert. Die Laufzeitumgebung meldet nie `converts`: Die Konvertierung findet im Konverter statt. |
 | `loads` | Die Einstiegsbrücke hat ihre Startübergabe erreicht. Unter Windows ist das nach dem Laden der Startbibliotheken und dem Auflösen der sofort benötigten Importe. Importe können weiterhin später geladen werden. |
 | `starts` | Die Einstiegsbrücke hat den Aufruf des Haupteinstiegspunkts der App erreicht. |
 | `first-draw` | Die App hat einen Draw oder Dispatch an die GPU übergeben. |
 | `presents` | Die GPU hat einen Frame der App zur Anzeige angenommen. Das belegt nicht, dass der Frame sichtbar oder nicht schwarz war. |
 | `milestones` | Sekunden seit dem Start für jeden beobachteten Meilenstein. |
-| `exit` | `clean`, `crash`, `abort` oder `killed`. Ein Exit-Code der App ungleich 0 ist nicht automatisch ein Absturz. |
+| `exit` | Das Schema akzeptiert `clean`, `crash`, `abort` oder `killed`. Ein Exit-Code der App ungleich 0 ist nicht automatisch ein Absturz. |
 | `exitCode` | Der Exit-Code des Prozesses, wenn bekannt, sonst null. |
-| `averageFps`, `fpsWindowSeconds` | Bilder pro Sekunde, gemessen vom ersten bis zum letzten dargestellten Frame, und die Länge dieses Zeitfensters. Beide sind null bei weniger als zwei dargestellten Frames. |
+| `averageFps`, `fpsWindowSeconds` | Bilder pro Sekunde, gemessen vom ersten bis zum letzten dargestellten Frame, und die Länge dieses Zeitfensters in Sekunden. Beide sind null bei weniger als zwei dargestellten Frames. |
 | `frameMs` | Perzentile der Frame-Zeit in Millisekunden: `p50`, `p90` und `p99` der Intervalle zwischen dargestellten Frames, über die letzten 2048 Intervalle. Null bei weniger als zwei dargestellten Frames oder wenn Meilensteine nicht abgedeckt sind. Für `n` sortierte Intervalle ist das Perzentil `p` der Wert an der nullbasierten Position `floor(p * n)` oder der letzte Wert, wenn diese Position hinter dem Ende liegt. Das ist dieselbe Rechnung, die der optionale Leistungs-Trace verwendet. Es ist nicht Nearest-Rank: Bei 10 Intervallen ist `p50` der 6. Wert und `p90` der 10., wo Nearest-Rank den 5. und den 9. ergibt. `tools/presentmon_compare.py` meldet Nearest-Rank, daher kann sein `p99` für dieselben Frames einen Rang niedriger liegen als dieses. |
 | `longestFrameMs` | Der längste Abstand zwischen zwei präsentierten Frames über den gesamten Lauf, in Millisekunden. Ein Frame, der den größten Teil des Laufs auf dem Bildschirm bleibt, weil die App eingefroren ist oder auf einem Bildschirm stand, der nicht neu zeichnet, ist hier sichtbar, auch wenn `averageFps` und `frameMs` gewöhnlich aussehen. Null bei weniger als zwei präsentierten Frames oder wenn Meilensteine nicht abgedeckt sind. Berichte von Builds vor diesem Feld haben kein `longestFrameMs`. |
 | `redZone` | Zählwerte zum Red-Zone-Framing, unter Windows aus dem Abschnitt `.rzframe` der ausführbaren Datei gelesen: `leaves` (gefundene Red-Zone-Leaf-Funktionen), `unframed` (Leaf-Funktionen, die ohne Frame blieben) und `imagesWithoutBounds` (Images ohne `.eh_frame`-Grenzen). Fehlt auf anderen Plattformen oder wenn die ausführbare Datei keinen Abschnitt `.rzframe` hat. |
-| `recovered`, `incomplete` | `incomplete` ist true, wenn eine Beobachtung verworfen werden musste. |
+| `recovered` | True für einen Bericht, der rekonstruiert wurde, nachdem der Lauf endete, ohne einen zu schreiben. In diesem Fall verlangt das Schema in Version 1, dass `exit` gleich `killed`, `exitCode` gleich `null` und `stop.reason` gleich `unclean-unknown` ist. |
+| `incomplete` | Die Laufzeitumgebung setzt dieses Flag, wenn sie eine Beobachtung verwirft. Das Schema verlangt außerdem, dass es für jeden wiederhergestellten Bericht true ist. |
+
+Die aktuelle Laufzeitumgebung schreibt keinen Bericht, wenn ein Lauf zwangsweise beendet wird oder abstürzt. Das synthetische Beispiel `killed-recovered.json` veranschaulicht einen wiederhergestellten Bericht, den das Schema in Version 1 akzeptiert. Das Zusammenfassungswerkzeug liest dieses Beispiel und gibt `Result: killed` sowie eine Wiederherstellungswarnung aus.
 
 ## Laufrezept
 
@@ -115,7 +125,9 @@ Werte durchlaufen denselben Textfilter wie der Bericht, sodass ein Pfad oder ein
 | Windows | aufgezeichnet mit einem aktuellen Relinker und einer Laufzeitumgebung, die den Berichts-Hook unterstützt | aufgezeichnet | aufgezeichnet |
 | macOS | aufgezeichnet | aufgezeichnet | aufgezeichnet |
 
-`coverage.milestones` ist auf jedem System true; es bedeutet, dass die Stufe, die vom System aufgezeichneten Meilensteine und die Frame-Zähler gesammelt wurden. Ein fehlender Meilenstein kann bedeuten, dass der Lauf vorher endete oder dass das System oder die Konvertierung ihn nicht unterstützt. Läufe unter Linux und mit älteren Windows-Konvertierungen können `first-draw` oder `presents` ohne `loaded` oder `started` erreichen. Insbesondere `firstDraw` wird nicht durch Compute-Arbeit gesetzt, die einzeln übergeben und abgewartet wird.
+Die aktuelle Laufzeitumgebung setzt `coverage.milestones` auf jedem System in der Tabelle auf true. Ein fehlender Meilenstein kann bedeuten, dass der Lauf vorher endete oder dass das System oder die Konvertierung ihn nicht unterstützt. Läufe unter Linux und mit älteren Windows-Konvertierungen können `first-draw` oder `presents` ohne `loaded` oder `started` erreichen. Insbesondere `firstDraw` wird nicht durch Compute-Arbeit gesetzt, die einzeln übergeben und abgewartet wird.
+
+Prüfe `coverage.milestones`, bevor du eine Null in `run.framesPresented` interpretierst. Ist die Abdeckung false, wie in `missing-metadata-gpu.json`, ist die Stufe `unknown`, die Meilensteine sind leer und die Null ist ein Platzhalter. Die Zusammenfassung meldet `Rendering: milestone data was not collected`. Bei aktivierter Abdeckung hält `zero-present.json` eine gemessene Null fest und die Zusammenfassung meldet `Rendering: 0 frames`.
 
 ## Was die Laufzeitumgebung zählt
 
@@ -152,7 +164,8 @@ Werte durchlaufen denselben Textfilter wie der Bericht, sodass ein Pfad oder ein
 ## Listen, Abdeckung und Kürzung
 
 - `missing.functions[]`: `library` kann null sein. `calls` zählt Aufrufe, die die fehlende Funktion erreicht haben. Der erste beendet meist den Lauf, daher ist 1 häufig; dies ist keine Liste von allem, was nicht implementiert ist.
-- `shaders.compiled` und `failed` zählen echte Kompilierungen; Cache-Treffer sind keine Kompilierungen (`cacheHits` ist optional). `unsupported[]` hat `encoding`, `opcode` (Name) und `modifiers`, jeweils null, wenn sich der Fehler nicht einer einzelnen Instruktion des Gasts zuordnen lässt. Ein unbekannter numerischer Opcode behält seine Zahl in `opcodeValue`, mit `opcode` null.
+- Ist `coverage.shaders` true, zählen `shaders.compiled` und `failed` Kompilierungen ohne Cache-Treffer. In `missing-metadata-gpu.json` zeigt die Zusammenfassung `Shaders: 0 compiled, 0 failures`, obwohl die optionalen Felder `cacheHits`, `compileMs` und `slowCompiles` fehlen. Ist die Abdeckung false, sind beide Zähler Platzhalter mit dem Wert null, und die Zusammenfassung meldet `Shaders: compilation data was not collected`.
+- `shaders.unsupported[]` hat `encoding`, `opcode` (Name) und `modifiers`, jeweils null, wenn sich der Fehler nicht einer einzelnen Instruktion des Gasts zuordnen lässt. Ein unbekannter numerischer Opcode behält seine Zahl in `opcodeValue`, mit `opcode` null.
 - `shaders.imageFormats[]` und `descriptors[]` haben `status` (`accepted`, `rejected` oder `unknown`), `usage` und `count`. `count` zählt Prüfungen, nicht Pixel. „accepted“ belegt nicht, dass jede Verwendung funktioniert.
   - `usage` eines Bildformats: `sampled`, `storage`, `color-target`, `depth-target`, `transfer`, `other`.
   - `usage` eines Deskriptors ist der Zugriff: `read`, `write`, `atomic`, `other`.

@@ -67,36 +67,47 @@ Rapor, konuk uygulama `exit` veya `_exit` çağırdığında bir kez yazılır. 
 
 Çalışma zamanının bilemeyeceği bir değer, hiçbir zaman tahmin değil, `null`'dır. Bu `anyps5.*`, her `game.*` ve `system.*` alanı, `system.gpu` nesnesinin tamamı, `run.exitCode`, `stop.source` ve komut ayrıntıları için geçerlidir. Null'u yanlış ya da sıfır olarak değil, "bilinmiyor" olarak okuyun.
 
-Rapordaki her metin değeri, kullanıcı adları, ana bilgisayar adları, adresler ve hesap numaraları için aynı süzgeçten geçer. Noktalarla ayrılmış dört sayıdan oluşan bir sürüm (`1.2.3.4`) bir IPv4 adresine benzer, bu yüzden bir adres yazma riskini almak yerine dışarıda bırakılır (null); üç sayılı sürümler (`01.002.000`) ve sürüm etiketleri (`v0.1.3`) korunur. Commit ve çalıştırma kimliği sabit uzunlukta onaltılık değerlerdir ve yalnızca desenleriyle denetlenir; bu yüzden derleme kimliği her zaman bulunur.
+Rapordaki her metin değeri, kullanıcı adları, ana bilgisayar adları, adresler ve hesap numaraları için aynı süzgeçten geçer. Noktalarla ayrılmış dört sayıdan oluşan bir sürüm (`1.2.3.4`) bir IPv4 adresine benzer, bu yüzden bir adres yazma riskini almak yerine dışarıda bırakılır (null); üç sayılı sürümler (`01.002.000`) ve sürüm etiketleri (`v0.1.3`) korunur.
+
+Çalıştırma kimliği ve commit yalnızca onaltılık desenlerine göre denetlenir. Rapor her zaman `run.id` içerir. Derleme commit'i `anyps5.commit` `null` olabilir. Biliniyorsa commit raporda 40 onaltılık basamaktır ve özet ilk 12 basamağı gösterir. Commit, sürüm ve değişiklik durumunun tümü bilinmiyorsa, `missing-metadata-gpu.json` dosyasında olduğu gibi, özette `Build` satırı yer almaz.
 
 `game.titleId`, yalnızca `PPSA` ya da `CUSA` biçimiyle eşleştiğinde (dört büyük harf ve beş rakam) kopyalanır; aksi halde null'dır.
 
 ## Çalıştırma (Run)
 
+Özet, ulaşılan en ileri aşamayı toplam çalıştırma süresiyle eşleştirir. `stop-none.json` dosyasında `Progress: presents after 312.4 seconds`, çalıştırmanın 312,4 saniye sürdüğü anlamına gelir. İlk kare 9,3. saniyede sunuldu (`milestones.firstPresent`) ve ortalama FPS hesaplamak için kullanılan pencere 303,1 saniye sürdü (`fpsWindowSeconds`).
+
+Aynı örnek, `Frame times` satırı olmadan `Rendering: 12580 frames, 41.50 average FPS` gösterir. `frameMs` ve `longestFrameMs` alanları sürüm 1'de isteğe bağlıdır. Özet mevcut olan ölçümleri gösterir ve her iki alan da yoksa veya `null` ise satırı atlar.
+
 | Alan | Anlamı |
 |---|---|
+| `seconds` | Çalıştırmanın başlangıcından itibaren saniye cinsinden toplam geçen süre. |
 | `stage` | Çalışma zamanının gözlemlediği en ileri dönüm noktası. `unknown` başlangıç değeridir. Çalışma zamanı hiçbir zaman `converts` iddia etmez: dönüştürme dönüştürücüde gerçekleşir. |
 | `loads` | Giriş köprüsü başlatma devrine ulaştı. Windows’ta bu, başlangıç kütüphanelerinin yüklenmesinden ve hemen gerekli içe aktarmaların çözümlenmesinden sonradır. Diğerleri daha sonra yüklenebilir. |
 | `starts` | Giriş köprüsü uygulamanın ana giriş noktasını çağırma aşamasına ulaştı. |
 | `first-draw` | GPU'ya gerçek bir oyun çizimi ya da dispatch'i gönderildi. |
 | `presents` | GPU görüntülenmek üzere bir oyun karesini kabul etti. Bu, karenin görünür ya da siyah olmadığını kanıtlamaz. |
 | `milestones` | Başlangıçtan itibaren saniye. Ulaşılmayan dönüm noktaları dışarıda bırakılır. |
-| `exit` | `clean`, `crash`, `abort` veya `killed`. Oyunun sıfırdan farklı bir çıkış kodu otomatik olarak bir çökme değildir. |
+| `exit` | Şema `clean`, `crash`, `abort` veya `killed` değerlerini kabul eder. Oyunun sıfırdan farklı bir çıkış kodu otomatik olarak bir çökme değildir. |
 | `exitCode` | Biliniyorsa işlemin çıkış kodu, aksi halde null. |
-| `averageFps`, `fpsWindowSeconds` | İlk sunulan kareden sonuncusuna kadar ölçülen saniyedeki kare sayısı ve o pencerenin uzunluğu. İkisi de ikiden az sunulan karede null'dır. |
+| `averageFps`, `fpsWindowSeconds` | İlk sunulan kareden sonuncusuna kadar ölçülen saniyedeki kare sayısı ve o pencerenin saniye cinsinden uzunluğu. İkisi de ikiden az sunulan karede null'dır. |
 | `frameMs` | Sunulan kareler arasındaki son 2048 aralığın milisaniye cinsinden `p50`, `p90` ve `p99` değerleri. İkiden az kare veya dönüm noktası kapsamı yoksa null. Sıralı `n` aralıkta `p` yüzdeliği sıfır tabanlı `floor(p * n)` konumundaki değerdir. Dizi aşılırsa son değer kullanılır. Performans izi de aynı yöntemi kullanır. 10 aralıkta `p50` altıncı, `p90` onuncu değerdir. En yakın sıra yöntemi beşinci ve dokuzuncu değerleri verir. Bu yöntemi kullanan `tools/presentmon_compare.py` aynı karelerde `p99` için bir alt sırayı verebilir. |
 | `longestFrameMs` | Tüm çalıştırma boyunca sunulan iki kare arasındaki en uzun süre, milisaniye cinsinden. Uygulama donduğunda veya ekran yenilenmediğinde `averageFps` ve `frameMs` normal görünse bile uzun bekleme burada görünür. İkiden az kare sunulmuşsa veya dönüm noktaları kapsam dışıysa null. Eski derlemelerde bu alan yoktur. |
-| `recovered`, `incomplete` | Bir gözlemin atılması gerektiğinde `incomplete` true'dur. |
+| `redZone` | Windows'ta yürütülebilir dosyanın `.rzframe` bölümünden okunan red-zone çerçeveleme sayıları: `leaves` (bulunan red-zone yaprak işlevleri), `unframed` (çerçevesiz bırakılan yaprak işlevler) ve `imagesWithoutBounds` (`.eh_frame` sınırları olmayan görüntüler). Diğer platformlarda veya yürütülebilir dosyada `.rzframe` bölümü olmadığında atlanır. |
+| `recovered` | Çalıştırma rapor yazmadan sona erdikten sonra yeniden oluşturulan bir rapor için true. Bu durumda sürüm 1 şeması `exit` değerinin `killed`, `exitCode` değerinin `null` ve `stop.reason` değerinin `unclean-unknown` olmasını gerektirir. |
+| `incomplete` | Çalışma zamanı bir gözlemi attığında bu bayrağı ayarlar. Şema ayrıca kurtarılan her raporda bunun true olmasını gerektirir. |
+
+Mevcut çalışma zamanı, zorla sonlandırılan veya çöken bir çalıştırmada rapor yazmaz. Yapay `killed-recovered.json` örneği, sürüm 1 şemasının kabul ettiği kurtarılmış bir raporu gösterir. Özet aracı bu örneği okur ve `Result: killed` ile bir kurtarma uyarısı yazdırır.
 
 ## Çalıştırma tarifi (Run recipe)
 
-Çalışma zamanı `anyps5-report.json` yazdıktan sonra yanına `anyps5-recipe.json` yazmayı dener. Tarif `run.id`, `anyps5.commit` (derleme commit’i veya null), `argv` (işlem argümanları) ve `environment` (ad süzgecini geçen ayarlı `ANYPS5_*` değişkenleri) alanlarını içerir. `configFiles` yalnızca belirtilmişse `ANYPS5_INPUT_CONFIG` dosya adını kaydeder. Varsayılan eşlemeler ve uygulama profilleri otomatik olarak aranmaz.
+Çalışma zamanı `anyps5-report.json` yazdıktan sonra yanına `anyps5-recipe.json` yazmayı dener. Tarif `run.id`, `anyps5.commit` (derleme commit’i veya null), `argv` (işlem argümanları) ve `environment` (işlem başlatıldığında ayarlı olan ve ad süzgecini geçen `ANYPS5_*` değişkenleri; [ayarlar dosyasındaki](../../user/USAGE.md#settings-file) değerler bunların arasında değildir ve günlük onları ayrıca adlandırır) alanlarını içerir. `configFiles` yalnızca belirtilmişse `ANYPS5_INPUT_CONFIG` dosya adını kaydeder. Varsayılan eşlemeler ve uygulama profilleri otomatik olarak aranmaz.
 
 `input` kumanda girdisinin kaynağını belirtir. Kayıt raporun yanına yazıldıysa `recording` alanı `anyps5-pad.txt`, aksi halde null olur. Boyut sınırına ulaşıldığında `recordingTruncated` true olur. `script`, `replay` ve `record` alanları sırasıyla `APS5_PAD_SCRIPT`, `APS5_PAD_REPLAY` ve `APS5_PAD_RECORD` değişkenlerindeki dizinsiz dosya adları veya null değeridir. Döngüde `scriptLoopMs` değeri `APS5_PAD_SCRIPT_LOOP_MS` olur. `APS5_PAD_INPUT_FILE` veya `APS5_PAD_SCRIPT_LIVE` ayarlandıysa `live` true olur. Bu durumda çalışma sırasında gelen girdiyi yalnızca kayıt saklar. `APS5_NO_PAD_INPUT` ayarlandıysa `keyboardIgnored` true olur.
 
 Rapor açık ve `APS5_PAD_RECORD` ayarlanmamışsa çalışma zamanı 0 numaralı porttan okunan tüm düğme, çubuk ve analog tetik değişikliklerini kaydeder. Girdi kumandadan, klavyeden, betikten veya `APS5_PAD_INPUT_FILE` üzerinden gelebilir. Raporun yanına `APS5_PAD_RECORD` biçiminde `anyps5-pad.txt` yazılır. İlk okumadan itibaren aynı girdiyi aynı zamanlarda uygulamak için `APS5_PAD_REPLAY=anyps5-pad.txt` kullanın. Dosya 4 MiB ile sınırlıdır. Sonraki değişiklikler atlanır ve son kaydedilen durum korunur. Kumanda hiç okunmadıysa dosya yazılmaz ve varsa eski kayıt kaldırılır. Çökme gibi rapor yazılmayan durumlarda girdi dosyası da yazılmaz.
 
-Değerler raporla aynı metin süzgecinden geçer, bu yüzden bir yol ya da kullanıcı adı `[redacted]` olarak görünür. Adı `TOKEN`, `KEY`, `PASSWORD` veya `SECRET` içeren bir değişken, değeri ne olursa olsun hiçbir zaman yazılmaz. Tarif yalnızca rapor yazıldığında yazılır; öldürülen ve çöken çalıştırmalar hakkındaki aynı kurallar geçerlidir.
+Değerler raporla aynı metin süzgecinden geçer, bu yüzden bir yol ya da kullanıcı adı `[redacted]` olarak görünür. Adı `TOKEN`, `KEY`, `PASSWORD` veya `SECRET` içeren bir değişken, değeri ne olursa olsun hiçbir zaman yazılmaz. Tarif yazılamasa bile rapor kullanılabilir durumdadır.
 
 ## Durma (Stop)
 
@@ -114,7 +125,9 @@ Değerler raporla aynı metin süzgecinden geçer, bu yüzden bir yol ya da kull
 | Windows | güncel relinker ve rapor kancasını destekleyen çalışma zamanı ile kaydedilir | kaydedilir | kaydedilir |
 | macOS | kaydedilir | kaydedilir | kaydedilir |
 
-`coverage.milestones` her sistemde true olur. Aşama, sistemin desteklediği dönüm noktaları ve kare sayıları toplanmıştır. Eksik bir dönüm noktası çalıştırmanın daha erken bittiğini veya sistemin ya da dönüştürmenin o noktayı desteklemediğini gösterebilir. Linux ve eski Windows dönüştürmeleri `loaded` veya `started` olmadan `first-draw` veya `presents` aşamasına ulaşabilir. Tek başına gönderilip beklenen hesaplama işi `firstDraw` değerini ayarlamaz.
+Mevcut çalışma zamanı tablodaki her sistemde `coverage.milestones` değerini true olarak ayarlar. Eksik bir dönüm noktası çalıştırmanın daha erken bittiğini veya sistemin ya da dönüştürmenin o noktayı desteklemediğini gösterebilir. Linux ve eski Windows dönüştürmeleri `loaded` veya `started` olmadan `first-draw` veya `presents` aşamasına ulaşabilir. Tek başına gönderilip beklenen hesaplama işi `firstDraw` değerini ayarlamaz.
+
+`run.framesPresented` içindeki bir sıfırı yorumlamadan önce `coverage.milestones` değerini kontrol edin. Kapsam false olduğunda, `missing-metadata-gpu.json` dosyasında olduğu gibi, aşama `unknown`, dönüm noktaları boş ve sıfır bir yer tutucudur. Özet `Rendering: milestone data was not collected` der. Kapsam açıkken `zero-present.json` ölçülmüş bir sıfır kaydeder ve özet `Rendering: 0 frames` der.
 
 ## Çalışma zamanının saydıkları
 
@@ -127,10 +140,32 @@ Değerler raporla aynı metin süzgecinden geçer, bu yüzden bir yol ya da kull
 - `truncated`, atılan girdileri (bir fonksiyon, bir komut, bir biçim, bir bağlama türü), kaç çağrı yaptıklarından bağımsız olarak her biri için bir kez sayar. Toplayıcı meşgul olduğu için bir kanca bir gözlemden vazgeçmek zorunda kaldığında, eşleşen sayı en az 1'dir ve rapor `incomplete` olarak işaretlenir.
 - Rapor kapalıyken bu listedeki hiçbir şey toplanmaz, sayılmaz ya da taranmaz.
 
+## Grafik uyarıları
+
+`graphics.warnings`, çalıştırma devam etse de görüntünün yanlış olabileceği olayları sayar. Bir oyun çalışıp yanlış bir şey gösterdiğinde önce buraya bakın. Bir girdi kanıt değil, işarettir: bazı oyunlar sonuçların üzerine bilerek yazar ve doğru görünür.
+
+| `id` | Ne oldu |
+|---|---|
+| `image-results-dropped` | Bir görüntünün belleğine, görüntü aynı blok veya sayfa için hâlâ GPU sonuçları tutarken yazıldı. Yazılan baytlar korundu ve o blok veya sayfanın sonuçları atıldı. Bir oyun tümünün üzerine yazdığında bu normaldir. Çalışma zamanının karşılaştırabildiği sonuçlar yalnızca yazmanın çevresindeki 16 baytta atılır ve bunlar sayılmaz. |
+| `image-destroyed-with-results` | Bir görüntü, sonuçları uygulamanın belleğine ulaşmadan serbest bırakıldı. Bir çalıştırmanın en sonunda bu normaldir. |
+| `shadow-results-lost` | Çalışma zamanının içe aktarılan belleğin yanında tuttuğu sonuçlar, içe aktarma bittiğinde veya değiştiğinde kayboldu. |
+| `multisample-target-not-published` | Çoklu örneklemeli bir renk hedefi, GPU onu orada okumadan önce belleğe yazılamadı. |
+| `write-back-failed` | GPU işi bittikten sonraki bir adım başarısız oldu, bu yüzden sonuçları uygulamanın belleğinde eksik olabilir. |
+| `labels-dropped` | Uygulamanın bekleyebileceği etiketlerin kaydedilmesi başarısız oldu. Bazıları yazılmamış olabilir. |
+| `occlusion-samples-lost` | Bir occlusion sorgusunun sayılan örnekleri atılan işle birlikte kayboldu. |
+| `snapshot-changed` | Sabitler veya tanımlayıcılar, onları okuyan çizim veya dispatch hazırlandıktan sonra değişti. |
+| `draw-skipped`, `dispatch-skipped` | `APS5_SKIP_REFUSED_DRAWS`, `APS5_SKIP_REFUSED_DISPATCHES` veya `APS5_SKIP_SHADER` gibi bir anahtar bir çizimi veya dispatch'i atladı. |
+| `draw-not-compiled`, `dispatch-not-compiled` | Bir çizim veya dispatch, gölgelendiricisi hâlâ derlendiği için atlandı. |
+| `viewport-index-ignored`, `layer-export-ignored` | Bir gölgelendirici, çizimin izlemediği bir viewport veya katman seçebilir. |
+| `mip-dcc-keys-ignored` | Mipmap'li bir dizi veya 3B renk hedefinin sıkıştırma meta verileri okunmaz. |
+
+`count` olayın kaç kez gerçekleştiğini, `firstSeconds` ise başlangıçtan itibaren ilk gerçekleşme zamanını saniye cinsinden verir. Son üç kimlik ayardır: `count` değeri ayarın kaç çizimi değiştirdiğini değil, kaç kez çözüldüğünü söyler. Hiçbir şey kaydedilmediyse liste boştur. Uygulama bir grafik kütüphanesi yüklemediğinde ve eski derlemelerin raporlarında `graphics` yoktur.
+
 ## Listeler, kapsam ve kısaltma
 
 - `missing.functions[]`: `library` null olabilir. `calls`, eksik fonksiyona ulaşan çağrıları sayar. İlki genellikle çalıştırmayı bitirir, bu yüzden 1 yaygındır; bu uygulanmamış her şeyin listesi değildir.
-- `shaders.compiled` ve `failed`, gerçek derlemeleri sayar; önbellek isabetleri derleme değildir (`cacheHits` isteğe bağlıdır). `unsupported[]` içinde `encoding`, `opcode` (ad) ve `modifiers` vardır; başarısızlık tek bir guest komutuna sabitlenemediğinde her biri null'dır. Bilinmeyen bir sayısal opcode, null bir `opcode` ile numarasını `opcodeValue` içinde korur.
+- `coverage.shaders` true olduğunda `shaders.compiled` ve `failed`, önbellek isabetleri hariç derlemeleri sayar. `missing-metadata-gpu.json` dosyasında isteğe bağlı `cacheHits`, `compileMs` ve `slowCompiles` alanları olmasa da özet `Shaders: 0 compiled, 0 failures` gösterir. Kapsam false olduğunda her iki sayı sıfır yer tutucudur ve özet `Shaders: compilation data was not collected` der.
+- `shaders.unsupported[]` içinde `encoding`, `opcode` (ad) ve `modifiers` vardır; başarısızlık tek bir guest komutuna sabitlenemediğinde her biri null'dır. Bilinmeyen bir sayısal opcode, null bir `opcode` ile numarasını `opcodeValue` içinde korur.
 - `shaders.imageFormats[]` ve `descriptors[]` içinde `status` (`accepted`, `rejected` veya `unknown`), `usage` ve `count` vardır. `count` pikselleri değil, denetimleri sayar. Kabul edilmiş olmak her kullanımın çalıştığını kanıtlamaz.
   - İmaj biçimi `usage`: `sampled`, `storage`, `color-target`, `depth-target`, `transfer`, `other`.
   - Tanımlayıcı (descriptor) `usage` erişimdir: `read`, `write`, `atomic`, `other`.
