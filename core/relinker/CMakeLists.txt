@@ -257,6 +257,11 @@ if(BUILD_TESTING)
     add_test(NAME relinker_game_patch COMMAND relinker_game_patch_tests)
     set_tests_properties(relinker_game_patch PROPERTIES TIMEOUT 30)
 
+    add_test_executable(red_zone_framing_tests ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/RedZoneFramingTests.cpp)
+    target_link_libraries(red_zone_framing_tests PRIVATE relinker_core)
+    add_test(NAME red_zone_framing COMMAND red_zone_framing_tests)
+    set_tests_properties(red_zone_framing PROPERTIES TIMEOUT 20)
+
     add_test_executable(call_registry_writer_tests ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/CallRegistryWriterTests.cpp)
     target_link_libraries(call_registry_writer_tests PRIVATE relinker_core)
     add_test(NAME call_registry_writer COMMAND call_registry_writer_tests)

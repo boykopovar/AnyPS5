@@ -46,6 +46,7 @@ _TEST_SCRIPT_NAME = re.compile(r"^test_\w+\.py$")
 KNOWN_UNRUN = set()
 SANITIZER_SKIPPED_LIBRARIES = {"libSceAddressSanitizer"}
 SET_VARIABLE = re.compile(r'^[ \t]*set\(\s*(\w+)\s+"?([^"\s()]+)"?\s*\)', re.M | re.I)
+ASSIGNED_VARIABLE = re.compile(r'^[ \t]*set\(\s*(\w+)', re.M | re.I)
 VARIABLE = re.compile(r"\$\{(\w+)\}")
 SCRIPT = re.compile(r"(?<![\w./-])(?:[\w.-]+/)*test_\w+\.py(?![\w./-])")
 EXPORTED = re.compile(r"\bAPS5_VABI\s+[A-Za-z_]\w*\s*\([^;{}]*\)\s*(?:noexcept\s*)?(?:->\s*[^;{]+)?(?:try\s*)?\{")
@@ -372,8 +373,9 @@ def commands(content):
                     break
             else:
                 raise ValueError(f"unterminated {name} command at position {command.start()}")
-            yield name, []
-            continue
+            if name != "foreach" or _PAREN.search(code, command.end(), paren.start()):
+                yield name, []
+                continue
         position, arguments = command.end(), []
         length = len(content)
         while position < length:
@@ -783,6 +785,28 @@ def is_disabled(value):
     return value is not None and value.upper() in ("1", "ON", "YES", "TRUE", "Y")
 
 
+def loop_binding(arguments):
+    variable, items = arguments[0], arguments[1:]
+    if items[:2] == ["IN", "ITEMS"]:
+        items = items[2:]
+    elif items[:1] in (["IN"], ["RANGE"]):
+        return variable, None
+    if any("${" in item or item in ("LISTS", "ZIP_LISTS", "ITEMS") for item in items):
+        return variable, None
+    return variable, items
+
+
+def expanded(arguments, bindings, assigned):
+    if any(items == [] for _, items in bindings):
+        return
+    literal = {variable: items for variable, items in dict(bindings).items() if items is not None and variable not in assigned}
+    for values in itertools.product(*literal.values()):
+        result = arguments
+        for variable, value in zip(literal, values):
+            result = [argument.replace(f"${{{variable}}}", value) for argument in result]
+        yield result
+
+
 def run_scripts(root, files, invocations=None):
     run = set()
     root_path = Path(root)
@@ -791,9 +815,14 @@ def run_scripts(root, files, invocations=None):
             content = source_path(root_path, name).read_text(encoding="utf-8", errors="replace")
             tests = []
             scopes = []
+            loops = {}
+            assigned = set(ASSIGNED_VARIABLE.findall(content))
             for index, (command, arguments) in enumerate(commands(content)):
+                bindings = [loops[start] for start, _, _ in scopes if start in loops]
                 if command in SCOPE_START:
                     scopes.append((index, index, command))
+                    if command == "foreach" and arguments:
+                        loops[index] = loop_binding(arguments)
                 elif command.removeprefix("end") in SCOPE_START:
                     if scopes:
                         scopes.pop()
@@ -812,9 +841,11 @@ def run_scripts(root, files, invocations=None):
                     else:
                         test_name = arguments[0]
                         arguments = arguments[1:]
-                    tests.append([test_name, arguments, ("", False), scopes[:]])
+                    tests.extend([name, command_line, ("", False), scopes[:]]
+                                 for name, *command_line in expanded([test_name, *arguments], bindings, assigned))
                 elif command in {"set_tests_properties", "set_property"}:
-                    for names, mode, value in disabled_properties(command, arguments):
+                    for names, mode, value in itertools.chain.from_iterable(
+                            disabled_properties(command, line) for line in expanded(arguments, bindings, assigned)):
                         for test in tests:
                             if test[0] in names:
                                 exclusive = False

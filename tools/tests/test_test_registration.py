@@ -1251,6 +1251,36 @@ class ScriptClassSelectionTests(unittest.TestCase):
                               '    add_test(NAME a_${test_class} COMMAND python "${a_source}" ${test_class})\nendforeach()\n',
             "tools/tests/test_a.py": self.CASES}), {})
 
+    def test_a_loop_over_literal_names_selects_only_the_classes_it_expands_to(self):
+        for loop, selector in (("kind ATests", "${kind}"), ("kind IN ITEMS A", "${kind}Tests")):
+            with self.subTest(loop=loop):
+                self.assertEqual(self.unselected({
+                    "CMakeLists.txt": f"foreach({loop})\n    add_test(NAME a_${{kind}} COMMAND python {self.SCRIPT} {selector})\n"
+                                      "endforeach()\n",
+                    "tools/tests/test_a.py": self.CASES}), {"tools/tests/test_a.py": ["BTests"]})
+
+    def test_a_loop_substitutes_only_the_value_its_variable_holds(self):
+        add = f"add_test(NAME a COMMAND python {self.SCRIPT} ${{kind}})\n"
+        for name, listfile in (
+                ("nested", f"foreach(kind BTests)\nforeach(kind ATests)\n{add}endforeach()\nendforeach()\n"),
+                ("reassigned", f"foreach(kind BTests)\nset(kind ATests)\n{add}endforeach()\n"),
+                ("parentheses", f"foreach(unused $(MAKE))\nendforeach()\nforeach(kind ATests)\n{add}endforeach()\n")):
+            with self.subTest(name):
+                self.assertEqual(self.unselected({"CMakeLists.txt": listfile, "tools/tests/test_a.py": self.CASES}),
+                                 {"tools/tests/test_a.py": ["BTests"]})
+
+    def test_a_loop_registration_that_ctest_never_runs_selects_nothing(self):
+        add = f"add_test(NAME case_${{kind}} COMMAND python {self.SCRIPT} ${{kind}})\n"
+        disable = "set_tests_properties(case_{} PROPERTIES DISABLED ON)\n"
+        other = f"add_test(NAME b COMMAND python {self.SCRIPT} BTests)\n"
+        for name, listfile in (
+                ("disabled outside", f"foreach(kind ATests BTests)\n{add}endforeach()\n{disable.format('ATests')}"),
+                ("disabled inside", f"foreach(kind ATests)\n{add}{disable.format('${kind}')}endforeach()\n{other}"),
+                ("empty outer loop", f"foreach(kind)\nforeach(kind ATests)\n{add}endforeach()\nendforeach()\n{other}")):
+            with self.subTest(name):
+                self.assertEqual(self.unselected({"CMakeLists.txt": listfile, "tools/tests/test_a.py": self.CASES}),
+                                 {"tools/tests/test_a.py": ["ATests"]})
+
     def test_naming_all_methods_across_registrations_selects_the_class(self):
         script = self.CASES.replace("    def test_a(self):", "    def test_another(self):\n        pass\n    def test_a(self):")
         self.assertEqual(self.unselected({
