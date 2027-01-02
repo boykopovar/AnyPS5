@@ -72,7 +72,7 @@ class RunReportSummaryTests(unittest.TestCase):
         summary = render(self.report("stop-missing-function.json"))
         self.assertIn("Game: Example Game (PPSA12345)", summary)
         self.assertIn("Result: abort (exit code 134)", summary)
-        self.assertIn("Progress: first-draw after 48.9 seconds", summary)
+        self.assertIn("Progress: first-draw at 21.7 seconds; total runtime 48.9 seconds", summary)
         self.assertIn("libSceNpTrophy::sceNpTrophyCreateContext (1 call)", summary)
         self.assertIn("This summary uses only the fields present in the local run report; it does not upload data.", summary)
 
@@ -296,6 +296,36 @@ class RunReportSummaryTests(unittest.TestCase):
         report = self.report("stop-none.json")
         self.assertEqual(report["run"]["exit"], "clean")
         self.assertEqual(run_report_summary.triage_record(report)[2][0][0], "clean")
+    def test_unsupported_preview_distinguishes_variants_with_equal_names(self):
+        report = self.report("stop-unsupported-shader.json")
+        report["shaders"]["unsupported"] = [
+            {"encoding": "VOP3", "opcode": "V_CVT_PK_U8_F32", "opcodeValue": 494, "modifiers": ["clamp", "omod-2"], "count": 2},
+            {"encoding": "VOP3", "opcode": "V_CVT_PK_U8_F32", "opcodeValue": 495, "modifiers": None, "count": 2},
+            {"encoding": "SOPP", "opcode": "s_nop", "opcodeValue": 0, "modifiers": [], "count": 1},
+            {"encoding": "SOPP", "opcode": None, "opcodeValue": 7, "modifiers": None, "count": 1},
+        ]
+        text = render(report)
+        self.assertIn("  - VOP3: V_CVT_PK_U8_F32 (opcode 494) with clamp, omod-2 (2 occurrences)", text)
+        self.assertIn("  - VOP3: V_CVT_PK_U8_F32 (opcode 495) (2 occurrences)", text)
+        self.assertIn("  - SOPP: s_nop (opcode 0) (1 occurrence)", text)
+        self.assertIn("  - SOPP: 7 (1 occurrence)", text)
+        self.assertIn("Unsupported shader instructions: 6 occurrences across 4 instructions", text)
+
+    def test_unsupported_preview_rejects_malformed_modifiers(self):
+        for modifiers in ("clamp", ["Clamp"], ["clamp"] * 17, [""], [3]):
+            with self.subTest(modifiers=modifiers):
+                report = self.report("stop-unsupported-shader.json")
+                report["shaders"]["unsupported"][0]["modifiers"] = modifiers
+                with self.assertRaisesRegex(ValueError, "shaders.unsupported.modifiers"):
+                    render(report)
+    def test_progress_separates_milestone_time_from_total_runtime(self):
+        report = self.report("stop-none.json")
+        self.assertIn("Progress: presents at 9.3 seconds; total runtime 312.4 seconds", render(report))
+        report["coverage"]["milestones"] = False
+        self.assertIn("Progress: presents; total runtime 312.4 seconds", render(report))
+        report["coverage"]["milestones"] = True
+        report["run"]["milestones"]["firstPresent"] = -1
+        self.assertIn("Progress: presents; total runtime 312.4 seconds", render(report))
 
     def test_rejects_another_report_format_or_version(self):
         for change in ({"format": "other"}, {"version": 2}, {"version": True}):
@@ -346,7 +376,7 @@ class RunReportSummaryTests(unittest.TestCase):
         self.assertNotIn("\x1b", summary)
         self.assertNotIn("Injected line", summary)
         self.assertIn("exit code unknown", summary)
-        self.assertIn("after unknown seconds", summary)
+        self.assertIn("total runtime unknown", summary)
         self.assertIn("unknown GiB RAM", summary)
         self.assertIn("Shaders: unknown compiled", summary)
 
@@ -567,7 +597,7 @@ class RunReportSummaryTests(unittest.TestCase):
                 report["truncated"]["unsupported"] = non_finite
                 summary = render(report)
                 self.assertIn("Result: clean (exit code unknown)", summary)
-                self.assertIn("Progress: presents after unknown seconds", summary)
+                self.assertIn("Progress: presents at 9.3 seconds; total runtime unknown", summary)
                 self.assertIn("Rendering: 12580 frames, average FPS unavailable", summary)
                 self.assertIn("unknown GiB RAM", summary)
                 self.assertIn("Missing functions: unknown calls across 1 function", summary)
@@ -575,7 +605,7 @@ class RunReportSummaryTests(unittest.TestCase):
                 self.assertIn("  - unknown additional functions omitted", summary)
                 self.assertIn("Shaders: unknown compiled, unknown failures", summary)
                 self.assertIn("Unsupported shader instructions: unknown occurrences across 1 instruction", summary)
-                self.assertIn("  - SOPP: s_nop (unknown occurrences)", summary)
+                self.assertIn("  - SOPP: s_nop (opcode 0) (unknown occurrences)", summary)
                 self.assertIn("  - unknown additional instructions omitted", summary)
 
     def test_overflowing_finite_totals_and_cli_non_finite_metrics_are_unknown(self):
@@ -622,7 +652,7 @@ class RunReportSummaryTests(unittest.TestCase):
             )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("Result: clean (exit code unknown)", result.stdout)
-        self.assertIn("Progress: presents after unknown seconds", result.stdout)
+        self.assertIn("Progress: presents at 9.3 seconds; total runtime unknown", result.stdout)
         self.assertIn("Rendering: 12580 frames, average FPS unavailable", result.stdout)
         self.assertIn("unknown GiB RAM", result.stdout)
         self.assertIn("Missing functions: unknown calls across 2 functions", result.stdout)
@@ -648,7 +678,7 @@ class RunReportSummaryTests(unittest.TestCase):
         ]
         summary = render(report)
         self.assertIn(f"Result: clean (exit code {huge})", summary)
-        self.assertIn(f"Progress: presents after {huge} seconds", summary)
+        self.assertIn(f"Progress: presents at 9.3 seconds; total runtime {huge} seconds", summary)
         self.assertIn(f"Rendering: {huge} frames, {huge}.00 average FPS", summary)
         self.assertIn(f"{huge} GiB RAM", summary)
         self.assertIn(f"Missing functions: {huge * 2} calls across 2 functions", summary)
