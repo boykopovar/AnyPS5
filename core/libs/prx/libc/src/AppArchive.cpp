@@ -209,10 +209,6 @@ void AppArchiveRefuseMergedListing_nid_no_patch(const std::filesystem::path& hos
     if (AppArchiveHasDirectory_nid_no_patch(hostPath)) NotImplemented_nid_no_patch((std::string("listing ") + guestPath + " merged with app0.zar").c_str());
 }
 
-void AppArchiveRefuseDescriptor_nid_no_patch(int descriptor, const char* operation) {
-    if (AppArchiveDescriptor_nid_no_patch(descriptor, nullptr, nullptr)) NotImplemented_nid_no_patch((std::string(operation) + " of a file read from app0.zar").c_str());
-}
-
 std::filesystem::path AppArchivePath_nid_no_patch() {
     return Opened().path;
 }

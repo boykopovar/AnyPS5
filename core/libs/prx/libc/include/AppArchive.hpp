@@ -36,7 +36,6 @@ bool AppArchiveNameMatches_nid_no_patch(const std::string& left, const std::stri
 void AppArchiveReady_nid_no_patch();
 void AppArchiveRefuseOnly_nid_no_patch(const std::filesystem::path& hostPath, const char* guestPath, const char* operation);
 void AppArchiveRefuseMergedListing_nid_no_patch(const std::filesystem::path& hostPath, const char* guestPath);
-void AppArchiveRefuseDescriptor_nid_no_patch(int descriptor, const char* operation);
 std::filesystem::path AppArchivePath_nid_no_patch();
 bool AppArchiveOnly_nid_no_patch(const std::filesystem::path& hostPath);
 bool AppArchiveHasDirectory_nid_no_patch(const std::filesystem::path& hostPath);

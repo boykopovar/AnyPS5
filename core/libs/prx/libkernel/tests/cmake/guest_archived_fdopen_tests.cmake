@@ -1,0 +1,12 @@
+if(BUILD_TESTING)
+    add_test_executable(guest_archived_fdopen_tests ${LIBS_INCLUDE_DIR}/tests/GuestArchivedFdopen.cpp)
+    target_include_directories(guest_archived_fdopen_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_archived_fdopen_tests PRIVATE libkernel libc zarchive)
+    configure_windows_unwind(guest_archived_fdopen_tests)
+    add_test(NAME guest_archived_fdopen COMMAND guest_archived_fdopen_tests)
+    set_tests_properties(guest_archived_fdopen PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_archived_fdopen PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
+    endif()
+endif()
