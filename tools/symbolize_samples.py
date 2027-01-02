@@ -75,6 +75,7 @@ class PeModule:
         if directories > (optional_size - 112) // 8:
             raise ValueError(f"{path}: PE data directories exceed the optional header")
         export_rva, export_size = struct.unpack_from("<II", data, optional + 112) if directories else (0, 0)
+        self.export_directory_present = bool(export_rva and export_size)
         self.sections = []
         for index in range(sections):
             entry = optional + optional_size + index * 40

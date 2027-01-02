@@ -34,6 +34,7 @@ def main(argv=None):
     try:
         print(json.dumps({"image_base": module.image_base, "size": module.size, "timestamp": module.timestamp,
                           "symbol_source": "exports" if module.exported else "coff",
+                          "export_directory_present": module.export_directory_present,
                           "code_symbol_count": code_symbol_count, "empty_code_range_count": empty_code_range_count,
                           "leading_unmapped_ranges": leading_unmapped_ranges,
                           "unmapped_range_count": len(leading_unmapped_ranges),
