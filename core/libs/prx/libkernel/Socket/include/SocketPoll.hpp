@@ -75,6 +75,9 @@ extern "C" bool KernelFindSocketNative_nid_no_patch(int descriptor, std::shared_
 extern "C" bool KernelReapRaisedDeliveries_nid_no_patch();
 extern "C" bool KernelLookupSocketNative_nid_no_patch(int descriptor, std::shared_ptr<void>* owner, std::uintptr_t* native);
 extern "C" bool KernelSocketUrgentPending_nid_no_patch(std::uintptr_t native);
+#ifdef __APPLE__
+extern "C" short KernelClosedStreamEvents_nid_no_patch(std::uintptr_t native, short revents, short requested);
+#endif
 #ifdef __linux__
 extern "C" bool KernelSocketNeverConnected_nid_no_patch(int descriptor);
 #endif

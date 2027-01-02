@@ -1739,7 +1739,12 @@ int PollSockets(KernelSocketPoll::Entry* entries, int count, int timeoutMillisec
     if (result < 0) return -native_error();
     int ready = 0;
     for (std::size_t index = 0; index < descriptors.size(); ++index) {
+#ifdef __APPLE__
+        short native = KernelClosedStreamEvents_nid_no_patch(static_cast<std::uintptr_t>(descriptors[index].fd), descriptors[index].revents, descriptors[index].events);
+        if (waitsForUrgent && urgent[index]) native = static_cast<short>(native | NativeUrgent);
+#else
         const short native = descriptors[index].revents;
+#endif
         short revents = shut(index);
         if (native & NativeReadable) revents |= KernelSocketPoll::Readable;
         if (native & NativeUrgent) revents |= KernelSocketPoll::Urgent;

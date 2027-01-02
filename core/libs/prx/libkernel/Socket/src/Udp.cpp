@@ -1080,17 +1080,28 @@ bool NativeStream(NativeSocket value) {
     return ::getsockopt(value, SOL_SOCKET, SO_TYPE, reinterpret_cast<char*>(&type), &length) == 0 && type == SOCK_STREAM;
 }
 #elif defined(__APPLE__)
-short ClosedStreamEvents(int descriptor, short revents, short requested) {
+bool NativeStream(NativeSocket value) {
+    const int saved = errno;
+    int type = 0;
+    socklen_t length = sizeof(type);
+    const bool stream = ::getsockopt(value, SOL_SOCKET, SO_TYPE, &type, &length) == 0 && type == SOCK_STREAM;
+    errno = saved;
+    return stream;
+}
+short NativeClosedStreamEvents(NativeSocket value, short revents, short requested) {
     if ((revents & (POLLHUP | POLLERR)) != POLLHUP) return revents;
-    const auto socket = Find(descriptor);
-    if (!socket || socket->type != 1) return revents;
-    pollfd received{socket->value, POLLIN, 0};
-    pollfd sent{socket->value, POLLOUT, 0};
+    pollfd received{value, POLLIN, 0};
+    pollfd sent{value, POLLOUT, 0};
     if (::poll(&received, 1, 0) < 0 || ::poll(&sent, 1, 0) < 0) return revents;
     revents = static_cast<short>(revents & ~(POLLPRI | POLLRDBAND));
     if ((received.revents & POLLHUP) && (sent.revents & POLLHUP)) return revents;
     revents = static_cast<short>(revents & ~POLLHUP);
     return (sent.revents & (POLLOUT | POLLHUP)) ? static_cast<short>(revents | (requested & POLLOUT)) : revents;
+}
+short ClosedStreamEvents(int descriptor, short revents, short requested) {
+    if ((revents & (POLLHUP | POLLERR)) != POLLHUP) return revents;
+    const auto socket = Find(descriptor);
+    return socket && socket->type == 1 ? NativeClosedStreamEvents(socket->value, revents, requested) : revents;
 }
 
 short UnrequestedHangUp(int descriptor, int value) {
@@ -2571,6 +2582,15 @@ int GuestSockets::Poll(KernelSocketPoll::Entry* entries, int count, int timeoutM
 extern "C" bool KernelSocketUrgentPending_nid_no_patch(std::uintptr_t native) {
     return UrgentPending(native);
 }
+
+#ifdef __APPLE__
+extern "C" short KernelClosedStreamEvents_nid_no_patch(std::uintptr_t native, short revents, short requested) {
+    const auto value = static_cast<NativeSocket>(native);
+    if ((revents & (POLLHUP | POLLERR)) != POLLHUP || !NativeStream(value)) return revents;
+    revents = NativeClosedStreamEvents(value, revents, requested);
+    return (revents & POLLHUP) ? static_cast<short>(revents | (requested & POLLOUT)) : revents;
+}
+#endif
 
 extern "C" bool KernelLookupSocketNative_nid_no_patch(int descriptor, std::shared_ptr<void>* owner, std::uintptr_t* native) {
     if (auto socket = Find(descriptor)) {
@@ -4836,6 +4856,9 @@ static int PollDescriptors(GuestPollDescriptor* descriptors, std::uint32_t count
             const bool sendShut = (static_cast<const KernelSocketPoll::NativeOwner*>(held[i].get())->shutdownFlags.load() & KernelSocketPoll::SendShut) != 0;
             native[i].revents = ClosedStreamEvents(sendShut, host, native[i].events);
         }
+#elif defined(__APPLE__)
+        forwardedStream = !pipe && !guestAt[i] && (host & (POLLHUP | POLLERR)) != 0 && NativeStream(native[i].fd);
+        if (forwardedStream) native[i].revents = NativeClosedStreamEvents(native[i].fd, host, native[i].events);
 #endif
 #if defined(_WIN32) || defined(__APPLE__)
         if (!pipe) native[i].revents = ClosedStreamEvents(entry.descriptor, native[i].revents, native[i].events);
