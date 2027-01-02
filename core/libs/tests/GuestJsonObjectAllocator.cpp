@@ -105,6 +105,32 @@ static void CheckBinaryKeys() {
     const char suffix[]{0, 'b'}; _ZN3sce4Json6String6appendEPKcm(&key, suffix, sizeof(suffix));
     Value value{}; _ZN3sce4Json5ValueC1ERKNS0_6StringE(&value, &key);
     CheckSerialized(value, R"("a\u0000b")"); _ZN3sce4Json5ValueD1Ev(&value);
+    _ZN3sce4Json5ValueC1Ev(&value);
+    auto* direct = _ZN3sce4Json5Value11referObjectEv(&value);
+    _ZN3sce4Json6ObjectixERKNS0_6StringE(direct, &key);
+    CheckSerialized(value, R"({"a":null})");
+    struct Observer {
+        static int APS5_VABI Record(String& chunk, void* context) {
+            static_cast<std::vector<std::string>*>(context)->emplace_back(_ZNK3sce4Json6String5c_strEv(&chunk));
+            return 0;
+        }
+    };
+    std::vector<std::string> chunks;
+    Require(_ZN3sce4Json5Value9serializeEPFiRNS0_6StringEPvES4_(&value, Observer::Record, &chunks) == 0 &&
+            chunks == std::vector<std::string>{"{", R"("a":null)", "}"},
+            "Streaming serialization must emit only the key prefix");
+    chunks.clear();
+    String output{}; _ZN3sce4Json6StringC1Ev(&output);
+    Require(_ZN3sce4Json5Value9serializeERNS0_6StringEPFiS3_PvES4_(&value, &output, Observer::Record, &chunks) == 0 &&
+            chunks == std::vector<std::string>{"{", R"({"a":null)", R"({"a":null})"},
+            "Collecting serialization must accumulate only the key prefix");
+    _ZN3sce4Json6StringD1Ev(&output);
+    ObjectIterator first{}; _ZNK3sce4Json6Object5beginEv(&first, direct);
+    const auto& stored = _ZNK3sce4Json6Object8iteratordeEv(&first)->key;
+    Require(_ZNK3sce4Json6String4sizeEv(&stored) == 3 && std::memcmp(_ZNK3sce4Json6String5c_strEv(&stored), "a\0b", 3) == 0,
+            "Serialization must preserve the full stored key");
+    _ZN3sce4Json6Object8iteratorD1Ev(&first);
+    _ZN3sce4Json5ValueD1Ev(&value);
     Object object{}; _ZN3sce4Json6ObjectC1Ev(&object); _ZN3sce4Json6ObjectixERKNS0_6StringE(&object, &key);
     _ZN3sce4Json5ValueC1ERKNS0_6ObjectE(&value, &object); CheckSerialized(value, R"({"a":null})");
     _ZN3sce4Json5ValueD1Ev(&value); _ZN3sce4Json6ObjectD1Ev(&object); _ZN3sce4Json6StringD1Ev(&key);

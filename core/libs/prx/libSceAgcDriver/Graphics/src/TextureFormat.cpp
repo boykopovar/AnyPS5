@@ -132,9 +132,13 @@ std::uint32_t remapGuestFormat(std::uint32_t guestFormat) {
 std::atomic<unsigned long long> formatUse[kMaxGuestFormat + 1];
 const bool formatCountersShared = (LibcRunReportSetFormatCounters_nid_no_patch(formatUse, kMaxGuestFormat + 1), true);
 
-const FormatEntry& findFormatEntry(std::uint32_t guestFormat) {
+const FormatEntry* lookupFormatEntry(std::uint32_t guestFormat) {
     const auto remapped = remapGuestFormat(guestFormat);
-    const auto* entry = remapped <= kMaxGuestFormat ? kFormatLookupTable[remapped] : nullptr;
+    return remapped <= kMaxGuestFormat ? kFormatLookupTable[remapped] : nullptr;
+}
+
+const FormatEntry& findFormatEntry(std::uint32_t guestFormat) {
+    const auto* entry = lookupFormatEntry(guestFormat);
     if (entry == nullptr) {
         LibcRunReportImageFormat_nid_no_patch(guestFormat, nullptr, 1, 5);
         Require(false, "unsupported guest texture format " + std::to_string(guestFormat));
@@ -146,8 +150,25 @@ const FormatEntry& findFormatEntry(std::uint32_t guestFormat) {
 
 }
 
+VkFormat ProbeTextureFormat(std::uint32_t guestFormat) {
+    const auto* entry = lookupFormatEntry(guestFormat);
+    return entry ? entry->vkFormat : VK_FORMAT_UNDEFINED;
+}
+
 VkFormat ResolveTextureFormat(std::uint32_t guestFormat) {
     return findFormatEntry(guestFormat).vkFormat;
+}
+
+VkFormat PackedStorageViewFormat(VkFormat format) {
+    switch (format) {
+        case VK_FORMAT_R5G6B5_UNORM_PACK16:
+        case VK_FORMAT_A1R5G5B5_UNORM_PACK16:
+        case VK_FORMAT_R5G5B5A1_UNORM_PACK16:
+        case VK_FORMAT_B4G4R4A4_UNORM_PACK16:
+            return VK_FORMAT_R16_UINT;
+        default:
+            return VK_FORMAT_UNDEFINED;
+    }
 }
 
 VkFormat DccClearTextureFormat(std::uint32_t guestFormat) {
@@ -168,7 +189,7 @@ std::uint32_t ScaledSampledFormats(PFN_vkGetPhysicalDeviceFormatProperties forma
     std::uint32_t formats = 0;
     for (const auto format : kScaledTextureFormats) {
         VkFormatProperties properties{};
-        formatProperties(physical, ResolveTextureFormat(format), &properties);
+        formatProperties(physical, ProbeTextureFormat(format), &properties);
         if ((properties.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) != 0) formats |= ScaledSampledBit(format);
     }
     return formats;
@@ -187,7 +208,7 @@ std::uint32_t OptionalSampledFormats(PFN_vkGetPhysicalDeviceFormatProperties for
     std::uint32_t formats = 0;
     for (const auto format : kOptionalTextureFormats) {
         VkFormatProperties properties{};
-        formatProperties(physical, ResolveTextureFormat(format), &properties);
+        formatProperties(physical, ProbeTextureFormat(format), &properties);
         constexpr VkFormatFeatureFlags required = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
         if ((properties.optimalTilingFeatures & required) == required) formats |= OptionalSampledBit(format);
     }
@@ -199,7 +220,7 @@ std::uint32_t SrgbDecodeFormats(PFN_vkGetPhysicalDeviceFormatProperties formatPr
     const bool always = forced != nullptr && (std::strcmp(forced, "1") == 0 || std::strcmp(forced, "copy") == 0);
     const auto sampled = [&](ShaderRecompiler::IrBufferFormat format) {
         VkFormatProperties properties{};
-        formatProperties(physical, ResolveTextureFormat(static_cast<std::uint32_t>(format)), &properties);
+        formatProperties(physical, ProbeTextureFormat(static_cast<std::uint32_t>(format)), &properties);
         return (properties.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) != 0;
     };
     std::uint32_t formats = 0;
@@ -272,7 +293,7 @@ std::uint32_t SrgbCopyFormats(PFN_vkGetPhysicalDeviceFormatProperties formatProp
     for (const auto format : {ShaderRecompiler::IrBufferFormat::Format8Srgb, ShaderRecompiler::IrBufferFormat::Format8_8Srgb}) {
         if ((decodeFormats & ShaderRecompiler::SrgbDecodeBit(format)) == 0u) continue;
         VkFormatProperties source{};
-        formatProperties(physical, ResolveTextureFormat(static_cast<std::uint32_t>(ShaderRecompiler::SrgbUnormFormat(format))), &source);
+        formatProperties(physical, ProbeTextureFormat(static_cast<std::uint32_t>(ShaderRecompiler::SrgbUnormFormat(format))), &source);
         if ((source.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT) != 0) formats |= ShaderRecompiler::SrgbDecodeBit(format);
     }
     return formats;

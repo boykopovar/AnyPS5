@@ -155,6 +155,42 @@ void RsqClampIsTagged() {
     Check(Decode(vop3).op == RdnaOpcode::VRsqClampF32, "VOP3 v_rsq_clamp_f32 did not decode as VRsqClampF32");
 }
 
+void LegacyAndClampVop1Decode() {
+    struct Case {
+        std::uint32_t opcode;
+        RdnaOpcode expected;
+        const char* name;
+    };
+    constexpr std::uint32_t source = 256u + 4u;
+    for (const auto& test : {Case{0x30u, RdnaOpcode::VRcpClampF64, "v_rcp_clamp_f64"}, Case{0x32u, RdnaOpcode::VRsqClampF64, "v_rsq_clamp_f64"}, Case{0x45u, RdnaOpcode::VLogF32, "v_log_legacy_f32"}, Case{0x46u, RdnaOpcode::VExpF32, "v_exp_legacy_f32"}}) {
+        const std::array<std::uint32_t, 1> vop1{(0x3fu << 25u) | (2u << 17u) | (test.opcode << 9u) | source};
+        const auto short32 = Decode(vop1);
+        Check(short32.op == test.expected && short32.wordCount == 1u, (std::string("VOP1 ") + test.name + " did not decode as its opcode").c_str());
+        Check(short32.destination.reg == 2u && short32.source0.reg == 4u, (std::string("VOP1 ") + test.name + " lost a register").c_str());
+        const std::array<std::uint32_t, 2> vop3{(0x34u << 26u) | ((0x180u + test.opcode) << 17u) | (1u << 8u) | 2u, source | (1u << 29u)};
+        const auto long64 = Decode(vop3);
+        Check(long64.op == test.expected && long64.wordCount == 2u, (std::string("VOP3 ") + test.name + " did not decode as its opcode").c_str());
+        Check(long64.source0.absolute && long64.source0.negate, (std::string("VOP3 ") + test.name + " lost its source modifiers").c_str());
+    }
+}
+
+void PkaccumReadsItsDestination() {
+    const auto packs = [](const RdnaInstruction& instruction, std::uint32_t wordCount) {
+        return instruction.op == RdnaOpcode::VCvtPkU8F32 && instruction.wordCount == wordCount && instruction.destination.kind == RdnaOperandKind::VectorRegister && instruction.destination.reg == 2u &&
+            instruction.source1.kind == RdnaOperandKind::VectorRegister && instruction.source1.reg == 7u && instruction.source2.kind == RdnaOperandKind::VectorRegister && instruction.source2.reg == 2u;
+    };
+    constexpr std::uint32_t vop2 = (0x2cu << 25u) | (2u << 17u) | (7u << 9u);
+    const std::array<std::uint32_t, 1> plain{vop2 | (256u + 5u)};
+    Check(packs(Decode(plain), 1u), "VOP2 v_cvt_pkaccum_u8_f32 did not decode as v_cvt_pk_u8_f32 with its destination as the third source");
+    const std::array<std::uint32_t, 2> literal{vop2 | 0xffu, 0x40400000u};
+    const auto withLiteral = Decode(literal);
+    Check(packs(withLiteral, 2u) && withLiteral.source0.value == 0x40400000u, "VOP2 v_cvt_pkaccum_u8_f32 lost its literal");
+    const std::array<std::uint32_t, 2> vop3{(0x34u << 26u) | (0x12cu << 17u) | (1u << 8u) | 2u, (256u + 5u) | ((256u + 7u) << 9u) | ((256u + 9u) << 18u) | (1u << 29u)};
+    const auto modified = Decode(vop3);
+    Check(packs(modified, 2u), "VOP3 v_cvt_pkaccum_u8_f32 took its unused third source field as an operand");
+    Check(modified.source0.absolute && modified.source0.negate, "VOP3 v_cvt_pkaccum_u8_f32 lost its source modifiers");
+}
+
 void SopkComparesAndAdd() {
     constexpr std::uint32_t immediate = 0x1234u;
     const auto sopk = [](std::uint32_t opcode) { return (0xbu << 28u) | (opcode << 23u) | (5u << 16u) | immediate; };
@@ -189,10 +225,10 @@ void SmrdLiteralOffset() {
 }
 
 void RefusalsKeepAReportName() {
-    const std::array<std::uint32_t, 1> logLegacy{(0x3fu << 25u) | (1u << 17u) | (0x45u << 9u) | (256u + 5u)};
-    Check(RefusedAs(logLegacy, "VOP3_PROMOTED", 0x1c5), "VOP1 v_log_legacy_f32, which has no VOP3 form to promote to, was not refused as VOP3_PROMOTED");
-    const std::array<std::uint32_t, 1> pkAccum{(0x2cu << 25u) | (1u << 17u) | (2u << 9u) | (256u + 5u)};
-    Check(RefusedAs(pkAccum, "VOP3_PROMOTED", 0x12c), "VOP2 v_cvt_pkaccum_u8_f32, which has no VOP3 form to promote to, was not refused as VOP3_PROMOTED");
+    const std::array<std::uint32_t, 1> reservedVop1{(0x3fu << 25u) | (1u << 17u) | (0x47u << 9u) | (256u + 5u)};
+    Check(RefusedAs(reservedVop1, "VOP3_PROMOTED", 0x1c7), "VOP1 opcode 0x47, which Sea Islands does not define, was not refused as VOP3_PROMOTED");
+    const std::array<std::uint32_t, 1> reservedVop2{(0x3cu << 25u) | (1u << 17u) | (2u << 9u) | (256u + 5u)};
+    Check(RefusedAs(reservedVop2, "VOP3_PROMOTED", 0x13c), "VOP2 opcode 0x3c, which Sea Islands does not define, was not refused as VOP3_PROMOTED");
     const std::array<std::uint32_t, 2> mubufAddr64{(0x38u << 26u) | (0x03u << 18u) | (1u << 15u), MtbufOperands};
     Check(RefusedAs(mubufAddr64, "MUBUF_ADDR64", 0x03), "an ADDR64 buffer_load_format_xyzw was not refused as MUBUF_ADDR64");
     const std::array<std::uint32_t, 2> mtbufAddr64{Mtbuf(7u, 14u, 7u, true), MtbufOperands};
@@ -376,6 +412,8 @@ int main() {
         MtbufKeepsItsFormat();
         MubufAddr64Decodes();
         RsqClampIsTagged();
+        LegacyAndClampVop1Decode();
+        PkaccumReadsItsDestination();
         SopkComparesAndAdd();
         SmrdLiteralOffset();
         RefusalsKeepAReportName();

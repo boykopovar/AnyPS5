@@ -1,5 +1,7 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
+#include "tests/GuardedBuffer.hpp"
 
 #include <cassert>
 #include <cstddef>
@@ -8,7 +10,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <initializer_list>
+#include <memory>
+#include <new>
+#include <stdexcept>
 #include <string>
+#include <string_view>
 
 namespace {
 
@@ -76,30 +83,450 @@ bool Contains(const Vector<String>& vec, const char* str) {
     return false;
 }
 
-void TestFixedVectorLists() {
-    auto pdfTypes = _ZN7WebCore16MIMETypeRegistry12pdfMIMETypesEv();
+using ListFunction = const void*(APS5_VABI*)(void* result);
+
+constexpr std::uint32_t sdkVersionsWithSets[] = {0x03000000, 0x03200000, 0x04000000, 0x05000000, 0x05ffffff};
+constexpr std::uint32_t sdkVersionsWithVectors[] = {0x06000000, 0x08600000, 0x09000000, 0x13400000, 0};
+
+class MimeTypeVector {
+public:
+    explicit MimeTypeVector(ListFunction function) {
+        const void* const returned = function(words);
+        Require(returned == words);
+        Require(words[1] == untouched);
+    }
+
+    ~MimeTypeVector() {
+        std::destroy_at(&List());
+    }
+
+    MimeTypeVector(const MimeTypeVector&) = delete;
+    MimeTypeVector& operator=(const MimeTypeVector&) = delete;
+
+    const FixedVector<ASCIILiteral>& List() const { return *std::launder(reinterpret_cast<const FixedVector<ASCIILiteral>*>(words)); }
+
+private:
+    static constexpr std::uint64_t untouched = 0x5a5a5a5a5a5a5a5a;
+    std::uint64_t words[2]{untouched, untouched};
+};
+
+unsigned CaseFoldedHash(std::string_view text) {
+    const auto lower = [](char character) { return static_cast<unsigned>(character >= 'A' && character <= 'Z' ? character | 0x20 : character); };
+    unsigned hash = 0x9e3779b9;
+    std::size_t index = 0;
+    for (; index + 1 < text.size(); index += 2) {
+        hash += lower(text[index]);
+        hash = (hash << 16) ^ ((lower(text[index + 1]) << 11) ^ hash);
+        hash += hash >> 11;
+    }
+    if (index < text.size()) {
+        hash += lower(text[index]);
+        hash ^= hash << 11;
+        hash += hash >> 17;
+    }
+    hash ^= hash << 3;
+    hash += hash >> 5;
+    hash ^= hash << 2;
+    hash += hash >> 15;
+    hash ^= hash << 10;
+    hash &= 0xffffff;
+    return hash ? hash : 0x800000;
+}
+
+unsigned SecondHash(unsigned key) {
+    key = ~key + (key >> 23);
+    key ^= key << 12;
+    key ^= key >> 7;
+    key ^= key << 2;
+    key ^= key >> 20;
+    return key;
+}
+
+struct MimeTypeSet {
+    const String* table;
+
+    explicit MimeTypeSet(ListFunction function) {
+        const auto* const returned = static_cast<const MimeTypeSet*>(function(nullptr));
+        Require(returned && returned == function(reinterpret_cast<void*>(std::uintptr_t{1})));
+        table = returned->table;
+        Require(table);
+    }
+
+    unsigned Metadata(int index) const { return reinterpret_cast<const unsigned*>(table)[index]; }
+
+    bool Contains(std::string_view text) const {
+        const unsigned mask = Metadata(-2);
+        const unsigned hash = CaseFoldedHash(text);
+        unsigned slot = hash & mask;
+        while (table[slot].impl) {
+            const auto* const impl = table[slot].impl;
+            const std::string_view entry(static_cast<const char*>(impl->data), impl->length);
+            if (entry.size() == text.size() && CaseFoldedHash(entry) == hash) return true;
+            slot = (slot + (1 | SecondHash(hash))) & mask;
+        }
+        return false;
+    }
+
+    void Expect(unsigned tableSize, std::initializer_list<const char*> namesInTableOrder) const {
+        Require(Metadata(-1) == tableSize);
+        Require(Metadata(-2) == tableSize - 1);
+        Require(Metadata(-3) == namesInTableOrder.size());
+        Require(Metadata(-4) == 0);
+        const auto* expected = namesInTableOrder.begin();
+        for (unsigned slot = 0; slot < tableSize; ++slot) {
+            const auto* const impl = table[slot].impl;
+            if (!impl) continue;
+            Require(impl->hashAndFlags & 4);
+            Require(expected != namesInTableOrder.end());
+            Require(std::string_view(static_cast<const char*>(impl->data), impl->length) == *expected++);
+        }
+        Require(expected == namesInTableOrder.end());
+        for (const std::string_view name : namesInTableOrder) {
+            std::string upper(name);
+            for (char& character : upper)
+                if (character >= 'a' && character <= 'z') character = static_cast<char>(character & ~0x20);
+            Require(Contains(name));
+            Require(Contains(upper));
+        }
+    }
+};
+
+void TestVectors(bool listsImageJpg) {
+    const MimeTypeVector pdfResult(_ZN7WebCore16MIMETypeRegistry12pdfMIMETypesEv);
+    const auto& pdfTypes = pdfResult.List();
     Require(pdfTypes.size() == 2);
     Require(std::strcmp(pdfTypes[0].characters, "application/pdf") == 0);
     Require(std::strcmp(pdfTypes[1].characters, "text/pdf") == 0);
 
-    auto imgTypes = _ZN7WebCore16MIMETypeRegistry23supportedImageMIMETypesEv();
-    Require(imgTypes.size() == 10);
-    Require(std::strcmp(imgTypes[0].characters, "image/apng") == 0);
-    Require(std::strcmp(imgTypes[1].characters, "image/bmp") == 0);
-    Require(std::strcmp(imgTypes[2].characters, "image/gif") == 0);
-    Require(std::strcmp(imgTypes[3].characters, "image/jpeg") == 0);
-    Require(std::strcmp(imgTypes[4].characters, "image/jpg") == 0);
-    Require(std::strcmp(imgTypes[5].characters, "image/png") == 0);
-    Require(std::strcmp(imgTypes[6].characters, "image/vnd.microsoft.icon") == 0);
-    Require(std::strcmp(imgTypes[7].characters, "image/webp") == 0);
-    Require(std::strcmp(imgTypes[8].characters, "image/x-icon") == 0);
-    Require(std::strcmp(imgTypes[9].characters, "image/x-xbitmap") == 0);
+    const MimeTypeVector imageResult(_ZN7WebCore16MIMETypeRegistry23supportedImageMIMETypesEv);
+    const auto& imgTypes = imageResult.List();
+    unsigned index = 0;
+    for (const char* type : {"image/apng", "image/bmp", "image/gif", "image/jpeg", "image/jpg", "image/png", "image/vnd.microsoft.icon", "image/webp", "image/x-icon", "image/x-xbitmap"}) {
+        if (!listsImageJpg && std::strcmp(type, "image/jpg") == 0) continue;
+        Require(index < imgTypes.size());
+        Require(std::strcmp(imgTypes[index++].characters, type) == 0);
+    }
+    Require(index == imgTypes.size());
 
-    auto unsuppText = _ZN7WebCore16MIMETypeRegistry24unsupportedTextMIMETypesEv();
+    const MimeTypeVector textResult(_ZN7WebCore16MIMETypeRegistry24unsupportedTextMIMETypesEv);
+    const auto& unsuppText = textResult.List();
     Require(unsuppText.size() == 13);
     Require(std::strcmp(unsuppText[0].characters, "text/calendar") == 0);
     Require(std::strcmp(unsuppText[4].characters, "text/rtf") == 0);
     Require(std::strcmp(unsuppText[12].characters, "text/x-vcf") == 0);
+}
+
+void TestSets(bool hasWebP) {
+    const MimeTypeSet pdfTypes(_ZN7WebCore16MIMETypeRegistry12pdfMIMETypesEv);
+    pdfTypes.Expect(8, {"application/pdf", "text/pdf"});
+    Require(!pdfTypes.Contains("application/postscript"));
+
+    const MimeTypeSet imageTypes(_ZN7WebCore16MIMETypeRegistry23supportedImageMIMETypesEv);
+    if (hasWebP)
+        imageTypes.Expect(16, {"image/webp", "image/x-icon", "image/gif", "image/x-xbitmap", "image/jpeg", "image/apng", "image/bmp", "image/png", "image/vnd.microsoft.icon"});
+    else
+        imageTypes.Expect(16, {"image/x-icon", "image/gif", "image/x-xbitmap", "image/jpeg", "image/apng", "image/bmp", "image/png", "image/vnd.microsoft.icon"});
+    Require(imageTypes.Contains("image/webp") == hasWebP);
+    Require(!imageTypes.Contains("image/svg+xml"));
+
+    const MimeTypeSet textTypes(_ZN7WebCore16MIMETypeRegistry24unsupportedTextMIMETypesEv);
+    textTypes.Expect(32, {"text/x-vcalendar", "text/x-calendar", "text/rtf", "text/qif", "text/vcard", "text/x-qif", "text/ldif", "text/x-vcard", "text/calendar", "text/x-csv", "text/vcalendar", "text/x-vcf", "text/directory"});
+    Require(!textTypes.Contains("text/plain"));
+}
+
+void TestNonImageSet(std::uint32_t sdkVersion) {
+    const bool quadratic = sdkVersion >= 0x09000000;
+    auto& types = _ZN7WebCore16MIMETypeRegistry26supportedNonImageMIMETypesEv;
+    auto& supports = _ZN7WebCore16MIMETypeRegistry27isSupportedNonImageMIMETypeERKN3WTF6StringE;
+    auto& canShow = _ZN7WebCore16MIMETypeRegistry15canShowMIMETypeERKN3WTF6StringE;
+    auto* const set = types();
+    Require(set && set == types() && set->table);
+    auto** const table = set->table;
+    using NKWebKit::WtfAbi::CaseInsensitiveStringSet608;
+    auto* legacy = sdkVersion && sdkVersion < 0x03000000 ? reinterpret_cast<CaseInsensitiveStringSet608*>(set) : nullptr;
+    auto* const metadata = reinterpret_cast<unsigned*>(table);
+    auto& count = legacy ? legacy->count : metadata[-3];
+    auto& deleted = legacy ? legacy->deleted : metadata[-4];
+    Require((legacy ? legacy->size : metadata[-1]) == 64 && (legacy ? legacy->mask : metadata[-2]) == 63);
+    Require(count == 29 && deleted == 0);
+    const auto findSlot = [&](std::string_view name) {
+        const unsigned hash = CaseFoldedHash(name);
+        unsigned slot = hash & 63;
+        for (unsigned i = 0; i < 64; ++i) {
+            const auto* key = table[slot];
+            if (!key) return slot;
+            Require((key->hashAndFlags & 4) != 0);
+            if (std::string_view(static_cast<const char*>(key->data), key->length) == name) return slot;
+            slot = (slot + (quadratic ? i + 1 : 1 | SecondHash(hash))) & 63;
+        }
+        Require(false);
+        return 0u;
+    };
+    for (const char* name : {"text/html", "text/xml", "text/xsl", "text/plain", "text/", "application/xml",
+                             "application/xhtml+xml", "application/vnd.wap.xhtml+xml", "application/rss+xml",
+                             "application/atom+xml", "application/json", "image/svg+xml", "multipart/x-mixed-replace",
+                             "application/ecmascript", "application/javascript", "application/x-ecmascript", "application/x-javascript",
+                             "text/ecmascript", "text/javascript", "text/javascript1.0", "text/javascript1.1", "text/javascript1.2",
+                             "text/javascript1.3", "text/javascript1.4", "text/javascript1.5", "text/jscript", "text/livescript",
+                             "text/x-ecmascript", "text/x-javascript"}) {
+        Require(table[findSlot(name)] && supports(MakeString(name)));
+    }
+    for (const char* name : {"application/pdf", "image/png", "application/x-ftp-directory", "text/calendar"})
+        Require(!table[findSlot(name)] && !supports(MakeString(name)));
+
+    if (legacy) {
+        Require(findSlot("text/html") == 7 && findSlot("text/xml") == 56 && findSlot("text/javascript") == 52);
+    } else {
+        Require(findSlot("text/xml") == (quadratic ? 14u : 13u));
+        if (!quadratic) Require(findSlot("text/html") == (sdkVersion && sdkVersion < 0x06000000 ? 56u : 41u));
+    }
+    const auto html = _ZN3WTF10StringImpl6createEPKDsj(u"TeXt/HTML", 9);
+    Require(supports(html));
+    auto& entry = table[findSlot("text/html")];
+    auto* const original = entry;
+    entry = reinterpret_cast<NKWebKit::WtfAbi::StringImpl*>(~std::uintptr_t{0});
+    --count;
+    ++deleted;
+    Require(types() == set && types()->table == table && !supports(html));
+    entry = original;
+    ++count;
+    --deleted;
+    Require(supports(html));
+
+    const String calendar = MakeString("text/calendar");
+    const String upper = MakeString("TEXT/CALENDAR");
+    Require(!canShow(upper));
+    auto& freeSlot = table[findSlot("text/calendar")];
+    freeSlot = calendar.impl;
+    ++count;
+    Require(supports(upper) && canShow(upper));
+    freeSlot = nullptr;
+    --count;
+    Require(!supports(upper) && !canShow(upper));
+
+    if (legacy) {
+        const auto apng = MakeString("image/apng");
+        const auto query = _ZN3WTF10StringImpl6createEPKDsj(u"ImAgE/ApNg", 10);
+        auto& slot = table[findSlot("image/apng")];
+        Require(!slot && !supports(query) && !canShow(query));
+        slot = apng.impl;
+        ++count;
+        Require(supports(query) && canShow(query));
+        Require(!_ZN7WebCore16MIMETypeRegistry24isSupportedImageMIMETypeERKN3WTF6StringE(query));
+        Require(!_ZN7WebCore16MIMETypeRegistry34isSupportedImageVideoOrSVGMIMETypeERKN3WTF6StringE(query));
+        slot = nullptr;
+        --count;
+        Require(!supports(query) && !canShow(query));
+    }
+}
+
+void TestLegacyMimeTypes() {
+    using NKWebKit::WtfAbi::CaseInsensitiveStringSet608;
+    using NKWebKit::WtfAbi::StringImpl;
+    auto& types = _ZN7WebCore16MIMETypeRegistry26supportedNonImageMIMETypesEv;
+    auto& supports = _ZN7WebCore16MIMETypeRegistry27isSupportedNonImageMIMETypeERKN3WTF6StringE;
+    auto& canShow = _ZN7WebCore16MIMETypeRegistry15canShowMIMETypeERKN3WTF6StringE;
+    auto& set = *reinterpret_cast<CaseInsensitiveStringSet608*>(types());
+    const auto original = set;
+    const auto html = MakeString("text/html");
+    const auto upper = MakeString("TEXT/HTML");
+    auto** slots = static_cast<StringImpl**>(_ZN3WTF16fastZeroedMallocEm(128 * sizeof(StringImpl*)));
+    set = {{slots}, 128, 127, 1, 1};
+    const auto hash = CaseFoldedHash("text/html");
+    const unsigned first = hash & 127;
+    const unsigned next = (first + (1 | SecondHash(hash))) & 127;
+    slots[first] = reinterpret_cast<StringImpl*>(~std::uintptr_t{0});
+    slots[next] = html.impl;
+    Require(types()->table == slots && supports(upper) && canShow(upper));
+    set.mask = 63;
+    Require(!supports(upper));
+    Require(canShow(upper));
+    set.mask = 127;
+    slots[first] = nullptr;
+    Require(!supports(upper));
+    for (unsigned i = 0; i < 128; ++i) slots[i] = reinterpret_cast<StringImpl*>(~std::uintptr_t{0});
+    set.count = 0;
+    set.deleted = 128;
+    Require(!supports(upper));
+    set = original;
+    _ZN3WTF8fastFreeEPv(slots);
+    Require(supports(upper));
+}
+
+void TestNonImageGuestReads() {
+    using NKWebKit::WtfAbi::StringImpl;
+    auto* const set = _ZN7WebCore16MIMETypeRegistry26supportedNonImageMIMETypesEv();
+    auto& supports = _ZN7WebCore16MIMETypeRegistry27isSupportedNonImageMIMETypeERKN3WTF6StringE;
+    auto& canShow = _ZN7WebCore16MIMETypeRegistry15canShowMIMETypeERKN3WTF6StringE;
+    const auto rejects = [](auto function, const String& query) {
+        try {
+            function(query);
+        } catch (const std::invalid_argument&) {
+            return true;
+        }
+        return false;
+    };
+    GuardedBuffer page;
+    const String html = MakeString("text/html");
+    struct BorrowedString final : String {
+        explicit BorrowedString(StringImpl* value) : String(value) {}
+        ~BorrowedString() { impl = nullptr; }
+        BorrowedString(const BorrowedString&) = delete;
+        BorrowedString& operator=(const BorrowedString&) = delete;
+    };
+    const auto checkInput = [&](StringImpl* impl) {
+        const BorrowedString query(impl);
+        Require(rejects(supports, query) && rejects(canShow, query));
+    };
+    Require(!supports(String{}) && !canShow(String{}));
+    Require(!supports(MakeString("")) && !canShow(MakeString("")));
+    checkInput(page.At<StringImpl>(1) + 1);
+    char* narrow = page.At<char>(8);
+    std::memcpy(narrow, "text/htm", 8);
+    StringImpl key{1, 9, narrow, 4};
+    checkInput(&key);
+    auto* wide = page.At<char16_t>(8);
+    std::memcpy(wide, u"text/htm", 8 * sizeof(char16_t));
+    key = {1, 9, wide, 0};
+    checkInput(&key);
+
+    auto** const original = set->table;
+    struct RestoreTable {
+        StringImpl**& current;
+        StringImpl** saved;
+        ~RestoreTable() { current = saved; }
+    } restore{set->table, original};
+    set->table = nullptr;
+    Require(!supports(html));
+    auto* const end = page.At<char>(1) + 1;
+    set->table = reinterpret_cast<StringImpl**>(end + 16);
+    Require(rejects(supports, html) && rejects(canShow, html));
+    std::memcpy(end - 16, reinterpret_cast<const char*>(original) - 16, 16);
+    set->table = reinterpret_cast<StringImpl**>(end);
+    Require(rejects(supports, html) && rejects(canShow, html));
+
+    struct Table {
+        unsigned metadata[4];
+        StringImpl* slots[8];
+    } table{{0, 8, 7, 8}, {}};
+    set->table = table.slots;
+    for (auto& slot : table.slots) slot = reinterpret_cast<StringImpl*>(~std::uintptr_t{0});
+    Require(!supports(html));
+    auto& first = table.slots[CaseFoldedHash("text/html") & 7];
+    first = page.At<StringImpl>(1) + 1;
+    Require(rejects(supports, html) && rejects(canShow, html));
+    first = &key;
+    Require(rejects(supports, html) && rejects(canShow, html));
+    first = html.impl;
+    Require(supports(html));
+    table.metadata[2] = 3;
+    Require(!supports(html));
+
+    table.metadata[2] = 7;
+    const auto checkLong = [&](auto* data, unsigned length, unsigned flags) {
+        std::string name(length, 'x');
+        name.replace(0, 5, "text/");
+        name.back() = 'z';
+        for (unsigned i = 0; i < length; ++i) data[i] = name[i];
+        StringImpl payload{1, length, data, flags};
+        const BorrowedString query(&payload);
+        const String owned = MakeString(name.c_str());
+        auto& slot = table.slots[CaseFoldedHash(name) & 7];
+        auto* const saved = slot;
+        slot = &payload;
+        Require(supports(query) && canShow(query));
+        Require(supports(owned) && canShow(owned));
+        data[length - 1] = 'y';
+        Require(!supports(owned));
+        payload.data = data + 1;
+        checkInput(&payload);
+        Require(rejects(supports, owned) && rejects(canShow, owned));
+        slot = saved;
+    };
+    checkLong(page.At<char>(129), 129, 4);
+    checkLong(page.At<char16_t>(65), 65, 0);
+    set->table = original;
+    Require(supports(html) && canShow(html));
+}
+
+void TestEarlyMimeLists() {
+    struct Slot {
+        unsigned index;
+        std::string_view text;
+    };
+    const auto expect = [](ListFunction getter, unsigned capacity, std::initializer_list<Slot> expected) {
+        ProgramSdkVersion::Set(0x03000000);
+        const void* const later = getter(nullptr);
+        ProgramSdkVersion::Set(0x01000000);
+        const void* const early = getter(nullptr);
+        Require(early && later && early != later);
+        for (auto version : {0x01000000u, 0x02000000u, 0x02200000u, 0x02300000u, 0x02ffffffu}) {
+            ProgramSdkVersion::Set(version);
+            std::uint64_t untouched = 0xA5A5A5A5A5A5A5A5ull;
+            Require(getter(&untouched) == early && untouched == 0xA5A5A5A5A5A5A5A5ull);
+            const auto* set = static_cast<const NKWebKit::WtfAbi::CaseInsensitiveStringSet608*>(early);
+            Require(set->keys.table && set->size == capacity && set->mask == capacity - 1);
+            Require(set->count == expected.size() && set->deleted == 0);
+            auto next = expected.begin();
+            for (unsigned slot = 0; slot < capacity; ++slot) {
+                const auto* key = set->keys.table[slot];
+                if (!key) continue;
+                Require(next != expected.end() && next->index == slot);
+                Require((key->hashAndFlags & 4) && std::string_view(static_cast<const char*>(key->data), key->length) == next->text);
+                ++next;
+            }
+            Require(next == expected.end());
+        }
+        ProgramSdkVersion::Set(0x03000000);
+        Require(getter(nullptr) == later);
+    };
+    expect(_ZN7WebCore16MIMETypeRegistry12pdfMIMETypesEv, 8, {{0, "application/pdf"}, {5, "text/pdf"}});
+    expect(_ZN7WebCore16MIMETypeRegistry23supportedImageMIMETypesEv, 16, {
+        {2, "image/x-icon"}, {3, "image/gif"}, {4, "image/x-xbitmap"}, {7, "image/jpeg"},
+        {11, "image/bmp"}, {12, "image/png"}, {14, "image/vnd.microsoft.icon"}
+    });
+    expect(_ZN7WebCore16MIMETypeRegistry24unsupportedTextMIMETypesEv, 32, {
+        {0, "text/x-qif"}, {2, "text/x-calendar"}, {4, "text/rtf"}, {12, "text/qif"}, {13, "text/vcard"},
+        {15, "text/vcalendar"}, {19, "text/x-vcf"}, {20, "text/ldif"}, {21, "text/x-vcard"}, {22, "text/calendar"},
+        {27, "text/x-csv"}, {30, "text/x-vcalendar"}, {31, "text/directory"}
+    });
+    const auto apng = _ZN3WTF10StringImpl6createEPKDsj(u"ImAgE/ApNg", 10);
+    const auto png = MakeString("image/png");
+    const auto svg = MakeString("IMAGE/SVG+XML");
+    const auto video = MakeString("video/mp4");
+    auto& supportsImageVideoOrSVG = _ZN7WebCore16MIMETypeRegistry34isSupportedImageVideoOrSVGMIMETypeERKN3WTF6StringE;
+    for (auto version : {0x01000000u, 0x02ffffffu, 0x03000000u, 0x06000000u, 0x09000000u, 0u}) {
+        ProgramSdkVersion::Set(version);
+        const bool expected = !version || version >= 0x03000000;
+        Require(_ZN7WebCore16MIMETypeRegistry24isSupportedImageMIMETypeERKN3WTF6StringE(apng) == expected);
+        Require(supportsImageVideoOrSVG(apng) == expected);
+        Require(supportsImageVideoOrSVG(png));
+        Require(supportsImageVideoOrSVG(svg));
+        if (version && version < 0x03000000) Require(!supportsImageVideoOrSVG(video));
+        Require(_ZN7WebCore16MIMETypeRegistry15canShowMIMETypeERKN3WTF6StringE(apng) == expected);
+        Require(_ZN7WebCore16MIMETypeRegistry24isSupportedImageMIMETypeERKN3WTF6StringE(png));
+    }
+}
+
+void TestLists() {
+    TestEarlyMimeLists();
+    for (const auto sdkVersion : {0x01000000u, 0x02300000u, 0x02ffffffu}) {
+        ProgramSdkVersion::Set(sdkVersion);
+        TestNonImageSet(sdkVersion);
+        TestLegacyMimeTypes();
+    }
+    for (const auto sdkVersion : sdkVersionsWithSets) {
+        ProgramSdkVersion::Set(sdkVersion);
+        TestNonImageSet(sdkVersion);
+        TestNonImageGuestReads();
+        TestSets(sdkVersion >= 0x05000000);
+    }
+    for (const auto sdkVersion : sdkVersionsWithVectors) {
+        ProgramSdkVersion::Set(sdkVersion);
+        TestNonImageSet(sdkVersion);
+        TestNonImageGuestReads();
+        TestVectors(sdkVersion >= 0x09000000);
+    }
 }
 
 void TestTypePredicates() {
@@ -623,7 +1050,8 @@ void TestIsSupportedMediaMIMEType() {
 }  // namespace
 
 int main() {
-    TestFixedVectorLists();
+    ProgramSdkVersion::Set(0);
+    TestLists();
     TestTypePredicates();
     TestExtensions();
     TestAllowedAndEncoding();

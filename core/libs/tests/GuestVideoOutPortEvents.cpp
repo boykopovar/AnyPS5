@@ -40,8 +40,11 @@ void RequireFlipEvent(KernelEqueue queue, int handle, std::int64_t argument, voi
     Require(event.udata == udata, "the flip event carries the user data of another registration");
     Require(event.ident == (std::uintptr_t{0x0006} << 48u | static_cast<std::uintptr_t>(handle) << 40u), "the flip event does not name its port");
     Require(event.flags == ClearFlag, "the flags of the flip event are wrong");
+    Require(event.fflags == 0, "the flip event fflags are wrong");
     std::int64_t data = 0;
-    Require(sceVideoOutGetEventId(&event) == 0 && sceVideoOutGetEventData(&event, &data) == 0 && data == argument, "the flip event does not hold the flip argument");
+    Require(sceVideoOutGetEventId(&event) == 0, "the flip event id is wrong");
+    Require(sceVideoOutGetEventCount(&event) == 1, "the flip event did not count the flip");
+    Require(sceVideoOutGetEventData(&event, &data) == 0 && data == argument, "the flip event does not hold the flip argument");
 }
 
 void TestTwoPorts(KernelEqueue queue, int handle) {

@@ -11,15 +11,15 @@ Desteklenen girdi kaynakları şunlardır:
 - `KEY:Return`, `KEY:Space` veya SDL'nin kabul ettiği başka bir tuş adı.
 - `MOUSE:Left`, `MOUSE:Middle`, `MOUSE:Right`, `MOUSE:X1` veya `MOUSE:X2`.
 - Kumanda düğmeleri için `WHEEL:Up`, `WHEEL:Down`, `WHEEL:Left` veya `WHEEL:Right`. `Left` ve `Right` yatay kaydırma adımlarıdır, örneğin yana eğilen bir tekerleğin yan tıklamaları; hiçbir eylem bunları varsayılan olarak kullanmaz.
-- Yalnızca emülatör eylemleri için `PAD:Button` veya `PAD:Button+Button+...`: hepsi aynı anda basılı tutulan kumanda düğmelerinden oluşan bir akor. Düğme adları `Cross`, `Circle`, `Triangle`, `Square`, `L1`, `R1`, `L2`, `R2`, `L3`, `R3`, `Options`, `Up`, `Right`, `Down`, `Left` ve `TouchPad`'dir. Akor, son düğmesi aşağı indiğinde bir kez tetiklenir ve düğmeler yine oyuna ulaşır. `PAD:`, `ToggleFullscreen`, `TogglePerformanceOverlay`, `Screenshot`, `ShowPadStatus`, `VolumeUp`, `VolumeDown`, `ToggleMute` ve `ReloadInputMapping` için kabul edilir; diğer eylemler onu reddeder. Örnek: `ToggleFullscreen = PAD:Options+R1`.
+- Yalnızca emülatör eylemleri için `PAD:Button` veya `PAD:Button+Button+...`: hepsi aynı anda basılı tutulan kumanda düğmelerinden oluşan bir akor. Düğme adları `Cross`, `Circle`, `Triangle`, `Square`, `L1`, `R1`, `L2`, `R2`, `L3`, `R3`, `Options`, `Up`, `Right`, `Down`, `Left` ve `TouchPad`'dir. Akor, son düğmesi aşağı indiğinde bir kez tetiklenir ve düğmeler yine oyuna ulaşır. `PAD:`, `ToggleFullscreen`, `ToggleBorderless`, `TogglePerformanceOverlay`, `Screenshot`, `ShowPadStatus`, `VolumeUp`, `VolumeDown`, `ToggleMute` ve `ReloadInputMapping` için kabul edilir; diğer eylemler onu reddeder. Örnek: `ToggleFullscreen = PAD:Options+R1`.
 
 Bir oyun fareyi açmışken (`sceMouseOpen`) ve pencere odaktayken AnyPS5, ana bilgisayar imlecini gizler ve yakalar; böylece oyunun kendi imleci tek imleç olur; yakalama, pencere odağı kaybettiğinde ya da fare-çubuk geçişi (`ToggleMouse`) açık olduğunda biter. Oyun fareye sahipken fare tıklamaları ve tekerlek, kumanda bağlamaları yerine oyuna gider. `ToggleMouse`'u tuşuyla (varsayılan olarak F7) açmak, kapatılana kadar fareyi tamamen kumandaya devreder: hareket çubuğu oynatır, tıklamalar ve tekerlek kumanda bağlamalarına basar; oyunun faresi ise hiçbir hareket, tıklama ya da tekerlek dönüşü bildirmez. Fareyi açan ama oyun sırasında yok sayan bir oyun bu şekilde oynanabilir. Fare hareketi, pencerenin sunulan imajından oyunun ekran çözünürlüğüne ölçeklenerek oyuna ulaşır; böylece oyunun imleci ana bilgisayar imlecinin gideceği kadar hareket eder.
 
-Pencere kısayol tuşları (`ToggleFullscreen`, `TogglePerformanceOverlay`, `Screenshot`, `ShowPadStatus`, `VolumeDown`, `VolumeUp` ve `ToggleMute`) klavye tuşlarını ve `PAD:` akorlarını kabul eder. Kısayol tetiklendiğinde akordaki düğmeler yine oyuna ulaşır. Bir kısayola ve başka bir eyleme bağlanmış bir tuş, diğer her eylemde olduğu gibi ikisini de tetikler; yukarıdaki eylemlerin yerleşik tuşları hiçbirini paylaşmaz.
+Pencere kısayol tuşları (`ToggleFullscreen`, `ToggleBorderless`, `TogglePerformanceOverlay`, `Screenshot`, `ShowPadStatus`, `VolumeDown`, `VolumeUp` ve `ToggleMute`) klavye tuşlarını ve `PAD:` akorlarını kabul eder. Kısayol tetiklendiğinde akordaki düğmeler yine oyuna ulaşır. Bir kısayola ve başka bir eyleme bağlanmış bir tuş, diğer her eylemde olduğu gibi ikisini de tetikler; yukarıdaki eylemlerin yerleşik tuşları hiçbirini paylaşmaz.
 
 Oyun kumandası bağlamaları otomatik olarak etkinleştirilir. Klavye ve fare geçersiz kılmaları, [kumanda düğmesi yeniden eşlemeden](#kumanda-düğmesi-yeniden-eşleme) bağımsız olarak uygulanır.
 
-Desteklenen eylemler `Cross`, `Circle`, `Triangle`, `Square`, `L1`, `R1`, `L2`, `R2`, `L3`, `R3`, `Options`, `Up`, `Right`, `Down`, `Left`, `LeftStickLeft`, `LeftStickRight`, `LeftStickUp`, `LeftStickDown`, `RightStickLeft`, `RightStickRight`, `RightStickUp`, `RightStickDown`, `TouchLeft`, `TouchRight`, `StickModifier`, `Shake`, `ToggleMouse`, `ToggleFullscreen` (F11), `ToggleBorderless` (F2, [USAGE](USAGE.md) belgesinde açıklandığı gibi normal ve kenarlıksız pencere arasında geçiş yapar), `TogglePerformanceOverlay` (F10, [performans katmanı](USAGE.md#performans-katmanı-overlay)), `Screenshot` (F12, bir sonraki görüntülenen kareyi [ekran görüntüleri](USAGE.md#ekran-görüntüleri) bölümünde açıklandığı gibi kaydeder) ve `ShowPadStatus`'tür (F9, [kumanda durum panelini](USAGE.md#kumanda-durum-paneli) birkaç saniye gösterir). `ToggleFullscreen`, `TogglePerformanceOverlay`, `Screenshot` ve `ShowPadStatus` ayrıca `PAD:` akorlarını kabul eder. `ToggleBorderless` yalnızca klavye tuşlarını kabul eder.
+Desteklenen eylemler `Cross`, `Circle`, `Triangle`, `Square`, `L1`, `R1`, `L2`, `R2`, `L3`, `R3`, `Options`, `Up`, `Right`, `Down`, `Left`, `LeftStickLeft`, `LeftStickRight`, `LeftStickUp`, `LeftStickDown`, `RightStickLeft`, `RightStickRight`, `RightStickUp`, `RightStickDown`, `TouchLeft`, `TouchRight`, `StickModifier`, `Shake`, `ToggleMouse`, `ToggleFullscreen` (F11), `ToggleBorderless` (F2, [USAGE](USAGE.md) belgesinde açıklandığı gibi normal ve kenarlıksız pencere arasında geçiş yapar), `TogglePerformanceOverlay` (F10, [performans katmanı](USAGE.md#performans-katmanı-overlay)), `Screenshot` (F12, bir sonraki görüntülenen kareyi [ekran görüntüleri](USAGE.md#ekran-görüntüleri) bölümünde açıklandığı gibi kaydeder) ve `ShowPadStatus`'tür (F9, [kumanda durum panelini](USAGE.md#kumanda-durum-paneli) birkaç saniye gösterir). `ToggleFullscreen`, `ToggleBorderless`, `TogglePerformanceOverlay`, `Screenshot` ve `ShowPadStatus` ayrıca `PAD:` akorlarını kabul eder.
 
 ### SDL kumanda algılama ve düzeni
 
@@ -50,7 +50,16 @@ SDLButton:b = Cross
 SDLButton:back = None
 ```
 
-Her SDL düğmesi dosyada bir kez görünebilir. Atlanan bir düğme varsayılanını ya da paylaşılan dosyadaki atamasını korur. Bu geçersiz kılmalar tüm kumanda yuvalarına uygulanır. SDL düğme adlarında büyük/küçük harf önemsizdir ve aygıta bağlı olarak `a`, `b`, `x`, `y`, `back`, `start`, `leftshoulder`, `rightshoulder`, `leftstick`, `rightstick`, `dpup`, `dpdown`, `dpleft`, `dpright`, `guide`, `misc1`, `paddle1` ile `paddle4` arası ve `touchpad` adlarını içerir. Hedef, `PAD:` akorlarıyla aynı düğme adlarını ya da `None` kabul eder. Bir düğmeyi `L2` veya `R2`'ye eşlemek, tam bir tetik basışı üretir. `PAD:` kısayolları, ortaya çıkan PlayStation düğme atamalarını izler.
+Her SDL düğmesi dosyada bir kez görünebilir. Atlanan bir düğme varsayılanını ya da paylaşılan dosyadaki atamasını korur. Bu geçersiz kılmalar tüm kumanda yuvalarına uygulanır. SDL düğme adlarında büyük/küçük harf önemsizdir ve aygıta bağlı olarak `a`, `b`, `x`, `y`, `back`, `start`, `leftshoulder`, `rightshoulder`, `leftstick`, `rightstick`, `dpup`, `dpdown`, `dpleft`, `dpright`, `guide`, `misc1`, `paddle1` ile `paddle4` arası ve `touchpad` adlarını içerir. Hedef, `PAD:` akorlarıyla aynı düğme adlarını, ayrıca `TouchLeft`, `TouchRight` ve `None` kabul eder. Bir düğmeyi `L2` veya `R2`'ye eşlemek, tam bir tetik basışı üretir. `PAD:` kısayolları, ortaya çıkan PlayStation düğme atamalarını izler.
+
+`TouchLeft` ve `TouchRight` ile kumanda düğmelerini dokunmatik yüzeyin sol ve sağ yarısına eşleyebilirsiniz. Oyun sol yarıyı Select, sağ yarıyı Start için kullanıyorsa şu satırları [oyun profiline](#oyun-başına-profiller) ekleyin. Bu satırlar Xbox kumandasındaki View ve Menu düğmelerinin varsayılan atamalarını değiştirir.
+
+```ini
+SDLButton:back = TouchLeft
+SDLButton:start = TouchRight
+```
+
+Düğmeye bastığınızda ilgili yarının ortasına tıklanır. İki düğmeyi de basılı tutarsanız sağ yarıya öncelik verilir. Parmağınız fiziksel dokunmatik yüzeye değiyorsa oyun gerçek temas konumunu alır.
 
 ### Kumanda çubuğu ve tetik yeniden eşleme
 
@@ -288,7 +297,7 @@ Yapılandırma sayfasında, [oyun başına profili](#oyun-başına-profiller), �
 
 Yapılandırma sayfasındaki **Controller buttons** bölümünde bir SDL düğmesini PlayStation düğmesine atayın. Devre dışı bırakmak için `None`, `SDLButton:` satırını atlayıp devralınan eşlemeyi korumak için **No override** seçin. `SDLAxis:` satırları için aynısını **Kontrolcü çubukları ve tetikleri** bölümünde yapın. Atamalar tüm bağlı kumandalara uygulanır.
 
-Native settings bölümünde `MouseSensitivity` ve `ToggleActions` gibi ayarları düzenleyin. Değeri devralmak için alanı boş bırakın. Yapılandırıcı ayarları ve düğme atamalarını doğrulayıp önizlemeye, panoya ve indirilen dosyaya ekler. Geçersiz veya yinelenen girdiler satır numarasıyla bildirilir.
+Yapılandırma sayfasındaki **Giriş ayarları** bölümünde `MouseSensitivity` ve `ToggleActions` gibi ayarları düzenleyin. Değeri devralmak için alanı boş bırakın. Yapılandırıcı ayarları ve düğme atamalarını doğrulayıp önizlemeye, panoya ve indirilen dosyaya ekler. Geçersiz veya yinelenen girdiler satır numarasıyla bildirilir.
 
 Depo kökünden, Node.js 22 veya daha yenisiyle:
 

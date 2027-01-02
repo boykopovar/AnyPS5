@@ -1,0 +1,5 @@
+# libScePad
+
+## change [scePadReadStateExt and scePadGetDeviceId]
+
+- [scePadReadStateExt and scePadGetDeviceId](../../../core/libs/prx/libScePad/Export.cpp) (libScePad) - per the same [reading](https://github.com/boykopovar/AnyPS5/issues/15087#issuecomment-6580925450), `ReadStateExt` is `scePadReadState` with an extension flag: it checks a null output, then writes the defaults (zeros, sticks 0x80, `orientation_w` and `acceleration_y` 1.0) over 0x00-0x77 and zeros 0x78-0x7f before the init and handle checks, then throws; what the flag changes isn't known. A PS5 on firmware 13.60 measured both calls with a prefilled buffer before `scePadInit` (both 0x80920005), bytes past 0x80 untouched; after `scePadInit` unmeasured. A checked guest copy returns `PAD_ERROR_INVALID_ARG` with caller errno preserved for an unwritable output (host-safety fallback). `GetDeviceId(handle, int32*)` writes -1, then refuses an unknown handle with 0x80920003; the console then copies an id from the handle's slot (+0x18) whose source isn't known, so a known handle throws.

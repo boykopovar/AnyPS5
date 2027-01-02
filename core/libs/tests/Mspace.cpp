@@ -1,4 +1,5 @@
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <array>
 #include <cerrno>
@@ -321,6 +322,55 @@ static void CheckUnreadableArena() {
     }
 }
 
+static void CheckReallocUnreadableSource() {
+#ifdef _WIN32
+    const std::size_t pageSize = 4096;
+    void* memory = VirtualAlloc(nullptr, pageSize * 4, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    Require(memory != nullptr);
+#else
+    const std::size_t pageSize = static_cast<std::size_t>(sysconf(_SC_PAGESIZE) > 0 ? sysconf(_SC_PAGESIZE) : 4096);
+    void* memory = mmap(nullptr, pageSize * 4, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(memory != MAP_FAILED);
+#endif
+    const auto openFirstPage = [&](bool open) {
+#ifdef _WIN32
+        DWORD previous = 0;
+        Require(VirtualProtect(memory, pageSize, open ? PAGE_READWRITE : PAGE_NOACCESS, &previous) != 0);
+#else
+        Require(mprotect(memory, pageSize, open ? PROT_READ | PROT_WRITE : PROT_NONE) == 0);
+#endif
+    };
+    const auto inUse = [](void* arena) {
+        MallocManagedSize stats{sizeof(MallocManagedSize), 1, 0, 0, 0, 0, 0};
+        Require(sceLibcMspaceMallocStats_nid_postfix(arena, &stats) == 0);
+        return stats.currentInuseSize;
+    };
+    const auto check = [&](auto&& resize) {
+        void* arena = sceLibcMspaceCreate_nid_postfix("source", memory, pageSize * 4, 0);
+        Require(arena == memory);
+        void* block = sceLibcMspaceMalloc_nid_postfix(arena, pageSize);
+        Require(block != nullptr && sceLibcMspaceMalloc_nid_postfix(arena, 64) != nullptr);
+        const auto before = inUse(arena);
+        openFirstPage(false);
+        bool faulted = false;
+        try {
+            resize(arena, block, pageSize + pageSize / 2);
+        } catch (const GuestFaultError&) {
+            faulted = true;
+        }
+        openFirstPage(true);
+        Require(faulted && inUse(arena) == before);
+        Require(sceLibcMspaceDestroy_nid_postfix(arena) == 0);
+    };
+    check([](void* arena, void* block, std::size_t size) { return sceLibcMspaceRealloc_nid_postfix(arena, block, size); });
+    check([](void* arena, void* block, std::size_t size) { return sceLibcMspaceReallocalign_nid_postfix(arena, block, 32, size); });
+#ifdef _WIN32
+    VirtualFree(memory, 0, MEM_RELEASE);
+#else
+    munmap(memory, pageSize * 4);
+#endif
+}
+
 static void CheckStatsBlock() {
     alignas(64) static std::array<unsigned char, 65536> storage{};
     void* arena = sceLibcMspaceCreate_nid_postfix("stats", storage.data(), storage.size(), 0);
@@ -380,6 +430,7 @@ int main() {
     CheckStatsBlock();
     CheckUnwritableResult();
     CheckUnreadableArena();
+    CheckReallocUnreadableSource();
     CheckPaf();
     CheckAlignment();
     CheckAcceptedFlags();

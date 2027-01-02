@@ -196,18 +196,19 @@ int APS5_VABI __inet_pton_nid_postfix(int family, const char* text, void* destin
     std::string localText;
     const int copyError = CopyGuestString_nid_no_patch(text, kMaxText, localText);
     if (copyError == 63) return 0;
+    if (copyError == 14) GuestFault_nid_no_patch(__func__);
     if (copyError != 0) { *__error_nid_postfix() = copyError; return -1; }
     if (family == kGuestInet) {
         std::uint8_t quad[4];
         if (!ParseQuad(localText.data(), localText.data() + localText.size(), quad)) return 0;
         if (!destination) GuestFault_nid_no_patch(__func__);
-        if (!GuestCopyOut_nid_no_patch(destination, quad, sizeof(quad))) { *__error_nid_postfix() = 14; return -1; }
+        if (!GuestCopyOut_nid_no_patch(destination, quad, sizeof(quad))) GuestFault_nid_no_patch(__func__);
         return 1;
     }
     std::uint8_t address[16];
     if (!TextToV6(localText.c_str(), address)) return 0;
     if (!destination) GuestFault_nid_no_patch(__func__);
-    if (!GuestCopyOut_nid_no_patch(destination, address, sizeof(address))) { *__error_nid_postfix() = 14; return -1; }
+    if (!GuestCopyOut_nid_no_patch(destination, address, sizeof(address))) GuestFault_nid_no_patch(__func__);
     return 1;
 }
 
@@ -217,17 +218,17 @@ const char* APS5_VABI __inet_ntop_nid_postfix(int family, const void* source,
     if (!source) GuestFault_nid_no_patch(__func__);
     char text[kMaxText + 1];
     std::uint8_t bytes[16];
-    if (!GuestCopyIn_nid_no_patch(bytes, source, family == kGuestInet ? 4 : sizeof(bytes))) { *__error_nid_postfix() = 14; return nullptr; }
+    if (!GuestCopyIn_nid_no_patch(bytes, source, family == kGuestInet ? 4 : sizeof(bytes))) GuestFault_nid_no_patch(__func__);
     const std::size_t length = family == kGuestInet ? FormatQuad(bytes, text) : V6ToText(bytes, text);
     text[length] = '\0';
     if (length + 1 > capacity) { *__error_nid_postfix() = 28; return nullptr; }
     if (!destination) GuestFault_nid_no_patch(__func__);
-    if (!GuestCopyOut_nid_no_patch(destination, text, length + 1)) { *__error_nid_postfix() = 14; return nullptr; }
+    if (!GuestCopyOut_nid_no_patch(destination, text, length + 1)) GuestFault_nid_no_patch(__func__);
     if (family == kGuestInet6) {
         static const char zeros[kPadChunk]{};
         for (std::size_t offset = length + 1; offset < capacity;) {
             const std::size_t chunk = std::min<std::size_t>(kPadChunk, capacity - offset);
-            if (!GuestCopyOut_nid_no_patch(destination + offset, zeros, chunk)) { *__error_nid_postfix() = 14; return nullptr; }
+            if (!GuestCopyOut_nid_no_patch(destination + offset, zeros, chunk)) GuestFault_nid_no_patch(__func__);
             offset += chunk;
         }
     }

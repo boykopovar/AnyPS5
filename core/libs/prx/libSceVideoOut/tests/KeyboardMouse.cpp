@@ -417,6 +417,92 @@ void testTriggerRamp() {
     check(byteDistance(keyboardMouse.Compose(controller).analogButtonsR2, 77) <= 1, "a ramp above a controller trigger is passed on");
 }
 
+void testMouseStickHandoff() {
+    auto configuration = withModifier(0.25);
+    configuration.settings.keyboardRampMs = 100.0;
+    configuration.bindings.push_back({SDL_SCANCODE_UNKNOWN, Pad::MouseButton::Left, Pad::InputControl::LeftStickLeft});
+    const auto start = Pad::KeyboardMouse::Clock::time_point{};
+    const auto at = [&](int ms) { return start + std::chrono::milliseconds(ms); };
+    const auto sample = [&](Uint8 button, bool handoff) {
+        Pad::KeyboardMouse input(configuration);
+        input.HandleEvent(KeyEvent(SDL_SCANCODE_D, true), start);
+        input.HandleEvent(PadSimulation::ButtonEvent(button, true), start);
+        input.Advance(at(40));
+        check(input.Compose(PadInputState{}).sticks[0] == (button == SDL_BUTTON_LEFT ? 128 : 160), "stick reaches its mouse-limited tilt");
+        if (handoff) check(input.SetTitleReadsMouse(true, at(70)), "opening the mouse releases the stick binding");
+        else input.HandleEvent(PadSimulation::ButtonEvent(button, false), at(70));
+        input.Advance(at(90));
+        return input.Compose(PadInputState{}).sticks[0];
+    };
+    const auto direction = sample(SDL_BUTTON_LEFT, false);
+    check(direction == 153, "D ramps from center for 20 ms after releasing the opposing direction");
+    check(sample(SDL_BUTTON_LEFT, true) == direction, "a mouse direction must oppose D until handoff");
+    const auto modifier = sample(SDL_BUTTON_X2, false);
+    check(modifier == 185, "D ramps from quarter tilt for 20 ms after releasing the modifier");
+    check(sample(SDL_BUTTON_X2, true) == modifier, "a mouse modifier must limit D until handoff");
+}
+
+void testMouseTriggerHandoff() {
+    auto configuration = defaults();
+    configuration.settings.triggerRampMs = 100.0;
+    const auto start = Pad::KeyboardMouse::Clock::time_point{};
+    const auto at = [&](int ms) { return start + std::chrono::milliseconds(ms); };
+    for (const bool captured : {false, true}) {
+        Pad::KeyboardMouse input(configuration);
+        if (captured) input.SetMouseMode(true, start);
+        input.HandleEvent(PadSimulation::ButtonEvent(SDL_BUTTON_RIGHT, true), start);
+        input.Advance(at(40));
+        check(input.Compose(PadInputState{}).analogButtonsR2 == 102, "R2 ramps before the handoff");
+        if (captured) {
+            check(!input.SetTitleReadsMouse(true, at(40)), "capture keeps the mouse binding active");
+            input.SetMouseMode(false, at(70));
+        } else {
+            check(input.SetTitleReadsMouse(true, at(70)), "opening the mouse releases the trigger binding");
+        }
+        check(byteDistance(input.Compose(PadInputState{}).analogButtonsR2, 179) <= 1, "R2 ramps up to the handoff");
+        input.Advance(at(90));
+        check(byteDistance(input.Compose(PadInputState{}).analogButtonsR2, 128) <= 1, "R2 ramps down from the handoff");
+        input.Advance(at(150));
+        check(input.Compose(PadInputState{}).analogButtonsR2 == 0, "R2 releases without another mouse event");
+    }
+
+    auto toggled = configuration;
+    toggled.toggleButtons = static_cast<std::uint32_t>(Pad::PadButton::R2);
+    Pad::KeyboardMouse latch(toggled);
+    latch.HandleEvent(PadSimulation::ButtonEvent(SDL_BUTTON_RIGHT, true), start);
+    latch.HandleEvent(PadSimulation::ButtonEvent(SDL_BUTTON_RIGHT, false), at(10));
+    check(latch.SetTitleReadsMouse(true, at(70)), "the mouse-set R2 latch releases on handoff");
+    latch.Advance(at(90));
+    check(byteDistance(latch.Compose(PadInputState{}).analogButtonsR2, 128) <= 1, "R2 ramps until the mouse latch releases");
+
+    configuration.bindings.push_back({SDL_SCANCODE_J, Pad::MouseButton::None, Pad::InputControl::Button, Pad::PadButton::R2, 0, 0, 0, Pad::InputMode::Turbo});
+    const auto keyboardTrigger = [&](bool open) {
+        Pad::KeyboardMouse input(configuration);
+        input.HandleEvent(KeyEvent(SDL_SCANCODE_J, true), start);
+        input.Advance(at(40));
+        if (open) input.SetTitleReadsMouse(true, at(70));
+        input.Advance(at(70));
+        return input.Compose(PadInputState{}).analogButtonsR2;
+    };
+    check(keyboardTrigger(true) == keyboardTrigger(false), "a mouse handoff changes keyboard Turbo pressure");
+
+    configuration.bindings.push_back({SDL_SCANCODE_UNKNOWN, Pad::MouseButton::Left, Pad::InputControl::Button, Pad::PadButton::L2});
+    const auto mixed = [&](bool handoff) {
+        Pad::KeyboardMouse input(configuration);
+        input.HandleEvent(KeyEvent(SDL_SCANCODE_J, true), start);
+        input.HandleEvent(PadSimulation::ButtonEvent(SDL_BUTTON_LEFT, true), start);
+        input.Advance(at(40));
+        if (handoff) input.SetTitleReadsMouse(true, at(70));
+        else input.HandleEvent(PadSimulation::ButtonEvent(SDL_BUTTON_LEFT, false), at(70));
+        input.Advance(at(110));
+        return input.Compose(PadInputState{});
+    };
+    const auto released = mixed(false);
+    const auto transferred = mixed(true);
+    check(byteDistance(transferred.analogButtonsL2, 77) <= 1, "the mouse trigger ramps down after handoff");
+    check(transferred.analogButtonsR2 == released.analogButtonsR2, "handoff must not resample keyboard Turbo");
+}
+
 void testWheelPress() {
     const auto samples = Simulate(defaults(), {At(0.0, PadSimulation::WheelEvent(1))}, 1.0, 200.0);
     const auto up = static_cast<std::uint32_t>(Pad::PadButton::Up);
@@ -517,6 +603,40 @@ void testTurboBindings() {
     check((mixedMouse.Compose(PadInputState{}).buttons & cross) == 0, "a turbo key does not toggle the latch of a listed action");
 }
 
+void testTurboPhaseBoundaries() {
+    const auto cross = static_cast<std::uint32_t>(Pad::PadButton::Cross);
+    const auto start = Pad::KeyboardMouse::Clock::now();
+    const auto turboKey = Pad::InputBinding{SDL_SCANCODE_J, Pad::MouseButton::None, Pad::InputControl::Button, Pad::PadButton::Cross, 0, 0, 0, Pad::InputMode::Turbo};
+    for (int rate = 1; rate <= Pad::MaxTurboRateHz; ++rate) {
+        auto configuration = defaults();
+        configuration.settings.turboRateHz = rate;
+        configuration.bindings.push_back(turboKey);
+        Pad::KeyboardMouse keyboardMouse(configuration);
+        keyboardMouse.HandleEvent(KeyEvent(SDL_SCANCODE_J, true), start);
+        for (int elapsedMs = 0; elapsedMs <= 1000; ++elapsedMs) {
+            keyboardMouse.Advance(start + std::chrono::milliseconds(elapsedMs));
+            const auto phase = (elapsedMs * rate) % 1000;
+            const bool expected = phase < 500;
+            check(((keyboardMouse.Compose(PadInputState{}).buttons & cross) != 0) == expected,
+                  "turbo phase follows integer cycle boundaries at every supported rate");
+        }
+    }
+
+    auto configuration = defaults();
+    configuration.bindings.push_back(turboKey);
+    Pad::KeyboardMouse keyboardMouse(configuration);
+    keyboardMouse.HandleEvent(KeyEvent(SDL_SCANCODE_J, true), start);
+    keyboardMouse.HandleEvent(KeyEvent(SDL_SCANCODE_J, false), start + std::chrono::milliseconds(37));
+    keyboardMouse.HandleEvent(KeyEvent(SDL_SCANCODE_J, true), start + std::chrono::milliseconds(37));
+    keyboardMouse.Advance(start + std::chrono::milliseconds(38));
+    check((keyboardMouse.Compose(PadInputState{}).buttons & cross) != 0, "re-pressing turbo restarts its phase in the on half");
+    keyboardMouse.Advance(start + std::chrono::milliseconds(87));
+    check((keyboardMouse.Compose(PadInputState{}).buttons & cross) == 0, "re-pressed turbo turns off at its restarted half-cycle boundary");
+    keyboardMouse.HandleEvent(PadSimulation::FocusLostEvent(), start + std::chrono::milliseconds(90));
+    keyboardMouse.Advance(start + std::chrono::milliseconds(100));
+    check((keyboardMouse.Compose(PadInputState{}).buttons & cross) == 0, "focus loss stops a turbo pulse");
+}
+
 void testToggleActions() {
     const auto cross = static_cast<std::uint32_t>(Pad::PadButton::Cross);
     const auto circle = static_cast<std::uint32_t>(Pad::PadButton::Circle);
@@ -563,6 +683,34 @@ void testToggleActions() {
     check((buttons() & cross) != 0, "a toggle after focus loss starts from released");
     keyboardMouse.Replace(toggled);
     check((buttons() & cross) == 0, "replacing the configuration releases the toggled buttons");
+
+    auto shared = defaults();
+    shared.toggleButtons = square | cross;
+    shared.bindings.push_back({SDL_SCANCODE_J, Pad::MouseButton::None, Pad::InputControl::Button, Pad::PadButton::Square});
+    keyboardMouse.Replace(shared);
+    const auto click = [&] {
+        keyboardMouse.HandleEvent(PadSimulation::ButtonEvent(SDL_BUTTON_LEFT, true), now);
+        keyboardMouse.HandleEvent(PadSimulation::ButtonEvent(SDL_BUTTON_LEFT, false), now);
+    };
+    const auto key = [&](SDL_Scancode code) {
+        keyboardMouse.HandleEvent(KeyEvent(code, true), now);
+        keyboardMouse.HandleEvent(KeyEvent(code, false), now);
+    };
+    key(SDL_SCANCODE_SPACE);
+    click();
+    check(buttons() == (square | cross), "mouse and key latches start active");
+    check(keyboardMouse.SetTitleReadsMouse(true, now) && buttons() == cross, "mouse handoff releases only the mouse-set latch");
+    keyboardMouse.SetTitleReadsMouse(false, now);
+    click();
+    key(SDL_SCANCODE_J);
+    check(buttons() == cross, "the keyboard can unlatch the mouse action");
+    key(SDL_SCANCODE_J);
+    check(!keyboardMouse.SetTitleReadsMouse(true, now) && buttons() == (square | cross), "a shared action latched by the keyboard survives mouse handoff");
+    keyboardMouse.SetMouseMode(true);
+    click();
+    click();
+    keyboardMouse.SetMouseMode(false);
+    check(buttons() == cross, "leaving mouse mode releases a mouse-set toggle");
 }
 
 void testShake() {
@@ -570,6 +718,7 @@ void testShake() {
     const auto& first = samples[1].state;
     const auto& second = samples[6].state;
     check(first.hasMotion && second.hasMotion, "a held shake key reports motion");
+    check(first.gyroSource == PadGyroSource::Simulated && second.gyroSource == PadGyroSource::Simulated, "the shake replaces the controller's gyro");
     check(std::fabs(first.accel[0]) == Pad::ShakeAcceleration && second.accel[0] == -first.accel[0], "the shake acceleration flips every half period");
     check(second.gyro[2] == -first.gyro[2] && std::fabs(first.gyro[2]) == Pad::ShakeAngularVelocity, "the shake angular velocity flips with it");
     check(!samples[25].state.hasMotion && samples[25].state.accel == PadInputState{}.accel, "releasing the shake key stops the motion");
@@ -755,10 +904,30 @@ void testTitleReadsMouse() {
     const auto down = static_cast<std::uint32_t>(Pad::PadButton::Down);
     const auto wheelDirections = up | down;
     auto now = Pad::KeyboardMouse::Clock::now();
+    {
+        auto config = defaults();
+        config.bindings.push_back({SDL_SCANCODE_UNKNOWN, Pad::MouseButton::Left, Pad::InputControl::Button, Pad::PadButton::Cross, 0, 0, 0, Pad::InputMode::Turbo});
+        const auto cross = static_cast<std::uint32_t>(Pad::PadButton::Cross);
+        Pad::KeyboardMouse held(config);
+        held.SetViewport(960, 540);
+        held.SetMouseTouchpad(true);
+        held.HandleEvent(KeyEvent(SDL_SCANCODE_W, true), now);
+        held.HandleEvent(PadSimulation::ButtonEvent(SDL_BUTTON_LEFT, true), now);
+        held.HandleEvent(PadSimulation::WheelEvent(1), now);
+        const auto before = held.Compose(PadInputState{});
+        check((before.buttons & (square | cross | up)) == (square | cross | up) && before.touch[0].active, "mouse bindings were not active before the title opened the mouse");
+        check(held.SetTitleReadsMouse(true, now), "the mouse release was not reported to the pad");
+        check(!held.SetTitleReadsMouse(true, now), "a repeated open poll reported another mouse release");
+        const auto opened = held.Compose(PadInputState{});
+        check((opened.buttons & (square | cross | up)) == 0 && !opened.touch[0].active, "opening the mouse left the pad holding mouse bindings");
+        check(opened.sticks[1] == 0, "opening the mouse released a held keyboard binding");
+        held.Advance(now + std::chrono::seconds(1));
+        check((held.Compose(PadInputState{}).buttons & cross) == 0, "a mouse Turbo binding resumed after the title opened the mouse");
+    }
     Pad::KeyboardMouse keyboardMouse(defaults());
     keyboardMouse.HandleEvent(PadSimulation::ButtonEvent(SDL_BUTTON_LEFT, true), now);
     check((keyboardMouse.Compose(PadInputState{}).buttons & square) != 0, "a left click presses Square while the title does not read the mouse");
-    keyboardMouse.SetTitleReadsMouse(true);
+    keyboardMouse.SetTitleReadsMouse(true, now);
     keyboardMouse.HandleEvent(PadSimulation::ButtonEvent(SDL_BUTTON_LEFT, false), now);
     check((keyboardMouse.Compose(PadInputState{}).buttons & square) == 0, "releasing a button pressed before the title read the mouse left Square held");
     keyboardMouse.HandleEvent(PadSimulation::ButtonEvent(SDL_BUTTON_LEFT, true), now);
@@ -793,7 +962,7 @@ void testTitleReadsMouse() {
     check((handedOff.buttons & square) == 0, "returning mouse control to the title left a pad button held");
     check((handedOff.buttons & wheelDirections) == 0, "returning mouse control to the title left a wheel pulse active");
     check(handedOff.sticks[1] == 0, "returning mouse control to the title released the held keyboard stick binding");
-    keyboardMouse.SetTitleReadsMouse(false);
+    keyboardMouse.SetTitleReadsMouse(false, now);
     keyboardMouse.SetMouseMode(true);
     keyboardMouse.HandleEvent(PadSimulation::WheelEvent(1), now);
     check((keyboardMouse.Compose(PadInputState{}).buttons & up) != 0, "wheel bindings did not resume after the title stopped reading the mouse");
@@ -995,13 +1164,55 @@ void testMouseGyro() {
     PadInputState controller;
     controller.hasMotion = true;
     controller.gyro = {0.25f, -0.5f, 0.75f};
-    check(turned(drag(10, -5, 40, controller), 0.75, -1.5, 0.75), "a mouse drag adds to the controller's own rotation about the same axes");
+    check(keyboard.Compose(PadInputState{}).gyroSource == PadGyroSource::Simulated, "a mouse drag without controller motion is all simulated");
+    const auto added = drag(10, -5, 40, controller);
+    check(turned(added, 0.75, -1.5, 0.75), "a mouse drag adds to the controller's own rotation about the same axes");
+    check(added.gyroSource == PadGyroSource::ControllerAndSimulated, "a mouse drag keeps the controller's share of the gyro");
+    PadInputState shaken = controller;
+    shaken.gyroSource = PadGyroSource::Simulated;
+    check(keyboard.Compose(shaken).gyroSource == PadGyroSource::Simulated, "a mouse drag over simulated motion stays all simulated");
     keyboard.Advance(start + std::chrono::milliseconds(50));
     check(!keyboard.Compose(PadInputState{}).hasMotion, "a still mouse leaves the gyro idle");
     keyboard.SetMouseGyro(false);
     keyboard.HandleEvent(motion, start);
     keyboard.Advance(start + std::chrono::milliseconds(60));
     check(!keyboard.Compose(PadInputState{}).hasMotion, "the gyro option off leaves the mouse off the gyro");
+
+    motion.motion.xrel = 10;
+    motion.motion.yrel = 0;
+    Pad::KeyboardMouse pending(defaults());
+    pending.SetMouseGyro(true);
+    pending.SetMouseMode(true);
+    pending.Advance(start);
+    pending.HandleEvent(motion, start + std::chrono::milliseconds(1));
+    pending.SetMouseMode(false);
+    pending.SetMouseMode(true);
+    check(!pending.Compose(PadInputState{}).hasMotion, "leaving capture discards pending mouse gyro counts");
+    PadInputState physical;
+    physical.hasMotion = true;
+    physical.gyro = {0.25f, -0.5f, 0.75f};
+    const auto handedBack = pending.Compose(physical);
+    check(handedBack.hasMotion && handedBack.gyroSource == PadGyroSource::Controller && handedBack.gyro == physical.gyro, "discarding mouse motion leaves physical controller gyro data unchanged");
+
+    Pad::KeyboardMouse sampled(defaults());
+    sampled.SetMouseGyro(true);
+    sampled.SetMouseMode(true);
+    sampled.Advance(start);
+    sampled.HandleEvent(motion, start);
+    sampled.Advance(start + std::chrono::milliseconds(10));
+    check(turned(sampled.Compose(PadInputState{}), 0.0, -1.0, 0.0), "a sampled mouse rate is active before capture ends");
+    sampled.SetMouseMode(false);
+    sampled.SetMouseMode(true);
+    check(!sampled.Compose(PadInputState{}).hasMotion, "leaving capture discards the previously sampled mouse gyro rate");
+    sampled.HandleEvent(motion, start + std::chrono::milliseconds(10));
+    sampled.Advance(start + std::chrono::milliseconds(20));
+    check(turned(sampled.Compose(PadInputState{}), 0.0, -1.0, 0.0), "fresh mouse counts contribute again after recapture");
+
+    sampled.HandleEvent(PadSimulation::FocusLostEvent(), start + std::chrono::milliseconds(21));
+    check(!sampled.Compose(PadInputState{}).hasMotion, "focus loss discards the sampled mouse gyro rate");
+    sampled.HandleEvent(motion, start + std::chrono::milliseconds(21));
+    sampled.Advance(start + std::chrono::milliseconds(30));
+    check(turned(sampled.Compose(PadInputState{}), 0.0, -1.0, 0.0), "fresh motion after focus loss is measured from the next sample interval");
 }
 
 int main() {
@@ -1026,6 +1237,8 @@ int main() {
             {"keyboard ramp", testKeyboardRamp},
             {"trigger ramp", testTriggerRamp},
             {"ramp keeps advance reporting", testRampKeepsAdvanceReporting},
+            {"mouse stick handoff", testMouseStickHandoff},
+            {"mouse trigger handoff", testMouseTriggerHandoff},
             {"wheel press", testWheelPress},
             {"wheel tilt", testWheelTilt},
             {"wheel and keys on focus loss", testWheelFocusLoss},
@@ -1033,6 +1246,7 @@ int main() {
             {"toggle latch", testToggleLatch},
             {"toggle actions", testToggleActions},
             {"turbo bindings", testTurboBindings},
+            {"turbo phase boundaries", testTurboPhaseBoundaries},
             {"shake", testShake},
             {"toggle requests", testToggleRequests},
             {"mouse mode shortcut", testMouseModeShortcut},

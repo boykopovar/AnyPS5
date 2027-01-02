@@ -269,7 +269,7 @@ void TestFlags() {
     Require(Expression("y", 0, 0, 1).MatchIn(pair.reference, 3, &length) == 3 && length == 1);
     Require(Expression("y", 0, 0, 1).MatchIn(pair.reference, 4) == -1);
     Require(Expression("", 0, 0, 1).MatchIn(pair.reference, 4, &length) == 4 && length == 0);
-    Require(Expression(".", 0, 0, 1).MatchIn(pair.reference, 2, &length) == 1 && length == 2);
+    Require(Expression(".", 0, 0, 1).MatchIn(pair.reference, 2, &length) == 2 && length == 1);
     Require(Expression(".", 0, 0, 0).MatchIn(pair.reference, 2, &length) == 2 && length == 1);
     const Text astral(std::u16string(u"\xD83D\xDE00"));
     Require(Expression(astral.reference, 0, 0, 1).MatchIn(pair.reference, 0, &length) == 1 && length == 2);

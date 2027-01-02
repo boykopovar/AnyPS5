@@ -9,6 +9,7 @@
 #include <cstring>
 #include <filesystem>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -142,6 +143,15 @@ struct FileStreamGate {
     std::recursive_mutex mutex;
     std::FILE* pushbackHandle = nullptr;
     std::string pushedBackBytes;
+#ifdef __GLIBC__
+    struct PositionedRead {
+        const char* base = nullptr;
+        const char* pointer = nullptr;
+        const char* end = nullptr;
+    };
+    std::mutex positionedReadsMutex;
+    std::map<std::FILE*, PositionedRead> positionedReads;
+#endif
 };
 
 extern "C" std::recursive_mutex& FileStreamRegistryMutex_nid_no_patch();
@@ -268,6 +278,38 @@ public:
     }
     bool PushbackLive() const { return !PushedBackBytes().empty(); }
     void ClearPushback() { ClearPushbackFor(LoadHandleAtomic_nid_no_patch()); }
+#ifdef __GLIBC__
+    void ClearPositionedFor(std::FILE* native) {
+        if (!_gate_nid_no_patch || !native) return;
+        std::lock_guard<std::mutex> lock(_gate_nid_no_patch->positionedReadsMutex);
+        _gate_nid_no_patch->positionedReads.erase(native);
+    }
+    void ClearPositioned() { ClearPositionedFor(LoadHandleAtomic_nid_no_patch()); }
+    void NotePositioned() {
+        auto* native = LoadHandleAtomic_nid_no_patch();
+        if (!native || !_gate_nid_no_patch) return;
+        const bool positioned = !::__fwriting(native) && (native->_flags & 0x100) == 0 && native->_IO_save_base == nullptr;
+        const FileStreamGate::PositionedRead record{native->_IO_read_base, native->_IO_read_ptr, native->_IO_read_end};
+        std::lock_guard<std::mutex> lock(_gate_nid_no_patch->positionedReadsMutex);
+        if (positioned) {
+            _gate_nid_no_patch->positionedReads[native] = record;
+        } else {
+            _gate_nid_no_patch->positionedReads.erase(native);
+        }
+    }
+    bool PositionedSinceReadUnlocked(std::FILE* native) const {
+        if (!native || !_gate_nid_no_patch) return false;
+        std::lock_guard<std::mutex> lock(_gate_nid_no_patch->positionedReadsMutex);
+        const auto& positionedReads = _gate_nid_no_patch->positionedReads;
+        const auto entry = positionedReads.find(native);
+        if (entry == positionedReads.end()) return false;
+        return (native->_flags & 0x100) == 0 &&
+            native->_IO_save_base == nullptr &&
+            native->_IO_read_base == entry->second.base &&
+            native->_IO_read_ptr == entry->second.pointer &&
+            native->_IO_read_end == entry->second.end;
+    }
+#endif
 
     bool IsRegularFile() {
         if (seekableCache < 0) {
@@ -452,6 +494,10 @@ public:
 #endif
         _guest = {};
         ClearPushback();
+#ifdef __GLIBC__
+        ClearPositionedFor(LoadHandleAtomic_nid_no_patch());
+        ClearPositionedFor(handle);
+#endif
         guestError = false;
         randomDevice = false;
         lowSurrogate = 0;
@@ -638,6 +684,9 @@ public:
         if (kept >= 0) ::flockfile(previous);
         const bool standardNative = previous == stdin || previous == stdout || previous == stderr;
         const std::uint32_t explicitLocks = standardNative ? 0 : SuspendExplicitNativeLocks_nid_no_patch(previous);
+#ifdef __GLIBC__
+        ClearPositionedFor(previous);
+#endif
         StoreHandleAtomic_nid_no_patch(std::freopen(filename.c_str(), mode, previous));
         if (auto* const reopened = LoadHandleAtomic_nid_no_patch()) ResumeExplicitNativeLocks_nid_no_patch(reopened, explicitLocks);
         else if (standardNative) ReleaseExplicitNativeLocks_nid_no_patch(previous);
@@ -696,6 +745,22 @@ public:
     bool SwitchToReading() {
         const NativeStreamLock lock(GetHandle());
         return SwitchToReadingUnlocked();
+    }
+
+    bool ReadyToReadUnlocked() {
+        if (!SwitchToReadingUnlocked()) return false;
+#ifdef _WIN32
+        const bool ended = std::feof(GetHandle()) != 0;
+#else
+        const bool ended = feof_unlocked(GetHandle()) != 0;
+#endif
+        if (ended) RefreshUnlockedStatus();
+        return !ended;
+    }
+
+    bool ReadyToRead() {
+        const NativeStreamLock lock(GetHandle());
+        return ReadyToReadUnlocked();
     }
 
     bool OpenForReading() {
@@ -763,6 +828,7 @@ public:
         }
         if (!::__fwriting(native)) return true;
         const bool switched = ::_IO_switch_to_get_mode(native) == 0;
+        ClearPositioned();
         SyncUnlockedStatus();
         return switched;
 #elif defined(__APPLE__)
@@ -806,12 +872,18 @@ public:
 #ifdef __GLIBC__
             auto* native = GetHandle();
             if (!::__fwriting(native)) {
-                if (native->_IO_write_base == nullptr) {
-                    ::_IO_free_backup_area(native);
-                    ClearPushback();
+                if (!PositionedSinceReadUnlocked(native)) {
+                    ClearPositioned();
+                    if ((native->_flags & 0x100) != 0 || native->_IO_save_base != nullptr) {
+                        ::_IO_free_backup_area(native);
+                        ClearPushback();
+                    }
+                    native->_IO_read_ptr = native->_IO_read_end;
                 }
                 native->_flags &= ~_IO_EOF_SEEN;
                 RefreshUnlockedStatus();
+            } else {
+                ClearPositioned();
             }
 #endif
             return true;
@@ -918,6 +990,9 @@ public:
         ::_unlock_file(native);
 #endif
         ClearPushbackFor(native);
+#ifdef __GLIBC__
+        ClearPositioned();
+#endif
         StoreHandleAtomic_nid_no_patch(nullptr);
         _guest.flags = 0;
         _guest.descriptor = -1;

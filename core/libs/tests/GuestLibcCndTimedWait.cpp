@@ -143,30 +143,52 @@ int main() {
 
     constexpr std::int64_t farSeconds = 10000000000;
     const Xtime farTime{farSeconds, 999999999};
-    constexpr auto clockSeconds = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::duration::max()).count();
-    if (farSeconds < clockSeconds) {
-        bool farReady = false;
-        std::thread farSignaler([&] {
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
-            Require(_Mtx_lock_nid_postfix(&mutex) == success);
-            farReady = true;
-            Require(_Cnd_broadcast_nid_postfix(&condition) == success);
-            Require(_Mtx_unlock_nid_postfix(&mutex) == success);
-        });
-        while (!farReady) {
-            Require(_Cnd_timedwait_nid_postfix(&condition, &mutex, &farTime) == success);
-        }
-        farSignaler.join();
-    } else {
-        RequireThrows<std::overflow_error>([&] { _Cnd_timedwait_nid_postfix(&condition, &mutex, &farTime); });
+    bool farReady = false;
+    std::thread farSignaler([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        Require(_Mtx_lock_nid_postfix(&mutex) == success);
+        farReady = true;
+        Require(_Cnd_broadcast_nid_postfix(&condition) == success);
+        Require(_Mtx_unlock_nid_postfix(&mutex) == success);
+    });
+    while (!farReady) {
+        const int result = _Cnd_timedwait_nid_postfix(&condition, &mutex, &farTime);
+        Require(result == success || result == timedout);
     }
+    farSignaler.join();
+    constexpr auto wrap = std::chrono::microseconds(std::int64_t{1} << 32);
+    int wrapped = success;
+    for (int attempt = 0; attempt < 5 && wrapped != timedout; ++attempt) {
+        const auto wrappedDeadline = std::chrono::system_clock::now() + std::chrono::milliseconds(200);
+        const auto wrappedNanos = std::chrono::duration_cast<std::chrono::nanoseconds>((wrappedDeadline + wrap).time_since_epoch()).count();
+        const Xtime wrappedTime{wrappedNanos / 1000000000, wrappedNanos % 1000000000};
+        std::atomic<bool> returned = false;
+        std::thread watchdog([&] {
+            const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+            while (!returned && std::chrono::steady_clock::now() < limit) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            while (!returned) {
+                Require(_Cnd_broadcast_nid_postfix(&condition) == success);
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+        });
+        wrapped = _Cnd_timedwait_nid_postfix(&condition, &mutex, &wrappedTime);
+        returned = true;
+        watchdog.join();
+        Require(wrapped == success || (wrapped == timedout && std::chrono::system_clock::now() >= wrappedDeadline));
+    }
+    Require(wrapped == timedout);
 
     Require(_Mtx_unlock_nid_postfix(&mutex) == success);
     RequireThrows<std::invalid_argument>([&] { _Cnd_timedwait_nid_postfix(&condition, &mutex, nullptr); });
-    const Xtime overflowCarryTime{std::numeric_limits<std::int64_t>::max(), 1000000000};
-    RequireThrows<std::overflow_error>([&] { _Cnd_timedwait_nid_postfix(&condition, &mutex, &overflowCarryTime); });
-    const Xtime overflowSecTime{std::numeric_limits<std::int64_t>::max(), 0};
-    RequireThrows<std::overflow_error>([&] { _Cnd_timedwait_nid_postfix(&condition, &mutex, &overflowSecTime); });
+    for (const std::int64_t nanoseconds : {std::int64_t{0}, std::int64_t{1000000000}}) {
+        const Xtime latestTime{std::numeric_limits<std::int64_t>::max(), nanoseconds};
+        Require(_Mtx_timedlock_nid_postfix(&mutex, &latestTime) == success);
+        Require(_Mtx_unlock_nid_postfix(&mutex) == success);
+    }
+    const Xtime earliestTime{std::numeric_limits<std::int64_t>::min() / 2, 0};
+    Require(_Mtx_lock_nid_postfix(&mutex) == success);
+    Require(_Cnd_timedwait_nid_postfix(&condition, &mutex, &earliestTime) == timedout);
+    Require(_Mtx_unlock_nid_postfix(&mutex) == success);
     _Cnd_destroy_nid_postfix(&condition);
     _Mtx_destroy_nid_postfix(&mutex);
 

@@ -1052,6 +1052,18 @@ class ReportSizeCapTests(unittest.TestCase):
         self.assertRegex(report, r"_Report truncated: \d+ more lines omitted\._\n\Z")
 
 
+class CommitGraphTests(unittest.TestCase):
+    def test_full_clone_workflows_write_a_commit_graph_before_scanning(self):
+        workflows = Path(__file__).resolve().parents[2] / ".github/workflows"
+        for name, tool in (("pr-overlap.yml", "tools/pr_overlap.py"), ("pages.yml", "tools/progress_prs.py")):
+            with self.subTest(workflow=name):
+                steps = (workflows / name).read_text(encoding="utf-8").split("\n      - ")
+                checkout = next(i for i, step in enumerate(steps) if step.startswith("uses: actions/checkout@"))
+                self.assertIn("fetch-depth: 0", steps[checkout])
+                self.assertEqual(steps[checkout + 1].split(), ["run:", "git", "commit-graph", "write", "--reachable", "continue-on-error:", "true"])
+                self.assertGreater(next(i for i, step in enumerate(steps) if f"python3 {tool}" in step), checkout + 1)
+
+
 class CommentStateTests(unittest.TestCase):
     def setUp(self):
         if os.name == "nt" or not all(shutil.which(tool) for tool in ("bash", "jq", "sed", "sha256sum")):

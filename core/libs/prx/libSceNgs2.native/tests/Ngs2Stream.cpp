@@ -135,6 +135,42 @@ static void TestStreamRejections() {
 
 static const std::int16_t Unused = 0;
 
+static void TestDatalessFloatBlock(std::uint32_t flags) {
+    const auto system = CreateSystem();
+    const auto master = Mastering(system, 1);
+    const auto rack = CreateRack(system, SCE_NGS2_RACK_ID_SAMPLER);
+    const auto voice = RackVoice(rack, 0);
+    Control(voice, SCE_NGS2_SAMPLER_VOICE_PARAM_SETUP,
+        Ngs2SamplerVoiceSetupParam{{}, {SCE_NGS2_WAVEFORM_TYPE_PCM_F32L, 1, 48000, 0, 0, 0}});
+    Patch(voice, master);
+    AddBlock(voice, &Unused, 0, 2 * Grain, flags);
+    Event(voice, SCE_NGS2_VOICE_EVENT_PLAY);
+    const auto output = RenderI16(system);
+    Require(std::all_of(output.begin(), output.end(), [](auto sample) { return sample == 0; }));
+    Require(Flags(voice) == 0);
+
+    const auto followed = RackVoice(rack, 1);
+    Control(followed, SCE_NGS2_SAMPLER_VOICE_PARAM_SETUP,
+        Ngs2SamplerVoiceSetupParam{{}, {SCE_NGS2_WAVEFORM_TYPE_PCM_F32L, 1, 48000, 0, 0, 0}});
+    Patch(followed, master);
+    const std::vector<float> pcm(2 * Grain, 0.5f);
+    const Ngs2WaveformBlock blocks[] = {
+        {0, 0, 0, 0, 2 * Grain, 0, 101},
+        {0, pcm.size() * sizeof(float), 0, 0, 2 * Grain, 0, 202},
+    };
+    Control(followed, SCE_NGS2_SAMPLER_VOICE_PARAM_ADD_WAVEFORM_BLOCKS,
+        Ngs2SamplerVoiceWaveformBlocksParam{{}, pcm.data(), flags, 2, blocks});
+    Event(followed, SCE_NGS2_VOICE_EVENT_PLAY);
+    const auto mixed = RenderI16(system);
+    for (std::uint32_t i = 0; i < Grain; ++i) Require(mixed[i] == (i < 3 ? 0 : 16383));
+    Ngs2SamplerVoiceState state{};
+    Require(sceNgs2VoiceGetState(followed, &state.voice_state, sizeof(state)) == SCE_NGS2_OK);
+    Require(state.voice_state.state_flags == (SCE_NGS2_VOICE_STATE_FLAG_INUSE | SCE_NGS2_VOICE_STATE_FLAG_PLAYING));
+    Require(state.user_data == 202 && state.waveform_data == pcm.data() + Grain);
+    Require(state.num_decoded_samples == Grain && state.decoded_data_size == Grain * sizeof(float));
+    Require(sceNgs2SystemDestroy(system, nullptr) == SCE_NGS2_OK);
+}
+
 static void TestSilenceBlock() {
     const auto system = CreateSystem();
     const auto master = Mastering(system, 1);
@@ -789,6 +825,8 @@ int main() {
     TestRackWaveformBlockLimit();
     TestRackWaveformBlockLimitComesFirst();
     TestSilenceBlock();
+    TestDatalessFloatBlock(0);
+    TestDatalessFloatBlock(SCE_NGS2_WAVEFORM_BLOCKS_FLAG_SILENCE);
     TestDrainedStreamReportsEmpty();
     TestNoBlocksForClearedVoice();
     TestNeverSetUpVoiceClosure();

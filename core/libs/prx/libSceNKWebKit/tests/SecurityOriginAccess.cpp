@@ -1,6 +1,7 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -380,6 +381,7 @@ static void TestCanDisplay() {
 }
 
 int main() {
+    ProgramSdkVersion::Set(0x09000000u);
     TestCanAccess();
     TestCanRequest();
     TestAllowlist();

@@ -69,13 +69,23 @@ inline int StatType(const char* path, int* perms, int* error) {
     return type;
 }
 
-inline void CopyName(char* target, const char* source) {
+inline void StoreOutput(void* target, const void* source, std::size_t bytes, const char* caller) {
+    if (!GuestCopyOut_nid_no_patch(target, source, bytes)) GuestFault_nid_no_patch(caller);
+}
+
+inline void StoreInteger(int* target, int value, const char* caller) {
+    StoreOutput(target, &value, sizeof(value), caller);
+}
+
+inline void StoreName(char* target, const char* source, const char* caller) {
+    char name[NameCapacity];
     std::size_t length = 0;
     while (length < NameCapacity - 1 && source[length] != '\0') {
-        target[length] = source[length];
+        name[length] = source[length];
         ++length;
     }
-    target[length] = '\0';
+    name[length] = '\0';
+    StoreOutput(target, name, length + 1, caller);
 }
 
 inline bool IsDotEntry(const char* name) {
@@ -90,31 +100,42 @@ inline bool CurrentGet(char* target) {
     return found && written;
 }
 
-inline char* ReadDir(char* target, void* handle, int* type, int* error = nullptr) {
-    *type = TypeUnknown;
+inline bool ReadName(char* target, void* handle, int* type, int* error, const char* caller) {
+    StoreInteger(type, TypeUnknown, caller);
     GuestDirectoryEntry entry{};
     GuestDirectoryEntry* result = nullptr;
     int status;
     while ((status = readdir_r_nid_postfix(handle, &entry, &result)) == 0 && result) {
         if (IsDotEntry(entry.name)) continue;
-        CopyName(target, entry.name);
-        return target;
+        StoreName(target, entry.name, caller);
+        return entry.name[0] != '\0';
     }
-    if (error) *error = status;
-    target[0] = '\0';
+    if (error) StoreInteger(error, status, caller);
+    StoreName(target, "", caller);
+    return false;
+}
+
+inline char* ReadDir(char* target, void* handle, int* type, const char* caller) {
+    ReadName(target, handle, type, nullptr, caller);
     return target;
 }
 
-inline void* OpenDir(char* target, const char* path, int* error, int* type) {
+inline void* OpenDir(char* target, const char* path, int* error, int* type, const char* caller) {
     GuestErrno() = 0;
     void* handle = opendir_nid_postfix(path);
     if (!handle) {
-        *error = GuestErrno();
+        StoreInteger(error, GuestErrno(), caller);
         return nullptr;
     }
-    *error = 0;
-    ReadDir(target, handle, type, error);
-    if (target[0] != '\0') return handle;
+    bool found = false;
+    try {
+        StoreInteger(error, 0, caller);
+        found = ReadName(target, handle, type, error, caller);
+    } catch (...) {
+        closedir_nid_postfix(handle);
+        throw;
+    }
+    if (found) return handle;
     closedir_nid_postfix(handle);
     return nullptr;
 }
