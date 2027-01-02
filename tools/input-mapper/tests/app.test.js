@@ -275,6 +275,26 @@ for (const outcome of ['valid', 'invalid', 'failed']) {
     });
 }
 
+test('repeated activation keys cannot reopen capture after a binding', async t => {
+    const app = await setup(t, 'capture-repeat', draftStorage());
+    await app.importFile('first.ini', 'Screenshot = KEY:Q\n');
+    const search = app.get('search');
+    search.value = 'Screenshot';
+    search.dispatchEvent(new Event('input'));
+    const action = app.get('mappings').querySelector('[data-action="Screenshot"]');
+    const capture = action.querySelectorAll('button').find(button => button.textContent === 'Capture');
+    for (const [code, key, value] of [['Enter', 'Enter', 'Return'], ['NumpadEnter', 'Enter', 'Keypad Enter'], ['Space', ' ', 'Space']]) {
+        const press = repeat => Object.assign(new Event('keydown', {cancelable: true}), {code, key, repeat});
+        capture.click();
+        window.dispatchEvent(press(false));
+        assert.equal(app.get('capture-dialog').open, false);
+        assert.equal(app.get('preview').value, `Screenshot = KEY:${value}\n`);
+        assert.ok(document.activeElement === capture);
+        assert.equal(capture.dispatchEvent(press(true)), false, code);
+        assert.equal(capture.dispatchEvent(press(false)), true, code);
+    }
+});
+
 for (const outcome of ['replace', 'cancel', 'discard', 'invalid']) {
     test('capture during a delayed import: ' + outcome, async t => {
         const storage = draftStorage();

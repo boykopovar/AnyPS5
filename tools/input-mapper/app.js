@@ -382,6 +382,9 @@ function renderBinding(entry, position) {
         byId('capture-status').textContent = '';
         dialog.showModal();
     });
+    capture.addEventListener('keydown', event => {
+        if (event.repeat && (event.key === 'Enter' || event.key === ' ')) event.preventDefault();
+    });
     capture.disabled = entry.type !== 'KEY';
     const remove = button(t('remove'), t('removeLabel', {binding: label}), () => {
         entries = entries.filter(binding => binding !== entry);
