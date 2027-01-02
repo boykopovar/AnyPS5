@@ -259,6 +259,14 @@ class Minimizer:
     def command(path):
         return [sys.executable, str(path)] if path.suffix == ".py" else [str(path)]
 
+    def run_filter(self, phase, arguments):
+        try:
+            return subprocess.run([*self.command(self.filter), *arguments], capture_output=True,
+                                  text=True, encoding="utf-8", errors="replace",
+                                  timeout=self.args.filter_timeout)
+        except subprocess.TimeoutExpired as error:
+            raise RuntimeError(f"{phase} capture filter timed out after {self.args.filter_timeout:g}s") from error
+
     @staticmethod
     def validate_entries(entries, label):
         indexes = set()
@@ -295,7 +303,7 @@ class Minimizer:
     def inspect(self):
         from performance_compare import unique_json_object
 
-        result = subprocess.run([*self.command(self.filter), "inspect", str(self.capture)], capture_output=True, text=True, encoding="utf-8", errors="replace")
+        result = self.run_filter("inspection", ["inspect", str(self.capture)])
         if result.returncode != 0:
             raise RuntimeError(result.stderr.strip() or "capture inspection failed")
         try:
@@ -406,7 +414,7 @@ class Minimizer:
             capture = root / "candidate"
             plan = root / "candidate.plan"
             self.write_plan(plan, calls, chunks)
-            result = subprocess.run([*self.command(self.filter), "apply", str(self.capture), str(plan), str(capture)], capture_output=True, text=True, encoding="utf-8", errors="replace")
+            result = self.run_filter("candidate filtering", ["apply", str(self.capture), str(plan), str(capture)])
             if result.returncode != 0:
                 raise RuntimeError(result.stderr.strip() or "capture filtering failed")
             for run in range(self.args.confirm_runs):
@@ -478,7 +486,7 @@ class Minimizer:
             plan = root / "candidate.plan"
             candidate = root / "capture"
             self.write_plan(plan, calls, chunks)
-            result = subprocess.run([*self.command(self.filter), "apply", str(self.capture), str(plan), str(candidate)], capture_output=True, text=True, encoding="utf-8", errors="replace")
+            result = self.run_filter("final materialization", ["apply", str(self.capture), str(plan), str(candidate)])
             if result.returncode != 0:
                 raise RuntimeError(result.stderr.strip() or "final capture filtering failed")
             if candidate.is_symlink() or not candidate.is_dir():
@@ -508,6 +516,7 @@ def parse_args(argv=None):
     parser.add_argument("--confirm-runs", type=int, default=2)
     parser.add_argument("--max-trials", type=int, default=1000)
     parser.add_argument("--replay-timeout", type=float, default=600)
+    parser.add_argument("--filter-timeout", type=float, default=600)
     parser.add_argument("--temp-dir", type=Path)
     parser.add_argument("--replay-arg", action="append", default=[], help="argument passed through to agc_frame_replay; {trial_dir} expands to a fresh per-run directory")
     args = parser.parse_args(argv)
@@ -526,6 +535,8 @@ def parse_args(argv=None):
         parser.error("--max-trials must be positive")
     if not math.isfinite(args.replay_timeout) or args.replay_timeout <= 0:
         parser.error("--replay-timeout must be a positive, finite number of seconds")
+    if not math.isfinite(args.filter_timeout) or args.filter_timeout <= 0:
+        parser.error("--filter-timeout must be a positive, finite number of seconds")
     if args.temp_dir is not None and not args.temp_dir.is_dir():
         parser.error("--temp-dir must name an existing directory")
     return args

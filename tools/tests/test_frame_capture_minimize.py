@@ -104,13 +104,17 @@ else:
         self.assertTrue(complete)
 
     def test_requires_repeated_confirmation_and_positive_trial_limit(self):
-        for arguments in (("--confirm-runs", "1"), ("--max-trials", "0"), ("--replay-timeout", "0"), ("--replay-timeout", "nan"), ("--replay-timeout", "inf")):
+        for arguments in (("--confirm-runs", "1"), ("--max-trials", "0"), ("--replay-timeout", "0"), ("--replay-timeout", "nan"), ("--replay-timeout", "inf"), ("--filter-timeout", "0"), ("--filter-timeout", "nan"), ("--filter-timeout", "inf")):
             with self.subTest(arguments=arguments), self.assertRaises(SystemExit):
                 frame_capture_minimize.parse_args(["--capture", "in", "--replay", "run", "--filter", "filter", "--output", "out", "--match-regex", "failure", "--expect-exit-code", "1", *arguments])
 
     def test_accepts_a_finite_positive_replay_timeout(self):
         args = frame_capture_minimize.parse_args(["--capture", "in", "--replay", "run", "--filter", "filter", "--output", "out", "--match-regex", "failure", "--expect-exit-code", "1", "--replay-timeout", "45.5"])
         self.assertEqual(args.replay_timeout, 45.5)
+
+    def test_accepts_a_finite_positive_filter_timeout(self):
+        args = frame_capture_minimize.parse_args(["--capture", "in", "--replay", "run", "--filter", "filter", "--output", "out", "--match-regex", "failure", "--expect-exit-code", "1", "--filter-timeout", "45.5"])
+        self.assertEqual(args.filter_timeout, 45.5)
 
     def test_cli_keeps_only_units_needed_for_a_repeated_failure(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -417,6 +421,37 @@ if command == 'inspect':
             matched, detail = minimizer.replay_once(root / "capture", workdir)
             self.assertFalse(matched)
             self.assertIn("timed out", detail)
+
+    def test_filter_timeout_names_each_phase_and_does_not_publish_output(self):
+        phases = ("inspection", "candidate filtering", "final materialization")
+        for phase in phases:
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                calls = "[]" if phase != "candidate filtering" else "[{'index': 0, 'kind': 'submit', 'memory_group': None}]"
+                filter_source = f"""import json, pathlib, sys, time
+command, source, *rest = sys.argv[1:]
+stall_phase = {phase!r}
+if command == 'inspect':
+    current_phase = 'inspection'
+    calls = {calls}
+    if current_phase == stall_phase:
+        time.sleep(2)
+    print(json.dumps({{'calls': calls, 'chunks': []}}))
+else:
+    destination = pathlib.Path(rest[1])
+    current_phase = 'final materialization' if 'aps5-frame-output-' in str(destination.parent) else 'candidate filtering'
+    if current_phase == stall_phase:
+        time.sleep(2)
+    destination.mkdir()
+"""
+                arguments, _, _, output = self.empty_cli(root, filter_source=filter_source)
+                arguments.extend(["--filter-timeout", "0.5"])
+                stderr = io.StringIO()
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr):
+                    result = frame_capture_minimize.main(arguments)
+                self.assertEqual(result, 2)
+                self.assertIn(f"{phase} capture filter timed out", stderr.getvalue())
+                self.assertFalse(output.exists())
 
     def test_write_plan_sorts_indexes(self):
         with tempfile.TemporaryDirectory() as directory:
