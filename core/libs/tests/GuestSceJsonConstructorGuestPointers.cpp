@@ -239,6 +239,11 @@ const KeyReader keyReaders[] = {
     KEY_READER(_ZNK3sce4Json5Value8getValueERKSbIcSt11char_traitsIcENS0_8StlAllocIcEEE_nid_no_patch),
 };
 
+struct ValueSetter {
+    const char* function;
+    void (*call)(Value*, const void*);
+};
+
 const ValueConstructor valueConstructors[] = {
     VALUE_CONSTRUCTOR(_ZN3sce4Json5ValueC1ERKSbIcSt11char_traitsIcENS0_8StlAllocIcEEE_nid_no_patch, String),
     VALUE_CONSTRUCTOR(_ZN3sce4Json5ValueC2ERKSbIcSt11char_traitsIcENS0_8StlAllocIcEEE_nid_no_patch, String),
@@ -248,6 +253,19 @@ const ValueConstructor valueConstructors[] = {
     VALUE_CONSTRUCTOR(_ZN3sce4Json5ValueC2ERKSt3mapISbIcSt11char_traitsIcENS0_8StlAllocIcEEES1_St4lessIS7_ENS5_ISt4pairIS7_S1_EEEE_nid_no_patch, Object),
     VALUE_CONSTRUCTOR(_ZN3sce4Json5ValueC1ERKS1__nid_no_patch, Value),
     VALUE_CONSTRUCTOR(_ZN3sce4Json5ValueC2ERKS1__nid_no_patch, Value),
+};
+
+const ValueSetter valueSetters[] = {
+    {"_ZN3sce4Json5Value3setERKSbIcSt11char_traitsIcENS0_8StlAllocIcEEE_nid_no_patch",
+        [](Value* self, const void* source) { _ZN3sce4Json5Value3setERKSbIcSt11char_traitsIcENS0_8StlAllocIcEEE_nid_no_patch(self, static_cast<const String*>(source)); }},
+    {"_ZN3sce4Json5Value3setERKSt4listIS1_NS0_8StlAllocIS1_EEE_nid_no_patch",
+        [](Value* self, const void* source) { _ZN3sce4Json5Value3setERKSt4listIS1_NS0_8StlAllocIS1_EEE_nid_no_patch(self, static_cast<const Array*>(source)); }},
+    {"_ZN3sce4Json5Value3setERKSt3mapISbIcSt11char_traitsIcENS0_8StlAllocIcEEES1_St4lessIS7_ENS5_ISt4pairIS7_S1_EEEE_nid_no_patch",
+        [](Value* self, const void* source) { _ZN3sce4Json5Value3setERKSt3mapISbIcSt11char_traitsIcENS0_8StlAllocIcEEES1_St4lessIS7_ENS5_ISt4pairIS7_S1_EEEE_nid_no_patch(self, static_cast<const Object*>(source)); }},
+    {"_ZN3sce4Json5Value3setERKS1__nid_no_patch",
+        [](Value* self, const void* source) { _ZN3sce4Json5Value3setERKS1__nid_no_patch(self, static_cast<const Value*>(source)); }},
+    {"_ZN3sce4Json5ValueaSERKS1__nid_no_patch",
+        [](Value* self, const void* source) { CHECK(_ZN3sce4Json5ValueaSERKS1__nid_no_patch(self, static_cast<const Value*>(source)) == self); }},
 };
 
 void CheckInitializerAllocator(GuardedPages& pages) {
@@ -392,6 +410,120 @@ void CheckSwap(GuardedPages& pages) {
     CHECK(std::memcmp(&integer, &before, sizeof(Value)) == 0);
 }
 
+void CheckSetterResult(const Value& result, ValueType expectedType, const String& expectedText) {
+    CHECK(result.type == expectedType);
+    if (expectedType == TypeString) {
+        CHECK(result.payload.string != nullptr && result.payload.string->capacity > 15);
+        CHECK(result.payload.string->size == expectedText.size);
+        CHECK(std::memcmp(result.payload.string->storage.pointer, expectedText.storage.pointer, expectedText.size) == 0);
+    } else if (expectedType == TypeArray) {
+        CHECK(result.payload.array != nullptr && result.payload.array->size == 2);
+        CHECK(*_ZNK3sce4Json5Value10getIntegerEv_nid_no_patch(_ZNK3sce4Json5ValueixEm_nid_no_patch(&result, 0)) == 1);
+        CHECK(*_ZNK3sce4Json5Value10getIntegerEv_nid_no_patch(_ZNK3sce4Json5ValueixEm_nid_no_patch(&result, 1)) == 2);
+    } else {
+        CHECK(result.payload.object != nullptr && result.payload.object->size == 1);
+        CHECK(*_ZNK3sce4Json5Value10getIntegerEv_nid_no_patch(_ZNK3sce4Json5ValueixEPKc_nid_no_patch(&result, "k")) == 3);
+    }
+}
+
+void CheckValueSetters(GuardedPages& pages) {
+    Value text {};
+    Value array {};
+    Value object {};
+    CHECK(_ZN3sce4Json6Parser5parseERNS0_5ValueEPKcm_nid_no_patch(&text, "\"payload string over fifteen\"", 29) == 0);
+    CHECK(_ZN3sce4Json6Parser5parseERNS0_5ValueEPKcm_nid_no_patch(&array, "[1,2]", 5) == 0);
+    CHECK(_ZN3sce4Json6Parser5parseERNS0_5ValueEPKcm_nid_no_patch(&object, "{\"k\":3}", 7) == 0);
+    const void* const sources[] = {text.payload.string, array.payload.array, object.payload.object, &text, &object};
+    const std::size_t sourceSizes[] = {sizeof(String), sizeof(Array), sizeof(Object), sizeof(Value), sizeof(Value)};
+    const ValueType expectedTypes[] = {TypeString, TypeArray, TypeObject, TypeString, TypeObject};
+
+    Value sentinel {};
+    _ZN3sce4Json5ValueC1El_nid_no_patch(&sentinel, 42);
+    sentinel.parent = &sentinel;
+    SetPageWritable(pages.readOnly, pages.pageSize, true);
+    PlaceObject(pages.readOnly, sentinel);
+    SetPageWritable(pages.readOnly, pages.pageSize, false);
+    constexpr std::size_t selfPrefix = sizeof(Value) - 1;
+    auto* const straddlingSelf = pages.unmapped - selfPrefix;
+    std::memcpy(straddlingSelf, &sentinel, selfPrefix);
+
+    const long baselineLive = liveAllocations;
+    for (std::size_t index = 0; index < std::size(valueSetters); ++index) {
+        const auto& setter = valueSetters[index];
+        const void* const source = sources[index];
+        const long calls = allocatorCalls;
+        for (auto* page : {static_cast<std::uint8_t*>(nullptr), pages.unmapped, pages.readOnly, straddlingSelf})
+            CHECK(FaultsKeepingErrno([&] { setter.call(reinterpret_cast<Value*>(page), source); }, setter.function));
+        CHECK(std::memcmp(pages.readOnly, &sentinel, sizeof(Value)) == 0);
+        CHECK(std::memcmp(straddlingSelf, &sentinel, selfPrefix) == 0);
+        CHECK(allocatorCalls == calls);
+        CHECK(liveAllocations == baselineLive);
+    }
+    std::memset(straddlingSelf, 0xa5, selfPrefix);
+
+    for (std::size_t index = 0; index < std::size(valueSetters); ++index) {
+        const auto& setter = valueSetters[index];
+        const std::size_t sourcePrefix = sourceSizes[index] - 1;
+        auto* const straddlingSource = pages.unmapped - sourcePrefix;
+        std::memcpy(straddlingSource, sources[index], sourcePrefix);
+        Value target {};
+        CHECK(_ZN3sce4Json6Parser5parseERNS0_5ValueEPKcm_nid_no_patch(&target, "\"keep existing payload beyond 15\"", 33) == 0);
+        const String* const targetString = target.payload.string;
+        const char* const targetData = targetString->storage.pointer;
+        const Value targetBefore = target;
+        const long targetCalls = allocatorCalls;
+        const long targetLive = liveAllocations;
+        for (auto* page : {static_cast<std::uint8_t*>(nullptr), pages.unmapped, straddlingSource}) {
+            CHECK(FaultsKeepingErrno([&] { setter.call(&target, page); }, setter.function));
+            CHECK(std::memcmp(&target, &targetBefore, sizeof(Value)) == 0);
+            CHECK(target.payload.string == targetString && target.payload.string->storage.pointer == targetData);
+            CHECK(std::memcmp(targetData, "keep existing payload beyond 15", 32) == 0);
+        }
+        CHECK(allocatorCalls == targetCalls);
+        CHECK(liveAllocations == targetLive);
+        _ZN3sce4Json5ValueD1Ev_nid_no_patch(&target);
+        CHECK(liveAllocations == baselineLive);
+        std::memset(straddlingSource, 0xa5, sourcePrefix);
+    }
+
+    for (std::size_t index = 0; index < std::size(valueSetters); ++index) {
+        const auto& setter = valueSetters[index];
+        SetPageWritable(pages.readOnly, pages.pageSize, true);
+        std::memcpy(pages.readOnly, sources[index], sourceSizes[index]);
+        SetPageWritable(pages.readOnly, pages.pageSize, false);
+        Value target {};
+        _ZN3sce4Json5ValueC1Ev_nid_no_patch(&target);
+        setter.call(&target, pages.readOnly);
+        CheckSetterResult(target, expectedTypes[index], *text.payload.string);
+        _ZN3sce4Json5ValueD1Ev_nid_no_patch(&target);
+    }
+
+    const long selfCalls = allocatorCalls;
+    const Object* const objectBefore = object.payload.object;
+    _ZN3sce4Json5Value3setERKS1__nid_no_patch(&object, &object);
+    CHECK(object.payload.object == objectBefore);
+    CheckSetterResult(object, TypeObject, *text.payload.string);
+    CHECK(_ZN3sce4Json5ValueaSERKS1__nid_no_patch(&object, &object) == &object);
+    CHECK(object.payload.object == objectBefore);
+    CheckSetterResult(object, TypeObject, *text.payload.string);
+    const String* const stringBefore = text.payload.string;
+    const char* const stringDataBefore = stringBefore->storage.pointer;
+    const String textSnapshot = *stringBefore;
+    _ZN3sce4Json5Value3setERKSbIcSt11char_traitsIcENS0_8StlAllocIcEEE_nid_no_patch(&text, stringBefore);
+    CHECK(text.payload.string == stringBefore && text.payload.string->storage.pointer == stringDataBefore);
+    CheckSetterResult(text, TypeString, textSnapshot);
+    const Array* const arrayBefore = array.payload.array;
+    _ZN3sce4Json5Value3setERKSt4listIS1_NS0_8StlAllocIS1_EEE_nid_no_patch(&array, arrayBefore);
+    CHECK(array.payload.array == arrayBefore);
+    CheckSetterResult(array, TypeArray, textSnapshot);
+    _ZN3sce4Json5Value3setERKSt3mapISbIcSt11char_traitsIcENS0_8StlAllocIcEEES1_St4lessIS7_ENS5_ISt4pairIS7_S1_EEEE_nid_no_patch(&object, objectBefore);
+    CHECK(object.payload.object == objectBefore);
+    CheckSetterResult(object, TypeObject, textSnapshot);
+    CHECK(allocatorCalls == selfCalls);
+
+    for (Value* value : {&text, &array, &object}) _ZN3sce4Json5ValueD1Ev_nid_no_patch(value);
+}
+
 int openedReads = 0;
 
 void CountOpenedReads(std::uintptr_t, std::uintptr_t) {
@@ -440,6 +572,27 @@ void CheckTrappedPage(GuardedPages& pages) {
     trapped([&] { _ZN3sce4Json5Value3setENS0_9ValueTypeE_nid_no_patch(value, TypeString); });
     trapped([&] { _ZN3sce4Json5Value5clearEv_nid_no_patch(value); });
     CHECK(_ZNK3sce4Json5Value7getTypeEv_nid_no_patch(value) == TypeNull);
+    Value textSource {};
+    Value arraySource {};
+    Value objectSource {};
+    CHECK(_ZN3sce4Json6Parser5parseERNS0_5ValueEPKcm_nid_no_patch(&textSource, "\"trapped string over fifteen\"", 29) == 0);
+    CHECK(_ZN3sce4Json6Parser5parseERNS0_5ValueEPKcm_nid_no_patch(&arraySource, "[1,2]", 5) == 0);
+    CHECK(_ZN3sce4Json6Parser5parseERNS0_5ValueEPKcm_nid_no_patch(&objectSource, "{\"k\":3}", 7) == 0);
+    const void* const sources[] = {textSource.payload.string, arraySource.payload.array, objectSource.payload.object, &textSource, &objectSource};
+    const std::size_t sourceSizes[] = {sizeof(String), sizeof(Array), sizeof(Object), sizeof(Value), sizeof(Value)};
+    const ValueType expectedTypes[] = {TypeString, TypeArray, TypeObject, TypeString, TypeObject};
+    for (std::size_t index = 0; index < std::size(valueSetters); ++index) {
+        _ZN3sce4Json5Value5clearEv_nid_no_patch(value);
+        trapped([&] { valueSetters[index].call(value, sources[index]); });
+        CheckSetterResult(*value, expectedTypes[index], *textSource.payload.string);
+        Value target {};
+        _ZN3sce4Json5ValueC1Ev_nid_no_patch(&target);
+        std::memcpy(page + 256, sources[index], sourceSizes[index]);
+        trapped([&] { valueSetters[index].call(&target, page + 256); });
+        CheckSetterResult(target, expectedTypes[index], *textSource.payload.string);
+        _ZN3sce4Json5ValueD1Ev_nid_no_patch(&target);
+    }
+    for (Value* source : {&textSource, &arraySource, &objectSource}) _ZN3sce4Json5ValueD1Ev_nid_no_patch(source);
     _ZN3sce4Json5ValueD1Ev_nid_no_patch(value);
     auto* root = reinterpret_cast<RootParam*>(page + 128);
     _ZN3sce4Json9RootParamC1Ev_nid_no_patch(root);
@@ -663,6 +816,7 @@ int main() {
     CheckValueReaders(pages);
     CheckTextKey(pages);
     CheckSwap(pages);
+    CheckValueSetters(pages);
     CheckTrappedPage(pages);
     CHECK(_ZN3sce4Json11Initializer9terminateEv_nid_no_patch(&initializer) == 0);
     _ZN3sce4Json11InitializerD1Ev_nid_no_patch(&initializer);

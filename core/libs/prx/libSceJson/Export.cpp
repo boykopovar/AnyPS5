@@ -1773,27 +1773,37 @@ void APS5_VABI _ZN3sce4Json5Value3setEd_nid_no_patch(Value* self, double value) 
 APS5_EXPORT("BSmWDIkV4w4", _ZN3sce4Json5Value3setEd_nid_no_patch);
 
 void APS5_VABI _ZN3sce4Json5Value3setERKSbIcSt11char_traitsIcENS0_8StlAllocIcEEE_nid_no_patch(Value* self, const String* value) {
+    RequireGuestObject(self, __func__);
+    static_cast<void>(LoadGuestObject(value, __func__));
     SetString(*self, *value);
 }
 APS5_EXPORT("pcLFw6F9XHo", _ZN3sce4Json5Value3setERKSbIcSt11char_traitsIcENS0_8StlAllocIcEEE_nid_no_patch);
 
 void APS5_VABI _ZN3sce4Json5Value3setERKSt4listIS1_NS0_8StlAllocIS1_EEE_nid_no_patch(Value* self, const Array* value) {
+    RequireGuestObject(self, __func__);
+    static_cast<void>(LoadGuestObject(value, __func__));
     SetArray(*self, *value);
 }
 APS5_EXPORT("I8H3EdOu8cw", _ZN3sce4Json5Value3setERKSt4listIS1_NS0_8StlAllocIS1_EEE_nid_no_patch);
 
 void APS5_VABI _ZN3sce4Json5Value3setERKSt3mapISbIcSt11char_traitsIcENS0_8StlAllocIcEEES1_St4lessIS7_ENS5_ISt4pairIS7_S1_EEEE_nid_no_patch(Value* self, const Object* value) {
+    RequireGuestObject(self, __func__);
+    static_cast<void>(LoadGuestObject(value, __func__));
     SetObject(*self, *value);
 }
 APS5_EXPORT("kLzq1bVqeWg", _ZN3sce4Json5Value3setERKSt3mapISbIcSt11char_traitsIcENS0_8StlAllocIcEEES1_St4lessIS7_ENS5_ISt4pairIS7_S1_EEEE_nid_no_patch);
 
 void APS5_VABI _ZN3sce4Json5Value3setERKS1__nid_no_patch(Value* self, const Value* value) {
-    SetValue(*self, *value);
+    RequireGuestObject(self, __func__);
+    const Value localValue = LoadGuestObject(value, __func__);
+    SetValue(*self, localValue);
 }
 APS5_EXPORT("XL8+BUqjB1w", _ZN3sce4Json5Value3setERKS1__nid_no_patch);
 
 Value* APS5_VABI _ZN3sce4Json5ValueaSERKS1__nid_no_patch(Value* self, const Value* value) {
-    SetValue(*self, *value);
+    RequireGuestObject(self, __func__);
+    const Value localValue = LoadGuestObject(value, __func__);
+    SetValue(*self, localValue);
     return self;
 }
 APS5_EXPORT("4zrm6VrgIAw", _ZN3sce4Json5ValueaSERKS1__nid_no_patch);
