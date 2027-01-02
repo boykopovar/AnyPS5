@@ -606,10 +606,10 @@ struct PendingPair {
     std::uint64_t innerOffset;
     std::uint32_t innerExtent;
     TextureTileMode innerMode;
-    bool innerNewer;
-    bool outerSaved;
-    bool evicted;
-    bool guestWrites;
+    bool innerNewer = false;
+    bool outerSaved = false;
+    bool evicted = false;
+    bool guestWrites = false;
     std::uint32_t unusedRows = 0;
     bool innerSaved = false;
     bool guestWroteBefore = false;
@@ -1157,28 +1157,28 @@ int OverlappingPendingOrder(GuestSurface& surface, bool imported) {
     constexpr auto whole = TextureTileMode::kStandard64KB;
     constexpr auto small = TextureTileMode::kStandard4KB;
     constexpr std::array pairs{
-        PendingPair{"an older image over a whole unit", UnitBytes, Width, whole, false, false, false, false},
-        PendingPair{"an older image over a whole unit, stored at eviction", UnitBytes, Width, whole, false, false, true, false},
-        PendingPair{"an older image over a page", UnitBytes + 0x3000, 32, small, false, false, false, false},
-        PendingPair{"an older image over a unit with saved guest bytes", UnitBytes, Width, whole, false, true, false, false},
-        PendingPair{"an older image over a unit with saved guest bytes, stored at eviction", UnitBytes, Width, whole, false, true, true, false},
-        PendingPair{"a newer image over a whole unit", UnitBytes, Width, whole, true, false, false, false},
-        PendingPair{"a newer image over a page", UnitBytes + 0x3000, 32, small, true, false, false, false},
-        PendingPair{"a newer image over a page, stored at eviction", UnitBytes + 0x3000, 32, small, true, false, true, false},
-        PendingPair{"a newer image over a page of a unit with saved guest bytes", UnitBytes + 0x3000, 32, small, true, true, false, false},
-        PendingPair{"a newer image that leaves 4 KiB of its unit unused", UnitBytes, Width, whole, true, false, false, false, 8},
-        PendingPair{"a newer image that leaves 4 KiB of its unit unused, stored at eviction", UnitBytes, Width, whole, true, false, true, false, 8},
-        PendingPair{"a newer image that leaves 4 KiB of a unit with saved guest bytes unused", UnitBytes, Width, whole, true, true, false, false, 8},
-        PendingPair{"a newer image that leaves 1 KiB of its page unused", UnitBytes + 0x3000, 32, small, true, false, false, false, 8},
-        PendingPair{"a newer image with saved guest bytes that leaves 4 KiB of its unit unused", UnitBytes, Width, whole, true, false, false, false, 8, true},
-        PendingPair{"a newer image that leaves 4 KiB of its unit unused, over a guest write", UnitBytes, Width, whole, true, false, false, false, 8, false, true},
-        PendingPair{"a newer image that leaves a part of two of its tile blocks unused, over a guest write", UnitBytes, 64, small, true, false, false, false, 8, false, true, 0},
-        PendingPair{"a newer image that leaves 4 KiB of its unit unused and a guest write behind the older one's bytes", UnitBytes, Width, whole, true, false, false, true, 8},
-        PendingPair{"a newer image that leaves 4 KiB of its unit unused and a guest write during the older one's GPU copy", UnitBytes, Width, whole, true, false, false, true, 8, false, false, 0x2000, true},
-        PendingPair{"an older image that leaves 4 KiB of its unit unused", UnitBytes, Width, whole, false, false, false, false, 8},
-        PendingPair{"an older image over a whole unit with a guest write behind the stored bytes", UnitBytes, Width, whole, false, false, false, true},
-        PendingPair{"an older image over a unit with saved guest bytes and a guest write behind the stored bytes", UnitBytes, Width, whole, false, true, false, true},
-        PendingPair{"an older image over a unit with saved guest bytes and a guest write behind the older one's bytes", UnitBytes, Width, whole, false, true, false, true, 0, false, false, 0x2000, false, true},
+        PendingPair{.name = "an older image over a whole unit", .innerOffset = UnitBytes, .innerExtent = Width, .innerMode = whole},
+        PendingPair{.name = "an older image over a whole unit, stored at eviction", .innerOffset = UnitBytes, .innerExtent = Width, .innerMode = whole, .evicted = true},
+        PendingPair{.name = "an older image over a page", .innerOffset = UnitBytes + 0x3000, .innerExtent = 32, .innerMode = small},
+        PendingPair{.name = "an older image over a unit with saved guest bytes", .innerOffset = UnitBytes, .innerExtent = Width, .innerMode = whole, .outerSaved = true},
+        PendingPair{.name = "an older image over a unit with saved guest bytes, stored at eviction", .innerOffset = UnitBytes, .innerExtent = Width, .innerMode = whole, .outerSaved = true, .evicted = true},
+        PendingPair{.name = "a newer image over a whole unit", .innerOffset = UnitBytes, .innerExtent = Width, .innerMode = whole, .innerNewer = true},
+        PendingPair{.name = "a newer image over a page", .innerOffset = UnitBytes + 0x3000, .innerExtent = 32, .innerMode = small, .innerNewer = true},
+        PendingPair{.name = "a newer image over a page, stored at eviction", .innerOffset = UnitBytes + 0x3000, .innerExtent = 32, .innerMode = small, .innerNewer = true, .evicted = true},
+        PendingPair{.name = "a newer image over a page of a unit with saved guest bytes", .innerOffset = UnitBytes + 0x3000, .innerExtent = 32, .innerMode = small, .innerNewer = true, .outerSaved = true},
+        PendingPair{.name = "a newer image that leaves 4 KiB of its unit unused", .innerOffset = UnitBytes, .innerExtent = Width, .innerMode = whole, .innerNewer = true, .unusedRows = 8},
+        PendingPair{.name = "a newer image that leaves 4 KiB of its unit unused, stored at eviction", .innerOffset = UnitBytes, .innerExtent = Width, .innerMode = whole, .innerNewer = true, .evicted = true, .unusedRows = 8},
+        PendingPair{.name = "a newer image that leaves 4 KiB of a unit with saved guest bytes unused", .innerOffset = UnitBytes, .innerExtent = Width, .innerMode = whole, .innerNewer = true, .outerSaved = true, .unusedRows = 8},
+        PendingPair{.name = "a newer image that leaves 1 KiB of its page unused", .innerOffset = UnitBytes + 0x3000, .innerExtent = 32, .innerMode = small, .innerNewer = true, .unusedRows = 8},
+        PendingPair{.name = "a newer image with saved guest bytes that leaves 4 KiB of its unit unused", .innerOffset = UnitBytes, .innerExtent = Width, .innerMode = whole, .innerNewer = true, .unusedRows = 8, .innerSaved = true},
+        PendingPair{.name = "a newer image that leaves 4 KiB of its unit unused, over a guest write", .innerOffset = UnitBytes, .innerExtent = Width, .innerMode = whole, .innerNewer = true, .unusedRows = 8, .guestWroteBefore = true},
+        PendingPair{.name = "a newer image that leaves a part of two of its tile blocks unused, over a guest write", .innerOffset = UnitBytes, .innerExtent = 64, .innerMode = small, .innerNewer = true, .unusedRows = 8, .guestWroteBefore = true, .guestAt = 0},
+        PendingPair{.name = "a newer image that leaves 4 KiB of its unit unused and a guest write behind the older one's bytes", .innerOffset = UnitBytes, .innerExtent = Width, .innerMode = whole, .innerNewer = true, .guestWrites = true, .unusedRows = 8},
+        PendingPair{.name = "a newer image that leaves 4 KiB of its unit unused and a guest write during the older one's GPU copy", .innerOffset = UnitBytes, .innerExtent = Width, .innerMode = whole, .innerNewer = true, .guestWrites = true, .unusedRows = 8, .guestWritesInCopy = true},
+        PendingPair{.name = "an older image that leaves 4 KiB of its unit unused", .innerOffset = UnitBytes, .innerExtent = Width, .innerMode = whole, .unusedRows = 8},
+        PendingPair{.name = "an older image over a whole unit with a guest write behind the stored bytes", .innerOffset = UnitBytes, .innerExtent = Width, .innerMode = whole, .guestWrites = true},
+        PendingPair{.name = "an older image over a unit with saved guest bytes and a guest write behind the stored bytes", .innerOffset = UnitBytes, .innerExtent = Width, .innerMode = whole, .outerSaved = true, .guestWrites = true},
+        PendingPair{.name = "an older image over a unit with saved guest bytes and a guest write behind the older one's bytes", .innerOffset = UnitBytes, .innerExtent = Width, .innerMode = whole, .outerSaved = true, .guestWrites = true, .guestInOlderStore = true},
     };
     if (!imported) {
         for (const auto& queued : {QueuedRead{"stored by the read", true, false, false}, QueuedRead{"stored ahead of it", false, false, false}, QueuedRead{"stored ahead of it after a later write to another unit", false, true, false}, QueuedRead{"stored while it ends", false, false, true}, QueuedRead{"stored ahead of it over a part of the newer image", false, false, false, true}, QueuedRead{"stored ahead of it by a drawn rectangle", false, false, false, false, false, Width + 8u}, QueuedRead{"stored while it ends between two blocks", false, false, true, true, true}}) {
