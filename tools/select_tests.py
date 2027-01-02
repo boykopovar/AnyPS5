@@ -310,8 +310,10 @@ def load_graph(path):
         raise ValueError(f"{path}: test graph is nested too deeply") from error
     if not isinstance(graph, dict) or not isinstance(graph.get("tests"), dict) or not isinstance(graph.get("closures"), dict):
         raise ValueError(f"{path}: invalid test graph (expected tests and closures objects)")
-    fields = ("registered", "arguments", "sets", "requires", "depends")
+    fields = ("registered", "arguments", "sets", "requires", "depends", "cleanups")
     for name, test in graph["tests"].items():
+        if isinstance(test, dict):
+            test.setdefault("cleanups", [])
         if (not isinstance(name, str) or not isinstance(test, dict) or "target" not in test
                 or not (test["target"] is None or isinstance(test["target"], str))
                 or any(not isinstance(test.get(field), list)
@@ -376,7 +378,7 @@ def dump(build, out):
         inputs = {repo(a) for a in paths((test.get("command") or [])[1:])} - {None}
         inputs.update(path for target in arguments[test["name"]] & outputs for path in closures[target])
         entry = tests.setdefault(test["name"], {"registered": set(), "arguments": set(), "requires": set(),
-                                                  "sets": set(), "depends": set(),
+                                                  "sets": set(), "depends": set(), "cleanups": set(),
                                                   "target": build.target(test) if registrations[test["name"]] == 1 else None})
         entry["registered"].update(registered - {None})
         if registrations[test["name"]] > 1:
@@ -385,17 +387,20 @@ def dump(build, out):
         entry["requires"].update(props.get("FIXTURES_REQUIRED", []))
         entry["sets"].update(props.get("FIXTURES_SETUP", []))
         entry["depends"].update(props.get("DEPENDS", []))
+        entry["cleanups"].update(props.get("FIXTURES_CLEANUP", []))
     for entry in tests.values():
-        for field in ("registered", "arguments", "requires", "sets", "depends"):
+        for field in ("registered", "arguments", "requires", "sets", "depends", "cleanups"):
             entry[field] = sorted(entry[field])
     with open(out, "w", encoding="utf-8") as file:
         json.dump({"tests": tests, "closures": closures}, file)
     print(f"{len(tests)} tests, {len(closures)} build targets, {len(deps)} objects with header deps")
 
 
-def select(graph, changed, reasons=None):
+def select(graph, changed, reasons=None, details=None):
     full = [f for f in changed if FULL.search(f)]
     if full:
+        if details is not None:
+            details.update({"by_input": {}, "direct_tests": None, "transitive_tests": None})
         return None, full
     tests, closures = graph["tests"], {t: set(f) for t, f in graph["closures"].items()}
     files = set(changed)
@@ -428,6 +433,24 @@ def select(graph, changed, reasons=None):
                 reasons[name] += ["registration: " + path for path in sorted(files & set(test["registered"]))]
                 reasons[name] += ["directory: " + directory for directory in dirs
                                   if any(path.startswith(directory) for path in scope | set(test["registered"]))]
+    direct = set(picked)
+    if details is not None:
+        by_input = {path: {"direct": [], "directory_fallback": [], "unmatched": []} for path in changed}
+        for path in changed:
+            directory = path.rpartition("/")[0] + "/" if "/" in path else ""
+            path_ancestors = {path[:i] for i, char in enumerate(path) if char == "/"}
+            for name in sorted(direct):
+                test = tests[name]
+                scope = closures.get(test["target"], set()) | set(test["arguments"])
+                registered = set(test["registered"])
+                if path in scope or path in registered:
+                    by_input[path]["direct"].append(name)
+                elif (directory and directory in dirs and
+                      any(item.startswith(directory) for item in scope | registered)) or path_ancestors & set(test["arguments"]):
+                    by_input[path]["directory_fallback"].append(name)
+                elif test["target"] is None:
+                    by_input[path]["unmatched"].append(name)
+        details.update({"by_input": by_input, "direct_tests": sorted(direct)})
     setups, consumers = collections.defaultdict(set), collections.defaultdict(set)
     for name, test in tests.items():
         for fixture in test["sets"]:
@@ -439,11 +462,14 @@ def select(graph, changed, reasons=None):
         name = todo.pop()
         test = tests[name]
         for extra in set(test["depends"]).union(*(setups[f] for f in test["requires"]),
-                                               *(consumers[f] for f in test["sets"])):
+                                               *(consumers[f] for f in test["sets"]),
+                                               *(consumers[f] for f in test.get("cleanups", []))):
             if extra not in tests:
                 continue
             if reasons is not None:
-                if set(test["requires"]) & set(tests[extra]["sets"]):
+                if set(test.get("cleanups", [])) & set(tests[extra]["requires"]):
+                    kind = "fixture consumer of cleanup: "
+                elif set(test["requires"]) & set(tests[extra]["sets"]):
                     kind = "fixture setup for: "
                 elif set(test["sets"]) & set(tests[extra]["requires"]):
                     kind = "fixture consumer of: "
@@ -453,6 +479,8 @@ def select(graph, changed, reasons=None):
             if extra not in picked:
                 picked.add(extra)
                 todo.append(extra)
+    if details is not None:
+        details["transitive_tests"] = sorted(picked - direct)
     return picked, []
 
 
@@ -738,7 +766,7 @@ def main(argv=None):
     s.add_argument("build")
     s.add_argument("graph")
     s.add_argument("changed", help="file with newline-separated or Git -z NUL-separated changed paths")
-    e = sub.add_parser("explain", help="show selected tests, executable outputs and paths without exact graph matches offline; CTest may add fixtures")
+    e = sub.add_parser("explain", help="show direct file matches, transitive test additions and build outputs offline; CTest may add fixtures")
     e.add_argument("graph", type=Path)
     e.add_argument("changed", type=Path, help="file with newline-separated or Git -z NUL-separated changed paths")
     t = sub.add_parser("targets", help="print the build outputs that the tests matching a ctest regular expression, and the fixtures ctest adds to them, run")
@@ -808,12 +836,14 @@ def main(argv=None):
             graph = load_graph(args.graph)
             changed = changed_paths(args.changed)
             reasons = {}
-            picked, full = select(graph, changed, reasons)
+            details = {}
+            picked, full = select(graph, changed, reasons, details)
         except (OSError, ValueError) as error:
             parser.error(str(error))
         write_output(json.dumps({**selection_details(graph, changed, picked),
                                  "tests": sorted(picked) if picked is not None else None,
-                                 "full_run_paths": full, "reasons": {name: sorted(set(why)) for name, why in reasons.items()}},
+                                 "full_run_paths": full, "reasons": {name: sorted(set(why)) for name, why in reasons.items()},
+                                 **details},
                                 indent=2, sort_keys=True) + "\n")
         return 0
     try:
