@@ -73,7 +73,7 @@ static std::int64_t Receive(int call, int descriptor, int flags) {
     if (call == 1) return g_net ? sceNetRecvfrom(descriptor, received.data(), received.size(), flags, nullptr, nullptr)
         : recvfrom_nid_postfix(descriptor, received.data(), received.size(), flags, nullptr, nullptr);
     if (g_net) {
-        NetIovec part{received.data(), static_cast<int>(received.size())};
+        NetIovec part{received.data(), received.size()};
         NetMsghdr message{nullptr, 0, &part, 1, nullptr, 0, 0};
         return sceNetRecvmsg(descriptor, &message, flags);
     }
