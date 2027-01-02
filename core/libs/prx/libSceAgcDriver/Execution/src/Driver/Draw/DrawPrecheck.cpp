@@ -17,6 +17,8 @@ namespace AgcDriver::DriverDetail {
 namespace {
 
 bool indirectRecordsDraw(const Pm4::DrawParameters::IndirectDraw& indirect) {
+    Graphics::FlushGpuWritesAtEveryView(indirect.arguments, static_cast<std::size_t>(indirect.RangeBytes()));
+    if (indirect.countIndirect) Graphics::FlushGpuWritesAtEveryView(indirect.countAddress, sizeof(std::uint32_t));
     const auto count = std::min(indirect.countIndirect ? Pm4::ReadDrawCount(indirect) : indirect.count, indirect.count);
     for (std::uint32_t record = 0; record < count; ++record) {
         const auto arguments = Pm4::ReadDrawArguments(indirect, record);
@@ -125,7 +127,7 @@ std::optional<DrawVerdict> Driver::precheckDraw(const QueueState& queue, const S
     if (!metadata) expand = Graphics::DecodeDepthExpandPass(queue);
     if (metadata || expand) {
         require(!metadata || !drawParameters.indirect, "indirect CB metadata passes are unsupported");
-        if (!drawParameters.indirect && (drawParameters.indexCount == 0 || drawParameters.instanceCount == 0)) return DrawVerdict::Nothing;
+        if (!drawParameters.indirect && (drawParameters.GuestIndexCount() == 0 || drawParameters.instanceCount == 0)) return DrawVerdict::Nothing;
         if (metadata && DrawPipeline::Active() && DrawPipeline::MetadataPassesPipelined() && deferredLabels().labels.empty()) {
             auto writes = Graphics::PipelinedColorMetadataPassWrites(*metadata);
             const auto localDevice = device.Load();

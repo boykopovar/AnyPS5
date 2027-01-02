@@ -2,7 +2,7 @@
 
 ## change [sceNetResolverGetError]
 
-- [sceNetResolverGetError](../../../core/libs/prx/libSceNet/Export.cpp) (libSceNet) - a null output returns `EINVAL`, and an unknown resolver `EBADF` with the output untouched, as a PS5 (firmware 11.60, payload process, two runs) answered with 0x80410116 and 0x80410109. A status pointer to the unmapped address 0x10 raised signal 11 there; AnyPS5 returns `EFAULT` through a checked guest write instead of crashing the host. Other unwritable addresses and a title process were not measured.
+- [sceNetResolverGetError](../../../core/libs/prx/libSceNet/Export.cpp) (libSceNet) - a null output returns `EINVAL`, and an unknown resolver `EBADF` with the output untouched, as a PS5 (firmware 11.60, payload process, two runs) answered with 0x80410116 and 0x80410109. A status pointer to the unmapped address 0x10 raised signal 11 there; AnyPS5 calls `GuestFault_nid_no_patch` when the status output is unwritable (leaving a page-straddling prefix untouched). Other unwritable addresses and a title process were not measured.
 
 ## change [sceNetResolverCreate]
 

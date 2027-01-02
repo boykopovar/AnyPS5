@@ -1,10 +1,23 @@
 """The run report docs must describe the switch, where the file goes and what the system fields and the privacy filter do."""
+import json
 from pathlib import Path
+import sys
 import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from run_report_summary import render
 
 ROOT = Path(__file__).resolve().parents[2]
 RUN_REPORT = ROOT / "docs/user/run-report.md"
 USAGE = ROOT / "docs/user/USAGE.md"
+
+
+def report(name):
+    return json.loads((ROOT / "docs/run-report-fixtures" / name).read_text(encoding="utf-8"))
+
+
+def summary_line(data, label):
+    return next(line for line in render(data).splitlines() if line.startswith(label + ":"))
 
 
 def rows(text):
@@ -17,6 +30,26 @@ def rows(text):
 
 
 class DocsTests(unittest.TestCase):
+    def test_documented_summary_lines(self):
+        text = RUN_REPORT.read_text(encoding="utf-8")
+        for name, label in (("stop-none.json", "Progress"),
+                            ("stop-none.json", "Rendering"),
+                            ("zero-present.json", "Rendering"),
+                            ("missing-metadata-gpu.json", "Rendering"),
+                            ("missing-metadata-gpu.json", "Shaders"),
+                            ("killed-recovered.json", "Result")):
+            with self.subTest(name=name, label=label):
+                line = summary_line(report(name), label)
+                self.assertIn(f"`{line}`", text)
+
+        data = report("missing-metadata-gpu.json")
+        data["coverage"]["shaders"] = False
+        self.assertIn(f"`{summary_line(data, 'Shaders')}`", text)
+
+    def test_missing_summary_lines(self):
+        self.assertNotIn("Build:", render(report("missing-metadata-gpu.json")))
+        self.assertNotIn("Frame times:", render(report("stop-none.json")))
+
     def test_every_system_has_a_row_in_both_docs(self):
         for path in (RUN_REPORT, USAGE):
             self.assertEqual(sorted(rows(path.read_text(encoding="utf-8"))), ["Linux", "Windows", "macOS"], path.name)

@@ -7,9 +7,8 @@
 
 namespace NKWebKit::WebCoreAbi {
 
-struct LegacyOptionalInt32 {
-    bool engaged;
-    std::int32_t value;
+struct alignas(4) LegacyOptionalInt32 {
+    std::uint8_t bytes[8];
 };
 
 struct LegacyResourceRequestBase {
@@ -34,10 +33,11 @@ struct LegacyResourceRequestBase {
     mutable bool platformRequestBodyUpdated : 1;
     bool hiddenFromInspector : 1;
     bool isTopSite : 1;
+    bool isAppInitiated : 1;
 };
 
 static_assert(sizeof(LegacyOptionalInt32) == 8);
-static_assert(offsetof(LegacyOptionalInt32, value) == 4);
+static_assert(alignof(LegacyOptionalInt32) == 4);
 static_assert(sizeof(LegacyResourceRequestBase) == 184);
 static_assert(offsetof(LegacyResourceRequestBase, url) == 0);
 static_assert(offsetof(LegacyResourceRequestBase, timeoutInterval) == 40);

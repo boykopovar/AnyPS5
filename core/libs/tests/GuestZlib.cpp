@@ -274,6 +274,25 @@ int main() {
     }
     std::uint64_t completed = 0;
     std::uint32_t timeout = 0;
+    std::array<std::uint64_t, 257> pending{};
+    for (std::size_t i = 0; i < pending.size(); ++i) {
+        if (i == 128) {
+            for (std::size_t j = 0; j < 65; ++j) {
+                Require(sceZlibWaitForDone(&completed, &timeout) == 0);
+                Require(completed == pending[j]);
+            }
+            Require(sceZlibInflate(compressed.data(), compressed.size(), output + 1, 8192, &id) == static_cast<std::int32_t>(0x81120016));
+        }
+        const auto& stream = i % 2 == 0 ? compressed : badHeader;
+        Require(sceZlibInflate(stream.data(), stream.size(), output, 8192, &pending[i]) == 0);
+    }
+    for (std::size_t i = 65; i < pending.size(); ++i) {
+        Require(sceZlibWaitForDone(&completed, &timeout) == 0);
+        Require(completed == pending[i]);
+        Require(sceZlibGetResult(completed, &produced, &status) == 0);
+        Require(status == (i % 2 == 0 ? 0 : static_cast<std::int32_t>(0x811200FF)));
+    }
+    Require(sceZlibWaitForDone(&completed, &timeout) == static_cast<std::int32_t>(0x81120027));
     Require(sceZlibInflate(compressed.data(), compressed.size(), output, 8192, &id) == 0);
     Require(sceZlibWaitForDone(&completed, &timeout) == 0);
     Require(completed == id);
@@ -335,6 +354,8 @@ int main() {
     Require(sceZlibFinalize() == 0);
     Require(sceZlibInitialize(nullptr, 0) == 0);
     Require(sceZlibGetResult(id, &produced, &status) == static_cast<std::int32_t>(0x81120002));
+    timeout = 0;
+    Require(sceZlibWaitForDone(&completed, &timeout) == static_cast<std::int32_t>(0x81120027));
     Require(sceZlibFinalize() == 0);
     Require(sceZlibFinalize() == static_cast<std::int32_t>(0x81120032));
     Require(sceZlibInflate(nullptr, 0, nullptr, 0, nullptr) == static_cast<std::int32_t>(0x81120032));

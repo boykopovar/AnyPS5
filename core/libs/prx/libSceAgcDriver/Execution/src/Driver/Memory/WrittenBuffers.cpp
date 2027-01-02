@@ -27,11 +27,47 @@ void visitWrittenBuffers(const ShaderRecompiler::RecompileResult& compiled, TVis
             const auto words = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(element) * 4, 4);
             const ShaderRecompiler::ShaderBufferResource descriptor{{words[0], words[1], words[2], words[3]}};
             const auto base = descriptor.Base48();
-            const auto size = descriptor.Type() == 3u ? static_cast<std::uint64_t>(descriptor.NumRecords()) : descriptor.GetSize();
+            const auto size = descriptor.Type() == 3u ? static_cast<std::uint64_t>(descriptor.NumRecords()) : descriptor.BoundBytes();
             if (base == 0 || size == 0) continue;
-            visit(element, base, base + size, element < binding.bufferAtomic.size() && binding.bufferAtomic[element]);
+            visit(element, base & ~std::uint64_t{3}, (base + size + 3) & ~std::uint64_t{3}, element < binding.bufferAtomic.size() && binding.bufferAtomic[element]);
         }
     }
+}
+
+std::vector<std::pair<std::uint64_t, std::uint64_t>> dispatchWrites(const ShaderRecompiler::RecompileResult& compiled, bool& bounded, bool skipUndecodable) {
+    bounded = true;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+    constexpr std::uint64_t UnknownImageBytes = 64ull * 1024 * 1024;
+    for (const auto& binding : compiled.bindings) {
+        if (binding.role == ShaderRecompiler::DescriptorRole::BdaPagetable && Graphics::ProgramStoresThroughAddresses(compiled)) bounded = false;
+        if (binding.role == ShaderRecompiler::DescriptorRole::Gds) ranges.emplace_back(Pm4::GdsAddress(), Pm4::GdsAddress() + Pm4::GdsBytes);
+        if (binding.role != ShaderRecompiler::DescriptorRole::GuestImages || binding.kind != ShaderRecompiler::DescriptorKind::StorageImage) continue;
+        for (std::uint32_t element = 0; element < binding.count; ++element) {
+            const bool written = element >= binding.imageWritten.size() || binding.imageWritten[element];
+            if (!written) continue;
+            if (binding.guestDescriptor.size() < (static_cast<std::size_t>(element) + 1) * 8) {
+                bounded = false;
+                continue;
+            }
+            const auto words = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(element) * 8, 8);
+            if (Graphics::IsNullTextureResource(words)) continue;
+            try {
+                const auto resource = Graphics::DecodeTextureResource(words);
+                const auto surfaceBytes = Graphics::SurfaceGuestBytes(resource);
+                ranges.emplace_back(resource.baseAddress, resource.baseAddress + (surfaceBytes != 0 ? surfaceBytes : UnknownImageBytes));
+                if (resource.dccAddress != 0) ranges.emplace_back(resource.dccAddress, resource.dccAddress + (surfaceBytes != 0 ? surfaceBytes / 256 + 1 : UnknownImageBytes));
+            } catch (const std::runtime_error&) {
+                if (!skipUndecodable) throw;
+                bounded = false;
+            }
+        }
+    }
+    visitWrittenBuffers(compiled, [&](std::uint32_t, std::uint64_t begin, std::uint64_t end, bool) { ranges.emplace_back(begin, end); });
+    return ranges;
+}
+
+bool overlaps(const SkippedWrites::Ranges& ranges, const SkippedWrites::Range& range) {
+    return std::ranges::any_of(ranges, [&](const auto& entry) { return entry.first < range.second && range.first < entry.second; });
 }
 
 }
@@ -54,30 +90,95 @@ void Driver::noteWrittenBuffers(std::uint64_t program, std::uint32_t queue, cons
 }
 
 std::vector<std::pair<std::uint64_t, std::uint64_t>> DispatchWriteRanges(const ShaderRecompiler::RecompileResult& compiled, bool& bounded) {
-    bounded = true;
+    return dispatchWrites(compiled, bounded, false);
+}
+
+std::vector<std::pair<std::uint64_t, std::uint64_t>> LocatedDispatchWriteRanges(const ShaderRecompiler::RecompileResult& compiled) {
+    bool bounded = true;
+    return dispatchWrites(compiled, bounded, true);
+}
+
+std::vector<std::pair<std::uint64_t, std::uint64_t>> DispatchReadRanges(const ShaderRecompiler::RecompileResult& compiled) {
     std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
-    constexpr std::uint64_t UnknownImageBytes = 64ull * 1024 * 1024;
     for (const auto& binding : compiled.bindings) {
-        if (binding.role == ShaderRecompiler::DescriptorRole::BdaPagetable && Graphics::ProgramStoresThroughAddresses(compiled)) bounded = false;
-        if (binding.role == ShaderRecompiler::DescriptorRole::Gds) ranges.emplace_back(Pm4::GdsAddress(), Pm4::GdsAddress() + Pm4::GdsBytes);
-        if (binding.role != ShaderRecompiler::DescriptorRole::GuestImages || binding.kind != ShaderRecompiler::DescriptorKind::StorageImage) continue;
         for (std::uint32_t element = 0; element < binding.count; ++element) {
-            const bool written = element >= binding.imageWritten.size() || binding.imageWritten[element];
-            if (!written) continue;
-            if (binding.guestDescriptor.size() < (static_cast<std::size_t>(element) + 1) * 8) {
-                bounded = false;
-                continue;
+            if (binding.role == ShaderRecompiler::DescriptorRole::GuestBuffers) {
+                if (binding.guestDescriptor.size() < (static_cast<std::size_t>(element) + 1) * 4) break;
+                const auto* words = binding.guestDescriptor.data() + static_cast<std::size_t>(element) * 4;
+                const ShaderRecompiler::ShaderBufferResource descriptor{{words[0], words[1], words[2], words[3]}};
+                const auto bytes = Graphics::ShaderResources::GuestBufferBytes(binding, element);
+                if (descriptor.Base48() != 0 && bytes != 0) ranges.emplace_back(descriptor.Base48(), descriptor.Base48() + bytes);
+            } else if (binding.role == ShaderRecompiler::DescriptorRole::GuestImages) {
+                if (binding.guestDescriptor.size() < (static_cast<std::size_t>(element) + 1) * 8) break;
+                const auto words = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(element) * 8, 8);
+                const bool sampled = binding.kind == ShaderRecompiler::DescriptorKind::SampledImage;
+                if (sampled ? Graphics::IsNullSampledTextureResource(words) : Graphics::IsNullTextureResource(words)) continue;
+                try {
+                    const auto resource = Graphics::DecodeTextureResource(words);
+                    ranges.emplace_back(resource.baseAddress, resource.baseAddress + std::max<std::uint64_t>(Graphics::SurfaceGuestBytes(resource), 1u));
+                } catch (const std::runtime_error&) {
+                }
             }
-            const auto words = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(element) * 8, 8);
-            if (Graphics::IsNullTextureResource(words)) continue;
-            const auto resource = Graphics::DecodeTextureResource(words);
-            const auto surfaceBytes = Graphics::SurfaceGuestBytes(resource);
-            ranges.emplace_back(resource.baseAddress, resource.baseAddress + (surfaceBytes != 0 ? surfaceBytes : UnknownImageBytes));
-            if (resource.dccAddress != 0) ranges.emplace_back(resource.dccAddress, resource.dccAddress + (surfaceBytes != 0 ? surfaceBytes / 256 + 1 : UnknownImageBytes));
         }
     }
-    visitWrittenBuffers(compiled, [&](std::uint32_t, std::uint64_t begin, std::uint64_t end, bool) { ranges.emplace_back(begin, end); });
     return ranges;
+}
+
+void SkippedWrites::expire(std::uint64_t frame) {
+    std::erase_if(writes, [&](const auto& entry) { return entry.second.frame < frame; });
+}
+
+void SkippedWrites::Note(std::uint64_t program, const Ranges& ranges, std::uint64_t frame, const std::optional<Missing>& missing) {
+    if (ranges.empty()) return;
+    std::lock_guard lock(mutex);
+    expire(frame);
+    ++noted;
+    for (const auto& range : ranges) {
+        auto& skipped = writes.try_emplace({program, range}, Skipped{noted, frame, std::nullopt, false}).first->second;
+        skipped.frame = frame;
+        skipped.awaited = missing ? std::optional(missing->output) : std::nullopt;
+        skipped.waited = missing && !missing->building;
+    }
+    any.store(true, std::memory_order_release);
+}
+
+void SkippedWrites::Forget(std::uint64_t program, const Ranges& written) {
+    if (Empty()) return;
+    std::lock_guard lock(mutex);
+    std::erase_if(writes, [&](const auto& entry) {
+        const auto& [writer, output] = entry.first;
+        return writer == program && std::ranges::any_of(written, [&](const auto& range) { return range.first <= output.first && output.second <= range.second; });
+    });
+    any.store(!writes.empty(), std::memory_order_release);
+}
+
+SkippedWrites::Hold SkippedWrites::holds(const Output& output, std::uint64_t reader, const Ranges& written) const {
+    const auto own = [&](const Output& candidate) { return candidate.first == reader && overlaps(written, candidate.second); };
+    if (own(output)) return Hold::None;
+    auto entry = writes.find(output);
+    auto oldest = entry->second.order;
+    for (auto steps = writes.size(); steps != 0; --steps) {
+        if (!entry->second.awaited) return Hold::Building;
+        entry = writes.find(*entry->second.awaited);
+        if (entry == writes.end()) return Hold::Turn;
+        if (own(entry->first)) return oldest < entry->second.order ? Hold::Turn : Hold::None;
+        oldest = std::min(oldest, entry->second.order);
+    }
+    return Hold::Turn;
+}
+
+std::optional<SkippedWrites::Missing> SkippedWrites::Writer(std::uint64_t reader, const Ranges& reads, const Ranges& written, std::uint64_t frame) {
+    if (Empty()) return std::nullopt;
+    std::lock_guard lock(mutex);
+    expire(frame);
+    any.store(!writes.empty(), std::memory_order_release);
+    const bool waited = std::ranges::any_of(writes, [&](const auto& entry) { return entry.second.waited && entry.first.first == reader && overlaps(written, entry.first.second); });
+    for (const auto& [output, skipped] : writes) {
+        if (!overlaps(reads, output.second)) continue;
+        const auto hold = holds(output, reader, written);
+        if (hold == Hold::Building || (hold == Hold::Turn && !waited)) return Missing{output, skipped.frame, hold == Hold::Building};
+    }
+    return std::nullopt;
 }
 
 void Driver::noteForeignWriter(std::uint64_t begin, std::uint64_t end, std::uint32_t queue) {
@@ -147,6 +248,8 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> DrawWriteRanges(const Graph
     for (const auto& color : graphics.colors) addColor(color);
     if (graphics.depth) {
         const auto& depth = *graphics.depth;
+        const auto htileBytes = Graphics::HtileMetadataBytes(depth.extent);
+        add(depth.htileAddress, std::max(depth.htileSlicePitch, htileBytes) * (depth.layers - 1u) + htileBytes);
         if (exact && depth.extent.width != 0 && depth.extent.height != 0) {
             const bool d16 = depth.format == VK_FORMAT_D16_UNORM || depth.format == VK_FORMAT_D16_UNORM_S8_UINT;
             const auto addPlane = [&](std::uint64_t address, std::uint32_t bytesPerTexel, std::uint64_t slicePitch) {
@@ -176,7 +279,7 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> QueuedDrawReadRanges(const 
         if (begin == 0 || bytes == 0 || bytes > std::numeric_limits<std::uint64_t>::max() - begin) return;
         ranges.emplace_back(begin, begin + bytes);
     };
-    if (draw.indexed && draw.indexSize != 0 && draw.indexCount != 0) add(draw.indexAddress, static_cast<std::uint64_t>(draw.indexCount) * draw.indexSize);
+    if (draw.indexed && draw.indexSize != 0 && draw.indexCount != 0) add(draw.indexAddress, static_cast<std::uint64_t>(draw.GuestIndexCount()) * draw.indexSize);
     if (draw.indirect) {
         add(draw.indirect->arguments, std::max<std::uint64_t>(draw.indirect->RangeBytes(), draw.indirect->recordBytes));
         if (draw.indirect->countIndirect) add(draw.indirect->countAddress, 4);
@@ -189,7 +292,9 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> QueuedDrawReadRanges(const 
             for (std::uint32_t element = 0; element < binding.count; ++element) {
                 const auto* words = binding.guestDescriptor.data() + static_cast<std::size_t>(element) * 4u;
                 const ShaderRecompiler::ShaderBufferResource descriptor{{words[0], words[1], words[2], words[3]}};
-                add(descriptor.Base48(), Graphics::ShaderResources::GuestBufferBytes(binding, element));
+                const auto base = descriptor.Base48();
+                const auto bytes = Graphics::ShaderResources::GuestBufferBytes(binding, element);
+                if (bytes != 0) add(base & ~std::uint64_t{3}, (base % 4 + bytes + 3) & ~std::uint64_t{3});
             }
         }
     }

@@ -209,16 +209,65 @@ void testPackets() {
 void testNop() {
     Storage storage;
     storage.words.fill(0xdeadbeefu);
-    auto* single = sceAgcSetNop(&storage.buffer, 1);
-    auto* pair = sceAgcSetNop(&storage.buffer, 2);
-    auto* triple = sceAgcSetNop(&storage.buffer, 3);
+    auto* single = sceAgcCbNop_nid_postfix(&storage.buffer, 1);
+    auto* pair = sceAgcCbNop_nid_postfix(&storage.buffer, 2);
+    auto* triple = sceAgcCbNop_nid_postfix(&storage.buffer, 3);
     const std::array<std::uint32_t, 7> expected{0xffff1000u, 0xc0001000u, 0, 0xc0011000u, 0, 0, 0xdeadbeefu};
     check(single == storage.words.data() && pair == single + 1 && triple == pair + 2, "incorrect NOP placement");
     check(std::equal(expected.begin(), expected.end(), storage.words.begin()), "incorrect NOP packet");
     check(storage.buffer.cursor_up == storage.words.data() + 6, "incorrect NOP cursor advance");
-    expectFailure([&] { sceAgcSetNop(&storage.buffer, 0); });
-    expectFailure([&] { sceAgcSetNop(&storage.buffer, 0x4002u); });
+    expectFailure([&] { sceAgcCbNop_nid_postfix(&storage.buffer, 0); });
+    expectFailure([&] { sceAgcCbNop_nid_postfix(&storage.buffer, 0x4002u); });
     check(storage.buffer.cursor_up == storage.words.data() + 6, "invalid NOP advanced the cursor");
+
+    auto* packet = storage.words.data() + 8;
+    const auto* savedCursor = storage.buffer.cursor_up;
+    for (const auto header : {0xffff1000u, 0xffff1001u, 0xc0001200u, 0xc0001201u, 0xc0012d00u, 0xc0023f01u, 0xc0032200u, 0xc0043701u, 0xc004105cu, 0xfffe2200u, 0xfffe2201u}) {
+        *packet = header;
+        packet[1] = 0x68750777u;
+        const auto dwords = sceAgcGetPacketSize(packet);
+        auto expectedWords = storage.words;
+        expectedWords[8] = (dwords == 1u ? 0xffff1000u : Agc::Command::Header(0x10u, dwords)) | (header & 1u);
+        if (dwords > 1u) {
+            expectedWords[9] = 0u;
+        }
+        check(sceAgcSetNop(packet) == 0, "in-place NOP returned an error");
+        check(sceAgcGetPacketSize(packet) == dwords && storage.words == expectedWords, "in-place NOP changed packet size or payload");
+        check(storage.buffer.cursor_up == savedCursor, "in-place NOP advanced the cursor");
+    }
+
+    for (const auto emitCondExec : {sceAgcDcbCondExec, sceAgcAcbCondExec}) {
+        for (const auto address : {std::uintptr_t{0x1068740000ull}, std::uintptr_t{0x1068750000ull}, std::uintptr_t{0x106875fffcull}, std::uintptr_t{0x1068760000ull}}) {
+            Storage condStorage;
+            condStorage.words.fill(0xa5a5a5a5u);
+            const auto* condition = reinterpret_cast<const volatile std::uint32_t*>(address);
+            auto* condExec = emitCondExec(&condStorage.buffer, condition, 0);
+            const auto* end = condStorage.buffer.cursor_up;
+            auto* after = sceAgcDcbClearState(&condStorage.buffer, 2);
+            const auto* finalCursor = condStorage.buffer.cursor_up;
+            auto expectedCond = condStorage.words;
+            expectedCond[0] = 0xc0031000u;
+            expectedCond[1] = 0u;
+            const auto setNopWithTrailingRegister = reinterpret_cast<int (APS5_VABI*)(std::uint32_t*, const std::uint32_t*)>(sceAgcSetNop);
+            check(condExec[0] == 0xc0032200u && condExec[1] == static_cast<std::uint32_t>(address) && end == condExec + 5 && after == condExec + 5, "unexpected empty COND_EXEC layout");
+            check(setNopWithTrailingRegister(condExec, end) == 0, "empty COND_EXEC in-place NOP failed");
+            check(sceAgcGetPacketSize(condExec) == 5 && condStorage.words == expectedCond && condStorage.buffer.cursor_up == finalCursor,
+                "empty COND_EXEC in-place NOP has unexpected contents, size or cursor");
+        }
+    }
+
+    for (const auto invalidHeader : {0u, 0x40001000u, 0x80000000u, 0xffff2200u, 0xffff2201u, 0xffff1002u}) {
+        *packet = invalidHeader;
+        const auto before = storage.words;
+        expectFailure([&] { sceAgcSetNop(packet); });
+        check(storage.words == before && storage.buffer.cursor_up == savedCursor, "rejected in-place NOP modified packet memory");
+    }
+    expectFailure([] { sceAgcSetNop(nullptr); });
+    expectFailure([&] { sceAgcSetNop(reinterpret_cast<std::uint32_t*>(reinterpret_cast<unsigned char*>(packet) + 1)); });
+    expectFailure([] { sceAgcSetNop(reinterpret_cast<std::uint32_t*>(std::uintptr_t{0x10})); });
+    static const std::array<std::uint32_t, 2> readOnlyPacket{0xc0032200u, 0x68750000u};
+    expectFailure([] { sceAgcSetNop(const_cast<std::uint32_t*>(readOnlyPacket.data())); });
+    check(readOnlyPacket[0] == 0xc0032200u && readOnlyPacket[1] == 0x68750000u, "in-place NOP modified a read-only packet");
 }
 
 void testClearState() {
@@ -312,6 +361,31 @@ void testMeasuredMultiDraws() {
     const auto before = refused.words;
     expectFailure([&] { sceAgcDcbDrawIndirectMulti(&refused.buffer, 0, 1, 8, nullptr, 16, 0); });
     check(refused.words == before && refused.buffer.cursor_up == refused.words.data(), "refused indirect multi draw modified the buffer");
+}
+
+void testMultiDrawStartIndex() {
+    struct Case {
+        std::uint64_t modifier;
+        std::uint32_t vertexAndStart;
+        std::uint32_t instance;
+        std::uint32_t control;
+    };
+    const auto* count = reinterpret_cast<const volatile void*>(std::uintptr_t{0x200014800u});
+    const auto packet = [&](std::uint32_t opcode, std::uint32_t tag, const Case& item, std::uint32_t initiator) {
+        return std::array<std::uint32_t, 16>{0xc0017904u, 0x342u, tag, 0xc0080000u | (opcode << 8u), 0x100u, item.vertexAndStart, item.instance, item.control, 7u, 0x14800u, 2u, 0x10u, initiator, 0xc0017904u, 0x342u, 0xc6000000u};
+    };
+    for (const auto& item : std::array<Case, 6>{{{0, 0x280u, 0x280u, 0x280u}, {1, 0x8cu, 0x280u, 0x280u}, {2, 0x008c0280u, 0x280u, 0x10000280u}, {3, 0x008c008cu, 0x280u, 0x10000280u}, {4, 0x280u, 0x8cu, 0x280u}, {8, 0x280u, 0x280u, 0x8000008cu}}}) {
+        Storage storage;
+        const auto expected = packet(0x38u, 0xc6000005u, item, 0);
+        const auto* built = sceAgcDcbDrawIndexIndirectMulti(&storage.buffer, 0x100, 0x22222222u, 7, count, 0x10, item.modifier);
+        check(built == storage.words.data() && std::equal(expected.begin(), expected.end(), built), ("indexed indirect multi draw with modifier " + std::to_string(item.modifier) + " differs from the console's packet").c_str());
+    }
+    for (const auto& item : std::array<Case, 4>{{{2, 0x280u, 0x280u, 0x280u}, {3, 0x8cu, 0x280u, 0x280u}, {4, 0x280u, 0x8cu, 0x280u}, {8, 0x280u, 0x280u, 0x8000008cu}}}) {
+        Storage storage;
+        const auto expected = packet(0x2cu, 0xc6000008u, item, 2);
+        const auto* built = sceAgcDcbDrawIndirectMulti(&storage.buffer, 0x100, 0x22222222u, 7, count, 0x10, item.modifier);
+        check(built == storage.words.data() && std::equal(expected.begin(), expected.end(), built), ("indirect multi draw with modifier " + std::to_string(item.modifier) + " differs from the console's packet").c_str());
+    }
 }
 
 void testOddCountSelectors() {
@@ -575,6 +649,20 @@ void testMarkerSpans() {
     expectFailure([] { sceAgcAcbPushMarker(nullptr, reinterpret_cast<const char*>(std::uintptr_t{0x10}), 0); });
     expectFailure([] { sceAgcDcbSetMarkerSpan(nullptr, "frame", 5, 0); });
     expectFailure([&] { sceAgcDcbPushMarkerSpan(&dcb.buffer, nullptr, 4, 0); });
+
+    const auto* unreadable = reinterpret_cast<const char*>(std::uintptr_t{0x10});
+    const auto dcbBefore = dcb.words;
+    const auto acbBefore = acb.words;
+    expectFailure([&] { sceAgcDcbPushMarker(&dcb.buffer, unreadable, 0); });
+    expectFailure([&] { sceAgcDcbSetMarker(&dcb.buffer, unreadable, 0); });
+    expectFailure([&] { sceAgcDcbPushMarkerSpan(&dcb.buffer, unreadable, 4, 0); });
+    expectFailure([&] { sceAgcDcbSetMarkerSpan(&dcb.buffer, unreadable, 4, 0); });
+    expectFailure([&] { sceAgcAcbPushMarker(&acb.buffer, unreadable, 0); });
+    expectFailure([&] { sceAgcAcbSetMarker(&acb.buffer, unreadable, 0); });
+    expectFailure([&] { sceAgcAcbPushMarkerSpan(&acb.buffer, unreadable, 4, 0); });
+    expectFailure([&] { sceAgcAcbSetMarkerSpan(&acb.buffer, unreadable, 4, 0); });
+    check(dcb.words == dcbBefore && dcb.buffer.cursor_up == dcb.words.data() + 12, "an unreadable DCB marker text changed the command buffer");
+    check(acb.words == acbBefore && acb.buffer.cursor_up == acb.words.data() + 12, "an unreadable ACB marker text changed the command buffer");
 }
 
 void testEndOfPipeAddressPatch() {
@@ -1313,6 +1401,7 @@ void testPredicatedPatches() {
     patchBoth("indirect registers", [](CommandBuffer* buffer) { sceAgcDcbSetShRegistersIndirect(buffer, reinterpret_cast<const ShaderRegister*>(target.data()), 1); }, [](std::uint32_t* packet) { return sceAgcSetShRegIndirectPatchSetNumRegisters(packet, 2); });
     patchBoth("RELEASE_MEM", [](CommandBuffer* buffer) { sceAgcCbReleaseMem(buffer, 0x28, 0, 1, 0, reinterpret_cast<const Label*>(target.data()), 2, 1, 0, 0, 0, 0); }, [](std::uint32_t* packet) { return sceAgcQueueEndOfPipeActionPatchData(packet, 9); });
     patchBoth("REWIND", [](CommandBuffer* buffer) { sceAgcDcbRewind(buffer, 0); }, [](std::uint32_t* packet) { return sceAgcRewindPatchSetRewindState(packet, 1); });
+    patchBoth("NOP", [](CommandBuffer* buffer) { sceAgcDcbClearState(buffer, 1); }, [](std::uint32_t* packet) { return sceAgcSetNop(packet); });
 }
 
 void testEndOfPipePatches() {
@@ -1896,6 +1985,7 @@ int main(int argc, char** argv) {
         testClearState();
         testIndexedIndirectDraws();
     testMeasuredMultiDraws();
+    testMultiDrawStartIndex();
     testOddCountSelectors();
         testTagHeaders();
         testWaitConsoleArguments();

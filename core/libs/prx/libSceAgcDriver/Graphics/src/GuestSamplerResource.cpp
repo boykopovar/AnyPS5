@@ -82,7 +82,6 @@ GuestSamplerResource decodeSamplerResource(std::span<const std::uint32_t> words,
     const auto depthCompareFunc = (words[0] >> 12u) & 0x7u;
     const auto forceUnormCoords = ((words[0] >> 15u) & 0x1u) != 0;
     const auto anisoThreshold = (words[0] >> 16u) & 0x7u;
-    const auto mcCoordTrunc = ((words[0] >> 19u) & 0x1u) != 0;
     const auto forceSrgb = ((words[0] >> 20u) & 0x1u) != 0;
     const auto anisoBias = (words[0] >> 21u) & 0x3fu;
     const auto truncCoord = ((words[0] >> 27u) & 0x1u) != 0;
@@ -109,7 +108,6 @@ GuestSamplerResource decodeSamplerResource(std::span<const std::uint32_t> words,
     Require(!forceUnormCoords || unnormalizedProven || scaledUnnormalized, "guest sampler descriptor uses unnormalized coordinates which are not implemented");
     if (forceUnormCoords) {
         Require(!isAnisoFilter(xyMagFilter) && !isAnisoFilter(xyMinFilter), "guest sampler descriptor uses unnormalized coordinates with anisotropic filtering, which is not implemented");
-        Require(!mcCoordTrunc, "guest sampler descriptor uses unnormalized coordinates with MC_COORD_TRUNC, which is not implemented");
     } else {
         Require(!unnormalizedProven, "guest sampler descriptor is bound as unnormalized without FORCE_UNNORMALIZED");
     }
@@ -169,6 +167,10 @@ GuestSamplerResource decodeSamplerResource(std::span<const std::uint32_t> words,
     result.addressModeU = toVkAddressMode(clampX);
     result.addressModeV = toVkAddressMode(clampY);
     result.addressModeW = toVkAddressMode(clampZ);
+    if (!aniso && xyMagFilter == 0u && xyMinFilter == 0u) {
+        if (clampX == 4u) result.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        if (clampY == 4u) result.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    }
     result.anisotropyEnable = aniso;
     result.maxAnisotropy = anisoRatio;
     result.minLod = minLod;

@@ -2,6 +2,8 @@
 #include "prx/libSceNKWebKit/include/InterfaceBaseExports.hpp"
 #include "prx/libSceNKWebKit/include/InventoryExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
+#include "prx/libSceNKWebKit/include/WtfSystemExports.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramSdk.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/Api.hpp"
 
@@ -78,6 +80,14 @@ static Destructor SlotAt(const void* const* vtable, std::size_t index) {
     return reinterpret_cast<Destructor>(const_cast<void*>(vtable[index]));
 }
 
+static void RequireFreesFastMemory(Destructor destructor) {
+    constexpr int objects = 1000000;
+    constexpr std::size_t allowedGrowth = 16 << 20;
+    const std::size_t before = _ZN3WTF15memoryFootprintEv();
+    for (int index = 0; index < objects; ++index) destructor(_ZN3WTF10fastMallocEm(sizeof(RefCountedInterfaceBase)));
+    Require(_ZN3WTF15memoryFootprintEv() < before + allowedGrowth);
+}
+
 static void TestBlobRegistry() {
     InterfaceBase registry{nullptr};
     _ZN7WebCore12BlobRegistryC2Ev(&registry);
@@ -120,6 +130,7 @@ static void TestDatabaseProvider() {
     heap = static_cast<RefCountedInterfaceBase*>(_ZN3WTF10fastMallocEm(sizeof(RefCountedInterfaceBase)));
     _ZN7WebCore16DatabaseProviderC1Ev(heap);
     SlotAt(heap->vptr, 1)(heap);
+    RequireFreesFastMemory(SlotAt(provider.vptr, 1));
 }
 
 static void TestHeapAnalyzer() {
@@ -143,6 +154,36 @@ static void TestHeapAnalyzer() {
     _ZN3JSC12HeapAnalyzerC2Ev(heap);
     _ZN3JSC12HeapAnalyzerD0Ev(heap);
     Require(guestAllocations.empty());
+}
+
+static const void* const* ConstructFunctionDispatcher(std::uint32_t refCount) {
+    RefCountedInterfaceBase dispatcher{nullptr, 7};
+    _ZN3WTF18FunctionDispatcherC2Ev(reinterpret_cast<InterfaceBase*>(&dispatcher));
+    Require(dispatcher.refCount == refCount);
+    const auto* vtable = dispatcher.vptr;
+    Require(vtable == NKWebKit::InterfaceAbi::FunctionDispatcherVtable());
+    RequireHeader(vtable);
+    Require(IsPureVirtual(vtable[2]));
+    SlotAt(vtable, 0)(&dispatcher);
+    return vtable;
+}
+
+static void TestFunctionDispatcher() {
+    const auto destroy = [](void* object) APS5_VABI { _ZN3WTF18FunctionDispatcherD0Ev(static_cast<InterfaceBase*>(object)); };
+    for (const std::uint32_t version : {std::uint32_t{0}, ProgramSdk::Sdk300, ProgramSdk::Sdk800}) {
+        ProgramSdk::Use(version);
+        const auto* vtable = ConstructFunctionDispatcher(1);
+        if (version == ProgramSdk::Sdk300) continue;
+        RequireFreesFastMemory(SlotAt(vtable, 1));
+        RequireFreesFastMemory(destroy);
+    }
+    ProgramSdk::Use(ProgramSdk::Sdk900);
+    const auto* vtable = ConstructFunctionDispatcher(7);
+    SlotAt(vtable, 1)(_Znwm_nid_postfix(sizeof(InterfaceBase)));
+    Require(guestAllocations.empty());
+    destroy(_Znwm_nid_postfix(sizeof(InterfaceBase)));
+    Require(guestAllocations.empty());
+    ProgramSdk::Use(0);
 }
 
 static void TestMediaRecorderProvider() {
@@ -196,6 +237,7 @@ static void TestRefusals() {
     Require(ThrowsInvalidArgument([] { _ZN7WebCore12BlobRegistryD0Ev(nullptr); }));
     Require(ThrowsInvalidArgument([] { _ZN7WebCore16DatabaseProviderC1Ev(nullptr); }));
     Require(ThrowsInvalidArgument([] { _ZN7WebCore16DatabaseProviderD0Ev(nullptr); }));
+    Require(ThrowsInvalidArgument([] { _ZN3WTF18FunctionDispatcherC2Ev(nullptr); }));
     Require(ThrowsInvalidArgument([] { _ZN3JSC12HeapAnalyzerC2Ev(nullptr); }));
     Require(ThrowsInvalidArgument([] { _ZN3JSC12HeapAnalyzerD1Ev(nullptr); }));
     Require(ThrowsInvalidArgument([&] { _ZN7WebCore21MediaRecorderProviderC1ERKS0_(nullptr, &object); }));
@@ -209,9 +251,11 @@ int main() {
         reinterpret_cast<void*>(&Calloc_nid_no_patch), reinterpret_cast<void*>(&Reallocate_nid_no_patch),
         reinterpret_cast<void*>(&Align_nid_no_patch), reinterpret_cast<void*>(&Realign_nid_no_patch), reinterpret_cast<void*>(&PosixAlign_nid_no_patch)};
     ApplicationHeapRegister_nid_no_patch(api);
+    ProgramSdk::Install();
     TestBlobRegistry();
     TestDatabaseProvider();
     TestHeapAnalyzer();
+    TestFunctionDispatcher();
     TestMediaRecorderProvider();
     TestSceneIntegrationClient();
     TestRefusals();

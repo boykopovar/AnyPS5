@@ -524,12 +524,9 @@ public:
     }
 
     void StorageRemap() {
+        const auto locations = std::exchange(context.sampleLocationSampleCounts, 0u);
         GuestBlock block;
         const auto target = Target(block);
-        if (MayReorderSamples(context, target.samples) && SampleOrderStorageFormat(context, target.format, target.elementBytes, target.samples) != VK_FORMAT_UNDEFINED) {
-            std::puts("the device stores a multisampled color target in the guest sample order, so it is born storable with no promotion to retire; the MSAA storage-promotion remap is skipped");
-            return;
-        }
         const auto resource = Resource(block);
         std::shared_ptr<Texture> held;
         VkImageView sampledView = VK_NULL_HANDLE, storageView = VK_NULL_HANDLE;
@@ -587,6 +584,7 @@ public:
         block.Unmap();
         Clear();
         AwaitImages(0, "promoted MSAA targets were not fully released");
+        context.sampleLocationSampleCounts = locations;
     }
 
     void StorageTwin() {
@@ -649,6 +647,62 @@ public:
         block.Unmap();
         Clear();
         AwaitImages(0, "the sRGB storage twin targets were not fully released");
+    }
+
+    void StoragePackedFloat() {
+        if (!context.storageImageMultisample || !context.imageViewFormatReinterpretation || HostStorageFormat(context, VK_FORMAT_R32_UINT) != VK_FORMAT_R32_UINT) {
+            std::puts("the device has no R32_UINT storage form for a multisampled B10G11R11 target; its storage case is skipped");
+            return;
+        }
+        GuestBlock block;
+        const auto target = Target(block, VK_FORMAT_B10G11R11_UFLOAT_PACK32);
+        auto resource = Resource(block);
+        resource.format = 36;
+        {
+            std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+            MultisampleTargetView(context, target);
+            const auto storageView = MultisampleTargetStorageView(context, resource);
+            Require(storageView != VK_NULL_HANDLE, "a storage access to a multisampled B10G11R11 target has no view");
+            for (const std::uint32_t format : {20u, 36u, 43u}) {
+                resource.format = format;
+                Require(MultisampleTargetStorageView(context, resource) == storageView, "a storage access to a multisampled B10G11R11 target through guest format " + std::to_string(format) + " does not reach its words");
+            }
+            for (const std::uint32_t format : {22u, 56u}) {
+                resource.format = format;
+                bool refused = false;
+                try {
+                    MultisampleTargetStorageView(context, resource);
+                } catch (const std::exception&) {
+                    refused = true;
+                }
+                Require(refused, "a storage access through guest format " + std::to_string(format) + " reached a multisampled B10G11R11 target");
+            }
+        }
+        Sync();
+        block.Unmap();
+        Clear();
+        AwaitImages(0, "a multisampled B10G11R11 target with a storage view was not fully released");
+        auto limited = context;
+        limited.imageViewFormatReinterpretation = false;
+        GuestBlock limitedBlock;
+        const auto limitedTarget = Target(limitedBlock, VK_FORMAT_B10G11R11_UFLOAT_PACK32);
+        auto words = Resource(limitedBlock);
+        words.format = 20;
+        {
+            std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+            MultisampleTargetView(limited, limitedTarget);
+            bool refused = false;
+            try {
+                MultisampleTargetStorageView(limited, words);
+            } catch (const std::exception&) {
+                refused = true;
+            }
+            Require(refused, "a multisampled B10G11R11 target has an R32_UINT storage view on a device whose views keep the component layout of their image");
+        }
+        Sync();
+        limitedBlock.Unmap();
+        Clear();
+        AwaitImages(0, "a multisampled B10G11R11 target without a storage view was not fully released");
     }
 
     void SampledReinterpretation() {
@@ -777,6 +831,7 @@ int main() {
             run.PromotedResident();
         }
         run.StorageSrgbTwin();
+        run.StoragePackedFloat();
         run.OrderRemap();
         if (context.storageImageMultisample) run.StorageTwin();
         if (!storage) {

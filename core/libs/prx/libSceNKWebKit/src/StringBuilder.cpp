@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2009-2019 Apple Inc. All rights reserved.
+ * Copyright (C) 2009-2021 Apple Inc. All rights reserved.
  * Copyright (C) 2012 Google Inc. All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
@@ -24,9 +24,12 @@
  * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
-// Derived from Source/WTF/wtf/text/StringBuilder.cpp and Source/WTF/wtf/text/StringBuilder.h (WebKit c55364d53f97)
+// Derived from https://github.com/WebKit/WebKit/tree/b71d8cc46d0dada06db3311cf4c56933fd561138/Source/WTF/wtf/text: StringBuilder.cpp, StringBuilder.h and StringBuilderInternals.h; appendNumber(float) and resize from Source/WTF/wtf/text/StringBuilder.cpp (WebKit c55364d53f97)
 
+#include "prx/libc/include/GuestPtr.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include "prx/libSceJsc/include/WtfStringBuilderLayout.hpp"
+#include "prx/libSceJsc/src/WtfStringBuilderProgram.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 
 #include <algorithm>
@@ -36,12 +39,15 @@
 #include <stdexcept>
 #include <utility>
 
-#include "WtfTextAbi.hpp"
+#include "WtfStringBuilderScope.hpp"
 
 namespace {
 
+using NKWebKit::WtfAbi::HasOverflowed;
+using NKWebKit::WtfAbi::Is8Bit;
 using NKWebKit::WtfAbi::String;
 using NKWebKit::WtfAbi::StringBuilder;
+using NKWebKit::WtfAbi::StringBuilderScope;
 using NKWebKit::WtfAbi::StringImpl;
 
 constexpr unsigned MaxCapacity = 0x7FFFFFFF;
@@ -51,260 +57,190 @@ StringBuilder& Checked(StringBuilder* builder) {
     return *builder;
 }
 
-bool Is8Bit(const StringImpl* impl) {
-    return !impl || (impl->hashAndFlags & 4);
-}
-
-const unsigned char* Characters8(const StringImpl* impl) {
-    return impl ? static_cast<const unsigned char*>(impl->data) : nullptr;
-}
-
-const char16_t* Characters16(const StringImpl* impl) {
-    return impl ? static_cast<const char16_t*>(impl->data) : nullptr;
-}
-
 bool HasOneRef(const StringImpl* impl) {
     return (impl->refCount & ~1U) == 2;
 }
 
+unsigned SaturatedSum(unsigned a, unsigned b) {
+    return a > std::numeric_limits<unsigned>::max() - b ? std::numeric_limits<unsigned>::max() : a + b;
+}
+
 unsigned Capacity(const StringBuilder& builder) {
-    return builder.buffer ? builder.buffer->length : static_cast<unsigned>(builder.length);
+    if (builder.buffer) return builder.buffer->length;
+    if (HasOverflowed(builder)) throw std::length_error("WTF::StringBuilder overflowed");
+    return builder.length;
 }
 
-unsigned ExpandedCapacity(unsigned capacity, unsigned requiredLength) {
+unsigned ExpandedCapacity(unsigned capacity, unsigned requiredCapacity) {
     constexpr unsigned minimumCapacity = 16;
-    return std::max(requiredLength, std::max(minimumCapacity, std::min(capacity * 2, MaxCapacity)));
+    return std::max(requiredCapacity, std::max(minimumCapacity, std::min(capacity * 2, MaxCapacity)));
 }
 
-void SetBuffer(StringBuilder& builder, StringImpl* buffer) {
-    NKWebKit::WtfAbi::Release(std::exchange(builder.buffer, buffer));
-}
-
-void AllocateBuffer(StringBuilder& builder, const unsigned char* characters, unsigned requiredLength) {
-    if (!builder.is8Bit) throw std::logic_error("8-bit WTF::StringBuilder buffer for 16-bit contents");
-    void* output;
-    auto* buffer = NKWebKit::WtfAbi::TryCreateUninitialized(requiredLength, true, output);
-    builder.characters8 = static_cast<unsigned char*>(output);
-    if (!buffer) return NKWebKit::WtfAbi::DidOverflow(builder);
-    if (builder.length) std::memcpy(builder.characters8, characters, static_cast<unsigned>(builder.length));
-    SetBuffer(builder, buffer);
-    builder.string = String();
-}
-
-void AllocateBuffer(StringBuilder& builder, const char16_t* characters, unsigned requiredLength) {
-    if (builder.is8Bit) throw std::logic_error("16-bit WTF::StringBuilder buffer for 8-bit contents");
-    void* output;
-    auto* buffer = NKWebKit::WtfAbi::TryCreateUninitialized(requiredLength, false, output);
-    builder.characters16 = static_cast<char16_t*>(output);
-    if (!buffer) return NKWebKit::WtfAbi::DidOverflow(builder);
-    if (builder.length) std::memcpy(builder.characters16, characters, static_cast<std::size_t>(builder.length) * sizeof(char16_t));
-    SetBuffer(builder, buffer);
-    builder.string = String();
-}
-
-template<typename CharacterType> void Reallocate(StringBuilder& builder, unsigned requiredLength) {
-    constexpr bool is8Bit = sizeof(CharacterType) == 1;
-    auto* original = std::exchange(builder.buffer, nullptr);
-    if (!requiredLength) {
-        NKWebKit::WtfAbi::Release(original);
-        builder.buffer = NKWebKit::WtfAbi::EmptyStringImpl();
-        builder.characters8 = nullptr;
-        return;
-    }
-    void* output;
-    auto* buffer = NKWebKit::WtfAbi::TryCreateUninitialized(requiredLength, is8Bit, output);
-    if (!buffer) {
-        NKWebKit::WtfAbi::Release(original);
-        return NKWebKit::WtfAbi::DidOverflow(builder);
-    }
-    std::memcpy(output, original->data, std::size_t(std::min(original->length, requiredLength)) * sizeof(CharacterType));
-    NKWebKit::WtfAbi::Release(original);
-    builder.buffer = buffer;
-    if constexpr (is8Bit) builder.characters8 = static_cast<unsigned char*>(output);
-    else builder.characters16 = static_cast<char16_t*>(output);
-}
-
-template<typename CharacterType> void ReallocateBuffer(StringBuilder& builder, unsigned requiredLength) {
-    builder.string = String();
-    if constexpr (sizeof(CharacterType) == 1) {
-        if (HasOneRef(builder.buffer)) Reallocate<unsigned char>(builder, requiredLength);
-        else AllocateBuffer(builder, Characters8(builder.buffer), requiredLength);
-    } else {
-        if (Is8Bit(builder.buffer)) NKWebKit::WtfAbi::AllocateBufferUpConvert(builder, Characters8(builder.buffer), requiredLength);
-        else if (HasOneRef(builder.buffer)) Reallocate<char16_t>(builder, requiredLength);
-        else AllocateBuffer(builder, Characters16(builder.buffer), requiredLength);
-    }
+template<typename CharacterType> const CharacterType* Characters(const StringBuilder& builder) {
+    if (!builder.length) return nullptr;
+    const auto* impl = builder.string.impl ? builder.string.impl : builder.buffer;
+    if (!impl) throw std::logic_error("WTF::StringBuilder has contents but no string or buffer");
+    return static_cast<const CharacterType*>(impl->data);
 }
 
 template<typename CharacterType> CharacterType* BufferCharacters(StringBuilder& builder) {
-    if constexpr (sizeof(CharacterType) == 1) return builder.characters8;
-    else return builder.characters16;
+    return static_cast<CharacterType*>(const_cast<void*>(builder.buffer->data));
 }
 
-template<typename CharacterType> const CharacterType* StringCharacters(const StringBuilder& builder) {
-    if constexpr (sizeof(CharacterType) == 1) return Characters8(builder.string.impl);
-    else return Characters16(builder.string.impl);
+template<typename AllocationCharacterType, typename CurrentCharacterType>
+void AllocateBuffer(StringBuilder& builder, const CurrentCharacterType* currentCharacters, unsigned requiredCapacity) {
+    void* bufferCharacters;
+    auto* buffer = NKWebKit::WtfAbi::TryCreateUninitialized(requiredCapacity, sizeof(AllocationCharacterType) == 1, bufferCharacters);
+    if (!buffer) return NKWebKit::WtfAbi::DidOverflow(builder);
+    if (builder.length) std::copy(currentCharacters, currentCharacters + builder.length, static_cast<AllocationCharacterType*>(bufferCharacters));
+    NKWebKit::WtfAbi::Release(std::exchange(builder.buffer, buffer));
+    builder.string = String();
 }
 
-template<typename CharacterType> CharacterType* ExtendBufferSlowCase(StringBuilder& builder, unsigned requiredLength) {
-    if (builder.buffer) ReallocateBuffer<CharacterType>(builder, ExpandedCapacity(Capacity(builder), requiredLength));
-    else AllocateBuffer(builder, builder.length ? StringCharacters<CharacterType>(builder) : nullptr, ExpandedCapacity(Capacity(builder), requiredLength));
-    if (builder.overflowed) return nullptr;
-    auto* result = BufferCharacters<CharacterType>(builder) + builder.length;
-    builder.length = static_cast<std::int32_t>(requiredLength);
-    return result;
+template<typename CharacterType> StringImpl* TryReallocate(StringImpl* original, unsigned length) {
+    void* characters;
+    auto* buffer = NKWebKit::WtfAbi::TryCreateUninitialized(length, sizeof(CharacterType) == 1, characters);
+    if (buffer && length) std::memcpy(characters, original->data, std::size_t(std::min(original->length, length)) * sizeof(CharacterType));
+    NKWebKit::WtfAbi::Release(original);
+    return buffer;
 }
 
-template<typename CharacterType> CharacterType* ExtendBufferWithoutOverflowCheck(StringBuilder& builder, unsigned requiredLength) {
-    if (builder.buffer && requiredLength <= builder.buffer->length) {
-        unsigned currentLength = static_cast<unsigned>(builder.length);
+template<typename CharacterType> void ReallocateBuffer(StringBuilder& builder, unsigned requiredCapacity) {
+    if (builder.buffer) {
         builder.string = String();
-        builder.length = static_cast<std::int32_t>(requiredLength);
-        return BufferCharacters<CharacterType>(builder) + currentLength;
+        if (HasOneRef(builder.buffer)) {
+            builder.buffer = TryReallocate<CharacterType>(std::exchange(builder.buffer, nullptr), requiredCapacity);
+            if (!builder.buffer) NKWebKit::WtfAbi::DidOverflow(builder);
+            return;
+        }
     }
-    return ExtendBufferSlowCase<CharacterType>(builder, requiredLength);
+    AllocateBuffer<CharacterType>(builder, Characters<CharacterType>(builder), requiredCapacity);
 }
 
-std::uint64_t RequiredLength(const StringBuilder& builder, unsigned additionalLength) {
-    std::uint64_t requiredLength = std::uint64_t(static_cast<unsigned>(builder.length)) + additionalLength;
-    if (requiredLength > std::numeric_limits<unsigned>::max()) throw std::length_error("WTF::StringBuilder length overflow");
-    return requiredLength;
+void ReallocateBuffer(StringBuilder& builder, unsigned requiredCapacity) {
+    if (Is8Bit(builder)) ReallocateBuffer<unsigned char>(builder, requiredCapacity);
+    else ReallocateBuffer<char16_t>(builder, requiredCapacity);
 }
 
-template<typename CharacterType> CharacterType* ExtendBufferForAppending(StringBuilder& builder, unsigned additionalLength) {
-    auto requiredLength = RequiredLength(builder, additionalLength);
-    if (requiredLength > MaxCapacity) {
-        NKWebKit::WtfAbi::DidOverflow(builder);
-        return nullptr;
+template<typename CharacterType> CharacterType* ExtendBufferForAppending(StringBuilder& builder, unsigned requiredLength) {
+    if (builder.buffer && requiredLength <= builder.buffer->length) {
+        builder.string = String();
+        return BufferCharacters<CharacterType>(builder) + std::exchange(builder.length, requiredLength);
     }
-    return ExtendBufferWithoutOverflowCheck<CharacterType>(builder, static_cast<unsigned>(requiredLength));
+    if (!requiredLength) return nullptr;
+    ReallocateBuffer(builder, ExpandedCapacity(Capacity(builder), requiredLength));
+    if (HasOverflowed(builder)) return nullptr;
+    return BufferCharacters<CharacterType>(builder) + std::exchange(builder.length, requiredLength);
 }
 
-unsigned char* ExtendBufferForAppending8(StringBuilder& builder, std::uint64_t requiredLength) {
-    if (requiredLength > MaxCapacity) {
-        NKWebKit::WtfAbi::DidOverflow(builder);
-        return nullptr;
-    }
-    return ExtendBufferWithoutOverflowCheck<unsigned char>(builder, static_cast<unsigned>(requiredLength));
-}
-
-char16_t* ExtendBufferForAppending16(StringBuilder& builder, std::uint64_t requiredLength) {
-    if (requiredLength > MaxCapacity) {
-        NKWebKit::WtfAbi::DidOverflow(builder);
-        return nullptr;
-    }
-    if (builder.is8Bit) {
-        const unsigned char* characters = builder.buffer ? Characters8(builder.buffer) : Characters8(builder.string.impl);
-        NKWebKit::WtfAbi::AllocateBufferUpConvert(builder, characters, ExpandedCapacity(Capacity(builder), static_cast<unsigned>(requiredLength)));
-        if (builder.overflowed) return nullptr;
-        unsigned oldLength = static_cast<unsigned>(builder.length);
-        builder.length = static_cast<std::int32_t>(requiredLength);
-        return builder.characters16 + oldLength;
-    }
-    return ExtendBufferWithoutOverflowCheck<char16_t>(builder, static_cast<unsigned>(requiredLength));
-}
-
-bool CanShrink(const StringBuilder& builder) {
-    if (builder.overflowed) return false;
-    unsigned length = static_cast<unsigned>(builder.length);
-    return builder.buffer && builder.buffer->length > length + (length >> 2);
+char16_t* ExtendBufferForAppendingWithUpconvert(StringBuilder& builder, unsigned requiredLength) {
+    if (!Is8Bit(builder)) return ExtendBufferForAppending<char16_t>(builder, requiredLength);
+    AllocateBuffer<char16_t>(builder, Characters<unsigned char>(builder), ExpandedCapacity(Capacity(builder), requiredLength));
+    if (HasOverflowed(builder)) return nullptr;
+    return BufferCharacters<char16_t>(builder) + std::exchange(builder.length, requiredLength);
 }
 
 void ReifyString(const StringBuilder& builder) {
+    if (HasOverflowed(builder)) throw std::length_error("WTF::StringBuilder overflowed");
     if (builder.string.impl) return;
     if (!builder.length) {
         builder.string = String(NKWebKit::WtfAbi::EmptyStringImpl());
         return;
     }
     if (!builder.buffer) throw std::logic_error("WTF::StringBuilder has contents but no buffer");
-    if (static_cast<unsigned>(builder.length) == builder.buffer->length) {
-        builder.buffer->refCount += 2;
-        builder.string = String(builder.buffer);
-    } else {
-        builder.buffer->refCount += 2;
-        String buffer(builder.buffer);
-        builder.string = NKWebKit::WtfAbi::SubstringSharingImpl(buffer, 0, static_cast<unsigned>(builder.length));
-    }
+    builder.buffer->refCount += 2;
+    String buffer(builder.buffer);
+    builder.string = builder.length == builder.buffer->length ? buffer : NKWebKit::WtfAbi::SubstringSharingImpl(buffer, 0, builder.length);
+}
+
+bool ShouldShrinkToFit(const StringBuilder& builder) {
+    return !HasOverflowed(builder) && builder.buffer && builder.buffer->length > builder.length + (builder.length >> 2);
 }
 
 void ShrinkToFit(StringBuilder& builder) {
-    if (!CanShrink(builder)) return;
-    if (builder.is8Bit) ReallocateBuffer<unsigned char>(builder, static_cast<unsigned>(builder.length));
-    else ReallocateBuffer<char16_t>(builder, static_cast<unsigned>(builder.length));
+    if (!ShouldShrinkToFit(builder)) return;
+    ReallocateBuffer(builder, builder.length);
     builder.string = String(std::exchange(builder.buffer, nullptr));
 }
 
 void AppendCharacters(StringBuilder& builder, const unsigned char* characters, unsigned length) {
-    if (!length || builder.overflowed) return;
+    if (!length || HasOverflowed(builder)) return;
     if (!characters) throw std::invalid_argument("null WTF::StringBuilder characters");
-    if (builder.is8Bit) {
-        auto* destination = ExtendBufferForAppending<unsigned char>(builder, length);
-        if (!destination) return;
-        std::memcpy(destination, characters, length);
+    const unsigned requiredLength = SaturatedSum(builder.length, length);
+    if (Is8Bit(builder)) {
+        if (auto* destination = ExtendBufferForAppending<unsigned char>(builder, requiredLength)) std::memcpy(destination, characters, length);
     } else {
-        auto* destination = ExtendBufferForAppending<char16_t>(builder, length);
-        if (!destination) return;
-        std::copy(characters, characters + length, destination);
+        if (auto* destination = ExtendBufferForAppending<char16_t>(builder, requiredLength)) std::copy(characters, characters + length, destination);
     }
 }
 
 void AppendCharacters(StringBuilder& builder, const char16_t* characters, unsigned length) {
-    if (!length || builder.overflowed) return;
+    if (!length || HasOverflowed(builder)) return;
     if (!characters) throw std::invalid_argument("null WTF::StringBuilder characters");
-    if (builder.is8Bit && length == 1 && characters[0] <= 0xFF) {
+    if (length == 1 && characters[0] <= 0xFF && Is8Bit(builder)) {
         NKWebKit::WtfAbi::AppendCharacter(builder, static_cast<unsigned char>(characters[0]));
         return;
     }
-    auto* destination = ExtendBufferForAppending16(builder, RequiredLength(builder, length));
-    if (!destination) return;
-    std::memcpy(destination, characters, static_cast<std::size_t>(length) * sizeof(char16_t));
+    if (auto* destination = ExtendBufferForAppendingWithUpconvert(builder, SaturatedSum(builder.length, length)))
+        std::memcpy(destination, characters, static_cast<std::size_t>(length) * sizeof(char16_t));
 }
 
 }  // namespace
 
 namespace NKWebKit::WtfAbi {
 
+bool IsLegacy(const StringBuilder& builder) {
+    const auto* object = reinterpret_cast<const unsigned char*>(&builder);
+    const auto* string = builder.string.impl;
+    std::uint64_t word;
+    std::memcpy(&word, object + Jsc::WtfAbi::StringBuilderWordOffset, sizeof(word));
+    const auto layout = Jsc::WtfAbi::GetStringBuilderLayout(string, builder.buffer, word);
+    if (layout != Jsc::WtfAbi::StringBuilderLayout::DependsOnTail) return layout == Jsc::WtfAbi::StringBuilderLayout::Legacy;
+    const auto program = Jsc::WtfAbi::GetStringBuilderProgram();
+    if (program == Jsc::WtfAbi::StringBuilderProgram::Current) return false;
+    Jsc::WtfAbi::LegacyStringBuilderTail tail;
+    if (!GuestPtr<const Jsc::WtfAbi::LegacyStringBuilderTail>(object + Jsc::WtfAbi::LegacyStringBuilderTailOffset).CopyIn(tail)) return false;
+    return Jsc::WtfAbi::IsLegacyStringBuilderTail(string, tail, program == Jsc::WtfAbi::StringBuilderProgram::Legacy);
+}
+
+bool HasOverflowed(const StringBuilder& builder) {
+    return builder.length > MaxCapacity;
+}
+
+bool Is8Bit(const StringBuilder& builder) {
+    const auto* impl = builder.buffer ? builder.buffer : builder.string.impl;
+    return !impl || (impl->hashAndFlags & 4);
+}
+
 void DidOverflow(StringBuilder& builder) {
-    builder.overflowed = true;
+    builder.length = std::numeric_limits<unsigned>::max();
     if (builder.shouldCrashOnOverflow) throw std::length_error("WTF::StringBuilder overflowed");
 }
 
-void AllocateBufferUpConvert(StringBuilder& builder, const unsigned char* characters, unsigned requiredLength) {
-    unsigned length = static_cast<unsigned>(builder.length);
-    if (length && !characters) throw std::logic_error("WTF::StringBuilder has contents but no 8-bit characters");
-    void* output;
-    auto* buffer = TryCreateUninitialized(requiredLength, false, output);
-    builder.characters16 = static_cast<char16_t*>(output);
-    if (!buffer) return DidOverflow(builder);
-    for (unsigned i = 0; i < length; ++i) builder.characters16[i] = characters[i];
-    builder.is8Bit = false;
-    SetBuffer(builder, buffer);
-    builder.string = String();
+void AllocateBufferUpConvert(StringBuilder& builder, unsigned requiredCapacity) {
+    AllocateBuffer<char16_t>(builder, Characters<unsigned char>(builder), requiredCapacity);
 }
 
 void AppendCharacter(StringBuilder& builder, unsigned char character) {
-    if (builder.overflowed) return;
-    unsigned length = static_cast<unsigned>(builder.length);
-    if (builder.buffer && length < builder.buffer->length && !builder.string.impl) {
-        if (builder.is8Bit) builder.characters8[length] = character;
-        else builder.characters16[length] = character;
-        ++builder.length;
-    } else {
-        AppendCharacters(builder, &character, 1);
+    if (builder.buffer && builder.length < builder.buffer->length && !builder.string.impl) {
+        if (builder.buffer->hashAndFlags & 4) BufferCharacters<unsigned char>(builder)[builder.length++] = character;
+        else BufferCharacters<char16_t>(builder)[builder.length++] = character;
+        return;
     }
+    AppendCharacters(builder, &character, 1);
 }
 
 void AppendString(StringBuilder& builder, const StringImpl* string) {
-    if (builder.overflowed || !string || !string->length) return;
     if (!builder.length && !builder.buffer) {
-        const_cast<StringImpl*>(string)->refCount += 2;
+        if (string) const_cast<StringImpl*>(string)->refCount += 2;
         builder.string = String(const_cast<StringImpl*>(string));
-        builder.length = static_cast<std::int32_t>(string->length);
-        builder.is8Bit = Is8Bit(string);
+        builder.length = string ? string->length : 0;
         return;
     }
-    if (Is8Bit(string)) AppendCharacters(builder, Characters8(string), string->length);
-    else AppendCharacters(builder, Characters16(string), string->length);
+    if (!string) return;
+    const String ownString = string == builder.string.impl ? builder.string : String();
+    if (string->hashAndFlags & 4) AppendCharacters(builder, static_cast<const unsigned char*>(string->data), string->length);
+    else AppendCharacters(builder, static_cast<const char16_t*>(string->data), string->length);
 }
 
 void AppendCString(StringBuilder& builder, const char* characters) {
@@ -312,51 +248,43 @@ void AppendCString(StringBuilder& builder, const char* characters) {
 }
 
 void AppendAdapted(StringBuilder& builder, const char* characters, unsigned length) {
-    std::uint64_t requiredLength = builder.overflowed ? std::uint64_t(MaxCapacity) + 1 : std::uint64_t(static_cast<unsigned>(builder.length)) + length;
-    if (builder.is8Bit) {
-        auto* destination = ExtendBufferForAppending8(builder, requiredLength);
-        if (destination) std::memcpy(destination, characters, length);
+    const unsigned requiredLength = SaturatedSum(builder.length, length);
+    if (Is8Bit(builder)) {
+        if (auto* destination = ExtendBufferForAppending<unsigned char>(builder, requiredLength)) std::memcpy(destination, characters, length);
     } else {
-        auto* destination = ExtendBufferForAppending16(builder, requiredLength);
-        if (destination) std::copy(characters, characters + length, destination);
+        if (auto* destination = ExtendBufferForAppending<char16_t>(builder, requiredLength)) std::copy(characters, characters + length, destination);
     }
 }
 
 String ToString(StringBuilder& builder) {
-    if (builder.string.impl) return builder.string;
-    if (builder.overflowed) throw std::length_error("WTF::StringBuilder overflowed");
-    ShrinkToFit(builder);
-    ReifyString(builder);
+    if (!builder.string.impl) {
+        ShrinkToFit(builder);
+        ReifyString(builder);
+    }
     return builder.string;
 }
 
 void ReserveCapacity(StringBuilder& builder, unsigned newCapacity) {
-    if (builder.overflowed) return;
+    if (HasOverflowed(builder)) return;
     if (builder.buffer) {
-        if (newCapacity > builder.buffer->length) {
-            if (Is8Bit(builder.buffer)) ReallocateBuffer<unsigned char>(builder, newCapacity);
-            else ReallocateBuffer<char16_t>(builder, newCapacity);
-        }
+        if (newCapacity > builder.buffer->length) ReallocateBuffer(builder, newCapacity);
         return;
     }
-    unsigned length = static_cast<unsigned>(builder.length);
-    if (newCapacity <= length) return;
-    if (!length) AllocateBuffer(builder, static_cast<const unsigned char*>(nullptr), newCapacity);
-    else if (Is8Bit(builder.string.impl)) AllocateBuffer(builder, Characters8(builder.string.impl), newCapacity);
-    else AllocateBuffer(builder, Characters16(builder.string.impl), newCapacity);
+    if (newCapacity <= builder.length) return;
+    if (!builder.length || Is8Bit(builder)) AllocateBuffer<unsigned char>(builder, Characters<unsigned char>(builder), newCapacity);
+    else AllocateBuffer<char16_t>(builder, Characters<char16_t>(builder), newCapacity);
 }
 
 void Resize(StringBuilder& builder, unsigned newSize) {
-    if (builder.overflowed) return;
-    unsigned oldLength = static_cast<unsigned>(builder.length);
-    if (newSize > oldLength) throw std::invalid_argument("WTF::StringBuilder::resize cannot grow");
-    if (newSize == oldLength) return;
-    builder.length = static_cast<std::int32_t>(newSize);
+    if (HasOverflowed(builder)) return;
+    if (newSize > builder.length) throw std::invalid_argument("WTF::StringBuilder::resize cannot grow");
+    if (newSize == builder.length) return;
+    builder.length = newSize;
     if (builder.buffer) {
         builder.string = String();
         if (!HasOneRef(builder.buffer)) {
-            if (Is8Bit(builder.buffer)) AllocateBuffer(builder, Characters8(builder.buffer), builder.buffer->length);
-            else AllocateBuffer(builder, Characters16(builder.buffer), builder.buffer->length);
+            if (Is8Bit(builder)) AllocateBuffer<unsigned char>(builder, Characters<unsigned char>(builder), builder.buffer->length);
+            else AllocateBuffer<char16_t>(builder, Characters<char16_t>(builder), builder.buffer->length);
         }
         return;
     }
@@ -364,12 +292,9 @@ void Resize(StringBuilder& builder, unsigned newSize) {
 }
 
 void Clear(StringBuilder& builder) {
-    builder.overflowed = false;
-    builder.length = 0;
     builder.string = String();
-    SetBuffer(builder, nullptr);
-    builder.characters8 = nullptr;
-    builder.is8Bit = true;
+    Release(std::exchange(builder.buffer, nullptr));
+    builder.length = 0;
 }
 
 }  // namespace NKWebKit::WtfAbi
@@ -377,29 +302,34 @@ void Clear(StringBuilder& builder) {
 extern "C" {
 
 void APS5_VABI _ZN3WTF13StringBuilder16appendCharactersEPKDsj(StringBuilder* self, const char16_t* characters, unsigned length) {
-    AppendCharacters(Checked(self), characters, length);
+    StringBuilderScope scope(Checked(self));
+    AppendCharacters(scope.builder, characters, length);
 }
 
 void APS5_VABI _ZN3WTF13StringBuilder16appendCharactersEPKhj(StringBuilder* self, const unsigned char* characters, unsigned length) {
-    AppendCharacters(Checked(self), characters, length);
+    StringBuilderScope scope(Checked(self));
+    AppendCharacters(scope.builder, characters, length);
 }
 
 void APS5_VABI _ZN3WTF13StringBuilder15reserveCapacityEj(StringBuilder* self, unsigned newCapacity) {
-    NKWebKit::WtfAbi::ReserveCapacity(Checked(self), newCapacity);
+    StringBuilderScope scope(Checked(self));
+    NKWebKit::WtfAbi::ReserveCapacity(scope.builder, newCapacity);
 }
 
 void APS5_VABI _ZN3WTF13StringBuilder11shrinkToFitEv(StringBuilder* self) {
-    ShrinkToFit(Checked(self));
+    StringBuilderScope scope(Checked(self));
+    ShrinkToFit(scope.builder);
 }
 
 void APS5_VABI _ZNK3WTF13StringBuilder11reifyStringEv(const StringBuilder* self) {
-    ReifyString(Checked(const_cast<StringBuilder*>(self)));
+    StringBuilderScope scope(Checked(const_cast<StringBuilder*>(self)));
+    ReifyString(scope.builder);
 }
 
 void APS5_VABI _ZN3WTF13StringBuilder12appendNumberEf(StringBuilder* self, float number) {
-    auto& builder = Checked(self);
+    StringBuilderScope scope(Checked(self));
     auto text = NKWebKit::WtfAbi::NumberToString(number);
-    NKWebKit::WtfAbi::AppendCString(builder, text.c_str());
+    NKWebKit::WtfAbi::AppendCString(scope.builder, text.c_str());
 }
 
 }

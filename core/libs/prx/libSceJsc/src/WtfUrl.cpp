@@ -76,7 +76,7 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 Derived from Source/WTF/wtf/text/StringView.cpp@c55364d53f971f63a709976f168d932d558b8909
 */
 /*
- * Copyright (C) 2010-2019 Apple Inc. All rights reserved.
+ * Copyright (C) 2010-2021 Apple Inc. All rights reserved.
  * Copyright (C) 2012 Google Inc. All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
@@ -99,7 +99,7 @@ Derived from Source/WTF/wtf/text/StringView.cpp@c55364d53f971f63a709976f168d932d
  * OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
  * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
  * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
- * Derived from Source/WTF/wtf/text/StringBuilder.cpp@c55364d53f971f63a709976f168d932d558b8909
+ * Derived from https://github.com/WebKit/WebKit/blob/b71d8cc46d0dada06db3311cf4c56933fd561138/Source/WTF/wtf/text/StringBuilder.cpp
  */
 /*
  * Copyright (C) 2016 Apple Inc. All rights reserved.
@@ -128,9 +128,12 @@ Derived from Source/WTF/wtf/text/StringView.cpp@c55364d53f971f63a709976f168d932d
  */
 
 #include "prx/libc/include/GuestPtr.hpp"
+#include "prx/libSceJsc/include/WtfStringBuilderLayout.hpp"
+#include "prx/libSceJsc/src/WtfStringBuilderProgram.hpp"
 #include "prx/libSceJsc/include/WtfUrlExports.hpp"
 
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
 
@@ -162,9 +165,11 @@ StringView Substring(const StringView& view, unsigned start, unsigned length) {
     return {static_cast<const char*>(view.characters) + static_cast<std::size_t>(start) * width, length, view.is8Bit};
 }
 
-const URL& Checked(const URL* url, const char* function) {
+URL Checked(const URL* url, const char* function) {
     if (!url) throw std::invalid_argument(function);
-    return *url;
+    URL copy{};
+    if (!GuestPtr<const URL>(url).CopyIn(copy)) GuestFault_nid_no_patch(function);
+    return copy;
 }
 
 char16_t StringCharacterAt(const StringImpl* string, unsigned index) {
@@ -222,6 +227,20 @@ OptionalUInt16 ParseUInt16(const StringView& view) {
     return {true, static_cast<std::uint16_t>(value)};
 }
 
+bool IsLegacy(const StringBuilder* self, const StringBuilder& builder, LegacyStringBuilder& legacy, const char* function) {
+    std::uint64_t word;
+    std::memcpy(&word, reinterpret_cast<const unsigned char*>(&builder) + StringBuilderWordOffset, sizeof(word));
+    const auto layout = GetStringBuilderLayout(builder.string, builder.buffer, word);
+    if (layout == StringBuilderLayout::Current) return false;
+    const bool isReadable = GuestPtr<const LegacyStringBuilder>(reinterpret_cast<const LegacyStringBuilder*>(self)).CopyIn(legacy);
+    if (layout == StringBuilderLayout::DependsOnTail) {
+        const auto program = GetStringBuilderProgram();
+        return isReadable && program != StringBuilderProgram::Current && IsLegacyStringBuilderTail(builder.string, legacy.tail, program == StringBuilderProgram::Legacy);
+    }
+    if (!isReadable) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+    return true;
+}
+
 bool CharactersAreAllASCII(const StringView& view) {
     if (!view.characters) throw std::invalid_argument("WTF::StringBuilder::isAllASCII: null characters");
     char16_t bits = 0;
@@ -234,14 +253,14 @@ bool CharactersAreAllASCII(const StringView& view) {
 extern "C" {
 
 OptionalUInt16 APS5_VABI _ZNK3WTF3URL4portEv(const URL* self) {
-    const URL& url = Checked(self, __func__);
+    const URL url = Checked(self, __func__);
     const unsigned portLength = (url.bits >> URLPortLengthShift) & URLPortLengthMask;
     if (!portLength) return {};
     return ParseUInt16(Substring(View(url.string), url.hostEnd + 1, portLength - 1));
 }
 
 StringView APS5_VABI _ZNK3WTF3URL5queryEv(const URL* self) {
-    const URL& url = Checked(self, __func__);
+    const URL url = Checked(self, __func__);
     if (url.queryEnd == url.pathEnd) return {nullptr, 0, true};
     return Substring(View(url.string), url.pathEnd + 1, url.queryEnd - (url.pathEnd + 1));
 }
@@ -255,7 +274,7 @@ bool APS5_VABI _ZNK3WTF3URL15protocolIsAboutEv(const URL* self) {
 }
 
 StringView APS5_VABI _ZNK3WTF3URL38stringWithoutQueryOrFragmentIdentifierEv(const URL* self) {
-    const URL& url = Checked(self, __func__);
+    const URL url = Checked(self, __func__);
     if (!(url.bits & URLValidBit)) return View(url.string);
     return Substring(View(url.string), 0, url.pathEnd);
 }
@@ -317,13 +336,14 @@ bool APS5_VABI _ZNK3WTF13StringBuilder10isAllASCIIEv(const StringBuilder* self) 
     if (!self) throw std::invalid_argument(__func__);
     StringBuilder builder{};
     if (!GuestPtr<const StringBuilder>(self).CopyIn(builder)) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
-    if (builder.overflowed) throw std::invalid_argument("WTF::StringBuilder::isAllASCII: the builder has overflowed");
-    if (builder.length < 0) throw std::invalid_argument("WTF::StringBuilder::isAllASCII: negative length");
-    const auto length = static_cast<unsigned>(builder.length);
-    if (!length) return true;
+    LegacyStringBuilder legacy{};
+    if (IsLegacy(self, builder, legacy, __func__)) builder.length = legacy.tail.overflowed ? 0xFFFFFFFFu : legacy.tail.length;
+    if (builder.length > 0x7FFFFFFFu) throw std::invalid_argument("WTF::StringBuilder::isAllASCII: the builder has overflowed");
+    if (!builder.length) return true;
     const StringImpl* characters = builder.string ? builder.string : builder.buffer;
     if (!characters) throw std::invalid_argument("WTF::StringBuilder::isAllASCII: no string or buffer");
-    return CharactersAreAllASCII({characters->data, length, builder.is8Bit});
+    const StringImpl* width = builder.buffer ? builder.buffer : builder.string;
+    return CharactersAreAllASCII({characters->data, builder.length, (width->hashAndFlags & StringImplFlag8Bit) != 0});
 }
 
 }

@@ -7,6 +7,12 @@ function(configureCurlFiles)
     set_source_files_properties("${library}/rename.c"
         DIRECTORY "${library}"
         PROPERTIES COMPILE_OPTIONS "-UCurl_rename;-DCurl_rename=CurlHostRename_nid_no_patch")
+    set_source_files_properties("${library}/http.c"
+        DIRECTORY "${library}"
+        PROPERTIES COMPILE_DEFINITIONS "Curl_getformdata=CurlFormData_nid_no_patch")
+    set_source_files_properties("${library}/formdata.c"
+        DIRECTORY "${library}"
+        PROPERTIES COMPILE_DEFINITIONS "curl_mime_filedata=CurlFormFile_nid_no_patch")
     if(WIN32)
         set_source_files_properties("${library}/rename.c" "${library}/curl_multibyte.c"
             DIRECTORY "${library}"

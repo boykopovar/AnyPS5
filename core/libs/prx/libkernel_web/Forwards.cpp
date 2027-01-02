@@ -2782,8 +2782,8 @@ int APS5_VABI sceKernelMapperGetUsageStatsData_nid_disambig1_nid_postfix(void) {
     return sceKernelMapperGetUsageStatsData_nid_no_patch();
 }
 
-int APS5_VABI sceKernelMapperSetPageTablePoolOccupancyNotificationThreshold_nid_disambig1_nid_postfix(void) {
-    return sceKernelMapperSetPageTablePoolOccupancyNotificationThreshold_nid_no_patch();
+int APS5_VABI sceKernelMapperSetPageTablePoolOccupancyNotificationThreshold_nid_disambig1_nid_postfix(int threshold) {
+    return sceKernelMapperSetPageTablePoolOccupancyNotificationThreshold_nid_no_patch(threshold);
 }
 
 int APS5_VABI sceKernelMemoryPoolBatch_nid_disambig1_nid_postfix(const KernelMemoryPoolBatchEntry* entries, int num_entries, int* num_entries_out, int flags) {

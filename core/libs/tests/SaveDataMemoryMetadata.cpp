@@ -109,12 +109,12 @@ static void CheckUnmappedGetMemoryArguments() {
 int main() {
     Require(sceSaveDataCreateTransactionResource(1024) == kSaveDataNotInitialized);
     Require(sceSaveDataDeleteTransactionResource(1) == kSaveDataNotInitialized);
-    const std::uint32_t syncParamUninit[2] = {7531u, 0u};
+    const SaveDataMemorySync syncParamUninit{7531, 0, 0, {}};
     Require(sceSaveDataSyncSaveDataMemory(nullptr) == static_cast<int>(0x809F0000u));
     errno = 71;
     Require(sceSaveDataSyncSaveDataMemory(reinterpret_cast<const void*>(0x10)) == static_cast<int>(0x809F0000u));
     Require(errno == 71);
-    Require(sceSaveDataSyncSaveDataMemory(syncParamUninit) == static_cast<int>(0x809F0001u));
+    Require(sceSaveDataSyncSaveDataMemory(&syncParamUninit) == static_cast<int>(0x809F0001u));
     Require(sceSaveDataSetSaveDataMemory2(nullptr) == static_cast<int>(0x809F0000u));
     errno = 71;
     Require(sceSaveDataSetSaveDataMemory2(reinterpret_cast<const SaveDataMemorySet2*>(0x10)) == static_cast<int>(0x809F0000u));
@@ -273,8 +273,11 @@ int main() {
     std::copy(third.begin(), third.end(), memoryExpected.begin());
     std::copy(fourth.begin(), fourth.end(), memoryExpected.begin() + 16);
     Require(Read(memoryPath) == memoryExpected);
-    const std::uint32_t syncWritten[2] = {7531u, 0u};
-    Require(sceSaveDataSyncSaveDataMemory(syncWritten) == 0);
+    const SaveDataMemorySync syncWritten{7531, 0, 0, {}};
+    Require(sceSaveDataSyncSaveDataMemory(&syncWritten) == 0);
+    SaveDataEvent synced{};
+    Require(sceSaveDataGetEventResult(nullptr, &synced) == 0);
+    Require(synced.type == 3 && synced.error_code == 0 && synced.user_id == 7531 && synced.title_id.data[0] == '\0' && std::strcmp(synced.dir_name.data, "sce_sdmemory") == 0);
     Require(Read(memoryPath) == memoryExpected);
     const auto setupParamPath = std::filesystem::path("_sd_mem/u42/slot0.param");
     const auto setupBinPath = std::filesystem::path("_sd_mem/u42/slot0.bin");
@@ -296,8 +299,8 @@ int main() {
     Require(sceSaveDataSetupSaveDataMemory2(&setup2, &setupResult) == 0);
     Require(setupResult.existed_memory_size == 0);
     Require(Read(setupBinPath) == std::vector<char>(128, 0));
-    const std::uint32_t syncSetup[2] = {42u, 0u};
-    Require(sceSaveDataSyncSaveDataMemory(syncSetup) == 0);
+    const SaveDataMemorySync syncSetup{42, 0, 0, {}};
+    Require(sceSaveDataSyncSaveDataMemory(&syncSetup) == 0);
     Require(Read(setupBinPath) == std::vector<char>(128, 0));
     const auto* setupBytes = reinterpret_cast<const char*>(&setupParam);
     Require(Read(setupParamPath) == std::vector<char>(setupBytes, setupBytes + sizeof(setupParam)));

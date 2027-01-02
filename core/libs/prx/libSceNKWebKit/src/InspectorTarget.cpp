@@ -83,53 +83,147 @@
 
 #include "prx/libSceNKWebKit/include/InspectorTargetExports.hpp"
 
+#include "prx/libSceNKWebKit/include/InventoryExports.hpp"
+#include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
+
+#include <cerrno>
 #include <cstddef>
-#include <cstdint>
 #include <stdexcept>
+#include <utility>
 
 namespace {
 
-struct GuestCallableWrapper {
-    void* const* vtable;
+using NKWebKit::InspectorAbi::InspectorTarget;
+using NKWebKit::InspectorAbi::InspectorTargetVtable;
+using NKWebKit::WtfAbi::VoidCallableWrapper;
+using NKWebKit::WtfAbi::VoidFunction;
+
+struct ErrnoGuard {
+    int savedErrno = errno;
+    ~ErrnoGuard() noexcept { errno = savedErrno; }
 };
 
-struct GuestInspectorTarget {
-    void* const* vtable;
-    GuestCallableWrapper* resumeCallback;
-    std::uint8_t isPaused;
-};
-
-static_assert(offsetof(GuestInspectorTarget, resumeCallback) == 8);
-static_assert(offsetof(GuestInspectorTarget, isPaused) == 16);
-
-enum CallableWrapperSlot : std::size_t {
-    CallableWrapperDeletingDestructor = 1,
-    CallableWrapperCall = 2
-};
-
-GuestInspectorTarget& CheckedTarget(void* self) {
-    if (!self) throw std::invalid_argument("Inspector::InspectorTarget::resume: null this");
-    return *static_cast<GuestInspectorTarget*>(self);
+template<typename T>
+T ReadGuest(const T* source, const char* caller) {
+    T value{};
+    const ErrnoGuard saved;
+    if (!GuestCopyIn_nid_no_patch(&value, source, sizeof(value)))
+        GuestFault_nid_no_patch(caller);
+    return value;
 }
 
-void CallCallableWrapper(GuestCallableWrapper& wrapper, CallableWrapperSlot slot) {
-    if (!wrapper.vtable) throw std::invalid_argument("Inspector::InspectorTarget::resume: WTF::Function wrapper without vtable");
-    using Function = void (APS5_VABI*)(GuestCallableWrapper*);
-    reinterpret_cast<Function>(const_cast<void*>(wrapper.vtable[slot]))(&wrapper);
+template<typename T>
+void WriteGuest(T* destination, const T& value, const char* caller) {
+    const ErrnoGuard saved;
+    if (!GuestCopyOut_nid_no_patch(destination, &value, sizeof(value)))
+        GuestFault_nid_no_patch(caller);
 }
 
+template<typename T>
+T* RequireTarget(T* self) {
+    if (!self) throw std::invalid_argument("null Inspector::InspectorTarget");
+    return self;
 }
+
+const NKWebKit::WtfAbi::VoidCallableWrapperVtable* VtableOf(const VoidCallableWrapper* wrapper, const char* caller) {
+    const auto* const vtable = ReadGuest(&wrapper->vtable, caller);
+    if (!vtable) throw std::invalid_argument("Inspector::InspectorTarget: WTF::Function wrapper without vtable");
+    return vtable;
+}
+
+void SetCallback(VoidFunction* function, VoidCallableWrapper* wrapper, const char* caller) {
+    VoidCallableWrapper* const previous = ReadGuest(&function->callableWrapper, caller);
+    WriteGuest(&function->callableWrapper, wrapper, caller);
+    if (previous) {
+        const auto* const vtable = VtableOf(previous, caller);
+        const auto deletingDestructor = ReadGuest(&vtable->deletingDestructor, caller);
+        if (!deletingDestructor) GuestFault_nid_no_patch(caller);
+        deletingDestructor(previous);
+    }
+}
+
+template<typename TSlot, typename TFunction>
+TSlot Slot(TFunction function) {
+    return reinterpret_cast<TSlot>(reinterpret_cast<void*>(function));
+}
+
+template<typename TSlot>
+TSlot PureVirtual() {
+    return Slot<TSlot>(&__cxa_pure_virtual_nid_postfix);
+}
+
+const struct {
+    std::ptrdiff_t offsetToTop;
+    const void* typeInfo;
+    InspectorTargetVtable dispatch;
+} TargetVtable = {0, nullptr, {
+    &_ZN9Inspector15InspectorTargetD1Ev,
+    &_ZN9Inspector15InspectorTargetD0Ev,
+    PureVirtual<decltype(InspectorTargetVtable::identifier)>(),
+    PureVirtual<decltype(InspectorTargetVtable::type)>(),
+    Slot<decltype(InspectorTargetVtable::isProvisional)>(&_ZNK9Inspector15InspectorTarget13isProvisionalEv),
+    PureVirtual<decltype(InspectorTargetVtable::connect)>(),
+    PureVirtual<decltype(InspectorTargetVtable::disconnect)>(),
+    PureVirtual<decltype(InspectorTargetVtable::sendMessageToTargetBackend)>()}};
+
+}  // namespace
 
 extern "C" {
 
-void APS5_VABI _ZN9Inspector15InspectorTarget6resumeEv(void* self) {
-    GuestInspectorTarget& target = CheckedTarget(self);
-    target.isPaused = 0;
-    if (!target.resumeCallback) return;
-    CallCallableWrapper(*target.resumeCallback, CallableWrapperCall);
-    GuestCallableWrapper* callback = target.resumeCallback;
-    target.resumeCallback = nullptr;
-    if (callback) CallCallableWrapper(*callback, CallableWrapperDeletingDestructor);
+void APS5_VABI _ZN9Inspector15InspectorTargetC2Ev(InspectorTarget* self) {
+    RequireTarget(self);
+    const InspectorTargetVtable* const vtable = &TargetVtable.dispatch;
+    VoidCallableWrapper* const nullWrapper = nullptr;
+    const bool notPaused = false;
+    WriteGuest(&self->vtable, vtable, __func__);
+    WriteGuest(&self->resumeCallback.callableWrapper, nullWrapper, __func__);
+    WriteGuest(&self->isPaused, notPaused, __func__);
+}
+
+void APS5_VABI _ZN9Inspector15InspectorTargetD2Ev(InspectorTarget* self) {
+    RequireTarget(self);
+    const InspectorTargetVtable* const vtable = &TargetVtable.dispatch;
+    WriteGuest(&self->vtable, vtable, __func__);
+    SetCallback(&self->resumeCallback, nullptr, __func__);
+}
+
+void APS5_VABI _ZN9Inspector15InspectorTargetD1Ev(InspectorTarget* self) {
+    _ZN9Inspector15InspectorTargetD2Ev(self);
+}
+
+void APS5_VABI _ZN9Inspector15InspectorTargetD0Ev(InspectorTarget*) {
+    GuestFault_nid_no_patch(__func__);
+}
+
+bool APS5_VABI _ZNK9Inspector15InspectorTarget8isPausedEv(const InspectorTarget* self) {
+    return ReadGuest(&RequireTarget(self)->isPaused, __func__);
+}
+
+void APS5_VABI _ZN9Inspector15InspectorTarget5pauseEv(InspectorTarget* self) {
+    const bool paused = true;
+    WriteGuest(&RequireTarget(self)->isPaused, paused, __func__);
+}
+
+void APS5_VABI _ZN9Inspector15InspectorTarget6resumeEv(InspectorTarget* self) {
+    RequireTarget(self);
+    const bool notPaused = false;
+    WriteGuest(&self->isPaused, notPaused, __func__);
+    VoidCallableWrapper* const callback = ReadGuest(&self->resumeCallback.callableWrapper, __func__);
+    if (!callback) return;
+    const auto* const vtable = VtableOf(callback, __func__);
+    const auto call = ReadGuest(&vtable->call, __func__);
+    if (!call) GuestFault_nid_no_patch(__func__);
+    call(callback);
+    SetCallback(&self->resumeCallback, nullptr, __func__);
+}
+
+void APS5_VABI _ZN9Inspector15InspectorTarget17setResumeCallbackEON3WTF8FunctionIFvvEEE(InspectorTarget* self, VoidFunction& callback) {
+    RequireTarget(self);
+    VoidCallableWrapper* const next = ReadGuest(&callback.callableWrapper, __func__);
+    VoidCallableWrapper* const nullWrapper = nullptr;
+    WriteGuest(&callback.callableWrapper, nullWrapper, __func__);
+    SetCallback(&self->resumeCallback, next, __func__);
 }
 
 }

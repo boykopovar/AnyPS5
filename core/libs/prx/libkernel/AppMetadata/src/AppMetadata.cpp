@@ -1,6 +1,7 @@
 #include "prx/libkernel/AppMetadata/include/AppMetadata.hpp"
 #include "prx/libkernel/AppMetadata/include/ParamJsonParser.hpp"
 #include "prx/libkernel/AppMetadata/include/ParamSfoParser.hpp"
+#include "prx/libc/include/AppArchive.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/RunReport.hpp"
 #include "prx/libc/include/RunReportComponent.hpp"
@@ -56,9 +57,11 @@ bool mountDirectory(const std::filesystem::path& path) {
 }
 
 ParsedParamJson parseParams(const std::filesystem::path& paramJson, const std::filesystem::path& paramSfo) {
-    if (fileExists(paramJson)) return parseParamJson(paramJson);
-    if (fileExists(paramSfo)) return parseParamSfo(paramSfo);
-    throw std::runtime_error("param.json or param.sfo not found");
+    std::error_code jsonError, sfoError;
+    if (std::filesystem::exists(paramJson, jsonError)) return parseParamJson(paramJson);
+    if (std::filesystem::exists(paramSfo, sfoError)) return parseParamSfo(paramSfo);
+    if (jsonError || sfoError) throw std::system_error(jsonError ? jsonError : sfoError, "cannot check title metadata");
+    throw AppMetadataNotFound("param.json or param.sfo not found");
 }
 
 void ensureTitleLoaded() {
@@ -111,7 +114,7 @@ const bool g_sandboxApp0Mounted = [] {
         const auto parsed = parseParams(metadata / "param.json", metadata / "param.sfo");
         if (parsed.titleId.empty()) return false;
         AddPathAlias_nid_no_patch((std::string("/mnt/sandbox/") + parsed.titleId + "_000/app0").c_str(), (run / "app0").string().c_str());
-        return true;
+        return parsed.titleId.find_first_of("/\\:") == std::string::npos && mountDirectory(run / "mnt" / "sandbox" / (parsed.titleId + "_000"));
     } catch (const std::exception&) {
         return false;
     }
@@ -141,18 +144,23 @@ const bool g_dataMounted = [] {
         const auto metadata = run / "app0" / "sce_sys";
         if (!fileExists(metadata / "param.json") && !fileExists(metadata / "param.sfo")) return false;
         mountDirectory(run / "devlog" / "app");
-        return mountDirectory(run / "data");
+        return mountDirectory(run / "data" / "homebrew");
     } catch (const std::exception&) {
         return false;
     }
 }();
 
-void ensureIconLoaded() {
-    std::lock_guard lock(g_metadataMutex);
-    if (g_iconAttempted) return;
-    g_iconAttempted = true;
-    const auto resolvedPath = ResolvePath_nid_no_patch(AppMetadataIconGuestPath);
-    if (!fileExists(resolvedPath)) return;
+std::vector<std::uint8_t> ReadIconBytes(const std::filesystem::path& resolvedPath) {
+    if (AppArchiveOnly_nid_no_patch(resolvedPath)) {
+        AppArchiveNode node{};
+        if (!AppArchiveLookup_nid_no_patch(resolvedPath, &node) || node.Directory) throw std::runtime_error("failed to open icon0.png");
+        if (node.Size == 0) throw std::runtime_error("icon0.png is empty or unreadable");
+        std::vector<std::uint8_t> bytes(node.Size);
+        if (AppArchiveRead_nid_no_patch(node.Handle, 0, bytes.data(), bytes.size()) != bytes.size())
+            throw std::runtime_error("failed to read icon0.png");
+        return bytes;
+    }
+    if (!fileExists(resolvedPath)) return {};
     std::ifstream file(resolvedPath, std::ios::binary);
     if (!file.is_open()) throw std::runtime_error("failed to open icon0.png");
     file.seekg(0, std::ios::end);
@@ -162,6 +170,15 @@ void ensureIconLoaded() {
     std::vector<std::uint8_t> bytes(static_cast<std::size_t>(fileSize));
     file.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
     if (!file || file.gcount() != static_cast<std::streamsize>(bytes.size())) throw std::runtime_error("failed to read icon0.png");
+    return bytes;
+}
+
+void ensureIconLoaded() {
+    std::lock_guard lock(g_metadataMutex);
+    if (g_iconAttempted) return;
+    g_iconAttempted = true;
+    auto bytes = ReadIconBytes(ResolveArchivedPath_nid_no_patch(AppMetadataIconGuestPath));
+    if (bytes.empty()) return;
     constexpr std::uint8_t PngSignature[8] = {0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A};
     if (bytes.size() < 8 || std::memcmp(bytes.data(), PngSignature, sizeof(PngSignature)) != 0) throw std::runtime_error("icon0.png is not a valid PNG file");
     g_iconBytes = std::move(bytes);
@@ -211,6 +228,11 @@ AppTitleId GetAppTitleId_nid_postfix() {
 
 bool HasAppParamJson_nid_no_patch() {
     return fileExists(ResolvePath_nid_no_patch(AppMetadataParamJsonGuestPath));
+}
+
+bool HasAppMetadata_nid_no_patch() {
+    return fileExists(ResolvePath_nid_no_patch(AppMetadataParamJsonGuestPath)) ||
+           fileExists(ResolvePath_nid_no_patch(AppMetadataParamSfoGuestPath));
 }
 
 AppContentVersion GetAppContentVersion_nid_no_patch() {

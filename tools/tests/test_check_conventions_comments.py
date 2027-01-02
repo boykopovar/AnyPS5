@@ -1,6 +1,7 @@
 import contextlib
 import io
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -13,6 +14,81 @@ import check_conventions
 from check_conventions import STUB_BODY, SYSTEM_DEPENDENCY, Check, function_body, is_debt, links, output, python_comments, cmake_comments, silent_stub_debt
 
 CONVENTIONS_TEST_SHARDS = 12
+
+
+def git_test_env(root):
+    env = {key: value for key, value in os.environ.items()
+           if key not in ("GITHUB_EVENT_PATH", "GITHUB_STEP_SUMMARY", "GITHUB_ACTIONS", "GIT_CONFIG_PARAMETERS")}
+    env.update(
+        GIT_AUTHOR_NAME="Conventions Test",
+        GIT_AUTHOR_EMAIL="test@example.com",
+        GIT_COMMITTER_NAME="Conventions Test",
+        GIT_COMMITTER_EMAIL="test@example.com",
+        GIT_CONFIG_COUNT="3",
+        GIT_CONFIG_KEY_0="commit.gpgsign",
+        GIT_CONFIG_VALUE_0="false",
+        GIT_CONFIG_KEY_1="safe.directory",
+        GIT_CONFIG_VALUE_1=str(root),
+        GIT_CONFIG_KEY_2="maintenance.auto",
+        GIT_CONFIG_VALUE_2="false",
+    )
+    return env
+
+
+def run_git(root, *args):
+    return subprocess.run(
+        ["git", *args],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=True,
+        env=git_test_env(root),
+    ).stdout
+
+
+def create_template_repo(files=None, message="test: add convention fixture"):
+    directory = tempfile.TemporaryDirectory()
+    root = Path(directory.name) / "repo"
+    root.mkdir()
+    run_git(root, "init", "-q")
+    if files:
+        for relative, content in files.items():
+            target = root / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+        run_git(root, "add", ".")
+        run_git(root, "commit", "-qm", message)
+    return directory, root
+
+
+def run_checker_in_process(root, base="HEAD~1", head="HEAD"):
+    previous_cwd = Path.cwd()
+    previous_env = os.environ.copy()
+    env = git_test_env(root)
+    captured = io.StringIO()
+    try:
+        os.environ.clear()
+        os.environ.update(env)
+        os.chdir(root)
+        with contextlib.redirect_stdout(captured):
+            check = Check(base, head)
+            check.code()
+            check.build()
+            check.shaders()
+            check.assembly()
+            check.repository()
+            check.docs()
+            check.debt_entries()
+            check.debt_fragments()
+            check.workflows()
+            check.commits()
+            check.env_reference()
+            code = output(check, "boykopovar/AnyPS5")
+    finally:
+        os.chdir(previous_cwd)
+        os.environ.clear()
+        os.environ.update(previous_env)
+    return subprocess.CompletedProcess([], code, captured.getvalue(), "")
 
 
 def iter_test_cases(suite):
@@ -403,41 +479,27 @@ class SilentStubSectionTests(unittest.TestCase):
     entry = f"- [Existing limitation](../../../{path}) - console layout is unknown.\n"
     library_debt = "docs/dev/debt/libSceExample.md"
 
+    @classmethod
+    def setUpClass(cls):
+        files = {
+            "docs/dev/TechnicalDebt.md": "# Project technical debt\n",
+            "core/libs/prx/libSceExample/Reference.hpp": "",
+            "core/libs/prx/libSceOther/Reference.hpp": "",
+        }
+        cls._template_dir, cls._template_root = create_template_repo(files, "docs: record technical debt")
+        cls.addClassCleanup(cls._template_dir.cleanup)
+
     def check_stub(self, debt_text, debt_path=library_debt):
-        checker = Path(__file__).resolve().parents[1] / "check_conventions.py"
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-
-            def git(*args):
-                return subprocess.run(
-                    ["git", "-c", f"safe.directory={root}", "-c", "user.name=Conventions Test",
-                     "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", *args],
-                    cwd=root, capture_output=True, text=True, check=True,
-                )
-
-            git("init", "-q")
-            debt = root / "docs/dev/TechnicalDebt.md"
-            debt.parent.mkdir(parents=True)
-            debt.write_text("# Project technical debt\n", encoding="utf-8")
-            for library in ("libSceExample", "libSceOther"):
-                reference = root / "core/libs/prx" / library / "Reference.hpp"
-                reference.parent.mkdir(parents=True)
-                reference.write_text("", encoding="utf-8")
-            git("add", ".")
-            git("commit", "-qm", "docs: record technical debt")
+            root = Path(directory) / "repo"
+            shutil.copytree(self._template_root, root)
             source = root / self.path
             source.write_text("int APS5_VABI sceExample() { return 0; }\n", encoding="utf-8")
             (root / debt_path).parent.mkdir(parents=True, exist_ok=True)
             (root / debt_path).write_text(debt_text, encoding="utf-8")
-            git("add", ".")
-            git("commit", "-qm", "feat: add example export")
-            env = {key: value for key, value in os.environ.items()
-                   if key not in ("GITHUB_EVENT_PATH", "GITHUB_STEP_SUMMARY", "GITHUB_ACTIONS")}
-            env.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="safe.directory", GIT_CONFIG_VALUE_0=str(root))
-            return subprocess.run(
-                [sys.executable, str(checker), "--base", "HEAD~1"],
-                cwd=root, capture_output=True, text=True, env=env, timeout=120,
-            )
+            run_git(root, "add", ".")
+            run_git(root, "commit", "-qm", "feat: add example export")
+            return run_checker_in_process(root)
 
     def require_rejected(self, debt, debt_path=library_debt):
         result = self.check_stub(debt, debt_path)
@@ -451,15 +513,29 @@ class SilentStubSectionTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("All conventions checks passed", result.stdout)
 
-    def test_debt_outside_silent_stubs_does_not_exempt_export(self):
-        for section in ("Build", "Unknown function info", "Functional"):
-            with self.subTest(section=section):
-                self.require_rejected(f"# libSceExample technical debt\n\n### {section}\n\n{self.entry}")
+    def require_rejected_outside_silent_stubs(self, section):
+        self.require_rejected(f"# libSceExample technical debt\n\n### {section}\n\n{self.entry}")
 
-    def test_entries_after_silent_stubs_do_not_exempt_export(self):
-        for heading in ("# Other debt", "## Other debt", "### Functional"):
-            with self.subTest(heading=heading):
-                self.require_rejected(f"# libSceExample technical debt\n\n### Silent stubs\n\n{heading}\n\n{self.entry}")
+    def test_debt_in_build_does_not_exempt_export(self):
+        self.require_rejected_outside_silent_stubs("Build")
+
+    def test_debt_in_unknown_function_info_does_not_exempt_export(self):
+        self.require_rejected_outside_silent_stubs("Unknown function info")
+
+    def test_debt_in_functional_does_not_exempt_export(self):
+        self.require_rejected_outside_silent_stubs("Functional")
+
+    def require_rejected_after_silent_stubs(self, heading):
+        self.require_rejected(f"# libSceExample technical debt\n\n### Silent stubs\n\n{heading}\n\n{self.entry}")
+
+    def test_entry_under_a_later_top_heading_does_not_exempt_export(self):
+        self.require_rejected_after_silent_stubs("# Other debt")
+
+    def test_entry_under_a_later_second_level_heading_does_not_exempt_export(self):
+        self.require_rejected_after_silent_stubs("## Other debt")
+
+    def test_entry_under_a_later_section_does_not_exempt_export(self):
+        self.require_rejected_after_silent_stubs("### Functional")
 
     def test_file_entry_in_silent_stubs_exempts_export(self):
         self.require_accepted(f"# libSceExample technical debt\n\n### Silent stubs\n\n{self.entry}")
@@ -506,11 +582,14 @@ class SilentStubSectionTests(unittest.TestCase):
         self.assertIn("docs/dev/debt/libSceExample.md:5: error: [debt-file]", result.stdout)
         self.assertIn("docs/dev/debt/shader.md", result.stdout)
 
+    continued_entry = "- sceExample is unverified against the console\n  ([reference](../../../core/libs/prx/libSceExample/Reference.hpp)).\n"
+
     def test_entry_linking_core_on_a_continuation_line_goes_in_the_library_file(self):
-        entry = "- sceExample is unverified against the console\n  ([reference](../../../core/libs/prx/libSceExample/Reference.hpp)).\n"
-        result = self.check_stub(f"# libSceExample technical debt\n\n### Functional\n\n{entry}")
+        result = self.check_stub(f"# libSceExample technical debt\n\n### Functional\n\n{self.continued_entry}")
         self.assertNotIn("[debt-file]", result.stdout + result.stderr)
-        result = self.check_stub(f"# Project technical debt\n\n### Functional\n\n{entry.replace('../../../', '../../')}", "docs/dev/TechnicalDebt.md")
+
+    def test_entry_linking_core_on_a_continuation_line_is_rejected_in_the_index(self):
+        result = self.check_stub(f"# Project technical debt\n\n### Functional\n\n{self.continued_entry.replace('../../../', '../../')}", "docs/dev/TechnicalDebt.md")
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("docs/dev/TechnicalDebt.md:5: error: [debt-file]", result.stdout)
         self.assertIn("docs/dev/debt/libSceExample.md", result.stdout)
@@ -545,40 +624,30 @@ class SilentStubBodyEditTests(unittest.TestCase):
     working = "int APS5_VABI sceExampleClose(int handle) {\n    return handle < 0 ? -1 : 0;\n}\n"
     stub = "int APS5_VABI sceExampleStub(void) {\n    return 0;\n}\n"
 
+    @classmethod
+    def setUpClass(cls):
+        cls._template_dir, cls._template_root = create_template_repo()
+        cls.addClassCleanup(cls._template_dir.cleanup)
+
     def check_edit(self, before, after, debt=unlisted, fragment=None):
-        checker = Path(__file__).resolve().parents[1] / "check_conventions.py"
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-
-            def git(*args):
-                return subprocess.run(
-                    ["git", "-c", f"safe.directory={root}", "-c", "user.name=Conventions Test",
-                     "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", *args],
-                    cwd=root, capture_output=True, text=True, check=True,
-                )
-
-            git("init", "-q")
+            root = Path(directory) / "repo"
+            shutil.copytree(self._template_root, root)
             (root / "docs/dev/debt").mkdir(parents=True)
             (root / "docs/dev/TechnicalDebt.md").write_text("# Project technical debt\n", encoding="utf-8")
             (root / "docs/dev/debt/libSceExample.md").write_text(debt, encoding="utf-8")
             source = root / self.path
             source.parent.mkdir(parents=True)
             source.write_text(before, encoding="utf-8")
-            git("add", ".")
-            git("commit", "-qm", "feat: add example exports")
+            run_git(root, "add", ".")
+            run_git(root, "commit", "-qm", "feat: add example exports")
             source.write_text(after, encoding="utf-8")
             if fragment is not None:
                 (root / "docs/dev/debt/changes").mkdir()
                 (root / "docs/dev/debt/changes/example.md").write_text(fragment, encoding="utf-8")
-            git("add", ".")
-            git("commit", "-qm", "fix: change example exports")
-            env = {key: value for key, value in os.environ.items()
-                   if key not in ("GITHUB_EVENT_PATH", "GITHUB_STEP_SUMMARY", "GITHUB_ACTIONS")}
-            env.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="safe.directory", GIT_CONFIG_VALUE_0=str(root))
-            return subprocess.run(
-                [sys.executable, str(checker), "--base", "HEAD~1"],
-                cwd=root, capture_output=True, text=True, env=env, timeout=120,
-            )
+            run_git(root, "add", ".")
+            run_git(root, "commit", "-qm", "fix: change example exports")
+            return run_checker_in_process(root)
 
     def require_rejected(self, before, after, line, name="sceExampleOpen", debt=unlisted, fragment=None):
         result = self.check_edit(before, after, debt, fragment)
@@ -643,48 +712,44 @@ class SilentStubBodyEditTests(unittest.TestCase):
 
 
 class TestFixtureExportTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        files = {
+            "core/libs/prx/libkernel/src/Time.cpp": "std::uint64_t APS5_VABI sceKernelGetProcessTime() { return now(); }\n",
+            "core/libs/prx/libSceNgs2/tests/Render.cpp": "static int APS5_VABI Process(int value) { return value; }\n",
+        }
+        cls._template_dir, cls._template_root = create_template_repo(files, "feat: add libraries")
+        cls.addClassCleanup(cls._template_dir.cleanup)
+
     def check(self, path, text=None, base=None):
         files = path if text is None else {path: text}
-        checker = Path(__file__).resolve().parents[1] / "check_conventions.py"
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-
-            def git(*args):
-                return subprocess.run(
-                    ["git", "-c", f"safe.directory={root}", "-c", "user.name=Conventions Test",
-                     "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", *args],
-                    cwd=root, capture_output=True, text=True, check=True,
-                )
+            root = Path(directory) / "repo"
+            shutil.copytree(self._template_root, root)
 
             def write(relative, content):
                 target = root / relative
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_text(content, encoding="utf-8")
 
-            git("init", "-q")
-            write("core/libs/prx/libkernel/src/Time.cpp", "std::uint64_t APS5_VABI sceKernelGetProcessTime() { return now(); }\n")
-            write("core/libs/prx/libSceNgs2/tests/Render.cpp", "static int APS5_VABI Process(int value) { return value; }\n")
-            for relative, content in (base or {}).items():
-                write(relative, content)
-            git("add", ".")
-            git("commit", "-qm", "feat: add libraries")
+            if base:
+                for relative, content in base.items():
+                    write(relative, content)
+                run_git(root, "add", ".")
+                run_git(root, "commit", "--amend", "-qm", "feat: add libraries")
             for relative, content in files.items():
                 write(relative, content)
-            git("add", ".")
-            git("commit", "-qm", "feat: add source")
-            env = {key: value for key, value in os.environ.items()
-                   if key not in ("GITHUB_EVENT_PATH", "GITHUB_STEP_SUMMARY", "GITHUB_ACTIONS")}
-            env.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="safe.directory", GIT_CONFIG_VALUE_0=str(root))
-            return subprocess.run(
-                [sys.executable, "-I", str(checker), "--base", "HEAD~1"],
-                cwd=root, capture_output=True, text=True, env=env, timeout=20,
-            )
+            run_git(root, "add", ".")
+            run_git(root, "commit", "-qm", "feat: add source")
+            return run_checker_in_process(root)
 
     def test_pragma_once_is_allowed_whatever_its_spacing(self):
         allowed = ("#pragma once", "#pragma  once", "#pragma\t once", "#  pragma   once")
         result = self.check({f"core/libs/prx/libSceAjm/include/Port{index}.hpp": f"{directive}\nint Port{index}();\n"
                              for index, directive in enumerate(allowed)})
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_pragma_other_than_once_is_rejected_whatever_its_spacing(self):
         rejected = ("#pragma pack(1)", "#pragma  pack(1)", "#pragma oncely", "#pragma  once_more")
         result = self.check({f"core/libs/prx/libSceAjm/include/Port{index}.hpp": f"{directive}\nint Port{index}();\n"
                              for index, directive in enumerate(rejected)})
@@ -728,17 +793,22 @@ class TestFixtureExportTests(unittest.TestCase):
         self.assertIn("core/libs/prx/libSceLibcInternal/Export.cpp:1: error: [duplicate-export]", result.stdout)
         self.assertIn("setjmp_nid_postfix is also in libc", result.stdout)
 
-    def test_export_shadowing_a_spaced_or_split_assembly_export_is_a_duplicate(self):
-        for macro, call in (("APS5_ASM_FUNCTION", ' ("setjmp_nid_postfix")'),
-                            ("APS5_ASM_FUNCTION", '(\n        "setjmp_nid_postfix")'),
-                            ("APS5_SIGNAL_ASM_FUNCTION", ' (\n        "setjmp_nid_postfix")')):
-            with self.subTest(macro=macro, call=call):
-                result = self.check("core/libs/prx/libSceLibcInternal/Export.cpp",
-                                    "int APS5_VABI setjmp_nid_postfix(void) {\n    NotImplemented_nid_no_patch(__func__);\n    return 0;\n}\n",
-                                    base={"core/libs/prx/libc/src/JumpBuffer.cpp": 'asm(".text\\n"\n    ' + macro + call + '\n    "    ret\\n");\n'})
-                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-                self.assertIn("core/libs/prx/libSceLibcInternal/Export.cpp:1: error: [duplicate-export]", result.stdout)
-                self.assertIn("setjmp_nid_postfix is also in libc", result.stdout)
+    def require_shadowed_assembly_export(self, macro, call):
+        result = self.check("core/libs/prx/libSceLibcInternal/Export.cpp",
+                            "int APS5_VABI setjmp_nid_postfix(void) {\n    NotImplemented_nid_no_patch(__func__);\n    return 0;\n}\n",
+                            base={"core/libs/prx/libc/src/JumpBuffer.cpp": 'asm(".text\\n"\n    ' + macro + call + '\n    "    ret\\n");\n'})
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("core/libs/prx/libSceLibcInternal/Export.cpp:1: error: [duplicate-export]", result.stdout)
+        self.assertIn("setjmp_nid_postfix is also in libc", result.stdout)
+
+    def test_export_shadowing_a_spaced_assembly_export_is_a_duplicate(self):
+        self.require_shadowed_assembly_export("APS5_ASM_FUNCTION", ' ("setjmp_nid_postfix")')
+
+    def test_export_shadowing_a_split_assembly_export_is_a_duplicate(self):
+        self.require_shadowed_assembly_export("APS5_ASM_FUNCTION", '(\n        "setjmp_nid_postfix")')
+
+    def test_export_shadowing_a_spaced_and_split_signal_assembly_export_is_a_duplicate(self):
+        self.require_shadowed_assembly_export("APS5_SIGNAL_ASM_FUNCTION", ' (\n        "setjmp_nid_postfix")')
 
     def test_assembly_export_in_another_library_is_a_duplicate(self):
         result = self.check("core/libs/prx/libSceAudioOut/src/Clock.cpp",
@@ -812,13 +882,16 @@ class TestFixtureExportTests(unittest.TestCase):
         self.assertIn("core/libs/tests/Fixture.S:3: error: [comment]", result.stdout)
         self.assertNotIn("core/libs/tests/Fixture.S:2:", result.stdout)
 
+    licence_notice = ("/*-\n * Copyright (c) 1990 The Regents of the University of California.\n"
+                      " * Redistribution and use in source and binary forms, with or without\n"
+                      " * modification, are permitted provided that the conditions are met.\n */\n")
+
     def test_licence_notice_in_assembly_is_not_reported(self):
-        notice = ("/*-\n * Copyright (c) 1990 The Regents of the University of California.\n"
-                  " * Redistribution and use in source and binary forms, with or without\n"
-                  " * modification, are permitted provided that the conditions are met.\n */\n")
-        result = self.check("core/libs/tests/Fixture.S", notice + ".text\n    ret\n")
+        result = self.check("core/libs/tests/Fixture.S", self.licence_notice + ".text\n    ret\n")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        result = self.check("core/libs/tests/Fixture.S", notice + ".text\n    // save the frame\n    ret\n")
+
+    def test_comment_after_a_licence_notice_in_assembly_is_reported(self):
+        result = self.check("core/libs/tests/Fixture.S", self.licence_notice + ".text\n    // save the frame\n    ret\n")
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("core/libs/tests/Fixture.S:7: error: [comment]", result.stdout)
 
@@ -912,23 +985,24 @@ class SystemDependencyTests(unittest.TestCase):
 
 
 class RepositoryChecksTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._template_dir, cls._template_root = create_template_repo({"README.md": "Project\n"})
+        cls.addClassCleanup(cls._template_dir.cleanup)
+
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
-        self.root = Path(self.directory.name)
+        self.root = Path(self.directory.name) / "repo"
+        shutil.copytree(self._template_root, self.root)
         self.original = Path.cwd()
         os.chdir(self.root)
-        self.git("init", "-q")
-        (self.root / "README.md").write_text("Project\n", encoding="utf-8")
-        self.commit()
 
     def tearDown(self):
         os.chdir(self.original)
         self.directory.cleanup()
 
     def git(self, *args):
-        return subprocess.run(["git", "-c", "user.name=Conventions Test", "-c",
-                               "user.email=test@example.com", "-c", "commit.gpgsign=false", *args],
-                              capture_output=True, text=True, check=True).stdout.strip()
+        return run_git(self.root, *args).strip()
 
     def commit(self):
         self.git("add", ".")

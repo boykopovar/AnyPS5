@@ -1,0 +1,5 @@
+# libkernel
+
+## add Functional
+
+- [Event flag errno](../../../core/libs/prx/libkernel/EventFlag/src/EventFlag.cpp) (libkernel) - a failure sets `errno` where payload processes on a PS5 (firmware 11.60, one run per case) did: 22 and 63 from `sceKernelCreateEventFlag` for the attributes 0x30 and 0xffffffff, a null name and a name of 32 bytes or more; 60, 22 and 3 from `sceKernelWaitEventFlag` for a timeout, an invalid pattern or mode and a deleted or null handle; 16, 22 and 3 from `sceKernelPollEventFlag` for an unsatisfied pattern, an invalid pattern or mode and a deleted, null or unknown handle; 3 from `sceKernelSetEventFlag` for a null handle. Success leaves it unchanged, as measured. Other invalid attributes and modes set 22 too, unmeasured. Not measured, so `errno` stays unchanged: a wait with a timeout of 0, a set of a deleted flag, a null output pointer, a second waiter, a wait ended by a cancel or a delete, and failures of open, close, clear, cancel and delete. A title process was not measured.

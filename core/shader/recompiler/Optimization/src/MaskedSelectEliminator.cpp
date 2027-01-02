@@ -14,15 +14,7 @@
 #include <vector>
 
 namespace ShaderRecompiler {
-namespace {
-
-constexpr std::uint32_t DepthLimit = 8;
-
-bool isSelect(IrOpcode opcode) {
-    return opcode == IrOpcode::SelectU1 || opcode == IrOpcode::SelectU32 || opcode == IrOpcode::SelectF32;
-}
-
-bool isLaneLocal(IrOpcode opcode) {
+bool IrOpcodeIsLaneLocal(IrOpcode opcode) {
     if (IrOpcodeHasSideEffects(opcode)) return false;
     switch (opcode) {
         case IrOpcode::Identity:
@@ -201,6 +193,14 @@ bool isLaneLocal(IrOpcode opcode) {
     }
 }
 
+namespace {
+
+constexpr std::uint32_t DepthLimit = 8;
+
+bool isSelect(IrOpcode opcode) {
+    return opcode == IrOpcode::SelectU1 || opcode == IrOpcode::SelectU32 || opcode == IrOpcode::SelectF32;
+}
+
 bool readsOnlyWhereActive(IrOpcode opcode) {
     switch (opcode) {
         case IrOpcode::LoadBufferU8:
@@ -238,10 +238,11 @@ bool readsOnlyWhereActive(IrOpcode opcode) {
 
 bool isExplicitLodSample(const IrProgram& program, const IrValue& value) {
     if (value.Opcode() != IrOpcode::ImageSampleRaw && value.Opcode() != IrOpcode::ImageGatherRaw) return false;
-    if (program.Resources().stage != IrShaderStage::Pixel) return true;
+    const auto stage = program.Resources().stage;
+    if (stage != IrShaderStage::Pixel && (stage != IrShaderStage::Compute || value.Opcode() == IrOpcode::ImageGatherRaw)) return true;
     const auto index = value.Flags<MemoryFlags>().index;
     if (index >= program.Resources().memoryInfo.size()) return false;
-    return (program.Resources().memoryInfo[index].imageSampleFlags & (RdnaImageSampleFlagDerivative | RdnaImageSampleFlagLod | RdnaImageSampleFlagLevelZero)) != 0u;
+    return SampleExplicitLod(program, program.Resources().memoryInfo[index]);
 }
 
 bool isImmediate(const IrValue* value, std::uint32_t immediate) {
@@ -1223,7 +1224,7 @@ private:
         slot(unread, user.Id(), MaskSets::All);
         slot(groups, user.Id(), std::uint32_t{0});
         if (sameBlock ? user.IsPhi() : !followable(regions, user.Parent(), family.acrossLoops)) return known = Reader::Outside;
-        const bool passes = user.IsPhi() || isLaneLocal(user.Opcode()) || isExplicitLodSample(program, user) || (sampledByQuad && user.Opcode() == IrOpcode::ImageSampleRaw);
+        const bool passes = user.IsPhi() || IrOpcodeIsLaneLocal(user.Opcode()) || isExplicitLodSample(program, user) || (sampledByQuad && user.Opcode() == IrOpcode::ImageSampleRaw);
         return known = passes ? Reader::Passes : Reader::Reads;
     }
 
@@ -1392,7 +1393,7 @@ std::uint32_t removeIntraBlockLoopSelects(IrProgram& program, const std::vector<
             IrValue* inst = *it;
             if (!inst->HasUses() || inst->Opcode() == IrOpcode::Phi) continue;
             const bool select = isSelect(inst->Opcode()) && inst->ArgumentCount() == 3u;
-            if (!select && !isLaneLocal(inst->Opcode())) continue;
+            if (!select && !IrOpcodeIsLaneLocal(inst->Opcode())) continue;
             const IrValue* target = select ? inst->Argument(0)->Resolve() : nullptr;
             const IrValue* common = nullptr;
             bool ok = true;

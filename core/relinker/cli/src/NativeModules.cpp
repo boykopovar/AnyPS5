@@ -108,7 +108,7 @@ NativeModules ReadModules(const std::filesystem::path& inputPath, const std::fil
         auto directory = Io::NormalizePath(root / relative);
         if (!directory.has_filename()) directory = directory.parent_path();
         if (!std::filesystem::is_directory(directory)) throw Domain::RelinkerException("Guest module path is not a directory: " + Io::Utf8Path(directory));
-        const auto actualRelative = Io::CanonicalPath(directory).lexically_relative(canonicalRoot);
+        const auto actualRelative = Io::LexicallyRelative(Io::CanonicalPath(directory), canonicalRoot);
         if (actualRelative.empty() || *actualRelative.begin() == "..")
             throw Domain::RelinkerException("--module-dir must be a directory inside the guest module parent directory: " + name);
         const auto duplicate = std::find_if(directories.begin(), directories.end(), [&](const auto& existing) { return SameDirectory(existing, directory); });

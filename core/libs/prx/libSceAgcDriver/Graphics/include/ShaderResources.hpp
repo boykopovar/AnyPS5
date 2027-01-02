@@ -33,6 +33,10 @@ struct WriteSubscription;
 class ProofBreakTrace;
 }
 
+namespace ShaderRecompiler {
+struct ShaderBufferResource;
+}
+
 namespace AgcDriver::Graphics {
 class ProofWorkTrace;
 
@@ -40,6 +44,7 @@ class Recorder;
 
 void FlushCachedTextures(VkDevice device);
 void ClearCachedTextures(VkDevice device);
+void NoteReleasedTexture(const std::shared_ptr<Texture>& texture, std::uint64_t address);
 struct WriteIndexOutcomes {
     std::uint64_t accepted = 0;
     std::uint64_t partial = 0;
@@ -92,11 +97,13 @@ struct TextureCacheUse {
     std::uint64_t digestBytes = 0;
 };
 TextureCacheUse TextureCacheUsage();
+void RechargeCachedStorageImage(const StorageTexture& image);
+void AgeSampledRescanForTest(std::chrono::steady_clock::duration age);
 void OverrideCacheBudgetForTest(std::uint64_t bytes);
 void SampledFromStorageForTest(bool enabled);
 std::uint64_t SampledTextureCacheBudget(const Context& context);
 std::uint64_t HostBackedAdmissionBudgetForTest(const Context& context);
-std::shared_ptr<Texture> CachedSampledTexture(const Context& context, std::span<const std::uint32_t> words, VkImageViewType multisampleViewType = VK_IMAGE_VIEW_TYPE_2D);
+std::shared_ptr<Texture> CachedSampledTexture(const Context& context, std::span<const std::uint32_t> words, VkImageViewType multisampleViewType = VK_IMAGE_VIEW_TYPE_2D, bool unormView = false);
 std::shared_ptr<Texture> CachedSampledTableTexture(const Context& context, std::span<const std::uint32_t> words);
 std::shared_ptr<Texture> CachedTableTexture(const Context& context, std::span<const std::uint32_t> words, const GuestTextureResource& resource, std::uint64_t guestBytes, bool depthCompare);
 bool PendingSourceServesSample(const Context& context, const StorageTexture& source, const GuestTextureResource& resource, std::uint64_t guestBytes, bool depthCompare);
@@ -131,8 +138,22 @@ std::shared_ptr<StorageTexture> CachedStorageLayers(const Context& context, cons
 // Whether `image` is still the storage cache's image of its surface (what CachedStorageSurface
 // would return); a true answer counts as a use for the cache's eviction order, as a lookup would.
 bool StorageImageCached(const Context& context, const StorageTexture* image);
-bool StorageImageServesKeys(const StorageTexture& image, std::uint64_t dccAddress);
+struct StorageImageKeys {
+    std::uint64_t dccAddress = 0;
+    bool dccAlphaOnMsb = false;
+};
+bool StorageImageServesKeys(const StorageTexture& image, StorageImageKeys keys);
 bool StorageImageServesMetadata(const StorageTexture& image, const GuestTextureResource& resource);
+struct VariantKeySpan {
+    std::uint64_t dccAddress = 0;
+    std::uint64_t bytes = 0;
+    DccKeys keys = DccKeys::Uncompressed;
+    bool requireSameKeys = false;
+};
+struct VariantWrite {
+    std::uint64_t base = 0;
+    std::optional<StorageTexture::WriteRecord> write;
+};
 std::shared_ptr<StorageTexture> RepeatStorageSurface(const Context& context, const GuestTextureResource& resource, const std::shared_ptr<StorageTexture>& stored);
 
 // Defined in Texture.cpp beside the pending-results registry, for the fast Revalidate below: whether
@@ -368,6 +389,17 @@ public:
         DescriptorCache::SetAllocation fragmentAllocation;
         DescriptorCache::SetAllocation allocation;
         std::vector<Snapshot> snapshots;
+        const BdaResources* faultRecord = nullptr;
+        struct Held {
+            std::size_t allocation;
+            std::uint64_t address;
+            std::weak_ptr<Buffer> buffer;
+            VkDeviceSize offset;
+            std::size_t bytes;
+            VkBuffer handle;
+        };
+        std::vector<Held> held;
+        std::shared_ptr<DrawBindings> sets;
         ~DrawBindings();
     };
     struct MovedBuffer {
@@ -379,25 +411,40 @@ public:
         VkDeviceSize inPlaceOffset = 0;
         std::uint32_t adjustment = 0;
     };
+    struct DrawSlot {
+        std::shared_ptr<BdaResources> record;
+        std::shared_ptr<DrawBindings> bindings;
+        std::uint64_t generation = 0;
+        bool busy = false;
+    };
+    struct DrawSlotPool {
+        std::mutex mutex;
+        std::vector<std::shared_ptr<DrawSlot>> slots;
+    };
     struct DrawUse {
         DrawUse() = default;
         DrawUse(const DrawUse&) = delete;
         DrawUse& operator=(const DrawUse&) = delete;
         ~DrawUse();
+        void Release(bool completed) noexcept;
         std::shared_ptr<BdaResources> record;
         std::shared_ptr<DrawBindings> bindings;
         std::shared_ptr<std::atomic<bool>> ownRecord;
+        std::shared_ptr<DrawSlotPool> slotPool;
+        std::shared_ptr<DrawSlot> slot;
     };
     std::shared_ptr<DrawUse> BeginDrawUse(Recorder& recorder, bool separateBindings) const;
     void CompleteDrawUse(DrawUse& use) const;
     void BindDrawUse(VkCommandBuffer commands, VkPipelineLayout layout, const DrawUse* use) const;
     void PrepareDrawUse(const DrawUse* use) const;
     void RecordDrawUse(VkCommandBuffer commands, VkPipelineLayout layout, const DrawUse* use) const;
-    std::shared_ptr<DrawBindings> PrepareDrawBindings(Recorder& recorder, std::span<const MovedBuffer> moved = {}, bool movedOnly = false, const BdaResources* faultRecord = nullptr) const;
+    std::shared_ptr<DrawBindings> PrepareDrawBindings(Recorder& recorder, std::span<const MovedBuffer> moved = {}, bool movedOnly = false, const BdaResources* faultRecord = nullptr, DrawUse* use = nullptr) const;
     void RetainDrawBindings(Recorder& recorder, const std::shared_ptr<DrawBindings>& bindings, const DrawUse* use) const;
     std::optional<std::vector<MovedBuffer>> MovedReadOnlyBuffers(std::span<const CompiledShader> shaders, Recorder& recorder, const ColorTarget* target) const;
     static std::uint64_t GuestBufferBytes(const ShaderRecompiler::DescriptorBinding& binding, std::size_t element);
     std::uint64_t guestBufferBytes(const ShaderRecompiler::DescriptorBinding& binding, std::size_t element) const;
+    bool sizeFollowsWords(const ShaderRecompiler::DescriptorBinding& binding, std::size_t element) const;
+    static std::uint64_t SwizzledBytesUpTo(const ShaderRecompiler::ShaderBufferResource& descriptor, std::uint64_t bytes, std::uint64_t other);
     static std::uint64_t BytesUpToTarget(std::uint64_t address, std::uint64_t bytes, std::uint64_t stride, const ColorTarget* target);
     enum class MoveRefusal : std::size_t { None, Shape, NotGuest, Written, Limit, Inaccessible, Overlap, Bindings, OldInputPending, Count };
     struct MoveProof {
@@ -426,10 +473,12 @@ public:
     bool HasHostGpuCopies() const { return guestMemory.HasHostGpuCopies(); }
     bool HasStagedCopies() const { return guestMemory.HasStagedCopies(); }
     const void* MemoryOwner() const { return &guestMemory; }
+    std::vector<ResidentOwed::Key> ResidentOwnerKeys() const { return guestMemory.ResidentOwnerKeys(); }
     void CopyBacksAfterRun(std::shared_ptr<ShaderResources> self) { afterRunSelf = std::move(self); }
     void RunAccesses(std::vector<std::array<std::uint64_t, 3>>& out, bool dataWritten = true, bool unknownImageReads = false) const;
     void MovedRunAccesses(const DrawBindings& bindings, std::vector<std::array<std::uint64_t, 3>>& out) const;
     bool HoldsLease() const { return guestMemory.HoldsLease(); }
+    VkDescriptorBufferInfo guestFillTarget(std::uint64_t address, std::size_t bytes) const { return guestMemory.FillTarget(address, bytes); }
     bool StorePages() const;
     bool SpaceReuse() const { return spaceReuse; }
     static bool SpaceReuseDisabled();
@@ -455,6 +504,7 @@ public:
     // The recorder's hazard tracker inputs (Recorder::NoteAccess): the written elements' guest
     // ranges, the regions read in place, and the storage images with whether each is written.
     const std::vector<std::pair<std::uint64_t, std::uint64_t>>& GpuWrites() const { return guestMemory.Writes(); }
+    void PartialDwordStores(std::vector<std::pair<std::uint64_t, std::uint64_t>>& out, std::span<const std::pair<std::uint64_t, std::uint64_t>> except = {}) const { guestMemory.PartialDwordStores(out, except); }
     const std::vector<std::pair<std::uint64_t, std::uint64_t>>& WriteOnlyRanges() const { return writeOnlyRanges; }
     std::vector<std::pair<std::uint64_t, std::uint64_t>> InPlaceReads() const { return guestMemory.InPlaceReads(); }
     void InPlaceReads(std::vector<std::pair<std::uint64_t, std::uint64_t>>& out) const { guestMemory.InPlaceReads(out); }
@@ -619,6 +669,7 @@ private:
         bool imageTable = false;
         std::optional<std::array<std::uint32_t, 8>> storedWords;
         std::uint32_t storedMip = 0;
+        bool storedFirstLayer = false;
     };
     std::vector<DescribedRange> describedRanges;
     struct Allocation {
@@ -629,6 +680,7 @@ private:
         ShaderRecompiler::DescriptorRole role = ShaderRecompiler::DescriptorRole::ShaderData;
         // Guest buffers: whether the shader may store to the range (see addGuestBuffer).
         bool written = true;
+        bool stored = false;
         bool writeOnly = false;
         // Data buffers: the words the buffer holds once the recorded work ran (see RefreshData).
         std::vector<std::uint32_t> dataWords;
@@ -638,6 +690,10 @@ private:
         std::uint32_t dataByte = 0;
         bool oversized = false;
         bool atomic = false;
+        std::array<std::uint32_t, 4> guestWords{};
+        std::uint64_t guestTargetAddress = 0;
+        bool hasGuestWords = false;
+        bool guestTargetIndependent = false;
     };
     struct DataPatch {
         std::size_t allocation;
@@ -675,6 +731,11 @@ private:
         std::vector<std::pair<std::uint32_t, std::uint32_t>> samplerRejections;
     };
     std::vector<TableStage> tableStages;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> imageTableRanges;
+    std::vector<VariantKeySpan> variantKeySpans;
+    bool variantKeySpansHold() const;
+    std::vector<VariantWrite> variantWrites;
+    bool variantWritesHold() const;
     std::array<std::size_t, 2> tableBindings{std::numeric_limits<std::size_t>::max(), std::numeric_limits<std::size_t>::max()};
     std::array<std::uint32_t, 2> tableElements{};
     std::array<std::size_t, 2> storageTableBindings{std::numeric_limits<std::size_t>::max(), std::numeric_limits<std::size_t>::max()};
@@ -710,7 +771,7 @@ private:
     // is its bufferAtomic (see GuestBufferMemory::AddWritable).
     std::size_t addGuestBuffer(const ShaderRecompiler::DescriptorBinding& binding, std::uint32_t element, const ColorTarget* target, std::uint64_t indexAddress, std::size_t indexBytes, bool written, bool atomic, bool read, std::uint32_t extent);
     std::size_t addDataBuffer(std::span<const std::uint32_t> words);
-    void requireGuestBuffers(std::span<const MovedBuffer> moved = {}) const;
+    void requireGuestBuffers(std::span<const MovedBuffer> moved = {}, bool claim = true) const;
     bool movedInPlace(Recorder& recorder, const Allocation& item, std::uint64_t address, std::uint64_t size, MovedBuffer& entry, bool counted = true) const;
     // Stage A: the layout entry of an image binding (samplers are taken at once, the sampler cache
     // locks itself); stage B looks the sampled textures and storage images up (resolveImageBinding).
@@ -827,6 +888,7 @@ private:
         bool depthCompare = false;
         bool table = false;
         bool known = false;
+        bool variant = false;
     };
     std::shared_ptr<GuestMemory::WriteSubscription> writeSubscription;
     std::uint64_t subscribedGeneration = 0;
@@ -845,6 +907,7 @@ private:
     std::vector<ImagePosition> indexImagePositions;
     bool rebound = false;
     bool spaceRebased = false;
+    std::uint64_t descriptorGeneration = 0;
     // T1 (design_cpu_final M3): brings the overlapping surfaces' own objects up to date exactly as
     // the full walk's lookups would, in the walk's binding order, without the lookups: a storage
     // image's Refresh (which stores the foreign images over its surface first), a view's source's
@@ -914,6 +977,9 @@ private:
     void prepareFaultSlot() const;
     void writeDrawSets(DrawBindings& result, const BdaResources* faultRecord) const;
     std::shared_ptr<std::atomic<bool>> ownRecordBusy = std::make_shared<std::atomic<bool>>(false);
+    std::shared_ptr<DrawSlotPool> drawSlotPool = std::make_shared<DrawSlotPool>();
+    mutable std::shared_ptr<DrawBindings> baseDrawBindings;
+    mutable std::uint64_t baseBindingsGeneration = 0;
     mutable std::vector<VkDescriptorPoolSize> drawPoolSizes;
     // Guest buffer elements bound read-only: each use of this object skips that many pending-write
     // notes (counted in MarkGpuWrites for the [buffers] line).
@@ -928,15 +994,11 @@ private:
     std::vector<bool> textureFirstLayer;
     std::unordered_set<std::size_t> arrayViewTextures;
     std::vector<bool> textureBaseLevel;
-    std::vector<bool> textureSrgb;
+    std::vector<std::uint8_t> textureGamma;
     std::vector<std::shared_ptr<StorageTexture>> storageTextures;
     std::vector<VkImageView> multisampleStorageViews;
     std::vector<std::uint32_t> storageMips;
-    struct StorageBindingKeys {
-        std::uint64_t address;
-        bool alphaOnMsb;
-    };
-    std::vector<StorageBindingKeys> storageKeys;
+    std::vector<StorageImageKeys> storageKeys;
     std::vector<bool> storageFirstLayer;
     std::vector<bool> storageLayered;
     std::vector<bool> storageWritten;
@@ -1057,12 +1119,13 @@ public:
     // With `object`, erases the entry only while it still holds that object (a replacement made
     // meanwhile by another worker stays).
     void Remove(const Key& key, const ShaderResources* object = nullptr);
+    void DropReleasedTextures(std::vector<std::shared_ptr<ShaderResources>>* evicted = nullptr);
     bool TryDropReleasedTextures(std::vector<std::shared_ptr<ShaderResources>>* evicted = nullptr);
     void RemoveImage(const StorageTexture* image, std::vector<std::shared_ptr<ShaderResources>>* evicted = nullptr);
     bool TryRemoveImage(const StorageTexture* image, std::vector<std::shared_ptr<ShaderResources>>* evicted = nullptr);
     bool TryNoteReaders(std::unordered_map<const StorageTexture*, ShaderResources::ImageReaders>& images) const;
     bool TryRemoveUnusedImage(const StorageTexture* image, std::vector<std::shared_ptr<ShaderResources>>& evicted);
-    bool TryDropSampled(std::size_t maxEntries, std::vector<std::shared_ptr<ShaderResources>>& evicted);
+    bool TryDropSampled(std::size_t maxEntries, std::vector<std::shared_ptr<ShaderResources>>& evicted, bool keepRecent = false);
     // Moves the entry to the front of the LRU (a recipe hit uses its template without Find, and a
     // hot template must not age out under the recipes that depend on it); false when no entry.
     bool Touch(const Key& key);
@@ -1111,7 +1174,12 @@ private:
         }
     };
     mutable AgcDriver::Mutex mutex;
-    std::list<std::pair<Key, std::shared_ptr<ShaderResources>>> entries;
+    struct Entry {
+        Key first;
+        std::shared_ptr<ShaderResources> second;
+        std::uint64_t present = 0;
+    };
+    std::list<Entry> entries;
     std::unordered_map<Key, decltype(entries)::iterator, KeyHash> index;
     std::size_t capacity = 0;
     bool fixedCapacity = false;
