@@ -2,6 +2,8 @@
 
 #include "Ngs2Test.hpp"
 
+#include <windows.h>
+
 #include <string_view>
 
 static HANDLE finish = nullptr;
