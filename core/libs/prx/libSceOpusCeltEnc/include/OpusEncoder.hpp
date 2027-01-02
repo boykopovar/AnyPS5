@@ -67,13 +67,15 @@ public:
 
     int Terminate(const std::uint32_t* context) {
         if (!context) fail("null context");
+        std::uint32_t contextId = 0;
+        if (!GuestCopyIn_nid_no_patch(&contextId, context, sizeof contextId)) fail("unreadable context");
         std::lock_guard lock(mutex);
-        if (!contexts.contains(*context)) fail("unknown context");
+        if (!contexts.contains(contextId)) fail("unknown context");
         for (const auto& [id, encoder] : encoders)
-            if (encoder->context == *context) fail("termination with live encoders is not implemented");
+            if (encoder->context == contextId) fail("termination with live encoders is not implemented");
         for (const auto& [state, encoder] : multistreamEncoders)
-            if (encoder->context == *context) fail("termination with live encoders is not implemented");
-        contexts.erase(*context);
+            if (encoder->context == contextId) fail("termination with live encoders is not implemented");
+        contexts.erase(contextId);
         return 0;
     }
 
@@ -101,11 +103,13 @@ public:
         if (!acceptedRate(sampleRate)) return error(codes.rateErrorOffset);
         if (channels != 1 && channels != 2) return error(codes.channelsErrorOffset);
         if (createApplication != requiredApplication) return error(codes.applicationErrorOffset);
+        std::uint32_t contextId = 0;
+        if (!GuestCopyIn_nid_no_patch(&contextId, context, sizeof contextId)) fail("unreadable context");
         ReplacedEncoders replaced;
         {
             std::lock_guard lock(mutex);
-            if (!contexts.contains(*context)) fail("unknown context");
-            replaced = Make(state, *context, sampleRate, channels);
+            if (!contexts.contains(contextId)) fail("unknown context");
+            replaced = Make(state, contextId, sampleRate, channels);
         }
         Retire(replaced);
         return 0;
