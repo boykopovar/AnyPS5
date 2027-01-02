@@ -1,5 +1,8 @@
 #include "prx/libSceJsc/libSceJsc.hpp"
+#include "prx/libc/include/General.hpp"
+#include "tests/GuardedBuffer.hpp"
 
+#include <cerrno>
 #include <climits>
 #include <cstddef>
 #include <cstdint>
@@ -7,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <string>
 #include <type_traits>
 
 namespace {
@@ -57,6 +61,19 @@ bool Throws(Function function) {
         function();
     } catch (const std::invalid_argument&) {
         return true;
+    }
+    return false;
+}
+
+template <typename Function>
+bool GuestFaults(Function function, const char* name) {
+    try {
+        static_cast<void>(function());
+    } catch (const GuestFaultError& error) {
+        const std::string message = error.what();
+        return message.find(name) != std::string::npos && message.find("faults on") != std::string::npos;
+    } catch (const std::runtime_error&) {
+        return false;
     }
     return false;
 }
@@ -176,6 +193,46 @@ void TestNullFrameThrows() {
     }), __LINE__);
 }
 
+void TestUnreadableFrameFaults() {
+    GuardedBuffer mapped;
+    mapped.NoAccess();
+    auto* const unreadable = mapped.Front<ProtoCallFrame>();
+    errno = 71;
+    Check(GuestFaults([&] { return _ZNK3JSC14ProtoCallFrame9codeBlockEv(unreadable); }, "_ZNK3JSC14ProtoCallFrame9codeBlockEv") && errno == 71, __LINE__);
+    errno = 71;
+    Check(GuestFaults([&] { return _ZN3JSC14ProtoCallFrame14needArityCheckEv(unreadable); }, "_ZN3JSC14ProtoCallFrame14needArityCheckEv") && errno == 71, __LINE__);
+}
+
+void TestInitFaults() {
+    int globalObject = 0;
+    int callee = 0;
+    std::uint64_t args[2] = {0x1111, 0x2222};
+    constexpr const char* function = "_ZN3JSC14ProtoCallFrame4initEPNS_9CodeBlockEPNS_14JSGlobalObjectEPNS_8JSObjectENS_7JSValueEiPS7_";
+    GuardedBuffer readOnly;
+    readOnly.ReadOnly();
+    auto* const readOnlyFrame = readOnly.Front<ProtoCallFrame>();
+    unsigned char readOnlyBefore[sizeof(ProtoCallFrame)];
+    std::memcpy(readOnlyBefore, readOnlyFrame, sizeof(readOnlyBefore));
+    errno = 71;
+    Check(GuestFaults([&] {
+        _ZN3JSC14ProtoCallFrame4initEPNS_9CodeBlockEPNS_14JSGlobalObjectEPNS_8JSObjectENS_7JSValueEiPS7_(
+            readOnlyFrame, nullptr, &globalObject, &callee, 0xFFFE000000000007ull, 2, args);
+    }, function) && errno == 71, __LINE__);
+    Check(std::memcmp(readOnlyFrame, readOnlyBefore, sizeof(readOnlyBefore)) == 0, __LINE__);
+    GuardedBuffer straddling;
+    auto* const straddlingFrame = reinterpret_cast<ProtoCallFrame*>(straddling.At<unsigned char>(offsetof(ProtoCallFrame, args)));
+    errno = 71;
+    Check(GuestFaults([&] {
+        _ZN3JSC14ProtoCallFrame4initEPNS_9CodeBlockEPNS_14JSGlobalObjectEPNS_8JSObjectENS_7JSValueEiPS7_(
+            straddlingFrame, nullptr, &globalObject, &callee, 0xFFFE000000000007ull, 2, args);
+    }, function) && errno == 71, __LINE__);
+    errno = 71;
+    Check(GuestFaults([&] {
+        _ZN3JSC14ProtoCallFrame4initEPNS_9CodeBlockEPNS_14JSGlobalObjectEPNS_8JSObjectENS_7JSValueEiPS7_(
+            reinterpret_cast<ProtoCallFrame*>(std::uintptr_t{0x10}), nullptr, &globalObject, &callee, 0xFFFE000000000007ull, 2, args);
+    }, function) && errno == 71, __LINE__);
+}
+
 } // namespace
 
 int main() {
@@ -187,5 +244,7 @@ int main() {
     TestCodeBlockReadsSlotZero();
     TestReinitReplacesFields();
     TestNullFrameThrows();
+    TestUnreadableFrameFaults();
+    TestInitFaults();
     return 0;
 }

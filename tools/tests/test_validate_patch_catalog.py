@@ -34,11 +34,11 @@ class CatalogValidatorTests(unittest.TestCase):
         self.entry = {"titleId": "TEST00001", "contentVersion": "01.000.000", "patch": "patch.toml",
                       "targets": {"module.prx": hashlib.sha256(b"module").hexdigest()}}
 
-    def run_validator(self, entries=None):
+    def run_validator(self, entries=None, *options):
         (self.catalog / "index.json").write_text(json.dumps({"format": 1, "entries": entries if entries is not None else [self.entry]}))
         output, errors = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
-            result = validate_patch_catalog.main(["--catalog", str(self.catalog)])
+            result = validate_patch_catalog.main(["--catalog", str(self.catalog), *options])
         return result, output.getvalue(), errors.getvalue()
 
     def test_valid_legacy_and_metadata_entries_need_no_game_files(self):
@@ -53,6 +53,45 @@ class CatalogValidatorTests(unittest.TestCase):
 
     def test_empty_catalog_is_valid(self):
         self.assertEqual(self.run_validator([]), (0, "Catalog validation: 0 entries valid.\n", ""))
+
+    def test_opt_in_evidence_summary_counts_valid_entries_once_per_bucket(self):
+        launch = dict(self.entry, tested=[
+            {"stage": "launch", "result": "passed", "evidence": "Started"},
+            {"stage": "launch", "result": "passed", "evidence": "Started again"},
+        ])
+        gameplay = dict(self.entry, titleId="OTHER0001", tested=[
+            {"stage": "gameplay", "result": "partial", "evidence": "Reached the menu"},
+        ])
+        no_evidence = dict(self.entry, titleId="THIRD0001")
+        invalid = dict(self.entry, titleId="FOURTH001", tested=[{"stage": "launch", "result": "passed"}])
+        entries = [launch, gameplay, no_evidence, invalid]
+        result, output, errors = self.run_validator(entries, "--summary")
+        self.assertEqual(result, 2)
+        self.assertIn("Entries with evidence: 2", output)
+        self.assertIn("Entries without evidence: 1", output)
+        self.assertIn("launch: passed 1, failed 0, partial 0", output)
+        self.assertIn("gameplay: passed 0, failed 0, partial 1", output)
+        self.assertIn("Invalid entries excluded: 1", output)
+        self.assertIn("invalid tested record fields", errors)
+        self.assertIn("Catalog validation: 1 invalid of 4 entries.", errors)
+
+        result, output, errors = self.run_validator(entries, "--json", "--summary")
+        self.assertEqual(result, 2)
+        self.assertEqual(errors, "")
+        summary = json.loads(output)["evidenceSummary"]
+        self.assertEqual((summary["entriesWithEvidence"], summary["entriesWithoutEvidence"],
+                          summary["invalidEntriesExcluded"]), (2, 1, 1))
+        self.assertEqual(summary["byStage"], {"verification": 0, "conversion": 0, "launch": 1, "gameplay": 1})
+        self.assertEqual(summary["byResult"], {"passed": 1, "failed": 0, "partial": 1})
+        self.assertEqual(summary["byStageAndResult"]["launch"]["passed"], 1)
+        self.assertEqual(summary["byStageAndResult"]["gameplay"]["partial"], 1)
+
+    def test_summary_flag_keeps_empty_catalog_exit_status(self):
+        result, output, errors = self.run_validator([], "--summary")
+        self.assertEqual(result, 0)
+        self.assertEqual(errors, "")
+        self.assertIn("Entries with evidence: 0", output)
+        self.assertIn("Catalog validation: 0 entries valid.", output)
 
     def test_byte_order_mark_is_accepted(self):
         (self.catalog / "index.json").write_text(json.dumps({"format": 1, "entries": [self.entry]}), encoding="utf-8-sig")
@@ -139,6 +178,41 @@ class CatalogValidatorTests(unittest.TestCase):
         self.assertEqual(result, 2)
         self.assertIn("invalid tested record fields", errors)
         self.assertIn("target hashes must cover exactly the patch targets", errors)
+
+    def test_outer_whitespace_contributor_duplicates_are_rejected(self):
+        entry = dict(self.entry, contributors=["Alice", " alice "])
+        result, output, errors = self.run_validator([entry])
+        self.assertEqual(result, 2)
+        self.assertEqual(output, "")
+        self.assertIn("duplicate contributor", errors)
+
+    def test_test_record_error_identifies_index_and_field_without_rejecting_neighbor(self):
+        invalid = dict(self.entry, tested=[
+            {"stage": "launch", "result": "passed", "evidence": "Reached title screen"},
+            {"stage": "gameplay", "result": "passed", "evidence": "Saved", "date": "2026-02-30"},
+        ])
+        result, output, errors = self.run_validator([invalid, self.entry])
+        self.assertEqual(result, 2)
+        self.assertEqual(output, "")
+        self.assertIn("Catalog entry 1 ('patch.toml'): invalid: tested[1].date: tested date must be a valid calendar date", errors)
+        self.assertNotIn("Catalog entry 2 ('patch.toml'): invalid", errors)
+
+    def test_missing_and_unknown_fields_are_reported_in_text_and_json(self):
+        invalid = dict(self.entry, descripton="typo")
+        del invalid["targets"]
+        expected = "invalid fields (missing: targets; unknown: descripton)"
+        result, output, errors = self.run_validator([invalid, self.entry])
+        self.assertEqual(result, 2)
+        self.assertEqual(output, "")
+        self.assertIn(f"Catalog entry 1 ('patch.toml'): invalid: {expected}", errors)
+        self.assertNotIn("Catalog entry 2 ('patch.toml'): invalid", errors)
+        (self.catalog / "index.json").write_text(json.dumps({"format": 1, "entries": [invalid, self.entry]}))
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.assertEqual(validate_patch_catalog.main(["--catalog", str(self.catalog), "--json"]), 2)
+        report = json.loads(output.getvalue())
+        self.assertEqual(report["entries"][0]["error"], expected)
+        self.assertTrue(report["entries"][1]["valid"])
 
     def test_patch_file_requires_format_one(self):
         self.patch.write_text('[[patch]]\ntarget = "module.prx"\nva = 0x1000\nexpected = "00"\nvalue = "01"\n')

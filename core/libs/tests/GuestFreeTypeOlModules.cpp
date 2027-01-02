@@ -11,6 +11,7 @@
 
 #include <array>
 #include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -18,12 +19,17 @@
 #include <exception>
 #include <string>
 #ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
 #else
 #include <dlfcn.h>
+#include <sys/mman.h>
+#include <unistd.h>
 #endif
 
 using FreeType::GuestMemoryRec;
@@ -166,6 +172,96 @@ static void TestModuleWrapperGuestPointers() {
     REQUIRE(allocOut == nullptr);
 }
 
+static void TestRemoveModuleGuestPointers(GuestLibrary* library) {
+    REQUIRE(library != nullptr && library->host != nullptr);
+    REQUIRE(sceFreeTypeOlFtaRemoveModuleAutofitter_nid_postfix(nullptr) == 0x21);
+
+    auto* unmappedLibrary = reinterpret_cast<void*>(static_cast<std::uintptr_t>(0x10));
+    errno = 71;
+    REQUIRE(sceFreeTypeOlFtaRemoveModuleAutofitter_nid_postfix(unmappedLibrary) == 0x21);
+    REQUIRE(errno == 71);
+    errno = 71;
+    REQUIRE(sceFreeTypeOlFtaRemoveModuleBdf_nid_postfix(unmappedLibrary) == 0x21);
+    REQUIRE(errno == 71);
+
+    alignas(GuestLibrary) unsigned char rawLibrary[sizeof(GuestLibrary) + alignof(GuestLibrary)];
+    std::memset(rawLibrary, 0xAA, sizeof(rawLibrary));
+    void* misalignedLibrary = rawLibrary + 1;
+    errno = 71;
+    REQUIRE(sceFreeTypeOlFtaRemoveModuleAutofitter_nid_postfix(misalignedLibrary) == 0x21);
+    REQUIRE(errno == 71);
+
+#ifdef _WIN32
+    SYSTEM_INFO information;
+    GetSystemInfo(&information);
+    const std::size_t page = information.dwPageSize;
+    auto* memory = static_cast<unsigned char*>(VirtualAlloc(nullptr, page * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    REQUIRE(memory != nullptr);
+#else
+    const std::size_t page = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+    auto* memory = static_cast<unsigned char*>(mmap(nullptr, page * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    REQUIRE(memory != MAP_FAILED);
+#endif
+    std::memset(memory, 0, page * 2);
+
+#ifdef _WIN32
+    DWORD previous = 0;
+    REQUIRE(VirtualProtect(memory, page, PAGE_READONLY, &previous) != 0);
+#else
+    REQUIRE(mprotect(memory, page, PROT_READ) == 0);
+#endif
+    errno = 71;
+    REQUIRE(sceFreeTypeOlFtaRemoveModuleAutofitter_nid_postfix(memory) == 0x21);
+    REQUIRE(errno == 71);
+#ifdef _WIN32
+    REQUIRE(VirtualProtect(memory, page, PAGE_READWRITE, &previous) != 0);
+#else
+    REQUIRE(mprotect(memory, page, PROT_READ | PROT_WRITE) == 0);
+#endif
+
+    REQUIRE(FT_Get_Module(library->host, "autofitter") != nullptr);
+    auto* straddlingHost = memory + page - sizeof(FT_Library);
+    std::memcpy(straddlingHost, &library->host, sizeof(FT_Library));
+#ifdef _WIN32
+    REQUIRE(VirtualProtect(memory + page, page, PAGE_NOACCESS, &previous) != 0);
+#else
+    REQUIRE(mprotect(memory + page, page, PROT_NONE) == 0);
+#endif
+    errno = 71;
+    REQUIRE(sceFreeTypeOlFtaRemoveModuleAutofitter_nid_postfix(straddlingHost) == 0x21);
+    REQUIRE(errno == 71);
+    REQUIRE(FT_Get_Module(library->host, "autofitter") != nullptr);
+
+    auto* straddlingHead = memory + page - 4;
+#ifdef _WIN32
+    REQUIRE(VirtualProtect(memory + page, page, PAGE_READWRITE, &previous) != 0);
+#else
+    REQUIRE(mprotect(memory + page, page, PROT_READ | PROT_WRITE) == 0);
+#endif
+    std::memset(straddlingHead, 0, 4);
+#ifdef _WIN32
+    REQUIRE(VirtualProtect(memory + page, page, PAGE_NOACCESS, &previous) != 0);
+#else
+    REQUIRE(mprotect(memory + page, page, PROT_NONE) == 0);
+#endif
+    errno = 71;
+    REQUIRE(sceFreeTypeOlFtaRemoveModuleBdf_nid_postfix(straddlingHead) == 0x21);
+    REQUIRE(errno == 71);
+
+#ifdef _WIN32
+    REQUIRE(VirtualProtect(memory + page, page, PAGE_READWRITE, &previous) != 0);
+    REQUIRE(VirtualFree(memory, 0, MEM_RELEASE) != 0);
+#else
+    REQUIRE(mprotect(memory + page, page, PROT_READ | PROT_WRITE) == 0);
+    REQUIRE(munmap(memory, page * 2) == 0);
+#endif
+
+    REQUIRE(sceFreeTypeOlFtaRemoveModuleAutofitter_nid_postfix(library) == 0);
+    REQUIRE(FT_Get_Module(library->host, "autofitter") == nullptr);
+    sceFreeTypeOlFtaAddModuleAutofitter_nid_postfix(library);
+    REQUIRE(FT_Get_Module(library->host, "autofitter") != nullptr);
+}
+
 int main() {
     GuestLibrary* library = nullptr;
     REQUIRE(FT_Init_FreeType_nid_postfix(&library) == 0);
@@ -232,6 +328,8 @@ int main() {
         entry.add(library);
         REQUIRE(FT_Get_Module(native, entry.name) != nullptr);
     }
+
+    TestRemoveModuleGuestPointers(library);
 
     REQUIRE(sceFreeTypeOlFtaSupportFormatBdf_nid_postfix(library) == 0);
     REQUIRE(sceFreeTypeOlFtaSupportFormatPcf_nid_postfix(library) == 0);

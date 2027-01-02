@@ -73,9 +73,23 @@ void TestCascadeFeedforwardStateAcrossSplitBlocks() {
     RequireSameFilter(split, uninterrupted);
 }
 
+void TestPanningAroundTheFront() {
+    constexpr int Centre = 2;
+    for (const float x : {0.0f, -0.0f, 1e-30f, -1e-30f, -1e-8f, -4.371139e-8f, -1e-7f, -2.3e-7f, -1e-6f}) {
+        const float direction[3]{x, 0.0f, -1.0f};
+        std::array<float, 8> gains{};
+        AudioPropagation::Dsp::panCoefficients(direction, gains.data());
+        float power = 0.0f;
+        for (const float gain : gains) power += gain * gain;
+        Require(std::abs(gains[Centre] - 1.0f) < 1e-4f, "a direction straight ahead reaches the centre speaker");
+        Require(std::abs(power - 1.0f) < 1e-4f, "panning keeps the power of the source");
+    }
+}
+
 }
 
 int main() {
+    TestPanningAroundTheFront();
     TestFeedbackStateAcrossSplitBlocks();
     TestCascadeFeedforwardStateAcrossSplitBlocks();
     return 0;

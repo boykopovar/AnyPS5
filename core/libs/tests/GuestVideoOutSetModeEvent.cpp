@@ -33,7 +33,7 @@ int Collect(KernelEqueue queue, std::array<KernelEvent, 2>& events) {
 
 }
 
-int main() {
+static int RunTests() {
     VideoOutTestEnvironment environment;
     int handle = 0;
     try {
@@ -83,4 +83,8 @@ int main() {
     std::printf("guest VideoOut set-mode event tests passed\n");
     LibcRunShutdown_nid_postfix();
     return 0;
+}
+
+int main() {
+    return RunVideoOutTest<RunTests>();
 }

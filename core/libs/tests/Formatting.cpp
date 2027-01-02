@@ -218,6 +218,24 @@ static void CheckFloatingScanRange() {
     Require(scan("1e300") == std::pair{1, 0});
 }
 
+static void CheckScanRoundsDoubleOnce() {
+    struct Case {
+        const char* input;
+        const char* format;
+    };
+    const Case cases[]{{"9007199254740993.000001", "%lf"}, {"1.00000000000000011102230246251565404236316680908203126", "%le"},
+        {"-8282491211770.7690429687499999999999999", "%lg"}, {"0x1.00000000000008000001p0", "%la"}, {"9007199254740993.000001e+", "%lf"}};
+    using Scanner = int (APS5_VABI*)(const char*, const char*, ...);
+    for (const Scanner scan : {Scanner{sscanf_nid_postfix}, Scanner{ScanList}, Scanner{sscanf_s_nid_postfix}}) {
+        for (const Case& test : cases) {
+            double value = 0.0;
+            errno = 0;
+            Require(scan(test.input, test.format, &value) == 1 && errno == 0);
+            Require(std::bit_cast<std::uint64_t>(value) == std::bit_cast<std::uint64_t>(strtod_nid_postfix(test.input, nullptr)));
+        }
+    }
+}
+
 static void CheckDanglingExponentMantissa() {
     struct Case {
         const char* field;
@@ -511,6 +529,16 @@ static bool CheckWidePrecision() {
         bool faulted = false;
         try {
             snprintf_nid_postfix(nullptr, 32, "%.1ls", u"\u00e9");
+        } catch (const GuestFaultError&) {
+            faulted = true;
+        }
+        Require(faulted);
+    }
+    Require(snprintf_nid_postfix(nullptr, 0, "%d", 1) == 1);
+    {
+        bool faulted = false;
+        try {
+            snprintf_nid_postfix(nullptr, 32, "%d", 1);
         } catch (const GuestFaultError&) {
             faulted = true;
         }
@@ -1499,6 +1527,7 @@ int main(int argc, char** argv) {
     CheckNanSequenceScan();
     CheckSecureCountBeforeInputFailure();
     CheckFloatingScanRange();
+    CheckScanRoundsDoubleOnce();
     CheckPercentAndLiteralAtEnd();
     CheckScanIgnoredLengths();
     CheckPlainScanResults();

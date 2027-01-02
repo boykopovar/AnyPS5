@@ -48,6 +48,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <initializer_list>
 #include <thread>
 #include <vector>
 #include <mutex>
@@ -84,7 +85,9 @@ constexpr std::uint32_t Uint16AbgrExport = 7;
 constexpr std::uint32_t Format16161616Float = 71;
 constexpr std::uint32_t Unorm8x4SwappedInfo = 0x8828u;
 constexpr std::uint32_t Uint8x4Info = 0x8428u;
+constexpr std::uint32_t Srgb8x4Info = 0x8628u;
 constexpr std::uint32_t Format8888Unorm = 56;
+constexpr std::uint32_t Format8888Srgb = 130;
 constexpr std::uint32_t Format8888Uint = 60;
 constexpr std::uint32_t Format8888Sint = 61;
 constexpr std::uint32_t Format8Uint = 5;
@@ -96,6 +99,7 @@ constexpr std::array<float, 3> DrawnFloat10_11_11AsReversed{2048.0f, 8192.0f, 0.
 constexpr std::uint32_t SelectXyzw = 0xfacu;
 constexpr std::uint32_t SelectXyz1 = 0x3acu;
 constexpr std::uint32_t SelectZyx1 = 0x32eu;
+constexpr std::uint32_t Format32Uint = 20;
 constexpr std::uint32_t Format32Float = 22;
 constexpr std::uint32_t Format16Unorm = 7;
 constexpr std::uint32_t Type2DMsaa = 14;
@@ -114,6 +118,7 @@ constexpr double EdgeMargin = 1.0 / 32.0;
 constexpr std::uint32_t FillOnes = 0x3c003c00u;
 constexpr std::array<float, 4> Ones{1.0f, 1.0f, 1.0f, 1.0f};
 constexpr std::array<float, 4> Written{0.75f, 0.25f, 0.5f, 1.0f};
+constexpr std::array<float, 4> WrittenWordAsPackedFloat{0.0f, 0.0f, 0.0074462890625f, 1.0f};
 constexpr std::uint32_t StoredSample = 1;
 constexpr std::array<std::uint32_t, 4> PointMipSampler{0u, 0xfffu << 12u, 1u << 26u, 0u};
 
@@ -336,6 +341,20 @@ AgcDriver::Graphics::ColorTarget DecodeSwappedTarget(const Block& block) {
     return color;
 }
 
+AgcDriver::Graphics::ColorTarget DecodeSrgbTarget(const Block& block) {
+    AgcDriver::Registers cx;
+    cx[0x318] = static_cast<std::uint32_t>(block.Address() >> 8u);
+    cx[0x31b] = 0;
+    cx[0x31c] = Srgb8x4Info;
+    cx[0x31d] = MultisampledAttrib;
+    cx[0x3b0] = ((Side - 1u) << 14u) | (Side - 1u);
+    cx[0x3b8] = TiledAttrib3;
+    cx[0x390] = static_cast<std::uint32_t>(block.Address() >> 40u);
+    const auto color = AgcDriver::Graphics::DecodeColorBuffer(cx, 0);
+    Require(color.format == VK_FORMAT_R8G8B8A8_SRGB && color.samples == Samples && color.extent.width == Side && color.extent.height == Side, "the sRGB 8_8_8_8 target did not decode as a 16x16 RGBA8 sRGB surface of 4 samples");
+    return color;
+}
+
 AgcDriver::Graphics::ColorTarget DecodePackedFloatTarget(const Block& block) {
     AgcDriver::Registers cx;
     cx[0x318] = static_cast<std::uint32_t>(block.Address() >> 8u);
@@ -554,7 +573,7 @@ std::vector<SampleWrite> SampleWrites(bool (*selected)(std::uint32_t x, std::uin
     return writes;
 }
 
-void CheckWritten(const std::vector<std::array<float, 4>>& before, const std::vector<std::array<float, 4>>& after, bool (*selected)(std::uint32_t x, std::uint32_t y, std::uint32_t sample), const std::string& what) {
+void CheckWritten(const std::vector<std::array<float, 4>>& before, const std::vector<std::array<float, 4>>& after, bool (*selected)(std::uint32_t x, std::uint32_t y, std::uint32_t sample), const std::string& what, const std::array<float, 4>& stored = Written) {
     std::uint32_t written = 0;
     for (std::uint32_t index = 0; index < after.size(); ++index) {
         const auto pixel = index / Samples;
@@ -564,7 +583,7 @@ void CheckWritten(const std::vector<std::array<float, 4>>& before, const std::ve
         const bool chosen = selected(x, y, sample);
         char where[96];
         std::snprintf(where, sizeof(where), "sample %u of pixel (%u, %u)", sample, x, y);
-        Require(after[index] == (chosen ? Written : before[index]), std::string(where) + (chosen ? " does not hold the stored color " : " changed although it was not stored to ") + what);
+        Require(after[index] == (chosen ? stored : before[index]), std::string(where) + (chosen ? " does not hold the stored color " : " changed although it was not stored to ") + what);
         written += chosen ? 1u : 0u;
     }
     Require(written != 0 && written != after.size(), "the stores covered every sample or none " + what);
@@ -1089,18 +1108,38 @@ void CheckBdaSpan(AgcDriver::VulkanDevice& device, const Block& block, std::size
     }
 }
 
-void RequireRefused(AgcDriver::VulkanDevice& device, const std::array<std::uint32_t, 8>& texture, const std::string& expected, const std::string& what) {
+void RequireRefused(AgcDriver::VulkanDevice& device, const std::array<std::uint32_t, 8>& texture, std::initializer_list<std::string_view> expected, const std::string& what, std::span<const std::uint32_t> code = LoadCode, const std::array<std::uint32_t, 4>& sampler = {}) {
     std::string refusal;
     try {
         std::vector<std::uint32_t> userData;
-        const auto program = CompileLoad(device, texture, userData);
+        const auto program = CompileProgram(device, code, texture, userData, sampler);
         Buffer.fill(0u);
-        device.Dispatch(program, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(LoadCode.data()));
+        device.Dispatch(program, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
         device.WaitIdle();
     } catch (const std::exception& error) {
         refusal = error.what();
     }
-    Require(refusal.find(expected) != std::string::npos, what + " was not refused: " + refusal);
+    Require(std::ranges::any_of(expected, [&](std::string_view text) { return refusal.find(text) != std::string::npos; }), what + " was not refused: " + refusal);
+}
+
+void RequireRefused(AgcDriver::VulkanDevice& device, const std::array<std::uint32_t, 8>& texture, const std::string& expected, const std::string& what, std::span<const std::uint32_t> code = LoadCode, const std::array<std::uint32_t, 4>& sampler = {}) {
+    RequireRefused(device, texture, {std::string_view(expected)}, what, code, sampler);
+}
+
+void RequireSkipDegammaFirstSampleRefused(AgcDriver::VulkanDevice& device, const std::array<std::uint32_t, 8>& texture) {
+    auto sampler = PointMipSampler;
+    sampler[0] |= 1u << 31u;
+    std::string refusal;
+    try {
+        std::vector<std::uint32_t> userData;
+        const auto program = CompileProgram(device, PlaneCode, texture, userData, sampler);
+        Buffer.fill(0u);
+        device.Dispatch(program, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(PlaneCode.data()));
+        device.WaitIdle();
+    } catch (const std::exception& error) {
+        refusal = error.what();
+    }
+    Require(refusal.find("reading sample 0 of a multisampled sRGB texture through a sampler that skips degamma is not implemented") != std::string::npos, "sample 0 of a 4x target read as sRGB through a SKIP_DEGAMMA sampler was not refused: " + refusal);
 }
 
 void CheckHtileClears(AgcDriver::VulkanDevice& device) {
@@ -3346,7 +3385,25 @@ void TextureDccTarget(AgcDriver::VulkanDevice& device, std::uint32_t samples) {
         } else if (mode == 1u) {
             auto alpha = target;
             alpha.dccAlphaOnMsb = !alpha.dccAlphaOnMsb;
+            *static_cast<volatile std::uint8_t*>(dcc.data) = 0x40u;
+            NoteColorMetadataFill(dcc.Address(), dcc.bytes, 0x40404040u);
             refused(alpha, "layout or metadata changed", "another alpha placement on a texture DCC owner");
+            bind(target);
+            CheckUniform(LoadSamples(device, words, samples), expected, "a DCC texture whose metadata refill was noted before a refused alpha placement");
+            auto flipped = words;
+            flipped[6] ^= 1u << 22u;
+            *static_cast<volatile std::uint8_t*>(dcc.data) = 0x40u;
+            NoteColorMetadataFill(dcc.Address(), dcc.bytes, 0x40404040u);
+            RequireRefused(device, flipped, "DCC alpha placement", "sampling a resident DCC owner through a T# with the other alpha placement");
+            CheckUniform(LoadSamples(device, words, samples), expected, "a DCC texture whose metadata refill was noted before a T# with the other alpha placement was refused");
+            *static_cast<volatile std::uint8_t*>(dcc.data) = 0x40u;
+            NoteColorMetadataFill(dcc.Address(), dcc.bytes, 0x40404040u);
+            RequireRefused(device, flipped, "reading sample 0 of multisampled DCC color target", "reading sample 0 of a resident DCC owner through a T# with the other alpha placement", PlaneCode, PointMipSampler);
+            CheckUniform(LoadSamples(device, words, samples), expected, "a DCC texture whose metadata refill was noted before a sample 0 read with the other alpha placement was refused");
+            *static_cast<volatile std::uint8_t*>(dcc.data) = 0x40u;
+            NoteColorMetadataFill(dcc.Address(), dcc.bytes, 0x40404040u);
+            RequireRefused(device, flipped, {"storage image access to multisampled DCC color target", "storage image multisampling is unavailable on the target device"}, "a storage image store to a resident DCC owner through a T# with the other alpha placement", StoreCode);
+            CheckUniform(LoadSamples(device, words, samples), expected, "a DCC texture whose metadata refill was noted before a storage store with the other alpha placement was refused");
         } else if (mode == 2u) {
             *static_cast<volatile std::uint8_t*>(color.data) = 1u;
             refused(target, "writes to a resident multisampled DCC", "a color store before a texture DCC owner took register state");
@@ -3813,6 +3870,10 @@ int main(int argc, char** argv) {
         const auto swappedSamples = LoadSamples(*device, swapped, Format8888Unorm);
         CheckSwappedSamples(swappedSamples);
         CheckFirstSampleReads(*device, TargetDescriptor(swapped, SampleShift, Format8888Unorm), swappedSamples, true, "from a 4x BGRA8 target read through an RGBA8 descriptor");
+        Block srgbTarget(4u * BlockBytes);
+        Draw(*device, TargetState(DecodeSrgbTarget(srgbTarget)), 0, 2u, Unorm8PixelCode);
+        RequireSkipDegammaFirstSampleRefused(*device, TargetDescriptor(srgbTarget, SampleShift, Format8888Srgb));
+        std::puts("sample 0 of a 4x sRGB color target read through a SKIP_DEGAMMA sampler is refused before descriptor creation");
         std::puts("a 4x BGRA8 color target loaded through an RGBA8 texture descriptor reads its drawn color with red and blue swapped");
         Block packedFloat(4u * BlockBytes);
         Draw(*device, TargetState(DecodePackedFloatTarget(packedFloat)));
@@ -3881,7 +3942,6 @@ int main(int argc, char** argv) {
         };
         CheckBufferRefused([&] { dispatch(CompileBufferLoad(*device, block.Address() + 4u, output.Address())); }, "fresh read", missing);
         CheckBufferRefused([&] { dispatch(CompileBufferLoad(*device, block.Address() + colorBytes - 4u, output.Address())); }, "edge read", missing);
-        CheckBufferRefused([&] { dispatch(CompileBufferLoad(*device, block.Address() + colorBytes, block.Address())); }, "write", missing);
         CheckBufferRefused([&] { dispatch(warm); }, "warmed dispatch", missing);
         if (prepared != nullptr) {
             CheckBufferRefused([&] {
@@ -3910,6 +3970,14 @@ int main(int argc, char** argv) {
         std::string failures;
         for (const auto& item : missing) failures += " " + item;
         Require(missing.empty(), "buffer aliases of live native MSAA color memory bypassed the guard:" + failures);
+        Block overwritten(BlockBytes);
+        StoreWords(overwritten, BlockBytes, FillOnes);
+        Draw(*device, TargetState(DecodeTarget(overwritten)));
+        Require(AgcDriver::Graphics::MultisampleColorTargetOver(overwritten.Address(), BlockBytes).has_value(), "the drawn 4x target under a buffer store has no samples on the host");
+        dispatch(CompileBufferLoad(*device, block.Address() + colorBytes, overwritten.Address()));
+        Require(!AgcDriver::Graphics::MultisampleColorTargetOver(overwritten.Address(), BlockBytes).has_value(), "a buffer store over a drawn 4x target did not end it");
+        const std::span overwrittenWords(reinterpret_cast<const std::uint32_t*>(overwritten.data), Threads + 1u);
+        Require(std::all_of(overwrittenWords.begin(), overwrittenWords.end() - 1, [](auto word) { return word == 0u; }) && overwrittenWords.back() == FillOnes, "a buffer store over a drawn 4x target did not leave its words in the memory the target was drawn over");
         recipe.reset();
         prepared.reset();
         RequireRefused(*device, TargetDescriptor(block, 3u), "texture of 8 samples", "loading a 4x target as an 8x texture");
@@ -3981,6 +4049,23 @@ int main(int argc, char** argv) {
         StoreSamples(*device, TargetDescriptor(mixedStore, SampleShift), SampleWrites(oneSample));
         CheckWritten(std::vector<std::array<float, 4>>(Side * Side * Samples, Ones), LoadSamples(*device, mixedStore), oneSample, "into one sample of each pixel of color memory no draw rendered to whose padding alone differs");
         std::puts("stores to one sample of each pixel of a drawn 4x target and to samples of zeroed or non-uniform color memory no draw rendered to reach exactly those samples");
+        Block packedStore(4u * BlockBytes);
+        const auto packedState = TargetState(DecodePackedFloatTarget(packedStore));
+        Draw(*device, packedState);
+        const auto packedDrawn = LoadSamples(*device, packedStore, Format11_11_10Float);
+        CheckPackedFloatSamples(packedDrawn);
+        StoreSamples(*device, TargetDescriptor(packedStore, SampleShift, Format11_11_10Float), SampleWrites(oneSample));
+        const auto packedStored = LoadSamples(*device, packedStore, Format11_11_10Float);
+        CheckWritten(packedDrawn, packedStored, oneSample, "into one sample of each pixel of a drawn 10_11_11 float target");
+        StoreSamples(*device, TargetDescriptor(packedStore, SampleShift, Format32Uint), SampleWrites(leftHalf));
+        auto packedWords = LoadSamples(*device, packedStore, Format11_11_10Float);
+        CheckWritten(packedStored, packedWords, leftHalf, "as 32-bit words into a drawn 10_11_11 float target", WrittenWordAsPackedFloat);
+        Draw(*device, packedState);
+        for (std::size_t index = 0; index < packedWords.size(); ++index) {
+            if (packedDrawn[index] != std::array<float, 4>{0.0f, 0.0f, 0.0f, 1.0f}) packedWords[index] = packedDrawn[index];
+        }
+        CheckLoaded(LoadSamples(*device, packedStore, Format11_11_10Float), packedWords, "from a 10_11_11 float target drawn again after dispatches stored to it");
+        std::puts("stores through format 36 (11_11_10 float) and 32_UINT descriptors to samples of a drawn 4x 10_11_11 float target reach exactly those samples, and a later draw keeps them where it covers nothing");
         for (const auto mode : {TileZ64KBX, TileD64KBX}) {
             Block swizzled(BlockBytes);
             StoreWords(swizzled, colorBytes, FillOnes);

@@ -3,14 +3,11 @@
 #include "SceTypes.hpp"
 #ifdef __linux__
 #include "prx/libc/include/GuestAllocations.hpp"
-#include <cerrno>
 #include <atomic>
 #include <cstdio>
 #include <chrono>
 #include <thread>
 #include <string>
-#include <vector>
-#include <sys/mman.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 #endif
@@ -43,10 +40,6 @@ static constexpr std::size_t LOCAL_SLACK = FRAME_SIZE;
 #endif
 static constexpr std::size_t HOST_CALL_STACK = 256 * 1024;
 static constexpr std::size_t STACK_SIZES[] = {16384, 65536, 1u << 20, 16u << 20};
-#ifdef __linux__
-static void* lastGuestStack = nullptr;
-static std::size_t lastGuestStackSize = 0;
-#endif
 
 #ifdef __linux__
 extern bool GuestThreadStackHostRangeOverlaps(std::uintptr_t start, std::uintptr_t end);
@@ -86,10 +79,6 @@ static void* APS5_VABI Worker(void* arg) {
     void* address = nullptr;
     std::size_t size = 0;
     Require(scePthreadAttrGetstack(&attr, &address, &size) == SCE_OK);
-#ifdef __linux__
-    lastGuestStack = address;
-    lastGuestStackSize = size;
-#endif
     Require(scePthreadAttrDestroy(&attr) == SCE_OK);
     Require(size == requested);
 
@@ -148,10 +137,10 @@ static void WaitForProbe(StackProbe& probe) {
     }
 }
 
-static void RequireCachedStackDiscarded(const StackProbe& probe) {
+static void RequireCachedStackRetained(const StackProbe& probe) {
     const auto range = GuestAllocations::GuestAllocationsLookup_nid_postfix(probe.markerAddress, false);
     Require(range != nullptr && range->readable && range->writable);
-    Require(*reinterpret_cast<const std::uintptr_t*>(probe.markerAddress) == 0);
+    Require(*reinterpret_cast<const std::uintptr_t*>(probe.markerAddress) == probe.marker);
 }
 
 static bool ReusesOneOf(const StackProbe& probe, const StackProbe* previous, std::size_t count) {
@@ -313,22 +302,6 @@ int main() {
         void* result = nullptr;
         Require(scePthreadJoin(thread, &result) == SCE_OK);
         Require(result == &stackSize);
-#ifdef __linux__
-        if (stackSize == STACK_SIZES[sizeof(STACK_SIZES) / sizeof(STACK_SIZES[0]) - 1]) {
-            const auto pageSize = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
-            const auto stackAddress = reinterpret_cast<std::uintptr_t>(lastGuestStack);
-            const auto firstPageAddress = stackAddress - stackAddress % pageSize;
-            const auto leadingBytes = stackAddress - firstPageAddress;
-            const auto pageCount = (leadingBytes + lastGuestStackSize + pageSize - 1) / pageSize;
-            std::vector<unsigned char> residency(pageCount);
-            if (mincore(reinterpret_cast<void*>(firstPageAddress), pageCount * pageSize, residency.data()) == 0) {
-                for (std::size_t page = 0; page < pageCount; ++page)
-                    Require((residency[page] & 1u) == 0);
-            } else {
-                Require(errno == ENOMEM);
-            }
-        }
-#endif
     }
 #ifdef __linux__
     constexpr std::size_t JoinedStackSize = 81920;
@@ -343,7 +316,7 @@ int main() {
         Require(scePthreadCreate(&thread, &attr, RetainedStackWorker, &joined[i], nullptr) == SCE_OK);
         Require(scePthreadAttrDestroy(&attr) == SCE_OK);
         Require(scePthreadJoin(thread, nullptr) == SCE_OK);
-        RequireCachedStackDiscarded(joined[i]);
+        RequireCachedStackRetained(joined[i]);
     }
     StackProbe joinedReuse;
     joinedReuse.requested = JoinedStackSize;
@@ -356,7 +329,7 @@ int main() {
     Require(scePthreadAttrDestroy(&joinedAttr) == SCE_OK);
     Require(scePthreadJoin(joinedThread, nullptr) == SCE_OK);
     Require(ReusesOneOf(joinedReuse, joined, 6));
-    RequireCachedStackDiscarded(joinedReuse);
+    RequireCachedStackRetained(joinedReuse);
 
     constexpr std::size_t DetachedStackSize = 114688;
     StackProbe detached[5];
@@ -371,6 +344,7 @@ int main() {
         Require(scePthreadAttrDestroy(&attr) == SCE_OK);
         Require(scePthreadDetach(thread) == SCE_OK);
         WaitForProbe(detached[i]);
+        RequireCachedStackRetained(detached[i]);
     }
     StackProbe detachedReuse;
     detachedReuse.requested = DetachedStackSize;
@@ -382,9 +356,10 @@ int main() {
     Require(scePthreadCreate(&detachedThread, &detachedAttr, RetainedStackWorker, &detachedReuse, nullptr) == SCE_OK);
     Require(scePthreadAttrDestroy(&detachedAttr) == SCE_OK);
     Require(scePthreadJoin(detachedThread, nullptr) == SCE_OK);
-    for (const auto& probe : detached) RequireCachedStackDiscarded(probe);
     Require(ReusesOneOf(detachedReuse, detached, 5));
-    RequireCachedStackDiscarded(detachedReuse);
+    for (const auto& probe : detached)
+        if (probe.stack != detachedReuse.stack) RequireCachedStackRetained(probe);
+    RequireCachedStackRetained(detachedReuse);
 
     for (std::size_t stackSize = 4u << 20; stackSize <= 20u << 20; stackSize += 1u << 20) {
         PthreadAttr attr = nullptr;

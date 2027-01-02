@@ -297,6 +297,8 @@ def main():
     except (OSError, ValueError) as error:
         parser.error(str(error))
     modes = {name: getattr(args, name) for name in ("ieee", "denorm32", "denorm16", "dx10_clamp", "round32", "round16", "fp16_overflow")}
+    if (args.ieee is None) != (args.dx10_clamp is None):
+        parser.error("ieee and dx10_clamp must both be none (gfx12) or both numeric (other targets); no target accepts a mixed pair")
     if args.validate_only:
         wave = 64 if args.wave64 else 32
         padded = (len(rows) + wave - 1) // wave * wave

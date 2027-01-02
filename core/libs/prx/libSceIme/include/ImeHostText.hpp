@@ -79,12 +79,24 @@ inline bool IsControl(char32_t point) {
     return point < 0x20 || (point >= 0x7f && point <= 0x9f);
 }
 
-inline std::u16string PreeditUnits(const char* text, std::size_t size) {
+struct Preedit {
     std::u16string units;
-    for (const char32_t point : DecodeUtf8Lenient(text, size, true)) {
-        if (!IsControl(point)) AppendUtf16(units, point);
+    std::int32_t start = 0;
+    std::int32_t length = 0;
+};
+
+inline Preedit PreeditUnits(const char* text, std::size_t size, std::int32_t start, std::int32_t length) {
+    const std::size_t begin = start > 0 ? start : 0;
+    const std::size_t end = begin + (length > 0 ? length : 0);
+    const std::u32string points = DecodeUtf8Lenient(text, size, true);
+    Preedit result;
+    for (std::size_t i = 0; i < points.size(); ++i) {
+        if (IsControl(points[i])) continue;
+        AppendUtf16(result.units, points[i]);
+        if (i < begin) ++result.start;
+        else if (i < end) ++result.length;
     }
-    return units;
+    return result;
 }
 
 inline std::u16string ClipboardUnits(const char* text, std::size_t size, bool multiline) {

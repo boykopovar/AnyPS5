@@ -16,6 +16,7 @@ PRX_DIR = ROOT / "core" / "libs" / "prx"
 SOURCE_EXTENSIONS = (".cpp", ".hpp", ".h", ".c")
 SKIP_DIRS = {"test", "tests", "build", ".git", "3rdparty"}
 
+DECIMAL_CODE = re.compile(r"([+-]?)([0-9]+)")
 ERROR_VALUE = r"(0[xX]8[0-9A-Fa-f]{7}|-[1-9][0-9]{9}|SceKernelError\([0-9]{1,5}\)|SCE_KERNEL_ERROR_[A-Z0-9_]+)[uUlL]*"
 VALUE_EXPR = rf"(?:static_cast<[^>]+>\s*\(\s*|\(\s*(?:unsigned\s+|signed\s+|std::)?(?:int|int32_t|uint32_t|long)\s*\)\s*|\(\s*)?{ERROR_VALUE}\s*\)?"
 
@@ -98,8 +99,13 @@ def parse_error_code(text):
         return int(raw, 16)
     if re.fullmatch(r"8[0-9A-Fa-f]{7}", raw):
         return int(raw, 16)
-    if re.fullmatch(r"-?[0-9]+", raw):
-        value = int(raw, 10)
+    decimal = DECIMAL_CODE.fullmatch(raw)
+    if decimal:
+        sign, digits = decimal.groups()
+        significant = digits.lstrip("0") or "0"
+        if len(significant) > 10:
+            return None
+        value = int(sign + significant, 10)
         if -(1 << 31) <= value < (1 << 32):
             return value & 0xFFFFFFFF
     return None
@@ -107,19 +113,19 @@ def parse_error_code(text):
 
 def parse_facility(text):
     raw = text.strip()
-    if re.fullmatch(r"0[xX][0-9A-Fa-f]{1,8}", raw):
+    if re.fullmatch(r"(?:0[xX])?[0-9A-Fa-f]{1,8}", raw):
         value = int(raw, 16)
-    elif re.fullmatch(r"[0-9A-Fa-f]{1,8}", raw):
-        value = int(raw, 16)
+        if 0x8000 <= value <= 0x8FFF:
+            return value & 0x0FFF
+        if value <= 0x0FFF:
+            return value
     else:
-        raise ValueError(f"invalid facility value: {text!r}")
+        value = parse_error_code(raw)
+        if value is None:
+            raise ValueError(f"invalid facility value: {text!r}")
     if 0x80000000 <= value <= 0x8FFFFFFF:
         return (value >> 16) & 0x0FFF
-    if 0x8000 <= value <= 0x8FFF:
-        return value & 0x0FFF
-    if 0 <= value <= 0x0FFF:
-        return value
-    raise ValueError(f"facility out of range (expected 0x000..0xFFF or 0x8XXX): {text!r}")
+    raise ValueError(f"facility out of range (expected 0x000..0xFFF, 0x8XXX or a full 0x8XXXXXXX code): {text!r}")
 
 
 def decode_code(code):
@@ -259,6 +265,50 @@ def find_conflicts(definitions):
     return {"name_conflicts": name_conflicts, "code_conflicts": code_conflicts}
 
 
+def load_conflict_baseline(path):
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        raise ValueError(f"cannot read conflict baseline {path}: {error}") from error
+    if not isinstance(value, dict) or not isinstance(value.get("name_conflicts"), list):
+        raise ValueError(f"conflict baseline {path}: expected a JSON conflict report with name_conflicts")
+    baseline = {}
+    for index, conflict in enumerate(value["name_conflicts"]):
+        location = f"{path}.name_conflicts[{index}]"
+        if not isinstance(conflict, dict) or not isinstance(conflict.get("name"), str):
+            raise ValueError(f"{location}: expected a conflict object with a name")
+        library = conflict.get("library")
+        codes = conflict.get("codes")
+        if library is not None and not isinstance(library, str):
+            raise ValueError(f"{location}.library: expected a string or null")
+        if not isinstance(codes, list) or not all(isinstance(code, str) for code in codes):
+            raise ValueError(f"{location}.codes: expected an array of code strings")
+        baseline.setdefault((library, conflict["name"]), set()).update(codes)
+    return baseline
+
+
+def new_name_conflicts(report, baseline):
+    added = []
+    for conflict in report["name_conflicts"]:
+        key = (conflict.get("library"), conflict["name"])
+        new_codes = sorted(set(conflict["codes"]) - baseline.get(key, set()))
+        if new_codes:
+            added.append({**conflict, "new_codes": new_codes})
+    return added
+
+
+def render_new_name_conflicts(conflicts):
+    if not conflicts:
+        return "No new name conflicts since baseline."
+    lines = [f"New name conflicts since baseline ({len(conflicts)}):"]
+    for item in conflicts:
+        lines.append(f"  {item['name']} -> {', '.join(item['codes'])} (new: {', '.join(item['new_codes'])})")
+        for definition in item["definitions"]:
+            lines.append(f"    {definition['code']}  [{definition['library']}]  "
+                         f"{definition['path']}:{definition['line']}")
+    return "\n".join(lines)
+
+
 def filter_definitions(definitions, *, library=None, facility=None):
     result = definitions
     if library is not None:
@@ -284,9 +334,10 @@ def query_code(definitions, code):
     }
 
 
-def query_name(definitions, pattern):
+def query_name(definitions, pattern, *, exact=False):
     needle = pattern.lower()
-    matches = [item for item in definitions if needle in item.name.lower()]
+    matches = [item for item in definitions if item.name == pattern] if exact else [
+        item for item in definitions if needle in item.name.lower()]
     return {
         "kind": "name",
         "query": pattern,
@@ -306,9 +357,10 @@ def render_code_result(result):
     else:
         if result["facility_libraries"]:
             libs = ", ".join(result["facility_libraries"])
+            count = result["facility_code_count"]
             lines.append(
                 f"  No exact definition found; facility {decoded['facility']} is used by "
-                f"{libs} ({result['facility_code_count']} unique codes)."
+                f"{libs} ({count} unique code{'s' if count != 1 else ''})."
             )
         else:
             lines.append("  No matching definition or known facility found.")
@@ -331,10 +383,17 @@ def render_name_result(result):
 def render_facilities(rows):
     if not rows:
         return "No SCE error facilities found."
-    lines = [f"Found {len(rows)} SCE error facilities:"]
+    lines = [f"Found {len(rows)} SCE error {'facility' if len(rows) == 1 else 'facilities'}:"]
+    summaries = []
     for row in rows:
-        libs = ", ".join(row["libraries"])
-        lines.append(f"  {row['prefix']} ({row['facility']})  {row['unique_codes']:3d} codes  {libs}")
+        count = row["unique_codes"]
+        summary = f"{count:3d} code{'s' if count != 1 else ''}"
+        if row["definitions"] > count:
+            summary += f" ({row['definitions']} definitions)"
+        summaries.append(summary)
+    width = max(map(len, summaries))
+    for row, summary in zip(rows, summaries):
+        lines.append(f"  {row['prefix']} ({row['facility']})  {summary:<{width}}  {', '.join(row['libraries'])}")
     return "\n".join(lines)
 
 
@@ -410,12 +469,28 @@ def main(argv=None):
         help="error code (hex like 0x80020016 or signed int like -2147352554) or name substring",
     )
     parser.add_argument("--library", help="filter by PRX library name substring")
-    parser.add_argument("--facility", help="filter by facility (e.g. 0x002, 0x8002, or 0x80020016)")
+    parser.add_argument("--facility", help="filter by hex facility or prefix (0x002, 0x8002), or a full hex or decimal code")
     parser.add_argument("--facilities", action="store_true", help="list all discovered error facilities")
     parser.add_argument("--conflicts", action="store_true", help="report conflicting names or same-library code aliases")
+    parser.add_argument("--baseline", type=Path,
+                        help="with --conflicts, compare name conflicts against a saved --conflicts --json report")
     parser.add_argument("--root", type=Path, default=PRX_DIR, help="PRX directory to scan (default: core/libs/prx)")
     parser.add_argument("--json", action="store_true", help="emit machine-readable JSON")
-    args = parser.parse_args(argv)
+    parser.add_argument("--exact-name", action="store_true", help="match name queries exactly and case-sensitively; write hex codes with 0x")
+    argv = sys.argv[1:] if argv is None else list(argv)
+    end_of_options = argv.index("--") if "--" in argv else len(argv)
+    args, unknown = parser.parse_known_intermixed_args(argv[:end_of_options])
+    if unknown or args.facilities or args.conflicts:
+        args = parser.parse_args(argv)
+    else:
+        args.queries.extend(argv[end_of_options + 1:])
+
+    if args.facilities and args.conflicts:
+        parser.error("--facilities cannot be combined with --conflicts")
+    if args.facilities and args.queries:
+        parser.error("--facilities cannot be combined with positional queries")
+    if args.conflicts and args.queries:
+        parser.error("--conflicts cannot be combined with positional queries")
 
     facility_filter = None
     if args.facility is not None:
@@ -426,6 +501,8 @@ def main(argv=None):
 
     if not args.root.is_dir():
         parser.error(f"scan root must be an existing directory: {args.root}")
+    if args.baseline is not None and not args.conflicts:
+        parser.error("--baseline requires --conflicts")
     repo_root = ROOT if args.root.resolve() == PRX_DIR.resolve() else args.root
     definitions = filter_definitions(
         scan_definitions(args.root, repo_root),
@@ -443,6 +520,16 @@ def main(argv=None):
 
     if args.conflicts:
         report = find_conflicts(definitions)
+        if args.baseline is not None:
+            try:
+                added = new_name_conflicts(report, load_conflict_baseline(args.baseline))
+            except ValueError as error:
+                parser.error(str(error))
+            if args.json:
+                write_stdout(json.dumps({**report, "new_name_conflicts": added}, indent=2) + "\n")
+            else:
+                write_stdout(render_conflicts(report) + "\n\n" + render_new_name_conflicts(added) + "\n")
+            return 1 if added else 0
         if args.json:
             write_stdout(json.dumps(report, indent=2) + "\n")
         else:
@@ -450,6 +537,8 @@ def main(argv=None):
         return 0
 
     if not args.queries:
+        if args.exact_name:
+            parser.error("--exact-name requires a name query")
         if args.library is None and facility_filter is None:
             parser.error("provide a query, --library, --facility, --facilities, or --conflicts")
         if args.json:
@@ -460,11 +549,13 @@ def main(argv=None):
 
     results = []
     for query in args.queries:
-        code = parse_error_code(query)
+        code = None if args.exact_name and query.isidentifier() else parse_error_code(query)
+        if code is None and DECIMAL_CODE.fullmatch(query.strip()):
+            parser.error("decimal error code must fit in a signed or unsigned 32-bit integer")
         if code is not None:
             results.append(query_code(definitions, code))
         else:
-            results.append(query_name(definitions, query))
+            results.append(query_name(definitions, query, exact=args.exact_name))
 
     if args.json:
         write_stdout(json.dumps(results, indent=2) + "\n")

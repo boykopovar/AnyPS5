@@ -63,6 +63,8 @@ std::uint32_t TranslationContext::f32DenormalFlushFor(const RdnaInstruction& ins
         return floatMode.has_value() && ((floatMode->floatMode >> 4u) & 2u) != 0u ? 0u : 2u;
     case RdnaOpcode::VMinF32:
     case RdnaOpcode::VMaxF32:
+    case RdnaOpcode::VMinLegacyF32:
+    case RdnaOpcode::VMaxLegacyF32:
     case RdnaOpcode::VMin3F32:
     case RdnaOpcode::VMax3F32:
     case RdnaOpcode::VMed3F32:
@@ -1062,6 +1064,10 @@ bool TranslationContext::emitVector(const RdnaInstruction& inst) {
         return float64Unary(inst, IrOpcode::FPRcp64);
     case RdnaOpcode::VRsqF64:
         return float64Unary(inst, IrOpcode::FPRsq64);
+    case RdnaOpcode::VRcpClampF64:
+        return float64Unary(inst, IrOpcode::FPRcp64, true);
+    case RdnaOpcode::VRsqClampF64:
+        return float64Unary(inst, IrOpcode::FPRsq64, true);
     case RdnaOpcode::VSqrtF64:
         return float64Unary(inst, IrOpcode::FPSqrt64);
     case RdnaOpcode::VTrigPreopF64:
@@ -1104,6 +1110,18 @@ bool TranslationContext::emitVector(const RdnaInstruction& inst) {
         return floatUnary(inst, IrOpcode::FPRecipSqrt32);
     case RdnaOpcode::VRsqClampF32:
         return floatUnaryClampInfinity(inst, IrOpcode::FPRecipSqrt32);
+    case RdnaOpcode::VRcpClampF32:
+        return floatUnaryClampInfinity(inst, IrOpcode::FPRecip32);
+    case RdnaOpcode::VLogClampF32:
+        return floatUnaryClampInfinity(inst, IrOpcode::FPLog2);
+    case RdnaOpcode::VRcpLegacyF32:
+        return floatUnaryZeroInfinity(inst, IrOpcode::FPRecip32);
+    case RdnaOpcode::VRsqLegacyF32:
+        return floatUnaryZeroInfinity(inst, IrOpcode::FPRecipSqrt32);
+    case RdnaOpcode::VMinLegacyF32:
+        return legacyMinMaxF32(inst, IrOpcode::FPOrdLessThan32);
+    case RdnaOpcode::VMaxLegacyF32:
+        return legacyMinMaxF32(inst, IrOpcode::FPOrdGreaterThanEqual32);
     case RdnaOpcode::VSqrtF32:
         return floatUnary(inst, IrOpcode::FPSqrt);
     case RdnaOpcode::VSinF32:

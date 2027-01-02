@@ -156,39 +156,74 @@ def linked_operations(rows):
     for index in sorted(range(len(rows)), key=lambda i: (rows[i]["start_us"], i)):
         row = rows[index]
         costs[index] = row["end_us"] - row["start_us"]
+        if not math.isfinite(costs[index]):
+            raise ValueError(f"operation {index} has a nonfinite duration")
         for token in dict.fromkeys(row.get("waits", [])):
             if token not in producers:
                 external.append(dict(waiter=index, token=token))
                 continue
             source = producers[token]
-            gap = row["start_us"] - rows[source]["end_us"]
-            if gap < 0:
+            producer_end = rows[source]["end_us"]
+            if row["start_us"] < producer_end:
                 raise ValueError("wait precedes producer completion")
+            gap = row["start_us"] - producer_end
+            if not math.isfinite(gap):
+                raise ValueError(f"operation {index} has a nonfinite synchronization gap")
             links.append(dict(source=source, target=index, token=token, gap_us=gap))
-            if index not in previous or costs[source] > costs[previous[index]]:
+            if (index not in previous or costs[source] > costs[previous[index]] or
+                    (costs[source] == costs[previous[index]] and source < previous[index])):
                 previous[index] = source
         if index in previous:
             costs[index] += costs[previous[index]]
+            if not math.isfinite(costs[index]):
+                raise ValueError(f"operation {index} has a nonfinite accumulated cost")
     path = []
     if costs:
         current = max(costs, key=lambda i: (costs[i], -i))
         while current is not None:
             path.append(current)
             current = previous.get(current)
-    return dict(operations=rows, links=links, external=external, critical_path=path[::-1],
-                path_work_us=max(costs.values(), default=0))
+    path.reverse()
+    if path:
+        path_elapsed = rows[path[-1]]["end_us"] - rows[path[0]]["start_us"]
+        path_gap = sum(rows[target]["start_us"] - rows[source]["end_us"]
+                       for source, target in zip(path, path[1:]))
+        if not math.isfinite(path_elapsed):
+            raise ValueError("critical path has a nonfinite elapsed span")
+        if not math.isfinite(path_gap):
+            raise ValueError("critical path has a nonfinite accumulated gap")
+    else:
+        path_elapsed = 0
+        path_gap = 0
+    return dict(operations=rows, links=links, external=external, critical_path=path,
+                path_work_us=max(costs.values(), default=0), path_elapsed_us=path_elapsed,
+                path_gap_us=path_gap)
 
 
 def dot(result):
     lines = ["digraph dependencies {"]
     graph = result.get("synchronization", {})
     path = set(graph.get("critical_path", []))
+    cycle_waits = {
+        (row["thread"], row["owner"]): cycle["simultaneous_ms"]
+        for cycle in result.get("cycles", [])
+        for row in cycle["waits"]
+    }
     for i, operation in enumerate(graph.get("operations", [])):
         label = json.dumps(operation["lane"] + " " + operation["name"], ensure_ascii=False)
         colour = "red" if i in path else "black"
         lines.append(f"  op{i} [label={label},color={colour}];")
     for edge in graph.get("links", []):
         lines.append(f'  op{edge["source"]} -> op{edge["target"]} [label={json.dumps(edge["token"], ensure_ascii=False)}];')
+    external_nodes = {}
+    for edge in graph.get("external", []):
+        token = edge["token"]
+        if token not in external_nodes:
+            node = f"ext{len(external_nodes)}"
+            external_nodes[token] = node
+            label = json.dumps("external " + token, ensure_ascii=False)
+            lines.append(f"  {node} [label={label},shape=box,style=dashed];")
+        lines.append(f'  {external_nodes[token]} -> op{edge["waiter"]} [style=dashed];')
     for i, batch in enumerate(result["batches"]):
         label = "GPU batch " + str(batch["batch"]) + " at " + str(batch["start_us"]) + " us"
         lines.append(f'  b{i} [label={json.dumps(label, ensure_ascii=False)}];')
@@ -199,10 +234,17 @@ def dot(result):
         if row["kind"] == "recursive" and row["thread"] == row["owner"]:
             continue
         if row["owner"] is not None and row["kind"] != "sleep":
-            label = json.dumps(row["kind"] + " " + row["resource"], ensure_ascii=False)
+            cycle_ms = cycle_waits.get((row["thread"], row["owner"]))
+            text = row["kind"] + " " + row["resource"]
+            if cycle_ms is not None:
+                text += f" (cycle min {cycle_ms:g} ms)"
+            label = json.dumps(text, ensure_ascii=False)
             a, b = (json.dumps("tid " + row[k], ensure_ascii=False) for k in ("thread", "owner"))
             style = "solid" if not row["timed"] and row["kind"] in ("mutex", "recursive", "rwlock", "join") else "dashed"
-            lines.append(f"  {a} -> {b} [label={label},style={style}];")
+            attributes = f"label={label},style={style}"
+            if cycle_ms is not None:
+                attributes += ",color=red,penwidth=2"
+            lines.append(f"  {a} -> {b} [{attributes}];")
     return "\n".join(lines + ["}"])
 
 
@@ -260,10 +302,15 @@ def main():
         if args.wait_log:
             with open_log(args.wait_log) as source:
                 result["hotspots"] = hotspots(source)
+        serialized = json.dumps(result, indent=2, allow_nan=False) + "\n"
         if args.dot:
-            with args.dot.open("x", encoding="utf-8") as output:
-                output.write(dot(result))
-        write_stdout(json.dumps(result, indent=2) + "\n")
+            try:
+                dot_bytes = dot(result).encode("utf-8")
+            except UnicodeEncodeError as error:
+                raise ValueError(f"{args.dot}: DOT output cannot be encoded as UTF-8: {error}") from error
+            with args.dot.open("xb") as dot_output:
+                dot_output.write(dot_bytes)
+        write_stdout(serialized)
     except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError) as error:
         parser.error(str(error))
 

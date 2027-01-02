@@ -1,12 +1,26 @@
 #include "prx/libwebrtc/libwebrtc.hpp"
+#include "prx/libc/include/General.hpp"
 
 #include <array>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <source_location>
 #include <stdexcept>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -86,6 +100,53 @@ void SetCallback(Vtable& vtable, std::size_t slot, TCallback callback) {
 
 using Export = int (APS5_VABI *)(WebRtcAudioDecoder*, const std::uint8_t*, std::size_t, int, std::size_t, std::int16_t*, std::int32_t*);
 
+template <typename TAction>
+void RequireGuestFault(TAction action, const char* expected, std::source_location location = std::source_location::current()) {
+    try {
+        action();
+    } catch (const GuestFaultError& error) {
+        const char* message = error.what();
+        Require(std::strstr(message, expected) != nullptr && std::strstr(message, "faults on") != nullptr, location);
+        return;
+    }
+    Require(false, location);
+}
+
+class NoAccessPage {
+public:
+    NoAccessPage() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        size = info.dwPageSize;
+        page = VirtualAlloc(nullptr, size, MEM_COMMIT | MEM_RESERVE, PAGE_NOACCESS);
+        Require(page != nullptr);
+#else
+        size = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+        void* mapped = mmap(nullptr, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(mapped != MAP_FAILED);
+        page = mapped;
+#endif
+    }
+
+    ~NoAccessPage() {
+#ifdef _WIN32
+        VirtualFree(page, 0, MEM_RELEASE);
+#else
+        munmap(page, size);
+#endif
+    }
+
+    NoAccessPage(const NoAccessPage&) = delete;
+    NoAccessPage& operator=(const NoAccessPage&) = delete;
+
+    void* Get() const { return page; }
+
+private:
+    void* page = nullptr;
+    std::size_t size = 0;
+};
+
 void TestCase(Export function, int path, int duration, std::size_t channels, std::size_t capacity, int result, bool dispatch) {
     Vtable vtable{};
     SetCallback(vtable, 8, Duration);
@@ -112,6 +173,26 @@ void TestCase(Export function, int path, int duration, std::size_t channels, std
         Require(fake.decoded == nullptr && fake.speechType == nullptr);
     }
     Require(decoded[2] == -1 && decoded[3] == -1);
+}
+
+void TestFaults(Export function) {
+    NoAccessPage page;
+    const std::uint8_t encoded[]{0x91, 0x37, 0xFA};
+    std::int16_t decoded[]{-1, -1};
+    std::int32_t speechType = 99;
+    errno = 71;
+    RequireGuestFault([&] {
+        function(reinterpret_cast<WebRtcAudioDecoder*>(page.Get()), encoded, sizeof(encoded), 48000, sizeof(decoded), decoded, &speechType);
+    }, "libwebrtc: unreadable AudioDecoder called");
+    Require(errno == 71);
+    FakeDecoder fake{page.Get(), 3, 1, 17, 0};
+    errno = 71;
+    RequireGuestFault([&] {
+        function(reinterpret_cast<WebRtcAudioDecoder*>(&fake), encoded, sizeof(encoded), 48000, sizeof(decoded), decoded, &speechType);
+    }, "libwebrtc: unreadable AudioDecoder vtable called");
+    Require(errno == 71);
+    Require(fake.callCount == 0);
+    Require(speechType == 99 && decoded[0] == -1 && decoded[1] == -1);
 }
 
 }
@@ -148,5 +229,6 @@ int main(int argc, char** argv) {
         Require(false);
     } catch (const std::invalid_argument&) {
     }
+    TestFaults(function);
     return 0;
 }

@@ -717,6 +717,7 @@ static bool ProbeStunServer(StunSocket descriptor, const sockaddr_in& server, in
 #else
         pollfd entry{descriptor, POLLIN, 0};
         const int ready = poll(&entry, 1, static_cast<int>((remainingUs + 999) / 1000));
+        if (ready < 0 && errno == EINTR) continue;
 #endif
         if (ready <= 0) return false;
         std::uint8_t buffer[512];
@@ -1117,8 +1118,10 @@ int APS5_VABI sceNetCtlGetNatInfo(NetCtlNatInfo* info) {
     if (!g_initialized.load()) return SCE_NET_CTL_ERROR_NOT_INITIALIZED;
     if (!info) return SCE_NET_CTL_ERROR_INVALID_ADDR;
     std::uint32_t size = 0;
+    const int savedErrno = errno;
     const bool copiedSize = GuestCopyIn_nid_no_patch(&size, info, sizeof(size));
-    if (!copiedSize) return SCE_NET_CTL_ERROR_INVALID_ADDR;
+    errno = savedErrno;
+    if (!copiedSize) GuestFault_nid_no_patch(__func__);
     if (size != sizeof(NetCtlNatInfo)) return SCE_NET_CTL_ERROR_INVALID_SIZE;
     HostIpv4Interface host;
     if (!FindHostIpv4Interface(host)) return SCE_NET_CTL_ERROR_NOT_CONNECTED;

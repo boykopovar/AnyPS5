@@ -114,6 +114,7 @@ struct SysVDynamicSection {
     std::vector<std::uint8_t> RelaPltData;
     std::vector<GuestRuntime> GuestModules;
     std::map<VirtualAddress, std::string> ImportModules;
+    std::map<VirtualAddress, std::string> UnmatchedImports;
     std::set<VirtualAddress> FunctionImports;
     std::set<VirtualAddress> NamedImports;
     std::set<std::uint64_t> GuestTlsImportSymbols;

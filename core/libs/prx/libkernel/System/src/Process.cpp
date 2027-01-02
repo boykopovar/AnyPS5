@@ -410,17 +410,25 @@ std::filesystem::path ExecConvertedTarget(const std::string& guest) {
     return target;
 }
 
-std::size_t ExecEntriesBytes(char* const* entries) {
-    std::size_t bytes = 0;
-    for (std::size_t index = 0; entries[index] != nullptr; ++index)
-        bytes += std::strlen(entries[index]) + 1;
-    return bytes;
+int ExecCopyEntries(char* const* entries, std::size_t& available, std::vector<std::string>& values) {
+    constexpr int stringTooLong = 63;
+    for (auto address = reinterpret_cast<std::uintptr_t>(entries);; address += sizeof(char*)) {
+        const char* entry = nullptr;
+        if (!GuestCopyIn_nid_no_patch(&entry, reinterpret_cast<const void*>(address), sizeof(entry))) return errnoBadAddress;
+        if (entry == nullptr) return 0;
+        std::string value;
+        const int failure = CopyGuestString_nid_no_patch(entry, available, value);
+        if (failure != 0) return failure == stringTooLong ? errnoTooBig : failure;
+        available -= value.size() + 1;
+        values.push_back(std::move(value));
+    }
 }
 
-std::vector<std::string> ExecArgumentVector(char* const* arguments) {
-    std::vector<std::string> values;
-    for (std::size_t index = 0; arguments[index] != nullptr; ++index) values.emplace_back(arguments[index]);
-    return values;
+std::vector<char*> ExecPointers(std::vector<std::string>& values) {
+    std::vector<char*> pointers;
+    for (auto& value : values) pointers.push_back(value.data());
+    pointers.push_back(nullptr);
+    return pointers;
 }
 
 #ifdef _WIN32
@@ -596,7 +604,8 @@ int APS5_VABI getpid_nid_postfix(void) {
     return static_cast<int>(pid);
 }
 
-int APS5_VABI sceKernelGetProcessAbiType(int pid) {
+namespace {
+std::optional<int> GuestProcessAbiType(int pid) {
     if (pid == -1 || pid == getpid_nid_postfix()) return 1;
     if (pid == 0) return 0;
     if (pid > 0 && pid == getppid_nid_postfix()) return 1;
@@ -611,9 +620,18 @@ int APS5_VABI sceKernelGetProcessAbiType(int pid) {
         case 10:
             return 0;
         default:
-            *__error_nid_postfix() = errnoNoSuchProcess;
-            return SCE_KERNEL_ERROR_ESRCH;
+            return std::nullopt;
     }
+}
+}
+
+int APS5_VABI sceKernelGetProcessAbiType(int pid) {
+    const auto type = GuestProcessAbiType(pid);
+    if (!type) {
+        *__error_nid_postfix() = errnoNoSuchProcess;
+        return SCE_KERNEL_ERROR_ESRCH;
+    }
+    return *type;
 }
 
 int APS5_VABI getsid_nid_postfix(int pid) {
@@ -668,25 +686,35 @@ int APS5_VABI getppid_nid_postfix(void) {
 }
 
 int APS5_VABI sceKernelGetAppInfo(int pid, void* info) {
-    const bool own = pid == getpid_nid_postfix();
-    if (!own && pid != 0) NotImplemented_nid_no_patch("sceKernelGetAppInfo: a pid other than the caller's and 0");
-    if (info == nullptr) return 0;
+    const int savedErrno = errno;
+    const int self = getpid_nid_postfix();
+    const bool own = pid == self;
+    if (pid < 0 || !GuestProcessAbiType(pid)) {
+        *__error_nid_postfix() = errnoNoSuchProcess;
+        return SCE_KERNEL_ERROR_ESRCH;
+    }
+    if (info == nullptr) {
+        errno = savedErrno;
+        return 0;
+    }
     constexpr std::size_t StructureBytes = 0x58;
     constexpr std::size_t TitleIdOffset = 0x10;
     constexpr std::size_t TitleIdBytes = 10;
+    constexpr std::size_t Attribute3Offset = 0x4c;
     constexpr std::size_t MarkerOffset = 0x50;
     std::uint8_t record[StructureBytes]{};
-    if (own) {
+    if (own && HasAppMetadata_nid_no_patch()) {
         const auto titleId = GetAppTitleId_nid_postfix();
         char field[TitleIdBytes] = {};
         std::strncpy(field, titleId.value, sizeof(field) - 1);
         const std::uint32_t appId = 1;
         std::memcpy(record, &appId, sizeof(appId));
         std::memcpy(record + TitleIdOffset, field, TitleIdBytes);
+        const std::uint32_t attribute3 = GetAppAttribute3_nid_no_patch();
+        std::memcpy(record + Attribute3Offset, &attribute3, sizeof(attribute3));
     }
     const std::uint32_t marker = 0xffffffffu;
     std::memcpy(record + MarkerOffset, &marker, sizeof(marker));
-    const int savedErrno = errno;
     const bool written = WriteGuest(info, record, sizeof(record));
     errno = savedErrno;
     if (!written) return SCE_KERNEL_ERROR_EFAULT;
@@ -956,17 +984,23 @@ int ExecProgram(const char* file, char* const* arguments, char* const* environme
     const auto fail = [](int error) { *__error_nid_postfix() = error; return -1; };
     if (file == nullptr) return fail(errnoBadFile);
     if (arguments == nullptr) return fail(errnoBadAddress);
-    if (file[0] == '\0') return fail(errnoNoEnt);
-    static char* const noEnvironment[] = {nullptr};
-    char* const* entries = implicitEnvironment ? static_cast<char* const*>(environ) : (environment != nullptr ? environment : noEnvironment);
-    if (ExecEntriesBytes(arguments) + ExecEntriesBytes(entries) > ExecArgumentBytesLimit) return fail(errnoTooBig);
+    std::string path;
+    if (const int failure = CopyGuestString_nid_no_patch(file, std::numeric_limits<std::size_t>::max(), path)) return fail(failure);
+    if (path.empty()) return fail(errnoNoEnt);
+    std::size_t available = ExecArgumentBytesLimit;
+    std::vector<std::string> argumentValues;
+    std::vector<std::string> environmentValues;
+    if (const int failure = ExecCopyEntries(arguments, available, argumentValues)) return fail(failure);
+    char* const* entries = implicitEnvironment ? static_cast<char* const*>(environ) : environment;
+    if (entries != nullptr)
+        if (const int failure = ExecCopyEntries(entries, available, environmentValues)) return fail(failure);
     int error = errnoNoEnt;
     std::string program;
-    if (!ExecProgramFound(file, search, error, program)) return fail(error);
+    if (!ExecProgramFound(path, search, error, program)) return fail(error);
     const auto target = ExecConvertedTarget(program);
 #ifdef _WIN32
     if (!ExecWindowsImage(target)) return fail(errnoNoExec);
-    ExecReplaceWindows(target, ExecArgumentVector(arguments), implicitEnvironment, entries);
+    ExecReplaceWindows(target, argumentValues, implicitEnvironment, ExecPointers(environmentValues).data());
 #elif defined(__linux__)
     const int descriptor = ::open(target.c_str(), O_RDONLY | O_CLOEXEC);
     if (descriptor < 0) throw std::system_error(errno, std::generic_category(), "exec: opening the converted executable");
@@ -983,8 +1017,7 @@ int ExecProgram(const char* file, char* const* arguments, char* const* environme
         return fail(errnoAccess);
     }
     std::vector<std::string> merged;
-    if (!implicitEnvironment)
-        for (std::size_t index = 0; entries[index] != nullptr; ++index) merged.emplace_back(entries[index]);
+    if (!implicitEnvironment) merged = std::move(environmentValues);
     for (std::size_t index = 0; environ[index] != nullptr; ++index) {
         const std::string_view entry = environ[index];
         const std::size_t separator = entry.find('=');
@@ -999,10 +1032,9 @@ int ExecProgram(const char* file, char* const* arguments, char* const* environme
         }
         if (!overridden) merged.emplace_back(environ[index]);
     }
-    std::vector<char*> replacement;
-    for (auto& entry : merged) replacement.push_back(entry.data());
-    replacement.push_back(nullptr);
-    fexecve(descriptor, arguments, replacement.data());
+    const std::vector<char*> replacement = ExecPointers(merged);
+    const std::vector<char*> replacedArguments = ExecPointers(argumentValues);
+    fexecve(descriptor, replacedArguments.data(), replacement.data());
     const int replaced = errno;
     ::close(descriptor);
     throw std::system_error(replaced, std::generic_category(), "exec: replacing the executable");
@@ -1213,7 +1245,10 @@ int APS5_VABI sceKernelUuidCreate(std::uint32_t* uuid) {
     value[6] = static_cast<std::uint8_t>(time >> 48);
     value[7] = static_cast<std::uint8_t>(((time >> 56) & 0x0fu) | 0x10u);
     std::memcpy(value.data() + 8, clockAndNode.data(), clockAndNode.size());
-    if (!GuestCopyOut_nid_no_patch(uuid, value.data(), value.size())) return SCE_KERNEL_ERROR_EFAULT;
+    if (!GuestCopyOut_nid_no_patch(uuid, value.data(), value.size())) {
+        *__error_nid_postfix() = guestFault;
+        return SCE_KERNEL_ERROR_EFAULT;
+    }
     return 0;
 }
 

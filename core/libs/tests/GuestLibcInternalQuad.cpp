@@ -1,7 +1,9 @@
 #include "prx/libSceLibcInternal/include/MathInternals.hpp"
+#include "tests/GuardedBuffer.hpp"
 
 #include <bit>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -9,6 +11,7 @@
 #include <initializer_list>
 #include <limits>
 #include <stdexcept>
+#include <type_traits>
 
 namespace {
 
@@ -268,6 +271,44 @@ void TestNonFinite(Quad quad, Quadph quadph, const char* name) {
     Require(Throws<std::invalid_argument>([&] { quadph(nullptr, T(0)); }), name);
 }
 
+template <typename T, typename Quad, typename Quadph>
+void TestArgumentMemory(Quad quad, Quadph quadph, const char* name) {
+    constexpr std::size_t bytes = std::is_same_v<T, long double> ? 10 : sizeof(T);
+    const T argument = T(3);
+    T expected = argument;
+    const unsigned int quadrant = quad(&expected, 0);
+    T expectedPhase = argument;
+    const unsigned int phaseQuadrant = quadph(&expectedPhase, T(1.5));
+
+    GuardedBuffer pages;
+    unsigned char* const edge = pages.At<unsigned char>(bytes);
+    T* const last = reinterpret_cast<T*>(edge);
+    std::memcpy(edge, &argument, bytes);
+    Require(quad(last, 0) == quadrant && std::memcmp(edge, &expected, bytes) == 0 && edge[-1] == 0xa5, name);
+    std::memcpy(edge, &argument, bytes);
+    Require(quadph(last, T(1.5)) == phaseQuadrant && std::memcmp(edge, &expectedPhase, bytes) == 0 && edge[-1] == 0xa5, name);
+    Require(Throws<std::invalid_argument>([&] { quad(reinterpret_cast<T*>(edge + 1), 0); }), name);
+    Require(Throws<std::invalid_argument>([&] { quadph(reinterpret_cast<T*>(edge + 1), T(0)); }), name);
+    Require(Throws<std::invalid_argument>([&] { quad(reinterpret_cast<T*>(std::uintptr_t{0x10}), 1); }), name);
+
+    std::memcpy(edge, &argument, bytes);
+    pages.ReadOnly();
+    Require(Throws<std::invalid_argument>([&] { quad(last, 0); }), name);
+    Require(Throws<std::invalid_argument>([&] { quadph(last, T(1.5)); }), name);
+    Require(std::memcmp(edge, &argument, bytes) == 0, name);
+}
+
+template <typename T, typename Quad>
+void TestUnchangedArgument(Quad quad, const char* name) {
+    constexpr std::size_t bytes = std::is_same_v<T, long double> ? 10 : sizeof(T);
+    const T argument = T(0.5);
+    GuardedBuffer pages;
+    unsigned char* const edge = pages.At<unsigned char>(bytes);
+    std::memcpy(edge, &argument, bytes);
+    pages.ReadOnly();
+    Require(quad(reinterpret_cast<T*>(edge), 0) == 0u, name);
+}
+
 }
 
 int main() {
@@ -277,5 +318,11 @@ int main() {
     TestNonFinite<double>(_Quad_nid_postfix, _Quadph_nid_postfix, "_Quad and _Quadph return a NaN for a NaN or infinite argument and reject a null pointer");
     TestNonFinite<float>(_FQuad_nid_postfix, _FQuadph_nid_postfix, "_FQuad and _FQuadph return a NaN for a NaN or infinite argument and reject a null pointer");
     TestNonFinite<long double>(_LQuad_nid_postfix, _LQuadph_nid_postfix, "_LQuad and _LQuadph return a NaN for a NaN or infinite argument and reject a null pointer");
+    TestArgumentMemory<double>(_Quad_nid_postfix, _Quadph_nid_postfix, "_Quad and _Quadph check the argument memory");
+    TestArgumentMemory<float>(_FQuad_nid_postfix, _FQuadph_nid_postfix, "_FQuad and _FQuadph check the argument memory");
+    TestArgumentMemory<long double>(_LQuad_nid_postfix, _LQuadph_nid_postfix, "_LQuad and _LQuadph check the argument memory");
+    TestUnchangedArgument<double>(_Quad_nid_postfix, "_Quad does not store a remainder equal to its argument");
+    TestUnchangedArgument<float>(_FQuad_nid_postfix, "_FQuad does not store a remainder equal to its argument");
+    TestUnchangedArgument<long double>(_LQuad_nid_postfix, "_LQuad does not store a remainder equal to its argument");
     return 0;
 }

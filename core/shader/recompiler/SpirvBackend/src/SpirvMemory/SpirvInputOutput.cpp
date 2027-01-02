@@ -202,7 +202,7 @@ namespace ShaderRecompiler
     }
 
     static std::uint32_t EmitHostLocalInvocationIndex(SpirvEmitterState& state) {
-        if (state.spannedWave && !state.spannedAnySubgroup) {
+        if (state.spannedWave && !state.spannedAnySubgroup && !state.laneFromInvocationIndex) {
             if (!state.module.InHelperFunction() && state.cachedLocalInvocationIndex != 0u) {
                 return state.cachedLocalInvocationIndex;
             }

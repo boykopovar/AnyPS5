@@ -55,6 +55,32 @@ class GeneratorTests(unittest.TestCase):
         checkout = header.replace(b"\n", b"\r\n")
         self.assertEqual(self.generate(checkout, checksum=hashlib.sha256(header).hexdigest()), expected)
 
+    def test_unchanged_output_keeps_its_timestamp_and_edited_output_is_regenerated(self):
+        import os
+
+        header = header_text(range(SCRIPT_COUNT))
+        source = self.root / "uscript.h"
+        output = self.root / "IcuScriptNames.hpp"
+        source.write_bytes(header)
+        argv = ["harfbuzz_icu_script_names.py", str(source), str(output)]
+        checksum = hashlib.sha256(header).hexdigest()
+        with mock.patch.object(generator, "ICU_68_2_SHA256", checksum), mock.patch.object(sys, "argv", argv):
+            generator.main()
+        expected = output.read_bytes()
+        unchanged_timestamp = 1_600_000_000_000_000_000
+        os.utime(output, ns=(unchanged_timestamp, unchanged_timestamp))
+        with mock.patch.object(generator, "ICU_68_2_SHA256", checksum), mock.patch.object(sys, "argv", argv):
+            generator.main()
+        self.assertEqual(output.stat().st_mtime_ns, unchanged_timestamp)
+
+        edited_timestamp = unchanged_timestamp + 1_000_000_000
+        output.write_bytes(b"edited generated header")
+        os.utime(output, ns=(edited_timestamp, edited_timestamp))
+        with mock.patch.object(generator, "ICU_68_2_SHA256", checksum), mock.patch.object(sys, "argv", argv):
+            generator.main()
+        self.assertEqual(output.read_bytes(), expected)
+        self.assertNotEqual(output.stat().st_mtime_ns, edited_timestamp)
+
     def test_header_content_errors_name_the_header(self):
         import contextlib
         import io

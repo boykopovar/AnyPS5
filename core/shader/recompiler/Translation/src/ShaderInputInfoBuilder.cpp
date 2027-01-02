@@ -181,7 +181,7 @@ ShaderStageInputInfo BuildShaderStageInputInfo(ShaderStageKind stage, const Gues
             if (merge.mask == 0u || merge.target >= 8u || std::ranges::count(pixel.targetMerges, merge.target, &TargetMerge::target) != 1 || (merge.samples != 1u && merge.samples != 2u && merge.samples != 4u && merge.samples != 8u) || merge.samples != first.samples || merge.depthStencilWrites != first.depthStencilWrites || merge.depthStencilTests != first.depthStencilTests) throw std::runtime_error("ShaderInputInfoBuilder: invalid color target merge");
             const bool nibbles = merge.packing == ColorExportPacking::Unorm4_4_4_4 || merge.packing == ColorExportPacking::Unorm4_4_4_4Truncated;
             const bool widePacked = merge.packing == ColorExportPacking::Float11_11_10 || merge.packing == ColorExportPacking::Unorm10_11_11;
-            if (merge.blend.enabled ? merge.packing != ColorExportPacking::None : !nibbles && !widePacked) throw std::runtime_error("ShaderInputInfoBuilder: a color target merge into an unsupported packing");
+            if (merge.blend.enabled ? merge.packing != ColorExportPacking::None : !nibbles && !widePacked && merge.packing != ColorExportPacking::Unorm10_11_11Truncated && merge.packing != ColorExportPacking::Unorm10_10_10_2) throw std::runtime_error("ShaderInputInfoBuilder: a color target merge into an unsupported packing");
             if (merge.blendControl != 0u && !widePacked) {
                 namespace Packing = Packed4444Blend;
                 const auto control = merge.blendControl;
@@ -230,6 +230,7 @@ ShaderStageInputInfo BuildShaderStageInputInfo(ShaderStageKind stage, const Gues
         vertexStorage.pointSize = vertex.pointSize;
         vertexStorage.pointSizeMin = vertex.pointSizeMin;
         vertexStorage.pointSizeMax = vertex.pointSizeMax;
+        vertexStorage.instanceStepRate = vertex.instanceStepRate;
         vertexStorage.fetchExternal = false;
         vertexStorage.fetchAttribReg = static_cast<int>(vertex.fetchAttribReg);
         vertexStorage.fetchBufferReg = static_cast<int>(vertex.fetchBufferReg);
@@ -257,6 +258,7 @@ ShaderStageInputInfo BuildShaderStageInputInfo(ShaderStageKind stage, const Gues
             target.instancePatches = tessellation->instancePatches;
             target.drawParameters = tessellation->drawParameters;
             target.mergedHull = tessellation->mergedHull;
+            target.onChip = tessellation->onChip;
             target.geometryItemDwords = stage == ShaderStageKind::TessellationEvaluation && mesh != nullptr ? mesh->esgsItemSize : 0u;
         }
         if (stage == ShaderStageKind::Mesh) {

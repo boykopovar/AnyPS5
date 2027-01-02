@@ -1,8 +1,10 @@
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
+#include "PipelineSpecialization.hpp"
 #include "Recompiler.hpp"
 #include "VulkanTestDevice.hpp"
+#include <spirv/unified1/spirv.hpp>
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -59,6 +61,21 @@ alignas(256) constexpr std::array<std::uint32_t, 14> VolumeBiasOffsetPixelCode{
 alignas(256) constexpr std::array<std::uint32_t, 13> VolumeOffsetPixelCode{
     0xbefe0a7e, 0x10040010, 0x06060300, 0x10060611, 0x10080011, 0x7e0202ff, 0x00073b03, 0xf0c00f10,
     0x00610401, 0xbf8c3f70, 0xf800180f, 0x07060504, 0xbf810000,
+};
+
+alignas(256) constexpr std::array<std::uint32_t, 13> VolumeBiasClampPixelCode{
+    0xbefe0a7e, 0x10040010, 0x06060300, 0x10060611, 0x10080011, 0x7e0202f2, 0x7e0a0280, 0xf0980f10,
+    0x00610401, 0xbf8c3f70, 0xf800180f, 0x07060504, 0xbf810000,
+};
+
+alignas(256) constexpr std::array<std::uint32_t, 13> VolumeBiasRaisedClampPixelCode{
+    0xbefe0a7e, 0x10040010, 0x06060300, 0x10060611, 0x10080011, 0x7e0202f2, 0x7e0a02f4, 0xf0980f10,
+    0x00610401, 0xbf8c3f70, 0xf800180f, 0x07060504, 0xbf810000,
+};
+
+alignas(256) constexpr std::array<std::uint32_t, 15> VolumeBiasClampOffsetPixelCode{
+    0xbefe0a7e, 0x10040010, 0x06060300, 0x10060611, 0x10080011, 0x7e0202f2, 0x7e0a0280, 0x7e0002ff,
+    0x00073b03, 0xf0d80f10, 0x00610400, 0xbf8c3f70, 0xf800180f, 0x07060504, 0xbf810000,
 };
 
 constexpr std::array<std::array<float, 4>, 3> Triangle{{{-1.0f, -1.0f, 0.5f, 1.0f}, {3.0f, -1.0f, 0.5f, 1.0f}, {-1.0f, 3.0f, 0.5f, 1.0f}}};
@@ -159,6 +176,12 @@ std::uint64_t Draw(AgcDriver::VulkanDevice& device, std::span<const std::uint32_
         Require(bytes > 0u && bytes <= fragment.layout.pushConstantSizeBytes, "the fixture's complete image data does not fit its fragment slot");
         Require(full.pushConstants.size() == bytes && !hasShaderDataBinding(full), "image metadata that fits the fragment slot must use push constants");
         fragment.layout.pushConstantSizeBytes = bytes - sizeof(std::uint32_t);
+        if (ShaderRecompiler::PipelineSpecialization::RuntimeGraphicsFields(false)) {
+            const auto withoutState = ShaderRecompiler::Recompile(fragment);
+            const auto remaining = static_cast<std::uint32_t>(withoutState.pushConstants.size());
+            Require(remaining > 0u && remaining < bytes && !hasShaderDataBinding(withoutState), "image metadata must fit the fragment slot without the run-time sampled image state");
+            fragment.layout.pushConstantSizeBytes = remaining - sizeof(std::uint32_t);
+        }
     }
     const auto pixelResult = ShaderRecompiler::Recompile(fragment);
     Require(!target.registrationModules || pixelResult.registrationModule, "line swizzle did not exercise its requested registration module");
@@ -270,6 +293,15 @@ int main() {
         CheckBias(1u, scale, 1.0f, "image_sample_b_o 3d", OffsetX);
         Draw(*device, VolumeOffsetPixelCode, scale);
         CheckBias(0u, scale, 0.0f, "image_sample_o 3d", OffsetX);
+        const auto& capabilities = device->Target().supportedCapabilities;
+        if (std::find(capabilities.begin(), capabilities.end(), static_cast<std::uint32_t>(spv::CapabilityMinLod)) != capabilities.end()) {
+            Draw(*device, VolumeBiasClampPixelCode, scale);
+            CheckBias(1u, scale, 1.0f, "image_sample_b_cl 3d");
+            Draw(*device, VolumeBiasRaisedClampPixelCode, scale);
+            CheckBias(2u, scale, 1.0f, "image_sample_b_cl 3d with its LOD clamped to 2");
+            Draw(*device, VolumeBiasClampOffsetPixelCode, scale);
+            CheckBias(1u, scale, 1.0f, "image_sample_b_cl_o 3d", OffsetX);
+        }
         std::puts("image plane address on line implicit LOD tests passed");
         return 0;
     } catch (const std::exception& error) {

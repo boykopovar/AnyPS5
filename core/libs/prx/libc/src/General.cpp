@@ -7,6 +7,7 @@
 #include <exception>
 #include <fstream>
 #include <mutex>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -206,18 +207,25 @@ bool SameRelinkedStem(std::string_view filename, std::string_view name) {
 }
 
 #ifdef _WIN32
-bool CaseInsensitiveDirectoryWindows(const std::filesystem::path& directory) {
+enum class DirectoryCase { Unavailable, Unreported, Insensitive, Sensitive };
+
+DirectoryCase DirectoryCaseWindows(const std::filesystem::path& directory) {
     const auto handle = CreateFileW(directory.c_str(), FILE_READ_ATTRIBUTES,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
-    if (handle == INVALID_HANDLE_VALUE) return false;
+    if (handle == INVALID_HANDLE_VALUE) return DirectoryCase::Unavailable;
     const std::unique_ptr<void, decltype(&CloseHandle)> owner(handle, &CloseHandle);
     struct { ULONG flags; } information{};
     constexpr auto caseSensitiveInfo = static_cast<FILE_INFO_BY_HANDLE_CLASS>(23);
     if (GetFileInformationByHandleEx(handle, caseSensitiveInfo, &information, sizeof(information)))
-        return (information.flags & FILE_CS_FLAG_CASE_SENSITIVE_DIR) == 0;
+        return (information.flags & FILE_CS_FLAG_CASE_SENSITIVE_DIR) == 0 ? DirectoryCase::Insensitive : DirectoryCase::Sensitive;
     const auto error = GetLastError();
     return error == ERROR_CALL_NOT_IMPLEMENTED || error == ERROR_INVALID_PARAMETER || error == ERROR_NOT_SUPPORTED ||
-        error == ERROR_INVALID_FUNCTION;
+        error == ERROR_INVALID_FUNCTION ? DirectoryCase::Unreported : DirectoryCase::Unavailable;
+}
+
+bool CaseInsensitiveDirectoryWindows(const std::filesystem::path& directory) {
+    const auto reported = DirectoryCaseWindows(directory);
+    return reported == DirectoryCase::Insensitive || reported == DirectoryCase::Unreported;
 }
 
 std::error_code MatchNamesWindows(const std::filesystem::path& directory, std::span<NameMatch> names) {
@@ -345,11 +353,16 @@ std::filesystem::path ResolveHostPath(std::filesystem::path root, const std::vec
     const auto failure = GetLastError();
     const bool missing = attributes == INVALID_FILE_ATTRIBUTES && (failure == ERROR_FILE_NOT_FOUND || failure == ERROR_PATH_NOT_FOUND);
     if (!missing && std::filesystem::exists(direct, error)) return module == ModuleLookup::PreferRelinked ? PathOrRelinkedModule(direct, module) : direct;
+    bool absent = attributes == INVALID_FILE_ATTRIBUTES && failure == ERROR_FILE_NOT_FOUND;
     for (auto last = relative.end(); last != relative.begin();) {
         const auto parent = Child(root, JoinNames(std::vector<std::string>(relative.begin(), std::prev(last))));
+        if (absent && module == ModuleLookup::None && DirectoryCaseWindows(parent) == DirectoryCase::Insensitive)
+            return std::accumulate(std::prev(last), relative.end(), parent, Child);
         const auto parentAttributes = GetFileAttributesW(parent.c_str());
+        const auto parentFailure = parentAttributes == INVALID_FILE_ATTRIBUTES ? GetLastError() : ERROR_SUCCESS;
+        absent = parentFailure == ERROR_FILE_NOT_FOUND;
         const bool present = parentAttributes != INVALID_FILE_ATTRIBUTES && (parentAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0;
-        if (!present && !std::filesystem::exists(parent, error)) { --last; continue; }
+        if (absent || parentFailure == ERROR_PATH_NOT_FOUND || (!present && !std::filesystem::exists(parent, error))) { --last; continue; }
         root = parent;
         first = std::prev(last);
         break;
@@ -418,6 +431,7 @@ struct WorkingDirectory {
     std::mutex mutex;
     const std::filesystem::path root = InitialWorkingDirectory();
     std::filesystem::path current = root;
+    bool archived = false;
 };
 WorkingDirectory& Directories() {
     static auto* state = new WorkingDirectory;
@@ -542,15 +556,18 @@ void RejectNonDirectory(const std::filesystem::path& host, bool archived) {
         throw std::filesystem::filesystem_error("Guest path with a trailing slash is not a directory", host, std::make_error_code(std::errc::not_a_directory));
 }
 #ifdef _WIN32
-static bool SameDirectoryIdentity(const std::filesystem::path& left, const std::filesystem::path& right) {
-    const auto identity = [](const std::filesystem::path& path, BY_HANDLE_FILE_INFORMATION& information) {
+static bool SameDirectoryIdentity(const std::filesystem::path& left, const std::filesystem::path& right, std::error_code& failure) {
+    const auto identity = [&failure](const std::filesystem::path& path, BY_HANDLE_FILE_INFORMATION& information) {
         std::error_code error;
         const auto verbatim = NativeVerbatimPath_nid_no_patch(path, error);
         const auto handle = CreateFileW((error ? path : verbatim).c_str(), FILE_READ_ATTRIBUTES,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
-        if (handle == INVALID_HANDLE_VALUE) return false;
-        const std::unique_ptr<void, decltype(&CloseHandle)> owner(handle, &CloseHandle);
-        return GetFileInformationByHandle(handle, &information) != 0;
+        if (handle != INVALID_HANDLE_VALUE) {
+            const std::unique_ptr<void, decltype(&CloseHandle)> owner(handle, &CloseHandle);
+            if (GetFileInformationByHandle(handle, &information) != 0) return true;
+        }
+        failure.assign(static_cast<int>(GetLastError()), std::system_category());
+        return false;
     };
     BY_HANDLE_FILE_INFORMATION leftInformation{};
     BY_HANDLE_FILE_INFORMATION rightInformation{};
@@ -586,7 +603,8 @@ static std::optional<std::filesystem::path> RelativeComponents(const std::filesy
         std::size_t remaining = 0;
         for (auto part = hostPart; part != host.end(); ++part) ++remaining;
         for (std::size_t index = 0; index < remaining; ++index) hostPrefix = hostPrefix.parent_path();
-        if (!SameDirectoryIdentity(hostPrefix, root)) return std::nullopt;
+        std::error_code error;
+        if (!SameDirectoryIdentity(hostPrefix, root, error)) return std::nullopt;
     }
 #endif
     std::filesystem::path relative;
@@ -935,6 +953,7 @@ int SetLongWorkingDirectory(WorkingDirectory& state, const std::filesystem::path
     const auto relative = target->lexically_relative(*root);
     if (relative.empty() || *relative.begin() == "..") return 45;
     state.current = relative == "." ? state.root : state.root / relative;
+    state.archived = false;
     return 0;
 }
 #endif
@@ -997,6 +1016,7 @@ int SetWorkingDirectory(WorkingDirectory& state, const std::filesystem::path& re
 #else
     state.current = canonical;
 #endif
+    state.archived = false;
     return 0;
 }
 }
@@ -1390,6 +1410,27 @@ static bool GuestConfinedPath(const std::filesystem::path& directory, const std:
     return true;
 }
 
+extern "C" bool HoldsApp0_nid_no_patch(const std::filesystem::path& directory) {
+    const RestoreErrno restore;
+    const auto same = [&directory](const std::filesystem::path& folder) {
+        std::error_code error;
+#ifdef _WIN32
+        const bool equal = SameDirectoryIdentity(directory, folder, error);
+#else
+        const bool equal = std::filesystem::exists(folder, error) && std::filesystem::equivalent(directory, folder, error);
+#endif
+        if (error && error != std::errc::no_such_file_or_directory)
+            throw std::filesystem::filesystem_error("Guest folder cannot be compared with the title folder", directory, folder, error);
+        return equal;
+    };
+    auto folder = std::filesystem::weakly_canonical(ResolveDiskPath_nid_no_patch("/app0"));
+    while (!same(folder)) {
+        if (!folder.has_relative_path()) return false;
+        folder = folder.parent_path();
+    }
+    return true;
+}
+
 #ifndef _WIN32
 extern "C" bool InsideApp0_nid_no_patch(const std::filesystem::path& directory) {
     const RestoreErrno restore;
@@ -1699,11 +1740,29 @@ extern "C" bool GuestCopyInUnsynced_nid_no_patch(void* destination, const void* 
     return CopyGuestBytes(destination, source, bytes, false);
 }
 
+#ifdef __APPLE__
+static void OpenReadTraps(std::uintptr_t start, std::size_t bytes) {
+    const RestoreErrno restore;
+    GuestWriteWatch::GuestWriteWatchReadTraps_nid_postfix(start, bytes,
+        [](void*, std::uintptr_t begin, std::uintptr_t end) {
+            const auto page = static_cast<std::uintptr_t>(sysconf(_SC_PAGESIZE));
+            for (auto address = begin; address < end; address += page)
+                GuestWriteWatch::GuestWriteWatchHandleFault_nid_postfix(address, false);
+        }, nullptr);
+}
+#endif
+
 extern "C" bool GuestCopyIn_nid_no_patch(void* destination, const void* source, std::size_t bytes) {
     if (bytes == 0) return true;
     const auto start = reinterpret_cast<std::uintptr_t>(source);
     if (start == 0 || bytes > UINTPTR_MAX - start) return false;
+#ifdef __APPLE__
+    if (CopyGuestBytes(destination, source, bytes)) return true;
+    OpenReadTraps(start, bytes);
+    return GuestReadable_nid_no_patch(source, bytes) && CopyGuestBytes(destination, source, bytes, false);
+#else
     return CopyGuestBytes(destination, source, bytes);
+#endif
 }
 
 extern "C" std::filesystem::path ResolvePath_nid_no_patch(const char* path) {
@@ -1775,8 +1834,18 @@ extern "C" int GuestChdir_nid_no_patch(const char* path) {
         std::lock_guard lock(state.mutex);
         const auto aliases = SnapshotAliases();
         const auto resolved = Resolve(state, copy.c_str(), aliases, ModuleLookup::None, true);
-        AppArchiveRefuseOnly_nid_no_patch(resolved, copy.c_str(), "changing the working directory to");
+        if (AppArchiveOnly_nid_no_patch(resolved)) {
+            if (!AppArchiveHasDirectory_nid_no_patch(resolved)) { errno = 20; return -1; }
+            auto directory = resolved.lexically_normal();
+            if (!directory.has_filename()) directory = directory.parent_path();
+            const auto relative = directory.lexically_relative(state.root);
+            if (relative.empty() || *relative.begin() == "..") { errno = 45; return -1; }
+            state.current = std::move(directory);
+            state.archived = true;
+            return 0;
+        }
         const int error = SetWorkingDirectory(state, resolved);
+        if (error == 2 && AppArchiveHasFilePrefix_nid_no_patch(resolved)) { errno = 20; return -1; }
         if (error) { errno = error == 2 ? NotFoundError_nid_no_patch(resolved) : error; return -1; }
         return 0;
     } catch (const std::bad_alloc&) { errno = 12; return -1; }
@@ -1796,10 +1865,11 @@ extern "C" char* APS5_VABI getcwd_nid_postfix(char* buffer, std::size_t size) {
         std::lock_guard lock(state.mutex);
         std::error_code error;
 #ifdef _WIN32
-        if (!IsDirectory(state.current, error)) {
+        const bool onDisk = IsDirectory(state.current, error);
 #else
-        if (!std::filesystem::is_directory(ShortHostPath(state, state.current), error)) {
+        const bool onDisk = std::filesystem::is_directory(ShortHostPath(state, state.current), error);
 #endif
+        if (!onDisk && !(state.archived && AppArchiveOnly_nid_no_patch(state.current) && AppArchiveHasDirectory_nid_no_patch(state.current))) {
             errno = error ? DirectoryFailure(error) : 2; return nullptr;
         }
         const auto relative = state.current.lexically_relative(state.root);

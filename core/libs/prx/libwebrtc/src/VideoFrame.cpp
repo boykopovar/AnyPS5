@@ -56,10 +56,19 @@ constexpr std::size_t ReleaseSlot = 1;
 constexpr std::int64_t MicrosecondsPerMillisecond = 1000;
 
 void CallBuffer(void* buffer, std::size_t slot, const char* function) {
-    const void* const* vtable;
-    if (!GuestCopyIn_nid_no_patch(&vtable, buffer, sizeof(vtable)) || !vtable || !vtable[slot])
+    const void* const* vtable = nullptr;
+    if (!GuestCopyIn_nid_no_patch(&vtable, buffer, sizeof(vtable)) || !vtable)
         throw std::invalid_argument(function);
-    reinterpret_cast<BufferReference>(const_cast<void*>(vtable[slot]))(buffer);
+    const void* entry = nullptr;
+    if (!GuestCopyIn_nid_no_patch(&entry, vtable + slot, sizeof(entry)) || !entry)
+        throw std::invalid_argument(function);
+    reinterpret_cast<BufferReference>(const_cast<void*>(entry))(buffer);
+}
+
+template<typename TValue>
+void WriteGuest(TValue* destination, TValue value) {
+    if (!GuestCopyOut_nid_no_patch(destination, &value, sizeof(value)))
+        GuestFault_nid_no_patch("libwebrtc: unwritable VideoFrame");
 }
 
 }
@@ -72,37 +81,44 @@ void APS5_VABI _ZN6webrtc10VideoFrameC1ERKNS_13scoped_refptrINS_16VideoFrameBuff
         throw std::invalid_argument("VideoFrame constructor requires a frame");
     if (!buffer)
         throw std::invalid_argument("VideoFrame constructor requires a buffer reference");
-    void* const frameBuffer = *buffer;
+    void* frameBuffer = nullptr;
+    if (!GuestCopyIn_nid_no_patch(&frameBuffer, buffer, sizeof(frameBuffer)))
+        GuestFault_nid_no_patch("libwebrtc: unreadable VideoFrame buffer reference");
     if (frameBuffer)
         CallBuffer(frameBuffer, AddRefSlot, "VideoFrame constructor requires a buffer with AddRef");
-    frame->videoFrameBuffer = frameBuffer;
-    frame->timestampRtp = timestampRtp;
-    frame->ntpTimeMs = 0;
-    frame->timestampUs = static_cast<std::int64_t>(static_cast<std::uint64_t>(renderTimeMs) * MicrosecondsPerMillisecond);
-    reinterpret_cast<unsigned char*>(&frame->presentationTimestamp.value)[0] = 0;
-    frame->presentationTimestamp.engaged = false;
-    reinterpret_cast<unsigned char*>(&frame->referenceTime.value)[0] = 0;
-    frame->referenceTime.engaged = false;
-    frame->rotation = rotation;
-    frame->colorSpace[0] = 0;
-    frame->colorSpace[68] = 0;
-    frame->useLowLatencyRendering = false;
-    reinterpret_cast<unsigned char*>(&frame->maxCompositionDelayInFrames)[0] = 0;
-    frame->hasMaxCompositionDelayInFrames = false;
-    reinterpret_cast<unsigned char*>(frame->updateRect)[0] = 0;
-    frame->hasUpdateRect = false;
-    frame->packetInfos = nullptr;
-    reinterpret_cast<unsigned char*>(frame->processingTime)[0] = 0;
-    frame->hasProcessingTime = false;
+    WriteGuest(&frame->videoFrameBuffer, frameBuffer);
+    WriteGuest(&frame->timestampRtp, timestampRtp);
+    WriteGuest<std::int64_t>(&frame->ntpTimeMs, 0);
+    WriteGuest(&frame->timestampUs, static_cast<std::int64_t>(static_cast<std::uint64_t>(renderTimeMs) * MicrosecondsPerMillisecond));
+    WriteGuest<unsigned char>(reinterpret_cast<unsigned char*>(&frame->presentationTimestamp.value), 0);
+    WriteGuest(&frame->presentationTimestamp.engaged, false);
+    WriteGuest<unsigned char>(reinterpret_cast<unsigned char*>(&frame->referenceTime.value), 0);
+    WriteGuest(&frame->referenceTime.engaged, false);
+    WriteGuest(&frame->rotation, rotation);
+    WriteGuest<std::uint8_t>(&frame->colorSpace[0], 0);
+    WriteGuest<std::uint8_t>(&frame->colorSpace[68], 0);
+    WriteGuest(&frame->useLowLatencyRendering, false);
+    WriteGuest<unsigned char>(reinterpret_cast<unsigned char*>(&frame->maxCompositionDelayInFrames), 0);
+    WriteGuest(&frame->hasMaxCompositionDelayInFrames, false);
+    WriteGuest<unsigned char>(reinterpret_cast<unsigned char*>(frame->updateRect), 0);
+    WriteGuest(&frame->hasUpdateRect, false);
+    WriteGuest<void*>(&frame->packetInfos, nullptr);
+    WriteGuest<unsigned char>(reinterpret_cast<unsigned char*>(frame->processingTime), 0);
+    WriteGuest(&frame->hasProcessingTime, false);
 }
 
 void APS5_VABI _ZN6webrtc10VideoFrameD1Ev_nid_postfix(WebRtcVideoFrame* frame) {
     if (!frame)
         throw std::invalid_argument("VideoFrame destructor requires a frame");
-    if (frame->packetInfos)
+    void* packetInfos = nullptr;
+    void* videoFrameBuffer = nullptr;
+    if (!GuestCopyIn_nid_no_patch(&packetInfos, &frame->packetInfos, sizeof(packetInfos)) ||
+        !GuestCopyIn_nid_no_patch(&videoFrameBuffer, &frame->videoFrameBuffer, sizeof(videoFrameBuffer)))
+        GuestFault_nid_no_patch("libwebrtc: unreadable VideoFrame");
+    if (packetInfos)
         NotImplemented_nid_no_patch("VideoFrame destructor with packet infos: releasing the guest packet info vector");
-    if (frame->videoFrameBuffer)
-        CallBuffer(frame->videoFrameBuffer, ReleaseSlot, "VideoFrame destructor requires a buffer with Release");
+    if (videoFrameBuffer)
+        CallBuffer(videoFrameBuffer, ReleaseSlot, "VideoFrame destructor requires a buffer with Release");
 }
 
 }

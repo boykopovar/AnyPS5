@@ -307,6 +307,9 @@ class KnownTests(unittest.TestCase):
                  ("ret=*", " ret console=0x693020 anyps5=0x7f00", True),
                  ("ret=*", " ret console=0x693020 anyps5=0x7f00 a0 console=01 anyps5=00", False),
                  ("ret=*", " a0 console=01 anyps5=00", False),
+                 ("errno=0", " errno console=22 anyps5=0", True),
+                 ("errno=0", " errno console=22 anyps5=2", False),
+                 ("ret=*", " ret console=0x693020 anyps5=0x7f00 errno console=22 anyps5=0", False),
                  ("", " ret console=0x0 anyps5=0x16", False))
         for values, difference, accepted in cases:
             with self.subTest(values=values, difference=difference):
@@ -404,6 +407,36 @@ class FetchTests(unittest.TestCase):
         rows = [line.split("\t") for line in library_oracle.LOCAL["agcargs"].read_text(encoding="utf-8").splitlines() if not line.startswith("#")]
         self.assertTrue(all(len(row[3].split(",")) > 6 for row in rows))
 
+    def test_cache_only_uses_a_validated_cache_without_calling_the_opener(self):
+        data = b"# console-oracle golden v1\n"
+        opener = mock.Mock(side_effect=AssertionError("cache-only mode attempted a download"))
+        with mock.patch.dict(library_oracle.FAMILIES, rtc=hashlib.sha256(data).hexdigest()), tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / f"rtc-{hashlib.sha256(data).hexdigest()[:12]}.golden.tsv"
+            path.write_bytes(data)
+            self.assertEqual(library_oracle.fetch("rtc", Path(directory), opener, cache_only=True), path)
+            opener.assert_not_called()
+
+    def test_cache_only_distinguishes_a_missing_cache_file(self):
+        opener = mock.Mock(side_effect=AssertionError("cache-only mode attempted a download"))
+        with tempfile.TemporaryDirectory() as directory, self.assertRaises(library_oracle.CacheMiss) as raised:
+            library_oracle.fetch("rtc", Path(directory), opener, cache_only=True)
+        self.assertIn("rtc-", str(raised.exception))
+        opener.assert_not_called()
+
+    def test_cache_only_distinguishes_unreadable_and_inconsistent_files(self):
+        data = b"# console-oracle golden v1\n"
+        with mock.patch.dict(library_oracle.FAMILIES, rtc=hashlib.sha256(data).hexdigest()), tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / f"rtc-{hashlib.sha256(data).hexdigest()[:12]}.golden.tsv"
+            path.write_bytes(data)
+            with mock.patch.object(Path, "read_bytes", side_effect=PermissionError("denied")), self.assertRaises(SystemExit) as raised:
+                library_oracle.fetch("rtc", Path(directory), cache_only=True)
+            self.assertIn("cached measurements", str(raised.exception))
+            self.assertIn("unreadable", str(raised.exception))
+            path.write_bytes(b"incorrect")
+            with self.assertRaises(SystemExit) as raised:
+                library_oracle.fetch("rtc", Path(directory), cache_only=True)
+            self.assertIn("do not match the pinned digest", str(raised.exception))
+
     def test_fetch_checks_the_pinned_digest_and_caches(self):
         data = b"# console-oracle golden v1\n"
         calls = []
@@ -479,7 +512,8 @@ class FetchTests(unittest.TestCase):
             self.assertEqual(list(Path(directory).iterdir()), [])
 
     def test_a_file_another_run_stores_during_a_failed_download_is_used(self):
-        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(library_oracle.FAMILIES, libc=hashlib.sha256(b"good").hexdigest()):
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(library_oracle.FAMILIES, libc=hashlib.sha256(b"good").hexdigest()), \
+                mock.patch.object(library_oracle.time, "sleep"):
             path = Path(directory) / f"libc-{library_oracle.FAMILIES['libc'][:12]}.golden.tsv"
 
             def opener(url, timeout):
@@ -577,6 +611,9 @@ class OutputTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.replay_binary = Path(directory.name) / "library_oracle_replay"
         self.replay_binary.write_bytes(b"")
+        environment = mock.patch.dict(library_oracle.os.environ, CI="")
+        environment.start()
+        self.addCleanup(environment.stop)
 
     def test_write_known_reports_a_non_ascii_path_as_utf8(self):
         from contextlib import redirect_stdout
@@ -605,6 +642,51 @@ class OutputTests(unittest.TestCase):
             with self.assertRaises(library_oracle.urllib.error.URLError):
                 library_oracle.main(["libc", "--replay", str(self.replay_binary)])
             replay.assert_not_called()
+
+    def test_ci_retries_an_unavailable_download_and_then_fails(self):
+        error = library_oracle.urllib.error.URLError("timed out")
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(library_oracle.time, "sleep") as sleep, \
+                mock.patch.object(library_oracle, "replay") as replay, mock.patch("sys.stdout", new_callable=io.StringIO):
+            for ci, attempts in (("true", 5), ("", 1)):
+                opener = mock.Mock(side_effect=error)
+                sleep.reset_mock()
+                with self.subTest(ci=ci), mock.patch.dict(library_oracle.os.environ, CI=ci, LIBRARY_ORACLE_CACHE=directory), \
+                        mock.patch.object(library_oracle.fetch, "__defaults__", (opener,)):
+                    arguments = ["libc", "--replay", str(self.replay_binary), "--skip-offline"]
+                    if ci:
+                        with self.assertRaises(library_oracle.urllib.error.URLError):
+                            library_oracle.main(arguments)
+                    else:
+                        self.assertEqual(library_oracle.main(arguments), 77)
+                    self.assertEqual(opener.call_count, attempts)
+                    self.assertEqual([call.args[0] for call in sleep.call_args_list], [2, 5, 10, 20][:attempts - 1])
+            replay.assert_not_called()
+
+    def test_ci_uses_a_download_that_succeeds_on_a_retry(self):
+        data = b"# console-oracle golden v1\n"
+        overloaded = library_oracle.urllib.error.HTTPError("https://example.invalid", 503, "Backend.max_conn reached", {}, None)
+        opener = mock.Mock(side_effect=[ConnectionResetError("reset"), overloaded, overloaded, overloaded, io.BytesIO(data)])
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(library_oracle.time, "sleep"), \
+                mock.patch.dict(library_oracle.os.environ, CI="true"), \
+                mock.patch.dict(library_oracle.FAMILIES, rtc=hashlib.sha256(data).hexdigest()):
+            self.assertEqual(library_oracle.fetch("rtc", Path(directory), opener).read_bytes(), data)
+        self.assertEqual(opener.call_count, 5)
+
+    def test_cache_only_reports_missing_families_and_preserves_available_failures(self):
+        from contextlib import redirect_stdout
+        with tempfile.TemporaryDirectory() as directory:
+            golden = Path(directory) / "libc.golden.tsv"
+            golden.write_text("a\tcall\n", encoding="utf-8")
+            with mock.patch.object(library_oracle, "fetch", side_effect=[golden, library_oracle.CacheMiss("rtc-cache")]) as fetch, \
+                    mock.patch.object(library_oracle, "replay", return_value=({"a": ("diff", "returned unequal")}, "compared 1 mismatched 1 skipped 0")), \
+                    mock.patch.object(library_oracle, "case_ids", return_value={"a"}), \
+                    mock.patch.object(library_oracle, "missing_warning", return_value=None), \
+                    mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
+                status = library_oracle.main(["libc", "rtc", "--cache-only", "--replay", str(self.replay_binary)])
+            self.assertEqual(status, 1)
+            self.assertIn("rtc: unrun, cache-only input is missing: rtc-cache", stdout.getvalue())
+            self.assertIn("NEW diff\ta\treturned unequal", stdout.getvalue())
+            self.assertTrue(all(call.kwargs["cache_only"] for call in fetch.call_args_list))
 
     def test_a_wrong_digest_fails_even_when_offline_skips(self):
         with tempfile.TemporaryDirectory() as directory, mock.patch.dict(library_oracle.os.environ, LIBRARY_ORACLE_CACHE=directory), \

@@ -1,32 +1,30 @@
 #include "prx/libSceNKWebKit/include/WtfThreadFlagsExports.hpp"
+#include "prx/libSceNKWebKit/src/WtfThreadAbi.hpp"
 
-namespace {
+#include <atomic>
 
-constexpr unsigned GCThreadTypeMask = 3;
-
-thread_local bool currentIsCompilationThread = false;
-thread_local unsigned currentGCThreadType = static_cast<unsigned>(NKWebKit::WtfAbi::GCThreadType::None);
-
-}  // namespace
+using namespace NKWebKit::WtfAbi;
 
 extern "C" {
 
 bool APS5_VABI _ZN3WTF6Thread27exchangeIsCompilationThreadEb(bool newValue) {
-    const bool oldValue = currentIsCompilationThread;
-    currentIsCompilationThread = newValue;
-    return oldValue;
+    std::atomic_ref flags(CurrentThread().flags);
+    const std::uint8_t oldFlags = newValue ? flags.fetch_or(ThreadIsCompilationThread) : flags.fetch_and(static_cast<std::uint8_t>(~ThreadIsCompilationThread));
+    return oldFlags & ThreadIsCompilationThread;
 }
 
 bool APS5_VABI _ZN3WTF19isCompilationThreadEv() {
-    return currentIsCompilationThread;
+    return CurrentThread().flags & ThreadIsCompilationThread;
 }
 
-void APS5_VABI _ZN3WTF6Thread16registerGCThreadENS_12GCThreadTypeE(NKWebKit::WtfAbi::GCThreadType gcThreadType) {
-    currentGCThreadType = static_cast<unsigned>(gcThreadType) & GCThreadTypeMask;
+void APS5_VABI _ZN3WTF6Thread16registerGCThreadENS_12GCThreadTypeE(GCThreadType gcThreadType) {
+    std::atomic_ref flags(CurrentThread().flags);
+    flags.fetch_and(static_cast<std::uint8_t>(~ThreadGCTypeMask()));
+    flags.fetch_or(static_cast<std::uint8_t>(static_cast<unsigned>(gcThreadType) << ThreadGCTypeShift() & ThreadGCTypeMask()));
 }
 
 bool APS5_VABI _ZN3WTF6Thread13mayBeGCThreadEv() {
-    return static_cast<NKWebKit::WtfAbi::GCThreadType>(currentGCThreadType) != NKWebKit::WtfAbi::GCThreadType::None;
+    return CurrentThread().flags & ThreadGCTypeMask();
 }
 
 }

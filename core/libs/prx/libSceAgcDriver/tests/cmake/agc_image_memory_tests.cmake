@@ -1,5 +1,5 @@
 if(BUILD_TESTING)
-    add_test_executable(agc_image_memory_tests tests/ImageMemory.cpp Graphics/src/BufferPool.cpp tests/AllocationFailure.cpp)
+    add_test_executable(agc_image_memory_tests tests/ImageMemory.cpp Graphics/src/BufferPool.cpp $<TARGET_OBJECTS:agc_allocation_failure_test_objects>)
     target_include_directories(agc_image_memory_tests PRIVATE ${LIBS_INCLUDE_DIR} ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR})
     target_link_libraries(agc_image_memory_tests PRIVATE libSceAgcDriver libc)
     set_target_properties(agc_image_memory_tests PROPERTIES CXX_EXTENSIONS OFF)

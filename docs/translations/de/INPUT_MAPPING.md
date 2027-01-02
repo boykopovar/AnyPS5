@@ -11,17 +11,17 @@ Unterstützte Eingabequellen:
 - `KEY:Return`, `KEY:Space` oder ein anderer von SDL akzeptierter Tastenname.
 - `MOUSE:Left`, `MOUSE:Middle`, `MOUSE:Right`, `MOUSE:X1` oder `MOUSE:X2`.
 - `WHEEL:Up`, `WHEEL:Down`, `WHEEL:Left` oder `WHEEL:Right` für Pad-Tasten. `Left` und `Right` sind horizontale Scrollschritte, etwa die seitlichen Klicks eines kippbaren Mausrads; standardmäßig verwendet keine Aktion sie.
-- `PAD:Button` oder `PAD:Button+Button+...` nur für Emulatoraktionen: eine Kombination von Controller-Tasten, die alle gleichzeitig gehalten werden. Die Tastennamen sind `Cross`, `Circle`, `Triangle`, `Square`, `L1`, `R1`, `L2`, `R2`, `L3`, `R3`, `Options`, `Up`, `Right`, `Down`, `Left` und `TouchPad`. Die Kombination löst einmal aus, wenn ihre letzte Taste gedrückt wird, und die Tasten erreichen weiterhin den Titel. `PAD:` wird für `ToggleFullscreen`, `TogglePerformanceOverlay`, `Screenshot`, `ShowPadStatus`, `VolumeUp`, `VolumeDown`, `ToggleMute` und `ReloadInputMapping` akzeptiert; andere Aktionen lehnen es ab. Beispiel: `ToggleFullscreen = PAD:Options+R1`.
+- `PAD:Button` oder `PAD:Button+Button+...` nur für Emulatoraktionen: eine Kombination von Controller-Tasten, die alle gleichzeitig gehalten werden. Die Tastennamen sind `Cross`, `Circle`, `Triangle`, `Square`, `L1`, `R1`, `L2`, `R2`, `L3`, `R3`, `Options`, `Up`, `Right`, `Down`, `Left` und `TouchPad`. Die Kombination löst einmal aus, wenn ihre letzte Taste gedrückt wird, und die Tasten erreichen weiterhin den Titel. `PAD:` wird für `ToggleFullscreen`, `ToggleBorderless`, `TogglePerformanceOverlay`, `Screenshot`, `ShowPadStatus`, `VolumeUp`, `VolumeDown`, `ToggleMute` und `ReloadInputMapping` akzeptiert; andere Aktionen lehnen es ab. Beispiel: `ToggleFullscreen = PAD:Options+R1`.
 
 Solange ein Titel eine Maus geöffnet hat (`sceMouseOpen`) und das Fenster den Fokus hat, blendet AnyPS5 den Host-Cursor aus und erfasst ihn, sodass nur der eigene Cursor des Titels zu sehen ist; die Erfassung endet, wenn das Fenster den Fokus verliert oder wenn der Maus-zu-Stick-Schalter (`ToggleMouse`) an ist. Solange der Titel die Maus hat, gehen Mausklicks und das Mausrad an den Titel statt an ihre Pad-Eingaben. Wird `ToggleMouse` mit seiner Taste (standardmäßig F7) eingeschaltet, geht die ganze Maus an das Pad, bis es wieder ausgeschaltet wird: Bewegung bewegt den Stick, Klicks und das Mausrad drücken ihre Pad-Eingaben, und die Maus des Titels meldet keine Bewegung, Klicks oder Raddrehungen. Ein Titel, der die Maus öffnet, sie im Spiel aber ignoriert, lässt sich so spielen. Mausbewegungen erreichen den Titel vom dargestellten Bild des Fensters auf die Anzeigeauflösung des Titels skaliert, sodass sich der Cursor des Titels so weit bewegt, wie es der Host-Cursor täte.
 
-Die Fenster-Hotkeys (`ToggleFullscreen`, `TogglePerformanceOverlay`, `Screenshot`, `ShowPadStatus`, `VolumeDown`, `VolumeUp` und `ToggleMute`) akzeptieren Tastaturtasten und `PAD:`-Kombinationen. Die Tasten einer Kombination erreichen weiterhin den Titel, wenn der Hotkey auslöst. Eine Taste, die einem Hotkey und einer anderen Aktion zugeordnet ist, löst wie bei jeder anderen Aktion beide aus; die Standardtasten der obigen Aktionen überschneiden sich nicht.
+Die Fenster-Hotkeys (`ToggleFullscreen`, `ToggleBorderless`, `TogglePerformanceOverlay`, `Screenshot`, `ShowPadStatus`, `VolumeDown`, `VolumeUp` und `ToggleMute`) akzeptieren Tastaturtasten und `PAD:`-Kombinationen. Die Tasten einer Kombination erreichen weiterhin den Titel, wenn der Hotkey auslöst. Eine Taste, die einem Hotkey und einer anderen Aktion zugeordnet ist, löst wie bei jeder anderen Aktion beide aus; die Standardtasten der obigen Aktionen überschneiden sich nicht.
 
 Unter Linux brauchen Touchpad, Lightbar und Trigger-Effekte eines PlayStation-Controllers Lese- und Schreibzugriff auf sein `/dev/hidraw`-Gerät. Die udev-Regeln, die Steam installiert, gewähren ihn.
 
 Eingaben für Gamecontroller sind automatisch aktiv. Überschreibungen für Tastatur und Maus gelten unabhängig von der [Neubelegung der Controller-Tasten](#controller-tasten-neu-belegen).
 
-Unterstützte Aktionen sind `Cross`, `Circle`, `Triangle`, `Square`, `L1`, `R1`, `L2`, `R2`, `L3`, `R3`, `Options`, `Up`, `Right`, `Down`, `Left`, `LeftStickLeft`, `LeftStickRight`, `LeftStickUp`, `LeftStickDown`, `RightStickLeft`, `RightStickRight`, `RightStickUp`, `RightStickDown`, `TouchLeft`, `TouchRight`, `StickModifier`, `Shake`, `ToggleMouse`, `ToggleFullscreen` (F11), `ToggleBorderless` (F2, schaltet das Anzeigefenster zwischen normalem und randlosem Fenstermodus um, wie in [USAGE](USAGE.md) beschrieben), `TogglePerformanceOverlay` (F10, das [Leistungs-Overlay](USAGE.md#leistungs-overlay)), `Screenshot` (F12, speichert das nächste angezeigte Bild wie unter [Screenshots](USAGE.md#screenshots) beschrieben) und `ShowPadStatus` (F9, zeigt die [Statusanzeige des Controllers](USAGE.md#statusanzeige-des-controllers) für einige Sekunden). `ToggleFullscreen`, `TogglePerformanceOverlay`, `Screenshot` und `ShowPadStatus` akzeptieren auch `PAD:`-Kombinationen. `ToggleBorderless` akzeptiert nur Tastaturtasten.
+Unterstützte Aktionen sind `Cross`, `Circle`, `Triangle`, `Square`, `L1`, `R1`, `L2`, `R2`, `L3`, `R3`, `Options`, `Up`, `Right`, `Down`, `Left`, `LeftStickLeft`, `LeftStickRight`, `LeftStickUp`, `LeftStickDown`, `RightStickLeft`, `RightStickRight`, `RightStickUp`, `RightStickDown`, `TouchLeft`, `TouchRight`, `StickModifier`, `Shake`, `ToggleMouse`, `ToggleFullscreen` (F11), `ToggleBorderless` (F2, schaltet das Anzeigefenster zwischen normalem und randlosem Fenstermodus um, wie in [USAGE](USAGE.md) beschrieben), `TogglePerformanceOverlay` (F10, das [Leistungs-Overlay](USAGE.md#leistungs-overlay)), `Screenshot` (F12, speichert das nächste angezeigte Bild wie unter [Screenshots](USAGE.md#screenshots) beschrieben) und `ShowPadStatus` (F9, zeigt die [Statusanzeige des Controllers](USAGE.md#statusanzeige-des-controllers) für einige Sekunden). `ToggleFullscreen`, `ToggleBorderless`, `TogglePerformanceOverlay`, `Screenshot` und `ShowPadStatus` akzeptieren auch `PAD:`-Kombinationen.
 
 ### Erkennung und Layout von SDL-Controllern
 
@@ -52,7 +52,16 @@ SDLButton:b = Cross
 SDLButton:back = None
 ```
 
-Jede SDL-Taste darf einmal pro Datei vorkommen. Eine weggelassene Taste behält ihre Standardzuordnung oder ihre Zuordnung aus der gemeinsamen Datei. Diese Überschreibungen gelten für alle Controller-Plätze. Bei SDL-Tastennamen wird Groß- und Kleinschreibung nicht unterschieden; sie umfassen je nach Gerät `a`, `b`, `x`, `y`, `back`, `start`, `leftshoulder`, `rightshoulder`, `leftstick`, `rightstick`, `dpup`, `dpdown`, `dpleft`, `dpright`, `guide`, `misc1`, `paddle1` bis `paddle4` und `touchpad`. Das Ziel akzeptiert dieselben Tastennamen wie `PAD:`-Kombinationen oder `None`. Eine Zuordnung auf `L2` oder `R2` erzeugt einen vollen Triggerdruck. `PAD:`-Hotkeys folgen den resultierenden Zuordnungen der PlayStation-Tasten.
+Jede SDL-Taste darf einmal pro Geltungsbereich und Datei vorkommen. Eine weggelassene Taste behält ihre Standardzuordnung oder ihre Zuordnung aus der gemeinsamen Datei. Überschreibungen ohne Spielerpräfix gelten für alle Controller-Plätze. Bei SDL-Tastennamen wird Groß- und Kleinschreibung nicht unterschieden; sie umfassen je nach Gerät `a`, `b`, `x`, `y`, `back`, `start`, `leftshoulder`, `rightshoulder`, `leftstick`, `rightstick`, `dpup`, `dpdown`, `dpleft`, `dpright`, `guide`, `misc1`, `paddle1` bis `paddle4` und `touchpad`. Das Ziel akzeptiert dieselben Tastennamen wie `PAD:`-Kombinationen, außerdem `TouchLeft`, `TouchRight` und `None`. Eine Zuordnung auf `L2` oder `R2` erzeugt einen vollen Triggerdruck. `PAD:`-Hotkeys folgen den resultierenden Zuordnungen der PlayStation-Tasten.
+
+Mit `TouchLeft` und `TouchRight` kannst du den Controller-Tasten auch Klicks auf die linke und rechte Hälfte des Touchpads zuweisen. Nutzt ein Spiel diese Hälften für Select und Start, füge die folgenden Zeilen in das [Profil pro App](#profile-pro-app) ein. Sie ersetzen die Standardbelegung von View und Menü auf einem Xbox-Controller.
+
+```ini
+SDLButton:back = TouchLeft
+SDLButton:start = TouchRight
+```
+
+Ein Tastendruck löst einen Klick in der Mitte der jeweiligen Hälfte aus. Hältst du beide Tasten gleichzeitig gedrückt, hat die rechte Hälfte Vorrang. Berührst du ein echtes Touchpad, bleibt die tatsächliche Position deines Fingers erhalten.
 
 ### Controller-Sticks und -Trigger neu zuordnen
 
@@ -69,7 +78,17 @@ SDLAxis:righttrigger = L2
 | `leftx`, `lefty`, `rightx`, `righty` | `LeftStickX`, `LeftStickY`, `RightStickX`, `RightStickY` oder `None`. Ein vorangestelltes `-` kehrt die Stick-Achse um. |
 | `lefttrigger`, `righttrigger` | Dieselben Tastennamen wie bei `SDLButton:` oder `None`. `L2` und `R2` behalten den analogen Wert. Andere Tasten gelten ab halbem Weg als gedrückt. |
 
-Um die Sticks zu vertauschen, ordne alle vier Stick-Achsen zu. Teilen sich mehrere SDL-Achsen ein Ziel, gewinnt die mit der größten Auslenkung. `LeftStickDeadzone` und `RightStickDeadzone` gelten für die resultierenden PlayStation-Sticks. Jede SDL-Achse darf einmal pro Datei vorkommen. Eine weggelassene Achse behält ihre Standardzuordnung oder ihre Zuordnung aus der gemeinsamen Datei. Diese Überschreibungen gelten für alle Controller-Plätze, und bei den Namen wird Groß- und Kleinschreibung nicht unterschieden.
+Um die Sticks zu vertauschen, ordne alle vier Stick-Achsen zu. Teilen sich mehrere SDL-Achsen ein Ziel, gewinnt die mit der größten Auslenkung. `LeftStickDeadzone` und `RightStickDeadzone` gelten für die resultierenden PlayStation-Sticks. Jede SDL-Achse darf einmal pro Geltungsbereich und Datei vorkommen. Eine weggelassene Achse behält ihre Standardzuordnung oder ihre Zuordnung aus der gemeinsamen Datei. Überschreibungen ohne Spielerpräfix gelten für alle Controller-Plätze, und bei den Namen wird Groß- und Kleinschreibung nicht unterschieden.
+
+Mit `P1` bis `P4` nach dem ersten Doppelpunkt passt du einen einzelnen Controller-Platz an. Diese Einstellungen folgen dem zugewiesenen Spielerplatz, einschließlich der [Reservierungen per Seriennummer](#feste-spielerzuordnung). Eine Zuordnung für einen bestimmten Platz hat Vorrang vor einer Zuordnung für alle Plätze. Ein Titelprofil kann eine Zuordnung aus der gemeinsamen Datei im selben Geltungsbereich ersetzen.
+
+Ältere Builds lehnen diese Einträge mit Spielerpräfix ab. Stelle vor einem Zurückwechseln kompatible Kopien der gemeinsamen INI-Datei und aller aktiven Profile pro App wieder her, oder entferne die Tasten- und Achseneinträge mit Spielerpräfix aus diesen Dateien.
+
+```ini
+SDLButton:a = Cross
+SDLButton:P2:a = Circle
+SDLAxis:P2:righty = -RightStickY
+```
 
 ### Belegung neu laden
 
@@ -269,7 +288,7 @@ So steuerst du den linken Analogstick mit Mausbewegung:
 MouseStickTarget = Left
 ```
 
-Zum Beispiel für eine App mit kleiner Deadzone, das schnelle Drehungen braucht:
+Zum Beispiel für eine App mit kleiner Deadzone, die schnelle Drehungen braucht:
 
 ```ini
 MouseSensitivity = 1.6
@@ -291,6 +310,8 @@ Gib auf der Seite Konfiguration die exakte Title-ID der App ein, um ein [Profil 
 
 Öffne auf der Seite Konfiguration **Controller-Tasten**, um eine SDL-Taste einer PlayStation-Taste zuzuordnen. Wähle `None`, um sie zu deaktivieren, oder **Keine eigene Belegung**, um ihre `SDLButton:`-Zeile wegzulassen und die geerbte Zuordnung zu behalten. Öffne **Controller-Sticks und -Trigger**, um dasselbe für `SDLAxis:`-Zeilen zu tun. Diese Zuordnungen gelten für alle verbundenen Controller.
 
+Lädst du denselben Tab mit ungespeicherten Änderungen neu, bietet der Web-Konfigurator an, den Entwurf der Sitzung wiederherzustellen oder zu verwerfen. Der Entwurf bleibt im Browser-Tab und setzt voraus, dass der Sitzungsspeicher verfügbar ist. Kopiere die INI oder lade sie herunter, um deine Konfiguration außerhalb dieses Tabs aufzubewahren.
+
 Bearbeite unter Eingabeeinstellungen Werte wie `MouseSensitivity` oder `ToggleActions`. Lass eine Einstellung leer, um ihren Wert zu übernehmen. Der Konfigurator prüft Einstellungen und Controller-Zuordnungen und übernimmt sie in Vorschau, Zwischenablage und heruntergeladene Datei. Ungültige oder doppelte Einträge werden mit ihrer Zeilennummer gemeldet.
 
 Im Stammordner des Repositorys, mit Node.js 22 oder neuer:
@@ -307,7 +328,7 @@ npm --prefix tools/input-mapper test
 
 Steuerung, Konfiguration und Hilfe sind getrennte Ansichten; beim Wechsel der Ansicht bleiben die Eingaben erhalten. Die Suche umfasst alle Steuerungsgruppen. Die Gruppenauswahl unterstützt Pfeiltasten, Pos1 und Ende. Eingabe- und Sprachmenüs unterstützen Suche, Pfeiltasten und Enter; Escape bricht die Auswahl ab. Menüs öffnen sich auf größeren Bildschirmen neben ihren Feldern und auf Smartphones als Bereich am unteren Bildschirmrand. Die Oberfläche verwendet Systemschriften und berücksichtigt die Einstellung für reduzierte Bewegung.
 
-Die Übersetzungsschaltfläche wählt eine von 24 Sprachen für Oberfläche und FAQ. Beim ersten Besuch wird Englisch verwendet; eine gespeicherte Sprachwahl hat Vorrang. Ägyptisches Arabisch steht in der Sprachliste an erster Stelle. Arabisch, Urdu und Persisch verwenden Layouts von rechts nach links. Nur die Spracheinstellung wird gespeichert; kopiere Änderungen an den Eingaben oder lade sie herunter, bevor du neu lädst.
+Die Übersetzungsschaltfläche wählt eine von 24 Sprachen für Oberfläche und FAQ. Beim ersten Besuch wird Englisch verwendet; eine gespeicherte Sprachwahl hat Vorrang. Ägyptisches Arabisch steht in der Sprachliste an erster Stelle. Arabisch, Urdu und Persisch verwenden Layouts von rechts nach links. Die Spracheinstellung bleibt über Besuche hinweg gespeichert. Für ungespeicherte Änderungen an den Eingaben siehe die oben beschriebene Wiederherstellung des Entwurfs im selben Tab.
 
 Die Tastaturerfassung wandelt physische Tastencodes des Browsers in SDL-Scancode-Namen um. Escape bricht die Erfassung ab; wähle Escape manuell aus, um es zuzuweisen. Komposition, mehrdeutige Tasten und manche Browser- oder Systemkürzel erfordern eine manuelle Auswahl. Namen, die `#` oder `;` enthalten, können nicht exportiert werden, weil diese Zeichen INI-Kommentare einleiten. Der Tastenkatalog folgt dem SDL-Commit `74be4c2836da0940f0144d0d97852606f9ab11e9`, auf den `3rdparty/SDL2` festgelegt ist. Die Source-Contract-Tests vergleichen Aktionen, Einschränkungen und Standardwerte mit dem aktuellen nativen Eingabecode.
 

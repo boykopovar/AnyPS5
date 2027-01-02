@@ -2,6 +2,7 @@
 #define CORE_LIBS_PRX_LIBSCEVIDEOOUT_INCLUDE_VIDEOOUTDRIVER_HPP
 
 #include <array>
+#include <bitset>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -78,11 +79,13 @@ static_assert(offsetof(VideoOutOpenParam, affinity) == 16);
 
 static constexpr int VIDEO_OUT_BUFFER_NUM_MAX = 16;
 static constexpr int VIDEO_OUT_BUFFER_ATTRIBUTE_NUM_MAX = 4;
-static constexpr int VIDEO_OUT_NUM_MAX = 4;
+static constexpr int VIDEO_OUT_NUM_MAX = 5;
+static constexpr int VIDEO_OUT_HMD_HANDLE = 4;
 static constexpr std::size_t VIDEO_OUT_FLIP_QUEUE_CAPACITY = 16;
 
 static constexpr int VIDEO_OUT_BUFFER_ATTRIBUTE_CATEGORY_UNCOMPRESSED = 0;
 static constexpr int VIDEO_OUT_BUFFER_ATTRIBUTE_CATEGORY_COMPRESSED = 1;
+static constexpr int VIDEO_OUT_BUFFER_ATTRIBUTE_CATEGORY_HMD2 = 16;
 static constexpr std::uint64_t VIDEO_OUT_BUFFER_ATTRIBUTE_OPTION_NONE = 0;
 static constexpr std::uint64_t VIDEO_OUT_BUFFER_ATTRIBUTE_OPTION_STRICT_COLORIMETRY = 8;
 static constexpr std::uint64_t VIDEO_OUT_BUFFER_ATTRIBUTE_OPTION_VR = 7;
@@ -117,6 +120,7 @@ static constexpr int VIDEO_OUT_BUFFER_INDEX_BLACK = -2;
 static constexpr int VIDEO_OUT_BUFFER_INDEX_BLANK = -1;
 
 static constexpr uint64_t VIDEO_OUT_OUTPUT_MODE_DEFAULT = 0x0000000000000001ULL;
+static constexpr int VIDEO_OUT_HIGH_FRAME_RATE_DISPLAY_HZ = 119;
 static constexpr uint64_t VIDEO_OUT_OUTPUT_MODE_119_88HZ = 0x000000000000000FULL;
 
 static constexpr std::uint32_t VIDEO_OUT_DYNAMIC_RANGE_SDR = 1;
@@ -142,6 +146,7 @@ struct BufferAttributeGroup {
     int category = VIDEO_OUT_BUFFER_ATTRIBUTE_CATEGORY_UNCOMPRESSED;
     bool occupied = false;
     bool ps4 = false;
+    bool hmd2 = false;
     uint32_t ps4Pitch = 0;
 };
 
@@ -170,7 +175,7 @@ struct VideoOutConfig {
     bool opened = false;
     bool closing = false;
     bool ps4 = false;
-    bool buffersEverRegistered = false;
+    std::bitset<VIDEO_OUT_BUFFER_NUM_MAX> buffersEverRegistered;
     bool shownBufferUnregistered = false;
     std::exception_ptr failure;
     std::stop_token shutdownToken = LibcShutdownToken_nid_postfix();
@@ -196,13 +201,29 @@ struct VideoOutConfig {
 
     bool Closed() const { return !opened || closing; }
 
+    std::uint64_t OutputModeRefreshRate() const {
+        return !Closed() && busType == VIDEO_OUT_BUS_TYPE_MAIN && outputMode == VIDEO_OUT_OUTPUT_MODE_119_88HZ
+            ? VIDEO_OUT_REFRESH_RATE_119_88HZ
+            : VIDEO_OUT_REFRESH_RATE_59_94HZ;
+    }
+
     bool FlipModeMatchesLink(int mode) const {
         return (flipMaster != nullptr) == (mode == VIDEO_OUT_FLIP_MODE_SLAVE) && (flipSlaves != 0) == (mode == VIDEO_OUT_FLIP_MODE_MASTER);
     }
 
+    void CheckShutdown() const {
+        if (shutdownToken.stop_requested()) throw ProcessShutdown{};
+    }
+
     void CheckAlive() const {
         if (failure) std::rethrow_exception(failure);
-        if (shutdownToken.stop_requested()) throw ProcessShutdown{};
+        CheckShutdown();
+    }
+
+    std::uint64_t QueryOutputModeRefreshRate() const {
+        if (Closed()) CheckShutdown();
+        else CheckAlive();
+        return OutputModeRefreshRate();
     }
 
     void Check() const {
@@ -257,10 +278,14 @@ struct FlipRequest final : AgcDriver::IFlipRequest, std::enable_shared_from_this
     std::chrono::steady_clock::time_point queuedAt;
 
     ~FlipRequest() override;
+    void GpuReached() override;
     void GpuReady(const std::shared_ptr<AgcDriver::FrameTiming>& frameTiming) override;
     void Fail(std::exception_ptr error) noexcept override;
     void Cancel() noexcept;
     bool ReleaseLocked() noexcept;
+    void Submitted() override;
+    void ReserveReuseLocked();
+    void CompleteReuseLocked() noexcept;
 };
 
 struct FlipQueue {
@@ -276,6 +301,7 @@ struct FlipQueue {
     bool stopping = false;
 };
 
+std::shared_ptr<AgcDriver::IRenderingWait> ReachedFlipsWait_nid_no_patch(std::shared_ptr<VideoOutConfig> cfg, std::uint32_t index);
 int CheckBufferSlots_nid_no_patch(const VideoOutConfig& cfg, int setIndex, int bufferIndexStart, int bufferNum);
 
 class VideoOutDriver {
@@ -292,6 +318,7 @@ public:
     int Open(int busType);
     bool Close(int handle);
     std::shared_ptr<VideoOutConfig> GetConfig(int handle);
+    std::shared_ptr<VideoOutConfig> FindConfig(int handle);
     bool IsOpen(int handle);
     bool HasConfig(int handle);
     int GetBusType(int handle);

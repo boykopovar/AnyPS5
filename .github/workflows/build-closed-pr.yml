@@ -1,0 +1,19 @@
+name: Cancel builds of closed pull requests
+
+on:
+  pull_request_target:
+    branches: [main]
+    types: [closed]
+
+permissions: {}
+
+concurrency:
+  group: build-pull_request-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  cancel:
+    if: false
+    runs-on: ubuntu-latest
+    steps:
+      - run: exit 0

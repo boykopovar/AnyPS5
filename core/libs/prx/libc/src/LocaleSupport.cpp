@@ -93,7 +93,7 @@ GuestLocale::Facet* APS5_VABI ReleaseCopiedLocale(GuestLocale::Facet* self) {
 const GuestLocale::FacetVtable g_localeVtable{DestroyClassicLocale, DestroyClassicLocale, RetainLocale, ReleaseLocale};
 const GuestLocale::FacetVtable g_copiedLocaleVtable{DestroyCopiedLocale, DestroyCopiedLocale, RetainCopiedLocale, ReleaseCopiedLocale};
 GuestLocale::Facet* g_classicFacets[1]{};
-GuestLocale::Implementation g_classicLocale{{&g_localeVtable, 1, 0}, g_classicFacets, 1, 0, false, "C"};
+GuestLocale::Implementation g_classicLocale{{&g_localeVtable, 1, 0}, g_classicFacets, 1, 0x3f, false, "C"};
 std::atomic<GuestLocale::Implementation*> g_globalLocale{&g_classicLocale};
 
 GuestLocale::Implementation* InitializedGlobalLocale() {
@@ -4424,6 +4424,24 @@ constexpr std::int32_t SceV2IosBadBit = 0x4;
 constexpr std::int32_t SceV2IosKeptStates = 0x13;
 constexpr int SceV2InvalidArgument = 22;
 
+struct SceV2IosFailureGuard {
+    LibcException::SystemErrorObject object{};
+
+    SceV2IosFailureGuard(const char* message, const LibcException::ErrorCode& code) {
+        _ZNSt8ios_base7failureC1EPKcRKSt10error_code_nid_postfix(&object, message, &code);
+    }
+
+    ~SceV2IosFailureGuard() {
+        _ZNSt8ios_base7failureD1Ev_nid_postfix(&object.base);
+    }
+};
+
+[[noreturn]] void ThrowSceV2IosFailure(const char* message) {
+    const LibcException::ErrorCode code{0, 1, IostreamCategory_nid_no_patch()};
+    const SceV2IosFailureGuard failure(message, code);
+    _ZNSt8__sce_v28ios_base6_ThrowERKNS0_7failureE_nid_postfix(&failure.object);
+}
+
 template<typename Text> GuestLocale::OutputIterator APS5_VABI SceV2TimePut_nid_no_patch(const GuestLocale::Facet*, GuestLocale::OutputIterator out, GuestLocale::SceV2IosBase* stream, Text, const GuestTm* time, char specifier, char modifier) {
     using Unit = std::conditional_t<std::is_same_v<Text, char>, char, std::uint16_t>;
     const Unit format[5] = {Unit('!'), Unit('%'), static_cast<Unit>(modifier != 0 ? modifier : specifier), static_cast<Unit>(modifier != 0 ? specifier : '\0'), Unit{}};
@@ -4439,7 +4457,7 @@ template<typename Text> GuestLocale::OutputIterator APS5_VABI SceV2TimePut_nid_n
             count = wcsftime_nid_postfix(text.data(), text.size(), format, time);
             if (count == 0 && *error == SceV2InvalidArgument) {
                 stream->state = (stream->state & SceV2IosKeptStates) | SceV2IosBadBit;
-                if ((stream->state & stream->exceptions) != 0) NotImplemented_nid_no_patch("std::__sce_v2::time_put<wchar_t>::do_put throwing ios_base::failure");
+                if ((stream->state & stream->exceptions) != 0) ThrowSceV2IosFailure("ios_base::badbit set");
                 return out;
             }
         }
@@ -4498,6 +4516,10 @@ const GuestLocale::CollateVtable* GuestWideCollateVtable_nid_no_patch() {
 
 const GuestLocale::FacetVtable* LibcLocimpVtable_nid_no_patch() {
     return &g_locimpVtable;
+}
+
+bool LibcOwnsLocaleVtable_nid_no_patch(const GuestLocale::FacetVtable* table) {
+    return table == &g_locimpVtable || table == &g_localeVtable || table == &g_copiedLocaleVtable;
 }
 
 GuestLocale::Implementation* LibcAcquireGlobalLocale_nid_no_patch() {
@@ -4990,13 +5012,24 @@ void APS5_VABI _ZNSt8__sce_v28_Locinfo13_Locinfo_dtorEPS0__nid_postfix(GuestLoca
 
 int APS5_VABI _Mbtowcx_nid_no_patch(std::uint16_t* dst, const char* src, std::size_t count, mbstate_t* st) {
     if (dst == nullptr || src == nullptr || st == nullptr || count == 0) throw std::invalid_argument("_Mbtowcx: invalid conversion arguments");
+    mbstate_t state;
+    if (!GuestCopyIn_nid_no_patch(&state, st, sizeof(state))) GuestFault_nid_no_patch(__func__);
     wchar_t converted{};
-    const auto result = std::mbrtowc(&converted, src, count, st);
+    size_t result = static_cast<size_t>(-2);
+    size_t consumed = 0;
+    while (result == static_cast<size_t>(-2) && consumed < count) {
+        char byte{};
+        if (!GuestCopyIn_nid_no_patch(&byte, src+consumed, sizeof(byte))) GuestFault_nid_no_patch(__func__);
+        result = std::mbrtowc(&converted, &byte, 1, &state);
+        consumed+=1;
+    }
     if (result == static_cast<std::size_t>(-1)) throw std::runtime_error("_Mbtowcx: invalid multibyte character");
+    if (!GuestCopyOut_nid_no_patch(st, &state, sizeof(state))) GuestFault_nid_no_patch(__func__);
     if (result == static_cast<std::size_t>(-2)) throw std::runtime_error("_Mbtowcx: incomplete multibyte character");
-    if (result > static_cast<std::size_t>(std::numeric_limits<int>::max()) || static_cast<std::uint32_t>(converted) > 0xffff) throw std::runtime_error("_Mbtowcx: conversion exceeds guest character limits");
-    *dst = static_cast<std::uint16_t>(converted);
-    return static_cast<int>(result);
+    if (static_cast<std::uint32_t>(converted) > 0xffff) throw std::runtime_error("_Mbtowcx: conversion exceeds guest character limits");
+    const auto wide = static_cast<std::uint16_t>(converted);
+    if (!GuestCopyOut_nid_no_patch(dst, &wide, sizeof(wide))) GuestFault_nid_no_patch(__func__);
+    return result == 0 ? 0 : static_cast<int>(consumed);
 }
 
 int APS5_VABI _Mbtowcx_nid_postfix(std::uint16_t* dst, const char* src, std::size_t count, mbstate_t* st) {
@@ -5005,9 +5038,13 @@ int APS5_VABI _Mbtowcx_nid_postfix(std::uint16_t* dst, const char* src, std::siz
 
 int APS5_VABI _Wctombx_nid_no_patch(char* dst, std::uint16_t src, mbstate_t* st) {
     if (dst == nullptr || st == nullptr) throw std::invalid_argument("_Wctombx: invalid conversion arguments");
-    const auto result = std::wcrtomb(dst, static_cast<wchar_t>(src), st);
+    mbstate_t state;
+    if (!GuestCopyIn_nid_no_patch(&state, st, sizeof(state))) GuestFault_nid_no_patch(__func__);
+    std::array<char, MB_LEN_MAX> bytes{};
+    const auto result = std::wcrtomb(&bytes[0], static_cast<wchar_t>(src), &state);
     if (result == static_cast<std::size_t>(-1)) throw std::runtime_error("_Wctombx: invalid wide character");
-    if (result > static_cast<std::size_t>(std::numeric_limits<int>::max())) throw std::runtime_error("_Wctombx: conversion size exceeds guest limits");
+    if (!GuestCopyOut_nid_no_patch(dst, bytes.data(), result)) GuestFault_nid_no_patch(__func__);
+    if (!GuestCopyOut_nid_no_patch(st, &state, sizeof(state))) GuestFault_nid_no_patch(__func__);
     return static_cast<int>(result);
 }
 

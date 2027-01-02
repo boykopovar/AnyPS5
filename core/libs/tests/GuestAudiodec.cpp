@@ -559,6 +559,29 @@ std::vector<std::vector<std::uint8_t>> AdtsBlocks(const std::uint8_t* stream, st
     return blocks;
 }
 
+void TestClearedRawAacReplay(const std::uint8_t* stream, std::size_t size, std::uint32_t samplingIndex, bool highEfficiency) {
+    AudiodecParamM4aac param{sizeof(param), 1, 2, samplingIndex, 2, highEfficiency ? 1u : 0u};
+    AudiodecM4aacInfo info{sizeof(info), 0, 0, 0, 0};
+    AudiodecCtrl ctrl{&param, &info, nullptr, nullptr};
+    const std::int32_t handle = sceAudiodecCreateDecoder(&ctrl, 3);
+    Require(handle > 0);
+    Streams streams;
+    const auto blocks = AdtsBlocks(stream, size);
+    const auto play = [&] {
+        std::vector<std::uint8_t> pcm;
+        for (const auto& block : blocks) {
+            Require(Decode(handle, ctrl, streams, block.data(), block.size()) == 0);
+            Require(streams.au.ui_au_size == block.size() && streams.pcm.ui_pcm_size == (highEfficiency ? 8192u : 4096u));
+            pcm.insert(pcm.end(), streams.output.begin(), streams.output.begin() + streams.pcm.ui_pcm_size);
+        }
+        return pcm;
+    };
+    const auto first = play();
+    Require(sceAudiodecClearContext(handle) == 0);
+    Require(play() == first);
+    Require(sceAudiodecDeleteDecoder(handle) == 0);
+}
+
 std::vector<std::uint8_t> JoinedBlocks(const std::vector<std::uint8_t>& first, const std::vector<std::uint8_t>& second) {
     std::size_t bits = first.size() * 8;
     while ((first[(bits - 1) / 8] >> (7 - (bits - 1) % 8) & 1) == 0) --bits;
@@ -932,7 +955,7 @@ void TestOversizedPcmCapacity(std::uint32_t type, Param& param, Info& info,
 }
 
 template <typename Param, typename Info>
-void TestRetryAfterSmallPcm(std::uint32_t type, Param& param, Info& info, const std::uint8_t* data, std::size_t size, std::uint32_t frameBytes) {
+void TestRetryAfterSmallPcm(std::uint32_t type, Param& param, Info& info, const std::uint8_t* data, std::size_t size, std::uint32_t frameBytes, bool partialRetry) {
     AudiodecCtrl ctrl{&param, &info, nullptr, nullptr};
     const std::int32_t reference = sceAudiodecCreateDecoder(&ctrl, type);
     const std::int32_t retried = sceAudiodecCreateDecoder(&ctrl, type);
@@ -947,6 +970,13 @@ void TestRetryAfterSmallPcm(std::uint32_t type, Param& param, Info& info, const 
     Require(Decode(retried, ctrl, streams, data, size) == 0 && streams.au.ui_au_size == first);
     Require(Decode(retried, ctrl, streams, data + first, size - first, frameBytes - 1) == errorInvalidPcmSize);
     Require(streams.au.ui_au_size == size - first && streams.pcm.ui_pcm_size == frameBytes - 1);
+    if (partialRetry) {
+        Require(second > 7);
+        Require(Decode(retried, ctrl, streams, data + first, 1) == errorApiFail);
+        Require(streams.au.ui_au_size == 0 && streams.pcm.ui_pcm_size == 0);
+        Require(Decode(retried, ctrl, streams, data + first, second - 1) == errorApiFail);
+        Require(streams.au.ui_au_size == 0 && streams.pcm.ui_pcm_size == 0);
+    }
     std::fill(streams.output.begin(), streams.output.end(), 0);
     Require(Decode(retried, ctrl, streams, data + first, size - first) == 0);
     Require(streams.au.ui_au_size == second && streams.pcm.ui_pcm_size == frameBytes);
@@ -958,10 +988,12 @@ void TestRetriesAfterSmallPcm() {
     AudiodecParamMp3 mp3{sizeof(mp3), 1};
     AudiodecMp3Info mp3Info{};
     mp3Info.ui_size = sizeof(mp3Info);
-    TestRetryAfterSmallPcm(2, mp3, mp3Info, MP3_MONO, sizeof(MP3_MONO), 1152 * 2);
     AudiodecParamM4aac aacAdts{sizeof(aacAdts), 1, 1, 3, 2, 0};
     AudiodecM4aacInfo adtsInfo{sizeof(adtsInfo), 0, 0, 0, 0};
-    TestRetryAfterSmallPcm(3, aacAdts, adtsInfo, AAC_ADTS, sizeof(AAC_ADTS), 1024 * 2 * 2);
+    for (bool partialRetry : {false, true}) {
+        TestRetryAfterSmallPcm(2, mp3, mp3Info, MP3_MONO, sizeof(MP3_MONO), 1152 * 2, partialRetry);
+        TestRetryAfterSmallPcm(3, aacAdts, adtsInfo, AAC_ADTS, sizeof(AAC_ADTS), 1024 * 2 * 2, partialRetry);
+    }
 }
 
 void TestUnwritablePcmDestination() {
@@ -1318,6 +1350,8 @@ int main(int argc, char** argv) {
     TestAacRaw51(6);
     TestAacRaw51(8);
     TestClearedRawAacSearchesLayoutsAgain();
+    TestClearedRawAacReplay(AAC_ADTS, sizeof(AAC_ADTS), 3, false);
+    TestClearedRawAacReplay(HEAAC_STEREO, sizeof(HEAAC_STEREO), 6, true);
     for (const bool adts : {true, false}) {
         for (const bool highEfficiency : {true, false}) {
             TestHeAac(HEAAC_V2_MONO, sizeof(HEAAC_V2_MONO), 1, adts, highEfficiency);
