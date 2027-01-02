@@ -424,6 +424,55 @@ void testWheelPress() {
     check((samples[120].state.buttons & up) == 0, "wheel press releases after its duration");
 }
 
+void testWheelTriggerExpiresAtDeadline() {
+    auto configuration = defaults();
+    configuration.bindings.clear();
+    configuration.settings.triggerRampMs = 100.0;
+    configuration.bindings.push_back({SDL_SCANCODE_UNKNOWN, Pad::MouseButton::None, Pad::InputControl::Button, Pad::PadButton::R2, 1, 0});
+    const auto start = Pad::KeyboardMouse::Clock::now();
+    auto wheel = Pad::KeyboardMouse(configuration);
+    wheel.Advance(start);
+    wheel.HandleEvent(PadSimulation::WheelEvent(1), start);
+    wheel.Advance(start + std::chrono::milliseconds(80));
+    check(byteDistance(wheel.Compose(PadInputState{}).analogButtonsR2, 204) <= 2, "a wheel trigger reaches about 80 percent at its 80 ms release deadline");
+    wheel.Advance(start + std::chrono::milliseconds(160));
+    check(wheel.Compose(PadInputState{}).analogButtonsR2 == 0, "a coarse poll ramps down after the wheel trigger deadline");
+
+    auto coarse = Pad::KeyboardMouse(configuration);
+    coarse.Advance(start);
+    coarse.HandleEvent(PadSimulation::WheelEvent(1), start);
+    coarse.Advance(start + std::chrono::milliseconds(160));
+    check(coarse.Compose(PadInputState{}).analogButtonsR2 == 0, "one 160 ms poll matches the split 80 and 160 ms polls");
+
+    auto repeated = Pad::KeyboardMouse(configuration);
+    repeated.Advance(start);
+    repeated.HandleEvent(PadSimulation::WheelEvent(1), start);
+    repeated.HandleEvent(PadSimulation::WheelEvent(1), start + std::chrono::milliseconds(40));
+    repeated.Advance(start + std::chrono::milliseconds(100));
+    check(byteDistance(repeated.Compose(PadInputState{}).analogButtonsR2, 153) <= 2, "a second scroll extends the pulse deadline");
+
+    auto horizontalConfiguration = defaults();
+    horizontalConfiguration.bindings.clear();
+    horizontalConfiguration.settings.triggerRampMs = 100.0;
+    horizontalConfiguration.bindings.push_back({SDL_SCANCODE_UNKNOWN, Pad::MouseButton::None, Pad::InputControl::Button, Pad::PadButton::R2, 0, 1});
+    auto horizontal = Pad::KeyboardMouse(horizontalConfiguration);
+    horizontal.Advance(start);
+    horizontal.HandleEvent(PadSimulation::TiltEvent(1), start);
+    horizontal.Advance(start + std::chrono::milliseconds(160));
+    check(horizontal.Compose(PadInputState{}).analogButtonsR2 == 0, "a horizontal wheel pulse releases its trigger at the deadline");
+
+    configuration.bindings.push_back({SDL_SCANCODE_W, Pad::MouseButton::None, Pad::InputControl::Button, Pad::PadButton::R2});
+    auto held = Pad::KeyboardMouse(configuration);
+    held.Advance(start);
+    held.HandleEvent(KeyEvent(SDL_SCANCODE_W, true), start);
+    held.HandleEvent(PadSimulation::WheelEvent(1), start);
+    held.Advance(start + std::chrono::milliseconds(160));
+    check(held.Compose(PadInputState{}).analogButtonsR2 == 255, "a held key keeps the trigger pressed after its wheel pulse expires");
+    PadInputState physical;
+    physical.analogButtonsR2 = 200;
+    check(coarse.Compose(physical).analogButtonsR2 == 200, "a physical controller trigger remains visible after the wheel pulse expires");
+}
+
 
 void testWheelTilt() {
     const auto left = static_cast<std::uint32_t>(Pad::PadButton::Left);
@@ -1104,6 +1153,7 @@ int main() {
             {"trigger ramp", testTriggerRamp},
             {"ramp keeps advance reporting", testRampKeepsAdvanceReporting},
             {"wheel press", testWheelPress},
+            {"wheel trigger deadline", testWheelTriggerExpiresAtDeadline},
             {"wheel tilt", testWheelTilt},
             {"wheel and keys on focus loss", testWheelFocusLoss},
             {"focus loss releases the mouse", testFocusLossReleasesMouse},

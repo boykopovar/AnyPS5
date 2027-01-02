@@ -246,21 +246,46 @@ std::array<double, 2> Pad::KeyboardMouse::triggerTargets() const {
 }
 
 bool Pad::KeyboardMouse::advanceAxes(Clock::time_point now) {
-    const double seconds = axesAdvanced && now > lastAxisAdvance ? std::chrono::duration<double>(now - lastAxisAdvance).count() : 0.0;
+    bool moved = false;
+    auto cursor = axesAdvanced ? lastAxisAdvance : now;
+    auto integrate = [&](Clock::time_point end) {
+        if (end <= cursor) return;
+        const double seconds = std::chrono::duration<double>(end - cursor).count();
+        if (configuration.settings.keyboardRampMs > 0.0) {
+            const auto targets = stickInput().targets;
+            const double travel = seconds * 1000.0 / configuration.settings.keyboardRampMs;
+            for (std::size_t axis = 0; axis < stickAxes.size(); ++axis) moved = slew(stickAxes[axis], targets[axis], travel) || moved;
+        }
+        if (configuration.settings.triggerRampMs > 0.0) {
+            const auto targets = triggerTargets();
+            const double travel = seconds * 1000.0 / configuration.settings.triggerRampMs;
+            for (std::size_t trigger = 0; trigger < triggerAxes.size(); ++trigger) moved = slew(triggerAxes[trigger], targets[trigger], travel) || moved;
+        }
+        cursor = end;
+    };
+
+    while (cursor < now) {
+        auto nextRelease = now;
+        for (std::size_t index = 0; index < configuration.bindings.size(); ++index) {
+            const auto& binding = configuration.bindings[index];
+            if ((binding.wheelDirection == 0 && binding.wheelTilt == 0) || !pressed[index]) continue;
+            const auto deadline = wheelReleaseTimes[index];
+            if (deadline >= cursor && deadline < nextRelease) nextRelease = deadline;
+        }
+        integrate(nextRelease);
+        bool expired = false;
+        for (std::size_t index = 0; index < configuration.bindings.size(); ++index) {
+            const auto& binding = configuration.bindings[index];
+            if ((binding.wheelDirection == 0 && binding.wheelTilt == 0) || !pressed[index] || wheelReleaseTimes[index] > cursor) continue;
+            pressed[index] = false;
+            wheelReleaseTimes[index] = {};
+            expired = true;
+        }
+        moved = expired || moved;
+        if (nextRelease == now) break;
+    }
     if (!axesAdvanced || now > lastAxisAdvance) lastAxisAdvance = now;
     axesAdvanced = true;
-    if (seconds <= 0.0) return false;
-    bool moved = false;
-    if (configuration.settings.keyboardRampMs > 0.0) {
-        const auto targets = stickInput().targets;
-        const double travel = seconds * 1000.0 / configuration.settings.keyboardRampMs;
-        for (std::size_t axis = 0; axis < stickAxes.size(); ++axis) moved = slew(stickAxes[axis], targets[axis], travel) || moved;
-    }
-    if (configuration.settings.triggerRampMs > 0.0) {
-        const auto targets = triggerTargets();
-        const double travel = seconds * 1000.0 / configuration.settings.triggerRampMs;
-        for (std::size_t trigger = 0; trigger < triggerAxes.size(); ++trigger) moved = slew(triggerAxes[trigger], targets[trigger], travel) || moved;
-    }
     return moved;
 }
 
@@ -284,10 +309,6 @@ bool Pad::KeyboardMouse::Advance(Clock::time_point now) {
         const auto& binding = configuration.bindings[index];
         if (pressed[index] && binding.control == InputControl::Shake) changed = true;
         if (pressed[index] && binding.mode == InputMode::Turbo) changed = true;
-        if ((binding.wheelDirection == 0 && binding.wheelTilt == 0) || !pressed[index] || now < wheelReleaseTimes[index]) continue;
-        pressed[index] = false;
-        wheelReleaseTimes[index] = {};
-        changed = true;
     }
     return changed;
 }
