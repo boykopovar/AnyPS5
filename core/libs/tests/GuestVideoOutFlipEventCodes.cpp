@@ -43,12 +43,15 @@ void VerifyUndeliveredFlipsShareOneEvent(KernelEqueue queue, int handle) {
     Require(sceKernelWaitEqueue(queue, events, 4, &count, &poll) == 0, "no flip event was delivered");
     std::fprintf(stderr, "three undelivered flips: %d event(s), count %d\n", count, sceVideoOutGetEventCount(&events[0]));
     Require(count == 1, "three undelivered flips were not reported as one event");
+    Require(events[0].fflags == 0, "the flip event fflags are wrong");
+    Require(sceVideoOutGetEventId(&events[0]) == 0, "the flip event id is wrong");
     std::int64_t argument = 0;
     Require(sceVideoOutGetEventCount(&events[0]) == 3, "the event did not count the three flips");
     Require(sceVideoOutGetEventData(&events[0], &argument) == 0 && argument == 13, "the event did not carry the last flip's argument");
     Require(sceVideoOutSubmitFlip(handle, blankBuffer, vsync, 14) == 0, "a blank flip was not accepted");
     const KernelUseconds timeout = 10000000;
     Require(sceKernelWaitEqueue(queue, events, 4, &count, &timeout) == 0 && count == 1, "the flip after a delivery was not reported once");
+    Require(events[0].fflags == 0 && sceVideoOutGetEventId(&events[0]) == 0, "the flip event lost its id or gained fflags after the count reset");
     Require(sceVideoOutGetEventCount(&events[0]) == 1, "the delivery did not restart the count");
     Require(sceVideoOutDeleteFlipEvent(queue, handle) == 0, "the flip event was not deleted");
 }

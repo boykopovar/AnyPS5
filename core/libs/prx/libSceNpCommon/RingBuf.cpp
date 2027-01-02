@@ -362,12 +362,27 @@ int APS5_VABI _ZN3sce2np13RingBufMemory4InitEm(NpRingBufMemory* self, std::size_
     constexpr const char* Function = "sce::np::RingBufMemory::Init";
     NpRingBufMemory memory = Load(self, Function);
     const NpAllocatorEx allocator = Load(memory.allocator, Function);
+    const NpRingBufMemory original = memory;
+    const int savedErrno = errno;
+    const bool writable = GuestWritable_nid_no_patch(self, sizeof(NpRingBufMemory));
+    errno = savedErrno;
+    if (!writable) GuestFault_nid_no_patch(Function);
     auto* buf = static_cast<std::uint8_t*>(allocator.allocator.allocate(bufSize, allocator.allocator.context));
     if (buf == nullptr) return allocator.outOfMemoryError;
-    Require(memory.ringBuf.buf == nullptr, "sce::np::RingBufMemory::Init: the ring buffer already has a buffer");
-    Require(bufSize != 0, "sce::np::RingBufMemory::Init: empty buffer");
-    Attach(memory.ringBuf, buf, bufSize);
-    Store(self, memory, Function);
+    try {
+        Require(memory.ringBuf.buf == nullptr, "sce::np::RingBufMemory::Init: the ring buffer already has a buffer");
+        Require(bufSize != 0, "sce::np::RingBufMemory::Init: empty buffer");
+        Attach(memory.ringBuf, buf, bufSize);
+        Store(self, memory, Function);
+    } catch (...) {
+        const int restoreErrno = errno;
+        GuestCopyOut_nid_no_patch(self, &original, sizeof(original));
+        NpRingBufMemory stored {};
+        const bool readable = GuestCopyIn_nid_no_patch(&stored, self, sizeof(stored));
+        errno = restoreErrno;
+        if (!readable || stored.ringBuf.buf != buf) allocator.allocator.release(buf, allocator.allocator.context);
+        throw;
+    }
     return 0;
 }
 
@@ -385,13 +400,17 @@ int APS5_VABI _ZN3sce2np13RingBufMemory6ExpandEm(NpRingBufMemory* self, std::siz
     NpRingBuf& ringBuf = memory.ringBuf;
     Require(extraSize <= SIZE_MAX - ringBuf.bufSize, "sce::np::RingBufMemory::Expand: the new size overflows");
     const NpAllocatorEx allocator = Load(memory.allocator, Function);
+    const int savedErrno = errno;
+    const bool writable = GuestWritable_nid_no_patch(self, sizeof(NpRingBufMemory));
+    errno = savedErrno;
+    if (!writable) GuestFault_nid_no_patch(Function);
     auto* buf = static_cast<std::uint8_t*>(allocator.allocator.reallocate(ringBuf.buf, ringBuf.bufSize + extraSize,
         allocator.allocator.context));
     if (buf == nullptr) return NP_RING_BUF_ERROR_OUT_OF_MEMORY;
-    const std::size_t readOffset = static_cast<std::size_t>(ringBuf.readPointer - ringBuf.buf);
-    const std::size_t writeOffset = static_cast<std::size_t>(ringBuf.writePointer - ringBuf.buf);
+    const std::size_t readOffset = ringBuf.buf == nullptr ? 0 : static_cast<std::size_t>(ringBuf.readPointer - ringBuf.buf);
+    const std::size_t writeOffset = ringBuf.buf == nullptr ? 0 : static_cast<std::size_t>(ringBuf.writePointer - ringBuf.buf);
     std::size_t newReadOffset = readOffset;
-    if (ringBuf.writePointer < ringBuf.readPointer) {
+    if (ringBuf.buf != nullptr && ringBuf.writePointer < ringBuf.readPointer) {
         std::vector<std::uint8_t> moved(ringBuf.bufSize - readOffset);
         CopyIn(moved.data(), buf + readOffset, moved.size(), Function);
         CopyOut(buf + readOffset + extraSize, moved.data(), moved.size(), Function);

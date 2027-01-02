@@ -41,10 +41,14 @@ def read_passes(path):
         entries = [json.loads(line) for line in text.splitlines() if line.strip()]
     except json.JSONDecodeError as error:
         raise ValueError(f"{path}: {error}") from error
-    compared = [entry for entry in entries if "compared" in entry]
-    for entry in compared:
-        if any(type(entry["compared"].get(band)) is not int for band in BANDS):
+    compared = []
+    for entry in entries:
+        if not isinstance(entry, dict) or "compared" not in entry:
+            continue
+        comparison = entry["compared"]
+        if not isinstance(comparison, dict) or any(type(comparison.get(band)) is not int for band in BANDS):
             raise ValueError(f"{path}: pass {entry.get('pass')} has no complete comparison")
+        compared.append(entry)
     number_unhashed(compared)
     return compared
 

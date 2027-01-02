@@ -46,6 +46,7 @@ void ResolveUnderTheGpuMutex(std::uintptr_t, std::uintptr_t) {
 
 bool CountHelperReads() {
     if (AgcDriver::Graphics::CompareHelperServesGpuHolder()) helperReads.fetch_add(1, std::memory_order_acq_rel);
+    else if (helperReads.load(std::memory_order_acquire) == 0u) std::this_thread::sleep_for(std::chrono::milliseconds(10));
     return AgcDriver::Graphics::LabelTrapBypassed();
 }
 

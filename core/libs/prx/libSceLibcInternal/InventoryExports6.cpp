@@ -75,11 +75,6 @@ int APS5_VABI malloc_get_malloc_state_nid_postfix() {
     return 0;
 }
 
-int APS5_VABI _ZNSt8time_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEEC1EPKcm_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 void APS5_VABI _ZNSt7codecvtIcc9_MbstatetED2Ev_nid_postfix(void* self) {
     (void)self;
 }
@@ -202,11 +197,6 @@ int APS5_VABI malloc_get_footer_value_nid_postfix() {
 }
 
 int APS5_VABI sceLibcInternalMemoryMutexEnable_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI _ZNSt8time_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEEC1Em_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }

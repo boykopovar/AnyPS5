@@ -22,6 +22,10 @@ inline bool LdsLockFencesRequired(VkDriverId driver) {
     return driver == VK_DRIVER_ID_MOLTENVK;
 }
 
+inline bool LdsAtomicLaneOrderRequired(VkDriverId driver) {
+    return driver == VK_DRIVER_ID_MOLTENVK;
+}
+
 inline bool DeviceAtomicWorkgroupMemoryBarriersRequired(VkDriverId driver, std::string_view driverInfo) {
     return driver == VK_DRIVER_ID_AMD_PROPRIETARY && driverInfo.find("LLPC") == std::string_view::npos;
 }

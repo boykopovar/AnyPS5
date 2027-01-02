@@ -717,6 +717,7 @@ static bool ProbeStunServer(StunSocket descriptor, const sockaddr_in& server, in
 #else
         pollfd entry{descriptor, POLLIN, 0};
         const int ready = poll(&entry, 1, static_cast<int>((remainingUs + 999) / 1000));
+        if (ready < 0 && errno == EINTR) continue;
 #endif
         if (ready <= 0) return false;
         std::uint8_t buffer[512];

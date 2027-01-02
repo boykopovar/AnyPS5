@@ -766,12 +766,18 @@ std::size_t BlocksOfTheSizeOfSettings() {
 }
 
 void TestMainRunLoopMakesTheSettings() {
-    const Scene scene;
-    const std::size_t count = BlocksOfTheSizeOfSettings();
-    OnAnotherThread([&] { scene.Load(); });
-    Require(BlocksOfTheSizeOfSettings() == count);
-    RunUntilIdle();
-    Require(BlocksOfTheSizeOfSettings() > count);
+    void (*const loads[])(const Scene& scene) = {
+        [](const Scene& scene) { scene.Load(); },
+        [](const Scene& scene) { WKPageLoadURL(scene.page, Owned(WKURLCreateWithUTF8CString("about:blank")).Get()); },
+    };
+    for (const auto load : loads) {
+        const Scene scene;
+        const std::size_t count = BlocksOfTheSizeOfSettings();
+        OnAnotherThread([&] { load(scene); });
+        Require(BlocksOfTheSizeOfSettings() == count);
+        RunUntilIdle();
+        Require(BlocksOfTheSizeOfSettings() > count);
+    }
 }
 
 void TestLaunchesOfTwoThreads() {

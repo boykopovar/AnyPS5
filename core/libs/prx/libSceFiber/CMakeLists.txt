@@ -151,4 +151,13 @@ if(BUILD_TESTING)
         set_tests_properties(guest_fiber_state_transitions_invalidation PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceFiber>")
     endif()
+
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_test_executable(guest_fiber_release_race_tests ${LIBS_INCLUDE_DIR}/tests/GuestFiberReleaseRace.cpp)
+        target_include_directories(guest_fiber_release_race_tests PRIVATE ${LIBS_INCLUDE_DIR})
+        target_link_libraries(guest_fiber_release_race_tests PRIVATE libSceFiber libc)
+        add_test(NAME guest_fiber_release_race COMMAND guest_fiber_release_race_tests)
+        add_asan_test_options(guest_fiber_release_race detect_stack_use_after_return=0)
+        set_tests_properties(guest_fiber_release_race PROPERTIES TIMEOUT 20)
+    endif()
 endif()
