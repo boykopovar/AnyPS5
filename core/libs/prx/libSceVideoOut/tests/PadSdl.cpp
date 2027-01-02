@@ -96,6 +96,51 @@ void UpdateWithReports(PadInput& padInput, const DisplayWindow& window) {
     padInput.Update(window);
 }
 
+void TouchKeysAfterModal(PadInput& padInput, DisplayWindow& window) {
+    constexpr std::uint32_t TouchPad = 0x100000;
+    const auto key = [&](SDL_Scancode code, Uint32 type) {
+        SDL_Event event{};
+        event.type = type;
+        event.key.keysym.scancode = code;
+        padInput.HandleEvent(event, window);
+    };
+    const auto check = [&](int x) {
+        const auto state = Pad::ReadState(0);
+        Require((state.buttons & TouchPad) == (x == 0 ? 0 : TouchPad));
+        Require(state.touch_data_touch_num == (x == 0 ? 0 : 1));
+        if (x != 0) Require(state.touch_data_touch0_x == x);
+    };
+    ModalDialogSetPresenter_nid_postfix(true);
+    ModalDialogRequest request;
+    request.message = u"Continue?";
+    request.buttons = {u"OK"};
+    for (const auto held : {SDL_SCANCODE_BACKSPACE, SDL_SCANCODE_TAB}) {
+        const auto other = held == SDL_SCANCODE_BACKSPACE ? SDL_SCANCODE_TAB : SDL_SCANCODE_BACKSPACE;
+        const int x = held == SDL_SCANCODE_BACKSPACE ? kTouchPadWidth / 4 : kTouchPadWidth * 3 / 4;
+        key(held, SDL_KEYDOWN);
+        check(x);
+        Require(ModalDialogOpen_nid_postfix(request));
+        padInput.Update(window);
+        Require(Pad::ReadState(0).buttons == 0x80000000);
+        ModalDialogClose_nid_postfix();
+        padInput.Update(window);
+        check(0);
+        padInput.Update(window);
+        check(0);
+        key(other, SDL_KEYDOWN);
+        check(kTouchPadWidth - x);
+        key(other, SDL_KEYUP);
+        check(0);
+        key(held, SDL_KEYUP);
+        key(held, SDL_KEYDOWN);
+        check(x);
+        key(held, SDL_KEYUP);
+        check(0);
+        ModalDialogReset_nid_postfix();
+    }
+    ModalDialogSetPresenter_nid_postfix(false);
+}
+
 void HandOff(PadInput& padInput, const DisplayWindow& window, int device) {
     constexpr std::uint32_t Cross = 0x4000;
     constexpr std::uint32_t R2 = 0x0200;
@@ -475,6 +520,33 @@ void ControllerHotkeysAfterModal(PadInput& padInput, DisplayWindow& window, int 
     button(SDL_CONTROLLER_BUTTON_RIGHTSHOULDER, true);
     checkMapping(Circle);
     button(SDL_CONTROLLER_BUTTON_RIGHTSHOULDER, false);
+
+    const auto expectFace = [&](std::uint32_t expected, std::source_location where = std::source_location::current()) {
+        padInput.Update(window);
+        Require((Pad::ReadState(0).buttons & (Cross | Circle | Square)) == expected, where);
+    };
+    for (bool capture : {false, true}) {
+        writeConfig("Circle");
+        reloadMapping();
+        button(SDL_CONTROLLER_BUTTON_A, true);
+        expectFace(Circle);
+        if (capture) {
+            Require(ModalDialogOpen_nid_postfix(request));
+            expectFace(0);
+            ModalDialogClose_nid_postfix();
+            expectFace(0);
+        }
+        writeConfig("Square");
+        reloadMapping();
+        expectFace(capture ? 0 : Square);
+        button(SDL_CONTROLLER_BUTTON_X, true);
+        expectFace(Square);
+        button(SDL_CONTROLLER_BUTTON_X, false);
+        expectFace(capture ? 0 : Square);
+        button(SDL_CONTROLLER_BUTTON_A, false);
+        expectFace(0);
+        checkMapping(Square);
+    }
     ModalDialogReset_nid_postfix();
     ModalDialogSetPresenter_nid_postfix(false);
 
@@ -1337,6 +1409,7 @@ int main(int argc, char** argv) {
     Require(!padInput.SlotOccupied(1));
     Require(padInput.SlotOccupied(2));
     HandOff(padInput, window, reconnected);
+    TouchKeysAfterModal(padInput, window);
     PressesReportedTogether(padInput, window, reconnected);
     ControllerHotkeysAfterModal(padInput, window, reconnected, configPath);
     ControllerRemapping(padInput, window, reconnected, configPath);
