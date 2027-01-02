@@ -542,6 +542,14 @@ extern "C" void LibcReleaseStringStorage_nid_no_patch(GuestLocale::String* value
 inline constexpr std::size_t kNumPutCharVtableSlots = 14;
 static_assert(kNumPutCharVtableSlots * sizeof(std::uintptr_t) == 112);
 extern "C" std::uintptr_t _ZTVSt7num_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEE_nid_postfix[kNumPutCharVtableSlots];
+inline constexpr std::size_t kNumGetVtableSlots = 17;
+static_assert(kNumGetVtableSlots * sizeof(std::uintptr_t) == 2 * sizeof(std::uintptr_t) + sizeof(GuestLocale::NumGetVtable));
+extern "C" std::uintptr_t _ZTVSt7num_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE_nid_postfix[kNumGetVtableSlots];
+extern "C" std::uintptr_t _ZTVSt7num_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE_nid_postfix[kNumGetVtableSlots];
+extern "C" int LibcNumGetFloatingField_nid_no_patch(char* digits, GuestLocale::InputIterator* first, GuestLocale::InputIterator* last, GuestLocale::IosBase* stream, std::int32_t* hexExp);
+extern "C" int LibcNumGetIntegerField_nid_no_patch(char* digits, GuestLocale::InputIterator* first, GuestLocale::InputIterator* last, std::int32_t flags, GuestLocale::Implementation** locale);
+extern "C" int LibcWideNumGetFloatingField_nid_no_patch(char* digits, GuestLocale::InputIterator* first, GuestLocale::InputIterator* last, GuestLocale::IosBase* stream, std::int32_t* hexExp);
+extern "C" int LibcWideNumGetIntegerField_nid_no_patch(char* digits, GuestLocale::InputIterator* first, GuestLocale::InputIterator* last, std::int32_t flags, GuestLocale::Implementation** locale);
 extern "C" const GuestLocale::CollateVtable* GuestWideCollateVtable_nid_no_patch();
 inline constexpr std::size_t kCodecvtCharVtableSlots = 13;
 static_assert(kCodecvtCharVtableSlots * sizeof(std::uintptr_t) == 104);
