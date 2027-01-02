@@ -237,6 +237,19 @@ int main(int argc, char**) {
     Sum(handle, x, y);
     Require(x == 2 && y == -2, "three one-pixel motions at two thirds must reach two pixels even across an equivalent presentation");
 
+    const auto resize = [&](std::uint32_t width, std::uint32_t height) {
+        MouseInput stretched;
+        stretched.SetPresentation(1280, 720, 1920, 1080);
+        stretched.HandleEvent(Motion(3, 1, -1), 3);
+        stretched.SetPresentation(1280, 720, width, height);
+        stretched.HandleEvent(Motion(3, 1, -1), 3);
+        Sum(handle, x, y);
+    };
+    resize(1920, 1440);
+    Require(x == 1 && y == 0, "a height-only resize must preserve X carry and reset Y carry");
+    resize(2560, 1080);
+    Require(x == 0 && y == -1, "a width-only resize must reset X carry and preserve negative Y carry");
+
     input.SetPresentation(2560, 1440, 1920, 1080);
     for (int step = 0; step < 3; ++step) input.HandleEvent(Motion(3, -1, 1), 3);
     Sum(handle, x, y);
