@@ -97,6 +97,7 @@ public:
 
 private:
     friend class ImageAllocation;
+    friend struct BufferPoolTestAccess;
     VkDeviceMemory allocateMemoryWithReuse(const VkMemoryAllocateInfo& allocation, const char* operation, std::optional<std::uint32_t> hostType, std::uint32_t* allocatedType, bool newImage, const std::function<bool(std::uint32_t)>& reuse, std::uint32_t spillTypes);
     static constexpr VkDeviceSize imageUnitBytes = 256;
     static constexpr VkDeviceSize imageBlockBytes = VkDeviceSize{4} << 20u;

@@ -4,11 +4,14 @@
 #include "DeviceImageTableAbi.hpp"
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <compare>
 #include <cstdint>
 #include <initializer_list>
 #include <memory>
+#include <mutex>
 #include <span>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -73,6 +76,21 @@ inline constexpr std::uint32_t HeaderBinding = 3u;
 inline constexpr std::uint32_t NoSamplerClass = 0u;
 inline constexpr std::uint32_t DirectSamplerClass = 1u << 30u;
 inline constexpr std::uint32_t TableSamplerClass = Table::RuntimeSampler;
+inline constexpr std::uint32_t TableImageKeyClass = TableSamplerClass | (1u << 29u);
+inline constexpr std::uint32_t TableSamplerKeyClass = TableSamplerClass | (1u << 28u);
+inline constexpr std::uint32_t SamplerVariantWord = Table::InterfaceWord + 1u;
+
+namespace SamplerVariant {
+
+inline constexpr std::uint32_t Compare = 1u << 0u;
+inline constexpr std::uint32_t IntegerView = 1u << 1u;
+inline constexpr std::uint32_t PointFilter = 1u << 2u;
+inline constexpr std::uint32_t OpaqueWhite = 1u << 3u;
+inline constexpr std::uint32_t Srgb = 1u << 4u;
+inline constexpr std::uint32_t NumericMismatch = 1u << 5u;
+inline constexpr std::uint32_t NoSampler = 1u << 6u;
+
+}
 
 struct TableUse {
     std::uint64_t interfaceId = 0;
@@ -83,11 +101,24 @@ struct TableUse {
     auto operator<=>(const TableUse& other) const = default;
 };
 
+constexpr Table::Key MakeImageKey(std::span<const std::uint32_t, Table::DescriptorWords> descriptor, const TableUse& use, bool gcn = false) {
+    if (use.samplerClass == TableSamplerClass) return MakeKey(descriptor, use.interfaceId, TableImageKeyClass, std::array<std::uint32_t, Table::SamplerWords>{}, gcn);
+    return MakeKey(descriptor, use.interfaceId, use.samplerClass, use.sampler, gcn);
+}
+
+constexpr Table::Key MakeSamplerKey(std::uint32_t variant, std::span<const std::uint32_t, Table::SamplerWords> sampler) {
+    Table::Key key{};
+    key[SamplerVariantWord] = variant;
+    key[Table::SamplerClassWord] = TableSamplerKeyClass;
+    for (std::uint32_t word = 0; word < Table::SamplerWords; ++word) key[Table::SamplerWord + word] = sampler[word];
+    return key;
+}
+
 class TableUses {
 public:
     TableUses() = default;
     TableUses(std::initializer_list<TableUse> uses) : TableUses(std::vector<TableUse>(uses)) {}
-    explicit TableUses(std::vector<TableUse> uses) : values(std::make_shared<const std::vector<TableUse>>(std::move(uses))) {}
+    explicit TableUses(std::vector<TableUse> uses) : values(share(std::move(uses))) {}
 
     const std::vector<TableUse>& Values() const {
         static const std::vector<TableUse> empty;
@@ -105,7 +136,41 @@ public:
     }
 
 private:
-    std::shared_ptr<const std::vector<TableUse>> values;
+    using List = std::vector<TableUse>;
+
+    static std::shared_ptr<const List> share(List uses) {
+        struct Registry {
+            std::mutex mutex;
+            std::unordered_multimap<std::uint64_t, std::weak_ptr<const List>> lists;
+            std::size_t sweepAt = 1024;
+        };
+        static auto& registry = *new Registry;
+        std::uint64_t hash = uses.size();
+        const auto mix = [&](std::uint64_t value) { hash = std::rotl(hash ^ value, 27) * 0x9e3779b97f4a7c15ull; };
+        for (const auto& use : uses) {
+            mix(use.interfaceId);
+            mix(use.samplerClass);
+            for (const auto word : use.sampler) mix(word);
+        }
+        std::vector<std::shared_ptr<const List>> rejected;
+        std::lock_guard lock(registry.mutex);
+        const auto [first, last] = registry.lists.equal_range(hash);
+        for (auto entry = first; entry != last; ++entry) {
+            auto held = entry->second.lock();
+            if (held != nullptr && *held == uses) return held;
+            if (held != nullptr) rejected.push_back(std::move(held));
+        }
+        if (registry.lists.size() >= registry.sweepAt) {
+            std::erase_if(registry.lists, [](const auto& entry) { return entry.second.expired(); });
+            registry.sweepAt = std::max<std::size_t>(1024, registry.lists.size() * 2u);
+        }
+        uses.shrink_to_fit();
+        auto created = std::make_shared<const List>(std::move(uses));
+        registry.lists.emplace(hash, created);
+        return created;
+    }
+
+    std::shared_ptr<const List> values;
 };
 
 struct TableRegistration {

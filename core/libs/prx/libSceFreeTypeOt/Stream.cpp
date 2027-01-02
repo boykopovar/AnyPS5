@@ -10,6 +10,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 using namespace FreeType;
 
@@ -31,30 +32,41 @@ constexpr std::uint8_t FrameSigned = 1;
 template <class T>
 T Load(const T* source, const char* function) {
     T value{};
-    if (!GuestCopyIn_nid_no_patch(&value, source, sizeof(value))) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+    const int saved = errno;
+    const bool ok = GuestCopyIn_nid_no_patch(&value, source, sizeof(value));
+    errno = saved;
+    if (!ok) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
     return value;
 }
 
 template <class T>
 void Put(T* destination, const T& value, const char* function) {
-    if (!GuestCopyOut_nid_no_patch(destination, &value, sizeof(value))) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+    const int saved = errno;
+    const bool ok = GuestCopyOut_nid_no_patch(destination, &value, sizeof(value));
+    errno = saved;
+    if (!ok) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+}
+
+template <class T>
+T* FieldAt(GuestStreamRec* stream, std::size_t offset) {
+    return reinterpret_cast<T*>(reinterpret_cast<std::byte*>(stream) + offset);
 }
 
 std::uint8_t** CursorOf(GuestStreamRec* stream) {
-    return &stream->cursor;
+    return FieldAt<std::uint8_t*>(stream, offsetof(GuestStreamRec, cursor));
 }
 
 std::uint8_t** LimitOf(GuestStreamRec* stream) {
-    return &stream->limit;
+    return FieldAt<std::uint8_t*>(stream, offsetof(GuestStreamRec, limit));
 }
 
 std::uint64_t* PosOf(GuestStreamRec* stream) {
-    return &stream->pos;
+    return FieldAt<std::uint64_t>(stream, offsetof(GuestStreamRec, pos));
 }
 
-GuestStreamRec& Stream(GuestStreamRec* stream, const char* function) {
+GuestStreamRec LoadStream(const GuestStreamRec* stream, const char* function) {
     if (!stream) Unsupported(function, "null stream");
-    return *stream;
+    return Load(stream, function);
 }
 
 std::uintptr_t Address(const void* pointer) {
@@ -86,14 +98,21 @@ void CopyFromBase(std::uint8_t* buffer, const GuestStreamRec& stream, std::uint6
     if (count == 0) return;
     if (!buffer) Unsupported(function, "null buffer");
     if (!stream.base) Unsupported(function, "null memory stream base");
-    std::memmove(buffer, stream.base + pos, count);
+    std::vector<std::uint8_t> temp(static_cast<std::size_t>(count));
+    const int saved = errno;
+    const bool ok = GuestCopyIn_nid_no_patch(temp.data(), Offset(stream.base, pos), temp.size()) &&
+                    GuestCopyOut_nid_no_patch(buffer, temp.data(), temp.size());
+    errno = saved;
+    if (!ok) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
 }
 
 std::uint8_t* QAlloc(GuestMemoryRec* memory, std::int64_t size, int& error, const char* function) {
     error = 0;
     if (size > 0) {
-        if (!memory || !memory->alloc || !memory->free) Unsupported(function, "null memory allocator or release");
-        auto* block = static_cast<std::uint8_t*>(memory->alloc(memory, size));
+        if (!memory) Unsupported(function, "null memory allocator or release");
+        const GuestMemoryRec memoryRec = Load(memory, function);
+        if (!memoryRec.alloc || !memoryRec.free) Unsupported(function, "null memory allocator or release");
+        auto* block = static_cast<std::uint8_t*>(memoryRec.alloc(memory, size));
         if (!block) error = OutOfMemory;
         return block;
     }
@@ -103,24 +122,26 @@ std::uint8_t* QAlloc(GuestMemoryRec* memory, std::int64_t size, int& error, cons
 
 void Free(GuestMemoryRec* memory, void* block, const char* function) {
     if (!block) return;
-    if (!memory || !memory->free) Unsupported(function, "null memory release");
-    memory->free(memory, block);
+    if (!memory) Unsupported(function, "null memory release");
+    const GuestMemoryRec memoryRec = Load(memory, function);
+    if (!memoryRec.free) Unsupported(function, "null memory release");
+    memoryRec.free(memory, block);
 }
 
 int Seek(GuestStreamRec* stream, std::uint64_t pos, const char* function) {
-    auto& record = Stream(stream, function);
+    const GuestStreamRec record = LoadStream(stream, function);
     int error = 0;
     if (record.read) {
         if (record.read(stream, pos, nullptr, 0)) error = InvalidStreamOperation;
     } else if (pos > record.size) {
         error = InvalidStreamOperation;
     }
-    if (!error) record.pos = pos;
+    if (!error) Put(PosOf(stream), pos, function);
     return error;
 }
 
 int ReadAt(GuestStreamRec* stream, std::uint64_t pos, std::uint8_t* buffer, std::uint64_t count, const char* function) {
-    auto& record = Stream(stream, function);
+    const GuestStreamRec record = LoadStream(stream, function);
     if (pos >= record.size) return InvalidStreamOperation;
     std::uint64_t readBytes;
     if (record.read) {
@@ -131,97 +152,120 @@ int ReadAt(GuestStreamRec* stream, std::uint64_t pos, std::uint8_t* buffer, std:
         if (readBytes > count) readBytes = count;
         CopyFromBase(buffer, record, pos, readBytes, function);
     }
-    record.pos = pos + readBytes;
+    Put(PosOf(stream), pos + readBytes, function);
     return readBytes < count ? InvalidStreamOperation : 0;
 }
 
 int EnterFrame(GuestStreamRec* stream, std::uint64_t count, const char* function) {
-    auto& record = Stream(stream, function);
+    GuestStreamRec record = LoadStream(stream, function);
     int error = 0;
     if (record.read) {
         auto* memory = record.memory;
         if (count > record.size) return InvalidStreamOperation;
-        record.base = QAlloc(memory, static_cast<std::int64_t>(count), error, function);
+        Put(stream, record, function);
+        std::uint8_t* allocated = QAlloc(memory, static_cast<std::int64_t>(count), error, function);
+        Put(FieldAt<std::uint8_t*>(stream, offsetof(GuestStreamRec, base)), allocated, function);
         if (error) return error;
         std::uint64_t readBytes;
         try {
-            readBytes = record.read(stream, record.pos, record.base, count);
+            readBytes = record.read(stream, record.pos, allocated, count);
         } catch (...) {
-            Free(memory, record.base, function);
-            record.base = nullptr;
-            record.cursor = nullptr;
-            record.limit = nullptr;
+            Free(memory, allocated, function);
+            GuestStreamRec updated = LoadStream(stream, function);
+            updated.base = nullptr;
+            updated.cursor = nullptr;
+            updated.limit = nullptr;
+            Put(stream, updated, function);
             throw;
         }
+        GuestStreamRec updated = LoadStream(stream, function);
         if (readBytes < count) {
-            Free(memory, record.base, function);
-            record.base = nullptr;
-            record.cursor = nullptr;
-            record.limit = nullptr;
-            record.pos += readBytes;
+            Free(memory, allocated, function);
+            updated.base = nullptr;
+            updated.cursor = nullptr;
+            updated.limit = nullptr;
+            updated.pos += readBytes;
+            Put(stream, updated, function);
             return InvalidStreamOperation;
         }
-        record.cursor = record.base;
-        record.limit = Offset(record.cursor, count);
-        record.pos += readBytes;
+        updated.base = allocated;
+        updated.cursor = allocated;
+        updated.limit = Offset(allocated, count);
+        updated.pos += readBytes;
+        Put(stream, updated, function);
     } else {
         if (record.pos >= record.size || record.size - record.pos < count) return InvalidStreamOperation;
         if (!record.base && record.pos != 0) Unsupported(function, "null memory stream base");
         record.cursor = Offset(record.base, record.pos);
         record.limit = Offset(record.cursor, count);
         record.pos += count;
+        Put(stream, record, function);
     }
     return error;
 }
 
 void ExitFrame(GuestStreamRec* stream, const char* function) {
-    auto& record = Stream(stream, function);
+    GuestStreamRec record = LoadStream(stream, function);
+    Put(stream, record, function);
     if (record.read) {
         Free(record.memory, record.base, function);
         record.base = nullptr;
     }
     record.cursor = nullptr;
     record.limit = nullptr;
+    Put(stream, record, function);
 }
 
 template <unsigned Bytes, bool Little>
 std::uint64_t Get(GuestStreamRec* stream, const char* function) {
-    auto& record = Stream(stream, function);
+    const GuestStreamRec record = LoadStream(stream, function);
     auto* cursor = record.cursor;
     std::uint64_t value = 0;
     if (Address(cursor) + (Bytes - 1) < Address(record.limit)) {
         if (!cursor) Unsupported(function, "null frame cursor");
-        value = Little ? LittleEndian(cursor, Bytes) : BigEndian(cursor, Bytes);
+        std::uint8_t raw[Bytes]{};
+        const int saved = errno;
+        const bool ok = GuestCopyIn_nid_no_patch(raw, cursor, Bytes);
+        errno = saved;
+        if (!ok) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+        value = Little ? LittleEndian(raw, Bytes) : BigEndian(raw, Bytes);
         cursor += Bytes;
     }
-    record.cursor = cursor;
+    Put(CursorOf(stream), cursor, function);
     return value;
 }
 
 template <unsigned Bytes, bool Little>
 std::uint64_t Read(GuestStreamRec* stream, int* error, const char* function) {
-    auto& record = Stream(stream, function);
+    const GuestStreamRec record = LoadStream(stream, function);
     if (!error) Unsupported(function, "null error");
-    *error = 0;
+    Put(error, 0, function);
     if (record.pos > record.size || record.size - record.pos < Bytes) {
-        *error = InvalidStreamOperation;
+        Put(error, InvalidStreamOperation, function);
         return 0;
     }
     std::uint8_t reads[Bytes]{};
     const std::uint8_t* bytes;
     if (record.read) {
         if (record.read(stream, record.pos, reads, Bytes) != Bytes) {
-            *error = InvalidStreamOperation;
+            Put(error, InvalidStreamOperation, function);
             return 0;
         }
         bytes = reads;
     } else {
-        bytes = Offset(record.base, record.pos);
-        if (bytes && !record.base) Unsupported(function, "null memory stream base");
+        const auto* source = Offset(record.base, record.pos);
+        if (source && !record.base) Unsupported(function, "null memory stream base");
+        if (source) {
+            const int saved = errno;
+            const bool ok = GuestCopyIn_nid_no_patch(reads, source, Bytes);
+            errno = saved;
+            if (!ok) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+        }
+        bytes = source ? reads : nullptr;
     }
     std::uint64_t value = 0;
     if (bytes) value = Little ? LittleEndian(bytes, Bytes) : BigEndian(bytes, Bytes);
-    record.pos += Bytes;
+    Put(PosOf(stream), Load(PosOf(stream), function) + Bytes, function);
     return value;
 }
 
@@ -236,13 +280,14 @@ void Store(std::uint8_t* target, std::uint64_t value, const CopyOut& copyOut) {
 extern "C" {
 
 void APS5_VABI FT_Stream_OpenMemory_nid_postfix(GuestStreamRec* stream, const std::uint8_t* base, std::uint64_t size) {
-    auto& record = Stream(stream, __func__);
+    GuestStreamRec record = LoadStream(stream, __func__);
     record.base = const_cast<std::uint8_t*>(base);
     record.size = size;
     record.pos = 0;
     record.cursor = nullptr;
     record.read = nullptr;
     record.close = nullptr;
+    Put(stream, record, __func__);
 }
 
 void APS5_VABI FT_Stream_Close_nid_postfix(GuestStreamRec* stream) {
@@ -257,16 +302,16 @@ int APS5_VABI FT_Stream_Seek_nid_postfix(GuestStreamRec* stream, std::uint64_t p
 
 int APS5_VABI FT_Stream_Skip_nid_postfix(GuestStreamRec* stream, std::int64_t distance) {
     if (distance < 0) return InvalidStreamOperation;
-    const auto& record = Stream(stream, __func__);
+    const GuestStreamRec record = LoadStream(stream, __func__);
     return Seek(stream, record.pos + static_cast<std::uint64_t>(distance), __func__);
 }
 
 std::int64_t APS5_VABI FT_Stream_Pos_nid_postfix(GuestStreamRec* stream) {
-    return static_cast<std::int64_t>(Stream(stream, __func__).pos);
+    return static_cast<std::int64_t>(LoadStream(stream, __func__).pos);
 }
 
 int APS5_VABI FT_Stream_Read_nid_postfix(GuestStreamRec* stream, std::uint8_t* buffer, std::uint64_t count) {
-    return ReadAt(stream, Stream(stream, __func__).pos, buffer, count, __func__);
+    return ReadAt(stream, LoadStream(stream, __func__).pos, buffer, count, __func__);
 }
 
 int APS5_VABI FT_Stream_ReadAt_nid_postfix(GuestStreamRec* stream, std::uint64_t pos, std::uint8_t* buffer, std::uint64_t count) {
@@ -274,7 +319,7 @@ int APS5_VABI FT_Stream_ReadAt_nid_postfix(GuestStreamRec* stream, std::uint64_t
 }
 
 std::uint64_t APS5_VABI FT_Stream_TryRead_nid_postfix(GuestStreamRec* stream, std::uint8_t* buffer, std::uint64_t count) {
-    auto& record = Stream(stream, __func__);
+    const GuestStreamRec record = LoadStream(stream, __func__);
     if (record.pos >= record.size) return 0;
     std::uint64_t readBytes;
     if (record.read) {
@@ -284,7 +329,7 @@ std::uint64_t APS5_VABI FT_Stream_TryRead_nid_postfix(GuestStreamRec* stream, st
         if (readBytes > count) readBytes = count;
         CopyFromBase(buffer, record, record.pos, readBytes, __func__);
     }
-    record.pos += readBytes;
+    Put(PosOf(stream), Load(PosOf(stream), __func__) + readBytes, __func__);
     return readBytes;
 }
 
@@ -321,12 +366,12 @@ void APS5_VABI FT_Stream_ReleaseFrame_nid_postfix(GuestStreamRec* stream, std::u
 }
 
 std::int8_t APS5_VABI FT_Stream_GetChar_nid_postfix(GuestStreamRec* stream) {
-    auto& record = Stream(stream, __func__);
+    const GuestStreamRec record = LoadStream(stream, __func__);
     std::int8_t value = 0;
     if (Address(record.cursor) < Address(record.limit)) {
         if (!record.cursor) Unsupported(__func__, "null frame cursor");
-        value = static_cast<std::int8_t>(*record.cursor);
-        record.cursor += 1;
+        value = static_cast<std::int8_t>(Load(record.cursor, __func__));
+        Put(CursorOf(stream), record.cursor + 1, __func__);
     }
     return value;
 }

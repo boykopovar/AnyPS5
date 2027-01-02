@@ -1,7 +1,9 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/LibcxxWeakCount.hpp"
 #include "prx/libkernel/include/Api.hpp"
+#include "GuardedBuffer.hpp"
 
 #include <algorithm>
 #include <array>
@@ -12,6 +14,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -103,7 +106,7 @@ void RequireError(const ErrorCode& error, int expected, const std::string& opera
             "unexpected error_code from", operation + ": " + std::to_string(error.value));
 }
 
-struct Entry {
+struct alignas(16) Entry {
     std::array<unsigned char, 24> path;
     std::uint64_t padding;
     std::uint64_t size;
@@ -155,14 +158,16 @@ std::string ReadString(const std::array<unsigned char, 24>& bytes) {
 }
 
 std::string Describe(const void* object) {
-    const auto& entry = *static_cast<const Entry*>(object);
+    Require(object != nullptr && reinterpret_cast<std::uintptr_t>(object) % alignof(Entry) == 0, "misaligned directory_entry");
+    Entry entry;
+    std::memcpy(&entry, object, sizeof(entry));
     const auto path = ReadString(entry.path);
     Require(entry.size == UINT64_MAX && entry.links == UINT64_MAX && entry.writeTime[0] == 0 && entry.writeTime[1] == std::uint64_t{1} << 63u &&
                 entry.symlinkPermissions == 0xffff && entry.permissions == 0xffff, "cached attributes of", path);
     Require(entry.cache == (entry.type == 3 ? 1 : 2), "cache kind of", path);
     std::array<unsigned char, 8> status{};
     ErrorCode code;
-    Status(&status, entry.path.data(), &code);
+    Status(&status, object, &code);
     RequireError(code, 0, "__status of an entry path");
     return path + "=" + std::to_string(entry.type);
 }
@@ -324,6 +329,36 @@ void CheckExceptions() {
 }
 #endif
 
+template <typename TOperation>
+void RequireFault(TOperation operation, const char* name) {
+    bool faulted = false;
+    try {
+        operation();
+    } catch (const GuestFaultError&) {
+        faulted = true;
+    }
+    Require(faulted, "no guest fault from", name);
+}
+
+void CheckFaults() {
+    ErrorCode code;
+    GuardedBuffer readOnly;
+    auto* const fixed = new (readOnly.At<Iterator>(1)) Iterator;
+    readOnly.ReadOnly();
+    RequireFault([&] { Open(fixed, GuestPath("r"), &code, 0); }, "opening into a read-only iterator");
+    RequireFault([&] { OpenRecursive(fixed, GuestPath("r"), 0, &code); }, "opening into a read-only recursive iterator");
+    Require(fixed->implementation == fixed && fixed->control == nullptr && fixed->recursion == 9, "a read-only iterator changed");
+
+    GuardedBuffer inaccessible;
+    auto* const unreadable = inaccessible.At<Iterator>(1);
+    inaccessible.NoAccess();
+    RequireFault([&] { Dereference(unreadable); }, "__dereference of an unreadable iterator");
+    RequireFault([&] { Increment(unreadable, &code); }, "__increment of an unreadable iterator");
+    RequireFault([&] { DereferenceRecursive(unreadable); }, "recursive __dereference of an unreadable iterator");
+    RequireFault([&] { IncrementRecursive(unreadable, &code); }, "recursive __increment of an unreadable iterator");
+    RequireFault([&] { Depth(unreadable); }, "depth of an unreadable iterator");
+}
+
 void WriteFile(const std::filesystem::path& path) {
     std::ofstream(path, std::ios::binary) << "hello";
 }
@@ -352,6 +387,7 @@ int main() {
     CheckIteration();
     CheckSharing();
     CheckErrors();
+    CheckFaults();
 #ifndef __APPLE__
     CheckExceptions();
 #endif

@@ -194,6 +194,30 @@ void CheckPasteShortcuts() {
     Close();
 }
 
+void CheckEditingRange() {
+    char16_t buffer[16] = u"x";
+    const Param param = DialogParam(buffer, 8);
+    Open(param);
+    const std::string text = "a\xf0\x9f\x98\x80\xe4\xbb\x8a\xf0\x9f\x8c\x8dxy";
+#ifdef __APPLE__
+    Edit("a\t\xf0\x9f\x98\x80\nbc", 2, 3);
+    const auto filtered = View();
+    Require(filtered.preedit == u"a\U0001f600bc" && filtered.preeditCursor == 1 && filtered.preeditSelection == 2, "filtered controls shifted the Cocoa preedit selection");
+    constexpr int afterEmoji = 3;
+    constexpr int selection = 3;
+#else
+    constexpr int afterEmoji = 2;
+    constexpr int selection = 2;
+#endif
+    Edit(text.c_str(), afterEmoji, 0);
+    Require(View().preeditCursor == 3 && View().preeditSelection == 0, "a preedit caret after a supplementary character skipped the next character");
+    EditExtended((std::string(30, 'a') + text).c_str(), 30 + afterEmoji, selection);
+    const auto view = View();
+    Require(view.preeditCursor == 33 && view.preeditSelection == 3 && view.preedit.substr(33, 3) == u"\u4eca\U0001f30d", "the preedit selection did not include exactly the two selected characters");
+    Require(view.text == u"x" && std::u16string(buffer) == u"x", "moving the preedit selection committed text");
+    Close();
+}
+
 void CheckExtendedEditingEvents() {
     char16_t buffer[16] = u"x";
     const Param param = DialogParam(buffer, 8);
@@ -617,6 +641,7 @@ void CheckConcurrentDialogSessionHandoff() {
 
 int main() {
     CheckEditingEvents();
+    CheckEditingRange();
     CheckExtendedEditingEvents();
     CheckExtendedEditingFailure();
     CheckPasteShortcuts();

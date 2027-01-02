@@ -61,16 +61,17 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/include/LegacySQLiteFileSystemExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
-#include "prx/libSceNKWebKit/src/BlobDataFileReferenceAbi.hpp"
+#include "prx/libSceNKWebKit/src/ReturnedSeconds.hpp"
 #include "prx/libSceNKWebKit/src/WtfStringAbi.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libkernel/include/Api.hpp"
 
 #include <cstddef>
+#include <optional>
 
 namespace {
 
-using NKWebKit::WebCoreAbi::OptionalWallTime;
+using NKWebKit::WebCoreAbi::ReturnedPair;
 using NKWebKit::WtfAbi::CString;
 using NKWebKit::WtfAbi::String;
 using NKWebKit::WtfAbi::StringView;
@@ -83,6 +84,16 @@ void Append(void* characters, bool is8Bit, unsigned& position, char16_t unit) {
     if (is8Bit) static_cast<unsigned char*>(characters)[position] = static_cast<unsigned char>(unit);
     else static_cast<char16_t*>(characters)[position] = unit;
     ++position;
+}
+
+std::optional<double> ModificationTime(const String& fileName) {
+    if (!fileName.impl) return {};
+    const CString representation = _ZNK3WTF6String4utf8ENS_14ConversionModeE(&fileName, 0);
+    const char* data = representation.buffer ? reinterpret_cast<const char*>(representation.buffer + 1) : nullptr;
+    if (!data || !*data) return {};
+    FileStat status{};
+    if (stat_nid_postfix(data, &status) != 0) return {};
+    return static_cast<double>(status.st_mtim.tv_sec);
 }
 
 }  // namespace
@@ -107,14 +118,10 @@ bool APS5_VABI _ZN7WebCore16SQLiteFileSystem28deleteEmptyDatabaseDirectoryERKN3W
     return _ZN3WTF14FileSystemImpl20deleteEmptyDirectoryERKNS_6StringE(path);
 }
 
-OptionalWallTime APS5_VABI _ZN7WebCore16SQLiteFileSystem24databaseModificationTimeERKN3WTF6StringE(const String& fileName) {
-    if (!fileName.impl) return OptionalWallTime{};
-    const CString representation = _ZNK3WTF6String4utf8ENS_14ConversionModeE(&fileName, 0);
-    const char* data = representation.buffer ? reinterpret_cast<const char*>(representation.buffer + 1) : nullptr;
-    if (!data || !*data) return OptionalWallTime{};
-    FileStat status{};
-    if (stat_nid_postfix(data, &status) != 0) return OptionalWallTime{};
-    return OptionalWallTime{static_cast<double>(status.st_mtim.tv_sec)};
+ReturnedPair APS5_VABI _ZN7WebCore16SQLiteFileSystem24databaseModificationTimeERKN3WTF6StringE(void* first, const void* second) {
+    return NKWebKit::WebCoreAbi::ReturnSeconds(first, second, [](const void* fileName) {
+        return ModificationTime(*static_cast<const String*>(fileName));
+    });
 }
 
 }

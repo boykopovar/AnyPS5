@@ -40,7 +40,7 @@ static void RequireSize(int handle, std::uint32_t width, std::uint32_t height, s
     Require(output.resolution == resolution);
 }
 
-int main() {
+static int RunTests() {
     VideoOutTestEnvironment environment;
     SetOutputResolution("1920x1080");
     int handle = 0;
@@ -56,6 +56,8 @@ int main() {
     SetOutputResolution("3840x2160");
     RequireSize(handle, 3840, 2160, 2);
     SetOutputResolution("2560x1440");
+    RequireSize(handle, 3840, 2160, 2);
+    SetOutputResolution("2560x1600");
     RequireSize(handle, 3840, 2160, 2);
     SetOutputResolution("3440x1440");
     RequireSize(handle, 3840, 2160, 2);
@@ -153,4 +155,9 @@ int main() {
     Require(sceVideoOutGetOutputStatusWithVrr(handle, vrr.data()) == static_cast<int>(0x8029000Bu));
     Require(sceVideoOutGetOutputStatusWithVrr(handle, nullptr) == static_cast<int>(0x80290002u));
     LibcRunShutdown_nid_postfix();
+    return 0;
+}
+
+int main() {
+    return RunVideoOutTest<RunTests>();
 }

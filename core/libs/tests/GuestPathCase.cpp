@@ -50,6 +50,15 @@ int main() {
     Require(sceKernelOpen("data/nested/missing", SCE_KERNEL_O_RDONLY, 0) == static_cast<int>(0x80020002u));
     AddPathAlias_nid_no_patch("case-mount", (directory / "Data").string().c_str());
     CheckRead("/CASE-MOUNT/settings.INI", 'x');
+    const auto data = directory / "Data";
+    Require(ResolvePath_nid_no_patch("/case-mount/Absent.bin").native() == (data / "Absent.bin").native());
+    Require(ResolvePath_nid_no_patch("/case-mount/Absent/Deeper/File.bin").native() == (data / "Absent" / "Deeper" / "File.bin").native());
+    Require(ResolvePath_nid_no_patch("/case-mount/Nested/Absent.bin").native() == (data / "Nested" / "Absent.bin").native());
+    Require(ResolvePath_nid_no_patch("/case-mount/Absent/").native() == (data / "Absent" / "").native());
+    { std::ofstream file(data / "Absent.bin"); file << 'l'; }
+    CheckRead("/case-mount/ABSENT.BIN", 'l');
+    std::filesystem::remove(data / "Absent.bin");
+    Require(access_nid_postfix("/case-mount/absent.bin", 0) == -1);
     Require(access_nid_postfix("/case-mount-other/Settings.ini", 0) == -1);
     BlockPathAlias_nid_no_patch("CASE-MOUNT");
     Require(access_nid_postfix("/case-mount/settings.ini", 0) == -1);

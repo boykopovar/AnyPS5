@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/BarrierBatch.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Context.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PassHazards.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/ResidentOwed.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Mutex.hpp"
 #include "prx/libSceAgcDriver/Execution/include/SubmissionSnapshots.hpp"
 #include <unordered_map>
@@ -16,6 +17,7 @@
 #include <deque>
 #include <mutex>
 #include <functional>
+#include <limits>
 #include <list>
 #include <map>
 #include <memory>
@@ -185,8 +187,8 @@ public:
     static bool DispatchOverlapEnabled();
     static void SetDispatchOrder(std::uint32_t queueKey, bool unordered);
     static std::uint32_t TakeDispatchOrder(bool& unordered);
-    static constexpr std::uint64_t RunAccessWritten = 1, RunAccessImage = 2, RunAccessBuffer = 4;
-    using RunAccess = std::array<std::uint64_t, 3>;
+    static constexpr std::uint64_t RunAccessWritten = DispatchRunAccess::Written, RunAccessImage = DispatchRunAccess::Image, RunAccessBuffer = DispatchRunAccess::Buffer;
+    using RunAccess = DispatchRunAccess::Access;
     static constexpr RunAccess RunAccessAnyImageRead{0, ~std::uint64_t{0}, RunAccessImage};
     static std::uint32_t PeekUnorderedDispatch();
     VkCommandBuffer OverlapCommands(std::uint32_t queueKey, std::span<const void* const> owners, std::span<const RunAccess> accesses, VkAccessFlags* coveredAccess, bool& overlapped, PassBreak closedBy, VkPipelineStageFlags* coveredStages = nullptr);
@@ -385,6 +387,7 @@ public:
         std::uint64_t note;
         int value;
         std::int64_t word = -1;
+        bool finished = false;
     };
     std::vector<PendingWrite> PendingWritesOver(std::uint64_t address, std::size_t bytes) const;
     void PendingWriteRanges(std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges) const;
@@ -503,6 +506,8 @@ public:
         VkDeviceSize offset = 0;
     };
     bool RecordBoundChangedCopy(VkCommandBuffer commands, BoundWords result, BoundWords snapshot, BoundWords target, std::uint32_t dwords, VkBuffer counter = VK_NULL_HANDLE);
+    bool ChangedCopyReady(bool addressed);
+    static void RefuseChangedCopiesForTest(bool refuse);
     std::uint64_t SamplesTotal();
     bool DumpSamples(VkDeviceAddress target, std::uint64_t address = 0, std::uint32_t blocks = 0xffffu);
     void NoteSampledDraw(VkCommandBuffer commands, bool counted = true);
@@ -579,10 +584,12 @@ public:
     void RecordStore(VkBuffer buffer, VkDeviceSize offset, std::span<const std::byte> bytes, std::uint64_t address);
     bool HasQueuedStores() const { return open != nullptr && !open->run.queued.empty(); }
     bool QueuedStoreOverlaps(std::uint64_t address, std::size_t bytes) const;
+    bool QueuedStoreMayOverlap(std::uint64_t address, std::size_t bytes) const;
     // Whether `overlaps(begin, end)` holds for a queued store's guest range.
     bool AnyQueuedStore(const std::function<bool(std::uint64_t, std::uint64_t)>& overlaps) const;
     void FlushStores();
-    void FlushStoresOverlapping(std::uint64_t address, std::size_t bytes) { if (HasQueuedStores() && QueuedStoreOverlaps(address, bytes)) FlushStores(); }
+    void FlushStoresOverlapping(std::uint64_t address, std::size_t bytes);
+    void FlushQueuedStoresOverlapping(std::uint64_t address, std::size_t bytes) { if (HasQueuedStores() && QueuedStoreOverlaps(address, bytes)) FlushStores(); }
 
     // Pending-label table. A GPU label (RELEASE_MEM/WRITE_DATA recorded as a store into the batch)
     // is noted per 4-byte dword with the value it will store and a record-order stamp (the driver's
@@ -649,6 +656,7 @@ public:
     struct OwnLabel {
         std::uint64_t value = 0;
         std::uint64_t mask = 0;
+        std::array<std::vector<std::uint32_t>, 2> sinceCovered;
     };
     static OwnLabel UnlandedOwnLabel(std::uint64_t address, std::size_t bytes, std::uint32_t queue);
     static bool WideLabelIn(std::uint64_t address, std::size_t bytes);
@@ -701,7 +709,7 @@ public:
     // range since; the plain store of a label the GPU has no view of always runs. An unconditional
     // completion store would land on memory the game may have reused by then (a stale label value
     // over a fresh command buffer). Debug aid: APS5_LABEL_STORE_ALWAYS=1 stores unconditionally.
-    void AfterCompletions(std::uint64_t address, std::span<const std::byte> bytes, std::uint64_t stamp, std::uint32_t queue, bool storedOnGpu);
+    void AfterCompletions(std::uint64_t address, std::span<const std::byte> bytes, std::size_t labelWidth, std::uint64_t stamp, std::uint32_t queue, bool storedOnGpu);
     bool AfterRecordedWork(std::function<void()> action);
     // A CPU store of GPU results into guest memory (GuestBufferMemory::WriteBack): recorded so a
     // completion label store can tell whether its bytes were overwritten. Under GuestMemory::
@@ -871,6 +879,7 @@ public:
         std::span<const std::pair<VkImage, bool>> images;
         VkPipelineStageFlags stages;
         bool conservative = false;
+        std::span<const ResidentOwed::Key> own = {};
     };
     static bool BarrierValidate();
     void NoteAccess(CommandClass which, const Access& access);
@@ -908,7 +917,7 @@ public:
     // The entries with serial in (afterSerial, throughSerial], oldest first; `missing` counts the
     // serials of that range not in the ring (not finished yet, or overwritten by newer batches).
     // An entry is overwritten once the batch CompletedRingSize serials later finishes.
-    static constexpr std::size_t CompletedRingSize = 512;
+    static constexpr std::size_t CompletedRingSize = 4096;
     std::vector<Completed> CompletedBatches(std::uint64_t afterSerial, std::uint64_t throughSerial, std::size_t& missing) const;
     // The newest submitted serial and its vkQueueSubmit time (ring mutex only).
     std::uint64_t NewestSubmitted(std::chrono::steady_clock::time_point* submittedAt = nullptr) const;
@@ -1074,7 +1083,7 @@ private:
         VkPipelineStageFlags coveredStages = 0;
         std::uint32_t deferredDispatchQueue = 0;
         std::vector<const void*> deferredRun;
-        std::vector<RunAccess> runAccess;
+        DispatchRunAccess runAccess;
         std::vector<std::function<void(Recorder&)>> afterRun;
         // The hazard tracker's accesses since its last simulated barrier (see NoteAccess).
         struct Tracker {
@@ -1180,6 +1189,8 @@ private:
     int meshArgumentState = 0;
     VkPipelineLayout meshArgumentLayout = VK_NULL_HANDLE;
     VkPipeline meshArgumentPipeline = VK_NULL_HANDLE;
+    bool addressedChangedCopyReady();
+    bool boundChangedCopyReady();
     int changedCopyState = 0;
     std::shared_ptr<Buffer> onesBuffer;
     VkPipelineLayout changedCopyLayout = VK_NULL_HANDLE;
@@ -1242,7 +1253,6 @@ private:
     // Opens a batch when none is open, without closing a store run (Commands() does both).
     void ensureOpen();
     void flushDeferredDispatch();
-    bool runConflict(std::span<const RunAccess> accesses) const;
     bool joinsRun(std::uint32_t queueKey, std::span<const void* const> owners, std::span<const RunAccess> accesses) const;
     void dropStaleHoldKept();
     // Records the run's pending store (vkCmdUpdateBuffer), if any.
@@ -1251,6 +1261,7 @@ private:
     // Per-batch runs: records the queued stores with their barriers (`atSubmit`: the batch-end
     // form, toward the host only); returns whether the batch's host-read barrier was included.
     bool closeStoreRun(bool atSubmit = false);
+    void noteQueuedStore(std::uint64_t address, std::uint64_t end);
     // Ends the render pass a draw left open (vkCmdEndRenderPass, the pass's trailing barrier).
     void endOpenRenderPass(PassBreak by, bool barrier = true);
     // Records the queued key stores as one run (`forWriter`: before a command writing, reading or
@@ -1311,6 +1322,9 @@ private:
     bool storedBytesLocked(std::uint64_t address, std::span<std::byte> bytes) const;
     OwnLabel unlandedOwnLabel(std::uint64_t address, std::size_t bytes, std::uint32_t queue) const;
     std::optional<LabelEntry> wideLabelDword(std::uint64_t dword) const;
+    static LabelEntry wideLabelEntry(const std::pair<const std::uint64_t, WideLabel>& label, std::uint64_t dword);
+    std::vector<std::uint32_t> valuesSinceOwn(std::uint64_t dword, std::uint32_t queue) const;
+    void coverLabel(const std::pair<const std::uint64_t, LabelEntry>& label);
     // Whether the in-flight batch with that serial has not signaled its fence (false when it is
     // not in flight any more): what makes a wait for it a real GPU wait (ThreadHookWaits).
     bool unsignaled(std::uint64_t serial) const;
@@ -1337,6 +1351,7 @@ private:
     // The queued entries (batch always null), by dword; a lookup on the noting queue's thread
     // prefers them (its newest store in program order), every other lookup sees `labels` alone.
     std::map<std::uint64_t, LabelEntry> queuedLabels;
+    std::multimap<std::uint64_t, LabelEntry> coveredLabels;
     std::multimap<std::uint64_t, WideLabel> wideLabels;
     std::uint64_t wideLabelBytes = 0;
     std::uint64_t wideLabelSequence = 0;
@@ -1347,6 +1362,8 @@ private:
     // table is empty (most of the time between label groups).
     std::atomic<std::size_t> recordedLabels{0};
     std::unique_ptr<Batch> open;
+    std::atomic<std::uint64_t> queuedStoreBegin{std::numeric_limits<std::uint64_t>::max()};
+    std::atomic<std::uint64_t> queuedStoreEnd{0};
     struct RetentionSlot {
         const void* object = nullptr;
         std::uint64_t epoch = 0;
@@ -1382,7 +1399,7 @@ private:
     std::vector<VkQueryPool> sparePools;
     std::uint64_t timingPoolsCreated = 0;
     mutable AgcDriver::Mutex completedMutex;
-    std::array<Completed, CompletedRingSize> completed;
+    std::vector<Completed> completed = std::vector<Completed>(CompletedRingSize);
     std::uint64_t newestSubmitted = 0;
     std::chrono::steady_clock::time_point newestSubmittedAt{};
     using DrawSnapshotKey = std::tuple<std::uint64_t, SnapshotUse, std::size_t>;

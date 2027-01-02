@@ -155,16 +155,19 @@ std::optional<std::string> OverlayTarget(const std::string& path, std::int32_t f
         const std::string& destination = overlay.destination;
         if (!normalized.starts_with(destination)) continue;
         std::string_view suffix = std::string_view(normalized).substr(destination.size());
-        if (!suffix.empty() && destination != "/") {
+        if (destination.empty()) {
+            if (path.empty() || suffix.starts_with('/')) continue;
+        } else if (!suffix.empty() && destination != "/") {
             if (suffix.front() != '/') continue;
             suffix.remove_prefix(1);
         }
         std::string candidate = overlay.source;
         if (!suffix.empty()) {
-            if (candidate != "/") candidate += '/';
+            if (!candidate.empty() && candidate != "/") candidate += '/';
             candidate += suffix;
         }
-        if (OverlayTakesSource(overlay.type, flag, candidate, normalized)) return candidate;
+        if (candidate.empty()) candidate = ".";
+        if (OverlayTakesSource(overlay.type, flag, candidate, normalized.empty() ? path : normalized)) return candidate;
     }
     return std::nullopt;
 }
@@ -711,15 +714,14 @@ void APS5_VABI sceFiosOpDelete(SceFiosOp op) {
 }
 
 int APS5_VABI sceFiosOpSyncWait(SceFiosOp op) {
+    if (op == 0) return SCE_FIOS_ERROR_CANT_ALLOCATE_OP;
     Fios::Completion completion;
-    if (!Fios::SyncWait(op, completion)) return SCE_FIOS_ERROR_BAD_OP;
-    return completion.error != SCE_FIOS_OK ? completion.error : static_cast<std::int32_t>(completion.result);
+    return Fios::SyncWait(op, completion) ? completion.error : SCE_FIOS_ERROR_BAD_OP;
 }
 
 std::int64_t APS5_VABI sceFiosOpSyncWaitForIO(SceFiosOp op) {
     Fios::Completion completion;
-    if (!Fios::SyncWait(op, completion)) return SCE_FIOS_ERROR_BAD_OP;
-    return completion.error != SCE_FIOS_OK ? completion.error : completion.result;
+    return Fios::SyncWait(op, completion) ? Fios::TransferCount(completion) : SCE_FIOS_ERROR_BAD_OP;
 }
 
 int APS5_VABI sceFiosOpGetError(SceFiosOp op) {
@@ -750,17 +752,17 @@ void* APS5_VABI sceFiosOpGetBuffer(SceFiosOp op) {
 
 std::int64_t APS5_VABI sceFiosOpGetOffset(SceFiosOp op) {
     std::int64_t request = 0, actual = 0, offset = 0;
-    return Fios::QueryOp(op, request, actual, offset) ? offset : SCE_FIOS_ERROR_BAD_OP;
+    return Fios::QueryOp(op, request, actual, offset) ? offset : 0;
 }
 
 std::int64_t APS5_VABI sceFiosOpGetRequestCount(SceFiosOp op) {
     std::int64_t request = 0, actual = 0, offset = 0;
-    return Fios::QueryOp(op, request, actual, offset) ? request : SCE_FIOS_ERROR_BAD_OP;
+    return Fios::QueryOp(op, request, actual, offset) ? request : 0;
 }
 
 std::int64_t APS5_VABI sceFiosOpGetActualCount(SceFiosOp op) {
     std::int64_t request = 0, actual = 0, offset = 0;
-    return Fios::QueryOp(op, request, actual, offset) ? actual : SCE_FIOS_ERROR_BAD_OP;
+    return Fios::QueryOp(op, request, actual, offset) ? actual : 0;
 }
 
 }

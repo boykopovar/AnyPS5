@@ -2,12 +2,14 @@
 #define CORE_LIBS_PRX_LIBKERNEL_PTHREAD_COND_HPP
 
 #include "SceTypes.hpp"
+#include <cstddef>
 
 class CondOperations {
 public:
     static int AbsoluteTimedwait(PthreadCond* cond, PthreadMutex* mutex, const KernelTimespec* abstime);
     static int SetName(PthreadCond* cond, const char* name);
     static int LoadAttribute(const PthreadCondattr* attr, PthreadCondattr& handle);
+    static std::size_t WaiterCount(PthreadCond* cond);
 };
 
 extern "C" {

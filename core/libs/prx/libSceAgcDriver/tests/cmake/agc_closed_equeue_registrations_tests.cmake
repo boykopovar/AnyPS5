@@ -1,0 +1,9 @@
+add_test_executable(agc_closed_equeue_registrations_tests EXCLUDE_FROM_ALL tests/ClosedEqueueRegistrations.cpp Eq/src/Event.cpp)
+target_include_directories(agc_closed_equeue_registrations_tests PRIVATE ${LIBS_INCLUDE_DIR})
+target_link_libraries(agc_closed_equeue_registrations_tests PRIVATE libc)
+set_target_properties(agc_closed_equeue_registrations_tests PROPERTIES CXX_EXTENSIONS OFF)
+configure_windows_unwind(agc_closed_equeue_registrations_tests)
+
+if(BUILD_TESTING)
+    agc_add_default_test(agc_closed_equeue_registrations_tests)
+endif()

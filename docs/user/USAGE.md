@@ -129,7 +129,7 @@ The executable and the module libraries carry an ad-hoc code signature that is m
 
 Add `--to-intel` for Intel hosts, or `--to-rosetta` for Rosetta. A title that runs under Rosetta on Apple silicon is relinked with `--macos --to-rosetta`.
 
-- `--to-intel` rewrites AMD-specific instructions found in the executable and bundled modules. It cannot translate AMD-specific instructions that a title generates at runtime, so such titles need an AMD host. Without it, the first such instruction on a CPU that lacks it ends the run, and the crash report names the instruction on Linux and Windows. Every relink, with or without a conversion option, replaces the memory forms of the cache flushes CLFLUSH, CLFLUSHOPT and CLWB with NOPs of the same length: on the host a guest cache flush does nothing the runtime needs, and CLFLUSHOPT and CLWB are absent on many x86 CPUs.
+- `--to-intel` rewrites AMD-specific instructions found in the executable and bundled modules. It cannot translate AMD-specific instructions that a title generates at runtime, so such titles need an AMD host. Without it, the first such instruction on a CPU that lacks it ends the run, and the crash report names the instruction on Linux and Windows. Every relink, with or without a conversion option, replaces the memory forms of the cache flushes CLFLUSH, CLFLUSHOPT and CLWB with NOPs of the same length wherever it scans code; read-only data keeps its flush-shaped bytes. On the host a guest cache flush does nothing the runtime needs, and CLFLUSHOPT and CLWB are absent on many x86 CPUs.
 - The output format defaults to Linux ELF whatever the filename is. `.exe` alone does not select Windows.
 
 ### Security warning
@@ -188,7 +188,7 @@ All switches are disabled by default. `unused-filter` defaults to `0`; `--rpath`
 | `--windows-fixed-base <address>` | Map the lowest ELF load page at this fixed Windows address instead of the preferred `0x400000`, given in decimal or hexadecimal (`0x`). Requires `--windows`, a 64 KiB-aligned address from `0x20000` through `0x7fffffff0000`, and a complete image fitting in the user address space. The main executable has no ASLR or base relocations; an occupied address fails to load. Bundled modules keep their normal placement. |
 | `--trace-imports`             | Pass each function import through the libc.prx call tracer, see [tracing system library calls](#tracing-system-library-calls). Windows, Linux and macOS output; conflicts with `--lazy-binding`.                                                                                                                                                                                                                                                                             |
 | `--linux-fixed-base <address>` | Load the Linux executable at this fixed address instead of the default `0x400000`, given in decimal or hexadecimal (`0x`): every virtual address of the image is offset by it, so virtual address 0 is placed at the address, as the console places an executable. Requires a 64 KiB-aligned address from `0x10000` through `0x7fffffff0000` that is a multiple of every `PT_LOAD` alignment, and an image that ends in the user address space. The executable is written as `ET_EXEC`, without ASLR, as it is at the default address. Bundled modules keep their normal placement. Conflicts with `--windows`, `--macos` and `--lazy-binding`. |
-| `--linux-page-zero-alias` | Linux: when the input executable's lowest `PT_LOAD` has `p_vaddr` 0 and the image is rebased to a non-zero fixed base (`--linux-fixed-base` or the default address), map one page of it at address 0 as well, as an extra `PT_LOAD` sharing the file bytes of that load. The alias is a private mapping: writes through one address do not appear at the other. The module segment list, image address and segment accounting ignore it. The output only starts when `vm.mmap_min_addr` is 0: the kernel refuses the page-0 mapping otherwise. Conflicts with `--windows` and `--macos`. |
+| `--linux-page-zero-alias` | Linux: when an input `PT_LOAD` has `p_vaddr` 0 and nonzero `p_memsz` and the image is rebased to a non-zero fixed base (`--linux-fixed-base` or the default address), map one page of it at address 0 as well, as an extra `PT_LOAD` sharing the file bytes of that load. If the fixed base is non-zero but no such load exists, the relinker warns and skips the alias. The alias is a private mapping: writes through one address do not appear at the other. The module segment list, image address and segment accounting ignore it. The output only starts when `vm.mmap_min_addr` is 0: the kernel refuses the page-0 mapping otherwise. Conflicts with `--windows` and `--macos`. |
 | `--macos-fixed-base <address>` | Map the lowest ELF load page of the macOS executable at this fixed address instead of the default `0x400000`, given in decimal or hexadecimal (`0x`). Requires `--macos`, a 64 KiB-aligned address from `0x20000` through `0x7fffffff0000`, and an image that ends in the macOS user address space. `__PAGEZERO` ends 64 KiB below the address and the Mach-O header occupies those 64 KiB. The executable has no ASLR; an address the process cannot map fails to load. Bundled modules keep their normal placement. |
 | `--to-intel`                  | Convert supported AMD-only instructions in the executable and bundled modules. Unsupported instructions, cache flushes with a LOCK prefix or unreachable conversion stubs cause an error.                                                                                                                                                                                                 |
 | `--to-rosetta`                | Convert as `--to-intel` does and also lower what Rosetta lacks: ANDN becomes scalar NOT/AND, BLSI, BLSMSK and BLSR become scalar LEA/AND/XOR/NEG sequences, SHLX, SHRX, SARX and RORX become flag-preserving scalar shifts and rotates, BZHI and BEXTR become scalar shift-and-mask sequences, RDSEED becomes RDRAND, XSAVEOPT becomes XSAVE, and RDPID and the ECX of RDTSCP return processor 0. Implies `--to-intel`. Independent of `--macos`: `--macos` alone leaves these instructions as they are. Conflicts with `--windows`. |
@@ -392,7 +392,7 @@ resources and libraries in the same relative layout.
 
 Use `sce_modules/` or `prx/` instead of `sce_module/` if that is the input directory name. Relinker preserves each module's directory under `app0/` and prints its exact path. Place app resources in `app0/` separately, including the title's original `eboot.bin`: titles test `/app0/eboot.bin` to find their own directory, as it is always present on the console (ProsperoTV, ProsperoRadio, ProsperoLight and ProsperoLichess fall back to an empty `/data/homebrew/<title id>` and fail to load their fonts without it). Only the converted executable runs. On Linux, a symbolic link inside the `app0/` tree is listed with the type of the file or directory it points to, so a linked directory is walked like a real one. Links inside a linked directory whose target is outside `app0/` keep the link type; for nested trees, link only the top-level entries or use copies or hard links. Copy the built system libraries from `build/core/libs/libs/*.prx` into `libs/`; use libraries built for the target OS. A custom `--rpath` changes the system library location.
 
-Some applications also need their original `app0/sce_sys/param.json` at runtime. AnyPS5 reads this file for the title ID and display name; it must contain a non-empty `titleId` string and a non-empty `localizedParameters` object with a language entry that has a non-empty `titleName`. It selects the entry named by `defaultLanguage` (inside `localizedParameters`, or at the top level); if that entry is absent, it tries `en-US`, then the first object-valued language entry. Preserve the values from the title's own metadata and place the file under the same `app0/` directory as the other app resources. At startup, its presence in the working directory creates `data/`; a non-zero `downloadDataSize` also creates `download0/`. Without `param.json`, AnyPS5 reads `app0/sce_sys/param.sfo` (`TITLE`, `TITLE_ID` and `DOWNLOAD_DATA_SIZE`) instead, with the same effect on `data/` and `download0/`; without either file, neither directory is created. If both are missing or the one read is invalid, metadata calls such as title/window setup can fail with a `param.json` or `param.sfo` error.
+Some applications also need their original `app0/sce_sys/param.json` at runtime. AnyPS5 reads this file for the title ID and display name; it must contain a non-empty `titleId` string and a non-empty `localizedParameters` object with a language entry that has a non-empty `titleName`. It selects the entry named by `defaultLanguage` (inside `localizedParameters`, or at the top level); if that entry is absent, it tries `en-US`, then the first object-valued language entry. Preserve the values from the title's own metadata and place the file under the same `app0/` directory as the other app resources. At startup, its presence in the working directory creates `data/homebrew/` and `mnt/sandbox/<titleId>_000/`, which homebrew looks for on `/data/homebrew` and `/mnt/sandbox`; a non-zero `downloadDataSize` also creates `download0/`. Without `param.json`, AnyPS5 reads `app0/sce_sys/param.sfo` (`TITLE`, `TITLE_ID` and `DOWNLOAD_DATA_SIZE`) instead, with the same effect on these directories; without either file, none of them is created. If both are missing or the one read is invalid, metadata calls such as title/window setup can fail with a `param.json` or `param.sfo` error.
 
 Resources can also be packed into `app0.zar` beside `app0/`, a [ZArchive](https://github.com/Exzap/ZArchive) whose root is the `app0/` directory. A file present in `app0/` is read from there. Other files are read from the archive. Keep the executable, `sce_module/` and `sce_sys/` in `app0/`. Directory listings combine loose and archived entries, with loose entries taking precedence when names match. Archive reads work through `sceKernelOpen`/`open`, the read, seek and stat calls on its descriptors, `sceKernelStat`, the APR file reads (`sceKernelAprResolveFilepathsToIds` and the read commands), `fopen` for reading, `access` and `sceNgs2ParseWaveformFile`. Opening an archived file for writing fails. See [technical debt](../dev/debt/libkernel.md) for other limitations. An archive that cannot be opened stops the title at its first file access.
 
@@ -441,6 +441,25 @@ Set `ANYPS5_ASPECT=native` to center the display buffer at its own size when it 
 On Linux, set `ANYPS5_HEADLESS=1` to present without creating a visible Vulkan window. This requires SDL's offscreen video driver and the Vulkan `VK_EXT_headless_surface` extension.
 
 On Linux, the bundled SDL2 requests server-side window decorations when the Wayland compositor advertises xdg-decoration. Compositors without xdg-decoration, including GNOME, use libdecor when it is available. If libdecor fails to configure the window within three seconds, AnyPS5 retries with xdg-shell. The retry can open without decorations, and startup reports an error if the compositor fails to configure that window too. Set `SDL_VIDEO_WAYLAND_ALLOW_LIBDECOR=0` to disable libdecor, `SDL_VIDEO_WAYLAND_PREFER_LIBDECOR=1` to try it first, or `SDL_VIDEODRIVER=x11` to select X11 or XWayland.
+
+### Settings file
+
+Create `anyps5-settings.ini` beside the converted app's executable to keep its display settings, so you do not have to set environment variables at each start:
+
+```ini
+# Fullscreen with FSR upscaling
+ANYPS5_FULLSCREEN=1
+ANYPS5_UPSCALE=fsr
+```
+
+The file accepts `ANYPS5_FULLSCREEN`, `ANYPS5_WINDOW_MODE`, `ANYPS5_WINDOW_SIZE`, `ANYPS5_DISPLAY_INDEX`, `ANYPS5_ASPECT`, `ANYPS5_UPSCALE`, `ANYPS5_FSR_SHARPNESS` and `APS5_OUTPUT_RESOLUTION`, one `NAME=value` per line, each at most once. The values are the same as for the [environment variables](#display-resolution-and-window-size) and the [upscaling settings](#upscaling). `#` or `;` starts a comment. Save the file as UTF-8.
+
+- A variable that is already set in the environment wins over the file.
+- The file is read once, when the app starts, so a change applies at the next start. A program that the app starts inherits the values, so it reports them as already set and does not see an edit made while the app runs.
+- An unknown name, a repeated name, a missing value or any other invalid line stops the app at start with an error that names the file and the line. Values are not checked at that point: a wrong value has the same effect as in the environment variable.
+- `APS5_OUTPUT_RESOLUTION` only sets the display class that the app is told about. The app chooses its own render size and can ignore it.
+
+When the file is loaded, the app writes a line such as `[settings] anyps5-settings.ini: ANYPS5_FULLSCREEN=1 applied, ANYPS5_UPSCALE already set` to standard error, which a `--windows-gui` build started from Explorer writes to `anyps5.log`. If that line is missing, check that the file is beside the executable and that Windows did not save it as `anyps5-settings.ini.txt`.
 
 ### Pausing the display
 
@@ -538,7 +557,28 @@ A title that plays a sound on both a main port and a controller-speaker port kee
 
 ### System fonts
 
-Apps that open the console's system font sets (`sceFontOpenFontSet`) need font files in an `anyps5-fonts/` directory beside the output executable; set `ANYPS5_SYSTEM_FONTS` to use another directory. Files dumped from the console are used under their own names (`SST-Roman.otf`, `SST-Bold.otf`, `SSTJpPro-Regular.otf`, ...). Without them, these openly licensed substitutes are used when present: `NotoSans-{Light,Regular,Medium,Bold}.ttf` and `NotoSans-{LightItalic,Italic,MediumItalic,BoldItalic}.ttf` (Latin and Vietnamese), `NotoSansMono-{Light,Regular,Medium,Bold}.ttf` (typewriter), `NotoSansThai-{Light,Regular,Medium,Bold}.ttf` (Thai), `NotoSansArabic-{Light,Regular,Medium,Bold}.ttf` (Arabic) and `NotoSansCJK-{Light,Regular,Medium,Bold}.ttc` (Japanese, Chinese and Korean). A set that covers several scripts also opens the files of its other scripts (`SSTThai-*.otf`, `SSTArabic-*.otf`, `SSTJpPro-*.otf`, `DFHEI5-SONY.ttf`, `SCEPS4Yoongd-*.otf` or their substitutes) for the characters its main file lacks; a missing one leaves those characters without a glyph. Without either, opening a system font set fails (the log shows `sceFontOpenFontSet` with `file=(none)`), and what happens next depends on the app: some show no text in those fonts, and others stop at start-up because they assert that the open succeeded. The substitutes come from the [Noto project](https://github.com/notofonts/notofonts.github.io) under the SIL Open Font License (the Noto Sans files are in `fonts/NotoSans/full/ttf`, the Arabic ones in `fonts/NotoSansArabic/full/ttf`); copy the files named above into `anyps5-fonts/`. A Linux distribution's Noto package can also be used where it is installed, without copying: point `ANYPS5_SYSTEM_FONTS` at the directory that holds `NotoSans-Regular.ttf` (for example `/usr/share/fonts/noto` from Arch Linux's `noto-fonts`). That directory holds only one package's files, and `ANYPS5_SYSTEM_FONTS` names a single directory: Arch installs the `NotoSansCJK-*.ttc` files from `noto-fonts-cjk` in `/usr/share/fonts/noto-cjk`, so the Japanese, Chinese and Korean sets have no file there. To cover them, link or copy both packages' files into one directory and point `ANYPS5_SYSTEM_FONTS` at it.
+Leave `ANYPS5_SYSTEM_FONTS` unset to enable system font lookup. For each face in a system font set, AnyPS5 first checks `anyps5-fonts/` beside the output executable. It prefers the console file under its original name (such as `SST-Roman.otf`, `SST-Bold.otf` or `SSTJpPro-Regular.otf`), then the matching Noto file.
+
+If neither file is there, AnyPS5 checks specific system fonts such as Arial on Windows and macOS. To use Noto on those platforms, put the files in `anyps5-fonts/` or the directory specified by `ANYPS5_SYSTEM_FONTS`. On Linux, AnyPS5 also searches standard package directories for Noto files when the variable is unset.
+
+Setting `ANYPS5_SYSTEM_FONTS` restricts the search to that directory. It replaces `anyps5-fonts/` and disables the installed font search. AnyPS5 does not search subdirectories.
+
+On Arch Linux, pointing `ANYPS5_SYSTEM_FONTS` at `/usr/share/fonts/noto` from `noto-fonts` leaves out Japanese, Chinese and Korean faces. The `noto-fonts-cjk` package puts them in `/usr/share/fonts/noto-cjk`. Leave the variable unset to search both directories. For a custom directory, link or copy the required files from both packages into it.
+
+The [Noto project](https://github.com/notofonts/notofonts.github.io) distributes these substitutes under the SIL Open Font License. The Latin files are in `fonts/NotoSans/full/ttf` and the Arabic files in `fonts/NotoSansArabic/full/ttf`.
+
+| Script or style | Substitute files |
+| --- | --- |
+| Latin and Vietnamese | `NotoSans-{Light,Regular,Medium,Bold}.ttf` |
+| Italic | `NotoSans-{LightItalic,Italic,MediumItalic,BoldItalic}.ttf` |
+| Typewriter | `NotoSansMono-{Light,Regular,Medium,Bold}.ttf` |
+| Thai | `NotoSansThai-{Light,Regular,Medium,Bold}.ttf` |
+| Arabic | `NotoSansArabic-{Light,Regular,Medium,Bold}.ttf` |
+| Japanese, Chinese and Korean | `NotoSansCJK-{Light,Regular,Medium,Bold}.ttc` |
+
+If `sceFontOpenFontSet` reports `[libSceFont] no file for system font set`, the primary face is missing. Some apps stop at startup. Check the directory and weight. For example, a custom directory with only `NotoSansCJK-Regular.ttc` cannot supply a request for `NotoSansCJK-Light.ttc`.
+
+If the set opens but some characters are missing, check the other scripts in the set. Each may need a separate file such as `SSTThai-*.otf`, `SSTArabic-*.otf`, `SSTJpPro-*.otf`, `DFHEI5-SONY.ttf` or `SCEPS4Yoongd-*.otf`, or its substitute.
 
 ### Host DNS overrides
 
@@ -549,6 +589,8 @@ ANYPS5_DNS_OVERRIDE=api.example.test=192.0.2.10,cdn.example.test=192.0.2.11 ./ap
 ```
 
 An entry whose address is not a dotted IPv4 address with four decimal parts from 0 to 255, or that has no hostname, is ignored and reported once on the console log. The variable is read when the first lookup happens.
+
+Games that draw text through the GNM font backend (`sceFontSelectGraphicsGnm`) need `libSceFontGs.sprx` from your own console in an `anyps5-modules/` directory beside the output executable; set `ANYPS5_SYSTEM_MODULES` to use another directory. AnyPS5 does not ship it: the backend uploads the font shaders compiled into that module. Decrypt the module on your console to a plain ELF (an encrypted SELF is refused) and copy it there under the name `libSceFontGs.sprx`; the supported build is the one from PS4 firmware 10.71. Without it, creating the font graphics service stops the game with an error naming the file it needs.
 
 ### Console language
 
@@ -632,7 +674,9 @@ Set `ANYPS5_MUTE_ON_FOCUS_LOSS=1` to mute the audio while the display window has
 
 The keys work while the display window has focus. Not measured on a real audio device or on a console.
 
-Set `ANYPS5_AUDIO_IN_MUTE_ON_FOCUS_LOSS=1` to return silent microphone samples to the guest while the display window has no focus. AudioIn clears queued SDL samples when focus changes. A default port that recovered from a failed or deferred open starts a fresh capture stream after focus returns. `0` or unset leaves microphone input unchanged; an invalid value stops the app with an error naming the variable.
+Set `ANYPS5_AUDIO_IN_MUTE_ON_FOCUS_LOSS=1` to return silent microphone samples to the guest while the display window has no focus. `sceAudioInGetSilentState` reports the mute meanwhile. AudioIn clears queued SDL samples when focus changes. A default port that recovered from a failed or deferred open starts a fresh capture stream after focus returns. `0` or unset leaves microphone input unchanged; an invalid value stops the app with an error naming the variable.
+
+The mute button of a DualSense mutes the controller's microphone and turns on its orange light; a second press undoes both. While the controller of player 1 is muted, the title also gets silent microphone samples, whichever host microphone it records from, and `sceAudioInGetSilentState` reports the mute. A controller starts unmuted each time it connects. If a muted controller disconnects, the microphone stays silent until a controller connects again. The sound the title plays is not affected. An `SDLButton:misc1` line in [the input mapping](INPUT_MAPPING.md) replaces this: `SDLButton:misc1 = None` turns the mute button off.
 
 ### GPU selection
 
@@ -663,7 +707,7 @@ The report has fixed sections in a fixed order, so two runs on one machine print
 
 The report holds no user names, host names, serial numbers or MAC addresses. Any word that looks like a path (starting with `/` or `~`, containing a backslash or starting with a drive letter) prints as `<path>`, URLs print as `<url>`, MAC addresses as `<redacted>`, and the account name, host name and home directory name are replaced wherever they appear as a whole word. Check the text before posting it anyway, since the values of the variables it lists are printed as set.
 
-When the chosen GPU lacks an extension or a feature the app requires (`VK_KHR_8bit_storage`, `VK_KHR_buffer_device_address`, `VK_KHR_shader_float_controls`, `storageBuffer8BitAccess`, `bufferDeviceAddress`, `shaderInt64`, `shaderSignedZeroInfNanPreserveFloat32`, `vertexPipelineStoresAndAtomics`, `fragmentStoresAndAtomics`, `samplerAnisotropy`, `textureCompressionBC`, `independentBlend`, and `VK_KHR_swapchain` for a window), the start fails with one message that names the GPU, its driver and Vulkan version, lists every missing item, and points to the other Vulkan devices that `ANYPS5_GPU` can select. With `ANYPS5_HOST_REPORT=1` the report is printed first, so a failed start still has it.
+When the chosen GPU lacks an extension or a feature the app requires (`VK_KHR_buffer_device_address`, `VK_KHR_shader_float_controls`, `bufferDeviceAddress`, `shaderInt64`, `shaderSignedZeroInfNanPreserveFloat32`, `vertexPipelineStoresAndAtomics`, `fragmentStoresAndAtomics`, `samplerAnisotropy`, `textureCompressionBC`, `independentBlend`, and `VK_KHR_swapchain` for a window), the start fails with one message that names the GPU, its driver and Vulkan version, lists every missing item, and points to the other Vulkan devices that `ANYPS5_GPU` can select. With `ANYPS5_HOST_REPORT=1` the report is printed first, so a failed start still has it.
 
 ### Profiles
 
@@ -919,13 +963,13 @@ ANYPS5_LOG_FILE=run.log ./app.elf
 Run `python3 tools/bug_report.py --preview` to list the redacted bundle entries and their uncompressed sizes.
 The preview creates no ZIP and prints no file contents.
 
-`python3 tools/bug_report.py` gathers what a bug report needs into one zip file: the run report `anyps5-report.json`, the log, and the input mapping, with your personal details redacted. It also writes `host.txt` with the operating system, machine and Python version, and a `README.txt` that says what was redacted.
+`python3 tools/bug_report.py` gathers what a bug report needs into one zip file: the run report `anyps5-report.json`, the log, the input mapping and the settings file, with your personal details redacted. It also writes `host.txt` with the operating system, machine and Python version, and a `README.txt` that says what was redacted.
 
-- By default it reads `./anyps5-report.json`, the log named by `ANYPS5_LOG_FILE` and the input mapping named by `ANYPS5_INPUT_CONFIG` (or `./anyps5-input.ini`), and writes `bug-report.zip`. Use `--report`, `--log`, `--input-config` and `--out` to choose other files.
+- By default it reads `./anyps5-report.json`, the log named by `ANYPS5_LOG_FILE` and the input mapping named by `ANYPS5_INPUT_CONFIG` (or `./anyps5-input.ini`), and writes `bug-report.zip`. It also includes `./anyps5-settings.ini`, the [settings file](#settings-file), when it exists. Use `--report`, `--log`, `--input-config`, `--settings-file` and `--out` to choose other files.
 - The bundle includes `anyps5-settings.txt` with redacted values for `ANYPS5_*` and `APS5_*` variables set in the environment of the bundling command. Run it with the same settings used to launch the app to record those settings.
 - If the report names a title, the tool looks for `anyps5-input.<TITLEID>.ini` beside the shared mapping, even if the shared file is absent. The bundle includes that title's overrides as `anyps5-input-profile.ini`.
 - Redaction replaces your home directory with `~`, your user and host names with `<user>` and `<host>`, IPv4 addresses with `<ip>`, and controller serials in `ANYPS5_PAD_PLAYER_<n>_SERIAL` and in the connection log with `<serial>`. It matches whole words only, so a user name inside another word is not changed. It does not know other personal details, such as a name typed into a title, a file name that contains your name, or an IPv6 address; open the bundle and check it before you attach it.
-- A missing log or input mapping is left out of the bundle. The run report must be valid JSON. An existing bundle is never overwritten: the command exits with status 1 and names the file.
+- A missing log, input mapping or settings file is left out of the bundle. The run report must be valid JSON. An existing bundle is never overwritten: the command exits with status 1 and names the file.
 
 ### Frame watchdog
 

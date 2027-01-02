@@ -1,0 +1,10 @@
+add_test_executable(agc_tessellation_load_previous_value_tests tests/TessellationLoadPreviousValue.cpp)
+target_link_libraries(agc_tessellation_load_previous_value_tests PRIVATE shader_recompiler_agc_driver libc)
+set_target_properties(agc_tessellation_load_previous_value_tests PROPERTIES CXX_EXTENSIONS OFF)
+configure_windows_unwind(agc_tessellation_load_previous_value_tests)
+add_test(NAME agc_tessellation_load_previous_value COMMAND agc_tessellation_load_previous_value_tests)
+set_tests_properties(agc_tessellation_load_previous_value PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1" TIMEOUT 30 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+if(WIN32)
+    set_tests_properties(agc_tessellation_load_previous_value PROPERTIES ENVIRONMENT_MODIFICATION
+        "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+endif()

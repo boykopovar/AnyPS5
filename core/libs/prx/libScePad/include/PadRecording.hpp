@@ -150,12 +150,15 @@ public:
 
     bool Active() const { return active; }
 
+    void Start(std::uint64_t nowUs) {
+        if (!active || started) return;
+        started = true;
+        startUs = nowUs;
+    }
+
     std::optional<RecordedState> At(std::uint64_t nowUs) {
         if (!active) return std::nullopt;
-        if (!started) {
-            started = true;
-            startUs = nowUs;
-        }
+        Start(nowUs);
         const std::uint64_t elapsed = nowUs > startUs ? (nowUs - startUs) / 1000u : 0;
         const auto next = std::upper_bound(samples.begin(), samples.end(), elapsed,
             [](std::uint64_t time, const RecordedSample& sample) { return time < sample.ms; });

@@ -1,8 +1,10 @@
 #include "prx/libSceIme/include/ModalDialog.hpp"
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <mutex>
+#include <optional>
 
 namespace {
 
@@ -43,6 +45,7 @@ struct Session {
 
 std::mutex g_mutex;
 Session g_session;
+std::array<std::optional<std::size_t>, ModalDialogOwnerPsnNotice + 1> g_answers;
 std::atomic<bool> g_presenter{false};
 std::atomic<std::uint32_t> g_showTimeout{ModalDialogShowTimeoutMilliseconds};
 
@@ -109,6 +112,10 @@ bool ModalDialogOpen_nid_postfix(const ModalDialogRequest& request) {
     std::lock_guard lock(g_mutex);
     Expire(g_session);
     if (g_session.state == ModalDialogState::Showing) return false;
+    if (g_session.state == ModalDialogState::Answered && g_session.owner != ModalDialogAnyOwner && g_session.owner < g_answers.size()) {
+        g_answers[g_session.owner] = g_session.chosen;
+    }
+    if (request.owner < g_answers.size()) g_answers[request.owner].reset();
     g_session = Session{};
     g_session.owner = request.owner;
     g_session.request = request;
@@ -122,6 +129,10 @@ ModalDialogState ModalDialogPoll_nid_postfix(std::size_t& chosen, std::uint32_t 
     std::lock_guard lock(g_mutex);
     Expire(g_session);
     if (!OwnedBy(g_session, owner)) {
+        if (owner < g_answers.size() && g_answers[owner]) {
+            chosen = *g_answers[owner];
+            return ModalDialogState::Answered;
+        }
         chosen = ModalDialogNoButton;
         return ModalDialogState::Idle;
     }
@@ -136,6 +147,8 @@ void ModalDialogClose_nid_postfix(std::uint32_t owner) {
 
 void ModalDialogReset_nid_postfix(std::uint32_t owner) {
     std::lock_guard lock(g_mutex);
+    if (owner == ModalDialogAnyOwner) g_answers = {};
+    else if (owner < g_answers.size()) g_answers[owner].reset();
     if (OwnedBy(g_session, owner)) g_session = Session{};
 }
 
