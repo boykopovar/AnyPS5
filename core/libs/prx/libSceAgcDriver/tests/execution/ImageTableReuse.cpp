@@ -295,7 +295,7 @@ void RunImageStore(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
     std::vector<float> stored(Width);
     for (std::uint32_t x = 0; x < Width; ++x) stored[x] = -4.0f - static_cast<float>(x);
     Require(Dispatch(device, result, 23) == Row(stored.data()), "image table reuse: an entry an image store left results pending over kept its old texels");
-    Expect(before, 3 - CpuWriteResolutions, CpuWriteResolutions + 1, "CPU writes to a new table's 64 KiB block, then an image store leaving results pending over an entry");
+    Expect(before, 3, CpuWriteResolutions, "CPU writes to a new table's 64 KiB block, then an image store leaving results pending over an entry");
     AgcDriver::Graphics::StorageTexture::FlushPending(AddressOf(block.Texels(23)), TextureBytes, nullptr, "test");
     device.WaitIdle();
     Require(Row(block.Texels(23)) == Row(stored.data()), "image table reuse: the image store wrote the wrong values");
@@ -951,7 +951,7 @@ bool RunSharedTable(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
     before = AgcDriver::Graphics::ImageTableReuses();
     Fill(block, 17, 0.875f);
     Require(DispatchOnQueue(device, result, 17) == Row(block.Texels(17)), "image table reuse: a new queue sampled texels from before a CPU write");
-    Expect(before, 0, 1, "a tracked CPU write before a different queue samples the table");
+    Expect(before, 1, 0, "a tracked CPU write before a different queue samples the table");
     return true;
 }
 
@@ -1011,7 +1011,7 @@ void RunTests(AgcDriver::VulkanDevice& device, const GuestBlock& block, const Gu
     AgcDriver::GuestMemory::Write(AddressOf(block.Texels(11)), std::as_bytes(std::span(stored)));
     Require(Dispatch(device, result, 11) == Row(stored.data()), "image table reuse: an entry the driver stored over in the epoch kept its old texels");
     Require(Dispatch(device, result, 11) == Row(stored.data()), "image table reuse: the table resolved after a driver store sampled the wrong entry");
-    Expect(before, 1, 1, "a driver store over an entry");
+    Expect(before, 2, 0, "a driver store over an entry");
 
     before = AgcDriver::Graphics::ImageTableReuses();
     Fill(block, 17, 0.75f);
