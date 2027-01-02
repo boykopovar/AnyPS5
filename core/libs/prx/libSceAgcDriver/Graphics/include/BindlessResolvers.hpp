@@ -32,6 +32,7 @@ public:
     BindlessPrepared Prepare(const DeviceImageKeys::Key& key) override;
     BindlessResolution Commit(const BindlessPrepared& prepared) override;
     bool Current(const BindlessResolution& resolution) override;
+    std::shared_ptr<void> CachedBacking(const BindlessResolution& resolution, const void* allocation) override;
     void ScanProducers(std::span<BindlessProducerQuery> queries) override;
     std::optional<std::uint64_t> ProducerSerial() override;
     std::optional<std::uint64_t> LookupSerial() override;

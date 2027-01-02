@@ -101,6 +101,7 @@ void RecordGraphicsPipeline(const GraphicsPipelineRecipe& recipe, std::span<cons
 void RecordComputePipeline(const ShaderRecompiler::RecompileResult& shader, bool pushConstants);
 using SetPipelineInputGeneration = std::function<void(std::uint64_t)>;
 [[nodiscard]] bool RunOnPipelineJournalWriter(std::function<void(const SetPipelineInputGeneration&)> work, std::size_t bytes);
+[[nodiscard]] bool BindPipelineJournal(std::uint64_t deviceFingerprint);
 void FlushPipelineJournal();
 void FlushPipelineJournalAtShutdown(std::chrono::milliseconds timeout = std::chrono::seconds(60));
 struct JournalPipelineRecipes {

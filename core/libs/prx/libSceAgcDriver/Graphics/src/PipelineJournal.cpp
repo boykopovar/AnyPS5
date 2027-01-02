@@ -884,17 +884,16 @@ public:
             inputWork = true;
             constexpr std::size_t MaxInputBytes = std::size_t{64} << 20u;
             if (bytes > MaxInputBytes - queuedInputBytes) {
-                ++failedInputJobs;
-                failedInputWithoutGeneration = true;
-                if (lastInputGeneration) {
-                    try {
-                        failedInputGenerations.insert(*lastInputGeneration);
-                    } catch (const std::bad_alloc&) {
-                    }
-                }
+                loseInput();
+                return false;
+            }
+            auto use = sharedUse();
+            if (!use) {
+                loseInput();
                 return false;
             }
             Pending pending;
+            pending.use = std::move(use);
             pending.input = std::move(work);
             pending.inputBytes = bytes;
             queue.push_back(std::move(pending));
@@ -995,6 +994,7 @@ private:
         std::vector<PendingModule> modules;
         std::vector<std::byte> payload;
         std::function<void(const SetPipelineInputGeneration&)> input;
+        std::shared_ptr<PipelineJournalUse> use;
         std::size_t inputBytes = 0;
     };
 
@@ -1166,9 +1166,29 @@ private:
         return indexLocked();
     }
 
+    std::shared_ptr<PipelineJournalUse> sharedUse() {
+        auto use = writerUse.lock();
+        if (!use) {
+            use = PipelineJournalUse::TryAcquire(path.parent_path(), PipelineJournalUse::Mode::Shared);
+            writerUse = use;
+        }
+        return use;
+    }
+
+    void loseInput() {
+        ++failedInputJobs;
+        failedInputWithoutGeneration = true;
+        if (!lastInputGeneration) return;
+        try {
+            failedInputGenerations.insert(*lastInputGeneration);
+        } catch (const std::bad_alloc&) {
+        }
+    }
+
     void enqueue(Pending pending) {
         {
             std::lock_guard lock(mutex);
+            pending.use = sharedUse();
             queue.push_back(std::move(pending));
         }
         wake.notify_one();
@@ -1227,6 +1247,7 @@ private:
                 }
                 activeInputGeneration.reset();
                 pending.input = {};
+                pending.use.reset();
                 queuedInputBytes -= pending.inputBytes;
                 writing = false;
                 if (queue.empty()) idle.notify_all();
@@ -1478,6 +1499,7 @@ private:
     std::condition_variable wake;
     std::condition_variable idle;
     std::deque<Pending> queue;
+    std::weak_ptr<PipelineJournalUse> writerUse;
     std::size_t queuedInputBytes = 0;
     std::size_t pendingInputJobs = 0;
     std::size_t failedInputJobs = 0;
@@ -1701,7 +1723,7 @@ private:
             }
             const Held held(module->second.moduleBytes);
             const auto result = readModule(module->first, module->second);
-            if (result == nullptr || !servesHeap(*result)) {
+            if (result == nullptr || (!hooks.computeOnly && !servesHeap(*result))) {
                 counters.rejected.fetch_add(1, std::memory_order_relaxed);
                 outcome("rejected", result == nullptr ? "(module unreadable)" : "(no bindless heap)");
                 return;
@@ -2134,6 +2156,10 @@ void RecordComputePipeline(const ShaderRecompiler::RecompileResult& shader, bool
 
 bool RunOnPipelineJournalWriter(std::function<void(const SetPipelineInputGeneration&)> work, std::size_t bytes) {
     return Journal::Instance().Run(std::move(work), bytes);
+}
+
+bool BindPipelineJournal(std::uint64_t deviceFingerprint) {
+    return PipelineJournalEnabled() && Journal::Instance().Bind(deviceFingerprint);
 }
 
 void FlushPipelineJournal() {

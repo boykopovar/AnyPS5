@@ -45,6 +45,7 @@ class StorageImageFormatCache;
 class CommandState;
 class DescriptorCache;
 class BindlessTable;
+class DescriptorHeap;
 class TextureService;
 class SamplerCache;
 class ShaderResources;
@@ -419,6 +420,7 @@ struct Context {
     Buffer* shaderSampleCounter = nullptr;
     const PlaceholderImages* placeholderImages = nullptr;
     BindlessTable* bindlessTable = nullptr;
+    DescriptorHeap* descriptorHeap = nullptr;
     TextureService* textureService = nullptr;
     bool viewportIndexLayer = false;
     bool demoteToHelperInvocation = false;
