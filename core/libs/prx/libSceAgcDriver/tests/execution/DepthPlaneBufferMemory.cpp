@@ -108,12 +108,12 @@ void* AllocateWatched(std::size_t bytes, std::size_t mappings = 1) {
 
 std::uint32_t AwaitedStores = 0;
 
-std::array<std::uint32_t, LoadThreads> RunRow(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, std::uint64_t address, std::uint32_t width, std::uint32_t height, std::uint32_t swizzle, std::uint32_t format, std::uint32_t layer, std::uint32_t row = 0, bool awaitsQueuedReads = false, std::uint32_t pitch = 0) {
+std::array<std::uint32_t, LoadThreads> RunRow(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, std::uint64_t address, std::uint32_t width, std::uint32_t height, std::uint32_t swizzle, std::uint32_t format, std::uint32_t layer, std::uint32_t row = 0, bool awaitsQueuedReads = false, std::uint32_t pitch = 0, std::uint32_t mips = 1) {
     alignas(256) static std::array<std::uint32_t, LoadThreads> output{};
     std::vector<std::uint32_t> userData(16, 0u);
     const auto out = reinterpret_cast<std::uintptr_t>(output.data());
     const std::array<std::uint32_t, 4> buffer{static_cast<std::uint32_t>(out), static_cast<std::uint32_t>((out >> 32u) & 0xffffu), static_cast<std::uint32_t>(sizeof(output)), 0x31016facu};
-    const std::array<std::uint32_t, 8> texture{static_cast<std::uint32_t>(address >> 8u), static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (format << 20u) | (((width - 1u) & 3u) << 30u), ((width - 1u) >> 2u) | ((height - 1u) << 14u), 0xfacu | (swizzle << 20u) | ((layer != 0u ? 13u : 9u) << 28u), pitch != 0u ? pitch - 1u : layer | (layer << 16u), 0u, 0u, 0u};
+    const std::array<std::uint32_t, 8> texture{static_cast<std::uint32_t>(address >> 8u), static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (format << 20u) | (((width - 1u) & 3u) << 30u), ((width - 1u) >> 2u) | ((height - 1u) << 14u), 0xfacu | ((mips - 1u) << 16u) | (swizzle << 20u) | ((layer != 0u ? 13u : 9u) << 28u), pitch != 0u ? pitch - 1u : layer | (layer << 16u), (mips - 1u) << 4u, 0u, 0u};
     std::copy(buffer.begin(), buffer.end(), userData.begin());
     std::copy(texture.begin(), texture.end(), userData.begin() + 4);
     userData[13] = row;
@@ -1143,6 +1143,19 @@ void UseHeldImageThroughOtherFormats(AgcDriver::VulkanDevice& device) {
     Require(stored == 3 * static_cast<std::ptrdiff_t>(LoadThreads), "memory holds " + std::to_string(stored) + " of " + std::to_string(3 * LoadThreads) + " texels stored through other formats");
 }
 
+void LoadHeldImageWithFewerMips(AgcDriver::VulkanDevice& device) {
+    constexpr std::uint32_t swizzle = 27;
+    auto* memory = static_cast<float*>(AllocateWatched(Block));
+    std::fill_n(memory, Block / sizeof(float), 0.25f);
+    const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(memory));
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const QueuedRead queued(address, Block);
+    const auto awaited = AwaitedStores;
+    static_cast<void>(RunRow(device, StoreDepthCode, address, 64u, 64u, swizzle, 22u, 0u, 5u, true, 0u, 3u));
+    Require(RowHolds(RunRow(device, LoadCode, address, 64u, 64u, swizzle, 22u, 0u, 5u, true, 0u, 2u), 1.0f), "a load through two of three mips does not see the store behind a queued read");
+    Require(AwaitedStores == awaited, "a load through two of the three mips of a storage image waited for a queued read");
+}
+
 void ScanNamesNewestPendingImage(AgcDriver::VulkanDevice& device) {
     constexpr std::uint32_t swizzle = 27;
     constexpr std::size_t bytes = 4u * Block;
@@ -1465,6 +1478,7 @@ int main(int argc, char** argv) {
         }
         for (const auto& order : RowOrders()) KeepRowsOfEveryImage(*device, order);
         UseHeldImageThroughOtherFormats(*device);
+        LoadHeldImageWithFewerMips(*device);
         ScanNamesNewestPendingImage(*device);
         if (std::getenv("APS5_NO_HOST_IMPORT") != nullptr) {
             for (const std::uint32_t slice : {0u, 1u}) {
