@@ -156,7 +156,8 @@ ConvertedExecutable Convert(const Cli::Args& args, const std::string& inputPath,
     options.ToRosetta = args.toRosetta;
     options.ToRosettaReportHostFeatures = args.toRosettaReportHostFeatures;
     options.ToAvx = args.toAvx;
-    options.FrameRedZone = args.frameRedZone;
+    options.FrameRedZone = args.FramesRedZone();
+    options.RequireRedZoneBounds = args.frameRedZone;
     options.SkipSyscallCheck = args.skipSyscallCheck;
     options.TrapSdkSyscallStubs = args.trapSdkSyscallStubs;
     options.FunctionSymbolRoots = args.functionSymbolRoots;

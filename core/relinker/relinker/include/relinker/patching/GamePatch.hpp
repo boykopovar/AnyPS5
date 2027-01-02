@@ -86,6 +86,7 @@ struct WriterSites {
     std::span<const std::uint8_t> RelaData;
     std::span<const std::uint8_t> RelaPltData;
     std::span<const Codegen::TrampolineSite> RedZoneSites = {};
+    bool RedZoneDefault = false;
 };
 
 enum class VerifyStatus { Applicable, Applied, NotChecked, Mismatch };

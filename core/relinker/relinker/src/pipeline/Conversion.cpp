@@ -151,9 +151,9 @@ ConversionOutput Conversion::Convert(ConversionInput input, const ConversionOpti
     RedZoneCoverage redZoneCoverage;
     if (options.FrameRedZone) {
         const auto headers = Relinker::ElfReader(sourceBytes).ReadProgramHeaders();
-        FrameImageRedZone(sourceBytes, headers, tables, trampolines, redZoneCoverage, [&](std::string_view text) { inputProgress.Message(text); }, Io::Utf8Path(input.InputPath.filename()), true);
+        FrameImageRedZone(sourceBytes, headers, tables, trampolines, redZoneCoverage, [&](std::string_view text) { inputProgress.Message(text); }, Io::Utf8Path(input.InputPath.filename()), options.RequireRedZoneBounds, options.RequireRedZoneBounds);
     }
-    GamePatch::CheckOverlaps(options.TargetName, patchedRanges, {.RelinkPatches = result.Patches, .RelaData = result.DynamicSection.RelaData, .RelaPltData = result.DynamicSection.RelaPltData, .RedZoneSites = std::span<const Codegen::TrampolineSite>(trampolines).subspan(intelSites)});
+    GamePatch::CheckOverlaps(options.TargetName, patchedRanges, {.RelinkPatches = result.Patches, .RelaData = result.DynamicSection.RelaData, .RelaPltData = result.DynamicSection.RelaPltData, .RedZoneSites = std::span<const Codegen::TrampolineSite>(trampolines).subspan(intelSites), .RedZoneDefault = !options.RequireRedZoneBounds});
 
     if (!options.Patches.empty()) {
         for (auto& module : input.Modules) {
@@ -168,7 +168,7 @@ ConversionOutput Conversion::Convert(ConversionInput input, const ConversionOpti
 
     std::vector<Relinker::GuestArtifact> guestArtifacts;
     if (!input.Modules.empty() || !input.UnavailableModules.empty()) {
-        guestArtifacts = Relinker::GuestModuleBuilder().Build(input.InputPath, input.OutputPath, result.DynamicSection, windows, macos, options.ToIntel, Codegen::Amd64OnlyTargetFor(options.ToRosetta, options.ToAvx), *syscallScanner, options.LazyBinding, options.OmitUnavailableDependencies, options.RunPath, options.ExcludedModules, input.ModuleRoot, input.RuntimeDirectories, std::move(input.Modules), inputProgress, options.FunctionSymbolRoots, options.ExecutableModules, options.ToRosettaReportHostFeatures, input.UnavailableModules, options.FrameRedZone ? &redZoneCoverage : nullptr);
+        guestArtifacts = Relinker::GuestModuleBuilder().Build(input.InputPath, input.OutputPath, result.DynamicSection, windows, macos, options.ToIntel, Codegen::Amd64OnlyTargetFor(options.ToRosetta, options.ToAvx), *syscallScanner, options.LazyBinding, options.OmitUnavailableDependencies, options.RunPath, options.ExcludedModules, input.ModuleRoot, input.RuntimeDirectories, std::move(input.Modules), inputProgress, options.FunctionSymbolRoots, options.ExecutableModules, options.ToRosettaReportHostFeatures, input.UnavailableModules, options.FrameRedZone ? &redZoneCoverage : nullptr, !options.RequireRedZoneBounds);
         for (auto& entry : result.RegistryEntries) {
             if (!entry.Library.empty()) continue;
             const auto module = result.DynamicSection.ImportModules.find(entry.TargetOffset);

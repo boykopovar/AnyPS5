@@ -29,7 +29,9 @@ const char* Usage() {
            "                                 ones.\n"
            "  --to-avx                       Convert as --to-intel and lower BMI1, BMI2, LZCNT, MOVBE, CLWB and RDPID for\n"
            "                                 CPUs with AVX but without AVX2. Implies --to-intel. Requires --macos.\n"
-           "  --frame-red-zone               Windows: give leaf functions a frame so an exception on a guest thread can unwind.\n"
+           "  --frame-red-zone               Windows: give leaf functions a frame so an exception on a guest thread can unwind,\n"
+           "                                 and stop when the executable has no function bounds. Framing is on by default.\n"
+           "  --no-frame-red-zone            Windows: leave the red zone unframed.\n"
            "  --rpath <path>                 System library search path. Default: $ORIGIN/libs.\n"
            "  --omit-unavailable-dependencies Linux: leave out a module dependency that no module provides, no import uses\n"
            "                                 and no run path directory holds at conversion time.\n"
@@ -82,7 +84,7 @@ namespace {
 constexpr std::string_view kVerifyRejectedOptions[] = {
     "--dry-run", "--dry-run-json",
     "--windows", "--macos", "--windows-gui", "--windows-diagnostics", "--windows-fixed-base", "--trace-imports", "--linux-fixed-base", "--linux-page-zero-alias", "--macos-fixed-base",
-    "--to-intel", "--to-rosetta", "--to-avx", "--frame-red-zone", "--skip-syscall-check", "--trap-sdk-syscall-stubs", "--function-symbol-roots", "unused-filter=",
+    "--to-intel", "--to-rosetta", "--to-avx", "--frame-red-zone", "--no-frame-red-zone", "--skip-syscall-check", "--trap-sdk-syscall-stubs", "--function-symbol-roots", "unused-filter=",
     "--rosetta-report-host-features",
     "--rpath", "--registry", "--omit-unavailable-dependencies", "--executable-module", "--lazy-binding", "--autorun", "--patches", "--no-patches",
 };
@@ -189,6 +191,8 @@ Args ParseArgs(int argc, char* argv[]) {
             args.toIntel = true;
         } else if (arg == "--frame-red-zone") {
             args.frameRedZone = true;
+        } else if (arg == "--no-frame-red-zone") {
+            args.noFrameRedZone = true;
         } else if (arg == "--to-rosetta") {
             args.toRosetta = true;
             args.toIntel = true;
@@ -297,6 +301,10 @@ Args ParseArgs(int argc, char* argv[]) {
         throw std::runtime_error("--windows-diagnostics requires --windows");
     if (args.frameRedZone && !args.toWindows)
         throw std::runtime_error("--frame-red-zone requires --windows");
+    if (args.noFrameRedZone && !args.toWindows)
+        throw std::runtime_error("--no-frame-red-zone requires --windows");
+    if (args.frameRedZone && args.noFrameRedZone)
+        throw std::runtime_error("--frame-red-zone conflicts with --no-frame-red-zone");
 
     if (args.windowsGui && !args.toWindows)
         throw std::runtime_error("--windows-gui requires --windows");

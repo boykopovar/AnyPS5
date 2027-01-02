@@ -4,6 +4,7 @@
 #include <relinker/patching/GamePatch.hpp>
 #include <relinker/parsing/ElfReader.hpp>
 #include <io/BufferUtils.hpp>
+#include <codegen/CodegenException.hpp>
 #include <algorithm>
 #include <array>
 #include <iostream>
@@ -572,9 +573,56 @@ void framedLeafPatches() {
     options.Patches = {entry("custom-name.bin", 0x1010, {0xcc}, {0x90})};
     require(converter.Convert(conversionInput(executable), options).AppliedPatches.size() == 1, "a patch outside the framed leaf was not applied");
     options.Patches = {entry("custom-name.bin", 0x1049, {0xf0}, {0xe8})};
-    rejects([&] { converter.Convert(conversionInput(executable), options); }, "overlaps red-zone moved displacement at off=0x1049 length 1");
+    rejects([&] { converter.Convert(conversionInput(executable), options); }, "overlaps red-zone moved displacement at off=0x1049 length 1; convert with --no-frame-red-zone to keep this patch");
     options.Patches = {entry("custom-name.bin", 0x104c, {0x04}, {0x0c})};
-    rejects([&] { converter.Convert(conversionInput(executable), options); }, "overlaps red-zone frame site at off=0x104a length 9");
+    rejects([&] { converter.Convert(conversionInput(executable), options); }, "overlaps red-zone frame site at off=0x104a length 9; convert with --no-frame-red-zone to keep this patch");
+    options.RequireRedZoneBounds = true;
+    const auto rejectsWithoutOptOut = [&](const std::string& fragment) {
+        try {
+            converter.Convert(conversionInput(executable), options);
+        } catch (const Domain::RelinkerException& error) {
+            const std::string message(error.what());
+            require(message.find(fragment) != std::string::npos, "wrong error, expected `" + fragment + "` in: " + message);
+            require(message.find("--no-frame-red-zone") == std::string::npos, "explicit framing suggested --no-frame-red-zone: " + message);
+            return;
+        }
+        throw std::runtime_error("accepted: expected `" + fragment + "`");
+    };
+    options.Patches = {entry("custom-name.bin", 0x1049, {0xf0}, {0xe8})};
+    rejectsWithoutOptOut("overlaps red-zone moved displacement at off=0x1049 length 1");
+    options.Patches = {entry("custom-name.bin", 0x104c, {0x04}, {0x0c})};
+    rejectsWithoutOptOut("overlaps red-zone frame site at off=0x104a length 9");
+    auto moduleInput = conversionInput(executable);
+    moduleInput.Modules.front().Bytes = framedLeafFixture();
+    options.RequireRedZoneBounds = false;
+    options.Patches = {entry("sce_module/plugin.prx", 0x104c, {0x04}, {0x0c})};
+    rejects([&] { converter.Convert(moduleInput, options); }, "overlaps red-zone frame site at off=0x104a length 9; convert with --no-frame-red-zone to keep this patch");
+    options.RequireRedZoneBounds = true;
+    try {
+        converter.Convert(moduleInput, options);
+        throw std::runtime_error("accepted module overlap with explicit framing");
+    } catch (const Domain::RelinkerException& error) {
+        const std::string message(error.what());
+        require(message.find("overlaps red-zone frame site at off=0x104a length 9") != std::string::npos, "wrong module error: " + message);
+        require(message.find("--no-frame-red-zone") == std::string::npos, "explicit module framing suggested --no-frame-red-zone: " + message);
+    }
+    options.Patches.clear();
+    moduleInput.Modules.front().Bytes = unwindRangeFixture({{0x1200, 0x120f}, {0x1205, 0x1206}});
+    options.RequireRedZoneBounds = false;
+    progress.Messages.clear();
+    converter.Convert(moduleInput, options);
+    require(progress.Messages.find("is not framed: ") != std::string::npos && progress.Messages.find("Instruction truncated after prefixes") != std::string::npos, "default framing did not skip undecodable bundled module: " + progress.Messages);
+    options.RequireRedZoneBounds = true;
+    try {
+        converter.Convert(moduleInput, options);
+        throw std::runtime_error("accepted undecodable bundled module with explicit framing");
+    } catch (const Codegen::CodegenException& error) {
+        require(std::string(error.what()).find("Instruction truncated after prefixes") != std::string::npos, std::string("wrong module decode error: ") + error.what());
+    }
+    moduleInput.Modules.front().Bytes = conversionFixture();
+    progress.Messages.clear();
+    converter.Convert(moduleInput, options);
+    require(progress.Messages.find("has no function bounds in .eh_frame and is not framed") != std::string::npos, "explicit framing rejected bundled module without .eh_frame: " + progress.Messages);
 }
 
 void targets() {

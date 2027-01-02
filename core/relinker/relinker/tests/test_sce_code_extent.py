@@ -301,6 +301,12 @@ def red_zone_fixture(switch=False, gap_data=False, decodable_tail=False):
     return image, plt
 
 
+def undecodable_red_zone_fixture():
+    image, plt = fixture(functions=[(FUNCTION, FUNCTION_SIZE), (FUNCTION + 1, 1)])
+    image[FUNCTION:FUNCTION + 6] = b"\xb8\x64\x00\x00\x00\xc3"
+    return image, plt
+
+
 def red_zone_framed(functions):
     return ("Red-zone framing: %d functions, 1 leaf functions keep values below RSP, 1 framed (1 without a frame pointer, "
             "1 rsp operands moved, 2 in 1 operand stubs; 1 exits)" % functions)
@@ -443,8 +449,16 @@ def main():
             run(relinker, work, "sce-red-zone-" + name, red_zone_fixture(switch, gap_data), flags=["--windows", "--frame-red-zone"],
                 expected_output=red_zone_framed(2 if switch or gap_data else 1))
             assert red_zone_record(work / ("sce-red-zone-" + name + ".out")) == (1, 0, 0), name
-        run(relinker, work, "sce-red-zone-without-framing", red_zone_fixture(False, False), flags=["--windows"])
+        run(relinker, work, "sce-red-zone-by-default", red_zone_fixture(False, False), flags=["--windows"],
+            expected_output=red_zone_framed(1))
+        assert red_zone_record(work / "sce-red-zone-by-default.out") == (1, 0, 0)
+        run(relinker, work, "sce-red-zone-without-framing", red_zone_fixture(False, False), flags=["--windows", "--no-frame-red-zone"])
         assert red_zone_record(work / "sce-red-zone-without-framing.out") is None
+        run(relinker, work, "sce-red-zone-undecodable-default", undecodable_red_zone_fixture(), flags=["--windows"],
+            expected_output="is not framed")
+        assert red_zone_record(work / "sce-red-zone-undecodable-default.out") == (0, 0, 1)
+        run(relinker, work, "sce-red-zone-undecodable-required", undecodable_red_zone_fixture(),
+            "Instruction truncated after prefixes", flags=["--windows", "--frame-red-zone"])
         run(relinker, work, "sce-red-zone-jump-table-to-intel", red_zone_fixture(switch=True, decodable_tail=True),
             flags=["--windows", "--to-intel", "--frame-red-zone"],
             expected_output=red_zone_framed(2))

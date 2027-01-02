@@ -599,13 +599,20 @@ std::vector<Domain::CodeRange> PatchedCode(const std::vector<PatchedRange>& patc
 
 void CheckOverlaps(const std::string& target, const std::vector<PatchedRange>& patched, const WriterSites& writers) {
     if (patched.empty()) return;
-    std::vector<WriterRange> sites;
+    struct SiteRange {
+        std::uint64_t Offset;
+        std::uint64_t Length;
+        std::string Writer;
+        std::string Suffix;
+    };
+    const std::string redZoneSuffix = writers.RedZoneDefault ? "; convert with --no-frame-red-zone to keep this patch" : "";
+    std::vector<SiteRange> sites;
     for (const auto& report : writers.Reports)
-        if (report.Lowering != Codegen::Amd64OnlyLowering::Kept) sites.push_back({report.Offset, report.OriginalLength, "Intel in-place report"});
-    for (const auto& site : writers.Trampolines) sites.push_back({site.Offset, site.Length, "Intel trampoline site"});
-    for (const auto& patch : writers.RelinkPatches) sites.push_back({patch.Offset, patch.Bytes.size(), "relinker patch"});
-    sites.insert(sites.end(), writers.Traps.begin(), writers.Traps.end());
-    for (const auto& site : writers.RedZoneSites) sites.push_back({site.Offset, site.Length, site.InPlace ? "red-zone moved displacement" : "red-zone frame site"});
+        if (report.Lowering != Codegen::Amd64OnlyLowering::Kept) sites.push_back({report.Offset, report.OriginalLength, "Intel in-place report", {}});
+    for (const auto& site : writers.Trampolines) sites.push_back({site.Offset, site.Length, "Intel trampoline site", {}});
+    for (const auto& patch : writers.RelinkPatches) sites.push_back({patch.Offset, patch.Bytes.size(), "relinker patch", {}});
+    for (const auto& trap : writers.Traps) sites.push_back({trap.Offset, trap.Length, trap.Writer, {}});
+    for (const auto& site : writers.RedZoneSites) sites.push_back({site.Offset, site.Length, site.InPlace ? "red-zone moved displacement" : "red-zone frame site", redZoneSuffix});
     const auto relaViolation = [&](const std::span<const std::uint8_t> table, const char* name, const PatchedRange& range) {
         for (std::size_t position = 0; position + 24 <= table.size(); position += 24) {
             std::uint64_t relocation = 0;
@@ -624,7 +631,7 @@ void CheckOverlaps(const std::string& target, const std::vector<PatchedRange>& p
     for (const auto& range : patched)
         for (const auto& site : sites)
             if (Overlaps(range.Offset, range.Length, site.Offset, site.Length))
-                throw Domain::RelinkerException("patch " + target + " va=" + HexValue(range.VirtualAddress) + " off=" + HexValue(range.Offset) + " overlaps " + site.Writer + " at off=" + HexValue(site.Offset) + " length " + std::to_string(site.Length), range.Offset);
+                throw Domain::RelinkerException("patch " + target + " va=" + HexValue(range.VirtualAddress) + " off=" + HexValue(range.Offset) + " overlaps " + site.Writer + " at off=" + HexValue(site.Offset) + " length " + std::to_string(site.Length) + site.Suffix, range.Offset);
 }
 
 void MatchTargets(const std::vector<PatchEntry>& entries, const std::vector<std::string>& targetNames) {
