@@ -1492,6 +1492,14 @@ bool WithoutLocalAddress(const Socket& socket) {
     socklen_t size = sizeof(name);
     return ::getsockname(socket.value, reinterpret_cast<sockaddr*>(&name), &size) != 0 && WSAGetLastError() == WSAEINVAL;
 }
+bool InternetStream(const Socket& socket) {
+    return socket.type == 1 && (socket.family == 2 || socket.family == 28);
+}
+bool StreamEstablished(const Socket& socket) {
+    DWORD seconds = 0;
+    int size = sizeof(seconds);
+    return ::getsockopt(socket.value, SOL_SOCKET, SO_CONNECT_TIME, reinterpret_cast<char*>(&seconds), &size) != 0 || seconds != GuestSockets::NeverConnected;
+}
 bool ReceiveWouldBlock(const Socket& socket) {
     if (socket.type == 1) return PeerConnected(socket);
     if (InternetDatagram(socket)) return true;
@@ -1567,22 +1575,27 @@ int WaitForTransfer(Socket& socket, bool send, int flags, int receiver = -1, boo
     }
 #ifdef _WIN32
     const bool watched = receiver >= 0 && ReceiveWouldBlock(socket);
+    const bool stoppable = send && InternetStream(socket);
 #elif defined(__APPLE__)
     const bool watched = receiver >= 0 && socket.type == 2 && !PeerConnected(socket) && !ReadableNow(socket);
 #else
     static_cast<void>(receiver);
     constexpr bool watched = false;
 #endif
+#ifndef _WIN32
+    constexpr bool stoppable = false;
+#endif
 #ifdef __linux__
     if (timeout == 0 && !remainder && (send || socket.type == 1)) return 0;
 #else
-    if (timeout == 0 && !watched && !remainder) return 0;
+    if (timeout == 0 && !watched && !remainder && !stoppable) return 0;
 #endif
     const ReadWatch watch(watched ? std::vector<int>{receiver} : std::vector<int>{});
     const auto deadline = started + std::chrono::seconds(timeout >> 32) +
         std::chrono::nanoseconds((static_cast<std::int64_t>(static_cast<std::uint32_t>(timeout)) * 1000000000) >> 32);
     for (;;) {
         if (watched && ReceiveEnded(socket)) return 0;
+        if (stoppable && (socket.shutdownFlags.load() & KernelSocketPoll::SendShut) != 0) return 0;
         int milliseconds = -1;
         if (timeout != 0) {
             const auto left = deadline - std::chrono::steady_clock::now();
@@ -1600,6 +1613,7 @@ int WaitForTransfer(Socket& socket, bool send, int flags, int receiver = -1, boo
         if (milliseconds < 0 || milliseconds > SocketCloseCheckMilliseconds) milliseconds = SocketCloseCheckMilliseconds;
         const int ready = WSAPoll(entries, watched ? 2 : 1, milliseconds);
         if (ready < 0 || entries[0].revents != 0) return 0;
+        if (stoppable && !StreamEstablished(socket)) return 0;
         if (entries[1].revents != 0) DrainWaker(entries[1].fd);
         if (TimedWait::ReapDeliveryDrain() && remainder) return 4;
 #else
@@ -3270,7 +3284,8 @@ static std::int64_t SendWithoutSignal(int descriptor, const void* buffer, std::u
     if (socket->type == 1 && PairPeerGone(*socket)) return Fail(32);
     if (const int refused = SequencedRoom(*socket, length, flags)) return Fail(refused);
 #endif
-    if (const int waited = WaitForTransfer(*socket, true, flags)) return Fail(waited);
+    const bool sendsNothing = socket->type == 1 && length == 0;
+    if (const int waited = sendsNothing ? 0 : WaitForTransfer(*socket, true, flags)) return Fail(waited);
 #ifdef _WIN32
     if (SourceFaults(buffer, length)) return Fail(14);
     const auto result = LedgerSend(*socket, static_cast<const char*>(buffer), static_cast<int>(length), SocketSendFlags(*socket, flags), flags);
@@ -3582,13 +3597,14 @@ static std::int64_t SendToWithoutSignal(int descriptor, const void* buffer, std:
     }
     const bool paired = address && socket->family == GuestUnix && (socket->type != 2 || sendShut || !socket->peer.expired());
     if (paired && socket->type == 2 && !sendShut) return Fail(56);
+    if (!address && addressLength != 0) return Fail(22);
 #ifdef _WIN32
     if (const int refused = SequencedRoom(*socket, length, flags)) return Fail(refused);
 #endif
-    if (const int waited = WaitForTransfer(*socket, true, flags)) return Fail(waited);
+    const bool sendsNothing = socket->type == 1 && length == 0;
+    if (const int waited = sendsNothing ? 0 : WaitForTransfer(*socket, true, flags)) return Fail(waited);
     int result;
     if (!address || paired || (socket->type == 1 && PeerConnected(*socket))) {
-        if (!address && addressLength != 0) return Fail(22);
 #ifdef _WIN32
         if (SourceFaults(buffer, length)) return Fail(14);
         result = LedgerSend(*socket, static_cast<const char*>(buffer), static_cast<int>(length), SocketSendFlags(*socket, flags), flags);
