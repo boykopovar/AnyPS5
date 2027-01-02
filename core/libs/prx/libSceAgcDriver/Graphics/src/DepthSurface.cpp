@@ -2125,7 +2125,7 @@ public:
         if (stencilStale && !clearing) return;
         const auto bytes = static_cast<std::size_t>(StencilMirrorBytes());
         const auto storage = StorageTexture::FindPending(target.stencilAddress, bytes);
-        if (storage == nullptr || storage == stencilMirror.storage || (stencilMirror.storage != nullptr && stencilMirror.storage->Dirty() && GuestMemory::Watched(target.stencilAddress, bytes)) || (stencilTaken.lock() == storage && stencilTakenVersion == storage->Version()) || storage->Descriptor().width != target.extent.width || storage->Descriptor().height != target.extent.height || readsPlaneLayout(*this, storage->Descriptor(), 0, VK_IMAGE_ASPECT_STENCIL_BIT)) return;
+        if (storage == nullptr || storage == stencilMirror.storage || (stencilMirror.storage != nullptr && stencilMirror.storage->Dirty() && GuestMemory::Watched(target.stencilAddress, bytes)) || (stencilTaken.lock() == storage && stencilTakenVersion == storage->Version()) || (storage->Descriptor().width == target.extent.width && storage->Descriptor().height == target.extent.height && readsPlaneLayout(*this, storage->Descriptor(), 0, VK_IMAGE_ASPECT_STENCIL_BIT))) return;
         Syncing guard{syncing};
         if (!StorageTexture::FlushPending(target.stencilAddress, bytes, stencilMirror.storage.get(), "stencil plane sync", PublishScope::None)) return;
         if (!clearing) {
@@ -4455,6 +4455,10 @@ bool takePlane(DepthSurface& surface, PlaneOwners& owners, std::uint64_t address
     if (sameImage && !compatible) {
         storePlane(*owner, aspect);
         if (created && (clearAspects & aspect) == 0) surface.unloadedPlanes |= aspect;
+    }
+    if (aspect == VK_IMAGE_ASPECT_STENCIL_BIT && owner != nullptr && owner != &surface && !sameImage && owner->active->load(std::memory_order_acquire)) {
+        if (owner->stencilStale) storePlane(*owner, aspect);
+        if (created && surface.StencilMirrorable() && (clearAspects & aspect) == 0 && !StorageTexture::AnyPendingInside(address, static_cast<std::size_t>(surface.StencilMirrorBytes()), nullptr)) surface.unloadedPlanes |= aspect;
     }
     if (compatible && aspect == VK_IMAGE_ASPECT_DEPTH_BIT) surface.TakeGuestSnapshotFrom(*owner);
     if (compatible && (!created || (clearAspects & aspect) == 0)) {
