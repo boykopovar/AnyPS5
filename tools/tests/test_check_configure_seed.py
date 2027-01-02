@@ -24,6 +24,24 @@ class Tests(unittest.TestCase):
         return subprocess.run([sys.executable, str(TOOLS / SCRIPT), *map(str, args)], capture_output=True,
                               encoding="utf-8", timeout=10, env={**os.environ, "PYTHONIOENCODING": "ascii"})
 
+    def test_filtered_seed_check_reuses_generator_filters_without_writing(self):
+        cache, seed = self.root / "cache", self.root / "seed.cmake"
+        cache.write_text("//Have include A1.h\nA1:INTERNAL=1\n//Have include A2.h\nA2:INTERNAL=2\n//Have include B1.h\nB1:INTERNAL=3\n", encoding="utf-8")
+        filters = ["--include", "A*", "--exclude", "A2"]
+        expected = configure_seed.render(configure_seed.selected(configure_seed.checks(cache), ["A*"], ["A2"])).encode()
+        seed.write_bytes(expected)
+        original = seed.stat().st_mtime_ns
+        match = self.run_tool(cache, seed, *filters)
+        self.assertEqual((match.returncode, match.stdout.strip()), (0, "1 check results match"))
+        self.assertEqual(self.run_tool(cache, seed).returncode, 1)
+
+        cache.write_text(cache.read_text(encoding="utf-8").replace("B1:INTERNAL=3", "B1:INTERNAL=4"), encoding="utf-8")
+        self.assertEqual(self.run_tool(cache, seed, *filters).returncode, 0)
+        cache.write_text(cache.read_text(encoding="utf-8").replace("A1:INTERNAL=1", "A1:INTERNAL=9"), encoding="utf-8")
+        self.assertEqual(self.run_tool(cache, seed, *filters).returncode, 1)
+        self.assertEqual(seed.read_bytes(), expected)
+        self.assertEqual(seed.stat().st_mtime_ns, original)
+
     def test_exact_stale_and_missing_are_read_only(self):
         cache, seed = self.root / "缓存.txt", self.root / "seed.cmake"
         cache.write_text("//Have include stdint.h\nHAVE_STDINT_H:INTERNAL=1\n//User option\nOPT:BOOL=ON\n", encoding="utf-8-sig")

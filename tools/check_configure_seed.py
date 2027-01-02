@@ -5,7 +5,7 @@ import stat
 import sys
 from pathlib import Path
 
-from configure_seed import checks, quote
+from configure_seed import checks, render, selected
 
 
 def write_stdout(text):
@@ -28,19 +28,22 @@ def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="backslashreplace")
-    parser = argparse.ArgumentParser(description="Check an unfiltered configure seed against its source CMake cache without writing")
+    parser = argparse.ArgumentParser(description="Check a configure seed against its source CMake cache without writing")
     parser.add_argument("cache", type=Path)
     parser.add_argument("seed", type=Path)
+    parser.add_argument("--include", action="append", default=[], metavar="GLOB",
+                        help="select matching check names only; repeat the patterns used to generate the seed")
+    parser.add_argument("--exclude", action="append", default=[], metavar="GLOB",
+                        help="omit matching names after inclusion; repeat generator patterns; exclusions win")
     args = parser.parse_args(argv)
     try:
-        found = checks(args.cache)
+        found = selected(checks(args.cache), args.include, args.exclude)
     except UnicodeError as error:
         parser.error(f"{args.cache}: {error}")
     except OSError as error:
         parser.error(f"{args.cache}: {error}")
     try:
-        expected = "".join(f"set({quote(name)} {quote(value)} CACHE INTERNAL {quote(doc)})\n"
-                           for name, (value, doc) in sorted(found.items())).encode("utf-8")
+        expected = render(found).encode("utf-8")
         try:
             if not stat.S_ISREG(args.seed.stat().st_mode):
                 raise ValueError(f"{args.seed}: configure seed must be a regular file")
