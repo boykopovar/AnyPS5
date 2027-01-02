@@ -139,6 +139,7 @@ std::shared_ptr<StorageTexture> CachedStorageLayers(const Context& context, cons
 // would return); a true answer counts as a use for the cache's eviction order, as a lookup would.
 bool StorageImageCached(const Context& context, const StorageTexture* image);
 bool StorageViewUsesImage(const Context& context, const StorageTexture& image, const GuestTextureResource& requested);
+std::optional<GuestTextureResource> SampledViewSurface(std::span<const std::uint32_t> words, std::optional<ShaderRecompiler::DescriptorImageShape> shape);
 bool SampledViewUsesImage(const Context& context, const StorageTexture& image, const GuestTextureResource& requested, std::uint64_t guestBytes, bool depthCompare);
 struct StorageImageKeys {
     std::uint64_t dccAddress = 0;

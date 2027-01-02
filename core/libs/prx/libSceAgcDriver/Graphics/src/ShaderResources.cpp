@@ -1461,6 +1461,13 @@ struct PendingLookup {
     bool repackCopy = false;
 };
 
+GuestTextureResource depthBitsSurface(std::span<const std::uint32_t> words, GuestTextureResource resource) {
+    const auto width = words.size() >= 4 ? ShaderRecompiler::DepthBitsTextureWidth(words[1], words[3]) : 0u;
+    if (width == 32u) resource.format = static_cast<std::uint32_t>(ShaderRecompiler::IrBufferFormat::Format32Float);
+    if (width == 16u) resource.format = static_cast<std::uint32_t>(ShaderRecompiler::IrBufferFormat::Format16UNorm);
+    return resource;
+}
+
 PendingLookup pendingLookupSource(const Context& context, const GuestTextureResource& resource, std::uint64_t guestBytes, bool depthCompare, bool layerRows = false) {
     PendingLookup lookup;
     lookup.depthCopy = depthCompare && guestBytes >= DepthCopyMinBytes() && Texture::DepthCopyFormat(ResolveTextureFormat(resource.format)) != VK_FORMAT_UNDEFINED && resource.dimension != TextureDimension::k3D;
@@ -1524,19 +1531,7 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
         logLookup({depth.get(), resource, 0, DccKeys::Uncompressed, 0, nullptr, true});
         return depth;
     }
-    const auto depthBitsWidth = words.size() >= 4 ? ShaderRecompiler::DepthBitsTextureWidth(words[1], words[3]) : 0u;
-    constexpr auto float32 = static_cast<std::uint32_t>(ShaderRecompiler::IrBufferFormat::Format32Float);
-    if (depthBitsWidth == 32u && resource.format != float32) {
-        auto bits = resource;
-        bits.format = float32;
-        return cachedTexture(context, words, bits, components, guestBytes, depthCompare, VK_IMAGE_VIEW_TYPE_2D, layerRows, tableViewClamp, unormView);
-    }
-    constexpr auto unorm16 = static_cast<std::uint32_t>(ShaderRecompiler::IrBufferFormat::Format16UNorm);
-    if (depthBitsWidth == 16u && resource.format != unorm16) {
-        auto normalized = resource;
-        normalized.format = unorm16;
-        return cachedTexture(context, words, normalized, components, guestBytes, depthCompare, VK_IMAGE_VIEW_TYPE_2D, layerRows, tableViewClamp, unormView);
-    }
+    if (const auto bits = depthBitsSurface(words, resource); bits.format != resource.format) return cachedTexture(context, words, bits, components, guestBytes, depthCompare, VK_IMAGE_VIEW_TYPE_2D, layerRows, tableViewClamp, unormView);
     const auto viewedWindow = [&] {
         const auto window = ViewedArrayWindow(resource, false);
         if (window.baseAddress != resource.baseAddress || resource.dccAddress == 0) return window;
@@ -2870,6 +2865,13 @@ static bool ViewsAnOlderImage(const StorageTexture& image) {
         }
     }
     return std::ranges::any_of(viewed, [&](const auto& source) { return source->IsPendingAlias(image); });
+}
+
+std::optional<GuestTextureResource> SampledViewSurface(std::span<const std::uint32_t> words, std::optional<ShaderRecompiler::DescriptorImageShape> shape) {
+    std::array<std::uint32_t, 8> narrowed{};
+    const auto bound = firstLayerWords(words, shape, narrowed, false);
+    if (IsNullSampledTextureResource(bound)) return std::nullopt;
+    return depthBitsSurface(bound, DecodeTextureResource(bound));
 }
 
 bool SampledViewUsesImage(const Context& context, const StorageTexture& image, const GuestTextureResource& requested, std::uint64_t guestBytes, bool depthCompare) {
