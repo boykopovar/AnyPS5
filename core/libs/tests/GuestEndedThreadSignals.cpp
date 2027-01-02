@@ -79,12 +79,13 @@ void TakeUser1() {
 }
 
 int g_timer = -1;
+KernelTimespec g_first{};
 
 void* APS5_VABI ArmTimer(void* period) {
     BlockUser1();
     const GuestSigevent event{NotifyBySignal, User1, 0, {}};
     Require(ktimer_create_nid_postfix(ClockMonotonic, &event, &g_timer) == 0);
-    const GuestItimerspec spec{{0, static_cast<std::int64_t>(reinterpret_cast<std::uintptr_t>(period))}, {0, 50000000}};
+    const GuestItimerspec spec{{0, static_cast<std::int64_t>(reinterpret_cast<std::uintptr_t>(period))}, g_first};
     Require(ktimer_settime_nid_postfix(g_timer, 0, &spec, nullptr) == 0);
     return nullptr;
 }
@@ -107,15 +108,64 @@ void AwaitRecords(std::size_t expected) {
     }
 }
 
-void CheckTimer(std::int64_t period, int signals, std::size_t records) {
+void CheckTimer(KernelTimespec first, std::int64_t period, int signals, std::size_t records) {
     Pthread thread = nullptr;
+    g_first = first;
     Require(scePthreadCreate(&thread, nullptr, ArmTimer, reinterpret_cast<void*>(static_cast<std::uintptr_t>(period)), "timer") == 0);
     Join(thread);
-    Require(ThreadSignalsForTests_nid_no_patch() == records + 2);
+    if (period != 0 || signals == 0) Require(ThreadSignalsForTests_nid_no_patch() == records + 2);
     for (int taken = 0; taken < signals; ++taken) TakeUser1();
-    if (period == 0) AwaitRecords(records);
+    if (period == 0 && signals != 0) AwaitRecords(records);
     Require(ktimer_delete_nid_postfix(g_timer) == 0);
     AwaitRecords(records);
+}
+
+std::atomic<int> g_handled{0};
+std::atomic<int> g_checked{0};
+
+void APS5_VABI CountUser1(int) {
+    ++g_handled;
+}
+
+void RequireAllBlocked() {
+    GuestSignalSet blocked{};
+    Require(sigprocmask_nid_postfix(Block, nullptr, &blocked) == 0);
+    for (const auto word : blocked.bits) Require(word == 0xffffffffu);
+}
+
+void APS5_VABI SuspendAtExit(void* suspends) {
+    RequireAllBlocked();
+    if (suspends != nullptr) {
+        const GuestSignalSet none{};
+        Require(sigsuspend_nid_postfix(&none) == -1 && *__error_nid_postfix() == 4);
+        RequireAllBlocked();
+    }
+    ++g_checked;
+}
+
+void* APS5_VABI LeaveDestructor(void* suspends) {
+    BlockUser1();
+    Require(__cxa_thread_atexit_nid_postfix(SuspendAtExit, suspends, nullptr) == 0);
+    return nullptr;
+}
+
+void CheckSuspend(std::size_t records) {
+    GuestSigaction count{};
+    count.handler = reinterpret_cast<std::uintptr_t>(&CountUser1);
+    Require(sigaction_nid_postfix(User1, &count, nullptr) == 0);
+    Require(kill_nid_postfix(getpid_nid_postfix(), User1) == 0);
+    for (int index = 0; index < 2; ++index) {
+        Pthread thread = nullptr;
+        Require(scePthreadCreate(&thread, nullptr, LeaveDestructor, index == 0 ? &g_handled : nullptr, "suspends") == 0);
+        Join(thread);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (g_checked != index + 1) {
+            Require(std::chrono::steady_clock::now() < deadline);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        AwaitRecords(records);
+    }
+    Require(g_handled == 1);
 }
 
 void CheckRead(std::size_t records) {
@@ -161,9 +211,11 @@ int main() {
     }
     BlockUser1();
     const auto registered = ThreadSignalsForTests_nid_no_patch();
-    CheckTimer(0, 1, registered);
-    CheckTimer(10000000, 3, registered);
+    CheckTimer({3600, 0}, 0, 0, registered);
+    CheckTimer({0, 50000000}, 0, 1, registered);
+    CheckTimer({0, 50000000}, 10000000, 3, registered);
     CheckRead(registered);
+    CheckSuspend(registered);
     GuestSigaction ignore{};
     ignore.handler = Ignored;
     Require(sigaction_nid_postfix(Alarm, &ignore, nullptr) == 0);

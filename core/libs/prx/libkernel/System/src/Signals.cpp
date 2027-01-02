@@ -1634,6 +1634,23 @@ int APS5_VABI pause_nid_postfix(void) {
     return -1;
 }
 
+class EndedThreadWait {
+public:
+    EndedThreadWait() : ended(currentSignals == &endedThreadSignals) {
+        if (!ended) return;
+        ThreadSignals* const own = CreateThreadSignals();
+        for (auto& word : own->blocked) word.store(AllSignals);
+        currentSignals = own;
+    }
+    ~EndedThreadWait() {
+        if (ended) EndThreadSignals();
+    }
+    EndedThreadWait(const EndedThreadWait&) = delete;
+    EndedThreadWait& operator=(const EndedThreadWait&) = delete;
+private:
+    const bool ended;
+};
+
 static int SuspendWithMask(const GuestSignalSet* set, bool cancellable) {
     GuestSignalSet requested{};
     if (set == nullptr || !GuestCopyIn_nid_no_patch(&requested, set, sizeof(requested))) {
@@ -1642,6 +1659,7 @@ static int SuspendWithMask(const GuestSignalSet* set, bool cancellable) {
     }
     GuestSignalSet previous{{0, 0, 0, 0}};
     GuestSignalSet interrupted{};
+    const EndedThreadWait endedThread;
     auto& self = CurrentSignals();
     {
         RegisterSignalThread(self);
