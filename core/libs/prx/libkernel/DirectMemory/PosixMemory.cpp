@@ -176,7 +176,7 @@ void* MapPrivateFileCopy(void* address, std::size_t rounded, int protection, int
 }
 #endif
 void* Map(void* address, std::size_t length, int protection,
-          int flags, int descriptor, std::int64_t offset, int& mappingError) {
+          int flags, int descriptor, std::int64_t offset, int& mappingError, const void* returnAddress) {
     const auto failed = [&mappingError](int error) -> void* {
         mappingError = error;
         return reinterpret_cast<void*>(static_cast<std::uintptr_t>(-1));
@@ -223,7 +223,6 @@ void* Map(void* address, std::size_t length, int protection,
             const auto result = DoMapAnon(&mapped, rounded, protection, placement, alignment, false, fixedAnonymous);
             if (result != 0) return failed(result == SCE_KERNEL_ERROR_EINVAL ? GuestInvalid : GuestNoMemory);
             if (fixedAnonymous) ReleaseFlexibleMappingRange(start, rounded);
-            return mapped;
         } catch (const std::invalid_argument&) {
             return failed(fixedAnonymous ? GuestInvalid : GuestNoMemory);
         } catch (const std::bad_alloc&) {
@@ -231,6 +230,8 @@ void* Map(void* address, std::size_t length, int protection,
         } catch (const std::exception&) {
             return failed(GuestNoMemory);
         }
+        if (kind == GuestPrivate) NameRangeAfterCaller(reinterpret_cast<std::uintptr_t>(mapped), rounded, returnAddress);
+        return mapped;
     }
     int placement = mappingFlags & (GuestMapFixed | GuestMapNoOverwrite | GuestMapNoCoalesce);
     if ((mappingFlags & GuestAnonymous) != 0 ||
@@ -343,7 +344,7 @@ extern "C" {
 void* APS5_VABI mmap_nid_postfix(void* address, std::size_t length, int protection,
                                 int flags, int descriptor, std::int64_t offset) {
     int error = 0;
-    void* mapped = Map(address, length, protection, flags, descriptor, offset, error);
+    void* mapped = Map(address, length, protection, flags, descriptor, offset, error, __builtin_return_address(0));
     if (error != 0) SetError(error);
     return mapped;
 }

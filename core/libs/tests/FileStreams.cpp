@@ -669,6 +669,19 @@ static void ExpectFault(TAction action, std::string_view exportName) {
     if (!faulted || errno != 71) throw std::runtime_error("Expected a guest fault");
 }
 
+#ifdef _WIN32
+static void CheckRandomDeviceReadOnlyBuffer() {
+    auto* const page = static_cast<char*>(VirtualAlloc(nullptr, TransferPage, MEM_RESERVE | MEM_COMMIT, PAGE_READONLY));
+    Require(page != nullptr);
+    auto* const stream = fopen_nid_postfix("/dev/urandom", "rb");
+    Require(stream != nullptr);
+    ExpectFault([&] { (void)fread_nid_postfix(page, 1, 16, stream); }, "fread_nid_postfix");
+    Require(std::all_of(page, page + 16, [](char byte) { return byte == 0; }), "read-only random buffer changed");
+    Require(fclose_nid_postfix(stream) == 0);
+    VirtualFree(page, 0, MEM_RELEASE);
+}
+#endif
+
 static int APS5_VABI ScanList(FileStream* stream, const char* format, ...) {
 #ifdef _WIN32
     __builtin_sysv_va_list args;
@@ -3381,6 +3394,7 @@ int main(int argc, char** argv) {
 #ifdef _WIN32
     CheckUpdateShortRead(argv[1]);
     CheckReadOnlyShortReadFault(argv[1]);
+    CheckRandomDeviceReadOnlyBuffer();
     CheckTextModeShortRead(argv[1]);
     CheckEmptyFileEof(argv[1]);
     CheckBufferedTruncation(argv[1]);

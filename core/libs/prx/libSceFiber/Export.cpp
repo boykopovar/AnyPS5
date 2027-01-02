@@ -526,6 +526,14 @@ static bool AcquireForResume(Fiber* target) {
     }
 }
 
+static bool ClaimForRelease(Fiber* target) {
+    auto state = target->state.load(std::memory_order_acquire);
+    while (state != FiberState::Running && state != FiberState::Suspending) {
+        if (target->state.compare_exchange_weak(state, FiberState::Running, std::memory_order_acq_rel)) return true;
+    }
+    return false;
+}
+
 static int32_t ValidateContext(const void* addr_context, uint64_t size_context) {
     if (addr_context == nullptr && size_context != 0) return SCE_FIBER_ERROR_INVALID;
     if ((reinterpret_cast<std::uintptr_t>(addr_context) & 15) != 0 || (size_context & 15) != 0) return SCE_FIBER_ERROR_ALIGNMENT;
@@ -607,19 +615,18 @@ static int32_t InitializeFiber(FiberObject* object, const char* name, GuestFiber
     if (!GuestWritable_nid_no_patch(object, FIBER_OBJECT_SIZE)) return SCE_FIBER_ERROR_INVALID;
     auto* fiber = reinterpret_cast<Fiber*>(object);
     if (fiber->magic == FIBER_MAGIC) {
-        const auto state = fiber->state.load(std::memory_order_acquire);
-        if (state == FiberState::Running || state == FiberState::Suspending) return SCE_FIBER_ERROR_STATE;
+        if (!ClaimForRelease(fiber)) return SCE_FIBER_ERROR_STATE;
         DetachStack(fiber);
     }
     std::memset(object, 0, FIBER_OBJECT_SIZE);
     fiber->magic = FIBER_MAGIC;
-    fiber->state.store(FiberState::Idle, std::memory_order_relaxed);
     fiber->entry = entry;
     fiber->argOnInitialize = arg_on_initialize;
     std::memcpy(fiber->name, localName, sizeof(fiber->name));
     fiber->contextSizeCheck = g_contextSizeCheck.load(std::memory_order_relaxed) || (flags & FIBER_FLAG_CONTEXT_SIZE_CHECK) != 0;
     fiber->setFpuRegisters = (flags & FIBER_FLAG_SET_FPU_REGISTERS) != 0;
     if (addr_context) AttachStack(fiber, addr_context, size_context);
+    fiber->state.store(FiberState::Idle, std::memory_order_release);
     if (TraceFibers()) std::fprintf(stderr, "[fiber] init %s object=%p context=%p+0x%llx entry=%p flags=0x%x\n", fiber->name, static_cast<void*>(object), addr_context, static_cast<unsigned long long>(size_context), reinterpret_cast<void*>(entry), flags);
     return SCE_OK;
 }
@@ -711,8 +718,7 @@ int32_t APS5_VABI _sceFiberInitializeImpl_nid_postfix(FiberObject* object, const
 int32_t APS5_VABI sceFiberFinalize(FiberObject* object) {
     auto* fiber = AsFiber(object);
     if (!fiber) return object ? SCE_FIBER_ERROR_INVALID : SCE_FIBER_ERROR_NULL;
-    const auto state = fiber->state.load(std::memory_order_acquire);
-    if (state == FiberState::Running || state == FiberState::Suspending) return SCE_FIBER_ERROR_STATE;
+    if (!ClaimForRelease(fiber)) return SCE_FIBER_ERROR_STATE;
     fiber->magic = 0;
     DetachStack(fiber);
     return SCE_OK;

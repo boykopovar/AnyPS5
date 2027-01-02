@@ -111,6 +111,17 @@ if(BUILD_TESTING)
         endif()
     endforeach()
 
+    add_test_executable(guest_savedata_commit_stack_tests ${LIBS_INCLUDE_DIR}/tests/GuestSaveDataCommitStack.cpp)
+    target_include_directories(guest_savedata_commit_stack_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_savedata_commit_stack_tests PRIVATE libSceSaveData.native libSceFiber libc)
+    configure_windows_unwind(guest_savedata_commit_stack_tests)
+    add_test(NAME guest_savedata_commit_stack COMMAND guest_savedata_commit_stack_tests)
+    set_tests_properties(guest_savedata_commit_stack PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_savedata_commit_stack PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceSaveData.native>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceFiber>")
+    endif()
+
     add_test_executable(guest_savedata_is_mounted_tests ${LIBS_INCLUDE_DIR}/tests/GuestSaveDataIsMounted.cpp)
     target_include_directories(guest_savedata_is_mounted_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_savedata_is_mounted_tests PRIVATE libSceSaveData.native libc)

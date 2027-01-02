@@ -1017,7 +1017,8 @@ short ExtendedExp(long double* value, long double y, std::int64_t offset) {
         *value = y;
         return NotANumber;
     }
-    if (std::isinf(x)) {
+    constexpr long double infinity = std::numeric_limits<long double>::infinity();
+    if (std::fabs(x) == infinity) {
         if (x > 0.0L) {
             if (y == 0.0L) {
                 *value = std::numeric_limits<long double>::quiet_NaN();
@@ -1028,7 +1029,7 @@ short ExtendedExp(long double* value, long double y, std::int64_t offset) {
             else *value = std::copysign(std::numeric_limits<long double>::infinity(), y);
             return Infinite;
         }
-        if (std::isinf(y)) {
+        if (std::fabs(y) == infinity) {
             *value = std::numeric_limits<long double>::quiet_NaN();
             _Feraise_nid_postfix(0x01);
             return NotANumber;

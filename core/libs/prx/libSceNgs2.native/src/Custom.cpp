@@ -362,11 +362,20 @@ static void SetUserFxParam(Ngs2Voice& voice, std::uint32_t index, const Ngs2Cust
     fx.flags |= USER_FX2_FLAG_PARAM_CHANGED;
 }
 
-static void SetCustomUserFxParam(Ngs2Voice& voice, std::uint32_t index, const Ngs2CustomVoiceUserFxParam& param) {
+std::uint32_t Ngs2CustomUserFxIndex(const Ngs2Voice& voice, std::uint32_t id) {
+    auto index = id & 0x1fu;
+    if (PS4_LIBRARY && voice.rack->rackId == SCE_NGS2_RACK_ID_CUSTOM_SAMPLER) {
+        if (index == 0 || index - 1 >= voice.customUserFx.size()) throw Ngs2ReturnCode{SCE_NGS2_ERROR_INVALID_PARAM_ID};
+        index--;
+    }
     if (index >= voice.customUserFx.size()) APS5_INVALID_ARG_EX;
     if (index >= voice.rack->customModuleIds.size() || voice.rack->customModuleIds[index] != SCE_NGS2_CUSTOM_MODULE_ID_USER_FX) {
         APS5_INVALID_ARG_EX;
     }
+    return index;
+}
+
+static void SetCustomUserFxParam(Ngs2Voice& voice, std::uint32_t index, const Ngs2CustomVoiceUserFxParam& param) {
     auto& fx = voice.customUserFx[index];
     fx.handler = param.handler;
     fx.data = {param.user_data0, param.user_data1, param.user_data2};
@@ -963,11 +972,7 @@ void Ngs2ApplyCustomParam(Ngs2Voice& voice, const Ngs2VoiceParamHeader& param) {
         if (rackId != SCE_NGS2_RACK_ID_CUSTOM_SUBMIXER && rackId != SCE_NGS2_RACK_ID_CUSTOM_SAMPLER) {
             throw std::invalid_argument("NGS2: voice param " + Ngs2Hex(param.id) + " belongs to another rack");
         }
-        auto index = param.id & 0x1f;
-        if (PS4_LIBRARY && rackId == SCE_NGS2_RACK_ID_CUSTOM_SAMPLER) {
-            if (index == 0 || index - 1 >= voice.customUserFx.size()) throw Ngs2ReturnCode{SCE_NGS2_ERROR_INVALID_PARAM_ID};
-            index--;
-        }
+        const auto index = Ngs2CustomUserFxIndex(voice, param.id);
         SetCustomUserFxParam(voice, index, ParamAs<Ngs2CustomVoiceUserFxParam>(param));
         return;
     }

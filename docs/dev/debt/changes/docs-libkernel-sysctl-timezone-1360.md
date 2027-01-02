@@ -2,7 +2,7 @@
 
 ## change [vm.loadavg]
 
-- [vm.loadavg](../../../core/libs/prx/libkernel/System/src/SystemConfiguration.cpp) (libkernel) - `sysctl` {`CTL_VM`, `VM_LOADAVG`}, `sysctlbyname` and `sysctlnametomib` serve FreeBSD 11.4's 24-byte read-only [`struct loadavg`](https://github.com/freebsd/freebsd-src/blob/release/11.4.0/sys/sys/resource.h#L161-L164), as its [`sysctl_vm_loadavg`](https://github.com/freebsd/freebsd-src/blob/release/11.4.0/sys/vm/vm_meter.c#L71-L90) does: three 32-bit fixed-point averages over an `fscale` of 2048 (`FSHIFT` 11). The averages are the host's 1, 5 and 15 minute loads from `getloadavg`; on Windows they are 0 and the call succeeds. A PS5 Pro payload process (firmware 13.60) gets -1 with `ENOENT` for the name, the MIB and `sysctlnametomib`; a title process was not measured. A write returns `EPERM` and a short buffer `ENOMEM`. ProsperoCraft (PPSA99874) reads it at start-up through its Java 25 runtime's own `getloadavg`.
+- [vm.loadavg](../../../core/libs/prx/libkernel/System/src/SystemConfiguration.cpp) (libkernel) - `sysctl` {`CTL_VM`, `VM_LOADAVG`}, `sysctlbyname` and `sysctlnametomib` return -1 with `ENOENT`, leaving the output and length untouched. A PS5 Pro payload process (firmware 13.60) gets -1 with `ENOENT` for the name, the MIB and `sysctlnametomib`; a title process was not measured. A write throws because the console's answer was not measured. ProsperoCraft (PPSA99874) reads it at start-up through its Java 25 runtime's own `getloadavg`, which returns -1 when the call fails.
 
 ## change [sceKernelGettimezone]
 

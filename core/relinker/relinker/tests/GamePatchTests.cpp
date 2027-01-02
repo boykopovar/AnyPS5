@@ -409,10 +409,10 @@ void overlapWithWriters() {
     reject({.RedZoneSites = frame}, "red-zone frame site");
     const std::vector<Codegen::TrampolineSite> frameBefore{{0x100b, 0x40100b, 5, {}, {}, 0}};
     CheckOverlaps("t", patched, {.RedZoneSites = frameBefore});
-    const std::vector<Codegen::RedZoneDisplacement> moved{{0x100f, {0x10, 0, 0, 0}}};
-    reject({.RedZoneDisplacements = moved}, "red-zone moved displacement");
-    const std::vector<Codegen::RedZoneDisplacement> movedBefore{{0x100f, {0x10}}};
-    CheckOverlaps("t", patched, {.RedZoneDisplacements = movedBefore});
+    const std::vector<Codegen::TrampolineSite> moved{{0x100f, 0x40100f, 4, {}, {0x10, 0, 0, 0}, 0, {}, true}};
+    reject({.RedZoneSites = moved}, "red-zone moved displacement");
+    const std::vector<Codegen::TrampolineSite> movedBefore{{0x100f, 0x40100f, 1, {}, {0x10}, 0, {}, true}};
+    CheckOverlaps("t", patched, {.RedZoneSites = movedBefore});
 }
 
 void conversion() {
