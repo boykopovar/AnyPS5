@@ -409,6 +409,10 @@ void TestCopiedOn(AgcDriver::VulkanDevice& device, const Shaders& shaders, const
 
 void TestSampled(AgcDriver::VulkanDevice& device, const Shaders& shaders, const Kind& kind, Before before, bool copied) {
     for (const bool stencil : {false, true}) {
+        if (stencil && copied && before == Before::Replaced && device.DriverId() == VK_DRIVER_ID_MESA_LLVMPIPE) {
+            std::printf("%s: stencil sampled before the depth plane returns from another surface not tested: llvmpipe copies whole depth-stencil texels in depth-aspect image copies\n", kind.name);
+            continue;
+        }
         Scene scene(device, shaders, kind, before);
         scene.Clear();
         if (copied) Copy(scene.target, scene.source, Htile::Dispatch);
