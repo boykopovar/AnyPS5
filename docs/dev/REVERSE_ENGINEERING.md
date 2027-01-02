@@ -277,4 +277,6 @@ unimplemented. Rerun startup to confirm whether the original failure is gone.
   names with more than one code and codes with more than one name in a library. Add `--json` for machine-readable output.
   Name queries are case-insensitive substring searches by default; add `--exact-name` to match a pasted identifier
   exactly, including case. Facility and library filters still apply.
+  Save a `--conflicts --json` report and pass it with `--conflicts --baseline <report.json>` to fail only when new
+  name-to-code disagreements appear. Same-code aliases remain informational, and moved definitions do not count as new.
 - `tools/inspect_self.py <input>` prints the SELF record and inner ELF header metadata as JSON. It does not validate a conversion or decrypt segments.
