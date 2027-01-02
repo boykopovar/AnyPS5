@@ -27,14 +27,6 @@ int APS5_VABI _ZN6icu_6813BreakIterator22createSentenceInstanceERKNS_6LocaleER10
 }
 
 
-int APS5_VABI ucurr_getName() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI ucurr_openISOCurrencies() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI ures_getByKey() {
     NotImplemented_nid_no_patch(__func__);
 }

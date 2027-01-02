@@ -1225,6 +1225,8 @@ set(ICU_RECOVERED_SOURCES
     Calendar.cpp
     CalendarBackend.cpp
     Collator.cpp
+    Currency.cpp
+    CurrencyBackend.cpp
     DataMemoryClose.cpp
     DateFormat.cpp
     DateIntervalFormat.cpp
@@ -1341,6 +1343,16 @@ if(BUILD_TESTING)
     set_tests_properties(guest_icu_plural_rules_behavior PROPERTIES TIMEOUT 20)
     if(WIN32)
         set_tests_properties(guest_icu_plural_rules_behavior PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
+    endif()
+    add_test_executable(guest_icu_currency_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/Currency.cpp)
+    target_include_directories(guest_icu_currency_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_icu_currency_tests PRIVATE libSceIcu icu_common)
+    configure_windows_unwind(guest_icu_currency_tests)
+    add_test(NAME guest_icu_currency COMMAND guest_icu_currency_tests)
+    set_tests_properties(guest_icu_currency PROPERTIES TIMEOUT 60)
+    if(WIN32)
+        set_tests_properties(guest_icu_currency PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
     endif()
     add_test_executable(guest_icu_date_time_pattern_generator_behavior_tests
