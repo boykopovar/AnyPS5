@@ -1714,9 +1714,7 @@ std::uint32_t SplitTableCallStateSlots(const SplitTableCallParts& parts) {
     return ShaderRecompiler::SplitStateAbi::TotalSlots(parts.vectorCount);
 }
 
-namespace {
-
-constexpr std::uint64_t CanonicalSplitTarget = 0x00007ffea5a50000ull;
+static constexpr std::uint64_t CanonicalSplitTarget = 0x00007ffea5a50000ull;
 
 std::shared_ptr<const ShaderRecompiler::SplitTableCallProgram> CanonicalizeSplitTarget(const ShaderRecompiler::SplitTableCallProgram& program, std::uint64_t target) {
     if (program.targetLiterals.empty() || target == 0u || program.plan.size() < 4u || (static_cast<std::uint64_t>(program.plan[3]) << 32u | program.plan[2]) != target) return nullptr;
@@ -1747,6 +1745,8 @@ std::shared_ptr<const ShaderRecompiler::SplitTableCallProgram> CanonicalizeSplit
     plan[3] = canonicalHigh;
     return copy;
 }
+
+namespace {
 
 ShaderRecompiler::PreparedShaderInvocation SplitTableCallPartInvocation(SplitTableCallParts& parts, std::size_t part, const ShaderRecompiler::RecompileRequest& request, bool pausePreparation) {
     require(part < parts.programs.size(), "split table call part is out of range");
