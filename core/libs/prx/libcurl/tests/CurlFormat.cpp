@@ -168,6 +168,61 @@ static void TestFloatingPoint() {
     Require(Equals(buffer, "1 0.500000 2"));
 }
 
+static void TestFloatingPointDynamicWidth() {
+    char buffer[512];
+    const double infinity = std::numeric_limits<double>::infinity();
+    const double notNumber = std::numeric_limits<double>::quiet_NaN();
+    const std::string expectedWide = "1.500000" + std::string(317, ' ');
+    Require(curl_msnprintf_nid_postfix(buffer, sizeof(buffer), "%*f|%-*f|%0*f|", -10, 1.5, -10, 1.5, -10, 1.5) == 33);
+    Require(Equals(buffer, "1.500000  |1.500000  |1.500000  |"));
+    Require(curl_msnprintf_nid_postfix(buffer, sizeof(buffer), "%*e|%*E|%*g|%*G|", -14, 12.5, -14, 12.5, -8, 2.5, -8, 2.5) == 48);
+    Require(Equals(buffer, "1.250000e+01  |1.250000E+01  |2.5     |2.5     |"));
+    Require(curl_msnprintf_nid_postfix(buffer, sizeof(buffer), "%*.*f|%*.*f|%*.*f|", -10, 2, 1.5, -10, -3, 1.5, -10, std::numeric_limits<std::int32_t>::min(), 1.5) == 33);
+    Require(Equals(buffer, "1.50      |1.500000  |1.500000  |"));
+    Require(curl_msnprintf_nid_postfix(buffer, sizeof(buffer), "%3$*1$.*2$f|", -10, 2, 1.5) == 11);
+    Require(Equals(buffer, "1.50      |"));
+    Require(curl_msnprintf_nid_postfix(buffer, sizeof(buffer), "%*f|%0f|%*.*f|", 0, 1.5, 1.5, 0, 2, 1.5) == 23);
+    Require(Equals(buffer, "1.500000|1.500000|1.50|"));
+    Require(curl_msnprintf_nid_postfix(buffer, sizeof(buffer), "%*f|%+*f|%#*.*f|", -11, -1.5, -11, 1.5, -6, 0, 2.25) == 31);
+    Require(Equals(buffer, "-1.500000  |+1.500000  |2.    |"));
+    Require(curl_msnprintf_nid_postfix(buffer, sizeof(buffer), "%*f|%*f|%*g|", -6, infinity, -6, -infinity, -6, notNumber) == 21);
+    Require(Equals(buffer, "inf   |-inf  |nan   |"));
+    Require(curl_msnprintf_nid_postfix(buffer, sizeof(buffer), "%*f", std::numeric_limits<std::int32_t>::min(), 1.5) == 325);
+    Require(Equals(buffer, expectedWide.c_str()));
+    Require(curl_msnprintf_nid_postfix(buffer, sizeof(buffer), "%*f", -400, 1.5) == 325);
+    Require(Equals(buffer, expectedWide.c_str()));
+    const std::string expectedPrecision324 = "1.25" + std::string(320, ' ');
+    const std::string expectedPrecision325 = "1.25" + std::string(321, ' ');
+    const std::string expectedPositivePrecision325 = std::string(321, ' ') + "1.25";
+    Require(curl_msnprintf_nid_postfix(buffer, sizeof(buffer), "%*.*f", -324, 2, 1.25) == 324);
+    Require(Equals(buffer, expectedPrecision324.c_str()));
+    Require(curl_msnprintf_nid_postfix(buffer, sizeof(buffer), "%*.*f", -325, 2, 1.25) == 325);
+    Require(Equals(buffer, expectedPrecision325.c_str()));
+    Require(curl_msnprintf_nid_postfix(buffer, sizeof(buffer), "%*.*f", -400, 2, 1.25) == 325);
+    Require(Equals(buffer, expectedPrecision325.c_str()));
+    Require(curl_msnprintf_nid_postfix(buffer, sizeof(buffer), "%*.*f", 400, 2, 1.25) == 325);
+    Require(Equals(buffer, expectedPositivePrecision325.c_str()));
+    const std::string expectedLongPrecision = "1234.5" + std::string(319, '0');
+    Require(curl_msnprintf_nid_postfix(buffer, sizeof(buffer), "%*.*f", -325, 320, 1234.5) == 325);
+    Require(Equals(buffer, expectedLongPrecision.c_str()));
+    Require(curl_msnprintf_nid_postfix(buffer, sizeof(buffer), "%*f", 10, 1.5) == 10);
+    Require(Equals(buffer, "  1.500000"));
+    Require(curl_msnprintf_nid_postfix(buffer, sizeof(buffer), "%2$*1$f", -10, 1.5) == 10);
+    Require(Equals(buffer, "1.500000  "));
+    Require(curl_msprintf_nid_postfix(buffer, "%*f", -10, 1.5) == 10);
+    Require(Equals(buffer, "1.500000  "));
+    char* allocated = curl_maprintf_nid_postfix("%*.*f", -10, 2, 1.5);
+    Require(Equals(allocated, "1.50      "));
+    curl_free(allocated);
+    Require(BoundedList(buffer, sizeof(buffer), "%*f", -10, 1.5) == 10);
+    Require(Equals(buffer, "1.500000  "));
+    Require(UnboundedList(buffer, "%*f", -10, 1.5) == 10);
+    Require(Equals(buffer, "1.500000  "));
+    char* allocatedList = AllocatedList("%*.*f", -10, 2, 1.5);
+    Require(Equals(allocatedList, "1.50      "));
+    curl_free(allocatedList);
+}
+
 static void TestCounts() {
     char buffer[64];
     std::int32_t count = -1;
@@ -435,6 +490,7 @@ int main() {
     TestStringsAndPointers();
     TestParameters();
     TestFloatingPoint();
+    TestFloatingPointDynamicWidth();
     TestCounts();
     TestBounds();
     TestLists();
