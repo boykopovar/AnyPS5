@@ -45,6 +45,8 @@ private:
         SDL_JoystickID instanceId = -1;
         PadInputState state{};
         std::array<bool, SDL_CONTROLLER_BUTTON_MAX> hostButtons{};
+        std::array<bool, SDL_CONTROLLER_BUTTON_MAX> heldHostButtons{};
+        std::uint32_t remappedHeldButtons = 0;
         std::array<Sint16, SDL_CONTROLLER_AXIS_MAX> hostAxes{};
         std::array<std::uint32_t, HostOutputs> readTogether{};
         std::uint32_t outputSequence = 0;
@@ -55,7 +57,11 @@ private:
         LightBarPacer lightBar;
         TriggerEffectCache triggerEffect;
         std::uint32_t heldThroughCapture = 0;
+        bool heldTouchLeft = false;
+        bool heldTouchRight = false;
+        bool intercepted = false;
         bool touchFromButton = false;
+        bool microphoneMuted = false;
         SDL_hid_device* statusHid = nullptr;
         Pad::IdentifyScheduler identify;
         AgcDriver::PadKind kind = AgcDriver::PadKind::Unknown;
@@ -87,6 +93,9 @@ private:
     void openStatus(int slot);
     void pollStatus(int slot);
     void closeStatus(int slot);
+    void sendMicrophoneMute(int slot, bool muted);
+    void observeMicrophoneMute(int slot, bool muted);
+    void pressMuteButton(int slot);
     AgcDriver::PadStatusSnapshot statusSnapshot() const;
     void reportStatus();
     void updatePort0();
@@ -105,7 +114,6 @@ private:
     AgcDriver::PadStatusProvider statusProvider;
     Port0Presence::Mode port0Mode;
     Port0Presence::Presence port0;
-    bool padCaptured = false;
     bool controllerSubsystem = false;
     bool mouseModePaused = false;
     bool hostFocusSynced = false;
@@ -114,6 +122,7 @@ private:
     std::thread hapticsThread;
     bool hapticsRumbled = false;
     std::atomic<std::chrono::steady_clock::rep> hapticsReconfigureAt{0};
+    std::atomic<bool> hapticsMicrophoneMuted{false};
     std::thread mappingWatchThread;
     std::atomic<bool> mappingWatchStop{false};
 };

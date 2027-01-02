@@ -95,6 +95,7 @@
 #include "prx/libc/libc.hpp"
 #include "prx/libc/include/General.hpp"
 
+#include <cerrno>
 #include <cstring>
 #include <new>
 #include <stdexcept>
@@ -182,27 +183,44 @@ void ReleasePacketInfos(WebRtcRtpPacketInfosData* data) {
     _ZdlPv_nid_postfix(data);
 }
 
+bool CopyIn(void* destination, const void* source, std::size_t bytes) {
+    const int savedErrno = errno;
+    const bool ok = GuestCopyIn_nid_no_patch(destination, source, bytes);
+    errno = savedErrno;
+    return ok;
+}
+
+bool CopyOut(void* destination, const void* source, std::size_t bytes) {
+    const int savedErrno = errno;
+    const bool ok = GuestCopyOut_nid_no_patch(destination, source, bytes);
+    errno = savedErrno;
+    return ok;
+}
+
 WebRtcEncodedImageMapNode* EndNode(WebRtcEncodedImageMap& map) {
     return reinterpret_cast<WebRtcEncodedImageMapNode*>(&map.root);
 }
 
-std::vector<WebRtcEncodedImageMapNode*> CollectNodes(WebRtcEncodedImageMap& map) {
+std::vector<WebRtcEncodedImageMapNode*> CollectNodes(const WebRtcEncodedImageMap& map, const WebRtcEncodedImageMapNode* endNode) {
     std::vector<WebRtcEncodedImageMapNode*> nodes;
     std::vector<WebRtcEncodedImageMapNode*> pending;
     if (map.root)
         pending.push_back(map.root);
     while (!pending.empty()) {
-        auto* node = pending.back();
+        auto* nodeAddress = pending.back();
         pending.pop_back();
         if (nodes.size() >= map.size)
             throw std::invalid_argument("EncodedImage destructor requires a valid spatial layer size map");
-        nodes.push_back(node);
-        if (node->links.right)
-            pending.push_back(node->links.right);
-        if (node->links.left)
-            pending.push_back(node->links.left);
+        WebRtcEncodedImageMapNode node{};
+        if (!CopyIn(&node, nodeAddress, sizeof(node)))
+            throw std::invalid_argument("EncodedImage destructor requires a readable spatial layer size map node");
+        nodes.push_back(nodeAddress);
+        if (node.links.right)
+            pending.push_back(node.links.right);
+        if (node.links.left)
+            pending.push_back(node.links.left);
     }
-    if (nodes.size() != map.size || (map.size == 0 && map.beginNode != EndNode(map)))
+    if (nodes.size() != map.size || (map.size == 0 && map.beginNode != endNode))
         throw std::invalid_argument("EncodedImage destructor requires a valid spatial layer size map");
     return nodes;
 }
@@ -238,31 +256,44 @@ WebRtcEncodedImageBuffer** APS5_VABI _ZN6webrtc18EncodedImageBuffer6CreateEPKhm_
         _ZdlPv_nid_postfix(storage);
         throw;
     }
-    if (size > 0)
-        std::memcpy(bytes, data, size);
-    *result = new (storage) WebRtcEncodedImageBuffer{BufferVtable + 2, {size, size, bytes}, 1};
+    if (size > 0 && !CopyIn(bytes, data, size)) {
+        _ZdaPv_nid_postfix(bytes);
+        _ZdlPv_nid_postfix(storage);
+        throw std::invalid_argument("EncodedImageBuffer::Create requires readable data");
+    }
+    auto* buffer = new (storage) WebRtcEncodedImageBuffer{BufferVtable + 2, {size, size, bytes}, 1};
+    if (!CopyOut(result, &buffer, sizeof(buffer))) {
+        DestroyBuffer(buffer);
+        _ZdlPv_nid_postfix(buffer);
+        throw std::invalid_argument("EncodedImageBuffer::Create requires a writable result");
+    }
     return result;
 }
 
 void APS5_VABI _ZN6webrtc12EncodedImageC1Ev_nid_postfix(WebRtcEncodedImage* image) {
     if (!image)
         throw std::invalid_argument("EncodedImage requires an object");
-    std::memset(image, 0, sizeof(WebRtcEncodedImage));
-    image->frameType = 4;
-    image->qp = -1;
-    image->timing.flags = 0xff;
-    image->spatialLayerFrameSizeBytes.beginNode = EndNode(image->spatialLayerFrameSizeBytes);
-    image->retransmissionAllowed = true;
+    WebRtcEncodedImage built{};
+    built.frameType = 4;
+    built.qp = -1;
+    built.timing.flags = 0xff;
+    built.spatialLayerFrameSizeBytes.beginNode = EndNode(image->spatialLayerFrameSizeBytes);
+    built.retransmissionAllowed = true;
+    if (!CopyOut(image, &built, sizeof(built)))
+        throw std::invalid_argument("EncodedImage requires a writable object");
 }
 
 void APS5_VABI _ZN6webrtc12EncodedImageD1Ev_nid_postfix(WebRtcEncodedImage* image) {
     if (!image)
         throw std::invalid_argument("EncodedImage destructor requires an object");
-    const auto nodes = CollectNodes(image->spatialLayerFrameSizeBytes);
-    ReleasePacketInfos(image->packetInfos);
+    WebRtcEncodedImage snapshot{};
+    if (!CopyIn(&snapshot, image, sizeof(snapshot)))
+        throw std::invalid_argument("EncodedImage destructor requires a readable object");
+    const auto nodes = CollectNodes(snapshot.spatialLayerFrameSizeBytes, EndNode(image->spatialLayerFrameSizeBytes));
+    ReleasePacketInfos(snapshot.packetInfos);
     for (auto* node : nodes)
         _ZdlPv_nid_postfix(node);
-    ReleaseEncodedData(image->encodedData);
+    ReleaseEncodedData(snapshot.encodedData);
 }
 
 }

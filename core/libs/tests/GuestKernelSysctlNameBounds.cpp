@@ -143,6 +143,7 @@ void TestSysctlByNameTopLevelAndMalformedBounds() {
         "machdep.cacheline_size",
         "hw.cacheline_size",
         "hw.usermem",
+        "vm.loadavg",
         "kern.sched.name",
         "kern.smp.maxcpus",
         "kern.stackprot",
@@ -357,6 +358,18 @@ void TestSysctlNameToMibLengthAndMalformedBounds() {
     Require(sysctlnametomib_nid_postfix(maxUnknown.c_str(), mib, &size) == -1);
     Require(Error() == PosixEnoent);
 
+    int absentMib[4] = {-1, -1, -1, -1};
+    size = 4;
+    SetError(0);
+    Require(sysctlnametomib_nid_postfix("vm.loadavg", absentMib, &size) == -1);
+    Require(Error() == PosixEnoent);
+    Require(size == 4 && absentMib[0] == -1 && absentMib[1] == -1 && absentMib[2] == -1 && absentMib[3] == -1);
+    size = 3;
+    SetError(0);
+    Require(sysctlnametomib_nid_postfix("vm.loadavg", nullptr, &size) == -1);
+    Require(Error() == PosixEnoent);
+    Require(size == 3);
+
     const char* malformed[] = {
         "", ".", "..", "kern..", "hw..ncpu", "hw.cacheline_size", "hw.usermem", "machdep.cacheline_size", "unknown.node"
     };
@@ -419,7 +432,6 @@ void TestSysctlNameToMibTopLevelAndKnownNodes() {
         {"kern.proc.proc", {1, 14, 8}, 3},
         {"kern.ps_strings", {1, 32, 0}, 2},
         {"kern.rng_pseudo", {1, 50, 0}, 2},
-        {"vm.loadavg", {2, 2, 0}, 2},
         {"kern.ostype", {1, 1, 0}, 2},
         {"kern.osrelease", {1, 2, 0}, 2},
         {"kern.version", {1, 4, 0}, 2},

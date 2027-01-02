@@ -41,6 +41,7 @@ bool CurrentDirectory(std::string& current);
 std::size_t ParentLength(const std::string& path);
 
 const FilesystemForwards_nid_no_patch& Kernel();
+FileType TypeOfMode(std::uint16_t mode);
 Attributes Inspect(const std::string& path);
 Attributes InspectLink(const std::string& path);
 

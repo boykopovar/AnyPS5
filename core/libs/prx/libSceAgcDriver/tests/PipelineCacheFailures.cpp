@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -50,6 +51,27 @@ std::uint64_t& DeviceProcLookups() {
 
 }
 
+#ifndef _WIN32
+namespace {
+struct Flush {
+    struct stat file;
+    bool named;
+};
+int flushError = 0;
+std::filesystem::path flushWatched;
+std::vector<Flush> flushes;
+}
+
+extern "C" int fsync(int descriptor) {
+    struct stat file {};
+    struct stat named {};
+    if (::fstat(descriptor, &file) == 0) flushes.push_back({file, ::stat(flushWatched.c_str(), &named) == 0 && named.st_ino == file.st_ino});
+    if (flushError == 0) return 0;
+    errno = flushError;
+    return -1;
+}
+#endif
+
 namespace {
 
 void Check(bool value, const char* reason) {
@@ -73,6 +95,7 @@ std::atomic<unsigned> creations{0};
 std::atomic<bool> failMerge{false};
 std::function<void()> duringMerge;
 std::atomic<unsigned> merges{0};
+std::uint32_t payloadVendor = 13;
 std::uint32_t payloadDevice = 42;
 std::atomic<unsigned> fills{0};
 std::atomic<bool> truncateData{false};
@@ -82,7 +105,7 @@ constexpr std::size_t TruncatedHeaderBytes = 20;
 
 std::vector<std::byte> Payload() {
     std::vector<std::byte> bytes(initialBytes);
-    const std::array<std::uint32_t, 4> header{32, VK_PIPELINE_CACHE_HEADER_VERSION_ONE, 13, payloadDevice};
+    const std::array<std::uint32_t, 4> header{32, VK_PIPELINE_CACHE_HEADER_VERSION_ONE, payloadVendor, payloadDevice};
     std::memcpy(bytes.data(), header.data(), sizeof(header));
     bytes[sizeof(header)] = static_cast<std::byte>(payloadUuid);
     return bytes;
@@ -381,6 +404,7 @@ std::uint64_t FreeMebibytes() {
 int RunUnthrottled(bool enrollment, std::unique_ptr<PipelineCache> cache, const std::filesystem::path& file, const std::filesystem::path& root, const Context& context, const VkPhysicalDeviceProperties& properties) {
     std::size_t large = (std::size_t{70} << 20u) + 12345u;
     FillLarge(cache->Handle(), large);
+    _putenv_s("APS5_NO_FORCED_CACHE_SAVE", "");
     _putenv_s("APS5_PIPELINE_CACHE_MAPPED_SAVE_MB", "1");
     _putenv_s("APS5_PIPELINE_CACHE_SAVE_WINDOW_KIB", "1024");
     std::vector<std::unique_ptr<MappedCacheFile>> blockers;
@@ -445,6 +469,7 @@ int RunStarved(std::unique_ptr<PipelineCache> cache, const std::filesystem::path
     const auto small = Read(file);
     FillLarge(cache->Handle(), large);
     Check(FreeMebibytes() > 256, "the host has too little free memory for this test");
+    _putenv_s("APS5_NO_FORCED_CACHE_SAVE", "");
     _putenv_s("APS5_PIPELINE_CACHE_MAPPED_SAVE_MB", "off");
     _putenv_s("APS5_PIPELINE_CACHE_SAVE_FREE_MB", "100000000");
     const auto postponedBefore = PipelineCache::PostponedSaves();
@@ -482,10 +507,53 @@ int RunStarved(std::unique_ptr<PipelineCache> cache, const std::filesystem::path
     return 0;
 }
 
+int RunNoForced(std::unique_ptr<PipelineCache> cache, const std::filesystem::path& file) {
+    const std::size_t large = (std::size_t{70} << 20u) + 12345u;
+    const auto small = Read(file);
+    FillLarge(cache->Handle(), large);
+    Check(FreeMebibytes() > 256, "the host has too little free memory for this test");
+    _putenv_s("APS5_NO_FORCED_CACHE_SAVE", "1");
+    _putenv_s("APS5_PIPELINE_CACHE_MAPPED_SAVE_MB", "off");
+    _putenv_s("APS5_PIPELINE_CACHE_SAVE_FREE_MB", "100000000");
+    const auto postponedBefore = PipelineCache::PostponedSaves();
+    const auto attempts = PipelineCache::PutOffsBeforeForcedSave + 2;
+    for (std::uint64_t attempt = 0; attempt < attempts; ++attempt) {
+        cache->SaveNow();
+        Check(Read(file) == small, "a save under the reserve replaced the file with APS5_NO_FORCED_CACHE_SAVE=1");
+    }
+    Check(PipelineCache::PostponedSaves() == postponedBefore + attempts, "saves after the forced-save threshold were not counted as put off");
+    cache.reset();
+    Check(HoldsLarge(file, large), "the teardown save did not write the cache's bytes with APS5_NO_FORCED_CACHE_SAVE=1");
+    std::puts("mapped-no-forced: saves under the reserve stayed deferred past the threshold, and teardown still saved");
+    return 0;
+}
+
+int RunFull(std::unique_ptr<PipelineCache> cache, const std::filesystem::path& file, const Context& context, const VkPhysicalDeviceProperties& properties) {
+    cache.reset();
+    {
+        std::fstream header(file, std::ios::binary | std::ios::in | std::ios::out);
+        const std::uint64_t bytes = std::uint64_t{1} << 32u;
+        header.seekp(8);
+        Check(static_cast<bool>(header.write(reinterpret_cast<const char*>(&bytes), sizeof(bytes))), "could not mark the cache file as full");
+    }
+    _putenv_s("APS5_PIPELINE_CACHE_SAVE_FREE_MB", "100000000");
+    const auto postponedBefore = PipelineCache::PostponedSaves();
+    cache = std::make_unique<PipelineCache>(context, properties);
+    Grow(cache->Handle(), 32768);
+    cache->SaveNow();
+    Check(PipelineCache::PostponedSaves() == postponedBefore, "the save that replaces a full file was put off for the memory of that file");
+    Check(std::filesystem::file_size(file) == 24 + 32768, "the full file was not replaced before teardown");
+    cache.reset();
+    Check(caches.empty(), "the full file test leaked Vulkan objects");
+    std::puts("mapped-full: a full AMD cache file is replaced without the memory to read it");
+    return 0;
+}
+
 int RunMapped(bool lowMemory, std::unique_ptr<PipelineCache> cache, const std::filesystem::path& file, const Context& context, const VkPhysicalDeviceProperties& properties) {
     const std::size_t large = (std::size_t{70} << 20u) + 12345u;
     const auto small = Read(file);
     FillLarge(cache->Handle(), large);
+    _putenv_s("APS5_NO_FORCED_CACHE_SAVE", "");
     _putenv_s("APS5_PIPELINE_CACHE_MAPPED_SAVE_MB", "1");
     _putenv_s("APS5_PIPELINE_CACHE_SAVE_WINDOW_KIB", "16384");
     _putenv_s("APS5_PIPELINE_CACHE_SAVE_FREE_MB", lowMemory ? "100000000" : "0");
@@ -1019,7 +1087,7 @@ int main(int argc, char** argv) {
     if (concurrentSave) Check(writer == "first" || writer == "second", "expected first or second cache writer");
     const std::string_view mode(argv[1]);
     const bool seedingMode = std::find(SeedingModes.begin(), SeedingModes.end(), mode) != SeedingModes.end();
-    Check(mode == "startup" || mode == "now" || mode == "busy" || mode == "destructor" || mode == "worker" || mode == "interval-on" || mode == "interval-off" || mode == "interval-size" || mode == "interval-bytes" || mode == "read-retry" || mode == "first-save" || mode == "external-merge" || mode == "stale-merge" || mode == "unloadable-data" || mode == "mapped" || mode == "mapped-low-memory" || mode == "mapped-sweep-retry" || mode == "mapped-default" || mode == "mapped-no-slot" || mode == "mapped-no-protection" || mode == "mapped-no-helper" || mode == "mapped-working-set" || mode == "mapped-stress" || mode == "mapped-starved" || mode == "put-off" || mode == "setting" || seedingMode, "unknown mode");
+    Check(mode == "startup" || mode == "shared-file" || mode == "now" || mode == "busy" || mode == "destructor" || mode == "worker" || mode == "interval-on" || mode == "interval-off" || mode == "interval-size" || mode == "interval-bytes" || mode == "read-retry" || mode == "first-save" || mode == "flush-before-replace" || mode == "external-merge" || mode == "stale-merge" || mode == "unloadable-data" || mode == "mapped" || mode == "mapped-low-memory" || mode == "mapped-sweep-retry" || mode == "mapped-default" || mode == "mapped-no-slot" || mode == "mapped-no-protection" || mode == "mapped-no-helper" || mode == "mapped-working-set" || mode == "mapped-stress" || mode == "mapped-starved" || mode == "mapped-no-forced" || mode == "mapped-full" || mode == "full" || mode == "put-off" || mode == "setting" || seedingMode, "unknown mode");
     if (mode == "put-off") {
         const std::uint64_t mib = std::uint64_t{1} << 20u;
         const auto limit = PipelineCache::PutOffsBeforeForcedSave;
@@ -1029,6 +1097,18 @@ int main(int argc, char** argv) {
         Check(PipelineCache::AffordsSave(1500 * mib, 256 * mib, 2048 * mib, limit) && PipelineCache::AffordsSave(256 * mib, 256 * mib, 2048 * mib, limit + 3), "a save the free memory covers was still put off after enough saves in a row were");
         Check(!PipelineCache::AffordsSave(255 * mib, 256 * mib, 2048 * mib, limit) && !PipelineCache::AffordsSave(100 * mib, 256 * mib, 2048 * mib, 1000), "a save the free memory does not cover was written");
         std::puts("put-off: a save under the reserve is written after enough saves in a row were put off, and only when the free memory covers it");
+        return 0;
+    }
+    if (mode == "full") {
+        const std::uint64_t limit = std::uint64_t{1} << 32u;
+#ifdef _WIN32
+        const bool stops = true;
+#else
+        const bool stops = false;
+#endif
+        Check(!PipelineCache::StopsGrowing(0x1002u, limit - 1u) && PipelineCache::StopsGrowing(0x1002u, limit) == stops, "an AMD cache file is not dropped exactly from 4 GiB on Windows");
+        Check(!PipelineCache::StopsGrowing(0x10deu, limit) && !PipelineCache::StopsGrowing(0x8086u, limit), "another vendor's cache file was dropped for its size");
+        std::puts("full: only an AMD cache file of 4 GiB or more on Windows is dropped");
         return 0;
     }
     if (mode == "setting") {
@@ -1082,7 +1162,8 @@ int main(int argc, char** argv) {
     context.device = reinterpret_cast<VkDevice>(std::uintptr_t{1});
     context.deviceProc = Resolve;
     VkPhysicalDeviceProperties properties{};
-    properties.vendorID = 13;
+    if (mode == "mapped-full") payloadVendor = 0x1002;
+    properties.vendorID = payloadVendor;
     properties.deviceID = 42;
     if (seedingMode) return RunSeeding(mode, root, context, properties);
     SetEnvironment("APS5_NO_PIPELINE_CACHE_SEED", "1");
@@ -1197,6 +1278,30 @@ int main(int argc, char** argv) {
         std::puts("first-save: the save after a cache's first one in a new folder wrote the file without reading it back");
         return 0;
     }
+    if (mode == "flush-before-replace") {
+#ifdef _WIN32
+        return 77;
+#else
+        flushWatched = file;
+        Grow(cache->Handle());
+        flushes.clear();
+        cache->SaveNow();
+        struct stat saved {};
+        Check(Read(file).size() == 24 + 128 && ::stat(file.c_str(), &saved) == 0, "the save did not write the grown cache");
+        Check(std::any_of(flushes.begin(), flushes.end(), [&](const Flush& flush) { return flush.file.st_ino == saved.st_ino && flush.file.st_size == saved.st_size && !flush.named; }), "the saved cache file was not flushed to disk before it replaced the old one");
+        const auto kept = Read(file);
+        Grow(cache->Handle(), 192);
+        flushError = EIO;
+        cache->SaveNow();
+        flushError = 0;
+        const auto temporaries = std::count_if(std::filesystem::directory_iterator(file.parent_path()), std::filesystem::directory_iterator{}, [](const auto& entry) { return entry.path().filename().string().find(".tmp") != std::string::npos; });
+        Check(Read(file) == kept && temporaries == 0, "a save whose flush failed replaced the cache file or left its temporary file behind");
+        cache.reset();
+        Check(caches.empty(), "the flush test leaked Vulkan objects");
+        std::puts("flush-before-replace: a save flushes the new cache file to disk before it replaces the old one, and keeps the old one when the flush fails");
+        return 0;
+#endif
+    }
     if (mode == "stale-merge") {
         {
             PipelineCache writer(context, properties);
@@ -1231,6 +1336,50 @@ int main(int argc, char** argv) {
         cache.reset();
         Check(caches.empty(), "the stale-merge test leaked Vulkan objects");
         std::puts("stale-merge: a save left alone a file replaced during its merge and merged it on the next save");
+        return 0;
+    }
+    if (mode == "shared-file") {
+        Grow(cache->Handle(), 96);
+        cache->SaveNow();
+        PipelineCache loaded(context, properties, true, false, true);
+        Grow(cache->Handle(), 128);
+        Mark(cache->Handle(), 100, std::byte{0xb1});
+        cache->SaveNow();
+        auto before = creations.load();
+        const auto external = Read(file);
+        loaded.SaveUnlessBusy();
+        Check(creations == before && Read(file) == external, "a periodic save with nothing new merged and rewrote a file another cache had saved");
+        Grow(loaded.Handle(), 160);
+        Mark(loaded.Handle(), 100, std::byte{0});
+        Mark(loaded.Handle(), 140, std::byte{0xa1});
+        loaded.SaveUnlessBusy();
+        auto saved = Read(file);
+        Check(creations == before + 1 && saved.size() == 24 + 160 && saved[24 + 100] == static_cast<char>(0xb1) && saved[24 + 140] == static_cast<char>(0xa1),
+              "a cache loaded from the file did not merge another cache's newer save");
+        before = creations.load();
+        Grow(loaded.Handle(), 192);
+        loaded.SaveUnlessBusy();
+        saved = Read(file);
+        Check(creations == before && saved.size() == 24 + 192 && saved[24 + 100] == static_cast<char>(0xb1) && saved[24 + 140] == static_cast<char>(0xa1),
+              "a cache loaded from the file read it back again after merging it, or lost the other cache's entry");
+        const auto newest = Read(file);
+        before = creations.load();
+        cache->SaveUnlessBusy();
+        Check(creations == before && Read(file) == newest, "an idle cache rewrote the file after the loaded cache saved it");
+        PipelineCache unsynchronized(context, properties);
+        Grow(cache->Handle(), 224);
+        Mark(cache->Handle(), 200, std::byte{0xc1});
+        cache->SaveNow();
+        Grow(unsynchronized.Handle(), 256);
+        Mark(unsynchronized.Handle(), 200, std::byte{0});
+        unsynchronized.SaveUnlessBusy();
+        saved = Read(file);
+        Check(saved.size() == 24 + 256 && saved[24 + 200] == static_cast<char>(0xc1), "a cache without synchronized merges lost another cache's entry");
+        {
+            std::lock_guard lock(mutex);
+            Check(caches.at(unsynchronized.Handle())[200] == std::byte{0}, "a live cache without synchronized merges was used as a merge destination");
+        }
+        std::puts("shared-file: two caches of one file did not rewrite each other's saves, and the loaded one merged the file only once");
         return 0;
     }
     if (mode == "external-merge") {
@@ -1270,7 +1419,8 @@ int main(int argc, char** argv) {
 #ifdef _WIN32
     if (mode == "mapped-no-slot" || mode == "mapped-no-protection") return RunUnthrottled(mode == "mapped-no-slot", std::move(cache), file, root, context, properties);
     if (mode == "mapped-sweep-retry") {
-        _putenv_s("APS5_PIPELINE_CACHE_MAPPED_SAVE_MB", "1");
+        _putenv_s("APS5_NO_FORCED_CACHE_SAVE", "");
+    _putenv_s("APS5_PIPELINE_CACHE_MAPPED_SAVE_MB", "1");
         _putenv_s("APS5_PIPELINE_CACHE_SAVE_FREE_MB", "0");
         std::error_code error;
         const auto native = ShaderRecompiler::NativeCachePath_nid_no_patch(file, error);
@@ -1319,6 +1469,8 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (mode == "mapped-starved") return RunStarved(std::move(cache), file, context, properties);
+    if (mode == "mapped-full") return RunFull(std::move(cache), file, context, properties);
+    if (mode == "mapped-no-forced") return RunNoForced(std::move(cache), file);
     if (mode == "mapped" || mode == "mapped-low-memory") return RunMapped(mode == "mapped-low-memory", std::move(cache), file, context, properties);
     if (mode == "read-retry") {
         {

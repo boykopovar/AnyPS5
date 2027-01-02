@@ -240,6 +240,37 @@ void CheckEarlyAnswers() {
     Require(sceSrcUtilityGetAjmContext(reinterpret_cast<const void*>(0x10), nullptr) == 0, "a null output does not read the handle");
 }
 
+void CheckBufferedResample() {
+    std::array<float, 882> input{};
+    for (std::size_t i = 0; i < input.size(); ++i) input[i] = static_cast<float>(i % 37) / 37.0f;
+    const auto run = [&](bool drain) {
+        std::vector<std::uint8_t> handle(HANDLE_SIZE, 0);
+        Require(sceSrcUtilityInitialize(1, 0, 44100, 48000, handle.data()) == 0, "streaming initialize");
+        std::vector<float> result;
+        std::array<float, 1024> output{};
+        const auto convert = [&](const float* data, int frames, int capacity) {
+            std::uint32_t produced = 0;
+            Require(sceSrcUtilityResample(handle.data(), frames, data, capacity, output.data(), &produced) == 0, "streaming resample");
+            Require(produced > 0 && produced <= static_cast<std::uint32_t>(capacity), "streaming output count");
+            result.insert(result.end(), output.begin(), output.begin() + produced);
+        };
+        convert(input.data(), 441, 128);
+        if (drain) convert(nullptr, 0, 512);
+        convert(input.data() + 441, 441, 1024);
+        std::uint32_t tail = 0;
+        Require(sceSrcUtilityFlush(handle.data(), 1024, output.data(), &tail) == 0 && tail <= output.size(), "streaming flush");
+        result.insert(result.end(), output.begin(), output.begin() + tail);
+        Require(sceSrcUtilityFinalize(handle.data()) == 0, "streaming finalize");
+        return result;
+    };
+    const auto uninterrupted = run(false);
+    const auto drained = run(true);
+    Require(uninterrupted.size() == drained.size(), "draining changed the resampled length");
+    for (std::size_t i = 0; i < drained.size(); ++i) {
+        Require(std::fabs(uninterrupted[i] - drained[i]) < 1e-5f, "draining changed the resampled audio");
+    }
+}
+
 void CheckResampleAndFlush() {
     constexpr int FLUSHED = static_cast<int>(0x815D000A);
     for (std::uint32_t channels = 1; channels <= 8; ++channels) {
@@ -654,6 +685,7 @@ int main() {
     CheckGuestPointerAccess();
     CheckEarlyAnswers();
     CheckResampleAndFlush();
+    CheckBufferedResample();
     CheckTerminateEx();
     CheckOversizedCounts();
     CheckReadTrapInput();

@@ -26,11 +26,14 @@
 
 // Derived from Source/WTF/wtf/text/TextStream.cpp, Source/WTF/wtf/Seconds.cpp and Source/WTF/wtf/URL.cpp (WebKit c55364d53f97)
 
+#include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libc/include/WindowsFormatting.hpp"
 #include "prx/libSceJsc/src/WtfStringBuilderProgram.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 
+#include <cerrno>
 #include <charconv>
 #include <cmath>
 #include <cstddef>
@@ -54,8 +57,30 @@ using NKWebKit::WtfAbi::URL;
 
 constexpr unsigned NumberRespectingIntegers = 1 << 1;
 
-TextStream& Checked(TextStream* stream) {
+struct ErrnoGuard {
+    int savedErrno = errno;
+    ~ErrnoGuard() noexcept { errno = savedErrno; }
+};
+
+template<typename T>
+T ReadGuest(const T* source, const char* caller) {
+    T value{};
+    const ErrnoGuard saved;
+    if (!GuestCopyIn_nid_no_patch(&value, source, sizeof(value)))
+        GuestFault_nid_no_patch(caller);
+    return value;
+}
+
+void RequireWritable(void* destination, std::size_t size, const char* caller) {
+    const ErrnoGuard saved;
+    const GuestArena::HostWrite guard(destination, size);
+    if (!guard.Open() || !GuestWritable_nid_no_patch(destination, size))
+        GuestFault_nid_no_patch(caller);
+}
+
+TextStream& Checked(TextStream* stream, const char* caller) {
     if (!stream) throw std::invalid_argument("null WTF::TextStream");
+    RequireWritable(stream, sizeof(*stream), caller);
     return *stream;
 }
 
@@ -144,63 +169,64 @@ void AppendRespectingIntegers(TextStream& stream, double value) {
 extern "C" {
 
 TextStream& APS5_VABI _ZN3WTF10TextStreamlsEb(TextStream* self, bool value) {
-    return AppendCString(Checked(self), value ? "1" : "0");
+    return AppendCString(Checked(self, __func__), value ? "1" : "0");
 }
 
 TextStream& APS5_VABI _ZN3WTF10TextStreamlsEc(TextStream* self, char value) {
-    auto& stream = Checked(self);
+    auto& stream = Checked(self, __func__);
     NKWebKit::WtfAbi::AppendCharacter(StringBuilderScope(stream.text).builder, static_cast<unsigned char>(value));
     return stream;
 }
 
 TextStream& APS5_VABI _ZN3WTF10TextStreamlsEi(TextStream* self, int value) {
-    return AppendNumber(Checked(self), value);
+    return AppendNumber(Checked(self, __func__), value);
 }
 
 TextStream& APS5_VABI _ZN3WTF10TextStreamlsEj(TextStream* self, unsigned value) {
-    return AppendNumber(Checked(self), value);
+    return AppendNumber(Checked(self, __func__), value);
 }
 
 TextStream& APS5_VABI _ZN3WTF10TextStreamlsEl(TextStream* self, std::int64_t value) {
-    return AppendNumber(Checked(self), value);
+    return AppendNumber(Checked(self, __func__), value);
 }
 
 TextStream& APS5_VABI _ZN3WTF10TextStreamlsEm(TextStream* self, std::uint64_t value) {
-    return AppendNumber(Checked(self), value);
+    return AppendNumber(Checked(self, __func__), value);
 }
 
 TextStream& APS5_VABI _ZN3WTF10TextStreamlsEx(TextStream* self, long long value) {
-    return AppendNumber(Checked(self), value);
+    return AppendNumber(Checked(self, __func__), value);
 }
 
 TextStream& APS5_VABI _ZN3WTF10TextStreamlsEy(TextStream* self, unsigned long long value) {
-    return AppendNumber(Checked(self), value);
+    return AppendNumber(Checked(self, __func__), value);
 }
 
 TextStream& APS5_VABI _ZN3WTF10TextStreamlsEf(TextStream* self, float value) {
-    return AppendFloatingPoint(Checked(self), value);
+    return AppendFloatingPoint(Checked(self, __func__), value);
 }
 
 TextStream& APS5_VABI _ZN3WTF10TextStreamlsEd(TextStream* self, double value) {
-    return AppendFloatingPoint(Checked(self), value);
+    return AppendFloatingPoint(Checked(self, __func__), value);
 }
 
 TextStream& APS5_VABI _ZN3WTF10TextStreamlsEPKc(TextStream* self, const char* string) {
-    return AppendCString(Checked(self), string);
+    return AppendCString(Checked(self, __func__), string);
 }
 
 TextStream& APS5_VABI _ZN3WTF10TextStreamlsEPKv(TextStream* self, const void* pointer) {
-    auto& stream = Checked(self);
+    auto& stream = Checked(self, __func__);
     auto text = LibcDetail::FormatPointer("%p", pointer);
     return AppendCString(stream, text.c_str());
 }
 
 TextStream& APS5_VABI _ZN3WTF10TextStreamlsERKNS_6StringE(TextStream* self, const String& string) {
-    return AppendString(Checked(self), string.impl);
+    const char* const caller = __func__;
+    return AppendString(Checked(self, caller), ReadGuest(&string.impl, caller));
 }
 
 String APS5_VABI _ZN3WTF10TextStream7releaseEv(TextStream* self) {
-    auto& stream = Checked(self);
+    auto& stream = Checked(self, __func__);
     StringBuilderScope scope(stream.text);
     String result = NKWebKit::WtfAbi::ToString(scope.builder);
     NKWebKit::WtfAbi::Clear(scope.builder);
@@ -208,7 +234,7 @@ String APS5_VABI _ZN3WTF10TextStream7releaseEv(TextStream* self) {
 }
 
 void APS5_VABI _ZN3WTF10TextStream10startGroupEv(TextStream* self) {
-    auto& stream = Checked(self);
+    auto& stream = Checked(self, __func__);
     if (IsMultiLine(stream)) {
         AppendCString(stream, "\n");
         WriteIndent(stream);
@@ -220,13 +246,13 @@ void APS5_VABI _ZN3WTF10TextStream10startGroupEv(TextStream* self) {
 }
 
 void APS5_VABI _ZN3WTF10TextStream8endGroupEv(TextStream* self) {
-    auto& stream = Checked(self);
+    auto& stream = Checked(self, __func__);
     AppendCString(stream, ")");
     if (IsMultiLine(stream)) --Indent(stream);
 }
 
 void APS5_VABI _ZN3WTF10TextStream8nextLineEv(TextStream* self) {
-    auto& stream = Checked(self);
+    auto& stream = Checked(self, __func__);
     if (IsMultiLine(stream)) {
         AppendCString(stream, "\n");
         WriteIndent(stream);
@@ -236,16 +262,18 @@ void APS5_VABI _ZN3WTF10TextStream8nextLineEv(TextStream* self) {
 }
 
 void APS5_VABI _ZN3WTF10TextStream11writeIndentEv(TextStream* self) {
-    WriteIndent(Checked(self));
+    WriteIndent(Checked(self, __func__));
 }
 
 TextStream& APS5_VABI _ZN3WTFlsERNS_10TextStreamENS_7SecondsE(TextStream& stream, WTF::Seconds seconds) {
-    AppendFloatingPoint(stream, seconds.m_value);
-    return AppendCString(stream, "s");
+    auto& checked = Checked(&stream, __func__);
+    AppendFloatingPoint(checked, seconds.m_value);
+    return AppendCString(checked, "s");
 }
 
 TextStream& APS5_VABI _ZN3WTFlsERNS_10TextStreamERKNS_3URLE(TextStream& stream, const URL& url) {
-    return AppendString(stream, url.impl);
+    const char* const caller = __func__;
+    return AppendString(Checked(&stream, caller), ReadGuest(&url.impl, caller));
 }
 
 }

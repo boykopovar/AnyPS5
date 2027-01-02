@@ -7,6 +7,7 @@
 #include <iterator>
 #include <limits>
 #include <stdexcept>
+#include <vector>
 
 #include <cstdint>
 #include <cstddef>
@@ -23,10 +24,16 @@ int AgcDriver::SubmitMany(std::uint32_t* const* addresses, const std::uint32_t* 
     AgcDriver::GuestMemory::CheckRange(addresses, count * sizeof(*addresses), alignof(std::uint32_t*));
     AgcDriver::GuestMemory::CheckRange(sizes, count * sizeof(*sizes), alignof(std::uint32_t));
     for (std::uint32_t i = 0; i < count; ++i) {
-        if (sizes[i] != 0 && addresses[i] == nullptr) {
+        std::uint32_t* address = nullptr;
+        std::uint32_t size = 0;
+        if (!GuestCopyIn_nid_no_patch(&address, addresses + i, sizeof(address)) ||
+            !GuestCopyIn_nid_no_patch(&size, sizes + i, sizeof(size))) {
+            throw std::runtime_error("AGC driver: unreadable multi-submit arrays");
+        }
+        if (size != 0 && address == nullptr) {
             throw std::runtime_error("AGC driver: null multi-submit command buffer");
         }
-        const Packet packet{addresses[i], sizes[i], 0, {}};
+        const Packet packet{address, size, 0, {}};
         AgcDriver::Submit(&packet, queue);
     }
     return 0;
@@ -57,32 +64,37 @@ constexpr std::uint32_t UserDataSetMarker = 0xC0000000u;
 
 std::uint32_t WriteUserData(std::uint32_t* commands, std::uint32_t asyncCompute, std::uint32_t value, const std::uint8_t* data, std::uint32_t size) {
     const bool inlineData = data != nullptr && size != 0;
-    AgcDriver::GuestMemory::CheckRange(commands, std::size_t{inlineData ? WorkloadDataPacketDwords(size) : 3u} * sizeof(std::uint32_t), alignof(std::uint32_t), true);
+    const std::uint32_t totalWords = inlineData ? WorkloadDataPacketDwords(size) : 3u;
+    AgcDriver::GuestMemory::CheckRange(commands, std::size_t{totalWords} * sizeof(std::uint32_t), alignof(std::uint32_t), true);
     if (inlineData) AgcDriver::GuestMemory::CheckRange(data, size, 1);
+    std::vector<std::uint32_t> packet(totalWords, 0);
     const std::uint32_t queue = asyncCompute == 0 ? UserDataDrawQueue : 0u;
-    commands[0] = UserDataRegisterPacket + (inlineData ? UserDataInlineDword : 0u) + queue;
-    commands[1] = UserDataRegister;
-    commands[2] = value;
-    auto* next = commands + 3;
+    packet[0] = UserDataRegisterPacket + (inlineData ? UserDataInlineDword : 0u) + queue;
+    packet[1] = UserDataRegister;
+    packet[2] = value;
+    std::size_t next = 3;
     if (inlineData) {
+        std::vector<std::uint8_t> bytes(size);
+        if (!GuestCopyIn_nid_no_patch(bytes.data(), data, size)) {
+            throw std::runtime_error("AGC driver: unreadable user data");
+        }
         const auto first = std::min(size, 4u);
-        commands[3] = 0;
-        std::memcpy(commands + 3, data, first);
-        size -= first;
-        data += first;
-        next = commands + 4;
+        std::memcpy(&packet[3], bytes.data(), first);
+        next = 4;
+        if (size > first) {
+            const std::uint32_t remaining = size - first;
+            const std::uint64_t padded = std::uint64_t{remaining} + 3u;
+            packet[next] = UserDataWritePacket + queue + (((static_cast<std::uint32_t>(padded) << 14u) + 0x20000u) & 0x3FFF0000u);
+            packet[next + 1] = UserDataWriteControl;
+            packet[next + 2] = UserDataWriteRegister;
+            std::memcpy(&packet[next + 4], bytes.data() + first, remaining);
+            next += 4 + static_cast<std::size_t>(padded >> 2u);
+        }
     }
-    if (data == nullptr || size == 0) return static_cast<std::uint32_t>(next - commands);
-    const std::uint64_t padded = std::uint64_t{size} + 3u;
-    next[3] = 0;
-    next[4] = 0;
-    next[0] = UserDataWritePacket + queue + (((static_cast<std::uint32_t>(padded) << 14u) + 0x20000u) & 0x3FFF0000u);
-    next[1] = UserDataWriteControl;
-    next[2] = UserDataWriteRegister;
-    next[4 + static_cast<std::uint32_t>((padded >> 2u) - 1u)] = 0;
-    std::memcpy(next + 4, data, size);
-    next += 4 + (padded >> 2u);
-    return static_cast<std::uint32_t>(next - commands);
+    if (!GuestCopyOut_nid_no_patch(commands, packet.data(), next * sizeof(std::uint32_t))) {
+        throw std::runtime_error("AGC driver: unwritable user data packet");
+    }
+    return static_cast<std::uint32_t>(next);
 }
 
 std::uint32_t MarkerValue(std::uint32_t kind, std::uint32_t nameSize, std::uint32_t color) {

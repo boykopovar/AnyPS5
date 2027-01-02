@@ -67,8 +67,7 @@ void* g_library = nullptr;
 #endif
 
 template<typename TFunction>
-TFunction Export(const char* nid) {
-    const std::string name = std::string(nid) + "_nid_no_patch_cut";
+TFunction Symbol(const std::string& name) {
 #ifdef _WIN32
     auto* address = reinterpret_cast<void*>(GetProcAddress(g_library, name.c_str()));
 #else
@@ -76,6 +75,11 @@ TFunction Export(const char* nid) {
 #endif
     Require(address != nullptr, "missing export");
     return reinterpret_cast<TFunction>(address);
+}
+
+template<typename TFunction>
+TFunction Export(const char* nid) {
+    return Symbol<TFunction>(std::string(nid) + "_nid_no_patch_cut");
 }
 
 template<typename TValue>
@@ -312,12 +316,12 @@ GuestLocale::InputIterator RunCharGet(TFn fn, const std::string& text, std::int3
 }
 
 template<typename TValue, typename TFn>
-GuestLocale::InputIterator RunWideGet(TFn fn, const std::u16string& text, std::int32_t flags, GuestLocale::Implementation** locale, std::int32_t& state, TValue& value, bool buffered = true) {
+GuestLocale::InputIterator RunWideGet(TFn fn, const std::u16string& text, std::int32_t flags, GuestLocale::Implementation** locale, std::int32_t& state, TValue& value, bool buffered = true, const GuestLocale::Facet* facet = nullptr) {
     auto sb = MakeWideStreambuf(text, buffered);
     AttachWideStreambuf(sb);
     auto ios = MakeIos(flags, locale);
     GuestLocale::Facet dummy{};
-    return fn(&dummy, BeginIterator(&sb.base), EndIterator(), &ios, &state, &value);
+    return fn(facet != nullptr ? facet : &dummy, BeginIterator(&sb.base), EndIterator(), &ios, &state, &value);
 }
 
 void CheckCharIntegers() {
@@ -719,6 +723,75 @@ void CheckCharFloats() {
     }
 }
 
+void CheckWideNumGetFacet(GuestLocale::Implementation** locale, const std::u16string& digits) {
+    using Constructor = void (APS5_VABI*)(GuestLocale::Facet*, std::size_t);
+    using LocinfoConstructor = void (APS5_VABI*)(GuestLocale::Facet*, const GuestLocale::LocinfoStorage*, std::size_t);
+    using Category = std::size_t (APS5_VABI*)(GuestLocale::Facet**, const GuestLocale::Implementation* const*);
+    const auto category = Symbol<Category>("_ZNSt7num_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE7_GetcatEPPKNSt6locale5facetEPKS5__nid_postfix");
+    Require(category(nullptr, nullptr) == 4, "wide num_get numeric category");
+    GuestLocale::Facet* facet = nullptr;
+    Require(category(&facet, locale) == 4 && facet && facet->vtable && facet->references == 0 && facet->reserved == 0,
+        "wide num_get allocates an unreferenced facet");
+    auto* existing = facet;
+    Require(category(&existing, nullptr) == 4 && existing == facet && facet->references == 0, "wide num_get preserves an existing facet");
+    bool rejected = false;
+    try {
+        category(reinterpret_cast<GuestLocale::Facet**>(std::uintptr_t{0x10}), nullptr);
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    Require(rejected, "wide num_get rejects an unreadable facet slot");
+
+    const auto faults = [](auto call) {
+        try {
+            call();
+        } catch (const std::runtime_error& error) {
+            return std::strstr(error.what(), "faults on") != nullptr;
+        }
+        return false;
+    };
+    const auto getPointer = Export<NumGetExport<void*>>("zomvAQ5RFdA");
+    for (const auto construct : {Export<Constructor>("18rLbEV-NQs"), Export<Constructor>("-+RKa3As0gE")}) {
+        GuestLocale::Facet local{nullptr, 9, 9};
+        construct(&local, 0x200000001ULL);
+        Require(local.vtable == facet->vtable && local.references == 1 && local.reserved == 2, "wide num_get constructor stores both reference words");
+        Require(faults([&] { construct(nullptr, 0); }), "wide num_get faults on a null object");
+        auto input = MakeWideStreambuf(u"0x2A\u03a9", true);
+        AttachWideStreambuf(input);
+        auto ios = MakeIos(DecFlag, &_ZSt21_sceLibcClassicLocale_nid_postfix);
+        std::int32_t state = 0;
+        void* pointer = nullptr;
+        const auto next = ViewOf<char16_t>(getPointer(&local, BeginIterator(&input.base), EndIterator(), &ios, &state, &pointer));
+        Require(reinterpret_cast<std::uintptr_t>(pointer) == 42 && state == 0 && ios.flags == DecFlag &&
+                next.buffer == &input.base && next.got && next.value == u'\u03a9',
+            "wide num_get pointer uses hexadecimal and preserves the wide delimiter and flags");
+        local.vtable->destroy(&local);
+    }
+    const GuestLocale::LocinfoStorage info{};
+    const auto getDouble = Export<NumGetExport<double>>("+hjXHfvy1Mg");
+    for (const auto construct : {Export<LocinfoConstructor>("0UPU3kvxWb0"), Export<LocinfoConstructor>("e3shgCIZxRc")}) {
+        GuestLocale::Facet local{nullptr, 9, 9};
+        construct(&local, &info, 5);
+        Require(local.vtable == facet->vtable && local.references == 5 && local.reserved == 0, "wide num_get _Locinfo constructor");
+        Require(faults([&] { construct(&local, nullptr, 0); }), "wide num_get faults on a null _Locinfo");
+        std::int32_t state = 0;
+        double value = 0;
+        RunWideGet(getDouble, digits, 0, locale, state, value, false, &local);
+        Require(value == -12345.0 && state == EofBit, "wide num_get dispatches unbuffered widened digits and locale punctuation");
+        local.vtable->destroy(&local);
+    }
+
+    std::int32_t state = 0;
+    bool value = false;
+    RunWideGet(Export<NumGetExport<bool>>("vW-nnV62ea4"), u"1", DecFlag, &_ZSt21_sceLibcClassicLocale_nid_postfix, state, value, true, facet);
+    Require(value && state == EofBit, "wide num_get allocated facet parses bool");
+    facet->vtable->retain(facet);
+    facet->vtable->retain(facet);
+    Require(facet->references == 2 && facet->vtable->release(facet) == nullptr && facet->references == 1, "wide num_get retains a shared facet");
+    Require(facet->vtable->release(facet) == facet && facet->references == 0, "wide num_get releases its last reference");
+    facet->vtable->deleteObject(facet);
+}
+
 void CheckWideNumbers() {
     auto* const classic = &_ZSt21_sceLibcClassicLocale_nid_postfix;
 
@@ -829,6 +902,7 @@ void CheckWideNumbers() {
         RunWideGet(_ZNKSt7num_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE6do_getES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateERd_nid_postfix,
             shiftedNum, 0, &customPtr, state, dval);
         Require(dval == -12345.0 && state == EofBit, "wide custom ctype widen and numpunct grouping/decimal");
+        CheckWideNumGetFacet(&customPtr, shiftedNum);
 
         std::u16string badGrouped;
         for (char c : std::string("12_34")) {

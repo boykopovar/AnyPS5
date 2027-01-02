@@ -1,11 +1,18 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libkernel/KernelErrors.hpp"
+#include "prx/libkernel/File/include/File.hpp"
+#include "prx/libkernel/File/include/FileFlags.hpp"
 #include "SceTypes.hpp"
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <source_location>
+#include <string>
+#include <vector>
 
 namespace {
 
@@ -92,6 +99,105 @@ void CheckOutput(void* mapped) {
     Require(sceKernelVirtualQuery(reinterpret_cast<const void*>(0x1000), 1, nullptr, sizeof(full)) == SCE_KERNEL_ERROR_EFAULT);
 }
 
+bool AnonNameAt(const void* address) {
+    VirtualQueryInfo info{};
+    return sceKernelVirtualQuery(address, 0, &info, sizeof(info)) == 0 &&
+           std::strncmp(info.name, "anon:", 5) == 0 && std::strlen(info.name) == 17;
+}
+
+bool NoNameAt(const void* address) {
+    VirtualQueryInfo info{};
+    return sceKernelVirtualQuery(address, 0, &info, sizeof(info)) == 0 && info.name[0] == '\0';
+}
+
+bool NamedAt(const void* address, const char* name) {
+    VirtualQueryInfo info{};
+    return sceKernelVirtualQuery(address, 0, &info, sizeof(info)) == 0 && std::strcmp(info.name, name) == 0;
+}
+
+void CheckMmapAndReservationNames() {
+    constexpr int MapFixed = 0x10;
+    constexpr int MapShared = 0x1;
+    constexpr int MapPrivate = 0x2;
+    constexpr int MapAnonymous = 0x1000;
+    void* const failed = reinterpret_cast<void*>(static_cast<std::uintptr_t>(-1));
+    void* anonymous = mmap_nid_postfix(nullptr, 3 * Page, 3, MapPrivate | MapAnonymous, -1, 0);
+    Require(anonymous != failed);
+    Require(AnonNameAt(anonymous));
+    Require(AnonNameAt(static_cast<unsigned char*>(anonymous) + 2 * Page));
+    Require(sceKernelSetVirtualRangeName(anonymous, 3 * Page, "outer") == 0);
+    Require(NamedAt(anonymous, "outer"));
+    auto* const fixedTarget = static_cast<unsigned char*>(anonymous) + Page;
+    void* const fixed = mmap_nid_postfix(fixedTarget, Page, 3, MapPrivate | MapAnonymous | MapFixed, -1, 0);
+    Require(fixed == fixedTarget);
+    Require(NamedAt(anonymous, "outer"));
+    Require(AnonNameAt(fixedTarget));
+    Require(NamedAt(fixedTarget + Page, "outer"));
+    Require(sceKernelSetVirtualRangeName(fixedTarget, Page, "inner") == 0);
+    Require(NamedAt(fixedTarget, "inner"));
+    Require(mmap_nid_postfix(fixedTarget, 0, 3, MapPrivate | MapAnonymous | MapFixed, -1, 0) == failed);
+    Require(NamedAt(fixedTarget, "inner"));
+    void* failedReserve = fixedTarget;
+    Require(sceKernelReserveVirtualRange(&failedReserve, 0, MapFixed, 0) != 0);
+    Require(NamedAt(fixedTarget, "inner"));
+    Require(sceKernelClearVirtualRangeName(fixedTarget, Page) == 0);
+    Require(NamedAt(fixedTarget, "anon"));
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(anonymous), 3 * Page) == 0);
+
+    void* shared = mmap_nid_postfix(nullptr, Page, 3, MapShared | MapAnonymous, -1, 0);
+    Require(shared != failed);
+    Require(NoNameAt(shared));
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(shared), Page) == 0);
+
+    void* reserved = nullptr;
+    Require(sceKernelReserveVirtualRange(&reserved, 2 * Page, 0, 0) == 0 && reserved != nullptr);
+    Require(AnonNameAt(reserved));
+    Require(AnonNameAt(static_cast<unsigned char*>(reserved) + Page));
+    Require(sceKernelClearVirtualRangeName(reserved, 2 * Page) == 0);
+    Require(NamedAt(reserved, "anon"));
+    Require(sceKernelSetVirtualRangeName(reserved, 2 * Page, "reserved") == 0);
+    Require(NamedAt(reserved, "reserved"));
+
+    void* base = mmap_nid_postfix(nullptr, 3 * Page, 3, MapPrivate | MapAnonymous, -1, 0);
+    Require(base != failed);
+    Require(sceKernelSetVirtualRangeName(base, 3 * Page, "outer") == 0);
+    auto* const middle = static_cast<unsigned char*>(base) + Page;
+    void* fixedReserve = middle;
+    Require(sceKernelReserveVirtualRange(&fixedReserve, Page, MapFixed, 0) == 0 && fixedReserve == middle);
+    Require(NamedAt(base, "outer"));
+    Require(AnonNameAt(middle));
+    Require(NamedAt(middle + Page, "outer"));
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(base), 3 * Page) == 0);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(reserved), 2 * Page) == 0);
+
+    void* kernelMapped = nullptr;
+    Require(sceKernelMmap(nullptr, Page, 3, MapPrivate | MapAnonymous, -1, 0, &kernelMapped) == 0 && kernelMapped != nullptr);
+    Require(AnonNameAt(kernelMapped));
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(kernelMapped), Page) == 0);
+
+#if defined(__linux__) || defined(_WIN32)
+    const auto path = std::filesystem::path("anyps5-virtual-query-mapping-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".bin");
+    {
+        std::ofstream stream(path, std::ios::binary);
+        std::vector<char> seed(Page, 0x11);
+        stream.write(seed.data(), static_cast<std::streamsize>(seed.size()));
+        Require(stream.good());
+    }
+    const int fd = sceKernelOpen(path.string().c_str(), SCE_KERNEL_O_RDWR, 0);
+    Require(fd >= 0);
+    void* sharedFile = mmap_nid_postfix(nullptr, Page, 3, MapShared, fd, 0);
+    Require(sharedFile != failed);
+    Require(NoNameAt(sharedFile));
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(sharedFile), Page) == 0);
+    void* privateFile = mmap_nid_postfix(nullptr, Page, 3, MapPrivate, fd, 0);
+    Require(privateFile != failed);
+    Require(NoNameAt(privateFile));
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(privateFile), Page) == 0);
+    Require(sceKernelClose(fd) == 0);
+    Require(std::filesystem::remove(path));
+#endif
+}
+
 }
 
 int main() {
@@ -100,5 +206,6 @@ int main() {
     CheckFlags(mapped);
     CheckAddresses();
     CheckOutput(mapped);
+    CheckMmapAndReservationNames();
     return 0;
 }

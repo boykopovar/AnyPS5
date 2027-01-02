@@ -97,19 +97,22 @@ timespec XtimeDeadline(const Xtime& time, const char* function) {
     return {static_cast<time_t>(seconds), static_cast<long>(nanos)};
 }
 
-std::chrono::system_clock::time_point XtimePoint(const Xtime& time, const char* function) {
-    const auto deadline = XtimeDeadline(time, function);
-    constexpr auto maxDuration = std::chrono::system_clock::duration::max();
-    constexpr auto minDuration = std::chrono::system_clock::duration::min();
-    constexpr auto maxSeconds = std::chrono::duration_cast<std::chrono::seconds>(maxDuration).count();
-    constexpr auto minSeconds = std::chrono::duration_cast<std::chrono::seconds>(minDuration).count();
-    constexpr auto maxNanos = std::chrono::duration_cast<std::chrono::nanoseconds>(maxDuration - std::chrono::seconds(maxSeconds)).count();
-    if (deadline.tv_sec > maxSeconds || (deadline.tv_sec == maxSeconds && deadline.tv_nsec > maxNanos) ||
-        deadline.tv_sec < minSeconds)
-        throw std::overflow_error(std::string(function) + ": xtime seconds overflow");
-    return std::chrono::system_clock::time_point(
-        std::chrono::seconds(deadline.tv_sec) +
-        std::chrono::ceil<std::chrono::system_clock::duration>(std::chrono::nanoseconds(deadline.tv_nsec)));
+std::chrono::system_clock::time_point ConsoleDeadline(const Xtime& time) {
+    constexpr std::int64_t nanosPerMicro = 1000;
+    constexpr std::uint32_t microsPerSecond = 1000000;
+    const auto now = std::chrono::floor<std::chrono::microseconds>(std::chrono::system_clock::now());
+    const auto nowSeconds = std::chrono::floor<std::chrono::seconds>(now);
+    auto carry = time.nsec / nanosPerSecond;
+    auto nanos = time.nsec % nanosPerSecond - std::chrono::nanoseconds(now - nowSeconds).count();
+    while (nanos < 0) {
+        nanos += nanosPerSecond;
+        --carry;
+    }
+    const auto seconds = static_cast<std::int64_t>(static_cast<std::uint64_t>(time.sec) + static_cast<std::uint64_t>(carry) -
+        static_cast<std::uint64_t>(nowSeconds.time_since_epoch().count()));
+    if (seconds < 0) return now;
+    const auto micros = static_cast<std::uint32_t>(seconds) * microsPerSecond + static_cast<std::uint32_t>((nanos + nanosPerMicro - 1) / nanosPerMicro);
+    return now + std::chrono::microseconds(micros);
 }
 
 constexpr int threadSuccess = 0;
@@ -372,6 +375,39 @@ DinkumwareCondition* ResolveCondition(void** handle, const char* function) {
     return condition;
 }
 
+bool DestroyedMutex(void** handle) {
+    return handle && __atomic_load_n(handle, __ATOMIC_ACQUIRE) == &destroyedMutexMarker;
+}
+
+bool DestroyedCondition(void** handle) {
+    return handle && reinterpret_cast<std::uintptr_t>(__atomic_load_n(handle, __ATOMIC_ACQUIRE)) == destroyedConditionHandle;
+}
+
+template<class TObject>
+bool CreateInZeroedHandle(void** handle) {
+    if (!handle || __atomic_load_n(handle, __ATOMIC_ACQUIRE)) return true;
+    const GuestArena::HostWrite slotWrite(handle, sizeof(*handle));
+    if (!slotWrite.Open() || !GuestWritable_nid_no_patch(handle, sizeof(*handle))) return true;
+    std::unique_ptr<TObject> created;
+    try {
+        created = std::make_unique<TObject>();
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
+    void* expected = nullptr;
+    if (__atomic_compare_exchange_n(handle, &expected, static_cast<void*>(created.get()), false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+        created.release();
+    return true;
+}
+
+bool ReadyToWait(void** conditionHandle, void** mutexHandle, const char* function) {
+    const bool condition = !DestroyedCondition(conditionHandle) && CreateInZeroedHandle<DinkumwareCondition>(conditionHandle);
+    if (condition) ResolveCondition(conditionHandle, function);
+    const bool mutex = !DestroyedMutex(mutexHandle) && CreateInZeroedHandle<DinkumwareMutex>(mutexHandle);
+    if (mutex) ResolveMutex(mutexHandle, function);
+    return condition && mutex;
+}
+
 bool IsOwnedByCaller(const DinkumwareMutex* mutex) {
     return mutex->owner.load(std::memory_order_acquire) == std::this_thread::get_id() && mutex->count > 0;
 }
@@ -427,7 +463,7 @@ void APS5_VABI _Mtx_destroy_nid_no_patch(void** handle) {
         return;
     auto* mutex = ResolveMutex(handle, "_Mtx_destroy");
     if (mutex->count != 0)
-        throw std::logic_error("_Mtx_destroy: mutex destroyed while locked");
+        return;
     void* const destroyed = &destroyedMutexMarker;
     const bool marked = GuestCopyOut_nid_no_patch(handle, &destroyed, sizeof(destroyed));
     errno = savedErrno;
@@ -443,6 +479,8 @@ void APS5_VABI _Mtx_destroy_nid_postfix(void** handle) {
 }
 
 int APS5_VABI _Mtx_lock_nid_no_patch(void** handle) {
+    if (DestroyedMutex(handle) || !CreateInZeroedHandle<DinkumwareMutex>(handle))
+        return threadError;
     auto* mutex = ResolveMutex(handle, "_Mtx_lock");
     const auto self = std::this_thread::get_id();
     if (mutex->owner.load(std::memory_order_acquire) == self) {
@@ -474,18 +512,11 @@ int APS5_VABI _Mtx_trylock_nid_no_patch(void** handle) {
     if (current == &destroyedMutexMarker)
         return threadError;
     if (!current) {
-        const GuestArena::HostWrite slotWrite(handle, sizeof(*handle));
-        if (slotWrite.Open() && GuestWritable_nid_no_patch(handle, sizeof(*handle))) {
-            auto* created = new (std::nothrow) DinkumwareMutex();
-            if (!created)
-                return threadNomem;
-            void* expected = nullptr;
-            if (!__atomic_compare_exchange_n(handle, &expected, static_cast<void*>(created), false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
-                delete created;
-            current = __atomic_load_n(handle, __ATOMIC_ACQUIRE);
-            if (current == &destroyedMutexMarker)
-                return threadError;
-        }
+        if (!CreateInZeroedHandle<DinkumwareMutex>(handle))
+            return threadNomem;
+        current = __atomic_load_n(handle, __ATOMIC_ACQUIRE);
+        if (current == &destroyedMutexMarker)
+            return threadError;
     }
     if (current && static_cast<const DinkumwareMutex*>(current)->tag != mutexTag)
         return threadError;
@@ -520,7 +551,7 @@ int APS5_VABI _Mtx_timedlock_nid_postfix(void** handle, const Xtime* target) {
     errno = savedErrno;
     if (!readable)
         GuestFault_nid_no_patch(__func__);
-    const auto deadline = XtimePoint(wanted, "_Mtx_timedlock");
+    const auto deadline = ConsoleDeadline(wanted);
     if (!__atomic_load_n(handle, __ATOMIC_ACQUIRE)) {
         const GuestArena::HostWrite slotWrite(handle, sizeof(*handle));
         if (slotWrite.Open() && GuestWritable_nid_no_patch(handle, sizeof(*handle))) {
@@ -556,6 +587,8 @@ int APS5_VABI _Mtx_timedlock_nid_postfix(void** handle, const Xtime* target) {
 }
 
 int APS5_VABI _Mtx_unlock_nid_no_patch(void** handle) {
+    if (DestroyedMutex(handle) || !CreateInZeroedHandle<DinkumwareMutex>(handle))
+        return threadSuccess;
     auto* mutex = ResolveMutex(handle, "_Mtx_unlock");
     if (!IsOwnedByCaller(mutex))
         return threadSuccess;
@@ -627,6 +660,8 @@ void APS5_VABI _Cnd_destroy_nid_postfix(void** handle) {
 }
 
 int APS5_VABI _Cnd_wait_nid_no_patch(void** conditionHandle, void** mutexHandle) {
+    if (!ReadyToWait(conditionHandle, mutexHandle, "_Cnd_wait"))
+        return threadSuccess;
     auto* condition = ResolveCondition(conditionHandle, "_Cnd_wait");
     auto* mutex = ResolveMutex(mutexHandle, "_Cnd_wait");
     if (!IsOwnedByCaller(mutex))
@@ -651,9 +686,11 @@ int APS5_VABI _Cnd_wait_nid_postfix(void** conditionHandle, void** mutexHandle) 
 }
 
 int APS5_VABI _Cnd_timedwait_nid_no_patch(void** conditionHandle, void** mutexHandle, const Xtime* target) {
+    if (target && !ReadyToWait(conditionHandle, mutexHandle, "_Cnd_timedwait"))
+        return threadError;
     if (!target)
         APS5_INVALID_ARG_EX;
-    const auto deadlineTime = XtimePoint(LoadXtime(target, "_Cnd_timedwait_nid_postfix"), "_Cnd_timedwait");
+    const auto deadlineTime = ConsoleDeadline(LoadXtime(target, "_Cnd_timedwait_nid_postfix"));
     auto* condition = ResolveCondition(conditionHandle, "_Cnd_timedwait");
     auto* mutex = ResolveMutex(mutexHandle, "_Cnd_timedwait");
     if (!IsOwnedByCaller(mutex))
@@ -679,6 +716,8 @@ int APS5_VABI _Cnd_timedwait_nid_postfix(void** conditionHandle, void** mutexHan
 }
 
 int APS5_VABI _Cnd_broadcast_nid_no_patch(void** handle) {
+    if (DestroyedCondition(handle) || !CreateInZeroedHandle<DinkumwareCondition>(handle))
+        return threadSuccess;
     ResolveCondition(handle, "_Cnd_broadcast")->native.notify_all();
     return threadSuccess;
 }
@@ -689,6 +728,8 @@ int APS5_VABI _Cnd_broadcast_nid_postfix(void** handle) {
 }
 
 int SignalCondition_nid_no_patch(void** handle) {
+    if (DestroyedCondition(handle) || !CreateInZeroedHandle<DinkumwareCondition>(handle))
+        return threadSuccess;
     ResolveCondition(handle, "_Cnd_signal")->native.notify_one();
     return threadSuccess;
 }
@@ -932,8 +973,9 @@ void APS5_VABI _ZNSt4_PadC2EPKc_nid_postfix(GuestPad* pad, const char* name) {
 }
 
 void APS5_VABI _ZNSt4_PadD2Ev_nid_postfix(GuestPad* pad) {
-    if (!pad) APS5_INVALID_ARG_EX;
+    if (!pad || !pad->mutex) APS5_INVALID_ARG_EX;
     RequireThrd(_Mtx_unlock_nid_postfix(&pad->mutex), "_Pad::~_Pad: _Mtx_unlock");
+    if (ResolveMutex(&pad->mutex, "_Pad::~_Pad")->count != 0) throw std::logic_error("_Pad::~_Pad: another thread holds the mutex");
     _Mtx_destroy_nid_postfix(&pad->mutex);
     pad->mutex = nullptr;
     _Cnd_destroy_nid_postfix(&pad->condition);

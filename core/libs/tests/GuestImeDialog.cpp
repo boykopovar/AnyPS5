@@ -106,6 +106,32 @@ void Close() {
     Require(sceImeDialogGetStatus() == StatusNone);
 }
 
+void CheckInitialTextSurrogateBoundary() {
+    char16_t buffer[] = u"A\U0001F600";
+    ImeKeyboardView view;
+    Open(DialogParam(buffer, 3));
+    Require(ImeReadKeyboardView_nid_postfix(view) && view.text == u"A\U0001F600" && view.caret == 3);
+    Press(SDL_SCANCODE_LEFT);
+    Require(ImeReadKeyboardView_nid_postfix(view) && view.caret == 1);
+    Press(SDL_SCANCODE_RETURN);
+    Require(EndStatus() == EndStatusOk && std::u16string(buffer) == u"A\U0001F600");
+    Close();
+
+    Open(DialogParam(buffer, 2));
+    Require(ImeReadKeyboardView_nid_postfix(view) && view.text == u"A" && view.caret == 1);
+    Type("B");
+    Require(ImeReadKeyboardView_nid_postfix(view) && view.text == u"AB" && view.caret == 2);
+    Press(SDL_SCANCODE_ESCAPE);
+    Require(EndStatus() == EndStatusUserCanceled && std::u16string(buffer) == u"A\U0001F600");
+    Close();
+
+    Open(DialogParam(buffer, 2));
+    Require(std::u16string(buffer) == u"A\U0001F600");
+    Press(SDL_SCANCODE_RETURN);
+    Require(EndStatus() == EndStatusOk && std::u16string(buffer) == u"A");
+    Close();
+}
+
 }
 
 int main() {
@@ -149,6 +175,8 @@ int main() {
     Require(sceImeDialogAbort() == ErrorNotOpened);
     Close();
     Require(sceImeDialogTerm() == ErrorNotInUse);
+
+    CheckInitialTextSurrogateBoundary();
 
     buffer[0] = u'\0';
     Open(param);

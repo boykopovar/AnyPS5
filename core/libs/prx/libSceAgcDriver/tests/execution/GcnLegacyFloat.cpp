@@ -22,6 +22,7 @@ using ShaderRecompiler::ShaderStage;
 constexpr std::size_t BlockBytes = 65536;
 constexpr std::uintptr_t GcnAddressLimit = std::uintptr_t{1} << 44u;
 constexpr std::uint32_t AnyNan = 0xffffffffu;
+constexpr std::uint64_t AnyNan64 = 0xffffffffffffffffu;
 
 enum class Form { Vop1, Vop2, Vop3 };
 
@@ -35,9 +36,20 @@ struct Case {
     std::uint32_t absolute;
     std::uint32_t omod;
     std::uint32_t clamp;
+    std::uint32_t previous = 0u;
 };
 
-constexpr std::array<Case, 146> Cases{{
+struct DoubleCase {
+    std::uint32_t op;
+    std::uint64_t source;
+    std::uint64_t expected;
+    std::uint32_t negate = 0u;
+    std::uint32_t absolute = 0u;
+    std::uint32_t omod = 0u;
+    std::uint32_t clamp = 0u;
+};
+
+constexpr std::array<Case, 196> Cases{{
     {Form::Vop2, 0x00du, 0x3f800000u, 0x40000000u, 0x3f800000u, 0u, 0u, 0u, 0u},
     {Form::Vop3, 0x10du, 0x3f800000u, 0x40000000u, 0x3f800000u, 0u, 0u, 0u, 0u},
     {Form::Vop2, 0x00du, 0x40000000u, 0x3f800000u, 0x3f800000u, 0u, 0u, 0u, 0u},
@@ -184,9 +196,105 @@ constexpr std::array<Case, 146> Cases{{
     {Form::Vop3, 0x1a9u, 0x7f800000u, 0x00000000u, 0x80000000u, 1u, 0u, 0u, 0u},
     {Form::Vop3, 0x1adu, 0xc0800000u, 0x00000000u, 0x3f000000u, 0u, 1u, 0u, 0u},
     {Form::Vop3, 0x1a6u, 0xbf800000u, 0x00000000u, 0x00000000u, 1u, 0u, 0u, 0u},
+    {Form::Vop1, 0x045u, 0x3f800000u, 0x00000000u, 0x00000000u, 0u, 0u, 0u, 0u},
+    {Form::Vop3, 0x1c5u, 0x3f800000u, 0x00000000u, 0x00000000u, 0u, 0u, 0u, 0u},
+    {Form::Vop1, 0x045u, 0x41000000u, 0x00000000u, 0x40400000u, 0u, 0u, 0u, 0u},
+    {Form::Vop3, 0x1c5u, 0x41000000u, 0x00000000u, 0x40400000u, 0u, 0u, 0u, 0u},
+    {Form::Vop1, 0x045u, 0x3e800000u, 0x00000000u, 0xc0000000u, 0u, 0u, 0u, 0u},
+    {Form::Vop3, 0x1c5u, 0x3e800000u, 0x00000000u, 0xc0000000u, 0u, 0u, 0u, 0u},
+    {Form::Vop1, 0x045u, 0x00000000u, 0x00000000u, 0xff800000u, 0u, 0u, 0u, 0u},
+    {Form::Vop3, 0x1c5u, 0x00000000u, 0x00000000u, 0xff800000u, 0u, 0u, 0u, 0u},
+    {Form::Vop1, 0x045u, 0x80000000u, 0x00000000u, 0xff800000u, 0u, 0u, 0u, 0u},
+    {Form::Vop3, 0x1c5u, 0x80000000u, 0x00000000u, 0xff800000u, 0u, 0u, 0u, 0u},
+    {Form::Vop1, 0x045u, 0x7f800000u, 0x00000000u, 0x7f800000u, 0u, 0u, 0u, 0u},
+    {Form::Vop3, 0x1c5u, 0x7f800000u, 0x00000000u, 0x7f800000u, 0u, 0u, 0u, 0u},
+    {Form::Vop1, 0x045u, 0xbf800000u, 0x00000000u, AnyNan, 0u, 0u, 0u, 0u},
+    {Form::Vop3, 0x1c5u, 0xbf800000u, 0x00000000u, AnyNan, 0u, 0u, 0u, 0u},
+    {Form::Vop1, 0x045u, 0xff800000u, 0x00000000u, AnyNan, 0u, 0u, 0u, 0u},
+    {Form::Vop3, 0x1c5u, 0xff800000u, 0x00000000u, AnyNan, 0u, 0u, 0u, 0u},
+    {Form::Vop1, 0x045u, 0x7fc00001u, 0x00000000u, AnyNan, 0u, 0u, 0u, 0u},
+    {Form::Vop3, 0x1c5u, 0x7fc00001u, 0x00000000u, AnyNan, 0u, 0u, 0u, 0u},
+    {Form::Vop1, 0x046u, 0x00000000u, 0x00000000u, 0x3f800000u, 0u, 0u, 0u, 0u},
+    {Form::Vop3, 0x1c6u, 0x00000000u, 0x00000000u, 0x3f800000u, 0u, 0u, 0u, 0u},
+    {Form::Vop1, 0x046u, 0x80000000u, 0x00000000u, 0x3f800000u, 0u, 0u, 0u, 0u},
+    {Form::Vop3, 0x1c6u, 0x80000000u, 0x00000000u, 0x3f800000u, 0u, 0u, 0u, 0u},
+    {Form::Vop1, 0x046u, 0x40400000u, 0x00000000u, 0x41000000u, 0u, 0u, 0u, 0u},
+    {Form::Vop3, 0x1c6u, 0x40400000u, 0x00000000u, 0x41000000u, 0u, 0u, 0u, 0u},
+    {Form::Vop1, 0x046u, 0xbf800000u, 0x00000000u, 0x3f000000u, 0u, 0u, 0u, 0u},
+    {Form::Vop3, 0x1c6u, 0xbf800000u, 0x00000000u, 0x3f000000u, 0u, 0u, 0u, 0u},
+    {Form::Vop1, 0x046u, 0x7f800000u, 0x00000000u, 0x7f800000u, 0u, 0u, 0u, 0u},
+    {Form::Vop3, 0x1c6u, 0x7f800000u, 0x00000000u, 0x7f800000u, 0u, 0u, 0u, 0u},
+    {Form::Vop1, 0x046u, 0xff800000u, 0x00000000u, 0x00000000u, 0u, 0u, 0u, 0u},
+    {Form::Vop3, 0x1c6u, 0xff800000u, 0x00000000u, 0x00000000u, 0u, 0u, 0u, 0u},
+    {Form::Vop1, 0x046u, 0x7fc00001u, 0x00000000u, AnyNan, 0u, 0u, 0u, 0u},
+    {Form::Vop3, 0x1c6u, 0x7fc00001u, 0x00000000u, AnyNan, 0u, 0u, 0u, 0u},
+    {Form::Vop3, 0x1c5u, 0xc1000000u, 0x00000000u, 0x40400000u, 1u, 0u, 0u, 0u},
+    {Form::Vop3, 0x1c5u, 0xc1000000u, 0x00000000u, 0x40c00000u, 0u, 1u, 1u, 0u},
+    {Form::Vop3, 0x1c6u, 0x40400000u, 0x00000000u, 0x3e000000u, 1u, 0u, 0u, 0u},
+    {Form::Vop3, 0x1c6u, 0x40400000u, 0x00000000u, 0x3f800000u, 0u, 0u, 0u, 1u},
+    {Form::Vop2, 0x02cu, 0x40400000u, 0x00000000u, 0xaabbcc03u, 0u, 0u, 0u, 0u, 0xaabbccddu},
+    {Form::Vop3, 0x12cu, 0x40400000u, 0x00000000u, 0xaabbcc03u, 0u, 0u, 0u, 0u, 0xaabbccddu},
+    {Form::Vop2, 0x02cu, 0x437f0000u, 0x00000001u, 0xaabbffddu, 0u, 0u, 0u, 0u, 0xaabbccddu},
+    {Form::Vop3, 0x12cu, 0x437f0000u, 0x00000001u, 0xaabbffddu, 0u, 0u, 0u, 0u, 0xaabbccddu},
+    {Form::Vop2, 0x02cu, 0x43960000u, 0x00000002u, 0xaaffccddu, 0u, 0u, 0u, 0u, 0xaabbccddu},
+    {Form::Vop3, 0x12cu, 0x43960000u, 0x00000002u, 0xaaffccddu, 0u, 0u, 0u, 0u, 0xaabbccddu},
+    {Form::Vop2, 0x02cu, 0xc0a00000u, 0x00000003u, 0x00bbccddu, 0u, 0u, 0u, 0u, 0xaabbccddu},
+    {Form::Vop3, 0x12cu, 0xc0a00000u, 0x00000003u, 0x00bbccddu, 0u, 0u, 0u, 0u, 0xaabbccddu},
+    {Form::Vop2, 0x02cu, 0x7f800000u, 0x00000000u, 0xaabbccffu, 0u, 0u, 0u, 0u, 0xaabbccddu},
+    {Form::Vop3, 0x12cu, 0x7f800000u, 0x00000000u, 0xaabbccffu, 0u, 0u, 0u, 0u, 0xaabbccddu},
+    {Form::Vop2, 0x02cu, 0xff800000u, 0x00000001u, 0xaabb00ddu, 0u, 0u, 0u, 0u, 0xaabbccddu},
+    {Form::Vop3, 0x12cu, 0xff800000u, 0x00000001u, 0xaabb00ddu, 0u, 0u, 0u, 0u, 0xaabbccddu},
+    {Form::Vop3, 0x12cu, 0xc0e00000u, 0x00000002u, 0xaa07ccddu, 1u, 0u, 0u, 0u, 0xaabbccddu},
+    {Form::Vop3, 0x12cu, 0xc0e00000u, 0x00000003u, 0x07bbccddu, 0u, 1u, 0u, 0u, 0xaabbccddu},
 }};
 
-alignas(256) std::array<std::uint32_t, Cases.size() * 8u + 1u> Code{};
+constexpr std::array<DoubleCase, 43> DoubleCases{{
+    {0x030u, 0x0000000000000000u, 0x7fefffffffffffffu},
+    {0x1b0u, 0x0000000000000000u, 0x7fefffffffffffffu},
+    {0x030u, 0x8000000000000000u, 0xffefffffffffffffu},
+    {0x1b0u, 0x8000000000000000u, 0xffefffffffffffffu},
+    {0x030u, 0x0000000000000001u, 0x7fefffffffffffffu},
+    {0x1b0u, 0x0000000000000001u, 0x7fefffffffffffffu},
+    {0x030u, 0x8000000000000001u, 0xffefffffffffffffu},
+    {0x1b0u, 0x8000000000000001u, 0xffefffffffffffffu},
+    {0x030u, 0x7ff0000000000000u, 0x0000000000000000u},
+    {0x1b0u, 0x7ff0000000000000u, 0x0000000000000000u},
+    {0x030u, 0xfff0000000000000u, 0x8000000000000000u},
+    {0x1b0u, 0xfff0000000000000u, 0x8000000000000000u},
+    {0x030u, 0x4000000000000000u, 0x3fe0000000000000u},
+    {0x1b0u, 0x4000000000000000u, 0x3fe0000000000000u},
+    {0x030u, 0xc010000000000000u, 0xbfd0000000000000u},
+    {0x1b0u, 0xc010000000000000u, 0xbfd0000000000000u},
+    {0x030u, 0x0010000000000000u, 0x7fd0000000000000u},
+    {0x1b0u, 0x0010000000000000u, 0x7fd0000000000000u},
+    {0x030u, 0x7ff8000000000001u, AnyNan64},
+    {0x1b0u, 0x7ff8000000000001u, AnyNan64},
+    {0x032u, 0x0000000000000000u, 0x7fefffffffffffffu},
+    {0x1b2u, 0x0000000000000000u, 0x7fefffffffffffffu},
+    {0x032u, 0x8000000000000000u, 0xffefffffffffffffu},
+    {0x1b2u, 0x8000000000000000u, 0xffefffffffffffffu},
+    {0x032u, 0x7ff0000000000000u, 0x0000000000000000u},
+    {0x1b2u, 0x7ff0000000000000u, 0x0000000000000000u},
+    {0x032u, 0xfff0000000000000u, AnyNan64},
+    {0x1b2u, 0xfff0000000000000u, AnyNan64},
+    {0x032u, 0xbff0000000000000u, AnyNan64},
+    {0x1b2u, 0xbff0000000000000u, AnyNan64},
+    {0x032u, 0x4010000000000000u, 0x3fe0000000000000u},
+    {0x1b2u, 0x4010000000000000u, 0x3fe0000000000000u},
+    {0x032u, 0x3fd0000000000000u, 0x4000000000000000u},
+    {0x1b2u, 0x3fd0000000000000u, 0x4000000000000000u},
+    {0x032u, 0x0010000000000000u, 0x5fe0000000000000u},
+    {0x1b2u, 0x0010000000000000u, 0x5fe0000000000000u},
+    {0x032u, 0x7ff8000000000001u, AnyNan64},
+    {0x1b2u, 0x7ff8000000000001u, AnyNan64},
+    {0x1b0u, 0x0000000000000000u, 0xffefffffffffffffu, 1u, 0u, 0u, 0u},
+    {0x1b0u, 0x0000000000000000u, 0x3ff0000000000000u, 0u, 0u, 0u, 1u},
+    {0x1b0u, 0xc010000000000000u, 0x3fd0000000000000u, 0u, 1u, 0u, 0u},
+    {0x1b2u, 0xc010000000000000u, 0x3fe0000000000000u, 1u, 0u, 0u, 0u},
+    {0x1b2u, 0x8000000000000000u, 0x7fefffffffffffffu, 0u, 1u, 0u, 0u},
+}};
+
+alignas(256) std::array<std::uint32_t, Cases.size() * 10u + DoubleCases.size() * 10u + 1u> Code{};
 
 void Append(const Case& test, std::size_t& cursor) {
     if (test.form == Form::Vop1) {
@@ -199,18 +307,34 @@ void Append(const Case& test, std::size_t& cursor) {
     }
 }
 
-void BuildProgram() {
+std::size_t BuildProgram(std::size_t doubleCases) {
     std::size_t cursor = 0;
     for (std::size_t index = 0; index < Cases.size(); ++index) {
         Code[cursor++] = 0x7e0002ffu;
         Code[cursor++] = Cases[index].a;
         Code[cursor++] = 0x7e0202ffu;
         Code[cursor++] = Cases[index].b;
+        Code[cursor++] = 0x7e0402ffu;
+        Code[cursor++] = Cases[index].previous;
         Append(Cases[index], cursor);
         Code[cursor++] = 0xe0700000u | static_cast<std::uint32_t>(index * 4u);
         Code[cursor++] = 0x80000000u | (2u << 8u);
     }
+    for (std::size_t index = 0; index < doubleCases; ++index) {
+        const auto& test = DoubleCases[index];
+        Code[cursor++] = 0x7e0002ffu;
+        Code[cursor++] = static_cast<std::uint32_t>(test.source);
+        Code[cursor++] = 0x7e0202ffu;
+        Code[cursor++] = static_cast<std::uint32_t>(test.source >> 32u);
+        Append({test.op < 0x180u ? Form::Vop1 : Form::Vop3, test.op, 0u, 0u, 0u, test.negate, test.absolute, test.omod, test.clamp}, cursor);
+        const auto offset = static_cast<std::uint32_t>((Cases.size() + index * 2u) * 4u);
+        for (const std::uint32_t word : {0u, 1u}) {
+            Code[cursor++] = 0xe0700000u | (offset + word * 4u);
+            Code[cursor++] = 0x80000000u | ((2u + word) << 8u);
+        }
+    }
     Code[cursor++] = 0xbf810000u;
+    return cursor;
 }
 
 class LowBlock {
@@ -239,6 +363,11 @@ bool IsNan(std::uint32_t bits) {
     return (bits & 0x7fffffffu) > 0x7f800000u;
 }
 
+bool IsNan64(std::uint32_t low, std::uint32_t high) {
+    const auto magnitude = high & 0x7fffffffu;
+    return magnitude > 0x7ff00000u || (magnitude == 0x7ff00000u && low != 0u);
+}
+
 }
 
 int main() {
@@ -251,22 +380,24 @@ int main() {
             std::puts("skipped, the guest arena block lies above the 44-bit GCN V# address range");
             return VulkanTestSkipped;
         }
-        BuildProgram();
-        const auto words = static_cast<std::uint32_t>(Cases.size());
+        const std::size_t doubleCases = TargetHasCapability(device->Target(), spv::CapabilityFloat64) ? DoubleCases.size() : 0u;
+        if (doubleCases == 0u) std::puts("the f64 cases do not run, the device has no shaderFloat64");
+        const std::span<const std::uint32_t> code(Code.data(), BuildProgram(doubleCases));
+        const auto words = static_cast<std::uint32_t>(Cases.size() + doubleCases * 2u);
         std::fill_n(block.Data(), words, 0xdeadbeefu);
         const auto address = reinterpret_cast<std::uintptr_t>(block.Data());
         const std::array<std::uint32_t, 4> userData{static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu), words * 4u, 0xfacu | (4u << 12u) | (4u << 15u)};
-        const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(Code.data()), std::as_bytes(std::span(Code))}}};
+        const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)}}};
         const ShaderRecompiler::ShaderComputeStageInfo compute{{64u, 1u, 1u}, 0u, {false, false, false}, false, 1u};
         ShaderRecompiler::RecompileRequest request{
-            {ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(Code.data()), Code, 0, {}},
+            {ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(code.data()), code, 0, {}},
             {64u, 0, userData, compute, std::nullopt, std::nullopt, memory},
             device->Target(),
             {0, 0, 0, 128}
         };
         request.useCache = false;
         const auto result = ShaderRecompiler::Recompile(request);
-        device->Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(Code.data()));
+        device->Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
         device->WaitIdle();
         std::vector<std::uint32_t> stored(words);
         AgcDriver::GuestMemory::Read(address, std::as_writable_bytes(std::span(stored)), 4);
@@ -277,6 +408,15 @@ int main() {
             if (matches) continue;
             ++failures;
             std::cerr << "case " << index << " op " << Hex(test.op) << " of " << Hex(test.a) << ", " << Hex(test.b) << ": " << Hex(stored[index]) << ", expected " << Hex(test.expected) << '\n';
+        }
+        for (std::size_t index = 0; index < doubleCases; ++index) {
+            const auto& test = DoubleCases[index];
+            const auto low = stored[Cases.size() + index * 2u];
+            const auto high = stored[Cases.size() + index * 2u + 1u];
+            const bool matches = test.expected == AnyNan64 ? IsNan64(low, high) : low == static_cast<std::uint32_t>(test.expected) && high == static_cast<std::uint32_t>(test.expected >> 32u);
+            if (matches) continue;
+            ++failures;
+            std::cerr << "double case " << index << " op " << Hex(test.op) << " of " << Hex(static_cast<std::uint32_t>(test.source >> 32u)) << ' ' << Hex(static_cast<std::uint32_t>(test.source)) << ": " << Hex(high) << ' ' << Hex(low) << ", expected " << Hex(static_cast<std::uint32_t>(test.expected >> 32u)) << ' ' << Hex(static_cast<std::uint32_t>(test.expected)) << '\n';
         }
         Require(failures == 0, "GCN legacy float: " + std::to_string(failures) + " cases differ");
         std::puts("GCN legacy float tests passed");
