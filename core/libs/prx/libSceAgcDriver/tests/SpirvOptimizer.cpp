@@ -1039,7 +1039,7 @@ std::size_t repeatedBlockBallots(const std::vector<std::uint32_t>& words) {
     std::set<std::array<std::uint32_t, 3>> seen;
     for (std::size_t offset = 5; offset < words.size(); offset += words[offset] >> spv::WordCountShift) {
         const auto opcode = words[offset] & spv::OpCodeMask;
-        if (opcode == spv::OpLabel || opcode == spv::OpFunctionCall) seen.clear();
+        if (opcode == spv::OpLabel || opcode == spv::OpFunctionCall || opcode == spv::OpDemoteToHelperInvocation) seen.clear();
         if (opcode == spv::OpGroupNonUniformBallot && !seen.insert({words[offset + 1], words[offset + 3], words[offset + 4]}).second) ++repeats;
     }
     return repeats;
@@ -1088,6 +1088,18 @@ OpFunctionEnd
 )" + body + "OpReturn\nOpFunctionEnd\n";
 }
 
+std::string demotedBallotModuleSource(const std::string& body) {
+    auto source = ballotModuleSource(body);
+    const auto capability = source.find("OpCapability GroupNonUniformBallot\n");
+    source.replace(capability, std::string("OpCapability GroupNonUniformBallot\n").size(),
+                   "OpCapability GroupNonUniformBallot\nOpCapability DemoteToHelperInvocation\nOpExtension \"SPV_EXT_demote_to_helper_invocation\"\n");
+    const auto entry = source.find("OpEntryPoint GLCompute %main \"main\"");
+    source.replace(entry, std::string("OpEntryPoint GLCompute %main \"main\"").size(), "OpEntryPoint Fragment %main \"main\"");
+    const auto mode = source.find("OpExecutionMode %main LocalSize 32 1 1");
+    source.replace(mode, std::string("OpExecutionMode %main LocalSize 32 1 1").size(), "OpExecutionMode %main OriginUpperLeft");
+    return source;
+}
+
 void testBallotsMergedIntoOneBlockShareOneBallot(bool optimizationEnabled) {
     const auto merged = assemble(ballotModuleSource(R"(%first = OpGroupNonUniformBallot %uvec4 %subgroup %predicate
 OpStore %slot1 %first
@@ -1100,6 +1112,8 @@ OpStore %slot2 %second
     check(repeatedBlockBallots(output) == 0, "a block merged by the optimizer ballots one predicate twice");
     check(opcodeCount(output, spv::OpStore) == 2, "ballot collapse lost a store");
     if (optimizationEnabled) check(opcodeCount(output, spv::OpGroupNonUniformBallot) == 1, "blocks merged by the optimizer kept both ballots");
+    const auto acrossLabel = ShaderRecompiler::ValidateAndOptimizeSpirv(merged, Vulkan11, Spirv13, false, false);
+    check(opcodeCount(acrossLabel, spv::OpGroupNonUniformBallot) == 2, "a ballot was shared across a label boundary");
 
     const auto oneBlock = assemble(ballotModuleSource(R"(%first = OpGroupNonUniformBallot %uvec4 %subgroup %predicate
 %different = OpGroupNonUniformBallot %uvec4 %subgroup %other
@@ -1113,6 +1127,9 @@ OpStore %slot3 %second
         const auto label = std::string(optimize ? "optimized" : "unoptimized");
         check(repeatedBlockBallots(collapsed) == 0, label + ": one block ballots one predicate twice");
         check(opcodeCount(collapsed, spv::OpGroupNonUniformBallot) == 2, label + ": a different predicate lost its ballot");
+        if (!optimize) check(opcodeCount(collapsed, spv::OpCopyObject) == 1, label + ": a same-block repeated ballot did not become a copy");
+        spvtools::SpirvTools validator(SPV_ENV_VULKAN_1_1);
+        check(validator.Validate(collapsed), label + ": ballot reuse produced invalid SPIR-V");
     }
 
     const auto called = assemble(ballotModuleSource(R"(%first = OpGroupNonUniformBallot %uvec4 %subgroup %predicate
@@ -1123,6 +1140,19 @@ OpStore %slot2 %second
 )"));
     const auto acrossCall = ShaderRecompiler::ValidateAndOptimizeSpirv(called, Vulkan11, Spirv13, false, false);
     check(opcodeCount(acrossCall, spv::OpGroupNonUniformBallot) == 2, "a ballot was shared across a function call");
+
+    const auto demoted = assemble(demotedBallotModuleSource(R"(%first = OpGroupNonUniformBallot %uvec4 %subgroup %predicate
+OpStore %slot1 %first
+OpDemoteToHelperInvocation
+%second = OpGroupNonUniformBallot %uvec4 %subgroup %predicate
+OpStore %slot2 %second
+)"));
+    spvtools::SpirvTools validator(SPV_ENV_VULKAN_1_1);
+    check(validator.Validate(demoted), "the helper-demotion ballot fixture is invalid");
+    const auto acrossDemote = ShaderRecompiler::ValidateAndOptimizeSpirv(demoted, Vulkan11, Spirv13, false, false);
+    check(validator.Validate(acrossDemote), "ballot reuse across helper demotion produced invalid SPIR-V");
+    check(repeatedBlockBallots(acrossDemote) == 0, "ballot reuse crossed a helper-demotion boundary");
+    check(opcodeCount(acrossDemote, spv::OpGroupNonUniformBallot) == 2, "a ballot was shared across helper demotion");
 }
 
 std::string privateTableModuleSource(const std::string& body, bool functionTable = false) {
