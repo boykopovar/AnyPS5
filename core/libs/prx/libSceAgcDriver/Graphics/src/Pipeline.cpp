@@ -920,9 +920,8 @@ PipelineLibraryPath libraryRefusal(const Context& context, const State& state, s
     if (!context.graphicsPipelineLibrary) return Path::Unsupported;
     if (state.rasterizerDiscard) return Path::RasterizerDiscard;
     if (context.pipelineExecutableInfo) return Path::ExecutableInfo;
-    if (state.stages.tessellation && !context.tessellationPipelineCache) return Path::TessellationWithoutCache;
+    if ((state.stages.tessellation || state.rectList) && !context.tessellationPipelineCache) return Path::TessellationWithoutCache;
     if (state.depthBiasPerFace) return Path::DepthBiasPerFace;
-    if (state.rectList) return Path::RectList;
     if (DrawsLinePrimitives(state)) return Path::LinePrimitives;
     if (BarycentricPatches(state, shaders)) return Path::BarycentricPatches;
     if (SplitsAlternateAlpha(state)) return Path::AlternateAlpha;

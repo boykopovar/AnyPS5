@@ -258,9 +258,9 @@ bool BuildsEarlyTestsModule(const std::shared_ptr<VulkanDevice>& device, const G
     return device != nullptr && graphics.pixelEarlyZ && Graphics::PartialSampleMask(graphics) && Graphics::DepthStencilTests(graphics) && Graphics::SampleMaskAfterEarlyTests(device->graphicsContext(), graphics, stages);
 }
 
-void QueueLibrariesAhead(const std::shared_ptr<VulkanDevice>& device, const Graphics::ShaderStages& stageSet, const std::vector<Graphics::CompiledShader>& stages, const std::vector<std::shared_ptr<const ShaderRecompiler::RecompileResult>>& compiledStages, const std::vector<StageCapture>& captures, const std::vector<StageDataHit>& stageData, const std::vector<std::shared_ptr<DispatchVariant>>& matched, const std::vector<std::shared_ptr<DispatchVariant>>& fresh) {
+void QueueLibrariesAhead(const std::shared_ptr<VulkanDevice>& device, const Graphics::State& graphics, const std::vector<Graphics::CompiledShader>& stages, const std::vector<std::shared_ptr<const ShaderRecompiler::RecompileResult>>& compiledStages, const std::vector<StageCapture>& captures, const std::vector<StageDataHit>& stageData, const std::vector<std::shared_ptr<DispatchVariant>>& matched, const std::vector<std::shared_ptr<DispatchVariant>>& fresh) {
     static const bool enabled = std::getenv("APS5_NO_LIBRARIES_AHEAD") == nullptr;
-    if (!enabled || device == nullptr || !device->QueueGraphicsLibrariesAhead(stages)) return;
+    if (!enabled || device == nullptr || !device->QueueGraphicsLibrariesAhead(stages, graphics)) return;
     std::vector<std::shared_ptr<const void>> candidates(compiledStages.begin(), compiledStages.end());
     for (const auto& capture : captures) candidates.insert(candidates.end(), {capture.compiled, capture.registeredViews});
     for (const auto& hit : stageData) candidates.push_back(hit.compiled);
@@ -278,9 +278,9 @@ void QueueLibrariesAhead(const std::shared_ptr<VulkanDevice>& device, const Grap
         return true;
     };
     if (!std::ranges::all_of(stages, [&](const Graphics::CompiledShader& stage) { return own(stage.program) && own(stage.registeredImageViews); })) return;
-    SubmitUrgentLibraryPrebuild([device, stageSet, stages, owners = std::move(owners)] {
+    SubmitUrgentLibraryPrebuild([device, graphics, stages, owners = std::move(owners)] {
         try {
-            static_cast<void>(device->PrebuildGraphicsLibrariesOnFirstVisit(stageSet, stages, true));
+            static_cast<void>(device->PrebuildGraphicsLibrariesOnFirstVisit(graphics.stages, stages, true, graphics));
         } catch (const std::exception& error) {
             APS5_LOG_OUT("shader library prebuild skipped: %s", error.what());
         }
@@ -1399,19 +1399,17 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
                 require(cullNan != control.specialization.end(), "rect-list control shader is missing its NaN culling mode");
                 cullNan->value = 0u;
             }
-            if (rectListBuilt) {
-                results[rectIndex] = std::move(control);
-                results[rectIndex + 1] = std::move(rectangle.evaluation);
-                phaseTiming.Phase(DrawRowRectList);
-                return;
+            if (!rectListBuilt) {
+                require(stages.size() == 2, "rect-list requires vertex and fragment programs");
+                rectIndex = compiledStages.size();
+                compiledStages.resize(rectIndex + 2u);
+                stages.insert(stages.begin() + 1, {{Stage::TessellationControl, nullptr, 0}, {Stage::TessellationEvaluation, nullptr, 0}});
+                rectListBuilt = true;
             }
-            require(stages.size() == 2, "rect-list requires vertex and fragment programs");
-            results.reserve(programs.size() + 2u);
-            rectIndex = results.size();
-            results.push_back(std::move(control));
-            results.push_back(std::move(rectangle.evaluation));
-            stages.insert(stages.begin() + 1, {{Stage::TessellationControl, &results[rectIndex], 0}, {Stage::TessellationEvaluation, &results[rectIndex + 1], 0}});
-            rectListBuilt = true;
+            compiledStages[rectIndex] = std::make_shared<const ShaderRecompiler::RecompileResult>(std::move(control));
+            compiledStages[rectIndex + 1] = std::make_shared<const ShaderRecompiler::RecompileResult>(std::move(rectangle.evaluation));
+            stages[1].program = compiledStages[rectIndex].get();
+            stages[2].program = compiledStages[rectIndex + 1].get();
             phaseTiming.Phase(DrawRowRectList);
         } catch (...) {
             TraceMaterializationFailure(trace.token, submission, packetOffset, "rect-list", completedSubdraws, std::current_exception());
@@ -1900,7 +1898,7 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
         auto reads = QueuedDrawReadRanges(drawParameters, stages);
         auto prepared = recipe == nullptr && DrawFinisher::OnFinisherThread() ? localDevice->PrepareDraw(decode->state, drawParameters, stages, !Graphics::RuntimeSwitches::Set(Graphics::RuntimeSwitch::NoFinisherPrepare)) : Graphics::PreparedDrawPtr{};
         const bool pipelineRequested = recipe == nullptr && !drawHit && !drawParameters.indirect && localDevice->RequestDrawPipeline(decode->state, stages);
-        if (!BuildsEarlyTestsModule(localDevice, graphics, stages)) QueueLibrariesAhead(localDevice, graphics.stages, stages, compiledStages, stageCaptures, stageData, matched, fresh);
+        if (!BuildsEarlyTestsModule(localDevice, graphics, stages)) QueueLibrariesAhead(localDevice, graphics, stages, compiledStages, stageCaptures, stageData, matched, fresh);
         auto commit = [this, prepared = std::move(prepared), localDevice = std::move(localDevice), decode = std::move(decode), drawParameters, stages = std::move(stages), snapshots = std::move(snapshots), recipe = std::move(recipe), recipeStages = std::move(recipeStages), drawKey, recipeDonor, shape = tail.shapeKey, commitQueue, commitPacket, epoch, borderColorTable, pipelineRequested, trace = trace, writablePrograms = std::move(writablePrograms), results = std::move(results), memory = std::move(memory), linked = std::move(linked), stageCaptures = std::move(stageCaptures), matched = std::move(matched), matchedRegions = std::move(matchedRegions), fresh = std::move(fresh), decodeReads = std::move(decodeReads), shaderMemory = std::move(shaderMemory), entry = std::move(entry), dataEntry = std::move(dataEntry), compiledStages = std::move(compiledStages), stageData = std::move(stageData)]() mutable {
             DrawPipeline::FollowEpoch(epoch);
             GuestMemory::SetCurrentPacket(commitPacket, commitQueue);
@@ -2007,7 +2005,7 @@ void Driver::restartFinishedDraw(DrawTail& tail) {
 void Driver::commitDraw(std::shared_ptr<VulkanDevice> localDevice, std::uint32_t queue, const Graphics::State& graphics, const Pm4::DrawParameters& drawParameters, std::span<const Graphics::CompiledShader> stages, std::span<const Graphics::GuestMemorySnapshot> snapshots, const std::shared_ptr<const DrawRecipe>& recipe, const std::vector<std::shared_ptr<DispatchVariant>>& recipeStages, std::uint64_t drawKey, const std::shared_ptr<DrawEntry>& recipeDonor, VulkanDevice::DrawTraceContext trace, std::uint64_t shape, const Graphics::PreparedDraw* prepared, std::optional<std::uint64_t> borderColorTable, bool allowIndexWait, bool pipelineRequested) {
     const auto* tracePtr = trace.token != 0 ? &trace : nullptr;
     const bool earlyTestsModule = BuildsEarlyTestsModule(localDevice, graphics, stages);
-    if (localDevice != nullptr && !earlyTestsModule && !pipelineRequested) localDevice->PrebuildGraphicsLibrariesOnFirstVisit(graphics.stages, stages);
+    if (localDevice != nullptr && !earlyTestsModule && !pipelineRequested) localDevice->PrebuildGraphicsLibrariesOnFirstVisit(graphics.stages, stages, false, graphics);
     GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Draw);
     std::lock_guard gpuLock(GuestMemory::GpuMutex());
     if (auto current = device.Load(); current != nullptr && current != localDevice) localDevice = std::move(current);

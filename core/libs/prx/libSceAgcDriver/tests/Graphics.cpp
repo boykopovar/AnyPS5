@@ -13345,6 +13345,9 @@ void tessellationPipelineLibraryCacheTests() {
         std::array<std::uint32_t, 1> mainKey{31};
         const PipelineSetLayouts resources{makeHandle<VkDescriptorSetLayout>(), VK_NULL_HANDLE, false, mainKey, {}};
         Require(Pipeline::Prebuild(context, state, VertexInputLayout{}, resources, shaders) == shared, shared ? "tessellation pipelines skipped graphics pipeline libraries with a shared pipeline cache" : "tessellation pipelines without the pipeline cache were built from graphics pipeline libraries");
+        State rectangle{};
+        rectangle.rectList = true;
+        Require(Pipeline::Prebuild(context, rectangle, VertexInputLayout{}, resources, shaders) == shared, shared ? "rect-list pipelines skipped graphics pipeline libraries with a shared pipeline cache" : "rect-list pipelines without the pipeline cache were built from graphics pipeline libraries");
         ClearPipelineLibraries(context.device);
         Require(mock.live == 0, "tessellation pipeline library tests leaked Vulkan objects");
     }

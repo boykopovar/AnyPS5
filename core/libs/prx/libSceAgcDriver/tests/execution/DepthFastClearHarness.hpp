@@ -60,6 +60,7 @@ struct DrawOptions {
     AgcDriver::Graphics::DepthBiasUnits depthBiasUnits = AgcDriver::Graphics::DepthBiasUnits::Target;
     bool rasterizerDiscard = false;
     VkPrimitiveTopology topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    bool rectList = false;
 };
 
 inline std::array<std::uint32_t, 4> BufferDescriptor(const void* data, std::uint32_t stride, std::uint32_t count) {
@@ -150,7 +151,8 @@ inline AgcDriver::Graphics::State TargetState(const Surface& surface, const Draw
     state.depthBiasUnits = options.depthBiasUnits;
     state.rasterizerDiscard = options.rasterizerDiscard;
     state.renderExtent = extent;
-    state.topology = options.topology;
+    state.rectList = options.rectList;
+    state.topology = options.rectList ? VK_PRIMITIVE_TOPOLOGY_PATCH_LIST : options.topology;
     state.viewport = {0, static_cast<float>(extent.height), static_cast<float>(extent.width), -static_cast<float>(extent.height), options.minDepth, options.maxDepth};
     state.negativeOneToOne = false;
     state.scissor = options.scissor.value_or(VkRect2D{{0, 0}, extent});
@@ -164,7 +166,11 @@ inline AgcDriver::Graphics::State TargetState(const Surface& surface, const Draw
 
 inline std::uint32_t Draw(AgcDriver::VulkanDevice& device, const Shaders& compiled, const Surface& surface, const DrawOptions& options, VkExtent2D extent = {Width, Height}, std::span<std::byte> pixels = Pixels) {
     std::fill(pixels.begin(), pixels.end(), std::byte{0});
-    device.Draw(TargetState(surface, options, extent, pixels), DrawTriangles(), Stages(device, compiled));
+    const auto stages = Stages(device, compiled);
+    std::vector<AgcDriver::Graphics::CompiledShader> shaders(stages.begin(), stages.end());
+    const auto rectangle = options.rectList ? ShaderRecompiler::BuildRectListShaders(compiled.vertex, compiled.pixel, device.Target()) : ShaderRecompiler::RectListShaders{};
+    if (options.rectList) shaders.insert(shaders.begin() + 1, {{ShaderStage::TessellationControl, &rectangle.control, 0}, {ShaderStage::TessellationEvaluation, &rectangle.evaluation, 0}});
+    device.Draw(TargetState(surface, options, extent, pixels), DrawTriangles(), shaders);
     device.WaitIdle();
     std::uint32_t covered = 0;
     for (std::size_t pixel = 0; pixel < pixels.size() / 4u; ++pixel) {

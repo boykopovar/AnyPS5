@@ -123,7 +123,6 @@ std::string_view PipelineLibraryPathName(PipelineLibraryPath path) {
         "executable-info",
         "tessellation-without-cache",
         "depth-bias-per-face",
-        "rect-list",
         "line-primitives",
         "barycentric-patches",
         "alternate-alpha",

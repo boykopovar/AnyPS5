@@ -1,3 +1,4 @@
+#include "prx/libSceAgcDriver/Execution/include/TessellationPipelineCache.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineLibrary.hpp"
 #include "DepthFastClearHarness.hpp"
 #include "VulkanTestDevice.hpp"
@@ -87,6 +88,7 @@ int main() {
             ExpectPath(*device, compiled, {.rasterizerDiscard = true}, refused(PipelineLibraryPath::RasterizerDiscard), 0u, "a draw with the rasterizer discarded");
             ExpectPath(*device, compiled, {.topology = VK_PRIMITIVE_TOPOLOGY_LINE_LIST}, refused(PipelineLibraryPath::LinePrimitives), std::nullopt, "a line list");
             ExpectPath(*device, compiled, {.topology = VK_PRIMITIVE_TOPOLOGY_LINE_STRIP}, refused(PipelineLibraryPath::LinePrimitives), std::nullopt, "a line strip");
+            if (libraries && device->Target().tessellation && AgcDriver::TessellationPipelineCacheUsable(device->DriverId())) ExpectParts(*device, compiled, {.rectList = true}, {1u, 1u, 0u, 0u}, "a rect list with the plain draw's pixel stage");
             if (!device->BindlessImagesEnabled()) {
                 std::printf("pipeline library path tests passed (%s, the device has no bindless heap)\n", libraries ? "pipeline libraries" : "no pipeline libraries");
                 return 0;
