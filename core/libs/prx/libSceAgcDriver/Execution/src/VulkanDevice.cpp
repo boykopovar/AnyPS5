@@ -8630,11 +8630,12 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::computePipeline(const Grap
     return finish(std::move(objects), nullptr);
 }
 
-static std::optional<std::pair<Graphics::GuestTextureResource, std::uint64_t>> boundSurface(std::span<const std::uint32_t> words, bool sampled) {
+static std::optional<std::pair<Graphics::GuestTextureResource, std::uint64_t>> boundSurface(std::span<const std::uint32_t> words, bool sampled, std::optional<ShaderRecompiler::DescriptorImageShape> shape) {
     try {
-        if (sampled ? Graphics::IsNullSampledTextureResource(words) : Graphics::IsNullTextureResource(words)) return std::nullopt;
-        const auto surface = Graphics::DecodeTextureResource(words);
-        return std::pair{surface, Graphics::SurfaceGuestBytes(surface)};
+        if (!sampled && Graphics::IsNullTextureResource(words)) return std::nullopt;
+        const auto surface = sampled ? Graphics::SampledViewSurface(words, shape) : Graphics::DecodeTextureResource(words);
+        if (!surface) return std::nullopt;
+        return std::pair{*surface, Graphics::SurfaceGuestBytes(*surface)};
     } catch (const std::exception&) {
         return std::nullopt;
     }
@@ -8647,7 +8648,7 @@ static std::shared_ptr<Graphics::StorageTexture> storeForQueuedReads(const Shade
         const bool sampled = binding.kind == ShaderRecompiler::DescriptorKind::SampledImage;
         if (binding.role != ShaderRecompiler::DescriptorRole::GuestImages || (!sampled && binding.kind != ShaderRecompiler::DescriptorKind::StorageImage)) continue;
         for (std::size_t at = 0; at + 8u <= binding.guestDescriptor.size(); at += 8u) {
-            const auto surface = boundSurface(std::span<const std::uint32_t>(binding.guestDescriptor).subspan(at, 8u), sampled);
+            const auto surface = boundSurface(std::span<const std::uint32_t>(binding.guestDescriptor).subspan(at, 8u), sampled, binding.imageShape);
             if (!surface) continue;
             if (auto held = Graphics::StorageTexture::StoreForQueuedReads(surface->first, surface->second, sampled, at / 8u < binding.imageDepthCompare.size() && binding.imageDepthCompare[at / 8u])) return held;
         }
