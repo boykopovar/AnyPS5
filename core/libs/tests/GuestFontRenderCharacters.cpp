@@ -66,6 +66,19 @@ int main() {
     FontHandle font = nullptr;
     Require(sceFontOpenFontMemory(library, fontData.data(), static_cast<std::uint32_t>(fontData.size()), nullptr, &font) == SCE_FONT_OK);
 
+    Codes number{{0x0661, 'A', 'B', 'C'}, font};
+    FontString label = Create(&memory, number);
+    std::uint32_t length = 0;
+    auto* logical = sceFontStringRefersTextCharacters(label, &length);
+    Require(logical && length == 4);
+    const int beforePrefixes = allocations;
+    for (std::uint32_t end = 1; end <= length; ++end) {
+        std::uint32_t size = 0;
+        const auto* prefix = sceFontStringRefersRenderCharacters(label, logical, logical + end - 1, &size);
+        Require(prefix == logical && size == end && allocations == beforePrefixes);
+    }
+    Require(sceFontDestroyString(&label) == SCE_FONT_OK);
+
     Codes empty;
     empty.font = font;
     FontString emptyString = Create(&memory, empty);
