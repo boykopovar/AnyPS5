@@ -1,4 +1,5 @@
 #include "prx/libSceIcu/BreakIterator.hpp"
+#include "prx/libSceIcu/include/LegacyExports.hpp"
 #include "prx/libSceIcu/DefaultLocaleName.hpp"
 #include "prx/libSceIcu/BreakText.hpp"
 #include "prx/libc/include/General.hpp"
@@ -125,6 +126,21 @@ void* APS5_VABI ubrk_open(std::int32_t type, const char* locale, const char16_t*
     auto* result = ubrk_open_78(static_cast<UBreakIteratorType>(type), locale, text, length, &status);
     StoreStatus(error, status, __func__);
     return result;
+}
+
+void* APS5_VABI ubrk_safeClone_nid_postfix(const void* iterator, void* buffer, std::int32_t* size, std::int32_t* error) {
+    if (!error) return nullptr;
+    auto status = LoadStatus(error, __func__);
+    if (U_FAILURE(status)) return nullptr;
+    std::int32_t capacity = 0;
+    if (size && iterator && !GuestCopyIn_nid_no_patch(&capacity, size, sizeof(capacity))) GuestFault_nid_no_patch(__func__);
+    auto* copy = ubrk_safeClone(static_cast<const UBreakIterator*>(iterator), buffer, size ? &capacity : nullptr, &status);
+    if (size && iterator && !GuestCopyOut_nid_no_patch(size, &capacity, sizeof(capacity))) {
+        ubrk_close_78(copy);
+        GuestFault_nid_no_patch(__func__);
+    }
+    StoreStatus(error, status, __func__);
+    return copy;
 }
 
 void APS5_VABI ubrk_close(void* iterator) {
