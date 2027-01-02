@@ -5177,6 +5177,9 @@ VulkanDevice::CopyOutcome VulkanDevice::CopyBuffer(std::uint64_t destination, st
         const std::array<std::pair<std::uint64_t, std::uint64_t>, 2> ranges{{{source, source + bytes}, {destination, destination + bytes}}};
         if (Graphics::StorageTexture::AnyPendingOverlaps(ranges)) return CopyOutcome::Image;
         if (Graphics::AnyShadowedOverlaps(ranges)) return CopyOutcome::Shadow;
+        std::array<Graphics::DepthResultsQuery, 2> depthResults{{{source, source + bytes}, {destination, destination + bytes}}};
+        Graphics::DepthSurfacesPendingResultsOverlap(depthResults);
+        if (depthResults[0].over || depthResults[1].over) return CopyOutcome::Image;
         if (recorder.PendingWriteOverlaps(source, bytes)) {
             if (!recorder.PendingWriteSettled(source, bytes)) return CopyOutcome::SourcePending;
             if (completionStoreOverlaps(source) || recorder.PendingLabelIn(source, bytes)) return CopyOutcome::SourceUnsettled;
