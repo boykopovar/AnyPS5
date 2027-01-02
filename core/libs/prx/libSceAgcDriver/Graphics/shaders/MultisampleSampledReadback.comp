@@ -24,7 +24,8 @@ uvec4 loadElement(uint index) {
     uint pixel = element / params.fragments;
     ivec3 coordinate = ivec3(pixel % params.width, (pixel / params.width) % params.height, pixel / (params.width * params.height));
 #if READ_DEPTH
-    return floatBitsToUint(texelFetch(sourceImage, coordinate, int(element % params.fragments)));
+    vec4 depth = texelFetch(sourceImage, coordinate, int(element % params.fragments));
+    return ELEMENT_BYTES == 2u ? uvec4(round(depth * 65535.0)) : floatBitsToUint(depth);
 #else
     return texelFetch(sourceImage, coordinate, int(element % params.fragments));
 #endif

@@ -2393,15 +2393,17 @@ void UniformInitialRefusals(AgcDriver::VulkanDevice& device) {
     depth.iterate256 = depth.htilePipeAligned = depth.htileDepthOnly = true;
     {
         std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
-        const auto view = DepthSurfaceView(context, depth);
+        auto withoutDetiler = context;
+        withoutDetiler.detiler = nullptr;
+        const auto view = DepthSurfaceView(withoutDetiler, depth);
         Require(ResidentDepthGuardOverlaps_nid_no_patch(depth.address, static_cast<std::size_t>(MultisampledDepthBytes_nid_no_patch(depth.extent, 4u, Samples))), "initial color refusal fixture has no resident depth guard");
-        NoteDepthSurfaceWrite(context, depth);
+        NoteDepthSurfaceWrite(withoutDetiler, depth);
         std::string refusal;
         try { PrepareMultisampleTargetForDraw_nid_no_patch(context, DecodeTarget(depthMemory)); }
         catch (const std::runtime_error& error) { refusal = error.what(); }
         Require(DepthSurfaceAt(depth.address), "refused initial color capture retired a written native depth owner");
         Require(refusal.find("publication of native multisample depth is not implemented for this owner") != std::string::npos, "initial color capture did not refuse a resident depth owner it cannot publish");
-        Require(DepthSurfaceView(context, depth) == view, "refused color capture replaced the native depth image");
+        Require(DepthSurfaceView(withoutDetiler, depth) == view, "refused color capture replaced the native depth image");
     }
     device.SubmitRecorded(true);
     device.WaitIdle();
