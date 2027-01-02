@@ -5,21 +5,60 @@ import os
 import sys
 from pathlib import Path
 
-from pad_input import MAX_SEQUENCE
+from pad_input import BUTTONS, COMMAND_FILE_BYTES, MAX_SEQUENCE
 from pad_timeline import compile_timeline, load_timeline
 
 
-def preview(document, repeat=1, gap_ms=200):
-    compiled = compile_timeline(document, MAX_SEQUENCE, repeat, gap_ms)
+def preview(document, repeat=1, gap_ms=200, start_delay_ms=0, poll_interval_ms=None, button_names=False,
+            byte_budget=False, at_ms=None):
+    query_at_ms = at_ms
+    if poll_interval_ms is not None and (type(poll_interval_ms) is not int or poll_interval_ms <= 0):
+        raise ValueError("poll_interval_ms must be a positive integer")
+    compiled = compile_timeline(document, MAX_SEQUENCE, repeat, gap_ms, start_delay_ms)
     events = []
+    idle_intervals = []
+    previous_end = 0
     for line in compiled.splitlines()[1:]:
         at_ms, hold_ms, buttons, *axes = map(int, line.split())
+        if at_ms > previous_end:
+            idle_intervals.append({"start_ms": previous_end, "end_ms": at_ms})
         event = {"at_ms": at_ms, "hold_ms": hold_ms, "buttons": buttons}
+        if button_names:
+            event["button_names"] = [name for name, mask in BUTTONS.items() if mask and buttons & mask == mask]
         if axes:
             event["left_stick"], event["right_stick"] = axes[:2], axes[2:]
         events.append(event)
-    return {"preview": True, "event_count": len(events), "duration_ms": events[-1]["at_ms"] + events[-1]["hold_ms"],
-            "events": events}
+        previous_end = at_ms + hold_ms
+    result = {"preview": True, "event_count": len(events), "duration_ms": events[-1]["at_ms"] + events[-1]["hold_ms"],
+              "idle_intervals": idle_intervals, "events": events}
+    if query_at_ms is not None:
+        if type(query_at_ms) is not int or query_at_ms < 0:
+            raise ValueError("at_ms must be a non-negative integer")
+        state = {"at_ms": query_at_ms, "state": "idle"}
+        for index, event in enumerate(events):
+            if event["at_ms"] <= query_at_ms < event["at_ms"] + event["hold_ms"]:
+                state = {"at_ms": query_at_ms, "state": "event", "event_index": index,
+                         "buttons": event["buttons"], "left_stick": event.get("left_stick", [128, 128]),
+                         "right_stick": event.get("right_stick", [128, 128])}
+                break
+        result["timeline_state"] = state
+    if byte_budget:
+        encoded_bytes = len(compiled.encode("ascii"))
+        result["byte_budget"] = {"encoded_bytes": encoded_bytes, "remaining_bytes": COMMAND_FILE_BYTES - encoded_bytes,
+                                 "capacity_bytes": COMMAND_FILE_BYTES, "sequence_width": len(str(MAX_SEQUENCE))}
+    if poll_interval_ms is not None:
+        warnings = [
+            {"kind": "hold", "event_index": index, "start_ms": event["at_ms"], "duration_ms": event["hold_ms"]}
+            for index, event in enumerate(events) if event["hold_ms"] < poll_interval_ms
+        ]
+        warnings.extend(
+            {"kind": "idle", "start_ms": gap["start_ms"], "duration_ms": gap["end_ms"] - gap["start_ms"]}
+            for gap in idle_intervals if gap["end_ms"] - gap["start_ms"] < poll_interval_ms
+        )
+        warnings.sort(key=lambda warning: warning["start_ms"])
+        result["poll_interval_ms"] = poll_interval_ms
+        result["sampling_warnings"] = warnings
+    return result
 
 
 def main(argv=None):
@@ -30,11 +69,17 @@ def main(argv=None):
     parser.add_argument("timeline", type=Path)
     parser.add_argument("--repeat", type=int, default=1)
     parser.add_argument("--gap-ms", type=int, default=200)
+    parser.add_argument("--start-delay-ms", type=int, default=0)
+    parser.add_argument("--poll-interval-ms", type=int)
     parser.add_argument("--json", action="store_true")
+    parser.add_argument("--button-names", action="store_true", help="include decoded button names alongside numeric masks")
+    parser.add_argument("--byte-budget", action="store_true", help="report encoded command bytes and remaining capacity")
+    parser.add_argument("--at-ms", type=int, help="show the compiled timeline state at this timestamp")
     args = parser.parse_args(argv)
     try:
         document = load_timeline(args.timeline)
-        result = preview(document, args.repeat, args.gap_ms)
+        result = preview(document, args.repeat, args.gap_ms, args.start_delay_ms, args.poll_interval_ms,
+                         args.button_names, args.byte_budget, args.at_ms)
     except OSError as error:
         parser.exit(2, f"{parser.prog}: {error}\n")
     except (ValueError, RecursionError) as error:
@@ -42,11 +87,37 @@ def main(argv=None):
     if args.json:
         output = json.dumps(result, indent=2) + "\n"
     else:
+        idle = ", ".join(f"[{gap['start_ms']}, {gap['end_ms']})" for gap in result["idle_intervals"])
         lines = [f"Preview only: {result['event_count']} events, ending at {result['duration_ms']} ms. No controller command file was written.",
+                 f"Idle intervals: {idle} ms." if idle else "Idle intervals: none.",
                  "at_ms hold_ms button_mask"]
         for event in result["events"]:
             sticks = f" left {event['left_stick']} right {event['right_stick']}" if "left_stick" in event else ""
-            lines.append(f"{event['at_ms']} {event['hold_ms']} 0x{event['buttons']:x}{sticks}")
+            names = f" [{', '.join(event['button_names'])}]" if args.button_names else ""
+            lines.append(f"{event['at_ms']} {event['hold_ms']} 0x{event['buttons']:x}{names}{sticks}")
+        if args.poll_interval_ms is not None:
+            lines.append(f"State-only polling every {args.poll_interval_ms} ms may miss these short intervals:")
+            if result["sampling_warnings"]:
+                for warning in result["sampling_warnings"]:
+                    if warning["kind"] == "hold":
+                        lines.append(f"event {warning['event_index']} at {warning['start_ms']} ms: {warning['duration_ms']} ms hold")
+                    else:
+                        end = warning["start_ms"] + warning["duration_ms"]
+                        lines.append(f"idle [{warning['start_ms']}, {end}) ms: {warning['duration_ms']} ms")
+            else:
+                lines.append("No holds or idle intervals are shorter than the poll interval.")
+        if args.byte_budget:
+            budget = result["byte_budget"]
+            lines.append(f"Command bytes: {budget['encoded_bytes']} used, {budget['remaining_bytes']} remaining "
+                         f"of {budget['capacity_bytes']} (sequence width: {budget['sequence_width']} digits).")
+        if args.at_ms is not None:
+            state = result["timeline_state"]
+            if state["state"] == "idle":
+                lines.append(f"State at {args.at_ms} ms: idle (no scheduled event).")
+            else:
+                axes = f" left {state['left_stick']} right {state['right_stick']}"
+                lines.append(f"State at {args.at_ms} ms: event {state['event_index']} "
+                             f"0x{state['buttons']:x}{axes}.")
         output = "\n".join(lines) + "\n"
     try:
         sys.stdout.write(output)
