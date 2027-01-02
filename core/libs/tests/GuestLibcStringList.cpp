@@ -103,6 +103,20 @@ int main() {
                "sl_add_nid_postfix", "sl_add faults on an unwritable list before it grows the array");
         Require(header->sl_str == entries && header->sl_max == 21 && header->sl_cur == 20);
     }
+    {
+        GuardedBuffer arrayPage;
+        auto* entries = arrayPage.At<char*>(21);
+        char rolled[] = "rolled";
+        for (std::size_t index = 0; index < 21; ++index) entries[index] = nullptr;
+        StringList header{};
+        header.sl_str = entries;
+        header.sl_max = 21;
+        header.sl_cur = 20;
+        arrayPage.ReadOnly();
+        faults([&] { sl_add_nid_postfix(&header, rolled); },
+               "sl_add_nid_postfix", "sl_add faults on an unwritable array before it grows it");
+        Require(header.sl_str == entries && header.sl_max == 21 && header.sl_cur == 20);
+    }
     sl_free_nid_postfix(borrowed, 0);
 
     StringList* longList = sl_init_nid_postfix();

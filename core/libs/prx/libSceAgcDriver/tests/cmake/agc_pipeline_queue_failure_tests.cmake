@@ -1,5 +1,5 @@
 add_test_executable(agc_pipeline_queue_failure_tests EXCLUDE_FROM_ALL tests/PipelineQueueFailure.cpp
-    Graphics/src/PipelineLibrary.cpp tests/AllocationFailure.cpp)
+    Graphics/src/PipelineLibrary.cpp $<TARGET_OBJECTS:agc_allocation_failure_test_objects>)
 target_include_directories(agc_pipeline_queue_failure_tests PRIVATE ${LIBS_INCLUDE_DIR} ${CMAKE_SOURCE_DIR}/core/shader/recompiler ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR})
 target_link_libraries(agc_pipeline_queue_failure_tests PRIVATE libSceAgcDriver libc)
 set_target_properties(agc_pipeline_queue_failure_tests PROPERTIES CXX_EXTENSIONS OFF)

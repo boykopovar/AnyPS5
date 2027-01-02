@@ -1740,11 +1740,29 @@ extern "C" bool GuestCopyInUnsynced_nid_no_patch(void* destination, const void* 
     return CopyGuestBytes(destination, source, bytes, false);
 }
 
+#ifdef __APPLE__
+static void OpenReadTraps(std::uintptr_t start, std::size_t bytes) {
+    const RestoreErrno restore;
+    GuestWriteWatch::GuestWriteWatchReadTraps_nid_postfix(start, bytes,
+        [](void*, std::uintptr_t begin, std::uintptr_t end) {
+            const auto page = static_cast<std::uintptr_t>(sysconf(_SC_PAGESIZE));
+            for (auto address = begin; address < end; address += page)
+                GuestWriteWatch::GuestWriteWatchHandleFault_nid_postfix(address, false);
+        }, nullptr);
+}
+#endif
+
 extern "C" bool GuestCopyIn_nid_no_patch(void* destination, const void* source, std::size_t bytes) {
     if (bytes == 0) return true;
     const auto start = reinterpret_cast<std::uintptr_t>(source);
     if (start == 0 || bytes > UINTPTR_MAX - start) return false;
+#ifdef __APPLE__
+    if (CopyGuestBytes(destination, source, bytes)) return true;
+    OpenReadTraps(start, bytes);
+    return GuestReadable_nid_no_patch(source, bytes) && CopyGuestBytes(destination, source, bytes, false);
+#else
     return CopyGuestBytes(destination, source, bytes);
+#endif
 }
 
 extern "C" std::filesystem::path ResolvePath_nid_no_patch(const char* path) {

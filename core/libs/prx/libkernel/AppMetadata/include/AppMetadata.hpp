@@ -2,6 +2,12 @@
 #define CORE_LIBS_PRX_LIBKERNEL_APPMETADATA_INCLUDE_APPMETADATA_HPP
 
 #include <cstdint>
+#include <stdexcept>
+
+class AppMetadataNotFound final : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
 
 struct AppTitle {
     char value[128];

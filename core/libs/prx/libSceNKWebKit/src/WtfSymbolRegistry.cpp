@@ -53,13 +53,54 @@
  */
 
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfSymbolExports.hpp"
 #include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 
+#include <cerrno>
 #include <new>
 #include <stdexcept>
 #include <utility>
+
+namespace {
+
+struct ErrnoGuard {
+    int savedErrno = errno;
+    ~ErrnoGuard() noexcept { errno = savedErrno; }
+};
+
+template<typename T>
+T ReadGuest(const T* source, const char* caller) {
+    T value{};
+    const ErrnoGuard saved;
+    if (!GuestCopyIn_nid_no_patch(&value, source, sizeof(value)))
+        GuestFault_nid_no_patch(caller);
+    return value;
+}
+
+template<typename T>
+void WriteGuest(T* destination, const T& value, const char* caller) {
+    const ErrnoGuard saved;
+    if (!GuestCopyOut_nid_no_patch(destination, &value, sizeof(value)))
+        GuestFault_nid_no_patch(caller);
+}
+
+void RequireWritable(void* destination, std::size_t size, const char* caller) {
+    const ErrnoGuard saved;
+    const GuestArena::HostWrite guard(destination, size);
+    if (!guard.Open() || !GuestWritable_nid_no_patch(destination, size))
+        GuestFault_nid_no_patch(caller);
+}
+
+NKWebKit::WtfAbi::SymbolRegistryKey KeyFor(NKWebKit::WtfAbi::StringImpl* uid, const char* caller) {
+    const unsigned hashAndFlags = ReadGuest(&uid->hashAndFlags, caller);
+    if (hashAndFlags & NKWebKit::WtfAbi::StringImplIsSymbol) return {uid, _ZNK3WTF10StringImpl14concurrentHashEv(uid)};
+    const unsigned hash = hashAndFlags >> NKWebKit::WtfAbi::StringImplFlagCount;
+    return {uid, hash ? hash : _ZNK3WTF10StringImpl12hashSlowCaseEv(uid)};
+}
+
+}
 
 namespace NKWebKit::WtfAbi {
 
@@ -67,19 +108,12 @@ bool SymbolRegistryTraits::Matches(const Entry& entry, const Key& key) {
     return _ZN3WTF5equalEPKNS_10StringImplES2_(entry.impl, key.impl);
 }
 
-namespace {
-
-SymbolRegistryKey KeyFor(StringImpl* uid) {
-    if (uid->hashAndFlags & StringImplIsSymbol) return {uid, _ZNK3WTF10StringImpl14concurrentHashEv(uid)};
-    const unsigned hash = uid->hashAndFlags >> StringImplFlagCount;
-    return {uid, hash ? hash : _ZNK3WTF10StringImpl12hashSlowCaseEv(uid)};
-}
-
-}
-
 void RemoveRegisteredSymbol(RegisteredSymbolImpl* symbol) {
-    HashTable<SymbolRegistryTraits>& table = symbol->symbolRegistry->table;
-    if (SymbolRegistryKey* entry = table.Find(KeyFor(symbol))) table.Remove(entry);
+    SymbolRegistry* const registry = ReadGuest(&symbol->symbolRegistry, __func__);
+    if (!registry) GuestFault_nid_no_patch(__func__);
+    RequireWritable(registry, sizeof(*registry), __func__);
+    HashTable<SymbolRegistryTraits>& table = registry->table;
+    if (SymbolRegistryKey* entry = table.Find(KeyFor(symbol, __func__))) table.Remove(entry);
 }
 
 }  // namespace NKWebKit::WtfAbi
@@ -88,57 +122,65 @@ namespace {
 
 using namespace NKWebKit::WtfAbi;
 
-StringImpl& Checked(StringImpl* rep) {
+StringImpl* RequireImpl(StringImpl* rep) {
     if (!rep) throw std::invalid_argument("null WTF::StringImpl");
-    return *rep;
+    return rep;
 }
 
-SymbolRegistry& Checked(SymbolRegistry* registry) {
+SymbolRegistry* RequireRegistry(SymbolRegistry* registry) {
     if (!registry) throw std::invalid_argument("null WTF::SymbolRegistry");
-    return *registry;
+    return registry;
 }
 
-bool HoldsPrivateSymbols(const SymbolRegistry& registry) {
-    return NKWebKit::ProgramWebKitVersion() != NKWebKit::WebKitVersion::V610 && registry.symbolType == SymbolRegistryType::PrivateSymbol;
+bool HoldsPrivateSymbols(const SymbolRegistry* registry, const char* caller) {
+    return NKWebKit::ProgramWebKitVersion() != NKWebKit::WebKitVersion::V610 && ReadGuest(&registry->symbolType, caller) == SymbolRegistryType::PrivateSymbol;
 }
 
 bool HoldsReferences() {
     return NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V616;
 }
 
-StringImpl* OwnerOf(StringImpl& rep) {
-    if ((rep.hashAndFlags & StringImplOwnershipMask) != BufferSubstring) return &rep;
-    return *reinterpret_cast<StringImpl**>(reinterpret_cast<unsigned char*>(&rep) + sizeof(StringImpl));
+StringImpl* OwnerOf(StringImpl* rep, unsigned hashAndFlags, const char* caller) {
+    if ((hashAndFlags & StringImplOwnershipMask) != BufferSubstring) return rep;
+    return ReadGuest(reinterpret_cast<StringImpl* const*>(reinterpret_cast<const unsigned char*>(rep) + sizeof(StringImpl)), caller);
 }
 
 template<typename TSymbol>
-TSymbol* CreateSymbol(const StringImpl& characters, StringImpl* owner, unsigned flags) {
-    auto* symbol = new (_ZN3WTF10fastMallocEm(sizeof(TSymbol))) TSymbol{};
-    symbol->refCount = 2;
-    symbol->length = characters.length;
-    symbol->data = characters.data;
-    symbol->hashAndFlags = (characters.hashAndFlags & StringImplIs8Bit) | StringImplIsSymbol | BufferSubstring;
-    symbol->owner = owner;
-    symbol->hashForSymbolShiftedWithFlagCount = _ZN3WTF10SymbolImpl17nextHashForSymbolEv();
-    symbol->flags = flags;
+TSymbol* CreateSymbol(const StringImpl& characters, StringImpl* owner, unsigned flags, const char* caller) {
+    auto* const symbol = static_cast<TSymbol*>(_ZN3WTF10fastMallocEm(sizeof(TSymbol)));
+    if (!symbol) GuestFault_nid_no_patch(caller);
+    TSymbol value{};
+    value.refCount = 2;
+    value.length = characters.length;
+    value.data = characters.data;
+    value.hashAndFlags = (characters.hashAndFlags & StringImplIs8Bit) | StringImplIsSymbol | BufferSubstring;
+    value.owner = owner;
+    value.hashForSymbolShiftedWithFlagCount = _ZN3WTF10SymbolImpl17nextHashForSymbolEv();
+    value.flags = flags;
+    WriteGuest(symbol, value, caller);
     return symbol;
 }
 
 template<typename TSymbol>
-TSymbol* CreateSymbolFor(StringImpl& rep, unsigned flags) {
-    StringImpl* owner = OwnerOf(rep);
-    owner->refCount += 2;
-    return CreateSymbol<TSymbol>(rep, owner, flags);
+TSymbol* CreateSymbolFor(StringImpl* rep, unsigned flags, const char* caller) {
+    const StringImpl header = ReadGuest(rep, caller);
+    StringImpl* const owner = OwnerOf(rep, header.hashAndFlags, caller);
+    if (!owner) GuestFault_nid_no_patch(caller);
+    const unsigned nextRef = ReadGuest(&owner->refCount, caller) + 2;
+    WriteGuest(&owner->refCount, nextRef, caller);
+    return CreateSymbol<TSymbol>(header, owner, flags, caller);
 }
 
-void DestroyRegistry(SymbolRegistry* self) {
-    SymbolRegistry& registry = Checked(self);
+void DestroyRegistry(SymbolRegistry* self, const char* caller) {
+    RequireRegistry(self);
+    RequireWritable(self, sizeof(*self), caller);
     const bool holdsReferences = HoldsReferences();
-    registry.table.ForEach([holdsReferences](const SymbolRegistryKey& entry) {
-        static_cast<RegisteredSymbolImpl*>(entry.impl)->symbolRegistry = nullptr;
+    self->table.ForEach([holdsReferences, caller](const SymbolRegistryKey& entry) {
+        SymbolRegistry* const nullRegistry = nullptr;
+        WriteGuest(&static_cast<RegisteredSymbolImpl*>(entry.impl)->symbolRegistry, nullRegistry, caller);
         if (holdsReferences) Release(entry.impl);
     });
-    registry.table.Destroy();
+    self->table.Destroy();
 }
 
 }
@@ -147,39 +189,47 @@ extern "C" {
 
 String APS5_VABI _ZN3WTF10SymbolImpl16createNullSymbolEv() {
     StringImpl* empty = EmptyStringImpl();
-    return String(CreateSymbol<SymbolImpl>(*empty, empty, SymbolIsNull));
+    const StringImpl header = ReadGuest(empty, __func__);
+    return String(CreateSymbol<SymbolImpl>(header, empty, SymbolIsNull, __func__));
 }
 
 String APS5_VABI _ZN3WTF10SymbolImpl6createERNS_10StringImplE(StringImpl* rep) {
-    return String(CreateSymbolFor<SymbolImpl>(Checked(rep), 0));
+    return String(CreateSymbolFor<SymbolImpl>(RequireImpl(rep), 0, __func__));
 }
 
 String APS5_VABI _ZN3WTF17PrivateSymbolImpl6createERNS_10StringImplE(StringImpl* rep) {
-    return String(CreateSymbolFor<SymbolImpl>(Checked(rep), SymbolIsPrivate));
+    return String(CreateSymbolFor<SymbolImpl>(RequireImpl(rep), SymbolIsPrivate, __func__));
 }
 
 String APS5_VABI _ZN3WTF14SymbolRegistry12symbolForKeyERKNS_6StringE(SymbolRegistry* self, const String* rep) {
-    SymbolRegistry& registry = Checked(self);
-    if (!rep || !rep->impl) GuestFault_nid_no_patch(__func__);
-    const auto result = registry.table.Add(KeyFor(rep->impl));
+    RequireRegistry(self);
+    RequireWritable(self, sizeof(*self), __func__);
+    if (!rep) GuestFault_nid_no_patch(__func__);
+    StringImpl* const keyImpl = ReadGuest(&rep->impl, __func__);
+    if (!keyImpl) GuestFault_nid_no_patch(__func__);
+    const auto result = self->table.Add(KeyFor(keyImpl, __func__));
     if (!result.isNewEntry) {
-        result.entry->impl->refCount += 2;
+        const unsigned nextRef = ReadGuest(&result.entry->impl->refCount, __func__) + 2;
+        WriteGuest(&result.entry->impl->refCount, nextRef, __func__);
         return String(result.entry->impl);
     }
-    const unsigned privacy = HoldsPrivateSymbols(registry) ? SymbolIsPrivate : 0;
-    auto* symbol = CreateSymbolFor<RegisteredSymbolImpl>(*rep->impl, SymbolIsRegistered | privacy);
-    symbol->symbolRegistry = &registry;
-    if (HoldsReferences()) symbol->refCount += 2;
-    *result.entry = KeyFor(symbol);
+    const unsigned privacy = HoldsPrivateSymbols(self, __func__) ? SymbolIsPrivate : 0;
+    auto* symbol = CreateSymbolFor<RegisteredSymbolImpl>(keyImpl, SymbolIsRegistered | privacy, __func__);
+    WriteGuest(&symbol->symbolRegistry, self, __func__);
+    if (HoldsReferences()) {
+        const unsigned nextRef = ReadGuest(&symbol->refCount, __func__) + 2;
+        WriteGuest(&symbol->refCount, nextRef, __func__);
+    }
+    *result.entry = KeyFor(symbol, __func__);
     return String(symbol);
 }
 
 void APS5_VABI _ZN3WTF14SymbolRegistryD1Ev(SymbolRegistry* self) {
-    DestroyRegistry(self);
+    DestroyRegistry(self, __func__);
 }
 
 void APS5_VABI _ZN3WTF14SymbolRegistryD2Ev(SymbolRegistry* self) {
-    DestroyRegistry(self);
+    DestroyRegistry(self, __func__);
 }
 
 }
