@@ -75,6 +75,14 @@ void heldAtOpenDoesNothing() {
         const auto again = pad.Step(button);
         check(again.edit != PadEdit::None || again.finish != PadFinish::None || pad.SelectedLabel() != u"g", "the button acts once released and pressed again");
     }
+    Driver shift;
+    shift.Step(PadButtonL2, 128, 128, 255);
+    shift.Step(0, 128, 128, 120);
+    shift.Step(PadButtonL2, 128, 128, 255);
+    check(shift.SelectedLabel() == u"g", "L2 held at open shifted after a partial release");
+    shift.Step(0, 128, 128, 51);
+    shift.Step(PadButtonL2, 128, 128, 255);
+    check(shift.SelectedLabel() == u"G", "L2 did not shift after release to 0.20");
     Driver pad;
     for (int i = 0; i < 60; ++i) pad.Step(0, 255, 128);
     check(pad.SelectedLabel() == u"g", "a stick held at open does not move the selection");
