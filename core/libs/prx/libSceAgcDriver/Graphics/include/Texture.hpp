@@ -283,7 +283,10 @@ class TextureWriteBackObserver : public std::enable_shared_from_this<TextureWrit
 public:
     using Sink = std::function<void(std::uint64_t, std::span<const std::byte>)>;
     using Report = std::function<void(const Sink&)>;
-    explicit TextureWriteBackObserver(Sink sink) : sink(std::move(sink)) {}
+    using Watched = std::function<void(std::span<const std::pair<std::uint64_t, std::uint64_t>>)>;
+    explicit TextureWriteBackObserver(Sink sink, Watched watched = {}) : sink(std::move(sink)), watched(std::move(watched)) {}
+    bool TakesWatchedStores() const { return watched != nullptr; }
+    void NoteWatchedStore(std::span<const std::pair<std::uint64_t, std::uint64_t>> stored) const { watched(stored); }
     void Record(Recorder* recorder, Report report);
     void Store(std::uint64_t address, std::span<const std::byte> bytes);
     bool Await();
@@ -296,6 +299,7 @@ private:
     };
     void drain();
     Sink sink;
+    Watched watched;
     std::deque<Write> writes;
     bool failed = false;
 };
@@ -909,7 +913,7 @@ private:
     };
     DrawnArea drawnArea() const;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> drawnSpans(const DrawnArea& area, std::span<const std::pair<std::uint64_t, std::uint64_t>> keep) const;
-    std::uint64_t storeDrawnRect(const DrawnArea& area, std::span<const ImportSegment> segments, std::span<const std::pair<std::uint64_t, std::uint64_t>> stores, const std::vector<std::uint32_t>& saveUnits);
+    std::uint64_t storeDrawnRect(const DrawnArea& area, std::span<const ImportSegment> segments, std::span<const std::pair<std::uint64_t, std::uint64_t>> stores, const std::vector<std::uint32_t>& saveUnits, bool saving);
     void addDrawnRect(DrawnRect rect);
     void forgetDrawn();
     void noteStore(std::uint64_t note);

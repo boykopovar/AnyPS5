@@ -6495,7 +6495,7 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> StorageTexture::drawnSpans(
     return spans;
 }
 
-std::uint64_t StorageTexture::storeDrawnRect(const DrawnArea& area, std::span<const ImportSegment> segments, std::span<const std::pair<std::uint64_t, std::uint64_t>> stores, const std::vector<std::uint32_t>& saveUnits) {
+std::uint64_t StorageTexture::storeDrawnRect(const DrawnArea& area, std::span<const ImportSegment> segments, std::span<const std::pair<std::uint64_t, std::uint64_t>> stores, const std::vector<std::uint32_t>& saveUnits, bool saving) {
     const auto& mip = mips.front();
     const auto elementBytes = static_cast<std::uint64_t>(BytesPerElement(descriptor.format));
     const auto rowBase = descriptor.baseAddress + mip.tiledOffset;
@@ -6566,7 +6566,7 @@ std::uint64_t StorageTexture::storeDrawnRect(const DrawnArea& area, std::span<co
         if (!copies.empty()) copyBuffer(commands, scratch->Handle(), segment.import->buffer, static_cast<std::uint32_t>(copies.size()), copies.data());
         regions += copies.size();
     }
-    if (!saveUnits.empty() || writeBackObserver) {
+    if (saving) {
         if (!saveUnits.empty() && original.size() != guestBytes) original.resize(static_cast<std::size_t>(guestBytes));
         const auto saved = savedBytes->Bytes();
         for (const auto unit : saveUnits) {
@@ -7192,7 +7192,7 @@ void StorageTexture::SetFlushingCheckHookForTest(void (*hook)(std::uint64_t addr
 }
 
 bool StorageTexture::UnwatchHookLocksGpu(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
-    if (MultisampleDccUnwatchLocksGpu(ranges) || StencilUnwatchLocksGpu(ranges)) return true;
+    if (MultisampleDccUnwatchLocksGpu(ranges) || StencilUnwatchLocksGpu(ranges) || DepthSnapshotUnwatchLocksGpu(ranges)) return true;
     if (AnyPendingOverlaps(ranges)) return true;
     auto& live = Live();
     std::lock_guard lock(live.mutex);
@@ -7218,6 +7218,7 @@ void StorageTexture::SaveBeforeUnwatch(std::uint64_t address, std::size_t bytes)
     if (bytes == 0) return;
     SaveMultisampleDccBeforeUnwatch(address, bytes);
     SaveStencilBeforeUnwatch(address, bytes);
+    SaveDepthSnapshotsBeforeUnwatch(address, bytes);
     std::vector<std::shared_ptr<StorageTexture>> overlapping;
     {
         auto& pending = Pending();
@@ -10661,11 +10662,19 @@ void StorageTexture::storeUnits(const std::vector<bool>& layers, std::pair<std::
     if (!segments.empty()) {
         Require(!unsavedOutsideWatch, unsavedCause);
         // Outside the write watch the stored bytes are what the next store compares with.
-        const auto saveUnits = !writeBackObserver && GuestMemory::Watched(firstStored, static_cast<std::size_t>(lastStored - firstStored)) ? std::vector<std::uint32_t>{} : prepareStoredSave(layers, skippedLayer);
+        const bool observed = writeBackObserver != nullptr;
+        const bool noted = observed && writeBackObserver->TakesWatchedStores();
+        const bool watchedStore = (!observed || noted) && GuestMemory::Watched(firstStored, static_cast<std::size_t>(lastStored - firstStored));
+        const bool reported = observed && !watchedStore;
+        const auto saveUnits = watchedStore ? std::vector<std::uint32_t>{} : prepareStoredSave(layers, skippedLayer);
+        const auto commitSave = [&](const std::vector<std::pair<std::uint64_t, std::uint64_t>>& written) {
+            if (!watchedStore) commitStoredSave(saveUnits, written);
+            else if (observed) writeBackObserver->NoteWatchedStore(written);
+        };
         if (blockUnits) {
             if (guestBytes <= SmallStoreBytes) PublishShadow(firstStored, static_cast<std::size_t>(lastStored - firstStored), PublishScope::PartialUnits, PublishReason::Upload);
             // The kept blocks alone pass through the retiler (windows of their slices).
-            const auto storedBytes = writeBackWindows(segments, keep, firstStored, lastStored, shadowed, imported, !saveUnits.empty() || writeBackObserver ? savedBytes.get() : nullptr);
+            const auto storedBytes = writeBackWindows(segments, keep, firstStored, lastStored, shadowed, imported, !saveUnits.empty() || reported ? savedBytes.get() : nullptr);
             countStorageWriteBack(storedBytes, true);
             if (profile) Profile().storageGpu += timer.lap();
             forgetStored();
@@ -10674,13 +10683,13 @@ void StorageTexture::storeUnits(const std::vector<bool>& layers, std::pair<std::
             uploadedKeys = DccKeys::Uncompressed;
             for (const auto& [from, to] : keep) stampStored(from, to);
             settle(true);
-            commitStoredSave(saveUnits, keep);
+            commitSave(keep);
             ++Profile().storageDirectWriteBacks;
             return;
         }
         if (drawn.rect) {
             PublishShadow(stampBegin, static_cast<std::size_t>(stampEnd - stampBegin), PublishScope::PartialUnits, PublishReason::Upload);
-            const auto storedBytes = storeDrawnRect(drawn, segments, stores, saveUnits);
+            const auto storedBytes = storeDrawnRect(drawn, segments, stores, saveUnits, !saveUnits.empty() || reported);
             countStorageWriteBack(storedBytes, true, true);
             if (profile) Profile().storageGpu += timer.lap();
             forgetStored();
@@ -10692,7 +10701,7 @@ void StorageTexture::storeUnits(const std::vector<bool>& layers, std::pair<std::
             }
             for (const auto& [from, to] : stamps) stampStored(from, to);
             settle(true);
-            commitStoredSave(saveUnits, stores);
+            commitSave(stores);
             ++Profile().storageDirectWriteBacks;
             return;
         }
@@ -10711,7 +10720,7 @@ void StorageTexture::storeUnits(const std::vector<bool>& layers, std::pair<std::
         const bool linearRows = descriptor.tileMode == TextureTileMode::kLinear && !geometry.thick && std::none_of(mips.begin(), mips.end(), [](const TileMipLayout& mip) { return mip.tail; });
         const HostImport* directImport = nullptr;
         bool routed = false;
-        if (linearRows && !padding.copies.empty() && padding.slabs.empty() && saveUnits.empty() && !writeBackObserver) {
+        if (linearRows && !padding.copies.empty() && padding.slabs.empty() && saveUnits.empty() && !reported) {
             std::vector<std::pair<std::uint64_t, std::uint64_t>> runs;
             for (const auto& range : copied) runs.emplace_back(range.begin, range.end);
             importStores.clear();
@@ -10814,7 +10823,7 @@ void StorageTexture::storeUnits(const std::vector<bool>& layers, std::pair<std::
                 }
                 if (!copies.empty()) context.Function<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer")(commands, tiledScratch->Handle(), segment.import->buffer, static_cast<std::uint32_t>(copies.size()), copies.data());
             }
-            if (!saveUnits.empty() || writeBackObserver) {
+            if (!saveUnits.empty() || reported) {
                 std::vector<VkBufferCopy> saves;
                 for (const auto& [from, to] : keep) saves.push_back({from - descriptor.baseAddress, from - descriptor.baseAddress, to - from});
                 context.Function<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer")(commands, tiledScratch->Handle(), savedBytes->Handle(), static_cast<std::uint32_t>(saves.size()), saves.data());
@@ -10851,7 +10860,7 @@ void StorageTexture::storeUnits(const std::vector<bool>& layers, std::pair<std::
         // newer than this value when its own range is collected. No CPU wrote the pages here
         // (MarkWritten made the only stamps), so the memoized collect is exact.
         settle(true);
-        commitStoredSave(saveUnits, keep);
+        commitSave(keep);
         ++Profile().storageDirectWriteBacks;
         return;
     }

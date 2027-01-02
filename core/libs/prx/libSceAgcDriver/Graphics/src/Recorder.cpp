@@ -6835,6 +6835,22 @@ void Recorder::WaitSerial(std::uint64_t serial) {
     Check(noteLoss(result), "vkWaitSemaphoresKHR recorder");
 }
 
+void Recorder::WaitForWrites(std::uint64_t address, std::size_t bytes) {
+    if (!PendingWriteOverlaps(address, bytes)) return;
+    GuestMemory::AssertGpuLockHeld("Recorder::WaitForWrites");
+    const auto end = address + bytes;
+    if (open != nullptr && overlaps(*open, address, end)) Submit();
+    const auto newest = std::find_if(inFlight.rbegin(), inFlight.rend(), [&](const auto& batch) { return overlaps(*batch, address, end); });
+    if (newest == inFlight.rend()) return;
+    if (HasTimeline()) {
+        WaitSerial((*newest)->serial);
+        return;
+    }
+    if ((*newest)->submitter != nullptr) (*newest)->submitter->WaitSubmitReturned((*newest)->submitPosition);
+    Check(noteLoss((*newest)->submitResult), "vkQueueSubmit recorder");
+    Check(noteLoss(function(waitForFences, "vkWaitForFences")(context.device, 1, &(*newest)->fence, VK_TRUE, std::numeric_limits<std::uint64_t>::max())), "vkWaitForFences recorder");
+}
+
 bool Recorder::WaitSerialFor(std::uint64_t serial, std::uint64_t timeoutNanos) {
     PerformanceTimer frameTiming("Recorder.WaitSerialFor");
     if (timeline == VK_NULL_HANDLE || serial == 0) return false;

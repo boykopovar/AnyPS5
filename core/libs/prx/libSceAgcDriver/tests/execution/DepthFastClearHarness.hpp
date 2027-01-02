@@ -162,9 +162,13 @@ inline AgcDriver::Graphics::State TargetState(const Surface& surface, const Draw
     return state;
 }
 
-inline std::uint32_t Draw(AgcDriver::VulkanDevice& device, const Shaders& compiled, const Surface& surface, const DrawOptions& options, VkExtent2D extent = {Width, Height}, std::span<std::byte> pixels = Pixels) {
+inline void RecordDraw(AgcDriver::VulkanDevice& device, const Shaders& compiled, const Surface& surface, const DrawOptions& options, VkExtent2D extent = {Width, Height}, std::span<std::byte> pixels = Pixels) {
     std::fill(pixels.begin(), pixels.end(), std::byte{0});
     device.Draw(TargetState(surface, options, extent, pixels), DrawTriangles(), Stages(device, compiled));
+}
+
+inline std::uint32_t Draw(AgcDriver::VulkanDevice& device, const Shaders& compiled, const Surface& surface, const DrawOptions& options, VkExtent2D extent = {Width, Height}, std::span<std::byte> pixels = Pixels) {
+    RecordDraw(device, compiled, surface, options, extent, pixels);
     device.WaitIdle();
     std::uint32_t covered = 0;
     for (std::size_t pixel = 0; pixel < pixels.size() / 4u; ++pixel) {

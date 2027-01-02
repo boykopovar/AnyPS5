@@ -431,6 +431,7 @@ void DrawAfterPlainStore(AgcDriver::VulkanDevice& device, const DepthFastClearHa
     std::array<bool, LoadThreads> drawn{};
     for (std::size_t texel = 0; texel < drawn.size(); ++texel) drawn[texel] = pixels[texel * 4u] != std::byte{0};
     Draw(device, Compile(device, reinterpret_cast<const void*>(base)), any, {.depthTest = false});
+    AgcDriver::GuestMemory::FlushGpuWrites(base, stencil ? Block : depthBytes);
     std::memcpy(copy, reinterpret_cast<const void*>(base), stencil ? Block : depthBytes);
     std::size_t changed = 0;
     for (std::uint32_t texel = 0; texel < whole; ++texel) changed += (stencil ? static_cast<float>(std::to_integer<std::uint32_t>(copy[texel])) : reinterpret_cast<const float*>(copy)[texel] * 4.0f) != static_cast<float>(planeValues[texel]) ? 1u : 0u;

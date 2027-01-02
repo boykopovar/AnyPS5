@@ -1,4 +1,32 @@
 if(BUILD_TESTING)
+    add_test(NAME agc_driver_depth_plane_drawn_over_stored_plane_failed_collect COMMAND agc_driver_depth_plane_partial_store_tests --drawn-over-stored-plane-failed-collect)
+    set_tests_properties(agc_driver_depth_plane_drawn_over_stored_plane_failed_collect PROPERTIES
+            ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1" TIMEOUT 30 SKIP_RETURN_CODE 77 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+    if(WIN32)
+        set_tests_properties(agc_driver_depth_plane_drawn_over_stored_plane_failed_collect PROPERTIES ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+    add_test(NAME agc_driver_depth_plane_drawn_over_stored_plane_failed_collect_watched_imports COMMAND agc_driver_depth_plane_partial_store_tests --drawn-over-stored-plane-failed-collect)
+    set_tests_properties(agc_driver_depth_plane_drawn_over_stored_plane_failed_collect_watched_imports PROPERTIES
+            ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_WRITE_WATCH_IMPORTS=watch" TIMEOUT 30 SKIP_RETURN_CODE 77 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+    if(WIN32)
+        set_tests_properties(agc_driver_depth_plane_drawn_over_stored_plane_failed_collect_watched_imports PROPERTIES ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+    add_test(NAME agc_driver_depth_plane_drawn_over_stored_plane_partial_unwatch COMMAND agc_driver_depth_plane_partial_store_tests --drawn-over-stored-plane-partial-unwatch)
+    set_tests_properties(agc_driver_depth_plane_drawn_over_stored_plane_partial_unwatch PROPERTIES
+            ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1" TIMEOUT 30 SKIP_RETURN_CODE 77 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+    if(WIN32)
+        set_tests_properties(agc_driver_depth_plane_drawn_over_stored_plane_partial_unwatch PROPERTIES ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+    add_test(NAME agc_driver_depth_plane_drawn_over_stored_plane_partial_unwatch_watched_imports COMMAND agc_driver_depth_plane_partial_store_tests --drawn-over-stored-plane-partial-unwatch)
+    set_tests_properties(agc_driver_depth_plane_drawn_over_stored_plane_partial_unwatch_watched_imports PROPERTIES
+            ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_WRITE_WATCH_IMPORTS=watch" TIMEOUT 30 SKIP_RETURN_CODE 77 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+    if(WIN32)
+        set_tests_properties(agc_driver_depth_plane_drawn_over_stored_plane_partial_unwatch_watched_imports PROPERTIES ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
     add_test(NAME agc_driver_depth_plane_cpu_write_after_page_unwatch COMMAND agc_driver_depth_plane_partial_store_tests --cpu-write-after-page-unwatch)
     set_tests_properties(agc_driver_depth_plane_cpu_write_after_page_unwatch PROPERTIES
             ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1" TIMEOUT 30 SKIP_RETURN_CODE 77 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
