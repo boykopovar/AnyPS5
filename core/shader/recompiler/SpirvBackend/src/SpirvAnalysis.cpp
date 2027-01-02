@@ -323,8 +323,70 @@ std::uint32_t SharedAccessDwords(IrOpcode opcode) {
 
 }
 
+namespace {
+
+struct LaneAffine {
+    std::uint64_t stride = 0;
+    std::uint64_t constant = 0;
+};
+
+std::optional<std::uint64_t> LaneAffineMaximum(const LaneAffine& affine);
+
+std::optional<LaneAffine> LaneAffineOf(const IrValue* value, std::uint32_t depth, std::unordered_map<const IrValue*, LaneAffine>& cache) {
+    if (value == nullptr || depth > 64u) return std::nullopt;
+    value = value->Resolve();
+    if (value == nullptr) return std::nullopt;
+    if (const auto found = cache.find(value); found != cache.end()) return found->second;
+    if (value->HasImmediate()) return LaneAffine{0u, value->ImmediateU32()};
+    const auto argument = [&](std::size_t index) { return index < value->ArgumentCount() ? LaneAffineOf(value->Argument(index), depth + 1u, cache) : std::nullopt; };
+    std::optional<LaneAffine> result;
+    switch (value->Opcode()) {
+    case IrOpcode::LaneId:
+        result = LaneAffine{1u, 0u};
+        break;
+    case IrOpcode::IAdd32: {
+        const auto a = argument(0), b = argument(1);
+        if (a && b) result = LaneAffine{a->stride + b->stride, a->constant + b->constant};
+        break;
+    }
+    case IrOpcode::ISub32: {
+        const auto a = argument(0), b = argument(1);
+        if (a && b && b->stride == 0u && a->constant >= b->constant) result = LaneAffine{a->stride, a->constant - b->constant};
+        break;
+    }
+    case IrOpcode::IMul32: {
+        const auto a = argument(0), b = argument(1);
+        if (!a || !b) break;
+        if (a->stride == 0u) result = LaneAffine{b->stride * a->constant, b->constant * a->constant};
+        else if (b->stride == 0u) result = LaneAffine{a->stride * b->constant, a->constant * b->constant};
+        break;
+    }
+    case IrOpcode::ShiftLeftLogical32:
+    case IrOpcode::IShiftLeft32: {
+        const auto a = argument(0), b = argument(1);
+        if (a && b && b->stride == 0u && b->constant < 32u) result = LaneAffine{a->stride << b->constant, a->constant << b->constant};
+        break;
+    }
+    default:
+        break;
+    }
+    if (result && !LaneAffineMaximum(*result)) result.reset();
+    if (result) cache.emplace(value, *result);
+    return result;
+}
+
+std::optional<std::uint64_t> LaneAffineMaximum(const LaneAffine& affine) {
+    constexpr std::uint64_t maxAddress = 0xffffffffull;
+    constexpr std::uint64_t maxLane = 63u;
+    if (affine.constant > maxAddress || affine.stride > (maxAddress - affine.constant) / maxLane) return std::nullopt;
+    return affine.constant + affine.stride * maxLane;
+}
+
+}
+
 std::uint32_t FunctionLdsDwords(const IrProgram& program) {
     AddressBound bound;
+    std::unordered_map<const IrValue*, LaneAffine> affineCache;
     std::uint64_t needed = 0;
     for (const IrBlock* block : program.BlockOrder()) {
         for (const IrValue* inst : block->Instructions()) {
@@ -341,7 +403,11 @@ std::uint32_t FunctionLdsDwords(const IrProgram& program) {
             }
             const auto dwords = SharedAccessDwords(inst->Opcode());
             if (dwords == 0u || inst->ArgumentCount() == 0) return FunctionLdsDwordLimit;
-            const auto address = bound.OfWhere(inst->Argument(0), inst->Argument(inst->ArgumentCount() - 1u));
+            auto address = bound.OfWhere(inst->Argument(0), inst->Argument(inst->ArgumentCount() - 1u));
+            if (!address) {
+                const auto affine = LaneAffineOf(inst->Argument(0), 0u, affineCache);
+                if (!affine || !(address = LaneAffineMaximum(*affine))) return FunctionLdsDwordLimit;
+            }
             if (!address || *address + memory.offset > 0xffffffffull) return FunctionLdsDwordLimit;
             needed = std::max(needed, ((*address + memory.offset) >> 2u) + dwords);
             if (needed >= FunctionLdsDwordLimit) return FunctionLdsDwordLimit;
@@ -350,57 +416,17 @@ std::uint32_t FunctionLdsDwords(const IrProgram& program) {
     return static_cast<std::uint32_t>(std::min<std::uint64_t>(std::max<std::uint64_t>((needed + 63u) & ~63ull, 64u), FunctionLdsDwordLimit));
 }
 
-namespace {
-
-struct LaneAffine {
-    std::uint64_t stride = 0;
-    std::uint64_t constant = 0;
-};
-
-std::optional<LaneAffine> LaneAffineOf(const IrValue* value, std::uint32_t depth = 0) {
-    if (value == nullptr || depth > 64u) return std::nullopt;
-    value = value->Resolve();
-    if (value == nullptr) return std::nullopt;
-    if (value->HasImmediate()) return LaneAffine{0u, value->ImmediateU32()};
-    const auto argument = [&](std::size_t index) { return index < value->ArgumentCount() ? LaneAffineOf(value->Argument(index), depth + 1u) : std::nullopt; };
-    switch (value->Opcode()) {
-    case IrOpcode::LaneId:
-        return LaneAffine{1u, 0u};
-    case IrOpcode::IAdd32: {
-        const auto a = argument(0), b = argument(1);
-        if (!a || !b) return std::nullopt;
-        return LaneAffine{a->stride + b->stride, a->constant + b->constant};
-    }
-    case IrOpcode::IMul32: {
-        const auto a = argument(0), b = argument(1);
-        if (!a || !b) return std::nullopt;
-        if (a->stride == 0u) return LaneAffine{b->stride * a->constant, b->constant * a->constant};
-        if (b->stride == 0u) return LaneAffine{a->stride * b->constant, a->constant * b->constant};
-        return std::nullopt;
-    }
-    case IrOpcode::ShiftLeftLogical32:
-    case IrOpcode::IShiftLeft32: {
-        const auto a = argument(0), b = argument(1);
-        if (!a || !b || b->stride != 0u || b->constant >= 32u) return std::nullopt;
-        return LaneAffine{a->stride << b->constant, a->constant << b->constant};
-    }
-    default:
-        return std::nullopt;
-    }
-}
-
-}
-
 std::unordered_map<const IrValue*, std::uint32_t> FunctionLdsLaneAddresses(const IrProgram& program, std::uint32_t dwords) {
     std::unordered_map<const IrValue*, std::uint32_t> addresses;
     if (dwords >= FunctionLdsDwordLimit) return {};
     std::optional<std::uint64_t> stride;
+    std::unordered_map<const IrValue*, LaneAffine> affineCache;
     for (const IrBlock* block : program.BlockOrder()) {
         for (const IrValue* inst : block->Instructions()) {
             if (SharedAccessOf(inst->Opcode()) == SharedAccess::None) continue;
             const auto& memory = program.Resources().memoryInfo[inst->Flags<MemoryFlags>().index];
             if (memory.kind != ResourceKind::Lds) continue;
-            const auto affine = LaneAffineOf(inst->Argument(0));
+            const auto affine = LaneAffineOf(inst->Argument(0), 0u, affineCache);
             if (!affine || affine->stride % 4u != 0u || (stride && *stride != affine->stride)) return {};
             stride = affine->stride;
             if (affine->constant + memory.offset > 0xffffffffull) return {};
