@@ -960,9 +960,9 @@ void ImePublishInput_nid_postfix(const ImeHostInput& input) {
 
 void ImePublishPreedit_nid_postfix(const char* text, std::size_t size, std::int32_t start, std::int32_t length) {
     if (text == nullptr) return;
-    std::u16string units = ImeHostText::PreeditUnits(text, size);
+    auto preedit = ImeHostText::PreeditUnits(text, size, start, length);
     if (const ImeHostPreeditSink sink = g_preeditSink.load(); sink != nullptr) {
-        sink(units.data(), units.size(), start, length);
+        sink(preedit.units.data(), preedit.units.size(), preedit.start, preedit.length);
         return;
     }
     if (g_textSink.load() != nullptr) return;
@@ -970,9 +970,9 @@ void ImePublishPreedit_nid_postfix(const char* text, std::size_t size, std::int3
     if (g_session && g_preeditSink.load() == nullptr && g_textSink.load() == nullptr) {
         ImeHostInput input;
         input.kind = ImeHostInputKind::Preedit;
-        input.start = start;
-        input.length = length;
-        QueueHostInput(*g_session, {input, std::move(units)});
+        input.start = preedit.start;
+        input.length = preedit.length;
+        QueueHostInput(*g_session, {input, std::move(preedit.units)});
     }
 }
 
