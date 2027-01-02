@@ -462,6 +462,7 @@ void DefineModule(SpirvEmitterState& state) {
         state.module.RequireVersion(0x00010500u);
         state.module.EmitCapability(spv::CapabilityShaderLayer);
     }
+    if (InputVariableForKind(state, StageInputKind::ViewportIndex) != 0) state.module.EmitCapability(spv::CapabilityMultiViewport);
     if (InputVariableForKind(state, StageInputKind::Layer) != 0) {
         const auto supported = [&state](spv::Capability capability) {
             return std::find(state.supportedCapabilities.begin(), state.supportedCapabilities.end(), static_cast<std::uint32_t>(capability)) != state.supportedCapabilities.end();

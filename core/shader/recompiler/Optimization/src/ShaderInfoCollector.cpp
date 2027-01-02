@@ -177,6 +177,8 @@ void ValidateValueReferences(const IrProgram& program, ShaderStageInputInfo inpu
                         case StageInputKind::SampleMask:
                         case StageInputKind::RasterPrimitive:
                         case StageInputKind::LayerExported:
+                        case StageInputKind::ViewportIndex:
+                        case StageInputKind::HardwareStereo:
                             if (program.Resources().stage != IrShaderStage::Pixel || component != 0u) {
                                 return Fail("typed pixel scalar input is invalid");
                             }
@@ -424,6 +426,9 @@ void CollectBuiltinInputs(const IrProgram& program, ShaderInfo& info) {
                 case StageInputKind::Layer:
                     AddInput(info, kind, 0, 1, "gl_Layer");
                     break;
+                case StageInputKind::ViewportIndex:
+                    AddInput(info, kind, 0, 1, "gl_ViewportIndex");
+                    break;
                 case StageInputKind::SampleId:
                     AddInput(info, kind, 0, 1, "gl_SampleID");
                     break;
@@ -468,6 +473,9 @@ void CollectBuiltinInputs(const IrProgram& program, ShaderInfo& info) {
                     break;
                 case StageInputKind::LayerExported:
                     info.layerExported = true;
+                    break;
+                case StageInputKind::HardwareStereo:
+                    info.hardwareStereo = true;
                     break;
                 case StageInputKind::PackedAncillary:
                 case StageInputKind::Parameter:

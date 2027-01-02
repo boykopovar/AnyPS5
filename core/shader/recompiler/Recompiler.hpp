@@ -297,6 +297,7 @@ struct ShaderPixelStageInfo {
     bool stencilOperationValueExport = false;
     RasterPrimitive rasterPrimitive = RasterPrimitive::Triangle;
     bool layerExported = false;
+    bool hardwareStereo = false;
     bool ditheredAlphaToCoverage = false;
     std::uint8_t ditheredAlphaSamples = 8;
     SingleSampleDither singleSampleDither = SingleSampleDither::None;

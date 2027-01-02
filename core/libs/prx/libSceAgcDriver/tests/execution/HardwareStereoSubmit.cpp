@@ -63,6 +63,10 @@ alignas(256) constexpr std::array<std::uint32_t, 6> BarycentricPixelCode{
     0xc80a0000, 0xc80e0001, 0xc8120002, 0xf800180f, 0x04040302, 0xbf810000,
 };
 
+alignas(256) constexpr std::array<std::uint32_t, 6> EyePixelCode{
+    0xd5480007, 0x02050f02, 0x7e0e0d07, 0xf800180f, 0x07070707, 0xbf810000,
+};
+
 struct Vertex {
     std::array<float, 4> position;
     float secondX;
@@ -81,6 +85,7 @@ struct RegisteredShader {
 RegisteredShader VertexShader{};
 RegisteredShader ConstantPixelShader{};
 RegisteredShader BarycentricPixelShader{};
+RegisteredShader EyePixelShader{};
 
 const std::vector<std::pair<std::uint32_t, std::uint32_t>> ContextBaseline{
     {0x2d5, 0x2000},
@@ -145,6 +150,10 @@ std::vector<std::uint32_t> Frame(const std::uint8_t* surface, const RegisteredSh
     const auto pixelAddress = reinterpret_cast<std::uintptr_t>(pixel.shader.code);
     std::vector<std::uint32_t> words;
     for (const auto& [offset, value] : ContextBaseline) SetRegister(words, SetContextReg, offset, value);
+    if (&pixel == &EyePixelShader) {
+        SetRegister(words, SetContextReg, 0x1b3, 0x2002u);
+        SetRegister(words, SetContextReg, 0x1b4, 0x2002u);
+    }
     SetRegister(words, SetContextReg, 0x205, 0x240u);
     SetRegister(words, SetContextReg, 0x207, StereoExport);
     SetRegister(words, SetContextReg, 0x210, StereoControl);
@@ -198,7 +207,8 @@ void Run(const RegisteredShader& pixel, const std::array<Vertex, 6>& vertices, b
             std::memcpy(&value, stored.data() + (y * Width + x) * 16u, sizeof(value));
             const bool expected = x < Width / 4u || (bothEyes && x >= 3u * Width / 4u);
             Require((value != Unwritten) == expected, what + ": texel (" + std::to_string(x) + ", " + std::to_string(y) + ") is " + (expected ? "not " : "") + "written");
-            if (expected && bothEyes) Require(value == 1.0f, what + ": texel (" + std::to_string(x) + ", " + std::to_string(y) + ") is " + std::to_string(value) + ", expected 1");
+            const float shaded = &pixel == &EyePixelShader && x < Width / 2u ? 0.0f : 1.0f;
+            if (expected && bothEyes) Require(value == shaded, what + ": texel (" + std::to_string(x) + ", " + std::to_string(y) + ") is " + std::to_string(value) + ", expected " + std::to_string(shaded));
         }
     }
 }
@@ -223,13 +233,15 @@ int main() {
         }
         Register(VertexShader, VertexCode.data(), sizeof(VertexCode), 2);
         Register(ConstantPixelShader, ConstantPixelCode.data(), sizeof(ConstantPixelCode), 1);
+        Register(EyePixelShader, EyePixelCode.data(), sizeof(EyePixelCode), 1);
         Register(BarycentricPixelShader, BarycentricPixelCode.data(), sizeof(BarycentricPixelCode), 1);
         for (const auto& vertices : Vertices) Run(ConstantPixelShader, vertices, true, "a stereo draw");
         const auto shaders = ShaderRecompiler::SharedStereoGeometryShaderCount();
         Require(shaders == 1u, "one vertex program drawn with " + std::to_string(Constants) + " sets of constants has " + std::to_string(shaders) + " stereo geometry shaders");
+        Run(EyePixelShader, Vertices[0], true, "a stereo draw whose pixel shader reads the eye id");
         Run(BarycentricPixelShader, Vertices[0], false, "a stereo draw whose pixel shader reads emulated barycentrics");
         AgcDriverShutdown_nid_postfix();
-        std::puts("stereo draws through the driver reached both eyes with one generated shader, and the first eye alone with emulated barycentrics");
+        std::puts("stereo draws through the driver reached both eyes with one generated shader, each with its own eye id, and the first eye alone with emulated barycentrics");
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

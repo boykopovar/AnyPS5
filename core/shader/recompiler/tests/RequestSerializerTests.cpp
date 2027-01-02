@@ -1439,6 +1439,21 @@ int VerifyVersion56Compatibility() {
     return 0;
 }
 
+void VerifyHardwareStereoField() {
+    using namespace ShaderRecompiler;
+    const RequestSerializer serializer;
+    for (const bool stereo : {false, true}) {
+        RecompileRequest request{};
+        request.context.pixel.emplace();
+        request.context.pixel->hardwareStereo = stereo;
+        const auto encoded = serializer.Serialize(request);
+        Require((DecodeBase64(encoded)[4] == FieldListRequestVersion) == stereo);
+        const auto replay = serializer.Deserialize(encoded);
+        Require(replay.request.context.pixel.has_value() && replay.request.context.pixel->hardwareStereo == stereo);
+        Require(serializer.Serialize(replay.request) == encoded);
+    }
+}
+
 void VerifyMeshLayerLocationField() {
     using namespace ShaderRecompiler;
     const RequestSerializer serializer;
@@ -2551,6 +2566,7 @@ int main(int argc, char** argv) {
     VerifyVersion74Tessellation();
     VerifyLiftedOffsets();
     VerifyLiftedOffsetsWithSplitState();
+    VerifyHardwareStereoField();
     VerifyMeshLayerLocationField();
     VerifyCoupledF16F64Denorms();
     VerifyDescriptorLimits();

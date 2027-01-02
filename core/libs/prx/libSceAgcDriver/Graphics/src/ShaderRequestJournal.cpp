@@ -92,7 +92,7 @@ static_assert(sizeof(ShaderRecompiler::ShaderVertexBufferResource) == 16, "Shade
 static_assert(fieldCount<ShaderRecompiler::ShaderComputeStageInfo>() == 9, "ShaderComputeStageInfo changed: update ShaderRequestJournal codec");
 static_assert(fieldCount<ShaderRecompiler::TargetBlend>() == 10, "TargetBlend changed: update ShaderRequestJournal codec");
 static_assert(fieldCount<ShaderRecompiler::TargetMerge>() == 12, "TargetMerge changed: update ShaderRequestJournal codec");
-static_assert(fieldCount<ShaderRecompiler::ShaderPixelStageInfo>() == 45, "ShaderPixelStageInfo changed: update ShaderRequestJournal codec");
+static_assert(fieldCount<ShaderRecompiler::ShaderPixelStageInfo>() == 46, "ShaderPixelStageInfo changed: update ShaderRequestJournal codec");
 static_assert(fieldCount<ShaderRecompiler::ShaderVertexResourceDestination>() == 4, "ShaderVertexResourceDestination changed: update ShaderRequestJournal codec");
 static_assert(fieldCount<ShaderRecompiler::ShaderVertexStageInfo>() == 13, "ShaderVertexStageInfo changed: update ShaderRequestJournal codec");
 static_assert(fieldCount<ShaderRecompiler::ShaderFloatMode>() == 4, "ShaderFloatMode changed: update ShaderRequestJournal codec");
@@ -142,11 +142,12 @@ constexpr std::uint32_t FlagSpecializedImageSelectors = 1u << 9u;
 constexpr std::uint32_t FlagHasLiftedOffsets = 1u << 10u;
 constexpr std::uint32_t FlagInstanceStepRate = 1u << 11u;
 constexpr std::uint32_t FlagMeshLayerLocation = 1u << 12u;
+constexpr std::uint32_t FlagHardwareStereo = 1u << 13u;
 constexpr std::uint32_t AllRequestFlags =
     FlagHasCompute | FlagHasPixel | FlagHasVertex | FlagHasFloatMode |
     FlagHasGraphics | FlagConvertedSamples | FlagLayerRowSamples | FlagEmulateBarycentrics |
     FlagMeshVerticesPerPrimitive | FlagSpecializedImageSelectors | FlagHasLiftedOffsets |
-    FlagInstanceStepRate | FlagMeshLayerLocation;
+    FlagInstanceStepRate | FlagMeshLayerLocation | FlagHardwareStereo;
 
 constexpr std::array<std::uint64_t, 2> IdSeeds{0x5eed0001ull, 0x5eed0002ull};
 
@@ -878,7 +879,10 @@ bool prepareRequestRecord(const ShaderRecompiler::RecompileRequest& request, Pre
 
     std::uint32_t flags = 0u;
     if (request.context.compute) flags |= FlagHasCompute;
-    if (request.context.pixel) flags |= FlagHasPixel;
+    if (request.context.pixel) {
+        flags |= FlagHasPixel;
+        if (request.context.pixel->hardwareStereo) flags |= FlagHardwareStereo;
+    }
     if (request.context.vertex) {
         flags |= FlagHasVertex;
         if (request.context.vertex->instanceStepRate != DefaultInstanceStepRate) flags |= FlagInstanceStepRate;
@@ -1008,12 +1012,16 @@ bool decodeRequestRecordPayload(std::span<const std::byte> payload, JournaledSha
     const auto flags = reader.U32();
     if (!reader.Ok() || (flags & ~AllRequestFlags) != 0u) return false;
     if ((flags & (FlagEmulateBarycentrics | FlagSpecializedImageSelectors)) != 0u && (flags & FlagHasGraphics) == 0u) return false;
+    if ((flags & FlagHardwareStereo) != 0u && (flags & FlagHasPixel) == 0u) return false;
 
     out.convertedSamples = (flags & FlagConvertedSamples) != 0u;
     out.layerRowSamples = (flags & FlagLayerRowSamples) != 0u;
 
     if ((flags & FlagHasCompute) != 0u) decodeCompute(reader, out.compute.emplace());
-    if ((flags & FlagHasPixel) != 0u) decodePixel(reader, out.pixel.emplace());
+    if ((flags & FlagHasPixel) != 0u) {
+        decodePixel(reader, out.pixel.emplace());
+        out.pixel->hardwareStereo = (flags & FlagHardwareStereo) != 0u;
+    }
     if ((flags & FlagHasVertex) != 0u) decodeVertex(reader, out.vertex.emplace());
     if ((flags & FlagHasFloatMode) != 0u) decodeFloatMode(reader, out.floatMode.emplace());
 

@@ -462,6 +462,7 @@ CompiledVariant sampleVariant() {
     info.info.usesFaultBuffer = true;
     info.info.rasterPrimitive = true;
     info.info.layerExported = true;
+    info.info.hardwareStereo = true;
     info.bindings.pushDataStartDword = 2;
     info.bindings.memoryOffsetDword = 1;
     info.bindings.memoryOffsetCount = 5;

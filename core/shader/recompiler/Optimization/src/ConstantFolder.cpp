@@ -109,6 +109,9 @@ std::uint32_t possibleBits(const IrValue& value, unsigned depth = 0) {
         case IrOpcode::ShiftRightLogical32:
             if (immediate(1) && arg(1).ImmediateU32() < 32u) return possibleBits(arg(0), depth + 1) >> arg(1).ImmediateU32();
             return UINT32_MAX;
+        case IrOpcode::UMin32:
+            if (immediate(1)) return static_cast<std::uint32_t>((std::uint64_t{1} << std::bit_width(arg(1).ImmediateU32())) - 1u);
+            return UINT32_MAX;
         case IrOpcode::ConvertU32U16: return 0xffffu;
         case IrOpcode::ConvertU32U8: return 0xffu;
         case IrOpcode::SelectU32: return possibleBits(arg(1), depth + 1) | possibleBits(arg(2), depth + 1);
@@ -861,7 +864,7 @@ void collectReaders(IrValue& value, std::vector<IrUse>& readers) {
     }
 }
 
-constexpr std::array<std::pair<std::uint32_t, std::uint32_t>, 2> packedFields {{{8u, 4u}, {16u, 13u}}};
+constexpr std::array<std::pair<std::uint32_t, std::uint32_t>, 3> packedFields {{{8u, 4u}, {16u, 13u}, {7u, 1u}}};
 
 std::optional<std::size_t> packedField(std::uint32_t offset, std::uint32_t count) {
     const auto field = std::ranges::find_if(packedFields, [&](const auto& candidate) {
@@ -953,6 +956,11 @@ IrValue& sampleNumber(IrProgram& program, IrBuilder& builder, IrValue& next) {
     return program.Metadata().pixelIteratesSamples ? insertBuiltin(program, builder, next, StageInputKind::SampleId) : builder.Constant(0u);
 }
 
+IrValue& eyeId(IrProgram& program, IrBuilder& builder, IrValue& next) {
+    IrValue& second = insertBefore(program, next, IrOpcode::UMin32, insertBuiltin(program, builder, next, StageInputKind::ViewportIndex), builder.Constant(1u));
+    return insertBefore(program, next, IrOpcode::BitwiseAnd32, second, insertBuiltin(program, builder, next, StageInputKind::HardwareStereo));
+}
+
 bool lowerPackedAncillary(IrProgram& program, IrBuilder& builder, IrValue& ancillary) {
     if (!isPackedAncillary(ancillary)) {
         return false;
@@ -997,9 +1005,10 @@ bool lowerPackedAncillary(IrProgram& program, IrBuilder& builder, IrValue& ancil
         direct = std::move(extracts);
         forwarded.clear();
     }
-    std::array<IrValue*, 2> fields {};
+    std::array<IrValue*, 3> fields {};
     const auto field = [&](std::size_t index) -> IrValue& {
         if (fields[index] == nullptr && index == 1u) fields[index] = &insertBefore(program, ancillary, IrOpcode::IMul32, insertBuiltin(program, builder, ancillary, StageInputKind::Layer), insertBuiltin(program, builder, ancillary, StageInputKind::LayerExported));
+        if (fields[index] == nullptr && index == 2u) fields[index] = &eyeId(program, builder, ancillary);
         if (fields[index] == nullptr) {
             fields[index] = &sampleNumber(program, builder, ancillary);
         }
@@ -1011,7 +1020,8 @@ bool lowerPackedAncillary(IrProgram& program, IrBuilder& builder, IrValue& ancil
     if (!forwarded.empty()) {
         IrValue& sample = emit(IrOpcode::ShiftLeftLogical32, field(0u), builder.Constant(8u));
         IrValue& layer = emit(IrOpcode::ShiftLeftLogical32, field(1u), builder.Constant(16u));
-        IrValue& packed = emit(IrOpcode::BitwiseOr32, sample, layer);
+        IrValue& eye = emit(IrOpcode::ShiftLeftLogical32, field(2u), builder.Constant(7u));
+        IrValue& packed = emit(IrOpcode::BitwiseOr32, emit(IrOpcode::BitwiseOr32, sample, layer), eye);
         for (const IrUse& use : forwarded) {
             use.user->ReplaceArgument(use.operand, &packed);
         }
@@ -1055,7 +1065,14 @@ bool tryFoldValue(IrProgram& program, IrValue& value, OperandFacts& facts) {
             if (isImmediate(resolveArg(value, 1), IrType::U32) && isImmediate(resolveArg(value, 2), IrType::U32)) {
                 const auto fieldOffset = resolveArg(value, 1).ImmediateU32();
                 const auto fieldCount = resolveArg(value, 2).ImmediateU32();
-                if (fieldCount > 0u && fieldCount < 32u && fieldOffset < 32u && fieldCount <= 32u - fieldOffset) readThroughUnusedBits(value, 0, ((std::uint32_t{1} << fieldCount) - 1u) << fieldOffset);
+                if (fieldCount > 0u && fieldCount < 32u && fieldOffset < 32u && fieldCount <= 32u - fieldOffset) {
+                    const auto demanded = ((std::uint32_t{1} << fieldCount) - 1u) << fieldOffset;
+                    readThroughUnusedBits(value, 0, demanded);
+                    if ((possibleBits(resolveArg(value, 0)) & demanded) == 0u) {
+                        replaceWith(value, builder.Constant(0u));
+                        return true;
+                    }
+                }
             }
             if (resolveArg(value, 0).Opcode() == IrOpcode::ShiftLeftLogical32 && isImmediate(resolveArg(value, 1), IrType::U32) && isImmediate(resolveArg(value, 2), IrType::U32)) {
                 auto& shifted = resolveArg(value, 0);
@@ -1581,7 +1598,8 @@ bool ConstantFolder::ComposePackedAncillary(IrProgram& program) const {
         IrValue& sample = insertBefore(program, *word, IrOpcode::ShiftLeftLogical32, sampleNumber(program, builder, *word), builder.Constant(8u));
         IrValue& exportedLayer = insertBefore(program, *word, IrOpcode::IMul32, insertBuiltin(program, builder, *word, StageInputKind::Layer), insertBuiltin(program, builder, *word, StageInputKind::LayerExported));
         IrValue& layer = insertBefore(program, *word, IrOpcode::ShiftLeftLogical32, exportedLayer, builder.Constant(16u));
-        IrValue& fields = insertBefore(program, *word, IrOpcode::BitwiseOr32, sample, layer);
+        IrValue& eye = insertBefore(program, *word, IrOpcode::ShiftLeftLogical32, eyeId(program, builder, *word), builder.Constant(7u));
+        IrValue& fields = insertBefore(program, *word, IrOpcode::BitwiseOr32, insertBefore(program, *word, IrOpcode::BitwiseOr32, sample, layer), eye);
         word->ReplaceAllUsesWith(&insertBefore(program, *word, IrOpcode::BitwiseOr32, primitive, fields));
     }
     return !words.empty();

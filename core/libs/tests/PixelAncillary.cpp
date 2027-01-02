@@ -4,6 +4,7 @@
 #include "Optimization/MaskedSelectEliminator.hpp"
 #include "Optimization/ShaderInfoCollector.hpp"
 #include "Recompiler.hpp"
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <stdexcept>
@@ -12,7 +13,7 @@
 using namespace ShaderRecompiler;
 static void Require(bool value) { if (!value) throw std::runtime_error("packed pixel ancillary regression"); }
 
-constexpr std::uint32_t UnmodelledBits = 0xE000F0FFu;
+constexpr std::uint32_t UnmodelledBits = 0xE000F07Fu;
 constexpr std::uint32_t SelectOther = 0x5A3C9E17u;
 static bool Iterated = true;
 
@@ -22,9 +23,12 @@ struct Row {
     bool frontFacing;
     RasterPrimitive primitive = RasterPrimitive::Triangle;
     bool layerExported = false;
+    std::uint32_t viewport = 0u;
+    bool hardwareStereo = false;
 };
-constexpr std::array<Row, 10> Rows {{{0u, 0u, false}, {0u, 0u, true}, {15u, 0x1FFFu, false}, {15u, 0x1FFFu, true}, {0u, 0x1FFFu, true}, {15u, 0u, false},
-    {0u, 0x1FFFu, false, RasterPrimitive::Triangle, true}, {15u, 0x1FFFu, true, RasterPrimitive::Triangle, true}, {15u, 3u, false, RasterPrimitive::Triangle, true}, {0u, 0u, true, RasterPrimitive::Triangle, true}}};
+constexpr std::array<Row, 13> Rows {{{0u, 0u, false}, {0u, 0u, true}, {15u, 0x1FFFu, false}, {15u, 0x1FFFu, true}, {0u, 0x1FFFu, true}, {15u, 0u, false},
+    {0u, 0x1FFFu, false, RasterPrimitive::Triangle, true}, {15u, 0x1FFFu, true, RasterPrimitive::Triangle, true}, {15u, 3u, false, RasterPrimitive::Triangle, true}, {0u, 0u, true, RasterPrimitive::Triangle, true},
+    {0u, 0u, true, RasterPrimitive::Triangle, false, 0u, true}, {15u, 3u, true, RasterPrimitive::Triangle, true, 1u, true}, {0u, 0u, true, RasterPrimitive::Triangle, false, 2u, false}}};
 
 static std::uint32_t Evaluate(const IrValue* value, const Row& row);
 static std::uint32_t BitField(std::uint32_t word, std::uint32_t offset, std::uint32_t count, bool isSigned);
@@ -173,11 +177,15 @@ static std::uint32_t Evaluate(const IrValue* value, const Row& row) {
                 case StageInputKind::FrontFacing: return row.frontFacing ? 1u : 0u;
                 case StageInputKind::RasterPrimitive: return static_cast<std::uint32_t>(row.primitive);
                 case StageInputKind::LayerExported: return row.layerExported ? 1u : 0u;
+                case StageInputKind::ViewportIndex: return row.viewport;
+                case StageInputKind::HardwareStereo: return row.hardwareStereo ? 1u : 0u;
                 default: break;
             }
             break;
         case IrOpcode::ShiftLeftLogical32: return Evaluate(value->Argument(0), row) << Evaluate(value->Argument(1), row);
         case IrOpcode::BitwiseOr32: return Evaluate(value->Argument(0), row) | Evaluate(value->Argument(1), row);
+        case IrOpcode::BitwiseAnd32: return Evaluate(value->Argument(0), row) & Evaluate(value->Argument(1), row);
+        case IrOpcode::UMin32: return std::min(Evaluate(value->Argument(0), row), Evaluate(value->Argument(1), row));
         case IrOpcode::IMul32: return Evaluate(value->Argument(0), row) * Evaluate(value->Argument(1), row);
         case IrOpcode::BitFieldUExtract:
         case IrOpcode::BitFieldSExtract:
@@ -189,7 +197,7 @@ static std::uint32_t Evaluate(const IrValue* value, const Row& row) {
     throw std::runtime_error("packed pixel ancillary evaluation reached an unsupported value");
 }
 static std::uint32_t PackedWord(const Row& row) {
-    return UnmodelledBits | ((Iterated ? row.sample : 0u) << 8u) | (row.layerExported ? row.layer << 16u : 0u);
+    return UnmodelledBits | (row.hardwareStereo && row.viewport != 0u ? 1u << 7u : 0u) | ((Iterated ? row.sample : 0u) << 8u) | (row.layerExported ? row.layer << 16u : 0u);
 }
 static void Values(IrOpcode opcode, std::uint32_t offset, std::uint32_t count, bool throughSelect) {
     IrProgram program;
@@ -504,10 +512,11 @@ static void ExportedWholeWord() {
     Require(!AncillaryRemains(program) && program.Info().rasterPrimitive);
     Require(BuiltinRemains(program, StageInputKind::LayerExported) && BuiltinRemains(program, StageInputKind::SampleId) == Iterated);
     const IrValue* word = carried.Argument(0)->Resolve();
-    constexpr std::array<Row, 7> words {{{0u, 0u, false, RasterPrimitive::Triangle}, {0u, 0u, false, RasterPrimitive::Rectangle}, {0u, 0u, false, RasterPrimitive::Line}, {15u, 0x1FFFu, false, RasterPrimitive::Point}, {3u, 0x7FFu, false, RasterPrimitive::Triangle},
-        {15u, 0x7FFu, false, RasterPrimitive::Point, true}, {3u, 5u, false, RasterPrimitive::Triangle, true}}};
+    constexpr std::array<Row, 9> words {{{0u, 0u, false, RasterPrimitive::Triangle}, {0u, 0u, false, RasterPrimitive::Rectangle}, {0u, 0u, false, RasterPrimitive::Line}, {15u, 0x1FFFu, false, RasterPrimitive::Point}, {3u, 0x7FFu, false, RasterPrimitive::Triangle},
+        {15u, 0x7FFu, false, RasterPrimitive::Point, true}, {3u, 5u, false, RasterPrimitive::Triangle, true},
+        {0u, 0u, false, RasterPrimitive::Triangle, false, 1u, true}, {0u, 0u, false, RasterPrimitive::Triangle, false, 1u, false}}};
     for (const Row& row : words) {
-        Require(Evaluate(word, row) == (static_cast<std::uint32_t>(row.primitive) | ((Iterated ? row.sample : 0u) << 8u) | (row.layerExported ? row.layer << 16u : 0u)));
+        Require(Evaluate(word, row) == (static_cast<std::uint32_t>(row.primitive) | (row.hardwareStereo && row.viewport != 0u ? 1u << 7u : 0u) | ((Iterated ? row.sample : 0u) << 8u) | (row.layerExported ? row.layer << 16u : 0u)));
     }
 }
 static void WholeWordReplacesRefusal(HelperRead read) {
@@ -593,6 +602,8 @@ int main() {
     Values(IrOpcode::BitFieldUExtract, 16u, 13u, false);
     Values(IrOpcode::BitFieldSExtract, 20u, 9u, false);
     Values(IrOpcode::BitFieldUExtract, 28u, 1u, false);
+    Values(IrOpcode::BitFieldUExtract, 7u, 1u, false);
+    Values(IrOpcode::BitFieldUExtract, 7u, 1u, true);
     LateFold();
     Values(IrOpcode::BitFieldUExtract, 8u, 4u, true);
     Values(IrOpcode::BitFieldUExtract, 16u, 13u, true);
@@ -608,7 +619,6 @@ int main() {
     Refused(IrOpcode::BitFieldUExtract, 13u, 2u);
     Refused(IrOpcode::BitFieldUExtract, 16u, 14u);
     Refused(IrOpcode::BitFieldUExtract, 0u, 2u);
-    Refused(IrOpcode::BitFieldUExtract, 7u, 1u);
     Refused(IrOpcode::BitFieldUExtract, 12u, 4u);
     Refused(IrOpcode::BitFieldUExtract, 29u, 1u);
     Refused(IrOpcode::BitFieldUExtract, 8u, 0u);
@@ -618,6 +628,7 @@ int main() {
     MergedValues(IrOpcode::BitFieldUExtract, 16u, 13u, false);
     MergedValues(IrOpcode::BitFieldSExtract, 20u, 9u, false);
     MergedValues(IrOpcode::BitFieldUExtract, 16u, 11u, true);
+    MergedValues(IrOpcode::BitFieldUExtract, 7u, 1u, true);
     MergedRefused(IrOpcode::BitwiseOr32, 1u, 0u, false);
     MergedRefused(IrOpcode::BitFieldUExtract, 12u, 4u, false);
     MergedRefused(IrOpcode::BitFieldUExtract, 0u, 2u, true);
