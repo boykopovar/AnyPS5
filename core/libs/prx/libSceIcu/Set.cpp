@@ -9,6 +9,7 @@
 #include <cstring>
 #include <mutex>
 #include <new>
+#include <string>
 #include <vector>
 
 namespace {
@@ -24,10 +25,18 @@ struct GuestSet {
     const USet* borrowed{};
 };
 
+struct ErrnoGuard {
+    int savedErrno = errno;
+    ~ErrnoGuard() noexcept { errno = savedErrno; }
+};
+
 const GuestSet& Check(const USet* set) {
     if (!set) APS5_INVALID_ARG_EX;
     std::int32_t magic = 0;
-    std::memcpy(&magic, set, sizeof(magic));
+    {
+        const ErrnoGuard saved;
+        if (!GuestCopyIn_nid_no_patch(&magic, set, sizeof(magic))) GuestFault_nid_no_patch("Set");
+    }
     if (magic != SetMagic) APS5_INVALID_ARG_EX;
     return *reinterpret_cast<const GuestSet*>(set);
 }
@@ -37,7 +46,34 @@ GuestSet& Check(USet* set) {
 }
 
 void WriteError(std::int32_t* error, std::int32_t value, const char* caller) {
+    const ErrnoGuard saved;
     if (!GuestCopyOut_nid_no_patch(error, &value, sizeof(value))) GuestFault_nid_no_patch(caller);
+}
+
+std::int32_t ReadError(const std::int32_t* error, const char* caller) {
+    std::int32_t incoming = 0;
+    const ErrnoGuard saved;
+    if (!GuestCopyIn_nid_no_patch(&incoming, error, sizeof(incoming))) GuestFault_nid_no_patch(caller);
+    return incoming;
+}
+
+template <typename Char>
+std::basic_string<Char> ReadSpanText(const Char* text, std::int32_t length, const char* caller) {
+    std::basic_string<Char> result;
+    const ErrnoGuard saved;
+    if (length >= 0) {
+        result.resize(static_cast<std::size_t>(length));
+        if (length > 0 && !GuestCopyIn_nid_no_patch(result.data(), text, result.size() * sizeof(Char))) {
+            GuestFault_nid_no_patch(caller);
+        }
+        return result;
+    }
+    for (std::size_t offset = 0;; ++offset) {
+        Char unit = 0;
+        if (!GuestCopyIn_nid_no_patch(&unit, text + offset, sizeof(unit))) GuestFault_nid_no_patch(caller);
+        if (unit == 0) return result;
+        result.push_back(unit);
+    }
 }
 
 }
@@ -60,9 +96,7 @@ extern "C" {
 
 const USet* APS5_VABI u_getBinaryPropertySet_nid_postfix(std::int32_t property, std::int32_t* error) {
     if (!error) APS5_INVALID_ARG_EX;
-    std::int32_t incoming = 0;
-    const bool readable = GuestCopyIn_nid_no_patch(&incoming, error, sizeof(incoming));
-    if (!readable) GuestFault_nid_no_patch(__func__);
+    const std::int32_t incoming = ReadError(error, __func__);
     if (incoming > 0) return nullptr;
     if (property < UCHAR_BINARY_START || property >= UCHAR_BINARY_LIMIT) {
         WriteError(error, U_ILLEGAL_ARGUMENT_ERROR, __func__);
@@ -139,9 +173,7 @@ std::int32_t APS5_VABI uset_getItemCount_nid_postfix(const USet* set) {
 std::int32_t APS5_VABI uset_getItem_nid_postfix(const USet* set, std::int32_t itemIndex, std::int32_t* start, std::int32_t* end,
                                                 char16_t* string, std::int32_t capacity, std::int32_t* error) {
     if (!error) APS5_INVALID_ARG_EX;
-    std::int32_t incoming = 0;
-    const bool readable = GuestCopyIn_nid_no_patch(&incoming, error, sizeof(incoming));
-    if (!readable) GuestFault_nid_no_patch(__func__);
+    const std::int32_t incoming = ReadError(error, __func__);
     if (incoming > 0) return 0;
     if (itemIndex < 0) {
         WriteError(error, IllegalArgumentError, __func__);
@@ -178,21 +210,27 @@ std::int32_t APS5_VABI _ZNK6icu_6810UnicodeSet4spanEPKDsi17USetSpanCondition_nid
                                                                                     std::int32_t length, std::int32_t condition) {
     const auto* native = icu::UnicodeSet::fromUSet(Icu::NativeSet(set));
     if (!text && length != 0) APS5_INVALID_ARG_EX;
-    return text ? native->span(text, length, static_cast<USetSpanCondition>(condition)) : 0;
+    if (!text) return 0;
+    const auto copy = ReadSpanText(text, length, __func__);
+    return native->span(copy.data(), static_cast<std::int32_t>(copy.size()), static_cast<USetSpanCondition>(condition));
 }
 
 std::int32_t APS5_VABI _ZNK6icu_6810UnicodeSet8spanBackEPKDsi17USetSpanCondition_nid_postfix(const USet* set, const char16_t* text,
                                                                                         std::int32_t length, std::int32_t condition) {
     const auto* native = icu::UnicodeSet::fromUSet(Icu::NativeSet(set));
     if (!text && length != 0) APS5_INVALID_ARG_EX;
-    return text ? native->spanBack(text, length, static_cast<USetSpanCondition>(condition)) : 0;
+    if (!text) return 0;
+    const auto copy = ReadSpanText(text, length, __func__);
+    return native->spanBack(copy.data(), static_cast<std::int32_t>(copy.size()), static_cast<USetSpanCondition>(condition));
 }
 
 std::int32_t APS5_VABI _ZNK6icu_6810UnicodeSet8spanUTF8EPKci17USetSpanCondition_nid_postfix(const USet* set, const char* text,
                                                                                        std::int32_t length, std::int32_t condition) {
     const auto* native = icu::UnicodeSet::fromUSet(Icu::NativeSet(set));
     if (!text && length != 0) APS5_INVALID_ARG_EX;
-    return text ? native->spanUTF8(text, length, static_cast<USetSpanCondition>(condition)) : 0;
+    if (!text) return 0;
+    const auto copy = ReadSpanText(text, length, __func__);
+    return native->spanUTF8(copy.data(), static_cast<std::int32_t>(copy.size()), static_cast<USetSpanCondition>(condition));
 }
 
 std::int32_t APS5_VABI _ZNK6icu_6810UnicodeSet12spanBackUTF8EPKci17USetSpanCondition_nid_postfix(const USet* set, const char* text,
@@ -200,7 +238,9 @@ std::int32_t APS5_VABI _ZNK6icu_6810UnicodeSet12spanBackUTF8EPKci17USetSpanCondi
                                                                                             std::int32_t condition) {
     const auto* native = icu::UnicodeSet::fromUSet(Icu::NativeSet(set));
     if (!text && length != 0) APS5_INVALID_ARG_EX;
-    return text ? native->spanBackUTF8(text, length, static_cast<USetSpanCondition>(condition)) : 0;
+    if (!text) return 0;
+    const auto copy = ReadSpanText(text, length, __func__);
+    return native->spanBackUTF8(copy.data(), static_cast<std::int32_t>(copy.size()), static_cast<USetSpanCondition>(condition));
 }
 
 USet* APS5_VABI _ZN6icu_6810UnicodeSet21applyIntPropertyValueE9UPropertyiR10UErrorCode_nid_postfix(USet* set, std::int32_t property,
