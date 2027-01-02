@@ -33,6 +33,24 @@ class Script:
 
 
 class ReplayTests(unittest.TestCase):
+    def test_a_difference_disappearing_on_a_retry_fails_as_unstable(self):
+        run = Script(Done(3, "DIFF\ta\tf(i:1) ret console=0x1 anyps5=0x0\n", "RUN\ta\nRUN\tb\n"),
+                     Done(0, "SUMMARY\tcompared 1\tmismatched 0\tskipped 1\n", "RUN\ta\n"))
+        with self.assertRaisesRegex(SystemExit, r"unstable result for a: interrupted attempt had diff: .*final rerun had no finding"):
+            library_oracle.replay("replay", "modules", "x.golden.tsv", set(), 5, run)
+
+    def test_a_changed_difference_on_a_retry_fails_as_unstable(self):
+        run = Script(Done(3, "DIFF\ta\tfirst result\n", "RUN\ta\nRUN\tb\n"),
+                     Done(0, "DIFF\ta\tsecond result\nSUMMARY\tcompared 1\tmismatched 1\tskipped 1\n", "RUN\ta\n"))
+        with self.assertRaisesRegex(SystemExit, r"unstable result for a: interrupted attempt had diff: first result; final rerun had diff: second result"):
+            library_oracle.replay("replay", "modules", "x.golden.tsv", set(), 5, run)
+
+    def test_an_unterminated_interrupted_difference_is_ignored(self):
+        run = Script(Done(3, "DIFF\ta\tpartial result", "RUN\ta\nRUN\tb\n"),
+                     Done(0, "SUMMARY\tcompared 1\tmismatched 0\tskipped 1\n", "RUN\ta\n"))
+        findings, _ = library_oracle.replay("replay", "modules", "x.golden.tsv", set(), 5, run)
+        self.assertEqual(findings, {"b": ("crash", "exit code 3")})
+
     def test_a_crash_is_recorded_and_the_case_skipped_on_the_next_run(self):
         run = Script(Done(3, "DIFF\ta\tf(i:1) ret console=0x1 anyps5=0x0\n", "RUN\ta\nRUN\tb\n"),
                      Done(0, "DIFF\ta\tf(i:1) ret console=0x1 anyps5=0x0\nSUMMARY\tcompared 1\tmismatched 1\tskipped 1\n", "RUN\ta\n"))
@@ -632,6 +650,19 @@ class OutputTests(unittest.TestCase):
             self.assertEqual(result, 0)
             self.assertEqual(known.read_text(encoding="utf-8"), "rtc_case\tdiff\n")
             self.assertIn(f"wrote 1 findings to {known}", stdout.buffer.getvalue().decode("utf-8"))
+
+    def test_unstable_replay_never_writes_known_findings(self):
+        with tempfile.TemporaryDirectory() as directory:
+            golden = Path(directory) / "libc.golden.tsv"
+            golden.write_text("a\tcall\n", encoding="utf-8")
+            known = Path(directory) / "known.tsv"
+            known.write_text("known\tmissing\treason\n", encoding="utf-8")
+            with mock.patch.object(library_oracle, "fetch", return_value=golden), \
+                    mock.patch.object(library_oracle, "replay", side_effect=SystemExit("unstable result")), \
+                    mock.patch.object(library_oracle, "write_known") as write:
+                with self.assertRaisesRegex(SystemExit, "unstable result"):
+                    library_oracle.main(["libc", "--replay", str(self.replay_binary), "--known", str(known), "--write-known"])
+            write.assert_not_called()
 
     def test_an_unavailable_download_skips_only_when_asked(self):
         error = library_oracle.urllib.error.URLError("timed out")

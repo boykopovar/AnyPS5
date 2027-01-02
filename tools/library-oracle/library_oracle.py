@@ -188,6 +188,7 @@ def environment(modules):
 def replay(binary, modules, golden, skip, timeout, run=subprocess.run):
     skipped = set(skip)
     failures = {}
+    interrupted_diffs = {}
     while True:
         command = [str(binary), str(modules)] + (["--skip", ",".join(sorted(skipped))] if skipped else []) + [str(golden)]
         hung = False
@@ -200,15 +201,35 @@ def replay(binary, modules, golden, skip, timeout, run=subprocess.run):
             raise SystemExit(f"{golden}: timeout {timeout:g} s cannot be represented by subprocess on this platform") from None
         findings = dict(failures)
         summary = None
-        for line in output.splitlines():
+        interrupted = hung or code != 0
+        lines = output.splitlines()
+        if interrupted:
+            lines = [line.rstrip("\r\n") for line in output.splitlines(keepends=True)
+                     if line.endswith(("\n", "\r"))]
+        attempt_diffs = {}
+        for line in lines:
             fields = line.split("\t")
             if fields[0] in ("DIFF", "MISSING", "BADSPEC") and len(fields) > 2:
                 detail = "\t".join(fields[2:])
-                findings[fields[1]] = ("throw" if fields[0] == "DIFF" and " threw '" in detail else fields[0].lower(), detail)
+                finding = ("throw" if fields[0] == "DIFF" and " threw '" in detail else fields[0].lower(), detail)
+                findings[fields[1]] = finding
+                if interrupted and fields[0] == "DIFF":
+                    attempt_diffs[fields[1]] = finding
             elif fields[0] == "SUMMARY":
                 summary = " ".join(fields[1:])
         if not hung and code == 0 and summary is not None:
+            rerun = {line.split("\t", 1)[1] for line in errors.splitlines() if line.startswith("RUN\t")}
+            for case in sorted(interrupted_diffs.keys() & rerun):
+                final = findings.get(case)
+                for previous in interrupted_diffs[case]:
+                    if previous != final:
+                        old = f"{previous[0]}: {previous[1]}"
+                        new = "no finding" if final is None else f"{final[0]}: {final[1]}"
+                        raise SystemExit(f"{golden}: unstable result for {case}: interrupted attempt had {old}; "
+                                         f"final rerun had {new}")
             return findings, summary
+        for case, finding in attempt_diffs.items():
+            interrupted_diffs.setdefault(case, []).append(finding)
         error_lines = errors.splitlines()
         run_markers = [(index, line.split("\t", 1)[1]) for index, line in enumerate(error_lines) if line.startswith("RUN\t")]
         started = [case for _, case in run_markers]
