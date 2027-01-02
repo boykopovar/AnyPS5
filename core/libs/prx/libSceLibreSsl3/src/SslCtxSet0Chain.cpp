@@ -12,6 +12,9 @@ extern "C" int APS5_VABI SSL_CTX_set0_chain_nid_postfix(LibreSslCtx* context, Li
     if (!copied) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
     if (chain && current.extraCerts == chain) return 0;
     if (!SSL_CTX_clear_chain_certs_nid_postfix(context)) return 0;
-    context->extraCerts = chain;
+    const int writeErrno = errno;
+    const bool wrote = GuestCopyOut_nid_no_patch(&context->extraCerts, &chain, sizeof(chain));
+    errno = writeErrno;
+    if (!wrote) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
     return 1;
 }

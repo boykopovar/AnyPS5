@@ -73,12 +73,12 @@ std::vector<std::uint8_t> GuestModuleWriter::WriteWindows(const Relinker::GuestI
     };
     apply(guest.Dynamic.RelaData);
     apply(guest.Dynamic.RelaPltData);
-    auto sections = image.BuildSections();
+    auto sections = image.TakeSections();
     auto nextRva = image.GetEndRva();
     std::array<PeDirectory, 16> directories{};
     WindowsTlsLayout tlsLayout;
     try {
-        directories[9] = WindowsTlsBuilder().Build(guest.Bytes, guest.Headers, image, sections, relocations, nextRva, &tlsLayout, {}, message, guest.FunctionSymbolRoots);
+        directories[9] = WindowsTlsBuilder().Build(guest.Bytes, guest.Headers, image, sections, relocations, nextRva, &tlsLayout, {}, message, guest.FunctionSymbolRoots, guest.Dynamic.TailEntries);
     } catch (Domain::RelinkerException& error) {
         if (error.InputPath.empty()) error.InputPath = Io::Utf8Path(guest.SourcePath);
         throw;
@@ -187,6 +187,8 @@ std::vector<std::uint8_t> GuestModuleWriter::WriteWindows(const Relinker::GuestI
     runtime.InitRva = guest.HasInit ? image.GetRva(guest.Init) : 0;
     runtime.UnmatchedImportModules.assign(guest.Dynamic.UnmatchedImportModules.begin(), guest.Dynamic.UnmatchedImportModules.end());
     runtime.FiniRva = guest.HasFini ? image.GetRva(guest.Fini) : 0;
+    runtime.RelroRanges = image.CollectRelroRanges(guest.Headers);
+    FitPeSectionLimit(sections);
     auto result = WindowsPeWriter().Write(sections, entry, directories);
     const auto characteristics = Io::ReadU16(result, 0x80 + 22);
     Io::WriteU16(result, 0x80 + 22, static_cast<std::uint16_t>((characteristics | 0x2000) & ~1u));

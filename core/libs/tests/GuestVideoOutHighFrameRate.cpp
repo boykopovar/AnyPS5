@@ -26,13 +26,13 @@ static double Measure(int handle) {
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
 }
 
-int main(int argc, char** argv) {
+static int RunTests(int argc, char** argv) {
     const bool requireDisplay = argc > 1 && std::strcmp(argv[1], "--require-high-frame-rate") == 0;
 #ifdef _WIN32
     Require(SDL_Init(SDL_INIT_VIDEO) == 0, SDL_GetError());
     SDL_DisplayMode desktop{};
     Require(SDL_GetDesktopDisplayMode(0, &desktop) == 0, SDL_GetError());
-    if (desktop.refresh_rate < 120 && !requireDisplay) {
+    if (desktop.refresh_rate < 119 && !requireDisplay) {
         std::puts("skipped, current display does not provide 120 Hz");
         SDL_QuitSubSystem(SDL_INIT_VIDEO);
         return 77;
@@ -113,4 +113,9 @@ int main(int argc, char** argv) {
     Require(normal / fast > 1.7 && restored / fast > 1.7, "high-frame-rate mode did not double vblank frequency");
     Require(sceVideoOutClose(handle) == 0, "close failed");
     LibcRunShutdown_nid_postfix();
+    return 0;
+}
+
+int main(int argc, char** argv) {
+    return RunVideoOutTest<RunTests>(argc, argv);
 }

@@ -1,6 +1,7 @@
 import ast
 import collections
 import copy
+import errno
 import gzip
 import hashlib
 import importlib.util
@@ -155,12 +156,19 @@ def coverage_advice(items, workflows):
     missing = {section for flow in workflows.values() for section in flow["unavailable"]}
     results = [{"section": section, "next": advice.get(section, "Capture a performance trace around the same scene.")}
                for section in sorted(missing)]
-    for item in items:
+    for side, item in items:
         for warning in item["quality"]["warnings"]:
             action = ("Repeat a shorter capture around the event to reduce loss." if item["kind"] != "report"
                       else "Check run.incomplete, run.recovered and truncated counts. Repeat with a clean shutdown.")
-            results.append({"kind": item["kind"], "warning": warning, "next": action})
+            entry = {"kind": item["kind"], "warning": warning, "next": action}
+            if side:
+                entry["side"] = side
+            results.append(entry)
     return results
+
+
+def ranked_findings(findings):
+    return sorted(findings, key=lambda entry: entry["severity"])
 
 
 def guide_context(options):
@@ -189,9 +197,9 @@ def guide_context(options):
             topics.append("performance")
         topics.extend(key for key in ("audio", "memory") if key in item)
     if options.against:
-        comparison = compare_captures(result, analyze_capture(options.against, options))
+        candidate = analyze_capture(options.against, options)
+        result = compare_captures(result, candidate)
         topics = ["compare"]
-        result = comparison
     sections = sorted({key for item in items for key in SECTIONS if key in item})
     context = {"status": result["status"], "errors": result["errors"][:options.top],
                "errors_omitted": max(0, len(result["errors"]) - options.top),
@@ -199,11 +207,14 @@ def guide_context(options):
                "suggested_topics": list(dict.fromkeys(topics)) or ["quality"]}
     if options.against:
         context["comparability"] = {row["kind"]: row["comparability"] for row in result["comparisons"]}
+        advice_items = [("baseline", item) for item in items]
+        advice_items.extend(("candidate", item) for item in candidate["artifacts"])
     else:
-        findings = sorted((f for item in items for f in item["findings"]), key=lambda f: (f["severity"], f["id"]))
+        advice_items = [(None, item) for item in items]
+        findings = ranked_findings(f for item in items for f in item["findings"])
         context["findings"] = [{k: f[k] for k in ("id", "category", "severity")} for f in findings[:options.top]]
         context["findings_omitted"] = max(0, len(findings) - options.top)
-    return context, items
+    return context, advice_items
 
 
 def guide_steps(topic, context, options, capabilities):
@@ -291,7 +302,10 @@ def run_data(item, data):
             "crash", "assert", "missing-function", "unsupported-format", "unsupported-shader"):
         finding(item, "stop", "stop", str(stop.get("kind")), {"exit": run.get("exit"), "stop": stop},
                 "high", "Stop site may be downstream of the cause", "Inspect the last log and stack")
-    if data["coverage"]["milestones"] and type(run.get("framesPresented")) is int and run["framesPresented"] > 1:
+    if not data["coverage"]["milestones"]:
+        item["outcome"]["framesPresented"] = None
+        item["quality"].setdefault("unavailable", []).append("Milestone data was not collected")
+    elif type(run.get("framesPresented")) is int and run["framesPresented"] > 1:
         if run.get("averageFps") is not None:
             item["performance"] = {"average_fps": performance.number(run["averageFps"], "averageFps")}
     coverage, shaders = data["coverage"], data["shaders"]
@@ -329,16 +343,29 @@ def trace_data(item, data, options, summary):
         item["additional"] = {k: v for k, v in data.items() if k != "traceEvents"}
     quality = item["quality"]
     dropped = summary and summary.get("trace_dropped")
+    lost = trace.losses or dropped and performance.has_event_loss(summary)
     if summary and trace.window_end is not None and not math.isclose(
             summary["window"]["ms"] * 1000, trace.window_end, abs_tol=1):
         quality["warnings"].append("Summary duration disagrees with recorded window end")
         summary = None
+    if summary and trace.presents:
+        window = summary["window"]
+        if len(trace.presents) != summary["presents"] or any(
+                number is not None and number != window["first_present"] + index
+                for index, (_, number) in enumerate(trace.presents)):
+            quality["warnings"].append("Summary present range disagrees with trace")
+            summary = None
+        elif trace.presents[-1][0] > window["ms"] * 1000 + 1:
+            quality["warnings"].append("Summary ends before the last recorded present")
+            summary = None
     if trace.losses:
         quality["events_lost"] = sum(x[2] for x in trace.losses)
-    if trace.losses or dropped:
+    if lost:
         quality["warnings"].append("Trace events dropped")
         finding(item, "loss", "event_loss", "Dropped events", dict(quality), "high",
                 "Unrecorded work is unknown", "Retry with a shorter capture")
+    elif dropped:
+        quality["warnings"].append("Summary reports incomplete trace data")
     if options.thread:
         trace.select_threads(options.thread)
     end = None
@@ -458,7 +485,7 @@ def mapping_data(item, path, options):
             if label != "samples at":
                 finding(item, "audio", "audio", label, evidence, "medium",
                         "Repeated messages may be sampled", "Check the selected audio device and port")
-        if not counts:
+        if not mapped:
             return
     if not mapped:
         raise ValueError("no memory mapping records")
@@ -477,16 +504,24 @@ def read_document(path):
     return capture.strict_json(raw, path.name)
 
 
+def alternate_trace_exists(file, alternate):
+    try:
+        return file.with_name(alternate).exists()
+    except OSError as error:
+        if error.errno != errno.ENAMETOOLONG:
+            raise
+        return False
+
+
 def analyze_capture(path, options):
     if path.is_dir():
         files = sorted(p for p in path.iterdir() if not p.is_symlink() and p.is_file() and
                        (p.name.lower().endswith((".json.gz", ".jsonl", ".json")) and p.name.lower() not in
-                        ("capture.json", "diagnostics-launch.json")))
+                        ("anyps5-recipe.json", "capture.json", "diagnostics-launch.json")))
     else:
         files = [path]
     if not files:
         raise ValueError("no capture artifacts")
-    filenames = {file.name for file in files}
     items, summaries, errors = [], {}, []
     for file in sorted(files, key=lambda p: p.suffix.lower() != ".jsonl"):
         item = {"id": identifier(file.name), "artifact": file.name, "findings": [],
@@ -506,12 +541,18 @@ def analyze_capture(path, options):
                 if not records:
                     raise ValueError("empty summary")
                 item.update(kind="summary", metadata=records)
-                if any(r.get("trace_dropped") for r in records):
+                dropped = [r for r in records if r.get("trace_dropped")]
+                if any(performance.has_event_loss(r) for r in dropped):
                     item["quality"]["warnings"].append("Summary reports dropped events")
+                elif dropped:
+                    item["quality"]["warnings"].append("Summary reports incomplete trace data")
                 if len(records) == 1:
                     row = records[0]
-                    item["performance"] = {"frame_time_" + k + "_ms": row["frame_ms"][k] for k in performance.PERCENTILES}
-                    item["gpu"] = {"gpu_busy_ms_per_present": row["gpu_busy_ms_per_present"]}
+                    if row["presents"]:
+                        item["performance"] = {"frame_time_" + k + "_ms": row["frame_ms"][k] for k in performance.PERCENTILES}
+                        item["gpu"] = {"gpu_busy_ms_per_present": row["gpu_busy_ms_per_present"]}
+                    else:
+                        item["quality"]["unavailable"].append("No presents for frame or per-present timings")
                     if "worker_busy_pct" in row:
                         item["cpu"] = row["worker_busy_pct"]
                     if "device_allocations" in row:
@@ -524,7 +565,7 @@ def analyze_capture(path, options):
                 mapping_data(item, file, options)
             else:
                 alternate = file.name[:-3] if file.name.lower().endswith(".gz") else file.name + ".gz"
-                if file.name not in summaries and alternate not in filenames and alternate in summaries:
+                if file.name not in summaries and alternate in summaries and not alternate_trace_exists(file, alternate):
                     summaries[file.name] = summaries[alternate]
                 data = read_document(file)
                 if isinstance(data, dict) and data.get("format") == "anyps5-report":
@@ -543,7 +584,7 @@ def analyze_capture(path, options):
                                 raise ValueError("oversized companion")
                             records = [r for r in digest.load_summary_lines(companion, max_bytes=4194304) if "window" in r]
                             matches = [r for r in records if r.get("trace") == file.name]
-                            if not matches and alternate and not file.with_name(alternate).exists():
+                            if not matches and alternate and not alternate_trace_exists(file, alternate):
                                 matches = [r for r in records if r.get("trace") == alternate]
                             if len(matches) == 1:
                                 performance.check_finite_json(matches[0])
@@ -616,6 +657,7 @@ def comparison_context(item):
 
 def compare_captures(before, after):
     results = []
+    limitations = ["Matching fields cannot verify scene, cache or physical host", "Absence is not proof of resolution"]
     for kind in sorted({x["kind"] for x in before["artifacts"]} & {x["kind"] for x in after["artifacts"]}):
         pairs = [[x for x in result["artifacts"] if x["kind"] == kind] for result in (before, after)]
         if any(len(group) != 1 for group in pairs):
@@ -628,8 +670,14 @@ def compare_captures(before, after):
             changes = native["configuration_differences"].copy()
             row["native"] = native
         else:
-            keys = set(a) | set(b) if kind == "report" else set(digest.INTERVAL_IDENTITY_KEYS) - {"commit"}
+            keys = set(a) | set(b) if kind == "report" else set(digest.INTERVAL_IDENTITY_KEYS) - {"commit", "dirty"}
+            if kind != "report" and a.get("dirty") != b.get("dirty"):
+                limitations.append("Source tree state differs, the commit alone does not identify the build")
             changes = {key: [a.get(key), b.get(key)] for key in sorted(keys) if a.get(key) != b.get(key)}
+            if kind == "summary":
+                specs = [v["window"].get("spec") if isinstance(v.get("window"), dict) else None for v in (a, b)]
+                if specs[0] != specs[1]:
+                    changes["window.spec"] = specs
         for key in ("scene", "cache_state", "runtime", "profile", "resolution"):
             if a.get(key) != b.get(key):
                 changes[key] = [a.get(key), b.get(key)]
@@ -654,8 +702,7 @@ def compare_captures(before, after):
         results.append(row)
     if not results:
         raise ValueError("captures have no common artifact type")
-    return {"comparisons": results, "limitations": ["Matching fields cannot verify scene, cache or physical host",
-            "Absence is not proof of resolution"], "errors": before["errors"] + after["errors"],
+    return {"comparisons": results, "limitations": limitations, "errors": before["errors"] + after["errors"],
             "status": "complete" if before["status"] == after["status"] == "complete" else "incomplete"}
 
 
@@ -778,21 +825,22 @@ def timeline(options):
     if not options.path.is_file():
         raise ValueError("expected a trace file")
     trace = digest.Trace(read_document(options.path))
-    end = max(max(trace.frame_boundaries(), default=0), max((t + duration for rows in trace.slices.values()
-                                                            for t, duration, *_ in rows), default=0))
-    end = max(end, max((ts for _, ts, _ in trace.losses), default=0),
-              max((ts for rows in trace.folded.values() for ts, _ in rows), default=0))
+    end = trace_timeline.trace_end(trace)
     if end <= 0:
         raise ValueError("no timeline window")
     if options.thread:
         trace.select_threads(options.thread)
     slices = trace_timeline.iter_window_slices(trace, 0, end, options.thread)
     layout = trace_timeline.layout(slices, 0, end, 1000, 5000, trace.presents)
-    notes = [f"{layout['left_out']} bars omitted", f"{sum(x[2] for x in trace.losses)} recorded lost events"]
+    lost = sum(count for _, _, count in trace.losses)
+    notes = [f"{layout['left_out']} bars omitted", f"{lost} recorded lost events"]
     page = trace_timeline.page(trace_timeline.svg(layout), options.path.name, notes)
     with options.output.open("x", encoding="utf8", errors="backslashreplace") as stream:
         stream.write(page)
-    return {"timeline": str(options.output), "bars": len(layout["bars"])}
+    result = {"timeline": str(options.output), "bars": len(layout["bars"])}
+    if lost:
+        result.update(status="incomplete", events_lost=lost)
+    return result
 
 
 SENSITIVE = re.compile(r"token|password|secret|authorization|credential|api.?key|cookie|^env|user|email|run.?id", re.I)
@@ -802,6 +850,10 @@ GUEST_FUNCTION = r"(?:_{0,2}sce[A-Z]|_{1,2}Z)\w{0,255}"
 PUBLIC = re.compile(
     rf"(?:lib\w{{1,64}}|\?)!{GUEST_FUNCTION}|{GUEST_FUNCTION}|{GUEST_LIBRARY}"
     rf"|Called (?:lib\w{{1,64}} )?{GUEST_FUNCTION}, which is not implemented\.", re.ASCII)
+REPOSITORY_LINK = re.compile(r"((?:core|relinker|tools)/(?:[\w-]+(?:\.[\w-]+)*/)*[\w-]+(?:\.[\w-]+)*\.(?:cpp|hpp|c|h|py)"
+                             r"|docs/dev/debt/[\w-]+(?:\.[\w-]+)*\.md)(?::[0-9]+)?")
+FINDING_LISTS = {"comparisons": ("new", "no_longer_observed"),
+                 "transitions": ("first_observed", "persistent", "seen_again", "unconfirmed", "no_longer_observed")}
 
 
 def sanitize_finding(value):
@@ -811,21 +863,27 @@ def sanitize_finding(value):
     return sanitize(value)
 
 
-def sanitize_comparison(row, labels):
+def sanitize_row(row, names, labels):
     result = sanitize(row, report=False, labels=labels)
     if isinstance(row, dict):
-        for key in ("new", "no_longer_observed"):
+        for key in names:
             entries = row.get(key)
             if isinstance(entries, list) and all(isinstance(entry, str) for entry in entries):
                 result[key] = [sanitize_finding(entry) for entry in entries]
+            missing = row.get(key + "_missing")
+            if isinstance(missing, list):
+                for entry, clean in zip(missing, result[key + "_missing"]):
+                    if isinstance(entry, dict) and isinstance(entry.get("label"), str):
+                        clean["label"] = sanitize_finding(entry["label"])
     return result
 
 
 def sanitize_text(value):
+    link = REPOSITORY_LINK.fullmatch(value)
+    if link and (not SENSITIVE.search(value) or os.path.isfile(ROOT.parent / link[1])):
+        return value
     if SENSITIVE.search(value):
         return "[redacted]"
-    if re.fullmatch(r"(?:core|relinker|tools)/(?:[\w-]+/)*[\w-]+\.(?:cpp|hpp|c|h|py)(?::[0-9]+)?", value):
-        return value
     return PRIVATE.sub("[redacted]", value)
 
 
@@ -845,8 +903,8 @@ def sanitize(value, *, report=True, labels=None):
                 label += "-"
             if label != key:
                 labels[id(result), key] = label
-            if report and key == "comparisons" and isinstance(child, list):
-                result[label] = [sanitize_comparison(row, labels) for row in child]
+            if report and key in FINDING_LISTS and isinstance(child, list):
+                result[label] = [sanitize_row(row, FINDING_LISTS[key], labels) for row in child]
             elif key in ("artifact", "baseline", "candidate") and isinstance(child, str):
                 result[label] = sanitize_text(child)
             else:
@@ -905,7 +963,7 @@ def report_view(result, options):
             if options.section != "findings" and options.section not in item:
                 item["unavailable"] = options.section
     if options.section in (None, "findings"):
-        result["findings"] = sorted(findings, key=lambda x: x["severity"])
+        result["findings"] = ranked_findings(findings)
     if options.command == "findings" or options.section == "findings":
         del result["artifacts"]
     return result if options.full else bounded(result, limit)

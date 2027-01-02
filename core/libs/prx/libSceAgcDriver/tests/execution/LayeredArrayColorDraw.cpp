@@ -346,7 +346,8 @@ enum class ClaimPath { Draw, Recipe, Eliminate };
 
 void RunMultisampleClaim(AgcDriver::VulkanDevice& device, std::uint8_t* texels, std::uint8_t* vertices, ClaimPath path, const std::string& what) {
     constexpr std::uint32_t FirstMultisampled = 2;
-    constexpr std::uint32_t Samples = 2;
+    constexpr std::uint32_t Samples = 4;
+    constexpr std::size_t SampleBytes = SliceBytes / 2u;
     const auto surface = AddressOf(texels);
     const auto cmask = AddressOf(Cmask.data());
     std::fill_n(reinterpret_cast<std::uint32_t*>(texels), SurfaceBytes / 4u, Kept);
@@ -369,11 +370,11 @@ void RunMultisampleClaim(AgcDriver::VulkanDevice& device, std::uint8_t* texels, 
     AgcDriver::Graphics::ColorTarget multisampled{};
     multisampled.address = surface + FirstMultisampled * SliceBytes;
     multisampled.surfaceAddress = multisampled.address;
-    multisampled.extent = {Side, Side};
+    multisampled.extent = {Side, Side / 2u};
     multisampled.surfaceExtent = multisampled.extent;
     multisampled.format = VK_FORMAT_R8G8B8A8_UNORM;
     multisampled.elementBytes = 4;
-    multisampled.bytes = SliceBytes;
+    multisampled.bytes = SampleBytes;
     multisampled.samples = Samples;
     multisampled.cmaskAddress = cmask;
     multisampled.cmaskBytes = CmaskSliceBytes;
@@ -385,7 +386,7 @@ void RunMultisampleClaim(AgcDriver::VulkanDevice& device, std::uint8_t* texels, 
     }
     device.WaitIdle();
     Require(!AgcDriver::Graphics::MultisampleColorTargetOverlaps(surface, FirstMultisampled * SliceBytes), what + ": the multisampled target covers the first layer of the view");
-    Require(AgcDriver::Graphics::MultisampleColorTargetOverlaps(multisampled.address, Samples * SliceBytes), what + ": no multisampled target guards the later layers");
+    Require(AgcDriver::Graphics::MultisampleColorTargetOverlaps(multisampled.address, Samples * SampleBytes), what + ": no multisampled target guards the later layers");
     if (path == ClaimPath::Draw) device.Draw(prepared->state, prepared->draw, prepared->Shaders());
     if (path == ClaimPath::Recipe) {
         Require(device.DrawFromRecipe(prepared->state, prepared->draw, prepared->Shaders(), {}, recipe) == AgcDriver::RecipeOutcome::Recorded, what + ": the second draw was not recorded from the recipe");
@@ -398,7 +399,7 @@ void RunMultisampleClaim(AgcDriver::VulkanDevice& device, std::uint8_t* texels, 
     device.WaitIdle();
     AgcDriver::Graphics::StorageTexture::FlushPending(surface, SurfaceBytes, nullptr, "layered array multisample claim test");
     device.WaitIdle();
-    AgcDriver::Graphics::RequireNoMultisampleColorTarget(multisampled.address, Samples * SliceBytes, "a read of the drawn layers");
+    AgcDriver::Graphics::RequireNoMultisampleColorTarget(multisampled.address, Samples * SampleBytes, "a read of the drawn layers");
     for (std::uint32_t slice = 1; slice < Slices; ++slice) {
         const auto expected = std::bit_cast<std::uint32_t>(path == ClaimPath::Eliminate ? ClearValue : LayerValue(slice - 1u));
         const auto* words = reinterpret_cast<const std::uint32_t*>(texels + slice * SliceBytes);

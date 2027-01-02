@@ -261,6 +261,10 @@ void TestEnglishAndPatternBehavior() {
     Require(status <= 0 && EqualsU16(buf, len, u"98,765,432,109,876,543,210.25"), "unum_formatDecimal preserves precision");
 
     status = 0;
+    len = unum_formatDecimal_nid_postfix(dec, "123", -2, buf, 64, nullptr, &status);
+    Require(status <= 0 && EqualsU16(buf, len, u"123"), "unum_formatDecimal reads up to the terminator for any negative length");
+
+    status = 0;
     len = unum_getSymbol_nid_postfix(dec, 0, buf, 64, &status);
     Require(status <= 0 && EqualsU16(buf, len, u"."), "unum_getSymbol returns decimal separator");
 
@@ -385,6 +389,21 @@ void TestEnglishAndPatternBehavior() {
     status = 0;
     len = unum_formatDouble_nid_postfix(dec, 12.34, buf, 64, nullptr, &status);
     Require(status <= 0 && EqualsU16(buf, len, u"USD 12.34"), "formatted value includes updated positive prefix");
+    status = 0;
+    unum_setTextAttribute_nid_postfix(dec, 0, u"EUR ", -2, &status);
+    Require(status <= 0, "unum_setTextAttribute accepts any negative length");
+    status = 0;
+    len = unum_getTextAttribute_nid_postfix(dec, 0, buf, 64, &status);
+    Require(status <= 0 && EqualsU16(buf, len, u"EUR "), "unum_setTextAttribute reads up to the terminator for any negative length");
+    status = 0;
+    unum_setTextAttribute_nid_postfix(dec, 0, nullptr, 3, &status);
+    Require(status <= 0, "unum_setTextAttribute accepts a null value with a length");
+    status = 0;
+    len = unum_getTextAttribute_nid_postfix(dec, 0, buf, 64, &status);
+    Require(status <= 0 && len == 0, "a null value clears the text attribute");
+    status = 15;
+    Require(unum_getTextAttribute_nid_postfix(dec, 0, buf, 64, &status) == -1 && status == 15,
+            "unum_getTextAttribute returns -1 for a failing status");
     unum_close_nid_postfix(dec);
 
     std::vector<char16_t> largePrefix(300, u'P');
@@ -419,6 +438,18 @@ void TestEnglishAndPatternBehavior() {
     status = 0;
     len = unum_formatDouble_nid_postfix(patFmt, 2.675, buf, 64, nullptr, &status);
     Require(status <= 0 && EqualsU16(buf, len, u"02.67"), "pattern floor emits 02.67");
+    unum_close_nid_postfix(patFmt);
+
+    status = 0;
+    patFmt = unum_open_nid_postfix(0, pat, -2, "en_US", nullptr, &status);
+    Require(patFmt != nullptr && status <= 0, "unum_open accepts any negative pattern length");
+    status = 0;
+    len = unum_formatDouble_nid_postfix(patFmt, 3.5, buf, 64, nullptr, &status);
+    Require(status <= 0 && EqualsU16(buf, len, u"03.50"), "unum_open reads the pattern up to the terminator for any negative length");
+    unum_close_nid_postfix(patFmt);
+    status = 0;
+    patFmt = unum_open_nid_postfix(0, nullptr, 4, "en_US", nullptr, &status);
+    Require(patFmt != nullptr && status <= 0, "unum_open takes a null pattern with a length as an empty one");
     unum_close_nid_postfix(patFmt);
 }
 

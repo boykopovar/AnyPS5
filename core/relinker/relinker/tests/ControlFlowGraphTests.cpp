@@ -130,6 +130,15 @@ void CheckCallsBeforeZeroPadding() {
     indirect[1] = 0xd0;
     indirect[16] = 0xc3;
     RequireOffsets(*BuildControlFlowGraph(indirect, TextAddress, TextAddress, {}, pointers), {0});
+
+    const VirtualAddress unaligned = TextAddress + 5;
+    Bytes shifted(0x12, 0);
+    shifted[0] = 0xff;
+    shifted[1] = 0xd0;
+    shifted[11] = 0x55;
+    shifted[12] = 0xc3;
+    Require(BuildControlFlowGraph(shifted, unaligned, unaligned, {}, pointers)->ReachableVaddrs() == std::unordered_set<VirtualAddress>{unaligned},
+            "Zero padding up to an aligned address was followed when the text starts at an unaligned one");
 }
 
 void CheckCallsThatStillFallThrough() {
@@ -154,6 +163,14 @@ void CheckCallsThatStillFallThrough() {
     Bytes truncated{0xe8, 0, 0, 0, 0, 0, 0xc3};
     SetDisplacement(truncated, 1, 5, TextAddress + 6);
     RequireOffsets(*BuildControlFlowGraph(truncated, TextAddress, TextAddress, {}, pointers), {0, 5, 6});
+
+    const VirtualAddress unaligned = TextAddress + 5;
+    Bytes shifted(0x12, 0);
+    shifted[9] = 0xff;
+    shifted[10] = 0xd0;
+    shifted[17] = 0xc3;
+    Require(BuildControlFlowGraph(shifted, unaligned, unaligned + 9, {}, pointers)->ReachableVaddrs() == std::unordered_set<VirtualAddress>{unaligned + 9, unaligned + 11, unaligned + 13, unaligned + 15, unaligned + 17},
+            "A call that ends at an aligned address was taken as padded when the text starts at an unaligned one");
 }
 
 void CheckRelocatedTransfers() {
@@ -728,6 +745,16 @@ void CheckTrailingJumpTableReachability() {
     const auto adjacentSwitchTables = Relinker::FindRelativeJumpTables(twoSwitchTables, TextAddress,
         {{TextAddress, TextAddress + secondFunc}, {TextAddress + secondFunc, TextAddress + twoSwitchTables.size()}});
     Require(adjacentSwitchTables.size() == 2, "Raw table bytes from one function hid the next function's table");
+    Bytes retractedTable = twoSwitchTables;
+    retractedTable.resize(tableOffset + 0x30, 0x90);
+    retractedTable[tableOffset + 0x20] = 0x0f;
+    retractedTable[tableOffset + 0x21] = 0x84;
+    SetDisplacement(retractedTable, tableOffset + 0x22, tableOffset + 0x26, TextAddress + tableOffset + 0x26);
+    retractedTable[tableOffset + 0x26] = 0xc3;
+    const std::vector<std::pair<VirtualAddress, VirtualAddress>> retractedFunctions{{TextAddress, TextAddress + secondFunc}, {TextAddress + secondFunc, TextAddress + tableOffset + 0x20}, {TextAddress + tableOffset + 0x20, TextAddress + retractedTable.size()}};
+    Require(Relinker::FindRelativeJumpTables(retractedTable, TextAddress, retractedFunctions).size() == 2, "A function that branches into neither table hid one");
+    SetDisplacement(retractedTable, tableOffset + 0x22, tableOffset + 0x26, TextAddress + tableOffset);
+    Require(Relinker::FindRelativeJumpTables(retractedTable, TextAddress, retractedFunctions).empty(), "Code uncovered by a rejected trailing table did not reject the table it branches into");
 
     Bytes gapStubCross = buildSwitch(tableOffset + 0x10, tableOffset + 0x40);
     gapStubCross[tableOffset + 0x10] = 0xc3;

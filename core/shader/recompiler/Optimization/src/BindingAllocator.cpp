@@ -71,7 +71,7 @@ bool usesGds(const IrProgram& program) {
 
 }
 
-BindingAllocationResult BindingAllocator::Allocate(IrProgram& program, const BindingLayout& layout, bool registrationModules, bool stencilReplay, bool runtimeDescriptorHeaps) const {
+BindingAllocationResult BindingAllocator::Allocate(IrProgram& program, const BindingLayout& layout, bool registrationModules, bool stencilReplay, bool runtimeDescriptorHeaps, bool quadPixelMask, bool runtimeGraphicsImageState, bool bindlessTables) const {
     IrProgramMetadata& metadata = program.Metadata();
     if (!metadata.shaderInfoComplete || metadata.bindingLayoutComplete) {
         fail(metadata.shaderInfoComplete ? "shader binding layout failed: binding layout already allocated"
@@ -105,9 +105,11 @@ BindingAllocationResult BindingAllocator::Allocate(IrProgram& program, const Bin
     next.dispatchThreadLimit = info.dispatchThreadLimit;
     if (info.buffers.size() > RuntimeAbi::BufferCapacity || info.images.size() > RuntimeAbi::ImageCapacity) fail("shader binding layout exceeds runtime metadata capacity");
     if (std::ranges::any_of(next.userDataRegisters, [](auto reg) { return reg >= RuntimeAbi::UserDataCapacity; })) fail("shader user data exceeds runtime ABI capacity");
-    if (program.Resources().stage == IrShaderStage::Compute &&
-        std::ranges::any_of(info.sampledPairs, [&](const auto& pair) { return info.images.at(pair.image).table == NoTable; })) {
-        next.sampledImageStateCount = static_cast<std::uint32_t>(info.images.size());
+    const bool compute = program.Resources().stage == IrShaderStage::Compute;
+    if (compute || (runtimeGraphicsImageState && PipelineSpecialization::RuntimeGraphicsFields(compute))) {
+        for (const auto& pair : info.sampledPairs) {
+            if (info.images.at(pair.image).table == NoTable) next.sampledImageStateCount = std::max(next.sampledImageStateCount, compute ? static_cast<std::uint32_t>(info.images.size()) : pair.image + 1u);
+        }
     }
     if (registrationModules) next.runtimeImageCount = static_cast<std::uint32_t>(info.images.size());
     else if (runtimeDescriptorHeaps && PipelineSpecialization::RuntimeDescriptorFields(program.Resources().stage == IrShaderStage::Compute)) {
@@ -116,6 +118,10 @@ BindingAllocationResult BindingAllocator::Allocate(IrProgram& program, const Bin
         }
     }
     if (registrationModules && program.Resources().stage == IrShaderStage::Pixel) next.runtimeStateDwords = RuntimeAbi::StateDwords;
+    if (quadPixelMask) {
+        if (program.Resources().stage != IrShaderStage::Pixel) fail("shader binding layout failed: only a pixel shader takes a quad pixel mask");
+        next.runtimeStateDwords += RuntimeAbi::StateQuadPixelMaskDwords;
+    }
     if (registrationModules && program.Resources().stage != IrShaderStage::Pixel) {
         std::uint32_t attributes = 0u;
         for (const auto& block : program.Blocks()) {
@@ -127,6 +133,11 @@ BindingAllocationResult BindingAllocator::Allocate(IrProgram& program, const Bin
     }
     const auto pushSize = layout.pushConstantSizeBytes / 4u;
     const auto dataSize = stencilReplay && pushSize != 0u ? pushSize - 1u : pushSize;
+    next.liftedOffsetCount = static_cast<std::uint32_t>(program.Metadata().liftedOffsets.size());
+    if (next.liftedOffsetCount != 0u && next.ShaderDataDwords() > dataSize && next.ShaderDataDwords() - next.liftedOffsetCount <= dataSize) {
+        throw LiftedOffsetError("lifted load offsets do not fit the push constant block");
+    }
+    if (!compute && next.ShaderDataDwords() > dataSize) next.sampledImageStateCount = 0u;
     next.pushDataStartDword = next.ShaderDataDwords() != 0u && next.ShaderDataDwords() <= dataSize ? layout.pushConstantOffsetBytes / 4u : PushData::NoStart;
     if (stencilReplay) {
         const auto offset = next.UsesPushData() ? next.ShaderDataDwords() : 0u;
@@ -190,8 +201,8 @@ BindingAllocationResult BindingAllocator::Allocate(IrProgram& program, const Bin
     if (!program.Resources().srtReads.empty()) {
         addBinding(next, DescriptorBindingKind::FlattenedSrt);
     }
-    const bool imageTables = std::ranges::any_of(info.images, [](const ImageResource& image) { return image.table != NoTable; });
-    const bool samplerTables = std::ranges::any_of(info.samplers, [](const SamplerResource& sampler) { return sampler.table != NoTable; });
+    const bool imageTables = !bindlessTables && std::ranges::any_of(info.images, [](const ImageResource& image) { return image.table != NoTable; });
+    const bool samplerTables = !bindlessTables && std::ranges::any_of(info.samplers, [](const SamplerResource& sampler) { return sampler.table != NoTable; });
     if (samplerTables) {
         addBinding(next, DescriptorBindingKind::SamplerTable);
     }
@@ -201,7 +212,7 @@ BindingAllocationResult BindingAllocator::Allocate(IrProgram& program, const Bin
     if (imageTables) {
         addBinding(next, DescriptorBindingKind::ImageTable);
     }
-    if (std::ranges::any_of(info.images, [](const ImageResource& image) { return image.table != NoTable && image.resourceClass == ImageResourceClass::Storage && image.tableOperation == TableOperation::Supported; })) {
+    if (!bindlessTables && std::ranges::any_of(info.images, [](const ImageResource& image) { return image.table != NoTable && image.resourceClass == ImageResourceClass::Storage && image.tableOperation == TableOperation::Supported; })) {
         addBinding(next, DescriptorBindingKind::ImageStorageTable);
     }
 

@@ -128,7 +128,11 @@ void CheckResetCookieParameters() {
 }
 
 void CheckOpenDialog() {
-    std::uint8_t open[64] = {};
+    WebBrowserDialogParam openParam{};
+    openParam.base.size = sizeof(openParam.base);
+    openParam.base.magic = static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(&openParam)) - 1060003575u;
+    openParam.size = sizeof(openParam);
+    const void* open = &openParam;
     auto cookie = Cookie("https://example.com", "a=b");
     auto reset = Reset();
     Require(sceWebBrowserDialogOpen(open) == 0, "Open");

@@ -265,12 +265,12 @@ void APS5_VABI sceNpGetSdkVersion(char* version) {
     const std::uint32_t hex = swVersion.version;
     char text[8] = {};
     std::snprintf(text, sizeof(text), "%u.%02u", ((hex >> 24) & 0xF) + (hex >> 28) * 10, ((hex >> 16) & 0xF) + ((hex >> 20) & 0xF) * 10);
-    GuestCopyOut_nid_no_patch(version, text, sizeof(text));
+    if (!GuestCopyOut_nid_no_patch(version, text, sizeof(text))) GuestFault_nid_no_patch(__func__);
 }
 
 void APS5_VABI sceNpGetNavSdkVersion(char* version) {
     constexpr char NAV_SDK_VERSION[8] = "00.82";
-    GuestCopyOut_nid_no_patch(version, NAV_SDK_VERSION, sizeof(NAV_SDK_VERSION));
+    if (!GuestCopyOut_nid_no_patch(version, NAV_SDK_VERSION, sizeof(NAV_SDK_VERSION))) GuestFault_nid_no_patch(__func__);
 }
 
 }

@@ -1526,7 +1526,7 @@ GroupPointer CustomGroup(const Mpi& p, const Mpi& a, const Mpi& b, const BasePoi
 }
 
 EcGroup* NewNamedGroup(int nid) {
-    return EC_GROUP_new_by_curve_name_nid_postfix(nid);
+    return LibreSslEcGroupNewByCurveName_nid_no_patch(nid);
 }
 
 GroupPointer ExplicitGroup(const ExplicitParameters& parameters) {

@@ -1,5 +1,6 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -17,6 +18,14 @@ void Require(bool condition, const char* message) {
         std::fprintf(stderr, "abort_handler_s: %s\n", message);
         std::abort();
     }
+}
+
+void DirectAbortProbe() {
+    abort_nid_postfix(0, 0, 0, 0, 0, 0);
+}
+
+void DirectExitProbe() {
+    _Exit_nid_postfix(42);
 }
 
 }
@@ -39,6 +48,18 @@ int main(int argc, char** argv) {
         set_constraint_handler_s_nid_postfix(reinterpret_cast<void*>(&abort_handler_s_nid_postfix));
         bsearch_s_nid_postfix(nullptr, &item, 1, sizeof(int), nullptr, nullptr);
         return 4;
+    }
+    if (std::strcmp(argv[1], "direct") == 0) {
+        std::fprintf(stderr, "direct-reference: %p\n", reinterpret_cast<void*>(&DirectAbortProbe));
+        std::fflush(stderr);
+        DirectAbortProbe();
+        return 6;
+    }
+    if (std::strcmp(argv[1], "directexit") == 0) {
+        std::fprintf(stderr, "direct-reference: %p\n", reinterpret_cast<void*>(&DirectExitProbe));
+        std::fflush(stderr);
+        DirectExitProbe();
+        return 6;
     }
     if (std::strcmp(argv[1], "null") == 0) {
         bool faulted = false;

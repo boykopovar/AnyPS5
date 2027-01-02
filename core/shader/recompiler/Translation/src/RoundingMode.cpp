@@ -257,6 +257,8 @@ RoundingUse RoundingUseOf(RdnaOpcode opcode) {
         return {denorm1664In, RoundingUseKind::Denormal};
     case RdnaOpcode::VRcpF64:
     case RdnaOpcode::VRsqF64:
+    case RdnaOpcode::VRcpClampF64:
+    case RdnaOpcode::VRsqClampF64:
     case RdnaOpcode::VSqrtF64:
     case RdnaOpcode::VRcpF16:
     case RdnaOpcode::VSqrtF16:
@@ -322,6 +324,8 @@ RoundingUse RoundingUseOf(RdnaOpcode opcode) {
     case RdnaOpcode::DsAddRtnF32:
     case RdnaOpcode::VMinF32:
     case RdnaOpcode::VMaxF32:
+    case RdnaOpcode::VMinLegacyF32:
+    case RdnaOpcode::VMaxLegacyF32:
     case RdnaOpcode::VMin3F32:
     case RdnaOpcode::VMax3F32:
     case RdnaOpcode::VMed3F32:
@@ -416,6 +420,8 @@ void TranslationContext::checkRoundingUse(const RdnaInstruction& inst) const {
     case RdnaOpcode::VFrexpMantF64:
     case RdnaOpcode::VRcpF64:
     case RdnaOpcode::VRsqF64:
+    case RdnaOpcode::VRcpClampF64:
+    case RdnaOpcode::VRsqClampF64:
     case RdnaOpcode::VSqrtF64:
     case RdnaOpcode::VTrigPreopF64:
     case RdnaOpcode::VDivScaleF64:

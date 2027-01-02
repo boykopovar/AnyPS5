@@ -28,10 +28,33 @@ public:
         : FilterStorage{std::move(filterSet)}, icu::FilteredNormalizer2(base, *filter) {}
 };
 
-UErrorCode& Status(std::int32_t* error) {
-    if (!error) APS5_INVALID_ARG_EX;
-    return *reinterpret_cast<UErrorCode*>(error);
-}
+class GuestStatus {
+public:
+    GuestStatus(std::int32_t* address, const char* caller) : address(address), caller(caller) {
+        if (!address) APS5_INVALID_ARG_EX;
+        if (!GuestCopyIn_nid_no_patch(&incoming, address, sizeof(incoming))) GuestFault_nid_no_patch(caller);
+        value = static_cast<UErrorCode>(incoming);
+    }
+
+    bool Succeeded() const { return U_SUCCESS(value); }
+
+    void Fail(UErrorCode error) { value = error; }
+
+    UErrorCode* Address() { return &value; }
+
+    template <typename TResult>
+    TResult Publish(TResult result) {
+        const auto outgoing = static_cast<std::int32_t>(value);
+        if (outgoing != incoming && !GuestCopyOut_nid_no_patch(address, &outgoing, sizeof(outgoing))) GuestFault_nid_no_patch(caller);
+        return result;
+    }
+
+private:
+    std::int32_t* address;
+    const char* caller;
+    std::int32_t incoming = U_ZERO_ERROR;
+    UErrorCode value;
+};
 
 const UNormalizer2* Native(const Icu::Normalizer2* normalizer) {
     return reinterpret_cast<const UNormalizer2*>(normalizer);
@@ -85,28 +108,28 @@ extern "C" {
 
 Icu::Normalizer2* APS5_VABI unorm2_openFiltered_nid_postfix(const Icu::Normalizer2* normalizer, const USet* filter,
                                                           std::int32_t* error) {
-    auto& status = Status(error);
-    if (U_FAILURE(status)) return nullptr;
+    GuestStatus status(error, __func__);
+    if (!status.Succeeded()) return nullptr;
     if (!filter) {
-        status = U_ILLEGAL_ARGUMENT_ERROR;
-        return nullptr;
+        status.Fail(U_ILLEGAL_ARGUMENT_ERROR);
+        return status.Publish<Icu::Normalizer2*>(nullptr);
     }
     if (!normalizer) APS5_INVALID_ARG_EX;
 
     std::unique_ptr<icu::UnicodeSet> nativeSet(new icu::UnicodeSet(*icu::UnicodeSet::fromUSet(Icu::NativeSet(filter))));
     if (!nativeSet) {
-        status = U_MEMORY_ALLOCATION_ERROR;
-        return nullptr;
+        status.Fail(U_MEMORY_ALLOCATION_ERROR);
+        return status.Publish<Icu::Normalizer2*>(nullptr);
     }
     nativeSet->freeze();
     if (nativeSet->isBogus()) {
-        status = U_MEMORY_ALLOCATION_ERROR;
-        return nullptr;
+        status.Fail(U_MEMORY_ALLOCATION_ERROR);
+        return status.Publish<Icu::Normalizer2*>(nullptr);
     }
     const auto* base = reinterpret_cast<const icu::Normalizer2*>(normalizer);
     auto* result = new FilteredNormalizer(*base, std::move(nativeSet));
-    if (!result) status = U_MEMORY_ALLOCATION_ERROR;
-    return reinterpret_cast<Icu::Normalizer2*>(static_cast<icu::Normalizer2*>(result));
+    if (!result) status.Fail(U_MEMORY_ALLOCATION_ERROR);
+    return status.Publish(reinterpret_cast<Icu::Normalizer2*>(static_cast<icu::Normalizer2*>(result)));
 }
 
 void APS5_VABI unorm2_close_nid_postfix(Icu::Normalizer2* normalizer) {
@@ -117,89 +140,95 @@ void APS5_VABI unorm2_close_nid_postfix(Icu::Normalizer2* normalizer) {
 }
 
 const Icu::Normalizer2* APS5_VABI unorm2_getNFKCInstance(std::int32_t* error) {
-    return Guest(U_ICU_ENTRY_POINT_RENAME(unorm2_getNFKCInstance)(&Status(error)));
+    GuestStatus status(error, __func__);
+    return status.Publish(Guest(U_ICU_ENTRY_POINT_RENAME(unorm2_getNFKCInstance)(status.Address())));
 }
 
 const Icu::Normalizer2* APS5_VABI unorm2_getNFKDInstance(std::int32_t* error) {
-    return Guest(U_ICU_ENTRY_POINT_RENAME(unorm2_getNFKDInstance)(&Status(error)));
+    GuestStatus status(error, __func__);
+    return status.Publish(Guest(U_ICU_ENTRY_POINT_RENAME(unorm2_getNFKDInstance)(status.Address())));
 }
 
 const Icu::Normalizer2* APS5_VABI unorm2_getNFKCCasefoldInstance_nid_postfix(std::int32_t* error) {
-    return Guest(unorm2_getNFKCCasefoldInstance(&Status(error)));
+    GuestStatus status(error, __func__);
+    return status.Publish(Guest(unorm2_getNFKCCasefoldInstance(status.Address())));
 }
 
 std::int32_t APS5_VABI u_getFC_NFKC_Closure_nid_postfix(std::int32_t character, char16_t* destination,
                                                       std::int32_t capacity, std::int32_t* error) {
     if (!error) return 0;
-    return u_getFC_NFKC_Closure(character, destination, capacity, &Status(error));
+    GuestStatus status(error, __func__);
+    return status.Publish(u_getFC_NFKC_Closure(character, destination, capacity, status.Address()));
 }
 
 const Icu::Normalizer2* APS5_VABI unorm2_getNFCInstance_nid_postfix(std::int32_t* error) {
-    return Guest(unorm2_getNFCInstance(&Status(error)));
+    GuestStatus status(error, __func__);
+    return status.Publish(Guest(unorm2_getNFCInstance(status.Address())));
 }
 
 const Icu::Normalizer2* APS5_VABI unorm2_getNFDInstance_nid_postfix(std::int32_t* error) {
-    return Guest(unorm2_getNFDInstance(&Status(error)));
+    GuestStatus status(error, __func__);
+    return status.Publish(Guest(unorm2_getNFDInstance(status.Address())));
 }
 
 const Icu::Normalizer2* APS5_VABI unorm2_getInstance_nid_postfix(const char* package, const char* name, std::int32_t mode,
                                                                  std::int32_t* error) {
-    auto& status = Status(error);
-    const std::string text = U_SUCCESS(status) && name ? ReadName(name, __func__) : std::string();
+    GuestStatus status(error, __func__);
+    const std::string text = status.Succeeded() && name ? ReadName(name, __func__) : std::string();
     const char* hostName = name ? text.c_str() : nullptr;
-    if (U_SUCCESS(status) && hostName && *hostName &&
+    if (status.Succeeded() && hostName && *hostName &&
         (package || (std::strcmp(hostName, "nfc") != 0 && std::strcmp(hostName, "nfkc") != 0 &&
                      std::strcmp(hostName, "nfkc_cf") != 0))) {
         NotImplemented_nid_no_patch("unorm2_getInstance: normalization data file");
     }
-    return Guest(unorm2_getInstance(package, hostName, static_cast<UNormalization2Mode>(mode), &status));
+    return status.Publish(Guest(unorm2_getInstance(package, hostName, static_cast<UNormalization2Mode>(mode), status.Address())));
 }
 
 std::int32_t APS5_VABI unorm2_normalize_nid_postfix(const Icu::Normalizer2* normalizer, const char16_t* source,
                                                     std::int32_t length, char16_t* destination, std::int32_t capacity,
                                                     std::int32_t* error) {
-    auto& status = Status(error);
-    if (U_SUCCESS(status) && !normalizer && length != 0 && !InvalidSource(source, length) &&
+    GuestStatus status(error, __func__);
+    if (status.Succeeded() && !normalizer && length != 0 && !InvalidSource(source, length) &&
         !InvalidDestination(destination, capacity) && !(source == destination && source != nullptr)) {
         APS5_INVALID_ARG_EX;
     }
-    return unorm2_normalize(Native(normalizer), source, length, destination, capacity, &status);
+    return status.Publish(unorm2_normalize(Native(normalizer), source, length, destination, capacity, status.Address()));
 }
 
 std::int32_t APS5_VABI unorm2_normalizeSecondAndAppend_nid_postfix(const Icu::Normalizer2* normalizer, char16_t* first,
                                                                    std::int32_t firstLength, std::int32_t capacity,
                                                                    const char16_t* second, std::int32_t secondLength,
                                                                    std::int32_t* error) {
-    auto& status = Status(error);
-    if (U_SUCCESS(status) && !normalizer && secondLength != 0 && !InvalidAppend(first, firstLength, capacity, second, secondLength)) {
+    GuestStatus status(error, __func__);
+    if (status.Succeeded() && !normalizer && secondLength != 0 && !InvalidAppend(first, firstLength, capacity, second, secondLength)) {
         APS5_INVALID_ARG_EX;
     }
-    return unorm2_normalizeSecondAndAppend(Native(normalizer), first, firstLength, capacity, second, secondLength, &status);
+    return status.Publish(unorm2_normalizeSecondAndAppend(Native(normalizer), first, firstLength, capacity, second, secondLength, status.Address()));
 }
 
 std::int32_t APS5_VABI unorm2_append_nid_postfix(const Icu::Normalizer2* normalizer, char16_t* first, std::int32_t firstLength,
                                                  std::int32_t capacity, const char16_t* second, std::int32_t secondLength,
                                                  std::int32_t* error) {
-    auto& status = Status(error);
-    if (U_SUCCESS(status) && !normalizer && secondLength != 0 && !InvalidAppend(first, firstLength, capacity, second, secondLength)) {
+    GuestStatus status(error, __func__);
+    if (status.Succeeded() && !normalizer && secondLength != 0 && !InvalidAppend(first, firstLength, capacity, second, secondLength)) {
         APS5_INVALID_ARG_EX;
     }
-    return unorm2_append(Native(normalizer), first, firstLength, capacity, second, secondLength, &status);
+    return status.Publish(unorm2_append(Native(normalizer), first, firstLength, capacity, second, secondLength, status.Address()));
 }
 
 std::int32_t APS5_VABI unorm2_getDecomposition_nid_postfix(const Icu::Normalizer2* normalizer, std::int32_t character,
                                                            char16_t* decomposition, std::int32_t capacity, std::int32_t* error) {
-    auto& status = Status(error);
-    if (U_SUCCESS(status) && !normalizer && !InvalidDestination(decomposition, capacity)) APS5_INVALID_ARG_EX;
-    return unorm2_getDecomposition(Native(normalizer), character, decomposition, capacity, &status);
+    GuestStatus status(error, __func__);
+    if (status.Succeeded() && !normalizer && !InvalidDestination(decomposition, capacity)) APS5_INVALID_ARG_EX;
+    return status.Publish(unorm2_getDecomposition(Native(normalizer), character, decomposition, capacity, status.Address()));
 }
 
 std::int32_t APS5_VABI unorm2_getRawDecomposition_nid_postfix(const Icu::Normalizer2* normalizer, std::int32_t character,
                                                               char16_t* decomposition, std::int32_t capacity,
                                                               std::int32_t* error) {
-    auto& status = Status(error);
-    if (U_SUCCESS(status) && !normalizer && !InvalidDestination(decomposition, capacity)) APS5_INVALID_ARG_EX;
-    return unorm2_getRawDecomposition(Native(normalizer), character, decomposition, capacity, &status);
+    GuestStatus status(error, __func__);
+    if (status.Succeeded() && !normalizer && !InvalidDestination(decomposition, capacity)) APS5_INVALID_ARG_EX;
+    return status.Publish(unorm2_getRawDecomposition(Native(normalizer), character, decomposition, capacity, status.Address()));
 }
 
 std::int32_t APS5_VABI unorm2_composePair_nid_postfix(const Icu::Normalizer2* normalizer, std::int32_t first, std::int32_t second) {
@@ -212,23 +241,23 @@ std::uint8_t APS5_VABI unorm2_getCombiningClass_nid_postfix(const Icu::Normalize
 
 std::int8_t APS5_VABI unorm2_isNormalized_nid_postfix(const Icu::Normalizer2* normalizer, const char16_t* text,
                                                       std::int32_t length, std::int32_t* error) {
-    auto& status = Status(error);
-    if (U_SUCCESS(status) && !normalizer && !InvalidQuery(text, length)) APS5_INVALID_ARG_EX;
-    return unorm2_isNormalized(Native(normalizer), text, length, &status);
+    GuestStatus status(error, __func__);
+    if (status.Succeeded() && !normalizer && !InvalidQuery(text, length)) APS5_INVALID_ARG_EX;
+    return status.Publish(unorm2_isNormalized(Native(normalizer), text, length, status.Address()));
 }
 
 std::int32_t APS5_VABI unorm2_quickCheck_nid_postfix(const Icu::Normalizer2* normalizer, const char16_t* text, std::int32_t length,
                                                      std::int32_t* error) {
-    auto& status = Status(error);
-    if (U_SUCCESS(status) && !normalizer && !InvalidQuery(text, length)) APS5_INVALID_ARG_EX;
-    return unorm2_quickCheck(Native(normalizer), text, length, &status);
+    GuestStatus status(error, __func__);
+    if (status.Succeeded() && !normalizer && !InvalidQuery(text, length)) APS5_INVALID_ARG_EX;
+    return status.Publish(unorm2_quickCheck(Native(normalizer), text, length, status.Address()));
 }
 
 std::int32_t APS5_VABI unorm2_spanQuickCheckYes_nid_postfix(const Icu::Normalizer2* normalizer, const char16_t* text,
                                                             std::int32_t length, std::int32_t* error) {
-    auto& status = Status(error);
-    if (U_SUCCESS(status) && !normalizer && !InvalidQuery(text, length)) APS5_INVALID_ARG_EX;
-    return unorm2_spanQuickCheckYes(Native(normalizer), text, length, &status);
+    GuestStatus status(error, __func__);
+    if (status.Succeeded() && !normalizer && !InvalidQuery(text, length)) APS5_INVALID_ARG_EX;
+    return status.Publish(unorm2_spanQuickCheckYes(Native(normalizer), text, length, status.Address()));
 }
 
 std::int8_t APS5_VABI unorm2_hasBoundaryBefore_nid_postfix(const Icu::Normalizer2* normalizer, std::int32_t character) {
@@ -245,7 +274,8 @@ std::int8_t APS5_VABI unorm2_isInert_nid_postfix(const Icu::Normalizer2* normali
 
 std::int32_t APS5_VABI unorm_compare_nid_postfix(const char16_t* first, std::int32_t firstLength, const char16_t* second,
                                                  std::int32_t secondLength, std::uint32_t options, std::int32_t* error) {
-    return unorm_compare(first, firstLength, second, secondLength, options, &Status(error));
+    GuestStatus status(error, __func__);
+    return status.Publish(unorm_compare(first, firstLength, second, secondLength, options, status.Address()));
 }
 
 }

@@ -22,6 +22,7 @@ struct QueueResetState {
     std::span<const std::uint32_t> commands;
 };
 
+std::span<const std::uint32_t> GetDefaultComputeCommands();
 QueueResetState GetQueueResetState(std::uint32_t instance, bool active);
 std::span<const ShaderRegister> GetCurrentDefaultCxRegisters();
 int InitializeDefaultCxState(std::uint32_t version);

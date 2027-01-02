@@ -10,11 +10,21 @@
 extern "C" {
 
 void* APS5_VABI sceAgcGetRegisterDefaults() {
+#ifdef APS5_AGC_VSH
+    GuestFault_nid_no_patch(__func__);
+    return nullptr;
+#else
     return Agc::Command::GetRegisterDefaults(13, false, __func__, Agc::Command::RegisterDefaultsTypeLayout::KeyBankPairs);
+#endif
 }
 
 void* APS5_VABI sceAgcGetRegisterDefaultsInternal() {
+#ifdef APS5_AGC_VSH
+    GuestFault_nid_no_patch(__func__);
+    return nullptr;
+#else
     return Agc::Command::GetRegisterDefaults(0, true, __func__);
+#endif
 }
 
 void* APS5_VABI sceAgcGetRegisterDefaults2(std::uint32_t version) {

@@ -6,6 +6,7 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ShaderMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/PipelineInputs.hpp"
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -97,7 +98,7 @@ void Driver::tagUserValueWords(DispatchVariant& variant, const DrawProgram& prog
     const auto taken = [&](std::uint32_t index) { return ((variant.relocatableWords | variant.valueWords | variant.forwardedWords | variant.calleeWords) >> index & 1u) != 0; };
     const auto takenNonDecode = [&](std::uint32_t index) { return taken(index) && (variant.decodePointerWords >> index & 1u) == 0; };
     const auto upperHalf = [&](std::uint32_t index) { return index != 0 && ((variant.relocatableWords | variant.calleeWords) >> (index - 1) & 1u) != 0; };
-    if (ShaderRecompiler::GcnGuestShaders() && program.binary.stage == ShaderRecompiler::ShaderStage::Vertex) {
+    if (ShaderRecompiler::GcnGuestShaders() && (program.binary.stage == ShaderRecompiler::ShaderStage::Vertex || program.binary.stage == ShaderRecompiler::ShaderStage::Local)) {
         for (const auto instruction : program.binary.code) {
             if ((instruction & 0xff80ff00u) != 0xbe802100u) continue;
             const auto target = instruction & 0xffu;
@@ -338,6 +339,7 @@ std::shared_ptr<DrawEntry> Driver::relocateDrawEntry(const std::shared_ptr<DrawE
             copy->dataSlots = variant->dataSlots;
             copy->flatBinding = variant->flatBinding;
             copy->pushOffset = variant->pushOffset;
+            copy->specializedSelectors = variant->specializedSelectors;
             copy->vertexInfo = variant->vertexInfo;
             for (const auto& move : moves) {
                 if (move.program != i) continue;
@@ -366,10 +368,11 @@ void Driver::applyShaderDataPatches(DispatchVariant& variant, const std::vector<
     auto rebased = std::make_shared<ShaderRecompiler::RecompileResult>(*variant.compiled);
     for (const auto& [slot, value] : variant.shaderDataPatches) patchForwardedWord(*rebased, slot, value);
     for (const auto& [binding, word, value] : variant.descriptorPatches) {
-        if (binding < rebased->bindings.size() && word < rebased->bindings[binding].guestDescriptor.size()) rebased->bindings[binding].guestDescriptor[word] = value;
+        if (binding < rebased->bindings.size() && word < std::as_const(rebased->bindings)[binding].guestDescriptor.size()) rebased->bindings[binding].guestDescriptor[word] = value;
     }
     if (dataWords != nullptr) writeDataWords(*rebased, variant, *dataWords);
-    variant.compiled = std::move(rebased);
+    rebased->bindings.Share();
+    variant.compiled = Graphics::RecordCopiedGraphicsPipelineStage(*variant.compiled, std::move(rebased));
     variant.shaderDataPatches.clear();
     variant.descriptorPatches.clear();
 }
@@ -377,8 +380,9 @@ void Driver::applyShaderDataPatches(DispatchVariant& variant, const std::vector<
 void Driver::patchForwardedWord(ShaderRecompiler::RecompileResult& result, std::uint32_t slot, std::uint32_t value) {
     const auto at = static_cast<std::size_t>(slot) * sizeof(std::uint32_t);
     if (at + sizeof(std::uint32_t) <= result.pushConstants.size()) std::memcpy(result.pushConstants.data() + at, &value, sizeof(value));
-    for (auto& binding : result.bindings) {
-        if (binding.role == ShaderRecompiler::DescriptorRole::ShaderData && slot < binding.guestDescriptor.size()) binding.guestDescriptor[slot] = value;
+    for (std::size_t index = 0; index < result.bindings.size(); ++index) {
+        const auto& binding = std::as_const(result.bindings)[index];
+        if (binding.role == ShaderRecompiler::DescriptorRole::ShaderData && slot < binding.guestDescriptor.size()) result.bindings[index].guestDescriptor[slot] = value;
     }
 }
 

@@ -1,9 +1,14 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceJsc/libSceJsc.hpp"
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <random>
 #include <stdexcept>
 
 using Jsc::HandleAbi::HandleNode;
@@ -111,6 +116,93 @@ void TestEmptyToImmediate() {
     Require(Contains(set.immediateList, &node) && set.immediateList.headSentinel.next == &node);
 }
 
+struct CircularSet {
+    static constexpr std::size_t StrongOffset = 24;
+    static constexpr std::size_t ImmediateOffset = 48;
+
+    alignas(8) unsigned char bytes[80];
+    HandleNode* behind[8];
+    HandleNode decoy{Int32, nullptr, nullptr};
+
+    CircularSet() {
+        std::memset(bytes, 0, sizeof(bytes));
+        for (std::size_t offset : {StrongOffset, ImmediateOffset}) *List(offset) = {Empty, List(offset), List(offset)};
+        for (HandleNode*& pointer : behind) pointer = &decoy;
+    }
+
+    HandleNode* List(std::size_t offset) { return reinterpret_cast<HandleNode*>(bytes + offset); }
+
+    void Push(HandleNode* node) {
+        HandleNode* list = List(ImmediateOffset);
+        node->prev = list;
+        node->next = list->next;
+        list->next->prev = node;
+        list->next = node;
+    }
+
+    void Write(HandleNode& node, std::uint64_t value) {
+        _ZN3JSC9HandleSet12writeBarrierEPNS_7JSValueERKS1_(reinterpret_cast<HandleSet*>(bytes), &node.value, &value);
+        node.value = value;
+    }
+
+    bool Holds(std::size_t offset, const std::deque<HandleNode*>& nodes) {
+        HandleNode* previous = List(offset);
+        for (HandleNode* node : nodes) {
+            if (previous->next != node || node->prev != previous) return false;
+            previous = node;
+        }
+        return previous->next == List(offset) && List(offset)->prev == previous;
+    }
+
+    bool OutsideIsUntouched() const {
+        return std::all_of(std::begin(behind), std::end(behind), [this](const HandleNode* pointer) { return pointer == &decoy; })
+            && decoy.value == Int32 && !decoy.prev && !decoy.next;
+    }
+};
+
+void TestCircularLists() {
+    CircularSet set;
+    HandleNode a{Empty, nullptr, nullptr};
+    HandleNode b{Empty, nullptr, nullptr};
+    set.Push(&a);
+    set.Push(&b);
+    set.Write(a, Cell);
+    Require(set.Holds(CircularSet::StrongOffset, {&a}) && set.Holds(CircularSet::ImmediateOffset, {&b}));
+    set.Write(b, OtherCell);
+    Require(set.Holds(CircularSet::StrongOffset, {&b, &a}) && set.Holds(CircularSet::ImmediateOffset, {}));
+    Require(set.OutsideIsUntouched());
+    set.Write(a, Int32);
+    Require(set.OutsideIsUntouched());
+    Require(set.Holds(CircularSet::StrongOffset, {&b}) && set.Holds(CircularSet::ImmediateOffset, {&a}));
+    set.Write(a, Empty);
+    Require(set.Holds(CircularSet::ImmediateOffset, {&a}));
+}
+
+void TestCircularListsAgainstModel() {
+    CircularSet set;
+    HandleNode nodes[6]{};
+    std::deque<HandleNode*> strong;
+    std::deque<HandleNode*> immediate;
+    for (HandleNode& node : nodes) {
+        set.Push(&node);
+        immediate.push_front(&node);
+    }
+    constexpr std::uint64_t values[] = {Empty, Cell, OtherCell, Int32, Double, Undefined};
+    const auto isStrong = [](std::uint64_t value) { return value == Cell || value == OtherCell; };
+    std::mt19937 random(1);
+    for (int step = 0; step < 5000; ++step) {
+        HandleNode& node = nodes[random() % 6];
+        const std::uint64_t value = values[random() % 6];
+        if (!value != !node.value || isStrong(value) != isStrong(node.value)) {
+            std::erase(isStrong(node.value) ? strong : immediate, &node);
+            (isStrong(value) ? strong : immediate).push_front(&node);
+        }
+        set.Write(node, value);
+        Require(set.OutsideIsUntouched());
+        Require(set.Holds(CircularSet::StrongOffset, strong) && set.Holds(CircularSet::ImmediateOffset, immediate));
+    }
+}
+
 void TestInvalidArguments() {
     HandleSet set{};
     Init(set.strongList);
@@ -157,6 +249,8 @@ void TestInvalidArguments() {
 int main() {
     TestMovesBetweenLists();
     TestEmptyToImmediate();
+    TestCircularLists();
+    TestCircularListsAgainstModel();
     TestInvalidArguments();
     std::puts("HandleSet tests passed");
     return 0;

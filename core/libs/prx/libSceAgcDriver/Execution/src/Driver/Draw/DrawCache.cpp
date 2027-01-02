@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawCache.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/PipelineInputs.hpp"
 #include <algorithm>
 #include <bit>
 #include <cassert>
@@ -177,12 +178,12 @@ void Driver::accountDrawVariant(const DispatchVariant& variant, bool added) {
     auto bytes = variantBytes(variant) + drawCacheChunks.Account(variant, added);
     if (const auto* result = variant.compiled.get(); result != nullptr) {
         if (added) {
-            if (drawCacheResultReferences[result]++ == 0) bytes += ShaderRecompiler::MetadataBytes(*result);
+            if (drawCacheResultReferences[result]++ == 0) bytes += ShaderRecompiler::MetadataBytes(*result) + Graphics::GraphicsPipelineStageInputBytes(*result);
         } else {
             const auto found = drawCacheResultReferences.find(result);
             assert(found != drawCacheResultReferences.end());
             if (--found->second == 0) {
-                bytes += ShaderRecompiler::MetadataBytes(*result);
+                bytes += ShaderRecompiler::MetadataBytes(*result) + Graphics::GraphicsPipelineStageInputBytes(*result);
                 drawCacheResultReferences.erase(found);
             }
         }
@@ -375,7 +376,7 @@ bool Driver::insertDrawEntry(std::uint64_t key, std::vector<std::shared_ptr<Disp
         if (fresh[i] == nullptr) continue;
         if (!fresh[i]->chunks.empty()) static_cast<void>(drawCacheChunks.Intern(*fresh[i]));
         auto& variants = replacement->stages[i];
-        const auto present = std::find_if(variants.begin(), variants.end(), [&](const std::shared_ptr<DispatchVariant>& kept) { return kept->pushOffset == fresh[i]->pushOffset && kept->meshIndexDescriptor == fresh[i]->meshIndexDescriptor && kept->runs == fresh[i]->runs && SameVariantWords(*kept, *fresh[i]); });
+        const auto present = std::find_if(variants.begin(), variants.end(), [&](const std::shared_ptr<DispatchVariant>& kept) { return kept->pushOffset == fresh[i]->pushOffset && kept->specializedSelectors == fresh[i]->specializedSelectors && kept->meshIndexDescriptor == fresh[i]->meshIndexDescriptor && kept->runs == fresh[i]->runs && SameVariantWords(*kept, *fresh[i]); });
         if (present != variants.end()) {
             ++counters.present;
             fresh[i] = *present;

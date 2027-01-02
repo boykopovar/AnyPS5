@@ -68,6 +68,8 @@ ANYPS5_HOST_REPORT: 1
 
 def warm_native():
     native = copy.deepcopy(NATIVE)
+    native["frames"] = 12
+    native["frame_ms"] = {"p50": 20.0, "p90": 25.0, "max": 25.0, "each": [20] * 3 + [15] * 3 + [25] * 3}
     native["passes"] = [
         {"replay_s": 1.0, "frames": 4, "p50": 250.0, "pace_timeouts": 0, "synthesized": 0, "draws": 400,
          "dispatches": 80, "gpu_busy_ms": 100.0, "timed_batches": 8, "draw_packet_ms": 400.0, "dispatch_packet_ms": 40.0},
@@ -127,6 +129,21 @@ class WarmPassSummaryTests(unittest.TestCase):
         self.assertIn("native replay completed 4 of 5 requested passes",
                       report.parse_replay_result(stdout, HOST, repeat=5)["issues"])
 
+    def test_repeated_pass_frame_counts_must_match_measured_passes(self):
+        native = warm_native()
+        native["passes"][1]["frames"] = 0
+        native["passes"][2]["frames"] = 1
+        native["frames"] = 5
+        native["frame_ms"]["each"] = [25] * 3
+        self.assertEqual(report.parse_replay_result(json.dumps(native), HOST, repeat=4)["issues"], [])
+        for frames, intervals in ((6, 3), (5, 4)):
+            with self.subTest(frames=frames, intervals=intervals):
+                native["frames"] = frames
+                native["frame_ms"]["each"] = [25] * intervals
+                assessment = report.parse_replay_result(json.dumps(native), HOST, repeat=4)
+                self.assertIn("native replay result: native replay pass/frame counts disagree", assessment["issues"])
+                self.assertIsNone(assessment["native"])
+
     def test_one_ready_frame_per_pass_has_no_frame_percentiles(self):
         native = warm_native()
         for entry in native["passes"]:
@@ -138,8 +155,6 @@ class WarmPassSummaryTests(unittest.TestCase):
         self.assertTrue(any("fewer than two ready frames" in issue for issue in assessment["issues"]))
         self.assertIsNone(report.comparison_metric(native, "p50_ms"))
         native = warm_native()
-        native["frames"] = 12
-        native["frame_ms"]["each"] = [20] * 9
         assessment = report.parse_replay_result(json.dumps(native), HOST, repeat=4)
         self.assertEqual(assessment["issues"], [])
         self.assertEqual(report.comparison_metric(native, "p50_ms"), native["frame_ms"]["p50"])
@@ -174,6 +189,78 @@ class WarmPassSummaryTests(unittest.TestCase):
             with contextlib.redirect_stderr(errors):
                 self.assertEqual(report.main([str(result)]), 2)
             self.assertIn("native replay result has no passes", errors.getvalue())
+
+
+def comparison_trial(arm, iteration, **metrics):
+    host = {"system": {"os": "Test OS", "cpu": "Test CPU"}, "gpu": {"device": "Test GPU", "driver": "Test Driver"}}
+    return {"arm": arm, "iteration": iteration, "phase": "trial", "returncode": 0, "timed_out": False, "log_limit": False,
+            "assessment": {"native": metrics, "host": host, "issues": [], "unknowns": []}}
+
+
+def comparison_report(*runs, markdown=False):
+    return report.replay_comparison_report(
+        {"format": "aps5-frame-replay-comparison/1", "complete": True, "runs": list(runs)}, markdown=markdown)
+
+
+class ReplayComparisonReportTests(unittest.TestCase):
+    def test_balanced_changes_have_zero_median(self):
+        result = comparison_report(comparison_trial("baseline", 1, fps=30), comparison_trial("candidate", 1, fps=33),
+                                   comparison_trial("baseline", 2, fps=30), comparison_trial("candidate", 2, fps=27))
+        self.assertEqual(result["paired_observations"]["fps"],
+                         {"n": 2, "median_change_pct": 0, "min_change_pct": -10, "max_change_pct": 10})
+
+    def test_median_uses_the_recorded_decimal_values(self):
+        result = comparison_report(comparison_trial("baseline", 1, replay_s=0.1), comparison_trial("baseline", 2, replay_s=0.2))
+        self.assertEqual(result["observations"]["baseline"]["metrics"]["replay_s"]["median"], 0.15)
+
+    def test_percentage_near_equal_measurements(self):
+        result = comparison_report(comparison_trial("baseline", 1, replay_s=1000.001),
+                                   comparison_trial("candidate", 1, replay_s=1000.002))
+        timing = result["pairs"][0]["metrics"]["replay_s"]
+        self.assertEqual(timing["change"], 0.001)
+        self.assertEqual(timing["change_pct"], 100 / 1000001)
+
+    def test_nearby_measurements_keep_their_range(self):
+        text = comparison_report(comparison_trial("baseline", 1, replay_s=1000.001),
+                                 comparison_trial("baseline", 2, replay_s=1000.002), markdown=True)
+        self.assertIn("1000.0015 [1000.001, 1000.002]", text)
+
+    def test_nonzero_candidate_does_not_show_a_complete_drop(self):
+        text = comparison_report(comparison_trial("baseline", 1, fps=4000),
+                                 comparison_trial("candidate", 1, fps=1),
+                                 comparison_trial("baseline", 2, fps=1e15),
+                                 comparison_trial("candidate", 2, fps=0.001), markdown=True)
+        self.assertIn("| -99.975% |", text)
+        self.assertIn("| ≈-100% |", text)
+
+    def test_partial_metrics_show_their_sample_size(self):
+        ready = {"p50": 0, "each": [0, 0]}
+        first = comparison_trial("baseline", 1, replay_s=0.1, frame_ms=ready)
+        second = comparison_trial("baseline", 2, replay_s=0.2, frame_ms={"each": []})
+        text = comparison_report(first, second, markdown=True)
+        self.assertIn("| baseline | 2 / 2 | 0.15 [0.1, 0.2] | unavailable | 0 [0, 0] (n=1) |", text)
+        both = comparison_report(first, comparison_trial("baseline", 2, replay_s=0.2, frame_ms=ready), markdown=True)
+        self.assertNotIn("(n=1)", both)
+
+    def test_run_outcomes_identify_the_affected_iterations(self):
+        timeout = {**comparison_trial("candidate", 8), "returncode": None, "timed_out": True}
+        limited = {**comparison_trial("candidate", 3), "returncode": 0, "log_limit": True}
+        missing = {**comparison_trial("baseline", 3), "returncode": None}
+        text = comparison_report(timeout, limited, missing, markdown=True)
+        self.assertIn("| Run | Arm | Phase | Iteration | Exit | Evidence issues |", text)
+        self.assertIn("| 1 | candidate | trial | 8 | unavailable (timeout) |", text)
+        self.assertIn("| 2 | candidate | trial | 3 | 0 (log limit) |", text)
+        self.assertIn("| 3 | baseline | trial | 3 | unavailable |", text)
+
+    def test_diagnostics_keep_literal_markdown_characters(self):
+        run = comparison_trial("baseline", 1)
+        run["assessment"]["issues"] = [r"Run \| *missing* _frames_"]
+        run["assessment"]["unknowns"] = ["[trial](7) ~~slow~~", "2. Missing frame", "# Trial"]
+        text = comparison_report(run, markdown=True)
+        self.assertIn(r"| Run \\\| \*missing\* \_frames\_ |", text)
+        self.assertIn(r"- \[trial\](7) \~\~slow\~\~ (runs: baseline trial 1)", text)
+        self.assertIn(r"- 2\. Missing frame (runs: baseline trial 1)", text)
+        self.assertIn(r"- \# Trial (runs: baseline trial 1)", text)
 
 
 class FrameReplayReportTests(unittest.TestCase):
@@ -515,7 +602,7 @@ class FrameReplayReportTests(unittest.TestCase):
                 alias = root / "alias"
                 if os.name == "nt":
                     command = ["cmd", "/c", "mklink", "/J", str(alias), str(root / "sub")]
-                    completed = subprocess.run(command, capture_output=True, text=True)
+                    completed = subprocess.run(command, capture_output=True, encoding="oem", errors="replace")
                     self.assertEqual(completed.returncode, 0, completed.stderr)
                 else:
                     alias.symlink_to(root / "sub", target_is_directory=True)
@@ -639,6 +726,31 @@ class FrameReplaySweepTests(unittest.TestCase):
         self.assertEqual(report.replay_tree_manifest(self.root), before)
         return result
 
+    def test_self_baseline_compares_effective_environment(self):
+        bundle = self.bundle("redundant")
+        path = bundle / "comparison.json"
+        original = json.loads(path.read_text(encoding="utf-8"))
+        recipe = original["recipe"]
+        recipe["environment"] = dict(recipe["arms"]["candidate"]["environment"])
+        path.write_text(json.dumps(original), encoding="utf-8")
+        self.seal(bundle)
+        rendered = sweep._offline_report(bundle)
+        self.assertTrue(rendered["self_baseline"])
+        markdown = report.replay_comparison_report(rendered, markdown=True)
+        self.assertIn("Self-baseline: yes", markdown)
+        self.assertIn("Self-baselines characterize observed repeatability", markdown)
+
+        self.assertEqual(rendered["paired_observations"]["fps"]["median_change_pct"], 0)
+        different_gpu = copy.deepcopy(rendered)
+        different_gpu["runs"][1]["assessment"]["host"]["gpu"]["device"] = "Other GPU"
+        paired = report.replay_comparison_report(different_gpu)["paired_observations"]
+        self.assertIsNone(paired["fps"]["median_change_pct"])
+
+        for override in ({"APS5_TEST_SETTING": "changed"}, {"APS5_OTHER_SETTING": ""}, None):
+            with self.subTest(override=override):
+                rendered["recipe"]["arms"]["candidate"]["environment"] = override
+                self.assertFalse(report.replay_comparison_report(rendered)["self_baseline"])
+
     def test_renders_success_failure_and_unattempted_cases_from_sealed_evidence(self):
         passed = self.bundle("passed")
         failed = self.bundle("failed", candidate_exit=3)
@@ -706,6 +818,16 @@ class FrameReplaySweepTests(unittest.TestCase):
         mixed = self.sweep(("Repeat 1", self.bundle("r1", repeat=1)), ("Repeat 4", faster))
         self.assertEqual(mixed.returncode, 2)
         self.assertIn("baseline settings differ", mixed.stderr)
+
+    def test_refuses_case_aliases_of_one_bundle(self):
+        first = self.bundle("passed")
+        other = first.with_name("PASSED")
+        if not other.exists():
+            self.skipTest("needs a case-insensitive filesystem")
+        result = self.sweep(("First", first), ("Second", other))
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("supply distinct comparison bundles", result.stderr)
+        self.assertEqual(result.stdout, "")
 
     def test_preserves_repeated_spaces_in_case_labels(self):
         first, second = self.bundle("first"), self.bundle("second")
@@ -818,6 +940,26 @@ class FrameReplaySweepContractTests(unittest.TestCase):
         case = self.root / "case"
         self.assertIn("supply distinct comparison bundles",
                       self.parse_error(("First", case), ("Second", case / ".." / "case")))
+
+        case.mkdir()
+        with patch.object(Path, "stat", return_value=case.stat()):
+            self.assertIn("supply distinct comparison bundles",
+                          self.parse_error(("First", case), ("Second", self.root / "alias")))
+
+    def test_refuses_a_repeated_bundle_when_one_stat_fails(self):
+        stat = Path.stat
+        failed = False
+
+        def fail_once(path, *args, **kwargs):
+            nonlocal failed
+            if path == self.root and not failed:
+                failed = True
+                raise OSError("temporary lookup failure")
+            return stat(path, *args, **kwargs)
+
+        with patch.object(Path, "stat", fail_once):
+            self.assertIn("supply distinct comparison bundles",
+                          self.parse_error(("First", self.root), ("Second", self.root)))
 
     def test_reports_a_missing_bundle_with_its_case_label(self):
         output, errors = io.StringIO(), io.StringIO()

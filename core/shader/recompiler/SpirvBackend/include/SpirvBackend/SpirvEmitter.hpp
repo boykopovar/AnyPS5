@@ -4,6 +4,7 @@
 #include "IntermediateRepresentation/IrProgram.hpp"
 #include "Optimization/BindingAllocator.hpp"
 #include "Optimization/ShaderStageInputInfo.hpp"
+#include "TexelOffsetLimits.hpp"
 #include <array>
 #include <cstdint>
 #include <stdexcept>
@@ -22,6 +23,7 @@ struct SpirvTargetOptions {
     std::span<const std::uint32_t> supportedCapabilities;
     std::span<const std::string_view> supportedExtensions;
     bool nonConstantImageOffsets = false;
+    TexelOffsetLimits texelOffsetLimits{};
     bool shaderImageMinLod = false;
     bool narrowSubgroupClock = false;
     bool float64DenormPreserve = false;
@@ -42,6 +44,8 @@ struct SpirvTargetOptions {
     bool float32FlushToZero = false;
     bool float32DenormPreserve = false;
     bool fusedExactArithmetic = false;
+    bool fmaFloat16 = false;
+    bool fmaFloat32 = false;
     bool meshBarycentricPixel = false;
     bool meshBarycentricVertex = false;
     std::uint32_t barycentricSmoothLocation = 0xffffffffu;
@@ -49,12 +53,15 @@ struct SpirvTargetOptions {
     std::uint32_t barycentricPositionsLocation = 0xffffffffu;
     std::vector<std::uint32_t> meshExportedLocations;
     std::vector<std::pair<std::uint32_t, std::uint32_t>> meshPerVertexLocations;
+    std::uint32_t meshLayerLocation = 0xffffffffu;
     bool waveLdsMemoryBarriers = false;
     bool largePixelFunctionLdsBuffer = false;
     std::uint32_t pixelFunctionStorageDwords = 4096u;
     bool deviceScopeLdsMemoryBarriers = false;
     bool ldsLockFences = false;
+    bool laneOrderedLdsAtomics = false;
     bool deviceAtomicWorkgroupMemoryBarriers = false;
+    bool coherentLoopLoadBarriers = false;
     bool meshWindowBuffer = false;
     bool float16WidenNans = false;
     bool float16NarrowNans = false;
@@ -67,9 +74,12 @@ struct SpirvTargetOptions {
     bool bindlessImages = false;
     bool bindlessFragmentSubgroups = true;
     bool twoLaneSpanReadInline = false;
+    bool laneReadShuffle = false;
     bool allowBdaLookupUnroll = false;
     bool inlineNanRepairs = false;
+    bool float16FusedFma = false;
     bool sharedInt64Atomics = false;
+    bool laneFromInvocationIndex = false;
 };
 
 struct SpirvEmitInfo {
@@ -80,7 +90,9 @@ struct SpirvEmitInfo {
     bool meshWindowBuffer = false;
     std::uint32_t splitStateLanes = 0;
     std::uint32_t scratchPoolSlotDwords = 0;
+    bool orderedAppend = false;
     bool anySubgroupSize = false;
+    std::uint32_t meshLayerLocation = 0xffffffffu;
     std::string keptPastUnreachable;
 };
 
@@ -93,6 +105,10 @@ struct NarrowReadFirstLaneUnsupported : std::runtime_error {
 };
 
 struct NarrowWaveExchangeUnsupported : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+struct LaneOrderedLdsAtomicsUnsupported : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 

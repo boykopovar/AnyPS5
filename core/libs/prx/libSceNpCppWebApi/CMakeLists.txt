@@ -141,6 +141,20 @@ if(BUILD_TESTING)
 endif()
 
 if(BUILD_TESTING)
+    add_test_executable(guest_np_cpp_web_api_activity_parameter_ctor_tests ${LIBS_INCLUDE_DIR}/tests/GuestNpCppWebApiActivityParameterCtor.cpp)
+    target_include_directories(guest_np_cpp_web_api_activity_parameter_ctor_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_np_cpp_web_api_activity_parameter_ctor_tests PRIVATE libSceNpCppWebApi libc libkernel)
+    configure_windows_unwind(guest_np_cpp_web_api_activity_parameter_ctor_tests)
+    add_test(NAME guest_np_cpp_web_api_activity_parameter_ctor COMMAND guest_np_cpp_web_api_activity_parameter_ctor_tests)
+    set_tests_properties(guest_np_cpp_web_api_activity_parameter_ctor PROPERTIES TIMEOUT 30)
+    if(WIN32)
+        set_tests_properties(guest_np_cpp_web_api_activity_parameter_ctor
+            PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
+    endif()
+endif()
+
+if(BUILD_TESTING)
     add_test_executable(guest_np_cpp_web_api_account_ids_tests ${LIBS_INCLUDE_DIR}/tests/GuestNpCppWebApiAccountIds.cpp)
     target_include_directories(guest_np_cpp_web_api_account_ids_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_np_cpp_web_api_account_ids_tests PRIVATE libSceNpCppWebApi libc)

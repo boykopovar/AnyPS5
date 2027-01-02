@@ -871,6 +871,12 @@ void CheckHostEvents() {
     Require(sceImeClose_nid_postfix() == 0, "host events close");
 }
 
+int32_t APS5_VABI ReinsertMiddleFilter(char16_t* outText, uint32_t* outTextLength, const char16_t*, uint32_t) {
+    std::memcpy(outText, u"a\rY\nb", sizeof(u"a\rY\nb"));
+    *outTextLength = 5;
+    return 0;
+}
+
 void CheckMultilineHostNavigation() {
     Buffers buffers;
     Param param = MakeParam(buffers, 16);
@@ -904,7 +910,67 @@ void CheckMultilineHostNavigation() {
     check(SDL_SCANCODE_END, KMOD_NONE, u"a\r\nbcX\nd", "End moves to the end of the current line");
     check(SDL_SCANCODE_HOME, KMOD_LCTRL, u"Xa\r\nbc\nd", "Ctrl+Home moves to the start of the buffer");
     check(SDL_SCANCODE_END, KMOD_RCTRL, u"a\r\nbc\ndX", "Ctrl+End moves to the end of the buffer");
+
+    const auto edit = [&](uint32_t index, SDL_Scancode scancode, const char16_t* initial = u"a\r\nb") {
+        Require(sceImeSetText(initial, static_cast<uint32_t>(std::char_traits<char16_t>::length(initial))) == 0, "set line break text");
+        Caret caret{};
+        caret.index = index;
+        Require(sceImeSetCaret(&caret) == 0, "set caret beside CRLF");
+        key.key.keysym.scancode = scancode;
+        key.key.keysym.mod = KMOD_NONE;
+        input.HandleEvent(key, 7);
+        return Drain();
+    };
+    RequireCaretSteps(edit(3, SDL_SCANCODE_LEFT), 1, 2);
+    input.HandleEvent(text, 7);
+    Drain();
+    Require(std::u16string(buffers.text) == u"aX\r\nb", "Left crosses the entire CRLF");
+    RequireCaretSteps(edit(1, SDL_SCANCODE_RIGHT), 2, 2);
+    input.HandleEvent(text, 7);
+    Drain();
+    Require(std::u16string(buffers.text) == u"a\r\nXb", "Right crosses the entire CRLF");
+    for (const auto scancode : {SDL_SCANCODE_BACKSPACE, SDL_SCANCODE_DELETE}) {
+        const auto events = edit(scancode == SDL_SCANCODE_BACKSPACE ? 3 : 1, scancode);
+        Require(events.size() == 1, "deleting CRLF sends one edit");
+        RequireText(events[0], EventUpdateText, u"ab", 1, 1, -2);
+
+        const auto joined = edit(scancode == SDL_SCANCODE_BACKSPACE ? 3 : 2, scancode, u"a\rZ\nb");
+        Require(joined.size() == 1, "joining CR and LF sends one edit");
+        RequireText(joined[0], EventUpdateText, u"a\r\nb", 1, 2, -1);
+        input.HandleEvent(text, 7);
+        const auto typed = Drain();
+        Require(typed.size() == 1, "typing after joining CRLF sends one edit");
+        RequireText(typed[0], EventUpdateText, u"aX\r\nb", 2, 1, 1);
+    }
+    const auto joinedPair = edit(4, SDL_SCANCODE_BACKSPACE, u"a\r\U0001F600\nb");
+    Require(joinedPair.size() == 1, "deleting a surrogate pair sends one edit");
+    RequireText(joinedPair[0], EventUpdateText, u"a\r\nb", 1, 2, -2);
+    const auto secondBreak = edit(5, SDL_SCANCODE_BACKSPACE, u"a\r\n\r\nb");
+    Require(secondBreak.size() == 1, "deleting one of two line breaks sends one edit");
+    RequireText(secondBreak[0], EventUpdateText, u"a\r\nb", 3, 3, -2);
+    const auto loneCr = edit(0, SDL_SCANCODE_DELETE, u"\rA");
+    Require(loneCr.size() == 1, "deleting a lone CR sends one edit");
+    RequireText(loneCr[0], EventUpdateText, u"A", 0, 0, -1);
+    const auto loneLf = edit(2, SDL_SCANCODE_BACKSPACE, u"A\n");
+    Require(loneLf.size() == 1, "deleting a lone LF sends one edit");
+    RequireText(loneLf[0], EventUpdateText, u"A", 1, 1, -1);
     Require(sceImeClose_nid_postfix() == 0, "host navigation close");
+
+    param.filter = reinterpret_cast<ImeTextFilter>(&UpperFilter);
+    Require(sceImeOpen_nid_postfix(&param, nullptr) == 0, "open with uppercase filter");
+    Drain();
+    const auto filtered = edit(3, SDL_SCANCODE_BACKSPACE, u"A\rZ\nB");
+    Require(filtered.size() == 1, "filtered deletion sends one edit");
+    RequireText(filtered[0], EventUpdateText, u"A\r\nB", 1, 2, -1);
+    Require(sceImeClose_nid_postfix() == 0, "close with uppercase filter");
+
+    param.filter = reinterpret_cast<ImeTextFilter>(&ReinsertMiddleFilter);
+    Require(sceImeOpen_nid_postfix(&param, nullptr) == 0, "open with replacement filter");
+    Drain();
+    const auto replaced = edit(3, SDL_SCANCODE_BACKSPACE, u"a\rZ\nb");
+    Require(replaced.size() == 1, "filtered replacement sends one edit");
+    RequireText(replaced[0], EventUpdateText, u"a\rY\nb", 2, 2, 0);
+    Require(sceImeClose_nid_postfix() == 0, "close with replacement filter");
 }
 
 void CheckMalformedHostText() {
@@ -1275,6 +1341,267 @@ int32_t APS5_VABI FailingSetInsideAndStripFilter(char16_t* outText, uint32_t* ou
     return 0;
 }
 
+enum class OuterFilterResult {
+    StripToOldText,
+    AcceptStaleEdit,
+    Fail,
+};
+
+OuterFilterResult g_outerFilterResult = OuterFilterResult::StripToOldText;
+bool g_outerFilterRan = false;
+
+int32_t APS5_VABI NestedCommitFilter(char16_t* outText, uint32_t* outTextLength, const char16_t* sourceText,
+                                     uint32_t sourceTextLength) {
+    const std::u16string_view source(sourceText, sourceTextLength);
+    if (source.find(u'y') == std::u16string_view::npos) {
+        g_outerFilterRan = true;
+        g_nestedUpdateRc = sceImeUpdate(Record);
+        if (g_outerFilterResult == OuterFilterResult::Fail) return 1;
+        uint32_t length = 0;
+        for (const char16_t unit : source) {
+            if (g_outerFilterResult == OuterFilterResult::StripToOldText && unit == u'x') continue;
+            outText[length++] = (g_outerFilterResult == OuterFilterResult::AcceptStaleEdit && unit == u'x') ? u'X' : unit;
+        }
+        *outTextLength = length;
+        return 0;
+    }
+    return StripXFilter(outText, outTextLength, sourceText, sourceTextLength);
+}
+
+int32_t APS5_VABI UpdateOnJoinedBreak(char16_t* outText, uint32_t* outTextLength, const char16_t* sourceText,
+                                      uint32_t sourceTextLength) {
+    std::u16string_view text(sourceText, sourceTextLength);
+    if (text == u"a\n\r\nb" || text == u"a\r\nb" || text == u"a\r\n\r\nb" || text == u"ab\r\nb") {
+        g_nestedUpdateRc = sceImeUpdate(Record);
+    }
+    if (text == u"a\r\n\r\nb") text = u"a\rZ\n\r\nb";
+    if (text == u"ab\r\nb") text.remove_prefix(2);
+    std::memcpy(outText, text.data(), text.size() * sizeof(char16_t));
+    *outTextLength = static_cast<uint32_t>(text.size());
+    return 0;
+}
+
+int32_t APS5_VABI RestoreNestedText(char16_t* outText, uint32_t* outTextLength, const char16_t* sourceText,
+                                    uint32_t sourceTextLength) {
+    std::u16string_view text(sourceText, sourceTextLength);
+    if (text == u"a" || text == u"aa") Require(sceImeUpdate(Record) == 0, "run nested tentative edit");
+    if (text == u"a") text = u"aa";
+    else if (text == u"aa") text = u"a";
+    else if (text == u"aax") text = u"aa";
+    std::memcpy(outText, text.data(), text.size() * sizeof(char16_t));
+    *outTextLength = static_cast<uint32_t>(text.size());
+    return 0;
+}
+
+void CheckNestedRollbackCaret() {
+    Buffers buffers;
+    Param param = MakeParam(buffers, 16);
+    param.filter = reinterpret_cast<ImeTextFilter>(&RestoreNestedText);
+    Require(sceImeOpen_nid_postfix(&param, nullptr) == 0, "open for nested rollback");
+    Drain();
+    Require(sceImeSetText(u"aa", 2) == 0, "set repeated text");
+    Caret caret{};
+    Require(sceImeSetCaret(&caret) == 0, "start before the first letter");
+    Publish(ImeHostInputKind::Delete);
+    Publish(ImeHostInputKind::End);
+    Publish(ImeHostInputKind::Text, "a");
+    Publish(ImeHostInputKind::Text, "x");
+    RequireCaretSteps(Drain(), 2, 1);
+    ImeKeyboardView view;
+    Require(ImeReadKeyboardView_nid_postfix(view) && view.text == u"aa" && view.caret == 1,
+            "host and guest agree after nested rollback");
+    Require(sceImeClose_nid_postfix() == 0, "close after nested rollback");
+}
+
+int32_t APS5_VABI RestoreAfterCaretChange(char16_t* outText, uint32_t* outTextLength, const char16_t* sourceText,
+                                          uint32_t sourceTextLength) {
+    const std::u16string_view text(sourceText, sourceTextLength);
+    if (text == u"a\rZa\n\r\nb" || text == u"a\rZ\n\r\nba") {
+        Caret caret{};
+        caret.index = 3;
+        Require(sceImeSetCaret(&caret) == 0, "place the caret after Z inside the filter");
+    }
+    Require(sceImeUpdate(Record) == 0, "process nested input after setting the caret");
+    const std::u16string_view restored = text == u"a\rZ\n\r\nb" ? u"a\rZa\n\r\nb" : u"a\rZ\n\r\nb";
+    std::memcpy(outText, restored.data(), restored.size() * sizeof(char16_t));
+    *outTextLength = static_cast<uint32_t>(restored.size());
+    return 0;
+}
+
+void CheckNestedRollbackAfterCaretChange() {
+    Buffers buffers;
+    Param param = MakeParam(buffers, 16);
+    param.option = 1;
+    param.filter = reinterpret_cast<ImeTextFilter>(&RestoreAfterCaretChange);
+    Require(sceImeOpen_nid_postfix(&param, nullptr) == 0, "open for nested rollback after setting the caret");
+    Drain();
+    Require(sceImeSetText(u"a\rZ\n\r\nb", 7) == 0, "set separated and paired breaks");
+    Caret caret{};
+    caret.index = 3;
+    Require(sceImeSetCaret(&caret) == 0, "start after Z");
+    Publish(ImeHostInputKind::Text, "a");
+    Publish(ImeHostInputKind::Delete);
+    Publish(ImeHostInputKind::Backspace);
+    Publish(ImeHostInputKind::Right);
+    const auto events = Drain();
+    ImeKeyboardView view;
+    Require(ImeReadKeyboardView_nid_postfix(view) && view.text == u"a\rZ\n\r\nb" && view.caret == 4,
+            "nested rollback restores the text and places the host caret after LF");
+    Require(events.size() == 3, "rollback must correct the guest caret after setting it in a filter");
+    RequireCaretSteps({events[0], events[1]}, 2, 2);
+    RequireCaretSteps({events[2]}, 1, 1);
+    caret.index = 7;
+    Require(sceImeSetCaret(&caret) == 0, "start at the end");
+    Publish(ImeHostInputKind::Text, "a");
+    Require(Drain().empty(), "setting the caret inside a filter needs no extra steps");
+    Require(ImeReadKeyboardView_nid_postfix(view) && view.text == u"a\rZ\n\r\nb" && view.caret == 3,
+            "rollback keeps the explicit caret after Z");
+    Require(sceImeClose_nid_postfix() == 0, "close after nested rollback with a caret change");
+}
+
+void CheckNestedEraseAtJoinedBreak() {
+    Buffers buffers;
+    Param param = MakeParam(buffers, 16);
+    param.option = 1;
+    param.filter = reinterpret_cast<ImeTextFilter>(&UpdateOnJoinedBreak);
+    Require(sceImeOpen_nid_postfix(&param, nullptr) == 0, "open for nested erase");
+    Drain();
+    for (const auto second : {ImeHostInputKind::Backspace, ImeHostInputKind::Delete}) {
+        Require(sceImeSetText(u"a\rZ\nb", 5) == 0, "set separated CR and LF");
+        Caret caret{};
+        caret.index = 3;
+        Require(sceImeSetCaret(&caret) == 0, "set caret after Z");
+        g_nestedUpdateRc = -1;
+        Publish(ImeHostInputKind::Backspace);
+        Publish(second);
+        const auto events = Drain();
+        Require(g_nestedUpdateRc == 0 && events.size() == 1, "only the nested erase commits");
+        if (second == ImeHostInputKind::Backspace) RequireText(events[0], EventUpdateText, u"\r\nb", 0, 0, -1);
+        else RequireText(events[0], EventUpdateText, u"ab", 1, 1, -2);
+    }
+    Caret caret{};
+    caret.index = 3;
+    const auto rollback = [&](const std::vector<ImeHostInputKind>& moves, const std::vector<uint32_t>& steps,
+                              const std::u16string& marked, uint32_t index) {
+        Require(sceImeSetText(u"a\rZ\n\r\nb", 7) == 0, "set separated and paired breaks");
+        Require(sceImeSetCaret(&caret) == 0, "set caret before refused erase");
+        g_nestedUpdateRc = -1;
+        Publish(ImeHostInputKind::Backspace);
+        for (const auto move : moves) Publish(move);
+        const auto events = Drain();
+        Require(g_nestedUpdateRc == 0 && events.size() == steps.size(), "rollback caret step count");
+        for (std::size_t i = 0; i < steps.size(); ++i) {
+            Require(events[i].id == EventUpdateCaret && events[i].param.caret_move == steps[i], "rollback caret step");
+        }
+        Require(std::u16string(buffers.text) == u"a\rZ\n\r\nb", "refused erase preserves the original text");
+        Publish(ImeHostInputKind::Text, "X");
+        const auto marker = Drain();
+        Require(marker.size() == 1, "only the marker insertion updates text");
+        RequireText(marker[0], EventUpdateText, marked, index + 1, index, 1);
+        Require(std::u16string(buffers.text) == marked, "rollback preserves the adjacent CRLF");
+    };
+    using Input = ImeHostInputKind;
+    constexpr uint32_t left = 1;
+    constexpr uint32_t right = 2;
+    rollback({Input::Right}, {right, right, left}, u"a\rZ\nX\r\nb", 4);
+    rollback({Input::End, Input::Left}, {right, right, right, right, right, left, right}, u"a\rZ\n\r\nbX", 7);
+    rollback({Input::End, Input::Left, Input::Left}, {right, right, right, right, right, left, left, left}, u"a\rZ\nX\r\nb", 4);
+    Require(sceImeSetText(u"\n\r\nb", 4) == 0, "set breaks before nested commit");
+    caret.index = 0;
+    Require(sceImeSetCaret(&caret) == 0, "start before breaks");
+    Publish(Input::Text, "a");
+    Publish(Input::Text, "\rZ");
+    Publish(Input::Backspace);
+    Publish(Input::Right);
+    const auto committed = Drain();
+    Require(committed.size() == 4, "rollback after nested commit corrects the caret");
+    Require(committed[0].id == EventUpdateText && committed[0].param.text.caret_index == 3, "nested commit at Z");
+    RequireCaretSteps({committed[1], committed[2]}, right, 2);
+    RequireCaretSteps({committed[3]}, left, 1);
+    Require(sceImeSetText(u"ab\rZ\nb", 6) == 0, "set text before filtered removal");
+    caret.index = 4;
+    Require(sceImeSetCaret(&caret) == 0, "set caret before filtered removal");
+    g_nestedUpdateRc = -1;
+    Publish(ImeHostInputKind::Backspace);
+    Publish(ImeHostInputKind::Left);
+    const auto filtered = Drain();
+    Require(g_nestedUpdateRc == 0 && !filtered.empty(), "nested navigation before filtering");
+    RequireText(filtered.back(), EventUpdateText, u"\r\nb", 0, 0, -3);
+    Require(sceImeClose_nid_postfix() == 0, "close after nested erase");
+}
+
+void CheckStaleOuterFilterAfterNestedCommit() {
+    const OuterFilterResult cases[] = {
+        OuterFilterResult::StripToOldText,
+        OuterFilterResult::AcceptStaleEdit,
+        OuterFilterResult::Fail,
+    };
+    for (const OuterFilterResult mode : cases) {
+        Buffers buffers;
+        std::memcpy(buffers.text, u"ab", sizeof(u"ab"));
+        Param param = MakeParam(buffers, 8);
+        param.filter = reinterpret_cast<ImeTextFilter>(&NestedCommitFilter);
+        Require(sceImeOpen_nid_postfix(&param, nullptr) == 0, "open for stale outer filter after nested commit");
+        Drain();
+        Caret caret{};
+        caret.index = 1;
+        Require(sceImeSetCaret(&caret) == 0, "caret before stale outer filter edit");
+        g_outerFilterResult = mode;
+        g_outerFilterRan = false;
+        g_nestedUpdateRc = -1;
+        Publish(ImeHostInputKind::Text, "x");
+        Publish(ImeHostInputKind::Text, "y");
+        const auto events = Drain();
+        Require(g_outerFilterRan && g_nestedUpdateRc == 0, "outer filter ran nested commit");
+        Require(events.size() == 1, "stale outer filter emitted an extra event");
+        RequireText(events[0], EventUpdateText, u"ayb", 3, 1, 0);
+        Require(std::u16string(buffers.text) == u"ayb", "stale outer filter changed input buffer");
+        Require(std::u16string(reinterpret_cast<const char16_t*>(buffers.work)) == u"ayb",
+                "stale outer filter changed work buffer");
+        ImeKeyboardView view;
+        Require(ImeReadKeyboardView_nid_postfix(view) && view.text == u"ayb" && view.caret == 3,
+                "stale outer filter desynced session view");
+        Publish(ImeHostInputKind::Text, "z");
+        RequireText(Drain().at(0), EventUpdateText, u"aybz", 4, 3, 1);
+        Require(sceImeClose_nid_postfix() == 0, "close after stale outer filter check");
+    }
+
+    Buffers buffers;
+    std::memcpy(buffers.text, u"ab", sizeof(u"ab"));
+    Param param = MakeParam(buffers, 8);
+    param.filter = reinterpret_cast<ImeTextFilter>(&NestedCommitFilter);
+    Require(sceImeOpen_nid_postfix(&param, nullptr) == 0, "open for shifted key stale outer filter");
+    Drain();
+    Caret caret{};
+    caret.index = 1;
+    Require(sceImeSetCaret(&caret) == 0, "caret before shifted key stale outer filter");
+    Pad(0);
+    const std::u16string lower = SelectedLabel();
+    Press(PadL2);
+    const std::u16string upper = SelectedLabel();
+    Require(upper != lower && upper != u"x" && upper != u"y" && lower != u"y" &&
+                ShiftSymbol() == ImeKeySymbol::ShiftFilled,
+            "shift activates before stale outer filter");
+    g_outerFilterResult = OuterFilterResult::Fail;
+    g_outerFilterRan = false;
+    g_nestedUpdateRc = -1;
+    Press(PadCross);
+    Publish(ImeHostInputKind::Text, "y");
+    const std::u16string expected = u"a" + upper + u"yb";
+    const auto events = Drain();
+    Require(g_outerFilterRan && g_nestedUpdateRc == 0, "shifted key outer filter ran nested commit");
+    Require(events.size() == 1, "shifted key stale outer filter emitted an extra event");
+    RequireText(events[0], EventUpdateText, expected, 3, 2, 1);
+    Require(std::u16string(buffers.text) == expected, "shifted key stale outer filter changed input buffer");
+    Require(std::u16string(reinterpret_cast<const char16_t*>(buffers.work)) == expected,
+            "shifted key stale outer filter changed work buffer");
+    Require(SelectedLabel() == lower && ShiftSymbol() == ImeKeySymbol::ShiftOutline,
+            "nested commit retaining shifted key must keep one-shot shift consumed");
+    Press(PadCross);
+    RequireText(Drain().at(0), EventUpdateText, u"a" + upper + u"y" + lower + u"b", 4, 3, 1);
+    Require(sceImeClose_nid_postfix() == 0, "close after shifted key stale outer filter");
+}
+
 void CheckGuardedFilteredEditCaretRollback() {
     GuardedTextPages guardedWork;
     char16_t* work = guardedWork.AtEnd(6);
@@ -1537,6 +1864,10 @@ int main() {
     CheckTextFilter();
     CheckRefusedFilterKeepsCaret();
     CheckRefusedFilterKeepsNestedCommit();
+    CheckNestedEraseAtJoinedBreak();
+    CheckNestedRollbackCaret();
+    CheckNestedRollbackAfterCaretChange();
+    CheckStaleOuterFilterAfterNestedCommit();
     CheckHostEvents();
     CheckMultilineHostNavigation();
     CheckMalformedHostText();

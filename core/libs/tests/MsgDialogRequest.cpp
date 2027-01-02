@@ -77,7 +77,11 @@ int main() {
 
     const ModalDialogRequest kept = request;
     Require(!MsgDialog::BuildRequest(Parsed(MsgDialog::ButtonTypeNone), request), "a dialog without buttons was presented");
-    for (const int type : {4, 5, 6, 9}) Require(!MsgDialog::BuildRequest(Parsed(type), request), "an unknown button type was presented");
+    auto custom = Parsed(MsgDialog::ButtonTypeTwoButtons);
+    Require(!MsgDialog::BuildRequest(custom, request), "a button pair without labels was shown");
+    custom.labels[0] = "Retry";
+    Require(!MsgDialog::BuildRequest(custom, request), "a button pair with one label was shown");
+    for (const int type : {4, 5, 6}) Require(!MsgDialog::BuildRequest(Parsed(type), request), "an unknown button type was presented");
     Require(!MsgDialog::BuildRequest(Parsed(-1), request), "a negative button type was presented");
     MsgDialog::ParsedParam progress = Parsed(MsgDialog::ButtonTypeOk);
     progress.mode = MsgDialog::ModeProgressBar;
