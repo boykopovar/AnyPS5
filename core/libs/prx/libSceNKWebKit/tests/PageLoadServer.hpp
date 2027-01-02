@@ -44,7 +44,7 @@ inline void CloseSocket(Socket socket) { close(socket); }
 
 constexpr auto kNoSocket = static_cast<Socket>(-1);
 constexpr char kTlsHandshake = 0x16;
-constexpr auto kLongestWait = 120s;
+constexpr auto kLongestWait = 60s;
 
 struct Listener {
     Listener() {
@@ -137,13 +137,13 @@ private:
 #else
         constexpr int flags = 0;
 #endif
+        if (reply.staysOpen) ++waitingAnswers;
         if (!reply.text.empty()) send(client, reply.text.data(), static_cast<int>(reply.text.size()), flags);
         if (!reply.rest.empty()) {
             while (releases == release && !isClosing) std::this_thread::sleep_for(1ms);
             send(client, reply.rest.data(), static_cast<int>(reply.rest.size()), flags);
         }
         if (reply.staysOpen) {
-            ++waitingAnswers;
             recv(client, buffer, sizeof(buffer), 0);
             --waitingAnswers;
         }
@@ -186,6 +186,8 @@ inline Reply PartOf(std::string_view body, bool staysOpen) {
 }
 
 struct NetworkScene : Scene {
+    using Scene::Scene;
+
     void LoadURL(const std::string& address) {
         const Owned addressRef(WKURLCreateWithUTF8CString(FullAddress(address).c_str()));
         WKPageLoadURL(page, addressRef.Get());
@@ -209,8 +211,7 @@ struct NetworkScene : Scene {
 
     std::string RunURL(const std::string& address) {
         LoadURL(address);
-        RunUntil({"\nfinish", "\nfail", "\nbroken"});
-        return Take();
+        return Wait();
     }
 
     std::string StopReason(const std::string& address) {
@@ -245,6 +246,38 @@ struct NetworkScene : Scene {
         WKPageSetPageStateClient(page, &client.base);
     }
 
+    void LoadText(const char* text, const std::string& address) {
+        const Owned textRef(WKStringCreateWithUTF8CString(text)), addressRef(WKURLCreateWithUTF8CString(FullAddress(address).c_str()));
+        WKPageLoadHTMLString(page, textRef.Get(), addressRef.Get());
+    }
+
+    void LoadAlternate(const char* text, const std::string& address, const std::string& unreachable) {
+        const Owned textRef(WKStringCreateWithUTF8CString(text)), addressRef(WKURLCreateWithUTF8CString(FullAddress(address).c_str()));
+        const Owned unreachableRef(WKURLCreateWithUTF8CString(FullAddress(unreachable).c_str()));
+        WKPageLoadAlternateHTMLString(page, textRef.Get(), addressRef.Get(), unreachableRef.Get());
+    }
+
+    void ListenToRequests() {
+        WKPagePolicyClientV2 client{};
+        client.base = {2, this};
+        client.decidePolicyForNavigationAction = [](const void*, const void*, std::uint32_t type, std::uint32_t, std::int32_t, const void*, const void* originalRequest, const void* request, const void* listener, const void*, const void* clientInfo) APS5_VABI {
+            auto& scene = SceneOf(clientInfo);
+            const auto textOf = [](const void* ref) { return AddressOf(Owned(WKURLRequestCopyURL(ref))) + " of " + AddressOf(Owned(WKURLRequestCopyFirstPartyForCookies(ref))); };
+            scene.Ask("action " + std::to_string(type) + " " + textOf(request) + " from " + textOf(originalRequest), listener, scene.onAction);
+        };
+        WKPageSetPagePolicyClient(page, &client.base);
+    }
+
+    std::string Wait() {
+        RunUntil({"\nfinish", "\nfail", "\nbroken"});
+        return Take();
+    }
+
+    std::string Reload() {
+        WKPageReload(page);
+        return Wait();
+    }
+
     static std::string FullAddress(const std::string& address) { return address.find(':') == std::string::npos ? server->root + address : address; }
 };
 
@@ -277,6 +310,12 @@ inline std::string UnusedAddress() {
     const Listener listener;
     return "http://127.0.0.1:" + std::to_string(listener.port) + "/";
 }
+
+inline std::string AskedAgainFor(const std::string& address) {
+    return "\naction | " + address + " - " + address + " " + address + " 0.10\nstart | " + address + " " + address + " " + address + " - 0.10";
+}
+
+inline void ServeTwo(const std::string& path) { server->Serve(path, {PageOf("<title>One</title>"), PageOf("<title>Two</title>")}); }
 
 struct Environment {
     Environment(const char* name, const std::string& value) : name(name) { Set(value.c_str()); }

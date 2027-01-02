@@ -554,7 +554,9 @@ void TestDamagedHeaders() {
         const void* const characters = std::exchange(readable->data, unreadable);
         Require(stops(headers));
         readable->data = characters;
-        Require(!stops(headers));
+        policy.Receive(headers, 1);
+        Require(client.messages == MessagesOf(headers) && client.messages.front() == "Unrecognized Content-Security-Policy directive 'unknown-directive'.\n");
+        Require(policy.ResponseHeaders().headers.Size() == 2);
     }
 }
 

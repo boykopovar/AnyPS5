@@ -271,8 +271,9 @@ const char* DestinationOf(FileKind kind) {
     }
 }
 
-std::vector<std::string> HeadersFor(const Page& page, const Dom::Document& document, const PageFile& file, const std::string& userAgent) {
+std::vector<std::string> HeadersFor(const Page& page, const DocumentLoad& load, const PageFile& file, const std::string& userAgent) {
     const auto version = ProgramWebKitVersion();
+    const auto& document = load.content->Document();
     const auto& url = file.request.url;
     std::vector<std::string> headers;
     if (file.request.crossOrigin != CrossOriginMode::None) headers.push_back("Origin: " + OriginOf(document, file));
@@ -285,6 +286,7 @@ std::vector<std::string> HeadersFor(const Page& page, const Dom::Document& docum
     }
     if (version == WebKitVersion::V610 && static_cast<const Preferences&>(*page.preferences).GetBool(u"DoNotTrackEnabled")) headers.emplace_back("DNT: 1");
     headers.push_back("User-Agent: " + userAgent);
+    if (version == WebKitVersion::V616 && load.type == LoadType::ReloadFromOrigin) headers.insert(headers.end(), {"Pragma: no-cache", "Cache-Control: no-cache"});
     if (const auto languages = PreferredLanguages_nid_no_patch(); !languages.empty()) headers.push_back("Accept-Language: " + languages);
     if (const auto cookies = CookieHeader(static_cast<const WebsiteDataStore&>(*page.configuration->websiteDataStore).cookies, url); !cookies.empty()) headers.push_back("Cookie: " + cookies);
     return headers;
@@ -531,10 +533,9 @@ void PageLoader::networkStartFile(const Load& load, const File& file) {
             }));
         });
     };
-    const auto& document = load->content->Document();
     const auto address = TextOf(file->request.url);
     file->referrer = ReferrerOfRequest(file->request.referrerPolicy, file->request.url, file->referrer);
-    file->transfer = std::make_unique<NetworkTransfer>(NetworkRequest{WithoutSignIn(address), HeadersFor(page, document, *file, userAgentOfPage()(address)), networkTimeout()}, std::move(client));
+    file->transfer = std::make_unique<NetworkTransfer>(NetworkRequest{WithoutSignIn(address), HeadersFor(page, *load, *file, userAgentOfPage()(address)), networkTimeout()}, std::move(client));
 }
 
 void PageLoader::networkReceiveFileResponse(const Load& load, const File& file, HttpResponse response) {
@@ -714,6 +715,7 @@ void PageLoader::webPageCheckFiles(const Load& load) {
     FileQueue::Shared().Release(load.get());
     files.isFinished = true;
     if (!files.documentError) return webPageFinishLoad(load);
+    webPageRestorePageScaleFactor(*load);
     post(&PageLoader::didFinishProgress);
     post([load](PageLoader& loader) { loader.didFailLoad(load, *load->files->documentError); });
 }
@@ -734,6 +736,7 @@ void PageLoader::webPageCancelFiles(const Load& load) {
     files.Close();
     if (wasTracked) webPageTellNetworkRequests();
     if (std::exchange(files.isFinished, true)) return;
+    webPageRestorePageScaleFactor(*load);
     post(&PageLoader::didFinishProgress);
     post([load](PageLoader& loader) { loader.didFailLoad(load, CancelledError()); });
     if (files.isDocumentRead && !files.hasShownLayout) webPageShowFirstLayout(load);

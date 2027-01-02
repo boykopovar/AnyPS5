@@ -79,6 +79,36 @@ void TestEndOfAHeldLayout() {
     requireNothingOpen();
 }
 
+void TestZoomAtTheFirstLayout() {
+    server->Serve("next.html", {PageOf("<title>Next</title>")});
+    server->Serve("zoom.html", {PageOf(std::string(kDeclared) + "<link rel=stylesheet href=zoom.css><p>x<img src=zoom.png><img src=zoom.png?2><img src=zoom.png?3>")});
+    for (const bool goesBack : {false, true}) {
+        server->Serve("zoom.css", {SheetOf("p{color:red}"), Later(SheetOf("p{color:red}"))});
+        for (const char* name : {"zoom.png", "zoom.png?2", "zoom.png?3"}) server->Serve(name, {ImageOf(), Never()});
+        NetworkScene scene;
+        scene.RunURL("zoom.html");
+        WKViewSetPageScaleFactor(scene.view, 2);
+        if (goesBack) {
+            scene.RunURL("next.html");
+            WKPageTerminate(scene.page);
+            scene.Reload();
+        }
+        server->TakeRequests();
+        (goesBack ? WKPageGoBack : WKPageReload)(scene.page);
+        scene.RunUntil({"\nparsed"});
+        WKViewSetPageScaleFactor(scene.view, 3);
+        WaitUntil([] { return std::ranges::count(server->TakeRequests(), std::string("zoom.css"), &PathOf) != 0; }, __LINE__);
+        server->Release();
+        WaitUntil([] { return OpenConnections() == 3 && server->waitingAnswers == 3; }, __LINE__);
+        RunUntilIdle();
+        Require(WKPageGetScaleFactor(scene.page) == (goesBack ? 2 : 3));
+        WKPageStopLoading(scene.page);
+        RunUntilIdle();
+        Require(WKPageGetScaleFactor(scene.page) == 2);
+        WaitUntil([] { return server->waitingAnswers == 0; }, __LINE__);
+    }
+}
+
 void TestPreloadsAfterTheLoad() {
     server->Serve("first.css", {Later(SheetOf("p{}"))});
     std::string body = std::string(kDeclared) + "<link rel='alternate stylesheet' title=x href=first.css><p>x";
@@ -104,5 +134,5 @@ void TestPreloadsAfterTheLoad() {
 }  // namespace
 
 int main() {
-    RunFileTests({&TestLayoutAfterASheet, &TestEndOfAHeldLayout, &TestPreloadsAfterTheLoad});
+    RunFileTests({&TestLayoutAfterASheet, &TestEndOfAHeldLayout, &TestZoomAtTheFirstLayout, &TestPreloadsAfterTheLoad});
 }
