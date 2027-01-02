@@ -12,6 +12,7 @@
 #include "prx/libc/include/WindowsDescriptor.hpp"
 #endif
 #include "prx/libkernel/File/include/FileFlags.hpp"
+#include "prx/libkernel/File/include/RandomDevice.hpp"
 #include <algorithm>
 #include <cerrno>
 #include <cstdint>
@@ -48,8 +49,10 @@ namespace {
 constexpr int NoSuchFile = 2;
 constexpr int BadDescriptor = 9;
 constexpr int OutOfMemory = 12;
+constexpr int PermissionDenied = 13;
 constexpr int Fault = 14;
 constexpr int InvalidArgument = 22;
+constexpr int TooManyLinks = 31;
 constexpr std::string_view DefaultSearchPath = "/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin";
 constexpr std::string_view ApplicationRoot = "/app0/";
 constexpr std::string_view MainExecutable = "/app0/eboot.bin";
@@ -114,39 +117,104 @@ int Append(PosixSpawnFileActions& actions, PosixSpawnFileAction action) {
     return 0;
 }
 
-bool GuestPathExists(const std::string& path) {
-    std::filesystem::path native;
-    if (ResolvePathError_nid_no_patch(path.c_str(), native) != 0) return false;
-    std::error_code error;
-    return std::filesystem::exists(native, error);
+std::string GuestCurrentDirectory() {
+    std::vector<char> buffer(256);
+    while (getcwd_nid_postfix(buffer.data(), buffer.size()) == nullptr) {
+        if (*__error_nid_postfix() != ERANGE || buffer.size() >= 65536) return {};
+        buffer.resize(buffer.size() * 2);
+    }
+    std::string current = buffer.data();
+    for (char& character : current) if (character == '\\') character = '/';
+    return current;
 }
 
-bool ProgramFound(std::string_view name, bool searchesPath, std::string& found) {
-    if (name.empty()) return false;
-    if (!searchesPath || name.find('/') != std::string_view::npos) {
-        found = std::string(name);
-        return GuestPathExists(found);
+std::string GuestNormalizedPath(std::string path) {
+    for (char& character : path) if (character == '\\') character = '/';
+    std::vector<std::string> components;
+    const auto append = [&components](const std::string& text) {
+        std::size_t start = 0;
+        while (start <= text.size()) {
+            const std::size_t separator = text.find('/', start);
+            const std::string component = text.substr(start, separator == std::string::npos ? std::string::npos : separator - start);
+            if (component.empty() || component == ".") {}
+            else if (component == "..") {
+                if (!components.empty()) components.pop_back();
+            } else components.push_back(component);
+            if (separator == std::string::npos) break;
+            start = separator + 1;
+        }
+    };
+    append(path);
+    std::string absolute = "/";
+    for (std::size_t index = 0; index < components.size(); ++index) {
+        if (index != 0) absolute.push_back('/');
+        absolute += components[index];
+    }
+    return absolute;
+}
+
+int ProgramFound(std::string_view name, bool searchesPath, std::string& found) {
+    if (name.empty()) return NoSuchFile;
+    const std::string cwd = GuestCurrentDirectory();
+    struct Candidate {
+        std::string path;
+        std::size_t baseLength = 0;
+    };
+    const auto absolutePath = [&cwd](std::string candidate) -> Candidate {
+        for (char& character : candidate) if (character == '\\') character = '/';
+        if (!candidate.empty() && candidate.front() == '/') return {std::move(candidate), 0};
+        if (cwd.empty()) return {};
+        return {cwd + '/' + candidate, cwd.size() + 1};
+    };
+    const auto inspect = [&found](const Candidate& candidate, bool& inaccessible) -> int {
+        if (candidate.path.empty()) return NoSuchFile;
+        std::filesystem::path native;
+        const int resolved = ResolvePathError_nid_no_patch(candidate.path.c_str(), native, false, false, candidate.baseLength);
+        if (resolved != 0) return resolved;
+        std::error_code error;
+        const auto status = std::filesystem::status(native, error);
+        if (error) {
+            if (error == std::errc::no_such_file_or_directory || error == std::errc::not_a_directory)
+                return NotFoundError_nid_no_patch(native);
+            return FilesystemError(error);
+        }
+        if (status.type() == std::filesystem::file_type::not_found) return NotFoundError_nid_no_patch(native);
+        if (!std::filesystem::is_regular_file(status)) {
+            inaccessible = true;
+            return PermissionDenied;
+        }
+        found = candidate.path;
+        return 0;
+    };
+    if (!searchesPath || name.find_first_of("/\\") != std::string_view::npos) {
+        bool inaccessible = false;
+        return inspect(absolutePath(std::string(name)), inaccessible);
     }
     const char* variable = getenv_nid_postfix("PATH");
     std::string_view directories = variable != nullptr ? std::string_view(variable) : DefaultSearchPath;
+    bool inaccessible = false;
     while (true) {
         const auto separator = directories.find(':');
         const auto directory = directories.substr(0, separator);
-        found = (directory.empty() ? std::string(".") : std::string(directory)) + '/' + std::string(name);
-        if (GuestPathExists(found)) return true;
-        if (separator == std::string_view::npos) return false;
+        const auto candidate = absolutePath((directory.empty() ? std::string(".") : std::string(directory)) + '/' + std::string(name));
+        if (inspect(candidate, inaccessible) == 0) return 0;
+        if (separator == std::string_view::npos) return inaccessible ? PermissionDenied : NoSuchFile;
         directories.remove_prefix(separator + 1);
     }
 }
 
 std::filesystem::path ConvertedExecutableTarget(const char* function, const std::string& guest) {
     const auto own = HostExecutable::Own("posix_spawn");
-    if (guest == MainExecutable) return own;
+    std::string resolved = GuestNormalizedPath(guest);
+    if (resolved == "/app0") resolved = "/app0/";
+    if (!resolved.starts_with(ApplicationRoot))
+        NotImplemented_nid_no_patch((std::string(function) + ": executables outside /app0 (" + guest + ")").c_str());
+    if (resolved == MainExecutable) return own;
     std::error_code error;
-    const auto name = std::filesystem::path(reinterpret_cast<const char8_t*>((HostExecutable::ConvertedName(guest, [function](const std::string& reason) { NotImplemented_nid_no_patch((std::string(function) + ": " + reason).c_str()); }) + own.extension().string()).c_str()));
+    const auto name = std::filesystem::path(reinterpret_cast<const char8_t*>((HostExecutable::ConvertedName(resolved, [function](const std::string& reason) { NotImplemented_nid_no_patch((std::string(function) + ": " + reason).c_str()); }) + own.extension().string()).c_str()));
     const auto target = own.parent_path() / name;
     if (!std::filesystem::is_regular_file(target, error))
-        NotImplemented_nid_no_patch((std::string(function) + ": " + guest + " without its converted executable; relink with --executable " + std::string(guest.substr(ApplicationRoot.size()))).c_str());
+        NotImplemented_nid_no_patch((std::string(function) + ": " + resolved + " without its converted executable; relink with --executable " + std::string(resolved.substr(ApplicationRoot.size()))).c_str());
     return target;
 }
 
@@ -155,14 +223,31 @@ int HostOpenFlags(std::int32_t sceFlags) {
     if (File::InvalidOpenFlags(sceFlags)) throw std::invalid_argument("posix_spawn_file_actions_addopen: invalid flags");
     int f = 0;
     const int acc = sceFlags & SCE_KERNEL_O_ACCMODE;
-    if (acc == SCE_KERNEL_O_RDONLY) f |= 0;
-    else if (acc == SCE_KERNEL_O_WRONLY) f |= 1;
-    else if (acc == SCE_KERNEL_O_RDWR) f |= 2;
+    if (acc == SCE_KERNEL_O_RDONLY) f |= O_RDONLY;
+    else if (acc == SCE_KERNEL_O_WRONLY) f |= O_WRONLY;
+    else if (acc == SCE_KERNEL_O_RDWR) f |= O_RDWR;
     if (sceFlags & SCE_KERNEL_O_APPEND) f |= O_APPEND;
+    if (sceFlags & SCE_KERNEL_O_NONBLOCK) f |= O_NONBLOCK;
     if (sceFlags & SCE_KERNEL_O_CREAT) f |= O_CREAT;
     if (sceFlags & SCE_KERNEL_O_TRUNC) f |= O_TRUNC;
     if (sceFlags & SCE_KERNEL_O_EXCL) f |= O_EXCL;
+    if (sceFlags & SCE_KERNEL_O_SYNC) f |= O_SYNC;
+#ifdef O_DSYNC
+    if (sceFlags & SCE_KERNEL_O_DSYNC) f |= O_DSYNC;
+#endif
+#ifdef O_DIRECTORY
     if (sceFlags & SCE_KERNEL_O_DIRECTORY) f |= O_DIRECTORY;
+#endif
+#ifdef O_NOFOLLOW
+    if (sceFlags & SCE_KERNEL_O_NOFOLLOW) f |= O_NOFOLLOW;
+#endif
+#if defined(O_SHLOCK) && defined(O_EXLOCK)
+    if (sceFlags & SCE_KERNEL_O_SHLOCK) f |= O_SHLOCK;
+    if (sceFlags & SCE_KERNEL_O_EXLOCK) f |= O_EXLOCK;
+#else
+    if ((sceFlags & (SCE_KERNEL_O_SHLOCK | SCE_KERNEL_O_EXLOCK)) != 0)
+        NotImplemented_nid_no_patch("posix_spawn: O_SHLOCK and O_EXLOCK file actions on this host");
+#endif
     return f;
 }
 #endif
@@ -499,9 +584,26 @@ int SpawnChild(const char* function, const std::string& guest, PosixSpawnFileAct
                     result = InvalidArgument;
                     break;
                 }
+                if (action.path.empty()) {
+                    result = NoSuchFile;
+                    break;
+                }
                 std::filesystem::path native;
-                if (const int error = ResolvePathError_nid_no_patch(action.path.c_str(), native)) result = error;
-                else result = HostSpawnError(posix_spawn_file_actions_addopen(usedActions, action.descriptor, native.c_str(), hostFlags, action.mode));
+                if (File::IsDevicePath(action.path)) {
+                    native = File::IsRandomDevicePath(action.path) ? "/dev/urandom" : "/dev/null";
+                } else if (const int error = ResolvePathError_nid_no_patch(action.path.c_str(), native)) {
+                    result = error;
+                    break;
+                }
+                if ((action.openFlags & SCE_KERNEL_O_NOFOLLOW) != 0 &&
+                    (action.openFlags & (SCE_KERNEL_O_CREAT | SCE_KERNEL_O_EXCL)) != (SCE_KERNEL_O_CREAT | SCE_KERNEL_O_EXCL)) {
+                    std::error_code linkError;
+                    if (std::filesystem::is_symlink(native, linkError)) {
+                        result = TooManyLinks;
+                        break;
+                    }
+                }
+                result = HostSpawnError(posix_spawn_file_actions_addopen(usedActions, action.descriptor, native.c_str(), hostFlags, action.mode));
                 break;
             }
             }
@@ -667,7 +769,7 @@ int SpawnProgram(const char* function, const char* file, bool searchesPath, Posi
     if (actions != nullptr) FileActions(actions, function);
     if (attributes != nullptr) Attributes(attributes, function);
     std::string found;
-    if (!ProgramFound(file, searchesPath, found)) return NoSuchFile;
+    if (const int searchError = ProgramFound(file, searchesPath, found); searchError != 0) return searchError;
     if (arguments == nullptr) return Fault;
     std::int32_t ignoredProcessId = 0;
     return SpawnChild(function, found, actions, attributes, processId != nullptr ? processId : &ignoredProcessId, arguments, environment);

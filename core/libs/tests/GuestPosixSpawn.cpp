@@ -246,9 +246,9 @@ static void CheckSpawn() {
     Check(posix_spawnp_nid_postfix(&processId, "tool.elf", nullptr, nullptr, arguments, nullptr) == NoSuchFile);
     Check(chdir_nid_postfix(guest.c_str()) == 0);
     Check(ReportsNotImplemented([&] { posix_spawnp_nid_postfix(&processId, "tool.elf", nullptr, nullptr, arguments, nullptr); },
-        "posix_spawnp: executables outside /app0 (./tool.elf) not implemented"));
+        "posix_spawnp: executables outside /app0 (" + guest + "/./tool.elf) not implemented"));
     Check(ReportsNotImplemented([&] { posix_spawn_nid_postfix(&processId, "tool.elf", nullptr, nullptr, arguments, nullptr); },
-        "posix_spawn: executables outside /app0 (tool.elf) not implemented"));
+        "posix_spawn: executables outside /app0 (" + existing + ") not implemented"));
     Check(chdir_nid_postfix("/") == 0);
 
     Check(unsetenv_nid_postfix("PATH") == 0);
@@ -457,6 +457,12 @@ static void CheckOpenActionContract() {
     char program[] = "/app0/child.bin";
     char* args[] = {program, nullptr};
 
+    {
+        constexpr std::int32_t Sentinel = -12345;
+        std::int32_t pid = Sentinel;
+        Check(posix_spawn_nid_postfix(&pid, "/app0/spawn-open/dir", nullptr, nullptr, args, nullptr) == 13);
+        Check(pid == Sentinel);
+    }
     auto spawnOpen = [&](const char* path, int flags, int expected, const char* role = "child-exit-42") {
         auto env = BuildRoleEnvironment(role);
         for (auto spawn : std::array{&posix_spawn_nid_postfix, &posix_spawnp_nid_postfix}) {
@@ -492,6 +498,55 @@ static void CheckOpenActionContract() {
     spawnOpen("/app0/spawn-open/regular.txt/child.txt", 0, 20);
     spawnOpen("/app0/spawn-open/regular.txt", 0x3, 22);
     spawnOpen("/app0/spawn-open/dir", 0x20A00, 22);
+    spawnOpen("", 0, 2);
+    spawnOpen("/dev/null", 0x001, 0);
+    spawnOpen("/dev/random", 0, 0);
+    spawnOpen("/dev/urandom", 0, 0);
+#ifndef _WIN32
+    spawnOpen("/app0/spawn-open/regular.txt", 0x200 | 0x800, 17);
+    spawnOpen("/app0/spawn-open/regular.txt", 0x001 | 0x400 | 0x4, 0, "child-fd-flags");
+    {
+        std::error_code linkError;
+        std::filesystem::create_symlink("regular.txt", app0 / "spawn-open" / "link", linkError);
+        Check(!linkError);
+    }
+    spawnOpen("/app0/spawn-open/link", 0x100, 31);
+    Check(unlink_nid_postfix("/app0/spawn-open/link") == 0);
+    {
+        PosixSpawnFileActions* actions = nullptr;
+        Check(posix_spawn_file_actions_init_nid_postfix(&actions) == 0);
+        Check(posix_spawn_file_actions_addopen_nid_postfix(&actions, 3, "/app0/spawn-open/fd3.txt", 0x601, 0600) == 0);
+        Check(posix_spawn_file_actions_adddup2_nid_postfix(&actions, 3, 1) == 0);
+        Check(posix_spawn_file_actions_addclose_nid_postfix(&actions, 3) == 0);
+        auto env = BuildRoleEnvironment("child-streams");
+        std::int32_t pid = 0;
+        Check(posix_spawn_nid_postfix(&pid, program, &actions, nullptr, args, env.pointers.data()) == 0);
+        Check(pid > 0);
+        int status = -1;
+        Check(waitpid_nid_postfix(pid, &status, 0) == pid);
+        Check((status & 0x7f) == 0 && ((status >> 8) & 0xff) == 0);
+        Check(posix_spawn_file_actions_destroy_nid_postfix(&actions) == 0);
+        std::ifstream file(app0 / "spawn-open" / "fd3.txt", std::ios::binary);
+        const std::string output((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+        Check(output.find("spawn-stdout") != std::string::npos);
+        Check(unlink_nid_postfix("/app0/spawn-open/fd3.txt") == 0);
+    }
+#endif
+#if defined(__linux__)
+    {
+        PosixSpawnFileActions* actions = nullptr;
+        Check(posix_spawn_file_actions_init_nid_postfix(&actions) == 0);
+        Check(posix_spawn_file_actions_addopen_nid_postfix(&actions, 1, "/app0/spawn-open/regular.txt", 0x10, 0600) == 0);
+        constexpr std::int32_t Sentinel = -12345;
+        std::int32_t pid = Sentinel;
+        auto env = BuildRoleEnvironment("child-exit-42");
+        Check(ReportsNotImplemented([&] {
+            posix_spawn_nid_postfix(&pid, program, &actions, nullptr, args, env.pointers.data());
+        }, "posix_spawn: O_SHLOCK and O_EXLOCK file actions on this host not implemented"));
+        Check(pid == Sentinel);
+        Check(posix_spawn_file_actions_destroy_nid_postfix(&actions) == 0);
+    }
+#endif
 
     std::vector<std::string> deepDirs;
     std::string deepGuest = "/app0/spawn-open";
@@ -525,6 +580,90 @@ static void CheckOpenActionContract() {
     Check(unlink_nid_postfix("/app0/spawn-open/regular.txt") == 0);
     Check(rmdir_nid_postfix("/app0/spawn-open/dir") == 0);
     Check(rmdir_nid_postfix("/app0/spawn-open") == 0);
+    CleanupChild();
+}
+
+static void CheckRelativeProgramPaths() {
+    std::fprintf(stderr, "Checking spawn relative program paths\n");
+    PrepareChildBinary();
+    const auto app0 = std::filesystem::current_path() / "app0";
+    { std::ofstream image(app0 / "eboot.bin"); image << "image"; Check(image.good()); }
+    RemoveDirectoryTree(app0 / "spawn-relative");
+    Check(mkdir_nid_postfix("/app0/spawn-relative", 0755) == 0);
+    const char* originalPath = getenv_nid_postfix("PATH");
+    const bool hadPath = originalPath != nullptr;
+    const std::string savedPath = hadPath ? originalPath : "";
+    char current[1024];
+    Check(getcwd_nid_postfix(current, sizeof(current)) != nullptr);
+    const auto spawn = [&](const char* path, const char* role, bool search) {
+        auto environment = BuildRoleEnvironment(role);
+        char* arguments[] = {const_cast<char*>(path), nullptr};
+        std::int32_t processId = 0;
+        const int result = search ? posix_spawnp_nid_postfix(&processId, path, nullptr, nullptr, arguments, environment.pointers.data())
+                                  : posix_spawn_nid_postfix(&processId, path, nullptr, nullptr, arguments, environment.pointers.data());
+        if (result != 0) std::fprintf(stderr, "Spawn path=%s search=%d: observed %d\n", path, search, result);
+        Check(result == 0);
+        Check(processId > 0);
+        int status = -1;
+        Check(waitpid_nid_postfix(processId, &status, 0) == processId);
+        Check((status & 0x7f) == 0 && ((status >> 8) & 0xff) == (std::strcmp(role, "child-exit-42") == 0 ? 42 : 0));
+    };
+    Check(chdir_nid_postfix("/app0") == 0);
+    spawn("child.bin", "child-exit-42", false);
+    spawn("./child.bin", "child-exit-42", false);
+    spawn("eboot.bin", "child-exit-42", false);
+    const auto dottedProgram = [](std::size_t count) {
+        std::string path;
+        for (std::size_t index = 0; index < count; ++index) path += "./";
+        return path + "eboot.bin";
+    };
+    const std::string withinPathLimit = dottedProgram(505);
+    Check(withinPathLimit.size() == 1019);
+    spawn(withinPathLimit.c_str(), "child-exit-42", false);
+    const std::string beyondPathLimit = dottedProgram(508);
+    Check(beyondPathLimit.size() == 1025);
+    {
+        char* arguments[] = {const_cast<char*>(beyondPathLimit.c_str()), nullptr};
+        constexpr std::int32_t Sentinel = -12345;
+        std::int32_t processId = Sentinel;
+        const int result = posix_spawn_nid_postfix(&processId, beyondPathLimit.c_str(), nullptr, nullptr, arguments, nullptr);
+        if (result != 63) std::fprintf(stderr, "Spawn path with %d bytes: expected 63, observed %d\n", static_cast<int>(beyondPathLimit.size()), result);
+        Check(result == 63);
+        Check(processId == Sentinel);
+    }
+    for (const char* rejected : {"/app0/child.bin/", "/app0/child.bin/.", "child.bin/", "child.bin/."}) {
+        char* arguments[] = {const_cast<char*>(rejected), nullptr};
+        constexpr std::int32_t Sentinel = -12345;
+        std::int32_t processId = Sentinel;
+        const int result = posix_spawn_nid_postfix(&processId, rejected, nullptr, nullptr, arguments, nullptr);
+        if (result != 20) std::fprintf(stderr, "Spawn path=%s: expected 20, observed %d\n", rejected, result);
+        Check(result == 20);
+        Check(processId == Sentinel);
+    }
+    Check(setenv_nid_postfix("PATH", "", 1) == 0);
+    spawn("child.bin", "child-exit-42", true);
+    spawn("./child.bin", "child-exit-42", true);
+    Check(setenv_nid_postfix("PATH", "/app0", 1) == 0);
+    spawn("child.bin", "child-exit-42", true);
+    {
+        char missing[] = "missing.bin";
+        char* arguments[] = {missing, nullptr};
+        std::int32_t processId = 77;
+        Check(posix_spawn_nid_postfix(&processId, "missing.bin", nullptr, nullptr, arguments, nullptr) == NoSuchFile);
+        Check(processId == 77);
+    }
+    Check(chdir_nid_postfix("/app0/spawn-relative") == 0);
+    spawn("../child.bin", "child-exit-42", false);
+    spawn("../../app0/child.bin", "child-exit-42", false);
+    Check(chdir_nid_postfix("/") == 0);
+    spawn("/app0/./child.bin", "child-exit-42", false);
+    spawn("/app0/spawn-relative/../child.bin", "child-exit-42", false);
+    spawn("/app0//child.bin", "child-exit-42", false);
+    if (hadPath) Check(setenv_nid_postfix("PATH", savedPath.c_str(), 1) == 0);
+    else Check(unsetenv_nid_postfix("PATH") == 0);
+    Check(chdir_nid_postfix(current) == 0);
+    Check(rmdir_nid_postfix("/app0/spawn-relative") == 0);
+    Check(unlink_nid_postfix("/app0/eboot.bin") == 0);
     CleanupChild();
 }
 
@@ -751,11 +890,18 @@ int main() {
             const bool isolatedErr = write_nid_postfix(2, "leak", 4) == 4;
             std::_Exit(isolatedIn && isolatedOut && isolatedErr ? 0 : 12);
         }
+#ifndef _WIN32
+        if (std::strcmp(role, "child-fd-flags") == 0) {
+            const int flags = fcntl_nid_postfix(1, 3);
+            std::_Exit(flags >= 0 && (flags & 0x4) != 0 ? 0 : 12);
+        }
+#endif
         std::_Exit(99);
     }
     CheckAttributes();
     CheckFileActions();
     CheckSpawn();
+    CheckRelativeProgramPaths();
     CheckOpenActionContract();
     CheckClosedStandardStreams();
     for (const char* order : {"open-dup", "close-dup", "dup-open", "open-self-dup", "close-self-dup", "dup-replace-dup", "untouched-self-dup"})

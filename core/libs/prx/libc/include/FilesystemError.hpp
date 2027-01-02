@@ -139,9 +139,9 @@ std::error_code RenameNative_nid_no_patch(const std::filesystem::path& source, c
 
 extern "C" bool ExecutePermission_nid_no_patch(const std::filesystem::path& native);
 
-inline int ResolvePathError_nid_no_patch(const char* path, std::filesystem::path& resolved, bool module = false, bool archived = false) {
+inline int ResolvePathError_nid_no_patch(const char* path, std::filesystem::path& resolved, bool module = false, bool archived = false, std::size_t baseLength = 0) {
     try {
-        resolved = archived ? ResolveArchivedPath_nid_no_patch(path, module) : module ? ResolvePathOrRelinkedModule_nid_no_patch(path) : ResolvePath_nid_no_patch(path);
+        resolved = archived ? ResolveArchivedPath_nid_no_patch(path, module) : module ? ResolvePathOrRelinkedModule_nid_no_patch(path) : ResolvePath_nid_no_patch(path, baseLength);
         return 0;
     } catch (const GuestPathAmbiguityError&) {
         return 2;

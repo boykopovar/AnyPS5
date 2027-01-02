@@ -1351,13 +1351,13 @@ extern "C" const char* SetResolutionBase_nid_no_patch(const char* base) noexcept
     return std::exchange(g_resolutionBase, base);
 }
 
-static std::filesystem::path ResolveLocked(const char* path, ModuleLookup module, bool archived) {
+static std::filesystem::path ResolveLocked(const char* path, ModuleLookup module, bool archived, std::size_t baseLength = 0) {
     if (!path) { APS5_INVALID_ARG_EX; }
     if (archived) AppArchiveReady_nid_no_patch();
     auto& state = Directories();
     std::lock_guard lock(state.mutex);
     const auto aliases = SnapshotAliases();
-    return Resolve(state, path, aliases, module, archived);
+    return Resolve(state, path, aliases, module, archived, false, baseLength);
 }
 
 extern "C" std::filesystem::path ResolveDiskPath_nid_no_patch(const char* path) {
@@ -1765,9 +1765,9 @@ extern "C" bool GuestCopyIn_nid_no_patch(void* destination, const void* source, 
 #endif
 }
 
-extern "C" std::filesystem::path ResolvePath_nid_no_patch(const char* path) {
+extern "C" std::filesystem::path ResolvePath_nid_no_patch(const char* path, std::size_t baseLength) {
     const RestoreErrno restore;
-    auto resolved = ResolveLocked(path, ModuleLookup::None, true);
+    auto resolved = ResolveLocked(path, ModuleLookup::None, true, baseLength);
     AppArchiveRefuseOnly_nid_no_patch(resolved, path, "reading");
     return resolved;
 }
