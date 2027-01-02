@@ -564,7 +564,7 @@ int APS5_VABI sceUltFinalize() {
             for (auto& entry : shard.entries) {
                 auto& state = *entry.second;
                 std::lock_guard stateLock(state._pool->_mutex);
-                ReleaseQueue(state);
+                state._alive = false;
                 state._dataAvailable.notify_all();
                 state._pool->_spaceAvailable.notify_all();
             }
@@ -931,7 +931,7 @@ int APS5_VABI sceUltWaitingQueueResourcePoolDestroy(void* pool) {
         for (const auto& entry : shard.entries) {
             if (entry.second->_waitingPool == pool) {
                 std::lock_guard<std::mutex> stateLock(entry.second->_mutex);
-                if (entry.second->_waiters != 0) {
+                if (entry.second->_waiters != 0 || entry.second->_conditionWaiters != 0) {
                     return ULT_ERROR_STATE;
                 }
             }

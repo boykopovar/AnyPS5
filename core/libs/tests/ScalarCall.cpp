@@ -525,6 +525,14 @@ static void CheckTableCallSplit() {
     refused(after({0x851f8080u}), {{0x1000u, first}}, "a callee writes scc");
     std::string rewritten;
     Require(split(after({0xbe9e0380u, 0xbe9f031eu}), {{0x1000u, first}, {0x2000u, writesS30}}, rewritten).has_value() && rewritten.empty());
+    const std::vector<std::uint32_t> barrier{0xbf8a0000u, 0xbe80200eu};
+    for (std::uint32_t repeat = 0; repeat < 2u; ++repeat) {
+        refused(after({0xbe9f031eu}), {{0x1000u, first}, {0x2000u, writesS30}}, "a callee writes s30");
+        refused(caller, {{0x4000u, barrier}}, "callee 0x00004000 holds an s_barrier");
+        refused(caller, {{0x5000u, barrier}}, "callee 0x00005000 holds an s_barrier");
+    }
+    std::string replaced;
+    Require(split(caller, {{0x4000u, first}}, replaced).has_value() && replaced.empty());
 }
 
 static std::uint32_t SplitOpcodes(const IrProgram& program, IrOpcode opcode) {
@@ -584,7 +592,7 @@ static void CheckTableCallSplitPrograms() {
 
     Require(programs.callees.size() == callees.size());
     for (std::size_t callee = 0; callee < callees.size(); ++callee) {
-        const auto& part = programs.callees[callee];
+        const auto& part = *programs.callees[callee];
         Require(std::search(part.code.begin(), part.code.end(), caller.begin(), caller.begin() + 2) == part.code.end());
         Require(std::search(part.code.begin(), part.code.end(), callees[callee].code.begin(), callees[callee].code.end() - 1) != part.code.end());
         Require(std::search(part.code.begin(), part.code.end(), callees[1u - callee].code.begin(), callees[1u - callee].code.end() - 1) == part.code.end());
@@ -601,8 +609,8 @@ static void CheckTableCallSplitPrograms() {
     Require(wideSplit.has_value());
     const auto widePrograms = BuildSplitTableCallPrograms(program, calls[0], wideCallees, *wideSplit, allocated);
     constexpr std::uint32_t wideShared = 49u;
-    Require(widePrograms.stateVectors == wideShared && std::search(widePrograms.callees[0].code.begin(), widePrograms.callees[0].code.end(), caller.begin(), caller.begin() + 2) != widePrograms.callees[0].code.end());
-    const auto& wideCallee = widePrograms.callees[1];
+    Require(widePrograms.stateVectors == wideShared && std::search(widePrograms.callees[0]->code.begin(), widePrograms.callees[0]->code.end(), caller.begin(), caller.begin() + 2) != widePrograms.callees[0]->code.end());
+    const auto& wideCallee = *widePrograms.callees[1];
     Require(std::search(wideCallee.code.begin(), wideCallee.code.end(), caller.begin(), caller.begin() + 2) == wideCallee.code.end());
     const auto widePlan = SplitStateAbi::Decode(wideCallee.plan);
     Require(widePlan.plan.selectedTarget == wideCallees[1].target && widePlan.registers.size() == wideShared && widePlan.plan.pickRegister == wideShared && widePlan.points.size() == 4u);
@@ -648,7 +656,7 @@ static void CheckSharedSplitCalleeEligibility() {
         if (!split) throw std::runtime_error("shared split callee fixture was refused: " + refusal);
         const auto programs = BuildSplitTableCallPrograms(program, calls[0], callees, *split, 4u);
         std::vector<bool> shared;
-        for (const auto& part : programs.callees) shared.push_back(std::search(part.code.begin(), part.code.end(), caller.begin(), caller.begin() + 2) == part.code.end());
+        for (const auto& part : programs.callees) shared.push_back(std::search(part->code.begin(), part->code.end(), caller.begin(), caller.begin() + 2) == part->code.end());
         return shared;
     };
     const auto caller = WaterfallTableCaller();
@@ -662,6 +670,33 @@ static void CheckSharedSplitCalleeEligibility() {
     Require(parts(WaterfallTableCaller({}, {0x7daa0014u}), {{0x1000u, plain}, {0x2000u, marks}}) == std::vector<bool>{false, false});
     Require(parts(WaterfallTableCaller({0x7e680301u}), {{0x1000u, plain}, {0x2000u, marks}}) == std::vector<bool>{true, false});
     Require(parts(caller, {{0x2000u, {0x7e600281u, 0xe0701000u, 0x80010102u, 0xbe80200eu}}}) == std::vector<bool>{false});
+}
+
+static void CheckSharedSplitCalleeWaveSizes() {
+    const SwappcInfo swappc{false, 0u, 16u};
+    const auto check = [&](std::initializer_list<std::uint32_t> calleePrefix, std::initializer_list<std::uint32_t> callerPrefix, std::initializer_list<std::uint32_t> waves) {
+        std::vector<std::uint32_t> callee(calleePrefix);
+        callee.insert(callee.end(), {0xd5010001u, 0x00f20501u, 0xbe80200eu});
+        auto caller = WaterfallTableCaller();
+        caller.insert(caller.begin() + 1, callerPrefix);
+        caller.insert(caller.begin() + 1, {0xbebc0385u, 0xbebd0387u});
+        const auto program = RdnaInstructionDecoder{}.Decode(caller);
+        const auto calls = FindTableCalls(program, swappc);
+        Require(calls.size() == 1u);
+        const std::vector<TableCallee> callees{{0x1000u, callee}};
+        for (const auto wave : waves) {
+            std::string refusal;
+            const auto split = SplitTableCall(program, calls[0], callees, wave, refusal);
+            Require(split.has_value());
+            const auto programs = BuildSplitTableCallPrograms(program, calls[0], callees, *split, 4u);
+            Require(programs.callees.size() == 1u && programs.callees[0]->shared);
+            const auto& code = programs.callees[0]->code;
+            Require(std::find(code.begin(), code.end(), 0xbebc0385u) != code.end());
+            if ((std::find(code.begin(), code.end(), 0xbebd0387u) != code.end()) != (wave == 64u)) throw std::runtime_error("a wave" + std::to_string(wave) + " shared split callee part reuses the scalar slice of the other wave size");
+        }
+    };
+    check({}, {}, {32u, 64u});
+    check({0xbf800000u}, {0xbf800000u}, {64u, 32u});
 }
 
 static void CheckTableCalleeProgramCounter() {
@@ -886,6 +921,7 @@ int main(int argc, char** argv) {
             CheckTableCallSplit();
             CheckTableCallSplitPrograms();
             CheckSharedSplitCalleeEligibility();
+            CheckSharedSplitCalleeWaveSizes();
             CheckHoistedTableCalls();
             CheckLaneSpilledTableCall();
             CheckImageSamplerField();

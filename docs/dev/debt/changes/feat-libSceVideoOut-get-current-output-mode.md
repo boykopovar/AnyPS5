@@ -1,0 +1,5 @@
+# libSceVideoOut
+
+## change [sceVideoOutGetCurrentOutputMode_]
+
+- [sceVideoOutGetCurrentOutputMode_](../../../core/libs/prx/libSceVideoOut/InventoryExports.cpp) (libSceVideoOut) - follows firmware 13.42's checks ([disassembly](https://github.com/boykopovar/AnyPS5/issues/15134#issuecomment-6755215803), not console-measured): a null record returns 0x80290002 and the first argument goes to `sceAvControlGetCurrentOutputMode`, so everything but the main output bus 0x7000 returns 0x80290018, the mapped 0x802A0003/0x802A0004 answer measured for an open handle in PPSA90212 ([findings](https://github.com/bizkut/SavageWindRecomp/blob/6fd1a72d4ec6fdbde8b36485ca128a112a1f3ac7/ps5/FINDINGS.md#L987-L989)); closed handles, 0, 0x7004 and values over 32 bits are unmeasured. For 0x7000 it writes an unmeasured 32-byte record: refresh 3 or 13 follows an open main port's output mode (13 only at 119.88 Hz, 3 when closed or absent); resolution, HDR colorimetry, depth, encoding 1, range 1 and reserved all ones are choices. Firmware's error table is not reproduced.

@@ -95,7 +95,16 @@ void TestSendById() {
 
 void TestBanner() {
     std::string config = R"({"text":"Update ready"})";
+    std::string empty;
+    std::string longest(Notification::MessageCapacity, 'a');
+    std::string overlong(Notification::MessageCapacity + 1, 'b');
     Require(sceNotificationShowPsButtonPersistentBanner(Pointer(config)) == 0, "show the persistent banner");
+    Require(sceNotificationShowPsButtonPersistentBanner(Pointer(empty)) == 0,
+            "show the persistent banner with a non-null empty configuration");
+    Require(sceNotificationShowPsButtonPersistentBanner(Pointer(longest)) == 0,
+            "show the persistent banner at the full message capacity");
+    Require(sceNotificationShowPsButtonPersistentBanner(Pointer(overlong)) == Notification::InvalidMessage,
+            "reject a persistent banner over the message capacity");
     Require(sceNotificationShowPsButtonPersistentBanner(nullptr) == 0,
             "show the persistent banner with a null configuration");
     errno = 71;
@@ -107,10 +116,25 @@ void TestBanner() {
     BannerLog.clear();
     LogSink().store(&CaptureBannerLine, std::memory_order_release);
     sceNotificationShowPsButtonPersistentBanner(nullptr);
+    const std::string defaultBannerLog = BannerLog;
+    BannerLog.clear();
+    sceNotificationShowPsButtonPersistentBanner(Pointer(empty));
+    const std::string emptyBannerLog = BannerLog;
+    BannerLog.clear();
     sceNotificationShowPsButtonPersistentBanner(Pointer(config));
     LogSink().store(nullptr, std::memory_order_release);
-    Require(BannerLog.find("banner={}") != std::string::npos, "a null banner configuration logs the default object");
+    Require(defaultBannerLog.find("banner={}") != std::string::npos,
+            "a null banner configuration logs the default object");
+    Require(emptyBannerLog.find("banner=") != std::string::npos &&
+                emptyBannerLog.find("banner={}") == std::string::npos,
+            "a non-null empty banner logs an empty value");
     Require(BannerLog.find(config) != std::string::npos, "a non-null banner configuration is logged verbatim");
+    BannerLog.clear();
+    LogSink().store(&CaptureBannerLine, std::memory_order_release);
+    const int overlongResult = sceNotificationShowPsButtonPersistentBanner(Pointer(overlong));
+    LogSink().store(nullptr, std::memory_order_release);
+    Require(overlongResult == Notification::InvalidMessage && BannerLog.empty(),
+            "an over-capacity banner is rejected without logging");
 #endif
 }
 

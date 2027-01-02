@@ -1,4 +1,5 @@
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
 
 #include <cstdio>
 #include <exception>
@@ -23,6 +24,33 @@ void Check(const NKWebKit::WtfAbi::String& input, WebCore::Mode mode, bool expec
     ++failures;
 }
 
+void CheckSpacesBehindSubtype() {
+    struct Case { std::string_view text; bool sniffBefore600; bool sniffFrom600; bool rfc; };
+    const Case cases[] = {
+        {"text/plain;a=b", true, true, true}, {"text/plain ;a=b", true, true, true}, {"text/plain  ;", true, true, false},
+        {"text/plain\t;a=b", false, true, true}, {"text/plain\r;a=b", false, true, false}, {"text/plain\n;a=b", false, true, false},
+        {"text/plain \t;a=b", false, true, true}, {"text/plain\t ;a=b", false, true, true}, {"text/plain\v;a=b", false, false, true},
+        {"text/\t;a=b", false, false, false}, {"text/plain;a=b\t;c=d", true, true, false}, {"text/plain\t", true, true, true},
+    };
+    const struct { unsigned sdkVersion; bool isBefore600; } programs[] = {
+        {0x03200000, true}, {0x05000000, true}, {0x05ffffff, true}, {0x06000000, false},
+        {0x08600000, false}, {0x09000000, false}, {0x13400000, false}, {0, false},
+    };
+    for (const auto& program : programs) {
+        ProgramSdkVersion::Set(program.sdkVersion);
+        unsigned row = program.sdkVersion;
+        for (const auto& test : cases) {
+            ++row;
+            NKWebKit::WtfAbi::StringImpl impl{2, static_cast<unsigned>(test.text.size()), test.text.data(), 4};
+            NKWebKit::WtfAbi::String input(&impl);
+            Check(input, WebCore::Mode::MimeSniff, program.isBefore600 ? test.sniffBefore600 : test.sniffFrom600, row, false);
+            Check(input, WebCore::Mode::Rfc2045, test.rfc, row, false);
+            input.impl = nullptr;
+        }
+    }
+    ProgramSdkVersion::Set(0);
+}
+
 void CheckNullStorage(WebCore::Mode mode) {
     ++checks;
     NKWebKit::WtfAbi::StringImpl impl{2, 4, nullptr, 4};
@@ -42,6 +70,8 @@ void CheckNullStorage(WebCore::Mode mode) {
 }  // namespace
 
 int main() {
+    ProgramSdkVersion::Set(0);
+    CheckSpacesBehindSubtype();
     struct Case { std::u16string_view text; bool rfc; bool sniff; };
     const Case cases[] = {
         {u"", false, false}, {u" \t", false, false},

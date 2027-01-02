@@ -42,6 +42,7 @@
  */
 
 #include "prx/libwebrtc/libwebrtc.hpp"
+#include "prx/libc/include/General.hpp"
 
 #include <cstddef>
 #include <stdexcept>
@@ -53,9 +54,16 @@ constexpr std::size_t TypeSlot = 4;
 constexpr std::int32_t NativeType = 0;
 
 const void* Slot(const WebRtcVideoFrameBuffer* buffer, std::size_t slot, const char* function) {
-    if (!buffer || !buffer->vtable)
+    if (!buffer)
         throw std::invalid_argument(function);
-    const void* const entry = static_cast<const void* const*>(buffer->vtable)[slot];
+    const void* const* vtable = nullptr;
+    if (!GuestCopyIn_nid_no_patch(&vtable, &buffer->vtable, sizeof(vtable)))
+        GuestFault_nid_no_patch(function);
+    if (!vtable)
+        throw std::invalid_argument(function);
+    const void* entry = nullptr;
+    if (!GuestCopyIn_nid_no_patch(&entry, vtable + slot, sizeof(entry)))
+        GuestFault_nid_no_patch(function);
     if (!entry)
         throw std::invalid_argument(function);
     return entry;
@@ -72,7 +80,9 @@ void** APS5_VABI _ZN6webrtc19I420BufferInterface6ToI420Ev_nid_postfix(void** res
         using AddRef = void(APS5_VABI*)(const WebRtcVideoFrameBuffer*);
         reinterpret_cast<AddRef>(const_cast<void*>(Slot(buffer, AddRefSlot, "I420BufferInterface::ToI420 requires a buffer with AddRef")))(buffer);
     }
-    *result = buffer;
+    void* out = buffer;
+    if (!GuestCopyOut_nid_no_patch(result, &out, sizeof(out)))
+        GuestFault_nid_no_patch(__func__);
     return result;
 }
 
@@ -87,7 +97,9 @@ void** APS5_VABI _ZN6webrtc16VideoFrameBuffer20GetMappedFrameBufferEN3rtc9ArrayV
     const std::int32_t type = reinterpret_cast<GetType>(const_cast<void*>(Slot(buffer, TypeSlot, "VideoFrameBuffer::GetMappedFrameBuffer requires a buffer with type")))(buffer);
     if (type != NativeType)
         throw std::runtime_error("VideoFrameBuffer::GetMappedFrameBuffer requires a native buffer");
-    *result = nullptr;
+    void* out = nullptr;
+    if (!GuestCopyOut_nid_no_patch(result, &out, sizeof(out)))
+        GuestFault_nid_no_patch(__func__);
     return result;
 }
 

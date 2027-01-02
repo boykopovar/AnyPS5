@@ -11,6 +11,7 @@
 #include <iostream>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -103,7 +104,17 @@ std::array<std::uint32_t, 4> SamplerDescriptor() {
     return {CompareLess << 12u, 0xfffu << 12u, 1u << 26u, 0u};
 }
 
-void Run(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code) {
+void Run(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, bool withoutComputeDerivatives) {
+    auto target = device.Target();
+    std::vector<std::uint32_t> capabilities(target.supportedCapabilities.begin(), target.supportedCapabilities.end());
+    std::vector<std::string_view> extensions(target.supportedExtensions.begin(), target.supportedExtensions.end());
+    if (withoutComputeDerivatives) {
+        std::erase(capabilities, static_cast<std::uint32_t>(spv::CapabilityComputeDerivativeGroupLinearKHR));
+        std::erase(extensions, std::string_view("SPV_KHR_compute_shader_derivatives"));
+        std::erase(extensions, std::string_view("SPV_NV_compute_shader_derivatives"));
+        target.supportedCapabilities = capabilities;
+        target.supportedExtensions = extensions;
+    }
     std::vector<std::uint32_t> userData(16, 0u);
     const auto buffer = BufferDescriptor(Buffer.data(), static_cast<std::uint32_t>(Buffer.size() * 4u));
     const auto texture = LineDescriptor();
@@ -116,7 +127,7 @@ void Run(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code) {
     ShaderRecompiler::RecompileRequest request{
         {ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(code.data()), code, 0, {}},
         {32, 0, userData, compute, std::nullopt, std::nullopt, memory},
-        device.Target(),
+        target,
         {0, 0, 0, 128}
     };
     request.useCache = false;
@@ -135,16 +146,18 @@ void Check(const std::string& op) {
 
 }
 
-int main() {
+int main(int argc, char** argv) {
     try {
+        const bool withoutComputeDerivatives = argc == 2 && std::string_view(argv[1]) == "--without-compute-derivatives";
+        Require(argc == 1 || withoutComputeDerivatives, "image plane compare on a line: unexpected argument");
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         FillLine();
         FillInput();
-        Run(*device, LevelZeroCode);
+        Run(*device, LevelZeroCode, withoutComputeDerivatives);
         Check("image_sample_c_lz");
         FillInput();
-        Run(*device, ImplicitLodCode);
+        Run(*device, ImplicitLodCode, withoutComputeDerivatives);
         Check("image_sample_c");
         std::puts("image plane compare on line tests passed");
         return 0;

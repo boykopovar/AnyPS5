@@ -1,11 +1,16 @@
+#include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
+#include "tests/GuardedBuffer.hpp"
 
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <string>
 
 static void Check(bool value, int line) {
     if (!value) {
@@ -85,6 +90,56 @@ int main() {
         threw = true;
     }
     Require(threw);
+
+    static const char* names[] = {
+        "_ZN7WebCore23TextureMapperFPSCounterC1Ev",
+        "_ZN7WebCore23TextureMapperFPSCounterC2Ev"};
+    using Construct = void (APS5_VABI *)(TextureMapperFPSCounter*);
+    const Construct constructFns[] = {&_ZN7WebCore23TextureMapperFPSCounterC1Ev, &_ZN7WebCore23TextureMapperFPSCounterC2Ev};
+    auto* unmapped = reinterpret_cast<TextureMapperFPSCounter*>(std::uintptr_t{0x10});
+    for (std::size_t index = 0; index < 2; ++index) {
+        const auto construct = constructFns[index];
+        bool faulted = false;
+        try {
+            construct(unmapped);
+        } catch (const GuestFaultError& error) {
+            faulted = std::string(error.what()).find(names[index]) != std::string::npos;
+        }
+        Require(faulted);
+
+        GuardedBuffer readOnly;
+        auto* readOnlyCounter = readOnly.Front<TextureMapperFPSCounter>();
+        unsigned char before[sizeof(TextureMapperFPSCounter)];
+        std::memcpy(before, readOnlyCounter, sizeof(before));
+        readOnly.ReadOnly();
+        faulted = false;
+        try {
+            construct(readOnlyCounter);
+        } catch (const GuestFaultError& error) {
+            faulted = std::string(error.what()).find(names[index]) != std::string::npos;
+        }
+        Require(faulted);
+        Require(std::memcmp(before, readOnlyCounter, sizeof(before)) == 0);
+
+        GuardedBuffer straddling;
+        auto* straddlingCounter = reinterpret_cast<TextureMapperFPSCounter*>(straddling.Front<unsigned char>() + 4096 - 4);
+        alignas(TextureMapperFPSCounter) unsigned char seed[sizeof(TextureMapperFPSCounter)];
+        std::memset(seed, 0x5a, sizeof(seed));
+        std::memcpy(straddlingCounter, seed, 4);
+        faulted = false;
+        try {
+            construct(straddlingCounter);
+        } catch (const GuestFaultError& error) {
+            faulted = std::string(error.what()).find(names[index]) != std::string::npos;
+        }
+        Require(faulted);
+        Require(std::memcmp(straddlingCounter, seed, 4) == 0);
+
+        GuardedBuffer valid;
+        auto* validCounter = valid.Front<TextureMapperFPSCounter>();
+        construct(validCounter);
+        Require(!validCounter->isShowingFPS);
+    }
 
     std::puts("libSceNKWebKit WebCore::TextureMapperFPSCounter passed");
     return 0;

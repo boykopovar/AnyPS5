@@ -1225,6 +1225,58 @@ def text(x, y, value, size):
             f'stroke="{BORDER}" stroke-width="3" paint-order="stroke">{escape(value)}</text>')
 
 
+GLYPH_WIDTHS = {c: width for width, chars in (
+    (3.4, "ijl"), (4.2, " .If"), (5, "rt"), (6.9, "Jcksz_L"), (8.2, "ABEKPSVXYZ"), (9.4, "CDGHNOQRU"), (12, "MWmw")) for c in chars}
+
+
+def label_width(label, size):
+    return sum(GLYPH_WIDTHS.get(c, 7.6) for c in label) * size / 12
+
+
+def library_label(group, w, h):
+    label = group["label"]
+    if h <= 22:
+        return ""
+    if label_width(label, 12) <= w - 6:
+        return label
+    for length in range(len(label) - 1, 1, -1):
+        tail = max(1, length // 3)
+        cut = f"{label[:length - tail]}..{label[-tail:]}"
+        if label_width(cut, 12) <= w - 6:
+            return cut
+    return ""
+
+
+def distinct_library_label(name, room, others, taken):
+    limit = int((room - label_width("..", 12)) / min(GLYPH_WIDTHS.values()))
+    for length in range(min(len(name) - 1, limit), 1, -1):
+        for tail in range(1, length):
+            start, end = name[:length - tail], name[-tail:]
+            cut = f"{start}..{end}"
+            if start.endswith(".") or end.startswith(".") or cut in taken or label_width(cut, 12) > room:
+                continue
+            if not any(other.startswith(start) and other.endswith(end) for other in others):
+                return cut
+    return None
+
+
+def library_labels(groups, rects):
+    labels = [library_label(g, w, h) for g, (_, _, w, h) in zip(groups, rects)]
+    names = {}
+    for group, label in zip(groups, labels):
+        names.setdefault(label, set()).add(group["label"])
+    taken = set(labels)
+    for i, (group, label) in enumerate(zip(groups, labels)):
+        name = group["label"]
+        if not label or label == name or len(names[label]) == 1:
+            continue
+        cut = distinct_library_label(name, rects[i][2] - 6, names[label] - {name}, taken)
+        if cut:
+            labels[i] = cut
+            taken.add(cut)
+    return labels
+
+
 def tile_label(group, w, h):
     label_length = int((w - 10) / 7)
     label = group["label"][:label_length] if label_length > 0 else ""
@@ -1239,7 +1291,7 @@ def labelled_tier(groups):
     shown = list(groups)
     while len(shown) > 1:
         rects = squarify([g["done"] + g["todo"] for g in shown], 0, HEADER, PANEL_WIDTH, MAP_HEIGHT)
-        if all(tile_label(g, w, h) for g, (x, y, w, h) in zip(shown, rects)):
+        if all(library_label(g, w, h) for g, (x, y, w, h) in zip(shown, rects)):
             break
         shown.pop()
     return shown
@@ -1261,7 +1313,7 @@ def heading(title, data, x, y):
     return text(x + 4, y + 21, f'{title}: {data["percent"]}% ({data["done"]}/{data["total"]})', 16)
 
 
-def tile(group, data, x, y, w, h):
+def tile(group, data, x, y, w, h, label):
     total = group["done"] + group["todo"]
     shared = [g["name"] for g in data["groups"] if g.get("shared_sources") == group["name"]]
     suffix = "; shared by " + ", ".join(shared) if shared else ""
@@ -1269,18 +1321,22 @@ def tile(group, data, x, y, w, h):
     for i, cell in enumerate(cells(total, x + 1, y + 1, w - 2, h - 2)):
         parts.append(rect(*cell, DONE_COLOR if i < group["done"] else TODO_COLOR))
     parts.append(f'<rect x="{x:.2f}" y="{y:.2f}" width="{w:.2f}" height="{h:.2f}" fill="none" stroke="{BORDER}" stroke-width="2"/>')
-    label = tile_label(group, w, h)
     if label:
         parts.append(text(x + 5, y + 16, label, 12))
     parts.append("</g>")
     return parts
 
 
-def treemap(title, data, left, top=0):
+def treemap(title, data, left, top=0, *, libraries=False):
     groups = map_groups(data)
     parts = [heading(title, data, left, top)]
-    for group, (x, y, w, h) in zip(groups, squarify([g["done"] + g["todo"] for g in groups], left, top + HEADER, PANEL_WIDTH, MAP_HEIGHT)):
-        parts += tile(group, data, x, y, w, h)
+    rects = squarify([g["done"] + g["todo"] for g in groups], left, top + HEADER, PANEL_WIDTH, MAP_HEIGHT)
+    if libraries:
+        labels = library_labels(groups, rects)
+    else:
+        labels = [tile_label(g, w, h) for g, (_, _, w, h) in zip(groups, rects)]
+    for group, box, label in zip(groups, rects, labels):
+        parts += tile(group, data, *box, label)
     return parts
 
 
@@ -1288,8 +1344,9 @@ def tile_grid(title, data, top):
     groups = sorted(map_groups(data), key=lambda g: (g["label"].lower(), g["name"]))
     width = (2 * PANEL_WIDTH + GAP) / GRID_COLUMNS
     parts = [heading(title, data, 0, top)]
-    for index, group in enumerate(groups):
-        parts += tile(group, data, index % GRID_COLUMNS * width, top + HEADER + index // GRID_COLUMNS * GRID_ROW, width, GRID_ROW)
+    rects = [(i % GRID_COLUMNS * width, top + HEADER + i // GRID_COLUMNS * GRID_ROW, width, GRID_ROW) for i in range(len(groups))]
+    for group, box, label in zip(groups, rects, library_labels(groups, rects)):
+        parts += tile(group, data, *box, label)
     return parts, HEADER + -(-len(groups) // GRID_COLUMNS) * GRID_ROW
 
 
@@ -1387,7 +1444,7 @@ def render(libraries, shaders, shader_source=None):
     body = [heading("System libraries*", libraries, 0, 0)]
     top = HEADER
     for index, (title, data) in enumerate(zip(LIBRARY_TIERS[:2], tiers[:2])):
-        body += treemap(title, data, index * (PANEL_WIDTH + GAP), top)
+        body += treemap(title, data, index * (PANEL_WIDTH + GAP), top, libraries=True)
     top += row if tiers[:2] else 0
     if len(tiers) > 2:
         grid, height = tile_grid(LIBRARY_TIERS[2], tiers[2], top + 10)
@@ -1399,10 +1456,12 @@ def render(libraries, shaders, shader_source=None):
             body += treemap("gfx1013 reference forms decoded", shader_forms_panel(gfx1013), 0, top)
             body += treemap("RDNA2 reference forms decoded", shader_forms_panel(shader_source), PANEL_WIDTH + GAP, top)
             top += row
+            left_top = top
         else:
             body += treemap("Shader forms decoded", shader_forms_panel(shader_source), 0, top)
+            left_top = top + row
         needed = {**shader_source, **gfx1013} if gfx1013 else shader_source
-        panel, height = still_needed_svg(needed, top, top + row)
+        panel, height = still_needed_svg(needed, top, left_top)
         body += panel
     else:
         body += treemap("GPU shader instructions", shaders, 0, top)
@@ -1424,21 +1483,22 @@ def badge(label, data, value=None, color=None):
 
 
 def table(heading, column, data):
-    rows = [f"<h2>{heading}</h2>", "<table>",
+    rows = [f"<h2>{heading}</h2>", f'<table aria-label="{escape(heading)}">',
             f"<tr><th>{column}</th><th>Implemented</th><th>Total</th><th>%</th></tr>"]
     for group in sorted(data["groups"], key=lambda g: g["name"].lower()):
+        name = f'<th scope="row">{escape(group["name"])}</th>'
         if "shared_sources" in group:
             owner = escape(group["shared_sources"])
-            rows.append(f'<tr><td>{escape(group["name"])}</td><td colspan="3">Shared sources: '
+            rows.append(f'<tr>{name}<td colspan="3">Shared sources: '
                         f'<a href="{SOURCE}/core/libs/prx/{owner}">{owner}</a></td></tr>')
             continue
         total = group["done"] + group["todo"]
         if not total:
-            rows.append(f'<tr><td>{escape(group["name"])}</td><td colspan="3">No exports</td></tr>')
+            rows.append(f'<tr>{name}<td colspan="3">No exports</td></tr>')
             continue
         percent = f'{100 * group["done"] / total:.0f}%'
-        rows.append(f'<tr><td>{escape(group["name"])}</td><td>{group["done"]}</td><td>{total}</td><td>{percent}</td></tr>')
-    rows.append(f'<tr><th>Total</th><th>{data["done"]}</th><th>{data["total"]}</th><th>{data["percent"]}%</th></tr>')
+        rows.append(f'<tr>{name}<td>{group["done"]}</td><td>{total}</td><td>{percent}</td></tr>')
+    rows.append(f'<tr class="total"><th scope="row">Total</th><td>{data["done"]}</td><td>{data["total"]}</td><td>{data["percent"]}%</td></tr>')
     rows.append("</table>")
     return "\n".join(rows)
 
@@ -1454,23 +1514,40 @@ def shader_source_badge(source):
     return badge(label, {"percent": shader_source_percent(source)}, f'{instructions["decoded"]}/{instructions["total"]}')
 
 
+def forms_table(forms, profile):
+    return [f'<table aria-label="{profile} instruction forms">',
+            "<tr><th>Encoding</th><th>Form</th><th>Decoded</th><th>Translated</th><th>Total</th></tr>",
+            *[f'<tr><td>{escape(f["encoding"])}</td><td>{escape(f["form"])}</td><td>{f["decoded"]}</td><td>{f["translated"]}</td><td>{f["total"]}</td></tr>'
+              for f in forms],
+            "</table>"]
+
+
+def form_names_table(groups, title):
+    rows = (f"<tr><td>{escape(label)}</td><td class='names'><code>{escape(', '.join(names))}</code></td></tr>"
+            for label, names in groups)
+    return f'<table aria-label="{escape(title)}">' + "".join(rows) + "</table>"
+
+
 def gfx1013_section(source):
     instructions, dpp = source["instructions"], source["dpp"]
     missing = [(form_label(form), form["missing"]) for form in source["forms"] if form["missing"]]
+    untranslated = [(form_label(form), form["untranslated"]) for form in source["forms"] if form["untranslated"]]
     return "\n".join([
         "<h2>gfx1013 reference shader coverage</h2>",
-        "<table><tr><th>Measure</th><th>Count</th><th>Of</th></tr>",
+        '<table aria-label="gfx1013 coverage"><tr><th>Measure</th><th>Count</th><th>Of</th></tr>',
         f'<tr><td>Instruction forms decoded</td><td>{instructions["decoded"]}</td><td>{instructions["total"]}</td></tr>',
         f'<tr><td>Instruction forms with a translator case</td><td>{instructions["translated"]}</td><td>{instructions["total"]}</td></tr>',
         f'<tr><td>DPP forms decoded</td><td>{dpp["decoded"]}</td><td>{dpp["total"]}</td></tr></table>',
+        *forms_table(source["forms"], "gfx1013"),
         f'<p>This pinned reference profile uses AMD RDNA1 forms, the gfx1013 BVH encodings and explicitly sourced LLVM forms '
         f'(<a href="{SOURCE}/tools/gfx1013_isa_forms.txt">inventory and provenance</a>). '
         "The PS5 uses gfx1013, but this public-source profile is not a complete console ISA or hardware verification. "
         "Literal positions, SDWA selectors and NSA operand layouts are not separate forms. "
         "Decoded means opcode-table recognition; a translator case does not establish correct execution.</p>",
         "<h3>gfx1013 reference forms not decoded</h3>",
-        "<table>" + "".join(f"<tr><td>{escape(label)}</td><td class='names'><code>{escape(', '.join(names))}</code></td></tr>"
-                             for label, names in missing) + "</table>" if missing else "<p>Every reference form is decoded.</p>",
+        form_names_table(missing, "gfx1013 forms not decoded") if missing else "<p>Every reference form is decoded.</p>",
+        "<h3>gfx1013 reference forms decoded, no translator case</h3>",
+        form_names_table(untranslated, "gfx1013 forms without a translator case") if untranslated else "<p>Every decoded form has a translator case.</p>",
     ])
 
 
@@ -1482,15 +1559,17 @@ def bar_rows(rows, color, scale=0):
 def still_needed_html(source):
     data = still_needed(source)
     total, areas = data["throws"]
-    left = [f"<h3>Unsupported-throw sites by area ({total})</h3>", "<table>", *bar_rows([(n, c, 0) for n, c in areas], THROW_COLOR, total), "</table>",
-            f'<h3>Image formats (of {data["formats"][0][2]})</h3>', "<table>", *bar_rows(data["formats"], FORMAT_COLOR), "</table>",
+    left = [f"<h3>Unsupported-throw sites by area ({total})</h3>", '<table aria-label="Unsupported-throw sites by area">',
+            *bar_rows([(n, c, 0) for n, c in areas], THROW_COLOR, total), "</table>",
+            f'<h3>Image formats (of {data["formats"][0][2]})</h3>', '<table aria-label="Image formats">',
+            *bar_rows(data["formats"], FORMAT_COLOR), "</table>",
             f'<p>Formats are counted from <a href="{SOURCE}/core/libs/prx/libSceAgcDriver/Graphics/src/TextureFormat.cpp">TextureFormat.cpp</a> '
             "and the recompiler's format tables: sampled and typed-buffer formats the recompiler handles, and formats the driver maps to a Vulkan format.</p>"]
     right = ["<h3>RDNA2 reference forms still needed</h3>" if "profiles" in source else "<h3>Instruction forms still needed</h3>"]
     for heading, groups in data["lists"]:
         right.append(f"<h4>{escape(heading)}</h4>")
         if groups:
-            right.append("<table>" + "".join(f"<tr><td>{escape(label)}</td><td class='names'><code>{escape(', '.join(names))}</code></td></tr>" for label, names in groups) + "</table>")
+            right.append(form_names_table(groups, f"RDNA2 {heading}" if "profiles" in source else heading))
     title = "<h2>RDNA2 reference still needed</h2>" if "profiles" in source else "<h2>Still needed</h2>"
     return "\n".join([title, '<div class="cols">', "<div>", *left, "</div>", "<div>", *right, "</div>", "</div>"])
 
@@ -1499,20 +1578,17 @@ def shader_source_section(source):
     if not source:
         return ""
     instructions, dpp = source["instructions"], source["dpp"]
+    profile = "RDNA2" if "profiles" in source else "Shader recompiler"
     return "\n".join([
         "<h2>RDNA2 reference: counted from the code</h2>" if "profiles" in source else "<h2>Shader recompiler: counted from the code</h2>",
-        "<table>",
+        f'<table aria-label="{profile} coverage">',
         "<tr><th>Measure</th><th>Count</th><th>Of</th></tr>",
         f'<tr><td>Instruction forms decoded</td><td>{instructions["decoded"]}</td><td>{instructions["total"]}</td></tr>',
         f'<tr><td>Instruction forms with a translator case</td><td>{instructions["translated"]}</td><td>{instructions["total"]}</td></tr>',
         f'<tr><td>DPP forms decoded</td><td>{dpp["decoded"]}</td><td>{dpp["total"]}</td></tr>',
         f'<tr><td>Unsupported-throw sites in the recompiler</td><td>{source["unsupported_throws"]}</td><td></td></tr>',
         "</table>",
-        "<table>",
-        "<tr><th>Encoding</th><th>Form</th><th>Decoded</th><th>Translated</th><th>Total</th></tr>",
-        *[f'<tr><td>{escape(f["encoding"])}</td><td>{escape(f["form"])}</td><td>{f["decoded"]}</td><td>{f["translated"]}</td><td>{f["total"]}</td></tr>'
-          for f in source["forms"]],
-        "</table>",
+        *forms_table(source["forms"], profile),
         "<p>These numbers are counted from the recompiler's code, not from playing games, so they say nothing about whether a game runs. A form counts as decoded when the decoder's opcode tables map it "
         "to an opcode (VOP3 and DPP rules included); it counts as translated when the translator has a case for that opcode, "
         "which does not show the translation is correct. Forms are the base, VOP3 and DPP encodings of the AMD RDNA 2 "
@@ -1562,10 +1638,15 @@ def summary(libraries, shaders, shader_source=None, open_pr_progress=None):
         '<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">',
         '<title>AnyPS5 progress</title>',
         '<style>body{font-family:sans-serif;max-width:1000px;margin:auto;padding:16px}img{max-width:100%}'
-        '.bar{background:#6e7681;width:100%;min-width:120px;height:14px}.bar i{display:block;height:14px}td.n{text-align:right}td.names{text-align:left}.cols{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:24px}.cols table{width:100%}@media(max-width:760px){.cols{grid-template-columns:minmax(0,1fr)}th,td{overflow-wrap:anywhere}}table{border-collapse:collapse}th,td{border:1px solid #ccc;padding:2px 8px}td+td,th+th{text-align:right}</style>',
+        '.bar{background:#6e7681;width:100%;min-width:120px;height:14px}.bar i{display:block;height:14px}td.n{text-align:right}td.names{text-align:left}.cols{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:24px}.cols table{width:100%}table{border-collapse:collapse}th,td{border:1px solid #ccc;padding:2px 8px}td+td,th+th,th+td{text-align:right}'
+        'th[scope="row"]{font-weight:normal;text-align:left}.total th,.total td{font-weight:bold}.total th{text-align:center}'
+        '@media(max-width:1032px){table{overflow-wrap:anywhere}td:not(:first-child,[colspan],.names){white-space:nowrap}}'
+        '@media(max-width:760px){.cols{grid-template-columns:minmax(0,1fr)}}'
+        '@media(max-width:480px){th,td{padding:2px}}</style>',
         '</head><body>',
         "<h1>Progress</h1>",
-        '<img src="progress.svg" alt="progress">',
+        f'<a href="progress.svg"><img src="progress.svg" alt="Open the standalone progress map (SVG). System libraries: {libraries["percent"]}% ({libraries["done"]}/{libraries["total"]}). '
+        'The System libraries table lists every library by its full name, with its counts."></a>',
         f'<p>Generated by <a href="{SOURCE}/tools/progress.py">tools/progress.py</a> after relevant pushes to <code>main</code>, '
         "daily, and when the Pages workflow is run manually. "
         'Raw numbers: <a href="progress.json">progress.json</a>.</p>',

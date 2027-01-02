@@ -25,64 +25,94 @@
  * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
+#include "prx/libc/include/General.hpp"
 #include "prx/libSceNKWebKit/include/ParsedContentRangeExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 
+#include <cerrno>
 #include <cstddef>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace {
 
 using NKWebKit::WebCoreAbi::ParsedContentRange;
 using NKWebKit::WtfAbi::String;
+using NKWebKit::WtfAbi::StringImpl;
 
 constexpr std::size_t notFound = static_cast<std::size_t>(-1);
 
-ParsedContentRange& Checked(ParsedContentRange* self) {
-    if (!self) throw std::invalid_argument("null WebCore::ParsedContentRange");
-    return *self;
+struct ErrnoGuard {
+    int savedErrno = errno;
+    ~ErrnoGuard() noexcept { errno = savedErrno; }
+};
+
+template<typename T>
+T ReadGuest(const T* source, const char* caller) {
+    T value{};
+    const ErrnoGuard saved;
+    if (!GuestCopyIn_nid_no_patch(&value, source, sizeof(value)))
+        GuestFault_nid_no_patch(caller);
+    return value;
 }
 
-const ParsedContentRange& Checked(const ParsedContentRange* self) {
-    if (!self) throw std::invalid_argument("null WebCore::ParsedContentRange");
-    return *self;
+template<typename T>
+void WriteGuest(T* destination, const T& value, const char* caller) {
+    const ErrnoGuard saved;
+    if (!GuestCopyOut_nid_no_patch(destination, &value, sizeof(value)))
+        GuestFault_nid_no_patch(caller);
 }
 
-const String& Checked(const String* string) {
+void CopyGuestInBytes(void* destination, const void* source, std::size_t size, const char* caller) {
+    if (!size) return;
+    const ErrnoGuard saved;
+    if (!GuestCopyIn_nid_no_patch(destination, source, size))
+        GuestFault_nid_no_patch(caller);
+}
+
+void RequireRange(const void* self) {
+    if (!self) throw std::invalid_argument("null WebCore::ParsedContentRange");
+}
+
+const String* RequireString(const String* string) {
     if (!string) throw std::invalid_argument("null WTF::String");
-    return *string;
+    return string;
 }
 
 class Text {
 public:
-    explicit Text(const String& string) {
-        const auto* impl = string.impl;
+    Text(const String* string, const char* caller) {
+        const StringImpl* const impl = ReadGuest(&RequireString(string)->impl, caller);
         if (!impl) return;
-        m_length = impl->length;
-        m_is8Bit = impl->hashAndFlags & 4;
-        m_data = impl->data;
-        if (m_length && !m_data) throw std::invalid_argument("null WTF::StringImpl characters");
+        const std::size_t length = ReadGuest(&impl->length, caller);
+        const bool is8Bit = (ReadGuest(&impl->hashAndFlags, caller) & 4) != 0;
+        const void* const data = ReadGuest(&impl->data, caller);
+        if (!length) return;
+        if (!data) throw std::invalid_argument("null WTF::StringImpl characters");
+        m_units.resize(length);
+        if (is8Bit) {
+            std::vector<unsigned char> raw(length);
+            CopyGuestInBytes(raw.data(), data, length, caller);
+            for (std::size_t i = 0; i < length; ++i) m_units[i] = raw[i];
+        } else {
+            CopyGuestInBytes(m_units.data(), data, length * sizeof(char16_t), caller);
+        }
     }
 
-    std::size_t size() const { return m_length; }
+    std::size_t size() const { return m_units.size(); }
 
-    char16_t at(std::size_t index) const {
-        if (m_is8Bit) return static_cast<const unsigned char*>(m_data)[index];
-        return static_cast<const char16_t*>(m_data)[index];
-    }
+    char16_t at(std::size_t index) const { return m_units[index]; }
 
     std::size_t find(char16_t value, std::size_t start) const {
-        for (std::size_t i = start; i < m_length; ++i) {
-            if (at(i) == value) return i;
+        for (std::size_t i = start; i < m_units.size(); ++i) {
+            if (m_units[i] == value) return i;
         }
         return notFound;
     }
 
 private:
-    const void* m_data{nullptr};
-    std::size_t m_length{0};
-    bool m_is8Bit{false};
+    std::vector<char16_t> m_units;
 };
 
 bool AreContentRangeValuesValid(std::int64_t firstBytePosition, std::int64_t lastBytePosition, std::int64_t instanceLength) {
@@ -134,21 +164,19 @@ bool ParseContentRange(const Text& text, ParsedContentRange& range) {
     return AreContentRangeValuesValid(range.firstBytePosition, range.lastBytePosition, range.instanceLength);
 }
 
-void Construct(ParsedContentRange* self, const String* headerValue) {
-    ParsedContentRange& range = Checked(self);
-    const Text text(Checked(headerValue));
-    range.firstBytePosition = 0;
-    range.lastBytePosition = 0;
-    range.instanceLength = ParsedContentRange::invalidLength;
+void Construct(ParsedContentRange* self, const String* headerValue, const char* caller) {
+    RequireRange(self);
+    const Text text(headerValue, caller);
+    ParsedContentRange range{0, 0, ParsedContentRange::invalidLength};
     if (!ParseContentRange(text, range)) range.instanceLength = ParsedContentRange::invalidLength;
+    WriteGuest(self, range, caller);
 }
 
-void Construct(ParsedContentRange* self, std::int64_t firstBytePosition, std::int64_t lastBytePosition, std::int64_t instanceLength) {
-    ParsedContentRange& range = Checked(self);
-    range.firstBytePosition = firstBytePosition;
-    range.lastBytePosition = lastBytePosition;
-    range.instanceLength = instanceLength;
+void Construct(ParsedContentRange* self, std::int64_t firstBytePosition, std::int64_t lastBytePosition, std::int64_t instanceLength, const char* caller) {
+    RequireRange(self);
+    ParsedContentRange range{firstBytePosition, lastBytePosition, instanceLength};
     if (!AreContentRangeValuesValid(firstBytePosition, lastBytePosition, instanceLength)) range.instanceLength = ParsedContentRange::invalidLength;
+    WriteGuest(self, range, caller);
 }
 
 }
@@ -156,23 +184,24 @@ void Construct(ParsedContentRange* self, std::int64_t firstBytePosition, std::in
 extern "C" {
 
 void APS5_VABI _ZN7WebCore18ParsedContentRangeC1ERKN3WTF6StringE(ParsedContentRange* self, const String* headerValue) {
-    Construct(self, headerValue);
+    Construct(self, headerValue, __func__);
 }
 
 void APS5_VABI _ZN7WebCore18ParsedContentRangeC1Elll(ParsedContentRange* self, std::int64_t firstBytePosition, std::int64_t lastBytePosition, std::int64_t instanceLength) {
-    Construct(self, firstBytePosition, lastBytePosition, instanceLength);
+    Construct(self, firstBytePosition, lastBytePosition, instanceLength, __func__);
 }
 
 void APS5_VABI _ZN7WebCore18ParsedContentRangeC2ERKN3WTF6StringE(ParsedContentRange* self, const String* headerValue) {
-    Construct(self, headerValue);
+    Construct(self, headerValue, __func__);
 }
 
 void APS5_VABI _ZN7WebCore18ParsedContentRangeC2Elll(ParsedContentRange* self, std::int64_t firstBytePosition, std::int64_t lastBytePosition, std::int64_t instanceLength) {
-    Construct(self, firstBytePosition, lastBytePosition, instanceLength);
+    Construct(self, firstBytePosition, lastBytePosition, instanceLength, __func__);
 }
 
 String APS5_VABI _ZNK7WebCore18ParsedContentRange11headerValueEv(const ParsedContentRange* self) {
-    const ParsedContentRange& range = Checked(self);
+    RequireRange(self);
+    const ParsedContentRange range = ReadGuest(self, __func__);
     if (range.instanceLength == ParsedContentRange::invalidLength) return String();
     std::string text = "bytes " + std::to_string(range.firstBytePosition) + '-' + std::to_string(range.lastBytePosition) + '/';
     if (range.instanceLength == ParsedContentRange::unknownLength) text += '*';

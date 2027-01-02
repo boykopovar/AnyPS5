@@ -510,6 +510,9 @@ SpirvRequirements AnalyzeProgramRequirements(const IrProgram& program) {
                 if (program.Resources().stage == IrShaderStage::Compute && inst->Opcode() == IrOpcode::SharedAtomicMskor32 && memory.orderedConditionalExchange) {
                     requirements.orderedLdsLanes = true;
                 }
+                if (program.Resources().stage == IrShaderStage::Compute && (inst->Opcode() == IrOpcode::SharedAtomicSwap32 || inst->Opcode() == IrOpcode::SharedAtomicSwap64) && memory.orderedWriteExchange) {
+                    requirements.orderedWriteExchange = true;
+                }
                 if (kind != ResourceKind::Lds && kind != ResourceKind::Gds) {
                     throw std::runtime_error("shared operation has invalid resource kind");
                 }
@@ -524,6 +527,9 @@ SpirvRequirements AnalyzeProgramRequirements(const IrProgram& program) {
                 } else if (sharedAccess == SharedAccess::Atomic && inst->Type() == IrType::U64 && kind == ResourceKind::Lds) {
                     requirements.ldsLock = true;
                     requirements.subgroupBallot = true;
+                }
+                if ((inst->Opcode() == IrOpcode::DataOrderedCount || inst->Opcode() == IrOpcode::DataOrderedSwap) && kind == ResourceKind::Gds && program.Resources().stage == IrShaderStage::Compute) {
+                    requirements.orderedAppend = true;
                 }
                 if (sharedAccess == SharedAccess::Append || sharedAccess == SharedAccess::Consume) {
                     requirements.subgroupBallot = true;
@@ -577,6 +583,9 @@ SpirvRequirements AnalyzeProgramRequirements(const IrProgram& program) {
                 break;
             case IrOpcode::ImageQueryLod:
                 requirements.computeDerivatives = true;
+                break;
+            case IrOpcode::ImageSampleRaw:
+                requirements.computeDerivatives |= program.Resources().stage == IrShaderStage::Compute && !SampleExplicitLod(program, program.Resources().memoryInfo.at(inst->Flags<MemoryFlags>().index));
                 break;
             case IrOpcode::ImageGatherRaw:
                 requirements.imageGatherExtended = true;

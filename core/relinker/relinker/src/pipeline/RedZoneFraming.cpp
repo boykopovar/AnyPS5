@@ -1,15 +1,15 @@
 #include <relinker/pipeline/RedZoneFraming.hpp>
 #include <relinker/analysis/UnusedNidFilter/EhFrameReader.hpp>
+#include <codegen/x86/RedZoneFramer.hpp>
 #include <io/BufferUtils.hpp>
 #include <algorithm>
-#include <cstdlib>
 #include <iterator>
 #include <limits>
 #include <sstream>
 
 namespace Relinker {
 
-std::vector<Codegen::RedZoneDisplacement> FrameImageRedZone(std::vector<std::uint8_t>& bytes, const std::vector<Domain::ProgramHeader>& headers, const std::vector<Domain::CodeRange>& tables, std::vector<Codegen::TrampolineSite>& trampolines, RedZoneCoverage& coverage, const std::function<void(std::string_view)>& message, const std::string& label, const bool required) {
+void FrameImageRedZone(const std::vector<std::uint8_t>& bytes, const std::vector<Domain::ProgramHeader>& headers, const std::vector<Domain::CodeRange>& tables, std::vector<Codegen::TrampolineSite>& trampolines, RedZoneCoverage& coverage, const std::function<void(std::string_view)>& message, const std::string& label, const bool required) {
     std::vector<Domain::ProgramHeader> codeSegments;
     for (const auto& header : headers) if (header.Type == 1 && (header.Flags & 1) != 0) codeSegments.push_back(header);
     std::vector<Domain::ProgramHeader> tableSegments;
@@ -22,15 +22,19 @@ std::vector<Codegen::RedZoneDisplacement> FrameImageRedZone(std::vector<std::uin
         if (required) throw Domain::RelinkerException("Red-zone framing needs function bounds from the executable's .eh_frame, and it has none");
         ++coverage.ImagesWithoutBounds;
         message("Red-zone framing: " + label + " has no function bounds in .eh_frame and is not framed\n");
-        return {};
+        return;
     }
     Codegen::RedZoneFrameReport report;
     std::vector<Codegen::RedZoneDisplacement> displacements;
-    auto framed = Codegen::FrameRedZoneFunctions(bytes, codeSegments, functions, trampolines, report, displacements, tables, std::getenv("APS5_RELINK_RELOCATE_RED_ZONE") != nullptr, tableSegments);
-    for (const auto& moved : displacements) {
+    Codegen::RedZoneStoreGuards storeGuards;
+    for (const auto& header : headers) if (header.Type == 1) storeGuards.TableSegments.push_back(header);
+    auto framed = Codegen::FrameRedZoneFunctions(bytes, codeSegments, functions, trampolines, report, displacements, tables, true, tableSegments, &storeGuards);
+    for (auto& moved : displacements) {
         if (moved.Offset > bytes.size() || moved.Bytes.size() > bytes.size() - moved.Offset)
             throw Domain::RelinkerException("Red-zone displacement exceeds source image", moved.Offset);
-        std::copy(moved.Bytes.begin(), moved.Bytes.end(), bytes.begin() + static_cast<std::ptrdiff_t>(moved.Offset));
+        const auto original = bytes.begin() + static_cast<std::ptrdiff_t>(moved.Offset);
+        const auto length = moved.Bytes.size();
+        framed.push_back({moved.Offset, moved.Address, length, {original, original + static_cast<std::ptrdiff_t>(length)}, std::move(moved.Bytes), 0, {}, true});
     }
     std::size_t skipped = 0;
     for (const auto& [reason, count] : report.Skipped) skipped += count;
@@ -42,8 +46,10 @@ std::vector<Codegen::RedZoneDisplacement> FrameImageRedZone(std::vector<std::uin
     if (report.Relocated != 0) { std::ostringstream text; text << "Red-zone framing: " << report.Relocated << " leaves the in-place framing refused relocated whole into framed stubs (" << report.RelocatedOperands << " rsp operands moved) in " << label << '\n'; message(text.str()); }
     for (const auto& [reason, count] : report.Skipped) { std::ostringstream text; text << "Red-zone framing: skipped " << count << ": " << reason << " in " << label << '\n'; message(text.str()); }
     for (const auto& [reason, count] : report.NotRelocated) { std::ostringstream text; text << "Red-zone framing: not relocated " << count << ": " << reason << " in " << label << '\n'; message(text.str()); }
+    if (report.Guarded != 0) { std::ostringstream text; text << "Red-zone framing: " << report.Guarded << " leaves that could not be framed or relocated keep rsp lowered past the red zone around their " << report.GuardedStores << " stores (" << report.GuardStubs << " store stubs, " << report.ResolvedJumpTables << " jump tables read, " << report.IslandStubs << " stores too short for a jump reached through padding or through " << report.MovedBlocks << " blocks moved out of the way; " << report.LoweredSites.size() << " stubs of other patches keep rsp lowered) in " << label << '\n'; message(text.str()); }
+    for (auto& site : trampolines)
+        if (std::find(report.LoweredSites.begin(), report.LoweredSites.end(), site.Address) != report.LoweredSites.end()) Codegen::LowerRspAroundStub(site);
     trampolines.insert(trampolines.end(), std::make_move_iterator(framed.begin()), std::make_move_iterator(framed.end()));
-    return displacements;
 }
 
 std::vector<std::uint8_t> RedZoneCoverageRecord(const RedZoneCoverage& coverage) {

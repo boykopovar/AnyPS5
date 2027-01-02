@@ -60,6 +60,7 @@ void APS5_VABI WKPageSetUseFixedLayout(const void* pageRef, bool fixed) {
     if (page->useFixedLayout == fixed) return;
     page->useFixedLayout = fixed;
     if (!fixed) page->fixedLayoutSize = NKWebKit::SizeValue{0.0, 0.0};
+    if (page->loader) page->loader->UseFixedLayoutDidChange();
 }
 
 NKWebKit::SizeValue APS5_VABI WKPageFixedLayoutSize(const void* pageRef) {

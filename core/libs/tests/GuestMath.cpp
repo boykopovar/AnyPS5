@@ -3907,6 +3907,88 @@ static void CheckLog10fLog2fConsoleBits() {
     }
 }
 
+static void CheckBinaryExpScaling() {
+    const RestoreFloatingPointState saved;
+    auto check = []<typename T>(auto exponential, auto versionedScale, T one) {
+        using Bits = std::conditional_t<sizeof(T) == 4, std::uint32_t, std::uint64_t>;
+        constexpr auto minimum = std::numeric_limits<T>::min_exponent - std::numeric_limits<T>::digits;
+        constexpr auto maximum = std::numeric_limits<T>::max_exponent;
+        constexpr auto infinity = std::numeric_limits<T>::infinity();
+        auto run = [&](T x, T multiplier, std::int64_t offset, short kind, T expected, unsigned flags) {
+            asm volatile("fnclex");
+            const auto initial = (_mm_getcsr() & ~0x3fu) | 4u;
+            _mm_setcsr(initial);
+            errno = 37;
+            const auto result = exponential(&x, multiplier, offset);
+            Require(result == kind && std::bit_cast<Bits>(x) == std::bit_cast<Bits>(expected));
+            Require(_mm_getcsr() == (initial | flags));
+            Require((X87StatusWord() & 0x3fu) == flags);
+            Require(errno == (flags ? ERANGE : 37));
+        };
+        Require(std::fesetround(FE_TONEAREST) == 0);
+        const auto boundary = std::bit_cast<Bits>(std::numeric_limits<T>::epsilon() / 4);
+        for (Bits input : {static_cast<Bits>(boundary - 1), boundary, static_cast<Bits>(boundary + 1)}) {
+            for (auto initial : {0x1f84u, 0x9fc4u}) {
+                auto value = std::bit_cast<T>(input);
+                asm volatile("fnclex");
+                _mm_setcsr(initial);
+                errno = 37;
+                const auto kind = exponential(&value, std::numeric_limits<T>::denorm_min(), 0);
+                const bool multiply = input >= boundary;
+                const bool flushed = multiply && initial == 0x9fc4u;
+                const unsigned expected = flushed ? 0x30u : multiply ? 0x22u : 0x20u;
+                Require(_mm_getcsr() == (initial | expected));
+                Require((X87StatusWord() & 0x3fu) == (flushed ? 0x30u : 0u));
+                Require(errno == (flushed ? ERANGE : 37) && kind == (flushed ? 0 : -1));
+                Require(std::bit_cast<Bits>(value) == (flushed ? 0u : 1u));
+            }
+        }
+        for (auto mode : {FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO}) {
+            Require(std::fesetround(mode) == 0);
+            for (auto flush : {0u, 0x8040u}) {
+                _mm_setcsr((_mm_getcsr() & ~0x8040u) | flush);
+                for (auto y : {one, -one}) {
+                    const T zero = std::copysign(T(0), y);
+                    const T tiny = std::copysign(std::numeric_limits<T>::denorm_min(), y);
+                    const bool away = y > 0 ? mode == FE_UPWARD : mode == FE_DOWNWARD;
+                    run(0, y, maximum, 1, std::copysign(infinity, y), 0x28);
+                    run(0, y, minimum - 2, 0, zero, 0x30);
+                    run(0, y, minimum - 1, away ? -1 : 0, away ? tiny : zero, away ? 0u : 0x30u);
+                    run(0, y, minimum, -1, tiny, 0);
+                    run(0, tiny, -minimum, -1, y, 0);
+                    T scaled = y;
+                    Require(versionedScale(&scaled, minimum - 1) == 0);
+                    Require(std::bit_cast<Bits>(scaled) == std::bit_cast<Bits>(zero));
+                }
+                if (!flush) {
+                    const auto tiny = std::numeric_limits<T>::denorm_min();
+                    for (auto x : {T(-30000), -infinity, infinity, T(30000)}) {
+                        const unsigned flags = x == T(30000) ? 0x28u : 0u;
+                        asm volatile("fnclex");
+                        const auto initial = (_mm_getcsr() & ~0x3fu) | 4u;
+                        _mm_setcsr(initial);
+                        errno = 37;
+                        auto value = x;
+                        const auto kind = exponential(&value, tiny, 0);
+                        Require(kind == (x > 0) && value == (x > 0 ? infinity : T(0)));
+                        Require(_mm_getcsr() == (initial | flags | 2u));
+                        Require((X87StatusWord() & 0x3fu) == flags && errno == (flags ? ERANGE : 37));
+                    }
+                }
+                for (int step = 0; step <= 3; ++step) {
+                    const bool wraps = step < 3;
+                    run(2, one, std::numeric_limits<std::int64_t>::max() - step, wraps ? 0 : 1,
+                        wraps ? T(0) : infinity, wraps ? 0x30u : 0x28u);
+                    run(-2, one, std::numeric_limits<std::int64_t>::min() + step, wraps ? 1 : 0,
+                        wraps ? infinity : T(0), wraps ? 0x28u : 0x30u);
+                }
+            }
+        }
+    };
+    check(_Exp_nid_postfix, _ZNSt8__sce_v27_DscaleEPdl_nid_postfix, 1.0);
+    check(_FExp_nid_postfix, _ZNSt8__sce_v28_FDscaleEPfl_nid_postfix, 1.0f);
+}
+
 static void CheckScaledHyperbolic() {
     const int rounding = std::fegetround();
     Require(std::fesetround(FE_TONEAREST) == 0);
@@ -6716,6 +6798,7 @@ int main() {
     CheckExp2fConsoleBits();
     CheckAsinhfMsunBoundaries();
     CheckScaledCosineBits();
+    CheckBinaryExpScaling();
     CheckScaledHyperbolic();
     CheckScaledSineBits();
     CheckLog10fLog2fConsoleBits();

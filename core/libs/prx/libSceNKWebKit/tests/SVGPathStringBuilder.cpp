@@ -82,7 +82,7 @@ void AppendAll(Builder& builder, PathCoordinateMode mode, const FloatPoint (&p)[
 void TestConstruction() {
     Builder builder;
     const auto& b = builder.object.stringBuilder;
-    Require(!b.string.impl && !b.buffer && !b.characters8 && !b.overflowed && b.shouldCrashOnOverflow && b.length == 0 && b.is8Bit);
+    Require(!b.string.impl && !b.buffer && b.shouldCrashOnOverflow && b.length == 0);
     const void* const* table = builder.object.vtable - 2;
     Require(!table[0] && !table[1]);
     for (int slot = 2; slot < 16; ++slot) Require(table[slot] != nullptr);

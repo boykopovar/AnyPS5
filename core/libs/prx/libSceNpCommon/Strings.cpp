@@ -11,6 +11,7 @@
 #include <exception>
 #include <string>
 #include <string_view>
+#include <vector>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
 
@@ -79,13 +80,19 @@ int DecodeLastBlock(const char* src, std::size_t length, const std::array<std::i
 int Base64Decode(const char* src, std::size_t length, std::uint8_t* dst, std::size_t capacity,
     const std::array<std::int8_t, 256>& table, bool padded) {
     if (padded && (length & 3) != 0) return NP_ERROR_INVALID_FORMAT;
+    std::string input(length, '\0');
+    if (length != 0 && !GuestCopyIn_nid_no_patch(input.data(), src, length)) return NP_ERROR_INVALID_ARGUMENT;
+    const char* cursor = input.data();
+    std::size_t remaining = length;
+    std::vector<std::uint8_t> output;
+    if (dst != nullptr) output.reserve((length / 4 + 1) * 3);
     int decoded = 0;
     const auto* t = table.data();
-    while (length > 4) {
-        const int v0 = t[static_cast<unsigned char>(src[0])];
-        const int v1 = t[static_cast<unsigned char>(src[1])];
-        const int v2 = t[static_cast<unsigned char>(src[2])];
-        const int v3 = t[static_cast<unsigned char>(src[3])];
+    while (remaining > 4) {
+        const int v0 = t[static_cast<unsigned char>(cursor[0])];
+        const int v1 = t[static_cast<unsigned char>(cursor[1])];
+        const int v2 = t[static_cast<unsigned char>(cursor[2])];
+        const int v3 = t[static_cast<unsigned char>(cursor[3])];
         if ((v0 | v1 | v2 | v3) < 0) return NP_ERROR_INVALID_CHARACTER;
         if (dst != nullptr) {
             if (capacity < 3) return NP_ERROR_INVALID_FORMAT;
@@ -93,46 +100,53 @@ int Base64Decode(const char* src, std::size_t length, std::uint8_t* dst, std::si
             const std::uint32_t bits = (static_cast<std::uint32_t>(v0) << 18)
                 | (static_cast<std::uint32_t>(v1) << 12) | (static_cast<std::uint32_t>(v2) << 6)
                 | static_cast<std::uint32_t>(v3);
-            *dst++ = static_cast<std::uint8_t>(bits >> 16);
-            *dst++ = static_cast<std::uint8_t>(bits >> 8);
-            *dst++ = static_cast<std::uint8_t>(bits);
+            output.push_back(static_cast<std::uint8_t>(bits >> 16));
+            output.push_back(static_cast<std::uint8_t>(bits >> 8));
+            output.push_back(static_cast<std::uint8_t>(bits));
         }
         decoded += 3;
-        src += 4;
-        length -= 4;
+        cursor += 4;
+        remaining -= 4;
     }
-    if (padded && length != 4) return NP_ERROR_INVALID_FORMAT;
+    if (padded && remaining != 4) return NP_ERROR_INVALID_FORMAT;
     Base64Block block {};
-    const int result = DecodeLastBlock(src, length, table, &block);
+    const int result = DecodeLastBlock(cursor, remaining, table, &block);
     if (result < 0) return result;
     if (dst != nullptr) {
         if (capacity < static_cast<std::size_t>(block.bytes)) return NP_ERROR_INVALID_FORMAT;
-        for (int i = 0; i < block.bytes; ++i) dst[i] = static_cast<std::uint8_t>(block.bits >> (16 - 8 * i));
+        for (int i = 0; i < block.bytes; ++i) output.push_back(static_cast<std::uint8_t>(block.bits >> (16 - 8 * i)));
+        if (!output.empty() && !GuestCopyOut_nid_no_patch(dst, output.data(), output.size())) return NP_ERROR_INVALID_ARGUMENT;
     }
     return decoded + block.bytes;
 }
 
 int Base64Encode(const std::uint8_t* src, char* dst, std::size_t length, const char* alphabet, bool padded) {
-    char* out = dst;
-    for (; length >= 3; length -= 3, src += 3, out += 4) {
-        const std::uint32_t bits = (static_cast<std::uint32_t>(src[0]) << 16)
-            | (static_cast<std::uint32_t>(src[1]) << 8) | static_cast<std::uint32_t>(src[2]);
-        out[0] = alphabet[(bits >> 18) & 0x3F];
-        out[1] = alphabet[(bits >> 12) & 0x3F];
-        out[2] = alphabet[(bits >> 6) & 0x3F];
-        out[3] = alphabet[bits & 0x3F];
+    std::vector<std::uint8_t> input(length);
+    if (length != 0 && !GuestCopyIn_nid_no_patch(input.data(), src, length)) return NP_ERROR_INVALID_ARGUMENT;
+    std::string output;
+    output.reserve((length / 3 + 1) * 4);
+    const std::uint8_t* cursor = input.data();
+    std::size_t remaining = length;
+    for (; remaining >= 3; remaining -= 3, cursor += 3) {
+        const std::uint32_t bits = (static_cast<std::uint32_t>(cursor[0]) << 16)
+            | (static_cast<std::uint32_t>(cursor[1]) << 8) | static_cast<std::uint32_t>(cursor[2]);
+        output.push_back(alphabet[(bits >> 18) & 0x3F]);
+        output.push_back(alphabet[(bits >> 12) & 0x3F]);
+        output.push_back(alphabet[(bits >> 6) & 0x3F]);
+        output.push_back(alphabet[bits & 0x3F]);
     }
-    if (length != 0) {
-        const std::uint32_t bits = (src[0] << 16) | (length == 2 ? src[1] << 8 : 0);
-        *out++ = alphabet[(bits >> 18) & 0x3F];
-        *out++ = alphabet[(bits >> 12) & 0x3F];
-        if (length == 2) *out++ = alphabet[(bits >> 6) & 0x3F];
+    if (remaining != 0) {
+        const std::uint32_t bits = (cursor[0] << 16) | (remaining == 2 ? cursor[1] << 8 : 0);
+        output.push_back(alphabet[(bits >> 18) & 0x3F]);
+        output.push_back(alphabet[(bits >> 12) & 0x3F]);
+        if (remaining == 2) output.push_back(alphabet[(bits >> 6) & 0x3F]);
         if (padded) {
-            if (length == 1) *out++ = BASE64_PAD;
-            *out++ = BASE64_PAD;
+            if (remaining == 1) output.push_back(BASE64_PAD);
+            output.push_back(BASE64_PAD);
         }
     }
-    return static_cast<int>(out - dst);
+    if (!output.empty() && !GuestCopyOut_nid_no_patch(dst, output.data(), output.size())) return NP_ERROR_INVALID_ARGUMENT;
+    return static_cast<int>(output.size());
 }
 
 bool IsAsciiAlnum(char c) {
@@ -317,12 +331,13 @@ char PlusSign(bool positive, std::uint32_t flags) {
 }
 
 template <typename Parse>
-int ParseInteger(const char* str, std::size_t* parsedLength, Parse parse, bool* saturated) {
+int ParseInteger(const char* str, std::size_t* parsedLength, Parse parse, bool* saturated, bool truncated) {
     char* end = nullptr;
     parse(str, &end);
     if (end == str) return NP_ERROR_OUT_OF_RANGE;
     if (*saturated && errno == ERANGE) return NP_ERROR_OUT_OF_RANGE;
     const std::size_t length = static_cast<std::size_t>(end - str);
+    if (truncated && length == std::strlen(str)) return NP_ERROR_INVALID_ARGUMENT;
     if (parsedLength != nullptr && !GuestCopyOut_nid_no_patch(parsedLength, &length, sizeof(length))) return NP_ERROR_INVALID_ARGUMENT;
     return 0;
 }
@@ -517,6 +532,50 @@ bool ReadGuestText(const char* text, std::string& host) {
     }
 }
 
+bool ReadGuestNumericText(const char* text, std::string& host, bool& truncated) {
+    host.clear();
+    truncated = false;
+    if (text == nullptr) return false;
+    constexpr std::size_t Chunk = 64;
+    char chunk[Chunk];
+    const auto base = reinterpret_cast<std::uintptr_t>(text);
+    bool leading = true;
+    for (std::size_t offset = 0;;) {
+        if (offset > UINTPTR_MAX - base) return false;
+        const auto address = base + offset;
+        const std::size_t count = std::min(Chunk, std::size_t{4096} - address % 4096);
+        if (!GuestCopyIn_nid_no_patch(chunk, reinterpret_cast<const void*>(address), count)) {
+            if (host.empty()) return false;
+            truncated = true;
+            return true;
+        }
+        std::size_t used = 0;
+        for (; used < count; ++used) {
+            const auto c = static_cast<unsigned char>(chunk[used]);
+            if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f') {
+                if (!leading) break;
+                continue;
+            }
+            if (c == '+' || c == '-') {
+                if (!leading) break;
+                leading = false;
+                continue;
+            }
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))) break;
+            leading = false;
+        }
+        try {
+            host.append(chunk, used);
+        } catch (const std::exception&) {
+            host.clear();
+            return false;
+        }
+        if (used != count) return true;
+        if (count > SIZE_MAX - offset) return false;
+        offset += count;
+    }
+}
+
 bool HostUtf8StringValid(const char* text, std::size_t size) {
     const char* const end = text + size;
     for (const char* p = text; p < end;) {
@@ -671,12 +730,15 @@ int APS5_VABI sceNpInt64ToStr(char* buf, std::size_t size, std::int64_t value, s
 }
 
 int APS5_VABI sceNpStrToInt32(const char* str, std::int32_t* value, int base, std::size_t* parsedLength) {
+    std::string text;
+    bool truncated = false;
+    if (!ReadGuestNumericText(str, text, truncated)) return NP_ERROR_INVALID_ARGUMENT;
     long long parsed = 0;
     bool saturated = false;
-    const int result = ParseInteger(str, parsedLength, [&](const char* s, char** end) {
+    const int result = ParseInteger(text.c_str(), parsedLength, [&](const char* s, char** end) {
         parsed = std::strtoll(s, end, base);
         saturated = parsed == LLONG_MIN || parsed == LLONG_MAX;
-    }, &saturated);
+    }, &saturated, truncated);
     if (result < 0) return result;
     if (parsed != static_cast<std::int32_t>(parsed)) return NP_ERROR_OUT_OF_RANGE;
     const auto narrowed = static_cast<std::int32_t>(parsed);
@@ -685,12 +747,15 @@ int APS5_VABI sceNpStrToInt32(const char* str, std::int32_t* value, int base, st
 }
 
 int APS5_VABI sceNpStrToInt64(const char* str, std::int64_t* value, int base, std::size_t* parsedLength) {
+    std::string text;
+    bool truncated = false;
+    if (!ReadGuestNumericText(str, text, truncated)) return NP_ERROR_INVALID_ARGUMENT;
     long long parsed = 0;
     bool saturated = false;
-    const int result = ParseInteger(str, parsedLength, [&](const char* s, char** end) {
+    const int result = ParseInteger(text.c_str(), parsedLength, [&](const char* s, char** end) {
         parsed = std::strtoll(s, end, base);
         saturated = parsed == LLONG_MIN || parsed == LLONG_MAX;
-    }, &saturated);
+    }, &saturated, truncated);
     if (result < 0) return result;
     const std::int64_t wide = parsed;
     if (!GuestCopyOut_nid_no_patch(value, &wide, sizeof(wide))) return NP_ERROR_INVALID_ARGUMENT;
@@ -698,12 +763,15 @@ int APS5_VABI sceNpStrToInt64(const char* str, std::int64_t* value, int base, st
 }
 
 int APS5_VABI sceNpStrToUInt32(const char* str, std::uint32_t* value, int base, std::size_t* parsedLength) {
+    std::string text;
+    bool truncated = false;
+    if (!ReadGuestNumericText(str, text, truncated)) return NP_ERROR_INVALID_ARGUMENT;
     unsigned long long parsed = 0;
     bool saturated = false;
-    const int result = ParseInteger(str, parsedLength, [&](const char* s, char** end) {
+    const int result = ParseInteger(text.c_str(), parsedLength, [&](const char* s, char** end) {
         parsed = std::strtoull(s, end, base);
         saturated = parsed == ULLONG_MAX;
-    }, &saturated);
+    }, &saturated, truncated);
     if (result < 0) return result;
     if ((parsed >> 32) != 0) return NP_ERROR_OUT_OF_RANGE;
     const auto narrowed = static_cast<std::uint32_t>(parsed);
@@ -712,12 +780,15 @@ int APS5_VABI sceNpStrToUInt32(const char* str, std::uint32_t* value, int base, 
 }
 
 int APS5_VABI sceNpStrToUInt64(const char* str, std::uint64_t* value, int base, std::size_t* parsedLength) {
+    std::string text;
+    bool truncated = false;
+    if (!ReadGuestNumericText(str, text, truncated)) return NP_ERROR_INVALID_ARGUMENT;
     unsigned long long parsed = 0;
     bool saturated = false;
-    const int result = ParseInteger(str, parsedLength, [&](const char* s, char** end) {
+    const int result = ParseInteger(text.c_str(), parsedLength, [&](const char* s, char** end) {
         parsed = std::strtoull(s, end, base);
         saturated = parsed == ULLONG_MAX;
-    }, &saturated);
+    }, &saturated, truncated);
     if (result < 0) return result;
     const std::uint64_t wide = parsed;
     if (!GuestCopyOut_nid_no_patch(value, &wide, sizeof(wide))) return NP_ERROR_INVALID_ARGUMENT;
@@ -766,7 +837,10 @@ int APS5_VABI sceNpStrcpyToBuf(char* dst, std::size_t size, const char* src) {
 }
 
 int APS5_VABI sceNpStrncpyToBuf(char* dst, std::size_t size, const char* src, std::size_t maxLength) {
-    if (src == nullptr && maxLength == 0) return CopyToBuffer(dst, size, "", 0);
+    if (src == nullptr && maxLength == 0) {
+        if (size > 1) GuestFault_nid_no_patch(__func__);
+        return CopyToBuffer(dst, size, "", 0);
+    }
     if (src == nullptr) return NP_UTIL_ERROR_INVALID_ARGUMENT;
     if (size == 0) return NP_ERROR_BUFFER_TOO_SMALL;
     const std::size_t window = std::min(maxLength, size);
@@ -989,32 +1063,32 @@ int APS5_VABI sceNpUtilJsonGetOneChar(char* dst, std::size_t dstSize, const char
     std::array<char, JSON_SURROGATE_PAIR_LENGTH> sourceBuffer{};
     const std::size_t fetch = std::min<std::size_t>(srcLength, JSON_SURROGATE_PAIR_LENGTH);
     if (!GuestCopyIn_nid_no_patch(sourceBuffer.data(), src, fetch)) return NP_UTIL_ERROR_INVALID_ARGUMENT;
-    src = sourceBuffer.data();
+    const char* source = sourceBuffer.data();
     std::size_t decoded = 1;
     std::size_t used = 1;
     int status = 0;
     char encoded[4] = {};
-    const auto lead = static_cast<unsigned char>(src[0]);
+    const auto lead = static_cast<unsigned char>(source[0]);
     if (lead == '\\') {
         used = 2;
         if (srcLength < 2) {
             status = NP_UTIL_ERROR_BUFFER_TOO_SMALL;
-        } else if (const char simple = JsonShortUnescape(src[1])) {
+        } else if (const char simple = JsonShortUnescape(source[1])) {
             encoded[0] = simple;
-        } else if (src[1] != 'u') {
+        } else if (source[1] != 'u') {
             used = 1;
             encoded[0] = '\\';
         } else {
             used = JSON_UNICODE_ESCAPE_LENGTH;
             std::uint32_t unit = 0;
-            if (srcLength < JSON_UNICODE_ESCAPE_LENGTH || ParseUtf16Unit(src + 2, &unit) < 0) {
+            if (srcLength < JSON_UNICODE_ESCAPE_LENGTH || ParseUtf16Unit(source + 2, &unit) < 0) {
                 status = NP_UTIL_ERROR_BUFFER_TOO_SMALL;
             } else if ((unit & SURROGATE_MASK) != HIGH_SURROGATE) {
                 decoded = EncodeUtf8(unit, encoded);
             } else {
                 used = JSON_SURROGATE_PAIR_LENGTH;
                 std::uint32_t low = 0;
-                if (srcLength < JSON_SURROGATE_PAIR_LENGTH || src[6] != '\\' || src[7] != 'u' || ParseUtf16Unit(src + 8, &low) < 0
+                if (srcLength < JSON_SURROGATE_PAIR_LENGTH || source[6] != '\\' || source[7] != 'u' || ParseUtf16Unit(source + 8, &low) < 0
                     || (low & SURROGATE_MASK) != LOW_SURROGATE) {
                     status = NP_UTIL_ERROR_BUFFER_TOO_SMALL;
                 } else {
@@ -1026,12 +1100,12 @@ int APS5_VABI sceNpUtilJsonGetOneChar(char* dst, std::size_t dstSize, const char
         decoded = 0;
         used = length;
         status = NP_UTIL_ERROR_BUFFER_TOO_SMALL;
-    } else if (length != 0 && IsValidSequence(src, length)) {
+    } else if (length != 0 && IsValidSequence(source, length)) {
         decoded = length;
         used = length;
-        std::memcpy(encoded, src, length);
+        std::memcpy(encoded, source, length);
     } else {
-        encoded[0] = src[0];
+        encoded[0] = source[0];
     }
     if (status == 0 && dst != nullptr && dstSize < decoded) status = NP_UTIL_ERROR_BUFFER_TOO_SMALL;
     if (status == 0 && dst != nullptr && !GuestCopyOut_nid_no_patch(dst, encoded, decoded)) return NP_UTIL_ERROR_INVALID_ARGUMENT;
@@ -1363,8 +1437,10 @@ bool APS5_VABI _sceNpMsgPackStrUtilIsValidUtf8String(const char* text) {
 
 int APS5_VABI sceNpUtilNumChars(const char* text) {
     if (text == nullptr) return NP_UTIL_ERROR_INVALID_ARGUMENT;
+    std::string input;
+    if (!ReadGuestText(text, input)) return NP_UTIL_ERROR_INVALID_ARGUMENT;
     std::size_t count = 0;
-    for (const char* p = text; *p != '\0';) {
+    for (const char* p = input.c_str(); *p != '\0';) {
         const auto lead = static_cast<unsigned char>(*p);
         std::size_t length = 1;
         if (lead < 0x80) {
@@ -1391,11 +1467,11 @@ int APS5_VABI sceNpJwsHs256GetEncodeSize(std::uint32_t payloadSize, std::uint32_
 
 int APS5_VABI sceNpXmlParseInit(void* context, void* arg2, void* arg3, void* arg4) {
     if (context == nullptr) return NP_UTIL_ERROR_INVALID_ARGUMENT;
-    auto* parser = static_cast<char*>(context);
-    std::memset(parser + 8, 0, 0x248);
-    *reinterpret_cast<void**>(parser) = arg2;
-    *reinterpret_cast<void**>(parser + 0x250) = arg3;
-    *reinterpret_cast<void**>(parser + 0x258) = arg4;
+    std::array<std::uint8_t, 0x260> parser{};
+    std::memcpy(parser.data(), &arg2, sizeof(arg2));
+    std::memcpy(parser.data() + 0x250, &arg3, sizeof(arg3));
+    std::memcpy(parser.data() + 0x258, &arg4, sizeof(arg4));
+    if (!GuestCopyOut_nid_no_patch(context, parser.data(), parser.size())) return NP_UTIL_ERROR_INVALID_ARGUMENT;
     return 0;
 }
 

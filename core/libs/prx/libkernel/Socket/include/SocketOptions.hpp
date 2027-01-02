@@ -27,6 +27,7 @@ struct SocketOptionState {
     LingerValue udpLinger;
 #endif
     int reportedError = 0;
+    int keptError = 0;
     bool nonblocking = false;
     bool noSignal = false;
     std::int64_t sendTimeout = 0;
@@ -36,6 +37,7 @@ struct SocketOptionState {
     int sendLowWater = 0;
     int receiveLowWater = 0;
     int ipTimeToLive = 64;
+    bool ipDontFrag = false;
     int ipTypeOfService = 0;
     int multicastTimeToLive = 1;
     bool multicastLoop = true;
@@ -46,14 +48,14 @@ struct SocketOptionState {
     int keptFlags = 0;
     int tcpFlags = 0;
     int ipReceiveOptions = 0;
-    std::uint32_t multicastInterface = 0;
+    std::uint32_t multicastInterfaceIndex = 0;
     std::vector<std::uint64_t> memberships;
 };
 
 bool NativeListening(std::uintptr_t native, bool& listening);
 int SendBufferSize(SocketOptionState& state, int family, int type);
 int SetSocketLevelOption(std::uintptr_t native, SocketOptionState& state, int family, int type, int option, const void* value, std::uint32_t length);
-int GetSocketLevelOption(std::uintptr_t native, SocketOptionState& state, int family, int type, int option, void* value, std::uint32_t* length);
+int GetSocketLevelOption(std::uintptr_t native, SocketOptionState& state, int family, int type, int option, void* value, std::uint32_t* length, bool mayLoseReset = false);
 int SetTcpLevelOption(std::uintptr_t native, SocketOptionState& state, bool tcp, int option, const void* value, std::uint32_t length);
 int GetTcpLevelOption(std::uintptr_t native, SocketOptionState& state, bool tcp, int option, void* value, std::uint32_t* length);
 int SetIpLevelOption(std::uintptr_t native, SocketOptionState& state, bool ipv4, bool datagram, int option, const void* value, std::uint32_t length);

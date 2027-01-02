@@ -211,7 +211,7 @@ std::array<IrU32, 2> TranslationContext::flushTinyLdexpF64(const std::array<IrU3
     return {IrU32(ir.Select(tiny, ir.Constant(0u), result[0].Value())), IrU32(ir.Select(tiny, sign, result[1].Value()))};
 }
 
-bool TranslationContext::float64Unary(const RdnaInstruction& inst, IrOpcode opcode) {
+bool TranslationContext::float64Unary(const RdnaInstruction& inst, IrOpcode opcode, bool clampInfinity) {
     const bool ldexp = opcode == IrOpcode::FPLdexp64;
     const bool transcendental = opcode == IrOpcode::FPRcp64 || opcode == IrOpcode::FPRsq64 || opcode == IrOpcode::FPSqrt64;
     const bool flushesInput = ldexp || transcendental || opcode == IrOpcode::FPFloor64 || opcode == IrOpcode::FPCeil64 || opcode == IrOpcode::FPFract64 || opcode == IrOpcode::FPFrexpMant64;
@@ -222,6 +222,11 @@ bool TranslationContext::float64Unary(const RdnaInstruction& inst, IrOpcode opco
     if (opcode == IrOpcode::FPFract64 || transcendental) words = flushF64Bits(words, 0x80u);
     if (ldexp) words = flushTinyLdexpF64(bits, *exponent, words);
     if (opcode == IrOpcode::FPFract64 && floatRoundMode(2u) != 0u) words = roundFractF64(bits, words, floatRoundMode(2u));
+    if (clampInfinity) {
+        const IrU1 infinite(ir.LogicalAnd(ir.IEqual(ir.BitwiseAnd(words[1].Value(), ir.Constant(0x7fffffffu)), ir.Constant(0x7ff00000u)), ir.IEqual(words[0].Value(), ir.Constant(0u))));
+        const IrU32 largest(ir.BitwiseOr(ir.BitwiseAnd(words[1].Value(), ir.Constant(0x80000000u)), ir.Constant(0x7fefffffu)));
+        words = {IrU32(ir.Select(infinite.Value(), ir.Constant(0xffffffffu), words[0].Value())), IrU32(ir.Select(infinite.Value(), largest.Value(), words[1].Value()))};
+    }
     const IrU32 magnitude(ir.BitwiseAnd(bits[1].Value(), ir.Constant(0x7fffffffu)));
     const IrU1 nan(ir.LogicalOr(ir.UGreaterThan(magnitude.Value(), ir.Constant(0x7ff00000u)),
         ir.LogicalAnd(ir.IEqual(magnitude.Value(), ir.Constant(0x7ff00000u)), ir.INotEqual(bits[0].Value(), ir.Constant(0u)))));

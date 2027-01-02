@@ -482,6 +482,40 @@ class MainTests(unittest.TestCase):
                 self.assertEqual((code, calls), (2, []))
                 self.assertIn("#7 is not an open pull request to main", err)
 
+    def test_explain_retries_stale_checks_and_rechecks_state_and_base(self):
+        def reply(oid, **fields):
+            resource = {**node(checks=[("conventions", "completed", "failure")]), "headRefOid": "new",
+                        "state": "OPEN", "baseRefName": "release", **fields}
+            resource["commits"]["nodes"][0]["commit"]["oid"] = oid
+            return json.dumps({"data": {"resource": resource}})
+
+        for fields in ({}, {"state": "CLOSED"}, {"baseRefName": "main"}):
+            replies = [reply("old"), reply("new", **fields)]
+            with self.subTest(fields=fields), patch("pr_ready.pr_labels.gh", side_effect=replies) as gh:
+                result = pr_ready.fetch_one("o/r", 7, "release")
+                if fields:
+                    self.assertIsNone(result)
+                else:
+                    self.assertEqual(pr_ready.blockers(result), ["failing: conventions"])
+                self.assertEqual(gh.call_args_list[0], gh.call_args_list[1])
+
+    def test_persistent_mismatches_are_capped_in_contributor_lookups(self):
+        stale = {**node(), "headRefOid": "new", "state": "OPEN", "baseRefName": "main",
+                 "repository": {"nameWithOwner": "o/r"}}
+        stale["commits"]["nodes"][0]["commit"]["oid"] = "old"
+        page = {"nodes": [stale], "pageInfo": {"hasNextPage": False}}
+        for argv, data in ((["--explain", "7"], {"resource": stale}),
+                           (["--author", "alice"], {"user": {"pullRequests": page}})):
+            with (
+                self.subTest(argv=argv),
+                patch("pr_ready.pr_labels.gh", return_value=json.dumps({"data": data})) as gh,
+                patch("pr_ready.pr_labels.repository", return_value="o/r"),
+                contextlib.redirect_stdout(io.StringIO()) as out,
+            ):
+                self.assertEqual(pr_ready.main(argv), 0)
+                self.assertIn(pr_ready.HEAD_CHANGED, out.getvalue())
+                self.assertEqual(gh.call_count, 3)
+
     def test_base_flag_queries_and_reports_custom_target_branch(self):
         calls = []
         code, out, _ = self.run_main(["--base", "AnyKyty"], [node(number=7)], calls)
@@ -660,6 +694,26 @@ class MainTests(unittest.TestCase):
 
 
 class AuthorFetchTests(unittest.TestCase):
+    def test_author_retries_only_pages_with_stale_checks_in_the_requested_repository(self):
+        def reply(nodes, cursor=None):
+            return json.dumps({"data": {"user": {"pullRequests": {
+                "nodes": nodes, "pageInfo": {"hasNextPage": cursor is not None, "endCursor": cursor}
+            }}}})
+
+        fields = {"headRefOid": "new", "repository": {"nameWithOwner": "O/R"}}
+        stale = {**node(), **fields}
+        stale["commits"]["nodes"][0]["commit"]["oid"] = "old"
+        foreign = {**stale, "repository": {"nameWithOwner": "o/other"}}
+        current = {**node(checks=[("conventions", "completed", "failure")]), **fields}
+        current["commits"]["nodes"][0]["commit"]["oid"] = "new"
+        pages = [reply([foreign], "next"), reply([stale], "discard"), reply([current])]
+        with patch("pr_ready.pr_labels.gh", side_effect=pages) as gh:
+            result = pr_ready.fetch_author("o/r", "alice")
+        self.assertEqual([pr["number"] for pr in result], [7])
+        self.assertEqual(pr_ready.blockers(result[0]), ["failing: conventions"])
+        self.assertIn("after=next", gh.call_args_list[1].args)
+        self.assertEqual(gh.call_args_list[1], gh.call_args_list[2])
+
     def test_repeated_pull_number_in_author_pages_is_rejected(self):
         matching = {"repository": {"nameWithOwner": "owner/repo"}, **node()}
         replies = [

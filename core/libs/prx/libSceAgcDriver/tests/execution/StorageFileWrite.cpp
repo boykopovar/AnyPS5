@@ -14,6 +14,7 @@
 #include <array>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -320,6 +321,11 @@ void CheckShutdownAndGuard() {
 }
 
 int main() {
+#ifdef _WIN32
+    _putenv_s("APS5_NO_IDLE_STORE", "1");
+#else
+    setenv("APS5_NO_IDLE_STORE", "1", 1);
+#endif
     try {
         {
             const auto device = OpenVulkanTestDevice();

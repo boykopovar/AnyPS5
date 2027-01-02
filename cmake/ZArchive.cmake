@@ -11,8 +11,19 @@ add_subdirectory(${CMAKE_SOURCE_DIR}/3rdparty/zstd/build/cmake ${CMAKE_BINARY_DI
 set_target_properties(libzstd_static PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 set(ZARCHIVE_SOURCE_DIR ${CMAKE_SOURCE_DIR}/3rdparty/ZArchive)
+set(ZARCHIVE_PATCHED_DIR ${CMAKE_BINARY_DIR}/zarchive)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${ZARCHIVE_SOURCE_DIR}/src/zarchivereader.cpp)
+file(READ ${ZARCHIVE_SOURCE_DIR}/src/zarchivereader.cpp zarchiveReader)
+set(zarchiveOldNameLength "nameLength |= ((uint16_t)nameTable[nameOffset] << 7);")
+set(zarchiveNewNameLength "nameLength |= ((uint16_t)nameTable[nameOffset + 1] << 7);")
+string(FIND "${zarchiveReader}" "${zarchiveOldNameLength}" zarchiveNameLengthPosition)
+if(zarchiveNameLengthPosition EQUAL -1)
+    message(FATAL_ERROR "ZArchive name length parsing has changed; review the local long name fix")
+endif()
+string(REPLACE "${zarchiveOldNameLength}" "${zarchiveNewNameLength}" zarchiveReader "${zarchiveReader}")
+file(CONFIGURE OUTPUT ${ZARCHIVE_PATCHED_DIR}/zarchivereader.cpp CONTENT "${zarchiveReader}" @ONLY)
 add_library(zarchive STATIC EXCLUDE_FROM_ALL
-    ${ZARCHIVE_SOURCE_DIR}/src/zarchivereader.cpp
+    ${ZARCHIVE_PATCHED_DIR}/zarchivereader.cpp
     ${ZARCHIVE_SOURCE_DIR}/src/zarchivewriter.cpp
     ${ZARCHIVE_SOURCE_DIR}/src/sha_256.c
 )

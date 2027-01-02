@@ -3,6 +3,7 @@
 
 #include <CairoBackend.h>
 
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -18,8 +19,9 @@ cairo_t* Backend(CairoContext* context) {
 }
 
 template<typename Draw>
-void WithGlyphs(CairoContext* context, const CairoGlyph* glyphs, int numGlyphs, Draw draw) {
+void WithGlyphs(const char* function, CairoContext* context, const CairoGlyph* glyphs, int numGlyphs, Draw draw) {
     if constexpr (sizeof(unsigned long) == sizeof(std::uint64_t)) {
+        static_cast<void>(function);
         static_assert(sizeof(cairo_glyph_t) == sizeof(CairoGlyph));
         static_assert(offsetof(cairo_glyph_t, x) == offsetof(CairoGlyph, x));
         static_assert(offsetof(cairo_glyph_t, y) == offsetof(CairoGlyph, y));
@@ -30,9 +32,15 @@ void WithGlyphs(CairoContext* context, const CairoGlyph* glyphs, int numGlyphs, 
             draw(nullptr, numGlyphs);
             return;
         }
-        std::vector<cairo_glyph_t> host(static_cast<std::size_t>(numGlyphs));
-        for (std::size_t i = 0; i < host.size(); ++i) {
-            host[i] = {static_cast<unsigned long>(glyphs[i].index), glyphs[i].x, glyphs[i].y};
+        const auto count = static_cast<std::size_t>(numGlyphs);
+        std::vector<CairoGlyph> guestGlyphs(count);
+        const int savedErrno = errno;
+        const bool copied = GuestCopyIn_nid_no_patch(guestGlyphs.data(), glyphs, count * sizeof(CairoGlyph));
+        errno = savedErrno;
+        if (!copied) GuestFault_nid_no_patch(function);
+        std::vector<cairo_glyph_t> host(count);
+        for (std::size_t i = 0; i < count; ++i) {
+            host[i] = {static_cast<unsigned long>(guestGlyphs[i].index), guestGlyphs[i].x, guestGlyphs[i].y};
         }
         draw(host.data(), numGlyphs);
     }
@@ -43,13 +51,13 @@ void WithGlyphs(CairoContext* context, const CairoGlyph* glyphs, int numGlyphs, 
 extern "C" {
 
 void APS5_VABI cairo_show_glyphs(CairoContext* context, const CairoGlyph* glyphs, int numGlyphs) {
-    WithGlyphs(context, glyphs, numGlyphs, [context](const cairo_glyph_t* host, int count) {
+    WithGlyphs(__func__, context, glyphs, numGlyphs, [context](const cairo_glyph_t* host, int count) {
         aps5_cairo_show_glyphs(Backend(context), host, count);
     });
 }
 
 void APS5_VABI cairo_glyph_path(CairoContext* context, const CairoGlyph* glyphs, int numGlyphs) {
-    WithGlyphs(context, glyphs, numGlyphs, [context](const cairo_glyph_t* host, int count) {
+    WithGlyphs(__func__, context, glyphs, numGlyphs, [context](const cairo_glyph_t* host, int count) {
         aps5_cairo_glyph_path(Backend(context), host, count);
     });
 }

@@ -241,8 +241,9 @@ int main(int argc, char** argv) {
             std::array<std::uint64_t, Units> generation{};
             generation.fill(before);
             std::array<std::uint8_t, Units> changed{}, cpu{};
-            if (!AgcDriver::GuestMemory::ChangedBlocks(base, PlaneBytes, generation, changed, cpu)) return VulkanTestSkipped;
-            std::printf("unit 2 guest stamp %u CPU stamp %u\n", changed[2], cpu[2]);
+            if (AgcDriver::GuestMemory::ChangedBlocks(base, PlaneBytes, generation, changed, cpu)) {
+                std::printf("unit 2 guest stamp %u CPU stamp %u\n", changed[2], cpu[2]);
+            }
             const auto got = draw(depth, {});
             std::printf("mode %s guest %zu GPU %u expected %u\n", mode.c_str(), inMemory, got, expected);
             Require(inMemory == expected, "guest bytes before draw must contain both ordered writes");
