@@ -98,8 +98,7 @@ int APS5_VABI cpuset_getaffinity_nid_postfix(int level, int which, std::int64_t 
         affinity = cpusetAffinity();
         break;
     case LevelWhich:
-        if (which == WhichIrq) NotImplemented_nid_no_patch("cpuset_getaffinity of an interrupt");
-        if (which == WhichDomain) NotImplemented_nid_no_patch("cpuset_getaffinity of a memory domain");
+        if (which == WhichIrq || which == WhichDomain) return fail(GuestEinval);
         if (which == WhichProcess) affinity = LiveGuestThreadsAffinity();
         else if (which == WhichCpuset) affinity = cpusetAffinity();
         break;
@@ -176,8 +175,7 @@ int APS5_VABI cpuset_setaffinity_nid_postfix(int level, int which, std::int64_t 
         case WhichIrq:
         case WhichInterruptHandler:
         case WhichInterruptThread:
-            NotImplemented_nid_no_patch("cpuset_setaffinity of an interrupt");
-            break;
+            return fail(GuestEinval);
         default:
             return fail(GuestEinval);
         }
