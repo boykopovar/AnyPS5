@@ -545,22 +545,33 @@ void dialogClickTests() {
             const auto& target = keys[1 - focus];
             const auto x = target.x + target.width / 2;
             const auto y = target.y + target.height / 2;
-            const auto hit = [&](int px, int py, std::int64_t time = std::numeric_limits<std::int64_t>::max()) {
+            const auto hit = [&](VkExtent2D size, int px, int py, std::int64_t time = std::numeric_limits<std::int64_t>::max()) {
                 std::size_t index = ModalDialogNoButton;
-                const auto id = AgcDriverHitTestDialog_nid_postfix(px, py, extent.width, extent.height, time, index);
-                require(id == 0 || id == dialog.generation, "hit the wrong dialog");
+                const auto id = AgcDriverHitTestDialog_nid_postfix(px, py, size.width, size.height, time, index);
+                require(id == (index == ModalDialogNoButton ? 0 : dialog.generation), "hit the wrong dialog");
                 return index;
             };
-            require(hit(x, y) == ModalDialogNoButton, "unpresented button accepted a click");
-            AgcDriver::CommitDialogLayout(true);
-            require(hit(x, y) == 1 - focus, "click chose the focused button");
-            require(hit(target.x + target.width, y) == ModalDialogNoButton, "button included the gap");
-            require(hit(x, y, std::numeric_limits<std::int64_t>::min()) == ModalDialogNoButton, "old click answered a new dialog");
-            std::size_t index = ModalDialogNoButton;
-            require(!AgcDriverHitTestDialog_nid_postfix(x, y, extent.width + 1, extent.height, std::numeric_limits<std::int64_t>::max(), index), "resized window accepted stale coordinates");
-            AgcDriver::SystemOverlayLayout(extent);
-            AgcDriver::CommitDialogLayout(false);
-            require(hit(x, y) == ModalDialogNoButton, "discarded frame accepted a click");
+            require(hit(extent, x, y) == ModalDialogNoButton, "unpresented button accepted a click");
+            AgcDriver::CommitDialogLayout(AgcDriver::DialogFrame::Presented);
+            require(hit(extent, x, y) == 1 - focus, "click chose the focused button");
+            require(hit(extent, target.x + target.width, y) == ModalDialogNoButton, "button included the gap");
+            require(hit(extent, x, y, std::numeric_limits<std::int64_t>::min()) == ModalDialogNoButton, "old click answered a new dialog");
+            const VkExtent2D resized{extent.width + 1, extent.height};
+            require(hit(resized, x, y) == ModalDialogNoButton, "resized window accepted stale coordinates");
+            AgcDriver::CommitDialogLayout(AgcDriver::DialogFrame::Dropped);
+            require(hit(extent, x, y) == 1 - focus, "acquire timeout erased visible dialog buttons");
+            AgcDriver::SystemOverlayLayout(resized);
+            AgcDriver::CommitDialogLayout(AgcDriver::DialogFrame::Dropped);
+            require(hit(extent, x, y) == 1 - focus, "dropped layout removed visible buttons");
+            AgcDriver::CommitDialogLayout(AgcDriver::DialogFrame::Presented);
+            require(hit(extent, x, y) == ModalDialogNoButton, "dropped layout leaked into the next frame");
+            require(hit(resized, x, y) == ModalDialogNoButton, "dropped resize was published");
+            AgcDriver::SystemOverlayLayout(resized);
+            AgcDriver::CommitDialogLayout(AgcDriver::DialogFrame::Presented);
+            require(hit(resized, x, y) == 1 - focus, "button did not return on presentation");
+            require(hit(extent, x, y) == ModalDialogNoButton, "old extent still accepted clicks");
+            AgcDriver::CommitDialogLayout(AgcDriver::DialogFrame::Invalid);
+            require(hit(resized, x, y) == ModalDialogNoButton, "invalid surface accepted a click");
             AgcDriverSetSystemDialog_nid_postfix(nullptr);
         }
     }

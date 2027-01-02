@@ -592,15 +592,15 @@ std::optional<OverlayLayout> SystemOverlayLayout(VkExtent2D extent) {
     return layoutDialog(*systemDialog, extent, &pendingDialog);
 }
 
-void CommitDialogLayout(bool presented) {
+void CommitDialogLayout(DialogFrame frame) {
     std::lock_guard lock(systemOverlayMutex);
-    if (presented && pendingDialog.generation != 0) {
+    if (frame == DialogFrame::Presented && pendingDialog.generation != 0) {
         const bool unchanged = presentedDialog.generation == pendingDialog.generation &&
             presentedDialog.extent.width == pendingDialog.extent.width && presentedDialog.extent.height == pendingDialog.extent.height;
         pendingDialog.sinceMs = unchanged ? presentedDialog.sinceMs :
             std::chrono::ceil<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
         presentedDialog = pendingDialog;
-    } else {
+    } else if (frame != DialogFrame::Dropped) {
         presentedDialog = {};
     }
     pendingDialog = {};
