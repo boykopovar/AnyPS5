@@ -2,6 +2,7 @@
 #include "prx/libkernel/File/include/FileFlags.hpp"
 #include "prx/libkernel/File/include/NativeStat.hpp"
 #include "prx/libc/include/AppArchive.hpp"
+#include "prx/libc/include/FileStream.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/HostEntropy.hpp"
 
@@ -152,5 +153,20 @@ void ForgetRandomDevice(int fd) {
     g_descriptors.erase(fd);
     g_nullDescriptors.erase(fd);
 }
+
+}
+
+namespace {
+
+struct RandomStreamRegistration {
+    RandomStreamRegistration() {
+        LibcRegisterRandomDevices_nid_no_patch(&File::IsRandomDevice, [](int fd) { File::RememberRandomDevice(fd, fd); });
+    }
+    ~RandomStreamRegistration() { LibcRegisterRandomDevices_nid_no_patch(nullptr, nullptr); }
+    RandomStreamRegistration(const RandomStreamRegistration&) = delete;
+    RandomStreamRegistration& operator=(const RandomStreamRegistration&) = delete;
+};
+
+const RandomStreamRegistration g_randomStreamRegistration;
 
 }

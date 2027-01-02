@@ -1,0 +1,12 @@
+if(BUILD_TESTING)
+    add_test_executable(guest_random_stream_descriptor_tests ${LIBS_INCLUDE_DIR}/tests/GuestRandomStreamDescriptor.cpp)
+    target_include_directories(guest_random_stream_descriptor_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_random_stream_descriptor_tests PRIVATE libkernel libc)
+    configure_windows_unwind(guest_random_stream_descriptor_tests)
+    add_test(NAME guest_random_stream_descriptor COMMAND guest_random_stream_descriptor_tests guest_random_stream_descriptor.tmp)
+    set_tests_properties(guest_random_stream_descriptor PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_random_stream_descriptor PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
+    endif()
+endif()

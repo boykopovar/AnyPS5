@@ -487,6 +487,7 @@ FileStream* APS5_VABI fdopen_nid_postfix(int descriptor, const char* mode) {
 #endif
         if (!native) return nullptr;
         auto* stream = new (storage.get()) FileStream(native, true, FileStream::Registration::Deferred);
+        if (IsRandomDescriptor_nid_no_patch(descriptor)) stream->MarkRandomDevice();
         stream->Register_nid_no_patch(std::move(preallocatedGate));
         storage.release();
         return stream;
@@ -515,6 +516,22 @@ static int OpenFailure(const std::filesystem::path& path, bool writes, int hostE
     const int error = GuestErrnoFromHost_nid_no_patch(hostError);
     std::error_code status;
     return writes && error == 13 && std::filesystem::is_directory(path, status) ? 21 : error;
+}
+
+static bool (*g_isRandomDescriptor)(int) = nullptr;
+static void (*g_rememberRandomDescriptor)(int) = nullptr;
+
+void LibcRegisterRandomDevices_nid_no_patch(bool (*isRandom)(int), void (*remember)(int)) {
+    g_isRandomDescriptor = isRandom;
+    g_rememberRandomDescriptor = remember;
+}
+
+bool IsRandomDescriptor_nid_no_patch(int descriptor) {
+    return g_isRandomDescriptor && g_isRandomDescriptor(descriptor);
+}
+
+void RememberRandomDescriptor_nid_no_patch(int descriptor) {
+    if (g_rememberRandomDescriptor) g_rememberRandomDescriptor(descriptor);
 }
 
 static void* (*g_beginClosingDescriptor)(int) = nullptr;
