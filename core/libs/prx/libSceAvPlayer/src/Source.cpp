@@ -1364,7 +1364,10 @@ private:
         std::uint8_t* buffer = nullptr;
         if (const auto acquired = acquireBuffer(decoder, epoch, buffer); acquired != Acquire::Buffer) return acquired == Acquire::Stale;
         auto* chroma = buffer + static_cast<std::size_t>(pitch) * alignedHeight;
-        const auto samples = frame.format == AV_PIX_FMT_YUVJ420P ? AV_PIX_FMT_YUV420P : static_cast<AVPixelFormat>(frame.format);
+        auto samples = static_cast<AVPixelFormat>(frame.format);
+        if (samples == AV_PIX_FMT_YUVJ420P) samples = AV_PIX_FMT_YUV420P;
+        else if (samples == AV_PIX_FMT_YUVJ422P) samples = AV_PIX_FMT_YUV422P;
+        else if (samples == AV_PIX_FMT_YUVJ444P) samples = AV_PIX_FMT_YUV444P;
         scaler = sws_getCachedContext(scaler, frame.width, frame.height, samples, frame.width, frame.height, AV_PIX_FMT_NV12, SWS_BILINEAR, nullptr, nullptr, nullptr);
         std::uint8_t* planes[4] = {buffer, chroma, nullptr, nullptr};
         const int strides[4] = {static_cast<int>(pitch), static_cast<int>(pitch), 0, 0};
