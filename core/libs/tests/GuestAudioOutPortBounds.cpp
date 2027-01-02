@@ -56,6 +56,12 @@ void TestPortParameterBounds() {
 
     Require(sceAudioOutOpen(0x10000000, 0, 0, 256, 48000, 8) == invalidFormat);
     Require(sceAudioOutOpen(0x10000000, 0, 0, 256, 48000, 0xFF) == invalidFormat);
+    Require(sceAudioOutOpen(0x10000000, 0, 0, 256, 48000, 0x101) == invalidFormat);
+    Require(sceAudioOutOpen(0x10000000, 0, 0, 256, 48000, 0x1000001) == invalidFormat);
+    Require(sceAudioOutOpen(0x10000000, 0, 0, 256, 48000, 0x80000001) == invalidFormat);
+    const int attributeHandle = sceAudioOutOpen(0x10000000, 0, 0, 256, 48000, 0x10001);
+    Require(attributeHandle > 0);
+    Require(sceAudioOutClose(attributeHandle) == 0);
 }
 
 void TestPortLifecycleAndCapacity() {

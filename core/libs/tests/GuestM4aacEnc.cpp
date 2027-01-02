@@ -1,15 +1,41 @@
 #include "prx/libSceM4aacEnc/libSceM4aacEnc.hpp"
+#include "prx/libSceAjmi/include/InventoryExports.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <exception>
 #include <initializer_list>
 
 namespace {
 
-void ClobberErrno(std::uintptr_t, std::size_t) {
+constexpr std::size_t ClearContextBatchBodyBytes = 56;
+std::uint32_t g_clearContextSidebandBytes = 0;
+std::uintptr_t g_clearContextStatusAddress = 0;
+bool g_captureClearContextBatch = false;
+bool g_clearContextStatusWritten = false;
+
+void ObserveClearContextBatch(std::uintptr_t address, std::size_t bytes) {
+    if (!g_captureClearContextBatch) return;
+    if (bytes == ClearContextBatchBodyBytes && g_clearContextSidebandBytes == 0 && address != 0) {
+        std::uint32_t words[14]{};
+        std::memcpy(words, reinterpret_cast<const void*>(address), sizeof(words));
+        if ((words[0] & 0x1Fu) == 6u && (words[4] & 0x1Fu) == 2u && (words[8] & 0x1Fu) == 3u &&
+            words[9] == 0x2001u && (words[10] & 0x1Fu) == 0x12u) {
+            g_clearContextSidebandBytes = words[11];
+            std::memcpy(&g_clearContextStatusAddress, reinterpret_cast<const void*>(address + 48), sizeof(g_clearContextStatusAddress));
+        }
+    }
+    if (bytes == 8 && g_clearContextStatusAddress != 0 && address == g_clearContextStatusAddress) {
+        g_clearContextStatusWritten = true;
+    }
+}
+
+void ClobberErrno(std::uintptr_t address, std::size_t bytes) {
     errno = 99;
+    ObserveClearContextBatch(address, bytes);
 }
 
 constexpr int32_t ErrorEncoderState = static_cast<int32_t>(0x80A90001u);
@@ -26,6 +52,16 @@ void Require(bool condition, const char* message) {
     if (condition) return;
     std::fprintf(stderr, "M4AACENC: %s\n", message);
     std::abort();
+}
+
+template <typename TFunction>
+bool Throws(TFunction function, const char* message) {
+    try {
+        function();
+    } catch (const std::exception& error) {
+        return std::strstr(error.what(), message) != nullptr;
+    }
+    return false;
 }
 
 void CheckCreate() {
@@ -155,6 +191,30 @@ void CheckContextCalls() {
     Require(errno == 71, "dyjd6gEaAXw: errno preserved on valid read and write");
 }
 
+void CheckClearContextAndTerminate() {
+    g_captureClearContextBatch = true;
+    Require(Throws([] { sceM4aacEncClearContext(0); }, "not implemented"), "ClearContext: zero handle");
+    g_captureClearContextBatch = false;
+    Require(g_clearContextSidebandBytes == 8, "ClearContext: 8-byte sideband result");
+    Require(g_clearContextStatusWritten, "ClearContext: sideband result written");
+    Require(Throws([] { sceM4aacEncClearContext(-1); }, "not implemented"), "ClearContext: negative handle");
+    Require(Throws([] { sceM4aacEncClearContext(0x4001); }, "not implemented"), "ClearContext: handle");
+    for (const int32_t invalidContext : {0, 0x12345678, -1}) {
+        int32_t invalid[2] = {invalidContext, -1};
+        errno = 71;
+        Require(sceM4aacEncTerminate(invalid) == static_cast<int32_t>(0x80930002u), "Terminate: invalid context");
+        Require(errno == 71, "Terminate: invalid context errno preserved");
+    }
+    std::uint32_t ajmContext = 0;
+    Require(sceAjmiInitialize(0, &ajmContext) == 0 && ajmContext != 0, "Terminate: initialize AJMI");
+    int32_t context[2] = {static_cast<int32_t>(ajmContext), -1};
+    Require(Throws([&] { sceM4aacEncTerminate(context); }, "not implemented"), "Terminate: codec 5 unregister");
+    Require(Throws([] { sceM4aacEncTerminate(nullptr); }, "not implemented"), "Terminate: null context has no result");
+    Require(Throws([] { sceM4aacEncTerminate(reinterpret_cast<int32_t*>(0x10)); },
+                "called with an input the console module faults on"),
+        "Terminate: unreadable context faults");
+}
+
 }
 
 int main() {
@@ -163,6 +223,7 @@ int main() {
     CheckCreate();
     CheckEncodeAndFlush();
     CheckContextCalls();
+    CheckClearContextAndTerminate();
     std::puts("M4aacEnc tests passed");
     GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
     GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);

@@ -58,8 +58,10 @@
 
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/include/EnclosingRectExports.hpp"
+#include "prx/libSceNKWebKit/src/FloatGeometry.hpp"
+#include "prx/libSceNKWebKit/src/ProgramFloatTypes.hpp"
+#include "prx/libSceNKWebKit/src/ProgramFormExport.hpp"
 #include "prx/libSceNKWebKit/src/WebCoreLayoutUnit.hpp"
-#include "prx/libSceNKWebKit/src/WebCoreTypes.hpp"
 #include <cmath>
 #include <limits>
 
@@ -87,18 +89,35 @@ int LayoutUnitCeil(int value) {
     return value / kFixedPointDenominator;
 }
 
+template<typename TRect>
+TRect APS5_VABI EncloseRectToDevicePixels(const TRect& rect, float deviceScaleFactor) {
+    float minX = std::floor(rect.x() * deviceScaleFactor) / deviceScaleFactor;
+    float minY = std::floor(rect.y() * deviceScaleFactor) / deviceScaleFactor;
+    float maxX = std::ceil((rect.x() + rect.width()) * deviceScaleFactor) / deviceScaleFactor;
+    float maxY = std::ceil((rect.y() + rect.height()) * deviceScaleFactor) / deviceScaleFactor;
+    return TRect{{minX, minY}, {maxX - minX, maxY - minY}};
+}
+
+}
+
+namespace WebCore {
+
+IntRect EnclosingIntRect(const FloatRect613& rect) {
+    float minX = static_cast<float>(ClampToInteger(std::floor(rect.x())));
+    float minY = static_cast<float>(ClampToInteger(std::floor(rect.y())));
+    float maxX = static_cast<float>(ClampToInteger(std::ceil(rect.x() + rect.width())));
+    float maxY = static_cast<float>(ClampToInteger(std::ceil(rect.y() + rect.height())));
+    return IntRect{
+        {ClampToInteger(minX), ClampToInteger(minY)},
+        {ClampToInteger(maxX - minX), ClampToInteger(maxY - minY)}};
+}
+
 }
 
 extern "C" {
 
 WebCore::IntRect APS5_VABI _ZN7WebCore16enclosingIntRectERKNS_9FloatRectE(const WebCore::FloatRect& rect) {
-    float minX = static_cast<float>(WebCore::ClampToInteger(std::floor(rect.x())));
-    float minY = static_cast<float>(WebCore::ClampToInteger(std::floor(rect.y())));
-    float maxX = static_cast<float>(WebCore::ClampToInteger(std::ceil(rect.x() + rect.width())));
-    float maxY = static_cast<float>(WebCore::ClampToInteger(std::ceil(rect.y() + rect.height())));
-    return WebCore::IntRect{
-        {WebCore::ClampToInteger(minX), WebCore::ClampToInteger(minY)},
-        {WebCore::ClampToInteger(maxX - minX), WebCore::ClampToInteger(maxY - minY)}};
+    return WebCore::EnclosingIntRect(WebCore::ReadProgramFloats(rect));
 }
 
 WebCore::IntRect APS5_VABI _ZN7WebCore16enclosingIntRectERKNS_10LayoutRectE(const WebCore::LayoutRect& rect) {
@@ -113,7 +132,8 @@ WebCore::IntRect APS5_VABI _ZN7WebCore16enclosingIntRectERKNS_10LayoutRectE(cons
     return WebCore::IntRect{{minX, minY}, {maxX - minX, maxY - minY}};
 }
 
-WebCore::LayoutRect APS5_VABI _ZN7WebCore19enclosingLayoutRectERKNS_9FloatRectE(const WebCore::FloatRect& rect) {
+WebCore::LayoutRect APS5_VABI _ZN7WebCore19enclosingLayoutRectERKNS_9FloatRectE(const WebCore::FloatRect& guestRect) {
+    const auto rect = WebCore::ReadProgramFloats(guestRect);
     int minX = WebCore::ClampToInteger(std::floor(rect.x() * kFixedPointDenominator));
     int minY = WebCore::ClampToInteger(std::floor(rect.y() * kFixedPointDenominator));
     int maxX = WebCore::ClampToInteger(std::ceil((rect.x() + rect.width()) * kFixedPointDenominator));
@@ -123,13 +143,12 @@ WebCore::LayoutRect APS5_VABI _ZN7WebCore19enclosingLayoutRectERKNS_9FloatRectE(
         {{WebCore::SaturatedDifference(maxX, minX)}, {WebCore::SaturatedDifference(maxY, minY)}}};
 }
 
-WebCore::FloatRect APS5_VABI _ZN7WebCore25encloseRectToDevicePixelsERKNS_9FloatRectEf(
-    const WebCore::FloatRect& rect, float deviceScaleFactor) {
-    float minX = std::floor(rect.x() * deviceScaleFactor) / deviceScaleFactor;
-    float minY = std::floor(rect.y() * deviceScaleFactor) / deviceScaleFactor;
-    float maxX = std::ceil((rect.x() + rect.width()) * deviceScaleFactor) / deviceScaleFactor;
-    float maxY = std::ceil((rect.y() + rect.height()) * deviceScaleFactor) / deviceScaleFactor;
-    return WebCore::FloatRect{{minX, minY}, {maxX - minX, maxY - minY}};
+[[gnu::used]] const void* APS5_VABI EncloseRectToDevicePixels_nid_no_patch() {
+    return NKWebKit::ProgramForm(EncloseRectToDevicePixels<WebCore::FloatRect>, EncloseRectToDevicePixels<WebCore::FloatRect613>);
 }
+
+__asm__(".text\n.p2align 4\n" APS5_ASM_FUNCTION("_ZN7WebCore25encloseRectToDevicePixelsERKNS_9FloatRectEf")
+        NKWEBKIT_JUMP_TO_PROGRAM_FORM("EncloseRectToDevicePixels_nid_no_patch")
+        APS5_ASM_FUNCTION_END("_ZN7WebCore25encloseRectToDevicePixelsERKNS_9FloatRectEf"));
 
 }

@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/TextureFormat.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "Recompiler.hpp"
 #include "VulkanTestDevice.hpp"
@@ -14,6 +15,7 @@
 #include <cstring>
 #include <iostream>
 #include <limits>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -32,23 +34,25 @@ constexpr std::uint32_t Format8UNorm = 1;
 constexpr std::uint32_t Format8_8UNorm = 14;
 constexpr std::uint32_t Format16UNorm = 7;
 constexpr std::uint32_t Format1616UNorm = 23;
-constexpr std::uint32_t Format9995Float = 132;
 constexpr std::uint32_t Format8Srgb = 128;
 constexpr std::uint32_t Format8_8Srgb = 129;
 constexpr std::uint32_t Format8888Srgb = 130;
-constexpr std::uint32_t Format8888UInt = 60;
 constexpr std::uint32_t Format32Float = 22;
 constexpr std::uint32_t Format16161616Float = 71;
 constexpr std::uint32_t Format111110UNorm = 30;
+constexpr std::uint32_t LastBufferFormat = 77;
+constexpr std::uint32_t Format44UNorm = 137;
+constexpr std::uint32_t Format824UInt = 142;
+constexpr std::uint32_t FirstBlockFormat = 169;
+constexpr std::array<std::uint32_t, 12> FormatsWithoutHostImage{31, 32, 33, 35, 38, 39, 40, 42, 45, 46, 47, 49};
+constexpr std::uint32_t LastBlockFormat = 182;
 constexpr std::uint32_t Type2D = 9;
 constexpr std::uint32_t Type2DArray = 13;
 constexpr std::uint32_t TypeCube = 11;
 constexpr std::uint32_t LessEqual = 3;
 constexpr std::uint32_t GreaterEqual = 6;
 constexpr std::uint32_t ClampWrap = 0;
-constexpr std::uint32_t ClampMirror = 1;
 constexpr std::uint32_t ClampEdge = 2;
-constexpr std::uint32_t ClampHalfBorder = 4;
 constexpr std::uint32_t ClampBorder = 6;
 constexpr std::uint32_t BorderBlack = 0;
 constexpr std::uint32_t BorderWhite = 2;
@@ -57,7 +61,9 @@ constexpr std::uint32_t FilterPoint = 0;
 constexpr std::uint32_t FilterBilinear = 1;
 constexpr std::uint32_t FilterAnisoPoint = 2;
 constexpr std::uint32_t FilterAnisoBilinear = 3;
-constexpr std::uint32_t ReductionMin = 1;
+constexpr std::uint32_t LargeLodBias = 0x1facu;
+constexpr std::uint32_t MatchingField = 0xffffffffu;
+constexpr std::uint64_t UnmappedAddress = 0x00000f0000000000ull;
 constexpr std::array<std::uint8_t, 4> Red{0, 64, 128, 255};
 
 alignas(256) std::array<float, Threads * 3> Input{};
@@ -65,6 +71,10 @@ alignas(256) std::array<float, Threads * 4> InputArray{};
 alignas(256) std::array<float, Threads * 4> CubeInput{};
 alignas(256) std::array<float, Threads * 4> Output{};
 std::uint32_t Swizzle = 0xfacu;
+std::uint32_t Levels = 1u;
+std::uint32_t MinLod = 0u;
+std::uint64_t TextureAddress = 0u;
+std::optional<bool> ShaderMinLod;
 alignas(256) std::array<std::uint32_t, Threads * 3> Extra{};
 alignas(4096) std::array<std::uint8_t, 65536> Texels{};
 
@@ -112,6 +122,25 @@ alignas(256) constexpr std::array<std::uint32_t, 17> PairCode{
     0x1614008c, 0xe03c1000, 0x8000010a, 0x7e0802f3, 0x7e0a02f3, 0x7e0c02f3, 0x7e0e02f3, 0xbf8c3f70, 0xf0bc0608, 0x00820401, 0xbf8c3f70, 0x34160084, 0xe0781000, 0x8001040b, 0xbf810000, 0xbf810000, 0xbf810000,
 };
 
+constexpr std::array<std::uint32_t, 17> QuadVariant(std::uint32_t instruction, std::uint32_t registers = 0x00820401u) {
+    auto code = QuadCode;
+    code[8] = instruction;
+    code[9] = registers;
+    return code;
+}
+
+alignas(256) constexpr auto ImplicitLodCode = QuadVariant(0xf0a00f08u);
+alignas(256) constexpr auto GradientCode = QuadVariant(0xf0a80f08u);
+alignas(256) constexpr auto ExplicitLodCode = QuadVariant(0xf0b00f08u);
+alignas(256) constexpr auto BiasCode = QuadVariant(0xf0b40f08u);
+alignas(256) constexpr auto HalfCode = QuadVariant(0xf0bc0f08u, 0x80820401u);
+alignas(256) constexpr auto SecondChannelGatherCode = QuadVariant(0xf13c0208u);
+alignas(256) constexpr auto HalfGatherCode = QuadVariant(0xf13c0108u, 0x80820401u);
+
+alignas(256) constexpr std::array<std::uint32_t, 17> TwoSamplersCode{
+    0x1614008c, 0xe03c1000, 0x8000010a, 0x7e0c02f3, 0x7e0e02f3, 0xbf8c3f70, 0xf0bc0108, 0x00820401, 0xf0bc0108, 0x00a20501, 0xbf8c3f70, 0x34160084, 0xe0781000, 0x8001040b, 0xbf810000, 0xbf810000, 0xbf810000,
+};
+
 struct Sampler {
     std::uint32_t clamp;
     std::uint32_t filter;
@@ -121,24 +150,30 @@ struct Sampler {
     bool disableCubeWrap = false;
     std::uint32_t function = LessEqual;
     bool truncCoord = false;
+    std::uint32_t clampY = MatchingField;
+    std::uint32_t minFilter = MatchingField;
+    bool unnormalized = false;
+    std::uint32_t mipFilter = 0;
 };
 
+std::optional<Sampler> SecondSampler;
+
 std::array<std::uint32_t, 8> TextureDescriptor(std::uint32_t format, bool cube = false, bool layered = false) {
-    const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(Texels.data()));
+    const auto address = TextureAddress != 0u ? TextureAddress : static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(Texels.data()));
     return {
         static_cast<std::uint32_t>(address >> 8u),
-        static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (format << 20u) | (((Side - 1u) & 3u) << 30u),
+        static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (MinLod << 8u) | (format << 20u) | (((Side - 1u) & 3u) << 30u),
         ((Side - 1u) >> 2u) | ((Side - 1u) << 14u),
-        Swizzle | ((cube ? TypeCube : layered ? Type2DArray : Type2D) << 28u),
-        cube ? 5u : layered ? 3u : 0u, 0u, 0u, 0u,
+        Swizzle | ((Levels - 1u) << 16u) | ((cube ? TypeCube : layered ? Type2DArray : Type2D) << 28u),
+        cube ? 5u : layered ? 3u : 0u, (Levels - 1u) << 4u, 0u, 0u,
     };
 }
 
 std::array<std::uint32_t, 4> SamplerDescriptor(const Sampler& sampler) {
     return {
-        sampler.clamp | (sampler.clamp << 3u) | (ClampEdge << 6u) | (sampler.function << 12u) | (sampler.reduction << 29u) | (sampler.disableCubeWrap ? (1u << 28u) : 0u) | (sampler.truncCoord ? (1u << 27u) : 0u),
+        sampler.clamp | ((sampler.clampY == MatchingField ? sampler.clamp : sampler.clampY) << 3u) | (ClampEdge << 6u) | (sampler.unnormalized ? (1u << 15u) : 0u) | (sampler.function << 12u) | (sampler.reduction << 29u) | (sampler.disableCubeWrap ? (1u << 28u) : 0u) | (sampler.truncCoord ? (1u << 27u) : 0u),
         0u,
-        sampler.lodBias | (sampler.filter << 20u) | (sampler.filter << 22u),
+        sampler.lodBias | (sampler.filter << 20u) | ((sampler.minFilter == MatchingField ? sampler.filter : sampler.minFilter) << 22u) | (sampler.mipFilter << 26u),
         sampler.border << 30u,
     };
 }
@@ -210,6 +245,10 @@ ShaderRecompiler::RecompileResult Compile(AgcDriver::VulkanDevice& device, std::
     std::copy(samplerWords.begin(), samplerWords.end(), userData.begin() + 16);
     const auto extra = BufferDescriptor(Extra.data(), static_cast<std::uint32_t>(sizeof(Extra)));
     std::copy(extra.begin(), extra.end(), userData.begin() + 20);
+    if (SecondSampler.has_value()) {
+        const auto second = SamplerDescriptor(*SecondSampler);
+        std::copy(second.begin(), second.end(), userData.begin() + 20);
+    }
     const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)}}};
     const ShaderRecompiler::ShaderComputeStageInfo compute{{Threads, 1, 1}, 0u, {false, false, false}, false, 1};
     ShaderRecompiler::RecompileRequest request{
@@ -219,6 +258,7 @@ ShaderRecompiler::RecompileResult Compile(AgcDriver::VulkanDevice& device, std::
         {0, 0, 0, 128}
     };
     request.useCache = useCache;
+    if (ShaderMinLod.has_value()) request.target.shaderImageMinLod = *ShaderMinLod;
     request.target.nonConstantImageOffsets = request.target.nonConstantImageOffsets && nativeSampleOffsets;
     return ShaderRecompiler::Recompile(request);
 }
@@ -279,25 +319,115 @@ void RunLayers(AgcDriver::VulkanDevice& device, bool converted) {
     }
 }
 
-void RunChannels(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, std::array<std::uint32_t, 4> channels, std::uint32_t registers, std::uint32_t firstChannel, const char* name) {
-    const Sampler sampler{ClampEdge, FilterBilinear};
-    Swizzle = Select(channels[0], channels[1], channels[2], channels[3]);
+constexpr std::uint32_t Untouched = 0xbf800000u;
+
+bool BindsDepthCompare(const ShaderRecompiler::RecompileResult& result) {
+    return std::any_of(result.bindings.begin(), result.bindings.end(), [](const ShaderRecompiler::DescriptorBinding& binding) {
+        return std::any_of(binding.imageDepthCompare.begin(), binding.imageDepthCompare.end(), [](bool compare) { return compare; });
+    });
+}
+
+void RunQuad(AgcDriver::VulkanDevice& device, const Sampler& sampler, std::span<const std::uint32_t> code, std::array<std::uint32_t, 4> expected, const std::string& name, std::uint32_t format = Format1616UNorm) {
     Output.fill(-2.0f);
-    const auto result = Compile(device, Format1616UNorm, sampler, code);
-    Swizzle = 0xfacu;
+    const auto result = Compile(device, format, sampler, code);
+    Require(!BindsDepthCompare(result), name + " kept a depth-compare binding");
     device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
     device.WaitIdle();
     for (std::uint32_t tid = 0; tid < Threads; ++tid) {
         for (std::uint32_t reg = 0; reg < 4u; ++reg) {
-            float expected = -1.0f;
-            if (reg < registers) {
-                const auto select = channels[firstChannel + reg];
-                expected = select == 0u ? 0.0f : select == 1u ? 1.0f : 0.0f;
-            }
-            const float actual = Output[tid * 4u + reg];
-            Require(std::fabs(actual - expected) <= 1e-4f, std::string(name) + ": thread " + std::to_string(tid) + " register " + std::to_string(reg) + " returned " + std::to_string(actual) + ", expected " + std::to_string(expected));
+            const auto actual = std::bit_cast<std::uint32_t>(Output[tid * 4u + reg]);
+            Require(actual == expected[reg], name + ": thread " + std::to_string(tid) + " register " + std::to_string(reg) + " returned " + std::to_string(actual) + ", expected " + std::to_string(expected[reg]));
         }
     }
+}
+
+void RunChannels(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, std::array<std::uint32_t, 4> channels, std::uint32_t registers, std::uint32_t firstChannel, const char* name) {
+    std::array<std::uint32_t, 4> expected{};
+    for (std::uint32_t reg = 0; reg < 4u; ++reg) expected[reg] = reg >= registers ? Untouched : channels[firstChannel + reg] == 1u ? 1u : 0u;
+    Swizzle = Select(channels[0], channels[1], channels[2], channels[3]);
+    RunQuad(device, {ClampEdge, FilterBilinear}, code, expected, name);
+    Swizzle = 0xfacu;
+}
+
+void RunFormats(AgcDriver::VulkanDevice& device) {
+    Swizzle = Select(4, 1, 0, 7);
+    std::uint32_t tested = 0;
+    std::uint32_t skipped = 0;
+    for (std::uint32_t format = 1u; format <= LastBlockFormat; ++format) {
+        const bool measured = format <= LastBufferFormat || (format >= Format8Srgb && format <= Format44UNorm) || format >= FirstBlockFormat;
+        if (!measured || format == Format16UNorm || format == Format32Float) continue;
+        if (std::ranges::find(FormatsWithoutHostImage, format) != FormatsWithoutHostImage.end()) continue;
+        const auto hostFormat = AgcDriver::Graphics::ResolveTextureFormat(format);
+        if (!device.SupportsImageFormat(hostFormat, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
+            std::printf("comparison of format %u skipped: the Vulkan device does not support the image format\n", format);
+            ++skipped;
+            continue;
+        }
+        const auto name = " of format " + std::to_string(format);
+        RunQuad(device, {ClampEdge, FilterPoint}, QuadCode, {0u, 1u, 0u, 0u}, "point comparison" + name, format);
+        RunQuad(device, {ClampBorder, FilterBilinear, BorderWhite}, SecondChannelGatherCode, {1u, 1u, 1u, 1u}, "comparison gather" + name, format);
+        ++tested;
+    }
+    Swizzle = 0xfacu;
+    std::printf("color comparison formats: %u tested, %u skipped\n", tested, skipped);
+}
+
+void RunSamplerStates(AgcDriver::VulkanDevice& device) {
+    Swizzle = Select(4, 1, 0, 5);
+    for (std::uint32_t index = 0; index < 32u; ++index) {
+        Sampler sampler{index % 8u, index % 4u};
+        sampler.border = index % 3u;
+        sampler.reduction = index / 3u % 3u;
+        sampler.function = index / 2u % 8u;
+        sampler.clampY = (index * 3u + 1u) % 8u;
+        sampler.minFilter = index / 4u % 4u;
+        sampler.unnormalized = index / 8u % 2u != 0u;
+        sampler.lodBias = index % 5u == 0u ? LargeLodBias : 0u;
+        RunQuad(device, sampler, QuadCode, {0u, 1u, 0u, 0u}, "sampler state " + std::to_string(index));
+    }
+    RunQuad(device, {ClampEdge, FilterBilinear, BorderBlack, 0u, LargeLodBias}, SecondChannelGatherCode, {1u, 1u, 1u, 1u}, "gather with an S# LOD bias beyond the sampler limit");
+    SecondSampler = Sampler{ClampBorder, FilterPoint, BorderWhite, 0u, 0u, false, GreaterEqual};
+    RunQuad(device, {ClampWrap, FilterBilinear}, TwoSamplersCode, {0u, 0u, Untouched, Untouched}, "two samplers that disagree");
+    SecondSampler.reset();
+    Swizzle = 0xfacu;
+}
+
+void RunForms(AgcDriver::VulkanDevice& device) {
+    const Sampler sampler{ClampEdge, FilterBilinear};
+    Swizzle = Select(4, 1, 0, 1);
+    for (const auto levels : {1u, 2u}) {
+        Levels = levels;
+        const auto suffix = " with " + std::to_string(levels) + " levels";
+        RunQuad(device, sampler, ImplicitLodCode, {0u, 1u, 0u, 1u}, "implicit LOD" + suffix);
+        RunQuad(device, sampler, GradientCode, {0u, 1u, 0u, 1u}, "gradients" + suffix);
+        RunQuad(device, sampler, ExplicitLodCode, {0u, 1u, 0u, 1u}, "explicit LOD" + suffix);
+        RunQuad(device, sampler, BiasCode, {0u, 1u, 0u, 1u}, "LOD bias" + suffix);
+    }
+    MinLod = 256u;
+    RunQuad(device, sampler, ExplicitLodCode, {0u, 1u, 0u, 1u}, "explicit LOD under a T# minimum LOD");
+    for (const bool shaderClamp : {false, true}) {
+        ShaderMinLod = shaderClamp;
+        static_cast<void>(Compile(device, Format1616UNorm, sampler, ExplicitLodCode));
+        static_cast<void>(Compile(device, Format1616UNorm, sampler, SecondChannelGatherCode));
+    }
+    ShaderMinLod.reset();
+    MinLod = 0u;
+    for (std::uint32_t reduction = 1u; reduction < 3u; ++reduction) {
+        Sampler reduced{ClampEdge, FilterBilinear, BorderBlack, reduction};
+        reduced.mipFilter = 2u;
+        RunQuad(device, reduced, ExplicitLodCode, {0u, 1u, 0u, 1u}, "reduction " + std::to_string(reduction) + " with a linear mip filter");
+    }
+    Levels = 1u;
+    TextureAddress = UnmappedAddress;
+    RunQuad(device, sampler, QuadCode, {0u, 1u, 0u, 1u}, "comparison of a texture at an unmapped address");
+    RunQuad(device, sampler, SecondChannelGatherCode, {1u, 1u, 1u, 1u}, "comparison gather of a texture at an unmapped address");
+    TextureAddress = 0u;
+    RunQuad(device, sampler, HalfCode, {0x00010000u, 0x00010000u, Untouched, Untouched}, "16-bit results");
+    RunQuad(device, sampler, GatherCode, {0u, 0u, 0u, 0u}, "gather of the red channel");
+    RunQuad(device, sampler, SecondChannelGatherCode, {1u, 1u, 1u, 1u}, "gather of a constant-one channel");
+    Swizzle = Select(1, 4, 5, 6);
+    RunQuad(device, sampler, HalfGatherCode, {0x00010001u, 0x00010001u, Untouched, Untouched}, "16-bit gather of a constant-one channel");
+    Swizzle = 0xfacu;
 }
 
 void RunCube(AgcDriver::VulkanDevice& device, const Sampler& sampler, const char* name) {
@@ -319,12 +449,6 @@ void RunCube(AgcDriver::VulkanDevice& device, const Sampler& sampler, const char
     for (std::uint32_t tid = 0; tid < Threads; ++tid) {
         Require(Output[tid] == 0.0f, std::string(name) + ": +X cube face comparison returned " + std::to_string(Output[tid]) + ", expected 0");
     }
-}
-
-bool BindsDepthCompare(const ShaderRecompiler::RecompileResult& result) {
-    return std::any_of(result.bindings.begin(), result.bindings.end(), [](const ShaderRecompiler::DescriptorBinding& binding) {
-        return std::any_of(binding.imageDepthCompare.begin(), binding.imageDepthCompare.end(), [](bool compare) { return compare; });
-    });
 }
 
 void RunZeroCube(AgcDriver::VulkanDevice& device, std::uint32_t format, const Sampler& sampler, const char* name) {
@@ -400,7 +524,6 @@ int main() {
         RunZeroCube(*device, Format8Srgb, {ClampEdge, FilterBilinear}, "bilinear 8 srgb cube without DISABLE_CUBE_WRAP");
         RunZeroCube(*device, Format8_8Srgb, {ClampEdge, FilterBilinear}, "bilinear 8_8 srgb cube without DISABLE_CUBE_WRAP");
         RunCube(*device, {ClampEdge, FilterBilinear, BorderBlack, 0u, 0u, true}, "bilinear cube with DISABLE_CUBE_WRAP");
-        Reject(*device, Format9995Float, {ClampEdge, FilterPoint}, "implemented only for floating-point, UNORM and SNORM formats");
         for (std::uint32_t function = 0; function < 8u; ++function) {
             const auto name = "bilinear 8_8_8_8 unorm cube function " + std::to_string(function);
             RunZeroCube(*device, Format8888UNorm, {ClampEdge, FilterBilinear, BorderBlack, 0u, 0u, false, function}, name.c_str());
@@ -488,16 +611,12 @@ int main() {
         RunChannels(*device, QuadCode, {5, 4, 5, 6}, 4, 0, "view G,R,B,A");
         RunChannels(*device, QuadCode, {7, 4, 4, 4}, 4, 0, "view A,R,R,R");
         RunChannels(*device, PairCode, {0, 4, 4, 4}, 2, 1, "view 0,R,R,R, dmask 6");
-        Swizzle = Select(4, 2, 4, 4);
-        Reject(*device, Format8888UNorm, {ClampEdge, FilterPoint}, "every view channel is a constant or a color channel");
-        Swizzle = Select(5, 5, 5, 5);
-        Reject(*device, Format8888UNorm, {ClampEdge, FilterPoint}, "a view channel selects red");
-        Swizzle = 0xfacu;
-        Reject(*device, Format8888UInt, {ClampEdge, FilterPoint}, "unsupported format");
-        Reject(*device, Format8888UNorm, {ClampMirror, FilterPoint}, "wrap, clamp-to-edge or clamp-to-border");
-        Reject(*device, Format8888UNorm, {ClampHalfBorder, FilterPoint}, "wrap, clamp-to-edge or clamp-to-border");
+        RunChannels(*device, QuadCode, {5, 5, 5, 1}, 4, 0, "view G,G,G,1");
+        RunSamplerStates(*device);
+        RunForms(*device);
+        RunFormats(*device);
+        Reject(*device, Format824UInt, {ClampEdge, FilterPoint}, "unsupported format");
         Reject(*device, Format8888UNorm, {ClampBorder, FilterPoint, BorderTable}, "border color table");
-        Reject(*device, Format8888UNorm, {ClampEdge, FilterBilinear, BorderBlack, ReductionMin}, "min or max reduction");
         const auto half = AgcDriver::Graphics::DescribeSurface(AgcDriver::Graphics::DecodeTextureResource(TextureDescriptor(Format16161616Float)));
         Require(half.guestBytes <= Texels.size(), "half-float descriptor exceeds texture storage");
         Texels.fill(0);

@@ -1,4 +1,5 @@
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -282,7 +283,7 @@ const Case Cases[] = {
     {R"(http://h/a?b#c)", R"(ftp:0(\u005C)C:\u00E9=!,#]\u0000=[@)", "setFragmentIdentifier", R"()", R"(1 0 0 0 3 6 6 6 8 9 21 21 1 ftp://0(/)C:%C3%A9=!,#)"},
     {R"(sc://host/path)", R"(]-::[::1]!\uD83D\uDE00\u00E9b[)\u3000)", "setFragmentIdentifier", R"(\u005C::1#\u005Ca%2e)", R"(1 0 0 0 2 5 5 5 9 10 50 50 1 sc://host/]-::[::1]!%F0%9F%98%80%C3%A9b[)%E3%80%80#\u005C::1#\u005Ca%2e)"},
     {R"(http://example.org/foo/bar)", R"(xn--fa-hia.de)", "setFragmentIdentifier", R"(\W\u20ACxn--9%2e:)", R"(1 1 0 0 4 7 7 7 18 23 36 36 1 http://example.org/foo/xn--fa-hia.de#%E2%82%ACxn--9%2e:)"},
-    {R"(http://h/a?b#c)", R"(https:\u001F..0x..\u005C0x9.\u3000\u0009|\u000Ahttp&0x=http)", "setFragmentIdentifier", R"(\Wfile xn--::1\u00E9)", R"(1 1 0 0 5 8 8 8 15 16 42 42 1 https://\u001F..0x../0x9.%E3%80%80|http&0x=http#file%20xn--::1%C3%A9)"},
+    {R"(http://h/a?b#c)", R"(https:\u001F..0x..\u005C0x9.\u3000\u0009|\u000Ahttp&0x=http)", "setFragmentIdentifier", R"(\Wfile xn--::1\u00E9)", R"(0 0 0 0 0 0 0 0 0 0 0 0 0 https:\u001F..0x..\u005C0x9.\u3000\u0009|\u000Ahttp&0x=http)"},
     {R"(file://host/share/x)", R"(C:http[;&$[::1]'a::\u005C ..,\u001F..%/\u0000*)", "setFragmentIdentifier", R"()", R"(1 0 1 0 1 2 2 2 2 31 35 35 1 c:http[;&$[::1]'a::\u005C ..,%1F..%/%00*#)"},
     {R"(file://host/share/x)", R"(data:9\u0000%2E'_\u0009)", "setFragmentIdentifier", R"()", R"(1 0 1 0 4 5 5 5 5 5 14 14 1 data:9%00%2E'_#)"},
     {R"(about:blank)", R"(data:\u000A,((https9c,@)", "setFragmentIdentifier", R"(\u005C/?\u0009)", R"(1 0 1 0 4 5 5 5 5 5 17 17 1 data:,((https9c,@#\u005C/?)"},
@@ -353,7 +354,7 @@ const Case Cases[] = {
     {R"(file://host/share/x)", R"(.?(--$ a0x-\u20AC127.0.0.1$\uD83D\uDE00aC:?)", "setPath", R"(98080[\u005Ca\u00E9]http\uD800].)", R"(1 0 0 0 4 7 7 7 11 19 42 89 1 file://host/98080[/a%C3%A9]http%EF%BF%BD].?(--$%20a0x-%E2%82%AC127.0.0.1$%F0%9F%98%80aC:?)"},
     {R"(about:blank)", R"(#127.0.0.1127.0.0.1|\u20AC\u00E9*@09)", "setPath", R"(\u000A%ahttp@)", R"(1 0 0 0 5 6 6 6 6 7 14 14 1 about:/%ahttp@#127.0.0.1127.0.0.1|%E2%82%AC%C3%A9*@09)"},
     {R"(sc://host/path)", R"(sc:*ac_\u005C[::1]..::|&xn--\u0000\uD83D\uDE00?xn--[::1]httpsAhttps%2e)", "setPath", R"(\uD800file\u0009::1+\u005C)", R"(1 0 0 0 2 3 3 3 3 4 22 46 1 sc:/%EF%BF%BDfile::1+\u005C?xn--[::1]httpsAhttps%2e)"},
-    {R"(file:///C:/a/b)", R"(//\u001Fa\u005ChttpsafileaZ+%+/%()", "setPath", R"(\W65536\u00E9)", R"(1 0 0 0 4 7 7 7 9 10 21 21 1 file://\u001Fa/65536%C3%A9)"},
+    {R"(file:///C:/a/b)", R"(//\u001Fa\u005ChttpsafileaZ+%+/%()", "setPath", R"(\W65536\u00E9)", R"(0 0 0 0 0 0 0 0 0 0 0 0 1 //\u001Fa\u005ChttpsafileaZ+%+/%()"},
     {R"(sc://host/path)", R"(./[::1].c[.\u3000%::[::1]\u0000,http#a:0x,)", "setPath", R"(\N)", R"(1 0 0 0 2 5 5 5 9 10 10 10 1 sc://host/#a:0x,)"},
     {R"(http://h/a?b#c)", R"(/:#)", "setPath", R"(0\u005C\u005C..9\u20AC::1_..)", R"(1 1 0 0 4 7 7 7 8 12 30 30 1 http://h/0//..9%E2%82%AC::1_..#)"},
     {R"(file://host/share/x)", R"(%2E]\u30000xhttp_(..)", "setPath", R"(.%/)", R"(1 0 0 0 4 7 7 7 11 15 15 15 1 file://host/.%/)"},
@@ -465,6 +466,11 @@ const Case Cases[] = {
     {R"(file://host/share/x)", R"(data:@0x127.0.0.1%2E'0.\u005C$~https)", "truncatedForUseAsBase", R"(8080~\u00E980809a:\u000A\u20AC\u005C)", R"(1 0 1 0 4 5 5 5 5 5 5 5 1 data:)"},
 };
 
+const Case CasesOfOlderProgram[] = {
+    {R"(http://h/a?b#c)", R"(https:\u001F..0x..\u005C0x9.\u3000\u0009|\u000Ahttp&0x=http)", "setFragmentIdentifier", R"(\Wfile xn--::1\u00E9)", R"(1 1 0 0 5 8 8 8 15 16 42 42 1 https://\u001F..0x../0x9.%E3%80%80|http&0x=http#file%20xn--::1%C3%A9)"},
+    {R"(file:///C:/a/b)", R"(//\u001Fa\u005ChttpsafileaZ+%+/%()", "setPath", R"(\W65536\u00E9)", R"(1 0 0 0 4 7 7 7 9 10 21 21 1 file://\u001Fa/65536%C3%A9)"},
+};
+
 String Decode(std::string text) {
     if (text == "\\N") return String();
     const bool wide = text.rfind("\\W", 0) == 0;
@@ -543,23 +549,32 @@ std::string Apply(URL& url, const std::string& operation, const String& argument
     return returned;
 }
 
-void TestCases() {
-    for (const Case& test : Cases) {
-        const URL empty {};
-        URL base {};
-        const String baseText = Decode(test.base);
-        if (baseText.impl) base = Parse(empty, baseText);
-        URL url = Parse(base, Decode(test.input));
-        const String argument = Decode(test.argument);
-        const std::string returned = Apply(url, test.operation, argument);
-        const std::string actual = returned + Describe(url);
-        if (actual != test.expected) {
-            std::fprintf(stderr, "%s <%s> on <%s>\n  expected %s\n  actual   %s\n", test.operation, test.argument, test.input, test.expected, actual.c_str());
-            std::abort();
-        }
-        String owner(url.impl);
-        String baseOwner(base.impl);
+void TestCase(const Case& test) {
+    const URL empty {};
+    URL base {};
+    const String baseText = Decode(test.base);
+    if (baseText.impl) base = Parse(empty, baseText);
+    URL url = Parse(base, Decode(test.input));
+    const String argument = Decode(test.argument);
+    const std::string returned = Apply(url, test.operation, argument);
+    const std::string actual = returned + Describe(url);
+    if (actual != test.expected) {
+        std::fprintf(stderr, "%s <%s> on <%s>\n  expected %s\n  actual   %s\n", test.operation, test.argument, test.input, test.expected, actual.c_str());
+        std::abort();
     }
+    String owner(url.impl);
+    String baseOwner(base.impl);
+}
+
+void TestCases() {
+    for (const Case& test : Cases) TestCase(test);
+}
+
+void TestCasesOfOlderProgram() {
+    const auto parameters = ProgramSdkVersion::processParameters;
+    ProgramSdkVersion::Set(0x05500000);
+    for (const Case& test : CasesOfOlderProgram) TestCase(test);
+    ProgramSdkVersion::processParameters = parameters;
 }
 
 void TestReferences() {
@@ -593,6 +608,7 @@ void TestNullArguments() {
 }
 
 int main() {
+    TestCasesOfOlderProgram();
     TestCases();
     TestReferences();
     TestNullArguments();

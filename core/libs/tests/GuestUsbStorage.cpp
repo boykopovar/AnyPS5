@@ -853,6 +853,45 @@ void TestUnregisterDuringDispatch(const FakeHost& host) {
     Require(sceUsbStorageTerm() == 0, "terminate after unregistrations during dispatch");
 }
 
+void TestUnregisterMapCallbackDuringDispatch(const FakeHost& host) {
+    Inject(host, true, false);
+    Require(sceUsbStorageInit(nullptr) == 0, "initialize for a map callback unregistration during dispatch");
+    auto& blocker = Blocked();
+    {
+        std::lock_guard lock(blocker.mutex);
+        blocker.entered = false;
+        blocker.released = false;
+        blocker.calls = 0;
+    }
+    Require(sceUsbStorageRegisterCallbackForMapUnavailable(0, "Music", &BlockInside, nullptr) == 0, "register a map-unavailable callback that blocks");
+    char mountPoint[UsbStorage::MountPointSize]{};
+    Require(sceUsbStorageRequestMap(0, "Music", 0, 0, mountPoint, nullptr) == 0, "map the directory of the blocking callback");
+    Inject(host, false, false);
+    {
+        std::unique_lock lock(blocker.mutex);
+        Require(blocker.changed.wait_for(lock, std::chrono::seconds(10), [&] { return blocker.entered; }), "the blocking map callback was not called");
+    }
+    std::atomic<bool> unregistering{false};
+    std::atomic<bool> returned{false};
+    std::atomic<std::int32_t> result{-1};
+    std::thread other([&] {
+        unregistering = true;
+        result = sceUsbStorageUnregisterCallbackForMapUnavailable(0, "Music", &BlockInside);
+        returned = true;
+    });
+    while (!unregistering) std::this_thread::yield();
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    Require(!returned, "a map callback unregistration returned while its callback was still running");
+    {
+        std::lock_guard lock(blocker.mutex);
+        blocker.released = true;
+    }
+    blocker.changed.notify_all();
+    other.join();
+    Require(returned && result == 0, "the map callback unregistration returned after its callback");
+    Require(sceUsbStorageTerm() == 0, "terminate after a map callback unregistration during dispatch");
+}
+
 void TestUnmappedOutputs(const FakeHost& host) {
     Inject(host, true, false);
     Require(sceUsbStorageInit(nullptr) == 0, "initialize for unmapped output checks");
@@ -1000,6 +1039,7 @@ int main() {
     TestHotplug(host);
     TestRootChange(host);
     TestUnregisterDuringDispatch(host);
+    TestUnregisterMapCallbackDuringDispatch(host);
     TestMapAvailability(host);
     TestMapCallbackIdentity(host);
     TestReservedNames(host);

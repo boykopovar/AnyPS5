@@ -1,4 +1,5 @@
 #include "prx/libSceMbus/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
 
 #include <array>
 #include <cerrno>
@@ -28,6 +29,17 @@ void Require(bool condition, std::source_location location = std::source_locatio
         std::fprintf(stderr, "Mbus bounds check failed at line %u\n", location.line());
         std::abort();
     }
+}
+
+void RequireGuestFault(auto call, std::source_location location = std::source_location::current()) {
+    errno = 71;
+    try {
+        call();
+    } catch (const GuestFaultError&) {
+        Require(errno == 71, location);
+        return;
+    }
+    Require(false, location);
 }
 
 std::size_t PageSize() {
@@ -245,29 +257,33 @@ void TestConvertDeviceIdBounds() {
     GuardSpan wideSpan;
     ReadOnlyPage roPage(nullptr, 0);
 
-    std::uint32_t local = 0;
-    std::uint32_t deviceClass = 0;
-
-    errno = 71;
-    Require(sceMbusConvertToLocalDeviceId(0x0020123456789ABCull,
-        reinterpret_cast<std::uint32_t*>(localSpan.Guard()), &deviceClass) == kInvalidArgument);
-    Require(errno == 71);
-
-    errno = 71;
-    Require(sceMbusConvertToLocalDeviceId(0x0020123456789ABCull,
-        reinterpret_cast<std::uint32_t*>(localSpan.Guard() - 2), &deviceClass) == kInvalidArgument);
-    Require(errno == 71);
-
-    errno = 71;
-    Require(sceMbusConvertToLocalDeviceId(0x0020123456789ABCull,
-        reinterpret_cast<std::uint32_t*>(roPage.base), &deviceClass) == kInvalidArgument);
-    Require(errno == 71);
+    std::uint32_t deviceClass = 7;
+    for (auto* address : {localSpan.Guard(), localSpan.Guard() - 2, roPage.base}) {
+        RequireGuestFault([&] {
+            sceMbusConvertToLocalDeviceId(0x0020123456789ABCull,
+                reinterpret_cast<std::uint32_t*>(address), &deviceClass);
+        });
+        Require(deviceClass == 7);
+    }
     Require(roPage.base[0] == std::byte{kSentinel});
 
+    std::uint32_t local = 7;
     errno = 71;
     Require(sceMbusConvertToLocalDeviceId(0x0020123456789ABCull,
         &local, reinterpret_cast<std::uint32_t*>(classSpan.Guard() - 2)) == kInvalidArgument);
+    Require(local == 0x56789ABC);
     Require(errno == 71);
+
+    errno = 71;
+    Require(sceMbusConvertToLocalDeviceId(0x0020123456789ABCull,
+        nullptr, reinterpret_cast<std::uint32_t*>(classSpan.Guard())) == kInvalidArgument);
+    Require(errno == 71);
+
+    errno = 71;
+    Require(sceMbusConvertToLocalDeviceId(0x0020123456789ABCull,
+        nullptr, reinterpret_cast<std::uint32_t*>(roPage.base)) == kInvalidArgument);
+    Require(errno == 71);
+    Require(roPage.base[0] == std::byte{kSentinel});
 
     auto* exactLocal = reinterpret_cast<std::uint32_t*>(localSpan.Guard() - sizeof(std::uint32_t));
     auto* exactClass = reinterpret_cast<std::uint32_t*>(classSpan.Guard() - sizeof(std::uint32_t));
@@ -278,20 +294,13 @@ void TestConvertDeviceIdBounds() {
     std::memcpy(&deviceClass, exactClass, sizeof(deviceClass));
     Require(local == 0x56789ABC && deviceClass == 0x20);
 
-    errno = 71;
-    Require(sceMbusConvertToLocalDeviceId2(0x0010123456789ABCull, 0x10,
-        reinterpret_cast<std::uint64_t*>(wideSpan.Guard())) == kInvalidArgument);
-    Require(errno == 71);
-
-    errno = 71;
-    Require(sceMbusConvertToLocalDeviceId2(0x0010123456789ABCull, 0x10,
-        reinterpret_cast<std::uint64_t*>(wideSpan.Guard() - 4)) == kInvalidArgument);
-    Require(errno == 71);
-
-    errno = 71;
-    Require(sceMbusConvertToLocalDeviceId2(0x0010123456789ABCull, 0x10,
-        reinterpret_cast<std::uint64_t*>(roPage.base)) == kInvalidArgument);
-    Require(errno == 71);
+    for (auto* address : {wideSpan.Guard(), wideSpan.Guard() - 4, roPage.base}) {
+        auto* output = reinterpret_cast<std::uint64_t*>(address);
+        RequireGuestFault([&] { sceMbusConvertToLocalDeviceId2(0x0010123456789ABCull, 0x10, output); });
+        RequireGuestFault([&] { sceMbusConvertToMbusDeviceId(0x123456789ABCull, 0x20, output); });
+        RequireGuestFault([&] { sceMbusConvertToMbusDeviceId(0x123456789ABCull, 0x30, output); });
+    }
+    Require(roPage.base[0] == std::byte{kSentinel});
 
     auto* exactWide = reinterpret_cast<std::uint64_t*>(wideSpan.Guard() - sizeof(std::uint64_t));
     errno = 71;
@@ -300,16 +309,6 @@ void TestConvertDeviceIdBounds() {
     std::uint64_t out64 = 0;
     std::memcpy(&out64, exactWide, sizeof(out64));
     Require(out64 == 0x123456789ABCull);
-
-    errno = 71;
-    Require(sceMbusConvertToMbusDeviceId(0x123456789ABCull, 0x20,
-        reinterpret_cast<std::uint64_t*>(wideSpan.Guard() - 4)) == kInvalidArgument);
-    Require(errno == 71);
-
-    errno = 71;
-    Require(sceMbusConvertToMbusDeviceId(0x123456789ABCull, 0x20,
-        reinterpret_cast<std::uint64_t*>(roPage.base)) == kInvalidArgument);
-    Require(errno == 71);
 
     errno = 71;
     Require(sceMbusConvertToMbusDeviceId(0x123456789ABCull, 0x20, exactWide) == 0);

@@ -59,7 +59,6 @@ PartyError APS5_VABI PartySetMemoryCallbacks(PartyAllocateMemory allocateMemory,
 
 PartyError APS5_VABI PartyInitialize(PartyString titleId, const PartyManagerState** handle) {
     std::scoped_lock lock(mutex);
-    partyCalled = true;
     if (!titleId) throw std::invalid_argument("PartyInitialize requires a title ID");
     RequireOutput(handle, __func__);
     if (party) throw std::invalid_argument("PartyInitialize called again without PartyCleanup");
@@ -67,6 +66,7 @@ PartyError APS5_VABI PartyInitialize(PartyString titleId, const PartyManagerStat
     state->titleId = titleId;
     WriteOutput(handle, state.get(), __func__);
     party = std::move(state);
+    partyCalled = true;
     return kSuccess;
 }
 

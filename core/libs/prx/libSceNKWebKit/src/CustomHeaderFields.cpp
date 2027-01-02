@@ -80,6 +80,8 @@ using NKWebKit::WtfAbi::URL;
 
 constexpr std::string_view kNullOrigin = "nullOrigin";
 constexpr unsigned kStringImplFlag8Bit = 4u;
+constexpr unsigned kStringImplFlagAtom = 16u;
+constexpr unsigned kStringImplFlagSymbol = 32u;
 constexpr unsigned kStringImplBufferOwnershipMask = 3u;
 constexpr unsigned kStringImplBufferSubstring = 2u;
 constexpr std::size_t kSubstringHeaderBytes = 24u + sizeof(StringImpl*);
@@ -170,8 +172,13 @@ void SimulateRelease(StringImpl* impl, std::vector<PlannedRefState>& states, con
         return;
     }
     state.refCount = 0u;
-    if ((state.hashAndFlags & 48u) != 0u || (state.hashAndFlags & kStringImplBufferOwnershipMask) == 3u)
+    if ((state.hashAndFlags & kStringImplFlagSymbol) != 0u || (state.hashAndFlags & kStringImplBufferOwnershipMask) == 3u)
         NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+    if ((state.hashAndFlags & kStringImplFlagAtom) != 0u) {
+        const StringImpl header = ReadGuestValue(impl, function);
+        const std::size_t unitSize = (header.hashAndFlags & kStringImplFlag8Bit) != 0u ? 1u : sizeof(char16_t);
+        RequireReadableGuestBytes(header.data, static_cast<std::size_t>(header.length) * unitSize, function);
+    }
     if ((state.hashAndFlags & kStringImplBufferOwnershipMask) == kStringImplBufferSubstring) {
         RequireReadableGuestBytes(impl, kSubstringHeaderBytes, function);
         StringImpl* owner = nullptr;

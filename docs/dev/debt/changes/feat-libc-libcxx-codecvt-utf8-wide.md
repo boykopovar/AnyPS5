@@ -1,0 +1,5 @@
+# libc
+
+## add Functional
+
+- [libc++ codecvt_utf8<wchar_t>](../../../core/libs/prx/libc/src/LibcxxCodecvtUtf8Wide.cpp) (libc) - the plain `codecvt<wchar_t, char, mbstate_t>` base conversions follow LLVM libc++ 17.0.6 (`locale.cpp`, `<codecvt>`) over this library's C locale `mbrtowc`, `mbrlen` and `wcrtomb` (UTF-8, 16-bit `wchar_t`), not a console module; console state behavior, the ignored locale pointer and titles' libc++ are unmeasured. NUL-splitting, incomplete UTF-8 in the 16-byte `mbstate_t`, partial output and next pointers follow libc++; `do_encoding` and `do_max_length` return 1, `do_unshift` writes no bytes. Destructor frees a named locale, as the PS5 payload SDK's `freelocale` does; the console exports no `freelocale`. `__codecvt_utf8<wchar_t>` conversions and base type info follow libc++ 17.0.6 with 16-bit `wchar_t` (UCS-2, so a surrogate or four-byte sequence is an error). An inaccessible object or range throws `std::invalid_argument`, where libc++ crashes. Closes when: a title's libc++ is compared

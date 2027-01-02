@@ -248,6 +248,12 @@ PathText ReadPath(const void* path, const char* caller) {
     return {std::move(text), address};
 }
 
+void ReleasePath(const void* path) {
+    StringBytes descriptor{};
+    std::memcpy(descriptor.data(), path, descriptor.size());
+    ReleaseString(descriptor);
+}
+
 void WritePath(void* result, const std::string& text, std::uint64_t capacity, const char* caller) {
     const auto descriptor = MakeString(text, capacity);
     if (!GuestCopyOut_nid_no_patch(result, descriptor.data(), descriptor.size())) {

@@ -5,6 +5,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <typeinfo>
+#if defined(__linux__) && defined(__x86_64__)
+#include <dlfcn.h>
+#include <sys/prctl.h>
+#endif
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -40,6 +44,14 @@ void NativeTerminateHandler() {
     std::fflush(stderr);
 }
 
+LibcTerminateHandler previousHandler = nullptr;
+
+void ChainedTerminateHandler() {
+    std::fputs("chained-handler-invoked\n", stderr);
+    std::fflush(stderr);
+    previousHandler();
+}
+
 void ForeignTerminateHandler() {
     REQUIRE(expectedGlobals != nullptr);
     REQUIRE(expectedGlobals->caught != nullptr);
@@ -59,6 +71,21 @@ int main(int argc, char** argv) {
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
     _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
 #endif
+#if defined(__linux__) && defined(__x86_64__)
+    REQUIRE(prctl(PR_SET_NAME, "terminate-test", 0, 0, 0) == 0);
+    if (std::strcmp(argv[1], "host") == 0) {
+        void* library = dlopen("libstdc++.so.6", RTLD_NOW | RTLD_NOLOAD);
+        REQUIRE(library != nullptr);
+        const auto terminate = reinterpret_cast<void (*)()>(dlsym(library, "_ZSt9terminatev"));
+        REQUIRE(terminate != nullptr);
+        terminate();
+        return 4;
+    }
+#endif
+    if (std::strcmp(argv[1], "chained-handler") == 0) {
+        previousHandler = _ZSt13set_terminatePFvvE_nid_postfix(ChainedTerminateHandler);
+        __cxa_call_terminate_nid_postfix(nullptr);
+    }
     if (std::strcmp(argv[1], "null") == 0) {
         __cxa_call_terminate_nid_postfix(nullptr);
     }

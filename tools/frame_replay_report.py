@@ -5,6 +5,7 @@ import hashlib
 import json
 import math
 import os
+from fractions import Fraction
 from pathlib import Path, PurePosixPath
 import re
 import stat
@@ -277,7 +278,10 @@ def parse_replay_result(stdout, stderr="", expected_commit=None, repeat=1):
             for key in ("replay_s", "p50"):
                 if type(entry.get(key)) not in (int, float) or not 0 <= entry[key] <= MAX_REPLAY_MEASUREMENT:
                     raise ValueError(f"pass.{key} must be a finite nonnegative number")
-        if len(passes) == 1 and (passes[0]["frames"] != native["frames"] or len(each) != max(0, native["frames"] - 1)):
+        measured = passes[1:] if len(passes) > 1 else passes
+        frames = sum(entry["frames"] for entry in measured)
+        intervals = sum(max(0, entry["frames"] - 1) for entry in measured)
+        if frames != native["frames"] or intervals != len(each):
             raise ValueError("native replay pass/frame counts disagree")
         _record_skipped_memory(native, result["issues"])
         result["native"] = native
@@ -523,6 +527,54 @@ def comparison_host_context(host):
         ("gpu", ("device", "vendor_id", "device_id", "driver", "driver_info", "driver_version_raw", "vulkan_api")))}
 
 
+def _comparison_median(values):
+    if not values:
+        return None
+    ordered = sorted(values)
+    middle = len(ordered) // 2
+    if len(ordered) % 2:
+        return ordered[middle]
+    return float((Fraction(str(ordered[middle - 1])) + Fraction(str(ordered[middle]))) / 2)
+
+
+def _comparison_delta(before, after):
+    if before is None or after is None:
+        return None, None
+    baseline = Fraction(str(before))
+    difference = Fraction(str(after)) - baseline
+    change = int(difference) if isinstance(before, int) and isinstance(after, int) else float(difference)
+    if not before or not after:
+        return change, None
+    try:
+        return change, float(100 * difference / baseline)
+    except OverflowError:
+        return change, None
+
+
+def _comparison_metric_cell(metric, healthy_trials):
+    if metric["median"] is None:
+        return "unavailable"
+    median, low, high = (str(metric[key]).removesuffix(".0") for key in ("median", "min", "max"))
+    sample = f" (n={metric['n']})" if metric["n"] < healthy_trials else ""
+    return f"{median} [{low}, {high}]{sample}"
+
+
+def _comparison_percent_cell(value):
+    if value is None:
+        return "unavailable"
+    if value == -100:
+        return "≈-100%"
+    rounded = f"{value:+.3g}"
+    return f"{value:+}%" if rounded == "-100" else f"{rounded}%"
+
+
+def _comparison_text(value):
+    text = value.strip().replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    text = text.replace("\r", " ").replace("\n", " ")
+    text = re.sub(r"([\\|`*_\[\]~]|^[#+-])", r"\\\1", text)
+    return re.sub(r"^(\d+)([.)])(?=\s|$)", r"\1\\\2", text)
+
+
 def replay_comparison_report(report, markdown=False):
     if not isinstance(report, dict) or report.get("format") != "aps5-frame-replay-comparison/1" or not isinstance(report.get("runs"), list):
         raise ValueError("expected aps5-frame-replay-comparison/1 with runs")
@@ -563,15 +615,19 @@ def replay_comparison_report(report, markdown=False):
                 value = comparison_metric(row["assessment"]["native"], key)
                 if value is not None:
                     values.append(value)
-            metrics[key] = {"n": len(values), "median": statistics.median(values) if values else None,
+            metrics[key] = {"n": len(values), "median": _comparison_median(values),
                             "min": min(values) if values else None, "max": max(values) if values else None}
         observations[arm] = {"attempted_trials": len(runs), "healthy_trials": len(eligible), "metrics": metrics}
     recipe = result.get("recipe", {})
     arms = recipe.get("arms", {}) if isinstance(recipe, dict) else {}
     settings = [arms.get(arm) for arm in ("baseline", "candidate")] if isinstance(arms, dict) else [None, None]
-    same_settings = all(isinstance(arm, dict) and isinstance(arm.get("environment"), dict) for arm in settings)
+    shared = recipe.get("environment", {}) if isinstance(recipe, dict) else None
+    same_settings = isinstance(shared, dict) and all(
+        isinstance(arm, dict) and isinstance(arm.get("environment"), dict) for arm in settings)
     if same_settings:
-        same_settings = all(settings[0].get(key) == settings[1].get(key) for key in ("environment", "replay", "library_dirs", "commit"))
+        baseline, candidate = ({**shared, **arm["environment"]} for arm in settings)
+        same_settings = baseline == candidate and all(
+            settings[0].get(key) == settings[1].get(key) for key in ("replay", "library_dirs", "commit"))
     self_baseline = bool(inputs.get("baseline")) and inputs.get("baseline") == inputs.get("candidate") and same_settings
     result["observations"] = observations
     result["self_baseline"] = self_baseline
@@ -599,24 +655,17 @@ def replay_comparison_report(report, markdown=False):
             if len(contexts) == 2 and contexts[0] != contexts[1]:
                 pair["issues"].append("observed invocation host contexts differ")
             for key in METRICS:
-                values = [comparison_metric(members[arm]["assessment"]["native"], key)
-                          for arm in ("baseline", "candidate")]
-                before, after = values
-                percentage = (after / before - 1) * 100 if not pair["issues"] and None not in values and before > 0 and after > 0 else None
-                if percentage is not None and not math.isfinite(percentage):
-                    percentage = None
+                before, after = (comparison_metric(members[arm]["assessment"]["native"], key)
+                                 for arm in ("baseline", "candidate"))
+                change, percentage = (None, None) if pair["issues"] else _comparison_delta(before, after)
                 pair["metrics"][key] = {"baseline": before, "candidate": after,
-                                         "change": after - before if not pair["issues"] and None not in values else None,
-                                         "change_pct": percentage}
+                                         "change": change, "change_pct": percentage}
         pairs.append(pair)
     result["pairs"] = pairs
     paired = {}
     for key in METRICS:
         values = [pair["metrics"][key]["change_pct"] for pair in pairs if key in pair["metrics"] and pair["metrics"][key]["change_pct"] is not None]
-        median = statistics.median(values) if values else None
-        if median is not None and not math.isfinite(median):
-            median = statistics.median([value / 2 for value in values]) * 2
-        paired[key] = {"n": len(values), "median_change_pct": median,
+        paired[key] = {"n": len(values), "median_change_pct": _comparison_median(values),
                        "min_change_pct": min(values) if values else None, "max_change_pct": max(values) if values else None}
     result["paired_observations"] = paired
     result["notes"] = list(dict.fromkeys([*result.get("notes", []), *LIMITATIONS,
@@ -633,30 +682,33 @@ def replay_comparison_report(report, markdown=False):
                                             *[f"{item} (runs: {', '.join(labels)})" for item, labels in unknown_runs.items()]]))
     if not markdown:
         return result
-    escape = lambda value: str(value).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("|", "\\|").replace("`", "\\`").replace("\r", " ").replace("\n", " ")
     lines = ["# Frame replay observations", "", f"Self-baseline: {'yes' if self_baseline else 'no'}.", "",
              "| Arm | Completed healthy / attempted trials | Replay seconds median [min, max] | Replay throughput median [min, max] | Ready-frame p50 ms median [min, max] | Warm ms per frame median [min, max] | Warm GPU ms per frame median [min, max] |",
              "| --- | --- | --- | --- | --- | --- | --- |"]
     for arm, observation in observations.items():
-        cells = []
-        for metric in observation["metrics"].values():
-            cells.append("unavailable" if metric["median"] is None else f"{metric['median']:g} [{metric['min']:g}, {metric['max']:g}]")
+        cells = [_comparison_metric_cell(metric, observation["healthy_trials"]) for metric in observation["metrics"].values()]
         lines.append(f"| {arm} | {observation['healthy_trials']} / {observation['attempted_trials']} | " + " | ".join(cells) + " |")
-    lines.extend(["", "| Run | Arm | Phase | Exit | Evidence issues |", "| --- | --- | --- | --- | --- |"])
+    lines.extend(["", "| Run | Arm | Phase | Iteration | Exit | Evidence issues |", "| --- | --- | --- | --- | --- | --- |"])
     for index, row in enumerate(result["runs"], 1):
-        issues = row.get("assessment", {}).get("issues", [])
-        lines.append("| " + " | ".join(escape(value) for value in (index, row.get("arm", "unavailable"), row.get("phase", "unavailable"), row.get("returncode", "unavailable"), "; ".join(issues) or "none recorded")) + " |")
+        code = row.get("returncode")
+        status = str(code) if code is not None else "unavailable"
+        if row["timed_out"]:
+            status += " (timeout)"
+        if row["log_limit"]:
+            status += " (log limit)"
+        issues = "; ".join(row["assessment"]["issues"]) or "none recorded"
+        lines.append(f"| {index} | {row['arm']} | {row['phase']} | {row['iteration']} | {status} | {_comparison_text(issues)} |")
     lines.extend(["", "| Trial pair | Replay seconds change | Throughput change | Ready-frame p50 change | Warm ms per frame change | Warm GPU ms per frame change | Evidence issues |",
                   "| --- | --- | --- | --- | --- | --- | --- |"])
     for pair in pairs:
         cells = []
         for key in METRICS:
             value = pair["metrics"].get(key, {}).get("change_pct")
-            cells.append("unavailable" if value is None else f"{value:+.3g}%")
-        lines.append(f"| {pair['iteration']} | " + " | ".join(cells) + " | " + escape("; ".join(pair["issues"]) or "none recorded") + " |")
+            cells.append(_comparison_percent_cell(value))
+        lines.append(f"| {pair['iteration']} | " + " | ".join(cells) + " | " + _comparison_text("; ".join(pair["issues"]) or "none recorded") + " |")
     for label in ("issues", "unknowns", "notes"):
         lines.extend(["", f"{label.capitalize()}:", ""])
-        lines.extend(f"- {escape(value)}" for value in result.get(label, []))
+        lines.extend(f"- {_comparison_text(value)}" for value in result.get(label, []))
     return "\n".join(lines) + "\n"
 
 

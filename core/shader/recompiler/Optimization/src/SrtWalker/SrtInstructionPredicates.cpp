@@ -90,6 +90,8 @@ bool IsRuntimeUniformOp(IrOpcode opcode) {
         case IrOpcode::IMul64:
         case IrOpcode::SMin32:
         case IrOpcode::UMin32:
+        case IrOpcode::SMax32:
+        case IrOpcode::UMax32:
         case IrOpcode::ShiftLeftLogical32:
         case IrOpcode::ShiftLeftLogical64:
         case IrOpcode::ShiftRightLogical32:

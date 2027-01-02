@@ -8,18 +8,22 @@
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ResultWarnings.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
 #include "prx/libc/include/general/AtomicSharedPtr.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ThreadScratch.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <map>
 #include <mutex>
+#include <optional>
+#include <set>
 #include <stdexcept>
 
 namespace AgcDriver::Graphics {
@@ -28,7 +32,7 @@ namespace {
 
 constexpr std::uint64_t UnitBytes = 65536;
 constexpr std::size_t ReasonCount = static_cast<std::size_t>(PublishReason::Count);
-constexpr const char* ReasonNames[ReasonCount] = {"hook", "region", "indirect", "copy-src", "copy-dst", "fill", "fill-clear", "label", "keys", "scanout", "validate", "upload", "tail", "evict", "retire", "teardown", "address", "other"};
+constexpr const char* ReasonNames[ReasonCount] = {"hook", "region", "indirect", "copy-src", "copy-dst", "fill", "fill-clear", "label", "keys", "scanout", "validate", "upload", "tail", "evict", "retire", "teardown", "address", "other", "unwatched"};
 
 std::uint64_t BudgetBytes(const Context& context) {
     static const char* text = std::getenv("APS5_UNIT_SHADOW_MIB");
@@ -435,8 +439,10 @@ bool recordCopiesOnCpu(const UnitShadow& shadow, const std::vector<SlabCopies>& 
             for (std::uint64_t at = piece.address; at < piece.address + piece.size;) {
                 const auto next = std::min(piece.address + piece.size, (at & ~(UnitBytes - 1)) + UnitBytes);
                 const auto bytes = static_cast<std::size_t>(next - at);
-                if (GuestMemory::UnchangedSinceCollected(at, bytes, checked)) GuestMemory::StoreOwnBytes(at, host->Bytes().subspan(static_cast<std::size_t>(piece.offset + (at - piece.address)), bytes));
-                else Stats().staleDroppedCpu.fetch_add(1, std::memory_order_relaxed);
+                if (GuestMemory::UnchangedSinceCollected(at, bytes, checked)) {
+                    const GuestMemory::ImageSaveScope saving;
+                    GuestMemory::StoreOwnBytes(at, host->Bytes().subspan(static_cast<std::size_t>(piece.offset + (at - piece.address)), bytes));
+                } else Stats().staleDroppedCpu.fetch_add(1, std::memory_order_relaxed);
                 at = next;
             }
         }
@@ -516,6 +522,36 @@ void verifyPublished(const UnitShadow& shadow, const std::vector<SlabCopies>& co
     }
 }
 
+bool appendProduced(const UnitShadow& shadow, std::uint64_t unit, std::vector<SlabCopies>& copies, std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges, std::uint64_t& bytes) {
+    const auto& slab = shadow.slabs[static_cast<std::size_t>(unit / SlabUnits())];
+    const auto [unitBegin, unitEnd] = shadow.UnitRange(unit);
+    bool copied = false;
+    for (const auto& [from, to] : shadow.produced[unit]) {
+        const auto begin = std::max(unitBegin, shadow.UnitBegin(unit) + from);
+        const auto end = std::min(unitEnd, shadow.UnitBegin(unit) + to);
+        if (end <= begin) continue;
+        const VkBufferCopy region{(unit - slab->firstUnit) * UnitBytes + (begin - shadow.UnitBegin(unit)), begin - shadow.importBase + shadow.importLead, end - begin};
+        if (!copies.empty() && copies.back().slab == slab && copies.back().regions.back().dstOffset + copies.back().regions.back().size == region.dstOffset) {
+            copies.back().regions.back().size += region.size;
+            ranges.back().second = end;
+        } else {
+            if (copies.empty() || copies.back().slab != slab) copies.push_back({slab, {}});
+            copies.back().regions.push_back(region);
+            ranges.emplace_back(begin, end);
+        }
+        bytes += end - begin;
+        copied = true;
+    }
+    return copied;
+}
+
+void noteUnwatchedStore(std::uint64_t bytes, std::uint64_t address) {
+    static std::atomic<std::uint64_t> stores{0};
+    const auto count = stores.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (!std::has_single_bit(count)) return;
+    std::fprintf(stderr, "[shadow] #%llu: %llu KiB of a store at 0x%llx went from their slab into guest memory at once: the memory left the write watch during the store\n", static_cast<unsigned long long>(count), static_cast<unsigned long long>(bytes / 1024), static_cast<unsigned long long>(address));
+}
+
 std::atomic<std::uint64_t> publishesInProgress{0};
 
 class PublishInProgress {
@@ -535,6 +571,7 @@ std::size_t publishUnits(const std::shared_ptr<UnitShadow>& shadow, std::uint64_
     std::uint64_t bytes = 0;
     std::size_t units = 0;
     const auto checked = GuestMemory::TrackerGeneration();
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> retiled;
     {
         // The stamps judged below see every CPU store into the live selected units up to now: a
         // store no collect walked yet would read as fresh and the copy would land over it. Every
@@ -544,6 +581,7 @@ std::size_t publishUnits(const std::shared_ptr<UnitShadow>& shadow, std::uint64_
             std::lock_guard lock(registry.mutex);
             for (auto unit = first; unit <= last; ++unit) {
                 if (!selected[static_cast<std::size_t>(unit - first)] || !shadow->Live(unit)) continue;
+                retiled.emplace_back(unit, shadow->generation[unit]);
                 walkFirst = std::min(walkFirst, unit);
                 walkLast = std::max(walkLast, unit);
             }
@@ -553,10 +591,19 @@ std::size_t publishUnits(const std::shared_ptr<UnitShadow>& shadow, std::uint64_
         const auto walkEnd = std::min(shadow->UnitBegin(walkLast + 1), shadow->ImportEnd());
         if (walkEnd > walkBegin) GuestMemory::CollectWritesUncached(walkBegin, static_cast<std::size_t>(walkEnd - walkBegin));
     }
+    std::vector<std::uint64_t> overwritten;
+    for (const auto& [unit, generation] : retiled) {
+        const auto [unitBegin, unitEnd] = shadow->UnitRange(unit);
+        if (unitEnd <= unitBegin) continue;
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+        GuestMemory::AliasWrittenRanges(unitBegin, static_cast<std::size_t>(unitEnd - unitBegin), generation, ranges);
+        if (!ranges.empty()) overwritten.push_back(unit);
+    }
     {
         std::lock_guard lock(registry.mutex);
         std::vector<std::uint8_t> changed, cpu;
         changedUnits(*shadow, first, last, changed, cpu);
+        for (const auto unit : overwritten) changed[static_cast<std::size_t>(unit - first)] = GuestMemory::BlockWritten;
         std::uint32_t ended = 0;
         for (auto unit = first; unit <= last; ++unit) {
             const auto k = static_cast<std::size_t>(unit - first);
@@ -575,24 +622,7 @@ std::size_t publishUnits(const std::shared_ptr<UnitShadow>& shadow, std::uint64_
                 ++ended;
                 continue;
             }
-            const auto [unitBegin, unitEnd] = shadow->UnitRange(unit);
-            bool copied = false;
-            for (const auto& [from, to] : shadow->produced[unit]) {
-                const auto begin = std::max(unitBegin, shadow->UnitBegin(unit) + from);
-                const auto end = std::min(unitEnd, shadow->UnitBegin(unit) + to);
-                if (end <= begin) continue;
-                const VkBufferCopy region{(unit - slab->firstUnit) * UnitBytes + (begin - shadow->UnitBegin(unit)), begin - shadow->importBase + shadow->importLead, end - begin};
-                if (!copies.empty() && copies.back().slab == slab && copies.back().regions.back().dstOffset + copies.back().regions.back().size == region.dstOffset) {
-                    copies.back().regions.back().size += region.size;
-                    ranges.back().second = end;
-                } else {
-                    if (copies.empty() || copies.back().slab != slab) copies.push_back({slab, {}});
-                    copies.back().regions.push_back(region);
-                    ranges.emplace_back(begin, end);
-                }
-                bytes += end - begin;
-                copied = true;
-            }
+            const bool copied = appendProduced(*shadow, unit, copies, ranges, bytes);
             shadow->published[unit] = 1;
             ++ended;
             if (!copied) continue;
@@ -696,6 +726,10 @@ bool UnitShadowEnabled() {
 
 std::uint64_t PublishedAddressBytes() {
     return Stats().publishedBytes[static_cast<std::size_t>(PublishReason::Address)].load(std::memory_order_relaxed);
+}
+
+std::uint64_t PublishedUnwatchedBytes() {
+    return Stats().publishedBytes[static_cast<std::size_t>(PublishReason::Unwatched)].load(std::memory_order_relaxed);
 }
 
 bool ShadowVerify() {
@@ -1042,16 +1076,24 @@ std::vector<ShadowRun> ShadowSources(const Context& context, const HostImport& i
 }
 
 void MarkShadowed(const HostImport& import, std::span<const ShadowedRange> ranges, std::uint64_t generation) {
-    if (!UnitShadowEnabled() || ranges.empty() || generation == 0) return;
+    if (!UnitShadowEnabled() || ranges.empty()) return;
+    const bool watched = generation != 0;
+    std::optional<PublishInProgress> inProgress;
+    if (!watched) inProgress.emplace();
     auto& registry = Registry();
+    std::shared_ptr<UnitShadow> shadow;
+    std::vector<SlabCopies> copies;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> stored;
+    std::uint64_t storedBytes = 0;
     std::uint64_t bytes = 0;
     std::uint64_t lost = 0;
     {
         std::lock_guard lock(registry.mutex);
-        const auto shadow = find(registry, import);
+        shadow = find(registry, import);
         if (shadow == nullptr) return;
         const auto present = Recorder::Presents();
-        bool turnedLive = false;
+        bool changesLive = false;
+        std::set<std::uint64_t> handed;
         for (const auto& [begin, end, slab] : ranges) {
             if (end <= begin) continue;
             bytes += end - begin;
@@ -1066,10 +1108,12 @@ void MarkShadowed(const HostImport& import, std::span<const ShadowedRange> range
                 const auto from = static_cast<std::uint32_t>(std::max(begin, shadow->UnitBegin(unit)) - shadow->UnitBegin(unit));
                 const auto to = static_cast<std::uint32_t>(std::min(end, shadow->UnitBegin(unit + 1)) - shadow->UnitBegin(unit));
                 auto& produced = shadow->produced[unit];
-                if (!shadow->Live(unit)) {
-                    ++shadow->liveUnits;
-                    turnedLive = true;
-                    produced.clear();
+                if (watched || handed.insert(unit).second) {
+                    const bool live = shadow->Live(unit);
+                    if (!live) produced.clear();
+                    if (watched && !live) ++shadow->liveUnits;
+                    if (!watched && live) --shadow->liveUnits;
+                    changesLive = changesLive || live != watched;
                 }
                 AddProducedSpan(produced, from, to);
                 shadow->generation[unit] = generation;
@@ -1078,9 +1122,18 @@ void MarkShadowed(const HostImport& import, std::span<const ShadowedRange> range
                 current->lastUse = present;
             }
         }
-        if (turnedLive) liveChanged();
+        for (const auto unit : handed) appendProduced(*shadow, unit, copies, stored, storedBytes);
+        if (changesLive) liveChanged();
+    }
+    if (!stored.empty()) {
+        Stats().published[static_cast<std::size_t>(PublishReason::Unwatched)].fetch_add(1, std::memory_order_relaxed);
+        Stats().publishedBytes[static_cast<std::size_t>(PublishReason::Unwatched)].fetch_add(storedBytes, std::memory_order_relaxed);
+        noteUnwatchedStore(storedBytes, stored.front().first);
+        recordCopies(*shadow, copies, stored, storedBytes);
+        if (ShadowVerify()) verifyPublished(*shadow, copies);
     }
     if (lost != 0) {
+        NoteResultWarning(ResultWarning::ShadowResultsLost);
         Stats().slabLost.fetch_add(lost, std::memory_order_relaxed);
         static std::atomic<int> reports{0};
         if (reports.fetch_add(1) < 4) std::fprintf(stderr, "[shadow] %llu retiled units of import 0x%llx lost their slab before they were marked\n", static_cast<unsigned long long>(lost), static_cast<unsigned long long>(import.base));
@@ -1129,6 +1182,7 @@ void RetireShadow(VkDevice device, const HostImport& import, const std::function
         if (GuestMemory::GpuMutex().HeldByThisThread() && shadow->context.device == device) {
             published = publishUnits(shadow, 0, shadow->Units() - 1, selected, PublishReason::Retire);
         } else {
+            NoteResultWarning(ResultWarning::ShadowResultsLost);
             Stats().lostOnRetire.fetch_add(shadow->liveUnits, std::memory_order_relaxed);
             static std::atomic<int> reports{0};
             if (reports.fetch_add(1) < 4) std::fprintf(stderr, "[shadow] import 0x%llx+0x%llx retired outside the device lock: %u shadowed units lost\n", static_cast<unsigned long long>(import.base), static_cast<unsigned long long>(import.bytes), shadow->liveUnits);
