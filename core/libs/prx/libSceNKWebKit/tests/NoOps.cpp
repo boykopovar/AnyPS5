@@ -37,7 +37,6 @@ int main() {
     WKContextSetPlugInAutoStartOriginHashes();
     WKContextSetPlugInAutoStartOrigins();
     WKContextSetPlugInAutoStartOriginsFilteringOutEntriesAddedAfterTime();
-    WKContextSetPrimaryWebsiteDataStore();
     WKCookieManagerDeleteAllCookies();
     WKCookieManagerSetHTTPCookieAcceptPolicy();
     WKPreferencesSetQTKitEnabled();

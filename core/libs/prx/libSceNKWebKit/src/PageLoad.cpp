@@ -171,7 +171,7 @@ NKWebKit::ProcessPool& FillConfiguration(NKWebKit::PageConfiguration& configurat
     if (!configuration.preferences) configuration.preferences = group.preferences;
     if (!configuration.preferences) GuestFault_nid_no_patch(function);
     if (!configuration.userContentController) configuration.userContentController = Retained<Object>::Share(group.userContentController.Get());
-    if (!configuration.websiteDataStore) configuration.websiteDataStore = DefaultWebsiteDataStore();
+    if (!configuration.websiteDataStore) configuration.websiteDataStore = pool.PrimaryDataStore();
     return pool;
 }
 
@@ -214,6 +214,7 @@ const void* APS5_VABI WKViewCreate(const void* configurationRef) {
         process = pool.unlaunchedProcess;
     }
     page->loader = std::make_shared<PageLoader>(*page, std::move(process));
+    pool.AddSessionOf(static_cast<const WebsiteDataStore&>(*configuration->websiteDataStore));
     pool.configuration->processSwapsOnNavigationFromExperimentalFeatures =
         static_cast<const Preferences&>(*configuration->preferences).GetBool(u"ProcessSwapOnCrossSiteNavigationEnabled");
     page->loader->InitializeWebPage();

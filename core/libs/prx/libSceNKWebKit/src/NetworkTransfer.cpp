@@ -61,9 +61,11 @@
 #include "prx/libkernel/include/Api.hpp"
 
 #include <atomic>
+#include <cctype>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdlib>
+#include <iterator>
 #include <mutex>
 #include <stdexcept>
 #include <string_view>
@@ -83,6 +85,7 @@ enum Option : std::int32_t {
     kVerifyHost = 81,
     kDnsCacheTimeout = 92,
     kNoSignal = 99,
+    kProxyAuthentication = 111,
     kProtocols = 181,
     kWriteData = 10001,
     kUrl = 10002,
@@ -91,20 +94,30 @@ enum Option : std::int32_t {
     kHeaderData = 10029,
     kProgressData = 10057,
     kCertificateFile = 10065,
-    kConnectTo = 10243,
+    kNoProxy = 10177,
+    kResolve = 10203,
     kWriteFunction = 20011,
     kHeaderFunction = 20079,
     kProgressFunction = 20219,
+    kCertificates = 40309,
 };
 
 constexpr std::int32_t kInfoResponseCode = 0x200002;
+constexpr std::int32_t kInfoConnectCode = 0x200016;
+constexpr std::int32_t kInfoProxyAuthentication = 0x200018;
 constexpr std::int32_t kInfoDownloadLength = 0x60000f;
 constexpr long long kGlobalInitAll = 3;
 constexpr std::int64_t kHttpAndHttps = 3;
 constexpr std::int64_t kConnectTimeoutSeconds = 30;
 constexpr std::int64_t kDnsCacheSeconds = 300;
 constexpr std::int32_t kErrorHostNotFound = 6;
+constexpr std::int32_t kErrorReceive = 56;
 constexpr std::int32_t kErrorCertificate = 60;
+constexpr std::int64_t kConnected = 200;
+constexpr std::int64_t kProxyWantsSignIn = 407;
+constexpr std::int64_t kBasicAndDigest = 3;
+constexpr int kReadOnly = 0;
+constexpr unsigned kCopiesBlob = 1;
 
 using Handle = std::unique_ptr<CURL, decltype([](CURL* handle) { curl_easy_cleanup_nid_postfix(handle); })>;
 
@@ -126,18 +139,74 @@ std::vector<CurlSlist> ListOf(std::vector<std::string>& lines) {
     return list;
 }
 
-std::vector<std::string> RoutesOf(const std::string& address) {
-    const auto start = address.find("://") + 3;
-    const auto host = address.substr(start, address.find_first_of(":/?#", start) - start);
-    DnsOverride::Address overridden{};
-    if (!DnsOverride::LookupOverride(host.c_str(), overridden)) return {};
-    return {"::" + DnsOverride::LookupNode(host) + ":"};
+std::vector<std::string> KnownHostsOf(const NetworkRequest& request) {
+    std::vector<std::string> knownHosts;
+    for (const auto* address : {&request.address, &request.proxy.address}) {
+        const auto schemeEnd = address->find("://");
+        if (schemeEnd == std::string::npos) continue;
+        const auto start = schemeEnd + 3;
+        auto host = address->substr(start, address->find_first_of("/?#", start) - start);
+        host.erase(0, host.rfind('@') + 1);
+        std::string port = address->starts_with("https:") ? "443" : "80";
+        if (const auto colon = host.find(':'); colon != std::string::npos) {
+            port = host.substr(colon + 1);
+            host.resize(colon);
+        }
+        DnsOverride::Address overridden{};
+        if (!DnsOverride::LookupOverride(host.c_str(), overridden)) continue;
+        const auto node = DnsOverride::LookupNode(host);
+        if (host.ends_with('.')) host.pop_back();
+        knownHosts.push_back(host + ":" + port + ":" + node);
+    }
+    return knownHosts;
 }
 
 std::string CertificateFile() {
     const char* const sandbox = sceKernelGetFsSandboxRandomWord();
     if (!sandbox) throw std::runtime_error("NKWebKit page load: no sandbox with a certificate file");
     return std::string("/") + sandbox + "/common/cert/CA_LIST.cer";
+}
+
+std::string ContentsOf(const std::string& path) {
+    std::string contents;
+    const int file = open_nid_postfix(path.c_str(), kReadOnly, 0);
+    if (file < 0) return contents;
+    char part[4096];
+    for (auto size = read_nid_postfix(file, part, std::size(part)); size > 0; size = read_nid_postfix(file, part, std::size(part))) contents.append(part, static_cast<std::size_t>(size));
+    close_nid_postfix(file);
+    return contents;
+}
+
+std::string WithRefusedControls(std::string address) {
+    for (auto escape = address.find('%'); escape != std::string::npos; escape = address.find('%', escape + 1)) {
+        const auto digits = address.substr(escape + 1, 2);
+        if (digits.size() == 2 && (digits[0] == '0' || digits[0] == '1') && std::isxdigit(static_cast<unsigned char>(digits[1]))) address.replace(escape, 3, "\x01");
+    }
+    return address;
+}
+
+void SetProxy(CURL* handle, const NetworkProxy& proxy) {
+    SetOption(handle, kProxy, WithRefusedControls(proxy.address).c_str());
+    if (proxy.address.empty()) return;
+    SetOption(handle, kNoProxy, proxy.ignoredHosts.c_str());
+    SetOption(handle, kProxyAuthentication, proxy.authentication);
+}
+
+void SetTrustedCertificates(CURL* handle, const std::string& additional) {
+    if (additional.empty()) return SetOption(handle, kCertificateFile, CertificateFile().c_str());
+    auto certificates = ContentsOf(CertificateFile()) + "\n" + additional;
+    guest_curl_blob blob{certificates.data(), certificates.size(), kCopiesBlob};
+    SetOption(handle, kCertificates, &blob);
+}
+
+std::int64_t ProxyAuthentications() {
+    return ProgramWebKitVersion() == WebKitVersion::V616 ? kBasicAndDigest : ~std::int64_t{0};
+}
+
+bool RefusesConnection(std::int64_t status, std::int64_t connectCode) {
+    if (connectCode == 0 || connectCode == kConnected) return false;
+    const auto version = ProgramWebKitVersion();
+    return version == WebKitVersion::V610 || (version == WebKitVersion::V613 && status == 0 && connectCode != kProxyWantsSignIn);
 }
 
 std::optional<LoadError> ErrorOf(std::int32_t code) {
@@ -198,9 +267,11 @@ struct Transfer {
     std::condition_variable changed;
     bool mayContinue = false;
     std::atomic<bool> isCancelled{false};
+    bool isStopped = false;
 
     CURL* handle = nullptr;
     HttpResponse response;
+    std::int64_t connectCode = 0;
     bool responseIsComplete = false;
     bool hasGivenResponse = false;
     FirstError error;
@@ -216,16 +287,16 @@ std::int32_t Transfer::perform() {
     if (!owner) throw std::bad_alloc();
     handle = owner.get();
     auto headers = ListOf(request.headers);
-    auto routes = RoutesOf(request.address);
-    auto connectTo = ListOf(routes);
+    auto knownHosts = KnownHostsOf(request);
+    auto resolve = ListOf(knownHosts);
 
     SetOption(handle, kUrl, request.address.c_str());
     SetOption(handle, kHttpHeader, headers.empty() ? nullptr : headers.data());
-    if (!connectTo.empty()) SetOption(handle, kConnectTo, connectTo.data());
+    if (!resolve.empty()) SetOption(handle, kResolve, resolve.data());
     SetOption(handle, kHttpGet, std::int64_t{1});
     SetOption(handle, kNoSignal, std::int64_t{1});
     SetOption(handle, kProtocols, kHttpAndHttps);
-    SetOption(handle, kProxy, "");
+    SetProxy(handle, request.proxy);
     SetOption(handle, kDnsCacheTimeout, kDnsCacheSeconds);
     SetOption(handle, kConnectTimeout, kConnectTimeoutSeconds);
     SetOption(handle, kLowSpeedLimit, std::int64_t{1});
@@ -233,7 +304,7 @@ std::int32_t Transfer::perform() {
     if (request.address.starts_with("https:")) {
         SetOption(handle, kVerifyPeer, std::int64_t{1});
         SetOption(handle, kVerifyHost, std::int64_t{2});
-        SetOption(handle, kCertificateFile, CertificateFile().c_str());
+        SetTrustedCertificates(handle, request.additionalRootCertificates);
     }
     SetOption(handle, kHeaderFunction, reinterpret_cast<void*>(&ReceiveHeader));
     SetOption(handle, kHeaderData, static_cast<void*>(this));
@@ -245,7 +316,7 @@ std::int32_t Transfer::perform() {
 
     const auto code = curl_easy_perform_nid_postfix(handle);
     if (error || isCancelled || !responseIsComplete || hasGivenResponse) return code;
-    if (code == 0 || ProgramWebKitVersion() != WebKitVersion::V616) giveResponse();
+    if (code == 0 || (code == kErrorReceive && connectCode == kProxyWantsSignIn) || ProgramWebKitVersion() != WebKitVersion::V616) giveResponse();
     return code;
 }
 
@@ -256,7 +327,11 @@ bool Transfer::receiveHeader(std::string_view line) {
         response.headers.emplace_back(line);
         return true;
     }
-    response.statusCode = static_cast<std::int32_t>(Information(handle, kInfoResponseCode, std::int64_t{0}));
+    const auto status = Information(handle, kInfoResponseCode, std::int64_t{0});
+    connectCode = Information(handle, kInfoConnectCode, std::int64_t{0});
+    if (request.address.starts_with("https:") && RefusesConnection(status, connectCode)) return false;
+    response.statusCode = static_cast<std::int32_t>(status ? status : connectCode);
+    response.proxyAuthentication = Information(handle, kInfoProxyAuthentication, std::int64_t{0}) & ProxyAuthentications();
     response.expectedLength = Information(handle, kInfoDownloadLength, std::int64_t{-1});
     responseIsComplete = true;
     return true;
@@ -271,7 +346,10 @@ bool Transfer::receiveData(std::string_view data) {
 bool Transfer::giveResponse() {
     hasGivenResponse = true;
     const auto start = std::chrono::steady_clock::now();
-    Tell([given = std::move(response)](const NetworkTransfer::Client& receiver) { receiver.didReceiveResponse(given); });
+    DispatchOnMainRunLoop([state = self.lock(), given = std::move(response)] {
+        if (!state->isStopped && state->client.didArrive) state->client.didArrive(given);
+        if (!state->isCancelled) state->client.didReceiveResponse(given);
+    });
     {
         std::unique_lock lock(mutex);
         changed.wait(lock, [this] { return mayContinue || isCancelled; });
@@ -310,6 +388,10 @@ void NetworkTransfer::Continue() {
         state->mayContinue = true;
     }
     state->changed.notify_one();
+}
+
+void NetworkTransfer::Stop() {
+    state->isStopped = true;
 }
 
 }  // namespace NKWebKit

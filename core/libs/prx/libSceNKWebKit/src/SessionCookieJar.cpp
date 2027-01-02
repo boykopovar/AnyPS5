@@ -315,6 +315,11 @@ void SessionCookieJar::deleteAllCookies() {
     m_cookies.clear();
 }
 
+void SessionCookieJar::deleteSessionCookies() {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    std::erase_if(m_cookies, [](const Cookie& stored) { return stored.session; });
+}
+
 CookieVector SessionCookieJar::cookiesForURL(const WtfAbi::URL& url) const {
     const StringView host = _ZNK3WTF3URL4hostEv(&url);
     CookieVector cookies;

@@ -16,6 +16,7 @@ public:
     void addCookie(const Cookie& cookie, const WtfAbi::URL& url);
     void deleteCookie(const WtfAbi::String& name, const WtfAbi::String& domain, const WtfAbi::String& path);
     void deleteAllCookies();
+    void deleteSessionCookies();
     CookieVector cookiesForURL(const WtfAbi::URL& url) const;
     CookieVector allCookies() const;
     CookieVector storedCookies(CookieText text) const;

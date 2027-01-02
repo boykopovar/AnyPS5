@@ -1452,10 +1452,6 @@ int APS5_VABI _ZN7WebCore16FrameLoadRequestC2ERNS_5FrameERKNS_15ResourceRequestE
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI WKContextGetCookieManager() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZN7WebCore7Element14scrollIntoViewEON3WTF8OptionalINS1_7VariantIJbNS_21ScrollIntoViewOptionsEEEEEE() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -5511,10 +5507,6 @@ int APS5_VABI _ZN7WebCore9FrameView18setViewExposedRectEN3WTF8OptionalINS_9Float
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI WKCookieManagerSetCookieForHostname() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZN7WebCore25WebSocketChannelInspector29didReceiveWebSocketFrameErrorEPNS_8DocumentERKN3WTF6StringE() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -5661,10 +5653,6 @@ int APS5_VABI _ZN7WebCore11MediaPlayer8seekableEv() {
 }
 
 int APS5_VABI _ZNK7WebCore9DOMWindow27pendingUnloadEventListenersEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI WKCookieManagerSetStorageAccessAPIEnabled() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -7617,18 +7605,6 @@ int APS5_VABI WKContextStopMemorySampler() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI WKHTTPCookieStoreDeleteAllCookies() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI WKHTTPCookieStoreSetCookieForHostname() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI WKHTTPCookieStoreSetHTTPCookieAcceptPolicy() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI WKImageCreateCairoSurface() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -7873,31 +7849,11 @@ int APS5_VABI WKWebsiteDataStoreClearBundleIdentifierInNetworkProcess() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI WKWebsiteDataStoreCreateNonPersistentDataStore() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI WKWebsiteDataStoreCreateWithConfiguration() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI WKWebsiteDataStoreDisableNetworkProxySettings() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI WKWebsiteDataStoreDoesStatisticsDomainIDExistInDatabase() {
     NotImplemented_nid_no_patch(__func__);
 }
 
 int APS5_VABI WKWebsiteDataStoreDumpResourceLoadStatistics() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI WKWebsiteDataStoreEnableCustomNetworkProxySettings() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI WKWebsiteDataStoreEnableDefaultNetworkProxySettings() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -7910,10 +7866,6 @@ int APS5_VABI WKWebsiteDataStoreGetFetchCacheOrigins() {
 }
 
 int APS5_VABI WKWebsiteDataStoreGetFetchCacheSizeForOrigin() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI WKWebsiteDataStoreGetHTTPCookieStore() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -7982,10 +7934,6 @@ int APS5_VABI WKWebsiteDataStoreRemoveLocalStorage() {
 }
 
 int APS5_VABI WKWebsiteDataStoreResetQuota() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI WKWebsiteDataStoreSetAdditionalRootCA() {
     NotImplemented_nid_no_patch(__func__);
 }
 

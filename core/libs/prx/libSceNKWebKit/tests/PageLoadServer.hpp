@@ -14,6 +14,7 @@
 
 #include "prx/libSceNKWebKit/tests/PageLoadScene.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include "prx/libc/include/PreciseWait.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -45,6 +46,8 @@ inline void CloseSocket(Socket socket) { close(socket); }
 constexpr auto kNoSocket = static_cast<Socket>(-1);
 constexpr char kTlsHandshake = 0x16;
 constexpr auto kLongestWait = 60s;
+
+inline void WaitShortly() { PreciseSleepUs(1000); }
 
 struct Listener {
     Listener() {
@@ -93,14 +96,16 @@ public:
         for (auto& connection : connections) connection.join();
     }
 
-    void Serve(const std::string& path, std::deque<Reply> list) {
+    void Serve(const std::string& path, std::deque<Reply> list) { ServeTarget("/" + path, std::move(list)); }
+
+    void ServeTarget(const std::string& target, std::deque<Reply> list) {
         const std::lock_guard lock(mutex);
-        replies["/" + path] = std::move(list);
+        replies[target] = std::move(list);
     }
 
-    void SendRest() {
+    void SendRest(std::chrono::milliseconds arrival = 200ms) {
         ++releases;
-        std::this_thread::sleep_for(200ms);
+        std::this_thread::sleep_for(arrival);
     }
 
     std::vector<std::string> TakeRequests() {
@@ -138,7 +143,7 @@ private:
         if (reply.staysOpen) ++waitingAnswers;
         if (!reply.text.empty()) send(client, reply.text.data(), static_cast<int>(reply.text.size()), flags);
         if (!reply.rest.empty()) {
-            while (releases == release && !isClosing) std::this_thread::sleep_for(1ms);
+            while (releases == release && !isClosing) WaitShortly();
             send(client, reply.rest.data(), static_cast<int>(reply.rest.size()), flags);
         }
         if (reply.staysOpen) {
@@ -183,6 +188,11 @@ inline Reply PartOf(std::string_view body, bool staysOpen) {
     return {"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 100\r\n\r\n" + std::string(body), staysOpen};
 }
 
+inline void TurnOnce() {
+    WKRunLoopCallOnMainThread([](void*) APS5_VABI { WKRunLoopStopMain(); }, nullptr);
+    WKRunLoopRunMain();
+}
+
 struct NetworkScene : Scene {
     using Scene::Scene;
 
@@ -202,7 +212,7 @@ struct NetworkScene : Scene {
         while (!isReached()) {
             if (std::chrono::steady_clock::now() > end) ExpectText(events, *parts.begin(), __LINE__);
             RunUntilIdle();
-            std::this_thread::sleep_for(1ms);
+            WaitShortly();
         }
         RunUntilIdle();
     }
@@ -221,7 +231,7 @@ struct NetworkScene : Scene {
         const auto end = std::chrono::steady_clock::now() + kLongestWait;
         while (std::chrono::steady_clock::now() < end) {
             if (auto reason = Stopped(&RunUntilIdle); reason != "no error") return reason;
-            std::this_thread::sleep_for(1ms);
+            WaitShortly();
         }
         return "no stop";
     }
@@ -276,6 +286,11 @@ struct NetworkScene : Scene {
         return Wait();
     }
 
+    void EndAndLoad(const std::string& address) {
+        WKPageTerminate(page);
+        LoadURL(address);
+    }
+
     static std::string FullAddress(const std::string& address) { return address.find(':') == std::string::npos ? server->root + address : address; }
 };
 
@@ -300,6 +315,13 @@ inline std::string ShownAs(const std::string& address, const std::string& progre
 
 inline std::string FailedWith(const std::string& error, const std::string& address) {
     return "\nfail " + error + " " + address + " | - - - - 0.10\nstart | " + address + " " + address + " - - 0.10" + ShownAs(address, "0.10");
+}
+
+inline std::string LineOf(const std::string& request, const std::string& name) {
+    const auto start = request.find("\r\n" + name + ": ");
+    if (start == std::string::npos) return "-";
+    const auto value = start + name.size() + 4;
+    return request.substr(value, request.find("\r\n", value) - value);
 }
 
 inline std::string AddressWithName(const std::string& path) { return "http://name:word@" + server->root.substr(7) + path; }

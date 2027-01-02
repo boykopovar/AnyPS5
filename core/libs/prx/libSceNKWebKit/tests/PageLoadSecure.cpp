@@ -15,6 +15,7 @@ namespace {
 
 using namespace PageLoadServer;
 
+constexpr std::uint32_t kSdk500 = 0x05000000;
 constexpr std::uint32_t kPollTime = 50;
 constexpr std::uint32_t kReadTime = 60'000;
 constexpr std::string_view kSecurePage = "<title>Secure</title>";
@@ -78,6 +79,7 @@ private:
             Require(mbedtls_ssl_setup(&session, &config) == 0);
             mbedtls_ssl_set_bio(&session, &client, mbedtls_net_send, mbedtls_net_recv, mbedtls_net_recv_timeout);
             if (mbedtls_ssl_handshake(&session) == 0) Answer(session);
+            else hasRefusedClient = true;
             mbedtls_ssl_free(&session);
             mbedtls_net_free(&client);
         }
@@ -106,6 +108,7 @@ private:
 
 public:
     std::atomic<bool> sendsRest{false};
+    std::atomic<bool> hasRefusedClient{false};
 
 private:
     std::atomic<bool> isClosing{false};
@@ -146,6 +149,7 @@ private:
 void ListenToChallenges(NetworkScene& scene, bool asksFirst) {
     WKPageNavigationClientV3 client{};
     client.base = {3, &scene};
+    client.didStartProvisionalNavigation = &Started;
     client.didFailProvisionalNavigation = &Failed;
     client.didFinishNavigation = &Finished;
     if (asksFirst) client.canAuthenticateAgainstProtectionSpace = reinterpret_cast<decltype(client.canAuthenticateAgainstProtectionSpace)>(&Started);
@@ -222,6 +226,24 @@ void TestUpgradeHeader() {
     Require(requests.size() == 1 && countOf(requests) == 1);
 }
 
+void TestLateCertificate() {
+    const CertificateList trusted(ClientPem);
+    SecureServer secure(ServerPem, ServerKey);
+    NetworkScene scene;
+    ListenToChallenges(scene, false);
+    scene.onStart = [&secure](Scene& ended) {
+        TurnOnce();
+        const auto end = std::chrono::steady_clock::now() + kLongestWait;
+        while (!secure.hasRefusedClient && std::chrono::steady_clock::now() < end) std::this_thread::sleep_for(1ms);
+        std::this_thread::sleep_for(200ms);
+        static_cast<NetworkScene&>(ended).EndAndLoad("a.html");
+        for (int turn = 0; turn < 10; ++turn) TurnOnce();
+    };
+    scene.LoadURL(secure.AddressAt("localhost"));
+    scene.RunUntil({"\nfinish"});
+    Require(secure.hasRefusedClient && TitleOf(scene) == "A");
+}
+
 void ListenToSecurity(NetworkScene& scene) {
     WKPageStateClientV0 client{};
     client.base = {0, &scene};
@@ -284,6 +306,75 @@ void TestInsecureForms() {
     RequireText(run(html + policy, "<form action=https://a.test/></form>", ""), asked + "commit, " + end);
 }
 
+void TestAdditionalRoot() {
+    SecureServer secure(ServerPem, ServerKey);
+    const auto address = secure.AddressAt("localhost");
+    const CertificateList trusted(ClientPem);
+    const auto program = Program();
+    const auto check = [&](const std::vector<const char*>& additional, bool isShown) {
+        const Owned dataStore(WKWebsiteDataStoreCreateNonPersistentDataStore());
+        NetworkScene scene(WKContextCreate(), nullptr, dataStore.Get());
+        for (const auto* const text : additional) {
+            const Owned textRef(text ? WKStringCreateWithUTF8CString(text) : nullptr);
+            WKWebsiteDataStoreSetAdditionalRootCA(dataStore.Get(), textRef.Get());
+        }
+        RequirePart(scene.RunURL(address), isShown ? "\nresponse shown" : "\nfail CurlErrorDomain 1024 ");
+    };
+    check({nullptr}, false);
+    check({RootPem}, true);
+    check({nullptr}, program != kSdk500);
+    check({ClientPem}, false);
+    check({"no certificate"}, false);
+    check({RootPem, "no certificate", nullptr}, true);
+    check({RootPem, ClientPem}, false);
+    if (program == kSdk500) {
+        ProgramSdk::Use(ProgramSdk::Sdk300);
+        check({RootPem, "no certificate"}, false);
+        check({"no certificate", RootPem}, true);
+        ProgramSdk::Use(program);
+    }
+    Require(secure.Close().size() == 3);
+}
+
+void TestSecureCookies() {
+    server->Serve("open", {PageOf("", "Content-Type: text/html\r\nSet-Cookie: one=1; path=/\r\nSet-Cookie: two=2; path=/\r\n")});
+    server->Serve("secure", {PageOf("", "Content-Type: text/html\r\nSet-Cookie: one=secret; path=/; Secure\r\n")});
+    const CertificateList trusted(RootPem);
+    SecureServer secure;
+    const Owned dataStore(WKWebsiteDataStoreCreateNonPersistentDataStore());
+    NetworkScene scene(WKContextCreate(), nullptr, dataStore.Get());
+    const auto cookiesFor = [&](const std::string& address) {
+        server->TakeRequests();
+        RequirePart(scene.RunURL(address), "\nfinish");
+        return LineOf(server->TakeRequests().back(), "Cookie");
+    };
+    Require(cookiesFor("open") == "-" && cookiesFor("secure") == "one=1; two=2" && cookiesFor("a.html") == "two=2");
+    RequirePart(scene.RunURL(secure.AddressAt("127.0.0.1")), "\nfinish");
+    Require(cookiesFor("open") == "two=2" && cookiesFor("a.html") == "one=1; two=2");
+    RequirePart(scene.RunURL(secure.AddressAt("127.0.0.1")), "\nfinish");
+    const auto requests = secure.Close();
+    Require(requests.size() == 2 && LineOf(requests[0], "Cookie") == "two=2; one=secret" && LineOf(requests[1], "Cookie") == "one=1; two=2");
+}
+
+void TestReloadsWithAdditionalRoot() {
+    SecureServer secure(ServerPem, ServerKey);
+    const CertificateList trusted(ClientPem);
+    const Owned dataStore(WKWebsiteDataStoreCreateNonPersistentDataStore());
+    const auto use = [&dataStore](const char* text) { WKWebsiteDataStoreSetAdditionalRootCA(dataStore.Get(), Owned(WKStringCreateWithUTF8CString(text)).Get()); };
+    use(RootPem);
+    NetworkScene scene(WKContextCreate(), nullptr, dataStore.Get());
+    RequirePart(scene.RunURL(secure.AddressAt("localhost")), "\nresponse shown");
+    RequirePart(scene.Reload(), "\nresponse shown");
+    use(ClientPem);
+    RequirePart(scene.Reload(), "\nfail CurlErrorDomain 1024 ");
+    use(RootPem);
+    WKPageTerminate(scene.page);
+    RequirePart(scene.Reload(), "\nresponse shown");
+    use(ClientPem);
+    RequirePart(scene.Reload(), "\nfail CurlErrorDomain 1024 ");
+    Require(secure.Close().size() == 3);
+}
+
 void TestSignIn() {
     for (const std::string status : {"401 Unauthorized", "407 Proxy Authentication Required"}) {
         server->Serve("private", {PageOf("<title>Private</title>", "Content-Type: text/html\r\nWWW-Authenticate: Basic realm=\"x\"\r\n", status)});
@@ -322,5 +413,5 @@ void TestProxy() {
 
 int main() {
     const Environment addresses("ANYPS5_DNS_OVERRIDE", "secure.invalid=127.0.0.1");
-    RunNetworkTests({&TestCertificates, &TestUpgradeHeader, &TestInsecureForms, &TestSignIn, &TestProxy});
+    RunNetworkTests({&TestCertificates, &TestLateCertificate, &TestAdditionalRoot, &TestReloadsWithAdditionalRoot, &TestUpgradeHeader, &TestInsecureForms, &TestSecureCookies, &TestSignIn, &TestProxy});
 }

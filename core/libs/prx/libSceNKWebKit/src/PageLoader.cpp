@@ -317,11 +317,6 @@ void RequireEncoding(const DocumentLoad& load, const char* caller) {
     if (load.source.isMarkup && isDecided) RequireEncoding(load.content.decoded, load.settings, caller);
 }
 
-void RequireShownType(const DocumentLoad& load) {
-    if (load.mimeType != "text/html" && load.mimeType != "text/plain")
-        NotImplemented_nid_no_patch((std::string(kPageLoad) + ": the MIME type \"" + load.mimeType + "\"").c_str());
-}
-
 std::string WithoutHost(const RequestURL& url) {
     constexpr std::string_view start = "file://";
     return url.host.empty() ? url.text : std::string(start) + url.text.substr(url.text.find('/', start.size()));
@@ -477,6 +472,10 @@ ProcessPool& PoolOf(const Page& page) {
     return static_cast<ProcessPool&>(page.loader->Context());
 }
 
+WebsiteDataStore& DataStoreOf(const WebProcess& process) {
+    return static_cast<WebsiteDataStore&>(*process.websiteDataStore);
+}
+
 Preferences& PreferencesOf(const Page& page) {
     return static_cast<Preferences&>(*page.preferences);
 }
@@ -484,6 +483,7 @@ Preferences& PreferencesOf(const Page& page) {
 void DidFinishLaunching(ProcessPool& pool, WebProcess& process) {
     if (!process.running) return;
     process.identifier = NextProcessIdentifier();
+    if (ProgramWebKitVersion() != WebKitVersion::V610) process.networkProcess = DataStoreOf(process).ConnectToNetworkProcess().Process();
     if (!std::exchange(pool.visitedLinksPopulated, true)) {
         const auto client = pool.historyClient;
         if (client.populateVisitedLinks) client.populateVisitedLinks(&pool, client.base.clientInfo);
@@ -1356,6 +1356,11 @@ void PageLoader::launchProcess(const char* function) {
         launched->launched = true;
         launched->running = true;
         launched->context = Retained<Object>::Share(&pool);
+        launched->websiteDataStore = page.configuration->websiteDataStore;
+        if (ProgramWebKitVersion() == WebKitVersion::V610) {
+            launched->networkProcess = pool.EnsureNetworkProcess().Process();
+            pool.AddSessionOf(DataStoreOf(*launched));
+        }
         launched->connection = Make<Connection>();
         launched->objectIdentifier = WtfAbi::GenerateObjectIdentifier();
         dispatchInOrder([launching = std::weak_ptr(launched), sharedPool = Retained<ProcessPool>::Share(&pool)] {
@@ -1819,7 +1824,7 @@ void PageLoader::didFailLoad(const Load& load, const LoadError& reason) {
 
 void PageLoader::logDiagnosticMessage(std::u16string_view message, std::u16string_view description) {
     const auto client = diagnosticLoggingClient;
-    if (!client.logDiagnosticMessage) return;
+    if (!client.logDiagnosticMessage || !static_cast<const WebsiteDataStore&>(*page.configuration->websiteDataStore).session.isPersistent) return;
     const auto messageRef = Make<String>(std::u16string(message));
     const auto descriptionRef = Make<String>(std::u16string(description));
     client.logDiagnosticMessage(&page, messageRef.Get(), descriptionRef.Get(), client.base.clientInfo);
@@ -1847,7 +1852,7 @@ void PageLoader::requireNoWebPageDiagnostics() const {
 void PageLoader::didNavigateWithNavigationData(const Load& load) {
     auto& pool = PoolOf(page);
     const auto client = pool.historyClient;
-    if (!client.didNavigateWithNavigationData) return;
+    if (!client.didNavigateWithNavigationData || !DataStoreOf(*process).session.isPersistent) return;
     const auto data = Make<NavigationData>(nullptr, load->requestURL, load->url);
     const auto frame = page.mainFrame;
     client.didNavigateWithNavigationData(&pool, &page, data.Get(), frame.Get(), client.base.clientInfo);
@@ -1856,7 +1861,7 @@ void PageLoader::didNavigateWithNavigationData(const Load& load) {
 void PageLoader::didPerformServerRedirect(const Load& load) {
     auto& pool = PoolOf(page);
     const auto client = pool.historyClient;
-    if (!client.didPerformServerRedirect) return;
+    if (!client.didPerformServerRedirect || !DataStoreOf(*process).session.isPersistent) return;
     const auto source = Make<URL>(load->url);
     const auto destination = Make<URL>(load->requestURL);
     const auto frame = page.mainFrame;
@@ -2005,6 +2010,7 @@ void PageLoader::webPageEndProvisionalLoad(const LoadError& reason, bool isNetwo
     const auto load = provisionalLoad;
     if (!load) return;
     Drop(provisionalLoad);
+    if (load->transfer) load->transfer->Stop();
     load->transfer = nullptr;
     if (load->usesNetwork && !isNetworkFailure) post([](PageLoader& loader) { loader.setNetworkRequestsInProgress(false); });
     post([load, reason](PageLoader& loader) { loader.didFailProvisionalLoad(load, reason); });
@@ -2079,12 +2085,9 @@ void PageLoader::webPageReceivedResponsePolicyDecision(const Load& load, bool us
     if (provisionalLoad != load) return;
     load->hasOpenQuestion = false;
     if (!use) return webPageEndProvisionalLoad(InterruptedForPolicyChangeError());
-    if (load->usesNetwork) {
-        RequireShownType(*load);
-        return askNetworkProcess([load](PageLoader&) {
-            if (load->transfer) load->transfer->Continue();
-        });
-    }
+    if (load->usesNetwork) return askNetworkProcess([load](PageLoader&) {
+        if (load->transfer) load->transfer->Continue();
+    });
     askNetworkProcess([load](PageLoader& network) {
         auto file = ReadLocalFile(load->source.url, kPageLoad);
         load->source.bytes = std::move(file.bytes);
@@ -2095,10 +2098,15 @@ void PageLoader::webPageReceivedResponsePolicyDecision(const Load& load, bool us
 void PageLoader::webPageReceiveFile(const Load& load, const std::optional<LoadError>& error) {
     if (provisionalLoad != load) return;
     if (error) return webPageEndProvisionalLoad(*error);
-    RequireShownType(*load);
+    webPageRequireShownType(*load);
     webPageReadSource(*load);
     if (!load->source.bytes.empty()) post([progress = load->progress.Receive(load->source.bytes.size())](PageLoader& loader) { loader.didChangeProgress(*progress); });
     webPageShowDocument(load);
+}
+
+void PageLoader::webPageRequireShownType(const DocumentLoad& load) const {
+    if (load.mimeType != "text/html" && load.mimeType != "text/plain")
+        NotImplemented_nid_no_patch((std::string(kPageLoad) + ": the MIME type \"" + load.mimeType + "\"").c_str());
 }
 
 void PageLoader::webPageReadSource(DocumentLoad& load) const {

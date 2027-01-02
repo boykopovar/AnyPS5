@@ -65,6 +65,7 @@
 #include "prx/libSceNKWebKit/src/DocumentReader.hpp"
 #include "prx/libSceNKWebKit/src/HttpResponse.hpp"
 #include "prx/libSceNKWebKit/src/LoadError.hpp"
+#include "prx/libSceNKWebKit/src/NetworkProcess.hpp"
 #include "prx/libSceNKWebKit/src/NetworkTransfer.hpp"
 #include "prx/libSceNKWebKit/src/Object.hpp"
 #include "prx/libSceNKWebKit/src/PageLoadState.hpp"
@@ -113,6 +114,8 @@ struct WebProcess {
     std::uint64_t objectIdentifier = 0;
     std::uint64_t lastItemIdentifier = 0;
     Retained<Object> context;
+    Retained<Object> websiteDataStore;
+    std::shared_ptr<NetworkProcess> networkProcess;
     std::vector<Page*> pages;
     std::size_t shutdownPreventingScopes = 0;
     bool hasCommittedLoad = false;
@@ -446,6 +449,7 @@ private:
     void webPageReceiveFile(const Load& load, const std::optional<LoadError>& error);
     void webPageReceiveData(const Load& load, const std::vector<std::uint8_t>& bytes);
     void webPageFinishTransfer(const Load& load, const std::optional<LoadError>& error);
+    void webPageRequireShownType(const DocumentLoad& load) const;
     void webPageReadSource(DocumentLoad& load) const;
     void webPageReadArrived(const Load& load);
     void webPageDropHeldText(DocumentLoad& load) const;

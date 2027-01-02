@@ -151,6 +151,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <stdexcept>
 #include <string_view>
 #include <utility>
 
@@ -180,8 +181,10 @@ std::string TextOf(const WtfAbi::String& text) {
     return text.impl ? Latin1Bytes(WtfAbi::ViewOf(text.impl)) : std::string();
 }
 
-WebCoreAbi::SessionCookieJar& CookiesOf(const Page& page) {
-    return static_cast<WebsiteDataStore&>(*page.configuration->websiteDataStore).cookies;
+NetworkSession& SessionOf(const WebProcess& process) {
+    auto* const session = process.networkProcess->Session(static_cast<const WebsiteDataStore&>(*process.websiteDataStore).session.identifier);
+    if (!session) throw std::logic_error("NKWebKit page load: a data store without a network session");
+    return *session;
 }
 
 void AddReloadHeaders(RequestFields& fields) {
@@ -192,7 +195,7 @@ void AddReloadHeaders(RequestFields& fields) {
     }
 }
 
-std::vector<std::string> HeadersFor(const Page& page, DocumentLoad& load, const WtfAbi::URL& url) {
+std::vector<std::string> HeadersFor(const Page& page, NetworkSession& session, DocumentLoad& load, const WtfAbi::URL& url) {
     auto headers = load.fields.cacheHeaders;
     headers.emplace_back("Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
     load.fields.asksForUpgrade = load.fields.asksForUpgrade || !load.url.starts_with("https:");
@@ -206,7 +209,8 @@ std::vector<std::string> HeadersFor(const Page& page, DocumentLoad& load, const 
     if (version == WebKitVersion::V616 && load.type == LoadType::ReloadFromOrigin) AddReloadHeaders(load.fields);
     headers.insert(headers.end(), load.fields.reloadHeaders.begin(), load.fields.reloadHeaders.end());
     if (const auto languages = PreferredLanguages_nid_no_patch(); !languages.empty()) headers.push_back("Accept-Language: " + languages);
-    if (const auto cookies = CookieHeader(CookiesOf(page), url); !cookies.empty()) headers.push_back("Cookie: " + cookies);
+    if (session.acceptPolicy == CookieAcceptPolicy::Never) return headers;
+    if (const auto cookies = CookieHeader(session.Cookies(), url); !cookies.empty()) headers.push_back("Cookie: " + cookies);
     return headers;
 }
 
@@ -252,21 +256,27 @@ std::optional<double> LoadProgress::Receive(std::size_t length) {
 }
 
 void PageLoader::networkStartTransfer(const Load& load) {
-    if (provisionalLoad != load) return;
+    const auto starting = currentProcess().lock();
+    if (provisionalLoad != load || !starting || !starting->networkProcess) return;
     const auto address = ParseURL(load->requestURL);
     if (!IsOfNetwork(address)) {
         const LoadError error{u"", 0, u"Redirection to URL with a scheme that is not HTTP(S)", false, load->requestURL};
         return postToWebPage([load, error](PageLoader& loader) { loader.webPageFinishTransfer(load, error); });
     }
 
-    const auto forward = [link = std::weak_ptr(link), receiver = std::weak_ptr(load)](const auto& receive) {
+    const auto forward = [link = std::weak_ptr(link), sender = std::weak_ptr(starting), receiver = std::weak_ptr(load)](const auto& receive) {
         const auto target = link.lock();
+        const auto sending = sender.lock();
         const auto current = receiver.lock();
-        if (!target || !current || !target->page) return;
+        if (!target || !target->page || !sending || !sending->running || !current) return;
         const auto protectedPage = Retained<Page>::Share(target->page);
         receive(*protectedPage->loader, current);
     };
     NetworkTransfer::Client client;
+    const auto session = static_cast<const WebsiteDataStore&>(*starting->websiteDataStore).session.identifier;
+    client.didArrive = [receiver = std::weak_ptr(starting->networkProcess), session, address = load->requestURL](const HttpResponse& response) {
+        if (const auto process = receiver.lock()) process->DidReceiveResponse(session, address, response);
+    };
     client.didReceiveResponse = [forward](HttpResponse response) {
         forward([&response](PageLoader& loader, const Load& current) { loader.networkReceiveResponse(current, std::move(response)); });
     };
@@ -279,11 +289,12 @@ void PageLoader::networkStartTransfer(const Load& load) {
         forward([&error](PageLoader& loader, const Load& current) { loader.networkFinishTransfer(current, std::move(error)); });
     };
     load->hasSignIn = load->hasSignIn || HasSignIn(address.url);
-    load->transfer = std::make_unique<NetworkTransfer>(NetworkRequest{WithoutSignIn(address.text), HeadersFor(page, *load, address.url), Timeout()}, std::move(client));
+    const auto& network = *starting->networkProcess;
+    NetworkRequest request{WithoutSignIn(address.text), HeadersFor(page, SessionOf(*starting), *load, address.url), Timeout(), network.Proxy(), network.AdditionalRootCertificates()};
+    load->transfer = std::make_unique<NetworkTransfer>(std::move(request), std::move(client));
 }
 
 void PageLoader::networkReceiveResponse(const Load& load, HttpResponse response) {
-    StoreCookies(CookiesOf(page), ParseURL(load->requestURL).url, response);
     if (response.IsRedirect()) {
         load->transfer = nullptr;
         if (++load->redirects > kMaximumRedirects)
@@ -418,6 +429,7 @@ void PageLoader::webPageCancelArrivingLoad() {
 }
 
 void PageLoader::webPageCommitArrivingDocument(const Load& load) {
+    webPageRequireShownType(*load);
     if (!load->response.Header("refresh").empty()) Stop("a Refresh header");
     if (const auto encoding = load->response.ContentEncoding(); !encoding.empty() && !load->source.bytes.empty()) Stop("a body with the Content-Encoding \"" + encoding + "\"");
     webPageReadSource(*load);

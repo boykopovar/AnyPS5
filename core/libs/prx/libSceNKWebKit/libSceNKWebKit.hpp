@@ -215,3 +215,4 @@
 #include "prx/libSceNKWebKit/include/PatternExports.hpp"
 #include "prx/libSceNKWebKit/include/MimeTypeCacheExports.hpp"
 #include "prx/libSceNKWebKit/include/PathExports.hpp"
+#include "prx/libSceNKWebKit/include/WebsiteDataStoreExports.hpp"
