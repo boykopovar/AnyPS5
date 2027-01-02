@@ -32,16 +32,18 @@ void WaitUntil(TIsReached&& isReached) {
 void TestCallsOfAnotherThread() {
     server->Serve("styled.html", {PageOf(kStyledPage)});
     constexpr std::size_t kPages = 6;
-    constexpr int kRounds = 2;
+    constexpr int kRounds = 4;
     const NetworkScene shown;
     std::vector<std::unique_ptr<NetworkScene>> scenes;
     for (std::size_t i = 0; i < kPages; ++i) scenes.push_back(std::make_unique<NetworkScene>());
 
     for (int round = 0; round < kRounds; ++round) {
-        const bool loadsFiles = round % 2 == 1;
+        const bool loadsFiles = round >= 2;
+        const bool reloads = round % 2 == 1;
         std::thread caller([&] {
             for (const auto& scene : scenes) {
-                if (loadsFiles) scene->Load("file:///page/in/b.html");
+                if (reloads) WKPageReload(scene->page);
+                else if (loadsFiles) scene->Load("file:///page/in/b.html");
                 else scene->LoadURL("styled.html");
             }
         });
@@ -124,14 +126,22 @@ void TestLoadsThatInterruptEachOther() {
 }
 
 void TestStateClientOfAnotherThread() {
-    void (*const calls[])(NetworkScene& scene) = {
-        [](NetworkScene& scene) { scene.LoadURL("styled.html"); },
-        [](NetworkScene& scene) { scene.Load("file:///page/in/b.html"); },
-        [](NetworkScene& scene) {
+    struct Call {
+        void (*run)(NetworkScene& scene);
+        bool endsProcess = false;
+        bool stops = false;
+    };
+    const auto reload = [](NetworkScene& scene) { WKPageReload(scene.page); };
+    const Call calls[] = {
+        {[](NetworkScene& scene) { scene.LoadURL("styled.html"); }},
+        {[](NetworkScene& scene) { scene.Load("file:///page/in/b.html"); }},
+        {[](NetworkScene& scene) {
             const Owned text(WKStringCreateWithUTF8CString("<title>Other</title>")), address(WKURLCreateWithUTF8CString("http://other.test/"));
             WKPageLoadAlternateHTMLString(scene.page, text.Get(), address.Get(), address.Get());
-        },
-        [](NetworkScene& scene) { WKPageGoBack(scene.page); },
+        }},
+        {[](NetworkScene& scene) { WKPageGoBack(scene.page); }, false, true},
+        {reload},
+        {reload, true},
     };
     server->Serve("styled.html", {PageOf(kStyledPage)});
     std::list<NetworkScene> scenes(std::size(calls));
@@ -141,19 +151,30 @@ void TestStateClientOfAnotherThread() {
         for (auto& scene : scenes) scene.Take();
     }
     auto next = scenes.begin();
-    for (const auto call : calls) {
+    for (const auto& call : calls) {
         auto& scene = *next++;
+        if (call.endsProcess) {
+            WKPageTerminate(scene.page);
+            RunUntilIdle();
+            scene.Take();
+        }
         HeldCall held;
         WKPageStateClientV0 client{};
         client.base = {0, &held};
         client.didChangeIsLoading = [](const void* clientInfo) APS5_VABI { const_cast<HeldCall*>(static_cast<const HeldCall*>(clientInfo))->Hold(); };
         WKPageSetPageStateClient(scene.page, &client.base);
-        Require(held.Run([&] { call(scene); }, [&scene] {
+        WKContextConnectionClientV0 connection{};
+        connection.base = {0, &scene};
+        connection.didCreateConnection = [](const void*, const void*, const void* clientInfo) APS5_VABI { SceneOf(clientInfo).events += "\nlaunch"; };
+        WKContextSetConnectionClient(scene.context.Get(), &connection.base);
+        Require(held.Run([&] { call.run(scene); }, [&scene] {
             RequireText(Stopped(&RunUntilIdle), "no error");
             RequireText(scene.events, "");
         }));
-        if (call == calls[3]) RequireText(NetworkScene::NextStop(), "NKWebKit page load: an item whose page the back-forward cache may hold not implemented");
+        if (call.stops) RequireText(NetworkScene::NextStop(), "NKWebKit page load: an item whose page the back-forward cache may hold not implemented");
         else scene.RunUntil({"\nfinish"});
+        Require(scene.events.starts_with("\nlaunch") == call.endsProcess);
+        WKContextSetConnectionClient(scene.context.Get(), nullptr);
         WKPageSetPageStateClient(scene.page, nullptr);
     }
 }

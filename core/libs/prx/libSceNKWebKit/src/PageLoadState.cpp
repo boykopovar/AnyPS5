@@ -134,6 +134,11 @@ bool PageLoadState::isLoading(const Data& data) {
     return data.pendingAPIRequest.url || data.state != State::Finished;
 }
 
+std::optional<std::string> PageLoadState::ActiveURL() const {
+    const auto lock = lockState();
+    return activeURL(committed);
+}
+
 std::optional<std::string> PageLoadState::CommittedURL() const {
     const auto lock = lockState();
     return committed.url;
