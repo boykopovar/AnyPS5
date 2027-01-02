@@ -316,7 +316,7 @@ EveryFormatResult DispatchEveryFormat(AgcDriver::VulkanDevice& device, std::span
 
 void RunEveryFormat(AgcDriver::VulkanDevice& device, std::uint32_t first, std::uint32_t last) {
     Require(first >= 1u && first <= last && last <= LastBufferFormat, "buffer format, every format: formats " + std::to_string(first) + " to " + std::to_string(last) + " are not a range of buffer formats");
-    const bool runtime = std::getenv("APS5_RUNTIME_FORMATTED_BUFFER_FORMAT") != nullptr && std::getenv("APS5_NO_RUNTIME_BUFFER_FORMAT") == nullptr && std::getenv("APS5_NO_RUNTIME_BUFFER_WORDS") == nullptr;
+    const bool runtime = std::getenv("APS5_NO_RUNTIME_FORMATTED_BUFFER_FORMAT") == nullptr && std::getenv("APS5_NO_RUNTIME_BUFFER_FORMAT") == nullptr && std::getenv("APS5_NO_RUNTIME_BUFFER_WORDS") == nullptr;
     ShaderRecompiler::SpirvContentHash shared{};
     bool oneModule = true;
     for (std::uint32_t format = first; format <= last; ++format) {

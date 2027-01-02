@@ -1826,7 +1826,7 @@ int runSwitchedSpecialized(const std::string& name) {
 void verifySpecializedSwitch(const char* self) {
     ShaderDiskCache::StoreSpecialized(SwitchedSpecializedKey, SwitchedSpecializedWords);
     ShaderDiskCache::Flush();
-    for (const std::string name : {"APS5_NO_NAN_PAYLOAD_ELIMINATION", "APS5_RUNTIME_TYPED_BUFFER_FORMAT", "APS5_RUNTIME_FORMATTED_BUFFER_FORMAT", "APS5_RUNTIME_WRITTEN_FORMATTED_BUFFER_FORMAT"}) {
+    for (const std::string name : {"APS5_NO_NAN_PAYLOAD_ELIMINATION", "APS5_RUNTIME_TYPED_BUFFER_FORMAT", "APS5_NO_RUNTIME_FORMATTED_BUFFER_FORMAT", "APS5_RUNTIME_WRITTEN_FORMATTED_BUFFER_FORMAT"}) {
         if (std::getenv(name.c_str()) != nullptr) continue;
         setEnvironment(name.c_str(), "1");
         const std::string command = "\"" + std::string(self) + "\" --specialized-switch " + name;
@@ -2723,19 +2723,17 @@ void verifyComputeImageAtomicState() {
 }
 
 void verifyWrittenFormattedBufferSwitches() {
-    constexpr std::string_view Formatted = "APS5_RUNTIME_FORMATTED_BUFFER_FORMAT";
     constexpr std::string_view Written = "APS5_RUNTIME_WRITTEN_FORMATTED_BUFFER_FORMAT";
     const auto environment = [&](const char* written, const char* graphics) {
         return [&, written, graphics](const char* name) -> const char* {
             const std::string_view text(name);
-            if (text == Formatted) return "1";
             if (text == Written) return written;
             return text == PipelineSpecialization::RuntimeGraphicsFieldsSwitch ? graphics : nullptr;
         };
     };
     const std::set<std::vector<std::byte>> keys{ShaderDiskCache::SwitchKey(environment(nullptr, nullptr)), ShaderDiskCache::SwitchKey(environment("1", nullptr)), ShaderDiskCache::SwitchKey(environment(nullptr, "1")), ShaderDiskCache::SwitchKey(environment("1", "1"))};
     require(keys.size() == 4u, "the written formatted buffer switch and the run-time graphics field switch do not key the shader cache apart");
-    const bool compute = std::getenv(Formatted.data()) != nullptr && std::getenv(Written.data()) != nullptr && std::getenv("APS5_NO_RUNTIME_BUFFER_WORDS") == nullptr && std::getenv("APS5_NO_RUNTIME_BUFFER_FORMAT") == nullptr;
+    const bool compute = std::getenv(Written.data()) != nullptr && std::getenv("APS5_NO_RUNTIME_FORMATTED_BUFFER_FORMAT") == nullptr && std::getenv("APS5_NO_RUNTIME_BUFFER_WORDS") == nullptr && std::getenv("APS5_NO_RUNTIME_BUFFER_FORMAT") == nullptr;
     require(PipelineSpecialization::RuntimeBufferFormat(true, true, true, false) == compute, "the written formatted buffer switches do not decide the run-time format of a written compute buffer");
     require(!PipelineSpecialization::RuntimeBufferFormat(false, true, true, false), "a written formatted buffer of a graphics stage reads its format at run time");
     const std::vector<std::uint32_t> program{0x7e000280u, 0xe0002000u, 0x80000100u, 0xbf8c0000u, 0xe0102000u, 0x80000100u, 0xbf810000u};

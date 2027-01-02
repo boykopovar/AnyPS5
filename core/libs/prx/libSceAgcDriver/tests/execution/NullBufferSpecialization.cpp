@@ -98,11 +98,11 @@ struct RuntimeFields {
 };
 
 RuntimeFields FormattedReadOnlyFields() {
-    return {RuntimeRawField("APS5_NO_RUNTIME_BUFFER_STRIDE"), RuntimeRawField("APS5_NO_RUNTIME_BUFFER_FORMAT") && std::getenv("APS5_RUNTIME_FORMATTED_BUFFER_FORMAT") != nullptr, RuntimeRawField("APS5_NO_RUNTIME_BUFFER_ALIGNMENT")};
+    return {RuntimeRawField("APS5_NO_RUNTIME_BUFFER_STRIDE"), RuntimeRawField("APS5_NO_RUNTIME_BUFFER_FORMAT") && std::getenv("APS5_NO_RUNTIME_FORMATTED_BUFFER_FORMAT") == nullptr, RuntimeRawField("APS5_NO_RUNTIME_BUFFER_ALIGNMENT")};
 }
 
 RuntimeFields FormattedWrittenFields() {
-    const bool word3 = RuntimeRawField("APS5_NO_RUNTIME_BUFFER_FORMAT") && std::getenv("APS5_RUNTIME_FORMATTED_BUFFER_FORMAT") != nullptr && std::getenv("APS5_RUNTIME_WRITTEN_FORMATTED_BUFFER_FORMAT") != nullptr;
+    const bool word3 = RuntimeRawField("APS5_NO_RUNTIME_BUFFER_FORMAT") && std::getenv("APS5_NO_RUNTIME_FORMATTED_BUFFER_FORMAT") == nullptr && std::getenv("APS5_RUNTIME_WRITTEN_FORMATTED_BUFFER_FORMAT") != nullptr;
     return {RuntimeRawField("APS5_NO_RUNTIME_BUFFER_STRIDE"), word3, RuntimeRawField("APS5_NO_RUNTIME_BUFFER_ALIGNMENT") && std::getenv("APS5_RUNTIME_WRITTEN_BUFFER_ALIGNMENT") != nullptr};
 }
 
@@ -193,7 +193,7 @@ void BoundThenNull(AgcDriver::VulkanDevice& device, Mode mode) {
     const auto again = Run(device, code, marker, Descriptor(Input.data(), InputBytes, Format32UInt), "bound again", 0xffffffffu, mode);
     Require(again.pipeline == bound.pipeline, "the bound slot changed modules after a null V#");
     const auto reformatted = Run(device, code, marker, Descriptor(Input.data(), 1u, Format16UInt, InputBytes), "bound 16_UINT structured stride 128", 0xffffu, mode);
-    const bool shared = std::getenv("APS5_NO_RUNTIME_BUFFER_WORDS") == nullptr && std::getenv("APS5_NO_RUNTIME_BUFFER_FORMAT") == nullptr && std::getenv("APS5_NO_RUNTIME_BUFFER_STRIDE") == nullptr && std::getenv("APS5_RUNTIME_FORMATTED_BUFFER_FORMAT") != nullptr && std::getenv("APS5_RUNTIME_WRITTEN_FORMATTED_BUFFER_FORMAT") != nullptr;
+    const bool shared = std::getenv("APS5_NO_RUNTIME_BUFFER_WORDS") == nullptr && std::getenv("APS5_NO_RUNTIME_BUFFER_FORMAT") == nullptr && std::getenv("APS5_NO_RUNTIME_BUFFER_STRIDE") == nullptr && std::getenv("APS5_NO_RUNTIME_FORMATTED_BUFFER_FORMAT") == nullptr && std::getenv("APS5_RUNTIME_WRITTEN_FORMATTED_BUFFER_FORMAT") != nullptr;
     if (shared) Require(reformatted.pipeline == bound.pipeline && reformatted.spirv == bound.spirv, "a bound slot with another format and stride got another module although the written slot's dword 1 and dword 3 are read at run time");
     else Require(reformatted.pipeline != bound.pipeline && reformatted.spirv != bound.spirv, "a bound slot with another format and stride shared the first bound slot's module");
     const auto absentAfter = Run(device, code, marker, GameNull, "null V# after another format", 0xffffffffu, mode);
@@ -283,7 +283,7 @@ bool RuntimeTypedField() {
 }
 
 bool RuntimeFormattedField() {
-    return RuntimeRawField("APS5_NO_RUNTIME_BUFFER_FORMAT") && std::getenv("APS5_RUNTIME_FORMATTED_BUFFER_FORMAT") != nullptr;
+    return RuntimeRawField("APS5_NO_RUNTIME_BUFFER_FORMAT") && std::getenv("APS5_NO_RUNTIME_FORMATTED_BUFFER_FORMAT") == nullptr;
 }
 
 bool Present(const std::array<std::uint32_t, 4>& descriptor) {
