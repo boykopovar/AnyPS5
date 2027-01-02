@@ -56,6 +56,7 @@ void SendRestUntil(NetworkScene& scene, const char* event) {
         server->SendRest();
         RunUntilIdle();
     }
+    RunUntilIdle();
     RequirePart(scene.events, event);
 }
 
