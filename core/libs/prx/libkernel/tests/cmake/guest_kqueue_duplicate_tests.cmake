@@ -1,0 +1,12 @@
+if(BUILD_TESTING)
+    add_test_executable(guest_kqueue_duplicate_tests ${LIBS_INCLUDE_DIR}/tests/GuestKqueueDuplicate.cpp)
+    target_include_directories(guest_kqueue_duplicate_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_kqueue_duplicate_tests PRIVATE libkernel libc)
+    configure_windows_unwind(guest_kqueue_duplicate_tests)
+    add_test(NAME guest_kqueue_duplicate COMMAND guest_kqueue_duplicate_tests)
+    set_tests_properties(guest_kqueue_duplicate PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_kqueue_duplicate PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
+    endif()
+endif()

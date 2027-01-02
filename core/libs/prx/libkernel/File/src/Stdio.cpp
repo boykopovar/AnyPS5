@@ -1057,6 +1057,7 @@ int File::DuplicateFrom(int fd, int start) {
 #else
     const int duplicate = ::fcntl(fd, F_DUPFD, start);
     if (duplicate < 0) return PosixFailure(SceErrorFromErrno(errno) & 0xffff);
+    DuplicateKqueueDescriptor(fd, duplicate);
     DuplicateKsemDescriptor(fd, duplicate);
     DuplicateMessageQueueDescriptor(fd, duplicate);
     File::DuplicateDirectoryDescriptor(fd, duplicate);
@@ -1363,7 +1364,6 @@ extern "C" {
 int APS5_VABI dup_nid_postfix(int d) {
     if (GuestSockets::IsOpen(d)) return GuestSockets::Duplicate(d);
     if (d < 0) return PosixFailure(GUEST_EBADF);
-    if (IsKqueueDescriptor_nid_no_patch(d)) throw std::runtime_error(std::string(__func__) + ": duplicating a kqueue descriptor is not supported");
 #ifdef _WIN32
     const int duplicate = WithoutParameterHandler([d] { return ::_dup(d); });
     if (duplicate >= 0) File::DuplicateSharedMemoryDescriptor_nid_no_patch(d, duplicate);
@@ -1371,6 +1371,7 @@ int APS5_VABI dup_nid_postfix(int d) {
     const int duplicate = ::dup(d);
 #endif
     if (duplicate < 0) return PosixFailure(SceErrorFromErrno(errno) & 0xffff);
+    DuplicateKqueueDescriptor(d, duplicate);
     DuplicateKsemDescriptor(d, duplicate);
     DuplicateMessageQueueDescriptor(d, duplicate);
     File::DuplicateDirectoryDescriptor(d, duplicate);
@@ -1408,7 +1409,6 @@ int APS5_VABI dup2_nid_postfix(int from, int to) {
     }
     const bool sourceIsRandom = File::IsRandomDevice(from);
     const bool sourceIsNull = File::IsNullDevice(from);
-    if (from != to && IsKqueueDescriptor_nid_no_patch(from)) throw std::runtime_error(std::string(__func__) + ": duplicating a kqueue descriptor is not supported");
 #ifdef _WIN32
     if (WithoutParameterHandler([from] { return ::_get_osfhandle(from) == -1 ? -1 : 0; }) != 0) return PosixFailure(GUEST_EBADF);
     if (from == to) return to;
@@ -1433,6 +1433,7 @@ int APS5_VABI dup2_nid_postfix(int from, int to) {
     File::ShareDescriptor(from, to);
     positioned.unlock();
     DuplicateJitSharedMemory(from, to);
+    DuplicateKqueueDescriptor(from, to);
     DuplicateKsemDescriptor(from, to);
     DuplicateMessageQueueDescriptor(from, to);
     return to;
@@ -1454,6 +1455,7 @@ int APS5_VABI dup2_nid_postfix(int from, int to) {
     if (sourceIsNull) File::RememberNullDevice(to, from);
     File::ShareDescriptor(from, to);
     DuplicateJitSharedMemory(from, to);
+    DuplicateKqueueDescriptor(from, to);
     DuplicateKsemDescriptor(from, to);
     DuplicateMessageQueueDescriptor(from, to);
     return result;

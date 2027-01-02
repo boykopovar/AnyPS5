@@ -548,7 +548,6 @@ static void CreateAndClose() {
     Require(other >= 0 && other != kq);
     KernelEvent event{};
     Require(Poll(kq, &event, 1) == 0);
-    Require(Throws([kq] { dup_nid_postfix(kq); }));
     Require(close_nid_postfix(kq) == 0);
     RequireFailure(Poll(kq, &event, 1), GuestEbadf);
     Require(close_nid_postfix(other) == 0);
