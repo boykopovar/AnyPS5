@@ -254,6 +254,19 @@ class DiffTests(unittest.TestCase):
         self.assertIn("| side | untraced ms/frame | folded ms/frame | threads |", rendered)
         self.assertNotIn("missing", rendered)
 
+    def test_strict_loss_refuses_a_lossy_side_before_any_output(self):
+        lossy = events(10000)
+        lossy.append({"ph": "i", "name": "trace buffer full", "ts": 1, "pid": 1, "tid": 1, "args": {"events_lost": 7}})
+        a = write_trace(self.tmp.name, "a.json.gz", events(10000))
+        b = write_trace(self.tmp.name, "b.json.gz", lossy)
+        self.assertTrue(trace_diff.compare(a, b, top=10)["event_loss"]["b"])
+        with self.assertRaisesRegex(trace_diff.CaptureLossError, "B capture .*b.json.gz 7 events lost"):
+            trace_diff.compare(a, b, top=10, strict_loss=True)
+        with self.assertRaisesRegex(trace_diff.CaptureLossError, "A capture"):
+            trace_diff.compare(b, a, top=10, strict_loss=True)
+        clean = trace_diff.compare(a, a, top=10, strict_loss=True)
+        self.assertNotIn("event_loss", clean)
+
     def test_slice_limit_ranks_absolute_changes_then_names(self):
         a = write_trace(self.tmp.name, "a.json.gz", stepped({}))
         b = write_trace(self.tmp.name, "b.json.gz", stepped({0: 11, 2: 5, 3: 12.5}))
