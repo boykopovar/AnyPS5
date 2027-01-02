@@ -954,7 +954,14 @@ void CopiedStringsReachServer(int context) {
 #endif
     Require(sceHttp2SendRequest(request, nullptr, 0) == 0);
     std::array<char, 4> body{};
-    Require(sceHttp2ReadData(request, body.data(), body.size()) == 2);
+    std::string responseBody;
+    for (;;) {
+        const int got = sceHttp2ReadData(request, body.data(), body.size());
+        Require(got >= 0);
+        if (got == 0) break;
+        responseBody.append(body.data(), static_cast<std::size_t>(got));
+    }
+    Require(responseBody == "ok");
     Require(sceHttp2DeleteRequest(request) == 0);
     Require(sceHttp2DeleteTemplate(edgeTmpl) == 0);
     server.join();
