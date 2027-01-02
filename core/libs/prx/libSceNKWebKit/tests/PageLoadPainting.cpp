@@ -19,7 +19,7 @@ void TestReloadWithLateFile() {
         else scene.LoadURL("late.html");
         scene.RunUntil({"\ncommit"});
         const auto end = std::chrono::steady_clock::now() + kLongestWait;
-        while (!scene.displays && std::chrono::steady_clock::now() < end) RunUntilIdle();
+        while ((!scene.displays || scene.Paint() != kRed) && std::chrono::steady_clock::now() < end) RunUntilIdle();
         scene.RequireRepaint(kRed);
         while (!std::ranges::any_of(server->TakeRequests(), [](const auto& request) { return request.find("late.png") != std::string::npos; })) RunUntilIdle();
         server->Release();
