@@ -338,6 +338,7 @@ if(BUILD_TESTING)
         set_tests_properties(video_out_flip_host_pause PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
+    set_property(TEST video_out_flip_host_pause APPEND PROPERTY ENVIRONMENT_MODIFICATION "APS5_NO_PAD_INPUT=unset:")
 endif()
 
 if(BUILD_TESTING AND NOT WIN32)
