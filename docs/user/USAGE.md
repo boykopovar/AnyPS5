@@ -646,7 +646,7 @@ A missing or malformed `trophyNN.ucp` or `udsNN.ucp` turns off only what it prov
 
 If a title skips content or keeps looking for more chunks, check which PlayGo files the dump contains before setting `APS5_PLAYGO_UNLISTED_CHUNKS`.
 
-AnyPS5 first reads `playgo-chunkdefs.xml` at the root of `app0/` or `app0.zar` (loose file first), then falls back to `sce_sys/playgo-chunk.dat`. If either supplies a chunk list, the setting has no effect. AnyPS5 moves past a file only when it is missing: a malformed `playgo-chunkdefs.xml` or `playgo-chunk.dat` stops the app with an error.
+AnyPS5 first reads `playgo-chunkdefs.xml` at the root of `app0/` or `app0.zar` (loose file first), then falls back to `sce_sys/playgo-chunk.dat`. If either supplies a chunk list, the setting has no effect. AnyPS5 skips a loose file that is missing or cannot be opened. A `playgo-chunkdefs.xml` or `playgo-chunk.dat` that opens but is malformed stops the app with an error.
 
 If neither file supplies a list, the answer depends on what remains in `sce_sys/`.
 
@@ -656,7 +656,7 @@ If neither file supplies a list, the answer depends on what remains in `sce_sys/
 | `playgo-scenario.json` | IDs 0 to 999 are listed as installed. Asking for a higher ID stops the app with an error. | IDs 0 to 999 stay on the list. The setting answers queries for higher IDs. |
 | Other `playgo-*` files only, such as `playgo-ficm.dat` or `playgo-hash-table.dat` | `scePlayGoGetLocus` stops the app with an error naming the file. | The same error occurs. Supply an explicit list of installed IDs. |
 
-If the title builds its list from `scePlayGoGetChunkId`, use an explicit list to change which IDs it sees. For example, `APS5_PLAYGO_UNLISTED_CHUNKS=1,1000` lists only chunks 0, 1 and 1000 in all three cases. Chunk 0 is always included. Use decimal IDs from 0 to 65535.
+If the title builds its list from `scePlayGoGetChunkId`, use an explicit list to change which IDs it sees. For example, `APS5_PLAYGO_UNLISTED_CHUNKS=1,1000` lists only chunks 0, 1 and 1000 in all three cases. Chunk 0 is always included. Use decimal IDs from 0 to 65535. One `scePlayGoGetChunkId` call returns at most 1,000 IDs, lowest first.
 
 | Value | Answer for an unlisted chunk ID | Observed title that needs it |
 |-------|---------------------------------|------------------------------|
