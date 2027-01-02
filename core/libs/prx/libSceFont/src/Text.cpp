@@ -166,21 +166,27 @@ void ReleaseViews(FontStringData& data) {
 
 bool LayoutVisual(FontStringData& data, bool arabic) {
     const int n = static_cast<int>(data.textCount);
-    std::vector<UChar> text(arabic ? n + 1 : 2 * n), shaped;
+    std::vector<UChar> text(arabic ? n + 1 : 2 * n), shaped, slots;
     std::vector<std::int32_t> order(n);
     int length = 0;
     for (int i = 0; i < n; ++i) {
         auto code = data.characters[i].characterCode;
-        if (code > 0x10FFFF || (code >= 0xD800 && code <= 0xDFFF) || (arabic && code > 0xFFFF)) code = 0xFFFC;
+        if (code > 0x10FFFF || (code >= 0xD800 && code <= 0xDFFF)) code = 0xFFFC;
         else if (arabic && ((code >= 0xFB50 && code <= 0xFDFF) || (code >= 0xFE70 && code <= 0xFEFC))) code = 0x200F;
+        if (arabic && code > 0xFFFF && slots.empty()) {
+            slots = text;
+            text.resize(2 * n);
+        }
+        if (!slots.empty()) slots[i] = code > 0xFFFF ? 0xFFFC : static_cast<UChar>(code);
         U16_APPEND_UNSAFE(text, length, code);
     }
+    auto& shapeInput = slots.empty() ? text : slots;
     UErrorCode status = U_ZERO_ERROR;
     if (arabic) {
-        text[n] = 0x200C;
+        shapeInput[n] = 0x200C;
         shaped.resize(n + 1);
         constexpr auto options = U_SHAPE_LETTERS_SHAPE | U_SHAPE_LENGTH_FIXED_SPACES_NEAR;
-        if (u_shapeArabic(text.data(), n + 1, shaped.data(), n + 1, options, &status) != n + 1 || U_FAILURE(status)) return false;
+        if (u_shapeArabic(shapeInput.data(), n + 1, shaped.data(), n + 1, options, &status) != n + 1 || U_FAILURE(status)) return false;
         status = U_ZERO_ERROR;
     }
     std::unique_ptr<UBiDi, decltype(&ubidi_close)> bidi(ubidi_open(), ubidi_close);
@@ -214,7 +220,7 @@ bool LayoutVisual(FontStringData& data, bool arabic) {
         if (arabic) {
             const int base = order[i];
             if (u_charDirection(static_cast<UChar32>(data.characters[base].characterCode)) != U_RIGHT_TO_LEFT ||
-                !std::equal(text.begin() + base, text.begin() + order[first] + 1, shaped.begin() + base)) continue;
+                !std::equal(shapeInput.begin() + base, shapeInput.begin() + order[first] + 1, shaped.begin() + base)) continue;
         }
         std::reverse(order.begin() + first, order.begin() + i + 1);
     }
@@ -234,10 +240,10 @@ bool LayoutVisual(FontStringData& data, bool arabic) {
         }
         const bool isolated = shaped[j] >= 0xFE80 && shaped[j] < 0xFEF5 &&
                               u_getIntPropertyValue(shaped[j], UCHAR_DECOMPOSITION_TYPE) == U_DT_ISOLATED;
-        if (!isolated && text[j] == source.characterCode) glyph.characterCode = shaped[j];
-        if ((levels[j] & 1) && glyph.characterCode == text[j])
-            glyph.characterCode = u_charMirror(text[j]);
-        if (shaped[j] == u' ' && text[j] != u' ') {
+        if (!isolated && shapeInput[j] == source.characterCode) glyph.characterCode = shaped[j];
+        if ((levels[j] & 1) && glyph.characterCode == shapeInput[j])
+            glyph.characterCode = u_charMirror(shapeInput[j]);
+        if (shaped[j] == u' ' && shapeInput[j] != u' ') {
             glyph.characterCode = 0;
             glyph.flags |= CHARACTER_FLAG_FORMAT;
         }

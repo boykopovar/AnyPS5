@@ -552,6 +552,7 @@ static void CheckTextCodes(const FontMemory* memory, FontHandle font) {
         Require(sceFontDestroyString(&codeString) == SCE_FONT_OK);
     }
 
+    const std::uint32_t scan[]{0x641, 0x62D, 0x635, ' ', '1', '2'};
     const auto checkVisual = [&](const std::uint32_t* input, const std::uint32_t* expected,
                                  const unsigned* logical, std::uint32_t length, int form, bool firstRtl = true) {
         ParsedCodes codesIn{input, length, 0, font};
@@ -586,7 +587,7 @@ static void CheckTextCodes(const FontMemory* memory, FontHandle font) {
             Require(sceFontWritingRefersRenderStepCharacter(&writing, nullptr) == text + i);
         }
         Require(!sceFontWritingRefersRenderStep(&writing));
-        if (length == 6) {
+        if (input == scan) {
             auto* digits = sceFontStringRefersRenderCharacters(str, text + 4, text + 5, &n);
             Require(n == 2 && sceFontWritingInit(&writing, str, digits) == SCE_FONT_OK);
             for (int j : {4, 5}) {
@@ -645,6 +646,10 @@ static void CheckTextCodes(const FontMemory* memory, FontHandle font) {
     const std::uint32_t shapedMarkVisual[]{0x0630, 0xFE76, 0x062F, ' ', 0x05DC, 0x05E9, 0x05B0};
     const unsigned shapedMarkOrder[]{6, 5, 4, 3, 2, 0, 1};
     checkVisual(shapedMark, shapedMarkVisual, shapedMarkOrder, 7, 0x10);
+    const std::uint32_t rocketMark[]{0x1F680, 0x62F, ' ', 0x5E9, 0x5B0, 0x5DC};
+    const std::uint32_t rocketMarkVisual[]{0x5DC, 0x5E9, 0x5B0, ' ', 0x62F, 0x1F680};
+    const unsigned rocketMarkOrder[]{5, 3, 4, 2, 1, 0};
+    checkVisual(rocketMark, rocketMarkVisual, rocketMarkOrder, 6, 0x11);
     const std::uint32_t latinMark[]{'A', 0x0301, 0x05E9, 0x05DC};
     const std::uint32_t latinMarkVisual[]{'A', 0x0301, 0x05DC, 0x05E9};
     const unsigned latinMarkOrder[]{0, 1, 3, 2};
@@ -673,7 +678,6 @@ static void CheckTextCodes(const FontMemory* memory, FontHandle font) {
     const std::uint32_t boostVisual[]{0xFEB0, 0xFEF3, 0xFEB0, 0xFECC, 0xFE97};
     const unsigned reverseFive[]{4, 3, 2, 1, 0};
     checkVisual(boost, boostVisual, reverseFive, 5, 0x12);
-    const std::uint32_t scan[]{0x641, 0x62D, 0x635, ' ', '1', '2'};
     const std::uint32_t scanVisual[]{'1', '2', ' ', 0xFEBA, 0xFEA4, 0xFED3};
     const unsigned scanOrder[]{4, 5, 3, 2, 1, 0};
     checkVisual(scan, scanVisual, scanOrder, 6, 0x11);
@@ -684,6 +688,17 @@ static void CheckTextCodes(const FontMemory* memory, FontHandle font) {
     const std::uint32_t leadingIcon[]{0x1F680, 0x641, 0x62D, 0x635};
     const std::uint32_t leadingIconVisual[]{0xFEBA, 0xFEA4, 0xFED3, 0x1F680};
     checkVisual(leadingIcon, leadingIconVisual, iconOrder, 4, 0x10);
+    const std::uint32_t bold[]{0x062F, ' ', 0x1D400, 0x1D401};
+    const std::uint32_t boldVisual[]{0x1D400, 0x1D401, ' ', 0x062F};
+    const unsigned boldOrder[]{2, 3, 1, 0};
+    checkVisual(bold, boldVisual, boldOrder, 4, 0x10);
+    const std::uint32_t boldBetween[]{0x062F, 0x1D400, 0x1D401, 0x0628, 0x062A};
+    const std::uint32_t boldBetweenVisual[]{0xFE96, 0xFE91, 0x1D400, 0x1D401, 0x062F};
+    const unsigned boldBetweenOrder[]{4, 3, 1, 2, 0};
+    checkVisual(boldBetween, boldBetweenVisual, boldBetweenOrder, 5, 0x10);
+    const std::uint32_t emoji[]{0x062F, ' ', 0x1F600, 0x1F603};
+    const std::uint32_t emojiVisual[]{0x1F603, 0x1F600, ' ', 0x062F};
+    checkVisual(emoji, emojiVisual, iconOrder, 4, 0x10);
     const std::uint32_t enter[]{0x62F, 0x62E, 0x648, 0x644};
     const std::uint32_t enterVisual[]{0x644, 0xFEEE, 0xFEA7, 0x62F};
     checkVisual(enter, enterVisual, iconOrder, 4, 0x11);
