@@ -780,10 +780,10 @@ void BdaResources::checkFault(const BdaResources& record, const GuestBufferMemor
             throw std::runtime_error(message.str());
         }
         if (report.bytes == ShaderRecompiler::SplitStateAbi::EndedGuard) {
-            message << "shader stage " << report.stage << ": a later round of a split table call left the program at program counter 0x" << std::hex << (report.address & 0xffffffffu) << " before the loop, which the first round did not";
+            message << "shader stage " << report.stage << ": a later round of a split table call left the program at program counter 0x" << std::hex << (report.address >> 32u) << " before the loop, which the first round did not";
             throw std::runtime_error(message.str());
         }
-        message << "shader stage " << report.stage << ": a split table call part resumed a lane whose s" << report.bytes << " holds 0x" << std::hex << (report.address & 0xffffffffu) << ", but the part was compiled for the value 0x" << (report.address >> 32u) << " that the program sets before the loop, because only callees write that register";
+        message << "shader stage " << report.stage << ": a split table call part resumed a lane whose s" << report.bytes << " holds 0x" << std::hex << (report.address & 0xffffffffu) << ", but the part was compiled for the value 0x" << (report.address >> 32u) << " that the program sets before the loop: a callee wrote that register, or a store or atomic changed the memory it comes from";
         throw std::runtime_error(message.str());
     }
     if (report.reason == ShaderRecompiler::BdaAbi::FaultReason::StorePages) {

@@ -67,7 +67,9 @@ std::uint32_t Served(std::uint32_t value, std::uint32_t callee) {
     }
 }
 
-std::vector<std::uint32_t> Caller(std::uint32_t wave) {
+enum class Program { Plain, Once, SameLoad, ChangedLoad, ChangedEnd, ChangedVector, ChangedLane };
+
+std::vector<std::uint32_t> Caller(std::uint32_t wave, Program program) {
     const auto threads = wave * 2u;
     const auto waveShift = wave == 64u ? 6u : 5u;
     const auto wide = wave == 64u ? 0x100u : 0u;
@@ -75,19 +77,24 @@ std::vector<std::uint32_t> Caller(std::uint32_t wave) {
         0x8f15000eu | ((129u + waveShift) << 8u), 0xbe97030eu, 0x4a060015u, 0x34040682u, 0xe0301000u, 0x80000102u, 0xbf8c3f70u, 0xbeaa037eu + wide, 0xbe960380u,
         0x36080087u, 0x36080817u, 0x4a080881u, 0x2c0a0080u | waveShift, 0x4a080905u, 0x34160082u, 0x341e0083u, 0x7e180280u, 0x7e240280u, 0x7e260280u, 0xbefc03c1u,
     };
+    const bool stores = program == Program::ChangedVector || program == Program::ChangedLane;
+    if (stores) code.insert(code.end(), {0xe0301000u | RegionDwords * 4u, 0x80013202u, 0xbf8c3f70u, 0x7e640532u});
     const auto loop = static_cast<std::int32_t>(code.size());
     code.insert(code.end(), {
         0xbf068016u, 0xbf840006u, 0xd8340000u, 0x0000010bu, 0xd9340000u | threads * 4u, 0x0000120fu, 0xdc704004u, 0x007d030cu,
         0x7e300505u, 0x80141816u, 0x8f148414u, 0xf4080406u, 0xfa000270u, 0xbf8cc07fu, 0xf4280208u, 0x28000000u, 0xbf8cc07fu, 0xbe8e0308u, 0xbe8f0309u, 0xbe8e210eu,
         0xd8000000u, 0x0000010bu, 0x7e200301u, 0x7e220301u, 0xd9000000u | threads * 4u, 0x0000100fu,
         0xdc304004u, 0x0d7d000cu, 0xbf8c0000u, 0x4a1a1b01u, 0xdc704004u, 0x007d0d0cu,
-        0x80168116u, 0x7da20816u,
     });
+    if (stores) code.insert(code.end(), {0xe0701000u | RegionDwords * 4u, 0x80010102u});
+    code.insert(code.end(), {0x80168116u, 0x7da20816u});
     code.push_back(0xbf890000u | (static_cast<std::uint32_t>(loop - static_cast<std::int32_t>(code.size() + 1u)) & 0xffffu));
     code.insert(code.end(), {
         0xbefe032au + wide, 0xd8d80000u, 0x0e00000bu, 0xd9d80000u | threads * 4u, 0x1400000fu, 0xdc304004u, 0x0d7d000cu, 0xbf8c0000u,
-        0x3a02030eu, 0x4a02030du, 0x3a020314u, 0x4a020315u, 0xe0701000u, 0x80010102u, 0xbf810000u,
+        0x3a02030eu, 0x4a02030du, 0x3a020314u, 0x4a020315u,
     });
+    if (stores) code.push_back(program == Program::ChangedVector ? 0x4a020332u : 0x4a020232u);
+    code.insert(code.end(), {0xe0701000u, 0x80010102u, 0xbf810000u});
     return code;
 }
 
@@ -216,12 +223,10 @@ ShaderRecompiler::RecompileResult Compile(const ShaderRecompiler::SplitTableCall
     return ShaderRecompiler::Recompile(request);
 }
 
-enum class Program { Plain, Once, SameLoad, ChangedLoad, ChangedEnd };
-
 std::vector<std::uint32_t> Code(std::uint32_t wave, Program program) {
     if (program == Program::Once) return OnceCaller(wave);
-    auto code = Caller(wave);
-    if (program == Program::Plain) return code;
+    auto code = Caller(wave, program);
+    if (program == Program::Plain || program == Program::ChangedVector || program == Program::ChangedLane) return code;
     constexpr std::uint32_t Offset = 0xfa000000u | RegionDwords * 4u;
     std::vector<std::uint32_t> before{0xf4200c82u, Offset, 0xbf8cc07fu};
     if (program == Program::ChangedEnd) before.insert(before.end(), {0xbf0aff32u, Initial(1u, 0u) + SliceGroups * 2u, 0xbf850001u, 0xbf810000u, 0xbf068080u, 0xbf850001u, 0xbf810000u});
@@ -291,7 +296,7 @@ void Run(AgcDriver::VulkanDevice& device, std::uint32_t wave, bool indirect, Pro
         return;
     }
     for (std::uint32_t index = 0; index < threads * Groups; ++index) {
-        const auto expected = Expected(index, wave);
+        const auto expected = Expected(index, wave) + (kind == Program::ChangedVector ? Initial(1u, index) : 0u);
         if (Output[index] == expected) continue;
         char text[192];
         std::snprintf(text, sizeof(text), "%s: invocation %u holds 0x%08x, expected 0x%08x", name.c_str(), index, Output[index], expected);
@@ -361,10 +366,14 @@ int main(int argc, char** argv) {
         }
         if (argc == 3) {
             const std::string_view kind(argv[1]);
-            Require(kind == "--changed-load" || kind == "--changed-end", "usage: [--changed-load | --changed-end] [32 | 64]");
-            const bool load = kind == "--changed-load";
-            RequireFault(*device, std::string_view(argv[2]) == "32" ? 32u : 64u, load ? Program::ChangedLoad : Program::ChangedEnd, load ? "loaded other scalars before the loop" : "left the program at program counter");
-            std::puts("split table call memory fault test passed");
+            const std::uint32_t wave = std::string_view(argv[2]) == "32" ? 32u : 64u;
+            if (kind == "--changed-load") RequireFault(*device, wave, Program::ChangedLoad, "loaded other scalars before the loop");
+            else if (kind == "--changed-end") RequireFault(*device, wave, Program::ChangedEnd, "left the program at program counter 0x1c before the loop");
+            else if (kind == "--changed-lane") RequireFault(*device, wave, Program::ChangedLane, "resumed a lane whose s50 holds");
+            else if (kind == "--changed-vector") {
+                for (const bool indirect : {false, true}) Run(*device, wave, indirect, Program::ChangedVector);
+            } else throw std::runtime_error("usage: [--changed-load | --changed-end | --changed-lane | --changed-vector] [32 | 64]");
+            std::puts("split table call changed memory test passed");
             return 0;
         }
         for (const std::uint32_t wave : {32u, 64u}) {

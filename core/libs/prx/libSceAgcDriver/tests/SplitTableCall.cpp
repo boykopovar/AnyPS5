@@ -393,6 +393,44 @@ void CheckKeptMemory() {
     Check(witnesses(changedInside, 8u), "a scalar load that a store in the loop can change is not checked in later rounds: " + refusal);
     const auto unchanged = continues(caller(scalarLoad, {}), refusal);
     Check(unchanged.has_value() && unchanged->witnessed.empty() && unchanged->witnessRegister == SplitStateAbi::NoWitness && unchanged->guarded.empty(), "a scalar load that nothing can change is checked in later rounds: " + refusal);
+    const std::vector<std::uint32_t> loadLate{0xe0301000u, 0x80010002u};
+    const std::vector<std::uint32_t> loadOther{0xe0301000u, 0x80010302u};
+    const std::vector<std::uint32_t> storeLate{bufferStore[0], bufferStore[1], 0x7e0e0300u};
+    const auto reloaded = continues(caller(loadLate, storeLate), refusal);
+    Check(reloaded.has_value() && saves(*reloaded, 0u), "a vector load that a store in the loop can change is not restored: " + refusal);
+    const auto reloadedKept = continues(caller(loadLate, joined({storeLate, ldsWrite})), refusal);
+    Check(reloadedKept.has_value() && reloadedKept->keepsMemory && saves(*reloadedKept, 0u), "a vector load that a store in a loop with LDS can change is not restored: " + refusal);
+    const auto unused = continues(caller(loadLate, bufferStore), refusal);
+    Check(unused.has_value() && !saves(*unused, 0u), "a vector load that nothing uses after the code before the loop is restored: " + refusal);
+    const auto steady = continues(caller(loadLate, {0x7e0e0300u}), refusal);
+    Check(steady.has_value() && !saves(*steady, 0u), "a vector load that nothing can change is restored: " + refusal);
+    const auto computed = continues(caller({0x7e000281u}, storeLate), refusal);
+    Check(computed.has_value() && !saves(*computed, 0u), "a vector that no load reaches is restored because the loop stores: " + refusal);
+    const auto derived = continues(caller(joined({loadOther, {0x4a000681u}}), storeLate), refusal);
+    Check(derived.has_value() && saves(*derived, 0u), "a vector computed from a load that a store in the loop can change is not restored: " + refusal);
+    const std::vector<std::uint32_t> readsScalar{0xbeab0328u};
+    const auto picked = continues(caller(joined({loadLate, {0x7e500500u, 0x81298128u}}), joined({storeLate, readsScalar})), refusal);
+    Check(picked.has_value() && guards(*picked, scalar + 40u) && !saves(*picked, scalar + 41u), "a scalar read from a vector load that a store in the loop can change is not compared: " + refusal);
+    const auto pickedLater = continues(caller(joined({loadLate, {0x7e520500u, 0x81288129u}}), joined({storeLate, readsScalar})), refusal);
+    Check(pickedLater.has_value() && guards(*pickedLater, scalar + 40u), "a scalar computed from a lane of a vector load that a store in the loop can change is not compared: " + refusal);
+    const auto masked = continues(caller(joined({loadLate, {0xd4c20028u, 0x00010100u}}), joined({storeLate, readsScalar})), refusal);
+    Check(masked.has_value() && saves(*masked, scalar + 40u) && !guards(*masked, scalar + 40u), "a lane mask computed from a vector load that a store in the loop can change is not restored: " + refusal);
+    const auto underMask = continues(caller(joined({loadOther, {0x7da40680u, 0x7e000281u}}), storeLate), refusal);
+    Check(underMask.has_value() && saves(*underMask, 0u), "a vector written under an execution mask from a vector load that a store in the loop can change is not restored: " + refusal);
+    const auto waitsInside = continues(caller(joined({vectorLoad, waitsForLoad}), joined({bufferStore, ldsWrite})), refusal);
+    Check(!waitsInside.has_value() && refusal.find("read again after a store or atomic") != std::string::npos, "a loop that waits for a load which a store in the loop around the call can change continues with LDS: " + refusal);
+    const auto waitsElsewhere = continues(caller(joined({loadOther, waitsForLoad}), joined({bufferStore, ldsWrite})), refusal);
+    Check(waitsElsewhere.has_value(), "a loop that does not depend on a load which a store can change does not continue: " + refusal);
+    Check(continues(caller(joined({vectorLoad, waitsForLoad}), bufferStore), refusal).has_value(), "a caller without LDS or scratch is refused for an earlier loop that waits for a load: " + refusal);
+    {
+        const auto code = caller(loadLate, {});
+        const auto program = RdnaInstructionDecoder{}.Decode(code);
+        const auto call = FindTableCalls(program, SwappcInfo{false, 0u, 14u, 64u})[0];
+        const std::vector<TableCallee> storing{{0x10000u, {storeLate[0], storeLate[1], storeLate[2], 0xbe80200eu}}, {0x20000u, {0x4a0202c0u, 0xbe80200eu}}};
+        const auto inCallee = ContinueTableCall(program, call, storing, 4u, refusal);
+        Check(inCallee.has_value() && saves(*inCallee, 0u), "a vector load that a store in a callee can change is not restored: " + refusal);
+        Check(ContinueTableCall(program, call, storing, 4u, refusal, 64u, 8u).has_value(), "a caller without LDS or scratch does not continue on narrow subgroups when a callee stores: " + refusal);
+    }
     const auto ended = continues(caller(joined({scalarLoad, {0xbf068032u, 0xbf840001u, 0xbf810000u, 0xbf068080u, 0xbf850001u, 0xbf810000u}, bufferStore}), {}), refusal);
     Check(ended.has_value() && ended->ended == std::vector<std::uint32_t>{24u}, "an end of the program before the loop does not stop a later round that reaches it: " + refusal);
     {
