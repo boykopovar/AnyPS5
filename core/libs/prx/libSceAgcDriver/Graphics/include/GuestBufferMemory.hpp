@@ -570,6 +570,7 @@ public:
     static constexpr std::uint32_t WidestAtomicBytes = 8;
     VkDescriptorBufferInfo Descriptor(std::uint64_t address, std::size_t bytes, std::uint32_t& adjustment, std::uint32_t elementBytes = DwordBytes) const;
     VkDescriptorBufferInfo FillTarget(std::uint64_t address, std::size_t bytes) const;
+    std::optional<VkDescriptorBufferInfo> KeyWriteSource(std::uint64_t begin, std::uint64_t end) const;
     static std::uint64_t ViewBytes(std::uint64_t bytes, std::uint32_t adjustment);
     std::vector<ShaderRecompiler::BdaAbi::Range> AddressRanges() const;
     // The BDA table of the cached address space when it serves this upload alone (an address-based

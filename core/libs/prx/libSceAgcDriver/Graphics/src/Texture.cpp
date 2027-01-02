@@ -2522,6 +2522,10 @@ public:
         if (indexed != version) rebuild();
         return (!textures.empty() || !flushing.empty()) && Overlaps(ranges, address, bytes);
     }
+    bool MayOverlapKeys(std::uint64_t address, std::size_t bytes) {
+        if (indexed != version) rebuild();
+        return Overlaps(keyRanges, address, bytes);
+    }
     std::uint64_t Version() const { return version; }
     bool SurelyClear(std::uint64_t address, std::size_t bytes) const {
         const auto current = published.load(std::memory_order_acquire);
@@ -2557,10 +2561,7 @@ private:
         changes.store(version, std::memory_order_release);
     }
 
-    void rebuild() {
-        ranges.clear();
-        for (const auto* texture : textures) ranges.emplace_back(texture->Descriptor().baseAddress, texture->Descriptor().baseAddress + texture->GuestBytes());
-        for (const auto* texture : flushing) ranges.emplace_back(texture->Descriptor().baseAddress, texture->Descriptor().baseAddress + texture->GuestBytes());
+    static void merge(Ranges& ranges) {
         std::sort(ranges.begin(), ranges.end());
         std::size_t merged = 0;
         for (const auto& range : ranges) {
@@ -2568,12 +2569,25 @@ private:
             else ranges[merged++] = range;
         }
         ranges.resize(merged);
+    }
+    void rebuild() {
+        ranges.clear();
+        keyRanges.clear();
+        for (const auto* texture : textures) {
+            ranges.emplace_back(texture->Descriptor().baseAddress, texture->Descriptor().baseAddress + texture->GuestBytes());
+            const auto keys = texture->Descriptor().dccAddress;
+            if (keys != 0) keyRanges.emplace_back(keys, keys + DccKeyBytes(texture->GuestBytes()));
+        }
+        for (const auto* texture : flushing) ranges.emplace_back(texture->Descriptor().baseAddress, texture->Descriptor().baseAddress + texture->GuestBytes());
+        merge(ranges);
+        merge(keyRanges);
         indexed = version;
         published.store(std::make_shared<const Snapshot>(Snapshot{version, ranges}), std::memory_order_release);
     }
     std::vector<StorageTexture*> textures;
     const std::vector<StorageTexture*>& flushing;
     Ranges ranges;
+    Ranges keyRanges;
     std::uint64_t version = 0;
     std::uint64_t indexed = ~std::uint64_t{0};
     std::atomic<std::uint64_t> changes{0};
@@ -4537,6 +4551,7 @@ void StorageTexture::upload(const std::vector<bool>* layers) {
     };
     uploadedKeys = ProvedClearKeys(descriptor, guestBytes, keyProof);
     filledKeys = DccKeys::Uncompressed;
+    computeKeys.clear();
     std::vector<ImportSegment> singleSegments;
     const auto expandsOnGpu = [&] {
         const auto bytes = static_cast<std::size_t>(guestBytes);
@@ -6201,6 +6216,13 @@ void StorageTexture::markLayersPending(std::uint32_t first, std::uint32_t count,
     ++writes;
     const auto recorded = NextRecordOrder();
     if (first < layerRecorded.size()) std::fill_n(layerRecorded.begin() + first, std::min<std::size_t>(count, layerRecorded.size() - first), recorded);
+    if (first == 0 && count == trackedLayers) {
+        computeKeys.clear();
+    } else if (!computeKeys.empty()) {
+        const auto begin = DccKeyBytes(first * trackedLayerBytes);
+        const auto end = std::min(computeKeys.size(), DccKeyBytes((first + count) * trackedLayerBytes));
+        std::fill(computeKeys.begin() + begin, computeKeys.begin() + end, std::byte{0xff});
+    }
     static const bool eager = std::getenv("APS5_EAGER_WRITEBACK") != nullptr || std::getenv("APS5_NO_TEXTURE_CACHE") != nullptr;
     if (countForFlip) {
         const auto flip = flipSerial.load(std::memory_order_relaxed);
@@ -8889,12 +8911,88 @@ std::size_t StorageTexture::NoteKeysFill(std::uint64_t address, std::size_t byte
     for (auto* texture : live.textures) {
         if (!texture->keysFillMatches(address, bytes, overlapped)) continue;
         texture->filledKeys = keys;
+        texture->keysFillOrder = NextRecordOrder();
+        texture->computeKeys.clear();
         ++covered;
         if (traceKeys && IsDccClear(keys)) std::fprintf(stderr, "[dcc-keys] %s key fill over 0x%llx+0x%llx (uploaded %s, dirty %d)\n", DccKeysName(keys), static_cast<unsigned long long>(texture->descriptor.baseAddress), static_cast<unsigned long long>(texture->guestBytes), DccKeysName(texture->uploadedKeys), texture->dirty ? 1 : 0);
         if (refillDisabled || !IsDccClear(keys) || texture->uploadedKeys != keys) continue;
         texture->uploadedKeys = DccKeys::Uncompressed;
     }
     return covered;
+}
+
+std::vector<StorageTexture::KeyWrite> StorageTexture::PendingKeyWrites(const GuestBufferMemory& memory) {
+    std::vector<KeyWrite> writes;
+    if (memory.DeclaredWrites().empty()) return writes;
+    auto& pending = Pending();
+    std::lock_guard lock(pending.mutex);
+    for (const auto& [from, to] : memory.DeclaredWrites()) {
+        if (to <= from || !pending.textures.MayOverlapKeys(from, to - from)) continue;
+        for (auto* image : pending.textures) {
+            const auto keys = image->descriptor.dccAddress;
+            if (keys == 0 || keys >= to) continue;
+            const auto begin = std::max(from, keys);
+            const auto end = std::min(to, keys + DccKeyBytes(image->guestBytes));
+            if (begin >= end) continue;
+            if (const auto source = memory.KeyWriteSource(begin, end)) {
+                writes.push_back({image->weak_from_this(), begin - keys, *source, {}});
+            }
+        }
+    }
+    return writes;
+}
+
+void StorageTexture::RecordKeyWrites(const Context& context, Recorder& recorder, VkCommandBuffer commands, std::vector<KeyWrite>& writes) {
+    if (writes.empty()) return;
+    const auto copy = context.Resolved(&DeviceFunctions::cmdCopyBuffer, "vkCmdCopyBuffer");
+    RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+    for (auto& write : writes) {
+        const auto& source = write.source;
+        write.snapshots = std::make_shared<Buffer>(context, 2 * source.range, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        recorder.Keep(write.snapshots, write.snapshots->Size());
+        const VkBufferCopy region{source.offset, 0, source.range};
+        copy(commands, source.buffer, write.snapshots->Handle(), 1, &region);
+    }
+    RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT);
+}
+
+void StorageTexture::CompleteKeyWrites(const Context& context, Recorder& recorder, VkCommandBuffer commands, std::vector<KeyWrite> writes) {
+    if (writes.empty()) return;
+    const auto copy = context.Resolved(&DeviceFunctions::cmdCopyBuffer, "vkCmdCopyBuffer");
+    RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+    for (const auto& write : writes) {
+        const auto& source = write.source;
+        const VkBufferCopy region{source.offset, source.range, source.range};
+        copy(commands, source.buffer, write.snapshots->Handle(), 1, &region);
+    }
+    RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_HOST_READ_BIT);
+    recorder.OnComplete([writes = std::move(writes), order = NextRecordOrder()] {
+        for (const auto& write : writes) {
+            const auto image = write.image.lock();
+            if (image == nullptr || image->keysFillOrder > order || !image->anyLayerPending()) continue;
+            const auto snapshots = write.snapshots->Bytes();
+            const auto count = write.source.range;
+            const auto before = snapshots.first(count);
+            const auto after = snapshots.subspan(count, count);
+            if (std::ranges::equal(before, after)) continue;
+            auto& keys = image->computeKeys;
+            keys.resize(DccKeyBytes(image->guestBytes), std::byte{0xff});
+            const auto keysPerUnit = DccKeyBytes(image->trackedLayerBytes);
+            for (std::size_t i = 0; i < count; ++i) {
+                const auto offset = write.offset + i;
+                const auto unit = offset / keysPerUnit;
+                if (before[i] != after[i] && image->layerRecorded[unit] < order) keys[offset] = after[i];
+            }
+        }
+    });
+}
+
+bool StorageTexture::ComputeClearedKeys(std::uint64_t address, std::uint64_t surfaceBytes, DccKeys keys) const {
+    if (!IsDccClear(keys) || !GuestMemory::GpuMutex().HeldByThisThread() || address < descriptor.dccAddress) return false;
+    const auto offset = address - descriptor.dccAddress;
+    const auto count = DccKeyBytes(surfaceBytes);
+    if (count == 0 || offset >= computeKeys.size() || count > computeKeys.size() - offset) return false;
+    return ScannedDccKeys(reinterpret_cast<std::uintptr_t>(computeKeys.data() + offset), count) == keys;
 }
 
 std::vector<StorageTexture::DccKeyWriterHit> StorageTexture::DccKeyWriterHits(std::span<const std::pair<std::uint64_t, std::uint64_t>> writes) {
@@ -9027,6 +9125,7 @@ bool StorageTexture::clearByKeysFill(DccKeys keys, std::uint8_t key) {
     releaseUnheldOriginal();
     uploadedKeys = keys;
     filledKeys = DccKeys::Uncompressed;
+    computeKeys.clear();
     keyProof = {};
     forgetBorrowed(0, trackedLayers);
     forgetUnwatchHash(0, trackedLayers);

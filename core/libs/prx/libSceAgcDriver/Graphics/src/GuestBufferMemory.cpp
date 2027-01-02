@@ -11407,6 +11407,17 @@ VkDescriptorBufferInfo GuestBufferMemory::Descriptor(std::uint64_t address, std:
     return {handle, offset - adjustment, range};
 }
 
+std::optional<VkDescriptorBufferInfo> GuestBufferMemory::KeyWriteSource(std::uint64_t begin, std::uint64_t end) const {
+    const auto* region = owner(begin, end);
+    if (region == nullptr || region->sparse || end > region->end || begin >= end) return std::nullopt;
+    if (region->direct != nullptr) {
+        if (end > inPlaceEnd(*region)) return std::nullopt;
+        return VkDescriptorBufferInfo{region->direct->buffer, HostImportOffset(*region->direct, begin), end - begin};
+    }
+    if (region->buffer == nullptr || region->mirror != nullptr || end > servedEnd(*region)) return std::nullopt;
+    return VkDescriptorBufferInfo{region->buffer->Handle(), begin - region->begin, end - begin};
+}
+
 VkDescriptorBufferInfo GuestBufferMemory::FillTarget(std::uint64_t address, std::size_t bytes) const {
     const auto* found = owner(address, address + bytes);
     Require(found != nullptr && std::any_of(fillTargets.begin(), fillTargets.end(), [&](const auto& range) { return range.first <= address && address + bytes <= range.second; }), "guest fill target was not added before the upload");

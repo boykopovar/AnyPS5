@@ -1597,9 +1597,10 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
     const bool blockCopy = lookup.blockCopy;
     std::optional<DccKeys> keys;
     bool clearThroughKeys = false;
-    if (source != nullptr && resource.dccAddress != 0 && IsDccClear(source->FilledKeys())) {
-        keys = scanKeys();
-        if (*keys == source->FilledKeys()) {
+    if (source != nullptr && resource.dccAddress != 0) {
+        const auto observed = scanKeys();
+        if (IsDccClear(observed) && (observed == source->FilledKeys() || source->ComputeClearedKeys(resource.dccAddress, guestBytes, observed))) {
+            keys = observed;
             std::array<std::byte, 16> probe{};
             if (!FillDccClear(DccClearTextureFormat(resource.format), *keys, resource.dccAlphaOnMsb, probe)) {
                 char text[256];
@@ -1610,10 +1611,10 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
             if (traceKeys) std::fprintf(stderr, "[dcc-keys] sampled 0x%llx through keys 0x%llx reads the %s fill, not the pending image\n", static_cast<unsigned long long>(address), static_cast<unsigned long long>(resource.dccAddress), DccKeysName(*keys));
             source.reset();
             clearThroughKeys = true;
+        } else if (observed == DccKeys::ClearSingle || (source->Descriptor().dccAddress != resource.dccAddress && IsDccClear(observed))) {
+            source.reset();
         }
     }
-    if (source != nullptr && resource.dccAddress != 0 && (keys.has_value() ? *keys : scanKeys()) == DccKeys::ClearSingle) source.reset();
-    if (source != nullptr && resource.dccAddress != 0 && source->Descriptor().dccAddress != resource.dccAddress && (keys.has_value() ? IsDccClear(*keys) : IsDccClear(scanKeys()))) source.reset();
 
     // Otherwise a surface in host-imported memory is viewed through its cached storage image (made
     // here when there is none): its refresh after a CPU or GPU write is a GPU-direct detile from the
@@ -1650,7 +1651,11 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
     // so a write the game made since the last walk is invisible until a collect stamps its page. The
     // walk is memoized per packet, so a texture viewed from a storage image repeats it for free.
     auto generation = GuestMemory::CollectWrites(address, bytes);
-    if (source != nullptr && !GuestMemory::UnchangedSince(address, bytes, source->GenerationFor(address, bytes))) {
+    const bool stagedClear = source != nullptr && source->AnyLayerPending() && resource.dccAddress != 0 && source->Descriptor().dccAddress == resource.dccAddress && [&] {
+        const auto observedKeys = keys.has_value() ? *keys : scanKeys();
+        return IsDccClear(observedKeys) || observedKeys == DccKeys::ClearSingle;
+    }();
+    if (source != nullptr && !stagedClear && !GuestMemory::UnchangedSince(address, bytes, source->GenerationFor(address, bytes))) {
         // The CPU wrote the memory while results were pending: Refresh merges them the usual way.
         refreshForView(*source, resource);
         scanned.reset();
@@ -1659,10 +1664,6 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
     // after them is current at the generation of a second (memoized) collect. The store marks the
     // surface's DCC keys uncompressed, so the keys are read after it.
     const auto flushStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-    const bool stagedClear = source != nullptr && source->AnyLayerPending() && resource.dccAddress != 0 && source->Descriptor().dccAddress == resource.dccAddress && [&] {
-        const auto observedKeys = keys.has_value() ? *keys : scanKeys();
-        return IsDccClear(observedKeys) || observedKeys == DccKeys::ClearSingle;
-    }();
     bool stagedFlushed = false;
     const bool flushAsked = (source == nullptr || stagedClear) && !clearThroughKeys;
     if (flushAsked && StorageTexture::FlushPending(address, bytes, nullptr, "sampled texture")) {
@@ -8500,7 +8501,7 @@ std::shared_ptr<Texture> ShaderResources::fastTexture(ImageRecord& record) {
     if (record.source != nullptr) {
         if (!SourceServesView(*record.source, record.resource, sourceKeys)) return nullptr;
         if (!StorageImageCached(context, record.source.get()) || !GuestMemory::UnchangedSince(address, bytes, record.source->GenerationFor(address, bytes))) return nullptr;
-        if (record.resource.dccAddress != 0 && IsDccClear(record.source->FilledKeys())) return nullptr;
+        if (record.resource.dccAddress != 0 && (IsDccClear(record.source->FilledKeys()) || record.source->ComputeClearedKeys(record.resource.dccAddress, record.guestBytes, keys))) return nullptr;
         // Under fast-clear keys the view holds only while its image's results are still pending over
         // the surface; flushed, the clear the image cannot see makes the lookup take a snapshot.
         if (keys != DccKeys::Uncompressed && StorageTexture::FindPending(address, record.guestBytes) != record.source) return nullptr;
