@@ -1,4 +1,4 @@
-if(BUILD_TESTING AND WIN32)
+if(BUILD_TESTING)
     add_test_executable(guest_raise_burst_tests ${LIBS_INCLUDE_DIR}/tests/GuestRaiseBurst.cpp)
     target_include_directories(guest_raise_burst_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_raise_burst_tests PRIVATE libkernel libc)

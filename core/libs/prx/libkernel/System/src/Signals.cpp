@@ -76,7 +76,6 @@ static_assert(std::atomic<GuestHandler>::is_always_lock_free);
 struct ThreadSignals {
     std::atomic<std::uint32_t> blocked[4]{};
     std::atomic<std::uint64_t> holds[MaxSignal + 1]{};
-    std::atomic<int> raised{0};
 };
 thread_local ThreadSignals* currentSignals = nullptr;
 ThreadSignals* CreateThreadSignals() {
@@ -151,6 +150,7 @@ std::uint32_t SignalBit(int guest) { return 1u << ((guest - 1) % 32); }
 std::uint32_t SignalWord(int guest) { return static_cast<std::uint32_t>((guest - 1) / 32); }
 bool SignalInSet(const GuestSignalSet& set, int guest) { return (set.bits[SignalWord(guest)] & SignalBit(guest)) != 0; }
 bool SetHasSignal(const GuestSignalSet& set) { return (set.bits[0] | set.bits[1] | set.bits[2] | set.bits[3]) != 0; }
+bool BlockedByMask(ThreadSignals& self, int guest) { return (self.blocked[SignalWord(guest)].load() & SignalBit(guest)) != 0; }
 bool HeldByHandler(ThreadSignals& self, int guest) { return (self.holds[guest].load() & HoldCount) != 0; }
 void ReleaseHold(ThreadSignals& self, int guest, std::uint32_t epoch) {
     auto value = self.holds[guest].load();
@@ -171,16 +171,40 @@ std::uint32_t BlockedWord(ThreadSignals& self, int word) {
 }
 bool SignalBlocked(ThreadSignals& self, int guest) {
     if (guest < 1 || guest > MaxSignal) return false;
-    return (self.blocked[SignalWord(guest)].load() & SignalBit(guest)) != 0 || HeldByHandler(self, guest);
+    return BlockedByMask(self, guest) || HeldByHandler(self, guest);
 }
 bool SignalBlocked(int guest) { return currentSignals != nullptr && SignalBlocked(*currentSignals, guest); }
+#ifdef ANYPS5_RAISE_TESTING
+std::atomic<void (*)(RaiseStep)> raiseRace{nullptr};
+void RaiseRace(RaiseStep step) {
+    if (const auto hook = raiseRace.load()) hook(step);
+}
+#else
+void RaiseRace(RaiseStep) {}
+#endif
+void AddRaise(PthreadPrivate& thread, ThreadSignals* signals) {
+    int raised = thread.raised.load();
+    RaiseRace(RaiseStep::Counting);
+    const auto merges = [&] { return raised != 0 && (thread.suspended.load() || (signals != nullptr && BlockedByMask(*signals, RaisedSignal))); };
+    while (!thread.raised.compare_exchange_weak(raised, merges() ? raised : raised + 1)) {}
+}
+bool TakeRaise(PthreadPrivate& thread) {
+    int raised = thread.raised.load();
+    while (raised != 0 && !thread.raised.compare_exchange_weak(raised, raised - 1)) {}
+    return raised != 0;
+}
 // Delivers a raise HoldRaisedException or HoldBlockedDelivery held for this thread once its mask no
 // longer blocks the signal: after a mask change, sigsuspend and the end of a handler whose mask held it.
-bool DeliverHeldRaise(ThreadSignals& self) {
-    const int raised = self.raised.load();
-    if (raised == 0 || SignalBlocked(self, raised) || self.raised.exchange(0) == 0) return false;
-    DeliverHeldException(raised);
-    return true;
+bool DeliverHeldRaise() {
+    bool delivered = false;
+#ifdef _WIN32
+    for (; TakeUnblockedRaise(); delivered = true) DeliverHeldException(RaisedSignal);
+#else
+    const auto* thread = CurrentGuestThread();
+    delivered = thread != nullptr && !SignalBlocked(RaisedSignal) && thread->raised.load() != 0;
+    if (delivered) DeliverHeldException(RaisedSignal);
+#endif
+    return delivered;
 }
 
 struct SignalThreads {
@@ -493,15 +517,9 @@ InfoReturn RunInfoHandler(int guest, GuestHandler handler, const QueuedSignal& e
 }
 
 template <typename Call>
-auto HoldDuring(int guest, int flags, Call&& call) {
-    auto& self = CurrentSignals();
-    std::uint32_t mask[4];
-    for (int word = 0; word < 4; ++word) mask[word] = handlerMasks[guest][word].load();
-    if ((flags & SaNodefer) == 0) mask[SignalWord(guest)] |= SignalBit(guest);
-    mask[0] &= ~UnblockableSignals;
-    if ((flags & SaResethand) != 0) ResetToDefault(guest);
+auto RunHolding(ThreadSignals& self, const std::uint32_t (&mask)[4], Call&& call) {
     std::uint32_t before[4];
-    for (int word = 0; word < 4; ++word) before[word] = self.blocked[word].load() & mask[word];
+    for (int word = 0; word < 4; ++word) before[word] = BlockedWord(self, word) & mask[word];
     std::uint32_t epochs[MaxSignal + 1]{};
     std::uint32_t releases[MaxSignal + 1]{};
     for (int held = 1; held <= MaxSignal; ++held) {
@@ -522,7 +540,19 @@ auto HoldDuring(int guest, int flags, Call&& call) {
         target.fetch_and(~(replaced[word] & ~before[word]));
         target.fetch_or(replaced[word] & before[word]);
     }
-    DeliverHeldRaise(self);
+    return returned;
+}
+
+template <typename Call>
+auto HoldDuring(int guest, int flags, Call&& call) {
+    auto& self = CurrentSignals();
+    std::uint32_t mask[4];
+    for (int word = 0; word < 4; ++word) mask[word] = handlerMasks[guest][word].load();
+    if ((flags & SaNodefer) == 0) mask[SignalWord(guest)] |= SignalBit(guest);
+    mask[0] &= ~UnblockableSignals;
+    if ((flags & SaResethand) != 0) ResetToDefault(guest);
+    const auto returned = RunHolding(self, mask, call);
+    DeliverHeldRaise();
     return returned;
 }
 
@@ -1219,20 +1249,50 @@ extern "C" void TakeValueSignal_nid_no_patch(int guest, std::uint64_t ticket) {
     RemoveValueSignalLocked(guest, ticket);
 }
 
-bool HoldRaisedException(std::int64_t thread, int guest) {
-    ThreadSignals* target = SignalThread(thread);
-    if (target == nullptr || !SignalBlocked(*target, guest)) return false;
-    target->raised.store(guest);
+bool HoldRaisedException(PthreadPrivate& thread) {
+    ThreadSignals* target = SignalThread(thread.tid);
+    const auto blocked = [&] { return target != nullptr && SignalBlocked(*target, RaisedSignal); };
+#ifdef _WIN32
+    if (!blocked()) return false;
+#endif
+    AddRaise(thread, target);
     std::atomic_thread_fence(std::memory_order_seq_cst);
-    if (SignalBlocked(*target, guest)) return true;
-    return target->raised.exchange(0) == 0;
+#ifdef _WIN32
+    return blocked() || !TakeRaise(thread);
+#else
+    return blocked();
+#endif
 }
 
-bool HoldBlockedDelivery(int guest) {
-    ThreadSignals* self = currentSignals;
-    if (self == nullptr || !SignalBlocked(*self, guest)) return false;
-    self->raised.store(guest);
+#ifdef _WIN32
+bool HoldBlockedDelivery() {
+    if (!SignalBlocked(RaisedSignal)) return false;
+    if (auto* thread = CurrentGuestThread()) AddRaise(*thread, currentSignals);
     return true;
+}
+#endif
+
+bool TakeUnblockedRaise() {
+    auto* thread = CurrentGuestThread();
+    return thread != nullptr && !SignalBlocked(RaisedSignal) && TakeRaise(*thread);
+}
+
+#ifdef ANYPS5_RAISE_TESTING
+extern "C" void RaiseRaceForTests_nid_no_patch(void (*hook)(RaiseStep step)) {
+    raiseRace.store(hook);
+}
+#endif
+
+bool RunRaiseHandler(void (*run)(void*), void* argument) {
+    auto& self = CurrentSignals();
+    std::uint32_t mask[4]{};
+    mask[SignalWord(RaisedSignal)] = SignalBit(RaisedSignal);
+    RunHolding(self, mask, [&] {
+        run(argument);
+        return 0;
+    });
+    RaiseRace(RaiseStep::Released);
+    return TakeUnblockedRaise();
 }
 
 static_assert(sizeof(GuestStack) == 24 && offsetof(GuestStack, flags) == 16);
@@ -1280,7 +1340,7 @@ int ChangeBlockedMask(int how, const GuestSignalSet* set, GuestSignalSet* previo
     const bool faulted = guestPrevious != nullptr && !GuestCopyOut_nid_no_patch(guestPrevious, previousSet, sizeof(*previousSet));
     std::atomic_thread_fence(std::memory_order_seq_cst);
     if (DeliverUnblockedPending() && caught != nullptr) *caught = true;
-    if (DeliverHeldRaise(self) && caught != nullptr) *caught = true;
+    if (DeliverHeldRaise() && caught != nullptr) *caught = true;
     if (faulted) { *__error_nid_postfix() = 14; return -1; }
     return 0;
 }
@@ -1581,7 +1641,7 @@ static int SuspendWithMask(const GuestSignalSet* set, bool cancellable) {
     }
     std::optional<GuestSignalSet> contextMask;
     try {
-        if (!DeliverHeldRaise(self)) WaitForDeliverableSignal(cancellable, &interrupted, &contextMask);
+        if (!DeliverHeldRaise()) WaitForDeliverableSignal(cancellable, &interrupted, &contextMask);
     } catch (...) {
         std::lock_guard lock(registration);
         for (int word = 0; word < 4; ++word) self.blocked[word].store(previous.bits[word]);
