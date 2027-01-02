@@ -184,6 +184,7 @@
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/src/DomExportSupport.hpp"
 #include "prx/libSceNKWebKit/src/ElementAttributes.hpp"
+#include "prx/libSceNKWebKit/src/HtmlMediaState.hpp"
 #include "prx/libSceNKWebKit/src/WtfAtomString.hpp"
 #include "prx/libSceNKWebKit/src/WtfLettersLiteral.hpp"
 
@@ -281,7 +282,7 @@ String APS5_VABI _ZNK7WebCore16HTMLMediaElement7preloadEv(const Element* self) {
 }
 
 bool APS5_VABI _ZNK7WebCore16HTMLMediaElement5mutedEv(const Element* self) {
-    return Dom::HasAttribute(Checked(self, __func__), NodeName::mutedAttr);
+    return Dom::IsMuted(Checked(self, __func__));
 }
 
 bool APS5_VABI _ZNK7WebCore16HTMLMediaElement23webkitHasClosedCaptionsEv(const Element* self) {

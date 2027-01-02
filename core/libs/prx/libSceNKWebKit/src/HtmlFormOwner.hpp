@@ -20,6 +20,7 @@ void FormControlInserted(Element& control);
 void FormControlRemoved(Element& control);
 void FormRemoved(const Element& form);
 void FormIdChanged(Document& document, const StringImpl& id);
+void FormAttributeChanged(Element& control, const StringImpl* oldId);
 void ForgetFormOwner(Element& element);
 
 FormIdObservers& FormIdObserversOf(Document& document);

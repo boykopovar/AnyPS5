@@ -32,6 +32,7 @@
 
 #include "prx/libc/include/Api.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
+#include "prx/libSceNKWebKit/src/AttributeChange.hpp"
 #include "prx/libSceNKWebKit/src/DomDocument.hpp"
 #include "prx/libSceNKWebKit/src/DomExportSupport.hpp"
 #include "prx/libSceNKWebKit/src/ElementAttributes.hpp"
@@ -74,6 +75,12 @@ std::size_t StyleRecalcCountOffset() {
     default:
         return offsetof(Document, styleRecalcCount);
     }
+}
+
+void SetBodyAttribute(Document* self, Dom::NodeName attributeName, const String* value, const char* function) {
+    Element* body = Dom::BodyOf(CheckedDocument(self, function));
+    const String& newValue = Checked(value, function);
+    if (body) Dom::SetAttribute(*body, attributeName, WtfAbi::AtomFrom(newValue));
 }
 
 const AtomString& BodyAttribute(const Document* self, Dom::NodeName attributeName, const char* function) {
@@ -236,6 +243,12 @@ const AtomString* APS5_VABI _ZNK7WebCore8Document3dirEv(const Document* self) {
     return &Dom::ValidDirectionValue(Dom::AttributeValue(*element, Dom::NodeName::dirAttr));
 }
 
+void APS5_VABI _ZN7WebCore8Document6setDirERKN3WTF10AtomStringE(Document* self, const AtomString* value) {
+    Element* element = Dom::DocumentElementOf(CheckedDocument(self, __func__));
+    const String& direction = Checked(value, __func__).string;
+    if (element && Dom::HasElementName(*element, Dom::ElementName::HTML_html)) Dom::SetAttribute(*element, Dom::NodeName::dirAttr, direction);
+}
+
 const AtomString* APS5_VABI _ZNK7WebCore8Document7bgColorEv(const Document* self) {
     return &BodyAttribute(self, Dom::NodeName::bgcolorAttr, __func__);
 }
@@ -254,6 +267,26 @@ const AtomString* APS5_VABI _ZNK7WebCore8Document10vlinkColorEv(const Document* 
 
 const AtomString* APS5_VABI _ZNK7WebCore8Document20linkColorForBindingsEv(const Document* self) {
     return &BodyAttribute(self, Dom::NodeName::linkAttr, __func__);
+}
+
+void APS5_VABI _ZN7WebCore8Document10setBgColorERKN3WTF6StringE(Document* self, const String* value) {
+    SetBodyAttribute(self, Dom::NodeName::bgcolorAttr, value, __func__);
+}
+
+void APS5_VABI _ZN7WebCore8Document10setFgColorERKN3WTF6StringE(Document* self, const String* value) {
+    SetBodyAttribute(self, Dom::NodeName::textAttr, value, __func__);
+}
+
+void APS5_VABI _ZN7WebCore8Document13setAlinkColorERKN3WTF6StringE(Document* self, const String* value) {
+    SetBodyAttribute(self, Dom::NodeName::alinkAttr, value, __func__);
+}
+
+void APS5_VABI _ZN7WebCore8Document13setVlinkColorERKN3WTF6StringE(Document* self, const String* value) {
+    SetBodyAttribute(self, Dom::NodeName::vlinkAttr, value, __func__);
+}
+
+void APS5_VABI _ZN7WebCore8Document23setLinkColorForBindingsERKN3WTF6StringE(Document* self, const String* value) {
+    SetBodyAttribute(self, Dom::NodeName::linkAttr, value, __func__);
 }
 
 }

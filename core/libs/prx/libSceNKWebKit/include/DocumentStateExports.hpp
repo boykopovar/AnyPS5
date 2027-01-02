@@ -61,5 +61,11 @@ const NKWebKit::WtfAbi::AtomString* APS5_VABI _ZNK7WebCore8Document7fgColorEv(co
 const NKWebKit::WtfAbi::AtomString* APS5_VABI _ZNK7WebCore8Document10alinkColorEv(const NKWebKit::WebCoreAbi::Document* self);
 const NKWebKit::WtfAbi::AtomString* APS5_VABI _ZNK7WebCore8Document10vlinkColorEv(const NKWebKit::WebCoreAbi::Document* self);
 const NKWebKit::WtfAbi::AtomString* APS5_VABI _ZNK7WebCore8Document20linkColorForBindingsEv(const NKWebKit::WebCoreAbi::Document* self);
+void APS5_VABI _ZN7WebCore8Document6setDirERKN3WTF10AtomStringE(NKWebKit::WebCoreAbi::Document* self, const NKWebKit::WtfAbi::AtomString* value);
+void APS5_VABI _ZN7WebCore8Document10setBgColorERKN3WTF6StringE(NKWebKit::WebCoreAbi::Document* self, const NKWebKit::WtfAbi::String* value);
+void APS5_VABI _ZN7WebCore8Document10setFgColorERKN3WTF6StringE(NKWebKit::WebCoreAbi::Document* self, const NKWebKit::WtfAbi::String* value);
+void APS5_VABI _ZN7WebCore8Document13setAlinkColorERKN3WTF6StringE(NKWebKit::WebCoreAbi::Document* self, const NKWebKit::WtfAbi::String* value);
+void APS5_VABI _ZN7WebCore8Document13setVlinkColorERKN3WTF6StringE(NKWebKit::WebCoreAbi::Document* self, const NKWebKit::WtfAbi::String* value);
+void APS5_VABI _ZN7WebCore8Document23setLinkColorForBindingsERKN3WTF6StringE(NKWebKit::WebCoreAbi::Document* self, const NKWebKit::WtfAbi::String* value);
 
 }

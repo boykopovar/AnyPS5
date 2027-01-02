@@ -163,8 +163,7 @@ void ObserveFormId(Element& control) {
     if (const StringImpl* id = AttributeValue(control, NodeName::formAttr)) FormIdObserversOf(DocumentOf(control))[id].insert(&control);
 }
 
-void StopObservingFormId(Element& control) {
-    const StringImpl* id = AttributeValue(control, NodeName::formAttr);
+void StopObservingFormId(Element& control, const StringImpl* id) {
     if (!id) return;
     FormIdObservers& observers = FormIdObserversOf(DocumentOf(control));
     const auto controls = observers.find(id);
@@ -222,14 +221,14 @@ void FormControlInserted(Element& control) {
 }
 
 void FormControlRemoved(Element& control) {
-    StopObservingFormId(control);
+    StopObservingFormId(control, AttributeValue(control, NodeName::formAttr));
     const Element* form = FormOwnerOf(control);
     if (form && &RootOf(control) != &RootOf(*form)) Owners().SetForm(control, nullptr);
 }
 
 void FormRemoved(const Element& form) {
     for (Element* control : Owners().ControlsOf(form)) {
-        if (IsInside(*control, form)) StopObservingFormId(*control);
+        if (IsInside(*control, form)) StopObservingFormId(*control, AttributeValue(*control, NodeName::formAttr));
         else if (&RootOf(*control) != &RootOf(form)) Owners().SetForm(*control, nullptr);
     }
 }
@@ -239,6 +238,13 @@ void FormIdChanged(Document& document, const StringImpl& id) {
     const auto controls = observers.find(&id);
     if (controls == observers.end()) return;
     for (Element* control : controls->second) ResetForm(*control);
+}
+
+void FormAttributeChanged(Element& control, const StringImpl* oldId) {
+    StopObservingFormId(control, oldId);
+    if (AttributeValue(control, NodeName::formAttr)) ResetForm(control);
+    else Owners().SetForm(control, ClosestForm(control));
+    if (HasFlag(control, NodeFlagIsConnected)) ObserveFormId(control);
 }
 
 void ForgetFormOwner(Element& element) {

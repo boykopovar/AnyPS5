@@ -178,8 +178,11 @@ void TestAttributesWithoutValue() {
     const Dom::NewAttribute attributes[] = {
         {Markup::NameForNode(Dom::NodeName::nameAttr), String()}, {Markup::NameForNode(Dom::NodeName::idAttr), String()}, {Markup::NameForNode(Dom::NodeName::onwheelAttr), String()}};
     Dom::MergeAttributes(*body, attributes);
-    Require(Dom::AttributesOf(*body).size() == 4 && !body->elementData->idForStyleResolution);
-    Require(!(body->elementData->arraySizeAndFlags & WebCoreAbi::ElementDataFlagHasNameAttribute));
+    Require(Dom::AttributesOf(*body).size() == 1);
+    const auto element = Dom::CreateElement(*document, Markup::NameForNode(Dom::ElementName::HTML_p));
+    Dom::ParserSetAttributes(*element, attributes);
+    Require(Dom::AttributesOf(*element).size() == 3 && !element->elementData->idForStyleResolution);
+    Require(!(element->elementData->arraySizeAndFlags & WebCoreAbi::ElementDataFlagHasNameAttribute));
     Require(!Dom::UnsupportedStateOf(*document).hasWheelEventHandler);
 }
 

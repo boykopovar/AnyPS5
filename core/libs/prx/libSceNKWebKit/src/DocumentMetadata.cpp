@@ -201,6 +201,16 @@ void MetadataElementInserted(const Element& element) {
     else if (HasElementName(element, ElementName::HTML_meta)) ProcessMetaElement(element);
 }
 
+void MetadataAttributeChanged(const Element& element, const Attribute& attribute) {
+    if (!HasFlag(element, NodeFlagIsConnected)) return;
+    const auto isNamed = [&](NodeName name) { return HasExactName(attribute, name); };
+    if (HasElementName(element, ElementName::HTML_base)) {
+        if (isNamed(NodeName::hrefAttr) || isNamed(NodeName::targetAttr)) ProcessBaseElement(DocumentOf(element));
+    } else if (HasElementName(element, ElementName::HTML_meta)) {
+        if (isNamed(NodeName::contentAttr) || isNamed(NodeName::http_equivAttr) || isNamed(NodeName::mediaAttr) || isNamed(NodeName::nameAttr)) ProcessMetaElement(element);
+    }
+}
+
 void MetadataElementRemoved(const Element& element, Document& document) {
     if (HasElementName(element, ElementName::HTML_base)) ProcessBaseElement(document);
 }

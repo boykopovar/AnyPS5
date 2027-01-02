@@ -311,7 +311,9 @@
 #include "prx/libSceNKWebKit/src/ElementAttributes.hpp"
 #include "prx/libSceNKWebKit/src/ElementRareData.hpp"
 #include "prx/libSceNKWebKit/src/GuardVirtualTable.hpp"
+#include "prx/libSceNKWebKit/src/HtmlFormControls.hpp"
 #include "prx/libSceNKWebKit/src/HtmlFormOwner.hpp"
+#include "prx/libSceNKWebKit/src/HtmlMediaState.hpp"
 #include "prx/libSceNKWebKit/src/MixedContent.hpp"
 #include "prx/libSceNKWebKit/src/UserGestureIndicatorAbi.hpp"
 #include "prx/libSceNKWebKit/src/WebCoreSettings.hpp"
@@ -541,7 +543,7 @@ void RemoveFromMap(void*& slot, const StringImpl& key, Element& element) {
     --entry.count;
 }
 
-Element* FindInMap(void* slot, const StringImpl& key, const TreeScope& scope, NodeName attributeName) {
+Element* FindInMap(void* slot, const StringImpl& key, const TreeScope& scope, StringImpl* (&keyOf)(const Element&)) {
     if (!slot) return nullptr;
     OrderedMap& map = *static_cast<OrderedMap*>(slot);
     const auto position = map.find(&key);
@@ -549,7 +551,7 @@ Element* FindInMap(void* slot, const StringImpl& key, const TreeScope& scope, No
     if (position->second.element) return position->second.element;
     for (const Node* node = scope.rootNode; node; node = NextInTree(*node, scope.rootNode)) {
         const Element* element = As<Element>(node);
-        if (!element || AttributeValue(*element, attributeName) != &key) continue;
+        if (!element || keyOf(*element) != &key) continue;
         position->second.element = const_cast<Element*>(element);
         return position->second.element;
     }
@@ -604,8 +606,8 @@ void InsertedIntoAncestor(Node& node, TreeChange change, ContainerNode& parentOf
     Element* element = As<Element>(&node);
     if (!element || !IsInTreeScope(parentOfInsertedTree) || !change.isTreeScopeChanged) return;
     TreeScope& scope = *parentOfInsertedTree.treeScope;
-    if (const StringImpl* id = AttributeValue(*element, NodeName::idAttr); id && id->length) AddId(scope, *id, *element);
-    if (const StringImpl* name = AttributeValue(*element, NodeName::nameAttr); name && name->length) AddToMap(scope.elementsByName, *name, *element);
+    if (const StringImpl* id = IdAttributeOf(*element); id && id->length) AddId(scope, *id, *element);
+    if (const StringImpl* name = NameAttributeOf(*element); name && name->length) AddToMap(scope.elementsByName, *name, *element);
     if (change.isConnected) MetadataElementInserted(*element);
 }
 
@@ -613,8 +615,8 @@ void RemovedFromAncestor(Node& node, TreeChange change, ContainerNode& oldParent
     Element* element = As<Element>(&node);
     if (element && IsInTreeScope(oldParentOfRemovedTree) && change.isTreeScopeChanged) {
         TreeScope& scope = *oldParentOfRemovedTree.treeScope;
-        if (const StringImpl* id = AttributeValue(*element, NodeName::idAttr); id && id->length) RemoveId(scope, *id, *element);
-        if (const StringImpl* name = AttributeValue(*element, NodeName::nameAttr); name && name->length) RemoveFromMap(scope.elementsByName, *name, *element);
+        if (const StringImpl* id = IdAttributeOf(*element); id && id->length) RemoveId(scope, *id, *element);
+        if (const StringImpl* name = NameAttributeOf(*element); name && name->length) RemoveFromMap(scope.elementsByName, *name, *element);
     }
     if (change.isConnected) node.nodeFlags &= ~NodeFlagIsConnected;
     if (HasFlag(node, NodeFlagIsInShadowTree) && !HasFlag(*node.treeScope->rootNode, NodeFlagIsShadowRoot)) node.nodeFlags &= ~NodeFlagIsInShadowTree;
@@ -627,6 +629,7 @@ void NotifyChildInserted(ContainerNode& parent, Node& child) {
         InsertedIntoAncestor(*const_cast<Node*>(node), change, parent);
         auto* element = const_cast<Element*>(As<Element>(node));
         if (element && IsFormAssociated(*element)) FormControlInserted(*element);
+        if (element) KeepMediaState(*element);
     }
 }
 
@@ -712,6 +715,7 @@ void DestroyElementData(ElementData* data) {
 void DestroyElement(Node& node, DeletionQueue& queue) {
     auto& element = static_cast<Element&>(node);
     ForgetFormOwner(element);
+    ForgetMediaState(element);
     RemoveDetachedChildren(element, queue);
     DestroyRareData(element);
     DestroyElementData(std::exchange(element.elementData, nullptr));
@@ -807,31 +811,86 @@ UniqueElementData* CreateUniqueElementData(const Element& element, std::size_t e
     return data;
 }
 
-bool IsLinkAttribute(const Element& element, const Attribute& attribute) {
-    const bool isXLink = IsAttributeNamed(attribute, NodeName::XLink_hrefAttr);
-    if (!isXLink && !IsAttributeNamed(attribute, NodeName::hrefAttr)) return false;
-    const ElementName name = ElementNameOf(element);
-    return name == ElementName::SVG_a || (!isXLink && (name == ElementName::HTML_a || name == ElementName::HTML_area));
+bool IsSvgAddress(const Attribute& attribute) {
+    return IsAttributeNamed(attribute, NodeName::hrefAttr) || IsAttributeNamed(attribute, NodeName::XLink_hrefAttr);
 }
 
-void AttributeAdded(Element& element, const Attribute& attribute) {
-    if (!attribute.value) return;
-    if (IsLinkAttribute(element, attribute)) element.nodeFlags |= NodeFlagIsLink;
-    if (IsAttributeNamed(attribute, NodeName::classAttr)) ClassAttributeChanged(element);
-    if (IsAttributeNamed(attribute, NodeName::actionAttr) && HasElementName(element, ElementName::HTML_form)) CheckFormAction(element);
-    const bool isWheelHandler = IsAttributeNamed(attribute, NodeName::onwheelAttr) || IsAttributeNamed(attribute, NodeName::onmousewheelAttr);
-    if (isWheelHandler && (HasFlag(element, NodeFlagIsHTMLElement) || HasFlag(element, NodeFlagIsSVGElement))) UnsupportedStateOf(DocumentOf(element)).hasWheelEventHandler = true;
-    if (IsAttributeNamed(attribute, NodeName::nameAttr)) {
-        element.elementData->arraySizeAndFlags |= ElementDataFlagHasNameAttribute;
-        if (IsInTreeScope(element) && attribute.value->length) AddToMap(element.treeScope->elementsByName, *attribute.value, element);
+void UpdateLinkState(Element& element, const Attribute& attribute) {
+    const ElementName name = ElementNameOf(element);
+    bool isLink = attribute.value != nullptr;
+    if (name == ElementName::SVG_a) {
+        if (!IsSvgAddress(attribute)) return;
+        isLink = std::ranges::any_of(AttributesOf(element), [](const Attribute& other) { return other.value && IsSvgAddress(other); });
+    } else if (!HasExactName(attribute, NodeName::hrefAttr) || (name != ElementName::HTML_a && name != ElementName::HTML_area)) {
         return;
     }
-    if (!IsAttributeNamed(attribute, NodeName::idAttr)) return;
-    attribute.value->refCount += 2;
-    String id(attribute.value);
+    element.nodeFlags = isLink ? element.nodeFlags | NodeFlagIsLink : element.nodeFlags & ~NodeFlagIsLink;
+}
+
+bool IsWheelHandler(const Element& element, const Attribute& attribute) {
+    const bool isNamed = IsAttributeNamed(attribute, NodeName::onwheelAttr) || IsAttributeNamed(attribute, NodeName::onmousewheelAttr);
+    return attribute.value && isNamed && (HasFlag(element, NodeFlagIsHTMLElement) || HasFlag(element, NodeFlagIsSVGElement));
+}
+
+void UpdateMaps(Element& element, const Attribute& attribute, const StringImpl* oldValue) {
+    const bool isId = HasExactName(attribute, NodeName::idAttr);
+    if (attribute.value == oldValue || !IsInTreeScope(element) || (!isId && !HasExactName(attribute, NodeName::nameAttr))) return;
+    void*& map = isId ? element.treeScope->elementsById : element.treeScope->elementsByName;
+    if (oldValue && oldValue->length) RemoveFromMap(map, *oldValue, element);
+    if (attribute.value && attribute.value->length) AddToMap(map, *attribute.value, element);
+}
+
+void IdChanged(Element& element, const StringImpl* oldId, StringImpl* newId) {
+    if (newId) newId->refCount += 2;
+    String id(newId);
     if (InQuirksMode(DocumentOf(element))) id = WtfAbi::AtomLowercase(id);
     WtfAbi::Release(std::exchange(element.elementData->idForStyleResolution, LeakRef(std::move(id))));
-    if (IsInTreeScope(element) && attribute.value->length) AddId(*element.treeScope, *attribute.value, element);
+    if (!IsInTreeScope(element)) return;
+    if (oldId && oldId->length) FormIdChanged(DocumentOf(element), *oldId);
+    if (newId && newId->length) FormIdChanged(DocumentOf(element), *newId);
+}
+
+void AttributeChanged(Element& element, const Attribute& attribute, const StringImpl* oldValue) {
+    std::uint32_t& flags = element.elementData->arraySizeAndFlags;
+    if (attribute.value != oldValue) {
+        if (HasExactName(attribute, NodeName::classAttr)) ClassAttributeChanged(element);
+        else if (HasExactName(attribute, NodeName::idAttr)) IdChanged(element, oldValue, attribute.value);
+        else if (HasExactName(attribute, NodeName::nameAttr)) flags = attribute.value ? flags | ElementDataFlagHasNameAttribute : flags & ~ElementDataFlagHasNameAttribute;
+    }
+    UpdateLinkState(element, attribute);
+    if (HasExactName(attribute, NodeName::actionAttr) && HasElementName(element, ElementName::HTML_form)) CheckFormAction(element);
+    if (HasExactName(attribute, NodeName::formAttr) && IsFormAssociated(element)) FormAttributeChanged(element, oldValue);
+    if (HasExactName(attribute, NodeName::typeAttr) && HasElementName(element, ElementName::HTML_input)) InputTypeChanged(element, oldValue);
+    if (IsWheelHandler(element, attribute)) UnsupportedStateOf(DocumentOf(element)).hasWheelEventHandler = true;
+    MetadataAttributeChanged(element, attribute);
+    RaiseTreeVersion(DocumentOf(element));
+}
+
+UniqueElementData& EnsureUniqueElementData(Element& element, std::size_t extraCount) {
+    if (element.elementData && element.elementData->arraySizeAndFlags & ElementDataFlagIsUnique) {
+        auto& data = static_cast<UniqueElementData&>(*element.elementData);
+        if (data.attributeVector.capacity - data.attributeVector.size >= extraCount) return data;
+        extraCount += data.attributeVector.size / 4;
+    }
+    UniqueElementData* data = CreateUniqueElementData(element, extraCount);
+    DestroyElementData(std::exchange(element.elementData, data));
+    return *data;
+}
+
+void StoreAttribute(UniqueElementData& data, const Name& name, const String& value) {
+    AttributeVector& vector = data.attributeVector;
+    Attribute* const end = vector.buffer + vector.size;
+    Attribute* const stored = std::find_if(vector.buffer, end, [&](const Attribute& attribute) { return attribute.name == name.Get(); });
+    if (stored != end) {
+        WtfAbi::Release(std::exchange(stored->value, LeakRef(value)));
+        if (value.impl) return;
+        Name::ReleaseImpl(stored->name);
+        std::copy(stored + 1, end, stored);
+        --vector.size;
+    } else if (value.impl) {
+        new (end) Attribute{Name(name).Leak(), LeakRef(value)};
+        ++vector.size;
+    }
 }
 
 template <typename TUnit>
@@ -1032,6 +1091,18 @@ StringImpl* AttributeValue(const Element& element, NodeName attributeName) {
     return nullptr;
 }
 
+bool HasExactName(const Attribute& attribute, NodeName attributeName) {
+    return attribute.name == Markup::NameForNode(attributeName).Get();
+}
+
+StringImpl* IdAttributeOf(const Element& element) {
+    return element.elementData && element.elementData->idForStyleResolution ? AttributeValue(element, NodeName::idAttr) : nullptr;
+}
+
+StringImpl* NameAttributeOf(const Element& element) {
+    return element.elementData && element.elementData->arraySizeAndFlags & ElementDataFlagHasNameAttribute ? AttributeValue(element, NodeName::nameAttr) : nullptr;
+}
+
 bool HaveEquivalentAttributes(const Element& left, const Element& right) {
     const std::span<const Attribute> attributes = AttributesOf(left);
     if (attributes.size() != AttributesOf(right).size()) return false;
@@ -1120,6 +1191,25 @@ Ref<Attr> CreateAttributeNode(Element& element, const Name& name) {
     return Ref<Attr>::Adopt(node);
 }
 
+Ref<Attr> CreateAttributeNode(Document& document, const Name& name, const String& value) {
+    auto* node = AllocateNode<Attr>(&document, VirtualTableFor<AttributeClass>(), 0);
+    node->name = Name(name).Leak();
+    node->standaloneValue = LeakRef(value);
+    return Ref<Attr>::Adopt(node);
+}
+
+void AttachToElement(Attr& node, Element& element) {
+    node.element = &element;
+    WtfAbi::Release(std::exchange(node.standaloneValue, nullptr));
+    SetTreeScopeRecursively(node, *element.treeScope);
+}
+
+void DetachFromElement(Attr& node, const String& value) {
+    node.element = nullptr;
+    node.standaloneValue = LeakRef(value);
+    SetTreeScopeRecursively(node, DocumentOf(node).scope);
+}
+
 Ref<CharacterData> CreateTextNode(Document& document, const String& data) {
     auto* node = AllocateNode<CharacterData>(&document, VirtualTableFor<TextClass>(), NodeFlagIsCharacterData | NodeFlagIsText);
     node->data = LeakRef(data.impl ? data : String(WtfAbi::EmptyStringImpl()));
@@ -1168,22 +1258,41 @@ bool InQuirksMode(const Document& document) {
 void ParserSetAttributes(Element& element, std::span<const NewAttribute> attributes) {
     if (attributes.empty()) return;
     element.elementData = CreateElementData(attributes);
-    for (const Attribute& attribute : AttributesOf(element)) AttributeAdded(element, attribute);
+    for (const Attribute& attribute : AttributesOf(element)) AttributeChanged(element, attribute, nullptr);
 }
 
 void MergeAttributes(Element& element, std::span<const NewAttribute> attributes) {
-    std::vector<const NewAttribute*> missing;
     for (const NewAttribute& attribute : attributes) {
-        if (!FindAttribute(element, *attribute.name.Get())) missing.push_back(&attribute);
+        if (!FindAttribute(element, *attribute.name.Get())) ChangeAttribute(element, attribute.name, attribute.value);
     }
-    if (missing.empty()) return;
-    UniqueElementData* data = CreateUniqueElementData(element, missing.size());
-    DestroyElementData(std::exchange(element.elementData, data));
-    for (const NewAttribute* attribute : missing) {
-        AttributeVector& vector = data->attributeVector;
-        auto* added = new (&vector.buffer[vector.size++]) Attribute{Name(attribute->name).Leak(), LeakRef(attribute->value)};
-        AttributeAdded(element, *added);
+}
+
+void ChangeAttribute(Element& element, Name name, String value) {
+    const std::span<const Attribute> attributes = AttributesOf(element);
+    const auto current = std::ranges::find(attributes, name.Get(), &Attribute::name);
+    const bool isNew = current == attributes.end();
+    if (isNew && !value.impl) return;
+    const String oldValue = ValueOf(isNew ? nullptr : &*current).string;
+    const Attribute changed{name.Get(), value.impl};
+    UniqueElementData* data = !isNew && value.impl == oldValue.impl ? nullptr : &EnsureUniqueElementData(element, isNew ? 1 : 0);
+    if (!value.impl) {
+        if (Attr* node = FindAttributeNode(element, *name.Get())) DetachAttributeNode(element, *node, oldValue);
     }
+    UpdateMaps(element, changed, oldValue.impl);
+    if (data) StoreAttribute(*data, name, value);
+    AttributeChanged(element, changed, oldValue.impl);
+}
+
+void WithAttributes(Element& element, std::span<const NewAttribute> changes, const std::function<void()>& check) {
+    struct Trial {
+        Element& element;
+        ElementData* current;
+        ~Trial() { DestroyElementData(std::exchange(element.elementData, current)); }
+    };
+    UniqueElementData* data = CreateUniqueElementData(element, changes.size());
+    const Trial trial{element, std::exchange(element.elementData, data)};
+    for (const NewAttribute& change : changes) StoreAttribute(*data, change.name, change.value);
+    check();
 }
 
 void ParserAppendChild(ContainerNode& parent, Node& child) {
@@ -1288,11 +1397,11 @@ Element* BodyOrFramesetOf(const Document& document) {
 }
 
 Element* ElementById(const TreeScope& scope, const StringImpl& id) {
-    return FindInMap(scope.elementsById, id, scope, NodeName::idAttr);
+    return FindInMap(scope.elementsById, id, scope, IdAttributeOf);
 }
 
 Element* ElementByName(const TreeScope& scope, const StringImpl& name) {
-    return FindInMap(scope.elementsByName, name, scope, NodeName::nameAttr);
+    return FindInMap(scope.elementsByName, name, scope, NameAttributeOf);
 }
 
 String TextContent(const Node& node, bool convertBreaksToNewlines) {

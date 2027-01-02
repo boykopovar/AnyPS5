@@ -309,6 +309,10 @@ Document& EnsureTemplateDocument(Document& document) {
     return templateDocument;
 }
 
+void RaiseTreeVersion(Document& document) {
+    document.domTreeVersion = ++globalTreeVersion;
+}
+
 void InitializeDocument(Document& document, const WtfAbi::URL& url, std::uint16_t documentClasses) {
     document.context.vtable = GuardVirtualTable<ScriptExecutionContextName, 64>();
     document.fontSelectorClientVtable = GuardVirtualTable<FontSelectorClientName, 16>();
@@ -318,7 +322,7 @@ void InitializeDocument(Document& document, const WtfAbi::URL& url, std::uint16_
 
     document.documentClasses = documentClasses;
     document.context.identifier = {GenerateThreadSafeIdentifier(), _ZN7WebCore7Process10identifierEv()};
-    document.domTreeVersion = ++globalTreeVersion;
+    RaiseTreeVersion(document);
     if (!(documentClasses & DocumentClassHTML)) document.xmlVersion = WtfAbi::MakeString(u"1.0");
     AllDocumentsMap().Add(document.context.identifier).entry->document = &document;
     if (!IsEmpty(url)) SetDocumentUrl(document, url);

@@ -43,9 +43,9 @@
     X(a) X(font) X(image) X(script) X(style) X(title)
 
 #define NKWEBKIT_ATTRIBUTES(X, N) \
-    X(action) X(alink) X(alt) X(as) X(autocomplete) X(background) X(bgcolor) X(class) X(classid) X(color) X(colspan) X(content) X(contenteditable) X(crossorigin) X(data) X(default) X(dir) X(disabled) X(encoding) X(enterkeyhint) X(event) \
-    X(face) X(for) X(form) X(formaction) X(formenctype) X(formmethod) X(href) X(http_equiv) X(id) X(imagesrcset) X(inputmode) X(kind) X(label) X(language) X(link) X(loop) X(manifest) X(method) X(multiple) X(muted) X(name) X(nomodule) \
-    X(onerror) X(onmousewheel) X(onwheel) X(poster) X(preload) X(readonly) X(rel) X(rowspan) X(scope) X(scrollamount) X(scrolldelay) X(size) X(spellcheck) X(src) X(srcset) X(style) X(target) X(text) X(title) X(translate) X(type) X(usemap) X(value) X(vlink) \
+    X(action) X(alink) X(alt) X(as) X(autocomplete) X(background) X(bgcolor) X(class) X(classid) X(color) X(colspan) X(content) X(contenteditable) X(crossorigin) X(data) X(default) X(dir) X(disabled) X(draggable) X(encoding) X(enterkeyhint) X(event) \
+    X(face) X(for) X(form) X(formaction) X(formenctype) X(formmethod) X(href) X(http_equiv) X(id) X(imagesrcset) X(inputmode) X(kind) X(label) X(language) X(link) X(loop) X(manifest) X(media) X(method) X(multiple) X(muted) X(name) X(nomodule) \
+    X(onerror) X(onmousewheel) X(onwheel) X(poster) X(preload) X(pseudo) X(readonly) X(rel) X(rowspan) X(scope) X(scrollamount) X(scrolldelay) X(size) X(spellcheck) X(src) X(srcset) X(style) X(tabindex) X(target) X(text) X(title) X(translate) X(type) X(usemap) X(value) X(vlink) \
     N(XLink, href) N(XMLNS, xmlns)
 
 namespace NKWebKit::Markup {

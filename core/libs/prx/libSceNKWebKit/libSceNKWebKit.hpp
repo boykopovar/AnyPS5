@@ -196,6 +196,7 @@
 #include "prx/libSceNKWebKit/include/DomExports.hpp"
 #include "prx/libSceNKWebKit/include/LiveRangeExports.hpp"
 #include "prx/libSceNKWebKit/include/ElementAttributeExports.hpp"
+#include "prx/libSceNKWebKit/include/AttributeChangeExports.hpp"
 #include "prx/libSceNKWebKit/include/NodeTraversalExports.hpp"
 #include "prx/libSceNKWebKit/include/FrameTreeExports.hpp"
 #include "prx/libSceNKWebKit/include/ElementNavigationExports.hpp"

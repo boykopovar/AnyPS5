@@ -54,6 +54,7 @@
 
 #include "prx/libc/include/General.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
+#include "prx/libSceNKWebKit/src/ElementAttributes.hpp"
 
 #include <algorithm>
 #include <new>
@@ -92,14 +93,6 @@ RareDataStorage& EnsureStorage(Element& element) {
     return *storage;
 }
 
-void DetachAttributeNode(const Element& element, Attr& node) {
-    if (const Attribute* attribute = FindAttribute(element, *node.name)) {
-        if (attribute->value) attribute->value->refCount += 2;
-        node.standaloneValue = attribute->value;
-    }
-    node.element = nullptr;
-}
-
 }
 
 NamedNodeMap& EnsureAttributeMap(Element& element) {
@@ -127,6 +120,37 @@ Ref<Attr> EnsureAttributeNode(Element& element, const Attribute& attribute) {
     return nodes.back();
 }
 
+Attr* FindAttributeNode(const Element& element, const WebCore::QualifiedNameImpl& name) {
+    if (const RareDataStorage* data = StorageOf(element)) {
+        for (const Ref<Attr>& node : data->attributeNodes)
+            if (Markup::NamesMatch(*node->name, name)) return node.Get();
+    }
+    return nullptr;
+}
+
+Attr* FindAttributeNode(const Element& element, const String& localName) {
+    if (const RareDataStorage* data = StorageOf(element)) {
+        for (const Ref<Attr>& node : data->attributeNodes)
+            if (node->name->m_localName == localName.impl) return node.Get();
+    }
+    return nullptr;
+}
+
+void AttachAttributeNode(Element& element, Attr& node) {
+    if (node.element == &element) return;
+    AttachToElement(node, element);
+    EnsureStorage(element).attributeNodes.push_back(Ref<Attr>(&node));
+    element.nodeFlags |= NodeFlagHasSyntheticAttrChildNodes;
+}
+
+void DetachAttributeNode(Element& element, Attr& node, const String& value) {
+    DetachFromElement(node, value);
+    std::vector<Ref<Attr>>& nodes = StorageOf(element)->attributeNodes;
+    const auto position = std::ranges::find_if(nodes, [&](const Ref<Attr>& other) { return other.Get() == &node; });
+    if (position != nodes.end()) nodes.erase(position);
+    if (nodes.empty()) element.nodeFlags &= ~NodeFlagHasSyntheticAttrChildNodes;
+}
+
 void RequireDestructibleRareData(const Element& element) {
     const RareDataStorage* data = StorageOf(element);
     if (!data) return;
@@ -142,7 +166,7 @@ void RequireDestructibleRareData(const Element& element) {
 void DestroyRareData(Element& element) {
     RareDataStorage* storage = StorageOf(element);
     if (!storage) return;
-    for (const Ref<Attr>& node : storage->attributeNodes) DetachAttributeNode(element, *node);
+    for (const Ref<Attr>& node : storage->attributeNodes) DetachFromElement(*node, ValueOf(FindAttribute(element, *node->name)).string);
     element.rareDataWithBitfields &= ~CompactPointerMask;
     storage->~RareDataStorage();
     _ZN3WTF8fastFreeEPv(storage);

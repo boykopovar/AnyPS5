@@ -5,5 +5,6 @@
 namespace NKWebKit::Html {
 
 void PrepareScript(const Dom::Element& script);
+void PrepareScript(const Dom::Element& script, const Dom::ParserEnvironment& environment);
 
 }
