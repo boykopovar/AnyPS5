@@ -250,15 +250,20 @@ struct MirrorPublishEntry {
     std::uint64_t since = 0;
 };
 
-template<typename TRange>
-void OverlappedRanges(std::span<const TRange> sorted, std::size_t first, std::span<const std::pair<std::uint64_t, std::uint64_t>> writes, std::vector<std::size_t>& indices) {
+template<typename TSorted>
+void OverlappedRangesIn(const TSorted& sorted, std::size_t first, std::span<const std::pair<std::uint64_t, std::uint64_t>> writes, std::vector<std::size_t>& indices) {
     indices.clear();
     for (const auto& [begin, end] : writes) {
-        auto it = std::partition_point(sorted.begin() + static_cast<std::ptrdiff_t>(first), sorted.end(), [&](const TRange& range) { return range.end <= begin; });
+        auto it = std::partition_point(sorted.begin() + static_cast<std::ptrdiff_t>(first), sorted.end(), [&](const auto& range) { return range.end <= begin; });
         for (; it != sorted.end() && it->begin < end; ++it) indices.push_back(static_cast<std::size_t>(it - sorted.begin()));
     }
     std::sort(indices.begin(), indices.end());
     indices.erase(std::unique(indices.begin(), indices.end()), indices.end());
+}
+
+template<typename TRange>
+void OverlappedRanges(std::span<const TRange> sorted, std::size_t first, std::span<const std::pair<std::uint64_t, std::uint64_t>> writes, std::vector<std::size_t>& indices) {
+    OverlappedRangesIn(sorted, first, writes, indices);
 }
 
 // Identity of the import serving [address, address + bytes): a serial unique for the life of one
@@ -364,6 +369,7 @@ struct AddressSpaceStats {
     std::uint64_t updated = 0;
     std::uint64_t updateKeptRanges = 0;
     std::uint64_t updateRanges = 0;
+    std::uint64_t spliced = 0;
 };
 AddressSpaceStats AddressSpaceCounters();
 
@@ -767,6 +773,7 @@ private:
     void addCopiedRange(const CopiedRange& range);
     // The BDA table entry of an uploaded region.
     static ShaderRecompiler::BdaAbi::Range addressRange(const Region& region);
+    static void verifySpace(const AddressSpace& space, const GuestAllocations::Lease& lease, const std::function<const HostImport*(std::uint64_t, std::uint64_t)>& import);
     static std::uint64_t servedEnd(const Region& region);
     static std::uint64_t inPlaceEnd(const Region& region);
     static bool addressWritable(const Region& region);
