@@ -18749,12 +18749,19 @@ void verifyMultisamplePlaneReadMode() {
     const auto refused = [&](const ImageResource& access, const char* what) {
         expectFailure([&] { static_cast<void>(ResourceMaterializer::RuntimeImageMode(access, descriptor, ResourceMaterializer::RuntimeImageModes(access))); }, "incompatible with the static runtime image interface", what);
     };
+    const auto selectsPlane = [&](const ImageResource& access, const char* what) {
+        const auto accessModes = ResourceMaterializer::RuntimeImageModes(access);
+        require(accessModes[ResourceMaterializer::RuntimeImageMode(access, descriptor, accessModes)].dimension == RdnaImageDimension::Dim2D, what);
+    };
     auto other = image;
+    other.multisamplePlaneCompatible = false;
+    refused(other, "a 2D read of a 2D MSAA T# through a mip, depth comparison, query, packed or A16 access was accepted");
+    other = image;
     other.cubeFaceCompatible = false;
-    refused(other, "a 2D read of a 2D MSAA T# through a mip, gather, bias, gradient or offset access was accepted");
+    selectsPlane(other, "a 2D bias, gradient, offset or gather of a 2D MSAA T# did not select the 2D runtime mode");
     other = image;
     other.adjustedSample = true;
-    require(modes[ResourceMaterializer::RuntimeImageMode(other, descriptor, ResourceMaterializer::RuntimeImageModes(other))].dimension == RdnaImageDimension::Dim2D, "a 2D image_sample_a of a 2D MSAA T# did not select the 2D runtime mode");
+    selectsPlane(other, "a 2D image_sample_a of a 2D MSAA T# did not select the 2D runtime mode");
     const DescriptorValue cube{{0x02143930u, 71u << 20u, 0u, 0xb1b00facu, 5u, 0u, 0u, 0u}, 8u};
     require(modes[ResourceMaterializer::RuntimeImageMode(image, cube, modes)].cube, "a 2D sample of a cube T# did not select a cube face runtime mode");
     expectFailure([&] { static_cast<void>(ResourceMaterializer::RuntimeImageMode(other, cube, ResourceMaterializer::RuntimeImageModes(other))); }, "incompatible with the static runtime image interface", "a 2D image_sample_a of a cube T# selected a cube face runtime mode");
@@ -18767,6 +18774,27 @@ void verifyMultisamplePlaneReadMode() {
     refused(other, "a 2D storage access to a 2D MSAA T# was accepted");
 }
 
+void verifyMultisamplePlaneAccesses() {
+    using namespace ShaderRecompiler;
+    const std::array<std::uint32_t, 16> userData{};
+    const auto compatible = [&](std::uint32_t opcode, std::uint32_t operands) {
+        const std::vector<std::uint32_t> code{0xf0000108u | ((opcode & 0x7fu) << 18u) | (opcode >> 7u), operands, 0xe0700000u, 0x80000000u, 0xbf810000u};
+        const auto plan = GetResourcePlan(FrontendRequest(code, userData));
+        require(plan->info.images.size() == 1u, "a DIM 2D image instruction did not track one image");
+        return plan->info.images[0].multisamplePlaneCompatible;
+    };
+    constexpr std::uint32_t operands = 0x00610002u;
+    constexpr std::uint32_t a16 = 1u << 30u;
+    require(compatible(0x00u, operands), "image_load left the image unfit for an MSAA plane read");
+    require(compatible(0x20u, operands), "image_sample left the image unfit for an MSAA plane read");
+    require(compatible(0x40u, operands), "image_gather4 left the image unfit for an MSAA plane read");
+    require(!compatible(0x01u, operands), "image_load_mip was accepted for an MSAA plane read");
+    require(!compatible(0x61u, operands), "image_gather4h was accepted for an MSAA plane read");
+    require(!compatible(0x28u, operands), "image_sample_c was accepted for an MSAA plane read");
+    require(!compatible(0x20u, operands | a16), "an A16 image_sample was accepted for an MSAA plane read");
+    require(!compatible(0xa2u, operands), "image_sample_d_g16 was accepted for an MSAA plane read");
+}
+
 void verifyMsaaDimensionQueryModes() {
     using namespace ShaderRecompiler;
     const auto msaaDescriptor = [](std::uint32_t log2Fragments) {
@@ -18777,6 +18805,7 @@ void verifyMsaaDimensionQueryModes() {
     query.dimension = RdnaImageDimension::Dim2D;
     query.dimensionQueryOnly = true;
     query.cubeFaceCompatible = false;
+    query.multisamplePlaneCompatible = false;
     const auto modes = ResourceMaterializer::RuntimeImageModes(query);
     for (const std::uint32_t log2Fragments : {1u, 2u, 3u}) {
         const auto selected = ResourceMaterializer::RuntimeImageMode(query, msaaDescriptor(log2Fragments), modes);
@@ -18788,6 +18817,7 @@ void verifyMsaaDimensionQueryModes() {
     read.dimensionQueryOnly = false;
     read.read = true;
     read.cubeFaceCompatible = true;
+    read.multisamplePlaneCompatible = true;
     const auto readModes = ResourceMaterializer::RuntimeImageModes(read);
     require(readModes[ResourceMaterializer::RuntimeImageMode(read, msaaDescriptor(2u), readModes)].dimension == RdnaImageDimension::Dim2D, "a 2D read of a 2D MSAA T# no longer selects the 2D runtime mode");
     expectFailure([&] { static_cast<void>(ResourceMaterializer::RuntimeImageMode(read, msaaDescriptor(4u), readModes)); }, "image descriptor is invalid", "a 2D read of a 16-fragment 2D MSAA T# was accepted");
@@ -19967,6 +19997,7 @@ int main(int argc, char** argv) {
         verifyArrayVolumeStoreMode();
         verifyPlaneVolumeStoreMode();
         verifyMultisamplePlaneReadMode();
+        verifyMultisamplePlaneAccesses();
         verifyMsaaDimensionQueryModes();
         verifyOneFragmentMultisampleRead();
         verifyVolumeBiasTableRejection();

@@ -412,6 +412,7 @@ CompiledVariant sampleVariant() {
     image.constantSwizzle = true;
     image.constantSwizzleCompatible = false;
     image.cubeFaceCompatible = false;
+    image.multisamplePlaneCompatible = false;
     image.flatVolumeCompatible = false;
     image.singleMipPlaneBiasCompatible = true;
     image.volumeArraySampleCompatible = true;
