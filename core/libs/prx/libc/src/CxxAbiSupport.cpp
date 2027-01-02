@@ -24,11 +24,80 @@
 #include <condition_variable>
 #include <unordered_set>
 #include <memory>
+#include <utility>
 
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include "prx/libc/include/Shutdown.hpp"
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace {
+
+struct ThreadAtexitContext {
+    void (APS5_VABI *destructor)(void*);
+    void* object;
+    ThreadAtexitContext* previous;
+    bool listed;
+};
+
+#ifdef _WIN32
+DWORD NewestThreadAtexitSlot() {
+    static const DWORD slot = TlsAlloc();
+    if (slot == TLS_OUT_OF_INDEXES) throw std::runtime_error("__cxa_thread_atexit: thread slot allocation failed");
+    return slot;
+}
+
+ThreadAtexitContext* ExchangeNewestThreadAtexit(ThreadAtexitContext* context) {
+    const DWORD savedError = GetLastError();
+    const DWORD slot = NewestThreadAtexitSlot();
+    auto* const newest = static_cast<ThreadAtexitContext*>(TlsGetValue(slot));
+    if (!TlsSetValue(slot, context)) throw std::runtime_error("__cxa_thread_atexit: thread slot registration failed");
+    SetLastError(savedError);
+    return newest;
+}
+#else
+thread_local ThreadAtexitContext* newestThreadAtexit = nullptr;
+
+ThreadAtexitContext* ExchangeNewestThreadAtexit(ThreadAtexitContext* context) {
+    return std::exchange(newestThreadAtexit, context);
+}
+#endif
+
+void RunThreadAtexit(void* opaque) {
+    const std::unique_ptr<ThreadAtexitContext> context(static_cast<ThreadAtexitContext*>(opaque));
+    if (!context->destructor) return;
+    if (context->listed) {
+        auto* const newest = ExchangeNewestThreadAtexit(context->previous);
+        if (newest != context.get()) ExchangeNewestThreadAtexit(newest);
+    }
+    context->destructor(context->object);
+}
+
+ThreadAtexitContext* RegisterThreadAtexit(void (APS5_VABI *destructor)(void*), void* object, void* dso) {
+#ifdef _WIN32
+    dso = nullptr;
+#endif
+    auto* const context = new (std::nothrow) ThreadAtexitContext{destructor, object, nullptr, false};
+    if (!context) return nullptr;
+#ifdef __APPLE__
+    __cxxabiv1::__cxa_thread_atexit(RunThreadAtexit, context, dso);
+#else
+    if (__cxxabiv1::__cxa_thread_atexit(RunThreadAtexit, context, dso) != 0) {
+        delete context;
+        return nullptr;
+    }
+#endif
+    return context;
+}
 
 void WaitForInitializer(std::condition_variable& changed, std::unique_lock<std::mutex>& lock) {
     constexpr auto Slice = std::chrono::milliseconds(10);
@@ -83,32 +152,22 @@ void* APS5_VABI __cxa_demangle_nid_postfix(const char* mangled, char* buf, std::
 }
 
 int APS5_VABI __cxa_thread_atexit_impl_nid_postfix(void (APS5_VABI *func)(void*), void* arg, void* dso) {
-#ifdef _WIN32
-    dso = nullptr;
-#endif
-    struct ThreadAtexitContext {
-        void (APS5_VABI *destructor)(void*);
-        void* object;
-    };
-    auto* context = new (std::nothrow) ThreadAtexitContext{func, arg};
-    if (context == nullptr)
-        return -1;
-    const auto run = [](void* opaque) {
-        auto* context = static_cast<ThreadAtexitContext*>(opaque);
-        const auto destructor = context->destructor;
-        void* object = context->object;
-        delete context;
-        destructor(object);
-    };
-#ifdef __APPLE__
-    __cxxabiv1::__cxa_thread_atexit(run, context, dso);
+    auto* const context = RegisterThreadAtexit(func, arg, dso);
+    if (!context) return -1;
+    context->previous = ExchangeNewestThreadAtexit(context);
+    context->listed = true;
     return 0;
-#else
-    const int result = __cxxabiv1::__cxa_thread_atexit(run, context, dso);
-    if (result != 0)
-        delete context;
-    return result;
-#endif
+}
+
+int HostThreadAtexit_nid_no_patch(void (APS5_VABI *destructor)(void*), void* object) {
+    return RegisterThreadAtexit(destructor, object, nullptr) ? 0 : -1;
+}
+
+void LibcRunThreadAtexit_nid_no_patch() {
+    while (auto* const context = ExchangeNewestThreadAtexit(nullptr)) {
+        ExchangeNewestThreadAtexit(context->previous);
+        if (const auto destructor = std::exchange(context->destructor, nullptr)) destructor(context->object);
+    }
 }
 
 int APS5_VABI __cxa_thread_atexit_nid_postfix(void (APS5_VABI *func)(void*), void* arg, void* dso) {

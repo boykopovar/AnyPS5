@@ -1,6 +1,7 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
+#include "prx/libc/include/Shutdown.hpp"
 #include <algorithm>
 #include <bit>
 #include <cerrno>
@@ -110,7 +111,7 @@ ThreadInstances& Instances() {
     if (auto* existing = static_cast<ThreadInstances*>(TlsGetValue(slot))) return *existing;
     auto created = std::make_unique<ThreadInstances>();
     if (!TlsSetValue(slot, created.get())) throw std::runtime_error("__emutls_get_address: thread slot registration failed");
-    if (__cxa_thread_atexit_impl_nid_postfix(DeleteInstances, created.get(), nullptr) != 0) {
+    if (HostThreadAtexit_nid_no_patch(DeleteInstances, created.get()) != 0) {
         TlsSetValue(slot, nullptr);
         throw std::bad_alloc{};
     }

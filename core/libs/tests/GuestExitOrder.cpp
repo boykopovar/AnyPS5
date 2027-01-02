@@ -20,6 +20,10 @@ void HostHandler() { Record('H'); }
 
 void APS5_VABI AtexitHandler() { Record('A'); }
 
+void APS5_VABI RecordThreadExit(void*) { Record('T'); }
+
+int dsoHandle = 0;
+
 template <typename Setup>
 bool ExitOrder(Setup setup, const char* expected) {
     if (pipe(events) != 0) return false;
@@ -52,6 +56,14 @@ int main() {
     }
     if (!ExitOrder([] { __cxa_atexit_nid_postfix(RecordGuestExit, nullptr, nullptr); atexit_nid_postfix(AtexitHandler); }, "AG")) {
         std::fputs("atexit and __cxa_atexit handlers must run in reverse order of registration\n", stderr);
+        return 1;
+    }
+    if (!ExitOrder([] { __cxa_thread_atexit_nid_postfix(RecordThreadExit, nullptr, &dsoHandle); __cxa_atexit_nid_postfix(RecordGuestExit, nullptr, nullptr); }, "TG")) {
+        std::fputs("thread_local destructors of the exiting thread must run before the guest exit handlers\n", stderr);
+        return 1;
+    }
+    if (!ExitOrder([] { __cxa_thread_atexit_nid_postfix(RecordThreadExit, nullptr, &dsoHandle); std::atexit(HostHandler); }, "TH")) {
+        std::fputs("thread_local destructors must run once, before the host exit handlers\n", stderr);
         return 1;
     }
     return 0;
