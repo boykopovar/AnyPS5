@@ -133,6 +133,7 @@ constexpr std::array<TargetFlag, 4> optionalTargetFlags{{
 
 constexpr std::array<const char*, 2> storageReadFormatNames{"storageReadFormats0", "storageReadFormats1"};
 constexpr const char* BindlessImagesName = "bindlessImages";
+constexpr const char* NativeUnaryF32Name = "nativeUnaryF32";
 constexpr const char* GcnGuestShadersName = "gcnGuestShaders";
 constexpr const char* ConvertedSamplesName = "convertedSamples";
 constexpr const char* LayerRowSamplesName = "layerRowSamples";
@@ -1515,6 +1516,7 @@ PipelineInputTarget PipelineInputTargetFields(const ShaderRecompiler::SpirvTarge
     for (const auto& flag : optionalTargetFlags) {
         if (target.*flag.member) fields.emplace_back(flag.name, 1u);
     }
+    if (target.nativeUnaryF32 != 0u) fields.emplace_back(NativeUnaryF32Name, target.nativeUnaryF32);
     return fields;
 }
 
@@ -1529,7 +1531,7 @@ std::string ApplyPipelineInputTarget(const PipelineInputTarget& recorded, Shader
     };
     for (const auto& [name, ignored] : recorded) {
         const auto named = [&](const TargetFlag& flag) { return name == flag.name; };
-        const bool known = std::ranges::any_of(targetFlags, named) || std::ranges::any_of(optionalTargetFlags, named) || std::ranges::find(storageReadFormatNames, name) != storageReadFormatNames.end() || name == GcnGuestShadersName || name == BindlessImagesName;
+        const bool known = std::ranges::any_of(targetFlags, named) || std::ranges::any_of(optionalTargetFlags, named) || std::ranges::find(storageReadFormatNames, name) != storageReadFormatNames.end() || name == GcnGuestShadersName || name == BindlessImagesName || name == NativeUnaryF32Name;
         if (!known) return "incompatible: unknown target field " + name;
     }
     if (const auto heap = value(BindlessImagesName); heap && *heap != 0u) return "incompatible: a request needs bindless images";
@@ -1549,6 +1551,9 @@ std::string ApplyPipelineInputTarget(const PipelineInputTarget& recorded, Shader
         if (recordedValue > 1u) return std::string("unreadable: malformed target ") + flag.name;
         target.*flag.member = recordedValue == 1u;
     }
+    const auto nativeUnaryF32 = value(NativeUnaryF32Name).value_or(0u);
+    if ((nativeUnaryF32 & ~std::uint64_t{ShaderRecompiler::NativeUnaryF32::All}) != 0u) return std::string("unreadable: malformed target ") + NativeUnaryF32Name;
+    target.nativeUnaryF32 = static_cast<std::uint32_t>(nativeUnaryF32);
     const auto gcn = value(GcnGuestShadersName);
     if (!gcn) return std::string("incompatible: input missing: target ") + GcnGuestShadersName;
     if (*gcn > 1u) return std::string("unreadable: malformed target ") + GcnGuestShadersName;

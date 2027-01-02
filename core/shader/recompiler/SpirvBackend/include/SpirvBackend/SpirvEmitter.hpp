@@ -77,6 +77,7 @@ struct SpirvTargetOptions {
     bool laneReadShuffle = false;
     bool allowBdaLookupUnroll = false;
     bool inlineNanRepairs = false;
+    std::uint32_t nativeUnaryF32 = 0u;
     bool float16FusedFma = false;
     bool sharedInt64Atomics = false;
     bool laneFromInvocationIndex = false;

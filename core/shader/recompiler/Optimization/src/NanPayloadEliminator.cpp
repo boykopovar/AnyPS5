@@ -115,6 +115,15 @@ const IrValue* maskedOperand(const IrValue* value, IrOpcode opcode, std::uint32_
     return nullptr;
 }
 
+const IrValue* signChanged32(const IrValue* value) {
+    value = withoutBitCasts32(value);
+    if ((value->Opcode() == IrOpcode::FPNeg32 || value->Opcode() == IrOpcode::FPAbs32 || value->Opcode() == IrOpcode::Identity) && value->ArgumentCount() == 1u) return withoutBitCasts32(value->Argument(0));
+    const IrValue* source = maskedOperand(value, IrOpcode::BitwiseXor32, 0x80000000u);
+    if (source == nullptr) source = maskedOperand(value, IrOpcode::BitwiseOr32, 0x80000000u);
+    if (source == nullptr) source = maskedOperand(value, IrOpcode::BitwiseAnd32, 0x7fffffffu);
+    return source != nullptr ? withoutBitCasts32(source) : nullptr;
+}
+
 const IrValue* nanTested32(const IrValue* condition) {
     condition = condition->Resolve();
     if (condition->Opcode() == IrOpcode::FPIsNan32 && condition->ArgumentCount() == 1u) return withoutBitCasts32(condition->Argument(0));
@@ -708,7 +717,8 @@ public:
             }
             std::size_t blamed = firstRound ? blameCertain(observed) : 0u;
             firstRound = false;
-            if (blamed == 0u) blamed = blame(observed);
+            if (blamed == 0u) blamed = blame(observed, true);
+            if (blamed == 0u) blamed = blame(observed, false);
             if (blamed == 0u) return {};
             remaining -= blamed;
         }
@@ -828,6 +838,9 @@ private:
             ++total;
         };
         add(start.value, start.kind);
+        if (start.kind == NanKind::F32) {
+            for (const IrValue* source = signChanged32(start.value); source != nullptr; source = signChanged32(source)) add(source, NanKind::F32);
+        }
         if (start.kind == NanKind::F16Low) {
             std::vector<NanCause> backward{{start.value->Resolve(), NanKind::F16Low}};
             for (std::size_t cursor = 0; cursor < backward.size() && total < TieLimit && backward.size() < 64u; ++cursor) {
@@ -1268,7 +1281,7 @@ private:
         return blamed;
     }
 
-    [[nodiscard]] std::size_t blame(const std::vector<const IrValue*>& observed) {
+    [[nodiscard]] std::size_t blame(const std::vector<const IrValue*>& observed, bool onlyArbitrary) {
         std::size_t blamed = 0;
         constexpr std::uint8_t LowMask = 1u;
         constexpr std::uint8_t HighMask = 2u;
@@ -1277,10 +1290,11 @@ private:
         std::vector<const IrValue*> delayed;
         std::vector<std::uint32_t> seen;
         pending.reserve(observed.size());
+        bool arbitraryOperand = false;
         const auto enqueue = [&](const IrValue* argument, std::uint8_t mask) {
             argument = argument->Resolve();
             const Difference state = stateOf(argument);
-            if (state == Difference::Equal || mask == 0u) return;
+            if (state == Difference::Equal || mask == 0u || (arbitraryOperand && state != Difference::Arbitrary)) return;
             if (state == Difference::NanPayloadF16Low && (mask & LowMask) == 0u) return;
             if (state == Difference::NanPayloadF16High && (mask & HighMask) == 0u) return;
             const std::uint8_t prev = seenFlags.at(argument->Id());
@@ -1293,6 +1307,8 @@ private:
         while (!pending.empty()) {
             const auto [value, mask] = pending.back();
             pending.pop_back();
+            arbitraryOperand = false;
+            for (std::size_t index = 0; onlyArbitrary && index < value->ArgumentCount(); ++index) arbitraryOperand |= stateOf(value->Argument(index)) == Difference::Arbitrary;
             const std::uint8_t candidateFlag = sourceFlags.at(value->Id());
             if (candidateFlag != 0u) {
                 bool upstreamArbitrary = false;
@@ -1384,7 +1400,7 @@ private:
             }
             for (std::size_t index = 0; index < value->ArgumentCount(); ++index) enqueue(value->Argument(index), FullMask);
         }
-        if (blamed == 0u) {
+        if (blamed == 0u && !onlyArbitrary) {
             for (const IrValue* value : delayed) {
                 if (sourceFlags.at(value->Id()) != 0u) {
                     sourceFlags.at(value->Id()) = 0u;

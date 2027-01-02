@@ -207,6 +207,7 @@ struct SpirvEmitterState {
     bool float32FlushToZero = false;
     bool float32DenormPreserve = false;
     bool fusedExactArithmetic = false;
+    std::uint32_t nativeUnaryF32 = 0u;
     bool fmaFloat16 = false;
     bool fmaFloat32 = false;
     bool meshBarycentricPixel = false;

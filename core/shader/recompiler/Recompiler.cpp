@@ -248,6 +248,11 @@ bool HardwareFloat32Flush(const RecompileRequest& request) {
     return request.target.float32FlushToZero && (!request.context.floatMode.has_value() || ((request.context.floatMode->floatMode >> 4u) & 3u) == 0u);
 }
 
+std::uint32_t NativeUnaryF32Functions(const RecompileRequest& request) {
+    const auto& mode = request.context.floatMode;
+    return mode.has_value() && ((mode->floatMode >> 4u) & 3u) != 0u ? 0u : request.target.nativeUnaryF32;
+}
+
 class ScopedRequestGcnOverride {
 public:
     explicit ScopedRequestGcnOverride(std::optional<bool> enabled) : active(enabled.has_value()), previous(enabled ? ExchangeThreadGcnGuestShadersOverride(*enabled) : std::nullopt) {}
@@ -376,6 +381,7 @@ IrProgram BuildResourceProgram(const RecompileRequest& request, ShaderPreparatio
     translateOptions.bufferLoadsIgnorePrevious = bufferLoadsIgnorePrevious;
     translateOptions.floatMode = request.context.floatMode;
     translateOptions.float32FlushToZero = HardwareFloat32Flush(request);
+    translateOptions.nativeUnaryF32 = NativeUnaryF32Functions(request);
     translateOptions.float32FlushDeclared = supports(spv::CapabilityDenormFlushToZero);
     translateOptions.inputInfo = inputInfo;
     translateOptions.float32DenormPreserve = request.target.float32DenormPreserve;
@@ -564,6 +570,12 @@ IrProgram BuildResourceProgram(const RecompileRequest& request, ShaderPreparatio
         std::fprintf(stderr, "[recompile] nan speculation 0x%llx stage=%d candidates=%u speculated=%u clean=%u declined=%u checks_pruned=%u f32_fast_ops=%u f32_repaired_ops=%u\n", static_cast<unsigned long long>(request.shader.codeAddress), static_cast<int>(stageKind), metadata.nanSpeculationCandidates, metadata.nanSpeculationKept, metadata.nanSpeculationClean, metadata.nanSpeculationDeclines, metadata.nanSpeculationPrunedChecks, metadata.nanSpeculationFastOps, metadata.nanSpeculationRepairedOps);
     }
     if (stageKind == ShaderStageKind::Pixel) program.Metadata().barycentricBuiltinsReadFragCoord = request.target.barycentricBuiltinsReadFragCoord && !program.Metadata().barycentricEmulation;
+
+    while (translateOptions.nativeUnaryF32 != 0u && constantFolder.FoldUnaryF32Specials(program, translateOptions.floatMode.has_value() && translateOptions.floatMode->ieeeMode)) {
+        constantFolder.Fold(program);
+        deadCodeEliminator.RemoveIdentities(program);
+        deadCodeEliminator.Eliminate(program);
+    }
 
     constexpr DenormalFlushEliminator denormalFlushEliminator;
     if (denormalFlushEliminator.Eliminate(program, translateOptions.float32FlushToZero && translateOptions.float32FlushDeclared).removedFlushes != 0u) {
@@ -1262,6 +1274,7 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     targetOptions.laneReadShuffle = request.target.laneReadShuffle;
     targetOptions.allowBdaLookupUnroll = request.target.allowBdaLookupUnroll;
     targetOptions.inlineNanRepairs = request.target.inlineNanRepairs;
+    targetOptions.nativeUnaryF32 = NativeUnaryF32Functions(request);
     targetOptions.float16FusedFma = request.target.float16FusedFma;
     targetOptions.sharedInt64Atomics = request.target.sharedInt64Atomics;
 

@@ -277,6 +277,70 @@ int main() {
         return first.Argument(0)->Opcode() == IrOpcode::NanPropagateF32 && observed.Argument(0)->Opcode() == IrOpcode::NanPropagateF32 && clamped.Argument(0)->Opcode() != IrOpcode::NanPropagateF32;
     });
 
+    passed &= run("a flush that tests a value and selects its copy with another sign hides the payload from a clamp", [] {
+        const auto flushed = [](Builder& b, IrValue& tested, IrValue& copy) -> IrValue& {
+            auto& denormal = b.emit(IrOpcode::IEqual32, IrType::Bool, {&b.emit(IrOpcode::BitwiseAnd32, IrType::U32, {&tested, &b.constant(0x7f800000u)}), &b.constant(0u)});
+            return b.select(denormal, b.emit(IrOpcode::BitwiseAnd32, IrType::U32, {&copy, &b.constant(0x80000000u)}), copy);
+        };
+        const std::array<std::function<IrValue&(Builder&, IrValue&)>, 5> copies{
+            [](Builder& b, IrValue& value) -> IrValue& { return b.emit(IrOpcode::BitwiseXor32, IrType::U32, {&value, &b.constant(0x80000000u)}); },
+            [](Builder& b, IrValue& value) -> IrValue& { return b.emit(IrOpcode::BitwiseOr32, IrType::U32, {&value, &b.constant(0x80000000u)}); },
+            [](Builder& b, IrValue& value) -> IrValue& { return b.emit(IrOpcode::BitwiseAnd32, IrType::U32, {&value, &b.constant(0x7fffffffu)}); },
+            [](Builder& b, IrValue& value) -> IrValue& { return b.bits(b.emit(IrOpcode::FPNeg32, IrType::F32, {&b.f32(value)})); },
+            [](Builder& b, IrValue& value) -> IrValue& { return b.bits(b.emit(IrOpcode::FPNeg32, IrType::F32, {&b.emit(IrOpcode::FPAbs32, IrType::F32, {&b.f32(value)})})); },
+        };
+        for (std::size_t index = 0; index < copies.size(); ++index) {
+            Builder clamped;
+            auto& hidden = clamped.nanRule(IrOpcode::FPAdd32, clamped.unknown(), clamped.unknown());
+            clamped.keep(clamped.saturate(flushed(clamped, hidden, copies[index](clamped, hidden))));
+            clamped.eliminate();
+            Builder raw;
+            auto& seen = raw.nanRule(IrOpcode::FPAdd32, raw.unknown(), raw.unknown());
+            raw.keep(flushed(raw, seen, copies[index](raw, seen)));
+            raw.eliminate();
+            if (hidden.HasUses() || !seen.HasUses()) {
+                std::fprintf(stderr, "  copy %zu: the clamped repair is %s, the observed one %s\n", index, hidden.HasUses() ? "kept" : "removed", seen.HasUses() ? "kept" : "removed");
+                return false;
+            }
+        }
+        return true;
+    });
+
+    passed &= run("a repair whose payload only joins an observed sign bit is removed", [] {
+        Builder b;
+        auto& observed = b.nanRule(IrOpcode::FPAdd32, b.unknown(), b.unknown());
+        auto& joined = b.nanRule(IrOpcode::FPAdd32, b.unknown(), b.unknown());
+        auto& chosen = b.emit(IrOpcode::IEqual32, IrType::Bool, {&b.unknown(), &b.constant(1u)});
+        auto& sign = b.select(chosen, b.emit(IrOpcode::BitwiseAnd32, IrType::U32, {&observed, &b.constant(0x80000000u)}), b.constant(0x3f800000u));
+        b.keep(b.saturate(b.bits(b.emit(IrOpcode::FPAdd32, IrType::F32, {&b.f32(joined), &b.f32(sign)}))));
+        b.eliminate();
+        return observed.HasUses() && !joined.HasUses();
+    });
+
+    passed &= run("a clamped repair is removed beside one whose payload circles in a loop", [] {
+        Builder b;
+        auto& entry = *b.block;
+        auto& loop = b.program.CreateBlock();
+        auto& exit = b.program.CreateBlock();
+        b.program.BlockOrder().push_back(&loop);
+        b.program.BlockOrder().push_back(&exit);
+        entry.AddBranch(&loop);
+        loop.AddBranch(&loop);
+        loop.AddBranch(&exit);
+        b.block = &loop;
+        auto& previous = b.emit(IrOpcode::Phi, IrType::U32, {});
+        auto& clamped = b.nanRule(IrOpcode::FPAdd32, b.unknown(), b.unknown());
+        b.keep(b.saturate(clamped));
+        auto& sum = b.nanRule(IrOpcode::FPAdd32, b.unknown(), b.unknown());
+        auto& chosen = b.emit(IrOpcode::IEqual32, IrType::Bool, {&b.unknown(), &b.constant(1u)});
+        auto& next = b.select(chosen, b.emit(IrOpcode::IAdd32, IrType::U32, {&previous, &sum}), b.constant(0u));
+        previous.AddPhiOperand(&entry, &b.constant(0u));
+        previous.AddPhiOperand(&loop, &next);
+        b.keep(next);
+        b.eliminate();
+        return !clamped.HasUses() && sum.HasUses();
+    });
+
     passed &= run("a clamped repair is removed beside a long chain of observed ones", [] {
         Builder b;
         auto& clamped = b.conditionalNanRule(b.unknown(), b.unknown());

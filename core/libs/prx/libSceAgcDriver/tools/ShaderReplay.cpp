@@ -18,6 +18,7 @@
 #endif
 
 #include <algorithm>
+#include <charconv>
 #include <cstdio>
 #include <cstdint>
 #include <cstdlib>
@@ -181,6 +182,7 @@ bool g_f16FusedFma = false;
 bool g_spannedShuffleThroughMemory = false;
 bool g_twoLaneSpanReadInline = false;
 bool g_inlineNanRepairs = false;
+std::uint32_t g_nativeUnaryF32 = 0u;
 bool g_shaderInt16 = false;
 bool g_code = false;
 bool g_float16WidenNans = false;
@@ -241,6 +243,7 @@ bool Replay(const std::filesystem::path& path) {
     if (g_spannedShuffleThroughMemory) request.request.target.spannedShuffleThroughMemory = true;
     if (g_twoLaneSpanReadInline) request.request.target.twoLaneSpanReadInline = true;
     if (g_inlineNanRepairs) request.request.target.inlineNanRepairs = true;
+    if (g_nativeUnaryF32 != 0u) request.request.target.nativeUnaryF32 = g_nativeUnaryF32;
     if (g_shaderFma) {
         request.supportedCapabilities.push_back(spv::CapabilityFMAKHR);
         request.supportedExtensions.push_back("SPV_KHR_fma");
@@ -443,7 +446,7 @@ int main(int argc, char** argv) {
         arguments.push_back(std::move(argument));
     }
     if (arguments.size() < 2) {
-        std::fprintf(stderr, "usage: agc_shader_replay [--dis] [--asm] [--cfg] [--mem] [--spv] [--prepare] [--materialize] [--code] [--maintenance8] [--robust2] [--coherent-loop-load-barriers] [--wave-lds-memory-barriers] [--device-scope-lds-memory-barriers] [--lds-lock-fences] [--lane-ordered-lds-atomics] [--device-atomic-workgroup-memory-barriers] [--shader-fma] [--shader-int16] [--f16-widen-nans] [--f16-narrow-nans] [--f16-host-nans] [--f16-fused-fma] [--spanned-shuffle-memory] [--two-lane-span-read-inline] [--inline-nan-repairs] [--unpreserved-f16-f64-denorms | --coupled-f16-f64-denorms] <shader.req>...\n  the driver writes shader_<address>.req files when APS5_DUMP_SHADERS is set; shader_<address>.prepare.req holds a request whose preparation failed before any resource capture, so replay it with --prepare; with APS5_DUMP_GRAPHICS_SHADERS a mesh request paired with its pixel shader's Layer input is written as shader_<address>_layer<location>.req (field 32390 of request version 106); each name keeps its first capture, so capture a single draw with the address filter to reproduce it, and each file is replayed on its own, without checking that the stages match\n");
+        std::fprintf(stderr, "usage: agc_shader_replay [--dis] [--asm] [--cfg] [--mem] [--spv] [--prepare] [--materialize] [--code] [--maintenance8] [--robust2] [--coherent-loop-load-barriers] [--wave-lds-memory-barriers] [--device-scope-lds-memory-barriers] [--lds-lock-fences] [--lane-ordered-lds-atomics] [--device-atomic-workgroup-memory-barriers] [--shader-fma] [--shader-int16] [--f16-widen-nans] [--f16-narrow-nans] [--f16-host-nans] [--f16-fused-fma] [--spanned-shuffle-memory] [--two-lane-span-read-inline] [--inline-nan-repairs] [--native-f32-unary=HEXMASK] [--unpreserved-f16-f64-denorms | --coupled-f16-f64-denorms] <shader.req>...\n  the driver writes shader_<address>.req files when APS5_DUMP_SHADERS is set; shader_<address>.prepare.req holds a request whose preparation failed before any resource capture, so replay it with --prepare; with APS5_DUMP_GRAPHICS_SHADERS a mesh request paired with its pixel shader's Layer input is written as shader_<address>_layer<location>.req (field 32390 of request version 106); each name keeps its first capture, so capture a single draw with the address filter to reproduce it, and each file is replayed on its own, without checking that the stages match\n");
         return 2;
     }
     int failures = 0;
@@ -547,6 +550,17 @@ int main(int argc, char** argv) {
         }
         if (arguments[i] == "--inline-nan-repairs") {
             g_inlineNanRepairs = true;
+            continue;
+        }
+        if (constexpr std::string_view option = "--native-f32-unary="; arguments[i].starts_with(option)) {
+            auto mask = std::string_view(arguments[i]).substr(option.size());
+            if (mask.starts_with("0x") || mask.starts_with("0X")) mask.remove_prefix(2);
+            const auto* const end = mask.data() + mask.size();
+            const auto parsed = std::from_chars(mask.data(), end, g_nativeUnaryF32, 16);
+            if (parsed.ec != std::errc{} || parsed.ptr != end || (g_nativeUnaryF32 & ~ShaderRecompiler::NativeUnaryF32::All) != 0u) {
+                std::fprintf(stderr, "agc_shader_replay: --native-f32-unary takes a hexadecimal mask of the bits %x, not \"%s\"\n", ShaderRecompiler::NativeUnaryF32::All, arguments[i].c_str() + option.size());
+                return 2;
+            }
             continue;
         }
         if (arguments[i] == "--mem") {

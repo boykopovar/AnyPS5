@@ -37,6 +37,7 @@
 #include "prx/libSceAgcDriver/Execution/include/FloatFlushProbe.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ImageViewMinLodProbe.hpp"
 #include "prx/libSceAgcDriver/Execution/include/LaneOperationProbe.hpp"
+#include "prx/libSceAgcDriver/Execution/include/NativeUnaryF32Probe.hpp"
 #include "prx/libSceAgcDriver/Execution/include/StartupProbeCache.hpp"
 #include "CacheKey.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
@@ -1021,6 +1022,7 @@ struct VulkanDevice::State {
     bool float32DenormPreserve = false;
     bool float16HostNanCandidate = false;
     bool float16HostNans = false;
+    std::uint32_t nativeUnaryF32 = 0u;
     bool float16FusedFmaCandidate = false;
     bool float16FusedFma = false;
     bool probingFloatControls = false;
@@ -3854,6 +3856,30 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
         const auto timing = cached ? std::string("cached") : std::to_string(static_cast<std::uint64_t>(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - probeStart).count() + 0.5)) + " ms";
         std::fprintf(stderr, "[float-controls] f16 NaN results with IEEE_MODE clear: %s (%u of %u probe results differ from the selected NaN, %s)\n", state->float16HostNans ? "host" : "selected", probe.mismatches, probe.compared, timing.c_str());
     }
+    if (!state->float32FlushComputeOnly && std::getenv("APS5_NO_NATIVE_F32_UNARY") == nullptr) {
+        const auto probeStart = std::chrono::steady_clock::now();
+        const auto target = Target();
+        const auto extra = targetKeyWords(target);
+        const auto key = probeCacheDirectory.empty() ? 0u : HashStartupProbeKey(probeDevice, "f32-unary", extra);
+        bool cached = false;
+        const auto probe = CachedStartupProbe(
+            probeCacheDirectory, "f32-unary", key, cached,
+            [&] {
+                state->probingFloatControls = true;
+                const auto result = ProbeNativeUnaryF32(*this, target);
+                state->probingFloatControls = false;
+                return result;
+            },
+            [](const NativeUnaryF32ProbeResult& result) -> std::optional<std::string> { return std::to_string(result.native) + " " + std::to_string(result.mismatches) + " " + std::to_string(result.compared); },
+            [&](std::string_view text) -> std::optional<NativeUnaryF32ProbeResult> {
+                std::array<std::uint32_t, 3> values{};
+                if (!parseU32s(text, values)) return std::nullopt;
+                return NativeUnaryF32ProbeResult{values[0], values[1], values[2]};
+            });
+        state->nativeUnaryF32 = probe.native;
+        const auto timing = cached ? std::string("cached") : std::to_string(static_cast<std::uint64_t>(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - probeStart).count() + 0.5)) + " ms";
+        std::fprintf(stderr, "[float-controls] %s (%u of %u probe results differ from the emulated ones, %s)\n", DescribeNativeUnaryF32(probe.native).c_str(), probe.mismatches, probe.compared, timing.c_str());
+    }
     if (state->fragmentBarycentricBuiltins) {
         const auto probeStart = std::chrono::steady_clock::now();
         const auto runBarycentric = [&](std::string_view name, bool readFragCoord, bool& cached) {
@@ -6534,6 +6560,7 @@ ShaderRecompiler::SpirvTarget VulkanDevice::Target() const {
     auto target = state->shaderProfile->Target();
     target.float32FlushToZero = state->float32FlushToZero && !state->float32FlushComputeOnly;
     target.float16HostNans = state->float16HostNans;
+    target.nativeUnaryF32 = state->nativeUnaryF32;
     target.float16FusedFma = state->float16FusedFma;
     target.fusedExactArithmetic = state->fusedExactArithmetic;
     target.hostInterpolationFirst = state->hostInterpolationFirst;

@@ -556,6 +556,7 @@ set(agcDriverSources
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Float16NanProbe.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Float16FmaProbe.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/FloatFlushProbe.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/NativeUnaryF32Probe.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/FragmentBarycentricProbe.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/FloatProbeTolerance.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Float16ConversionProbe.cpp
@@ -710,6 +711,8 @@ set(agcStartupProbeVersionInputs
         Execution/src/ImageViewMinLodProbe.cpp
         Execution/include/LaneOperationProbe.hpp
         Execution/src/LaneOperationProbe.cpp
+        Execution/include/NativeUnaryF32Probe.hpp
+        Execution/src/NativeUnaryF32Probe.cpp
         Execution/include/StartupProbeCache.hpp
         Execution/src/StartupProbeCache.cpp
         Graphics/shaders/BarycentricProbe.vert

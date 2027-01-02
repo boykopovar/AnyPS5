@@ -8,10 +8,15 @@ namespace ShaderRecompiler {
 namespace {
 
 std::uint32_t Reciprocal(SpirvEmitterState& state, std::uint32_t value) {
-    const auto device = Binary(state, spv::OpFDiv, TypeF32(state), ConstantF32(state, 0x3f800000u), value);
+    const auto device = KeepNativeUnaryF32(state, NativeUnaryF32::Rcp, Binary(state, spv::OpFDiv, TypeF32(state), ConstantF32(state, 0x3f800000u), value));
     return ExactReciprocal() ? HardwareReciprocal32(state, value, device) : device;
 }
 
+}
+
+std::uint32_t KeepNativeUnaryF32(SpirvEmitterState& state, std::uint32_t function, std::uint32_t result) {
+    if ((state.nativeUnaryF32 & function) != 0u) state.module.AddAnnotation(spv::OpDecorate, result, spv::DecorationNoContraction);
+    return result;
 }
 
 bool ExactReciprocal() {
