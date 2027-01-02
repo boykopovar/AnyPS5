@@ -210,6 +210,15 @@ std::uint32_t parseToggleActions(std::string_view value) {
     return mask;
 }
 
+SDL_Scancode mappingKey(const std::string& keyName) {
+    if (SDL_strcasecmp(keyName.c_str(), "Left Alt") == 0) return SDL_SCANCODE_LALT;
+    if (SDL_strcasecmp(keyName.c_str(), "Right Alt") == 0) return SDL_SCANCODE_RALT;
+    if (SDL_strcasecmp(keyName.c_str(), "Left GUI") == 0) return SDL_SCANCODE_LGUI;
+    if (SDL_strcasecmp(keyName.c_str(), "Right GUI") == 0) return SDL_SCANCODE_RGUI;
+    if (SDL_strcasecmp(keyName.c_str(), "Application") == 0) return SDL_SCANCODE_APPLICATION;
+    return SDL_GetScancodeFromName(keyName.c_str());
+}
+
 Pad::InputBinding parseSource(const InputAction& action, std::string_view source) {
     const auto separator = source.find(':');
     if (separator == std::string_view::npos) throw std::runtime_error("source must use TYPE:VALUE format");
@@ -219,7 +228,7 @@ Pad::InputBinding parseSource(const InputAction& action, std::string_view source
 
     if (type == "KEY") {
         const std::string keyName(value);
-        const auto key = SDL_GetScancodeFromName(keyName.c_str());
+        const auto key = mappingKey(keyName);
         if (key == SDL_SCANCODE_UNKNOWN) throw std::runtime_error("unknown SDL key name '" + keyName + "'");
         return {key, Pad::MouseButton::None, action.control, action.button, 0};
     }
