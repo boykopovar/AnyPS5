@@ -1,4 +1,5 @@
 import argparse
+import difflib
 import re
 import subprocess
 import sys
@@ -35,7 +36,10 @@ class TableError(Exception):
 
 
 def opcode_names(text):
-    body = re.search(r"enum class RdnaOpcode[^{]*\{(.*?)\};", text, re.S).group(1)
+    match = re.search(r"enum class RdnaOpcode[^{]*\{(.*?)\};", text, re.S)
+    if match is None:
+        raise TableError("missing RdnaOpcode enum")
+    body = match.group(1)
     return {name for entry in body.split(",") if (name := entry.partition("=")[0].strip())}
 
 
@@ -77,18 +81,31 @@ def render(text, source, entries):
         quoted = line.replace('"', '\\"')
         encoded = ", ".join(f"0x{word:08x}u" for word in words)
         lines.append(f'    {{Op::{op}, {len(words)}u, {{{encoded}}}, "{quoted}"{f", {chr(34)}{ignored}{chr(34)}" if ignored else ""}}},\n')
-    head, _, rest = text.partition("LlvmReadings[] = {\n")
-    tail = rest[rest.index("};\n"):]
+    head, marker, rest = text.partition("LlvmReadings[] = {\n")
+    if not marker:
+        raise TableError("missing LlvmReadings table start")
+    _, marker, suffix = rest.partition("};\n")
+    if not marker:
+        raise TableError("missing LlvmReadings table end")
+    tail = marker + suffix
+    if SOURCE.search(head) is None:
+        raise TableError("missing Source marker")
     return SOURCE.sub(lambda match: f'Source = "{source}"', head) + "LlvmReadings[] = {\n" + "".join(lines) + tail
 
 
 def encodings(output):
     found = []
-    for line in output.splitlines():
+    for line_number, line in enumerate(output.splitlines(), 1):
         match = re.match(r"\s*(.*?)\s*(?:;|//) encoding: \[(.*)\]", line)
         if match:
-            code = bytes(int(byte, 16) for byte in match.group(2).split(","))
-            found.append((" ".join(match.group(1).split()), tuple(int.from_bytes(code[at:at + 4], "little") for at in range(0, len(code), 4))))
+            instruction = " ".join(match.group(1).split())
+            try:
+                code = bytes(int(byte, 16) for byte in match.group(2).split(","))
+            except ValueError as error:
+                raise TableError(f"invalid LLVM encoding for '{instruction}' on output line {line_number}") from error
+            if not code or len(code) % 4 or len(code) > 20:
+                raise TableError(f"LLVM encoding for '{instruction}' on output line {line_number} has {len(code)} bytes; expected one to five complete 32-bit words")
+            found.append((instruction, tuple(int.from_bytes(code[at:at + 4], "little") for at in range(0, len(code), 4))))
     return found
 
 
@@ -133,17 +150,27 @@ def main():
     parser.add_argument("--check", action="store_true", help="fail if the header differs instead of writing it")
     parser.add_argument("--add", action="append", default=[], metavar="TEXT", help="add an instruction as llvm-mc prints it")
     options = parser.parse_args()
-    text = HEADER.read_text(encoding="utf-8")
     try:
-        version = re.search(r"LLVM version (\S+)", subprocess.run([options.llvm_mc, "--version"], capture_output=True, text=True, encoding="utf-8", errors="replace", check=True).stdout).group(1)
+        text = HEADER.read_text(encoding="utf-8")
+        version_output = subprocess.run([options.llvm_mc, "--version"], capture_output=True, text=True, encoding="utf-8", errors="replace", check=True).stdout
+        version_match = re.search(r"LLVM version (\S+)", version_output)
+        if version_match is None:
+            version_line = next((line.strip() for line in version_output.splitlines() if line.strip()), "<empty output>")
+            raise TableError(f"{options.llvm_mc}: unrecognized version line: {version_line}")
+        version = version_match.group(1)
         source = f"llvm-mc {version} --disassemble {' '.join(TARGET)}"
-        new = regenerate(text, opcode_names(OPCODES.read_text(encoding="utf-8")), source, lambda arguments, lines: run_llvm(options.llvm_mc, arguments, lines), options.add)
-    except (OSError, TableError, subprocess.CalledProcessError) as error:
+        names = opcode_names(OPCODES.read_text(encoding="utf-8"))
+        new = regenerate(text, names, source, lambda arguments, lines: run_llvm(options.llvm_mc, arguments, lines), options.add)
+    except (OSError, UnicodeError, TableError, subprocess.CalledProcessError) as error:
         sys.exit(f"decoder_reference: {error}")
     if options.check:
-        changed = [f"{HEADER.name}: {line}" for line in sorted(set(new.splitlines()) ^ set(text.splitlines()))]
         if new != text:
-            sys.exit("\n".join([*changed[:20], f"{HEADER.name} differs from what llvm-mc {version} gives"]))
+            diff = list(difflib.unified_diff(text.splitlines(), new.splitlines(), fromfile=HEADER.name,
+                                             tofile=f"{HEADER.name} (generated)", n=3, lineterm=""))
+            limit = 60
+            if len(diff) > limit:
+                diff = [*diff[:limit], f"... {len(diff) - limit} additional diff lines omitted"]
+            sys.exit("\n".join([*diff, f"{HEADER.name} differs from what llvm-mc {version} gives"]))
     elif new != text:
         HEADER.write_text(new, encoding="utf-8", newline="\n")
     print(f"{len(parse(new))} instructions, llvm-mc {version}")
