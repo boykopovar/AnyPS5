@@ -197,6 +197,23 @@ class CatalogValidatorTests(unittest.TestCase):
         self.assertIn("Catalog entry 1 ('patch.toml'): invalid: tested[1].date: tested date must be a valid calendar date", errors)
         self.assertNotIn("Catalog entry 2 ('patch.toml'): invalid", errors)
 
+    def test_missing_and_unknown_fields_are_reported_in_text_and_json(self):
+        invalid = dict(self.entry, descripton="typo")
+        del invalid["targets"]
+        expected = "invalid fields (missing: targets; unknown: descripton)"
+        result, output, errors = self.run_validator([invalid, self.entry])
+        self.assertEqual(result, 2)
+        self.assertEqual(output, "")
+        self.assertIn(f"Catalog entry 1 ('patch.toml'): invalid: {expected}", errors)
+        self.assertNotIn("Catalog entry 2 ('patch.toml'): invalid", errors)
+        (self.catalog / "index.json").write_text(json.dumps({"format": 1, "entries": [invalid, self.entry]}))
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.assertEqual(validate_patch_catalog.main(["--catalog", str(self.catalog), "--json"]), 2)
+        report = json.loads(output.getvalue())
+        self.assertEqual(report["entries"][0]["error"], expected)
+        self.assertTrue(report["entries"][1]["valid"])
+
     def test_patch_file_requires_format_one(self):
         self.patch.write_text('[[patch]]\ntarget = "module.prx"\nva = 0x1000\nexpected = "00"\nvalue = "01"\n')
         result, _, errors = self.run_validator()

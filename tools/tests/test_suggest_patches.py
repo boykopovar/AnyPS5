@@ -1051,9 +1051,14 @@ class ValidateEntryTests(unittest.TestCase):
             del entry["targets"]
             with self.assertRaisesRegex(ValueError, "invalid fields"):
                 suggest_patches.validate_entry(Path(directory), entry)
+
+    def test_missing_and_unknown_fields_are_named_in_stable_order(self):
+        with tempfile.TemporaryDirectory() as directory:
             entry = self.setup(directory)
+            del entry["targets"]
             entry["surprise"] = 1
-            with self.assertRaisesRegex(ValueError, "invalid fields"):
+            entry["descripton"] = "typo"
+            with self.assertRaisesRegex(ValueError, r"invalid fields \(missing: targets; unknown: descripton, surprise\)"):
                 suggest_patches.validate_entry(Path(directory), entry)
 
     def test_targets_must_be_a_nonempty_object_of_sha256_digests(self):

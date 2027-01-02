@@ -274,8 +274,16 @@ def print_metadata(metadata):
 
 
 def validate_entry(directory, entry):
-    if not {"titleId", "contentVersion", "patch", "targets"} <= set(entry) or set(entry) - ENTRY_FIELDS:
-        raise ValueError("invalid fields")
+    required = {"titleId", "contentVersion", "patch", "targets"}
+    missing = sorted(required - set(entry))
+    unknown = sorted(set(entry) - ENTRY_FIELDS)
+    if missing or unknown:
+        details = []
+        if missing:
+            details.append("missing: " + ", ".join(missing))
+        if unknown:
+            details.append("unknown: " + ", ".join(unknown))
+        raise ValueError("invalid fields (" + "; ".join(details) + ")")
     metadata = validate_metadata(entry)
     patch = confined(directory, entry["patch"])
     targets = entry["targets"]
