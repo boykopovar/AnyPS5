@@ -2223,7 +2223,7 @@ std::int64_t ReceiveFirst(Socket& socket, int flags, int receiver, TReceive rece
     };
     std::int64_t received = attempt();
     while (received < 0 && LastWouldBlock()) {
-        if (!WaitsAgain(socket, flags) || WaitForTransfer(socket, false, flags, receiver)) {
+        if ((socket.type != 1 && ThreadCancel::IoActive()) || !WaitsAgain(socket, flags) || WaitForTransfer(socket, false, flags, receiver)) {
 #ifdef _WIN32
             WSASetLastError(WSAEWOULDBLOCK);
 #else
