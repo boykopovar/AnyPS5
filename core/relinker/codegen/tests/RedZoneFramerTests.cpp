@@ -2333,6 +2333,14 @@ void lowersRspAroundStubsOfOtherPatches() {
     spilling.Body = {0x48, 0x89, 0x44, 0x24, 0xf8, 0xe9, 0x00, 0x00, 0x00, 0x00};
     spilling.ReturnBranchOffset = 5;
     require(!Codegen::StubKeepsRedZone(spilling), "a stub that writes below rsp was accepted");
+    Codegen::TrampolineSite inPlace;
+    inPlace.Address = Base;
+    inPlace.Length = 3;
+    inPlace.OriginalBytes = {0x0f, 0x01, 0xfc};
+    inPlace.Body = {0xeb, 0x0a, 0xcc};
+    inPlace.ReturnBranchOffset = 0;
+    inPlace.InPlace = true;
+    require(!Codegen::StubKeepsRedZone(inPlace), "an in-place site was accepted as a stub that can wrap rsp");
 }
 
 void skipsPartsOfSplitFunctionsThatAJumpTableEntersMidway() {

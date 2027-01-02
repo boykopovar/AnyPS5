@@ -2644,6 +2644,7 @@ std::optional<std::size_t> internalRipTarget(const TrampolineSite& site, const I
 }
 
 bool StubKeepsRedZone(const TrampolineSite& site) {
+    if (site.InPlace) return false;
     std::int64_t depth = 0;
     const bool decoded = visitStub(site, [&](const Insn& insn) {
         const auto* code = site.Body.data() + insn.Offset;

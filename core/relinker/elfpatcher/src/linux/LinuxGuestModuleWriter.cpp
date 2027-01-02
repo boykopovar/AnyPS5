@@ -401,10 +401,12 @@ std::vector<std::uint8_t> GuestModuleWriter::WriteLinux(const Relinker::GuestIma
         bytes.insert(bytes.end(), shared.begin(), shared.end());
     }
     for (const auto& site : image.Trampolines) {
-        if (site.Length < kJmpRel32.Size || site.OriginalBytes.size() != site.Length ||
-            site.Body.size() < kJmpRel32.Size ||
-            site.ReturnBranchOffset > site.Body.size() - kJmpRel32.Size ||
-            site.Body[site.ReturnBranchOffset] != kJmpRel32.Bytes[0])
+        if (site.OriginalBytes.size() != site.Length ||
+            (site.InPlace ? site.Body.size() != site.Length :
+             site.Length < kJmpRel32.Size ||
+             site.Body.size() < kJmpRel32.Size ||
+             site.ReturnBranchOffset > site.Body.size() - kJmpRel32.Size ||
+             site.Body[site.ReturnBranchOffset] != kJmpRel32.Bytes[0]))
             throw Domain::RelinkerException("Invalid AMD-only guest trampoline site", site.Offset);
         if (site.Offset > image.Bytes.size() || site.Length > image.Bytes.size() - site.Offset)
             throw Domain::RelinkerException("AMD-only guest instruction is outside the original image", site.Offset);
@@ -422,6 +424,10 @@ std::vector<std::uint8_t> GuestModuleWriter::WriteLinux(const Relinker::GuestIma
         if (!std::equal(site.OriginalBytes.begin(), site.OriginalBytes.end(),
                         bytes.begin() + static_cast<std::ptrdiff_t>(site.Offset)))
             throw Domain::RelinkerException("AMD-only guest site bytes changed before patching", site.Offset);
+        if (site.InPlace) {
+            std::copy(site.Body.begin(), site.Body.end(), bytes.begin() + static_cast<std::ptrdiff_t>(site.Offset));
+            continue;
+        }
         bytes.resize(Io::AlignUp(bytes.size(), kStubAlignment), kTrapFill);
         const auto stubOffset = bytes.size();
         const auto stubAddress = checkedAdd(extraAddress, stubOffset - extraOffset, site.Offset);
