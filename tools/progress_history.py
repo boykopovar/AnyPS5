@@ -497,6 +497,29 @@ def same_location(first, second):
     return os.path.normcase(os.path.realpath(first)) == os.path.normcase(os.path.realpath(second))
 
 
+def publish_reports(reports):
+    staged = []
+    try:
+        for path, content in reports:
+            destination = Path(os.path.realpath(path))
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="", dir=destination.parent,
+                                             prefix=".history-", delete=False) as output:
+                temporary = Path(output.name)
+                staged.append((destination, temporary))
+                if callable(content):
+                    content(output)
+                else:
+                    output.write(content.replace("\n", os.linesep))
+            if os.name != "nt" and destination.exists():
+                temporary.chmod(stat.S_IMODE(destination.stat().st_mode))
+        for destination, temporary in staged:
+            os.replace(temporary, destination)
+    finally:
+        for _, temporary in staged:
+            temporary.unlink(missing_ok=True)
+
+
 def write_stdout(text):
     if sys.stdout is None:
         return
@@ -560,12 +583,14 @@ def main(argv=None):
         parser.error("no commit with a measurable tree")
     try:
         args.output.mkdir(parents=True, exist_ok=True)
-        (args.output / "history.json").write_text(json.dumps(points, indent=2), encoding="utf-8")
-        (args.output / "history.svg").write_text(chart(points) + "\n", encoding="utf-8")
-        (args.output / "history.html").write_text(page(points, args.ref), encoding="utf-8")
-        (args.output / "badge-week.svg").write_text(weekly_badge(points), encoding="utf-8")
+        reports = [
+            (args.output / "history.json", json.dumps(points, indent=2)),
+            (args.output / "history.svg", chart(points) + "\n"),
+            (args.output / "history.html", page(points, args.ref)),
+            (args.output / "badge-week.svg", weekly_badge(points)),
+        ]
         if args.csv:
-            with (args.output / "history.csv").open("w", encoding="utf-8", newline="") as output:
+            def write_csv(output):
                 writer = csv.writer(output)
                 fields = ("done", "total", "percent")
                 writer.writerow(["date", "commit"] + [f"{name}_{key}" for name in ("libraries", "shaders")
@@ -578,6 +603,8 @@ def main(argv=None):
                                     [point["libraries"][key] for key in fields] +
                                     [shaders.get(key) for key in fields] +
                                     [shader_metric(point)] + [gfx1013.get(key) for key in fields])
+            reports.append((args.output / "history.csv", write_csv))
+        publish_reports(reports)
     except OSError as error:
         parser.error(f"{error.filename or args.output}: {error.strerror or error}")
     write_stdout(f"{len(points)} days, {points[0]['date']} .. {points[-1]['date']}\n")

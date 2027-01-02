@@ -97,6 +97,62 @@ class HistoryCsvTests(unittest.TestCase):
             self.assertEqual(json.loads((output / "history.json").read_text(encoding="utf-8")), points)
             self.assertIn("2026-01-01," + "a" * 40, destination.read_text(encoding="utf-8"))
 
+    def test_valid_csv_link_is_preserved_when_its_target_is_replaced(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            target = output / "published.csv"
+            target.write_bytes(b"old report")
+            destination = output / "history.csv"
+            try:
+                destination.symlink_to(target.name)
+            except OSError as error:
+                self.skipTest(f"cannot create filesystem symlink: {error}")
+            metric = {"done": 1, "total": 2, "percent": 50.0}
+            points = [{"date": "2026-01-01", "commit": "a" * 40, "libraries": metric, "shaders": metric}]
+            with patch.object(progress_history, "collect", return_value=points), contextlib.redirect_stdout(io.StringIO()):
+                progress_history.main([str(output), "--csv"])
+            self.assertTrue(destination.is_symlink())
+            self.assertEqual(destination.resolve(), target)
+            self.assertIn("2026-01-01," + "a" * 40, target.read_text(encoding="utf-8"))
+
+    def test_csv_staging_failure_preserves_every_report_and_allows_retry(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            names = ("history.json", "history.svg", "history.html", "badge-week.svg", "history.csv")
+            for name in names:
+                (output / name).write_bytes(("previous " + name).encode("utf-8"))
+            previous = {path: path.read_bytes() for path in output.iterdir()}
+            metric = {"done": 1, "total": 2, "percent": 50.0}
+            points = [{"date": "2026-01-01", "commit": "a" * 40, "libraries": metric, "shaders": metric}]
+            original_writer = progress_history.csv.writer
+
+            class FailingWriter:
+                def __init__(self, stream):
+                    self.writer = original_writer(stream)
+                    self.rows = 0
+
+                def writerow(self, row):
+                    self.rows += 1
+                    if self.rows == 2:
+                        raise OSError("final CSV row failed")
+                    return self.writer.writerow(row)
+
+            stderr = io.StringIO()
+            with patch.object(progress_history, "collect", return_value=points), \
+                    patch.object(progress_history.csv, "writer", side_effect=FailingWriter), \
+                    contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as raised:
+                progress_history.main([str(output), "--csv"])
+            self.assertEqual(raised.exception.code, 2)
+            self.assertIn("final CSV row failed", stderr.getvalue())
+            self.assertEqual({path: path.read_bytes() for path in previous}, previous)
+            self.assertEqual(list(output.glob(".history-*")), [])
+
+            with patch.object(progress_history, "collect", return_value=points), contextlib.redirect_stdout(io.StringIO()):
+                progress_history.main([str(output), "--csv"])
+            self.assertEqual(json.loads((output / "history.json").read_text(encoding="utf-8")), points)
+            self.assertIn("2026-01-01," + "a" * 40, (output / "history.csv").read_text(encoding="utf-8"))
+            self.assertTrue(all(path.read_bytes() != content for path, content in previous.items()))
+
     def test_csv_alias_and_write_failure_are_usage_errors(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
