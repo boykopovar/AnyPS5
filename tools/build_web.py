@@ -171,6 +171,9 @@ def publish_libraries(output, release=None):
                     raise ValueError("Library ZIP archive compression must be Store or Deflate")
                 if any((file.external_attr >> 16) & 0o170000 not in (0, 0o100000, 0o040000) for file in files):
                     raise ValueError("Library ZIP links and special files are not supported")
+                for file in files:
+                    if file.is_dir() and file.file_size:
+                        raise ValueError(f"Library archive directory entry has a payload: {file.filename}")
                 names = {}
                 for file in files:
                     parts = file.filename.removesuffix("/").split("/")
