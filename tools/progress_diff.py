@@ -31,6 +31,29 @@ def compare(base, head):
     return result
 
 
+def symbol_states(section, owners):
+    result = {}
+    for state in ("done", "todo", "inert"):
+        for owner, symbol in progress.names(section, state, owners):
+            result[owner, symbol] = state
+    return result
+
+
+def add_transitions(result, base, head):
+    owner_resolver = getattr(progress, "comparison_owners", None) or comparison_owners
+    for section in ("libraries", "shaders"):
+        candidate_groups = {group["name"]: group for group in head[section]["groups"]}
+        owners = owner_resolver(candidate_groups)
+        old_states = symbol_states(base[section], owners)
+        new_states = symbol_states(head[section], owners)
+        result[section]["transitions"] = [
+            {"owner": owner, "symbol": symbol, "from": old_states[owner, symbol], "to": new_states[owner, symbol]}
+            for owner, symbol in sorted(old_states.keys() & new_states.keys())
+            if old_states[owner, symbol] != new_states[owner, symbol]
+        ]
+    return result
+
+
 def unique_json_keys(pairs):
     result = {}
     for key, value in pairs:
@@ -64,10 +87,14 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="Compare progress snapshot symbol sets as JSON; coverage is not game compatibility")
     parser.add_argument("baseline", type=Path)
     parser.add_argument("candidate", type=Path)
+    parser.add_argument("--transitions", action="store_true", help="include sorted symbol state transitions")
     args = parser.parse_args(argv)
     try:
         snapshots = [read_snapshot(path) for path in (args.baseline, args.candidate)]
-        text = json.dumps(compare(*snapshots), ensure_ascii=False, allow_nan=False, indent=2)
+        result = compare(*snapshots)
+        if args.transitions:
+            result = add_transitions(result, *snapshots)
+        text = json.dumps(result, ensure_ascii=False, allow_nan=False, indent=2)
     except (OSError, ValueError, RecursionError) as error:
         parser.error(str(error))
     with progress.closed_stdout_ignored():
