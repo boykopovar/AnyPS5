@@ -1,5 +1,6 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/tests/ResourceRequestPrograms.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -10,6 +11,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 
 using NKWebKit::HttpAbi::HTTPHeaderMap;
@@ -18,9 +20,10 @@ using NKWebKit::WebCoreAbi::LegacyCookieJar;
 using NKWebKit::WebCoreAbi::LegacyCookieJarVtable;
 using NKWebKit::WebCoreAbi::LegacyCookieRequestHeaderFieldValue;
 using NKWebKit::WebCoreAbi::LegacyOptionalIdentifier;
-using NKWebKit::WebCoreAbi::LegacyResourceRequestBase;
 using NKWebKit::WebCoreAbi::LegacySameSiteInfo;
 using NKWebKit::WebCoreAbi::LegacyVaryingRequestHeader;
+using NKWebKit::WebCoreAbi::OptionalFrameIdentifier616;
+using NKWebKit::WebCoreAbi::OptionalIdentifier613;
 using NKWebKit::WebCoreAbi::ResourceResponseBase;
 using NKWebKit::WtfAbi::String;
 using NKWebKit::WtfAbi::StringImpl;
@@ -81,18 +84,19 @@ static void ReleaseHeaders(NKWebKit::HttpAbi::HeaderVector<Entry>& entries) {
     entries = {};
 }
 
-struct Request {
-    LegacyResourceRequestBase base{};
+template<typename Layout>
+struct RequestOf {
+    Layout base{};
 
-    explicit Request(std::string_view url = "https://a.example/page", std::string_view method = "GET") {
+    explicit RequestOf(std::string_view url = "https://a.example/page", std::string_view method = "GET") {
         base.url = Parse(url);
         base.firstPartyForCookies = Parse("https://first.example/");
         base.httpMethod = Text(method);
         base.resourceRequestUpdated = true;
     }
-    Request(const Request&) = delete;
-    Request& operator=(const Request&) = delete;
-    ~Request() {
+    RequestOf(const RequestOf&) = delete;
+    RequestOf& operator=(const RequestOf&) = delete;
+    ~RequestOf() {
         ReleaseHeaders(Map().common);
         ReleaseHeaders(Map().uncommon);
         NKWebKit::WtfAbi::Release(base.url.impl);
@@ -102,7 +106,7 @@ struct Request {
     HTTPHeaderMap& Map() {
         return *reinterpret_cast<HTTPHeaderMap*>(&base.httpHeaderFields);
     }
-    Request& Set(std::string_view name, std::string_view value) {
+    RequestOf& Set(std::string_view name, std::string_view value) {
         _ZN7WebCore13HTTPHeaderMap3setERKN3WTF6StringES4_(&Map(), Text(name), Text(value));
         return *this;
     }
@@ -144,20 +148,48 @@ static JarCall lastCall;
 static const LegacyCookieJar* lastJar = nullptr;
 static StringImpl* jarAnswer = nullptr;
 
+static bool IsEngaged(const LegacyOptionalIdentifier* identifier) {
+    return identifier->engaged;
+}
+
+static bool IsEngaged(const auto& identifier) {
+    return identifier.engaged;
+}
+
+static bool IsDistinct(const LegacyOptionalIdentifier* frame, const LegacyOptionalIdentifier* page) {
+    return frame != page;
+}
+
+static bool IsDistinct(const auto&, const auto&) {
+    return true;
+}
+
+template<typename Frame, typename Page>
 static LegacyCookieRequestHeaderFieldValue APS5_VABI JarCookieRequestHeaderFieldValue(
-    const LegacyCookieJar* jar, const URL* firstParty, const LegacySameSiteInfo* sameSiteInfo, const URL* url, const LegacyOptionalIdentifier* frame,
-    const LegacyOptionalIdentifier* page, bool includeSecureCookies) {
+    const LegacyCookieJar* jar, const URL* firstParty, const LegacySameSiteInfo* sameSiteInfo, const URL* url, Frame frame, Page page, bool includeSecureCookies) {
     ++jarCalls;
     lastJar = jar;
-    lastCall = {Contents(firstParty->impl), Contents(url->impl), *sameSiteInfo, frame->engaged, page->engaged, frame != page, includeSecureCookies};
+    lastCall = {Contents(firstParty->impl), Contents(url->impl), *sameSiteInfo, IsEngaged(frame), IsEngaged(page), IsDistinct(frame, page), includeSecureCookies};
     LegacyCookieRequestHeaderFieldValue result{String(jarAnswer), true};
     if (jarAnswer) jarAnswer->refCount += 2;
     return result;
 }
 
-static const LegacyCookieJarVtable jarVtable{nullptr, nullptr, nullptr, &JarCookieRequestHeaderFieldValue, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+template<typename Frame, typename Page>
+static const LegacyCookieJarVtable jarVtableOf{nullptr, nullptr, nullptr, reinterpret_cast<void*>(&JarCookieRequestHeaderFieldValue<Frame, Page>), nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
 
-static std::string Collect(const LegacyCookieJar* jar, Request& request, Response& response, unsigned* capacity = nullptr) {
+static const LegacyCookieJarVtable* JarVtable() {
+    switch (NKWebKit::ProgramWebKitVersion()) {
+        case NKWebKit::WebKitVersion::V610:
+            return &jarVtableOf<const LegacyOptionalIdentifier*, const LegacyOptionalIdentifier*>;
+        case NKWebKit::WebKitVersion::V616:
+            return &jarVtableOf<OptionalFrameIdentifier616, OptionalIdentifier613>;
+        default:
+            return &jarVtableOf<OptionalIdentifier613, OptionalIdentifier613>;
+    }
+}
+
+static std::string Collect(const LegacyCookieJar* jar, auto& request, Response& response, unsigned* capacity = nullptr) {
     const Vector<LegacyVaryingRequestHeader> headers =
         _ZN7WebCore28collectVaryingRequestHeadersEPKNS_9CookieJarERKNS_15ResourceRequestERKNS_16ResourceResponseE(jar, &request.base, response.Base());
     if (capacity) *capacity = headers.capacity;
@@ -168,12 +200,14 @@ static std::string Collect(const LegacyCookieJar* jar, Request& request, Respons
     return text;
 }
 
-static std::string Collect(std::string_view vary, Request& request, const LegacyCookieJar* jar = nullptr) {
+static std::string Collect(std::string_view vary, auto& request, const LegacyCookieJar* jar = nullptr) {
     Response response(vary);
     return Collect(jar, request, response);
 }
 
+template<typename Layout>
 static void TestNames() {
+    using Request = RequestOf<Layout>;
     Request request;
     request.Set("Accept", "text/html").Set("X-Custom", "c").Set("Accept-Language", "en").Set("Cookie", "from-request=1");
     Response none;
@@ -204,10 +238,13 @@ static void TestNames() {
     Require(Collect(nullptr, request, spaced, &capacity) == "[=<null>][Accept=text/html]" && capacity == 2);
 
     Response wide(Wide(u"　Accept , X-Custom"));
-    Require(Collect(nullptr, request, wide) == "[Accept=text/html][\xa0X-Custom=<null>]");
+    const bool keepsWideSpaces = NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V616;
+    Require(Collect(nullptr, request, wide) == (keepsWideSpaces ? "[?Accept?=<null>][\xa0X-Custom=<null>]" : "[Accept=text/html][\xa0X-Custom=<null>]"));
 }
 
+template<typename Layout>
 static void TestStrings() {
+    using Request = RequestOf<Layout>;
     Request request;
     request.Set("Accept", "text/html");
     const StringImpl* acceptValue = request.Map().common.buffer[0].value.impl;
@@ -248,8 +285,10 @@ static void TestStrings() {
     }
 }
 
+template<typename Layout>
 static void TestCookieJar() {
-    const LegacyCookieJar jar{&jarVtable, 1, nullptr};
+    using Request = RequestOf<Layout>;
+    const LegacyCookieJar jar{JarVtable(), 1, nullptr};
     const String answer = Text("jar=1");
     jarAnswer = answer.impl;
     {
@@ -313,7 +352,9 @@ static void TestCookieJar() {
     Require(Collect("Accept", request, &noTable) == "[Accept=<null>]");
 }
 
+template<typename Layout>
 static void TestUpdatedFlagAndArguments() {
+    using Request = RequestOf<Layout>;
     Request request;
     request.Set("Accept", "a");
     request.base.resourceRequestUpdated = false;
@@ -322,7 +363,7 @@ static void TestUpdatedFlagAndArguments() {
     Require(Collect("Accept", request) == "[Accept=a]" && request.base.resourceRequestUpdated);
     request.base.resourceRequestUpdated = false;
     Require(Collect("Cookie", request) == "[Cookie=<null>]" && !request.base.resourceRequestUpdated);
-    const LegacyCookieJar jar{&jarVtable, 1, nullptr};
+    const LegacyCookieJar jar{JarVtable(), 1, nullptr};
     jarAnswer = nullptr;
     Require(Collect("Cookie", request, &jar) == "[Cookie=<null>]" && request.base.resourceRequestUpdated);
 
@@ -341,7 +382,7 @@ struct Expected {
     bool wideValue = false;
 };
 
-static bool Verify(const LegacyCookieJar* jar, Request& request, std::initializer_list<Expected> expected) {
+static bool Verify(const LegacyCookieJar* jar, auto& request, std::initializer_list<Expected> expected) {
     Vector<LegacyVaryingRequestHeader> headers(static_cast<unsigned>(expected.size()));
     for (const Expected& pair : expected) {
         String value;
@@ -352,7 +393,9 @@ static bool Verify(const LegacyCookieJar* jar, Request& request, std::initialize
         jar, &headers, &request.base);
 }
 
+template<typename Layout>
 static void TestVerify() {
+    using Request = RequestOf<Layout>;
     Request request;
     request.Set("Accept", "text/html").Set("X-Custom", "c").Set("X-Empty", "").Set("Cookie", "from-request=1");
     request.base.resourceRequestUpdated = false;
@@ -380,7 +423,7 @@ static void TestVerify() {
     Require(Verify(nullptr, request, {{"", std::nullopt}}));
     Require(Verify(nullptr, request, {{"**", std::nullopt}}));
 
-    const LegacyCookieJar jar{&jarVtable, 1, nullptr};
+    const LegacyCookieJar jar{JarVtable(), 1, nullptr};
     const String answer = Text("jar=1");
     jarAnswer = answer.impl;
     jarCalls = 0;
@@ -398,6 +441,13 @@ static void TestVerify() {
     Require(!Verify(&jar, request, {{"Cookie", ""}}) && jarCalls == 6);
     Require(answer.impl->refCount == 2);
 
+    struct {
+        const Layout& base = *ResourceRequestPrograms::MarkedRequest<Layout>();
+    } marked;
+    Require(Collect("Accept", marked) == "[Accept=<null>]" && Collect("Cookie", marked, &jar) == "[Cookie=<null>]");
+    Require(Verify(&jar, marked, {{"Accept", std::nullopt}, {"Cookie", std::nullopt}}));
+    Require(!_ZN7WebCore12SameSiteInfo6createERKNS_15ResourceRequestE(&marked.base).isSafeHTTPMethod);
+
     Vector<LegacyVaryingRequestHeader> headers(1);
     headers.append(LegacyVaryingRequestHeader{Text("Accept"), Text("text/html")});
     constexpr auto verify = &_ZN7WebCore27verifyVaryingRequestHeadersEPKNS_9CookieJarERKN3WTF6VectorISt4pairINS3_6StringES6_ELm0ENS3_15CrashOnOverflowELm16ENS3_10FastMallocEEERKNS_15ResourceRequestE;
@@ -413,7 +463,9 @@ static void TestVerify() {
     headers.buffer = storage;
 }
 
+template<typename Layout>
 static void TestSameSiteInfo() {
+    using Request = RequestOf<Layout>;
     for (unsigned disposition = 0; disposition < 4; ++disposition) {
         for (bool topSite : {false, true}) {
             for (const char* method : {"GET", "head", "Options", "TRACE", "POST", "GETS", ""}) {
@@ -436,12 +488,14 @@ static void TestSameSiteInfo() {
 }
 
 int main() {
-    TestSameSiteInfo();
-    TestVerify();
-    TestNames();
-    TestStrings();
-    TestCookieJar();
-    TestUpdatedFlagAndArguments();
+    ResourceRequestPrograms::ForEachRequestLayout([]<typename Layout>() {
+        TestSameSiteInfo<Layout>();
+        TestVerify<Layout>();
+        TestNames<Layout>();
+        TestStrings<Layout>();
+        TestCookieJar<Layout>();
+        TestUpdatedFlagAndArguments<Layout>();
+    });
     std::puts("libSceNKWebKit varying request headers tests passed");
     return 0;
 }

@@ -385,11 +385,11 @@ static void CheckSupplementaryWideCharacters() {
     fgetwsHostWrites = 0;
     *__error_nid_postfix() = 0;
     Require(Faults([&] { fgetws_nid_postfix(reinterpret_cast<char16_t*>(0x10), 8, &stream); }) && *__error_nid_postfix() == 0);
-    Require(fgetwsHostWrites > 0);
+    Require(fgetwsHostWrites > 0 && getwc_nid_postfix(&stream) == 0xd83d);
     rewind_nid_postfix(&stream);
     fgetwsHostWrites = 0;
     Require(Faults([&] { fgetws_nid_postfix(nullptr, 8, &stream); }) && *__error_nid_postfix() == 0);
-    Require(fgetwsHostWrites == 0);
+    Require(fgetwsHostWrites == 0 && getwc_nid_postfix(&stream) == 0xd83d);
     rewind_nid_postfix(&stream);
 #ifdef _WIN32
     SYSTEM_INFO sysInfo{};
@@ -410,6 +410,7 @@ static void CheckSupplementaryWideCharacters() {
     *__error_nid_postfix() = 0;
     Require(Faults([&] { fgetws_nid_postfix(static_cast<char16_t*>(roPage), 8, &stream); }) && *__error_nid_postfix() == 0);
     Require(fgetwsHostWrites > 0 && static_cast<const char16_t*>(roPage)[0] == 0);
+    Require(getwc_nid_postfix(&stream) == 0xd83d);
     rewind_nid_postfix(&stream);
     Require(getwc_nid_postfix(&stream) == u'A');
     stream.Close();
@@ -439,6 +440,51 @@ static void CheckSupplementaryWideCharacters() {
         Require(getwc_nid_postfix(&input) == -1 && *__error_nid_postfix() == 86 && ferror_nid_postfix(&input) != 0);
         input.Close();
     }
+}
+
+static void CheckFgetwsPerUnitStores() {
+#ifdef _WIN32
+    SYSTEM_INFO sysInfo{};
+    GetSystemInfo(&sysInfo);
+    const std::size_t pageSize = sysInfo.dwPageSize;
+    auto* const pages = static_cast<char16_t*>(VirtualAlloc(nullptr, pageSize * 2, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    Require(pages != nullptr);
+    DWORD oldProtect = 0;
+    Require(VirtualProtect(reinterpret_cast<char*>(pages) + pageSize, pageSize, PAGE_READONLY, &oldProtect) != 0);
+#else
+    const long rawPageSize = sysconf(_SC_PAGESIZE);
+    Require(rawPageSize > 0);
+    const std::size_t pageSize = static_cast<std::size_t>(rawPageSize);
+    void* const mapping = mmap(nullptr, pageSize * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(mapping != MAP_FAILED);
+    Require(mprotect(static_cast<char*>(mapping) + pageSize, pageSize, PROT_READ) == 0);
+    auto* const pages = static_cast<char16_t*>(mapping);
+#endif
+    const std::size_t pageUnits = pageSize / sizeof(char16_t);
+    FileStream stream(TemporaryFile::Open());
+    Require(fputws_nid_postfix(u"abcdefgh\n", &stream) == 9);
+    rewind_nid_postfix(&stream);
+    char16_t* const partial = pages + pageUnits - 2;
+    *__error_nid_postfix() = 0;
+    Require(Faults([&] { fgetws_nid_postfix(partial, 8, &stream); }) && *__error_nid_postfix() == 0);
+    Require(partial[0] == u'a' && partial[1] == u'b');
+    Require(getwc_nid_postfix(&stream) == u'd');
+    stream.Close();
+
+    FileStream terminated(TemporaryFile::Open());
+    Require(fputws_nid_postfix(u"ab\n", &terminated) == 3);
+    rewind_nid_postfix(&terminated);
+    char16_t* const ending = pages + pageUnits - 3;
+    *__error_nid_postfix() = 0;
+    Require(Faults([&] { fgetws_nid_postfix(ending, 8, &terminated); }) && *__error_nid_postfix() == 0);
+    Require(ending[0] == u'a' && ending[1] == u'b' && ending[2] == u'\n');
+    Require(getwc_nid_postfix(&terminated) == -1 && feof_nid_postfix(&terminated));
+    terminated.Close();
+#ifdef _WIN32
+    Require(VirtualFree(pages, 0, MEM_RELEASE) != 0);
+#else
+    Require(munmap(pages, pageSize * 2) == 0);
+#endif
 }
 
 static void CheckWidePushback() {
@@ -1493,6 +1539,7 @@ int main(int argc, char** argv) {
     CheckFgetsSize();
     CheckFgetsSizeOne();
     CheckSupplementaryWideCharacters();
+    CheckFgetwsPerUnitStores();
     CheckWidePushback();
     CheckUnlockedStreams();
     CheckGetcPutc();

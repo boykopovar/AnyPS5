@@ -66,6 +66,17 @@ void Deallocate(void* ptr) {
     std::free(ptr);
 }
 
+namespace WtfAbi {
+
+struct RegisteredSymbolImpl;
+
+void RemoveRegisteredSymbol(RegisteredSymbolImpl*) {
+    std::fprintf(stderr, "WTF text allocation test: no string here is a registered symbol\n");
+    std::abort();
+}
+
+}  // namespace WtfAbi
+
 }  // namespace NKWebKit
 
 namespace {

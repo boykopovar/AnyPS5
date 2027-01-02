@@ -10,6 +10,8 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
+#include <new>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -32,8 +34,22 @@ std::string ReadGuestPath(const void* address) {
     if (!GuestCopyIn_nid_no_patch(&path, address, sizeof(path)) || path.size > path.capacity)
         throw std::invalid_argument("JPEG dimensions: invalid guest path");
 
-    const auto* bytes = path.capacity < sizeof(path.bytes) ? path.bytes : path.pointer;
-    std::string text(path.size, '\0');
+    const bool inlinePath = path.capacity < sizeof(path.bytes);
+    if (inlinePath && path.size >= sizeof(path.bytes))
+        throw std::invalid_argument("JPEG dimensions: invalid guest path");
+
+    const auto* bytes = inlinePath ? path.bytes : path.pointer;
+    if (path.size > 0 && !inlinePath &&
+        (path.size > std::numeric_limits<std::size_t>::max() ||
+         !GuestReadable_nid_no_patch(bytes, static_cast<std::size_t>(path.size))))
+        throw std::invalid_argument("JPEG dimensions: unreadable guest path");
+
+    std::string text;
+    try {
+        text.resize(static_cast<std::size_t>(path.size));
+    } catch (const std::length_error&) {
+        throw std::bad_alloc();
+    }
     if (!text.empty() && !GuestCopyIn_nid_no_patch(text.data(), bytes, text.size()))
         throw std::invalid_argument("JPEG dimensions: unreadable guest path");
     return text;

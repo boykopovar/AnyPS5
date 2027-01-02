@@ -1,6 +1,10 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/src/LengthValue.hpp"
+#include "prx/libSceNKWebKit/src/ProgramLength.hpp"
+#include "prx/libSceNKWebKit/tests/DumpedText.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -15,13 +19,11 @@
 #include <unistd.h>
 #endif
 
-#include "../src/WtfTextAbi.hpp"
-
 namespace {
 
+using NKWebKit::Transforms::BlendingContext616;
+using NKWebKit::Transforms::CompositeOperation;
 using NKWebKit::WtfAbi::LegacyTextStream;
-using NKWebKit::WtfAbi::String;
-using NKWebKit::WtfAbi::StringBuilder;
 using NKWebKit::WtfAbi::TextStream;
 using WebCore::Length;
 using WebCore::LengthType;
@@ -53,31 +55,50 @@ template<typename Function> bool ThrowsNotImplemented(Function function) {
     return false;
 }
 
-using Create3 = WebCore::TransformOperationRef (APS5_VABI*)(const Length&, const Length&, const Length&, OpType);
-using Create2 = WebCore::TransformOperationRef (APS5_VABI*)(const Length&, const Length&, OpType);
+template<typename... TArguments>
+struct Returning {
+    using Function = WebCore::TransformOperation** APS5_VABI(WebCore::TransformOperation**, TArguments...);
+
+    Function* function;
+
+    WebCore::TransformOperationRef operator()(TArguments... arguments) const {
+        WebCore::TransformOperationRef result;
+        Require(function(&result.m_ptr, arguments...) == &result.m_ptr);
+        return result;
+    }
+};
+
+template<typename TFunction>
+TFunction* Slot(const WebCore::TransformOperation* operation, std::size_t index) {
+    return reinterpret_cast<TFunction*>(static_cast<void* const*>(operation->m_vptr)[index]);
+}
+
+template<typename TReturning>
+TReturning ReturningSlot(const WebCore::TransformOperation* operation, std::size_t index) {
+    return {Slot<typename TReturning::Function>(operation, index)};
+}
+
+using Create3 = Returning<const Length&, const Length&, const Length&, OpType>;
+using Create2 = Returning<const Length&, const Length&, OpType>;
 using Ctor3 = void (APS5_VABI*)(WebCore::TranslateTransformOperation*, const Length&, const Length&, const Length&, OpType);
 
-constexpr Create3 CreateFixed = _ZN7WebCore27TranslateTransformOperation6createERKNS_6LengthES3_S3_NS_18TransformOperation13OperationTypeE;
-constexpr Create2 CreateXY = _ZN7WebCore27TranslateTransformOperation6createERKNS_6LengthES3_NS_18TransformOperation13OperationTypeE;
+constexpr Create3 CreateFixed{_ZN7WebCore27TranslateTransformOperation6createERKNS_6LengthES3_S3_NS_18TransformOperation13OperationTypeE};
+constexpr Create2 CreateXY{_ZN7WebCore27TranslateTransformOperation6createERKNS_6LengthES3_NS_18TransformOperation13OperationTypeE};
 constexpr Ctor3 Construct = _ZN7WebCore27TranslateTransformOperationC1ERKNS_6LengthES3_S3_NS_18TransformOperation13OperationTypeE;
 
 using Dtor = void (APS5_VABI*)(WebCore::TranslateTransformOperation*);
-using GetLength = Length (APS5_VABI*)(const WebCore::TranslateTransformOperation*);
-using GetFloat = float (APS5_VABI*)(const WebCore::TranslateTransformOperation*, const WebCore::FloatSize&);
+using GetFloat = double (APS5_VABI*)(const WebCore::TranslateTransformOperation*, const WebCore::FloatSize&);
 using IsBool = bool (APS5_VABI*)(const WebCore::TranslateTransformOperation*);
 using Apply = bool (APS5_VABI*)(const WebCore::TranslateTransformOperation*, WebCore::TransformationMatrix&, const WebCore::FloatSize&);
 using Dump = void (APS5_VABI*)(const WebCore::TranslateTransformOperation*, TextStream&);
 using Equal = bool (APS5_VABI*)(const WebCore::TranslateTransformOperation*, const WebCore::TransformOperation&);
 using EqualPointer = bool (APS5_VABI*)(const WebCore::TranslateTransformOperation*, const WebCore::TransformOperation*);
-using Blend = WebCore::TransformOperationRef (APS5_VABI*)(WebCore::TranslateTransformOperation*, const WebCore::TransformOperation*, double, bool);
-using Clone = WebCore::TransformOperationRef (APS5_VABI*)(const WebCore::TranslateTransformOperation*);
+using Blend = Returning<WebCore::TranslateTransformOperation*, const WebCore::TransformOperation*, double, bool>;
+using Clone = Returning<const WebCore::TranslateTransformOperation*>;
 
 constexpr Dtor D0 = _ZN7WebCore27TranslateTransformOperationD0Ev;
 constexpr Dtor D1 = _ZN7WebCore27TranslateTransformOperationD1Ev;
 constexpr Dtor D2 = _ZN7WebCore27TranslateTransformOperationD2Ev;
-constexpr GetLength GetX = _ZNK7WebCore27TranslateTransformOperation1xEv;
-constexpr GetLength GetY = _ZNK7WebCore27TranslateTransformOperation1yEv;
-constexpr GetLength GetZ = _ZNK7WebCore27TranslateTransformOperation1zEv;
 constexpr GetFloat GetXSize = _ZNK7WebCore27TranslateTransformOperation1xERKNS_9FloatSizeE;
 constexpr GetFloat GetYSize = _ZNK7WebCore27TranslateTransformOperation1yERKNS_9FloatSizeE;
 constexpr GetFloat GetZSize = _ZNK7WebCore27TranslateTransformOperation1zERKNS_9FloatSizeE;
@@ -86,11 +107,27 @@ constexpr IsBool IsRepresentableIn2D = _ZNK7WebCore27TranslateTransformOperation
 constexpr Apply ApplyOp = _ZNK7WebCore27TranslateTransformOperation5applyERNS_20TransformationMatrixERKNS_9FloatSizeE;
 constexpr Dump DumpOp = _ZNK7WebCore27TranslateTransformOperation4dumpERN3WTF10TextStreamE;
 constexpr Equal EqualOp = _ZNK7WebCore27TranslateTransformOperationeqERKNS_18TransformOperationE;
-constexpr Blend BlendOp = _ZN7WebCore27TranslateTransformOperation5blendEPKNS_18TransformOperationEdb;
-constexpr Clone CloneOp = _ZNK7WebCore27TranslateTransformOperation5cloneEv;
+constexpr Blend BlendOp{_ZN7WebCore27TranslateTransformOperation5blendEPKNS_18TransformOperationEdb};
+constexpr Clone CloneOp{_ZNK7WebCore27TranslateTransformOperation5cloneEv};
+
+template<auto Getter>
+Length GetLength(const WebCore::TranslateTransformOperation* self) {
+    Length result;
+    Require(Getter(&result, self) == &result);
+    return result;
+}
+
+constexpr auto* GetX = &GetLength<_ZNK7WebCore27TranslateTransformOperation1xEv>;
+constexpr auto* GetY = &GetLength<_ZNK7WebCore27TranslateTransformOperation1yEv>;
+constexpr auto* GetZ = &GetLength<_ZNK7WebCore27TranslateTransformOperation1zEv>;
 
 bool SameLength(const Length& length, int value, LengthType type) {
     return !length.m_isFloat && length.m_intValue == value && length.type() == type && !length.m_hasQuirk;
+}
+
+bool SameFloatOf(const WebCore::TranslateTransformOperation* operation, float x, float y, float z) {
+    const WebCore::FloatSize box[2];
+    return GetXSize(operation, *box) == x && GetYSize(operation, *box) == y && GetZSize(operation, *box) == z;
 }
 
 bool SameFloatLength(const Length& length, float value, LengthType type) {
@@ -351,39 +388,19 @@ void TestCloneAndEquality() {
     D0(self);
 }
 
-TextStream NewStream() {
-    StringBuilder builder{String()};
-    builder.shouldCrashOnOverflow = true;
-    TextStream stream{builder};
-    stream.formattingFlags = 0;
-    stream.multiLineMode = false;
-    stream.indent = 0;
-    return stream;
-}
-
-std::string Release(TextStream& stream) {
-    String released = _ZN3WTF10TextStream7releaseEv(&stream);
-    std::string result;
-    if (!released.impl) return result;
-    Require(released.impl->hashAndFlags & 4);
-    for (unsigned i = 0; i < released.impl->length; ++i) {
-        result.push_back(static_cast<char>(static_cast<const unsigned char*>(released.impl->data)[i]));
-    }
-    return result;
-}
-
 std::string DumpToString(const WebCore::TranslateTransformOperation* self) {
-    TextStream stream = NewStream();
-    DumpOp(self, stream);
-    Require(stream.formattingFlags == 0);
-    LegacyTextStream legacy{{String()}};
+    const std::string text = DumpedText([&](TextStream& stream) {
+        DumpOp(self, stream);
+        Require(NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V610 || stream.formattingFlags == 0);
+    });
+    LegacyTextStream legacy{{NKWebKit::WtfAbi::String()}};
     legacy.text.shouldCrashOnOverflow = true;
     legacy.text.is8Bit = true;
     auto& legacyStream = reinterpret_cast<TextStream&>(legacy);
     DumpOp(self, legacyStream);
-    Require(legacy.formattingFlags == 0 && legacy.indent == 0 && !legacy.multiLineMode);
-    auto text = Release(stream);
-    Require(Release(legacyStream) == text);
+    Require((NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V610 || legacy.formattingFlags == 0) && legacy.indent == 0 && !legacy.multiLineMode);
+    const NKWebKit::WtfAbi::String released = _ZN3WTF10TextStream7releaseEv(&legacyStream);
+    Require(released.impl && std::string(static_cast<const char*>(released.impl->data), released.impl->length) == text);
     return text;
 }
 
@@ -417,7 +434,7 @@ void TestDump() {
     auto unknownType = CreateFixed(Length{10, LengthType::Fixed}, Length{20, LengthType::Fixed}, Length{0, LengthType::Fixed}, OpType::Translate);
     auto* unknownTypeSelf = static_cast<WebCore::TranslateTransformOperation*>(unknownType.m_ptr);
     unknownTypeSelf->m_type = static_cast<OpType>(200);
-    Require(ThrowsInvalid([&] { DumpToString(unknownTypeSelf); }));
+    Require(DumpToString(unknownTypeSelf) == "(10px, 20px, 0px)");
 
     auto noneType = CreateFixed(Length{10, LengthType::Fixed}, Length{20, LengthType::Fixed}, Length{0, LengthType::Fixed}, OpType::Translate);
     auto* noneTypeSelf = static_cast<WebCore::TranslateTransformOperation*>(noneType.m_ptr);
@@ -617,7 +634,12 @@ void TestBlendFromOperation() {
 
     auto percentFrom = CreateFixed(Length{50, LengthType::Percent}, Length{20, LengthType::Fixed}, Length{30, LengthType::Fixed}, OpType::Translate);
     auto* percentFromSelf = static_cast<WebCore::TranslateTransformOperation*>(percentFrom.m_ptr);
-    Require(ThrowsNotImplemented([&] { BlendOp(toSelf, percentFrom.m_ptr, 0.5, false); }));
+    auto mixed = BlendOp(toSelf, percentFrom.m_ptr, 0.5, false);
+    auto* mixedOp = static_cast<WebCore::TranslateTransformOperation*>(mixed.m_ptr);
+    const Length mixedX = GetX(mixedOp);
+    Require(mixedX.isCalculated() && GetXSize(mixedOp, WebCore::FloatSize{200.0f, 100.0f}) == 50 + toSelf->m_x.m_intValue / 2.0);
+    NKWebKit::Lengths::DerefCalculation(WebCore::FromProgramLength(mixedX).m_calculationValueHandle, __func__);
+    D0(mixedOp);
 
     auto zeroProgress = BlendOp(toSelf, percentFrom.m_ptr, 0.0, false);
     Require(SameLength(static_cast<WebCore::TranslateTransformOperation*>(zeroProgress.m_ptr)->m_x, 50, LengthType::Percent));
@@ -650,12 +672,12 @@ void TestBlendFromOperation() {
 }
 
 void TestSelfOrCopy() {
-    using SelfOrCopy = WebCore::TransformOperationRef (APS5_VABI*)(WebCore::TranslateTransformOperation*, const WebCore::FloatSize&);
+    using SelfOrCopy = Returning<WebCore::TranslateTransformOperation*, const WebCore::FloatSize&>;
     const WebCore::FloatSize borderBox{200.0f, 100.0f};
 
     auto operation = CreateFixed(Length{10, LengthType::Fixed}, Length{25, LengthType::Percent}, Length{5, LengthType::Fixed}, OpType::Translate3D);
     auto* self = static_cast<WebCore::TranslateTransformOperation*>(operation.m_ptr);
-    auto selfOrCopy = reinterpret_cast<SelfOrCopy>(const_cast<void*>(static_cast<const void* const*>(self->m_vptr)[3]));
+    const auto selfOrCopy = ReturningSlot<SelfOrCopy>(self, 3);
     auto same = selfOrCopy(self, borderBox);
     Require(same.m_ptr == self);
     Require(self->m_refCount == 2);
@@ -699,7 +721,7 @@ void TestCalculatedMembers() {
 void TestNullThis() {
     const WebCore::FloatSize borderBox{200.0f, 100.0f};
     WebCore::TransformationMatrix matrix;
-    TextStream stream = NewStream();
+    TextStream stream{};
 
     Require(ThrowsInvalid([&] { GetX(nullptr); }));
     Require(ThrowsInvalid([&] { GetY(nullptr); }));
@@ -737,22 +759,21 @@ void TestVtableSlots() {
     Require(!applySlot(self, matrix, WebCore::FloatSize{200.0f, 100.0f}));
     Require(matrix.m_matrix[3][0] == 10.0 && matrix.m_matrix[3][1] == 20.0);
 
-    using CloneSlot = WebCore::TransformOperationRef (APS5_VABI*)(const WebCore::TranslateTransformOperation*);
-    auto cloneSlot = reinterpret_cast<CloneSlot>(const_cast<void*>(vtable[2]));
+    const auto cloneSlot = ReturningSlot<Clone>(self, 2);
     auto clone = cloneSlot(self);
     Require(clone.m_ptr != nullptr && clone.m_ptr != self);
 
     using DumpSlot = void (APS5_VABI*)(const WebCore::TranslateTransformOperation*, TextStream&);
     auto dumpSlot = reinterpret_cast<DumpSlot>(const_cast<void*>(vtable[11]));
-    TextStream stream = NewStream();
-    dumpSlot(self, stream);
-    Require(Release(stream) == "translate(10px, 20px, 0px)");
+    Require(DumpedText([&](TextStream& stream) { dumpSlot(self, stream); }) == "translate(10px, 20px, 0px)");
 
-    using BlendSlot = WebCore::TransformOperationRef (APS5_VABI*)(WebCore::TranslateTransformOperation*, const WebCore::TransformOperation*, double, bool);
-    auto blendSlot = reinterpret_cast<BlendSlot>(const_cast<void*>(vtable[7]));
-    auto blended = blendSlot(self, nullptr, 0.25, false);
+    using BlendSlot = Returning<WebCore::TranslateTransformOperation*, const WebCore::TransformOperation*, const BlendingContext616&, bool>;
+    const auto blendSlot = ReturningSlot<BlendSlot>(self, 7);
+    auto blended = blendSlot(self, nullptr, {0.25}, false);
     Require(SameFloatLength(static_cast<WebCore::TranslateTransformOperation*>(blended.m_ptr)->m_x, 2.5f, LengthType::Fixed));
     D0(static_cast<WebCore::TranslateTransformOperation*>(blended.m_ptr));
+    Require(ThrowsNotImplemented([&] { blendSlot(self, nullptr, {0.25, false, CompositeOperation::Add}, false); }));
+    Require(ThrowsNotImplemented([&] { blendSlot(self, nullptr, {0.25, false, CompositeOperation::Replace, CompositeOperation::Accumulate, 2}, false); }));
 
     using D0Slot = void (APS5_VABI*)(WebCore::TranslateTransformOperation*);
     auto deletingSlot = reinterpret_cast<D0Slot>(const_cast<void*>(vtable[1]));
@@ -767,6 +788,114 @@ void TestVtableSlots() {
     auto deepVtable = static_cast<const void* const*>(deepSelf->m_vptr);
     Require(reinterpret_cast<PrimitiveType>(const_cast<void*>(deepVtable[8]))(deepSelf) == OpType::Translate3D);
     D0(deepSelf);
+}
+
+Length FixedLengthOf(std::uint32_t version, int value) {
+    unsigned char bytes[8]{};
+    std::memcpy(bytes, &value, sizeof(value));
+    bytes[version < 0x06000000 ? 5 : 4] = 3;
+    Length length;
+    std::memcpy(&length, bytes, sizeof(bytes));
+    return length;
+}
+
+void TestTenSlots(std::uint32_t version, std::uint32_t translate3D) {
+    using namespace NKWebKit::Transforms;
+    ProgramSdkVersion::Set(version);
+    const Length ten = FixedLengthOf(version, 10);
+    const auto type = static_cast<OpType>(translate3D);
+    auto* const self = static_cast<WebCore::TranslateTransformOperation*>(CreateFixed(ten, FixedLengthOf(version, 20), FixedLengthOf(version, 5), type).m_ptr);
+    auto* const flat = static_cast<WebCore::TranslateTransformOperation*>(CreateXY(ten, ten, OpType::Translate).m_ptr);
+    using Self = const WebCore::TransformOperation;
+    Require(self->m_type == type && !Slot<bool APS5_VABI(Self*)>(self, 4)(self) && !Slot<bool APS5_VABI(Self*)>(self, 7)(self));
+    Require(!Slot<bool APS5_VABI(Self*)>(self, 8)(self) && Slot<bool APS5_VABI(Self*)>(flat, 8)(flat));
+    WebCore::TransformationMatrix matrix;
+    const WebCore::FloatSize box[2];
+    Require(!Slot<bool APS5_VABI(Self*, WebCore::TransformationMatrix&, const WebCore::FloatSize&)>(self, 5)(self, matrix, *box) && matrix.m_matrix[3][2] == 5);
+    auto* const copy = static_cast<WebCore::TranslateTransformOperation*>(ReturningSlot<Clone>(self, 2)(self).m_ptr);
+    Require(copy != self && copy->m_vptr == self->m_vptr && Slot<bool APS5_VABI(Self*, Self&)>(self, 3)(self, *copy));
+    Require(DumpedText([&](TextStream& stream) { Slot<void APS5_VABI(Self*, TextStream&)>(self, 9)(self, stream); }) == "translate3d(10px, 20px, 5px)");
+
+    using BlendFrom6 = Returning<WebCore::TranslateTransformOperation*, Self*, const BlendingContext&, bool>;
+    const auto blend = [&](WebCore::TranslateTransformOperation* to, Self* from, double progress) {
+        const BlendingContext context{progress};
+        return version < 0x06000000 ? ReturningSlot<Blend>(to, 6)(to, from, progress, false).m_ptr : ReturningSlot<BlendFrom6>(to, 6)(to, from, context, false).m_ptr;
+    };
+    auto* const quarter = static_cast<WebCore::TranslateTransformOperation*>(blend(self, nullptr, 0.25));
+    Require(quarter->m_type == type && SameFloatOf(quarter, 2.5f, 5, 1.25f));
+    Require(blend(self, flat, 0.25) == self && self->m_refCount == 2 && BlendOp(self, flat, 0.25, false).m_ptr == self);
+    for (auto* item : {self, flat, copy, quarter}) Slot<void APS5_VABI(WebCore::TransformOperation*)>(item, 1)(item);
+
+    const auto rotate = static_cast<OpType>(6);
+    WebCore::TranslateTransformOperation storage;
+    Construct(&storage, ten, ten, ten, rotate);
+    Require(storage.m_type == rotate && storage.m_refCount == 1);
+}
+
+void TestLengthsBefore6() {
+    ProgramSdkVersion::Set(0x05000000);
+    const unsigned char undefinedWithQuirk[8] = {0, 0, 0, 0, 1, 11, 0, 0};
+    const unsigned char half[8] = {0, 0, 0, 0x3F, 0, 3, 1, 0};
+    Length first;
+    Length second;
+    std::memcpy(&first, undefinedWithQuirk, 8);
+    std::memcpy(&second, half, 8);
+    auto* const self = static_cast<WebCore::TranslateTransformOperation*>(CreateXY(first, second, OpType::Translate).m_ptr);
+    const Length x = GetX(self);
+    const Length y = GetY(self);
+    Require(!std::memcmp(&x, undefinedWithQuirk, 7) && !std::memcmp(&y, half, 7) && !std::memcmp(&self->m_x, undefinedWithQuirk, 7));
+    Require(GetYSize(self, WebCore::FloatSize{}) == 0.5 && DumpToString(self) == "translate(undefined has-quirk, 0.50px, 0px)");
+    D0(self);
+}
+
+Length LengthBefore6(float value, std::uint8_t type, bool hasQuirk = false) {
+    unsigned char bytes[8]{};
+    std::memcpy(bytes, &value, sizeof(value));
+    bytes[4] = hasQuirk;
+    bytes[5] = type;
+    bytes[6] = 1;
+    Length length;
+    std::memcpy(&length, bytes, sizeof(bytes));
+    return length;
+}
+
+void TestBlendBefore6() {
+    ProgramSdkVersion::Set(0x05000000);
+    constexpr std::uint8_t percent = 2;
+    constexpr std::uint8_t fixed = 3;
+    constexpr std::uint8_t minContent = 6;
+    constexpr std::uint8_t undefined = 11;
+    const Length zero = LengthBefore6(0, fixed);
+    const auto blended = [&](const Length& from, const Length& to, double progress, bool blendToIdentity = false) {
+        auto* const source = static_cast<WebCore::TranslateTransformOperation*>(CreateXY(from, zero, OpType::Translate).m_ptr);
+        auto* const target = static_cast<WebCore::TranslateTransformOperation*>(CreateXY(to, zero, OpType::Translate).m_ptr);
+        auto* const byExport = static_cast<WebCore::TranslateTransformOperation*>(BlendOp(target, source, progress, blendToIdentity).m_ptr);
+        auto* const bySlot = static_cast<WebCore::TranslateTransformOperation*>(ReturningSlot<Blend>(target, 6)(target, source, progress, blendToIdentity).m_ptr);
+        const std::string text = DumpToString(byExport);
+        Require(DumpToString(bySlot) == text);
+        for (auto* operation : {source, target, byExport, bySlot}) D0(operation);
+        return text;
+    };
+    const Length ten = LengthBefore6(10, fixed);
+    const Length thirty = LengthBefore6(30, fixed);
+    const Length forty = LengthBefore6(40, percent);
+    Require(blended(ten, LengthBefore6(0, percent), 0.5) == "translate(5px, 0px, 0px)");
+    Require(blended(thirty, forty, 1.1) == "translate(40%, 0px, 0px)" && blended(thirty, forty, -0.1) == "translate(30px, 0px, 0px)");
+    Require(blended(thirty, forty, 0.5) == "translate(calc(blend(30px, 40%, 0.50)), 0px, 0px)");
+    Require(blended(LengthBefore6(0, undefined), ten, 0.2) == "translate(10px, 0px, 0px)" && blended(ten, LengthBefore6(0, undefined), 0.2) == "translate(undefined, 0px, 0px)");
+    Require(blended(LengthBefore6(10, fixed, true), LengthBefore6(20, fixed), 0) == "translate(10px, 0px, 0px)");
+    Require(blended(LengthBefore6(5, minContent), ten, 0.5) == "translate(calc(blend(min-content 5, 10px, 0.50)), 0px, 0px)");
+    Require(blended(zero, forty, 0.75, true) == "translate(10%, 0px, 0px)");
+
+    auto* const from = static_cast<WebCore::TranslateTransformOperation*>(CreateXY(thirty, zero, OpType::Translate).m_ptr);
+    auto* const to = static_cast<WebCore::TranslateTransformOperation*>(CreateXY(forty, zero, OpType::Translate).m_ptr);
+    auto* const mixed = static_cast<WebCore::TranslateTransformOperation*>(BlendOp(to, from, 0.5, false).m_ptr);
+    auto* const again = static_cast<WebCore::TranslateTransformOperation*>(BlendOp(from, mixed, 0, false).m_ptr);
+    auto* const last = static_cast<WebCore::TranslateTransformOperation*>(BlendOp(from, mixed, 1, false).m_ptr);
+    Require(GetXSize(mixed, WebCore::FloatSize{200, 0}) == 55 && EqualOp(mixed, *again) && DumpToString(last) == "translate(30px, 0px, 0px)");
+    auto* const deep = static_cast<WebCore::TranslateTransformOperation*>(CreateFixed(zero, zero, LengthBefore6(0, 0), OpType::Translate).m_ptr);
+    Require(IsRepresentableIn2D(deep));
+    for (auto* operation : {from, to, mixed, again, last, deep}) D0(operation);
 }
 
 struct GuardedPages {
@@ -839,7 +968,7 @@ void TestGuestPointers() {
     const Length twenty{20, LengthType::Fixed};
     const WebCore::FloatSize box{100.0f, 50.0f};
     WebCore::TransformationMatrix matrix;
-    TextStream stream = NewStream();
+    TextStream stream{};
 
     auto created = CreateFixed(ten, twenty, Length{5, LengthType::Fixed}, OpType::Translate3D);
     auto* valid = static_cast<WebCore::TranslateTransformOperation*>(created.m_ptr);
@@ -885,6 +1014,7 @@ void TestGuestPointers() {
 }  // namespace
 
 int main() {
+    ProgramSdkVersion::Set(0x09000000);
     TestConstructors();
     TestCreate();
     TestFloatGetters();
@@ -900,5 +1030,9 @@ int main() {
     TestNullThis();
     TestVtableSlots();
     TestGuestPointers();
+    TestTenSlots(0x08000000, 14);
+    TestTenSlots(0x05000000, 14);
+    TestLengthsBefore6();
+    TestBlendBefore6();
     return 0;
 }

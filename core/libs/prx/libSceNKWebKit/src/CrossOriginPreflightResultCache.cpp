@@ -178,6 +178,7 @@
 #include "prx/libSceNKWebKit/include/CrossOriginPreflightExports.hpp"
 #include "prx/libSceNKWebKit/include/ResourceResponseExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
+#include "prx/libSceNKWebKit/src/CrossOriginSafeRange.hpp"
 #include "prx/libSceIcu/Properties.hpp"
 #include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 
@@ -203,6 +204,7 @@ namespace {
 using NKWebKit::HttpAbi::HeaderVector;
 using NKWebKit::HttpAbi::HTTPHeaderMap;
 using NKWebKit::HttpAbi::HTTPHeaderName;
+using NKWebKit::HttpAbi::ProgramHeaderName;
 using NKWebKit::PreflightCache::Creation;
 using NKWebKit::PreflightCache::Item;
 using NKWebKit::WebCoreAbi::CrossOriginPreflightResultCache;
@@ -221,11 +223,12 @@ constexpr std::int32_t kWhiteSpaceNeutral = 9;
 constexpr std::size_t kHashTableMetadataFields = 4;
 constexpr std::size_t kHashTableSizeField = 3;
 constexpr unsigned kStringImplFlag8Bit = 4u;
+constexpr unsigned kStringImplFlagAtom = 16u;
+constexpr unsigned kStringImplFlagSymbol = 32u;
 constexpr unsigned kStringImplBufferOwnershipMask = 3u;
 constexpr unsigned kStringImplBufferExternal = 1u;
 constexpr unsigned kStringImplBufferSubstring = 2u;
 constexpr unsigned kStringImplBufferOwned = 3u;
-constexpr unsigned kStringImplTerminatingFlagsMask = 48u;
 constexpr std::size_t kSubstringHeaderBytes = 24u + sizeof(StringImpl*);
 
 struct PlannedRelease {
@@ -396,9 +399,14 @@ void PlanRelease(StringImpl* impl, const char* function, std::vector<PlannedRele
         return;
     }
     const unsigned flags = planned[index].hashAndFlags;
-    if ((flags & kStringImplTerminatingFlagsMask) != 0u || (flags & kStringImplBufferOwnershipMask) == kStringImplBufferOwned)
+    if ((flags & kStringImplFlagSymbol) != 0u || (flags & kStringImplBufferOwnershipMask) == kStringImplBufferOwned)
         NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
     RequireAllocation(impl, sizeof(StringImpl), function);
+    if ((flags & kStringImplFlagAtom) != 0u) {
+        StringImpl header{};
+        std::size_t byteLength = 0;
+        ValidateAndMeasureGuestString(impl, function, header, byteLength);
+    }
     if ((flags & kStringImplBufferOwnershipMask) == kStringImplBufferExternal) {
         const StringImpl header = ReadGuestValue<StringImpl>(impl, function);
         if (header.data) {
@@ -656,6 +664,9 @@ bool IsCrossOriginSafeRequestHeaderValue(HTTPHeaderName name, std::u16string_vie
     case HTTPHeaderName::ContentType:
         if (ContainsCORSUnsafeRequestHeaderBytes(value) || !IsFormContentType(value)) return false;
         break;
+    case HTTPHeaderName::Range:
+        if (!NKWebKit::HttpAbi::IsCrossOriginSafeRange(value)) return false;
+        break;
     default:
         return false;
     }
@@ -726,10 +737,10 @@ std::optional<String> ValidateCrossOriginHeaders(const Item& item, const HTTPHea
     Validate(requestHeaders.uncommon);
     for (unsigned index = 0; index < requestHeaders.common.size; ++index) {
         const auto& header = requestHeaders.common.buffer[index];
-        const auto nameIndex = static_cast<std::size_t>(static_cast<std::uint32_t>(header.key));
-        if (nameIndex >= NKWebKit::HttpAbi::headerNames.size()) throw std::invalid_argument("unknown WebCore::HTTPHeaderName in a WebCore::HTTPHeaderMap");
-        if (IsCrossOriginSafeRequestHeader(header.key, header.value)) continue;
-        const std::string_view name(NKWebKit::HttpAbi::headerNames[nameIndex]);
+        const auto known = header.key.Name();
+        if (!known) throw std::invalid_argument("unknown WebCore::HTTPHeaderName in a WebCore::HTTPHeaderMap");
+        if (IsCrossOriginSafeRequestHeader(*known, header.value)) continue;
+        const std::string_view name(NKWebKit::HttpAbi::headerNames[static_cast<std::size_t>(*known)]);
         if (!validWildcard && !ContainsCommonHeaderSorted(item.headers, name))
             return String(_ZN3WTF10StringImpl6createEPKhj(reinterpret_cast<const unsigned char*>(name.data()), static_cast<unsigned>(name.size())));
     }
@@ -799,8 +810,7 @@ bool AllowsRequestFromCopied(
     for (std::size_t i = 0; i < commonCount; ++i) {
         const auto& header = commonHeaders[i];
         if (IsCrossOriginSafeRequestHeaderValue(header.key, arena.View(header.valueOffset, header.valueLength))) continue;
-        const auto nameIndex = static_cast<std::size_t>(static_cast<std::uint32_t>(header.key));
-        const std::string_view name(NKWebKit::HttpAbi::headerNames[nameIndex]);
+        const std::string_view name(NKWebKit::HttpAbi::headerNames[static_cast<std::size_t>(header.key)]);
         if (!validWildcard && !ContainsCommonHeaderSorted(item.headers, name)) return false;
     }
     for (std::size_t i = 0; i < uncommonCount; ++i) {
@@ -916,10 +926,10 @@ String NKWebKit::PreflightCache::UnsafeRequestHeaderNames(const HTTPHeaderMap& r
     std::vector<String> names;
     for (unsigned index = 0; index < requestHeaders.common.size; ++index) {
         const auto& header = requestHeaders.common.buffer[index];
-        const auto nameIndex = static_cast<std::size_t>(static_cast<std::uint32_t>(header.key));
-        if (nameIndex >= NKWebKit::HttpAbi::headerNames.size()) throw std::invalid_argument("unknown WebCore::HTTPHeaderName in a WebCore::HTTPHeaderMap");
-        if (IsCrossOriginSafeRequestHeader(header.key, header.value)) continue;
-        const std::string_view name(NKWebKit::HttpAbi::headerNames[nameIndex]);
+        const auto known = header.key.Name();
+        if (!known) throw std::invalid_argument("unknown WebCore::HTTPHeaderName in a WebCore::HTTPHeaderMap");
+        if (IsCrossOriginSafeRequestHeader(*known, header.value)) continue;
+        const std::string_view name(NKWebKit::HttpAbi::headerNames[static_cast<std::size_t>(*known)]);
         const String key(_ZN3WTF10StringImpl6createEPKhj(reinterpret_cast<const unsigned char*>(name.data()), static_cast<unsigned>(name.size())));
         names.push_back(LowerASCIIString(key));
     }
@@ -1062,15 +1072,15 @@ bool APS5_VABI _ZN7WebCore31CrossOriginPreflightResultCache16canSkipPreflightERK
                         NotImplementedAt_nid_no_patch(caller, __FILE__, __LINE__);
                     for (unsigned index = 0; index < headersLocal.common.size; ++index) {
                         const unsigned char* base = raw + static_cast<std::size_t>(index) * sizeof(NKWebKit::HttpAbi::CommonHeader);
-                        HTTPHeaderName key{};
+                        ProgramHeaderName key{};
                         StringImpl* valueImpl = nullptr;
                         std::memcpy(&key, base + offsetof(NKWebKit::HttpAbi::CommonHeader, key), sizeof(key));
                         std::memcpy(&valueImpl, base + offsetof(NKWebKit::HttpAbi::CommonHeader, value), sizeof(valueImpl));
-                        const auto nameIndex = static_cast<std::size_t>(static_cast<std::uint32_t>(key));
-                        if (nameIndex >= NKWebKit::HttpAbi::headerNames.size())
+                        const auto known = key.Name();
+                        if (!known)
                             throw std::invalid_argument("unknown WebCore::HTTPHeaderName in a WebCore::HTTPHeaderMap");
                         const auto [offset, len] = arena.AppendGuest(valueImpl, caller);
-                        commonPtr[index] = {key, offset, len};
+                        commonPtr[index] = {*known, offset, len};
                     }
                 }
 

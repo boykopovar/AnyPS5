@@ -124,6 +124,40 @@ static void WriteMxcsr(std::uint32_t mxcsr) {
 #endif
 
 #if defined(__x86_64__) || defined(__i386__)
+static void CheckFloat(const std::string& text, std::uint32_t expected, int error) {
+    const std::string input = text + "!";
+    const std::u16string wide(input.begin(), input.end());
+    char* end = nullptr;
+    char16_t* wideEnd = nullptr;
+    errno = 7;
+    const auto bits = std::bit_cast<std::uint32_t>(strtof_nid_postfix(input.c_str(), &end));
+    Require(bits == expected && errno == error && end == input.c_str() + text.size(), "strtof subnormal result, errno and end");
+    errno = 7;
+    const auto wideBits = std::bit_cast<std::uint32_t>(wcstof_nid_postfix(wide.c_str(), &wideEnd));
+    Require(wideBits == expected && errno == error && wideEnd == wide.c_str() + text.size(), "wcstof subnormal result, errno and end");
+}
+
+static void CheckFloatModes() {
+    const std::uint32_t saved = ReadMxcsr();
+    const std::string minimum = "1.40129846432481707092372958328991613128026194187651577175706828388979108268586060148663818836212158203125e-45";
+    for (const auto mode : {0x1f80u, 0x1fc0u, 0x9f80u, 0x9fc0u}) {
+        WriteMxcsr(mode);
+        CheckFloat(minimum, 1, 7);
+        CheckFloat("-" + minimum, 0x80000001u, 7);
+        CheckFloat("1e-40", 0x116c2u, ERANGE);
+        CheckFloat("0x1p-149", 1, 7);
+        CheckFloat("-0x1p-149", 0x80000001u, 7);
+        CheckFloat("0x1.000001p-149", 1, 7);
+        CheckFloat("0x1.8p-150", 1, ERANGE);
+        CheckFloat("0x1.8p-149", 2, 7);
+        CheckFloat("-0x1p-150", 0x80000000u, ERANGE);
+        CheckFloat("0x1p-126", 0x00800000u, 7);
+        CheckFloat("-0.0", 0x80000000u, 7);
+        Require((ReadMxcsr() & ~0x3fu) == mode, "float parsing changed MXCSR control bits");
+    }
+    WriteMxcsr(saved);
+}
+
 static void CheckFlushToZero() {
     const std::uint32_t saved = ReadMxcsr();
     WriteMxcsr(0x9fc0);
@@ -137,7 +171,26 @@ static void CheckFlushToZero() {
 }
 #endif
 
+static void CheckNanStatus() {
+    constexpr std::uint64_t Expected = 0xfff8000000000123ull;
+    const char* text = "-nan(123)!";
+    const char16_t* wide = u"-nan(123)!";
+    char* end = nullptr;
+    char16_t* wideEnd = nullptr;
+    std::feclearexcept(FE_ALL_EXCEPT);
+    errno = 7;
+    Require(std::bit_cast<std::uint64_t>(strtod_nid_postfix(text, &end)) == Expected && end == text + 9 && errno == 7, "strtod NaN payload and end");
+    Require(std::fetestexcept(FE_ALL_EXCEPT) == 0, "strtod raised an exception on a quiet NaN");
+    Require(std::bit_cast<std::uint64_t>(wcstod_nid_postfix(wide, &wideEnd)) == Expected && wideEnd == wide + 9 && errno == 7, "wcstod NaN payload and end");
+    Require(std::fetestexcept(FE_ALL_EXCEPT) == 0, "wcstod raised an exception on a quiet NaN");
+    std::feraiseexcept(FE_DIVBYZERO);
+    Require(std::bit_cast<std::uint64_t>(atof_nid_postfix("NaN")) == 0x7ff8000000000000ull && errno == 7, "atof quiet NaN");
+    Require(std::fetestexcept(FE_ALL_EXCEPT) == FE_DIVBYZERO, "atof changed existing exceptions on a quiet NaN");
+    std::feclearexcept(FE_ALL_EXCEPT);
+}
+
 int main() {
+    CheckNanStatus();
     const std::string exact = ExactSmallestSubnormalDecimal();
     Check("1e-310", std::bit_cast<std::uint64_t>(1e-310), ERANGE, "inexact decimal subnormal errno");
     Check("4.9e-324", 1, ERANGE, "smallest inexact decimal subnormal errno");
@@ -151,6 +204,7 @@ int main() {
     CheckHexadecimalExponentSaturation();
     CheckLongHexadecimalDigitRuns();
 #if defined(__x86_64__) || defined(__i386__)
+    CheckFloatModes();
     CheckFlushToZero();
 #endif
 }

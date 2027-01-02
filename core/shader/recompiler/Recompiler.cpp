@@ -17,6 +17,7 @@
 #include "CompiledVariant.hpp"
 #include "VertexInputSpecialization.hpp"
 #include "FragmentOutputSpecialization.hpp"
+#include "SpirvBackend/SpirvBufferFormat.hpp"
 #include "SpirvBackend/SpirvSpecialization.hpp"
 #include <spirv/unified1/spirv.hpp>
 #include "SpirvBackend/SpirvAnalysis.hpp"
@@ -154,7 +155,7 @@ RdnaProgram DecodeStageProgram(ShaderStageKind stage, std::span<const std::uint3
         program.instructions.erase(std::next(end), program.instructions.end());
         return program;
     }
-    if (stage != ShaderStageKind::Local) return RdnaInstructionDecoder{}.Decode(code);
+    if (stage != ShaderStageKind::Local || GcnGuestShaders()) return RdnaInstructionDecoder{}.Decode(code);
     auto program = DecodeRdnaFrontProgram(code);
     program.instructions.back() = DecodeRdnaInstruction(program.instructions.back().programCounter, EndProgram, 0u);
     return program;
@@ -332,7 +333,7 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request) {
     return PrepareResourceProgram(request, nullptr);
 }
 
-IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparationContext* preparation) {
+IrProgram BuildResourceProgram(const RecompileRequest& request, ShaderPreparationContext* preparation, bool bufferLoadsIgnorePrevious) {
     const ScopedRequestGcnOverride gcnOverride(request.gcnGuestShaders);
     frontEndBuilds.fetch_add(1, std::memory_order_relaxed);
     ShaderPreparationContext local;
@@ -369,9 +370,10 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparat
     translateOptions.nativeFloat16 = supports(spv::CapabilityFloat16) && supports(spv::CapabilityRoundingModeRTE) && supports(spv::CapabilityDenormPreserve);
     translateOptions.interpolationFunctions = supports(spv::CapabilityInterpolationFunction);
     translateOptions.hostInterpolationOffsets = hostInterpolationFirst || !request.target.fragmentBarycentricBuiltins;
-    translateOptions.nativeFloat16Fma = translateOptions.nativeFloat16 && (supports(spv::CapabilityFMAKHR) || request.target.float16FusedFma);
+    translateOptions.nativeFloat16Fma = translateOptions.nativeFloat16 && ((supports(spv::CapabilityFMAKHR) && request.target.fmaFloat16) || request.target.float16FusedFma);
     translateOptions.float16HostNans = translateOptions.nativeFloat16 && request.target.float16HostNans;
     translateOptions.nativeInteger16 = supports(spv::CapabilityInt16);
+    translateOptions.bufferLoadsIgnorePrevious = bufferLoadsIgnorePrevious;
     translateOptions.floatMode = request.context.floatMode;
     translateOptions.float32FlushToZero = HardwareFloat32Flush(request);
     translateOptions.float32FlushDeclared = supports(spv::CapabilityDenormFlushToZero);
@@ -624,6 +626,16 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparat
     ResourceMaterializer::MarkNarrowImageAtomics(program, !narrowImageAtomicsDisabled && supports(spv::CapabilityStorageImageReadWithoutFormat) && supports(spv::CapabilityStorageImageWriteWithoutFormat));
 
     return program;
+}
+
+IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparationContext* preparation) {
+    ShaderPreparationContext local;
+    auto& context = preparation != nullptr ? *preparation : local;
+    try {
+        return BuildResourceProgram(request, &context, false);
+    } catch (const TessellationRefusal&) {
+        return BuildResourceProgram(request, &context, true);
+    }
 }
 
 // A materialized result of one variant over one snapshot (Recompile(request, capture)): the
@@ -1109,10 +1121,12 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     constexpr BindingAllocator bindingAllocator;
     bool registration = request.target.registrationModules && request.shader.stage == ShaderStage::Fragment;
     program.Metadata().bindingLayoutComplete = false;
-    const bool stencilReplay = request.shader.stage == ShaderStage::Fragment && std::ranges::any_of(program.Info().outputs, [](const StageOutput& output) { return output.kind == StageOutputKind::StencilRef; }) && std::ranges::find(request.target.supportedCapabilities, static_cast<std::uint32_t>(spv::CapabilityStencilExportEXT)) == request.target.supportedCapabilities.end();
+    const auto stencilMode = SelectStencilExportMode(program, request.target.supportedCapabilities, inputInfo.pixel != nullptr && inputInfo.pixel->psStencilOperationValueExport, inputInfo.pixel != nullptr && inputInfo.pixel->psEarlyZ, inputInfo.pixel != nullptr && inputInfo.pixel->psOrderedPixelShader);
+    const bool stencilReplay = stencilMode == StencilExportMode::Replay;
     const bool imageState = !request.graphics || !request.graphics->specializedImageSelectors;
     const bool quadPixelMask = request.shader.stage == ShaderStage::Fragment && request.context.pixel && request.context.pixel->RuntimeQuadPixelMask();
-    auto bindings = bindingAllocator.Allocate(program, request.layout, registration, stencilReplay, true, quadPixelMask, imageState);
+    const bool bindlessTables = BindlessLowering(request) && ResourceMaterializer::AllBindlessImageTables(program.Info(), program.Resources().stage);
+    auto bindings = bindingAllocator.Allocate(program, request.layout, registration, stencilReplay, true, quadPixelMask, imageState, bindlessTables);
     const bool usesBindlessHeap = BindlessLowering(request) && ResourceMaterializer::UsesBindlessImages(program.Info(), program.Resources().stage);
     const auto fitsDescriptorLimits = [&] {
         const bool compute = program.Resources().stage == IrShaderStage::Compute;
@@ -1132,7 +1146,7 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
             static std::set<std::uint64_t> logged;
             if (std::lock_guard lock(mutex); logged.insert(request.shader.codeAddress).second) std::fprintf(stderr, "[runtime-descriptor-fields] 0x%llx specializes its image and sampler heaps: %s\n", static_cast<unsigned long long>(request.shader.codeAddress), refusal);
             program.Metadata().bindingLayoutComplete = false;
-            bindings = bindingAllocator.Allocate(program, request.layout, false, stencilReplay, false, quadPixelMask, imageState);
+            bindings = bindingAllocator.Allocate(program, request.layout, false, stencilReplay, false, quadPixelMask, imageState, bindlessTables);
         }
         if (usesBindlessHeap && request.target.descriptorLimits && !fitsDescriptorLimits()) {
             throw std::runtime_error("the bindless heap layout exceeds a descriptor limit of the device");
@@ -1148,6 +1162,7 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     targetOptions.supportedCapabilities = request.target.supportedCapabilities;
     targetOptions.supportedExtensions = request.target.supportedExtensions;
     targetOptions.nonConstantImageOffsets = request.target.nonConstantImageOffsets;
+    targetOptions.texelOffsetLimits = request.target.texelOffsetLimits;
     targetOptions.shaderImageMinLod = request.target.shaderImageMinLod;
     targetOptions.narrowSubgroupClock = request.target.narrowSubgroupClock;
     targetOptions.float64DenormPreserve = request.target.float64DenormPreserve;
@@ -1159,7 +1174,7 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     targetOptions.spannedWaves = request.target.spannedWaves;
     targetOptions.maxWorkgroupSize = request.target.maxWorkgroupSize;
     targetOptions.maxWorkgroupInvocations = request.target.maxWorkgroupInvocations;
-    targetOptions.maxWorkgroupSharedMemoryBytes = request.target.maxWorkgroupSharedMemoryBytes;
+    targetOptions.maxWorkgroupSharedMemoryBytes = request.shader.stage == ShaderStage::Mesh && request.target.mesh.has_value() ? request.target.mesh->maxSharedMemoryBytes : request.target.maxWorkgroupSharedMemoryBytes;
     targetOptions.spannedAnySubgroup = request.target.spannedAnySubgroup;
     targetOptions.windowSelects = request.target.windowSelects;
     targetOptions.splitWaveGroups = request.target.splitWaveGroups;
@@ -1168,9 +1183,12 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     targetOptions.float32FlushToZero = HardwareFloat32Flush(request);
     targetOptions.float32DenormPreserve = request.target.float32DenormPreserve;
     targetOptions.fusedExactArithmetic = request.target.fusedExactArithmetic;
+    targetOptions.fmaFloat16 = request.target.fmaFloat16;
+    targetOptions.fmaFloat32 = request.target.fmaFloat32;
     targetOptions.largePixelFunctionLdsBuffer = request.target.largePixelFunctionLdsBuffer;
     targetOptions.pixelFunctionStorageDwords = request.target.pixelFunctionStorageDwords;
     targetOptions.meshBarycentricPixel = request.shader.stage == ShaderStage::Fragment && request.graphics && request.graphics->mesh;
+    if (request.shader.stage == ShaderStage::Mesh && request.graphics) targetOptions.meshLayerLocation = request.graphics->meshLayerLocation;
     if (request.shader.stage == ShaderStage::Mesh && request.graphics && request.graphics->meshBarycentrics) {
         const auto& paired = *request.graphics->meshBarycentrics;
         const auto emulated = DescribeEmulatedInterface(paired.parameters, paired.emulation, true);
@@ -1197,6 +1215,8 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
             if (output.kind == StageOutputKind::CullDistance) use.cullDistances = std::max(use.cullDistances, output.index + 1u);
             if (output.kind == StageOutputKind::Layer) use.layer = true;
         }
+        use.layerLocation = request.graphics->meshLayerLocation != BarycentricEmulationLayout::NoLocation;
+        flatLocations.erase(request.graphics->meshLayerLocation);
         use.flatParameters = static_cast<std::uint32_t>(flatLocations.size());
         use.perVertexParameters = static_cast<std::uint32_t>(perVertexParameters);
         use.clipVaryings = emulated.barycentrics;
@@ -1204,10 +1224,31 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
         if (budget.components > limits.maxOutputComponents) throw std::runtime_error("barycentric emulation on the mesh path needs " + std::to_string(budget.components) + " mesh output components (" + std::to_string(budget.vertexLocations) + " per-vertex and " + std::to_string(budget.primitiveLocations) + " per-primitive locations), the device allows " + std::to_string(limits.maxOutputComponents));
         if (budget.bytes > limits.maxOutputMemoryBytes) throw std::runtime_error("barycentric emulation on the mesh path needs " + std::to_string(budget.bytes) + " bytes of mesh output memory, the device allows " + std::to_string(limits.maxOutputMemoryBytes));
     }
+    if (request.shader.stage == ShaderStage::Mesh && request.graphics && !request.graphics->meshBarycentrics && request.graphics->meshLayerLocation != BarycentricEmulationLayout::NoLocation && request.graphics->mesh && request.target.mesh) {
+        MeshOutputUse use;
+        std::set<std::uint32_t> flatLocations;
+        for (const auto& output : program.Info().outputs) {
+            if (output.kind == StageOutputKind::Parameter) flatLocations.insert(output.location);
+            if (output.kind == StageOutputKind::ClipDistance) use.clipDistances = std::max(use.clipDistances, output.index + 1u);
+            if (output.kind == StageOutputKind::CullDistance) use.cullDistances = std::max(use.cullDistances, output.index + 1u);
+            if (output.kind == StageOutputKind::Layer) use.layer = true;
+            if (output.kind == StageOutputKind::PointSize) use.pointSize = true;
+            if (output.kind == StageOutputKind::ViewportIndex) use.viewportIndex = true;
+        }
+        flatLocations.erase(request.graphics->meshLayerLocation);
+        use.flatParameters = static_cast<std::uint32_t>(flatLocations.size());
+        use.layerLocation = true;
+        const auto& limits = *request.target.mesh;
+        const auto budget = MeshBarycentricOutputBudget(*request.graphics->mesh, limits, use);
+        if (budget.components > limits.maxOutputComponents) throw std::runtime_error("passing Layer to the pixel shader at a per-primitive location needs " + std::to_string(budget.components) + " mesh output components, the device allows " + std::to_string(limits.maxOutputComponents));
+        if (budget.bytes > limits.maxOutputMemoryBytes) throw std::runtime_error("passing Layer to the pixel shader at a per-primitive location needs " + std::to_string(budget.bytes) + " bytes of mesh output memory, the device allows " + std::to_string(limits.maxOutputMemoryBytes));
+    }
     targetOptions.waveLdsMemoryBarriers = request.target.waveLdsMemoryBarriers;
     targetOptions.deviceScopeLdsMemoryBarriers = request.target.deviceScopeLdsMemoryBarriers;
     targetOptions.ldsLockFences = request.target.ldsLockFences;
+    targetOptions.laneOrderedLdsAtomics = request.target.laneOrderedLdsAtomics;
     targetOptions.deviceAtomicWorkgroupMemoryBarriers = request.target.deviceAtomicWorkgroupMemoryBarriers;
+    targetOptions.coherentLoopLoadBarriers = request.target.coherentLoopLoadBarriers;
     targetOptions.meshWindowBuffer = request.target.meshWindowBuffer;
     targetOptions.float16WidenNans = request.target.float16WidenNans;
     targetOptions.float16NarrowNans = request.target.float16NarrowNans;
@@ -1228,39 +1269,44 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     CompiledShaderArtifact result;
     result.variantId = nextVariantId();
     SpirvEmitInfo emitted;
-    try {
-        result.spirv = spirvEmitter.Emit(program, inputInfo, bindings, targetOptions, &emitted);
-    } catch (const NarrowWaveExchangeUnsupported& error) {
-        std::fprintf(stderr, "[wave-exchange] 0x%llx keeps ballots and lane reads in the host subgroup: %s\n", static_cast<unsigned long long>(request.shader.codeAddress), error.what());
-        targetOptions.narrowWaveExchange = false;
-        try {
-            result.spirv = spirvEmitter.Emit(program, inputInfo, bindings, targetOptions, &emitted);
-        } catch (const NarrowReadFirstLaneUnsupported& fallback) {
-            std::fprintf(stderr, "[wave-readfirstlane] 0x%llx falls back to subgroup-local shuffle: %s\n", static_cast<unsigned long long>(request.shader.codeAddress), fallback.what());
-            targetOptions.narrowReadFirstLaneExchange = false;
-            result.spirv = spirvEmitter.Emit(program, inputInfo, bindings, targetOptions, &emitted);
+    const auto codeAddress = static_cast<unsigned long long>(request.shader.codeAddress);
+    const auto emit = [&] {
+        for (;;) {
+            try {
+                return spirvEmitter.Emit(program, inputInfo, bindings, targetOptions, &emitted);
+            } catch (const NarrowWaveExchangeUnsupported& error) {
+                if (!targetOptions.narrowWaveExchange) throw;
+                std::fprintf(stderr, "[wave-exchange] 0x%llx keeps ballots and lane reads in the host subgroup: %s\n", codeAddress, error.what());
+                targetOptions.narrowWaveExchange = false;
+            } catch (const NarrowReadFirstLaneUnsupported& error) {
+                if (!targetOptions.narrowReadFirstLaneExchange) throw;
+                std::fprintf(stderr, "[wave-readfirstlane] 0x%llx falls back to subgroup-local shuffle: %s\n", codeAddress, error.what());
+                targetOptions.narrowReadFirstLaneExchange = false;
+            } catch (const SpannedWaveUnsupported& error) {
+                if (!targetOptions.spannedWaves) throw;
+                std::fprintf(stderr, "[spanned-wave] 0x%llx falls back to two lanes per invocation: %s\n", codeAddress, error.what());
+                targetOptions.spannedWaves = false;
+            } catch (const LaneOrderedLdsAtomicsUnsupported& error) {
+                if (!targetOptions.laneOrderedLdsAtomics) throw;
+                std::fprintf(stderr, "[lds-lane-order] 0x%llx keeps the host's order for LDS atomic returns: %s\n", codeAddress, error.what());
+                targetOptions.laneOrderedLdsAtomics = false;
+            }
         }
-    } catch (const NarrowReadFirstLaneUnsupported& error) {
-        std::fprintf(stderr, "[wave-readfirstlane] 0x%llx falls back to subgroup-local shuffle: %s\n", static_cast<unsigned long long>(request.shader.codeAddress), error.what());
-        targetOptions.narrowReadFirstLaneExchange = false;
-        result.spirv = spirvEmitter.Emit(program, inputInfo, bindings, targetOptions, &emitted);
-    } catch (const SpannedWaveUnsupported& error) {
-        std::fprintf(stderr, "[spanned-wave] 0x%llx falls back to two lanes per invocation: %s\n", static_cast<unsigned long long>(request.shader.codeAddress), error.what());
-        targetOptions.spannedWaves = false;
-        result.spirv = spirvEmitter.Emit(program, inputInfo, bindings, targetOptions, &emitted);
-    }
+    };
+    result.spirv = emit();
     if (registration && result.spirv.size() > request.target.registrationWordLimit) {
         registration = false;
         program.Metadata().bindingLayoutComplete = false;
-        bindings = bindingAllocator.Allocate(program, request.layout, false, stencilReplay, true, quadPixelMask, imageState);
+        bindings = bindingAllocator.Allocate(program, request.layout, false, stencilReplay, true, quadPixelMask, imageState, bindlessTables);
         specializeUnfitLayout();
         targetOptions.registrationModules = false;
-        result.spirv = spirvEmitter.Emit(program, inputInfo, bindings, targetOptions, &emitted);
+        result.spirv = emit();
     }
     if (!emitted.keptPastUnreachable.empty()) std::fprintf(stderr, "[spanned-wave] 0x%llx keeps spanned waves past an OpUnreachable (APS5_SPANNED_UNREACHABLE_STAYS%s); counting it as an exit would refuse: %s\n", static_cast<unsigned long long>(request.shader.codeAddress), targetOptions.spannedUnreachableVerify ? ", verified as specialization-switch defaults" : "", emitted.keptPastUnreachable.c_str());
     result.registrationModule = registration;
     if (request.shader.stage == ShaderStage::Mesh && request.graphics) result.meshBarycentrics = request.graphics->meshBarycentrics;
     result.layerReplaySafe = LayerReplaySafe(program);
+    result.stencilAttachmentExport = stencilMode == StencilExportMode::Attachment;
     result.bindlessHeap = BindlessLowering(request) && ResourceMaterializer::UsesBindlessImages(program.Info(), program.Resources().stage);
     if (result.bindlessHeap) ResourceMaterializer::RegisterBindlessInterfaces(program.Info(), program.Resources().stage);
     result.stencilReplaySafe = (request.shader.stage == ShaderStage::Vertex || stencilReplay) && StencilReplaySafe(program, stencilReplay && StencilReplayNeedsStore(program, request.target.supportedCapabilities));
@@ -1288,6 +1334,8 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     result.dispatchThreadLimit = bindings.layout.dispatchThreadLimit;
     result.splitStateLanes = emitted.splitStateLanes;
     result.scratchPoolSlotDwords = emitted.scratchPoolSlotDwords;
+    result.meshLayerLocation = emitted.meshLayerLocation;
+    result.orderedAppend = emitted.orderedAppend;
     result.geometryItemDwords = program.Metadata().tessellationGeometryItemDwords;
     result.vertexOffsetSgpr = program.Info().vertexOffsetSgpr;
     result.instanceOffsetSgpr = program.Info().instanceOffsetSgpr;
@@ -1372,7 +1420,7 @@ CompiledVariant compileVariant(const RecompileRequest& request, IrProgram progra
 struct SpecializedModule {
     std::uint64_t specializationId = 0;
     std::vector<PipelineSpecializationConstant> specialization;
-    std::shared_ptr<const std::vector<PipelineSpecializationConstant>> preparedConstants;
+    std::shared_ptr<const SpecializationTrace> trace;
     std::vector<std::uint32_t> bindings;
     bool pushData = false;
     SpirvContentHash hash;
@@ -1609,6 +1657,10 @@ std::vector<std::byte> specializedCacheKey(const CompiledShaderArtifact& artifac
     put(target.maxWorkgroupInvocations);
     put(target.maxWorkgroupSharedMemoryBytes);
     put(target.nonConstantImageOffsets);
+    if (target.texelOffsetLimits != TexelOffsetLimits{}) {
+        for (const auto limit : {target.texelOffsetLimits.minSample, target.texelOffsetLimits.maxSample, target.texelOffsetLimits.minGather, target.texelOffsetLimits.maxGather}) put(static_cast<std::uint32_t>(limit));
+        put(std::bit_cast<std::uint32_t>(target.texelOffsetLimits.maxLodBias));
+    }
     const auto features = RecompileCacheKey::FeatureDigest(target);
     put(features[0]);
     put(features[1]);
@@ -1629,12 +1681,12 @@ bool specializedCacheEnabled() {
     return enabled;
 }
 
-std::vector<std::uint32_t> cachedSpecializeWords(const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants, const SpirvTarget& target) {
+SharedSpirv cachedSpecializeWords(const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants, const SpirvTarget& target) {
     if (!specializedCacheEnabled()) return specializeWords(artifact, classes, constants, target);
     auto key = specializedCacheKey(artifact, classes, constants, target);
-    std::vector<std::uint32_t> words;
-    if (ShaderDiskCache::LoadSpecialized(key, words)) return words;
-    words = specializeWords(artifact, classes, constants, target);
+    SharedSpirv loaded;
+    if (ShaderDiskCache::LoadSpecialized(key, loaded)) return loaded;
+    auto words = specializeWords(artifact, classes, constants, target);
     ShaderDiskCache::StoreSpecialized(std::move(key), words);
     return words;
 }
@@ -1666,10 +1718,98 @@ bool traceSpecializationVariants() {
     return trace;
 }
 
-SpecializedSpirv buildSpecializedModule(const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants, const SpirvTarget& target) {
-    auto materialized = cachedSpecializeWords(artifact, classes, constants, target);
+struct ImageModeSwitches {
+    std::uint32_t sites = 0;
+    std::uint32_t bodies = 0;
+    std::size_t words = 0;
+};
+
+std::unordered_map<std::uint32_t, ImageModeSwitches> imageModeSwitches(std::span<const std::uint32_t> words) {
+    std::unordered_map<std::uint32_t, std::uint32_t> selectors;
+    std::unordered_map<std::uint32_t, std::pair<std::uint32_t, std::size_t>> open;
+    std::unordered_map<std::uint32_t, ImageModeSwitches> switches;
+    std::uint32_t merge = 0;
+    std::size_t mergeAt = 0;
+    for (std::size_t cursor = 5; cursor < words.size();) {
+        const auto count = words[cursor] >> 16u;
+        if (count == 0u || count > words.size() - cursor) break;
+        const auto op = static_cast<spv::Op>(words[cursor] & 0xffffu);
+        if (op == spv::OpDecorate && count == 4u && words[cursor + 2u] == spv::DecorationSpecId) {
+            const auto id = words[cursor + 3u];
+            if (id >= PipelineSpecialization::ImageBase && id < PipelineSpecialization::VertexBase && (id - PipelineSpecialization::ImageBase) % PipelineSpecialization::ImageWords == 0u) selectors.emplace(words[cursor + 1u], (id - PipelineSpecialization::ImageBase) / PipelineSpecialization::ImageWords);
+        } else if (op == spv::OpSwitch && count >= 3u) {
+            if (const auto found = selectors.find(words[cursor + 1u]); found != selectors.end()) {
+                auto& entry = switches[found->second];
+                ++entry.sites;
+                std::set<std::uint32_t> targets;
+                for (std::size_t operand = cursor + 4u; operand < cursor + count; operand += 2u) targets.insert(words[operand]);
+                entry.bodies += static_cast<std::uint32_t>(targets.size());
+                if (merge != 0u && mergeAt + 3u == cursor) open.emplace(merge, std::pair{found->second, mergeAt});
+            }
+        } else if (op == spv::OpLabel && count == 2u) {
+            if (const auto found = open.find(words[cursor + 1u]); found != open.end()) {
+                switches[found->second.first].words += cursor - found->second.second;
+                open.erase(found);
+            }
+        }
+        if (op == spv::OpSelectionMerge && count == 3u) {
+            merge = words[cursor + 1u];
+            mergeAt = cursor;
+        }
+        cursor += count;
+    }
+    return switches;
+}
+
+std::shared_ptr<const SpecializationTrace> specializationTrace(const CompiledShaderArtifact& artifact, const ShaderInfo& info, std::span<const PipelineSpecializationConstant> constants) try {
+    auto trace = std::make_shared<SpecializationTrace>();
+    trace->constants.assign(constants.begin(), constants.end());
+    trace->unfoldedWords = artifact.spirv.size();
+    const auto switches = imageModeSwitches(artifact.spirv.Words());
+    for (std::uint32_t image = 0; image < info.images.size() && image < info.runtimeImageModes.size(); ++image) {
+        if (info.images[image].table != NoTable) continue;
+        const auto& modes = info.runtimeImageModes[image];
+        const auto supplied = std::ranges::find(constants, PipelineSpecialization::ImageBase + image * PipelineSpecialization::ImageWords, &PipelineSpecializationConstant::id);
+        const auto mode = supplied != constants.end() ? supplied->value : 0u;
+        auto& entry = trace->images.emplace_back();
+        entry.image = image;
+        entry.modes = static_cast<std::uint32_t>(modes.size());
+        entry.modeName = mode < modes.size() ? ResourceMaterializer::RuntimeImageModeName(modes[mode]) : "past the mode list";
+        if (const auto found = switches.find(image); found != switches.end()) {
+            entry.sites = found->second.sites;
+            entry.bodies = found->second.bodies;
+            entry.switchWords = found->second.words;
+        }
+    }
+    return trace;
+} catch (const std::bad_alloc&) {
+    return nullptr;
+}
+
+std::shared_ptr<const SpecializationTrace> tracedDescriptors(const SpecializationTrace& module, const ShaderInfo& info, const ResourceSnapshot& snapshot) try {
+    auto trace = std::make_shared<SpecializationTrace>(module);
+    trace->descriptors.clear();
+    const auto keep = [&](bool image, std::uint32_t slot, bool null, const DescriptorValue& descriptor) {
+        auto& entry = trace->descriptors.emplace_back();
+        entry.image = image;
+        entry.slot = slot;
+        entry.null = null;
+        entry.dwordCount = std::min<std::uint32_t>(descriptor.dwordCount, static_cast<std::uint32_t>(entry.dwords.size()));
+        std::copy_n(descriptor.dwords.begin(), entry.dwordCount, entry.dwords.begin());
+    };
+    for (std::uint32_t buffer = 0; buffer < info.buffers.size() && buffer < snapshot.buffers.size(); ++buffer) keep(false, buffer, !BufferDescriptorPresent(snapshot.buffers[buffer]), snapshot.buffers[buffer]);
+    for (std::uint32_t image = 0; image < info.images.size() && image < snapshot.images.size(); ++image) {
+        if (info.images[image].table == NoTable) keep(true, image, ResourceMaterializer::NullImageDescriptor(info.images[image], snapshot.images[image]), snapshot.images[image]);
+    }
+    return trace;
+} catch (const std::bad_alloc&) {
+    return nullptr;
+}
+
+SpecializedSpirv buildSpecializedModule(const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants, const SpirvTarget& target, const ShaderInfo& info) {
+    auto specialized = cachedSpecializeWords(artifact, classes, constants, target);
+    const auto materialized = specialized.Words();
     auto module = std::make_shared<SpecializedModule>();
-    if (traceSpecializationVariants()) module->preparedConstants = std::make_shared<const std::vector<PipelineSpecializationConstant>>(constants.begin(), constants.end());
     std::map<std::uint32_t, std::uint32_t> supplied;
     for (const auto& constant : constants) supplied.emplace(constant.id, constant.value);
     std::map<std::uint32_t, std::uint32_t> bindingNumbers;
@@ -1691,11 +1831,14 @@ SpecializedSpirv buildSpecializedModule(const CompiledShaderArtifact& artifact, 
         }
         cursor += count;
     }
-    auto spirv = InternSpirv(std::move(materialized));
+    if (compute && traceSpecializationVariants()) module->trace = specializationTrace(artifact, info, constants);
+    auto spirv = InternSpirv(std::move(specialized));
     module->hash = spirv.ContentHash();
     module->words = spirv.size();
     module->spirv = spirv.Weaken();
     module->specializationId = constants.empty() ? 0u : nextVariantId();
+    ShaderDiskCache::ReleaseRead(spirv);
+    ShaderDiskCache::ReleaseRead(artifact.spirv);
     keepSpecializedWords(spirv);
     return {std::move(module), std::move(spirv)};
 }
@@ -1719,7 +1862,7 @@ SharedSpirv specializedWords(const SpecializedModule& module, const CompiledShad
         bool pending = false;
         try {
             key = specializedCacheKey(artifact, classes, constants, target);
-            std::vector<std::uint32_t> words;
+            SharedSpirv words;
             if (ShaderDiskCache::LoadSpecialized(key, words, &pending, module.words)) loaded = InternSpirv(std::move(words));
         } catch (const std::bad_alloc&) {
             loaded = SharedSpirv{};
@@ -1732,6 +1875,8 @@ SharedSpirv specializedWords(const SpecializedModule& module, const CompiledShad
             (pending ? counts.reloadedPending : counts.reloadedFile).fetch_add(1, std::memory_order_relaxed);
             counts.reloadedBytes.fetch_add(loaded.size() * sizeof(std::uint32_t), std::memory_order_relaxed);
             module.spirv = loaded.Weaken();
+            ShaderDiskCache::ReleaseRead(loaded);
+            ShaderDiskCache::ReleaseRead(artifact.spirv);
             keepSpecializedWords(loaded);
             return loaded;
         }
@@ -1895,10 +2040,11 @@ std::string SpecializationConstantName(std::uint32_t id) {
         {BufferBase, "buffer", false}, {ImageBase, "image", false}, {VertexBase, "vertex", false}, {PushDataOffset, "push-data-offset", true}, {ExportBase, "export", false},
         {ExportPackingBase, "export-packing", false}, {DualSourceBlend, "dual-source-blend", true}, {PipelineSpecialization::RasterPrimitive, "raster-primitive", true}, {LayerExported, "layer-exported", true},
         {StencilReferenceOffset, "stencil-reference-offset", true}, {ReversedBlend, "reversed-blend", true}, {MeshLayerBase, "mesh-layer-base", true}, {MeshLayerCount, "mesh-layer-count", true},
-        {StorePages, "store-pages", true}, {DepthRemapBase, "depth-remap", false}, {WorkgroupOffsetBase, "workgroup-offset", false}, {AtomicLockTableBase, "atomic-lock-table", false}, {HeapCountBase, "heap-count", false},
-        {MipCountBase, "mip-count", false}, {StoreQuantizeBase, "store-quantize", false}, {DescriptorIndexBase, "descriptor-index", false}, {CompareBase, "compare", false},
+        {StorePages, "store-pages", true}, {DepthRemapBase, "depth-remap", false}, {WorkgroupOffsetBase, "workgroup-offset", false}, {AtomicLockTableBase, "atomic-lock-table", false}, {SampleCounterBase, "sample-counter", false}, {HeapCountBase, "heap-count", false},
+        {MipCountBase, "mip-count", false}, {CubeFaceLimitBase, "cube-face-limit", false}, {DescriptorQueryBase, "descriptor-query", false}, {StoreQuantizeBase, "store-quantize", false}, {StoreChannelsBase, "store-channels", false}, {DescriptorIndexBase, "descriptor-index", false}, {CompareBase, "compare", false},
         {UnnormalizedBaseLevelBase, "unnormalized-base-level", false}, {MinLodBase, "min-lod", false}, {GatherLodBase, "gather-lod", false}, {GatherImageMinLodBase, "gather-image-min-lod", false},
-        {FmaskFormatBase, "fmask-format", false}, {VolumeGatherBase, "volume-gather", false}, {GatherImageShapeBase, "gather-image-shape", false}, {StorageReadBase, "storage-read", false}, {ScaleUnnormalizedBase, "scale-unnormalized", false}, {VolumeFilterBase, "volume-filter", false}, {GatherBorderBase, "gather-border", false},
+        {FmaskFormatBase, "fmask-format", false}, {VolumeGatherBase, "volume-gather", false}, {GatherImageShapeBase, "gather-image-shape", false}, {StorageReadBase, "storage-read", false},
+        {PointRoundCoordBase, "point-round-coord", false}, {ScaleUnnormalizedBase, "scale-unnormalized", false}, {VolumeFilterBase, "volume-filter", false}, {GatherBorderBase, "gather-border", false},
         {FoldOffsetBase, "fold-offset", false}, {MirrorUnnormalizedBase, "mirror-unnormalized", false}, {SamplerLodBiasBase, "sampler-lod-bias", false}, {GatherLodBiasBase, "gather-lod-bias", false},
         {HalfBorderUnnormalizedBase, "half-border-unnormalized", false}, {UnnormalizedScaledBase, "unnormalized-scaled", false}, {PackedGatherClampBase, "packed-gather-clamp", false}, {PipelineSpecialization::RectListCullNan, "rect-list-cull-nan", true}, {PackedStoreSwizzleModeBase, "packed-store-swizzle-mode", false}, {ImageComponentBase, "image-component", false}, {NormalizedImageBase, "normalized-image", false}, {D16TowardZeroBase, "d16-toward-zero", false},
         {CompareReferenceFormatBase, "compare-reference-format", false}};
@@ -1912,6 +2058,10 @@ std::string SpecializationConstantName(std::uint32_t id) {
     if (range->first == ImageBase) return std::string(range->name) + "[" + std::to_string(offset / ImageWords) + "]." + imageWords[offset % ImageWords];
     if (range->single && offset == 0u) return range->name;
     return std::string(range->name) + "[" + std::to_string(offset) + "]";
+}
+
+std::uint64_t NextVariantId() {
+    return nextVariantId();
 }
 
 namespace {
@@ -1959,7 +2109,7 @@ void fillSpecializedModuleKey(std::vector<std::uint64_t>& key, const CompiledSha
     }
 }
 
-SpecializedSpirv specializeModule(const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants, const SpirvTarget& target) {
+SpecializedSpirv specializeModule(const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants, const SpirvTarget& target, const ShaderInfo& info) {
     const bool trace = traceSpecializationVariants();
     struct ModuleKeyStorage {};
     auto& key = HostThreadLocal<std::vector<std::uint64_t>, ModuleKeyStorage>();
@@ -1993,7 +2143,7 @@ SpecializedSpirv specializeModule(const CompiledShaderArtifact& artifact, std::s
     SharedSpirv built;
     runOnce(*entry, [&] {
         try {
-            auto specialized = buildSpecializedModule(artifact, classes, constants, target);
+            auto specialized = buildSpecializedModule(artifact, classes, constants, target, info);
             entry->module = std::move(specialized.module);
             built = std::move(specialized.spirv);
         } catch (...) {
@@ -2096,6 +2246,7 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
         .groupMultiplier = artifact.groupMultiplier,
         .functionLdsBuffer = artifact.functionLdsBuffer,
         .meshWindowBuffer = artifact.meshWindowBuffer,
+        .orderedAppend = artifact.orderedAppend,
         .dispatchThreadLimit = artifact.dispatchThreadLimit,
         .splitStateLanes = artifact.splitStateLanes,
         .scratchPoolSlotDwords = artifact.scratchPoolSlotDwords,
@@ -2104,8 +2255,10 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
         .fragmentParameters = artifact.fragmentParameters,
         .barycentricEmulation = artifact.barycentricEmulation,
         .meshBarycentrics = artifact.meshBarycentrics,
+        .meshLayerLocation = artifact.meshLayerLocation,
         .stencilReferences = artifact.stencilReferences,
         .stencilReplaySafe = artifact.stencilReplaySafe,
+        .stencilAttachmentExport = artifact.stencilAttachmentExport,
         .bdaWrites = artifact.bdaWrites,
         .layerReplaySafe = artifact.layerReplaySafe,
         .stencilReferenceDword = artifact.stencilReferenceDword,
@@ -2158,7 +2311,7 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
             auto& formatComponents = result.vertexAttributes.back().formatComponents;
             formatComponents = 1u;
             for (std::uint32_t component = 0; component < 4u; ++component) {
-                const auto selector = (input.outputMask & (1u << component)) != 0u ? (resource.fields[3] >> (component * 3u)) & 7u : 0u;
+                const auto selector = (input.outputMask & (1u << component)) != 0u ? FormattedSelector(format, component, (resource.fields[3] >> (component * 3u)) & 7u) : 0u;
                 if (selector == 2u || selector == 3u) {
                     const auto& fields = resource.fields;
                     char message[192];
@@ -2210,7 +2363,7 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
                     constants.push_back({first + 5u, kind});
                 }
             }
-            return artifact.registrationModule && plan->bindings.specialization.empty() ? registrationModule(artifact.variantId, moduleKey, [&] { return specializeModule(variant.artifact, vertexClasses, constants, request.target); }) : specializeModule(variant.artifact, vertexClasses, constants, request.target);
+            return artifact.registrationModule && plan->bindings.specialization.empty() ? registrationModule(artifact.variantId, moduleKey, [&] { return specializeModule(variant.artifact, vertexClasses, constants, request.target, variant.info.info); }) : specializeModule(variant.artifact, vertexClasses, constants, request.target, variant.info.info);
         };
         SharedSpirv built;
         const auto prepare = [&] {
@@ -2236,7 +2389,7 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
         result.specializationId = module->specializationId;
         result.spirv = std::move(built);
         result.specialization = module->specialization;
-        result.preparedConstants = module->preparedConstants;
+        result.specializationTrace = module->trace != nullptr ? tracedDescriptors(*module->trace, variant.info.info, snapshot) : nullptr;
         bindingPlan = &entry->bindings;
     } else {
         result.spirv = artifact.spirv;
@@ -2351,8 +2504,7 @@ std::vector<std::uint64_t> SpecializedModuleKey(const CompiledShaderArtifact& ar
     return key;
 }
 
-SharedSpirv InternSpirv(std::vector<std::uint32_t> words) {
-    SharedSpirv spirv(std::move(words));
+SharedSpirv InternSpirv(SharedSpirv spirv) {
     const auto hash = spirv.ContentHash();
     static std::mutex mutex;
     static std::unordered_map<std::uint64_t, std::vector<SharedSpirv::Weak>> interned;
@@ -2371,8 +2523,8 @@ SharedSpirv InternSpirv(std::vector<std::uint32_t> words) {
 MeshOutputBudget MeshBarycentricOutputBudget(const MeshConfiguration& mesh, const MeshTargetLimits& limits, const MeshOutputUse& use) {
     const auto alignUp = [](std::uint64_t value, std::uint64_t granularity) { return granularity <= 1u ? value : (value + granularity - 1u) / granularity * granularity; };
     MeshOutputBudget budget;
-    budget.vertexLocations = 1u + use.flatParameters + use.clipVaryings + (use.clipDistances + 3u) / 4u + (use.cullDistances + 3u) / 4u;
-    budget.primitiveLocations = (use.clipVaryings != 0u ? 3u : 0u) + 3u * use.perVertexParameters + 1u + (use.layer ? 1u : 0u);
+    budget.vertexLocations = 1u + use.flatParameters + use.clipVaryings + (use.clipDistances + 3u) / 4u + (use.cullDistances + 3u) / 4u + (use.pointSize ? 1u : 0u);
+    budget.primitiveLocations = (use.clipVaryings != 0u ? 3u : 0u) + 3u * use.perVertexParameters + 1u + (use.layer ? 1u : 0u) + (use.layerLocation ? 1u : 0u) + (use.viewportIndex ? 1u : 0u);
     budget.components = 4ull * (budget.vertexLocations + budget.primitiveLocations);
     budget.bytes = 16ull * (budget.vertexLocations * alignUp(mesh.maxVertices, limits.outputPerVertexGranularity) + budget.primitiveLocations * alignUp(mesh.maxPrimitives, limits.outputPerPrimitiveGranularity));
     return budget;
@@ -2751,8 +2903,20 @@ std::uint64_t vectorBytes(const ElementFlags& values) {
     return values.size() > 64u ? (static_cast<std::uint64_t>(values.size()) + 7u) / 8u : 0u;
 }
 
+std::uint64_t vectorBytes(const SharedList<DescriptorBinding>& values) {
+    return values.Bytes();
+}
+
 std::uint64_t descriptorBindingBytes(const DescriptorBinding& binding) {
     return vectorBytes(binding.guestDescriptor) + vectorBytes(binding.imageShapes) + vectorBytes(binding.imageSamplers) + vectorBytes(binding.bufferExtent) + vectorBytes(binding.bufferReadBound) + vectorBytes(binding.bufferReadExtent) + vectorBytes(binding.samplerDepthCompare) + vectorBytes(binding.imageWritten) + vectorBytes(binding.imageDepthCompare) + vectorBytes(binding.imageAtomic) + vectorBytes(binding.imageAtomic64) + vectorBytes(binding.imageUintStorage) + vectorBytes(binding.bufferAtomic) + vectorBytes(binding.bufferWritten) + vectorBytes(binding.samplerUnnormalized) + vectorBytes(binding.samplerScaledUnnormalized) + vectorBytes(binding.samplerIntegerBorder) + vectorBytes(binding.samplerCoordinatesIgnored) + vectorBytes(binding.samplerAnisotropyScaled) + vectorBytes(binding.imageUnnormalized) + vectorBytes(binding.imageUnnormalizedBaseLevel) + vectorBytes(binding.imageUnnormalizedScaled) + vectorBytes(binding.bufferRead) + vectorBytes(binding.imageOverwrites) + vectorBytes(binding.imageMips);
+}
+
+std::uint64_t traceBytes(const SpecializationTrace& trace) {
+    auto total = static_cast<std::uint64_t>(sizeof(SpecializationTrace)) + vectorBytes(trace.constants) + vectorBytes(trace.images) + vectorBytes(trace.descriptors);
+    for (const auto& image : trace.images) {
+        if (image.modeName.capacity() > std::string().capacity()) total += image.modeName.capacity() + 1u;
+    }
+    return total;
 }
 
 std::uint64_t resultBytes(const RecompileResult& result) {
@@ -2761,6 +2925,7 @@ std::uint64_t resultBytes(const RecompileResult& result) {
     for (const auto& ranges : result.imageTableReadRanges) total += bytes(ranges);
     for (const auto& table : result.bindlessTables) total += bytes(table.uses.Values());
     for (const auto& binding : result.bindings) total += descriptorBindingBytes(binding);
+    if (result.specializationTrace != nullptr) total += traceBytes(*result.specializationTrace);
     return total;
 }
 
@@ -3142,6 +3307,7 @@ std::uint64_t snapshotHash(const RecompileRequest& request, const ResourceSnapsh
         mix(table.fault);
         mix(table.outside ? 1u : 0u);
         mix(table.nested ? 1u : 0u);
+        mix(table.sharedMode ? 1u : 0u);
         mix(table.pointerKeyed ? 1u : 0u);
         mix(table.pointers.Hash());
         mix(table.codes.Hash());
@@ -3263,6 +3429,7 @@ std::shared_ptr<const RecompileResult> materializePreparedMemoized(SourceEntry& 
     if (donor != nullptr) {
         result = std::make_shared<RecompileResult>(*donor);
         applyMemoPatch(*result, *donorPatch, snapshot);
+        if (result->specializationTrace != nullptr) result->specializationTrace = tracedDescriptors(*result->specializationTrace, variant->info.info, snapshot);
         if (VerifyMaskedResultMemo()) verifyPatchedResult(*result, materializeResult(*variant, request, snapshot, false, nullptr), variantId);
         if (profile) counters.patchNanoseconds.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count()), std::memory_order_relaxed);
         counters.patched.fetch_add(1, std::memory_order_relaxed);
@@ -3275,6 +3442,7 @@ std::shared_ptr<const RecompileResult> materializePreparedMemoized(SourceEntry& 
         noteResultMemoMiss(std::span<const ResultMemoGhostKey>(trimmedKeys.data(), masking ? 2u : 1u));
     }
     result->cacheHit = cacheHit;
+    result->bindings.Share();
     std::shared_ptr<const RecompileResult> shared = std::move(result);
     if (donor != nullptr) {
         reportResultMemo();

@@ -19,6 +19,7 @@ constexpr int kInvalidHandle = static_cast<int>(0x80920003u);
 constexpr int kNotInitialized = static_cast<int>(0x80920005u);
 constexpr std::uint8_t kFill = 0x5a;
 constexpr std::size_t kDeviceInformationSize = 0x20;
+constexpr std::size_t kCombinedStateSize = 0x80;
 constexpr int kFirstUser = 0x10000000;
 constexpr int kFirstPort = 0;
 constexpr int kSecondPort = 1;
@@ -27,24 +28,14 @@ constexpr int kCallerErrno = 71;
 constexpr std::uint32_t kLastSdkWithThreeVibrationModes = 0x07ffffff;
 constexpr std::uint32_t kFirstSdkWithFiveVibrationModes = 0x08000000;
 
-alignas(16) std::array<std::byte, 0x40> process{};
-
 void Require(bool condition) {
     if (!condition) {
         std::abort();
     }
 }
 
-void InstallProcessParameters() {
-    const std::uint64_t size = process.size();
-    const std::uint32_t magic = 0x4942524f;
-    std::memcpy(process.data(), &size, sizeof(size));
-    std::memcpy(process.data() + 8, &magic, sizeof(magic));
-    Require(ProcessParametersFixture::Install(process.data(), process.size()));
-}
-
 void SetCompiledSdkVersion(std::uint32_t version) {
-    std::memcpy(process.data() + 0x10, &version, sizeof(version));
+    Require(ProcessParametersFixture::SetCompiledSdkVersion(version));
 }
 
 template <std::size_t Size>
@@ -99,6 +90,10 @@ void RequireAnswers(int handle, int status) {
     Require(scePadVrControllerReadState(handle, reinterpret_cast<PadVrControllerData*>(state.data())) == status);
     Require(RestRecord(state));
 
+    errno = kCallerErrno;
+    Require(scePadVrControllerReadCombinedState(handle, handle, nullptr) == kInvalidArg);
+    Require(errno == kCallerErrno);
+
     std::array<std::uint8_t, sizeof(PadTriggerEffectStateInformation)> trigger{};
     trigger.fill(kFill);
     auto* states = reinterpret_cast<PadTriggerEffectStateInformation*>(trigger.data());
@@ -138,11 +133,13 @@ void RequireDeviceInformationRefused(int handle, int status) {
     Require(Filled(information.guard));
 }
 
-void RequireDisconnectedDevice(int handle) {
+void RequireDisconnectedDevice(int handle, std::uint8_t connectedCount = 0) {
     DeviceInformation information{};
+    std::array<std::uint8_t, kDeviceInformationSize> expected{};
+    expected[6] = connectedCount;
     Require(scePadVrControllerGetDeviceInformation(handle, nullptr) == kInvalidArg);
     Require(scePadVrControllerGetDeviceInformation(handle, information.Reset()) == PAD_OK);
-    Require(information.record == std::array<std::uint8_t, kDeviceInformationSize>{});
+    Require(information.record == expected);
     Require(Filled(information.guard));
     errno = kCallerErrno;
     Require(scePadVrControllerGetDeviceInformation(handle, reinterpret_cast<PadVrControllerDeviceInformation*>(kUnmappedAddress)) == kInvalidArg);
@@ -163,6 +160,19 @@ void RequireConnectedDeviceThrows(int handle) {
     Require(Filled(information.guard));
 }
 
+void RequireCombinedStateThrows(int leftHandle, int rightHandle) {
+    std::array<std::uint8_t, kCombinedStateSize> state{};
+    state.fill(kFill);
+    bool named = false;
+    try {
+        scePadVrControllerReadCombinedState(leftHandle, rightHandle, reinterpret_cast<PadVrControllerCombinedState*>(state.data()));
+    } catch (const std::runtime_error& error) {
+        named = std::string_view(error.what()).find("scePadVrControllerReadCombinedState") != std::string_view::npos;
+    }
+    Require(named);
+    Require(Filled(state));
+}
+
 void TestVibrationModeBySdk(int handle) {
     SetCompiledSdkVersion(kLastSdkWithThreeVibrationModes);
     Require(scePadVrControllerSetVibrationMode(handle, 3) == kInvalidHandle);
@@ -178,13 +188,14 @@ void TestVibrationModeBySdk(int handle) {
 }
 
 int main() {
-    InstallProcessParameters();
     SetCompiledSdkVersion(kFirstSdkWithFiveVibrationModes);
 
     for (int handle : {-1, 0, 1, PAD_REMOTE_HANDLE, PAD_SPECIAL_HANDLE, 0x3710704, 0x3770705}) {
         RequireAnswers(handle, kNotInitialized);
         RequireDeviceInformationRefused(handle, kNotInitialized);
+        RequireCombinedStateThrows(handle, handle);
     }
+    RequireCombinedStateThrows(PAD_VR_HANDLE, PAD_VR_HANDLE + 1);
 
     Require(scePadInit_nid_postfix() == PAD_OK);
 
@@ -197,7 +208,9 @@ int main() {
 
     for (int handle : {standard, special, remote, -1, 0, 9999, 0x3710704, 0x3770705}) {
         RequireAnswers(handle, kInvalidHandle);
+        RequireCombinedStateThrows(handle, handle);
     }
+    RequireCombinedStateThrows(PAD_VR_HANDLE, PAD_VR_HANDLE + 1);
 
     for (int handle : {-1, 0, 9999, PAD_HANDLE_BASE + kSecondPort, 0x3710704, 0x3770705}) {
         RequireDeviceInformationRefused(handle, kInvalidHandle);
@@ -206,8 +219,10 @@ int main() {
     RequireDisconnectedDevice(remote);
     PadSetPortConnected_nid_postfix(kFirstPort, true);
     RequireConnectedDeviceThrows(standard);
+    PadData state{};
+    Require(scePadReadState(standard, &state) == PAD_OK && state.connected_count == 1);
     PadSetPortConnected_nid_postfix(kFirstPort, false);
-    RequireDisconnectedDevice(standard);
+    RequireDisconnectedDevice(standard, 1);
     const int second = scePadOpen_nid_postfix(kFirstUser + kSecondPort, PAD_PORT_TYPE_STANDARD, 0, nullptr);
     Require(second == PAD_HANDLE_BASE + kSecondPort);
     RequireDisconnectedDevice(second);
@@ -224,6 +239,6 @@ int main() {
     Require(scePadClose_nid_postfix(standard) == PAD_OK);
     RequireDeviceInformationRefused(remote, kInvalidHandle);
     RequireDeviceInformationRefused(special, kInvalidHandle);
-    RequireDisconnectedDevice(standard);
+    RequireDeviceInformationRefused(standard, kInvalidHandle);
     return 0;
 }

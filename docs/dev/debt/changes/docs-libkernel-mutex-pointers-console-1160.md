@@ -6,4 +6,4 @@
 
 ## change [sceKernelMmap output]
 
-- [sceKernelMmap output](../../../core/libs/prx/libkernel/DirectMemory/Export.cpp) (libkernel) - the new address is stored through `res` with `GuestCopyOut`. When that copy fails (a null or unwritable `res`), the call returns `EFAULT` and removes the new mapping. Known difference: a PS5 payload process (firmware 11.60, one run) raised `SIGSEGV` for a null `res`, a `PROT_NONE` page and an unmapped page. Whether the mapping stays there and what a title process does are not measured. If the mapping replaced an existing range with `MAP_FIXED`, that range stays unmapped and is not restored.
+- [sceKernelMmap output](../../../core/libs/prx/libkernel/DirectMemory/Export.cpp) (libkernel) - the new address is stored through `res` after the mapping is made. A null or unwritable `res` calls `GuestFault_nid_no_patch` with `errno` preserved, as a PS5 payload process (firmware 11.60, one run) raised `SIGSEGV` for a null `res`, a `PROT_NONE` page and an unmapped page. The mapping is left in place, because the store follows the map; whether it stays on the console and what a title process does are not measured.

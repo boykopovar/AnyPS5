@@ -249,6 +249,22 @@ std::uint32_t ShaderRuns = 0;
 Samples Run(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTarget& target, const Program& program, const std::array<std::uint32_t, 8>& texture, const std::array<std::uint32_t, 4>& sampler, const std::vector<Coordinate>& coordinates) {
     ++ShaderRuns;
     Samples samples;
+    std::vector<std::uint32_t> userData(16, 0u);
+    const auto buffer = BufferDescriptor(Buffer.data(), static_cast<std::uint32_t>(Buffer.size() * 4u));
+    std::copy(buffer.begin(), buffer.end(), userData.begin());
+    std::copy(texture.begin(), texture.end(), userData.begin() + 4);
+    std::copy(sampler.begin(), sampler.end(), userData.begin() + 12);
+    const auto code = program.code;
+    const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)}}};
+    const ShaderRecompiler::ShaderComputeStageInfo compute{{Threads, 1, 1}, 0u, {false, false, false}, false, 1};
+    ShaderRecompiler::RecompileRequest request{
+        {ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(code.data()), code, 0, {}},
+        {32, 0, userData, compute, std::nullopt, std::nullopt, memory},
+        target,
+        {0, 0, 0, 128}
+    };
+    request.useCache = false;
+    const auto result = ShaderRecompiler::Recompile(request);
     for (std::size_t first = 0; first < coordinates.size(); first += Threads) {
         Buffer.fill(0xdeadbeefu);
         for (std::uint32_t lane = 0; lane < Threads; ++lane) {
@@ -257,22 +273,6 @@ Samples Run(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTarget
             Buffer[lane * Words + 1u] = std::bit_cast<std::uint32_t>(coordinate.v);
             Buffer[lane * Words + 2u] = 0xffffc0c0u | (static_cast<std::uint32_t>(coordinate.du) & 0x3fu) | ((static_cast<std::uint32_t>(coordinate.dv) & 0x3fu) << 8u);
         }
-        std::vector<std::uint32_t> userData(16, 0u);
-        const auto buffer = BufferDescriptor(Buffer.data(), static_cast<std::uint32_t>(Buffer.size() * 4u));
-        std::copy(buffer.begin(), buffer.end(), userData.begin());
-        std::copy(texture.begin(), texture.end(), userData.begin() + 4);
-        std::copy(sampler.begin(), sampler.end(), userData.begin() + 12);
-        const auto code = program.code;
-        const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)}}};
-        const ShaderRecompiler::ShaderComputeStageInfo compute{{Threads, 1, 1}, 0u, {false, false, false}, false, 1};
-        ShaderRecompiler::RecompileRequest request{
-            {ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(code.data()), code, 0, {}},
-            {32, 0, userData, compute, std::nullopt, std::nullopt, memory},
-            target,
-            {0, 0, 0, 128}
-        };
-        request.useCache = false;
-        const auto result = ShaderRecompiler::Recompile(request);
         device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
         device.WaitIdle();
         for (std::uint32_t lane = 0; lane < Threads && first + lane < coordinates.size(); ++lane) {
@@ -374,7 +374,8 @@ int main(int argc, char** argv) {
         std::uint32_t parts = 1u;
         bool selected = false;
         bool implicitComputedOffset = false;
-        for (int index = 1; index < argc; ++index) {
+        const bool mc = argc > 1 && std::string_view(argv[1]) == "--mc";
+        for (int index = 1; !mc && index < argc; ++index) {
             const std::string_view argument(argv[index]);
             if (argument == "--without-compute-derivatives") {
                 forced = true;
@@ -417,6 +418,97 @@ int main(int argc, char** argv) {
         }
         target.supportedCapabilities = capabilities;
         target.supportedExtensions = extensions;
+        if (mc) {
+            Require(argc >= 5 && argc <= 7, "invalid MC test arguments");
+            const auto clamp = static_cast<std::uint32_t>(std::stoul(argv[2]));
+            const bool oneD = argc >= 6 && std::string_view(argv[5]) == "1d";
+            Require(argc == 5 || oneD || std::string_view(argv[5]) == "2d", "invalid MC image dimension");
+            const std::string_view filter(argv[3]);
+            const bool minified = filter == "min-point" || filter == "min-linear";
+            const bool linear = filter == "linear" || filter == "min-linear";
+            const bool trunc = std::string_view(argv[4]) == "1";
+            const auto reduction = argc == 7 ? static_cast<std::uint32_t>(std::stoul(argv[6])) : 0u;
+            Require(reduction <= 2u, "invalid MC reduction mode");
+            Require((clamp <= 3u || clamp == 6u) && (linear || minified || filter == "point") && (trunc || std::string_view(argv[4]) == "0"), "invalid MC test mode");
+            alignas(256) std::array<std::uint8_t, 16384> texels{};
+            for (std::uint32_t y = 0; y < 4u; ++y) {
+                for (std::uint32_t x = 0; x < 64u; ++x) {
+                    const auto offset = (y * 64u + x) * 4u;
+                    texels[offset] = static_cast<std::uint8_t>(x * 4u);
+                    texels[offset + 1u] = static_cast<std::uint8_t>(y * 80u);
+                    texels[offset + 2u] = static_cast<std::uint8_t>(((x * 37u + y * 53u + 11u) & 63u) * 4u);
+                    texels[offset + 3u] = 252u;
+                }
+            }
+            const auto address = reinterpret_cast<std::uintptr_t>(texels.data());
+            std::array<std::uint32_t, 8> texture{static_cast<std::uint32_t>(address >> 8u), static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (56u << 20u) | (3u << 30u), 15u | (3u << 14u), 0xfacu | (9u << 28u), 0u, 0u, 0u, 0u};
+            const std::array<std::uint32_t, 4> sampler{clamp | (clamp << 3u) | (2u << 6u) | (1u << 15u) | (1u << 19u) | (trunc ? 1u << 27u : 0u) | (reduction << 29u), minified ? 0x100100u : 0u, minified ? (linear ? 0x400000u : 0x100000u) : linear ? 0x500000u : 0u, 0u};
+            constexpr std::array<float, 8> xs{-0.25f, 0.5f - 1.0f / 1024.0f, 0.5f, 1.0f - 1.0f / 65536.0f, 1.0f + 1.0f / 512.0f, 31.75f, 63.75f, 64.25f};
+            constexpr std::array<float, 8> ys{-0.25f, 0.5f - 1.0f / 1024.0f, 0.5f, 1.0f - 1.0f / 65536.0f, 1.0f + 1.0f / 512.0f, 2.75f, 3.75f, 4.25f};
+            std::vector<Coordinate> coordinates;
+            for (const auto x : xs) for (const auto y : ys) coordinates.push_back({x, y});
+            constexpr std::array<float, 8> mirrorXs{-64.25f, -1.0f - 1.0f / 65536.0f, -1.0f, -1.0f + 1.0f / 65536.0f, -0.5f, -1.0f / 512.0f, 0.5f, 64.25f};
+            constexpr std::array<float, 8> mirrorYs{-4.25f, -1.0f - 1.0f / 65536.0f, -1.0f, -1.0f + 1.0f / 65536.0f, -0.5f, -1.0f / 512.0f, 0.5f, 4.25f};
+            for (const auto x : mirrorXs) for (const auto y : mirrorYs) coordinates.push_back({x, y});
+            constexpr std::array<float, 4> precisionBoundaries{1.0f - 3.0f / 1024.0f, 0.5f - 3.0f / 1024.0f, 1.0f - 3.0f / 2048.0f, 0.5f - 3.0f / 2048.0f};
+            for (const auto value : precisionBoundaries) coordinates.push_back({value, value});
+            constexpr std::array<float, 8> centerXs{0.5f, 1.5f, 2.5f, 5.5f, 6.5f, 7.5f, 8.5f, 63.5f};
+            constexpr std::array<float, 8> centerYs{0.5f, 1.5f, 2.5f, 3.5f, -0.5f, -1.5f, -2.5f, 4.5f};
+            for (const auto x : centerXs) for (const auto y : centerYs) coordinates.push_back({x, y});
+            constexpr std::array<float, 8> transitionXs{6.25f, 6.5f - 1.0f / 65536.0f, 6.5f, 6.5f + 1.0f / 65536.0f, 6.75f, 7.25f, 7.5f, 7.75f};
+            constexpr std::array<float, 8> transitionYs{0.25f, 0.5f - 1.0f / 65536.0f, 0.5f, 0.5f + 1.0f / 65536.0f, 0.75f, 1.25f, 1.5f, 1.75f};
+            for (const auto x : transitionXs) for (const auto y : transitionYs) coordinates.push_back({x, y});
+            auto program = LevelZero;
+            alignas(256) std::array<std::uint32_t, 18> oneDCode = LevelZeroCode;
+            if (oneD) {
+                texture[2] = 15u;
+                texture[3] = 0xfacu | (8u << 28u);
+                oneDCode[6] &= ~0x38u;
+                program.code = oneDCode;
+            }
+            const auto samples = Run(*device, target, program, texture, sampler, coordinates);
+            const auto quantize = [&](double value) {
+                const auto scaled = value * 256.0;
+                const auto down = std::floor(scaled);
+                const auto fraction = scaled - down;
+                const auto rounded = down + (fraction > 0.5 || (fraction == 0.5 && std::fmod(down, 2.0) != 0.0) ? 1.0 : 0.0);
+                const auto fixed = (trunc ? down : rounded) / 256.0;
+                return linear ? std::floor(fixed * 2.0) / 2.0 : fixed;
+            };
+            const auto fetch = [&](double x, double y, std::uint32_t component) {
+                if (clamp == 1u || clamp == 3u) {
+                    if (x < 0.0) x = -x - 1.0;
+                    if (y < 0.0) y = -y - 1.0;
+                }
+                if (clamp == 6u && (x < 0.0 || x >= 64.0 || y < 0.0 || y >= 4.0)) return 0.0;
+                const auto i = static_cast<std::uint32_t>(std::clamp(x, 0.0, 63.0));
+                const auto j = static_cast<std::uint32_t>(std::clamp(y, 0.0, 3.0));
+                return static_cast<double>(texels[(j * 64u + i) * 4u + component]) / 255.0;
+            };
+            Require(samples.size() == coordinates.size(), "MC sample dispatch lost coordinates");
+            for (std::size_t lane = 0; lane < coordinates.size(); ++lane) {
+                const auto x = quantize(coordinates[lane].u) - (linear ? 0.5 : 0.0);
+                const auto y = oneD ? 0.0 : quantize(coordinates[lane].v) - (linear ? 0.5 : 0.0);
+                const auto i = std::floor(x), j = std::floor(y);
+                const auto a = linear ? x - i : 0.0, b = linear && !oneD ? y - j : 0.0;
+                for (std::uint32_t component = 0; component < 4u; ++component) {
+                    const std::array<double, 4> values{fetch(i, j, component), fetch(i + 1.0, j, component), fetch(i, j + 1.0, component), fetch(i + 1.0, j + 1.0, component)};
+                    const std::array<double, 4> weights{(1.0 - a) * (1.0 - b), a * (1.0 - b), (1.0 - a) * b, a * b};
+                    auto expected = 0.0;
+                    for (std::size_t tap = 0; tap < values.size(); ++tap) expected += values[tap] * weights[tap];
+                    if (reduction != 0u) {
+                        expected = values[0];
+                        for (std::size_t tap = 1; tap < values.size(); ++tap) {
+                            if (weights[tap] > 0.0) expected = reduction == 1u ? std::min(expected, values[tap]) : std::max(expected, values[tap]);
+                        }
+                    }
+                    const auto actual = std::bit_cast<float>(samples[lane][component]);
+                    Require(std::isfinite(actual) && std::fabs(static_cast<double>(actual) - expected) <= 1e-4, "MC sampler differs from the native gfx1032 model at lane " + std::to_string(lane) + " component " + std::to_string(component) + ": got " + std::to_string(actual) + ", expected " + std::to_string(expected));
+                }
+            }
+            std::cout << "MC_COORD_TRUNC oracle model passed " << coordinates.size() << " coordinate pairs\n";
+            return 0;
+        }
         FillTexture(SingleLevel, 1);
         if (implicitComputedOffset) {
             target.nonConstantImageOffsets = false;
@@ -560,6 +652,10 @@ int main(int argc, char** argv) {
         }
         return finish(coverage);
     } catch (const std::exception& error) {
+        if (std::string_view(error.what()).find("does not support min/max filtering") != std::string_view::npos) {
+            std::puts("skipped, the device does not support min/max filtering for the texture format the test samples");
+            return VulkanTestSkipped;
+        }
         std::cerr << error.what() << '\n';
         return 1;
     }

@@ -1,5 +1,6 @@
 import argparse
 import errno
+import hashlib
 import io
 import json
 import math
@@ -214,6 +215,17 @@ class TrialLimitReached(Exception):
     pass
 
 
+def display_signature(path):
+    with path.open("rb") as stream:
+        header = stream.read(54)
+        if len(header) != 54 or header[:2] != b"BM" or int.from_bytes(header[2:6], "little") != os.fstat(stream.fileno()).st_size:
+            raise ValueError(f"invalid or incomplete replay bitmap: {path.name}")
+        digest = hashlib.sha256(header)
+        while block := stream.read(1024 * 1024):
+            digest.update(block)
+        return header[18:26], digest.digest()
+
+
 class Minimizer:
     CALL_KINDS = {
         "register-shader", "resolve-shader-abi", "resolve-graphics-abi",
@@ -229,9 +241,14 @@ class Minimizer:
         self.trials = 0
         self.filter = Path(args.filter).resolve()
         self.replay = Path(args.replay).resolve()
+        reference = getattr(args, "reference_replay", None)
+        self.reference_replay = Path(reference).resolve() if reference is not None else None
+        self.original_display_pair = None
         self.capture = Path(args.capture).resolve()
         self.output = Path(os.path.abspath(args.output))
         self.remove_output_on_error = False
+        plan_output = getattr(args, "plan_output", None)
+        self.plan_output = Path(os.path.abspath(plan_output)) if plan_output is not None else None
         self.cleanup_failed = False
 
     def cleanup(self, path, ignore_errors=False):
@@ -296,11 +313,27 @@ class Minimizer:
         return description
 
     @staticmethod
-    def write_plan(path, calls, chunks):
+    def plan_text(calls, chunks):
         lines = ["aps5-frame-filter 1"]
         lines.extend(f"call {index}" for index in sorted(calls))
         lines.extend(f"chunk {index}" for index in sorted(chunks))
-        path.write_text("\n".join(lines) + "\n", encoding="ascii")
+        return "\n".join(lines) + "\n"
+
+    @staticmethod
+    def write_plan(path, calls, chunks):
+        path.write_text(Minimizer.plan_text(calls, chunks), encoding="ascii")
+
+    def publish_plan(self, calls, chunks):
+        self.plan_output.parent.mkdir(parents=True, exist_ok=True)
+        created = False
+        try:
+            with self.plan_output.open("x", encoding="ascii", newline="\n") as handle:
+                created = True
+                handle.write(self.plan_text(calls, chunks))
+        except BaseException:
+            if created:
+                self.plan_output.unlink(missing_ok=True)
+            raise
 
     @staticmethod
     def reducible_chunks(description, removed_calls):
@@ -341,6 +374,47 @@ class Minimizer:
         matched = returncode == self.args.expect_exit_code and self.pattern.search(stdout_text + "\n" + stderr_text) is not None
         return matched, f"exit={returncode}, predicate={'matched' if matched else 'not matched'}"
 
+    def check_replay(self, capture, workdir):
+        if self.reference_replay is None:
+            return self.replay_once(capture, workdir)
+
+        signatures = []
+        for arm, replay in (("baseline", self.reference_replay), ("candidate", self.replay)):
+            arm_dir = workdir / arm
+            arm_dir.mkdir()
+            frames = arm_dir / "frames"
+            command = [*self.command(replay), str(capture), "--strict", "--no-synthesize"]
+            command.extend(argument.replace("{trial_dir}", str(arm_dir)) for argument in self.args.replay_arg)
+            command.extend(("--frames", str(frames)))
+            try:
+                with (arm_dir / "replay.stdout").open("wb") as stdout, (arm_dir / "replay.stderr").open("wb") as stderr:
+                    status = run_replay(command, stdout, stderr, self.args.replay_timeout)
+            except ReplayCleanupError:
+                self.cleanup_failed = True
+                raise
+            except subprocess.TimeoutExpired:
+                return False, f"{arm} replay timed out after {self.args.replay_timeout:g}s"
+            if status != 0:
+                return False, f"{arm} replay exited with status {status}"
+            try:
+                signatures.append(display_signature(frames / f"replay-{self.args.match_display}.bmp"))
+            except FileNotFoundError:
+                return False, f"{arm} replay did not produce display {self.args.match_display}"
+            except ValueError as error:
+                return False, f"{arm} replay: {error}"
+
+        baseline, candidate = signatures
+        if baseline[0] != candidate[0]:
+            return False, f"display {self.args.match_display} has different dimensions"
+        if baseline == candidate:
+            return False, f"display {self.args.match_display} is identical"
+        pair = tuple(signatures)
+        if self.original_display_pair is None:
+            self.original_display_pair = pair
+        if pair != self.original_display_pair:
+            return False, f"display {self.args.match_display} differs from the original output pair"
+        return True, f"display {self.args.match_display} matches the original output pair"
+
     def predicate(self, calls, chunks):
         if self.trials >= self.args.max_trials:
             raise TrialLimitReached
@@ -356,7 +430,7 @@ class Minimizer:
             for run in range(self.args.confirm_runs):
                 workdir = root / f"replay-{run + 1}"
                 workdir.mkdir()
-                matched, detail = self.replay_once(capture, workdir)
+                matched, detail = self.check_replay(capture, workdir)
                 if not matched:
                     print(f"trial {self.trials}: rejected ({detail})", file=sys.stderr)
                     return False
@@ -444,14 +518,27 @@ def parse_args(argv=None):
     parser.add_argument("--replay", required=True, type=Path)
     parser.add_argument("--filter", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
-    parser.add_argument("--match-regex", required=True, help="regular expression that identifies the failure in replay stdout or stderr")
-    parser.add_argument("--expect-exit-code", required=True, type=int)
+    parser.add_argument("--plan-output", type=Path, help="write the confirmed removal plan; apply it with the filter's apply command to the original capture")
+    predicate = parser.add_mutually_exclusive_group(required=True)
+    predicate.add_argument("--match-regex", help="regular expression that identifies the failure in replay stdout or stderr")
+    predicate.add_argument("--match-display", type=int, help="index of a display buffer whose baseline and candidate bitmaps must stay different")
+    parser.add_argument("--expect-exit-code", type=int)
+    parser.add_argument("--reference-replay", type=Path, help="baseline replay executable for --match-display")
     parser.add_argument("--confirm-runs", type=int, default=2)
     parser.add_argument("--max-trials", type=int, default=1000)
     parser.add_argument("--replay-timeout", type=float, default=600)
     parser.add_argument("--temp-dir", type=Path)
     parser.add_argument("--replay-arg", action="append", default=[], help="argument passed through to agc_frame_replay; {trial_dir} expands to a fresh per-run directory")
     args = parser.parse_args(argv)
+    if args.match_display is not None:
+        if args.match_display < 0 or args.reference_replay is None:
+            parser.error("--match-display requires a nonnegative display index and --reference-replay")
+        if args.expect_exit_code is not None:
+            parser.error("--expect-exit-code is only valid with --match-regex")
+        if "--frames" in args.replay_arg:
+            parser.error("--match-display manages the --frames output directory")
+    elif args.expect_exit_code is None or args.reference_replay is not None:
+        parser.error("--match-regex requires --expect-exit-code and cannot use --reference-replay")
     if args.confirm_runs < 2:
         parser.error("--confirm-runs must be at least 2")
     if args.max_trials < 1:
@@ -497,8 +584,21 @@ def main(argv=None):
     if args.output.exists() or args.output.is_symlink():
         print(f"output already exists: {args.output}", file=sys.stderr)
         return 2
+    plan_output = args.plan_output.resolve() if args.plan_output is not None else None
+    if plan_output is not None:
+        if plan_output.exists() or plan_output.is_symlink():
+            print(f"plan output already exists: {args.plan_output}", file=sys.stderr)
+            return 2
+        output_path = args.output.resolve()
+        try:
+            common = Path(os.path.commonpath((output_path, plan_output)))
+        except ValueError:
+            common = None
+        if common in (output_path, plan_output):
+            print("plan output and capture output must be separate paths", file=sys.stderr)
+            return 2
     try:
-        pattern = re.compile(args.match_regex)
+        pattern = re.compile(args.match_regex) if args.match_regex is not None else None
     except (re.error, RecursionError, OverflowError) as error:
         print(f"invalid --match-regex: {error}", file=sys.stderr)
         return 2
@@ -512,7 +612,7 @@ def main(argv=None):
         for run in range(args.confirm_runs):
             workdir = Path(tempfile.mkdtemp(prefix="aps5-frame-baseline-", dir=args.temp_dir))
             try:
-                matched, detail = minimizer.replay_once(minimizer.capture, workdir)
+                matched, detail = minimizer.check_replay(minimizer.capture, workdir)
             finally:
                 minimizer.cleanup(workdir, ignore_errors=True)
             if not matched:
@@ -522,12 +622,13 @@ def main(argv=None):
         _, removed_calls, removed_chunks, calls_complete = minimizer.minimize(call_units, removed_calls, removed_chunks, True)
         chunk_units, removed_groups = minimizer.reducible_chunks(description, removed_calls)
         _, removed_calls, removed_chunks, chunks_complete = minimizer.minimize(chunk_units, removed_calls, removed_chunks, False)
-        minimizer.materialize(removed_calls, removed_chunks, minimizer.output)
         auto_removed_chunks = {entry["index"] for entry in description["chunks"] if entry["kind"] == "delta" and entry["group"] in removed_groups}
+        effective_removed_chunks = removed_chunks | auto_removed_chunks
+        minimizer.materialize(removed_calls, effective_removed_chunks, minimizer.output)
         for run in range(args.confirm_runs):
             workdir = Path(tempfile.mkdtemp(prefix="aps5-frame-final-", dir=args.temp_dir))
             try:
-                matched, detail = minimizer.replay_once(minimizer.output, workdir)
+                matched, detail = minimizer.check_replay(minimizer.output, workdir)
             finally:
                 minimizer.cleanup(workdir, ignore_errors=True)
             if not matched:
@@ -536,8 +637,11 @@ def main(argv=None):
                 minimizer.remove_output_on_error = False
                 return 1
         minimizer.remove_output_on_error = False
+        if minimizer.plan_output is not None:
+            minimizer.publish_plan(removed_calls, removed_chunks | auto_removed_chunks)
         completeness = "minimality search completed" if calls_complete and chunks_complete else "trial limit reached; result is reduced but may not be minimal"
-        write_stdout(f"wrote {minimizer.output}; removed {len(removed_calls)} calls and {len(removed_chunks | auto_removed_chunks)} chunks in {minimizer.trials} trials; final predicate confirmed {args.confirm_runs} times; {completeness}\n")
+        plan_summary = f"; wrote removal plan {minimizer.plan_output}" if minimizer.plan_output is not None else ""
+        write_stdout(f"wrote {minimizer.output}{plan_summary}; removed {len(removed_calls)} calls; explicit chunk removals: {len(removed_chunks)}; dependent delta removals (automatic): {len(auto_removed_chunks)}; {minimizer.trials} trials; final predicate confirmed {args.confirm_runs} times; {completeness}\n")
         return 0
     except KeyboardInterrupt:
         print("frame capture minimization interrupted", file=sys.stderr)

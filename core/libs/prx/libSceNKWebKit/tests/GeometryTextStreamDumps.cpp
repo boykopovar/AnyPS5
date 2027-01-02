@@ -1,5 +1,6 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -111,6 +112,23 @@ void TestFloatRoundedRect() {
     Check(DumpRounded(negative, 0, false).rfind("(-1.50,-2) width=10.13 height=0.50 (top-left", 0) == 0);
 }
 
+void TestFloatRoundedRectBefore9() {
+    const WebCore::FloatRoundedRect value = Rounded();
+    Check(DumpRounded(value) ==
+        "1.00 2.50 3.00 4.00"
+        "\n  topLeft=1.00 2.00"
+        "\n  topRight=3.50 4.00"
+        "\n  bottomLeft=0.00 0.00"
+        "\n  bottomRight=5.00 6.25");
+    Check(DumpRounded(value, NumberRespectingIntegers, true, 2) ==
+        "1 2.50 3 4"
+        "\n      topLeft=1 2"
+        "\n      topRight=3.50 4"
+        "\n      bottomLeft=0 0"
+        "\n      bottomRight=5 6.25");
+    Check(DumpRounded(value, SVGStyleRect, false, 2) == "1.00 2.50 3.00 4.00\ntopLeft=1.00 2.00\ntopRight=3.50 4.00\nbottomLeft=0.00 0.00\nbottomRight=5.00 6.25");
+}
+
 void TestFloatBoxExtent() {
     const FloatBoxExtent value{1.0f, 2.5f, -3.25f, 0.0f};
     Check(DumpExtent(value) == "top: 1.00 right: 2.50 bottom: -3.25 left: 0.00");
@@ -149,6 +167,9 @@ void TestAppendsToExistingText() {
 }
 
 int main() {
+    ProgramSdkVersion::Set(0x05000000);
+    TestFloatRoundedRectBefore9();
+    ProgramSdkVersion::Set(0x09000000);
     TestFloatRoundedRect();
     TestFloatBoxExtent();
     TestAppendsToExistingText();

@@ -1,0 +1,31 @@
+if(NOT DEFINED ROOT OR NOT DEFINED OUTPUT OR NOT DEFINED INPUTS)
+    message(FATAL_ERROR "StartupProbeVersion.cmake requires ROOT, OUTPUT, and INPUTS")
+endif()
+
+separate_arguments(inputList UNIX_COMMAND "${INPUTS}")
+list(SORT inputList)
+
+set(manifest "")
+foreach(relative IN LISTS inputList)
+    set(full "${ROOT}/${relative}")
+    if(NOT EXISTS "${full}")
+        message(FATAL_ERROR "Startup probe version input not found: ${full}")
+    endif()
+    file(SHA256 "${full}" digest)
+    string(APPEND manifest "${relative} ${digest}\n")
+endforeach()
+
+string(SHA256 version "${manifest}")
+string(SUBSTRING "${version}" 0 16 version)
+
+set(content "#include \"prx/libSceAgcDriver/Execution/include/StartupProbeCache.hpp\"\n\nnamespace AgcDriver {\n\nstd::uint64_t StartupProbeSourceVersion() {\n    return 0x${version}ull;\n}\n\n}\n")
+
+set(existing "")
+if(EXISTS "${OUTPUT}")
+    file(READ "${OUTPUT}" existing)
+endif()
+if(NOT existing STREQUAL content)
+    get_filename_component(outputDir "${OUTPUT}" DIRECTORY)
+    file(MAKE_DIRECTORY "${outputDir}")
+    file(WRITE "${OUTPUT}" "${content}")
+endif()

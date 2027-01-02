@@ -35,6 +35,8 @@ LOSS_FIELDS = ("EtwEventsLost", "EtwBuffersLost", "OverflowedPresents")
 METRICS = ("present_fps", "present_ms_p50", "present_ms_p99")
 MAX_TIME = 10**9
 MAX_TOTAL_BYTES = 256 * 1024 * 1024
+INTERVAL_TOLERANCE_MS = Decimal("0.001")
+RELATIVE_TOLERANCE = Decimal("1e-7")
 NOTES = [
     "Present FPS is selected presents divided by the declared window duration. Dropped counts rows marked by PresentMon.",
     "Timing statistics use native intervals with both endpoints inside the capture-relative window. "
@@ -101,7 +103,8 @@ def presentmon_stream(raw, run, recording=None):
     if len(header) != len(set(header)) or not set(CSV_FIELDS).issubset(header):
         raise ValueError("expected distinct PresentMon v1 CSV columns: " + ", ".join(CSV_FIELDS))
     if recording is not None:
-        recording.update(json.dumps(header).encode())
+        recording_order = sorted(range(len(header)), key=header.__getitem__)
+        recording.update(json.dumps([header[index] for index in recording_order]).encode())
     columns = [header.index(field) for field in CSV_FIELDS]
     loss_columns = [(field, header.index(field)) for field in LOSS_FIELDS if field in header]
     pid = run["pid"]
@@ -113,7 +116,7 @@ def presentmon_stream(raw, run, recording=None):
         if len(row) != len(header):
             raise ValueError(f"CSV line {reader.line_num} has the wrong column count")
         if recording is not None:
-            recording.update(json.dumps(row).encode())
+            recording.update(json.dumps([row[index] for index in recording_order]).encode())
         for field, index in loss_columns:
             counter = row[index]
             if not re.fullmatch(r"[0-9]{1,10}", counter) or int(counter) > UINT32_MAX:
@@ -153,15 +156,16 @@ def presentmon_metrics(raw, run, duration, recording=None):
                 if timestamp <= previous:
                     raise ValueError("selected TimeInSeconds must increase strictly")
                 if previous < end and timestamp >= start:
-                    elapsed_ms = float((timestamp - previous) * 1000)
-                    if not interval or not math.isclose(float(interval), elapsed_ms, rel_tol=1e-7, abs_tol=0.001):
+                    elapsed_ms = (timestamp - previous) * 1000
+                    tolerance = max(INTERVAL_TOLERANCE_MS, RELATIVE_TOLERANCE * max(interval, elapsed_ms))
+                    if not interval or abs(interval - elapsed_ms) > tolerance:
                         raise ValueError("msBetweenPresents disagrees with adjacent TimeInSeconds; "
                                          "use the original CSV with all presents")
             else:
                 first = timestamp
             if start <= timestamp < end:
                 if previous is not None and previous >= start:
-                    samples.append(float(interval))
+                    samples.append(interval)
                 presents += 1
                 dropped += row_dropped
             previous = timestamp
@@ -185,8 +189,8 @@ def presentmon_metrics(raw, run, duration, recording=None):
             "dropped": dropped,
             "intervals": len(samples),
             "present_fps": fps,
-            "present_ms_p50": statistics.median(samples),
-            "present_ms_p99": samples[(len(samples) * 99 + 99) // 100 - 1],
+            "present_ms_p50": float(statistics.median(samples)),
+            "present_ms_p99": float(samples[(len(samples) * 99 + 99) // 100 - 1]),
         },
     }
 

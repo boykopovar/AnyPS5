@@ -3,13 +3,19 @@
 #include FT_COLOR_H
 #include FT_PARAMETER_TAGS_H
 #include "prx/libc/include/General.hpp"
+#include <cerrno>
 #include <cstddef>
 #include <limits>
 
 namespace {
 
 FT_Face HostFace(const FreeType::GuestFaceRec* face) {
-    const auto* owner = face ? static_cast<const FreeType::GuestFace*>(face->internal) : nullptr;
+    if (!face) return nullptr;
+    const int savedErrno = errno;
+    void* internal = nullptr;
+    const bool ok = GuestCopyIn_nid_no_patch(&internal, &face->internal, sizeof(internal));
+    errno = savedErrno;
+    const auto* owner = ok ? static_cast<const FreeType::GuestFace*>(internal) : nullptr;
     return owner ? owner->host : nullptr;
 }
 

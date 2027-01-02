@@ -10,7 +10,6 @@
 #include <iomanip>
 #include <limits>
 #include <optional>
-#include <set>
 #include <sstream>
 #include <string>
 
@@ -121,7 +120,7 @@ PeDirectory WindowsTlsBuilder::Build(const std::vector<std::uint8_t>& source, co
     std::vector<TlsAccess> accesses;
     std::vector<GsTrap> gsTraps;
     std::vector<std::uint32_t> branchTargets;
-    std::set<Domain::VirtualAddress> entryRoots;
+    std::vector<Domain::VirtualAddress> entryRoots;
     const auto instructions = Relinker::CodeInstructionCollector().Collect(source, headers, [&](auto completed, auto total) { report(7000 * completed / total); }, &entryRoots, message, functionSymbolRoots, tailEntries);
     std::uint64_t scanned = 0;
 
@@ -144,7 +143,7 @@ PeDirectory WindowsTlsBuilder::Build(const std::vector<std::uint8_t>& source, co
             const bool insidePrevious = *instruction < decodedEnd;
             decodedEnd = std::max(decodedEnd, *instruction + info.Length);
             const auto checkProtectedEntry = [&](const std::size_t length) {
-                const auto entry = entryRoots.upper_bound(*instruction);
+                const auto entry = std::upper_bound(entryRoots.begin(), entryRoots.end(), *instruction);
                 if (entry != entryRoots.end() && *entry - *instruction < length)
                     throw Domain::RelinkerException("TLS rewrite would overwrite an executable entry point", header.Offset + *entry - header.MappedAddress);
             };
@@ -157,7 +156,7 @@ PeDirectory WindowsTlsBuilder::Build(const std::vector<std::uint8_t>& source, co
 
             if (info.SegmentPrefix == 0x65 && !insidePrevious) {
                 if (info.HasMemoryOperand) {
-                    const auto entry = entryRoots.upper_bound(*instruction);
+                    const auto entry = std::upper_bound(entryRoots.begin(), entryRoots.end(), *instruction);
                     gsTraps.push_back({rva, info.Length, entry != entryRoots.end() && *entry - *instruction < info.Length ? std::optional<Domain::FileByteOffset>(header.Offset + *entry - header.MappedAddress) : std::nullopt});
                 }
                 continue;

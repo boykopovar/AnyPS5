@@ -213,6 +213,7 @@ LaneOperationProbeResult ProbeLaneOperations(VulkanDevice& device, const ShaderR
                 device.WaitIdle();
                 Compare(result, program.forms, wave);
             } catch (const std::exception& error) {
+                result.incomplete = true;
                 result.unchecked.push_back(name + ": " + error.what());
                 if (!submitting) continue;
                 result.unchecked.back() += ", and nothing after it";

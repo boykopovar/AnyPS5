@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
+#include <new>
 #include <typeinfo>
 
 namespace {
@@ -139,20 +140,30 @@ void TestVecDtorDuringStackUnwinding() {
 }
 #endif
 
+struct Counted {
+    int value;
+    ~Counted() { ++destructorCalls; }
+};
+
+void APS5_VABI DestroyCounted(void* object) {
+    static_cast<Counted*>(object)->~Counted();
+}
+
+[[noreturn]] void ThrowCounted(int value) {
+    void* object = __cxa_allocate_exception_nid_postfix(sizeof(Counted));
+    ::new (object) Counted{value};
+    __cxa_throw_nid_postfix(object, const_cast<std::type_info*>(&typeid(Counted)), reinterpret_cast<void (*)(void*)>(DestroyCounted));
+}
+
 void TestCurrentExceptionInCatch() {
     destructorCalls.store(0);
     GuestExceptionPointer outside(_ZSt17current_exceptionv_nid_postfix());
     Require(_ZNKSt15__exception_ptr13exception_ptr6_M_getEv_nid_postfix(&outside) == nullptr, "current_exception outside catch returned non-null");
 
-    struct Counted {
-        int value;
-        ~Counted() { ++destructorCalls; }
-    };
-
     void* caughtAddr = nullptr;
     GuestExceptionPointer retained(nullptr);
     try {
-        throw Counted{99};
+        ThrowCounted(99);
     } catch (const Counted& value) {
         caughtAddr = const_cast<Counted*>(&value);
         GuestExceptionPointer captured(_ZSt17current_exceptionv_nid_postfix());

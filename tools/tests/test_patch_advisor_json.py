@@ -85,6 +85,15 @@ class PatchAdvisorJsonTests(unittest.TestCase):
         for record in (second, third, fourth, fifth, sixth):
             self.assertNotIn("conversion_options", record)
 
+    def test_json_names_missing_and_unknown_catalog_fields(self):
+        invalid = dict(self.entry, descripton="typo")
+        del invalid["targets"]
+        self.write_index([invalid, self.entry])
+        code, data = self.run_json(return_value=subprocess.CompletedProcess([], 0, VERIFIED, ""))
+        self.assertEqual(code, 0)
+        self.assertEqual(data["entries"][0]["reason"], "invalid fields (missing: targets; unknown: descripton)")
+        self.assertEqual(data["entries"][1]["status"], "verified")
+
     def test_json_failure_statuses(self):
         self.write_index([dict(self.entry, contentVersion="02.000.000")])
         self.assertEqual(self.run_json(), (1, {"schemaVersion": 1, "status": "no_match", "entries": []}))

@@ -43,23 +43,33 @@
 
 #include "prx/libwebrtc/libwebrtc.hpp"
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
 
 #include <stdexcept>
 
 namespace {
 
-WebRtcPlatformThread& Checked(WebRtcPlatformThread* thread, const char* function) {
+WebRtcPlatformThread LoadThread(const WebRtcPlatformThread* thread, const char* function) {
     if (!thread)
         throw std::invalid_argument(function);
-    return *thread;
+    WebRtcPlatformThread copy{};
+    if (!GuestCopyIn_nid_no_patch(&copy, thread, sizeof(copy)))
+        GuestFault_nid_no_patch(function);
+    return copy;
 }
 
-void Finalize(WebRtcPlatformThread& thread) {
-    if (!thread.hasHandle)
+void StoreThread(WebRtcPlatformThread* thread, const WebRtcPlatformThread& value, const char* function) {
+    if (!GuestCopyOut_nid_no_patch(thread, &value, sizeof(value)))
+        GuestFault_nid_no_patch(function);
+}
+
+void Finalize(WebRtcPlatformThread* thread, WebRtcPlatformThread& local, const char* function) {
+    if (!local.hasHandle)
         return;
-    if (thread.joinable && _Thrd_join_nid_postfix(thread.handle, nullptr) != 0)
+    if (local.joinable && _Thrd_join_nid_postfix(local.handle, nullptr) != 0)
         throw std::runtime_error("PlatformThread::Finalize: pthread_join failed");
-    thread.hasHandle = false;
+    local.hasHandle = false;
+    StoreThread(thread, local, function);
 }
 
 }
@@ -67,22 +77,30 @@ void Finalize(WebRtcPlatformThread& thread) {
 extern "C" {
 
 void APS5_VABI _ZN3rtc14PlatformThread8FinalizeEv_nid_postfix(WebRtcPlatformThread* thread) {
-    Finalize(Checked(thread, "PlatformThread::Finalize requires a thread"));
+    constexpr const char* function = "PlatformThread::Finalize requires a thread";
+    WebRtcPlatformThread local = LoadThread(thread, function);
+    Finalize(thread, local, function);
 }
 
 void APS5_VABI _ZN3rtc14PlatformThreadD1Ev_nid_postfix(WebRtcPlatformThread* thread) {
-    Finalize(Checked(thread, "PlatformThread::~PlatformThread requires a thread"));
+    constexpr const char* function = "PlatformThread::~PlatformThread requires a thread";
+    WebRtcPlatformThread local = LoadThread(thread, function);
+    Finalize(thread, local, function);
 }
 
 WebRtcPlatformThread* APS5_VABI _ZN3rtc14PlatformThreadaSEOS0__nid_postfix(WebRtcPlatformThread* thread, WebRtcPlatformThread* other) {
-    WebRtcPlatformThread& target = Checked(thread, "PlatformThread::operator= requires a thread");
-    WebRtcPlatformThread& source = Checked(other, "PlatformThread::operator= requires a source");
-    Finalize(target);
+    constexpr const char* targetError = "PlatformThread::operator= requires a thread";
+    constexpr const char* sourceError = "PlatformThread::operator= requires a source";
+    WebRtcPlatformThread target = LoadThread(thread, targetError);
+    WebRtcPlatformThread source = LoadThread(other, sourceError);
+    Finalize(thread, target, targetError);
     target.handle = source.handle;
     target.hasHandle = source.hasHandle;
     target.joinable = source.joinable;
     source.hasHandle = false;
-    return &target;
+    StoreThread(thread, target, targetError);
+    StoreThread(other, source, sourceError);
+    return thread;
 }
 
 }

@@ -175,7 +175,7 @@ bool MeasuredProcdescDescriptor(int descriptor) {
 }
 
 std::int64_t DescriptorLowWater(const KernelEvent& change) {
-    if ((change.fflags & NOTE_LOWAT) == 0 || !GuestSockets::IsOpen(static_cast<int>(change.ident))) {
+    if ((change.fflags & NOTE_LOWAT) == 0 || !GuestSockets::IsSocket(static_cast<int>(change.ident))) {
         return 0;
     }
     if (change.data > 1 && GuestSockets::Type(static_cast<int>(change.ident)) != 1) {
@@ -195,7 +195,7 @@ void RejectEdgeWriteMark(const KernelEvent& change, std::int64_t lowWater) {
 }
 
 bool LowWaterAlwaysMet(const KernelEvent& change) {
-    return (change.fflags & NOTE_LOWAT) != 0 && change.data < 1 && GuestSockets::IsOpen(static_cast<int>(change.ident));
+    return (change.fflags & NOTE_LOWAT) != 0 && change.data < 1 && GuestSockets::IsSocket(static_cast<int>(change.ident));
 }
 
 int AddKnote(const KernelEqueueRef& queue, KernelEqueueEvent& event, const KernelEvent& change) {
@@ -385,7 +385,7 @@ int AddDescriptorKnote(const KernelEqueueRef& queue, KernelEvent& change, std::u
     if (descriptor == 0 && change.filter == EVFILT_READ && File::IsHostStream(descriptor)) {
         return AddStandardInputKnote(queue, change, flags);
     }
-    const bool socket = GuestSockets::IsOpen(descriptor);
+    const bool socket = GuestSockets::IsSocket(descriptor);
     std::int64_t data = 0;
     bool eof = false;
     bool writable = false;
@@ -401,6 +401,11 @@ int AddDescriptorKnote(const KernelEqueueRef& queue, KernelEvent& change, std::u
     }
     const auto lowWater = DescriptorLowWater(change);
     if ((flags & EV_CLEAR) != 0) {
+#ifdef _WIN32
+        if (socket && !GuestSockets::IsOpen(descriptor)) {
+            NotImplemented_nid_no_patch("kevent: EV_CLEAR on a libSceNet socket on Windows");
+        }
+#endif
         RejectEdgeWriteMark(change, lowWater);
     }
     auto event = EqueueDescriptorEvent(descriptor, change.filter, flags, change.udata);
@@ -522,8 +527,9 @@ void TouchUserKnote(KernelEqueueEvent& event, KernelEvent& change) {
 int ModifyKnote(const KernelEqueueRef& queue, KernelEvent& change, bool setDefaultTimerPeriod = false);
 
 int ModifyTimerKnote(const KernelEqueueRef& queue, KernelEvent& change) {
-    if ((change.flags & ~(EV_ADD | EV_ONESHOT | EV_ENABLE | EV_DISABLE)) != 0) {
-        NotImplemented_nid_no_patch("kevent: changing an EVFILT_TIMER with flags other than EV_ADD, EV_ONESHOT, EV_ENABLE and EV_DISABLE");
+    const bool receipt = change.flags == (EV_ADD | EV_RECEIPT) && change.data > 0;
+    if (!receipt && (change.flags & ~(EV_ADD | EV_ONESHOT | EV_ENABLE | EV_DISABLE)) != 0) {
+        NotImplemented_nid_no_patch("kevent: unsupported flags for an EVFILT_TIMER change");
     }
     auto periodNs = TimerPeriodNanos(change.data, change.fflags);
     if (change.data < 0 || (change.fflags & ~NOTE_TIMER_PRECMASK) != 0 || !periodNs) {
@@ -535,17 +541,12 @@ int ModifyTimerKnote(const KernelEqueueRef& queue, KernelEvent& change) {
     bool oneShot = false;
     bool overflow = false;
     const bool oneShotChange = (change.flags & EV_ONESHOT) != 0;
-    const int error = GuestErrno(queue->EditEvent(change.ident, change.filter, [&change, &oneShot, &overflow, oneShotChange, periodNs](KernelEqueueEvent& event) {
+    const int error = GuestErrno(queue->EditEvent(change.ident, change.filter, [&change, &oneShot, &overflow, oneShotChange, periodNs, receipt](KernelEqueueEvent& event) {
         if (event.intervalNs == 0) {
             oneShot = !oneShotChange;
             return;
         }
-        if (!event.enabled) {
-            event.intervalNs = *periodNs;
-            event.event.udata = change.udata;
-            return;
-        }
-        if (*periodNs > std::numeric_limits<std::uint64_t>::max() - event.deadlineNs) {
+        if ((event.enabled || receipt) && *periodNs > std::numeric_limits<std::uint64_t>::max() - event.deadlineNs) {
             overflow = true;
             return;
         }
@@ -558,6 +559,7 @@ int ModifyTimerKnote(const KernelEqueueRef& queue, KernelEvent& change) {
     if (overflow) {
         NotImplemented_nid_no_patch("kevent: re-adding an EVFILT_TIMER with a period that overflows the armed expiry");
     }
+    if (receipt) return error;
     change.fflags = 0;
     change.data = 0;
     if (error != 0 || (change.flags & (EV_ENABLE | EV_DISABLE)) == 0) {
@@ -906,7 +908,6 @@ int APS5_VABI kevent_nid_postfix(int descriptor, const KernelEvent* changelist, 
         if (!GuestCopyIn_nid_no_patch(&limit, timeout, sizeof(limit))) {
             return PosixFailure(GUEST_EFAULT);
         }
-        timeout = &limit;
     }
     const auto queue = FindKqueue(descriptor);
     if (!queue) {
@@ -959,12 +960,12 @@ int APS5_VABI kevent_nid_postfix(int descriptor, const KernelEvent* changelist, 
     std::optional<std::uint64_t> deadline;
     bool poll = false;
     if (timeout != nullptr) {
-        if (timeout->tv_sec < 0 || timeout->tv_nsec < 0 || timeout->tv_nsec >= 1000000000LL) {
+        if (limit.tv_sec < 0 || limit.tv_nsec < 0 || limit.tv_nsec >= 1000000000LL) {
             return PosixFailure(GUEST_EINVAL);
         }
-        poll = timeout->tv_sec == 0 && timeout->tv_nsec == 0;
+        poll = limit.tv_sec == 0 && limit.tv_nsec == 0;
         if (!poll) {
-            deadline = ScanDeadline(*timeout);
+            deadline = ScanDeadline(limit);
         }
     }
     KernelEvent scratch[KQ_STACK_EVENTS];
