@@ -373,6 +373,14 @@ void compositionTests() {
     }
     require(inside(scrolled, field, OverlayColor::Accent) == 1 + 3, "a long composition does not draw one caret and three underlines");
 
+    const auto selectedTail = AgcDriver::LayOutKeyboard(composing(text, 60, u"x\U0001F600z", 0, 4), extent);
+    const auto fitting = AgcDriver::LayOutKeyboard(composing(std::u16string(41, u'a'), 41, u"x\uFFFDz", 0, 3), extent);
+    require(sameRects(selectedTail.rects, fitting.rects), "a selected composition was clipped after scrolling");
+
+    const auto wide = AgcDriver::LayOutKeyboard(composing(text, 60, std::u16string(50, u'x'), 2, 1), extent);
+    const auto window = AgcDriver::LayOutKeyboard(composing(u"", 0, std::u16string(44, u'x'), 0, 1), extent);
+    require(sameRects(wide.rects, window.rects), "a composition wider than the field hid the selection");
+
     for (const auto& bad : {composing(u"ab", 1, u"x", 2, 0), composing(u"ab", 1, u"xy", 1, 2), composing(u"ab", 1, u"x", 0, 5)}) {
         bool threw = false;
         try {
