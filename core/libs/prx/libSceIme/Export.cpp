@@ -115,6 +115,7 @@ struct Session {
     std::u16string committedText;
     bool hasCommittedText = false;
     std::uint32_t caret = 0;
+    std::uint32_t reportedCaret = 0;
     std::deque<ImeEvent> events;
     std::deque<PendingInput> hostInputs;
     ImeComposition composition;
@@ -283,6 +284,8 @@ void QueueCaretSteps(Session& session, uint32_t direction, std::size_t steps) {
         ImeEvent event{};
         event.id = EventUpdateCaret;
         event.param.caret_move = direction;
+        if (direction == CaretMoveLeft && session.reportedCaret > 0) --session.reportedCaret;
+        if (direction == CaretMoveRight && session.reportedCaret < session.committedText.size()) ++session.reportedCaret;
         session.events.push_back(event);
     }
 }
@@ -341,6 +344,11 @@ void RestoreRefusedFilteredEdit(Session& session, const std::u16string& oldText,
     session.caret = static_cast<std::uint32_t>(restored);
     if (navigated != 0) MoveCaretOutOfCrLf(session.text, session.caret);
     NormalizeCaret(session);
+    const auto reported = session.reportedCaret;
+    if (reported != session.caret && session.text == session.committedText) {
+        if (reported > session.caret) QueueCaretSteps(session, CaretMoveLeft, reported - session.caret);
+        else QueueCaretSteps(session, CaretMoveRight, session.caret - reported);
+    }
 }
 
 bool CommitFilteredEdit(Session& session, const std::u16string* filtered, const std::u16string& oldText,
@@ -1305,6 +1313,7 @@ int APS5_VABI sceImeUpdate(EventHandler handler) {
                     filterText = g_session->text;
                     filterOldText = outcome.deferred->oldText;
                     filterOldCaret = outcome.deferred->oldCaret;
+                    if (filterOldText == g_session->committedText) g_session->reportedCaret = filterOldCaret;
                     filterEditCaret = g_session->caret;
                     if (filterText.size() < filterOldText.size()) MoveCaretOutOfCrLf(filterText, g_session->caret);
                     filterTentativeCaret = g_session->caret;

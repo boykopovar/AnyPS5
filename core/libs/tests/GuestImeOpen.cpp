@@ -1399,18 +1399,33 @@ void CheckNestedEraseAtJoinedBreak() {
         if (second == ImeHostInputKind::Backspace) RequireText(events[0], EventUpdateText, u"\r\nb", 0, 0, -1);
         else RequireText(events[0], EventUpdateText, u"ab", 1, 1, -2);
     }
-    Require(sceImeSetText(u"a\rZ\n\r\nb", 7) == 0, "set separated and paired breaks");
     Caret caret{};
     caret.index = 3;
-    Require(sceImeSetCaret(&caret) == 0, "set caret before refused erase");
-    g_nestedUpdateRc = -1;
-    Publish(ImeHostInputKind::Backspace);
-    Publish(ImeHostInputKind::Right);
-    Drain();
-    Require(g_nestedUpdateRc == 0, "nested navigation ran");
-    Publish(ImeHostInputKind::Text, "X");
-    Drain();
-    Require(std::u16string(buffers.text) == u"a\rZ\nX\r\nb", "rollback preserves the adjacent CRLF");
+    const auto rollback = [&](const std::vector<ImeHostInputKind>& moves, const std::vector<uint32_t>& steps,
+                              const std::u16string& marked, uint32_t index) {
+        Require(sceImeSetText(u"a\rZ\n\r\nb", 7) == 0, "set separated and paired breaks");
+        Require(sceImeSetCaret(&caret) == 0, "set caret before refused erase");
+        g_nestedUpdateRc = -1;
+        Publish(ImeHostInputKind::Backspace);
+        for (const auto move : moves) Publish(move);
+        const auto events = Drain();
+        Require(g_nestedUpdateRc == 0 && events.size() == steps.size(), "rollback caret step count");
+        for (std::size_t i = 0; i < steps.size(); ++i) {
+            Require(events[i].id == EventUpdateCaret && events[i].param.caret_move == steps[i], "rollback caret step");
+        }
+        Require(std::u16string(buffers.text) == u"a\rZ\n\r\nb", "refused erase preserves the original text");
+        Publish(ImeHostInputKind::Text, "X");
+        const auto marker = Drain();
+        Require(marker.size() == 1, "only the marker insertion updates text");
+        RequireText(marker[0], EventUpdateText, marked, index + 1, index, 1);
+        Require(std::u16string(buffers.text) == marked, "rollback preserves the adjacent CRLF");
+    };
+    using Input = ImeHostInputKind;
+    constexpr uint32_t left = 1;
+    constexpr uint32_t right = 2;
+    rollback({Input::Right}, {right, right, left}, u"a\rZ\nX\r\nb", 4);
+    rollback({Input::End, Input::Left}, {right, right, right, right, right, left, right}, u"a\rZ\n\r\nbX", 7);
+    rollback({Input::End, Input::Left, Input::Left}, {right, right, right, right, right, left, left, left}, u"a\rZ\nX\r\nb", 4);
     Require(sceImeSetText(u"ab\rZ\nb", 6) == 0, "set text before filtered removal");
     caret.index = 4;
     Require(sceImeSetCaret(&caret) == 0, "set caret before filtered removal");
