@@ -206,8 +206,8 @@ struct OverlayDetailSample {
     std::optional<double> pipelineCacheHitPercent;
     std::optional<double> flipsPerSecond;
     std::optional<double> presentsPerSecond;
-    std::optional<std::uint64_t> droppedFrames;
-    std::optional<std::uint64_t> repeatedPresents;
+    std::optional<double> droppedFrames;
+    std::optional<double> repeatedPresents;
     std::optional<OverlayMemory> commit;
     std::optional<double> pageFaultsPerSecond;
     std::optional<std::uint64_t> hostImports;

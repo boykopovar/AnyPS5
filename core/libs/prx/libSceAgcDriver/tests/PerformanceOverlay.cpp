@@ -773,7 +773,7 @@ void pageTwoSamplerTest(const Device& device) {
     present(1100ms, 0x2000, 9);
     const auto near = [](const std::optional<double>& value, double expected) { return value.has_value() && std::abs(*value - expected) < 1e-6; };
     Require(near(sample.flipsPerSecond, 60) && near(sample.drawCacheHitPercent, 90), "66 flips and 900 of 1000 draw-cache lookups over 1.1 s are not 60 flips/s and 90 %");
-    Require(sample.droppedFrames == std::optional<std::uint64_t>{2} && sample.repeatedPresents == std::optional<std::uint64_t>{2}, "2 dropped and 2 repeated presents over 1.1 s are not shown as 2/s each");
+    Require(near(sample.droppedFrames, 2 / 1.1) && near(sample.repeatedPresents, 2 / 1.1), "2 dropped and 2 repeated presents over 1.1 s do not retain their unrounded rates");
     Require(sample.pageFaultsPerSecond.has_value() && near(sample.unimplementedPerSecond, 1 / 1.1), "the page faults or the unimplemented calls per second are missing");
     Require(near(sample.cpuCopyMegabytesPerSecond, 10), "11 MiB of address copies over 1.1 s are not 10 MB/s");
     if (std::getenv("APS5_ADDRESS_COPY_MAX_MIB") == nullptr) Require(near(sample.addressCopyCapPercent, 100.0 * 11 / 64), "an 11 MiB build is not 17.2 % of the 64 MiB cap");
@@ -789,6 +789,7 @@ void pageTwoSamplerTest(const Device& device) {
     batch.SubmitAndWait();
     overlay.Release(0);
     const auto content = AgcDriver::ComposeOverlayDetails(sample);
+    Require(std::find(content.below.begin(), content.below.end(), "DROPPED/S: 2  REPEATED/S: 2") != content.below.end(), "2 dropped and 2 repeated presents over 1.1 s are not shown as 2/s each");
     const auto expected = AgcDriver::LayOutOverlay(content, extent, PerformanceOverlay::Corner()).bounds;
     Require(bounds.width == expected.width && bounds.height == expected.height, "page 2 is not drawn from its sample");
     std::printf("page 2 from its sampler (fake driver counters, a 'queue worker 0x0' thread, this process's OS counters):\n");

@@ -570,7 +570,8 @@ OverlayContent ComposeOverlayDetails(const OverlayDetailSample& sample) {
     joined("PIPELINES:", {shown(sample.pipelinesCompiling, [&](std::uint64_t pending) { return "COMPILING " + count(static_cast<double>(pending)); }), shown(sample.pipelinesPerSecond, [&](double made) { return "NEW/S " + count(made); }), shown(compileSecondsLeft, [&](double seconds) { return "LEFT " + FormatOverlayRate(seconds) + " S"; })});
     joined("HIT %:", {shown(sample.drawCacheHitPercent, [&](double percent) { return "DRAW CACHE " + value(percent); }), shown(sample.pipelineCacheHitPercent, [&](double percent) { return "PIPELINES " + value(percent); })});
     joined("", {shown(sample.flipsPerSecond, [&](double flips) { return "FLIPS/S: " + rate(flips); }), shown(sample.presentsPerSecond, [&](double presents) { return "PRESENTS/S: " + rate(presents); })});
-    joined("", {shown(sample.droppedFrames, [&](std::uint64_t dropped) { return "DROPPED/S: " + count(static_cast<double>(dropped)); }), shown(sample.repeatedPresents, [&](std::uint64_t repeated) { return "REPEATED/S: " + count(static_cast<double>(repeated)); })});
+    const auto eventRate = [&](double events) { return events > 0 && events < 1 ? rate(events) : count(events); };
+    joined("", {shown(sample.droppedFrames, [&](double dropped) { return "DROPPED/S: " + eventRate(dropped); }), shown(sample.repeatedPresents, [&](double repeated) { return "REPEATED/S: " + eventRate(repeated); })});
     joined("", {shown(sample.commit, [](const OverlayMemory& memory) { return "COMMIT: " + FormatOverlayGigabytes(memory.used) + "/" + FormatOverlayGigabytes(memory.budget) + " GB"; }), shown(sample.pageFaultsPerSecond, [&](double faults) { return "FAULTS/S: " + count(faults); })});
     joined("HOST IMPORTS:", {shown(sample.hostImports, [&](std::uint64_t imports) { return count(static_cast<double>(imports)); }), shown(sample.hostImportBytes, [](const OverlayMemory& memory) { return FormatOverlayGigabytes(memory.used) + "/" + FormatOverlayGigabytes(memory.budget) + " GB"; })});
     joined("CPU COPIES:", {shown(sample.cpuCopyMegabytesPerSecond, [&](double megabytes) { return value(megabytes) + " MB/S"; }), shown(sample.addressCopyCapPercent, [&](double percent) { return "CAP: " + value(percent) + "%"; })});
@@ -1048,8 +1049,8 @@ void PerformanceOverlay::sampleDetails(OverlayStatistics::Clock::time_point at, 
         if (const auto limit = Graphics::AddressCopyCounters::Limit(); limit != 0) detailSample.addressCopyCapPercent = 100.0 * static_cast<double>(copies.largest) / static_cast<double>(limit);
         if (now.pageFaults && before.pageFaults) detailSample.pageFaultsPerSecond = perSecond(*now.pageFaults - *before.pageFaults);
         detailSample.unimplementedPerSecond = perSecond(now.unimplemented - before.unimplemented);
-        detailSample.droppedFrames = static_cast<std::uint64_t>(std::llround(perSecond(now.acquireDrops - before.acquireDrops)));
-        detailSample.repeatedPresents = static_cast<std::uint64_t>(std::llround(perSecond(detail.repeats)));
+        detailSample.droppedFrames = perSecond(now.acquireDrops - before.acquireDrops);
+        detailSample.repeatedPresents = perSecond(detail.repeats);
     } else if (HasAppParamJson_nid_no_patch()) {
         const auto id = GetAppTitleId_nid_postfix();
         detailSample.title.assign(id.value, strnlen(id.value, sizeof(id.value)));
