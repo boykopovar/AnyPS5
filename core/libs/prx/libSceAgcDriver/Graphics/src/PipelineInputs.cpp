@@ -124,11 +124,12 @@ constexpr std::array<TargetFlag, 15> targetFlags{{
     {"twoLaneSpanReadInline", &ShaderRecompiler::SpirvTarget::twoLaneSpanReadInline},
 }};
 
-constexpr std::array<TargetFlag, 4> optionalTargetFlags{{
+constexpr std::array<TargetFlag, 5> optionalTargetFlags{{
     {"inlineNanRepairs", &ShaderRecompiler::SpirvTarget::inlineNanRepairs},
     {"barycentricBuiltinsReadFragCoord", &ShaderRecompiler::SpirvTarget::barycentricBuiltinsReadFragCoord},
     {"laneOrderedLdsAtomics", &ShaderRecompiler::SpirvTarget::laneOrderedLdsAtomics},
     {"coherentLoopLoadBarriers", &ShaderRecompiler::SpirvTarget::coherentLoopLoadBarriers},
+    {"nativeMinMaxF32", &ShaderRecompiler::SpirvTarget::nativeMinMaxF32},
 }};
 
 constexpr std::array<const char*, 2> storageReadFormatNames{"storageReadFormats0", "storageReadFormats1"};

@@ -1368,6 +1368,7 @@ int main() try {
     CheckRecordedOptionalTarget("barycentricBuiltinsReadFragCoord", &ShaderRecompiler::SpirvTarget::barycentricBuiltinsReadFragCoord);
     CheckRecordedOptionalTarget("laneOrderedLdsAtomics", &ShaderRecompiler::SpirvTarget::laneOrderedLdsAtomics);
     CheckRecordedOptionalTarget("coherentLoopLoadBarriers", &ShaderRecompiler::SpirvTarget::coherentLoopLoadBarriers);
+    CheckRecordedOptionalTarget("nativeMinMaxF32", &ShaderRecompiler::SpirvTarget::nativeMinMaxF32);
     CheckTargetRecordedBeforeFusedFma();
     CheckOlderRecordVersions(root / "older-record-versions");
     CheckBothFamilies(root);

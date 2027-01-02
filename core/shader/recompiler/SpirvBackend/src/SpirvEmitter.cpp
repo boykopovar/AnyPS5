@@ -347,6 +347,7 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
     state.fusedExactArithmetic = target.fusedExactArithmetic;
     state.fmaFloat16 = target.fmaFloat16;
     state.fmaFloat32 = target.fmaFloat32;
+    state.nativeMinMaxF32 = target.nativeMinMaxF32;
     state.deviceScopeLdsMemoryBarriers = target.deviceScopeLdsMemoryBarriers;
     state.ldsLockFences = target.ldsLockFences;
     state.laneOrderedLdsAtomics = target.laneOrderedLdsAtomics;

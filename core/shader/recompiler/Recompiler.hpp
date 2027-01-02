@@ -504,6 +504,7 @@ struct SpirvTarget {
     bool twoLaneSpanReadInline = false;
     std::optional<DescriptorTargetLimits> descriptorLimits;
     bool laneReadShuffle = false;
+    bool nativeMinMaxF32 = false;
     bool runtimeBufferDescriptors = false;
     bool allowBdaLookupUnroll = false;
     bool inlineNanRepairs = false;
