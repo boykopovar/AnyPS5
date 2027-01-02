@@ -294,6 +294,7 @@ void Driver::ReleaseWindow(void* window) {
     if (const auto current = device.Load(); current != nullptr && current->Window() == window) current->EndHeadsetSession();
     std::lock_guard lock(GuestMemory::GpuMutex());
     if (!device || device->Window() != window) return;
+    DropIdleComputePrebuilds();
     device->CloseHandoverRequests();
     AwaitLibraryPrebuilds();
     device.Reset();
