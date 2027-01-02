@@ -23,10 +23,13 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <functional>
 #include <map>
 #include <memory>
 #include <span>
 #include <string_view>
+#include <thread>
+#include <utility>
 #include <vector>
 
 namespace AgcDriver {
@@ -120,14 +123,14 @@ private:
     std::map<std::size_t, std::uint32_t> pieces;
 };
 
-VkBuffer Upload(GuestBufferMemory& memory, std::uint64_t address, std::size_t bytes) {
+VkBuffer Upload(GuestBufferMemory& memory, std::uint64_t address, std::size_t bytes, bool addressable = false) {
     memory.AddReadable(address, bytes);
-    memory.Upload(false);
+    memory.Upload(addressable);
     std::uint32_t adjustment = 0;
     return memory.Descriptor(address, bytes, adjustment).buffer;
 }
 
-VkBuffer Upload(GuestBufferMemory& memory, const Heap& heap) { return Upload(memory, heap.Address(), HeapBytes); }
+VkBuffer Upload(GuestBufferMemory& memory, const Heap& heap, bool addressable = false) { return Upload(memory, heap.Address(), HeapBytes, addressable); }
 
 std::vector<std::uint32_t> Uploaded(const Context& context, GuestBufferMemory& memory, const Heap& heap) {
     std::uint32_t adjustment = 0;
@@ -258,6 +261,121 @@ void OneKept(const Context& context) {
     Expect(context, third, heap);
 }
 
+void Addressed(const Context& context) {
+    Heap heap;
+    GuestBufferMemory bound(context), addressed(context), addressedFresh(context), boundFresh(context);
+    const auto old = Upload(bound, heap);
+    Require(Upload(addressed, heap, true) == old, "a heap read through addresses was copied beside its bound upload");
+    Expect(context, addressed, heap);
+    heap.Words(LastPage)[5] = Stored;
+    const auto fresh = Upload(addressedFresh, heap, true);
+    Require(fresh != old, "a heap with a CPU store kept its old upload for reads through addresses");
+    Require(Upload(boundFresh, heap) == fresh, "a bound heap was copied beside its upload for reads through addresses");
+    Expect(context, boundFresh, heap, LastPage + 20);
+}
+
+void WithoutAddresses(const Context& source) {
+    Heap heap;
+    auto context = source;
+    context.bufferDeviceAddress = false;
+    GuestBufferMemory first(context), second(context);
+    Require(Upload(first, heap) == Upload(second, heap), "an unchanged heap was copied again on a device without buffer addresses");
+    Expect(context, second, heap);
+}
+
+thread_local bool walksCounted = false;
+std::size_t walks = 0;
+
+void CountWalk(int point) {
+    if (point == 1 && walksCounted) ++walks;
+}
+
+void WithinCollectEpoch(const Context& context) {
+    Heap heap;
+    std::vector<std::unique_ptr<GuestBufferMemory>> memories;
+    const auto upload = [&] {
+        memories.push_back(std::make_unique<GuestBufferMemory>(context));
+        return Upload(*memories.back(), heap);
+    };
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const auto old = upload();
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    Require(upload() == old, "an unchanged heap was copied again in the next collect epoch");
+    walks = 0;
+    walksCounted = true;
+    AgcDriver::GuestMemory::SetObservationHookForTest(CountWalk);
+    const bool kept = upload() == old && upload() == old;
+    AgcDriver::GuestMemory::SetObservationHookForTest(nullptr);
+    walksCounted = false;
+    Require(kept, "an unchanged heap was copied again within a collect epoch");
+    Require(walks == 0, "an unchanged heap was walked again within a collect epoch");
+    const std::array<std::uint32_t, 1> restored{Stored};
+    AgcDriver::GuestMemory::StoreOwnBytes(heap.Address() + LastPage + 20, std::as_bytes(std::span(restored)));
+    const auto stored = upload();
+    Require(stored != old, "a heap with a driver store within a collect epoch kept its old upload");
+    Expect(context, *memories.back(), heap, LastPage + 20);
+    heap.Words(LastPage)[5] = Last;
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    Require(upload() != stored, "a heap with a CPU store kept its old upload in the next collect epoch");
+    Expect(context, *memories.back(), heap);
+}
+
+class DuringRead {
+public:
+    DuringRead(std::uint64_t address, std::function<void()> run) : previous(AgcDriver::GuestMemory::CurrentFlushHook()) {
+        at = address;
+        action = std::move(run);
+        AgcDriver::GuestMemory::SetFlushHook(&Flush);
+    }
+
+    ~DuringRead() {
+        AgcDriver::GuestMemory::SetFlushHook(previous);
+        action = nullptr;
+    }
+
+    DuringRead(const DuringRead&) = delete;
+    DuringRead& operator=(const DuringRead&) = delete;
+
+    static bool Ran() { return !action; }
+
+private:
+    static void Flush(std::uint64_t address, std::size_t bytes) {
+        if (!action || at < address || at - address >= bytes) return;
+        std::exchange(action, nullptr)();
+    }
+
+    void (*previous)(std::uint64_t, std::size_t);
+    static inline std::uint64_t at = 0;
+    static inline std::function<void()> action;
+};
+
+void WrittenDuringCopy(const Context& context) {
+    Heap heap;
+    GuestBufferMemory first(context), second(context);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    VkBuffer old = VK_NULL_HANDLE;
+    {
+        const DuringRead store(heap.Address() + LastPage, [&] { heap.Words(0)[5] = Stored; });
+        old = Upload(first, heap);
+        Require(DuringRead::Ran(), "the test did not store into the heap while it was copied");
+    }
+    Expect(context, first, heap);
+    Require(Upload(second, heap) != old, "a heap written while it was copied kept that copy within a collect epoch");
+    Expect(context, second, heap, 20);
+}
+
+void OnOwnThread(const Context& context, void (*run)(const Context&)) {
+    std::exception_ptr failure;
+    std::thread([&] {
+        try {
+            run(context);
+        } catch (...) {
+            failure = std::current_exception();
+        }
+    }).join();
+    if (failure) std::rethrow_exception(failure);
+}
+
 void BesideUnwatched(const Context& context) {
     Heap heap, unwatched;
     GuestBufferMemory first(context), second(context), third(context);
@@ -370,6 +488,10 @@ int main(int argc, char** argv) {
             {"shortened heap with a stale upload", Shortened},
             {"heap with remapped pieces", Remapped},
             {"two heaps", OneKept},
+            {"heap read through addresses", Addressed},
+            {"heap on a device without buffer addresses", WithoutAddresses},
+            {"heap used again within a collect epoch", [](const Context& context) { OnOwnThread(context, WithinCollectEpoch); }},
+            {"heap written while it is copied", [](const Context& context) { OnOwnThread(context, WrittenDuringCopy); }},
             {"heap beside an unwatched one", BesideUnwatched},
             {"heap beside small uploads", BesideSmall},
             {"heap beside as many small uploads as are kept", AtEntryLimit},
