@@ -703,7 +703,9 @@ PadInputState PadInput::sampleController(int slot) {
 }
 
 void PadInput::HandleEvent(const SDL_Event& event, DisplayWindow& window) {
-    if (applyMappingSnapshot()) publish(window.FrameNumber(), 0);
+    const bool mappingChanged = applyMappingSnapshot();
+    const bool mouseReleased = keyboardMouse.SetTitleReadsMouse(MouseIsOpen_nid_no_patch(), std::chrono::steady_clock::now());
+    if (mappingChanged || mouseReleased) publish(window.FrameNumber(), 0);
     if (event.type == SDL_CONTROLLERDEVICEADDED) {
         openController(event.cdevice.which);
         return;
@@ -778,7 +780,6 @@ void PadInput::HandleEvent(const SDL_Event& event, DisplayWindow& window) {
     if (!input || HostInputIgnored()) return;
     if (event.type == SDL_KEYDOWN && ImeCapturesKeyboard_nid_postfix()) return;
     if (event.type != SDL_KEYUP && event.type != SDL_MOUSEBUTTONUP && ModalDialogCapturesInput_nid_postfix()) return;
-    keyboardMouse.SetTitleReadsMouse(MouseIsOpen_nid_no_patch());
     static const bool mouseTouchpad = std::getenv("ANYPS5_MOUSE_TOUCHPAD") != nullptr && std::string_view(std::getenv("ANYPS5_MOUSE_TOUCHPAD")) == "1";
     keyboardMouse.SetMouseTouchpad(mouseTouchpad);
     if (event.type == SDL_MOUSEBUTTONUP && event.button.button == SDL_BUTTON_LEFT && keyboardMouse.HasPendingMouseTouch()) {
@@ -856,10 +857,12 @@ void PadInput::Update(const DisplayWindow& window) {
             showMouseModeStatus();
         }
     }
-    const bool changed = keyboardMouse.Advance(std::chrono::steady_clock::now());
+    const auto now = std::chrono::steady_clock::now();
+    const bool mouseReleased = keyboardMouse.SetTitleReadsMouse(MouseIsOpen_nid_no_patch(), now);
+    const bool changed = keyboardMouse.Advance(now);
     const bool captured = ImeCapturesPad_nid_postfix() || ModalDialogCapturesInput_nid_postfix();
     const bool captureChanged = slots[0].intercepted != captured;
-    if (slots[0].controller != nullptr || keyboardMouse.MouseMode() || changed || captured || captureChanged || mappingChanged) {
+    if (slots[0].controller != nullptr || keyboardMouse.MouseMode() || changed || mouseReleased || captured || captureChanged || mappingChanged) {
         publish(window.FrameNumber(), 0);
     }
     for (int slot = 1; slot < PAD_MAX_CONTROLLERS; ++slot) {
