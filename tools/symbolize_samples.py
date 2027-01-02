@@ -323,11 +323,24 @@ class Symbolizer:
         if not self.demangle or not symbol.lstrip("~").startswith("_Z"):
             return symbol
         if symbol not in self.demangled:
-            plain = symbol.lstrip("~")
-            result = subprocess.run(["c++filt", plain], capture_output=True, text=True, encoding="utf-8", errors="replace")
-            text = result.stdout.strip() if result.returncode == 0 and result.stdout.strip() else plain
-            self.demangled[symbol] = ("~" if symbol.startswith("~") else "") + text
+            self.demangle_symbols((symbol,))
         return self.demangled[symbol]
+
+    def demangle_symbols(self, symbols):
+        pending = sorted({symbol for symbol in symbols
+                          if symbol not in self.demangled and symbol.lstrip("~").startswith("_Z")})
+        for start in range(0, len(pending), 128):
+            batch = pending[start:start + 128]
+            plain = [symbol.lstrip("~") for symbol in batch]
+            try:
+                result = subprocess.run(["c++filt"], input="\n".join(plain), capture_output=True, text=True,
+                                        encoding="utf-8", errors="replace")
+                output = result.stdout.splitlines() if result.returncode == 0 else []
+            except OSError:
+                output = []
+            for index, symbol in enumerate(batch):
+                demangled = output[index].strip() if index < len(output) else ""
+                self.demangled[symbol] = ("~" if symbol.startswith("~") else "") + (demangled or plain[index])
 
 
 def is_ascii_digits(value):
@@ -509,6 +522,15 @@ def sample_counts(symbolizer, samples, frame_key=None):
     validate_capture_consistency(samples)
     if frame_key is None:
         frame_key = symbolizer.frame
+    demangle_symbols = getattr(symbolizer, "demangle_symbols", None)
+    if demangle_symbols is not None:
+        frames = (frame for stack in samples.stacks for frame in stack.split(";"))
+        if not samples.stacks:
+            frames = (f"{module}+{offset}" for module, offset in
+                      samples.self_counts.keys() | samples.inclusive.keys())
+        demangle_symbols(symbol for frame in frames
+                         if (resolved := symbolizer.resolve_frame(frame)) is not None
+                         for symbol in (resolved[1],))
     self_counts = collections.Counter()
     inclusive = collections.Counter()
     total = 0
