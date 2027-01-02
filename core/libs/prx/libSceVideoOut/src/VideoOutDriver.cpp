@@ -1321,7 +1321,9 @@ void VideoOutDriver::presentLoop(std::stop_token token, std::promise<void>& star
                 settleCapturedFlips(*current);
                 int windowWidth = 0;
                 int windowHeight = 0;
-                if (window.Handle() != nullptr) OnMainThread([&] { SDL_GetWindowSize(window.Handle(), &windowWidth, &windowHeight); });
+                if (current->cfg->busType != VIDEO_OUT_BUS_TYPE_OVERLAY && window.Handle() != nullptr) {
+                    OnMainThread([&] { SDL_GetWindowSize(window.Handle(), &windowWidth, &windowHeight); });
+                }
                 if (windowWidth > 0 && windowHeight > 0) {
                     const auto presented = AgcDriver::ComputePresentationSize_nid_postfix(current->width, current->height, static_cast<std::uint32_t>(windowWidth), static_cast<std::uint32_t>(windowHeight));
                     mouseInput->SetPresentation(current->width, current->height, presented.width, presented.height);
