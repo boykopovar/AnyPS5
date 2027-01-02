@@ -144,14 +144,30 @@ def merged_pull_requests(repo, mergebase, base, paths):
 
 def report(repo, base, head, base_name=None):
     repo = git(repo, "rev-parse", "--show-toplevel").stdout.removesuffix("\n")
-    found = git(repo, "merge-base", base, head, check=False)
+    found = git(repo, "merge-base", "--all", base, head, check=False)
     if found.returncode == 1:
         raise RuntimeError(f"{repo}: {head} and {base} have no common ancestor")
     if found.returncode:
         raise RuntimeError(f"{repo}: git merge-base failed: {found.stderr.strip()}")
-    mergebase = found.stdout.strip()
+    mergebases = sorted(found.stdout.splitlines())
     behind = int(git(repo, "rev-list", "--count", f"{head}..{base}", "--").stdout)
     ahead = int(git(repo, "rev-list", "--count", f"{base}..{head}", "--").stdout)
+    if len(mergebases) > 1:
+        return {
+            "base": base,
+            "head": head,
+            "mergebase": None,
+            "mergebases": mergebases,
+            "mergebase_ambiguous": True,
+            "behind": behind,
+            "ahead": ahead,
+            "conflicts": conflicts(repo, base, head),
+            "shared": None,
+            "shared_ambiguous": True,
+            "pulls": None,
+            "pulls_ambiguous": True,
+        }
+    mergebase = mergebases[0]
     mine = set(names(repo, "diff", "-z", "--name-only", "--no-renames", mergebase, head, "--"))
     theirs = set(names(repo, "diff", "-z", "--name-only", "--no-renames", mergebase, base, "--"))
     shared = sorted(mine & theirs)
@@ -168,13 +184,20 @@ def report(repo, base, head, base_name=None):
 
 
 def render(data):
-    out = [f"{data['head']} is {data['ahead']} ahead and {data['behind']} behind {data['base']} (merge base {data['mergebase'][:9]})"]
+    if data.get("mergebase_ambiguous"):
+        bases = ", ".join(mergebase[:9] for mergebase in data["mergebases"])
+        mergebase = f"multiple merge bases {bases}"
+    else:
+        mergebase = f"merge base {data['mergebase'][:9]}"
+    out = [f"{data['head']} is {data['ahead']} ahead and {data['behind']} behind {data['base']} ({mergebase})"]
     if data["conflicts"]:
         out.append(f"merge: CONFLICT in {len(data['conflicts'])} file(s)")
         out += [f"  {name}" for name in data["conflicts"]]
     else:
         out.append("merge: clean")
-    if data["shared"]:
+    if data.get("shared_ambiguous"):
+        out.append("shared paths and merged PR attribution are ambiguous across multiple best merge bases")
+    elif data["shared"]:
         out.append(f"{len(data['shared'])} file(s) changed on both sides since the merge base:")
         out += [f"  {name}" for name in data["shared"]]
         if data["pulls"]:

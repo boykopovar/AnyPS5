@@ -294,6 +294,45 @@ class CheckMainSyncHistoryTests(CheckMainSyncFixture):
         )
 
 
+    def test_criss_cross_histories_mark_shared_paths_ambiguous_in_both_directions(self):
+        self.branch("left")
+        self.repo.write("left.txt", "left\n")
+        self.repo.commit("left side")
+        self.repo.git("checkout", "-q", "main")
+        self.repo.git("checkout", "-q", "-b", "right")
+        self.repo.write("right.txt", "right\n")
+        self.repo.commit("right side")
+
+        self.repo.git("checkout", "-q", "left")
+        self.repo.git("checkout", "-q", "-b", "left-merge")
+        self.repo.git("merge", "--no-ff", "-q", "-m", "merge right into left", "right")
+        self.repo.git("checkout", "-q", "right")
+        self.repo.git("checkout", "-q", "-b", "right-merge")
+        self.repo.git("merge", "--no-ff", "-q", "-m", "merge left into right", "left")
+
+        forward = check_main_sync.report(self.repo.path, "left-merge", "right-merge")
+        reverse = check_main_sync.report(self.repo.path, "right-merge", "left-merge")
+        mergebases = check_main_sync.git(self.repo.path, "merge-base", "--all", "left-merge", "right-merge").stdout.splitlines()
+        for report in (forward, reverse):
+            self.assertEqual(report["mergebases"], sorted(mergebases))
+            self.assertTrue(report["mergebase_ambiguous"])
+            self.assertIsNone(report["mergebase"])
+            self.assertEqual((report["ahead"], report["behind"], report["conflicts"]), (1, 1, []))
+            self.assertIsNone(report["shared"])
+            self.assertTrue(report["shared_ambiguous"])
+            self.assertIsNone(report["pulls"])
+            self.assertTrue(report["pulls_ambiguous"])
+
+        text = check_main_sync.render(forward)
+        self.assertIn("multiple merge bases", text)
+        self.assertIn("merge: clean", text)
+        self.assertIn("shared paths and merged PR attribution are ambiguous", text)
+        self.assertNotIn("file(s) changed on both sides", text)
+        strict = run_tool(self.repo.path, "--base", "left-merge", "--head", "right-merge", "--strict")
+        self.assertEqual(strict.returncode, 1, strict.stderr)
+        self.assertIn("merge: clean", strict.stdout)
+
+
 
 class CheckMainSyncPathTests(CheckMainSyncFixture):
     def test_worktree_root_keeps_trailing_space_reported_by_git(self):
