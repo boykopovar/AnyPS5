@@ -367,15 +367,19 @@ void TestAllStageRoundtrip(const std::filesystem::path& dir) {
     meshReq.graphics->meshLayerLocation = 5u;
     Require(writer.Record(meshReq), "mesh layer location variant was not recorded");
 
+    const std::array<std::uint32_t, TessellationConstantWords> tessConstants{11u, 22u, 33u, 44u, 55u, 66u, 77u, 88u, 99u};
+    tessReq.graphics->tessellationConstants = tessConstants;
+    Require(writer.Record(tessReq), "tessellation constants variant was not recorded");
+
     Require(IsShaderRequestJournalFile(path), "journal magic not detected");
     std::vector<JournaledShaderRequest> loaded;
     ShaderRequestJournalLoadStats stats{};
     Require(LoadShaderRequestJournal(path, loaded, &stats), "roundtrip journal failed to load");
     Require(stats.headerValid, "roundtrip header not valid");
     Require(stats.codeRecords == 5u, "unexpected code record count");
-    Require(stats.requestRecords == 8u, "unexpected request record count");
+    Require(stats.requestRecords == 9u, "unexpected request record count");
     Require(stats.droppedRecords == 0u, "unexpected dropped records");
-    Require(loaded.size() == 8u, "unexpected loaded request count");
+    Require(loaded.size() == 9u, "unexpected loaded request count");
 
     const auto& cs = loaded[0];
     Require(cs.stage == ShaderStage::Compute && !cs.gcnGuestShaders && cs.codeAddress == 0x10001000ull, "compute header mismatch");
@@ -427,6 +431,9 @@ void TestAllStageRoundtrip(const std::filesystem::path& dir) {
     Require(tess.graphics.has_value() && tess.graphics->tessellation.has_value(), "tessellation config missing");
     Require(tess.graphics->tessellation->breakAtInstance && tess.graphics->tessellation->instancePatches == 16u && tess.graphics->tessellation->drawParameters && tess.graphics->tessellation->mergedHull && tess.graphics->tessellation->onChip, "tessellation fields mismatch");
     Require(tess.graphics->drawIndexCount == 300u && tess.graphics->drawInstanceCount == 4u, "tessellation draw counts mismatch");
+    Require(!tess.graphics->tessellationConstants, "absent tessellation constants mismatch");
+    const auto& constants = loaded[8];
+    Require(constants.graphics && constants.graphics->tessellation && constants.graphics->tessellation->onChip && constants.graphics->tessellationConstants == tessConstants && constants.requestId != tess.requestId, "tessellation constants mismatch");
 }
 
 void TestDedupAndTornTail(const std::filesystem::path& dir) {

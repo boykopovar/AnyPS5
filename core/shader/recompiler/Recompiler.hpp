@@ -624,6 +624,8 @@ struct MeshBarycentricLayout {
     bool operator==(const MeshBarycentricLayout&) const = default;
 };
 
+inline constexpr std::uint32_t TessellationConstantWords = 9;
+
 struct GraphicsCompileContext {
     std::uint32_t firstUserSgpr;
     std::span<const LinkedProgram> linkedPrograms;
@@ -634,6 +636,7 @@ struct GraphicsCompileContext {
     bool emulateBarycentrics = false;
     std::uint32_t meshLayerLocation = 0xffffffffu;
     bool specializedImageSelectors = false;
+    std::optional<std::array<std::uint32_t, TessellationConstantWords>> tessellationConstants;
 };
 
 struct RecompileRequest {
