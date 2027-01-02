@@ -1,0 +1,12 @@
+if(BUILD_TESTING)
+    add_test_executable(guest_net_concurrent_receives_tests ${LIBS_INCLUDE_DIR}/tests/GuestNetConcurrentReceives.cpp)
+    target_include_directories(guest_net_concurrent_receives_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_net_concurrent_receives_tests PRIVATE libSceNet libkernel libc)
+    configure_windows_unwind(guest_net_concurrent_receives_tests)
+    add_test(NAME guest_net_concurrent_receives COMMAND guest_net_concurrent_receives_tests)
+    set_tests_properties(guest_net_concurrent_receives PROPERTIES TIMEOUT 60)
+    if(WIN32)
+        set_tests_properties(guest_net_concurrent_receives PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceNet>")
+    endif()
+endif()
