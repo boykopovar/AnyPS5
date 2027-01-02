@@ -973,26 +973,32 @@ for (const [event, view, editor, staysOpen] of [
     });
 }
 
-for (const [event, focus] of [
-    ['popstate', 'preview'],
-    ['hashchange', 'body'],
-    ['popstate', 'settings']
+for (const [event, view, focus] of [
+    ['popstate', 'controls', 'preview'],
+    ['hashchange', 'controls', 'body'],
+    ['popstate', 'controls', 'settings'],
+    ['popstate', 'configuration', 'body'],
+    ['hashchange', 'help', 'preview'],
+    ['popstate', 'help', 'settings']
 ]) {
-    test(`returning to Controls via ${event} with focus on ${focus}`, async t => {
-        const app = await setup(t, `controls-history-${focus}`);
-        viewLink('configuration').dispatchEvent(viewClick());
-        const preview = app.get('preview');
-        preview.remove();
-        app.get('configuration').append(preview);
-        preview.focus();
+    test(`returning to ${view} via ${event} with focus on ${focus}`, async t => {
+        const app = await setup(t, `${view}-history-${focus}`);
+        const previous = view === 'configuration' ? 'help' : 'configuration';
+        viewLink(previous).dispatchEvent(viewClick());
+        if (focus === 'preview') {
+            const preview = app.get('preview');
+            preview.remove();
+            app.get('configuration').append(preview);
+            preview.focus();
+        }
 
-        location.hash = '#controls';
+        location.hash = '#' + view;
         window.dispatchEvent(new Event(event));
         if (focus === 'body') document.body.focus();
         if (focus === 'settings') app.get('settings').focus();
         await setImmediate();
 
-        assert.equal(app.get('configuration').hidden, true);
+        assert.equal(app.get(previous).hidden, true);
         assert.ok(document.activeElement === app.get(focus === 'settings' ? 'settings' : 'content'));
     });
 }

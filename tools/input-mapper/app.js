@@ -801,14 +801,14 @@ byId('controller-remap-scope').addEventListener('change', renderControllerRemaps
 function restoreView() {
     const view = location.hash.slice(1) || 'controls';
     if (!['controls', 'configuration', 'help'].includes(view)) return;
-    const enteringControls = view === 'controls' && activeView !== view;
-    showView(view, false, false);
     const picker = byId('picker-dialog');
-    if (!picker.open && !enteringControls) return;
+    const restoreContent = activeView !== view && !picker.open;
+    showView(view, false, false);
+    if (!picker.open && !restoreContent) return;
     window.requestAnimationFrame(() => {
         if (document.activeElement !== document.body && !document.activeElement?.closest('[hidden]')) return;
         if (picker.open) byId('picker-search').focus({preventScroll: true});
-        else if (enteringControls && activeView === 'controls') byId('content').focus({preventScroll: true});
+        else if (restoreContent && activeView === view) byId('content').focus({preventScroll: true});
     });
 }
 window.addEventListener('popstate', restoreView);
