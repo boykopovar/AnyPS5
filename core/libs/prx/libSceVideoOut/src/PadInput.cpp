@@ -729,22 +729,37 @@ void PadInput::HandleEvent(const SDL_Event& event, DisplayWindow& window) {
         else if (event.type == SDL_CONTROLLERDEVICEREMAPPED) which = event.cdevice.which;
         for (int slot = 0; slot < PAD_MAX_CONTROLLERS; ++slot) {
             if (slots[slot].controller != nullptr && slots[slot].instanceId == which) {
+                bool sharedChordInput = false;
                 if (event.type == SDL_CONTROLLERDEVICEREMAPPED) {
                     readBindings(slot);
                 } else if (event.type == SDL_CONTROLLERAXISMOTION) {
                     const auto axis = static_cast<SDL_GameControllerAxis>(event.caxis.axis);
-                    if (axis < SDL_CONTROLLER_AXIS_MAX && slots[slot].readTogether[SDL_CONTROLLER_BUTTON_MAX + axis] != 0) readPolled(slot, slots[slot].readTogether[SDL_CONTROLLER_BUTTON_MAX + axis]);
-                    else if (axis < SDL_CONTROLLER_AXIS_MAX) slots[slot].hostAxes[axis] = event.caxis.value;
+                    if (axis < SDL_CONTROLLER_AXIS_MAX) {
+                        const auto outputs = slots[slot].readTogether[SDL_CONTROLLER_BUTTON_MAX + axis];
+                        if (outputs != 0) {
+                            const auto buttons = slots[slot].hostButtons;
+                            const auto left = slots[slot].hostAxes[SDL_CONTROLLER_AXIS_TRIGGERLEFT];
+                            const auto right = slots[slot].hostAxes[SDL_CONTROLLER_AXIS_TRIGGERRIGHT];
+                            readPolled(slot, outputs);
+                            sharedChordInput = buttons != slots[slot].hostButtons ||
+                                left != slots[slot].hostAxes[SDL_CONTROLLER_AXIS_TRIGGERLEFT] ||
+                                right != slots[slot].hostAxes[SDL_CONTROLLER_AXIS_TRIGGERRIGHT];
+                        } else {
+                            slots[slot].hostAxes[axis] = event.caxis.value;
+                        }
+                    }
                 } else if (event.cbutton.button < SDL_CONTROLLER_BUTTON_MAX) {
                     const auto button = static_cast<SDL_GameControllerButton>(event.cbutton.button);
                     if (button == SDL_CONTROLLER_BUTTON_MISC1 && event.type == SDL_CONTROLLERBUTTONDOWN) pressMuteButton(slot);
                     if (slots[slot].readTogether[button] != 0) readPolled(slot, slots[slot].readTogether[button]);
                     else slots[slot].hostButtons[button] = event.type == SDL_CONTROLLERBUTTONDOWN;
                 }
+                const auto previousButtons = slots[slot].state.buttons;
                 slots[slot].state = sampleController(slot);
-                const bool trigger = event.type == SDL_CONTROLLERAXISMOTION &&
-                    (event.caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERLEFT || event.caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERRIGHT);
-                if (slot == 0 && (event.type == SDL_CONTROLLERBUTTONDOWN || event.type == SDL_CONTROLLERBUTTONUP || trigger)) dispatchPadChords(window);
+                const bool axisInput = event.type == SDL_CONTROLLERAXISMOTION &&
+                    (event.caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERLEFT || event.caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERRIGHT ||
+                     (sharedChordInput && slots[slot].state.buttons != previousButtons));
+                if (slot == 0 && (event.type == SDL_CONTROLLERBUTTONDOWN || event.type == SDL_CONTROLLERBUTTONUP || axisInput)) dispatchPadChords(window);
                 publish(window.FrameNumber(), slot);
                 return;
             }
