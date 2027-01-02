@@ -94,7 +94,9 @@ function openPicker(control) {
 search.addEventListener('input', renderOptions);
 dialog.addEventListener('keydown', event => {
     if (event.isComposing || event.keyCode === 229) return;
-    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+    if (event.key === 'Enter' && event.repeat) {
+        event.preventDefault();
+    } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
         event.preventDefault();
         const inSearch = event.target === search;
         focusOption(inSearch ? focused : focused + (event.key === 'ArrowDown' ? 1 : -1));
@@ -167,6 +169,7 @@ export function createDropdown({label, choices, value, placeholder, text, trigge
     select.addEventListener('change', () => api.setValue(select.value));
     control.addEventListener('click', () => openPicker(api));
     control.addEventListener('keydown', event => {
+        if (event.key === 'Enter' && event.repeat && !event.isComposing && event.keyCode !== 229) event.preventDefault();
         if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
             event.preventDefault();
             openPicker(api);
