@@ -562,12 +562,24 @@ static const Ngs2VoiceParamHeader& PendingParam(const Ngs2ParamControl& control)
     return *reinterpret_cast<const Ngs2VoiceParamHeader*>(control.param.data());
 }
 
+static bool IsMasteringSetup(std::uint32_t id) {
+    return id == SCE_NGS2_MASTERING_VOICE_PARAM_SETUP || id == SCE_NGS2_CUSTOM_MASTERING_VOICE_PARAM_SETUP;
+}
+
 static bool AdvanceSetup(const Ngs2Voice& voice, const Ngs2VoiceParamHeader& param, std::uint32_t& channels) {
     if (IsSamplerSetup(voice, param.id)) {
         const auto& format = reinterpret_cast<const Ngs2SamplerVoiceSetupParam&>(param).format;
         if (EmptySamplerFormat(format) && channels != 0) return false;
         channels = format.num_channels;
         return true;
+    }
+    if (IsMasteringSetup(param.id)) {
+        channels = reinterpret_cast<const Ngs2MasteringVoiceSetupParam&>(param).num_io_channels;
+        return true;
+    }
+    if (param.id == SCE_NGS2_CUSTOM_SUBMIXER_VOICE_PARAM_SETUP) {
+        channels = reinterpret_cast<const Ngs2CustomSubmixerVoiceSetupParam&>(param).num_output_channels;
+        return Ngs2HasPitchShift(voice);
     }
     if (param.id == SCE_NGS2_SUBMIXER_VOICE_PARAM_SETUP) {
         channels = reinterpret_cast<const Ngs2SubmixerVoiceSetupParam&>(param).num_io_channels;
@@ -650,7 +662,7 @@ static bool SetupPending(const Ngs2Voice& voice) {
         const auto* value = std::get_if<Ngs2ParamControl>(&control);
         if (!value) return false;
         const auto id = PendingParam(*value).id;
-        return IsSamplerSetup(voice, id) || id == SCE_NGS2_SUBMIXER_VOICE_PARAM_SETUP;
+        return IsSamplerSetup(voice, id) || id == SCE_NGS2_SUBMIXER_VOICE_PARAM_SETUP || id == SCE_NGS2_CUSTOM_SUBMIXER_VOICE_PARAM_SETUP || IsMasteringSetup(id);
     });
 }
 
@@ -672,7 +684,10 @@ static int ControlUserFx2(Ngs2Voice& voice, std::uint32_t index, const Ngs2Custo
     auto& fx = voice.userFx[index];
     const auto& module = voice.rack->userFx[index];
     if (value.data == nullptr && value.data_size != 0) APS5_INVALID_ARG_EX;
-    if (!fx.configured) fx.controlParam = fx.param;
+    if (!fx.configured) {
+        const bool reset = voice.rack->rackId == SCE_NGS2_RACK_ID_CUSTOM_SUBMIXER && SetupPending(voice);
+        fx.controlParam = reset ? fx.initialParam : fx.param;
+    }
     fx.configured = true;
     Ngs2UserFx2ControlContext context{value.data, value.data_size, voice.rack->userFxCommon[index].data(), fx.controlParam.data(), module.user_data, {}};
     const Ngs2ControlFrame frame(voice);
@@ -731,6 +746,20 @@ static void CheckFilter(const Ngs2Voice& voice, const Ngs2SamplerVoiceFilterPara
 static bool IsMasteringEffect(const Ngs2Voice& voice, std::uint32_t id) {
     return !PS4_LIBRARY && voice.rack->rackId == SCE_NGS2_RACK_ID_MASTERING &&
         (id == SCE_NGS2_MASTERING_VOICE_PARAM_LFE || id == SCE_NGS2_MASTERING_VOICE_PARAM_LIMITER || id == SCE_NGS2_MASTERING_VOICE_PARAM_PEAK_METER);
+}
+
+static std::uint32_t CheckMasteringSetup(const Ngs2Voice& voice, const Ngs2VoiceParamHeader& param, bool queued) {
+    const auto channels = ParamAs<Ngs2MasteringVoiceSetupParam>(param).num_io_channels;
+    RejectPs4Channels(voice, channels);
+    const bool pendingMixer = queued && std::any_of(voice.pendingControls.begin(), voice.pendingControls.end(), [](const auto& control) {
+        const auto* value = std::get_if<Ngs2ParamControl>(&control);
+        return value && (PendingParam(*value).id & ~0xffu) == SCE_NGS2_CUSTOM_VOICE_PARAM_CHANNEL_MIXER;
+    });
+    if (pendingMixer || std::any_of(voice.customChannelMixer.begin(), voice.customChannelMixer.end(), [](const auto& mixer) { return mixer.configured; })) {
+        throw std::runtime_error("NGS2: a mastering setup after a channel mixer is not implemented");
+    }
+    if (channels == 0 || channels > voice.rack->maxChannels) APS5_INVALID_ARG_EX;
+    return channels;
 }
 
 static void CheckMasteringEffect(const Ngs2VoiceParamHeader& param) {
@@ -846,6 +875,20 @@ static Ngs2PendingControl CaptureParamControl(Ngs2Voice& voice, const Ngs2VoiceP
     if (voice.rack->rackId == SCE_NGS2_RACK_ID_SUBMIXER && param.id == SCE_NGS2_SUBMIXER_VOICE_PARAM_COMPRESSOR) {
         CheckSubmixerCompressor(ParamAs<Ngs2SubmixerVoiceCompressorParam>(param));
         return CopyParam(param);
+    }
+    if (voice.rack->rackId == SCE_NGS2_RACK_ID_CUSTOM_SUBMIXER && param.id == SCE_NGS2_CUSTOM_SUBMIXER_VOICE_PARAM_SETUP) {
+        Ngs2CheckCustomSubmixerSetup(voice, ParamAs<Ngs2CustomSubmixerVoiceSetupParam>(param));
+        return CopyParam(param);
+    }
+    if (voice.IsMastering() && (param.id >> 16) == voice.rack->rackId) {
+        if (IsMasteringSetup(param.id)) {
+            CheckMasteringSetup(voice, param, true);
+            return CopyParam(param);
+        }
+        if (param.id == SCE_NGS2_MASTERING_VOICE_PARAM_OUTPUT || param.id == SCE_NGS2_CUSTOM_MASTERING_VOICE_PARAM_OUTPUT) {
+            ParamAs<Ngs2MasteringVoiceOutputParam>(param);
+            return CopyParam(param);
+        }
     }
     if (voice.rack->rackId == SCE_NGS2_RACK_ID_SUBMIXER && param.id == SCE_NGS2_SUBMIXER_VOICE_PARAM_SETUP) {
         const auto& value = ParamAs<Ngs2SubmixerVoiceSetupParam>(param);
@@ -1286,12 +1329,6 @@ static void ApplyParam(Ngs2Voice& voice, const Ngs2VoiceParamHeader& param) {
         ApplyCommonParam(voice, param);
         return;
     }
-    if (param.id == SCE_NGS2_CUSTOM_SUBMIXER_VOICE_PARAM_SETUP && voice.rack->rackId == SCE_NGS2_RACK_ID_CUSTOM_SUBMIXER) {
-        const auto& setup = ParamAs<Ngs2CustomSubmixerVoiceSetupParam>(param);
-        for (const auto count : {setup.num_input_channels, setup.num_output_channels}) {
-            if (PS4_LIBRARY && ((count != 1 && count != 2 && count != 6 && count != 8) || count > voice.rack->maxChannels)) throw Ngs2ReturnCode{SCE_NGS2_ERROR_PS4_INVALID_NUM_CHANNELS};
-        }
-    }
     if (rackId == (SCE_NGS2_CUSTOM_VOICE_PARAM_USER_FX2 >> 16) || rackId == SCE_NGS2_RACK_ID_CUSTOM_SUBMIXER) {
         Ngs2ApplyCustomParam(voice, param);
         return;
@@ -1354,10 +1391,8 @@ static void ApplyParam(Ngs2Voice& voice, const Ngs2VoiceParamHeader& param) {
             break;
         case SCE_NGS2_RACK_ID_MASTERING:
         case SCE_NGS2_RACK_ID_CUSTOM_MASTERING:
-            if (param.id == SCE_NGS2_MASTERING_VOICE_PARAM_SETUP || param.id == SCE_NGS2_CUSTOM_MASTERING_VOICE_PARAM_SETUP) {
-                RejectPs4Channels(voice, ParamAs<Ngs2MasteringVoiceSetupParam>(param).num_io_channels);
-                if (std::any_of(voice.customChannelMixer.begin(), voice.customChannelMixer.end(), [](const auto& mixer) { return mixer.configured; })) throw std::runtime_error("NGS2: a mastering setup after a channel mixer is not implemented");
-                SetupMixer(voice, ParamAs<Ngs2MasteringVoiceSetupParam>(param).num_io_channels);
+            if (IsMasteringSetup(param.id)) {
+                SetupMixer(voice, CheckMasteringSetup(voice, param, false));
                 return;
             }
             if (param.id == SCE_NGS2_MASTERING_VOICE_PARAM_GAIN || param.id == SCE_NGS2_CUSTOM_MASTERING_VOICE_PARAM_GAIN) {
@@ -1439,6 +1474,9 @@ int APS5_VABI sceNgs2VoiceControl(uintptr_t voice_handle, const Ngs2VoiceParamHe
             }
             if (param->id != SCE_NGS2_VOICE_PARAM_PORT_DELAY && DeferringControls(voice) && (param->id != SCE_NGS2_VOICE_PARAM_CALLBACK || SetupPending(voice))) {
                 EnqueueControl(voice, CaptureParamControl(voice, *param));
+                if (param->id == SCE_NGS2_CUSTOM_SUBMIXER_VOICE_PARAM_SETUP) {
+                    for (auto& fx : voice.userFx) fx.configured = false;
+                }
                 if (param->next == 0) break;
                 continue;
             }
