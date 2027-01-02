@@ -1976,6 +1976,31 @@ void VerifyInstanceStepRateField() {
     }
 }
 
+void VerifyStencilOperandField() {
+    using namespace ShaderRecompiler;
+    const RequestSerializer serializer;
+    for (const bool operationValue : {false, true}) {
+        for (const bool combines : {false, true}) {
+            for (const bool wave32 : {false, true}) {
+                RecompileRequest request{};
+                request.shader.stage = ShaderStage::Fragment;
+                request.context.pixel = ShaderPixelStageInfo{};
+                request.context.pixel->stencilRefExportEnable = operationValue || combines;
+                request.context.pixel->stencilOperationValueExport = operationValue;
+                request.context.pixel->stencilOperationValueCombines = combines;
+                request.context.waveSize = wave32 ? 32u : 64u;
+                const auto encoded = serializer.Serialize(request);
+                const auto replay = serializer.Deserialize(encoded);
+                Require(replay.request.context.pixel.has_value() && replay.request.context.pixel->stencilOperationValueCombines == combines);
+                Require(replay.pixel.has_value() && replay.pixel->stencilOperationValueCombines == combines);
+                Require(replay.request.context.pixel->stencilOperationValueExport == operationValue && replay.request.context.waveSize == request.context.waveSize);
+                Require(serializer.Serialize(replay.request) == encoded);
+                if (combines) Require(DecodeBase64(encoded)[4] == FieldListRequestVersion);
+            }
+        }
+    }
+}
+
 void VerifySharedInt64AtomicsOption() {
     const ShaderRecompiler::RequestSerializer serializer;
     constexpr std::size_t limitBytes = 24u * sizeof(std::uint32_t) + sizeof(std::uint64_t);
@@ -2564,6 +2589,7 @@ int main(int argc, char** argv) {
     VerifySampleContexts();
     VerifyReplayOptions();
     VerifyInstanceStepRateField();
+    VerifyStencilOperandField();
     VerifySingleSampleVersion63();
     VerifyTargetOptions();
     VerifySharedInt64AtomicsOption();

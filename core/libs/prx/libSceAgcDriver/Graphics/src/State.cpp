@@ -405,7 +405,7 @@ bool depthPlanesAbsent(const Registers& cx) {
     return z != cx.end() && stencil != cx.end() && (z->second & 3u) == 0 && (stencil->second & 1u) == 0;
 }
 
-VkStencilOpState stencilFace(std::uint32_t compare, std::uint32_t ops, std::uint32_t refMask, bool readOnly, bool testValExport, bool opValExport, bool opValReference) {
+VkStencilOpState stencilFace(std::uint32_t compare, std::uint32_t ops, std::uint32_t refMask, bool readOnly, bool testValExport, bool opValExport, bool opValReference, bool opValCombines) {
     VkStencilOpState face{};
     face.compareOp = static_cast<VkCompareOp>(compare);
     face.compareMask = (refMask >> 8u) & 0xffu;
@@ -421,7 +421,8 @@ VkStencilOpState stencilFace(std::uint32_t compare, std::uint32_t ops, std::uint
     const auto convert = [&](std::uint32_t op, bool testFailed) {
         if (face.writeMask == 0) return VK_STENCIL_OP_KEEP;
         char detail[128];
-        if (opValExport && ((op == 4 && !opValReference) || (op >= 5 && op != 7))) {
+        const bool combines = opValCombines && (op == 5 || op == 6 || op == 8 || op == 9);
+        if (opValExport && !combines && ((op == 4 && !opValReference) || (op >= 5 && op != 7))) {
             std::snprintf(detail, sizeof(detail), "AGC graphics: stencil operation %u with a pixel shader that exports the stencil operation value is unsupported", op);
             throw std::runtime_error(detail);
         }
@@ -480,7 +481,7 @@ VkStencilOpState stencilFace(std::uint32_t compare, std::uint32_t ops, std::uint
             case 6:
             case 8:
             case 9:
-                if (opValue != 1) {
+                if (opValue != 1 && !combines) {
                     std::snprintf(detail, sizeof(detail), "AGC graphics: stencil add/subtract of 0x%02x is unsupported", opValue);
                     throw std::runtime_error(detail);
                 }
@@ -623,6 +624,7 @@ DepthTarget decodeDepthPlane(const Registers& cx) {
 
 void decodeDepth(const Registers& cx, std::uint32_t depthControl, bool testValExport, bool opValExport, State& result) {
     const bool opValReference = opValExport && StencilOperationValueReplaces(cx);
+    const bool opValCombines = opValExport && StencilOperationValueCombines(cx);
     zero(cx, 0x000, 0x0000101cu, "depth copy, resummarize or decompress draws (DB_RENDER_CONTROL)");
     const bool depthClear = (read(cx, 0x000) & 1u) != 0;
     const auto view = read(cx, 0x002);
@@ -680,8 +682,9 @@ void decodeDepth(const Registers& cx, std::uint32_t depthControl, bool testValEx
         result.stencilBack = clear;
     } else if (result.stencilTest) {
         const auto ops = read(cx, 0x10b);
-        result.stencilFront = stencilFace((depthControl >> 8u) & 7u, ops, read(cx, 0x10c), stencilReadOnly, testValExport, opValExport, opValReference);
-        result.stencilBack = (depthControl & 0x80u) != 0 ? stencilFace((depthControl >> 20u) & 7u, ops >> 12u, read(cx, 0x10d), stencilReadOnly, testValExport, opValExport, opValReference) : result.stencilFront;
+        result.stencilFront = stencilFace((depthControl >> 8u) & 7u, ops, read(cx, 0x10c), stencilReadOnly, testValExport, opValExport, opValReference, opValCombines);
+        result.stencilBack = (depthControl & 0x80u) != 0 ? stencilFace((depthControl >> 20u) & 7u, ops >> 12u, read(cx, 0x10d), stencilReadOnly, testValExport, opValExport, opValReference, opValCombines) : result.stencilFront;
+        result.stencilOperandExported = opValCombines;
     }
 }
 
@@ -3586,24 +3589,37 @@ bool SplitsAlternateAlpha(const State& state) {
     return false;
 }
 
-bool StencilOperationValueReplaces(const Registers& context) {
+namespace {
+
+std::uint32_t exportedValueOperations(const Registers& context) {
     const auto value = [&](std::uint32_t offset) {
         const auto found = find(context, offset);
         return found == context.end() ? 0u : found->second;
     };
-    if ((value(0x203) & 6u) != 4u) return false;
+    if ((value(0x203) & 6u) != 4u) return 0u;
     const auto depthControl = value(0x200);
-    if ((depthControl & 1u) == 0 || (value(0x011) & 1u) == 0 || (value(0x002) & 0x02000000u) != 0 || (value(0x000) & 2u) != 0) return false;
-    const auto replaces = [](std::uint32_t ops, std::uint32_t refMask) {
-        if (((refMask >> 16u) & 0xffu) == 0) return false;
-        return (ops & 0xfu) == 4u || ((ops >> 4u) & 0xfu) == 4u || ((ops >> 8u) & 0xfu) == 4u;
+    if ((depthControl & 1u) == 0 || (value(0x011) & 1u) == 0 || (value(0x002) & 0x02000000u) != 0 || (value(0x000) & 2u) != 0) return 0u;
+    const auto face = [](std::uint32_t ops, std::uint32_t refMask) {
+        return ((refMask >> 16u) & 0xffu) == 0 ? 0u : (1u << (ops & 0xfu)) | (1u << ((ops >> 4u) & 0xfu)) | (1u << ((ops >> 8u) & 0xfu));
     };
     const auto ops = value(0x10b);
-    return replaces(ops, value(0x10c)) || ((depthControl & 0x80u) != 0 && replaces(ops >> 12u, value(0x10d)));
+    return face(ops, value(0x10c)) | ((depthControl & 0x80u) != 0 ? face(ops >> 12u, value(0x10d)) : 0u);
+}
+
+}
+
+bool StencilOperationValueReplaces(const Registers& context) {
+    return (exportedValueOperations(context) & (1u << 4u)) != 0;
+}
+
+bool StencilOperationValueCombines(const Registers& context) {
+    const auto operations = exportedValueOperations(context);
+    return (operations & (1u << 4u)) == 0 && (operations & ((1u << 5u) | (1u << 6u) | (1u << 8u) | (1u << 9u))) != 0;
 }
 
 bool StencilReferenceUnused(const State& state) {
     if (!state.depth || !state.stencilTest) return true;
+    if (state.stencilOperandExported) return false;
     if (state.depthTest && (state.depthCompare < VK_COMPARE_OP_NEVER || state.depthCompare > VK_COMPARE_OP_ALWAYS)) return false;
     const auto faceUnused = [&](const VkStencilOpState& face) {
         if (face.compareOp < VK_COMPARE_OP_NEVER || face.compareOp > VK_COMPARE_OP_ALWAYS) return false;

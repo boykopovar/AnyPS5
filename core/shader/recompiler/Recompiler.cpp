@@ -1121,7 +1121,7 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     constexpr BindingAllocator bindingAllocator;
     bool registration = request.target.registrationModules && request.shader.stage == ShaderStage::Fragment;
     program.Metadata().bindingLayoutComplete = false;
-    const auto stencilMode = SelectStencilExportMode(program, request.target.supportedCapabilities, inputInfo.pixel != nullptr && inputInfo.pixel->psStencilOperationValueExport, inputInfo.pixel != nullptr && inputInfo.pixel->psEarlyZ, inputInfo.pixel != nullptr && inputInfo.pixel->psOrderedPixelShader);
+    const auto stencilMode = SelectStencilExportMode(program, request.target.supportedCapabilities, inputInfo.pixel == nullptr ? StencilExportValue::Reference : StencilExportValueOf(inputInfo.pixel->psStencilOperationValueExport, inputInfo.pixel->psStencilOperationValueCombines), inputInfo.pixel != nullptr && inputInfo.pixel->psEarlyZ, inputInfo.pixel != nullptr && inputInfo.pixel->psOrderedPixelShader);
     const bool stencilReplay = stencilMode == StencilExportMode::Replay;
     const bool imageState = !request.graphics || !request.graphics->specializedImageSelectors;
     const bool quadPixelMask = request.shader.stage == ShaderStage::Fragment && request.context.pixel && request.context.pixel->RuntimeQuadPixelMask();

@@ -586,7 +586,7 @@ void DefineOutputs(SpirvEmitterState& state) {
             break;
         case StageOutputKind::StencilRef: {
             const auto& pixel = PixelInfo(state);
-            const auto mode = SelectStencilExportMode(state.program, state.supportedCapabilities, pixel.psStencilOperationValueExport, pixel.psEarlyZ, pixel.psOrderedPixelShader);
+            const auto mode = SelectStencilExportMode(state.program, state.supportedCapabilities, StencilExportValueOf(pixel.psStencilOperationValueExport, pixel.psStencilOperationValueCombines), pixel.psEarlyZ, pixel.psOrderedPixelShader);
             if (mode == StencilExportMode::Attachment) {
                 state.stencilAttachmentVariable = DefineInterfaceVariable(state, TypeU32(state), spv::StorageClassOutput, "out_stencilOperationValue");
                 state.module.AddAnnotation(spv::OpDecorate, state.stencilAttachmentVariable, spv::DecorationLocation, StencilAttachmentLocation);

@@ -1279,11 +1279,13 @@ std::optional<std::set<std::uint32_t>> Values(const IrProgram& program, const Ir
 
 }
 
-StencilExportMode SelectStencilExportMode(const IrProgram& program, std::span<const std::uint32_t> capabilities, bool operationValue, bool earlyTests, bool ordered) {
+StencilExportMode SelectStencilExportMode(const IrProgram& program, std::span<const std::uint32_t> capabilities, StencilExportValue value, bool earlyTests, bool ordered) {
+    const bool operationValue = value != StencilExportValue::Reference;
+    const bool operand = value == StencilExportValue::Operand;
     const bool exports = program.Resources().stage == IrShaderStage::Pixel && std::ranges::any_of(program.Info().outputs, [](const StageOutput& output) { return output.kind == StageOutputKind::StencilRef; });
     if (!exports) return StencilExportMode::None;
-    if (std::ranges::find(capabilities, static_cast<std::uint32_t>(spv::CapabilityStencilExportEXT)) != capabilities.end()) return StencilExportMode::Native;
-    const auto values = StencilReferenceValues(program, operationValue ? 8u : 0u);
+    if (!operand && std::ranges::find(capabilities, static_cast<std::uint32_t>(spv::CapabilityStencilExportEXT)) != capabilities.end()) return StencilExportMode::Native;
+    const auto values = operand ? std::vector<std::uint32_t>{} : StencilReferenceValues(program, operationValue ? 8u : 0u);
     if (values.empty() && !operationValue) throw std::runtime_error("stencil reference export emulation found no stencil export");
     if (!StencilReferenceDefinedForKeptInvocations(program)) throw std::runtime_error("stencil reference export emulation requires a stencil export on every kept path");
     if (earlyTests || ordered) throw std::runtime_error("stencil reference export emulation requires a replay-safe pixel shader with late tests");

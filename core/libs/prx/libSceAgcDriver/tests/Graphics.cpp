@@ -14962,6 +14962,35 @@ void stencilRefExportTests() {
                 AgcDriver::Graphics::ValidateStencilAttachment(context, state);
             }
         }
+        auto rectangle = state;
+        rectangle.rectList = true;
+        expectFailure([&] { AgcDriver::Graphics::ValidateStencilAttachment(context, rectangle); }, "single-layer vertex draw");
+        state.stencilOperandExported = true;
+        expectFailure([&] { AgcDriver::Graphics::ValidateStencilAttachment(context, state); }, "the same full-byte pass operation");
+        for (const auto operation : {VK_STENCIL_OP_INCREMENT_AND_CLAMP, VK_STENCIL_OP_DECREMENT_AND_CLAMP, VK_STENCIL_OP_INCREMENT_AND_WRAP, VK_STENCIL_OP_DECREMENT_AND_WRAP}) {
+            state.stencilFront.passOp = state.stencilBack.passOp = operation;
+            AgcDriver::Graphics::ValidateStencilAttachment(context, state);
+            rectangle = state;
+            rectangle.rectList = true;
+            AgcDriver::Graphics::ValidateStencilAttachment(context, rectangle);
+            auto reference = state;
+            reference.stencilOperandExported = false;
+            expectFailure([&] { AgcDriver::Graphics::ValidateStencilAttachment(context, reference); }, "full-byte pass replacement");
+            for (const auto member : {&VkStencilOpState::failOp, &VkStencilOpState::depthFailOp}) {
+                auto failing = state;
+                failing.stencilBack.*member = operation;
+                expectFailure([&] { AgcDriver::Graphics::ValidateStencilAttachment(context, failing); }, "KEEP on failure on both faces");
+            }
+            auto split = state;
+            split.stencilBack.passOp = operation == VK_STENCIL_OP_INCREMENT_AND_WRAP ? VK_STENCIL_OP_DECREMENT_AND_WRAP : VK_STENCIL_OP_INCREMENT_AND_WRAP;
+            expectFailure([&] { AgcDriver::Graphics::ValidateStencilAttachment(context, split); }, "the same full-byte pass operation");
+            auto compared = state;
+            compared.stencilFront.compareOp = VK_COMPARE_OP_EQUAL;
+            expectFailure([&] { AgcDriver::Graphics::ValidateStencilAttachment(context, compared); }, "requires ALWAYS");
+            auto masked = state;
+            masked.stencilFront.writeMask = 0x7fu;
+            expectFailure([&] { AgcDriver::Graphics::ValidateStencilAttachment(context, masked); }, "the same full-byte pass operation");
+        }
     }
     for (const auto shaderControl : {0x52u, 0x12u, 0x02u, 0x03u}) {
         for (const auto zFormat : {2u, 9u}) {
@@ -14985,7 +15014,7 @@ void stencilRefExportTests() {
             Require(AgcDriver::Graphics::DrawRejection(unused, false).empty(), "the precheck rejected STENCIL_OP_VAL_EXPORT_ENABLE without a stencil test in DB_SHADER_CONTROL " + std::to_string(shaderControl));
             Require(AgcDriver::Graphics::DecodePixelStageInfo(unused.context, IdentityExports).stencilRefExportEnable == ((shaderControl & 2u) != 0), "STENCIL_OP_VAL_EXPORT_ENABLE without a stencil test exported the stencil reference");
             const bool replaces = (shaderControl & 6u) == 4u;
-            for (const auto [ops, writeMask, compare, accepted] : {std::tuple{0x000u, 0xffu, 7u, true}, std::tuple{0x737u, 0xffu, 7u, true}, std::tuple{0x110u, 0xffu, 7u, true}, std::tuple{0x050u, 0x00u, 7u, true}, std::tuple{0x040u, 0xffu, 7u, replaces}, std::tuple{0x40040u, 0xffu, 7u, replaces}, std::tuple{0x404u, 0x0fu, 0u, replaces}, std::tuple{0x040u, 0xffu, 2u, false}, std::tuple{0x340u, 0xffu, 7u, false}, std::tuple{0x042u, 0xffu, 7u, false}, std::tuple{0x050u, 0xffu, 7u, false}, std::tuple{0x600u, 0xffu, 7u, false}, std::tuple{0x008u, 0xffu, 7u, false}, std::tuple{0x900u, 0xffu, 7u, false}, std::tuple{0x5000u, 0xffu, 7u, false}, std::tuple{0x0c0u, 0xffu, 7u, false}, std::tuple{0x00bu, 0xffu, 7u, false}}) {
+            for (const auto [ops, writeMask, compare, accepted] : {std::tuple{0x000u, 0xffu, 7u, true}, std::tuple{0x737u, 0xffu, 7u, true}, std::tuple{0x110u, 0xffu, 7u, true}, std::tuple{0x050u, 0x00u, 7u, true}, std::tuple{0x040u, 0xffu, 7u, replaces}, std::tuple{0x40040u, 0xffu, 7u, replaces}, std::tuple{0x404u, 0x0fu, 0u, replaces}, std::tuple{0x040u, 0xffu, 2u, false}, std::tuple{0x340u, 0xffu, 7u, false}, std::tuple{0x042u, 0xffu, 7u, false}, std::tuple{0x050u, 0xffu, 7u, replaces}, std::tuple{0x600u, 0xffu, 7u, replaces}, std::tuple{0x008u, 0xffu, 7u, replaces}, std::tuple{0x900u, 0xffu, 7u, replaces}, std::tuple{0x5000u, 0xffu, 7u, replaces}, std::tuple{0x60060u, 0x0fu, 2u, replaces}, std::tuple{0x80080u, 0xffu, 7u, replaces}, std::tuple{0x840u, 0xffu, 7u, false}, std::tuple{0x0c8u, 0xffu, 7u, false}, std::tuple{0x0c0u, 0xffu, 7u, false}, std::tuple{0x00bu, 0xffu, 7u, false}}) {
                 auto stenciled = stencilRefExportQueue(shaderControl, zFormat);
                 for (const auto [offset, word] : {std::pair{0x010u, 0x80000180u}, std::pair{0x011u, 0x20000181u}, std::pair{0x012u, 0x00001000u}, std::pair{0x013u, 0x00002000u}, std::pair{0x015u, 0x00002000u}, std::pair{0x007u, 0x003f003fu}, std::pair{0x000u, 0u}, std::pair{0x002u, 0u}, std::pair{0x00au, 0u}, std::pair{0x00bu, 0x3f800000u}, std::pair{0x200u, 0x007007b3u}}) stenciled.context[offset] = word;
                 stenciled.context[0x10b] = ops;
@@ -14997,8 +15026,25 @@ void stencilRefExportTests() {
                     const auto state = AgcDriver::Graphics::DecodeState(stenciled);
                     Require(state.stencilTest && state.depth.has_value(), "the stencil operation value fixture has no stencil test: " + name);
                     const bool routed = replaces && (ops == 0x040u || ops == 0x40040u || ops == 0x404u);
+                    const bool combined = replaces && writeMask != 0u && (ops == 0x050u || ops == 0x600u || ops == 0x008u || ops == 0x900u || ops == 0x5000u || ops == 0x60060u || ops == 0x80080u);
                     const auto pixel = AgcDriver::Graphics::DecodePixelStageInfo(stenciled.context, IdentityExports);
-                    Require(pixel.stencilRefExportEnable == (routed || (shaderControl & 2u) != 0) && pixel.stencilOperationValueExport == routed, "the stencil reference export does not follow the stencil operation value: " + name);
+                    Require(pixel.stencilRefExportEnable == (routed || combined || (shaderControl & 2u) != 0) && pixel.stencilOperationValueExport == (routed || combined), "the stencil reference export does not follow the stencil operation value: " + name);
+                    Require(pixel.stencilOperationValueCombines == combined && state.stencilOperandExported == combined, "the stencil operand does not follow the add and subtract operations: " + name);
+                    if (combined) {
+                        const auto converted = [&](const VkStencilOpState& face, std::uint32_t faceOps) {
+                            const auto expected = [&](std::uint32_t shift) {
+                                switch ((faceOps >> shift) & 0xfu) {
+                                    case 5u: return VK_STENCIL_OP_INCREMENT_AND_CLAMP;
+                                    case 6u: return VK_STENCIL_OP_DECREMENT_AND_CLAMP;
+                                    case 8u: return VK_STENCIL_OP_INCREMENT_AND_WRAP;
+                                    case 9u: return VK_STENCIL_OP_DECREMENT_AND_WRAP;
+                                    default: return VK_STENCIL_OP_KEEP;
+                                }
+                            };
+                            return face.failOp == expected(0u) && face.passOp == expected(4u) && face.depthFailOp == expected(8u) && face.writeMask == writeMask;
+                        };
+                        Require(converted(state.stencilFront, ops) && converted(state.stencilBack, ops >> 12u) && !AgcDriver::Graphics::StencilReferenceUnused(state), "an add or subtract of an exported stencil value lost its operation: " + name);
+                    }
                     if (routed) {
                         const auto replaced = [&](const VkStencilOpState& face, std::uint32_t faceOps) {
                             const auto expected = [&](std::uint32_t shift) { return ((faceOps >> shift) & 0xfu) == 4u ? VK_STENCIL_OP_REPLACE : VK_STENCIL_OP_KEEP; };
@@ -15023,6 +15069,24 @@ void stencilRefExportTests() {
         for (const auto [offset, word] : {std::pair{0x011u, 0x20000181u}, std::pair{0x002u, 0u}, std::pair{0x000u, 0u}, std::pair{0x200u, 0x007007b3u}, std::pair{0x10bu, 0x040u}, std::pair{0x10cu, 0x01ffff00u}}) early.context[offset] = word;
         expectFailure([&] { static_cast<void>(AgcDriver::Graphics::DecodePixelStageInfo(early.context, IdentityExports)); }, "early tests with a pixel shader that exports the stencil operation value");
         Require(!AgcDriver::Graphics::DecodePixelStageInfo(early.context, IdentityExports, true).stencilRefExportEnable, "a skipped pixel program exported the stencil operation value");
+        early.context[0x10b] = 0x080u;
+        expectFailure([&] { static_cast<void>(AgcDriver::Graphics::DecodePixelStageInfo(early.context, IdentityExports)); }, "early tests with a pixel shader that exports the stencil operation value");
+        const auto skipped = AgcDriver::Graphics::DecodePixelStageInfo(early.context, IdentityExports, true);
+        Require(!skipped.stencilRefExportEnable && !skipped.stencilOperationValueCombines, "a skipped pixel program exported a stencil operand");
+    }
+    {
+        auto operand = stencilRefExportQueue(0x14u, 9u);
+        for (const auto [offset, word] : {std::pair{0x010u, 0x80000180u}, std::pair{0x011u, 0x20000181u}, std::pair{0x012u, 0x00001000u}, std::pair{0x013u, 0x00002000u}, std::pair{0x015u, 0x00002000u}, std::pair{0x007u, 0x003f003fu}, std::pair{0x000u, 0u}, std::pair{0x002u, 0u}, std::pair{0x00au, 0u}, std::pair{0x00bu, 0x3f800000u}, std::pair{0x200u, 0x00000701u}, std::pair{0x10bu, 0x00000080u}, std::pair{0x10cu, 0x07ffff00u}, std::pair{0x10du, 0x07ffff00u}}) operand.context[offset] = word;
+        const auto state = AgcDriver::Graphics::DecodeState(operand);
+        Require(state.stencilOperandExported && state.stencilFront.passOp == VK_STENCIL_OP_INCREMENT_AND_WRAP && state.stencilBack.passOp == VK_STENCIL_OP_INCREMENT_AND_WRAP, "an exported stencil operand was not taken in place of STENCILOPVAL");
+        const auto pixel = AgcDriver::Graphics::DecodePixelStageInfo(operand.context, IdentityExports);
+        Require(pixel.stencilOperationValueCombines && !pixel.earlyZ && !state.pixelEarlyZ, "a pixel shader that exports the stencil operand was given early tests");
+        auto constant = operand;
+        constant.context[0x203] = 0x10u;
+        expectFailure([&] { static_cast<void>(AgcDriver::Graphics::DecodeState(constant)); }, "stencil add/subtract of 0x07");
+        auto disabled = operand;
+        disabled.context[0x200] = 0x00000700u;
+        Require(!AgcDriver::Graphics::DecodeState(disabled).stencilOperandExported && !AgcDriver::Graphics::DecodePixelStageInfo(disabled.context, IdentityExports).stencilOperationValueCombines, "a stencil operand was exported without a stencil test");
     }
     Require(AgcDriver::Graphics::DecodePixelStageInfo(stencilRefExportQueue(0x1012u, 2u).context, IdentityExports).earlyZ, "DEPTH_BEFORE_SHADER with a stencil reference export did not get early tests");
     const std::array<std::uint32_t, 2> stencilExport{spv::CapabilityShader, spv::CapabilityStencilExportEXT};
@@ -15129,6 +15193,26 @@ void stencilRefExportTests() {
         attachmentRequest.shader.code = collisionCode;
         attachmentRequest.target.supportedCapabilities = plain;
         expectFailure([&] { static_cast<void>(ShaderRecompiler::Recompile(attachmentRequest)); }, "unused color output location 7");
+        const std::array<std::span<const std::uint32_t>, 2> operandCodes{dynamicStencil, StencilRefExportCode};
+        for (const auto code : operandCodes) {
+            for (const auto capabilities : {std::span<const std::uint32_t>(plain), std::span<const std::uint32_t>(stencilExport)}) {
+                auto operandRequest = stencilRefExportRequest(0x52u, capabilities, code);
+                operandRequest.context.pixel->stencilOperationValueExport = true;
+                operandRequest.context.userData = userData;
+                std::vector<std::uint64_t> replaceKey;
+                ShaderRecompiler::RecompileCacheKey::Build(operandRequest, replaceKey);
+                operandRequest.context.pixel->stencilOperationValueCombines = true;
+                std::vector<std::uint64_t> combineKey;
+                ShaderRecompiler::RecompileCacheKey::Build(operandRequest, combineKey);
+                Require(replaceKey != combineKey, "the recompile cache key ignores the exported stencil operand");
+                Require(serializer.Deserialize(serializer.Serialize(operandRequest)).request.context.pixel->stencilOperationValueCombines, "the serialized request lost the exported stencil operand");
+                const auto operand = ShaderRecompiler::Recompile(operandRequest);
+                Require(operand.stencilAttachmentExport && operand.stencilReferences.empty() && operand.stencilReferenceDword == 0xffffffffu, "an exported stencil operand did not select the attachment");
+                Require(attachmentShape(operand.spirv.Words()) && stencilRefShape(operand.spirv.Words()).empty(), "an exported stencil operand was written as the stencil reference");
+                operandRequest.context.pixel->earlyZ = true;
+                expectFailure([&] { static_cast<void>(ShaderRecompiler::Recompile(operandRequest)); }, "late tests");
+            }
+        }
     }
     auto replayRequest = stencilRefExportRequest(0x52u, plain);
     const auto replayHandle = ShaderRecompiler::PrepareShader(replayRequest);

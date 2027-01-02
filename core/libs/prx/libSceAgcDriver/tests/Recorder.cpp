@@ -22666,7 +22666,7 @@ void splitRepackTests(const Device& device, Recorder& recorder) {
         std::memcpy(source->Bytes().data() + word * 4u, &value, sizeof(value));
     }
     struct Variant { TextureRepack repack; std::uint32_t offset; std::uint32_t bytes; std::uint32_t expansion; };
-    constexpr std::array<Variant, 7> variants{{
+    constexpr std::array<Variant, 11> variants{{
         {TextureRepack::DepthStencilToFloat, 8u, words * 4u, 2u},
         {TextureRepack::StencilDepthToFloat, 8u, words * 4u, 2u},
         {TextureRepack::Stencil32Stride, 8u, words * 4u, 1u},
@@ -22674,6 +22674,10 @@ void splitRepackTests(const Device& device, Recorder& recorder) {
         {TextureRepack::Depth32Stride, 8u, words * 4u, 1u},
         {TextureRepack::Rotate1_5_5_5, 0u, words * 4u, 1u},
         {TextureRepack::Rotate1_5_5_5, 6u, words * 4u - 2u, 1u},
+        {TextureRepack::StencilAddClamp, 8u, words * 4u, 1u},
+        {TextureRepack::StencilSubtractClamp, 8u, words * 4u, 1u},
+        {TextureRepack::StencilAddWrap, 8u, words * 4u, 1u},
+        {TextureRepack::StencilSubtractWrap, 8u, words * 4u, 1u},
     }};
     for (const auto& variant : variants) {
         std::array<std::shared_ptr<Buffer>, 2> outputs;
@@ -22693,6 +22697,38 @@ void splitRepackTests(const Device& device, Recorder& recorder) {
             Require(outputs[0]->Bytes()[byte] == outputs[1]->Bytes()[byte], name + " split at the storage buffer range differs at byte " + std::to_string(byte));
         }
         Require(outputs[0]->Bytes()[variant.offset * variant.expansion + 64u] != std::byte{0x5a} || outputs[0]->Bytes()[variant.offset * variant.expansion + 65u] != std::byte{0x5a}, name + " wrote nothing");
+    }
+}
+
+void stencilOperandRepackTests(const Device& device, Recorder& recorder) {
+    auto context = device.GetContext();
+    TextureDetiler detiler(context);
+    constexpr std::uint32_t pairs = 0x10000u;
+    constexpr std::uint32_t guard = 16u;
+    struct Operation { TextureRepack repack; std::uint32_t (*combined)(std::uint32_t value, std::uint32_t operand); };
+    constexpr std::array<Operation, 4> operations{{
+        {TextureRepack::StencilAddClamp, [](std::uint32_t value, std::uint32_t operand) { return std::min(value + operand, 0xffu); }},
+        {TextureRepack::StencilSubtractClamp, [](std::uint32_t value, std::uint32_t operand) { return value - std::min(value, operand); }},
+        {TextureRepack::StencilAddWrap, [](std::uint32_t value, std::uint32_t operand) { return (value + operand) & 0xffu; }},
+        {TextureRepack::StencilSubtractWrap, [](std::uint32_t value, std::uint32_t operand) { return (value - operand) & 0xffu; }},
+    }};
+    auto operands = std::make_shared<Buffer>(context, pairs + guard, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    for (std::uint32_t pair = 0; pair < pairs + guard; ++pair) operands->Bytes()[pair] = static_cast<std::byte>(pair & 0xffu);
+    for (const auto& operation : operations) {
+        auto values = std::make_shared<Buffer>(context, pairs + guard, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        for (std::uint32_t pair = 0; pair < pairs + guard; ++pair) values->Bytes()[pair] = static_cast<std::byte>(pair < pairs ? pair >> 8u : 0x5au);
+        auto commands = recorder.Commands();
+        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+        detiler.DispatchRepack(commands, operands->Handle(), 0, values->Handle(), 0, pairs, operation.repack);
+        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
+        recorder.Submit();
+        recorder.Sync();
+        const auto name = "stencil repack " + std::to_string(static_cast<std::uint32_t>(operation.repack));
+        for (std::uint32_t pair = 0; pair < pairs + guard; ++pair) {
+            const auto expected = pair < pairs ? operation.combined(pair >> 8u, pair & 0xffu) : 0x5au;
+            const auto actual = std::to_integer<std::uint32_t>(values->Bytes()[pair]);
+            Require(actual == expected, name + " of byte " + std::to_string(pair) + " gave " + std::to_string(actual) + ", expected " + std::to_string(expected));
+        }
     }
 }
 
@@ -26273,6 +26309,7 @@ int main(int argc, char** argv) {
         }
         if (argc == 2 && std::string_view(argv[1]) == "--rotated-repack-only") {
             splitRepackTests(device, recorder);
+            stencilOperandRepackTests(device, recorder);
             rotatedRepackTests(device, recorder);
             return 0;
         }
@@ -26997,6 +27034,7 @@ int main(int argc, char** argv) {
         singleCubeTests(device, recorder);
         cubeExtraSliceTests(device, recorder);
         splitRepackTests(device, recorder);
+        stencilOperandRepackTests(device, recorder);
         rotatedRepackTests(device, recorder);
         atomicViewTests(device, recorder);
         metadataPassTests(device, recorder);

@@ -75,6 +75,10 @@ struct DrawOptions {
     std::uint32_t shaderControl = 0x802u;
     std::uint32_t pixelInputs = 0;
     std::uint32_t scissorRight = 64;
+    std::uint32_t primitive = 4;
+    std::uint32_t vertices = 3;
+    std::uint32_t instances = 1;
+    std::uint32_t raster = 0x240u;
 };
 
 std::vector<std::uint32_t> Draw(std::span<const std::uint32_t> pixelCode = PixelCode, const DrawOptions& options = {}) {
@@ -87,7 +91,7 @@ std::vector<std::uint32_t> Draw(std::span<const std::uint32_t> pixelCode = Pixel
         {0x2dc, 0xaa00}, {0x2f8, 0}, {0x293, 0},
         {0x80, 0}, {0x8d, 0}, {0x83, 0xffff}, {0x8c, 0xa},
         {0x2f9, 0x2d}, {0x313, 0x6000}, {0x30e, 0xffffffff}, {0x30f, 0xffffffff},
-        {0x206, 0x43f}, {0x204, 0x80000}, {0x205, 0x240},
+        {0x206, 0x43f}, {0x204, 0x80000}, {0x205, options.raster}, {0x280, 0x80008}, {0x281, 0x80008}, {0x282, 8},
         {0x8e, 0xf}, {0x8f, 0xf}, {0x202, 0xcc0010},
         {0x1c4, 9}, {0x1c5, 9}, {0x1c3, 4}, {0x31c, 0x28028},
         {0x31b, 0}, {0x31d, 0}, {0x3b0, (63u << 14u) | 3u},
@@ -123,10 +127,11 @@ std::vector<std::uint32_t> Draw(std::span<const std::uint32_t> pixelCode = Pixel
         {0x008, static_cast<std::uint32_t>(pixel >> 8u)}, {0x009, static_cast<std::uint32_t>(pixel >> 40u)}, {0x00b, 1u << 1u}, {0x00c, std::bit_cast<std::uint32_t>(1.0f)},
     };
     std::vector<std::uint32_t> commands;
-    Append(commands, 0x79, {0x242, 4});
+    Append(commands, 0x79, {0x242, options.primitive});
     for (const auto& [offset, value] : context) Append(commands, 0x69, {offset, value});
     for (const auto& [offset, value] : shader) Append(commands, 0x76, {offset, value});
-    Append(commands, 0x2d, {3, 2});
+    Append(commands, 0x2f, {options.instances});
+    Append(commands, 0x2d, {options.vertices, 2});
     return commands;
 }
 
@@ -143,20 +148,22 @@ void UnusedStencilRefExport() {
     Require(kept != ColorMemory.size(), "the draw whose pixel shader exports an unused stencil test value wrote no pixels");
 }
 
-void SubmitDraw(std::span<const std::uint32_t> code, const DrawOptions& options) {
+void SubmitDraw(std::span<const std::uint32_t> code, const DrawOptions& options, bool registered = false) {
     ColorMemory.fill(Kept);
-    Registered(PixelHeader, code.data(), code.size_bytes(), 1);
-    const std::array<ShaderRegister, 5> context{{{0x203, options.shaderControl}, {0x1c4, 9}, {0x1b6, 0}, {0x1b3, options.pixelInputs}, {0x1b4, options.pixelInputs}}};
-    AgcDriverResolveShaderAbi_nid_postfix(&PixelHeader.shader, context, {});
+    if (!registered) {
+        Registered(PixelHeader, code.data(), code.size_bytes(), 1);
+        const std::array<ShaderRegister, 5> context{{{0x203, options.shaderControl}, {0x1c4, 9}, {0x1b6, 0}, {0x1b3, options.pixelInputs}, {0x1b4, options.pixelInputs}}};
+        AgcDriverResolveShaderAbi_nid_postfix(&PixelHeader.shader, context, {});
+    }
     auto commands = Draw(code, options);
     Packet packet{commands.data(), static_cast<std::uint32_t>(commands.size()), 0, {}};
     Require(sceAgcDriverSubmitDcb(&packet) == 0, "the stencil reference regression submission failed");
     AgcDriverWaitIdle_nid_postfix();
 }
 
-std::array<std::byte, 1024> InitializeStencil() {
+std::array<std::byte, 1024> InitializeStencil(std::uint32_t value = 0x25u) {
     Registered(VertexHeader, VertexCode.data(), sizeof(VertexCode), 2);
-    SubmitDraw(PixelCode, {.depth = true, .operations = 0x30u, .shaderControl = 0x800u});
+    SubmitDraw(PixelCode, {.depth = true, .operations = 0x30u, .front = 0x00ffff00u | value, .back = 0x00ffff00u | value, .shaderControl = 0x800u});
     const auto coverage = ColorMemory;
     Require(std::count(coverage.begin(), coverage.end(), Kept) != coverage.size(), "the stencil fixture has no covered pixels");
     return coverage;
@@ -176,8 +183,8 @@ void CheckWhitePixels(const std::array<std::byte, 1024>& coverage, TPredicate se
     Require(selectedPixels != 0, "the stencil readback probe selected no covered pixels");
 }
 
-void ProbeStencil(std::uint32_t reference) {
-    SubmitDraw(WhitePixelCode, {.depth = true, .depthControl = 0x201u, .front = 0x0000ff00u | reference, .back = 0x0000ff00u | reference, .shaderControl = 0x800u});
+void ProbeStencil(std::uint32_t reference, std::uint32_t primitive = 4) {
+    SubmitDraw(WhitePixelCode, {.depth = true, .depthControl = 0x201u, .front = 0x0000ff00u | reference, .back = 0x0000ff00u | reference, .shaderControl = 0x800u, .primitive = primitive});
 }
 
 void IndependentReference(bool invert) {
@@ -251,6 +258,115 @@ void StencilAttachmentExport(std::string_view name) {
     std::puts(featureRefusal ? "missing independentBlend refused attachment export before color or stencil writes" : partial ? "partial stencil masks retain an explicit refusal" : depthFail ? "depth-failed fragments preserve the original stencil readback" : scissor ? "dynamic stencil readback preserves pixels outside the scissor" : "dynamic stencil attachment readback passed");
 }
 
+struct CombineCase {
+    std::string_view name;
+    std::uint32_t operations;
+    std::uint32_t initial;
+    std::uint32_t (*combined)(std::uint32_t value, std::uint32_t operand);
+    std::uint32_t draws = 1;
+    std::string_view refusal = {};
+};
+
+constexpr std::uint32_t AddWrap(std::uint32_t value, std::uint32_t operand) { return (value + operand) & 0xffu; }
+constexpr std::uint32_t AddClamp(std::uint32_t value, std::uint32_t operand) { return std::min(value + operand, 0xffu); }
+constexpr std::uint32_t SubtractWrap(std::uint32_t value, std::uint32_t operand) { return (value - operand) & 0xffu; }
+constexpr std::uint32_t SubtractClamp(std::uint32_t value, std::uint32_t operand) { return value - std::min(value, operand); }
+
+constexpr std::array<CombineCase, 16> CombineCases{{
+    {"combine-add-wrap", 0x80080u, 240u, AddWrap},
+    {"combine-add-clamp", 0x50050u, 240u, AddClamp},
+    {"combine-subtract-wrap", 0x90090u, 20u, SubtractWrap},
+    {"combine-subtract-clamp", 0x60060u, 20u, SubtractClamp},
+    {"combine-twice", 0x80080u, 200u, AddWrap, 2u},
+    {"combine-after-replace", 0x80080u, 240u, AddWrap},
+    {"combine-constant-after-replace", 0x80080u, 240u, AddWrap},
+    {"combine-rectangle", 0x80080u, 240u, AddWrap},
+    {"combine-scissor", 0x80080u, 240u, AddWrap},
+    {"combine-depth-fail", 0x80080u, 240u, AddWrap},
+    {"combine-two-instances", 0x80080u, 240u, AddWrap, 1u, "needs a direct draw of one filled triangle or rectangle"},
+    {"combine-two-triangles", 0x80080u, 240u, AddWrap, 1u, "needs a direct draw of one filled triangle or rectangle"},
+    {"combine-line-polygon", 0x80080u, 240u, AddWrap, 1u, "needs a direct draw of one filled triangle or rectangle"},
+    {"combine-point-polygon", 0x80080u, 240u, AddWrap, 1u, "needs a direct draw of one filled triangle or rectangle"},
+    {"combine-partial-mask", 0x80080u, 240u, AddWrap, 1u, "the same full-byte pass operation"},
+    {"combine-split-faces", 0x90080u, 240u, AddWrap, 1u, "the same full-byte pass operation"},
+}};
+
+void StencilCombineExport(const CombineCase& selected) {
+    alignas(256) static constexpr std::array<std::uint32_t, 15> positionStencil{
+        0x7e0e1100u, 0xd7650001u, 0x000100c1u, 0xd7660001u, 0x000202c1u, 0x34020282u, 0xdacc0000u, 0x07000701u, 0xbf8cc07fu,
+        0xbf960000u, 0x340e0e88u, 0xf8001882u, 0x700u, 0xbf810000u, 0xbf810000u,
+    };
+    alignas(256) static constexpr std::array<std::uint32_t, 15> depthPositionStencil{
+        0x7e0e1100u, 0xd7650001u, 0x000100c1u, 0xd7660001u, 0x000202c1u, 0x34020282u, 0xdacc0000u, 0x07000701u, 0xbf8cc07fu,
+        0xbf960000u, 0x340e0e88u, 0x7e0002f0u, 0xf8001883u, 0x700u, 0xbf810000u,
+    };
+    constexpr std::uint32_t Constant = 5u;
+    alignas(256) static constexpr std::array<std::uint32_t, 5> constantStencil{0x7e0e02ffu, Constant << 8u, 0xf8001882u, 0x700u, 0xbf810000u};
+    const bool rectangle = selected.name == "combine-rectangle";
+    const bool depthFail = selected.name == "combine-depth-fail";
+    const bool constant = selected.name == "combine-constant-after-replace";
+    const bool afterReplace = constant || selected.name == "combine-after-replace";
+    const std::span<const std::uint32_t> code = constant ? std::span<const std::uint32_t>(constantStencil) : depthFail ? std::span<const std::uint32_t>(depthPositionStencil) : std::span<const std::uint32_t>(positionStencil);
+    const auto coverage = InitializeStencil(selected.initial);
+    DrawOptions options{.depth = true, .operations = selected.operations, .shaderControl = 0x14u, .pixelInputs = 0x100u};
+    if (rectangle) options.primitive = 7u;
+    if (depthFail) {
+        options.depthControl = 0x717u;
+        options.shaderControl = 0x45u;
+    }
+    if (selected.name == "combine-scissor") options.scissorRight = 32u;
+    if (selected.name == "combine-two-instances") options.instances = 2u;
+    if (selected.name == "combine-two-triangles") options.vertices = 6u;
+    if (selected.name == "combine-line-polygon") options.raster = 0x128u;
+    if (selected.name == "combine-point-polygon") options.raster = 0x8u;
+    if (selected.name == "combine-partial-mask") options.front = options.back = 0x007fff25u;
+    if (selected.name == "combine-split-faces") options.depthControl |= 0x700080u;
+    if (afterReplace) {
+        auto replace = options;
+        replace.operations = 0x40040u;
+        for (std::uint32_t draw = 0; draw < 3u; ++draw) SubmitDraw(code, replace, draw != 0u);
+    }
+    const auto stencil = StencilMemory;
+    bool refused = false;
+    try {
+        for (std::uint32_t draw = 0; draw < selected.draws; ++draw) SubmitDraw(code, options, afterReplace || draw != 0u);
+    } catch (const std::exception& error) {
+        if (selected.refusal.empty() || std::string_view(error.what()).find(selected.refusal) == std::string_view::npos) throw;
+        refused = true;
+    }
+    if (!selected.refusal.empty()) {
+        Require(refused, "a stencil operand draw that cannot be combined in one step was admitted");
+        Require(std::all_of(ColorMemory.begin(), ColorMemory.end(), [](auto value) { return value == Kept; }) && StencilMemory == stencil, "a refused stencil operand draw wrote color or stencil");
+        try { AgcDriverShutdown_nid_postfix(); }
+        catch (const std::exception& error) {
+            if (std::string_view(error.what()).find(selected.refusal) == std::string_view::npos) throw;
+        }
+        return;
+    }
+    const auto expected = [&](std::uint32_t x, std::uint32_t y) {
+        auto value = coverage[(y * 64u + x) * 4u] != Kept ? selected.initial : 0u;
+        if (depthFail || x >= options.scissorRight) return value;
+        const auto operand = constant ? Constant : x;
+        if (afterReplace) value = operand;
+        for (std::uint32_t draw = 0; draw < selected.draws; ++draw) value = selected.combined(value, operand);
+        return value;
+    };
+    std::array<std::byte, 1024> drawn = coverage;
+    if (rectangle) drawn.fill(std::byte{255});
+    std::array<bool, 256> values{};
+    for (std::uint32_t y = 0; y < 4u; ++y) {
+        for (std::uint32_t x = 0; x < 64u; ++x) {
+            if (drawn[(y * 64u + x) * 4u] != Kept) values[expected(x, y)] = true;
+        }
+    }
+    for (std::uint32_t value = 0; value < values.size(); ++value) {
+        if (!values[value]) continue;
+        ProbeStencil(value, options.primitive);
+        CheckWhitePixels(drawn, [&](auto x, auto y) { return expected(x, y) == value; }, "the stencil values an exported operand was combined with differ");
+    }
+    AgcDriverShutdown_nid_postfix();
+}
+
 void DependentReference(std::string_view name) {
     static_cast<void>(InitializeStencil());
     DrawOptions options{.depth = true};
@@ -288,6 +404,15 @@ int main(int argc, char** argv) {
         bool expectedRefusal = false;
         if (argc == 3 && std::string_view(argv[1]) == "--case") {
             const std::string_view name = argv[2];
+            if (const auto combine = std::ranges::find(CombineCases, name, &CombineCase::name); combine != CombineCases.end()) {
+                if (!independentBlend) {
+                    std::puts("skipped, the device lacks independentBlend: a stencil operand cannot be exported to an attachment");
+                    return VulkanTestSkipped;
+                }
+                StencilCombineExport(*combine);
+                std::printf("%.*s: %s\n", static_cast<int>(name.size()), name.data(), combine->refusal.empty() ? "every covered stencil byte holds the combined value" : "the draw is refused before it writes");
+                return 0;
+            }
             if (name.starts_with("attachment")) {
                 if (nativeStencilExport) {
                     std::puts("skipped, the device reports native stencil export: the stencil attachment fallback is not tested");

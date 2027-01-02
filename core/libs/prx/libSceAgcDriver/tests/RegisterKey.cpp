@@ -189,6 +189,10 @@ void testDecodeComparison() {
     differs([](Graphics::State& state) { state.depthBiasUnits = Graphics::DepthBiasUnits::Float; }, "two decodes that differ in the units of the depth bias compared equal");
     differs([](Graphics::State& state) { state.pointSize = 4.0f; }, "two decodes that differ in the point size compared equal");
     differs([](Graphics::State& state) { state.renderLayers = 2; }, "two decodes that differ in the layer count compared equal");
+    differs([](Graphics::State& state) { state.stencilOperandExported = true; }, "two decodes that differ in the exported stencil operand compared equal");
+    auto combined = decode;
+    combined.pixel.stencilOperationValueCombines = true;
+    check(!DriverTestAccess::SameDecode(decode, combined), "two decodes that differ in how the stencil takes the exported operation value compared equal");
 }
 
 void testShaderSetKey() {

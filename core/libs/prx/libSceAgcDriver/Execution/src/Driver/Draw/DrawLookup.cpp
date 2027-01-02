@@ -80,6 +80,7 @@ void Driver::lookupDraw(const Submission& submission, const std::shared_ptr<Vulk
             mix(pixel.orderedPixelShader);
             mix(pixel.stencilRefExportEnable);
             mix(pixel.stencilOperationValueExport);
+            mix(pixel.stencilOperationValueCombines);
             mix(std::bit_cast<std::uint32_t>(pixel.depthExportMin));
             mix(std::bit_cast<std::uint32_t>(pixel.depthExportMax));
             for (const auto value : pixel.targetOutputMode) mix(value);

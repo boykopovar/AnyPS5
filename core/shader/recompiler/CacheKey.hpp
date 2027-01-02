@@ -254,6 +254,7 @@ private:
         append(key, value.alphaToCoverage);
         append(key, value.stencilRefExportEnable);
         append(key, value.stencilOperationValueExport);
+        append(key, value.stencilOperationValueCombines);
         append(key, value.ditheredAlphaToCoverage);
         append(key, value.ditheredAlphaSamples);
         append(key, static_cast<std::uint8_t>(value.singleSampleDither));

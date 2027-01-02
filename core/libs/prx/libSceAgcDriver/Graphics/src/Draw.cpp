@@ -4563,10 +4563,22 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
     }
 }
 
+std::optional<TextureRepack> stencilOperandRepack(VkStencilOp operation) {
+    switch (operation) {
+        case VK_STENCIL_OP_INCREMENT_AND_CLAMP: return TextureRepack::StencilAddClamp;
+        case VK_STENCIL_OP_DECREMENT_AND_CLAMP: return TextureRepack::StencilSubtractClamp;
+        case VK_STENCIL_OP_INCREMENT_AND_WRAP: return TextureRepack::StencilAddWrap;
+        case VK_STENCIL_OP_DECREMENT_AND_WRAP: return TextureRepack::StencilSubtractWrap;
+        default: return std::nullopt;
+    }
+}
+
 struct StencilAttachment {
     ColorTarget color{};
+    std::optional<TextureRepack> operand;
     RenderTarget target;
     DeviceBuffer transfer;
+    std::unique_ptr<DeviceBuffer> combined;
     DepthSampleLocations depth;
 
     static ColorTarget Color(const State& state) {
@@ -4580,10 +4592,30 @@ struct StencilAttachment {
         return result;
     }
 
+    static VkBufferUsageFlags Usage(bool storage) {
+        return VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | (storage ? VK_BUFFER_USAGE_STORAGE_BUFFER_BIT : 0u);
+    }
+
     StencilAttachment(const Context& context, const State& state)
-        : color(Color(state)), target(context, color, false), transfer(context, color.bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT), depth(DepthSurfaceSampleLocations(context, *state.depth)) {}
+        : color(Color(state)), operand(state.stencilOperandExported ? stencilOperandRepack(state.stencilFront.passOp) : std::nullopt), target(context, color, false), transfer(context, operand ? (color.bytes + 3u) / 4u * 4u : color.bytes, Usage(operand.has_value())), depth(DepthSurfaceSampleLocations(context, *state.depth)) {
+        Require(!operand || context.detiler != nullptr, "a stencil add or subtract of an exported value needs the texel repack");
+        if (operand) combined = std::make_unique<DeviceBuffer>(context, transfer.Size(), Usage(true));
+    }
+
+    void Clear(const Context& context, VkCommandBuffer commands) {
+        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+        imageBarrier(context, commands, target.Image(), VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
+        const VkClearColorValue zero{};
+        const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        context.Resolved(&DeviceFunctions::cmdClearColorImage, "vkCmdClearColorImage")(commands, target.Image(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &range);
+        imageBarrier(context, commands, target.Image(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+    }
 
     void Load(const Context& context, VkCommandBuffer commands) {
+        if (operand) {
+            Clear(context, commands);
+            return;
+        }
         VkBufferImageCopy copy{};
         copy.imageSubresource = {VK_IMAGE_ASPECT_STENCIL_BIT, 0, 0, 1};
         copy.imageExtent = {color.extent.width, color.extent.height, 1};
@@ -4604,9 +4636,14 @@ struct StencilAttachment {
         copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         copy.imageExtent = {color.extent.width, color.extent.height, 1};
         context.Resolved(&DeviceFunctions::cmdCopyImageToBuffer, "vkCmdCopyImageToBuffer")(commands, target.Image(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, transfer.Handle(), 1, &copy);
-        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
         copy.imageSubresource.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
-        context.Resolved(&DeviceFunctions::cmdCopyBufferToImage, "vkCmdCopyBufferToImage")(commands, transfer.Handle(), depth.image, VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
+        if (operand) {
+            context.Resolved(&DeviceFunctions::cmdCopyImageToBuffer, "vkCmdCopyImageToBuffer")(commands, depth.image, VK_IMAGE_LAYOUT_GENERAL, combined->Handle(), 1, &copy);
+            RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+            context.detiler->DispatchRepack(commands, transfer.Handle(), 0, combined->Handle(), 0, transfer.Size(), *operand);
+            RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+        } else RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+        context.Resolved(&DeviceFunctions::cmdCopyBufferToImage, "vkCmdCopyBufferToImage")(commands, operand ? combined->Handle() : transfer.Handle(), depth.image, VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
         RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
     }
 };
@@ -4618,13 +4655,15 @@ void ValidateStencilAttachment(const Context& context, const State& state) {
     Require(LogicOpFromRop(state.colorRop) == VK_LOGIC_OP_COPY, "stencil attachment export refuses a color logic operation");
     Require(state.samples == 1u && state.depth && state.depth->samples == 1u && state.depth->stencilAddress != 0 && HasStencil(state.depth->format), "stencil attachment export requires a single-sample depth/stencil target");
     Require(state.stencilTest && !state.pixelEarlyZ, "stencil attachment export requires a late stencil test");
-    Require(state.renderLayers == 1u && state.layerExports == 0u && !state.rectList && !state.stages.mesh && !state.stages.tessellation, "stencil attachment export requires a single-layer vertex draw");
+    Require(state.renderLayers == 1u && state.layerExports == 0u && (!state.rectList || state.stencilOperandExported) && !state.stages.mesh && !state.stages.tessellation, "stencil attachment export requires a single-layer vertex draw");
     Require(!state.depthBiasPerFace && !state.dualSourceBlend && state.reversedBlend == 0u, "stencil attachment export refuses face or channel splits");
     Require(context.limits.maxColorAttachments >= 8u && state.blends.size() <= 8u && std::ranges::none_of(state.colors, [](const ColorTarget& color) { return color.exportIndex == 7u; }), "stencil attachment export requires unused color location 7");
     Require(state.blends.size() < 8u || state.blends[7].colorWriteMask == 0u, "stencil attachment export refuses a write mask at color location 7");
     Require(state.renderExtent.width <= state.depth->extent.width && state.renderExtent.height <= state.depth->extent.height, "stencil attachment export render area exceeds the depth target");
-    const auto supportedFace = [](const VkStencilOpState& face) { return face.compareOp == VK_COMPARE_OP_ALWAYS && face.failOp == VK_STENCIL_OP_KEEP && face.depthFailOp == VK_STENCIL_OP_KEEP && face.passOp == VK_STENCIL_OP_REPLACE && face.writeMask == 0xffu; };
-    Require(supportedFace(state.stencilFront) && supportedFace(state.stencilBack), "stencil attachment export requires ALWAYS, full-byte pass replacement and KEEP on failure on both faces");
+    const auto supportedPass = [&](const VkStencilOpState& face) { return state.stencilOperandExported ? stencilOperandRepack(face.passOp).has_value() : face.passOp == VK_STENCIL_OP_REPLACE; };
+    const auto supportedFace = [&](const VkStencilOpState& face) { return face.compareOp == VK_COMPARE_OP_ALWAYS && face.failOp == VK_STENCIL_OP_KEEP && face.depthFailOp == VK_STENCIL_OP_KEEP && supportedPass(face) && face.writeMask == 0xffu; };
+    const bool supported = supportedFace(state.stencilFront) && supportedFace(state.stencilBack) && state.stencilFront.passOp == state.stencilBack.passOp;
+    Require(supported, state.stencilOperandExported ? "a stencil add or subtract of an exported value requires ALWAYS, the same full-byte pass operation and KEEP on failure on both faces" : "stencil attachment export requires ALWAYS, full-byte pass replacement and KEEP on failure on both faces");
 }
 
 namespace {
@@ -5559,9 +5598,11 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
         recipeOut = nullptr;
     };
     const bool stencilAttachment = std::ranges::any_of(shaders, [](const CompiledShader& shader) { return shader.program != nullptr && shader.program->stencilAttachmentExport; });
+    Require(stencilAttachment || !state.stencilOperandExported, "a stencil add or subtract of an exported value needs a pixel shader that exports it");
     if (stencilAttachment) {
         Require(std::ranges::count_if(shaders, [](const CompiledShader& shader) { return shader.program != nullptr && shader.program->stencilAttachmentExport; }) == 1 && shaders.back().stage == ShaderRecompiler::ShaderStage::Fragment && shaders.back().program->stencilAttachmentExport, "stencil attachment export requires exactly one fragment stage");
         ValidateStencilAttachment(context, state);
+        Require(!state.stencilOperandExported || (!draw.indirect && draw.instanceCount == 1u && draw.indexCount == 3u && state.polygonMode == VK_POLYGON_MODE_FILL && (state.rectList || state.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST)), "a stencil add or subtract of an exported value needs a direct draw of one filled triangle or rectangle");
         prepared.passAttachments = false;
         recipeOut = nullptr;
     }
@@ -6130,6 +6171,7 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
         masked->blends[7].colorWriteMask = VK_COLOR_COMPONENT_R_BIT;
         masked->stencilFront.passOp = masked->stencilBack.passOp = VK_STENCIL_OP_KEEP;
         masked->stencilFront.writeMask = masked->stencilBack.writeMask = 0u;
+        masked->stencilOperandExported = false;
     }
     const auto& renderOverride = plan.renderOverride;
     const State& baseState = masked.has_value() ? *masked : state;

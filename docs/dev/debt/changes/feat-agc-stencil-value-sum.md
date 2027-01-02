@@ -1,0 +1,5 @@
+# libSceAgcDriver
+
+## change [DB_SHADER_CONTROL.STENCIL_OP_VAL_EXPORT_ENABLE]
+
+- [DB_SHADER_CONTROL.STENCIL_OP_VAL_EXPORT_ENABLE](../../../core/libs/prx/libSceAgcDriver/Graphics/src/State.cpp) (libSceAgcDriver) - the pixel shader supplies the stencil operation value per pixel, in place of `STENCILOPVAL` ([AMD_stencil_operation_extended](https://registry.khronos.org/OpenGL/extensions/AMD/AMD_stencil_operation_extended.txt)). Vulkan has none. `REPLACE_OP` becomes `REPLACE` with the value as `FragStencilRefEXT` or its emulation, which needs a compare that ignores the test value and no `ONES` or `REPLACE_TEST`. Clamped and wrapping add and subtract (codes 5, 6, 8, 9) use the stencil attachment. Logic operations, `REPLACE_OP` mixed with add or subtract, a test value export beside either, early tests, and Z formats other than 32_GR and 32_ABGR throw. Without such an operation it is ignored. The value is taken from bits 8-15 of the second MRTZ channel; the only evidence is that the pixel shaders of PPSA27836 and PPSA01870 shift it left by 8. Not measured on a console.

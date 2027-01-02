@@ -192,6 +192,7 @@ struct ShaderPixelInputInfo {
     bool psSampleMaskExportEnable = false;
     bool psStencilRefExportEnable = false;
     bool psStencilOperationValueExport = false;
+    bool psStencilOperationValueCombines = false;
     bool psSampleShading = false;
     bool psEarlyZ = false;
     bool psExecuteOnNoop = false;

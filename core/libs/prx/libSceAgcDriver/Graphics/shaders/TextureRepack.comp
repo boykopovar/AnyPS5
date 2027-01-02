@@ -27,6 +27,15 @@ void main() {
         return;
     }
     const uint word = source[push.sourceBase / 4u + index];
+    if (push.mode >= 9u) {
+        const uint slot = push.destinationBase / 4u + index;
+        const uvec4 shifts = uvec4(0u, 8u, 16u, 24u);
+        const uvec4 value = (uvec4(destination[slot]) >> shifts) & 0xffu;
+        const uvec4 operand = (uvec4(word) >> shifts) & 0xffu;
+        const uvec4 combined = push.mode == 9u ? min(value + operand, uvec4(0xffu)) : push.mode == 10u ? value - min(value, operand) : push.mode == 11u ? (value + operand) & 0xffu : (value - operand) & 0xffu;
+        destination[slot] = combined.x | (combined.y << 8u) | (combined.z << 16u) | (combined.w << 24u);
+        return;
+    }
     if (push.mode >= 4u) {
         const bool stencilFirst = push.mode >= 6u;
         const uint depth24 = stencilFirst ? word >> 8u : word & 0xffffffu;
