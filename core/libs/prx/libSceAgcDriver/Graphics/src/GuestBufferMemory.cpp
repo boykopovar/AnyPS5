@@ -685,16 +685,14 @@ bool settleBatchRunning(const ImportSettle& settle, VkDevice device, const Settl
     return batch.busy && settle.waitForFences != nullptr && settle.waitForFences(device, 1, &batch.fence, VK_TRUE, 0) == VK_TIMEOUT;
 }
 
-SettleBatch* forgetSettle(HostImports& state, std::uint64_t base) {
+SettleBatch* settleReading(HostImports& state, std::uint64_t base) {
     const auto found = state.pendingSettles.find(base);
     if (found == state.pendingSettles.end()) return nullptr;
-    SettleBatch* running = nullptr;
     if (const auto settle = state.settles.find(found->second.device); found->second.phase == SettlePhase::Submitted && settle != state.settles.end()) {
         auto& batch = settle->second.batches[found->second.batch];
-        if (batch.busy) running = &batch;
+        if (batch.busy) return &batch;
     }
-    state.pendingSettles.erase(found);
-    return running;
+    return nullptr;
 }
 
 void drainSettles(HostImports& state) {
@@ -757,11 +755,14 @@ using ImportNode = std::map<std::uint64_t, HostImport>::node_type;
 // Frees a dropped import's Vulkan objects when it is released. Never copied: a copy would destroy the
 // same handles twice (and a temporary would destroy them at once).
 struct RetiredImport {
+    RetiredImport(VkDevice device, PFN_vkDestroyBuffer destroyBuffer, PFN_vkFreeMemory freeMemory)
+        : device(device), destroyBuffer(destroyBuffer), freeMemory(freeMemory) {}
     RetiredImport(VkDevice device, PFN_vkDestroyBuffer destroyBuffer, PFN_vkFreeMemory freeMemory, ImportNode node)
         : device(device), destroyBuffer(destroyBuffer), freeMemory(freeMemory), node(std::move(node)) {}
     RetiredImport(const RetiredImport&) = delete;
     RetiredImport& operator=(const RetiredImport&) = delete;
     ~RetiredImport() {
+        if (node.empty()) return;
         const auto& entry = node.mapped();
         destroyBuffer(device, entry.buffer, nullptr);
         countImportFreed(entry);
@@ -796,11 +797,16 @@ void forgetReleasedDirectImports(HostImports& state) {
     std::erase_if(state.retiredDirect, [](const auto& entry) { return entry.released->load(std::memory_order_acquire); });
 }
 
-void rememberRetiredDirectImport(HostImports& state, RetiredImport& holder, bool settle, bool parked = false) {
-    const auto& entry = holder.node.mapped();
+void reserveRetiredDirectImport(HostImports& state, const HostImport& entry, RetiredImport& holder) {
     if (entry.alias != nullptr) return;
     forgetReleasedDirectImports(state);
     holder.released = std::make_shared<std::atomic<bool>>(false);
+    if (state.retiredDirect.size() == state.retiredDirect.capacity()) state.retiredDirect.reserve(std::max<std::size_t>(4, 2 * state.retiredDirect.capacity()));
+}
+
+void rememberRetiredDirectImport(HostImports& state, RetiredImport& holder, bool settle, bool parked = false) {
+    const auto& entry = holder.node.mapped();
+    if (entry.alias != nullptr) return;
     state.retiredDirect.push_back({entry.memoryBase, entry.pinnedBytes, holder.released, GuestMemory::GpuHoldSerial(), settle, parked});
 }
 
@@ -923,19 +929,31 @@ bool retireFreesAtOnce(bool hold) {
 std::atomic<std::uint64_t> retiredImports{0};
 
 void retireImport(VkDevice device, HostImports& state, std::map<std::uint64_t, HostImport>::iterator it, const GuestAllocations::Lease& lease, bool hold = true) {
+    const auto base = it->first;
 #ifdef _WIN32
-    auto* reading = forgetSettle(state, it->first);
+    auto* reading = settleReading(state, base);
 #endif
-    state.pendingImports.erase(it->first);
     // Results shadowed for the import reach its (old) buffer first where the memory is still a
     // readable registered range (the import retires because its registration vanished or changed
     // size); the holder below outlives the batch that copies them.
     RetireShadow(device, it->second, [&lease, joined = it->second.joined](std::uint64_t begin, std::uint64_t end) { return runCovers(lease, begin, end) || (joined && joinedCovers(lease, begin, end)); });
+    auto holder = std::make_shared<RetiredImport>(state.device, state.destroyBuffer, state.freeMemory);
+#ifdef _WIN32
+    if (reading != nullptr && reading->retired.size() == reading->retired.capacity()) reading->retired.reserve(std::max<std::size_t>(4, 2 * reading->retired.capacity()));
+    reserveRetiredDirectImport(state, it->second, *holder);
+#endif
+    auto* recorder = retireFreesAtOnce(hold) ? nullptr : Recorder::Active();
+    if (recorder != nullptr && hold) recorder->ReserveKeptThroughHold();
+    else if (recorder != nullptr) recorder->ReserveRetention(1);
+#ifdef _WIN32
+    state.pendingSettles.erase(base);
+#endif
+    state.pendingImports.erase(base);
     bumpEpoch(state);
     retiredImports.fetch_add(1, std::memory_order_release);
     state.liveBytes -= it->second.pinnedBytes;
     if (it->second.label) state.labelBytes -= std::min(state.labelBytes, it->second.pinnedBytes);
-    auto holder = std::make_shared<RetiredImport>(state.device, state.destroyBuffer, state.freeMemory, state.imports.extract(it));
+    holder->node = state.imports.extract(it);
 #ifdef _WIN32
     rememberRetiredDirectImport(state, *holder, reading != nullptr);
     if (reading != nullptr) {
@@ -944,15 +962,10 @@ void retireImport(VkDevice device, HostImports& state, std::map<std::uint64_t, H
         ++state.settlesParked;
     }
 #endif
-    if (retireFreesAtOnce(hold)) return;
-    auto* recorder = Recorder::Active();
-    if (hold) {
-        holder->Pin();
-        recorder->KeepThroughHold(std::move(holder));
-    } else {
-        holder->Pin();
-        recorder->Keep(std::move(holder));
-    }
+    if (recorder == nullptr) return;
+    holder->Pin();
+    if (hold) recorder->KeepThroughHold(std::move(holder));
+    else recorder->Keep(std::move(holder));
 }
 
 bool releaseParkedImports(HostImports& state, std::uint64_t begin, std::uint64_t end) {
@@ -3779,6 +3792,7 @@ void refreshImports(const Context& context, HostImports& state, const GuestAlloc
             if (state.device != VK_NULL_HANDLE && state.destroyBuffer != nullptr && state.freeMemory != nullptr) {
                 auto parked = std::make_shared<RetiredImport>(state.device, state.destroyBuffer, state.freeMemory, std::move(node));
 #ifdef _WIN32
+                reserveRetiredDirectImport(state, parked->node.mapped(), *parked);
                 rememberRetiredDirectImport(state, *parked, false, true);
 #endif
                 parked->Pin();
