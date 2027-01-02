@@ -271,6 +271,29 @@ static void TestLocalZoneNames() {
     tm.tm_isdst = -1;
     rem = strptime_nid_postfix("EST", "%Z", &tm);
     Require(rem != nullptr && *rem == '\0' && tm.tm_isdst == -1);
+
+#ifndef _WIN32
+    Require(setenv_nid_postfix("TZ", "<+1030>-10:30<+11>-11,M10.1.0,M4.1.0", 1) == 0);
+    tm.tm_hour = 1;
+    tm.tm_min = 30;
+    tm.tm_isdst = 0;
+    char formatted[32]{};
+    Require(strftime_nid_postfix(formatted, sizeof(formatted), "%R %Z!", &tm) == 12);
+    Require(std::strcmp(formatted, "01:30 +1030!") == 0);
+    tm = {};
+    tm.tm_isdst = -1;
+    rem = strptime_nid_postfix(formatted, "%R %Z", &tm);
+    Require(rem != nullptr && std::strcmp(rem, "!") == 0);
+    Require(tm.tm_hour == 1 && tm.tm_min == 30 && tm.tm_isdst == 0);
+    rem = strptime_nid_postfix("+11", "%Z", &tm);
+    Require(rem != nullptr && *rem == '\0' && tm.tm_isdst == 1);
+    Require(strptime_nid_postfix("+10", "%Z", &tm) == nullptr);
+    Require(strptime_nid_postfix("-1030", "%Z", &tm) == nullptr);
+    Require(strptime_nid_postfix("+1100", "%Z", &tm) == nullptr);
+    Require(setenv_nid_postfix("TZ", "<-03>3", 1) == 0);
+    rem = strptime_nid_postfix("-03", "%Z", &tm);
+    Require(rem != nullptr && *rem == '\0' && tm.tm_isdst == 0);
+#endif
 }
 
 static void TestTimezone() {

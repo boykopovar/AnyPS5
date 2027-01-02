@@ -457,6 +457,15 @@ const char* ParseInternal(const char* buf, const char* format, GuestTm& tm, Pars
             }
             case 'Z': {
                 const char* start = b;
+                if (*b == '+' || *b == '-') {
+                    ++b;
+                    while (*b >= '0' && *b <= '9') ++b;
+                    if (b == start + 1) return nullptr;
+                    const int isDst = GuestZoneIsDst_nid_no_patch(std::string_view(start, static_cast<std::size_t>(b - start)));
+                    if (isDst < 0) return nullptr;
+                    tm.tm_isdst = isDst;
+                    break;
+                }
                 while (std::isalpha(static_cast<unsigned char>(*b))) ++b;
                 if (b == start) return nullptr;
                 const std::string_view name(start, static_cast<std::size_t>(b - start));
