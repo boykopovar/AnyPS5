@@ -11,7 +11,9 @@ from test_guest_intel_trampolines import main_fixture
 from test_guest_module_directories import needed_libraries
 from test_guest_needed_modules import executable_with_needed, module_with_needed
 from test_guest_symbol_names import imported_symbols, module_symbols
+from test_macos_executable_exports import exports
 from test_macos_guest_qualified_imports import binds
+from test_macos_output import MachO
 from test_windows_import_modules import consumer, provider
 
 
@@ -164,14 +166,19 @@ def main():
                 modules["bridge.prx"] = module_with_needed((b"a.prx",), (0,))
             result, output = convert(relinker, work / f"declared-{transitive}", target, modules,
                                      executable_with_needed(b"consumer.prx"))
-            if target == "macos":
-                assert result.returncode == 2 and "Ambiguous guest import" in result.stderr, result.stderr
-                continue
             assert result.returncode == 0, (target, transitive, result.stdout, result.stderr)
             records = json.loads(output.with_name("output.consumer.prx.guest.prx.registry.json").read_text())
             assert not any(record["nid"] == "getaddrinfo" for record in records), records
             if target == "windows":
                 run_windows(output, host)
+            elif target == "macos":
+                artifacts = output.parent / "app0/cores"
+                image = (artifacts / "consumer.prx.guest.prx").read_bytes()
+                imports = {name for name in binds(image) if name.startswith("_getaddrinfo")}
+                assert len(imports) == 1, imports
+                assert imports <= set(exports((artifacts / "a.prx.guest.prx").read_bytes())), imports
+                assert not imports & set(exports((artifacts / "b.prx.guest.prx").read_bytes())), imports
+                assert "@loader_path/a.prx.guest.prx" in MachO(image).dylibs, MachO(image).dylibs
             else:
                 artifacts = output.parent / "app0/cores"
                 imports = imported_symbols((artifacts / "consumer.prx.guest.prx").read_bytes())

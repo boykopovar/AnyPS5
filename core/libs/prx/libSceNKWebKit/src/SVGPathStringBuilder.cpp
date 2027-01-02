@@ -19,10 +19,13 @@
  * Boston, MA 02110-1301, USA.
  */
 
+#include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/include/SVGPathStringBuilderExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 
+#include <cerrno>
 #include <new>
 #include <stdexcept>
 #include <string>
@@ -36,14 +39,43 @@ using NKWebKit::WtfAbi::String;
 using NKWebKit::WtfAbi::StringBuilder;
 using WebCore::FloatPoint;
 
+struct ErrnoGuard {
+    int savedErrno = errno;
+    ~ErrnoGuard() noexcept { errno = savedErrno; }
+};
+
+template<typename T>
+T ReadGuest(const T* source, const char* caller) {
+    T value{};
+    const ErrnoGuard saved;
+    if (!GuestCopyIn_nid_no_patch(&value, source, sizeof(value)))
+        GuestFault_nid_no_patch(caller);
+    return value;
+}
+
+template<typename T>
+void WriteGuest(T* destination, const T& value, const char* caller) {
+    const ErrnoGuard saved;
+    if (!GuestCopyOut_nid_no_patch(destination, &value, sizeof(value)))
+        GuestFault_nid_no_patch(caller);
+}
+
+void RequireWritable(void* destination, std::size_t size, const char* caller) {
+    const ErrnoGuard saved;
+    const GuestArena::HostWrite guard(destination, size);
+    if (!guard.Open() || !GuestWritable_nid_no_patch(destination, size))
+        GuestFault_nid_no_patch(caller);
+}
+
 SVGPathStringBuilder& Checked(SVGPathStringBuilder* self, const char* caller) {
     if (!self) throw std::invalid_argument(std::string("WebCore::SVGPathStringBuilder::") + caller + ": null this");
+    RequireWritable(self, sizeof(*self), caller);
     return *self;
 }
 
-const FloatPoint& CheckedPoint(const FloatPoint* point, const char* caller) {
+FloatPoint CheckedPoint(const FloatPoint* point, const char* caller) {
     if (!point) throw std::invalid_argument(std::string("WebCore::SVGPathStringBuilder::") + caller + ": null point");
-    return *point;
+    return ReadGuest(point, caller);
 }
 
 void AppendFlag(StringBuilder& builder, bool flag) {
@@ -134,15 +166,11 @@ const void* const Vtable[] = {
     reinterpret_cast<const void*>(&_ZN7WebCore20SVGPathStringBuilderD0Ev),
 };
 
-void Construct(SVGPathStringBuilder* self) {
-    auto& object = Checked(self, "SVGPathStringBuilder");
-    object.vtable = &Vtable[2];
+void Construct(SVGPathStringBuilder* self, const char* caller) {
+    auto& object = Checked(self, caller);
+    const void* const* const vtable = &Vtable[2];
+    WriteGuest(&object.vtable, vtable, caller);
     new (&object.stringBuilder) StringBuilder{};
-    object.stringBuilder.characters8 = nullptr;
-    object.stringBuilder.overflowed = false;
-    object.stringBuilder.shouldCrashOnOverflow = true;
-    object.stringBuilder.length = 0;
-    object.stringBuilder.is8Bit = true;
 }
 
 }  // namespace
@@ -150,15 +178,15 @@ void Construct(SVGPathStringBuilder* self) {
 extern "C" {
 
 void APS5_VABI _ZN7WebCore20SVGPathStringBuilderC1Ev(SVGPathStringBuilder* self) {
-    Construct(self);
+    Construct(self, __func__);
 }
 
 void APS5_VABI _ZN7WebCore20SVGPathStringBuilderC2Ev(SVGPathStringBuilder* self) {
-    Construct(self);
+    Construct(self, __func__);
 }
 
 void APS5_VABI _ZN7WebCore20SVGPathStringBuilderD1Ev(SVGPathStringBuilder* self) {
-    NKWebKit::WtfAbi::Clear(Checked(self, "~SVGPathStringBuilder").stringBuilder);
+    NKWebKit::WtfAbi::Clear(Checked(self, __func__).stringBuilder);
 }
 
 void APS5_VABI _ZN7WebCore20SVGPathStringBuilderD2Ev(SVGPathStringBuilder* self) {
@@ -171,8 +199,8 @@ void APS5_VABI _ZN7WebCore20SVGPathStringBuilderD0Ev(SVGPathStringBuilder* self)
 }
 
 String APS5_VABI _ZN7WebCore20SVGPathStringBuilder6resultEv(SVGPathStringBuilder* self) {
-    auto& builder = Checked(self, "result").stringBuilder;
-    unsigned size = static_cast<unsigned>(builder.length);
+    auto& builder = Checked(self, __func__).stringBuilder;
+    const unsigned size = ReadGuest(&builder.length, __func__);
     if (!size) return String();
     NKWebKit::WtfAbi::Resize(builder, size - 1);
     return NKWebKit::WtfAbi::ToString(builder);

@@ -37,6 +37,7 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/HostEntropy.hpp"
+#include "prx/libc/include/HostThread.hpp"
 #include <fstream>
 #include <memory>
 #include <mutex>
@@ -608,7 +609,7 @@ static std::vector<sockaddr_in> ResolveStunServers(int& timeoutMs, std::uint64_t
     const auto dnsCap = now + std::chrono::milliseconds(STUN_DEFAULT_TIMEOUT_MS * 2);
     const auto dnsDeadline = dnsCap < totalDeadline ? dnsCap : totalDeadline;
     auto state = std::make_shared<DnsQueryState>();
-    std::thread([state, dnsDeadline] {
+    Libc::StartDetachedHostThread([state, dnsDeadline] {
         for (const auto& entry : kDefaultHosts) {
             if (std::chrono::steady_clock::now() >= dnsDeadline) break;
             addrinfo hints{};
@@ -632,7 +633,7 @@ static std::vector<sockaddr_in> ResolveStunServers(int& timeoutMs, std::uint64_t
             state->done = true;
         }
         state->cv.notify_one();
-    }).detach();
+    });
     std::unique_lock lock(state->lock);
     state->cv.wait_until(lock, dnsDeadline, [&] { return state->done; });
     return state->servers;
@@ -716,6 +717,7 @@ static bool ProbeStunServer(StunSocket descriptor, const sockaddr_in& server, in
 #else
         pollfd entry{descriptor, POLLIN, 0};
         const int ready = poll(&entry, 1, static_cast<int>((remainingUs + 999) / 1000));
+        if (ready < 0 && errno == EINTR) continue;
 #endif
         if (ready <= 0) return false;
         std::uint8_t buffer[512];
@@ -1116,8 +1118,10 @@ int APS5_VABI sceNetCtlGetNatInfo(NetCtlNatInfo* info) {
     if (!g_initialized.load()) return SCE_NET_CTL_ERROR_NOT_INITIALIZED;
     if (!info) return SCE_NET_CTL_ERROR_INVALID_ADDR;
     std::uint32_t size = 0;
+    const int savedErrno = errno;
     const bool copiedSize = GuestCopyIn_nid_no_patch(&size, info, sizeof(size));
-    if (!copiedSize) return SCE_NET_CTL_ERROR_INVALID_ADDR;
+    errno = savedErrno;
+    if (!copiedSize) GuestFault_nid_no_patch(__func__);
     if (size != sizeof(NetCtlNatInfo)) return SCE_NET_CTL_ERROR_INVALID_SIZE;
     HostIpv4Interface host;
     if (!FindHostIpv4Interface(host)) return SCE_NET_CTL_ERROR_NOT_CONNECTED;

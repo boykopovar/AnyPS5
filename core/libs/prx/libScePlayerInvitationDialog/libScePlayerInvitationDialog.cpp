@@ -1,5 +1,5 @@
 #include "prx/libScePlayerInvitationDialog/libScePlayerInvitationDialog.h"
-#include "prx/libSceCommonDialog/include/Api.hpp"
+#include "prx/libSceCommonDialog/include/DialogUse.hpp"
 #include "prx/libSceCommonDialog/CommonDialog.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libSceUserService/UserService.hpp"
@@ -16,6 +16,7 @@ namespace {
 
 std::mutex g_dialog_mutex;
 PlayerInvitationDialogStatus g_dialog_status = PlayerInvitationDialogStatus::None;
+bool g_owns_common_dialog = false;
 
 std::int32_t status_nid_no_patch() {
     return static_cast<std::int32_t>(g_dialog_status);
@@ -64,7 +65,11 @@ std::int32_t APS5_VABI scePlayerInvitationDialogInitialize(void) {
     std::lock_guard lock(g_dialog_mutex);
     APS5_LOG_OUT("status=%d", status_nid_no_patch());
     if (g_dialog_status != PlayerInvitationDialogStatus::None) return COMMON_DIALOG_ERROR_ALREADY_INITIALIZED;
-    if (sceCommonDialogIsUsed()) return COMMON_DIALOG_ERROR_BUSY;
+    if (CommonDialogAcquire_nid_no_patch()) {
+        g_owns_common_dialog = true;
+    } else if (CommonDialogSystemInitialized_nid_no_patch()) {
+        return COMMON_DIALOG_ERROR_BUSY;
+    }
     g_dialog_status = PlayerInvitationDialogStatus::Initialized;
     return 0;
 }
@@ -111,6 +116,10 @@ std::int32_t APS5_VABI scePlayerInvitationDialogTerminate(void) {
     APS5_LOG_OUT("status=%d", status_nid_no_patch());
     if (g_dialog_status == PlayerInvitationDialogStatus::None) return COMMON_DIALOG_ERROR_NOT_INITIALIZED;
     g_dialog_status = PlayerInvitationDialogStatus::None;
+    if (g_owns_common_dialog) {
+        CommonDialogRelease_nid_no_patch();
+        g_owns_common_dialog = false;
+    }
     return 0;
 }
 

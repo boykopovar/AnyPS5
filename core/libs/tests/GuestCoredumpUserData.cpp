@@ -3,6 +3,7 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -51,8 +52,10 @@ bool Faults(TCall call, const char* function) {
 }
 
 void RequireWritesRefused(const std::array<unsigned char, 64>& region) {
-    Require(sceCoredumpWriteUserData(region.data(), region.size()) == NotInCoredumpHandler);
-    Require(sceCoredumpWriteUserData(region.data(), 1) == NotInCoredumpHandler);
+    errno = 0;
+    Require(sceCoredumpWriteUserData(region.data(), region.size()) == NotInCoredumpHandler && errno == 1);
+    errno = 0;
+    Require(sceCoredumpWriteUserData(region.data(), 1) == NotInCoredumpHandler && errno == 1);
     int64_t fromThread = 0;
     std::thread([&] { fromThread = sceCoredumpWriteUserData(region.data(), region.size()); }).join();
     Require(fromThread == NotInCoredumpHandler);
@@ -158,10 +161,16 @@ int main() {
     const auto* unreadableName = reinterpret_cast<const char*>(std::uintptr_t{0x10});
     Require(Faults([&] { sceCoredumpAttachUserFile(0, unreadableName); }, "sceCoredumpAttachUserFile"));
     Require(Faults([&] { sceCoredumpAttachMemoryRegionAsUserFile(0, region.data(), 0x1618, unreadableName); }, "sceCoredumpAttachMemoryRegionAsUserFile"));
-    sceCoredumpDebugTextOut(text, static_cast<int>(sizeof(text) - 1));
-    sceCoredumpDebugTextOut(text, 8);
-    sceCoredumpDebugTextOut(text, 0);
-    sceCoredumpDebugTextOut(nullptr, 0);
+    for (const int length : {static_cast<int>(sizeof(text) - 1), 8, 1, 0}) {
+        errno = 0;
+        sceCoredumpDebugTextOut(text, length);
+        Require(errno == 1);
+    }
+    for (const int length : {0, 1, 4}) {
+        errno = 0;
+        sceCoredumpDebugTextOut(nullptr, length);
+        Require(errno == 1);
+    }
 
     Require(sceCoredumpRegisterCoredumpHandler(reinterpret_cast<uint64_t>(&Handler), 16 * 1024, reinterpret_cast<uint64_t>(&handlerContext)) == 0);
     Require(sceCoredumpRegisterCoredumpHandler(0, 0, 0) == static_cast<int>(0x81180002u));
@@ -175,13 +184,18 @@ int main() {
 
     Require(!handlerRan);
 
+    errno = 0;
     Require(sceCoredumpWriteUserData(nullptr, region.size()) == InvalidArgument);
     Require(sceCoredumpWriteUserData(nullptr, 0) == InvalidArgument);
-    Require(sceCoredumpWriteUserData(region.data(), 0) == NotInCoredumpHandler);
-    Require(sceCoredumpWriteUserData(region.data(), INT32_MAX) == NotInCoredumpHandler);
+    Require(errno == 0);
+    Require(sceCoredumpWriteUserData(region.data(), 0) == NotInCoredumpHandler && errno == 1);
+    errno = 0;
+    Require(sceCoredumpWriteUserData(region.data(), INT32_MAX) == NotInCoredumpHandler && errno == 1);
+    errno = 0;
     Require(sceCoredumpWriteUserData(region.data(), std::size_t{INT32_MAX} + 1) == InvalidArgument);
     Require(sceCoredumpWriteUserData(region.data(), SIZE_MAX) == InvalidArgument);
-    Require(Throws([&] { sceCoredumpDebugTextOut(nullptr, 4); }, "sceCoredumpDebugTextOut"));
+    Require(errno == 0);
+    Require(Throws([&] { sceCoredumpDebugTextOut(nullptr, -1); }, "sceCoredumpDebugTextOut"));
     Require(Throws([&] { sceCoredumpDebugTextOut(text, -1); }, "sceCoredumpDebugTextOut"));
     sceCoredumpDebugTextOut(unreadableName, 0);
     Require(Faults([&] { sceCoredumpAttachUserFile(1, unreadableName); }, "sceCoredumpAttachUserFile"));

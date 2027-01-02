@@ -12,7 +12,7 @@ export class OutputDirectoryTransaction {
     this.#locale = locale;
   }
 
-  static create(parent, name, locks, locale = "en", isCurrent = () => true) {
+  static create(parent, name, locks, locale = "en", isCurrent = () => true, discard = transaction => transaction.discard()) {
     return locks.request("anyps5-output-directory", async () => {
       if (!isCurrent()) return null;
       try {
@@ -24,7 +24,7 @@ export class OutputDirectoryTransaction {
         const directory = await parent.getDirectoryHandle(name, { create: true });
         const transaction = new OutputDirectoryTransaction(parent, name, directory, locale);
         if (isCurrent()) return transaction;
-        await transaction.discard();
+        await discard(transaction);
         return null;
       }
       throw new Error(translate(locale, "folderAlreadyExists", { name }));

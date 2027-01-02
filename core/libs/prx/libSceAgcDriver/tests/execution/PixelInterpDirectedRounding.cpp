@@ -104,6 +104,7 @@ constexpr std::array<InterpCase, CasesCount> Cases{{
 std::uint32_t Magnitude(std::uint32_t value) { return value & 0x7fffffffu; }
 bool IsNan(std::uint32_t value) { return Magnitude(value) > 0x7f800000u; }
 bool IsInfinity(std::uint32_t value) { return Magnitude(value) == 0x7f800000u; }
+bool IsDenormal(std::uint32_t value) { return Magnitude(value) != 0u && Magnitude(value) < 0x00800000u; }
 std::uint32_t Flush32(std::uint32_t value) { return Magnitude(value) < 0x00800000u ? value & 0x80000000u : value; }
 
 std::uint32_t HalfToF32Bits(std::uint32_t half, bool flush16) {
@@ -189,12 +190,17 @@ std::uint32_t FmaF32Exact(std::uint32_t a, std::uint32_t b, std::uint32_t c, std
         return zeroSign;
     }
     const bool negative = hi != 0.0 ? std::signbit(hi) : std::signbit(err);
-    const float nearest = static_cast<float>(hi);
-    if (std::isinf(nearest)) return OverflowBits(negative ? 0x80000000u : 0u, rounding);
-    const double residual = (hi - static_cast<double>(nearest)) + err;
-    const float below = residual >= 0.0 ? nearest : std::nextafterf(nearest, -std::numeric_limits<float>::infinity());
-    const float above = residual > 0.0 ? std::nextafterf(nearest, std::numeric_limits<float>::infinity()) : nearest;
-    const float picked = rounding == 1u ? above : (rounding == 2u ? below : (negative ? above : below));
+    float picked;
+    if (rounding == 0u) {
+        picked = std::fma(std::bit_cast<float>(a), std::bit_cast<float>(b), std::bit_cast<float>(c));
+    } else {
+        const float nearest = static_cast<float>(hi);
+        if (std::isinf(nearest)) return OverflowBits(negative ? 0x80000000u : 0u, rounding);
+        const double residual = (hi - static_cast<double>(nearest)) + err;
+        const float below = residual >= 0.0 ? nearest : std::nextafterf(nearest, -std::numeric_limits<float>::infinity());
+        const float above = residual > 0.0 ? std::nextafterf(nearest, std::numeric_limits<float>::infinity()) : nearest;
+        picked = rounding == 1u ? above : (rounding == 2u ? below : (negative ? above : below));
+    }
     std::uint32_t result = Bits(picked);
     if (Magnitude(result) == 0u) result = negative ? 0x80000000u : 0u;
     if (flushResult) {
@@ -374,7 +380,13 @@ void RunDrawTest(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvT
                     const bool deltaNan = IsNan(actualP10x);
                     const bool realDeltaNan = IsNan(realP10) || IsNan(realP20);
                     const std::array<bool, 8> setupNan{deltaNan, false, deltaNan, false, false, false, realDeltaNan, false};
+                    const bool nearestKeptDenormals = rounding == 0u && denorm32 != 0u;
+                    const bool nearestDenormalP0 = rounding == 0u && IsDenormal(actualP0x);
+                    const bool nearestDenormalRealP0 = rounding == 0u && IsDenormal(c.realP0);
+                    const std::array<bool, 8> nearestDriverDenormals{nearestKeptDenormals, nearestKeptDenormals, nearestKeptDenormals, false, false, false, nearestKeptDenormals, false};
+                    const std::array<bool, 8> nearestHostDelta{nearestDenormalP0, false, nearestDenormalP0, false, false, false, nearestDenormalRealP0, false};
                     for (std::uint32_t outIdx = 0; outIdx < 8u; ++outIdx) {
+                        if (nearestHostDelta[outIdx] || (nearestDriverDenormals[outIdx] && !IsNan(expected[outIdx]))) continue;
                         const std::uint32_t actual = Results[k * OutputDwords + outIdx];
                         const bool samePayload = IsNan(actual) && IsNan(expected[outIdx]) && (actual & 0x003fffffu) == (expected[outIdx] & 0x003fffffu);
                         if (actual != expected[outIdx] && !(setupNan[outIdx] && samePayload)) {

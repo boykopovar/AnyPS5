@@ -96,6 +96,9 @@ int main() {
     Require(sceSslDisableVerifyOption(connection, serverVerify | cnCheck) == 0);
     Require(sceSslEnableVerifyOption(connection, 0x40) == invalidValue);
     Require(sceSslDisableVerifyOption(connection, 0x1000) == invalidValue);
+    Require(sceSslDisableVerifyOption(connection, 0x2000 | cnCheck) == 0);
+    Require(sceSslDisableVerifyOption(connection, 0x3000) == invalidValue);
+    Require(sceSslEnableVerifyOption(connection, 0x2000) == invalidValue);
     Require(sceSslSetMinSslVersion(connection, 0) == invalidValue);
     Require(sceSslSetMinSslVersion(connection, 1) == invalidValue);
     Require(sceSslSetMinSslVersion(connection, 2) == 0);

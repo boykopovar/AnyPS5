@@ -26,6 +26,7 @@
 #include <span>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -51,6 +52,7 @@ constexpr std::uint32_t LargeSide = 1024;
 constexpr std::size_t LargeOffset = 0x400000;
 constexpr std::size_t LargeLabelOffset = 0x8300;
 constexpr std::size_t ReleasePacketWords = 8;
+constexpr std::uint32_t ComputeQueue = 0x30;
 constexpr std::uint32_t Format32Uint = 20;
 constexpr std::uint32_t TileR64KBX = 0x1b;
 constexpr std::size_t TiledOffset = 0x10000;
@@ -291,17 +293,21 @@ void StoreAfterHeldRead(std::uint8_t* block) {
     auto words = Commands(TiledStoreCode, TiledThreads, userData, block + LargeLabelOffset);
     words.resize(words.size() - ReleasePacketWords);
     Packet packet{words.data(), static_cast<std::uint32_t>(words.size()), 0, {}};
-    AgcDriver::Submit(&packet, 0);
-    AgcDriverWaitIdle_nid_postfix();
     const auto stored = StorageTexture::OccasionalLabelStores();
     const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(texels));
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> image{{{address, address + bytes}}};
     std::binary_semaphore release{0};
     DrawPipeline::Queue0().Enqueue([&] { release.acquire(); }, {}, 0, {}, {{address, address + bytes}});
+    AgcDriver::Submit(&packet, ComputeQueue);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!StorageTexture::AnyPendingOverlaps(image) && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    const bool written = StorageTexture::AnyPendingOverlaps(image);
     const bool held = DrawPipeline::HeldReads(address, bytes);
     StorageTexture::StoreReadbackBeforeLabel("readback before label");
     const auto refused = StorageTexture::OccasionalLabelStores();
     release.release();
     DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Flush);
+    Require(written, "held readback label: the compute queue did not write the image behind the queued read");
     Require(held, "held readback label: the queued read of the image is not held");
     Require(CountHolding(texels, bytes, Written) == 0u, "held readback label: the image was stored under a queued read of it");
     StorageTexture::StoreReadbackBeforeLabel("readback before label");
