@@ -145,7 +145,6 @@ std::int32_t APS5_VABI sceZlibInitialize(const void* buffer, std::uint64_t lengt
     std::lock_guard lock(serviceMutex);
     if (initialized) return ALREADY_INITIALIZED;
     if ((buffer == nullptr) != (length == 0)) return INVALID_ARGUMENT;
-    if (buffer) throw std::runtime_error("sceZlibInitialize: work memory registration is not implemented");
     resultsBaseId = nextId;
     initialized = true;
     return 0;
