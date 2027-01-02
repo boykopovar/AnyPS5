@@ -1,4 +1,5 @@
 #include "prx/libSceIcu/UnicodeStringSearch.hpp"
+#include "prx/libSceIcu/include/LegacyExports.hpp"
 #include "prx/libSceIcu/tests/RecoveredSignatureChecks.hpp"
 #include "tests/GuardedBuffer.hpp"
 #include "unicode/unistr.h"
@@ -152,5 +153,21 @@ int main() {
     Expected();
     MatchesIcu();
     SpecialStrings();
+    const char16_t sample[] = u" \u200exy! ";
+    Require(_ZN6icu_6812PatternProps8isSyntaxEi_nid_postfix('!'));
+    Require(!_ZN6icu_6812PatternProps8isSyntaxEi_nid_postfix(-1));
+    Require(_ZN6icu_6812PatternProps12isWhiteSpaceEi_nid_postfix(0x200e));
+    Require(!_ZN6icu_6812PatternProps12isWhiteSpaceEi_nid_postfix(0xa0));
+    Require(_ZN6icu_6812PatternProps20isSyntaxOrWhiteSpaceEi_nid_postfix(' '));
+    Require(_ZN6icu_6812PatternProps14skipWhiteSpaceEPKDsi_nid_postfix(sample, 6) == sample + 2);
+    Require(_ZN6icu_6812PatternProps14skipIdentifierEPKDsi_nid_postfix(sample + 2, 4) == sample + 4);
+    Require(_ZN6icu_6812PatternProps12isIdentifierEPKDsi_nid_postfix(sample + 2, 2));
+    Require(!_ZN6icu_6812PatternProps12isIdentifierEPKDsi_nid_postfix(sample + 2, 3));
+    Require(!_ZN6icu_6812PatternProps12isIdentifierEPKDsi_nid_postfix(nullptr, 0));
+    std::int32_t size = 6;
+    Require(_ZN6icu_6812PatternProps14trimWhiteSpaceEPKDsRi_nid_postfix(sample, &size) == sample + 2 && size == 3);
+    size = 2;
+    Require(_ZN6icu_6812PatternProps14trimWhiteSpaceEPKDsRi_nid_postfix(sample, &size) == sample + 2 && size == 0);
+    Require(_ZN6icu_6812PatternProps14skipWhiteSpaceERKNS_13UnicodeStringEi_nid_postfix(Guest(icu::UnicodeString(sample)), 1) == 2);
     GuestMemory();
 }

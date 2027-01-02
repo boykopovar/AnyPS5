@@ -9,6 +9,9 @@
 // https://github.com/unicode-org/icu/blob/84e1f26ea77152936e70d53178a816dbfbf69989/icu4c/source/common/unistr.cpp
 
 #include "prx/libSceIcu/UnicodeStringSearch.hpp"
+#include "prx/libSceIcu/include/LegacyExports.hpp"
+#include "prx/libc/include/General.hpp"
+#include "patternprops.h"
 #include "prx/libSceIcu/GuestUnicodeString.hpp"
 #include "prx/libSceIcu/Utf16Search.hpp"
 #include <algorithm>
@@ -61,6 +64,59 @@ std::int32_t APS5_VABI _ZNK6icu_6813UnicodeString11lastIndexOfERKS0_ii_nid_postf
                                                                                    const Icu::UnicodeString* source,
                                                                                    std::int32_t start, std::int32_t length) {
     return Read(self, __func__).lastIndexOf(Read(source, __func__), start, length);
+}
+
+std::int8_t APS5_VABI _ZN6icu_6812PatternProps8isSyntaxEi_nid_postfix(std::int32_t point) {
+    return icu::PatternProps::isSyntax(point);
+}
+
+std::int8_t APS5_VABI _ZN6icu_6812PatternProps12isWhiteSpaceEi_nid_postfix(std::int32_t point) {
+    return icu::PatternProps::isWhiteSpace(point);
+}
+
+std::int8_t APS5_VABI _ZN6icu_6812PatternProps20isSyntaxOrWhiteSpaceEi_nid_postfix(std::int32_t point) {
+    return icu::PatternProps::isSyntaxOrWhiteSpace(point);
+}
+
+const char16_t* APS5_VABI _ZN6icu_6812PatternProps14skipWhiteSpaceEPKDsi_nid_postfix(const char16_t* text, std::int32_t length) {
+    if (length <= 0) return text;
+    Icu::GuestUnitReader units(text, __func__);
+    std::int32_t index = 0;
+    while (index < length && icu::PatternProps::isWhiteSpace(units[index])) ++index;
+    return text + index;
+}
+
+const char16_t* APS5_VABI _ZN6icu_6812PatternProps14skipIdentifierEPKDsi_nid_postfix(const char16_t* text, std::int32_t length) {
+    if (length <= 0) return text;
+    Icu::GuestUnitReader units(text, __func__);
+    std::int32_t index = 0;
+    while (index < length && !icu::PatternProps::isSyntaxOrWhiteSpace(units[index])) ++index;
+    return text + index;
+}
+
+std::int8_t APS5_VABI _ZN6icu_6812PatternProps12isIdentifierEPKDsi_nid_postfix(const char16_t* text, std::int32_t length) {
+    return length > 0 && _ZN6icu_6812PatternProps14skipIdentifierEPKDsi_nid_postfix(text, length) == text + length;
+}
+
+const char16_t* APS5_VABI _ZN6icu_6812PatternProps14trimWhiteSpaceEPKDsRi_nid_postfix(const char16_t* text, std::int32_t* length) {
+    std::int32_t limit = 0;
+    if (!GuestCopyIn_nid_no_patch(&limit, length, sizeof(limit))) GuestFault_nid_no_patch(__func__);
+    if (limit <= 0) return text;
+    Icu::GuestUnitReader units(text, __func__);
+    std::int32_t first = 0;
+    while (first < limit && icu::PatternProps::isWhiteSpace(units[first])) ++first;
+    const auto end = limit;
+    while (limit > first && icu::PatternProps::isWhiteSpace(units[limit - 1])) --limit;
+    if (first == 0 && limit == end) return text;
+    const auto size = limit - first;
+    if (!GuestCopyOut_nid_no_patch(length, &size, sizeof(size))) GuestFault_nid_no_patch(__func__);
+    return text + first;
+}
+
+std::int32_t APS5_VABI _ZN6icu_6812PatternProps14skipWhiteSpaceERKNS_13UnicodeStringEi_nid_postfix(const void* text, std::int32_t start) {
+    icu::UnicodeString value;
+    Icu::ReadGuestUnicodeString_nid_no_patch(value, text, __func__);
+    return icu::PatternProps::skipWhiteSpace(value, start);
 }
 
 }
