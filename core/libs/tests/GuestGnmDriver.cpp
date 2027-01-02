@@ -1,6 +1,7 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceGnmDriver/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/Shutdown.hpp"
 #include <algorithm>
 #include <array>
@@ -459,14 +460,40 @@ void TestEmbeddedShaders() {
 }
 
 void TestUnwritableBuffers() {
+    auto throwsGuestFault = [](auto&& call) {
+        try {
+            call();
+        } catch (const GuestFaultError&) {
+            return true;
+        }
+        return false;
+    };
     static constexpr std::array<std::uint32_t, 0x100> readOnly{0xdeadbeefu};
+    check(throwsGuestFault([] { sceGnmDrawInitDefaultHardwareState_nid_disambig1(nullptr, 0x100); }), "a null base draw default state buffer did not fault");
+    check(throwsGuestFault([] { sceGnmDrawInitDefaultHardwareState175(nullptr, 0x100); }), "a null 175 draw default state buffer did not fault");
     for (auto* cmd : {reinterpret_cast<std::uint32_t*>(0x10), const_cast<std::uint32_t*>(readOnly.data())}) {
+        check(throwsGuestFault([cmd] { sceGnmDrawInitDefaultHardwareState_nid_disambig1(cmd, 0x100); }), "an unwritable base draw default state buffer did not fault");
+        check(throwsGuestFault([cmd] { sceGnmDrawInitDefaultHardwareState175(cmd, 0x100); }), "an unwritable 175 draw default state buffer did not fault");
         check(sceGnmInsertPopMarker(cmd, 6) == -1, "an unwritable pop marker buffer was accepted");
         check(sceGnmInsertDingDongMarker_nid_disambig1(cmd, 4) == -1, "an unwritable ding dong marker buffer was accepted");
         check(sceGnmSetEmbeddedPsShader_nid_disambig1(cmd, 0x100, 0, 0) == -1, "an unwritable embedded pixel shader buffer was accepted");
         check(sceGnmSetEmbeddedVsShader_nid_disambig1(cmd, 0x100, 0, 0) == -1, "an unwritable embedded vertex shader buffer was accepted");
     }
     check(readOnly[0] == 0xdeadbeefu, "a read-only command buffer was written");
+    std::array<std::uint32_t, 64> validWords{};
+    std::uint32_t* const validDcbs[1] = {validWords.data()};
+    std::uint32_t* const badDcbs[1] = {reinterpret_cast<std::uint32_t*>(0x10)};
+    const std::uint32_t validBytes[1] = {static_cast<std::uint32_t>(validWords.size() * sizeof(std::uint32_t))};
+    auto* const unmappedPtrs = reinterpret_cast<std::uint32_t* const*>(0x10);
+    auto* const unmappedBytes = reinterpret_cast<const std::uint32_t*>(0x10);
+    check(throwsGuestFault([&] { sceGnmSubmitCommandBuffers(1, unmappedPtrs, validBytes, nullptr, nullptr); }), "unreadable dcbs did not fault in sceGnmSubmitCommandBuffers");
+    check(throwsGuestFault([&] { sceGnmSubmitCommandBuffers(1, validDcbs, unmappedBytes, nullptr, nullptr); }), "unreadable dcbBytes did not fault in sceGnmSubmitCommandBuffers");
+    check(throwsGuestFault([&] { sceGnmSubmitCommandBuffers(1, validDcbs, validBytes, validDcbs, unmappedBytes); }), "unreadable ccbBytes did not fault in sceGnmSubmitCommandBuffers");
+    check(throwsGuestFault([&] { sceGnmSubmitCommandBuffers(1, validDcbs, validBytes, unmappedPtrs, validBytes); }), "unreadable ccbs did not fault in sceGnmSubmitCommandBuffers");
+    check(throwsGuestFault([&] { sceGnmSubmitCommandBuffers(1, badDcbs, validBytes, nullptr, nullptr); }), "unreadable draw command buffer did not fault in sceGnmSubmitCommandBuffers");
+    check(throwsGuestFault([&] { sceGnmSubmitAndFlipCommandBuffers(1, unmappedPtrs, validBytes, nullptr, nullptr, 1, 0, 0, 0); }), "unreadable dcbs did not fault in sceGnmSubmitAndFlipCommandBuffers");
+    check(throwsGuestFault([&] { sceGnmSubmitAndFlipCommandBuffers(1, validDcbs, unmappedBytes, nullptr, nullptr, 1, 0, 0, 0); }), "unreadable dcbBytes did not fault in sceGnmSubmitAndFlipCommandBuffers");
+    check(throwsGuestFault([&] { sceGnmSubmitAndFlipCommandBuffers(1, badDcbs, validBytes, nullptr, nullptr, 1, 0, 0, 0); }), "unreadable flip reservation did not fault in sceGnmSubmitAndFlipCommandBuffers");
 }
 
 }
