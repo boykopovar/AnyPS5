@@ -820,7 +820,10 @@ void overlayCaptureKeepsAspect(const Context& context) {
     Require(blended != 0, "the overlay plane was not blended into the capture");
 }
 
+void sourceImageFailureTests(const Context& base);
+
 void residentPresentTests(const Context& context) {
+    sourceImageFailureTests(context);
     PresentationPass pass(context, 2);
     const std::array<std::pair<std::uint64_t, VkFormat>, 5> cases{{
         {Bgra8 | TenBit, VK_FORMAT_A2B10G10R10_UNORM_PACK32},
@@ -869,6 +872,86 @@ VKAPI_ATTR VkResult VKAPI_CALL refuseDeviceLocalAllocation(VkDevice device, cons
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL refusingDeviceProc(VkDevice device, const char* name) {
     if (std::strcmp(name, "vkAllocateMemory") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&refuseDeviceLocalAllocation);
     return realDeviceProc(device, name);
+}
+
+PFN_vkBindImageMemory realBindImageMemory = nullptr;
+PFN_vkDestroyImage realDestroyImage = nullptr;
+PFN_vkFreeMemory realFreeMemory = nullptr;
+bool failSourceAllocation = false;
+bool failSourceBind = false;
+std::uint32_t sourceImagesDestroyed = 0;
+std::uint32_t sourceMemoriesFreed = 0;
+
+VKAPI_ATTR VkResult VKAPI_CALL failSourceAllocate(VkDevice device, const VkMemoryAllocateInfo* info, const VkAllocationCallbacks* callbacks, VkDeviceMemory* memory) {
+    if (failSourceAllocation) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    return realAllocateMemory(device, info, callbacks, memory);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL failSourceBindOnce(VkDevice device, VkImage image, VkDeviceMemory memory, VkDeviceSize offset) {
+    if (failSourceBind) {
+        failSourceBind = false;
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+    return realBindImageMemory(device, image, memory, offset);
+}
+
+VKAPI_ATTR void VKAPI_CALL trackSourceImageDestroy(VkDevice device, VkImage image, const VkAllocationCallbacks* callbacks) {
+    ++sourceImagesDestroyed;
+    realDestroyImage(device, image, callbacks);
+}
+
+VKAPI_ATTR void VKAPI_CALL trackSourceMemoryFree(VkDevice device, VkDeviceMemory memory, const VkAllocationCallbacks* callbacks) {
+    ++sourceMemoriesFreed;
+    realFreeMemory(device, memory, callbacks);
+}
+
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL sourceFailureDeviceProc(VkDevice device, const char* name) {
+    if (std::strcmp(name, "vkAllocateMemory") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&failSourceAllocate);
+    if (std::strcmp(name, "vkBindImageMemory") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&failSourceBindOnce);
+    if (std::strcmp(name, "vkDestroyImage") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&trackSourceImageDestroy);
+    if (std::strcmp(name, "vkFreeMemory") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&trackSourceMemoryFree);
+    return realDeviceProc(device, name);
+}
+
+void sourceImageFailureTests(const Context& base) {
+    auto context = base;
+    context.bufferPool.reset();
+    realDeviceProc = base.deviceProc;
+    realAllocateMemory = base.Function<PFN_vkAllocateMemory>("vkAllocateMemory");
+    realBindImageMemory = base.Function<PFN_vkBindImageMemory>("vkBindImageMemory");
+    realDestroyImage = base.Function<PFN_vkDestroyImage>("vkDestroyImage");
+    realFreeMemory = base.Function<PFN_vkFreeMemory>("vkFreeMemory");
+    context.deviceProc = sourceFailureDeviceProc;
+
+    sourceImagesDestroyed = 0;
+    sourceMemoriesFreed = 0;
+    failSourceAllocation = true;
+    {
+        PresentationScaler scaler(context, VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_UNORM);
+        Require(refused([&] { scaler.EnsureSourceImage(64u, 64u); }), "presentation source allocation failure was not reported");
+        Require(scaler.SourceImage() == VK_NULL_HANDLE && scaler.SourceWidth() == 0 && scaler.SourceHeight() == 0, "failed presentation source allocation left a partial image available");
+        Require(refused([&] { scaler.RecordUpload(VK_NULL_HANDLE, VK_NULL_HANDLE); }), "upload accepted a presentation source whose allocation failed");
+        Require(sourceImagesDestroyed == 1 && sourceMemoriesFreed == 0, "failed presentation source allocation did not destroy its image exactly once");
+        failSourceAllocation = false;
+        scaler.EnsureSourceImage(64u, 64u);
+        Require(scaler.SourceImage() != VK_NULL_HANDLE && scaler.SourceWidth() == 64u && scaler.SourceHeight() == 64u, "same-size retry after presentation source allocation failure did not succeed");
+    }
+    Require(sourceImagesDestroyed == 2 && sourceMemoriesFreed == 1, "retried presentation source allocation did not release its resources exactly once");
+
+    sourceImagesDestroyed = 0;
+    sourceMemoriesFreed = 0;
+    failSourceBind = true;
+    {
+        PresentationScaler scaler(context, VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_UNORM);
+        Require(refused([&] { scaler.EnsureSourceImage(64u, 64u); }), "presentation source bind failure was not reported");
+        Require(scaler.SourceImage() == VK_NULL_HANDLE && scaler.SourceWidth() == 0 && scaler.SourceHeight() == 0, "failed presentation source bind left a partial image available");
+        Require(refused([&] { scaler.RecordUpload(VK_NULL_HANDLE, VK_NULL_HANDLE); }), "upload accepted an unbound presentation source");
+        Require(sourceImagesDestroyed == 1 && sourceMemoriesFreed == 1, "failed presentation source bind did not release its image and memory exactly once");
+        scaler.EnsureSourceImage(64u, 64u);
+        Require(scaler.SourceImage() != VK_NULL_HANDLE && scaler.SourceWidth() == 64u && scaler.SourceHeight() == 64u, "same-size retry after presentation source bind failure did not succeed");
+    }
+    Require(sourceImagesDestroyed == 2 && sourceMemoriesFreed == 2, "retried presentation source bind did not release its resources exactly once");
+    context.bufferPool.reset();
 }
 
 void sourceImageOutsideDeviceMemoryTests(const Context& base) {
