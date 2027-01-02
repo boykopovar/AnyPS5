@@ -2348,6 +2348,36 @@ void VerifyGraphicsFieldsTarget() {
     Require(listed == GraphicsFieldsTargetFlags.size());
 }
 
+void VerifyTargetBlendFields() {
+    using namespace ShaderRecompiler;
+    const RequestSerializer serializer;
+    for (const bool selectors : {false, true}) {
+        for (const std::uint8_t alphaChannel : {std::uint8_t{3u}, std::uint8_t{0u}}) {
+            for (const bool clampSource : {false, true}) {
+                RecompileRequest request{};
+                request.shader.stage = ShaderStage::Fragment;
+                request.target.sharedInt64Atomics = true;
+                request.graphics.emplace();
+                request.graphics->specializedImageSelectors = selectors;
+                auto& merges = request.context.pixel.emplace().targetMerges;
+                merges.resize(3u);
+                for (auto& merge : merges) merge.mask = 0xffffffffu;
+                merges[1].blend.enabled = true;
+                merges[2].blend.enabled = true;
+                merges[2].blend.alphaChannel = alphaChannel;
+                merges[2].blend.clampSource = clampSource;
+                const auto encoded = serializer.Serialize(request);
+                const auto replay = serializer.Deserialize(encoded);
+                const auto& replayed = replay.request.context.pixel->targetMerges;
+                Require(replayed.size() == merges.size() && replay.request.target.sharedInt64Atomics && replay.request.graphics->specializedImageSelectors == selectors);
+                for (std::size_t index = 0; index < merges.size(); ++index) Require(replayed[index].blend == merges[index].blend);
+                Require((RequestSerializer::Version(encoded) == FieldListRequestVersion) == (alphaChannel != 3u || clampSource));
+                Require(serializer.Serialize(replay.request) == encoded);
+            }
+        }
+    }
+}
+
 std::vector<std::uint8_t> FieldListBytes(bool graphics, std::uint32_t mode, bool selectors, const std::vector<std::pair<std::uint32_t, std::string>>& fields) {
     std::string bytes;
     ShaderRecompiler::RequestWriter writer(bytes);
@@ -2551,6 +2581,7 @@ int main(int argc, char** argv) {
     VerifyVersion74Tessellation();
     VerifyLiftedOffsets();
     VerifyLiftedOffsetsWithSplitState();
+    VerifyTargetBlendFields();
     VerifyMeshLayerLocationField();
     VerifyCoupledF16F64Denorms();
     VerifyDescriptorLimits();

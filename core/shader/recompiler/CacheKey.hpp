@@ -286,6 +286,8 @@ private:
             append(key, blend.alphaOperation);
             append(key, blend.writeMask);
             append(key, blend.constants);
+            append(key, blend.alphaChannel);
+            append(key, blend.clampSource);
         }
         append(key, value.sampleOrder);
     }
