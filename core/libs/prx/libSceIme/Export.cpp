@@ -549,6 +549,15 @@ void RefreshProjectedAfterMutation(Session& session) {
     }
 }
 
+void ApplyTitleChange(Session& session) {
+    if (session.caret > session.text.size()) session.caret = static_cast<std::uint32_t>(session.text.size());
+    if (session.caret > 0 && session.caret < session.text.size() && IsEditPair(session.text[session.caret - 1], session.text[session.caret])) {
+        ++session.caret;
+    }
+    RefreshProjectedAfterMutation(session);
+    ++session.revision;
+}
+
 void ReconcileOneShotShift(Session& session, PendingOneShotShift shift, std::uint64_t shiftEpoch, bool inserted) {
     if (shift == PendingOneShotShift::None) return;
     if (session.keyboardCaseEpoch != shiftEpoch) return;
@@ -1229,10 +1238,8 @@ int APS5_VABI sceImeSetCaret(const Caret* caret) {
     if (!copied) return ErrorInvalidAddress;
     if (localCaret.index > g_session->text.size()) return ErrorInvalidParam;
     g_session->caret = localCaret.index;
-    NormalizeCaret(*g_session);
+    ApplyTitleChange(*g_session);
     g_session->reportedCaret = std::min(g_session->caret, static_cast<std::uint32_t>(g_session->committedText.size()));
-    RefreshProjectedAfterMutation(*g_session);
-    ++g_session->revision;
     return 0;
 }
 
@@ -1255,9 +1262,7 @@ int APS5_VABI sceImeSetText(const char16_t* text, uint32_t length) {
     }
     if (!SyncBuffers(session, localText)) return ErrorInvalidAddress;
     session.text = std::move(localText);
-    ++session.revision;
-    NormalizeCaret(session);
-    RefreshProjectedAfterMutation(session);
+    ApplyTitleChange(session);
     return 0;
 }
 

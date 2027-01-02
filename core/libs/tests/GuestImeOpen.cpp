@@ -647,6 +647,33 @@ void CheckCaretSurrogateBoundary() {
     Require(sceImeClose_nid_postfix() == 0, "surrogate caret close");
 }
 
+void CheckCaretLineBreakBoundary() {
+    Buffers buffers;
+    Param param = MakeParam(buffers, 16);
+    param.option = 1;
+    Require(sceImeOpen_nid_postfix(&param, nullptr) == 0, "multiline caret open");
+    Drain();
+
+    Require(sceImeSetText(u"x\ny", 3) == 0, "set a line break");
+    Caret caret{};
+    caret.index = 2;
+    Require(sceImeSetCaret(&caret) == 0, "place caret after LF");
+    Require(sceImeSetText(u"x\r\ny", 4) == 0, "replace LF with CRLF under the caret");
+    ImeKeyboardView view;
+    Require(ImeReadKeyboardView_nid_postfix(view) && view.caret == 3, "replacement left the caret inside CRLF");
+    Publish(ImeHostInputKind::Text, "X");
+    const auto typed = Drain();
+    Require(typed.size() == 1, "typing after the replacement sends one edit");
+    RequireText(typed[0], EventUpdateText, u"x\r\nXy", 4, 3, 1);
+
+    Require(sceImeSetCaret(&caret) == 0, "place caret within CRLF");
+    Publish(ImeHostInputKind::Backspace);
+    const auto erased = Drain();
+    Require(erased.size() == 1, "backspace at the adjusted caret sends one edit");
+    RequireText(erased[0], EventUpdateText, u"xXy", 1, 1, -2);
+    Require(sceImeClose_nid_postfix() == 0, "multiline caret close");
+}
+
 void CheckTextFilter() {
     Buffers buffers;
     std::memcpy(buffers.text, u"ab", sizeof(u"ab"));
@@ -1861,6 +1888,7 @@ int main() {
     CheckEditing();
     CheckMultiline();
     CheckCaretSurrogateBoundary();
+    CheckCaretLineBreakBoundary();
     CheckTextFilter();
     CheckRefusedFilterKeepsCaret();
     CheckRefusedFilterKeepsNestedCommit();
