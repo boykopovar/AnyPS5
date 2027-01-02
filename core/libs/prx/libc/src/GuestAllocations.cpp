@@ -413,7 +413,7 @@ bool resolveTrapsUnlocked(MutationState* state, std::uintptr_t address, std::siz
     auto end = address + bytes;
     std::uintptr_t start = 0;
     std::uintptr_t stop = 0;
-    if (GuestArena::GuestArenaResidentSpan_nid_postfix(address, bytes, &start, &stop)) {
+    if (GuestArena::GuestArenaTrapFenceSpan_nid_no_patch(address, bytes, &start, &stop)) {
         begin = std::min(begin, start);
         end = std::max(end, stop);
     }

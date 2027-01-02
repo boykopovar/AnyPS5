@@ -2896,20 +2896,15 @@ public:
             const std::lock_guard lock(_lock);
             if (held()) return true;
         }
-        if (!GuestArena::GuestArenaContains_nid_postfix(reinterpret_cast<const void*>(first), last - first) || GuestArena::GuestArenaHostRegionOverlaps_nid_postfix(first, last - first) || GuestArena::WindowsMappings::Get().ProtectsItself(first, last - first)) return false;
+        if (!GuestArena::GuestArenaContains_nid_postfix(reinterpret_cast<const void*>(first), last - first) || GuestArena::GuestArenaHostRegionOverlaps_nid_postfix(first, last - first)) return false;
         Trap trap{begin, end, first, last, 0, 0, std::vector<std::uint8_t>((last - first) / PageBytes, 0)};
         const std::lock_guard lock(_lock);
         if (held()) return true;
         for (const auto& [hostBegin, hostEnd] : _hostWrites)
             if (hostBegin < last && first < hostEnd) return false;
         if (std::any_of(_traps.begin(), _traps.end(), [&](const Trap& other) { return other.first < last && first < other.last; })) return false;
-        if (!readWrite(first, last)) return false;
         _trapping.store(true, std::memory_order_release);
-        if (!protect(first, last, PAGE_NOACCESS)) {
-            protect(first, last, PAGE_READWRITE);
-            ++_generation;
-            return false;
-        }
+        if (!GuestArena::WindowsMappings::Get().BeginReadTrap(first, last)) return false;
         _traps.push_back(std::move(trap));
         return true;
     }
@@ -2952,7 +2947,7 @@ public:
                         _openedTraps.fetch_add(1, std::memory_order_release);
                     }
                 }
-                const bool opened = protect(page, page + PageBytes, PAGE_READWRITE);
+                const bool opened = GuestArena::WindowsMappings::Get().OpenReadTrapBypass(page);
                 ++_generation;
                 return opened;
             }
@@ -3215,11 +3210,10 @@ private:
             const auto stop = std::find(run, trap.open.end(), 0);
             const auto first = trap.first + static_cast<std::uintptr_t>(run - trap.open.begin()) * PageBytes;
             const auto last = trap.first + static_cast<std::uintptr_t>(stop - trap.open.begin()) * PageBytes;
-            if (protect(first, last, PAGE_NOACCESS)) {
+            if (GuestArena::WindowsMappings::Get().RearmReadTrap(first, last)) {
                 std::fill(run, stop, std::uint8_t{0});
                 changed = true;
             } else {
-                protect(first, last, PAGE_READWRITE);
                 all = false;
             }
             run = stop;
@@ -3301,19 +3295,21 @@ private:
     void restore(const Trap& removed) {
         std::uintptr_t runStart = 0;
         std::uintptr_t runEnd = 0;
+        bool runReopen = false;
         const auto flush = [&] {
-            if (runEnd > runStart) protect(runStart, runEnd, PAGE_READWRITE);
+            if (runEnd > runStart) GuestArena::WindowsMappings::Get().EndReadTrap(runStart, runEnd, runReopen);
             runStart = runEnd = 0;
         };
         for (auto page = removed.first; page < removed.last; page += PageBytes) {
-            const bool reopen = removed.open[(page - removed.first) / PageBytes] == 0 && !closed(page);
-            if (!reopen) {
+            if (closed(page)) {
                 flush();
                 continue;
             }
-            if (runEnd != page) {
+            const bool reopen = removed.open[(page - removed.first) / PageBytes] == 0;
+            if (runEnd != page || runReopen != reopen) {
                 flush();
                 runStart = page;
+                runReopen = reopen;
             }
             runEnd = page + PageBytes;
         }

@@ -241,7 +241,10 @@ public:
                 if (const auto run = residentRun(key, offset + done); run != residentRuns.end()) demote(run->first);
                 const auto slot = slotOf(done);
                 const auto shared = pageOf(*slot);
-                for (const auto alias : shared->aliases) views.at(alias).aliasDemoted = false;
+                for (const auto alias : shared->aliases) {
+                    if (views.at(alias).readTrapped != 0) throw std::runtime_error("cannot map an alias onto a read-trapped shared guest page");
+                    views.at(alias).aliasDemoted = false;
+                }
                 const auto viewBytes = std::min(pageBytes, sectionBytes - done);
                 split(base, pageBytes);
                 mapShared(base, section, offset + done, protection, viewProtection, viewBytes);
@@ -265,7 +268,10 @@ public:
                 if (const auto run = residentRun(key, offset + done + runBytes); run != residentRuns.end()) demote(run->first);
                 const auto slot = slotOf(done + runBytes);
                 const auto shared = pageOf(*slot);
-                for (const auto alias : shared->aliases) views.at(alias).aliasDemoted = false;
+                for (const auto alias : shared->aliases) {
+                    if (views.at(alias).readTrapped != 0) throw std::runtime_error("cannot map an alias onto a read-trapped shared guest page");
+                    views.at(alias).aliasDemoted = false;
+                }
                 stored = stored && slot->stored;
                 pages.emplace_back(slot, shared);
                 runBytes += pageBytes;
@@ -325,7 +331,8 @@ public:
             for (const auto alias : page.aliases) {
                 auto& view = views.at(alias);
                 if (view.armed == 0) continue;
-                protectSubpages(alias, view.armed, view.protection, "pin shared guest page writable", view.viewBytes);
+                const auto protectMask = static_cast<std::uint8_t>(view.armed & ~view.readTrapped);
+                if (protectMask != 0) protectSubpages(alias, protectMask, view.protection, "pin shared guest page writable", view.viewBytes);
                 view.armed = 0;
             }
             invalidate(page);
@@ -369,7 +376,8 @@ public:
                 if (view.resident) continue;
                 if (!marked) view.unreported = allSubpages;
                 if (view.armed == 0) continue;
-                protectSubpages(alias, view.armed, view.protection, "stop arming a compared shared page", view.viewBytes);
+                const auto protectMask = static_cast<std::uint8_t>(view.armed & ~view.readTrapped);
+                if (protectMask != 0) protectSubpages(alias, protectMask, view.protection, "stop arming a compared shared page", view.viewBytes);
                 view.armed = 0;
             }
         }
@@ -423,6 +431,7 @@ public:
             return memory.State == MEM_COMMIT && writable(memory.Protect & 0xffu);
         }
         const auto written = subpagesOf(base, address, address + 1);
+        if ((view.readTrapped & written) != 0) return true;
         invalidate(*view.page, written);
         if (OwnStores::Get() == 0) {
             for (std::size_t sub = 0; sub < subpages; ++sub) {
@@ -463,6 +472,40 @@ public:
         return true;
     }
 
+    bool TrapFenceSpan(std::uintptr_t address, std::size_t bytes, std::uintptr_t* start, std::uintptr_t* end) {
+        if (bytes == 0) return false;
+        std::lock_guard lock(mutex);
+        bool found = false;
+        auto lo = address;
+        auto hi = address + bytes;
+        auto run = residentRuns.upper_bound(address);
+        if (run != residentRuns.begin() && std::prev(run)->second.end > address) --run;
+        for (; run != residentRuns.end() && run->first < address + bytes; ++run) {
+            lo = found ? std::min(lo, run->first) : std::min(lo, run->first);
+            hi = std::max(hi, run->second.end);
+            found = true;
+        }
+        std::uintptr_t lastAlloc = 0;
+        for (auto it = views.lower_bound(address & ~(pageBytes - 1)); it != views.end() && it->first < address + bytes; ++it) {
+            if (it->second.resident) continue;
+            const auto memory = query(it->first);
+            if (memory.State == MEM_FREE || memory.Type != MEM_MAPPED) continue;
+            const auto allocBase = reinterpret_cast<std::uintptr_t>(memory.AllocationBase);
+            if (allocBase == lastAlloc) continue;
+            lastAlloc = allocBase;
+            const auto parts = viewParts(allocBase);
+            if (parts.empty()) continue;
+            lo = std::min(lo, allocBase);
+            hi = std::max(hi, parts.back().end);
+            found = true;
+        }
+        if (found) {
+            *start = lo;
+            *end = hi;
+        }
+        return found;
+    }
+
     std::vector<std::pair<std::uintptr_t, std::uintptr_t>> ResidentRunsOfSection(HANDLE section, std::uint64_t offset, std::size_t bytes) {
         std::lock_guard lock(mutex);
         std::vector<std::pair<std::uintptr_t, std::uintptr_t>> runs;
@@ -475,6 +518,36 @@ public:
             }
             runs.emplace_back(run->first, run->second.end);
             done += run->second.end - run->first - (offset + done - run->second.offset);
+        }
+        return runs;
+    }
+
+    std::vector<std::pair<std::uintptr_t, std::uintptr_t>> SectionTrapRuns(HANDLE section, std::uint64_t offset, std::size_t bytes) {
+        std::lock_guard lock(mutex);
+        std::vector<std::pair<std::uintptr_t, std::uintptr_t>> runs;
+        const auto key = reinterpret_cast<std::uintptr_t>(section);
+        for (std::size_t done = 0; done < bytes;) {
+            const auto run = residentRun(key, offset + done);
+            if (run != residentRuns.end()) {
+                runs.emplace_back(run->first, run->second.end);
+                done += run->second.end - run->first - (offset + done - run->second.offset);
+                continue;
+            }
+            if (const auto found = physical.find(std::make_pair(key, offset + done)); found != physical.end()) {
+                if (const auto shared = found->second->page.lock()) {
+                    for (const auto alias : shared->aliases) runs.emplace_back(alias, alias + pageBytes);
+                }
+            }
+            done += pageBytes;
+        }
+        if (runs.size() > 1) {
+            std::sort(runs.begin(), runs.end());
+            std::size_t out = 0;
+            for (const auto& interval : runs) {
+                if (out > 0 && interval.first <= runs[out - 1].second) runs[out - 1].second = std::max(runs[out - 1].second, interval.second);
+                else runs[out++] = interval;
+            }
+            runs.resize(out);
         }
         return runs;
     }
@@ -518,7 +591,9 @@ public:
             else if (view.resident) forgetClean(it->first, it->first + pageBytes);
             const auto opened = static_cast<std::uint8_t>((store || view.resident) ? view.armed & written : 0);
             if (opened == 0) continue;
-            protectSubpages(it->first, opened, view.protection, "open shared memory to a host write", view.viewBytes, &view.armed);
+            const auto protectMask = static_cast<std::uint8_t>(opened & ~view.readTrapped);
+            if (protectMask != 0) protectSubpages(it->first, protectMask, view.protection, "open shared memory to a host write", view.viewBytes, &view.armed);
+            view.armed &= static_cast<std::uint8_t>(~opened);
         }
         const auto access = ownedHostAccess.emplace(address, end);
         if (store) {
@@ -711,9 +786,197 @@ public:
     bool ProtectsItself(std::uintptr_t address, std::size_t bytes) {
         std::lock_guard lock(mutex);
         for (auto it = views.lower_bound(address & ~(pageBytes - 1)); it != views.end() && it->first < address + bytes; ++it) {
-            if (!it->second.resident || it->second.aliasDemoted) return true;
+            const auto& view = it->second;
+            if (!view.resident) {
+                if (view.aliasDemoted || view.fileBacked || view.page == nullptr || view.page->comparedWhenShared || view.page->aliases.size() != 1 || view.page->fences != 0 || view.page->pins != 0 || !writable(view.protection)) return true;
+                continue;
+            }
+            if (view.aliasDemoted || view.pins != 0) return true;
         }
         return false;
+    }
+
+    bool BeginReadTrap(std::uintptr_t first, std::uintptr_t last) {
+        std::lock_guard lock(mutex);
+        if (last <= first) return false;
+        const auto firstView = views.lower_bound(first & ~(pageBytes - 1));
+        const bool hasViews = firstView != views.end() && firstView->first < last;
+        if (hasViews) {
+            for (auto it = firstView; it != views.end() && it->first < last; ++it) {
+                const auto& view = it->second;
+                if (view.aliasDemoted) return false;
+                if (view.resident && view.pins != 0) return false;
+                if (!view.resident && (view.fileBacked || view.page == nullptr || view.page->comparedWhenShared || view.page->aliases.size() != 1 || view.page->fences != 0 || view.page->pins != 0 || !writable(view.protection))) return false;
+            }
+        }
+        struct TrapRegion {
+            std::uintptr_t start;
+            std::uintptr_t stop;
+            DWORD protect;
+        };
+        std::vector<TrapRegion> regions;
+        for (auto cursor = first; cursor < last;) {
+            MEMORY_BASIC_INFORMATION memory{};
+            if (VirtualQuery(reinterpret_cast<const void*>(cursor), &memory, sizeof(memory)) != sizeof(memory) || memory.State != MEM_COMMIT) return false;
+            const auto stop = std::min(last, reinterpret_cast<std::uintptr_t>(memory.BaseAddress) + memory.RegionSize);
+            if (memory.Protect != PAGE_READWRITE) {
+                bool allowed = false;
+                if (hasViews) {
+                    const auto found = views.find(cursor & ~(pageBytes - 1));
+                    if (found != views.end() && !found->second.resident && found->second.page != nullptr) {
+                        const DWORD ro = found->second.protection == PAGE_EXECUTE_READWRITE ? PAGE_EXECUTE_READ : PAGE_READONLY;
+                        const auto mask = subpagesOf(found->first, cursor, stop);
+                        if (memory.Protect == ro && (found->second.armed & mask) == mask) allowed = true;
+                    }
+                }
+                if (!allowed) return false;
+            }
+            regions.push_back({cursor, stop, memory.Protect});
+            cursor = stop;
+        }
+        std::size_t protectedCount = 0;
+        for (const auto& region : regions) {
+            DWORD previous = 0;
+            if (!VirtualProtect(reinterpret_cast<void*>(region.start), region.stop - region.start, PAGE_NOACCESS, &previous)) {
+                while (protectedCount-- > 0) {
+                    const auto& prior = regions[protectedCount];
+                    DWORD ignored = 0;
+                    VirtualProtect(reinterpret_cast<void*>(prior.start), prior.stop - prior.start, prior.protect, &ignored);
+                }
+                return false;
+            }
+            ++protectedCount;
+        }
+        if (hasViews) {
+            for (auto it = firstView; it != views.end() && it->first < last; ++it) {
+                const auto mask = subpagesOf(it->first, first, last);
+                it->second.readTrapped |= mask;
+                it->second.readTrapOpen &= static_cast<std::uint8_t>(~mask);
+            }
+        }
+        return true;
+    }
+
+    bool RearmReadTrap(std::uintptr_t first, std::uintptr_t last) {
+        std::lock_guard lock(mutex);
+        if (last <= first) return true;
+        for (auto it = views.lower_bound(first & ~(pageBytes - 1)); it != views.end() && it->first < last; ++it) {
+            const auto& view = it->second;
+            if (view.resident ? view.pins != 0 : (view.page != nullptr && view.page->pins != 0)) return false;
+        }
+        struct TrapRegion {
+            std::uintptr_t start;
+            std::uintptr_t stop;
+            DWORD protect;
+        };
+        std::vector<TrapRegion> regions;
+        for (auto cursor = first; cursor < last;) {
+            MEMORY_BASIC_INFORMATION memory{};
+            if (VirtualQuery(reinterpret_cast<const void*>(cursor), &memory, sizeof(memory)) != sizeof(memory) || memory.State != MEM_COMMIT) return false;
+            const auto stop = std::min(last, reinterpret_cast<std::uintptr_t>(memory.BaseAddress) + memory.RegionSize);
+            regions.push_back({cursor, stop, memory.Protect});
+            cursor = stop;
+        }
+        std::size_t protectedCount = 0;
+        for (const auto& region : regions) {
+            DWORD previous = 0;
+            if (!VirtualProtect(reinterpret_cast<void*>(region.start), region.stop - region.start, PAGE_NOACCESS, &previous)) {
+                while (protectedCount-- > 0) {
+                    const auto& prior = regions[protectedCount];
+                    DWORD ignored = 0;
+                    VirtualProtect(reinterpret_cast<void*>(prior.start), prior.stop - prior.start, prior.protect, &ignored);
+                }
+                return false;
+            }
+            ++protectedCount;
+        }
+        for (auto it = views.lower_bound(first & ~(pageBytes - 1)); it != views.end() && it->first < last; ++it) {
+            it->second.readTrapOpen &= static_cast<std::uint8_t>(~subpagesOf(it->first, first, last));
+        }
+        return true;
+    }
+
+    void EndReadTrap(std::uintptr_t first, std::uintptr_t last, bool restoreProtection) {
+        std::lock_guard lock(mutex);
+        std::uintptr_t rwStart = 0;
+        std::uintptr_t rwEnd = 0;
+        const auto flushRw = [&] {
+            if (rwEnd <= rwStart) return;
+            for (auto at = rwStart; at < rwEnd;) {
+                MEMORY_BASIC_INFORMATION memory{};
+                if (VirtualQuery(reinterpret_cast<const void*>(at), &memory, sizeof(memory)) != sizeof(memory)) break;
+                const auto stop = std::min(rwEnd, reinterpret_cast<std::uintptr_t>(memory.BaseAddress) + memory.RegionSize);
+                if (memory.State == MEM_COMMIT) {
+                    DWORD previous = 0;
+                    if (!VirtualProtect(reinterpret_cast<void*>(at), stop - at, PAGE_READWRITE, &previous)) fail("restore private guest page after read trap");
+                }
+                at = stop;
+            }
+            rwStart = rwEnd = 0;
+        };
+        for (auto cursor = first; cursor < last;) {
+            const auto page = cursor & ~(pageBytes - 1);
+            const auto stop = std::min(last, page + pageBytes);
+            const auto found = views.find(page);
+            if (found != views.end()) {
+                auto& view = found->second;
+                const auto mask = subpagesOf(page, cursor, stop);
+                view.readTrapped &= static_cast<std::uint8_t>(~mask);
+                view.readTrapOpen &= static_cast<std::uint8_t>(~mask);
+                if (!view.resident && view.page != nullptr) {
+                    flushRw();
+                    const DWORD ro = view.protection == PAGE_EXECUTE_READWRITE ? PAGE_EXECUTE_READ : PAGE_READONLY;
+                    if (view.page->fences != 0 && view.page->pins == 0) {
+                        protectSubpages(page, mask, ro, "restore fenced shared guest page after read trap", view.viewBytes);
+                    } else {
+                        for (std::size_t sub = 0; sub < subpages; ++sub) {
+                            const auto bit = static_cast<std::uint8_t>(1u << sub);
+                            if ((mask & bit) == 0) continue;
+                            if (!restoreProtection && (view.armed & bit) == 0) continue;
+                            const DWORD prot = (view.armed & bit) != 0 ? ro : view.protection;
+                            protectSubpages(page, bit, prot, "restore shared guest page after read trap", view.viewBytes);
+                        }
+                    }
+                    cursor = stop;
+                    continue;
+                }
+            }
+            if (restoreProtection) {
+                if (rwEnd != cursor) {
+                    flushRw();
+                    rwStart = cursor;
+                }
+                rwEnd = stop;
+            }
+            cursor = stop;
+        }
+        flushRw();
+    }
+
+    bool OpenReadTrapBypass(std::uintptr_t page) {
+        const auto act = [&]() -> bool {
+            const auto base = page & ~(pageBytes - 1);
+            const auto found = views.find(base);
+            DWORD prot = PAGE_READWRITE;
+            const bool shared = found != views.end() && !found->second.resident && found->second.page != nullptr;
+            if (shared && found->second.page->fences != 0 && found->second.page->pins == 0) {
+                prot = found->second.protection == PAGE_EXECUTE_READWRITE ? PAGE_EXECUTE_READ : PAGE_READONLY;
+            }
+            MEMORY_BASIC_INFORMATION memory{};
+            if (VirtualQuery(reinterpret_cast<const void*>(page), &memory, sizeof(memory)) != sizeof(memory) || memory.State != MEM_COMMIT) return false;
+            DWORD previous = 0;
+            if (!VirtualProtect(reinterpret_cast<void*>(page), subpageBytes, prot, &previous)) return false;
+            if (shared) {
+                const auto bit = subpagesOf(base, page, page + subpageBytes);
+                found->second.armed &= static_cast<std::uint8_t>(~bit);
+                found->second.readTrapOpen |= bit;
+                invalidate(*found->second.page, bit);
+            }
+            return true;
+        };
+        if (mutex.HeldByThisThread()) return act();
+        std::lock_guard lock(mutex);
+        return act();
     }
 
     bool Protection(std::uintptr_t address, std::uint32_t* protection) {
@@ -1115,9 +1378,14 @@ private:
                             untracked |= arming;
                             continue;
                         }
+                        const auto openBypass = static_cast<std::uint8_t>(arming & other.readTrapOpen);
+                        untracked |= openBypass;
+                        const auto armable = static_cast<std::uint8_t>(arming & ~openBypass);
+                        if (armable == 0) continue;
                         const DWORD protection = other.protection == PAGE_EXECUTE_READWRITE ? PAGE_EXECUTE_READ : PAGE_READONLY;
-                        protectSubpages(alias, arming, protection, "arm shared memory write tracking", other.viewBytes);
-                        other.armed |= arming;
+                        const auto protectMask = static_cast<std::uint8_t>(armable & ~other.readTrapped);
+                        if (protectMask != 0) protectSubpages(alias, protectMask, protection, "arm shared memory write tracking", other.viewBytes);
+                        other.armed |= armable;
                     }
                     const auto tracked = static_cast<std::uint8_t>(settled & ~untracked);
                     for (std::size_t sub = 0; sub < subpages; ++sub) {
@@ -1400,7 +1668,7 @@ private:
     static void addFencePieces(std::vector<FencePiece>& pieces, std::uintptr_t base, const View& view) {
         if (!writable(view.protection)) return;
         for (std::size_t sub = 0; sub < subpages; ++sub) {
-            if ((view.armed & (1u << sub)) != 0) continue;
+            if ((view.armed & (1u << sub)) != 0 || ((view.readTrapped & ~view.readTrapOpen) & (1u << sub)) != 0) continue;
             const auto start = base + sub * subpageBytes;
             if (!pieces.empty() && pieces.back().end == start && pieces.back().protection == view.protection) pieces.back().end += subpageBytes;
             else pieces.push_back({start, start + subpageBytes, view.protection});
@@ -2034,6 +2302,8 @@ private:
         std::uint32_t hostImports = 0;
         bool aliasDemoted = false;
         std::uint8_t unreported = 0;
+        std::uint8_t readTrapped = 0;
+        std::uint8_t readTrapOpen = 0;
         bool fileBacked = false;
     };
     struct Run {

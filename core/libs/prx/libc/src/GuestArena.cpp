@@ -1109,6 +1109,16 @@ bool GuestArenaReadSettled_nid_no_patch(std::uintptr_t source, void* destination
 
 void GuestArenaPinWritable_nid_postfix(const void* pointer, std::size_t bytes) {
     if (!Arena::Get().Contains(pointer, bytes)) return;
+    struct PinHostWriteGuard {
+        const void* pointer;
+        std::size_t bytes;
+        PinHostWriteGuard(const void* p, std::size_t b) : pointer(p), bytes(b) {
+            GuestWriteWatch::GuestWriteWatchBeginHostWrite_nid_postfix(pointer, bytes);
+        }
+        ~PinHostWriteGuard() {
+            GuestWriteWatch::GuestWriteWatchEndHostWrite_nid_postfix(pointer, bytes);
+        }
+    } guard{pointer, bytes};
     WindowsMappings::Get().Pin(reinterpret_cast<std::uintptr_t>(pointer), bytes);
 }
 
@@ -1171,6 +1181,17 @@ std::pair<std::uintptr_t, std::uintptr_t> WithResidentRuns(std::uintptr_t begin,
     return {begin, end};
 }
 
+std::pair<std::uintptr_t, std::uintptr_t> WithTrapFenceSpan(std::uintptr_t begin, std::size_t bytes) {
+    auto end = begin + bytes;
+    std::uintptr_t start = 0;
+    std::uintptr_t stop = 0;
+    if (WindowsMappings::Get().TrapFenceSpan(begin, bytes, &start, &stop)) {
+        begin = std::min(begin, start);
+        end = std::max(end, stop);
+    }
+    return {begin, end};
+}
+
 void ForgetTrapsOverResidentRuns(std::uintptr_t address, std::size_t bytes) {
     const auto [begin, end] = WithResidentRuns(address, bytes);
     static_cast<void>(GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(reinterpret_cast<const void*>(begin), static_cast<std::size_t>(end - begin)));
@@ -1179,7 +1200,7 @@ void ForgetTrapsOverResidentRuns(std::uintptr_t address, std::size_t bytes) {
 class TrapFence {
 public:
     TrapFence(const void* pointer, std::size_t bytes) {
-        const auto [begin, end] = WithResidentRuns(reinterpret_cast<std::uintptr_t>(pointer), bytes);
+        const auto [begin, end] = WithTrapFenceSpan(reinterpret_cast<std::uintptr_t>(pointer), bytes);
         _pointer = reinterpret_cast<const void*>(begin);
         _bytes = static_cast<std::size_t>(end - begin);
         GuestWriteWatch::GuestWriteWatchBeginHostWrite_nid_postfix(_pointer, _bytes);
@@ -1200,7 +1221,7 @@ private:
 class SectionTrapFence {
 public:
     SectionTrapFence(void* section, std::uint64_t offset, std::size_t bytes) {
-        const auto runs = WindowsMappings::Get().ResidentRunsOfSection(section, offset, bytes);
+        const auto runs = WindowsMappings::Get().SectionTrapRuns(section, offset, bytes);
         _runs.reserve(runs.size());
         try {
             for (const auto& run : runs) {
@@ -1330,6 +1351,10 @@ void GuestArenaUnmapAlias_nid_postfix(void* alias) {
 
 bool GuestArenaResidentSpan_nid_postfix(std::uintptr_t address, std::size_t bytes, std::uintptr_t* start, std::uintptr_t* end) {
     return WindowsMappings::Get().ResidentSpan(address, bytes, start, end);
+}
+
+bool GuestArenaTrapFenceSpan_nid_no_patch(std::uintptr_t address, std::size_t bytes, std::uintptr_t* start, std::uintptr_t* end) {
+    return WindowsMappings::Get().TrapFenceSpan(address, bytes, start, end);
 }
 
 void GuestArenaSetArmResident_nid_no_patch(bool on) {

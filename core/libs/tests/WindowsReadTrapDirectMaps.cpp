@@ -137,16 +137,65 @@ void CheckPinned() {
     Require(firstView[0] == Fresh && second[0] == Fresh, "the mappings of one direct memory range read different bytes");
 }
 
+void CheckSharedAliasLock() {
+    SRWLOCK holderLock = SRWLOCK_INIT;
+    std::atomic<bool> held{false};
+    std::atomic<bool> mutating{false};
+    static SRWLOCK* activeHolder = nullptr;
+    static std::atomic<bool>* activeMutating = nullptr;
+    activeHolder = &holderLock;
+    activeMutating = &mutating;
+    Require(GuestWriteWatchSetReadTrapResolver_nid_postfix(+[](std::uintptr_t begin, std::uintptr_t end) {
+        activeMutating->store(true, std::memory_order_release);
+        AcquireSRWLockExclusive(activeHolder);
+        Store(begin, end);
+        ReleaseSRWLockExclusive(activeHolder);
+    }), "cannot set the read trap resolver");
+    firstView = Map(physical, 2 * Block);
+    std::memset(firstView, Fresh, 2 * Block);
+    Require(GuestWriteWatchTrapReads_nid_postfix(reinterpret_cast<std::uintptr_t>(firstView + Block), Page), "a direct memory page in the second block was not trapped");
+    std::atomic<bool> leased{false};
+    std::atomic<bool> finished{false};
+    std::thread device([&] {
+        AcquireSRWLockExclusive(&holderLock);
+        held.store(true, std::memory_order_release);
+        while (!mutating.load(std::memory_order_acquire)) std::this_thread::yield();
+        static_cast<void>(GuestAllocations::GuestAllocationsAcquire_nid_postfix());
+        leased.store(true, std::memory_order_release);
+        ReleaseSRWLockExclusive(&holderLock);
+    });
+    std::thread watchdog([&] {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (!finished.load(std::memory_order_acquire)) {
+            if (std::chrono::steady_clock::now() >= deadline) {
+                std::fprintf(stderr, "mapping a second direct memory alias waited for the resolver's lock inside the allocations lock\n");
+                std::fflush(stderr);
+                TerminateProcess(GetCurrentProcess(), 1);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+    });
+    while (!held.load(std::memory_order_acquire)) std::this_thread::yield();
+    const auto* second = Map(physical, Block);
+    finished.store(true, std::memory_order_release);
+    device.join();
+    watchdog.join();
+    Require(leased.load() && resolved.load() == 1, "mapping a second alias did not resolve the outside trap before acquiring the lock");
+    Require(resolvedUnderLock.load() == 0, "mapping a second alias ran the resolver under the direct memory lock");
+    Require(firstView[Block] == Stored && second[0] == Fresh, "the mappings of one direct memory range read unexpected bytes");
+}
+
 }
 
 int main(int argc, char** argv) {
     try {
-        Require(argc == 2, "expected alias, concurrent or pinned");
+        Require(argc == 2, "expected alias, concurrent, pinned or sharedaliaslock");
         const std::string mode = argv[1];
-        Require(mode == "alias" || mode == "concurrent" || mode == "pinned", "expected alias, concurrent or pinned");
+        Require(mode == "alias" || mode == "concurrent" || mode == "pinned" || mode == "sharedaliaslock", "expected alias, concurrent, pinned or sharedaliaslock");
         Require(sceKernelAllocateDirectMemory(0, DirectMemoryEnd, 2 * Block, Block, 0, &physical) == 0, "cannot allocate direct memory");
         if (mode == "alias") CheckAlias();
         else if (mode == "concurrent") CheckConcurrent();
+        else if (mode == "sharedaliaslock") CheckSharedAliasLock();
         else CheckPinned();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
