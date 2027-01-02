@@ -1,3 +1,4 @@
+#include "prx/libSceAgcDriver/Execution/include/KeyboardOverlay.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
@@ -242,6 +243,8 @@ void Driver::Present(const PresentationWindow& window, const DisplayBuffer* buff
             waitRecordedWork(presenting, workSerial);
             timing.Mark("dropped_frame_wait");
         }
+        const auto frame = finished ? DialogFrame::Presented : DialogFrame::Dropped;
+        CommitDialogLayout(presenting->Presentable() ? frame : DialogFrame::Invalid);
         gpuReady(context);
         timing.Mark("release_and_callback");
         if (PerformanceTrace::Configured() && presenting->TakePresentTrace(traceWidth, traceHeight, traceSerial)) {

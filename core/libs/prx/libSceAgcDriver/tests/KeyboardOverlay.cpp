@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <iostream>
+#include <limits>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -531,6 +532,80 @@ void dialogLayoutTests() {
     std::printf("dialog layout: focus, long text, narrow target, invalid input\n");
 }
 
+void dialogClickTests() {
+    for (const auto extent : {VkExtent2D{1280, 720}, VkExtent2D{1920, 1080}}) {
+        for (std::size_t focus : {0u, 1u}) {
+            auto dialog = dialogOf(u"Keep changes?", {u"Yes", u"No"}, focus);
+            dialog.generation = 7;
+            AgcDriverSetSystemDialog_nid_postfix(&dialog);
+            const auto layout = AgcDriver::SystemOverlayLayout(extent);
+            require(layout.has_value(), "no system dialog layout");
+            const auto keys = rectsOf(*layout, OverlayColor::Key);
+            require(keys.size() == 2, "missing dialog buttons");
+            const auto& target = keys[1 - focus];
+            const auto x = target.x + target.width / 2;
+            const auto y = target.y + target.height / 2;
+            const auto hit = [&](VkExtent2D size, int px, int py, std::int64_t time = std::numeric_limits<std::int64_t>::max()) {
+                std::size_t index = ModalDialogNoButton;
+                const auto id = AgcDriverHitTestDialog_nid_postfix(px, py, size.width, size.height, time, index);
+                require(id == (index == ModalDialogNoButton ? 0 : dialog.generation), "hit the wrong dialog");
+                return index;
+            };
+            require(hit(extent, x, y) == ModalDialogNoButton, "unpresented button accepted a click");
+            AgcDriver::CommitDialogLayout(AgcDriver::DialogFrame::Presented);
+            require(hit(extent, x, y) == ModalDialogNoButton, "first drain accepted a click");
+            AgcDriver::CommitDialogLayout(AgcDriver::DialogFrame::Dropped);
+            require(hit(extent, x, y) == ModalDialogNoButton, "drop enabled early clicks");
+            AgcDriverDialogEventsDrained_nid_postfix();
+            require(hit(extent, x, y) == 1 - focus, "click chose the focused button");
+            AgcDriver::SystemOverlayLayout(extent);
+            AgcDriver::CommitDialogLayout(AgcDriver::DialogFrame::Presented);
+            require(hit(extent, x, y) == 1 - focus, "unchanged presentation disabled clicks");
+            require(hit(extent, target.x + target.width, y) == ModalDialogNoButton, "button included the gap");
+            require(hit(extent, x, y, std::numeric_limits<std::int64_t>::min()) == ModalDialogNoButton, "old click answered a new dialog");
+            const VkExtent2D resized{extent.width + 640, extent.height + 360};
+            require(hit(resized, x, y) == ModalDialogNoButton, "resized window accepted stale coordinates");
+            AgcDriver::CommitDialogLayout(AgcDriver::DialogFrame::Dropped);
+            require(hit(extent, x, y) == 1 - focus, "acquire timeout erased visible dialog buttons");
+            const auto resizedLayout = AgcDriver::SystemOverlayLayout(resized);
+            require(resizedLayout.has_value(), "missing resized layout");
+            const auto resizedKeys = rectsOf(*resizedLayout, OverlayColor::Key);
+            require(resizedKeys.size() == 2, "missing resized buttons");
+            const auto& moved = resizedKeys[1 - focus];
+            const auto mx = moved.x + moved.width / 2;
+            const auto my = moved.y + moved.height / 2;
+            AgcDriver::CommitDialogLayout(AgcDriver::DialogFrame::Dropped);
+            require(hit(extent, x, y) == 1 - focus, "dropped layout removed visible buttons");
+            AgcDriver::CommitDialogLayout(AgcDriver::DialogFrame::Presented);
+            AgcDriverDialogEventsDrained_nid_postfix();
+            require(hit(extent, x, y) == ModalDialogNoButton, "dropped layout leaked into the next frame");
+            require(hit(resized, mx, my) == ModalDialogNoButton, "dropped resize was published");
+            AgcDriver::SystemOverlayLayout(extent);
+            AgcDriver::CommitDialogLayout(AgcDriver::DialogFrame::Presented);
+            AgcDriverDialogEventsDrained_nid_postfix();
+            require(hit(extent, x, y) == 1 - focus, "original extent did not reactivate");
+            AgcDriver::SystemOverlayLayout(resized);
+            AgcDriver::CommitDialogLayout(AgcDriver::DialogFrame::Presented);
+            require(hit(resized, mx, my) == ModalDialogNoButton, "resize accepted an early click");
+            AgcDriverDialogEventsDrained_nid_postfix();
+            require(hit(resized, mx, my) == 1 - focus, "button did not return on presentation");
+            require(hit(extent, x, y) == ModalDialogNoButton, "old extent still accepted clicks");
+            require(hit(resized, x, y) == ModalDialogNoButton, "resize retained old button coordinates");
+            ++dialog.generation;
+            AgcDriverSetSystemDialog_nid_postfix(&dialog);
+            require(hit(resized, mx, my) == ModalDialogNoButton, "old buttons survived replacement");
+            AgcDriver::SystemOverlayLayout(resized);
+            AgcDriver::CommitDialogLayout(AgcDriver::DialogFrame::Presented);
+            require(hit(resized, mx, my) == ModalDialogNoButton, "replacement accepted an early click");
+            AgcDriverDialogEventsDrained_nid_postfix();
+            require(hit(resized, mx, my) == 1 - focus, "replacement did not accept a later click");
+            AgcDriver::CommitDialogLayout(AgcDriver::DialogFrame::Invalid);
+            require(hit(resized, mx, my) == ModalDialogNoButton, "invalid surface accepted a click");
+            AgcDriverSetSystemDialog_nid_postfix(nullptr);
+        }
+    }
+}
+
 void systemDialogTests() {
     const VkExtent2D extent{1280, 720};
     require(!AgcDriver::SystemDialogView().has_value() && !AgcDriver::SystemOverlayLayout(extent).has_value(), "an overlay is laid out before one was set");
@@ -580,6 +655,7 @@ int main() {
         systemOverlayTests();
         dialogWrapTests();
         dialogLayoutTests();
+        dialogClickTests();
         systemDialogTests();
         std::cout << "keyboard overlay tests passed\n";
         return 0;

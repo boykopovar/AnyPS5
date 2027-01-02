@@ -45,6 +45,7 @@ struct Session {
 
 std::mutex g_mutex;
 Session g_session;
+std::uint64_t g_generation = 0;
 std::array<std::optional<std::size_t>, ModalDialogOwnerPsnNotice + 1> g_answers;
 std::atomic<bool> g_presenter{false};
 std::atomic<std::uint32_t> g_showTimeout{ModalDialogShowTimeoutMilliseconds};
@@ -117,6 +118,7 @@ bool ModalDialogOpen_nid_postfix(const ModalDialogRequest& request) {
     }
     if (request.owner < g_answers.size()) g_answers[request.owner].reset();
     g_session = Session{};
+    ++g_generation;
     g_session.owner = request.owner;
     g_session.request = request;
     g_session.focus = request.focus;
@@ -158,6 +160,7 @@ bool ModalDialogReadView_nid_postfix(ModalDialogView& view) {
     Expire(g_session);
     if (g_session.state != ModalDialogState::Showing) return false;
     g_session.drawn = true;
+    view.generation = g_generation;
     view.message = g_session.request.message;
     view.buttons.clear();
     for (std::size_t index = 0; index < g_session.request.buttons.size(); ++index) {
@@ -171,6 +174,15 @@ bool ModalDialogCapturesInput_nid_postfix() {
     std::lock_guard lock(g_mutex);
     Expire(g_session);
     return g_session.state == ModalDialogState::Showing;
+}
+
+void ModalDialogChoose_nid_postfix(std::uint64_t generation, std::size_t index) {
+    if (InputOwnedByIme()) return;
+    std::lock_guard lock(g_mutex);
+    Expire(g_session);
+    if (g_session.state != ModalDialogState::Showing || !g_session.drawn || generation != g_generation || index >= g_session.request.buttons.size()) return;
+    g_session.chosen = index;
+    g_session.state = ModalDialogState::Answered;
 }
 
 void ModalDialogPublishInput_nid_postfix(ModalDialogInputKind kind) {

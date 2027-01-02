@@ -1282,6 +1282,7 @@ void VideoOutDriver::presentLoop(std::stop_token token, std::promise<void>& star
                         }
                     }
                 }
+                if (window.Handle() != nullptr) AgcDriverDialogEventsDrained_nid_postfix();
                 padInput->Update(window);
                 updateDisplayRefreshRate();
                 window.RefreshTitle();

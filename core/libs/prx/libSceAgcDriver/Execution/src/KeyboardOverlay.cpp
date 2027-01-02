@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Presentation.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Context.hpp"
 #include <algorithm>
+#include <chrono>
 #include <mutex>
 #include <vector>
 
@@ -250,6 +251,18 @@ constexpr std::array<KeyboardGlyphRows, 8> KeyboardSymbolGlyphs{{
 std::mutex systemOverlayMutex;
 std::optional<ImeKeyboardView> systemOverlay;
 std::optional<ModalDialogView> systemDialog;
+
+struct DialogLayout {
+    std::uint64_t generation = 0;
+    VkExtent2D extent{};
+    std::array<OverlayRect, ModalDialogMaxButtons> buttons{};
+    std::size_t count = 0;
+    std::int64_t sinceMs = 0;
+    bool eventsDrained = false;
+};
+
+DialogLayout pendingDialog;
+DialogLayout presentedDialog;
 
 std::int32_t gridWidth(const ImeKeyboardView& view) {
     return view.columns * KeyboardMetrics::KeyWidth + (view.columns - 1) * KeyboardMetrics::Gap;
@@ -518,7 +531,7 @@ std::int32_t DialogScale(VkExtent2D extent, const ModalDialogView& view) {
     return scale;
 }
 
-OverlayLayout LayOutDialog(const ModalDialogView& view, VkExtent2D extent) {
+static OverlayLayout layoutDialog(const ModalDialogView& view, VkExtent2D extent, DialogLayout* hits) {
     Graphics::Require(extent.width != 0 && extent.height != 0, "the system dialog needs a destination");
     Graphics::Require(!view.buttons.empty() && view.buttons.size() <= ModalDialogMaxButtons, "the system dialog needs one to three buttons");
     const auto lines = dialogLines(view);
@@ -546,16 +559,19 @@ OverlayLayout LayOutDialog(const ModalDialogView& view, VkExtent2D extent) {
     auto x = DialogMetrics::Padding + (inner - buttonsWidth(view)) / 2;
     for (const auto& button : view.buttons) {
         const auto w = buttonWidth(button);
+        rect(x, rowTop, w, DialogMetrics::ButtonHeight, button.selected ? OverlayColor::Accent : OverlayColor::Key);
+        if (hits) hits->buttons[hits->count++] = layout.rects.back();
         if (button.selected) {
-            rect(x, rowTop, w, DialogMetrics::ButtonHeight, OverlayColor::Accent);
             rect(x + KeyboardMetrics::Border, rowTop + KeyboardMetrics::Border, w - 2 * KeyboardMetrics::Border, DialogMetrics::ButtonHeight - 2 * KeyboardMetrics::Border, OverlayColor::Key);
-        } else {
-            rect(x, rowTop, w, DialogMetrics::ButtonHeight, OverlayColor::Key);
         }
         line(layout, button.label.substr(0, DialogMetrics::ButtonMaxColumns), layout.bounds, x, w, rowTop + (DialogMetrics::ButtonHeight - KeyboardMetrics::GlyphHeight) / 2, scale, OverlayColor::Text);
         x += w + DialogMetrics::ButtonGap;
     }
     return layout;
+}
+
+OverlayLayout LayOutDialog(const ModalDialogView& view, VkExtent2D extent) {
+    return layoutDialog(view, extent, nullptr);
 }
 
 std::optional<ModalDialogView> SystemDialogView() {
@@ -564,9 +580,32 @@ std::optional<ModalDialogView> SystemDialogView() {
 }
 
 std::optional<OverlayLayout> SystemOverlayLayout(VkExtent2D extent) {
-    if (const auto keyboard = SystemOverlayView()) return LayOutKeyboard(*keyboard, extent);
-    if (const auto dialog = SystemDialogView()) return LayOutDialog(*dialog, extent);
-    return std::nullopt;
+    std::unique_lock lock(systemOverlayMutex);
+    pendingDialog = {};
+    if (systemOverlay) {
+        const auto keyboard = *systemOverlay;
+        lock.unlock();
+        return LayOutKeyboard(keyboard, extent);
+    }
+    if (!systemDialog) return std::nullopt;
+    pendingDialog.generation = systemDialog->generation;
+    pendingDialog.extent = extent;
+    return layoutDialog(*systemDialog, extent, &pendingDialog);
+}
+
+void CommitDialogLayout(DialogFrame frame) {
+    std::lock_guard lock(systemOverlayMutex);
+    if (frame == DialogFrame::Presented && pendingDialog.generation != 0) {
+        const bool unchanged = presentedDialog.generation == pendingDialog.generation &&
+            presentedDialog.extent.width == pendingDialog.extent.width && presentedDialog.extent.height == pendingDialog.extent.height;
+        pendingDialog.sinceMs = unchanged ? presentedDialog.sinceMs :
+            std::chrono::ceil<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        pendingDialog.eventsDrained = unchanged && presentedDialog.eventsDrained;
+        presentedDialog = pendingDialog;
+    } else if (frame != DialogFrame::Dropped) {
+        presentedDialog = {};
+    }
+    pendingDialog = {};
 }
 
 std::optional<ImeKeyboardView> SystemOverlayView() {
@@ -578,12 +617,39 @@ std::optional<ImeKeyboardView> SystemOverlayView() {
 
 extern "C" void AgcDriverSetSystemOverlay_nid_postfix(const ImeKeyboardView* view) {
     std::lock_guard lock(AgcDriver::systemOverlayMutex);
-    if (view != nullptr) AgcDriver::systemOverlay = *view;
-    else AgcDriver::systemOverlay.reset();
+    if (view != nullptr) {
+        AgcDriver::pendingDialog = {};
+        AgcDriver::presentedDialog = {};
+        AgcDriver::systemOverlay = *view;
+    } else AgcDriver::systemOverlay.reset();
 }
 
 extern "C" void AgcDriverSetSystemDialog_nid_postfix(const ModalDialogView* view) {
     std::lock_guard lock(AgcDriver::systemOverlayMutex);
+    if (!view || view->generation != AgcDriver::pendingDialog.generation) AgcDriver::pendingDialog = {};
+    if (!view || view->generation != AgcDriver::presentedDialog.generation) AgcDriver::presentedDialog = {};
     if (view != nullptr) AgcDriver::systemDialog = *view;
     else AgcDriver::systemDialog.reset();
+}
+
+extern "C" void AgcDriverDialogEventsDrained_nid_postfix() {
+    std::lock_guard lock(AgcDriver::systemOverlayMutex);
+    AgcDriver::presentedDialog.eventsDrained = true;
+}
+
+extern "C" std::uint64_t AgcDriverHitTestDialog_nid_postfix(std::uint32_t x, std::uint32_t y, std::uint32_t width, std::uint32_t height, std::int64_t eventTimeMs, std::size_t& index) {
+    std::lock_guard lock(AgcDriver::systemOverlayMutex);
+    const auto& dialog = AgcDriver::presentedDialog;
+    if (!dialog.generation || dialog.extent.width != width || dialog.extent.height != height || x >= width || y >= height) return 0;
+    if (!dialog.eventsDrained || eventTimeMs <= dialog.sinceMs) return 0;
+    for (std::size_t i = 0; i < dialog.count; ++i) {
+        const auto& button = dialog.buttons[i];
+        const auto dx = static_cast<std::int64_t>(x) - button.x;
+        const auto dy = static_cast<std::int64_t>(y) - button.y;
+        if (dx >= 0 && dy >= 0 && dx < button.width && dy < button.height) {
+            index = i;
+            return dialog.generation;
+        }
+    }
+    return 0;
 }
