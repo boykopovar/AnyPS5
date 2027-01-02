@@ -819,6 +819,9 @@ if(BUILD_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND EXISTS "${LIBS_INCLU
         -P ${LIBS_INCLUDE_DIR}/tests/LibreSsl3MixedEvp.cmake
         -- $<TARGET_FILE:guest_libressl3_mixed_evp_loader>)
     set_tests_properties(guest_libressl3_mixed_evp PROPERTIES TIMEOUT 20)
+    if(ANYPS5_ENABLE_ASAN)
+        set_tests_properties(guest_libressl3_mixed_evp PROPERTIES TIMEOUT 60)
+    endif()
 endif()
 
 target_sources(libSceLibreSsl3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/SignatureAlgorithms.cpp)
