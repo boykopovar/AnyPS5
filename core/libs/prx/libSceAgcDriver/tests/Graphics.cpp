@@ -20370,6 +20370,9 @@ void pipelineJournalTests(bool longPath = false, bool extended = false, bool pri
                 auto lock = journal;
                 lock += ".lock";
                 std::filesystem::remove(lock, error);
+                auto users = journal;
+                users += ".users";
+                std::filesystem::remove(users, error);
             }
             std::filesystem::remove_all(directory, error);
         }
