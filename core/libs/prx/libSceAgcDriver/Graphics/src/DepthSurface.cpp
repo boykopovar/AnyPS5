@@ -7166,7 +7166,34 @@ VkImageView DepthSurfaceView(const Context& context, const DepthTarget& target, 
     return DepthSurfaceViewWithStencilWriteIntent(context, target, depthWritten, stencilTested, true);
 }
 
-VkImageView DepthSurfaceViewWithStencilWriteIntent(const Context& context, const DepthTarget& target, bool depthWritten, bool stencilTested, bool stencilWritten, std::optional<std::uint8_t> overwrittenStencil) {
+namespace {
+
+bool dropOverwrittenUnits(const Context& context, const DepthTarget& target, const DepthSurface* surface) {
+    if (target.samples != 1u || !mirrorable(target)) return false;
+    const bool d16 = target.format == VK_FORMAT_D16_UNORM || target.format == VK_FORMAT_D16_UNORM_S8_UINT;
+    const auto begin = target.address;
+    const auto end = begin + DepthPlaneBytes(target, d16 ? 2u : 4u);
+    bool dropped = false;
+    for (const auto& other : surfaces()) {
+        if (other.get() == surface || other->context.device != context.device || !other->active->load(std::memory_order_acquire) || !other->AnyStale() || !mirrorable(other->target) || (other->pendingClear & VK_IMAGE_ASPECT_DEPTH_BIT) != 0u) continue;
+        auto units = other->StaleUnitsIn(other->MirrorBytes(), begin, end);
+        for (std::size_t unit = 0; unit < units.size(); ++unit) {
+            const auto unitBegin = other->target.address + unit * other->unitBytes;
+            if (units[unit] && (unitBegin < begin || std::min(unitBegin + other->unitBytes, other->target.address + other->MirrorBytes()) > end)) units[unit] = false;
+        }
+        if (!anyUnit(units)) continue;
+        const auto range = stalePlaneRange(*other);
+        other->ClearStale(units);
+        other->DropMirror();
+        if (!other->AnyStale()) forgetStaleRange(range);
+        dropped = true;
+    }
+    return dropped;
+}
+
+}
+
+VkImageView DepthSurfaceViewWithStencilWriteIntent(const Context& context, const DepthTarget& target, bool depthWritten, bool stencilTested, bool stencilWritten, std::optional<std::uint8_t> overwrittenStencil, bool overwrittenDepth) {
     if (target.layers != 1u) return layeredDepthView(context, target, depthWritten, stencilTested, stencilWritten);
     claimTargetPlanes(target);
     const bool nativeOwner = RoutesToNativeDepthOwner(target);
@@ -7214,6 +7241,7 @@ VkImageView DepthSurfaceViewWithStencilWriteIntent(const Context& context, const
         htileCleared |= savedClear;
         surface->replacedHtile = false;
     }
+    if (overwrittenDepth && dropOverwrittenUnits(context, target, surface)) htileCleared |= VK_IMAGE_ASPECT_DEPTH_BIT | (overwrittenStencil && target.stencilAddress != 0u ? VK_IMAGE_ASPECT_STENCIL_BIT : 0u);
     const bool created = surface == nullptr;
     if (!created) surface->ProveOverwrite();
     const bool retiled = retireOtherTilings(context, target);
