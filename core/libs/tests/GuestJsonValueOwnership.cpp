@@ -124,22 +124,28 @@ int main() {
                 "String assignment from an owned object key must copy text before releasing its tree");
         _ZN3sce4Json6Object8iteratorD1Ev(&iterator);
     }
+    enum class Operation { Assign, SetValue, SetCollection };
     for (bool object : {false, true}) {
-        for (bool assignment : {false, true}) {
+        for (auto operation : {Operation::Assign, Operation::SetValue, Operation::SetCollection}) {
             _ZN3sce4Json5Value5clearEv(&cross);
             const char* document = object ? "{\"child\":7,\"second\":8}" : "[7,8]";
             Require(_ZN3sce4Json6Parser5parseERNS0_5ValueEPKcm(&cross, document, std::strlen(document)) == 0, "Parse ancestor assignment source");
             auto* receiver = object ? const_cast<Value*>(_ZNK3sce4Json5ValueixEPKc(&cross, "child"))
                                     : const_cast<Value*>(&Front(cross));
+            const auto assign = [&] {
+                if (operation == Operation::Assign)
+                    Require(_ZN3sce4Json5ValueaSERKS1_(receiver, &cross) == receiver, "Assignment must return the receiver");
+                else if (operation == Operation::SetValue) _ZN3sce4Json5Value3setERKS1_(receiver, &cross);
+                else if (object) _ZN3sce4Json5Value3setERKNS0_6ObjectE(receiver, _ZNK3sce4Json5Value9getObjectEv(&cross));
+                else _ZN3sce4Json5Value3setERKNS0_5ArrayE(receiver, _ZNK3sce4Json5Value8getArrayEv(&cross));
+            };
             const auto priorFailures = snapshotFailures;
             allocator.vtable = SnapshotFailureVtable;
-            if (assignment) Require(_ZN3sce4Json5ValueaSERKS1_(receiver, &cross) == receiver, "Assignment must return the receiver");
-            else _ZN3sce4Json5Value3setERKS1_(receiver, &cross);
+            assign();
             allocator.vtable = JsonTest::AllocatorVtable;
             Require(snapshotFailures == priorFailures + 1 && receiver->payload == 7 && receiver->parent == &cross,
                     "A failure to snapshot the ancestor must preserve the receiver");
-            if (assignment) Require(_ZN3sce4Json5ValueaSERKS1_(receiver, &cross) == receiver, "Assignment must return the receiver");
-            else _ZN3sce4Json5Value3setERKS1_(receiver, &cross);
+            assign();
             const auto* originalChild = object ? _ZNK3sce4Json5ValueixEPKc(receiver, "child") : &Front(*receiver);
             const auto* originalSecond = object ? _ZNK3sce4Json5ValueixEPKc(receiver, "second") : _ZNK3sce4Json5ValueixEm(receiver, 1);
             Require(receiver->parent == &cross && originalChild->payload == 7 && originalChild->parent == receiver &&
@@ -147,6 +153,35 @@ int main() {
                     "Assignment into a descendant must copy the ancestor before converting the receiver");
         }
     }
+    Value seven{};
+    _ZN3sce4Json5ValueC1El(&seven, 7);
+    Value eight{};
+    _ZN3sce4Json5ValueC1El(&eight, 8);
+    Array loose{};
+    _ZN3sce4Json5ArrayC1Ev(&loose);
+    _ZN3sce4Json5Array9push_backERKNS0_5ValueE(&loose, &seven);
+    _ZN3sce4Json5Array9push_backERKNS0_5ValueE(&loose, &eight);
+    auto* looseElement = const_cast<Value*>(_ZNK3sce4Json5Array5frontEv(&loose));
+    _ZN3sce4Json5Value3setERKNS0_5ArrayE(looseElement, &loose);
+    Require(looseElement->type == TypeArray && Front(*looseElement).payload == 7 && _ZNK3sce4Json5ValueixEm(looseElement, 1)->payload == 8,
+            "Setting an element to its standalone array must copy the array before converting the element");
+    _ZN3sce4Json5ArrayD1Ev(&loose);
+    String firstKey{};
+    _ZN3sce4Json6StringC1EPKc(&firstKey, "child");
+    String secondKey{};
+    _ZN3sce4Json6StringC1EPKc(&secondKey, "second");
+    Object members{};
+    _ZN3sce4Json6ObjectC1Ev(&members);
+    auto* looseMember = _ZN3sce4Json6ObjectixERKNS0_6StringE(&members, &firstKey);
+    _ZN3sce4Json5Value3setEl(looseMember, 7);
+    _ZN3sce4Json5Value3setEl(_ZN3sce4Json6ObjectixERKNS0_6StringE(&members, &secondKey), 8);
+    _ZN3sce4Json5Value3setERKNS0_6ObjectE(looseMember, &members);
+    Require(looseMember->type == TypeObject && _ZNK3sce4Json5ValueixEPKc(looseMember, "child")->payload == 7 &&
+            _ZNK3sce4Json5ValueixEPKc(looseMember, "second")->payload == 8,
+            "Setting a member to its standalone object must copy the object before converting the member");
+    _ZN3sce4Json6ObjectD1Ev(&members);
+    _ZN3sce4Json6StringD1Ev(&firstKey);
+    _ZN3sce4Json6StringD1Ev(&secondKey);
     _ZN3sce4Json5ValueD1Ev(&cross);
     _ZN3sce4Json5Value4swapERS1_(&root, &text);
     Require(root.type == 5 && text.type == 6, "Swap must exchange payloads");
