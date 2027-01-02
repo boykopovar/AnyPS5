@@ -14,7 +14,13 @@ void Require(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL CreatePool(VkDevice, const VkDescriptorPoolCreateInfo*, const VkAllocationCallbacks*, VkDescriptorPool* pool) {
+std::uint32_t poolCreates = 0;
+std::uint32_t lastPoolMaxSets = 0;
+std::uint32_t layoutCreates = 0;
+
+VKAPI_ATTR VkResult VKAPI_CALL CreatePool(VkDevice, const VkDescriptorPoolCreateInfo* info, const VkAllocationCallbacks*, VkDescriptorPool* pool) {
+    ++poolCreates;
+    lastPoolMaxSets = info->maxSets;
     *pool = reinterpret_cast<VkDescriptorPool>(static_cast<std::uintptr_t>(0x100u));
     return VK_SUCCESS;
 }
@@ -25,6 +31,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateSampler(VkDevice, const VkSamplerCreateInfo
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL CreateLayout(VkDevice, const VkDescriptorSetLayoutCreateInfo*, const VkAllocationCallbacks*, VkDescriptorSetLayout* layout) {
+    ++layoutCreates;
     *layout = reinterpret_cast<VkDescriptorSetLayout>(static_cast<std::uintptr_t>(0x102u));
     return VK_SUCCESS;
 }
@@ -136,6 +143,48 @@ void CheckLayoutSupport(const Context& context) {
     Require(!DescriptorHeap::SupportsLayout(context, {8u, 16u, 8u}, VK_SHADER_STAGE_COMPUTE_BIT), "a heap layout the device does not support was accepted");
 }
 
+void CheckConstrainedViewLimits() {
+    auto context = MakeContext();
+    context.descriptorIndexingLimits.maxUpdateAfterBindDescriptorsInAllPools = 24u;
+    const auto poolsBeforeFailure = poolCreates;
+    bool rejected = false;
+    try {
+        DescriptorHeap heap(context, {8u, 8u, 8u});
+    } catch (const std::runtime_error&) {
+        rejected = true;
+    }
+    Require(rejected, "a 24-descriptor limit accepted a 25-descriptor view");
+    Require(poolCreates == poolsBeforeFailure, "a 24-descriptor limit created a pool before rejecting the heap");
+
+    context.descriptorIndexingLimits.maxUpdateAfterBindDescriptorsInAllPools = 49u;
+    DescriptorHeap heap(context, {8u, 8u, 8u});
+    Require(lastPoolMaxSets == 1u, "a 49-descriptor limit did not create exactly one view slot");
+    heap.Layout(VK_SHADER_STAGE_VERTEX_BIT);
+    rejected = false;
+    try {
+        heap.Layout(VK_SHADER_STAGE_FRAGMENT_BIT);
+    } catch (const std::runtime_error&) {
+        rejected = true;
+    }
+    Require(rejected, "a 49-descriptor limit accepted a second view");
+
+    context.descriptorIndexingLimits.maxUpdateAfterBindDescriptorsInAllPools = 50u;
+    const auto layoutsBeforeTwoViews = layoutCreates;
+    DescriptorHeap twoViewHeap(context, {8u, 8u, 8u});
+    Require(lastPoolMaxSets == 2u, "a 50-descriptor limit did not create exactly two view slots");
+    const auto* first = &twoViewHeap.Layout(VK_SHADER_STAGE_VERTEX_BIT);
+    twoViewHeap.Layout(VK_SHADER_STAGE_FRAGMENT_BIT);
+    Require(&twoViewHeap.Layout(VK_SHADER_STAGE_VERTEX_BIT) == first, "reusing a stage mask consumed another view");
+    rejected = false;
+    try {
+        twoViewHeap.Layout(VK_SHADER_STAGE_COMPUTE_BIT);
+    } catch (const std::runtime_error&) {
+        rejected = true;
+    }
+    Require(rejected, "a 50-descriptor limit accepted a third distinct view");
+    Require(layoutCreates == layoutsBeforeTwoViews + 2u, "a repeated or rejected stage mask created an extra layout");
+}
+
 }
 
 int main() {
@@ -146,6 +195,7 @@ int main() {
         CheckGrowthMessage(context);
         CheckViewMessage(context);
         CheckLayoutSupport(context);
+        CheckConstrainedViewLimits();
     } catch (const std::exception& error) {
         Refuse(__LINE__, error.what());
         return 1;
