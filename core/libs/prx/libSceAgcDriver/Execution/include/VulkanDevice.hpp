@@ -126,6 +126,7 @@ public:
     std::uint64_t JournalDeviceFingerprint() const;
     Graphics::ComputePipelineReplayStatus ReplayComputePipeline(const ShaderRecompiler::RecompileResult& shader, bool pushConstants, std::stop_token stop = {});
     bool HasComputePipeline(const ShaderRecompiler::RecompileResult& shader) const;
+    static bool AwaitHeldStore(const ShaderRecompiler::RecompileResult& shader, std::unique_lock<GuestMemory::GpuMutexType>& gpuLock);
     bool HasReadyComputePipeline(const ShaderRecompiler::RecompileResult& shader) const;
     enum class ColdIndirectResult : std::uint8_t { Empty, NonEmpty, Unreadable };
     ColdIndirectResult CheckColdIndirectArguments(std::uint64_t arguments, std::array<std::uint32_t, 3>& counts);

@@ -3054,6 +3054,12 @@ void SetWriteChangedIfHeldHookForTest(void (*hook)(std::uint64_t, std::size_t)) 
     writeChangedIfHeldHook.store(hook, std::memory_order_release);
 }
 
+std::atomic<void (*)(std::uint64_t, std::size_t, bool)> writeChangedHook{nullptr};
+
+void SetWriteChangedHookForTest(void (*hook)(std::uint64_t, std::size_t, bool)) {
+    writeChangedHook.store(hook, std::memory_order_release);
+}
+
 std::uint64_t WriteGeneration() {
     return Tracker().generation.load(std::memory_order_acquire);
 }
@@ -6073,20 +6079,16 @@ Compare CopyMapped(std::uint64_t address, std::span<std::byte> out) {
 #endif
 }
 
-void WriteChangedCommitted(std::uint64_t address, std::span<const std::byte> current, std::span<const std::byte> original, bool keepGuest) {
+void WriteChangedCommitted(std::uint64_t address, std::span<const std::byte> current, std::span<const std::byte> original) {
     require(current.size() == original.size(), "write-back snapshot sizes differ");
-    const auto store = [&](std::uint64_t to, std::span<const std::byte> bytes, std::span<const std::byte> before) {
-        if (keepGuest) WriteChangedKeepingGuest(to, bytes, before);
-        else WriteChanged(to, bytes, before);
-    };
     if (Accessible(reinterpret_cast<const void*>(address), current.size(), true)) {
-        store(address, current, original);
+        WriteChangedKeepingGuest(address, current, original);
         return;
     }
     for (const auto& [begin, end] : CommittedRanges(address, current.size(), true)) {
         const auto offset = static_cast<std::size_t>(begin - address);
         const auto length = static_cast<std::size_t>(end - begin);
-        store(begin, current.subspan(offset, length), original.subspan(offset, length));
+        WriteChangedKeepingGuest(begin, current.subspan(offset, length), original.subspan(offset, length));
     }
 }
 
@@ -6165,6 +6167,7 @@ static void writeChanged(std::uint64_t address, std::span<const std::byte> curre
             ++blockRuns;
             noted.emplace_back(begin, end);
         };
+        if (const auto hook = writeChangedHook.load(std::memory_order_acquire)) hook(address, size, false);
         std::size_t at = 0;
 #if defined(__x86_64__) || defined(_M_X64)
         bool masked = false;
@@ -6203,6 +6206,7 @@ static void writeChanged(std::uint64_t address, std::span<const std::byte> curre
         for (std::size_t index = 0; index < image.size(); ++index) {
             image[index] = current[index] != original[index] && !(keepGuest && image[index] != original[index]) ? current[index] : image[index];
         }
+        if (const auto hook = writeChangedHook.load(std::memory_order_acquire)) hook(address, size, true);
         return OwnStoreRanges{noted};
     });
     if (noted.empty() && ProofBreaksCounted()) proofBreakCounters().unchangedWriteBacks.Add();

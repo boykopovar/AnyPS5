@@ -1461,11 +1461,18 @@ struct PendingLookup {
     bool repackCopy = false;
 };
 
+GuestTextureResource depthBitsSurface(std::span<const std::uint32_t> words, GuestTextureResource resource) {
+    const auto width = words.size() >= 4 ? ShaderRecompiler::DepthBitsTextureWidth(words[1], words[3]) : 0u;
+    if (width == 32u) resource.format = static_cast<std::uint32_t>(ShaderRecompiler::IrBufferFormat::Format32Float);
+    if (width == 16u) resource.format = static_cast<std::uint32_t>(ShaderRecompiler::IrBufferFormat::Format16UNorm);
+    return resource;
+}
+
 PendingLookup pendingLookupSource(const Context& context, const GuestTextureResource& resource, std::uint64_t guestBytes, bool depthCompare, bool layerRows = false) {
     PendingLookup lookup;
     lookup.depthCopy = depthCompare && guestBytes >= DepthCopyMinBytes() && Texture::DepthCopyFormat(ResolveTextureFormat(resource.format)) != VK_FORMAT_UNDEFINED && resource.dimension != TextureDimension::k3D;
     lookup.srgbExpand = !depthCompare && SrgbExpandsToRgba8(context, resource.format);
-    lookup.source = StorageTexture::FindPending(resource.baseAddress, guestBytes);
+    lookup.source = StorageTexture::FindPending(resource.baseAddress, guestBytes, true);
     if (layerRows) lookup.source.reset();
     auto& source = lookup.source;
     const auto sampledFormat = resource.dimension == TextureDimension::k3D ? SampledTextureFormat(context, resource.format) : VK_FORMAT_UNDEFINED;
@@ -1524,19 +1531,7 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
         logLookup({depth.get(), resource, 0, DccKeys::Uncompressed, 0, nullptr, true});
         return depth;
     }
-    const auto depthBitsWidth = words.size() >= 4 ? ShaderRecompiler::DepthBitsTextureWidth(words[1], words[3]) : 0u;
-    constexpr auto float32 = static_cast<std::uint32_t>(ShaderRecompiler::IrBufferFormat::Format32Float);
-    if (depthBitsWidth == 32u && resource.format != float32) {
-        auto bits = resource;
-        bits.format = float32;
-        return cachedTexture(context, words, bits, components, guestBytes, depthCompare, VK_IMAGE_VIEW_TYPE_2D, layerRows, tableViewClamp, unormView);
-    }
-    constexpr auto unorm16 = static_cast<std::uint32_t>(ShaderRecompiler::IrBufferFormat::Format16UNorm);
-    if (depthBitsWidth == 16u && resource.format != unorm16) {
-        auto normalized = resource;
-        normalized.format = unorm16;
-        return cachedTexture(context, words, normalized, components, guestBytes, depthCompare, VK_IMAGE_VIEW_TYPE_2D, layerRows, tableViewClamp, unormView);
-    }
+    if (const auto bits = depthBitsSurface(words, resource); bits.format != resource.format) return cachedTexture(context, words, bits, components, guestBytes, depthCompare, VK_IMAGE_VIEW_TYPE_2D, layerRows, tableViewClamp, unormView);
     const auto viewedWindow = [&] {
         const auto window = ViewedArrayWindow(resource, false);
         if (window.baseAddress != resource.baseAddress || resource.dccAddress == 0) return window;
@@ -2851,6 +2846,40 @@ std::shared_ptr<Texture> CachedTableTexture(const Context& context, std::span<co
 
 bool PendingSourceServesSample(const Context& context, const StorageTexture& source, const GuestTextureResource& resource, std::uint64_t guestBytes, bool depthCompare) {
     return pendingLookupSource(context, resource, guestBytes, depthCompare).source.get() == &source;
+}
+
+bool StorageViewUsesImage(const Context& context, const StorageTexture& image, const GuestTextureResource& requested) {
+    if (!image.Cached() || requested.dimension == TextureDimension::k2DMsaa || requested.depthOrLastArray >= context.limits.maxImageArrayLayers || !StorageFormatAvailable(context, requested.format)) return false;
+    if (DepthSurfaceAt(requested.baseAddress) || Depth16SurfaceAt(requested.baseAddress)) return false;
+    const auto resource = StorageSurface(context, storageViewWindow(context, requested));
+    return SurfaceKey(context, image.Descriptor()) == SurfaceKey(context, resource) && StorageImageServesMetadata(image, resource);
+}
+
+static bool ViewsAnOlderImage(const StorageTexture& image) {
+    std::vector<std::shared_ptr<StorageTexture>> viewed;
+    {
+        auto& cache = Textures();
+        std::lock_guard lock(cache.mutex);
+        for (const auto& [source, entry] : cache.views) {
+            if (source != &image && entry->address == image.Descriptor().baseAddress) viewed.push_back(entry->source);
+        }
+    }
+    return std::ranges::any_of(viewed, [&](const auto& source) { return source->IsPendingAlias(image); });
+}
+
+std::optional<GuestTextureResource> SampledViewSurface(std::span<const std::uint32_t> words, std::optional<ShaderRecompiler::DescriptorImageShape> shape) {
+    std::array<std::uint32_t, 8> narrowed{};
+    const auto bound = firstLayerWords(words, shape, narrowed, false);
+    if (IsNullSampledTextureResource(bound)) return std::nullopt;
+    return depthBitsSurface(bound, DecodeTextureResource(bound));
+}
+
+bool SampledViewUsesImage(const Context& context, const StorageTexture& image, const GuestTextureResource& requested, std::uint64_t guestBytes, bool depthCompare) {
+    if (requested.dimension == TextureDimension::k2DMsaa || requested.dimension == TextureDimension::k1DArray || requested.fmaskCmaskAddress != 0u || requested.depthOrLastArray >= context.limits.maxImageArrayLayers) return false;
+    if (DepthSurfaceAt(requested.baseAddress) || Depth16SurfaceAt(requested.baseAddress) || ViewedArrayWindow(requested, true).baseAddress != requested.baseAddress) return false;
+    if (requested.dccAddress != 0 && TextureClearKeys(requested, guestBytes) != DccKeys::Uncompressed) return false;
+    const auto residency = depthCompare || SrgbExpandsToRgba8(context, requested.format) ? std::nullopt : MinLodResidentLevels(requested);
+    return PendingSourceServesSample(context, image, requested, residency.has_value() ? std::min(residency->bytes, guestBytes) : guestBytes, depthCompare) && !ViewsAnOlderImage(image);
 }
 
 bool SampledTexturesShareEntry(std::span<const std::uint32_t> first, std::span<const std::uint32_t> second) {
@@ -5721,7 +5750,7 @@ bool ShaderResources::fastRevalidateEach() {
         // A view made under fast-clear keys stays one only while its image still has results pending
         // over the surface (the lookup prefers them to the clear); once they are flushed the clear
         // the image cannot see wins and the lookup makes a snapshot (cachedTexture's hit rule).
-        if (surface.source != nullptr && surface.keys != DccKeys::Uncompressed && StorageTexture::FindPending(address, surface.bytes).get() != surface.source) return false;
+        if (surface.source != nullptr && surface.keys != DccKeys::Uncompressed && StorageTexture::FindPending(address, surface.bytes, true).get() != surface.source) return false;
     }
     for (std::size_t i = 0; i < storageTextures.size(); ++i) {
         if (storageTextures[i] != nullptr && (i >= storageKeys.size() || (storageKeys[i].dccAddress != 0 && storageKeys[i].dccAddress != storageTextures[i]->Descriptor().dccAddress) || !StorageImageServesKeys(*storageTextures[i], storageKeys[i]))) return false;
@@ -8503,7 +8532,7 @@ std::shared_ptr<Texture> ShaderResources::fastTexture(ImageRecord& record) {
         if (record.resource.dccAddress != 0 && IsDccClear(record.source->FilledKeys())) return nullptr;
         // Under fast-clear keys the view holds only while its image's results are still pending over
         // the surface; flushed, the clear the image cannot see makes the lookup take a snapshot.
-        if (keys != DccKeys::Uncompressed && StorageTexture::FindPending(address, record.guestBytes) != record.source) return nullptr;
+        if (keys != DccKeys::Uncompressed && StorageTexture::FindPending(address, record.guestBytes, true) != record.source) return nullptr;
     } else if ((keys == DccKeys::Uncompressed || keys == DccKeys::ClearSingle) && !GuestMemory::UnchangedSince(address, bytes, record.entryGeneration)) {
         return nullptr;
     }
