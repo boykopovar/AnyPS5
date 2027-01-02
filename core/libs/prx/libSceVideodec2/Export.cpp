@@ -426,7 +426,9 @@ bool TilesAsAvcc(const std::uint8_t* data, std::size_t size) {
 }
 
 bool StartsWithStartCode(const std::uint8_t* data, std::size_t size) {
-    return size >= 3 && data[0] == 0 && data[1] == 0 && (data[2] == 1 || (size >= 4 && data[2] == 0 && data[3] == 1));
+    std::size_t zeros = 0;
+    while (zeros < size && data[zeros] == 0) ++zeros;
+    return zeros >= 2 && zeros < size && data[zeros] == 1;
 }
 
 AVPacket* AcquirePacket(Decoder& decoder, const char* message) {

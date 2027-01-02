@@ -678,6 +678,16 @@ void decodeInOrder(const std::vector<std::vector<std::uint8_t>>& units) {
     check(sceVideodec2DeleteDecoder_nid_postfix(handle) == 0, "delete failed");
 }
 
+void testAnnexBLeadingZeros() {
+    auto avc = accessUnits(false);
+    avc.front().insert(avc.front().begin(), 0);
+    decodeInOrder(avc);
+
+    auto hevc = hevcUnits(HevcStream.data(), HevcStream.size());
+    hevc.front().insert(hevc.front().begin(), 5, 0);
+    testClip(CodecHevc, 1, hevc, HevcHashes);
+}
+
 bool readsAsOneLengthPrefix(const std::vector<std::uint8_t>& unit) {
     const std::size_t length = (static_cast<std::size_t>(unit[0]) << 24u) | (static_cast<std::size_t>(unit[1]) << 16u) | (static_cast<std::size_t>(unit[2]) << 8u) | unit[3];
     return length + 4 == unit.size();
@@ -1509,6 +1519,7 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::strcmp(argv[1], "--ps4-process") == 0) {
             writePs4ParamSfo();
             testPs4Pitch();
+            testAnnexBLeadingZeros();
             std::puts("Videodec2 PS4 process tests passed");
             return 0;
         }
@@ -1516,6 +1527,7 @@ int main(int argc, char** argv) {
         testFailures();
         testDecode(false);
         testDecode(true);
+        testAnnexBLeadingZeros();
         testLengthPrefixLooksLikeStartCode();
         testStartCodeLooksLikeLengthPrefix();
         testDecode(false, true);
