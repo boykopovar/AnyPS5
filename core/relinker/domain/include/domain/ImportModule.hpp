@@ -27,6 +27,7 @@ inline std::string NeededLibraryName(std::string name) {
     if (!suffix.empty() && suffix != ".prx") name.replace(name.size() - suffix.size(), suffix.size(), ".prx");
     if (name == "libSceGnmDriver_padebug.prx") name = "libSceGnmDriver.prx";
     if (name == "libSceSsl2.prx") name = "libSceSsl.prx";
+    if (name == "libSceUsbd.so") name = "libSceUsbd.prx";
     return name;
 }
 
@@ -35,6 +36,7 @@ inline bool GuestLibcFallback(const GuestRuntime& guest, const std::string& symb
 }
 
 inline std::string ImportModuleName(std::string name) {
+    if (name == "libSceUsbd.so") name = NeededLibraryName(std::move(name));
     name.resize(name.size() - ModuleSuffix(name).size());
     if (name.ends_with("-module")) name.resize(name.size() - 7);
     std::replace(name.begin(), name.end(), '.', '_');
@@ -71,6 +73,7 @@ inline std::string ImportModule(const std::string& symbol, const std::map<std::u
     std::span<const std::string> dependencies = {}, const std::set<std::uint64_t>& ownModules = {}) {
     auto name = DeclaredImportModule(symbol, modules, ownModules);
     if (name.empty()) return {};
+    if (name == "libSceUsbd.so") name = NeededLibraryName(std::move(name));
     if (ModuleSuffix(name).empty()) name += ".prx";
     if (std::find(dependencies.begin(), dependencies.end(), name) != dependencies.end()) return name;
     const auto normalized = ImportModuleName(name);

@@ -63,5 +63,14 @@ int main() {
     const std::array<std::string, 2> sslBoth{"libSceSsl2.prx", "libSceSsl.prx"};
     if (Domain::ImportModule("nid#A#B", ssl, ssl2) != ssl2[0]) return 97;
     if (Domain::ImportModule("nid#A#B", ssl, sslBoth) != sslBoth[1]) return 98;
+    if (Domain::NeededLibraryName("libSceUsbd.so") != "libSceUsbd.prx") return 99;
+    if (Domain::NeededLibraryName("plugin.so") != "plugin.so") return 100;
+    const std::array<std::string, 1> usbdSo{"libSceUsbd.so"};
+    const std::array<std::string, 1> usbdPrx{"libSceUsbd.prx"};
+    for (const auto* name : {"libSceUsbd", "libSceUsbd.so", "libSceUsbd.prx"}) {
+        const std::map<std::uint64_t, std::string> usbd{{1, name}};
+        if (Domain::ImportModule("nid#A#B", usbd, usbdSo) != usbdSo[0]) return 101;
+        if (Domain::ImportModule("nid#A#B", usbd, usbdPrx) != usbdPrx[0]) return 102;
+    }
     std::cout << "module mapping checks passed\n";
 }
