@@ -1,3 +1,4 @@
+#include "prx/libSceNKWebKit/src/HtmlFormOwner.hpp"
 #include "prx/libSceNKWebKit/src/WtfAtomString.hpp"
 #include "prx/libSceNKWebKit/tests/HtmlTreeDescription.hpp"
 #include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
@@ -821,6 +822,40 @@ void TestParserOnThreads() {
     Require(ParseWhole(Input) == expected);
 }
 
+struct DocumentAfterTheTables {
+    ~DocumentAfterTheTables() {
+        if (!document) return;
+        const auto& observers = Dom::FormIdObserversOf(*document);
+        const WtfAbi::StringImpl* id = Dom::AttributeValue(*button, Dom::NodeName::formAttr);
+        Require(Dom::ElementNameOf(*form) == Dom::ElementName::HTML_form && Dom::IsFormAssociated(*button));
+        Require(Dom::FormOwnerOf(*button) == form && Dom::ElementById(document->scope, *id) == form && observers.size() == 1);
+        Dom::ParserRemoveChild(*form->parentNode, *form);
+        Require(!Dom::FormOwnerOf(*button) && !Dom::ElementById(document->scope, *id));
+        Dom::ParserRemoveChild(*button->parentNode, *button);
+        Require(observers.empty());
+        document = nullptr;
+        *isReleased = true;
+    }
+
+    Dom::Ref<Dom::Document> document;
+    Dom::Element* form = nullptr;
+    Dom::Element* button = nullptr;
+    bool* isReleased = nullptr;
+};
+
+void TestDocumentAfterTheTables() {
+    bool isReleased = false;
+    std::thread([&] {
+        auto& last = HostThreadLocal<DocumentAfterTheTables, DocumentAfterTheTables>();
+        static_cast<void>(HostThreadLocal<ThreadExitMemory, ThreadExitMemory>());
+        last.document = Html::ParseDocument(u"<base href=u><form id=f><input name=a></form><button form=f></button>", false);
+        last.form = Dom::As<Dom::Element>(Dom::BodyOf(*last.document)->firstChild);
+        last.button = Dom::As<Dom::Element>(last.form->next);
+        last.isReleased = &isReleased;
+    }).join();
+    Require(isReleased);
+}
+
 }
 
 int main() {
@@ -839,6 +874,7 @@ int main() {
         TestSpecialElements();
         TestTextDocuments();
         TestParserOnThreads();
+        TestDocumentAfterTheTables();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "unexpected exception: %s\n", error.what());
         return 1;
