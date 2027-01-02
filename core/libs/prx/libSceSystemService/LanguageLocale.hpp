@@ -169,6 +169,8 @@ inline constexpr Row ChineseRows[] = {
     {"cmn", "", "MO", ChineseTraditional},
     {"yue", "", "", ChineseTraditional},
     {"yue", "Hans", "", ChineseSimplified},
+    {"yue", "Hant", "", ChineseTraditional},
+    {"yue", "", "CN", ChineseSimplified},
 };
 
 inline constexpr Row JapaneseKoreanRows[] = {
