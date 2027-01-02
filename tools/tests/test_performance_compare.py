@@ -1118,6 +1118,52 @@ class FrameIntervalSummaryTests(unittest.TestCase):
                     warning = f"warning: {path}:7: skipped unterminated frame timing record\n"
                     self.assertEqual(errors.getvalue(), warning if tail else "")
 
+    def test_interval_validation_reports_physical_line_and_index(self):
+        cases = (
+            ("\n\n16\n-1\n", 4, "interval[1] must be finite and positive"),
+            ('\n\n{"ms":16}\n{"ms":false}\n', 4, "interval[1] must be a number"),
+            ("16\f0\n", 1, "interval[1] must be finite and positive"),
+            ('{"ms":16}\n{"ms":' + '9' * 400 + '}\n', 2, "interval[1] must be finite and positive"),
+            ('{"ms":16}\u2028{"ms":false}\n', 1, "interval[1] must be a number"),
+            ("[\n16,\n0\n]", None, "interval[1] must be finite and positive"),
+            ('{"frame_ms":{"each":[0,-1]}}', None,
+             "interval[1] must be finite and non-negative"),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "intervals.log"
+            for text, line, message in cases:
+                with self.subTest(text=text):
+                    path.write_bytes(text.encode("utf-8"))
+                    with self.assertRaises(ValueError) as raised:
+                        performance_compare.load_frame_intervals(path)
+                    location = f"{path}:{line}" if line is not None else str(path)
+                    self.assertEqual(str(raised.exception), f"{location}: {message}")
+
+            path.write_bytes(b'{"frame_ms":{"each":[0,16]}}')
+            self.assertEqual(performance_compare.load_frame_intervals(path), [0.0, 16.0])
+
+    def test_row_separators_do_not_advance_physical_line_numbers(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "intervals.log"
+            for separator in ("\f", "\u0085", "\u2028", "\u2029"):
+                with self.subTest(separator=separator):
+                    path.write_bytes(f"{separator}16\nbad\n".encode("utf-8"))
+                    with self.assertRaises(ValueError) as raised:
+                        performance_compare.load_frame_intervals(path)
+                    self.assertEqual(str(raised.exception), f"{path}:2: invalid number 'bad'")
+
+                    text = (f'{{"ms":16}}{separator}{{"ms":17}}\r\n'
+                            "[FrameTiming] flip_interval_ms=1")
+                    path.write_bytes(text.encode("utf-8"))
+                    errors = io.StringIO()
+                    with patch("sys.stderr", errors):
+                        self.assertEqual(performance_compare.load_frame_intervals(path),
+                                         [16.0, 17.0])
+                    self.assertEqual(
+                        errors.getvalue(),
+                        f"warning: {path}:2: skipped unterminated frame timing record\n",
+                    )
+
     def test_invalid_frame_intervals_rejected(self):
         with tempfile.TemporaryDirectory() as directory:
             empty_path = Path(directory) / "empty.txt"
