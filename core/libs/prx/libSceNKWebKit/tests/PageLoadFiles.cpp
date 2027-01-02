@@ -115,6 +115,15 @@ void TestReloadsAndListItems() {
     server->TakeRequests();
     requireFiles(scene.RunURL("files.html"));
     requireFiles(scene.Reload());
+    for (const auto reload : {&WKPageReload, &WKPageReloadFromOrigin}) {
+        reload(scene.page);
+        RequirePart(scene.Wait(), "\nfinish");
+        const auto requests = server->TakeRequests();
+        const bool asksServer = Program() >= ProgramSdk::Sdk900 && reload == &WKPageReloadFromOrigin;
+        for (const char* name : {"a.png", "b.css"}) {
+            for (const char* header : {"Pragma", "Cache-Control"}) RequireText(HeaderOf(requests, name, header), asksServer ? "no-cache" : "none");
+        }
+    }
 
     server->Serve("a.png", {Never(), ImageOf()});
     WKPageReload(scene.page);
