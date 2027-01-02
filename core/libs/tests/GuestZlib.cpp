@@ -21,12 +21,6 @@ static void Require(bool value, const std::source_location& location = std::sour
     std::abort();
 }
 
-template<typename TAction>
-static void RequireThrows(TAction action) {
-    try { action(); } catch (const std::runtime_error&) { return; }
-    std::abort();
-}
-
 static std::uint32_t Adler32(const std::uint8_t* data, std::size_t length) {
     std::uint32_t s1 = 1, s2 = 0;
     for (std::size_t i = 0; i < length; ++i) {
@@ -348,7 +342,17 @@ int main() {
     Require(interrupted);
     Require(sceZlibGetResult(id, &produced, &status) == static_cast<std::int32_t>(0x81120032));
     std::array<std::uint8_t, 65536> scratch{};
-    RequireThrows([&] { sceZlibInitialize(scratch.data(), scratch.size()); });
+    scratch.fill(0x5a);
+    Require(sceZlibInitialize(scratch.data(), scratch.size()) == 0);
+    Require(sceZlibInitialize(scratch.data(), scratch.size()) == static_cast<std::int32_t>(0x81120033));
+    std::memset(output, 0, 8192);
+    Require(sceZlibInflate(compressed.data(), compressed.size(), output, 8192, &id) == 0);
+    Require(sceZlibWaitForDone(&completed, nullptr) == 0 && completed == id);
+    Require(sceZlibGetResult(id, &produced, &status) == 0 && status == 0 && produced == expectedLength);
+    for (std::uint32_t offset = 0; offset < produced; offset += sizeof(text) - 1)
+        Require(std::memcmp(output + offset, text, sizeof(text) - 1) == 0);
+    Require(sceZlibFinalize() == 0);
+    Require(std::all_of(scratch.begin(), scratch.end(), [](std::uint8_t byte) { return byte == 0x5a; }));
     Require(sceZlibInitialize(nullptr, 0) == 0);
     Require(sceZlibInflate(compressed.data(), compressed.size(), output, 65536, &id) == 0);
     Require(sceZlibFinalize() == 0);
