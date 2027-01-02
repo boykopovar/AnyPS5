@@ -360,7 +360,11 @@ private:
 };
 
 Resolver& Dns() {
+#ifdef _WIN32
+    static auto& resolver = *new Resolver;
+#else
     static Resolver resolver;
+#endif
     return resolver;
 }
 

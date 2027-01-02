@@ -330,7 +330,11 @@ void UserServiceSetUserConnected_nid_postfix(int userIndex, bool connected) {
         eventQueue.erase(pending);
     }
     if (!eventCallbacks.empty()) {
+#ifdef _WIN32
+        static auto& dispatcher = *new EventDispatcher;
+#else
         static EventDispatcher dispatcher;
+#endif
         dispatcher.Enqueue({eventCallbacks, {eventType, userId}});
     }
 }
