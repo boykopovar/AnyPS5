@@ -85,7 +85,7 @@ On Windows, a relinked app run with `APS5_MIMALLOC` set (to any value) allocates
 
 ## macOS and Linux allocator
 
-On macOS and Linux, a relinked app run with `APS5_MIMALLOC` enabled (any nonempty value other than `0`, `false`, `off` or `no`, ignoring case for the words) allocates through [mimalloc](../../3rdparty/mimalloc) instead of the system allocator: its libraries, the C and C++ runtime and the system libraries and frameworks they call, the Vulkan driver among them. Unset, empty, or one of those disabled values keeps the system allocator.
+On macOS and Linux, a relinked app run with `APS5_MIMALLOC` enabled (any nonempty value other than `0`, `false`, `off` or `no`, ignoring case for the words) allocates through [mimalloc](../../3rdparty/mimalloc) instead of the system allocator: its libraries, the C and C++ runtime and the system libraries and frameworks they call, the Vulkan driver among them. With the variable unset, empty or set to one of those disabled values the app does not restart, so it keeps the system allocator unless it was started with mimalloc already preloaded, as a process started by a restarted title is.
 
 - The build copies `libmimalloc.dylib` (macOS) or `libmimalloc.so` (Linux) beside the libraries ([`core/libs/CMakeLists.txt`](../../core/libs/CMakeLists.txt)). It keeps mimalloc's defaults: it interposes the C allocation functions and `operator new` and `operator delete`, on macOS also the default malloc zone and on Linux also glibc's `__libc_malloc` family. As on Windows, `mi_free` checks the pointers it gets.
   - On Linux, glibc's `malloc_trim`, which the shader registry calls, then has nothing to trim; mimalloc returns freed memory to the system itself.
