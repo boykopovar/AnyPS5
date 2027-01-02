@@ -107,7 +107,7 @@ After writing `anyps5-report.json`, the runtime tries to write `anyps5-recipe.js
 
 When the report is on and `APS5_PAD_RECORD` is not set, the runtime keeps every change of the buttons, sticks and analog triggers the app reads from controller port 0, whatever it came from (a controller, the keyboard, a pad script or `APS5_PAD_INPUT_FILE`), and writes it as `anyps5-pad.txt` beside the report, in the format `APS5_PAD_RECORD` writes. Start the app with `APS5_PAD_REPLAY=anyps5-pad.txt` to press the same buttons at the same times from its first read of the controller. The file holds at most 4 MiB; the changes after that are left out, and the replay holds the last state kept. A run in which the app never read the controller writes no file, and an older `anyps5-pad.txt` in the folder is removed, so the file beside a report is always from that run. A run that ends without writing its report, such as a crash, writes no input file either.
 
-Values pass through the same text filter as the report, so a path or a user name shows as `[redacted]`. A variable whose name contains `TOKEN`, `KEY`, `PASSWORD` or `SECRET` is never written, whatever its value. If writing the recipe fails, the report is still available.
+Values pass through the same text filter as the report, so a path or a user name shows as `[redacted]`. A variable whose name contains `TOKEN`, `KEY`, `PASSWORD`, `PASSCODE`, `SECRET`, `CREDENTIAL`, `COOKIE`, `AUTH`, `SESSION`, `LOGIN` or `SERIAL` is never written, whatever its value. If writing the recipe fails, the report is still available.
 
 ## Stop
 
@@ -172,7 +172,7 @@ Check `coverage.milestones` before interpreting a zero in `run.framesPresented`.
 - `coverage` says which sections the runtime collected for this run. A list can be empty because nothing happened or because this build doesn't collect it. With a section's coverage off, don't read its empty list as "nothing missing".
 - `truncated` counts the entries dropped from each capped list, so a capped list never looks complete.
 
-Lists are sorted by count, highest first. They hold at most 200 entries (`missing.functions`, `shaders.unsupported`) or 100 (`imageFormats`, `descriptors`); strings are at most 300 characters. The whole file is at most 65,536 bytes of UTF-8. If it would be larger, the runtime removes the last entry from the list with the most entries and increments that list's `truncated` count. This repeats until the report fits. If it still exceeds the limit with empty lists, the runtime does not write the report.
+Lists are sorted by count, highest first. They hold at most 200 entries (`missing.functions`, `shaders.unsupported`) or 100 (`imageFormats`, `descriptors`, `graphics.warnings`); strings are at most 300 characters. The whole file is at most 65,536 bytes of UTF-8. If it would be larger, the runtime removes the last entry from the longest of the four lists with a `truncated` count (`missing.functions`, `shaders.unsupported`, `imageFormats`, `descriptors`) and increments that list's `truncated` count. This repeats until the report fits. If it still exceeds the limit with empty lists, the runtime does not write the report.
 
 ## Privacy
 
