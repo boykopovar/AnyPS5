@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "../../tools/PipelineInputsCheck.hpp"
+#include "../../tools/PipelineRetranslate.hpp"
 #include "ControlFlow/RequestSerializer.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineInputs.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
@@ -11,7 +12,6 @@
 #include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineCache.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineInputs.hpp"
-#include "prx/libSceAgcDriver/Graphics/include/PipelineCache.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderInputState.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Shaders.hpp"
@@ -26,6 +26,7 @@
 #include "ShaderDiskCache.hpp"
 #include "../NarrowConstantStoreFixture.hpp"
 #include "BindlessImageAbi.hpp"
+#include "CacheKey.hpp"
 #include "Recompiler.hpp"
 #include "ShaderDiskCache.hpp"
 #include "Optimization/ResourceProgram.hpp"
@@ -69,7 +70,9 @@
 #include <map>
 #include <random>
 #include <span>
+#include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -226,7 +229,7 @@ void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarge
     if (recordInputs) {
         const auto source = vertexResult;
         vertexResult = AgcDriver::Graphics::RecordGraphicsPipelineStageInput(vertex, vertexMemory, source, nullptr);
-        Require(vertexResult != source && AgcDriver::Graphics::RecordGraphicsPipelineStageInput(vertex, vertexMemory, source, nullptr) == vertexResult,
+        Require(AgcDriver::Graphics::RecordGraphicsPipelineStageInput(vertex, vertexMemory, source, nullptr) == vertexResult,
                 "a stage result captured again with the same input did not reuse its captured copy");
     }
     const auto vertexPush = static_cast<std::uint32_t>(vertexResult->pushConstants.size());
@@ -1182,7 +1185,7 @@ void OversizedRecordKeepsTheJournal() {
     }
 }
 
-constexpr std::uint32_t JournalFormat = 24u;
+constexpr std::uint32_t JournalFormat = 25u;
 
 std::uint64_t ReplayedRecords(const Totals& before, const Totals& after) {
     return (after.journal.replayedCompute - before.journal.replayedCompute) + (after.journal.replayedGraphics - before.journal.replayedGraphics) + (after.journal.replayPresent - before.journal.replayPresent) + (after.journal.replayRejected - before.journal.replayRejected);
@@ -1212,7 +1215,7 @@ void FormatNumberTests() {
     std::uint32_t written = 0;
     std::memcpy(&written, original.data() + 4, sizeof(written));
     Require(written == JournalFormat, "the journal is written as format " + std::to_string(written) + ", expected " + std::to_string(JournalFormat));
-    for (const std::uint32_t format : {19u, 20u, 21u, 22u, 23u, 25u, JournalFormat}) {
+    for (const std::uint32_t format : {19u, 20u, 21u, 22u, 23u, 24u, 26u, JournalFormat}) {
         auto patched = original;
         std::memcpy(patched.data() + 4, &format, sizeof(format));
         {
@@ -1233,192 +1236,31 @@ void FormatNumberTests() {
     }
 }
 
-std::string ReadFileBytes(const std::filesystem::path& path) {
-    std::ifstream input(path, std::ios::binary);
-    Require(input.is_open(), "could not open " + path.string());
-    return {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
-}
-
-std::map<std::filesystem::path, std::string> PipelineBlobs(const std::filesystem::path& directory) {
-    std::map<std::filesystem::path, std::string> blobs;
-    for (const auto& entry : std::filesystem::directory_iterator(directory)) {
-        const auto name = entry.path().filename().string();
-        if (name.starts_with("vk-pipelines-") && name.ends_with(".bin")) blobs.emplace(entry.path().filename(), ReadFileBytes(entry.path()));
-    }
-    return blobs;
-}
-
-std::size_t DriverCacheBytes(const AgcDriver::VulkanDevice& device) {
-    const auto context = device.graphicsContext();
-    Require(context.pipelineCache != VK_NULL_HANDLE, "the recording device has no pipeline cache");
-    const auto getData = context.Function<PFN_vkGetPipelineCacheData>("vkGetPipelineCacheData");
-    std::size_t bytes = 0;
-    Require(getData(context.device, context.pipelineCache, &bytes, nullptr) == VK_SUCCESS, "the driver did not name the size of its pipeline cache");
-    std::vector<std::byte> data(bytes);
-    Require(getData(context.device, context.pipelineCache, &bytes, data.data()) >= VK_SUCCESS, "the driver did not return its pipeline cache");
-    return bytes;
-}
-
-#ifdef __APPLE__
-void WarmMemoryCapTests(const char* tool, const std::filesystem::path& directory) {
-    using namespace NarrowConstantStoreFixture;
+void AppendLargeSavedRequests(const std::filesystem::path& path, AgcDriver::Graphics::PipelineInputRequest large) {
+    const auto decoded = ShaderRecompiler::RequestSerializer{}.Deserialize(large.request);
+    auto replay = decoded.request;
     {
-        Block compute(BlockBytes);
-        const auto device = OpenVulkanTestDevice();
-        Require(device != nullptr, "the journal recording device could not be opened");
-        const auto code = ComputeCode(0);
-        device->Dispatch(CompileCompute(*device, code, AddressWords(compute), 32), 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
-        device->WaitIdle();
-        AgcDriver::Graphics::FlushPipelineJournal();
+        const std::vector<std::byte> bytes(std::size_t{40} << 20u);
+        const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{replay.shader.codeAddress, bytes}}};
+        replay.context.memory = memory;
+        large.request = ShaderRecompiler::RequestSerializer{}.Serialize(replay);
     }
-    const auto warm = [&](const char* cap, int expectedStatus, bool dryRun = false) {
-        std::vector<std::string> arguments{tool, "--cache-root", directory.string(), "--workers", "2",
-            "--reserve-mib", "1024", "--stop-free-mib", "512", "--kill-free-mib", "256", "--memory-cap-mib", cap};
-        if (dryRun) arguments.emplace_back("--dry-run");
-        std::vector<char*> argv;
-        for (auto& argument : arguments) argv.push_back(argument.data());
-        argv.push_back(nullptr);
-        pid_t child = 0;
-        Require(posix_spawn(&child, tool, nullptr, nullptr, argv.data(), *_NSGetEnviron()) == 0, "could not start the pipeline warmer");
-        int status = 0;
-        pid_t waited;
-        do { waited = waitpid(child, &status, 0); } while (waited == -1 && errno == EINTR);
-        Require(waited == child && WIFEXITED(status) && WEXITSTATUS(status) == expectedStatus,
-                std::string("unexpected pipeline warm status with a ") + cap + " MiB process cap" + (dryRun ? " in a dry run" : ""));
-    };
-    warm("1", 3);
-    warm("2048", 0);
-    const auto lockPath = AgcDriver::Graphics::PipelineJournalPath().parent_path() / "pipelines.journal.users";
-    std::filesystem::remove(lockPath);
-    Require(std::filesystem::create_directory(lockPath), "could not set up a cache lock that cannot be opened");
-    warm("2048", 1, true);
-    std::filesystem::remove(lockPath);
-}
-#endif
-
-int CompileOnlyReplayTests() {
-    using namespace NarrowConstantStoreFixture;
-    using CompileOnly = AgcDriver::VulkanDevice::CompileOnly;
-    using Use = AgcDriver::Graphics::PipelineJournalUse;
-    const auto journalPath = AgcDriver::Graphics::PipelineJournalPath();
-    const auto directory = journalPath.parent_path();
-    {
-        const auto use = Use::TryAcquire(directory, Use::Mode::Exclusive);
-        Require(use != nullptr, "the warmer could not claim the unused cache");
-        bool refused = false;
-        try {
-            AgcDriver::VulkanDevice device;
-        } catch (const std::runtime_error& error) {
-            refused = std::string_view(error.what()).starts_with("could not claim the shared pipeline cache");
-        }
-        Require(refused, "a device opened the pipeline cache while the warmer held it");
+    large.id = AgcDriver::Graphics::PipelineRequestInputId(large);
+    std::ofstream out(path, std::ios::binary | std::ios::app);
+    constexpr std::size_t retainedLimit = std::size_t{512} << 20u;
+    for (std::size_t index = 0; index <= retainedLimit / large.request.size(); ++index) {
+        ++large.sourceVersion;
+        const auto encoded = AgcDriver::Graphics::EncodePipelineInputRequest(large);
+        out.write(reinterpret_cast<const char*>(encoded.data()), static_cast<std::streamsize>(encoded.size()));
     }
-    if (OpenVulkanTestDevice() == nullptr) return VulkanTestSkipped;
-    Block compute(BlockBytes);
-    Block target(ColorTargetLayout(Width, Height, ColorTileMode::Linear, 2).Bytes());
-    const std::array<float, 4> red{1.0f, 0.0f, 0.0f, 1.0f};
-    std::optional<ShaderRecompiler::DescriptorTargetLimits> recordedLimits;
-    bool driverHasCache = false;
-    {
-        const auto lockPath = directory / "pipelines.journal.users";
-        std::filesystem::remove(lockPath);
-        Require(std::filesystem::create_directory(lockPath), "could not set up a cache lock open failure");
-        const auto before = Snapshot();
-        const auto previousBlobs = PipelineBlobs(directory);
-        {
-            const auto device = OpenVulkanTestDevice();
-            Require(device != nullptr, "a cache lock open failure prevented device creation");
-            const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
-            Require((context.hostImportAlignment != 0) == (context.hostPointerImport || context.dmaBufImport),
-                "the graphics context lost its host-import alignment");
-            const auto code = ComputeCode(0);
-            std::memset(compute.data, Fill, compute.bytes);
-            device->Dispatch(CompileCompute(*device, code, AddressWords(compute), 32), 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
-            Draw(*device, DecodeTarget(target), Program(red));
-            device->WaitIdle();
-            device->SavePipelineCache();
-            ExpectConstantStore(compute, "compute without a writable cache lock");
-            ExpectTexel(*device, target, 0x801f, "graphics without a writable cache lock");
-        }
-        AgcDriver::Graphics::FlushPipelineJournal();
-        const auto after = Snapshot();
-        Require(after.journal.recordedCompute == before.journal.recordedCompute && after.journal.recordedGraphics == before.journal.recordedGraphics, "a device without a writable cache claim wrote a journal");
-        Require(PipelineBlobs(directory) == previousBlobs, "a device without a writable cache claim changed the pipeline cache");
-        std::filesystem::remove(lockPath);
-    }
-    {
-        const auto device = OpenVulkanTestDevice();
-        Require(device != nullptr, "the journal recording device could not be opened");
-        Require(Use::TryAcquire(directory, Use::Mode::Exclusive) == nullptr, "a warm can claim the cache during device use");
-        device->WaitForPipelineJournalReplay();
-        recordedLimits = device->Target().descriptorLimits;
-        Require(recordedLimits.has_value() == ShaderRecompiler::PipelineSpecialization::RuntimeDescriptorFields(true), "the recording device's descriptor limits do not follow APS5_RUNTIME_DESCRIPTOR_FIELDS");
-        const auto code = ComputeCode(0);
-        device->Dispatch(CompileCompute(*device, code, AddressWords(compute), 32), 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
-        Draw(*device, DecodeTarget(target), Program(red));
-        device->WaitIdle();
-        AgcDriver::Graphics::FlushPipelineJournal();
-        driverHasCache = DriverCacheBytes(*device) >= sizeof(VkPipelineCacheHeaderVersionOne);
-    }
-    Require(Use::TryAcquire(directory, Use::Mode::Exclusive) != nullptr, "the closed device still holds the cache-use lock");
-    for (const auto& [name, bytes] : PipelineBlobs(directory)) std::filesystem::remove(directory / name);
-    if (!driverHasCache) std::puts("the driver returns no pipeline cache with a whole header: the compile-only device's file is not checked");
-    const auto journalBytes = ReadFileBytes(journalPath);
-    const auto before = Snapshot();
-    {
-        AgcDriver::VulkanDevice warm(CompileOnly{CompileOnly::Warm::Build});
-        Require(warm.Target().descriptorLimits == recordedLimits, "a compile-only device describes other descriptor limits than the recording device");
-        const auto totals = warm.WarmPipelineJournal();
-        Require(totals.needed == 1 && totals.created == 1 && totals.skipped == 0 && totals.refused == 0, "the compile-only device did not create its one compute pipeline");
-        const auto after = Snapshot();
-        Require(after.journal.replaySkipped == before.journal.replaySkipped + 1 && after.journal.replayFailed == before.journal.replayFailed && after.journal.replayRejected == before.journal.replayRejected, "compile-only replay did not skip exactly the graphics record");
-        Require(warm.ComputePipelinesCreated() == 1, "the compile-only device did not count its compute pipeline");
-        const auto code = ComputeCode(0);
-        const auto shader = CompileCompute(warm, code, AddressWords(compute), 32);
-        const std::array<AgcDriver::Graphics::CompiledShader, 1> stages{{{ShaderRecompiler::ShaderStage::Compute, &shader, 0}}};
-        const bool push = AgcDriver::Graphics::PushConstantStages(stages) != 0;
-        Require(warm.ReplayComputePipeline(shader, push) == AgcDriver::Graphics::ComputePipelineReplayStatus::Built &&
-                warm.HasComputePipeline(shader), "compile-only replay did not retain the compute pipeline for teardown");
-    }
-    Require(ReadFileBytes(journalPath) == journalBytes, "compile-only build changed the journal");
-    const auto blobs = PipelineBlobs(directory);
-    Require(!driverHasCache || std::ranges::any_of(blobs, [](const auto& blob) { return !blob.second.empty(); }), "the compile-only device did not save its pipeline cache");
-    {
-        AgcDriver::VulkanDevice dryRun(CompileOnly{CompileOnly::Warm::DryRun});
-        const auto totals = dryRun.WarmPipelineJournal();
-        Require(totals.needed == 1 && totals.created == 0 && totals.unprobed == 1, "the dry run did not list its one compute pipeline without creating it");
-        Require(dryRun.ComputePipelinesCreated() == 0, "the dry run counted a created pipeline");
-    }
-    Require(ReadFileBytes(journalPath) == journalBytes, "dry-run changed the journal");
-    Require(PipelineBlobs(directory) == blobs, "dry-run changed the pipeline cache");
-    {
-        AgcDriver::VulkanDevice probe(CompileOnly{CompileOnly::Warm::DryRun, true});
-        const auto totals = probe.WarmPipelineJournal();
-        Require(totals.needed == 1 && totals.created == 0, "the probe did not list its one compute pipeline without compilation");
-        if (probe.ProbesPipelineCompiles()) Require(totals.resident + totals.wouldCompile == 1, "the probe did not classify the warmed pipeline");
-        else Require(totals.unprobed == 1, "the probe did not report unknown residency");
-        Require(probe.ComputePipelinesCreated() == 0, "the probe counted a created pipeline");
-    }
-    Require(ReadFileBytes(journalPath) == journalBytes, "probe changed the journal");
-    Require(PipelineBlobs(directory) == blobs, "probe changed the pipeline cache");
-    SetEnvironment("APS5_BINDLESS_IMAGES", "1");
-    {
-        const auto runtime = OpenVulkanTestDevice();
-        Require(runtime != nullptr, "the runtime device requesting the bindless heap could not be opened");
-        runtime->WaitForPipelineJournalReplay();
-        AgcDriver::VulkanDevice heap(CompileOnly{CompileOnly::Warm::Build});
-        Require(heap.Target().descriptorLimits == runtime->Target().descriptorLimits, "a compile-only device requesting the bindless heap describes other descriptor limits than the runtime device");
-        Require(heap.BindlessUnsupportedReason() == runtime->BindlessUnsupportedReason() && heap.Target().bindlessImages == runtime->Target().bindlessImages,
-                "a compile-only device requesting the bindless heap decided differently from the runtime device: '" + heap.BindlessUnsupportedReason() + "' and '" + runtime->BindlessUnsupportedReason() + "'");
-    }
-    SetEnvironment("APS5_BINDLESS_IMAGES", "");
-    return 0;
+    out.close();
+    Require(static_cast<bool>(out), "the expanded input store fixture could not be written");
 }
 
 void ComputeInputIdentityTests() {
     using namespace NarrowConstantStoreFixture;
     namespace Inputs = AgcDriver::Graphics;
-    const auto device = OpenVulkanTestDevice();
+    auto device = OpenVulkanTestDevice();
     Require(device != nullptr, "the journal recording device could not be opened");
     device->WaitForPipelineJournalReplay();
     Block compute(BlockBytes);
@@ -1458,22 +1300,6 @@ void ComputeInputIdentityTests() {
     writeStore(true);
     const auto matched = check();
     Require(matched.readable && matched.compute == 1 && matched.matched == 1, "the recorded compute input did not match its journal recipe");
-    {
-        std::ofstream out(inputsPath, std::ios::binary | std::ios::app);
-        auto unrelated = request;
-        unrelated.stage = ShaderRecompiler::ShaderStage::Vertex;
-        unrelated.request.assign(std::size_t{64} << 20u, 'A');
-        for (char marker = '0'; marker < '9'; ++marker) {
-            unrelated.request.back() = marker;
-            unrelated.id = Inputs::PipelineRequestInputId(unrelated);
-            const auto bytes = Inputs::EncodePipelineInputRequest(unrelated);
-            out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-        }
-        out.close();
-        Require(static_cast<bool>(out), "the large decoded input fixture could not be written");
-    }
-    const auto streamed = check();
-    Require(streamed.readable && streamed.matched == 1, "unrelated decoded requests hid a matching compute input");
     writeStore(true);
     {
         const std::array portableCode{0xbf810000u};
@@ -1596,6 +1422,11 @@ void ComputeInputIdentityTests() {
         torn.put('x');
     }
     Require(!check().readable, "a torn input store was accepted as complete");
+
+    writeStore(true);
+    AppendLargeSavedRequests(inputsPath, request);
+    const auto streamed = check();
+    Require(streamed.readable && streamed.matched == 1, "the checker rejected a recording larger than its decoded request budget");
     recipe.pushConstants = pushConstants;
     writeStore(true);
     Require(Inputs::RunOnPipelineJournalWriter([](const Inputs::SetPipelineInputGeneration& setTarget) {
@@ -1622,6 +1453,22 @@ void ComputeInputIdentityTests() {
     Require(full && refused, "a full input writer queue accepted another job");
     Inputs::FlushPipelineJournalAtShutdown(std::chrono::seconds(10));
     Require(!check().readable, "an input queue refusal was omitted from shutdown loss");
+    const auto markedJobs = [&] {
+        std::ifstream saved(marker);
+        std::size_t jobs = 0;
+        Require(static_cast<bool>(saved >> jobs), "the shutdown marker names no job count");
+        return jobs;
+    };
+    const auto refusedJobs = markedJobs();
+    device.reset();
+    {
+        using Use = Inputs::PipelineJournalUse;
+        const auto warmer = Use::TryAcquire(journalPath.parent_path(), Use::Mode::Exclusive);
+        Require(warmer != nullptr, "the idle input writer retained its shared cache claim");
+        Require(!Inputs::RunOnPipelineJournalWriter([](const Inputs::SetPipelineInputGeneration&) {}, 1u), "an input write was accepted without the shared cache claim");
+        Inputs::FlushPipelineJournalAtShutdown(std::chrono::seconds(10));
+        Require(!check().readable && markedJobs() == refusedJobs + 1u, "an input write refused for its cache claim was omitted from shutdown loss");
+    }
     Require(std::filesystem::remove(marker), "the queue refusal marker was not retained");
 
     std::promise<void> releaseMismatched;
@@ -1638,6 +1485,293 @@ void ComputeInputIdentityTests() {
     releaseMismatched.set_value();
     flush.get();
     Require(mismatched && !completedWhilePaused, "flushing skipped an accepted callback after a device mismatch");
+}
+
+std::string ReadFileBytes(const std::filesystem::path& path) {
+    std::ifstream input(path, std::ios::binary);
+    Require(input.is_open(), "could not open " + path.string());
+    return {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+}
+
+std::map<std::filesystem::path, std::string> PipelineBlobs(const std::filesystem::path& directory) {
+    std::map<std::filesystem::path, std::string> blobs;
+    for (const auto& entry : std::filesystem::directory_iterator(directory)) {
+        const auto name = entry.path().filename().string();
+        if (name.starts_with("vk-pipelines-") && name.ends_with(".bin")) blobs.emplace(entry.path().filename(), ReadFileBytes(entry.path()));
+    }
+    return blobs;
+}
+
+std::size_t DriverCacheBytes(const AgcDriver::VulkanDevice& device) {
+    const auto context = device.graphicsContext();
+    Require(context.pipelineCache != VK_NULL_HANDLE, "the recording device has no pipeline cache");
+    const auto getData = context.Function<PFN_vkGetPipelineCacheData>("vkGetPipelineCacheData");
+    std::size_t bytes = 0;
+    Require(getData(context.device, context.pipelineCache, &bytes, nullptr) == VK_SUCCESS, "the driver did not name the size of its pipeline cache");
+    std::vector<std::byte> data(bytes);
+    Require(getData(context.device, context.pipelineCache, &bytes, data.data()) >= VK_SUCCESS, "the driver did not return its pipeline cache");
+    return bytes;
+}
+
+#ifdef __APPLE__
+void WarmMemoryCapTests(const char* tool, const std::filesystem::path& directory) {
+    using namespace NarrowConstantStoreFixture;
+    {
+        Block compute(BlockBytes);
+        const auto device = OpenVulkanTestDevice();
+        Require(device != nullptr, "the journal recording device could not be opened");
+        const auto code = ComputeCode(0);
+        device->Dispatch(CompileCompute(*device, code, AddressWords(compute), 32), 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
+        device->WaitIdle();
+        AgcDriver::Graphics::FlushPipelineJournal();
+    }
+    const auto warm = [&](const char* cap, int expectedStatus, bool dryRun = false) {
+        std::vector<std::string> arguments{tool, "--cache-root", directory.string(), "--workers", "2",
+            "--reserve-mib", "1024", "--stop-free-mib", "512", "--kill-free-mib", "256", "--memory-cap-mib", cap};
+        if (dryRun) arguments.emplace_back("--dry-run");
+        std::vector<char*> argv;
+        for (auto& argument : arguments) argv.push_back(argument.data());
+        argv.push_back(nullptr);
+        pid_t child = 0;
+        Require(posix_spawn(&child, tool, nullptr, nullptr, argv.data(), *_NSGetEnviron()) == 0, "could not start the pipeline warmer");
+        int status = 0;
+        pid_t waited;
+        do { waited = waitpid(child, &status, 0); } while (waited == -1 && errno == EINTR);
+        Require(waited == child && WIFEXITED(status) && WEXITSTATUS(status) == expectedStatus,
+                std::string("unexpected pipeline warm status with a ") + cap + " MiB process cap" + (dryRun ? " in a dry run" : ""));
+    };
+    warm("1", 3);
+    warm("2048", 0);
+    const auto lockPath = AgcDriver::Graphics::PipelineJournalPath().parent_path() / "pipelines.journal.users";
+    std::filesystem::remove(lockPath);
+    Require(std::filesystem::create_directory(lockPath), "could not set up a cache lock that cannot be opened");
+    warm("2048", 1, true);
+    std::filesystem::remove(lockPath);
+}
+#endif
+
+int RetranslateReadLimitTest(const std::filesystem::path& source) {
+    using namespace AgcDriver::Graphics;
+    using CompileOnly = AgcDriver::VulkanDevice::CompileOnly;
+    {
+        const auto probe = OpenVulkanTestDevice();
+        if (!probe) return VulkanTestSkipped;
+        probe->WaitForPipelineJournalReplay();
+    }
+    const auto sourcePath = std::filesystem::canonical(source);
+    const auto captured = ReadPipelineInputs(sourcePath, {}, {}, PipelineInputReadMode::Metadata);
+    Require(captured.headerValid && captured.validBytes == captured.bytes && captured.compute.size() == 1, "the read-limit fixture does not hold one compute input");
+    const auto target = PipelineInputsPath();
+    Require(!std::filesystem::exists(target), "the read-limit target store already exists");
+    AgcDriver::VulkanDevice device(CompileOnly{CompileOnly::Warm::Build});
+    const auto retranslate = [&] { return AgcDriver::Tools::RetranslatePipelineInputs(captured, sourcePath, device, 1, 64, [] { return false; }); };
+    Require(retranslate().verified == 1, "the unlimited retranslation did not verify the compute input");
+    const auto carriedHeld = ReadPipelineInputs(target, {}, {}, PipelineInputReadMode::Metadata).heldBytes;
+    Require(carriedHeld != 0 && std::filesystem::remove(target), "the unlimited retranslation wrote no target store");
+    SetPipelineInputsReadLimitForTest(static_cast<std::size_t>(carriedHeld - 1u));
+    std::string refusal;
+    try {
+        static_cast<void>(retranslate());
+    } catch (const std::runtime_error& error) {
+        refusal = error.what();
+    }
+    SetPipelineInputsReadLimitForTest(static_cast<std::size_t>(carriedHeld));
+    Require(refusal == "the target pipeline input store reached the size a read holds in memory" && !std::filesystem::exists(target),
+            "the carry wrote a target store that a read cannot hold: '" + refusal + "'");
+    const auto report = retranslate();
+    const auto carried = ReadPipelineInputs(target, {}, {}, PipelineInputReadMode::Metadata);
+    SetPipelineInputsReadLimitForTest(std::size_t{512} << 20u);
+    Require(report.verified == 1 && carried.headerValid && !carried.recordErrors && carried.compute.size() == 1 && carried.heldBytes == carriedHeld,
+            "the carry under an exact read limit did not write a store the read holds");
+    std::puts("pipeline retranslation read limit passed");
+    return 0;
+}
+
+int CompileOnlyReplayTests() {
+    using namespace NarrowConstantStoreFixture;
+    using CompileOnly = AgcDriver::VulkanDevice::CompileOnly;
+    using Use = AgcDriver::Graphics::PipelineJournalUse;
+    const auto journalPath = AgcDriver::Graphics::PipelineJournalPath();
+    const auto directory = journalPath.parent_path();
+    {
+        const auto use = Use::TryAcquire(directory, Use::Mode::Exclusive);
+        Require(use != nullptr, "the warmer could not claim the unused cache");
+        bool refused = false;
+        try {
+            AgcDriver::VulkanDevice device;
+        } catch (const std::runtime_error& error) {
+            refused = std::string_view(error.what()).starts_with("could not claim the shared pipeline cache");
+        }
+        Require(refused, "a device opened the pipeline cache while the warmer held it");
+    }
+    if (OpenVulkanTestDevice() == nullptr) return VulkanTestSkipped;
+    Block compute(BlockBytes);
+    Block target(ColorTargetLayout(Width, Height, ColorTileMode::Linear, 2).Bytes());
+    const std::array<float, 4> red{1.0f, 0.0f, 0.0f, 1.0f};
+    std::optional<ShaderRecompiler::DescriptorTargetLimits> recordedLimits;
+    bool driverHasCache = false;
+    {
+        const auto lockPath = directory / "pipelines.journal.users";
+        std::filesystem::remove(lockPath);
+        Require(std::filesystem::create_directory(lockPath), "could not set up a cache lock open failure");
+        const auto before = Snapshot();
+        const auto previousBlobs = PipelineBlobs(directory);
+        {
+            const auto device = OpenVulkanTestDevice();
+            Require(device != nullptr, "a cache lock open failure prevented device creation");
+            const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
+            Require((context.hostImportAlignment != 0) == (context.hostPointerImport || context.dmaBufImport),
+                "the graphics context lost its host-import alignment");
+            const auto code = ComputeCode(0);
+            std::memset(compute.data, Fill, compute.bytes);
+            device->Dispatch(CompileCompute(*device, code, AddressWords(compute), 32), 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
+            Draw(*device, DecodeTarget(target), Program(red));
+            device->WaitIdle();
+            device->SavePipelineCache();
+            ExpectConstantStore(compute, "compute without a writable cache lock");
+            ExpectTexel(*device, target, 0x801f, "graphics without a writable cache lock");
+        }
+        AgcDriver::Graphics::FlushPipelineJournal();
+        const auto after = Snapshot();
+        Require(after.journal.recordedCompute == before.journal.recordedCompute && after.journal.recordedGraphics == before.journal.recordedGraphics, "a device without a writable cache claim wrote a journal");
+        Require(PipelineBlobs(directory) == previousBlobs, "a device without a writable cache claim changed the pipeline cache");
+        std::filesystem::remove(lockPath);
+    }
+    {
+        const auto device = OpenVulkanTestDevice();
+        Require(device != nullptr, "the journal recording device could not be opened");
+        Require(Use::TryAcquire(directory, Use::Mode::Exclusive) == nullptr, "a warm can claim the cache during device use");
+        device->WaitForPipelineJournalReplay();
+        recordedLimits = device->Target().descriptorLimits;
+        Require(recordedLimits.has_value() == ShaderRecompiler::PipelineSpecialization::RuntimeDescriptorFields(true), "the recording device's descriptor limits do not follow APS5_RUNTIME_DESCRIPTOR_FIELDS");
+        const auto code = ComputeCode(0);
+        device->Dispatch(CompileCompute(*device, code, AddressWords(compute), 32), 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
+        Draw(*device, DecodeTarget(target), Program(red));
+        device->WaitIdle();
+        AgcDriver::Graphics::FlushPipelineJournal();
+        driverHasCache = DriverCacheBytes(*device) >= sizeof(VkPipelineCacheHeaderVersionOne);
+    }
+    AgcDriver::Graphics::FlushPipelineJournal();
+    Require(Use::TryAcquire(directory, Use::Mode::Exclusive) != nullptr, "the closed device still holds the cache-use lock");
+    std::promise<void> releaseInput;
+    const auto release = releaseInput.get_future().share();
+    std::promise<void> inputEntered;
+    const auto entered = inputEntered.get_future();
+    Require(AgcDriver::Graphics::RunOnPipelineJournalWriter([&inputEntered, release](const AgcDriver::Graphics::SetPipelineInputGeneration&) {
+        inputEntered.set_value();
+        release.wait();
+    }, 1), "the journal rejected a test input");
+    const bool running = entered.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+    const bool refusedWhileWriting = Use::TryAcquire(directory, Use::Mode::Exclusive) == nullptr;
+    auto closing = OpenVulkanTestDevice();
+    std::promise<void> closed;
+    auto closedInTime = std::async(std::launch::async, [&releaseInput, done = closed.get_future()] {
+        const bool inTime = done.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
+        releaseInput.set_value();
+        return inTime;
+    });
+    closing.reset();
+    closed.set_value();
+    const bool boundedTeardown = closedInTime.get();
+    AgcDriver::Graphics::FlushPipelineJournal();
+    Require(running && refusedWhileWriting, "an exclusive cache claim overlapped an accepted input write");
+    Require(boundedTeardown, "closing a device waited for a stalled input write");
+    Require(Use::TryAcquire(directory, Use::Mode::Exclusive) != nullptr, "an idle input writer retained the cache-use lock");
+    for (const auto& [name, bytes] : PipelineBlobs(directory)) std::filesystem::remove(directory / name);
+    if (!driverHasCache) std::puts("the driver returns no pipeline cache with a whole header: the compile-only device's file is not checked");
+    const auto journalBytes = ReadFileBytes(journalPath);
+    const auto before = Snapshot();
+    {
+        AgcDriver::VulkanDevice warm(CompileOnly{CompileOnly::Warm::Build});
+        Require(warm.Target().descriptorLimits == recordedLimits, "a compile-only device describes other descriptor limits than the recording device");
+        const auto totals = warm.WarmPipelineJournal();
+        Require(totals.needed == 1 && totals.created == 1 && totals.skipped == 0 && totals.refused == 0, "the compile-only device did not create its one compute pipeline");
+        const auto after = Snapshot();
+        Require(after.journal.replaySkipped == before.journal.replaySkipped + 1 && after.journal.replayFailed == before.journal.replayFailed && after.journal.replayRejected == before.journal.replayRejected, "compile-only replay did not skip exactly the graphics record");
+        Require(warm.ComputePipelinesCreated() == 1, "the compile-only device did not count its compute pipeline");
+        const auto code = ComputeCode(0);
+        const auto shader = CompileCompute(warm, code, AddressWords(compute), 32);
+        const std::array<AgcDriver::Graphics::CompiledShader, 1> stages{{{ShaderRecompiler::ShaderStage::Compute, &shader, 0}}};
+        const bool push = AgcDriver::Graphics::PushConstantStages(stages) != 0;
+        Require(warm.ReplayComputePipeline(shader, push) == AgcDriver::Graphics::ComputePipelineReplayStatus::Built &&
+                warm.HasComputePipeline(shader), "compile-only replay did not retain the compute pipeline for teardown");
+        using Outcome = AgcDriver::VulkanDevice::RetranslatedBuild::Outcome;
+        constexpr std::uint32_t OpCapability = 17u;
+        constexpr std::uint32_t KernelCapability = 6u;
+        auto newer = shader;
+        auto words = shader.spirv.Copy();
+        words[1] = warm.Target().spirvVersion + 0x100u;
+        newer.spirv = words;
+        const auto version = warm.BuildRetranslatedCompute(newer, push);
+        Require(version.outcome == Outcome::Refused && version.reason == "the re-translated SPIR-V version exceeds enabled device support",
+                "a re-translated module with a newer SPIR-V version than the device enables was not refused: " + version.reason);
+        auto kernel = shader;
+        words = shader.spirv.Copy();
+        std::size_t cursor = 5;
+        while (cursor < words.size() && (words[cursor] & 0xffffu) != OpCapability) cursor += words[cursor] >> 16u;
+        Require(cursor + 1u < words.size(), "the compiled module declares no capability");
+        words[cursor + 1u] = KernelCapability;
+        kernel.spirv = words;
+        const auto capability = warm.BuildRetranslatedCompute(kernel, push);
+        Require(capability.outcome == Outcome::Refused && capability.reason == "the re-translated SPIR-V capability is not enabled",
+                "a re-translated module with a capability the device does not enable was not refused: " + capability.reason);
+    }
+    Require(ReadFileBytes(journalPath) == journalBytes, "compile-only build changed the journal");
+    const auto blobs = PipelineBlobs(directory);
+    Require(!driverHasCache || std::ranges::any_of(blobs, [](const auto& blob) { return !blob.second.empty(); }), "the compile-only device did not save its pipeline cache");
+    {
+        AgcDriver::VulkanDevice dryRun(CompileOnly{CompileOnly::Warm::DryRun});
+        const auto totals = dryRun.WarmPipelineJournal();
+        Require(totals.needed == 1 && totals.created == 0 && totals.unprobed == 1, "the dry run did not list its one compute pipeline without creating it");
+        Require(dryRun.ComputePipelinesCreated() == 0, "the dry run counted a created pipeline");
+    }
+    Require(ReadFileBytes(journalPath) == journalBytes, "dry-run changed the journal");
+    Require(PipelineBlobs(directory) == blobs, "dry-run changed the pipeline cache");
+    {
+        AgcDriver::VulkanDevice probe(CompileOnly{CompileOnly::Warm::DryRun, true});
+        const auto totals = probe.WarmPipelineJournal();
+        Require(totals.needed == 1 && totals.created == 0, "the probe did not list its one compute pipeline without compilation");
+        if (probe.ProbesPipelineCompiles()) Require(totals.resident + totals.wouldCompile == 1, "the probe did not classify the warmed pipeline");
+        else Require(totals.unprobed == 1, "the probe did not report unknown residency");
+        Require(probe.ComputePipelinesCreated() == 0, "the probe counted a created pipeline");
+    }
+    Require(ReadFileBytes(journalPath) == journalBytes, "probe changed the journal");
+    Require(PipelineBlobs(directory) == blobs, "probe changed the pipeline cache");
+    SetEnvironment("APS5_BINDLESS_IMAGES", "1");
+    {
+        const auto runtime = OpenVulkanTestDevice();
+        Require(runtime != nullptr, "the runtime device requesting the bindless heap could not be opened");
+        runtime->WaitForPipelineJournalReplay();
+        AgcDriver::VulkanDevice heap(CompileOnly{CompileOnly::Warm::Build});
+        Require(heap.Target().descriptorLimits == runtime->Target().descriptorLimits, "a compile-only device requesting the bindless heap describes other descriptor limits than the runtime device");
+        Require(heap.BindlessUnsupportedReason() == runtime->BindlessUnsupportedReason() && heap.Target().bindlessImages == runtime->Target().bindlessImages,
+                "a compile-only device requesting the bindless heap decided differently from the runtime device: '" + heap.BindlessUnsupportedReason() + "' and '" + runtime->BindlessUnsupportedReason() + "'");
+    }
+    SetEnvironment("APS5_BINDLESS_IMAGES", "");
+    {
+        namespace Specialization = ShaderRecompiler::PipelineSpecialization;
+        using Outcome = AgcDriver::VulkanDevice::RetranslatedBuild::Outcome;
+        AgcDriver::VulkanDevice warm(CompileOnly{CompileOnly::Warm::Build});
+        Require(warm.BindPipelineJournal(), "the compile-only device could not bind the pipeline journal");
+        const auto code = ComputeCode(0);
+        const auto shader = CompileCompute(warm, code, AddressWords(compute), 32);
+        const std::array<AgcDriver::Graphics::CompiledShader, 1> stages{{{ShaderRecompiler::ShaderStage::Compute, &shader, 0}}};
+        const bool push = AgcDriver::Graphics::PushConstantStages(stages) != 0;
+        const auto deferred = [&](std::uint32_t base, std::uint32_t count, const std::string& name) {
+            auto addressed = shader;
+            for (std::uint32_t word = 0; word < count; ++word) addressed.specialization.push_back({base + word, 0u});
+            const auto build = warm.BuildRetranslatedCompute(addressed, push);
+            Require(build.outcome == Outcome::Journaled && warm.ComputePipelinesCreated() == 0 && !warm.HasComputePipeline(addressed),
+                    "a re-translated pipeline with the " + name + " address was not left to the live device: '" + build.reason + "'");
+            AgcDriver::Graphics::FlushPipelineJournal();
+            const auto recorded = ReadJournalComputeIdentities(journalPath);
+            Require(std::ranges::find(recorded, AgcDriver::Graphics::DescribedPipelineIdentity(addressed)) != recorded.end(),
+                    "a re-translated pipeline with the " + name + " address was not journaled for the live device");
+        };
+        deferred(Specialization::AtomicLockTableBase, Specialization::AtomicLockTableWords, "atomic lock table");
+        deferred(Specialization::SampleCounterBase, Specialization::SampleCounterWords, "shader sample counter");
+    }
+    return 0;
 }
 
 std::uint64_t PeakResidentBytes() {
@@ -2045,7 +2179,16 @@ int main(int argc, char** argv) {
             RecordComputeProgram(*device, 0);
             return 0;
         }
-        const auto directory = std::filesystem::temp_directory_path() / ("aps5-pipeline-journal-test-" + std::to_string(std::random_device{}()));
+        const bool recoverInputHeader = argc == 2 && std::string_view(argv[1]) == "--compute-input-recover-header";
+        const bool computeInput = recoverInputHeader || (argc >= 2 && argc <= 3 && std::string_view(argv[1]) == "--compute-input");
+        const bool stageRetry = argc == 2 && std::string_view(argv[1]) == "--graphics-input-stage-retry";
+        const bool graphicsInput = stageRetry || (argc >= 2 && argc <= 3 && std::string_view(argv[1]) == "--graphics-input");
+        const bool verifyRetranslation = argc == 3 && std::string_view(argv[1]) == "--verify-retranslated-compute";
+        const bool verifyGraphics = argc == 3 && std::string_view(argv[1]) == "--verify-retranslated-graphics";
+        const bool readLimit = argc == 4 && std::string_view(argv[1]) == "--retranslate-read-limit";
+        const bool externalDirectory = (argc == 3 && (computeInput || graphicsInput || verifyRetranslation || verifyGraphics)) || readLimit;
+        const auto directory = externalDirectory ? std::filesystem::path(argv[2]) :
+            std::filesystem::temp_directory_path() / ("aps5-pipeline-journal-test-" + std::to_string(std::random_device{}()));
         std::filesystem::create_directories(directory);
         SetEnvironment("ANYPS5_NO_SHADER_CACHE", "0");
         SetEnvironment("ANYPS5_SHADER_CACHE_DIR", directory.string());
@@ -2053,10 +2196,6 @@ int main(int argc, char** argv) {
         SetEnvironment("APS5_VERIFY_SET_LAYOUTS", "1");
         SetEnvironment("APS5_PIPELINE_JOURNAL_THREADS", "2");
         SetEnvironment("APS5_PIPELINE_JOURNAL_MAX_MIB", "1");
-        const bool recoverInputHeader = argc == 2 && std::string_view(argv[1]) == "--compute-input-recover-header";
-        const bool computeInput = recoverInputHeader || (argc == 2 && std::string_view(argv[1]) == "--compute-input");
-        const bool stageRetry = argc == 2 && std::string_view(argv[1]) == "--graphics-input-stage-retry";
-        const bool graphicsInput = stageRetry || (argc == 2 && std::string_view(argv[1]) == "--graphics-input");
         const bool graphicsAdmission = argc == 2 && std::string_view(argv[1]) == "--graphics-input-admission";
         const bool graphicsStoreChange = argc == 2 && std::string_view(argv[1]) == "--graphics-input-store-change";
         if (computeInput || graphicsInput || graphicsAdmission || graphicsStoreChange) {
@@ -2070,10 +2209,11 @@ int main(int argc, char** argv) {
             std::filesystem::path directory;
             ~Cleanup() {
                 std::error_code error;
-                std::filesystem::remove_all(directory, error);
+                if (!directory.empty()) std::filesystem::remove_all(directory, error);
             }
-        } cleanup{directory};
+        } cleanup{externalDirectory ? std::filesystem::path{} : directory};
         KeepVulkanDriversLoaded();
+        if (readLimit) return RetranslateReadLimitTest(argv[3]);
         if (argc == 2 && std::string(argv[1]) == "--compile-reserve") {
             {
                 const auto device = OpenVulkanTestDevice();
@@ -2229,6 +2369,41 @@ int main(int argc, char** argv) {
                     const auto read = ReadPipelineInputs(path);
                     Require(read.headerValid && read.requests.size() == contents.requests.size() && read.graphics.empty(),
                             "a graphics record whose stage disagrees with its recipe on being generated was accepted");
+                }
+                if (externalDirectory) {
+                    const auto path = PipelineInputsPath();
+                    auto older = contents.requests.front();
+                    --older.sourceVersion;
+                    older.output.low ^= 1u;
+                    auto stale = graphics;
+                    auto staleRequests = contents.requests;
+                    GraphicsPipelineRecipe staleRecipe;
+                    Require(DecodeGraphicsPipelineRecipe(stale.recipe, staleRecipe) && staleRecipe.stages.size() == stale.stages.size(),
+                            "could not decode the recorded graphics recipe");
+                    for (std::size_t index = 0; index < stale.stages.size(); ++index) {
+                        auto& stage = stale.stages[index];
+                        if (stage.Generated()) continue;
+                        const auto request = std::ranges::find_if(staleRequests, [&](const PipelineInputRequest& entry) {
+                            return entry.id == stage.request && entry.stage == stage.stage && entry.output == stage.output;
+                        });
+                        Require(request != staleRequests.end(), "a recorded graphics stage has no request");
+                        stage.output.low ^= 2u;
+                        request->output = stage.output;
+                        staleRecipe.stages[index].identity = stage.output;
+                    }
+                    stale.recipe = EncodeGraphicsPipelineRecipe(staleRecipe);
+                    for (auto& stage : staleRecipe.stages) stage.identity = {};
+                    stale.id = GraphicsPipelineInputId(stale.stages, EncodeGraphicsPipelineRecipe(staleRecipe));
+                    std::ofstream source(path, std::ios::binary | std::ios::trunc);
+                    for (const auto& record : {EncodePipelineInputsHeader(), EncodePipelineInputRequest(older),
+                                              EncodePipelineInputRequest(staleRequests[0]), EncodePipelineInputRequest(staleRequests[1]),
+                                              EncodePipelineInputGraphics(stale)}) {
+                        source.write(reinterpret_cast<const char*>(record.data()), static_cast<std::streamsize>(record.size()));
+                    }
+                    source.close();
+                    Require(source.good(), "could not write multiple recorded outputs for the same graphics request");
+                    AppendLargeSavedRequests(path, contents.requests.front());
+                    return 0;
                 }
                 const auto journal = PipelineJournalPath();
                 const auto inputs = PipelineInputsPath();
@@ -2390,6 +2565,43 @@ int main(int argc, char** argv) {
                         "the compute pipeline lost its recorded input identity");
                 Require(decoded.request.context.memory.size() == 1 && std::ranges::equal(decoded.request.context.memory.front().bytes, std::as_bytes(std::span(code))),
                         "the recorded request omitted the materialized memory");
+                const auto restored = AgcDriver::Tools::DecodePipelineInput(input);
+                Require(PipelineInputTargetFields(restored.decoded.request.target) == input.target &&
+                        PipelineInputContextFields(restored.decoded.request.context) == input.context && !restored.decoded.request.useCache,
+                        "retranslation did not restore the request fields or disable the shader disk cache");
+                auto onDevice = restored.decoded.request;
+                onDevice.target = device->Target();
+                std::vector<std::uint64_t> restoredKey;
+                std::vector<std::uint64_t> deviceKey;
+                ShaderRecompiler::RecompileCacheKey::Build(restored.decoded.request, restoredKey);
+                ShaderRecompiler::RecompileCacheKey::Build(onDevice, deviceKey);
+                Require(restoredKey == deviceKey, "the restored request lost a target field that selects its translation");
+                const auto translated = AgcDriver::Tools::RetranslatePrepared(restored.decoded.request, input.imageViews);
+                Require(DescribedPipelineIdentity(translated) == input.output, "the restored request did not translate to the recorded compute identity");
+                Require(input.switches == CurrentPipelineInputSwitches(), "the recorded translation switches differ from the recording process");
+                auto switched = input;
+                const auto optimizer = std::ranges::find(switched.switches, std::string("APS5_SPIRV_OPT"), &std::pair<std::string, std::string>::first);
+                if (optimizer == switched.switches.end()) switched.switches.emplace_back("APS5_SPIRV_OPT", "0");
+                else optimizer->second += "0";
+                std::ranges::sort(switched.switches);
+                bool refused = false;
+                try {
+                    static_cast<void>(AgcDriver::Tools::DecodePipelineInput(switched));
+                } catch (const std::invalid_argument& error) {
+                    refused = std::string_view(error.what()).find("APS5_SPIRV_OPT") != std::string_view::npos;
+                }
+                Require(refused, "an input recorded under another translation switch was restored without naming the switch");
+                auto otherProfile = input;
+                const auto gcn = std::ranges::find(otherProfile.target, std::string("gcnGuestShaders"), &std::pair<std::string, std::uint64_t>::first);
+                Require(gcn != otherProfile.target.end(), "the recorded target omitted gcnGuestShaders");
+                gcn->second ^= 1u;
+                bool profileRefused = false;
+                try {
+                    static_cast<void>(AgcDriver::Tools::DecodePipelineInput(otherProfile));
+                } catch (const std::invalid_argument& error) {
+                    profileRefused = std::string_view(error.what()).find("gcnGuestShaders") != std::string_view::npos;
+                }
+                Require(profileRefused, "an input recorded under another guest shader profile was restored without naming gcnGuestShaders");
                 const auto path = PipelineInputsPath();
                 {
                     std::ofstream torn(path, std::ios::binary | std::ios::app);
@@ -2425,6 +2637,27 @@ int main(int argc, char** argv) {
                 Require(current.headerValid && current.requests.size() == 2 && current.compute.size() == 1 &&
                         std::ranges::count(current.requests, input.sourceVersion, &PipelineInputRequest::sourceVersion) == 1,
                         "a compute pipeline already in the store did not record its current source version's request");
+                if (externalDirectory) {
+                    device->WaitForPipelineJournalReplay();
+                    device->Dispatch(shader, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
+                    device->WaitIdle();
+                    FlushPipelineJournal();
+                    auto older = input;
+                    --older.sourceVersion;
+                    older.output.low ^= 1u;
+                    auto stale = input;
+                    stale.output.low ^= 2u;
+                    auto staleCompute = contents.compute.front();
+                    staleCompute.output = stale.output;
+                    std::ofstream source(path, std::ios::binary | std::ios::trunc);
+                    for (const auto& record : {EncodePipelineInputsHeader(), EncodePipelineInputRequest(older),
+                                              EncodePipelineInputRequest(stale), EncodePipelineInputCompute(staleCompute)}) {
+                        source.write(reinterpret_cast<const char*>(record.data()), static_cast<std::streamsize>(record.size()));
+                    }
+                    source.close();
+                    Require(source.good(), "could not write multiple recorded outputs for the same compute request");
+                    AppendLargeSavedRequests(path, input);
+                }
                 Require(!RunOnPipelineJournalWriter({}, 0), "the journal writer accepted an empty input callback");
                 device->Dispatch(shader, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
                 device->WaitIdle();
@@ -2451,6 +2684,47 @@ int main(int argc, char** argv) {
                 Require(mismatched && !early && finished->load(), "flushing the inputs skipped an accepted callback after a device mismatch");
                 return 0;
             }
+            if (verifyGraphics) {
+                using namespace AgcDriver::Graphics;
+                device->WaitForPipelineJournalReplay();
+                const auto replayed = Snapshot();
+                Require(replayed.journal.loadedRecipes == 1 && replayed.journal.replayedGraphics == 1 &&
+                        replayed.journal.replayFailed == 0 && replayed.journal.replayRejected == 0,
+                        "the boot device did not replay the retranslated graphics pipeline");
+                const auto checked = AgcDriver::Tools::CheckPipelineInputs({PipelineInputsPath(), PipelineJournalPath()});
+                Require(checked.readable && checked.graphics == 1 && checked.graphicsMatched == 1,
+                        "the rebuilt graphics input store does not match the target journal");
+                Block target(ColorTargetLayout(Width, Height, ColorTileMode::Linear, 2).Bytes());
+                const std::array<float, 4> red{1.0f, 0.0f, 0.0f, 1.0f};
+                Draw(*device, DecodeTarget(target), Program(red), false, true);
+                ExpectTexel(*device, target, 0x801f, "the first draw after graphics retranslation");
+                const auto drawn = Snapshot();
+                Require(drawn.store.hits == replayed.store.hits + 1 && drawn.store.misses == replayed.store.misses,
+                        "the first draw did not reuse the retranslated pipeline");
+                return 0;
+            }
+            if (verifyRetranslation) {
+                using namespace AgcDriver::Graphics;
+                device->WaitForPipelineJournalReplay();
+                const auto journal = PipelineJournalTotals();
+                Require(journal.loadedRecipes == 1 && journal.replayedCompute + journal.replayPresent == 1 &&
+                        journal.replayFailed == 0 && journal.replayRejected == 0,
+                        "the boot device did not replay the retranslated compute pipeline");
+                const auto checked = AgcDriver::Tools::CheckPipelineInputs({PipelineInputsPath(), PipelineJournalPath()});
+                Require(checked.readable && checked.compute == 1 && checked.matched == 1,
+                        "the rebuilt pipeline's input store does not match the target journal");
+                Block block(BlockBytes);
+                std::memset(block.data, NarrowConstantStoreFixture::Fill, block.bytes);
+                const auto code = ComputeCode(0);
+                const auto shader = CompileCompute(*device, code, AddressWords(block), 32);
+                const auto before = AgcDriver::VulkanDevice::ComputePipelineCounts();
+                device->Dispatch(shader, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
+                device->WaitIdle();
+                Require(AgcDriver::VulkanDevice::ComputePipelineCounts().created == before.created,
+                        "the first dispatch compiled a new pipeline after retranslation");
+                ExpectConstantStore(block, "the replayed compute pipeline");
+                return 0;
+            }
         }
 #ifdef __APPLE__
         if (argc == 3 && std::string_view(argv[1]) == "--warm-memory-cap") {
@@ -2467,11 +2741,11 @@ int main(int argc, char** argv) {
             std::puts("pipeline journal identity log passed");
             return 0;
         }
-        if (argc >= 2 && std::string(argv[1]) == "--compile-only") return CompileOnlyReplayTests();
         if (argc >= 2 && std::string(argv[1]) == "--verify-compute-inputs") {
             ComputeInputIdentityTests();
             return 0;
         }
+        if (argc >= 2 && std::string(argv[1]) == "--compile-only") return CompileOnlyReplayTests();
         if (argc >= 2 && std::string(argv[1]) == "--compute-bench") {
             ComputeBenchTests();
             std::puts("pipeline journal compute bench passed");

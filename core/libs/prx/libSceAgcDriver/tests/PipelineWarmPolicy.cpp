@@ -1,4 +1,5 @@
 #include "../tools/PipelineWarmPolicy.hpp"
+#include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
 #include "PipelineSpecialization.hpp"
 #include <algorithm>
@@ -10,6 +11,7 @@
 #include <fstream>
 #include <iostream>
 #include <random>
+#include <spirv/unified1/spirv.hpp>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -49,6 +51,15 @@ void ParseTests() {
     Require(probe.probe && probe.dryRun, "--probe does not imply --dry-run");
     Require(probe.key && *probe.key == 0xc3b5d8a2fed3afe2ull, "--key is not read as hexadecimal");
     Require(probe.workers == 1 && probe.capMiB && *probe.capMiB == 0, "--workers or --memory-cap-mib was not read");
+    const auto oldKey = Parse({"--cache-root", "cache", "--retranslate", "C3B5d8a2fed3afe2"});
+    Require(oldKey.retranslateFrom == 0xc3b5d8a2fed3afe2ull && !oldKey.inputs, "--retranslate did not select the old key");
+    const auto inputFile = Parse({"--cache-root", "cache", "--inputs", "seed/pipelines.inputs"});
+    Require(inputFile.inputs == std::filesystem::path("seed/pipelines.inputs") && !inputFile.retranslateFrom, "--inputs did not select the named store");
+    Require(Throws({"--cache-root", "cache", "--inputs", "seed", "--retranslate", "1"}), "two retranslation sources are accepted");
+    Require(Throws({"--cache-root", "cache", "--inputs", "seed", "--probe"}), "retranslation accepted a read-only mode");
+    Require(inputFile.batch == 256 && Parse({"--cache-root", "cache", "--inputs", "seed", "--batch", "1"}).batch == 1, "--batch did not set the retranslation batch");
+    Require(Throws({"--cache-root", "cache", "--inputs", "seed", "--batch", "0"}) && Throws({"--cache-root", "cache", "--inputs", "seed", "--batch", "1", "--batch", "2"}), "a zero or repeated --batch is accepted");
+    Require(Throws({"--cache-root", "cache", "--batch", "4"}), "--batch without a retranslation source is accepted");
     Require(Parse({"--help"}).help, "--help without a root is refused");
     Require(Throws({}), "a missing --cache-root is accepted");
     Require(Throws({"--cache-root"}), "--cache-root without a value is accepted");
@@ -174,14 +185,73 @@ void Touch(const std::filesystem::path& path) {
 
 void JournalChoiceTests() {
     const bool runtimeFields = ShaderRecompiler::PipelineSpecialization::RuntimeDescriptorFields(true);
+    const Options options;
     const auto directory = AgcDriver::Graphics::PipelineJournalDirectory();
     const auto written = AgcDriver::Graphics::PipelineJournalPath();
     Require(written.parent_path() == directory && (written.filename() == "pipelines.journal") == !runtimeFields,
             "the driver's journal name does not follow APS5_RUNTIME_DESCRIPTOR_FIELDS: " + written.string());
     Touch(directory / (runtimeFields ? "pipelines.journal" : "pipelines-0000000000000001.journal"));
-    Require(!std::filesystem::exists(AgcDriver::PipelineWarm::WarmFile(directory)), "a warm takes the journal of the other descriptor field setting");
+    Require(!std::filesystem::exists(AgcDriver::PipelineWarm::WarmFile(options, directory)), "a warm takes the journal of the other descriptor field setting");
     Touch(written);
-    Require(std::filesystem::equivalent(AgcDriver::PipelineWarm::WarmFile(directory), written), "a warm does not find the journal the driver writes");
+    Require(std::filesystem::equivalent(AgcDriver::PipelineWarm::WarmFile(options, directory), written), "a warm does not find the journal the driver writes");
+}
+
+void StoreChoiceTests(const std::filesystem::path& root) {
+    const bool runtimeFields = ShaderRecompiler::PipelineSpecialization::RuntimeDescriptorFields(true);
+    const auto directory = AgcDriver::Graphics::PipelineJournalDirectory();
+    const auto written = AgcDriver::Graphics::PipelineInputsPath();
+    Require(written == AgcDriver::Graphics::PipelineInputsFile(directory) && written.stem() == AgcDriver::Graphics::PipelineJournalPath().stem(),
+            "the driver's input store is not named after its journal: " + written.string());
+    Options options;
+    options.cacheRoot = root;
+    options.retranslateFrom = 0x1cu;
+    const auto older = root / "000000000000001c";
+    Touch(older / (runtimeFields ? "pipelines.inputs" : "pipelines-0000000000000001.inputs"));
+    Require(!std::filesystem::exists(AgcDriver::PipelineWarm::WarmFile(options, directory)), "retranslation takes the older key's input store of the other descriptor field setting");
+    Touch(older / written.filename());
+    Require(std::filesystem::equivalent(AgcDriver::PipelineWarm::WarmFile(options, directory), older / written.filename()), "retranslation does not find the older key's input store");
+    options.retranslateFrom.reset();
+    options.inputs = older / "named.inputs";
+    Require(AgcDriver::PipelineWarm::WarmFile(options, directory) == older / "named.inputs", "--inputs did not keep the named store");
+}
+
+std::vector<std::uint32_t> Int64AtomicModule(std::uint32_t storageClass) {
+    std::vector<std::uint32_t> words{spv::MagicNumber, 0x00010400u, 0u, 7u, 0u};
+    const auto emit = [&](spv::Op op, std::initializer_list<std::uint32_t> operands) {
+        words.push_back(static_cast<std::uint32_t>(operands.size() + 1u) << 16u | static_cast<std::uint32_t>(op));
+        words.insert(words.end(), operands);
+    };
+    emit(spv::OpCapability, {spv::CapabilityShader});
+    emit(spv::OpCapability, {spv::CapabilityInt64Atomics});
+    emit(spv::OpTypeInt, {1u, 64u, 0u});
+    emit(spv::OpTypePointer, {2u, storageClass, 1u});
+    emit(spv::OpVariable, {2u, 3u, storageClass});
+    emit(spv::OpAtomicIAdd, {1u, 4u, 3u, 5u, 6u, 5u});
+    return words;
+}
+
+void TargetRefusalTests() {
+    const auto shared = Int64AtomicModule(spv::StorageClassWorkgroup);
+    const auto buffer = Int64AtomicModule(spv::StorageClassStorageBuffer);
+    ShaderRecompiler::SpirvTarget target{};
+    target.spirvVersion = 0x00010400u;
+    const auto accepts = [&](const std::vector<std::uint32_t>& module) { return AgcDriver::SpirvTargetRefusal(module, target).empty(); };
+    Require(!accepts(shared) && !accepts(buffer), "a target without 64-bit atomics accepts them");
+    target.sharedInt64Atomics = true;
+    Require(accepts(shared), "a target with shared 64-bit atomics refuses them on shared memory");
+    Require(!accepts(buffer), "a target with only shared 64-bit atomics accepts them on a buffer");
+    const std::array capabilities{static_cast<std::uint32_t>(spv::CapabilityInt64Atomics)};
+    target.supportedCapabilities = capabilities;
+    Require(accepts(shared) && accepts(buffer), "a target with buffer and shared 64-bit atomics refuses them");
+    target.sharedInt64Atomics = false;
+    Require(accepts(buffer), "a target with buffer 64-bit atomics refuses them on a buffer");
+    target.sharedInt64Atomics = true;
+    target.spirvVersion = 0x00010300u;
+    Require(!accepts(shared), "a target accepts a newer SPIR-V version");
+    target.spirvVersion = 0x00010400u;
+    auto truncated = shared;
+    truncated.pop_back();
+    Require(!accepts(truncated), "a truncated module is accepted");
 }
 
 int main() {
@@ -189,6 +259,8 @@ int main() {
         const CacheFixture cache;
         ParseTests();
         JournalChoiceTests();
+        StoreChoiceTests(cache.root);
+        TargetRefusalTests();
         MemoryTests();
         UseLockTests();
         JournalOutcomeTests();
