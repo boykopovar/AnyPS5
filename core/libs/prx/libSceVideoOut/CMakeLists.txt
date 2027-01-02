@@ -338,6 +338,7 @@ if(BUILD_TESTING)
         set_tests_properties(video_out_flip_host_pause PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
+    set_property(TEST video_out_flip_host_pause APPEND PROPERTY ENVIRONMENT_MODIFICATION "APS5_NO_PAD_INPUT=unset:")
 endif()
 
 if(BUILD_TESTING AND NOT WIN32)
@@ -445,7 +446,9 @@ if(BUILD_TESTING)
         target_link_options(video_out_host_pause_tests PRIVATE -static -static-libgcc -static-libstdc++)
     endif()
     add_test(NAME video_out_host_pause COMMAND video_out_host_pause_tests)
-    set_tests_properties(video_out_host_pause PROPERTIES TIMEOUT 10)
+    set_tests_properties(video_out_host_pause PROPERTIES TIMEOUT 10 ENVIRONMENT_MODIFICATION "APS5_NO_PAD_INPUT=unset:")
+    add_test(NAME video_out_host_pause_ignored COMMAND video_out_host_pause_tests ignored)
+    set_tests_properties(video_out_host_pause_ignored PROPERTIES TIMEOUT 10 ENVIRONMENT "APS5_NO_PAD_INPUT=1")
 endif()
 
 if(BUILD_TESTING)

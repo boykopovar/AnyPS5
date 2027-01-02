@@ -114,6 +114,15 @@ void KeyIgnored() {
     Require(!pause.HandleEvent(other, 3).changed && pause.Paused(), "a mouse event changed the pause");
 }
 
+void HostInputDisabled() {
+    FakeClock clock;
+    HostPause pause({SDL_SCANCODE_F9, true}, clock.Get());
+    Require(!pause.HandleEvent(Key(3, SDL_SCANCODE_F9, true), 3).changed && !pause.Paused(), "a disabled key paused the display");
+    Require(pause.HandleEvent(Window(3, SDL_WINDOWEVENT_FOCUS_LOST), 3).paused, "disabling input prevented a focus pause");
+    pause.HandleEvent(Key(3, SDL_SCANCODE_F9, true), 3);
+    Require(!pause.HandleEvent(Window(3, SDL_WINDOWEVENT_FOCUS_GAINED), 3).paused, "a disabled key kept the display paused after focus returned");
+}
+
 void NoKeyNoPause() {
     FakeClock clock;
     HostPause pause({SDL_SCANCODE_UNKNOWN, false}, clock.Get());
@@ -185,7 +194,11 @@ void HoldOverlap() {
 
 }
 
-int main() {
+int main(int argc, char**) {
+    if (argc > 1) {
+        HostInputDisabled();
+        return 0;
+    }
     SettingsDefault();
     SettingsKey();
     SettingsFocus();
