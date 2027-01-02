@@ -15,10 +15,14 @@ public:
     void setCookie(const Cookie& cookie);
     void addCookie(const Cookie& cookie, const WtfAbi::URL& url);
     void deleteCookie(const WtfAbi::String& name, const WtfAbi::String& domain, const WtfAbi::String& path);
+    void deleteCookiesOfDomain(const WtfAbi::String& domain, bool includeHTTPOnly);
     void deleteAllCookies();
+    void deleteSessionCookies();
     CookieVector cookiesForURL(const WtfAbi::URL& url) const;
     CookieVector allCookies() const;
     CookieVector storedCookies(CookieText text) const;
+    std::vector<WtfAbi::String> domains() const;
+    bool canAcceptCookieFromScript(const Cookie& cookie, const WtfAbi::URL& url) const;
     std::optional<CookieVector> searchCookies(const WtfAbi::URL& url, bool includeHTTPOnly, bool includeSecure) const;
 
 private:

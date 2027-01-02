@@ -15,9 +15,12 @@ std::u16string Latin1Text(std::string_view text);
 struct HttpResponse {
     std::int32_t statusCode = 0;
     std::int64_t expectedLength = -1;
+    std::int64_t serverAuthentication = 0;
+    std::int64_t proxyAuthentication = 0;
     std::vector<std::string> headers;
 
     std::string Header(std::string_view name) const;
+    std::string JoinedHeader(std::string_view name) const;
     bool IsRedirect() const;
     bool HasEmptyLocation() const;
     bool IsAttachment() const;

@@ -22,5 +22,6 @@ LoadError InterruptedForPolicyChangeError();
 LoadError CannotShowURLError();
 LoadError BlockedError();
 LoadError RefusedCertificateError();
+LoadError RefusedSignInError(bool isOfProxy);
 
 }  // namespace NKWebKit

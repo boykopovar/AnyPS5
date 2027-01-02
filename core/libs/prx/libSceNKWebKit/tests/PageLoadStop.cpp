@@ -114,15 +114,6 @@ void TestStateChanges() {
     server->Serve("cut", {PartOf("<title>Cut</title>x", false)});
     server->Serve("slow", {PartOf("<title>Slow</title>", true)});
     server->Serve("file", {RedirectTo("file:///page/a.html")});
-    const auto namesOf = [](const std::string& events) {
-        std::string names;
-        for (std::size_t at = 0; at < events.size();) {
-            const auto end = std::min(events.find('\n', at + 1), events.size());
-            names += events.substr(at + 1, std::min(events.find(' ', at), end) - at - 1) + " ";
-            at = end;
-        }
-        return names;
-    };
     const auto refused = UnusedAddress();
     for (const auto& [address, expected] : {std::pair{refused, "loading action start network loading fail loading start commit network parsed loading finish "},
              std::pair{std::string("cut"), "loading action start network response commit loading broken network "},
@@ -132,7 +123,7 @@ void TestStateChanges() {
         NetworkScene scene;
         scene.ListenToState();
         const auto events = scene.RunURL(address);
-        RequireText(namesOf(events), expected);
+        RequireText(NamesOf(events), expected);
         if (address != refused) continue;
         RequirePart(events, FailedWith("CurlErrorDomain 7 'Couldn't connect to server'", refused).substr(0, 60));
         RequirePart(SourceOf(scene), "ERROR: 0x00000007<BR>");
@@ -143,7 +134,7 @@ void TestStateChanges() {
     scene.RunUntil({"\ncommit"});
     WKPageStopLoading(scene.page);
     RunUntilIdle();
-    RequireText(namesOf(scene.Take()), "loading action start network response commit parsed network loading broken ");
+    RequireText(NamesOf(scene.Take()), "loading action start network response commit parsed network loading broken ");
 }
 
 void WaitForRequest() {
@@ -200,15 +191,22 @@ void TestLateRefusal() {
     Require(scene.Take().find("Load request cancelled") != std::string::npos);
 }
 
+template <typename TDone, typename TStep>
+void SendRestUntil(TDone&& isDone, TStep&& step) {
+    const auto end = std::chrono::steady_clock::now() + kLongestWait;
+    while (!isDone() && std::chrono::steady_clock::now() < end) {
+        server->SendRest(0ms);
+        step();
+        WaitShortly();
+    }
+}
+
 void TestLateTitle() {
     server->Serve("half", {{PartOf("<title>Ha", false).text, false, "lf</title>x"}});
     NetworkScene scene;
     scene.LoadURL("half");
     scene.RunUntil({"\ncommit"});
-    for (int tries = 0; tries < 100 && scene.events.find("\nbroken") == std::string::npos; ++tries) {
-        server->SendRest();
-        RunUntilIdle();
-    }
+    SendRestUntil([&scene] { return scene.events.find("\nbroken") != std::string::npos; }, &RunUntilIdle);
     scene.RunUntil({"\nbroken"});
     RequireText(TitleOf(scene), "Half");
 }
@@ -248,10 +246,7 @@ void TestTitleInParts() {
         RequireText(TitleOf(scenes[index]), cases[index].isToldAtOnce ? "Half" : "");
     }
     const auto isLoading = [](const NetworkScene& scene) { return scene.events.find("\nfinish") == std::string::npos; };
-    for (int tries = 0; tries < 100 && std::ranges::any_of(scenes, isLoading); ++tries) {
-        server->SendRest();
-        RunUntilIdle();
-    }
+    SendRestUntil([&] { return std::ranges::none_of(scenes, isLoading); }, &RunUntilIdle);
     for (auto& scene : scenes) {
         scene.RunUntil({"\nfinish"});
         const auto events = scene.Take();
@@ -310,10 +305,7 @@ void TestNeedsInParts() {
         for (auto reason = Stopped(&RunUntilIdle); reason != "no error"; reason = Stopped(&RunUntilIdle)) stops.push_back(reason);
     };
     const auto isFinished = [](const NetworkScene& scene) { return scene.events.find("\nfinish") != std::string::npos; };
-    for (int tries = 0; tries < 100 && stops.size() + std::ranges::count_if(scenes, isFinished) < cases.size(); ++tries) {
-        server->SendRest();
-        takeStops();
-    }
+    SendRestUntil([&] { return stops.size() + std::ranges::count_if(scenes, isFinished) >= cases.size(); }, takeStops);
     std::ranges::sort(expected);
     std::ranges::sort(stops);
     Require(stops == expected);

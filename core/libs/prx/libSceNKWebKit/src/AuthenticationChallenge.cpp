@@ -53,19 +53,18 @@ bool APS5_VABI WKAuthenticationChallengeIsInMainFrame(const void* authentication
 
 void APS5_VABI WKAuthenticationDecisionListenerCancel(const void* decisionListenerRef) {
     auto* listener = NKWebKit::Cast<NKWebKit::AuthenticationDecisionListener>(decisionListenerRef, __func__);
-    listener->decision = NKWebKit::AuthenticationDecisionListener::Decision::Cancel;
+    listener->Answer(NKWebKit::AuthenticationDecisionListener::Decision::Cancel);
 }
 
 void APS5_VABI WKAuthenticationDecisionListenerRejectProtectionSpaceAndContinue(const void* decisionListenerRef) {
     auto* listener = NKWebKit::Cast<NKWebKit::AuthenticationDecisionListener>(decisionListenerRef, __func__);
-    listener->decision = NKWebKit::AuthenticationDecisionListener::Decision::RejectProtectionSpace;
+    listener->Answer(NKWebKit::AuthenticationDecisionListener::Decision::RejectProtectionSpace);
 }
 
 void APS5_VABI WKAuthenticationDecisionListenerUseCredential(const void* decisionListenerRef, const void* credentialRef) {
     auto* listener = NKWebKit::Cast<NKWebKit::AuthenticationDecisionListener>(decisionListenerRef, __func__);
-    listener->decision = NKWebKit::AuthenticationDecisionListener::Decision::UseCredential;
     auto* cred = NKWebKit::CastOrNull<NKWebKit::ObjectOf<NKWebKit::ObjectType::Credential>>(credentialRef, __func__);
-    listener->credential = NKWebKit::Retained<NKWebKit::Object>::Share(cred);
+    listener->Answer(NKWebKit::AuthenticationDecisionListener::Decision::UseCredential, NKWebKit::Retained<NKWebKit::Object>::Share(cred));
 }
 
 }

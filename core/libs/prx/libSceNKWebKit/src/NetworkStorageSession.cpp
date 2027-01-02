@@ -63,6 +63,7 @@
 #include <cstdint>
 #include <memory>
 #include <new>
+#include <optional>
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
@@ -125,9 +126,10 @@ bool EqualsText(const StringImpl* string, const char* text, unsigned length) {
     return true;
 }
 
+constexpr char NullOrigin[] = "nullOrigin";
+
 bool IsEmptyDomain(const String& domain) {
-    constexpr char nullOrigin[] = "nullOrigin";
-    return !domain.impl || !domain.impl->length || EqualsText(domain.impl, nullOrigin, sizeof(nullOrigin) - 1);
+    return !domain.impl || !domain.impl->length || EqualsText(domain.impl, NullOrigin, sizeof(NullOrigin) - 1);
 }
 
 String RegistrableDomainOf(const URL& url) {
@@ -270,6 +272,22 @@ void SetSeconds(Optional& optional, bool hasValue, double value) {
 }
 
 }  // namespace
+
+namespace NKWebKit::NetworkAbi {
+
+std::optional<double> ClientSideCookieCap(const void* self, const WtfAbi::URL& firstParty, std::optional<std::uint64_t> page) {
+    return WithSession(self, [&](const auto& session) -> std::optional<double> {
+        const auto& cap = session.ageCapForClientSideCookies;
+        if (!cap.hasValue) return std::nullopt;
+        const auto* const navigated = page ? session.navigatedToWithLinkDecoration.Find(*page) : nullptr;
+        if (!navigated) return cap.value;
+        const String domain = RegistrableDomainOf(firstParty);
+        const bool isSame = domain.impl ? SameText(navigated->value, domain) : navigated->value.impl && EqualsText(navigated->value.impl, NullOrigin, sizeof(NullOrigin) - 1);
+        return isSame ? session.ageCapForClientSideCookiesShort.value : cap.value;
+    });
+}
+
+}  // namespace NKWebKit::NetworkAbi
 
 extern "C" {
 

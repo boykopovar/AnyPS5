@@ -12,6 +12,7 @@
 #include "prx/libSceNKWebKit/src/RenderTree.hpp"
 #include "prx/libSceNKWebKit/tests/ThreadRunLoop.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <cmath>
@@ -3772,6 +3773,21 @@ static void TestAuthentication() {
     WKAuthenticationDecisionListenerUseCredential(listenerRef, cred.Get());
     Require(listener->decision == NKWebKit::AuthenticationDecisionListener::Decision::UseCredential);
     Require(listener->credential.Get() == cred.Get());
+
+    for (int turn = 0; turn < 200; ++turn) {
+        const auto shared = NKWebKit::Make<NKWebKit::AuthenticationDecisionListener>();
+        std::atomic<int> answers{0}, waiting{2};
+        shared->completionHandler = [&](NKWebKit::AuthenticationDecisionListener::Decision decision, const NKWebKit::Object* given) {
+            ++answers;
+            Require((decision == NKWebKit::AuthenticationDecisionListener::Decision::UseCredential) == (given != nullptr));
+        };
+        const auto meet = [&] { for (--waiting; waiting > 0;) std::this_thread::yield(); };
+        std::thread other([&] { meet(); WKAuthenticationDecisionListenerCancel(shared.Get()); });
+        meet();
+        WKAuthenticationDecisionListenerUseCredential(shared.Get(), cred.Get());
+        other.join();
+        Require(answers == 1);
+    }
 
     bool threw = false;
     try {

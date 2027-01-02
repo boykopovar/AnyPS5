@@ -151,6 +151,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <stdexcept>
 #include <string_view>
 #include <utility>
 
@@ -180,10 +181,6 @@ std::string TextOf(const WtfAbi::String& text) {
     return text.impl ? Latin1Bytes(WtfAbi::ViewOf(text.impl)) : std::string();
 }
 
-WebCoreAbi::SessionCookieJar& CookiesOf(const Page& page) {
-    return static_cast<WebsiteDataStore&>(*page.configuration->websiteDataStore).cookies;
-}
-
 void AddReloadHeaders(RequestFields& fields) {
     if (!fields.keptHeaders.empty() || !fields.reloadHeaders.empty()) return;
     const auto isMissing = [&fields](std::string_view name) { return std::ranges::none_of(fields.cacheHeaders, [name](const std::string& header) { return header.starts_with(name); }); };
@@ -192,7 +189,7 @@ void AddReloadHeaders(RequestFields& fields) {
     }
 }
 
-std::vector<std::string> HeadersFor(const Page& page, DocumentLoad& load, const WtfAbi::URL& url) {
+std::vector<std::string> HeadersFor(const Page& page, NetworkSession& session, DocumentLoad& load, const WtfAbi::URL& url) {
     auto headers = load.fields.cacheHeaders;
     headers.emplace_back("Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
     load.fields.asksForUpgrade = load.fields.asksForUpgrade || !load.url.starts_with("https:");
@@ -206,12 +203,9 @@ std::vector<std::string> HeadersFor(const Page& page, DocumentLoad& load, const 
     if (version == WebKitVersion::V616 && load.type == LoadType::ReloadFromOrigin) AddReloadHeaders(load.fields);
     headers.insert(headers.end(), load.fields.reloadHeaders.begin(), load.fields.reloadHeaders.end());
     if (const auto languages = PreferredLanguages_nid_no_patch(); !languages.empty()) headers.push_back("Accept-Language: " + languages);
-    if (const auto cookies = CookieHeader(CookiesOf(page), url); !cookies.empty()) headers.push_back("Cookie: " + cookies);
+    if (session.acceptPolicy == CookieAcceptPolicy::Never) return headers;
+    if (const auto cookies = CookieHeader(session.Cookies(), url); !cookies.empty()) headers.push_back("Cookie: " + cookies);
     return headers;
-}
-
-bool HasSignIn(const WtfAbi::URL& url) {
-    return !TextOf(_ZNK3WTF3URL4userEv(&url)).empty() || !TextOf(_ZNK3WTF3URL8passwordEv(&url)).empty();
 }
 
 std::chrono::seconds Timeout() {
@@ -219,9 +213,7 @@ std::chrono::seconds Timeout() {
     return std::chrono::seconds(static_cast<std::int64_t>(std::ceil(seconds > 0 ? std::min(seconds, kLongestTimeout) : kDefaultTimeout)));
 }
 
-std::string TargetOf(DocumentLoad& load, const std::string& location) {
-    const auto target = ParseURL(EncodeUtf8(Latin1Text(location)), ParseURL(load.requestURL).url);
-    load.hasSignIn = load.hasSignIn || HasSignIn(target.url);
+std::string TargetOf(const DocumentLoad& load, const RequestURL& target) {
     auto address = WithoutSignIn(target.text);
     if (const auto fragment = load.url.find('#'); fragment != std::string::npos && address.find('#') == std::string::npos) address += load.url.substr(fragment);
     return address;
@@ -251,22 +243,44 @@ std::optional<double> LoadProgress::Receive(std::size_t length) {
     return value;
 }
 
+NetworkProcess& PageLoader::networkProcess() const {
+    return *currentProcess().lock()->networkProcess;
+}
+
+NetworkSession& PageLoader::networkSession() const {
+    auto* const session = networkProcess().Session(static_cast<const WebsiteDataStore&>(*currentProcess().lock()->websiteDataStore).session.identifier);
+    if (!session) throw std::logic_error("NKWebKit page load: a data store without a network session");
+    return *session;
+}
+
 void PageLoader::networkStartTransfer(const Load& load) {
-    if (provisionalLoad != load) return;
+    const auto starting = currentProcess().lock();
+    if (provisionalLoad != load || !starting || !starting->networkProcess) return;
     const auto address = ParseURL(load->requestURL);
     if (!IsOfNetwork(address)) {
         const LoadError error{u"", 0, u"Redirection to URL with a scheme that is not HTTP(S)", false, load->requestURL};
         return postToWebPage([load, error](PageLoader& loader) { loader.webPageFinishTransfer(load, error); });
     }
+    if (load->redirects == 0) load->signIn.Start(networkSession().Logins(), address.url);
+    load->request = {WithoutSignIn(address.text), HeadersFor(page, networkSession(), *load, address.url), Timeout()};
+    networkSend(load);
+}
 
-    const auto forward = [link = std::weak_ptr(link), receiver = std::weak_ptr(load)](const auto& receive) {
+void PageLoader::networkSend(const Load& load) {
+    const auto starting = currentProcess().lock();
+    const auto forward = [link = std::weak_ptr(link), sender = std::weak_ptr(starting), receiver = std::weak_ptr(load)](const auto& receive) {
         const auto target = link.lock();
+        const auto sending = sender.lock();
         const auto current = receiver.lock();
-        if (!target || !current || !target->page) return;
+        if (!target || !target->page || !sending || !sending->running || !current) return;
         const auto protectedPage = Retained<Page>::Share(target->page);
         receive(*protectedPage->loader, current);
     };
     NetworkTransfer::Client client;
+    const auto session = static_cast<const WebsiteDataStore&>(*starting->websiteDataStore).session.identifier;
+    client.didArrive = [receiver = std::weak_ptr(starting->networkProcess), session, address = load->requestURL](const HttpResponse& response) {
+        if (const auto process = receiver.lock()) process->DidReceiveResponse(session, address, response);
+    };
     client.didReceiveResponse = [forward](HttpResponse response) {
         forward([&response](PageLoader& loader, const Load& current) { loader.networkReceiveResponse(current, std::move(response)); });
     };
@@ -278,17 +292,21 @@ void PageLoader::networkStartTransfer(const Load& load) {
     client.didFinish = [forward](std::optional<LoadError> error) {
         forward([&error](PageLoader& loader, const Load& current) { loader.networkFinishTransfer(current, std::move(error)); });
     };
-    load->hasSignIn = load->hasSignIn || HasSignIn(address.url);
-    load->transfer = std::make_unique<NetworkTransfer>(NetworkRequest{WithoutSignIn(address.text), HeadersFor(page, *load, address.url), Timeout()}, std::move(client));
+    load->request.proxy = networkProcess().Proxy();
+    load->request.additionalRootCertificates = networkProcess().AdditionalRootCertificates();
+    load->request.login = load->signIn.Sent();
+    load->transfer = std::make_unique<NetworkTransfer>(load->request, std::move(client));
 }
 
 void PageLoader::networkReceiveResponse(const Load& load, HttpResponse response) {
-    StoreCookies(CookiesOf(page), ParseURL(load->requestURL).url, response);
     if (response.IsRedirect()) {
         load->transfer = nullptr;
         if (++load->redirects > kMaximumRedirects)
             return networkFinishTransfer(load, LoadError{u"", 0, u"Load cannot follow more than 20 redirections", false, load->requestURL});
-        const auto target = TargetOf(*load, response.Header("location"));
+        const auto location = ParseURL(EncodeUtf8(Latin1Text(response.Header("location"))), ParseURL(load->request.address).url);
+        const auto target = TargetOf(*load, location);
+        const auto first = ParseURL(load->url).url;
+        load->signIn.Redirect(networkSession().Logins(), location.url, _ZN3WTF27protocolHostAndPortAreEqualERKNS_3URLES2_(&first, &location.url));
         const auto scheme = ParseURL(target).scheme;
         if (ProgramWebKitVersion() != WebKitVersion::V610 && (scheme == "ftp" || scheme == "ftps"))
             return networkFinishTransfer(load, LoadError{u"WebKitInternal", 0, u"FTP URLs are disabled", false, load->requestURL});
@@ -300,10 +318,10 @@ void PageLoader::networkReceiveResponse(const Load& load, HttpResponse response)
             if (loader.provisionalLoad == load) loader.webPageEndProvisionalLoad(CancelledError());
         });
     }
-    if (response.statusCode == 401 || response.statusCode == 407) {
-        if (load->hasSignIn) Stop("a sign-in with the name in the address");
-        networkRequireNoChallenge("a sign-in");
-    }
+    if (!networkSignIn(load, response)) networkShowResponse(load, std::move(response));
+}
+
+void PageLoader::networkShowResponse(const Load& load, HttpResponse response) {
     postToWebPage([load, received = std::move(response)](PageLoader& loader) {
         load->response = received;
         load->mimeType = received.MimeType();
@@ -319,12 +337,10 @@ void PageLoader::networkReceiveResponse(const Load& load, HttpResponse response)
 
 void PageLoader::networkFinishTransfer(const Load& load, std::optional<LoadError> error) {
     load->transfer = nullptr;
-    if (error && error->IsRefusedCertificate()) networkRequireNoChallenge("a refused certificate");
+    const bool asksClient = !loaderClient && (navigationClient.canAuthenticateAgainstProtectionSpace || navigationClient.didReceiveAuthenticationChallenge);
+    if (error && error->IsRefusedCertificate() && asksClient) Stop("a refused certificate that the navigation client answers");
+    if (error && !error->address) error->address = load->request.address;
     postToWebPage([load, reason = std::move(error)](PageLoader& loader) { loader.webPageFinishTransfer(load, reason); });
-}
-
-void PageLoader::networkRequireNoChallenge(const std::string& subject) const {
-    if (!loaderClient && (navigationClient.canAuthenticateAgainstProtectionSpace || navigationClient.didReceiveAuthenticationChallenge)) Stop(subject + " that the navigation client answers");
 }
 
 std::function<std::string(const std::string& address)> PageLoader::userAgentOfPage() const {
@@ -418,6 +434,7 @@ void PageLoader::webPageCancelArrivingLoad() {
 }
 
 void PageLoader::webPageCommitArrivingDocument(const Load& load) {
+    webPageRequireShownType(*load);
     if (!load->response.Header("refresh").empty()) Stop("a Refresh header");
     if (const auto encoding = load->response.ContentEncoding(); !encoding.empty() && !load->source.bytes.empty()) Stop("a body with the Content-Encoding \"" + encoding + "\"");
     webPageReadSource(*load);

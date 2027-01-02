@@ -65,9 +65,11 @@
 #include "prx/libSceNKWebKit/src/DocumentReader.hpp"
 #include "prx/libSceNKWebKit/src/HttpResponse.hpp"
 #include "prx/libSceNKWebKit/src/LoadError.hpp"
+#include "prx/libSceNKWebKit/src/NetworkProcess.hpp"
 #include "prx/libSceNKWebKit/src/NetworkTransfer.hpp"
 #include "prx/libSceNKWebKit/src/Object.hpp"
 #include "prx/libSceNKWebKit/src/PageLoadState.hpp"
+#include "prx/libSceNKWebKit/src/SignIn.hpp"
 #include "prx/libSceNKWebKit/src/Types.hpp"
 #include "prx/libSceNKWebKit/src/WebCoreSettings.hpp"
 
@@ -113,6 +115,8 @@ struct WebProcess {
     std::uint64_t objectIdentifier = 0;
     std::uint64_t lastItemIdentifier = 0;
     Retained<Object> context;
+    Retained<Object> websiteDataStore;
+    std::shared_ptr<NetworkProcess> networkProcess;
     std::vector<Page*> pages;
     std::size_t shutdownPreventingScopes = 0;
     bool hasCommittedLoad = false;
@@ -210,10 +214,11 @@ struct DocumentLoad {
     bool isErrorPage = false;
     HttpResponse response;
     LoadProgress progress;
+    NetworkRequest request;
+    LoadSignIn signIn;
     std::unique_ptr<NetworkTransfer> transfer;
     int redirects = 0;
     bool isRedirecting = false;
-    bool hasSignIn = false;
     RequestFields fields;
     std::string userAgent;
     bool hasToldTitle = false;
@@ -349,6 +354,15 @@ private:
         bool needsUserAgent;
     };
 
+    struct SignInQuestion {
+        std::uint64_t identifier;
+        Load load;
+        HttpResponse response;
+        SignInArea area;
+        int failures;
+        bool isOfProxy;
+    };
+
     struct Question {
         std::uint64_t identifier;
         WebProcess::Answer answer;
@@ -369,6 +383,7 @@ private:
     void post(Message message);
     void dispatchToWebPage(std::function<void()> message);
     void postToWebPage(Message message);
+    void sendWhileOpen(Message message) const;
     void postToWebPageByWayOfNetworkProcess(Message message);
     void askNetworkProcess(Message message);
     void answerQuestion(std::uint64_t question, bool isFromWebPage);
@@ -424,6 +439,7 @@ private:
     void didPerformServerRedirect(const Load& load);
     void didUpdateHistoryTitle(const Load& load);
     void didReceiveTitle(const std::u16string& title);
+    void didReceiveSignInQuestion(const SignInQuestion& question);
 
     void webPageLoad(const Load& load);
     void webPageReload(const Retained<Navigation>& navigation, const Retained<BackForwardListItem>& item, LoadType type);
@@ -446,6 +462,7 @@ private:
     void webPageReceiveFile(const Load& load, const std::optional<LoadError>& error);
     void webPageReceiveData(const Load& load, const std::vector<std::uint8_t>& bytes);
     void webPageFinishTransfer(const Load& load, const std::optional<LoadError>& error);
+    void webPageRequireShownType(const DocumentLoad& load) const;
     void webPageReadSource(DocumentLoad& load) const;
     void webPageReadArrived(const Load& load);
     void webPageDropHeldText(DocumentLoad& load) const;
@@ -463,9 +480,16 @@ private:
     void webPageTellWaitingTitle();
 
     void networkStartTransfer(const Load& load);
+    void networkSend(const Load& load);
     void networkReceiveResponse(const Load& load, HttpResponse response);
+    void networkShowResponse(const Load& load, HttpResponse response);
+    bool networkSignIn(const Load& load, const HttpResponse& response);
+    void networkAskForLogin(SignInQuestion question);
+    void networkReceiveSignInAnswer(std::uint64_t identifier, AuthenticationDecisionListener::Decision decision, const Login& login);
+    void networkUseSignInAnswer(const SignInQuestion& question, AuthenticationDecisionListener::Decision decision, const Login& login);
     void networkFinishTransfer(const Load& load, std::optional<LoadError> error);
-    void networkRequireNoChallenge(const std::string& subject) const;
+    NetworkProcess& networkProcess() const;
+    NetworkSession& networkSession() const;
     std::function<std::string(const std::string& address)> userAgentOfPage() const;
 
     Page& page;
@@ -488,6 +512,8 @@ private:
     mutable std::mutex questionsMutex;
     std::vector<Question> openQuestions;
     std::uint64_t lastQuestion = 0;
+    std::vector<SignInQuestion> openSignIns;
+    std::uint64_t lastSignIn = 0;
     bool isHandlingFailedLoad = false;
     std::string failingURL;
     bool isLoadingAlternateHTMLForFailedLoad = false;

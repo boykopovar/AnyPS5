@@ -253,11 +253,38 @@ void SessionCookieJar::deleteCookie(const WtfAbi::String& name, const WtfAbi::St
     });
 }
 
+void SessionCookieJar::deleteCookiesOfDomain(const WtfAbi::String& domain, bool includeHTTPOnly) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    std::erase_if(m_cookies, [&](const Cookie& stored) {
+        return SameText(stored.domain, domain) && (includeHTTPOnly || !stored.httpOnly);
+    });
+}
+
 CookieVector SessionCookieJar::storedCookies(CookieText text) const {
     CookieVector cookies;
     std::lock_guard<std::mutex> lock(m_mutex);
     for (const auto& stored : m_cookies) cookies.append(ReadBack(stored, text));
     return cookies;
+}
+
+std::vector<WtfAbi::String> SessionCookieJar::domains() const {
+    std::vector<WtfAbi::String> domains;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        for (const auto& stored : m_cookies) domains.push_back(MakeText(Units(View(stored.domain)), CookieText::Wide));
+    }
+    std::sort(domains.begin(), domains.end(), [](const auto& left, const auto& right) { return _ZN3WTF16codePointCompareERKNS_6StringES2_(left, right) < 0; });
+    domains.erase(std::unique(domains.begin(), domains.end(), SameText), domains.end());
+    return domains;
+}
+
+bool SessionCookieJar::canAcceptCookieFromScript(const Cookie& cookie, const WtfAbi::URL& url) const {
+    if (_ZN7WebCore14isPublicSuffixERKN3WTF6StringE(&cookie.domain) || cookie.httpOnly) return false;
+    if ((url.bits & 1U) == 0 || !DomainMatches(Units(View(cookie.domain)), LowercaseUnits(_ZNK3WTF3URL4hostEv(&url)))) return false;
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return std::none_of(m_cookies.begin(), m_cookies.end(), [&](const Cookie& stored) {
+        return stored.httpOnly && SameText(stored.name, cookie.name) && SameText(stored.domain, cookie.domain) && SameText(stored.path, cookie.path);
+    });
 }
 
 std::optional<CookieVector> SessionCookieJar::searchCookies(const WtfAbi::URL& url, bool includeHTTPOnly, bool includeSecure) const {
@@ -313,6 +340,11 @@ void SessionCookieJar::addCookie(const Cookie& cookie, const WtfAbi::URL& url) {
 void SessionCookieJar::deleteAllCookies() {
     std::lock_guard<std::mutex> lock(m_mutex);
     m_cookies.clear();
+}
+
+void SessionCookieJar::deleteSessionCookies() {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    std::erase_if(m_cookies, [](const Cookie& stored) { return stored.session; });
 }
 
 CookieVector SessionCookieJar::cookiesForURL(const WtfAbi::URL& url) const {

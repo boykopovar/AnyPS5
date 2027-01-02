@@ -114,10 +114,12 @@ struct Scene {
     using Answer = std::function<void(Scene& scene, const void* listener)>;
 
     Scene() : Scene(nullptr) {}
-    explicit Scene(const Scene* related) : context(related ? WKRetain(related->context.Get()) : WKContextCreate()) {
+    explicit Scene(const Scene* related) : Scene(related ? WKRetain(related->context.Get()) : WKContextCreate(), related ? related->page : nullptr, nullptr) {}
+    Scene(const void* contextRef, const void* relatedPage, const void* dataStore) : context(contextRef) {
         const Owned configuration(WKPageConfigurationCreate());
         WKPageConfigurationSetContext(configuration.Get(), context.Get());
-        WKPageConfigurationSetRelatedPage(configuration.Get(), related ? related->page : nullptr);
+        WKPageConfigurationSetRelatedPage(configuration.Get(), relatedPage);
+        if (dataStore) WKPageConfigurationSetWebsiteDataStore(configuration.Get(), dataStore);
         view = WKViewCreate(configuration.Get());
         page = WKViewGetPage(view);
         Listen();

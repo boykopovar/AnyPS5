@@ -1,11 +1,12 @@
 #pragma once
 
 #include "prx/libSceNKWebKit/include/ContextClientExports.hpp"
+#include "prx/libSceNKWebKit/src/NetworkProcess.hpp"
 #include "prx/libSceNKWebKit/src/Object.hpp"
 #include "prx/libSceNKWebKit/src/Preferences.hpp"
-#include "prx/libSceNKWebKit/src/SessionCookieJar.hpp"
 #include "prx/libSceNKWebKit/src/Types.hpp"
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -19,7 +20,9 @@
 
 namespace NKWebKit {
 
+class HTTPCookieStore;
 class PageLoader;
+class ProcessPool;
 struct WebProcess;
 
 class PageConfiguration final : public ObjectOf<ObjectType::PageConfiguration> {
@@ -121,6 +124,18 @@ public:
 };
 class WebsiteDataStore : public ObjectOf<ObjectType::WebsiteDataStore> {
 public:
+    WebsiteDataStore();
+    explicit WebsiteDataStore(bool isPersistent, const std::optional<std::u16string>& cookieFile = std::nullopt);
+    explicit WebsiteDataStore(NetworkSessionSettings settings);
+    ~WebsiteDataStore() override;
+
+    HTTPCookieStore& CookieStore();
+    NetworkProcessProxy& ConnectToNetworkProcess() const;
+    std::vector<ProcessPool*> Contexts() const;
+    void SetProxy(NetworkProxy proxy);
+    void SetAdditionalRootCertificates(std::string certificates);
+
+    NetworkSessionSettings session;
     bool resourceLoadStatisticsEnabled = false;
     bool resourceLoadStatisticsDebugMode = false;
     std::vector<std::string> debugPrevalentResources;
@@ -144,9 +159,40 @@ public:
     std::set<std::pair<std::string, std::string>> topFrameUniqueRedirectFromPairs;
     std::set<std::pair<std::string, std::string>> topFrameUniqueRedirectToPairs;
     std::unordered_set<std::string> veryPrevalentResourceHosts;
-    WebCoreAbi::SessionCookieJar cookies;
+
+private:
+    void tellNetworkProcesses(const NetworkProcessProxy::Message& message) const;
+
+    Retained<HTTPCookieStore> cookieStore;
 };
 const Retained<Object>& DefaultWebsiteDataStore();
+bool HasDefaultWebsiteDataStore();
+
+class HTTPCookieStore final : public ObjectOf<ObjectType::HTTPCookieStore> {
+public:
+    using Completion = std::function<void()>;
+
+    explicit HTTPCookieStore(WebsiteDataStore& dataStore);
+
+    void DeleteAllCookies(Completion completion) const;
+    void SetAcceptPolicy(CookieAcceptPolicy policy, Completion completion) const;
+    void SetCookieForHostname(const std::string& hostname, const std::u16string& text, const char* function) const;
+
+    WebsiteDataStore* dataStore;
+
+private:
+    NetworkProcessProxy* networkProcess() const;
+
+    std::uint64_t session;
+    Retained<Object> heldDataStore;
+};
+
+class CookieManager final : public ObjectOf<ObjectType::CookieManager> {
+public:
+    explicit CookieManager(ProcessPool* context) : context(context) {}
+
+    ProcessPool* context;
+};
 
 inline Page* MutablePage(const void* pageRef, const char* function) {
     auto* page = Cast<Page>(pageRef, function);
@@ -207,8 +253,15 @@ public:
 
 class ProcessPool final : public ObjectOf<ObjectType::ProcessPool> {
 public:
-    ProcessPool() : configuration(Make<ProcessPoolConfiguration>()) {}
-    explicit ProcessPool(Retained<ProcessPoolConfiguration> config) : configuration(std::move(config)) {}
+    ProcessPool() : ProcessPool(Make<ProcessPoolConfiguration>()) {}
+    explicit ProcessPool(Retained<ProcessPoolConfiguration> config);
+    ~ProcessPool() override;
+
+    static std::vector<ProcessPool*>& All();
+    bool HasPagesOf(const WebsiteDataStore& dataStore) const;
+    NetworkProcessProxy& EnsureNetworkProcess(const WebsiteDataStore* requester = nullptr);
+    Retained<Object> PrimaryDataStore();
+    void AddSessionOf(const WebsiteDataStore& dataStore) const;
 
     Retained<ProcessPoolConfiguration> configuration;
     mutable Retained<GeolocationManager> geolocationManager;
@@ -249,6 +302,12 @@ mutable Retained<IconDatabase> iconDatabase;
     WKContextHistoryClientV0 historyClient{};
     WKContextInjectedBundleClientV2 injectedBundleClient{};
     bool visitedLinksPopulated = false;
+    Retained<Object> websiteDataStore;
+    Retained<CookieManager> cookieManager;
+    std::shared_ptr<NetworkProcessProxy> networkProcess;
+
+private:
+    void addSessionsOf(const WebProcess& process) const;
 };
 
 class WebsiteDataStoreConfiguration final : public ObjectOf<ObjectType::WebsiteDataStoreConfiguration> {

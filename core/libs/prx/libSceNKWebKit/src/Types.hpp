@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -566,8 +567,25 @@ private:
 class AuthenticationDecisionListener final : public ObjectOf<ObjectType::AuthenticationDecisionListener> {
 public:
     enum class Decision { None, Cancel, UseCredential, RejectProtectionSpace };
+    using CompletionHandler = std::function<void(Decision decision, const Object* credential)>;
+
+    ~AuthenticationDecisionListener() override { Answer(Decision::Cancel); }
+
+    void Answer(Decision answer, Retained<Object> given = nullptr) {
+        CompletionHandler handler;
+        {
+            const std::lock_guard lock(answerMutex);
+            decision = answer;
+            credential = given;
+            handler = std::exchange(completionHandler, nullptr);
+        }
+        if (handler) handler(answer, given.Get());
+    }
+
     Decision decision = Decision::None;
     Retained<Object> credential;
+    CompletionHandler completionHandler;
+    std::mutex answerMutex;
 };
 
 class AuthenticationChallenge final : public ObjectOf<ObjectType::AuthenticationChallenge> {

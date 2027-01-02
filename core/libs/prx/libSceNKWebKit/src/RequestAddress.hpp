@@ -22,6 +22,7 @@ std::string Text(const WtfAbi::StringView& view);
 std::string Latin1Bytes(const WtfAbi::StringView& view);
 RequestURL ParseURL(const std::string& text, const WtfAbi::URL& base = {});
 bool IsOfNetwork(const RequestURL& url);
+WebCoreAbi::OwnedUrl WithoutSignIn(WebCoreAbi::OwnedUrl url);
 std::string WithoutSignIn(const std::string& address);
 
 }  // namespace NKWebKit

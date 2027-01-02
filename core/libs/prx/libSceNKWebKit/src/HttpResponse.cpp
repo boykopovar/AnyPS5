@@ -114,6 +114,16 @@ std::string HttpResponse::Header(std::string_view name) const {
     return {};
 }
 
+std::string HttpResponse::JoinedHeader(std::string_view name) const {
+    std::string joined;
+    for (const std::string_view line : headers) {
+        if (!IsNamed(line, name)) continue;
+        if (!joined.empty()) joined += ", ";
+        joined += StripSpace(line.substr(line.find(':') + 1));
+    }
+    return joined;
+}
+
 bool HttpResponse::IsRedirect() const {
     if (statusCode <= 300 || statusCode >= 400 || (statusCode >= 304 && statusCode <= 306)) return false;
     return !Header("location").empty();
