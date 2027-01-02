@@ -594,7 +594,7 @@ bool Matcher::matchesPseudoClass(const Selector& selector, const Element& elemen
     case NthOfType:
     case OnlyChild:
     case OnlyOfType:
-        return Dom::ParentElement(element) && matchesPosition(selector, element);
+        return (Dom::ParentElement(element) || ProgramWebKitVersion() == WebKitVersion::V616) && matchesPosition(selector, element);
     default:
         return MatchesState(type, element);
     }
@@ -603,7 +603,8 @@ bool Matcher::matchesPseudoClass(const Selector& selector, const Element& elemen
 bool Matcher::matchesPosition(const Selector& selector, const Element& element) const {
     using enum PseudoClassType;
     const auto isTwin = [&](const Element& sibling) { return HasSameType(sibling, element); };
-    const bool isParsed = HasFlag(*element.parentNode, NodeFlagIsParsingChildrenFinished);
+    const Element* const parent = Dom::ParentElement(element);
+    const bool isParsed = !parent || HasFlag(*parent, NodeFlagIsParsingChildrenFinished);
     switch (selector.PseudoClass()) {
     case FirstChild:
         return !Previous(element);
