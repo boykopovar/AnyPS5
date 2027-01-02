@@ -496,6 +496,24 @@ bool replace_synced_memory_file(const std::filesystem::path& path, std::span<con
     return replaced;
 }
 
+bool memory_holds(std::fstream& memory, const std::vector<MemoryWrite>& writes) {
+    std::vector<char> stored;
+    for (const MemoryWrite& write : writes) {
+        stored.resize(write.size);
+        memory.seekg(static_cast<std::streamoff>(write.offset));
+        if (!memory.read(stored.data(), static_cast<std::streamsize>(write.size)) || std::memcmp(stored.data(), write.data, write.size) != 0) {
+            memory.clear();
+            return false;
+        }
+    }
+    return true;
+}
+
+bool param_file_holds(const std::string& path, std::span<const char> param) {
+    std::vector<char> stored;
+    return read_file_all(path, stored, param.size()) && std::ranges::equal(stored, param);
+}
+
 bool apply_memory_journal(std::fstream& memory, const std::string& path, const std::string& journal, const std::vector<MemoryWrite>& writes, std::span<const char> param) {
     for (const MemoryWrite& write : writes) {
         memory.seekp(static_cast<std::streamoff>(write.offset));
@@ -1220,9 +1238,9 @@ static bool backup_file_readable(const std::filesystem::path& path) {
     if (!file) {
         return false;
     }
-    char chunk[BACKUP_READ_CHUNK];
+    const auto chunk = std::make_unique_for_overwrite<char[]>(BACKUP_READ_CHUNK);
     while (file) {
-        file.read(chunk, static_cast<std::streamsize>(sizeof(chunk)));
+        file.read(chunk.get(), static_cast<std::streamsize>(BACKUP_READ_CHUNK));
         if (file.bad()) {
             return false;
         }
@@ -1306,13 +1324,13 @@ static bool same_file_bytes(const std::filesystem::path& left, const std::filesy
     if (!leftFile || !rightFile) {
         return false;
     }
-    char leftChunk[BACKUP_READ_CHUNK];
-    char rightChunk[BACKUP_READ_CHUNK];
+    const auto leftChunk = std::make_unique_for_overwrite<char[]>(BACKUP_READ_CHUNK);
+    const auto rightChunk = std::make_unique_for_overwrite<char[]>(BACKUP_READ_CHUNK);
     while (leftFile && rightFile) {
-        leftFile.read(leftChunk, static_cast<std::streamsize>(sizeof(leftChunk)));
-        rightFile.read(rightChunk, static_cast<std::streamsize>(sizeof(rightChunk)));
+        leftFile.read(leftChunk.get(), static_cast<std::streamsize>(BACKUP_READ_CHUNK));
+        rightFile.read(rightChunk.get(), static_cast<std::streamsize>(BACKUP_READ_CHUNK));
         if (leftFile.bad() || rightFile.bad() || leftFile.gcount() != rightFile.gcount() ||
-            std::memcmp(leftChunk, rightChunk, static_cast<std::size_t>(leftFile.gcount())) != 0) {
+            std::memcmp(leftChunk.get(), rightChunk.get(), static_cast<std::size_t>(leftFile.gcount())) != 0) {
             return false;
         }
     }
@@ -2413,7 +2431,8 @@ static int setSaveDataMemory2(const SaveDataMemorySet2* set_param, SetMemoryTrac
             return SAVE_DATA_ERROR_PARAMETER;
         }
     }
-    const auto paramBytes = localSet.param != nullptr
+    const std::string paramPath = mem_path(localSet.user_id, localSet.slot_id, "param");
+    auto paramBytes = localSet.param != nullptr
         ? std::span<const char>(reinterpret_cast<const char*>(&localParam), sizeof(localParam))
         : std::span<const char>{};
     const std::uint32_t n = localSet.data != nullptr ? (localSet.data_num != 0 ? localSet.data_num : 1u) : 0u;
@@ -2447,19 +2466,28 @@ static int setSaveDataMemory2(const SaveDataMemorySet2* set_param, SetMemoryTrac
                 writes.push_back({d.offset, d.buf_size, writeBuf.data()});
             }
         }
+        if (!paramBytes.empty() && param_file_holds(paramPath, paramBytes)) {
+            paramBytes = {};
+        }
+        std::fstream memory;
         if (!writes.empty()) {
-            std::fstream memory(path, std::ios::binary | std::ios::in | std::ios::out);
+            memory.open(path, std::ios::binary | std::ios::in | std::ios::out);
             if (!memory) {
                 errno = savedErrno;
                 return SAVE_DATA_ERROR_INTERNAL;
             }
+            if (memory_holds(memory, writes)) {
+                writes.clear();
+            }
+        }
+        if (!writes.empty()) {
             const std::string journal = mem_path(localSet.user_id, localSet.slot_id, "journal");
             const auto bytes = encode_memory_journal(writes, paramBytes);
             if (!replace_synced_memory_file(journal, bytes) || !apply_memory_journal(memory, path, journal, writes, paramBytes)) {
                 errno = savedErrno;
                 return SAVE_DATA_ERROR_INTERNAL;
             }
-        } else if (!paramBytes.empty() && !replace_synced_memory_file(mem_path(localSet.user_id, localSet.slot_id, "param"), paramBytes)) {
+        } else if (!paramBytes.empty() && !replace_synced_memory_file(paramPath, paramBytes)) {
             errno = savedErrno;
             return SAVE_DATA_ERROR_INTERNAL;
         }

@@ -61,11 +61,14 @@
  * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
+#include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libSceNKWebKit/include/InspectorConsoleMessageExports.hpp"
 
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/src/WtfJsonAccess.hpp"
 
+#include <cerrno>
 #include <stdexcept>
 #include <utility>
 
@@ -74,39 +77,95 @@ namespace {
 using NKWebKit::InspectorAbi::ConsoleMessage;
 using NKWebKit::InspectorAbi::ScriptArguments;
 
+struct ErrnoGuard {
+    int savedErrno = errno;
+    ~ErrnoGuard() noexcept { errno = savedErrno; }
+};
+
+template<typename T>
+T ReadGuest(const T* source, const char* caller) {
+    T value{};
+    const ErrnoGuard saved;
+    if (!GuestCopyIn_nid_no_patch(&value, source, sizeof(value)))
+        GuestFault_nid_no_patch(caller);
+    return value;
+}
+
+template<typename T>
+void WriteGuest(T* destination, const T& value, const char* caller) {
+    const ErrnoGuard saved;
+    if (!GuestCopyOut_nid_no_patch(destination, &value, sizeof(value)))
+        GuestFault_nid_no_patch(caller);
+}
+
+void RequireWritable(void* destination, std::size_t size, const char* caller) {
+    const ErrnoGuard saved;
+    const GuestArena::HostWrite guard(destination, size);
+    if (!guard.Open() || !GuestWritable_nid_no_patch(destination, size))
+        GuestFault_nid_no_patch(caller);
+}
+
+std::uint64_t ReadStrongValue(const NKWebKit::JscAbi::Strong* strong, const char* caller) {
+    std::uint64_t* const slot = ReadGuest(&strong->slot, caller);
+    return slot ? ReadGuest(slot, caller) : 0;
+}
+
 template<typename TObject>
-TObject& Checked(TObject* object) {
+TObject* RequireObject(TObject* object) {
     if (!object) throw std::invalid_argument("null Inspector console object");
-    return *object;
+    return object;
 }
 
 template<typename TElement>
-void DestroyVector(TElement*& buffer, unsigned size) {
-    TElement* const elements = std::exchange(buffer, nullptr);
-    for (unsigned i = 0; i < size; ++i) elements[i].~TElement();
+void DestroyVector(TElement*& buffer, unsigned size, const char* caller) {
+    TElement* const elements = ReadGuest(&buffer, caller);
+    TElement* const nullElements = nullptr;
+    WriteGuest(&buffer, nullElements, caller);
+    if (size) {
+        if (!elements) GuestFault_nid_no_patch(caller);
+        RequireWritable(elements, static_cast<std::size_t>(size) * sizeof(TElement), caller);
+        for (unsigned i = 0; i < size; ++i) elements[i].~TElement();
+    }
     if (elements) _ZN3WTF8fastFreeEPv(elements);
 }
 
-void Destroy(ScriptArguments& arguments) {
-    DestroyVector(arguments.arguments, std::exchange(arguments.argumentCount, 0));
-    arguments.globalObject.Clear();
+void Destroy(ScriptArguments* arguments, const char* caller) {
+    RequireWritable(arguments, sizeof(*arguments), caller);
+    const unsigned count = ReadGuest(&arguments->argumentCount, caller);
+    const unsigned zero = 0;
+    WriteGuest(&arguments->argumentCount, zero, caller);
+    DestroyVector(arguments->arguments, count, caller);
+    arguments->globalObject.Clear();
 }
 
-void Release(ScriptArguments* arguments) {
-    if (!arguments || --arguments->refCount) return;
-    Destroy(*arguments);
+void Release(ScriptArguments* arguments, const char* caller) {
+    if (!arguments) return;
+    const unsigned remaining = ReadGuest(&arguments->refCount, caller) - 1;
+    WriteGuest(&arguments->refCount, remaining, caller);
+    if (remaining) return;
+    Destroy(arguments, caller);
     _ZN3WTF8fastFreeEPv(arguments);
 }
 
-void Destroy(ConsoleMessage* self) {
-    ConsoleMessage& message = Checked(self);
-    message.requestId = {};
-    message.globalObject.Clear();
-    message.url = {};
-    DestroyVector(message.logValues, std::exchange(message.logValueCount, 0));
-    NKWebKit::InspectorAbi::Release(std::exchange(message.callStack, nullptr));
-    Release(std::exchange(message.arguments, nullptr));
-    message.message = {};
+void Destroy(ConsoleMessage* self, const char* caller) {
+    ConsoleMessage* const message = RequireObject(self);
+    RequireWritable(message, sizeof(*message), caller);
+    message->requestId = {};
+    message->globalObject.Clear();
+    message->url = {};
+    const unsigned logCount = ReadGuest(&message->logValueCount, caller);
+    const unsigned zero = 0;
+    WriteGuest(&message->logValueCount, zero, caller);
+    DestroyVector(message->logValues, logCount, caller);
+    auto* const callStack = ReadGuest(&message->callStack, caller);
+    decltype(message->callStack) nullCallStack = nullptr;
+    WriteGuest(&message->callStack, nullCallStack, caller);
+    NKWebKit::InspectorAbi::Release(callStack);
+    auto* const arguments = ReadGuest(&message->arguments, caller);
+    ScriptArguments* const nullArguments = nullptr;
+    WriteGuest(&message->arguments, nullArguments, caller);
+    Release(arguments, caller);
+    message->message = {};
 }
 
 }  // namespace
@@ -114,62 +173,73 @@ void Destroy(ConsoleMessage* self) {
 extern "C" {
 
 void APS5_VABI _ZN9Inspector14ConsoleMessageD2Ev(ConsoleMessage* self) {
-    Destroy(self);
+    Destroy(self, __func__);
 }
 
 void APS5_VABI _ZN9Inspector14ConsoleMessageD1Ev(ConsoleMessage* self) {
-    Destroy(self);
+    Destroy(self, __func__);
 }
 
 void APS5_VABI _ZN9Inspector14ConsoleMessage5clearEv(ConsoleMessage* self) {
-    ConsoleMessage& message = Checked(self);
-    if (!message.message.impl) message.message = NKWebKit::JsonAbi::MakeString({"<message collected>"});
-    Release(std::exchange(message.arguments, nullptr));
-    if (message.globalObject) message.globalObject.Clear();
+    ConsoleMessage* const message = RequireObject(self);
+    RequireWritable(message, sizeof(*message), __func__);
+    if (!ReadGuest(&message->message.impl, __func__)) message->message = NKWebKit::JsonAbi::MakeString({"<message collected>"});
+    ScriptArguments* const arguments = ReadGuest(&message->arguments, __func__);
+    ScriptArguments* const nullArguments = nullptr;
+    WriteGuest(&message->arguments, nullArguments, __func__);
+    Release(arguments, __func__);
+    if (ReadStrongValue(&message->globalObject, __func__)) message->globalObject.Clear();
 }
 
 void APS5_VABI _ZN9Inspector14ConsoleMessage14incrementCountEv(ConsoleMessage* self) {
-    ++Checked(self).repeatCount;
+    ConsoleMessage* const message = RequireObject(self);
+    const unsigned count = ReadGuest(&message->repeatCount, __func__);
+    WriteGuest(&message->repeatCount, count + 1, __func__);
 }
 
 unsigned APS5_VABI _ZNK9Inspector14ConsoleMessage13argumentCountEv(const ConsoleMessage* self) {
-    const ScriptArguments* arguments = Checked(self).arguments;
-    return arguments ? arguments->argumentCount : 0;
+    const ScriptArguments* arguments = ReadGuest(&RequireObject(self)->arguments, __func__);
+    return arguments ? ReadGuest(&arguments->argumentCount, __func__) : 0;
 }
 
 void* APS5_VABI _ZNK9Inspector14ConsoleMessage12globalObjectEv(const ConsoleMessage* self) {
-    const ConsoleMessage& message = Checked(self);
-    return reinterpret_cast<void*>((message.arguments ? message.arguments->globalObject : message.globalObject).Get());
+    const ConsoleMessage* const message = RequireObject(self);
+    const ScriptArguments* const arguments = ReadGuest(&message->arguments, __func__);
+    const NKWebKit::JscAbi::Strong* const strong = arguments ? &arguments->globalObject : &message->globalObject;
+    return reinterpret_cast<void*>(ReadStrongValue(strong, __func__));
 }
 
 std::uint8_t APS5_VABI _ZNK9Inspector14ConsoleMessage6sourceEv(const ConsoleMessage* self) {
-    return Checked(self).source;
+    return ReadGuest(&RequireObject(self)->source, __func__);
 }
 
 std::uint8_t APS5_VABI _ZNK9Inspector14ConsoleMessage4typeEv(const ConsoleMessage* self) {
-    return Checked(self).type;
+    return ReadGuest(&RequireObject(self)->type, __func__);
 }
 
 std::uint8_t APS5_VABI _ZNK9Inspector14ConsoleMessage5levelEv(const ConsoleMessage* self) {
-    return Checked(self).level;
+    return ReadGuest(&RequireObject(self)->level, __func__);
 }
 
 void APS5_VABI _ZN9Inspector15ScriptArgumentsD2Ev(ScriptArguments* self) {
-    Destroy(Checked(self));
+    Destroy(RequireObject(self), __func__);
 }
 
 void APS5_VABI _ZN9Inspector15ScriptArgumentsD1Ev(ScriptArguments* self) {
-    Destroy(Checked(self));
+    Destroy(RequireObject(self), __func__);
 }
 
 std::uint64_t APS5_VABI _ZNK9Inspector15ScriptArguments10argumentAtEm(const ScriptArguments* self, std::size_t index) {
-    const ScriptArguments& arguments = Checked(self);
-    if (index >= arguments.argumentCount) throw std::out_of_range("Inspector::ScriptArguments::argumentAt");
-    return arguments.arguments[index].Get();
+    const ScriptArguments* const arguments = RequireObject(self);
+    const unsigned count = ReadGuest(&arguments->argumentCount, __func__);
+    if (index >= count) throw std::out_of_range("Inspector::ScriptArguments::argumentAt");
+    const NKWebKit::JscAbi::Strong* const buffer = ReadGuest(&arguments->arguments, __func__);
+    if (!buffer) GuestFault_nid_no_patch(__func__);
+    return ReadStrongValue(&buffer[index], __func__);
 }
 
 void* APS5_VABI _ZNK9Inspector15ScriptArguments12globalObjectEv(const ScriptArguments* self) {
-    return reinterpret_cast<void*>(Checked(self).globalObject.Get());
+    return reinterpret_cast<void*>(ReadStrongValue(&RequireObject(self)->globalObject, __func__));
 }
 
 }

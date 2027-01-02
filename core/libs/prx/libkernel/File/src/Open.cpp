@@ -237,6 +237,7 @@ static std::int64_t NativeWrite(int fd, const void* buf, std::size_t n) {
         return -1;
     }
     const bool parts = NativeTransfersInParts(handle, n, "sceKernelWrite");
+    if (File::RefusesConsoleSource(fd, handle, buf, n)) return -1;
     std::size_t done = 0;
     do {
         const auto part = parts ? File::TransferPartBytes(n, done) : n;
@@ -702,7 +703,7 @@ int APS5_VABI sceKernelClose(int d) {
 static std::int64_t KernelRead(int d, void* buf, std::size_t nbytes) {
     if (File::IsDirectoryDescriptor(d)) return SceErrorFromErrno(EISDIR);
     if (IsKqueueDescriptor_nid_no_patch(d) || IsKsemDescriptor(d)) return nbytes == 0 ? 0 : SCE_KERNEL_ERROR_EOPNOTSUPP;
-    if (GuestSockets::IsOpen(d)) {
+    if (GuestSockets::Transfers(d)) {
         const auto n = GuestSockets::Read(d, buf, nbytes);
         return n < 0 ? SceKernelError(*__error_nid_postfix()) : n;
     }
@@ -713,7 +714,7 @@ static std::int64_t KernelRead(int d, void* buf, std::size_t nbytes) {
     }
     const GuestArena::HostWrite destination(buf, nbytes);
     if (!destination.Open()) errno = EFAULT;
-    else if (File::ReadRandomDevice(d, buf, nbytes)) return static_cast<std::int64_t>(nbytes);
+    else if (const auto random = File::ReadRandomDevice(d, buf, nbytes)) return *random < 0 ? SceErrorFromErrno(static_cast<int>(-*random)) : *random;
     else if (const auto archived = File::ReadArchivedFile(d, buf, nbytes, nullptr)) return *archived < 0 ? SceIoErrorFromErrno(static_cast<int>(-*archived)) : *archived;
     auto n = destination.Open() ? NativeRead(d, buf, nbytes) : -1;
     if (n < 0) return SceIoErrorFromErrno(errno);
@@ -728,7 +729,7 @@ std::int64_t APS5_VABI sceKernelRead(int d, void* buf, std::size_t nbytes) {
 static std::int64_t KernelWrite(int d, const void* buf, std::size_t nbytes) {
     if (File::IsVirtualDirectoryDescriptor(d)) return SceErrorFromErrno(EISDIR);
     if (IsKqueueDescriptor_nid_no_patch(d) || IsKsemDescriptor(d)) return SCE_KERNEL_ERROR_EOPNOTSUPP;
-    if (GuestSockets::IsOpen(d)) {
+    if (GuestSockets::Transfers(d)) {
         const auto n = GuestSockets::Write(d, buf, nbytes);
         return n < 0 ? SceKernelError(*__error_nid_postfix()) : n;
     }
@@ -760,7 +761,7 @@ static bool SeekOverflows(int d, std::int64_t offset, int whence) {
 }
 
 static std::int64_t LseekDescriptorError(int d) {
-    if (GuestSockets::IsOpen(d) || IsKqueueDescriptor_nid_no_patch(d) || IsKsemDescriptor(d)) return SCE_KERNEL_ERROR_ESPIPE;
+    if (GuestSockets::Transfers(d) || IsKqueueDescriptor_nid_no_patch(d) || IsKsemDescriptor(d)) return SCE_KERNEL_ERROR_ESPIPE;
     if (File::IsArchivedFile(d)) return 0;
 #ifdef _WIN32
     if (File::DirectoryDescriptorPath(d)) return 0;
@@ -776,7 +777,7 @@ static std::int64_t LseekDescriptorError(int d) {
 
 std::int64_t APS5_VABI sceKernelLseek(int d, std::int64_t offset, int whence) {
     return File::RunKernelFileCall([&]() -> std::int64_t {
-        if (GuestSockets::IsOpen(d) || IsKqueueDescriptor_nid_no_patch(d) || IsKsemDescriptor(d)) return SCE_KERNEL_ERROR_ESPIPE;
+        if (GuestSockets::Transfers(d) || IsKqueueDescriptor_nid_no_patch(d) || IsKsemDescriptor(d)) return SCE_KERNEL_ERROR_ESPIPE;
         if (whence < 0 || whence > 2) {
             if (const std::int64_t error = LseekDescriptorError(d)) return error;
             if (whence != File::SeekData && whence != File::SeekHole) return SCE_KERNEL_ERROR_EINVAL;

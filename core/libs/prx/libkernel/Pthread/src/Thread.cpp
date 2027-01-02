@@ -22,7 +22,6 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
-#include <condition_variable>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
@@ -32,6 +31,7 @@
 #include <list>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -1248,25 +1248,26 @@ void ThreadCancel::CleanupRestore(void* mark) {
     CurrentGuestState().cleanupHandlers = static_cast<CleanupHandler*>(mark);
 }
 
-void ThreadCancel::BeginWait(TimedWait::Condition* condition) {
-    auto& state = CurrentGuestState();
-    if (!state.current) return;
+static ThreadCancel::Registration ReplaceCancelWait(Pthread thread, const ThreadCancel::Registration& wait) {
 #ifndef _WIN32
     TimedWait::DeliveryDeferral deferral;
 #endif
-    std::lock_guard lock(state.current->cancelLock);
-    state.current->cancelWait = condition;
-    state.current->cancelWaitInactive = condition && (state.exiting || state.cancelState != GUEST_CANCEL_ENABLE);
+    std::lock_guard lock(thread->cancelLock);
+    return {std::exchange(thread->cancelWait, wait.condition), std::exchange(thread->cancelWaitInactive, wait.inactive)};
 }
 
-void ThreadCancel::EndWait() {
+ThreadCancel::Registration ThreadCancel::BeginWait(TimedWait::Condition* condition) {
+    const auto& state = CurrentGuestState();
+    if (!state.current) return {};
+    return ReplaceCancelWait(state.current, {condition, state.exiting || state.cancelState != GUEST_CANCEL_ENABLE});
+}
+
+void ThreadCancel::EndWait(const Registration& outer) {
+    if (!CurrentGuestState().current) return;
+    ReplaceCancelWait(CurrentGuestState().current, outer);
+    if (outer.condition && !outer.inactive && CurrentGuestState().current->cancelPending.load()) outer.condition->NotifyAll();
 #ifndef _WIN32
-    if (CurrentGuestState().current) {
-        BeginWait(nullptr);
-        TimedWait::DeliverDeferred();
-    }
-#else
-    BeginWait(nullptr);
+    TimedWait::DeliverDeferred();
 #endif
 }
 
@@ -2380,8 +2381,30 @@ int APS5_VABI scePthreadSetprio(Pthread thread, int prio) {
 }
 
 static std::mutex sceOnceMutex;
-static std::condition_variable sceOnceChanged;
+static TimedWait::Condition sceOnceChanged;
 static std::unordered_set<int32_t*> sceOnceRunning;
+
+struct OnceWaitStateLock {
+    std::mutex& mutex;
+#ifndef _WIN32
+    std::optional<TimedWait::DeliveryDeferral> deferral{};
+#endif
+
+    void lock() {
+#ifndef _WIN32
+        deferral.emplace();
+#endif
+        mutex.lock();
+    }
+
+    void unlock() {
+        mutex.unlock();
+#ifndef _WIN32
+        deferral.reset();
+        TimedWait::DeliverDeferred();
+#endif
+    }
+};
 
 static bool ReadSceOnceState(const int32_t* once, int32_t& state) {
     const int savedErrno = errno;
@@ -2399,12 +2422,25 @@ static bool WriteSceOnceState(int32_t* once, int32_t state) {
 
 static void APS5_VABI ResetOnce(void* once) {
     auto* const control = static_cast<int32_t*>(once);
+#ifndef _WIN32
+    {
+        TimedWait::DeliveryDeferral deferral;
+        {
+            std::lock_guard lock(sceOnceMutex);
+            WriteSceOnceState(control, 0);
+            sceOnceRunning.erase(control);
+        }
+        sceOnceChanged.NotifyAll();
+    }
+    TimedWait::DeliverDeferred();
+#else
     {
         std::lock_guard lock(sceOnceMutex);
         WriteSceOnceState(control, 0);
         sceOnceRunning.erase(control);
     }
-    sceOnceChanged.notify_all();
+    sceOnceChanged.NotifyAll();
+#endif
 }
 
 int APS5_VABI scePthreadOnce(int32_t* once, void (APS5_VABI* init)(void)) {
@@ -2412,8 +2448,9 @@ int APS5_VABI scePthreadOnce(int32_t* once, void (APS5_VABI* init)(void)) {
     constexpr int32_t Never = 0;
     constexpr int32_t Done = 1;
     constexpr int32_t Running = 2;
-    std::unique_lock lock(sceOnceMutex);
-    sceOnceChanged.wait(lock, [&] {
+    OnceWaitStateLock stateLock{sceOnceMutex};
+    std::unique_lock<OnceWaitStateLock> lock(stateLock);
+    sceOnceChanged.Wait(lock, [&] {
         return !sceOnceRunning.contains(once);
     });
     int32_t state = Never;
@@ -2422,29 +2459,62 @@ int APS5_VABI scePthreadOnce(int32_t* once, void (APS5_VABI* init)(void)) {
     if (state != Never) return SCE_OK;
     sceOnceRunning.insert(once);
     if (!WriteSceOnceState(once, Running)) {
+#ifndef _WIN32
+        {
+            TimedWait::DeliveryDeferral deferral;
+            sceOnceRunning.erase(once);
+            lock.unlock();
+            sceOnceChanged.NotifyAll();
+        }
+        TimedWait::DeliverDeferred();
+#else
         sceOnceRunning.erase(once);
         lock.unlock();
-        sceOnceChanged.notify_all();
+        sceOnceChanged.NotifyAll();
+#endif
         return SCE_KERNEL_ERROR_EFAULT;
     }
-    lock.unlock();
     CleanupHandler reset{};
     void* const mark = ThreadCancel::CleanupMark();
     __pthread_cleanup_push_imp_nid_postfix(ResetOnce, once, &reset);
+    lock.unlock();
 
     try {
         init();
     } catch (...) {
+#ifndef _WIN32
+        {
+            TimedWait::DeliveryDeferral deferral;
+            ThreadCancel::CleanupRestore(mark);
+            ResetOnce(once);
+        }
+        TimedWait::DeliverDeferred();
+#else
         ThreadCancel::CleanupRestore(mark);
         ResetOnce(once);
+#endif
         throw;
     }
+#ifndef _WIN32
+    bool updated = false;
+    {
+        TimedWait::DeliveryDeferral deferral;
+        ThreadCancel::CleanupRestore(mark);
+        lock.lock();
+        updated = WriteSceOnceState(once, Done);
+        sceOnceRunning.erase(once);
+        lock.unlock();
+        sceOnceChanged.NotifyAll();
+    }
+    TimedWait::DeliverDeferred();
+#else
     ThreadCancel::CleanupRestore(mark);
     lock.lock();
     const bool updated = WriteSceOnceState(once, Done);
     sceOnceRunning.erase(once);
     lock.unlock();
-    sceOnceChanged.notify_all();
+    sceOnceChanged.NotifyAll();
+#endif
     return updated ? SCE_OK : SCE_KERNEL_ERROR_EFAULT;
 }
 

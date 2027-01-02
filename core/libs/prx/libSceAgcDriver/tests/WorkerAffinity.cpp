@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Queues/WorkerAffinity.hpp"
 #include "prx/libc/include/CpuTopology.hpp"
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <future>
@@ -62,6 +63,20 @@ std::vector<int> ReservedThreadSelection() {
     return ids;
 }
 
+std::vector<int> ProcessDefault() {
+    using GetDefault = BOOL(WINAPI*)(HANDLE, PULONG, ULONG, PULONG);
+    static const auto getDefault = Kernel32<GetDefault>("GetProcessDefaultCpuSets");
+    Require(getDefault != nullptr, "GetProcessDefaultCpuSets is unavailable");
+    ULONG count = 0;
+    getDefault(GetCurrentProcess(), nullptr, 0, &count);
+    std::vector<int> ids;
+    if (count == 0) return ids;
+    std::vector<ULONG> selected(count);
+    Require(getDefault(GetCurrentProcess(), selected.data(), count, &count) != 0, "GetProcessDefaultCpuSets failed");
+    for (ULONG i = 0; i < count; ++i) ids.push_back(static_cast<int>(selected[i]));
+    return ids;
+}
+
 std::vector<int> Allowed() {
     auto ids = ReservedThreadSelection();
     if (ids.empty()) {
@@ -98,6 +113,10 @@ std::vector<int> ReservedThreadSelection() {
     return Allowed();
 }
 
+std::vector<int> ProcessDefault() {
+    return {};
+}
+
 void SetVariable(const char* name, const char* value) {
     setenv(name, value, 1);
 }
@@ -113,6 +132,39 @@ bool Contains(const std::vector<int>& cpus, int cpu) {
         if (value == cpu) return true;
     }
     return false;
+}
+
+bool SameCpus(std::vector<int> left, std::vector<int> right) {
+    std::sort(left.begin(), left.end());
+    std::sort(right.begin(), right.end());
+    return left == right;
+}
+
+void PrintCpus(const char* name, const std::vector<int>& cpus) {
+    std::fprintf(stderr, "%s:", name);
+    for (const auto cpu : cpus) std::fprintf(stderr, " %d", cpu);
+    std::fputc('\n', stderr);
+}
+
+struct ReservedCore {
+    std::vector<int> cpus;
+    bool possible = true;
+};
+
+ReservedCore ReserveCore(void (*reserve)(), const std::vector<CpuTopology::CpuSet>& taken) {
+    constexpr int attempts = 100;
+    ReservedCore result;
+    for (int attempt = 0; attempt < attempts; ++attempt) {
+        const auto defaultBefore = ProcessDefault();
+        reserve();
+        result.cpus = ReservedThreadSelection();
+        if (!result.cpus.empty()) break;
+        if (!SameCpus(ProcessDefault(), defaultBefore)) break;
+        result.possible = CpuTopology::ChooseReservedCore(Sets(), taken, std::nullopt).has_value();
+        if (!result.possible) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return result;
 }
 #endif
 
@@ -174,25 +226,27 @@ int main(int argc, char** argv) {
         narrow = ReservedThreadSelection();
     });
     narrowPinned.get_future().wait();
-    std::vector<int> committer;
+    ReservedCore committerReservation;
     std::vector<int> committerAfterFinisher;
     std::promise<void> reserved;
     std::promise<void> finisherReserved;
     std::thread thread([&] {
-        AgcDriver::DriverDetail::ReserveCommitterCore();
-        committer = ReservedThreadSelection();
+        committerReservation = ReserveCore(AgcDriver::DriverDetail::ReserveCommitterCore, {});
         reserved.set_value();
         finisherReserved.get_future().wait();
         committerAfterFinisher = ReservedThreadSelection();
     });
     reserved.get_future().wait();
+    const auto& committer = committerReservation.cpus;
     const auto after = Allowed();
-    std::vector<int> finisher;
-    std::thread finisherThread([&] {
-        AgcDriver::DriverDetail::ReserveFinisherCore();
-        finisher = ReservedThreadSelection();
-    });
+    std::vector<CpuTopology::CpuSet> taken;
+    for (const auto& set : sets) {
+        if (committer.size() == 1 && static_cast<int>(set.id) == committer.front()) taken.push_back(set);
+    }
+    ReservedCore finisherReservation;
+    std::thread finisherThread([&] { finisherReservation = ReserveCore(AgcDriver::DriverDetail::ReserveFinisherCore, taken); });
     finisherThread.join();
+    const auto& finisher = finisherReservation.cpus;
     const auto afterFinisher = Allowed();
     finisherReserved.set_value();
     thread.join();
@@ -203,10 +257,16 @@ int main(int argc, char** argv) {
         if (Contains(afterFinisher, cpu)) narrowExpected.push_back(cpu);
     }
     if (narrowExpected.empty()) narrowExpected = afterFinisher;
-    Require(narrow == narrowExpected, "a reservation widened a thread pinned to fewer processors instead of keeping its processors that stay unreserved");
+    const bool narrowKept = SameCpus(narrow, narrowExpected);
+    if (!narrowKept) {
+        PrintCpus("narrow thread pinned to", narrowPin);
+        PrintCpus("narrow thread after the reservations", narrow);
+        PrintCpus("expected after the reservations", narrowExpected);
+    }
+    Require(narrowKept, "a reservation widened a thread pinned to fewer processors instead of keeping its processors that stay unreserved");
 #ifdef _WIN32
     static_cast<void>(before);
-    if (requested == nullptr && committer.empty() && !CpuTopology::ChooseReservedCore(Sets(), {}, std::nullopt).has_value()) {
+    if (requested == nullptr && committer.empty() && !committerReservation.possible) {
         std::puts("this host reserves no committer core");
         return 77;
     }
@@ -232,8 +292,7 @@ int main(int argc, char** argv) {
         return std::ranges::any_of(sets, [&](const auto& set) { return set.group == reservedSet.group && set.core == reservedSet.core && Contains(ids, static_cast<int>(set.id)); });
     };
     Require(!onCoreOf(after, *committerCore), "another thread of the process kept a processor of the committer's core");
-    const auto second = CpuTopology::ChooseReservedCore(Sets(), {*committerCore}, std::nullopt);
-    if (second.has_value() || !finisher.empty()) {
+    if (finisherReservation.possible || !finisher.empty()) {
         const auto own = std::ranges::find_if(finisher, [&](int id) { return !Contains(afterFinisher, id); });
         Require(own != finisher.end(), "the finisher does not select a CPU set of its own");
         const int finisherChosen = *own;

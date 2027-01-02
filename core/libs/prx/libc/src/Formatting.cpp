@@ -114,6 +114,7 @@ int FormatPlain(char* buffer, std::size_t size, const char* format, const void* 
 }
 
 int FormatIntoGuest(char* buffer, std::size_t size, const char* format, const void* arguments) {
+    if (buffer == nullptr && size != 0) GuestFault_nid_no_patch("snprintf");
     if (buffer == nullptr || size == 0) return FormatPlain(buffer, size, format, arguments);
     std::array<char, 512> local;
     local[0] = 0;

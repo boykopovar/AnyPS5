@@ -1,10 +1,12 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/JumpBuffer.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libSceLibcInternal/include/Api.hpp"
 #include "prx/libc/include/general/AsmMacros.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libkernel/System/include/UserContext.hpp"
+#include "tests/GuardedBuffer.hpp"
 #include <cstddef>
 #include <cerrno>
 #include <cstdint>
@@ -347,6 +349,17 @@ void CheckErrors() {
     makecontext_nid_postfix(&invalid, &EntryThunk, 7);
 
     Require(invalid.mcontext.len == 0, "makecontext invalidates a context with more than six arguments");
+    GuardedBuffer page;
+    auto* const readOnly = page.Front<UserUcontext>();
+    *readOnly = context;
+    page.ReadOnly();
+    bool faulted = false;
+    try {
+        makecontext_nid_postfix(readOnly, &EntryThunk, 7);
+    } catch (const GuestFaultError&) {
+        faulted = true;
+    }
+    Require(faulted, "makecontext faults when it cannot invalidate a read-only context");
     invalid = context;
     invalid.stackPointer = g_contextStack.bytes;
     invalid.stackSize = 2047;

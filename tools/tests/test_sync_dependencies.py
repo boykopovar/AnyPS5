@@ -29,6 +29,20 @@ class DependencyTests(unittest.TestCase):
         self.assertFalse(cycle["ownership"])
         self.assertTrue(cycle["timed"])
 
+    def test_dot_highlights_only_cycle_edges_and_labels_minimum_duration(self):
+        waits = [
+            dict(self.wait("a", "b"), ms=12),
+            dict(self.wait("b", "a", timed=True), ms=7),
+            dict(self.wait("c", "a"), ms=22),
+        ]
+        cycles = subject.wait_cycles(waits)
+        graph = subject.dot(dict(batches=[], snapshot=waits, cycles=cycles))
+
+        self.assertIn('"tid a" -> "tid b" [label="mutex r (cycle min 7 ms)",style=solid,color=red,penwidth=2];', graph)
+        self.assertIn('"tid b" -> "tid a" [label="mutex r (cycle min 7 ms)",style=dashed,color=red,penwidth=2];', graph)
+        self.assertIn('"tid c" -> "tid a" [label="mutex r",style=solid];', graph)
+        self.assertNotIn('"tid c" -> "tid a" [label="mutex r (cycle', graph)
+
     def test_no_cycle(self):
         self.assertFalse(subject.wait_cycles([self.wait("a", "a", "recursive"), self.wait("b", None)]))
         with self.assertRaises(ValueError):

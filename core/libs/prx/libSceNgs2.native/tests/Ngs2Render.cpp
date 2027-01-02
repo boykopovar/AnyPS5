@@ -623,6 +623,27 @@ static int APS5_VABI EnablePeakMeters(Ngs2UserFxProcessContext* context) {
     return SCE_NGS2_OK;
 }
 
+static void TestStandardMasteringVoiceState() {
+    const auto system = CreateSystem();
+    const auto master = Mastering(system, 2);
+    std::vector<float> out(Grain * 2);
+    const Ngs2RenderBufferInfo buffer{out.data(), out.size() * sizeof(float), SCE_NGS2_WAVEFORM_TYPE_PCM_F32L, 2};
+    Require(sceNgs2SystemRender(system, &buffer, 1) == SCE_NGS2_OK);
+
+    std::array<std::uint32_t, 24> words{};
+    words.fill(0xa5a5a5a5u);
+    auto* state = reinterpret_cast<Ngs2VoiceState*>(words.data());
+    bool queried = false;
+    try {
+        queried = sceNgs2VoiceGetState(master, state, sizeof(Ngs2VoiceState)) == SCE_NGS2_OK;
+    } catch (const std::runtime_error&) {
+    }
+    Require(queried);
+    Require(state->state_flags == 3 && state->error_code == 0 && words[2] == 0xa5a5a5a5u);
+    for (const std::size_t size : {16, 24, 32, 48, 96}) Require(sceNgs2VoiceGetState(master, state, size) == SCE_NGS2_ERROR_INVALID_OUT_SIZE);
+    Require(sceNgs2SystemDestroy(system, nullptr) == SCE_NGS2_OK);
+}
+
 static void TestPeakMeter() {
     const auto system = CreateSystem();
     const auto master = Mastering(system, 2);
@@ -4434,6 +4455,7 @@ int main() {
         TestStandardMasteringGainAfterCallback();
         TestMasteringGainAfterRemap();
         TestDefaultMapLikePs5();
+        TestStandardMasteringVoiceState();
     }
     else {
         TestDefaultMapLikePs4();

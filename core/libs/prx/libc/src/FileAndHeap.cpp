@@ -1479,7 +1479,7 @@ static bool ResolveReadTrapsForHostTransfer(const void* pointer, std::size_t byt
     return resolved;
 }
 
-static bool ReadableForHostTransfer(const void* pointer, std::size_t bytes) {
+extern "C" bool ReadableForHostTransfer_nid_no_patch(const void* pointer, std::size_t bytes) {
     const int savedErrno = errno;
     auto replacements = GuestArena::GuestArenaReplacements_nid_no_patch();
     GuestArena::GuestArenaPrepareHostRead_nid_no_patch(pointer, bytes);
@@ -1767,7 +1767,7 @@ size_t APS5_VABI fwrite_nid_no_patch(const void* buffer, size_t size, size_t cou
     const auto bytes = size * count;
     if (bytes > std::numeric_limits<std::uintptr_t>::max() - reinterpret_cast<std::uintptr_t>(buffer)) throw std::overflow_error("fwrite: buffer address overflow");
 #ifdef _WIN32
-    if (!ReadableForHostTransfer(buffer, bytes)) GuestFault_nid_no_patch("fwrite_nid_postfix");
+    if (!ReadableForHostTransfer_nid_no_patch(buffer, bytes)) GuestFault_nid_no_patch("fwrite_nid_postfix");
 #else
     GuestArena::GuestArenaPrepareHostRead_nid_no_patch(buffer, bytes);
 #endif
@@ -1889,6 +1889,9 @@ int APS5_VABI fseeko_nid_postfix(FileStream* stream, std::int64_t offset, int or
 #endif
     const int nativeError = errno;
     stream->SyncStatus();
+#ifdef __GLIBC__
+    if (result == 0) stream->NotePositioned();
+#endif
     if (result) errno = GuestErrnoFromHost_nid_no_patch(nativeError);
     else stream->SetLowSurrogate(0);
     return result;

@@ -65,8 +65,10 @@
 #include "prx/libkernel/Time/include/TimedWait.hpp"
 #include "prx/libkernel/Socket/include/SocketPoll.hpp"
 #include "prx/libkernel/Socket/include/SocketBorrow.hpp"
+#include "prx/libkernel/Socket/include/PendingConnect.hpp"
 #include "prx/libkernel/Socket/include/SocketConnect.hpp"
 #include "prx/libkernel/Socket/include/SubmittedRecords.hpp"
+#include "prx/libkernel/Socket/include/WindowsPoll.hpp"
 #include <algorithm>
 #include <array>
 #include <bitset>
@@ -173,6 +175,7 @@ struct Socket : KernelSocketPoll::NativeOwner {
     bool listenerShut = false;
     bool localAddressCleared = false;
     bool connectStarted = false;
+    bool passedOn = false;
 #if defined(_WIN32) || defined(__APPLE__)
     std::mutex acceptMutex;
 #endif
@@ -195,6 +198,7 @@ struct Socket : KernelSocketPoll::NativeOwner {
     bool connectPending = false;
     int connectsInHost = 0;
     int connectFailure = 0;
+    std::mutex peekMutex;
 #endif
     std::uint32_t inode = 0;
     std::weak_ptr<Socket> peer;
@@ -462,10 +466,10 @@ void ReleaseMarkedNumber(int number) {
     if (number >= 0 && number < GuestSocketDescriptorLimit) releasingNumbers.reset(static_cast<std::size_t>(number));
 }
 int Install(std::shared_ptr<Socket> socket) {
+    std::lock_guard lock(socketsMutex);
     const int number = ReserveNumber(socket->value);
     if (number < 0) return -1;
     try {
-        std::lock_guard lock(socketsMutex);
         sockets.insert_or_assign(number, std::move(socket));
     } catch (const std::bad_alloc&) {
         ReleaseNumber(number);
@@ -477,6 +481,9 @@ std::atomic<const KernelSocketPoll::Forwards*> socketForwards{nullptr};
 std::atomic<void (*)(int)> g_connectStartForTests{nullptr};
 std::atomic<void (*)(int)> g_closingForTests{nullptr};
 std::atomic<void (*)()> g_waitEnteredForTests{nullptr};
+std::atomic<void (*)()> g_pollRecordScanForTests{nullptr};
+std::atomic<void (*)()> g_pollRecordScanBlockedForTests{nullptr};
+std::atomic<void (*)()> g_receiveHeldForTests{nullptr};
 struct Forwarded {
     const KernelSocketPoll::Forwards* forwards = nullptr;
     int family = 0;
@@ -490,6 +497,30 @@ std::int64_t ForwardedReceiveFrom(const KernelSocketPoll::Forwards& forwards, in
     std::uint64_t length, int flags, void* address, std::uint32_t* addressLength, int* error) {
     const ThreadCancel::NativeIo operation;
     return forwards.recvfrom(descriptor, buffer, length, flags, address, addressLength, error);
+}
+std::shared_ptr<Socket> Borrow(int descriptor) {
+    {
+        std::lock_guard lock(socketsMutex);
+        const auto found = sockets.find(descriptor);
+        if (found != sockets.end()) return found->second;
+    }
+    std::shared_ptr<void> owner;
+    std::uintptr_t native = 0;
+    if (!KernelFindSocketNative_nid_no_patch(descriptor, &owner, &native)) return nullptr;
+    int type = 0;
+    socklen_t length = sizeof(type);
+    if (::getsockopt(static_cast<NativeSocket>(native), SOL_SOCKET, SO_TYPE, reinterpret_cast<char*>(&type), &length) != 0)
+        throw std::runtime_error("kevent: reading the type of socket " + std::to_string(descriptor) + " failed, guest errno " + std::to_string(NativeError()));
+    const unsigned shut = static_cast<const KernelSocketPoll::NativeOwner*>(owner.get())->shutdownFlags.load();
+    auto borrowed = std::make_unique<Socket>(Invalid, ForwardsFor(descriptor).family, type);
+    std::shared_ptr<Socket> socket(borrowed.release(), [owner](Socket* view) {
+        view->value = Invalid;
+        delete view;
+    });
+    socket->value = static_cast<NativeSocket>(native);
+    socket->receiveShut = (shut & KernelSocketPoll::ReceiveShut) != 0;
+    socket->sendShut = (shut & KernelSocketPoll::SendShut) != 0;
+    return socket;
 }
 std::shared_ptr<Socket> Lookup(int descriptor) {
     std::lock_guard lock(socketsMutex);
@@ -888,6 +919,7 @@ bool GuestSockets::WaitAny(const std::vector<Interest>& interests, std::uint64_t
     std::vector<WSAPOLLFD> entries;
     constexpr SHORT ReadMask = POLLRDNORM;
     constexpr SHORT WriteMask = POLLWRNORM;
+    std::vector<Interest> unheld;
     bool pipes = false;
 #else
     std::vector<pollfd> entries;
@@ -900,7 +932,7 @@ bool GuestSockets::WaitAny(const std::vector<Interest>& interests, std::uint64_t
             const auto found = sockets.find(interest.descriptor);
             if (found == sockets.end()) {
 #ifdef _WIN32
-                pipes = true;
+                unheld.push_back(interest);
 #else
                 entries.push_back({interest.descriptor, interest.write ? WriteMask : ReadMask, 0});
 #endif
@@ -910,6 +942,16 @@ bool GuestSockets::WaitAny(const std::vector<Interest>& interests, std::uint64_t
             entries.push_back({found->second->value, interest.write ? WriteMask : ReadMask, 0});
         }
     }
+#ifdef _WIN32
+    for (const auto& interest : unheld) {
+        if (auto socket = Borrow(interest.descriptor)) {
+            entries.push_back({socket->value, interest.write ? WriteMask : ReadMask, 0});
+            held.push_back(std::move(socket));
+        } else {
+            pipes = true;
+        }
+    }
+#endif
     entries.push_back({waker, ReadMask, 0});
     std::uint64_t remaining = 0;
     if (deadlineNanos != 0) {
@@ -924,7 +966,7 @@ bool GuestSockets::WaitAny(const std::vector<Interest>& interests, std::uint64_t
         if (remaining < 1000000) return false;
         timeout = static_cast<INT>(std::min<std::uint64_t>(remaining / 1000000, timeout));
     }
-    if (WSAPoll(entries.data(), static_cast<ULONG>(entries.size()), timeout) == SOCKET_ERROR)
+    if (GuestSockets::PollWithRefusals(entries.data(), entries.size(), timeout) == SOCKET_ERROR)
         throw std::runtime_error("equeue wait: WSAPoll failed, guest errno " + std::to_string(NativeError()));
     TimedWait::ReapDeliveryDrain();
 #elif defined(__APPLE__)
@@ -941,9 +983,12 @@ bool GuestSockets::WaitAny(const std::vector<Interest>& interests, std::uint64_t
 }
 
 std::intptr_t GuestSockets::NativeDescriptor(int descriptor) {
-    std::lock_guard lock(socketsMutex);
-    const auto found = sockets.find(descriptor);
-    return found == sockets.end() ? -1 : static_cast<std::intptr_t>(found->second->value);
+    const auto socket = Borrow(descriptor);
+    return socket ? static_cast<std::intptr_t>(socket->value) : -1;
+}
+
+bool GuestSockets::IsSocket(int descriptor) {
+    return static_cast<bool>(Borrow(descriptor));
 }
 
 bool GuestSockets::IsOpen(int descriptor) {
@@ -951,34 +996,24 @@ bool GuestSockets::IsOpen(int descriptor) {
     return sockets.contains(descriptor);
 }
 int GuestSockets::Family(int descriptor) {
-    std::lock_guard lock(socketsMutex);
-    const auto found = sockets.find(descriptor);
-    return found == sockets.end() ? -1 : found->second->family;
+    const auto socket = Borrow(descriptor);
+    return socket ? socket->family : -1;
 }
 int GuestSockets::Type(int descriptor) {
-    std::lock_guard lock(socketsMutex);
-    const auto found = sockets.find(descriptor);
-    return found == sockets.end() ? -1 : found->second->type;
+    const auto socket = Borrow(descriptor);
+    return socket ? socket->type : -1;
 }
 bool GuestSockets::Listening(int descriptor) {
-    std::shared_ptr<Socket> socket;
-    {
-        std::lock_guard lock(socketsMutex);
-        const auto found = sockets.find(descriptor);
-        if (found == sockets.end()) return false;
-        socket = found->second;
-    }
-    return Listening(*socket);
+    const auto socket = Borrow(descriptor);
+    return socket && Listening(*socket);
 }
 bool GuestSockets::Sendable(int descriptor) {
-    std::shared_ptr<Socket> socket;
-    {
-        std::lock_guard lock(socketsMutex);
-        const auto found = sockets.find(descriptor);
-        if (found == sockets.end()) return false;
-        socket = found->second;
-    }
-    return socket->type == 2 || PeerConnected(*socket);
+    const auto socket = Borrow(descriptor);
+    return socket && (socket->type == 2 || PeerConnected(*socket));
+}
+
+bool GuestSockets::Transfers(int descriptor) {
+    return IsOpen(descriptor) || ForwardsFor(descriptor).forwards != nullptr;
 }
 
 extern "C" bool GuestSocketIsOpen_nid_no_patch(int descriptor) {
@@ -995,7 +1030,9 @@ extern "C" int KernelReserveSocketNumber_nid_no_patch(std::uintptr_t native) {
 extern "C" void KernelReleaseSocketNumber_nid_no_patch(int number) {
     const GuestDescriptorAccess descriptorLock(number, GuestDescriptorAccess::Mode::Change);
     File::ForgetDescriptor(number);
-    ReleaseNumber(number);
+    MarkReleasing(number);
+    EqueueDescriptorClosed(number);
+    ReleaseMarkedNumber(number);
 }
 
 extern "C" void KernelSetSocketForwards_nid_no_patch(const KernelSocketPoll::Forwards* forwards) {
@@ -1071,13 +1108,22 @@ constexpr short GuestPollVnodeReady = GuestPollReadable | GuestPollWritable;
 constexpr short GuestPollHangUp = 0x10;
 constexpr short GuestPollError = 0x8;
 #ifdef _WIN32
+short ClosedStreamEvents(bool sendShut, short revents, short requested) {
+    if ((revents & (POLLHUP | POLLERR)) != POLLHUP) return revents;
+    revents = static_cast<short>(revents | (requested & POLLRDNORM));
+    return sendShut ? revents : static_cast<short>((revents & ~POLLHUP) | (requested & POLLOUT));
+}
 short ClosedStreamEvents(int descriptor, short revents, short requested) {
     if ((revents & (POLLHUP | POLLERR)) != POLLHUP) return revents;
     const auto socket = Find(descriptor);
     if (!socket || socket->type != 1) return revents;
-    revents = static_cast<short>(revents | (requested & POLLRDNORM));
     std::lock_guard lock(socket->modeMutex);
-    return socket->sendShut ? revents : static_cast<short>((revents & ~POLLHUP) | (requested & POLLOUT));
+    return ClosedStreamEvents(socket->sendShut, revents, requested);
+}
+bool NativeStream(NativeSocket value) {
+    int type = 0;
+    int length = sizeof(type);
+    return ::getsockopt(value, SOL_SOCKET, SO_TYPE, reinterpret_cast<char*>(&type), &length) == 0 && type == SOCK_STREAM;
 }
 #elif defined(__APPLE__)
 short ClosedStreamEvents(int descriptor, short revents, short requested) {
@@ -1141,6 +1187,7 @@ constexpr int FileAccessInformationClass = 8;
 constexpr int FilePipeLocalInformationClass = 24;
 constexpr ULONG PipeClosingState = 4;
 constexpr ULONG PipeAtomicBytes = 512;
+constexpr int PipeQueryAttempts = 8;
 bool QueryPipeHandle(HANDLE handle, const char* function, ACCESS_MASK& access, PipeLocalInformation& pipe) {
     static const auto query = reinterpret_cast<QueryInformationFile>(
         reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationFile")));
@@ -1150,10 +1197,12 @@ bool QueryPipeHandle(HANDLE handle, const char* function, ACCESS_MASK& access, P
         query(handle, &status, &pipe, sizeof(pipe), FilePipeLocalInformationClass) >= 0;
 }
 bool QueryPipe(int descriptor, const char* function, ACCESS_MASK& access, PipeLocalInformation& pipe) {
-    const auto handle = WindowsDescriptorHandle_nid_no_patch(descriptor);
-    if (handle == INVALID_HANDLE_VALUE || GetFileType(handle) != FILE_TYPE_PIPE) return false;
-    if (QueryPipeHandle(handle, function, access, pipe)) return true;
-    if (WindowsDescriptorHandle_nid_no_patch(descriptor) != handle || GetFileType(handle) != FILE_TYPE_PIPE) return false;
+    for (int attempt = 0; attempt < PipeQueryAttempts; ++attempt) {
+        const auto handle = WindowsDescriptorHandle_nid_no_patch(descriptor);
+        if (handle == INVALID_HANDLE_VALUE || GetFileType(handle) != FILE_TYPE_PIPE) return false;
+        if (QueryPipeHandle(handle, function, access, pipe)) return true;
+        if (WindowsDescriptorHandle_nid_no_patch(descriptor) != handle || GetFileType(handle) != FILE_TYPE_PIPE) return false;
+    }
     throw std::runtime_error(std::string(function) + ": querying pipe descriptor " + std::to_string(descriptor) + " failed");
 }
 bool PipeReadiness(int descriptor, short events, short& revents) {
@@ -1451,6 +1500,9 @@ bool SendBeforeConnect(Socket& socket) {
         if (ready == 0) return true;
         socket.connectPending = false;
     }
+#elif defined(_WIN32)
+    int failure = 0;
+    if (socket.connecting && GuestSockets::CheckPendingConnect(socket.value, 0, failure) == GuestSockets::ConnectProgress::Waiting) return true;
 #endif
     return !socket.connectStarted;
 }
@@ -1495,14 +1547,57 @@ bool ReceiveWouldBlock(const Socket& socket) {
 }
 #endif
 bool NeverWaits(Socket& socket, int flags) {
+    if ((flags & GuestDontWait) != 0) return true;
     std::lock_guard lock(socket.modeMutex);
-    return socket.options.nonblocking || (flags & GuestDontWait) != 0;
+    return socket.options.nonblocking;
 }
+#ifdef _WIN32
+int AwaitConnection(Socket& socket, int flags, std::chrono::steady_clock::time_point started) {
+    if (socket.type != 1) return 0;
+    std::int64_t timeout;
+    {
+        std::lock_guard lock(socket.modeMutex);
+        if (!socket.connectStarted) return 57;
+        if (!socket.connecting && !socket.connectFailure) return 0;
+        timeout = socket.options.receiveTimeout;
+    }
+    const auto deadline = started + std::chrono::seconds(timeout >> 32) +
+        std::chrono::nanoseconds((static_cast<std::int64_t>(static_cast<std::uint32_t>(timeout)) * 1000000000) >> 32);
+    for (;;) {
+        const bool waits = !NeverWaits(socket, flags);
+        int failure = 0;
+        const auto progress = GuestSockets::CheckPendingConnect(socket.value, waits ? SocketCloseCheckMilliseconds : 0, failure);
+        if (progress == GuestSockets::ConnectProgress::Waiting) {
+            if (!waits || (timeout != 0 && std::chrono::steady_clock::now() >= deadline)) return 35;
+            if (ReceiveEnded(socket)) return 0;
+            TimedWait::ReapDeliveryDrain();
+            continue;
+        }
+        std::lock_guard lock(socket.modeMutex);
+        socket.connecting = false;
+        if (progress == GuestSockets::ConnectProgress::Failed) socket.connectFailure = GuestSockets::GuestErrorFromHost(WSAECONNREFUSED);
+        const bool unreported = progress == GuestSockets::ConnectProgress::Failed && socket.options.reportedError != failure;
+        if (unreported && (flags & GuestPeek) != 0) return GuestSockets::GuestErrorFromHost(failure);
+        socket.receiveShut = socket.receiveShut || socket.connectFailure != 0;
+        if (progress == GuestSockets::ConnectProgress::Connected) return 0;
+        if (!unreported) return 0;
+        socket.options.reportedError = failure;
+        return GuestSockets::GuestErrorFromHost(failure);
+    }
+}
+#endif
 int WaitForTransfer(Socket& socket, bool send, int flags, int receiver = -1, bool remainder = false) {
 #ifdef _WIN32
-    if (!send && ThreadCancel::IoActive()) return 0;
+    if (!send && socket.type != 1 && ThreadCancel::IoActive()) return 0;
 #endif
     if (send && LocalDatagram(socket)) return 0;
+    const auto started = std::chrono::steady_clock::now();
+#ifdef _WIN32
+    if (!send && !remainder) {
+        if (const int unconnected = AwaitConnection(socket, flags, started)) return unconnected;
+        if (ReceiveEnded(socket)) return 0;
+    }
+#endif
     if (!remainder && (flags & GuestDontWait) != 0) {
 #ifdef _WIN32
         NativePollDescriptor entry{};
@@ -1528,10 +1623,14 @@ int WaitForTransfer(Socket& socket, bool send, int flags, int receiver = -1, boo
     static_cast<void>(receiver);
     constexpr bool watched = false;
 #endif
+#ifdef __linux__
+    if (timeout == 0 && !remainder && (send || socket.type == 1)) return 0;
+#else
     if (timeout == 0 && !watched && !remainder) return 0;
+#endif
     const ReadWatch watch(watched ? std::vector<int>{receiver} : std::vector<int>{});
     if (timeout != 0) ThreadCancel::IoNoRestart();
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(timeout >> 32) +
+    const auto deadline = started + std::chrono::seconds(timeout >> 32) +
         std::chrono::nanoseconds((static_cast<std::int64_t>(static_cast<std::uint32_t>(timeout)) * 1000000000) >> 32);
     for (;;) {
         if (ThreadCancel::IoInterrupted()) return 4;
@@ -1585,7 +1684,7 @@ DWORD WaitForReceive(Socket& socket, const HANDLE (&events)[2], DWORD millisecon
 #endif
 int ReceiveNative(Socket& socket, void* buffer, int length, int flags, sockaddr* address, socklen_t* addressLength, bool* eof) {
 #ifdef _WIN32
-    const bool cancellable = ThreadCancel::IoActive();
+    const bool cancellable = socket.type != 1 && ThreadCancel::IoActive();
     bool nonblocking = (flags & GuestDontWait) != 0;
     std::int64_t timeout = 0;
     {
@@ -2000,6 +2099,9 @@ int FirstGuestReceiveFlags(Socket& socket, int flags) {
         std::lock_guard lock(socket.modeMutex);
         if (socket.options.receiveTimeout != 0) first |= GuestDontWait;
     }
+#ifdef __linux__
+    if (socket.type != 1) first |= GuestDontWait;
+#endif
 #endif
     return first;
 }
@@ -2019,6 +2121,9 @@ bool WaitsAgain(Socket& socket, int flags) {
     return true;
 #else
     std::lock_guard lock(socket.modeMutex);
+#ifdef __linux__
+    if (socket.type != 1) return true;
+#endif
     return socket.options.receiveTimeout != 0;
 #endif
 }
@@ -2028,14 +2133,59 @@ void KeepReceiveError(Socket& socket) {
     std::lock_guard lock(socket.modeMutex);
     socket.options.keptError = errno;
 }
+#endif
+#ifdef _WIN32
+bool ResetAlreadyReported(Socket& socket, int flags) {
+    if (socket.type != 1 || !GuestSockets::IsStreamReset(WSAGetLastError())) return false;
+    std::lock_guard lock(socket.modeMutex);
+    if (socket.options.reportedError != 0) return true;
+    if ((flags & GuestPeek) == 0) socket.options.reportedError = WSAECONNRESET;
+    WSASetLastError(WSAECONNRESET);
+    return false;
+}
+#endif
+bool MayLoseReset(const Socket& socket) {
+    return socket.type == 1 && socket.family != GuestUnix && !socket.passedOn && !socket.sendShut;
+}
+#ifndef _WIN32
 bool FailsWithKeptError(Socket& socket, int flags) {
     std::lock_guard lock(socket.modeMutex);
-    if (socket.options.keptError == 0) return false;
-    errno = socket.options.keptError;
+    const int kept = socket.options.keptError;
+    if (kept == 0) return false;
     if ((flags & GuestPeek) == 0) socket.options.keptError = 0;
+#ifdef __linux__
+    if (GuestSockets::EndsStream(kept) && MayLoseReset(socket)) {
+        if (socket.options.reportedError != 0) return false;
+        if ((flags & GuestPeek) == 0) socket.options.reportedError = kept;
+    }
+#endif
+    errno = kept;
     return true;
 }
 #endif
+#ifdef __linux__
+std::int64_t ReportReset(Socket& socket, int flags, std::int64_t received) {
+    const int error = received < 0 ? errno : ECONNRESET;
+    if (received > 0 || !GuestSockets::EndsStream(error)) return received;
+    std::lock_guard lock(socket.modeMutex);
+    if (!MayLoseReset(socket)) return received;
+    if (socket.options.reportedError != 0 || (received == 0 && !GuestSockets::StreamWasReset(socket.value))) return 0;
+    if ((flags & GuestPeek) == 0) socket.options.reportedError = error;
+    errno = error;
+    return -1;
+}
+#endif
+std::int64_t WithReportedEnd(Socket& socket, int flags, std::int64_t received) {
+#ifdef _WIN32
+    return received < 0 && ResetAlreadyReported(socket, flags) ? 0 : received;
+#elif defined(__linux__)
+    return ReportReset(socket, flags, received);
+#else
+    static_cast<void>(socket);
+    static_cast<void>(flags);
+    return received;
+#endif
+}
 bool AtUrgentMark(const Socket& socket) {
 #ifdef _WIN32
     static_cast<void>(socket);
@@ -2050,6 +2200,13 @@ std::int64_t ReceiveFirst(Socket& socket, int flags, int receiver, TReceive rece
     if (FailsWithKeptError(socket, flags)) return -1;
 #endif
     const auto attempt = [&] {
+#ifdef __linux__
+        std::unique_lock<std::mutex> peekLock;
+        if (socket.type != 1) {
+            peekLock = std::unique_lock<std::mutex>(socket.peekMutex);
+            if (const auto hook = g_receiveHeldForTests.load()) hook();
+        }
+#endif
         std::int64_t result = CountReceive(socket, flags, receive);
 #ifdef _WIN32
         if (result < 0 && WSAGetLastError() == WSAEINVAL && InternetDatagram(socket)) {
@@ -2065,8 +2222,8 @@ std::int64_t ReceiveFirst(Socket& socket, int flags, int receiver, TReceive rece
         return result;
     };
     std::int64_t received = attempt();
-    while (received < 0 && LastWouldBlock() && WaitsAgain(socket, flags)) {
-        if (WaitForTransfer(socket, false, flags, receiver)) {
+    while (received < 0 && LastWouldBlock()) {
+        if (!WaitsAgain(socket, flags) || WaitForTransfer(socket, false, flags, receiver)) {
 #ifdef _WIN32
             WSASetLastError(WSAEWOULDBLOCK);
 #else
@@ -2076,7 +2233,7 @@ std::int64_t ReceiveFirst(Socket& socket, int flags, int receiver, TReceive rece
         }
         received = ReceiveEnded(socket) ? 0 : attempt();
     }
-    return received;
+    return WithReportedEnd(socket, flags, received);
 }
 bool HungUp(const Socket& socket) {
     NativePollDescriptor entry{};
@@ -2127,7 +2284,44 @@ int UnnamedAddress(void* address, std::uint32_t* length) {
 }
 }
 
+static int StatForwarded(int descriptor, FileStat* status) {
+    std::shared_ptr<void> owner;
+    std::uintptr_t native = 0;
+    if (!KernelFindSocketNative_nid_no_patch(descriptor, &owner, &native)) return 9;
+    const unsigned shut = static_cast<const KernelSocketPoll::NativeOwner*>(owner.get())->shutdownFlags.load();
+    int available = 0;
+    if ((shut & KernelSocketPoll::ReceiveShut) == 0 && ioctl_nid_postfix(descriptor, 0x4004667f, &available) != 0) available = 0;
+    int sendBuffer = 0;
+    std::uint32_t size = sizeof(sendBuffer);
+    if (getsockopt_nid_postfix(descriptor, 0xffff, 0x1001, &sendBuffer, &size) != 0) sendBuffer = 0;
+    bool peerClosed = false;
+    if ((shut & KernelSocketPoll::ReceiveShut) == 0 && available == 0) {
+#ifdef _WIN32
+        WSAPOLLFD entry{static_cast<NativeSocket>(native), POLLRDNORM, 0};
+        peerClosed = WSAPoll(&entry, 1, 0) > 0 && (entry.revents & POLLHUP) != 0;
+#elif defined(__APPLE__)
+        pollfd entry{static_cast<NativeSocket>(native), POLLIN, 0};
+        char byte;
+        int type = 0;
+        std::uint32_t typeSize = sizeof(type);
+        peerClosed = getsockopt_nid_postfix(descriptor, 0xffff, 0x1008, &type, &typeSize) == 0 && type == 1 && ::poll(&entry, 1, 0) > 0 &&
+            (entry.revents & POLLIN) != 0 && ::recv(entry.fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT) == 0;
+#else
+        pollfd entry{static_cast<NativeSocket>(native), POLLIN | POLLRDHUP, 0};
+        peerClosed = ::poll(&entry, 1, 0) > 0 && (entry.revents & POLLRDHUP) != 0;
+#endif
+    }
+    *status = FileStat{};
+    status->st_mode = 0140000;
+    if (((shut & KernelSocketPoll::ReceiveShut) == 0 && !peerClosed) || available > 0) status->st_mode |= 0444;
+    if ((shut & KernelSocketPoll::SendShut) == 0) status->st_mode |= 0222;
+    status->st_size = available;
+    status->st_blksize = static_cast<std::uint32_t>(sendBuffer);
+    return 0;
+}
+
 int GuestSockets::Stat(int descriptor, FileStat* status) {
+    if (ForwardsFor(descriptor).forwards != nullptr) return StatForwarded(descriptor, status);
     std::shared_ptr<Socket> socket;
     std::uint32_t inode = 0;
     {
@@ -2264,12 +2458,7 @@ std::int64_t NextDatagramSize(const Socket& socket, std::int64_t queued) {
 }
 
 bool GuestSockets::Ready(int descriptor, bool write, std::int64_t* data, bool* eof) {
-    std::shared_ptr<Socket> socket;
-    {
-        std::lock_guard lock(socketsMutex);
-        const auto found = sockets.find(descriptor);
-        if (found != sockets.end()) socket = found->second;
-    }
+    const auto socket = Borrow(descriptor);
     if (!socket && !write) return PipeReadState(descriptor, data, eof) && (*data > 0 || *eof);
     if (!socket) {
         bool writable = false;
@@ -2286,7 +2475,7 @@ bool GuestSockets::Ready(int descriptor, bool write, std::int64_t* data, bool* e
     }
 #ifdef _WIN32
     WSAPOLLFD entry{socket->value, static_cast<SHORT>(write ? POLLWRNORM : POLLRDNORM), 0};
-    if (WSAPoll(&entry, 1, 0) <= 0 && !sendShut) return false;
+    if (GuestSockets::PollWithRefusals(&entry, 1, 0) <= 0 && !sendShut) return false;
     if (write && socket->type == 1 && socket->family != GuestUnix && (entry.revents & POLLERR) == 0) entry.revents = static_cast<SHORT>(entry.revents & ~POLLHUP);
 #elif defined(__APPLE__)
     pollfd entry{socket->value, static_cast<short>(write ? POLLOUT : POLLIN), 0};
@@ -2507,7 +2696,7 @@ int GuestSockets::Poll(KernelSocketPoll::Entry* entries, int count, int timeoutM
             native[index].fd = NeverConnectedStream(*held[index]) && !ReceiveShut(*held[index]) ? -1 : held[index]->value;
 #endif
 #ifdef _WIN32
-        result = WSAPoll(native.data(), static_cast<ULONG>(native.size()), slice);
+        result = GuestSockets::PollWithRefusals(native.data(), native.size(), slice);
 #else
         result = ::poll(native.data(), static_cast<nfds_t>(native.size()), slice);
 #endif
@@ -2801,7 +2990,7 @@ int APS5_VABI getsockopt_nid_postfix(int descriptor, int level, int option,
     const int error = level == 0    ? GuestSockets::GetIpLevelOption(socket->options, socket->family == 2, socket->type == 2, option, value, &declared)
                       : level == 6  ? GuestSockets::GetTcpLevelOption(native, socket->options, socket->family != GuestUnix && socket->type == 1, option, value, &declared)
                       : level == 41 ? GuestSockets::GetIpv6LevelOption(native, socket->family == 28, option, value, &declared)
-                                    : GuestSockets::GetSocketLevelOption(native, socket->options, socket->family, socket->type, option, value, &declared);
+                                    : GuestSockets::GetSocketLevelOption(native, socket->options, socket->family, socket->type, option, value, &declared, MayLoseReset(*socket));
     if (error != 0) return Fail(error);
     return GuestCopyOut_nid_no_patch(length, &declared, sizeof(declared)) ? 0 : Fail(14);
 }
@@ -3824,10 +4013,26 @@ int GuestFromHostSocket(int domain) {
 int GuestFromHostSocketType(int type) {
     return type == SOCK_STREAM ? 1 : type == SOCK_DGRAM ? 2 : type == SOCK_SEQPACKET ? 5 : -1;
 }
+#ifdef __linux__
+std::shared_ptr<Socket> OpenSocketOf(const struct stat& wanted) {
+    std::lock_guard lock(socketsMutex);
+    for (const auto& [descriptor, socket] : sockets) {
+        struct stat own{};
+        if (::fstat(socket->value, &own) == 0 && own.st_ino == wanted.st_ino && own.st_dev == wanted.st_dev) return socket;
+    }
+    return nullptr;
+}
+#endif
 std::shared_ptr<Socket> PassedSocket(int native) {
     struct stat status{};
     if (::fstat(native, &status) != 0) throw std::runtime_error("recvmsg: a received descriptor cannot be queried, errno " + std::to_string(errno));
     if (!S_ISSOCK(status.st_mode)) return nullptr;
+#ifdef __linux__
+    if (auto open = OpenSocketOf(status)) {
+        ::close(native);
+        return open;
+    }
+#endif
     sockaddr_storage address{};
     socklen_t addressLength = sizeof(address);
     int type = 0;
@@ -3842,6 +4047,7 @@ std::shared_ptr<Socket> PassedSocket(int native) {
     sockaddr_storage peer{};
     socklen_t peerLength = sizeof(peer);
     socket->connectStarted = guestType != 1 || ::getpeername(native, reinterpret_cast<sockaddr*>(&peer), &peerLength) == 0;
+    socket->passedOn = true;
     return socket;
 }
 class ReceivedRights {
@@ -3911,8 +4117,12 @@ static std::int64_t SendMessageWithoutSignal(int descriptor, const GuestMsghdr* 
     if (total < 0) return -1;
     unsigned char name[255];
     if (header.name && !ReadGuest(name, header.name, std::min<std::size_t>(header.nameLength, sizeof(name)))) return Fail(14);
-    if (!Lookup(descriptor)) return -1;
     const bool control = header.control && header.controlLength;
+    if (ForwardsFor(descriptor).forwards == nullptr) {
+        if (!Lookup(descriptor)) return -1;
+    } else if (control) {
+        throw std::runtime_error("sendmsg: control data on a sceNetSocket socket is not implemented");
+    }
     std::shared_ptr<Socket> passing;
     bool streamControl = false;
     if (control) {
@@ -4086,125 +4296,35 @@ static std::vector<unsigned char> ArrivalTimestamps(const Socket& socket, int ke
     if (micro) append(2, seconds, nanoseconds / 1000);
     return records;
 }
-static std::int64_t ReceiveMessage(int descriptor, GuestMsghdr* message, int flags) {
-    QueueReadyNotesOfWatchedKqueues(static_cast<std::uintptr_t>(descriptor));
-    GuestMsghdr header{};
-    if (!message || !ReadGuest(&header, message, sizeof(header))) return Fail(14);
-    if (header.iovLength < 0 || header.iovLength > 1024) return Fail(40);
-    std::vector<KernelIovec> vectors(static_cast<std::size_t>(header.iovLength));
-    if (!ReadGuest(vectors.data(), header.iov, vectors.size() * sizeof(KernelIovec))) return Fail(14);
-    header.iov = vectors.data();
-    const auto total = MessageLength(&header);
-    if (total < 0) return -1;
-    const File::IoDescriptor retained(descriptor);
-    if (retained.Value() < 0) return -1;
-    const auto socket = Lookup(descriptor);
-    if (!socket) return -1;
-    const std::size_t controlCapacity = header.controlLength;
-    const bool passing = socket->family == GuestUnix && header.control && header.controlLength && (flags & GuestPeek) == 0;
-    if ((flags & ~(GuestReceiveFlags | (passing ? GuestControlCloseOnExec : 0))) != 0) return Fail(45);
-    const bool records = socket->type == 2 || socket->type == 5;
+static std::int64_t ReceiveForwardedMessage(const KernelSocketPoll::Forwards& forwards, int descriptor, GuestMsghdr* message, GuestMsghdr& header,
+    const std::vector<KernelIovec>& vectors, std::int64_t total, int flags) {
+    const ThreadCancel::NativeIo operation;
+    if ((flags & ~GuestReceiveFlags) != 0) return Fail(45);
+    int type = 0;
+    std::uint32_t typeSize = sizeof(type);
+    if (getsockopt_nid_postfix(descriptor, 0xffff, 0x1008, &type, &typeSize) != 0) return -1;
     std::vector<char> buffer;
     try {
-        buffer.resize(static_cast<std::size_t>(total) + (records ? 1u : 0u));
+        buffer.resize(static_cast<std::size_t>(total) + (type == 1 ? 0u : 1u));
     } catch (const std::bad_alloc&) {
         return Fail(55);
     }
-    sockaddr_storage native{};
-    socklen_t size = 0;
-    std::int64_t received = 0;
-    ReceivedRights rights;
-    bool controlTruncated = false;
-    bool shut = ReceiveEnded(*socket);
-    const bool emptyStream = socket->type == 1 && total == 0 && !passing;
-    if (emptyStream && !shut) {
-        if (const int error = ReceiveAnsweredHere(*socket, 0)) return Fail(error);
+    unsigned char name[28]{};
+    std::uint32_t nameLength = sizeof(name);
+    int error = 0;
+    if (type == 1 && (flags & GuestPeek) == 0 && !FirstOutputWritable(vectors)) {
+        char next = 0;
+        const auto pending = forwards.recvfrom(descriptor, &next, 1, (flags & ~GuestWaitAll) | GuestPeek, nullptr, nullptr, &error);
+        if (error != 0) return Fail(error);
+        if (pending > 0) return Fail(14);
     }
-    std::vector<unsigned char> stamps;
-    if (!shut && !emptyStream && (total != 0 || socket->type == 1 || ReadableNow(*socket))) {
-        size = sizeof(native);
-        if (const int waited = WaitForTransfer(*socket, false, flags, descriptor)) return Fail(waited);
-        shut = ReceiveEnded(*socket);
-        if (socket->type == 1 && !passing && !shut && (flags & GuestPeek) == 0 && !FirstOutputWritable(vectors)) {
-            char next = 0;
-            const auto pending = ReceiveNative(*socket, &next, 1, (flags & ~GuestWaitAll) | GuestPeek, nullptr, nullptr);
-            if (pending < 0) return Fail(NativeError());
-            if (pending > 0) return Fail(14);
-        }
-#ifndef _WIN32
-        if (passing) {
-            std::vector<char> control(CMSG_SPACE(MostPassedDescriptors * sizeof(int)));
-            iovec vector{buffer.data(), buffer.size()};
-            msghdr host{};
-            host.msg_name = &native;
-            host.msg_namelen = size;
-            host.msg_iov = &vector;
-            host.msg_iovlen = 1;
-            host.msg_control = control.data();
-            host.msg_controllen = control.size();
-#ifdef MSG_CMSG_CLOEXEC
-            constexpr int receiveCloseOnExec = MSG_CMSG_CLOEXEC;
-#else
-            constexpr int receiveCloseOnExec = 0;
-#endif
-            received = ReceiveFirst(*socket, flags, descriptor, [&] {
-                return ThreadCancel::Native([&] {
-                    return ::recvmsg(socket->value, &host, FirstReceiveFlags(*socket, flags) | ((flags & GuestControlCloseOnExec) != 0 ? receiveCloseOnExec : 0));
-                });
-            });
-            if (received < 0) return Fail(NativeError());
-            size = host.msg_namelen;
-            controlTruncated = (host.msg_flags & MSG_CTRUNC) != 0;
-            for (auto* header = CMSG_FIRSTHDR(&host); header; header = CMSG_NXTHDR(&host, header)) {
-                if (header->cmsg_level != SOL_SOCKET || header->cmsg_type != SCM_RIGHTS) continue;
-                const auto count = (header->cmsg_len - CMSG_LEN(0)) / sizeof(int);
-                for (std::size_t index = 0; index < count; ++index) {
-                    int handed = -1;
-                    std::memcpy(&handed, CMSG_DATA(header) + index * sizeof(int), sizeof(handed));
-                    if constexpr (receiveCloseOnExec == 0) {
-                        if ((flags & GuestControlCloseOnExec) != 0) ::fcntl(handed, F_SETFD, FD_CLOEXEC);
-                    }
-                    rights.Hold(handed);
-                }
-            }
-            if (const int error = rights.Install((flags & GuestControlCloseOnExec) != 0)) return Fail(error);
-        } else
-#endif
-#ifdef _WIN32
-        if (!shut && Ledgered(*socket)) {
-            int error = 0;
-            received = LedgerReceive(*socket, buffer.data(), buffer.size(), flags, descriptor, passing ? &rights.groups : nullptr,
-                (flags & GuestControlCloseOnExec) != 0, error);
-            if (received < 0) return Fail(error);
-        } else
-#endif
-        if (!shut) {
-            received = ReceiveFirst(*socket, flags, descriptor, [&] {
-                return ReceiveNative(*socket, buffer.data(), static_cast<int>(buffer.size()),
-                    FirstGuestReceiveFlags(*socket, flags), reinterpret_cast<sockaddr*>(&native), &size, &shut);
-            });
-            received = ReceiveRest(*socket, buffer.data(), received, buffer.size(), flags, descriptor);
-        }
-        if (received == 0 && (shut || ReceiveShut(*socket))) {
-            shut = true;
-            size = 0;
-        }
-        if (received < 0) {
-#ifdef _WIN32
-            if (!records || WSAGetLastError() != WSAEMSGSIZE) return Fail(ReceiveError(*socket));
-            received = static_cast<std::int64_t>(buffer.size());
-#else
-            return Fail(NativeError());
-#endif
-        }
-        if (header.control && !(received == 0 && ReceiveShut(*socket))) {
-            int keptFlags = 0;
-            {
-                std::lock_guard lock(socket->modeMutex);
-                keptFlags = socket->options.keptFlags;
-            }
-            stamps = ArrivalTimestamps(*socket, keptFlags);
-        }
+    GuestPollDescriptor waiting{descriptor, 1, 0};
+    std::int64_t received = 0;
+    if (type != 1 && total == 0 && poll_nid_postfix(&waiting, 1, 0) == 0) {
+        nameLength = 0;
+    } else {
+        received = forwards.recvfrom(descriptor, buffer.data(), buffer.size(), flags, name, &nameLength, &error);
+        if (error != 0) return Fail(error);
     }
     header.flags = flags;
     if (received > total) {
@@ -4219,58 +4339,209 @@ static std::int64_t ReceiveMessage(int descriptor, GuestMsghdr* message, int fla
         offset += count;
     }
     if (header.name) {
-        unsigned char address[28]{};
-        if (socket->family == GuestUnix) {
-            if (socket->type == 1 || shut) header.nameLength = 0; else UnnamedAddress(address, &header.nameLength);
-        } else if (size > 0 && (native.ss_family == AF_INET || native.ss_family == AF_INET6)) {
-            GuestAddress(native, address, &header.nameLength);
-        } else {
-            header.nameLength = 0;
-        }
-        if (!WriteGuest(header.name, address, header.nameLength)) return Fail(14);
+        header.nameLength = std::min(header.nameLength, nameLength);
+        if (!WriteGuest(header.name, name, header.nameLength)) return Fail(14);
         if (!WriteGuest(&message->nameLength, &header.nameLength, sizeof(header.nameLength))) return Fail(14);
     }
     header.controlLength = 0;
-#ifdef _WIN32
-    std::size_t written = 0;
-    for (std::size_t group = 0; passing && group < rights.groups.size(); ++group) {
-        const auto record = RightsRecord(rights.groups[group]);
-        if (record.size() > controlCapacity - written) {
-            PassedGroups dropped(std::make_move_iterator(rights.groups.begin() + static_cast<std::ptrdiff_t>(group)), std::make_move_iterator(rights.groups.end()));
-            rights.groups.resize(group);
-            CloseHeld(dropped);
-            controlTruncated = true;
-            break;
-        }
-        if (!WriteGuest(static_cast<unsigned char*>(header.control) + written, record.data(), record.size())) return Fail(14);
-        written += record.size();
-    }
-    header.controlLength = static_cast<std::uint32_t>(written);
-#else
-    const auto& passed = rights.Numbers();
-    if (passing && !passed.empty()) {
-        const auto record = RightsRecord(passed);
-        const bool fits = record.size() <= controlCapacity;
-        if (fits && WriteGuest(header.control, record.data(), record.size())) {
-            header.controlLength = static_cast<std::uint32_t>(record.size());
-        } else {
-            if (fits) return Fail(14);
-            rights.Close();
-            controlTruncated = true;
-        }
-    }
-#endif
-    if (controlTruncated) header.flags |= GuestControlTruncated;
-    if (!stamps.empty()) {
-        const std::size_t copied = std::min(stamps.size(), controlCapacity);
-        if (copied != 0 && !WriteGuest(header.control, stamps.data(), copied)) return Fail(14);
-        if (copied < stamps.size()) header.flags |= 0x20;
-        header.controlLength = static_cast<std::uint32_t>(copied);
-    }
     constexpr auto results = offsetof(GuestMsghdr, controlLength);
     if (!WriteGuest(reinterpret_cast<char*>(message) + results, reinterpret_cast<const char*>(&header) + results, sizeof(header) - results)) return Fail(14);
-    rights.Commit();
     return received;
+}
+
+std::int64_t APS5_VABI recvmsg_nid_postfix(int descriptor, GuestMsghdr* message, int flags) {
+    return ThreadCancel::Io([&]() -> std::int64_t {
+        QueueReadyNotesOfWatchedKqueues(static_cast<std::uintptr_t>(descriptor));
+        GuestMsghdr header{};
+        if (!message || !ReadGuest(&header, message, sizeof(header))) return Fail(14);
+        if (header.iovLength < 0 || header.iovLength > 1024) return Fail(40);
+        std::vector<KernelIovec> vectors(static_cast<std::size_t>(header.iovLength));
+        if (!ReadGuest(vectors.data(), header.iov, vectors.size() * sizeof(KernelIovec))) return Fail(14);
+        header.iov = vectors.data();
+        const auto total = MessageLength(&header);
+        if (total < 0) return -1;
+        const File::IoDescriptor retained(descriptor);
+        if (retained.Value() < 0) return -1;
+        if (const auto* forwards = ForwardsFor(descriptor).forwards; forwards != nullptr)
+            return ReceiveForwardedMessage(*forwards, descriptor, message, header, vectors, total, flags);
+        const auto socket = Lookup(descriptor);
+        if (!socket) return -1;
+        const std::size_t controlCapacity = header.controlLength;
+        const bool passing = socket->family == GuestUnix && header.control && header.controlLength && (flags & GuestPeek) == 0;
+        if ((flags & ~(GuestReceiveFlags | (passing ? GuestControlCloseOnExec : 0))) != 0) return Fail(45);
+        const bool records = socket->type == 2 || socket->type == 5;
+        std::vector<char> buffer;
+        try {
+            buffer.resize(static_cast<std::size_t>(total) + (records ? 1u : 0u));
+        } catch (const std::bad_alloc&) {
+            return Fail(55);
+        }
+        sockaddr_storage native{};
+        socklen_t size = 0;
+        std::int64_t received = 0;
+        ReceivedRights rights;
+        bool controlTruncated = false;
+        bool shut = ReceiveEnded(*socket);
+        const bool emptyStream = socket->type == 1 && total == 0 && !passing;
+        if (emptyStream && !shut) {
+            if (const int error = ReceiveAnsweredHere(*socket, 0)) return Fail(error);
+        }
+        std::vector<unsigned char> stamps;
+        if (!shut && !emptyStream && (total != 0 || socket->type == 1 || ReadableNow(*socket))) {
+            size = sizeof(native);
+            if (const int waited = WaitForTransfer(*socket, false, flags, descriptor)) return Fail(waited);
+            shut = ReceiveEnded(*socket);
+            if (socket->type == 1 && !passing && !shut && (flags & GuestPeek) == 0 && !FirstOutputWritable(vectors)) {
+                char next = 0;
+    #ifndef _WIN32
+                if (FailsWithKeptError(*socket, flags)) return Fail(NativeError());
+    #endif
+                const auto pending = WithReportedEnd(*socket, flags, ReceiveNative(*socket, &next, 1, (flags & ~GuestWaitAll) | GuestPeek, nullptr, nullptr));
+                if (pending < 0) return Fail(NativeError());
+                if (pending > 0) return Fail(14);
+            }
+    #ifndef _WIN32
+            if (passing) {
+                std::vector<char> control(CMSG_SPACE(MostPassedDescriptors * sizeof(int)));
+                iovec vector{buffer.data(), buffer.size()};
+                msghdr host{};
+                host.msg_name = &native;
+                host.msg_namelen = size;
+                host.msg_iov = &vector;
+                host.msg_iovlen = 1;
+                host.msg_control = control.data();
+                host.msg_controllen = control.size();
+    #ifdef MSG_CMSG_CLOEXEC
+                constexpr int receiveCloseOnExec = MSG_CMSG_CLOEXEC;
+    #else
+                constexpr int receiveCloseOnExec = 0;
+    #endif
+                received = ReceiveFirst(*socket, flags, descriptor, [&] {
+                    return ThreadCancel::Native([&] {
+                        return ::recvmsg(socket->value, &host, FirstReceiveFlags(*socket, flags) | ((flags & GuestControlCloseOnExec) != 0 ? receiveCloseOnExec : 0));
+                    });
+                });
+                if (received < 0) return Fail(NativeError());
+                size = host.msg_namelen;
+                controlTruncated = (host.msg_flags & MSG_CTRUNC) != 0;
+                for (auto* header = CMSG_FIRSTHDR(&host); header; header = CMSG_NXTHDR(&host, header)) {
+                    if (header->cmsg_level != SOL_SOCKET || header->cmsg_type != SCM_RIGHTS) continue;
+                    const auto count = (header->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+                    for (std::size_t index = 0; index < count; ++index) {
+                        int handed = -1;
+                        std::memcpy(&handed, CMSG_DATA(header) + index * sizeof(int), sizeof(handed));
+                        if constexpr (receiveCloseOnExec == 0) {
+                            if ((flags & GuestControlCloseOnExec) != 0) ::fcntl(handed, F_SETFD, FD_CLOEXEC);
+                        }
+                        rights.Hold(handed);
+                    }
+                }
+                if (const int error = rights.Install((flags & GuestControlCloseOnExec) != 0)) return Fail(error);
+            } else
+    #endif
+    #ifdef _WIN32
+            if (!shut && Ledgered(*socket)) {
+                int error = 0;
+                received = LedgerReceive(*socket, buffer.data(), buffer.size(), flags, descriptor, passing ? &rights.groups : nullptr,
+                    (flags & GuestControlCloseOnExec) != 0, error);
+                if (received < 0) return Fail(error);
+            } else
+    #endif
+            if (!shut) {
+                received = ReceiveFirst(*socket, flags, descriptor, [&] {
+                    return ReceiveNative(*socket, buffer.data(), static_cast<int>(buffer.size()),
+                        FirstGuestReceiveFlags(*socket, flags), reinterpret_cast<sockaddr*>(&native), &size, &shut);
+                });
+                received = ReceiveRest(*socket, buffer.data(), received, buffer.size(), flags, descriptor);
+            }
+            if (received == 0 && (shut || ReceiveShut(*socket))) {
+                shut = true;
+                size = 0;
+            }
+            if (received < 0) {
+    #ifdef _WIN32
+                if (!records || WSAGetLastError() != WSAEMSGSIZE) return Fail(ReceiveError(*socket));
+                received = static_cast<std::int64_t>(buffer.size());
+    #else
+                return Fail(NativeError());
+    #endif
+            }
+            if (header.control && !(received == 0 && ReceiveShut(*socket))) {
+                int keptFlags = 0;
+                {
+                    std::lock_guard lock(socket->modeMutex);
+                    keptFlags = socket->options.keptFlags;
+                }
+                stamps = ArrivalTimestamps(*socket, keptFlags);
+            }
+        }
+        header.flags = flags;
+        if (received > total) {
+            received = total;
+            header.flags |= 0x10;
+        }
+        std::size_t offset = 0;
+        for (const auto& vector : vectors) {
+            if (offset >= static_cast<std::size_t>(received)) break;
+            const auto count = std::min<std::size_t>(vector.length, static_cast<std::size_t>(received) - offset);
+            if (!WriteGuest(vector.base, buffer.data() + offset, count)) return Fail(14);
+            offset += count;
+        }
+        if (header.name) {
+            unsigned char address[28]{};
+            if (socket->family == GuestUnix) {
+                if (socket->type == 1 || shut) header.nameLength = 0; else UnnamedAddress(address, &header.nameLength);
+            } else if (size > 0 && (native.ss_family == AF_INET || native.ss_family == AF_INET6)) {
+                GuestAddress(native, address, &header.nameLength);
+            } else {
+                header.nameLength = 0;
+            }
+            if (!WriteGuest(header.name, address, header.nameLength)) return Fail(14);
+            if (!WriteGuest(&message->nameLength, &header.nameLength, sizeof(header.nameLength))) return Fail(14);
+        }
+        header.controlLength = 0;
+    #ifdef _WIN32
+        std::size_t written = 0;
+        for (std::size_t group = 0; passing && group < rights.groups.size(); ++group) {
+            const auto record = RightsRecord(rights.groups[group]);
+            if (record.size() > controlCapacity - written) {
+                PassedGroups dropped(std::make_move_iterator(rights.groups.begin() + static_cast<std::ptrdiff_t>(group)), std::make_move_iterator(rights.groups.end()));
+                rights.groups.resize(group);
+                CloseHeld(dropped);
+                controlTruncated = true;
+                break;
+            }
+            if (!WriteGuest(static_cast<unsigned char*>(header.control) + written, record.data(), record.size())) return Fail(14);
+            written += record.size();
+        }
+        header.controlLength = static_cast<std::uint32_t>(written);
+    #else
+        const auto& passed = rights.Numbers();
+        if (passing && !passed.empty()) {
+            const auto record = RightsRecord(passed);
+            const bool fits = record.size() <= controlCapacity;
+            if (fits && WriteGuest(header.control, record.data(), record.size())) {
+                header.controlLength = static_cast<std::uint32_t>(record.size());
+            } else {
+                if (fits) return Fail(14);
+                rights.Close();
+                controlTruncated = true;
+            }
+        }
+    #endif
+        if (controlTruncated) header.flags |= GuestControlTruncated;
+        if (!stamps.empty()) {
+            const std::size_t copied = std::min(stamps.size(), controlCapacity);
+            if (copied != 0 && !WriteGuest(header.control, stamps.data(), copied)) return Fail(14);
+            if (copied < stamps.size()) header.flags |= 0x20;
+            header.controlLength = static_cast<std::uint32_t>(copied);
+        }
+        constexpr auto results = offsetof(GuestMsghdr, controlLength);
+        if (!WriteGuest(reinterpret_cast<char*>(message) + results, reinterpret_cast<const char*>(&header) + results, sizeof(header) - results)) return Fail(14);
+        rights.Commit();
+        return received;
+
+    });
 }
 
 static_assert(sizeof(GuestSendfileHeaders) == 32 && offsetof(GuestSendfileHeaders, trailers) == 16);
@@ -4398,7 +4669,98 @@ static bool SocketStillHeld(int descriptor, const void* owner) {
     throw std::runtime_error("poll: unsupported event flags " + std::to_string(events) + " on " + kind);
 }
 
-static bool PollDataQueued(std::uintptr_t value, bool pipe, short host, int lowWater) {
+static int PollMinimumRecordBytes(const Socket& socket) {
+    if (socket.family == 1) return 16;
+    return socket.family == 28 ? 28 : 16;
+}
+
+static long long PollQueuedBytes(NativeSocket descriptor) {
+#ifdef _WIN32
+    unsigned long queued = 0;
+    if (::ioctlsocket(descriptor, FIONREAD, &queued) != 0)
+#else
+    int queued = 0;
+    if (::ioctl(descriptor, FIONREAD, &queued) != 0)
+#endif
+        throw std::runtime_error("poll: querying the receive buffer of a socket failed, errno " + std::to_string(NativeError()));
+    return static_cast<long long>(queued);
+}
+
+#ifdef __linux__
+#ifdef SO_PEEK_OFF
+constexpr int HostPeekOffset = SO_PEEK_OFF;
+#else
+constexpr int HostPeekOffset = 42;
+#endif
+
+struct PollPeekOffset {
+    NativeSocket descriptor;
+    int offset;
+    ~PollPeekOffset() {
+        ::setsockopt(descriptor, SOL_SOCKET, HostPeekOffset, &offset, sizeof(offset));
+    }
+};
+
+static int PollRecordAddressBytes(const Socket& socket, socklen_t nameLength) {
+    if (socket.family == 1) {
+        if (socket.type == 5) return 16;
+        return nameLength <= 2 ? 16 : static_cast<int>(nameLength);
+    }
+    return socket.family == 28 ? 28 : 16;
+}
+
+static bool PollPeekRecord(const Socket& socket, int offset, ssize_t& length, int& addressBytes) {
+    if (::setsockopt(socket.value, SOL_SOCKET, HostPeekOffset, &offset, sizeof(offset)) != 0)
+        throw std::runtime_error("poll: setting the peek offset of socket descriptor " + std::to_string(socket.value) + " failed, host errno " + std::to_string(errno));
+    for (;;) {
+        unsigned char probe = 0;
+        iovec vector{&probe, sizeof(probe)};
+        sockaddr_storage address{};
+        msghdr message{};
+        message.msg_name = &address;
+        message.msg_namelen = sizeof(address);
+        message.msg_iov = &vector;
+        message.msg_iovlen = 1;
+        length = ::recvmsg(socket.value, &message, MSG_PEEK | MSG_DONTWAIT | MSG_TRUNC);
+        if (length < 0 && errno == EINTR) continue;
+        if (length < 0) return false;
+        addressBytes = PollRecordAddressBytes(socket, message.msg_namelen);
+        return true;
+    }
+}
+
+static bool PollScannedDataQueued(Socket& socket, int lowWater) {
+    std::unique_lock<std::mutex> peekLock(socket.peekMutex, std::defer_lock);
+    if (const auto hook = g_pollRecordScanBlockedForTests.load()) {
+        while (!peekLock.try_lock()) hook();
+    } else {
+        peekLock.lock();
+    }
+    int savedOffset = -1;
+    socklen_t savedLength = sizeof(savedOffset);
+    if (::getsockopt(socket.value, SOL_SOCKET, HostPeekOffset, &savedOffset, &savedLength) != 0)
+        throw std::runtime_error("poll: querying the peek offset of socket descriptor " + std::to_string(socket.value) + " failed, host errno " + std::to_string(errno));
+    const PollPeekOffset restore{socket.value, savedOffset};
+    ssize_t length = 0;
+    int addressBytes = 0;
+    if (!PollPeekRecord(socket, -1, length, addressBytes)) return false;
+    long long total = length + addressBytes;
+    if (total >= lowWater) return true;
+    const long long queuedData = socket.type == 5 ? PollQueuedBytes(socket.value) : -1;
+    long long dataOffset = length;
+    if (const auto hook = g_pollRecordScanForTests.load()) hook();
+    for (;;) {
+        if (queuedData >= 0 && dataOffset >= queuedData) return false;
+        if (dataOffset > INT_MAX) return false;
+        if (!PollPeekRecord(socket, static_cast<int>(dataOffset), length, addressBytes)) return false;
+        total += length + addressBytes;
+        dataOffset += length;
+        if (total >= lowWater) return true;
+    }
+}
+#endif
+
+static bool PollDataQueued(std::uintptr_t value, bool pipe, short host, int lowWater, Socket* socket) {
     const auto descriptor = static_cast<NativeSocket>(value);
 #ifndef _WIN32
     int queued = 0;
@@ -4412,19 +4774,36 @@ static bool PollDataQueued(std::uintptr_t value, bool pipe, short host, int lowW
 #endif
     bool listening = false;
     if (GuestSockets::NativeListening(value, listening) && listening) return true;
+    if (socket && socket->type == 2) {
+        if (lowWater <= PollMinimumRecordBytes(*socket)) return (host & (NativePollIn | POLLRDNORM)) != 0;
+#ifdef __linux__
+        return PollScannedDataQueued(*socket, lowWater);
+#else
+        NotImplemented_nid_no_patch("poll: POLLINIGNEOF on a datagram socket whose SO_RCVLOWAT is above the sender-address bytes of a queued datagram");
+#endif
+    }
+    if (socket && socket->type == 5) {
+        if (PollQueuedBytes(descriptor) <= 0) return false;
+        if (lowWater <= PollMinimumRecordBytes(*socket)) return true;
+#ifdef __linux__
+        return PollScannedDataQueued(*socket, lowWater);
+#else
+        NotImplemented_nid_no_patch("poll: POLLINIGNEOF on a sequenced-packet socket whose SO_RCVLOWAT is above the sender-address bytes of a queued record");
+#endif
+    }
     int type = 0;
 #ifdef _WIN32
     static_cast<void>(pipe);
     int length = sizeof(type);
-    unsigned long queued = 0;
-    if (::getsockopt(descriptor, SOL_SOCKET, SO_TYPE, reinterpret_cast<char*>(&type), &length) != 0 || ::ioctlsocket(descriptor, FIONREAD, &queued) != 0)
+    if (::getsockopt(descriptor, SOL_SOCKET, SO_TYPE, reinterpret_cast<char*>(&type), &length) != 0)
 #else
     socklen_t length = sizeof(type);
-    if (::getsockopt(descriptor, SOL_SOCKET, SO_TYPE, &type, &length) != 0 || ::ioctl(descriptor, FIONREAD, &queued) != 0)
+    if (::getsockopt(descriptor, SOL_SOCKET, SO_TYPE, &type, &length) != 0)
 #endif
         throw std::runtime_error("poll: querying the receive buffer of a socket failed, errno " + std::to_string(NativeError()));
+    const auto queuedBytes = PollQueuedBytes(descriptor);
     if (type == SOCK_DGRAM) return (host & (NativePollIn | POLLRDNORM)) != 0;
-    return queued >= static_cast<decltype(queued)>(type == SOCK_STREAM ? lowWater : 1);
+    return queuedBytes >= static_cast<long long>(type == SOCK_STREAM ? lowWater : 1);
 }
 
 #ifdef __APPLE__
@@ -4439,7 +4818,7 @@ static bool SocketErrorPending(NativeSocket descriptor) {
 #endif
 
 #ifdef _WIN32
-static bool HostNullDevice(HANDLE handle) {
+static bool HostNullOrClosedDevice(HANDLE handle) {
     struct DeviceInformation {
         ULONG type;
         ULONG characteristics;
@@ -4447,12 +4826,14 @@ static bool HostNullDevice(HANDLE handle) {
     using QueryVolumeInformation = LONG(NTAPI*)(HANDLE, PipeIoStatus*, void*, ULONG, int);
     constexpr int DeviceInformationClass = 4;
     constexpr ULONG NullDeviceType = 0x15;
+    constexpr LONG InvalidHandleStatus = static_cast<LONG>(0xC0000008);
     static const auto query = reinterpret_cast<QueryVolumeInformation>(
         reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryVolumeInformationFile")));
     if (!query) throw std::runtime_error("poll: NtQueryVolumeInformationFile is unavailable");
     PipeIoStatus status{};
     DeviceInformation device{};
-    return query(handle, &status, &device, sizeof(device), DeviceInformationClass) >= 0 && device.type == NullDeviceType;
+    const LONG result = query(handle, &status, &device, sizeof(device), DeviceInformationClass);
+    return result == InvalidHandleStatus || (result >= 0 && device.type == NullDeviceType);
 }
 
 static bool PollUnsupported(int descriptor) {
@@ -4460,7 +4841,8 @@ static bool PollUnsupported(int descriptor) {
     const auto handle = WindowsDescriptorHandle_nid_no_patch(descriptor);
     if (handle == INVALID_HANDLE_VALUE) return false;
     const DWORD type = GetFileType(handle);
-    return type != FILE_TYPE_DISK && type != FILE_TYPE_PIPE && !HostNullDevice(handle) && WindowsDescriptorHandle_nid_no_patch(descriptor) == handle;
+    if (type == FILE_TYPE_UNKNOWN && GetLastError() == ERROR_INVALID_HANDLE) return false;
+    return type != FILE_TYPE_DISK && type != FILE_TYPE_PIPE && !HostNullOrClosedDevice(handle) && WindowsDescriptorHandle_nid_no_patch(descriptor) == handle;
 }
 
 static bool PollKindRecorded(int descriptor) {
@@ -4648,6 +5030,14 @@ static int PollDescriptors(GuestPollDescriptor* descriptors, std::uint32_t count
             return;
         }
         const short host = native[i].revents;
+        bool forwardedStream = false;
+#ifdef _WIN32
+        forwardedStream = !guestAt[i] && (host & (POLLHUP | POLLERR)) != 0 && NativeStream(native[i].fd);
+        if (forwardedStream) {
+            const bool sendShut = (static_cast<const KernelSocketPoll::NativeOwner*>(held[i].get())->shutdownFlags.load() & KernelSocketPoll::SendShut) != 0;
+            native[i].revents = ClosedStreamEvents(sendShut, host, native[i].events);
+        }
+#endif
 #if defined(_WIN32) || defined(__APPLE__)
         if (!pipe) native[i].revents = ClosedStreamEvents(entry.descriptor, native[i].revents, native[i].events);
 #elif defined(__linux__)
@@ -4669,7 +5059,7 @@ static int PollDescriptors(GuestPollDescriptor* descriptors, std::uint32_t count
         if (!pipe && (entry.events & GuestPollReadBand) && (revents & POLLPRI)) entry.revents = static_cast<short>(entry.revents | GuestPollReadBand);
 #endif
         Socket* const socket = pipe ? nullptr : guestAt[i];
-        const bool stream = socket && socket->type == 1;
+        const bool stream = socket ? socket->type == 1 : forwardedStream;
         if ((pipe || stream) && (entry.revents & GuestPollError)) entry.revents = static_cast<short>((entry.revents & ~GuestPollError) | GuestPollHangUp);
         if ((pipe || stream) && (entry.revents & GuestPollHangUp))
             entry.revents = static_cast<short>((entry.revents & ~GuestPollWritable) | (entry.events & GuestPollReadable));
@@ -4697,9 +5087,7 @@ static int PollDescriptors(GuestPollDescriptor* descriptors, std::uint32_t count
                     std::lock_guard lock(socket->modeMutex);
                     lowWater = std::max(1, socket->options.receiveLowWater);
                 }
-                if (!receiveShut && lowWater > 1 && socket->type != 1 && !Listening(*socket))
-                    NotImplemented_nid_no_patch("poll: POLLINIGNEOF on a datagram or sequenced-packet socket whose SO_RCVLOWAT is above 1");
-                if (receiveShut || !PollDataQueued(static_cast<std::uintptr_t>(native[i].fd), pipe, host, lowWater))
+                if (receiveShut || !PollDataQueued(static_cast<std::uintptr_t>(native[i].fd), pipe, host, lowWater, socket))
                     entry.revents = static_cast<short>(entry.revents & ~GuestPollReadable);
             }
             if (!entry.revents) readinessDropped = true;
@@ -4782,7 +5170,7 @@ static int PollDescriptors(GuestPollDescriptor* descriptors, std::uint32_t count
         if (!native.empty()) {
             for (auto& request : native) request.revents = 0;
 #ifdef _WIN32
-            if (WSAPoll(native.data(), static_cast<ULONG>(native.size()), slice) < 0) return Fail(NativeError());
+            if (GuestSockets::PollWithRefusals(native.data(), native.size(), slice) < 0) return Fail(NativeError());
 #else
             if (::poll(native.data(), static_cast<nfds_t>(native.size()), slice) < 0) return Fail(NativeError());
 #endif
@@ -4873,11 +5261,26 @@ std::int64_t APS5_VABI recvfrom_nid_postfix(int descriptor, void* buffer, std::u
     int flags, void* address, std::uint32_t* addressLength) {
     return ThreadCancel::Io([&] { return ReceiveFrom(descriptor, buffer, length, flags, address, addressLength); });
 }
-std::int64_t APS5_VABI recvmsg_nid_postfix(int descriptor, GuestMsghdr* message, int flags) {
-    return ThreadCancel::Io([&] { return ReceiveMessage(descriptor, message, flags); });
+extern "C" void GuestSocketPollRecordScanForTests_nid_no_patch(void (*hook)()) {
+    g_pollRecordScanForTests.store(hook);
 }
+
+extern "C" void GuestSocketPollScanBlockedForTests_nid_no_patch(void (*hook)()) {
+    g_pollRecordScanBlockedForTests.store(hook);
+}
+
+extern "C" void GuestSocketReceiveHeldForTests_nid_no_patch(void (*hook)()) {
+    g_receiveHeldForTests.store(hook);
+}
+
+#ifdef _WIN32
+bool GuestSockets::PollUnsupported(int descriptor) {
+    return ::PollUnsupported(descriptor);
+}
+#endif
+
 std::int64_t GuestSockets::Read(int descriptor, void* buffer, std::size_t length) {
-    if (length == 0) return IsOpen(descriptor) ? 0 : Fail(9);
+    if (length == 0) return Transfers(descriptor) ? 0 : Fail(9);
     return Receive(descriptor, buffer, std::min<std::size_t>(length, INT_MAX), 0);
 }
 
@@ -4892,7 +5295,7 @@ std::int64_t GuestSockets::Readv(int descriptor, const Iovec* iov, int iovcnt) {
         if (iov[i].length > static_cast<std::size_t>(INT_MAX) - total) return Fail(22);
         total += iov[i].length;
     }
-    if (total == 0) return IsOpen(descriptor) ? 0 : Fail(9);
+    if (total == 0) return Transfers(descriptor) ? 0 : Fail(9);
     std::vector<char> buffer;
     try {
         buffer.resize(total);

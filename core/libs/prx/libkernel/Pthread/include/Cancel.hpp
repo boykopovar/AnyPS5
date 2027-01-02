@@ -39,8 +39,13 @@ bool Requested();
 void Check();
 void* CleanupMark();
 void CleanupRestore(void* mark);
-void BeginWait(TimedWait::Condition* condition);
-void EndWait();
+struct Registration {
+    TimedWait::Condition* condition = nullptr;
+    bool inactive = false;
+};
+
+Registration BeginWait(TimedWait::Condition* condition);
+void EndWait(const Registration& outer = {});
 
 bool IoEnabled();
 bool IoActive();
@@ -142,8 +147,9 @@ auto Io(TCall&& call, bool restartable = true) {
 template <class TLock>
 struct WaitLock {
     TLock& inner;
+    Registration outer;
     void lock() {
-        EndWait();
+        EndWait(outer);
         inner.lock();
     }
     void unlock() { inner.unlock(); }
@@ -151,12 +157,11 @@ struct WaitLock {
 
 template <class TLock>
 bool Wait(TimedWait::Condition& condition, TLock& lock, std::optional<std::uint64_t> deadlineNanos) {
-    BeginWait(&condition);
+    WaitLock<TLock> waitLock{lock, BeginWait(&condition)};
     if (Requested()) {
-        EndWait();
+        EndWait(waitLock.outer);
         return true;
     }
-    WaitLock<TLock> waitLock{lock};
     if (deadlineNanos) return condition.WaitUntil(waitLock, *deadlineNanos);
     condition.Wait(waitLock);
     return true;

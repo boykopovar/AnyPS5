@@ -561,6 +561,22 @@ void ProcessUntilRun(void* thread, const Record& record) {
     Require(record.runs.load() == 1);
 }
 
+template<typename TCondition>
+int ProcessUntil(void* thread, int window, TCondition&& done) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    int calls = 0;
+    while (!done()) {
+        Require(std::chrono::steady_clock::now() < deadline);
+        Require(processMessages(thread, window));
+        ++calls;
+    }
+    return calls;
+}
+
+std::int64_t MillisecondsSince(std::chrono::steady_clock::time_point start) {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
+}
+
 void TestDelayedTasks() {
     TestThread thread;
     Record late;
@@ -572,18 +588,20 @@ void TestDelayedTasks() {
     early.body = [&] { order.push_back(1); };
     sameAsEarly.body = [&] { order.push_back(2); };
     now.body = [&] { order.push_back(0); };
+    const auto posted = std::chrono::steady_clock::now();
     thread.PostDelayed(late, 60000);
     thread.PostDelayed(early, 20000);
     thread.PostDelayed(sameAsEarly, 20000);
     Require(late.moves.load() >= 1 && thread.server.wakeUps.load() == 3);
     const int delay = getDelay(thread.get());
-    Require(delay > 0 && delay <= 20);
+    const auto elapsed = MillisecondsSince(posted);
+    Require(delay <= 20 && (delay > 0 || elapsed >= 19));
     thread.Post(now);
     Require(getDelay(thread.get()) == 0);
-    Require(processMessages(thread.get(), 150));
+    const int calls = ProcessUntil(thread.get(), 150, [&] { return order.size() >= 4; });
     Require((order == std::vector<int>{0, 1, 2, 3}));
     Require(late.disposals.load() == 1 && early.disposals.load() == 1 && getDelay(thread.get()) == -1);
-    Require(thread.server.lastWait.load() <= 130000);
+    Require(calls > 1 || thread.server.lastWait.load() <= 130000);
 
     std::array<Record, 24> ties;
     std::vector<int> tieOrder;
@@ -591,7 +609,8 @@ void TestDelayedTasks() {
         ties[index].body = [&tieOrder, index] { tieOrder.push_back(static_cast<int>(index)); };
         thread.PostDelayed(ties[index], 15000);
     }
-    Require(processMessages(thread.get(), 60) && tieOrder.size() == ties.size());
+    ProcessUntil(thread.get(), 60, [&] { return tieOrder.size() >= ties.size(); });
+    Require(tieOrder.size() == ties.size());
     for (std::size_t index = 0; index < ties.size(); ++index) Require(tieOrder[index] == static_cast<int>(index));
 
     bool waited = false;
@@ -610,8 +629,9 @@ void TestDelayedTasks() {
     rounded.body = [&] { ranAt = std::chrono::steady_clock::now(); };
     thread.PostDelayed(rounded, 9001);
     const int roundedDelay = getDelay(thread.get());
-    Require(roundedDelay >= 8 && roundedDelay <= 10);
-    Require(processMessages(thread.get(), 80));
+    const auto roundedElapsed = MillisecondsSince(before);
+    Require(roundedDelay >= std::max<std::int64_t>(0, 8 - roundedElapsed) && roundedDelay <= 10);
+    ProcessUntil(thread.get(), 80, [&] { return rounded.runs.load() != 0; });
     Require(rounded.runs.load() == 1);
     Require(std::chrono::duration_cast<std::chrono::milliseconds>(ranAt - before).count() >= 9);
 

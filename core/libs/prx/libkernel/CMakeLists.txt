@@ -2806,7 +2806,7 @@ add_test_executable(guest_thermal_sensors_tests ${LIBS_INCLUDE_DIR}/tests/GuestT
     endif()
     add_test_executable(guest_kernel_app_archive_tests ${LIBS_INCLUDE_DIR}/tests/GuestKernelAppArchive.cpp)
     target_include_directories(guest_kernel_app_archive_tests PRIVATE ${LIBS_INCLUDE_DIR})
-    target_link_libraries(guest_kernel_app_archive_tests PRIVATE libSceLibcInternal libkernel libc zarchive)
+    target_link_libraries(guest_kernel_app_archive_tests PRIVATE libSceLibcInternal libkernel_sys libkernel libc zarchive)
     configure_windows_unwind(guest_kernel_app_archive_tests)
     foreach(mode archive plain mmap mmap-failure mmap-damaged)
         add_test(NAME guest_kernel_app_archive_${mode} COMMAND guest_kernel_app_archive_tests ${mode})
