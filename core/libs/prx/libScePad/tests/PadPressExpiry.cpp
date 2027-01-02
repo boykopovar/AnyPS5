@@ -625,6 +625,70 @@ void CheckCachedGyroBias() {
     }
 }
 
+void CheckShortDrag() {
+    for (int finger : {0, 1}) {
+        const auto publish = [finger](std::uint16_t y) {
+            nowUs += 10000;
+            PadInputState state;
+            state.touch[finger] = {true, 400, y, 0};
+            PadPublishInputForPort_nid_postfix(0, state);
+        };
+        for (bool readStart : {false, true}) {
+            for (int capacity : {1, 2, 3}) {
+                Begin();
+                PadData samples[5]{};
+                publish(10);
+                int count = readStart ? Pad::Read(samples, 1) : 0;
+                publish(900);
+                nowUs += 10000;
+                Publish(0);
+                while (count < 3) {
+                    const int received = Pad::Read(samples + count, capacity);
+                    if (received <= 0) break;
+                    count += received;
+                    if (samples[count - 1].touch_data_touch_num == 0) break;
+                }
+                if (count != 3 || samples[0].touch_data_touch_num != 1 || samples[0].touch_data_touch0_y != 10 ||
+                    samples[1].touch_data_touch_num != 1 || samples[1].touch_data_touch0_y != 900 ||
+                    samples[0].touch_data_touch0_id != samples[1].touch_data_touch0_id || samples[2].touch_data_touch_num != 0) {
+                    ++failures;
+                    std::fprintf(stderr, "short drag on finger %d, start read %d, capacity %d returned %d samples\n", finger, readStart, capacity, count);
+                }
+            }
+        }
+        Begin();
+        Publish(Cross);
+        publish(10);
+        publish(900);
+        PadData button{};
+        if (Pad::Read(&button, 1) != 1 || button.buttons != Cross) {
+            ++failures;
+            std::fprintf(stderr, "missing button before drag\n");
+        }
+        nowUs += 10000;
+        Publish(0);
+        PadData drag[3]{};
+        if (Pad::Read(drag, 3) != 3 || drag[0].touch_data_touch0_y != 10 || drag[1].touch_data_touch0_y != 900 ||
+            drag[2].touch_data_touch_num != 0) {
+            ++failures;
+            std::fprintf(stderr, "short drag lost behind a button on finger %d\n", finger);
+        }
+
+        Begin();
+        for (std::uint16_t y = 0; y < 300; y += 3) {
+            publish(y);
+            publish(y + 1);
+            publish(y + 2);
+            PadData sample{};
+            if (Pad::Read(&sample, 1) != 1 || sample.touch_data_touch_num != 1 || sample.touch_data_touch0_y != y + 2) {
+                ++failures;
+                std::fprintf(stderr, "short drag fell behind a moving finger\n");
+                break;
+            }
+        }
+    }
+}
+
 void CheckContactIds() {
     constexpr PadTouchPoint first{true, 400, 500, 0};
     constexpr PadTouchPoint next{true, 1500, 300, 0};
@@ -774,6 +838,7 @@ int main(int argc, char** argv) {
     CheckBoundaries();
     CheckTouchpad();
     CheckContactIds();
+    CheckShortDrag();
     CheckCachedGyroBias();
     return failures == 0 ? 0 : 1;
 }
