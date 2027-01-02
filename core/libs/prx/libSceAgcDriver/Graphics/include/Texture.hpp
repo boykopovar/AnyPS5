@@ -346,6 +346,8 @@ public:
     std::vector<VkRect2D> UnitRects(const std::vector<bool>& units) const;
     bool BlockUnits() const { return blockUnits; }
     std::uint32_t TrackedUnits() const { return trackedLayers; }
+    const std::vector<bool>& StoredUnits() const { return layerStored; }
+    bool GuestWroteInStore() const { return guestWroteInStore; }
     void MarkSliceDirty(std::uint32_t slice, std::uint32_t count = 1);
     bool MarkDrawn(std::uint32_t slice, std::uint32_t count, VkRect2D scissor);
     void Flush(const char* reason = "cache eviction");
@@ -362,6 +364,8 @@ public:
     // with a pending unit inside the range are stored (APS5_NO_FLUSH_PRETEST=1 lists every
     // overlapping pending image, as before).
     static bool FlushPending(std::uint64_t address, std::size_t bytes, const StorageTexture* except = nullptr, const char* reason = "memory access", PublishScope scope = PublishScope::Whole, bool* published = nullptr, bool waited = false, VkDevice device = VK_NULL_HANDLE);
+    static std::shared_ptr<StorageTexture> StoreForQueuedReads(const GuestTextureResource& used, std::uint64_t usedBytes, bool sampled, bool depthCompare);
+    void StoreAfterQueuedReads(std::uint64_t written) const;
     static bool FlushPendingForGpuAccess(std::uint64_t address, std::size_t bytes, const char* reason);
     static void FlushAllPending(const char* reason, VkDevice device = VK_NULL_HANDLE);
     static bool FlushAllPendingUntil(const char* reason, const std::function<bool()>& stop, VkDevice device = VK_NULL_HANDLE);
@@ -374,6 +378,8 @@ public:
     static void SetFlushSelectedHookForTest(void (*hook)());
     static void SetFlushingHookForTest(void (*hook)());
     static void SetPendingHookForTest(void (*hook)(std::uint64_t address, std::size_t bytes));
+    enum class StoreStep { Prepared, RoundTrip, Stored };
+    static void SetStoreHookForTest(StoreStep step, void (*hook)(std::uint64_t address, std::size_t bytes));
     static void SetFlushingRangeHookForTest(void (*hook)(std::uint64_t address, std::size_t bytes));
     static void SetFlushingCheckHookForTest(void (*hook)(std::uint64_t address, std::size_t bytes));
     static constexpr std::uint64_t SmallStoreBytes = 64 * 1024;
@@ -397,6 +403,7 @@ public:
     // any of the [begin, end) ranges: one acquisition of the registry's mutex.
     static bool AnyPendingOverlaps(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
     static bool AnyPendingInside(std::uint64_t address, std::size_t bytes, const StorageTexture* except);
+    bool StoresThroughImport() const;
     static bool AnyPendingInside(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
     static void AppendPendingRanges(std::uint64_t address, std::size_t bytes, std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges);
     static bool AnyPendingUnitsOverlap(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
@@ -535,7 +542,7 @@ public:
     // The pending image whose surface starts at `address` and covers at least `bytes` (a mip chain
     // contains a descriptor of its first mips), if any; the caller decides whether the geometry fits
     // (Texture::CanCopyFrom, ResidentPresentable).
-    static std::shared_ptr<StorageTexture> FindPending(std::uint64_t address, std::uint64_t bytes);
+    static std::shared_ptr<StorageTexture> FindPending(std::uint64_t address, std::uint64_t bytes, bool newest = false);
     bool PendingOverlapsRange(std::uint64_t address, std::size_t bytes) const;
     bool IsPendingAlias(const StorageTexture& pending) const;
     VkDevice Device() const;
@@ -791,6 +798,14 @@ private:
     bool takenOwnReadTrap() const;
     bool sharesReadTrap(const StorageTexture& other) const;
     void releaseReadTraps(bool sharingPages);
+    struct PendingRange {
+        std::shared_ptr<StorageTexture> image;
+        std::uint32_t layer;
+        std::pair<std::uint64_t, std::uint64_t> bytes;
+        bool held;
+        bool partly = false;
+    };
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> newerPendingRanges(const std::vector<bool>& layers, std::vector<PendingRange>& under);
     void storeTrappedOverlaps(const char* reason);
     void storeLayers(const std::vector<bool>& layers, std::pair<std::uint64_t, std::uint64_t> accessBlocks = {});
     void storeUnits(const std::vector<bool>& layers, std::pair<std::uint64_t, std::uint64_t> accessBlocks, bool& dropped);
@@ -818,6 +833,7 @@ private:
     void cancelStoredSave(std::uint32_t unit);
     void cancelStoredSaves();
     void releaseUnheldOriginal();
+    void forgetOriginal(std::uint32_t first, std::uint32_t count);
     // Lets the batches holding the saves of the units `layers` selects (every unit for none) complete.
     void awaitStoredSave(const std::vector<bool>* layers);
     bool unitSettled(std::uint32_t unit) const;
@@ -950,7 +966,7 @@ private:
         std::uint32_t layer;
         std::uint64_t generation;
     };
-    std::vector<Adjacent> adjacentPendingUnchanged(std::uint64_t firstBlock, std::uint64_t lastBlock) const;
+    std::vector<Adjacent> adjacentPendingUnchanged(std::uint64_t firstBlock, std::uint64_t lastBlock, std::span<const PendingRange> under = {}) const;
     // Advances the entries' layers still at their seen generation to `now`, the generation this
     // write-back's stamps of blocks firstBlock..lastBlock are below, unless the layer's other
     // blocks were stamped since the check.
@@ -977,6 +993,7 @@ private:
     // The pending images FlushPending(address, bytes) would store (not the one a Refresh validates,
     // a pending unit inside the range), kept alive across the caller's use.
     static std::vector<std::shared_ptr<StorageTexture>> overlappingPending(std::uint64_t address, std::size_t bytes);
+    static StorageTexture* registeredPending(std::uint64_t address, std::uint64_t bytes, bool newest);
     static bool blocksKept(std::span<const std::shared_ptr<StorageTexture>> images, std::uint64_t address, std::size_t bytes);
     // Under GuestMemory::GpuMutex, after blocksKept approved the access: the layers a write-back for
     // it would select (see writeBack; every pending one of an image no consumer proved current for
@@ -1079,11 +1096,16 @@ private:
     void stampStored(std::uint64_t from, std::uint64_t to);
     std::vector<std::uint64_t> layerPendingSince;
     std::vector<std::uint64_t> layerRecorded;
+    std::vector<std::uint64_t> layerCovers;
+    UnitFlags layerBeneath;
+    void noteWholeWrite(std::uint32_t first, std::uint32_t count);
     std::vector<std::uint64_t> gpuWrittenAt;
     std::vector<std::byte> pendingSnapshot;
     std::vector<bool> pendingSnapshotHeld;
     std::vector<std::uint64_t> completionKept;
     PendingUnitFlags layerPending;
+    std::vector<bool> layerStored;
+    bool guestWroteInStore = false;
     PendingUnitFlags blocksResolved;
     std::vector<bool> layerBehind;
     bool blockUnits = false;
@@ -1152,6 +1174,7 @@ private:
     std::uint64_t version = 0;
     std::uint64_t writes = 0;
     std::uint64_t writePosition = 0;
+    std::vector<std::uint64_t> layerWritePosition;
     std::uint64_t zeroForgetMarks = 0;
     std::uint64_t zeroForgetBegin = 0;
     std::uint64_t zeroForgetEnd = 0;

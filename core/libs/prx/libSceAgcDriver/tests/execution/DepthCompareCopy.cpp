@@ -1,3 +1,4 @@
+#include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/EpochProofCounters.hpp"
@@ -19,6 +20,7 @@
 #endif
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -26,8 +28,10 @@
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <semaphore>
 #include <span>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -37,7 +41,10 @@ using ShaderRecompiler::ShaderStage;
 
 constexpr std::uint32_t Threads = 32;
 constexpr std::uint32_t Format16Unorm = 7;
+constexpr std::uint32_t Format16Uint = 11;
+constexpr std::uint32_t Format32Uint = 20;
 constexpr std::uint32_t Format32Float = 22;
+constexpr std::uint32_t DepthSwizzle = 24;
 constexpr std::uint32_t Type2D = 9;
 constexpr std::uint32_t Type2DArray = 13;
 constexpr std::uint32_t LessEqual = 3;
@@ -51,6 +58,7 @@ struct Shape {
     std::uint32_t layers;
     std::uint32_t mips;
     bool array;
+    std::uint32_t swizzle = 0;
 };
 
 alignas(256) constexpr std::array<std::uint32_t, 9> StoreHalfCode{
@@ -134,7 +142,7 @@ std::array<std::uint32_t, 8> TextureDescriptor(const void* data, const Shape& sh
         static_cast<std::uint32_t>(address >> 8u),
         static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (shape.format << 20u) | (((shape.width - 1u) & 3u) << 30u),
         ((shape.width - 1u) >> 2u) | ((shape.height - 1u) << 14u),
-        0xfacu | ((shape.mips - 1u) << 16u) | ((shape.array ? Type2DArray : Type2D) << 28u),
+        0xfacu | ((shape.mips - 1u) << 16u) | (shape.swizzle << 20u) | ((shape.array ? Type2DArray : Type2D) << 28u),
         shape.array ? shape.layers - 1u : 0u,
         (shape.mips - 1u) << 4u,
         0u, 0u,
@@ -176,7 +184,7 @@ void Store(AgcDriver::VulkanDevice& device, std::uint8_t* texels, const Shape& s
     device.WaitIdle();
 }
 
-ShaderRecompiler::RecompileResult SampleProgram(AgcDriver::VulkanDevice& device, std::uint8_t* texels, const Shape& shape, std::uint32_t layer = 0, std::uint32_t mip = 0) {
+ShaderRecompiler::RecompileResult SampleProgram(AgcDriver::VulkanDevice& device, std::uint8_t* texels, const Shape& shape, std::span<const std::uint32_t> code, std::uint32_t layer = 0, std::uint32_t mip = 0) {
     std::vector<std::uint32_t> userData(24, 0u);
     const auto input = BufferDescriptor(Input.data(), static_cast<std::uint32_t>(Input.size_bytes()));
     const auto output = BufferDescriptor(Output.data(), static_cast<std::uint32_t>(Output.size_bytes()));
@@ -188,7 +196,11 @@ ShaderRecompiler::RecompileResult SampleProgram(AgcDriver::VulkanDevice& device,
     std::copy(sampler.begin(), sampler.end(), userData.begin() + 16);
     userData[20] = Bits(static_cast<float>(layer));
     userData[21] = Bits(static_cast<float>(mip));
-    return Compile(device, shape.array ? std::span<const std::uint32_t>(SampleLayerMipCode) : std::span<const std::uint32_t>(SampleCode), userData);
+    return Compile(device, code, userData);
+}
+
+ShaderRecompiler::RecompileResult SampleProgram(AgcDriver::VulkanDevice& device, std::uint8_t* texels, const Shape& shape, std::uint32_t layer = 0, std::uint32_t mip = 0) {
+    return SampleProgram(device, texels, shape, shape.array ? std::span<const std::uint32_t>(SampleLayerMipCode) : std::span<const std::uint32_t>(SampleCode), layer, mip);
 }
 
 void Sample(AgcDriver::VulkanDevice& device, const ShaderRecompiler::RecompileResult& program, const Shape& shape, float scale, const std::string& what, std::uint32_t layer = 0, std::uint32_t mip = 0) {
@@ -337,6 +349,70 @@ void LayersAndMipsCase(AgcDriver::VulkanDevice& device) {
     RequireCounts(0, 1, name + ": comparison samples after a second store");
 }
 
+class QueuedRead {
+public:
+    QueuedRead(std::uint64_t address, std::size_t bytes) {
+        Queue().Enqueue([this] {
+            running.release();
+            while (!finish.load(std::memory_order_acquire) && !Queue().RetirementAwaited()) std::this_thread::yield();
+        }, {});
+        running.acquire();
+        Queue().Enqueue([] {}, {}, 0, {}, {{address, address + bytes}});
+    }
+
+    ~QueuedRead() {
+        finish.store(true, std::memory_order_release);
+        while (Queue().Outstanding() != 0u) std::this_thread::yield();
+    }
+
+    QueuedRead(const QueuedRead&) = delete;
+    QueuedRead& operator=(const QueuedRead&) = delete;
+
+private:
+    static AgcDriver::DriverDetail::DrawPipeline& Queue() {
+        return AgcDriver::DriverDetail::DrawPipeline::Queue0();
+    }
+
+    std::counting_semaphore<> running{0};
+    std::atomic<bool> finish{false};
+};
+
+void FirstLayerBehindQueuedReadCase(AgcDriver::VulkanDevice& device, std::uint32_t height, std::uint32_t swizzle, bool waits) {
+    const Shape layers{Format32Float, 512, height, 2, 1, true, swizzle};
+    const Shape firstLayer{Format32Float, 512, height, 1, 1, false, swizzle};
+    const auto name = "first layer of a 512x" + std::to_string(height) + " array with swizzle " + std::to_string(swizzle) + " behind a queued read";
+    GuestBlock block;
+    auto* texels = block.Data();
+    const auto bytes = SurfaceBytes(texels, layers);
+    Store(device, texels, layers, StoreLayerMipCode, 0, 0, 1.0f / 64.0f);
+    Settle(device, texels, bytes);
+    const QueuedRead read(reinterpret_cast<std::uintptr_t>(texels), bytes);
+    Store(device, texels, layers, StoreLayerMipCode, 0, 0, 1.0f / 32.0f);
+    const auto program = SampleProgram(device, texels, layers, SampleCode);
+    bool waited = false;
+    {
+        std::unique_lock gpuLock(AgcDriver::GuestMemory::GpuMutex());
+        while (AgcDriver::VulkanDevice::AwaitHeldStore(program, gpuLock)) {
+            waited = true;
+            gpuLock.lock();
+        }
+    }
+    Sample(device, program, firstLayer, 1.0f / 32.0f, name);
+    Require(waited == waits, name + (waits ? " was sampled without the wait for its store" : " waited although the pending image serves the sample"));
+}
+
+void SampledViewSurfaceCase() {
+    using ShaderRecompiler::DescriptorImageShape;
+    for (const auto [stored, viewed, height] : {std::array{Format32Float, Format32Uint, 512u}, std::array{Format16Unorm, Format16Uint, 1024u}}) {
+        const auto words = TextureDescriptor(Input.data(), {viewed, 512, height, 2, 1, true, DepthSwizzle});
+        const auto array = AgcDriver::Graphics::SampledViewSurface(words, DescriptorImageShape::Image2DArray);
+        const auto first = AgcDriver::Graphics::SampledViewSurface(words, DescriptorImageShape::Image2D);
+        Require(array && first, "a sampled view of an array has no surface");
+        Require(array->depthOrLastArray == 1u && first->depthOrLastArray == 0u, "a 2D binding of an array is not narrowed to its first layer");
+        Require(array->format == stored && first->format == stored, "an integer view of a depth layout is not read in the format of its depth");
+    }
+}
+
 }
 
 int main() {
@@ -351,6 +427,11 @@ int main() {
         else std::puts("epoch proofs are off: the depth copy epoch exit is not tested");
         SingleLevelCase(*device, {Format16Unorm, 1024, 512, 1, 1, false}, "R16 unorm 1024x512");
         LayersAndMipsCase(*device);
+        for (const std::uint32_t swizzle : {0u, DepthSwizzle}) {
+            FirstLayerBehindQueuedReadCase(*device, 256, swizzle, true);
+            FirstLayerBehindQueuedReadCase(*device, 512, swizzle, false);
+        }
+        SampledViewSurfaceCase();
         std::puts("depth compare copy tests passed");
         return 0;
     } catch (const std::exception& error) {

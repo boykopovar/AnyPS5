@@ -146,6 +146,44 @@ void DrainReturnsAtEmptyBehindAWaitingProducer() {
     Require(pipeline.Retired() == base + depth + 1, "the pipeline did not retire every item");
 }
 
+void AwaitedReadsEnd() {
+    auto& pipeline = DrawPipeline::Queue0();
+    pipeline.Drain(DrawPipeline::DrainReason::Submission);
+    constexpr std::uint64_t address = 0x10000;
+    constexpr std::size_t bytes = 0x1000;
+    const auto base = pipeline.Retired();
+    auto gates = std::make_shared<Gates>();
+    const auto enqueue = [&](std::size_t index, std::uint64_t read) { pipeline.Enqueue([gates, index] { gates->Pass(index); }, {}, 0, {}, {{read, read + bytes}}); };
+    enqueue(0, address);
+    enqueue(1, address + bytes);
+    enqueue(2, address);
+    DrawPipeline::AwaitReads(address + 2u * bytes, bytes, base + 3);
+    Require(pipeline.Retired() == base, "a wait for reads of other memory did not return at once");
+    std::atomic<bool> first{false};
+    std::atomic<bool> last{false};
+    std::thread earlier([&] {
+        DrawPipeline::AwaitReads(address, bytes, base + 2);
+        first.store(true, std::memory_order_release);
+    });
+    std::thread later([&] {
+        DrawPipeline::AwaitReads(address, bytes, base + 3);
+        last.store(true, std::memory_order_release);
+    });
+    Require(WaitFor([&] { return pipeline.RetirementAwaited(); }, 10s), "no wait for a queued read began");
+    RetireThrough(pipeline, *gates, base, 1);
+    Require(WaitFor([&] { return first.load(std::memory_order_acquire); }, 10s), "a wait did not end with the last read before its position");
+    earlier.join();
+    RetireThrough(pipeline, *gates, base, 2);
+    std::this_thread::sleep_for(50ms);
+    Require(!last.load(std::memory_order_acquire), "a wait ended before the read it waits for");
+    std::thread closer([&] { pipeline.Stop(); });
+    std::this_thread::sleep_for(50ms);
+    gates->OpenThrough(3);
+    Require(WaitFor([&] { return last.load(std::memory_order_acquire); }, 10s), "a wait did not end when the pipeline stopped");
+    later.join();
+    closer.join();
+}
+
 }
 
 int main() {
@@ -153,6 +191,7 @@ int main() {
     ProducerResumesAtTheLowWatermark();
     if (DrawPipeline::Depth() >= DrawPipeline::ResumeDepth() + 2) EveryProducerResumes();
     DrainReturnsAtEmptyBehindAWaitingProducer();
+    if (DrawPipeline::Depth() >= 3) AwaitedReadsEnd();
     std::cout << "draw pipeline producer wake tests passed\n";
     return 0;
 }

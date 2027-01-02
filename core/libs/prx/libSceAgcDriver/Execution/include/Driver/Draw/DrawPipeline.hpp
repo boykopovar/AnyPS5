@@ -74,6 +74,7 @@ public:
     static void NoteDrawKey(std::uint64_t key, std::uint64_t shape);
     void Drain(DrainReason reason, std::uint32_t opcode = 0x100, const char* site = nullptr);
     void DrainWrites(std::span<const Range> ranges, DrainReason reason, std::uint32_t opcode = 0x100, const char* site = nullptr);
+    static void AwaitReads(std::uint64_t address, std::size_t bytes, std::uint64_t writePosition);
     void Stop();
     void ReleaseRetired();
     static std::uint64_t DrainRequestsByOpcode(std::uint32_t opcode);
@@ -89,13 +90,15 @@ public:
     std::uint64_t Retired() const { return retiredItems.load(std::memory_order_acquire); }
     std::uint64_t ProducerWaits() const { return producerWaits.load(std::memory_order_acquire); }
     std::uint64_t DrainWaits() const { return drainWaits.load(std::memory_order_acquire); }
+    bool RetirementAwaited();
     void NoteDecodeDrain() { decodeDrains.fetch_add(1, std::memory_order_relaxed); }
     std::uint64_t DecodeDrains() const { return decodeDrains.load(std::memory_order_relaxed); }
     void NoteDecodeDrainSkip() { decodeDrainSkips.fetch_add(1, std::memory_order_relaxed); }
     std::uint64_t DecodeDrainSkips() const { return decodeDrainSkips.load(std::memory_order_relaxed); }
     std::optional<std::uint64_t> PendingLabel(std::uint64_t address, std::size_t bytes);
     static std::uint64_t StreamPosition();
-    static bool HeldReads(std::uint64_t address, std::size_t bytes, std::uint64_t writePosition = std::numeric_limits<std::uint64_t>::max(), std::uint64_t after = 0);
+    static bool HeldReads(std::uint64_t address, std::size_t bytes, std::uint64_t writePosition = std::numeric_limits<std::uint64_t>::max(), std::uint64_t after = 0, bool wholeQueue = false);
+    bool OnCommitter() const;
     std::uint64_t CommitterThread() const { return committerThread.load(std::memory_order_acquire); }
     static std::uint64_t HeldReadQueries();
     QueuedWrite StoredBytes(std::uint64_t address, std::size_t bytes, std::span<std::byte> out);

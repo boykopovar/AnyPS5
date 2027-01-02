@@ -67,6 +67,7 @@ constexpr std::size_t BlockBytes = 0x10000;
 constexpr std::size_t SurfaceBytes = 32 * BlockBytes;
 constexpr std::uint32_t SmallHeight = 8;
 constexpr std::uint32_t OverhangingHeight = 136;
+constexpr std::uint32_t PartPageHeight = 132;
 constexpr std::size_t BesideOffset = 0x8000;
 constexpr std::size_t BesideBytes = 0x100;
 constexpr std::size_t PageBytes = 0x1000;
@@ -130,7 +131,7 @@ void Dispatch(std::uint8_t* texels, const Surface& surface, std::uint32_t groups
 }
 
 void Dispatch(std::uint8_t* texels, const Surface& surface) {
-    Dispatch(texels, surface, surface.width / GroupTexels, surface.height / GroupTexels);
+    Dispatch(texels, surface, surface.width / GroupTexels, (surface.height + GroupTexels - 1) / GroupTexels);
 }
 
 void Dispatch(std::uint8_t* texels, std::uint32_t height, std::uint32_t tileMode = TileLinear) {
@@ -317,7 +318,11 @@ void WriteAndCollectBeforeRead(std::uint64_t address, std::size_t bytes) {
     if (surface != nullptr && lateSurface == nullptr) AgcDriver::GuestMemory::CollectWritesUncached(reinterpret_cast<std::uint64_t>(surface) + lateOffset, lateBytes);
 }
 
-bool EdgeSurvivesLateNeighbour(const Image& image, bool requireWatch) {
+enum class LateNeighbour { BeforeRead, AfterCopy };
+
+bool EdgeSurvivesLateNeighbour(const Image& image, LateNeighbour late, bool requireWatch) {
+    const auto name = std::string(image.name) + (late == LateNeighbour::BeforeRead ? ", neighbour written during the store" : ", neighbour written right after the store's GPU copy");
+    const auto besideOffset = image.Bytes() % PageBytes == 0 ? image.readFrom + BesideOffset : image.Bytes();
     GuestSurface reference;
     Dispatch(reference.Data(), image.height);
     StorageTexture::FlushAllPending("test");
@@ -327,31 +332,33 @@ bool EdgeSurvivesLateNeighbour(const Image& image, bool requireWatch) {
     Dispatch(guest, image.height);
     if (!AgcDriver::GuestMemory::Watched(reinterpret_cast<std::uint64_t>(guest), image.Bytes())) {
         Require(!requireWatch, "storage kept beside a CPU write: the image left the write watch, so no write beside it is seen");
-        std::cout << "storage kept beside a CPU write, " << image.name << ", neighbour written during the store: not run, the image left the write watch\n";
+        std::cout << "storage kept beside a CPU write, " << name << ": not run, the image left the write watch\n";
         return true;
     }
     std::memset(guest + WrittenPageOffset, CpuByte, PageBytes);
-    lateOffset = image.readFrom + BesideOffset;
+    lateOffset = besideOffset;
     lateBytes = BesideBytes;
     lateStored = false;
     lateSurface = guest;
     flushBeforeRead = AgcDriver::GuestMemory::CurrentFlushHook();
-    AgcDriver::GuestMemory::SetFlushHook(&WriteAndCollectBeforeRead);
+    if (late == LateNeighbour::BeforeRead) AgcDriver::GuestMemory::SetFlushHook(&WriteAndCollectBeforeRead);
+    else StorageTexture::SetStoreHookForTest(StorageTexture::StoreStep::RoundTrip, &StoreLate);
     StorageTexture::FlushPending(reinterpret_cast<std::uint64_t>(guest), image.Bytes(), nullptr, "idle");
+    StorageTexture::SetStoreHookForTest(StorageTexture::StoreStep::RoundTrip, nullptr);
     AgcDriver::GuestMemory::SetFlushHook(flushBeforeRead);
     lateSurface = nullptr;
     if (!lateStored) {
-        if (requireWatch) return Report(std::string(image.name) + ", neighbour written during the store", "the store did not read guest memory, so nothing was written during the store");
-        std::cout << "storage kept beside a CPU write, " << image.name << ", neighbour written during the store: not run, the store read no memory\n";
+        if (requireWatch) return Report(name, "the store did not read guest memory, so nothing was written during the store");
+        std::cout << "storage kept beside a CPU write, " << name << ": not run, the store read no memory\n";
         return true;
     }
     Read(guest, image.Bytes());
     std::vector<std::uint8_t> expected(reference.Data(), reference.Data() + image.Bytes());
     std::fill_n(expected.begin() + WrittenPageOffset, PageBytes, CpuByte);
     auto failure = FirstDifference(guest, expected.data(), image.Bytes(), "of the image is wrong");
-    const auto* neighbour = guest + image.readFrom + BesideOffset;
+    const auto* neighbour = guest + besideOffset;
     if (failure.empty() && !std::all_of(neighbour, neighbour + BesideBytes, [](std::uint8_t byte) { return byte == LateByte; })) failure = "the CPU's bytes beside the image were overwritten";
-    return Report(std::string(image.name) + ", neighbour written during the store", failure);
+    return Report(name, failure);
 }
 
 bool ImportStaysWatched(const AgcDriver::Graphics::Context& context) {
@@ -411,6 +418,7 @@ bool OtherPagesSurvive(const Surface& image, NextUse use, const char* name, bool
     std::memset(surface.Data() + WrittenPageOffset, CpuByte, PageBytes);
     if (use == NextUse::Dispatch) Dispatch(surface.Data(), image, 1, 1);
     if (late) {
+        if (*late < WrittenPageOffset || *late >= WrittenPageOffset + PageBytes) std::fill_n(expected.begin() + *late / PageBytes * PageBytes, PageBytes, std::uint8_t{0});
         std::fill_n(expected.begin() + *late, LateBytes, LateByte);
         lateOffset = *late;
         lateBytes = LateBytes;
@@ -658,7 +666,8 @@ int main(int argc, char** argv) {
             passed = ResultsSurvive(image, Beside::Rewatched, "rewatched", requireWatch) && passed;
             for (const bool unmapped : {false, true}) passed = CpuBytesSurviveOverImage(image, requireWarning, unmapped) && passed;
         }
-        passed = EdgeSurvivesLateNeighbour(images.back(), requireWatch) && passed;
+        passed = EdgeSurvivesLateNeighbour(images.back(), LateNeighbour::BeforeRead, requireWatch) && passed;
+        passed = EdgeSurvivesLateNeighbour({"an image that ends inside a page", PartPageHeight, BlockBytes}, LateNeighbour::AfterCopy, requireWatch) && passed;
         constexpr std::array<Surface, 3> surfaces{{
             {"a linear image of two blocks", 256, 64, TileLinear},
             {"a tiled image of two blocks", 128, 128, TileRenderX64KiB},

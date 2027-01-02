@@ -393,6 +393,7 @@ void TestCpuStoreBesideDiscarded(const StoredRows& rows, Commit commit, bool oth
     auto expected = rows.texels;
     fill(expected.data(), hidden, commit == Commit::BeforeCpuStore ? CpuStored : Untouched);
     fill(expected.data(), written, CpuStored);
+    if (late) fill(expected.data(), beside, Untouched);
     if (late) std::fill_n(expected.begin() + static_cast<std::ptrdiff_t>(beside / 4u), 4, LateStored);
     Surface surface(Untouched);
     Protect(surface.texels, hidden, Page, false);

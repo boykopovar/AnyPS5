@@ -1654,6 +1654,100 @@ void testWriteChangedKeepingGuestKeepsCpuWrites() {
     for (std::size_t i = 0; i < sizeof(guest); ++i) check(guest[i] == static_cast<std::uint8_t>(current[i]), "write-back skipped a changed byte although the guest still held the upload");
 }
 
+void testWriteChangedCommittedLeavesCpuPages() {
+    constexpr std::size_t Page = 4096, Lead = 3, Size = 3 * Page + 13;
+    alignas(Page) static std::uint8_t guest[(Size + 7) & ~std::size_t{7}];
+    std::vector<std::byte> original(Size), current(Size);
+    for (std::size_t i = 0; i < Size; ++i) {
+        original[i] = static_cast<std::byte>(i * 7u);
+        current[i] = i % 3 == 0 ? original[i] : static_cast<std::byte>(i * 7u + 1u);
+        guest[i] = static_cast<std::uint8_t>(original[i]);
+    }
+    const auto begin = reinterpret_cast<std::uintptr_t>(guest);
+    guest[0] ^= 1u;
+    guest[Page + 5] ^= 1u;
+    const std::vector<std::uint8_t> cpu(guest, guest + Size);
+    const auto left = AgcDriver::GuestMemory::WriteChangedCommitted(begin + Lead, std::span(current).subspan(Lead), std::span(original).subspan(Lead));
+    check(left.size() == 1 && left.front() == std::pair<std::uint64_t, std::uint64_t>{begin + Page, begin + 2 * Page}, "an image write-back did not name exactly the page the CPU changed");
+    for (std::size_t i = 0; i < Size; ++i) check(guest[i] == (i < Lead || i / Page == 1 ? cpu[i] : static_cast<std::uint8_t>(current[i])), "an image write-back did not store exactly the pages the CPU left alone");
+}
+
+void testWriteChangedCommittedDuringCpuWrites() {
+    constexpr std::uint64_t Old = 0x309764a70u;
+    static std::array<std::uint64_t, 1u << 17> guest;
+    std::vector<std::uint64_t> original(guest.size(), Old), current(guest.size(), 0x7fffeeeeddddccccu);
+    for (int round = 0; round < 8; ++round) {
+        guest.fill(Old);
+        std::atomic<bool> started{false};
+        std::thread cpu([&] {
+            started.store(true, std::memory_order_release);
+            for (std::size_t i = guest.size(); i-- != 0;) std::atomic_ref(guest[i]).store(Old + 0x100u * (1u + i % 7u), std::memory_order_relaxed);
+        });
+        while (!started.load(std::memory_order_acquire)) {}
+        static_cast<void>(AgcDriver::GuestMemory::WriteChangedCommitted(reinterpret_cast<std::uintptr_t>(guest.data()), std::as_bytes(std::span(current)), std::as_bytes(std::span(original))));
+        cpu.join();
+        for (std::size_t i = 0; i < guest.size(); ++i) check(guest[i] == Old + 0x100u * (1u + i % 7u), "an image write-back tore or replaced a pointer the CPU wrote meanwhile");
+    }
+}
+
+void testWriteChangedCommittedStopsAtUnchangedWord(std::size_t unchanged) {
+    constexpr std::uint64_t Old = 1, New = 2, Cpu = 3;
+    alignas(4096) static std::array<std::uint64_t, 512> guest;
+    std::vector<std::uint64_t> original(guest.size(), Old), current(guest.size(), New);
+    const std::size_t begin = guest.size() - 2 * unchanged;
+    std::fill_n(current.begin() + static_cast<std::ptrdiff_t>(begin), unchanged, Old);
+    const std::size_t written = begin + unchanged / 2;
+    unsigned ahead = 0;
+    for (int round = 0; round < 2000; ++round) {
+        guest.fill(Old);
+        std::atomic<bool> started{false};
+        bool writtenFirst = false;
+        std::thread cpu([&] {
+            started.store(true, std::memory_order_release);
+            while (std::atomic_ref(guest[0]).load() == Old) {}
+            static_cast<void>(std::atomic_ref(guest[written]).exchange(Cpu));
+            writtenFirst = std::atomic_ref(guest[begin - 1]).load() == Old;
+        });
+        while (!started.load(std::memory_order_acquire)) {}
+        const auto address = reinterpret_cast<std::uintptr_t>(guest.data());
+        const auto left = AgcDriver::GuestMemory::WriteChangedCommitted(address, std::as_bytes(std::span(current)), std::as_bytes(std::span(original)));
+        cpu.join();
+        check(guest[written] == Cpu, "an image write-back replaced a word the GPU did not change");
+        if (!writtenFirst) continue;
+        ++ahead;
+        check(guest[begin + unchanged] == Old, "an image write-back went on after a word the CPU changed and the GPU did not");
+        check(left.size() == 1 && left.front() == std::pair<std::uint64_t, std::uint64_t>{address, address + sizeof(guest)}, "an image write-back did not name a page in which the CPU changed a word the GPU did not");
+    }
+    std::printf("image write-back: the CPU wrote one of %zu unchanged words ahead of the store in %u of 2000 rounds\n", unchanged, ahead);
+    check(ahead != 0 || std::thread::hardware_concurrency() < 2, "the CPU never wrote an unchanged word ahead of an image write-back, so this case tested nothing");
+}
+
+void testWriteChangedCommittedKeepsWordAtEdge(std::size_t stored, std::uint64_t cpuWord) {
+    constexpr std::uint64_t Old = 0x309764a70, New = 0x1111111111111111;
+    alignas(4096) static std::array<std::uint64_t, 512> guest;
+    const std::vector<std::uint64_t> original(guest.size(), Old), current(guest.size(), New);
+    const std::size_t bytes = sizeof(guest) - sizeof(std::uint64_t) + stored;
+    unsigned ahead = 0;
+    for (int round = 0; round < 2000; ++round) {
+        guest.fill(Old);
+        std::atomic<bool> started{false};
+        bool writtenFirst = false;
+        std::thread cpu([&] {
+            started.store(true, std::memory_order_release);
+            while (std::atomic_ref(guest[0]).load() == Old) {}
+            writtenFirst = std::atomic_ref(guest.back()).exchange(cpuWord) == Old;
+        });
+        while (!started.load(std::memory_order_acquire)) {}
+        const auto address = reinterpret_cast<std::uintptr_t>(guest.data());
+        static_cast<void>(AgcDriver::GuestMemory::WriteChangedCommitted(address, std::as_bytes(std::span(current)).first(bytes), std::as_bytes(std::span(original)).first(bytes)));
+        cpu.join();
+        check(guest.back() == cpuWord, "an image write-back left a part of the image in a word the CPU wrote at the edge of the stored bytes");
+        ahead += writtenFirst ? 1u : 0u;
+    }
+    std::printf("image write-back: the CPU wrote the word at the edge of %zu stored bytes ahead of the store in %u of 2000 rounds\n", stored, ahead);
+    check(ahead != 0 || std::thread::hardware_concurrency() < 2, "the CPU never wrote the word at the edge ahead of an image write-back, so this case tested nothing");
+}
+
 void testWriteChangedChunksOfEveryDensity() {
     alignas(64) static std::uint8_t guest[128];
     constexpr std::size_t Tail = 5;
@@ -4423,6 +4517,11 @@ int main(int argc, char** argv) {
         testWriteChangedChunksOfEveryDensity();
         testWriteChangedStoresExactlyTheChangedRuns();
         testWriteChangedKeepingGuestKeepsCpuWrites();
+        testWriteChangedCommittedLeavesCpuPages();
+        testWriteChangedCommittedDuringCpuWrites();
+        for (const std::size_t unchanged : {1u, 8u}) testWriteChangedCommittedStopsAtUnchangedWord(unchanged);
+        testWriteChangedCommittedKeepsWordAtEdge(4, 0x309765b70);
+        testWriteChangedCommittedKeepsWordAtEdge(6, 0x409764a70);
         testRegisters();
         testValidationMessages();
         testContextRegRmw();
