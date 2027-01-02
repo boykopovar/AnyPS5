@@ -88,6 +88,13 @@ static void CheckKerning(FontLibrary library, FontRenderer renderer, int headFla
     Require(sceFontSetupRenderScalePixel(font, 30.9f, 30.9f) == SCE_FONT_OK);
     Require(sceFontGetRenderScaledKerning(font, 'A', 'V', &kerning) == SCE_FONT_OK && kerning.offsetX == expected);
     Require(sceFontGetKerning(font, 'A', 'V', &kerning) == SCE_FONT_OK && kerning.offsetX == -21.0f);
+    Require(sceFontSetResolutionDpi(font, 144, 96) == SCE_FONT_OK);
+    Require(sceFontRebindRenderer(font) == SCE_FONT_OK);
+    Require(sceFontSetupRenderScalePoint(font, 30.0f, 30.0f) == SCE_FONT_OK);
+    FontKerning square{};
+    Require(sceFontGetRenderScaledKerning(font, 'A', 'V', &square) == SCE_FONT_OK && square.offsetX != 0.0f);
+    Require(sceFontSetupRenderScalePoint(font, 0.0f, 30.0f) == SCE_FONT_OK);
+    Require(sceFontGetRenderScaledKerning(font, 'A', 'V', &kerning) == SCE_FONT_OK && kerning.offsetX == square.offsetX);
     Require(sceFontUnbindRenderer(font) == SCE_FONT_OK);
     Require(sceFontCloseFont(font) == SCE_FONT_OK);
 }
