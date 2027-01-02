@@ -648,6 +648,41 @@ void RequireResolve(const std::string& label, const std::function<bool(std::size
     }
 }
 
+constexpr std::string_view UnrecordedLocationsRefusal = "when no draw since its last other write recorded the sample locations it was rendered with";
+
+void ColorDrawOverUndrawnDepth(bool watched) {
+    ClearPlanes();
+    std::fill(StencilMemory, StencilMemory + PlaneBytes, std::byte{DrawnStencil});
+    const AnchorTarget target{PlainColor, Rgba8Blended, FourFragments, nullptr, nullptr, "a four-sample color target"};
+    const auto registers = TargetRegisters(target);
+    const auto color = reinterpret_cast<std::uintptr_t>(target.color);
+    std::vector<std::uint32_t> commands;
+    AppendDraw(commands, {.color = color, .colorInfo = target.info, .coverAll = true, .aaConfig = FourSamples, .locations = StandardFourSampleLocations, .pixel = ConstantCode[Black].data(), .extra = registers});
+    AppendDraw(commands, {.color = color, .colorInfo = target.info, .depthControl = StencilEnable | Equal, .stencilRefMask = DrawnStencil | 0xff00u, .coverAll = true, .aaConfig = FourSamples, .eqaa = EqaaAnchors, .locations = StandardFourSampleLocations, .pixel = ConstantCode[White].data(), .extra = registers});
+    AppendDraw(commands, {.color = color, .colorInfo = target.info, .targetMask = 0xff, .coverAll = true, .aaConfig = FourSamples, .locations = StandardFourSampleLocations, .extra = ResolveRegisters(target)});
+    std::fill(Resolved, Resolved + ColorBlockBytes, std::byte{Untouched});
+    Packet packet{commands.data(), static_cast<std::uint32_t>(commands.size()), 0, {}};
+    std::string refusal;
+    try {
+        Require(sceAgcDriverSubmitDcb(&packet) == 0, "the stencil-tested color draw over a two-sample depth target that no draw has written was not submitted");
+        AgcDriverWaitIdle_nid_postfix();
+    } catch (const std::exception& error) {
+        if (watched) throw;
+        refusal = error.what();
+    }
+    if (watched) {
+        RequireResolve("a stencil-tested color draw over a two-sample depth target that no draw has written, whose guest stencil equals the reference", [](std::size_t, std::uint32_t) { return true; });
+        AgcDriverShutdown_nid_postfix();
+        return;
+    }
+    Require(refusal.find(UnrecordedLocationsRefusal) != std::string::npos, "a stencil-tested color draw over a two-sample depth target that no draw has written and whose guest memory was not imported was not refused for its unrecorded sample locations" + (refusal.empty() ? std::string() : ": " + refusal));
+    try {
+        AgcDriverShutdown_nid_postfix();
+    } catch (const std::exception& error) {
+        if (std::string_view(error.what()).find(UnrecordedLocationsRefusal) == std::string_view::npos) throw;
+    }
+}
+
 void RequireGuestStencil(const StoredStencil& expected, const std::string& label) {
     static const AgcDriver::Graphics::MultisampleTextureLayout layout(AgcDriver::Graphics::TextureTileMode::kZ64KBX, 1u, 2u, Width, Height, 1u, 0u);
     std::vector<std::byte> plane(static_cast<std::size_t>(layout.Bytes()));
@@ -791,7 +826,6 @@ void StencilWritingColorCollapses(std::uint32_t locations, const std::string& wh
 }
 
 constexpr std::uint32_t TallerHeight = 8;
-constexpr std::string_view UnrecordedLocationsRefusal = "when no draw since its last other write recorded the sample locations it was rendered with";
 
 void AliasedTallerTargetRefusedThenShutdown(bool discarded) {
     ClearPlanes();
@@ -868,6 +902,17 @@ void MemoryWritingPixelShaderRefusedThenShutdown() {
     }
 }
 
+void ReleaseWatchedPlanes() {
+#ifdef _WIN32
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Remove(DepthMemory);
+    }
+    GuestArena::GuestArenaReset_nid_postfix(DepthMemory, PlaneBytes * 2);
+    GuestArena::GuestArenaRelease_nid_postfix(DepthMemory, PlaneBytes * 2);
+#endif
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -890,13 +935,20 @@ int main(int argc, char** argv) {
             std::puts("skipped, the device lacks VK_EXT_sample_locations at the sample counts of every stencil-writing color case");
             return VulkanTestSkipped;
         }
+        const bool aliased = argc == 2 && (std::string_view(argv[1]) == "--aliased-target-locations" || std::string_view(argv[1]) == "--aliased-target-locations-discarded");
+        const bool undrawnWatched = argc == 2 && std::string_view(argv[1]) == "--undrawn-target-locations";
+        const bool undrawn = undrawnWatched || (argc == 2 && std::string_view(argv[1]) == "--undrawn-target-locations-unwatched");
+        if (undrawn && !SampleRateShading) {
+            std::puts("the undrawn target case is skipped, the device lacks sampleRateShading");
+            return VulkanTestSkipped;
+        }
+        const bool watchedPlanes = stencilWriting || undrawnWatched;
 #ifndef _WIN32
-        if (stencilWriting && !GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) {
-            std::printf("skipped, the stencil-writing color test needs the guest write watch: %s\n", GuestWriteWatch::GuestWriteWatchUnavailableReason_nid_postfix());
+        if (watchedPlanes && !GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) {
+            std::printf("skipped, the test needs the guest write watch: %s\n", GuestWriteWatch::GuestWriteWatchUnavailableReason_nid_postfix());
             return VulkanTestSkipped;
         }
 #endif
-        const bool aliased = argc == 2 && (std::string_view(argv[1]) == "--aliased-target-locations" || std::string_view(argv[1]) == "--aliased-target-locations-discarded");
         if (aliased && (!SampleRateShading || !Placed(0xa66au, 2u))) {
             std::puts("the aliased target case is skipped, the device lacks sampleRateShading or VK_EXT_sample_locations for two samples");
             return VulkanTestSkipped;
@@ -909,23 +961,23 @@ int main(int argc, char** argv) {
         StorePixelCode = {0x7e0002ffu, static_cast<std::uint32_t>(store), 0x7e0202ffu, static_cast<std::uint32_t>(store >> 32u), 0x7e0402ffu, 0x5au, 0xdc708000u, 0x007d0200u, 0xf800180fu, 0x02020202u, 0xbf810000u};
         Registered(StorePixelHeader, StorePixelCode.data(), sizeof(StorePixelCode), 1);
         AgcDriverResolveShaderAbi_nid_postfix(&StorePixelHeader.shader, pixelContext, {});
-        if (stencilWriting) {
+        if (watchedPlanes) {
 #ifdef _WIN32
-            Require(GuestArena::GuestArenaAvailable_nid_postfix() && GuestArena::GuestArenaWriteWatched_nid_postfix(), "the stencil-writing color test needs the guest arena reserved with page write watching");
+            Require(GuestArena::GuestArenaAvailable_nid_postfix() && GuestArena::GuestArenaWriteWatched_nid_postfix(), "the test needs the guest arena reserved with page write watching");
             DepthMemory = static_cast<std::byte*>(GuestArena::GuestArenaAllocate_nid_postfix(PlaneBytes * 2, PlaneBytes));
-            Require(DepthMemory != nullptr, "the stencil-writing color test cannot allocate the depth and stencil planes in the guest arena");
+            Require(DepthMemory != nullptr, "the test cannot allocate the depth and stencil planes in the guest arena");
             GuestArena::GuestArenaCommit_nid_postfix(DepthMemory, PlaneBytes * 2, PAGE_READWRITE, PlaneBytes * 2);
             StencilMemory = DepthMemory + PlaneBytes;
 #else
             GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(DepthMemory, PlaneBytes * 2);
 #endif
-            Require(AgcDriver::GuestMemory::Watched(reinterpret_cast<std::uintptr_t>(DepthMemory), PlaneBytes * 2), "the depth and stencil planes of the stencil-writing color test are not write-watched");
+            Require(AgcDriver::GuestMemory::Watched(reinterpret_cast<std::uintptr_t>(DepthMemory), PlaneBytes * 2), "the depth and stencil planes of the test are not write-watched");
             GuestAllocations::Mutation mutation;
             mutation.Add(DepthMemory, PlaneBytes * 2, true, true, true);
         }
         const bool fourFragments = argc == 2 && std::string_view(argv[1]) == "--four-stored-fragments";
         const bool twoFragments = argc == 2 && std::string_view(argv[1]) == "--two-stored-fragments";
-        const bool storedDepth = !stencilWriting && !fourFragments && !twoFragments;
+        const bool storedDepth = !stencilWriting && !fourFragments && !twoFragments && !undrawn;
         if (storedDepth) StoredSamplesFollowLeadingCoverage(0xa66acc44u, "four coverage samples whose first two sit at the standard two-sample locations");
         if (storedDepth && Runs(Placed(0x22eea66au, 2u), "the custom two-sample locations case is skipped, the device lacks VK_EXT_sample_locations for two samples")) StoredSamplesFollowLeadingCoverage(0x22eea66au, "four coverage samples at (-6,6), (6,-6), (-2,-2) and (2,2)");
         RegisterConstantPrograms();
@@ -952,15 +1004,14 @@ int main(int argc, char** argv) {
             if (Runs(Placed(0x4cc4a66au, 2u) && Placed(0x4cc4a66au, 4u), "the custom (-6,6), (6,-6), (4,-4), (-4,4) locations case is skipped, the device lacks VK_EXT_sample_locations for its sample counts")) StencilWritingColorCollapses(0x4cc4a66au, "four coverage samples at (-6,6), (6,-6), (4,-4) and (-4,4), each nearer one stored sample");
             if (Runs(Placed(0x22eea66au, 2u) && Placed(0x22eea66au, 4u), "the custom (-6,6), (6,-6), (-2,-2), (2,2) locations case is skipped, the device lacks VK_EXT_sample_locations for its sample counts")) StencilWritingColorCollapses(0x22eea66au, "four coverage samples at (-6,6), (6,-6), (-2,-2) and (2,2) (PPSA01317)");
             AgcDriverShutdown_nid_postfix();
-#ifdef _WIN32
-            {
-                GuestAllocations::Mutation mutation;
-                mutation.Remove(DepthMemory);
-            }
-            GuestArena::GuestArenaReset_nid_postfix(DepthMemory, PlaneBytes * 2);
-            GuestArena::GuestArenaRelease_nid_postfix(DepthMemory, PlaneBytes * 2);
-#endif
+            ReleaseWatchedPlanes();
             std::puts("color draws that write the stencil of a two-sample target under a four-sample rasterizer wrote stored sample i from coverage sample i and left the stored depth as drawn, indirect draws with an empty record, two-sample and four-sample, kept the stored sample locations, and a later stencil-EQUAL color draw read the written stencil back");
+            return 0;
+        }
+        if (undrawn) {
+            ColorDrawOverUndrawnDepth(undrawnWatched);
+            if (undrawnWatched) ReleaseWatchedPlanes();
+            std::puts(undrawnWatched ? "a stencil-tested color draw over a two-sample depth target that no draw has written tested the samples taken from guest memory" : "a stencil-tested color draw over a two-sample depth target that no draw has written was refused when its guest memory could not be imported");
             return 0;
         }
         if (aliased) {
@@ -984,6 +1035,10 @@ int main(int argc, char** argv) {
         try { AgcDriverShutdown_nid_postfix(); } catch (...) {}
         if (std::string_view(error.what()).find("cannot hold 2 samples on this device") != std::string_view::npos) {
             std::puts("skipped, the device does not offer 2 samples for the depth/stencil format the test target uses");
+            return VulkanTestSkipped;
+        }
+        if (argc == 2 && std::string_view(argv[1]).starts_with("--undrawn-target-locations") && std::string_view(error.what()).find("cannot be sampled at 2 samples") != std::string_view::npos) {
+            std::puts("skipped, the device does not sample 2-sample images of the depth format the test target uses");
             return VulkanTestSkipped;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--two-stored-fragments" && std::string_view(error.what()).find("the device cannot render color with the target's sample count") != std::string_view::npos) {
