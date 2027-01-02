@@ -1247,6 +1247,37 @@ int MouseTouchRelease() {
         Require(samples[1].touch_data_touch_num == 1 && samples[1].touch_data_touch0_y == (height - 1) * kTouchPadHeight / height);
         Require(samples[1].touch_data_touch0_id == samples[0].touch_data_touch0_id);
         Require(samples[2].touch_data_touch_num == 0 && Pad::ReadState(0).touch_data_touch_num == 0);
+
+        ModalDialogSetPresenter_nid_postfix(true);
+        ModalDialogRequest request;
+        request.message = u"Continue?";
+        request.buttons = {u"OK"};
+        for (bool ime : {false, true}) {
+            button.type = SDL_MOUSEBUTTONDOWN;
+            input.HandleEvent(button, window);
+            Require(Pad::ReadState(0).touch_data_touch_num == 1);
+            if (ime) ImeSetHostPadSink_nid_no_patch(&Forward);
+            else Require(ModalDialogOpen_nid_postfix(request));
+            input.Update(window);
+            Require(Pad::ReadState(0).buttons == 0x80000000);
+            if (ime) ImeSetHostPadSink_nid_no_patch(nullptr);
+            else ModalDialogClose_nid_postfix();
+            input.Update(window);
+            Require(Pad::ReadState(0).touch_data_touch_num == 0);
+            move.motion.y = height / 2;
+            input.HandleEvent(move, window);
+            input.Update(window);
+            Require(Pad::ReadState(0).touch_data_touch_num == 0);
+            button.type = SDL_MOUSEBUTTONUP;
+            input.HandleEvent(button, window);
+            button.type = SDL_MOUSEBUTTONDOWN;
+            input.HandleEvent(button, window);
+            Require(Pad::ReadState(0).touch_data_touch_num == 1);
+            button.type = SDL_MOUSEBUTTONUP;
+            input.HandleEvent(button, window);
+            Require(Pad::ReadState(0).touch_data_touch_num == 0);
+        }
+        ModalDialogReset_nid_postfix();
     }
     window.Destroy();
     SDL_QuitSubSystem(SDL_INIT_VIDEO);
