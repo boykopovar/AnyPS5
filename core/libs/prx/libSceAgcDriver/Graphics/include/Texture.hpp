@@ -645,6 +645,7 @@ public:
     VkExtent2D HostExtent() const { return hostExtent; }
     bool IsScaled() const { return hostScaled; }
     void CopyBufferToHostImage(VkCommandBuffer commands, VkBuffer buffer, std::span<const VkBufferImageCopy> regions, bool partial, Recorder* recorder, CommandBatch* batch, VkImageLayout imageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) const;
+    void CopyFullSizeImageToHost(VkCommandBuffer commands, VkImage source, VkImageLayout sourceLayout, const VkImageCopy& region, Recorder* recorder) const;
     void CopyHostImageToBuffer(VkCommandBuffer commands, VkBuffer buffer, std::span<const VkBufferImageCopy> regions, Recorder* recorder, CommandBatch* batch, VkImageLayout imageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) const;
     const GuestTextureResource& Descriptor() const { return descriptor; }
     std::size_t GuestCopyCapacity() const { return original.capacity(); }
@@ -1033,8 +1034,10 @@ private:
     GuestTextureResource descriptor;
     VkExtent2D hostExtent{};
     bool hostScaled = false;
-    std::shared_ptr<OwnedImage> fullSizeImage() const;
-    mutable std::shared_ptr<OwnedImage> fullSize;
+    void createFullSizeImage();
+    void recordFullSizeUpload(VkCommandBuffer commands, std::span<const VkBufferImageCopy> regions, bool partial, Recorder* recorder, CommandBatch* batch, VkImageLayout imageLayout, const std::function<void(VkImage)>& fill) const;
+    std::shared_ptr<OwnedImage> fullSize;
+    VkDeviceSize fullSizeBytes = 0;
     VkFilter scaleBlitFilter = VK_FILTER_NEAREST;
     std::vector<TileMipLayout> mips;
     std::uint32_t arrayLayers = 1;

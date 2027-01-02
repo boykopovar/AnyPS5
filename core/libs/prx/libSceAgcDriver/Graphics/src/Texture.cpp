@@ -2485,6 +2485,7 @@ StorageTexture::StorageTexture(const Context& context, TextureDetiler& detiler, 
                 }
                 if (!StorageImageFitsWithUsage(context, imageInfo)) reportUnsupported();
                 imageFormat = packedView;
+                if (IntegerFormat(imageFormat)) scaleBlitFilter = VK_FILTER_NEAREST;
             }
         }
         if (rawUINTViewFormat != VK_FORMAT_UNDEFINED && imageFormat != rawUINTViewFormat) {
@@ -2495,6 +2496,7 @@ StorageTexture::StorageTexture(const Context& context, TextureDetiler& detiler, 
         memoryBytes = imageAllocation.Size();
         this->context.bufferPool = context.bufferPool;
         Check(context.Function<PFN_vkBindImageMemory>("vkBindImageMemory")(context.device, image, imageAllocation.Memory(), imageAllocation.Offset()), "vkBindImageMemory storage");
+        if (hostScaled) createFullSizeImage();
     } catch (...) {
         release();
         throw;
@@ -9389,7 +9391,7 @@ std::pair<VkDeviceSize, VkDeviceSize> StorageTexture::CachedMemoryOnHeap(VkDevic
             total.second += copy->Memory().Size();
         }
         if (texture->MemoryHeap() != heap) continue;
-        total.first += texture->AllocationBytes();
+        total.first += texture->AllocationBytes() + texture->fullSizeBytes;
         total.second += texture->BudgetBytes();
     }
     return total;
@@ -11122,8 +11124,7 @@ StorageTexture::~StorageTexture() {
     release();
 }
 
-std::shared_ptr<OwnedImage> StorageTexture::fullSizeImage() const {
-    if (fullSize != nullptr) return fullSize;
+void StorageTexture::createFullSizeImage() {
     VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     info.imageType = VK_IMAGE_TYPE_2D;
     info.format = imageFormat;
@@ -11140,86 +11141,72 @@ std::shared_ptr<OwnedImage> StorageTexture::fullSizeImage() const {
     auto owned = std::make_shared<OwnedImage>(context, created, VK_NULL_HANDLE);
     owned->Allocate(context, info, "vkAllocateMemory render scale transfer");
     Check(context.Function<PFN_vkBindImageMemory>("vkBindImageMemory")(context.device, owned->image, owned->allocation.Memory(), owned->allocation.Offset()), "vkBindImageMemory render scale transfer");
+    fullSizeBytes = owned->memoryBytes;
     fullSize = std::move(owned);
-    return fullSize;
 }
 
 void StorageTexture::CopyBufferToHostImage(VkCommandBuffer commands, VkBuffer buffer, std::span<const VkBufferImageCopy> regions, bool partial, Recorder* recorder, CommandBatch* batch, VkImageLayout imageLayout) const {
+    const auto copy = [&](VkImage target, VkImageLayout layout) {
+        context.Function<PFN_vkCmdCopyBufferToImage>("vkCmdCopyBufferToImage")(commands, buffer, target, layout, static_cast<std::uint32_t>(regions.size()), regions.data());
+    };
     if (!hostScaled) {
-        context.Function<PFN_vkCmdCopyBufferToImage>("vkCmdCopyBufferToImage")(commands, buffer, image, imageLayout, static_cast<std::uint32_t>(regions.size()), regions.data());
+        copy(image, imageLayout);
         return;
     }
-    const auto staging = fullSizeImage();
+    recordFullSizeUpload(commands, regions, partial, recorder, batch, imageLayout, [&](VkImage target) { copy(target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL); });
+}
+
+void StorageTexture::CopyFullSizeImageToHost(VkCommandBuffer commands, VkImage source, VkImageLayout sourceLayout, const VkImageCopy& region, Recorder* recorder) const {
+    const auto copy = [&](VkImage target, VkImageLayout layout) {
+        context.Function<PFN_vkCmdCopyImage>("vkCmdCopyImage")(commands, source, sourceLayout, target, layout, 1, &region);
+    };
+    if (!hostScaled) {
+        copy(image, VK_IMAGE_LAYOUT_GENERAL);
+        return;
+    }
+    VkBufferImageCopy written{};
+    written.imageSubresource = region.dstSubresource;
+    written.imageOffset = region.dstOffset;
+    written.imageExtent = region.extent;
+    const bool partial = region.dstOffset.x != 0 || region.dstOffset.y != 0 || region.extent.width != descriptor.width || region.extent.height != descriptor.height;
+    recordFullSizeUpload(commands, std::span(&written, 1), partial, recorder, nullptr, VK_IMAGE_LAYOUT_GENERAL, [&](VkImage target) { copy(target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL); });
+}
+
+void StorageTexture::recordFullSizeUpload(VkCommandBuffer commands, std::span<const VkBufferImageCopy> regions, bool partial, Recorder* recorder, CommandBatch* batch, VkImageLayout imageLayout, const std::function<void(VkImage)>& fill) const {
+    const auto& staging = fullSize;
     if (recorder != nullptr) recorder->Keep(staging);
     else if (batch != nullptr) batch->Keep(staging);
-    const auto barrier = context.Resolved(&DeviceFunctions::cmdPipelineBarrier, "vkCmdPipelineBarrier");
+    const auto pipelineBarrier = context.Resolved(&DeviceFunctions::cmdPipelineBarrier, "vkCmdPipelineBarrier");
     const auto blitImage = context.Function<PFN_vkCmdBlitImage>("vkCmdBlitImage");
-    VkImageMemoryBarrier toDst{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-    toDst.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    toDst.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    toDst.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    toDst.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-    toDst.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    toDst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    toDst.image = staging->image;
-    toDst.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1u, 0, 1u};
-    barrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &toDst);
+    const auto barrier = [&](VkImage target, VkAccessFlags sourceAccess, VkAccessFlags destinationAccess, VkImageLayout from, VkImageLayout to) {
+        VkImageMemoryBarrier transition{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        transition.srcAccessMask = sourceAccess;
+        transition.dstAccessMask = destinationAccess;
+        transition.oldLayout = from;
+        transition.newLayout = to;
+        transition.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        transition.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        transition.image = target;
+        transition.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1u, 0, 1u};
+        pipelineBarrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &transition);
+    };
+    barrier(staging->image, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    const VkExtent2D guest{descriptor.width, descriptor.height};
+    VkBufferImageCopy everything{};
+    everything.imageExtent = {guest.width, guest.height, 1u};
     if (partial) {
-        if (imageLayout == VK_IMAGE_LAYOUT_GENERAL) {
-            VkImageBlit preBlit{};
-            preBlit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1u};
-            preBlit.srcOffsets[1] = {static_cast<std::int32_t>(hostExtent.width), static_cast<std::int32_t>(hostExtent.height), 1};
-            preBlit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1u};
-            preBlit.dstOffsets[1] = {static_cast<std::int32_t>(descriptor.width), static_cast<std::int32_t>(descriptor.height), 1};
-            blitImage(commands, image, VK_IMAGE_LAYOUT_GENERAL, staging->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &preBlit, scaleBlitFilter);
-            VkImageMemoryBarrier stagingAgain = toDst;
-            stagingAgain.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-            stagingAgain.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-            stagingAgain.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-            barrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &stagingAgain);
-        } else {
-            VkImageMemoryBarrier imageToSrc{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-            imageToSrc.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-            imageToSrc.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-            imageToSrc.oldLayout = imageLayout;
-            imageToSrc.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-            imageToSrc.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            imageToSrc.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            imageToSrc.image = image;
-            imageToSrc.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1u, 0, 1u};
-            barrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &imageToSrc);
-            VkImageBlit preBlit{};
-            preBlit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1u};
-            preBlit.srcOffsets[1] = {static_cast<std::int32_t>(hostExtent.width), static_cast<std::int32_t>(hostExtent.height), 1};
-            preBlit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1u};
-            preBlit.dstOffsets[1] = {static_cast<std::int32_t>(descriptor.width), static_cast<std::int32_t>(descriptor.height), 1};
-            blitImage(commands, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, staging->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &preBlit, scaleBlitFilter);
-            VkImageMemoryBarrier stagingAgain = toDst;
-            stagingAgain.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-            stagingAgain.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-            stagingAgain.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-            VkImageMemoryBarrier imageToDst = imageToSrc;
-            imageToDst.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-            imageToDst.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-            imageToDst.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-            imageToDst.newLayout = imageLayout;
-            const std::array<VkImageMemoryBarrier, 2> both{stagingAgain, imageToDst};
-            barrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, static_cast<std::uint32_t>(both.size()), both.data());
-        }
+        const auto readLayout = imageLayout == VK_IMAGE_LAYOUT_GENERAL ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        barrier(image, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, imageLayout, readLayout);
+        auto preserved = ScaledRegionBlits(std::span(&everything, 1), guest, hostExtent, VK_IMAGE_ASPECT_COLOR_BIT, 0).front();
+        std::swap(preserved.srcOffsets, preserved.dstOffsets);
+        blitImage(commands, image, readLayout, staging->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &preserved, VK_FILTER_NEAREST);
+        barrier(staging->image, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        barrier(image, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, readLayout, imageLayout);
     }
-    context.Function<PFN_vkCmdCopyBufferToImage>("vkCmdCopyBufferToImage")(commands, buffer, staging->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, static_cast<std::uint32_t>(regions.size()), regions.data());
-    VkImageMemoryBarrier toSrc = toDst;
-    toSrc.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    toSrc.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-    toSrc.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-    toSrc.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-    barrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &toSrc);
-    VkImageBlit blit{};
-    blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1u};
-    blit.srcOffsets[1] = {static_cast<std::int32_t>(descriptor.width), static_cast<std::int32_t>(descriptor.height), 1};
-    blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1u};
-    blit.dstOffsets[1] = {static_cast<std::int32_t>(hostExtent.width), static_cast<std::int32_t>(hostExtent.height), 1};
-    blitImage(commands, staging->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image, imageLayout, 1u, &blit, scaleBlitFilter);
+    fill(staging->image);
+    barrier(staging->image, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    const auto blits = ScaledRegionBlits(partial ? regions : std::span<const VkBufferImageCopy>(&everything, 1), guest, hostExtent, VK_IMAGE_ASPECT_COLOR_BIT, 0);
+    blitImage(commands, staging->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image, imageLayout, static_cast<std::uint32_t>(blits.size()), blits.data(), scaleBlitFilter);
 }
 
 void StorageTexture::CopyHostImageToBuffer(VkCommandBuffer commands, VkBuffer buffer, std::span<const VkBufferImageCopy> regions, Recorder* recorder, CommandBatch* batch, VkImageLayout imageLayout) const {
@@ -11227,7 +11214,7 @@ void StorageTexture::CopyHostImageToBuffer(VkCommandBuffer commands, VkBuffer bu
         context.Function<PFN_vkCmdCopyImageToBuffer>("vkCmdCopyImageToBuffer")(commands, image, imageLayout, buffer, static_cast<std::uint32_t>(regions.size()), regions.data());
         return;
     }
-    const auto staging = fullSizeImage();
+    const auto& staging = fullSize;
     if (recorder != nullptr) recorder->Keep(staging);
     else if (batch != nullptr) batch->Keep(staging);
     const auto barrier = context.Resolved(&DeviceFunctions::cmdPipelineBarrier, "vkCmdPipelineBarrier");
@@ -11258,6 +11245,7 @@ void StorageTexture::CopyHostImageToBuffer(VkCommandBuffer commands, VkBuffer bu
 
 void StorageTexture::release() noexcept {
     fullSize.reset();
+    fullSizeBytes = 0;
     for (const auto& [mip, extra] : extraViews) context.Function<PFN_vkDestroyImageView>("vkDestroyImageView")(context.device, extra, nullptr);
     extraViews.clear();
     for (const auto& [mip, extra] : firstLayerViews) context.Function<PFN_vkDestroyImageView>("vkDestroyImageView")(context.device, extra, nullptr);
@@ -11290,7 +11278,7 @@ std::uint64_t StorageTexture::GuestBytes() const {
 }
 
 std::uint64_t StorageTexture::BudgetBytes() const {
-    return std::max<std::uint64_t>(AllocationBytes(), GuestBytes());
+    return std::max<std::uint64_t>(AllocationBytes(), GuestBytes()) + fullSizeBytes;
 }
 
 std::uint64_t StorageTexture::SampleZeroBytes() const {

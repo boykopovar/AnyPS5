@@ -69,6 +69,7 @@ inline constexpr std::uint32_t DescriptorIndexStride = 256u;
 inline constexpr std::uint32_t FoldOffsetBase = 59456u;
 inline constexpr std::uint32_t UnnormalizedBaseLevelBase = 57408u;
 inline constexpr std::uint32_t MirrorUnnormalizedBase = 59584u;
+inline constexpr std::uint32_t MirrorUnnormalizedNative = 32u;
 inline constexpr std::uint32_t MinLodBase = 57600u;
 inline constexpr std::uint32_t SamplerLodBiasBase = 59712u;
 inline constexpr float SamplerLodBiasShaderThreshold = 15.0f;

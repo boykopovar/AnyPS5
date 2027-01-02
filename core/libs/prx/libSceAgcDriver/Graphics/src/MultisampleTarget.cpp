@@ -2802,16 +2802,7 @@ void ResolveMultisampleTarget(const Context& context, const ColorTarget& source,
                 region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, mip, descriptor.dimension == TextureDimension::k3D ? 0u : descriptor.baseArray, 1};
                 region.dstOffset.z = static_cast<std::int32_t>(depthSlice);
                 region.extent = {source.extent.width, source.extent.height, 1};
-                if (destination.IsScaled()) {
-                    VkImageBlit blit{};
-                    blit.srcSubresource = region.srcSubresource;
-                    blit.srcOffsets[1] = {static_cast<std::int32_t>(source.extent.width), static_cast<std::int32_t>(source.extent.height), 1};
-                    blit.dstSubresource = region.dstSubresource;
-                    blit.dstOffsets[1] = {static_cast<std::int32_t>(destination.HostExtent().width), static_cast<std::int32_t>(destination.HostExtent().height), 1};
-                    context.Function<PFN_vkCmdBlitImage>("vkCmdBlitImage")(commands, staged->image, VK_IMAGE_LAYOUT_GENERAL, destination.Image(), VK_IMAGE_LAYOUT_GENERAL, 1, &blit, VK_FILTER_NEAREST);
-                } else {
-                    context.Function<PFN_vkCmdCopyImage>("vkCmdCopyImage")(commands, staged->image, VK_IMAGE_LAYOUT_GENERAL, destination.Image(), VK_IMAGE_LAYOUT_GENERAL, 1, &region);
-                }
+                destination.CopyFullSizeImageToHost(commands, staged->image, VK_IMAGE_LAYOUT_GENERAL, region, recorder);
             }
             RecordMemoryBarrier(context, commands, staged != nullptr ? VK_PIPELINE_STAGE_TRANSFER_BIT : VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, staged != nullptr ? VK_ACCESS_TRANSFER_WRITE_BIT : VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT);
             if (recorder != nullptr) {

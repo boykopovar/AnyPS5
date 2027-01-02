@@ -1921,33 +1921,10 @@ public:
         VkBufferImageCopy region{0, 0, 0, {readAspect, 0, layer, 1}, {0, 0, 0}, {target.extent.width, target.extent.height, 1}};
         RecordMemoryBarrier(context, batch.Handle(), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
         if (hostScaled) {
-            const auto& upload = depthUploadImage();
-            batch.Keep(upload);
-            const auto barrier = context.Resolved(&DeviceFunctions::cmdPipelineBarrier, "vkCmdPipelineBarrier");
-            VkImageMemoryBarrier toDst{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-            toDst.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-            toDst.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-            toDst.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-            toDst.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            toDst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            toDst.image = upload->image;
-            toDst.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT | (HasStencil(hostFormat) ? VK_IMAGE_ASPECT_STENCIL_BIT : 0u), 0, 1, 0, 1};
-            barrier(batch.Handle(), VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &toDst);
-            VkImageBlit blit{};
-            blit.srcSubresource = {readAspect, 0, layer, 1};
-            blit.srcOffsets[1] = {static_cast<std::int32_t>(hostExtent.width), static_cast<std::int32_t>(hostExtent.height), 1};
-            blit.dstSubresource = {readAspect, 0, 0, 1};
-            blit.dstOffsets[1] = {static_cast<std::int32_t>(target.extent.width), static_cast<std::int32_t>(target.extent.height), 1};
-            context.Function<PFN_vkCmdBlitImage>("vkCmdBlitImage")(batch.Handle(), image, VK_IMAGE_LAYOUT_GENERAL, upload->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
-            VkImageMemoryBarrier toSrc = toDst;
-            toSrc.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-            toSrc.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-            toSrc.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-            toSrc.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-            barrier(batch.Handle(), VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &toSrc);
+            const auto upload = expandHostImage(batch.Handle(), image, readAspect, nullptr, &batch);
             auto uploadRegion = region;
             uploadRegion.imageSubresource.baseArrayLayer = 0;
-            context.Function<PFN_vkCmdCopyImageToBuffer>("vkCmdCopyImageToBuffer")(batch.Handle(), upload->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, linear.Handle(), 1, &uploadRegion);
+            context.Function<PFN_vkCmdCopyImageToBuffer>("vkCmdCopyImageToBuffer")(batch.Handle(), upload, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, linear.Handle(), 1, &uploadRegion);
         } else {
             context.Function<PFN_vkCmdCopyImageToBuffer>("vkCmdCopyImageToBuffer")(batch.Handle(), image, VK_IMAGE_LAYOUT_GENERAL, linear.Handle(), 1, &region);
         }
@@ -2126,6 +2103,17 @@ public:
     }
 
     const std::shared_ptr<OwnedImage>& UploadImage() { return depthUploadImage(); }
+
+    void CopyDepthToStaging(VkCommandBuffer commands, VkBuffer staging, VkBufferImageCopy region, Recorder* recorder) {
+        VkImage source = image;
+        VkImageLayout layout = VK_IMAGE_LAYOUT_GENERAL;
+        if (hostScaled) {
+            source = expandHostImage(commands, image, region.imageSubresource.aspectMask, recorder, nullptr);
+            layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            region.imageSubresource.baseArrayLayer = 0;
+        }
+        context.Function<PFN_vkCmdCopyImageToBuffer>("vkCmdCopyImageToBuffer")(commands, source, layout, staging, 1, &region);
+    }
 
     bool CopyStagingToDepth(VkCommandBuffer commands, VkBuffer staging, std::span<const VkBufferImageCopy> regions, Recorder* recorder, CommandBatch* batch = nullptr) {
         if (hostScaled || DepthUploadImage(context)) {
@@ -3439,6 +3427,35 @@ private:
         return stencil ? format == VK_FORMAT_R8_UINT : d16 ? raw16DepthAlias(format) : format == VK_FORMAT_R32_SFLOAT;
     }
 
+    VkImage expandHostImage(VkCommandBuffer commands, VkImage source, VkImageAspectFlags aspect, Recorder* recorder, CommandBatch* batch) {
+        const auto& upload = depthUploadImage();
+        if (recorder != nullptr) recorder->Keep(upload);
+        else batch->Keep(upload);
+        const auto barrier = context.Resolved(&DeviceFunctions::cmdPipelineBarrier, "vkCmdPipelineBarrier");
+        VkImageMemoryBarrier toDestination{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        toDestination.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        toDestination.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        toDestination.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        toDestination.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        toDestination.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        toDestination.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        toDestination.image = upload->image;
+        toDestination.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT | (HasStencil(hostFormat) ? VK_IMAGE_ASPECT_STENCIL_BIT : 0u), 0, 1, 0, 1};
+        barrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &toDestination);
+        VkImageBlit blit{};
+        blit.srcSubresource = {aspect, 0, layer, 1};
+        blit.srcOffsets[1] = {static_cast<std::int32_t>(hostExtent.width), static_cast<std::int32_t>(hostExtent.height), 1};
+        blit.dstSubresource = {aspect, 0, 0, 1};
+        blit.dstOffsets[1] = {static_cast<std::int32_t>(target.extent.width), static_cast<std::int32_t>(target.extent.height), 1};
+        context.Function<PFN_vkCmdBlitImage>("vkCmdBlitImage")(commands, source, VK_IMAGE_LAYOUT_GENERAL, upload->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
+        VkImageMemoryBarrier toSource = toDestination;
+        toSource.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        toSource.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        toSource.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        barrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &toSource);
+        return upload->image;
+    }
+
     void copyStagingThroughDepthUpload(VkCommandBuffer commands, VkBuffer staging, std::span<const VkBufferImageCopy> regions, Recorder* recorder, CommandBatch* batch) {
         const auto& upload = depthUploadImage();
         if (recorder != nullptr) recorder->Keep(upload);
@@ -3479,12 +3496,8 @@ private:
         toSource.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
         barrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &toSource);
         if (hostScaled && !staged.empty()) {
-            VkImageBlit blit{};
-            blit.srcSubresource = {regionAspect, 0, 0, 1};
-            blit.srcOffsets[1] = {static_cast<std::int32_t>(target.extent.width), static_cast<std::int32_t>(target.extent.height), 1};
-            blit.dstSubresource = {regionAspect, 0, layer, 1};
-            blit.dstOffsets[1] = {static_cast<std::int32_t>(hostExtent.width), static_cast<std::int32_t>(hostExtent.height), 1};
-            context.Function<PFN_vkCmdBlitImage>("vkCmdBlitImage")(commands, upload->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image, VK_IMAGE_LAYOUT_GENERAL, 1, &blit, VK_FILTER_NEAREST);
+            const auto blits = ScaledRegionBlits(staged, target.extent, hostExtent, regionAspect, layer);
+            context.Function<PFN_vkCmdBlitImage>("vkCmdBlitImage")(commands, upload->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image, VK_IMAGE_LAYOUT_GENERAL, static_cast<std::uint32_t>(blits.size()), blits.data(), VK_FILTER_NEAREST);
         } else if (!hostScaled) {
             std::vector<VkImageCopy> copies;
             copies.reserve(regions.size());
@@ -3563,10 +3576,10 @@ private:
         };
         std::uint32_t uploadBarriers = 0;
         if (toDepth) {
-            for (std::size_t index = 0; index < areas.size(); ++index) {
-                const auto copy = region(r16Offsets[index], paddedDepthRowTexels(areas[index].extent.width), areas[index], VK_IMAGE_ASPECT_COLOR_BIT);
-                storage->CopyHostImageToBuffer(commands, plane.staging->Handle(), std::span(&copy, 1), recorder, batch.get(), VK_IMAGE_LAYOUT_GENERAL);
-            }
+            std::vector<VkBufferImageCopy> read;
+            read.reserve(areas.size());
+            for (std::size_t index = 0; index < areas.size(); ++index) read.push_back(region(r16Offsets[index], paddedDepthRowTexels(areas[index].extent.width), areas[index], VK_IMAGE_ASPECT_COLOR_BIT));
+            storage->CopyHostImageToBuffer(commands, plane.staging->Handle(), read, recorder, batch.get(), VK_IMAGE_LAYOUT_GENERAL);
             RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
             for (std::size_t index = 0; index < areas.size(); ++index) {
                 context.detiler->DispatchDepthConvert(commands, plane.staging->Handle(), r16Offsets[index], plane.conversion->Handle(), depthOffsets[index], areas[index].extent.width, areas[index].extent.height, paddedDepthRowTexels(areas[index].extent.width) * 2u, areas[index].extent.width * 4u, hostFormat, true, registerValidation, useD16S8D24Lookup);
@@ -3583,34 +3596,10 @@ private:
             } else if (CopyStagingToDepth(commands, plane.conversion->Handle(), copies, recorder, batch.get())) uploadBarriers = 2;
         } else {
             if (hostScaled) {
-                const auto& upload = depthUploadImage();
-                if (recorder != nullptr) recorder->Keep(upload);
-                else batch->Keep(upload);
-                const auto barrier = context.Resolved(&DeviceFunctions::cmdPipelineBarrier, "vkCmdPipelineBarrier");
-                VkImageMemoryBarrier toDst{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-                toDst.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-                toDst.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-                toDst.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-                toDst.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                toDst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                toDst.image = upload->image;
-                toDst.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT | (HasStencil(hostFormat) ? VK_IMAGE_ASPECT_STENCIL_BIT : 0u), 0, 1, 0, 1};
-                barrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &toDst);
-                VkImageBlit blit{};
-                blit.srcSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, layer, 1};
-                blit.srcOffsets[1] = {static_cast<std::int32_t>(hostExtent.width), static_cast<std::int32_t>(hostExtent.height), 1};
-                blit.dstSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
-                blit.dstOffsets[1] = {static_cast<std::int32_t>(target.extent.width), static_cast<std::int32_t>(target.extent.height), 1};
-                context.Function<PFN_vkCmdBlitImage>("vkCmdBlitImage")(commands, image, VK_IMAGE_LAYOUT_GENERAL, upload->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
-                VkImageMemoryBarrier toSrc = toDst;
-                toSrc.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-                toSrc.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-                toSrc.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-                toSrc.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-                barrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &toSrc);
+                const auto upload = expandHostImage(commands, image, VK_IMAGE_ASPECT_DEPTH_BIT, recorder, batch.get());
                 for (std::size_t index = 0; index < areas.size(); ++index) {
                     const auto copy = region(depthOffsets[index], 0, areas[index], VK_IMAGE_ASPECT_DEPTH_BIT);
-                    context.Function<PFN_vkCmdCopyImageToBuffer>("vkCmdCopyImageToBuffer")(commands, upload->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, plane.conversion->Handle(), 1, &copy);
+                    context.Function<PFN_vkCmdCopyImageToBuffer>("vkCmdCopyImageToBuffer")(commands, upload, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, plane.conversion->Handle(), 1, &copy);
                 }
                 uploadBarriers = 2;
             } else {
@@ -3625,10 +3614,10 @@ private:
                 context.detiler->DispatchDepthConvert(commands, plane.conversion->Handle(), depthOffsets[index], plane.staging->Handle(), r16Offsets[index], areas[index].extent.width, areas[index].extent.height, areas[index].extent.width * 4u, paddedDepthRowTexels(areas[index].extent.width) * 2u, hostFormat, false, registerValidation);
             }
             RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
-            for (std::size_t index = 0; index < areas.size(); ++index) {
-                const auto copy = region(r16Offsets[index], paddedDepthRowTexels(areas[index].extent.width), areas[index], VK_IMAGE_ASPECT_COLOR_BIT);
-                storage->CopyBufferToHostImage(commands, plane.staging->Handle(), std::span(&copy, 1), rects != nullptr, recorder, batch.get(), VK_IMAGE_LAYOUT_GENERAL);
-            }
+            std::vector<VkBufferImageCopy> written;
+            written.reserve(areas.size());
+            for (std::size_t index = 0; index < areas.size(); ++index) written.push_back(region(r16Offsets[index], paddedDepthRowTexels(areas[index].extent.width), areas[index], VK_IMAGE_ASPECT_COLOR_BIT));
+            storage->CopyBufferToHostImage(commands, plane.staging->Handle(), written, rects != nullptr, recorder, batch.get(), VK_IMAGE_LAYOUT_GENERAL);
         }
         RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
         if (batch) {
@@ -3723,34 +3712,10 @@ private:
         }
         RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
         if (hostScaled && toStorage) {
-            const auto& upload = depthUploadImage();
-            if (recorder != nullptr) recorder->Keep(upload);
-            else batch->Keep(upload);
-            const auto barrier = context.Resolved(&DeviceFunctions::cmdPipelineBarrier, "vkCmdPipelineBarrier");
-            VkImageMemoryBarrier toDst{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-            toDst.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-            toDst.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-            toDst.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-            toDst.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            toDst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            toDst.image = upload->image;
-            toDst.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT | (HasStencil(hostFormat) ? VK_IMAGE_ASPECT_STENCIL_BIT : 0u), 0, 1, 0, 1};
-            barrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &toDst);
-            VkImageBlit blit{};
-            blit.srcSubresource = {aspect, 0, layer, 1};
-            blit.srcOffsets[1] = {static_cast<std::int32_t>(hostExtent.width), static_cast<std::int32_t>(hostExtent.height), 1};
-            blit.dstSubresource = {aspect, 0, 0, 1};
-            blit.dstOffsets[1] = {static_cast<std::int32_t>(target.extent.width), static_cast<std::int32_t>(target.extent.height), 1};
-            context.Function<PFN_vkCmdBlitImage>("vkCmdBlitImage")(commands, sourceImage, VK_IMAGE_LAYOUT_GENERAL, upload->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
-            VkImageMemoryBarrier toSrc = toDst;
-            toSrc.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-            toSrc.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-            toSrc.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-            toSrc.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-            barrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &toSrc);
+            const auto upload = expandHostImage(commands, sourceImage, aspect, recorder, batch.get());
             auto uploadRegions = planeRegions;
             for (auto& region : uploadRegions) region.imageSubresource.baseArrayLayer = 0;
-            context.Function<PFN_vkCmdCopyImageToBuffer>("vkCmdCopyImageToBuffer")(commands, upload->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, plane.staging->Handle(), count, uploadRegions.data());
+            context.Function<PFN_vkCmdCopyImageToBuffer>("vkCmdCopyImageToBuffer")(commands, upload, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, plane.staging->Handle(), count, uploadRegions.data());
         } else if (!toStorage) {
             storage->CopyHostImageToBuffer(commands, plane.staging->Handle(), colorRegions, recorder, batch.get(), VK_IMAGE_LAYOUT_GENERAL);
         } else {
@@ -3841,6 +3806,7 @@ struct DepthPlaneSlice {
     VkFormat hostFormat = VK_FORMAT_UNDEFINED;
     bool convert = false;
     VkExtent2D hostExtent{};
+    VkExtent2D guestExtent{};
     bool hostScaled = false;
     std::shared_ptr<OwnedImage> upload;
 };
@@ -4110,7 +4076,7 @@ private:
                 blit.srcSubresource = {copyAspect, 0, slice.layer, 1};
                 blit.srcOffsets[1] = {static_cast<std::int32_t>(slice.hostExtent.width), static_cast<std::int32_t>(slice.hostExtent.height), 1};
                 blit.dstSubresource = {copyAspect, 0, 0, 1};
-                blit.dstOffsets[1] = {static_cast<std::int32_t>(extent.width), static_cast<std::int32_t>(extent.height), 1};
+                blit.dstOffsets[1] = {static_cast<std::int32_t>(slice.guestExtent.width), static_cast<std::int32_t>(slice.guestExtent.height), 1};
                 context.Function<PFN_vkCmdBlitImage>("vkCmdBlitImage")(commands, slice.image, VK_IMAGE_LAYOUT_GENERAL, slice.upload->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
                 VkImageMemoryBarrier toSrc = toDst;
                 toSrc.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -4333,7 +4299,8 @@ public:
 
     void Copy(std::span<const LayeredSlice> slices, bool toStorage) {
         if (slices.empty()) return;
-        for (const auto& slice : slices) Require(slice.surface->hostFormat == hostFormat && !slice.surface->hostScaled, "a layered depth storage copy mixes depth host formats or render scales");
+        for (const auto& slice : slices) Require(slice.surface->hostFormat == hostFormat, "a layered depth storage copy mixes depth host formats");
+        const bool scaled = std::ranges::any_of(slices, [](const LayeredSlice& slice) { return slice.surface->hostScaled; });
         const bool useD16S8D24Lookup = !toStorage && base.format == VK_FORMAT_D16_UNORM_S8_UINT && hostFormat == VK_FORMAT_D24_UNORM_S8_UINT;
         if (useD16S8D24Lookup) {
             Require(context.detiler != nullptr, "a layered D16S8-to-D24 lookup requires a texture detiler");
@@ -4353,7 +4320,7 @@ public:
             return copy;
         };
         for (const auto& slice : slices) storageRegions.push_back(region(slice.layer, VK_IMAGE_ASPECT_COLOR_BIT, slice.layer, stagingSliceBytes() * slice.layer));
-        if (!fallbackDepthFormat(base.format, hostFormat) && DirectDepthCopy(context, hostFormat, VK_IMAGE_ASPECT_DEPTH_BIT, storage->ImageFormat())) {
+        if (!scaled && !fallbackDepthFormat(base.format, hostFormat) && DirectDepthCopy(context, hostFormat, VK_IMAGE_ASPECT_DEPTH_BIT, storage->ImageFormat())) {
             RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
             for (const auto& slice : slices) {
                 const VkImageSubresourceLayers depthLayers{VK_IMAGE_ASPECT_DEPTH_BIT, 0, slice.surface->layer, 1};
@@ -4381,7 +4348,7 @@ public:
             if (toStorage) {
                 for (const auto& slice : slices) {
                     const auto copy = region(slice.layer, VK_IMAGE_ASPECT_DEPTH_BIT, slice.surface->layer, hostLayerBytes * slice.layer);
-                    copyToBuffer(commands, slice.surface->image, VK_IMAGE_LAYOUT_GENERAL, conversion->Handle(), 1, &copy);
+                    slice.surface->CopyDepthToStaging(commands, conversion->Handle(), copy, recorder);
                 }
                 RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
                 for (const auto& slice : slices) context.detiler->DispatchDepthConvert(commands, conversion->Handle(), hostLayerBytes * slice.layer, staging->Handle(), paddedLayerBytes * slice.layer, extent.width, extent.height, extent.width * 4u, paddedWidth * 2u, hostFormat, false, [&](std::function<void()> validation) { recorder->OnValidated(std::move(validation)); });
@@ -4417,7 +4384,7 @@ public:
         if (toStorage) {
             for (const auto& slice : slices) {
                 const auto copy = region(slice.layer, VK_IMAGE_ASPECT_DEPTH_BIT, slice.surface->layer, stagingSliceBytes() * slice.layer);
-                copyToBuffer(commands, slice.surface->image, VK_IMAGE_LAYOUT_GENERAL, staging->Handle(), 1, &copy);
+                slice.surface->CopyDepthToStaging(commands, staging->Handle(), copy, recorder);
             }
         } else {
             copyToBuffer(commands, storage->Image(), VK_IMAGE_LAYOUT_GENERAL, staging->Handle(), static_cast<std::uint32_t>(storageRegions.size()), storageRegions.data());
@@ -8809,7 +8776,7 @@ std::shared_ptr<Texture> DepthSurfaceTexture(const Context& context, std::span<c
             if (stencil && slice != found && slice->StencilMirrorable()) slice->SyncStencilFromMemory(stencilResource(slice->target));
             if (!stencil && slice != found && mirrorable(slice->target)) slice->SyncFromMemory(mirrorResource(slice->target));
             slice->ApplyFastClear();
-            slices.push_back({slice->image, slice->layer, drawn(slice) ? 0u : slice->written, slice->hostFormat, !stencil && fallbackDepthFormat(base.format, slice->hostFormat), slice->hostExtent, slice->hostScaled, slice->hostScaled ? slice->UploadImage() : nullptr});
+            slices.push_back({slice->image, slice->layer, drawn(slice) ? 0u : slice->written, slice->hostFormat, !stencil && fallbackDepthFormat(base.format, slice->hostFormat), slice->hostExtent, slice->target.extent, slice->hostScaled, slice->hostScaled ? slice->UploadImage() : nullptr});
         } else {
             slices.push_back({});
         }

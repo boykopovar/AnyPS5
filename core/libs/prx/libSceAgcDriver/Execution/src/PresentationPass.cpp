@@ -266,7 +266,7 @@ const PresentationPass::Target& PresentationPass::target(VkFormat format, VkImag
     return targets.emplace(key, created).first->second;
 }
 
-void PresentationPass::Bind(std::size_t index, VkImage image, std::uint32_t width, std::uint32_t height, std::uint64_t pixelFormat, float whiteNits, std::uint32_t layer) {
+void PresentationPass::Bind(std::size_t index, VkImage image, std::uint32_t width, std::uint32_t height, std::uint64_t pixelFormat, float whiteNits, std::uint32_t layer, AspectFitSize displaySize) {
     Graphics::Require(index < slots.size(), "presentation pass slot is out of range");
     Graphics::Require(image != VK_NULL_HANDLE && width != 0 && height != 0, "presentation pass source is unavailable");
     Graphics::Require(!DisplayHalfFloat(pixelFormat), "presentation pass does not decode 16-bit float display buffers");
@@ -276,6 +276,7 @@ void PresentationPass::Bind(std::size_t index, VkImage image, std::uint32_t widt
     slot.source = createView(image, VK_FORMAT_R32_UINT, VK_IMAGE_USAGE_SAMPLED_BIT, layer);
     slot.width = width;
     slot.height = height;
+    slot.display = displaySize.width != 0 && displaySize.height != 0 ? displaySize : AspectFitSize{width, height};
     slot.mode = (DisplayTenBit(pixelFormat) ? ModeTenBit : 0u) | (DisplayRedLow(pixelFormat) ? ModeRedLow : 0u) | (DisplayPq(pixelFormat) ? ModePq : 0u);
     slot.whiteNits = whiteNits;
     const VkDescriptorImageInfo imageInfo{sampler, slot.source, VK_IMAGE_LAYOUT_GENERAL};
@@ -396,7 +397,7 @@ VkFramebuffer PresentationPass::destinationFramebuffer(Slot& slot, const Target&
 void PresentationPass::RecordPresent(VkCommandBuffer commands, std::size_t index, VkImage destination, VkFormat format, VkColorSpaceKHR colorSpace, VkExtent2D extent, VkImageLayout finalLayout) {
     Graphics::Require(index < slots.size() && slots[index].source != VK_NULL_HANDLE, "presentation pass slot has no source");
     Graphics::Require(destination != VK_NULL_HANDLE && extent.width != 0 && extent.height != 0, "presentation pass destination is unavailable");
-    recordInto(commands, index, destination, format, colorSpace, extent, finalLayout, ComputePresentationRect_nid_postfix(slots[index].width, slots[index].height, extent.width, extent.height));
+    recordInto(commands, index, destination, format, colorSpace, extent, finalLayout, ComputePresentationRect_nid_postfix(slots[index].display.width, slots[index].display.height, extent.width, extent.height));
 }
 
 void PresentationPass::RecordStage(VkCommandBuffer commands, std::size_t index, VkImage destination, VkFormat format, VkColorSpaceKHR colorSpace, VkExtent2D extent, VkImageLayout finalLayout) {
@@ -425,8 +426,8 @@ void PresentationPass::RecordOverlay(VkCommandBuffer commands, std::size_t index
     Graphics::Require(colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR, "an overlay plane is blended only into an SDR destination");
     const auto& entry = target(format, finalLayout, initialLayout);
     const auto framebuffer = destinationFramebuffer(slot, entry, destination, format, extent, initialLayout, finalLayout);
-    const auto rect = capture ? ComputeContainRect_nid_postfix(slot.width, slot.height, extent.width, extent.height)
-                              : ComputeOverlayPresentationRect({slot.width, slot.height}, {extent.width, extent.height}, mainSize);
+    const auto rect = capture ? ComputeContainRect_nid_postfix(slot.display.width, slot.display.height, extent.width, extent.height)
+                              : ComputeOverlayPresentationRect(slot.display, {extent.width, extent.height}, mainSize);
     const std::int32_t parameters[9] = {rect.x, rect.y, static_cast<std::int32_t>(rect.width), static_cast<std::int32_t>(rect.height), static_cast<std::int32_t>(slot.width), static_cast<std::int32_t>(slot.height), 1, static_cast<std::int32_t>(slot.mode), std::bit_cast<std::int32_t>(slot.whiteNits)};
     draw(commands, slot, entry, framebuffer, extent, {{rect.x, rect.y}, {rect.width, rect.height}}, parameters);
 }
@@ -485,13 +486,14 @@ void PresentationPass::RecordDump(VkCommandBuffer commands, std::size_t index, s
 void PresentationPass::RecordDumpImage(VkCommandBuffer commands, std::size_t index, std::uint32_t stride, VkFormat format) {
     Graphics::Require(index < slots.size() && slots[index].source != VK_NULL_HANDLE, "presentation pass slot has no source");
     auto& slot = slots[index];
-    const auto extent = DumpExtent(slot.width, slot.height, stride);
+    const auto extent = DumpExtent(slot.display.width, slot.display.height, stride);
+    const bool resampled = slot.display.width != slot.width || slot.display.height != slot.height;
     const bool hdr = TenBitFormat(format);
     Graphics::Require(format == VK_FORMAT_B8G8R8A8_UNORM || (hdr && (slot.mode & ModePq) != 0), "presentation dump needs BGRA8 or a PQ source and 10-bit target");
     ensureDumpTarget(slot, extent, format);
     const auto& entry = target(format, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     const auto mode = hdr ? (slot.mode & ~ModePq) | ModeKeepTenBit : slot.mode;
-    const std::int32_t parameters[9] = {0, 0, static_cast<std::int32_t>(extent.width), static_cast<std::int32_t>(extent.height), static_cast<std::int32_t>(slot.width), static_cast<std::int32_t>(slot.height), static_cast<std::int32_t>(stride), static_cast<std::int32_t>(mode | ModeSubsample), std::bit_cast<std::int32_t>(slot.whiteNits)};
+    const std::int32_t parameters[9] = {0, 0, static_cast<std::int32_t>(extent.width), static_cast<std::int32_t>(extent.height), static_cast<std::int32_t>(slot.width), static_cast<std::int32_t>(slot.height), static_cast<std::int32_t>(stride), static_cast<std::int32_t>(resampled ? mode : mode | ModeSubsample), std::bit_cast<std::int32_t>(slot.whiteNits)};
     draw(commands, slot, entry, slot.dumpFramebuffer, extent, {{0, 0}, extent}, parameters);
 }
 

@@ -4796,15 +4796,18 @@ HostTargets hostTargets(const Context& context, const State& state, const Target
     HostTargets result{state.renderExtent, 1.0f};
     if (!RenderScaleEnabled()) return result;
     bool native = false;
+    const auto shrinkTo = [&](VkExtent2D host) {
+        if (result.scale >= 1.0f) result = {ScaleExtent(state.renderExtent, RenderScale()), RenderScale()};
+        result.extent = {std::min(result.extent.width, host.width), std::min(result.extent.height, host.height)};
+    };
     for (const auto& target : targets) {
         const auto* texture = resident(target);
-        if (texture == nullptr) continue;
-        if (!texture->IsScaled()) native = true;
-        else result = {texture->HostExtent(), RenderScale()};
+        if (texture == nullptr || !texture->IsScaled()) native = true;
+        else shrinkTo(texture->HostExtent());
     }
     if (state.depth.has_value()) {
         if (!DepthSurfaceIsScaled(context, *state.depth)) native = true;
-        else result = {DepthSurfaceHostExtent(context, *state.depth), RenderScale()};
+        else shrinkTo(DepthSurfaceHostExtent(context, *state.depth));
     }
     Require(!native || result.scale >= 1.0f, "APS5_RENDER_SCALE: a draw with both scaled and unscaled targets is not implemented");
     return result;

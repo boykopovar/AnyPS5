@@ -230,6 +230,30 @@ void ExpectPositions(AgcDriver::VulkanDevice& device, const Block& block, const 
 
 }
 
+void ExpectPartialUpload(AgcDriver::VulkanDevice& device, const Block& drawn, const Block& copied) {
+    constexpr std::size_t rowBytes = std::size_t{Width} * 16u;
+    constexpr std::size_t firstRow = 100;
+    constexpr std::size_t lastRow = 227;
+    const auto before = ReadBack(device, drawn.Address(), drawn.bytes);
+    const std::array<float, 4> marker{-8.0f, -8.0f, 0.0f, 1.0f};
+    for (std::size_t texel = firstRow * Width; texel < (lastRow + 1) * Width; ++texel) std::memcpy(drawn.data + texel * 16u, marker.data(), sizeof(marker));
+    Draw(device, DecodeTarget(copied, Rgba32FloatInfo), LoadCode, ImageDescriptor(drawn.Address()));
+    const auto after = ReadBack(device, copied.Address(), copied.bytes);
+    for (std::size_t row = 0; row < Height; ++row) {
+        if (row + 2 >= firstRow && row <= lastRow + 2) continue;
+        for (std::size_t column = 0; column < Width; ++column) {
+            std::array<float, 2> was{};
+            std::array<float, 2> is{};
+            std::memcpy(was.data(), before.data() + row * rowBytes + column * 16u, sizeof(was));
+            std::memcpy(is.data(), after.data() + row * rowBytes + column * 16u, sizeof(is));
+            Require(std::abs(was[0] - is[0]) <= 2.0f && std::abs(was[1] - is[1]) <= 2.0f, "a CPU write to some rows of a scaled target changed row " + std::to_string(row));
+        }
+    }
+    std::array<float, 4> written{};
+    std::memcpy(written.data(), after.data() + (firstRow + 60) * rowBytes, sizeof(written));
+    Require(written == marker, "a CPU write to a scaled target was lost");
+}
+
 void ExpectValues() {
     using namespace AgcDriver::Graphics;
     Require(ParseRenderScaleValue(nullptr) == 1.0f && ParseRenderScaleValue("") == 1.0f && ParseRenderScaleValue("0.5") == 0.5f && ParseRenderScaleValue("1") == 1.0f, "a valid render scale was read wrong");
@@ -244,6 +268,15 @@ void ExpectValues() {
     }
     const auto scissor = ScaleScissor({{1, 1}, {1279, 719}}, 0.5f, {640, 360});
     Require(scissor.offset.x == 1 && scissor.offset.y == 1 && scissor.extent.width == 639u && scissor.extent.height == 359u, "a scaled scissor does not end at the edge of the image");
+    Require(ScaleDimension(1440u, 0.5f) == 720u && ScaleDimension(1081u, 0.5f) == 540u && ScaleDimension(1u, 0.25f) == 1u, "a scaled extent reaches past the last pixel the scaled viewport covers");
+    const auto visible = ScaledVisibleExtent({1920, 1080}, {1024, 544}, 0.5f);
+    Require(visible.width == 960u && visible.height == 540u, "the visible part of a padded image was scaled to its allocation");
+    VkBufferImageCopy region{};
+    region.imageOffset = {3, 10, 0};
+    region.imageExtent = {4, 1, 1};
+    const auto blit = ScaledRegionBlits(std::span(&region, 1), {1280, 720}, {640, 360}, VK_IMAGE_ASPECT_COLOR_BIT, 0).front();
+    Require(blit.dstOffsets[0].x == 1 && blit.dstOffsets[1].x == 4 && blit.dstOffsets[0].y == 5 && blit.dstOffsets[1].y == 6, "a partial upload does not cover exactly the host texels it touches");
+    Require(blit.srcOffsets[0].x == 2 && blit.srcOffsets[1].x == 8 && blit.srcOffsets[0].y == 10 && blit.srcOffsets[1].y == 12, "a partial upload samples other texels than the ones under its host rectangle");
 }
 
 int main() {
@@ -261,6 +294,7 @@ int main() {
         Draw(*device, DecodeTarget(copied, Rgba32FloatInfo), LoadCode, ImageDescriptor(positions.Address()));
         ExpectPositions(*device, copied, "image_load from a scaled target");
         ExpectPositions(*device, positions, "pixel position in a scaled target");
+        ExpectPartialUpload(*device, positions, copied);
         std::puts("render scale tests passed");
         return 0;
     } catch (const std::exception& error) {
