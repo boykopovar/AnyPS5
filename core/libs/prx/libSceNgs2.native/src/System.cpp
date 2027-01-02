@@ -240,7 +240,10 @@ void* Ngs2Place(const Ngs2ContextBufferInfo* bufferInfo, std::size_t size, std::
 }
 
 int Ngs2ReleaseBuffer(const Ngs2BufferAllocator& allocator, Ngs2ContextBufferInfo bufferInfo, Ngs2ContextBufferInfo* outBufferInfo) {
-    if (outBufferInfo != nullptr) *outBufferInfo = allocator.free_handler == nullptr ? bufferInfo : Ngs2ContextBufferInfo{};
+    if (outBufferInfo != nullptr) {
+        const Ngs2ContextBufferInfo value = allocator.free_handler == nullptr ? bufferInfo : Ngs2ContextBufferInfo{};
+        if (!WriteGuest(outBufferInfo, value)) GuestFault_nid_no_patch(__func__);
+    }
     return allocator.free_handler == nullptr ? SCE_NGS2_OK : allocator.free_handler(&bufferInfo);
 }
 
@@ -281,19 +284,22 @@ static int CheckSystemOption(const Ngs2SystemOption* option, Ngs2SystemOption& c
         checked = DefaultSystemOption();
         return SCE_NGS2_OK;
     }
-    if (option->size != sizeof(Ngs2SystemOption)) return SCE_NGS2_ERROR_INVALID_OPTION_SIZE;
+    Ngs2SystemOption localOption{};
+    if (!ReadGuest(option, localOption)) GuestFault_nid_no_patch(__func__);
+    if (localOption.size != sizeof(Ngs2SystemOption)) return SCE_NGS2_ERROR_INVALID_OPTION_SIZE;
     constexpr std::uint32_t knownFlags = 0x2;
-    if ((option->flags & ~knownFlags) != 0) throw std::runtime_error("NGS2: system option flags " + Ngs2Hex(option->flags) + " are not implemented");
-    if (!ValidGrainSamples(option->max_grain_samples, MAX_GRAIN_SAMPLES)) return SCE_NGS2_ERROR_INVALID_MAX_GRAIN_SAMPLES;
-    if (!ValidGrainSamples(option->num_grain_samples, option->max_grain_samples)) return SCE_NGS2_ERROR_INVALID_NUM_GRAIN_SAMPLES;
-    if (!ValidSampleRate(option->sample_rate)) return SCE_NGS2_ERROR_INVALID_SAMPLE_RATE;
-    if (option->max_voice_channels < 1 || option->max_voice_channels > MAX_VOICE_CHANNELS) return SCE_NGS2_ERROR_INVALID_NUM_CHANNELS;
-    for (auto address : option->job_scheduler_options) {
+    if ((localOption.flags & ~knownFlags) != 0) throw std::runtime_error("NGS2: system option flags " + Ngs2Hex(localOption.flags) + " are not implemented");
+    if (!ValidGrainSamples(localOption.max_grain_samples, MAX_GRAIN_SAMPLES)) return SCE_NGS2_ERROR_INVALID_MAX_GRAIN_SAMPLES;
+    if (!ValidGrainSamples(localOption.num_grain_samples, localOption.max_grain_samples)) return SCE_NGS2_ERROR_INVALID_NUM_GRAIN_SAMPLES;
+    if (!ValidSampleRate(localOption.sample_rate)) return SCE_NGS2_ERROR_INVALID_SAMPLE_RATE;
+    if (localOption.max_voice_channels < 1 || localOption.max_voice_channels > MAX_VOICE_CHANNELS) return SCE_NGS2_ERROR_INVALID_NUM_CHANNELS;
+    for (auto address : localOption.job_scheduler_options) {
         if (address == 0) continue;
-        const auto& scheduler = *reinterpret_cast<const Ngs2JobSchedulerOption*>(address);
+        Ngs2JobSchedulerOption scheduler{};
+        if (!ReadGuest(reinterpret_cast<const Ngs2JobSchedulerOption*>(address), scheduler)) GuestFault_nid_no_patch(__func__);
         if (scheduler.max_jobs < 2 || scheduler.max_jobs > 16384) return static_cast<int>(0x804A8421u);
     }
-    checked = *option;
+    checked = localOption;
     return SCE_NGS2_OK;
 }
 
