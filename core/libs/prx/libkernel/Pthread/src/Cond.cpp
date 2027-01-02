@@ -150,18 +150,41 @@ template <class TNative>
 struct WakingLock {
     PthreadMutex mutex;
     TNative& native;
+#ifndef _WIN32
+    std::optional<TimedWait::DeliveryDeferral> deferral{};
+#endif
+    void adopt() {
+#ifndef _WIN32
+        if (!deferral) deferral.emplace();
+#endif
+    }
+    void release() {
+#ifndef _WIN32
+        deferral.reset();
+#endif
+    }
     void lock() {
+#ifndef _WIN32
+        if (!deferral) deferral.emplace();
+#endif
         if (MutexOperations::SpinAcquire(mutex, native)) return;
 #ifdef _WIN32
         TimedWait::ParkAcquire(mutex, [&] { return native.try_lock(); }, nullptr);
 #else
-        native.lock();
+        for (;;) {
+            if (native.try_lock_for(std::chrono::milliseconds(1))) return;
+            deferral.reset();
+            TimedWait::DeliverDeferred();
+            deferral.emplace();
+        }
 #endif
     }
     void unlock() {
         native.unlock();
 #ifdef _WIN32
         TimedWait::Unpark(mutex);
+#else
+        deferral.reset();
 #endif
     }
 };
@@ -191,6 +214,7 @@ int waitUntil(std::shared_ptr<TimedWait::Condition> condition, PthreadMutex* mut
         WaiterGuard waiter(condition.get());
         WakingLock<RecursiveTimedMutex> waking{m, m->_rmtx};
         std::unique_lock lock(waking, std::adopt_lock);
+        waking.adopt();
         const auto previousCount = m->_count;
         m->_count = 0;
         m->_owner.store(std::thread::id{}, std::memory_order_release);
@@ -203,17 +227,20 @@ int waitUntil(std::shared_ptr<TimedWait::Condition> condition, PthreadMutex* mut
         m->_owner.store(std::this_thread::get_id(), std::memory_order_release);
         m->_count = previousCount;
         lock.release();
+        waking.release();
         TimedWait::DeliverDeferred();
         return finishWait(condition, timedOut);
     }
     WaiterGuard waiter(condition.get());
     WakingLock<std::timed_mutex> waking{m, m->_mtx};
     std::unique_lock lock(waking, std::adopt_lock);
+    waking.adopt();
     m->_owner.store(std::thread::id{}, std::memory_order_release);
     timedOut = !ThreadCancel::Wait(*condition, lock, deadlineNanos);
     waiter.Release();
     m->_owner.store(std::this_thread::get_id(), std::memory_order_release);
     lock.release();
+    waking.release();
     TimedWait::DeliverDeferred();
     return finishWait(condition, timedOut);
 }
