@@ -11,6 +11,7 @@
 #endif
 
 #include "prx/libSceFont/include/FontInternal.hpp"
+#include "prx/libc/include/WindowsVerbatimPath.hpp"
 
 namespace {
 
@@ -117,7 +118,8 @@ std::optional<Font::SystemFontFile> FirstExisting(const std::filesystem::path& d
     for (const Font::SystemFontFile& candidate : candidates) {
         std::error_code error;
         const std::filesystem::path path = directory / candidate.path;
-        if (std::filesystem::is_regular_file(path, error)) return Font::SystemFontFile{path, candidate.subFontIndex};
+        const auto nativePath = NativeVerbatimPath_nid_no_patch(path, error);
+        if (!error && std::filesystem::is_regular_file(nativePath, error)) return Font::SystemFontFile{path, candidate.subFontIndex};
     }
     return std::nullopt;
 }
@@ -145,9 +147,10 @@ std::optional<Font::SystemFontFile> FindFamilyFile(const std::filesystem::path& 
     return FirstExisting(fontDirectory, {{std::filesystem::path(familyFiles[weight]), 0}, {std::filesystem::path(familyFiles[1]), 0}});
 #elif defined(__linux__)
     if (const char* configured = std::getenv("ANYPS5_SYSTEM_FONTS"); configured && *configured) return std::nullopt;
-    constexpr std::array<std::string_view, 4> directories{
+    constexpr std::array<std::string_view, 5> directories{
         "/usr/share/fonts/truetype/noto", "/usr/share/fonts/opentype/noto",
         "/usr/share/fonts/noto", "/usr/share/fonts/noto-cjk",
+        "/usr/share/fonts/google-noto-sans-cjk-fonts",
     };
     const auto& files = FAMILY_FILES[static_cast<std::size_t>(family)];
     for (const auto candidateWeight : {weight, std::size_t{1}}) {
@@ -156,6 +159,31 @@ std::optional<Font::SystemFontFile> FindFamilyFile(const std::filesystem::path& 
         };
         for (const auto path : directories) {
             if (auto file = FirstExisting(std::filesystem::path(path), candidates)) return file;
+        }
+    }
+    return std::nullopt;
+#elif defined(__APPLE__)
+    if (const char* configured = std::getenv("ANYPS5_SYSTEM_FONTS"); configured && *configured) return std::nullopt;
+    struct HostFace {
+        std::string_view file;
+        std::uint32_t subFont;
+    };
+    constexpr std::array<std::array<HostFace, 4>, FAMILY_FILES.size()> HostFonts{{
+        {{{"Arial.ttf", 0}, {"Arial.ttf", 0}, {"Arial.ttf", 0}, {"Arial Bold.ttf", 0}}},
+        {{{"Arial Italic.ttf", 0}, {"Arial Italic.ttf", 0}, {"Arial Italic.ttf", 0}, {"Arial Bold Italic.ttf", 0}}},
+        {{{"Courier New.ttf", 0}, {"Courier New.ttf", 0}, {"Courier New.ttf", 0}, {"Courier New Bold.ttf", 0}}},
+        {{{"Arial.ttf", 0}, {"Arial.ttf", 0}, {"Arial.ttf", 0}, {"Arial Bold.ttf", 0}}},
+        {{{"Tahoma.ttf", 0}, {"Tahoma.ttf", 0}, {"Tahoma.ttf", 0}, {"Tahoma Bold.ttf", 0}}},
+        {{{"ヒラギノ角ゴシック W3.ttc", 0}, {"ヒラギノ角ゴシック W3.ttc", 0}, {"ヒラギノ角ゴシック W4.ttc", 0}, {"ヒラギノ角ゴシック W6.ttc", 0}}},
+        {{{"Hiragino Sans GB.ttc", 0}, {"Hiragino Sans GB.ttc", 0}, {"Hiragino Sans GB.ttc", 0}, {"Hiragino Sans GB.ttc", 2}}},
+        {{{"AppleSDGothicNeo.ttc", 8}, {"AppleSDGothicNeo.ttc", 0}, {"AppleSDGothicNeo.ttc", 2}, {"AppleSDGothicNeo.ttc", 6}}},
+        {{{"Tahoma.ttf", 0}, {"Tahoma.ttf", 0}, {"Tahoma.ttf", 0}, {"Tahoma Bold.ttf", 0}}},
+    }};
+    constexpr std::array<std::string_view, 3> directories{"/System/Library/Fonts", "/System/Library/Fonts/Supplemental", "/Library/Fonts"};
+    const auto& faces = HostFonts[static_cast<std::size_t>(family)];
+    for (const auto& face : {faces[weight], faces[1]}) {
+        for (const auto path : directories) {
+            if (auto file = FirstExisting(std::filesystem::path(path), {{std::filesystem::path(face.file), face.subFont}})) return file;
         }
     }
     return std::nullopt;
@@ -196,7 +224,8 @@ std::filesystem::path Font::SystemFontDirectory() {
     if (!configured || configured[0] == 0) return ExecutableDirectory() / "anyps5-fonts";
     const std::filesystem::path directory(configured);
     std::error_code error;
-    if (!std::filesystem::is_directory(directory, error)) throw std::runtime_error("libSceFont: ANYPS5_SYSTEM_FONTS is not a directory: " + directory.string());
+    const auto nativeDirectory = NativeVerbatimPath_nid_no_patch(directory, error);
+    if (error || !std::filesystem::is_directory(nativeDirectory, error)) throw std::runtime_error("libSceFont: ANYPS5_SYSTEM_FONTS is not a directory: " + directory.string());
     return directory;
 }
 

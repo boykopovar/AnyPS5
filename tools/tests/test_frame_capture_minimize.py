@@ -1,9 +1,12 @@
 from pathlib import Path
 from types import SimpleNamespace
 import contextlib
+import errno
 import io
 import json
+import os
 import re
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -117,13 +120,16 @@ else:
             (capture / "capture.json").write_text(json.dumps({
                 "calls": [
                     {"index": 0, "kind": "frame-start", "memory_group": None},
-                    {"index": 1, "kind": "submit", "memory_group": None},
-                    {"index": 2, "kind": "end", "memory_group": None},
+                    {"index": 1, "kind": "memory", "memory_group": 4},
+                    {"index": 2, "kind": "memory", "memory_group": 4},
+                    {"index": 3, "kind": "submit", "memory_group": None},
+                    {"index": 4, "kind": "end", "memory_group": None},
                 ],
                 "chunks": [
-                    {"index": 0, "kind": "range", "group": 0},
-                    {"index": 1, "kind": "snapshot", "group": 0, "name": "trigger"},
-                    {"index": 2, "kind": "snapshot", "group": 0, "name": "noise"},
+                    {"index": 0, "kind": "range", "group": 4},
+                    {"index": 1, "kind": "delta", "group": 4},
+                    {"index": 2, "kind": "snapshot", "group": 4, "name": "trigger"},
+                    {"index": 3, "kind": "snapshot", "group": 5, "name": "noise"},
                 ],
             }), encoding="utf-8")
             capture_filter = root / "filter.py"
@@ -151,16 +157,71 @@ print('frame failure observed' if failed else 'no failure')
 raise SystemExit(7 if failed else 0)
 """, encoding="utf-8")
             output = root / "minimized"
+            plan_output = root / "minimized.plan"
             arguments = ["--capture", str(capture), "--replay", str(replay), "--filter", str(capture_filter), "--output", str(output), "--expect-exit-code", "7", "--match-regex", "frame failure observed", "--confirm-runs", "2", "--max-trials", "20"]
+            arguments.extend(["--plan-output", str(plan_output)])
             stdout = io.StringIO()
             stderr = io.StringIO()
             with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
                 result = frame_capture_minimize.main(arguments)
             self.assertEqual(result, 0, stderr.getvalue())
             minimized = json.loads((output / "capture.json").read_text(encoding="utf-8"))
-            self.assertEqual([call["kind"] for call in minimized["calls"]], ["frame-start", "submit", "end"])
+            self.assertEqual([call["index"] for call in minimized["calls"]], [0, 3, 4])
             self.assertEqual([chunk.get("name", chunk["kind"]) for chunk in minimized["chunks"]], ["range", "trigger"])
+            self.assertEqual(plan_output.read_text(encoding="ascii"), "aps5-frame-filter 1\ncall 1\ncall 2\nchunk 1\nchunk 3\n")
+            reapplied = root / "reapplied"
+            result = subprocess.run([sys.executable, str(capture_filter), "apply", str(capture), str(plan_output), str(reapplied)], capture_output=True, text=True, encoding="utf-8", errors="replace")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            replayed_capture = json.loads((reapplied / "capture.json").read_text(encoding="utf-8"))
+            self.assertEqual([call["index"] for call in replayed_capture["calls"]], [call["index"] for call in minimized["calls"]])
+            self.assertEqual([chunk["index"] for chunk in replayed_capture["chunks"]], [chunk["index"] for chunk in minimized["chunks"]])
+            self.assertIn("explicit chunk removals: 1; dependent delta removals (automatic): 1", stdout.getvalue())
+            self.assertIn(f"wrote removal plan {plan_output}", stdout.getvalue())
             self.assertIn("final predicate confirmed 2 times", stdout.getvalue())
+
+    def test_cli_reduces_capture_while_preserving_both_original_display_images(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            filter_source = """import json, pathlib, sys
+operation, source, *rest = sys.argv[1:]
+calls = json.loads((pathlib.Path(source) / 'calls.json').read_text())
+if operation == 'inspect':
+    print(json.dumps({'calls': calls, 'chunks': []}))
+else:
+    plan, output = map(pathlib.Path, rest)
+    removed = {int(line.split()[1]) for line in plan.read_text().splitlines()[1:]}
+    output.mkdir()
+    (output / 'calls.json').write_text(json.dumps([call for call in calls if call['index'] not in removed]))
+"""
+            replay_source = """import json, pathlib, struct, sys
+calls = json.loads((pathlib.Path(sys.argv[1]) / 'calls.json').read_text())
+assert '--strict' in sys.argv and '--no-synthesize' in sys.argv
+if not any(call['kind'] == 'display-buffer' for call in calls):
+    raise SystemExit(0)
+frames = pathlib.Path(sys.argv[sys.argv.index('--frames') + 1])
+frames.mkdir()
+reference = pathlib.Path(__file__).stem == 'baseline'
+has_submit = any(call['kind'] == 'submit' for call in calls)
+pixel = bytes((0 if reference else 255 if has_submit else 128, 0, 0, 255))
+header = struct.pack('<2sIHHIIiiHHIIiiII', b'BM', 58, 0, 0, 54, 40, 1, 1, 1, 32, 0, 4, 0, 0, 0, 0)
+(frames / 'replay-0.bmp').write_bytes(header + pixel)
+"""
+            arguments, _, replay, output = self.empty_cli(root, filter_source, replay_source)
+            reference = root / "baseline.py"
+            reference.write_bytes(replay.read_bytes())
+            (root / "capture" / "calls.json").write_text(json.dumps([
+                {"index": 0, "kind": "submit", "memory_group": None},
+                {"index": 1, "kind": "flip", "memory_group": None},
+                {"index": 2, "kind": "display-buffer", "memory_group": None},
+            ]), encoding="utf-8")
+            arguments = [*arguments[:-4], "--reference-replay", str(reference), "--match-display", "0"]
+            stderr = io.StringIO()
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr):
+                self.assertEqual(frame_capture_minimize.main(arguments), 0, stderr.getvalue())
+            minimized = json.loads((output / "calls.json").read_text(encoding="utf-8"))
+            self.assertEqual([call["kind"] for call in minimized], ["submit", "display-buffer"])
+            self.assertIn("differs from the original output pair", stderr.getvalue())
+            self.assertIn("did not produce display 0", stderr.getvalue())
 
     def test_cli_reports_a_non_ascii_output_path_as_utf8(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -547,16 +608,49 @@ if command == 'inspect':
             self.assertEqual(result, 0)
             self.assertEqual(counter.read_text(encoding="utf-8"), "4")
 
+    def test_summary_error_preserves_confirmed_capture(self):
+        cases = ((OSError(errno.ENOSPC, "stdout full"), 2, "stdout full"),
+                 (KeyboardInterrupt(), 130, "minimization interrupted"))
+        for error, status, diagnostic in cases:
+            with self.subTest(error=error), tempfile.TemporaryDirectory() as directory:
+                arguments, capture_filter, _, output = self.empty_cli(Path(directory))
+                with capture_filter.open("a", encoding="utf-8") as script:
+                    script.write("    (target / 'capture.bin').write_bytes(b'confirmed')\n")
+                stderr = io.StringIO()
+                with patch.object(frame_capture_minimize, "write_stdout", side_effect=error), contextlib.redirect_stderr(stderr):
+                    result = frame_capture_minimize.main(arguments)
+                self.assertEqual(result, status)
+                self.assertIn(diagnostic, stderr.getvalue())
+                self.assertEqual((output / "capture.bin").read_bytes(), b"confirmed")
+
     def test_failed_final_confirmation_removes_output(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             replay = "import pathlib, sys\nif pathlib.Path(sys.argv[1]).name == 'result': print('normal') ; raise SystemExit(0)\nprint('failure')\nraise SystemExit(7)\n"
             arguments, _, _, output = self.empty_cli(root, replay_source=replay)
+            plan_output = root / "result.plan"
+            arguments.extend(["--plan-output", str(plan_output)])
             stderr = io.StringIO()
             with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr):
                 result = frame_capture_minimize.main(arguments)
             self.assertEqual(result, 1)
             self.assertIn("final capture failed confirmation", stderr.getvalue())
+            self.assertFalse(output.exists())
+            self.assertFalse(plan_output.exists())
+
+    def test_plan_output_does_not_overwrite_an_existing_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            arguments, _, _, output = self.empty_cli(root)
+            plan_output = root / "existing.plan"
+            plan_output.write_text("keep", encoding="ascii")
+            arguments.extend(["--plan-output", str(plan_output)])
+            stderr = io.StringIO()
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr):
+                result = frame_capture_minimize.main(arguments)
+            self.assertEqual(result, 2)
+            self.assertIn("plan output already exists", stderr.getvalue())
+            self.assertEqual(plan_output.read_text(encoding="ascii"), "keep")
             self.assertFalse(output.exists())
 
     def test_replay_arg_expands_trial_directory(self):
@@ -623,6 +717,68 @@ if command == 'inspect':
         units, removed_groups = frame_capture_minimize.Minimizer.reducible_chunks(description, {1})
         self.assertEqual(units, [1, 3])
         self.assertEqual(removed_groups, {2})
+
+class ClosedPipeTests(unittest.TestCase):
+    def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            arguments, _, _, _ = FrameCaptureMinimizeTests().empty_cli(Path(directory))
+            read_fd, write_fd = os.pipe()
+            os.close(read_fd)
+            try:
+                result = subprocess.run([sys.executable, str(Path(frame_capture_minimize.__file__)), *arguments],
+                                        stdout=write_fd, stderr=subprocess.PIPE, timeout=60)
+            finally:
+                os.close(write_fd)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn(b"Traceback", result.stderr)
+            self.assertNotIn(b"Exception ignored", result.stderr)
+
+    def test_write_stdout_ignores_absent_stdout(self):
+        original = frame_capture_minimize.sys.stdout
+        try:
+            frame_capture_minimize.sys.stdout = None
+            frame_capture_minimize.write_stdout("output")
+        finally:
+            frame_capture_minimize.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_null_device_open_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+        original = frame_capture_minimize.sys.stdout
+        try:
+            broken = BrokenPipe()
+            frame_capture_minimize.sys.stdout = broken
+            with patch.object(frame_capture_minimize.os, "open", side_effect=OSError(24, "too many open files")):
+                frame_capture_minimize.write_stdout("output")
+            self.assertIsNot(frame_capture_minimize.sys.stdout, broken)
+            frame_capture_minimize.sys.stdout.flush()
+        finally:
+            frame_capture_minimize.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_redirect_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+            def fileno(self):
+                return 1
+
+        original = frame_capture_minimize.sys.stdout
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            broken = BrokenPipe()
+            frame_capture_minimize.sys.stdout = broken
+            with patch.object(frame_capture_minimize.os, "open", return_value=devnull), \
+                    patch.object(frame_capture_minimize.os, "dup2", side_effect=OSError(22, "invalid argument")) as dup2:
+                frame_capture_minimize.write_stdout("output")
+            dup2.assert_called_once_with(devnull, 1)
+            self.assertIsNot(frame_capture_minimize.sys.stdout, broken)
+            frame_capture_minimize.sys.stdout.flush()
+        finally:
+            frame_capture_minimize.sys.stdout = original
+
 
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "--shard":

@@ -55,17 +55,19 @@ bool PollRenderOverride() {
     {
         std::lock_guard lock(overrideMutex);
         if (written == lastOverrideWrite) return false;
-        lastOverrideWrite = written;
     }
     FILE* file = std::fopen(path.string().c_str(), "r");
     if (file == nullptr) return false;
     RenderOverride next;
     char line[256];
     while (std::fgets(line, sizeof(line), file) != nullptr) applyLine(next, line);
+    const bool failed = std::ferror(file) != 0;
     std::fclose(file);
+    if (failed) return false;
     {
         std::lock_guard lock(overrideMutex);
         renderOverride = next;
+        lastOverrideWrite = written;
     }
     std::fprintf(stderr, "[HOT-RELOAD] Render state updated from %s:\n", path.string().c_str());
     std::fprintf(stderr, "  force_wireframe=%d disable_cull=%d disable_depth_test=%d force_depth_write=%d disable_blend=%d disable_dcc=%d\n",

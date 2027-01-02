@@ -4,6 +4,7 @@ import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -22,15 +23,18 @@ IDENTITY = {
 
 
 class Repo:
-    def __init__(self, path):
+    def __init__(self, path, template=None):
         self.path = path
+        if template is not None:
+            shutil.copytree(template, path, symlinks=True, dirs_exist_ok=True)
+            return
         self.git("init", "-q", "-b", "main")
         self.write("shared.txt", "one\ntwo\nthree\n")
         self.write("other.txt", "x\n")
         self.commit("initial")
 
     def git(self, *args):
-        subprocess.run(["git", "-c", "tag.gpgsign=false", "-C", str(self.path), *args], check=True, capture_output=True, env={**os.environ, **IDENTITY})
+        subprocess.run(["git", "-c", "tag.gpgsign=false", "-c", "maintenance.auto=false", "-C", str(self.path), *args], check=True, capture_output=True, env={**os.environ, **IDENTITY})
 
     def write(self, name, text):
         (self.path / name).write_text(text, encoding="utf-8")
@@ -53,9 +57,15 @@ def run_tool(path, *args):
 
 
 class CheckMainSyncFixture(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        directory = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(directory.cleanup)
+        cls.template = Repo(Path(directory.name)).path
+
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
-        self.repo = Repo(Path(self.directory.name))
+        self.repo = Repo(Path(self.directory.name), self.template)
 
 
     def tearDown(self):
@@ -232,6 +242,36 @@ class CheckMainSyncHistoryTests(CheckMainSyncFixture):
         self.check_squash_merge(True)
 
 
+    def test_squash_subjects_with_unicode_separators_keep_pr_attribution(self):
+        self.branch("feature")
+        self.repo.write("shared.txt", "feature change\n")
+        self.repo.commit("feature change")
+        self.repo.git("checkout", "-q", "main")
+        expected = {}
+        for number, separator in zip((2424, 2425, 2426), ("\u2028", "\u0085", "\u2029")):
+            branch = f"theirs-{number}"
+            self.repo.git("checkout", "-q", "-b", branch)
+            self.repo.write("shared.txt", f"upstream change {number}\n")
+            self.repo.commit(f"change {number}")
+            self.repo.git("checkout", "-q", "main")
+            self.repo.git("merge", "--squash", "-q", branch)
+            self.repo.commit(f"first{separator}second (#{number})")
+            expected[number] = check_main_sync.git(self.repo.path, "rev-parse", "--short", "main").stdout.strip()
+
+        self.repo.write("other.txt", "unrelated commit\n")
+        self.repo.commit("unrelated commit")
+        self.repo.git("checkout", "-q", "-b", "conventional")
+        self.repo.write("shared.txt", "conventional change\n")
+        self.repo.commit("conventional change")
+        self.repo.git("checkout", "-q", "main")
+        self.repo.merge_pull(2427, "conventional")
+        expected[2427] = check_main_sync.git(self.repo.path, "rev-parse", "--short", "main").stdout.strip()
+
+        mergebase = check_main_sync.git(self.repo.path, "merge-base", "main", "feature").stdout.strip()
+        found = check_main_sync.merged_pull_requests(self.repo.path, mergebase, "main", ["shared.txt"])
+        self.assertEqual(found, expected)
+
+
     def test_squash_numbers_must_end_the_subject_and_touch_shared_paths(self):
         self.branch("feature")
         self.repo.write("shared.txt", "zero\none\ntwo\nthree\n")
@@ -242,10 +282,16 @@ class CheckMainSyncHistoryTests(CheckMainSyncFixture):
         self.assertEqual(check_main_sync.report(self.repo.path, "main", "feature")["pulls"], {})
         self.repo.write("shared.txt", "one\ntwo\nthree\nfour\nfive\n")
         self.repo.commit("fix(test): mention (#13) but merge (#4242)")
-        revision = check_main_sync.git(self.repo.path, "rev-parse", "--short", "main").stdout.strip()
+        squash_revision = check_main_sync.git(self.repo.path, "rev-parse", "--short", "main").stdout.strip()
+        self.repo.write("shared.txt", "one\ntwo\nthree\nfour\nfive\nsix\n")
+        self.repo.commit('fix(test): revert "Merge pull request #13 from team/old" (#4243)')
+        quoted_revision = check_main_sync.git(self.repo.path, "rev-parse", "--short", "main").stdout.strip()
         self.repo.write("other.txt", "unrelated\n")
         self.repo.commit("fix(test): an unrelated pull request (#9000)")
-        self.assertEqual(check_main_sync.report(self.repo.path, "main", "feature")["pulls"], {4242: revision})
+        self.assertEqual(
+            check_main_sync.report(self.repo.path, "main", "feature")["pulls"],
+            {4242: squash_revision, 4243: quoted_revision},
+        )
 
 
 
@@ -402,6 +448,7 @@ class CheckMainSyncGitTests(CheckMainSyncFixture):
         result = run_tool(self.repo.path, "--head", "island")
         self.assertEqual(result.returncode, 2)
         self.assertIn("no common ancestor", result.stderr)
+        self.assertIn(str(self.repo.path.resolve()).replace("\\", "/"), result.stderr.replace("\\", "/"))
         result = run_tool(self.repo.path, "--head", "missing")
         expected = subprocess.run(
             ["git", "-C", str(self.repo.path), "merge-base", "main", "missing"],
@@ -410,6 +457,7 @@ class CheckMainSyncGitTests(CheckMainSyncFixture):
         ).stderr.strip()
         self.assertEqual(result.returncode, 2)
         self.assertIn(f"git merge-base failed: {expected}", result.stderr)
+        self.assertIn(str(self.repo.path.resolve()).replace("\\", "/"), result.stderr.replace("\\", "/"))
         self.assertNotIn("no common ancestor", result.stderr)
 
 
@@ -425,10 +473,22 @@ class CheckMainSyncGitTests(CheckMainSyncFixture):
 
 
     def test_missing_base_is_an_error_not_a_pass(self):
-        result = subprocess.run([sys.executable, str(TOOL), "--repo", self.directory.name, "--base", "upstream/main"], capture_output=True, text=True)
+        result = subprocess.run([sys.executable, str(TOOL), "--repo", self.directory.name, "--base", "upstream/main"],
+                                capture_output=True, text=True, encoding="utf-8",
+                                env={**os.environ, "PYTHONIOENCODING": "utf-8"})
         self.assertEqual(result.returncode, 2)
         self.assertIn("no base ref found", result.stderr)
+        self.assertIn(self.directory.name, result.stderr)
 
+
+    def test_git_errors_name_the_repo(self):
+        result = subprocess.run([sys.executable, str(TOOL), "--repo", str(self.repo.path), "--base", "upstream/main", "--fetch"],
+                                capture_output=True, text=True, encoding="utf-8", timeout=15,
+                                env={**os.environ, "PYTHONIOENCODING": "utf-8"})
+        self.assertEqual(result.returncode, 2)
+        self.assertIn(str(self.repo.path).replace("\\", "/"), result.stderr.replace("\\", "/"))
+        self.assertIn("git fetch", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
 
     def test_explicit_base_is_fetched_before_it_is_resolved(self):
         with tempfile.TemporaryDirectory() as other:
@@ -437,6 +497,31 @@ class CheckMainSyncGitTests(CheckMainSyncFixture):
             result = subprocess.run([sys.executable, str(TOOL), "--repo", self.directory.name, "--base", "upstream/main", "--fetch"], capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("merge: clean", result.stdout)
+
+
+    def test_explicit_fetch_uses_its_destination_when_a_local_branch_shadows_it(self):
+        with tempfile.TemporaryDirectory() as other:
+            subprocess.run(["git", "clone", "-q", self.directory.name, other], check=True, capture_output=True)
+            (Path(other) / "upstream.txt").write_text("new upstream commit\n", encoding="utf-8")
+            subprocess.run(["git", "-C", other, "add", "upstream.txt"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", other, "commit", "-qm", "upstream change"], check=True,
+                           capture_output=True, env={**os.environ, **IDENTITY})
+            self.repo.git("remote", "add", "upstream", other)
+            self.repo.git("branch", "upstream/main", "main")
+
+            fetched = subprocess.run(
+                [sys.executable, str(TOOL), "--repo", self.directory.name, "--base", "upstream/main", "--fetch", "--strict"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(fetched.returncode, 1, fetched.stdout + fetched.stderr)
+            self.assertIn("0 ahead and 1 behind upstream/main", fetched.stdout)
+
+            local = subprocess.run(
+                [sys.executable, str(TOOL), "--repo", self.directory.name, "--base", "refs/heads/upstream/main", "--strict"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(local.returncode, 0, local.stdout + local.stderr)
+            self.assertIn("0 ahead and 0 behind refs/heads/upstream/main", local.stdout)
 
 
     def test_default_base_is_fetched_before_it_is_resolved(self):
@@ -717,9 +802,11 @@ class ResolveBaseTests(unittest.TestCase):
             result = subprocess.run(
                 [sys.executable, str(TOOL), "--repo", str(clone), "--fetch", "--strict"],
                 capture_output=True, text=True, encoding="utf-8",
+                env={**os.environ, "PYTHONIOENCODING": "utf-8"},
             )
             self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
             self.assertIn("git fetch --quiet failed", result.stderr)
+            self.assertIn(str(clone), result.stderr)
 
     def test_fetch_with_upstream_does_not_query_origin(self):
         ls_remote_remotes = []

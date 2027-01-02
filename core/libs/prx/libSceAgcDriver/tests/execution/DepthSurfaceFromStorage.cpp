@@ -54,7 +54,7 @@ constexpr std::uint32_t TileDepth64KB = 0x18;
 constexpr std::uint32_t Type2D = 9;
 constexpr std::uint32_t Type2DArray = 13;
 constexpr std::size_t PlaneBytes = 65536;
-constexpr std::size_t BlockBytes = 86 * PlaneBytes;
+constexpr std::size_t BlockBytes = 89 * PlaneBytes;
 constexpr std::uint32_t RowPasses = 15;
 
 alignas(256) constexpr std::array<std::uint32_t, 9> StoreRowCode{
@@ -537,6 +537,13 @@ int main() {
         RequireCount(DepthFastClearHarness::Draw(*device, shaders, stored, {.depthTest = false, .stencilTest = true, .stencil = writeTwo}), Covered, "a mirrored D32S8 depth surface writing stencil 2 after its stencil plane was stored through a read");
         RequireCount(DepthFastClearHarness::Draw(*device, shaders, stored, {.depthTest = false, .stencilTest = true, .stencil = equalTwo}), Covered, "a mirrored D32S8 depth surface whose stencil plane was stored through a read and drawn again, tested EQUAL to 2 on the next bind");
 
+        const DepthFastClearHarness::Surface clearedAfterStore{Address(block.Plane(86)), Address(block.Plane(87)), Address(block.Plane(88)), true, VK_FORMAT_D32_SFLOAT_S8_UINT};
+        std::memset(block.Plane(88), 0xff, HtileBytes);
+        StoreStencilRow(*device, block.Plane(87));
+        Require(AgcDriver::Graphics::StorageTexture::FindPending(Address(block.Plane(87)), Width * Height) != nullptr, "the stencil row stored before the HTILE clear is not pending in an R8_UINT storage image");
+        std::memset(block.Plane(88), 0, HtileBytes);
+        RequireCount(DepthFastClearHarness::Draw(*device, shaders, clearedAfterStore, {.depthTest = false, .stencilTest = true, .stencil = equalOne}), 0, "a new D32S8 depth surface whose HTILE was cleared after a pending R8_UINT storage write of its stencil plane, tested EQUAL to the stored 1");
+        RequireCount(DepthFastClearHarness::Draw(*device, shaders, clearedAfterStore, {.depthTest = false, .stencilTest = true, .stencil = equalZero}), Covered, "a new D32S8 depth surface whose HTILE was cleared after a pending R8_UINT storage write of its stencil plane, tested EQUAL to its clear value 0");
         if (!failures.empty()) {
             std::string text;
             for (const auto& failure : failures) text += failure + "\n";

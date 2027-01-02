@@ -6,6 +6,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/ColorTargetLayout.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/EpochProofCounters.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
@@ -17,6 +18,7 @@
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #include "Recompiler.hpp"
+#include "HostImportWatch.hpp"
 #include "VulkanTestDevice.hpp"
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -703,6 +705,32 @@ void FaultPerUse(Scene& scene) {
     scene.Point(good);
 }
 
+bool drawSetsUnwatched = false;
+
+void DrawSetsReused(Scene& scene) {
+    constexpr std::size_t Slot = PointerSlots + 2048;
+    constexpr std::size_t PerBatch = 3;
+    scene.Store(scene.constants, 0, 165);
+    scene.PointThrough(Slot, scene.constants.Address());
+    Require(scene.DrawnColor() == 165, "address draw space reuse: the setup draw for reused draw sets did not read the guest constant");
+    scene.Wait();
+    const auto batch = [&] {
+        const auto before = Builds();
+        for (std::size_t draw = 0; draw < PerBatch; ++draw) scene.Draw();
+        scene.Wait();
+        Require(Builds() == before, "address draw space reuse: the reused draw-set draws built their address space again");
+    };
+    batch();
+    if (AgcDriver::Graphics::ShaderResources::SpaceReuseDisabled()) return;
+    const auto before = AgcDriver::Graphics::ShaderResources::DrawSetWrites();
+    batch();
+    batch();
+    const auto writes = AgcDriver::Graphics::ShaderResources::DrawSetWrites() - before;
+    drawSetsUnwatched = !AgcDriver::GuestMemory::Watched(scene.vertices.Address(), BlockBytes);
+    Require(drawSetsUnwatched || writes == 0, "address draw space reuse: repeated batches of concurrent draws sharing one cached build wrote " + std::to_string(writes) + " draw descriptor sets, expected none");
+    Require(scene.Color() == 165, "address draw space reuse: the reused draw-set draws did not read the guest constant");
+}
+
 void Counters(Scene& scene) {
     using AgcDriver::Graphics::AddressDrawReuse;
     const auto good = scene.constants.Address();
@@ -844,7 +872,7 @@ void PendingLabelConstant(Scene& scene) {
         auto* recorder = Recorder::Active();
         Require(recorder != nullptr, "address draw space reuse: no active recorder");
         const auto pending = Recorder::PendingCompletionLabels();
-        recorder->AfterCompletions(scene.constants.Address(), std::as_bytes(std::span(&level, 1)), 1, 0, false);
+        recorder->AfterCompletions(scene.constants.Address(), std::as_bytes(std::span(&level, 1)), sizeof(level), 1, 0, false);
         Require(Recorder::PendingCompletionLabels() == pending + 1, "address draw space reuse: the label over the constant is not a pending completion store");
         scene.Draw();
     }
@@ -1356,12 +1384,39 @@ void LimitPinWait() {
 
 using Case = void (*)(Scene&);
 
+void EpochMirrors(Scene& scene, bool expected) {
+    Require(AgcDriver::Graphics::ShaderResources::EpochProofs() == expected, std::string("address draw space reuse: epoch proofs are ") + (expected ? "off" : "on") + " where the gate expects them " + (expected ? "on" : "off"));
+    auto& counts = AgcDriver::Graphics::EpochProofCounts();
+    scene.Store(scene.constants, 0, 70);
+    Require(scene.DrawnColor() == 70, "address draw space reuse: the draw before the epoch did not read the guest constant");
+    const auto builds = Builds();
+    const auto reused = counts.mirrorReuses.Sum();
+    const auto refreshed = counts.mirrorRefreshes.Sum();
+    const auto seen = [&] { return std::to_string(counts.mirrorReuses.Sum() - reused) + " reused, " + std::to_string(counts.mirrorRefreshes.Sum() - refreshed) + " refreshed"; };
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        scene.Draw();
+        scene.device.WaitIdle();
+        const bool first = expected ? counts.mirrorRefreshes.Sum() - refreshed == 1 && counts.mirrorReuses.Sum() == reused : counts.mirrorRefreshes.Sum() == refreshed && counts.mirrorReuses.Sum() == reused;
+        Require(first, std::string("address draw space reuse: the first retake of a cached space in a collect epoch ") + (expected ? "did not refresh it" : "was counted while epoch proofs are off") + " (" + seen() + ")");
+        scene.Draw();
+        scene.device.WaitIdle();
+    }
+    Require(scene.Color() == 70 && Builds() == builds, "address draw space reuse: the draws inside one collect epoch were not served by the cached build");
+    const bool second = expected ? counts.mirrorRefreshes.Sum() - refreshed == 1 && counts.mirrorReuses.Sum() - reused == 1 : counts.mirrorRefreshes.Sum() == refreshed && counts.mirrorReuses.Sum() == reused;
+    Require(second, std::string("address draw space reuse: ") + (expected ? "the second retake of a cached space in one collect epoch did not reuse the epoch's refresh" : "a cached space reused its epoch's refresh while epoch proofs are off") + " (" + seen() + ")");
+    scene.Store(scene.constants, 0, 30);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    Require(scene.DrawnColor() == 30, "address draw space reuse: a CPU write before a new collect epoch was not seen by the next draw");
+}
+
 struct NamedCase {
     const char* name;
     Case run;
 };
 
-constexpr std::array<NamedCase, 22> DefaultCases{{
+constexpr std::array<NamedCase, 23> DefaultCases{{
     {"unchanged", UnchangedInputs},
     {"cpu-write", CpuWrite},
     {"idle-free", IdleFree},
@@ -1370,6 +1425,7 @@ constexpr std::array<NamedCase, 22> DefaultCases{{
     {"no-recipe", NoRecipe},
     {"moved-vertices", MovedVertices},
     {"fault-per-use", FaultPerUse},
+    {"draw-sets-reused", DrawSetsReused},
     {"counters", Counters},
     {"pending-snapshot-write", PendingSnapshotWrite},
     {"pending-image-vertices", PendingImageVertices},
@@ -1395,11 +1451,12 @@ constexpr std::array<NamedCase, 1> QueuedCases{{
     {"queued-read-depth-expand", QueuedReadDepthExpand},
 }};
 
-constexpr std::array<NamedCase, 4> TransitionCases{{
+constexpr std::array<NamedCase, 5> TransitionCases{{
     {"unchanged", UnchangedInputs},
     {"idle-free", IdleFree},
     {"mapped-read", MappedRead},
     {"moved-vertices", MovedVertices},
+    {"draw-sets-reused", DrawSetsReused},
 }};
 
 }
@@ -1408,7 +1465,9 @@ int main(int argc, char** argv) {
     try {
         const std::string mode = argc > 1 ? argv[1] : "";
         const std::string only = mode == "--case" && argc > 2 ? argv[2] : "";
-        Require(mode.empty() || mode == "--off" || mode == "--transitions" || mode == "--verify" || mode == "--held" || mode == "--queued" || !only.empty(), "usage: [--off | --transitions | --verify | --held | --queued | --case <name>]");
+        if (mode == "--epoch-mirrors") AgcDriver::GuestMemory::MarkProofThread();
+        const bool epochMirrors = mode == "--epoch-mirrors" && argc > 2 && (std::string(argv[2]) == "on" || std::string(argv[2]) == "off");
+        Require(mode.empty() || epochMirrors || mode == "--off" || mode == "--transitions" || mode == "--verify" || mode == "--held" || mode == "--queued" || !only.empty(), "usage: [--off | --transitions | --verify | --held | --queued | --case <name> | --epoch-mirrors on|off]");
         Require(mode != "--verify" || std::getenv("APS5_VERIFY_ADDRESS_DRAW_REUSE") != nullptr, "address draw space reuse: --verify needs APS5_VERIFY_ADDRESS_DRAW_REUSE=1");
         Require(mode != "--held" || std::getenv("APS5_RELEASE_ON_UNLOCK") != nullptr, "address draw space reuse: --held needs APS5_RELEASE_ON_UNLOCK=1");
         LimitPinWait();
@@ -1422,7 +1481,9 @@ int main(int argc, char** argv) {
             }
             const Outcomes outcomes;
             const auto verifiedBefore = AgcDriver::Graphics::AddressDrawReuseVerifications();
-            if (mode == "--off") {
+            if (epochMirrors) {
+                EpochMirrors(scene, std::string(argv[2]) == "on");
+            } else if (mode == "--off") {
                 Disabled(scene);
             } else {
                 const std::span<const NamedCase> cases = mode == "--transitions" ? std::span<const NamedCase>(TransitionCases) : mode == "--held" ? std::span<const NamedCase>(HeldCases) : mode == "--queued" ? std::span<const NamedCase>(QueuedCases) : std::span<const NamedCase>(DefaultCases);
@@ -1437,6 +1498,11 @@ int main(int argc, char** argv) {
                             if (!only.empty()) return VulkanTestSkipped;
                             continue;
                         }
+                        if (!only.empty() && !HostImportsKeepWriteWatch(context)) return VulkanTestSkipped;
+                    }
+                    if (entry.run == DrawSetsReused && !only.empty()) {
+                        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+                        if (!HostImportsKeepWriteWatch(AgcDriver::VulkanDeviceTestAccess::ContextOf(scene.device))) return VulkanTestSkipped;
                     }
                     entry.run(scene);
                     ran = true;
@@ -1447,6 +1513,12 @@ int main(int argc, char** argv) {
                     scene.Wait();
                     return VulkanTestSkipped;
                 }
+                if (drawSetsUnwatched && !only.empty()) {
+                    std::puts("skipped, host imports are compared, not watched: draw descriptor set reuse not tested");
+                    scene.Wait();
+                    return VulkanTestSkipped;
+                }
+                if (drawSetsUnwatched) std::puts("host imports are compared, not watched: draw descriptor set reuse not tested");
                 if (shadowCasesUnwatched) std::puts("address draw space reuse: shadow-publish and shadow-cpu-overwrite not run, the constant's host import is compared, not write-watched");
             }
             if (mode == "--verify") {
@@ -1457,7 +1529,7 @@ int main(int argc, char** argv) {
             }
             scene.Wait();
         }
-        std::printf("address draw space reuse tests passed%s%s\n", mode.empty() ? "" : " ", only.empty() ? mode.c_str() : only.c_str());
+        std::printf("address draw space reuse tests passed%s%s%s%s\n", mode.empty() ? "" : " ", only.empty() ? mode.c_str() : only.c_str(), epochMirrors ? " " : "", epochMirrors ? argv[2] : "");
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

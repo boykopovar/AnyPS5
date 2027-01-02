@@ -4,6 +4,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <stdexcept>
+#include <string>
 
 namespace {
 
@@ -26,9 +28,37 @@ bool Filled(const char* buffer, std::size_t from, std::size_t to, char value) {
     return true;
 }
 
+void SetName(const char* value) {
+#ifdef _WIN32
+    Require(_putenv_s("ANYPS5_USER_NAME", value != nullptr ? value : "") == 0);
+#else
+    Require((value != nullptr ? ::setenv("ANYPS5_USER_NAME", value, 1) : ::unsetenv("ANYPS5_USER_NAME")) == 0);
+#endif
+}
+
+bool Named(const char* expected) {
+    char name[32];
+    std::memset(name, 'A', sizeof(name));
+    const std::size_t size = USER_SERVICE_MAX_USER_NAME_LENGTH + 1;
+    return sceUserServiceGetUserName(USER_SERVICE_INITIAL_USER_ID, name, size) == USER_SERVICE_OK && std::strcmp(name, expected) == 0 &&
+        Filled(name, std::strlen(expected), size, 0) && Filled(name, size, sizeof(name), 'A');
+}
+
+bool Rejected(const char* value) {
+    SetName(value);
+    char name[32];
+    try {
+        static_cast<void>(sceUserServiceGetUserName(USER_SERVICE_INITIAL_USER_ID, name, sizeof(name)));
+    } catch (const std::runtime_error& error) {
+        return std::string(error.what()).find("ANYPS5_USER_NAME") != std::string::npos;
+    }
+    return false;
+}
+
 } // namespace
 
 int main() {
+    SetName(nullptr);
     Require(sceUserServiceInitialize(nullptr) == USER_SERVICE_OK);
     char name[64];
 
@@ -108,6 +138,21 @@ int main() {
     Require(std::strcmp(exactBuffer, USER_SERVICE_INITIAL_USER_NAME) == 0);
     Require(exactBuffer[SCE_USER_SERVICE_MAX_USER_NAME_LENGTH] == '\0');
     Require(sceUserServiceGetUserName(USER_SERVICE_INITIAL_USER_ID, nullptr, sizeof(exactBuffer)) == SCE_USER_SERVICE_ERROR_INVALID_ARGUMENT);
+
+    SetName("");
+    Require(Named(USER_SERVICE_INITIAL_USER_NAME));
+    SetName("Suery");
+    Require(Named("Suery"));
+    SetName("Jos\xc3\xa9");
+    Require(Named("Jos\xc3\xa9"));
+    SetName("ABCDEFGHIJKLMNOP");
+    Require(Named("ABCDEFGHIJKLMNOP"));
+    Require(Rejected("ABCDEFGHIJKLMNOPQ"));
+    SetName("Suery");
+    std::memset(name, 'A', sizeof(name));
+    Require(sceUserServiceGetUserName(USER_SERVICE_INITIAL_USER_ID, name, USER_SERVICE_MAX_USER_NAME_LENGTH) == USER_SERVICE_ERROR_BUFFER_TOO_SHORT);
+    SetName(nullptr);
+    Require(Named(USER_SERVICE_INITIAL_USER_NAME));
 
     return 0;
 }

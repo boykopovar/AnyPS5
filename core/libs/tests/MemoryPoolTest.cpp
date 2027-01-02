@@ -448,6 +448,28 @@ void retype_node_bad_alloc_rolls_back() {
     DirectMemoryFree(0, kPool);
 }
 
+void retype_with_spares_allocates_nothing() {
+    int64_t a;
+    CHECK(DirectMemoryAlloc(0, kPool, 8 * kPage, 0, 3, &a) == 0 && a == 0);
+    DirectMemoryBlocks spares = DirectMemoryRetypeSpares();
+    CHECK(BlockIs(0, 0, 8 * kPage, 3));
+    bool retypeAllocated = false;
+    {
+        NewBudget guard(0);
+        try {
+            DirectMemoryRetypeWithSpares(static_cast<int64_t>(2 * kPage), 2 * kPage, 9, spares);
+        } catch (const std::bad_alloc&) {
+            retypeAllocated = true;
+        }
+    }
+    CHECK(!retypeAllocated);
+    CHECK(spares.empty());
+    CHECK(BlockIs(0, 0, 2 * kPage, 3));
+    CHECK(BlockIs(2 * kPage, 2 * kPage, 4 * kPage, 9));
+    CHECK(BlockIs(4 * kPage, 4 * kPage, 8 * kPage, 3));
+    DirectMemoryFree(0, kPool);
+}
+
 void forget_exception_propagates_and_rolls_back() {
     int64_t a;
     CHECK(DirectMemoryAlloc(0, kPool, 8 * kPage, 0, 3, &a) == 0 && a == 0);
@@ -497,6 +519,7 @@ const Case kCases[] = {
     {"alloc_unexpected_exception_propagates", alloc_unexpected_exception_propagates},
     {"free_node_bad_alloc_rolls_back", free_node_bad_alloc_rolls_back},
     {"retype_node_bad_alloc_rolls_back", retype_node_bad_alloc_rolls_back},
+    {"retype_with_spares_allocates_nothing", retype_with_spares_allocates_nothing},
     {"forget_exception_propagates_and_rolls_back", forget_exception_propagates_and_rolls_back},
 };
 

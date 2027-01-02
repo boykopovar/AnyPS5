@@ -73,6 +73,7 @@ std::string Join(const std::string& path, const std::string& name) {
 }
 
 int BasenameOffset(const std::string& path) {
+    if (path == "/") return 0;
     const auto slash = path.rfind('/');
     return slash == std::string::npos ? 0 : static_cast<int>(slash + 1);
 }

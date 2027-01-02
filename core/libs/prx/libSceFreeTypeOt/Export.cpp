@@ -353,4 +353,13 @@ void APS5_VABI ft_validator_init_nid_postfix(void* validator, const std::uint8_t
     if (!GuestCopyOut_nid_no_patch(validator, &fields, sizeof(fields))) GuestFault_nid_no_patch(__func__);
 }
 
+int APS5_VABI ft_stub_set_char_sizes_nid_postfix(FreeType::GuestSizeRec* size, std::int64_t width, std::int64_t height,
+                                                std::uint32_t horiResolution, std::uint32_t vertResolution) {
+    return FreeTypeStubSetCharSizes_nid_no_patch(size, width, height, horiResolution, vertResolution);
+}
+
+int APS5_VABI ft_stub_set_pixel_sizes_nid_postfix(FreeType::GuestSizeRec* size, std::uint32_t width, std::uint32_t height) {
+    return FreeTypeStubSetPixelSizes_nid_no_patch(size, width, height);
+}
+
 }

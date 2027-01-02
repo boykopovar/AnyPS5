@@ -4,6 +4,7 @@ import copy
 from functools import lru_cache
 import io
 import json
+import os
 import sys
 import unittest
 from pathlib import Path
@@ -49,6 +50,45 @@ def pr(title="fix: x", body="", labels=()):
 
 
 class LabelPlanJsonTests(unittest.TestCase):
+    def test_invalid_comment_marker_counts_fail_the_json_plan(self):
+        data = {"number": 42, "title": "perf(core): reduce work", "body": "", "labels": [
+            {"name": pr_labels.PERF_LABEL}, {"name": pr_labels.MISSING_LABEL}], "state": "open"}
+        for response in ("", "-1", "0\nnope"):
+            with self.subTest(response=response):
+                def gh(*args):
+                    if args == ("api", "repos/test/repo/pulls/42"):
+                        return json.dumps(data)
+                    if args[:2] == ("api", "--paginate"):
+                        return response
+                    raise AssertionError(args)
+                output, errors = io.StringIO(), io.StringIO()
+                with patch.object(pr_labels, "repository", return_value="test/repo"), patch.object(pr_labels, "gh", side_effect=gh), \
+                        contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
+                    self.assertEqual(pr_labels.main(["--pr", "42", "--dry-run", "--json"]), 1)
+                plan = json.loads(output.getvalue())
+                self.assertEqual(plan["failed"], [42])
+                self.assertIn("error", plan["plans"][0])
+                self.assertNotIn("comment_marker", plan["plans"][0])
+                self.assertIn("cannot label #42", errors.getvalue())
+
+
+    def test_marker_counts_on_separate_pages_suppress_a_repeat_comment(self):
+        data = {"number": 42, "title": "perf(core): reduce work", "body": "", "labels": [
+            {"name": pr_labels.PERF_LABEL}, {"name": pr_labels.MISSING_LABEL}], "state": "open"}
+        def gh(*args):
+            if args == ("api", "repos/test/repo/pulls/42"):
+                return json.dumps(data)
+            if args[:2] == ("api", "--paginate"):
+                return "0\n1"
+            raise AssertionError(args)
+        output = io.StringIO()
+        with patch.object(pr_labels, "repository", return_value="test/repo"), patch.object(pr_labels, "gh", side_effect=gh), \
+                contextlib.redirect_stdout(output), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(pr_labels.main(["--pr", "42", "--dry-run", "--json"]), 0)
+        plan = json.loads(output.getvalue())
+        self.assertEqual(plan["failed"], [])
+        self.assertIsNone(plan["plans"][0]["comment_marker"])
+
     def test_batch_error_is_reported_and_later_items_continue(self):
         import subprocess
         records = [{"number": n, "title": "fix(core): example", "body": "", "labels": [], "state": "open"} for n in (1, 2)]
@@ -78,6 +118,16 @@ class LabelPlanJsonTests(unittest.TestCase):
                 self.assertIn("--pr must be positive", errors.getvalue())
                 repo.assert_not_called()
                 gh.assert_not_called()
+
+    def test_base_with_pr_is_rejected_before_access(self):
+        errors = io.StringIO()
+        with patch.object(pr_labels, "repository") as repo, patch.object(pr_labels, "gh") as gh, \
+                contextlib.redirect_stderr(errors), self.assertRaises(SystemExit) as raised:
+            pr_labels.main(["--pr", "42", "--base", "main", "--dry-run"])
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn("--base is only used with --all", errors.getvalue())
+        repo.assert_not_called()
+        gh.assert_not_called()
 
     def test_json_requires_dry_run_before_any_access(self):
         with patch.object(pr_labels, "gh", side_effect=AssertionError("unexpected access")), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
@@ -538,6 +588,16 @@ class MainTests(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         sleep_mock.assert_called_once_with(0.01)
 
+
+    def test_gh_retries_on_explicit_status_marker(self):
+        failed = subprocess.CompletedProcess([], 1, stdout="", stderr="status: 503")
+        success = subprocess.CompletedProcess([], 0, stdout="success\n", stderr="")
+        with patch.object(pr_labels.subprocess, "run", side_effect=[failed, success]) as run, \
+                patch.object(pr_labels.time, "sleep") as sleep_mock:
+            self.assertEqual(pr_labels.gh("test", delay=0.01), "success\n")
+        self.assertEqual(run.call_count, 2)
+        sleep_mock.assert_called_once_with(0.01)
+
     def test_gh_retries_broken_responses_and_connection_timeouts(self):
         for message in ("stream error: stream ID 1; CANCEL; received from peer", "unexpected EOF",
                         "connectex: A connection attempt failed because the connected party "
@@ -559,7 +619,7 @@ class MainTests(unittest.TestCase):
 
         def fake_run(cmd, **kwargs):
             calls.append(cmd)
-            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="HTTP 404: Not Found")
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="HTTP 404: Not Found for /repos/owner/repo/pulls/15003")
 
         with patch.object(pr_labels.subprocess, "run", side_effect=fake_run), \
                 patch.object(pr_labels.time, "sleep") as sleep_mock:
@@ -625,6 +685,30 @@ class PageDecodeTests(unittest.TestCase):
 
 
 class DefaultBaseBranchTests(unittest.TestCase):
+    def test_blank_explicit_base_is_rejected_before_repository_lookup(self):
+        for base in ("", "   ", "\t"):
+            with self.subTest(base=base):
+                errors = io.StringIO()
+                with patch.object(pr_labels, "repository") as repository, patch.object(pr_labels, "gh") as gh, \
+                        contextlib.redirect_stderr(errors), self.assertRaises(SystemExit) as raised:
+                    pr_labels.main(["--all", "--base", base, "--dry-run"])
+                self.assertEqual(raised.exception.code, 2)
+                self.assertIn("--base must not be empty", errors.getvalue())
+                repository.assert_not_called()
+                gh.assert_not_called()
+
+
+    def test_explicit_slash_base_is_trimmed_and_url_encoded(self):
+        calls = []
+        def fake_gh(*args):
+            calls.append(args)
+            return "[]"
+        with patch.object(pr_labels, "repository", return_value="example/repo"), patch.object(pr_labels, "gh", side_effect=fake_gh), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(pr_labels.main(["--all", "--base", " release/next ", "--dry-run", "--json"]), 0)
+        self.assertEqual(calls, [("api", "--paginate", "repos/example/repo/pulls?state=open&base=release%2Fnext&per_page=100")])
+
+
     def test_explicit_base_overrides_default_branch(self):
         calls = []
 
@@ -729,6 +813,84 @@ class DefaultBaseBranchTests(unittest.TestCase):
 
         with patch.object(pr_labels.subprocess, "run", side_effect=fake_run):
             self.assertEqual(pr_labels._advertised_remote_head_branch("origin"), "release")
+
+
+class ClosedPipeTests(unittest.TestCase):
+    def run_closed(self, argv):
+        data = {"number": 42, "title": "perf(core): reduce work", "body": "", "labels": [], "state": "open"}
+
+        def gh(*args):
+            if args == ("api", "repos/test/repo/pulls/42"):
+                return json.dumps(data)
+            if args[:2] == ("api", "--paginate"):
+                return "0"
+            raise AssertionError(args)
+
+        read_fd, write_fd = os.pipe()
+        os.close(read_fd)
+        stream = os.fdopen(write_fd, "w", encoding="utf-8")
+        errors = io.StringIO()
+        try:
+            with patch.object(pr_labels, "repository", return_value="test/repo"), \
+                    patch.object(pr_labels, "gh", side_effect=gh), \
+                    patch.object(sys, "stdout", stream), patch.object(sys, "stderr", errors):
+                code = pr_labels.main(list(argv))
+            return code, errors.getvalue()
+        finally:
+            stream.close()
+
+    def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
+        for argv in (["--pr", "42", "--dry-run"], ["--pr", "42", "--dry-run", "--json"]):
+            with self.subTest(argv=argv):
+                code, errors = self.run_closed(argv)
+                self.assertEqual(code, 0)
+                self.assertEqual(errors, "")
+
+    def test_write_stdout_ignores_absent_stdout(self):
+        original = pr_labels.sys.stdout
+        try:
+            pr_labels.sys.stdout = None
+            pr_labels.write_stdout("output")
+        finally:
+            pr_labels.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_null_device_open_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+        original = pr_labels.sys.stdout
+        try:
+            broken = BrokenPipe()
+            pr_labels.sys.stdout = broken
+            with patch.object(pr_labels.os, "open", side_effect=OSError(24, "too many open files")):
+                pr_labels.write_stdout("output")
+            self.assertIsNot(pr_labels.sys.stdout, broken)
+            pr_labels.sys.stdout.flush()
+        finally:
+            pr_labels.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_redirect_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+            def fileno(self):
+                return 1
+
+        original = pr_labels.sys.stdout
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            broken = BrokenPipe()
+            pr_labels.sys.stdout = broken
+            with patch.object(pr_labels.os, "open", return_value=devnull), \
+                    patch.object(pr_labels.os, "dup2", side_effect=OSError(22, "invalid argument")) as dup2:
+                pr_labels.write_stdout("output")
+            dup2.assert_called_once_with(devnull, 1)
+            self.assertIsNot(pr_labels.sys.stdout, broken)
+            pr_labels.sys.stdout.flush()
+        finally:
+            pr_labels.sys.stdout = original
 
 
 if __name__ == "__main__":

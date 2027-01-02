@@ -3,6 +3,7 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <type_traits>
 #include "prx/libSceFreeType/include/GuestObjects.hpp"
 #include "prx/libharfbuzz/include/InventoryExports.hpp"
@@ -13,6 +14,23 @@
 #include <hb-ft.h>
 
 namespace {
+
+using GuestGetInterface = const void* (APS5_VABI *)(void*, const char*);
+using GuestLoadTable = int (APS5_VABI *)(FreeType::GuestFaceRec*, std::uint64_t, std::int64_t, std::uint8_t*, std::uint64_t*);
+
+struct GuestModuleClass {
+    std::uint64_t flags;
+    std::int64_t size;
+    const char* name;
+    std::int64_t version;
+    std::int64_t requiredVersion;
+    const void* moduleInterface;
+    void* init;
+    void* done;
+    GuestGetInterface getInterface;
+};
+
+static_assert(sizeof(GuestModuleClass) == 72 && offsetof(GuestModuleClass, getInterface) == 64);
 
 template <typename T>
 bool GuestCopyInPreservingErrno(T& out, const void* source) {
@@ -78,6 +96,62 @@ bool CreatingFromStreamFaults(const void* stream) {
            !GuestCopyInPreservingErrno(tableCount, base + tag.size());
 }
 
+template <typename T>
+T ReadGuest(const void* source, const char* caller) {
+    T value{};
+    if (!source || !GuestCopyInPreservingErrno(value, source)) GuestFault_nid_no_patch(caller);
+    return value;
+}
+
+GuestLoadTable FindTableLoader(const FreeType::GuestFaceRec* face, const char* caller) {
+    const auto* record = reinterpret_cast<const unsigned char*>(face);
+    const auto flags = ReadGuest<std::int64_t>(record + offsetof(FreeType::GuestFaceRec, face_flags), caller);
+    if (!(flags & FT_FACE_FLAG_SFNT)) return nullptr;
+    auto* const driver = ReadGuest<void*>(record + offsetof(FreeType::GuestFaceRec, driver), caller);
+    const auto* moduleClass = ReadGuest<const unsigned char*>(driver, caller);
+    if (!moduleClass) GuestFault_nid_no_patch(caller);
+    const auto getInterface = ReadGuest<GuestGetInterface>(moduleClass + offsetof(GuestModuleClass, getInterface), caller);
+    if (!getInterface) return nullptr;
+    const auto* service = getInterface(driver, "sfnt-table");
+    if (!service) return nullptr;
+    const auto loadTable = ReadGuest<GuestLoadTable>(service, caller);
+    if (!loadTable) GuestFault_nid_no_patch(caller);
+    return loadTable;
+}
+
+hb_blob_t* ReferenceForeignTable(hb_face_t*, hb_tag_t tag, void* opaque) {
+    auto* const face = static_cast<FreeType::GuestFaceRec*>(opaque);
+    const auto loadTable = FindTableLoader(face, "hb_ft_face_create_cached_nid_postfix");
+    if (!loadTable) return nullptr;
+    std::uint64_t length = 0;
+    if (loadTable(face, tag, 0, nullptr, &length)) return nullptr;
+    auto* const buffer = static_cast<std::uint8_t*>(std::malloc(length));
+    if (!buffer) return nullptr;
+    if (loadTable(face, tag, 0, buffer, &length)) {
+        std::free(buffer);
+        return nullptr;
+    }
+    return hb_blob_create(reinterpret_cast<const char*>(buffer), static_cast<unsigned>(length), HB_MEMORY_MODE_WRITABLE, buffer, std::free);
+}
+
+hb_face_t* CreateForeignFace(FreeType::GuestFaceRec* face, const char* caller) {
+    const auto record = ReadGuest<FreeType::GuestFaceRec>(face, caller);
+    if (CreatingFromStreamFaults(record.stream)) GuestFault_nid_no_patch(caller);
+    const auto stream = ReadGuest<FreeType::GuestStreamRec>(record.stream, caller);
+    const auto index = static_cast<unsigned>(record.face_index);
+    hb_face_t* created = nullptr;
+    if (stream.read) {
+        created = hb_face_create_for_tables(ReferenceForeignTable, face, nullptr);
+    } else {
+        auto* const blob = hb_blob_create(reinterpret_cast<const char*>(stream.base), static_cast<unsigned>(stream.size), HB_MEMORY_MODE_READONLY, nullptr, nullptr);
+        created = hb_face_create(blob, index);
+        hb_blob_destroy(blob);
+    }
+    hb_face_set_index(created, index);
+    hb_face_set_upem(created, record.units_per_EM);
+    return created;
+}
+
 void APS5_VABI FinalizeCachedFace(void* object) {
     if (!object) return;
     std::remove_reference_t<decltype(FreeType::GuestFaceRec::generic)> generic{};
@@ -96,18 +170,15 @@ hb_face_t* APS5_VABI hb_ft_face_create_cached_nid_postfix(FreeType::GuestFaceRec
     if (!GuestCopyInPreservingErrno(guestFace, face)) GuestFault_nid_no_patch(__func__);
     auto* const genericAddress = reinterpret_cast<unsigned char*>(face) + offsetof(FreeType::GuestFaceRec, generic);
     const auto* owner = static_cast<const FreeType::GuestFace*>(guestFace.internal);
-    if (!owner || &owner->rec != face) {
-        if (!guestFace.generic.data || guestFace.generic.finalizer != FinalizeCachedFace) {
-            if (CreatingFromStreamFaults(guestFace.stream) || !HostWriteGuard(genericAddress, sizeof(guestFace.generic)).writable) GuestFault_nid_no_patch(__func__);
-        }
-        NotImplemented_nid_no_patch(__func__);
-    }
+    const bool foreign = !owner || &owner->rec != face;
     FT_Face host = nullptr;
-    bool finalized = true;
-    if (!GuestCopyInPreservingErrno(host, &owner->host) ||
-        !GuestCopyInPreservingErrno(finalized, &owner->finalized) ||
-        !host || finalized) {
-        GuestFault_nid_no_patch(__func__);
+    if (!foreign) {
+        bool finalized = true;
+        if (!GuestCopyInPreservingErrno(host, &owner->host) ||
+            !GuestCopyInPreservingErrno(finalized, &owner->finalized) ||
+            !host || finalized) {
+            GuestFault_nid_no_patch(__func__);
+        }
     }
 
     auto generic = guestFace.generic;
@@ -115,7 +186,7 @@ hb_face_t* APS5_VABI hb_ft_face_create_cached_nid_postfix(FreeType::GuestFaceRec
         const HostWriteGuard writeGuard(genericAddress, sizeof(generic));
         if (!writeGuard.writable) GuestFault_nid_no_patch(__func__);
         if (generic.finalizer) generic.finalizer(face);
-        generic = {hb_ft_face_create(host, nullptr), FinalizeCachedFace};
+        generic = {foreign ? CreateForeignFace(face, __func__) : hb_ft_face_create(host, nullptr), FinalizeCachedFace};
         if (!GuestCopyOutPreservingErrno(genericAddress, generic)) {
             hb_face_destroy(static_cast<hb_face_t*>(generic.data));
             GuestFault_nid_no_patch(__func__);

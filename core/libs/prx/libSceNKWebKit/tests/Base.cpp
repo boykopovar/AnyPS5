@@ -4,11 +4,13 @@
 #include "prx/libSceNKWebKit/src/NavigationData.hpp"
 #include "prx/libSceNKWebKit/src/BackForwardList.hpp"
 #include "prx/libSceNKWebKit/src/BundleBackForwardList.hpp"
+#include "prx/libSceNKWebKit/src/Configuration.hpp"
 #include "prx/libSceNKWebKit/src/ProtectionSpace.hpp"
 #include "prx/libSceNKWebKit/src/FrameHandle.hpp"
 #include "prx/libSceNKWebKit/src/OpenPanelParameters.hpp"
 #include "prx/libSceNKWebKit/src/Types.hpp"
 #include "prx/libSceNKWebKit/src/RenderTree.hpp"
+#include "prx/libSceNKWebKit/tests/ThreadRunLoop.hpp"
 #include <algorithm>
 #include <cassert>
 #include <chrono>
@@ -19,6 +21,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <initializer_list>
 #include <limits>
 #include <stdexcept>
@@ -55,10 +58,17 @@ static void TestTypeIDs() {
     Require(WKPointGetTypeID() == 34);
     Require(WKSizeGetTypeID() == 35);
     Require(WKRectGetTypeID() == 36);
-    Require(WKCertificateInfoGetTypeID() == 0);
+    Require(WKCertificateInfoGetTypeID() == 4);
+    Require(WKPageGetTypeID() == 82);
+    Require(WKPreferencesGetTypeID() == 88);
+    Require(WKWindowFeaturesGetTypeID() == 111);
+    Require(WKBundleGetTypeID() == 113);
+    Require(WKBundleInspectorGetTypeID() == 120);
+    Require(WKBundleNavigationActionGetTypeID() == 121);
+    Require(WKBundlePageGetTypeID() == 123);
     Require(WKApplicationCacheManagerGetTypeID() == 0);
-    Require(WKBundleBackForwardListGetTypeID() == static_cast<std::uint32_t>(NKWebKit::ObjectType::BundleBackForwardList));
-    Require(WKBundleBackForwardListItemGetTypeID() == static_cast<std::uint32_t>(NKWebKit::ObjectType::BundleBackForwardListItem));
+    Require(WKBundleBackForwardListGetTypeID() == 0);
+    Require(WKBundleBackForwardListItemGetTypeID() == 0);
     Require(WKContextMenuItemGetTypeID() == 0);
     Require(WKUserContentExtensionStoreGetTypeID() == 0);
     Require(WKAXObjectGetTypeID() == 132);
@@ -67,7 +77,23 @@ static void TestTypeIDs() {
     Require(WKSessionStateGetTypeID() == 19);
     Require(WKSerializedScriptValueGetTypeID() == 20);
     Require(WKContextGetTypeID() == 85);
-    Require(WKPreferencesGetTypeID() == static_cast<std::uint32_t>(NKWebKit::ObjectType::Preferences));
+}
+
+struct RetainedWhileDeleted final : NKWebKit::ObjectOf<NKWebKit::ObjectType::Data> {
+    explicit RetainedWhileDeleted(int& deletions) : deletions(deletions) {}
+
+    ~RetainedWhileDeleted() override {
+        Require(++deletions == 1);
+        WKRelease(WKRetain(this));
+    }
+
+    int& deletions;
+};
+
+static void TestRetainWhileDeleted() {
+    int deletions = 0;
+    WKRelease(new RetainedWhileDeleted(deletions));
+    Require(deletions == 1);
 }
 
 static void TestRetainRelease() {
@@ -682,6 +708,18 @@ static void TestNullContainerItems() {
     Require(WKDictionaryGetSize(dictionary) == 2);
     Require(liveNullItemProbes == 2);
     WKRelease(dictionary);
+    Require(liveNullItemProbes == 2);
+
+    const void* createdKeys[] = { key, otherKey, key };
+    const void* createdValues[] = { nullptr, last, first };
+    auto* createdDictionary = WKDictionaryCreate(createdKeys, createdValues, 3);
+    Require(WKDictionaryGetSize(createdDictionary) == 2);
+    Require(WKDictionaryGetItemForKey(createdDictionary, key) == nullptr);
+    Require(WKDictionaryGetItemForKey(createdDictionary, otherKey) == last);
+    auto* createdKeyArray = WKDictionaryCopyKeys(createdDictionary);
+    Require(WKArrayGetSize(createdKeyArray) == 2);
+    WKRelease(createdKeyArray);
+    WKRelease(createdDictionary);
     Require(liveNullItemProbes == 2);
 
     WKRelease(otherKey);
@@ -1474,7 +1512,7 @@ static void TestBundleBackForwardList() {
     for (int index = 0; index < 5; ++index) items[index] = entries[index].Get();
 
     auto* list = NKWebKit::ToRef(NKWebKit::Make<NKWebKit::BundleBackForwardList>(entries, 2));
-    Require(WKGetTypeID(list) == WKBundleBackForwardListGetTypeID());
+    Require(WKGetTypeID(list) == NKWebKit::TypeID(NKWebKit::ObjectType::BundleBackForwardList));
     Require(WKBundleBackForwardListGetBackListCount(list) == 2);
     Require(WKBundleBackForwardListGetForwardListCount(list) == 2);
 
@@ -1493,7 +1531,7 @@ static void TestBundleBackForwardList() {
     Require(WKBundleBackForwardListCopyItemAtIndex(list, INT32_MIN) == nullptr);
     Require(WKBundleBackForwardListCopyItemAtIndex(list, INT32_MAX) == nullptr);
 
-    Require(WKGetTypeID(items[1]) == WKBundleBackForwardListItemGetTypeID());
+    Require(WKGetTypeID(items[1]) == NKWebKit::TypeID(NKWebKit::ObjectType::BundleBackForwardListItem));
     auto* url = WKBundleBackForwardListItemCopyURL(items[1]);
     auto* urlString = WKURLCopyString(url);
     Require(WKStringIsEqualToUTF8CString(urlString, "https://example.com/1"));
@@ -1678,7 +1716,7 @@ static void TestBundlePageGroup() {
 }
 
 static void TestBundleDOMWindowExtension() {
-    Require(WKBundleDOMWindowExtensionGetTypeID() == 118);
+    Require(WKBundleDOMWindowExtensionGetTypeID() == 117);
     auto frame = NKWebKit::Make<NKWebKit::BundleFrame>();
     auto world = NKWebKit::Make<NKWebKit::BundleScriptWorld>();
     world->name = NKWebKit::String::FromUtf8("CustomExtensionWorld");
@@ -1833,7 +1871,7 @@ static void TestBundleNodeHandle() {
 }
 
 static void TestBundleFrameScroll() {
-    Require(WKBundleFrameGetTypeID() == 119);
+    Require(WKBundleFrameGetTypeID() == 118);
     auto frame = NKWebKit::Make<NKWebKit::BundleFrame>();
     const void* ref = frame.Get();
 
@@ -2028,7 +2066,7 @@ static void TestBundleFrameActions() {
 }
 
 static void TestBundleHitTestResult() {
-    Require(WKBundleHitTestResultGetTypeID() == 120);
+    Require(WKBundleHitTestResultGetTypeID() == 119);
     auto hit = NKWebKit::Make<NKWebKit::BundleHitTestResult>();
     const void* ref = hit.Get();
 
@@ -2585,7 +2623,7 @@ static void TestMediaSessionMetadata() {
 }
 
 static void TestOpenPanelResultListener() {
-    Require(WKOpenPanelResultListenerGetTypeID() == 80);
+    Require(WKOpenPanelResultListenerGetTypeID() == 57);
 
     auto listener = NKWebKit::Make<NKWebKit::OpenPanelResultListener>();
     const void* ref = listener.Get();
@@ -3062,7 +3100,8 @@ static void TestNotification() {
 }
 
 static void TestCertificateInfo() {
-    Require(WKCertificateInfoGetTypeID() == 0);
+    auto information = NKWebKit::Make<NKWebKit::CertificateInfo>();
+    Require(WKGetTypeID(information.Get()) == WKCertificateInfoGetTypeID());
     Require(WKCertificateInfoCreateWithCertficateChain(nullptr) == nullptr);
     Require(WKCertificateInfoGetVerificationError(nullptr) == 0);
     Require(WKCertificateInfoCopyVerificationErrorDescription(nullptr) == nullptr);
@@ -3158,7 +3197,13 @@ static void TestSessionState() {
     Require(WKSessionStateCreateFromData(nullptr) == nullptr);
     Require(WKSessionStateCopyData(nullptr) == nullptr);
 
-    const unsigned char raw[] = { 0x12, 0x34, 0x56, 0x78 };
+    const unsigned char damaged[] = { 0x12, 0x34, 0x56, 0x78 };
+    auto* damagedData = WKDataCreate(damaged, sizeof(damaged));
+    Require(WKSessionStateCreateFromData(damagedData) == nullptr);
+    WKRelease(damagedData);
+
+    unsigned char raw[44] = { 0, 0, 0x9E, 0x08 };
+    std::memset(raw + 40, 0xFF, 4);
     auto* d = WKDataCreate(raw, sizeof(raw));
     auto* sessionState = WKSessionStateCreateFromData(d);
     Require(sessionState != nullptr);
@@ -3385,14 +3430,17 @@ static void TestFrame() {
     Require(!WKFrameIsFrameSet(ref));
 
     frame->isDisplayingStandaloneImageDocument = false;
-    frame->isMainFrame = true;
+    auto framePage = NKWebKit::Make<NKWebKit::Page>();
+    frame->page = framePage.Get();
+    Require(!WKFrameIsMainFrame(ref));
+    framePage->mainFrame = frame;
     Require(!WKFrameCanProvideSource(ref));
     Require(!WKFrameIsDisplayingMarkupDocument(ref));
     Require(!WKFrameIsDisplayingStandaloneImageDocument(ref));
     Require(WKFrameIsMainFrame(ref));
     Require(!WKFrameIsFrameSet(ref));
 
-    frame->isMainFrame = false;
+    frame->page = nullptr;
     frame->isFrameSet = true;
     Require(!WKFrameCanProvideSource(ref));
     Require(!WKFrameIsDisplayingMarkupDocument(ref));
@@ -3474,30 +3522,26 @@ static void TestFrame() {
     Require(WKGetTypeID(unreachUrlRef) == WKURLGetTypeID());
     WKRelease(unreachUrlRef);
 
-    Require(WKFrameGetMainResourceData(ref) == nullptr);
     Require(WKFrameGetPage(ref) == nullptr);
-    Require(WKFrameGetWebArchive(ref) == nullptr);
-    Require(!frame->isStopped);
     WKFrameStopLoading(ref);
-    Require(frame->isStopped);
 
-    auto dummyData = NKWebKit::Make<NKWebKit::Data>(std::vector<std::uint8_t>{1, 2, 3});
-    frame->mainResourceData = std::move(dummyData);
-    auto* mainData = WKFrameGetMainResourceData(ref);
-    Require(mainData != nullptr);
-    Require(WKGetTypeID(mainData) == WKDataGetTypeID());
+    auto* resourceUrl = WKURLCreateWithUTF8CString("https://example.test/a");
+    int emptyAnswers = 0;
+    const WKResultErrorFunction countEmpty = [](const void* result, const void* error, void* context) APS5_VABI {
+        Require(!result && !error);
+        ++*static_cast<int*>(context);
+    };
+    WKFrameGetMainResourceData(ref, countEmpty, &emptyAnswers);
+    WKFrameGetResourceData(ref, resourceUrl, countEmpty, &emptyAnswers);
+    WKFrameGetWebArchive(ref, countEmpty, &emptyAnswers);
+    Require(emptyAnswers == 3);
+    WKFrameGetMainResourceData(ref, nullptr, nullptr);
 
     auto dummyPage = NKWebKit::Make<NKWebKit::ObjectOf<NKWebKit::ObjectType::Page>>();
-    frame->page = std::move(dummyPage);
+    frame->page = dummyPage.Get();
     auto* page = WKFrameGetPage(ref);
     Require(page != nullptr);
     Require(WKGetTypeID(page) == WKPageGetTypeID());
-
-    auto dummyArchive = NKWebKit::Make<NKWebKit::Data>(std::vector<std::uint8_t>{4, 5, 6});
-    frame->webArchive = std::move(dummyArchive);
-    auto* archive = WKFrameGetWebArchive(ref);
-    Require(archive != nullptr);
-    Require(WKGetTypeID(archive) == WKDataGetTypeID());
 
     auto checkThrows = [](auto fn) {
         bool threw = false;
@@ -3518,6 +3562,9 @@ static void TestFrame() {
     checkThrows(WKFrameGetFrameLoadState);
     auto* htmlMime = WKStringCreateWithUTF8CString("text/html");
     Require(WKFrameCanShowMIMEType(ref, htmlMime));
+    auto* const pageOfFrame = std::exchange(frame->page, nullptr);
+    Require(!WKFrameCanShowMIMEType(ref, htmlMime));
+    frame->page = pageOfFrame;
     WKRelease(htmlMime);
 
     auto* pngMime = WKStringCreateWithUTF8CString("image/png");
@@ -3560,9 +3607,12 @@ static void TestFrame() {
     }
     Require(threwMime);
 
-    checkThrows(WKFrameGetMainResourceData);
+    checkThrows([](const void* missing) { WKFrameGetMainResourceData(missing, nullptr, nullptr); });
+    checkThrows([&](const void* missing) { WKFrameGetResourceData(missing, resourceUrl, nullptr, nullptr); });
+    checkThrows([&](const void* missing) { WKFrameGetResourceData(ref, missing, nullptr, nullptr); });
+    checkThrows([](const void* missing) { WKFrameGetWebArchive(missing, nullptr, nullptr); });
+    WKRelease(resourceUrl);
     checkThrows(WKFrameGetPage);
-    checkThrows(WKFrameGetWebArchive);
     checkThrows(WKFrameStopLoading);
 }
 
@@ -3782,12 +3832,120 @@ static void APS5_VABI RunLoopCallback2(void* ctx) {
     WKRunLoopStopMain();
 }
 
+static void APS5_VABI RunLoopStep(void* ctx) {
+    (*static_cast<std::function<void()>*>(ctx))();
+}
+
+static void ExpectReturn(const char* reason) {
+    std::fprintf(stderr, "libSceNKWebKit Base: %s; nothing after this line means that WKRunLoopRunMain hangs\n", reason);
+}
+
+static void TestRunLoopRounds() {
+    std::string order;
+    std::function<void()> later = [&] { order += 'l'; };
+    std::function<void()> stop = [&] {
+        order += 's';
+        WKRunLoopStopMain();
+        WKRunLoopCallOnMainThread(RunLoopStep, &later);
+    };
+    WKRunLoopCallOnMainThread(RunLoopStep, &stop);
+    WKRunLoopCallOnMainThread(RunLoopStep, &later);
+    WKRunLoopRunMain();
+    Require(order == "sl");
+
+    std::function<void()> nested = [&] {
+        order += 'n';
+        WKRunLoopCallOnMainThread(RunLoopStep, &stop);
+        WKRunLoopRunMain();
+        order += 'r';
+        WKRunLoopStopMain();
+    };
+    WKRunLoopCallOnMainThread(RunLoopStep, &nested);
+    WKRunLoopCallOnMainThread(RunLoopStep, &later);
+    WKRunLoopRunMain();
+    Require(order == "sllnlsr");
+    std::function<void()> stopOnly = [&] {
+        order += 'e';
+        WKRunLoopStopMain();
+    };
+    WKRunLoopCallOnMainThread(RunLoopStep, &stopOnly);
+    WKRunLoopRunMain();
+    Require(order == "sllnlsrle");
+
+    order.clear();
+    std::function<void()> nestedOnly = [&] {
+        order += 'n';
+        WKRunLoopRunMain();
+        order += 'r';
+    };
+    WKRunLoopCallOnMainThread(RunLoopStep, &nestedOnly);
+    WKRunLoopCallOnMainThread(RunLoopStep, &stopOnly);
+    WKRunLoopCallOnMainThread(RunLoopStep, &stopOnly);
+    std::function<void()> stopOuter = [&] {
+        order += 'o';
+        WKRunLoopCallOnMainThread(RunLoopStep, &stopOnly);
+    };
+    WKRunLoopCallOnMainThread(RunLoopStep, &stopOuter);
+    ExpectReturn("a nested run finds its stop already queued");
+    WKRunLoopRunMain();
+    Require(order == "neeore");
+
+    order.clear();
+    std::function<void()> fail = [] { throw std::runtime_error("task"); };
+    WKRunLoopCallOnMainThread(RunLoopStep, &fail);
+    WKRunLoopCallOnMainThread(RunLoopStep, &stop);
+    bool failed = false;
+    try {
+        WKRunLoopRunMain();
+    } catch (const std::runtime_error&) {
+        failed = true;
+    }
+    Require(failed && order.empty());
+    ExpectReturn("a task before this run failed and left a stop in the queue");
+    WKRunLoopRunMain();
+    Require(order == "s");
+    WKRunLoopCallOnMainThread(RunLoopStep, &stopOnly);
+    WKRunLoopRunMain();
+    Require(order == "sle");
+}
+
+static void TestRunLoopThreads() {
+    std::string order;
+    std::function<void()> task = [&] { order += 't'; };
+    std::function<void()> stop = [&] {
+        order += 's';
+        WKRunLoopStopMain();
+    };
+    const auto runOnAnotherThread = [] {
+        std::thread([] {
+            WKRunLoopInitializeMain();
+            NKWebKit::Tests::RunLoopOfThisThread();
+        }).join();
+    };
+    WKRunLoopCallOnMainThread(RunLoopStep, &task);
+    ExpectReturn("another thread runs its own run loop");
+    runOnAnotherThread();
+    Require(order.empty());
+    std::function<void()> during = [&] {
+        order += 'd';
+        WKRunLoopCallOnMainThread(RunLoopStep, &stop);
+        runOnAnotherThread();
+    };
+    WKRunLoopCallOnMainThread(RunLoopStep, &during);
+    WKRunLoopRunMain();
+    Require(order == "tds");
+
+    order.clear();
+    WKRunLoopCallOnMainThread(RunLoopStep, &task);
+    WKRunLoopInitializeMain();
+    WKRunLoopCallOnMainThread(RunLoopStep, &stop);
+    WKRunLoopRunMain();
+    Require(order == "ts");
+}
+
 static void TestRunLoop() {
     WKRunLoopInitializeMain();
     WKRunLoopStopMain();
-    WKRunLoopRunMain();
-
-    WKRunLoopInitializeMain();
     s_runLoopCallCount = 0;
     s_runLoopReceivedContext = nullptr;
 
@@ -3795,6 +3953,7 @@ static void TestRunLoop() {
 
     int testContext = 42;
     WKRunLoopCallOnMainThread(RunLoopCallback1, &testContext);
+    Require(s_runLoopCallCount == 0);
 
     WKRunLoopRunMain();
 
@@ -3812,6 +3971,8 @@ static void TestRunLoop() {
     backgroundThread.join();
 
     Require(s_runLoopCallCount == 11);
+    TestRunLoopRounds();
+    TestRunLoopThreads();
 }
 
 static void TestContext() {
@@ -4449,6 +4610,7 @@ static void TestView() {
 int main() {
     TestTypeIDs();
     TestRetainRelease();
+    TestRetainWhileDeleted();
     TestStrings();
     TestURL();
     TestArray();

@@ -42,8 +42,8 @@ constexpr std::uint32_t Width = 16;
 constexpr std::uint32_t Height = 16;
 constexpr std::uint32_t Extent = (Height << 16u) | Width;
 constexpr std::size_t TargetBytes = std::size_t{Width} * Height * 4u;
-constexpr std::size_t TargetsBytes = 3u * TargetBytes;
-constexpr std::size_t PositionsOffset = 0x1000;
+constexpr std::size_t TargetsBytes = 6u * TargetBytes;
+constexpr std::size_t PositionsOffset = 0x2000;
 constexpr std::size_t BlockBytes = 0x10000;
 constexpr std::uint8_t Kept = 0x40;
 constexpr std::uint32_t Format8888 = 10u;
@@ -63,7 +63,9 @@ alignas(256) constexpr std::array<std::uint32_t, 7> VertexCode{
 };
 alignas(256) constexpr std::array<std::uint32_t, 5> PixelCode{0x7e0002f2u, 0x7e020280u, 0xf800180fu, 0x00010100u, 0xbf810000u};
 alignas(256) constexpr std::array<std::array<float, 4>, 3> Positions{{{-1.0f, -1.0f, 0.5f, 1.0f}, {0.9f, -1.0f, 0.5f, 1.0f}, {-1.0f, 0.7f, 0.5f, 1.0f}}};
-alignas(256) constexpr std::array<std::uint32_t, 8> Records{3, 1, 0, 0, 3, 1, Clipped, 0};
+alignas(256) constexpr std::array<std::uint32_t, 12> Records{3, 1, 0, 0, 3, 1, Clipped, 0, 3, 1, 0, 0};
+alignas(4) constexpr std::array<std::uint32_t, 2> RecordCounts{1, 2};
+std::array<std::vector<std::uint32_t>, 3> MultiDraws;
 
 class LowBlock {
 public:
@@ -127,7 +129,7 @@ void Append(std::vector<std::uint32_t>& commands, std::uint32_t opcode, std::ini
     commands.insert(commands.end(), payload);
 }
 
-std::vector<std::uint32_t> DrawThree(const LowBlock& block) {
+std::vector<std::uint32_t> DrawSix(const LowBlock& block) {
     const auto vertex = reinterpret_cast<std::uintptr_t>(VertexCode.data());
     const auto pixel = reinterpret_cast<std::uintptr_t>(PixelCode.data());
     const auto records = reinterpret_cast<std::uintptr_t>(Records.data());
@@ -173,6 +175,20 @@ std::vector<std::uint32_t> DrawThree(const LowBlock& block) {
     Append(commands, 0x24, {0, DepthLocation, 0, 2});
     target(2, 0);
     Append(commands, 0x24, {16, DepthLocation, 0, 2});
+    const auto callMultiDraw = [&](std::size_t index) {
+        const auto called = reinterpret_cast<std::uintptr_t>(MultiDraws[index].data());
+        Append(commands, 0x3f, {static_cast<std::uint32_t>(called), static_cast<std::uint32_t>(called >> 32u), static_cast<std::uint32_t>(MultiDraws[index].size())});
+    };
+    MultiDraws = {};
+    Append(MultiDraws[0], 0x2c, {16, DepthLocation, 0, 2, 16, 2});
+    target(3, 0);
+    callMultiDraw(0);
+    for (std::size_t index = 0; index < RecordCounts.size(); ++index) {
+        const auto count = reinterpret_cast<std::uintptr_t>(&RecordCounts[index]);
+        Append(MultiDraws[1u + index], 0x9c, {16, DepthLocation, 0, 1u << 30u, 2, static_cast<std::uint32_t>(count), static_cast<std::uint32_t>(count >> 32u), 16, 2});
+        target(4u + index, 0);
+        callMultiDraw(1u + index);
+    }
     return commands;
 }
 
@@ -185,7 +201,7 @@ std::optional<std::size_t> RecordsSetTheDepthWord() {
     std::vector<std::uint8_t> bytes(TargetsBytes, Kept);
     AgcDriver::GuestMemory::Write(block.Address(), std::as_bytes(std::span(bytes)), 256);
     AgcDriver::GuestMemory::Write(block.At(PositionsOffset), std::as_bytes(std::span(Positions)), 16);
-    auto commands = DrawThree(block);
+    auto commands = DrawSix(block);
     Packet packet{commands.data(), static_cast<std::uint32_t>(commands.size()), 0, {}};
     Require(sceAgcDriverSubmitDcb(&packet) == 0, "the GCN draw submission failed");
     AgcDriverWaitIdle_nid_postfix();
@@ -200,6 +216,8 @@ std::optional<std::size_t> RecordsSetTheDepthWord() {
     }
     const auto clipped = covered(2);
     Require(clipped == 0, "the GCN indirect draw whose record sets a clipped depth in VS user data register 0x50 over a register value of 0 covered " + std::to_string(clipped) + " bytes, expected none");
+    for (const std::size_t target : {std::size_t{3}, std::size_t{5}}) Require(covered(target) == direct, "the PS4 multi-draw of a clipped and a visible record into target " + std::to_string(target) + " covered " + std::to_string(covered(target)) + " bytes, the direct draw covered " + std::to_string(direct));
+    Require(covered(4) == 0, "the PS4 multi-draw whose count in memory is 1 drew past its clipped first record and covered " + std::to_string(covered(4)) + " bytes, expected none");
     return direct;
 }
 

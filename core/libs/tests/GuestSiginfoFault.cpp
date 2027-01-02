@@ -2,19 +2,19 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/general/AsmMacros.hpp"
 #include "prx/libkernel/include/Api.hpp"
+#include "prx/libkernel/File/include/File.hpp"
+#include "prx/libkernel/File/include/FileFlags.hpp"
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#ifdef _WIN32
-#include "prx/libkernel/File/include/File.hpp"
-#include "prx/libkernel/File/include/FileFlags.hpp"
-#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#ifdef _WIN32
 #include <windows.h>
 #else
 #include <sys/mman.h>
@@ -76,7 +76,9 @@ static void RequireFailed(const char* expression, const char* file, int line) {
 #define Require(...) do { if (!(__VA_ARGS__)) RequireFailed(#__VA_ARGS__, __FILE__, __LINE__); } while (false)
 
 static constexpr int GuestSigfpe = 8;
+static constexpr int GuestSigbus = 10;
 static constexpr int GuestSigsegv = 11;
+static constexpr int SaResethand = 0x4;
 static constexpr int SaNodefer = 0x10;
 static constexpr int SaSiginfo = 0x40;
 static constexpr std::int32_t SegvMaperr = 1;
@@ -249,7 +251,6 @@ static void TestReadNoAccess() {
     Require(calls.load() == 1);
 }
 
-#ifdef _WIN32
 static void TestReadPastEndOfFile() {
     constexpr std::size_t guestPage = 0x4000;
     const auto path = std::filesystem::path("anyps5-siginfo-past-end-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".bin");
@@ -272,7 +273,6 @@ static void TestReadPastEndOfFile() {
     Require(sceKernelClose(fd) == 0);
     Require(std::filesystem::remove(path));
 }
-#endif
 
 static void TestContextMask() {
     std::uint32_t original[4]{};
@@ -332,6 +332,131 @@ static void RaiseSimdFault() {
     asm volatile("ldmxcsr %0\n\txorpd %%xmm0, %%xmm0\n\tdivsd %%xmm0, %%xmm0" : : "m"(mxcsr) : "xmm0");
 }
 
+static int StatusOfChild(void (*body)()) {
+    const pid_t child = fork();
+    Require(child >= 0);
+    if (child == 0) {
+        const rlimit limit{1, 1};
+        setrlimit(RLIMIT_CORE, &limit);
+        body();
+        _exit(0);
+    }
+    int status = 0;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(ChildTimeoutSeconds);
+    pid_t waited = 0;
+    while ((waited = waitpid(child, &status, WNOHANG)) == 0 && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    if (waited == 0) {
+        kill(child, SIGKILL);
+        waitpid(child, &status, 0);
+    }
+    Require(waited == child);
+    return status;
+}
+
+static int pastEndFile = -1;
+static std::uintptr_t pastEndAddress = 0;
+static constexpr std::size_t PastEndGuestPage = 0x4000;
+
+static void MapPastEnd() {
+    pastEndFile = memfd_create("anyps5-plain-past-end", 0);
+    Require(pastEndFile >= 0 && ftruncate(pastEndFile, 4) == 0);
+    void* mapped = mmap_nid_postfix(nullptr, PastEndGuestPage * 2, 3, 0x1, pastEndFile, 0);
+    Require(mapped != reinterpret_cast<void*>(static_cast<std::uintptr_t>(-1)));
+    pastEndAddress = reinterpret_cast<std::uintptr_t>(mapped) + PastEndGuestPage + 0x10;
+}
+
+static void APS5_VABI PlainSegvHandler(int signum) {
+    calls.fetch_add(1);
+    Require(signum == GuestSigsegv);
+    Require(ftruncate(pastEndFile, PastEndGuestPage * 2) == 0);
+}
+
+static void APS5_VABI UnexpectedBusHandler(int, void*, void*) {
+    std::abort();
+}
+
+static void InstallPlainSegv(int flags) {
+    GuestSigaction action{};
+    action.handler = reinterpret_cast<std::uintptr_t>(&PlainSegvHandler);
+    action.flags = flags;
+    Require(sigaction_nid_postfix(GuestSigsegv, &action, nullptr) == 0);
+}
+
+static void ReadPastEndOnce() {
+    calls.store(0);
+    Require(ftruncate(pastEndFile, 4) == 0);
+    Require(SiginfoTestRead(pastEndAddress) == 0);
+    Require(calls.load() == 1);
+}
+
+static void CopyInPastEnd() {
+    calls.store(0);
+    Require(ftruncate(pastEndFile, 4) == 0);
+    Require(setitimer_nid_postfix(0, reinterpret_cast<const GuestItimerval*>(pastEndAddress), nullptr) == -1);
+    Require(*__error_nid_postfix() == 14);
+    Require(calls.load() == 0);
+}
+
+static void TestPlainHandlerPastEndOfFile() {
+    const auto passes = [](void (*body)()) {
+        const int status = StatusOfChild(body);
+        Require(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    };
+    const auto terminates = [](void (*body)()) {
+        const int status = StatusOfChild(body);
+        Require(WIFSIGNALED(status) && WTERMSIG(status) == SIGBUS);
+    };
+    passes([] {
+        MapPastEnd();
+        InstallPlainSegv(0);
+        ReadPastEndOnce();
+        ReadPastEndOnce();
+        CopyInPastEnd();
+        ReadPastEndOnce();
+    });
+    passes([] {
+        MapPastEnd();
+        CopyInPastEnd();
+        InstallPlainSegv(0);
+        CopyInPastEnd();
+        ReadPastEndOnce();
+    });
+    passes([] {
+        MapPastEnd();
+        InstallPlainSegv(0);
+        Install(GuestSigbus, reinterpret_cast<std::uintptr_t>(&UnexpectedBusHandler));
+        ReadPastEndOnce();
+        CopyInPastEnd();
+    });
+    passes([] {
+        MapPastEnd();
+        Install(GuestSigbus, reinterpret_cast<std::uintptr_t>(&UnexpectedBusHandler));
+        InstallPlainSegv(0);
+        ReadPastEndOnce();
+        CopyInPastEnd();
+    });
+    passes([] {
+        InstallPlainSegv(0);
+        Install(GuestSigsegv, reinterpret_cast<std::uintptr_t>(&SiginfoHandler));
+        TestUnmappedRead();
+        TestReadPastEndOfFile();
+    });
+    terminates([] {
+        MapPastEnd();
+        InstallPlainSegv(SaResethand);
+        ReadPastEndOnce();
+        Require(ftruncate(pastEndFile, 4) == 0);
+        SiginfoTestRead(pastEndAddress);
+    });
+    terminates([] {
+        MapPastEnd();
+        InstallPlainSegv(0);
+        std::uint32_t segv[4]{SignalBit(GuestSigsegv), 0, 0, 0};
+        Require(sigprocmask_nid_postfix(GuestSigblock, segv, nullptr) == 0);
+        SiginfoTestRead(pastEndAddress);
+    });
+}
+
 static void RequireDefaultFloatingPointTermination(bool segvFirst, void (*raise)()) {
     const pid_t child = fork();
     Require(child >= 0);
@@ -370,15 +495,14 @@ static void TestFloatingPointFaultsTerminate() {
 int main() {
 #ifdef __linux__
     TestFloatingPointFaultsTerminate();
+    TestPlainHandlerPastEndOfFile();
 #endif
     Install(GuestSigsegv, reinterpret_cast<std::uintptr_t>(&SiginfoHandler));
     TestUnmappedRead();
     TestWriteToReadOnly();
     TestWriteToUntouchedReadOnly();
     TestReadNoAccess();
-#ifdef _WIN32
     TestReadPastEndOfFile();
-#endif
     TestContextMask();
     TestIntegerDivide();
     GuestSigaction reset{};

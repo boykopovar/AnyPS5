@@ -167,13 +167,13 @@ bool hostLocalTime(std::time_t seconds, std::tm& local) {
     return converted;
 }
 
-std::int64_t localOffsetSeconds(std::uint64_t utcTick) {
+std::int64_t localOffsetSeconds(std::int64_t utcTick) {
     std::int32_t guestMinutesEast = 0;
     std::int32_t guestDaylightMinutes = 0;
     if (StoredGuestTimezone_nid_no_patch(&guestMinutesEast, &guestDaylightMinutes))
         return (static_cast<std::int64_t>(guestMinutesEast) + guestDaylightMinutes) * 60;
     constexpr std::int64_t GREGORIAN_CYCLE_SECONDS = 146097LL * 86400;
-    const auto elapsed = std::chrono::microseconds{static_cast<std::int64_t>(utcTick) - static_cast<std::int64_t>(UNIX_EPOCH_TICK)};
+    const auto elapsed = std::chrono::microseconds{utcTick - static_cast<std::int64_t>(UNIX_EPOCH_TICK)};
     auto seconds = static_cast<std::time_t>(std::chrono::floor<std::chrono::seconds>(elapsed).count());
     std::tm local{};
     if (!hostLocalTime(seconds, local)) {
@@ -235,6 +235,47 @@ int formatTick(const RtcTick* guestUtc, RtcTick& utc) {
         return 0;
     }
     return readGuest(guestUtc, utc) ? 0 : SCE_RTC_ERROR_INVALID_POINTER;
+}
+
+void readFormatTickOrFault(const RtcTick* guestUtc, RtcTick& utc, const char* function) {
+    if (!guestUtc) {
+        utc.tick = currentTick();
+        return;
+    }
+    if (!readGuest(guestUtc, utc)) GuestFault_nid_no_patch(function);
+}
+
+int formatRfc3339(char* dateTime, const RtcTick& source, int timeZoneMinutes, const char* function) {
+    if (timeZoneMinutes < -1439 || timeZoneMinutes > 1439) return SCE_RTC_ERROR_INVALID_VALUE;
+    const auto shift = static_cast<std::int64_t>(timeZoneMinutes) * TICKS_PER_MINUTE;
+    if (rangeChecked() && (shift < 0 ? source.tick < static_cast<std::uint64_t>(-shift) : source.tick > std::numeric_limits<std::uint64_t>::max() - static_cast<std::uint64_t>(shift))) return SCE_RTC_ERROR_INVALID_VALUE;
+    const RtcTick local{source.tick + static_cast<std::uint64_t>(shift)};
+    const RtcDateTime time = fromTick(local.tick);
+    if (time.year < 1 || time.year > 9999) return SCE_RTC_ERROR_INVALID_YEAR;
+    char text[32];
+    int written = std::snprintf(text, 23, "%04u-%02u-%02uT%02u:%02u:%02u.%02u", time.year, time.month, time.day, time.hour, time.minute, time.second, time.microsecond / 10000);
+    if (timeZoneMinutes == 0) {
+        std::snprintf(text + written, 2, "Z");
+    } else {
+        const int offset = timeZoneMinutes < 0 ? -timeZoneMinutes : timeZoneMinutes;
+        std::snprintf(text + written, 7, "%c%02d:%02d", timeZoneMinutes < 0 ? '-' : '+', offset / 60, offset % 60);
+    }
+    if (!writeGuest(dateTime, text, std::strlen(text) + 1)) GuestFault_nid_no_patch(function);
+    return 0;
+}
+
+int formatRfc2822(char* dateTime, const RtcTick& source, int timeZoneMinutes, const char* function) {
+    if (timeZoneMinutes < -1439 || timeZoneMinutes > 1439) return SCE_RTC_ERROR_INVALID_VALUE;
+    const RtcTick local{source.tick + static_cast<std::uint64_t>(static_cast<std::int64_t>(timeZoneMinutes) * TICKS_PER_MINUTE)};
+    const RtcDateTime time = fromTick(local.tick);
+    if (static_cast<std::int64_t>(local.tick) >= 0 && (time.year < 1 || time.year > 9999)) return SCE_RTC_ERROR_INVALID_YEAR;
+    if (static_cast<std::int64_t>(source.tick) < 0 || static_cast<std::int64_t>(local.tick) < 0) return SCE_RTC_ERROR_INVALID_VALUE;
+    const int offset = timeZoneMinutes < 0 ? -timeZoneMinutes : timeZoneMinutes;
+    char text[32];
+    std::snprintf(text, sizeof(text), "%s, %02u %s %04u %02u:%02u:%02u %c%02d%02d", WEEKDAY_NAMES[(daysFromCivil(time.year, time.month, time.day) + 1) % 7], time.day,
+        MONTH_NAMES[time.month - 1], time.year, time.hour, time.minute, time.second, timeZoneMinutes < 0 ? '-' : '+', offset / 60, offset % 60);
+    if (!writeGuest(dateTime, text, std::strlen(text) + 1)) GuestFault_nid_no_patch(function);
+    return 0;
 }
 
 int addTicks(RtcTick* dst, const RtcTick* src, std::int64_t count, std::int64_t unit) {
@@ -404,7 +445,7 @@ bool parseZoneName(const char* cursor, std::int64_t& offsetMinutes) {
 
 bool parseZone(const char* cursor, std::int64_t& offsetMinutes) {
     offsetMinutes = 0;
-    if (*cursor == 0) return true;
+    if (*cursor == 0) return cursor[1] == 'T';
     if (*cursor == '+' || *cursor == '-') {
         const std::int64_t sign = *cursor++ == '-' ? -1 : 1;
         int hours = 0, minutes = 0;
@@ -552,7 +593,7 @@ int APS5_VABI sceRtcGetCurrentClockLocalTime(RtcDateTime* time) {
     if (utc.tick > MAX_TICK) return SCE_RTC_ERROR_INVALID_VALUE;
     if (const int result = addTicks(&local, &utc, localOffsetSeconds(utc.tick), TICKS_PER_SECOND); result != 0) return result;
     const RtcDateTime converted = fromTick(local.tick);
-    if (!writeGuest(time, &converted, sizeof(converted))) return SCE_RTC_ERROR_INVALID_POINTER;
+    if (!writeGuest(time, &converted, sizeof(converted))) GuestFault_nid_no_patch(__func__);
     return 0;
 }
 
@@ -575,11 +616,12 @@ int APS5_VABI sceRtcConvertLocalTimeToUtc(const RtcTick* local_time, RtcTick* ut
     RtcTick source{};
     if (!readGuest(local_time, source)) return SCE_RTC_ERROR_INVALID_POINTER;
     if (source.tick > MAX_TICK) return SCE_RTC_ERROR_INVALID_VALUE;
-    RtcTick estimate{};
-    if (const int result = addTicks(&estimate, &source, -localOffsetSeconds(source.tick), TICKS_PER_SECOND); result != 0) return result;
-    const std::int64_t offset = localOffsetSeconds(estimate.tick);
-    RtcTick converted{};
-    if (const int result = addTicks(&converted, &source, -offset, TICKS_PER_SECOND); result != 0) return result;
+    const auto local = static_cast<std::int64_t>(source.tick);
+    const std::int64_t estimate = local - localOffsetSeconds(local) * TICKS_PER_SECOND;
+    if (estimate > static_cast<std::int64_t>(MAX_TICK)) return SCE_RTC_ERROR_INVALID_VALUE;
+    const std::int64_t tick = local - localOffsetSeconds(estimate) * TICKS_PER_SECOND;
+    if (tick > static_cast<std::int64_t>(MAX_TICK)) return SCE_RTC_ERROR_INVALID_VALUE;
+    const RtcTick converted{static_cast<std::uint64_t>(tick)};
     return writeGuest(utc, &converted, sizeof(converted)) ? 0 : SCE_RTC_ERROR_INVALID_POINTER;
 }
 
@@ -678,54 +720,32 @@ int APS5_VABI sceRtcSetDosTime(RtcDateTime* time, uint32_t dos_time) {
 int APS5_VABI sceRtcFormatRFC3339(char* dateTime, const RtcTick* utc, int timeZoneMinutes) {
     if (!dateTime) return SCE_RTC_ERROR_INVALID_POINTER;
     RtcTick source{};
-    if (const int result = formatTick(utc, source); result != 0) return result;
-    if (timeZoneMinutes < -1439 || timeZoneMinutes > 1439) return SCE_RTC_ERROR_INVALID_VALUE;
-    const auto shift = static_cast<std::int64_t>(timeZoneMinutes) * TICKS_PER_MINUTE;
-    if (rangeChecked() && (shift < 0 ? source.tick < static_cast<std::uint64_t>(-shift) : source.tick > std::numeric_limits<std::uint64_t>::max() - static_cast<std::uint64_t>(shift))) return SCE_RTC_ERROR_INVALID_VALUE;
-    const RtcTick local{source.tick + static_cast<std::uint64_t>(shift)};
-    const RtcDateTime time = fromTick(local.tick);
-    if (time.year < 1 || time.year > 9999) return SCE_RTC_ERROR_INVALID_YEAR;
-    char text[32];
-    int written = std::snprintf(text, 23, "%04u-%02u-%02uT%02u:%02u:%02u.%02u", time.year, time.month, time.day, time.hour, time.minute, time.second, time.microsecond / 10000);
-    if (timeZoneMinutes == 0) {
-        std::snprintf(text + written, 2, "Z");
-    } else {
-        const int offset = timeZoneMinutes < 0 ? -timeZoneMinutes : timeZoneMinutes;
-        std::snprintf(text + written, 7, "%c%02d:%02d", timeZoneMinutes < 0 ? '-' : '+', offset / 60, offset % 60);
-    }
-    return writeGuest(dateTime, text, std::strlen(text) + 1) ? 0 : SCE_RTC_ERROR_INVALID_POINTER;
+    readFormatTickOrFault(utc, source, __func__);
+    return formatRfc3339(dateTime, source, timeZoneMinutes, __func__);
 }
 
 int APS5_VABI sceRtcFormatRFC3339LocalTime(char* dateTime, const RtcTick* utc) {
     if (!dateTime) return SCE_RTC_ERROR_INVALID_POINTER;
     RtcTick source{};
-    if (const int result = formatTick(utc, source); result != 0) return result;
+    readFormatTickOrFault(utc, source, __func__);
     if (source.tick > MAX_TICK) return SCE_RTC_ERROR_INVALID_VALUE;
-    return sceRtcFormatRFC3339(dateTime, &source, localOffsetMinutes(source));
+    return formatRfc3339(dateTime, source, localOffsetMinutes(source), __func__);
 }
 
 int APS5_VABI sceRtcFormatRFC2822(char* dateTime, const RtcTick* utc, int timeZoneMinutes) {
     if (!dateTime) return SCE_RTC_ERROR_INVALID_POINTER;
-    RtcTick source{};
-    if (const int result = formatTick(utc, source); result != 0) return result;
     if (timeZoneMinutes < -1439 || timeZoneMinutes > 1439) return SCE_RTC_ERROR_INVALID_VALUE;
-    const RtcTick local{source.tick + static_cast<std::uint64_t>(static_cast<std::int64_t>(timeZoneMinutes) * TICKS_PER_MINUTE)};
-    const RtcDateTime time = fromTick(local.tick);
-    if (static_cast<std::int64_t>(local.tick) >= 0 && (time.year < 1 || time.year > 9999)) return SCE_RTC_ERROR_INVALID_YEAR;
-    if (static_cast<std::int64_t>(source.tick) < 0 || static_cast<std::int64_t>(local.tick) < 0) return SCE_RTC_ERROR_INVALID_VALUE;
-    const int offset = timeZoneMinutes < 0 ? -timeZoneMinutes : timeZoneMinutes;
-    char text[32];
-    std::snprintf(text, sizeof(text), "%s, %02u %s %04u %02u:%02u:%02u %c%02d%02d", WEEKDAY_NAMES[(daysFromCivil(time.year, time.month, time.day) + 1) % 7], time.day,
-        MONTH_NAMES[time.month - 1], time.year, time.hour, time.minute, time.second, timeZoneMinutes < 0 ? '-' : '+', offset / 60, offset % 60);
-    return writeGuest(dateTime, text, std::strlen(text) + 1) ? 0 : SCE_RTC_ERROR_INVALID_POINTER;
+    RtcTick source{};
+    readFormatTickOrFault(utc, source, __func__);
+    return formatRfc2822(dateTime, source, timeZoneMinutes, __func__);
 }
 
 int APS5_VABI sceRtcFormatRFC2822LocalTime(char* dateTime, const RtcTick* utc) {
     if (!dateTime) return SCE_RTC_ERROR_INVALID_POINTER;
     RtcTick source{};
-    if (const int result = formatTick(utc, source); result != 0) return result;
+    readFormatTickOrFault(utc, source, __func__);
     if (source.tick > MAX_TICK) return SCE_RTC_ERROR_INVALID_VALUE;
-    return sceRtcFormatRFC2822(dateTime, &source, localOffsetMinutes(source));
+    return formatRfc2822(dateTime, source, localOffsetMinutes(source), __func__);
 }
 
 int APS5_VABI sceRtcParseRFC3339(RtcTick* utc, const char* date_time) {
@@ -739,6 +759,9 @@ int APS5_VABI sceRtcParseDateTime(RtcTick* utc, const char* date_time) {
     if (!utc || !date_time) return SCE_RTC_ERROR_INVALID_POINTER;
     std::string text;
     if (const int result = readGuestString(date_time, text); result != 0) return result;
+    char afterTerminator = 0;
+    readGuest(date_time + text.size() + 1, afterTerminator);
+    text.append({'\0', afterTerminator});
     const char* cursor = text.c_str();
     while (*cursor == ' ' || *cursor == '\t') ++cursor;
     if (isDigit(*cursor)) return parseRfc3339(utc, cursor);
@@ -804,7 +827,7 @@ int APS5_VABI sceRtcCompareTick(const RtcTick* first, const RtcTick* second) {
     if (!first || !second) return SCE_RTC_ERROR_INVALID_POINTER;
     RtcTick left{};
     RtcTick right{};
-    if (!readGuest(first, left) || !readGuest(second, right)) return SCE_RTC_ERROR_INVALID_POINTER;
+    if (!readGuest(first, left) || !readGuest(second, right)) GuestFault_nid_no_patch(__func__);
     if (left.tick < right.tick) return -1;
     return left.tick > right.tick ? 1 : 0;
 }

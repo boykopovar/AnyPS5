@@ -6,9 +6,7 @@
 
 # libc
 
-## change [sceLibcMspaceReallocalign]
-
-- [sceLibcMspaceReallocalign](../../../core/libs/prx/libc/src/Mspace.cpp) (libSceLibcInternal, in libc) takes `(heap, block, alignment, size)`, matching console `libSceLibcInternal.sprx` (SDK 4.5x `J03950001` `0x13880`). A null block goes to the routine `sceLibcMspaceMemalign` uses, from the internal routine at `0x12390`. Measured on PS5 FW 13.60 payload: a null block with alignment 4096 and size 100 gives a 4096-aligned block; alignment 0 or 3 succeeds and alignment 100 gives a 128 byte aligned block (raised to >= 32, then next power of 2); alignment >= 2^63 returns null leaving block and `errno` untouched; size 0 returns a block (reusing if suitable) instead of freeing. Aligned, large-enough blocks stay in place without shrinking trailing bytes as console does.
+## remove [sceLibcMspaceReallocalign]
 
 ## change [getifaddrs]
 
@@ -32,7 +30,7 @@
 
 ## change [Color comparison descriptor forms]
 
-- [Color comparison descriptor forms](../../../core/shader/recompiler/Optimization/src/ResourceMaterializer.cpp): for float-sampleable formats in GFX10 codes 1–77, `image_sample_c*` returns 0 for all comparison functions except codes 7 (`16_UNORM`) and 22 (`32_FLOAT`), which use native comparison. Split measured with point sampling on RDNA2 (`gfx1031`, `gfx1036`) and point/bilinear on RDNA3 (`gfx1100`); PS5 `gfx1013` unverified. On `gfx1036`, cube comparisons of codes 1/7/22/56 across 8 functions and array comparisons of all 25 codes over never/always/greater match this split (1 and 56 return 0 across all 8 functions on `2D_ARRAY`). Codes 128–130 (8-bit sRGB) also return 0 on `gfx1035` (references `-0.5..1.5`, texels `0..255`). Scaled, integer, and converted-sampling formats remain unsupported (tested hardware also returns 0); anisotropic comparison is unmeasured.
+- [Color comparison descriptor forms](../../../core/shader/recompiler/Optimization/src/ResourceMaterializer.cpp): for float-sampleable formats in GFX10 codes 1–77, `image_sample_c*` returns 0 for all comparison functions except codes 7 (`16_UNORM`) and 22 (`32_FLOAT`), which use native comparison. Split measured with point sampling on RDNA2 (`gfx1031`, `gfx1036`) and point/bilinear on RDNA3 (`gfx1100`); PS5 `gfx1013` unverified. On `gfx1036`, cube comparisons of codes 1/7/22/56 across 8 functions and array comparisons of all 25 codes over never/always/greater match this split (1 and 56 return 0 across all 8 functions on `2D_ARRAY`). Codes 128–130 (8-bit sRGB) also return 0 on `gfx1035` (references `-0.5..1.5`, texels `0..255`). Scaled, integer and converted formats, sampler states and DST_SEL constants are under Color comparison sampling.
 
 ## change [64-bit image atomics]
 

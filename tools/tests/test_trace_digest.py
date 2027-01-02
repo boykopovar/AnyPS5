@@ -73,6 +73,23 @@ class FrameDiagnosticTests(unittest.TestCase):
         self.assertEqual(result["hitches"], [{"first": 5, "last": 6, "at_ms": 0, "frames": 2,
                                              "peak_ms": 14, "excess_ms": 6}])
 
+    def test_total_hitch_excess_is_independent_of_top_limit(self):
+        frames = [(0, 0, 12000, 1), (1, 16000, 24000, 2), (2, 28000, 43000, 3)]
+        results = [trace_digest.hitch_runs(frames, 10, top) for top in (0, 1, 2)]
+        for result, top in zip(results, (0, 1, 2)):
+            with self.subTest(top=top):
+                self.assertEqual((result["over_budget"], result["runs"], result["total_excess_ms"]),
+                                 (2, 2, 7))
+                self.assertEqual(len(result["hitches"]), top)
+        self.assertEqual(results[1]["hitches"][0]["excess_ms"], 5)
+
+        batches = {"gaps": [], "negative_gaps": [], "matched": 0, "negative": 0,
+                   "cpu_only": 0, "gpu_only": 0, "ambiguous": 0, "gpu_finished_before_cpu": 0}
+        report = {"budget_ms": 10, "frames": 3, **results[0], "phases": [], "concurrency": [],
+                  "waits": [], "batches": batches}
+        self.assertIn("2 of 3 frames over budget in 2 runs, 7.000 ms total excess.",
+                      trace_digest.diagnostic_markdown(report))
+
     def test_fractional_timestamps_at_the_frame_budget(self):
         trace = trace_digest.Trace([dict(ph="i", name="present", ts=t, args=dict(present=i))
                                     for i, t in enumerate([16101.014, 32768.014, 49435.015])] +
@@ -161,6 +178,22 @@ class FrameDiagnosticTests(unittest.TestCase):
         self.assertFalse(full["negative_gaps"][1]["gpu_finished_before_cpu"])
         counts = trace_digest.batch_delays(trace, trace.frames(None), 0)
         self.assertEqual((counts["gaps"], counts["negative_gaps"], counts["negative"]), ([], [], 273))
+
+    def test_fractional_batch_ends_at_exact_boundaries(self):
+        trace = trace_digest.Trace([{"ph": "M", "tid": 3, "name": "thread_name", "args": {"name": "gpu"}},
+                                    dict(ph="i", name="present", ts=0),
+                                    dict(ph="i", name="present", ts=16666.667),
+                                    dict(ph="i", name="present window end", ts=33000),
+                                    dict(complete(1, "record", 9900.2, 100.1), args={"batch": 1}),
+                                    dict(complete(3, "batch", 10000.3, 100), args={"batch": 1}),
+                                    dict(complete(1, "record", 16566.567, 100.1), args={"batch": 2}),
+                                    dict(complete(3, "batch", 16666.667, 100), args={"batch": 2}),
+                                    dict(complete(3, "batch", 19900.9, 100.2), args={"batch": 3}),
+                                    dict(complete(1, "record", 20001.1, 100), args={"batch": 3})])
+        result = trace_digest.batch_delays(trace, trace.frames(None), 3)
+        self.assertEqual({row["batch"]: (row["gap_ms"], row["frame_shift"]) for row in result["gaps"]},
+                         {1: (0, 0), 2: (0, 0)})
+        self.assertEqual((result["negative"], result["gpu_finished_before_cpu"]), (1, 1))
 
     def test_frame_shift_at_present_and_capture_end(self):
         trace = trace_digest.Trace([*EVENTS, {"ph": "M", "tid": 3, "name": "thread_name", "args": {"name": "gpu"}}])
@@ -357,6 +390,47 @@ class GpuOccupancyTests(unittest.TestCase):
         self.assertEqual((classes["timed_presents"], classes["timed_presents_estimated"]), (1, False))
         self.assertEqual(classes["classes"], [{"name": "draw", "ranges": 3, "ms": 6.0, "ms_per_timed_present": 6.0}])
         self.assertIn("- draw x3 6.00", trace_digest.markdown(result).splitlines())
+
+    def test_gpu_classes_exclude_program_timing_ranges(self):
+        for program in ("program 0x1234", "program draw 0x1234", "program drawset 0x1234"):
+            with self.subTest(program=program):
+                events = [{"name": "thread_name", "ph": "M", "tid": 1, "args": {"name": "gpu"}},
+                          {"name": "present", "ph": "i", "ts": 0, "args": {"first_batch": 1}},
+                          {"name": "present", "ph": "i", "ts": 10000, "args": {"first_batch": 2}},
+                          {"name": "present window end", "ph": "i", "ts": 20000},
+                          dict(complete(1, "batch", 0, 4000), args={"batch": 1}),
+                          dict(complete(1, program, 500, 2000), args={"batch": 1}),
+                          dict(complete(1, "batch", 10000, 2000), args={"batch": 2}),
+                          dict(complete(1, program, 10000, 1000), args={"batch": 2})]
+                self.assertNotIn("gpu_classes", trace_digest.digest(trace_digest.Trace(events)))
+                events.append(dict(complete(1, "draw", 0, 3000), args={"batch": 1}))
+                result = trace_digest.digest(trace_digest.Trace(events))
+                classes = result["gpu_classes"]
+                self.assertEqual((classes["timed_batches"], classes["untimed_batches"]), (1, 1))
+                self.assertEqual((classes["timed_batch_ms"], classes["untimed_batch_ms"]), (4.0, 2.0))
+                self.assertEqual(classes["classes"], [{"name": "draw", "ranges": 1, "ms": 3.0, "ms_per_timed_present": 3.0}])
+                self.assertIn({"name": program, "ms": 2.0}, result["largest_gpu_batches"][0]["gpu_ranges"])
+                self.assertIn({"name": program, "ms": 1.5}, result["top_slices_ms_per_frame"])
+                self.assertIn("- draw x1 3.00", trace_digest.markdown(result).splitlines())
+
+    def test_gpu_classes_estimate_when_frame_marks_are_incomplete(self):
+        for missing in range(3):
+            with self.subTest(missing=missing):
+                events = [{"name": "thread_name", "ph": "M", "tid": 1, "args": {"name": "gpu"}},
+                          {"name": "present window end", "ph": "i", "ts": 30000}]
+                for index in range(3):
+                    args = {"present": index + 1}
+                    if index != missing:
+                        args["first_batch"] = index + 1
+                    events.append({"name": "present", "ph": "i", "ts": index * 10000, "args": args})
+                    for name in ("batch", "draw"):
+                        events.append(dict(complete(1, name, index * 10000, 2000), args={"batch": index + 1}))
+                result = trace_digest.digest(trace_digest.Trace(events))
+                classes = result["gpu_classes"]
+                self.assertTrue(classes["timed_presents_estimated"])
+                self.assertEqual(classes["timed_presents"], 3.0)
+                self.assertEqual(classes["classes"][0]["ms_per_timed_present"], 2.0)
+                self.assertIn("about 3.0 presents", trace_digest.markdown(result))
 
     def test_first_batch_must_be_a_positive_integer(self):
         for value in (0, -1, True, "4", 1.5):
@@ -715,6 +789,27 @@ class TraceDigestTests(unittest.TestCase):
                 self.assertNotIn("Traceback", result.stderr)
                 self.assertEqual(result.stdout, "")
 
+    def test_cli_rejects_invalid_summary_transfer_bytes(self):
+        summary = self.trace.with_name("aps5-summary.jsonl")
+        invalid = [(dict(SUMMARY, transfer_bytes=value), "transfer_bytes must map") for value in (None, "x", [], {"total": "1"}, {"staging_copy_in": -1})]
+        invalid.append((dict(SUMMARY, transfer_bytes={"bus_copy": 1}), "unknown reasons: 'bus_copy'"))
+        invalid.append((dict(SUMMARY, transfer_bytes={"staging_copy_in": 1, "total": 2}), "total must equal"))
+        invalid.append((dict(SUMMARY, transfer_bytes={"total": 1}), "total must equal"))
+        invalid.append((dict(SUMMARY, transfer_bytes={"staging_copy_in": 1}), "transfer_bytes has no total"))
+        invalid.append((dict(SUMMARY, transfer_bytes={}), "transfer_bytes has no total"))
+        invalid.append((dict(SUMMARY, transfer_bytes={"staging_copy_in": 10 ** 400}), "transfer_bytes must map"))
+        cases = [(record, message, output) for record, message in invalid for output in ([], ["--json"])]
+        cases.append((dict(SUMMARY, presents="4", transfer_bytes={"total": 0}), "presents must be", []))
+        for index, (record, message, output) in enumerate(cases):
+            with self.subTest(case=index, output=output):
+                summary.write_text(json.dumps(record) + "\n", encoding="utf-8")
+                result = subprocess.run([sys.executable, trace_digest.__file__, str(self.trace), *output],
+                                        capture_output=True, text=True, encoding="utf-8", timeout=20)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn(message, result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertEqual(result.stdout, "")
+
     def test_cli_rejects_invalid_summary_records_without_partial_output(self):
         summary = self.trace.with_name("aps5-summary.jsonl")
         explicit = summary.with_name("explicit-\u03a9.jsonl")
@@ -825,6 +920,21 @@ class TraceDigestTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             trace_digest.validate_interval(first)
 
+    def test_owned_storage_interval_counts_are_separate(self):
+        first = interval_line(0.0, 30.0, 20.0, 5.0)
+        old = interval_line(30.0, 60.0, 20.0, 5.0)
+        first["owned_draw_counts"] = {"OwnedDraw.reused": 2}
+        first["owned_storage_counts"] = {"OwnedStorage.reused": 5}
+        trace_digest.validate_interval(first)
+        result = trace_digest.digest_intervals([first, old])
+        self.assertEqual(result["intervals"][0]["owned_storage_counts"], {"OwnedStorage.reused": 5})
+        text = trace_digest.markdown_intervals(result)
+        self.assertIn("OwnedStorage.reused", text)
+        self.assertIn("| 2 | - |", text)
+        first["owned_storage_counts"] = {"bad": -1}
+        with self.assertRaises(ValueError):
+            trace_digest.validate_interval(first)
+
     def test_submits_and_gpu_write_waits_are_digested_per_present(self):
         rates = {"label_deadline": 60.0, "batch_cap": 15.0, "guest_wait": 3.0, "end_of_submission": 1.0, "open_work": 0.5, "other": 0.5, "total": 80.0}
         first = interval_line(0.0, 30.0, 20.0, 5.0, submits={"other": 50}, submits_per_present=rates,
@@ -869,6 +979,34 @@ class TraceDigestTests(unittest.TestCase):
         plain = trace_digest.markdown(trace_digest.digest(trace_digest.Trace(events), summary=dict(SUMMARY)))
         self.assertNotIn("Submits", plain)
         self.assertNotIn("waits for GPU writes", plain)
+
+    def test_transfer_bytes_interval_rates_are_shown_by_reason(self):
+        first = interval_line(0.0, 30.0, 20.0, 5.0)
+        second = interval_line(30.0, 60.0, 20.0, 5.0)
+        moved = dict.fromkeys(trace_digest.TRANSFER_REASONS, 0)
+        moved.update(staging_copy_in=1800 * 2 * trace_digest.MIB, detile_upload=1800 * trace_digest.MIB // 2, buffer_write_back=300)
+        moved["total"] = sum(moved.values())
+        first["transfer_bytes"] = moved
+        for line in (first, second):
+            trace_digest.validate_interval(line)
+        result = trace_digest.digest_intervals([first, second])
+        self.assertEqual(result["intervals"][0]["transfer_bytes"], moved)
+        self.assertAlmostEqual(result["intervals"][0]["transfer_mib_per_present"]["staging_copy_in"], 2.0)
+        self.assertIsNone(result["intervals"][1]["transfer_mib_per_present"])
+        text = trace_digest.markdown_intervals(result)
+        self.assertIn("| # | moved MiB per present | staging_copy_in | buffer_write_back | detile_upload |", text)
+        self.assertIn("| 1 | 2.50 | 2.00 | 0.00 | 0.50 |", text)
+        self.assertIn("| 2 | - | - | - | - |", text)
+        self.assertNotIn("moved MiB per present", trace_digest.markdown_intervals(trace_digest.digest_intervals([second])))
+        first["transfer_bytes"] = {"staging_copy_in": -1}
+        with self.assertRaises(ValueError):
+            trace_digest.validate_interval(first)
+
+    def test_window_summary_reports_bytes_moved_per_present(self):
+        summary = dict(SUMMARY, presents=4, transfer_bytes={"staging_copy_in": 4 * trace_digest.MIB, "host_import_bound": 2 * trace_digest.MIB, "total": 6 * trace_digest.MIB})
+        text = trace_digest.markdown(trace_digest.digest(trace_digest.Trace(EVENTS), summary))
+        self.assertIn("Bytes moved 1.50 MiB per present (staging_copy_in 1.00, host_import_bound 0.50)", text)
+        self.assertNotIn("Bytes moved", trace_digest.markdown(trace_digest.digest(trace_digest.Trace(EVENTS), SUMMARY)))
 
     def test_empty_summary_jsonl_files_remain_valid(self):
         path = self.trace.with_name("aps5-summary.jsonl")
@@ -1222,6 +1360,24 @@ class TraceDigestTests(unittest.TestCase):
         self.assertEqual(result.stdout, "")
         self.assertIn(str(summary), result.stderr)
         self.assertIn(self.trace.name, result.stderr)
+
+    def test_cli_rejects_a_summary_whose_window_disagrees_with_the_trace(self):
+        summaries = Path(self.directory.name) / "aps5-summary.jsonl"
+        command = [sys.executable, trace_digest.__file__, str(self.trace), "--json"]
+        for marker, ms, code in [(None, 35.0, 0), (40000.5, 40.0, 0), (40000.5, 40.001, 0),
+                                 (40000.5, 39.999, 2), (40000.5, 35.0, 2)]:
+            with self.subTest(marker=marker, ms=ms):
+                events = EVENTS if marker is None else EVENTS + [{"name": "present window end", "ph": "i", "ts": marker}]
+                with gzip.open(self.trace, "wt", encoding="utf-8") as handle:
+                    json.dump({"traceEvents": events}, handle)
+                summaries.write_text(json.dumps(dict(SUMMARY, window=dict(SUMMARY["window"], ms=ms))) + "\n", encoding="utf-8")
+                for extra in ([], ["--summary", str(summaries)], ["--budget-ms", "16"]):
+                    result = subprocess.run(command + extra, capture_output=True, text=True, timeout=10)
+                    self.assertEqual(result.returncode, code, result.stderr)
+                    if code:
+                        self.assertEqual(result.stdout, "")
+                        self.assertIn(str(summaries), result.stderr)
+                        self.assertIn(self.trace.name, result.stderr)
 
     def test_frames_end_at_the_window(self):
         result = self.result()
@@ -1908,7 +2064,7 @@ class IntervalDigestTests(unittest.TestCase):
             self.assertEqual(trace_digest.main([str(self.path)]), 0)
         text = output.getvalue()
         self.assertIn("**4 intervals**, 0.000 to 120.500 s, 7200 presents", text)
-        self.assertIn("| 2 | 30.000-60.500 (dropped) | 1800 | 16.6 | 18.0 | 40.0 | 45.0 | 10.0 | 50 % | Driver.Packet 7.0 |", text)
+        self.assertIn("| 2 | 30.000-60.500 (dropped) | 1800 | 16.6 | 18.0 | 40.0 | 45.0 | 10.0 | queue worker 0x0 50 % | Driver.Packet 7.0 |", text)
         self.assertIn("p99 ms  +@.+  0-40.0", text)
         self.assertIn("changed at interval 4", text)
         output = io.StringIO()
@@ -1954,7 +2110,7 @@ class IntervalDigestTests(unittest.TestCase):
                 self.assertEqual(len(rows), 3)
                 self.assertTrue(all(line.count("|") == 11 for line in rows), rows)
                 cells = [cell.strip() for cell in rows[2].split("|")[1:-1]]
-                self.assertEqual(cells, ["1", "0.000-30.000", "1800", "16.6", "18.0", "20.0", "25.0", "5.0", "50 %", escaped + " 7.5"])
+                self.assertEqual(cells, ["1", "0.000-30.000", "1800", "16.6", "18.0", "20.0", "25.0", "5.0", "queue worker 0x0 50 %", escaped + " 7.5"])
 
     def test_interval_identity_cannot_create_markdown_sections(self):
         line = interval_line(0.0, 30.0, 20.0, 5.0)
@@ -2044,6 +2200,20 @@ class IntervalSchemaTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, r"summary\.jsonl:4:"):
                     trace_digest.load_intervals(self.path)
 
+    def test_interval_drop_details(self):
+        for details in ({"trace_dropped_threads": {"worker": {"events_lost": 7}}},
+                        {"trace_dropped_threads": {"gpu": {"totals_full": True}}},
+                        {"owned_draw_counts": {"OwnedDraw.unbound": 2}},
+                        {"owned_storage_counts": {"OwnedStorage.unbound": 1}}):
+            with self.subTest(details=details):
+                record = interval_line(0, 1, 20, 1, trace_dropped=False, **details)
+                self.write(record)
+                with self.assertRaisesRegex(ValueError, r"summary\.jsonl:4: .*disagrees? with trace_dropped"):
+                    trace_digest.load_intervals(self.path)
+                record["trace_dropped"] = True
+                self.write(record)
+                self.assertEqual(trace_digest.load_intervals(self.path), [record])
+
     def test_invalid_submits_and_gpu_write_waits_are_rejected(self):
         baseline = interval_line(0, 1, 20, 1)
         changes = [("submits_per_present", value) for value in ([], {}, {"other": 1.0}, {"total": -1.0}, {"total": True}, {"total": "2"})]
@@ -2054,6 +2224,28 @@ class IntervalSchemaTests(unittest.TestCase):
                 self.write({**baseline, field: value})
                 with self.assertRaisesRegex(ValueError, r"summary\.jsonl:4:"):
                     trace_digest.load_intervals(self.path)
+
+    def test_transfer_bytes_end_at_the_recorder_counter_range(self):
+        largest = 2 ** 64 - 1
+        line = interval_line(0, 1, 20, 1, transfer_bytes={"staging_copy_in": largest, "total": largest})
+        trace_digest.validate_interval(line)
+        trace_digest.markdown_intervals(trace_digest.digest_intervals([line]))
+        for value in (2 ** 64, 10 ** 400):
+            with self.subTest(bits=value.bit_length()):
+                with self.assertRaisesRegex(ValueError, "transfer_bytes must map names to integers from 0 to 18446744073709551615"):
+                    trace_digest.validate_interval(interval_line(0, 1, 20, 1, transfer_bytes={"staging_copy_in": value}))
+
+    def test_unknown_transfer_reasons_are_escaped_in_the_error(self):
+        with self.assertRaises(ValueError) as caught:
+            trace_digest.validate_interval(interval_line(0, 1, 20, 1, transfer_bytes={"\x1b[2Jbus\n": 1, "other": 1}))
+        self.assertEqual(str(caught.exception), r"transfer_bytes has unknown reasons: '\x1b[2Jbus\n', 'other'")
+
+    def test_transfer_bytes_without_total_are_rejected(self):
+        for transfers in ({"staging_copy_in": 1}, dict.fromkeys(trace_digest.TRANSFER_REASONS, 0), {}):
+            with self.subTest(transfers=transfers):
+                with self.assertRaises(ValueError) as caught:
+                    trace_digest.validate_interval(interval_line(0, 1, 20, 1, transfer_bytes=transfers))
+                self.assertEqual(str(caught.exception), "transfer_bytes has no total")
 
     def test_invalid_percentile_values_are_rejected(self):
         for field in ("p50", "p90", "p99", "max"):
@@ -2417,8 +2609,8 @@ class CpuTimeDigestTests(unittest.TestCase):
         lines = text.splitlines()
         self.assertIn("| # | seconds | presents | p50 | p90 | p99 | max | GPU busy | CPU | busiest worker | largest phase |", lines)
         self.assertIn("|---|---|---|---|---|---|---|---|---|---|---|", lines)
-        self.assertIn("| 1 | 0.000-30.000 | 1800 | 16.6 | 18.0 | 20.0 | 25.0 | 5.0 | 12.2 | 50 % | Driver.Packet 7.0 |", lines)
-        self.assertIn("| 3 | 60.000-90.000 | 1800 | 16.6 | 18.0 | 20.0 | 25.0 | 5.0 | - | 50 % | Driver.Packet 7.0 |", lines)
+        self.assertIn("| 1 | 0.000-30.000 | 1800 | 16.6 | 18.0 | 20.0 | 25.0 | 5.0 | 12.2 | queue worker 0x0 50 % | Driver.Packet 7.0 |", lines)
+        self.assertIn("| 3 | 60.000-90.000 | 1800 | 16.6 | 18.0 | 20.0 | 25.0 | 5.0 | - | queue worker 0x0 50 % | Driver.Packet 7.0 |", lines)
         table = lines.index("**Thread CPU** (ms per present)")
         self.assertEqual(lines[table + 2:table + 7], ["| # | presenter | queue worker 0x0 | shader prepare |", "|---|---|---|---|",
                                                       "| 1 | 0.5 | 3.0 | 3.0 |", "| 2 | 1.0 | - | - |", "| 3 | - | - | - |"])

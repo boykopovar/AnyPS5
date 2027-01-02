@@ -22,7 +22,7 @@ env:
 jobs:
   windows-msys2:
     runs-on: windows-latest
-    timeout-minutes: 90
+    timeout-minutes: 150
     defaults:
       run:
         shell: bash
@@ -144,7 +144,8 @@ jobs:
       - shell: cmd
         working-directory: build
         run: ctest --output-on-failure --timeout 120 --parallel 4 --output-log ctest.log --output-junit ctest.xml --no-tests=error
-      - run: python tools/check_skips.py build/ctest.xml --job windows
+      - if: ${{ !cancelled() && hashFiles('build/ctest.xml') != '' }}
+        run: python tools/check_skips.py build/ctest.xml --job windows
       - name: Report tests slower than 30 s
         if: ${{ !cancelled() }}
         run: |

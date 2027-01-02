@@ -3,6 +3,7 @@
 
 #include <vulkan/vulkan.h>
 #include <cstdint>
+#include <string_view>
 
 namespace AgcDriver {
 
@@ -21,7 +22,15 @@ inline bool LdsLockFencesRequired(VkDriverId driver) {
     return driver == VK_DRIVER_ID_MOLTENVK;
 }
 
-inline bool DeviceAtomicWorkgroupMemoryBarriersRequired(VkDriverId driver) {
+inline bool LdsAtomicLaneOrderRequired(VkDriverId driver) {
+    return driver == VK_DRIVER_ID_MOLTENVK;
+}
+
+inline bool DeviceAtomicWorkgroupMemoryBarriersRequired(VkDriverId driver, std::string_view driverInfo) {
+    return driver == VK_DRIVER_ID_AMD_PROPRIETARY && driverInfo.find("LLPC") == std::string_view::npos;
+}
+
+inline bool CoherentLoopLoadBarriersRequired(VkDriverId driver) {
     return driver == VK_DRIVER_ID_AMD_PROPRIETARY;
 }
 

@@ -18,7 +18,18 @@
 #include <unistd.h>
 #endif
 
-constexpr std::size_t testPageSize = 4096;
+std::size_t HostPageSize() {
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    return info.dwPageSize;
+#else
+    const long size = sysconf(_SC_PAGESIZE);
+    return size > 0 ? static_cast<std::size_t>(size) : 4096;
+#endif
+}
+
+const std::size_t testPageSize = HostPageSize();
 
 void* AllocatePage(bool readable) {
 #ifdef _WIN32
@@ -76,7 +87,8 @@ static void SetEnvironment(const char* name, const std::string& value) {
 
 namespace {
 
-constexpr int errorInvalidHandle = static_cast<int>(0x80260503);
+constexpr int errorInvalidHandle = static_cast<int>(0x80268001);
+constexpr int errorPortAlreadyDestroyed = static_cast<int>(0x80268009);
 constexpr std::uint32_t formatStereoFloat = 2u << 8;
 constexpr AudioOut2PortHandle portSentinel = 0x6B6B;
 
@@ -125,7 +137,7 @@ void DestroyedContextIsInvalid() {
     AudioOut2PortHandle port = 0;
     Require(CreatePort(context, &port) == 0, "a port was not created on a live context");
     Require(sceAudioOut2ContextDestroy(context) == 0, "a live context was not destroyed");
-    Require(sceAudioOut2PortDestroy(port) == errorInvalidHandle, "a port outlived its destroyed context");
+    Require(sceAudioOut2PortDestroy(port) == errorPortAlreadyDestroyed, "a port outlived its destroyed context");
     RequireInvalidContext(context);
 }
 
@@ -136,8 +148,52 @@ void UncreatedContextIsInvalid() {
     RequireInvalidContext(reinterpret_cast<AudioOut2ContextHandle>(&notAContext));
     std::uint32_t level = 99;
     std::uint32_t available = 99;
-    Require(sceAudioOut2ContextGetQueueLevel(live, &level, &available) == 0 && level + available == 1, "a live context lost its queue level");
+    Require(sceAudioOut2ContextGetQueueLevel(live, &level, &available) == 0 && level + available == 2, "a live context lost its queue level");
     Require(sceAudioOut2ContextDestroy(live) == 0, "a live context was not destroyed");
+}
+
+void ContextZeroTakesPushAndAdvance() {
+    const auto context = CreateContext();
+    Require(sceAudioOut2ContextPush(0, 0) == 0, "context 0 did not take a non-blocking push");
+    Require(sceAudioOut2ContextPush(0, 1) == 0, "context 0 did not take a blocking push");
+    Require(sceAudioOut2ContextAdvance(0) == 0, "context 0 did not advance");
+    std::uint32_t level = 99;
+    std::uint32_t available = 99;
+    Require(sceAudioOut2ContextGetQueueLevel(context, &level, &available) == 0 && level == 0 && available == 2, "a context-0 push or advance changed a live context");
+    Require(sceAudioOut2ContextGetQueueLevel(0, &level, &available) == errorInvalidHandle, "context 0 reported a queue level");
+    Require(sceAudioOut2LoContextGetQueueLevel(0, nullptr, nullptr) == errorInvalidHandle, "the low-latency queue level accepted context 0");
+    Require(sceAudioOut2ContextDestroy(0) == errorInvalidHandle, "context 0 was destroyed");
+    Require(sceAudioOut2LoContextDestroy(0) == errorInvalidHandle, "context 0 was destroyed through the low-latency call");
+    Require(sceAudioOut2ContextSetAttributes(0, nullptr, 0) == errorInvalidHandle, "context 0 took a null attribute list");
+    Require(sceAudioOut2LoContextPush(0, 0) == errorInvalidHandle, "the low-latency push accepted context 0");
+    Require(sceAudioOut2LoContextPush(0, 1) == errorInvalidHandle, "the low-latency blocking push accepted context 0");
+    Require(sceAudioOut2LoContextAdvance(0) == errorInvalidHandle, "the low-latency advance accepted context 0");
+    for (const AudioOut2ContextHandle handle : {AudioOut2ContextHandle{1}, static_cast<AudioOut2ContextHandle>(-1)}) {
+        level = 77;
+        available = 78;
+        Require(sceAudioOut2ContextGetQueueLevel(handle, &level, &available) == errorInvalidHandle, "an invalid context reported a queue level");
+        Require(level == 77 && available == 78, "a refused queue level query wrote its outputs");
+        Require(sceAudioOut2ContextPush(handle, 0) == errorInvalidHandle, "an invalid context took a non-blocking push");
+        Require(sceAudioOut2ContextPush(handle, 1) == errorInvalidHandle, "an invalid context took a blocking push");
+        Require(sceAudioOut2ContextAdvance(handle) == errorInvalidHandle, "an invalid context advanced");
+        Require(sceAudioOut2ContextDestroy(handle) == errorInvalidHandle, "an invalid context was destroyed");
+        Require(sceAudioOut2ContextSetAttributes(handle, nullptr, 0) == errorInvalidHandle, "an invalid context took attributes");
+        Require(sceAudioOut2LoContextPush(handle, 0) == errorInvalidHandle, "the low-latency push accepted an invalid context");
+        Require(sceAudioOut2LoContextAdvance(handle) == errorInvalidHandle, "the low-latency advance accepted an invalid context");
+    }
+    Require(sceAudioOut2ContextDestroy(context) == 0, "the context created for the context-0 checks was not destroyed");
+}
+
+void QueueLevelRequiresAnOutput() {
+    const auto context = CreateContext();
+    std::uint32_t level = 77;
+    std::uint32_t available = 78;
+    Require(sceAudioOut2ContextGetQueueLevel(context, &level, nullptr) == 0 && level == 0, "the level alone was not returned");
+    Require(sceAudioOut2ContextGetQueueLevel(context, nullptr, &available) == 0 && available == 2, "the available count alone was not returned");
+    Require(sceAudioOut2ContextGetQueueLevel(context, nullptr, nullptr) == static_cast<int>(0x80268001), "a queue query with no outputs was accepted");
+    Require(sceAudioOut2LoContextGetQueueLevel(context, nullptr, nullptr) == 0, "the low-latency query lost its optional outputs");
+    Require(sceAudioOut2ContextDestroy(context) == 0, "the queue-query context was not destroyed");
+    Require(sceAudioOut2ContextGetQueueLevel(context, nullptr, nullptr) == errorInvalidHandle, "outputs were checked before the context");
 }
 
 void QueueLevelRejectsUnwritableOutputs() {
@@ -152,7 +208,7 @@ void QueueLevelRejectsUnwritableOutputs() {
     Require(level <= 1 && errno == 73, "a failed available-queue copy lost the first output or changed errno");
     Require(sceAudioOut2LoContextGetQueueLevel(context, invalidOutput, nullptr) == static_cast<int>(0x80260502), "the low-latency wrapper accepted an unwritable queue-level output");
     Require(errno == 73, "the low-latency wrapper changed errno");
-    Require(sceAudioOut2ContextGetQueueLevel(context, &level, &available) == 0 && level + available == 1, "a valid queue query failed after rejected outputs");
+    Require(sceAudioOut2ContextGetQueueLevel(context, &level, &available) == 0 && level + available == 2, "a valid queue query failed after rejected outputs");
     Require(sceAudioOut2ContextDestroy(context) == 0, "the queue-query context was not destroyed");
 }
 
@@ -395,6 +451,22 @@ void PortCreateGuestPointers() {
     Require(sceAudioOut2ContextDestroy(context) == 0, "the context created for the refusals was not destroyed");
 }
 
+void RefusedPortCreationIssuesNoHandle() {
+    const auto context = CreateContext();
+    AudioOut2PortHandle first = 0;
+    Require(CreatePort(context, &first) == 0 && first != 0, "the port before the refusals was not created");
+    const AudioOut2PortHandle next = first + 1;
+    auto* const unwritable = reinterpret_cast<AudioOut2PortHandle*>(std::uintptr_t{0x10});
+    Require(CreatePort(context, unwritable) == static_cast<int>(0x80260502), "an unwritable port handle slot was accepted");
+    Require(sceAudioOut2PortDestroy(next) == errorInvalidHandle, "a handle that was never written counted as a destroyed port");
+    AudioOut2PortHandle second = 0;
+    Require(CreatePort(context, &second) == 0 && second == next, "the port after the refusal did not get the next handle");
+    Require(sceAudioOut2PortDestroy(second) == 0, "the port after the refusal was not destroyed");
+    Require(CreatePort(context, unwritable) == static_cast<int>(0x80260502), "an unwritable port handle slot was accepted for a free handle");
+    Require(sceAudioOut2PortDestroy(second) == errorPortAlreadyDestroyed, "a refused creation changed the answer for a destroyed port");
+    Require(sceAudioOut2ContextDestroy(context) == 0, "the context of the refused ports was not destroyed");
+}
+
 int main(int argc, char** argv) {
     const auto path = std::filesystem::temp_directory_path() / ("anyps5_audio_out2_context_handles-" + std::to_string(std::random_device{}()) + ".raw");
     std::filesystem::remove(path);
@@ -410,6 +482,7 @@ int main(int argc, char** argv) {
         ContextMemoryRejectsUnreadableParams(static_cast<int>(selector));
         return 0;
     }
+    RefusedPortCreationIssuesNoHandle();
     FirmwareExSignatures();
     ContextMemoryNullSize();
     ContextMemoryQuery();
@@ -418,7 +491,9 @@ int main(int argc, char** argv) {
     OversizedGrainIsRefused();
     BadGuestPointersAreRefused();
     UncreatedContextIsInvalid();
+    ContextZeroTakesPushAndAdvance();
     ContextAttributesNullList();
+    QueueLevelRequiresAnOutput();
     QueueLevelRejectsUnwritableOutputs();
     DestroyedContextIsInvalid();
     std::filesystem::remove(path);

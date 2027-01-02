@@ -4,7 +4,6 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <deque>
 #include <mutex>
 
@@ -69,8 +68,8 @@ int APS5_VABI sceAppMessagingTryGetEventFlag(std::uint64_t mask, std::uint64_t* 
     std::lock_guard lock(flagMutex);
     const std::uint64_t value = eventFlags & mask;
     const GuestArena::HostWrite guard(flags, sizeof(value));
-    if (!guard.Open() || !GuestWritable_nid_no_patch(flags, sizeof(value))) return AppMessagingNullPointer;
-    std::memcpy(flags, &value, sizeof(value));
+    if (!guard.Open() || !GuestWritable_nid_no_patch(flags, sizeof(value)) || !GuestCopyOut_nid_no_patch(flags, &value, sizeof(value)))
+        return AppMessagingNullPointer;
     if (clear) eventFlags &= ~value;
     return 0;
 }

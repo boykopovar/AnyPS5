@@ -15,6 +15,9 @@
 #include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
+#ifdef __APPLE__
+#include <sys/mman.h>
+#endif
 #include "GuestMemoryLifetimeSupport.hpp"
 #include <iterator>
 #include <limits>
@@ -67,7 +70,7 @@ std::byte* allocate(std::size_t size, bool gpu = true) {
     auto* bytes = static_cast<std::byte*>(GuestArena::GuestArenaAllocate_nid_postfix(size, 65536));
     check(bytes != nullptr, "guest allocation failed");
     GuestArena::GuestArenaCommit_nid_postfix(bytes, size, 0x04, size);
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
     GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(bytes, size);
 #endif
     GuestAllocations::Mutation mutation;
@@ -77,7 +80,7 @@ std::byte* allocate(std::size_t size, bool gpu = true) {
 
 void collectGroups(Replay& replay) {
     for (const auto& chunk : replay.reader.Chunks()) {
-        if (chunk.kind == FrameMemoryKind::Delta) replay.groups[chunk.group].push_back(&chunk);
+        if (chunk.kind == FrameMemoryKind::Delta) replay.addDelta(chunk);
     }
 }
 
@@ -111,7 +114,7 @@ void testMemoryOrder(const std::filesystem::path& directory) {
 }
 
 void testReusedMemory(const std::filesystem::path& directory) {
-#if defined(_WIN32) || defined(__linux__)
+#if defined(_WIN32) || defined(__linux__) || defined(__APPLE__)
     constexpr std::size_t Size = 2 * FrameCaptureWriter::BlockBytes;
     auto* bytes = allocate(Size);
     auto* cpu = allocate(FrameCaptureWriter::BlockBytes, false);
@@ -135,8 +138,48 @@ void testReusedMemory(const std::filesystem::path& directory) {
 #endif
 }
 
+void testUnreadRange(const std::filesystem::path& directory) {
+    constexpr std::size_t Page = 4096;
+    constexpr std::size_t Size = FrameCaptureWriter::BlockBytes;
+    constexpr std::uint32_t NoAccess = 0x01;
+    auto* const bytes = allocate(Size);
+    std::fill_n(bytes, Size, std::byte{0x7f});
+    std::uintptr_t base = 0;
+    std::size_t arenaSize = 0;
+    GuestArena::GuestArenaRange_nid_postfix(&base, &arenaSize);
+    const auto access = FrameRangeAccess::Readable | FrameRangeAccess::Writable | FrameRangeAccess::Gpu | FrameRangeAccess::GpuWritable;
+    const auto pages = [](std::size_t count, int value) { return std::vector<std::byte>(count * Page, static_cast<std::byte>(value)); };
+    FrameCaptureWriter writer(directory);
+    writer.WriteRange(address(bytes), 4 * Page, FrameRangeKind::Watched, ReadWrite, access);
+    writer.WriteRange(address(bytes + 4 * Page), 4 * Page, FrameRangeKind::Unwatched, NoAccess, access);
+    writer.WriteRange(address(bytes + 8 * Page), Size - 8 * Page, FrameRangeKind::Watched, ReadWrite, access);
+    writer.WriteSnapshot(address(bytes), pages(1, 0x11));
+    writer.WriteSnapshot(address(bytes + 8 * Page), pages(1, 0x12));
+    writer.WriteDelta(1, 0, address(bytes + 3 * Page), pages(2, 0x21));
+    writer.WriteDelta(2, 0, address(bytes + 4 * Page), pages(2, 0x22));
+    writer.WriteDelta(3, 0, address(bytes + 7 * Page), pages(2, 0x23));
+    writer.Finish("{\"arena_base\":" + std::to_string(base) + "}");
+    const FrameCaptureReader reader(directory);
+    const auto skipped = restoreMemory(reader);
+    check(skipped.bytes == 0, "a range the recorder could not read was skipped");
+    const auto starts = [&] {
+        constexpr std::array expected{0x11, 0, 0, 0, 0x21, 0x22, 0, 0x23, 0x12, 0, 0, 0, 0, 0, 0, 0};
+        for (std::size_t page = 0; page < expected.size(); ++page) {
+            if (!std::all_of(bytes + page * Page, bytes + (page + 1) * Page, [&](std::byte value) { return value == static_cast<std::byte>(expected[page]); })) return page;
+        }
+        return expected.size();
+    };
+    if (const auto wrong = starts(); wrong != Size / Page) throw std::runtime_error("page " + std::to_string(wrong) + " starts with " + std::to_string(static_cast<int>(bytes[wrong * Page])));
+    const auto contents = unreadContents(reader, skipped);
+    check(contents.unread == 4 * Page && contents.recorded == 3 * Page, "the memory the recorder could not read is not counted by what it recorded later");
+    auto since = watchBaseline(reader, skipped);
+    std::fill_n(bytes, Size, std::byte{0x3c});
+    static_cast<void>(resetMemory(reader, skipped, since, ResetFault::None, true));
+    if (const auto wrong = starts(); wrong != Size / Page) throw std::runtime_error("page " + std::to_string(wrong) + " starts the next pass with " + std::to_string(static_cast<int>(bytes[wrong * Page])));
+}
+
 void testSharedPage(const std::filesystem::path& directory) {
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
     constexpr std::size_t Page = 65536;
     auto* page = static_cast<std::byte*>(GuestArena::GuestArenaAllocate_nid_postfix(Page, Page));
     check(page != nullptr, "guest reservation failed");
@@ -513,10 +556,36 @@ void testWatchedExisting(const std::filesystem::path& directory) {
 #endif
 }
 
+void testWatchedRestore(const std::filesystem::path& directory) {
+#if defined(__linux__) || defined(__APPLE__)
+    constexpr std::size_t Size = 65536;
+    auto* page = static_cast<std::byte*>(GuestArena::GuestArenaAllocate_nid_postfix(Size, Size));
+    check(page != nullptr, "guest reservation failed");
+    GuestArena::GuestArenaRelease_nid_postfix(page, Size);
+    std::uintptr_t base = 0;
+    std::size_t arenaSize = 0;
+    GuestArena::GuestArenaRange_nid_postfix(&base, &arenaSize);
+    FrameCaptureWriter writer(directory);
+    writer.WriteRange(address(page), Size, FrameRangeKind::Watched, ReadWrite, FrameRangeAccess::Readable | FrameRangeAccess::Writable | FrameRangeAccess::Gpu);
+    writer.Finish("{\"arena_base\":" + std::to_string(base) + "}");
+    const FrameCaptureReader reader(directory);
+    const auto skipped = restoreMemory(reader);
+    check(skipped.bytes == 0, "a watched range was skipped");
+    check(GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(address(page), Size), "the replay did not put a watched range under the write watch");
+#else
+    static_cast<void>(directory);
+#endif
+}
+
 void testHostNeighbors(const std::filesystem::path& directory) {
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
     const auto page = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
-    void* mapped = mmap(nullptr, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+#ifdef __APPLE__
+    void* const hint = reinterpret_cast<void*>(0x400000000000ull);
+#else
+    void* const hint = nullptr;
+#endif
+    void* mapped = mmap(hint, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     check(mapped != MAP_FAILED, "host allocation failed");
     auto* occupied = static_cast<std::byte*>(mapped);
     auto* available = occupied + page;
@@ -1092,10 +1161,24 @@ void testMapperWindowAccessUpgrade(const std::filesystem::path& directory) {
             cpuBytes += chunk.bytes;
         }
         if (chunk.kind == FrameMemoryKind::Delta) {
-            check(chunk.address >= address(begin) && chunk.address + chunk.bytes <= address(begin + bytes), "delta includes a CPU-only neighbor");
+            const auto low = address(begin) & ~std::uint64_t{4095};
+            const auto high = (address(begin + bytes) + 4095) & ~std::uint64_t{4095};
+            const bool slice = chunk.address >= address(begin) && chunk.address + chunk.bytes <= address(begin + bytes);
+            const bool lowEdge = chunk.address >= low && chunk.address + chunk.bytes <= address(begin);
+            const bool highEdge = chunk.address >= address(begin + bytes) && chunk.address + chunk.bytes <= high;
+            check(slice || lowEdge || highEdge, "delta includes a CPU-only neighbor page the upgraded slice does not share");
         }
     }
     check(upgraded && cpuBytes == Size - bytes, "missing range metadata after the slice upgrade");
+    std::vector<std::byte> window(Size, std::byte{0x11});
+    for (const auto& chunk : reader.Chunks()) {
+        if (chunk.kind != FrameMemoryKind::Delta || chunk.address >= address(memory + Size) || chunk.address + chunk.bytes <= address(memory)) continue;
+        const auto first = std::max(chunk.address, address(memory));
+        const auto end = std::min(chunk.address + chunk.bytes, address(memory + Size));
+        const auto data = reader.Read(chunk);
+        std::copy_n(data.begin() + (first - chunk.address), end - first, window.begin() + (first - address(memory)));
+    }
+    check(std::equal(window.begin(), window.end(), memory), "the deltas do not replay the CPU stores to the slice and its CPU-only neighbors");
     std::vector<std::byte> replayed(bytes, std::byte{0x11});
     for (std::size_t suspend = 0; suspend < 2; ++suspend) {
         const auto group = groupBeforeSuspend(reader, suspend);
@@ -1359,6 +1442,59 @@ void testStoreAfterUnwatch(const std::filesystem::path& directory) {
     if (!failures.empty()) throw std::runtime_error(failures);
 }
 
+void testGpuStoreRestoredUnwatched(const std::filesystem::path& directory) {
+    constexpr std::size_t Page = 4096;
+    constexpr std::uint32_t Stored = 0x600dcafeu;
+    auto* block = allocate(1u << 20);
+    std::fill_n(block, 1u << 20, std::byte{0});
+    auto* commands = reinterpret_cast<std::uint32_t*>(block);
+    auto* page = block + 2 * FrameCaptureWriter::BlockBytes;
+    auto* label = reinterpret_cast<std::uint32_t*>(page);
+    AgcDriver::GuestMemory::Unwatch(address(page), Page);
+    check(!AgcDriver::GuestMemory::Watched(address(page), Page), "the page is in the write watch");
+    auto* recorder = AgcDriver::FrameRecorder::Active();
+    check(recorder != nullptr, "frame recorder is disabled");
+    recorder->FrameBoundary();
+    const std::array<std::uint32_t, 5> write{0xc0033700u, 0x00100200u, static_cast<std::uint32_t>(address(label)), static_cast<std::uint32_t>(address(label) >> 32u), Stored};
+    std::memcpy(commands, write.data(), sizeof(write));
+    Packet packet{commands, static_cast<std::uint32_t>(write.size()), 0, {}};
+    check(sceAgcDriverSubmitDcb(&packet) == 0, "the label write was not submitted");
+    AgcDriverWaitIdle_nid_postfix();
+    check(std::atomic_ref<std::uint32_t>(*label).load(std::memory_order_acquire) == Stored, "the queue did not write the label");
+    check(!AgcDriver::GuestMemory::Watched(address(page), Page), "the label write returned the page to the write watch");
+    std::atomic_ref<std::uint32_t>(*label).store(0, std::memory_order_release);
+    recorder->FrameBoundary();
+    const FrameCaptureReader reader(directory);
+    check(lastDeltaByte(reader, page) == std::byte{0}, "the capture lost the title's restore of the bytes it recorded before a queue's store, so the replayed store survives");
+}
+
+void testUnalignedUnwatchedRange(const std::filesystem::path& directory) {
+    constexpr std::size_t Block = FrameCaptureWriter::BlockBytes;
+    constexpr std::size_t Page = 4096;
+    auto* block = static_cast<std::byte*>(GuestArena::GuestArenaAllocate_nid_postfix(Block, Block));
+    check(block != nullptr, "guest reservation failed");
+    GuestArena::GuestArenaCommit_nid_postfix(block, Block, 0x04, Block);
+    std::fill_n(block, Block, std::byte{0});
+    AgcDriver::GuestMemory::Unwatch(address(block), Block);
+    check(!AgcDriver::GuestMemory::Watched(address(block), Block), "the range is write-watched");
+    auto* range = block + 32;
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(range, 3 * Page, true, true, false);
+    }
+    auto* recorder = AgcDriver::FrameRecorder::Active();
+    check(recorder != nullptr, "frame recorder is disabled");
+    recorder->FrameBoundary();
+    auto* head = block + 64;
+    auto* interior = block + Page + 8;
+    *head = std::byte{0x41};
+    *interior = std::byte{0x42};
+    recorder->FrameBoundary();
+    const FrameCaptureReader reader(directory);
+    check(lastDeltaByte(reader, head) == std::byte{0x41}, "the capture lost a store to the first page of a range that starts inside it");
+    check(lastDeltaByte(reader, interior) == std::byte{0x42}, "the capture lost a store to a whole page inside a range that starts inside a page");
+}
+
 std::byte* comparedRacePage = nullptr;
 
 void unwatchComparedRacePage() {
@@ -1389,6 +1525,47 @@ void testComparedUnwatchRace() {
     check(!AgcDriver::GuestMemory::Watched(address(comparedRacePage), Page), "the import left the page in the write watch");
     AgcDriver::GuestMemory::ChangedComparedPages(address(comparedRacePage), Page, changed);
     if (changed.empty()) throw std::runtime_error("the CPU store to a page that left the write watch while its compare entry was being checked was not reported");
+}
+
+void testComparedSharedPage() {
+    constexpr std::size_t Size = 1u << 20;
+    auto* bytes = allocate(Size);
+    std::fill_n(bytes, Size, std::byte{0});
+    auto* const page = bytes + 2 * FrameCaptureWriter::BlockBytes;
+    AgcDriver::GuestMemory::Unwatch(address(page), 4096);
+    check(!AgcDriver::GuestMemory::Watched(address(page), 4096), "the page is write-watched");
+    struct ComparedReset {
+        ~ComparedReset() { AgcDriver::GuestMemory::SetLeftWatchCompare(false); }
+    } reset;
+    AgcDriver::GuestMemory::SetLeftWatchCompare(true);
+    const std::span<std::byte> late(page + 64, 960);
+    const std::span<std::byte> early(page + 2048, 1024);
+    AgcDriver::GuestMemory::SeedComparedPages(address(late.data()), late);
+    AgcDriver::GuestMemory::SeedComparedPages(address(early.data()), early);
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> changed;
+    const auto unchanged = [&](std::span<std::byte> range, const char* when) {
+        AgcDriver::GuestMemory::ChangedComparedPages(address(range.data()), range.size(), changed);
+        if (!changed.empty()) throw std::runtime_error(std::string("an unchanged range of a shared page was reported ") + when);
+    };
+    unchanged(late, "after seeding");
+    early[8] = std::byte{0x41};
+    late[8] = std::byte{0x42};
+    AgcDriver::GuestMemory::ChangedComparedPages(address(early.data()), early.size(), changed);
+    check(!changed.empty(), "the store to the second range of a shared page was not reported");
+    AgcDriver::GuestMemory::UpdateComparedPages(address(early.data()), early);
+    AgcDriver::GuestMemory::ChangedComparedPages(address(late.data()), late.size(), changed);
+    if (changed.empty()) throw std::runtime_error("the store to a range made after its check was lost: recording the other range of the shared page took it into the compared copy");
+    AgcDriver::GuestMemory::UpdateComparedPages(address(late.data()), late);
+    unchanged(early, "after the other range was recorded");
+    unchanged(late, "after it was recorded");
+    auto* const whole = page + 4096;
+    AgcDriver::GuestMemory::Unwatch(address(whole), 4096);
+    AgcDriver::GuestMemory::SeedComparedPages(address(whole), std::span<const std::byte>(whole, 4096));
+    whole[8] = std::byte{0x43};
+    AgcDriver::GuestMemory::UpdateComparedPages(address(whole), std::span<const std::byte>(whole, 64));
+    whole[8] = std::byte{0};
+    AgcDriver::GuestMemory::ChangedComparedPages(address(whole), 4096, changed);
+    if (changed.empty()) throw std::runtime_error("a page recorded in part and then stored back to its seeded bytes was not reported, so the replay keeps the recorded part");
 }
 
 #ifdef _WIN32
@@ -1528,6 +1705,26 @@ constexpr std::size_t FilledBytes = 4096;
 std::atomic<std::byte*> pendingFill{nullptr};
 std::atomic<int> landedFills{0};
 
+struct DirectViews {
+    static constexpr std::size_t Bytes = 65536;
+    std::int64_t physical = -1;
+    void* first = nullptr;
+    void* second = nullptr;
+
+    void Map() {
+        check(sceKernelAllocateMainDirectMemory(Bytes, Bytes, 0, &physical) == 0, "could not allocate shared direct memory");
+        check(sceKernelMapDirectMemory(&first, Bytes, 0x33, 0, physical, Bytes) == 0, "could not map the first view");
+        check(sceKernelMapDirectMemory(&second, Bytes, 0x33, 0, physical, Bytes) == 0, "could not map the second view");
+        check(first != second, "the direct-memory views have the same guest address");
+    }
+
+    ~DirectViews() {
+        if (second != nullptr) sceKernelMunmap(address(second), Bytes);
+        if (first != nullptr) sceKernelMunmap(address(first), Bytes);
+        if (physical >= 0) sceKernelReleaseDirectMemory(physical, Bytes);
+    }
+};
+
 void landPendingFill(std::uint64_t begin, std::size_t bytes) {
     auto* const fill = pendingFill.load();
     if (fill == nullptr || begin >= address(fill) + FilledBytes || address(fill) >= begin + bytes) return;
@@ -1536,21 +1733,31 @@ void landPendingFill(std::uint64_t begin, std::size_t bytes) {
     ++landedFills;
 }
 
-void testGpuWriteBeforeDelta(const std::filesystem::path& directory) {
-    auto* bytes = allocate(FrameCaptureWriter::BlockBytes);
-    std::fill_n(bytes, FrameCaptureWriter::BlockBytes, std::byte{0x11});
-    auto* page = bytes + FilledBytes;
+void testGpuWriteBeforeDelta(const std::filesystem::path& directory, bool aliased, bool pace) {
+    DirectViews views;
+    if (aliased) views.Map();
+    auto* const bytes = aliased ? static_cast<std::byte*>(views.first) : allocate(FrameCaptureWriter::BlockBytes);
+    auto* const page = bytes + FilledBytes;
+    auto* const destination = aliased ? static_cast<std::byte*>(views.second) + FilledBytes : page;
+    std::fill_n(page, FilledBytes, std::byte{0x11});
+    check(*destination == std::byte{0x11}, "the delta view cannot see the initial contents");
     const std::vector<std::byte> cleared(FilledBytes);
     {
         FrameCaptureWriter writer(directory);
-        writer.WriteDelta(1, 0, address(page), cleared);
+        writer.WriteDelta(1, 0, address(destination), cleared);
         writer.Finish("{}");
     }
     const FrameCaptureReader reader(directory);
     Options options;
-    options.pace = false;
+    options.pace = pace;
     options.release = false;
+    options.strict = pace;
     Replay replay{options, reader};
+    replay.recording = true;
+    if (aliased) {
+        replay.aliases.Add(address(views.first), DirectViews::Bytes, address(views.first));
+        replay.aliases.Add(address(views.second), DirectViews::Bytes, address(views.first));
+    }
     collectGroups(replay);
     struct ActiveRecorder {
         std::unique_ptr<AgcDriver::Graphics::Recorder> recorder;
@@ -1575,37 +1782,309 @@ void testGpuWriteBeforeDelta(const std::filesystem::path& directory) {
     check(landedFills.load() == 1, "the GPU write pending over the page never landed, so the test did not exercise the replay's order");
     const auto stale = std::find_if(replayed.begin(), replayed.end(), [](std::byte value) { return value != std::byte{0}; });
     if (stale != replayed.end()) throw std::runtime_error("the replay restored a memory delta while a GPU write over its range was still pending, and the next read landed that write over it: the page holds byte " + std::to_string(static_cast<int>(*stale)) + ", not the 0 the capture recorded after the write");
+    if (aliased) {
+        constexpr std::size_t WordBytes = sizeof(std::uint32_t);
+        pendingFill = page;
+        replay.releaseStaged({{address(destination), std::vector<std::byte>(WordBytes)}});
+        AgcDriver::GuestMemory::ReadCommitted(address(page), replayed);
+        check(landedFills.load() == 2 && std::ranges::all_of(std::span(replayed).first(WordBytes), [](auto byte) { return byte == std::byte{0}; }),
+            "a pending write through the peer view overwrote the staged word");
+    }
 }
 
-void testVersionOneRefused(const std::filesystem::path& directory) {
+std::uint64_t snapshotPeer = 0;
+std::byte* snapshotSource = nullptr;
+
+void changeBackingBeforePeerRead(std::uint64_t begin, std::size_t bytes) {
+    if (begin <= snapshotPeer && snapshotPeer - begin < bytes) *snapshotSource = std::byte{0x22};
+}
+
+void testDirectMemoryAliasSnapshots(const std::filesystem::path& directory) {
+    DirectViews views;
+    views.Map();
+    auto* const first = static_cast<std::byte*>(views.first);
+    auto* const second = static_cast<std::byte*>(views.second);
+    *first = std::byte{0x11};
+    *second = std::byte{0x11};
+    snapshotSource = std::min(first, second, std::less<>{});
+    snapshotPeer = std::max(address(first), address(second));
+    AgcDriver::FrameRecorder::SetBeforeSnapshotForTest([] {
+        AgcDriver::GuestMemory::SetFlushHook(&changeBackingBeforePeerRead);
+    });
+    auto* const recorder = AgcDriver::FrameRecorder::Active();
+    check(recorder != nullptr, "frame recorder is disabled");
+    recorder->FrameBoundary();
+    AgcDriver::FrameRecorder::SetBeforeSnapshotForTest({});
+    AgcDriver::GuestMemory::SetFlushHook(nullptr);
+    recorder->FrameBoundary();
+
+    const FrameCaptureReader reader(directory);
+    for (const auto* view : {first, second}) {
+        const auto start = address(view);
+        const auto snapshot = std::ranges::find_if(reader.Chunks(), [&](const auto& chunk) {
+            return chunk.kind == FrameMemoryKind::Snapshot && chunk.address == start;
+        });
+        check(snapshot != reader.Chunks().end(), "an alias view has no snapshot");
+        check(reader.Read(*snapshot).front() == std::byte{0x22}, "an alias snapshot disagrees with the settled shared backing");
+    }
+}
+
+void testDirectMemoryAliasInspection(const std::filesystem::path& directory) {
+    constexpr std::uint64_t First = 0x20000, Second = 0x50000;
+    constexpr auto Access = FrameRangeAccess::Readable | FrameRangeAccess::Writable | FrameRangeAccess::Gpu | FrameRangeAccess::GpuWritable;
+    {
+        FrameCaptureWriter writer(directory);
+        writer.WriteRange(First, DirectViews::Bytes, FrameRangeKind::DirectAlias, ReadWrite, Access);
+        writer.WriteRange(Second - 1, 1, FrameRangeKind::Unwatched, ReadWrite, Access);
+        writer.WriteRange(Second, DirectViews::Bytes, FrameRangeKind::DirectAlias, ReadWrite, Access);
+        writer.WriteSnapshot(Second - 1, std::array{std::byte{0x77}});
+        writer.WriteSnapshot(First, std::array{std::byte{0x22}});
+        writer.WriteSnapshot(First + 1, std::array{std::byte{0x33}});
+        writer.WriteSnapshot(Second + 1, std::array{std::byte{0x55}});
+        writer.WriteDelta(1, 0, First, std::array{std::byte{1}, std::byte{2}, std::byte{3}});
+        writer.WriteDelta(2, 0, Second + 1, std::array{std::byte{4}, std::byte{5}});
+        writer.WriteDelta(3, 0, First + 2, std::array{std::byte{6}});
+        writer.Finish("{}");
+    }
+    const FrameCaptureReader reader(directory);
+    CapturedMemory memory(reader);
+    check(memory.Read(Second - 1, 3) == std::vector{std::byte{0x77}, std::byte{0x22}, std::byte{0x55}},
+        "offline inspection did not use both views' snapshots in record order");
+    for (const auto& chunk : reader.Chunks()) {
+        if (chunk.kind == FrameMemoryKind::Delta) {
+            const auto* record = &chunk;
+            memory.Apply(std::span(&record, 1));
+        }
+    }
+    check(memory.Read(First, 3) == std::vector{std::byte{1}, std::byte{4}, std::byte{6}},
+        "offline inspection did not apply alias deltas in record order");
+    check(memory.Read(Second - 1, 4) == std::vector{std::byte{0x77}, std::byte{1}, std::byte{4}, std::byte{6}},
+        "offline inspection did not apply a peer delta to the aliased part of a read");
+}
+
+void testDirectMemoryAliasDeltaOrder(const std::filesystem::path& directory) {
+    DirectViews views;
+    views.Map();
+    const auto first = address(views.first);
+    const auto second = address(views.second);
+    const std::array expected{std::byte{1}, std::byte{9}, std::byte{3}, std::byte{4}};
+    {
+        FrameCaptureWriter writer(directory);
+        writer.WriteDelta(1, 0, first, std::array{std::byte{1}, std::byte{2}, std::byte{3}, std::byte{4}});
+        writer.WriteDelta(1, 0, second + 1, std::array{std::byte{9}});
+        writer.Finish("{}");
+    }
+    const FrameCaptureReader reader(directory);
+    Options options;
+    options.pace = false;
+    Replay replay{options, reader};
+    replay.aliases.Add(first, DirectViews::Bytes, first);
+    replay.aliases.Add(second, DirectViews::Bytes, first);
+    collectGroups(replay);
+    replay.execute(memoryCall(1, 1));
+    check(std::ranges::equal(expected, std::span(static_cast<const std::byte*>(views.second), expected.size())),
+        "a deferred dword overwrote a later delta through its peer");
+}
+
+void testHeldLabelSeededAfterPendingWrite(const std::filesystem::path& directory) {
+    constexpr std::uint16_t Patch = 0x1234;
+    auto* bytes = allocate(FrameCaptureWriter::BlockBytes);
+    std::fill_n(bytes, FrameCaptureWriter::BlockBytes, std::byte{0x11});
+    auto* const label = reinterpret_cast<std::uint64_t*>(bytes);
+    auto* const high = bytes + sizeof(std::uint32_t);
+    {
+        FrameCaptureWriter writer(directory);
+        writer.WriteDelta(1, 0, address(label), std::as_bytes(std::span(&Patch, 1)));
+        writer.Finish("{}");
+    }
+    const FrameCaptureReader reader(directory);
+    Options options;
+    options.pace = false;
+    options.release = false;
+    Replay replay{options, reader};
+    collectGroups(replay);
+    struct ActiveRecorder {
+        std::unique_ptr<AgcDriver::Graphics::Recorder> recorder;
+        ~ActiveRecorder() {
+            AgcDriver::GuestMemory::SetFlushHook(nullptr);
+            pendingFill = nullptr;
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            recorder.reset();
+        }
+    } active{std::make_unique<AgcDriver::Graphics::Recorder>(mockContext())};
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        active.recorder->Activate();
+        active.recorder->NotePendingWrite(address(high), FilledBytes);
+    }
+    AgcDriver::GuestMemory::SetFlushHook(&landPendingFill);
+    pendingFill = high;
+    check(AgcDriver::Graphics::Recorder::SnapshotWriteOverlaps(address(high), sizeof(std::uint32_t)), "the GPU write is not pending in the driver's write snapshot");
+    check(!AgcDriver::Graphics::Recorder::SnapshotWriteOverlaps(address(label), sizeof(Patch)), "the GPU write pending over the label's high dword also covers the recorded bytes");
+    AgcDriver::AwaitedWait wait;
+    wait.address = address(label);
+    wait.mask = ~std::uint64_t{0};
+    wait.function = 3;
+    wait.bytes = sizeof(std::uint64_t);
+    const auto staged = replay.restoreGroup(1, false, {wait});
+    check(landedFills.load() == 1, "the GPU write pending over the label's high dword never landed");
+    check(staged.size() == 1 && staged.front().value.size() == sizeof(std::uint64_t), "the held label was not staged once at its wait's width");
+    std::uint64_t value = 0;
+    std::memcpy(&value, staged.front().value.data(), sizeof(value));
+    check(value == 0x5a5a5a5a11111234ull, "the held label was staged with bytes read before the GPU write pending over it landed");
+}
+
+void testUnwrittenDeltaBesideBusyQueue(const std::filesystem::path& directory) {
+    auto* block = allocate(1u << 20);
+    std::fill_n(block, 1u << 20, std::byte{0});
+    auto* commands = reinterpret_cast<std::uint32_t*>(block);
+    auto* gate = reinterpret_cast<std::uint32_t*>(block + 4096);
+    auto* done = gate + 1;
+    const auto low = [](const void* pointer) { return static_cast<std::uint32_t>(address(pointer)); };
+    const auto high = [](const void* pointer) { return static_cast<std::uint32_t>(address(pointer) >> 32u); };
+    const std::array<std::uint32_t, 12> words{0xc0053c00u, 0x13u, low(gate), high(gate), 1u, 0xffffffffu, 4u, 0xc0033700u, 0x00100200u, low(done), high(done), 1u};
+    std::memcpy(commands, words.data(), sizeof(words));
+    auto* recorder = AgcDriver::FrameRecorder::Active();
+    check(recorder != nullptr, "frame recorder is disabled");
+    recorder->FrameBoundary();
+    Packet packet{commands, static_cast<std::uint32_t>(words.size()), 0, {}};
+    check(sceAgcDriverSubmitDcb(&packet) == 0, "the gated label write was not submitted");
+    const auto parked = [&] {
+        std::array<AgcDriver::AwaitedWait, 8> waits{};
+        const auto count = AgcDriverAwaitedWaits_nid_postfix(waits.data(), waits.size());
+        return std::any_of(waits.begin(), waits.begin() + static_cast<std::ptrdiff_t>(count), [&](const auto& wait) { return wait.address == address(gate); });
+    };
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!parked()) {
+        check(std::chrono::steady_clock::now() < deadline, "the queue never waited on its gate");
+        std::this_thread::yield();
+    }
+    struct ActiveRecorder {
+        std::unique_ptr<AgcDriver::Graphics::Recorder> recorder;
+        void reset() {
+            AgcDriver::GuestMemory::SetFlushHook(nullptr);
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            recorder.reset();
+        }
+        ~ActiveRecorder() { reset(); }
+    } active{std::make_unique<AgcDriver::Graphics::Recorder>(mockContext())};
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        active.recorder->Activate();
+        active.recorder->NotePendingWrite(address(gate), sizeof(std::uint32_t));
+    }
+    AgcDriver::GuestMemory::SetFlushHook([](std::uint64_t, std::size_t) {});
+    check(!AgcDriverSettled_nid_postfix(), "the queue counts as waiting on the title while a GPU write over its gate is pending, so the test cannot tell whether a delta waits for it");
+    recorder->Suspend([] {});
+    active.reset();
+    std::atomic_ref<std::uint32_t>(*gate).store(1, std::memory_order_release);
+    AgcDriverWaitIdle_nid_postfix();
+    check(std::atomic_ref<std::uint32_t>(*done).load(std::memory_order_acquire) == 1, "the queue did not pass its gate");
+    recorder->FrameBoundary();
+    const FrameCaptureReader reader(directory);
+    check(reader.Header().find("neither finished nor waited") == std::string::npos, "a memory delta with no written or unwatched block waited for GPU work it would not read, and the capture stopped");
+}
+
+void testOlderVersionsRefused(const std::filesystem::path& directory) {
     constexpr std::size_t Size = FrameCaptureWriter::BlockBytes;
-    constexpr std::string_view VersionOne = "aps5-frame-calls 1\n";
     auto* bytes = allocate(Size);
     std::fill_n(bytes, Size, std::byte{0x55});
     std::uintptr_t base = 0;
     std::size_t arenaSize = 0;
     GuestArena::GuestArenaRange_nid_postfix(&base, &arenaSize);
+    for (const std::string_view magic : {std::string_view("aps5-frame-calls 1\n"), std::string_view("aps5-frame-calls 2\n"), std::string_view("aps5-frame-calls 5\n")}) {
+        const auto format = std::string(1, magic[magic.size() - 2]);
+        const auto capture = directory / ("format-" + format);
+        {
+            FrameCaptureWriter writer(capture);
+            writer.WriteRange(address(bytes), Size, FrameRangeKind::Watched, ReadWrite, FrameRangeAccess::Readable | FrameRangeAccess::Writable | FrameRangeAccess::Gpu);
+            writer.WriteSnapshot(address(bytes), std::vector<std::byte>(Size, std::byte{0x7f}));
+            writer.Finish("{\"arena_base\":" + std::to_string(base) + "}");
+        }
+        {
+            std::fstream calls(capture / FrameCaptureWriter::CallsName, std::ios::binary | std::ios::in | std::ios::out);
+            calls.write(magic.data(), static_cast<std::streamsize>(magic.size()));
+            check(calls.good(), ("cannot write the calls format " + format + " magic").c_str());
+        }
+        const FrameCaptureReader reader(capture);
+        std::string refusal;
+        try {
+            restoreMemory(reader);
+        } catch (const std::runtime_error& error) {
+            refusal = error.what();
+        }
+        check(!refusal.empty(), ("the replay restored a calls format " + format + " capture, whose memory deltas may hold values the GPU stored").c_str());
+        if (refusal.find("record the capture again") == std::string::npos) throw std::runtime_error("the calls format " + format + " capture was refused for another reason: " + refusal);
+        check(std::all_of(bytes, bytes + Size, [](std::byte value) { return value == std::byte{0x55}; }), ("the replay restored memory before refusing the calls format " + format + " capture").c_str());
+    }
+}
+
+void testMergedBlocks() {
+    using Blocks = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
+    Blocks aligned{{0x20000, 0x30000}, {0x10000, 0x20000}, {0x18000, 0x28000}, {0x30000, 0x40000}};
+    AgcDriver::FrameRecorder::MergeOverlappingBlocks(aligned);
+    check(aligned == Blocks{{0x10000, 0x30000}, {0x30000, 0x40000}}, "aligned overlapping blocks are not merged into their union, or touching blocks are");
+    Blocks unaligned{{0x10000, 0x20000}, {0x1fffe, 0x20006}, {0x20002, 0x20010}, {0x20004, 0x20008}};
+    AgcDriver::FrameRecorder::MergeOverlappingBlocks(unaligned);
+    check(unaligned == Blocks{{0x10000, 0x20000}, {0x1fffe, 0x20006}, {0x20002, 0x20010}, {0x20004, 0x20008}}, "a block with an unaligned edge was merged, so its GPU-stored words would be kept whole");
+}
+
+void testCapturedSpans() {
+    constexpr std::uint64_t Page = AgcDriver::FrameRecorder::HostPageBytes;
+    constexpr std::uint64_t Base = 0x7f0000000000;
+    AgcDriver::FrameRecorder::CapturedSpans captured;
+    captured.Add(Base, Base + 3 * Page);
+    captured.Add(Base + Page + 0x100, Base + Page + 0x200);
+    captured.Add(Base + 4 * Page - 0x80, Base + 4 * Page + 0x80);
+    captured.Add(Base + 4 * Page, Base + 5 * Page);
+    captured.Add(Base + 7 * Page, Base + 8 * Page);
+    captured.Add(Base + 8 * Page, Base + 9 * Page);
+    const auto covered = [&](std::uint64_t begin, std::uint64_t end) {
+        std::uint64_t bytes = 0;
+        captured.Covering(begin, end, [&](std::uint64_t first, std::uint64_t stop) { bytes += stop - first; });
+        return bytes;
+    };
+    check(covered(Base + Page, Base + 2 * Page) == Page, "a page inside a readable range was not covered once, so a smaller range starting inside it hid the rest or counted twice");
+    check(covered(Base + Page + 0x300, Base + Page + 0x400) == 0x100, "bytes of a readable range after a smaller range it contains were missed");
+    check(covered(Base + 4 * Page, Base + 5 * Page) == Page, "a host page overlapping the tail of a readable range was not covered once");
+    check(covered(Base + 3 * Page, Base + 4 * Page) == 0x80, "the tail of a readable range ending inside a page was not covered");
+    check(covered(Base + 6 * Page, Base + 10 * Page) == 2 * Page, "adjacent readable ranges were not covered once each");
+    check(captured.spans.size() == 3, "overlapping or adjacent readable ranges were not merged into disjoint spans");
+}
+
+std::vector<std::byte> fillWords(std::initializer_list<std::uint32_t> words) {
+    std::vector<std::byte> bytes(words.size() * 4);
+    std::size_t at = 0;
+    for (const auto word : words) {
+        std::memcpy(bytes.data() + at, &word, 4);
+        at += 4;
+    }
+    return bytes;
+}
+
+void testUnalignedGpuFill() {
+    using Runs = std::vector<std::pair<std::size_t, std::size_t>>;
+    constexpr std::uint64_t Base = 0x100000;
+    constexpr std::array<std::uint32_t, 4> Pattern{0xa1a1a1a1u, 0xb2b2b2b2u, 0xc3c3c3c3u, 0xd4d4d4d4u};
+    Runs runs;
     {
-        FrameCaptureWriter writer(directory);
-        writer.WriteRange(address(bytes), Size, FrameRangeKind::Watched, ReadWrite, FrameRangeAccess::Readable | FrameRangeAccess::Writable | FrameRangeAccess::Gpu);
-        writer.WriteSnapshot(address(bytes), std::vector<std::byte>(Size, std::byte{0x7f}));
-        writer.Finish("{\"arena_base\":" + std::to_string(base) + "}");
+        AgcDriver::FrameRecorder::GpuStores stores;
+        stores.Fill(Base + 4, 20, Pattern);
+        const auto title = fillWords({0x11111111u, Pattern[0], Pattern[1], 0x22222222u, Pattern[3], Pattern[0], 0x33333333u, 0x44444444u});
+        const auto driver = stores.KeepTitleWords(Base, title, runs, false);
+        check(driver == 16, "a 20-byte fill at an address that is not 16-aligned was not matched word by word from its own start");
+        check(runs == Runs{{0, 4}, {12, 4}, {24, 8}}, "the title's words around and inside a 20-byte fill at an address that is not 16-aligned were not kept");
     }
     {
-        std::fstream calls(directory / FrameCaptureWriter::CallsName, std::ios::binary | std::ios::in | std::ios::out);
-        calls.write(VersionOne.data(), static_cast<std::streamsize>(VersionOne.size()));
-        check(calls.good(), "cannot write the calls format 1 magic");
+        AgcDriver::FrameRecorder::GpuStores stores;
+        stores.Fill(Base + 4, 20, Pattern);
+        const std::array<std::byte, 2> stored{std::byte{0x5a}, std::byte{0x6b}};
+        stores.Store(Base + 14, stored);
+        const auto title = fillWords({0x11111111u, Pattern[0], Pattern[1], 0x6b5ac3c3u, Pattern[3], Pattern[0], 0x33333333u});
+        const auto driver = stores.KeepTitleWords(Base, title, runs, false);
+        check(driver == 20, "a store that split a 20-byte fill at an address that is not 16-aligned changed the pattern of the pieces it left");
+        check(runs == Runs{{0, 4}, {24, 4}}, "a store that split a 20-byte fill at an address that is not 16-aligned kept driver words as the title's");
     }
-    const FrameCaptureReader reader(directory);
-    std::string refusal;
-    try {
-        restoreMemory(reader);
-    } catch (const std::runtime_error& error) {
-        refusal = error.what();
-    }
-    check(!refusal.empty(), "the replay restored a calls format 1 capture, which does not record whether GPU writes had landed before its memory deltas were read");
-    if (refusal.find("record the capture again") == std::string::npos) throw std::runtime_error("the calls format 1 capture was refused for another reason: " + refusal);
-    check(std::all_of(bytes, bytes + Size, [](std::byte value) { return value == std::byte{0x55}; }), "the replay restored memory before refusing the calls format 1 capture");
 }
 
 void testEopTokens() {
@@ -1776,6 +2255,213 @@ void testTraceWindow(const std::filesystem::path& directory) {
     AgcDriverUnregisterVideoOutput_nid_postfix(7, output);
 }
 
+void testAwaitedLabelAcrossChunks(const std::filesystem::path& directory, std::size_t split) {
+    constexpr std::uint64_t Ready = 0x1122334455667788ull;
+    auto* bytes = allocate(FrameCaptureWriter::BlockBytes);
+    auto* const label = reinterpret_cast<std::uint64_t*>(bytes);
+    auto* const done = reinterpret_cast<std::uint32_t*>(bytes + 0x100);
+    auto* const commands = reinterpret_cast<std::uint32_t*>(bytes + 0x1000);
+    const auto value = std::as_bytes(std::span(&Ready, 1));
+    FrameCaptureWriter writer(directory);
+    writer.WriteDelta(1, 0, address(label), value.first(split));
+    writer.WriteDelta(1, 0, address(label) + split, value.subspan(split));
+    writer.Finish("{}");
+    const FrameCaptureReader reader(directory);
+    Options options;
+    options.pace = false;
+    options.release = false;
+    Replay replay{options, reader};
+    collectGroups(replay);
+    check(replay.groups[1].size() == 2, "the capture did not keep the awaited label in two chunks");
+    const std::array<std::uint32_t, 14> words{
+        0xc0070000u | (0x93u << 8u), 0x13u, static_cast<std::uint32_t>(address(label)), static_cast<std::uint32_t>(address(label) >> 32u),
+        static_cast<std::uint32_t>(Ready), static_cast<std::uint32_t>(Ready >> 32u), 0xffffffffu, 0xffffffffu, 0,
+        0xc0030000u | (0x37u << 8u), 0x100u, static_cast<std::uint32_t>(address(done)), static_cast<std::uint32_t>(address(done) >> 32u), 1};
+    std::memcpy(commands, words.data(), sizeof(words));
+    AgcDriverSubmitGraphics_nid_postfix(commands, static_cast<std::uint32_t>(words.size()));
+    const auto parked = [&] {
+        std::array<AgcDriver::AwaitedWait, 8> waits{};
+        const auto count = AgcDriverAwaitedWaits_nid_postfix(waits.data(), waits.size());
+        return std::any_of(waits.begin(), waits.begin() + static_cast<std::ptrdiff_t>(count), [&](const auto& wait) { return wait.address == address(label) && wait.bytes == sizeof(std::uint64_t); });
+    };
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!parked() && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+    check(parked(), "the 64-bit wait never reached the awaited-wait registry");
+    check(replay.restoreGroup(1, false).empty(), "an unheld awaited label was staged");
+    deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (std::atomic_ref<std::uint32_t>(*done).load(std::memory_order_acquire) != 1 && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+    check(std::atomic_ref<std::uint32_t>(*done).load(std::memory_order_acquire) == 1, "the wait did not pass on the restored label");
+    check(AgcDriver::GuestMemory::LoadAlignedLabel(address(label), sizeof(std::uint64_t)) == Ready, "the restored label differs from the captured value");
+    AgcDriverWaitIdle_nid_postfix();
+}
+
+void testRewindControlAcrossChunks(const std::filesystem::path& directory) {
+    auto* bytes = allocate(FrameCaptureWriter::BlockBytes);
+    auto* const done = reinterpret_cast<std::uint32_t*>(bytes + 0x100);
+    auto* const commands = reinterpret_cast<std::uint32_t*>(bytes + 0x1000);
+    auto* const control = commands + 1;
+    const auto valid = AgcDriver::Pm4::RewindValid;
+    const auto value = std::as_bytes(std::span(&valid, 1));
+    FrameCaptureWriter writer(directory);
+    writer.WriteDelta(1, 0, address(control), value.first(sizeof(std::uint16_t)));
+    writer.WriteDelta(1, 0, address(control) + sizeof(std::uint16_t), value.subspan(sizeof(std::uint16_t)));
+    writer.Finish("{}");
+    const FrameCaptureReader reader(directory);
+    Options options;
+    options.pace = false;
+    options.release = false;
+    Replay replay{options, reader};
+    collectGroups(replay);
+    check(replay.groups[1].size() == 2, "the capture did not keep the REWIND control in two chunks");
+    const std::array<std::uint32_t, 7> words{0xc0005900u, 0, 0xc0030000u | (0x37u << 8u), 0x100u, static_cast<std::uint32_t>(address(done)), static_cast<std::uint32_t>(address(done) >> 32u), 1};
+    std::memcpy(commands, words.data(), sizeof(words));
+    AgcDriverSubmitGraphics_nid_postfix(commands, static_cast<std::uint32_t>(words.size()));
+    const auto parked = [&] {
+        std::array<AgcDriver::AwaitedWait, 8> waits{};
+        const auto count = AgcDriverAwaitedWaits_nid_postfix(waits.data(), waits.size());
+        return std::any_of(waits.begin(), waits.begin() + static_cast<std::ptrdiff_t>(count), [&](const auto& wait) { return wait.address == address(control) && Replay::rewindWait(wait); });
+    };
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!parked() && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+    check(parked(), "the REWIND never reached the awaited-wait registry");
+    check(replay.restoreGroup(1, false).empty(), "a parked REWIND control was staged");
+    deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (std::atomic_ref<std::uint32_t>(*done).load(std::memory_order_acquire) != 1 && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+    check(std::atomic_ref<std::uint32_t>(*done).load(std::memory_order_acquire) == 1, "the REWIND tail did not run on the restored control");
+    check(std::atomic_ref<std::uint32_t>(*control).load(std::memory_order_acquire) == valid, "the restored REWIND control differs from the captured value");
+    AgcDriverWaitIdle_nid_postfix();
+}
+
+void testHeldLabelOverlappedByLaterChunk(const std::filesystem::path& directory) {
+    constexpr std::uint64_t Ready = 0x1122334455667788ull;
+    constexpr std::uint16_t Patch = 0xabcd;
+    auto* bytes = allocate(FrameCaptureWriter::BlockBytes);
+    auto* const label = reinterpret_cast<std::uint64_t*>(bytes);
+    FrameCaptureWriter writer(directory);
+    writer.WriteDelta(1, 0, address(label), std::as_bytes(std::span(&Ready, 1)));
+    writer.WriteDelta(1, 0, address(label) + sizeof(std::uint16_t), std::as_bytes(std::span(&Patch, 1)));
+    writer.Finish("{}");
+    const FrameCaptureReader reader(directory);
+    Options options;
+    options.pace = false;
+    options.release = false;
+    Replay replay{options, reader};
+    collectGroups(replay);
+    check(replay.groups[1].size() == 2, "the capture did not keep the held label in two chunks");
+    AgcDriver::AwaitedWait wait;
+    wait.address = address(label);
+    wait.reference = Ready;
+    wait.mask = ~std::uint64_t{0};
+    wait.function = 3;
+    wait.bytes = sizeof(std::uint64_t);
+    auto expected = Ready;
+    std::memcpy(reinterpret_cast<std::byte*>(&expected) + sizeof(std::uint16_t), &Patch, sizeof(Patch));
+    const auto staged = replay.restoreGroup(1, false, {wait});
+    check(staged.size() == 1 && staged.front().address == address(label) && staged.front().value.size() == sizeof(std::uint64_t), "the held label was not staged once at its wait's width");
+    std::uint64_t value = 0;
+    std::memcpy(&value, staged.front().value.data(), sizeof(value));
+    check(value == expected, "the held label was staged with a value that a later overlapping chunk replaced");
+    check(AgcDriver::GuestMemory::LoadAlignedLabel(address(label), sizeof(std::uint64_t)) == 0, "the held label was written before its release");
+}
+
+void testHeldWaitsOverlapping(const std::filesystem::path& directory) {
+    constexpr std::uint64_t Before = 0x0000000700000000ull;
+    constexpr std::uint16_t Patch = 0x1234;
+    auto* bytes = allocate(FrameCaptureWriter::BlockBytes);
+    auto* const label = reinterpret_cast<std::uint64_t*>(bytes);
+    std::atomic_ref<std::uint64_t>(*label).store(Before, std::memory_order_release);
+    FrameCaptureWriter writer(directory);
+    writer.WriteDelta(1, 0, address(label), std::as_bytes(std::span(&Patch, 1)));
+    writer.Finish("{}");
+    const FrameCaptureReader reader(directory);
+    Options options;
+    options.pace = false;
+    options.release = false;
+    Replay replay{options, reader};
+    collectGroups(replay);
+    AgcDriver::AwaitedWait high;
+    high.address = address(label) + sizeof(std::uint32_t);
+    high.reference = 9;
+    high.mask = 0xffffffffu;
+    high.function = 3;
+    high.bytes = sizeof(std::uint32_t);
+    AgcDriver::AwaitedWait whole;
+    whole.address = address(label);
+    whole.reference = Before | Patch;
+    whole.mask = ~std::uint64_t{0};
+    whole.function = 3;
+    whole.bytes = sizeof(std::uint64_t);
+    const auto staged = replay.restoreGroup(1, false, {high, whole});
+    check(staged.size() == 1 && staged.front().address == address(label) && staged.front().value.size() == sizeof(std::uint64_t), "the held qword wait was not staged once over the dword wait inside it");
+    std::uint64_t value = 0;
+    std::memcpy(&value, staged.front().value.data(), sizeof(value));
+    check(value == (Before | Patch), "the held qword was staged with a value other than the one the group leaves");
+    check(AgcDriver::GuestMemory::LoadAlignedLabel(address(label), sizeof(std::uint64_t)) == Before, "a held qword wait was written before its release");
+}
+
+void testStagedWordKeepsLaterBytes(const std::filesystem::path& directory) {
+    constexpr std::uint64_t Before = 0x0000000700000000ull;
+    constexpr std::uint64_t Landed = 0x0000000900ab0000ull;
+    constexpr std::uint16_t Patch = 0x1234;
+    auto* bytes = allocate(FrameCaptureWriter::BlockBytes);
+    auto* const label = reinterpret_cast<std::uint64_t*>(bytes);
+    std::atomic_ref<std::uint64_t>(*label).store(Before, std::memory_order_release);
+    FrameCaptureWriter writer(directory);
+    writer.WriteDelta(1, 0, address(label), std::as_bytes(std::span(&Patch, 1)));
+    writer.Finish("{}");
+    const FrameCaptureReader reader(directory);
+    Options options;
+    options.pace = false;
+    options.release = false;
+    Replay replay{options, reader};
+    collectGroups(replay);
+    AgcDriver::AwaitedWait wait;
+    wait.address = address(label);
+    wait.reference = Landed | Patch;
+    wait.mask = ~std::uint64_t{0};
+    wait.function = 3;
+    wait.bytes = sizeof(std::uint64_t);
+    const auto staged = replay.restoreGroup(1, false, {wait});
+    check(staged.size() == 1 && staged.front().value.size() == sizeof(std::uint64_t), "the held label was not staged once at its wait's width");
+    check(AgcDriver::GuestMemory::LoadAlignedLabel(address(label), sizeof(std::uint64_t)) == Before, "the held label was written before its release");
+    std::atomic_ref<std::uint64_t>(*label).store(Landed, std::memory_order_release);
+    replay.releaseStaged(staged);
+    const auto value = AgcDriver::GuestMemory::LoadAlignedLabel(address(label), sizeof(std::uint64_t));
+    check(value == (Landed | Patch), "the staged label replaced bytes the capture did not record with the ones sampled before a store landed on them");
+}
+
+void testLateReleaseFromChunks(const std::filesystem::path& directory, bool split) {
+    constexpr std::uint64_t Ready = 0x0000000911223344ull;
+    auto* bytes = allocate(FrameCaptureWriter::BlockBytes);
+    auto* const label = reinterpret_cast<std::uint64_t*>(bytes);
+    std::atomic_ref<std::uint64_t>(*label).store(split ? 0 : (Ready & ~std::uint64_t{0xffffffffu}) | 1u, std::memory_order_release);
+    const auto value = std::as_bytes(std::span(&Ready, 1));
+    FrameCaptureWriter writer(directory);
+    writer.WriteDelta(1, 0, address(label), value.first(sizeof(std::uint32_t)));
+    if (split) writer.WriteDelta(1, 0, address(label) + sizeof(std::uint32_t), value.subspan(sizeof(std::uint32_t)));
+    writer.Finish("{}");
+    const FrameCaptureReader reader(directory);
+    Options options;
+    options.pace = false;
+    options.release = false;
+    Replay replay{options, reader};
+    collectGroups(replay);
+    check(replay.groups[1].size() == (split ? 2u : 1u), "the capture did not keep the awaited label's recorded bytes in the expected chunks");
+    AgcDriver::AwaitedWait wait;
+    wait.address = address(label);
+    wait.reference = Ready;
+    wait.mask = ~std::uint64_t{0};
+    wait.function = 3;
+    wait.bytes = sizeof(std::uint64_t);
+    check(replay.writeRecordedValue(memoryCall(1, 1), wait), "a late 64-bit wait was not released from the recorded bytes of its label");
+    check(AgcDriver::GuestMemory::LoadAlignedLabel(address(label), sizeof(std::uint64_t)) == Ready, "the late release did not leave the label the recorded bytes and the bytes the capture did not record");
+    AgcDriver::AwaitedWait unmet = wait;
+    unmet.reference = Ready + 1;
+    std::atomic_ref<std::uint64_t>(*label).store(0, std::memory_order_release);
+    check(!replay.writeRecordedValue(memoryCall(1, 1), unmet), "a late release published a recorded value its wait does not accept");
+    check(AgcDriver::GuestMemory::LoadAlignedLabel(address(label), sizeof(std::uint64_t)) == 0, "a refused late release changed the label");
+}
+
 bool testPassWork() {
     const auto idle = workCounters();
     check(!idle.batchStamps, "batch stamps were on before the replay requested them");
@@ -1857,6 +2543,40 @@ void testBlockingSubmission(const std::filesystem::path& directory) {
     AgcDriverUnregisterVideoOutput_nid_postfix(7, output);
 }
 
+void testClippedHostShader(const std::filesystem::path& directory) {
+    constexpr std::size_t Page = AgcDriver::FrameRecorder::HostPageBytes;
+    constexpr std::size_t CodeBytes = 256;
+#ifdef _WIN32
+    auto* memory = static_cast<std::byte*>(VirtualAlloc(nullptr, 2 * Page, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+#else
+    void* mapped = mmap(nullptr, 2 * Page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    auto* memory = mapped != MAP_FAILED ? static_cast<std::byte*>(mapped) : nullptr;
+#endif
+    check(memory != nullptr, "host shader allocation failed");
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(memory + 32, Page / 2, true, false, true);
+    }
+    auto* shader = reinterpret_cast<Shader*>(memory + 64);
+    auto* code = memory + 64 + sizeof(Shader);
+    auto* recorder = AgcDriver::FrameRecorder::Active();
+    check(recorder != nullptr, "frame recorder is disabled");
+    recorder->FrameBoundary();
+    *shader = {};
+    shader->file_header = 0x34333231u;
+    shader->version = 0x18u;
+    shader->header_size = sizeof(Shader);
+    shader->shader_size = CodeBytes;
+    shader->code = code;
+    std::fill_n(code, CodeBytes, std::byte{0x51});
+    recorder->RegisterShader(shader);
+    std::fill_n(code, CodeBytes, std::byte{0x52});
+    recorder->RegisterShader(shader);
+    recorder->FrameBoundary();
+    const FrameCaptureReader reader(directory);
+    check(lastDeltaByte(reader, code) == std::byte{0x52}, "the capture lost a rewrite of host shader code in a page a captured range covers only in part");
+}
+
 void testShaderCode(const std::filesystem::path& directory, bool host, std::string_view mode = {}) {
     const bool prologue = mode.starts_with("shader_prologue_");
     const bool readOnly = mode.ends_with("readonly");
@@ -1867,7 +2587,7 @@ void testShaderCode(const std::filesystem::path& directory, bool host, std::stri
     auto* shader = reinterpret_cast<Shader*>(bytes);
     auto* code = bytes + (1u << 19) + 256;
     constexpr std::size_t CodeBytes = 3 * FrameCaptureWriter::BlockBytes;
-#if defined(_WIN32) || defined(__linux__)
+#if defined(_WIN32) || defined(__linux__) || defined(__APPLE__)
     if (host) {
 #ifdef _WIN32
         auto* memory = static_cast<std::byte*>(VirtualAlloc(nullptr, CodeBytes + 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
@@ -1907,7 +2627,7 @@ void testShaderCode(const std::filesystem::path& directory, bool host, std::stri
 #ifdef _WIN32
         DWORD previous = 0;
         check(VirtualProtect(hostMemory, CodeBytes + 4096, PAGE_READONLY, &previous) != 0, "cannot protect host shader pages");
-#elif defined(__linux__)
+#elif defined(__linux__) || defined(__APPLE__)
         check(mprotect(hostMemory, CodeBytes + 4096, PROT_READ) == 0, "cannot protect host shader pages");
 #endif
     }
@@ -1983,6 +2703,286 @@ void testShaderCode(const std::filesystem::path& directory, bool host, std::stri
         if (const auto found = groups.find(call.values.at(0)); found != groups.end()) memory.Apply(found->second);
     }
     check(listed && *listed == expected, "the offline shader listing read other code than the capture holds at the registration");
+}
+
+void testDeltaPaths(const std::filesystem::path& directory, std::string_view mode) {
+    constexpr std::size_t Block = FrameCaptureWriter::BlockBytes;
+    constexpr std::size_t PieceBytes = Block + Block / 2;
+    const bool host = mode != "shader_unaligned_restored";
+    const bool rewritten = mode == "shader_host_rewritten";
+    const std::size_t codeBytes = host ? 3 * Block : Block;
+    Shader* shader = nullptr;
+    std::byte* code = nullptr;
+    if (host) {
+        shader = reinterpret_cast<Shader*>(allocate(1u << 20));
+        std::byte* memory = nullptr;
+#ifdef _WIN32
+        memory = static_cast<std::byte*>(VirtualAlloc(nullptr, codeBytes + 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+#elif defined(__linux__)
+        void* mapped = mmap(nullptr, codeBytes + 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        memory = mapped != MAP_FAILED ? static_cast<std::byte*>(mapped) : nullptr;
+#endif
+        check(memory != nullptr, "host shader allocation failed");
+        GuestAllocations::Mutation mutation;
+        mutation.Add(memory, codeBytes + 4096, true, true, true);
+        code = memory + 256;
+    } else {
+        auto* block = static_cast<std::byte*>(GuestArena::GuestArenaAllocate_nid_postfix(2 * Block, Block));
+        check(block != nullptr, "guest reservation failed");
+        GuestArena::GuestArenaRelease_nid_postfix(block, 2 * Block);
+        auto* piece = block + Block / 2;
+        GuestArena::GuestArenaCommit_nid_postfix(piece, PieceBytes, 0x04, PieceBytes);
+#ifdef _WIN32
+        AgcDriver::GuestMemory::Unwatch(address(piece), PieceBytes);
+#endif
+        check(!AgcDriver::GuestMemory::Watched(address(piece), PieceBytes), "the unaligned shader range is write-watched");
+        GuestAllocations::Mutation mutation;
+        mutation.Add(piece, PieceBytes, true, true, false);
+        shader = reinterpret_cast<Shader*>(piece);
+        code = piece + 256;
+    }
+    *shader = {};
+    shader->file_header = 0x34333231u;
+    shader->version = 0x18u;
+    shader->header_size = sizeof(Shader);
+    shader->shader_size = codeBytes;
+    shader->code = code;
+    auto* recorder = AgcDriver::FrameRecorder::Active();
+    check(recorder != nullptr, "frame recorder is disabled");
+    recorder->FrameBoundary();
+    const auto store = [&](unsigned seed) {
+        std::vector<std::byte> bytes(codeBytes);
+        for (std::size_t i = 0; i < bytes.size(); ++i) bytes[i] = static_cast<std::byte>(i * 31 + seed);
+        std::memcpy(code, bytes.data(), bytes.size());
+        return bytes;
+    };
+    const auto checked = rewritten ? FrameCallKind::RegisterShader : FrameCallKind::Flip;
+    const auto call = [&](FrameCallKind kind) {
+        if (kind == FrameCallKind::Flip) recorder->Flip(AgcDriver::FlipInfo{}, {});
+        else recorder->RegisterShader(shader);
+    };
+    const auto expected = store(17);
+    call(checked);
+    store(29);
+    call(rewritten ? FrameCallKind::Flip : FrameCallKind::RegisterShader);
+    store(17);
+    call(checked);
+    recorder->FrameBoundary();
+    const FrameCaptureReader reader(directory);
+    CapturedMemory memory(reader);
+    std::map<std::uint64_t, std::vector<const FrameMemoryChunk*>> groups;
+    for (const auto& chunk : reader.Chunks()) {
+        if (chunk.kind == FrameMemoryKind::Delta) groups[chunk.group].push_back(&chunk);
+    }
+    std::size_t seen = 0;
+    std::optional<std::vector<std::byte>> replayed;
+    for (const auto& captured : reader.Calls()) {
+        if (captured.kind == checked && ++seen == 2) {
+            replayed = memory.Read(address(code), codeBytes);
+            break;
+        }
+        if (captured.kind != FrameCallKind::Memory) continue;
+        if (const auto found = groups.find(captured.values.at(0)); found != groups.end()) memory.Apply(found->second);
+    }
+    check(seen == 2, "the capture lost a call of the test");
+    check(replayed && *replayed == expected, rewritten ? "the second registration replays the host code a flip's delta wrote, not the code the title registered again" :
+        host ? "after the second flip the replay keeps the host code a shader delta wrote, not the code the title restored" :
+        "after the second flip the replay keeps the code a shader delta wrote into an unaligned unwatched range, not the code the title restored");
+}
+
+void testRemappedRange(const std::filesystem::path& directory) {
+    constexpr std::size_t Block = FrameCaptureWriter::BlockBytes;
+    auto* recorder = AgcDriver::FrameRecorder::Active();
+    check(recorder != nullptr, "frame recorder is disabled");
+    recorder->FrameBoundary();
+    auto* piece = static_cast<std::byte*>(GuestArena::GuestArenaAllocate_nid_postfix(Block, Block));
+    check(piece != nullptr, "guest reservation failed");
+    GuestArena::GuestArenaCommit_nid_postfix(piece, Block, 0x04, Block);
+#ifdef _WIN32
+    AgcDriver::GuestMemory::Unwatch(address(piece), Block);
+#endif
+    check(!AgcDriver::GuestMemory::Watched(address(piece), Block), "the remapped range is write-watched");
+    const auto map = [&] {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(piece, Block, true, true, false);
+    };
+    const std::vector<std::byte> first(Block, std::byte{0x3a});
+    const std::vector<std::byte> second(Block, std::byte{0xc5});
+    std::memcpy(piece, first.data(), Block);
+    map();
+    recorder->Flip(AgcDriver::FlipInfo{}, {});
+    recorder->Flip(AgcDriver::FlipInfo{}, {});
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Remove(piece);
+    }
+    map();
+    std::memcpy(piece, second.data(), Block);
+    recorder->Flip(AgcDriver::FlipInfo{}, {});
+    std::memcpy(piece, first.data(), Block);
+    recorder->Flip(AgcDriver::FlipInfo{}, {});
+    recorder->FrameBoundary();
+    const FrameCaptureReader reader(directory);
+    CapturedMemory memory(reader);
+    std::map<std::uint64_t, std::vector<const FrameMemoryChunk*>> groups;
+    for (const auto& chunk : reader.Chunks()) {
+        if (chunk.kind == FrameMemoryKind::Delta) groups[chunk.group].push_back(&chunk);
+    }
+    std::vector<std::optional<std::vector<std::byte>>> replayed;
+    for (const auto& call : reader.Calls()) {
+        if (call.kind == FrameCallKind::Flip) replayed.push_back(memory.Read(address(piece), Block));
+        if (call.kind != FrameCallKind::Memory) continue;
+        if (const auto found = groups.find(call.values.at(0)); found != groups.end()) memory.Apply(found->second);
+    }
+    check(replayed.size() == 4, "the capture lost a flip of the test");
+    check(replayed[2] == second, "the replay does not see the bytes the title wrote into the range mapped again at the same address");
+    check(replayed[3] == first, "after the title restored the bytes sampled before the range was mapped again, the replay keeps the bytes written after the remap");
+}
+
+void testHostShaderPageGpuStore(const std::filesystem::path& directory) {
+    constexpr std::size_t Page = AgcDriver::FrameRecorder::HostPageBytes;
+    constexpr std::size_t CodeBytes = 256;
+    constexpr std::uint32_t Stored = 0x600dcafeu;
+    auto* block = allocate(1u << 20);
+    auto* shader = reinterpret_cast<Shader*>(block);
+    auto* commands = reinterpret_cast<std::uint32_t*>(block + Page);
+#ifdef _WIN32
+    auto* host = static_cast<std::byte*>(VirtualAlloc(nullptr, Page, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+#else
+    void* mapped = mmap(nullptr, Page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    auto* host = mapped != MAP_FAILED ? static_cast<std::byte*>(mapped) : nullptr;
+#endif
+    check(host != nullptr, "host shader allocation failed");
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(host, Page, true, true, true);
+    }
+    auto* code = host + 256;
+    auto* label = reinterpret_cast<std::uint32_t*>(host + 2048);
+    *shader = {};
+    shader->file_header = 0x34333231u;
+    shader->version = 0x18u;
+    shader->header_size = sizeof(Shader);
+    shader->shader_size = CodeBytes;
+    shader->code = code;
+    auto* recorder = AgcDriver::FrameRecorder::Active();
+    check(recorder != nullptr, "frame recorder is disabled");
+    recorder->FrameBoundary();
+    const auto store = [&](unsigned seed) {
+        std::vector<std::byte> bytes(CodeBytes);
+        for (std::size_t i = 0; i < bytes.size(); ++i) bytes[i] = static_cast<std::byte>(i * 31 + seed);
+        std::memcpy(code, bytes.data(), bytes.size());
+        return bytes;
+    };
+    store(17);
+    recorder->RegisterShader(shader);
+    const std::array<std::uint32_t, 5> write{0xc0033700u, 0x00100200u, static_cast<std::uint32_t>(address(label)), static_cast<std::uint32_t>(address(label) >> 32u), Stored};
+    std::memcpy(commands, write.data(), sizeof(write));
+    Packet packet{commands, static_cast<std::uint32_t>(write.size()), 0, {}};
+    check(sceAgcDriverSubmitDcb(&packet) == 0, "the label write was not submitted");
+    AgcDriverWaitIdle_nid_postfix();
+    check(std::atomic_ref<std::uint32_t>(*label).load(std::memory_order_acquire) == Stored, "the queue did not write the label");
+    const auto expected = store(29);
+    recorder->RegisterShader(shader);
+    recorder->FrameBoundary();
+    const FrameCaptureReader reader(directory);
+    CapturedMemory memory(reader);
+    std::map<std::uint64_t, std::vector<const FrameMemoryChunk*>> groups;
+    for (const auto& chunk : reader.Chunks()) {
+        if (chunk.kind == FrameMemoryKind::Delta) groups[chunk.group].push_back(&chunk);
+    }
+    std::size_t registrations = 0;
+    std::optional<std::vector<std::byte>> replayedCode;
+    std::optional<std::vector<std::byte>> replayedLabel;
+    for (const auto& call : reader.Calls()) {
+        if (call.kind == FrameCallKind::RegisterShader && ++registrations == 2) {
+            replayedCode = memory.Read(address(code), CodeBytes);
+            replayedLabel = memory.Read(address(label), sizeof(std::uint32_t));
+            break;
+        }
+        if (call.kind != FrameCallKind::Memory) continue;
+        if (const auto found = groups.find(call.values.at(0)); found != groups.end()) memory.Apply(found->second);
+    }
+    check(registrations == 2, "the capture lost a registration of the test");
+    check(replayedCode && *replayedCode == expected, "the shader delta of a host page did not hold the code the title stored before the second registration");
+    std::uint32_t value = 0;
+    std::memcpy(&value, replayedLabel->data(), sizeof(value));
+    check(value != Stored, "the shader delta of a host page carried a label the GPU stored there, so a replay would see it before the work that writes it");
+}
+
+bool insideRanges(const FrameCaptureReader& reader, const FrameMemoryChunk& chunk) {
+    std::map<std::uint64_t, std::uint64_t> ranges;
+    for (const auto& range : reader.Chunks()) {
+        if (range.kind == FrameMemoryKind::Range) ranges[range.address] = std::max(ranges[range.address], range.address + range.bytes);
+    }
+    auto cursor = chunk.address;
+    for (const auto& [begin, end] : ranges) {
+        if (begin <= cursor && cursor < end) cursor = end;
+    }
+    return cursor >= chunk.address + chunk.bytes;
+}
+
+void testShaderBlockHole(const std::filesystem::path& directory) {
+    constexpr std::size_t Block = FrameCaptureWriter::BlockBytes;
+    constexpr std::size_t Page = 4096;
+    auto* block = static_cast<std::byte*>(GuestArena::GuestArenaAllocate_nid_postfix(2 * Block, Block));
+    check(block != nullptr, "guest reservation failed");
+    GuestArena::GuestArenaRelease_nid_postfix(block, 2 * Block);
+    auto* tail = block + 8 * Page;
+    for (const auto& [piece, bytes] : {std::pair{block, 7 * Page}, std::pair{tail, Block - 8 * Page}}) {
+        GuestArena::GuestArenaCommit_nid_postfix(piece, bytes, 0x04, bytes);
+#ifdef _WIN32
+        AgcDriver::GuestMemory::Unwatch(address(piece), bytes);
+#endif
+        GuestAllocations::Mutation mutation;
+        mutation.Add(piece, bytes, true, true, false);
+    }
+    auto* recorder = AgcDriver::FrameRecorder::Active();
+    check(recorder != nullptr, "frame recorder is disabled");
+    recorder->FrameBoundary();
+    auto* shader = reinterpret_cast<Shader*>(tail + 0x2b0);
+    *shader = {};
+    shader->file_header = 0x34333231u;
+    shader->version = 0x18u;
+    shader->header_size = sizeof(Shader);
+    recorder->RegisterShader(shader);
+    recorder->FrameBoundary();
+    const FrameCaptureReader reader(directory);
+    bool shaderDelta = false;
+    for (const auto& chunk : reader.Chunks()) {
+        if (chunk.kind != FrameMemoryKind::Delta) continue;
+        check(insideRanges(reader, chunk), "a memory delta of the shader's block reaches a page that no range of the capture holds");
+        shaderDelta = shaderDelta || (chunk.address <= address(shader) && address(shader) + sizeof(Shader) <= chunk.address + chunk.bytes);
+    }
+    check(shaderDelta, "the capture holds no memory delta with the registered shader");
+}
+
+void testDeltaOutsideRanges(const std::filesystem::path& directory) {
+    constexpr std::size_t Block = FrameCaptureWriter::BlockBytes;
+    constexpr std::size_t Page = 4096;
+    auto* block = static_cast<std::byte*>(GuestArena::GuestArenaAllocate_nid_postfix(Block, Block));
+    check(block != nullptr, "guest reservation failed");
+    GuestArena::GuestArenaRelease_nid_postfix(block, Block);
+    std::uintptr_t base = 0;
+    std::size_t arenaSize = 0;
+    GuestArena::GuestArenaRange_nid_postfix(&base, &arenaSize);
+    const std::vector<std::byte> delta(Block, std::byte{0x5a});
+    FrameCaptureWriter writer(directory);
+    writer.WriteRange(address(block), 7 * Page, FrameRangeKind::Section, ReadWrite, FrameRangeAccess::Readable | FrameRangeAccess::Writable);
+    writer.WriteRange(address(block) + 8 * Page, Block - 8 * Page, FrameRangeKind::Section, ReadWrite, FrameRangeAccess::Readable | FrameRangeAccess::Writable);
+    writer.WriteDelta(2, 0, address(block), delta);
+    writer.WriteCall(memoryCall(2, 1));
+    writer.Finish("{\"arena_base\":" + std::to_string(base) + "}");
+    const FrameCaptureReader reader(directory);
+    std::string message;
+    try {
+        restoreMemory(reader);
+    } catch (const std::exception& error) {
+        message = error.what();
+    }
+    char hole[48];
+    std::snprintf(hole, sizeof(hole), "reaches 0x%llx", static_cast<unsigned long long>(address(block) + 7 * Page));
+    check(message.find(hole) != std::string::npos, ("the replay accepted a memory delta across a page that no range of the capture maps: " + message).c_str());
 }
 
 void writeInspectionCapture(const std::filesystem::path& directory) {
@@ -2111,7 +3111,9 @@ void storeTrappedImage(std::uint64_t begin, std::size_t bytes) {
 }
 
 bool testReadTrappedPages(const std::filesystem::path& directory, bool deferred) {
+#if defined(__linux__) || defined(__APPLE__)
     if (!GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) return false;
+#endif
     constexpr std::size_t Size = FrameCaptureWriter::BlockBytes;
     auto* bytes = allocate(Size);
     std::fill_n(bytes, Size, std::byte{0x5a});
@@ -2143,12 +3145,84 @@ bool testReadTrappedPages(const std::filesystem::path& directory, bool deferred)
             const auto last = lastRecorded(reader, at);
             if (last) throw std::runtime_error("a read-trapped byte whose store was deferred is " + describeRecorded(last) + ", not left unreadable");
         }
+        const auto contents = unreadContents(reader, {});
+        if (contents.unread != Size) throw std::runtime_error("a replay counts " + std::to_string(contents.unread) + " bytes that could not be read at the start, not the " + std::to_string(Size) + " whose store was deferred");
         if (reader.Header().find("\"unreadable_bytes\":" + std::to_string(Size)) == std::string::npos) throw std::runtime_error("the capture header does not count the read-trapped pages whose store was deferred as unreadable: " + reader.Header());
         return true;
     }
     for (const auto* at : {bytes, bytes + Size - 1}) {
         const auto last = lastRecorded(reader, at);
         if (!last || last->second != std::byte{0xa5}) throw std::runtime_error("a read-trapped byte is " + describeRecorded(last) + ", not the 165 the store at its trap left");
+    }
+    return true;
+}
+
+bool testReadTrappedAlias(const std::filesystem::path& directory, bool both) {
+#if defined(__linux__) || defined(__APPLE__)
+    if (!GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) return false;
+#endif
+    const auto [first, second] = [&] {
+        DirectViews views;
+        views.Map();
+        const auto first = std::min(address(views.first), address(views.second));
+        const auto second = std::max(address(views.first), address(views.second));
+        *reinterpret_cast<std::byte*>(first) = std::byte{0x42};
+        check(GuestWriteWatch::GuestWriteWatchSetReadTrapResolver_nid_postfix([](std::uintptr_t begin, std::uintptr_t end) { AgcDriver::GuestMemory::FlushGpuWrites(begin, end - begin); }), "the write watch has no read trap resolver");
+        bool peerReadable = !both;
+        struct ResetHooks {
+            std::uint64_t first;
+            std::uint64_t second;
+            ~ResetHooks() {
+                AgcDriver::FrameRecorder::SetAliasReadableForTest({});
+                AgcDriver::GuestMemory::SetFlushHook(nullptr);
+                GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(first, DirectViews::Bytes);
+                GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(second, DirectViews::Bytes);
+            }
+        } reset{first, second};
+        AgcDriver::GuestMemory::SetFlushHook([](std::uint64_t, std::size_t) {});
+        GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(first, DirectViews::Bytes);
+        if (both) GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(second, DirectViews::Bytes);
+        AgcDriver::FrameRecorder::SetAliasReadableForTest([&](std::uint64_t address, std::uint64_t) {
+            return address >= second && address < second + DirectViews::Bytes && peerReadable;
+        });
+        auto* const recorder = AgcDriver::FrameRecorder::Active();
+        check(recorder != nullptr, "frame recorder is disabled");
+        recorder->FrameBoundary();
+        if (both) {
+            GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(second, DirectViews::Bytes);
+            peerReadable = true;
+            *reinterpret_cast<std::byte*>(second) = std::byte{0x65};
+        }
+        recorder->FrameBoundary();
+        return std::pair{first, second};
+    }();
+    const FrameCaptureReader reader(directory);
+    for (const auto view : {first, second}) {
+        const auto snapshot = [&](std::uint64_t address) -> std::optional<std::byte> {
+            for (const auto& chunk : reader.Chunks()) {
+                if (chunk.kind == FrameMemoryKind::Snapshot && chunk.address <= address && address - chunk.address < chunk.bytes) {
+                    return reader.Read(chunk)[address - chunk.address];
+                }
+            }
+            return std::nullopt;
+        };
+        check(both ? !snapshot(view) : snapshot(view) == std::byte{0x42}, "the snapshot did not use the accessible view of the shared page");
+    }
+    const auto unread = unreadContents(reader, {});
+    check(unread.unread == (both ? DirectViews::Bytes : 0), "the capture did not mark the shared view's unread state");
+    if (both) {
+        const auto skipped = restoreMemory(reader);
+        for (const auto view : {first, second}) {
+            check(*reinterpret_cast<const std::byte*>(view) == std::byte{0x65},
+                "initial replay did not restore the first later bytes through both alias views");
+        }
+        const auto plan = planReset(reader, skipped);
+        Staged staged;
+        std::vector<std::byte> desired;
+        for (const auto view : {first, second}) {
+            desiredBytes(reader, plan.start, view, view + 1, desired, staged);
+            check(desired == std::vector{std::byte{0x65}}, "the first later delta did not seed both views at reset");
+        }
     }
     return true;
 }
@@ -2257,6 +3331,7 @@ int main(int argc, char** argv) {
         else if (mode == "overlapping_range_access" || mode == "overlapping_range_access_reverse") testOverlappingRangeAccess(directory, mode.ends_with("_reverse"));
         else if (mode == "order") testMemoryOrder(directory);
         else if (mode == "zero") testReusedMemory(directory);
+        else if (mode == "unread_range") testUnreadRange(directory);
         else if (mode == "shader_host_cache_hit" || mode.starts_with("shader_prologue_")) testShaderCode(directory, true, mode);
         else if (mode == "shared_page") testSharedPage(directory);
         else if (mode == "watched_existing") testWatchedExisting(directory);
@@ -2271,6 +3346,7 @@ int main(int argc, char** argv) {
             if (!testUntouchedGpuOwner(directory)) return 77;
         }
         else if (mode == "host_neighbors") testHostNeighbors(directory);
+        else if (mode == "watched_restore") testWatchedRestore(directory);
         else if (mode == "mapper_host_range") testMapperHostRange(directory);
         else if (mode == "host_owner") testHostOwner(directory);
         else if (mode == "unsorted_host_ranges") testUnsortedHostRanges(directory);
@@ -2296,6 +3372,9 @@ int main(int argc, char** argv) {
         else if (mode == "store_between_walks") testStoreBetweenWalks(directory);
         else if (mode == "store_after_unwatch") testStoreAfterUnwatch(directory);
         else if (mode == "compared_unwatch_race") testComparedUnwatchRace();
+        else if (mode == "compared_shared_page") testComparedSharedPage();
+        else if (mode == "gpu_store_restored") testGpuStoreRestoredUnwatched(directory);
+        else if (mode == "unaligned_unwatched") testUnalignedUnwatchedRange(directory);
         else if (mode == "store_window") testStoreWindow(directory);
         else if (mode == "store_window_unwritten") testStoreWindowUnwritten(directory);
         else if (mode == "store_window_stopped") testStoreWindowStopped(directory);
@@ -2303,21 +3382,46 @@ int main(int argc, char** argv) {
         else if (mode == "fresh_note") testFreshNote(directory);
         else if (mode == "host_order") testHostOrder(directory);
 #endif
-        else if (mode == "gpu_write_before_delta") testGpuWriteBeforeDelta(directory);
-        else if (mode == "calls_v1") testVersionOneRefused(directory);
+        else if (mode == "gpu_write_before_delta") testGpuWriteBeforeDelta(directory, false, false);
+        else if (mode == "direct_memory_alias_gpu_write" || mode == "direct_memory_alias_gpu_write_no_pace") testGpuWriteBeforeDelta(directory, true, !mode.ends_with("_no_pace"));
+        else if (mode == "direct_memory_alias_snapshots") testDirectMemoryAliasSnapshots(directory);
+        else if (mode == "direct_memory_alias_inspection") testDirectMemoryAliasInspection(directory);
+        else if (mode == "direct_memory_alias_delta_order") testDirectMemoryAliasDeltaOrder(directory);
+        else if (mode == "unwritten_delta") testUnwrittenDeltaBesideBusyQueue(directory);
+        else if (mode == "calls_older") testOlderVersionsRefused(directory);
         else if (mode == "trace_window") testTraceWindow(directory);
         else if (mode == "tokens") testEopTokens();
+        else if (mode == "merge_blocks") testMergedBlocks();
+        else if (mode == "unaligned_gpu_fill") testUnalignedGpuFill();
+        else if (mode == "captured_spans") testCapturedSpans();
+        else if (mode == "remapped_range") testRemappedRange(directory);
         else if (mode == "pass_draw_profile") testPassDrawProfile();
         else if (mode == "pass_work") {
             if (!testPassWork()) return 77;
         }
         else if (mode == "reservations" || mode == "reservation_failure") testRepeatedReservations(directory, mode == "reservation_failure");
         else if (mode == "blocking") testBlockingSubmission(directory);
+        else if (mode == "awaited_label_split_dword") testAwaitedLabelAcrossChunks(directory, sizeof(std::uint32_t));
+        else if (mode == "awaited_label_split_halfword") testAwaitedLabelAcrossChunks(directory, sizeof(std::uint16_t));
+        else if (mode == "rewind_control_split") testRewindControlAcrossChunks(directory);
+        else if (mode == "held_label_overlapped") testHeldLabelOverlappedByLaterChunk(directory);
+        else if (mode == "held_waits_overlapping") testHeldWaitsOverlapping(directory);
+        else if (mode == "held_label_later_bytes") testStagedWordKeepsLaterBytes(directory);
+        else if (mode == "late_release_partial" || mode == "late_release_split") testLateReleaseFromChunks(directory, mode == "late_release_split");
+        else if (mode == "held_label_pending_write") testHeldLabelSeededAfterPendingWrite(directory);
         else if (mode == "read_trapped" || mode == "read_trapped_deferred") {
             if (!testReadTrappedPages(directory, mode == "read_trapped_deferred")) return 77;
         }
+        else if (mode == "read_trapped_alias" || mode == "read_trapped_alias_both") {
+            if (!testReadTrappedAlias(directory, mode == "read_trapped_alias_both")) return 77;
+        }
         else if (mode == "environment") testColdPipelines();
         else if (mode == "shader" || mode == "shader_host") testShaderCode(directory, mode == "shader_host");
+        else if (mode == "shader_host_clipped") testClippedHostShader(directory);
+        else if (mode == "shader_host_rewritten" || mode == "shader_host_restored" || mode == "shader_unaligned_restored") testDeltaPaths(directory, mode);
+        else if (mode == "shader_host_gpu_store") testHostShaderPageGpuStore(directory);
+        else if (mode == "shader_hole") testShaderBlockHole(directory);
+        else if (mode == "delta_hole") testDeltaOutsideRanges(directory);
         else throw std::runtime_error("unknown test");
         if (mode != "reservation_failure") AgcDriverShutdown_nid_postfix();
         std::puts("frame replay state test passed");

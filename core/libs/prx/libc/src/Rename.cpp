@@ -10,6 +10,7 @@
 #include <sys/stat.h>
 #endif
 #ifdef _WIN32
+#include "prx/libc/include/WindowsHeldFile.hpp"
 #include "prx/libc/include/WindowsVerbatimPath.hpp"
 #include <cstddef>
 #include <cstring>
@@ -26,13 +27,21 @@ static bool IsWindowsLink(const std::filesystem::path& path) {
     return (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 &&
         (data.dwReserved0 == IO_REPARSE_TAG_SYMLINK || data.dwReserved0 == IO_REPARSE_TAG_MOUNT_POINT);
 }
+
+static bool SupportsPosixRename(HANDLE file) {
+    FILE_REMOTE_PROTOCOL_INFO remote{};
+    if (GetFileInformationByHandleEx(file, FileRemoteProtocolInfo, &remote, sizeof(remote))) return false;
+    DWORD flags = 0;
+    constexpr DWORD posixUnlinkRename = 0x00000400;
+    return !GetVolumeInformationByHandleW(file, nullptr, 0, nullptr, nullptr, &flags, nullptr, 0) || (flags & posixUnlinkRename) != 0;
+}
 #else
 static bool IsWindowsLink(const std::filesystem::path&) {
     return false;
 }
 #endif
 
-std::error_code RenameNative_nid_no_patch(const std::filesystem::path& source, const std::filesystem::path& destination, [[maybe_unused]] bool replacesExisting) {
+static std::error_code RenameOnce(const std::filesystem::path& source, const std::filesystem::path& destination, [[maybe_unused]] bool replacesExisting) {
     namespace fs = std::filesystem;
     std::error_code error;
 #ifdef _WIN32
@@ -45,9 +54,6 @@ std::error_code RenameNative_nid_no_patch(const std::filesystem::path& source, c
         const auto nameBytes = target.native().size() * sizeof(wchar_t);
         std::vector<std::byte> buffer(sizeof(RenameInfo) + nameBytes);
         auto* info = reinterpret_cast<RenameInfo*>(buffer.data());
-        constexpr DWORD replaceExisting = 0x00000001, posixSemantics = 0x00000002, ignoreReadOnly = 0x00000040;
-        const auto attributes = GetFileAttributesW(target.c_str());
-        info->flags = replaceExisting | posixSemantics | (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_READONLY) ? ignoreReadOnly : 0);
         info->nameBytes = static_cast<DWORD>(nameBytes);
         std::memcpy(info->name, target.c_str(), nameBytes);
         std::error_code sourceError;
@@ -55,8 +61,18 @@ std::error_code RenameNative_nid_no_patch(const std::filesystem::path& source, c
         const auto& openSource = sourceError ? source : sourcePath;
         const auto handle = CreateFileW(openSource.c_str(), DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
         if (handle == INVALID_HANDLE_VALUE) return std::error_code(static_cast<int>(GetLastError()), std::system_category());
+        const bool posixRename = SupportsPosixRename(handle);
+        const auto attributes = GetFileAttributesW(target.c_str());
+        const bool readOnly = attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_READONLY) != 0;
+        constexpr DWORD replaceExisting = 0x00000001, posixSemantics = 0x00000002, ignoreReadOnly = 0x00000040;
+        info->flags = replaceExisting | (posixRename ? posixSemantics | (readOnly ? ignoreReadOnly : 0) : 0);
+        const bool madeWritable = !posixRename && readOnly && SetFileAttributesW(target.c_str(), attributes & ~FILE_ATTRIBUTE_READONLY);
+        std::error_code compared;
+        const bool sameFile = madeWritable && fs::equivalent(openSource, target, compared);
         constexpr auto renameInfoEx = static_cast<FILE_INFO_BY_HANDLE_CLASS>(22);
-        if (!SetFileInformationByHandle(handle, renameInfoEx, info, static_cast<DWORD>(buffer.size()))) error = std::error_code(static_cast<int>(GetLastError()), std::system_category());
+        if (!SetFileInformationByHandle(handle, posixRename ? renameInfoEx : FileRenameInfo, info, static_cast<DWORD>(buffer.size())))
+            error = std::error_code(static_cast<int>(GetLastError()), std::system_category());
+        if (madeWritable && (error || sameFile)) SetFileAttributesW(target.c_str(), attributes);
         CloseHandle(handle);
         return error;
     }
@@ -64,7 +80,8 @@ std::error_code RenameNative_nid_no_patch(const std::filesystem::path& source, c
     if (error) return error;
     const auto verbatimDest = NativeVerbatimPath_nid_no_patch(destination, error);
     if (error) return error;
-    fs::rename(verbatimSource, verbatimDest, error);
+    if (!MoveFileExW(verbatimSource.c_str(), verbatimDest.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED))
+        error = std::error_code(static_cast<int>(GetLastError()), std::system_category());
     return error;
 #else
     fs::rename(source, destination, error);
@@ -86,6 +103,30 @@ std::error_code RenameNative_nid_no_patch(const std::filesystem::path& source, c
 #endif
     if (error == std::errc::file_exists) return std::make_error_code(std::errc::directory_not_empty);
     return error;
+#endif
+}
+
+#ifdef _WIN32
+static bool RegularFile(const std::filesystem::path& path) {
+    std::error_code error;
+    const auto verbatim = NativeVerbatimPath_nid_no_patch(path, error);
+    const auto attributes = GetFileAttributesW((error ? path : verbatim).c_str());
+    return attributes != INVALID_FILE_ATTRIBUTES && (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) == 0;
+}
+
+static bool FileHeld(const std::error_code& error, const std::filesystem::path& source, const std::filesystem::path& destination) {
+    if (error.category() != std::system_category()) return false;
+    if (error.value() == ERROR_SHARING_VIOLATION) return true;
+    return error.value() == ERROR_ACCESS_DENIED && RegularFile(source) && RegularFile(destination);
+}
+#endif
+
+std::error_code RenameNative_nid_no_patch(const std::filesystem::path& source, const std::filesystem::path& destination, bool replacesExisting) {
+#ifdef _WIN32
+    return File::RetryWhileHeld([&] { return RenameOnce(source, destination, replacesExisting); },
+        [&](const std::error_code& error) { return FileHeld(error, source, destination); });
+#else
+    return RenameOnce(source, destination, replacesExisting);
 #endif
 }
 
@@ -184,6 +225,7 @@ static int RenamePath_nid_no_patch(const std::filesystem::path& source, const st
         if (!relative.empty() && *relative.begin() != "..") return GuestEinval;
     }
 #ifdef _WIN32
+    if (destinationExists && IsOtherHardLink_nid_no_patch(actualSource, checkedDest)) return 0;
     if (destinationExists && !sameFile && destinationIsDirectory) {
         error.clear();
         if (!fs::is_empty(checkedDest, error)) {

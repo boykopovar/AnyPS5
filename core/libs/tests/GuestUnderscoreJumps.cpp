@@ -169,7 +169,7 @@ static void SetControlWord(unsigned short word) {
     asm volatile("fldcw %0" : : "m"(word));
 }
 
-static void CheckFloatingPointState() {
+static void CheckFloatingPointState(void (APS5_VABI* jump)(std::uint64_t*, int)) {
     const unsigned int savedCsr = _mm_getcsr();
     const unsigned short savedWord = ControlWord();
     std::uint64_t buffer[12]{};
@@ -181,7 +181,7 @@ static void CheckFloatingPointState() {
         jumped = 1;
         _mm_setcsr((savedCsr & ~0x603fu) | 0x0025u);
         SetControlWord(static_cast<unsigned short>(savedWord | 0x0300u));
-        _longjmp_nid_postfix(buffer, 3);
+        jump(buffer, 3);
     }
     const unsigned int csr = _mm_getcsr();
     const unsigned short word = ControlWord();
@@ -216,6 +216,7 @@ int main() {
     std::uint64_t buffer[12]{};
     Require(UnderscoreJumpKeepingCalleeSaved(buffer) == 42);
     CheckSignalMask();
-    CheckFloatingPointState();
+    CheckFloatingPointState(_longjmp_nid_postfix);
+    CheckFloatingPointState(longjmp_nid_postfix);
     CheckFloatingPointLayout();
 }

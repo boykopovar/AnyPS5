@@ -13,9 +13,14 @@ or null for Output. Output data becomes silence. Only signed 16-bit stereo
 """
 
 import argparse
+import errno
+import io
 import json
 import math
+import os
+import sys
 from collections import defaultdict
+from itertools import zip_longest
 from pathlib import Path
 
 from performance_compare import unique_json_object
@@ -84,24 +89,18 @@ def tracks(rows, mode, side="input"):
         if mode == "cases" and key in groups:
             raise ValueError(f"{side} call {i}: duplicate case from call {groups[key][0][0]}")
         groups[key].append((i, {k: v for k, v in row.items() if k not in ("tid", "time_us")}))
-    identities = defaultdict(dict)
-    for key in sorted(groups):
-        if mode == "cases":
-            identities.clear()
-        groups[key] = [(i, normalize(row, identities)) for i, row in groups[key]]
     return groups
 
 
 def first_divergence(a, b, tolerance):
-    for i in range(max(len(a), len(b))):
-        left, right = (seq[i] if i < len(seq) else (None, None) for seq in (a, b))
+    for i, (left, right) in enumerate(zip_longest(a, b, fillvalue=(None, None))):
         mismatch = list(differences(left[1], right[1], tolerance))
         if mismatch:
             retry = 0
             if right[1]:
                 for j in range(i + 1, len(b)):
                     row = b[j][1]
-                    if (row["function"], row["args"]) != (right[1]["function"], right[1]["args"]):
+                    if row["function"] != right[1]["function"] or any(differences(row["args"], right[1]["args"], 0)):
                         break
                     retry += 1
             return dict(matched=i, reference_line=left[0], actual_line=right[0],
@@ -117,6 +116,13 @@ def compare_behavior(reference, actual, mode="sequence", tolerance=0):
     keys = sorted(a.keys() | b.keys())
     if not keys:
         raise ValueError("no measurements")
+    common = a.keys() & b.keys()
+    for groups in (a, b):
+        identities = defaultdict(dict)
+        for key in sorted(common) + sorted(groups.keys() - common):
+            if mode == "cases":
+                identities.clear()
+            groups[key] = [(i, normalize(row, identities)) for i, row in groups[key]]
     mismatches = {}
     for key in keys:
         result = first_divergence(a[key], b[key], tolerance)
@@ -186,6 +192,32 @@ def generate_regression(rows):
     return "\n".join(lines + ["    return 0;", "}", ""])
 
 
+def write_stdout(text):
+    if sys.stdout is None:
+        return
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        redirected = False
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            devnull = None
+        if devnull is not None:
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+                redirected = True
+            except (AttributeError, OSError, ValueError):
+                pass
+            finally:
+                os.close(devnull)
+        if not redirected:
+            sys.stdout = io.StringIO()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("reference", type=Path)
@@ -196,6 +228,8 @@ def main():
     mode.add_argument("--cases", action="store_true")
     mode.add_argument("--generate", type=Path)
     args = parser.parse_args()
+    if args.generate and args.atol != 0:
+        parser.error("--atol is only used when comparing captures")
     try:
         if args.generate and not args.actual:
             code = generate_regression(calls(args.reference))
@@ -204,7 +238,7 @@ def main():
         elif args.actual and not args.generate:
             mode = "cases" if args.cases else "threads" if args.per_thread else "sequence"
             result = compare_behavior(calls(args.reference), calls(args.actual), mode, args.atol)
-            print(json.dumps(result, indent=2))
+            write_stdout(json.dumps(result, indent=2) + "\n")
             if result["mismatches"]:
                 raise SystemExit(1)
         else:

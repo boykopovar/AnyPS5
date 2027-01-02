@@ -1,3 +1,6 @@
+#if defined(__APPLE__) && !defined(__APPLE_USE_RFC_3542)
+#define __APPLE_USE_RFC_3542 1
+#endif
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
@@ -12,12 +15,15 @@
 #include <unistd.h>
 #endif
 #endif
+#include "prx/libkernel/Socket/include/HostInterfaces.hpp"
 #include "prx/libkernel/Socket/include/SocketError.hpp"
 #include "prx/libkernel/Socket/include/SocketOptions.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include <algorithm>
 #include <cstring>
-#include <stdexcept>
+#include <utility>
+#include <vector>
 
 namespace GuestSockets {
 namespace {
@@ -61,6 +67,7 @@ constexpr unsigned int DefaultKeepIdle = 7200;
 constexpr unsigned int DefaultKeepInterval = 75;
 constexpr unsigned int DefaultKeepCount = 8;
 constexpr int GuestIpv6Only = 27;
+constexpr int GuestIpv6DontFrag = 62;
 constexpr int GuestIpTypeOfService = 3;
 constexpr int GuestIpTimeToLive = 4;
 constexpr int GuestIpMulticastTimeToLive = 10;
@@ -71,6 +78,7 @@ constexpr int GuestIpDropMembership = 13;
 constexpr int GuestIpReceiveDestination = 7;
 constexpr int GuestIpReceiveInterface = 20;
 constexpr int GuestIpReceiveTimeToLive = 65;
+constexpr int GuestIpDontFrag = 67;
 constexpr std::uint32_t MulticastRequestWithIndex = 12;
 constexpr int GuestLocalPeerCredentials = 1;
 constexpr int GuestLocalConnectWait = 4;
@@ -120,6 +128,12 @@ using NativeOptionValue = const void*;
 using NativeOptionOutput = void*;
 int HostError() { return GuestErrorFromHost(errno); }
 #endif
+
+int NativeSocketType(NativeHandle handle, int& type) {
+    socklen_t size = sizeof(type);
+    if (::getsockopt(handle, SOL_SOCKET, SO_TYPE, reinterpret_cast<NativeOptionOutput>(&type), &size)) return HostError();
+    return 0;
+}
 
 int NativeBoolean(int option) {
     switch (option) {
@@ -185,9 +199,15 @@ int ReadLinger(LingerValue& guest, const void* value, std::uint32_t length) {
 }
 
 int Copy(void* output, std::uint32_t* length, const void* value, std::uint32_t size) {
-    const std::uint32_t count = output ? std::min(*length, size) : 0;
-    if (count != 0 && !GuestCopyOut_nid_no_patch(output, value, count)) return ErrorFault;
+    std::uint32_t capacity = 0;
+    if (!GuestCopyIn_nid_no_patch(&capacity, length, sizeof(capacity))) return ErrorFault;
+    const std::uint32_t count = output ? std::min(capacity, size) : 0;
+    const GuestArena::HostWrite lengthWrite(length, sizeof(count));
+    const GuestArena::HostWrite valueWrite(count == 0 ? nullptr : output, count);
+    if (!lengthWrite.Open() || !valueWrite.Open() || !GuestWritable_nid_no_patch(length, sizeof(count)) ||
+        !GuestWritable_nid_no_patch(output, count)) return ErrorFault;
     if (!GuestCopyOut_nid_no_patch(length, &count, sizeof(count))) return ErrorFault;
+    if (count != 0 && !GuestCopyOut_nid_no_patch(output, value, count)) return ErrorFault;
     return 0;
 }
 
@@ -328,7 +348,7 @@ bool NativeListening(std::uintptr_t native, bool& listening) {
     return true;
 }
 
-int GetSocketLevelOption(std::uintptr_t native, SocketOptionState& state, int family, int type, int option, void* value, std::uint32_t* length) {
+int GetSocketLevelOption(std::uintptr_t native, SocketOptionState& state, int family, int type, int option, void* value, std::uint32_t* length, bool mayLoseReset) {
     const auto handle = static_cast<NativeHandle>(native);
     if (option == GuestAcceptFilter) {
         bool listening = false;
@@ -378,8 +398,20 @@ int GetSocketLevelOption(std::uintptr_t native, SocketOptionState& state, int fa
         socklen_t size = sizeof(pending);
         if (::getsockopt(handle, SOL_SOCKET, SO_ERROR, reinterpret_cast<NativeOptionOutput>(&pending), &size)) return HostError();
 #ifdef _WIN32
+        if (type == 1 && (pending == 0 ? StreamWasReset(handle) : IsStreamReset(pending))) pending = WSAECONNRESET;
         if (pending != 0 && pending == state.reportedError) pending = 0;
         else if (pending != 0) state.reportedError = pending;
+#else
+        if (pending == 0) pending = std::exchange(state.keptError, 0);
+#endif
+#ifdef __linux__
+        if (mayLoseReset) {
+            if (state.reportedError != 0) pending = 0;
+            else if ((pending == 0 || pending == EPIPE) && StreamWasReset(handle)) pending = ECONNRESET;
+            if (pending != 0) state.reportedError = pending;
+        }
+#else
+        static_cast<void>(mayLoseReset);
 #endif
         number = pending == 0 ? 0 : GuestErrorFromHost(pending);
     } else if (option == GuestSendBuffer || option == GuestReceiveBuffer || option == GuestSendLowWater || option == GuestReceiveLowWater) {
@@ -456,13 +488,69 @@ bool MulticastOption(int option) {
         option == GuestIpAddMembership || option == GuestIpDropMembership;
 }
 
-#ifdef _WIN32
 bool ZeroNetworkAddress(const in_addr& address) {
     std::uint32_t bits;
     std::memcpy(&bits, &address, sizeof(bits));
     return bits != 0 && reinterpret_cast<const unsigned char*>(&address)[0] == 0;
 }
+
+int SetMulticastInterface(NativeHandle handle, SocketOptionState& state, const void* value, std::uint32_t length) {
+    if (length < sizeof(in_addr)) return ErrorInvalid;
+    const bool byIndex = length == MulticastRequestWithIndex;
+    unsigned char request[MulticastRequestWithIndex]{};
+    if (const int fault = ReadValue(request, value, byIndex ? sizeof(request) : sizeof(in_addr))) return fault;
+    std::int32_t index = 0;
+    std::uint32_t address = 0;
+    if (byIndex) std::memcpy(&index, request + 8, sizeof(index));
+    else std::memcpy(&address, request, sizeof(address));
+    if (index < 0) return ErrorInvalid;
+    std::uint32_t selected = 0;
+    std::uint32_t source = 0;
+    if (index != 0 || address != 0) {
+        std::vector<HostInterface> interfaces;
+        if (const int error = ReadHostInterfaces(interfaces)) return error;
+        const auto wanted = static_cast<std::uint32_t>(index);
+        if (byIndex && std::none_of(interfaces.begin(), interfaces.end(), [wanted](const HostInterface& entry) { return entry.index >= wanted; })) return ErrorInvalid;
+        const auto found = std::find_if(interfaces.begin(), interfaces.end(), [&](const HostInterface& entry) {
+            return byIndex ? entry.index == wanted : std::find(entry.addresses.begin(), entry.addresses.end(), address) != entry.addresses.end();
+        });
+        if (found == interfaces.end()) return ErrorAddressNotAvailable;
+        if (!found->multicast) return ErrorNotSupported;
+        selected = found->index;
+        if (!found->addresses.empty()) source = found->addresses.front();
+    }
+#ifdef _WIN32
+    static_cast<void>(source);
+    const DWORD host = htonl(selected);
+#else
+    ip_mreqn host{};
+    std::memcpy(&host.imr_address, &source, sizeof(source));
+    host.imr_ifindex = static_cast<int>(selected);
 #endif
+#ifdef __APPLE__
+    const socklen_t hostLength = selected != 0 ? sizeof(host) : sizeof(in_addr);
+#else
+    const socklen_t hostLength = sizeof(host);
+#endif
+    if (::setsockopt(handle, IPPROTO_IP, IP_MULTICAST_IF, reinterpret_cast<NativeOptionValue>(&host), hostLength)) return HostError();
+    state.multicastInterfaceIndex = selected;
+    return 0;
+}
+
+int GetMulticastInterface(const SocketOptionState& state, void* value, std::uint32_t* length) {
+    unsigned char request[MulticastRequestWithIndex]{};
+    if (state.multicastInterfaceIndex != 0) {
+        std::vector<HostInterface> interfaces;
+        if (const int error = ReadHostInterfaces(interfaces)) return error;
+        const auto found = std::find_if(interfaces.begin(), interfaces.end(), [&](const HostInterface& entry) { return entry.index == state.multicastInterfaceIndex; });
+        if (found != interfaces.end()) {
+            if (!found->addresses.empty()) std::memcpy(request + 4, &found->addresses.front(), sizeof(std::uint32_t));
+            std::memcpy(request + 8, &found->index, sizeof(found->index));
+        }
+    }
+    if (*length == MulticastRequestWithIndex) return Copy(value, length, request, sizeof(request));
+    return Copy(value, length, request + 4, sizeof(in_addr));
+}
 
 int SetIpLevelOption(std::uintptr_t native, SocketOptionState& state, bool ipv4, bool datagram, int option, const void* value, std::uint32_t length) {
     if (!ipv4) return ErrorInvalid;
@@ -489,9 +577,7 @@ int SetIpLevelOption(std::uintptr_t native, SocketOptionState& state, bool ipv4,
             const auto joinedInterface = static_cast<std::uint32_t>(*found);
             std::memcpy(&request.imr_interface, &joinedInterface, sizeof(joinedInterface));
         }
-#ifdef _WIN32
         if (ZeroNetworkAddress(request.imr_interface)) return ErrorAddressNotAvailable;
-#endif
         if (::setsockopt(handle, IPPROTO_IP, join ? IP_ADD_MEMBERSHIP : IP_DROP_MEMBERSHIP, reinterpret_cast<NativeOptionValue>(&request), sizeof(request))) {
 #ifndef _WIN32
             if (errno == ENODEV) return ErrorAddressNotAvailable;
@@ -502,24 +588,27 @@ int SetIpLevelOption(std::uintptr_t native, SocketOptionState& state, bool ipv4,
         else state.memberships.erase(found);
         return 0;
     }
-    if (option == GuestIpMulticastInterface) {
-        if (length < sizeof(in_addr)) return ErrorInvalid;
-        in_addr address{};
-        if (length == MulticastRequestWithIndex) {
-            unsigned char request[MulticastRequestWithIndex];
-            if (const int fault = ReadValue(request, value, sizeof(request))) return fault;
-            std::int32_t index;
-            std::memcpy(&index, request + 8, sizeof(index));
-            if (index < 0) return ErrorInvalid;
-            if (index != 0) throw std::runtime_error("IP_MULTICAST_IF: an interface index is not supported");
-        } else {
-            if (const int fault = ReadValue(&address, value, sizeof(address))) return fault;
-        }
+    if (option == GuestIpMulticastInterface) return SetMulticastInterface(handle, state, value, length);
+    if (option == GuestIpDontFrag) {
+        if (length < sizeof(int)) return ErrorInvalid;
+        int number;
+        if (const int fault = ReadValue(&number, value, sizeof(number))) return fault;
+        int type;
+        if (const int error = NativeSocketType(handle, type)) return error;
+        if (type != SOCK_STREAM) {
 #ifdef _WIN32
-        if (ZeroNetworkAddress(address)) return ErrorAddressNotAvailable;
+            constexpr int nativeOption = IP_DONTFRAGMENT;
+            const int mode = number != 0;
+#elif defined(__linux__)
+            constexpr int nativeOption = IP_MTU_DISCOVER;
+            const int mode = number != 0 ? IP_PMTUDISC_DO : IP_PMTUDISC_DONT;
+#else
+            constexpr int nativeOption = IP_DONTFRAG;
+            const int mode = number != 0;
 #endif
-        if (::setsockopt(handle, IPPROTO_IP, IP_MULTICAST_IF, reinterpret_cast<NativeOptionValue>(&address), sizeof(address))) return HostError();
-        std::memcpy(&state.multicastInterface, &address, sizeof(address));
+            if (::setsockopt(handle, IPPROTO_IP, nativeOption, reinterpret_cast<NativeOptionValue>(&mode), sizeof(mode))) return HostError();
+        }
+        state.ipDontFrag = number != 0;
         return 0;
     }
     if (const int bit = IpReceiveBit(option); bit != 0) {
@@ -566,17 +655,11 @@ int SetIpLevelOption(std::uintptr_t native, SocketOptionState& state, bool ipv4,
 int GetIpLevelOption(SocketOptionState& state, bool ipv4, bool datagram, int option, void* value, std::uint32_t* length) {
     if (!ipv4) return ErrorInvalid;
     if (MulticastOption(option) && option != GuestIpAddMembership && option != GuestIpDropMembership && !datagram) return ErrorNotSupported;
-    if (option == GuestIpMulticastInterface) {
-        if (*length == MulticastRequestWithIndex) {
-            if (state.multicastInterface != 0) throw std::runtime_error("IP_MULTICAST_IF: reading the interface index of a selected interface is not supported");
-            const unsigned char request[MulticastRequestWithIndex]{};
-            return Copy(value, length, request, sizeof(request));
-        }
-        return Copy(value, length, &state.multicastInterface, sizeof(state.multicastInterface));
-    }
+    if (option == GuestIpMulticastInterface) return GetMulticastInterface(state, value, length);
     int number;
     if (const int bit = IpReceiveBit(option); bit != 0) number = (state.ipReceiveOptions & bit) != 0 ? 1 : 0;
     else if (option == GuestIpTimeToLive) number = state.ipTimeToLive;
+    else if (option == GuestIpDontFrag) number = state.ipDontFrag;
     else if (option == GuestIpTypeOfService) number = state.ipTypeOfService;
     else if (option == GuestIpMulticastTimeToLive) number = state.multicastTimeToLive;
     else if (option == GuestIpMulticastLoop) number = state.multicastLoop ? 1 : 0;
@@ -588,14 +671,28 @@ int GetIpLevelOption(SocketOptionState& state, bool ipv4, bool datagram, int opt
     return Copy(value, length, &number, sizeof(number));
 }
 
+static int ResolveIpv6Option(NativeHandle handle, int option, int& nativeOption) {
+    if (option == GuestIpv6Only) {
+        nativeOption = IPV6_V6ONLY;
+        return 0;
+    }
+    if (option != GuestIpv6DontFrag) return ErrorNoProtocolOption;
+    int type;
+    if (const int error = NativeSocketType(handle, type)) return error;
+    nativeOption = type == SOCK_STREAM ? 0 : IPV6_DONTFRAG;
+    return 0;
+}
+
 int SetIpv6LevelOption(std::uintptr_t native, bool ipv6, int option, const void* value, std::uint32_t length) {
     if (!ipv6) return ErrorInvalid;
-    if (option != GuestIpv6Only) return ErrorNoProtocolOption;
+    const auto handle = static_cast<NativeHandle>(native);
+    int nativeOption;
+    if (const int error = ResolveIpv6Option(handle, option, nativeOption)) return error;
     if (length != sizeof(int)) return ErrorInvalid;
     int number;
     if (const int fault = ReadValue(&number, value, sizeof(number))) return fault;
     const int enabled = number != 0 ? 1 : 0;
-    if (::setsockopt(static_cast<NativeHandle>(native), IPPROTO_IPV6, IPV6_V6ONLY, reinterpret_cast<NativeOptionValue>(&enabled), sizeof(enabled))) return HostError();
+    if (nativeOption && ::setsockopt(handle, IPPROTO_IPV6, nativeOption, reinterpret_cast<NativeOptionValue>(&enabled), sizeof(enabled))) return HostError();
     return 0;
 }
 
@@ -610,10 +707,12 @@ int GetLocalLevelOption(const LocalCredentials* credentials, bool stream, bool c
 
 int GetIpv6LevelOption(std::uintptr_t native, bool ipv6, int option, void* value, std::uint32_t* length) {
     if (!ipv6) return ErrorInvalid;
-    if (option != GuestIpv6Only) return ErrorNoProtocolOption;
+    const auto handle = static_cast<NativeHandle>(native);
+    int nativeOption;
+    if (const int error = ResolveIpv6Option(handle, option, nativeOption)) return error;
     int enabled = 0;
     socklen_t size = sizeof(enabled);
-    if (::getsockopt(static_cast<NativeHandle>(native), IPPROTO_IPV6, IPV6_V6ONLY, reinterpret_cast<NativeOptionOutput>(&enabled), &size)) return HostError();
+    if (nativeOption && ::getsockopt(handle, IPPROTO_IPV6, nativeOption, reinterpret_cast<NativeOptionOutput>(&enabled), &size)) return HostError();
     const int number = enabled != 0 ? 1 : 0;
     return Copy(value, length, &number, sizeof(number));
 }
@@ -642,6 +741,14 @@ extern "C" int GuestSocketSetIpLevelOption_nid_no_patch(std::uintptr_t native, G
 
 extern "C" int GuestSocketGetIpLevelOption_nid_no_patch(GuestSockets::SocketOptionState* state, bool ipv4, bool datagram, int option, void* value, std::uint32_t* length) {
     return GuestSockets::GetIpLevelOption(*state, ipv4, datagram, option, value, length);
+}
+
+extern "C" int GuestSocketSetSocketLevelOption_nid_no_patch(std::uintptr_t native, GuestSockets::SocketOptionState* state, int family, int type, int option, const void* value, std::uint32_t length) {
+    return GuestSockets::SetSocketLevelOption(native, *state, family, type, option, value, length);
+}
+
+extern "C" int GuestSocketGetSocketLevelOption_nid_no_patch(std::uintptr_t native, GuestSockets::SocketOptionState* state, int family, int type, int option, void* value, std::uint32_t* length) {
+    return GuestSockets::GetSocketLevelOption(native, *state, family, type, option, value, length);
 }
 
 extern "C" int GuestSocketSetLinger_nid_no_patch(std::uintptr_t native, const void* value, std::uint32_t length) {

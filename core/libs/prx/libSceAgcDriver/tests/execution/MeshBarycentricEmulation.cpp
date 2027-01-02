@@ -305,10 +305,6 @@ int main() {
             std::puts("skipped, the device has no VK_EXT_mesh_shader");
             return VulkanTestSkipped;
         }
-        if (device->DeviceName().starts_with("llvmpipe")) {
-            std::puts("skipped, the device has no mesh shader compiler that handles these programs (llvmpipe)");
-            return VulkanTestSkipped;
-        }
         for (std::size_t i = 0; i < Corners.size(); ++i) {
             const auto& corner = Corners[i];
             Vertices[i] = {{corner.x * corner.w, corner.y * corner.w, 0.5f * corner.w, corner.w}, {VertexValues[i], 0.0f, 0.0f, 1.0f}};
@@ -323,6 +319,7 @@ int main() {
         const auto noPerspective = CheckBarycentrics("mesh LINEAR_CENTER I/J", false);
         result = Draw(*device, VertexValuePixelCode, perspective);
         Require(result.barycentricEmulation.active && result.fragmentParameters.size() == 1 && result.fragmentParameters[0].perVertex, "v_interp_mov of P10 and P20 did not emulate per-vertex parameters");
+        Require(ShaderRecompiler::LayoutBarycentricEmulation(result.fragmentParameters, result.barycentricEmulation, true).positionsLocation == ShaderRecompiler::BarycentricEmulationLayout::NoLocation, "a pixel shader that reads no barycentrics was given corner positions it never reads");
         const auto vertexValues = CheckVertexValues();
         result = Draw(*device, InterpolatedBarycentricPixelCode, perspective);
         Require(result.fragmentParameters.size() == 1 && !result.fragmentParameters[0].perVertex, "an input read only with v_interp_p1/p2 beside raw I/J was read per vertex");

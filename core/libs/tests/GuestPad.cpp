@@ -1,4 +1,5 @@
 #include "prx/libScePad/include/Pad.hpp"
+#include "ProcessParametersFixture.hpp"
 #include <cerrno>
 #include "prx/libScePad/include/PadInputTypes.hpp"
 #include "prx/libScePad/include/PadState.hpp"
@@ -7,6 +8,7 @@
 #include <algorithm>
 #include <vector>
 #include <set>
+#include <stdexcept>
 #include <atomic>
 #include <array>
 #include <chrono>
@@ -22,6 +24,17 @@
 #include <utility>
 
 static void Require(bool value) { if (!value) std::abort(); }
+
+template <typename TCall>
+static bool Faults(TCall call, const char* function) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strstr(message, function) != nullptr && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
+}
 
 static void CheckTrackerLightBar(int handle) {
     std::uint32_t sequence = 0;
@@ -182,6 +195,16 @@ static float SettleOrientationW(int port = 0) {
         w = Pad::ReadState(port).orientation_w;
     }
     return w;
+}
+
+static void CheckTiltCorrectionStartsOff(int port, int handle) {
+    PadInputState tilted;
+    tilted.hasMotion = true;
+    tilted.accel = {9.80665f, 0.0f, 0.0f};
+    PadPublishInputForPort_nid_postfix(port, tilted);
+    Require(scePadResetOrientation(handle) == PAD_OK);
+    Require(SettleOrientationW(port) == 1.0f);
+    PadPublishInputForPort_nid_postfix(port, PadInputState{});
 }
 
 static void CheckTiltCorrection(int handle) {
@@ -582,28 +605,28 @@ static void CheckHandleQueries(int user, int handle) {
 
 static void CheckSetParameterGuestMemory(int handle) {
     errno = 91;
-    Require(scePadSetVibration(handle, reinterpret_cast<const PadVibrationParam*>(0x10)) == PAD_ERROR_INVALID_ARG);
+    Require(Faults([&] { scePadSetVibration(handle, reinterpret_cast<const PadVibrationParam*>(0x10)); }, "scePadSetVibration"));
     Require(errno == 91);
     errno = 92;
-    Require(scePadSetVibrationForce(handle, reinterpret_cast<const PadVibrationParam*>(0x10)) == PAD_ERROR_INVALID_ARG);
+    Require(Faults([&] { scePadSetVibrationForce(handle, reinterpret_cast<const PadVibrationParam*>(0x10)); }, "scePadSetVibrationForce"));
     Require(errno == 92);
     errno = 93;
-    Require(scePadSetLightBar(handle, reinterpret_cast<const PadLightBarParam*>(0x10)) == PAD_ERROR_INVALID_ARG);
+    Require(Faults([&] { scePadSetLightBar(handle, reinterpret_cast<const PadLightBarParam*>(0x10)); }, "scePadSetLightBar"));
     Require(errno == 93);
     errno = 94;
-    Require(scePadSetVolumeGain(handle, reinterpret_cast<const PadVolumeGain*>(0x10)) == PAD_ERROR_INVALID_ARG);
+    Require(Faults([&] { scePadSetVolumeGain(handle, reinterpret_cast<const PadVolumeGain*>(0x10)); }, "scePadSetVolumeGain"));
     Require(errno == 94);
     PadDeviceClassData classData;
     std::memset(&classData, 0xaa, sizeof(classData));
     errno = 95;
-    Require(scePadDeviceClassParseData(handle, reinterpret_cast<const PadData*>(0x10), &classData) == PAD_ERROR_INVALID_ARG);
+    Require(Faults([&] { scePadDeviceClassParseData(handle, reinterpret_cast<const PadData*>(0x10), &classData); }, "scePadDeviceClassParseData"));
     Require(errno == 95);
     for (std::size_t index = 0; index < sizeof(classData); ++index) {
         Require(reinterpret_cast<const std::uint8_t*>(&classData)[index] == 0xaa);
     }
     const PadData padData{};
     errno = 96;
-    Require(scePadDeviceClassParseData(handle, &padData, reinterpret_cast<PadDeviceClassData*>(0x10)) == PAD_ERROR_INVALID_ARG);
+    Require(Faults([&] { scePadDeviceClassParseData(handle, &padData, reinterpret_cast<PadDeviceClassData*>(0x10)); }, "scePadDeviceClassParseData"));
     Require(errno == 96);
     const PadVibrationParam vibration{9, 10};
     const PadLightBarParam color{11, 12, 13};
@@ -964,10 +987,10 @@ static void CheckSpecialPort(int user, int handle) {
     Require(scePadReadState(special, data) == PAD_ERROR_INVALID_HANDLE);
     Require(scePadGetControllerInformation(special, &info) == PAD_ERROR_INVALID_HANDLE);
     Require(scePadSetVibration(special, &vibration) == PAD_ERROR_INVALID_HANDLE);
-    Require(scePadSetVibration(special, nullptr) == PAD_ERROR_INVALID_HANDLE);
+    Require(scePadSetVibration(special, nullptr) == PAD_ERROR_INVALID_ARG);
     for (const int invalidHandle : {-1, -2, -100}) {
         Require(scePadSetVibration(invalidHandle, &vibration) == PAD_ERROR_INVALID_HANDLE);
-        Require(scePadSetVibration(invalidHandle, nullptr) == PAD_ERROR_INVALID_HANDLE);
+        Require(scePadSetVibration(invalidHandle, nullptr) == PAD_ERROR_INVALID_ARG);
     }
     Require(scePadSetLightBar(special, &lightBar) == PAD_ERROR_INVALID_HANDLE);
     Require(scePadResetLightBar(special) == PAD_ERROR_INVALID_HANDLE);
@@ -1114,7 +1137,8 @@ static void CheckIsValidHandle(int user, int handle) {
     }
     Require(scePadClose_nid_postfix(INT_MIN) == PAD_ERROR_INVALID_HANDLE);
     Require(scePadClose_nid_postfix(INT_MAX) == PAD_ERROR_INVALID_HANDLE);
-    Require(scePadOpenExt(INT_MIN, PAD_PORT_TYPE_STANDARD, 0, &handle) == PAD_ERROR_INVALID_ARG);
+    const std::uint8_t extParam[16]{};
+    Require(scePadOpenExt(INT_MIN, PAD_PORT_TYPE_STANDARD, 0, extParam) == PAD_ERROR_INVALID_ARG);
     const int special = scePadOpen_nid_postfix(user, PAD_PORT_TYPE_SPECIAL, 0, nullptr);
     Require(special >= PAD_SPECIAL_HANDLE);
     Require(scePadIsValidHandle(special, PAD_PORT_TYPE_SPECIAL) && !scePadIsValidHandle(special, PAD_PORT_TYPE_STANDARD));
@@ -1176,7 +1200,7 @@ static void CheckLightBarResets(int user, int handle) {
     Require(scePadSetLightBar(handle, nullptr) == PAD_ERROR_INVALID_ARG);
     for (const int invalid : {-9999, -100, -2, -1, 0, handle + 1, 9999}) {
         Require(scePadSetLightBar(invalid, &mixed) == PAD_ERROR_INVALID_HANDLE);
-        Require(scePadSetLightBar(invalid, nullptr) == PAD_ERROR_INVALID_HANDLE);
+        Require(scePadSetLightBar(invalid, nullptr) == PAD_ERROR_INVALID_ARG);
     }
     Require(scePadResetLightBar(handle) == PAD_OK && LightBarIs(0, false, 0, 0, 0));
     for (const int invalid : {-9999, -100, -2, -1, 0, handle + 1, 9999}) {
@@ -1209,7 +1233,7 @@ static void CheckVibrationForce(int user, int handle) {
     Require(scePadSetVibrationForce(special, nullptr) == PAD_ERROR_INVALID_ARG);
     Require(scePadClose_nid_postfix(special) == PAD_OK);
     Require(scePadSetVibration(special, &strong) == PAD_ERROR_INVALID_HANDLE);
-    Require(scePadSetVibration(special, nullptr) == PAD_ERROR_INVALID_HANDLE);
+    Require(scePadSetVibration(special, nullptr) == PAD_ERROR_INVALID_ARG);
     const PadVibrationParam off{0, 0};
     Require(scePadSetVibrationForce(handle, &off) == PAD_OK && VibrationIs(0, 0, 0));
     const PadVibrationParam minVib{0, 0};
@@ -1225,7 +1249,7 @@ static void CheckVibrationForce(int user, int handle) {
     Require(scePadSetVibration(handle, nullptr) == PAD_ERROR_INVALID_ARG);
     for (const int invalidHandle : {-9999, -100, -2, -1, 0, handle + 1, 9999}) {
         Require(scePadSetVibration(invalidHandle, &mixedVib) == PAD_ERROR_INVALID_HANDLE);
-        Require(scePadSetVibration(invalidHandle, nullptr) == PAD_ERROR_INVALID_HANDLE);
+        Require(scePadSetVibration(invalidHandle, nullptr) == PAD_ERROR_INVALID_ARG);
     }
     Require(scePadDisableVibration(handle, true) == PAD_OK && VibrationIs(0, 0, 0));
     Require(scePadDisableVibration(handle, false) == PAD_OK);
@@ -1291,7 +1315,7 @@ static void CheckRapidTriggerTransitions(int handle) {
         param[0] = 0x02;
         setCommand(1, 5, gallop);
         Require(scePadSetTriggerEffect(handle, param.data()) == PAD_OK);
-        Require(OutputOf(0).trigger[1].valid && OutputOf(0).trigger[1].mode == 5 && OutputOf(0).trigger[1].effect[0] == 0x21);
+        Require(OutputOf(0).trigger[1].valid && OutputOf(0).trigger[1].mode == 5 && OutputOf(0).trigger[1].effect[0] == 0x22);
 
         param[0] = 0x03;
         setCommand(0, 6, machine);
@@ -1347,7 +1371,7 @@ static void CheckRapidTriggerTransitions(int handle) {
 static void CheckTriggerEffect(int user, int handle) {
     PadTriggerEffectStateInformation info{};
     Require(scePadGetTriggerEffectState(0, &info) == PAD_ERROR_INVALID_HANDLE);
-    Require(scePadGetTriggerEffectState(0, nullptr) == PAD_ERROR_INVALID_HANDLE);
+    Require(scePadGetTriggerEffectState(0, nullptr) == PAD_ERROR_INVALID_ARG);
     Require(scePadGetTriggerEffectState(handle, nullptr) == PAD_ERROR_INVALID_ARG);
     errno = 71;
     Require(scePadGetTriggerEffectState(handle, reinterpret_cast<PadTriggerEffectStateInformation*>(0x10)) == PAD_ERROR_INVALID_ARG);
@@ -1367,9 +1391,13 @@ static void CheckTriggerEffect(int user, int handle) {
     const std::array<std::uint8_t, 11> weaponMax{0x25, 0x80, 0x01, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
     const std::array<std::uint8_t, 11> vibrationMidFreq{0x26, 0xfc, 0x03, 0x00, 0x49, 0x92, 0x24, 0x00, 0x00, 0x80, 0x00};
     Require(scePadSetTriggerEffect(handle, nullptr) == PAD_ERROR_INVALID_ARG);
+    param[0] = 0x1;
     for (const int other : {handle + 1, 0x999, -1}) Require(scePadSetTriggerEffect(other, param.data()) == PAD_ERROR_INVALID_HANDLE);
-    for (const int other : {handle + 1, 0x999, -1}) Require(scePadSetTriggerEffect(other, nullptr) == PAD_ERROR_INVALID_HANDLE);
-    for (const std::uint8_t invalidMask : {0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x0c, 0xff}) {
+    param[0] = 0x0;
+    for (const int other : {handle + 1, 0x999, -1}) Require(scePadSetTriggerEffect(other, param.data()) == PAD_ERROR_INVALID_ARG);
+    param[0] = 0x1;
+    for (const int other : {handle + 1, 0x999, -1}) Require(scePadSetTriggerEffect(other, nullptr) == PAD_ERROR_INVALID_ARG);
+    for (const std::uint8_t invalidMask : {0x00, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x0c, 0xff}) {
         param[0] = invalidMask;
         Require(scePadSetTriggerEffect(handle, param.data()) == PAD_ERROR_INVALID_ARG);
     }
@@ -1384,7 +1412,7 @@ static void CheckTriggerEffect(int user, int handle) {
     param[0] = 0;
     command(0, 0xb65951b8u, {0, 0, 0});
     command(1, 0xffffffffu, {0, 0, 0});
-    Require(scePadSetTriggerEffect(handle, param.data()) == PAD_OK && TriggerIs(0, false, 0, {}, 0) && TriggerIs(1, false, 0, {}, 0));
+    Require(scePadSetTriggerEffect(handle, param.data()) == PAD_ERROR_INVALID_ARG && TriggerIs(0, false, 0, {}, 0) && TriggerIs(1, false, 0, {}, 0));
     command(1, 0, {0, 0, 0});
     param[0] = 0x2;
     Require(scePadSetTriggerEffect(handle, param.data()) == PAD_OK && TriggerIs(0, false, 0, {}, 0) && TriggerIs(1, false, 0, off, 0));
@@ -1421,7 +1449,7 @@ static void CheckTriggerEffect(int user, int handle) {
     Require(scePadClose_nid_postfix(special) == PAD_OK);
     Require(scePadGetTriggerEffectState(special, &info) == PAD_ERROR_INVALID_HANDLE);
     Require(scePadSetTriggerEffect(special, param.data()) == PAD_ERROR_INVALID_HANDLE);
-    Require(scePadSetTriggerEffect(special, nullptr) == PAD_ERROR_INVALID_HANDLE);
+    Require(scePadSetTriggerEffect(special, nullptr) == PAD_ERROR_INVALID_ARG);
     Require(scePadDisableTriggerEffect(special, true) == PAD_ERROR_INVALID_HANDLE);
     Require(scePadDisableTriggerEffect(special, false) == PAD_ERROR_INVALID_HANDLE);
     const std::array<std::uint8_t, 11> vibration{0x26, 0xfc, 0x03, 0x00, 0x49, 0x92, 0x24, 0x00, 0x00, 0x28, 0x00};
@@ -1486,29 +1514,32 @@ static void CheckTriggerEffect(int user, int handle) {
     command(1, 0, {80, 90, 100});
     Require(scePadSetTriggerEffect(handle, param.data()) == PAD_OK && TriggerIs(0, false, 0, off, 0) && TriggerIs(1, false, 0, off, 0));
     for (const auto& data : {
-            std::array<std::uint8_t, 3>{2, 0, 40},
             std::array<std::uint8_t, 3>{2, 9, 40},
             std::array<std::uint8_t, 3>{10, 5, 40},
             std::array<std::uint8_t, 3>{10, 0, 0}}) {
         command(0, 3, data);
-        Require(scePadSetTriggerEffect(handle, param.data()) == PAD_OK && TriggerIs(0, false, 3, off, 0));
+        Require(scePadSetTriggerEffect(handle, param.data()) == PAD_ERROR_INVALID_ARG && TriggerIs(0, false, 0, off, 0));
     }
     for (const auto& data : {
             std::array<std::uint8_t, 3>{1, 5, 8},
             std::array<std::uint8_t, 3>{8, 9, 8},
             std::array<std::uint8_t, 3>{5, 5, 8},
-            std::array<std::uint8_t, 3>{2, 5, 0},
             std::array<std::uint8_t, 3>{2, 5, 9}}) {
         command(0, 2, data);
-        Require(scePadSetTriggerEffect(handle, param.data()) == PAD_OK && TriggerIs(0, false, 2, off, 0));
+        Require(scePadSetTriggerEffect(handle, param.data()) == PAD_ERROR_INVALID_ARG && TriggerIs(0, false, 0, off, 0));
     }
     for (const auto& data : {
             std::array<std::uint8_t, 3>{10, 3, 0},
-            std::array<std::uint8_t, 3>{7, 0, 0},
             std::array<std::uint8_t, 3>{7, 9, 0}}) {
         command(0, 1, data);
-        Require(scePadSetTriggerEffect(handle, param.data()) == PAD_OK && TriggerIs(0, false, 1, off, 0));
+        Require(scePadSetTriggerEffect(handle, param.data()) == PAD_ERROR_INVALID_ARG && TriggerIs(0, false, 0, off, 0));
     }
+    command(0, 3, {2, 0, 40});
+    Require(scePadSetTriggerEffect(handle, param.data()) == PAD_OK && TriggerIs(0, false, 3, off, 0));
+    command(0, 2, {2, 5, 0});
+    Require(scePadSetTriggerEffect(handle, param.data()) == PAD_OK && TriggerIs(0, false, 2, off, 0));
+    command(0, 1, {7, 0, 0});
+    Require(scePadSetTriggerEffect(handle, param.data()) == PAD_OK && TriggerIs(0, false, 1, off, 0));
     command(0, 0, {0, 0, 0});
     command(1, 0, {0, 0, 0});
     param[0] = 0x3;
@@ -1566,7 +1597,7 @@ static void CheckControllerType(int handle) {
     Require(scePadIsRemoteController(handle, nullptr) == PAD_ERROR_INVALID_ARG);
     for (const int invalid : {-9999, -100, -2, -1, 0, handle + 1, 9999}) {
         Require(scePadIsRemoteController(invalid, &remote) == PAD_ERROR_INVALID_HANDLE);
-        Require(scePadIsRemoteController(invalid, nullptr) == PAD_ERROR_INVALID_HANDLE);
+        Require(scePadIsRemoteController(invalid, nullptr) == PAD_ERROR_INVALID_ARG);
     }
 }
 static void CheckControllerQueries(int handle) {
@@ -1678,8 +1709,22 @@ static void CheckInjectedState(const std::filesystem::path& path) {
     Require(turn.timestamp > start.timestamp);
     const auto end = touchCommand("7 0 5000 touch(0,0,127,1)", 0, 0, 127, true);
     Require(end.timestamp > turn.timestamp);
-    const auto lifted = touchCommand("8 0 300 touch(0,0,127,0)", 0, 0, 127, false);
+    const auto lifted = touchCommand("8 0 5000 touch(0,0,127,0)", 0, 0, 127, false);
     Require(lifted.timestamp > end.timestamp);
+    physical.buttons = 0x2000 | 0x100000;
+    physical.touch[0] = {true, 400, 500, 0};
+    PadPublishInput_nid_postfix(physical);
+    physical.buttons = 0x2000;
+    physical.touch[0] = {};
+    PadPublishInput_nid_postfix(physical);
+    const auto clicked = Pad::ReadState();
+    Require(clicked.buttons == (0x2000 | 0x100000) && clicked.touch_data_touch_num == 0);
+    physical.touchLeft = true;
+    PadPublishInput_nid_postfix(physical);
+    physical.touchLeft = false;
+    PadPublishInput_nid_postfix(physical);
+    const auto halfKey = Pad::ReadState();
+    Require(halfKey.buttons == 0x2000 && halfKey.touch_data_touch_num == 0);
     touchCommand("9 0 150 touch(960,471,0,1)", 960, 471, 0, true);
     std::this_thread::sleep_for(std::chrono::milliseconds(160));
     Require(Pad::ReadState().touch_data_touch_num == 0);
@@ -1732,7 +1777,8 @@ static void CheckInjectedTimelineBetweenReads(const std::filesystem::path& path)
     } while (std::chrono::steady_clock::now() < deadline);
     Require((first.buttons & 0x2000) != 0);
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
-    const int count = Pad::Read(samples, 64);
+    const int count = Pad::Read(samples, 6);
+    Require(count == 6);
     int presses = 0;
     std::uint32_t previous = 0;
     for (int index = 0; index < count; ++index) {
@@ -1837,10 +1883,37 @@ static void CheckCaptureHidesEarlierInjectedInput(const std::filesystem::path& p
     std::this_thread::sleep_for(std::chrono::milliseconds(80));
     PadPublishInput_nid_postfix(captured);
     const int count = Pad::Read(samples, 64);
-    Require(count >= 1);
+    Require(count >= 3);
+    Require(samples[1].timestamp - samples[0].timestamp == 40000);
     for (int index = 0; index < count; ++index) Require(samples[index].buttons == intercepted);
     PadPublishInput_nid_postfix(PadInputState{});
     Pad::Read(samples, 64);
+}
+
+static void CheckBufferedDialogPress(const std::filesystem::path& path) {
+    constexpr std::uint32_t cross = static_cast<std::uint32_t>(Pad::PadButton::Cross);
+    PadData samples[64]{};
+    Pad::Read(samples, 64);
+    std::ofstream(path) << "APS5_PAD_TIMELINE 1 18 3\n0 250 16384\n250 100 24576\n400 40 16384\n";
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    for (;;) {
+        PadInputState dialog{};
+        PadApplyInjectedInput_nid_postfix(&dialog);
+        if ((dialog.buttons & cross) != 0) break;
+        Require(std::chrono::steady_clock::now() < deadline);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    PadInputState captured{};
+    captured.intercepted = true;
+    PadPublishInput_nid_postfix(captured);
+    Pad::Read(samples, 64);
+    PadPublishInput_nid_postfix(PadInputState{});
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    const int count = Pad::Read(samples, 64);
+    Require(count >= 5 && samples[0].buttons == 0);
+    Require(CountPresses(samples, count, cross) == 1);
+    Require(CountPresses(samples, count, 0x2000) == 1);
+    Require(samples[count - 2].buttons == cross && samples[count - 1].buttons == 0);
 }
 
 static std::vector<std::pair<std::uint64_t, std::uint32_t>> RecordedButtons(const std::filesystem::path& path) {
@@ -1924,7 +1997,7 @@ static void CheckPortZeroWithdrawn() {
     PadControllerInformation controllerInfo;
     std::memset(&controllerInfo, 0xff, sizeof(controllerInfo));
     Require(scePadGetControllerInformation(handle, &controllerInfo) == PAD_OK);
-    Require(!controllerInfo.connected && controllerInfo.connectedCount == 0);
+    Require(!controllerInfo.connected && controllerInfo.connectedCount == data[0].connected_count && data[0].connected_count != 0);
     PadInfo info;
     std::memset(&info, 0xff, sizeof(info));
     Require(scePadGetInfo_nid_postfix(&info) == PAD_OK);
@@ -1943,6 +2016,85 @@ static void CheckPortZeroWithdrawn() {
     Require(scePadReadState(handle, data) == PAD_OK);
     Require(data[0].connected && (data[0].buttons & 0x4000) != 0);
     if (!wasOpen) Require(scePadClose_nid_postfix(handle) == PAD_OK);
+}
+
+static void CheckShortReadsReturnNewestInput(int handle) {
+    PadData drained[64]{};
+    PadData sample{};
+    PadInputState moving;
+    moving.hasMotion = true;
+    const auto publish = [&moving](int reports) {
+        for (int report = 0; report < reports; ++report) {
+            moving.gyro[1] += 0.01f;
+            ++moving.sticks[0];
+            PadPublishInput_nid_postfix(moving);
+        }
+    };
+    scePadRead_nid_postfix(handle, drained, 64);
+    for (int frame = 0; frame < 40; ++frame) {
+        publish(3);
+        Require(scePadRead_nid_postfix(handle, &sample, 1) == 1);
+        Require(sample.left_stick_x == moving.sticks[0]);
+    }
+
+    moving.sticks[0] = 0;
+    publish(5);
+    PadData several[3]{};
+    Require(scePadRead_nid_postfix(handle, several, 3) == 3);
+    for (int index = 0; index < 3; ++index) Require(several[index].left_stick_x == index + 3);
+
+    const PadInputState released = moving;
+    std::array<PadInputState, 6> contacts{};
+    contacts.fill(released);
+    contacts[0].buttons = static_cast<std::uint32_t>(Pad::PadButton::Cross);
+    contacts[1].touchLeft = true;
+    contacts[2].touchRight = true;
+    contacts[3].touch[0].active = true;
+    contacts[4].touch[1].active = true;
+    contacts[5].intercepted = true;
+    const auto touched = [](const PadData& data) { return data.buttons != 0 || data.touch_data_touch_num != 0; };
+    for (const auto& contact : contacts) {
+        for (const int held : {3, 70}) {
+            publish(4);
+            moving = contact;
+            publish(held);
+            Require(scePadRead_nid_postfix(handle, &sample, 1) == 1);
+            Require(touched(sample) && sample.left_stick_x == moving.sticks[0]);
+            moving = released;
+            publish(2);
+            Require(scePadRead_nid_postfix(handle, &sample, 1) == 1);
+            Require(!touched(sample) && sample.left_stick_x == moving.sticks[0]);
+
+            moving = contact;
+            publish(held);
+            moving = released;
+            publish(2);
+            Require(scePadRead_nid_postfix(handle, &sample, 1) == 1);
+            Require(touched(sample));
+            Require(scePadRead_nid_postfix(handle, &sample, 1) == 1);
+            Require(!touched(sample) && sample.left_stick_x == moving.sticks[0]);
+        }
+    }
+    PadPublishInput_nid_postfix(PadInputState{});
+    scePadRead_nid_postfix(handle, drained, 64);
+}
+
+static void CheckShortReadsKeepTheRotation(int handle) {
+    PadData drained[64]{};
+    PadData sample{};
+    Require(scePadSetMotionSensorState(handle, true) == PAD_OK);
+    Require(scePadResetOrientation(handle) == PAD_OK);
+    scePadRead_nid_postfix(handle, drained, 64);
+    for (const float rate : {1.0f, 1.01f, 1.02f, 0.0f}) {
+        PadInputState turning;
+        turning.hasMotion = true;
+        turning.gyro = {0.0f, 0.0f, rate};
+        PadPublishInput_nid_postfix(turning);
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    Require(scePadRead_nid_postfix(handle, &sample, 1) == 1);
+    Require(sample.angular_velocity_z == 0.0f && sample.orientation_z > 0.01f);
+    Require(scePadSetMotionSensorState(handle, false) == PAD_OK);
 }
 
 static void CheckQueuedMotionSampleTimes(int handle) {
@@ -1992,8 +2144,44 @@ static void CheckSecondPortConnection(int user) {
     if (!firstWasOpen) Require(scePadClose_nid_postfix(first) == PAD_OK);
 }
 
+static void CheckSecondPortReconnect(int user) {
+    constexpr int port = 1;
+    const int handle = scePadOpen_nid_postfix(user + port, PAD_PORT_TYPE_STANDARD, 0, nullptr);
+    Require(handle > 0);
+    PadInputState oldInput;
+    oldInput.buttons = static_cast<std::uint32_t>(Pad::PadButton::Cross);
+    oldInput.sticks[0] = 255;
+    oldInput.touch[0] = {true, 300, 240, 0};
+    PadSetPortConnected_nid_postfix(port, true);
+    PadPublishInputForPort_nid_postfix(port, oldInput);
+    PadSetPortConnected_nid_postfix(port, false);
+    PadPublishInputForPort_nid_postfix(port, PadInputState{});
+    PadSetPortConnected_nid_postfix(port, true);
+
+    PadData state{};
+    Require(scePadReadState(handle, &state) == PAD_OK);
+    Require(state.connected && state.buttons == 0 && state.left_stick_x == 128 && state.touch_data_touch_num == 0);
+    PadData samples[4]{};
+    Require(scePadRead_nid_postfix(handle, samples, 4) == 1);
+    Require(samples[0].connected && samples[0].buttons == 0 && samples[0].left_stick_x == 128 && samples[0].touch_data_touch_num == 0);
+
+    PadInputState replacement;
+    replacement.buttons = static_cast<std::uint32_t>(Pad::PadButton::Circle);
+    replacement.sticks[0] = 8;
+    PadPublishInputForPort_nid_postfix(port, oldInput);
+    PadSetPortConnected_nid_postfix(port, false);
+    PadPublishInputForPort_nid_postfix(port, PadInputState{});
+    PadSetPortConnected_nid_postfix(port, true);
+    PadPublishInputForPort_nid_postfix(port, replacement);
+    PadSetPortConnected_nid_postfix(port, true);
+    Require(scePadRead_nid_postfix(handle, samples, 4) == 1);
+    Require(samples[0].connected && samples[0].buttons == replacement.buttons && samples[0].left_stick_x == 8);
+    PadSetPortConnected_nid_postfix(port, false);
+    Require(scePadClose_nid_postfix(handle) == PAD_OK);
+}
+
 int main() {
-    CheckConcurrentSpecialOpens();
+    Require(ProcessParametersFixture::SetCompiledSdkVersion(0x08000000));
     CheckInputCommands();
     CheckInputCommandReplacement();
     std::uint32_t accessibilityState = 7;
@@ -2070,33 +2258,12 @@ int main() {
     constexpr int invalidUserId = static_cast<int>(0x809b0001);
     constexpr int user = 0x10000000;
 
-    Require(scePadGetHandle(user, 0, 0) == noHandle);
-    for (const int invalidUser : {-1, 0, 0x10000005}) Require(scePadGetHandle(invalidUser, 0, 0) == noHandle);
-    Require(scePadOpen_nid_postfix(user, 1, 0, nullptr) == PAD_ERROR_INVALID_ARG);
-    Require(scePadOpen_nid_postfix(user, 0, 1, nullptr) == static_cast<int>(0x809b0003));
-    for (const int type : {3, 4}) Require(scePadOpen_nid_postfix(user, type, 0, nullptr) == PAD_ERROR_INVALID_ARG);
-    for (const int negativeUser : {-1, -2, -100, -2147483647 - 1}) {
-        for (const int type : {0, 2, 3, 4}) Require(scePadOpen_nid_postfix(negativeUser, type, 0, nullptr) == invalidUserId);
-        Require(scePadOpen_nid_postfix(negativeUser, 0, 1, nullptr) == invalidUserId);
-        Require(scePadOpen_nid_postfix(negativeUser, 1, 0, nullptr) == PAD_ERROR_INVALID_ARG);
+    for (const int type : {PAD_PORT_TYPE_STANDARD, 1, PAD_PORT_TYPE_SPECIAL}) {
+        Require(scePadGetHandle(user, type, 0) == PAD_ERROR_NOT_INITIALIZED);
+        for (const int anyUser : {user, -1}) Require(scePadOpen_nid_postfix(anyUser, type, 0, nullptr) == PAD_ERROR_NOT_INITIALIZED);
     }
-    Require(scePadOpen_nid_postfix(0, PAD_PORT_TYPE_SPECIAL, 0, nullptr) == noHandle);
-    for (const int type : {5, 6, 16, 0xff, -1}) Require(scePadOpen_nid_postfix(user, type, 0, nullptr) == PAD_ERROR_INVALID_ARG);
-    Require(scePadGetHandle(user, 0, 0) == noHandle);
-    const unsigned char wheel[16]{0xb7, 0x0e, 0x04, 0x0e, 0x08, 0x6e, 0x01};
-    Require(scePadOpenExt(user, PAD_PORT_TYPE_SPECIAL, 0, wheel) == static_cast<int>(0x80920007));
-    Require(scePadOpenExt(user, PAD_PORT_TYPE_SPECIAL, 1, wheel) == PAD_ERROR_INVALID_ARG);
-    Require(scePadOpenExt(user, PAD_PORT_TYPE_SPECIAL, 0, nullptr) == PAD_ERROR_INVALID_ARG);
-    Require(scePadGetHandle(user, 0, 0) == noHandle);
-    const int earlySpecial = scePadOpen_nid_postfix(user, PAD_PORT_TYPE_SPECIAL, 0, nullptr);
-    Require(earlySpecial > 0);
-    Require(!scePadIsValidHandle(earlySpecial, PAD_PORT_TYPE_SPECIAL));
-    Require(scePadGetHandle(user, 0, 0) == noHandle);
-    Require(scePadGetHandle(user, PAD_PORT_TYPE_SPECIAL, 0) == earlySpecial);
-    Require(scePadClose_nid_postfix(earlySpecial) == PAD_OK);
-    Require(scePadGetHandle(user, PAD_PORT_TYPE_SPECIAL, 0) == noHandle);
-    const int earlyPad = scePadOpen_nid_postfix(user, PAD_PORT_TYPE_STANDARD, 0, nullptr);
-    Require(earlyPad > 0);
+    constexpr int earlyPad = PAD_HANDLE;
+    Require(scePadClose_nid_postfix(earlyPad) == PAD_ERROR_NOT_INITIALIZED);
     PadData earlyPadData{};
     Require(scePadRead_nid_postfix(0x999, &earlyPadData, 1) == PAD_ERROR_NOT_INITIALIZED);
     Require(scePadRead_nid_postfix(earlyPad, &earlyPadData, 1) == PAD_ERROR_NOT_INITIALIZED);
@@ -2113,9 +2280,29 @@ int main() {
     }
     Require(scePadReadState(0x999, nullptr) == PAD_ERROR_INVALID_ARG);
     Require(scePadReadState(earlyPad, nullptr) == PAD_ERROR_INVALID_ARG);
-    Require(scePadClose_nid_postfix(earlyPad) == PAD_OK);
     PadSetPortConnected_nid_postfix(1, true);
     Require(scePadInit_nid_postfix() == 0);
+    CheckConcurrentSpecialOpens();
+    Require(scePadGetHandle(user, 0, 0) == noHandle);
+    for (const int invalidUser : {-1, 0, 0x10000005}) Require(scePadGetHandle(invalidUser, 0, 0) == noHandle);
+    Require(scePadOpen_nid_postfix(user, 1, 0, nullptr) == PAD_ERROR_INVALID_ARG);
+    Require(scePadOpen_nid_postfix(user, 0, 1, nullptr) == static_cast<int>(0x809b0003));
+    for (const int negativeUser : {-1, -2, -100, -2147483647 - 1}) {
+        for (const int type : {0, 2}) Require(scePadOpen_nid_postfix(negativeUser, type, 0, nullptr) == invalidUserId);
+        Require(scePadOpen_nid_postfix(negativeUser, 0, 1, nullptr) == invalidUserId);
+        Require(scePadOpen_nid_postfix(negativeUser, 1, 0, nullptr) == PAD_ERROR_INVALID_ARG);
+    }
+    Require(scePadOpen_nid_postfix(0, PAD_PORT_TYPE_SPECIAL, 0, nullptr) == noHandle);
+    for (const int type : {5, 6, 16, 0xff, -1}) Require(scePadOpen_nid_postfix(user, type, 0, nullptr) == PAD_ERROR_INVALID_ARG);
+    Require(scePadGetHandle(user, 0, 0) == noHandle);
+    const unsigned char wheel[16]{0xb7, 0x0e, 0x04, 0x0e, 0x08, 0x6e, 0x01};
+    const int wheelHandle = scePadOpenExt(user, PAD_PORT_TYPE_SPECIAL, 0, wheel);
+    Require(wheelHandle >= PAD_EXT_HANDLE);
+    Require(scePadOpenExt(user, PAD_PORT_TYPE_SPECIAL, 0, wheel) == static_cast<int>(0x80920004));
+    Require(scePadClose_nid_postfix(wheelHandle) == PAD_OK);
+    Require(scePadOpenExt(user, PAD_PORT_TYPE_SPECIAL, 1, wheel) == PAD_ERROR_INVALID_ARG);
+    Require(scePadOpenExt(user, PAD_PORT_TYPE_SPECIAL, 0, nullptr) == PAD_ERROR_INVALID_ARG);
+    Require(scePadGetHandle(user, 0, 0) == noHandle);
     CheckGetInfoGuestOutput();
     PadInfo initInfo{};
     Require(scePadGetInfo_nid_postfix(&initInfo) == PAD_OK);
@@ -2130,6 +2317,7 @@ int main() {
     Require(scePadGetHandle(user, 0, 0) == handle);
     for (const int invalidUser : {-1, 0, 0x10000005}) Require(scePadGetHandle(invalidUser, 0, 0) == noHandle);
     CheckSpecialPort(user, handle);
+    CheckTiltCorrectionStartsOff(0, handle);
     CheckTiltCorrection(handle);
     CheckAngularVelocityDeadband(handle);
     CheckResetOrientationStartsFromReset(handle);
@@ -2143,6 +2331,8 @@ int main() {
     CheckExtControllerInformation(handle);
     CheckPartialTrigger();
     CheckReadQueue(handle);
+    CheckShortReadsReturnNewestInput(handle);
+    CheckShortReadsKeepTheRotation(handle);
     CheckQueuedMotionSampleTimes(handle);
     CheckTapBetweenReads();
     CheckCaptureHidesEarlierInput();
@@ -2170,6 +2360,7 @@ int main() {
     CheckInjectedRecordingKeepsChangeTimes(commandPath, recordingPath);
     CheckInjectedTimelineWithQueuedPhysicalInput(commandPath);
     CheckCaptureHidesEarlierInjectedInput(commandPath);
+    CheckBufferedDialogPress(commandPath);
     PadLightBarParam lightBar{255, 128, 64};
     Require(scePadSetLightBar(handle, &lightBar) == PAD_OK);
     Require(scePadSetLightBar(handle, nullptr) == PAD_ERROR_INVALID_ARG);
@@ -2196,8 +2387,13 @@ int main() {
     Require(scePadClose_nid_postfix(handle) == 0);
     Require(scePadGetHandle(user, 0, 0) == noHandle);
     Require(!scePadIsValidHandle(handle, PAD_PORT_TYPE_STANDARD));
-    Require(scePadSetLightBar(handle, &lightBar) == PAD_OK && LightBarIs(0, true, 255, 128, 64));
+    Require(scePadSetLightBar(handle, &lightBar) == PAD_ERROR_INVALID_HANDLE);
+    Pad::SetLightBar(0, true, 255, 128, 64);
     Require(scePadResetLightBarAll() == PAD_OK && LightBarIs(0, true, 255, 128, 64));
+    Require(scePadResetLightBar(handle) == PAD_ERROR_INVALID_HANDLE && LightBarIs(0, true, 255, 128, 64));
+    Require(scePadSetAngularVelocityDeadbandState(handle, false) == PAD_ERROR_INVALID_HANDLE);
+    Require(scePadSetAngularVelocityBiasCorrectionState(handle, false) == PAD_ERROR_INVALID_HANDLE);
+    Require(scePadOpen_nid_postfix(user, 0, 0, nullptr) == handle);
     Require(scePadResetLightBar(handle) == PAD_OK && LightBarIs(0, false, 0, 0, 0));
     Require(scePadUnknown_n3kSX62fgNo() == PAD_OK);
     Require(scePadSetVibrationTriggerEffectWeakWhileEmbeddedMicInUse(true) == 0);
@@ -2217,7 +2413,7 @@ int main() {
     const int handle2 = scePadOpen_nid_postfix(user2, 0, 0, nullptr);
     Require(handle2 == PAD_HANDLE_BASE + 1);
     Require(scePadGetHandle(user2, 0, 0) == handle2);
-    Require(scePadIsValidHandle(handle2, PAD_PORT_TYPE_STANDARD) && scePadIsValidHandle(handle, PAD_PORT_TYPE_STANDARD) == false);
+    Require(scePadIsValidHandle(handle2, PAD_PORT_TYPE_STANDARD) && scePadIsValidHandle(handle, PAD_PORT_TYPE_STANDARD));
 
     PadInputState p2Input{};
     p2Input.buttons = static_cast<std::uint32_t>(Pad::PadButton::Triangle);
@@ -2268,9 +2464,9 @@ int main() {
     Require(scePadSetVibration(handle2 + 99, &vibMixed) == PAD_ERROR_INVALID_HANDLE);
     for (const int invalidHandle : {-1, -2, -100, -9999}) {
         Require(scePadSetVibration(invalidHandle, &vibMixed) == PAD_ERROR_INVALID_HANDLE);
-        Require(scePadSetVibration(invalidHandle, nullptr) == PAD_ERROR_INVALID_HANDLE);
+        Require(scePadSetVibration(invalidHandle, nullptr) == PAD_ERROR_INVALID_ARG);
     }
-    Require(scePadSetVibration(handle2 + 99, nullptr) == PAD_ERROR_INVALID_HANDLE);
+    Require(scePadSetVibration(handle2 + 99, nullptr) == PAD_ERROR_INVALID_ARG);
     Require(scePadSetVibration(handle2, nullptr) == PAD_ERROR_INVALID_ARG);
 
     const PadLightBarBlinkingParameter blinkParam{};
@@ -2288,9 +2484,13 @@ int main() {
     Require(scePadSetLightBar(handle2, nullptr) == PAD_ERROR_INVALID_ARG);
 
     const std::array<std::uint8_t, 120> triggerZero{};
-    Require(scePadSetTriggerEffect(handle2, triggerZero.data()) == PAD_OK);
-    Require(scePadSetTriggerEffect(handle2 + 99, triggerZero.data()) == PAD_ERROR_INVALID_HANDLE);
-    Require(scePadSetTriggerEffect(-1, triggerZero.data()) == PAD_ERROR_INVALID_HANDLE);
+    const std::array<std::uint8_t, 120> triggerOff{0x3};
+    Require(scePadSetTriggerEffect(handle2, triggerZero.data()) == PAD_ERROR_INVALID_ARG);
+    Require(scePadSetTriggerEffect(handle2, triggerOff.data()) == PAD_OK);
+    Require(scePadSetTriggerEffect(handle2 + 99, triggerZero.data()) == PAD_ERROR_INVALID_ARG);
+    Require(scePadSetTriggerEffect(-1, triggerZero.data()) == PAD_ERROR_INVALID_ARG);
+    Require(scePadSetTriggerEffect(handle2 + 99, triggerOff.data()) == PAD_ERROR_INVALID_HANDLE);
+    Require(scePadSetTriggerEffect(-1, triggerOff.data()) == PAD_ERROR_INVALID_HANDLE);
     Require(scePadSetTriggerEffect(handle2, nullptr) == PAD_ERROR_INVALID_ARG);
     errno = 71;
     Require(scePadSetTriggerEffect(handle2, reinterpret_cast<const void*>(0x10)) == PAD_ERROR_INVALID_ARG);
@@ -2346,6 +2546,8 @@ int main() {
     PadPublishInputForPort_nid_postfix(0, PadInputState{});
     PadPublishInputForPort_nid_postfix(1, PadInputState{});
 
+    CheckTiltCorrectionStartsOff(1, handle2);
+
     PadInputState tilted2;
     tilted2.hasMotion = true;
     tilted2.accel = {9.80665f, 0.0f, 0.0f};
@@ -2372,8 +2574,9 @@ int main() {
     Require(scePadClose_nid_postfix(handle2) == 0);
     Require(scePadGetHandle(user2, 0, 0) == noHandle);
     Require(!scePadIsValidHandle(handle2, PAD_PORT_TYPE_STANDARD));
-    Require(scePadSetAngularVelocityDeadbandState(handle2, false) == PAD_OK);
+    Require(scePadSetAngularVelocityDeadbandState(handle2, false) == PAD_ERROR_INVALID_HANDLE);
     Require(scePadSetAngularVelocityDeadbandState(handle2 + 1, false) == PAD_ERROR_INVALID_HANDLE);
     CheckPortZeroWithdrawn();
     CheckSecondPortConnection(user);
+    CheckSecondPortReconnect(user);
 }

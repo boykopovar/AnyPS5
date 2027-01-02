@@ -53,9 +53,11 @@ add_library(relinker_core STATIC
         ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/ClzeroLowering.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/ReciprocalOperands.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/ReciprocalLowering.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/SharedStubData.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/WideStoreOperands.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/WideStoreLowering.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/ScalarCompareOperands.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/ScalarResult.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/MaskedStoreLowering.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/AndnLowering.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/BlsLowering.cpp
@@ -70,6 +72,8 @@ add_library(relinker_core STATIC
         ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/PermuteLowering.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/WidenBroadcastLowering.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/F16cLowering.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/VariableShiftLowering.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/GatherLowering.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/parsing/ElfReader.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/parsing/Self/SelfParser.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/parsing/Self/SelfElfBuilder.cpp
@@ -80,6 +84,7 @@ add_library(relinker_core STATIC
         ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/analysis/CallSiteResolver.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/analysis/CodeInstructionCollector.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/analysis/SceCodeExtent.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/analysis/ReferencedTail.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/analysis/RelativeJumpTables.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/analysis/ReplacedPltStubs.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/analysis/UnusedNidFilter.cpp
@@ -96,6 +101,7 @@ add_library(relinker_core STATIC
         ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/output/CallRegistryWriter.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/patching/GamePatch.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/pipeline/Conversion.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/pipeline/RedZoneFraming.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/pipeline/RelinkerPipeline.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/../libs/nid/src/NidCompute.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/../libs/nid/src/Sha1.cpp
@@ -120,6 +126,15 @@ if(BUILD_TESTING)
     target_include_directories(console_progress_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/cli/include ${CMAKE_CURRENT_SOURCE_DIR}/domain/include)
     add_test(NAME console_progress COMMAND console_progress_tests)
     set_tests_properties(console_progress PROPERTIES TIMEOUT 20)
+
+    add_test_executable(native_modules_tests
+        ${CMAKE_CURRENT_SOURCE_DIR}/cli/tests/NativeModulesTests.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/cli/src/NativeModules.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/io/src/FileReader.cpp)
+    target_link_libraries(native_modules_tests PRIVATE relinker_core)
+    target_include_directories(native_modules_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/cli/include ${CMAKE_CURRENT_SOURCE_DIR}/../libs)
+    add_test(NAME native_modules COMMAND native_modules_tests)
+    set_tests_properties(native_modules PROPERTIES TIMEOUT 20)
 
     add_test_executable(guest_load_ranges_tests ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/GuestLoadRangesTests.cpp)
     target_link_libraries(guest_load_ranges_tests PRIVATE relinker_core)
@@ -191,6 +206,16 @@ if(BUILD_TESTING)
     add_test(NAME widen_broadcast_lowering COMMAND widen_broadcast_lowering_tests)
     set_tests_properties(widen_broadcast_lowering PROPERTIES TIMEOUT 120)
 
+    add_test_executable(variable_shift_lowering_tests ${CMAKE_CURRENT_SOURCE_DIR}/codegen/tests/VariableShiftLoweringTests.cpp)
+    target_link_libraries(variable_shift_lowering_tests PRIVATE relinker_core)
+    add_test(NAME variable_shift_lowering COMMAND variable_shift_lowering_tests)
+    set_tests_properties(variable_shift_lowering PROPERTIES TIMEOUT 60)
+
+    add_test_executable(gather_lowering_tests ${CMAKE_CURRENT_SOURCE_DIR}/codegen/tests/GatherLoweringTests.cpp)
+    target_link_libraries(gather_lowering_tests PRIVATE relinker_core)
+    add_test(NAME gather_lowering COMMAND gather_lowering_tests)
+    set_tests_properties(gather_lowering PROPERTIES TIMEOUT 60)
+
     add_test_executable(f16c_lowering_tests ${CMAKE_CURRENT_SOURCE_DIR}/codegen/tests/F16cLoweringTests.cpp)
     target_link_libraries(f16c_lowering_tests PRIVATE relinker_core)
     add_test(NAME f16c_lowering COMMAND f16c_lowering_tests)
@@ -206,6 +231,11 @@ if(BUILD_TESTING)
     add_test(NAME mulx_lowering COMMAND mulx_lowering_tests)
     set_tests_properties(mulx_lowering PROPERTIES TIMEOUT 20)
 
+    add_test_executable(reciprocal_lowering_tests ${CMAKE_CURRENT_SOURCE_DIR}/codegen/tests/ReciprocalLoweringTests.cpp)
+    target_link_libraries(reciprocal_lowering_tests PRIVATE relinker_core)
+    add_test(NAME reciprocal_lowering COMMAND reciprocal_lowering_tests)
+    set_tests_properties(reciprocal_lowering PROPERTIES TIMEOUT 120)
+
     add_test_executable(relinker_conversion_tests ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/ConversionTests.cpp)
     target_link_libraries(relinker_conversion_tests PRIVATE relinker_core)
     add_test(NAME relinker_conversion COMMAND relinker_conversion_tests)
@@ -213,10 +243,9 @@ if(BUILD_TESTING)
 
     add_test_executable(native_path_tests
         ${CMAKE_CURRENT_SOURCE_DIR}/io/tests/NativePathTests.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/io/src/NativePath.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/io/src/FileReader.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/io/src/FileWriter.cpp)
-    target_include_directories(native_path_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/io/include ${CMAKE_CURRENT_SOURCE_DIR}/domain/include)
+    target_link_libraries(native_path_tests PRIVATE relinker_core)
     if(WIN32)
         target_link_libraries(native_path_tests PRIVATE advapi32)
     endif()
@@ -227,6 +256,11 @@ if(BUILD_TESTING)
     target_link_libraries(relinker_game_patch_tests PRIVATE relinker_core)
     add_test(NAME relinker_game_patch COMMAND relinker_game_patch_tests)
     set_tests_properties(relinker_game_patch PROPERTIES TIMEOUT 30)
+
+    add_test_executable(red_zone_framing_tests ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/RedZoneFramingTests.cpp)
+    target_link_libraries(red_zone_framing_tests PRIVATE relinker_core)
+    add_test(NAME red_zone_framing COMMAND red_zone_framing_tests)
+    set_tests_properties(red_zone_framing PROPERTIES TIMEOUT 20)
 
     add_test_executable(call_registry_writer_tests ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/CallRegistryWriterTests.cpp)
     target_link_libraries(call_registry_writer_tests PRIVATE relinker_core)
@@ -243,9 +277,43 @@ if(ANYPS5_BUILD_FUZZERS)
     add_test_executable(relinker_conversion_fuzzer ${CMAKE_CURRENT_SOURCE_DIR}/fuzz/ConversionFuzzer.cpp)
     target_link_libraries(relinker_conversion_fuzzer PRIVATE relinker_core)
     target_link_options(relinker_conversion_fuzzer PRIVATE -fsanitize=fuzzer)
+
+    add_test_executable(relinker_elf_parser_fuzzer ${CMAKE_CURRENT_SOURCE_DIR}/fuzz/ElfParserFuzzer.cpp)
+    target_link_libraries(relinker_elf_parser_fuzzer PRIVATE relinker_core)
+    target_link_options(relinker_elf_parser_fuzzer PRIVATE -fsanitize=fuzzer)
+
+    add_test_executable(relinker_unwind_descriptor_fuzzer ${CMAKE_CURRENT_SOURCE_DIR}/fuzz/UnwindDescriptorFuzzer.cpp)
+    target_link_libraries(relinker_unwind_descriptor_fuzzer PRIVATE relinker_core)
+    target_link_options(relinker_unwind_descriptor_fuzzer PRIVATE -fsanitize=fuzzer)
+
+    add_test_executable(relinker_guest_module_fuzzer ${CMAKE_CURRENT_SOURCE_DIR}/fuzz/GuestModuleFuzzer.cpp)
+    target_link_libraries(relinker_guest_module_fuzzer PRIVATE relinker_core)
+    target_link_options(relinker_guest_module_fuzzer PRIVATE -fsanitize=fuzzer)
+    add_test_executable(relinker_self_reader_fuzzer ${CMAKE_CURRENT_SOURCE_DIR}/fuzz/SelfReaderFuzzer.cpp)
+    target_link_libraries(relinker_self_reader_fuzzer PRIVATE relinker_core)
+    target_link_options(relinker_self_reader_fuzzer PRIVATE -fsanitize=fuzzer)
     if(BUILD_TESTING)
-        add_test(NAME relinker_conversion_fuzzer COMMAND relinker_conversion_fuzzer -runs=20000 -seed=1)
-        set_tests_properties(relinker_conversion_fuzzer PROPERTIES TIMEOUT 120)
+        find_package(Python3 QUIET COMPONENTS Interpreter)
+        if(Python3_Interpreter_FOUND)
+            file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/conversion-fuzz-corpus" "${CMAKE_CURRENT_BINARY_DIR}/unwind-descriptor-fuzz-corpus")
+            add_test(NAME relinker_conversion_fuzz_seeds COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_SOURCE_DIR}/tools/relinker_fuzz_seeds.py "${CMAKE_CURRENT_BINARY_DIR}/conversion-fuzz-seeds")
+            set_tests_properties(relinker_conversion_fuzz_seeds PROPERTIES TIMEOUT 60 FIXTURES_SETUP relinker_conversion_fuzz_seeds)
+            add_test(NAME relinker_conversion_fuzzer COMMAND relinker_conversion_fuzzer -runs=2000 -seed=1 "${CMAKE_CURRENT_BINARY_DIR}/conversion-fuzz-corpus" "${CMAKE_CURRENT_BINARY_DIR}/conversion-fuzz-seeds")
+            set_tests_properties(relinker_conversion_fuzzer PROPERTIES TIMEOUT 120 FIXTURES_REQUIRED relinker_conversion_fuzz_seeds)
+            add_test(NAME relinker_unwind_descriptor_fuzzer COMMAND relinker_unwind_descriptor_fuzzer -runs=20000 -seed=1 "${CMAKE_CURRENT_BINARY_DIR}/unwind-descriptor-fuzz-corpus" "${CMAKE_CURRENT_BINARY_DIR}/conversion-fuzz-seeds")
+            set_tests_properties(relinker_unwind_descriptor_fuzzer PROPERTIES TIMEOUT 60 FIXTURES_REQUIRED relinker_conversion_fuzz_seeds)
+            add_test(NAME relinker_guest_module_fuzz_seeds COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_SOURCE_DIR}/tools/relinker_fuzz_seeds.py --fuzzer guest-module "${CMAKE_CURRENT_BINARY_DIR}/guest-module-fuzz-seeds")
+            set_tests_properties(relinker_guest_module_fuzz_seeds PROPERTIES TIMEOUT 60 FIXTURES_SETUP relinker_guest_module_fuzz_seeds)
+            add_test(NAME relinker_guest_module_fuzzer COMMAND relinker_guest_module_fuzzer -runs=5000 -seed=1 "${CMAKE_CURRENT_BINARY_DIR}/guest-module-fuzz-seeds")
+            set_tests_properties(relinker_guest_module_fuzzer PROPERTIES TIMEOUT 120 FIXTURES_REQUIRED relinker_guest_module_fuzz_seeds)
+            add_test(NAME relinker_self_reader_fuzz_seeds COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_SOURCE_DIR}/tools/relinker_fuzz_seeds.py --fuzzer self-reader "${CMAKE_CURRENT_BINARY_DIR}/self-reader-fuzz-seeds")
+            set_tests_properties(relinker_self_reader_fuzz_seeds PROPERTIES TIMEOUT 60 FIXTURES_SETUP relinker_self_reader_fuzz_seeds)
+            add_test(NAME relinker_self_reader_fuzzer COMMAND relinker_self_reader_fuzzer -runs=20000 -seed=1 "${CMAKE_CURRENT_BINARY_DIR}/self-reader-fuzz-seeds")
+            set_tests_properties(relinker_self_reader_fuzzer PROPERTIES TIMEOUT 120 FIXTURES_REQUIRED relinker_self_reader_fuzz_seeds)
+        endif()
     endif()
     add_test_executable(relinker_elf_reader_fuzzer ${CMAKE_CURRENT_SOURCE_DIR}/fuzz/ElfReaderFuzzer.cpp)
     target_link_libraries(relinker_elf_reader_fuzzer PRIVATE relinker_core)
@@ -253,10 +321,13 @@ if(ANYPS5_BUILD_FUZZERS)
     add_test_executable(relinker_fuzz_seeds ${CMAKE_CURRENT_SOURCE_DIR}/fuzz/ElfSeedWriter.cpp)
     target_link_libraries(relinker_fuzz_seeds PRIVATE relinker_core)
     if(BUILD_TESTING)
-        add_test(NAME relinker_fuzz_seeds COMMAND relinker_fuzz_seeds "${CMAKE_CURRENT_BINARY_DIR}/fuzz-seeds")
-        set_tests_properties(relinker_fuzz_seeds PROPERTIES TIMEOUT 60 FIXTURES_SETUP relinker_fuzz_seeds)
-        add_test(NAME relinker_elf_reader_fuzzer COMMAND relinker_elf_reader_fuzzer -runs=20000 -seed=1 "${CMAKE_CURRENT_BINARY_DIR}/fuzz-seeds")
-        set_tests_properties(relinker_elf_reader_fuzzer PROPERTIES TIMEOUT 120 FIXTURES_REQUIRED relinker_fuzz_seeds)
+        file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/elf-reader-fuzz-corpus" "${CMAKE_CURRENT_BINARY_DIR}/elf-parser-fuzz-corpus")
+        add_test(NAME relinker_elf_fuzz_seeds COMMAND relinker_fuzz_seeds "${CMAKE_CURRENT_BINARY_DIR}/fuzz-seeds")
+        set_tests_properties(relinker_elf_fuzz_seeds PROPERTIES TIMEOUT 60 FIXTURES_SETUP relinker_elf_fuzz_seeds)
+        add_test(NAME relinker_elf_reader_fuzzer COMMAND relinker_elf_reader_fuzzer -runs=20000 -seed=1 "${CMAKE_CURRENT_BINARY_DIR}/elf-reader-fuzz-corpus" "${CMAKE_CURRENT_BINARY_DIR}/fuzz-seeds")
+        set_tests_properties(relinker_elf_reader_fuzzer PROPERTIES TIMEOUT 120 FIXTURES_REQUIRED relinker_elf_fuzz_seeds)
+        add_test(NAME relinker_elf_parser_fuzzer COMMAND relinker_elf_parser_fuzzer -runs=20000 -seed=1 "${CMAKE_CURRENT_BINARY_DIR}/elf-parser-fuzz-corpus" "${CMAKE_CURRENT_BINARY_DIR}/fuzz-seeds")
+        set_tests_properties(relinker_elf_parser_fuzzer PROPERTIES TIMEOUT 60 FIXTURES_REQUIRED relinker_elf_fuzz_seeds)
     endif()
 endif()
 
@@ -275,6 +346,7 @@ add_executable(relinker
     ${CMAKE_CURRENT_SOURCE_DIR}/cli/src/Autorun.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/elfpatcher/src/linux/LinuxDesktopEntryWriter.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../libs/prx/libkernel/AppMetadata/src/ParamJsonParser.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../libs/prx/libkernel/AppMetadata/src/ParamSfoParser.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/io/src/FileReader.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/io/src/FileWriter.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/cli/src/NativeModules.cpp)
@@ -318,14 +390,8 @@ endif()
 if(WIN32)
     add_test_executable(windows_dependency_diagnostics_tests EXCLUDE_FROM_ALL
         ${CMAKE_CURRENT_SOURCE_DIR}/elfpatcher/tests/WindowsDependencyDiagnosticsTests.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/elfpatcher/src/windows/WindowsDependencyStubBuilder.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/elfpatcher/src/windows/WindowsStubEmitter.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/elfpatcher/src/windows/WindowsImportBuilder.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/elfpatcher/src/windows/WindowsPeWriter.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/elfpatcher/src/windows/WindowsPeFormat.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/io/src/BufferUtils.cpp
     )
-    target_include_directories(windows_dependency_diagnostics_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/elfpatcher/include ${CMAKE_CURRENT_SOURCE_DIR}/domain/include ${CMAKE_CURRENT_SOURCE_DIR}/io/include ${CMAKE_CURRENT_SOURCE_DIR}/codegen/include)
+    target_link_libraries(windows_dependency_diagnostics_tests PRIVATE relinker_core)
     if(BUILD_TESTING)
         set_target_properties(windows_dependency_diagnostics_tests PROPERTIES EXCLUDE_FROM_ALL FALSE)
         foreach(diagnosticScenario IN ITEMS
@@ -349,52 +415,9 @@ if(WIN32)
         endif()
     endif()
 
-    add_test_executable(amd64_only_windows_tests EXCLUDE_FROM_ALL
-        ${CMAKE_CURRENT_SOURCE_DIR}/elfpatcher/tests/Amd64OnlyWindowsTests.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/elfpatcher/src/windows/WindowsTrampolineBuilder.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/elfpatcher/src/windows/WindowsLoadImage.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/elfpatcher/src/windows/WindowsStubEmitter.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/elfpatcher/src/windows/WindowsPeFormat.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/elfpatcher/src/windows/WindowsPeWriter.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/io/src/BufferUtils.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/Amd64OnlyConverter.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/MulxLowering.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/InstructionScanner.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/X64InstructionDecoder.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/AddressMap.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/X64InstructionRewriter.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/DecodedInstruction.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/Amd64OnlyInstructionMatcher.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/Sse4aOperands.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/Sse4aLowering.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/StubBodyBuilder.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/Sha256Operands.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/Sha256Lowering.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/Sha1Operands.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/Sha1Lowering.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/ClzeroOperands.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/ClzeroLowering.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/ReciprocalOperands.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/ReciprocalLowering.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/WideStoreOperands.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/WideStoreLowering.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/ScalarCompareOperands.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/MaskedStoreLowering.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/AndnLowering.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/BlsLowering.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/ShiftLowering.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/BitfieldLowering.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/CountLowering.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/MovbeLowering.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/Avx2TwinLowering.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/LaneSplitLowering.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/FmaLowering.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/FmaDoubleLowering.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/PermuteLowering.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/WidenBroadcastLowering.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/F16cLowering.cpp
-    )
-    target_include_directories(amd64_only_windows_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/elfpatcher/include ${CMAKE_CURRENT_SOURCE_DIR}/domain/include ${CMAKE_CURRENT_SOURCE_DIR}/io/include ${CMAKE_CURRENT_SOURCE_DIR}/codegen/include ${CMAKE_CURRENT_SOURCE_DIR}/../libs/prx/libc/src/specifics/windows)
+    add_test_executable(amd64_only_windows_tests EXCLUDE_FROM_ALL ${CMAKE_CURRENT_SOURCE_DIR}/elfpatcher/tests/Amd64OnlyWindowsTests.cpp)
+    target_link_libraries(amd64_only_windows_tests PRIVATE relinker_core)
+    target_include_directories(amd64_only_windows_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../libs/prx/libc/src/specifics/windows)
     if(BUILD_TESTING)
         set_target_properties(amd64_only_windows_tests PROPERTIES EXCLUDE_FROM_ALL FALSE)
         add_test(NAME amd64_only_windows COMMAND amd64_only_windows_tests)
@@ -406,14 +429,8 @@ if(BUILD_TESTING)
     add_test_executable(self_reader_tests ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/SelfReaderTests.cpp)
     target_link_libraries(self_reader_tests PRIVATE relinker_core)
 
-    add_test_executable(elf_reader_bounds_tests
-        ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/ElfReaderBoundsTests.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/parsing/ElfReader.cpp)
+    add_test_executable(elf_reader_bounds_tests ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/ElfReaderBoundsTests.cpp)
     target_link_libraries(elf_reader_bounds_tests PRIVATE relinker_core)
-    target_include_directories(elf_reader_bounds_tests PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/domain/include
-        ${CMAKE_CURRENT_SOURCE_DIR}/elfpatcher/include
-        ${CMAKE_CURRENT_SOURCE_DIR}/relinker/include)
     add_test(NAME elf_reader_bounds COMMAND elf_reader_bounds_tests)
     set_tests_properties(elf_reader_bounds PROPERTIES TIMEOUT 20)
 
@@ -424,54 +441,26 @@ if(BUILD_TESTING)
 
     add_test_executable(call_site_index_tests
         ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/CallSiteIndexTests.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/analysis/CallSiteResolver.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/InstructionScanner.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/X64InstructionDecoder.cpp
     )
-    target_include_directories(call_site_index_tests PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/domain/include
-        ${CMAKE_CURRENT_SOURCE_DIR}/relinker/include
-        ${CMAKE_CURRENT_SOURCE_DIR}/elfpatcher/include
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/include
-        ${CMAKE_CURRENT_SOURCE_DIR}/io/include
-    )
+    target_link_libraries(call_site_index_tests PRIVATE relinker_core)
     add_test(NAME call_site_index COMMAND call_site_index_tests)
     set_tests_properties(call_site_index PROPERTIES TIMEOUT 20)
 
     add_test_executable(sdk_mman_syscall_tests
-        ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/SdkMmanSyscallTests.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/analysis/SyscallScanner.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/InstructionScanner.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/X64InstructionDecoder.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/DecodedInstruction.cpp)
-    target_include_directories(sdk_mman_syscall_tests PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/domain/include
-        ${CMAKE_CURRENT_SOURCE_DIR}/relinker/include
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/include)
+        ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/SdkMmanSyscallTests.cpp)
+    target_link_libraries(sdk_mman_syscall_tests PRIVATE relinker_core)
     add_test(NAME sdk_mman_syscall COMMAND sdk_mman_syscall_tests)
     set_tests_properties(sdk_mman_syscall PROPERTIES TIMEOUT 20)
 
     add_test_executable(replaced_plt_stubs_tests
-        ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/ReplacedPltStubsTests.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/analysis/ReplacedPltStubs.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/X64InstructionDecoder.cpp)
-    target_include_directories(replaced_plt_stubs_tests PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/domain/include
-        ${CMAKE_CURRENT_SOURCE_DIR}/relinker/include
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/include)
+        ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/ReplacedPltStubsTests.cpp)
+    target_link_libraries(replaced_plt_stubs_tests PRIVATE relinker_core)
     add_test(NAME replaced_plt_stubs COMMAND replaced_plt_stubs_tests)
     set_tests_properties(replaced_plt_stubs PROPERTIES TIMEOUT 20)
 
     add_test_executable(code_data_scanning_tests
-        ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/CodeDataScanningTests.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/analysis/SyscallScanner.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/InstructionScanner.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/X64InstructionDecoder.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/DecodedInstruction.cpp)
-    target_include_directories(code_data_scanning_tests PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/domain/include
-        ${CMAKE_CURRENT_SOURCE_DIR}/relinker/include
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/include)
+        ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/CodeDataScanningTests.cpp)
+    target_link_libraries(code_data_scanning_tests PRIVATE relinker_core)
     add_test(NAME code_data_scanning COMMAND code_data_scanning_tests)
     set_tests_properties(code_data_scanning PROPERTIES TIMEOUT 20)
 
@@ -482,40 +471,22 @@ if(BUILD_TESTING)
 
     add_test_executable(autorun_exit_tests
         ${CMAKE_CURRENT_SOURCE_DIR}/cli/tests/AutorunExitTests.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/cli/src/Autorun.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/io/src/NativePath.cpp)
-    target_include_directories(autorun_exit_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/cli/include ${CMAKE_CURRENT_SOURCE_DIR}/io/include ${CMAKE_CURRENT_SOURCE_DIR}/domain/include ${CMAKE_CURRENT_SOURCE_DIR}/../libs)
+        ${CMAKE_CURRENT_SOURCE_DIR}/cli/src/Autorun.cpp)
+    target_include_directories(autorun_exit_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/cli/include ${CMAKE_CURRENT_SOURCE_DIR}/../libs)
+    target_link_libraries(autorun_exit_tests PRIVATE relinker_core)
     add_test(NAME autorun_exit_status COMMAND autorun_exit_tests)
     set_tests_properties(autorun_exit_status PROPERTIES TIMEOUT 20)
     add_test_executable(rewrite_boundaries_tests
         ${CMAKE_CURRENT_SOURCE_DIR}/codegen/tests/RewriteBoundaryTests.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/AddressMap.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/X64InstructionRewriter.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/InstructionScanner.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/X64InstructionDecoder.cpp
     )
-    target_include_directories(rewrite_boundaries_tests PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/domain/include
-        ${CMAKE_CURRENT_SOURCE_DIR}/relinker/include
-        ${CMAKE_CURRENT_SOURCE_DIR}/elfpatcher/include
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/include
-        ${CMAKE_CURRENT_SOURCE_DIR}/io/include
-    )
+    target_link_libraries(rewrite_boundaries_tests PRIVATE relinker_core)
     add_test(NAME rewrite_boundaries COMMAND rewrite_boundaries_tests)
     set_tests_properties(rewrite_boundaries PROPERTIES TIMEOUT 20)
 
     add_test_executable(length_changing_rewriter_tests
         ${CMAKE_CURRENT_SOURCE_DIR}/codegen/tests/LengthChangingRewriterTests.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/AddressMap.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/LengthChangingFixups.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/X64InstructionRewriter.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/InstructionScanner.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/X64InstructionDecoder.cpp
     )
-    target_include_directories(length_changing_rewriter_tests PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/domain/include
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/include
-    )
+    target_link_libraries(length_changing_rewriter_tests PRIVATE relinker_core)
     add_test(NAME length_changing_rewriter COMMAND length_changing_rewriter_tests)
     set_tests_properties(length_changing_rewriter PROPERTIES TIMEOUT 30)
 
@@ -529,13 +500,9 @@ if(BUILD_TESTING)
 
     add_test_executable(cli_args_tests
         ${CMAKE_CURRENT_SOURCE_DIR}/cli/tests/CliArgsTests.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/cli/src/CliArgs.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/io/src/NativePath.cpp)
-    target_include_directories(cli_args_tests PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/cli/include
-        ${CMAKE_CURRENT_SOURCE_DIR}/io/include
-        ${CMAKE_CURRENT_SOURCE_DIR}/domain/include
-    )
+        ${CMAKE_CURRENT_SOURCE_DIR}/cli/src/CliArgs.cpp)
+    target_include_directories(cli_args_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/cli/include)
+    target_link_libraries(cli_args_tests PRIVATE relinker_core)
     add_test(NAME cli_args COMMAND cli_args_tests)
     add_test_executable(program_layout_ranges_tests
         ${CMAKE_CURRENT_SOURCE_DIR}/elfpatcher/tests/ProgramLayoutRangeTests.cpp
@@ -552,27 +519,15 @@ if(BUILD_TESTING)
     add_test(NAME program_layout_ranges COMMAND program_layout_ranges_tests)
     add_test_executable(windows_load_image_relocation_tests
         ${CMAKE_CURRENT_SOURCE_DIR}/elfpatcher/tests/WindowsLoadImageRelocationTests.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/elfpatcher/src/windows/WindowsLoadImage.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/elfpatcher/src/windows/WindowsPeFormat.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/io/src/BufferUtils.cpp
     )
-    target_include_directories(windows_load_image_relocation_tests PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/domain/include
-        ${CMAKE_CURRENT_SOURCE_DIR}/relinker/include
-        ${CMAKE_CURRENT_SOURCE_DIR}/elfpatcher/include
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/include
-        ${CMAKE_CURRENT_SOURCE_DIR}/io/include
-    )
+    target_link_libraries(windows_load_image_relocation_tests PRIVATE relinker_core)
     add_test(NAME windows_load_image_relocation COMMAND windows_load_image_relocation_tests)
     set_tests_properties(program_layout_ranges PROPERTIES TIMEOUT 20)
 
     add_test_executable(buffer_bounds_tests
         ${CMAKE_CURRENT_SOURCE_DIR}/io/tests/BufferBoundsTests.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/io/src/ByteReader.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/io/src/ByteWriter.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/io/src/BufferUtils.cpp
     )
-    target_include_directories(buffer_bounds_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/io/include)
+    target_link_libraries(buffer_bounds_tests PRIVATE relinker_core)
     add_test(NAME buffer_bounds COMMAND buffer_bounds_tests)
 
     add_test_executable(file_identity_tests
@@ -586,12 +541,8 @@ if(BUILD_TESTING)
     add_test_executable(file_reader_tests
         ${CMAKE_CURRENT_SOURCE_DIR}/io/tests/FileReaderTests.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/io/src/FileReader.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/io/src/NativePath.cpp
     )
-    target_include_directories(file_reader_tests PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/io/include
-        ${CMAKE_CURRENT_SOURCE_DIR}/domain/include
-    )
+    target_link_libraries(file_reader_tests PRIVATE relinker_core)
     add_test(NAME file_reader_prefix COMMAND file_reader_tests)
     set_tests_properties(file_reader_prefix PROPERTIES TIMEOUT 20)
 
@@ -606,25 +557,15 @@ if(BUILD_TESTING)
         add_test_executable(windows_file_writer_tests
             ${CMAKE_CURRENT_SOURCE_DIR}/io/tests/WindowsFileWriterTests.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/io/src/FileWriter.cpp
-            ${CMAKE_CURRENT_SOURCE_DIR}/io/src/NativePath.cpp
         )
-        target_include_directories(windows_file_writer_tests PRIVATE
-            ${CMAKE_CURRENT_SOURCE_DIR}/domain/include
-            ${CMAKE_CURRENT_SOURCE_DIR}/io/include
-        )
-        target_link_libraries(windows_file_writer_tests PRIVATE advapi32)
+        target_link_libraries(windows_file_writer_tests PRIVATE relinker_core advapi32)
         add_test(NAME windows_file_writer_binary COMMAND windows_file_writer_tests binary)
         add_test(NAME windows_file_writer_text COMMAND windows_file_writer_tests text)
         set_tests_properties(windows_file_writer_binary windows_file_writer_text PROPERTIES TIMEOUT 20)
         add_test_executable(windows_file_writer_failure_tests
             ${CMAKE_CURRENT_SOURCE_DIR}/io/tests/WindowsFileWriterFailureTests.cpp
-            ${CMAKE_CURRENT_SOURCE_DIR}/io/src/NativePath.cpp
         )
-        target_include_directories(windows_file_writer_failure_tests PRIVATE
-            ${CMAKE_CURRENT_SOURCE_DIR}/domain/include
-            ${CMAKE_CURRENT_SOURCE_DIR}/io/include
-        )
-        target_link_libraries(windows_file_writer_failure_tests PRIVATE advapi32)
+        target_link_libraries(windows_file_writer_failure_tests PRIVATE relinker_core advapi32)
         add_test(NAME windows_file_writer_failure_binary COMMAND windows_file_writer_failure_tests binary)
         add_test(NAME windows_file_writer_failure_text COMMAND windows_file_writer_failure_tests text)
         set_tests_properties(windows_file_writer_failure_binary windows_file_writer_failure_text PROPERTIES TIMEOUT 20)
@@ -634,12 +575,8 @@ if(BUILD_TESTING)
         add_test_executable(symlink_file_writer_tests
             ${CMAKE_CURRENT_SOURCE_DIR}/io/tests/SymlinkFileWriterTests.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/io/src/FileWriter.cpp
-            ${CMAKE_CURRENT_SOURCE_DIR}/io/src/NativePath.cpp
         )
-        target_include_directories(symlink_file_writer_tests PRIVATE
-            ${CMAKE_CURRENT_SOURCE_DIR}/domain/include
-            ${CMAKE_CURRENT_SOURCE_DIR}/io/include
-        )
+        target_link_libraries(symlink_file_writer_tests PRIVATE relinker_core)
         add_test(NAME symlink_file_writer_binary COMMAND symlink_file_writer_tests binary)
         add_test(NAME symlink_file_writer_text COMMAND symlink_file_writer_tests text)
         set_tests_properties(symlink_file_writer_binary symlink_file_writer_text PROPERTIES TIMEOUT 20)
@@ -649,12 +586,8 @@ if(BUILD_TESTING)
         add_test_executable(file_writer_tests
             ${CMAKE_CURRENT_SOURCE_DIR}/io/tests/FileWriterTests.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/io/src/FileWriter.cpp
-            ${CMAKE_CURRENT_SOURCE_DIR}/io/src/NativePath.cpp
         )
-        target_include_directories(file_writer_tests PRIVATE
-            ${CMAKE_CURRENT_SOURCE_DIR}/domain/include
-            ${CMAKE_CURRENT_SOURCE_DIR}/io/include
-        )
+        target_link_libraries(file_writer_tests PRIVATE relinker_core)
         add_test(NAME file_writer_binary COMMAND file_writer_tests binary)
         add_test(NAME file_writer_text COMMAND file_writer_tests text)
 
@@ -662,137 +595,43 @@ if(BUILD_TESTING)
             ${CMAKE_CURRENT_SOURCE_DIR}/elfpatcher/tests/LinuxDesktopEntryTests.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/elfpatcher/src/linux/LinuxDesktopEntryWriter.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/../libs/prx/libkernel/AppMetadata/src/ParamJsonParser.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/../libs/prx/libkernel/AppMetadata/src/ParamSfoParser.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/io/src/FileWriter.cpp
-            ${CMAKE_CURRENT_SOURCE_DIR}/io/src/NativePath.cpp
         )
-        target_include_directories(linux_desktop_entry_tests PRIVATE
-            ${CMAKE_CURRENT_SOURCE_DIR}/domain/include
-            ${CMAKE_CURRENT_SOURCE_DIR}/elfpatcher/include
-            ${CMAKE_CURRENT_SOURCE_DIR}/io/include
-            ${CMAKE_CURRENT_SOURCE_DIR}/../libs
-        )
+        target_include_directories(linux_desktop_entry_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../libs)
+        target_link_libraries(linux_desktop_entry_tests PRIVATE relinker_core)
         add_test(NAME linux_desktop_entry COMMAND linux_desktop_entry_tests)
     endif()
 
     add_test_executable(section_header_ranges_tests
         ${CMAKE_CURRENT_SOURCE_DIR}/elfpatcher/tests/SectionRangeTests.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/elfpatcher/src/general/SectionHeaderTableBuilder.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/io/src/ByteWriter.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/io/src/BufferUtils.cpp
     )
-    target_include_directories(section_header_ranges_tests PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/domain/include
-        ${CMAKE_CURRENT_SOURCE_DIR}/relinker/include
-        ${CMAKE_CURRENT_SOURCE_DIR}/elfpatcher/include
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/include
-        ${CMAKE_CURRENT_SOURCE_DIR}/io/include
-    )
+    target_link_libraries(section_header_ranges_tests PRIVATE relinker_core)
     add_test(NAME section_header_ranges COMMAND section_header_ranges_tests)
     set_tests_properties(section_header_ranges PROPERTIES TIMEOUT 20)
 
     add_test_executable(linux_load_pages_tests
         ${CMAKE_CURRENT_SOURCE_DIR}/elfpatcher/tests/LinuxLoadPageTests.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/elfpatcher/src/linux/LinuxElfPatcher.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/elfpatcher/src/general/SegmentFilter.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/elfpatcher/src/general/EntryStubBuilder.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/elfpatcher/src/general/ProgramHeaderLayoutBuilder.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/elfpatcher/src/general/SectionHeaderTableBuilder.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/StubBodyBuilder.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/DecodedInstruction.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/io/src/ByteWriter.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/io/src/BufferUtils.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/../libs/nid/src/NidCompute.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/../libs/nid/src/Sha1.cpp
     )
-    target_include_directories(linux_load_pages_tests PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/domain/include
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/include
-        ${CMAKE_CURRENT_SOURCE_DIR}/elfpatcher/include
-        ${CMAKE_CURRENT_SOURCE_DIR}/io/include
-        ${CMAKE_CURRENT_SOURCE_DIR}/../libs/nid/include
-    )
+    target_link_libraries(linux_load_pages_tests PRIVATE relinker_core)
     add_test(NAME linux_load_pages COMMAND linux_load_pages_tests)
     set_tests_properties(linux_load_pages PROPERTIES TIMEOUT 20)
 
-    add_test_executable(amd64_only_converter_tests
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/tests/Amd64OnlyConverterTests.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/Amd64OnlyConverter.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/MulxLowering.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/InstructionScanner.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/X64InstructionDecoder.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/AddressMap.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/X64InstructionRewriter.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/DecodedInstruction.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/Amd64OnlyInstructionMatcher.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/Sse4aOperands.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/Sse4aLowering.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/StubBodyBuilder.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/Sha256Operands.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/Sha256Lowering.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/Sha1Operands.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/Sha1Lowering.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/ClzeroOperands.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/ClzeroLowering.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/ReciprocalOperands.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/ReciprocalLowering.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/WideStoreOperands.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/WideStoreLowering.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/ScalarCompareOperands.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/MaskedStoreLowering.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/AndnLowering.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/BlsLowering.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/ShiftLowering.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/BitfieldLowering.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/CountLowering.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/MovbeLowering.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/Avx2TwinLowering.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/LaneSplitLowering.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/FmaLowering.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/FmaDoubleLowering.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/PermuteLowering.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/WidenBroadcastLowering.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/F16cLowering.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/elfpatcher/src/linux/LinuxElfPatcher.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/elfpatcher/src/general/SegmentFilter.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/elfpatcher/src/general/EntryStubBuilder.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/elfpatcher/src/general/ProgramHeaderLayoutBuilder.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/elfpatcher/src/general/SectionHeaderTableBuilder.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/io/src/ByteWriter.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/io/src/BufferUtils.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/../libs/nid/src/NidCompute.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/../libs/nid/src/Sha1.cpp
-    )
-    target_include_directories(amd64_only_converter_tests PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/domain/include
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/include
-        ${CMAKE_CURRENT_SOURCE_DIR}/elfpatcher/include
-        ${CMAKE_CURRENT_SOURCE_DIR}/io/include
-        ${CMAKE_CURRENT_SOURCE_DIR}/../libs/nid/include
-    )
+    add_test_executable(amd64_only_converter_tests ${CMAKE_CURRENT_SOURCE_DIR}/codegen/tests/Amd64OnlyConverterTests.cpp)
+    target_link_libraries(amd64_only_converter_tests PRIVATE relinker_core)
     if(APPLE AND (CMAKE_OSX_ARCHITECTURES STREQUAL "x86_64" OR (NOT CMAKE_OSX_ARCHITECTURES AND CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64")))
         target_link_options(amd64_only_converter_tests PRIVATE "LINKER:-pagezero_size,0x10000")
     endif()
     add_test(NAME amd64_only_converter COMMAND amd64_only_converter_tests)
     add_test_executable(call_site_resolver_tests
         ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/CallSiteResolverTests.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/analysis/CallSiteResolver.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/InstructionScanner.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/X64InstructionDecoder.cpp
     )
-    target_include_directories(call_site_resolver_tests PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/domain/include
-        ${CMAKE_CURRENT_SOURCE_DIR}/relinker/include
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/include
-    )
+    target_link_libraries(call_site_resolver_tests PRIVATE relinker_core)
     add_test(NAME call_site_resolver COMMAND call_site_resolver_tests)
     add_test_executable(decoder_length_tests
         ${CMAKE_CURRENT_SOURCE_DIR}/codegen/tests/DecoderLengthTests.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/X64InstructionDecoder.cpp
     )
-    target_include_directories(decoder_length_tests PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/domain/include
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/include
-    )
+    target_link_libraries(decoder_length_tests PRIVATE relinker_core)
     add_test(NAME decoder_length COMMAND decoder_length_tests)
 
     find_package(Python3 QUIET COMPONENTS Interpreter)
@@ -970,6 +809,9 @@ if(BUILD_TESTING)
         set_tests_properties(windows_tls_named_imports PROPERTIES TIMEOUT 30)
         add_test(NAME windows_bss COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_windows_bss.py $<TARGET_FILE:relinker>)
+        add_test(NAME windows_empty_eh_frame COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_windows_empty_eh_frame.py $<TARGET_FILE:relinker>)
+        set_tests_properties(windows_empty_eh_frame PROPERTIES TIMEOUT 30)
         add_test(NAME windows_lazy_imports COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_windows_lazy_imports.py $<TARGET_FILE:relinker>)
         set_tests_properties(windows_lazy_imports PROPERTIES TIMEOUT 30)
@@ -1093,6 +935,9 @@ if(BUILD_TESTING)
             add_test(NAME guest_import_audit COMMAND ${Python3_EXECUTABLE}
                 ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_guest_import_audit.py $<TARGET_FILE:relinker>)
             set_tests_properties(guest_import_audit PROPERTIES LABELS relinker TIMEOUT 30)
+            add_test(NAME guest_import_audit_extended COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_guest_import_audit.py $<TARGET_FILE:relinker> --extended)
+            set_tests_properties(guest_import_audit_extended PROPERTIES LABELS relinker TIMEOUT 60)
         endif()
         add_test(NAME guest_symbolic_modules COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_guest_symbolic_modules.py $<TARGET_FILE:relinker>)
@@ -1204,6 +1049,8 @@ if(BUILD_TESTING)
             ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_elf_header.py $<TARGET_FILE:relinker>)
         add_test(NAME windows_process_parameters COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_windows_process_parameters.py $<TARGET_FILE:relinker>)
+        add_test(NAME process_parameter_record COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_process_parameter_record.py $<TARGET_FILE:relinker>)
         add_test(NAME weak_imports COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_weak_imports.py $<TARGET_FILE:relinker>)
         add_test(NAME windows_guest_weak_imports COMMAND ${Python3_EXECUTABLE}
@@ -1269,6 +1116,8 @@ if(BUILD_TESTING)
             ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_string_table_bounds.py $<TARGET_FILE:relinker>)
         add_test(NAME sce_code_extent COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_sce_code_extent.py $<TARGET_FILE:relinker>)
+        add_test(NAME sce_referenced_code COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_sce_referenced_code.py $<TARGET_FILE:relinker>)
         add_test(NAME sce_relro COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_sce_relro.py $<TARGET_FILE:relinker>)
         add_test(NAME sce_module_code_extent COMMAND ${Python3_EXECUTABLE}
@@ -1307,6 +1156,9 @@ if(BUILD_TESTING)
         add_test(NAME mulx_conversion COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_mulx_conversion.py $<TARGET_FILE:relinker>)
         set_tests_properties(mulx_conversion PROPERTIES TIMEOUT 20)
+        add_test(NAME to_intel_branch_targets COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_to_intel_branch_targets.py $<TARGET_FILE:relinker>)
+        set_tests_properties(to_intel_branch_targets PROPERTIES TIMEOUT 20)
         add_test(NAME to_rosetta COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_to_rosetta.py $<TARGET_FILE:relinker>)
         add_test(NAME syscall_number COMMAND ${Python3_EXECUTABLE}
@@ -1325,45 +1177,29 @@ if(BUILD_TESTING)
     endif()
     add_test_executable(unwind_record_bounds_tests
         ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/UnwindRecordBoundsTests.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/analysis/UnusedNidFilter/EhFrameReader.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/io/src/BufferUtils.cpp
     )
-    target_include_directories(unwind_record_bounds_tests PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/domain/include
-        ${CMAKE_CURRENT_SOURCE_DIR}/relinker/include
-        ${CMAKE_CURRENT_SOURCE_DIR}/elfpatcher/include
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/include
-        ${CMAKE_CURRENT_SOURCE_DIR}/io/include
-    )
+    target_link_libraries(unwind_record_bounds_tests PRIVATE relinker_core)
     add_test(NAME unwind_record_bounds COMMAND unwind_record_bounds_tests)
     set_tests_properties(unwind_record_bounds PROPERTIES TIMEOUT 20)
 
     add_test_executable(leb128_bounds_tests
         ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/Leb128BoundsTests.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/analysis/UnusedNidFilter/EhFrameReader.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/io/src/BufferUtils.cpp
     )
-    target_include_directories(leb128_bounds_tests PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/domain/include
-        ${CMAKE_CURRENT_SOURCE_DIR}/relinker/include
-        ${CMAKE_CURRENT_SOURCE_DIR}/elfpatcher/include
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/include
-        ${CMAKE_CURRENT_SOURCE_DIR}/io/include
-    )
+    target_link_libraries(leb128_bounds_tests PRIVATE relinker_core)
     add_test(NAME leb128_bounds COMMAND leb128_bounds_tests)
     set_tests_properties(leb128_bounds PROPERTIES TIMEOUT 20)
 
+    add_test_executable(unwind_descriptor_negative_bounds_tests
+        ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/UnwindDescriptorNegativeBoundsTests.cpp
+    )
+    target_link_libraries(unwind_descriptor_negative_bounds_tests PRIVATE relinker_core)
+    add_test(NAME unwind_descriptor_negative_bounds COMMAND unwind_descriptor_negative_bounds_tests)
+    set_tests_properties(unwind_descriptor_negative_bounds PROPERTIES TIMEOUT 20)
+
     add_test_executable(windows_icon_resource_tests
         ${CMAKE_CURRENT_SOURCE_DIR}/elfpatcher/tests/WindowsIconResourceTests.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/elfpatcher/src/windows/WindowsIconResourceBuilder.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/elfpatcher/src/windows/WindowsPeFormat.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/io/src/BufferUtils.cpp
     )
-    target_include_directories(windows_icon_resource_tests PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/elfpatcher/include
-        ${CMAKE_CURRENT_SOURCE_DIR}/domain/include
-        ${CMAKE_CURRENT_SOURCE_DIR}/io/include
-    )
+    target_link_libraries(windows_icon_resource_tests PRIVATE relinker_core)
     add_test(NAME windows_icon_resource COMMAND windows_icon_resource_tests)
 
     add_test_executable(windows_trampoline_builder_tests ${CMAKE_CURRENT_SOURCE_DIR}/elfpatcher/tests/WindowsTrampolineBuilderTests.cpp)
@@ -1384,43 +1220,15 @@ if(BUILD_TESTING)
 
     add_test_executable(control_flow_graph_tests
         ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/ControlFlowGraphTests.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/analysis/RelativeJumpTables.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/analysis/UnusedNidFilter/ControlFlowGraph.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/analysis/UnusedNidFilter/StrictReachability.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/X64InstructionDecoder.cpp
     )
-    target_include_directories(control_flow_graph_tests PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/domain/include
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/include
-        ${CMAKE_CURRENT_SOURCE_DIR}/relinker/include
-    )
+    target_link_libraries(control_flow_graph_tests PRIVATE relinker_core)
     add_test(NAME control_flow_graph COMMAND control_flow_graph_tests)
     set_tests_properties(control_flow_graph PROPERTIES TIMEOUT 20)
 
     add_test_executable(strict_nid_filter_tests
         ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/StrictNidFilterTests.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/analysis/UnusedNidFilter/StrictNidFilter.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/analysis/UnusedNidFilter/StrictReachability.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/analysis/UnusedNidFilter/EhFrameReader.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/analysis/UnusedNidFilter/PltCompactor.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/parsing/ElfReader.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/output/SysVDynamicSectionBuilder.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/src/x86/X64InstructionDecoder.cpp
     )
-    target_sources(strict_nid_filter_tests PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/parsing/RelrRelocations.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/analysis/UnusedNidFilter.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/analysis/UnusedNidFilter/ControlFlowGraph.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/analysis/UnusedNidFilter/EntryPointCollector.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/analysis/UnusedNidFilter/GotAccessIndex.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/analysis/UnusedNidFilter/RelativeRelocationIndex.cpp
-    )
-    target_include_directories(strict_nid_filter_tests PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/domain/include
-        ${CMAKE_CURRENT_SOURCE_DIR}/elfpatcher/include
-        ${CMAKE_CURRENT_SOURCE_DIR}/codegen/include
-        ${CMAKE_CURRENT_SOURCE_DIR}/relinker/include
-    )
+    target_link_libraries(strict_nid_filter_tests PRIVATE relinker_core)
     add_test(NAME strict_nid_filter COMMAND strict_nid_filter_tests)
 
     if(((CMAKE_SYSTEM_NAME STREQUAL "Linux" OR WIN32) AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
@@ -1429,6 +1237,7 @@ if(BUILD_TESTING)
             ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/ToIntelLinuxStubsTests.cpp
         )
         target_include_directories(to_intel_linux_stubs_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../libs)
+        add_dependencies(to_intel_linux_stubs_tests relinker)
         add_test(NAME to_intel_linux_stubs COMMAND to_intel_linux_stubs_tests $<TARGET_FILE:relinker>)
 
         add_test_executable(rela_bounds_tests
@@ -1440,10 +1249,12 @@ if(BUILD_TESTING)
             ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/SyscallScannerTests.cpp
         )
         add_test(NAME syscall_scanner COMMAND syscall_scanner_tests $<TARGET_FILE:relinker>)
+        add_dependencies(syscall_scanner_tests relinker)
         add_test_executable(guest_intel_trampolines_tests
             ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/GuestIntelTrampolinesTests.cpp
         )
         target_include_directories(guest_intel_trampolines_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../libs)
+        add_dependencies(guest_intel_trampolines_tests relinker)
         add_test(NAME guest_intel_trampolines_execution COMMAND guest_intel_trampolines_tests $<TARGET_FILE:relinker>)
 
         add_test_executable(dynamic_table_bounds_tests
@@ -1465,6 +1276,12 @@ if(BUILD_TESTING AND Python3_Interpreter_FOUND)
     add_test(NAME macos_executable_exports COMMAND ${Python3_EXECUTABLE}
         ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_macos_executable_exports.py $<TARGET_FILE:relinker>)
     set_tests_properties(macos_executable_exports PROPERTIES TIMEOUT 30 LABELS relinker)
+    add_test(NAME macos_sce_relro COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_macos_sce_relro.py $<TARGET_FILE:relinker>)
+    set_tests_properties(macos_sce_relro PROPERTIES TIMEOUT 30 LABELS relinker)
+    add_test(NAME macos_exec_segment_fixups COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_macos_exec_segment_fixups.py $<TARGET_FILE:relinker>)
+    set_tests_properties(macos_exec_segment_fixups PROPERTIES TIMEOUT 60 LABELS relinker)
     add_test(NAME macos_guest_weak_imports COMMAND ${Python3_EXECUTABLE}
         ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_macos_guest_weak_imports.py $<TARGET_FILE:relinker>)
     set_property(TEST macos_guest_weak_imports APPEND PROPERTY LABELS relinker)
@@ -1476,7 +1293,7 @@ if(BUILD_TESTING AND Python3_Interpreter_FOUND)
     set_tests_properties(macos_code_signature PROPERTIES TIMEOUT 60 LABELS relinker)
     if(APPLE)
         set_tests_properties(macos_trace_imports macos_guest_weak_exports macos_executable_exports macos_guest_weak_imports
-            macos_code_signature PROPERTIES RUN_SERIAL TRUE)
+            macos_sce_relro macos_exec_segment_fixups macos_code_signature PROPERTIES RUN_SERIAL TRUE)
     endif()
 endif()
 
@@ -1485,5 +1302,5 @@ if(BUILD_TESTING)
     file(MAKE_DIRECTORY ${relinkerTestTemp})
     get_property(relinkerTests DIRECTORY PROPERTY TESTS)
     set_property(TEST ${relinkerTests} APPEND PROPERTY ENVIRONMENT
-        "TMPDIR=${relinkerTestTemp};TEMP=${relinkerTestTemp};TMP=${relinkerTestTemp};PYTHONUTF8=1")
+        "TMPDIR=${relinkerTestTemp};TEMP=${relinkerTestTemp};TMP=${relinkerTestTemp};PYTHONUTF8=1;GIT_CEILING_DIRECTORIES=${relinkerTestTemp}")
 endif()

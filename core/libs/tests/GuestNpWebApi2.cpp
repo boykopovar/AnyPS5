@@ -12,8 +12,53 @@
 #include <string>
 #include <vector>
 #include <stdexcept>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#endif
 
 static void Require(bool value) { if (!value) std::abort(); }
+
+template <typename TCall>
+static bool Faults(TCall call, const char* function) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strstr(message, function) != nullptr && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
+}
+
+struct GuardedPages {
+    static constexpr std::size_t size = 0x10000;
+    unsigned char* readable = nullptr;
+
+    GuardedPages() {
+#ifdef _WIN32
+        readable = static_cast<unsigned char*>(VirtualAlloc(nullptr, size * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        DWORD oldProtect = 0;
+        Require(readable != nullptr && VirtualProtect(readable + size, size, PAGE_NOACCESS, &oldProtect) != 0);
+#else
+        void* mapped = mmap(nullptr, size * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(mapped != MAP_FAILED);
+        readable = static_cast<unsigned char*>(mapped);
+        Require(mprotect(readable + size, size, PROT_NONE) == 0);
+#endif
+    }
+
+    ~GuardedPages() {
+#ifdef _WIN32
+        VirtualFree(readable, 0, MEM_RELEASE);
+#else
+        munmap(readable, size * 2);
+#endif
+    }
+
+    GuardedPages(const GuardedPages&) = delete;
+    GuardedPages& operator=(const GuardedPages&) = delete;
+};
 
 static void ClobberErrno(std::uintptr_t, std::size_t) {
     errno = 99;
@@ -70,9 +115,23 @@ int main() {
     Require(sceNpWebApi2CreateRequest(user, "sessionManager", "/v1/sessions", "GET", emptyContent, &requestSentinel) == static_cast<int>(0x80553408));
     Require(sceNpWebApi2CreateRequest(user, nullptr, "/v1/sessions", "GET", emptyContent, &requestSentinel) == static_cast<int>(0x80553402));
     errno = 71;
-    Require(sceNpWebApi2CreateRequest(user, "sessionManager", "/v1/sessions", "GET", reinterpret_cast<const void*>(0x10), &requestSentinel) == static_cast<int>(0x80553402));
+    Require(Faults([&] { sceNpWebApi2CreateRequest(user, "sessionManager", "/v1/sessions", "GET", reinterpret_cast<const void*>(0x10), &requestSentinel); }, "sceNpWebApi2CreateRequest"));
     Require(errno == 71);
     Require(requestSentinel == 0x5a5a5a5a5a5a5a5a);
+    Require(sceNpWebApi2CreateRequest(user, nullptr, "/v1/sessions", "GET", reinterpret_cast<const void*>(0x10), &requestSentinel) == static_cast<int>(0x80553402));
+    {
+        GuardedPages pages;
+        auto* tail = reinterpret_cast<std::uint64_t*>(pages.readable + pages.size - sizeof(std::uint64_t));
+        *tail = 0;
+        std::int64_t tailRequest = 0;
+        Require(sceNpWebApi2CreateRequest(user, "sessionManager", "/v1/sessions", "GET", tail, &tailRequest) == 0 && tailRequest > 0);
+        Require(sceNpWebApi2DeleteRequest(tailRequest) == 0);
+        *tail = 0x1000;
+        errno = 71;
+        Require(Faults([&] { sceNpWebApi2CreateRequest(user, "sessionManager", "/v1/sessions", "GET", tail, &requestSentinel); }, "sceNpWebApi2CreateRequest"));
+        Require(errno == 71);
+        Require(requestSentinel == 0x5a5a5a5a5a5a5a5a);
+    }
     const std::uint64_t noContent[2] = {0, 0};
     std::int64_t createdRequest = 0;
     Require(sceNpWebApi2CreateRequest(user, "sessionManager", "/v1/sessions", "GET", noContent, &createdRequest) == 0 && createdRequest > 0);

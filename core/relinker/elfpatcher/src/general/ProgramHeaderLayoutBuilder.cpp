@@ -15,7 +15,9 @@ namespace {
 
 constexpr std::size_t kExtendedProgramHeaderCount = 0xffff;
 
-bool hasWritableLoadCoverage(
+}
+
+bool HasWritableLoadCoverage(
     const std::vector<Domain::ProgramHeader>& headers,
     const Domain::ProgramHeader& relro
 ) {
@@ -47,8 +49,6 @@ bool hasWritableLoadCoverage(
         if (coveredUntil >= relroEnd) return true;
     }
     return false;
-}
-
 }
 
 ProgramHeaderLayoutBuilder::ProgramHeaderLayoutBuilder(
@@ -147,7 +147,7 @@ std::vector<Domain::ProgramHeader> ProgramHeaderLayoutBuilder::_keptHeaders(cons
     for (const auto& ph : originalHeaders) {
         if (_segmentFilter->ShouldSkip(ph)) continue;
         if (ph.Type == PT_LOAD && ph.MemorySize == 0) continue;
-        if (ph.Type == PT_GNU_RELRO && !hasWritableLoadCoverage(originalHeaders, ph)) continue;
+        if (ph.Type == PT_GNU_RELRO && !HasWritableLoadCoverage(originalHeaders, ph)) continue;
         if (ph.Type == PT_GNU_STACK && &ph != lastStackPtr) continue;
         kept.push_back(ph);
     }
@@ -179,9 +179,11 @@ std::uint64_t ProgramHeaderLayoutBuilder::GuestLoadPageEnd(
             continue;
         if (ph.Type != PT_LOAD)
             continue;
-        foundLoad = true;
         if (ph.FileSize > ph.MemorySize)
             throw Domain::RelinkerException("PT_LOAD file size exceeds memory size", ph.Offset);
+        if (ph.MemorySize == 0)
+            continue;
+        foundLoad = true;
         if (ph.MemorySize > std::numeric_limits<std::uint64_t>::max() - ph.MappedAddress)
             throw Domain::RelinkerException("Load segment virtual range overflowed");
         const std::uint64_t vaddrEnd = ph.MappedAddress + ph.MemorySize;

@@ -384,9 +384,13 @@ static void CheckSupplementaryWideCharacters() {
     GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(fgetwsHook);
     fgetwsHostWrites = 0;
     *__error_nid_postfix() = 0;
-    Require(fgetws_nid_postfix(reinterpret_cast<char16_t*>(0x10), 8, &stream) == nullptr && *__error_nid_postfix() == 22 && ferror_nid_postfix(&stream) != 0);
-    Require(fgetwsHostWrites > 0);
-    clearerr_nid_postfix(&stream);
+    Require(Faults([&] { fgetws_nid_postfix(reinterpret_cast<char16_t*>(0x10), 8, &stream); }) && *__error_nid_postfix() == 0);
+    Require(fgetwsHostWrites > 0 && getwc_nid_postfix(&stream) == 0xd83d);
+    rewind_nid_postfix(&stream);
+    fgetwsHostWrites = 0;
+    Require(Faults([&] { fgetws_nid_postfix(nullptr, 8, &stream); }) && *__error_nid_postfix() == 0);
+    Require(fgetwsHostWrites == 0 && getwc_nid_postfix(&stream) == 0xd83d);
+    rewind_nid_postfix(&stream);
 #ifdef _WIN32
     SYSTEM_INFO sysInfo{};
     GetSystemInfo(&sysInfo);
@@ -404,9 +408,10 @@ static void CheckSupplementaryWideCharacters() {
 #endif
     fgetwsHostWrites = 0;
     *__error_nid_postfix() = 0;
-    Require(fgetws_nid_postfix(static_cast<char16_t*>(roPage), 8, &stream) == nullptr && *__error_nid_postfix() == 22 && ferror_nid_postfix(&stream) != 0);
-    Require(fgetwsHostWrites > 0);
-    clearerr_nid_postfix(&stream);
+    Require(Faults([&] { fgetws_nid_postfix(static_cast<char16_t*>(roPage), 8, &stream); }) && *__error_nid_postfix() == 0);
+    Require(fgetwsHostWrites > 0 && static_cast<const char16_t*>(roPage)[0] == 0);
+    Require(getwc_nid_postfix(&stream) == 0xd83d);
+    rewind_nid_postfix(&stream);
     Require(getwc_nid_postfix(&stream) == u'A');
     stream.Close();
 
@@ -417,7 +422,8 @@ static void CheckSupplementaryWideCharacters() {
     fgetwsHostWrites = 0;
     errno = 71;
     *__error_nid_postfix() = 71;
-    Require(fgetws_nid_postfix(line, 8, &units) == nullptr && fgetwsHostWrites > 0 && errno == 71 && *__error_nid_postfix() == 71 && ferror_nid_postfix(&units) == 0);
+    Require(fgetws_nid_postfix(line, 8, &units) == nullptr && fgetwsHostWrites == 0 && errno == 71 && *__error_nid_postfix() == 71 && ferror_nid_postfix(&units) == 0);
+    Require(fgetws_nid_postfix(nullptr, 8, &units) == nullptr && fgetwsHostWrites == 0 && *__error_nid_postfix() == 71 && ferror_nid_postfix(&units) == 0);
     units.Close();
 #ifdef _WIN32
     Require(VirtualFree(roPage, 0, MEM_RELEASE) != 0);
@@ -434,6 +440,51 @@ static void CheckSupplementaryWideCharacters() {
         Require(getwc_nid_postfix(&input) == -1 && *__error_nid_postfix() == 86 && ferror_nid_postfix(&input) != 0);
         input.Close();
     }
+}
+
+static void CheckFgetwsPerUnitStores() {
+#ifdef _WIN32
+    SYSTEM_INFO sysInfo{};
+    GetSystemInfo(&sysInfo);
+    const std::size_t pageSize = sysInfo.dwPageSize;
+    auto* const pages = static_cast<char16_t*>(VirtualAlloc(nullptr, pageSize * 2, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    Require(pages != nullptr);
+    DWORD oldProtect = 0;
+    Require(VirtualProtect(reinterpret_cast<char*>(pages) + pageSize, pageSize, PAGE_READONLY, &oldProtect) != 0);
+#else
+    const long rawPageSize = sysconf(_SC_PAGESIZE);
+    Require(rawPageSize > 0);
+    const std::size_t pageSize = static_cast<std::size_t>(rawPageSize);
+    void* const mapping = mmap(nullptr, pageSize * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(mapping != MAP_FAILED);
+    Require(mprotect(static_cast<char*>(mapping) + pageSize, pageSize, PROT_READ) == 0);
+    auto* const pages = static_cast<char16_t*>(mapping);
+#endif
+    const std::size_t pageUnits = pageSize / sizeof(char16_t);
+    FileStream stream(TemporaryFile::Open());
+    Require(fputws_nid_postfix(u"abcdefgh\n", &stream) == 9);
+    rewind_nid_postfix(&stream);
+    char16_t* const partial = pages + pageUnits - 2;
+    *__error_nid_postfix() = 0;
+    Require(Faults([&] { fgetws_nid_postfix(partial, 8, &stream); }) && *__error_nid_postfix() == 0);
+    Require(partial[0] == u'a' && partial[1] == u'b');
+    Require(getwc_nid_postfix(&stream) == u'd');
+    stream.Close();
+
+    FileStream terminated(TemporaryFile::Open());
+    Require(fputws_nid_postfix(u"ab\n", &terminated) == 3);
+    rewind_nid_postfix(&terminated);
+    char16_t* const ending = pages + pageUnits - 3;
+    *__error_nid_postfix() = 0;
+    Require(Faults([&] { fgetws_nid_postfix(ending, 8, &terminated); }) && *__error_nid_postfix() == 0);
+    Require(ending[0] == u'a' && ending[1] == u'b' && ending[2] == u'\n');
+    Require(getwc_nid_postfix(&terminated) == -1 && feof_nid_postfix(&terminated));
+    terminated.Close();
+#ifdef _WIN32
+    Require(VirtualFree(pages, 0, MEM_RELEASE) != 0);
+#else
+    Require(munmap(pages, pageSize * 2) == 0);
+#endif
 }
 
 static void CheckWidePushback() {
@@ -562,6 +613,83 @@ static void CheckFlushWhileReading() {
         Require(fclose_nid_postfix(stream) == 0);
     }
     std::filesystem::remove(filename);
+}
+
+static void ExpectNext(FileStream* stream, std::string_view expected, const char* call, const char* mode) {
+    char next[8]{};
+    const auto count = fread_nid_postfix(next, 1, expected.size(), stream);
+    if (std::string_view(next, count) == expected) return;
+    std::fprintf(stderr, "%s on a \"%s\" stream kept the pushed-back input: read \"%.*s\", expected \"%.*s\"\n",
+        call, mode, static_cast<int>(count), next, static_cast<int>(expected.size()), expected.data());
+    std::abort();
+}
+
+static void CheckSeekDropsPushback() {
+    const auto filename = "anyps5-seek-pushback-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    { std::ofstream seed(filename, std::ios::binary); seed << "0123456789"; Require(seed.good()); }
+    for (const char* mode : {"r", "rb", "r+b"}) {
+        FileStream* stream = fopen_nid_postfix(filename.c_str(), mode);
+        Require(stream != nullptr);
+        const auto pushAfter = [&](int count) {
+            Require(fseeko_nid_postfix(stream, 0, SEEK_SET) == 0);
+            for (int index = 0; index < count; ++index) Require(fgetc_nid_postfix(stream) == '0' + index);
+            Require(ungetc_nid_postfix('Z', stream) == 'Z');
+        };
+        pushAfter(2);
+        Require(fseek_nid_postfix(stream, 0, SEEK_CUR) == 0);
+        ExpectNext(stream, "1234", "fseek(0, SEEK_CUR)", mode);
+        pushAfter(5);
+        Require(fseeko_nid_postfix(stream, -2, SEEK_CUR) == 0);
+        ExpectNext(stream, "2345", "fseeko(-2, SEEK_CUR)", mode);
+        pushAfter(2);
+        Require(fseek_nid_postfix(stream, 1, SEEK_SET) == 0);
+        ExpectNext(stream, "1234", "fseek(1, SEEK_SET)", mode);
+        pushAfter(2);
+        Require(fseek_nid_postfix(stream, -9, SEEK_END) == 0);
+        ExpectNext(stream, "1234", "fseek(-9, SEEK_END)", mode);
+        pushAfter(1);
+        Require(ftello_nid_postfix(stream) == 0 && fseeko_nid_postfix(stream, 0, SEEK_SET) == 0);
+        ExpectNext(stream, "0123", "fseeko to the ftello position", mode);
+        pushAfter(2);
+        const std::int64_t position = 1;
+        Require(fsetpos_nid_postfix(stream, &position) == 0);
+        ExpectNext(stream, "1234", "fsetpos", mode);
+        pushAfter(2);
+        rewind_nid_postfix(stream);
+        ExpectNext(stream, "0123", "rewind", mode);
+        pushAfter(2);
+        Require(fgetc_nid_postfix(stream) == 'Z' && fseek_nid_postfix(stream, 1, SEEK_SET) == 0);
+        ExpectNext(stream, "1234", "fseek after the pushed-back byte was read", mode);
+        pushAfter(3);
+        if (ungetc_nid_postfix('Y', stream) == 'Y') {
+            Require(fseek_nid_postfix(stream, 1, SEEK_SET) == 0);
+            ExpectNext(stream, "1234", "fseek after two pushbacks", mode);
+        }
+        Require(fseeko_nid_postfix(stream, 0, SEEK_SET) == 0 && getwc_nid_postfix(stream) == u'0' && ungetwc_nid_postfix(u'W', stream) == u'W');
+        Require(fseek_nid_postfix(stream, 0, SEEK_SET) == 0);
+        ExpectNext(stream, "0123", "fseek after ungetwc", mode);
+        pushAfter(2);
+        Require(fseek_nid_postfix(stream, -5, SEEK_CUR) == -1 && *__error_nid_postfix() == 22);
+        Require(fseek_nid_postfix(stream, 0, 7) == -1 && *__error_nid_postfix() == 22);
+        ExpectNext(stream, "Z234", "a failed fseek", mode);
+        Require(fclose_nid_postfix(stream) == 0);
+    }
+    std::filesystem::remove(filename);
+}
+
+static void CheckReopenForgetsPushback() {
+#ifdef _WIN32
+    const auto filename = "anyps5-reopen-pushback-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    { std::ofstream seed(filename, std::ios::binary); seed << "0123456789"; Require(seed.good()); }
+    FileStream* stream = fopen_nid_postfix(filename.c_str(), "rb");
+    Require(stream != nullptr && fgetc_nid_postfix(stream) == '0' && ungetc_nid_postfix('Z', stream) == 'Z');
+    Require(freopen_nid_postfix(filename.c_str(), "rb", stream) == stream && fgetc_nid_postfix(stream) == '0');
+    { std::fstream rewrite(filename, std::ios::binary | std::ios::in | std::ios::out); rewrite << "abcdefghij"; Require(rewrite.good()); }
+    Require(fseek_nid_postfix(stream, 0, SEEK_CUR) == 0);
+    ExpectNext(stream, "1234", "fseek(0, SEEK_CUR) after freopen", "rb");
+    Require(fclose_nid_postfix(stream) == 0);
+    std::filesystem::remove(filename);
+#endif
 }
 
 static bool CheckBinaryModes() {
@@ -883,6 +1011,10 @@ static int CheckUpdateStandardOutput() {
     Require(printf_s_nid_postfix("%s", "D") == 1);
     readFirst();
     Require(wprintf_nid_postfix(u"E") == 1);
+    readFirst();
+    Require(ungetc_nid_postfix('Z', stream) == 'Z' && puts_nid_postfix("F") != EOF);
+    const auto written = ftell_nid_postfix(stream);
+    Require(setvbuf_nid_postfix(stream, nullptr, 0, 512) == 0 && ftell_nid_postfix(stream) == written && feof_nid_postfix(stream) == 0);
     Require(ferror_nid_postfix(stream) == 0);
     Require(freopen_nid_postfix(filename.c_str(), "rb", stream) == stream && fgetc_nid_postfix(stream) == '0');
     *__error_nid_postfix() = 77;
@@ -894,7 +1026,7 @@ static int CheckUpdateStandardOutput() {
     Require(printf_nid_postfix("%p", nullptr) == -1 && *__error_nid_postfix() == 77);
     Require(PrintStandard("%f", 1.0) == -1 && *__error_nid_postfix() == 77);
     Require(ferror_nid_postfix(stream) != 0 && fclose_nid_postfix(stream) == 0);
-    Require(CheckFileBytes(filename, "0123456789A\nBCDE", "a+b", true));
+    Require(CheckFileBytes(filename, "0123456789A\nBCDEF\n", "a+b", true));
     Require(std::filesystem::remove(filename));
     return 0;
 }
@@ -1058,8 +1190,10 @@ int main(int argc, char** argv) {
     CheckSetvbufInvalidMode();
     CheckSetvbufSizeLimits();
     CheckDescriptorAccessModes();
-    Require(_Getmbcurmax_nid_postfix() == 3 && ___mb_cur_max_nid_postfix() == 1);
+    Require(_Getmbcurmax_nid_postfix() == 3 && ___mb_cur_max_nid_postfix() == 3);
     CheckFlushWhileReading();
+    CheckSeekDropsPushback();
+    CheckReopenForgetsPushback();
     for (const int negative : {-1, -2, INT_MIN}) {
         *__error_nid_postfix() = 1234;
         Require(fdopen_nid_postfix(negative, "rb") == nullptr && *__error_nid_postfix() == 1234);
@@ -1197,8 +1331,11 @@ int main(int argc, char** argv) {
     Require(fgetws_nid_postfix(wideBuf, 0, &wideIo) == nullptr && *__error_nid_postfix() == 0);
     Require(fgetws_nid_postfix(wideBuf, -1, &wideIo) == nullptr && *__error_nid_postfix() == 0);
     Require(!ferror_nid_postfix(&wideIo));
-    Require(fgetws_nid_postfix(nullptr, 16, &wideIo) == nullptr && *__error_nid_postfix() == 22);
-    Require(ferror_nid_postfix(&wideIo));
+    Require(fgetws_nid_postfix(nullptr, 16, &wideIo) == nullptr && *__error_nid_postfix() == 0);
+    Require(!ferror_nid_postfix(&wideIo) && feof_nid_postfix(&wideIo));
+    clearerr_nid_postfix(&wideIo);
+    std::rewind(wideIo.GetHandle());
+    Require(Faults([&] { fgetws_nid_postfix(nullptr, 16, &wideIo); }) && *__error_nid_postfix() == 0);
     clearerr_nid_postfix(&wideIo);
 
     Require(Faults([&] { fgetws_nid_postfix(wideBuf, 16, nullptr); }));
@@ -1402,6 +1539,7 @@ int main(int argc, char** argv) {
     CheckFgetsSize();
     CheckFgetsSizeOne();
     CheckSupplementaryWideCharacters();
+    CheckFgetwsPerUnitStores();
     CheckWidePushback();
     CheckUnlockedStreams();
     CheckGetcPutc();

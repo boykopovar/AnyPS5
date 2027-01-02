@@ -40,9 +40,9 @@ NKWebKit::ProxyAbi::ProxyServerVector* APS5_VABI _ZN7WebCore18proxyServersForURL
     const bool writable = guard.Open() && GuestWritable_nid_no_patch(result, sizeof(*result));
     errno = savedErrno;
     if (!writable) throw std::invalid_argument("WebCore::proxyServersForURL: unwritable result");
-    result->buffer = nullptr;
-    result->capacity = 0;
-    result->size = 0;
+    const NKWebKit::ProxyAbi::ProxyServerVector value{};
+    if (!GuestCopyOut_nid_no_patch(result, &value, sizeof(value)))
+        throw std::invalid_argument("WebCore::proxyServersForURL: unwritable result");
     return result;
 }
 

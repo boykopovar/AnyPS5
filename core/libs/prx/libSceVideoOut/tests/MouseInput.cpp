@@ -2,6 +2,7 @@
 #include "prx/libSceVideoOut/include/MouseInput.hpp"
 #include "prx/libSceMouse/include/mouse_structs.h"
 #include "prx/libSceIme/include/ModalDialog.hpp"
+#include "prx/libSceIme/include/ImeInput.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "SDL.h"
 #include "SDL_events.h"
@@ -137,6 +138,44 @@ void OpenDialog() {
     Require(ModalDialogOpen_nid_postfix(request), "the dialog did not open");
 }
 
+void IgnoreText(ImeHostInputKind, const char16_t*, std::size_t) {
+}
+
+void IdleDialogCapture(MouseInput& input, std::int32_t handle, bool ime) {
+    static_cast<void>(Drain(handle));
+    ModalDialogSetPresenter_nid_postfix(true);
+    input.HandleEvent(Button(3, SDL_BUTTON_LEFT, true), 3);
+    input.HandleEvent(Button(3, SDL_BUTTON_RIGHT, true), 3);
+    input.HandleEvent(Button(3, SDL_BUTTON_RIGHT, false), 3);
+    Require(Drain(handle).buttons == 1, "the title did not receive the held left button");
+    if (ime) ImeSetHostTextSink_nid_no_patch(&IgnoreText);
+    else OpenDialog();
+    input.UpdateDialogCapture();
+    const auto released = Drain(handle);
+    Require(released.count == 1 && released.buttons == 0, "a held mouse button survived idle dialog capture");
+    input.UpdateDialogCapture();
+    input.HandleEvent(Button(3, SDL_BUTTON_MIDDLE, true), 3);
+    Require(Drain(handle).count == 0, "dialog capture repeated the mouse reset");
+    if (ime) ImeSetHostTextSink_nid_no_patch(nullptr);
+    else ModalDialogReset_nid_postfix();
+    input.UpdateDialogCapture();
+    input.HandleEvent(Motion(3, 1, 1), 3);
+    const auto motion = Drain(handle);
+    Require(motion.count == 1 && motion.buttons == 0, "motion restored a held button after the dialog closed");
+    input.HandleEvent(Button(3, SDL_BUTTON_LEFT, false), 3);
+    input.HandleEvent(Button(3, SDL_BUTTON_RIGHT, true), 3);
+    Require(Drain(handle).buttons == 2, "the title did not regain its mouse after capture");
+    Require(sceMouseClose(handle) == 0, "close failed with a held button");
+    Require(sceMouseOpen(255, 0, 0, nullptr) == handle, "reopen failed");
+    static_cast<void>(Drain(handle));
+    OpenDialog();
+    input.UpdateDialogCapture();
+    Require(Drain(handle).count == 0, "capture published a mouse reset with no held buttons");
+    ModalDialogReset_nid_postfix();
+    input.UpdateDialogCapture();
+    ModalDialogSetPresenter_nid_postfix(false);
+}
+
 void DialogButtonPress(MouseInput& input, std::int32_t handle) {
     static_cast<void>(Drain(handle));
     ModalDialogSetPresenter_nid_postfix(true);
@@ -192,13 +231,30 @@ void DialogMotionAndWheel(MouseInput& input, std::int32_t handle) {
     ModalDialogSetPresenter_nid_postfix(false);
 }
 
+void IgnoredHostInput(MouseInput& input, std::int32_t handle) {
+    static_cast<void>(Drain(handle));
+    input.HandleEvent(Motion(3, 10, -7), 3);
+    input.HandleEvent(Button(3, SDL_BUTTON_LEFT, true), 3);
+    input.HandleEvent(Button(3, SDL_BUTTON_LEFT, false), 3);
+    input.HandleEvent(Wheel(3, 2), 3);
+    Require(Drain(handle).count == 0, "motion, a button or the wheel reached the title with APS5_NO_PAD_INPUT");
+    Require(!input.CaptureWanted(true, true), "APS5_NO_PAD_INPUT does not keep the pointer free");
+    input.HandleEvent(Window(3, SDL_WINDOWEVENT_FOCUS_LOST), 3);
+    input.HandleEvent(Window(3, SDL_WINDOWEVENT_FOCUS_GAINED), 3);
+    Require(Drain(handle).count > 0, "a focus change does not reach the title with APS5_NO_PAD_INPUT");
 }
 
-int main() {
+}
+
+int main(int argc, char**) {
     Require(sceMouseInit() == 0, "init failed");
     const std::int32_t handle = sceMouseOpen(255, 0, 0, nullptr);
     Require(handle >= 0, "open failed");
     MouseInput input;
+    if (argc > 1) {
+        IgnoredHostInput(input, handle);
+        return 0;
+    }
     std::int32_t x = 0;
     std::int32_t y = 0;
 
@@ -211,6 +267,32 @@ int main() {
     for (int step = 0; step < 5; ++step) input.HandleEvent(Motion(3, 10, -7), 3);
     Sum(handle, x, y);
     Require(x == 52 && y == -36, "deltas are not scaled by the presented image with sub-pixel carry");
+
+    input.SetPresentation(1280, 720, 1920, 1080);
+    input.HandleEvent(Motion(3, 1, -1), 3);
+    input.SetPresentation(640, 360, 960, 540);
+    input.HandleEvent(Motion(3, 1, -1), 3);
+    input.HandleEvent(Motion(3, 1, -1), 3);
+    Sum(handle, x, y);
+    Require(x == 2 && y == -2, "three one-pixel motions at two thirds must reach two pixels even across an equivalent presentation");
+
+    const auto resize = [&](std::uint32_t width, std::uint32_t height) {
+        MouseInput stretched;
+        stretched.SetPresentation(1280, 720, 1920, 1080);
+        stretched.HandleEvent(Motion(3, 1, -1), 3);
+        stretched.SetPresentation(1280, 720, width, height);
+        stretched.HandleEvent(Motion(3, 1, -1), 3);
+        Sum(handle, x, y);
+    };
+    resize(1920, 1440);
+    Require(x == 1 && y == 0, "a height-only resize must preserve X carry and reset Y carry");
+    resize(2560, 1080);
+    Require(x == 0 && y == -1, "a width-only resize must reset X carry and preserve negative Y carry");
+
+    input.SetPresentation(2560, 1440, 1920, 1080);
+    for (int step = 0; step < 3; ++step) input.HandleEvent(Motion(3, -1, 1), 3);
+    Sum(handle, x, y);
+    Require(x == -4 && y == 4, "three one-pixel motions at four thirds must reach four pixels");
 
     input.SetPresentation(1920, 1080, 960, 540);
     input.HandleEvent(Motion(3, 1, 1), 3);
@@ -286,6 +368,8 @@ int main() {
         Require(data.buttons == 0, "middle mouse button up should clear guest mouse bit 2");
     }
 
+    IdleDialogCapture(input, handle, false);
+    IdleDialogCapture(input, handle, true);
     DialogMotionAndWheel(input, handle);
     DialogButtonPress(input, handle);
     DialogButtonRelease(input, handle);

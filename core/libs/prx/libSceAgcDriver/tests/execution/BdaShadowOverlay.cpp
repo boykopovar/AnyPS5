@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
@@ -11,6 +12,7 @@
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #include "Recompiler.hpp"
+#include "HostImportWatch.hpp"
 #include "VulkanTestDevice.hpp"
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -147,15 +149,13 @@ std::array<std::uint32_t, 16> MakeReadTwoAndWriteBCode(std::uint32_t writeValue)
     };
 }
 
-std::array<std::uint32_t, 12> MakeWriteAThenLoadBCode(std::uint32_t writeValue) {
+std::array<std::uint32_t, 9> MakeWriteAThenBCode(std::uint32_t writeValue) {
     return {
         0x7e020280u,
         0x7e0402ffu, writeValue,
         0xdc708000u, 0x00000201u,
         0xbf8c3f70u,
-        0xdc308000u, 0x03020001u,
-        0xbf8c3f70u,
-        0xe0701000u, 0x80010301u,
+        0xdc708000u, 0x00020201u,
         0xbf810000u,
     };
 }
@@ -375,6 +375,10 @@ int main() {
             std::puts("skipped, the guest units' host import is compared, not write-watched: shadow overlays cover write-watched imports only");
             return VulkanTestSkipped;
         }
+        {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            if (!HostImportsKeepWriteWatch(context)) return VulkanTestSkipped;
+        }
 
         ShadowFillRange(context, *import, unit1Begin, Unit, ShadowUnit1);
         Require(AnyShadowedOverlaps(unit1Begin, Unit), "BDA shadow overlay: unit1 is not shadowed before scenario 1");
@@ -440,7 +444,7 @@ int main() {
         Require(guest.Words()[(2 * Unit + Unit2ReadOffset) / 4u] == BdaWrite2, "BDA shadow overlay scenario 3: BDA write at +8192 lost in guest RAM");
 
         ShadowFillRange(context, *import, unit3Begin, Unit, ShadowUnit1);
-        alignas(256) const auto faultCode = MakeWriteAThenLoadBCode(BdaWrite1);
+        alignas(256) const auto faultCode = MakeWriteAThenBCode(BdaWrite1);
         output.Data()[0] = 0u;
         output.Data()[1] = 0u;
         const auto publishedBefore4 = PublishedAddressBytes();
@@ -456,7 +460,7 @@ int main() {
             }
             const auto stderrText = log.Finish();
             if (!sawFault) sawFault = stderrText.find("BDA access failed") != std::string::npos;
-            Require(sawFault, "BDA shadow overlay scenario 4: expected 'BDA access failed' report for unmapped BDA read");
+            Require(sawFault, "BDA shadow overlay scenario 4: expected 'BDA access failed' report for unmapped BDA write");
         }
         Require(PublishedAddressBytes() == publishedBefore4, "BDA shadow overlay scenario 4: unexpected address publish occurred");
         Require(AnyShadowedOverlaps(unit3Begin, Unit), "BDA shadow overlay scenario 4: unit3 lost its fresh shadow after faulted BDA write");
@@ -577,6 +581,72 @@ int main() {
             }
             Require(cachedFirst.size() == 1 && cachedFirst.front().begin == unit5Begin && cachedFirst.front().end == unit6Begin + Unit, "BDA shadow overlay cache: mixed-generation slab did not merge units 5 and 6");
             Require(sameOverlays(cachedFirst, cachedSecond) && sameOverlays(cachedFirst, uncached), "BDA shadow overlay cache: cached fast path diverged from uncached overlays");
+
+            if (AddressSpaceCounters().enabled) {
+                static_cast<void>(AgcDriver::DriverDetail::Driver::Get());
+                using Range = ShaderRecompiler::BdaAbi::Range;
+                struct Table {
+                    std::uint64_t serial = 0;
+                    std::vector<Range> ranges;
+                };
+                alignas(256) static std::array<std::byte, 512> source{};
+                const auto sourceAddress = reinterpret_cast<std::uint64_t>(source.data());
+                const auto sameTable = [](const std::vector<Range>& a, const std::vector<Range>& b) { return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(Range)) == 0; };
+                const auto table = [&](std::uint64_t written) {
+                    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+                    GuestBufferMemory memory(context);
+                    memory.AllowAddressStores();
+                    memory.AllowShadowOverlay();
+                    memory.AcquireRegistered();
+                    if (written != 0) memory.AddWritable(written, 64);
+                    memory.AddSnapshot({sourceAddress, source});
+                    memory.Upload(true);
+                    const auto cached = memory.CachedAddressTable();
+                    Require(cached.has_value(), "BDA shadow overlay table: a build with overlays and its own regions has no cached BDA table");
+                    Require(sameTable(*cached->ranges, memory.AddressRanges()), "BDA shadow overlay table: the cached BDA table differs from the build's ranges");
+                    return Table{cached->serial, *cached->ranges};
+                };
+                const auto deviceAddressOf = [](const Table& built, std::uint64_t address) {
+                    const auto found = std::find_if(built.ranges.begin(), built.ranges.end(), [&](const Range& range) { return range.begin <= address && address < range.end; });
+                    Require(found != built.ranges.end(), "BDA shadow overlay table: a guest unit has no BDA range");
+                    return found->deviceAddress + (address - found->begin);
+                };
+                const auto imported = [&](std::uint64_t address) { return import->address + (address - import->base); };
+                const auto first = table(0);
+                const auto repeated = table(0);
+                Require(first.serial == repeated.serial && sameTable(first.ranges, repeated.ranges), "BDA shadow overlay table: two builds with the same overlays and regions do not share their BDA table");
+                Require(deviceAddressOf(first, unit5Begin) == cachedFirst.front().deviceAddress && deviceAddressOf(first, unit6Begin) == cachedFirst.front().deviceAddress + Unit, "BDA shadow overlay table: the BDA table does not send shadowed units to their slab");
+                const auto written = table(guest.Address() + 7 * Unit);
+                Require(written.serial == first.serial, "BDA shadow overlay table: a build that writes memory its table already lets it write does not share the BDA table");
+                {
+                    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+                    static_cast<void>(StorageTexture::PublishShadowsOnly(unit5Begin, Unit, PublishScope::Whole, "memory access"));
+                }
+                SyncRecorder();
+                const auto published = table(0);
+                Require(published.serial != first.serial, "BDA shadow overlay table: a build after a shadow was published took the BDA table of the earlier overlays");
+                Require(deviceAddressOf(published, unit5Begin) == imported(unit5Begin) && deviceAddressOf(published, unit6Begin) == deviceAddressOf(first, unit6Begin), "BDA shadow overlay table: the BDA table does not follow the shadows that remain");
+                ShadowFillRange(context, *import, unit5Begin, Unit, ShadowUnit1);
+
+                static_cast<void>(StorageTexture::PublishShadowsOnly(guest.Address(), guest.Bytes(), PublishScope::Whole, "memory access"));
+                SyncRecorder();
+                {
+                    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+                    DestroyShadows(context.device);
+                }
+                ShadowFillRange(context, *import, unit5Begin, Unit, ShadowUnit1);
+                ShadowFillRange(context, *import, unit6Begin, Unit, ShadowUnit2);
+                const auto replaced = table(0);
+                const auto sameEndpoints = std::ranges::equal(first.ranges, replaced.ranges, [](const Range& a, const Range& b) { return a.begin == b.begin && a.end == b.end; });
+                std::vector<ShadowBdaOverlay> current;
+                {
+                    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+                    current = CollectShadowBdaOverlays(context.device, guest.Address(), guest.Bytes(), true);
+                }
+                Require(current.size() == 1 && current.front().begin == unit5Begin && current.front().end == unit6Begin + Unit && current.front().deviceAddress != cachedFirst.front().deviceAddress, "BDA shadow overlay table: the units were not shadowed again in another slab");
+                Require(replaced.serial != first.serial, "BDA shadow overlay table: a build whose shadows moved to another slab took the BDA table of the earlier slab");
+                Require(sameEndpoints && deviceAddressOf(replaced, unit5Begin) == current.front().deviceAddress && deviceAddressOf(replaced, unit6Begin) == current.front().deviceAddress + Unit, "BDA shadow overlay table: the BDA table does not follow the shadows to their new slab");
+            }
 
             static_cast<void>(AgcDriver::GuestMemory::MarkWritten(unit5Begin + 16u, 4u));
             std::vector<ShadowBdaOverlay> afterDriverWrite;

@@ -247,17 +247,17 @@ int APS5_VABI sceKernelGetCpuTemperature(int* outCelsius) {
 
 int APS5_VABI sceKernelGetSocSensorTemperature(int sensorId, int* outCelsius) {
     if (sensorId < 0 || sensorId > 64) return Fail(22);
-    if (outCelsius == nullptr) return Fail(14);
+    if (outCelsius == nullptr) GuestFault_nid_no_patch(__func__);
     if (sensorId == 64) {
         const int value = -49;
-        if (!GuestCopyOut_nid_no_patch(outCelsius, &value, sizeof(value))) return Fail(14);
+        if (!GuestCopyOut_nid_no_patch(outCelsius, &value, sizeof(value))) GuestFault_nid_no_patch(__func__);
         return 0;
     }
     int celsius[3];
     ReadHostSensors(celsius);
     const int host = sensorId >= 3 ? 0 : sensorId;
     if (celsius[host] < 0) return Fail(22);
-    if (!GuestCopyOut_nid_no_patch(outCelsius, &celsius[host], sizeof(int))) return Fail(14);
+    if (!GuestCopyOut_nid_no_patch(outCelsius, &celsius[host], sizeof(int))) GuestFault_nid_no_patch(__func__);
     return 0;
 }
 

@@ -26,6 +26,7 @@ struct GuestSamplerResource {
     float minLod;
     float maxLod;
     float lodBias;
+    bool truncCoord = false;
     VkBorderColor borderColor;
     VkSamplerReductionMode reductionMode = VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE_EXT;
     bool forceDegamma = false;
@@ -39,7 +40,7 @@ struct GuestSamplerResource {
 
 using BorderColor = std::array<std::uint32_t, 4>;
 
-GuestSamplerResource DecodeSamplerResource(std::span<const std::uint32_t> words, bool unnormalizedProven = false, bool forceDegammaPaired = false, bool integerBorder = false, const BorderColor* tableColor = nullptr);
+GuestSamplerResource DecodeSamplerResource(std::span<const std::uint32_t> words, bool unnormalizedProven = false, bool forceDegammaPaired = false, bool integerBorder = false, const BorderColor* tableColor = nullptr, bool scaledUnnormalized = false);
 std::optional<std::uint32_t> BorderColorTableIndex(std::span<const std::uint32_t> words);
 std::uint64_t BorderColorTableEntry(std::uint64_t base, std::uint32_t index);
 std::optional<std::array<std::uint32_t, 4>> SingleLevelSamplerWords(std::span<const std::uint32_t, 4> words, bool singleLevelImage, bool mipmappedImage);

@@ -17,17 +17,6 @@ namespace {
 using LibreSsl::Bio;
 using LibreSsl::BioMethod;
 
-struct Asn1Type {
-    std::int32_t type;
-    std::int32_t padding;
-    const void* value;
-};
-
-struct X509Algor {
-    const LibreSslAsn1Object* algorithm;
-    const Asn1Type* parameter;
-};
-
 void Require(bool condition, const char* message) {
     if (condition) return;
     std::fprintf(stderr, "failed: %s\n", message);
@@ -35,8 +24,9 @@ void Require(bool condition, const char* message) {
 }
 
 long allocations = 0;
+bool refuseAllocations = false;
 
-void* APS5_VABI Allocate(std::size_t size) { void* p = std::malloc(size ? size : 1); if (p) ++allocations; return p; }
+void* APS5_VABI Allocate(std::size_t size) { if (refuseAllocations) return nullptr; void* p = std::malloc(size ? size : 1); if (p) ++allocations; return p; }
 void APS5_VABI Release(void* pointer) { if (pointer) --allocations; std::free(pointer); }
 void* APS5_VABI Callocate(std::size_t count, std::size_t size) { void* p = std::calloc(count ? count : 1, size ? size : 1); if (p) ++allocations; return p; }
 void* APS5_VABI Reallocate(void* pointer, std::size_t size) { if (!pointer) return Allocate(size); return std::realloc(pointer, size); }
@@ -183,10 +173,10 @@ void Run() {
     algorithm->data = AllocateBytes(oidBytes, sizeof(oidBytes));
     algorithm->length = static_cast<std::int32_t>(sizeof(oidBytes));
 
-    auto* parameter = AllocateOne<Asn1Type>();
+    auto* parameter = AllocateOne<LibreSslAsn1Type>();
     parameter->type = 5;
 
-    auto* algor = AllocateOne<X509Algor>();
+    auto* algor = AllocateOne<LibreSslX509Algorithm>();
     algor->algorithm = algorithm;
     algor->parameter = parameter;
     certificate->signatureAlgorithm = algor;
@@ -242,7 +232,7 @@ void Run() {
                  "an unreadable certificate faults");
     Require(errno == 71, "a fault keeps errno");
 
-    certificate->certificateInfo = reinterpret_cast<void*>(std::uintptr_t{0x10});
+    certificate->certificateInfo = reinterpret_cast<LibreSslX509CertInfo*>(std::uintptr_t{0x10});
     RequireFault([&] { PEM_write_bio_X509_nid_postfix(bio, certificate); }, "unreadable certificate info faults");
     certificate->certificateInfo = info;
 
@@ -251,13 +241,29 @@ void Run() {
     RequireFault([&] { PEM_write_bio_X509_nid_postfix(bio, certificate); }, "an unreadable cached TBSCertificate faults");
     info->enc.enc = cached;
 
-    certificate->signatureAlgorithm = reinterpret_cast<void*>(std::uintptr_t{0x10});
+    certificate->signatureAlgorithm = reinterpret_cast<LibreSslX509Algorithm*>(std::uintptr_t{0x10});
     RequireFault([&] { PEM_write_bio_X509_nid_postfix(bio, certificate); }, "an unreadable signature algorithm faults");
     certificate->signatureAlgorithm = algor;
 
     captured.clear();
     Require(PEM_write_bio_X509_nid_postfix(bio, certificate) == 1, "the restored certificate is written");
     Require(captured == ExpectedPem("MBswAwIBATANBgkqhkiG9w0BAQEFAAMFAAECAwQ="), "the restored certificate matches");
+
+    Bio* readOnly = BIO_new_mem_buf_nid_postfix("x", 1);
+    Require(readOnly != nullptr, "read-only BIO");
+    ERR_clear_error_nid_postfix();
+    Require(PEM_write_bio_X509_nid_postfix(readOnly, certificate) == 0, "a read-only BIO fails");
+    Require(ERR_get_error_nid_postfix() == 0x20fff07e, "the BIO error comes first");
+    Require(ERR_get_error_nid_postfix() == 0x09fff007, "the PEM buffer error follows");
+    Require(ERR_get_error_nid_postfix() == 0, "a failed write queues nothing else");
+    BIO_free_nid_postfix(readOnly);
+
+    refuseAllocations = true;
+    const int refused = PEM_write_bio_X509_nid_postfix(bio, certificate);
+    refuseAllocations = false;
+    Require(refused == 0, "a failed allocation fails");
+    Require(ERR_get_error_nid_postfix() == 0x09fff041, "a failed allocation queues the PEM allocation error");
+    Require(ERR_get_error_nid_postfix() == 0, "a failed allocation queues nothing else");
 
     RequireThrows([&] { PEM_write_bio_X509_nid_postfix(nullptr, certificate); }, "a null BIO throws");
     RequireThrows([&] { PEM_write_bio_X509_nid_postfix(bio, nullptr); }, "a null certificate throws");
@@ -288,10 +294,10 @@ void CheckRealCertificate() {
     algorithm->data = AllocateBytes(realOid, sizeof(realOid));
     algorithm->length = static_cast<std::int32_t>(sizeof(realOid));
 
-    auto* parameter = AllocateOne<Asn1Type>();
+    auto* parameter = AllocateOne<LibreSslAsn1Type>();
     parameter->type = 5;
 
-    auto* algor = AllocateOne<X509Algor>();
+    auto* algor = AllocateOne<LibreSslX509Algorithm>();
     algor->algorithm = algorithm;
     algor->parameter = parameter;
     certificate->signatureAlgorithm = algor;

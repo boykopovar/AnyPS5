@@ -7,7 +7,6 @@
 #include <cstdint>
 #include <cstddef>
 #include <mutex>
-#include <stdexcept>
 #include <vector>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
@@ -38,18 +37,18 @@ std::uint64_t NowMicroseconds() {
     return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
 }
 
-void WriteProfileBytes(void* destination, const void* source, const std::size_t bytes, const char* error) {
+bool WriteProfileBytes(void* destination, const void* source, const std::size_t bytes) {
     const int savedErrno = errno;
     const bool copied = GuestCopyOut_nid_no_patch(destination, source, bytes);
     errno = savedErrno;
-    if (!copied) throw std::invalid_argument(error);
+    return copied;
 }
 
-void ReadProfileBytes(void* destination, const void* source, const std::size_t bytes, const char* error) {
+bool ReadProfileBytes(void* destination, const void* source, const std::size_t bytes) {
     const int savedErrno = errno;
     const bool copied = GuestCopyIn_nid_no_patch(destination, source, bytes);
     errno = savedErrno;
-    if (!copied) throw std::invalid_argument(error);
+    return copied;
 }
 
 std::byte* ProfileEntry(void* buffer, const std::uint64_t index) {
@@ -206,7 +205,7 @@ void APS5_VABI scePlayReadyProfileClear() {
     if (profile.buffer == nullptr) return;
     const std::size_t bytes = static_cast<std::size_t>(profile.used * ProfileEntryBytes);
     const std::vector<std::byte> zeros(bytes);
-    if (bytes != 0) WriteProfileBytes(profile.buffer, zeros.data(), bytes, "scePlayReadyProfileClear: unwritable profile buffer");
+    if (bytes != 0 && !WriteProfileBytes(profile.buffer, zeros.data(), bytes)) GuestFault_nid_no_patch(__func__);
     profile.used = 0;
 }
 
@@ -221,9 +220,9 @@ void APS5_VABI scePlayReadyProfileEnter(int first, int second, int third) {
     }
     auto* entry = ProfileEntry(profile.buffer, profile.used);
     const std::array<std::byte, 4> header {static_cast<std::byte>(profile.depth + 1), static_cast<std::byte>(first), static_cast<std::byte>(second), static_cast<std::byte>(third)};
-    WriteProfileBytes(entry, header.data(), header.size(), "scePlayReadyProfileEnter: unwritable entry header");
+    if (!WriteProfileBytes(entry, header.data(), header.size())) GuestFault_nid_no_patch(__func__);
     const std::uint64_t timestamp = NowMicroseconds();
-    WriteProfileBytes(entry + 8, &timestamp, sizeof(timestamp), "scePlayReadyProfileEnter: unwritable entry timestamp");
+    if (!WriteProfileBytes(entry + 8, &timestamp, sizeof(timestamp))) GuestFault_nid_no_patch(__func__);
     profile.stack[profile.depth] = profile.used;
     ++profile.used;
     ++profile.depth;
@@ -240,9 +239,9 @@ void APS5_VABI scePlayReadyProfileLeave() {
     }
     auto* entry = ProfileEntry(profile.buffer, profile.stack[profile.depth]);
     std::uint64_t timestamp = 0;
-    ReadProfileBytes(&timestamp, entry + 8, sizeof(timestamp), "scePlayReadyProfileLeave: unreadable entry timestamp");
+    if (!ReadProfileBytes(&timestamp, entry + 8, sizeof(timestamp))) GuestFault_nid_no_patch(__func__);
     const std::uint64_t duration = NowMicroseconds() - timestamp;
-    WriteProfileBytes(entry + 16, &duration, sizeof(duration), "scePlayReadyProfileLeave: unwritable entry duration");
+    if (!WriteProfileBytes(entry + 16, &duration, sizeof(duration))) GuestFault_nid_no_patch(__func__);
 }
 
 void APS5_VABI scePlayReadyProfilePause() {

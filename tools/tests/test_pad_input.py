@@ -277,6 +277,29 @@ class PadInputTests(unittest.TestCase):
         self.assertEqual(self.queue(1000, "cross", "--left-stick", "0", "255", "--touch", "0", "0", "0", "1"),
                          [1003, 16384, 300, 0, 255, 128, 128, "touch(0,0,0,1)"])
 
+    def test_touch_confirmation_reports_active_and_lifted_contacts_and_preserves_omitted_output(self):
+        cases = (
+            (["release", "--touch", "117", "205", "8", "1"],
+             "1000 0 300 touch(117,205,8,1)\n",
+             f"Queued release for 300 ms with touch contact 8 at (117, 205) active in {self.path}\n"),
+            (["release", "--left-stick", "0", "255", "--touch", "117", "205", "8", "0"],
+             "1001 0 300 0 255 128 128 touch(117,205,8,0)\n",
+             f"Queued release with sticks 0 255 128 128 for 300 ms with touch contact 8 at (117, 205) lifted in {self.path}\n"),
+            (["release"], "1002 0 300\n", f"Queued release for 300 ms in {self.path}\n"),
+            (["release", "--left-stick", "0", "255"], "1003 0 300 0 255 128 128\n",
+             f"Queued release with sticks 0 255 128 128 for 300 ms in {self.path}\n"),
+        )
+        for index, (arguments, command, confirmation) in enumerate(cases):
+            with self.subTest(arguments=arguments):
+                self.path.unlink(missing_ok=True)
+                output = io.StringIO()
+                with mock.patch.object(sys, "argv", ["pad_input.py", str(self.path), *arguments]), \
+                        mock.patch.object(pad_input.time, "monotonic_ns", return_value=1000 + index), \
+                        contextlib.redirect_stdout(output):
+                    pad_input.main()
+                self.assertEqual(self.path.read_bytes().decode("utf-8"), command)
+                self.assertEqual(output.getvalue(), confirmation)
+
     def test_full_dualsense_touch_height_preserves_sequence(self):
         for y in (942, 943, 1079):
             with self.subTest(y=y):
@@ -474,6 +497,144 @@ class NextSequenceTests(unittest.TestCase):
             value = pad_input.next_sequence(Path(directory) / 'missing.cmd')
         self.assertGreater(value, 0)
         self.assertLess(value, 2 ** 64)
+
+
+class ClosedPipeTests(unittest.TestCase):
+    def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            command = Path(directory) / "command"
+            read_fd, write_fd = os.pipe()
+            os.close(read_fd)
+            try:
+                result = subprocess.run([sys.executable, str(Path(pad_input.__file__)), str(command), "cross"],
+                                        stdout=write_fd, stderr=subprocess.PIPE, timeout=30)
+            finally:
+                os.close(write_fd)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stderr, b"")
+            self.assertEqual(len(command.read_text(encoding="utf-8").split()), 3)
+
+    def test_fallback_paths_exit_zero_without_stderr_in_child_processes(self):
+        child = "\n".join([
+            "import os, sys",
+            f"sys.path.insert(0, {str(Path(pad_input.__file__).resolve().parent)!r})",
+            "import pad_input",
+            "read_fd, write_fd = os.pipe()",
+            "os.close(read_fd)",
+            "os.dup2(write_fd, 1)",
+            "os.close(write_fd)",
+            "real_open = os.open",
+            "def failing_open(path, flags, *args, **kwargs):",
+            "    if path == os.devnull:",
+            "        raise OSError(24, 'too many open files')",
+            "    return real_open(path, flags, *args, **kwargs)",
+            "def failing_dup2(fd, target):",
+            "    raise OSError(22, 'invalid argument')",
+            "if sys.argv[1] == 'open':",
+            "    os.open = failing_open",
+            "else:",
+            "    os.dup2 = failing_dup2",
+            "pad_input.write_stdout('x')",
+            "pad_input.write_stdout('y')",
+        ])
+        with tempfile.TemporaryDirectory() as directory:
+            script = Path(directory) / "fallback.py"
+            script.write_text(child + "\n", encoding="utf-8")
+            for mode in ("open", "dup2"):
+                with self.subTest(mode=mode):
+                    result = subprocess.run([sys.executable, str(script), mode], capture_output=True, timeout=30)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stderr, b"")
+
+    def test_write_stdout_ignores_absent_stdout(self):
+        original = pad_input.sys.stdout
+        try:
+            pad_input.sys.stdout = None
+            pad_input.write_stdout("output")
+        finally:
+            pad_input.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_null_device_open_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+        original = pad_input.sys.stdout
+        try:
+            broken = BrokenPipe()
+            pad_input.sys.stdout = broken
+            with mock.patch.object(pad_input.os, "open", side_effect=OSError(24, "too many open files")):
+                pad_input.write_stdout("output")
+            self.assertIsNot(pad_input.sys.stdout, broken)
+            pad_input.sys.stdout.flush()
+        finally:
+            pad_input.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_redirect_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+            def fileno(self):
+                return 1
+
+        original = pad_input.sys.stdout
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            broken = BrokenPipe()
+            pad_input.sys.stdout = broken
+            with mock.patch.object(pad_input.os, "open", return_value=devnull), \
+                    mock.patch.object(pad_input.os, "dup2", side_effect=OSError(22, "invalid argument")) as dup2:
+                pad_input.write_stdout("output")
+            dup2.assert_called_once_with(devnull, 1)
+            self.assertIsNot(pad_input.sys.stdout, broken)
+            pad_input.sys.stdout.flush()
+        finally:
+            pad_input.sys.stdout = original
+
+
+class CliFileErrorTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.path = self.root / "command"
+        self.original = b"2000 16384 300\n"
+        self.path.write_bytes(self.original)
+
+    def run_cli(self):
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            result = pad_input.cli([str(self.path), "cross"])
+        return result, stdout.getvalue(), stderr.getvalue()
+
+    def test_cli_reports_read_failure_without_traceback_and_preserves_file(self):
+        with mock.patch.object(pad_input, "next_sequence", side_effect=PermissionError("read denied")):
+            result, stdout, stderr = self.run_cli()
+        self.assertEqual(result, 2)
+        self.assertEqual(stdout, "")
+        self.assertIn("failed to read or replace controller pulse file", stderr)
+        self.assertIn(str(self.path), stderr)
+        self.assertNotIn("Traceback", stderr)
+        self.assertEqual(self.path.read_bytes(), self.original)
+        self.assertEqual(list(self.root.iterdir()), [self.path])
+
+    def test_cli_reports_replace_failure_and_cleans_temporary_file(self):
+        with mock.patch.object(pad_input, "replace_command", side_effect=PermissionError("replace denied")):
+            result, stdout, stderr = self.run_cli()
+        self.assertEqual(result, 2)
+        self.assertEqual(stdout, "")
+        self.assertIn("failed to read or replace controller pulse file", stderr)
+        self.assertIn(str(self.path), stderr)
+        self.assertNotIn("Traceback", stderr)
+        self.assertEqual(self.path.read_bytes(), self.original)
+        self.assertEqual(list(self.root.iterdir()), [self.path])
+
+    def test_main_keeps_direct_file_errors_for_callers(self):
+        with mock.patch.object(pad_input, "next_sequence", side_effect=PermissionError("read denied")):
+            with self.assertRaisesRegex(PermissionError, "read denied"):
+                pad_input.main([str(self.path), "cross"])
 
 
 if __name__ == "__main__":

@@ -11,12 +11,11 @@
 #include "SceTypes.hpp"
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <cstring>
 #include <iterator>
-#include <limits>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -97,7 +96,7 @@ const SystemInteger* FindSystemInteger(const int* name) {
 }
 
 bool IsLeafMib(const int* name) {
-    return FindSystemInteger(name) != nullptr || (name[0] == 6 && (name[1] == 2 || name[1] == 3 || name[1] == 5 || name[1] == 7)) || (name[0] == 1 && (name[1] == 21 || name[1] == 37 || name[1] == 50)) || (name[0] == 2 && name[1] == 2);
+    return FindSystemInteger(name) != nullptr || (name[0] == 6 && (name[1] == 2 || name[1] == 3 || name[1] == 5 || name[1] == 7 || name[1] == 12)) || (name[0] == 1 && (name[1] == 21 || name[1] == 37 || name[1] == 50)) || (name[0] == 2 && name[1] == 2);
 }
 
 KernelTimeval BootTime() {
@@ -109,32 +108,6 @@ KernelTimeval BootTime() {
         return KernelTimeval{nanos / 1000000000LL, nanos % 1000000000LL / 1000LL};
     }();
     return bootTime;
-}
-
-struct GuestLoadAverage {
-    std::uint32_t ldavg[3];
-    std::int64_t fscale;
-};
-static_assert(sizeof(GuestLoadAverage) == 24);
-
-std::uint32_t ScaledLoad(double average, std::int64_t fscale) {
-    const auto scaled = average * static_cast<double>(fscale) + 0.5;
-    if (!(scaled > 0.0)) return 0;
-    if (scaled >= static_cast<double>(std::numeric_limits<std::uint32_t>::max())) return std::numeric_limits<std::uint32_t>::max();
-    return static_cast<std::uint32_t>(scaled);
-}
-
-GuestLoadAverage HostLoadAverage() {
-    GuestLoadAverage load;
-    std::memset(&load, 0, sizeof(load));
-    load.fscale = 1 << 11;
-#ifndef _WIN32
-    double averages[3]{};
-    if (getloadavg(averages, 3) == 3) {
-        for (int index = 0; index < 3; ++index) load.ldavg[index] = ScaledLoad(averages[index], load.fscale);
-    }
-#endif
-    return load;
 }
 
 constexpr std::size_t MaximumSysctlName = 1024;
@@ -261,7 +234,7 @@ std::vector<GuestVmEntry> GuestVmEntries() {
         entry.start = start;
         entry.end = end;
         VirtualQueryInfo info{};
-        if (sceKernelVirtualQuery(reinterpret_cast<const void*>(start), 0, &info, sizeof(info)) == 0) entry.protection = info.protection & 7;
+        if (QueryGuestRange(start, info)) entry.protection = info.protection & 7;
         entries.push_back(entry);
     }
     return entries;
@@ -269,7 +242,8 @@ std::vector<GuestVmEntry> GuestVmEntries() {
 
 bool IsUnansweredMib(const int* name, std::uint32_t nameLength) {
     if (nameLength != 2) return false;
-    return (name[0] == 1 && (name[1] == 6 || name[1] == 7 || name[1] == 12 || name[1] == 27 || name[1] == 32)) || (name[0] == 6 && (name[1] == 4 || name[1] == 11));
+    return (name[0] == 1 && (name[1] == 6 || name[1] == 7 || name[1] == 12 || name[1] == 27 || name[1] == 32)) || (name[0] == 2 && name[1] == 2) ||
+        (name[0] == 6 && (name[1] == 4 || name[1] == 11));
 }
 
 struct SysconfConstant {
@@ -317,6 +291,7 @@ bool IsUnansweredName(const char* name) {
         "kern.smp.maxcpus",
         "kern.stackprot",
         "kern.timecounter.hardware",
+        "vm.loadavg",
     };
     return std::any_of(std::begin(unanswered), std::end(unanswered), [name](const char* entry) { return std::strcmp(name, entry) == 0; });
 }
@@ -367,11 +342,7 @@ std::int64_t APS5_VABI sysconf_nid_postfix(int name) {
             break;
         case 57: // _SC_NPROCESSORS_CONF
         case 58: // _SC_NPROCESSORS_ONLN
-#ifdef _WIN32
-            result = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
-#else
-            result = ::sysconf(name == 57 ? _SC_NPROCESSORS_CONF : _SC_NPROCESSORS_ONLN);
-#endif
+            result = 16;
             break;
         case 72:
             result = 255;
@@ -468,18 +439,8 @@ int APS5_VABI sysctl_nid_postfix(const int* name, std::uint32_t nameLength, void
             *__error_nid_postfix() = 1;
             return -1;
         }
-        const std::int64_t pages = sysconf_nid_postfix(121);
-        if (pages <= 0) return -1;
-        const std::uint64_t physmem = static_cast<std::uint64_t>(pages) * PS5_PAGE_SIZE;
-        return CopyOut(&physmem, sizeof(physmem), oldValue, oldLength);
-    }
-    if (nameLength == 2 && name[0] == 2 && name[1] == 2) {
-        if (newValue != nullptr) {
-            *__error_nid_postfix() = 1;
-            return -1;
-        }
-        const GuestLoadAverage load = HostLoadAverage();
-        return CopyOut(&load, sizeof(load), oldValue, oldLength);
+        *__error_nid_postfix() = 2;
+        return -1;
     }
     if (nameLength == 2) {
         if (const auto* entry = FindSystemString(name)) {
@@ -632,6 +593,13 @@ int APS5_VABI sysctl_nid_postfix(const int* name, std::uint32_t nameLength, void
         *__error_nid_postfix() = 2;
         return -1;
     }
+    const bool measuredAbsent = (nameLength == 2 && name[1] == 9999 && (name[0] == 0 || name[0] == 1 || name[0] == 6)) ||
+        (nameLength == 4 && name[0] == 1 && name[1] == 14 && name[2] == 9999) ||
+        (nameLength == 24 && name[0] == 1 && name[1] == 9999);
+    if (newValue == nullptr && measuredAbsent) {
+        *__error_nid_postfix() = 2;
+        return -1;
+    }
     std::string mib;
     for (std::uint32_t i = 0; i < nameLength; ++i) mib += (i == 0 ? "" : ".") + std::to_string(name[i]);
     throw std::runtime_error(std::string(__func__) + ": unsupported MIB " + mib);
@@ -687,10 +655,6 @@ int APS5_VABI sysctlbyname_nid_postfix(const char* name, void* oldValue, std::si
     }
     if (std::strcmp(name, "kern.boottime") == 0) {
         static constexpr int mib[] = {1, 21};
-        return sysctl_nid_postfix(mib, 2, oldValue, oldLength, newValue, newLength);
-    }
-    if (std::strcmp(name, "vm.loadavg") == 0) {
-        static constexpr int mib[] = {2, 2};
         return sysctl_nid_postfix(mib, 2, oldValue, oldLength, newValue, newLength);
     }
     if (std::strcmp(name, "kern.arandom") == 0) {
@@ -780,10 +744,10 @@ int APS5_VABI sceKernelGetSystemExVersion(char* first, char* second) {
         return 22;
     }
     constexpr char zero = '\0';
-    if (!GuestCopyOut_nid_no_patch(first, &zero, sizeof(zero)) ||
-        !GuestCopyOut_nid_no_patch(second, &zero, sizeof(zero))) {
-        return 14;
-    }
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(first, &zero, sizeof(zero)) && GuestCopyOut_nid_no_patch(second, &zero, sizeof(zero));
+    errno = savedErrno;
+    if (!copied) GuestFault_nid_no_patch(__func__);
     return 0;
 }
 
@@ -792,9 +756,10 @@ int APS5_VABI sysKernelGetLowerLimitSysexVersion_nid_postfix(char* version) {
         return SCE_KERNEL_ERROR_EINVAL;
     }
     constexpr char zero = '\0';
-    if (!GuestCopyOut_nid_no_patch(version, &zero, sizeof(zero))) {
-        return SCE_KERNEL_ERROR_EFAULT;
-    }
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(version, &zero, sizeof(zero));
+    errno = savedErrno;
+    if (!copied) GuestFault_nid_no_patch(__func__);
     return 0;
 }
 
@@ -803,9 +768,10 @@ int APS5_VABI sysKernelGetLowerLimitUpdVersion_nid_postfix(std::uint32_t* versio
         return SCE_KERNEL_ERROR_EINVAL;
     }
     constexpr std::uint32_t zero = 0;
-    if (!GuestCopyOut_nid_no_patch(version, &zero, sizeof(zero))) {
-        return SCE_KERNEL_ERROR_EFAULT;
-    }
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(version, &zero, sizeof(zero));
+    errno = savedErrno;
+    if (!copied) GuestFault_nid_no_patch(__func__);
     return 0;
 }
 
@@ -873,7 +839,6 @@ int APS5_VABI sysctlnametomib_nid_postfix(const char* name, int* mib, std::size_
         {"kern.proc.vmmap", {1, 14, 32}, 3},
         {"kern.ps_strings", {1, 32}, 2},
         {"kern.rng_pseudo", {1, 50}, 2},
-        {"vm.loadavg", {2, 2}, 2},
     };
     if (name == nullptr || size == nullptr) throw std::invalid_argument(std::string(__func__) + ": null name or size");
     std::string guestName;

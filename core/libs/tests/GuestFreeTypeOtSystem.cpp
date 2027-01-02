@@ -1,5 +1,7 @@
+#include "tests/AppArchiveFixture.hpp"
 #include "prx/libSceFreeTypeOt/include/Memory.hpp"
 #include "prx/libSceFreeTypeOt/include/System.hpp"
+#include "tests/LongHostDirectory.hpp"
 
 #include <cerrno>
 #include <cstdint>
@@ -9,7 +11,11 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
-#include <random>
+#include <ios>
+#include <limits>
+#ifdef _WIN32
+#include <process.h>
+#endif
 #include <string>
 #include <vector>
 #ifdef _WIN32
@@ -173,6 +179,94 @@ void OpenFile() {
     Require(owner.recorder.allocs == 1 && owner.recorder.frees == 1, "a file frame is allocated from the stream memory");
     FT_Stream_Close_nid_postfix(&stream);
     Require(!stream.descriptor && stream.size == 0 && !stream.base && stream.memory == memory, "closing releases the file and clears the size");
+}
+
+void OpenLongHostPath() {
+    const auto bytes = Pattern(300);
+    LongHostDirectory directory(std::filesystem::current_path() / "app0");
+    Write(directory.File("data.bin"), bytes);
+    const std::string path = directory.GuestFile("/app0", "data.bin");
+    Library owner;
+    GuestStreamRec stream{};
+    stream.memory = &owner.recorder.memory;
+    Require(FT_Stream_Open_nid_postfix(&stream, path.c_str()) == 0 && stream.size == 300, "a file under a long host path opens");
+    std::uint8_t buffer[16]{};
+    Require(FT_Stream_ReadAt_nid_postfix(&stream, 284, buffer, 16) == 0 && std::memcmp(buffer, bytes.data() + 284, 16) == 0,
+            "a file under a long host path is read");
+    FT_Stream_Close_nid_postfix(&stream);
+}
+
+std::uint64_t APS5_VABI CountEmptyRead(GuestStreamRec*, std::uint64_t, std::uint8_t*, std::uint64_t count) {
+    return count ? count : 1;
+}
+
+void HugeOffsets() {
+    const auto bytes = Pattern(300);
+    Library owner;
+    GuestStreamRec stream{};
+    stream.memory = &owner.recorder.memory;
+    Require(FT_Stream_Open_nid_postfix(&stream, "/app0/data.bin") == 0, "the huge offset file opens");
+    constexpr auto limit = static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max());
+    constexpr auto top = std::numeric_limits<std::uint64_t>::max();
+
+    for (const std::uint64_t size : {std::uint64_t{300}, top}) {
+        for (const std::uint64_t offset : {limit + 1, top}) {
+            for (const std::uint64_t pos : {std::uint64_t{0}, offset}) {
+                stream.size = size;
+                stream.pos = pos;
+                std::uint8_t buffer[4]{0x5A, 0x5A, 0x5A, 0x5A};
+                Require(stream.read(&stream, offset, buffer, 4) == 0, "a read beyond the offset limit returns no bytes");
+                Require(buffer[0] == 0x5A && buffer[3] == 0x5A, "a read beyond the offset limit leaves the buffer");
+                const std::uint64_t seek = offset > size || offset != pos;
+                Require(stream.read(&stream, offset, nullptr, 0) == seek, "a seek beyond the offset limit fails unless the stream is already there");
+                Require(stream.pos == pos && stream.size == size, "a failed callback leaves the stream record");
+            }
+        }
+    }
+
+    stream.size = top;
+    stream.pos = 8;
+    std::uint8_t buffer[4]{};
+    Require(stream.read(&stream, limit, nullptr, 0) == 0, "a seek to the offset limit succeeds within the size");
+    Require(stream.read(&stream, limit, buffer, 4) == 0, "a read at the offset limit is past the file end");
+    Require(FT_Stream_Seek_nid_postfix(&stream, limit + 1) == InvalidStreamOperation && stream.pos == 8,
+            "FT_Stream_Seek reports the failed seek and keeps the position");
+    Require(FT_Stream_ReadAt_nid_postfix(&stream, limit + 1, buffer, 4) == InvalidStreamOperation && stream.pos == limit + 1,
+            "FT_Stream_ReadAt reports the failed read and moves to the offset plus the bytes read");
+    Require(FT_Stream_Read_nid_postfix(&stream, buffer, 4) == InvalidStreamOperation && stream.pos == limit + 1, "a sequential read stays at the failed offset");
+    Require(FT_Stream_Seek_nid_postfix(&stream, 8) == 0 && FT_Stream_Read_nid_postfix(&stream, buffer, 4) == 0 &&
+                std::memcmp(buffer, bytes.data() + 8, 4) == 0 && stream.pos == 12,
+            "a seek back resumes sequential reads");
+    stream.pos = 8;
+    for (std::uint8_t* target : {static_cast<std::uint8_t*>(nullptr), buffer}) {
+        Require(FT_Stream_ReadAt_nid_postfix(&stream, limit + 1, target, 0) == InvalidStreamOperation && stream.pos == 8,
+                "an empty FT_Stream_ReadAt reports the failed seek and keeps the position");
+    }
+    Require(FT_Stream_ReadAt_nid_postfix(&stream, 16, buffer, 0) == 0 && stream.pos == 16, "an empty FT_Stream_ReadAt moves to an ordinary offset");
+    stream.pos = limit + 1;
+    Require(FT_Stream_ReadAt_nid_postfix(&stream, limit + 1, buffer, 0) == 0 && stream.pos == limit + 1, "an empty FT_Stream_ReadAt at the position stays there");
+    Require(FT_Stream_TryRead_nid_postfix(&stream, buffer, 0) == 0 && stream.pos == limit + 1, "an empty FT_Stream_TryRead keeps the position");
+    Require(FT_Stream_EnterFrame_nid_postfix(&stream, 0) == 0 && stream.pos == limit + 1, "an empty frame keeps the position");
+    FT_Stream_ExitFrame_nid_postfix(&stream);
+    Require(FT_Stream_TryRead_nid_postfix(&stream, buffer, 4) == 0 && stream.pos == limit + 1, "FT_Stream_TryRead reads nothing");
+    int error = 0;
+    Require(FT_Stream_ReadChar_nid_postfix(&stream, &error) == 0 && error == InvalidStreamOperation, "FT_Stream_ReadChar reports the failed read");
+    error = 0;
+    Require(FT_Stream_ReadULong_nid_postfix(&stream, &error) == 0 && error == InvalidStreamOperation, "FT_Stream_ReadULong reports the failed read");
+    Require(FT_Stream_EnterFrame_nid_postfix(&stream, 4) == InvalidStreamOperation && !stream.base && !stream.cursor && !stream.limit,
+            "FT_Stream_EnterFrame reports the failed read");
+    Require(owner.recorder.allocs == 1 && owner.recorder.frees == 1, "a failed frame is released");
+
+    GuestStreamRec custom{};
+    custom.size = top;
+    custom.read = CountEmptyRead;
+    Require(FT_Stream_ReadAt_nid_postfix(&custom, limit + 1, buffer, 0) == 0 && custom.pos == limit + 2, "a guest callback result is added to the position");
+
+    stream.size = 300;
+    Require(FT_Stream_ReadAt_nid_postfix(&stream, 16, buffer, 4) == 0 && std::memcmp(buffer, bytes.data() + 16, 4) == 0 && stream.pos == 20,
+            "a normal read still works after a failed one");
+    Require(FT_Stream_Read_nid_postfix(&stream, buffer, 4) == 0 && std::memcmp(buffer, bytes.data() + 20, 4) == 0, "a sequential read continues");
+    FT_Stream_Close_nid_postfix(&stream);
 }
 
 void NewStream() {
@@ -430,17 +524,65 @@ void GuestPointers() {
 
 }
 
-int main() {
-    const auto root = std::filesystem::temp_directory_path() / ("anyps5_freetype_ot_system-" + std::to_string(std::random_device{}()));
-    std::filesystem::create_directories(root);
+int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
     const auto previous = std::filesystem::current_path();
+#ifdef _WIN32
+    if (argc == 1) {
+        const auto executable = std::filesystem::absolute(argv[0]);
+        const auto directory = AppArchiveFixture::EnterFreshRoot("GuestFreeTypeOtSystem");
+        const wchar_t* arguments[] = {L"GuestFreeTypeOtSystem", L"--archive", nullptr};
+        const auto status = _wspawnv(_P_WAIT, executable.c_str(), arguments);
+        std::filesystem::current_path(previous);
+        std::filesystem::remove_all(directory);
+        return status == 0 ? 0 : 1;
+    }
+    if (argc != 2 || std::strcmp(argv[1], "--archive") != 0) return 2;
+    const auto root = previous / "fixture";
+    if (!std::filesystem::create_directory(root)) return 2;
+    std::filesystem::create_directory(root / "app0");
     std::filesystem::current_path(root);
+#else
+    const auto root = AppArchiveFixture::EnterFreshRoot("GuestFreeTypeOtSystem");
+#endif
+    const auto bytes = Pattern(9000);
+    AppArchiveFixture::WriteArchive(root / "app0.zar", {
+        {"fonts/packed.bin", {bytes.begin(), bytes.end()}},
+        {"fonts/empty.bin", {}},
+        {"data.bin", {'x'}},
+    });
+    GuestStreamRec packed{};
+    Require(FT_Stream_Open_nid_postfix(&packed, "/app0/fonts/packed.bin") == 0 && packed.size == bytes.size(), "an archived file opens");
+    std::vector<std::uint8_t> buffer(5000);
+    Require(FT_Stream_ReadAt_nid_postfix(&packed, 3000, buffer.data(), buffer.size()) == 0 &&
+            std::memcmp(buffer.data(), bytes.data() + 3000, buffer.size()) == 0, "an archived read spans multiple chunks");
+    Require(FT_Stream_TryRead_nid_postfix(&packed, buffer.data(), buffer.size()) == 1000 &&
+            std::memcmp(buffer.data(), bytes.data() + 8000, 1000) == 0, "the archived read stops at EOF");
+    Require(FT_Stream_Seek_nid_postfix(&packed, 9001) == InvalidStreamOperation, "archived seeks reject offsets past EOF");
+    Require(FT_Stream_ReadAt_nid_postfix(&packed, 1, buffer.data(), 16) == 0 &&
+            std::memcmp(buffer.data(), bytes.data() + 1, 16) == 0, "a backward archived read succeeds");
+    FT_Stream_Close_nid_postfix(&packed);
+    Require(!packed.descriptor && !packed.size, "archive close releases the stream");
+    Require(FT_Stream_Open_nid_postfix(&packed, "/app0/fonts/empty.bin") == CannotOpenStream, "an empty archived file is rejected");
+    Library owner;
+    GuestStreamOpenArgs args{};
+    args.flags = 0x4;
+    args.pathname = const_cast<char*>("/app0/fonts/packed.bin");
+    GuestStreamRec* opened = nullptr;
+    Require(FT_Stream_New_nid_postfix(&owner.library, &args, &opened) == 0 && opened && opened->size == bytes.size(), "a pathname stream opens an archive entry");
+    FT_Stream_Close_nid_postfix(opened);
+    ft_mem_free_nid_postfix(&owner.recorder.memory, opened);
+    Require(owner.recorder.allocs == owner.recorder.frees, "the archived pathname stream is released");
+
     OpenFile();
+    OpenLongHostPath();
+    HugeOffsets();
     NewStream();
     GuessForks();
     GuestPointers();
+#ifndef _WIN32
     std::filesystem::current_path(previous);
     std::filesystem::remove_all(root);
+#endif
     std::puts("Guest FreeType Ot system tests passed");
     return 0;
 }

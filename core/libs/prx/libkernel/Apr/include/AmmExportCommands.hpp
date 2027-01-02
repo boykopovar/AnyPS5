@@ -42,11 +42,11 @@ constexpr std::uint32_t AmmPriorities = 3;
 constexpr std::uint64_t MapperGranuleMask = 0x1FFFFF;
 constexpr std::uint64_t MapperParamBytes = 0x38;
 
-std::uint32_t CallIndirectBuffer(const char* function, std::uint32_t priority, void* base, std::uint64_t bytes) {
+std::uint32_t CallIndirectBuffer(const char* function, std::uint32_t priority, void* base, std::uint64_t bytes, std::uint32_t* id = nullptr) {
     if (priority >= AmmPriorities || !base) NotImplemented_nid_no_patch(function);
     const std::uint64_t submitted = std::uint64_t{static_cast<std::uint32_t>(bytes >> 2u)} << 2u;
     if (submitted > 0xFFFFFFFFull) NotImplemented_nid_no_patch(function);
-    return AmmSubmit_nid_no_patch(base, static_cast<std::uint32_t>(submitted));
+    return AmmSubmit_nid_no_patch(base, static_cast<std::uint32_t>(submitted), id);
 }
 
 }

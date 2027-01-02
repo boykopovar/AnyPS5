@@ -228,6 +228,19 @@ void gcnThickTilingTests() {
         const std::uint32_t zBit = bytes <= 2u ? 4u : bytes == 4u ? 3u : 2u;
         Require(address(1u, 0u, 0u) == bytes && address(0u, 1u, 0u) == 2u * bytes && address(0u, 0u, 1u) == (bytes << zBit) && address(4u, 4u, 0u) == 0xc0u * bytes, what + ": element order differs from addrlib's thick micro tile");
     }
+    GuestTextureResource padded{};
+    padded.width = 16u;
+    padded.height = 20u;
+    padded.depthOrLastArray = 5u;
+    padded.mipCount = 2u;
+    padded.lastLevel = 1u;
+    padded.tileMode = TextureTileMode::kGcnThick1D;
+    padded.dimension = TextureDimension::k3D;
+    padded.format = 20u;
+    padded.gcnPitch = 16u;
+    padded.gcnPow2Pad = true;
+    const auto paddedGeometry = DescribeSurface(padded);
+    Require(paddedGeometry.mips[1].tiledOffset == 16384u && paddedGeometry.mips[1].tiledSize == 2048u && paddedGeometry.guestBytes == 18432u, "a POW2_PAD PS4 thick volume chain does not pad the rows and slices of level 0");
     GuestTextureResource volume{};
     volume.width = 16u;
     volume.height = 8u;
@@ -449,6 +462,20 @@ void gcnTilingTests() {
         Require(geometry.mips[1].tiledOffset == 3072u && geometry.mips[2].tiledOffset == 3840u && geometry.mips[1].tiledSize == 256u, "PS4 levels do not follow every slice of the level before");
         Require(geometry.GuestOffset(2u, geometry.mips[1]) == 3584u && geometry.GuestOffset(1u, geometry.mips[0]) == 1024u, "PS4 slice of a level is misplaced");
         Require(geometry.mips[1].linearOffset == 1024u && geometry.mips[2].linearOffset == 1280u, "PS4 linear staging is not per slice");
+        array.gcnPow2Pad = true;
+        const auto padded = DescribeSurface(array);
+        Require(padded.mips[1].tiledOffset == 4096u && padded.mips[2].tiledOffset == 5120u && padded.guestBytes == 6144u, "a POW2_PAD PS4 array of three slices does not keep four in every level");
+        Require(padded.layers == 3u && padded.imageLayers == 3u && padded.GuestOffset(2u, padded.mips[1]) == 4608u, "the padding slices of a POW2_PAD PS4 array became layers");
+        auto cube = array;
+        cube.dimension = TextureDimension::kCube;
+        cube.depthOrLastArray = 5u;
+        const auto faces = DescribeSurface(cube);
+        Require(faces.mips[1].tiledOffset == 8192u && faces.mips[2].tiledOffset == 10240u && faces.guestBytes == 12288u, "a POW2_PAD PS4 cube does not keep eight faces in every level");
+        Require(faces.imageLayers == 6u && faces.GuestOffset(5u, faces.mips[1]) == 9472u, "the last face of a POW2_PAD PS4 cube level is misplaced");
+        cube.mipCount = 1u;
+        cube.lastLevel = 0u;
+        Require(DescribeSurface(cube).guestBytes == 6144u, "a single-level POW2_PAD PS4 cube is padded to eight faces");
+        array.gcnPow2Pad = false;
         array.mipCount = 1u;
         array.lastLevel = 0u;
         Require(!DescribeSurface(array).levelMajor, "a single-level PS4 array is slice-major");
@@ -471,7 +498,7 @@ void gcnTilingTests() {
         volume.lastLevel = 1u;
         Require(DescribeSurface(volume).guestBytes == 1024u * 6u + 256u * 3u, "a PS4 volume level does not keep half the slices of the level before");
         volume.gcnPow2Pad = true;
-        Require(DescribeSurface(volume).guestBytes == 1024u * 6u + 256u * 4u, "a pow2-padded PS4 volume level does not round its slices up to a power of two");
+        Require(DescribeSurface(volume).guestBytes == 1024u * 8u + 256u * 4u, "a pow2-padded PS4 volume level does not round its slices up to a power of two");
     }
     {
         const auto mips = ComputeGcnMipLayout(TextureTileMode::kGcnDepth2D64, 20u, 2048u, 1152u, 2048u, false, 1u);
@@ -506,6 +533,7 @@ void gcnTilingTests() {
             const auto geometry = GcnTiling(ColorTextureTileMode(mode), bytes);
             const auto width = geometry.blockWidth * 2u;
             const auto height = geometry.blockHeight;
+            Require(ColorTargetLayout(width, height, mode, bytes).Alignment() == (bytes == 16u ? 16384u : 32768u), "a PS4 2D-tiled color base is not aligned to one pass over the pipes and banks");
             for (std::uint32_t slice = 0; slice < 6u; ++slice) {
                 const ColorTargetLayout layout(width, height, mode, bytes, GcnLayerBankXor(geometry, slice));
                 for (std::uint32_t y = 0; y < height; ++y) {
@@ -517,8 +545,8 @@ void gcnTilingTests() {
             }
         }
     }
-    reject([] { ColorTargetLayout(64u, 64u, ColorTileMode::GcnThin1D, 4u, 1u << 11u); }, "bank bits of a 2D-tiled mode");
-    reject([] { ColorTargetLayout(128u, 64u, ColorTileMode::GcnThin2D, 4u, 1u << 8u); }, "bank bits of a 2D-tiled mode");
+    reject([] { ColorTargetLayout(64u, 64u, ColorTileMode::GcnThin1D, 4u, 1u << 11u); }, "pipe and bank bits of a 2D-tiled mode");
+    reject([] { ColorTargetLayout(128u, 64u, ColorTileMode::GcnThin2D, 4u, 1u << 7u); }, "pipe and bank bits of a 2D-tiled mode");
     reject([] { ColorTargetLayout(64u, 4u, ColorTileMode::GcnLinear, 4u, 1u << 11u); }, "whole 256-byte units of XOR swizzle blocks");
 }
 
@@ -1098,6 +1126,59 @@ void RunTextureTilingTests() {
         Require(linear.pitchBytes > 800 && rows.size() == 3 && rows[1].first == linear.pitchBytes && rows[1].second == linear.pitchBytes + 800, "linear covered bytes are not the rows without their pitch padding");
         const auto dense = ComputeElementMipLayout(TextureTileMode::kLinear, 4, 256, 3, 1).front();
         Require(dense.pitchBytes == 1024 && CoveredMipBytes(TextureTileMode::kLinear, 4, dense) == std::vector<std::pair<std::uint64_t, std::uint64_t>>{{0, 3072}}, "linear rows without padding are not one range");
+    }
+
+    {
+        constexpr TextureSwizzleEquation standard64KB{9u, 4u, {0u, 0u, 0x1u, 0x2u, 0x1000u, 0x2000u, 0x4000u, 0x4u, 0x8000u, 0x8u, 0x10000u, 0x10u, 0x20000u, 0x20u, 0x40000u, 0x40u}};
+        constexpr std::array<TextureTileMode, 10> modes{TextureTileMode::kStandard64KB, TextureTileMode::kZ64KBX, TextureTileMode::kS64KBX, TextureTileMode::kD64KBX, TextureTileMode::kR64KBX, TextureTileMode::kS64KBT, TextureTileMode::kD64KB, TextureTileMode::kS4KBX, TextureTileMode::kD4KB, TextureTileMode::kD256B};
+        constexpr std::array<std::pair<std::uint32_t, std::uint32_t>, 5> sizes{{{80, 68}, {200, 150}, {300, 1}, {256, 128}, {129, 64}}};
+        std::size_t partial = 0;
+        for (const auto mode : modes) {
+            for (std::uint32_t bytesPerElement = 1; bytesPerElement <= 16; bytesPerElement *= 2) {
+                const bool standard = mode == TextureTileMode::kStandard64KB;
+                if (standard && bytesPerElement != standard64KB.elementBytes) continue;
+                const auto* equation = standard ? &standard64KB : FindTextureSwizzleEquation(EquationSwizzleMode(mode), bytesPerElement);
+                if (equation == nullptr) continue;
+                const auto block = ThinBlockLayout(mode, bytesPerElement);
+                const auto pipeBankXor = XorSwizzleMode(mode) != 0u ? 0x5a00u & (block[0] - 256u) : 0u;
+                for (const auto& [width, height] : sizes) {
+                    for (const auto& mip : ComputeElementMipLayout(mode, bytesPerElement, width, height, 3)) {
+                        for (const std::uint32_t slice : {0u, 1u, 6u}) {
+                            const auto what = "swizzle mode " + std::to_string(standard ? 9u : EquationSwizzleMode(mode)) + ", " + std::to_string(bytesPerElement) + " bytes, a " + std::to_string(mip.width) + "x" + std::to_string(mip.height) + " level of slice " + std::to_string(slice);
+                            const auto elements = PartlyCoveredBlockElements(mode, bytesPerElement, mip, slice, pipeBankXor);
+                            if (mip.tail) {
+                                Require(elements.empty(), what + ": a tail level has partly covered blocks");
+                                continue;
+                            }
+                            std::vector<bool> held(static_cast<std::size_t>(mip.tiledSize / bytesPerElement), false);
+                            std::vector<bool> reached(static_cast<std::size_t>(mip.tiledSize / block[0]), false);
+                            for (std::uint32_t y = 0; y < mip.height; ++y) {
+                                for (std::uint32_t x = 0; x < mip.width; ++x) {
+                                    const auto tile = static_cast<std::uint64_t>(y / block[2]) * mip.blocksPerRow + x / block[1];
+                                    held[static_cast<std::size_t>((tile * block[0] + (equationOffset(*equation, x, y, slice) ^ pipeBankXor)) / bytesPerElement)] = true;
+                                    reached[static_cast<std::size_t>(tile)] = true;
+                                }
+                            }
+                            for (const auto& [begin, end] : CoveredMipBytes(mode, bytesPerElement, mip)) {
+                                for (auto at = begin; at < end; at += block[0]) reached[static_cast<std::size_t>(at / block[0])] = false;
+                            }
+                            for (const auto element : elements) {
+                                if (element % bytesPerElement != 0 || element >= mip.tiledSize || !held[static_cast<std::size_t>(element / bytesPerElement)]) Require(false, what + ": a partly covered block names bytes no element holds");
+                                if (!reached[static_cast<std::size_t>(element / block[0])]) Require(false, what + ": a block is whole, untouched or named twice");
+                                reached[static_cast<std::size_t>(element / block[0])] = false;
+                            }
+                            Require(std::ranges::find(reached, true) == reached.end(), what + ": a partly covered block names no element");
+                            partial += elements.size();
+                        }
+                    }
+                }
+            }
+        }
+        Require(partial != 0, "no level has a partly covered block");
+        const auto linear = ComputeElementMipLayout(TextureTileMode::kLinear, 4, 200, 3, 1).front();
+        Require(PartlyCoveredBlockElements(TextureTileMode::kLinear, 4, linear, 0, 0).empty(), "a linear level has partly covered blocks");
+        const auto gcn = ComputeGcnMipLayout(TextureTileMode::kGcnThin2D, 20, 80, 68, 128, false, 1).front();
+        Require(PartlyCoveredBlockElements(TextureTileMode::kGcnThin2D, 4, gcn, 0, 0).empty(), "a PS4 level has partly covered blocks");
     }
 
     {

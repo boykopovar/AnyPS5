@@ -32,6 +32,7 @@
  */
 
 // Derived from Source/WTF/wtf/HashTable.h@80f77e94c63ee7202eec3d4b5b1a021dd89011ba
+// Derived from https://github.com/WebKit/WebKit/blob/b71d8cc46d0dada06db3311cf4c56933fd561138/Source/WTF/wtf/HashTable.h
 /*
  * Copyright (C) 2005-2022 Apple Inc. All rights reserved.
  * Copyright (C) 2008 David Levin <levin@chromium.org>
@@ -53,11 +54,14 @@
  *
  */
 
-#include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/include/JsonExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
+#include "prx/libSceNKWebKit/src/WtfHashTable.hpp"
+#include "prx/libSceNKWebKit/src/WtfStringBuilderScope.hpp"
 
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -77,9 +81,11 @@ using NKWebKit::JsonAbi::StringValueMap;
 using NKWebKit::JsonAbi::StringValuePair;
 using NKWebKit::JsonAbi::Value;
 using NKWebKit::JsonAbi::ValueType;
-using NKWebKit::JsonAbi::ValueVtableStorage;
+using NKWebKit::JsonAbi::ValueVtables;
 using NKWebKit::JsonAbi::Vector;
+using NKWebKit::WtfAbi::ProgramProbe;
 using NKWebKit::WtfAbi::String;
+using NKWebKit::WtfAbi::StringBuilderScope;
 using NKWebKit::WtfAbi::StringImpl;
 
 static_assert(sizeof(Vector<String>) == 16);
@@ -97,6 +103,29 @@ constexpr int DeletedCountOffset = -4;
 constexpr unsigned HashFlagCount = 8;
 constexpr unsigned Is8BitFlag = 1U << 2;
 
+struct ErrnoGuard {
+    int savedErrno = errno;
+    ~ErrnoGuard() noexcept { errno = savedErrno; }
+};
+
+template<typename T>
+T ReadGuest(const T* source, const char* caller) {
+    if (!source) throw std::invalid_argument("null WTF JSON object");
+    T value{};
+    const ErrnoGuard saved;
+    if (!GuestCopyIn_nid_no_patch(&value, source, sizeof(value)))
+        GuestFault_nid_no_patch(caller);
+    return value;
+}
+
+template<typename T>
+void WriteGuest(T* destination, const T& value, const char* caller) {
+    if (!destination) throw std::invalid_argument("null WTF JSON object");
+    const ErrnoGuard saved;
+    if (!GuestCopyOut_nid_no_patch(destination, &value, sizeof(value)))
+        GuestFault_nid_no_patch(caller);
+}
+
 template<typename T>
 T& Checked(T* ptr) {
     if (!ptr) throw std::invalid_argument("null WTF JSON object");
@@ -111,43 +140,45 @@ unsigned* Metadata(StringValuePair* table) {
     return reinterpret_cast<unsigned*>(table);
 }
 
-bool IsEmptyBucket(const StringValuePair& bucket) {
-    return !bucket.key.impl;
+bool IsEmptyKey(const StringImpl* key) {
+    return !key;
 }
 
-bool IsDeletedBucket(const StringValuePair& bucket) {
-    return bucket.key.impl == DeletedKey();
+bool IsDeletedKey(const StringImpl* key) {
+    return key == DeletedKey();
 }
 
-unsigned KeyHash(const StringImpl* key) {
-    unsigned hash = key->hashAndFlags >> HashFlagCount;
+unsigned KeyHash(const StringImpl* key, const char* caller) {
+    const unsigned hash = ReadGuest(&key->hashAndFlags, caller) >> HashFlagCount;
     return hash ? hash : _ZNK3WTF10StringImpl12hashSlowCaseEv(key);
 }
 
-std::size_t KeySizeInBytes(const StringImpl* key) {
-    return std::size_t(key->length) * (key->hashAndFlags & Is8BitFlag ? 1U : 2U);
+std::size_t KeySizeInBytes(const StringImpl* key, const char* caller) {
+    const StringImpl local = ReadGuest(key, caller);
+    return std::size_t(local.length) * (local.hashAndFlags & Is8BitFlag ? 1U : 2U);
 }
 
-StringValuePair* Find(const StringValueMap& map, const String& name) {
+StringValuePair* Find(const StringValueMap& map, StringImpl* keyImpl, const char* caller) {
     StringValuePair* table = map.table;
     if (!table) return nullptr;
-    if (!name.impl) throw std::invalid_argument("null WTF JSON object key");
-    unsigned sizeMask = Metadata(table)[TableSizeMaskOffset];
-    unsigned i = KeyHash(name.impl) & sizeMask;
-    unsigned probeCount = 0;
+    if (!keyImpl) throw std::invalid_argument("null WTF JSON object key");
+    unsigned sizeMask = ReadGuest(Metadata(table) + TableSizeMaskOffset, caller);
+    unsigned hash = KeyHash(keyImpl, caller);
+    unsigned i = hash & sizeMask;
+    ProgramProbe probe(hash);
     while (true) {
         StringValuePair* entry = table + i;
-        if (IsEmptyBucket(*entry)) return nullptr;
-        if (!IsDeletedBucket(*entry) && _ZN3WTF5equalEPKNS_10StringImplES2_(entry->key.impl, name.impl)) return entry;
-        ++probeCount;
-        i = (i + probeCount) & sizeMask;
+        StringImpl* entryKey = ReadGuest(&entry->key.impl, caller);
+        if (IsEmptyKey(entryKey)) return nullptr;
+        if (!IsDeletedKey(entryKey) && _ZN3WTF5equalEPKNS_10StringImplES2_(entryKey, keyImpl)) return entry;
+        i = (i + probe.Next()) & sizeMask;
     }
 }
 
-void Rehash(StringValueMap& map, unsigned newTableSize) {
+void Rehash(StringValueMap& map, unsigned newTableSize, const char* caller) {
     StringValuePair* oldTable = map.table;
-    unsigned oldTableSize = Metadata(oldTable)[TableSizeOffset];
-    unsigned keyCount = Metadata(oldTable)[KeyCountOffset];
+    unsigned oldTableSize = ReadGuest(Metadata(oldTable) + TableSizeOffset, caller);
+    unsigned keyCount = ReadGuest(Metadata(oldTable) + KeyCountOffset, caller);
     auto* storage = static_cast<unsigned char*>(_ZN3WTF16fastZeroedMallocEm(MetadataSize + std::size_t(newTableSize) * sizeof(StringValuePair)));
     auto* table = reinterpret_cast<StringValuePair*>(storage + MetadataSize);
     Metadata(table)[TableSizeOffset] = newTableSize;
@@ -156,52 +187,67 @@ void Rehash(StringValueMap& map, unsigned newTableSize) {
     Metadata(table)[KeyCountOffset] = keyCount;
     unsigned sizeMask = newTableSize - 1U;
     for (unsigned j = 0U; j < oldTableSize; ++j) {
-        StringValuePair& oldEntry = oldTable[j];
-        if (IsEmptyBucket(oldEntry) || IsDeletedBucket(oldEntry)) continue;
-        unsigned i = KeyHash(oldEntry.key.impl) & sizeMask;
-        unsigned probeCount = 0;
-        while (!IsEmptyBucket(table[i])) {
-            ++probeCount;
-            i = (i + probeCount) & sizeMask;
-        }
-        table[i].key.impl = oldEntry.key.impl;
-        table[i].value.ptr = oldEntry.value.ptr;
-        oldEntry.key.impl = nullptr;
-        oldEntry.value.ptr = nullptr;
+        StringValuePair* oldEntry = oldTable + j;
+        StringImpl* oldKey = ReadGuest(&oldEntry->key.impl, caller);
+        if (IsEmptyKey(oldKey) || IsDeletedKey(oldKey)) continue;
+        Value* oldValue = ReadGuest(&oldEntry->value.ptr, caller);
+        unsigned hash = KeyHash(oldKey, caller);
+        unsigned i = hash & sizeMask;
+        ProgramProbe probe(hash);
+        while (!IsEmptyKey(table[i].key.impl)) i = (i + probe.Next()) & sizeMask;
+        table[i].key.impl = oldKey;
+        table[i].value.ptr = oldValue;
+        StringImpl* const nullKey = nullptr;
+        Value* const nullValue = nullptr;
+        WriteGuest(&oldEntry->key.impl, nullKey, caller);
+        WriteGuest(&oldEntry->value.ptr, nullValue, caller);
     }
     _ZN3WTF8fastFreeEPv(reinterpret_cast<unsigned char*>(oldTable) - MetadataSize);
     map.table = table;
 }
 
-void RemoveFromMap(StringValueMap& map, const String& name) {
-    StringValuePair* entry = Find(map, name);
+void RemoveFromMap(StringValueMap& map, StringImpl* nameImpl, const char* caller) {
+    StringValuePair* entry = Find(map, nameImpl, caller);
     if (!entry) return;
-    StringImpl* key = entry->key.impl;
-    entry->key.impl = DeletedKey();
+    StringImpl* key = ReadGuest(&entry->key.impl, caller);
+    Value* value = ReadGuest(&entry->value.ptr, caller);
+    StringImpl* const deleted = DeletedKey();
+    Value* const nullValue = nullptr;
+    WriteGuest(&entry->key.impl, deleted, caller);
+    WriteGuest(&entry->value.ptr, nullValue, caller);
     NKWebKit::WtfAbi::Release(key);
-    Deref(entry->value.Leak());
+    Deref(value);
     unsigned* metadata = Metadata(map.table);
-    metadata[DeletedCountOffset] += 1U;
-    metadata[KeyCountOffset] -= 1U;
-    unsigned tableSize = metadata[TableSizeOffset];
-    if (metadata[KeyCountOffset] * MinLoad < tableSize && tableSize > MinimumTableSize) Rehash(map, tableSize / 2U);
+    const unsigned deletedCount = ReadGuest(metadata + DeletedCountOffset, caller) + 1U;
+    const unsigned keyCount = ReadGuest(metadata + KeyCountOffset, caller) - 1U;
+    WriteGuest(metadata + DeletedCountOffset, deletedCount, caller);
+    WriteGuest(metadata + KeyCountOffset, keyCount, caller);
+    unsigned tableSize = ReadGuest(metadata + TableSizeOffset, caller);
+    if (keyCount * MinLoad < tableSize && tableSize > MinimumTableSize) Rehash(map, tableSize / 2U, caller);
 }
 
-void RemoveFirstFromOrder(Vector<String>& order, const String& name) {
+void RemoveFirstFromOrder(Vector<String>& order, StringImpl* nameImpl, const char* caller) {
     for (unsigned i = 0U; i < order.size; ++i) {
-        if (!_ZN3WTF5equalEPKNS_10StringImplES2_(order.buffer[i].impl, name.impl)) continue;
-        StringImpl* removed = order.buffer[i].impl;
-        std::memmove(static_cast<void*>(order.buffer + i), static_cast<const void*>(order.buffer + i + 1), std::size_t(order.size - i - 1U) * sizeof(String));
+        StringImpl* current = ReadGuest(&order.buffer[i].impl, caller);
+        if (!_ZN3WTF5equalEPKNS_10StringImplES2_(current, nameImpl)) continue;
+        for (unsigned j = i; j + 1U < order.size; ++j) {
+            StringImpl* next = ReadGuest(&order.buffer[j + 1U].impl, caller);
+            WriteGuest(&order.buffer[j].impl, next, caller);
+        }
         --order.size;
-        order.buffer[order.size].impl = nullptr;
-        NKWebKit::WtfAbi::Release(removed);
+        StringImpl* const nullKey = nullptr;
+        WriteGuest(&order.buffer[order.size].impl, nullKey, caller);
+        NKWebKit::WtfAbi::Release(current);
         return;
     }
 }
 
-void DestroyOrder(Vector<String>& order) {
+void DestroyOrder(Vector<String>& order, const char* caller) {
     for (unsigned i = 0U; i < order.size; ++i) {
-        NKWebKit::WtfAbi::Release(std::exchange(order.buffer[i].impl, nullptr));
+        StringImpl* key = ReadGuest(&order.buffer[i].impl, caller);
+        StringImpl* const nullKey = nullptr;
+        WriteGuest(&order.buffer[i].impl, nullKey, caller);
+        NKWebKit::WtfAbi::Release(key);
     }
     if (order.buffer) _ZN3WTF8fastFreeEPv(order.buffer);
     order.buffer = nullptr;
@@ -209,27 +255,38 @@ void DestroyOrder(Vector<String>& order) {
     order.size = 0U;
 }
 
-void DestroyMap(StringValueMap& map) {
+void DestroyMap(StringValueMap& map, const char* caller) {
     StringValuePair* table = map.table;
     if (!table) return;
-    unsigned tableSize = Metadata(table)[TableSizeOffset];
+    unsigned tableSize = ReadGuest(Metadata(table) + TableSizeOffset, caller);
     for (unsigned i = 0U; i < tableSize; ++i) {
-        StringValuePair& bucket = table[i];
-        if (IsDeletedBucket(bucket)) continue;
-        Deref(bucket.value.Leak());
-        NKWebKit::WtfAbi::Release(std::exchange(bucket.key.impl, nullptr));
+        StringValuePair* bucket = table + i;
+        StringImpl* key = ReadGuest(&bucket->key.impl, caller);
+        if (IsDeletedKey(key)) continue;
+        Value* value = ReadGuest(&bucket->value.ptr, caller);
+        StringImpl* const nullKey = nullptr;
+        Value* const nullValue = nullptr;
+        WriteGuest(&bucket->value.ptr, nullValue, caller);
+        WriteGuest(&bucket->key.impl, nullKey, caller);
+        Deref(value);
+        NKWebKit::WtfAbi::Release(key);
     }
     _ZN3WTF8fastFreeEPv(reinterpret_cast<unsigned char*>(table) - MetadataSize);
     map.table = nullptr;
 }
 
-extern const ValueVtableStorage ObjectVtableInstance;
+extern const ValueVtables ObjectVtableInstance;
 
 void APS5_VABI ObjectVtableD1(Value* self) {
     auto& object = static_cast<ObjectBase&>(Checked(self));
-    object.vptr = &ObjectVtableInstance.dispatch;
-    DestroyOrder(object.order);
-    DestroyMap(object.map);
+    const auto vptr = ObjectVtableInstance.ForProgram();
+    WriteGuest(&object.vptr, vptr, __func__);
+    Vector<String> order = ReadGuest(&object.order, __func__);
+    DestroyOrder(order, __func__);
+    WriteGuest(&object.order, order, __func__);
+    StringValueMap map = ReadGuest(&object.map, __func__);
+    DestroyMap(map, __func__);
+    WriteGuest(&object.map, map, __func__);
     _ZN3WTF8JSONImpl5ValueD2Ev(&object);
 }
 
@@ -251,26 +308,53 @@ RefPtr<Array> APS5_VABI ObjectAsArray(Value* self) {
     return RefPtr<Array>(nullptr);
 }
 
-void APS5_VABI ObjectWriteJSON(const Value*, StringBuilder&) {
-    NotImplemented_nid_no_patch(__func__);
+bool APS5_VABI ObjectAsObject610(Value* self, RefPtr<Object>& output) {
+    output = ObjectAsObject(self);
+    return true;
+}
+
+bool APS5_VABI ObjectAsArray610(Value* self, RefPtr<Array>&) {
+    Checked(self);
+    return false;
+}
+
+void APS5_VABI ObjectWriteJSON(const Value* self, StringBuilder& output) {
+    const auto& object = static_cast<const ObjectBase&>(Checked(self));
+    const Vector<String> order = ReadGuest(&object.order, __func__);
+    const StringValueMap map = ReadGuest(&object.map, __func__);
+    if (order.size > order.capacity || (order.size && !order.buffer))
+        throw std::invalid_argument("invalid WTF JSON object storage");
+
+    NKWebKit::WtfAbi::AppendCharacter(StringBuilderScope(output).builder, '{');
+    for (unsigned i = 0U; i < order.size; ++i) {
+        StringImpl* keyImpl = ReadGuest(&order.buffer[i].impl, __func__);
+        const StringValuePair* entry = Find(map, keyImpl, __func__);
+        if (!entry) throw std::invalid_argument("WTF JSON object key order names a missing key");
+        StringImpl* entryKey = ReadGuest(&entry->key.impl, __func__);
+        const Value* value = ReadGuest(&entry->value.ptr, __func__);
+        if (!value)
+            throw std::invalid_argument("invalid WTF JSON object value");
+        const auto vptr = ReadGuest(&value->vptr, __func__);
+        if (!vptr.HasWriteJSON())
+            throw std::invalid_argument("invalid WTF JSON object value");
+        {
+            StringBuilderScope scope(output);
+            if (i) NKWebKit::WtfAbi::AppendCharacter(scope.builder, ',');
+            NKWebKit::JsonAbi::AppendDoubleQuotedString_nid_no_patch(scope.builder, entryKey);
+            NKWebKit::WtfAbi::AppendCharacter(scope.builder, ':');
+        }
+        vptr->writeJSON(value, output);
+    }
+    NKWebKit::WtfAbi::AppendCharacter(StringBuilderScope(output).builder, '}');
 }
 
 std::size_t APS5_VABI ObjectVtableMemoryCost(const Value* self) {
     return _ZNK3WTF8JSONImpl10ObjectBase10memoryCostEv(static_cast<const ObjectBase*>(self));
 }
 
-const ValueVtableStorage ObjectVtableInstance = {
-    0,
-    nullptr,
-    {
-        &ObjectVtableD1,
-        &ObjectVtableD0,
-        &ObjectAsObject,
-        &ObjectAsObjectConst,
-        &ObjectAsArray,
-        &ObjectWriteJSON,
-        &ObjectVtableMemoryCost,
-    },
+const ValueVtables ObjectVtableInstance = {
+    {0, nullptr, {&ObjectVtableD1, &ObjectVtableD0, &ObjectAsObject610, &ObjectAsArray610, &ObjectWriteJSON, &ObjectVtableMemoryCost}},
+    {0, nullptr, {&ObjectVtableD1, &ObjectVtableD0, &ObjectAsObject, &ObjectAsObjectConst, &ObjectAsArray, &ObjectWriteJSON, &ObjectVtableMemoryCost}},
 };
 
 }  // namespace
@@ -278,7 +362,7 @@ const ValueVtableStorage ObjectVtableInstance = {
 Ref<Object> APS5_VABI _ZN3WTF8JSONImpl6Object6createEv() {
     auto* self = static_cast<Object*>(_ZN3WTF10fastMallocEm(sizeof(Object)));
     _ZN3WTF8JSONImpl5ValueC2ENS1_4TypeE(self, ValueType::Object);
-    self->vptr = &ObjectVtableInstance.dispatch;
+    self->vptr = ObjectVtableInstance.ForProgram();
     self->map.table = nullptr;
     self->order.buffer = nullptr;
     self->order.capacity = 0U;
@@ -288,31 +372,45 @@ Ref<Object> APS5_VABI _ZN3WTF8JSONImpl6Object6createEv() {
 
 void APS5_VABI _ZN3WTF8JSONImpl10ObjectBase6removeERKNS_6StringE(ObjectBase* self, const String& name) {
     auto& object = Checked(self);
-    RemoveFromMap(object.map, name);
-    RemoveFirstFromOrder(object.order, name);
+    StringImpl* nameImpl = ReadGuest(&name.impl, __func__);
+    StringValueMap map = ReadGuest(&object.map, __func__);
+    RemoveFromMap(map, nameImpl, __func__);
+    WriteGuest(&object.map, map, __func__);
+    Vector<String> order = ReadGuest(&object.order, __func__);
+    RemoveFirstFromOrder(order, nameImpl, __func__);
+    WriteGuest(&object.order, order, __func__);
 }
 
 bool APS5_VABI _ZNK3WTF8JSONImpl10ObjectBase9getStringERKNS_6StringERS2_(const ObjectBase* self, const String& name, String& output) {
-    const StringValuePair* entry = Find(Checked(self).map, name);
+    const auto& object = Checked(self);
+    StringImpl* nameImpl = ReadGuest(&name.impl, __func__);
+    const StringValueMap map = ReadGuest(&object.map, __func__);
+    const StringValuePair* entry = Find(map, nameImpl, __func__);
     if (!entry) return false;
-    const Value& value = Checked(entry->value.Get());
+    const Value* valuePtr = ReadGuest(&entry->value.ptr, __func__);
+    const Value value = ReadGuest(&Checked(valuePtr), __func__);
     if (value.valueType != ValueType::String || !value.data.string) return false;
-    value.data.string->refCount += 2U;
-    output = String(value.data.string);
+    const unsigned refCount = ReadGuest(&value.data.string->refCount, __func__) + 2U;
+    WriteGuest(&value.data.string->refCount, refCount, __func__);
+    StringImpl* previous = ReadGuest(&output.impl, __func__);
+    WriteGuest(&output.impl, value.data.string, __func__);
+    NKWebKit::WtfAbi::Release(previous);
     return true;
 }
 
 std::size_t APS5_VABI _ZNK3WTF8JSONImpl10ObjectBase10memoryCostEv(const ObjectBase* self) {
     const auto& object = Checked(self);
     std::size_t cost = _ZNK3WTF8JSONImpl5Value10memoryCostEv(&object);
-    StringValuePair* table = object.map.table;
+    StringValuePair* table = ReadGuest(&object.map.table, __func__);
     if (!table) return cost;
-    unsigned tableSize = Metadata(table)[TableSizeOffset];
+    unsigned tableSize = ReadGuest(Metadata(table) + TableSizeOffset, __func__);
     for (unsigned i = 0U; i < tableSize; ++i) {
-        const StringValuePair& bucket = table[i];
-        if (IsEmptyBucket(bucket) || IsDeletedBucket(bucket)) continue;
-        const Value& value = Checked(bucket.value.Get());
-        cost += KeySizeInBytes(bucket.key.impl) + value.vptr->memoryCost(&value);
+        const StringValuePair* bucket = table + i;
+        StringImpl* key = ReadGuest(&bucket->key.impl, __func__);
+        if (IsEmptyKey(key) || IsDeletedKey(key)) continue;
+        const Value* valuePtr = ReadGuest(&bucket->value.ptr, __func__);
+        const Value value = ReadGuest(&Checked(valuePtr), __func__);
+        cost += KeySizeInBytes(key, __func__) + value.vptr->memoryCost(valuePtr);
     }
     return cost;
 }

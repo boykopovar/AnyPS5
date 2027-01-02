@@ -1,0 +1,5 @@
+# shader
+
+## change [3D gathers]
+
+- [3D gathers](../../../core/shader/recompiler/SpirvBackend/src/SpirvImageEmitter.cpp) (`image_gather4_lz` and `_lz_o` through a 3D T#) throw for border color tables, converted or packed depth textures with a swizzle or non-zero border, image or sampler tables, unnormalized coordinates and disagreeing samplers. They follow [hardware oracle](../HW_ORACLE.md) measurements on gfx1036 and gfx1010 (border values on gfx1036 only), not the PS5's gfx1013. Coordinates are wrapped to [0,1), mirrored to [0,2) or clamped to [-64,64] (NaN reads as 0) and rounded half up to 1/256 texel; x and y then move back half a texel. Offsets apply to texel indices before addressing. Half-border modes pin a pair's lower texel to [-1, extent-1], in ascending order; on z they act as edge modes. A border texel goes through DST_SEL like any other: white is 1 (integer 1 for integer formats) in every channel, opaque black only in a w the format stores. Filters, LOD clamp and bias are ignored; the base level is read.

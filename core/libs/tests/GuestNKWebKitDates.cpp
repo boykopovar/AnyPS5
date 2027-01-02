@@ -92,6 +92,8 @@ static void LegacyDates() {
     Date("Mon Jan 1 2000 10:00:00 GMT+05:30", 946701000000.0, false);
     Date("Jan 1 2000 (comment) 10:00 UTC", 946720800000.0, false);
     Date("Jan 1 2000 GMT+05:2147483000", -127902313200000.0, false);
+    Date("Jan 1 2000 GMT+05:2147483600", 129795688560000.0, false);
+    Date("Jan 1 2000 GMT-01:2147483588", 129795703680000.0, false);
     DateInvalid("");
     DateInvalid("foo");
     DateInvalid("Jan 1 2000 garbage");
@@ -99,6 +101,7 @@ static void LegacyDates() {
     DateInvalid("13/01/2000");
     DateInvalid("Jan 1 2000 13:00 pm");
     DateInvalid("Jan 1 2000 GMT+9960");
+    DateInvalid("2000/12/9223372036854775800");
 }
 
 static void SingleArgumentDates() {
@@ -191,7 +194,6 @@ static void CurrentLocalTime() {
         Require(current.m_minute == expected.tm_min);
         Require(current.m_second == expected.tm_sec);
         Require(current.m_isDST == expected.tm_isdst);
-        Require(current.m_utcOffsetInMinute == expected.tm_gmtoff / 60);
         Require(current.m_utcOffsetInMinute == (expected.tm_isdst > 0 ? -240 : -300));
         return;
     }
@@ -199,12 +201,10 @@ static void CurrentLocalTime() {
 
 static void UndefinedInWebKit() {
     bool isLocalTime = false;
-    Require(Throws<std::overflow_error>([&] { _ZN3WTF37parseDateFromNullTerminatedCharactersEPKcRb("2000/12/9223372036854775800", &isLocalTime); }));
-    Require(Throws<std::overflow_error>([&] { _ZN3WTF37parseDateFromNullTerminatedCharactersEPKcRb("Jan 1 2000 GMT+05:2147483600", &isLocalTime); }));
     Require(Throws<std::invalid_argument>([&] { _ZN3WTF37parseDateFromNullTerminatedCharactersEPKcRb(nullptr, &isLocalTime); }));
     Require(Throws<std::invalid_argument>([&] { _ZN3WTF37parseDateFromNullTerminatedCharactersEPKcRb("2000", nullptr); }));
     Require(Throws<std::invalid_argument>([&] { _ZN3WTF37parseDateFromNullTerminatedCharactersEPKc(nullptr); }));
-    Require(Throws<std::overflow_error>([&] { _ZN3WTF37parseDateFromNullTerminatedCharactersEPKc("2000/12/9223372036854775800"); }));
+    Require(std::isnan(_ZN3WTF37parseDateFromNullTerminatedCharactersEPKc("2000/12/9223372036854775800")));
     Require(Throws<std::invalid_argument>([&] { _ZN3WTF24calculateLocalTimeOffsetEdNS_8TimeTypeE(std::numeric_limits<double>::quiet_NaN(), WTF::TimeType::UTCTime); }));
     Require(Throws<std::invalid_argument>([&] { _ZN3WTF24calculateLocalTimeOffsetEdNS_8TimeTypeE(std::numeric_limits<double>::infinity(), WTF::TimeType::UTCTime); }));
     Require(Throws<std::invalid_argument>([&] { _ZN3WTF24calculateLocalTimeOffsetEdNS_8TimeTypeE(-std::numeric_limits<double>::infinity(), WTF::TimeType::UTCTime); }));

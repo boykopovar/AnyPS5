@@ -1,12 +1,26 @@
+import os
+import subprocess
+import tempfile
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import check_test_registration
 
 
 class CheckTestRegistrationTests(unittest.TestCase):
+    def test_cache_decode_errors_name_the_cache(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cache = Path(directory) / "CMakeCache.txt"
+            cache.write_bytes(b"\xff\xfe")
+            for function in (check_test_registration.ninja, check_test_registration.skipped_libraries,
+                             check_test_registration.source_directory):
+                with self.subTest(function=function.__name__), self.assertRaises(ValueError) as caught:
+                    function(directory)
+                self.assertIn(str(cache), str(caught.exception))
+
     def test_cpp_source_blanks_comments_and_keeps_line_breaks(self):
         text = "int a; // note\n/* block */ int b;\n"
         masked = check_test_registration.cpp_source(text)
@@ -66,6 +80,90 @@ class CheckTestRegistrationTests(unittest.TestCase):
         lines = [line.strip() for line in check_test_registration.workflow_run_lines(content)]
         self.assertEqual(lines, ["python3 a.py", "python3 b.py", "echo hi"])
 
+    def test_workflow_run_lines_decodes_yaml_quoted_scalars(self):
+        cases = {
+            r'"python3 test_a.py\npython3 test_b.py"': "python3 test_a.py\npython3 test_b.py",
+            r'"echo \\n"': r"echo \n",
+            r'"python3\x20test_a.py \u0041Tests"': "python3 test_a.py ATests",
+            r'"echo \"caf\u00e9\U0001f600\"" # scalar comment': 'echo "caf\u00e9\U0001f600"',
+            '"echo café😀"': "echo café😀",
+            "'python3 test_a.py ''ATests'''": "python3 test_a.py 'ATests'",
+            r'"echo \0\a\b\t\n\v\f\r\e\ \"\/\\\N\_\L\P"': 'echo \0\a\b\t\n\v\f\r\x1b "/\\\x85\xa0\u2028\u2029',
+        }
+        for scalar, expected in cases.items():
+            with self.subTest(scalar=scalar):
+                content = f"jobs:\n  t:\n    steps:\n      - run: {scalar}\n"
+                self.assertEqual(list(check_test_registration.workflow_run_lines(content)), [expected])
+        for scalar in (r'"python3 test_a.py\q"', '"python3 test_a.py" trailing', '"python3 test_a.py'):
+            with self.subTest(scalar=scalar):
+                content = f"jobs:\n  t:\n    steps:\n      - run: {scalar}\n"
+                self.assertEqual(list(check_test_registration.workflow_run_lines(content)), [])
+
+    def test_workflow_scalars_leave_non_yaml_escapes_unchanged(self):
+        command = r"python3 test_a.py\npython3 test_b.py"
+        for scalar in (command, f"'{command}'"):
+            with self.subTest(scalar=scalar):
+                content = f"jobs:\n  t:\n    steps:\n      - run: {scalar}\n"
+                self.assertEqual(list(check_test_registration.workflow_run_lines(content)), [command])
+        content = f"jobs:\n  t:\n    steps:\n      - run: |\n          {command}\n"
+        self.assertEqual([line.strip() for line in check_test_registration.workflow_run_lines(content)], [command])
+
+    def test_workflow_commands_preserve_quoted_newlines(self):
+        commands = ["python3 test_a.py ATests", "python3 test_b.py"]
+        self.assertEqual(list(check_test_registration.workflow_commands("\n".join(commands))), commands)
+        command = "printf 'python3 test_a.py\npython3 test_b.py'"
+        self.assertEqual(list(check_test_registration.workflow_commands(command)), [command])
+        line = "python3 test_a.py ATests # python3 test_c.py\npython3 test_b.py"
+        self.assertEqual([command.strip() for command in check_test_registration.workflow_commands(line) if command.strip()],
+                         commands)
+        command = "echo python3\u2028test_a.py\u2029test_b.py"
+        self.assertEqual(list(check_test_registration.workflow_commands(command)), [command])
+        command = 'python3 test_a.py -k "one\'two" \\\n-k "three\'four"'
+        self.assertEqual(list(check_test_registration.workflow_script_invocations(command)),
+                         [["test_a.py", "-k", "one'two", "-k", "three'four"]])
+        command = 'python3 "test_\\\na.py"'
+        self.assertEqual(list(check_test_registration.workflow_script_invocations(command)), [["test_a.py"]])
+        command = "pyth\\\non3 test_a.py"
+        self.assertEqual(list(check_test_registration.workflow_script_invocations(command)), [["test_a.py"]])
+        command = "python3 'test_\\\na.py'"
+        self.assertEqual(list(check_test_registration.workflow_script_invocations(command)), [])
+
+    def test_workflow_redirections_use_bash_whitespace(self):
+        for character in ("\r", "\v", "\f", "\x85", "\xa0", "\u2028", "\u2029"):
+            for command, expected in ((f"python3 >out{character} test_a.py", [["test_a.py"]]),
+                                      (f"python3 >{character} test_a.py", [["test_a.py"]]),
+                                      (f"python3 >out{character}test_a.py", []),
+                                      (f"python3 >out {character}test_a.py", [])):
+                with self.subTest(command=command):
+                    self.assertEqual(list(check_test_registration.workflow_script_invocations(command)), expected)
+
+    def test_workflow_continuations_preserve_shell_comment_boundaries(self):
+        for command, expected in (("echo x\\\n# note; python3 test_a.py", [["test_a.py"]]),
+                                  ("echo x\\\n # note; python3 test_a.py", []),
+                                  ("echo \\\n# note; python3 test_a.py", []),
+                                  ("# note\\\npython3 test_a.py", [["test_a.py"]]),
+                                  ("echo x # note\\\npython3 test_a.py", [["test_a.py"]]),
+                                  ("echo 'x\\\n# note; python3 test_a.py'", []),
+                                  ('echo "x\\\n# note; python3 test_a.py"', []),
+                                  ("echo x\\\r\n# note; python3 test_a.py", [])):
+            with self.subTest(command=command):
+                self.assertEqual(list(check_test_registration.workflow_script_invocations(command)), expected)
+
+    def test_workflow_run_lines_joins_bash_line_continuations_within_a_step(self):
+        content = (
+            "jobs:\n  build:\n    steps:\n"
+            "      - name: x\n        run: |\n          python3 \\\n            tools/test_one.py \\\n            Main\n"
+            "          echo a\\\\\n"
+            "      - name: y\n        run: |\n          python3 \\\n            tools/test_two.py\n"
+            "          echo b\n"
+        )
+        lines = [line.strip() for line in check_test_registration.workflow_run_lines(content)]
+        self.assertEqual(lines, [
+            "python3 tools/test_one.py Main",
+            "echo a\\\\",
+            "python3 tools/test_two.py",
+            "echo b",
+        ])
 
     def test_workflow_run_lines_ignores_disabled_jobs_and_steps(self):
         content = (
@@ -243,6 +341,69 @@ class CheckTestRegistrationTests(unittest.TestCase):
             path = Path(directory) / "test_sample.py"
             path.write_text(source, encoding="utf-8")
             return check_test_registration.unittest_classes(path)
+
+
+class ClosedPipeTests(unittest.TestCase):
+    def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):
+        root = Path(__file__).resolve().parents[2]
+        tool = root / "tools" / "check_test_registration.py"
+        for options in (["--scripts"], ["--scripts", "--json"]):
+            with self.subTest(options=options):
+                read_fd, write_fd = os.pipe()
+                os.close(read_fd)
+                try:
+                    result = subprocess.run([sys.executable, str(tool), *options], cwd=root,
+                                            stdout=write_fd, stderr=subprocess.PIPE)
+                finally:
+                    os.close(write_fd)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stderr, b"")
+
+    def test_write_stdout_ignores_absent_stdout(self):
+        original = check_test_registration.sys.stdout
+        try:
+            check_test_registration.sys.stdout = None
+            check_test_registration.write_stdout("output")
+        finally:
+            check_test_registration.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_null_device_open_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+        original = check_test_registration.sys.stdout
+        try:
+            broken = BrokenPipe()
+            check_test_registration.sys.stdout = broken
+            with patch.object(check_test_registration.os, "open", side_effect=OSError(24, "too many open files")):
+                check_test_registration.write_stdout("output")
+            self.assertIsNot(check_test_registration.sys.stdout, broken)
+            check_test_registration.sys.stdout.flush()
+        finally:
+            check_test_registration.sys.stdout = original
+
+    def test_write_stdout_discards_pending_output_when_the_redirect_fails(self):
+        class BrokenPipe:
+            def write(self, text):
+                raise BrokenPipeError(32, "broken pipe")
+
+            def fileno(self):
+                return 1
+
+        original = check_test_registration.sys.stdout
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            broken = BrokenPipe()
+            check_test_registration.sys.stdout = broken
+            with patch.object(check_test_registration.os, "open", return_value=devnull), \
+                    patch.object(check_test_registration.os, "dup2", side_effect=OSError(22, "invalid argument")) as dup2:
+                check_test_registration.write_stdout("output")
+            dup2.assert_called_once_with(devnull, 1)
+            self.assertIsNot(check_test_registration.sys.stdout, broken)
+            check_test_registration.sys.stdout.flush()
+        finally:
+            check_test_registration.sys.stdout = original
 
 
 if __name__ == "__main__":

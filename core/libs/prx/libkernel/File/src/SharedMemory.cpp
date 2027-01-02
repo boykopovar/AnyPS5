@@ -342,33 +342,22 @@ DWORD SetWindowsNamedPermissions(HANDLE handle, int mode) {
     return result;
 }
 
+void ReapUnlinkedWindowsObject(const std::filesystem::path& orphanPath) {
+    const HANDLE orphan = ::CreateFileW(orphanPath.c_str(), DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+    if (orphan != INVALID_HANDLE_VALUE) ::CloseHandle(orphan);
+}
+
 void CleanupUnlinkedWindowsObjects(const std::filesystem::path& objectPath, const std::string& name) {
     const auto pattern = objectPath.parent_path() / (std::wstring(name.begin(), name.end()) + L"-unlinked-*.dat");
     WIN32_FIND_DATAW data{};
     const HANDLE search = ::FindFirstFileW(pattern.c_str(), &data);
     if (search == INVALID_HANDLE_VALUE) return;
     do {
-        if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
-            const auto orphanPath = objectPath.parent_path() / data.cFileName;
-            HANDLE orphan = ::CreateFileW(orphanPath.c_str(), DELETE, 0, nullptr, OPEN_EXISTING,
-                FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-            if (orphan != INVALID_HANDLE_VALUE) {
-                FILE_DISPOSITION_INFO deletion{TRUE};
-                ::SetFileInformationByHandle(orphan, FileDispositionInfo, &deletion, sizeof(deletion));
-                ::CloseHandle(orphan);
-            }
-        }
+        if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0)
+            ReapUnlinkedWindowsObject(objectPath.parent_path() / data.cFileName);
     } while (::FindNextFileW(search, &data));
     ::FindClose(search);
-}
-
-void ReapUnlinkedWindowsObject(const std::filesystem::path& orphanPath) {
-    HANDLE orphan = ::CreateFileW(orphanPath.c_str(), DELETE, 0, nullptr, OPEN_EXISTING,
-        FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-    if (orphan == INVALID_HANDLE_VALUE) return;
-    FILE_DISPOSITION_INFO deletion{TRUE};
-    ::SetFileInformationByHandle(orphan, FileDispositionInfo, &deletion, sizeof(deletion));
-    ::CloseHandle(orphan);
 }
 
 class WindowsNamedLock {
@@ -501,6 +490,7 @@ int OpenNamedFile(const char* path, int flags, int mode) {
     const int descriptor = ::_open_osfhandle(reinterpret_cast<std::intptr_t>(handle), nativeFlags);
     if (descriptor >= 0) {
         File::TrackSharedMemoryDescriptor_nid_no_patch(descriptor, readWrite);
+        File::RememberDescriptor(descriptor, flags | GuestCloseOnExec);
         errno = savedError;
         return descriptor;
     }
@@ -995,7 +985,7 @@ std::int64_t PwriteSharedMemory_nid_no_patch(int descriptor, const void* buffer,
         return GuestArena::HostRefusedBuffer(writeError);
     });
     if (!::SetFilePointerEx(handle, previous, nullptr, FILE_BEGIN)) throw std::runtime_error("pwrite: restoring the host file position failed");
-    if (writeError != ERROR_SUCCESS) { errno = writeError == ERROR_ACCESS_DENIED ? EBADF : EIO; return -1; }
+    if (writeError != ERROR_SUCCESS) { errno = GuestArena::HostRefusedBuffer(writeError) ? EFAULT : writeError == ERROR_ACCESS_DENIED ? EBADF : EIO; return -1; }
     const auto result = written;
 #else
     const auto result = ::pwrite(fd, buffer, static_cast<std::size_t>(count), static_cast<off_t>(offset));
@@ -1133,7 +1123,7 @@ extern "C" int APS5_VABI shm_open_nid_postfix(const char* path, int flags, int m
     const int descriptor = CreateAnonymousFile();
     if (descriptor >= 0) {
 #ifdef _WIN32
-        File::RememberDescriptor(descriptor, flags, true);
+        File::RememberDescriptor(descriptor, flags | GuestCloseOnExec, true);
 #endif
         return descriptor;
     }

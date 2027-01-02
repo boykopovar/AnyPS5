@@ -1,4 +1,5 @@
 #include "prx/libScePlayReady4/libScePlayReady4.hpp"
+#include "GuardedBuffer.hpp"
 
 #include <array>
 #include <cstddef>
@@ -7,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <source_location>
+#include <stdexcept>
 
 namespace {
 
@@ -20,6 +22,17 @@ std::uint64_t ReadU64(const std::byte* address) {
     std::uint64_t value = 0;
     std::memcpy(&value, address, sizeof(value));
     return value;
+}
+
+template <typename Action>
+bool Faults(Action&& action, const char* function) {
+    try {
+        action();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strstr(message, function) != nullptr && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
 }
 
 constexpr std::size_t EntryBytes = 24;
@@ -103,5 +116,38 @@ int main() {
     scePlayReadyProfileStart(nullptr, 4);
     scePlayReadyProfileEnter(1, 1, 1);
     Require(buffer == nullStart);
+
+    {
+        scePlayReadyProfileStart(reinterpret_cast<void*>(0x10), 4);
+        Require(Faults([] { scePlayReadyProfileEnter(1, 2, 3); }, "scePlayReadyProfileEnter"));
+        scePlayReadyProfileStop();
+    }
+    {
+        GuardedBuffer guarded;
+        auto* const profileBuffer = guarded.At<std::byte>(EntryBytes);
+        scePlayReadyProfileStart(profileBuffer, 1);
+        scePlayReadyProfileEnter(1, 2, 3);
+        guarded.ReadOnly();
+        Require(Faults([] { scePlayReadyProfileLeave(); }, "scePlayReadyProfileLeave"));
+        scePlayReadyProfileStop();
+    }
+    {
+        GuardedBuffer guarded;
+        auto* const profileBuffer = guarded.At<std::byte>(EntryBytes);
+        scePlayReadyProfileStart(profileBuffer, 1);
+        scePlayReadyProfileEnter(1, 2, 3);
+        guarded.NoAccess();
+        Require(Faults([] { scePlayReadyProfileLeave(); }, "scePlayReadyProfileLeave"));
+        scePlayReadyProfileStop();
+    }
+    {
+        GuardedBuffer guarded;
+        auto* const profileBuffer = guarded.At<std::byte>(EntryBytes);
+        scePlayReadyProfileStart(profileBuffer, 1);
+        scePlayReadyProfileEnter(1, 2, 3);
+        guarded.ReadOnly();
+        Require(Faults([] { scePlayReadyProfileClear(); }, "scePlayReadyProfileClear"));
+        scePlayReadyProfileStop();
+    }
     return 0;
 }

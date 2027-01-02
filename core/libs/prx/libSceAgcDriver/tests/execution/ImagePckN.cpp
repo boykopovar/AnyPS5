@@ -9,6 +9,7 @@
 #include "VulkanTestDevice.hpp"
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
@@ -38,6 +39,14 @@ constexpr std::uint32_t Rg8UNorm = 14;
 constexpr std::uint32_t Rg8UInt = 18;
 constexpr std::uint32_t Rg8SInt = 19;
 constexpr std::uint32_t R32UInt = 20;
+constexpr std::uint32_t R32SInt = 21;
+constexpr std::uint32_t R32Float = 22;
+constexpr std::uint32_t Rg16UNorm = 23;
+constexpr std::uint32_t Rg16UInt = 27;
+constexpr std::uint32_t Rg16SInt = 28;
+constexpr std::uint32_t Rgba8UNorm = 56;
+constexpr std::uint32_t Rgba8UInt = 60;
+constexpr std::uint32_t Rgba8SInt = 61;
 constexpr std::size_t ZBytes = 65536;
 constexpr std::uint32_t Z64KBX = 24;
 alignas(256) std::array<std::uint8_t, Bytes> Texels{};
@@ -265,7 +274,8 @@ void Check(AgcDriver::VulkanDevice& device, std::uint32_t opcode, const Format& 
         const auto level = mip ? Input[thread * 4u + 2u] : 0u;
         const auto width = level < Levels ? std::max(Width >> level, 1u) : 0u;
         const auto height = level < Levels ? std::max(Height >> level, 1u) : 0u;
-        const bool inside = level < Levels && x < width && width - x >= elements && y < height;
+        const auto returned = static_cast<std::uint32_t>(std::popcount(dmask));
+        const bool inside = dmask == 1u && elements * texelBits <= 32u && level < Levels && x < width && width - x >= elements && y < height;
         const auto first = x & ~(elements - 1u);
         std::uint32_t packed = 0;
         for (std::uint32_t element = 0; inside && element < elements; ++element) {
@@ -274,7 +284,7 @@ void Check(AgcDriver::VulkanDevice& device, std::uint32_t opcode, const Format& 
             packed |= texel << (element * texelBits);
         }
         for (std::uint32_t index = 0; index < 4u; ++index) {
-            const auto expected = index == 0u ? packed : Sentinel + index;
+            const auto expected = index >= returned ? Sentinel + index : index == 0u ? packed : 0u;
             const auto actual = Output[thread * 4u + index];
             Require(actual == expected, name + ": thread " + std::to_string(thread) + " (x " + std::to_string(x) + ", y " + std::to_string(y) + ", mip " + std::to_string(level) + ") v" + std::to_string(10u + index) + " is " + std::to_string(actual) + ", expected " + std::to_string(expected));
         }
@@ -308,10 +318,22 @@ int main() {
             Check(*device, opcode, rg8, 0x1u);
         }
         for (const auto opcode : {0x71u, 0x74u}) Check(*device, opcode, r8, 0x1u);
-        constexpr auto layout = "elements fill one dword";
-        Refused(*device, 0x70u, R32UInt, 0x1u, 0xfacu, layout);
-        Refused(*device, 0x71u, R16UInt, 0x1u, 0xfacu, layout);
-        Refused(*device, 0x71u, Rg8UInt, 0x1u, 0xfacu, layout);
+        constexpr std::array<Format, 8> wide{{{R32UInt, 4u, 1u}, {R32SInt, 4u, 1u}, {Rg16UNorm, 2u, 2u}, {Rg16UInt, 2u, 2u}, {Rg16SInt, 2u, 2u}, {Rgba8UNorm, 1u, 4u}, {Rgba8UInt, 1u, 4u}, {Rgba8SInt, 1u, 4u}}};
+        for (const auto opcode : {0x70u, 0x71u, 0x73u, 0x74u}) {
+            for (const auto& format : wide) Check(*device, opcode, format, 0x1u);
+            for (const auto dmask : {0x2u, 0x3u, 0x5u, 0xfu}) {
+                Check(*device, opcode, r8, dmask);
+                Check(*device, opcode, wide.front(), dmask);
+            }
+        }
+        for (const auto opcode : {0x71u, 0x74u}) {
+            Check(*device, opcode, r16, 0x1u);
+            Check(*device, opcode, rg8, 0x1u);
+        }
+        constexpr auto layout = "requires a measured 2D";
+        Refused(*device, 0x70u, R32Float, 0x1u, 0xfacu, layout);
+        Refused(*device, 0x71u, R16Float, 0x1u, 0xfacu, layout);
+        Refused(*device, 0x76u, R32UInt, 0x1u, 0xfacu, layout);
         for (const auto swizzle : {0xf2eu, 0x977u, 0x924u, 0x000u, 0x249u, 0xde5u}) {
             Check(*device, 0x70u, r16, 0x1u, swizzle);
             Check(*device, 0x73u, rg8, 0x1u, swizzle);

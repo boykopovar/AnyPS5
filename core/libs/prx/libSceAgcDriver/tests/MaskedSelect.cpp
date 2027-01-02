@@ -630,7 +630,7 @@ int main() {
         return count == 0u && !gone;
     });
 
-    passed &= run("a write in a loop must keep its select", [] {
+    passed &= run("an intra-block write in a loop read only under its own exec loses its select", [] {
         Builder b;
         auto& exec = b.mask(16u);
         auto& old = b.lane();
@@ -644,6 +644,42 @@ int main() {
         auto& written = b.select(exec, b.add(old, 1u), old);
         auto& next = b.select(exec, b.add(written, 2u), old);
         b.keep(next);
+        return b.eliminate() == 1u && removed(written) && !removed(next);
+    });
+
+    passed &= run("a write in a loop carried through a phi must keep its select", [] {
+        Builder b;
+        auto& exec = b.mask(16u);
+        auto& old = b.lane();
+        IrBlock& head = *b.block;
+        IrBlock& loop = b.newBlock();
+        IrBlock& exit = b.newBlock();
+        head.AddBranch(&loop);
+        loop.AddBranch(&loop);
+        loop.AddBranch(&exit);
+        b.block = &loop;
+        auto& carried = b.phi(IrType::U32, head, old);
+        auto& written = b.select(exec, b.add(carried, 1u), carried);
+        carried.AddPhiOperand(&loop, &written);
+        auto& next = b.select(exec, b.add(written, 2u), old);
+        b.keep(next);
+        return b.eliminate() == 0u && !removed(written);
+    });
+
+    passed &= run("a write in a loop read in another block must keep its select", [] {
+        Builder b;
+        auto& exec = b.mask(16u);
+        auto& old = b.lane();
+        IrBlock& head = *b.block;
+        IrBlock& loop = b.newBlock();
+        IrBlock& exit = b.newBlock();
+        head.AddBranch(&loop);
+        loop.AddBranch(&loop);
+        loop.AddBranch(&exit);
+        b.block = &loop;
+        auto& written = b.select(exec, b.add(old, 1u), old);
+        b.block = &exit;
+        b.keep(b.select(exec, b.add(written, 2u), old));
         return b.eliminate() == 0u && !removed(written);
     });
 
@@ -810,7 +846,8 @@ int main() {
         memory.kind = ResourceKind::Image;
         memory.imageSampleFlags = sampleFlags;
         b.program.Resources().memoryInfo.push_back(memory);
-        auto& exec = wholeQuadExec ? wholeQuads(b, b.mask(16u)) : b.mask(16u);
+        auto& live = stage == IrShaderStage::Compute ? b.threadBit(b.constant(0x55555555u), b.constant(0x55555555u)) : b.mask(16u);
+        auto& exec = wholeQuadExec ? wholeQuads(b, live) : live;
         auto& old = b.lane();
         auto& written = b.select(exec, b.add(old, 1u), old);
         auto& address = b.emit(IrOpcode::MakeImageAddress, IrType::ImageAddress, {&written, &old});
@@ -3039,6 +3076,20 @@ int main() {
         return !sample(IrShaderStage::Pixel, 0u);
     });
 
+    passed &= run("plain compute samples preserve inactive neighbors' coordinates", [&] {
+        return !sample(IrShaderStage::Compute, 0u);
+    });
+    passed &= run("biased compute samples preserve inactive neighbors' coordinates", [&] {
+        return !sample(IrShaderStage::Compute, RdnaImageSampleFlagBias);
+    });
+    passed &= run("clamped compute samples preserve inactive neighbors' coordinates", [&] {
+        return !sample(IrShaderStage::Compute, RdnaImageSampleFlagLodClamp);
+    });
+
+    passed &= run("explicit-LOD compute samples remain lane-local", [&] {
+        return sample(IrShaderStage::Compute, RdnaImageSampleFlagLevelZero) && sample(IrShaderStage::Compute, RdnaImageSampleFlagLod) && sample(IrShaderStage::Compute, RdnaImageSampleFlagDerivative);
+    });
+
     passed &= run("an implicit-LOD pixel sample under whole quad mode reads no masked quad and drops the select", [&] {
         return sample(IrShaderStage::Pixel, 0u, IrOpcode::ImageSampleRaw, true);
     });
@@ -3078,12 +3129,13 @@ int main() {
                 b.emit(opcode, IrType::Void, {&old, &written, &active});
                 break;
             case IrOpcode::LoadBufferU32:
-                b.keep(b.select(exec, b.emit(opcode, IrType::U32, {&b.emit(IrOpcode::GetBufferResource, IrType::BufferResource, {}), &written, &b.constant(0u), &b.constant(0u), &active}), old));
+                b.keep(b.select(exec, b.emit(opcode, IrType::U32, {&b.emit(IrOpcode::GetBufferResource, IrType::BufferResource, {}), &written, &b.constant(0u), &b.constant(0u), &old, &active}), old));
                 break;
             case IrOpcode::ImageRead: {
                 auto& address = b.emit(IrOpcode::MakeImageAddress, IrType::ImageAddress, {&written, &old});
                 auto& image = b.emit(IrOpcode::GetImageResource, IrType::ImageResource, {});
-                auto& read = b.emit(opcode, IrType::U32x4, {&image, &address, &active});
+                auto& previous = b.emit(IrOpcode::CompositeConstructU32x4, IrType::U32x4, {&old, &old, &old, &old});
+                auto& read = b.emit(opcode, IrType::U32x4, {&image, &address, &previous, &active});
                 b.keep(b.select(exec, b.emit(IrOpcode::CompositeExtractU32x4, IrType::U32, {&read, &b.constant(0u)}), old));
                 break;
             }

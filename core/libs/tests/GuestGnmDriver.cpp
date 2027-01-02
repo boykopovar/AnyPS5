@@ -168,30 +168,37 @@ void TestMarkerMemory(TWrite write, std::size_t colorBytes, const std::string& n
 }
 
 template <typename TWrite>
-void TestMarkerLimit(TWrite write, std::uint32_t kind, std::size_t colorBytes, const std::string& name) {
+void TestMarkerLimit(TWrite write, std::uint32_t kind, std::size_t colorBytes, const std::string& name, const char* exportName) {
     struct Case {
         std::size_t payload;
         std::uint32_t size;
         bool fits;
     };
-    constexpr std::array<Case, 9> cases{{{32748, 16381, true}, {32752, 16382, true}, {32755, 16382, true}, {32756, 16385, false}, {32759, 16385, false},
+    constexpr std::array<Case, 9> cases{{{32748, 16381, true}, {32752, 16382, true}, {32755, 16382, true}, {32756, 16385, true}, {32759, 16385, true},
         {32760, 16386, false}, {32763, 16386, false}, {32764, 16389, false}, {65536, 32774, false}}};
     std::vector<std::uint32_t> words(32776, 0xdeadbeefu);
     const auto unchanged = words;
     for (const auto& [payload, size, fits] : cases) {
         const std::string text(payload - colorBytes, 'x');
         const auto what = " " + name + " marker of " + std::to_string(text.size()) + " characters";
-        words = unchanged;
+        std::fill(words.begin(), words.end(), 0xdeadbeefu);
         check(write(words.data(), size - 1, text.c_str()) == -1 && write(words.data(), size + 1, text.c_str()) == -1 && words == unchanged,
             "the wrong size was accepted for a" + what);
         if (!fits) {
-            check(ThrowsRuntimeError([&] { write(words.data(), size, text.c_str()); }), "no error for a" + what);
+            bool refused = false;
+            try {
+                write(words.data(), size, text.c_str());
+            } catch (const std::runtime_error& error) {
+                refused = std::string(error.what()).find(exportName) != std::string::npos;
+            }
+            check(refused, "the refusal of a" + what + " does not name " + exportName);
             check(words == unchanged, "a refused packet was written for a" + what);
             continue;
         }
         check(write(words.data(), size, text.c_str()) == 0, "nothing was written for a" + what);
-        check(words[0] == Header(0x10, size - 1) && words[1] == kind && WholePackets(words.data(), size) && words[size] == 0xdeadbeefu
+        check(words[0] == Header(0x10, size - 1) && words[1] == kind && words[size - 1] == 0 && words[size] == 0xdeadbeefu
             && std::memcmp(&words[2], text.c_str(), text.size() + 1) == 0, "the packet is wrong for a" + what);
+        check(WholePackets(words.data(), size), "the packet is not whole for a" + what);
     }
 }
 
@@ -256,10 +263,10 @@ void TestWriters() {
     TestColorMarker(sceGnmInsertSetColorMarker, 0x6875000fu, "set color");
     const auto pushColor = [](std::uint32_t* cmd, std::uint32_t size, const char* text) { return sceGnmInsertPushColorMarker(cmd, size, text, 0x11223344u); };
     const auto setColor = [](std::uint32_t* cmd, std::uint32_t size, const char* text) { return sceGnmInsertSetColorMarker(cmd, size, text, 0x11223344u); };
-    TestMarkerLimit(sceGnmInsertPushMarker, 0x68750001u, 0, "push");
-    TestMarkerLimit(sceGnmInsertSetMarker, 0x68750003u, 0, "set");
-    TestMarkerLimit(pushColor, 0x6875000eu, 4, "push color");
-    TestMarkerLimit(setColor, 0x6875000fu, 4, "set color");
+    TestMarkerLimit(sceGnmInsertPushMarker, 0x68750001u, 0, "push", "sceGnmInsertPushMarker");
+    TestMarkerLimit(sceGnmInsertSetMarker, 0x68750003u, 0, "set", "sceGnmInsertSetMarker");
+    TestMarkerLimit(pushColor, 0x6875000eu, 4, "push color", "sceGnmInsertPushColorMarker");
+    TestMarkerLimit(setColor, 0x6875000fu, 4, "set color", "sceGnmInsertSetColorMarker");
     TestMarkerMemory(sceGnmInsertPushMarker, 0, "push");
     TestMarkerMemory(sceGnmInsertSetMarker, 0, "set");
     TestMarkerMemory(pushColor, 4, "push color");
@@ -339,6 +346,26 @@ void TestSubmitValidation() {
     std::uint32_t* typeZeroDcbs[] = {typeZero};
     const std::uint32_t typeZeroBytes[] = {sizeof(typeZero)};
     check(ThrowsRuntimeError([&] { sceGnmSubmitCommandBuffers(1, typeZeroDcbs, typeZeroBytes, nullptr, nullptr); }), "a type-0 packet was accepted");
+}
+
+void TestFlipReservations() {
+    constexpr int InvalidReservation = static_cast<int>(0x80d11080u);
+    constexpr int FlipRequestFailed = static_cast<int>(0x8029000au);
+    std::array<std::uint32_t, 64> reserve{};
+    reserve[0] = 0xc03e1000u;
+    std::uint32_t* dcbs[] = {reserve.data()};
+    const std::uint32_t bytes[] = {static_cast<std::uint32_t>(sizeof(reserve))};
+    const auto refuse = [&](std::uint32_t kind, int expected, const char* what) {
+        reserve[1] = kind;
+        const auto before = reserve;
+        check(sceGnmSubmitAndFlipCommandBuffers(1, dcbs, bytes, nullptr, nullptr, 0, 0, 0, 0) == expected, what);
+        check(reserve == before, std::string(what) + " wrote the command buffer");
+    };
+    refuse(0x68750779u, InvalidReservation, "an unknown flip reservation kind was accepted");
+    refuse(0x68750777u, FlipRequestFailed, "a flip reservation without a registered display buffer was accepted");
+    refuse(0x68750778u, FlipRequestFailed, "a labeled flip reservation without a registered display buffer was accepted");
+    refuse(0x68750780u, FlipRequestFailed, "an interrupt flip reservation without a registered display buffer was accepted");
+    refuse(0x68750781u, FlipRequestFailed, "a labeled interrupt flip reservation without a registered display buffer was accepted");
 }
 
 alignas(256) std::array<std::uint32_t, 4> Label{};
@@ -453,6 +480,7 @@ int main() {
         TestUnwritableBuffers();
         TestResourceRegistration();
         TestSubmitValidation();
+        TestFlipReservations();
         TestWorkloads();
         TestFillerSubmit();
         LibcRunShutdown_nid_postfix();

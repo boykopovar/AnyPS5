@@ -55,6 +55,49 @@ void ExpectThrows(const std::array<std::uint32_t, 2>& words, const char* expecte
     EXPECT_EQ(threw, true);
 }
 
+std::array<std::uint32_t, 2> EvaluateScratchCarryAdd(const IrValue* value, const std::array<std::uint32_t, 108>& scalars, std::uint32_t lane);
+
+std::uint32_t EvaluateScratchWord(const IrValue* value, const std::array<std::uint32_t, 108>& scalars, std::uint32_t lane) {
+    const IrValue* resolved = value->Resolve();
+    if (resolved->Opcode() == IrOpcode::GetScalarRegister) {
+        const IrValue* reg = resolved->Argument(0)->Resolve();
+        return scalars[reg->Register().index];
+    }
+    if (resolved->Opcode() == IrOpcode::GetVccLo) return scalars[106];
+    if (resolved->Opcode() == IrOpcode::GetVccHi) return scalars[107];
+    if (resolved->Opcode() == IrOpcode::LaneId) return lane;
+    if (resolved->HasImmediate()) return resolved->ImmediateU32();
+    const auto arg = [&](std::size_t index) { return EvaluateScratchWord(resolved->Argument(index), scalars, lane); };
+    switch (resolved->Opcode()) {
+    case IrOpcode::IAdd32:
+        return arg(0) + arg(1);
+    case IrOpcode::ISub32:
+        return arg(0) - arg(1);
+    case IrOpcode::IMul32:
+        return arg(0) * arg(1);
+    case IrOpcode::ShiftLeftLogical32:
+        return arg(0) << (arg(1) & 31u);
+    case IrOpcode::ShiftRightLogical32:
+        return arg(0) >> (arg(1) & 31u);
+    case IrOpcode::CompositeExtractU32x2: {
+        const std::array<std::uint32_t, 2> pair = EvaluateScratchCarryAdd(resolved->Argument(0), scalars, lane);
+        return pair[arg(1)];
+    }
+    default:
+        Require(false, "unexpected scratch address operand");
+        return 0u;
+    }
+}
+
+std::array<std::uint32_t, 2> EvaluateScratchCarryAdd(const IrValue* value, const std::array<std::uint32_t, 108>& scalars, std::uint32_t lane) {
+    const IrValue* resolved = value->Resolve();
+    Require(resolved->Opcode() == IrOpcode::IAddCarry32, "scratch address low word is not a carry add");
+    const std::uint32_t lhs = EvaluateScratchWord(resolved->Argument(0), scalars, lane);
+    const std::uint32_t rhs = EvaluateScratchWord(resolved->Argument(1), scalars, lane);
+    const std::uint32_t sum = lhs + rhs;
+    return {sum, sum < lhs ? 1u : 0u};
+}
+
 void TestScalarLoadCacheFlags() {
     for (std::uint32_t opcode = 0; opcode <= 0x0cu; ++opcode) {
         for (const bool dlc : {false, true}) {
@@ -227,6 +270,206 @@ void Test64BitScalarDescriptorVccLoAndRefusals() {
     ExpectThrows({0xDC308000u, 0x046B0001u}, "FLAT scalar address register range overflow");
     ExpectThrows({0xDCC88000u, 0x007C0201u}, "FLAT scalar address register range overflow");
     ExpectThrows({0xDC308000u, 0x00690001u}, "FLAT scalar address register range overflow");
+}
+
+void TestScratchLoadTranslation() {
+    const std::array<std::array<std::uint32_t, 2>, 3> forms = {{
+        {0xF4140040u, 0x00000000u},
+        {0xF4180040u, 0x00000000u},
+        {0xF41C0040u, 0x00000000u},
+    }};
+    const std::array<std::uint32_t, 3> counts = {1u, 2u, 4u};
+    for (std::size_t form = 0u; form < forms.size(); ++form) {
+        const RdnaInstruction inst = DecodeRdnaMemoryOp(std::span<const std::uint32_t>(forms[form]), 0u);
+        EXPECT_EQ(inst.family, RdnaInstructionFamily::SMEM);
+        EXPECT_EQ(inst.source0.kind, RdnaOperandKind::ScalarRegister);
+        EXPECT_EQ(inst.dataDwordCount, counts[form]);
+        IrProgram program;
+        program.Info().scratchDwords = 16u;
+        auto& block = program.CreateBlock();
+        program.SetEntryBlock(block);
+        TranslationContext context(program, block, 256);
+        context.TranslateInstruction(inst);
+        std::uint32_t resources = 0u;
+        std::uint32_t loads = 0u;
+        std::uint32_t broadcasts = 0u;
+        for (const auto* value : block.Instructions()) {
+            if (value->Opcode() == IrOpcode::GetScratchResource) ++resources;
+            if (value->Opcode() == IrOpcode::LoadAddressU32) ++loads;
+            if (value->Opcode() == IrOpcode::ReadFirstLane) ++broadcasts;
+        }
+        EXPECT_EQ(resources, 1u);
+        EXPECT_EQ(loads, counts[form]);
+        EXPECT_EQ(broadcasts, counts[form]);
+        EXPECT_EQ(program.Resources().memoryInfo.size(), counts[form]);
+        for (std::uint32_t component = 0u; component < counts[form]; ++component) {
+            const MemoryInfo& info = program.Resources().memoryInfo[component];
+            EXPECT_EQ(info.kind == ResourceKind::Scratch, true);
+            EXPECT_EQ(info.offset, component * 4u);
+            EXPECT_EQ(info.componentIndex, component);
+            EXPECT_EQ(info.dataDwords, 1u);
+        }
+    }
+
+    {
+        const std::array<std::uint32_t, 2> words = {0xF4140075u, 0x00000000u};
+        const RdnaInstruction inst = DecodeRdnaMemoryOp(std::span<const std::uint32_t>(words), 0u);
+        EXPECT_EQ(inst.family, RdnaInstructionFamily::SMEM);
+        EXPECT_EQ(inst.source0.kind, RdnaOperandKind::VccLo);
+        EXPECT_EQ(inst.dataDwordCount, 1u);
+        IrProgram program;
+        program.Info().scratchDwords = 16u;
+        auto& block = program.CreateBlock();
+        program.SetEntryBlock(block);
+        TranslationContext context(program, block, 256);
+        context.TranslateInstruction(inst);
+        const IrValue* load = nullptr;
+        const IrValue* baseAdd = nullptr;
+        std::uint32_t baseAdds = 0u;
+        for (const auto* value : block.Instructions()) {
+            if (value->Opcode() == IrOpcode::LoadAddressU32) load = value;
+            if (value->Opcode() == IrOpcode::IAddCarry32) { baseAdd = value; ++baseAdds; }
+        }
+        EXPECT_EQ(load != nullptr, true);
+        EXPECT_EQ(baseAdds, 1u);
+        if (load == nullptr || baseAdd == nullptr) return;
+        EXPECT_EQ(baseAdd->Argument(0)->Resolve()->Opcode() == IrOpcode::GetVccLo, true);
+        const IrValue* low = load->Argument(1)->Resolve();
+        EXPECT_EQ(low->Opcode() == IrOpcode::ISub32, true);
+        if (low->Opcode() != IrOpcode::ISub32) return;
+        const IrValue* lowSum = low->Argument(0)->Resolve();
+        EXPECT_EQ(lowSum->Opcode() == IrOpcode::CompositeExtractU32x2, true);
+        if (lowSum->Opcode() == IrOpcode::CompositeExtractU32x2) {
+            EXPECT_EQ(lowSum->Argument(0) == baseAdd, true);
+            EXPECT_EQ(lowSum->Argument(1)->HasImmediate(), true);
+            if (lowSum->Argument(1)->HasImmediate()) EXPECT_EQ(lowSum->Argument(1)->ImmediateU32(), 0u);
+        }
+        const IrValue* high = load->Argument(2)->Resolve();
+        bool foundVccHi = false;
+        const IrValue* cursor = high;
+        for (std::uint32_t depth = 0u; depth < 4u && cursor != nullptr; ++depth) {
+            if (cursor->Opcode() == IrOpcode::GetVccHi) { foundVccHi = true; break; }
+            if (cursor->HasImmediate() || cursor->ArgumentCount() == 0u) break;
+            cursor = cursor->Argument(0)->Resolve();
+        }
+        EXPECT_EQ(foundVccHi, true);
+        const MemoryInfo& info = program.Resources().memoryInfo.at(load->Flags<MemoryFlags>().index);
+        EXPECT_EQ(info.kind == ResourceKind::Scratch, true);
+        EXPECT_EQ(info.offset, 0u);
+    }
+
+    const std::array<std::uint32_t, 2> store = {(0x3Du << 26u) | (0x15u << 18u) | (4u << 6u) | 1u, (8u << 25u) | 0x10u};
+    {
+        const RdnaInstruction inst = DecodeRdnaMemoryOp(std::span<const std::uint32_t>(store), 0u);
+        EXPECT_EQ(inst.family, RdnaInstructionFamily::SMEM);
+        EXPECT_EQ(inst.op == RdnaOpcode::SScratchStoreDword, true);
+        IrProgram program;
+        program.Info().scratchDwords = 16u;
+        auto& block = program.CreateBlock();
+        program.SetEntryBlock(block);
+        TranslationContext context(program, block, 256);
+        context.TranslateInstruction(inst);
+        const IrValue* stored = nullptr;
+        std::uint32_t stores = 0u;
+        std::uint32_t broadcasts = 0u;
+        std::uint32_t carryAdds = 0u;
+        for (const auto* value : block.Instructions()) {
+            if (value->Opcode() == IrOpcode::StoreAddressU32) { stored = value; ++stores; }
+            if (value->Opcode() == IrOpcode::ReadFirstLane) ++broadcasts;
+            if (value->Opcode() == IrOpcode::IAddCarry32) ++carryAdds;
+        }
+        EXPECT_EQ(stores, 1u);
+        EXPECT_EQ(broadcasts, 0u);
+        EXPECT_EQ(carryAdds, 1u);
+        if (stored == nullptr) return;
+        EXPECT_EQ(stored->Argument(1)->Resolve()->Opcode() == IrOpcode::ISub32, true);
+        EXPECT_EQ(stored->Argument(2)->Resolve()->Opcode() == IrOpcode::IAdd32, true);
+    }
+}
+
+void TestScratchLoadAddressValues() {
+    struct Case {
+        std::uint32_t baseLow;
+        std::uint32_t baseHigh;
+        std::uint32_t soffset;
+        std::uint32_t offset;
+        std::uint32_t lane;
+    };
+    const std::array<Case, 5> cases{{
+        {0x00000100u, 0x00000000u, 0x00000003u, 0x00000010u, 0u},
+        {0xfffffff0u, 0x00000007u, 0x00000001u, 0x00000000u, 0u},
+        {0x00000000u, 0x00000000u, 0xffffffffu, 0x00000000u, 0u},
+        {0x00000000u, 0x00000000u, 0x04000000u, 0x00000000u, 0u},
+        {0x00000100u, 0x00000000u, 0x00000003u, 0x00000000u, 3u},
+    }};
+    for (const auto& values : cases) {
+        const std::array<std::uint32_t, 2> words = {
+            (0x3Du << 26u) | (0x05u << 18u) | (2u << 6u) | 5u,
+            (8u << 25u) | (values.offset & 0x1FFFFFu),
+        };
+        const RdnaInstruction inst = DecodeRdnaMemoryOp(std::span<const std::uint32_t>(words), 0u);
+        EXPECT_EQ(inst.family, RdnaInstructionFamily::SMEM);
+        EXPECT_EQ(inst.source0.kind, RdnaOperandKind::ScalarRegister);
+        EXPECT_EQ(inst.source0.reg, 10u);
+        EXPECT_EQ(inst.source1.kind, RdnaOperandKind::ScalarRegister);
+        EXPECT_EQ(inst.source1.reg, 8u);
+        EXPECT_EQ(inst.memoryOffset, values.offset);
+
+        IrProgram program;
+        program.Info().scratchDwords = 16u;
+        auto& block = program.CreateBlock();
+        program.SetEntryBlock(block);
+        TranslationContext context(program, block, 256);
+        context.TranslateInstruction(inst);
+
+        const IrValue* load = nullptr;
+        for (const auto* val : block.Instructions()) {
+            if (val->Opcode() == IrOpcode::LoadAddressU32) load = val;
+        }
+        EXPECT_EQ(load != nullptr, true);
+        if (load == nullptr) return;
+        std::array<std::uint32_t, 108> scalars{};
+        scalars[8] = values.soffset;
+        scalars[10] = values.baseLow;
+        scalars[11] = values.baseHigh;
+        const std::uint64_t base = (static_cast<std::uint64_t>(values.baseHigh) << 32u) | values.baseLow;
+        const std::uint64_t wave = base + (static_cast<std::uint64_t>(values.soffset) << 6u);
+        const std::uint32_t expectedHigh = static_cast<std::uint32_t>(wave >> 32u);
+        const std::uint32_t expectedLow = static_cast<std::uint32_t>(wave) - values.lane * 16u * 4u;
+        const std::uint32_t actualLow = EvaluateScratchWord(load->Argument(1), scalars, values.lane);
+        const std::uint32_t actualHigh = EvaluateScratchWord(load->Argument(2), scalars, values.lane);
+        EXPECT_EQ(actualLow, expectedLow);
+        EXPECT_EQ(actualHigh, expectedHigh);
+        const MemoryInfo& info = program.Resources().memoryInfo.back();
+        EXPECT_EQ(info.kind == ResourceKind::Scratch, true);
+        EXPECT_EQ(info.offset, values.offset);
+    }
+}
+
+void TestScratchLoadComponentOffsets() {
+    const std::array<std::uint32_t, 2> words = {0xF41C0044u, 0x1FFFF0u};
+    const RdnaInstruction inst = DecodeRdnaMemoryOp(std::span<const std::uint32_t>(words), 0u);
+    EXPECT_EQ(inst.dataDwordCount, 4u);
+    IrProgram program;
+    program.Info().scratchDwords = 16u;
+    auto& block = program.CreateBlock();
+    program.SetEntryBlock(block);
+    TranslationContext context(program, block, 256);
+    context.TranslateInstruction(inst);
+    const auto& infos = program.Resources().memoryInfo;
+    EXPECT_EQ(infos.size(), 4u);
+    for (std::uint32_t component = 0u; component < 4u; ++component) {
+        const MemoryInfo& info = infos[component];
+        EXPECT_EQ(info.kind == ResourceKind::Scratch, true);
+        EXPECT_EQ(info.offset, static_cast<std::uint32_t>(inst.memoryOffset) + component * 4u);
+        EXPECT_EQ(info.componentIndex, component);
+        EXPECT_EQ(info.dataDwords, 1u);
+    }
+    std::uint32_t loads = 0u;
+    for (const auto* val : block.Instructions()) {
+        if (val->Opcode() == IrOpcode::LoadAddressU32) ++loads;
+    }
+    EXPECT_EQ(loads, 4u);
 }
 
 void TestDsSrc2AddressOffsetDecodeAndTranslate() {
@@ -438,6 +681,32 @@ void TestGfx1013OnlyFormsDecode() {
     const RdnaInstruction ds = DecodeRdnaMemoryOp(std::span<const std::uint32_t>(dsWords), 0u);
     EXPECT_EQ(ds.secondaryOffset, 8u);
     EXPECT_EQ(IsScalarMemoryOpcode(RdnaOpcode::SMovB32), false);
+}
+
+void TestGfx1013ScalarFormsDecodeOperands() {
+    struct EncodedForm {
+        RdnaOpcode op;
+        std::uint32_t word0;
+        bool glc;
+    };
+    constexpr std::uint32_t OffsetAndSoffset = 0x3c012344u;
+    constexpr std::array<EncodedForm, 5> forms{{
+        {RdnaOpcode::SStoreDword, 0xf4400504u, false},
+        {RdnaOpcode::SBufferStoreDwordx4, 0xf4680504u, false},
+        {RdnaOpcode::SAtomicSwap, 0xf6010504u, true},
+        {RdnaOpcode::SAtomicDec, 0xf6310504u, true},
+        {RdnaOpcode::SBufferAtomicCmpswapX2, 0xf5850504u, true},
+    }};
+    for (const auto& form : forms) {
+        const std::array<std::uint32_t, 2> words{form.word0, OffsetAndSoffset};
+        const RdnaInstruction inst = DecodeRdnaMemoryOp(std::span<const std::uint32_t>(words), 0u);
+        EXPECT_EQ(inst.op, form.op);
+        EXPECT_EQ(inst.glc, form.glc);
+        EXPECT_EQ(inst.destination.reg, 20u);
+        EXPECT_EQ(inst.source0.reg, 8u);
+        EXPECT_EQ(inst.source1.reg, 30u);
+        EXPECT_EQ(inst.memoryOffset, 0x12344u);
+    }
 }
 
 
@@ -835,8 +1104,12 @@ int main() {
     TestDsWriteAddtidTolerance();
     TestDsReadAddtidTolerance();
     Test64BitScalarDescriptorVccLoAndRefusals();
+    TestScratchLoadAddressValues();
+    TestScratchLoadComponentOffsets();
+    TestScratchLoadTranslation();
     TestDsSrc2AddressOffsetDecodeAndTranslate();
     TestGfx1013OnlyFormsDecode();
+    TestGfx1013ScalarFormsDecodeOperands();
     TestGfx1013OnlyFormsTranslate();
     TestGfx1013FormsEmit();
     TestGfx1013FormsAllEmit();

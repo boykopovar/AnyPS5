@@ -54,11 +54,10 @@ void TestUnopenedHandleBounds() {
         Require(Throws([badHandle, &latencyInput] {
             return sceVideoOutLatencyControlWaitBeforeInput(badHandle, &latencyInput);
         }));
+        Require(sceVideoOutLatencyControlWaitBeforeInput(badHandle, nullptr) == InvalidAddress);
 
         for (const uint32_t point : {0u, 1u, 2u, 10u, 100u, 0xFFFFFFFFu}) {
-            Require(Throws([badHandle, point] {
-                return sceVideoOutLatencyMeasureSetStartPoint(badHandle, point);
-            }));
+            Require(sceVideoOutLatencyMeasureSetStartPoint(badHandle, point) == InvalidHandle);
         }
     }
 }
@@ -92,11 +91,10 @@ void TestClosedHandleBounds(int handle) {
     Require(Throws([handle, &latencyInput] {
         return sceVideoOutLatencyControlWaitBeforeInput(handle, &latencyInput);
     }));
+    Require(sceVideoOutLatencyControlWaitBeforeInput(handle, nullptr) == InvalidAddress);
 
     for (const uint32_t point : {0u, 1u, 10u, 100u}) {
-        Require(Throws([handle, point] {
-            return sceVideoOutLatencyMeasureSetStartPoint(handle, point);
-        }));
+        Require(sceVideoOutLatencyMeasureSetStartPoint(handle, point) == InvalidHandle);
     }
 }
 

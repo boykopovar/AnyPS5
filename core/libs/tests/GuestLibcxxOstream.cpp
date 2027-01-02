@@ -3,6 +3,7 @@
 #include "prx/libc/include/GuestLocale.hpp"
 #include "prx/libc/include/LibcxxIosInit.hpp"
 #include "prx/libc/include/LibcxxStreamVtables.hpp"
+#include "prx/libc/include/LibcxxStreambufTransfer.hpp"
 #include <algorithm>
 #include <bit>
 #include <cstddef>
@@ -16,6 +17,7 @@
 #include <stdexcept>
 #include <string>
 #include <typeinfo>
+#include <type_traits>
 
 namespace {
 
@@ -81,20 +83,15 @@ void RequireGuestError(TAction&& action, std::source_location location = std::so
 }
 
 struct Buffer {
-    const void* const* vtable{};
-    void* locale{};
-    char* getStart{};
-    char* getCurrent{};
-    char* getEnd{};
-    char* putStart{};
-    char* putCurrent{};
-    char* putEnd{};
+    LibcxxStreambuf base{};
     int syncResult{};
     int syncCalls{};
     bool syncThrows{};
     bool xsputnThrows{};
     std::int64_t accepted{std::numeric_limits<std::int64_t>::max()};
+    std::size_t characterSize{sizeof(char)};
     std::int64_t xsputnCalls{};
+    std::int64_t xsputnCount{};
     char sent[32]{};
     std::size_t sentCount{};
     int overflowResult{};
@@ -103,41 +100,43 @@ struct Buffer {
     char area[8]{};
 };
 
-static_assert(offsetof(Buffer, putCurrent) == 0x30 && offsetof(Buffer, syncResult) == 0x40);
+static_assert(std::is_standard_layout_v<Buffer> && offsetof(Buffer, base) == 0);
 
-int APS5_VABI Sync(Buffer* buffer) {
+int APS5_VABI Sync(void* self) {
+    auto* const buffer = reinterpret_cast<Buffer*>(self);
     ++buffer->syncCalls;
     if (buffer->syncThrows) ThrowGuest();
     return buffer->syncResult;
 }
 
-std::int64_t APS5_VABI Xsputn(Buffer* buffer, const char* data, std::int64_t count) {
+std::int64_t APS5_VABI Xsputn(LibcxxStreambuf* self, const char* data, std::int64_t count) {
+    auto* const buffer = reinterpret_cast<Buffer*>(self);
     ++buffer->xsputnCalls;
+    buffer->xsputnCount = count;
     if (buffer->xsputnThrows) ThrowGuest();
     const auto accepted = std::min(count, buffer->accepted);
-    std::memcpy(buffer->sent + buffer->sentCount, data, static_cast<std::size_t>(accepted));
-    buffer->sentCount += static_cast<std::size_t>(accepted);
+    const auto bytes = static_cast<std::size_t>(accepted) * buffer->characterSize;
+    std::memcpy(buffer->sent + buffer->sentCount, data, bytes);
+    buffer->sentCount += bytes;
     return accepted;
 }
 
-int APS5_VABI Overflow(Buffer* buffer, int value) {
+int APS5_VABI Overflow(void* self, int value) {
+    auto* const buffer = reinterpret_cast<Buffer*>(self);
     ++buffer->overflowCalls;
     buffer->overflowValue = value;
     return buffer->overflowResult;
 }
 
-const void* const bufferVtable[14]{
-    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, reinterpret_cast<const void*>(&Sync),
-    nullptr, nullptr, nullptr, nullptr, nullptr, reinterpret_cast<const void*>(&Xsputn), reinterpret_cast<const void*>(&Overflow),
-};
+const LibcxxStreambufVtable bufferVtable{.sync = Sync, .xsputn = Xsputn, .overflow = Overflow};
 
-const void* const emptyVtable[14]{};
+const LibcxxStreambufVtable emptyVtable{};
 
 void InitBuffer(Buffer& buffer) {
-    buffer.vtable = bufferVtable;
-    buffer.putStart = buffer.area;
-    buffer.putCurrent = buffer.area;
-    buffer.putEnd = buffer.area + sizeof(buffer.area);
+    buffer.base.vtable = &bufferVtable;
+    buffer.base.putStart = buffer.area;
+    buffer.base.putCurrent = buffer.area;
+    buffer.base.putEnd = buffer.area + sizeof(buffer.area);
 }
 
 struct BasicIos {
@@ -168,7 +167,7 @@ void Prepare(TStream& stream, Buffer* buffer) {
     std::memset(&stream.ios, 0, sizeof(stream.ios));
     stream.vtable[0] = offsetof(TStream, ios);
     stream.vptr = stream.vtable + 3;
-    stream.ios.base.buffer = buffer;
+    stream.ios.base.buffer = buffer == nullptr ? nullptr : &buffer->base;
     stream.ios.base.state = buffer == nullptr ? BadBit : 0;
 }
 
@@ -254,6 +253,7 @@ void TestSentry() {
     stream.ios.base.state = FailBit;
     sentry = Open(&stream);
     Require(!sentry.ok && sentry.stream == &stream);
+    Close(sentry);
     stream.ios.base.state = 0;
 
     Buffer tieBuffer;
@@ -263,14 +263,18 @@ void TestSentry() {
     stream.ios.tie = &tie;
     sentry = Open(&stream);
     Require(sentry.ok && tieBuffer.syncCalls == 1 && buffer.syncCalls == 0);
+    Close(sentry);
     tieBuffer.syncResult = Eof;
     sentry = Open(&stream);
     Require(sentry.ok && tieBuffer.syncCalls == 2 && tie.ios.base.state == BadBit && stream.ios.base.state == 0);
+    Close(sentry);
     sentry = Open(&stream);
     Require(sentry.ok && tieBuffer.syncCalls == 2);
+    Close(sentry);
     stream.ios.base.state = EofBit;
     sentry = Open(&stream);
     Require(!sentry.ok && tieBuffer.syncCalls == 2);
+    Close(sentry);
     stream.ios.base.state = 0;
     stream.ios.tie = nullptr;
 
@@ -279,19 +283,23 @@ void TestSentry() {
     Close(sentry);
     Require(buffer.syncCalls == 1 && stream.ios.base.state == 0);
     buffer.syncResult = Eof;
+    sentry = Open(&stream);
     Close(sentry);
     Require(buffer.syncCalls == 2 && stream.ios.base.state == BadBit);
+    sentry = Open(&stream);
     Close(sentry);
     Require(buffer.syncCalls == 2);
 
     stream.ios.base.state = 0;
     stream.ios.base.exceptions = BadBit;
+    sentry = Open(&stream);
     Close(sentry);
     Require(buffer.syncCalls == 3 && stream.ios.base.state == BadBit);
 
     stream.ios.base.state = 0;
     stream.ios.base.exceptions = 0;
     buffer.syncThrows = true;
+    sentry = Open(&stream);
     Close(sentry);
     Require(buffer.syncCalls == 4 && stream.ios.base.state == 0);
     buffer.syncThrows = false;
@@ -302,12 +310,14 @@ void TestSentry() {
         ~Closer() { Close(*sentry); }
     };
     RequireGuestError([&] {
-        Closer closer{&sentry};
+        auto unwindSentry = Open(&stream);
+        Closer closer{&unwindSentry};
         ThrowGuest();
     });
     Require(buffer.syncCalls == 4);
 
     stream.ios.base.flags = 0;
+    sentry = Open(&stream);
     Close(sentry);
     Require(buffer.syncCalls == 4);
 }
@@ -318,9 +328,9 @@ void TestPut() {
     WideStream stream;
     InitStream(stream, &buffer);
     Require(Put(&stream, 'a') == &stream);
-    Require(buffer.area[0] == 'a' && buffer.putCurrent == buffer.area + 1 && stream.ios.base.state == 0 && buffer.overflowCalls == 0);
+    Require(buffer.area[0] == 'a' && buffer.base.putCurrent == buffer.area + 1 && stream.ios.base.state == 0 && buffer.overflowCalls == 0);
 
-    buffer.putCurrent = buffer.putEnd;
+    buffer.base.putCurrent = buffer.base.putEnd;
     buffer.overflowResult = 0xff;
     Put(&stream, static_cast<char>(0xff));
     Require(buffer.overflowCalls == 1 && buffer.overflowValue == 0xff && stream.ios.base.state == 0);
@@ -344,7 +354,7 @@ void TestPut() {
     stream.ios.base.buffer = &buffer;
     stream.ios.base.state = 0;
     stream.ios.base.flags = UnitBuffered;
-    buffer.putCurrent = buffer.area;
+    buffer.base.putCurrent = buffer.area;
     Put(&stream, 'f');
     Require(buffer.area[0] == 'f' && buffer.syncCalls == 1 && stream.ios.base.state == 0);
 }
@@ -359,6 +369,17 @@ void TestWrite() {
 
     Write(&stream, "x", 0);
     Require(buffer.xsputnCalls == 1);
+
+    Buffer wideBuffer;
+    InitBuffer(wideBuffer);
+    wideBuffer.accepted = 1;
+    wideBuffer.characterSize = sizeof(char16_t);
+    WideStream wide;
+    InitStream(wide, &wideBuffer);
+    const char16_t text[] = u"hi";
+    Require(_ZNSt3__113basic_ostreamIwNS_11char_traitsIwEEE5writeEPKwl_nid_postfix(&wide, text, 2) == &wide);
+    Require(wideBuffer.xsputnCalls == 1 && wideBuffer.xsputnCount == 2 && wide.ios.base.state == BadBit);
+    Require(wideBuffer.sentCount == sizeof(char16_t) && std::memcmp(wideBuffer.sent, text, sizeof(char16_t)) == 0);
 
     buffer.accepted = 2;
     Write(&stream, "world", 5);
@@ -386,6 +407,108 @@ void TestWrite() {
     stream.ios.base.state = FailBit;
     Write(&stream, "z", 1);
     Require(buffer.xsputnCalls == 5 && stream.ios.base.state == FailBit);
+}
+
+struct Source : Buffer {
+    std::string text;
+    std::size_t next{};
+    std::size_t chunk{};
+    int underflowCalls{};
+    int uflowCalls{};
+    bool underflowThrows{};
+};
+
+int APS5_VABI Underflow(void* self) {
+    auto* const source = static_cast<Source*>(static_cast<Buffer*>(self));
+    ++source->underflowCalls;
+    if (source->underflowThrows) ThrowGuest();
+    if (source->next == source->text.size()) return Eof;
+    if (source->chunk == 0) return static_cast<unsigned char>(source->text[source->next]);
+    const auto size = std::min(source->chunk, source->text.size() - source->next);
+    source->base.getStart = source->base.getCurrent = source->text.data() + source->next;
+    source->base.getEnd = source->base.getStart + size;
+    source->next += size;
+    return static_cast<unsigned char>(*source->base.getCurrent);
+}
+
+int APS5_VABI Uflow(LibcxxStreambuf* self) {
+    auto* const source = static_cast<Source*>(reinterpret_cast<Buffer*>(self));
+    ++source->uflowCalls;
+    return static_cast<unsigned char>(source->text[source->next++]);
+}
+
+const LibcxxStreambufVtable sourceVtable{.underflow = Underflow, .uflow = Uflow};
+
+void InitSource(Source& source, const std::string& text, std::size_t chunk) {
+    source.base.vtable = &sourceVtable;
+    source.text = text;
+    source.chunk = chunk;
+}
+
+void* InsertSource(void* stream, void* source) {
+    return _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEPNS_15basic_streambufIcS2_EE_nid_postfix(stream, source);
+}
+
+void TestInsertBuffer() {
+    for (const std::size_t chunk : {0u, 1u, 3u, 100u}) {
+        Buffer buffer;
+        InitBuffer(buffer);
+        WideStream stream;
+        InitStream(stream, &buffer);
+        stream.ios.base.flags = UnitBuffered;
+        Source source;
+        InitSource(source, {'a', '\0', static_cast<char>(0xff), 'd', 'e'}, chunk);
+        Require(InsertSource(&stream, &source) == &stream);
+        Require(stream.ios.base.state == 0 && buffer.base.putCurrent == buffer.area + 5 && buffer.syncCalls == 1);
+        Require(std::memcmp(buffer.area, source.text.data(), 5) == 0);
+        Require(source.next == 5 && source.base.getCurrent == source.base.getEnd && source.uflowCalls == (chunk == 0 ? 5 : 0));
+        InsertSource(&stream, &source);
+        Require(stream.ios.base.state == FailBit && buffer.base.putCurrent == buffer.area + 5);
+        const auto calls = source.underflowCalls;
+        InsertSource(&stream, &source);
+        Require(source.underflowCalls == calls);
+    }
+
+    Buffer buffer;
+    InitBuffer(buffer);
+    buffer.base.putEnd = buffer.area + 2;
+    buffer.overflowResult = Eof;
+    WideStream stream;
+    InitStream(stream, &buffer);
+    Source source;
+    InitSource(source, "abcd", 4);
+    InsertSource(&stream, &source);
+    Require(stream.ios.base.state == 0 && buffer.overflowCalls == 1 && buffer.overflowValue == 'c');
+    Require(source.base.getCurrent == source.text.data() + 2);
+    InsertSource(&stream, &source);
+    Require(stream.ios.base.state == FailBit && buffer.overflowCalls == 2 && source.base.getCurrent == source.text.data() + 2);
+
+    stream.ios.base.state = 0;
+    InsertSource(&stream, nullptr);
+    Require(stream.ios.base.state == BadBit);
+    stream.ios.base.state = 0;
+    stream.ios.base.exceptions = BadBit;
+    RequireFailure([&] { InsertSource(&stream, nullptr); });
+    Require(stream.ios.base.state == BadBit);
+
+    source.base.getCurrent = source.base.getEnd;
+    source.underflowThrows = true;
+    stream.ios.base.state = 0;
+    InsertSource(&stream, &source);
+    Require(stream.ios.base.state == FailBit);
+    stream.ios.base.state = 0;
+    stream.ios.base.exceptions = FailBit;
+    InsertSource(&stream, &source);
+    Require(stream.ios.base.state == (FailBit | BadBit));
+    stream.ios.base.state = 0;
+    stream.ios.base.exceptions = FailBit | BadBit;
+    RequireGuestError([&] { InsertSource(&stream, &source); });
+    Require(stream.ios.base.state == (FailBit | BadBit));
+
+    source.base.vtable = nullptr;
+    stream.ios.base.state = 0;
+    RequireInvalid([&] { InsertSource(&stream, &source); });
+    RequireInvalid([&] { InsertSource(nullptr, &source); });
 }
 
 void TestFlush() {
@@ -522,13 +645,13 @@ void TestInvalid() {
     Buffer buffer;
 
     InitBuffer(buffer);
-    buffer.vtable = emptyVtable;
+    buffer.base.vtable = &emptyVtable;
     WideStream stream;
     InitStream(stream, &buffer);
     RequireInvalid([&] { Write(&stream, "a", 1); });
     RequireInvalid([&] { Flush(&stream); });
     Require(stream.ios.base.state == 0);
-    buffer.vtable = nullptr;
+    buffer.base.vtable = nullptr;
     RequireInvalid([&] { Write(&stream, "a", 1); });
     Require(stream.ios.base.state == 0);
 
@@ -594,6 +717,7 @@ int main() {
     TestSentry();
     TestPut();
     TestWrite();
+    TestInsertBuffer();
     TestFlush();
     TestDestructors();
     TestGuestVtables();

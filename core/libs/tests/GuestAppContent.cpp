@@ -10,8 +10,10 @@
 #include <filesystem>
 #include <fstream>
 #include <array>
+#include <atomic>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #ifndef _WIN32
 #include <sys/mman.h>
 #endif
@@ -24,6 +26,41 @@ static constexpr int ErrorBusy = static_cast<int>(0x80D90003);
 static constexpr int ErrorNotMounted = static_cast<int>(0x80D90004);
 static constexpr int ErrorGetStoreCountry = static_cast<int>(0x80D91000);
 static void Require(bool value) { if (!value) std::abort(); }
+
+static void QuerySpaceWhileFilesChange(const AppContentMountPoint& mount, const std::filesystem::path& directory) {
+    std::filesystem::create_directories(directory / "kept");
+    { std::ofstream file(directory / "kept" / "data.bin"); file << std::string(64 * 1024, 'k'); }
+    std::atomic<bool> stop = false;
+    std::atomic<unsigned> rounds = 0;
+    std::thread writer([&] {
+        while (!stop) {
+            for (int index = 0; index < 8; ++index) {
+                const auto folder = directory / ("part" + std::to_string(index));
+                std::error_code error;
+                std::filesystem::create_directory(folder, error);
+                { std::ofstream file(folder / "chunk.tmp"); file << "chunk"; }
+                { std::ofstream file(directory / ("chunk" + std::to_string(index))); file << "chunk"; }
+                std::filesystem::remove(directory / ("chunk" + std::to_string(index)), error);
+                std::filesystem::create_directory(directory / ("chunk" + std::to_string(index)), error);
+                std::filesystem::remove(directory / ("chunk" + std::to_string(index)), error);
+                std::filesystem::remove(folder / "chunk.tmp", error);
+                std::filesystem::remove(folder, error);
+            }
+            ++rounds;
+        }
+    });
+    while (rounds == 0) std::this_thread::yield();
+    const unsigned firstRound = rounds;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    for (unsigned queries = 0; queries < 20 || rounds < firstRound + 10 || std::chrono::steady_clock::now() < deadline; ++queries) {
+        std::size_t available = 0;
+        Require(sceAppContentDownloadDataGetAvailableSpaceKb(&mount, &available) == 0);
+        Require(available <= 2048 - 64 && available >= 2048 - 64 - 16);
+    }
+    stop = true;
+    writer.join();
+    Require(sceAppContentDownloadDataFormat(&mount) == 0);
+}
 
 int main() {
     static std::array<std::byte, 64> process{};
@@ -86,12 +123,6 @@ int main() {
     Require(std::filesystem::create_directory(directory));
     std::filesystem::current_path(directory);
     std::filesystem::create_directories("app0/sce_sys");
-    {
-        std::ofstream param("app0/sce_sys/param.json", std::ios::binary);
-        param << R"({"titleId":"PPSA00000","localizedParameters":{"en-US":{"titleName":"Example"}},"downloadDataSize":0,)"
-              R"("userDefinedParam1":23566,"userDefinedParam2":-7,"userDefinedParam3":0,"userDefinedParam4":2147483647})";
-        Require(static_cast<bool>(param));
-    }
     AppContentInitParam init{};
     AppContentBootParam boot{};
     Require(sceAppContentInitialize(nullptr, &boot) == ErrorParameter);
@@ -139,6 +170,25 @@ int main() {
         }
         return false;
     };
+    int32_t userParam = 0x5a5a5a5a;
+    Require(sceAppContentAppParamGetInt(1, nullptr) == ErrorParameter);
+    for (uint32_t id = 1; id <= 4; ++id) {
+        errno = EBUSY;
+        Require(sceAppContentAppParamGetInt(id, &userParam) == ErrorNotFound);
+        Require(userParam == 0x5a5a5a5a && errno == EBUSY);
+    }
+    int32_t sku = 0;
+    Require(sceAppContentAppParamGetInt(0, &sku) == 0 && sku == 3);
+    std::ofstream("app0/sce_sys/param.json") << "{";
+    Require(reachesService([&] { sceAppContentAppParamGetInt(1, &userParam); }));
+    Require(userParam == 0x5a5a5a5a);
+    {
+        std::ofstream param("app0/sce_sys/param.json", std::ios::binary);
+        param << R"({"titleId":"PPSA00000","localizedParameters":{"en-US":{"titleName":"Example"}},"downloadDataSize":0,)"
+              R"("userDefinedParam1":23566,"userDefinedParam2":-7,"userDefinedParam3":0,"userDefinedParam4":2147483647})";
+        Require(static_cast<bool>(param));
+    }
+    Require(sceAppContentAppParamGetInt(1, &userParam) == 0 && userParam == 23566);
     Require(sceAppContentAppParamGetString(0, nullptr, sizeof(appParam)) == ErrorParameter);
     Require(reachesService([&] { sceAppContentAppParamGetString(0, appParam, sizeof(appParam)); }));
     size_t blockSize = 12345;
@@ -219,6 +269,7 @@ int main() {
     Require(sceAppContentDownload2Expand(1024 * 1024) == 0);
     Require(sceAppContentDownloadDataGetAvailableSpaceKb(&download2Mount, &download2Space) == 0);
     Require(download2Space == 2048);
+    QuerySpaceWhileFilesChange(download2Mount, download2Data);
     AppContentMountPoint download1Mount{};
     std::memcpy(download1Mount.data, "/download1", 11);
     const auto download1Data = ResolvePath_nid_no_patch("/download1");
@@ -257,9 +308,14 @@ int main() {
     Require(sceAppContentDownloadDataGetAvailableSpaceKb(&download, &availableKb) == 0);
     Require(availableKb == 2047);
     Require(std::filesystem::exists(downloadData / "preserve.bin"));
-    Require(reachesService([&] { sceAppContentDownload0Shrink(1); }));
+    Require(reachesService([&] { sceAppContentDownload0Shrink(0); }));
+    Require(sceAppContentDownload0Shrink(3) == 0);
     Require(sceAppContentDownloadDataGetAvailableSpaceKb(&download, &availableKb) == 0);
     Require(availableKb == 2047);
+    Require(sceAppContentDownload0Shrink(1) == 0);
+    Require(sceAppContentDownloadDataGetAvailableSpaceKb(&download, &availableKb) == 0);
+    Require(availableKb == 1023);
+    Require(std::filesystem::exists(downloadData / "preserve.bin"));
 
     const int32_t expectedParams[] = {3, 23566, -7, 0, 2147483647};
     for (uint32_t id = 0; id < 5; ++id) {

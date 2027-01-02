@@ -6,6 +6,8 @@
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "Recompiler.hpp"
 #include "VulkanTestDevice.hpp"
+#include <spirv/unified1/GLSL.std.450.h>
+#include <spirv/unified1/spirv.hpp>
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -130,6 +132,30 @@ struct Write {
 };
 
 constexpr std::array<Write, 2> StoreWrites{{{0u, 0xfu}, {1u, 0x5u}}};
+
+struct StoreOp {
+    const char* name;
+    std::uint32_t elements;
+    std::uint32_t full;
+    std::uint32_t partial;
+};
+
+constexpr std::array<StoreOp, 3> StoreOps{{
+    {"image_store", 1u, 0xf0201f08u, 0xf0201508u},
+    {"image_store_by2", 2u, 0xf1480308u, 0xf1480308u},
+    {"image_store_by4", 4u, 0xf14c0f08u, 0xf14c0f08u},
+}};
+
+bool Stores(const StoreOp& op, const Format& format) {
+    return op.elements == 1u || (format.bits < 32u && op.elements * format.bits <= 32u);
+}
+
+bool RoundsToEven(std::span<const std::uint32_t> words) {
+    for (std::size_t at = 5; at < words.size() && (words[at] >> 16u) != 0u; at += words[at] >> 16u) {
+        if ((words[at] & 0xffffu) == spv::OpExtInst && words[at + 4u] == GLSLstd450RoundEven) return true;
+    }
+    return false;
+}
 
 std::string Hex(std::uint32_t value) {
     char text[16];
@@ -264,18 +290,21 @@ std::array<std::uint32_t, 4> VertexBufferDescriptor(const void* data, std::uint3
     return {static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu) | (stride << 16u), count, 0x01016facu};
 }
 
-std::vector<std::uint32_t> CasePixelCode(std::uint32_t value) {
-    return {0x7e3c0f00u, 0x7e3e0f01u, 0x7e2802ffu, value, 0x7e2a02ffu, value, 0x7e2c02ffu, value, 0x7e2e02ffu, value, 0xf0201f08u, 0x0001141eu, 0x7e0e02f2u, 0xf800180fu, 0x07070707u, 0xbf810000u};
+std::vector<std::uint32_t> CasePixelCode(const StoreOp& op, std::uint32_t value) {
+    return {0x7e3c0f00u, 0x7e3e0f01u, 0x7e2802ffu, value, 0x7e2a02ffu, value, 0x7e2c02ffu, value, 0x7e2e02ffu, value, op.full, 0x0001141eu, 0x7e0e02f2u, 0xf800180fu, 0x07070707u, 0xbf810000u};
 }
 
-void StoreCase(AgcDriver::VulkanDevice& device, std::uint8_t* texels, const Case& entry) {
+void StoreCase(AgcDriver::VulkanDevice& device, std::uint8_t* texels, const StoreOp& op, const Case& entry) {
     Input.fill(entry.value);
     const auto initial = Initial();
     std::copy(initial.begin(), initial.end(), texels);
-    Dispatch(device, texels, StoreCode, entry.format.format, IdentitySwizzle, BufferDescriptor(Input.data(), static_cast<std::uint32_t>(Input.size() * 4u)));
+    alignas(256) auto code = StoreCode;
+    std::replace(code.begin(), code.end(), StoreOps[0].full, op.full);
+    std::replace(code.begin(), code.end(), StoreOps[0].partial, op.partial);
+    Dispatch(device, texels, code, entry.format.format, IdentitySwizzle, BufferDescriptor(Input.data(), static_cast<std::uint32_t>(Input.size() * 4u)));
 }
 
-void DrawCase(AgcDriver::VulkanDevice& device, std::uint8_t* texels, const Case& entry) {
+void DrawCase(AgcDriver::VulkanDevice& device, std::uint8_t* texels, const StoreOp& op, const Case& entry) {
     static const std::vector<std::array<float, 4>> triangles{
         {-1.0f, -1.0f, 0.5f, 1.0f}, {1.0f, -1.0f, 0.5f, 1.0f}, {-1.0f, 1.0f, 0.5f, 1.0f},
         {1.0f, -1.0f, 0.5f, 1.0f}, {1.0f, 1.0f, 0.5f, 1.0f}, {-1.0f, 1.0f, 0.5f, 1.0f},
@@ -308,7 +337,7 @@ void DrawCase(AgcDriver::VulkanDevice& device, std::uint8_t* texels, const Case&
     std::vector<std::uint32_t> pixelUserData(16, 0u);
     const auto texture = TextureDescriptor(texels, entry.format.format, IdentitySwizzle);
     std::copy(texture.begin(), texture.end(), pixelUserData.begin() + 4);
-    const auto code = CasePixelCode(entry.value);
+    const auto code = CasePixelCode(op, entry.value);
     const std::span<const std::uint32_t> words(code);
     const std::array<ShaderRecompiler::MemoryRegion, 1> pixelMemory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(words)}}};
     ShaderRecompiler::RecompileRequest fragment{
@@ -320,6 +349,7 @@ void DrawCase(AgcDriver::VulkanDevice& device, std::uint8_t* texels, const Case&
     fragment.useCache = false;
     const auto pixelResult = ShaderRecompiler::Recompile(fragment);
     Require(pixelResult.registrationModule == target.registrationModules, std::string("image store unorm rounding: the pixel shader was ") + (target.registrationModules ? "not " : "") + "emitted in registration form");
+    Require(RoundsToEven(pixelResult.spirv.Words()), std::string(op.name) + ": the pixel shader stores a normalized texel without rounding it to nearest even");
     const std::array<AgcDriver::Graphics::CompiledShader, 2> shaders{{
         {ShaderStage::Vertex, &vertexResult, 0},
         {ShaderStage::Fragment, &pixelResult, PixelPushOffset(vertexPush, target)}
@@ -349,7 +379,7 @@ void DrawCase(AgcDriver::VulkanDevice& device, std::uint8_t* texels, const Case&
     device.WaitIdle();
 }
 
-std::string CaseMismatch(const std::uint8_t* texels, const Case& entry, std::uint32_t rows, const std::string& shader) {
+std::string CaseMismatch(const std::uint8_t* texels, const StoreOp& op, const Case& entry, std::uint32_t rows, const std::string& shader) {
     const auto initial = Initial();
     const auto bytes = entry.format.bits / 8u;
     for (std::uint32_t y = 0; y < Height; ++y) {
@@ -359,7 +389,7 @@ std::string CaseMismatch(const std::uint8_t* texels, const Case& entry, std::uin
             std::uint32_t wanted = entry.expected;
             std::memcpy(&actual, texels + offset, bytes);
             if (y >= rows) std::memcpy(&wanted, initial.data() + offset, bytes);
-            if (actual != wanted) return std::string("image_store of ") + entry.format.name + " value " + Hex(entry.value) + " (" + shader + "): texel (" + std::to_string(x) + ", " + std::to_string(y) + ") is " + Hex(actual) + ", expected " + Hex(wanted);
+            if (actual != wanted) return std::string(op.name) + " of " + entry.format.name + " value " + Hex(entry.value) + " (" + shader + "): texel (" + std::to_string(x) + ", " + std::to_string(y) + ") is " + Hex(actual) + ", expected " + Hex(wanted);
         }
     }
     return {};
@@ -395,13 +425,16 @@ int main() {
         }
         const std::string pixelShader = device->Target().registrationModules ? "pixel shader, registration module" : "pixel shader, specialized module";
         std::string failures;
-        for (const auto& entry : Cases) {
-            StoreCase(*device, texels, entry);
-            const auto compute = CaseMismatch(texels, entry, 2u, "compute shader, specialized module");
-            DrawCase(*device, texels, entry);
-            const auto pixel = CaseMismatch(texels, entry, Height, pixelShader);
-            for (const auto& failure : {compute, pixel}) {
-                if (!failure.empty()) failures += (failures.empty() ? "" : "\n") + failure;
+        for (const auto& op : StoreOps) {
+            for (const auto& entry : Cases) {
+                if (!Stores(op, entry.format)) continue;
+                StoreCase(*device, texels, op, entry);
+                const auto compute = CaseMismatch(texels, op, entry, 2u, "compute shader, specialized module");
+                DrawCase(*device, texels, op, entry);
+                const auto pixel = CaseMismatch(texels, op, entry, Height, pixelShader);
+                for (const auto& failure : {compute, pixel}) {
+                    if (!failure.empty()) failures += (failures.empty() ? "" : "\n") + failure;
+                }
             }
         }
         Require(failures.empty(), failures);
