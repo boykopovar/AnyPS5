@@ -1,4 +1,5 @@
 import argparse
+import ast
 import contextlib
 import errno
 import bisect
@@ -34,6 +35,7 @@ READER_TOKENS = {
     "configured": ("configured", "PipelineSwitch"),
     "SwitchOn": ("SwitchOn",),
     "environ.get": ("environ.get",),
+    "environ.subscript": ("os.environ",),
     "environmentCount": ("environmentCount",),
     "EnvironmentNumber": ("EnvironmentNumber",),
     "GetEnvironmentVariableA": ("GetEnvironmentVariableA",),
@@ -95,6 +97,7 @@ def forms(prefixes=PREFIXES):
         ("MebibytesFromEnvironment", re.compile(r'\bMebibytesFromEnvironment\(\s*"(?P<name>' + name + r')"'
                                                 r'\s*,\s*(?:(?P<default>[+-]?' + INTEGER + r')[uUlL]*\s*(?=[,)]))?')),
         ("environ.get", re.compile(r'\benviron\.get\(\s*(?P<quote>["\'])(?P<name>' + name + r')(?P=quote)')),
+        ("environ.subscript", re.compile(r'\bos\.environ\s*\[\s*(?P<quote>["\'])(?P<name>' + name + r')(?P=quote)\s*\]')),
         ("EnvironmentPath", re.compile(r'\bEnvironmentPath\(\s*L"(?P<name>' + name + r')"\s*,\s*"(?P=name)"\s*\)')),
         ("ReadVariable", re.compile(r'\bReadVariable\(\s*"(?P<name>' + name + r')"(?=\s*,)')),
         ("CapturedEnvironmentEntry", re.compile(r'[A-Za-z_]\w*(?:\s*\[\s*[^\]]*\s*\])?\s*\.first\s*==\s*'
@@ -404,6 +407,22 @@ def cpp_reads(text):
 def python_reads(text):
     offsets = [0] + [index + 1 for index, char in enumerate(text) if char == "\n"]
     result = list(text)
+    tree = ast.parse(text)
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Subscript) or not isinstance(node.ctx, (ast.Store, ast.Del)):
+            continue
+        base = node.value
+        if not isinstance(base, ast.Attribute) or base.attr != "environ" or not isinstance(base.value, ast.Name) or base.value.id != "os":
+            continue
+        start_line = offsets[node.lineno - 1]
+        end_line = offsets[node.end_lineno - 1]
+        start_end = text.find("\n", start_line)
+        end_end = text.find("\n", end_line)
+        start_end = len(text) if start_end < 0 else start_end
+        end_end = len(text) if end_end < 0 else end_end
+        start = start_line + len(text[start_line:start_end].encode("utf-8")[:node.col_offset].decode("utf-8"))
+        end = end_line + len(text[end_line:end_end].encode("utf-8")[:node.end_col_offset].decode("utf-8"))
+        result[start:end] = " " * (end - start)
     for token in tokenize.generate_tokens(io.StringIO(text).readline):
         if token.type == tokenize.COMMENT:
             start = offsets[token.start[0] - 1] + token.start[1]

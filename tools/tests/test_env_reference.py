@@ -334,6 +334,28 @@ class EnvReferenceTests(unittest.TestCase):
         self.assertEqual({name: [site[:3] for site in sites] for name, sites in found.items()},
                          {"ANYPS5_SINGLE": [(source.as_posix(), 1, "string")]})
 
+    def test_python_environ_subscripts_count_reads_but_not_writes_or_deletes(self):
+        root = self.fixture()
+        (root / "tools").mkdir()
+        source = root / "tools" / "indexed.py"
+        source.write_text('value = os.environ["APS5_IN"]\n'
+                          'os.environ["ANYPS5_OUT"] = "value"\n'
+                          'del os.environ["APS5_OLD"]\n'
+                          'other = os.environ[name]\n'
+                          'mapping = {"APS5_DICTIONARY_KEY": "value"}\n', encoding="utf-8")
+        found = env_reference.reads([root / "tools"])
+        self.assertEqual(found, {"APS5_IN": [(source.as_posix(), 1, "string", "")]})
+
+    def test_python_environ_subscripts_accept_both_quote_styles(self):
+        root = self.fixture()
+        (root / "tools").mkdir()
+        source = root / "tools" / "quotes.py"
+        source.write_text("single = os.environ [ 'ANYPS5_SINGLE' ]\n"
+                          'double = os.environ["APS5_DOUBLE"]\n', encoding="utf-8")
+        found = env_reference.reads([root / "tools"])
+        self.assertEqual(found, {"ANYPS5_SINGLE": [(source.as_posix(), 1, "string", "")],
+                                 "APS5_DOUBLE": [(source.as_posix(), 2, "string", "")]})
+
     def test_tool_fixtures_are_skipped_for_relative_and_absolute_roots(self):
         root = self.fixture()
         (root / "tools" / "tests").mkdir(parents=True)
