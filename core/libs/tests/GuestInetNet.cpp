@@ -68,6 +68,19 @@ int main() {
     std::uint8_t loopback[16] = {};
     loopback[15] = 1;
     ExpectNtop(Inet6, loopback, 128, 64, "::1/128");
+    const std::uint8_t disjointEqual[16] = {0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1};
+    ExpectNtop(Inet6, disjointEqual, 128, 64, "::1:0:1:0:0:1/128");
+    ExpectNtop(Inet6, disjointEqual, 112, 64, "::1:0:1:0:0/112");
+    const std::uint8_t disjointSingles[16] = {0, 0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0};
+    ExpectNtop(Inet6, disjointSingles, 128, 64, "::1:0:2:0:3:0/128");
+    const std::uint8_t leadingSingle[16] = {0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 4, 0, 5};
+    ExpectNtop(Inet6, leadingSingle, 128, 64, "::1:0:2:0:3:4:5/128");
+    const std::uint8_t trailingLonger[16] = {0, 0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0};
+    ExpectNtop(Inet6, trailingLonger, 128, 64, "0:0:1:0:2::/128");
+    const std::uint8_t trailingEqual[16] = {0, 1, 0, 0, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 0};
+    ExpectNtop(Inet6, trailingEqual, 128, 64, "1::2:0:3:0:0/128");
+    const std::uint8_t equalPairs[16] = {0, 0, 0, 1, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 3};
+    ExpectNtop(Inet6, equalPairs, 128, 64, "0:1::2:0:0:3/128");
 
     ExpectPton(Inet, "192.5.5.240/28", netmask, 4, 28);
     const std::uint8_t ten[1] = {10};
