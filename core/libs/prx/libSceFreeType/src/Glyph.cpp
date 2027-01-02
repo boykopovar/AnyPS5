@@ -23,7 +23,7 @@
 #include "prx/libc/include/GuestArena.hpp"
 
 #include FT_GLYPH_H
-#include FT_STROKER_H
+#include FT_OUTLINE_H
 
 #include <algorithm>
 #include <bit>
@@ -304,6 +304,41 @@ template <typename TOperation> FT_Error Replace(GuestGlyphRec** glyph, bool dest
     return error;
 }
 
+FT_Error StrokeOutline(FT_Glyph* native, bool destroy, GlyphStroke& stroke, const char* function) {
+    if (!native || !*native || (*native)->format != FT_GLYPH_FORMAT_OUTLINE) return FT_Err_Invalid_Argument;
+    FT_Glyph copy = nullptr;
+    if (const FT_Error error = FT_Glyph_Copy(*native, &copy)) return error;
+    std::unique_ptr<FT_GlyphRec, decltype(&FT_Done_Glyph)> owner(copy, &FT_Done_Glyph);
+    auto& outline = reinterpret_cast<FT_OutlineGlyph>(copy)->outline;
+    std::vector<GuestVector> points(outline.n_points);
+    for (std::size_t index = 0; index < points.size(); ++index) points[index] = {outline.points[index].x, outline.points[index].y};
+    const auto guestOutline = [&](std::uint16_t contourCount, std::uint16_t pointCount) {
+        return GuestOutline{contourCount, pointCount, points.data(), reinterpret_cast<unsigned char*>(outline.tags),
+                            reinterpret_cast<std::uint16_t*>(outline.contours), outline.flags};
+    };
+    GuestOutline source = guestOutline(Count<std::uint16_t>(outline.n_contours, function), Count<std::uint16_t>(outline.n_points, function));
+    std::uint32_t pointCount = 0;
+    std::uint32_t contourCount = 0;
+    FT_Error error = stroke.Parse(source, pointCount, contourCount);
+    if (!error) {
+        FT_Outline_Done(copy->library, &outline);
+        error = FT_Outline_New(copy->library, Count<std::uint16_t>(pointCount, function), Count<std::uint16_t>(contourCount, function), &outline);
+    }
+    if (error) {
+        if (!destroy) *native = nullptr;
+        return error;
+    }
+    points.assign(pointCount, {});
+    GuestOutline target = guestOutline(0, 0);
+    stroke.Export(target);
+    for (std::size_t index = 0; index < points.size(); ++index) {
+        outline.points[index] = {Count<FT_Pos>(points[index].x, function), Count<FT_Pos>(points[index].y, function)};
+    }
+    if (destroy) FT_Done_Glyph(*native);
+    *native = owner.release();
+    return 0;
+}
+
 }
 
 int FreeType::FreeTypeNewGlyph_nid_no_patch(GuestLibrary* library, std::uint32_t format, GuestGlyphRec** target) {
@@ -551,15 +586,8 @@ extern "C" int FreeType::FreeTypeGlyphMutationTransformHost_nid_no_patch(GuestGl
     return error;
 }
 
-extern "C" int FreeType::FreeTypeGlyphMutationStrokeHost_nid_no_patch(GuestGlyphRec** glyph, void* stroker, std::uint8_t destroy, const char* function) {
+extern "C" int FreeType::FreeTypeGlyphMutationStrokeHost_nid_no_patch(GuestGlyphRec** glyph, GlyphStroke& stroke, std::uint8_t destroy, const char* function) {
     return Replace(glyph, destroy != 0, function, [&](FT_Glyph* native, FT_Bool nativeDestroy) {
-        return FT_Glyph_Stroke(native, static_cast<FT_Stroker>(FreeTypeHostStroker_nid_no_patch(stroker)), nativeDestroy);
-    });
-}
-
-extern "C" int FreeType::FreeTypeGlyphMutationStrokeBorderHost_nid_no_patch(GuestGlyphRec** glyph, void* stroker, std::uint8_t inside,
-                                                               std::uint8_t destroy, const char* function) {
-    return Replace(glyph, destroy != 0, function, [&](FT_Glyph* native, FT_Bool nativeDestroy) {
-        return FT_Glyph_StrokeBorder(native, static_cast<FT_Stroker>(FreeTypeHostStroker_nid_no_patch(stroker)), static_cast<FT_Bool>(inside), nativeDestroy);
+        return StrokeOutline(native, nativeDestroy != 0, stroke, function);
     });
 }

@@ -1,0 +1,6 @@
+# libSceFreeTypeOt
+
+## add Functional
+
+- [FT_Stroker_New, FT_Stroker_Set and the other FT_Stroker exports](../../../core/libs/prx/libSceFreeTypeOt/src/Stroker.cpp) (libSceFreeTypeOt) - the console prototypes are unverified and no stroke was measured on a console. They follow 2.4.11 [ftstroke.c](https://github.com/freetype/freetype/blob/c6a66b49e64e9a21c013f23c867d238cf1aa98cb/src/base/ftstroke.c), the version `FT_Library_Version` reported on a console, with the `FT_LONG64` arithmetic. Handles belong to this module: one from libSceFreeType, which keeps bundled 2.15.0, is not accepted. A null pointer or unreadable array that 2.4.11 dereferences, and ending a subpath without a segment, call `GuestFault_nid_no_patch`. Signed 64-bit overflow throws.
+- [FT_Glyph_Stroke, FT_Glyph_StrokeBorder](../../../core/libs/prx/libSceFreeTypeOt/src/Stroker.cpp) (libSceFreeTypeOt, NIDs `0rKmI1ZbMAc`, `BBRhYfYBDgU`) - stroke with the FreeType 2.4.11 stroker of this module; the glyph copy and its ownership stay with libSceFreeType's [Glyph.cpp](../../../core/libs/prx/libSceFreeType/src/Glyph.cpp). Console prototypes and errors are unverified. A null stroker returns `Invalid_Argument`; a stroke above 65535 points throws.
