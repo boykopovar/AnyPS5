@@ -245,14 +245,7 @@ void TestPolicyInMetadata() {
         const auto document = Html::ParseDocument(u"<meta http-equiv='" + std::u16string(name) + u"' content=\"base-uri 'none'\"><base href=http://base.example/>", false);
         return Is(Dom::CompleteUrl(*document, relative, false), "http://base.example/a");
     };
-    Require(complete(u"content&#13;security&#13;policy") && complete(u"Content-Security-Policy-Report-Only"));
-    bool isStopped = false;
-    try {
-        complete(u"Content-Security-Policy");
-    } catch (const std::runtime_error&) {
-        isStopped = true;
-    }
-    Require(isStopped);
+    Require(complete(u"content&#13;security&#13;policy") && complete(u"Content-Security-Policy-Report-Only") && !complete(u"Content-Security-Policy"));
 }
 
 void TestTemplateDocuments() {

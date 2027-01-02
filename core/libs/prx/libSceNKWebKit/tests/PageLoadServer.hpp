@@ -98,8 +98,10 @@ public:
         replies["/" + path] = std::move(list);
     }
 
+    void Release() { ++releases; }
+
     void SendRest() {
-        ++releases;
+        Release();
         std::this_thread::sleep_for(200ms);
     }
 
@@ -122,13 +124,18 @@ private:
 
     void Answer(Socket client) {
         const auto release = releases.load();
+        journal.Add("server: connection");
         std::string request;
         char buffer[4096];
         while (request.find("\r\n\r\n") == std::string::npos) {
             const auto received = recv(client, buffer, sizeof(buffer), 0);
-            if (received <= 0 || (request.empty() && buffer[0] == kTlsHandshake)) return CloseSocket(client);
+            if (received <= 0 || (request.empty() && buffer[0] == kTlsHandshake)) {
+                journal.Add("server: no request, recv " + std::to_string(received));
+                return CloseSocket(client);
+            }
             request.append(buffer, static_cast<std::size_t>(received));
         }
+        journal.Add("server: " + request.substr(0, request.find("\r\n")));
         const auto reply = Next(std::move(request));
 #ifdef MSG_NOSIGNAL
         constexpr int flags = MSG_NOSIGNAL;
@@ -146,6 +153,7 @@ private:
             --waitingAnswers;
         }
         CloseSocket(client);
+        journal.Add("server: closed");
     }
 
     Reply Next(std::string request) {
@@ -202,7 +210,7 @@ struct NetworkScene : Scene {
         while (!isReached()) {
             if (std::chrono::steady_clock::now() > end) ExpectText(events, *parts.begin(), __LINE__);
             RunUntilIdle();
-            std::this_thread::sleep_for(1ms);
+            std::this_thread::yield();
         }
         RunUntilIdle();
     }
@@ -221,7 +229,7 @@ struct NetworkScene : Scene {
         const auto end = std::chrono::steady_clock::now() + kLongestWait;
         while (std::chrono::steady_clock::now() < end) {
             if (auto reason = Stopped(&RunUntilIdle); reason != "no error") return reason;
-            std::this_thread::sleep_for(1ms);
+            std::this_thread::yield();
         }
         return "no stop";
     }

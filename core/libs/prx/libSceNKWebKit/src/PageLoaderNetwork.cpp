@@ -162,6 +162,7 @@ constexpr const char* kPageLoad = "NKWebKit page load";
 constexpr int kMaximumRedirects = 20;
 constexpr std::int64_t kDefaultExpectedLength = 16384;
 constexpr double kMaximumProgressBeforeLayout = 0.5;
+constexpr double kMaximumProgress = 0.9;
 constexpr std::chrono::milliseconds kProgressNoticeInterval{200};
 constexpr double kDefaultTimeout = 60;
 constexpr double kLongestTimeout = 1e9;
@@ -214,11 +215,6 @@ bool HasSignIn(const WtfAbi::URL& url) {
     return !TextOf(_ZNK3WTF3URL4userEv(&url)).empty() || !TextOf(_ZNK3WTF3URL8passwordEv(&url)).empty();
 }
 
-std::chrono::seconds Timeout() {
-    const double seconds = _ZN7WebCore19ResourceRequestBase22defaultTimeoutIntervalEv();
-    return std::chrono::seconds(static_cast<std::int64_t>(std::ceil(seconds > 0 ? std::min(seconds, kLongestTimeout) : kDefaultTimeout)));
-}
-
 std::string TargetOf(DocumentLoad& load, const std::string& location) {
     const auto target = ParseURL(EncodeUtf8(Latin1Text(location)), ParseURL(load.requestURL).url);
     load.hasSignIn = load.hasSignIn || HasSignIn(target.url);
@@ -229,26 +225,46 @@ std::string TargetOf(DocumentLoad& load, const std::string& location) {
 
 }  // namespace
 
-void LoadProgress::Expect(std::int64_t length) {
-    expected = length < 0 ? kDefaultExpectedLength : length;
-    total = expected;
+void LoadProgress::Expect(Item item, std::int64_t length) {
+    const auto expected = length < 0 ? kDefaultExpectedLength : length;
+    parts[item] = {expected, 0};
+    total += expected;
 }
 
-std::optional<double> LoadProgress::Receive(std::size_t length) {
+void LoadProgress::ContinueFrom(const LoadProgress& previous, bool isFirstLayoutAhead) {
+    *this = previous;
+    parts.clear();
+    requests = 0;
+    isFirstLayoutDone = isFirstLayoutAhead;
+}
+
+void LoadProgress::Complete(Item item) {
+    const auto part = parts.extract(item);
+    if (part) total += part.mapped().received - part.mapped().expected;
+}
+
+std::optional<double> LoadProgress::Receive(Item item, std::size_t length) {
     const auto count = static_cast<std::int64_t>(length);
-    const auto receivedBefore = std::exchange(received, received + count);
-    if (received > expected) {
-        total += received * 2 - expected;
-        expected = received * 2;
+    auto& part = parts[item];
+    part.received += count;
+    if (part.received > part.expected) {
+        total += part.received * 2 - part.expected;
+        part.expected = part.received * 2;
     }
-    const auto remaining = total - receivedBefore;
-    const double part = remaining > 0 ? static_cast<double>(count) / static_cast<double>(remaining) : 1.0;
-    value = std::min(value + (kMaximumProgressBeforeLayout - value) * part, kMaximumProgressBeforeLayout);
+    const auto remaining = total + requests * kDefaultExpectedLength - std::exchange(received, received + count);
+    const double share = remaining > 0 ? static_cast<double>(count) / static_cast<double>(remaining) : 1.0;
+    const double maximum = isFirstLayoutDone ? kMaximumProgress : kMaximumProgressBeforeLayout;
+    value = std::min(value + (maximum - value) * share, maximum);
 
     const auto now = std::chrono::steady_clock::now();
     if (lastNotice && now - *lastNotice < kProgressNoticeInterval) return std::nullopt;
     lastNotice = now;
     return value;
+}
+
+std::chrono::seconds PageLoader::networkTimeout() {
+    const double seconds = _ZN7WebCore19ResourceRequestBase22defaultTimeoutIntervalEv();
+    return std::chrono::seconds(static_cast<std::int64_t>(std::ceil(seconds > 0 ? std::min(seconds, kLongestTimeout) : kDefaultTimeout)));
 }
 
 void PageLoader::networkStartTransfer(const Load& load) {
@@ -279,7 +295,7 @@ void PageLoader::networkStartTransfer(const Load& load) {
         forward([&error](PageLoader& loader, const Load& current) { loader.networkFinishTransfer(current, std::move(error)); });
     };
     load->hasSignIn = load->hasSignIn || HasSignIn(address.url);
-    load->transfer = std::make_unique<NetworkTransfer>(NetworkRequest{WithoutSignIn(address.text), HeadersFor(page, *load, address.url), Timeout()}, std::move(client));
+    load->transfer = std::make_unique<NetworkTransfer>(NetworkRequest{WithoutSignIn(address.text), HeadersFor(page, *load, address.url), networkTimeout()}, std::move(client));
 }
 
 void PageLoader::networkReceiveResponse(const Load& load, HttpResponse response) {
@@ -307,12 +323,12 @@ void PageLoader::networkReceiveResponse(const Load& load, HttpResponse response)
     postToWebPage([load, received = std::move(response)](PageLoader& loader) {
         load->response = received;
         load->mimeType = received.MimeType();
-        load->source.isComplete = false;
         load->source.encoding = received.Encoding();
         load->source.contentLanguage = received.ContentLanguage();
-        load->source.hasContentSecurityPolicy = !received.Header("content-security-policy").empty();
+        load->source.policy = Latin1Text(received.Header("content-security-policy"));
+        load->source.reportOnlyPolicy = Latin1Text(received.Header("content-security-policy-report-only"));
         load->source.lastModified = EncodeUtf8(Latin1Text(received.Header("last-modified")));
-        load->progress.Expect(received.expectedLength);
+        load->progress.Expect(LoadProgress::kDocument, received.expectedLength);
         loader.webPageReceiveResponse(load);
     });
 }
@@ -377,41 +393,63 @@ void PageLoader::webPageReceivedRedirectPolicyDecision(const Load& load, bool us
 void PageLoader::webPageReceiveData(const Load& load, const std::vector<std::uint8_t>& bytes) {
     if (provisionalLoad != load && arrivingLoad != load) return;
     load->source.bytes.insert(load->source.bytes.end(), bytes.begin(), bytes.end());
-    if (const auto progress = load->progress.Receive(bytes.size())) post([value = *progress](PageLoader& loader) { loader.didChangeProgress(value); });
-    if (provisionalLoad == load) webPageCommitArrivingDocument(load);
+    if (load->files) load->progress.SetRequests(load->files->HeldBy());
+    if (const auto progress = load->progress.Receive(LoadProgress::kDocument, bytes.size())) post([value = *progress](PageLoader& loader) { loader.didChangeProgress(value); });
+    if (provisionalLoad == load) return webPageCommitArrivingDocument(load);
+    if (load->content->IsReading()) webPageReadArrivingDocument(load, false);
+}
+
+void PageLoader::webPageReadArrivingDocument(const Load& load, bool isComplete) {
+    try {
+        webPageTellWhatParsingFinds(load, load->content->Read(load->source.bytes, isComplete));
+    } catch (...) {
+        load->content->Break();
+        throw;
+    }
 }
 
 void PageLoader::webPageFinishTransfer(const Load& load, const std::optional<LoadError>& error) {
     if (provisionalLoad != load && arrivingLoad != load) return;
-    load->source.isComplete = !error;
+    load->progress.Complete(LoadProgress::kDocument);
     if (provisionalLoad == load) {
         if (error) return webPageEndProvisionalLoad(*error, true);
         webPageCommitArrivingDocument(load);
     }
-    if (arrivingLoad != load) return;
+    if (arrivingLoad != load || !load->content->IsReading()) return;
+    load->files->isReadEarly = ProgramWebKitVersion() == WebKitVersion::V616 && !error && !load->content->HoldsText();
+    if (!error) webPageReadArrivingDocument(load, true);
     arrivingLoad = nullptr;
-    webPageReadArrived(load);
     if (error) {
+        load->content->Break();
         load->hasLostData = true;
         load->isStillParsing = true;
-        webPageRestorePageScaleFactor(*load);
-        post(&PageLoader::didFinishProgress);
-        post([load, reason = *error](PageLoader& loader) { loader.didFailLoad(load, reason); });
+        webPageFindFiles(load);
+        load->files->documentError = *error;
+        webPageCheckFiles(load);
     } else {
         webPageFinishDocument(load);
     }
-    post([](PageLoader& loader) { loader.setNetworkRequestsInProgress(false); });
+    webPageTellNetworkRequests();
+}
+
+void PageLoader::webPageStopBrokenDocument() {
+    if (const auto shown = link->document; shown && std::exchange(shown->isStillParsing, false)) {
+        shown->content->Stop();
+        post([shown](PageLoader& loader) { loader.didFinishDocumentLoad(shown); });
+    }
 }
 
 void PageLoader::webPageCancelArrivingLoad() {
-    if (const auto shown = link->document; shown && std::exchange(shown->isStillParsing, false)) post([shown](PageLoader& loader) { loader.didFinishDocumentLoad(shown); });
+    webPageStopBrokenDocument();
     const auto load = std::exchange(arrivingLoad, nullptr);
-    if (!load) return;
+    if (!load) return webPageCancelFiles(link->document);
+    load->files->isFinished = true;
+    load->files->Close();
     load->transfer = nullptr;
     load->hasLostData = true;
-    webPageReadArrived(load);
+    load->content->Stop();
     post([load](PageLoader& loader) { loader.didFinishDocumentLoad(load); });
-    post([](PageLoader& loader) { loader.setNetworkRequestsInProgress(false); });
+    webPageTellNetworkRequests();
     webPageRestorePageScaleFactor(*load);
     post(&PageLoader::didFinishProgress);
     post([load](PageLoader& loader) { loader.didFailLoad(load, CancelledError()); });
@@ -420,31 +458,9 @@ void PageLoader::webPageCancelArrivingLoad() {
 void PageLoader::webPageCommitArrivingDocument(const Load& load) {
     if (!load->response.Header("refresh").empty()) Stop("a Refresh header");
     if (const auto encoding = load->response.ContentEncoding(); !encoding.empty() && !load->source.bytes.empty()) Stop("a body with the Content-Encoding \"" + encoding + "\"");
-    webPageReadSource(*load);
-    webPageCommitDocument(load);
+    const auto found = webPageCommitDocument(load, false).first;
     arrivingLoad = load;
-    load->isTitleArriving = load->content.isTitleOpen;
-    if (load->content.decoded.isReadAtEnd) return;
-    webPageTellWhatParsingFinds(load);
-    webPageTellTitle(load);
-}
-
-void PageLoader::webPageReadArrived(const Load& load) {
-    if (load->readLength != load->source.bytes.size()) webPageReadSource(*load);
-    else if (load->source.isComplete && load->content.document) CheckDocument(*load->content.document, load->settings, kPageLoad);
-    if (!load->source.isComplete && load->content.decoded.isReadAtEnd) return webPageDropHeldText(*load);
-    if (load->source.isMarkup) RequireEncoding(load->content.decoded, load->settings, kPageLoad);
-    load->isTitleArriving = false;
-    webPageTellWhatParsingFinds(load);
-    webPageTellTitle(load);
-}
-
-void PageLoader::webPageDropHeldText(DocumentLoad& load) const {
-    if (load.content.document) Dom::LeavePage(*load.content.document);
-    auto source = load.source;
-    source.bytes.clear();
-    load.content.document = ReadDocument(source, load.settings, load.pageSettings ? &load.pageSettings->Started() : nullptr, kPageLoad).document;
-    load.content.title.reset();
+    webPageTellWhatParsingFinds(load, found);
 }
 
 }  // namespace NKWebKit

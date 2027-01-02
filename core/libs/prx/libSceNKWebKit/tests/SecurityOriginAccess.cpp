@@ -3,9 +3,12 @@
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
 #include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
 
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <new>
 #include <optional>
 #include <stdexcept>
@@ -337,7 +340,18 @@ static void TestCanDisplay() {
     _ZN7WebCore14SecurityPolicy18setLocalLoadPolicyENS0_15LocalLoadPolicyE(NKWebKit::WebCoreAbi::AllowLocalLoadsForLocalOnly);
 
     auto file = Create("file", "", "", "/tmp/a");
-    Require(ThrowsNotImplemented([&] { CanDisplay(file, localFile); }));
+    const auto root = std::filesystem::temp_directory_path() / ("nkwebkit-origin-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    Require(std::filesystem::create_directory(root));
+    std::ofstream(root / "a") << "a";
+    std::ofstream(root / "b c") << "b";
+    AddPathAlias_nid_no_patch("/nkwebkit-origin", reinterpret_cast<const char*>(root.u8string().c_str()));
+    file->filePath = Make("/nkwebkit-origin/a");
+    Require(CanDisplay(file, MakeURL("file", "", "", "/nkwebkit-origin/a")));
+    Require(CanDisplay(file, MakeURL("file", "", "", "/nkwebkit-origin/b%20c")));
+    Require(!CanDisplay(file, MakeURL("file", "", "", "/nkwebkit-origin/missing")));
+    file->filePath = Make("/nkwebkit-origin/missing");
+    Require(!CanDisplay(file, MakeURL("file", "", "", "/nkwebkit-origin/a")));
+    std::filesystem::remove_all(root);
     Require(CanDisplay(file, remote));
 
     RegisterLocal("feed");

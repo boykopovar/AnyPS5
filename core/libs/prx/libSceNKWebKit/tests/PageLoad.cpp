@@ -638,6 +638,36 @@ settled active 'H/x%20y#part' prov - comm 'H/base' pend - title 'gone' prog 1.00
         scene.Turn();
         Require(ListText(scene.page) == "1/0 back 'H/3' '3' 'H/3'");
     }
+    {
+        Scene scene("page of a failed load that stops");
+        scene.ListenToNavigation(true);
+        scene.hooks[Policy] = [](Scene& at) { WKFramePolicyListenerUse(at.listener); WKPageStopLoading(at.page); };
+        scene.hooks[Fail] = [](Scene& failed) {
+            ListenToAlternateNavigation(failed);
+            LoadAlternate(failed, "<title>error</title><script>x()</script>", "https://example.test/error", "https://example.test/1");
+        };
+        scene.Load("<title>1</title>", "https://example.test/1");
+        Require(Stopped(&RunUntilIdle) == "NKWebKit page load: a document with the element script not implemented");
+        LoadAlternate(scene, "<title>2</title>", "https://example.test/2", "https://example.test/2");
+        scene.Turn();
+        Require(PageText(scene.page).starts_with("active 'H/2' prov - comm 'H/2' pend - title '2'"));
+        Require(ListText(scene.page) == "0/0 'H/2' '2' 'H/2'");
+    }
+    {
+        Scene scene("page of a failed load that is cancelled");
+        scene.ListenToNavigation(true);
+        scene.hooks[Policy] = [](Scene& at) { WKFramePolicyListenerUse(at.listener); WKPageStopLoading(at.page); };
+        scene.hooks[Fail] = [](Scene& failed) {
+            ListenToAlternateNavigation(failed);
+            LoadAlternate(failed, "<title>error</title>", "https://example.test/error", "https://example.test/1");
+            WKPageStopLoading(failed.page);
+        };
+        scene.Load("<title>1</title>", "https://example.test/1");
+        scene.Turn();
+        LoadAlternate(scene, "<title>2</title>", "https://example.test/2", "https://example.test/2");
+        scene.Turn();
+        Require(ListText(scene.page) == "0/0 -");
+    }
 }
 
 void TestBackForwardList() {
@@ -949,17 +979,17 @@ void TestTitles() {
     Require(Quoted(Owned(WKPageCopyTitle(scene.page))) == "'" + std::string(1000, 'x') + "'");
 }
 
+template <typename TLoad>
+std::string StoppedWhileShown(TLoad&& load) {
+    const auto stop = Stopped(load);
+    return stop == "no error" ? Stopped(&RunUntilIdle) : "a stop of the call: " + stop;
+}
+
 void TestDocumentsThatStop() {
     constexpr std::pair<const char*, const char*> documents[] = {
         {"<title>a</title><script>document.title='b'</script>", "the element script"},
-        {"<p>a<IMG src=x>", "the element img"},
-        {"<img srcset='x 1x'>", "the element img"},
-        {"<picture><source srcset=x><img></picture>", "the element img"},
-        {"<picture><source srcset=x><p><picture><source srcset=y></picture></p><img></picture>", "the element img"},
         {"<svg><script>x()</script></svg>", "the element script"},
         {"<script src='' onerror='x()'></script>", "the attribute onerror"},
-        {"<svg><image href=x /></svg>", "the element image"},
-        {"<svg><image href='#a'/></svg>", "the element image"},
         {"<svg><use xlink:href='x#a' /></svg>", "the element use"},
         {"<svg><feImage href=x /></svg>", "the element feImage"},
         {"<svg><feImage href='#'/></svg>", "the element feImage"},
@@ -979,6 +1009,7 @@ void TestDocumentsThatStop() {
         {"<svg xmlns:xlink=x><use xmlns:xlink='http://www.w3.org/1999/xlink'><set attributeName=xlink:href to='x#a'/></use></svg>", "the element set"},
         {"<svg><rect fill='url( \"x#a\")'/></svg>", "the style text url("},
         {"<svg><path clip-path='url(x#a)'/></svg>", "the style text url("},
+        {"<svg><path clip-path='\\75rl(x#a)'/></svg>", "the style text url("},
         {"<svg><path cursor='url(x#a)'/></svg>", "the style text url("},
         {"<svg><path filter='url(x#a)'/></svg>", "the style text url("},
         {"<svg><path marker-end='url(x#a)'/></svg>", "the style text url("},
@@ -990,14 +1021,16 @@ void TestDocumentsThatStop() {
         {"<svg><path><animate attributeName=fill from='url(x#a)'/></path></svg>", "the style text url("},
         {"<svg><path><animate attributeName=fill to='url(x#a)'/></path></svg>", "the style text url("},
         {"<svg><path><animate attributeName=fill values='red;url(x#a)'/></path></svg>", "the style text url("},
-        {"<svg><path mask='u\\72l(x#a)'/></svg>", "the style text \\"},
+        {"<svg><path><animate attributeName=mask values='/*;url(x#a)'/></path></svg>", "the style text url("},
+        {"<svg><path><animate attributeName=mask values='\\;url(x#a)'/></path></svg>", "the style text url("},
+        {"<svg><path><animate attributeName=cursor values='/*;url(x#a),auto'/></path></svg>", "the style text url("},
+        {"<svg><path><animate attributeName=mask values='\";url(x#a);\"'/></path></svg>", "the style text url("},
+        {"<svg><path><animate attributeName=mask values='&#x3000;url(x#a)'/></path></svg>", "the style text url("},
+        {"<svg><path><animate attributeName=cursor values='red;&#x2003;&#x2028;url(x#a),auto'/></path></svg>", "the style text url("},
+        {"<svg><feImage><animate attributeName=href values='#&#11;&#x3000;'/></feImage></svg>", "the element animate"},
+        {"<svg><path mask='u\\72l(x#a)'/></svg>", "the style text url("},
         {"<svg><path mask='image-set(\"x\" 1x)'/></svg>", "the style text image-set("},
-        {"<svg><path><animate attributeName=mask to='u\\72l(x#a)'/></path></svg>", "the style text \\"},
-        {"<link rel=stylesheet href=x>", "the element link"},
-        {"<link rel='alternate\nStyleSheet' type='text/css; a=b' href=x>", "the element link"},
-        {"<link rel=preload href=x as=image>", "the element link"},
-        {"<link rel=preload imagesrcset='x 1x' as=image>", "the element link"},
-        {"<link rel=prefetch href=x>", "the element link"},
+        {"<svg><path><animate attributeName=mask to='u\\72l(x#a)'/></path></svg>", "the style text url("},
         {"<iframe></iframe>", "the element iframe"},
         {"<frameset><frame></frameset>", "the element frame"},
         {"<object data=x></object>", "the element object"},
@@ -1011,43 +1044,18 @@ void TestDocumentsThatStop() {
         {"<audio><source src=x></audio>", "the element audio"},
         {"<video><track kind=metadata default src=x></video>", "the element track"},
         {"<audio><track><track kind='' default src='#a'></audio>", "the element track"},
-        {"<input type=IMAGE src=x>", "the element input"},
         {"<html manifest=x>", "the attribute manifest"},
         {"<body onload='x()'>", "the attribute onload"},
         {"<p onanything=x>", "the attribute onanything"},
-        {"<body background=x>", "the attribute background"},
-        {"<table background=x></table>", "the attribute background"},
-        {"<table><colgroup background=x></table>", "the attribute background"},
-        {"<table><col background=x></table>", "the attribute background"},
-        {"<table><thead background=x></table>", "the attribute background"},
-        {"<table><tbody background=x></table>", "the attribute background"},
-        {"<table><tfoot background=x></table>", "the attribute background"},
-        {"<table><tr background=x></table>", "the attribute background"},
-        {"<table><tr><td background=x></table>", "the attribute background"},
-        {"<table><tr><th background=x></table>", "the attribute background"},
         {"<meta http-equiv=Refresh content=0>", "the http-equiv refresh"},
-        {"<p style='background: URL(x)'>", "the style text url("},
-        {"<p style='background: url&#40;x)'>", "the style text url("},
-        {"<p style='a\\62'>", "the style text \\"},
-        {"<p style='background: image-set(x)'>", "the style text image-set("},
-        {"<style>@import 'x';</style>", "the style text @import"},
-        {"<style type=''>@import 'x';</style>", "the style text @import"},
-        {"<style type='Text&#15;css'>@import 'x';</style>", "the style text @import"},
-        {"<svg><style type='text/css'>@import 'x';</style></svg>", "the style text @import"},
-        {"<svg><style>a { fill: url(x) }</style></svg>", "the style text url("},
-        {"<style>@Font-Face { font-family: a; src: URL(#a) }</style>", "the style text url("},
         {"<p><meta http-equiv=refresh content='0;url=x'><frameset></frameset>", "the http-equiv refresh"},
-        {"<div><style>@import 'x';</style></div><frameset></frameset>", "the style text @import"},
-        {"<p><link rel=stylesheet href=x><frameset></frameset>", "the element link"},
         {"<b><p><audio src=x></audio></b> <frameset></frameset>", "the element audio"},
-        {"<p><svg><image href=x /></svg><frameset></frameset>", "the element image"},
-        {"<p><title>a</title></p> <frameset></frameset>", "a title that a frameset removes"},
     };
     for (const auto& [html, reason] : documents) {
         Scene scene(html);
-        ExpectEvents(Stopped([&] { scene.Load(html); }), "WKPageLoadHTMLString: a document with " + std::string(reason) + " not implemented", __LINE__);
+        ExpectEvents(StoppedWhileShown([&] { scene.Load(html); }), "NKWebKit page load: a document with " + std::string(reason) + " not implemented", __LINE__);
         scene.Turn();
-        RequireEvents(scene, "");
+        RequireEvents(scene, std::string(kLoadCall) + " wSec dSec\nstart\n. wNet dNet");
     }
     Scene scene("a frameset that replaces a body");
     scene.Load("<title>x</title><div><p><b> </b><title>y</title><meta name=a content=b><link rel=icon href=x><style>p { color: red }</style><video></video></div><frameset></frameset>");
@@ -1060,6 +1068,8 @@ void TestDocumentsThatNeedNothing() {
         "<svg viewBox='0 0 1 1'><use href='#a'/><rect id=a fill='url(#b)' style='fill: url( \"#b\" )'/><title>no</title></svg>",
         "<svg id='url(x#a)' class='url(x)'><path data-a='url(x)' d='url(x)' marker='url(x)' font-family='url(x)'/><title>url(x)</title></svg>",
         "<p fill='url(x#a)' mask='url(x)' to='url(x)'>a</p>",
+        "<p style='quotes: other(\"x\")'>a</p>",
+        "<style>@media print { a { fill: url(#b) } }</style>",
         "<svg><feImage/><feImage href='#a'/><feImage href='x#a'/><image href='' xlink:href=x /><image href=' '/><font-face-uri/></svg>",
         "<svg><use><set attributeName=href to='#a'/><animate attributeName=href values='#a; ; #b' dur=x /><set attributeName=xlink:href to='x#a'/><set attributeName=x to=x /></use></svg>",
         "<svg xmlns:xlink=x><use><set attributeName=xlink:href to='x#a'/></use></svg>",
@@ -1072,14 +1082,19 @@ void TestDocumentsThatNeedNothing() {
         "<picture><source srcset=x><p><img></p></picture><picture><source><source srcset=' '><img></picture>",
         "<link href=x><link rel=stylesheet><link rel=stylesheet href=' '><link rel=stylesheet disabled href=x><link rel=stylesheet type=text/plain href=x><link rel=stylesheet type='' href=x>",
         "<link rel=icon href=x><link rel='shortcut icon' href=x><link rel=canonical href=x><link rel=alternate href=x><link rel=dns-prefetch href=x>",
+        "<link rel=prefetch href=x><link rel=PREFETCH as=document href=x><link rel='prefetch icon' href=x>",
         "<script type=text/template><img src=x></script><script></script><noscript><img src=x></noscript>",
         "<template><img src=x><script>x()</script><p onclick=x><title>no</title></template>",
         "<svg><path d='\\' data-a='u\\72l(x)' font-family='\\61 image-set('/><text to=a>\\</text></svg><style>@font-face { src: local(a) }</style>",
+        "<style>/* @font-face */ a { fill: url(#a) } b { content: '@font-face'; mask: url( '#a' ) }</style>",
         "<video><track default src=x><track kind=Captions default src=x><track kind=forced default src=x><track kind=subtitles default src=x></video>",
         "<video><track kind=metadata src=x><track kind=metadata default src=' '><p><track kind=metadata default src=x></p></video><track kind=metadata default src=x>",
         "<object></object><embed><video></video><audio><p></audio><body background=''>",
         "<svg><style type='Text/css'>@import 'x';</style><style type='text&#15;css'>@import 'x';</style></svg>",
         "<style type=text/other>@import 'x';</style><p style='color: red' title='url(x)' none=onload>",
+        "<style>/* url(x) @import 'x'; image-set( */ a::before { content: 'url(x) @import'; color: \\72 ed }</style>",
+        "<style>a { b: url(#x) url( '#x' ) url(\\23 x) url(x y) url('x\n'); c: xurl(x) url image-set importurl(x) }</style>",
+        "<style>import 'x'; @media print { @important 'x'; }</style><p style='width: 50%\\9; content: \"\\201c\"'>",
         "<meta http-equiv=refresh><meta http-equiv=content-security-policy content=x><meta http-equiv=set-cookie content=x>",
         "<input><button></button><select><option>a</select><textarea></textarea>",
         "<form><input type=hidden><p></form>",
@@ -1109,19 +1124,27 @@ void TestNeedsThatDifferByVersion() {
         {"<div shadowrootmode=open><template shadowrootmode=x></template><template title=open></template></div>", none, nullptr},
         {"<head><template shadowrootmode=open><img src=x></template></head><table><template shadowrootmode=open></template></table>", none, nullptr},
         {"<a-b><template shadowrootmode=open></template></a-b>", webKit616, "the attribute shadowrootmode"},
-        {"<link rel=ModulePreload href=x>", webKit616, "the element link"},
-        {"<link rel=modulepreload as=IMAGE href=x>", webKit616, "the element link"},
+        {"<link rel=ModulePreload href='data:,x'>", none, nullptr},
+        {"<link rel=modulepreload as=IMAGE href='data:,x'><link rel=preload as=script href='data:,x'><link rel=preload as=font href='data:,x'>", none, nullptr},
         {"<link rel=modulepreload as=font href=x><link rel=modulepreload as=image href=x><link rel=modulepreload as=style href=x><link rel=modulepreload as=track href=x><link rel=modulepreload as=Fetch href=x>", none, nullptr},
         {"<link rel=modulepreload><link rel='modulepreload ' href=x>", none, nullptr},
         {"<video src></video>", webKit613, "the element video"},
         {"<audio src=' '></audio>", webKit613, "the element audio"},
         {"<template><video src=''></video></template><svg><audio src=''/></svg>", none, nullptr},
-        {"<p style='background: url(#a)'>", webKit610, "the style text url("},
-        {"<style>p { background: url( '#a' ) }</style>", webKit610, "the style text url("},
         {"<svg><path cursor='url(#a), auto'/></svg>", webKit610, "the style text url("},
         {"<svg><path><set attributeName=cursor to='url(#a), auto'/></path></svg>", webKit610, "the style text url("},
         {"<svg><path fill='url(#a)' mask='url(#a)'/></svg>", none, nullptr},
+        {"<svg><path><animate attributeName=cursor values='/*;url(#a),auto'/></path></svg>", webKit610, "the style text url("},
         {"<form action=x><input type=hidden></form>", none, nullptr},
+        {"<form><input></form>", none, nullptr},
+        {"<form><button></button></form>", none, nullptr},
+        {"<form><textarea></textarea></form>", none, nullptr},
+        {"<select></select><form></form>", none, nullptr},
+        {"<form action=x method=post><input autofocus required value=v><input type=password value=p><input type=file><input type=checkbox checked><input type=submit><select><option>b</select></form>", none, nullptr},
+        {"<form id=a></form><input form=a><button form=a></button><fieldset><legend>l</legend><input></fieldset><output form=a></output>", none, nullptr},
+        {"<form action=http://one.test/x><input type=email list=d><datalist id=d><option>q</datalist><input type=date><input type=color><input type=range></form>", none, nullptr},
+        {"<table><form><tr><td><input></table></form><form><form><input></form>", none, nullptr},
+        {"<form method=dialog><button autofocus>x</button></form><dialog open><form><input></form></dialog>", none, nullptr},
     };
     for (const auto version : {webKit610, webKit613, webKit616}) {
         const ProgramOf program(version);
@@ -1129,7 +1152,7 @@ void TestNeedsThatDifferByVersion() {
             Scene scene(document.html);
             const auto load = [&] { scene.Load((std::string(document.html) + "<title>yes</title>").c_str()); };
             if (version == document.version) {
-                ExpectEvents(Stopped(load), "WKPageLoadHTMLString: a document with " + std::string(document.reason) + " not implemented", __LINE__);
+                ExpectEvents(StoppedWhileShown(load), "NKWebKit page load: a document with " + std::string(document.reason) + " not implemented", __LINE__);
                 continue;
             }
             load();
@@ -1141,23 +1164,13 @@ void TestNeedsThatDifferByVersion() {
     for (const std::string host : {"article", "aside", "blockquote", "body", "div", "footer", "h1", "h2", "h3", "h4", "h5", "h6", "header", "main", "nav", "p", "section", "span"}) {
         Scene scene(host.c_str());
         const auto html = "<" + host + "><template shadowrootmode=open></template>";
-        ExpectEvents(Stopped([&] { scene.Load(html.c_str()); }), "WKPageLoadHTMLString: a document with the attribute shadowrootmode not implemented", __LINE__);
+        ExpectEvents(StoppedWhileShown([&] { scene.Load(html.c_str()); }), "NKWebKit page load: a document with the attribute shadowrootmode not implemented", __LINE__);
     }
     for (const std::string parent : {"a", "address", "b", "button", "figure", "form", "li", "td", "template", "ul"}) {
         Scene scene(parent.c_str());
         scene.Load(("<title>yes</title><table><tr><td><" + parent + "><template shadowrootmode=open></template>").c_str());
         scene.Turn();
         Require(Quoted(Owned(WKPageCopyTitle(scene.page))) == "'yes'");
-    }
-}
-
-void TestFormControlsOutsideWebKit613() {
-    for (const std::uint32_t version : {0x05500000, 0x09000000}) {
-        const ProgramOf program(version);
-        for (const auto* html : {"<form><input></form>", "<form><button></button></form>", "<form><textarea></textarea></form>", "<select></select><form></form>"}) {
-            Scene scene(html);
-            ExpectEvents(Stopped([&] { scene.Load(html); }), "WKPageLoadHTMLString: a document with the element form not implemented", __LINE__);
-        }
     }
 }
 
@@ -1187,7 +1200,10 @@ void TestInsecureFormActions() {
         {"<form action=blob:http://a.test/1></form>", https, Uncertain},
         {"<base href=http://a.test/><form action=x></form>", https, Insecure},
         {"<base href=http://a.test/><form action='?'></form>", https, Insecure},
-        {"<meta http-equiv=content-security-policy content=x><base href=https://a.test/><form action=x></form>", https, Uncertain},
+        {"<meta http-equiv=content-security-policy content=x><base href=https://a.test/><form action=x></form>", https, Secure},
+        {"<meta http-equiv=content-security-policy content=x><base href=http://a.test/><form action=x></form>", https, Insecure},
+        {"<meta http-equiv=content-security-policy content=\"base-uri 'none'\"><base href=http://a.test/><form action=x></form>", https, Secure},
+        {"<meta http-equiv=content-security-policy content=\"base-uri 'self'\"><base href=http://a.test/><form action=x></form>", "blob:https://example.test/1", Uncertain},
         {"<base href=http://a.test/><form action=//b.test/x></form>", https, Insecure},
         {"<form action=http://a.test/></form>", "blob:https://example.test/1", Uncertain},
         {"<form action=http://a.test/></form>", "HTTPS://example.test:1234", Insecure},
@@ -1198,6 +1214,8 @@ void TestInsecureFormActions() {
         {"<form action=http://a.test/></form>", "http://example.test/a", Secure},
         {"<meta http-equiv=content-security-policy content=x><base href=http://a.test/><form action=x></form>", "http://example.test/a", Secure},
         {"<form action=http://a.test/></form>", "file:///a", Secure},
+        {"<form action=http://a.test/></form>", "x", Secure},
+        {"<form action=http://a.test/></form>", "https://a b/", Secure},
         {"<form action=http://a.test/></form>", nullptr, Secure},
         {"<form action=https://a.test/></form><form action=x><input></form><form action=//a.test/></form>", https, Secure},
         {"<form action=about:blank></form><form action=data:,x></form><form action=wss://a.test/></form>", https, Secure},
@@ -1220,11 +1238,12 @@ void TestInsecureFormActions() {
             Scene scene(form.html);
             const auto load = [&] { scene.Load((std::string(form.html) + "<title>yes</title>").c_str(), form.address); };
             if (form.security == Uncertain) {
-                ExpectEvents(Stopped(load), "WKPageLoadHTMLString: a document with a form action that may be insecure not implemented", __LINE__);
+                ExpectEvents(StoppedWhileShown(load), "NKWebKit page load: a document with a form action that may be insecure not implemented", __LINE__);
                 continue;
             }
             load();
-            const bool usesNetwork = form.address && !std::string_view(form.address).starts_with("file:") && !std::string_view(form.address).starts_with("blob:");
+            const std::string_view address(form.address ? form.address : "");
+            const bool usesNetwork = (address.starts_with("http") || address.starts_with("HTTPS")) && address.find(' ') == std::string_view::npos;
             const std::string states = std::string(form.security == Insecure ? " wSec dSec" : "") + (version == 0x05500000 ? " wTitle dTitle" : "") + (usesNetwork ? " wNet dNet" : "");
             ExpectEvents(EventsOfParsing(scene), states.empty() ? states : "\n." + states, __LINE__);
             Require(Quoted(Owned(WKPageCopyTitle(scene.page))) == "'yes'");
@@ -1243,7 +1262,7 @@ void TestPreferencesDecideWhatStops() {
         scene.Turn();
         Require(Quoted(Owned(WKPageCopyTitle(scene.page))) == "'off'");
         WKPreferencesSetJavaScriptEnabled(preferencesOf(scene), true);
-        ExpectEvents(Stopped([&] { scene.Load(scripts); }), "WKPageLoadHTMLString: a document with the element script not implemented", __LINE__);
+        ExpectEvents(StoppedWhileShown([&] { scene.Load(scripts); }), "NKWebKit page load: a document with the element script not implemented", __LINE__);
     }
     {
         Scene scene("scripts switched on before the commit");
@@ -1265,7 +1284,21 @@ void TestPreferencesDecideWhatStops() {
     scene.Turn();
     Require(Quoted(Owned(WKPageCopyTitle(scene.page))) == "'x'");
     WKPreferencesSetHTTPEquivEnabled(preferencesOf(scene), true);
-    ExpectEvents(Stopped([&] { scene.Load(refresh); }), "WKPageLoadHTMLString: a document with the http-equiv refresh not implemented", __LINE__);
+    ExpectEvents(StoppedWhileShown([&] { scene.Load(refresh); }), "NKWebKit page load: a document with the http-equiv refresh not implemented", __LINE__);
+}
+
+void TestPrefetch() {
+    constexpr const char* html = "<title>x</title><link rel=Prefetch href=x>";
+    for (const std::uint32_t version : {0x05500000, 0x08600000, 0x09000000}) {
+        const ProgramOf program(version);
+        Scene scene("prefetch");
+        const auto* preferences = WKPageGroupGetPreferences(WKPageGetPageGroup(scene.page));
+        scene.Load(html);
+        scene.Turn();
+        Require(Quoted(Owned(WKPageCopyTitle(scene.page))) == "'x'");
+        WKPreferencesSetExperimentalFeatureForKey(preferences, true, Text("LinkPrefetchEnabled").Get());
+        ExpectEvents(StoppedWhileShown([&] { scene.Load(html); }), "NKWebKit page load: a document with the element link not implemented", __LINE__);
+    }
 }
 
 void LoadBytes(const Scene& scene, std::string_view bytes, const char* type, const char* encoding) {
@@ -1343,10 +1376,10 @@ void TestData() {
         RequireEvents(scene, std::string(kLoadCall) + "\n. wSec dSec\nstart\n. wNet dNet wCert dCert\ncommit\n. wNet dNet\nparsed\n. wProg dProg wLoad dLoad\nfinish");
     }
     Scene scene("data that stops");
-    Require(Stopped([&] { LoadBytes(scene, "<p>", "text/html", "shift_jis"); }) == "WKPageLoadData: the encoding \"shift_jis\" not implemented");
+    Require(StoppedWhileShown([&] { LoadBytes(scene, "<p>", "text/html", "shift_jis"); }) == "NKWebKit page load: the encoding \"shift_jis\" not implemented");
     Require(Stopped([&] { LoadBytes(scene, "x", "image/png", nullptr); }) == "WKPageLoadData: the MIME type \"image/png\" not implemented");
     Require(Faults([&] { WKPageLoadData(scene.page, nullptr, Text("text/html").Get(), nullptr, nullptr); }));
-    RequireEvents(scene, "");
+    RequireEvents(scene, std::string(kLoadCall) + " wSec dSec\nstart\n. wNet dNet");
 }
 
 void TestDeclaredEncodings() {
@@ -1382,7 +1415,7 @@ void TestDeclaredEncodings() {
         Scene scene(html.c_str());
         const auto load = [&] { LoadBytes(scene, html, "text/html", nullptr); };
         if (encoding) {
-            ExpectEvents(Stopped(load), "WKPageLoadData: the encoding \"" + std::string(encoding) + "\" not implemented", __LINE__);
+            ExpectEvents(StoppedWhileShown(load), "NKWebKit page load: the encoding \"" + std::string(encoding) + "\" not implemented", __LINE__);
         } else {
             load();
             scene.Turn();
@@ -1744,7 +1777,7 @@ void TestTryClose() {
     scene.Turn();
     RequireEvents(scene, "");
     Require(PageText(scene.page).find("comm 'H/a'") != std::string::npos);
-    Require(Stopped([&] { scene.Load("<body onunload='stay()'>"); }).starts_with("WKPageLoadHTMLString: a document with"));
+    Require(StoppedWhileShown([&] { scene.Load("<body onunload='stay()'>"); }).starts_with("NKWebKit page load: a document with"));
     WKPageClose(scene.page);
     Require(WKPageTryClose(scene.page));
 }
@@ -2040,12 +2073,12 @@ void TestSourceAndBytes() {
     for (const bool usesDetector : {false, true}) {
         Scene scene("source of a plain text without an encoding");
         WKPreferencesSetEncodingDetectorEnabled(WKPageGroupGetPreferences(WKPageGetPageGroup(scene.page)), usesDetector);
-        LoadBytes(scene, "x", "text/plain", nullptr);
+        LoadBytes(scene, "\xe9", "text/plain", nullptr);
         scene.Turn();
         Text8 text;
         WKPageGetSourceForFrame(scene.page, WKPageGetMainFrame(scene.page), &text, &TakeText);
         Require(Stopped([&] { scene.Turn(); }) == (usesDetector ? "WKPageGetSourceForFrame: the encoding detector not implemented" : "no error"));
-        Require(text.text == (usesDetector ? "" : "x"));
+        Require(text.text == (usesDetector ? "" : "\xc3\xa9"));
     }
 }
 
@@ -2074,7 +2107,7 @@ void TestLoadsOfAClosedPage() {
         scene.ListenToNavigation(waitsForTheClient);
         scene.hooks[Start] = [](Scene& at) { WKPageClose(at.page); };
         scene.Load("<title>x</title>");
-        Require(countDocuments() == before + 1);
+        Require(countDocuments() == before);
         scene.Turn();
         Require(WKPageIsClosed(scene.page) != waitsForTheClient);
         WKPageClose(scene.page);
@@ -2137,21 +2170,21 @@ void TestDocumentsAProgramCanFind() {
         const auto load = [&](const std::function<void()>& beforeCommit = [] {}) {
             const auto before = AllDocuments();
             LoadBytes(scene, "hello", "text/plain", nullptr);
-            auto after = AllDocuments();
-            std::erase_if(after, [&](const auto* document) { return std::find(before.begin(), before.end(), document) != before.end(); });
-            Require(after.size() == 1);
-            const NKWebKit::Dom::Ref<NKWebKit::Dom::Document> loading(after.front());
             beforeCommit();
+            Require(AllDocuments() == before);
+            NKWebKit::Dom::Ref<NKWebKit::Dom::Document> shown;
+            scene.hooks[Finish] = [&](Scene& at) { shown = NKWebKit::Dom::Ref<NKWebKit::Dom::Document>(&NKWebKit::PageLoader::Of(at.page, "a shown document").ShownDocument()->content->Document()); };
             scene.Turn();
-            return loading;
+            scene.hooks.erase(Finish);
+            return shown;
         };
         const auto first = load();
         Require(typeOf(first) == "text/plain");
         const auto second = load();
         Require(typeOf(first) == "text/html" && typeOf(second) == "text/plain");
         const void* preferences = WKPageGroupGetPreferences(WKPageGetPageGroup(scene.page));
-        Require(typeOf(load([&] { WKPreferencesSetWebSecurityEnabled(preferences, false); })) == "text/html");
-        Require(typeOf(load([&] { WKPageStopLoading(scene.page); })) == "text/html");
+        Require(typeOf(load([&] { WKPreferencesSetWebSecurityEnabled(preferences, false); })) == "text/plain" && typeOf(second) == "text/html");
+        Require(!load([&] { WKPageStopLoading(scene.page); }));
         WKPreferencesSetWebSecurityEnabled(preferences, true);
         const auto third = load();
         Require(typeOf(third) == "text/plain");
@@ -2163,95 +2196,28 @@ void TestDocumentsAProgramCanFind() {
             WKPageTerminate(scene.page);
             Require(plain() == 0);
         };
-        Require(typeOf(load()) == "text/html");
+        Require(!load());
         last = load();
         Require(typeOf(last) == "text/plain");
     }
     RunUntilIdle();
     Require(typeOf(last) == "text/html");
 
-    const Scene::Hook drops[] = {
-        [](Scene& scene) { WKPageStopLoading(scene.page); },
-        [](Scene& scene) { LoadBytes(scene, "other", "text/plain", nullptr); },
-        [](Scene& scene) { WKPageTerminate(scene.page); },
-        [](Scene& scene) { WKPageClose(scene.page); },
-        [](Scene& scene) { WKFramePolicyListenerIgnore(scene.listener); },
-    };
     for (const bool isFirstLoad : {true, false}) {
-        for (const auto& drop : drops) {
-            Scene scene("the content type of a document that waits for a policy answer");
-            if (!isFirstLoad) LoadBytes(scene, "shown", "text/plain", nullptr);
-            scene.Turn();
-            const auto before = AllDocuments();
-            scene.ListenToNavigation(true);
-            const void* listener = nullptr;
-            scene.hooks[Policy] = [&](Scene& at) { listener = WKRetain(at.listener); };
-            LoadBytes(scene, "hello", "text/plain", nullptr);
-            scene.Turn();
-            const Owned kept(listener);
-            auto waiting = AllDocuments();
-            std::erase_if(waiting, [&](const auto* document) { return std::ranges::count(before, document) != 0; });
-            Require(waiting.size() == 1 && kept.Get());
-            const NKWebKit::Dom::Ref<NKWebKit::Dom::Document> document(waiting.front());
-            Require(typeOf(document) == "text/plain");
-            drop(scene);
-            scene.Turn();
-            Require(typeOf(document) == "text/html");
-        }
-    }
-
-    NKWebKit::Dom::Ref<NKWebKit::Dom::Document> loading;
-    int moments = 0;
-    const auto load = [&](Scene& scene, const char* text) {
-        const auto before = AllDocuments();
-        LoadBytes(scene, text, "text/plain", nullptr);
-        auto after = AllDocuments();
-        std::erase_if(after, [&](const auto* document) { return std::ranges::count(before, document) != 0; });
-        Require(after.size() == 1);
-        loading = NKWebKit::Dom::Ref<NKWebKit::Dom::Document>(after.front());
+        Scene scene("the documents of a page that waits for a policy answer");
+        if (!isFirstLoad) LoadBytes(scene, "shown", "text/plain", nullptr);
         scene.Turn();
-    };
-    const Scene::Hook isGivenUp = [&](Scene&) {
-        Require(typeOf(loading) == "text/html");
-        ++moments;
-    };
-    for (const Event event : {Policy, Start}) {
-        Scene scene("the content type of a document while its load ends with the process");
-        scene.ListenToNavigation(event == Policy);
-        scene.hooks[event] = [&](Scene& at) {
-            Require(typeOf(loading) == "text/plain");
-            WKPageTerminate(at.page);
-            isGivenUp(at);
-        };
-        load(scene, "ended");
-    }
-    Require(moments == 2);
-    {
-        Scene scene("the content type of a document while its load fails");
+        const auto before = AllDocuments();
         scene.ListenToNavigation(true);
-        scene.hooks[Policy] = [](Scene& at) {
-            WKFramePolicyListenerUse(at.listener);
-            WKPageStopLoading(at.page);
-        };
-        scene.hooks[Fail] = isGivenUp;
-        load(scene, "stopped");
-        Require(moments == 3);
+        scene.hooks[Start] = [&](Scene&) { Require(AllDocuments() == before); };
+        LoadBytes(scene, "hello", "text/plain", nullptr);
+        scene.Turn();
+        Require(scene.listener && AllDocuments() == before);
+        WKFramePolicyListenerUse(scene.listener);
+        scene.Turn();
+        const auto after = AllDocuments();
+        Require(after.size() == 2 && after != before);
     }
-    {
-        Scene scene("the content type of a document while the program decides about the next one");
-        scene.ListenToNavigation(true);
-        load(scene, "waits for an answer");
-        Require(typeOf(loading) == "text/plain");
-        const auto waiting = loading;
-        scene.hooks[Policy] = [&](Scene& at) {
-            Require(typeOf(waiting) == "text/html");
-            ++moments;
-            WKFramePolicyListenerUse(at.listener);
-        };
-        load(scene, "the next one");
-        Require(moments == 4 && typeOf(loading) == "text/plain");
-    }
-    loading = {};
     RunUntilIdle();
 
     const auto encodingOf = [&](const char* defaultEncoding) {
@@ -2340,14 +2306,30 @@ void TestInsecureContentOfAPage() {
         scene.Load("<form action=secured:x></form><form action=other:x></form>", "https://example.test/2");
         WKContextRegisterURLSchemeAsSecure(WKPageGetContext(scene.page), Text("Secured").Get());
         ExpectEvents(EventsOfParsing(scene), "\n. wNet dNet", __LINE__);
+
+        Scene waiting("a scheme that another context calls secure before the process starts");
+        WKContextRegisterURLSchemeAsSecure(WKPageGetContext(scene.page), Text("another").Get());
+        waiting.Load("<form action=another:x></form>");
+        ExpectEvents(EventsOfParsing(waiting), "\n. wNet dNet", __LINE__);
+        WKContextRegisterURLSchemeAsSecure(WKPageGetContext(scene.page), Text("late").Get());
+        waiting.Load("<form action=late:x></form>", "https://example.test/2");
+        ExpectEvents(EventsOfParsing(waiting), "\n. wSec dSec wNet dNet", __LINE__);
+    }
+    for (const std::uint32_t version : {0x08600000, 0x09000000}) {
+        const ProgramOf program(version);
+        Scene scene("a secure scheme that the program writes in capitals");
+        WKContextRegisterURLSchemeAsSecure(WKPageGetContext(scene.page), Text("Capital").Get());
+        scene.Load("<form action=capital:x></form>");
+        ExpectEvents(EventsOfParsing(scene), version == 0x08600000 ? "\n. wNet dNet" : "\n. wSec dSec wNet dNet", __LINE__);
     }
     {
         const ProgramOf program(0x08600000);
         for (const std::u16string action : {u"http://1.2.3.4.5/", u"http://a.xn--a/", u"http://a.test/"}) {
             Scene scene("hosts that the parser may refuse");
             scene.Load(("<form action=" + std::string(action.begin(), action.end()) + "></form>").c_str());
+            const std::string events = EventsOfParsing(scene);
             const bool isValid = NKWebKit::Dom::IsValid(NKWebKit::Dom::CompleteUrl(*AllDocuments().front(), NKWebKit::WtfAbi::MakeString(action), false));
-            ExpectEvents(EventsOfParsing(scene), isValid ? "\n. wSec dSec wNet dNet" : "\n. wNet dNet", __LINE__);
+            ExpectEvents(events, isValid ? "\n. wSec dSec wNet dNet" : "\n. wNet dNet", __LINE__);
         }
     }
 }
@@ -4398,7 +4380,7 @@ void TestCallsThatStop() {
         Require(Stopped([&] { scene.Turn(); }) == "NKWebKit page load: user scripts not implemented");
     }
     for (const auto& [source, reason] : std::map<std::string, std::string>{{"@Import 'a.css';", "@import"}, {"p { background: URL(a.png) }", "url("},
-             {"p { background: \\75rl(a.png) }", "\\"}, {"p { background: image-set('a.png' 1x) }", "image-set("}, {"p { color: red }", ""}}) {
+             {"p { background: \\75rl(a.png) }", "url("}, {"p { background: image-set('a.png' 1x) }", "image-set("}, {"p { color: red }", ""}}) {
         Scene scene("user style sheets");
         const auto* group = WKPageGetPageGroup(scene.page);
         WKPageGroupAddUserStyleSheet(group, Text("p { color: red }").Get(), nullptr, nullptr, nullptr, 0);
@@ -5413,6 +5395,61 @@ void TestSourceBeforeTheFirstCommit() {
         Require(run(sdkVersion, Process::OfRelatedPage, "latin1", "utf-8", "utf-8") == asLatin1);
         Require(run(sdkVersion, Process::OfRelatedPage, "utf-8", "latin1", "latin1") == asUtf8);
         Require(run(sdkVersion, Process::OfRelatedPage, "shift_jis", "latin1", "latin1") == stops);
+    }
+}
+
+void TestPlainAsciiInEveryEncoding() {
+    struct Case {
+        const char* defaultEncoding;
+        std::string_view bytes;
+        const char* contents = nullptr;
+        const char* stop = nullptr;
+        bool usesDetector = false;
+    };
+    const Case cases[] = {
+        {"shift_jis", "a\r\nb\rc\nd\t~\\\f|", "'a\nb\nc\nd\t~\\\f|'"},
+        {"iso-2022-jp", "\r\r\n\n$B(J", "'\n\n\n$B(J'"},
+        {"x-unknown", "a", "'a'"},
+        {"euc-kr", "", "''"},
+        {"latin1", "a\r\nb", "'a\nb'", nullptr, true},
+        {"shift_jis", "a\r\nb", "'a\nb'", nullptr, true},
+        {"shift_jis", "a\x82\xa0", nullptr, "the encoding \"shift_jis\""},
+        {"shift_jis", "a\x7f", nullptr, "the encoding \"shift_jis\""},
+        {"iso-2022-jp", "\x1b$B", nullptr, "the encoding \"iso-2022-jp\""},
+        {"latin1", "caf\xe9", nullptr, "the encoding detector", true},
+        {"UTF-16", "ab", nullptr, "the encoding \"UTF-16\""},
+        {"unicodeFFFE", "ab", nullptr, "the encoding \"unicodeFFFE\""},
+        {"ISO-2022-KR", "ab", nullptr, "the encoding \"ISO-2022-KR\""},
+        {"hz-gb-2312", "ab", nullptr, "the encoding \"hz-gb-2312\""},
+        {"replacement", "ab", nullptr, "the encoding \"replacement\"", true},
+    };
+    for (const auto sdkVersion : kProgramsOfEachWebKit) {
+        const ProgramOf program(sdkVersion);
+        for (const auto& test : cases) {
+            Scene scene("plain ASCII in every encoding");
+            const auto* preferences = WKPageGroupGetPreferences(WKPageGetPageGroup(scene.page));
+            WKPreferencesSetDefaultTextEncodingName(preferences, Text(test.defaultEncoding).Get());
+            WKPreferencesSetEncodingDetectorEnabled(preferences, test.usesDetector);
+            LoadBytes(scene, test.bytes, "text/plain", nullptr);
+            scene.Turn();
+            std::string source;
+            const auto askForSource = [&] {
+                WKPageGetSourceForFrame(scene.page, WKPageGetMainFrame(scene.page), &source, &TakeContents);
+                RunUntilIdle();
+            };
+            if (test.stop) {
+                Require(Stopped([&] { ContentsOf(scene.page); }) == "WKPageGetContentsAsString: " + std::string(test.stop) + " not implemented");
+                Require(Stopped(askForSource) == "WKPageGetSourceForFrame: " + std::string(test.stop) + " not implemented");
+                continue;
+            }
+            ExpectEvents(ContentsOf(scene.page), test.contents, __LINE__);
+            askForSource();
+            ExpectEvents(source, "'" + std::string(test.bytes) + "'", __LINE__);
+        }
+        Scene scene("plain ASCII with a named encoding");
+        LoadBytes(scene, "ab", "text/plain", "shift_jis");
+        scene.Turn();
+        Require(Stopped([&] { ContentsOf(scene.page); }) == "WKPageGetContentsAsString: the encoding \"shift_jis\" not implemented");
     }
 }
 
@@ -6436,32 +6473,30 @@ void TestListClearedByAnotherThread() {
 
 void TestStopsOfAnotherThread() {
     const Scene::Hook calls[] = {
-        [](Scene& scene) { scene.Load("<img src=a>"); },
+        [](Scene& scene) { scene.Load("<embed src=a>"); },
         [](Scene& scene) { LoadBytes(scene, "<p>x", "text/html", "shift_jis"); },
     };
     for (const auto& call : calls) {
         Scene scene("stop of another thread");
-        const auto expected = Stopped([&] { call(scene); });
-        Require(expected != "no error" && expected != "another error");
-        RequireEvents(scene, "");
-        OnAnotherThread([&] { call(scene); });
-        RequireEvents(scene, kLoadCall);
-        Require(Stopped([&] { scene.Turn(); }) == expected);
+        const auto expected = StoppedWhileShown([&] { call(scene); });
+        Require(expected.starts_with("NKWebKit page load: "));
+        Scene other("stop of a load of another thread");
+        OnAnotherThread([&] { call(other); });
+        RequireEvents(other, kLoadCall);
+        Require(Stopped([&] { other.Turn(); }) == expected);
         scene.Load("<title>x</title>");
         scene.Turn();
         Require(Quoted(Owned(WKPageCopyTitle(scene.page))) == "'x'");
     }
-    Scene scene("load behind a stop of another thread");
-    const auto expected = Stopped([&] { calls[0](scene); });
+    Scene scene("a load that is replaced before a document that stops is read");
     scene.stateHooks[LoadingChanged] = [](Scene& at) { at.Load("<title>x</title>"); };
     OnAnotherThread([&] { calls[0](scene); });
-    Require(Stopped([&] { scene.Turn(); }) == expected);
     scene.Turn();
     Require(Quoted(Owned(WKPageCopyTitle(scene.page))) == "'x'");
 }
 
 std::string_view AddressOfDocument(const Scene& scene) {
-    const auto* address = NKWebKit::PageLoader::Of(scene.page, "a shown document").ShownDocument()->content.document->url.impl;
+    const auto* address = NKWebKit::PageLoader::Of(scene.page, "a shown document").ShownDocument()->content->Document().url.impl;
     return {static_cast<const char*>(address->data), address->length};
 }
 
@@ -6480,12 +6515,13 @@ void TestDocumentsLeftByAnotherThread() {
                 if (isWaitingForPolicy) scene.ListenToNavigation(true);
                 OnAnotherThread([&] { scene.Load("<title>x</title>"); });
                 scene.Turn();
-                Require(CountDocuments() == count + 1 && (isWaitingForPolicy || AddressOfDocument(scene) == "https://example.test/a"));
+                const unsigned shown = isWaitingForPolicy ? count : count + 1;
+                Require(CountDocuments() == shown && (isWaitingForPolicy || AddressOfDocument(scene) == "https://example.test/a"));
                 OnAnotherThread([&] {
                     if (scene.listener) WKRelease(std::exchange(scene.listener, nullptr));
                     call(scene);
                 });
-                Require(CountDocuments() == count + 1);
+                Require(CountDocuments() == shown);
                 const auto* loader = scene.view ? &NKWebKit::PageLoader::Of(scene.page, name) : nullptr;
                 Require(isWaitingForPolicy || !loader || loader->ShownDocument());
                 scene.Turn();
@@ -6571,13 +6607,13 @@ struct StateClientOfAnotherThread {
 };
 
 void TestStateClientOfAnotherThread() {
-    for (const auto& [nested, stops] : {std::pair{"<title>x</title>", 0}, std::pair{"<img src=a>", 1}}) {
+    for (const auto& [nested, stops] : {std::pair{"<title>x</title>", 0}, std::pair{"<embed src=a>", 1}}) {
         Scene scene("state client of another thread");
         StateClientOfAnotherThread client(scene, nested);
         Require(client.StopsDuring([&] { scene.Load("<title>x</title>", nullptr); }) == stops);
         RunUntilIdle();
         Require(!client.isOvertaken && !client.openChanges && client.starts > 0);
-        Require(Quoted(Owned(WKPageCopyTitle(scene.page))) == "'x'");
+        Require(Quoted(Owned(WKPageCopyTitle(scene.page))) == (stops ? "''" : "'x'"));
     }
     {
         Scene scene("policy answer of another thread");
@@ -6955,6 +6991,42 @@ void TestManyLoadsOfAnotherThread() {
 #endif
 }
 
+void TestSchemesOfTheProcessThatALoadStarts() {
+    constexpr const char* form = "<form action=blob:https://a.test/1></form><title>yes</title>";
+    constexpr const char* stop = "NKWebKit page load: a document with a form action that may be insecure not implemented";
+    const ProgramOf program(0x08600000);
+    Scene running("a process older than the secure scheme");
+    running.Load("<title>x</title>");
+    running.Turn();
+    const Owned configuration(WKPageConfigurationCreate());
+    const Owned context(WKContextCreate());
+    WKContextSetUsesSingleWebProcess(context.Get(), true);
+    WKPageConfigurationSetContext(configuration.Get(), context.Get());
+    const Owned first(WKViewCreate(configuration.Get())), second(WKViewCreate(configuration.Get()));
+    WKPageLoadPlainTextString(WKViewGetPage(first.Get()), Text("x").Get());
+    RunUntilIdle();
+    Scene restarted("a page whose process starts again before the registration");
+    Scene waiting("a page that joins the process of its related page again", false, restarted.page);
+    restarted.Load("<title>x</title>");
+    restarted.Turn();
+    WKPageTerminate(restarted.page);
+    restarted.Turn();
+    restarted.Load("<title>x</title>");
+    restarted.Turn();
+
+    Scene registering("a context that calls blob secure");
+    WKContextRegisterURLSchemeAsSecure(WKPageGetContext(registering.page), Text("blob").Get());
+    ExpectEvents(StoppedWhileShown([&] { running.Load(form); }), stop, __LINE__);
+    Scene related("a page that joins the older process", false, running.page);
+    ExpectEvents(StoppedWhileShown([&] { related.Load(form); }), stop, __LINE__);
+    ExpectEvents(StoppedWhileShown([&] { WKPageLoadHTMLString(WKViewGetPage(second.Get()), Text(form).Get(), Address("https://example.test/a").Get()); }), stop, __LINE__);
+    ExpectEvents(StoppedWhileShown([&] { waiting.Load(form); }), stop, __LINE__);
+    Scene starting("a page whose process starts after the registration");
+    starting.Load(form);
+    ExpectEvents(EventsOfParsing(starting), "\n. wNet dNet", __LINE__);
+    Require(Quoted(Owned(WKPageCopyTitle(starting.page))) == "'yes'");
+}
+
 }  // namespace
 
 void TestPresentationOfAProcessThatIsGone() {
@@ -7061,13 +7133,14 @@ int main() {
     TestCertificateInfo();
     TestTitles();
     TestDocumentsThatStop();
+    TestPrefetch();
     TestNeedsThatDifferByVersion();
-    TestFormControlsOutsideWebKit613();
     TestInsecureFormActions();
     TestPreferencesDecideWhatStops();
     TestData();
     TestDeclaredEncodings();
     TestDefaultEncoding();
+    TestPlainAsciiInEveryEncoding();
     TestPolicy();
     TestPolicyClient();
     TestLoaderClient();
@@ -7155,4 +7228,5 @@ int main() {
     TestLoadsOfTwoThreads();
     TestLoadsDuringLoadsOfOnePage();
     TestManyLoadsOfAnotherThread();
+    TestSchemesOfTheProcessThatALoadStarts();
 }

@@ -20,6 +20,7 @@
 #include "prx/libSceNKWebKit/include/CrossOriginAccessControlExports.hpp"
 #include "prx/libSceNKWebKit/include/LegacyProtectionSpaceBaseExports.hpp"
 #include "prx/libSceNKWebKit/include/HTTPHeaderFieldExports.hpp"
+#include "prx/libSceNKWebKit/include/CssKeywordExports.hpp"
 #include "prx/libSceNKWebKit/include/CustomHeaderFieldsExports.hpp"
 #include "prx/libSceNKWebKit/include/DisplayListNativeImageExports.hpp"
 #include "prx/libSceNKWebKit/include/DOMRectListExports.hpp"
@@ -215,3 +216,4 @@
 #include "prx/libSceNKWebKit/include/PatternExports.hpp"
 #include "prx/libSceNKWebKit/include/MimeTypeCacheExports.hpp"
 #include "prx/libSceNKWebKit/include/PathExports.hpp"
+#include "prx/libSceNKWebKit/include/SelectorQueryExports.hpp"

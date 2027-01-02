@@ -53,9 +53,8 @@
 #include "prx/libSceNKWebKit/include/ContentSecurityPolicyExports.hpp"
 
 #include "prx/libSceNKWebKit/include/LegacyExports.hpp"
-#include "prx/libSceNKWebKit/include/UrlParserExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfValueExports.hpp"
-#include "prx/libSceNKWebKit/src/ContentPolicyText.hpp"
+#include "prx/libSceNKWebKit/src/ContentPolicyMatch.hpp"
 #include "prx/libSceNKWebKit/src/GuestValue.hpp"
 #include "prx/libSceNKWebKit/src/LegacyResourceRequestAbi.hpp"
 #include "prx/libSceNKWebKit/src/ProgramBuiltBefore.hpp"
@@ -68,18 +67,19 @@
 #include <cstdint>
 #include <memory>
 #include <utility>
+#include <vector>
 
 namespace {
 
 using NKWebKit::CheckedGuest;
+using NKWebKit::LoadGuest;
 using NKWebKit::ProgramBuiltBefore;
 using NKWebKit::ProgramWebKitVersion;
+using NKWebKit::RequireReadableGuest;
 using NKWebKit::WebKitVersion;
-using NKWebKit::ContentPolicy::Cursor;
 using NKWebKit::ContentPolicy::Directive;
 using NKWebKit::ContentPolicy::HeaderType;
-using NKWebKit::ContentPolicy::IsSpace;
-using NKWebKit::ContentPolicy::ReadPolicy;
+using NKWebKit::ContentPolicy::ReadPolicies;
 using NKWebKit::WebCoreAbi::ContentPolicyHeaders;
 using NKWebKit::WebCoreAbi::ContentSecurityPolicy;
 using NKWebKit::WebCoreAbi::ContentSecurityPolicyClient;
@@ -90,7 +90,7 @@ using NKWebKit::WebCoreAbi::ContentSecurityPolicyState;
 using NKWebKit::WebCoreAbi::LegacyResourceRequestBase;
 using NKWebKit::WebCoreAbi::ResourceRequestBase;
 using NKWebKit::WtfAbi::String;
-using NKWebKit::WtfAbi::StringView;
+using NKWebKit::WtfAbi::StringImpl;
 using NKWebKit::WtfAbi::URL;
 using ProgramURL = NKWebKit::NetworkAbi::URL;
 
@@ -162,6 +162,29 @@ private:
     std::uint8_t m_previous;
 };
 
+String CopyGuestString(const StringImpl* impl, const char* function) {
+    if (!impl) return {};
+    const StringImpl header = LoadGuest(impl, function);
+    if (!header.length) return {};
+    const auto view = NKWebKit::WtfAbi::ViewOf(&header);
+    const std::size_t size = std::size_t{view.length} * (view.is8Bit ? sizeof(char) : sizeof(char16_t));
+    RequireReadableGuest(view.data, size, function);
+    void* characters = nullptr;
+    String copy(NKWebKit::WtfAbi::CreateUninitialized(view.length, view.is8Bit, characters));
+    if (!GuestCopyIn_nid_no_patch(characters, view.data, size)) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+    return copy;
+}
+
+std::vector<ContentPolicyHeaders::Header> CopyGuestHeaders(const ContentPolicyHeaders& headers, const char* function) {
+    using Header = ContentPolicyHeaders::Header;
+    std::vector<Header> copies;
+    if (!headers.headers.Size()) return copies;
+    RequireReadableGuest(headers.headers.begin(), headers.headers.Size() * sizeof(Header), function);
+    copies.reserve(headers.headers.Size());
+    for (const Header& header : headers.headers) copies.push_back({CopyGuestString(LoadGuest(&header.text.impl, function), function), LoadGuest(&header.type, function)});
+    return copies;
+}
+
 template<typename TPolicy>
 void ReceiveHeader(TPolicy& policy, const ContentPolicyHeaders::Header& header) {
     ContentSecurityPolicyState& state = policy.state;
@@ -169,24 +192,16 @@ void ReceiveHeader(TPolicy& policy, const ContentPolicyHeaders::Header& header) 
     state.httpStatusCode = 0;
     state.cachedResponseHeaders.Reset();
 
+    if constexpr (requires { policy.isHeaderDelivered; }) policy.isHeaderDelivered = true;
     ProgramPolicyHost host(policy.head, state);
-    Cursor text(NKWebKit::WtfAbi::ViewOf(header.text.impl));
-    if constexpr (requires { policy.isHeaderDelivered; }) {
-        policy.isHeaderDelivered = true;
-        text.SkipWhile(IsSpace);
-    }
-    while (!text.AtEnd()) {
-        const unsigned start = text.Position();
-        text.SkipUntil(',');
-        state.policies.Append(ReadPolicy(text.From(start), header.type, host));
-        text.Skip(',');
-    }
+    ReadPolicies(NKWebKit::WtfAbi::ViewOf(header.text.impl), header.type, host, [&](auto entry) { state.policies.Append(std::move(entry)); });
 }
 
 void ReceiveHeaders(void* self, const ContentPolicyHeaders& headers, String& referrer, bool shouldReport, const char* function) {
+    const auto received = CopyGuestHeaders(headers, function);
     WithPolicy(self, function, [&](auto& policy) {
         const ReportingScope reporting(policy.state.isReportingEnabled, shouldReport);
-        for (const auto& header : headers.headers) ReceiveHeader(policy, header);
+        for (const auto& header : received) ReceiveHeader(policy, header);
         policy.state.referrer = std::move(referrer);
         policy.state.httpStatusCode = headers.httpStatusCode;
     });
@@ -220,12 +235,7 @@ void UpgradeIfNeeded(void* self, URL& url, int requestType, const char* function
     constexpr int navigation = 2;
     const bool shouldUpgrade = WithPolicy(self, function, [](const auto& policy) { return policy.state.shouldUpgradeInsecureRequests != 0; });
     if (!shouldUpgrade || requestType == navigation) return;
-    const auto replaceProtocol = [&](const char* protocol, std::string_view secureProtocol) {
-        if (!_ZNK3WTF3URL10protocolIsEPKc(&url, protocol)) return false;
-        _ZN3WTF3URL11setProtocolENS_10StringViewE(&url, StringView{secureProtocol.data(), static_cast<unsigned>(secureProtocol.size()), true});
-        return true;
-    };
-    if (!replaceProtocol("http", "https")) replaceProtocol("ws", "wss");
+    NKWebKit::ContentPolicy::UpgradeScheme(url);
 }
 
 void UpgradeRequest(void* self, LegacyResourceRequestBase& request, int requestType, const char* function) {

@@ -1,8 +1,10 @@
+#include "prx/libSceNKWebKit/src/UrlSchemes.hpp"
 #include "prx/libSceNKWebKit/tests/HeldCall.hpp"
 #include "prx/libSceNKWebKit/tests/PageLoadServer.hpp"
 
 #include <algorithm>
 #include <atomic>
+#include <functional>
 #include <list>
 #include <memory>
 #include <tuple>
@@ -179,6 +181,36 @@ void TestStateClientOfAnotherThread() {
     }
 }
 
+void TestSchemesOfOtherThreads() {
+    constexpr int kNames = 400;
+    const auto nameOf = [](const char* caller, int index) { return caller + std::to_string(Program() >> 24) + "x" + std::to_string(index); };
+    const NetworkScene first, second;
+    std::atomic<int> callers = 2;
+    const auto registerAll = [&](const NetworkScene& scene, const char* caller) {
+        for (int index = 0; index < kNames; ++index) {
+            const Owned name(WKStringCreateWithUTF8CString(nameOf(caller, index).c_str()));
+            WKContextRegisterURLSchemeAsBypassingContentSecurityPolicy(scene.context.Get(), name.Get());
+            WKContextRegisterURLSchemeAsSecure(scene.context.Get(), name.Get());
+        }
+        --callers;
+    };
+    std::thread one(registerAll, std::cref(first), "one"), two(registerAll, std::cref(second), "two");
+    do {
+        const NetworkScene loading;
+        ShowOnMainThread(loading);
+        RequireText(TitleOf(loading), "Shown");
+    } while (callers);
+    one.join();
+    two.join();
+    const auto schemes = NKWebKit::SchemesOfProgram();
+    for (const char* caller : {"one", "two"}) {
+        for (int index = 0; index < kNames; ++index) {
+            Require(std::ranges::count(schemes.bypassingCSP, nameOf(caller, index)) == 1);
+            Require(std::ranges::count(schemes.secure, nameOf(caller, index)) == 1);
+        }
+    }
+}
+
 void TestAnswersOfAnotherThread() {
     void (*const answers[])(Scene& scene, const void* listener) = {
         [](Scene&, const void* listener) { WKFramePolicyListenerUse(listener); },
@@ -273,6 +305,19 @@ bool IsArriving(const Scene& scene) {
     return shown && shown->transfer;
 }
 
+void TestAlternatePageOfAnotherThread() {
+    server->Serve("unreadable.css", {PageOf(kUnreadableSheet, "Content-Type: text/css\r\n")});
+    NetworkScene scene;
+    scene.onStart = [](Scene& started) { WKPageStopLoading(started.page); };
+    scene.onFail = [](Scene& failed) { std::thread([&] { LoadAlternate(failed, "<title>1</title><link rel=stylesheet href=unreadable.css>", server->root); }).join(); };
+    scene.Load("file:///page/missing.html");
+    Require(NetworkScene::NextStop() != "no stop");
+    scene.Take();
+    std::thread([&] { LoadAlternate(scene, "<title>2</title>", server->root); }).join();
+    scene.RunUntil({"\nfinish"});
+    RequireText(TitleOf(scene), "2");
+}
+
 void TestEndsOnAnotherThread() {
     server->Serve("silent", {Reply{"", true}});
     for (const std::string address : {"slow", "asked"}) server->Serve(address, {PartOf("<title>Slow</title>", true)});
@@ -323,5 +368,5 @@ void TestEndsOnAnotherThread() {
 }  // namespace
 
 int main() {
-    RunNetworkTests({&TestCallsOfAnotherThread, &TestLoadsThatInterruptEachOther, &TestStateClientOfAnotherThread, &TestAnswersOfAnotherThread, &TestProcessSwapOfAnotherThread, &TestEndsOnAnotherThread});
+    RunNetworkTests({&TestCallsOfAnotherThread, &TestLoadsThatInterruptEachOther, &TestStateClientOfAnotherThread, &TestSchemesOfOtherThreads, &TestAnswersOfAnotherThread, &TestProcessSwapOfAnotherThread, &TestAlternatePageOfAnotherThread, &TestEndsOnAnotherThread});
 }
