@@ -612,6 +612,14 @@ static void CheckTextCodes(const FontMemory* memory, FontHandle font) {
     const std::uint32_t hebrewLinesVisual[]{0x05DC, 0x05E9, '\n', 0x05D1, 0x05D0};
     const unsigned lineOrder[]{1, 0, 2, 4, 3};
     checkVisual(hebrewLines, hebrewLinesVisual, lineOrder, 5, 0x10);
+    const std::uint32_t arabicLines[]{0x0628, 0x062A, '\n', 0x062C, 0x0645};
+    const std::uint32_t arabicLinesVisual[]{0xFE96, 0xFE91, '\n', 0xFEE2, 0xFE9F};
+    checkVisual(arabicLines, arabicLinesVisual, lineOrder, 5, 0x11);
+
+    const std::uint32_t mixedCrlf[]{0x05E9, 0x05DC, '\r', '\n', 0x0641, 0x062D, 0x0635};
+    const std::uint32_t mixedCrlfVisual[]{0x05DC, 0x05E9, '\r', '\n', 0xFEBA, 0xFEA4, 0xFED3};
+    const unsigned mixedCrlfOrder[]{1, 0, 2, 3, 6, 5, 4};
+    checkVisual(mixedCrlf, mixedCrlfVisual, mixedCrlfOrder, 7, 0x11);
     const std::uint32_t marked[]{0x05E9, 0x05B0, 0x05DC};
     const std::uint32_t markedVisual[]{0x05DC, 0x05E9, 0x05B0};
     const unsigned markedOrder[]{2, 0, 1};

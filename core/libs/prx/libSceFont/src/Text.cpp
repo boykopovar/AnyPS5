@@ -185,7 +185,7 @@ bool LayoutVisual(FontStringData& data, bool arabic) {
     }
     std::unique_ptr<UBiDi, decltype(&ubidi_close)> bidi(ubidi_open(), ubidi_close);
     if (!bidi) return false;
-    if (!arabic) ubidi_orderParagraphsLTR(bidi.get(), true);
+    ubidi_orderParagraphsLTR(bidi.get(), true);
     ubidi_setPara(bidi.get(), text.data(), length, data.writingForm == WRITING_FORM_HORIZONTAL_RTL, nullptr, &status);
     const auto* levels = ubidi_getLevels(bidi.get(), &status);
     if (U_FAILURE(status) || !levels) return false;
