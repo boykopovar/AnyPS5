@@ -53,8 +53,8 @@ namespace {
 
 #if defined(__linux__) && defined(__x86_64__) && defined(__GLIBCXX__)
 static_assert(sizeof(ShaderRecompiler::ShaderComputeStageInfo) == 48, "ShaderComputeStageInfo changed: update ShaderRequestJournal codec");
-static_assert(sizeof(ShaderRecompiler::TargetBlend) == 28, "TargetBlend changed: update ShaderRequestJournal codec");
-static_assert(sizeof(ShaderRecompiler::TargetMerge) == 92, "TargetMerge changed: update ShaderRequestJournal codec");
+static_assert(sizeof(ShaderRecompiler::TargetBlend) == 32, "TargetBlend changed: update ShaderRequestJournal codec");
+static_assert(sizeof(ShaderRecompiler::TargetMerge) == 96, "TargetMerge changed: update ShaderRequestJournal codec");
 static_assert(sizeof(ShaderRecompiler::ShaderPixelStageInfo) == 296, "ShaderPixelStageInfo changed: update ShaderRequestJournal codec");
 static_assert(sizeof(ShaderRecompiler::ShaderVertexBufferResource) == 16, "ShaderVertexBufferResource changed: update ShaderRequestJournal codec");
 static_assert(sizeof(ShaderRecompiler::ShaderVertexResourceDestination) == 16, "ShaderVertexResourceDestination changed: update ShaderRequestJournal codec");
@@ -90,7 +90,7 @@ constexpr std::size_t fieldCount() {
 
 static_assert(sizeof(ShaderRecompiler::ShaderVertexBufferResource) == 16, "ShaderVertexBufferResource changed: update ShaderRequestJournal codec");
 static_assert(fieldCount<ShaderRecompiler::ShaderComputeStageInfo>() == 9, "ShaderComputeStageInfo changed: update ShaderRequestJournal codec");
-static_assert(fieldCount<ShaderRecompiler::TargetBlend>() == 10, "TargetBlend changed: update ShaderRequestJournal codec");
+static_assert(fieldCount<ShaderRecompiler::TargetBlend>() == 13, "TargetBlend changed: update ShaderRequestJournal codec");
 static_assert(fieldCount<ShaderRecompiler::TargetMerge>() == 12, "TargetMerge changed: update ShaderRequestJournal codec");
 static_assert(fieldCount<ShaderRecompiler::ShaderPixelStageInfo>() == 45, "ShaderPixelStageInfo changed: update ShaderRequestJournal codec");
 static_assert(fieldCount<ShaderRecompiler::ShaderVertexResourceDestination>() == 4, "ShaderVertexResourceDestination changed: update ShaderRequestJournal codec");
@@ -128,6 +128,7 @@ constexpr std::uint32_t MaxSplitStateWords = 4096u;
 constexpr std::uint32_t MaxMeshBarycentricParameters = 64u;
 constexpr std::uint64_t DefaultMaxMiB = 512u;
 constexpr std::uint32_t DefaultInstanceStepRate = 1u;
+constexpr std::uint8_t DefaultBlendAlphaChannel = 3u;
 
 constexpr std::uint32_t FlagHasCompute = 1u << 0u;
 constexpr std::uint32_t FlagHasPixel = 1u << 1u;
@@ -142,11 +143,13 @@ constexpr std::uint32_t FlagSpecializedImageSelectors = 1u << 9u;
 constexpr std::uint32_t FlagHasLiftedOffsets = 1u << 10u;
 constexpr std::uint32_t FlagInstanceStepRate = 1u << 11u;
 constexpr std::uint32_t FlagMeshLayerLocation = 1u << 12u;
+constexpr std::uint32_t FlagTargetBlendAlpha = 1u << 15u;
+constexpr std::uint32_t FlagFloatTargetBlend = 1u << 16u;
 constexpr std::uint32_t AllRequestFlags =
     FlagHasCompute | FlagHasPixel | FlagHasVertex | FlagHasFloatMode |
     FlagHasGraphics | FlagConvertedSamples | FlagLayerRowSamples | FlagEmulateBarycentrics |
     FlagMeshVerticesPerPrimitive | FlagSpecializedImageSelectors | FlagHasLiftedOffsets |
-    FlagInstanceStepRate | FlagMeshLayerLocation;
+    FlagInstanceStepRate | FlagMeshLayerLocation | FlagTargetBlendAlpha | FlagFloatTargetBlend;
 
 constexpr std::array<std::uint64_t, 2> IdSeeds{0x5eed0001ull, 0x5eed0002ull};
 
@@ -878,7 +881,13 @@ bool prepareRequestRecord(const ShaderRecompiler::RecompileRequest& request, Pre
 
     std::uint32_t flags = 0u;
     if (request.context.compute) flags |= FlagHasCompute;
-    if (request.context.pixel) flags |= FlagHasPixel;
+    if (request.context.pixel) {
+        flags |= FlagHasPixel;
+        for (const auto& merge : request.context.pixel->targetMerges) {
+            if (merge.blend.alphaChannel != DefaultBlendAlphaChannel || merge.blend.clampSource) flags |= FlagTargetBlendAlpha;
+            if (merge.blend.floating) flags |= FlagFloatTargetBlend;
+        }
+    }
     if (request.context.vertex) {
         flags |= FlagHasVertex;
         if (request.context.vertex->instanceStepRate != DefaultInstanceStepRate) flags |= FlagInstanceStepRate;
@@ -925,6 +934,15 @@ bool prepareRequestRecord(const ShaderRecompiler::RecompileRequest& request, Pre
     }
     if ((flags & FlagInstanceStepRate) != 0u) writer.U32(request.context.vertex->instanceStepRate);
     if ((flags & FlagMeshLayerLocation) != 0u) writer.U32(request.graphics->meshLayerLocation);
+    if ((flags & FlagTargetBlendAlpha) != 0u) {
+        for (const auto& merge : request.context.pixel->targetMerges) {
+            writer.U8(merge.blend.alphaChannel);
+            writer.Bool(merge.blend.clampSource);
+        }
+    }
+    if ((flags & FlagFloatTargetBlend) != 0u) {
+        for (const auto& merge : request.context.pixel->targetMerges) writer.Bool(merge.blend.floating);
+    }
 
     out.requestId = ShaderRecompiler::HashBytes<2>(canonical, IdSeeds);
     out.requestPayload.clear();
@@ -1050,6 +1068,18 @@ bool decodeRequestRecordPayload(std::span<const std::byte> payload, JournaledSha
         if (!out.graphics) return false;
         out.graphics->meshLayerLocation = reader.U32();
         if (out.graphics->meshLayerLocation == ShaderRecompiler::BarycentricEmulationLayout::NoLocation) return false;
+    }
+    if ((flags & FlagTargetBlendAlpha) != 0u) {
+        if (!out.pixel) return false;
+        for (auto& merge : out.pixel->targetMerges) {
+            merge.blend.alphaChannel = reader.U8();
+            merge.blend.clampSource = reader.Bool();
+            if (merge.blend.alphaChannel > DefaultBlendAlphaChannel) return false;
+        }
+    }
+    if ((flags & FlagFloatTargetBlend) != 0u) {
+        if (!out.pixel) return false;
+        for (auto& merge : out.pixel->targetMerges) merge.blend.floating = reader.Bool();
     }
     return reader.Done();
 }
