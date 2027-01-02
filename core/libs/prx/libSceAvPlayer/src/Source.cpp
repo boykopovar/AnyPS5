@@ -195,6 +195,7 @@ struct Frame {
     std::uint64_t epoch = 0;
     bool seamless = false;
     std::uint64_t skipBefore = 0;
+    double endTime = 0.0;
 };
 
 struct Decoder {
@@ -373,8 +374,6 @@ public:
             audioDriving = false;
             audioTaken = false;
             audioSkipped = false;
-            presented = false;
-            lastPresented = 0;
             audioHasTimestamp = false;
             lastAudioTimestamp = 0.0;
             earlyAudioEpoch.reset();
@@ -623,12 +622,12 @@ private:
     }
 
     bool followsClockLocked() const {
-        return started && !paused && presented && speed == NormalSpeed && syncMode == SyncModeDefault && presentationClock.Running();
+        return started && !paused && video.current && speed == NormalSpeed && syncMode == SyncModeDefault && presentationClock.Running();
     }
 
-    bool lateForClockLocked(const Decoder& decoder, std::uint64_t timestamp, std::uint64_t epoch) const {
+    bool lateForClockLocked(const Decoder& decoder, double endTime, std::uint64_t epoch) const {
         if (!followsClockLocked() || epoch != clockEpoch || decoder.frames.empty() || decoder.frames.back().epoch != epoch) return false;
-        return static_cast<double>(timestamp + frameDuration()) < presentationClock.Now();
+        return endTime < presentationClock.Now();
     }
 
     void recycleLateLocked(Decoder& decoder) {
@@ -704,7 +703,7 @@ private:
         const bool firstPicture = front.epoch > clockEpoch;
         if (firstPicture) {
             if (synced && audioDriving && speed == NormalSpeed) return false;
-            if (synced && front.seamless && presented && presentationClock.Now() < static_cast<double>(lastPresented + frameDuration())) return false;
+            if (synced && front.seamless && video.current && presentationClock.Now() < video.current->endTime) return false;
             if (holdForLoopWarning(front.epoch)) return false;
             const auto timestamp = static_cast<double>(std::max(front.info.timestamp, front.skipBefore));
             const bool pausedPreview = paused && front.epoch == minEpoch;
@@ -721,14 +720,12 @@ private:
             while (!atSeekTarget && frames.size() > 1 && frames[1].epoch == frames.front().epoch && static_cast<double>(frames[1].info.timestamp) <= now) recycleFront(video);
         }
         present(video, info);
-        presented = true;
-        lastPresented = info.timestamp;
         return true;
     }
 
     bool loopsBeforeVideoEnds(const Frame& next) const {
         if (!next.seamless || next.epoch <= clockEpoch || clockEpoch < minEpoch || video.stream < 0 || !followsClockLocked()) return false;
-        const auto endsLater = [&](std::uint64_t end) { return presentationClock.Now() + static_cast<double>(LoopVideoTailToleranceMs) < static_cast<double>(end); };
+        const auto endsLater = [&](double end) { return presentationClock.Now() + LoopVideoTailToleranceMs < end; };
         const auto& frames = video.frames;
         const bool decoderAdvances = !video.free.empty() || (frames.size() > 1 && frames[0].epoch == clockEpoch && frames[1].epoch == clockEpoch);
         if (video.epoch < next.epoch && decoderAdvances) {
@@ -737,7 +734,7 @@ private:
         }
         const auto queued = std::find_if(frames.rbegin(), frames.rend(), [&](const Frame& frame) { return frame.epoch == clockEpoch; });
         const Frame* last = queued != frames.rend() ? &*queued : video.current ? &*video.current : nullptr;
-        return last && last->epoch == clockEpoch && endsLater(last->info.timestamp + frameDuration());
+        return last && last->epoch == clockEpoch && endsLater(last->endTime);
     }
 
     bool takeAudio(AvPlayerFrameInfoEx& info) {
@@ -988,17 +985,20 @@ private:
         return static_cast<std::uint64_t>(av_rescale(1000, rate.den, rate.num));
     }
 
-    bool videoEndsBeforeTarget(int index, const AVFrame& frame, std::uint64_t timestamp, std::uint64_t target) const {
-        if (target == 0) return false;
+    std::optional<double> videoEndTime(int index, const AVFrame& frame, std::uint64_t timestamp, std::uint64_t skipBefore) const {
         const auto timeBase = format->streams[index]->time_base;
         const auto pts = frame.best_effort_timestamp != AV_NOPTS_VALUE ? frame.best_effort_timestamp : frame.pts;
         if (frame.duration <= 0 || pts == AV_NOPTS_VALUE || timeBase.num <= 0 || timeBase.den <= 0) {
-            return timestamp + frameDuration(index) <= target;
+            const auto end = timestamp + frameDuration(index);
+            if (skipBefore != 0 && end <= skipBefore) return std::nullopt;
+            return static_cast<double>(end);
         }
         using Wide = __int128;
         const Wide end = (static_cast<Wide>(pts) + frame.duration) * timeBase.num * AV_TIME_BASE;
-        const Wide targetMicros = static_cast<Wide>(target) * 1000 + SourceStart(*format);
-        return end <= targetMicros * timeBase.den;
+        const Wide origin = static_cast<Wide>(SourceStart(*format)) * timeBase.den;
+        const Wide unitsPerMs = static_cast<Wide>(1000) * timeBase.den;
+        if (skipBefore != 0 && end - origin <= skipBefore * unitsPerMs) return std::nullopt;
+        return static_cast<double>(end - origin) / static_cast<double>(unitsPerMs);
     }
 
     std::uint64_t frameDuration() const {
@@ -1336,14 +1336,15 @@ private:
             seamless = decoder.seamless;
             decoder.seamless = false;
         }
-        if (videoEndsBeforeTarget(index, frame, timestamp, skipBefore)) {
+        const auto endTime = videoEndTime(index, frame, timestamp, skipBefore);
+        if (!endTime) {
             std::lock_guard lock(mutex);
             decoder.seamless = seamless;
             return true;
         }
         {
             std::lock_guard lock(mutex);
-            if (lateForClockLocked(decoder, timestamp, epoch)) {
+            if (lateForClockLocked(decoder, *endTime, epoch)) {
                 decoder.seamless = seamless;
                 return true;
             }
@@ -1386,8 +1387,7 @@ private:
         }
         for (std::uint32_t row = height; row < alignedHeight; ++row) std::memcpy(buffer + static_cast<std::size_t>(row) * pitch, buffer + static_cast<std::size_t>(height - 1) * pitch, pitch);
         for (std::uint32_t row = chromaHeight; row < alignedHeight / 2; ++row) std::memcpy(chroma + static_cast<std::size_t>(row) * pitch, chroma + static_cast<std::size_t>(chromaHeight - 1) * pitch, pitch);
-        Frame output{buffer, {}, epoch, seamless};
-        output.skipBefore = skipBefore;
+        Frame output{buffer, {}, epoch, seamless, skipBefore, *endTime};
         auto& info = output.info;
         const auto alignedWidth = AlignUp(width, VideoHeightAlignment);
         info.p_data = buffer;
@@ -1519,8 +1519,6 @@ private:
     std::uint64_t reconciledAudioEpoch = 0;
     bool holdAudioEof = false;
     bool audioEofHeld = false;
-    bool presented = false;
-    std::uint64_t lastPresented = 0;
     Clock presentationClock;
 
     std::uint32_t bufferPitch = 0;
