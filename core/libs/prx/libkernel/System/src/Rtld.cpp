@@ -102,7 +102,8 @@ void registerApplicationHeapApi(void* const* api) {
     if (api == nullptr)
         throw std::invalid_argument("RTLD application heap: null allocator API");
     std::array<void*, 10> replacement;
-    std::memcpy(replacement.data(), api, sizeof(replacement));
+    if (!GuestCopyIn_nid_no_patch(replacement.data(), api, sizeof(replacement)))
+        GuestFault_nid_no_patch("sceKernelRtldSetApplicationHeapAPI");
     if (replacement[0] == nullptr || replacement[1] == nullptr)
         throw std::invalid_argument("RTLD application heap: malloc and free are required");
     std::lock_guard lock(rtldHeapMutex);
