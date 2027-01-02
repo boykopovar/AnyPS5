@@ -9,6 +9,7 @@ namespace ShaderRecompiler {
 struct NanPayloadEliminationStats {
     std::uint32_t candidates = 0;
     std::uint32_t removedSelects = 0;
+    std::uint32_t gatedSelects = 0;
     std::uint32_t budgetExhausted = 0;
     std::uint64_t conditionSteps = 0;
 };
@@ -16,6 +17,7 @@ struct NanPayloadEliminationStats {
 class NanPayloadEliminator {
 public:
     [[nodiscard]] NanPayloadEliminationStats Eliminate(IrProgram& program) const;
+    [[nodiscard]] NanPayloadEliminationStats GateColorExports(IrProgram& program) const;
 };
 
 }

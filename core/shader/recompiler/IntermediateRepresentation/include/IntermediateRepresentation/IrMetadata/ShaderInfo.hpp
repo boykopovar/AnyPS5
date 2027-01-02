@@ -65,6 +65,7 @@ struct ShaderInfo {
     bool usesFaultBuffer = false;
     bool dispatchThreadLimit = false;
     bool rasterPrimitive = false;
+    bool colorNanKept = false;
     bool layerExported = false;
     bool smoothOffsetBarycentrics = false;
 

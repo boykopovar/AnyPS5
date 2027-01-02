@@ -227,6 +227,7 @@ std::shared_ptr<DrawDecode> Driver::decodeDraw(const QueueState& queue, const Su
     Graphics::ApplyReadOnlyDepthBoundsComparison(product->state, product->pixel, readOnlyDepthBoundsCompare);
     Graphics::ApplyNativeRasterDepthClamp(context, queue.context, product->state, product->pixel);
     product->pixel.targetExportPacking = Graphics::ExportPackings(product->state);
+    Graphics::MarkNormalizedExports(product->state, product->pixel);
     product->pixel.dualSourceBlend = product->state.dualSourceBlend;
     product->pixel.reversedBlend = product->state.reversedBlend;
     Graphics::DropUnwrittenExports(product->state, product->pixel);

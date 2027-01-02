@@ -574,6 +574,7 @@ IrProgram BuildResourceProgram(const RecompileRequest& request, ShaderPreparatio
     if (nanPayloadElimination && ExactF32Arithmetic()) {
         constexpr NanPayloadEliminator nanPayloadEliminator;
         if (nanPayloadEliminator.Eliminate(program).removedSelects != 0u) deadCodeEliminator.Eliminate(program);
+        if (stageKind == ShaderStageKind::Pixel && nanPayloadEliminator.GateColorExports(program).gatedSelects != 0u) deadCodeEliminator.Eliminate(program);
     }
 
     if (inputInfo.vertex != nullptr) {
@@ -2040,7 +2041,7 @@ std::string SpecializationConstantName(std::uint32_t id) {
         {BufferBase, "buffer", false}, {ImageBase, "image", false}, {VertexBase, "vertex", false}, {PushDataOffset, "push-data-offset", true}, {ExportBase, "export", false},
         {ExportPackingBase, "export-packing", false}, {DualSourceBlend, "dual-source-blend", true}, {PipelineSpecialization::RasterPrimitive, "raster-primitive", true}, {LayerExported, "layer-exported", true},
         {StencilReferenceOffset, "stencil-reference-offset", true}, {ReversedBlend, "reversed-blend", true}, {MeshLayerBase, "mesh-layer-base", true}, {MeshLayerCount, "mesh-layer-count", true},
-        {StorePages, "store-pages", true}, {DepthRemapBase, "depth-remap", false}, {WorkgroupOffsetBase, "workgroup-offset", false}, {AtomicLockTableBase, "atomic-lock-table", false}, {SampleCounterBase, "sample-counter", false}, {HeapCountBase, "heap-count", false},
+        {StorePages, "store-pages", true}, {DepthRemapBase, "depth-remap", false}, {WorkgroupOffsetBase, "workgroup-offset", false}, {AtomicLockTableBase, "atomic-lock-table", false}, {SampleCounterBase, "sample-counter", false}, {ColorNanKept, "color-nan-kept", true}, {HeapCountBase, "heap-count", false},
         {MipCountBase, "mip-count", false}, {CubeFaceLimitBase, "cube-face-limit", false}, {DescriptorQueryBase, "descriptor-query", false}, {StoreQuantizeBase, "store-quantize", false}, {StoreChannelsBase, "store-channels", false}, {DescriptorIndexBase, "descriptor-index", false}, {CompareBase, "compare", false},
         {UnnormalizedBaseLevelBase, "unnormalized-base-level", false}, {MinLodBase, "min-lod", false}, {GatherLodBase, "gather-lod", false}, {GatherImageMinLodBase, "gather-image-min-lod", false},
         {FmaskFormatBase, "fmask-format", false}, {VolumeGatherBase, "volume-gather", false}, {GatherImageShapeBase, "gather-image-shape", false}, {StorageReadBase, "storage-read", false},
@@ -2279,11 +2280,12 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
     if (variant.bindings.layout.UsesPushData()) moduleKey.push_back(request.layout.pushConstantOffsetBytes / 4u);
     if (!artifact.stencilReferences.empty()) moduleKey.push_back(request.layout.pushConstantOffsetBytes / 4u + artifact.stencilReferenceDword);
     if (request.context.pixel) {
-        for (const auto packing : request.context.pixel->targetExportPacking) moduleKey.push_back(static_cast<std::uint32_t>(packing));
+        for (const auto packing : request.context.pixel->targetExportPacking) moduleKey.push_back(static_cast<std::uint32_t>(packing == ColorExportPacking::Normalized ? ColorExportPacking::None : packing));
         moduleKey.push_back(request.context.pixel->dualSourceBlend ? 1u : 0u);
         moduleKey.push_back(request.context.pixel->reversedBlend);
         if (variant.info.info.rasterPrimitive) moduleKey.push_back(static_cast<std::uint32_t>(request.context.pixel->rasterPrimitive));
         if (variant.info.info.layerExported) moduleKey.push_back(request.context.pixel->layerExported ? 1u : 0u);
+        if (variant.info.info.colorNanKept) moduleKey.push_back(KeepsColorNans(*request.context.pixel) ? 1u : 0u);
     }
     const bool depthRemap = request.target.depthRangeRemap && (request.shader.stage == ShaderStage::Vertex || request.shader.stage == ShaderStage::TessellationEvaluation) && request.context.vertex.has_value();
     if (depthRemap) {
@@ -2349,6 +2351,7 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
                 constants.push_back({PipelineSpecialization::ReversedBlend, moduleKey[index++]});
                 if (variant.info.info.rasterPrimitive) constants.push_back({PipelineSpecialization::RasterPrimitive, moduleKey[index++]});
                 if (variant.info.info.layerExported) constants.push_back({PipelineSpecialization::LayerExported, moduleKey[index++]});
+                if (variant.info.info.colorNanKept) constants.push_back({PipelineSpecialization::ColorNanKept, moduleKey[index++]});
             }
             if (depthRemap) {
                 for (std::uint32_t word = 0; word < PipelineSpecialization::DepthRemapWords; ++word) constants.push_back({PipelineSpecialization::DepthRemapBase + word, moduleKey[index++]});
@@ -3675,6 +3678,18 @@ std::shared_ptr<const SourceHandle> ResolveSource(const RecompileRequest& reques
 
 std::shared_ptr<const SourceHandle> PrepareShader(const RecompileRequest& request) {
     return PrepareShader(request, nullptr);
+}
+
+bool KeepsColorNans(const ShaderPixelStageInfo& pixel) {
+    if (pixel.alphaToCoverage || pixel.dualSourceBlend || pixel.reversedBlend != 0u || !pixel.targetMerges.empty()) return true;
+    for (std::size_t target = 0; target < pixel.targetOutputMode.size(); ++target) {
+        const auto mode = pixel.targetOutputMode[target];
+        if (mode == 0u) continue;
+        const auto packing = pixel.targetExportPacking[target];
+        const bool floatExport = mode <= 4u || mode == 9u;
+        if (!floatExport || (packing != ColorExportPacking::Normalized && !TruncatesUnorm(packing))) return true;
+    }
+    return false;
 }
 
 std::shared_ptr<const SourceHandle> PrepareShader(const RecompileRequest& request, ShaderPreparationContext* preparation) {

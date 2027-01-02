@@ -156,10 +156,11 @@ enum class ColorExportPacking : std::uint8_t {
     UnormTruncated10_10_10_2,
     UnormTruncated5_6_5,
     UnormTruncated5_5_5_1,
-    Unorm10_10_10_2
+    Unorm10_10_10_2,
+    Normalized
 };
 
-inline constexpr auto LastColorExportPacking = ColorExportPacking::Unorm10_10_10_2;
+inline constexpr auto LastColorExportPacking = ColorExportPacking::Normalized;
 
 constexpr bool TruncatesUnorm(ColorExportPacking packing) {
     return packing >= ColorExportPacking::UnormTruncated8 && packing <= ColorExportPacking::UnormTruncated5_5_5_1;
@@ -314,6 +315,8 @@ struct ShaderPixelStageInfo {
         return quadPixelMask;
     }
 };
+
+[[nodiscard]] bool KeepsColorNans(const ShaderPixelStageInfo& pixel);
 
 struct ShaderVertexBufferResource {
     std::array<std::uint32_t, 4> fields;
