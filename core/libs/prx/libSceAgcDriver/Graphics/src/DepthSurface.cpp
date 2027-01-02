@@ -1842,6 +1842,11 @@ public:
 
     std::uint64_t StencilEnd() const { return target.stencilAddress != 0 ? target.stencilAddress + stencilBytes() : 0; }
 
+    void AppendRanges(std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges) const {
+        ranges.emplace_back(target.address, target.address + depthBytes());
+        if (target.stencilAddress != 0) ranges.emplace_back(target.stencilAddress, target.stencilAddress + stencilBytes());
+    }
+
     bool Overlaps(std::uint64_t address, std::uint64_t bytes) const {
         const auto end = address + bytes;
         if (address < target.address + depthBytes() && target.address < end) return true;
@@ -7258,10 +7263,21 @@ static bool holdsStaleResults(const Surface& surface) {
     return surface.AnyStale() || surface.stencilStale || surface.stencilFill.has_value() || surface.depthFill.has_value();
 }
 
-bool DepthSurfacePendingResultsOverlap(std::uint64_t address, std::size_t bytes) {
+static bool holdsPendingResults(const DepthSurface& surface, std::uint64_t address, std::size_t bytes) {
     const auto end = bytes > std::numeric_limits<std::uint64_t>::max() - address ? std::numeric_limits<std::uint64_t>::max() : address + bytes;
+    return liveSurface(surface) && ((holdsStaleResults(surface) && surface.Overlaps(address, bytes)) || surface.ClearPendingIn(address, end));
+}
+
+bool DepthSurfacePendingResultsOverlap(std::uint64_t address, std::size_t bytes) {
     std::lock_guard lock(surfacesMutex());
-    return std::any_of(surfaces().begin(), surfaces().end(), [&](const auto& surface) { return liveSurface(*surface) && ((holdsStaleResults(*surface) && surface->Overlaps(address, bytes)) || surface->ClearPendingIn(address, end)); });
+    return std::any_of(surfaces().begin(), surfaces().end(), [&](const auto& surface) { return holdsPendingResults(*surface, address, bytes); });
+}
+
+void AppendDepthSurfacePendingResultRanges(std::uint64_t address, std::size_t bytes, std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges) {
+    std::lock_guard lock(surfacesMutex());
+    for (const auto& surface : surfaces()) {
+        if (holdsPendingResults(*surface, address, bytes)) surface->AppendRanges(ranges);
+    }
 }
 
 template <typename Surface>
