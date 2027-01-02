@@ -40,3 +40,7 @@ inline std::string GuestTimeZoneNameToUtf8(const char* name, unsigned int codePa
 #endif
 
 int GuestZoneIsDst_nid_no_patch(std::string_view name);
+
+#ifndef _WIN32
+extern "C" const char* HostTimeZone_nid_no_patch();
+#endif
