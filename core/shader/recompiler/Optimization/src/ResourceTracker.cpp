@@ -4013,7 +4013,11 @@ private:
     static void Merge(ImageResource& image, const MemoryInfo& memory, IrOpcode op, std::uint32_t pc, bool& pairedStoresOnly) {
         image.optionalDescriptor = image.optionalDescriptor && memory.descriptorWebArm;
         const auto access = ImageOpcodeInfoOf(op).access;
-        if (memory.imagePacked && op != IrOpcode::ImageRead && op != IrOpcode::ImageWrite) image.tableOperation = TableOperation::Unsupported;
+        const bool packedGather = op == IrOpcode::ImageGatherRaw &&
+            (memory.imageSampleFlags & RdnaImageSampleFlagGatherHorizontal) != 0u &&
+            (memory.imageSampleFlags & (RdnaImageSampleFlagCompare | RdnaImageSampleFlagLodClamp)) == 0u &&
+            ((memory.imageSampleFlags & RdnaImageSampleFlagGatherEight) == 0u || memory.imageDimension == RdnaImageDimension::Dim2D);
+        if (memory.imagePacked && op != IrOpcode::ImageRead && op != IrOpcode::ImageWrite && !packedGather) image.tableOperation = TableOperation::Unsupported;
         const bool atomic = access == ImageAccess::Atomic;
         const bool write = access == ImageAccess::Write || atomic;
         const bool atomic64 = IsImageAtomic64Opcode(op);

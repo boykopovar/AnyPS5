@@ -24,6 +24,8 @@ struct ImageTableElement {
     SamplerMask samplers{};
     bool atomic = false;
     bool atomic64 = false;
+    std::uint8_t mipOffset = 0;
+    std::uint8_t mipCount = 1;
 
     bool operator==(const ImageTableElement& other) const = default;
 };

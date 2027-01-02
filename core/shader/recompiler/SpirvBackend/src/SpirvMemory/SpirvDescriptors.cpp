@@ -4,6 +4,7 @@
 #include "SpirvBackend/SpirvMemory/SpirvConstants.hpp"
 #include "SpirvBackend/SpirvEmitterHelpers.hpp"
 #include "PipelineSpecialization.hpp"
+#include "RuntimeAbi.hpp"
 #include "RdnaDecoder/RdnaDescriptorFormat.hpp"
 #include <spirv/unified1/spirv.hpp>
 #include <algorithm>
@@ -300,11 +301,73 @@ void EmitStorageImageWrite(SpirvEmitterState& state, std::uint32_t resource, std
     const auto imageType = ImageType(state, image);
     const auto pointerType = state.module.Type(spv::OpTypePointer, spv::StorageClassUniformConstant, imageType);
     if (image.table != NoTable) {
-        if (RdnaImageDimensionInfoFor(image.dimension).multisampled != 0u || image.mipMode == ImageMipMode::DynamicStorage) FailEmit("an image table store to a multisampled image or through dynamic mips is not implemented");
-        const auto descriptor = state.module.AllocateId();
-        state.module.AddFunction(spv::OpLoad, imageType, descriptor, TableStorageImagePointer(state, kind, resource, pointerType));
-        DecorateTableNonUniform(state, descriptor);
-        state.module.AddFunction(spv::OpImageWrite, descriptor, coord, texel);
+        if (RdnaImageDimensionInfoFor(image.dimension).multisampled != 0u) FailEmit("an image table store to a multisampled image is not implemented");
+        if (image.mipMode != ImageMipMode::DynamicStorage) {
+            const auto descriptor = state.module.AllocateId();
+            state.module.AddFunction(spv::OpLoad, imageType, descriptor, TableStorageImagePointer(state, kind, resource, pointerType));
+            DecorateTableNonUniform(state, descriptor);
+            state.module.AddFunction(spv::OpImageWrite, descriptor, coord, texel);
+            return;
+        }
+        const auto found = std::find_if(state.tableImageVariables.begin(), state.tableImageVariables.end(), [&](const SpirvTableImageVariable& variable) { return variable.kind == kind; });
+        if (found == state.tableImageVariables.end() || !state.tableAccess.active) ExitDescriptorBindingFailure(state, kind, resource, "image storage table array was not emitted for the mode");
+        const auto u32 = TypeU32(state);
+        const auto first = EmitAndConstant(state, Binary(state, spv::OpShiftRightLogical, u32, state.tableAccess.dword3, ConstantU32(state, 12u)), 0xfu);
+        const auto last = EmitAndConstant(state, Binary(state, spv::OpShiftRightLogical, u32, state.tableAccess.dword3, ConstantU32(state, 16u)), 0xfu);
+        const auto count = Binary(state, spv::OpIAdd, u32, Binary(state, spv::OpISub, u32, last, first), ConstantU32(state, 1u));
+        const bool nonUniformStorage = std::ranges::find(state.supportedCapabilities, spv::CapabilityStorageImageArrayNonUniformIndexing) != state.supportedCapabilities.end();
+        if (nonUniformStorage) {
+            const auto active = Binary(state, spv::OpULessThan, TypeBool(state), mipLod, count);
+            const auto writeLabel = state.module.AllocateId();
+            const auto mergeLabel = state.module.AllocateId();
+            state.module.AddFunction(spv::OpSelectionMerge, mergeLabel, spv::SelectionControlMaskNone);
+            state.module.AddFunction(spv::OpBranchConditional, active, writeLabel, mergeLabel);
+            EmitLabel(state, writeLabel);
+            state.module.EmitCapability(spv::CapabilityShaderNonUniform);
+            state.module.EmitCapability(spv::CapabilityStorageImageArrayNonUniformIndexing);
+            const auto index = Binary(state, spv::OpIAdd, u32, state.tableAccess.element, mipLod);
+            const auto pointer = state.module.AllocateId();
+            state.module.AddFunction(spv::OpAccessChain, pointerType, pointer, found->variable, index);
+            state.module.AddAnnotation(spv::OpDecorate, pointer, spv::DecorationNonUniform);
+            const auto descriptor = state.module.AllocateId();
+            state.module.AddFunction(spv::OpLoad, imageType, descriptor, pointer);
+            state.module.AddAnnotation(spv::OpDecorate, descriptor, spv::DecorationNonUniform);
+            state.module.AddFunction(spv::OpImageWrite, descriptor, coord, texel);
+            state.module.AddFunction(spv::OpBranch, mergeLabel);
+            EmitLabel(state, mergeLabel);
+            return;
+        }
+        const auto mergeLabel = state.module.AllocateId();
+        std::vector<std::uint32_t> labels(RuntimeAbi::StorageMipSlots);
+        std::vector<std::uint32_t> words{spv::OpSwitch, mipLod, mergeLabel};
+        for (std::uint32_t mip = 0; mip < RuntimeAbi::StorageMipSlots; mip++) {
+            labels[mip] = state.module.AllocateId();
+            words.push_back(mip);
+            words.push_back(labels[mip]);
+        }
+        state.module.AddFunction(spv::OpSelectionMerge, mergeLabel, spv::SelectionControlMaskNone);
+        state.module.AddFunction(std::span<const std::uint32_t>(words));
+        for (std::uint32_t mip = 0; mip < RuntimeAbi::StorageMipSlots; mip++) {
+            EmitLabel(state, labels[mip]);
+            const auto active = Binary(state, spv::OpULessThan, TypeBool(state), ConstantU32(state, mip), count);
+            const auto writeLabel = state.module.AllocateId();
+            const auto nextLabel = state.module.AllocateId();
+            state.module.AddFunction(spv::OpSelectionMerge, nextLabel, spv::SelectionControlMaskNone);
+            state.module.AddFunction(spv::OpBranchConditional, active, writeLabel, nextLabel);
+            EmitLabel(state, writeLabel);
+            const auto index = mip == 0u ? state.tableAccess.element : Binary(state, spv::OpIAdd, u32, state.tableAccess.element, ConstantU32(state, mip));
+            const auto pointer = state.module.AllocateId();
+            state.module.AddFunction(spv::OpAccessChain, pointerType, pointer, found->variable, index);
+            DecorateTableNonUniform(state, pointer);
+            const auto descriptor = state.module.AllocateId();
+            state.module.AddFunction(spv::OpLoad, imageType, descriptor, pointer);
+            DecorateTableNonUniform(state, descriptor);
+            state.module.AddFunction(spv::OpImageWrite, descriptor, coord, texel);
+            state.module.AddFunction(spv::OpBranch, nextLabel);
+            EmitLabel(state, nextLabel);
+            state.module.AddFunction(spv::OpBranch, mergeLabel);
+        }
+        EmitLabel(state, mergeLabel);
         return;
     }
     const auto arrayIndex = ResourceForDescriptor(state, kind, resource);

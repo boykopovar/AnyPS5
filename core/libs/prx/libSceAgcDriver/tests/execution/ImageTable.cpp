@@ -5356,6 +5356,231 @@ void RunForcedDegammaTests(AgcDriver::VulkanDevice& device) {
     std::puts("image table: a sampler that forces degamma decodes a UNORM entry as sRGB");
 }
 
+void RunDynamicStorageMipTableTests(AgcDriver::VulkanDevice& device) {
+    alignas(256) constexpr std::array<std::uint32_t, 19> code{
+        0xf4080100u, 0xfa000000u, 0xf4080200u, 0xfa000010u,
+        0x8f108202u, 0xf4200444u, 0x20000000u, 0x9312b011u,
+        0xf42c0902u, 0x24000010u,
+        0x36020083u, 0x2c040084u, 0x2c060082u, 0x36060683u,
+        0x7e080300u, 0xf0240108u, 0x00090401u, 0xbf810000u,
+        0xbf810000u,
+    };
+    alignas(256) constexpr std::array<std::uint32_t, 28> readCode{
+        0xf4080100u, 0xfa000000u, 0xf4080200u, 0xfa000010u,
+        0xf4080700u, 0xfa000020u,
+        0x8f108202u, 0xf4200444u, 0x20000000u, 0x9312b011u,
+        0xf42c0902u, 0x24000010u,
+        0x36020083u, 0x2c040084u, 0x36040481u, 0x2c060082u, 0x36060683u,
+        0xf0040f08u, 0x00090401u,
+        0x7e120202u, 0x34101286u, 0x4a101100u, 0x34101084u,
+        0xe0781000u, 0x80070408u, 0xbf810000u, 0xbf810000u, 0xbf810000u,
+    };
+    constexpr std::uint32_t texWidth = 256u;
+    constexpr std::uint32_t texHeight = 256u;
+    constexpr std::size_t backingBytes = 2u * 1024u * 1024u;
+    alignas(4096) static std::array<std::uint8_t, backingBytes + 65536u> storageA{};
+    alignas(4096) static std::array<std::uint8_t, backingBytes + 65536u> storageB{};
+    auto* const bytesA = reinterpret_cast<std::uint8_t*>((reinterpret_cast<std::uintptr_t>(storageA.data()) + 0xffffu) & ~std::uintptr_t{0xffffu});
+    auto* const bytesB = reinterpret_cast<std::uint8_t*>((reinterpret_cast<std::uintptr_t>(storageB.data()) + 0xffffu) & ~std::uintptr_t{0xffffu});
+    const auto makeDescriptor = [&](void* base, std::uint32_t mipCount) {
+        AgcDriver::Graphics::GuestTextureResource resource{};
+        resource.baseAddress = reinterpret_cast<std::uintptr_t>(base);
+        resource.width = texWidth;
+        resource.height = texHeight;
+        resource.mipCount = mipCount;
+        resource.lastLevel = mipCount - 1u;
+        resource.tileMode = AgcDriver::Graphics::TextureTileMode::kZ64KBX;
+        resource.dimension = AgcDriver::Graphics::TextureDimension::k2D;
+        resource.format = Format32UInt;
+        resource.dstSelX = 4;
+        resource.dstSelY = 5;
+        resource.dstSelZ = 6;
+        resource.dstSelW = 7;
+        return AgcDriver::Graphics::EncodeTextureResource(resource);
+    };
+    const auto wordsA = makeDescriptor(bytesA, 3u);
+    const auto wordsB = makeDescriptor(bytesB, 1u);
+    const auto geomA = AgcDriver::Graphics::DescribeSurface(AgcDriver::Graphics::DecodeTextureResource(wordsA));
+    const auto geomB = AgcDriver::Graphics::DescribeSurface(AgcDriver::Graphics::DecodeTextureResource(wordsB));
+    Require(geomA.guestBytes <= backingBytes && geomB.guestBytes <= backingBytes, "dynamic storage mip table: test surface exceeds backing storage");
+    struct Registration {
+        void* data;
+        Registration(void* data, std::size_t bytes) : data(data) { GuestAllocations::Mutation().Add(data, bytes, true, true, true); }
+        ~Registration() { GuestAllocations::Mutation().Remove(data); }
+    } regA(bytesA, static_cast<std::size_t>(geomA.guestBytes)), regB(bytesB, static_cast<std::size_t>(geomB.guestBytes));
+    const auto fillSentinel = [&](std::uint8_t* ptr, std::uint64_t bytes) {
+        std::memset(ptr, 0xaa, static_cast<std::size_t>(bytes));
+        AgcDriver::GuestMemory::CollectWrites(reinterpret_cast<std::uintptr_t>(ptr), static_cast<std::size_t>(bytes));
+    };
+    fillSentinel(bytesA, geomA.guestBytes);
+    fillSentinel(bytesB, geomB.guestBytes);
+    Table = {};
+    const auto recordWords = Stride / 4u;
+    std::copy_n(wordsA.begin(), 4u, Table.begin() + 4u);
+    std::copy_n(wordsA.begin() + 4u, 4u, Table.begin() + 8u);
+    std::copy_n(wordsB.begin(), 4u, Table.begin() + recordWords + 4u);
+    std::copy_n(wordsB.begin() + 4u, 4u, Table.begin() + recordWords + 8u);
+    Keys = {};
+    Keys[0] = 0u;
+    Keys[1] = 1u;
+    const auto outcome = Run(device, code, 2, Lanes, 64);
+    AgcDriver::Graphics::StorageTexture::FlushAllPending("dynamic storage mip table test");
+    device.WaitIdle();
+    Require(!Faulted(outcome), "dynamic storage mip table: image_store_mip through an image table faulted:\n" + outcome.log);
+    Require(outcome.imageTableCount == 4u, "dynamic storage mip table: expected 4 consecutive storage slots (3 + 1), got " + std::to_string(outcome.imageTableCount));
+    const auto read = Run(device, readCode, 2, Lanes, 64);
+    Require(!Faulted(read), "dynamic storage mip table: image_load_mip readback faulted:\n" + read.log);
+    for (std::uint32_t mip = 0u; mip < 3u; ++mip) {
+        for (std::uint32_t x = 0u; x < 4u; ++x) {
+            const auto expected = mip * 4u + x;
+            const auto actual = read.words[(mip * 4u + x) * 4u];
+            Require(actual == expected, "dynamic storage mip table: A mip " + std::to_string(mip) + " x " + std::to_string(x) + " got " + Hex(actual) + ", expected " + Hex(expected));
+            const auto row1Expected = 16u + mip * 4u + x;
+            const auto row1 = read.words[(16u + mip * 4u + x) * 4u];
+            Require(row1 == row1Expected, "dynamic storage mip table: A mip " + std::to_string(mip) + " row 1 x " + std::to_string(x) + " got " + Hex(row1) + ", expected " + Hex(row1Expected));
+        }
+    }
+    for (std::uint32_t mip = 0u; mip < 1u; ++mip) {
+        for (std::uint32_t x = 0u; x < 4u; ++x) {
+            const auto expected = mip * 4u + x;
+            const auto actual = read.words[(Lanes + mip * 4u + x) * 4u];
+            Require(actual == expected, "dynamic storage mip table: B mip " + std::to_string(mip) + " x " + std::to_string(x) + " got " + Hex(actual) + ", expected " + Hex(expected));
+            const auto row1Expected = 16u + mip * 4u + x;
+            const auto row1 = read.words[(Lanes + 16u + mip * 4u + x) * 4u];
+            Require(row1 == row1Expected, "dynamic storage mip table: B mip " + std::to_string(mip) + " row 1 x " + std::to_string(x) + " got " + Hex(row1) + ", expected " + Hex(row1Expected));
+        }
+    }
+    fillSentinel(bytesA, geomA.guestBytes);
+    Keys[0] = 6u;
+    const auto nullOutcome = Run(device, code, 1, Lanes, 64);
+    AgcDriver::Graphics::StorageTexture::FlushAllPending("dynamic storage mip table null test");
+    device.WaitIdle();
+    Require(!Faulted(nullOutcome), "dynamic storage mip table: null entry faulted:\n" + nullOutcome.log);
+    Keys[0] = 0u;
+    const auto nullRead = Run(device, readCode, 1, Lanes, 64);
+    Require(!Faulted(nullRead) && nullRead.words[0] == 0xaaaaaaaau, "dynamic storage mip table: null entry modified surface A");
+    SetClassRecords();
+    std::puts("image table: dynamic storage mip stores write each entry's own mip range");
+}
+
+void RunPackedGatherImageTableTests(AgcDriver::VulkanDevice& device) {
+    constexpr std::uint32_t Format8UNorm = 1;
+    constexpr std::uint32_t Format8888UNorm = 56;
+    constexpr std::uint32_t TypeCube = 12;
+    alignas(256) static std::array<std::uint32_t, Width * Height> texelsA{};
+    alignas(256) static std::array<std::uint32_t, Width * Height> texelsB{};
+    alignas(256) static std::array<std::uint8_t, Width * Height> bytesA{};
+    alignas(256) static std::array<std::uint8_t, Width * Height> bytesB{};
+    for (std::uint32_t index = 0; index < texelsA.size(); ++index) {
+        texelsA[index] = 0x80402001u + index;
+        texelsB[index] = 0x10203041u + index;
+    }
+    for (std::uint32_t index = 0; index < bytesA.size(); ++index) {
+        bytesA[index] = static_cast<std::uint8_t>(0x11u + index);
+        bytesB[index] = static_cast<std::uint8_t>(0x91u + index);
+    }
+    const auto imageA = Image(texelsA.data(), Format8888UNorm);
+    const auto imageB = Image(texelsB.data(), Format8888UNorm);
+    const std::array<std::uint32_t, 4> borderSampler{6u, (2u * 256u) << 12u, 0u, 0u};
+
+    auto directCode = TableDirectSamplerCode;
+    directCode[21] = 0xf1888f08u;
+    Table = {};
+    SetRecord(0, PointClamp, imageA);
+    SetRecord(1, PointClamp, imageB);
+    Keys = {};
+    Keys[1] = 1u;
+    std::copy_n(PointClamp.begin(), 4u, Srt.begin() + 12);
+    const auto edge = Run(device, directCode, 2, Lanes, 64);
+    Require(!Faulted(edge), "image table: image_gather4h_pck through an image table faulted:\n" + edge.log);
+    for (std::uint32_t group = 0; group < 2u; ++group) {
+        const auto& src = group == 0u ? texelsA : texelsB;
+        for (std::uint32_t lane = 0; lane < Lanes; ++lane) {
+            for (std::uint32_t word = 0; word < 4u; ++word) {
+                const auto column = std::clamp(static_cast<std::int32_t>(lane) + static_cast<std::int32_t>(word) - 1, 0, static_cast<std::int32_t>(Width) - 1);
+                const auto got = edge.words[(group * Lanes + lane) * 4u + word];
+                Require(got == src[column], "image table: image_gather4h_pck edge clamp group " + std::to_string(group) + " lane " + std::to_string(lane) + " word " + std::to_string(word) + " got " + Hex(got) + ", expected " + Hex(src[column]));
+            }
+        }
+    }
+
+    std::copy_n(borderSampler.begin(), 4u, Srt.begin() + 12);
+    const auto border = Run(device, directCode, 2, Lanes, 64);
+    Require(!Faulted(border), "image table: image_gather4h_pck with a direct border sampler faulted:\n" + border.log);
+    for (std::uint32_t group = 0; group < 2u; ++group) {
+        const auto& src = group == 0u ? texelsA : texelsB;
+        for (std::uint32_t lane = 0; lane < Lanes; ++lane) {
+            for (std::uint32_t word = 0; word < 4u; ++word) {
+                const auto raw = static_cast<std::int32_t>(lane) + static_cast<std::int32_t>(word) - 1;
+                const auto expected = raw < 0 || raw >= static_cast<std::int32_t>(Width) ? 0u : src[raw];
+                const auto got = border.words[(group * Lanes + lane) * 4u + word];
+                Require(got == expected, "image table: image_gather4h_pck border clamp group " + std::to_string(group) + " lane " + std::to_string(lane) + " word " + std::to_string(word) + " got " + Hex(got) + ", expected " + Hex(expected));
+            }
+        }
+    }
+
+    auto bothCode = TableCode;
+    bothCode[19] = 0xf1888f08u;
+    SetRecord(0, borderSampler, imageA);
+    SetRecord(1, PointClamp, imageB);
+    const auto both = Run(device, bothCode, 2, Lanes, 64);
+    Require(!Faulted(both), "image table: image_gather4h_pck through image and sampler tables faulted:\n" + both.log);
+    for (std::uint32_t group = 0; group < 2u; ++group) {
+        const auto& src = group == 0u ? texelsA : texelsB;
+        for (std::uint32_t lane = 0; lane < Lanes; ++lane) {
+            for (std::uint32_t word = 0; word < 4u; ++word) {
+                const auto column = std::clamp(static_cast<std::int32_t>(lane) + static_cast<std::int32_t>(word) - 1, 0, static_cast<std::int32_t>(Width) - 1);
+                const auto got = both.words[(group * Lanes + lane) * 4u + word];
+                Require(got == src[column], "image table: image_gather4h_pck both tables group " + std::to_string(group) + " lane " + std::to_string(lane) + " word " + std::to_string(word) + " got " + Hex(got) + ", expected " + Hex(src[column]));
+            }
+        }
+    }
+
+    auto gather8Code = TableDirectSamplerCode;
+    gather8Code[21] = 0xf18c8f08u;
+    Table = {};
+    SetRecord(0, PointClamp, Image(bytesA.data(), Format8UNorm));
+    SetRecord(1, PointClamp, Image(bytesB.data(), Format8UNorm));
+    Keys = {};
+    Keys[1] = 1u;
+    std::copy_n(PointClamp.begin(), 4u, Srt.begin() + 12);
+    const auto gather8 = Run(device, gather8Code, 2, Lanes, 64);
+    Require(!Faulted(gather8), "image table: image_gather8h_pck through an image table faulted:\n" + gather8.log);
+    for (std::uint32_t group = 0; group < 2u; ++group) {
+        const auto& src = group == 0u ? bytesA : bytesB;
+        for (std::uint32_t lane = 0; lane < Lanes; ++lane) {
+            std::uint64_t expected = 0u;
+            for (std::uint32_t element = 0u; element < 8u; ++element) {
+                const auto column = std::clamp(static_cast<std::int32_t>(lane) + static_cast<std::int32_t>(element) - 3, 0, static_cast<std::int32_t>(Width) - 1);
+                expected |= static_cast<std::uint64_t>(src[column]) << (element * 8u);
+            }
+            const auto base = (group * Lanes + lane) * 4u;
+            Require(gather8.words[base] == static_cast<std::uint32_t>(expected) && gather8.words[base + 1u] == static_cast<std::uint32_t>(expected >> 32u) && gather8.words[base + 2u] == 0u && gather8.words[base + 3u] == 0u,
+                "image table: image_gather8h_pck group " + std::to_string(group) + " lane " + std::to_string(lane) + " returned wrong packed words");
+        }
+    }
+
+    auto swizzled = imageB;
+    swizzled[3] = (swizzled[3] & ~0xfffu) | 0xfa5u;
+    Table = {};
+    SetRecord(0, PointClamp, imageA);
+    SetRecord(1, PointClamp, swizzled);
+    Keys = {};
+    Keys[1] = 1u;
+    const auto badSwizzle = Run(device, directCode, 2, Lanes, 64);
+    Require(Faulted(badSwizzle), "image table: image_gather4h_pck accepted a non-identity swizzled table entry");
+
+    auto cube = Image(texelsB.data(), Format8888UNorm, TypeCube);
+    Table = {};
+    SetRecord(0, PointClamp, imageA);
+    SetRecord(1, PointClamp, cube);
+    const auto badCube = Run(device, directCode, 2, Lanes, 64);
+    Require(Faulted(badCube), "image table: image_gather4h_pck accepted a cube table entry");
+
+    SetClassRecords();
+    std::puts("image table: image_gather4h_pck and image_gather8h_pck read image tables and reject invalid entries");
+}
+
 void RunPackedGatherTableSamplerTests(AgcDriver::VulkanDevice& device) {
     constexpr std::uint32_t Format8888UNorm = 56;
     alignas(256) static std::array<std::uint32_t, Width * Height> texels{};
@@ -6171,12 +6396,14 @@ int main(int argc, char** argv) {
             RunModeTests(*device);
             RunForcedDegammaTests(*device);
             RunPackedGatherTableSamplerTests(*device);
+            RunPackedGatherImageTableTests(*device);
         }
         if (runs(Groups[0]) || runs(Groups[4])) {
             if (BindlessHeap()) Require(device->BindlessService() != nullptr && device->BindlessService()->Totals().entries != 0u, "image table: the bindless run put no entry into the texture service");
         }
         if (runs(Groups[1])) {
             RunStoreTests(*device);
+            RunDynamicStorageMipTableTests(*device);
             RunStoreUintViewTests(*device);
             RunDepthStorageTableTests(*device);
             RunAtomicTests(*device);

@@ -9601,12 +9601,18 @@ void ShaderResources::resolveImageTables() {
             else if (needsSource(element)) record(element).live = true;
             else record(element) = ReusedTableElement{{}, {}, {}, 0, false, true, message};
         };
+        std::uint32_t lastStorageElement = std::numeric_limits<std::uint32_t>::max();
         for (std::uint32_t position = 0; position < binding.count; ++position) {
             const auto element = order.empty() ? position : order[position];
             const auto words = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(element) * 8u, 8u);
+            const auto mipOffset = element < binding.imageMips.size() ? binding.imageMips[element] : 0u;
+            const auto firstElement = mipOffset <= element ? element - mipOffset : element;
+            if (mipOffset > 0u && (table.map[faults + firstElement] & ShaderRecompiler::ImageTableAbi::PoisonFlag) != 0u) {
+                continue;
+            }
             const auto absolute = static_cast<std::uint64_t>(table.elementBase) + element;
             if (absolute >= context.imageTableCapacity) {
-                table.map[faults + element] = rejectTableElement(table, words, capacityMessage());
+                table.map[faults + firstElement] = rejectTableElement(table, words, capacityMessage());
                 reusable = false;
                 continue;
             }
@@ -9648,7 +9654,7 @@ void ShaderResources::resolveImageTables() {
                 decoded.rejected = error.what();
             }
             if (!decoded.rejected.empty()) {
-                table.map[faults + element] = rejectTableElement(table, words, decoded.rejected);
+                table.map[faults + firstElement] = rejectTableElement(table, words, decoded.rejected);
                 recordRejected(element, decoded.rejected);
                 continue;
             }
@@ -9660,29 +9666,39 @@ void ShaderResources::resolveImageTables() {
                 reusable = false;
                 const auto storageBinding = storageTableBindings[table.set];
                 if (storageBinding == std::numeric_limits<std::size_t>::max()) {
-                    table.map[faults + element] = rejectTableElement(table, words, "set " + std::to_string(table.set) + " has no image storage table, but the shader stores to its table element " + std::to_string(absolute));
+                    table.map[faults + firstElement] = rejectTableElement(table, words, "set " + std::to_string(table.set) + " has no image storage table, but the shader stores to its table element " + std::to_string(absolute));
                     continue;
                 }
                 if (absolute >= StorageTableCapacity(context)) {
-                    table.map[faults + element] = rejectTableElement(table, words, "the stored table element " + std::to_string(absolute) + " of set " + std::to_string(table.set) + " is past the image storage table's capacity of " + std::to_string(StorageTableCapacity(context)) + " images");
+                    table.map[faults + firstElement] = rejectTableElement(table, words, "the stored table element " + std::to_string(absolute) + " of set " + std::to_string(table.set) + " is past the image storage table's capacity of " + std::to_string(StorageTableCapacity(context)) + " images");
                     continue;
                 }
-                CompletePendingCpuWrites(context, resource.baseAddress, static_cast<std::size_t>(guestBytes));
-                if (resource.dccAddress != 0) CompletePendingCpuWrites(context, resource.dccAddress, DccKeyBytes(guestBytes));
-                const auto mip = std::min(resource.baseLevel, resource.mipCount - 1u);
+                const bool sameStorageMipRun = mipOffset > 0u && lastStorageElement == element - 1u && !storageTextures.empty() && storageTextures.back() != nullptr;
+                if (!sameStorageMipRun) {
+                    CompletePendingCpuWrites(context, resource.baseAddress, static_cast<std::size_t>(guestBytes));
+                    if (resource.dccAddress != 0) CompletePendingCpuWrites(context, resource.dccAddress, DccKeyBytes(guestBytes));
+                }
+                const auto mip = std::min(resource.baseLevel + mipOffset, resource.mipCount - 1u);
                 if (resource.minLod > mip * 256u) {
-                    table.map[faults + element] = rejectTableElement(table, words, "the table entry's storage T# clamps its minimum LOD above the level it addresses, which is not implemented");
+                    table.map[faults + firstElement] = rejectTableElement(table, words, "the table entry's storage T# clamps its minimum LOD above the level it addresses, which is not implemented");
                     continue;
                 }
                 const bool uintStorage = element < binding.imageUintStorage.size() && binding.imageUintStorage[element];
                 try {
-                    auto texture = cachedStorageTexture(context, words, resource, mip, guestBytes, true);
+                    std::shared_ptr<StorageTexture> texture;
+                    if (sameStorageMipRun) {
+                        texture = storageTextures.back();
+                        retireRepeatedStoredDepth(context, *texture, resource, mip);
+                    } else {
+                        texture = cachedStorageTexture(context, words, resource, mip, guestBytes, true);
+                    }
                     if (texture != nullptr) texture->StorageView(mip, firstLayer && texture->Descriptor().dimension != TextureDimension::k2D, uintStorage, shape == ShaderRecompiler::DescriptorImageShape::Image2DArray && texture->Descriptor().dimension == TextureDimension::k2D);
                     storageTextures.push_back(std::move(texture));
                 } catch (const std::runtime_error& error) {
-                    table.map[faults + element] = rejectTableElement(table, words, error.what());
+                    table.map[faults + firstElement] = rejectTableElement(table, words, error.what());
                     continue;
                 }
+                lastStorageElement = element;
                 storageMips.push_back(mip);
                 storageKeys.push_back({resource.dccAddress, resource.dccAlphaOnMsb});
                 storageFirstLayer.push_back(firstLayer && storageTextures.back()->Descriptor().dimension != TextureDimension::k2D);

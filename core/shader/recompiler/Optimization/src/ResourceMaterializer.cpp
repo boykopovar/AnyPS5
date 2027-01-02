@@ -3180,17 +3180,20 @@ ResolvedImageTables resolveImageTables(const ShaderInfo& info, const ResourceSna
                 }
                 if (mode.conversionFormat != IrBufferFormat::Invalid || mode.depthBits || image.packed || image.byElements != 0u) element[3] = (element[3] & ~0xfffu) | ShaderImageIdentitySwizzle;
                 const auto kind = DescriptorBindingForImage(mode);
-                const auto hash = hashWords(element, (static_cast<std::uint64_t>(image.atomic64) << 25u) ^ (static_cast<std::uint64_t>(image.atomic) << 24u) ^ (static_cast<std::uint64_t>(mode.dimension) << 16u) ^ (static_cast<std::uint64_t>(mode.depthCompare) << 8u) ^ static_cast<std::uint64_t>(kind));
+                const auto mipCount = image.mipMode == ImageMipMode::DynamicStorage && image.resourceClass == ImageResourceClass::Storage ? storageMipCount(image, words) : 1u;
+                const auto hash = hashWords(element, (static_cast<std::uint64_t>(mipCount) << 26u) ^ (static_cast<std::uint64_t>(image.atomic64) << 25u) ^ (static_cast<std::uint64_t>(image.atomic) << 24u) ^ (static_cast<std::uint64_t>(mode.dimension) << 16u) ^ (static_cast<std::uint64_t>(mode.depthCompare) << 8u) ^ static_cast<std::uint64_t>(kind));
                 auto index = elementIndex.Find(hash, [&](std::uint32_t known) {
                     const auto& entry = out.elements[known];
-                    return entry.words == element && entry.dimension == mode.dimension && entry.depthCompare == mode.depthCompare && entry.kind == kind && entry.atomic == image.atomic && entry.atomic64 == image.atomic64;
+                    return entry.mipOffset == 0u && entry.mipCount == mipCount && entry.words == element && entry.dimension == mode.dimension && entry.depthCompare == mode.depthCompare && entry.kind == kind && entry.atomic == image.atomic && entry.atomic64 == image.atomic64;
                 });
-                if (!index.has_value() && out.elements.size() >= Abi::ImageElementBudget) {
+                if (!index.has_value() && mipCount > Abi::ImageElementBudget - out.elements.size()) {
                     record[Abi::ImageRecordFlags] = poison(resource, PoisonReason::Budget, &words);
                 } else {
                     if (!index.has_value()) {
                         index = static_cast<std::uint32_t>(out.elements.size());
-                        out.elements.push_back({element, mode.dimension, mode.depthCompare, kind, SamplerMask{}, image.atomic, image.atomic64});
+                        for (std::uint32_t mip = 0u; mip < mipCount; ++mip) {
+                            out.elements.push_back({element, mode.dimension, mode.depthCompare, kind, SamplerMask{}, image.atomic, image.atomic64, static_cast<std::uint8_t>(mip), static_cast<std::uint8_t>(mipCount)});
+                        }
                         elementIndex.Insert(hash, *index);
                     }
                     out.elements[*index].samplers |= directSamplers[resource];
@@ -3948,7 +3951,7 @@ std::vector<ImageResource> runtimeImageModes(const ImageResource& image, bool gc
             plain.dimension = image.dimension == RdnaImageDimension::Dim1DArray ? RdnaImageDimension::Dim1D : image.dimension == RdnaImageDimension::Dim2DArray ? RdnaImageDimension::Dim2D : RdnaImageDimension::Dim2DMsaa;
             modes.push_back(plain);
         }
-        if (image.dimension == RdnaImageDimension::Dim2DArray && !image.remappedDepth1D) {
+        if (image.dimension == RdnaImageDimension::Dim2DArray && !image.remappedDepth1D && !(image.packed && image.gathered)) {
             mode.cube = true;
             modes.push_back(mode);
         }
@@ -4438,7 +4441,7 @@ void ResourceMaterializer::ApplyStaticInterface(IrProgram& program, bool nativeS
         tables = true;
         const auto modes = RuntimeImageModes(image);
         const bool storage = image.resourceClass == ImageResourceClass::Storage;
-        if (modes.empty() || modes.size() > ImageTableAbi::MaxModes || (storage && image.mipMode == ImageMipMode::DynamicStorage)) image.tableOperation = TableOperation::Unsupported;
+        if (modes.empty() || modes.size() > ImageTableAbi::MaxModes) image.tableOperation = TableOperation::Unsupported;
     }
     for (const auto& pair : resources.info.sampledPairs) {
         if (pair.image >= images.size() || pair.sampler >= resources.info.samplers.size()) throw std::runtime_error("static sampled pair is out of range");
