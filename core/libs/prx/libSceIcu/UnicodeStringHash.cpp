@@ -12,6 +12,7 @@
 #include "prx/libc/include/General.hpp"
 #include "unicode/uchar.h"
 #include "unicode/utf16.h"
+#include "util.h"
 #include <algorithm>
 #include <cerrno>
 #include <cstddef>
@@ -194,6 +195,27 @@ std::int32_t APS5_VABI _ZNK6icu_6813UnicodeString9getLengthEv_nid_postfix(const 
 
 std::int8_t APS5_VABI _ZNK6icu_6813UnicodeString14hasShortLengthEv_nid_postfix(const void* self) {
     return GuestText(self).Short();
+}
+
+std::int32_t APS5_VABI _ZNK6icu_6813UnicodeString10unescapeAtERi_nid_postfix(const void* self, std::int32_t* position) {
+    std::int32_t initial = 0;
+    if (!CopyIn(&initial, position, sizeof(initial))) APS5_INVALID_ARG_EX;
+    const auto text = ReadGuest(self, __func__);
+    auto cursor = initial;
+    const auto result = text.unescapeAt(cursor);
+    if (cursor != initial && !GuestCopyOut_nid_no_patch(position, &cursor, sizeof(cursor))) APS5_INVALID_ARG_EX;
+    return result;
+}
+
+std::int32_t APS5_VABI _ZN6icu_6811ICU_Utility14skipWhitespaceERKNS_13UnicodeStringERia_nid_postfix(const void* self, std::int32_t* position, std::int8_t advance) {
+    std::int32_t initial = 0;
+    if (!CopyIn(&initial, position, sizeof(initial))) APS5_INVALID_ARG_EX;
+    const auto text = ReadGuest(self, __func__);
+    auto cursor = initial;
+    if (initial < 0) NotImplemented_nid_no_patch(__func__);
+    const auto result = initial >= text.length() ? initial : icu::ICU_Utility::skipWhitespace(text, cursor, advance);
+    if (cursor != initial && !GuestCopyOut_nid_no_patch(position, &cursor, sizeof(cursor))) APS5_INVALID_ARG_EX;
+    return result;
 }
 
 char16_t APS5_VABI _ZNK6icu_6813UnicodeString8doCharAtEi_nid_postfix(const void* self, std::int32_t offset) {

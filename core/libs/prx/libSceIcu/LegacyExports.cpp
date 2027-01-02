@@ -295,10 +295,6 @@ int APS5_VABI _ZN6icu_6828FilteredBreakIteratorBuilderaSERKS0__nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZN6icu_6811ICU_Utility14skipWhitespaceERKNS_13UnicodeStringERia_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZN6icu_6813BreakIterator19getAvailableLocalesEv_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -3382,10 +3378,6 @@ int APS5_VABI sceIcuLegacyUnknown_dhGA36ttUs8_nid_no_patch() {
 APS5_EXPORT("dhGA36ttUs8", sceIcuLegacyUnknown_dhGA36ttUs8_nid_no_patch);
 
 int APS5_VABI _ZNK6icu_6813ICUServiceKey17currentDescriptorERNS_13UnicodeStringE_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK6icu_6813UnicodeString10unescapeAtERi_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }
 

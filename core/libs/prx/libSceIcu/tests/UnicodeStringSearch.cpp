@@ -1,4 +1,5 @@
 #include "prx/libSceIcu/UnicodeStringSearch.hpp"
+#include "prx/libSceIcu/include/LegacyExports.hpp"
 #include "prx/libSceIcu/tests/RecoveredSignatureChecks.hpp"
 #include "tests/GuardedBuffer.hpp"
 #include "unicode/unistr.h"
@@ -39,6 +40,18 @@ void Expected() {
     const icu::UnicodeString text(u"abcabc");
     Require(LastUnit(Guest(text), u'a') == 3);
     Require(LastUnit(Guest(text), u'd') == -1);
+    constexpr auto decode = _ZNK6icu_6813UnicodeString10unescapeAtERi_nid_postfix;
+    constexpr auto skip = _ZN6icu_6811ICU_Utility14skipWhitespaceERKNS_13UnicodeStringERia_nid_postfix;
+    const icu::UnicodeString escapes(u"U0001F642uZZZZ");
+    std::int32_t cursor = 0;
+    Require(decode(Guest(escapes), &cursor) == 0x1f642 && cursor == 9);
+    Require(decode(Guest(escapes), &cursor) == -1 && cursor == 9);
+    const icu::UnicodeString spaces(u" \u200ex");
+    cursor = 0;
+    Require(skip(Guest(spaces), &cursor, 0) == 2 && cursor == 0);
+    Require(skip(Guest(spaces), &cursor, 1) == 2 && cursor == 2);
+    cursor = 3;
+    Require(skip(Guest(spaces), &cursor, 1) == 3 && cursor == 3);
     Require(LastCodePoint(Guest(text), 'c') == 5);
     Require(LastCodePointIn(Guest(text), 'c', 0, 5) == 2);
     Require(LastCodePointIn(Guest(text), 'a', 4, 2) == -1);
