@@ -116,6 +116,23 @@ test('rejected inputs keep words that also occur in translated messages', () => 
     }
 });
 
+test('every language translates a setting range error', () => {
+    const message = 'MouseSensitivity must be a number greater than 0 and at most 10.';
+    for (const {code} of locales) {
+        const translated = diagnostic(code, message);
+        if (code === 'en') assert.equal(translated, message);
+        else assert.notEqual(translated, message, code);
+        assert.ok(translated.includes('MouseSensitivity'), code);
+        assert.ok(translated.includes('10'), code);
+    }
+});
+
+test('every language keeps the input name whole in a repeated remap error', () => {
+    for (const {code} of locales) {
+        assert.ok(diagnostic(code, 'SDLButton:a is set more than once.').includes('SDLButton:a'), code);
+    }
+});
+
 test('setting errors translate the complete range or keep the English fallback', () => {
     const [sensitivity] = parseIni('MouseSensitivity = 0').errors;
     assert.equal(diagnostic('sv', sensitivity.message), 'MouseSensitivity måste vara ett tal större än 0 och högst 10.');
@@ -397,7 +414,7 @@ test('German supplies every interface message', () => {
     for (const key of Object.keys(messages.de)) assert.ok(Object.hasOwn(messages.en, key), key);
 });
 
-test('every diagnostic of an invalid INI reads in Spanish and German', () => {
+test('every diagnostic of an invalid INI reads in the selected language', () => {
     const source = [
         'Cross = KEY:NotAKey', 'Jump = KEY:A', 'Cross = KEY:F', 'Cross = KEY:F', 'Circle = KEY:Q', 'Square = KEY:Q',
         'garbage line', 'Square = BOGUS:1', 'MouseSensitivity = 50', 'MouseCurve = 2', 'MouseCurve = 3',
@@ -409,7 +426,8 @@ test('every diagnostic of an invalid INI reads in Spanish and German', () => {
     const reported = [...errors, ...warnings].map(item => item.message);
     assert.ok(reported.length >= 14);
     const english = /\b(must|Unknown|unknown|cannot|duplicate|Duplicate|expected|Expected|controls|built-in|more than once|only lists|has an empty)\b/u;
-    for (const code of ['es', 'de']) {
+    for (const {code} of locales) {
+        if (code === 'en') continue;
         for (const message of reported) {
             const translated = diagnostic(code, message);
             assert.notEqual(translated, message, `${code}: ${message}`);
