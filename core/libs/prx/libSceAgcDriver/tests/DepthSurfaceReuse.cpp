@@ -2340,6 +2340,7 @@ void TestSupersededDepthReturnsItsBuffers(const Context& context) {
     auto owned = context;
     owned.physical = reinterpret_cast<VkPhysicalDevice>(&storageTag);
     owned.formatProperties = formatPropertiesWithStorage;
+    owned.limits.maxMemoryAllocationCount = 4096u;
     owned.bufferPool = std::make_shared<BufferPool>(owned);
     TextureDetiler detiler(owned);
     owned.detiler = &detiler;
