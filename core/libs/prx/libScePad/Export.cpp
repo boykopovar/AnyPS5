@@ -6,6 +6,7 @@
 #include <array>
 #include <atomic>
 #include <cstring>
+#include <iterator>
 #include <mutex>
 #include <stdexcept>
 #include <chrono>
@@ -58,6 +59,14 @@ constexpr int PAD_ERROR_INVALID_COLOR = static_cast<int>(0x80920006);
 constexpr int PAD_ERROR_NOT_PERMITTED = static_cast<int>(0x80920101);
 constexpr int PAD_ERROR_INVALID_BUFFER_LENGTH = static_cast<int>(0x80920102);
 constexpr int PAD_ERROR_INVALID_REPORT_ID = static_cast<int>(0x80920104);
+constexpr int PAD_ERROR_DRIVER_NO_DEVICE = static_cast<int>(0x803b0003);
+constexpr int PAD_ERROR_DRIVER_NOT_SUPPORTED = static_cast<int>(0x803b0004);
+constexpr int PAD_DEVICE_ID_BASE = 0x10300;
+constexpr int DUAL_SENSE_MODEL = 11;
+constexpr std::uint32_t DUAL_SENSE_CAPABILITY = 0x80017fb7;
+constexpr PadVersionInfo DUAL_SENSE_VERSION{
+    "Jul  4 2025", "10:10:32", {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4}, 0x313, 0x0110002a,
+    {0x41, 0x0a, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0x41, 0, 0, 0x30, 6, 0, 0, 0, 0, 0x0a, 0, 2, 0, 6, 0, 0, 0, 0x2a, 0, 1, 0}};
 
 std::array<std::atomic_bool, PAD_MAX_CONTROLLERS * PAD_VR_PORT_TYPE_COUNT> g_vrOpened{};
 std::atomic_bool g_remoteOpened{false};
@@ -190,6 +199,38 @@ int DeviceOf(int handle) {
     if (!KnownHandle(handle)) return PAD_ERROR_INVALID_HANDLE;
     if (SpecialHandle(handle) || ExtHandle(handle)) return PAD_ERROR_DEVICE_NOT_CONNECTED;
     return Pad::IsConnected(PortOf(handle)) ? PAD_OK : PAD_ERROR_DEVICE_NOT_CONNECTED;
+}
+
+int PortOfDevice(int deviceId) {
+    const int port = deviceId >= PAD_DEVICE_ID_BASE && deviceId < PAD_DEVICE_ID_BASE + PAD_MAX_CONTROLLERS ? deviceId - PAD_DEVICE_ID_BASE : -1;
+    return Pad::IsConnected(port) ? port : -1;
+}
+
+template <typename Answer>
+int CopyAnswer(Answer* output, const Answer& answer) {
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(output, &answer, sizeof(answer));
+    errno = savedErrno;
+    return copied ? PAD_OK : PAD_ERROR_INVALID_ARG;
+}
+
+PadDeviceInfo DualSenseInfo(int deviceId, int port) {
+    PadDeviceInfo info{};
+    info.busType = 1;
+    info.reserved0[0] = 1;
+    info.deviceId = deviceId;
+    std::reverse_copy(std::begin(PAD_BD_ADDRESS), std::end(PAD_BD_ADDRESS), info.bluetoothAddress);
+    info.bluetoothAddress[0] = static_cast<std::uint8_t>(info.bluetoothAddress[0] + port);
+    info.vendorId = 0x054c;
+    info.productId = 0x0ce6;
+    info.reserved2[1] = 1;
+    info.version = DUAL_SENSE_VERSION;
+    info.capability = DUAL_SENSE_CAPABILITY;
+    info.touchPixelDensity = 4486;
+    info.touchWidth = kTouchPadWidth;
+    info.touchHeight = kTouchPadHeight;
+    info.stickDeadZone[0] = info.stickDeadZone[1] = 13;
+    return info;
 }
 
 template <typename Change>
@@ -979,8 +1020,8 @@ int APS5_VABI scePadReadStateExt(std::int32_t handle, PadDataExtended* data) {
     }
     errno = savedErrno;
     if (!Pad::IsInitialized()) return PAD_ERROR_NOT_INITIALIZED;
-    if (!KnownHandle(handle) && !RemoteHandle(handle)) return PAD_ERROR_INVALID_HANDLE;
-    NotImplemented_nid_no_patch(__func__);
+    if (ExtHandle(handle)) return PAD_OK;
+    return KnownHandle(handle) || RemoteHandle(handle) || VrHandle(handle) ? PAD_ERROR_NOT_PERMITTED : PAD_ERROR_INVALID_HANDLE;
 }
 
 int APS5_VABI scePadSetExtensionReport(std::int32_t handle, const PadExtensionReport* report) {
@@ -1002,8 +1043,7 @@ int APS5_VABI scePadEnableExtensionPort(bool enabled) {
 int APS5_VABI scePadEnableSpecificDeviceClass(std::int32_t deviceClass) {
     if (!Pad::IsInitialized()) return PAD_ERROR_NOT_INITIALIZED;
     if (deviceClass != 9) return PAD_ERROR_INVALID_ARG;
-    NotImplemented_nid_no_patch("scePadEnableSpecificDeviceClass: the device-class flag");
-    return 0;
+    return PAD_OK;
 }
 
 int APS5_VABI scePadOpenExt2(std::int32_t userId, std::int32_t paramSize, const void* param) {
@@ -1103,15 +1143,14 @@ int APS5_VABI scePadSetLightBarBlinking(std::int32_t handle, const PadLightBarBl
 }
 
 std::uint64_t APS5_VABI scePadGetIdleCount(std::int32_t userId) {
-    if (!Pad::IsInitialized()) return 0;
     static_cast<void>(userId);
-    NotImplemented_nid_no_patch(__func__);
+    return Pad::IsInitialized() ? Pad::IdleTime() : 0;
 }
 
-int APS5_VABI scePadGetControllerIdleCount(std::int32_t handle, std::uint64_t* count) {
+int APS5_VABI scePadGetControllerIdleCount(std::int32_t deviceId, std::uint64_t* count) {
     if (!Pad::IsInitialized()) return PAD_ERROR_NOT_INITIALIZED;
-    if (handle == 0 || count == nullptr) return PAD_ERROR_INVALID_ARG;
-    NotImplemented_nid_no_patch(__func__);
+    if (deviceId == 0 || count == nullptr) return PAD_ERROR_INVALID_ARG;
+    return PortOfDevice(deviceId) < 0 ? PAD_ERROR_DRIVER_NO_DEVICE : PAD_ERROR_DRIVER_NOT_SUPPORTED;
 }
 
 int APS5_VABI scePadSetPowerSavingState(std::int32_t handle, std::uint8_t state) {
@@ -1156,8 +1195,8 @@ int APS5_VABI scePadSetLoginUserNumber(std::int32_t number) {
 int APS5_VABI scePadGetCapability(std::int32_t deviceId, std::uint32_t* capability) {
     if (!Pad::IsInitialized()) return PAD_ERROR_NOT_INITIALIZED;
     if (capability == nullptr) return PAD_ERROR_INVALID_ARG;
-    static_cast<void>(deviceId);
-    NotImplemented_nid_no_patch(__func__);
+    if (PortOfDevice(deviceId) < 0) return PAD_ERROR_DRIVER_NO_DEVICE;
+    return CopyAnswer(capability, DUAL_SENSE_CAPABILITY);
 }
 
 int APS5_VABI scePadShareOutputData(std::int32_t source, std::int32_t destination) {
@@ -1185,11 +1224,11 @@ int APS5_VABI scePadSetVibrationForce(std::int32_t handle, const PadVibrationPar
     return PAD_OK;
 }
 
-int APS5_VABI scePadGetVersionInfo(std::int32_t handle, PadVersionInfo* info) {
+int APS5_VABI scePadGetVersionInfo(std::int32_t deviceId, PadVersionInfo* info) {
     if (!Pad::IsInitialized()) return PAD_ERROR_NOT_INITIALIZED;
     if (info == nullptr) return PAD_ERROR_INVALID_ARG;
-    static_cast<void>(handle);
-    NotImplemented_nid_no_patch(__func__);
+    if (PortOfDevice(deviceId) < 0) return PAD_ERROR_DRIVER_NO_DEVICE;
+    return CopyAnswer(info, DUAL_SENSE_VERSION);
 }
 
 int APS5_VABI scePadGetControllerType(std::int32_t handle, std::int32_t* type) {
@@ -1301,8 +1340,10 @@ int APS5_VABI scePadSetLotusDisableIrKey(std::int32_t handle) {
 }
 
 int APS5_VABI scePadGetUsbDetectionState(std::int32_t deviceId, PadUsbDetectionState* state) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    if (!Pad::IsInitialized()) return PAD_ERROR_NOT_INITIALIZED;
+    if (state == nullptr) return PAD_ERROR_INVALID_ARG;
+    if (PortOfDevice(deviceId) < 0) return PAD_ERROR_DEVICE_NOT_CONNECTED;
+    return CopyAnswer(state, PadUsbDetectionState{});
 }
 
 int APS5_VABI scePadUiReadState(std::int32_t handle, PadUiData* data) {
@@ -1346,8 +1387,10 @@ int APS5_VABI scePadResetHunt(std::int32_t handle) {
 }
 
 int APS5_VABI scePadGetProfileInfo(std::int32_t deviceId, std::int32_t profileId, PadProfileInfo* info) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    if (!Pad::IsInitialized()) return PAD_ERROR_NOT_INITIALIZED;
+    if (info == nullptr) return PAD_ERROR_INVALID_ARG;
+    static_cast<void>(profileId);
+    return PortOfDevice(deviceId) < 0 ? PAD_ERROR_DEVICE_NOT_CONNECTED : PAD_ERROR_DRIVER_NOT_SUPPORTED;
 }
 
 int APS5_VABI scePadGetActiveProfileInfo(std::int32_t handle, PadActiveProfileInfo* info) {
@@ -1384,8 +1427,9 @@ int APS5_VABI scePadSetSavedSettingInfo(std::int32_t handle, const PadSavedSetti
 }
 
 int APS5_VABI scePadVrControllerGetPhysicalUsbConnectionStatus(PadVrUsbConnectionStatus* status) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    if (!Pad::IsInitialized()) return PAD_ERROR_NOT_INITIALIZED;
+    if (status == nullptr) return PAD_ERROR_INVALID_ARG;
+    return CopyAnswer(status, PadVrUsbConnectionStatus{});
 }
 
 int APS5_VABI scePadParseUniqueDataLeonardo(std::int32_t handle, const PadLeonardoData* data, PadLeonardoUniqueData* uniqueData) {
@@ -1404,8 +1448,9 @@ int APS5_VABI scePadParseUniqueDataLeonardo(std::int32_t handle, const PadLeonar
 }
 
 int APS5_VABI scePadGetControllerTypeLeonardo(std::int32_t deviceId, std::int32_t* controllerType) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    if (!Pad::IsInitialized()) return PAD_ERROR_NOT_INITIALIZED;
+    if (controllerType == nullptr) return PAD_ERROR_INVALID_ARG;
+    return PortOfDevice(deviceId) < 0 ? PAD_ERROR_DRIVER_NO_DEVICE : PAD_ERROR_DRIVER_NOT_SUPPORTED;
 }
 
 int APS5_VABI scePadSetControllerTypeLeonardo(std::int32_t deviceId, std::int32_t controllerType) {
@@ -1498,29 +1543,21 @@ int APS5_VABI scePadGetTelemetryInfo(std::int32_t handle, PadTelemetryInfo* info
     return 0;
 }
 
-int APS5_VABI scePadGetActiveTime(std::int32_t handle, std::int32_t type, std::uint64_t* activeTime) {
+int APS5_VABI scePadGetActiveTime(std::int32_t deviceId, std::int32_t type, std::uint64_t* activeTime) {
     if (!Pad::IsInitialized()) return PAD_ERROR_NOT_INITIALIZED;
     if (activeTime == nullptr) return PAD_ERROR_INVALID_ARG;
-    const std::uint64_t value = 0;
-    const int savedErrno = errno;
-    const bool copied = GuestCopyOut_nid_no_patch(activeTime, &value, sizeof(value));
-    errno = savedErrno;
-    if (!copied) return PAD_ERROR_INVALID_ARG;
-    if (!KnownHandle(handle)) return PAD_ERROR_INVALID_HANDLE;
+    static_cast<void>(deviceId);
     static_cast<void>(type);
-    NotImplemented_nid_no_patch(__func__);
+    return CopyAnswer(activeTime, std::uint64_t{0});
 }
 
 int APS5_VABI scePadGetDeviceId(std::int32_t handle, std::int32_t* deviceId) {
     if (!Pad::IsInitialized()) return PAD_ERROR_NOT_INITIALIZED;
     if (deviceId == nullptr) return PAD_ERROR_INVALID_ARG;
-    const std::int32_t value = -1;
-    const int savedErrno = errno;
-    const bool copied = GuestCopyOut_nid_no_patch(deviceId, &value, sizeof(value));
-    errno = savedErrno;
-    if (!copied) return PAD_ERROR_INVALID_ARG;
-    if (!KnownHandle(handle)) return PAD_ERROR_INVALID_HANDLE;
-    NotImplemented_nid_no_patch(__func__);
+    const int port = PortOf(handle);
+    const int result = CopyAnswer(deviceId, Pad::IsConnected(port) ? PAD_DEVICE_ID_BASE + port : -1);
+    if (result != PAD_OK) return result;
+    return KnownHandle(handle) ? PAD_OK : PAD_ERROR_INVALID_HANDLE;
 }
 
 int APS5_VABI scePadGetInfoByPortType(std::int32_t type, PadPortInfo* info) {
@@ -1640,9 +1677,9 @@ int APS5_VABI scePadReadAstonForTracker(std::int32_t handle, PadAstonTrackerData
     return 0;
 }
 
-int APS5_VABI scePadGetAstonModel(std::int32_t handle) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI scePadGetAstonModel(std::int32_t deviceId) {
+    if (!Pad::IsInitialized()) return PAD_ERROR_NOT_INITIALIZED;
+    return PortOfDevice(deviceId) < 0 ? PAD_ERROR_DRIVER_NO_DEVICE : DUAL_SENSE_MODEL;
 }
 
 int APS5_VABI scePadMbusInit(void) {
@@ -1673,8 +1710,9 @@ int APS5_VABI scePadDisconnectDevice(std::int32_t deviceId) {
 int APS5_VABI scePadGetDeviceInfo(std::int32_t deviceId, PadDeviceInfo* info) {
     if (!Pad::IsInitialized()) return PAD_ERROR_NOT_INITIALIZED;
     if (info == nullptr) return PAD_ERROR_INVALID_ARG;
-    static_cast<void>(deviceId);
-    NotImplemented_nid_no_patch(__func__);
+    const int port = PortOfDevice(deviceId);
+    if (port < 0) return PAD_ERROR_DRIVER_NO_DEVICE;
+    return CopyAnswer(info, DualSenseInfo(deviceId, port));
 }
 
 int APS5_VABI scePadSetProcessFocus(const PadProcessFocusParameter* parameter) {

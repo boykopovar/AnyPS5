@@ -20,6 +20,7 @@ constexpr int kInvalidArg = static_cast<int>(0x80920001u);
 constexpr int kInvalidHandle = static_cast<int>(0x80920003u);
 constexpr int kAlreadyOpened = static_cast<int>(0x80920004u);
 constexpr int kNotInitialized = static_cast<int>(0x80920005u);
+constexpr int kNotPermitted = static_cast<int>(0x80920101u);
 constexpr int kNoHandle = static_cast<int>(0x80920008u);
 constexpr int kInvalidUserId = static_cast<int>(0x809b0001u);
 constexpr int kInvalidPortIndex = static_cast<int>(0x809b0003u);
@@ -104,6 +105,9 @@ void OpenGate() {
     std::memset(&state, 0x5a, sizeof(state));
     Require(scePadVrControllerReadState(left, &state) == PAD_OK);
     Require(state.connected == 0 && state.connectedCount == 0 && state.stick[0] == 0x80 && state.stick[1] == 0x80);
+    std::array<std::uint8_t, 0x80> extended{};
+    const auto readExtended = [&](int handle) { return scePadReadStateExt(handle, reinterpret_cast<PadDataExtended*>(extended.data())); };
+    Require(readExtended(left) == kNotPermitted && readExtended(right) == kNotPermitted);
     errno = kCallerErrno;
     Require(scePadVrControllerReadCombinedState(left, right, nullptr) == kInvalidArg);
     Require(errno == kCallerErrno);
@@ -120,6 +124,7 @@ void OpenGate() {
     Require(scePadGetHandle(kUser, 3, 0) == kNoHandle);
     Require(scePadGetHandle(kUser, 4, 0) == right);
     Require(scePadVrControllerReadState(left, &state) == kInvalidHandle);
+    Require(readExtended(left) == kInvalidHandle);
     RequireCombinedStateThrows(left, right);
     Require(scePadClose_nid_postfix(left) == kInvalidHandle);
     Require(scePadOpen_nid_postfix(kUser, 3, 0, nullptr) == left);
