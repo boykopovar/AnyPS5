@@ -184,13 +184,15 @@ static_assert(sizeof(RobustListsParams) == 24);
 
 struct AddressWaiter {
     TimedWait::SingleWaiterCondition condition;
-    bool woken = false;
+    std::uint64_t sequence = 0;
+    std::optional<std::uint64_t> wakeLimit;
 };
 
 constexpr std::size_t kBucketCount = 64;
 
 struct alignas(64) WaiterBucket {
     std::mutex mutex;
+    std::uint64_t lastSequence = 0;
     std::unordered_map<std::uintptr_t, std::list<AddressWaiter*>> waiters;
 };
 
@@ -210,17 +212,22 @@ struct AddressWaiterExit {
     UserCondition* condition;
 };
 
+void WakeAddressWaiter(std::list<AddressWaiter*>& queue, std::uint64_t wakeLimit) {
+    AddressWaiter* waiter = queue.front();
+    queue.pop_front();
+    waiter->wakeLimit = wakeLimit;
+    waiter->condition.NotifyOne();
+}
+
 void RemoveAddressWaiterOnThreadExit(void* raw) {
     auto* context = static_cast<AddressWaiterExit*>(raw);
     std::lock_guard<std::mutex> lock(context->bucket->mutex);
-    if (context->waiter->woken) {
+    if (const auto wakeLimit = context->waiter->wakeLimit) {
         const auto entry = context->bucket->waiters.find(context->key);
         if (entry == context->bucket->waiters.end() || entry->second.empty()) return;
         auto& queue = entry->second;
-        AddressWaiter* next = queue.front();
-        queue.pop_front();
-        next->woken = true;
-        next->condition.NotifyOne();
+        if (queue.front()->sequence > *wakeLimit) return;
+        WakeAddressWaiter(queue, *wakeLimit);
         if (queue.empty()) {
             context->bucket->waiters.erase(entry);
             if (context->condition) std::atomic_ref<std::uint32_t>(context->condition->hasWaiters).store(0);
@@ -257,12 +264,13 @@ std::optional<std::chrono::nanoseconds> WaitOnKeyLocked(std::uintptr_t key, TRea
     }
 
     AddressWaiter waiter;
+    waiter.sequence = ++bucket.lastSequence;
     auto& queue = bucket.waiters[key];
     const auto position = queue.insert(queue.end(), &waiter);
     AddressWaiterExit exitContext{&bucket, key, &queue, position, &waiter, nullptr};
     TimedWait::ThreadExitCleanup exitCleanup;
     exitCleanup.Register(RemoveAddressWaiterOnThreadExit, &exitContext);
-    const auto isWoken = [&] { return waiter.woken; };
+    const auto isWoken = [&] { return waiter.wakeLimit.has_value(); };
     const auto waitStart = std::chrono::steady_clock::now();
     if (!deadlineNanos) {
         waiter.condition.Wait(lock, isWoken);
@@ -272,7 +280,7 @@ std::optional<std::chrono::nanoseconds> WaitOnKeyLocked(std::uintptr_t key, TRea
     exitCleanup.Unregister();
     const auto waited = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - waitStart);
 
-    woken = waiter.woken;
+    woken = isWoken();
     if (!woken) {
         queue.erase(position);
         if (queue.empty()) {
@@ -385,10 +393,7 @@ std::int32_t WakeWaiters(WaiterBucket& bucket, std::uintptr_t key, std::int32_t 
     auto& queue = entry->second;
     std::int32_t woken = 0;
     for (; !queue.empty() && (woken < count || (wakesAtLeastOne && woken == 0)); ++woken) {
-        AddressWaiter* waiter = queue.front();
-        queue.pop_front();
-        waiter->woken = true;
-        waiter->condition.NotifyOne();
+        WakeAddressWaiter(queue, bucket.lastSequence);
     }
     if (queue.empty()) {
         bucket.waiters.erase(entry);
@@ -519,10 +524,7 @@ void WakeSemaphoreLocked(std::uintptr_t key, UserSemaphore* semaphore) {
     if (queue.size() == 1) {
         std::atomic_ref<std::uint32_t>(semaphore->hasWaiters).store(0);
     }
-    AddressWaiter* waiter = queue.front();
-    queue.pop_front();
-    waiter->woken = true;
-    waiter->condition.NotifyOne();
+    WakeAddressWaiter(queue, bucket.lastSequence);
     if (queue.empty()) {
         bucket.waiters.erase(entry);
     }
@@ -615,10 +617,7 @@ int Sem2Wake(UserSemaphore2* semaphore) {
         if (queue.size() == 1) {
             std::atomic_ref<std::uint32_t>(semaphore->count).fetch_and(~USEM_HAS_WAITERS);
         }
-        AddressWaiter* waiter = queue.front();
-        queue.pop_front();
-        waiter->woken = true;
-        waiter->condition.NotifyOne();
+        WakeAddressWaiter(queue, bucket.lastSequence);
         if (queue.empty()) {
             bucket.waiters.erase(entry);
         }
@@ -652,10 +651,7 @@ int MutexWake2(void* object, std::uint64_t value) {
         if ((current & ~UMUTEX_CONTESTED) != 0 && current != UMUTEX_RB_OWNERDEAD && current != UMUTEX_RB_NOTRECOV) {
             return;
         }
-        AddressWaiter* waiter = queue.front();
-        queue.pop_front();
-        waiter->woken = true;
-        waiter->condition.NotifyOne();
+        WakeAddressWaiter(queue, bucket.lastSequence);
         if (queue.empty()) {
             bucket.waiters.erase(entry);
         }
@@ -882,6 +878,7 @@ int ConditionWait(UserCondition* condition, UserMutex* mutex, std::uint64_t flag
     DeferringDelivery([&] {
         std::unique_lock<std::mutex> lock(bucket.mutex);
         std::atomic_ref<std::uint32_t>(condition->hasWaiters).store(1);
+        waiter.sequence = ++bucket.lastSequence;
         auto& queue = bucket.waiters[key];
         const auto position = queue.insert(queue.end(), &waiter);
         AddressWaiterExit exitContext{&bucket, key, &queue, position, &waiter, condition};
@@ -891,7 +888,7 @@ int ConditionWait(UserCondition* condition, UserMutex* mutex, std::uint64_t flag
         error = MutexUnlock(mutex);
         lock.lock();
         if (error == 0) {
-            const auto isWoken = [&] { return waiter.woken; };
+            const auto isWoken = [&] { return waiter.wakeLimit.has_value(); };
             const auto waitStart = std::chrono::steady_clock::now();
             if (!deadline) {
                 waiter.condition.Wait(lock, isWoken);
@@ -901,7 +898,7 @@ int ConditionWait(UserCondition* condition, UserMutex* mutex, std::uint64_t flag
             exitCleanup.Unregister();
             waited = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - waitStart);
         }
-        woken = waiter.woken;
+        woken = waiter.wakeLimit.has_value();
         if (!woken) {
             auto& current = bucket.waiters[key];
             current.erase(position);
@@ -935,10 +932,7 @@ int ConditionWake(UserCondition* condition, bool all) {
         }
         auto& queue = entry->second;
         do {
-            AddressWaiter* waiter = queue.front();
-            queue.pop_front();
-            waiter->woken = true;
-            waiter->condition.NotifyOne();
+            WakeAddressWaiter(queue, bucket.lastSequence);
         } while (all && !queue.empty());
         if (queue.empty()) {
             bucket.waiters.erase(entry);
@@ -1335,6 +1329,13 @@ void ThreadLifecycle::ReleaseRobustUmutexes() {
 }
 
 extern "C" {
+
+std::size_t APS5_Test_GetAddressWaiterCount(void* address) {
+    const auto key = reinterpret_cast<std::uintptr_t>(address);
+    auto& bucket = BucketOf(key);
+    std::lock_guard lock(bucket.mutex);
+    return WaiterCount(bucket, key);
+}
 
 int APS5_VABI sceKernelSyncOnAddressWait(std::uint64_t* address, std::uint64_t expected, KernelUseconds* timeout, const char* name) {
     (void)name;
