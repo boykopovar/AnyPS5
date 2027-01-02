@@ -715,7 +715,11 @@ void DeleteSidecarFailure(const std::filesystem::path& executable) {
         Require(Tree(Backup) == original);
         Require(Run(executable, {"check", "old"}) == 0);
         NoCopies();
-        std::filesystem::remove_all(sidecar);
+        Require(std::filesystem::remove(std::filesystem::path(sidecar) / "blocking.bin"));
+        Require(Run(executable, {"delete", "invalid"}) == 0);
+        Require(std::filesystem::is_directory(sidecar));
+        Require(Tree(Backup) == original);
+        Require(std::filesystem::remove(sidecar));
         Require(Run(executable, {"delete", "unused"}) == 0);
         NoLiveSave();
         NoCopies();
