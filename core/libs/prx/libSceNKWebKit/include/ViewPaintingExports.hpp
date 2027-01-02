@@ -78,6 +78,7 @@ struct WKViewClientV1Before5 : WKViewClientV0 {
 
 extern "C" {
 
+void APS5_VABI WKPagePaint(const void* pageRef, unsigned char* surface, NKWebKit::SizeValue surfaceSize, NKWebKit::RectValue paintRect);
 void APS5_VABI WKViewPaint(const void* viewRef, unsigned char* surface, NKWebKit::SizeValue surfaceSize, NKWebKit::RectValue paintRect);
 void APS5_VABI WKViewSetViewClient(const void* viewRef, const WKViewClientBase* client);
 

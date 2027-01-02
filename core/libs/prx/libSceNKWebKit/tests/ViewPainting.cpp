@@ -288,6 +288,33 @@ void TestClientVersions() {
     Require(page.displays.empty());
 }
 
+void TestDeviceScale() {
+    PaintedPage page;
+    page.Resize(64, 48);
+    WKPageSetCustomBackingScaleFactor(page.page, 2.0);
+    page.Show(kWhitePage);
+    const auto paint = [&](int width, int height) {
+        Surface surface{width, height};
+        WKPagePaint(page.page, surface.Bytes(), surface.Size(), {{0, 0}, {64, 48}});
+        return surface;
+    };
+    Require(page.displays.back() == "64x48");
+    Require(paint(130, 98).Is([](int x, int y) { return x < 128 && y < 96 ? kWhite : kUntouched; }));
+
+    page.displays.clear();
+    WKPageSetCustomBackingScaleFactor(page.page, 1.0);
+    RunUntilIdle();
+    const bool isOf616 = Program() >= ProgramSdk::Sdk900;
+    Require(page.displays.empty() == isOf616);
+    Require(paint(64, 48).IsAll(kWhite));
+    page.Show("<body bgcolor=red>");
+    WKPageSetCustomBackingScaleFactor(page.page, 1.5);
+    RunUntilIdle();
+    Require(paint(100, 80).pixels.front() == (isOf616 ? 0xaeae0000u : 0xffff0000u));
+    page.Show("<title>a</title><body bgcolor=blue>");
+    Require(paint(96, 72).IsAll(0xff0000ff));
+}
+
 void TestUnsupportedLayouts() {
     PaintedPage page;
     page.Resize(64, 48);
@@ -449,6 +476,7 @@ int main() {
         TestCallbacks();
         TestCanvas();
         TestClientVersions();
+        TestDeviceScale();
         TestUnsupportedLayouts();
         TestBackground();
         TestPictures();
