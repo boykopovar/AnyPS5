@@ -348,7 +348,7 @@ bool NativeListening(std::uintptr_t native, bool& listening) {
     return true;
 }
 
-int GetSocketLevelOption(std::uintptr_t native, SocketOptionState& state, int family, int type, int option, void* value, std::uint32_t* length, [[maybe_unused]] bool receiveShut) {
+int GetSocketLevelOption(std::uintptr_t native, SocketOptionState& state, int family, int type, int option, void* value, std::uint32_t* length, bool mayLoseReset, [[maybe_unused]] bool receiveShut) {
     const auto handle = static_cast<NativeHandle>(native);
     if (option == GuestAcceptFilter) {
         bool listening = false;
@@ -403,6 +403,15 @@ int GetSocketLevelOption(std::uintptr_t native, SocketOptionState& state, int fa
         else if (pending != 0) state.reportedError = pending;
 #else
         if (pending == 0) pending = std::exchange(state.keptError, 0);
+#endif
+#ifdef __linux__
+        if (mayLoseReset) {
+            if (state.reportedError != 0) pending = 0;
+            else if ((pending == 0 || pending == EPIPE) && StreamWasReset(handle)) pending = ECONNRESET;
+            if (pending != 0) state.reportedError = pending;
+        }
+#else
+        static_cast<void>(mayLoseReset);
 #endif
         number = pending == 0 ? 0 : GuestErrorFromHost(pending);
     } else if (option == GuestSendBuffer || option == GuestReceiveBuffer || option == GuestSendLowWater || option == GuestReceiveLowWater) {

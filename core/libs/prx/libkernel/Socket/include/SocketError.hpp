@@ -4,6 +4,11 @@
 #else
 #include <cerrno>
 #endif
+#ifdef __linux__
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
+#endif
 
 namespace GuestSockets {
 
@@ -128,6 +133,15 @@ inline int StreamPendingError(SOCKET socket, int pending, bool receiveShut) {
     if (::WSAPoll(&entry, 1, 0) <= 0 || (entry.revents & (POLLERR | POLLHUP)) == 0 ||
         ::recv(socket, &probe, sizeof(probe), MSG_PEEK) >= 0) return 0;
     return StreamEndError(::WSAGetLastError());
+}
+#elif defined(__linux__)
+inline bool StreamWasReset(int socket) {
+    tcp_info info{};
+    socklen_t size = sizeof(info);
+    return ::getsockopt(socket, IPPROTO_TCP, TCP_INFO, &info, &size) == 0 && info.tcpi_state == TCP_CLOSE && info.tcpi_rtt != 0;
+}
+inline bool EndsStream(int error) {
+    return error == ECONNRESET || error == ETIMEDOUT || error == EHOSTUNREACH || error == ENETUNREACH;
 }
 #endif
 
