@@ -165,7 +165,8 @@ void RequireIberianRows() {
         {"es_UY.utf8", SpanishLatinAmerica}, {"es-PR", SpanishLatinAmerica}, {"es-CU", SpanishLatinAmerica}, {"es-DO", SpanishLatinAmerica},
         {"pt", PortugueseBrazil}, {"pt-BR", PortugueseBrazil}, {"pt_BR.UTF-8", PortugueseBrazil}, {"PT-br", PortugueseBrazil},
         {"pt-PT", PortuguesePortugal}, {"pt_PT.UTF-8", PortuguesePortugal}, {"pt-AO", PortuguesePortugal}, {"pt-MZ", PortuguesePortugal},
-        {"pt-CV", PortuguesePortugal}, {"pt-TL", PortuguesePortugal},
+        {"pt-CV", PortuguesePortugal}, {"pt-TL", PortuguesePortugal}, {"pt-CH", PortuguesePortugal}, {"pt-FR", PortuguesePortugal},
+        {"pt-GQ", PortuguesePortugal}, {"pt-LU", PortuguesePortugal},
     };
     RequireLanguages(entries);
     constexpr const char* latinAmerica[] = {"MX", "AR", "BO", "BR", "BZ", "CL", "CO", "CR", "CU", "DO", "EC", "GT", "HN", "NI", "PA", "PE", "PR", "PY", "SV", "US", "UY", "VE", "419"};
@@ -293,6 +294,7 @@ void RequireHostResolution() {
     Require(Resolve({"pt_BR"}, notices) == PortugueseBrazil && notices.empty(), "pt_BR");
     Require(Resolve({"lt", "uk", "fr"}, notices) == Ukrainian && notices.empty(), "first recognised entry wins");
     Require(Resolve({"es", "fr", "de_DE.UTF-8"}, notices) == Spanish && notices.empty(), "LANGUAGE order");
+    Require(Resolve({"pt_CH.UTF-8", "pt-BR"}, notices) == PortuguesePortugal && notices.empty(), "Swiss Portuguese before Brazilian Portuguese");
     Require(Resolve({"en-GB", "fr"}, notices) == EnglishUk && notices.empty(), "first entry before later ones");
     Require(Resolve({"zh-Hant-TW"}, notices) == ChineseTraditional && notices.empty(), "zh-Hant-TW");
     Require(Resolve({"zh-cmn-Hant"}, notices) == ChineseTraditional && notices.empty(), "Mandarin extlang keeps its script");

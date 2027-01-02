@@ -1293,7 +1293,8 @@ static void CheckDirectMemoryFollowsPhysicalPages() {
     Require(!DirectMemoryAliased_nid_postfix(reinterpret_cast<std::uintptr_t>(first) + page, page));
     static_cast<unsigned char*>(first)[0] = 11;
     static_cast<unsigned char*>(first)[page + 5] = 22;
-    Require(sceKernelEnableDmemAliasing() == 0);
+    errno = 71;
+    Require(sceKernelEnableDmemAliasing() == 0 && errno == 71);
     void* alias = nullptr;
     Require(sceKernelMapDirectMemory(&alias, page, 3, 0, phys + page, 0) == 0);
     Require(DirectMemoryAliased_nid_postfix(reinterpret_cast<std::uintptr_t>(alias), page));
@@ -3060,7 +3061,7 @@ static void CheckGuestModuleImageProtection() {
     }
     Require(rejected);
 
-    const auto prxPath = std::filesystem::path(path).parent_path() / "guest_memory_module_foreign.prx";
+    const auto prxPath = std::filesystem::path(path).parent_path() / ("guest_memory_module_foreign_" + std::to_string(GetCurrentProcessId()) + ".prx");
     std::filesystem::copy_file(path, prxPath, std::filesystem::copy_options::overwrite_existing);
     void* foreignModule = dlopen_nid_postfix(prxPath.generic_string().c_str(), 2);
     Require(foreignModule != nullptr);

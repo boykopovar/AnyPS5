@@ -3214,8 +3214,9 @@ void ClaimMultisampleColorTargetsUnderFill(std::uint64_t address, std::size_t by
     if (claimed) guardStateSerial().fetch_add(1, std::memory_order_acq_rel);
 }
 
-static bool overlapsColorPlane(const ColorTarget& target, std::uint64_t address, std::size_t bytes) {
-    return address < target.address + guardedColorBytes(target) && target.address < address + bytes;
+static bool overlapsSamplePlane(const ColorTarget& target, std::uint64_t address, std::size_t bytes) {
+    const auto overlaps = [&](std::uint64_t plane, std::uint64_t planeBytes) { return address < plane + planeBytes && plane < address + bytes; };
+    return overlaps(target.address, guardedColorBytes(target)) || (target.eqaaFragments != 0 && overlaps(target.fmaskAddress, fmaskBytes(target)));
 }
 
 bool StoreClaimsMultisampleTargets(std::uint64_t address, std::size_t bytes) {
@@ -3227,7 +3228,7 @@ bool StoreClaimsMultisampleTargets(std::uint64_t address, std::size_t bytes) {
     for (const auto& range : guarded()) {
         if (address >= range.address + range.bytes || range.address >= address + bytes || guardRetires(range, address, bytes)) continue;
         const auto owner = std::ranges::find_if(targets(), [&](const auto& target) { return target->active == range.active; });
-        if (owner == targets().end() || std::ranges::find(attachments, range.active.get()) != attachments.end() || !overlapsColorPlane((*owner)->target, address, bytes)) return false;
+        if (owner == targets().end() || std::ranges::find(attachments, range.active.get()) != attachments.end() || !overlapsSamplePlane((*owner)->target, address, bytes)) return false;
         claims = true;
     }
     return claims;
@@ -3239,7 +3240,7 @@ void ClaimMultisampleTargetsUnderStore(std::uint64_t address, std::size_t bytes)
     bool claimed = false;
     for (const auto& owner : targets()) {
         const auto& target = owner->target;
-        if (!owner->active->load(std::memory_order_acquire) || !owner->use->hostOnly.load(std::memory_order_acquire) || !overlapsColorPlane(target, address, bytes) || owner->use->claimed.exchange(true, std::memory_order_acq_rel)) continue;
+        if (!owner->active->load(std::memory_order_acquire) || !owner->use->hostOnly.load(std::memory_order_acquire) || !overlapsSamplePlane(target, address, bytes) || owner->use->claimed.exchange(true, std::memory_order_acq_rel)) continue;
         claimed = true;
         static std::atomic<int> reports{0};
         if (reports.fetch_add(1) < 8) std::fprintf(stderr, "[gpu] a shader store to the buffer 0x%llx+0x%zx claims the memory of multisampled color target 0x%llx+0x%llx (%u samples)\n", static_cast<unsigned long long>(address), bytes, static_cast<unsigned long long>(target.address), static_cast<unsigned long long>(guardedColorBytes(target)), target.samples);

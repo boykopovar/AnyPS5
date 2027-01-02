@@ -628,6 +628,7 @@ void Pad::ReadState(int port, PadData& data) {
     if (slot.lastReadAt != 0) slot.readInterval = now - slot.lastReadAt;
     slot.lastReadAt = now;
     if (port == 0 && !withdrawn) {
+        PadReplay().first.Start(now);
         if (!InjectedCommands().Empty()) {
             const auto delivered = forwardedAt;
             for (const auto& change : InjectedCommands().PendingTransitions(now)) {
@@ -665,6 +666,7 @@ int Pad::Read(PadData* data, int num, int port) {
         FillWithdrawnData(data[0], slot);
         return 1;
     }
+    if (port == 0) PadReplay().first.Start(now);
     if (slot.queue.empty()) {
         if (hasCommands) {
             const auto changes = InjectedCommands().TakeTransitions(now);

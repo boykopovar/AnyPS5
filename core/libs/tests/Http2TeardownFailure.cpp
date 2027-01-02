@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <new>
 #include <thread>
@@ -201,11 +202,12 @@ static void ConcurrentCreationCases(int ssl, Operation operation) {
     }
 }
 
-int main() {
+int main(int argc, char** argv) {
     const int ssl = sceSslInit_nid_postfix(0x80000);
     Require(ssl > 0, "SSL context creation failed");
     unsigned failures = 0;
-    if (std::getenv("APS5_NET_DISCONNECTED") != nullptr) {
+    if (argc > 1 && std::strcmp(argv[1], "--sent") == 0) {
+        Require(std::getenv("APS5_NET_DISCONNECTED") != nullptr, "the sent requests need APS5_NET_DISCONNECTED");
         for (const auto operation : {Operation::Request, Operation::Template, Operation::Context}) failures += SentRequestCases(ssl, operation);
         Require(sceSslTerm_nid_postfix(ssl) == 0, "SSL context cleanup failed");
         std::printf("48 allocation-pressure lifecycles of sent requests, %u failures\n", failures);

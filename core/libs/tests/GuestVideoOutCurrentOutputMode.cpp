@@ -96,11 +96,15 @@ static int Run() {
     return 0;
 }
 
-int main() {
+static int RunTests() {
     try {
         return Run();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
         return 1;
     }
+}
+
+int main() {
+    return RunVideoOutTest<RunTests>();
 }
