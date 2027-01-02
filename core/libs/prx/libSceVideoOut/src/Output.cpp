@@ -69,7 +69,9 @@ VideoOutHostResolution VideoOutHostResolutionLimit() {
 
 bool VideoOutHostResolutionLimited() {
     const auto limit = VideoOutHostResolutionLimit();
-    return (limit.width != 0 && limit.width < 3840) || (limit.height != 0 && limit.height < 2160);
+    if ((limit.width != 0 && limit.width < 3840) || (limit.height != 0 && limit.height < 2160)) return true;
+    const auto configured = VideoOutDriver::Get().ConfiguredDisplayResolution();
+    return configured.has_value() && *configured == VIDEO_OUT_RESOLUTION_1080P;
 }
 
 }

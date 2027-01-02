@@ -858,6 +858,10 @@ std::uint32_t VideoOutDriver::GetDisplayResolution() {
     return displayResolution.load();
 }
 
+std::optional<std::uint32_t> VideoOutDriver::ConfiguredDisplayResolution() const {
+    return configuredResolution();
+}
+
 HostDisplayMode KeepHostDisplayMode(const std::optional<HostDisplayMode>& known, const std::optional<HostDisplayMode>& measured, const std::string& failure) {
     if (measured) return *measured;
     if (known) return *known;
