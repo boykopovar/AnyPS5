@@ -1,4 +1,5 @@
 #include "prx/libSceIcu/UnicodeStringSearch.hpp"
+#include "prx/libSceIcu/include/LegacyExports.hpp"
 #include "prx/libSceIcu/tests/RecoveredSignatureChecks.hpp"
 #include "tests/GuardedBuffer.hpp"
 #include "unicode/unistr.h"
@@ -36,6 +37,16 @@ icu::UnicodeString Native(const std::u16string& text) {
 }
 
 void Expected() {
+    char16_t digits[34]{};
+    constexpr auto format = uprv_itou_nid_postfix;
+    Require(format(digits, 34, 0xffffffffu, 2, 0) == 32);
+    Require(std::u16string(digits) == std::u16string(32, u'1'));
+    Require(format(digits, 34, 35, 36, 4) == 4 && std::u16string(digits) == u"000Z");
+    Require(format(digits, 34, 0, 10, 33) == 33 && digits[33] == 0);
+    digits[2] = u'!';
+    Require(format(digits, 2, 0xabc, 16, 0) == 2);
+    Require(digits[0] == u'B' && digits[1] == u'C' && digits[2] == u'!');
+    RequireThrows([&] { format(digits, 2, 1, 1, 0); });
     const icu::UnicodeString text(u"abcabc");
     Require(LastUnit(Guest(text), u'a') == 3);
     Require(LastUnit(Guest(text), u'd') == -1);

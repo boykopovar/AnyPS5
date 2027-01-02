@@ -1,4 +1,6 @@
 #include "prx/libc/include/general/ExportMacros.hpp"
+#include "prx/libSceIcu/Utf16Search.hpp"
+#include "ustrfmt.h"
 #include "prx/libSceIcu/include/LegacyExports.hpp"
 #include "prx/libSceIcu/DefaultLocaleName.hpp"
 #include "prx/libSceIcu/Enumeration.hpp"
@@ -3654,8 +3656,15 @@ int APS5_VABI sceIcuLegacyUnknown_h1PNh26pQx4_nid_no_patch() {
 }
 APS5_EXPORT("h1PNh26pQx4", sceIcuLegacyUnknown_h1PNh26pQx4_nid_no_patch);
 
-int APS5_VABI uprv_itou_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
+std::int32_t APS5_VABI uprv_itou_nid_postfix(char16_t* output, std::int32_t capacity, std::uint32_t value,
+    std::uint32_t radix, std::int32_t minimumWidth) {
+    if (radix < 2 || radix > 36 || minimumWidth > capacity || capacity < 1) NotImplemented_nid_no_patch(__func__);
+    char16_t digits[33];
+    const auto length = uprv_itou(digits, capacity < 33 ? capacity : 33, value, radix, 0);
+    const auto padding = minimumWidth > length ? minimumWidth - length : 0;
+    if (padding) u_memset_nid_postfix(output, u'0', padding);
+    Icu::StoreGuestUnits(output + padding, digits, length + (length + padding < capacity), __func__);
+    return length + padding;
 }
 
 int APS5_VABI sceIcuLegacyUnknown_h6L3lSaKl0k_nid_no_patch() {
