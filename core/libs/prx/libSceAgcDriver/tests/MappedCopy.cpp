@@ -138,7 +138,69 @@ void CheckCommitted() {
     Require(rejected && std::all_of(hole.begin(), hole.end(), [](std::byte byte) { return byte == std::byte{0x6c}; }), "a checked committed read ignored its guard");
 }
 
+#ifdef _WIN32
+class HostPages {
+public:
+    HostPages() : data(static_cast<std::byte*>(VirtualAlloc(nullptr, 2 * Unit, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE))) {
+        Require(data != nullptr, "cannot allocate the host compare fixture");
+        std::memset(data, 0x5b, 2 * Unit);
+    }
+
+    ~HostPages() { VirtualFree(data, 0, MEM_RELEASE); }
+
+    HostPages(const HostPages&) = delete;
+    HostPages& operator=(const HostPages&) = delete;
+
+    std::byte* Data() const { return data; }
+    std::uintptr_t Address() const { return reinterpret_cast<std::uintptr_t>(data); }
+
+    void Protect(DWORD protection) const {
+        DWORD previous = 0;
+        Require(VirtualProtect(data, 2 * Unit, protection, &previous) != 0, "cannot protect the host compare fixture");
+    }
+
+private:
+    std::byte* data;
+};
+
+void CheckHostCompare() {
+    HostPages host;
+    Require(!GuestArena::GuestArenaOwned_nid_no_patch(host.Address(), 2 * Unit), "the host compare fixture is guest arena memory");
+    std::array<std::byte, 6000> expected;
+    expected.fill(std::byte{0x5b});
+    const auto address = host.Address() + 4000u;
+    const auto repeat = [&](Compare outcome, const char* message) {
+        for (int pass = 0; pass < 3; ++pass) Require(CompareMapped(address, expected) == outcome, message);
+    };
+    repeat(Compare::Equal, "equal host bytes do not compare equal every time");
+    host.Data()[4000 + expected.size() - 1] = std::byte{0x5c};
+    repeat(Compare::Differs, "a changed last host byte is missed by a repeated compare");
+    host.Data()[4000 + expected.size() - 1] = std::byte{0x5b};
+    repeat(Compare::Equal, "restored host bytes do not compare equal");
+    host.Protect(PAGE_NOACCESS);
+    errno = E2BIG;
+    repeat(Compare::Unmapped, "host bytes that lost read access are not reported unmapped");
+    Require(errno == E2BIG, "a compare over unreadable host bytes changed errno");
+    host.Protect(PAGE_READONLY);
+    repeat(Compare::Equal, "host bytes that became readable again do not compare equal");
+    host.Protect(PAGE_READWRITE | PAGE_GUARD);
+    repeat(Compare::Unmapped, "host bytes that became guard pages are not reported unmapped");
+    MEMORY_BASIC_INFORMATION memory{};
+    Require(VirtualQuery(host.Data(), &memory, sizeof(memory)) == sizeof(memory) && memory.Protect == (PAGE_READWRITE | PAGE_GUARD) && memory.RegionSize == 2 * Unit, "a compare consumed a guard page");
+    host.Protect(PAGE_READWRITE);
+    repeat(Compare::Equal, "host bytes that are no longer guard pages do not compare equal");
+    Require(VirtualFree(host.Data(), 2 * Unit, MEM_DECOMMIT) != 0, "cannot decommit the host compare fixture");
+    repeat(Compare::Unmapped, "decommitted host bytes are not reported unmapped");
+}
+#endif
+
 void Check(std::string_view mode) {
+#ifdef _WIN32
+    if (mode == "compare-host") {
+        CheckHostCompare();
+        return;
+    }
+#endif
     if (mode == "committed") {
         CheckCommitted();
         return;

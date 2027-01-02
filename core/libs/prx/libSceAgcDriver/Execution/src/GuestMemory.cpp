@@ -5990,6 +5990,54 @@ void NoteCompareMapped(std::uint64_t address, std::size_t bytes) {
     if (compareMappedHookArmed()) compareMappedHook(address, bytes);
 }
 
+#ifdef _WIN32
+namespace {
+
+class HostComparePages {
+public:
+    bool Holds(std::uintptr_t address, std::size_t bytes) const {
+        const auto first = address / PageBytes;
+        const auto last = (address + bytes - 1) / PageBytes;
+        if (last - first >= pages.size()) return false;
+        for (auto page = first; page <= last; ++page) {
+            if (pages[page % pages.size()] != page) return false;
+        }
+        return true;
+    }
+
+    void Keep(std::uintptr_t address, std::size_t bytes) {
+        const auto first = address / PageBytes;
+        const auto last = (address + bytes - 1) / PageBytes;
+        if (last - first >= pages.size()) return;
+        for (auto page = first; page <= last; ++page) pages[page % pages.size()] = page;
+    }
+
+    void Drop(std::uintptr_t address, std::size_t bytes) {
+        const auto first = address / PageBytes;
+        const auto last = (address + bytes - 1) / PageBytes;
+        for (auto& page : pages) {
+            if (page >= first && page <= last) page = 0;
+        }
+    }
+
+private:
+    std::array<std::uintptr_t, 64> pages{};
+};
+
+std::optional<Compare> compareHostPages(std::uintptr_t address, std::span<const std::byte> bytes) {
+    std::array<std::byte, PageBytes> copy;
+    for (std::size_t done = 0; done < bytes.size();) {
+        const auto count = std::min<std::size_t>(copy.size(), bytes.size() - done);
+        if (!GuestArena::GuestArenaCopyGuarded_nid_no_patch(address + done, copy.data(), count)) return std::nullopt;
+        if (std::memcmp(copy.data(), bytes.data() + done, count) != 0) return Compare::Differs;
+        done += count;
+    }
+    return Compare::Equal;
+}
+
+}
+#endif
+
 Compare CompareMapped(std::uint64_t address, std::span<const std::byte> bytes) {
     if (bytes.empty()) return Compare::Equal;
     if (address == 0 || bytes.size() > std::numeric_limits<std::uintptr_t>::max() - address) return Compare::Unmapped;
@@ -6015,6 +6063,14 @@ Compare CompareMapped(std::uint64_t address, std::span<const std::byte> bytes) {
             });
         });
         return compared;
+    }
+    struct HostComparePagesSlot {};
+    const auto hostAddress = static_cast<std::uintptr_t>(address);
+    auto* const hostPages = Graphics::RuntimeSwitches::Set(Graphics::RuntimeSwitch::NoHostCompareMemo) ? nullptr : &ThreadScratch<HostComparePages, HostComparePagesSlot>();
+    if (hostPages != nullptr && hostPages->Holds(hostAddress, bytes.size())) {
+        if (compareMappedHookArmed()) compareMappedHook(address, bytes.size());
+        if (const auto compared = compareHostPages(hostAddress, bytes)) return *compared;
+        hostPages->Drop(hostAddress, bytes.size());
     }
 #elif defined(__linux__) || defined(__APPLE__)
     if (compareMappedHookArmed()) compareMappedHook(address, bytes.size());
@@ -6051,6 +6107,9 @@ Compare CompareMapped(std::uint64_t address, std::span<const std::byte> bytes) {
         }
         return outcome == Compare::Equal;
     });
+#ifdef _WIN32
+    if (hostPages != nullptr && queried && outcome == Compare::Equal) hostPages->Keep(hostAddress, bytes.size());
+#endif
     return queried ? outcome : Compare::Unmapped;
 }
 
