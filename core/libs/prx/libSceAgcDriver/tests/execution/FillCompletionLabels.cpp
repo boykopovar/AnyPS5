@@ -1,6 +1,8 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
+#include "BatchHold.hpp"
 #include "VulkanTestDevice.hpp"
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -10,6 +12,8 @@
 #endif
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -18,6 +22,7 @@
 #include <mutex>
 #include <span>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -151,6 +156,33 @@ void CpuLabel(AgcDriver::VulkanDevice& device, const GuestBlock& block, const st
     if (!overlaps) Require(block.Words()[FillOffset / 4 - 1] == value, "the disjoint CPU label did not land");
 }
 
+void UnlandedLabel(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
+    Prepare(device, block);
+    auto* recorder = Recorder::Active();
+    Require(recorder != nullptr, "the Vulkan recorder is not active");
+    const auto address = block.Address() + FillOffset;
+    const std::uint32_t label = 0x5a5a5a5au;
+    BatchHold hold(recorder->Device());
+    hold.Arm(*recorder);
+    Require(device.WriteLabelOnGpu(address, std::as_bytes(std::span(&label, 1)), 4, 10, 0, false) == 0, "the label was not stored on the GPU");
+    auto hit = Recorder::LookupLabel(address, 4, 10);
+    Require(hit && hit->late && hit->unlanded && hit->value == label, "a label of the open batch is not taken by a later wait");
+    device.SubmitRecorded(false);
+    Require(recorder->SubmitHeld(), "the label's batch is not held on the GPU");
+    hit = Recorder::LookupLabel(address, 4, 10);
+    Require(hit && hit->late && hit->unlanded && hit->value == label, "a label of the oldest unfinished batch is not taken by a later wait");
+    Require(hold.Release() == VK_SUCCESS, "the held batch was not released");
+    auto& word = const_cast<std::uint32_t&>(block.Words()[FillOffset / 4]);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (std::atomic_ref(word).load(std::memory_order_acquire) != label) {
+        Require(std::chrono::steady_clock::now() < deadline, "the released label did not land");
+        std::this_thread::yield();
+    }
+    hit = Recorder::LookupLabel(address, 4, 10);
+    Require(!hit || !hit->unlanded, "a landed label still counts as unlanded");
+    device.WaitIdle();
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -162,7 +194,13 @@ int main(int argc, char** argv) {
         const std::array<std::uint32_t, 4> uniform{0x12345678u, 0x12345678u, 0x12345678u, 0x12345678u};
         const std::array<std::uint32_t, 4> pattern{0x11223344u, 0x55667788u, 0x99aabbccu, 0xddeeff00u};
         const auto mode = argc == 2 ? std::string_view(argv[1]) : std::string_view{};
-        Require(mode.empty() || mode == "--submitted" || mode == "--cpu-overlap" || mode == "--cpu-disjoint", "unknown fill test mode");
+        Require(mode.empty() || mode == "--submitted" || mode == "--cpu-overlap" || mode == "--cpu-disjoint" || mode == "--unlanded", "unknown fill test mode");
+        AgcDriver::Graphics::RuntimeSwitches::Assign(AgcDriver::Graphics::RuntimeSwitch::NoUnlandedLabels, mode != "--unlanded");
+        if (mode == "--unlanded") {
+            UnlandedLabel(*device, block);
+            std::cout << "unlanded label tests passed\n";
+            return 0;
+        }
         for (const auto& fill : {uniform, pattern}) {
             if (mode == "--cpu-overlap" || mode == "--cpu-disjoint") {
                 CpuLabel(*device, block, fill, mode == "--cpu-overlap");

@@ -2444,7 +2444,14 @@ void reachWriterTests(const Device& device, Recorder& recorder) {
 // a completion label the GPU also stored (AfterCompletions storedOnGpu) is pending only once a CPU
 // write-back overlapped it (NoteWrittenBack, once per label), one the GPU has no view of from its
 // registration; both counts return to 0 when the batch finishes.
+struct UnlandedLabels {
+    explicit UnlandedLabels(bool taken) : disabled(RuntimeSwitches::Set(RuntimeSwitch::NoUnlandedLabels)) { RuntimeSwitches::Assign(RuntimeSwitch::NoUnlandedLabels, !taken); }
+    ~UnlandedLabels() { RuntimeSwitches::Assign(RuntimeSwitch::NoUnlandedLabels, disabled); }
+    bool disabled;
+};
+
 void completionCountTests(const Device& device, Recorder& recorder) {
+    const UnlandedLabels landed(false);
     alignas(64) static std::uint32_t memory[64];
     const auto base = reinterpret_cast<std::uint64_t>(memory);
     const std::array<std::byte, 4> value{std::byte{1}, std::byte{0}, std::byte{0}, std::byte{0}};
@@ -2907,6 +2914,7 @@ void labelTests(Recorder& recorder) {
 // closed, unless a non-label write covered it, it is queued, or APS5_LABEL_TRUST_LATE=0 (run the
 // binary with that set for the switch-off case).
 void lateLabelTests(Recorder& recorder) {
+    const UnlandedLabels landed(false);
     using Refusal = Recorder::LabelRefusal;
     const std::array<std::byte, 4> one{std::byte{1}, std::byte{0}, std::byte{0}, std::byte{0}};
     const std::array<std::byte, 4> two{std::byte{2}, std::byte{0}, std::byte{0}, std::byte{0}};
@@ -2977,6 +2985,37 @@ void lateLabelTests(Recorder& recorder) {
     // (7) Entries leave the table with their batch.
     recorder.Sync();
     Require(!Recorder::LookupLabel(a, 4, 5).has_value() && !Recorder::LookupLabel(b, 8, 5).has_value() && !recorder.PendingLabelIn(0x70000, 0x400), "(7) entries outlived their batch");
+}
+
+void unlandedLabelTests(const Device& device, Recorder& recorder) {
+    using Refusal = Recorder::LabelRefusal;
+    const UnlandedLabels taken(true);
+    const std::array<std::byte, 4> one{std::byte{1}, std::byte{0}, std::byte{0}, std::byte{0}};
+    constexpr std::uint64_t label = 0x74000, covered = 0x74100;
+    alignas(64) static std::uint32_t completed[16];
+    const auto behind = reinterpret_cast<std::uint64_t>(completed);
+    const Refusal ordinary = Recorder::LateTrust() ? Refusal::Unclosed : Refusal::TrustOff;
+    recorder.Sync();
+    recorder.NoteLabel(label, one, 300, 0);
+    Refusal refusal{};
+    auto hit = Recorder::LookupLabel(label, 4, 300, &refusal);
+    Require(hit.has_value() && hit->late && hit->unlanded && hit->value == 1 && refusal == Refusal::None, "a label of the open batch is not taken by a later wait");
+    {
+        const UnlandedLabels landed(false);
+        Require(!Recorder::LookupLabel(label, 4, 300, &refusal).has_value() && refusal == ordinary, "a label of the open batch is taken with APS5_NO_UNLANDED_LABELS");
+    }
+    recorder.NoteLabel(covered, one, 301, 0);
+    recorder.NotePendingWrite(covered, 4);
+    Require(!Recorder::LookupLabel(covered, 4, 301, &refusal).has_value() && refusal == (Recorder::LateTrust() ? Refusal::Overwritten : Refusal::TrustOff), "an overwritten label of the open batch is taken by a later wait");
+    recorder.AfterCompletions(behind, one, 4, 302, 0, false);
+    Require(!Recorder::LookupLabel(behind, 4, 302, &refusal).has_value() && refusal == Refusal::BehindCompletion, "a label behind a completion is taken by a later wait");
+    recorder.Submit();
+    device.WaitQueue();
+    hit = Recorder::LookupLabel(label, 4, 300, &refusal);
+    Require(!hit.has_value() || !hit->unlanded, "a landed label still counts as unlanded");
+    recorder.Sync();
+    Require(!Recorder::LookupLabel(label, 4, 300).has_value(), "an unlanded label outlived its batch");
+    Require(completed[0] == 1, "the completion label was not stored");
 }
 
 void unlandedOwnLabelTests(Recorder& recorder) {
@@ -3609,6 +3648,7 @@ void targetKeyProofTests(const Device& device, Recorder& recorder) {
 // absorb the store and stamp the block with the generation it took before the close. And an entry
 // whose batch was submitted before the close stays unclosed.
 void closeRaceTests(const Device& device, Recorder& recorder) {
+    const UnlandedLabels landed(false);
     using namespace AgcDriver::GuestMemory;
     using Refusal = Recorder::LabelRefusal;
     const std::array<std::byte, 4> one{std::byte{1}, std::byte{0}, std::byte{0}, std::byte{0}};
@@ -26387,6 +26427,7 @@ int main(int argc, char** argv) {
             directCompletionLabelTests(recorder);
             labelTests(recorder);
             lateLabelTests(recorder);
+            unlandedLabelTests(device, recorder);
             largeLabelTests(recorder);
             storedBytesTests(recorder);
             ownLabelBytesTests(recorder);
@@ -26890,6 +26931,7 @@ int main(int argc, char** argv) {
         batchStampTests(recorder);
         labelTests(recorder);
         lateLabelTests(recorder);
+        unlandedLabelTests(device, recorder);
         largeLabelTests(recorder);
         storedBytesTests(recorder);
         ownLabelBytesTests(recorder);

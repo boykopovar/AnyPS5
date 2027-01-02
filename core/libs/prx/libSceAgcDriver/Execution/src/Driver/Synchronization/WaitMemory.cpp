@@ -411,8 +411,8 @@ void Driver::waitMemory(std::span<const std::uint32_t> packet, std::uint32_t que
         }
         if (hit->late) {
             epochPoint.inherit = false;
-            if (hit->generation == refusedGeneration) return false;
-            if (!GuestMemory::UnchangedSinceCollected(awaited, awaitedBytes, hit->generation)) {
+            if (!hit->unlanded && hit->generation == refusedGeneration) return false;
+            if (!hit->unlanded && !GuestMemory::UnchangedSinceCollected(awaited, awaitedBytes, hit->generation)) {
                 ++outcomes.lateRefusedCpuStore;
                 refusedGeneration = hit->generation;
                 if (trace) traceLate("refused, CPU store since the group closed", hit, refusal);
