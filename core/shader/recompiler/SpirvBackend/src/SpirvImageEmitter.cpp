@@ -2128,7 +2128,7 @@ SpirvBufferFormatInfo SintStorageFormat(const ImageResource& image) {
 std::uint32_t StoreChannelClassValue(SpirvEmitterState& state, const ImageEmitAccess& access) {
     const auto u32 = TypeU32(state);
     const auto resource = access.mem.resource;
-    if (access.image.table != NoTable) return ConstantU32(state, 0u);
+    if (access.image.table != NoTable) return state.tableAccess.storeClass != 0u ? state.tableAccess.storeClass : ConstantU32(state, 0u);
     return state.module.SpecializationConstant(u32, PipelineSpecialization::StoreChannelsBase + resource, 0u);
 }
 
@@ -2235,15 +2235,8 @@ std::array<std::uint32_t, 4> RegistrationStoreChannels(SpirvEmitterState& state,
     return split(result);
 }
 
-std::uint32_t StoreTexel(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, std::uint32_t data, bool integer) {
-    auto& state = ctx.state;
+std::array<std::uint32_t, 4> StoreChannels(SpirvEmitterState& state, const ImageEmitAccess& access, std::uint32_t data) {
     const auto& mem = access.mem;
-    const bool narrowUint = NarrowImageAtomicBits(access.image) != 0u && !NarrowImageAtomicSigned(access.image);
-    const auto sint = narrowUint ? GetImageFormatInfo(access.image.conversionFormat) : SintStorageFormat(access.image);
-    const auto storageFormat = GetImageFormatInfo(access.image.conversionFormat);
-    const auto float16 = access.image.resourceClass == ImageResourceClass::Storage && access.image.numericClass == IrTextureNumericClass::Uint &&
-        (access.image.conversionFormat == IrBufferFormat::Format16Float || access.image.conversionFormat == IrBufferFormat::Format16_16Float || access.image.conversionFormat == IrBufferFormat::Format16_16_16_16Float);
-    std::uint32_t values[4] = {};
     const auto dmask = EffectiveDmask(mem);
     std::array<std::uint32_t, 4> slots{};
     std::array<std::uint32_t, 4> selectors{};
@@ -2268,6 +2261,19 @@ std::uint32_t StoreTexel(SpirvValueEmitContext& ctx, const ImageEmitAccess& acce
     if (!shared && measured) {
         channels = MeasuredStoreChannels(state, StoreChannelClassValue(state, access), selectors, slots, channels);
     }
+    return channels;
+}
+
+std::uint32_t StoreTexel(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, std::uint32_t data, bool integer) {
+    auto& state = ctx.state;
+    const auto& mem = access.mem;
+    const bool narrowUint = NarrowImageAtomicBits(access.image) != 0u && !NarrowImageAtomicSigned(access.image);
+    const auto sint = narrowUint ? GetImageFormatInfo(access.image.conversionFormat) : SintStorageFormat(access.image);
+    const auto storageFormat = GetImageFormatInfo(access.image.conversionFormat);
+    const auto float16 = access.image.resourceClass == ImageResourceClass::Storage && access.image.numericClass == IrTextureNumericClass::Uint &&
+        (access.image.conversionFormat == IrBufferFormat::Format16Float || access.image.conversionFormat == IrBufferFormat::Format16_16Float || access.image.conversionFormat == IrBufferFormat::Format16_16_16_16Float);
+    std::uint32_t values[4] = {};
+    const auto channels = state.tableAccess.storeChannels[0] != 0u ? state.tableAccess.storeChannels : StoreChannels(state, access, data);
     for (std::uint32_t component = 0; component < 4u; component++) {
         const auto raw = channels[component];
         values[component] = integer ? raw : mem.dataBits == 16u ? EmitF16BitsToF32(state, raw) : Unary(state, spv::OpBitcast, TypeF32(state), raw);
@@ -4875,6 +4881,7 @@ TableAccessResult EmitTableAccess(SpirvValueEmitContext& ctx, const IrValue& ins
         state.tableAccess.uniform = base.source < sources.size() && sources[base.source].tableColumn.has_value() && sources[base.source].tableColumn->selected;
         if (!state.tableAccess.uniform) DecorateTableNonUniform(state, state.tableAccess.element);
         state.tableAccess.dword3 = dword3;
+        if (inst.Opcode() == IrOpcode::ImageWrite) state.tableAccess.storeClass = Binary(state, spv::OpBitwiseAnd, u32, Binary(state, spv::OpShiftRightLogical, u32, flags, ConstantU32(state, ImageTableAbi::StoreChannelsShift)), ConstantU32(state, ImageTableAbi::StoreChannelsMask));
         if (inst.Opcode() == IrOpcode::ImageQueryDimensions || inst.Opcode() == IrOpcode::ImageRead) state.tableAccess.ownExtent = driverFault;
         const bool swizzled = inst.Opcode() != IrOpcode::ImageQueryDimensions && inst.Opcode() != IrOpcode::ImageQueryLod && ImageOpcodeInfoOf(inst.Opcode()).access != ImageAccess::Atomic;
         for (std::uint32_t component = 0u; swizzled && component < state.tableAccess.swizzle.size(); ++component) {
@@ -5973,6 +5980,9 @@ void EmitImageVariants(SpirvValueEmitContext& ctx, const IrValue& inst, const Im
             members[index].push_back(index);
         }
         words.insert(words.end(), {index, labels[index]});
+    }
+    if (inst.Opcode() == IrOpcode::ImageWrite && base.table != NoTable && !memory.imagePacked && memory.imageByElements == 0u && !base.atomic) {
+        state.tableAccess.storeChannels = StoreChannels(state, ImageEmitAccess{inst, memory, base, *ctx.ImageAddress(inst.Argument(1))}, ctx.Arg(inst, 2));
     }
     SpirvOutline outline(state);
     std::vector<std::uint32_t> incoming;
