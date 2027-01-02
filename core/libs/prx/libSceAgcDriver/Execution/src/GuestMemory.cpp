@@ -3513,6 +3513,7 @@ std::atomic<void (*)(std::uint64_t, std::size_t)> unwatchHook{nullptr};
 thread_local bool unwatchWritesProven = true;
 std::atomic<int> importWalkFailureForTest{0};
 std::atomic<std::uint64_t> importWalkFailureSpanForTest{0};
+std::atomic<std::uint64_t> rewatchWalks{0};
 
 void beforeUnwatch(std::uint64_t address, std::size_t bytes) {
     compareLeavingPages(address, bytes);
@@ -3754,12 +3755,16 @@ bool RewatchSupported() {
 #endif
 }
 
-void Rewatch(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
+std::vector<std::pair<std::uint64_t, std::uint64_t>> Rewatch(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> refused;
 #ifdef _WIN32
     auto& tracker = Tracker();
     const auto lock = lockTracker(tracker);
     tracker.initialize();
-    if (!tracker.watched) return;
+    if (!tracker.watched) return refused;
+    refused.reserve(ranges.size());
+    const auto failWalk = importWalkFailureForTest.load(std::memory_order_acquire);
+    const auto failSpan = importWalkFailureSpanForTest.load(std::memory_order_acquire);
     bool restored = false;
     for (const auto& [begin, end] : ranges) {
         if (end <= begin || (begin - tracker.base) % WritePageBytes != 0 || (end - tracker.base) % WritePageBytes != 0) continue;
@@ -3769,8 +3774,9 @@ void Rewatch(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
             clearExplicitUnwatchPages(begin, bytes);
             continue;
         }
+        rewatchWalks.fetch_add(1, std::memory_order_relaxed);
         GuestArena::GuestArenaCompareWhenShared_nid_no_patch(static_cast<std::uintptr_t>(begin), bytes);
-        bool walked = true;
+        bool walked = failWalk != 3 || (failSpan != 0 && (failSpan < begin || end <= failSpan));
         for (auto from = begin; walked && from < end;) {
             const bool watched = tracker.coverage.Covers(from, WritePageBytes);
             auto to = from + WritePageBytes;
@@ -3780,7 +3786,10 @@ void Rewatch(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
             from = to;
         }
         tracker.rewatching = false;
-        if (!walked || !tracker.coverage.Restore(begin, bytes)) continue;
+        if (!walked || !tracker.coverage.Restore(begin, bytes)) {
+            refused.emplace_back(begin, end);
+            continue;
+        }
         clearExplicitUnwatchPages(begin, bytes);
         ++tracker.generation;
         tracker.noteCpuStore(begin, end, tracker.generation);
@@ -3797,9 +3806,14 @@ void Rewatch(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
 #else
     static_cast<void>(ranges);
 #endif
+    return refused;
 }
 
-void RewatchSettled(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
+std::uint64_t RewatchWalks() {
+    return rewatchWalks.load(std::memory_order_relaxed);
+}
+
+std::vector<std::pair<std::uint64_t, std::uint64_t>> RewatchSettled(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
 #ifdef _WIN32
     constexpr std::uint64_t page = WritePageBytes;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> filtered;
@@ -3821,9 +3835,9 @@ void RewatchSettled(std::span<const std::pair<std::uint64_t, std::uint64_t>> ran
             if (run != 0) filtered.emplace_back(run, end);
         }
     }
-    Rewatch(filtered);
+    return Rewatch(filtered);
 #else
-    Rewatch(ranges);
+    return Rewatch(ranges);
 #endif
 }
 
