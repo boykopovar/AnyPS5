@@ -13,6 +13,7 @@ function(add_sce_font_library target)
             ${fontDir}/src/Unimplemented.cpp
             ${fontDir}/src/Words.cpp
             ${fontDir}/src/WritingLine.cpp
+            ${LIBS_INCLUDE_DIR}/prx/libSceFreeType/src/ClassicTrueType.cpp
     )
     target_include_directories(${target} PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(${target} PRIVATE freetype icu_common libc libkernel)

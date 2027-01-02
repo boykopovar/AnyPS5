@@ -1,5 +1,18 @@
 #include "prx/libwebrtc/libwebrtc.hpp"
+#include "prx/libc/include/General.hpp"
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -29,6 +42,47 @@ void RequireThrows(TAction action, std::source_location location = std::source_l
     }
     Require(false, location);
 }
+
+template<typename TAction>
+void RequireFault(TAction action, const char* function, std::source_location location = std::source_location::current()) {
+    try {
+        action();
+    } catch (const GuestFaultError& error) {
+        Require(std::strstr(error.what(), function) != nullptr && std::strstr(error.what(), "faults on") != nullptr, location);
+        return;
+    }
+    Require(false, location);
+}
+
+class GuardedPage {
+public:
+    GuardedPage() {
+#ifdef _WIN32
+        address_ = VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_NOACCESS);
+        Require(address_ != nullptr);
+#else
+        void* mapped = mmap(nullptr, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(mapped != MAP_FAILED);
+        address_ = mapped;
+#endif
+    }
+    ~GuardedPage() {
+        if (!address_)
+            return;
+#ifdef _WIN32
+        VirtualFree(address_, 0, MEM_RELEASE);
+#else
+        munmap(address_, 4096);
+#endif
+    }
+    template<typename T>
+    T* As() const {
+        return static_cast<T*>(address_);
+    }
+
+private:
+    void* address_ = nullptr;
+};
 
 void APS5_VABI AddRef_nid_no_patch(const void*) { ++addRefs; }
 int APS5_VABI Release_nid_no_patch(const void*) { ++releases; return 1; }
@@ -117,6 +171,11 @@ void TestDestructor() {
     frame.packetInfos = nullptr;
     _ZN6webrtc10VideoFrameD1Ev_nid_postfix(&frame);
     Require(addRefs == 2 && releases == 2);
+
+    GuardedPage guard;
+    errno = 71;
+    RequireFault([&] { _ZN6webrtc10VideoFrameD1Ev_nid_postfix(guard.As<WebRtcVideoFrame>()); }, "libwebrtc: unreadable VideoFrame");
+    Require(errno == 71 && addRefs == 2 && releases == 2);
 }
 
 void TestInvalid() {

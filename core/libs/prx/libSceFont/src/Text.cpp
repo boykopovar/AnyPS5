@@ -13,6 +13,7 @@
 #include <unicode/ubidi.h>
 #include <unicode/uchar.h>
 #include <unicode/ushape.h>
+#include <unicode/utf16.h>
 
 #include "prx/libSceFont/include/FontInternal.hpp"
 
@@ -163,27 +164,60 @@ void ReleaseViews(FontStringData& data) {
     }
 }
 
-bool LayoutArabic(FontStringData& data) {
+bool LayoutVisual(FontStringData& data, bool arabic) {
     const int n = static_cast<int>(data.textCount);
-    std::vector<UChar> text(n + 1), shaped(n + 1);
+    std::vector<UChar> text(arabic ? n + 1 : 2 * n), shaped;
     std::vector<std::int32_t> order(n);
+    int length = 0;
     for (int i = 0; i < n; ++i) {
-        const auto code = data.characters[i].characterCode;
-        if (code > 0xFFFF || (code >= 0xD800 && code <= 0xDFFF)) text[i] = 0xFFFC;
-        else if ((code >= 0xFB50 && code <= 0xFDFF) || (code >= 0xFE70 && code <= 0xFEFC)) text[i] = 0x200F;
-        else text[i] = static_cast<char16_t>(code);
+        auto code = data.characters[i].characterCode;
+        if (code > 0x10FFFF || (code >= 0xD800 && code <= 0xDFFF) || (arabic && code > 0xFFFF)) code = 0xFFFC;
+        else if (arabic && ((code >= 0xFB50 && code <= 0xFDFF) || (code >= 0xFE70 && code <= 0xFEFC))) code = 0x200F;
+        U16_APPEND_UNSAFE(text, length, code);
     }
     UErrorCode status = U_ZERO_ERROR;
-    text[n] = 0x200C;
-    constexpr auto options = U_SHAPE_LETTERS_SHAPE | U_SHAPE_LENGTH_FIXED_SPACES_NEAR;
-    if (u_shapeArabic(text.data(), n + 1, shaped.data(), n + 1, options, &status) != n + 1 || U_FAILURE(status)) return false;
-    status = U_ZERO_ERROR;
+    if (arabic) {
+        text[n] = 0x200C;
+        shaped.resize(n + 1);
+        constexpr auto options = U_SHAPE_LETTERS_SHAPE | U_SHAPE_LENGTH_FIXED_SPACES_NEAR;
+        if (u_shapeArabic(text.data(), n + 1, shaped.data(), n + 1, options, &status) != n + 1 || U_FAILURE(status)) return false;
+        status = U_ZERO_ERROR;
+    }
     std::unique_ptr<UBiDi, decltype(&ubidi_close)> bidi(ubidi_open(), ubidi_close);
     if (!bidi) return false;
-    ubidi_setPara(bidi.get(), text.data(), n, data.writingForm == WRITING_FORM_HORIZONTAL_RTL, nullptr, &status);
+    ubidi_orderParagraphsLTR(bidi.get(), true);
+    ubidi_setPara(bidi.get(), text.data(), length, data.writingForm == WRITING_FORM_HORIZONTAL_RTL, nullptr, &status);
     const auto* levels = ubidi_getLevels(bidi.get(), &status);
-    ubidi_getVisualMap(bidi.get(), order.data(), &status);
     if (U_FAILURE(status) || !levels) return false;
+    std::vector<UBiDiLevel> characterLevels;
+    if (length == n) {
+        ubidi_getVisualMap(bidi.get(), order.data(), &status);
+        if (U_FAILURE(status)) return false;
+    } else {
+        characterLevels.reserve(n);
+        for (int unit = 0; unit < length;) {
+            characterLevels.push_back(levels[unit]);
+            U16_FWD_1(text, unit, length);
+        }
+        levels = characterLevels.data();
+        ubidi_reorderVisual(levels, n, order.data());
+    }
+    const auto isMark = [&](int j) {
+        return (U_GET_GC_MASK(data.characters[j].characterCode) & U_GC_M_MASK) != 0;
+    };
+    for (int i = 0; i < n; ++i) {
+        const auto level = levels[order[i]];
+        if (!(level & 1)) continue;
+        const int first = i;
+        while (i + 1 < n && order[i + 1] == order[i] - 1 && levels[order[i + 1]] == level && isMark(order[i])) ++i;
+        if (i == first) continue;
+        if (arabic) {
+            const int base = order[i];
+            if (u_charDirection(static_cast<UChar32>(data.characters[base].characterCode)) != U_RIGHT_TO_LEFT ||
+                !std::equal(text.begin() + base, text.begin() + order[first] + 1, shaped.begin() + base)) continue;
+        }
+        std::reverse(order.begin() + first, order.begin() + i + 1);
+    }
     data.visual = AllocateView(data, data.characters, data.characters + n - 1);
     if (!data.visual) return false;
     for (int i = 0; i < n; ++i) {
@@ -194,6 +228,10 @@ bool LayoutArabic(FontStringData& data) {
         glyph = source;
         glyph.shapeEntry = &source;
         source.shapeEntry = &glyph;
+        if (!arabic) {
+            if ((levels[j] & 1) && source.characterCode <= 0x10FFFF) glyph.characterCode = u_charMirror(source.characterCode);
+            continue;
+        }
         const bool isolated = shaped[j] >= 0xFE80 && shaped[j] < 0xFEF5 &&
                               u_getIntPropertyValue(shaped[j], UCHAR_DECOMPOSITION_TYPE) == U_DT_ISOLATED;
         if (!isolated && text[j] == source.characterCode) glyph.characterCode = shaped[j];
@@ -464,7 +502,12 @@ int APS5_VABI sceFontCreateString(const FontMemory* fontMemory, FontTextSource* 
     LinkCharacters(data->characters, characters.size());
     data->textCount = static_cast<std::uint32_t>(characters.size());
     data->renderCount = data->textCount;
-    if (arabic && !LayoutArabic(*data)) state = SCE_FONT_ERROR_ALLOCATION_FAILED;
+    const bool visual = arabic || data->writingForm == WRITING_FORM_HORIZONTAL_RTL || std::any_of(characters.begin(), characters.end(), [](const auto& c) {
+        const auto direction = u_charDirection(static_cast<UChar32>(c.characterCode));
+        return direction == U_RIGHT_TO_LEFT || direction == U_RIGHT_TO_LEFT_ARABIC || direction == U_RIGHT_TO_LEFT_EMBEDDING ||
+               direction == U_RIGHT_TO_LEFT_OVERRIDE || direction == U_RIGHT_TO_LEFT_ISOLATE;
+    });
+    if (visual && data->textCount && !LayoutVisual(*data, arabic)) state = SCE_FONT_ERROR_ALLOCATION_FAILED;
     if (state == SCE_FONT_OK && !CopyOutGuest(pFontString, reinterpret_cast<FontString>(data))) state = SCE_FONT_ERROR_INVALID_PARAMETER;
     if (state != SCE_FONT_OK) {
         ReleaseViews(*data);

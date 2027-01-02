@@ -122,15 +122,13 @@ int APS5_VABI sceAudioOut2LoContextGetAttributes(AudioOut2ContextHandle ctx, Aud
 }
 
 int APS5_VABI sceAudioOut2LoContextAdvance(AudioOut2ContextHandle ctx) {
+    if (ctx == 0) return SCE_AUDIO_OUT2_ERROR_INVALID_HANDLE;
     return sceAudioOut2ContextAdvance(ctx);
 }
 
 int APS5_VABI sceAudioOut2LoContextPush(AudioOut2ContextHandle ctx, uint32_t blocking) {
+    if (ctx == 0) return SCE_AUDIO_OUT2_ERROR_INVALID_HANDLE;
     return sceAudioOut2ContextPush(ctx, blocking);
-}
-
-int APS5_VABI sceAudioOut2LoContextGetQueueLevel(AudioOut2ContextHandle ctx, uint32_t* queue_level, uint32_t* available_queue) {
-    return sceAudioOut2ContextGetQueueLevel(ctx, queue_level, available_queue);
 }
 
 int APS5_VABI sceAudioOut2LoPortCreate(AudioOut2ContextHandle ctx, const AudioOut2PortParam* params, AudioOut2PortHandle* port) {

@@ -1,28 +1,72 @@
 #include "AllocationCounter.hpp"
+#include "prx/libc/include/HostThreadLocal.hpp"
+#include <atomic>
+#include <cstdint>
 #include <new>
 
 #ifdef _WIN32
-extern "C" void* __real__Znwy(std::size_t bytes);
+#define APS5_WRAPPED_NEW(prefix) prefix##_Znwy
 #else
-extern "C" void* __real__Znwm(std::size_t bytes);
+#define APS5_WRAPPED_NEW(prefix) prefix##_Znwm
 #endif
+
+extern "C" void* APS5_WRAPPED_NEW(__real_)(std::size_t bytes);
 
 namespace {
 
-thread_local bool countingAllocations = false;
-thread_local std::size_t countedAllocations = 0;
-thread_local int failAfter = -1;
+std::atomic<int> armedThreads{0};
+
+struct AllocationHooks {
+    bool armed = false;
+    bool counting = false;
+    std::size_t counted = 0;
+    std::size_t beforeFailure = SIZE_MAX;
+
+    ~AllocationHooks() {
+        if (armed) armedThreads.fetch_sub(1, std::memory_order_relaxed);
+    }
+};
+
+struct HooksStorage;
+
+AllocationHooks& threadHooks() {
+    return HostThreadLocal<AllocationHooks, HooksStorage>();
+}
+
+void rearm(AllocationHooks& state) noexcept {
+    const bool armed = state.counting || state.beforeFailure != SIZE_MAX;
+    if (armed == state.armed) return;
+    if (armed) {
+        armedThreads.fetch_add(1, std::memory_order_relaxed);
+        state.armed = true;
+    } else {
+        state.armed = false;
+        armedThreads.fetch_sub(1, std::memory_order_relaxed);
+    }
+}
+
+[[gnu::noinline]] void observe(AllocationHooks& state) {
+    if (state.beforeFailure == 0) {
+        state.beforeFailure = SIZE_MAX;
+        rearm(state);
+        throw std::bad_alloc();
+    }
+    if (state.beforeFailure != SIZE_MAX) --state.beforeFailure;
+    if (state.counting) ++state.counted;
+}
 
 }
 
 extern "C" void BeginAllocationCount_nid_no_patch() noexcept {
-    countedAllocations = 0;
-    countingAllocations = true;
+    threadHooks().counted = 0;
+    threadHooks().counting = true;
+    rearm(threadHooks());
 }
 
 extern "C" std::size_t EndAllocationCount_nid_no_patch() noexcept {
-    countingAllocations = false;
-    return countedAllocations;
+    threadHooks().counting = false;
+    rearm(threadHooks());
+    return threadHooks().counted;
 }
 
 extern "C" void AllocateForCount_nid_no_patch(std::size_t bytes) {
@@ -31,31 +75,27 @@ extern "C" void AllocateForCount_nid_no_patch(std::size_t bytes) {
     ::operator delete(allocation);
 }
 
-extern "C" void SetAllocationFailureCountdown_nid_no_patch(int countdown) noexcept {
-    failAfter = countdown;
+extern "C" void FailAllocationsAfter_nid_no_patch(std::size_t allocations) noexcept {
+    threadHooks().beforeFailure = allocations;
+    rearm(threadHooks());
 }
 
-namespace {
-
-void countAllocation() {
-    if (failAfter == 0) {
-        failAfter = -1;
-        throw std::bad_alloc();
-    }
-    if (failAfter > 0) --failAfter;
-    if (countingAllocations) ++countedAllocations;
+extern "C" void StopAllocationFailures_nid_no_patch() noexcept {
+    threadHooks().beforeFailure = SIZE_MAX;
+    rearm(threadHooks());
 }
 
+extern "C" bool AllocationFailurePending_nid_no_patch() noexcept {
+    return threadHooks().beforeFailure != SIZE_MAX;
 }
 
-#ifdef _WIN32
-extern "C" void* __wrap__Znwy(std::size_t bytes) {
-    countAllocation();
-    return __real__Znwy(bytes);
+extern "C" int ArmedAllocationThreads_nid_no_patch() noexcept {
+    return armedThreads.load(std::memory_order_relaxed);
 }
-#else
-extern "C" void* __wrap__Znwm(std::size_t bytes) {
-    countAllocation();
-    return __real__Znwm(bytes);
+
+extern "C" void* APS5_WRAPPED_NEW(__wrap_)(std::size_t bytes) {
+    if (armedThreads.load(std::memory_order_relaxed) == 0) [[likely]] return APS5_WRAPPED_NEW(__real_)(bytes);
+    auto* state = HostThreadLocalIfPresent<AllocationHooks, HooksStorage>();
+    if (state != nullptr && state->armed) [[unlikely]] observe(*state);
+    return APS5_WRAPPED_NEW(__real_)(bytes);
 }
-#endif

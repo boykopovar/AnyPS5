@@ -2,6 +2,7 @@
 #include "SceTypes.hpp"
 #include "prx/libSceSystemService/SystemService.hpp"
 #include "prx/libSceSystemService/DateTimeLocale.hpp"
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -38,7 +39,9 @@ constexpr int Throws = -100;
 int Query(int paramId, const char* variable) {
     int value = -12345;
     try {
+        errno = 71;
         Require(sceSystemServiceParamGetInt(paramId, &value) == SYSTEM_SERVICE_OK, "parameter answers");
+        Require(errno == 71, "format query preserves errno");
     } catch (const std::runtime_error& error) {
         const std::string text = error.what();
         Require(value == -12345, "a refused value leaves the output untouched");
@@ -173,6 +176,11 @@ int RunHostCase(char** argument) {
 
 int main(int argc, char** argv) {
     if (argc == 1) {
+        SetBoth("auto", "auto");
+        const int date = DateFormat();
+        const int time = TimeFormat();
+        Require(date >= 0 && date <= 2 && time >= 0 && time <= 1, "automatic formats are console values");
+        Require(DateFormat() == date && TimeFormat() == time, "automatic formats agree on repeat");
         RequireExplicitValues();
         RequireRefusedValues();
         RequireNeighbours();

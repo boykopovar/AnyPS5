@@ -55,6 +55,7 @@ bool TranslationContext::dsWrxchg2(const RdnaInstruction& inst) {
     const std::uint32_t width = first.dataDwords / 2u;
     first.dataDwords = width;
     first.componentCount = width;
+    first.orderedWriteExchange = true;
     MemoryInfo second = first;
     second.offset = first.secondaryOffset;
     const IrU32 address = dsAddress(inst);

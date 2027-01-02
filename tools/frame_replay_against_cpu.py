@@ -8,6 +8,7 @@ of shader code, and counts.
 import argparse
 import collections
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -32,11 +33,22 @@ def find_cpu_drivers(directories=LINUX_DRIVERS):
 
 
 def read_passes(path):
-    entries = [json.loads(line) for line in Path(path).read_text(encoding="utf-8").splitlines() if line.strip()]
-    compared = [entry for entry in entries if "compared" in entry]
-    for entry in compared:
-        if any(type(entry["compared"].get(band)) is not int for band in BANDS):
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+    except UnicodeDecodeError as error:
+        raise ValueError(f"{path}: {error}") from error
+    try:
+        entries = [json.loads(line) for line in text.splitlines() if line.strip()]
+    except json.JSONDecodeError as error:
+        raise ValueError(f"{path}: {error}") from error
+    compared = []
+    for entry in entries:
+        if not isinstance(entry, dict) or "compared" not in entry:
+            continue
+        comparison = entry["compared"]
+        if not isinstance(comparison, dict) or any(type(comparison.get(band)) is not int for band in BANDS):
             raise ValueError(f"{path}: pass {entry.get('pass')} has no complete comparison")
+        compared.append(entry)
     number_unhashed(compared)
     return compared
 
@@ -183,6 +195,10 @@ def main(argv=None):
     parser.add_argument("--least", type=float, default=0.01, help="a pass differs from this share of its words on (default 0.01)")
     parser.add_argument("--top", type=int, default=10, help="length of the lists (default 10)")
     options = parser.parse_args(argv)
+    if not math.isfinite(options.least) or not 0 <= options.least <= 1:
+        parser.error("--least must be between 0 and 1")
+    if options.top < 1:
+        parser.error("--top must be positive")
     out = options.out or Path(tempfile.mkdtemp(prefix="anyps5-against-cpu-"))
     try:
         if options.out is not None:

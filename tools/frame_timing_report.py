@@ -9,7 +9,7 @@ import os
 import re
 import sys
 
-METRIC = re.compile(r' ((?:Async\.)?[A-Za-z0-9_:.\-]+)=\(([0-9]+),([0-9.]+),([0-9.]+)(?:,([0-9]+))?\)')
+METRIC = re.compile(r' ((?:Async\.)?[A-Za-z0-9_:.\-]+)=\(([0-9]+),([0-9.]+),([0-9.]+)(?:,([0-9]+))?\)(?=\s|$)')
 FLIP = re.compile(r' flip_complete_at_ms=(\S*)')
 FLIP_INTERVAL = re.compile(r' flip_interval_ms=(\S*)')
 FRAME_FIELDS = re.compile(r' (frame|output)=([0-9]+)(?=\s|$)')

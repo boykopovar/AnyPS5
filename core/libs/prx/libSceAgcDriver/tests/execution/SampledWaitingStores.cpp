@@ -170,7 +170,7 @@ void SamplesQueuedStores(AgcDriver::VulkanDevice& device) {
             const std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
             Require(Graphics::HostImportFor(AgcDriver::VulkanDeviceTestAccess::ContextOf(device), memory.Address(), memory.Bytes()) != nullptr, what + ": its memory was not imported");
             Require(device.FillBuffer(memory.Address(), memory.Bytes(), pattern), what + ": its fill was not recorded");
-            const auto reason = device.WriteLabelOnGpu(memory.Address(), std::as_bytes(std::span(store).first(words)), ++stamp, 0);
+            const auto reason = device.WriteLabelOnGpu(memory.Address(), std::as_bytes(std::span(store).first(words)), 4, ++stamp, 0);
             Require(reason == 0, what + ": the store was not recorded (" + std::to_string(reason) + ")");
         }
         Expect(work.Load(blocks, memory.Address(), 0), expected, true, what);

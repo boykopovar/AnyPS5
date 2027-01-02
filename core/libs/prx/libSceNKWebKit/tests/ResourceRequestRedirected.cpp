@@ -1,6 +1,9 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramResponse.hpp"
+#include "prx/libSceNKWebKit/tests/ResourceRequestPrograms.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -17,7 +20,6 @@ using NKWebKit::HttpAbi::HTTPHeaderMap;
 using NKWebKit::HttpAbi::HTTPHeaderName;
 using NKWebKit::WebCoreAbi::FormData;
 using NKWebKit::WebCoreAbi::LegacyResourceRequestBase;
-using NKWebKit::WebCoreAbi::ResourceResponseStatusLayout;
 using NKWebKit::WtfAbi::String;
 using NKWebKit::WtfAbi::StringImpl;
 using NKWebKit::WtfAbi::URL;
@@ -120,21 +122,15 @@ struct Request {
     }
 };
 
-struct Response {
-    ResourceResponseStatusLayout layout{};
+static std::size_t endOfStatus = 0;
 
+struct Response : ProgramResponse {
     explicit Response(int status, std::optional<std::string_view> location = "/new", std::string_view url = "https://a.example/old") {
-        layout.head.url = Parse(url);
-        layout.httpStatusCode = static_cast<short>(status);
+        Head().url = Parse(url);
+        SetStatus(status);
+        std::memset(bytes.data() + endOfStatus, 0xff, 2);
         if (location)
-            _ZN7WebCore20ResourceResponseBase18setHTTPHeaderFieldENS_14HTTPHeaderNameERKN3WTF6StringE(&layout.head, HTTPHeaderName::Location, Text(*location));
-    }
-    Response(const Response&) = delete;
-    Response& operator=(const Response&) = delete;
-    ~Response() {
-        ReleaseHeaders(layout.head.httpHeaderFields.common);
-        ReleaseHeaders(layout.head.httpHeaderFields.uncommon);
-        NKWebKit::WtfAbi::Release(layout.head.url.impl);
+            _ZN7WebCore20ResourceResponseBase18setHTTPHeaderFieldENS_14HTTPHeaderNameERKN3WTF6StringE(&Head(), HTTPHeaderName::Location, Text(*location));
     }
 };
 
@@ -142,7 +138,7 @@ struct Redirected {
     LegacyResourceRequestBase base;
 
     Redirected(const Request& request, const Response& response, bool clearReferrer = false)
-        : base(_ZNK7WebCore19ResourceRequestBase17redirectedRequestERKNS_16ResourceResponseEb(&request.base, &response.layout.head, clearReferrer)) {
+        : base(_ZNK7WebCore19ResourceRequestBase17redirectedRequestERKNS_16ResourceResponseEb(&request.base, &response.Head(), clearReferrer)) {
     }
     Redirected(const Redirected&) = delete;
     Redirected& operator=(const Redirected&) = delete;
@@ -180,7 +176,7 @@ static void TestCopy() {
     source.sameSiteDisposition = 2;
     source.priority = 4;
     source.requester = 2;
-    source.inspectorInitiatorNodeIdentifier = {true, 9};
+    ResourceRequestPrograms::SetNodeIdentifier(source, 9);
     source.allowCookies = true;
     source.resourceRequestUpdated = false;
     source.platformRequestUpdated = true;
@@ -188,6 +184,7 @@ static void TestCopy() {
     source.platformRequestBodyUpdated = true;
     source.hiddenFromInspector = true;
     source.isTopSite = true;
+    source.isAppInitiated = true;
     const unsigned urlReferences = source.url.impl->refCount;
     const unsigned firstPartyReferences = source.firstPartyForCookies.impl->refCount;
     const unsigned methodReferences = source.httpMethod.impl->refCount;
@@ -220,9 +217,9 @@ static void TestCopy() {
         Require(static_cast<String*>(copiedFallback.buffer)[1].impl == fallback[1].impl);
         Require(copy.httpBody == &request.body && request.body.refCount == 2);
         Require(copy.cachePolicy == 3 && copy.sameSiteDisposition == 2 && copy.priority == 4 && copy.requester == 2);
-        Require(copy.inspectorInitiatorNodeIdentifier.engaged && copy.inspectorInitiatorNodeIdentifier.value == 9);
+        Require(ResourceRequestPrograms::NodeIdentifier(copy) == 9);
         Require(copy.allowCookies && !copy.platformRequestUpdated && copy.resourceRequestBodyUpdated);
-        Require(copy.platformRequestBodyUpdated && copy.hiddenFromInspector && copy.isTopSite);
+        Require(copy.platformRequestBodyUpdated && copy.hiddenFromInspector && copy.isTopSite && copy.isAppInitiated);
     }
     Require(source.url.impl->refCount == urlReferences && source.firstPartyForCookies.impl->refCount == firstPartyReferences);
     Require(source.httpMethod.impl->refCount == methodReferences && request.body.refCount == 1);
@@ -363,7 +360,7 @@ static void TestArguments() {
     Request request;
     request.Set("Accept", "a").Set("X-Custom", "c");
     Response response(307);
-    Require(Throws([&] { _ZNK7WebCore19ResourceRequestBase17redirectedRequestERKNS_16ResourceResponseEb(nullptr, &response.layout.head, false); }));
+    Require(Throws([&] { _ZNK7WebCore19ResourceRequestBase17redirectedRequestERKNS_16ResourceResponseEb(nullptr, &response.Head(), false); }));
     Require(Throws([&] { _ZNK7WebCore19ResourceRequestBase17redirectedRequestERKNS_16ResourceResponseEb(&request.base, nullptr, false); }));
     auto& map = Map(request.base);
     const auto commonCapacity = map.common.capacity;
@@ -384,12 +381,18 @@ static void TestArguments() {
 }
 
 int main() {
-    TestCopy();
-    TestLocation();
-    TestMethod();
-    TestReferrer();
-    TestOriginAndAuthorization();
-    TestArguments();
+    constexpr std::pair<std::uint32_t, std::size_t> programs[] = {{0x03000000u, 254}, {0x04000000u, 278}, {0x05000000u, 278}, {0x08000000u, 270}, {0x09000000u, 178}};
+    for (const auto& [version, end] : programs) {
+        ProgramSdkVersion::Set(version);
+        endOfStatus = end;
+        TestCopy();
+        TestLocation();
+        TestMethod();
+        TestReferrer();
+        TestOriginAndAuthorization();
+        TestArguments();
+    }
+    ProgramSdkVersion::Set(0x03000000u);
     std::puts("libSceNKWebKit redirected request tests passed");
     return 0;
 }

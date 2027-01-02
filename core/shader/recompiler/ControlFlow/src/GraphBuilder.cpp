@@ -555,6 +555,8 @@ bool readsVectorSources64(RdnaOpcode op) {
         case RdnaOpcode::VFractF64:
         case RdnaOpcode::VRcpF64:
         case RdnaOpcode::VRsqF64:
+        case RdnaOpcode::VRcpClampF64:
+        case RdnaOpcode::VRsqClampF64:
         case RdnaOpcode::VSqrtF64:
         case RdnaOpcode::VTrigPreopF64:
         case RdnaOpcode::VDivScaleF64:
@@ -2225,7 +2227,7 @@ std::optional<std::string> decodeSplitCalleeRefusal(const TableCallee& callee, c
     return std::nullopt;
 }
 
-template <typename Value>
+template <typename Value, std::size_t OlderLimit = 0>
 class SplitCalleeAnalyses {
 public:
     using Owner = std::array<std::uint64_t, 6>;
@@ -2238,6 +2240,10 @@ public:
     SplitCalleeAnalyses(const SplitCalleeAnalyses&) = delete;
     SplitCalleeAnalyses& operator=(const SplitCalleeAnalyses&) = delete;
     ~SplitCalleeAnalyses() {
+        if constexpr (OlderLimit != 0) {
+            if (previous && !analysed) return;
+            if (previous && previous->size() < OlderLimit) current->insert(previous->begin(), previous->end());
+        }
         std::lock_guard lock(mutex);
         slot->swap(current);
     }
@@ -2248,6 +2254,7 @@ public:
         if (previous) {
             if (const auto found = previous->find(key); found != previous->end()) return *current->insert(*found).first->second;
         }
+        analysed = true;
         return *current->emplace(key, std::make_shared<const Value>(analyze())).first->second;
     }
 
@@ -2258,7 +2265,10 @@ private:
     std::shared_ptr<List>* slot = nullptr;
     std::shared_ptr<const List> previous;
     std::shared_ptr<List> current = std::make_shared<List>();
+    bool analysed = false;
 };
+
+constexpr std::size_t SplitCalleeHistory = 65536;
 
 struct SplitCalleeVerdict {
     std::optional<std::string> refusal;
@@ -2267,7 +2277,7 @@ struct SplitCalleeVerdict {
 };
 
 std::optional<std::string> splitCalleesRefusal(const RdnaProgram& program, const TableCall& call, std::span<const TableCallee> callees, SplitRegisters& written, SplitVectors& vectors) {
-    SplitCalleeAnalyses<SplitCalleeVerdict> verdicts({hashSplitWords(0xcbf29ce484222325ull, program.code), program.code.size(), call.programCounter, call.linkRegister});
+    SplitCalleeAnalyses<SplitCalleeVerdict, SplitCalleeHistory> verdicts({hashSplitWords(0xcbf29ce484222325ull, program.code), program.code.size(), call.programCounter, call.linkRegister});
     for (const auto& callee : callees) {
         const auto& verdict = verdicts.Get(callee, [&] {
             SplitCalleeVerdict result;
@@ -2638,6 +2648,8 @@ std::uint32_t vectorOperandDwords(RdnaOpcode op) {
         case RdnaOpcode::VRcpF64:
         case RdnaOpcode::VRndneF64:
         case RdnaOpcode::VRsqF64:
+        case RdnaOpcode::VRcpClampF64:
+        case RdnaOpcode::VRsqClampF64:
         case RdnaOpcode::VSqrtF64:
         case RdnaOpcode::VTrigPreopF64:
         case RdnaOpcode::VTruncF64:
@@ -3341,20 +3353,44 @@ bool TableCallSitesMergeable(const RdnaProgram& program, std::span<const TableCa
     return true;
 }
 
+namespace {
+
+struct MergedCalleeRegisters {
+    SplitRegisters used;
+    bool readsScc = false;
+};
+
+MergedCalleeRegisters mergedCalleeRegisters(const TableCallee& callee) {
+    MergedCalleeRegisters result;
+    RdnaProgram program{callee.code, {}};
+    for (std::uint32_t word = 0; word < callee.code.size();) {
+        program.instructions.push_back(DecodeRdnaInstruction(word * 4u, callee.code, word));
+        const auto& instruction = program.instructions.back();
+        result.used |= splitReads(instruction, 64u) | splitWrites(instruction);
+        word += std::max(instruction.wordCount, 1u);
+    }
+    result.readsScc = !program.instructions.empty() && splitLiveIn(program, 64u)[0][SplitScc];
+    return result;
+}
+
+}
+
 std::optional<MergedTableCalls> MergeTableCalls(const RdnaProgram& program, std::span<const TableCall> calls, std::span<const TableCallee> callees, bool wholeProgram, std::string& refusal) {
     const auto refuse = [&](std::string reason) -> std::optional<MergedTableCalls> {
         refusal = std::move(reason);
         return std::nullopt;
     };
     if (!TableCallSitesMergeable(program, calls, refusal)) return std::nullopt;
-    const bool calleeReadsScc = std::any_of(callees.begin(), callees.end(), [](const TableCallee& callee) {
-        RdnaProgram calleeProgram{callee.code, {}};
-        for (std::uint32_t word = 0; word < callee.code.size();) {
-            calleeProgram.instructions.push_back(DecodeRdnaInstruction(word * 4u, callee.code, word));
-            word += std::max(calleeProgram.instructions.back().wordCount, 1u);
+    bool calleeReadsScc = false;
+    SplitRegisters used;
+    {
+        SplitCalleeAnalyses<MergedCalleeRegisters, SplitCalleeHistory> analyses({hashSplitWords(0xcbf29ce484222325ull, program.code), program.code.size()});
+        for (const auto& callee : callees) {
+            const auto& registers = analyses.Get(callee, [&] { return mergedCalleeRegisters(callee); });
+            calleeReadsScc |= registers.readsScc;
+            used |= registers.used;
         }
-        return !calleeProgram.instructions.empty() && splitLiveIn(calleeProgram, 64u)[0][SplitScc];
-    });
+    }
     if (calleeReadsScc) {
         std::vector<std::uint32_t> callIndices;
         for (const auto& call : calls) callIndices.push_back(instructionIndexOfProgramCounter(program, call.programCounter));
@@ -3366,15 +3402,7 @@ std::optional<MergedTableCalls> MergeTableCalls(const RdnaProgram& program, std:
     const auto end = instructionEndProgramCounter(program.instructions.back()) / 4u;
     std::vector<std::uint32_t> sites;
     for (const auto& call : calls) sites.push_back(call.programCounter / 4u);
-    SplitRegisters used;
     for (const auto& instruction : program.instructions) used |= splitReads(instruction, 64u) | splitWrites(instruction);
-    for (const auto& callee : callees) {
-        for (std::uint32_t word = 0; word < callee.code.size();) {
-            const auto instruction = DecodeRdnaInstruction(word * 4u, callee.code, word);
-            used |= splitReads(instruction, 64u) | splitWrites(instruction);
-            word += std::max(instruction.wordCount, 1u);
-        }
-    }
     std::optional<std::uint32_t> selector;
     for (std::uint32_t reg = 0; reg < SplitStateAbi::ScalarRegisters && !selector; ++reg) {
         if (!used[reg]) selector = reg;

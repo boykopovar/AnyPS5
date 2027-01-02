@@ -33,14 +33,26 @@ bool WriteControlState(GuestOnce* control, std::int32_t state) {
     return copied;
 }
 
-void APS5_VABI ResetOnce(void* control) {
-    {
-        std::lock_guard lock(onceMutex);
-        auto* once = static_cast<GuestOnce*>(control);
-        WriteControlState(once, 0);
-        runningControls.erase(once);
+struct RunningControl {
+    GuestOnce* control;
+
+    ~RunningControl() {
+        {
+            std::lock_guard lock(onceMutex);
+            runningControls.erase(control);
+        }
+        onceChanged.NotifyAll();
     }
-    onceChanged.NotifyAll();
+};
+
+bool FinishControl(GuestOnce* control, std::int32_t state) {
+    const RunningControl running{control};
+    std::lock_guard lock(onceMutex);
+    return WriteControlState(control, state);
+}
+
+void APS5_VABI ResetOnce(void* control) {
+    FinishControl(static_cast<GuestOnce*>(control), 0);
 }
 }
 
@@ -57,7 +69,14 @@ extern "C" int APS5_VABI pthread_once_nid_postfix(
     if (state == 2) return 14;
     if (state != 0) return 22;
     runningControls.insert(control);
-    if (!WriteControlState(control, 2)) {
+    bool started = false;
+    try {
+        started = WriteControlState(control, 2);
+    } catch (...) {
+        runningControls.erase(control);
+        throw;
+    }
+    if (!started) {
         runningControls.erase(control);
         GuestFault_nid_no_patch(__func__);
     }
@@ -76,10 +95,5 @@ extern "C" int APS5_VABI pthread_once_nid_postfix(
         throw;
     }
     ThreadCancel::CleanupRestore(mark);
-    lock.lock();
-    const bool updated = WriteControlState(control, 1);
-    runningControls.erase(control);
-    lock.unlock();
-    onceChanged.NotifyAll();
-    return updated ? 0 : 14;
+    return FinishControl(control, 1) ? 0 : 14;
 }

@@ -1,7 +1,10 @@
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
+#include "GuardedBuffer.hpp"
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -43,6 +46,39 @@ void CheckAlign() {
     }
 }
 
+void CheckAlignFaults() {
+    const auto faults = [](void** pointer, std::uint64_t* space) {
+        errno = 71;
+        try {
+            Align(16, 8, pointer, space);
+        } catch (const GuestFaultError&) {
+            return errno == 71;
+        }
+        return false;
+    };
+    alignas(16) std::array<unsigned char, 64> storage{};
+    void* const start = storage.data() + 1;
+    void* pointer = start;
+    std::uint64_t space = 63;
+
+    GuardedBuffer unreadable;
+    auto* const unreadableSpace = unreadable.At<std::uint64_t>(1);
+    unreadable.NoAccess();
+    Require(faults(&pointer, unreadableSpace) && pointer == start, "align must fault on an unreadable space");
+
+    GuardedBuffer pointerPage;
+    auto* const readOnlyPointer = pointerPage.At<void*>(1);
+    *readOnlyPointer = start;
+    pointerPage.ReadOnly();
+    Require(faults(readOnlyPointer, &space) && space == 63, "align must fault on a read-only pointer");
+
+    GuardedBuffer spacePage;
+    auto* const readOnlySpace = spacePage.At<std::uint64_t>(1);
+    *readOnlySpace = 63;
+    spacePage.ReadOnly();
+    Require(faults(&pointer, readOnlySpace), "align must fault on a read-only space");
+}
+
 template <typename Value, typename Function, typename Less>
 void CheckSort(Function sort, Less less) {
     std::mt19937_64 random(7);
@@ -68,6 +104,7 @@ void CheckSort(Function sort, Less less) {
 
 int main() {
     CheckAlign();
+    CheckAlignFaults();
     CheckSort<std::uint64_t>(SortLong, [](std::uint64_t left, std::uint64_t right) { return left < right; });
     CheckSort<char>(SortCharacter, [](char left, char right) { return static_cast<signed char>(left) < static_cast<signed char>(right); });
     for (const std::int64_t seconds : {std::int64_t{0}, std::int64_t{-1}, std::int64_t{1766620800}, std::int64_t{-9223372036854}, std::int64_t{9223372036854}}) {

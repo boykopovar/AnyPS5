@@ -5,7 +5,7 @@ target_link_libraries(agc_driver_texture_service_tests PRIVATE libSceAgcDriver S
 set_target_properties(agc_driver_texture_service_tests PROPERTIES CXX_EXTENSIONS OFF)
 configure_windows_unwind(agc_driver_texture_service_tests)
 
-if(BUILD_TESTING AND (MINGW OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
+if(BUILD_TESTING AND (MINGW OR (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SIZEOF_VOID_P EQUAL 8)))
     target_compile_definitions(agc_driver_texture_service_tests PRIVATE APS5_AGC_ALLOCATION_COUNT=1)
 endif()
 
