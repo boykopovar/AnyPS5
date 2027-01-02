@@ -230,6 +230,96 @@ void CheckDecoderRelease(void* context, std::uint32_t ajmi, std::uint32_t ajm) {
 
 }
 
+struct AacStream {
+    AudiodecParamM4aac param{sizeof(AudiodecParamM4aac), 1, 0, 3, 2, 0};
+    AudiodecM4aacInfo info{};
+    AudiodecAuInfo au{};
+    AudiodecPcmItem pcm{};
+    AudiodecCtrl ctrl{&param, &info, &au, &pcm};
+    void* context;
+    std::uint32_t handle;
+
+    AacStream(void* context, std::uint32_t configNumber) : context(context) {
+        param.ui_config_number = configNumber;
+        info.ui_size = sizeof(info);
+        au.ui_size = sizeof(au);
+        pcm.ui_size = sizeof(pcm);
+        const int created = sceAudiodecCreateDecoderEx(context, &ctrl, 3);
+        Require(created > 0, "create an AAC decoder for a large input");
+        handle = static_cast<std::uint32_t>(created);
+    }
+
+    ~AacStream() { sceAudiodecDeleteDecoderEx(context, handle); }
+
+    template <typename Decode>
+    int Run(Decode decode, const std::uint8_t* input, std::size_t inputBytes, std::uint8_t* output, std::size_t outputBytes) {
+        au.p_au_addr = const_cast<std::uint8_t*>(input);
+        au.ui_au_size = static_cast<std::uint32_t>(inputBytes);
+        pcm.p_pcm_addr = output;
+        pcm.ui_pcm_size = static_cast<std::uint32_t>(outputBytes);
+        return decode(context, handle, &ctrl);
+    }
+};
+
+void CheckLargeInput(void* context) {
+    constexpr std::size_t largeInput = 1024 * 1024 + 1;
+    constexpr std::size_t frameBytes = 1024 * 2 * sizeof(std::int16_t);
+    std::vector<std::uint8_t> stream;
+    while (stream.size() < largeInput) stream.insert(stream.end(), std::begin(AAC_ADTS), std::end(AAC_ADTS));
+
+    std::vector<std::uint8_t> expected;
+    {
+        AacStream single(context, 0);
+        std::vector<std::uint8_t> frame(frameBytes);
+        for (std::size_t offset = 0; offset < stream.size(); offset += single.au.ui_au_size) {
+            Require(single.Run(sceAudiodecDecodeEx, stream.data() + offset, stream.size() - offset, frame.data(), frame.size()) == 0 &&
+                        single.au.ui_au_size != 0,
+                    "DecodeEx takes one frame from more than 1 MiB of input");
+            expected.insert(expected.end(), frame.begin(), frame.begin() + single.pcm.ui_pcm_size);
+        }
+    }
+
+    std::vector<std::uint8_t> output(expected.size() + frameBytes);
+    {
+        AacStream whole(context, 0);
+        Require(whole.Run(sceAudiodecDecode2Ex, stream.data(), stream.size(), output.data(), output.size()) == 0,
+                "Decode2Ex accepts more than 1 MiB of input");
+        Require(whole.au.ui_au_size == stream.size() && whole.pcm.ui_pcm_size == expected.size(), "Decode2Ex consumes the whole large input");
+        Require(std::equal(expected.begin(), expected.end(), output.begin()), "Decode2Ex decodes a large input as DecodeEx does frame by frame");
+    }
+
+    std::fill(output.begin(), output.end(), std::uint8_t{});
+    {
+        AacStream limited(context, 0);
+        std::size_t consumed = 0;
+        std::size_t produced = 0;
+        while (consumed < stream.size()) {
+            const std::size_t room = std::min(output.size() - produced, 100 * frameBytes + 1);
+            Require(limited.Run(sceAudiodecDecode2Ex, stream.data() + consumed, stream.size() - consumed, output.data() + produced, room) == 0 &&
+                        limited.au.ui_au_size != 0,
+                    "Decode2Ex continues a large input after a full PCM buffer");
+            consumed += limited.au.ui_au_size;
+            produced += limited.pcm.ui_pcm_size;
+        }
+        Require(consumed == stream.size() && produced == expected.size() && std::equal(expected.begin(), expected.end(), output.begin()),
+                "a large input decoded in parts gives the same audio");
+    }
+
+    constexpr std::size_t headerBytes = 7;
+    const std::size_t firstFrame = static_cast<std::size_t>((AAC_ADTS[3] & 3) << 11 | AAC_ADTS[4] << 3 | AAC_ADTS[5] >> 5);
+    std::vector<std::uint8_t> raw(largeInput);
+    std::copy(AAC_ADTS + headerBytes, AAC_ADTS + firstFrame, raw.begin());
+    const auto checkRaw = [&](auto decode) {
+        AacStream padded(context, 1);
+        std::fill(output.begin(), output.end(), std::uint8_t{});
+        Require(padded.Run(decode, raw.data(), raw.size(), output.data(), output.size()) == 0, "a raw AAC access unit above 1 MiB decodes");
+        Require(padded.au.ui_au_size == raw.size() && padded.pcm.ui_pcm_size == frameBytes, "a raw AAC access unit above 1 MiB gives one frame");
+        Require(std::equal(expected.begin(), expected.begin() + frameBytes, output.begin()), "a raw AAC access unit above 1 MiB keeps its audio");
+    };
+    checkRaw(sceAudiodecDecodeEx);
+    checkRaw(sceAudiodecDecode2Ex);
+}
+
 int main(int argc, char** argv) {
     const char* libraryPath = argc > 1 ? argv[1] : nullptr;
     if (libraryPath != nullptr) {
@@ -526,15 +616,8 @@ int main(int argc, char** argv) {
     Require(sceAudiodecDecode2Ex(liveCtx, static_cast<std::uint32_t>(handle), &aacCtrl) == ErrorInvalidAuPointer && errno == 71,
             "Decode2Ex rejects unreadable AU input and preserves errno");
     au.p_au_addr = const_cast<std::uint8_t*>(AAC_ADTS);
-    au.ui_au_size = 1024 * 1024 + 1;
-    bool oversizedAuCaught = false;
-    try {
-        sceAudiodecDecode2Ex(liveCtx, static_cast<std::uint32_t>(handle), &aacCtrl);
-    } catch (const std::runtime_error&) {
-        oversizedAuCaught = true;
-    }
-    Require(oversizedAuCaught, "Decode2Ex refuses an oversized AU before copying it");
     au.ui_au_size = sizeof(AAC_ADTS);
+    CheckLargeInput(liveCtx);
 
     Require(sceAudiodecDecodeEx(liveCtx, static_cast<std::uint32_t>(handle), &aacCtrl) == 0, "DecodeEx M4AAC succeeds");
     Require(au.ui_au_size > 0 && pcm.ui_pcm_size > 0, "DecodeEx consumes input and produces PCM");

@@ -15,6 +15,7 @@ extern "C" {
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace Audiodec {
@@ -157,7 +158,7 @@ public:
 
 protected:
     DecodeResult decodePacket(const std::uint8_t* data, std::size_t size, std::vector<std::uint8_t>& pcm, std::size_t pcmSize) {
-        if (!context) return {DecodeStatus::InvalidData};
+        if (!context || !std::in_range<int>(size)) return {DecodeStatus::InvalidData};
         DecodeScratchGuard scratchGuard{packet.get(), frame.get()};
         packet->data = const_cast<std::uint8_t*>(data);
         packet->size = static_cast<int>(size);
