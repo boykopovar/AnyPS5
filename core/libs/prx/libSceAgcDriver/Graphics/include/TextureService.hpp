@@ -165,6 +165,7 @@ public:
         std::uint64_t recordsRead = 0;
         std::uint64_t recordsChanged = 0;
         std::uint64_t revalidated = 0;
+        std::uint64_t revalidateVisited = 0;
         std::uint64_t stale = 0;
         std::uint64_t servedChecked = 0;
         std::uint64_t servedStale = 0;
@@ -379,6 +380,7 @@ private:
     std::set<std::pair<DeviceImageKeys::Key, std::array<std::uint32_t, ShaderRecompiler::DeviceImageTableAbi::SamplerWords>>> missedSamplers;
     std::set<DeviceImageKeys::Key> missPendingKeys;
     std::unordered_map<DeviceImageKeys::Key, Entry, KeyHash> entries;
+    std::unordered_set<DeviceImageKeys::Key, KeyHash> heldKeys;
     std::unordered_set<DeviceImageKeys::Key, KeyHash> missedKeys;
     std::set<DeviceImageKeys::Key> producerWaits;
     std::map<VkImageView, SlotRef> imageSlots;

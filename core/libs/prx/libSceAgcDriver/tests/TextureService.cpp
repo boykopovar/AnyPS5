@@ -6894,6 +6894,34 @@ void rejectionCapTests(const Device& device) {
     std::cout << "rejection cap: " << totals.refused << " refused keys stored in " << totals.rejections << " rejection strings\n";
 }
 
+void heldEntryRevalidationTests(const Device& device) {
+    Fixture fixture(device);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    constexpr std::uint32_t Held = 8u;
+    constexpr std::uint32_t Count = 1024u;
+    for (std::uint32_t record = Held; record < Count; ++record) {
+        fixture.records[record].mode = PermanentMode;
+        fixture.write(record, false);
+    }
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, TextureService::Options{});
+    const auto id = service.Register(fixture.Registration(0u, Count));
+    Require(service.WaitPrimed(id, 60000u), "the held entry table was not primed");
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const auto revalidate = [&](std::uint64_t visited, std::uint64_t checked, std::uint64_t stale, std::string_view what) {
+        const auto before = service.Totals();
+        service.Revalidate(recorder);
+        const auto after = service.Totals();
+        Require(after.revalidateVisited - before.revalidateVisited == visited && after.revalidated - before.revalidated == checked && after.stale - before.stale == stale, std::string(what) + ": visited " + std::to_string(after.revalidateVisited - before.revalidateVisited) + ", checked " + std::to_string(after.revalidated - before.revalidated) + ", stale " + std::to_string(after.stale - before.stale));
+    };
+    Require(service.Totals().entries >= Count, "the refused keys are not entries of the service");
+    revalidate(Held, Held, 0u, "a present visited entries that hold no texture");
+    fixture.memory->Touch(fixture.resolver->Surface(fixture.records[3].image), TextureService::PageBytes);
+    revalidate(Held, Held, 1u, "a written surface was not found among the held entries");
+    revalidate(Held, Held, 0u, "a replaced entry left the held entries or was counted twice");
+    std::cout << "held entries: a present visits " << Held << " of " << service.Totals().entries << " entries\n";
+}
+
 class StderrCapture {
 public:
     StderrCapture() : path(std::filesystem::temp_directory_path() / ("aps5_texture_service_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".txt")) {
@@ -7910,6 +7938,7 @@ int main(int argc, char** argv) {
         lazyLiveBudgetTests(*device);
         sharedBudgetTests(*device);
         rejectionCapTests(*device);
+        heldEntryRevalidationTests(*device);
         stateConsistencyTests(*device);
         return 0;
     } catch (const std::exception& error) {
