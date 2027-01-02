@@ -232,6 +232,7 @@ static std::int64_t NativeWrite(int fd, const void* buf, std::size_t n) {
         return -1;
     }
     const bool parts = NativeTransfersInParts(handle, n, "sceKernelWrite");
+    if (File::RefusesConsoleSource(fd, handle, buf, n)) return -1;
     std::size_t done = 0;
     do {
         const auto part = parts ? File::TransferPartBytes(n, done) : n;
@@ -707,7 +708,7 @@ static std::int64_t KernelRead(int d, void* buf, std::size_t nbytes) {
     }
     const GuestArena::HostWrite destination(buf, nbytes);
     if (!destination.Open()) errno = EFAULT;
-    else if (File::ReadRandomDevice(d, buf, nbytes)) return static_cast<std::int64_t>(nbytes);
+    else if (const auto random = File::ReadRandomDevice(d, buf, nbytes)) return *random < 0 ? SceErrorFromErrno(static_cast<int>(-*random)) : *random;
     else if (const auto archived = File::ReadArchivedFile(d, buf, nbytes, nullptr)) return *archived < 0 ? SceIoErrorFromErrno(static_cast<int>(-*archived)) : *archived;
     auto n = destination.Open() ? NativeRead(d, buf, nbytes) : -1;
     if (n < 0) return SceIoErrorFromErrno(errno);

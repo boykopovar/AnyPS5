@@ -1045,6 +1045,7 @@ void VideoOutDriver::processFlip(FlipRequest& req) {
 
 void VideoOutDriver::finishFlipLocked(FlipRequest& req) {
     require(req.cfg->flipStatus.count != std::numeric_limits<uint64_t>::max(), "flip counter overflow");
+    if (req.cfg->busType == VIDEO_OUT_BUS_TYPE_HMD2_MAIN) AgcDriverHmdFlip_nid_no_patch(req.index, static_cast<std::uint64_t>(req.flipArg));
     triggerEvents(*req.cfg, VIDEO_OUT_EVENT_FLIP, reinterpret_cast<void*>(req.flipArg));
     ++req.cfg->flipStatus.count;
     KernelGuestInstant instant;

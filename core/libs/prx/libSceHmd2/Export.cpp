@@ -82,6 +82,7 @@ static_assert(offsetof(GazeObjectSelectionMemoryInfo, alignment) == 8);
 namespace {
 
 constexpr std::int32_t DeviceHandle = 0x0e010000;
+constexpr std::size_t LayerHeadPose = 0x68;
 constexpr std::int32_t ReprojectionDisplayTimeUnavailable = static_cast<std::int32_t>(0x8a720019);
 constexpr Hmd2::FieldOfView DefaultFieldOfView{1.84177089f, 0.947190642f, 1.32898104f, 1.32898104f};
 
@@ -402,10 +403,15 @@ int APS5_VABI sceHmd2ReprojectionSetMirroringOption(const Hmd2::MirroringOption*
 }
 
 int APS5_VABI sceHmd2ReprojectionSetParam(std::uint32_t bufferSetId, std::uint64_t frameId, const Hmd2::ReprojectionParameter* parameter, std::uint64_t reserved) {
-    (void)frameId;
     (void)reserved;
     if (parameter == nullptr) return Hmd2::VideoOutInvalidAddress;
-    return AgcDriverHmdSubmit_nid_no_patch(bufferSetId) ? 0 : Hmd2::VideoOutInvalidIndex;
+    Hmd2::ReprojectionParameter local{};
+    std::array<float, 7> head{};
+    const int savedErrno = errno;
+    const bool posed = GuestCopyIn_nid_no_patch(&local, parameter, sizeof(local)) && local.layers != nullptr && local.layerCount > 0 &&
+                       GuestCopyIn_nid_no_patch(head.data(), reinterpret_cast<const std::byte*>(local.layers) + LayerHeadPose, sizeof(head));
+    errno = savedErrno;
+    return AgcDriverHmdSubmit_nid_no_patch(bufferSetId, frameId, posed ? head.data() : nullptr) ? 0 : Hmd2::VideoOutInvalidIndex;
 }
 
 int APS5_VABI sceHmd2ReprojectionSetParamWithBuffer(std::uint32_t bufferSetId, std::uint64_t frameId, const Hmd2::ReprojectionBufferedParameter* parameter, std::uint64_t reserved) {

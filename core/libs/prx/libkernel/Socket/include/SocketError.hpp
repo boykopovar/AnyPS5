@@ -109,4 +109,25 @@ constexpr int GuestErrorFromHost(int hostError) {
     }
 }
 
+#ifdef _WIN32
+constexpr int StreamEndError(int hostError) {
+    if (hostError == WSAECONNRESET || hostError == WSAECONNABORTED) return WSAECONNRESET;
+    return hostError == WSAETIMEDOUT ? WSAETIMEDOUT : 0;
+}
+
+inline int StreamPendingError(SOCKET socket, int pending) {
+    if (pending != 0) {
+        const int ended = StreamEndError(pending);
+        return ended != 0 ? ended : pending;
+    }
+    WSAPOLLFD entry{};
+    entry.fd = socket;
+    entry.events = POLLRDNORM;
+    char probe = 0;
+    if (::WSAPoll(&entry, 1, 0) <= 0 || (entry.revents & (POLLERR | POLLHUP)) == 0 ||
+        ::recv(socket, &probe, sizeof(probe), MSG_PEEK) >= 0) return 0;
+    return StreamEndError(::WSAGetLastError());
+}
+#endif
+
 }

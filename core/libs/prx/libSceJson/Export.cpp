@@ -2096,16 +2096,19 @@ const Value* APS5_VABI _ZNK3sce4Json5ValueixEPKc_nid_no_patch(const Value* self,
 APS5_EXPORT("HwDt5lD9Bfo", _ZNK3sce4Json5ValueixEPKc_nid_no_patch);
 
 int APS5_VABI _ZN3sce4Json6Parser12parseQuadHexERNS0_11InputStreamE_nid_no_patch(InputStream* stream) {
+    if (!stream || !GuestWritable_nid_no_patch(stream, sizeof(*stream))) GuestFault_nid_no_patch(__func__);
     return ParseQuadHex(*stream);
 }
 APS5_EXPORT("hjDFaEWCV20", _ZN3sce4Json6Parser12parseQuadHexERNS0_11InputStreamE_nid_no_patch);
 
 bool APS5_VABI _ZN3sce4Json6Parser14parseCodePointERSbIcSt11char_traitsIcENS0_8StlAllocIcEEERNS0_11InputStreamE_nid_no_patch(String* out, InputStream* stream) {
+    if (!out || !stream || !GuestWritable_nid_no_patch(out, sizeof(*out)) || !GuestWritable_nid_no_patch(stream, sizeof(*stream))) GuestFault_nid_no_patch(__func__);
     return ParseCodePoint(*out, *stream);
 }
 APS5_EXPORT("6mTvUfQJa1I", _ZN3sce4Json6Parser14parseCodePointERSbIcSt11char_traitsIcENS0_8StlAllocIcEEERNS0_11InputStreamE_nid_no_patch);
 
 bool APS5_VABI _ZN3sce4Json6Parser11parseStringERSbIcSt11char_traitsIcENS0_8StlAllocIcEEERNS0_11InputStreamE_nid_no_patch(String* out, InputStream* stream) {
+    if (!out || !stream || !GuestWritable_nid_no_patch(out, sizeof(*out)) || !GuestWritable_nid_no_patch(stream, sizeof(*stream))) GuestFault_nid_no_patch(__func__);
     return ParseString(*out, *stream);
 }
 APS5_EXPORT("QXUHGgXn4JA", _ZN3sce4Json6Parser11parseStringERSbIcSt11char_traitsIcENS0_8StlAllocIcEEERNS0_11InputStreamE_nid_no_patch);

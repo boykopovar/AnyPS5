@@ -557,7 +557,28 @@ A title that plays a sound on both a main port and a controller-speaker port kee
 
 ### System fonts
 
-Apps that open the console's system font sets (`sceFontOpenFontSet`) need font files in an `anyps5-fonts/` directory beside the output executable; set `ANYPS5_SYSTEM_FONTS` to use another directory. Files dumped from the console are used under their own names (`SST-Roman.otf`, `SST-Bold.otf`, `SSTJpPro-Regular.otf`, ...). Without them, these openly licensed substitutes are used when present: `NotoSans-{Light,Regular,Medium,Bold}.ttf` and `NotoSans-{LightItalic,Italic,MediumItalic,BoldItalic}.ttf` (Latin and Vietnamese), `NotoSansMono-{Light,Regular,Medium,Bold}.ttf` (typewriter), `NotoSansThai-{Light,Regular,Medium,Bold}.ttf` (Thai), `NotoSansArabic-{Light,Regular,Medium,Bold}.ttf` (Arabic) and `NotoSansCJK-{Light,Regular,Medium,Bold}.ttc` (Japanese, Chinese and Korean). A set that covers several scripts also opens the files of its other scripts (`SSTThai-*.otf`, `SSTArabic-*.otf`, `SSTJpPro-*.otf`, `DFHEI5-SONY.ttf`, `SCEPS4Yoongd-*.otf` or their substitutes) for the characters its main file lacks; a missing one leaves those characters without a glyph. Without either, opening a system font set fails (the log shows `sceFontOpenFontSet` with `file=(none)`), and what happens next depends on the app: some show no text in those fonts, and others stop at start-up because they assert that the open succeeded. The substitutes come from the [Noto project](https://github.com/notofonts/notofonts.github.io) under the SIL Open Font License (the Noto Sans files are in `fonts/NotoSans/full/ttf`, the Arabic ones in `fonts/NotoSansArabic/full/ttf`); copy the files named above into `anyps5-fonts/`. A Linux distribution's Noto package can also be used where it is installed, without copying: point `ANYPS5_SYSTEM_FONTS` at the directory that holds `NotoSans-Regular.ttf` (for example `/usr/share/fonts/noto` from Arch Linux's `noto-fonts`). That directory holds only one package's files, and `ANYPS5_SYSTEM_FONTS` names a single directory: Arch installs the `NotoSansCJK-*.ttc` files from `noto-fonts-cjk` in `/usr/share/fonts/noto-cjk`, so the Japanese, Chinese and Korean sets have no file there. To cover them, link or copy both packages' files into one directory and point `ANYPS5_SYSTEM_FONTS` at it.
+Leave `ANYPS5_SYSTEM_FONTS` unset to enable system font lookup. For each face in a system font set, AnyPS5 first checks `anyps5-fonts/` beside the output executable. It prefers the console file under its original name (such as `SST-Roman.otf`, `SST-Bold.otf` or `SSTJpPro-Regular.otf`), then the matching Noto file.
+
+If neither file is there, AnyPS5 checks specific system fonts such as Arial on Windows and macOS. To use Noto on those platforms, put the files in `anyps5-fonts/` or the directory specified by `ANYPS5_SYSTEM_FONTS`. On Linux, AnyPS5 also searches standard package directories for Noto files when the variable is unset.
+
+Setting `ANYPS5_SYSTEM_FONTS` restricts the search to that directory. It replaces `anyps5-fonts/` and disables the installed font search. AnyPS5 does not search subdirectories.
+
+On Arch Linux, pointing `ANYPS5_SYSTEM_FONTS` at `/usr/share/fonts/noto` from `noto-fonts` leaves out Japanese, Chinese and Korean faces. The `noto-fonts-cjk` package puts them in `/usr/share/fonts/noto-cjk`. Leave the variable unset to search both directories. For a custom directory, link or copy the required files from both packages into it.
+
+The [Noto project](https://github.com/notofonts/notofonts.github.io) distributes these substitutes under the SIL Open Font License. The Latin files are in `fonts/NotoSans/full/ttf` and the Arabic files in `fonts/NotoSansArabic/full/ttf`.
+
+| Script or style | Substitute files |
+| --- | --- |
+| Latin and Vietnamese | `NotoSans-{Light,Regular,Medium,Bold}.ttf` |
+| Italic | `NotoSans-{LightItalic,Italic,MediumItalic,BoldItalic}.ttf` |
+| Typewriter | `NotoSansMono-{Light,Regular,Medium,Bold}.ttf` |
+| Thai | `NotoSansThai-{Light,Regular,Medium,Bold}.ttf` |
+| Arabic | `NotoSansArabic-{Light,Regular,Medium,Bold}.ttf` |
+| Japanese, Chinese and Korean | `NotoSansCJK-{Light,Regular,Medium,Bold}.ttc` |
+
+If `sceFontOpenFontSet` reports `[libSceFont] no file for system font set`, the primary face is missing. Some apps stop at startup. Check the directory and weight. For example, a custom directory with only `NotoSansCJK-Regular.ttc` cannot supply a request for `NotoSansCJK-Light.ttc`.
+
+If the set opens but some characters are missing, check the other scripts in the set. Each may need a separate file such as `SSTThai-*.otf`, `SSTArabic-*.otf`, `SSTJpPro-*.otf`, `DFHEI5-SONY.ttf` or `SCEPS4Yoongd-*.otf`, or its substitute.
 
 ### Host DNS overrides
 
