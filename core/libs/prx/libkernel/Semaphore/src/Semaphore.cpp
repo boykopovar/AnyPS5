@@ -102,13 +102,9 @@ int APS5_VABI sceKernelCreateSema(KernelSema* sem, const char* name, uint32_t at
  }
  try {
   std::string nameCopy;
-  const auto maximum = nameCopy.max_size();
-  for (std::size_t capacity = 32;; capacity += std::min(capacity, maximum - capacity)) {
-   const int error = CopyGuestString_nid_no_patch(name, capacity, nameCopy);
-   if (error == 0) break;
-   if (error != 63) return SceKernelError(error);
-   if (capacity == maximum) return SCE_KERNEL_ERROR_ENOMEM;
-  }
+  const int error = CopyGuestString_nid_no_patch(name, 32, nameCopy);
+  if (error == 63) return FailWithErrno(SCE_KERNEL_ERROR_ENAMETOOLONG);
+  if (error != 0) return SceKernelError(error);
   auto created = std::make_shared<KernelSemaPrivate>(init, max, nameCopy, (attr & 3u) == 1u);
   created->priorityQueue = (attr & 3u) == 2u;
   KernelSema handle = nullptr;

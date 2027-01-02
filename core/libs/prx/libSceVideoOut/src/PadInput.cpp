@@ -713,6 +713,9 @@ void PadInput::HandleEvent(const SDL_Event& event, DisplayWindow& window) {
             if (slots[slot].controller != nullptr && slots[slot].instanceId == event.cdevice.which) {
                 closeController(slot);
                 publish(window.FrameNumber(), slot);
+                for (int device = 0; device < SDL_NumJoysticks(); ++device) {
+                    if (SDL_JoystickGetDeviceInstanceID(device) != event.cdevice.which) openController(device);
+                }
                 break;
             }
         }
@@ -881,7 +884,7 @@ PadInputState PadInput::handOff(int slot, PadInputState state) {
 
 void PadInput::publish(std::uint64_t frame, int slot) {
     if (slot < 0 || slot >= PAD_MAX_CONTROLLERS) return;
-    auto controller = slots[slot].state;
+    auto controller = slots[slot].state.TakeForPublication();
     if (slots[slot].touchFromButton && (slots[slot].heldThroughCapture & static_cast<std::uint32_t>(Pad::PadButton::TouchPad)) != 0) controller.touch = {};
     if (slot == 0) {
         const auto composed = port0.Connected() ? keyboardMouse.Compose(controller) : PadInputState{};

@@ -55,8 +55,8 @@ class VertexBufferFormats;
 
 class PipelineCacheSynchronization {
 public:
-    using PipelineUseLock = std::shared_lock<std::shared_mutex>;
-    using SnapshotLock = std::unique_lock<std::shared_mutex>;
+    using PipelineUseLock = std::shared_lock<PrimedSharedMutex>;
+    using SnapshotLock = std::unique_lock<PrimedSharedMutex>;
 
     PipelineUseLock LockForPipelineUse() const { return PipelineUseLock(mutex); }
     SnapshotLock LockForSnapshot() const { return SnapshotLock(mutex); }
@@ -330,6 +330,7 @@ struct Context {
     VkCommandPool settlePool = VK_NULL_HANDLE;
     std::uint32_t settleFamily = 0;
     std::mutex* settleQueueMutex = nullptr;
+    std::mutex* presentQueueMutex = nullptr;
     PFN_vkGetPhysicalDeviceMemoryProperties2 memoryProperties2 = nullptr;
     VkDeviceSize (*cacheReclaim)(VkDeviceSize bytes, bool newImage) = nullptr;
     VkDeviceSize (*retainedImageReclaim)(const Context& context, VkDeviceSize bytes) = nullptr;
@@ -468,6 +469,7 @@ struct Context {
     PFN_vkGetPhysicalDeviceImageFormatProperties2 imageFormatProperties2 = nullptr;
     StorageImageFormatCache* storageImageFormats = nullptr;
     bool imageViewFormatReinterpretation = true;
+    VkDeviceSize maxMemoryAllocationSize = VK_WHOLE_SIZE;
 
     template<typename TFunction>
     TFunction Function(FunctionName name) const {

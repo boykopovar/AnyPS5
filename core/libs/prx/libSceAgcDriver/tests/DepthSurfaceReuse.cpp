@@ -15,16 +15,20 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -1742,6 +1746,200 @@ void TestUntrackedHtileDriverStore(const Context& context) {
     ClearDepthSurfaces(context.device);
 }
 
+struct SampledHtilePlane {
+    static constexpr VkExtent2D Extent{1024, 512};
+    static constexpr std::uint32_t Expanded = 0xfffc000fu;
+
+    explicit SampledHtilePlane(const Context& owner) : context(owner), words(static_cast<std::size_t>(HtileMetadataBytes(Extent)) / sizeof(std::uint32_t), 0xffffffffu), target{0x38000000, 0, Extent, VK_FORMAT_D32_SFLOAT, 1.0f, 0} {
+        ClearDepthSurfaces(context.device);
+        target.htileAddress = reinterpret_cast<std::uintptr_t>(words.data());
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        const auto created = createdImages.size();
+        DepthSurfaceView(context, target);
+        Require(createdImages.size() > created, "a depth surface was not created");
+        image = createdImages[created];
+    }
+
+    bool Sample() const {
+        const auto descriptor = tsharp({target.address, FormatR32Float, Extent.width, Extent.height, TileDepth64KB});
+        auto resource = DecodeTextureResource(descriptor);
+        resource.dccAddress = target.htileAddress;
+        resource.dccPipeAligned = true;
+        return DepthSurfaceTexture(context, descriptor, resource, {}) != nullptr;
+    }
+
+    void FillExpanded() {
+        std::ranges::fill(words, Expanded);
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        NoteDepthMetadataFill(target.htileAddress, words.size() * sizeof(std::uint32_t), Expanded);
+    }
+
+    void StoreClear() {
+        std::ranges::fill(words, 0u);
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        clearedImages.clear();
+    }
+
+    std::ptrdiff_t Clears() const { return std::ranges::count(clearedImages, image); }
+
+    template<class Action>
+    void WhileAnotherThreadTakesTheClear(Action&& action) const {
+        auto& gpu = AgcDriver::GuestMemory::GpuMutex();
+        bool waiting = false, sampledBeside = false;
+        struct Joined {
+            std::thread thread;
+            ~Joined() {
+                if (thread.joinable()) thread.join();
+            }
+        } other;
+        {
+            std::lock_guard hold(gpu);
+            other.thread = std::thread([&] {
+                try {
+                    sampledBeside = Sample();
+                } catch (...) {
+                }
+            });
+            for (const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(5); gpu.Waiters() == 0u && std::chrono::steady_clock::now() < end;) std::this_thread::yield();
+            waiting = gpu.Waiters() != 0u;
+            action();
+        }
+        other.thread.join();
+        Require(waiting && sampledBeside, "another thread could not sample a depth plane at the same time");
+    }
+
+    const Context& context;
+    std::vector<std::uint32_t> words;
+    DepthTarget target;
+    VkImage image = VK_NULL_HANDLE;
+};
+
+void TestSampledHtileClearWhileAnotherThreadTakesIt(const Context& context) {
+    SampledHtilePlane plane(context);
+    plane.StoreClear();
+    bool sampled = false;
+    std::ptrdiff_t cleared = 0;
+    plane.WhileAnotherThreadTakesTheClear([&] {
+        sampled = plane.Sample();
+        cleared = plane.Clears();
+    });
+    Require(sampled && cleared == 1, "a depth plane was sampled without the HTILE clear that another thread was taking");
+    Require(plane.Clears() == 1, "an HTILE clear that two threads sampled was applied twice");
+    ClearDepthSurfaces(context.device);
+}
+
+void TestSampledExpandedWordsUnderLargerHtile(const Context& context) {
+    ClearDepthSurfaces(context.device);
+    constexpr VkExtent2D extent{1024, 1024};
+    constexpr VkExtent2D half{1024, 512};
+    const auto part = static_cast<std::size_t>(HtileMetadataBytes(half));
+    std::vector<std::uint32_t> words(static_cast<std::size_t>(HtileMetadataBytes(extent)) / sizeof(std::uint32_t), 0xffffffffu);
+    DepthTarget larger{0xc0000000, 0, extent, VK_FORMAT_D32_SFLOAT, 1.0f, 0};
+    larger.htileAddress = reinterpret_cast<std::uintptr_t>(words.data());
+    DepthTarget smaller{0xc1000000, 0xc1800000, half, VK_FORMAT_D32_SFLOAT_S8_UINT, 1.0f, 0};
+    smaller.htileAddress = larger.htileAddress + part;
+    smaller.htileStencil = true;
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    DepthSurfaceView(context, smaller);
+    const auto sampleClears = [&] {
+        GuestTextureResource resource{};
+        resource.baseAddress = smaller.stencilAddress;
+        resource.width = half.width;
+        resource.height = half.height;
+        resource.format = 5u;
+        resource.dimension = TextureDimension::k2D;
+        resource.tileMode = TextureTileMode::kZ64KBX;
+        resource.mipCount = resource.allocatedMipCount = 1u;
+        resource.dstSelX = 4u; resource.dstSelY = 5u; resource.dstSelZ = 6u; resource.dstSelW = 7u;
+        resource.dccAddress = smaller.htileAddress;
+        resource.dccPipeAligned = true;
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        clearedImages.clear();
+        Require(DepthSurfaceTexture(context, std::array<std::uint32_t, 8>{}, resource, {}) != nullptr, "the stencil under a larger HTILE could not be sampled");
+        return !clearedImages.empty();
+    };
+    std::ranges::fill(words, 0xfffc000fu);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    DepthSurfaceView(context, larger);
+    Require(!sampleClears(), "words that a larger bind without stencil in the HTILE had read as expanded cleared the stencil of a sampled surface");
+    std::ranges::fill(words, 0x0000000fu);
+    Require(sampleClears(), "stencil clear words stored after a larger bind had read expanded words did not clear the stencil of a sampled surface");
+    ClearDepthSurfaces(context.device);
+}
+
+void TestSampledHtileClearTakenByABind(const Context& context) {
+    SampledHtilePlane plane(context);
+    plane.FillExpanded();
+    plane.StoreClear();
+    plane.WhileAnotherThreadTakesTheClear([&] {
+        DepthSurfaceView(context, plane.target);
+        plane.FillExpanded();
+    });
+    Require(plane.Clears() == 1, "an HTILE clear that a bind took while another thread was sampling it was applied " + std::to_string(plane.Clears()) + " times, expected 1");
+    ClearDepthSurfaces(context.device);
+}
+
+void TestSampledHtileClearReplacedByAFill(const Context& context) {
+    SampledHtilePlane plane(context);
+    plane.StoreClear();
+    plane.WhileAnotherThreadTakesTheClear([&] { plane.FillExpanded(); });
+    Require(plane.Clears() == 0, "an HTILE clear that another thread was sampling was applied over a later metadata fill");
+    ClearDepthSurfaces(context.device);
+}
+
+void TestSampledHtileClearBesideAStaleRead(const Context& context) {
+    SampledHtilePlane plane(context);
+    plane.FillExpanded();
+    plane.StoreClear();
+    plane.WhileAnotherThreadTakesTheClear([&] {
+        plane.FillExpanded();
+        plane.Sample();
+        plane.StoreClear();
+        plane.Sample();
+    });
+    Require(plane.Clears() == 1, "a second HTILE clear was not applied while another thread held the first one");
+    plane.Sample();
+    Require(plane.Clears() == 1, "an HTILE clear was applied twice because another thread gave up an older one");
+    ClearDepthSurfaces(context.device);
+}
+
+void TestSampledHtileClearReplacedByACopy(const Context& context) {
+    SampledHtilePlane plane(context);
+    plane.StoreClear();
+    plane.WhileAnotherThreadTakesTheClear([&] { NoteCopyDestination(plane.target.htileAddress, plane.words.size() * sizeof(std::uint32_t)); });
+    Require(plane.Clears() == 0, "an HTILE clear that another thread was sampling was applied over a later copy into the HTILE");
+    ClearDepthSurfaces(context.device);
+}
+
+std::function<void()> atHtileScan;
+int htileReadsToScan = 0;
+
+void ActAtHtileScan(std::uint64_t address, std::size_t bytes) {
+    if (address < untrackedHtileEnd.load() && address + bytes > untrackedHtileBegin.load() && htileReadsToScan > 0 && --htileReadsToScan == 0) atHtileScan();
+}
+
+void TestHtileClearSampledDuringABind(const Context& context) {
+    SampledHtilePlane plane(context);
+    plane.StoreClear();
+    untrackedHtileBegin = plane.target.htileAddress;
+    untrackedHtileEnd = plane.target.htileAddress + plane.words.size() * sizeof(std::uint32_t);
+    bool sampled = false;
+    atHtileScan = [&] { sampled = plane.Sample(); };
+    htileReadsToScan = 2;
+    AgcDriver::GuestMemory::SetFlushHook(&ActAtHtileScan);
+    try {
+        DepthSurfaceView(context, plane.target);
+    } catch (...) {
+        AgcDriver::GuestMemory::SetFlushHook(nullptr);
+        throw;
+    }
+    AgcDriver::GuestMemory::SetFlushHook(nullptr);
+    Require(sampled && plane.Clears() > 0 && std::ranges::none_of(plane.words, [](std::uint32_t word) { return word == 0u; }), "a depth plane was not sampled between the two steps of a bind");
+    plane.StoreClear();
+    Require(plane.Sample() && plane.Clears() == 1, "an HTILE clear stored after a bind was not taken, because a sample during the bind had numbered the clear before it");
+    ClearDepthSurfaces(context.device);
+}
+
 void TestRepeatedDepthViewAllocations(const Context& context) {
 #if defined(__GLIBC__) || defined(APS5_AGC_ALLOCATION_COUNT)
 #ifdef APS5_AGC_ALLOCATION_COUNT
@@ -2705,6 +2903,13 @@ void RunDepthSurfaceReuseTests(std::string_view mode) {
     TestReplacedDeferredHtileClear(context);
     TestHtileClearFollowsBinding(context);
     TestStencilClearHandedToDepthOnlyHtile(context);
+    TestSampledHtileClearWhileAnotherThreadTakesIt(context);
+    TestSampledExpandedWordsUnderLargerHtile(context);
+    TestSampledHtileClearTakenByABind(context);
+    TestSampledHtileClearReplacedByAFill(context);
+    TestSampledHtileClearReplacedByACopy(context);
+    TestSampledHtileClearBesideAStaleRead(context);
+    TestHtileClearSampledDuringABind(context);
     TestRepeatedDepthViewAllocations(context);
     TestStencilWriteBeyondPlane(context);
     TestRetireStaleSurfaceWithoutWrittenUnits(context);
