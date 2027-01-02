@@ -1117,6 +1117,7 @@ void UseHeldImageThroughOtherFormats(AgcDriver::VulkanDevice& device) {
     constexpr std::uint32_t srgb = 130;
     constexpr std::size_t bytes = 4u * Block;
     auto* memory = static_cast<std::uint32_t*>(AllocateWatched(bytes));
+    std::fill_n(memory, bytes / sizeof(std::uint32_t), 0u);
     const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(memory));
     AgcDriver::GuestMemory::BumpCollectEpoch();
     const auto sees = [&](std::uint32_t format, std::uint32_t row, std::uint32_t value) {
@@ -1138,7 +1139,8 @@ void UseHeldImageThroughOtherFormats(AgcDriver::VulkanDevice& device) {
     }
     static_cast<void>(AgcDriver::Graphics::StorageTexture::FlushPending(address, bytes));
     device.WaitIdle();
-    Require(std::count_if(memory, memory + bytes / sizeof(std::uint32_t), [](std::uint32_t texel) { return texel != 0u; }) == 3 * static_cast<std::ptrdiff_t>(LoadThreads), "memory does not hold the three stores through other formats");
+    const auto stored = std::count_if(memory, memory + bytes / sizeof(std::uint32_t), [](std::uint32_t texel) { return texel != 0u; });
+    Require(stored == 3 * static_cast<std::ptrdiff_t>(LoadThreads), "memory holds " + std::to_string(stored) + " of " + std::to_string(3 * LoadThreads) + " texels stored through other formats");
 }
 
 void ScanNamesNewestPendingImage(AgcDriver::VulkanDevice& device) {
