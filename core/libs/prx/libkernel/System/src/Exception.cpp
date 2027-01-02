@@ -9,6 +9,7 @@
 #include "prx/libc/include/HostFault.hpp"
 #include "prx/libkernel/KernelErrors.hpp"
 #include "prx/libkernel/Pthread/include/Pthread.hpp"
+#include "prx/libkernel/Pthread/include/Cancel.hpp"
 #include "prx/libkernel/System/include/RaiseHold.hpp"
 #include "prx/libkernel/Time/include/TimedWait.hpp"
 #include "prx/libkernel/System/include/FaultSignals.hpp"
@@ -356,8 +357,17 @@ bool DeferredWaitingEntry(void* parameter) {
     return DeliverRaise(handler, signum, context);
 }
 
+thread_local QueuedDelivery* ioDeliveries = nullptr;
+void DeliverIoCallbacks();
+void RetireIoCallbacks();
+
 void CALLBACK WaitingEntry(ULONG_PTR parameter) {
     auto* queued = reinterpret_cast<QueuedDelivery*>(parameter);
+    if (ThreadCancel::DeferIoCallback(DeliverIoCallbacks, RetireIoCallbacks)) {
+        queued->next = ioDeliveries;
+        ioDeliveries = queued;
+        return;
+    }
     const auto handler = queued->handler;
     const int signum = queued->signum;
     const bool claimed = !queued->thread->_finished.load(std::memory_order_acquire) && !queued->taken.exchange(true, std::memory_order_acq_rel);
@@ -366,6 +376,21 @@ void CALLBACK WaitingEntry(ULONG_PTR parameter) {
     CONTEXT context{};
     RtlCaptureContext(&context);
     DeliverRaise(handler, signum, context);
+}
+
+void DeliverIoCallbacks() {
+    while (auto* queued = ioDeliveries) {
+        if (ThreadCancel::DeferIoCallback(DeliverIoCallbacks, RetireIoCallbacks)) return;
+        ioDeliveries = queued->next;
+        WaitingEntry(reinterpret_cast<ULONG_PTR>(queued));
+    }
+}
+
+void RetireIoCallbacks() {
+    while (auto* queued = ioDeliveries) {
+        ioDeliveries = queued->next;
+        ReleaseQueued(queued);
+    }
 }
 
 static_assert(HomeArea + 8 == 40, "Aps5RedirectedEntryStub finds the delivery 40 bytes above its stack pointer");
@@ -942,6 +967,7 @@ Attempt TryDeliver(Pthread thread, HANDLE native, GuestExceptionHandler handler,
             const bool accepted = QueueWaitingDelivery(native, queued);
             ResumeThread(native);
             if (!accepted) throw std::runtime_error("sceKernelRaiseException: cannot queue delivery to the waiting thread");
+            ThreadCancel::WakeIoDelivery(thread);
             return Attempt::Host;
         }
         const bool restoring = RestoringContext(delivery.context.Rip);
@@ -1474,6 +1500,7 @@ private:
 
 void Deliver(int signum, siginfo_t*, void* context) {
     const PreservedErrno preserved;
+    if (ThreadCancel::DeferIoSignal(signum)) return;
     if (TimedWait::DeferDelivery(signum)) return;
     if (HoldBlockedDelivery(RaisedSignal)) return;
     const auto handler = Handler(RaisedSignal);
