@@ -7243,6 +7243,125 @@ void verifyStoredImageTableAwaitsKeys() {
     }
 }
 
+void verifyNestedStoredImageTableAwaitsKeys() {
+    using namespace ShaderRecompiler;
+    namespace Abi = ImageTableAbi;
+    constexpr std::uint32_t Records = 128;
+    constexpr std::uint32_t Parents = 2;
+    static std::array<std::byte, 4096> texture{};
+    static std::array<std::array<std::uint32_t, 8>, Records> leaves{};
+    static std::array<std::uint32_t, 3> keys{1u, 3u, 1u};
+    static std::array<std::uint64_t, Parents> parents{};
+    static std::array<std::uint32_t, 4> child{};
+    for (std::uint32_t record = 0; record < Records; record++) leaves[record] = TableT(texture.data(), TableFormat8888UNorm, TableType2D, 1u + record);
+    const auto outside = Abi::PoisonCode(static_cast<std::uint32_t>(Abi::PoisonReason::OutsideDomain));
+    const auto keyBegin = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(keys.data()));
+    struct Layout {
+        bool nested = false;
+        bool nestedStored = false;
+        bool direct = false;
+        bool directStored = false;
+        std::uint32_t records = Records;
+    };
+    const auto capture = [&](const Layout& layout, bool pending, bool bulk, CountingMemory& memory) {
+        memory = CountingMemory{};
+        if (pending) {
+            memory.pendingBegin = keyBegin;
+            memory.pendingEnd = keyBegin + sizeof(keys);
+        }
+        child = TableV(leaves.data(), 32u, layout.records);
+        parents.fill(static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(child.data())));
+        std::vector<std::unique_ptr<IrValue>> values;
+        IrResourcePlan plan;
+        plan.srtPlanComplete = true;
+        plan.resourceTrackingComplete = true;
+        plan.userDataCount = 0u;
+        plan.descriptorSources.resize(6u);
+        const auto immediates = [&](std::uint32_t source, const std::array<std::uint32_t, 4>& words) {
+            for (std::uint32_t word = 0; word < 4u; ++word) {
+                auto value = std::make_unique<IrValue>(IrOpcode::Void, IrType::U32, static_cast<std::uint32_t>(values.size()));
+                value->SetImmediateU32(words[word]);
+                plan.descriptorSources[source].dwords[word] = value.get();
+                values.push_back(std::move(value));
+            }
+            plan.descriptorSources[source].dwordCount = 4u;
+        };
+        immediates(0u, TableV(parents.data(), 8u, Parents));
+        immediates(3u, TableV(keys.data(), 4u, static_cast<std::uint32_t>(keys.size())));
+        immediates(5u, TableV(leaves.data(), 32u, layout.records));
+        const auto addImage = [&](std::uint32_t source, std::uint32_t table, bool stored) {
+            ImageResource image;
+            image.source = source;
+            image.table = table;
+            image.resourceClass = ImageResourceClass::Sampled;
+            image.dimension = RdnaImageDimension::Dim2D;
+            image.read = true;
+            image.written = stored;
+            plan.info.images.push_back(image);
+            plan.info.runtimeImageModes.push_back(ResourceMaterializer::RuntimeImageModes(image));
+            plan.materializationSources.push_back(source);
+        };
+        std::uint32_t tables = 0;
+        if (layout.nested) {
+            TableColumn parent;
+            parent.heapSource = 0u;
+            parent.stride = 8u;
+            parent.dwordCount = 4u;
+            parent.indirect = true;
+            parent.buffer = true;
+            plan.descriptorSources[1].tableColumn = parent;
+            TableColumn nested;
+            nested.heapSource = 1u;
+            nested.stride = 32u;
+            nested.dwordCount = 8u;
+            nested.keyDomains.push_back({3u, 0u, 4u, false});
+            plan.descriptorSources[2].tableColumn = nested;
+            addImage(2u, tables++, layout.nestedStored);
+        }
+        if (layout.direct) {
+            TableColumn direct;
+            direct.heapSource = 5u;
+            direct.stride = 32u;
+            direct.dwordCount = 8u;
+            direct.keyDomains.push_back({3u, 0u, 4u, false});
+            plan.descriptorSources[4u].tableColumn = direct;
+            addImage(4u, tables++, layout.directStored);
+        }
+        SrtRuntime runtime{};
+        runtime.userContext = &memory;
+        runtime.readMemory = &CountingRead;
+        runtime.accessible = &CountingAccessible;
+        runtime.pendingWrite = &CountingPending;
+        runtime.descriptorScope = &CountingScope;
+        if (bulk) runtime.readWords = &CountingReadWords;
+        ResourceSnapshot snapshot;
+        ResourceMaterializer{}.Materialize(plan, runtime, snapshot);
+        return snapshot.tables;
+    };
+    const auto anyOutside = [&](const ImageTableColumnSnapshot& table) {
+        return std::ranges::any_of(table.codes, [&](std::uint32_t code) { return code == outside; });
+    };
+    for (const bool bulk : {false, true}) {
+        CountingMemory stored;
+        const auto storedTables = capture({true, true, false, false, Records}, true, bulk, stored);
+        require(storedTables.tables.at(0).keys == Parents && storedTables.nested.size() == 1u && storedTables.nested[0].keys == Records, "nested stored image table: the tables were not captured");
+        const auto& narrowed = storedTables.nested[0];
+        require(narrowed.codes[0] != outside && narrowed.codes[1] != outside && narrowed.codes[3] != outside && narrowed.codes[2] == outside && narrowed.codes[Records - 1u] == outside, "nested stored image table: pending keys left every record of the nested table stored");
+        require(stored.syncScopes == 1u && stored.syncDepth == 0u && stored.pendingReads == 0u, "nested stored image table: pending keys were read without waiting for their writer");
+        CountingMemory settled;
+        const auto settledTables = capture({true, true, false, false, Records}, false, bulk, settled);
+        require(settledTables.nested == storedTables.nested && settled.syncScopes == 0u, "nested stored image table: keys without a pending write were waited for or give another table");
+        CountingMemory small;
+        const auto whole = capture({true, true, false, false, 4u}, true, bulk, small);
+        require(whole.nested.at(0).keys == 4u && !anyOutside(whole.nested[0]) && small.syncScopes == 0u && small.pendingReads == 0u, "nested stored image table: a table of four records waited for its keys");
+        CountingMemory beside;
+        const auto mixed = capture({true, false, true, true, Records}, true, bulk, beside);
+        require(mixed.tables.size() == 2u && mixed.tables[1].keys == Records && mixed.tables[1].codes[0] != outside && mixed.tables[1].codes[2] == outside, "stored image table beside a read nested table: pending keys left every record of the stored table");
+        require(mixed.nested.size() == 1u && mixed.nested[0].keys == Records && !anyOutside(mixed.nested[0]), "read nested table beside a stored image table: the nested table waited for its keys");
+        require(beside.syncScopes == 1u && beside.syncDepth == 0u && beside.pendingReads == 0u, "read nested table beside a stored image table: waited more than the stored table alone");
+    }
+}
+
 void verifyImageTableKeyScanScale() {
     using namespace ShaderRecompiler;
     namespace Abi = ImageTableAbi;
@@ -19782,6 +19901,7 @@ int main(int argc, char** argv) {
             verifyImageTableBulkKeyScan();
             verifyImageTableKeyScanScale();
             verifyStoredImageTableAwaitsKeys();
+            verifyNestedStoredImageTableAwaitsKeys();
             verifyImageTableSrtKey();
             verifyImageTableMaskedOffset();
             verifyImageTableFirstLaneScale();
