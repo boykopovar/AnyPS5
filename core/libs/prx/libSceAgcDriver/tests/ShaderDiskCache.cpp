@@ -1418,6 +1418,7 @@ void verifyKeySensitivity() {
     changes("unrolled address lookup exits", [](SampleRequest& sample) { sample.request.target.allowBdaLookupUnroll = true; });
     changes("native fused f16 fma", [](SampleRequest& sample) { sample.request.target.float16FusedFma = true; });
     changes("NaN repairs kept inline", [](SampleRequest& sample) { sample.request.target.inlineNanRepairs = true; });
+    changes("inexact constant host interpolation", [](SampleRequest& sample) { sample.request.target.hostInterpolationInexactConstants = true; });
     changes("native 64-bit shared memory atomics", [](SampleRequest& sample) { sample.request.target.sharedInt64Atomics = true; });
     changes("per-request GCN decoding enabled", [](SampleRequest& sample) { sample.request.gcnGuestShaders = true; });
     changes("the workgroup size limit", [](SampleRequest& sample) { sample.request.target.maxWorkgroupSize[2] = 128; });

@@ -1000,6 +1000,7 @@ struct VulkanDevice::State {
     bool barycentricBuiltinsReadFragCoord = false;
     bool barycentricBuiltinsWrong = false;
     bool hostInterpolationFirst = false;
+    bool hostInterpolationInexactConstants = false;
     bool geometryShader = false;
     bool multiViewport = false;
     bool largePoints = false;
@@ -2210,6 +2211,7 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
         state->orderedInterlockEpilogs = OrderedInterlockEpilogs(driver.driverID, state->properties.driverVersion);
         state->indexedIndirectPatches = IndexedIndirectPatchesUsable(driver.driverID);
         state->hostInterpolationFirst = HostInterpolationPreferred(driver.driverID) && std::getenv("APS5_NO_HOST_INTERPOLATION_FIRST") == nullptr;
+        state->hostInterpolationInexactConstants = HostInterpolationInexactConstants(driver.driverID);
         APS5_LOG_OUT("Pixel interpolation driver=%d hostInterpolationFirst=%d", static_cast<int>(driver.driverID), state->hostInterpolationFirst ? 1 : 0);
         state->subgroupControlBarriers = SubgroupControlBarrierUsable(driver.driverID, state->properties.driverVersion);
         APS5_LOG_OUT("Wave LDS barriers driver=%d version=0x%08x subgroupControlBarriers=%d", static_cast<int>(driver.driverID), state->properties.driverVersion, state->subgroupControlBarriers ? 1 : 0);
@@ -6542,6 +6544,7 @@ ShaderRecompiler::SpirvTarget VulkanDevice::Target() const {
     target.float16FusedFma = state->float16FusedFma;
     target.fusedExactArithmetic = state->fusedExactArithmetic;
     target.hostInterpolationFirst = state->hostInterpolationFirst;
+    target.hostInterpolationInexactConstants = state->hostInterpolationInexactConstants;
     target.float32DenormPreserve = state->float32DenormPreserve;
     target.float16WidenNans = state->float16WidenNans;
     target.float16NarrowNans = state->float16NarrowNans;

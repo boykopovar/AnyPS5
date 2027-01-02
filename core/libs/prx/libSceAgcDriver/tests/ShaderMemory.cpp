@@ -14457,6 +14457,129 @@ void verifyHostInterpolationFirst() {
     };
     replayFixture({0x3u, 0x3u}, shared);
     replayFixture({0x0u, 0x400u, 0x22u, 0x320u}, mixed);
+    const auto exactInputs = [&](std::span<const std::uint32_t> code, bool refuseExact) {
+        auto request = slotRequest({0x3u}, code, true);
+        static constexpr std::array<std::uint32_t, 2> userData{1u, 0u};
+        request.context.userData = userData;
+        request.target.hostInterpolationInexactConstants = refuseExact;
+        const auto result = Recompile(request);
+        const auto& words = result.spirv.Words();
+        std::map<std::uint32_t, std::uint32_t> locations;
+        std::map<std::uint32_t, bool> perVertex;
+        std::vector<std::uint32_t> vars;
+        for (std::size_t at = 5; at < words.size() && (words[at] >> 16u) != 0; at += words[at] >> 16u) {
+            const auto op = static_cast<spv::Op>(words[at] & 0xffffu);
+            if (op == spv::OpVariable && words[at + 3] == spv::StorageClassInput) vars.push_back(words[at + 2]);
+            if (op == spv::OpDecorate && words[at + 2] == spv::DecorationLocation) locations[words[at + 1]] = words[at + 3];
+            if (op == spv::OpDecorate && words[at + 2] == spv::DecorationPerVertexKHR) perVertex[words[at + 1]] = true;
+        }
+        std::vector<std::pair<std::uint32_t, bool>> located;
+        for (const auto id : vars) {
+            if (locations.contains(id)) located.emplace_back(locations.at(id), perVertex.contains(id));
+        }
+        std::sort(located.begin(), located.end());
+        return located;
+    };
+    const auto requirePerVertexOnInexact = [&](std::span<const std::uint32_t> code, bool refuseExpected, const char* label) {
+        const auto unrestricted = exactInputs(code, false);
+        require(unrestricted.size() == 1u && unrestricted[0].first == 3u && !unrestricted[0].second, (std::string(label) + ": unrestricted host interpolation did not stay host-interpolated").c_str());
+        const auto guarded = exactInputs(code, true);
+        require(guarded.size() == 1u && guarded[0].first == 3u && guarded[0].second == refuseExpected, (std::string(label) + (refuseExpected ? ": inexact-constants guard did not fall back to per-vertex" : ": inexact-constants guard refused a safe shader")).c_str());
+    };
+    static constexpr std::array<std::uint32_t, 6> interpFloor{0xc8100000u, 0xc8110001u, 0x7e084904u, 0xf800180fu, 0x04040404u, 0xbf810000u};
+    static constexpr std::array<std::uint32_t, 6> interpRoundEven{0xc8100000u, 0xc8110001u, 0x7e084704u, 0xf800180fu, 0x04040404u, 0xbf810000u};
+    static constexpr std::array<std::uint32_t, 8> interpSelectFloor{0xc8100000u, 0xc8110001u, 0xd5010004u, 0x00020880u, 0x7e084904u, 0xf800180fu, 0x04040404u, 0xbf810000u};
+    static constexpr std::array<std::uint32_t, 6> interpTrunc{0xc8100000u, 0xc8110001u, 0x7e084304u, 0xf800180fu, 0x04040404u, 0xbf810000u};
+    static constexpr std::array<std::uint32_t, 6> interpFract{0xc8100000u, 0xc8110001u, 0x7e084104u, 0xf800180fu, 0x04040404u, 0xbf810000u};
+    static constexpr std::array<std::uint32_t, 6> interpCvtI32{0xc8100000u, 0xc8110001u, 0x7e081104u, 0xf800180fu, 0x04040404u, 0xbf810000u};
+    static constexpr std::array<std::uint32_t, 8> interpCmpEq{0xc8100000u, 0xc8110001u, 0x7c0408f2u, 0x7e0a02f2u, 0x02080a80u, 0xf800180fu, 0x04040404u, 0xbf810000u};
+    static constexpr std::array<std::uint32_t, 7> interpMaxCvtU32{0xc8100000u, 0xc8110001u, 0x20080880u, 0x7e080f04u, 0xf800180fu, 0x04040404u, 0xbf810000u};
+    static constexpr std::array<std::uint32_t, 7> interpMinFloor{0xc8100000u, 0xc8110001u, 0x1e0808f6u, 0x7e084904u, 0xf800180fu, 0x04040404u, 0xbf810000u};
+    static constexpr std::array<std::uint32_t, 8> interpMed3Floor{0xc8100000u, 0xc8110001u, 0xd5570004u, 0x03d90104u, 0x7e084904u, 0xf800180fu, 0x04040404u, 0xbf810000u};
+    static constexpr std::array<std::uint32_t, 8> interpClampFloor{0xc8100000u, 0xc8110001u, 0xd5108004u, 0x00020904u, 0x7e084904u, 0xf800180fu, 0x04040404u, 0xbf810000u};
+    static constexpr std::array<std::uint32_t, 10> interpNegAbsFloor{0xc8100000u, 0xc8110001u, 0x360808ffu, 0x7fffffffu, 0x3a0808ffu, 0x80000000u, 0x7e084904u, 0xf800180fu, 0x04040404u, 0xbf810000u};
+    static constexpr std::array<std::uint32_t, 7> interpAddFloor{0xc8100000u, 0xc8110001u, 0x060808f0u, 0x7e084904u, 0xf800180fu, 0x04040404u, 0xbf810000u};
+    static constexpr std::array<std::uint32_t, 6> interpExp{0xc8100000u, 0xc8110001u, 0x7e084b04u, 0xf800180fu, 0x04040404u, 0xbf810000u};
+    static constexpr std::array<std::uint32_t, 6> interpLog{0xc8100000u, 0xc8110001u, 0x7e084f04u, 0xf800180fu, 0x04040404u, 0xbf810000u};
+    requirePerVertexOnInexact(interpFloor, true, "v_floor_f32");
+    requirePerVertexOnInexact(interpRoundEven, true, "v_rndne_f32");
+    requirePerVertexOnInexact(interpSelectFloor, true, "v_cndmask+v_floor_f32");
+    requirePerVertexOnInexact(interpTrunc, true, "v_trunc_f32");
+    requirePerVertexOnInexact(interpFract, true, "v_fract_f32");
+    requirePerVertexOnInexact(interpCvtI32, true, "v_cvt_i32_f32");
+    requirePerVertexOnInexact(interpCmpEq, true, "v_cmp_eq_f32");
+    requirePerVertexOnInexact(interpMaxCvtU32, true, "v_max_f32(0)+v_cvt_u32_f32");
+    requirePerVertexOnInexact(interpMinFloor, true, "v_min_f32(4.0)+v_floor_f32");
+    requirePerVertexOnInexact(interpMed3Floor, true, "v_med3_f32(0, 4.0)+v_floor_f32");
+    requirePerVertexOnInexact(interpClampFloor, true, "v_max_f32 clamp+v_floor_f32");
+    requirePerVertexOnInexact(interpNegAbsFloor, true, "v_and_b32(0x7fffffff)+v_xor_b32(0x80000000)+v_floor_f32");
+    requirePerVertexOnInexact(interpAddFloor, false, "v_add_f32(0.5)+v_floor_f32");
+    requirePerVertexOnInexact(interpExp, false, "v_exp_f32");
+    requirePerVertexOnInexact(interpLog, false, "v_log_f32");
+    static constexpr std::array<std::uint32_t, 13> interpScalarNanFallback{0xc8100000u, 0xc8110001u, 0x7e060504u, 0x8701ff00u, 0x7fffffffu, 0xbf08ff01u, 0x7f800000u, 0x85020003u, 0x7e080202u, 0x7e084904u, 0xf800180fu, 0x04040404u, 0xbf810000u};
+    static constexpr std::array<std::uint32_t, 11> interpFakeLog2One{0xc8100000u, 0xc8110001u, 0x7e040504u, 0xbf06ff02u, 0x3f800000u, 0x8502ff80u, 0x40000000u, 0x7e080202u, 0xf800180fu, 0x04040404u, 0xbf810000u};
+    static constexpr std::array<std::uint32_t, 11> interpMaskedEq{0xc8100000u, 0xc8110001u, 0x360808ffu, 0x7fffffffu, 0x7d8408ffu, 0x40000000u, 0xd5010004u, 0x01a9e480u, 0xf800180fu, 0x04040404u, 0xbf810000u};
+    requirePerVertexOnInexact(interpScalarNanFallback, true, "select(isnan(y), x, y)+v_floor_f32");
+    requirePerVertexOnInexact(interpFakeLog2One, true, "s_cmp_eq_u32(1.0)+s_cselect_b32(0, 2.0)");
+    requirePerVertexOnInexact(interpMaskedEq, true, "v_and_b32(0x7fffffff)+v_cmp_eq_u32(2.0)");
+    {
+        auto request = slotRequest({0x3u}, interpFloor, true);
+        request.target.fragmentShaderBarycentricEnabled = false;
+        request.target.hostInterpolationInexactConstants = true;
+        const auto result = Recompile(request);
+        require(!result.barycentricEmulation.active, "inexact-constants guard emulated barycentrics when native barycentrics were unavailable");
+        const auto& words = result.spirv.Words();
+        bool perVertex = false;
+        for (std::size_t at = 5; at < words.size() && (words[at] >> 16u) != 0; at += words[at] >> 16u) {
+            if (static_cast<spv::Op>(words[at] & 0xffffu) == spv::OpDecorate && words[at + 2] == spv::DecorationPerVertexKHR) perVertex = true;
+        }
+        require(!perVertex, "inexact-constants guard emitted PerVertexKHR when native barycentrics were unavailable");
+    }
+    std::vector<std::uint64_t> inexactKeys[2];
+    for (const bool inexact : {false, true}) {
+        auto request = slotRequest({0x3u}, interpFloor, true);
+        request.target.hostInterpolationInexactConstants = inexact;
+        const auto encoded = serializer.Serialize(request);
+        const auto replay = serializer.Deserialize(encoded);
+        require(replay.request.target.hostInterpolationInexactConstants == inexact && serializer.Serialize(replay.request) == encoded, "replay lost host interpolation inexact-constants flag");
+        std::vector<std::uint64_t> replayKey;
+        RecompileCacheKey::Build(request, inexactKeys[inexact]);
+        RecompileCacheKey::Build(replay.request, replayKey);
+        require(replayKey == inexactKeys[inexact], "replay changed the cache key of a host interpolation inexact-constants request");
+    }
+    require(inexactKeys[0] != inexactKeys[1], "the cache key ignores host interpolation inexact-constants flag");
+    static constexpr std::array<std::uint32_t, 8> mixedExact{0xc8100000u, 0xc8110001u, 0xc8140400u, 0xc8150401u, 0x7e0a4905u, 0xf800180fu, 0x05040504u, 0xbf810000u};
+    const auto mixedExactInputs = [&](bool refuseExact) {
+        auto request = slotRequest({0x3u, 0x4u}, mixedExact, true);
+        request.target.hostInterpolationInexactConstants = refuseExact;
+        const auto result = Recompile(request);
+        const auto& words = result.spirv.Words();
+        std::map<std::uint32_t, std::uint32_t> locations;
+        std::map<std::uint32_t, bool> perVertex;
+        std::vector<std::uint32_t> vars;
+        for (std::size_t at = 5; at < words.size() && (words[at] >> 16u) != 0; at += words[at] >> 16u) {
+            const auto op = static_cast<spv::Op>(words[at] & 0xffffu);
+            if (op == spv::OpVariable && words[at + 3] == spv::StorageClassInput) vars.push_back(words[at + 2]);
+            if (op == spv::OpDecorate && words[at + 2] == spv::DecorationLocation) locations[words[at + 1]] = words[at + 3];
+            if (op == spv::OpDecorate && words[at + 2] == spv::DecorationPerVertexKHR) perVertex[words[at + 1]] = true;
+        }
+        std::vector<std::pair<std::uint32_t, bool>> located;
+        for (const auto id : vars) {
+            if (locations.contains(id)) located.emplace_back(locations.at(id), perVertex.contains(id));
+        }
+        std::sort(located.begin(), located.end());
+        return located;
+    };
+    const auto mixedOpen = mixedExactInputs(false);
+    require(mixedOpen.size() == 2u && mixedOpen[0] == std::pair{3u, false} && mixedOpen[1] == std::pair{4u, false}, "mixed exact-use fixture did not stay host-interpolated without the guard");
+    const auto mixedGuarded = mixedExactInputs(true);
+    require(mixedGuarded.size() == 2u && mixedGuarded[0] == std::pair{3u, false} && mixedGuarded[1] == std::pair{4u, true}, "mixed exact-use guard did not keep the safe input host-interpolated and move only the floored input to per-vertex");
+    auto clearRequest = slotRequest({0x3u}, interpFloor, true);
+    clearRequest.target.hostInterpolationInexactConstants = true;
+    auto clearBytes = decodeBase64(serializer.Serialize(clearRequest));
+    require(!clearBytes.empty() && clearBytes.back() == 1u, "serialized host interpolation inexact-constants flag was not the trailing byte");
+    clearBytes.back() = 0u;
+    expectFailure([&] { static_cast<void>(serializer.Deserialize(encodeBase64(clearBytes))); }, "host interpolation inexact-constants flag is clear", "a written but clear host interpolation inexact-constants flag was accepted");
 }
 
 void verifyF16PixelParameterSlots() {

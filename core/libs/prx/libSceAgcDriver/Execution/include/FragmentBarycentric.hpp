@@ -10,7 +10,11 @@ inline bool FragmentShaderBarycentricUsable(VkDriverId driver, bool reported) {
 }
 
 inline bool HostInterpolationPreferred(VkDriverId driver) {
-    return driver == VK_DRIVER_ID_MESA_RADV;
+    return driver == VK_DRIVER_ID_MESA_RADV || driver == VK_DRIVER_ID_NVIDIA_PROPRIETARY;
+}
+
+inline bool HostInterpolationInexactConstants(VkDriverId driver) {
+    return driver == VK_DRIVER_ID_NVIDIA_PROPRIETARY;
 }
 
 }

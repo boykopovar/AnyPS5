@@ -489,6 +489,7 @@ struct SpirvTarget {
     bool barycentricBuiltinsReadFragCoord = false;
     bool meshWindowBuffer = false;
     bool hostInterpolationFirst = false;
+    bool hostInterpolationInexactConstants = false;
     bool shaderImageMinLod = false;
     bool nullDescriptor = false;
     bool float16WidenNans = false;

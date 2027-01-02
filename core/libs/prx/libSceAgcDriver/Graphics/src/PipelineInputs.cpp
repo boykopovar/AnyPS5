@@ -129,6 +129,7 @@ constexpr std::array<TargetFlag, 4> optionalTargetFlags{{
     {"barycentricBuiltinsReadFragCoord", &ShaderRecompiler::SpirvTarget::barycentricBuiltinsReadFragCoord},
     {"laneOrderedLdsAtomics", &ShaderRecompiler::SpirvTarget::laneOrderedLdsAtomics},
     {"coherentLoopLoadBarriers", &ShaderRecompiler::SpirvTarget::coherentLoopLoadBarriers},
+    {"hostInterpolationInexactConstants", &ShaderRecompiler::SpirvTarget::hostInterpolationInexactConstants},
 }};
 
 constexpr std::array<const char*, 2> storageReadFormatNames{"storageReadFormats0", "storageReadFormats1"};

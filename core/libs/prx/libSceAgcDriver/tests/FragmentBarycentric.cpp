@@ -29,9 +29,16 @@ int main() {
             ++failures;
         }
     }
-    if (!AgcDriver::HostInterpolationPreferred(VK_DRIVER_ID_MESA_RADV) || AgcDriver::HostInterpolationPreferred(VK_DRIVER_ID_NVIDIA_PROPRIETARY) || AgcDriver::HostInterpolationPreferred(VK_DRIVER_ID_AMD_PROPRIETARY)) {
-        std::fprintf(stderr, "host interpolation must be preferred on RADV only\n");
+    if (!AgcDriver::HostInterpolationPreferred(VK_DRIVER_ID_MESA_RADV) || !AgcDriver::HostInterpolationPreferred(VK_DRIVER_ID_NVIDIA_PROPRIETARY) || AgcDriver::HostInterpolationPreferred(VK_DRIVER_ID_AMD_PROPRIETARY)) {
+        std::fprintf(stderr, "host interpolation must be preferred on RADV and NVIDIA only\n");
         ++failures;
+    }
+    for (const auto& item : Cases) {
+        const bool expected = item.driver == VK_DRIVER_ID_NVIDIA_PROPRIETARY;
+        if (AgcDriver::HostInterpolationInexactConstants(item.driver) != expected) {
+            std::fprintf(stderr, "driver %d: expected %s host interpolation constants\n", static_cast<int>(item.driver), expected ? "inexact" : "exact");
+            ++failures;
+        }
     }
     return failures == 0 ? 0 : 1;
 }
