@@ -355,6 +355,19 @@ int main(int argc, char** argv) {
             Require(opened == 2 && closed == 1 && openedName == "Headset", "the port did not follow the new default output");
             Require(queuedLive == 2 && queuedDead == 0, "output was queued to the replaced default output");
             Require(sceAudioOutClose(port) == 0 && closed == 2, "the new default output was not closed with its port");
+
+            defaultName = nullptr;
+            const int unnamed = sceAudioOutOpen(0x10000000, 0, 0, 256, 48000, 1);
+            Require(unnamed >= 1 && opened == 3 && openedName.empty(), "the default output did not open without a name");
+            nowUs += 1000000;
+            Require(sceAudioOutOutput(unnamed, samples.data()) == 256 && opened == 3, "an unresolved name replaced a healthy output");
+            defaultName = "Main speakers";
+            nowUs += 1000000;
+            Require(sceAudioOutOutput(unnamed, samples.data()) == 256 && opened == 3, "discovering the name replaced a healthy output");
+            defaultName = "Headset";
+            nowUs += 1000000;
+            Require(sceAudioOutOutput(unnamed, samples.data()) == 256 && opened == 4 && openedName == "Headset", "an initially unnamed port missed a default output switch");
+            Require(sceAudioOutClose(unnamed) == 0 && closed == 4, "the replacement for an initially unnamed output did not close");
             std::puts("default output open tests passed");
             return 0;
         }

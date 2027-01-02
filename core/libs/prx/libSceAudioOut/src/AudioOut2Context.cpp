@@ -199,8 +199,7 @@ static SDL_AudioDeviceID OpenDevice(AudioOut2Context& context) {
         AUDIOOUT2_TRACE("SDL_OpenAudioDevice failed: %s\n", SDL_GetError());
         return 0;
     }
-    context.followsDefaultOutput = !(requested != nullptr && name == requested);
-    context.defaultOutput = context.followsDefaultOutput ? name : std::string();
+    context.defaultOutput = SdlTrackedDefaultOutput(requested, name);
     context.nextDefaultOutputCheck = Now(context) + DEFAULT_OUTPUT_CHECK;
     ResumeOutput(context);
     SDL_PauseAudioDevice(device, 0);
@@ -226,13 +225,9 @@ static void UpdateMainDevice(AudioOut2Context& context) {
         now = Now(context);
     }
     bool replace = current == 0 ? now >= context.nextDeviceRetry : SDL_GetAudioDeviceStatus(current) == SDL_AUDIO_STOPPED;
-    if (!replace && current != 0 && context.followsDefaultOutput && now >= context.nextDefaultOutputCheck) {
+    if (!replace && current != 0 && context.defaultOutput && now >= context.nextDefaultOutputCheck) {
         context.nextDefaultOutputCheck = now + DEFAULT_OUTPUT_CHECK;
-        const auto name = SdlDefaultOutputDeviceName();
-        if (!name.empty()) {
-            if (context.defaultOutput.empty()) context.defaultOutput = name;
-            else replace = name != context.defaultOutput;
-        }
+        replace = SdlDefaultOutputChanged(*context.defaultOutput, SdlDefaultOutputDeviceName());
     }
     if (!replace) return;
     Clock::time_point outputEnd{};
@@ -247,7 +242,7 @@ static void UpdateMainDevice(AudioOut2Context& context) {
         }
         CloseDevice(current);
     }
-    context.defaultOutput.clear();
+    context.defaultOutput.reset();
     context.hostGain = HostGainRamp(AUDIO_OUT2_SAMPLE_RATE / 100, HostVolumeGain_nid_no_patch());
     const auto device = OpenDevice(context);
     if (device == 0 && current != 0) std::this_thread::sleep_until(readAt);

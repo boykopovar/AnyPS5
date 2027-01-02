@@ -2,6 +2,7 @@
 #define CORE_LIBS_PRX_LIBSCEAUDIOOUT_INCLUDE_AUDIOOUTSDL_HPP
 
 #include <cstring>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -25,6 +26,17 @@ inline std::string SdlDefaultOutputDeviceName() {
     std::string result(name);
     SDL_free(name);
     return result;
+}
+
+inline std::optional<std::string> SdlTrackedDefaultOutput(const char* requested, const std::string& selected) {
+    if (requested && *requested && selected == requested) return std::nullopt;
+    return selected;
+}
+
+inline bool SdlDefaultOutputChanged(std::string& previous, const std::string& current) {
+    if (current.empty()) return false;
+    if (previous.empty()) previous = current;
+    return previous != current;
 }
 
 inline std::string SdlSelectedOutputDeviceName(const char* requested) {

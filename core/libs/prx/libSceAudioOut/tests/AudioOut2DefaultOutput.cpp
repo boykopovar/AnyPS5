@@ -487,6 +487,11 @@ int main() {
 #endif
         Require(sceAudioOut2Initialize() == 0, "AudioOut2 did not initialize");
         CheckUnnamedOutputResumesTracking();
+#ifndef _WIN32
+        SetRequestedOutput("");
+        CheckUnnamedOutputResumesTracking();
+        unsetenv("ANYPS5_AUDIO_DEVICE");
+#endif
         opened = closed = 0;
         CheckOutputThatAppearsLater();
         CheckAdvancesBeforeFirstOutput();
