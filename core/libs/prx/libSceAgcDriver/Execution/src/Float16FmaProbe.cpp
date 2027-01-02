@@ -89,6 +89,7 @@ ShaderRecompiler::RecompileResult Compile(ShaderRecompiler::SpirvTarget target, 
     const ShaderRecompiler::ShaderComputeStageInfo compute{{Threads, 1, 1}, 0u, {false, false, false}, false, 1};
     target.float16HostNans = false;
     target.float16FusedFma = native;
+    target.float32FlushExcludesFloat16Modes = false;
     ShaderRecompiler::RecompileRequest request{
         {ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(code.data()), code, 0, {}},
         {32, 0, userData, compute, std::nullopt, std::nullopt, memory},

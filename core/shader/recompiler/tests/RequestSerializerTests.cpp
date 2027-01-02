@@ -1584,6 +1584,26 @@ void VerifySingleSampleVersion63() {
     }
 }
 
+void VerifyFloat32FlushExcludesFloat16Modes() {
+    using namespace ShaderRecompiler;
+    const RequestSerializer serializer;
+    for (const bool coupled : {false, true}) {
+        for (const bool exclude : {false, true}) {
+            RecompileRequest request{};
+            request.target.float32FlushToZero = true;
+            request.target.coupledF16F64Denorms = coupled;
+            request.target.float32FlushExcludesFloat16Modes = exclude;
+            const auto encoded = serializer.Serialize(request);
+            Require((RequestSerializer::Version(encoded) == FieldListRequestVersion) == exclude);
+            const auto replay = serializer.Deserialize(encoded);
+            Require(replay.request.target.float32FlushToZero);
+            Require(replay.request.target.coupledF16F64Denorms == coupled);
+            Require(replay.request.target.float32FlushExcludesFloat16Modes == exclude);
+            Require(serializer.Serialize(replay.request) == encoded);
+        }
+    }
+}
+
 void VerifyCoherentLoopLoadBarriers() {
     const ShaderRecompiler::RequestSerializer serializer;
     ShaderRecompiler::RecompileRequest request{};
@@ -2558,6 +2578,7 @@ int main(int argc, char** argv) {
     VerifyFmaFloatField();
     VerifyBindlessTargetFlags();
     VerifyGcnGuestShadersOption();
+    VerifyFloat32FlushExcludesFloat16Modes();
     VerifyCoherentLoopLoadBarriers();
     VerifySplitState();
     VerifyTexelOffsetLimits();

@@ -98,7 +98,7 @@ std::array<std::uint32_t, 4> BufferDescriptor(const void* data, std::uint32_t by
     return {static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu), bytes, 0x31016facu};
 }
 
-std::vector<std::uint32_t> Recompile(bool float64DenormPreserve, bool coupled = false) {
+std::vector<std::uint32_t> Recompile(bool float64DenormPreserve, bool coupled = false, bool flushExcludesFloat16Modes = false) {
     constexpr std::array<std::uint32_t, 9> capabilities{
         spv::CapabilityShader, spv::CapabilityGroupNonUniform, spv::CapabilityGroupNonUniformBallot,
         spv::CapabilityInt64, spv::CapabilityFloat64, spv::CapabilityPhysicalStorageBufferAddresses,
@@ -136,6 +136,8 @@ std::vector<std::uint32_t> Recompile(bool float64DenormPreserve, bool coupled = 
     request.target.float64DenormPreserve = float64DenormPreserve;
     request.target.float16DenormPreserve = coupled;
     request.target.coupledF16F64Denorms = coupled;
+    request.target.float32FlushToZero = flushExcludesFloat16Modes;
+    request.target.float32FlushExcludesFloat16Modes = flushExcludesFloat16Modes;
     request.layout = {0, 0, 0, 128};
     request.useCache = false;
     return ShaderRecompiler::Recompile(request).spirv.Copy();
@@ -159,6 +161,10 @@ void VerifySpirvDenormMode() {
     Require(!HasDenormPreserve(disabled, 64u), "float64DenormPreserve=false emitted DenormPreserve 64");
     Require(!HasDenormPreserve(enabled, 16u), "an f64 shader declared DenormPreserve 16 on a device with independent f16 and f64 modes");
     Require(HasDenormPreserve(coupled, 64u) && HasDenormPreserve(coupled, 16u), "an f64 shader with coupled f16 and f64 denormal modes did not declare DenormPreserve 16 and 64 together");
+    const auto excluded = Recompile(true, true, true);
+    Require(!HasDenormPreserve(excluded, 16u) && !HasDenormPreserve(excluded, 64u), "an f64 shader that uses the hardware f32 flush declared a coupled DenormPreserve mode on a device where the 16-bit mode loses the flush");
+    const auto independent = Recompile(true, false, true);
+    Require(HasDenormPreserve(independent, 64u) && !HasDenormPreserve(independent, 16u), "an f64 shader that uses the hardware f32 flush lost DenormPreserve 64 on a device with independent f16 and f64 modes");
 }
 
 std::string Hex(std::uint64_t value) {
