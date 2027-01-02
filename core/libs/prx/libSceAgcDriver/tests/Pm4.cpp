@@ -1489,9 +1489,16 @@ void testWrittenLabelPolledAcrossThreads() {
         shared.payload = 7;
         execute(state, makePacket(0x37, {0x100, low(&shared.label), high(&shared.label), 1}));
     });
-    while (std::atomic_ref<std::uint32_t>(shared.label).load(std::memory_order_acquire) != 1) std::this_thread::yield();
-    const auto seen = shared.payload;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    const auto landed = [] { return std::atomic_ref<std::uint32_t>(shared.label).load(std::memory_order_acquire) == 1; };
+    bool published = landed();
+    while (!published && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+        published = landed();
+    }
+    const auto seen = published ? shared.payload : 0;
     writer.join();
+    check(published, "a label written by WRITE_DATA never landed");
     check(seen == 7, "a label written by WRITE_DATA was seen before the data written ahead of it");
 }
 

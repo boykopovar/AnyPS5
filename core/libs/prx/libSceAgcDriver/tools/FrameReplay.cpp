@@ -3,6 +3,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/FrameCapture.hpp"
 #include "prx/libSceAgcDriver/Execution/include/FrameDumpIo.hpp"
+#include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/NanSpeculationCounters.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VideoOutput.hpp"
@@ -1618,13 +1619,13 @@ struct Replay {
                     word.value = sampled(word.target, word.width);
                 }
                 const auto offset = static_cast<std::size_t>(low - chunk.address);
-                std::memcpy(target + from, bytes.data() + from, offset - from);
+                AgcDriver::GuestMemory::CopyToGuestBytes(target + from, bytes.data() + from, offset - from);
                 std::memcpy(word.value.data() + (low - address), bytes.data() + offset, high - low);
                 word.recorded |= static_cast<std::uint8_t>(((1u << (high - low)) - 1u) << (low - address));
                 word.order = ++sequence;
                 from = static_cast<std::size_t>(high - chunk.address);
             }
-            std::memcpy(target + from, bytes.data() + from, bytes.size() - from);
+            AgcDriver::GuestMemory::CopyToGuestBytes(target + from, bytes.data() + from, bytes.size() - from);
             deltaBytes += bytes.size();
         }
 
