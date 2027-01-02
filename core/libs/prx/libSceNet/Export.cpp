@@ -4495,7 +4495,7 @@ int APS5_VABI sceNetGetMemoryPoolStats(int memid, NetMemoryPoolStats* stats) {
         if (stats == nullptr) {
             return fail(NET_EINVAL);
         }
-        output = {pool->second, 0, 0};
+        output = {pool->second, 4, 4};
     }
     const int savedErrno = errno;
     const bool copied = GuestCopyOut_nid_no_patch(stats, &output, sizeof(output));
