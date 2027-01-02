@@ -79,7 +79,7 @@ constexpr std::uint16_t KNOTE_CLEARED_FLAGS = EV_ADD | EV_DELETE | EV_ENABLE | E
 constexpr std::uint64_t ZERO_TIMER_CHANGE_INTERVAL_NS = 100'000;
 
 struct KqueueRegistry {
-    std::mutex mutex;
+    TimedWait::DeferringMutex mutex;
     std::unordered_map<int, KernelEqueueRef> queues;
 };
 
