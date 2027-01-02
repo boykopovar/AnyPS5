@@ -308,7 +308,7 @@ bool Pad::KeyboardMouse::releaseMouseBindings(Clock::time_point now) {
             if (binding.control != InputControl::Button || (binding.button != PadButton::L2 && binding.button != PadButton::R2)) continue;
             if (binding.mouseButton == MouseButton::None && binding.wheelDirection == 0 && binding.wheelTilt == 0) continue;
             if (isToggleBinding(binding) ? !toggles.MouseHeld(static_cast<std::uint32_t>(binding.button)) : !pressed[index]) continue;
-            changed = Advance(now);
+            changed = advanceAxes(now);
             break;
         }
     }

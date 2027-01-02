@@ -460,6 +460,22 @@ void testMouseTriggerHandoff() {
         return input.Compose(PadInputState{}).analogButtonsR2;
     };
     check(keyboardTrigger(true) == keyboardTrigger(false), "a mouse handoff changes keyboard Turbo pressure");
+
+    configuration.bindings.push_back({SDL_SCANCODE_UNKNOWN, Pad::MouseButton::Left, Pad::InputControl::Button, Pad::PadButton::L2});
+    const auto mixed = [&](bool handoff) {
+        Pad::KeyboardMouse input(configuration);
+        input.HandleEvent(KeyEvent(SDL_SCANCODE_J, true), start);
+        input.HandleEvent(PadSimulation::ButtonEvent(SDL_BUTTON_LEFT, true), start);
+        input.Advance(at(40));
+        if (handoff) input.SetTitleReadsMouse(true, at(70));
+        else input.HandleEvent(PadSimulation::ButtonEvent(SDL_BUTTON_LEFT, false), at(70));
+        input.Advance(at(110));
+        return input.Compose(PadInputState{});
+    };
+    const auto released = mixed(false);
+    const auto transferred = mixed(true);
+    check(byteDistance(transferred.analogButtonsL2, 77) <= 1, "the mouse trigger ramps down after handoff");
+    check(transferred.analogButtonsR2 == released.analogButtonsR2, "handoff must not resample keyboard Turbo");
 }
 
 void testWheelPress() {
