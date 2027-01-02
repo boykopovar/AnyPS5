@@ -6,6 +6,7 @@
 #include "prx/libSceAvPlayer/include/HttpStream.hpp"
 #include "prx/libSceAvPlayer/include/FileReplacementStream.hpp"
 #include "prx/libSceVideodec2/AvcMetadata.hpp"
+#include "prx/libc/include/AppArchive.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/FilesystemError.hpp"
 
@@ -16,6 +17,7 @@
 #include <cstring>
 #include <limits>
 #include <optional>
+#include <stdexcept>
 #include <vector>
 
 extern "C" {
@@ -220,6 +222,16 @@ struct Decoder {
     std::thread thread;
 };
 
+std::int32_t APS5_VABI ReadArchive(void* object, std::uint8_t* buffer, std::uint64_t offset, std::uint32_t length) {
+    const auto& node = *static_cast<const AppArchiveNode*>(object);
+    try {
+        return static_cast<std::int32_t>(AppArchiveRead_nid_no_patch(node.Handle, offset, buffer, length));
+    } catch (const std::exception& error) {
+        APS5_LOG_ERR("Could not read archived media: %s", error.what());
+        return -1;
+    }
+}
+
 class FfmpegSource final : public ISource {
 public:
     FfmpegSource(const SourceSettings& sourceSettings, ISourceEvents& sourceEvents) : settings(sourceSettings), events(sourceEvents) {
@@ -246,8 +258,6 @@ public:
                 format = nullptr;
                 return false;
             }
-            format->pb = replacement->Context();
-            format->flags |= AVFMT_FLAG_CUSTOM_IO;
         } else if (path.find("://") != std::string::npos) {
             std::string scheme = path.substr(0, path.find(':'));
             for (char& byte : scheme) if (byte >= 'A' && byte <= 'Z') byte += 'a' - 'A';
@@ -258,9 +268,20 @@ public:
             format->flags |= AVFMT_FLAG_CUSTOM_IO;
         } else {
             std::filesystem::path hostPath;
-            if (ResolvePathError_nid_no_patch(path.c_str(), hostPath) != 0) return false;
-            const auto resolved = hostPath.u8string();
-            url = "file:" + std::string(resolved.begin(), resolved.end());
+            if (ResolvePathError_nid_no_patch(path.c_str(), hostPath, false, true) != 0) return false;
+            if (AppArchiveOnly_nid_no_patch(hostPath)) {
+                if (!AppArchiveLookup_nid_no_patch(hostPath, &archive) || archive.Directory) return false;
+                const AvPlayerFileReplacement reader{&archive, nullptr, nullptr, ReadArchive, nullptr};
+                replacement = std::make_unique<FileReplacementStream>(reader);
+                if (!replacement->OpenWithSize(archive.Size)) return false;
+            } else {
+                const auto resolved = hostPath.u8string();
+                url = "file:" + std::string(resolved.begin(), resolved.end());
+            }
+        }
+        if (replacement) {
+            format->pb = replacement->Context();
+            format->flags |= AVFMT_FLAG_CUSTOM_IO;
         }
         const int error = avformat_open_input(&format, replacement || remote ? nullptr : url.c_str(), nullptr, nullptr);
         if (remote) remote->Rethrow();
@@ -1480,6 +1501,7 @@ private:
 
     SourceSettings settings;
     ISourceEvents& events;
+    AppArchiveNode archive{};
     std::unique_ptr<FileReplacementStream> replacement;
     std::unique_ptr<HttpStream> remote;
     AVFormatContext* format = nullptr;

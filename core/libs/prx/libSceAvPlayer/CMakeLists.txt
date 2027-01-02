@@ -12,7 +12,7 @@ if(BUILD_TESTING)
     endforeach()
     add_test_executable(guest_avplayer_tests ${LIBS_INCLUDE_DIR}/tests/GuestAvPlayer.cpp)
     target_include_directories(guest_avplayer_tests PRIVATE ${LIBS_INCLUDE_DIR})
-    target_link_libraries(guest_avplayer_tests PRIVATE libSceAvPlayer libc)
+    target_link_libraries(guest_avplayer_tests PRIVATE libSceAvPlayer libc zarchive)
     configure_windows_unwind(guest_avplayer_tests)
     add_test_executable(guest_avplayer_trick_speed_tests ${LIBS_INCLUDE_DIR}/tests/GuestAvPlayerTrickSpeed.cpp)
     target_include_directories(guest_avplayer_trick_speed_tests PRIVATE ${LIBS_INCLUDE_DIR})
@@ -28,6 +28,10 @@ if(BUILD_TESTING)
     add_test(NAME guest_avplayer_buffer_wait_accuracy COMMAND guest_avplayer_tests --buffer-wait-accuracy)
     set_tests_properties(guest_avplayer_buffer_wait_accuracy PROPERTIES
         WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/guest_avplayer_buffer_wait_accuracy TIMEOUT 15 RUN_SERIAL TRUE)
+    file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/guest_avplayer_archive)
+    add_test(NAME guest_avplayer_archive COMMAND guest_avplayer_tests --archive)
+    set_tests_properties(guest_avplayer_archive PROPERTIES
+        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/guest_avplayer_archive TIMEOUT 20)
     file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/guest_avplayer_callback_close)
     add_test(NAME guest_avplayer_callback_close COMMAND guest_avplayer_tests --callback-close)
     file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/guest_avplayer_audio_joins_loop)
@@ -119,7 +123,7 @@ if(BUILD_TESTING)
             set_tests_properties(guest_avplayer_http avplayer_http_transport avplayer_https_transport PROPERTIES ENVIRONMENT_MODIFICATION
                 "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAvPlayer>")
         endif()
-        set_tests_properties(guest_avplayer_buffer_wait_accuracy guest_avplayer PROPERTIES ENVIRONMENT_MODIFICATION
+        set_tests_properties(guest_avplayer_buffer_wait_accuracy guest_avplayer guest_avplayer_archive PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAvPlayer>")
         set_tests_properties(guest_avplayer_paused_first_video guest_avplayer_audio_joins_loop PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAvPlayer>")

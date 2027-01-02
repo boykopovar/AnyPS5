@@ -1,4 +1,5 @@
 #include "prx/libSceAvPlayer/include/Api.hpp"
+#include "tests/AppArchiveFixture.hpp"
 #include <cerrno>
 #include <algorithm>
 #include <array>
@@ -1460,7 +1461,7 @@ void TestPs4StreamTypes() {
     Check(sceAvPlayerClose(player) == 0, "PS4 auto start close failed");
 }
 
-void TestPlayback() {
+void TestPlayback(const char* source) {
     Events events;
     AvPlayerInitData init = InitData(&events);
     auto* player = sceAvPlayerInit(&init);
@@ -1479,8 +1480,8 @@ void TestPlayback() {
     Check(sceAvPlayerAddSource(player, "/app0/missing.mp4") == OperationFailed, "missing file accepted");
     Check(sceAvPlayerAddSource(player, "/app0/missing/../avplayer.mp4") == OperationFailed, "missing parent accepted");
     Check(sceAvPlayerAddSource(player, "/app0/avplayer.mp4/../avplayer.mp4") == OperationFailed, "file parent accepted");
-    Check(sceAvPlayerAddSource(player, "/app0/avplayer.mp4") == 0, "add source failed");
-    Check(sceAvPlayerAddSource(player, "/app0/avplayer.mp4") == OperationFailed, "second source accepted");
+    Check(sceAvPlayerAddSource(player, source) == 0, "add source failed");
+    Check(sceAvPlayerAddSource(player, source) == OperationFailed, "second source accepted");
     Check(WaitFor([&] { return events.Seen(EventReady); }), "ready event missing");
 
     CheckStreamInfo(player);
@@ -4240,6 +4241,18 @@ int main(int argc, char** argv) {
             std::puts("AvPlayer callback close tests passed");
             return 0;
         }
+        if (argc == 2 && std::strcmp(argv[1], "--archive") == 0) {
+            WriteMovie();
+            AppArchiveFixture::WriteArchive("app0.zar", {
+                {"movies/packed.mp4", {Movie.begin(), Movie.end()}},
+                {"avplayer.mp4", {'x'}},
+                {"replaced.mp4", {'x'}},
+            });
+            TestPlayback("/app0/movies/packed.mp4");
+            TestWithoutAllocators();
+            TestFileReplacementAutoStart();
+            return 0;
+        }
         if (argc == 2 && std::strcmp(argv[1], "--ps4-process") == 0) {
             WritePs4ParamSfo();
             WriteMovie();
@@ -4279,7 +4292,7 @@ int main(int argc, char** argv) {
         TestAudioLoopWarningAtPlayback();
         TestLoopWarningSharedByStreams();
         TestLoopWarningWaitsForOldPassAudio();
-        TestPlayback();
+        TestPlayback("/app0/avplayer.mp4");
         TestVp9OpusPlayback();
         TestChangeStream();
         TestSeekDuringStreamChange();
