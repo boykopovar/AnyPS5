@@ -146,6 +146,31 @@ void testHandover(AgcDriver::VulkanDevice& device, const Shaders& shaders, const
     }
 }
 
+void testStencil(AgcDriver::VulkanDevice& device, const Shaders& shaders, bool replaced, bool metadata) {
+    constexpr std::uint8_t Kept = 0x5a;
+    constexpr std::uint8_t Written = 0x33;
+    auto* const depth = allocateWatched(Units * Unit);
+    auto* const stencil = allocateWatched(Units * Unit);
+    auto* const htile = allocateWatched(DepthFastClearHarness::HtileBytes);
+    std::memset(depth, 0, Units * Unit);
+    std::memset(stencil, 0, Units * Unit);
+    std::memset(htile, 0xff, DepthFastClearHarness::HtileBytes);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const auto draw = [&](VkExtent2D extent, bool withStencil, const DrawOptions& options) {
+        const DepthFastClearHarness::Surface surface{reinterpret_cast<std::uintptr_t>(depth), withStencil ? reinterpret_cast<std::uintptr_t>(stencil) : 0, withStencil && metadata ? reinterpret_cast<std::uintptr_t>(htile) : 0, false, withStencil ? VK_FORMAT_D32_SFLOAT_S8_UINT : VK_FORMAT_D32_SFLOAT, 0, 0, 24u};
+        return DepthFastClearHarness::Draw(device, shaders, surface, options, extent, std::span(Pixels).first(std::size_t{extent.width} * extent.height * 4u));
+    };
+    const auto what = std::string(replaced ? "replacing" : "leaving") + " the stencil plane " + (metadata ? "with" : "without") + " HTILE";
+    const auto texels = Small.width * Small.height;
+    const auto replace = [](std::uint32_t value) { return VkStencilOpState{VK_STENCIL_OP_REPLACE, VK_STENCIL_OP_REPLACE, VK_STENCIL_OP_REPLACE, VK_COMPARE_OP_ALWAYS, 0xffu, 0xffu, value}; };
+    draw(Small, true, {.depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS, .stencilTest = true, .stencil = replace(Kept), .minDepth = Near, .maxDepth = Near});
+    draw(Large, false, {.depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS, .minDepth = Near, .maxDepth = Near});
+    Require(storesDuring([&] { draw(Small, true, {.depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS, .stencilTest = replaced, .stencil = replace(Written), .minDepth = Far, .maxDepth = Far}); }) == 0u, "a draw " + what + " stored the larger target");
+    const VkStencilOpState equal{VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_COMPARE_OP_EQUAL, 0xffu, 0u, replaced ? Written : Kept};
+    const auto right = draw(Small, true, {.depthTest = true, .depthCompare = VK_COMPARE_OP_EQUAL, .stencilTest = true, .stencil = equal, .minDepth = Far, .maxDepth = Far});
+    Require(right == texels, "a draw " + what + " left " + std::to_string(right) + " right texels, expected " + std::to_string(texels));
+}
+
 void testKeptTail(AgcDriver::VulkanDevice& device, const Shaders& shaders) {
     Plane plane(device);
     plane.Draw(shaders, Large, Near, {{0, 0}, Large});
@@ -178,6 +203,9 @@ int main() {
         testHandover(*device, buffered, {{0, 0}, Small}, 1u, "a draw with vertices in memory");
         testHandover(*device, masked, {{0, 0}, Small}, 1u, "a draw whose pixel shader can drop fragments");
         testKeptTail(*device, covering);
+        for (const bool replaced : {false, true}) {
+            for (const bool metadata : {false, true}) testStencil(*device, covering, replaced, metadata);
+        }
         std::puts("depth plane overwrites passed");
         return 0;
     } catch (const std::exception& error) {
