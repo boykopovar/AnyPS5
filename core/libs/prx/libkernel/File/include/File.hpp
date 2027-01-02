@@ -102,9 +102,11 @@ public:
     PositionedTransferLock& operator=(PositionedTransferLock&&) = delete;
     ~PositionedTransferLock();
     void unlock();
+    void lock();
 
 private:
     std::shared_ptr<PositionedTransferState> state;
+    bool owns = true;
 };
 [[nodiscard]] PositionedTransferLock LockPositionedTransfer(int descriptor);
 std::optional<PositionedTransferLock> IoPositionedTransfer(int descriptor);

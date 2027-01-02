@@ -70,16 +70,24 @@ struct File::PositionedTransferState {
 };
 
 File::PositionedTransferLock::~PositionedTransferLock() {
-    if (state) unlock();
+    if (owns && state) unlock();
 }
 
 void File::PositionedTransferLock::unlock() {
-    auto entry = std::move(state);
+    if (!owns || !state) return;
+    owns = false;
     {
-        std::lock_guard lock(entry->mutex);
-        entry->held = false;
+        std::lock_guard lock(state->mutex);
+        state->held = false;
     }
-    entry->changed.notify_all();
+    state->changed.notify_all();
+}
+
+void File::PositionedTransferLock::lock() {
+    std::unique_lock lock(state->mutex);
+    state->changed.wait(lock, [this] { return !state->held; });
+    state->held = true;
+    owns = true;
 }
 
 std::mutex g_positionedTableLock;

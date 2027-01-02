@@ -65,3 +65,7 @@ extern "C" bool GuestSocketReadGuest_nid_no_patch(void* destination, const void*
 extern "C" void GuestSocketConnectStartForTests_nid_no_patch(void (*hook)(int descriptor));
 extern "C" void GuestSocketClosingForTests_nid_no_patch(void (*hook)(int descriptor));
 extern "C" void GuestSocketWaitEnteredForTests_nid_no_patch(void (*hook)());
+extern "C" void GuestSocketReadWaitObserverForTest_nid_no_patch(void (*observer)(std::size_t) noexcept);
+extern "C" bool KernelIoActive_nid_no_patch();
+extern "C" bool KernelIoInterrupted_nid_no_patch();
+extern "C" void KernelIoNoRestart_nid_no_patch();
