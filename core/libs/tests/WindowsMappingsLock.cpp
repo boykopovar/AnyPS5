@@ -488,6 +488,44 @@ static void CheckFencedImportsLeavePinnedPagesWritable() {
     CloseHandle(section);
 }
 
+static void CheckKeptTrackingOverMixedImport() {
+    constexpr std::size_t bytes = 1024 * 1024;
+    constexpr std::size_t half = bytes / 2;
+    auto& mappings = GuestArena::WindowsMappings::Get();
+    auto* handler = AddVectoredExceptionHandler(1, ResumeGuestWrite);
+    Require(handler != nullptr);
+    const auto section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE, 0, bytes, nullptr);
+    Require(section != nullptr);
+    {
+        auto* reserved = static_cast<unsigned char*>(mappings.Reserve(nullptr, 2 * bytes));
+        Require(reserved != nullptr);
+        const auto start = (reinterpret_cast<std::uintptr_t>(reserved) + bytes - 1) & ~static_cast<std::uintptr_t>(bytes - 1);
+        mappings.Map(reinterpret_cast<void*>(start), half, section, 0, PAGE_READWRITE, true, true);
+        mappings.Map(reinterpret_cast<void*>(start + half), half, section, half, PAGE_READWRITE, true, true);
+        auto* first = mappings.MapAlias(start, half);
+        Require(first != nullptr);
+        mappings.KeepTracking(start, half);
+        mappings.CompareWhenShared(start + half, half, true);
+        Require(!mappings.Aliasable(start + half, half));
+        Require(mappings.Aliasable(start, bytes));
+        auto* alias = mappings.MapAlias(start, bytes);
+        Require(alias != nullptr);
+        mappings.KeepTracking(start, bytes);
+        Collected(mappings, start, bytes);
+        Require(Collected(mappings, start, bytes).empty());
+        *reinterpret_cast<volatile unsigned char*>(start + half) = 1;
+        Require(Collected(mappings, start, bytes) == std::set<std::uintptr_t>{start + half});
+        mappings.UnmapAlias(alias);
+        mappings.UnmapAlias(first);
+        mappings.Reset(reinterpret_cast<void*>(start), bytes);
+        VirtualFree(reserved, 2 * bytes, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS);
+        VirtualFree(reserved, 0, MEM_RELEASE);
+    }
+    mappings.ForgetSection(section);
+    CloseHandle(section);
+    RemoveVectoredExceptionHandler(handler);
+}
+
 int main() {
     try {
         CheckConcurrentCollect();
@@ -495,6 +533,7 @@ int main() {
         CheckStoreBeforeChainedImports();
         CheckFencedImportsAgainstGuestStores();
         CheckFencedImportsLeavePinnedPagesWritable();
+        CheckKeptTrackingOverMixedImport();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
         return 1;
