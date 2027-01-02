@@ -4,6 +4,7 @@
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/HostThread.hpp"
+#include "prx/libkernel/System/include/ThreadSignals.hpp"
 #include "prx/libkernel/System/include/TimerSignals.hpp"
 #include "prx/libkernel/Time/include/TimedWait.hpp"
 #include <algorithm>
@@ -47,6 +48,7 @@ struct Ktimer {
     int signo = 0;
     std::int64_t sigval = 0;
     std::int64_t thread = 0;
+    ThreadSignalsPin armer;
 };
 
 static_assert(TimerMax == TimerSignalSlots);
@@ -124,6 +126,7 @@ void Fire(int id, Ktimer& timer, Nanoseconds now) {
         timer.value = 0;
         timer.interval = 0;
     }
+    if (timer.value == 0) timer.armer.Release();
 }
 
 void RunKtimers() {
@@ -187,7 +190,7 @@ int APS5_VABI ktimer_create_nid_postfix(int clock, const GuestSigevent* event, i
         std::lock_guard lock(state.lock);
         if (event == nullptr) request.value = id;
         const std::int64_t thread = request.notify == SigevThreadId ? static_cast<std::int32_t>(request.extra[0]) : 0;
-        state.timers[id] = {true, false, clock, 0, 0, request.notify, request.signo, request.value, thread};
+        state.timers[id] = {true, false, clock, 0, 0, request.notify, request.signo, request.value, thread, {}};
     }
     return 0;
 }
@@ -219,6 +222,8 @@ int APS5_VABI ktimer_settime_nid_postfix(int id, int flags, const GuestItimerspe
         timer->value = ToNanoseconds(next.it_value);
         if (armed && (flags & TimerAbstime) == 0) timer->value += ClockNow(timer->clock);
         if (timer->notify == SigevSignal) timer->thread = armer;
+        if (timer->notify == SigevSignal && armed) timer->armer.HoldCurrentThread();
+        else timer->armer.Release();
         if (timer->notify != SigevNone) NotifyKtimers(Ktimers());
     }
     if (oldValue != nullptr && !GuestCopyOut_nid_no_patch(oldValue, &previous, sizeof(previous)))

@@ -1,3 +1,4 @@
+#include "prx/libkernel/System/include/ThreadSignals.hpp"
 #include "prx/libkernel/include/LibKernelSysProviders.hpp"
 #include "prx/libkernel_sys/include/Api.hpp"
 #include "prx/libkernel/include/Api.hpp"
@@ -96,6 +97,7 @@ struct Job {
     State state = State::Queued;
     std::int64_t status = -1;
     int error = 0;
+    ThreadSignalsPin submitterSignals;
 };
 
 struct SocketQueue {
@@ -173,6 +175,7 @@ void Complete(Aio& aio, const std::shared_ptr<Job>& job, std::int64_t status, in
     job->state = State::Done;
     aio.done.push_back(job);
     Notify(*job);
+    job->submitterSignals.Release();
     aio.changed.NotifyAll();
 }
 
@@ -358,6 +361,7 @@ int Queue(GuestAiocb* user, int opcode) {
     job->signo = request.sigevent.signo;
     job->value = request.sigevent.value;
     job->submitter = scePthreadGetthreadid_nid_no_patch();
+    job->submitterSignals.HoldCurrentThread();
     job->thread = notify == SigevThreadId ? static_cast<std::int32_t>(request.sigevent.extra[0]) : job->submitter;
     job->socket = type == TypeSocket;
     aio.all.push_back(job);

@@ -80,6 +80,8 @@ struct ThreadSignals {
     std::atomic<std::uint32_t> blocked[4]{};
     std::atomic<unsigned> references{1};
     std::optional<std::int64_t> registeredThread;
+    std::size_t pins = 0;
+    bool ended = false;
     std::atomic<std::uint64_t> holds[MaxSignal + 1]{};
     std::atomic<int> raised{0};
 };
@@ -223,10 +225,10 @@ SignalThreads& Threads() {
 void RegisterSignalThread(ThreadSignals& self) {
     if (self.registeredThread || &self == &endedThreadSignals) return;
     const std::int64_t thread = scePthreadGetthreadid();
+    self.registeredThread = thread;
     auto& threads = Threads();
     std::lock_guard lock(threads.lock);
     threads.byThread[thread] = &self;
-    self.registeredThread = thread;
 }
 
 HeldThreadSignals SignalThread(std::int64_t thread) {
@@ -1155,6 +1157,7 @@ bool SendTimerSignal(const TimerSignal& signal, std::int64_t missed) {
     KqueueSignalSent(signal.guest);
     if (IgnoredOnSend(signal.guest, action)) return true;
     const auto target = SignalThread(signal.thread);
+    if (target == nullptr && signal.directed && !LiveGuestThreadExists(signal.thread)) return false;
     if (target != nullptr && SignalBlocked(*target, signal.guest)) {
         QueueTimerSignal(signal);
         std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -1221,9 +1224,32 @@ void EndThreadSignals() {
     if (ended->registeredThread) {
         auto& threads = Threads();
         std::lock_guard lock(threads.lock);
+        if (ended->pins != 0) {
+            ended->ended = true;
+            return;
+        }
         threads.byThread.erase(*ended->registeredThread);
     }
     HeldThreadSignals released(ended);
+}
+
+extern "C" std::int64_t PinThreadSignals_nid_no_patch() {
+    auto& self = CurrentSignals();
+    RegisterSignalThread(self);
+    auto& threads = Threads();
+    std::lock_guard lock(threads.lock);
+    ++self.pins;
+    return self.registeredThread.value_or(scePthreadGetthreadid());
+}
+
+extern "C" void UnpinThreadSignals_nid_no_patch(std::int64_t thread) {
+    HeldThreadSignals released;
+    auto& threads = Threads();
+    std::lock_guard lock(threads.lock);
+    const auto found = threads.byThread.find(thread);
+    if (found == threads.byThread.end() || --found->second->pins != 0 || !found->second->ended) return;
+    released.reset(found->second);
+    threads.byThread.erase(found);
 }
 
 extern "C" std::size_t ThreadSignalsForTests_nid_no_patch() {
@@ -1239,6 +1265,7 @@ extern "C" int SendValueSignal_nid_no_patch(int guest, std::int32_t code, std::i
     KqueueSignalSent(guest);
     if (IgnoredOnSend(guest, action)) return SignalSendDone;
     const auto target = SignalThread(thread);
+    if (target == nullptr && directed && !LiveGuestThreadExists(thread)) return SignalSendNoThread;
     if (target == nullptr || !SignalBlocked(*target, guest)) return SignalSendUnblocked;
     const std::uint64_t queued = QueueValueSignal(guest, code, value);
     std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -1288,6 +1315,7 @@ namespace {
 int ChangeBlockedMask(int how, const GuestSignalSet* set, GuestSignalSet* previousSet, bool releaseHolds, bool* caught = nullptr, GuestSignalSet* guestPrevious = nullptr) {
     if (set != nullptr && (how < 1 || how > 3)) { *__error_nid_postfix() = 22; return -1; }
     auto& self = CurrentSignals();
+    if (&self == &endedThreadSignals) set = nullptr;
     if (set != nullptr) RegisterSignalThread(self);
     {
         std::lock_guard lock(registration);
