@@ -1049,10 +1049,21 @@ bool GuestArenaRecoverWrite_nid_no_patch(EXCEPTION_POINTERS* exception) {
     return true;
 }
 
+namespace {
+
+void RestoreGuardPage(std::uintptr_t address) {
+    MEMORY_BASIC_INFORMATION memory{};
+    if (VirtualQuery(reinterpret_cast<const void*>(address), &memory, sizeof(memory)) != sizeof(memory) || memory.State != MEM_COMMIT) return;
+    DWORD previous = 0;
+    static_cast<void>(VirtualProtect(reinterpret_cast<void*>(address), 1, memory.Protect | PAGE_GUARD, &previous));
+}
+
+}
+
 bool GuestArenaRecoverRead_nid_no_patch(EXCEPTION_POINTERS* exception) {
     const auto* record = exception->ExceptionRecord;
     const auto code = record->ExceptionCode;
-    if ((code != EXCEPTION_ACCESS_VIOLATION && code != EXCEPTION_IN_PAGE_ERROR) || record->NumberParameters < 2 || record->ExceptionInformation[0] != 0) return false;
+    if ((code != EXCEPTION_ACCESS_VIOLATION && code != EXCEPTION_IN_PAGE_ERROR && code != EXCEPTION_GUARD_PAGE) || record->NumberParameters < 2 || record->ExceptionInformation[0] != 0) return false;
     auto* context = exception->ContextRecord;
     const auto at = reinterpret_cast<const char*>(context->Rip);
     const bool avx2 = at == GuardedCopyAvx2Load || at == GuardedCopyAvx2HighLoad || at == GuardedCompareAvx2Load || at == GuardedCompareAvx2HighLoad;
@@ -1065,6 +1076,7 @@ bool GuestArenaRecoverRead_nid_no_patch(EXCEPTION_POINTERS* exception) {
         (GuestArenaHandleRead_nid_postfix(address) || (resolveGuardedReadTraps && GuestWriteWatch::GuestWriteWatchHandleFault_nid_postfix(address, false)))) {
         return true;
     }
+    if (code == EXCEPTION_GUARD_PAGE) RestoreGuardPage(address);
     context->Rip = reinterpret_cast<DWORD64>(avx2 ? GuardedReadFailedAvx2 : GuardedReadFailed);
     return true;
 }
