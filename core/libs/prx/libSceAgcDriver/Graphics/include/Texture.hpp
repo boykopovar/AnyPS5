@@ -973,6 +973,9 @@ private:
     // false when the alias's memory is not tracked.
     bool aliasStamps(const StorageTexture& alias, std::uint32_t shift, std::span<std::uint8_t> stamped) const;
     std::optional<DccKeys> clearHandOver();
+    static bool handOverSourcesOk(const GuestTextureResource& descriptor, std::uint64_t guestBytes, std::span<const std::shared_ptr<StorageTexture>> others);
+    static bool flushUncoveredHandOver(const GuestTextureResource& descriptor, const SurfaceGeometry& geometry, std::span<const std::shared_ptr<StorageTexture>> others, const char* reason);
+    void recordHandedOver(std::span<const std::shared_ptr<StorageTexture>> sources);
     void supersedeHandedOver(std::uint32_t first, std::uint32_t count);
     // The pending images FlushPending(address, bytes) would store (not the one a Refresh validates,
     // a pending unit inside the range), kept alive across the caller's use.

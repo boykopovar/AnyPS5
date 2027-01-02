@@ -780,18 +780,22 @@ void LayerBorrowFallback(AgcDriver::VulkanDevice& device, std::uint8_t* texels, 
     AgcDriver::Graphics::ClearCachedTextures(device.Device());
 }
 
-AgcDriver::Graphics::ColorTarget DecodeTall(std::uint64_t address, std::uint32_t height, std::uint32_t swizzleMode = TileR64KBX, std::uint32_t width = Side) {
+AgcDriver::Graphics::ColorTarget DecodeTall(std::uint64_t address, std::uint32_t height, std::uint32_t swizzleMode = TileR64KBX, std::uint32_t width = Side, std::uint64_t dccAddress = 0) {
     AgcDriver::Registers cx;
     cx[0x318] = static_cast<std::uint32_t>(address >> 8u);
     cx[0x31b] = 0;
-    cx[0x31c] = Color32FloatInfo;
+    cx[0x31c] = Color32FloatInfo | (dccAddress != 0 ? 0x10000000u : 0u);
     cx[0x31d] = 0;
+    if (dccAddress != 0) {
+        cx[0x325] = static_cast<std::uint32_t>(dccAddress >> 8u);
+        cx[0x3a8] = static_cast<std::uint32_t>(dccAddress >> 40u);
+    }
     cx[0x3b0] = ((width - 1u) << 14u) | (height - 1u);
     cx[0x3b8] = (TiledAttrib3 & ~(0x1fu << 14u)) | (swizzleMode << 14u);
     cx[0x390] = static_cast<std::uint32_t>(address >> 40u);
     const auto color = AgcDriver::Graphics::DecodeColorBuffer(cx, 0);
     const auto bytes = swizzleMode == TileR64KBX ? ((std::size_t{width} + Side - 1u) / Side) * ((std::size_t{height} + Side - 1u) / Side) * LayerBytes : std::size_t{height} * width * 4u;
-    Require(color.format == VK_FORMAT_R32_SFLOAT && color.bytes == bytes && color.address == address && color.arrayAddress == 0, "the tall color view did not decode as a " + std::to_string(width) + "x" + std::to_string(height) + " R32 image");
+    Require(color.format == VK_FORMAT_R32_SFLOAT && color.bytes == bytes && color.address == address && color.arrayAddress == 0 && color.dccAddress == dccAddress, "the tall color view did not decode as a " + std::to_string(width) + "x" + std::to_string(height) + " R32 image");
     return color;
 }
 
@@ -994,6 +998,125 @@ void TallerBorrowPaddedTileRow(AgcDriver::VulkanDevice& device, std::uint32_t wi
             Require(!blocks[unit], name + ": unit " + std::to_string(unit) + " stayed pending although borrowing was off" + state);
         }
     }
+    AgcDriver::Graphics::ClearCachedTextures(device.Device());
+}
+
+void ClearHandOverPadding(AgcDriver::VulkanDevice& device, std::uint32_t tallWidth, std::uint32_t tallRows, std::uint32_t shortWidth, std::uint32_t shortRows, std::uint32_t drawWidth, bool refreshPath, const std::string& name) {
+    const std::uint32_t blocksPerRow = tallWidth / Side;
+    const std::uint32_t tallUnits = (tallRows / Side) * blocksPerRow;
+    const std::size_t tallBytes = std::size_t{tallUnits} * LayerBytes;
+    const std::size_t totalBytes = tallBytes + LayerBytes;
+    GuestBlock block(totalBytes, 0, true, totalBytes);
+    auto* texels = block.Data();
+    const auto surface = AddressOf(texels);
+    const auto dcc = surface + tallBytes;
+    const auto bits = [](float value) { return std::bit_cast<std::uint32_t>(value); };
+    auto* words = reinterpret_cast<std::uint32_t*>(texels);
+    const auto inGuest = [&](float value, std::size_t from, std::size_t to) { return std::count(words + from / 4u, words + to / 4u, bits(value)); };
+    std::uint32_t coveredUnits = 0;
+    for (std::uint32_t unit = 0; unit < tallUnits; ++unit) {
+        const std::uint32_t x0 = (unit % blocksPerRow) * Side;
+        const std::uint32_t y0 = (unit / blocksPerRow) * Side;
+        const std::uint32_t covX = shortWidth <= x0 ? 0u : std::min(Side, shortWidth - x0);
+        const std::uint32_t covY = shortRows <= y0 ? 0u : std::min(Side, shortRows - y0);
+        if (covX == Side && covY == Side) ++coveredUnits;
+    }
+    std::fill_n(words, tallBytes / 4u, Initial);
+    std::memset(texels + tallBytes, 0, LayerBytes);
+    AgcDriver::GuestMemory::CollectWrites(surface, totalBytes);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    const auto tall = DecodeTall(surface, tallRows, TileR64KBX, tallWidth);
+    const auto low = DecodeTall(surface, shortRows, TileR64KBX, shortWidth, dcc);
+    DrawTarget(device, tall, tallWidth, drawWidth, Drawn, true, tallRows);
+    StorageTexture::FlushPending(surface, tallBytes, nullptr, "test");
+    device.WaitIdle();
+    AgcDriver::GuestMemory::CollectWrites(surface, totalBytes);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    Require(inGuest(Drawn, 0, tallBytes) == static_cast<std::ptrdiff_t>(drawWidth) * tallRows, name + ": the first draw into the tall image was not stored");
+    if (refreshPath) static_cast<void>(AgcDriver::Graphics::CachedStorageSurface(context, AgcDriver::Graphics::SurfaceForTarget(low)));
+    DrawTarget(device, tall, tallWidth, drawWidth, 0.5f, false, tallRows);
+    const auto found = StorageTexture::FindPending(surface, tallBytes);
+    const bool imported = AgcDriver::Graphics::HostImportCovers(context, surface, totalBytes);
+    const bool watched = AgcDriver::GuestMemory::Watched(surface, totalBytes);
+    const bool ownImage = found != nullptr && found->Descriptor().dimension == TextureDimension::k2D && found->Descriptor().baseAddress == surface && found->Descriptor().width == tallWidth && found->Descriptor().height == tallRows && found->BlockUnits();
+    Require(ownImage || !imported || !watched, name + ": the second draw did not render into the tall image");
+    const bool handOver = ownImage && std::getenv("APS5_NO_CLEAR_HAND_OVER") == nullptr && imported && watched;
+    const auto clearBefore = StorageTexture::ClearHandOvers();
+    const auto creationBefore = StorageTexture::CreationHandOvers();
+    const auto supersededBefore = StorageTexture::HandedOverSuperseded();
+    DrawTarget(device, low, shortWidth, std::min(drawWidth, shortWidth), 0.75f, true, shortRows);
+    const auto clearDelta = StorageTexture::ClearHandOvers() - clearBefore;
+    const auto creationDelta = StorageTexture::CreationHandOvers() - creationBefore;
+    const auto supersededDelta = StorageTexture::HandedOverSuperseded() - supersededBefore;
+    StorageTexture::FlushPending(surface, tallBytes, nullptr, "test");
+    device.WaitIdle();
+    for (std::uint32_t unit = 0; unit < tallUnits; ++unit) {
+        const std::size_t from = std::size_t{unit} * LayerBytes;
+        const std::size_t to = from + LayerBytes;
+        const std::uint32_t x0 = (unit % blocksPerRow) * Side;
+        const std::uint32_t y0 = (unit / blocksPerRow) * Side;
+        const auto tallCols = static_cast<std::ptrdiff_t>(drawWidth <= x0 ? 0u : std::min(Side, drawWidth - x0));
+        const auto shortCols = static_cast<std::ptrdiff_t>(shortWidth <= x0 ? 0u : std::min(Side, shortWidth - x0));
+        const auto shortDrawCols = std::min(tallCols, shortCols);
+        const auto shortRowsInUnit = static_cast<std::ptrdiff_t>(shortRows <= y0 ? 0u : std::min(Side, shortRows - y0));
+        const std::ptrdiff_t expectShort = shortDrawCols * shortRowsInUnit;
+        const std::ptrdiff_t expectTall = tallCols * Side - expectShort;
+        const auto gotShort = inGuest(0.75f, from, to);
+        const auto gotTall = inGuest(0.5f, from, to);
+        const auto gotStale = inGuest(Drawn, from, to);
+        const auto counts = " (unit " + std::to_string(unit) + ": " + std::to_string(gotShort) + " short, " + std::to_string(gotTall) + " tall, " + std::to_string(gotStale) + " stale; expected " + std::to_string(expectShort) + " short, " + std::to_string(expectTall) + " tall, 0 stale)";
+        Require(gotShort == expectShort && gotTall == expectTall && gotStale == 0, name + ": the tall image's texels in the cleared image's uncovered tile padding were lost" + counts);
+    }
+    const auto deltas = " (clear hand-overs +" + std::to_string(clearDelta) + ", creation hand-overs +" + std::to_string(creationDelta) + ", superseded +" + std::to_string(supersededDelta) + ")";
+    std::printf("%s:%s\n", name.c_str(), deltas.c_str());
+    if (handOver) {
+        const std::uint64_t expectedClear = coveredUnits != 0 && refreshPath ? 1u : 0u;
+        const std::uint64_t expectedCreation = coveredUnits != 0 && !refreshPath ? 1u : 0u;
+        Require(clearDelta == expectedClear && creationDelta == expectedCreation && supersededDelta == coveredUnits, name + ": clear-key hand-over did not hand over only the whole-covered units" + deltas);
+    }
+    AgcDriver::Graphics::ClearCachedTextures(device.Device());
+}
+
+void ClearHandOverSameShape(AgcDriver::VulkanDevice& device, std::uint32_t rows, bool oneLayerArray, const std::string& name) {
+    const std::size_t units = (rows + Side - 1u) / Side;
+    const std::size_t imageBytes = units * LayerBytes;
+    const std::size_t totalBytes = imageBytes + LayerBytes;
+    GuestBlock block(totalBytes, 0, true, totalBytes);
+    auto* texels = block.Data();
+    const auto surface = AddressOf(texels);
+    auto* words = reinterpret_cast<std::uint32_t*>(texels);
+    const auto inGuest = [&](float value) { return std::count(words, words + imageBytes / 4u, std::bit_cast<std::uint32_t>(value)); };
+    std::fill_n(words, imageBytes / 4u, Initial);
+    std::memset(texels + imageBytes, 0, LayerBytes);
+    AgcDriver::GuestMemory::CollectWrites(surface, totalBytes);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    const auto plain = DecodeTall(surface, rows, TileR64KBX, Side);
+    const auto compressed = DecodeTall(surface, rows, TileR64KBX, Side, surface + imageBytes);
+    DrawTarget(device, plain, Side, Side, Drawn, true, rows);
+    const auto found = StorageTexture::FindPending(surface, imageBytes);
+    const bool handOver = found != nullptr && found->BlockUnits() && std::getenv("APS5_NO_CLEAR_HAND_OVER") == nullptr && AgcDriver::Graphics::HostImportCovers(context, surface, totalBytes) && AgcDriver::GuestMemory::Watched(surface, totalBytes);
+    const auto before = StorageTexture::ClearHandOvers() + StorageTexture::CreationHandOvers();
+    const auto supersededBefore = StorageTexture::HandedOverSuperseded();
+    if (oneLayerArray) {
+        auto array = AgcDriver::Graphics::SurfaceForTarget(compressed);
+        array.dimension = TextureDimension::k2DArray;
+        static_cast<void>(AgcDriver::Graphics::CachedStorageSurface(context, array));
+        device.WaitIdle();
+        if (handOver) Require(inGuest(Drawn) == 0, name + ": the other image's results were stored although it has the same texels");
+    }
+    DrawTarget(device, compressed, Side, Side, 0.75f, true, rows);
+    const auto handed = StorageTexture::ClearHandOvers() + StorageTexture::CreationHandOvers() - before;
+    const auto superseded = StorageTexture::HandedOverSuperseded() - supersededBefore;
+    StorageTexture::FlushPending(surface, imageBytes, nullptr, "test");
+    device.WaitIdle();
+    const auto counts = " (hand-overs +" + std::to_string(handed) + ", superseded +" + std::to_string(superseded) + " of " + std::to_string(units) + ")";
+    std::printf("%s:%s\n", name.c_str(), counts.c_str());
+    Require(inGuest(0.75f) == static_cast<std::ptrdiff_t>(Side) * rows && inGuest(Drawn) == 0, name + ": the second image's draw is not what guest memory holds" + counts);
+    if (handOver) Require(handed != 0u && superseded == units, name + ": a unit with padding was stored although the other image has no texel there" + counts);
     AgcDriver::Graphics::ClearCachedTextures(device.Device());
 }
 
@@ -1261,6 +1384,19 @@ int main(int argc, char** argv) {
             ShorterBorrow(*device, block.Data(), TileR64KBX, 2u * Side, Side, "shorter borrow");
             ShorterBorrow(*device, block.Data(), static_cast<std::uint32_t>(AgcDriver::Graphics::ColorTileMode::D4KBX), 3u * Side, Side + Side / 4u, "shorter borrow over a partial block");
             std::puts("taller alias borrow tests passed");
+            return 0;
+        }
+        if (argc > 1 && std::strcmp(argv[1], "--clear-hand-over-padding") == 0) {
+            const WatchedImports watched(AgcDriver::VulkanDeviceTestAccess::ContextOf(*device));
+            for (const bool refreshPath : {true, false}) {
+                const std::string path = refreshPath ? "refresh" : "creation";
+                ClearHandOverPadding(*device, Side, 2u * Side, Side, Side / 2u, ScissorWidth, refreshPath, "clear hand-over padding (" + path + ", 128x64 over 128x256)");
+                ClearHandOverPadding(*device, 2u * Side, 3u * Side, 2u * Side, Side + Side / 2u, 2u * Side, refreshPath, "clear hand-over padding (" + path + ", 256x192 over 256x384)");
+                ClearHandOverPadding(*device, 2u * Side, 2u * Side, 200u, 2u * Side, 2u * Side, refreshPath, "clear hand-over padding (" + path + ", 200x256 over 256x256)");
+            }
+            ClearHandOverSameShape(*device, Side + Side / 2u, false, "clear hand-over between two images of one shape with a padded last tile row");
+            ClearHandOverSameShape(*device, Side + Side / 2u, true, "clear hand-over to an array of one layer with a padded last tile row");
+            std::puts("clear-key hand-over padding tests passed");
             return 0;
         }
         if (argc > 1 && std::strcmp(argv[1], "--volume-from-layers") == 0) {
