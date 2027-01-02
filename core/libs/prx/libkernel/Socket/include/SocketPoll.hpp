@@ -4,6 +4,9 @@
 #include <cstdint>
 #include <memory>
 #include <vector>
+#ifdef _WIN32
+#include "prx/libkernel/Equeue/include/ArrivalCount.hpp"
+#endif
 
 namespace KernelSocketPoll {
 constexpr short Readable = 0x1;
@@ -39,6 +42,11 @@ struct Forwards {
 struct NativeOwner {
     int (*transfer)(NativeOwner* owner, bool send, void* buffer, int length) = nullptr;
     std::atomic<unsigned> shutdownFlags{0};
+#ifdef _WIN32
+    mutable ArrivalCount arrivals;
+    mutable std::atomic<std::uint64_t> unsizedReceives{0};
+    mutable std::atomic<std::uint64_t> refusedSends{0};
+#endif
 };
 constexpr unsigned ReceiveShut = 1;
 constexpr unsigned SendShut = 2;

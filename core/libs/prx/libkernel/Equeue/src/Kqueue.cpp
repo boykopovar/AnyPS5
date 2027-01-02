@@ -401,11 +401,6 @@ int AddDescriptorKnote(const KernelEqueueRef& queue, KernelEvent& change, std::u
     }
     const auto lowWater = DescriptorLowWater(change);
     if ((flags & EV_CLEAR) != 0) {
-#ifdef _WIN32
-        if (socket && !GuestSockets::IsOpen(descriptor)) {
-            NotImplemented_nid_no_patch("kevent: EV_CLEAR on a libSceNet socket on Windows");
-        }
-#endif
         RejectEdgeWriteMark(change, lowWater);
     }
     auto event = EqueueDescriptorEvent(descriptor, change.filter, flags, change.udata);
