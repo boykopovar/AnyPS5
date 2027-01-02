@@ -105,6 +105,21 @@ KernelEqueueRef FindKqueue(int descriptor) {
     return found != Kqueues().queues.end() ? found->second : KernelEqueueRef{};
 }
 
+std::vector<KernelEqueueRef> RegisteredQueues() {
+    std::vector<KernelEqueueRef> queues;
+    for (const auto& [kqueueDescriptor, queue] : Kqueues().queues) {
+        if (std::find(queues.begin(), queues.end(), queue) == queues.end()) {
+            queues.push_back(queue);
+        }
+    }
+    return queues;
+}
+
+std::vector<KernelEqueueRef> AllKqueues() {
+    std::lock_guard lock(Kqueues().mutex);
+    return RegisteredQueues();
+}
+
 int ReserveDescriptor() {
 #ifdef _WIN32
     return ::_open("NUL", _O_RDONLY | _O_BINARY);
@@ -150,7 +165,8 @@ int DescriptorFilterError(int kqueueDescriptor, std::uintptr_t ident) {
     if (!DescriptorIsOpen_nid_no_patch(descriptor)) {
         return GUEST_EBADF;
     }
-    return descriptor == kqueueDescriptor ? GUEST_EINVAL : 0;
+    const auto watched = FindKqueue(descriptor);
+    return watched && watched == FindKqueue(kqueueDescriptor) ? GUEST_EINVAL : 0;
 }
 
 bool MeasuredProcdescDescriptor(int descriptor) {
@@ -755,6 +771,12 @@ void RegisterKqueueDescriptor(int descriptor, KernelEqueueRef queue) {
     Kqueues().queues[descriptor] = std::move(queue);
 }
 
+void DuplicateKqueueDescriptor(int from, int to) {
+    if (auto queue = FindKqueue(from)) {
+        RegisterKqueueDescriptor(to, std::move(queue));
+    }
+}
+
 KernelEqueueRef FindKqueueDescriptor(int descriptor) {
     return FindKqueue(descriptor);
 }
@@ -775,11 +797,9 @@ void KqueueDescriptorClosed(int descriptor) {
             closed = std::move(found->second);
             Kqueues().queues.erase(found);
         }
-        for (const auto& [kqueueDescriptor, queue] : Kqueues().queues) {
-            queues.push_back(queue);
-        }
+        queues = RegisteredQueues();
     }
-    if (closed) {
+    if (closed && std::find(queues.begin(), queues.end(), closed) == queues.end()) {
         closed->Close();
     }
     for (const auto& queue : queues) {
@@ -788,28 +808,12 @@ void KqueueDescriptorClosed(int descriptor) {
 }
 
 void KqueueSignalSent(int guest) {
-    std::vector<KernelEqueueRef> queues;
-    {
-        std::lock_guard lock(Kqueues().mutex);
-        for (const auto& [kqueueDescriptor, queue] : Kqueues().queues) {
-            queues.push_back(queue);
-        }
-    }
-    for (const auto& queue : queues) {
+    for (const auto& queue : AllKqueues()) {
         queue->EditEvent(static_cast<std::uintptr_t>(guest), EVFILT_SIGNAL, [](KernelEqueueEvent& event) {
             ++event.event.data;
             event.triggered = true;
         });
     }
-}
-
-static std::vector<KernelEqueueRef> AllKqueues() {
-    std::vector<KernelEqueueRef> queues;
-    std::lock_guard lock(Kqueues().mutex);
-    for (const auto& [kqueueDescriptor, queue] : Kqueues().queues) {
-        queues.push_back(queue);
-    }
-    return queues;
 }
 
 static bool AioKnoteOf(const KernelEqueueEvent& event, std::uint64_t token) {
@@ -874,14 +878,7 @@ void KqueueAioFree_nid_no_patch(std::uintptr_t ident, std::uint64_t token) {
 }
 
 void KqueueDescriptorReadShut(int descriptor) {
-    std::vector<KernelEqueueRef> queues;
-    {
-        std::lock_guard lock(Kqueues().mutex);
-        for (const auto& [kqueueDescriptor, queue] : Kqueues().queues) {
-            queues.push_back(queue);
-        }
-    }
-    for (const auto& queue : queues) {
+    for (const auto& queue : AllKqueues()) {
         queue->WakeReadWaiters(static_cast<std::uintptr_t>(descriptor));
     }
 }
