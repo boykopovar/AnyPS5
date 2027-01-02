@@ -98,6 +98,10 @@ struct LoadedPage {
     String encoding;
     OriginSettings originSettings;
     bool isHttpEquivEnabled{true};
+    std::vector<std::string> secureSchemes{};
+    String contentLanguage{};
+    bool hasContentSecurityPolicy{};
+    std::string lastModified{};
 };
 
 struct ParserEnvironment {
@@ -105,14 +109,19 @@ struct ParserEnvironment {
     bool isScriptingEnabled{false};
     std::string caller;
     std::optional<LoadedPage> page{};
+    WebCoreAbi::Settings* settings{};
     std::function<void(const Document& document)> willRemoveBody{};
 };
+
+enum class InsecureContent : std::uint8_t { None, ShownBeforeTitle, ShownAfterTitle };
 
 struct UnsupportedState {
     bool hasContentSecurityPolicy{};
     bool isBaseUrlUnknown{};
     bool isOriginUnknown{};
     bool hasWheelEventHandler{};
+    bool hasUncertainFormAction{};
+    InsecureContent insecureContent{};
 };
 
 NodeType TypeOf(const Node& node);
@@ -210,6 +219,7 @@ Element* ElementById(const TreeScope& scope, const StringImpl& id);
 Element* ElementByName(const TreeScope& scope, const StringImpl& name);
 
 String TextContent(const Node& node, bool convertBreaksToNewlines);
+String ChildTextContent(const ContainerNode& parent);
 std::u16string UnitsOf(const StringImpl* string);
 
 }

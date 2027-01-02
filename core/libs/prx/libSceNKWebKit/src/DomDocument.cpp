@@ -123,6 +123,7 @@
 #include "prx/libSceNKWebKit/src/GuardVirtualTable.hpp"
 #include "prx/libSceNKWebKit/src/SecurityOriginView.hpp"
 #include "prx/libSceNKWebKit/src/UserGestureIndicatorAbi.hpp"
+#include "prx/libSceNKWebKit/src/WebCoreSettings.hpp"
 #include "prx/libSceNKWebKit/src/WtfAtomString.hpp"
 
 #include <algorithm>
@@ -187,14 +188,16 @@ bool IsEmpty(const WtfAbi::URL& url) {
     return !url.impl || !url.impl->length;
 }
 
-bool IsValid(const WtfAbi::URL& url) {
-    return (url.bits & 1) != 0;
-}
-
 OwnedUrl ParseUrl(const WtfAbi::URL& base, const String& relative, const void* queryEncoding = nullptr) {
     OwnedUrl result;
     _ZN3WTF3URLC2ERKS0_RKNS_6StringEPKNS_15URLTextEncodingE(&result, &base, &relative, queryEncoding);
     return result;
+}
+
+const void* UrlEncodingOf(const Document& document) {
+    if (document.decoder) NotImplemented_nid_no_patch("WebCore::TextResourceDecoder::encodingForURLParsing");
+    const LoadedPage* page = LoadedPageOf(document);
+    return page ? QueryEncodingOf(UnitsOf(page->encoding.impl)) : nullptr;
 }
 
 bool IsBaseUrlSchemeAllowed(const WtfAbi::URL& url) {
@@ -228,6 +231,7 @@ void InitializeSecurityContext(Document& document) {
     document.cookieURL = page ? CopyOf(document.url) : ParseUrl(WtfAbi::URL{}, String(WtfAbi::EmptyStringImpl()));
     const bool isBlob = page && _ZNK3WTF3URL10protocolIsEPKc(&document.url, "blob");
     UnsupportedStateOf(document).isOriginUnknown = isBlob;
+    UnsupportedStateOf(document).hasContentSecurityPolicy = page && page->hasContentSecurityPolicy;
     auto origin = page && !isBlob ? _ZN7WebCore14SecurityOrigin6createERKN3WTF3URLE(&document.url) : _ZN7WebCore14SecurityOrigin12createUniqueEv();
     if (page) ApplySettings(*origin.m_ptr, page->originSettings);
     document.context.securityOriginPolicy = new (_ZN3WTF10fastMallocEm(sizeof(SecurityOriginPolicy))) SecurityOriginPolicy{1, std::exchange(origin.m_ptr, nullptr)};
@@ -297,7 +301,7 @@ Document& TopDocumentOf(const Document& document) {
 Document& EnsureTemplateDocument(Document& document) {
     if (document.templateDocumentHost && document.templateDocumentHost->ptr) return document;
     if (document.templateDocument) return *document.templateDocument;
-    Document& templateDocument = *CreateDocument(IsHtmlDocument(document), {false, false, {}}, _ZN3WTF13aboutBlankURLEv()).Leak();
+    Document& templateDocument = *CreateDocument(IsHtmlDocument(document), {false, false, {}, {}, document.settings}, _ZN3WTF13aboutBlankURLEv()).Leak();
     document.templateDocument = &templateDocument;
     Node* contextDocument = document.contextDocument ? static_cast<Node*>(document.contextDocument->ptr) : nullptr;
     templateDocument.contextDocument = CreateWeakPointer(contextDocument ? *contextDocument : document);
@@ -319,11 +323,13 @@ void InitializeDocument(Document& document, const WtfAbi::URL& url, std::uint16_
     AllDocumentsMap().Add(document.context.identifier).entry->document = &document;
     if (!IsEmpty(url)) SetDocumentUrl(document, url);
     InitializeSecurityContext(document);
+    if (const LoadedPage* page = LoadedPageOf(document)) document.contentLanguage = page->contentLanguage;
 }
 
 void DestroyDocumentMembers(Document& document) {
     DocumentsMap& documents = AllDocumentsMap();
     documents.Remove(documents.Find(document.context.identifier));
+    document.ranges.Destroy();
     if (document.templateDocument) ReleaseWeakImpl(std::exchange(document.templateDocument->templateDocumentHost, nullptr));
     ReleaseConsoleMessageListener(std::exchange(document.consoleMessageListener, nullptr));
     ReleaseWeakImpl(std::exchange(document.templateDocumentHost, nullptr));
@@ -331,6 +337,7 @@ void DestroyDocumentMembers(Document& document) {
     DestroySvgExtensions(std::exchange(document.svgExtensions, nullptr));
     ReleaseWeakImpl(std::exchange(document.contextDocument, nullptr));
     ReleasePolicy(std::exchange(document.context.securityOriginPolicy, nullptr));
+    WebCoreAbi::SettingsHandle(std::exchange(document.settings, nullptr)).reset();
 }
 
 void SetDocumentUrl(Document& document, const WtfAbi::URL& url) {
@@ -364,10 +371,14 @@ void SetBaseElementUrl(Document& document, const String& href) {
 OwnedUrl CompleteUrl(const Document& document, const String& url, bool isUtf8Forced) {
     if (!url.impl) return OwnedUrl();
     RequireNoFrame(document, "WebCore::Document::parentDocument");
-    if (document.decoder && !isUtf8Forced) NotImplemented_nid_no_patch("WebCore::TextResourceDecoder::encodingForURLParsing");
+    const void* encoding = isUtf8Forced ? nullptr : UrlEncodingOf(document);
     if (UnsupportedStateOf(document).isBaseUrlUnknown) NotImplemented_nid_no_patch("WebCore::ContentSecurityPolicy::allowBaseURI");
-    const LoadedPage* page = isUtf8Forced ? nullptr : LoadedPageOf(document);
-    return ParseUrl(document.baseURL, url, page ? QueryEncodingOf(UnitsOf(page->encoding.impl)) : nullptr);
+    return ParseUrl(document.baseURL, url, encoding);
+}
+
+OwnedUrl CompleteFallbackUrl(const Document& document, const String& url) {
+    RequireNoFrame(document, "WebCore::Document::fallbackBaseURL");
+    return ParseUrl(ParseUrl(WtfAbi::URL{}, document.documentURI), url, UrlEncodingOf(document));
 }
 
 SecurityOrigin& SecurityOriginOf(const Document& document) {

@@ -403,10 +403,11 @@ int APS5_VABI sceAudioOut2PortGetState(AudioOut2PortHandle port, AudioOut2PortSt
 
 int APS5_VABI sceAudioOut2PortSetAttributes(AudioOut2PortHandle port, const AudioOut2Attribute* attributes, uint32_t num) try {
     const AudioOutCall call;
+    constexpr int ErrorInvalidParam = static_cast<int>(0x80268001);
+    if (num == 0 || attributes == nullptr) return ErrorInvalidParam;
     std::lock_guard lock(g_portsLock);
     auto* entry = FromHandle(port);
     if (!entry) return SCE_AUDIO_OUT2_ERROR_INVALID_HANDLE;
-    if (!attributes && num != 0) return SCE_AUDIO_OUT2_ERROR_INVALID_ARGUMENT;
     for (uint32_t index = 0; index < num; index++) {
         AudioOut2Attribute attribute{};
         if (!ReadGuestPortBytes(&attribute, attributes + index, sizeof(attribute))) return SCE_AUDIO_OUT2_ERROR_INVALID_ARGUMENT;

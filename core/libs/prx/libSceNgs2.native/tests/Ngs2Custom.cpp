@@ -894,6 +894,14 @@ static Ngs2CustomSamplerRackOption LegacySamplerRackOption(const Ngs2CustomModul
     return rack;
 }
 
+static std::int32_t APS5_VABI ReplaceSamplerUserFx(Ngs2UserFxProcessContext* context) {
+    const auto id = static_cast<std::uint32_t>(context->user_data1);
+    const Ngs2CustomVoiceUserFxParam replacement{{}, ProcessLegacy, context->user_data2, 123, 456};
+    Require(!ControlThrows<std::runtime_error>(context->user_data0, id, replacement));
+    Require(ControlResult(context->user_data0, id + 1, replacement) == SCE_NGS2_ERROR_INVALID_PARAM_ID);
+    return SCE_NGS2_OK;
+}
+
 static void TestCustomSamplerLegacyUserFx(std::uint32_t moduleIndex) {
     const auto system = CreateSystem();
     const auto master = Mastering(system, 2);
@@ -916,13 +924,25 @@ static void TestCustomSamplerLegacyUserFx(std::uint32_t moduleIndex) {
 
     LegacyUserFxState state{};
     const auto param = Ngs2CustomVoiceUserFxParam{{}, ProcessLegacy, reinterpret_cast<std::uintptr_t>(&state), 123, 456};
-    Control(voice, SCE_NGS2_CUSTOM_VOICE_PARAM_USER_FX | (moduleIndex + FIRST_SAMPLER_POSITION), param);
+    const auto id = SCE_NGS2_CUSTOM_VOICE_PARAM_USER_FX | (moduleIndex + FIRST_SAMPLER_POSITION);
+    Control(voice, id, param);
     auto out = Render(system);
     Require(state.calls == 1 && state.flags == 3);
     for (std::uint32_t i = 0; i < Grain; i++) Require(out[i * 2] == 0.25f && out[i * 2 + 1] == 0.5f);
     out = Render(system);
     Require(state.calls == 2 && state.flags == 0);
     for (std::uint32_t i = 0; i < Grain; i++) Require(out[i * 2] == 0.25f && out[i * 2 + 1] == 0.5f);
+
+    LegacyUserFxState next{};
+    next.val0 = 0.125f;
+    next.val1 = 0.75f;
+    Control(voice, id, Ngs2CustomVoiceUserFxParam{{}, ReplaceSamplerUserFx, voice, id, reinterpret_cast<std::uintptr_t>(&next)});
+    out = Render(system);
+    Require(next.calls == 0);
+    for (float sample : out) Require(sample == 0.5f);
+    out = Render(system);
+    Require(next.calls == 1 && next.flags == 2);
+    for (std::uint32_t i = 0; i < Grain; i++) Require(out[i * 2] == next.val0 && out[i * 2 + 1] == next.val1);
 
     Ngs2CustomVoiceUserFxParam invalid{};
     invalid.header = {sizeof(invalid), 0, SCE_NGS2_CUSTOM_VOICE_PARAM_USER_FX | (moduleIndex + FIRST_SAMPLER_POSITION + 1)};

@@ -3109,5 +3109,14 @@ class StalePrxInventoryTests(unittest.TestCase):
             self.assertEqual(package_release.stale_prx_files([path], {path.name}), [])
 
 
+class WindowsImportLibraryNameTests(unittest.TestCase):
+    def test_refuses_case_insensitive_archive_name_collisions(self):
+        with self.assertRaisesRegex(RuntimeError, r"Sample\.a and sample\.a"):
+            package_release.validate_windows_import_library_names(("Sample.a", "sample.a"))
+
+    def test_accepts_distinct_archive_names_and_exact_repeats(self):
+        package_release.validate_windows_import_library_names(("lib/a.a", "lib/b.a", "lib/a.a"))
+
+
 if __name__ == "__main__":
     unittest.main()

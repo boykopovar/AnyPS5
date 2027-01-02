@@ -642,7 +642,7 @@ void Ngs2DetachPendingPatches(Ngs2Voice& voice, const Ngs2Rack& rack) {
 
 static Ngs2ParamControl CopyParam(const Ngs2VoiceParamHeader& param) {
     const auto* bytes = reinterpret_cast<const std::uint8_t*>(&param);
-    return {{bytes, bytes + param.size}};
+    return {{bytes, bytes + std::max<std::size_t>(param.size, sizeof(Ngs2VoiceParamHeader))}};
 }
 
 static bool SetupPending(const Ngs2Voice& voice) {
@@ -887,9 +887,9 @@ static Ngs2PendingControl CaptureParamControl(Ngs2Voice& voice, const Ngs2VoiceP
         CheckFilter(voice, SamplerFilterParam(param));
         return CopyParam(param);
     }
-    if (voice.rack->rackId == SCE_NGS2_RACK_ID_CUSTOM_SUBMIXER && (param.id & ~0x1fu) == SCE_NGS2_CUSTOM_VOICE_PARAM_USER_FX) {
-        const auto index = param.id & 0x1fu;
-        if (index >= voice.customUserFx.size() || voice.rack->customModuleIds[index] != SCE_NGS2_CUSTOM_MODULE_ID_USER_FX) APS5_INVALID_ARG_EX;
+    if ((voice.rack->rackId == SCE_NGS2_RACK_ID_CUSTOM_SUBMIXER || voice.rack->rackId == SCE_NGS2_RACK_ID_CUSTOM_SAMPLER) &&
+        (param.id & ~0x1fu) == SCE_NGS2_CUSTOM_VOICE_PARAM_USER_FX) {
+        Ngs2CustomUserFxIndex(voice, param.id);
         return ParamAs<Ngs2CustomVoiceUserFxParam>(param);
     }
     if ((param.id & ~0x1fu) == SCE_NGS2_CUSTOM_VOICE_PARAM_USER_FX2) {
@@ -909,6 +909,19 @@ static Ngs2PendingControl CaptureParamControl(Ngs2Voice& voice, const Ngs2VoiceP
     }
     if (Ngs2IsMasteringModuleParam(voice, param.id)) {
         Ngs2CheckMasteringModuleParam(param);
+        return CopyParam(param);
+    }
+    if ((param.id & ~0xffu) == SCE_NGS2_CUSTOM_VOICE_PARAM_CHANNEL_MIXER) {
+        Ngs2CustomChannelMixerIndex(voice, param.id);
+        return CopyParam(param);
+    }
+    if ((param.id & ~0x1fu) == SCE_NGS2_CUSTOM_VOICE_PARAM_FILTER) {
+        const auto filter = Ngs2CustomFilterParam(voice, param);
+        if (!Ngs2IsCustomModuleFilter(voice, filter.index)) CheckFilter(voice, filter);
+        return CopyParam(param);
+    }
+    if ((param.id & ~0xffu) == SCE_NGS2_CUSTOM_VOICE_PARAM_REVERB) {
+        Ngs2CustomReverbParam(voice, param);
         return CopyParam(param);
     }
     throw std::runtime_error("NGS2: this buffered voice parameter is not implemented");
@@ -1065,6 +1078,7 @@ static void Patch(Ngs2Voice& voice, const Ngs2VoicePatchParam& patch) {
     auto& port = PortAt(voice, patch.port);
     auto* dest = PatchDest(voice, patch);
     if (port.dest != dest && voice.rack->system != nullptr) ++voice.rack->system->topologyGeneration;
+    if (PS4_LIBRARY && dest == nullptr) port.mixed = false;
     port.dest = dest;
     port.detachedDest = 0;
     port.destInput = patch.dest_input_id;
@@ -1423,7 +1437,7 @@ int APS5_VABI sceNgs2VoiceControl(uintptr_t voice_handle, const Ngs2VoiceParamHe
                     continue;
                 }
             }
-            if (DeferringControls(voice) && (param->id != SCE_NGS2_VOICE_PARAM_CALLBACK || SetupPending(voice))) {
+            if (param->id != SCE_NGS2_VOICE_PARAM_PORT_DELAY && DeferringControls(voice) && (param->id != SCE_NGS2_VOICE_PARAM_CALLBACK || SetupPending(voice))) {
                 EnqueueControl(voice, CaptureParamControl(voice, *param));
                 if (param->next == 0) break;
                 continue;
@@ -1560,11 +1574,14 @@ int APS5_VABI sceNgs2VoiceGetState(uintptr_t voice_handle, Ngs2VoiceState* state
             if (!WriteGuestBytes(state, &sampler, sizeof(sampler))) return SCE_NGS2_ERROR_INVALID_OUT_ADDRESS;
             return SCE_NGS2_OK;
         }
+        case SCE_NGS2_RACK_ID_MASTERING:
+            if (PS4_LIBRARY) throw std::runtime_error("NGS2: the legacy mastering voice state is not implemented");
+            [[fallthrough]];
         case SCE_NGS2_RACK_ID_REVERB: {
             if (state_size != sizeof(Ngs2VoiceState)) return SCE_NGS2_ERROR_INVALID_OUT_SIZE;
-            Ngs2VoiceState reverb{};
-            reverb.state_flags = QueriedStateFlags(voice);
-            if (!WriteGuest(state, reverb)) return SCE_NGS2_ERROR_INVALID_OUT_ADDRESS;
+            Ngs2VoiceState common{};
+            common.state_flags = QueriedStateFlags(voice);
+            if (!WriteGuest(state, common)) return SCE_NGS2_ERROR_INVALID_OUT_ADDRESS;
             return SCE_NGS2_OK;
         }
         case SCE_NGS2_RACK_ID_SUBMIXER: {

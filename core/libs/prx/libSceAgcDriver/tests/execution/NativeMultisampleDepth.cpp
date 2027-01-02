@@ -2724,6 +2724,50 @@ void CheckHtileRouting(Context context, VkFormat format, std::uint32_t fragments
     std::printf("Native depth format=%u samples=%u: binds over the owner's HTILE left its words alone\n", static_cast<std::uint32_t>(format), fragments);
 }
 
+void CheckSampleBesideHtileOwner(Context context, VkFormat format, std::uint32_t fragments) {
+    const VkExtent2D extent{5u, 3u};
+    const auto bytes = static_cast<std::size_t>(MultisampledDepthBytes_nid_no_patch(extent, format == VK_FORMAT_D16_UNORM ? 2u : 4u, fragments));
+    TargetMemory memory(bytes), metadata(65536u), single(65536u);
+    std::memset(metadata.Data(), 0xff, HtileMetadataBytes(extent));
+    TextureDetiler detiler(context);
+    context.detiler = &detiler;
+    Recorder recorder(context);
+    recorder.Activate();
+    struct Cleanup {
+        Recorder& recorder;
+        Context context;
+        ~Cleanup() { recorder.Sync(); ClearCachedTextures(context.device); ClearDepthSurfaces(context.device); }
+    } cleanup{recorder, context};
+    DepthTarget sampled{single.Address(), 0u, extent, format, 1.0f, 0u, metadata.Address(), false, 1u};
+    sampled.depthSwizzle = XorSwizzleMode(TextureTileMode::kZ64KBX);
+    sampled.htilePipeAligned = true;
+    Require(DepthSurfaceView(context, sampled) != VK_NULL_HANDLE, "the single-sample target beside a native owner could not be bound");
+    std::memset(metadata.Data(), 0, HtileMetadataBytes(extent));
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    DepthTarget owner{memory.Address(), 0u, extent, format, 0.0f, 0u, metadata.Address(), false, fragments};
+    owner.depthSwizzle = 24u;
+    owner.iterate256 = owner.htilePipeAligned = true;
+    Require(DepthSurfaceView(context, owner) != VK_NULL_HANDLE, "a native depth target with another target's HTILE could not be bound");
+    NoteDepthSurfaceWrite(context, owner);
+    Require(HasResidentDepthGuards_nid_no_patch(), "the native depth owner with another target's HTILE installed no guest guard");
+    GuestTextureResource resource{};
+    resource.baseAddress = sampled.address;
+    resource.width = extent.width;
+    resource.height = extent.height;
+    resource.format = format == VK_FORMAT_D16_UNORM ? 7u : 22u;
+    resource.dimension = TextureDimension::k2D;
+    resource.tileMode = TextureTileMode::kZ64KBX;
+    resource.mipCount = resource.allocatedMipCount = 1u;
+    resource.dccAddress = sampled.htileAddress;
+    resource.dccPipeAligned = true;
+    resource.dstSelX = 4u; resource.dstSelY = 5u; resource.dstSelZ = 6u; resource.dstSelW = 7u;
+    const std::array<std::uint32_t, 8> descriptor{};
+    Require(DepthSurfaceTexture(context, descriptor, resource, {}) != nullptr, "a depth surface whose HTILE a native depth target uses could not be sampled");
+    const std::span words(reinterpret_cast<const std::uint32_t*>(metadata.Data()), HtileMetadataBytes(extent) / sizeof(std::uint32_t));
+    Require(HasResidentDepthGuards_nid_no_patch() && std::ranges::all_of(words, [](std::uint32_t word) { return word == 0u; }), "sampling a depth surface published the native depth owner that has its HTILE");
+    std::printf("Native depth format=%u samples=%u: a sample beside the owner left its guard and its HTILE alone\n", static_cast<std::uint32_t>(format), fragments);
+}
+
 enum class StencilFault { None, DepthWord, StencilWord, PartialStencil, MixedDepth, UnwatchedStencil, StencilWrite, StencilQueued, FillPartial, FillDepthWord, FillStencilWord, FillPartialStore, FillCpuWrite, FillStencilWrite, FillOverlap, MaskClear, HtileWord, HtileNeighbour };
 
 void CheckStencilTarget(Context context, std::uint32_t fragments, bool one, bool filling, StencilFault fault = StencilFault::None, bool pipeAligned = true) {
@@ -6977,7 +7021,7 @@ int CheckD32ClearPublication() {
     return 0;
 }
 
-enum class ReuseCase { VertexRead, IndexRead, StorageTexture, NewDepthTarget, CpuRead, DmaCopy, Rebind, ShaderBufferRead, ShaderBufferWrite, GuestWriteAfterRead, UndecidedShaderBufferWrite, SameValueShaderBufferWrite, TextureRead, DecidedVertexRead, DecidedNewDepthTarget, RewrittenPlanes };
+enum class ReuseCase { VertexRead, IndexRead, StorageTexture, NewDepthTarget, CpuRead, DmaCopy, Rebind, ShaderBufferRead, ShaderBufferWrite, GuestWriteAfterRead, UndecidedShaderBufferWrite, SameValueShaderBufferWrite, TextureRead, DecidedVertexRead, DecidedNewDepthTarget, ClearedNewDepthTarget, FailedNewDepthTarget, FailedRewrittenDepthTarget, FailedPartiallyRewrittenDepthTarget, FailedDroppedFillDepthTarget, RewrittenPlanes };
 void CheckReusePublication(Context context, ReuseCase use) {
     constexpr std::uint32_t samples = 4u;
     constexpr VkExtent2D extent{256u, 64u};
@@ -7019,6 +7063,47 @@ void CheckReusePublication(Context context, ReuseCase use) {
     const auto drawn = guestStencil();
     const auto serial = DepthSurfacesSerial();
     if (use == ReuseCase::Rebind) Require(DepthSurfaceView(context, target) == view && DepthSurfacesSerial() == serial && guestStencil() == drawn, "rebinding the same native depth identity imported or published it");
+    if (use == ReuseCase::ClearedNewDepthTarget || use == ReuseCase::FailedNewDepthTarget || use == ReuseCase::FailedRewrittenDepthTarget || use == ReuseCase::FailedPartiallyRewrittenDepthTarget || use == ReuseCase::FailedDroppedFillDepthTarget) {
+        const bool fails = use != ReuseCase::ClearedNewDepthTarget;
+        const bool partial = use == ReuseCase::FailedPartiallyRewrittenDepthTarget;
+        const bool rewritten = use == ReuseCase::FailedRewrittenDepthTarget || partial;
+        TargetMemory cleared(65536u, true);
+        TargetMemory unrelated(65536u, true);
+        std::memset(cleared.Data(), 0, 65536u);
+        std::memset(unrelated.Data(), 0, 65536u);
+        DepthTarget other{target.address, 0u, extent, VK_FORMAT_D32_SFLOAT, 1.0f, 0u, cleared.Address()};
+        other.depthSwizzle = 24u;
+        const auto records = RegisteredHtileFillCount();
+        NoteHtileDepthClear(other.htileAddress, metadataBytes);
+        Require(RegisteredHtileFillCount() == records + 1u, "the replacement fixture did not record its HTILE clear");
+        HtileFillNote dropped;
+        if (use == ReuseCase::FailedDroppedFillDepthTarget) NoteHtileDepthClear(other.htileAddress, metadataBytes, metadataBytes, dropped);
+        bool captured = false;
+        {
+            const PublicationHookScope hook([&](DepthPublicationStage stage) {
+                if (stage != DepthPublicationStage::ReadCaptured || captured) return;
+                captured = true;
+                DropHtileFill(dropped);
+                if (!fails) {
+                    NoteHtileDepthClear(other.htileAddress, metadataBytes);
+                    return;
+                }
+                if (rewritten) static_cast<void>(RetireReplacedDepth_nid_no_patch(other.htileAddress + (partial ? metadataBytes - 4096u : 0u), partial ? 4096u : metadataBytes));
+                NoteHtileDepthClear(unrelated.Address(), metadataBytes);
+                throw std::runtime_error("replacement failed");
+            });
+            if (fails) TargetRefuses([&] { DepthSurfaceView(context, other); }, "replacement failed");
+            else Require(DepthSurfaceView(context, other) != VK_NULL_HANDLE, "a cleared depth target over a written owner's planes was not created");
+        }
+        Require(captured, "a cleared depth target over a written owner's planes did not publish the owner");
+        if (fails) {
+            Require(RegisteredHtileFillCount() == records + (rewritten ? 1u : 2u), rewritten ? "a depth target that could not be created restored an HTILE clear that was rewritten meanwhile" : "a depth target that could not be created lost its HTILE clear to an unrelated one");
+            static_cast<void>(RetireReplacedDepth_nid_no_patch(unrelated.Address(), metadataBytes));
+        }
+        Require(RegisteredHtileFillCount() == records + (rewritten ? 0u : 1u), "a depth target consumed an HTILE clear noted while it was being created");
+        Require(DepthSurfaceView(context, other) != VK_NULL_HANDLE && RegisteredHtileFillCount() == records, "the next bind of a depth target did not consume its HTILE clear");
+        return;
+    }
     if (use == ReuseCase::ShaderBufferRead || use == ReuseCase::ShaderBufferWrite || use == ReuseCase::GuestWriteAfterRead || use == ReuseCase::TextureRead || use == ReuseCase::DecidedVertexRead || use == ReuseCase::DecidedNewDepthTarget) {
         if (use == ReuseCase::ShaderBufferWrite) {
             RequireNoResidentDepthRead_nid_no_patch(target.address, depthBytes, std::nullopt, true, DepthReadCause::Write);
@@ -7619,7 +7704,7 @@ int main(int argc, char** argv) {
                 if (!supported(samples) || (context.limits.framebufferColorSampleCounts & samples) == 0u) continue;
                 for (const auto write : {PublicationWrite::AliasImported, PublicationWrite::AliasDrawnAfterImport, PublicationWrite::StencilAliasImported, PublicationWrite::StencilAliasRefilled, PublicationWrite::StencilAliasDrawnAfterImport}) CheckDepthPublication(publishing, samples, write, true);
             }
-            for (const auto use : {ReuseCase::VertexRead, ReuseCase::IndexRead, ReuseCase::StorageTexture, ReuseCase::NewDepthTarget, ReuseCase::CpuRead, ReuseCase::DmaCopy, ReuseCase::Rebind, ReuseCase::ShaderBufferRead, ReuseCase::ShaderBufferWrite, ReuseCase::GuestWriteAfterRead, ReuseCase::UndecidedShaderBufferWrite, ReuseCase::SameValueShaderBufferWrite, ReuseCase::TextureRead, ReuseCase::DecidedVertexRead, ReuseCase::DecidedNewDepthTarget, ReuseCase::RewrittenPlanes}) CheckReusePublication(publishing, use);
+            for (const auto use : {ReuseCase::VertexRead, ReuseCase::IndexRead, ReuseCase::StorageTexture, ReuseCase::NewDepthTarget, ReuseCase::CpuRead, ReuseCase::DmaCopy, ReuseCase::Rebind, ReuseCase::ShaderBufferRead, ReuseCase::ShaderBufferWrite, ReuseCase::GuestWriteAfterRead, ReuseCase::UndecidedShaderBufferWrite, ReuseCase::SameValueShaderBufferWrite, ReuseCase::TextureRead, ReuseCase::DecidedVertexRead, ReuseCase::DecidedNewDepthTarget, ReuseCase::ClearedNewDepthTarget, ReuseCase::FailedNewDepthTarget, ReuseCase::FailedRewrittenDepthTarget, ReuseCase::FailedPartiallyRewrittenDepthTarget, ReuseCase::FailedDroppedFillDepthTarget, ReuseCase::RewrittenPlanes}) CheckReusePublication(publishing, use);
             return 0;
         }
         CheckDrawFeedback();
@@ -8216,6 +8301,7 @@ int main(int argc, char** argv) {
                     for (const bool iterate256 : {true, false}) { CheckDepthTarget(context, format, samples, one, false, std::nullopt, ClearFault::None, ClearSource::HtileDispatch, lock, iterate256); ++checked; }
                 }
                 CheckHtileRouting(context, format, samples);
+                CheckSampleBesideHtileOwner(context, format, samples);
                 CheckUnwrittenGuestAccess(context, format, samples);
             }
         }

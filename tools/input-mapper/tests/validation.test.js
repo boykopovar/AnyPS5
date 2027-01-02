@@ -8,6 +8,17 @@ import {
 
 const setting = name => settings.find(item => item.name === name);
 
+test('shared inputs list each action once across held and Turbo bindings', () => {
+    for (const [source, extra] of [['KEY:V', ''], ['MOUSE:X1', ' and L2 (built-in)']]) {
+        const text = `Cross = ${source}\nCross = TURBO ${source}\nCircle = ${source}\n`;
+        const {entries} = parseIni(text);
+        assert.equal(serialize(entries), text);
+        assert.deepEqual(validate(entries).warnings, [{message: `${source} controls Cross and Circle${extra}.`}]);
+    }
+    const {entries} = parseIni('Cross = KEY:V\nCross = TURBO KEY:V\n');
+    assert.deepEqual(validate(entries).warnings, []);
+});
+
 test('validation shares its destination and controller button catalogues', () => {
     assert.deepEqual(mouseStickTargets, ['Left', 'Right']);
     assert.equal(sdlControllerButtons.length, 21);
@@ -67,6 +78,26 @@ test('the stick target and pad button lists report their own failures', () => {
     assert.equal(settingValue(setting('ToggleActions'), 'R2,,L1'), 'ToggleActions has an empty action name.');
     assert.equal(settingValue(setting('ToggleActions'), "ToggleBorderless"), "ToggleActions only lists pad buttons, not 'ToggleBorderless'.");
     assert.equal(settingValue(setting('ToggleActions'), 'Nope'), "ToggleActions: unknown action 'Nope'.");
+});
+
+test('ToggleActions exports validated lists on one INI line', () => {
+    for (const value of ['R2,\nL1', 'R2,\r\nL1']) {
+        const configuration = [{name: 'ToggleActions', value}];
+        assert.deepEqual(validateSettings(configuration).errors, []);
+        const output = serialize([], configuration);
+        assert.equal(output, 'ToggleActions = R2, L1\n');
+        const imported = parseIni(output);
+        assert.deepEqual(imported.errors, []);
+        assert.deepEqual(imported.settings, [{name: 'ToggleActions', value: 'R2, L1'}]);
+    }
+    assert.throws(() => serialize([], [{name: 'ToggleActions', value: 'R2,\n,L1'}]), /empty action name/u);
+    assert.deepEqual(parseIni('ToggleActions = R2,\nL1\n').errors.map(error => error.line), [1, 2]);
+});
+
+test('a carriage return in an imported ToggleActions list cannot split the preview', () => {
+    const imported = parseIni('ToggleActions = R2,\rL1\r\n');
+    assert.deepEqual(imported.errors, []);
+    assert.equal(serialize(imported.entries, imported.settings), 'ToggleActions = R2, L1\n');
 });
 
 test('findSetting folds names in ASCII and trims surrounding spaces', () => {

@@ -28,8 +28,12 @@ Derived from Source/WTF/wtf/text/StringView.cpp@c55364d53f971f63a709976f168d932d
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceJsc/include/WtfHelperExports.hpp"
+#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
+#include "prx/libSceNKWebKit/src/WtfTextBreakIterator.hpp"
 
 #include <cerrno>
+#include <cstddef>
+#include <cstdint>
 #include <stdexcept>
 
 namespace {
@@ -45,9 +49,12 @@ T ReadGuest(const T* source, const char* message) {
     return copy;
 }
 
-unsigned ReadIteratorIndex(const Jsc::WtfAbi::GraphemeClusterIterator* iterator) {
+unsigned ReadIteratorIndex(const Jsc::WtfAbi::GraphemeClusterIterator* iterator, std::size_t offset) {
     const auto head = ReadGuest(iterator, "WTF::StringView::GraphemeClusters::Iterator::operator!=: unreadable iterator");
-    return ReadGuest(head.impl, "WTF::StringView::GraphemeClusters::Iterator::operator!=: unreadable iterator impl").index;
+    constexpr auto message = "WTF::StringView::GraphemeClusters::Iterator::operator!=: unreadable iterator impl";
+    const auto address = reinterpret_cast<std::uintptr_t>(head.impl);
+    if (!address || address > UINTPTR_MAX - offset) throw std::invalid_argument(message);
+    return ReadGuest(reinterpret_cast<const unsigned*>(address + offset), message);
 }
 
 }
@@ -55,7 +62,10 @@ unsigned ReadIteratorIndex(const Jsc::WtfAbi::GraphemeClusterIterator* iterator)
 extern "C" {
 
 bool APS5_VABI _ZNK3WTF10StringView16GraphemeClusters8IteratorneERKS2_(const Jsc::WtfAbi::GraphemeClusterIterator* self, const Jsc::WtfAbi::GraphemeClusterIterator* other) {
-    return ReadIteratorIndex(self) != ReadIteratorIndex(other);
+    const auto offset = NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V610
+        ? offsetof(Jsc::WtfAbi::GraphemeClusterIteratorImpl, index)
+        : offsetof(NKWebKit::WtfAbi::GraphemeClusterIteratorImpl, index);
+    return ReadIteratorIndex(self, offset) != ReadIteratorIndex(other, offset);
 }
 
 }

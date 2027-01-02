@@ -27,10 +27,48 @@ bool Matches(const RdnaInstruction& instruction, std::uint32_t destinationSelect
         !instruction.source0.negate && !instruction.source0.absolute;
 }
 
+struct RelativeMove {
+    const char* name;
+    RdnaOpcode op;
+    std::uint32_t code;
+};
+
+constexpr std::array<RelativeMove, 4> RelativeMoves{{
+    {"v_movreld_b32", RdnaOpcode::VMovreldB32, 0x42u},
+    {"v_movrels_b32", RdnaOpcode::VMovrelsB32, 0x43u},
+    {"v_movrelsd_b32", RdnaOpcode::VMovrelsdB32, 0x44u},
+    {"v_movrelsd_2_b32", RdnaOpcode::VMovrelsd2B32, 0x48u},
+}};
+
+int CountRelativeMoveFailures() {
+    int failures = 0;
+    for (const auto& move : RelativeMoves) {
+        for (std::uint32_t selectors = 0; selectors < 49u; ++selectors) {
+            for (std::uint32_t variant = 0; variant < 6u; ++variant) {
+                const std::uint32_t destinationSelector = selectors / 7u;
+                const std::uint32_t sourceSelector = selectors % 7u;
+                const std::uint32_t unused = variant / 2u;
+                const std::uint32_t signExtend = variant % 2u;
+                const bool full = destinationSelector == 6u && sourceSelector == 6u;
+                const std::array<std::uint32_t, 2> words{0x7e0600f9u | (move.code << 9u), Modifier(destinationSelector, unused, sourceSelector, signExtend)};
+                bool decoded = false;
+                try {
+                    decoded = DecodeRdnaInstruction(0u, words, 0u).op == move.op;
+                } catch (const std::invalid_argument&) {
+                }
+                if (decoded == full) continue;
+                std::fprintf(stderr, "%s dst_sel %u dst_unused %u src0_sel %u sext %u %s\n", move.name, destinationSelector, unused, sourceSelector, signExtend, decoded ? "decodes" : "does not decode");
+                ++failures;
+            }
+        }
+    }
+    return failures;
+}
+
 }
 
 int main() {
-    int failures = 0;
+    int failures = CountRelativeMoveFailures();
     for (std::uint32_t sourceSelector = 0; sourceSelector < 7u; ++sourceSelector) {
         for (std::uint32_t signExtend = 0; signExtend < 2u; ++signExtend) {
             for (std::uint32_t destinationSelector = 0; destinationSelector < 7u; ++destinationSelector) {
