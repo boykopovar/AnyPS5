@@ -69,6 +69,42 @@ static bool SameMetrics(const FontWritingMetrics& left, const FontWritingMetrics
            left.Extent.bottom == right.Extent.bottom && left.Extent.left == right.Extent.left && left.Extent.right == right.Extent.right;
 }
 
+static void CheckSpaceBounds(FontLibrary library, const FontMemory& memory) {
+    using FontFixture::Words;
+    const auto data = FontFixture::BuildFont(3, {
+        {"cmap", Words({0, 1, 3, 1, 0, 12, 4, 40, 0, 6, 4, 1, 2, ' ', 'A', 0xFFFF, 0, ' ', 'A', 0xFFFF, 1 - ' ', 2 - 'A', 1, 0, 0, 0})},
+        {"glyf", Words({1, 100, 0, 400, 700, 3, 0, 0x0101, 0x0101, 100, 0, 300, 0, 0, 700, 0, -700})},
+        {"loca", Words({0, 0, 0, 17})},
+        {"maxp", Words({1, 0, 3, 4, 1, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0})},
+    });
+    FontHandle font = nullptr;
+    Require(sceFontOpenFontMemory(library, data.data(), static_cast<std::uint32_t>(data.size()), nullptr, &font) == SCE_FONT_OK);
+    Require(sceFontSetScalePixel(font, 100.0f, 100.0f) == SCE_FONT_OK);
+    ParsedText parsed{"  A ", 0, font};
+    FontTextSource source{};
+    Require(sceFontTextSourceInit(&source, parsed.text, 4, ParseText, &parsed) == SCE_FONT_OK);
+    FontString string = nullptr;
+    Require(sceFontCreateString(&memory, &source, nullptr, &string) == SCE_FONT_OK);
+    std::uint32_t count = 0;
+    auto* characters = sceFontStringRefersTextCharacters(string, &count);
+    FontWriting writing{};
+    Require(count == 4 && sceFontWritingInit(&writing, string, characters) == SCE_FONT_OK);
+    FontWritingMetrics metrics{};
+    Require(sceFontWritingRefersRenderStep(&writing));
+    Require(sceFontWritingRefersRenderStep(&writing));
+    Require(sceFontWritingGetRenderMetrics(&writing, &metrics) == SCE_FONT_OK);
+    Require(SameMetrics(metrics, {100.0f, 0.0f, {}}));
+    const auto* letter = sceFontWritingRefersRenderStep(&writing);
+    Require(letter && letter->x == 100.0f && letter->GlyphMetrics.width > 0.0f);
+    const float left = letter->x + letter->GlyphMetrics.Horizontal.bearingX;
+    const float right = left + letter->GlyphMetrics.width;
+    Require(sceFontWritingRefersRenderStep(&writing));
+    Require(sceFontWritingGetRenderMetrics(&writing, &metrics) == SCE_FONT_OK);
+    Require(metrics.advanceX == 200.0f && metrics.Extent.left == left && metrics.Extent.right == right);
+    Require(sceFontDestroyString(&string) == SCE_FONT_OK);
+    Require(sceFontCloseFont(font) == SCE_FONT_OK);
+}
+
 int main() {
     const FontMemoryInterface iface{Allocate, Release, nullptr, nullptr, nullptr, nullptr};
     FontMemory memory{};
@@ -76,6 +112,7 @@ int main() {
     FontLibrary library = nullptr;
     Require(sceFontCreateLibrary(&memory, sceFontSelectLibraryFt(0), &library) == SCE_FONT_OK);
     Require(sceFontSupportExternalFonts(library, 1, 0x52) == SCE_FONT_OK);
+    CheckSpaceBounds(library, memory);
     const std::vector<unsigned char> fontData = FontFixture::BitmapFont();
     FontHandle font = nullptr;
     Require(sceFontOpenFontMemory(library, fontData.data(), static_cast<std::uint32_t>(fontData.size()), nullptr, &font) == SCE_FONT_OK);
