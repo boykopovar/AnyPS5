@@ -11547,7 +11547,7 @@ class ComparedTable {
 public:
     static constexpr std::size_t TexelBytes = 4096;
 
-    explicit ComparedTable(std::vector<std::uint64_t> textures) : addresses(std::move(textures)), context(makeContext(static_cast<std::uint32_t>(addresses.size()))), detiler(context) {
+    explicit ComparedTable(std::vector<std::uint64_t> textures, std::uint32_t height = 16) : addresses(std::move(textures)), context(makeContext(static_cast<std::uint32_t>(addresses.size()))), detiler(context) {
         namespace Abi = ShaderRecompiler::ImageTableAbi;
         context.detiler = &detiler;
         cache.emplace(context);
@@ -11564,8 +11564,7 @@ public:
             constexpr std::uint32_t Format32Float = 22;
             constexpr std::uint32_t Type2D = 9;
             constexpr std::uint32_t Width = 64;
-            constexpr std::uint32_t Height = 16;
-            const std::array<std::uint32_t, 8> image{static_cast<std::uint32_t>(address >> 8u), static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (Format32Float << 20u) | (((Width - 1u) & 3u) << 30u), ((Width - 1u) >> 2u) | ((Height - 1u) << 14u) | (1u << 31u), 0xfacu | (Type2D << 28u)};
+            const std::array<std::uint32_t, 8> image{static_cast<std::uint32_t>(address >> 8u), static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (Format32Float << 20u) | (((Width - 1u) & 3u) << 30u), ((Width - 1u) >> 2u) | ((height - 1u) << 14u) | (1u << 31u), 0xfacu | (Type2D << 28u)};
             words.insert(words.end(), image.begin(), image.end());
         }
         auto images = makeBinding(Role::ImageTable, ShaderRecompiler::RuntimeAbi::ImageTableBinding, count, std::move(words));
@@ -11587,7 +11586,10 @@ public:
 
     struct Build {
         std::vector<std::shared_ptr<AgcDriver::Graphics::Texture>> textures;
+        std::uint64_t reused = 0;
+        std::uint64_t resolved = 0;
         std::uint64_t precompared = 0;
+        std::uint64_t skipped = 0;
     };
 
     Build Use() {
@@ -11595,7 +11597,7 @@ public:
         const AgcDriver::Graphics::CompiledShader shader{ShaderRecompiler::ShaderStage::Compute, &program, 0};
         AgcDriver::Graphics::ShaderResources resources(context, shader);
         const auto after = AgcDriver::Graphics::ImageTableReuses();
-        Build build{{resources.SampledTextures().begin(), resources.SampledTextures().end()}, after.precompared - before.precompared};
+        Build build{{resources.SampledTextures().begin(), resources.SampledTextures().end()}, after.reused - before.reused, after.resolved - before.resolved, after.precompared - before.precompared, after.lookupsSkipped - before.lookupsSkipped};
         Require(build.textures.size() == addresses.size(), "an image table did not bind one texture per entry");
         return build;
     }
@@ -11630,9 +11632,9 @@ private:
     ShaderRecompiler::RecompileResult program;
 };
 
-std::vector<std::uint64_t> tableAddresses(const TableMemory& memory, std::size_t count) {
+std::vector<std::uint64_t> tableAddresses(const TableMemory& memory, std::size_t count, std::size_t stride = ComparedTable::TexelBytes) {
     std::vector<std::uint64_t> addresses(count);
-    for (std::size_t index = 0; index < count; ++index) addresses[index] = memory.Address(index * ComparedTable::TexelBytes);
+    for (std::size_t index = 0; index < count; ++index) addresses[index] = memory.Address(index * stride);
     return addresses;
 }
 
@@ -11673,6 +11675,38 @@ bool comparedTableTrackingTests() {
     std::puts("compared table tracking tests passed");
     return true;
 }
+
+#ifdef _WIN32
+void comparedTableReclaimTests() {
+    constexpr std::size_t Count = 320;
+    constexpr std::size_t RewatchesPerPresent = 64;
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    TableMemory memory(Count * TableMemory::Granule);
+    memory.LeaveWatch();
+    {
+        ComparedTable table(tableAddresses(memory, Count, TableMemory::Granule));
+        const auto watched = [&] {
+            std::size_t covered = 0;
+            for (const auto address : tableAddresses(memory, Count, TableMemory::Granule)) covered += AgcDriver::GuestMemory::Watched(address, ComparedTable::TexelBytes) ? 1u : 0u;
+            return covered;
+        };
+        auto last = table.UseInNextEpoch();
+        std::size_t reclaimed = watched();
+        Require(reclaimed == RewatchesPerPresent, "the first build did not spend its frame's rewatches");
+        for (int use = 0; use < 4; ++use) last = table.UseInNextEpoch();
+        Require(watched() == reclaimed && last.reused == 1u && last.skipped == Count - reclaimed, "a frame without rewatches left did not reuse its table and skip the proved lookups");
+        for (std::size_t frame = 0; frame < Count / RewatchesPerPresent + 2u; ++frame) {
+            AgcDriver::Graphics::Recorder::CountPresent();
+            for (int use = 0; use < 4; ++use) last = table.UseInNextEpoch();
+            Require(watched() == std::min(Count, reclaimed + RewatchesPerPresent), "a frame did not return the next compared textures to the write watch");
+            reclaimed = watched();
+        }
+        Require(reclaimed == Count && last.reused == 1u && last.precompared == 0u, "a table whose textures all returned to the write watch still compared them");
+    }
+    Require(mock.live == 0, "the reclaimed table leaked Vulkan objects");
+    std::puts("compared table reclaim tests passed");
+}
+#endif
 
 #ifndef _WIN32
 class VariantExitMemory {
@@ -22432,6 +22466,12 @@ int main(int argc, char** argv) {
             std::puts("skipped, guest writes are not watched: compared table tracking not tested");
             return 77;
         }
+#ifdef _WIN32
+        if (argc == 2 && std::string_view(argv[1]) == "--compared-table-reclaim") {
+            comparedTableReclaimTests();
+            return 0;
+        }
+#endif
         if (argc == 2 && std::string_view(argv[1]) == "--table-vram-summary") {
             tableVramSummaryTests();
             return 0;
