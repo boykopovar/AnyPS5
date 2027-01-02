@@ -482,13 +482,9 @@ StickPulse stickPulse(PadKeyboardState& state, double x, double y, const std::ar
     const double repeatInterval = std::lerp(0.20, 0.11, tilt);
     const bool edge = edges[static_cast<std::size_t>(direction - 1)];
     bool pulse = false;
-    if (state.stickDirection != direction) {
-        const bool fastRotate = state.stickDirection != 0 && now < state.stickNext;
-        pulse = state.stickDirection == 0 || edge || fastRotate;
-        state.stickDirection = direction;
-        state.stickNext = now + initialDelay;
-    } else if (edge) {
+    if (state.stickDirection != direction || edge) {
         pulse = true;
+        state.stickDirection = direction;
         state.stickNext = now + initialDelay;
     } else if (now >= state.stickNext) {
         pulse = true;
