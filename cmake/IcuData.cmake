@@ -52,7 +52,8 @@ endforeach()
 set(icu_host_source_lists)
 set(icu_host_inputs
     "${CMAKE_SOURCE_DIR}/cmake/icu-host/CMakeLists.txt"
-    "${ICU_SOURCE_DIR}/stubdata/stubdata.cpp")
+    "${ICU_SOURCE_DIR}/stubdata/stubdata.cpp"
+    "${ICU_SOURCE_DIR}/stubdata/stubdata.h")
 foreach(icu_host_subdir common i18n tools/toolutil tools/genbrk tools/gendict tools/genrb tools/gencnval tools/icupkg tools/genccode)
     set(icu_host_list "${ICU_SOURCE_DIR}/${icu_host_subdir}/sources.txt")
     list(APPEND icu_host_source_lists "${icu_host_list}")
@@ -79,7 +80,7 @@ ExternalProject_Add(icu_host_tools
         -DCMAKE_BUILD_TYPE=Release
         -DCMAKE_C_COMPILER_LAUNCHER=${CMAKE_C_COMPILER_LAUNCHER}
         -DCMAKE_CXX_COMPILER_LAUNCHER=${CMAKE_CXX_COMPILER_LAUNCHER}
-    BUILD_COMMAND ${CMAKE_COMMAND} --build <BINARY_DIR> --config Release
+    BUILD_COMMAND ${CMAKE_COMMAND} --build <BINARY_DIR> --config Release --parallel 6
     INSTALL_COMMAND ""
     BUILD_BYPRODUCTS ${icu_host_outputs}
     EXCLUDE_FROM_ALL TRUE)
