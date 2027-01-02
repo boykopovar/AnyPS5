@@ -313,6 +313,8 @@ public:
         ~CreationHandOver();
     };
     static std::shared_ptr<StorageTexture> Create(const Context& context, TextureDetiler& detiler, const GuestTextureResource& descriptor, std::uint32_t mipLevel);
+    static std::shared_ptr<StorageTexture> CreateForDepthStore(const Context& context, TextureDetiler& detiler, const GuestTextureResource& descriptor, std::uint32_t mipLevel);
+    static std::shared_ptr<StorageTexture> CreateForDepthLoad(const Context& context, TextureDetiler& detiler, const GuestTextureResource& descriptor, std::uint32_t mipLevel, const std::vector<bool>& units);
     static std::shared_ptr<StorageTexture> CreateRaw16Depth(const Context& context, TextureDetiler& detiler, const GuestTextureResource& descriptor, std::uint32_t mipLevel);
     static CreationHandOver PrepareCreation(const Context& context, const GuestTextureResource& descriptor, std::uint64_t guestBytes, std::shared_ptr<StorageTexture> detached, bool& flushed);
     void AdoptHandOver(CreationHandOver handOver);
@@ -717,11 +719,12 @@ private:
     std::atomic<std::uint64_t> provedEpoch{0};
     std::atomic<std::uint64_t> provedProof{0};
     std::atomic<std::uint64_t> provedPending{0};
-    static std::shared_ptr<StorageTexture> CreateWithStorageFormat(const Context& context, TextureDetiler& detiler, const GuestTextureResource& descriptor, std::uint32_t mipLevel, VkFormat storageFormat, VkFormat guestTypedViewFormat = VK_FORMAT_UNDEFINED, VkFormat rawUINTViewFormat = VK_FORMAT_UNDEFINED);
+    static std::shared_ptr<StorageTexture> CreateWithStorageFormat(const Context& context, TextureDetiler& detiler, const GuestTextureResource& descriptor, std::uint32_t mipLevel, VkFormat storageFormat, VkFormat guestTypedViewFormat = VK_FORMAT_UNDEFINED, VkFormat rawUINTViewFormat = VK_FORMAT_UNDEFINED, bool skipUpload = false, const std::vector<bool>* initialUnits = nullptr);
     StorageTexture(const Context& context, TextureDetiler& detiler, const GuestTextureResource& descriptor, std::uint32_t mipLevel, VkFormat storageFormat = VK_FORMAT_UNDEFINED, VkFormat guestTypedViewFormat = VK_FORMAT_UNDEFINED, VkFormat rawUINTViewFormat = VK_FORMAT_UNDEFINED);
     // The regions of every array layer, or of the tracked layers `layers` selects.
     std::vector<VkBufferImageCopy> CopyRegions(const std::vector<bool>* layers = nullptr) const;
     void upload(const std::vector<bool>* layers = nullptr);
+    void initializeLayoutForWrite();
     void clearImage(VkCommandBuffer commands, VkClearColorValue value, const VkImageSubresourceRange& range);
     std::vector<bool> cpuUploadLayers(const std::vector<bool>& units) const;
     void captureGuestBytes(const std::vector<bool>* layers, bool keepWritten = false);
