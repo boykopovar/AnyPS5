@@ -85,10 +85,18 @@ def read_report(path):
     return report
 
 
+def settings_difference(name, before, after):
+    if name != "floating_point_modes":
+        return f"incompatible reports: {name} differs"
+    changed = [f"{key} {json.dumps(before[name][key])} -> {json.dumps(after[name][key])}"
+               for key in sorted(before[name]) if before[name][key] != after[name][key]]
+    return f"incompatible reports: floating_point_modes differs: {', '.join(changed)}"
+
+
 def compare_limited(before, after, max_differences):
     for name in SETTINGS:
         if before[name] != after[name]:
-            raise ValueError(f"incompatible reports: {name} differs")
+            raise ValueError(settings_difference(name, before, after))
     if len(before["rows"]) != len(after["rows"]):
         raise ValueError("incompatible reports: row count differs")
     for index, (left, right) in enumerate(zip(before["rows"], after["rows"]), 1):

@@ -53,6 +53,7 @@ void Ngs2ReplaySampler(Ngs2Voice& voice) {
     for (auto& block : voice.blocks) {
         block.numRepeated = 0;
         block.dataCursor = 0;
+        block.pcmCursor = 0;
         block.started = false;
         block.info.num_repeats = block.submittedRepeats;
     }

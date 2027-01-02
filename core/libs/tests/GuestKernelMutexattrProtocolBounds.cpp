@@ -1,10 +1,13 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libkernel/Pthread/include/Mutex.hpp"
 #include "prx/libkernel/include/Api.hpp"
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <source_location>
+#include <stdexcept>
 
 namespace {
 
@@ -28,6 +31,17 @@ void Require(bool condition, const std::source_location location = std::source_l
         std::fflush(stderr);
         std::abort();
     }
+}
+
+template <typename TCall>
+bool Faults(TCall call, const char* function) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strstr(message, function) != nullptr && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
 }
 
 void TestProtocolValidationAndBounds() {
@@ -219,7 +233,9 @@ void TestPosixParityAndConsistency() {
     Require(pthread_mutexattr_setprotocol_nid_postfix(&attr, 3) == PosixEinval);
     Require(pthread_mutexattr_setprotocol_nid_postfix(&attr, -1) == PosixEinval);
 
-    Require(pthread_mutexattr_getprotocol_nid_postfix(&attr, nullptr) == PosixEfault);
+    errno = 71;
+    Require(Faults([&] { pthread_mutexattr_getprotocol_nid_postfix(&attr, nullptr); }, "pthread_mutexattr_getprotocol"));
+    Require(errno == 71);
     Require(pthread_mutexattr_getprioceiling_nid_postfix(&attr, nullptr) == PosixEfault);
 
     Require(pthread_mutexattr_setprotocol_nid_postfix(&attr, PrioNone) == 0);

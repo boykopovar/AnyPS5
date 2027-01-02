@@ -202,25 +202,44 @@ struct ScopedLocinfo {
     ScopedLocinfo& operator=(const ScopedLocinfo&) = delete;
 };
 
-void InitCollateFacet(GuestLocale::CollateFacet* self, std::size_t references) {
-    if (self == nullptr) throw std::invalid_argument("collate<char>::collate: null object");
+void InitCollateFacet(GuestLocale::CollateFacet* self, const GuestLocale::CollateVtable& vtable, std::size_t references, const char* function) {
+    if (self == nullptr) throw std::invalid_argument(std::string(function) + ": null object");
     GuestLocale::CollateFacet value{};
-    value.base.vtable = &BaseCollate().facet;
+    value.base.vtable = &vtable.facet;
     value.base.references = static_cast<std::uint32_t>(references);
     value.base.reserved = static_cast<std::uint32_t>(static_cast<std::uint64_t>(references) >> 32);
     value.collation = nullptr;
     value.wideCollation = nullptr;
-    if (!CopyOut(self, value)) throw std::invalid_argument("collate<char>::collate: unwritable object");
+    if (!CopyOut(self, value)) throw std::invalid_argument(std::string(function) + ": unwritable object");
 }
 
-void ConstructNamedCollate(GuestLocale::CollateFacet* self, const char* localeName, std::size_t references) {
+void ConstructNamedCollate(GuestLocale::CollateFacet* self, const GuestLocale::CollateVtable& vtable, const char* localeName, std::size_t references, const char* function) {
     if (self == nullptr || !Writable(self, sizeof(*self)))
-        throw std::invalid_argument("collate<char>::collate: unwritable object");
+        throw std::invalid_argument(std::string(function) + ": unwritable object");
     std::string safeName;
     if (localeName == nullptr || !CopyGuestCString(localeName, safeName))
-        throw std::invalid_argument("collate<char>::collate: invalid locale name");
+        throw std::invalid_argument(std::string(function) + ": invalid locale name");
     ScopedLocinfo locinfo(safeName.c_str());
-    InitCollateFacet(self, references);
+    InitCollateFacet(self, vtable, references, function);
+}
+
+void ConstructCollateFromLocinfo(GuestLocale::CollateFacet* self, const GuestLocale::CollateVtable& vtable, const GuestLocale::LocinfoStorage* locinfo, std::size_t references, const char* function) {
+    if (self == nullptr || !Writable(self, sizeof(*self)))
+        throw std::invalid_argument(std::string(function) + ": unwritable object");
+    if (locinfo == nullptr || !CheckReadable(locinfo, sizeof(*locinfo)))
+        throw std::invalid_argument(std::string(function) + ": unreadable _Locinfo");
+    InitCollateFacet(self, vtable, references, function);
+}
+
+void InitCollateData(GuestLocale::CollateFacet* self, const GuestLocale::LocinfoStorage* locinfo, const char* function) {
+    if (locinfo == nullptr || !CheckReadable(locinfo, sizeof(*locinfo)))
+        throw std::invalid_argument(std::string(function) + ": unreadable _Locinfo");
+    GuestLocale::CollateFacet value{};
+    if (self == nullptr || !CopyIn(self, value))
+        throw std::invalid_argument(std::string(function) + ": unreadable object");
+    value.collation = nullptr;
+    value.wideCollation = nullptr;
+    if (!CopyOut(self, value)) throw std::invalid_argument(std::string(function) + ": unwritable object");
 }
 
 }
@@ -228,31 +247,59 @@ void ConstructNamedCollate(GuestLocale::CollateFacet* self, const char* localeNa
 extern "C" {
 
 void APS5_VABI _ZNSt7collateIcEC1Em_nid_postfix(GuestLocale::CollateFacet* self, std::size_t references) {
-    ConstructNamedCollate(self, "C", references);
+    ConstructNamedCollate(self, BaseCollate(), "C", references, __func__);
 }
 
 void APS5_VABI _ZNSt7collateIcEC1EPKcm_nid_postfix(GuestLocale::CollateFacet* self, const char* localeName, std::size_t references) {
-    ConstructNamedCollate(self, localeName, references);
+    ConstructNamedCollate(self, BaseCollate(), localeName, references, __func__);
 }
 
 void APS5_VABI _ZNSt7collateIcEC1ERKSt8_Locinfom_nid_postfix(GuestLocale::CollateFacet* self, const GuestLocale::LocinfoStorage* locinfo, std::size_t references) {
-    if (self == nullptr || !Writable(self, sizeof(*self)))
-        throw std::invalid_argument("collate<char>::collate: unwritable object");
-    if (locinfo == nullptr || !CheckReadable(locinfo, sizeof(*locinfo)))
-        throw std::invalid_argument("collate<char>::collate: unreadable _Locinfo");
-    InitCollateFacet(self, references);
-}
-
-void APS5_VABI _ZNSt7collateIcEC2EPKcm_nid_postfix(GuestLocale::CollateFacet* self, const char* localeName, std::size_t references) {
-    ConstructNamedCollate(self, localeName, references);
+    ConstructCollateFromLocinfo(self, BaseCollate(), locinfo, references, __func__);
 }
 
 void APS5_VABI _ZNSt7collateIcEC2Em_nid_postfix(GuestLocale::CollateFacet* self, std::size_t references) {
-    ConstructNamedCollate(self, "C", references);
+    ConstructNamedCollate(self, BaseCollate(), "C", references, __func__);
+}
+
+void APS5_VABI _ZNSt7collateIcEC2EPKcm_nid_postfix(GuestLocale::CollateFacet* self, const char* localeName, std::size_t references) {
+    ConstructNamedCollate(self, BaseCollate(), localeName, references, __func__);
 }
 
 void APS5_VABI _ZNSt7collateIcEC2ERKSt8_Locinfom_nid_postfix(GuestLocale::CollateFacet* self, const GuestLocale::LocinfoStorage* locinfo, std::size_t references) {
-    _ZNSt7collateIcEC1ERKSt8_Locinfom_nid_postfix(self, locinfo, references);
+    ConstructCollateFromLocinfo(self, BaseCollate(), locinfo, references, __func__);
+}
+
+void APS5_VABI _ZNSt7collateIcE5_InitERKSt8_Locinfo_nid_postfix(GuestLocale::CollateFacet* self, const GuestLocale::LocinfoStorage* locinfo) {
+    InitCollateData(self, locinfo, __func__);
+}
+
+void APS5_VABI _ZNSt7collateIwEC1Em_nid_postfix(GuestLocale::CollateFacet* self, std::size_t references) {
+    ConstructNamedCollate(self, *GuestWideCollateVtable_nid_no_patch(), "C", references, __func__);
+}
+
+void APS5_VABI _ZNSt7collateIwEC1EPKcm_nid_postfix(GuestLocale::CollateFacet* self, const char* localeName, std::size_t references) {
+    ConstructNamedCollate(self, *GuestWideCollateVtable_nid_no_patch(), localeName, references, __func__);
+}
+
+void APS5_VABI _ZNSt7collateIwEC1ERKSt8_Locinfom_nid_postfix(GuestLocale::CollateFacet* self, const GuestLocale::LocinfoStorage* locinfo, std::size_t references) {
+    ConstructCollateFromLocinfo(self, *GuestWideCollateVtable_nid_no_patch(), locinfo, references, __func__);
+}
+
+void APS5_VABI _ZNSt7collateIwEC2Em_nid_postfix(GuestLocale::CollateFacet* self, std::size_t references) {
+    ConstructNamedCollate(self, *GuestWideCollateVtable_nid_no_patch(), "C", references, __func__);
+}
+
+void APS5_VABI _ZNSt7collateIwEC2EPKcm_nid_postfix(GuestLocale::CollateFacet* self, const char* localeName, std::size_t references) {
+    ConstructNamedCollate(self, *GuestWideCollateVtable_nid_no_patch(), localeName, references, __func__);
+}
+
+void APS5_VABI _ZNSt7collateIwEC2ERKSt8_Locinfom_nid_postfix(GuestLocale::CollateFacet* self, const GuestLocale::LocinfoStorage* locinfo, std::size_t references) {
+    ConstructCollateFromLocinfo(self, *GuestWideCollateVtable_nid_no_patch(), locinfo, references, __func__);
+}
+
+void APS5_VABI _ZNSt7collateIwE5_InitERKSt8_Locinfo_nid_postfix(GuestLocale::CollateFacet* self, const GuestLocale::LocinfoStorage* locinfo) {
+    InitCollateData(self, locinfo, __func__);
 }
 
 void APS5_VABI _ZNSt7collateIcED0Ev_nid_postfix(GuestLocale::CollateFacet* self) {

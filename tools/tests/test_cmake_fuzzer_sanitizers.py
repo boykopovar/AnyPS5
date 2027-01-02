@@ -28,6 +28,11 @@ class Tests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("do not combine it with ANYPS5_ENABLE_TSAN", result.stderr)
 
+    def test_asan_and_tsan_are_rejected_before_compiler_checks(self):
+        result = configure(self.root / "asan-tsan", "-DANYPS5_ENABLE_ASAN=ON", "-DANYPS5_ENABLE_TSAN=ON")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("ANYPS5_ENABLE_ASAN and ANYPS5_ENABLE_TSAN cannot be combined", result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

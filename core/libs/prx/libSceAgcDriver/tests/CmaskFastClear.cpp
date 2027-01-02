@@ -1,12 +1,21 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ColorTargetLayout.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
+#include "execution/BatchHold.hpp"
 #include "Cover_vert_spv.h"
 #include "Cover_frag_spv.h"
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -18,6 +27,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -180,12 +190,81 @@ void queuedClear(AgcDriver::VulkanDevice& device) {
         std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
         const std::vector<std::byte> cleared(color.cmaskBytes);
         const auto stamp = AgcDriver::GuestMemory::MarkWritten(color.cmaskAddress, cleared.size());
-        const int reason = device.WriteLabelOnGpu(color.cmaskAddress, cleared, stamp, 0, false);
+        const int reason = device.WriteLabelOnGpu(color.cmaskAddress, cleared, AgcDriver::GuestMemory::LabelStoreWidth(color.cmaskAddress, cleared.size()), stamp, 0, false);
         Require(reason == 0, "the CMASK clear was not queued behind the draw, reason " + std::to_string(reason));
     }
     draw(device, color, {{40, 0}, {Width - 40, Height}}, false);
     draw(device, color, {{0, 0}, {Width, 4}}, false);
     expect(device, color, [](std::uint32_t x, std::uint32_t y) { return x >= 40 || y < 4 ? Drawn : Clear; }, "a target cleared by a queued store between draws");
+}
+
+std::span<std::uint8_t> importableCmask(std::size_t bytes) {
+    constexpr std::size_t blockBytes = 65536;
+#ifdef _WIN32
+    auto* block = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, blockBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+#else
+    auto* block = static_cast<std::uint8_t*>(std::aligned_alloc(blockBytes, blockBytes));
+#endif
+    Require(block != nullptr && bytes <= blockBytes, "cannot allocate a block for the CMASK");
+    GuestAllocations::Mutation().Add(block, blockBytes, true, true, true);
+    return {block, bytes};
+}
+
+void finish(std::uint64_t address, std::size_t bytes, bool submitted = false) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    for (bool finished = false; !finished; std::this_thread::yield()) {
+        Require(std::chrono::steady_clock::now() < deadline, "the recorder never listed a finished fill of the CMASK");
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        if (!submitted) Recorder::Active()->Submit();
+        submitted = true;
+        finished = Recorder::Active()->FinishedWriteOverlaps(address, bytes);
+    }
+}
+
+bool finishedClear(AgcDriver::VulkanDevice& device) {
+    auto color = target(ColorTileMode::RenderTarget);
+    const auto cmask = importableCmask(color.cmaskBytes);
+    color.cmaskAddress = reinterpret_cast<std::uintptr_t>(cmask.data());
+    color.dccAddress = reinterpret_cast<std::uintptr_t>(Keys.data());
+    Keys.fill(0xffu);
+    prepare(color, [](std::uint32_t, std::uint32_t) { return false; });
+    {
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        if (!device.FillBuffer(color.cmaskAddress, color.cmaskBytes, std::array<std::uint32_t, 4>{})) {
+            std::printf("the case of a finished clear is left out, the device does not import guest memory\n");
+            return false;
+        }
+    }
+    finish(color.cmaskAddress, color.cmaskBytes);
+    std::ranges::fill(cmask, std::uint8_t{0xffu});
+    draw(device, color, {{0, 0}, {20, Height}});
+    expect(device, color, [](std::uint32_t x, std::uint32_t) { return x < 20 ? Drawn : Stale; }, "a DCC target whose CMASK the title expanded after a finished clear");
+    Require(std::ranges::all_of(cmask, [](std::uint8_t value) { return value == 0xffu; }), "a draw changed the CMASK that the title had expanded after a finished clear");
+
+    const std::string partly = "a DCC target whose CMASK a finished clear, the title and a fill that is not finished wrote";
+    const auto rest = color.cmaskAddress + color.cmaskBytes / 2u;
+    prepare(color, [](std::uint32_t, std::uint32_t) { return false; });
+    BatchHold hold(Recorder::Active()->Device());
+    {
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        std::array<std::uint32_t, 4> pattern{};
+        Require(device.FillBuffer(color.cmaskAddress, color.cmaskBytes, pattern), partly + ": the device refused the clear");
+        hold.Arm(*Recorder::Active());
+        Recorder::Active()->Submit();
+        pattern.fill(~0u);
+        Require(device.FillBuffer(rest, color.cmaskBytes / 2u, pattern), partly + ": the device refused the fill of the second half");
+    }
+    Require(hold.Release() == VK_SUCCESS, partly + ": cannot release the clear");
+    finish(color.cmaskAddress, color.cmaskBytes, true);
+    std::ranges::fill(cmask.first(color.cmaskBytes / 2u), std::uint8_t{0xffu});
+    draw(device, color, {{0, 0}, {20, Height}}, false);
+    {
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        Require(std::ranges::any_of(Recorder::Active()->PendingWritesOver(rest, color.cmaskBytes / 2u), [](const auto& write) { return write.word == 0xffffffff; }), partly + ": the draw waited for the fill");
+    }
+    expect(device, color, [](std::uint32_t x, std::uint32_t) { return x < 20 ? Drawn : Stale; }, partly);
+    Require(std::ranges::all_of(cmask, [](std::uint8_t value) { return value == 0xffu; }), partly + ": the CMASK was not left expanded");
+    return true;
 }
 
 void unknownCode(AgcDriver::VulkanDevice& device) {
@@ -326,6 +405,7 @@ int main() {
         run(*device, ColorTileMode::RenderTarget, "SW_64KB_R_X");
         for (const std::uint32_t slice : {1u, 2u, 3u, 8u}) run(*device, ColorTileMode::RenderTarget, "SW_64KB_R_X", slice);
         queuedClear(*device);
+        const bool importsMemory = finishedClear(*device);
         unknownCode(*device);
         oneFragment(*device);
         dccTarget(*device);
@@ -343,6 +423,7 @@ int main() {
             mutation.Remove(LayerKeys.data());
             mutation.Remove(OtherStorage.data());
         }
+        if (!importsMemory) return VulkanTestSkipped;
         std::cout << "CMASK fast clear draw and eliminate tests passed\n";
         return 0;
     } catch (const std::exception& error) {

@@ -780,7 +780,70 @@ static void CheckSendReceiveFaults() {
     }
 }
 
+static void CheckReceiveBeforeFirstSend(int family) {
+    const auto failsWithAgain = [](std::int64_t result) { return result == -1 && *__error_nid_postfix() == 35; };
+    char buffer[16]{};
+    const int polled = socket_nid_postfix(family, 2 | 0x20000000, 0);
+    if (polled < 0 && family == 28 && *__error_nid_postfix() == 47) return;
+    Require(polled >= 0);
+    Require(failsWithAgain(recv_nid_postfix(polled, buffer, sizeof(buffer), 0)));
+    Require(failsWithAgain(recvfrom_nid_postfix(polled, buffer, sizeof(buffer), 0, nullptr, nullptr)));
+    Require(failsWithAgain(read_nid_postfix(polled, buffer, sizeof(buffer))));
+    Require(close_nid_postfix(polled) == 0);
+
+    const int peer = socket_nid_postfix(family, 2, 0);
+    const int waiting = socket_nid_postfix(family, 2, 0);
+    Require(peer >= 0 && waiting >= 0);
+    std::array<unsigned char, 28> address{};
+    const std::uint32_t length = family == 2 ? 16 : 28;
+    address[0] = static_cast<unsigned char>(length);
+    address[1] = static_cast<unsigned char>(family);
+    if (family == 2) address[4] = 127, address[7] = 1;
+    else address[23] = 1;
+    const int bound = bind_nid_postfix(peer, address.data(), length);
+    if (bound < 0 && family == 28 && *__error_nid_postfix() == 49) {
+        Require(close_nid_postfix(waiting) == 0 && close_nid_postfix(peer) == 0);
+        return;
+    }
+    Require(bound == 0);
+    std::uint32_t size = length;
+    Require(getsockname_nid_postfix(peer, address.data(), &size) == 0);
+    std::atomic<bool> finished = false;
+    std::int64_t received = 0;
+    char answer[16]{};
+    std::thread receiver([&] {
+        received = recvfrom_nid_postfix(waiting, answer, sizeof(answer), 0, nullptr, nullptr);
+        finished = true;
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    Require(!finished);
+    Require(sendto_nid_postfix(waiting, "ping", 5, 0, address.data(), length) == 5);
+    std::array<unsigned char, 28> source{};
+    size = length;
+    Require(recvfrom_nid_postfix(peer, buffer, sizeof(buffer), 0, source.data(), &size) == 5);
+    Require(sendto_nid_postfix(peer, "pong", 5, 0, source.data(), size) == 5);
+    receiver.join();
+    Require(received == 5 && std::strcmp(answer, "pong") == 0);
+    Require(close_nid_postfix(waiting) == 0 && close_nid_postfix(peer) == 0);
+
+    const int ended = socket_nid_postfix(family, 2, 0);
+    Require(ended >= 0);
+    finished = false;
+    std::thread blocked([&] {
+        char ignored[4];
+        received = recvfrom_nid_postfix(ended, ignored, sizeof(ignored), 0, nullptr, nullptr);
+        finished = true;
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    Require(!finished);
+    static_cast<void>(shutdown_nid_postfix(ended, 0));
+    blocked.join();
+    Require(received == 0 && close_nid_postfix(ended) == 0);
+}
+
 int main() {
+    CheckReceiveBeforeFirstSend(2);
+    CheckReceiveBeforeFirstSend(28);
     CheckPointerFaults();
     CheckSendReceiveFaults();
     CheckAddressLengths(2);

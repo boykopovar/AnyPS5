@@ -5,6 +5,7 @@
 #include "SpirvBackend/SpirvEmitter.hpp"
 #include "BdaAbi.hpp"
 #include <array>
+#include <vector>
 #include <functional>
 
 namespace ShaderRecompiler {
@@ -32,6 +33,7 @@ std::uint32_t EmitBdaRead(SpirvValueEmitContext& ctx, const IrValue& inst, std::
 std::uint32_t EmitBdaReadBytes(SpirvValueEmitContext& ctx, const IrValue& inst, std::uint32_t address, std::uint32_t bytes);
 void EmitBdaWrite(SpirvValueEmitContext& ctx, const IrValue& inst, std::uint32_t address, std::uint32_t value, std::uint32_t bits = 32u);
 void EmitBdaStore(SpirvValueEmitContext& ctx, const IrValue& inst, std::uint32_t address, std::uint32_t value, std::uint32_t bits);
+void EmitBdaStoreBarrier(SpirvEmitterState& state);
 void DefineBdaByteWriteFunctions(SpirvEmitterState& state);
 void EmitBdaDwordWrites(SpirvValueEmitContext& ctx, const IrValue& inst, std::uint32_t address, std::uint32_t offset, std::uint32_t dwords, std::uint32_t value);
 std::uint32_t EmitBdaAtomic(SpirvValueEmitContext& ctx, const IrValue& inst, std::uint32_t address, std::uint32_t bytes, const std::function<std::uint32_t(std::uint32_t)>& operation);
@@ -40,6 +42,13 @@ std::uint32_t EmitBdaAtomic(SpirvValueEmitContext& ctx, const IrValue& inst, std
 // the only path under APS5_BDA_BYTE_READS=1). Dwords the program never extracts are neither read
 std::array<std::uint32_t, 4> EmitBdaDwordReads(SpirvValueEmitContext& ctx, const IrValue& inst, std::uint32_t address, std::uint32_t offset, std::uint32_t dwords, bool everyDword = false, std::uint32_t usedDwords = 0u);
 std::uint32_t EmitBdaGuardedDwordRead(SpirvValueEmitContext& ctx, const IrValue& inst, std::uint32_t address, std::uint32_t enable);
+struct BdaLoopRead {
+    const IrValue* inst = nullptr;
+    std::uint32_t offset = 0;
+    std::uint32_t used = 0;
+};
+std::vector<std::array<std::uint32_t, 4>> EmitBdaDwordReadLoop(SpirvValueEmitContext& ctx, std::uint32_t address, const std::vector<BdaLoopRead>& reads);
+std::array<std::uint32_t, 4> EmitBdaSpanRead(SpirvValueEmitContext& ctx, const IrValue& inst, std::uint32_t address, std::uint32_t used);
 bool BdaByteReadsForced();
 std::uint32_t AddBdaAddress(SpirvValueEmitContext& ctx, const IrValue& inst, std::uint32_t address, std::uint32_t offset, bool subtract);
 bool RoutesApertures(const SpirvEmitterState& state, const MemoryInfo& mem);

@@ -1,12 +1,16 @@
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
 #include "prx/libSceNKWebKit/src/WtfStringAbi.hpp"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <string>
+#include <thread>
 #include <utility>
+#include <vector>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -249,6 +253,27 @@ void TestBaseObjectEntryPoints() {
     Require(localName.string.impl->refCount == 2);
 }
 
+void TestNamesOnThreads() {
+    std::vector<std::thread> threads;
+    std::atomic<int> correctNames { 0 };
+    for (int thread = 0; thread < 4; ++thread) {
+        threads.emplace_back([&correctNames, thread] {
+            const AtomString prefix = Atom("p");
+            for (int index = 0; index < 2000; ++index) {
+                const std::string text = "Name" + std::to_string(thread) + "x" + std::to_string(index);
+                const AtomString localName = Atom(text.c_str());
+                QualifiedName first = Construct(prefix, localName, prefix);
+                QualifiedName second = Construct(prefix, localName, prefix);
+                if (first.m_impl == second.m_impl && first.m_impl->m_localName == localName.string.impl) ++correctNames;
+                Deref(second);
+                Deref(first);
+            }
+        });
+    }
+    for (std::thread& thread : threads) thread.join();
+    Require(correctNames == 8000);
+}
+
 void TestNullArguments() {
     AtomString atom = Atom("a");
     QualifiedName name { nullptr };
@@ -428,6 +453,7 @@ int main() {
     TestEmptyNamespace();
     TestDestroyedEntryIsReplaced();
     TestBaseObjectEntryPoints();
+    TestNamesOnThreads();
     TestNullArguments();
     TestGuestPointers();
     return 0;

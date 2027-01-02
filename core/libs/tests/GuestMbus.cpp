@@ -1,4 +1,5 @@
 #include "prx/libSceMbus/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 
@@ -9,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
+#include <string_view>
 #include <type_traits>
 
 static_assert(std::is_same_v<decltype(&sceMbusEventCallbackFuncsInit_), void (APS5_VABI *)(MbusEventCallbacks*, std::uint32_t)>);
@@ -22,6 +24,16 @@ void Require(bool condition, const char* message) {
         std::fprintf(stderr, "DeviceService: %s\n", message);
         std::abort();
     }
+}
+
+bool ThrowsGuestFault(auto call, std::string_view name) {
+    try {
+        call();
+    } catch (const GuestFaultError& error) {
+        const std::string_view message(error.what());
+        return message.substr(0, message.find(' ')) == name;
+    }
+    return false;
 }
 
 void CheckDeviceIdConversion() {
@@ -52,15 +64,36 @@ void CheckDeviceIdConversion() {
     }
     Require(sceMbusConvertToMbusDeviceId(1, 0, nullptr) == unconvertibleClass, "refusal without an output");
     constexpr auto invalidArgument = static_cast<std::int32_t>(0x809B0080u);
+    deviceClass = 7;
     errno = 71;
-    Require(sceMbusConvertToLocalDeviceId(0x0020123456789ABCull, reinterpret_cast<std::uint32_t*>(0x10), &deviceClass) == invalidArgument, "unwritable local id accepted");
+    Require(ThrowsGuestFault([&] {
+        sceMbusConvertToLocalDeviceId(0x0020123456789ABCull, reinterpret_cast<std::uint32_t*>(0x10), &deviceClass);
+    }, "sceMbusConvertToLocalDeviceId"), "unwritable local id did not fault");
+    Require(deviceClass == 7, "unwritable local id modified device class");
     Require(errno == 71, "errno modified by unwritable local id check");
+    local = 7;
+    errno = 71;
     Require(sceMbusConvertToLocalDeviceId(0x0020123456789ABCull, &local, reinterpret_cast<std::uint32_t*>(0x10)) == invalidArgument, "unwritable device class accepted");
+    Require(local == 0x56789ABC, "unwritable device class skipped local id write");
     Require(errno == 71, "errno modified by unwritable device class check");
-    Require(sceMbusConvertToLocalDeviceId2(0x0010123456789ABCull, 0x10, reinterpret_cast<std::uint64_t*>(0x10)) == invalidArgument, "unwritable local id 2 accepted");
+    errno = 71;
+    Require(sceMbusConvertToLocalDeviceId(0x0020123456789ABCull, nullptr, reinterpret_cast<std::uint32_t*>(0x10)) == invalidArgument, "unwritable device class without local id accepted");
+    Require(errno == 71, "errno modified by unwritable device class check without local id");
+    errno = 71;
+    Require(ThrowsGuestFault([&] {
+        sceMbusConvertToLocalDeviceId2(0x0010123456789ABCull, 0x10, reinterpret_cast<std::uint64_t*>(0x10));
+    }, "sceMbusConvertToLocalDeviceId2"), "unwritable local id 2 did not fault");
     Require(errno == 71, "errno modified by unwritable local id 2 check");
-    Require(sceMbusConvertToMbusDeviceId(0x123456789ABCull, 0x20, reinterpret_cast<std::uint64_t*>(0x10)) == invalidArgument, "unwritable mbus device id accepted");
+    errno = 71;
+    Require(ThrowsGuestFault([&] {
+        sceMbusConvertToMbusDeviceId(0x123456789ABCull, 0x20, reinterpret_cast<std::uint64_t*>(0x10));
+    }, "sceMbusConvertToMbusDeviceId"), "unwritable mbus device id did not fault");
     Require(errno == 71, "errno modified by unwritable mbus device id check");
+    errno = 71;
+    Require(ThrowsGuestFault([&] {
+        sceMbusConvertToMbusDeviceId(0x123456789ABCull, 0x30, reinterpret_cast<std::uint64_t*>(0x10));
+    }, "sceMbusConvertToMbusDeviceId"), "unwritable mbus device id for unconvertible class did not fault");
+    Require(errno == 71, "errno modified by unwritable mbus device id check for unconvertible class");
 }
 
 void CheckInit() {

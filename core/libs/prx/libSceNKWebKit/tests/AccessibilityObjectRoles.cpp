@@ -1,6 +1,7 @@
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
 
 #include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -14,7 +15,20 @@
 #include <windows.h>
 #else
 #include <sys/mman.h>
+#include <unistd.h>
 #endif
+
+static std::size_t HostPageSize() {
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    return info.dwPageSize;
+#else
+    const long size = sysconf(_SC_PAGESIZE);
+    return size > 0 ? static_cast<std::size_t>(size) : 4096;
+#endif
+}
+
 
 static void Check(bool value, int line) {
     if (!value) {
@@ -147,16 +161,17 @@ bool Rejected(const NKWebKit::WtfAbi::String* value) {
 }
 
 unsigned char* MapGuardedPage() {
+    const std::size_t pageSize = HostPageSize();
 #ifdef _WIN32
-    auto* pages = static_cast<unsigned char*>(VirtualAlloc(nullptr, 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    auto* pages = static_cast<unsigned char*>(VirtualAlloc(nullptr, pageSize * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
     Require(pages != nullptr);
     DWORD previous = 0;
-    Require(VirtualProtect(pages + 4096, 4096, PAGE_NOACCESS, &previous) != 0);
+    Require(VirtualProtect(pages + pageSize, pageSize, PAGE_NOACCESS, &previous) != 0);
 #else
-    void* mapped = mmap(nullptr, 8192, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    void* mapped = mmap(nullptr, pageSize * 2, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
     Require(mapped != MAP_FAILED);
     auto* pages = static_cast<unsigned char*>(mapped);
-    Require(mprotect(pages + 4096, 4096, PROT_NONE) == 0);
+    Require(mprotect(pages + pageSize, pageSize, PROT_NONE) == 0);
 #endif
     return pages;
 }
@@ -165,7 +180,7 @@ void UnmapGuardedPage(unsigned char* pages) {
 #ifdef _WIN32
     Require(VirtualFree(pages, 0, MEM_RELEASE) != 0);
 #else
-    Require(munmap(pages, 8192) == 0);
+    Require(munmap(pages, HostPageSize() * 2) == 0);
 #endif
 }
 
@@ -182,19 +197,20 @@ void TestGuestPointers() {
     Require(Rejected(&str.value));
 
     unsigned char* pages = MapGuardedPage();
-    std::memset(pages, ' ', 4096);
+    const std::size_t pageSize = HostPageSize();
+    std::memset(pages, ' ', pageSize);
     str.impl.data = pages;
-    str.impl.length = 8192;
+    str.impl.length = static_cast<unsigned>(pageSize * 2);
     str.impl.hashAndFlags = kIs8BitFlag;
     Require(Rejected(&str.value));
 
-    std::memcpy(pages + 4096 - 7, "button ", 7);
-    str.impl.data = pages + 4096 - 7;
+    std::memcpy(pages + pageSize - 7, "button ", 7);
+    str.impl.data = pages + pageSize - 7;
     str.impl.length = 100;
     Require(_ZN7WebCore19AccessibilityObject21ariaRoleToWebCoreRoleERKN3WTF6StringE(&str.value) == AccessibilityRole::Button);
     const char16_t wide[] = u"menu ";
-    std::memcpy(pages + 4096 - 10, wide, 10);
-    str.impl.data = pages + 4096 - 10;
+    std::memcpy(pages + pageSize - 10, wide, 10);
+    str.impl.data = pages + pageSize - 10;
     str.impl.hashAndFlags = 0;
     Require(_ZN7WebCore19AccessibilityObject21ariaRoleToWebCoreRoleERKN3WTF6StringE(&str.value) == AccessibilityRole::Menu);
     UnmapGuardedPage(pages);

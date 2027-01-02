@@ -6,7 +6,7 @@
 
 ## change [sceVideoArbitrationInitialize]
 
-- [sceVideoArbitrationInitialize](../../../core/libs/prx/libSceVideoArbitration/Export.cpp) (libSceVideoArbitration) - reads the 0x18-byte parameter block via `GuestCopyIn_nid_no_patch` preserving `errno` and returns `0x819E0002` when null, unreadable, or `size != 0x18` (the console module reads unchecked). The usermode state machine tracks initialization, callback storage, and pending-event checks without creating the `SceVideoArbitration` event flag, validating `+0x8`/`+0x10` fields against pthread attributes, or spawning the listener thread.
+- [sceVideoArbitrationInitialize](../../../core/libs/prx/libSceVideoArbitration/Export.cpp) (libSceVideoArbitration) - returns `0x819E0002` for a null parameter block or `size != 0x18`; the console module reads the block unchecked, so an unreadable size, or an unreadable rest of a block whose size is 0x18, calls `GuestFault_nid_no_patch` with `errno` preserved. The usermode state machine tracks initialization, callback storage, and pending-event checks without creating the `SceVideoArbitration` event flag, validating `+0x8`/`+0x10` fields against pthread attributes, or spawning the listener thread.
 
 ## change [The answers without arbitration]
 

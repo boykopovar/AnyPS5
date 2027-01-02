@@ -73,20 +73,20 @@ int main() {
     CheckDecode5(sceOpusMultistreamDecDecodeFloat, "MultistreamDecodeFloat", p);
 
     const auto multi = sceOpusMultistreamDecCreateEx;
-    Require(multi(nullptr, p, 48000, 1, 0, 1, 0) == Base, "MultistreamCreateEx: null first argument");
-    Require(multi(p, nullptr, 48000, 1, 0, 1, 0) == Base, "MultistreamCreateEx: null state");
-    Require(multi(p, p, 44100, 1, 0, 1, 0) == Base + 2, "MultistreamCreateEx: rate");
-    for (const std::uint32_t channels : {0u, 13u, 0xffffffffu}) Require(multi(p, p, 48000, channels, 0, 1, 0) == Base + 3, "MultistreamCreateEx: channels");
-    for (const std::uint32_t coupled : {0u, 13u}) Require(multi(p, p, 48000, 1, 0, coupled, 0) == Base + 0x16, "MultistreamCreateEx: argument 6");
-    Require(multi(p, p, 48000, 2, 0, 2, 3) == Base + 0x17, "MultistreamCreateEx: argument 7 above argument 6");
-    Require(multi(p, p, 48000, 2, 0, 8, 5) == Base + 3, "MultistreamCreateEx: arguments 6 and 7 above 12");
+    Require(multi(nullptr, p, 48000, 1, 0, 1, 0, nullptr) == Base, "MultistreamCreateEx: null first argument");
+    Require(multi(p, nullptr, 48000, 1, 0, 1, 0, nullptr) == Base, "MultistreamCreateEx: null state");
+    Require(multi(p, p, 44100, 1, 0, 1, 0, nullptr) == Base + 2, "MultistreamCreateEx: rate");
+    for (const std::uint32_t channels : {0u, 13u, 0xffffffffu}) Require(multi(p, p, 48000, channels, 0, 1, 0, nullptr) == Base + 3, "MultistreamCreateEx: channels");
+    for (const std::uint32_t coupled : {0u, 13u}) Require(multi(p, p, 48000, 1, 0, coupled, 0, nullptr) == Base + 0x16, "MultistreamCreateEx: argument 6");
+    Require(multi(p, p, 48000, 2, 0, 2, 3, nullptr) == Base + 0x17, "MultistreamCreateEx: argument 7 above argument 6");
+    Require(multi(p, p, 48000, 2, 0, 8, 5, nullptr) == Base + 3, "MultistreamCreateEx: arguments 6 and 7 above 12");
 
     const auto multiDefault = sceOpusMultistreamDecCreate;
-    Require(multiDefault(nullptr, 48000, 1, 0, 1, 0) == Base, "MultistreamCreate: null state");
-    Require(multiDefault(p, 44100, 1, 0, 1, 0) == Base + 2, "MultistreamCreate: rate");
-    for (const std::uint32_t channels : {0u, 13u}) Require(multiDefault(p, 48000, channels, 0, 1, 0) == Base + 3, "MultistreamCreate: channels");
-    for (const std::uint32_t coupled : {0u, 13u}) Require(multiDefault(p, 48000, 1, 0, coupled, 0) == Base + 0x16, "MultistreamCreate: argument 5");
-    Require(multiDefault(p, 48000, 2, 0, 2, 3) == Base + 0x17, "MultistreamCreate: argument 6 above argument 5");
-    Require(multiDefault(p, 48000, 2, 0, 8, 5) == Base + 3, "MultistreamCreate: arguments 5 and 6 above 12");
+    Require(multiDefault(nullptr, 48000, 1, 0, 1, 0, nullptr) == Base, "MultistreamCreate: null state");
+    Require(multiDefault(p, 44100, 1, 0, 1, 0, nullptr) == Base + 2, "MultistreamCreate: rate");
+    for (const std::uint32_t channels : {0u, 13u}) Require(multiDefault(p, 48000, channels, 0, 1, 0, nullptr) == Base + 3, "MultistreamCreate: channels");
+    for (const std::uint32_t coupled : {0u, 13u}) Require(multiDefault(p, 48000, 1, 0, coupled, 0, nullptr) == Base + 0x16, "MultistreamCreate: argument 5");
+    Require(multiDefault(p, 48000, 2, 0, 2, 3, nullptr) == Base + 0x17, "MultistreamCreate: argument 6 above argument 5");
+    Require(multiDefault(p, 48000, 2, 0, 8, 5, nullptr) == Base + 3, "MultistreamCreate: arguments 5 and 6 above 12");
     return 0;
 }

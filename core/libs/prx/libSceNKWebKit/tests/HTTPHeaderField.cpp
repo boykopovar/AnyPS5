@@ -1,16 +1,19 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/tests/ReturnedOptional.hpp"
 
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <optional>
 #include <string_view>
 #include <stdexcept>
 
 using NKWebKit::WebCoreAbi::HTTPHeaderField;
-using NKWebKit::WebCoreAbi::OptionalHTTPHeaderField;
 using NKWebKit::WtfAbi::String;
 using NKWebKit::WtfAbi::StringImpl;
+
+static NKWebKit::WebKitVersion currentVersion;
 
 static void Check(bool value, int line) {
     if (!value) {
@@ -240,10 +243,14 @@ static void TestAssignSharedFields() {
     }
 }
 
-static OptionalHTTPHeaderField Create(StringImpl& name, StringImpl& value) {
+static std::optional<HTTPHeaderField> Create(String* name, String* value) {
+    return ReturnedOptional::Read<HTTPHeaderField>(currentVersion, _ZN7WebCore15HTTPHeaderField6createEON3WTF6StringES3_, name, value);
+}
+
+static std::optional<HTTPHeaderField> Create(StringImpl& name, StringImpl& value) {
     String nameString(&name);
     String valueString(&value);
-    auto result = _ZN7WebCore15HTTPHeaderField6createEON3WTF6StringES3_(&nameString, &valueString);
+    auto result = Create(&nameString, &valueString);
     nameString.impl = nullptr;
     valueString.impl = nullptr;
     return result;
@@ -253,10 +260,10 @@ static bool Rejects(const char* name, const char* value) {
     auto nameImpl = Make(name);
     auto valueImpl = Make(value);
     auto result = Create(nameImpl, valueImpl);
-    bool rejected = !result.hasValue && nameImpl.refCount == 4 && valueImpl.refCount == 4;
-    if (result.hasValue) {
-        result.field.name.impl = nullptr;
-        result.field.value.impl = nullptr;
+    bool rejected = !result && nameImpl.refCount == 4 && valueImpl.refCount == 4;
+    if (result) {
+        result->name.impl = nullptr;
+        result->value.impl = nullptr;
     }
     return rejected;
 }
@@ -265,10 +272,10 @@ static bool Accepts(const char* value) {
     auto nameImpl = Make("X");
     auto valueImpl = Make(value);
     auto result = Create(nameImpl, valueImpl);
-    bool accepted = result.hasValue && result.field.name.impl == &nameImpl && result.field.value.impl == &valueImpl;
-    if (result.hasValue) {
-        result.field.name.impl = nullptr;
-        result.field.value.impl = nullptr;
+    bool accepted = result && result->name.impl == &nameImpl && result->value.impl == &valueImpl;
+    if (result) {
+        result->name.impl = nullptr;
+        result->value.impl = nullptr;
     }
     return accepted;
 }
@@ -278,13 +285,13 @@ static void TestCreateMovesUntrimmedStrings() {
     auto value = Make("text/html; charset=utf-8");
     String nameString(&name);
     String valueString(&value);
-    auto result = _ZN7WebCore15HTTPHeaderField6createEON3WTF6StringES3_(&nameString, &valueString);
-    Require(result.hasValue);
-    Require(result.field.name.impl == &name && result.field.value.impl == &value);
+    auto result = Create(&nameString, &valueString);
+    Require(result.has_value());
+    Require(result->name.impl == &name && result->value.impl == &value);
     Require(nameString.impl == nullptr && valueString.impl == nullptr);
     Require(name.refCount == 4 && value.refCount == 4);
-    result.field.name.impl = nullptr;
-    result.field.value.impl = nullptr;
+    result->name.impl = nullptr;
+    result->value.impl = nullptr;
 }
 
 static void TestCreateTrimsWhitespace() {
@@ -293,13 +300,14 @@ static void TestCreateTrimsWhitespace() {
     String nameString(&name);
     String valueString(&value);
     {
-        auto result = _ZN7WebCore15HTTPHeaderField6createEON3WTF6StringES3_(&nameString, &valueString);
-        Require(result.hasValue);
-        Require(result.field.name.impl != &name && result.field.value.impl != &value);
-        Require(Equals(result.field.name, "X-Foo") && Equals(result.field.value, "bar"));
+        auto result = Create(&nameString, &valueString);
+        Require(result.has_value());
+        Require(result->name.impl != &name && result->value.impl != &value);
+        Require(Equals(result->name, "X-Foo") && Equals(result->value, "bar"));
+        Require(result->name.impl->refCount == 2 && result->value.impl->refCount == 2);
         Require(nameString.impl == &name && valueString.impl == &value);
         Require(name.refCount == 4 && value.refCount == 4);
-        _ZN7WebCore15HTTPHeaderFieldD1Ev(&result.field);
+        _ZN7WebCore15HTTPHeaderFieldD1Ev(&*result);
     }
     nameString.impl = nullptr;
     valueString.impl = nullptr;
@@ -308,14 +316,14 @@ static void TestCreateTrimsWhitespace() {
     auto plainValue = Make("*/*");
     String paddedString(&paddedName);
     String plainString(&plainValue);
-    auto mixed = _ZN7WebCore15HTTPHeaderField6createEON3WTF6StringES3_(&paddedString, &plainString);
-    Require(mixed.hasValue);
-    Require(Equals(mixed.field.name, "Accept") && mixed.field.name.impl != &paddedName);
-    Require(mixed.field.value.impl == &plainValue && plainString.impl == nullptr);
+    auto mixed = Create(&paddedString, &plainString);
+    Require(mixed.has_value());
+    Require(Equals(mixed->name, "Accept") && mixed->name.impl != &paddedName);
+    Require(mixed->value.impl == &plainValue && plainString.impl == nullptr);
     Require(paddedString.impl == &paddedName);
     paddedString.impl = nullptr;
-    mixed.field.value.impl = nullptr;
-    _ZN7WebCore15HTTPHeaderFieldD1Ev(&mixed.field);
+    mixed->value.impl = nullptr;
+    _ZN7WebCore15HTTPHeaderFieldD1Ev(&*mixed);
 }
 
 static void TestCreate16BitStrings() {
@@ -324,17 +332,16 @@ static void TestCreate16BitStrings() {
     StringImpl name{4, 8, nameCharacters, 0};
     StringImpl value{4, 6, valueCharacters, 0};
     auto result = Create(name, value);
-    Require(result.hasValue);
-    Require(Equals(result.field.name, "Accept"));
-    Require(result.field.value.impl == &value);
-    result.field.value.impl = nullptr;
-    _ZN7WebCore15HTTPHeaderFieldD1Ev(&result.field);
+    Require(result.has_value());
+    Require(Equals(result->name, "Accept"));
+    Require(result->value.impl == &value);
+    result->value.impl = nullptr;
+    _ZN7WebCore15HTTPHeaderFieldD1Ev(&*result);
 
     const char16_t wideValue[] = u"\"\u0100\"";
     StringImpl acceptName{4, 6, u"Accept", 0};
     StringImpl wide{4, 3, wideValue, 0};
-    auto rejected = Create(acceptName, wide);
-    Require(!rejected.hasValue);
+    Require(!Create(acceptName, wide));
 }
 
 static void TestCreateRejectsInvalidFields() {
@@ -357,13 +364,11 @@ static void TestCreateRejectsInvalidFields() {
     String nullValue;
     auto value = Make("v");
     String valueString(&value);
-    auto nullNameResult = _ZN7WebCore15HTTPHeaderField6createEON3WTF6StringES3_(&nullName, &valueString);
-    Require(!nullNameResult.hasValue && valueString.impl == &value);
+    Require(!Create(&nullName, &valueString) && valueString.impl == &value);
     valueString.impl = nullptr;
     auto name = Make("name");
     String nameString(&name);
-    auto nullValueResult = _ZN7WebCore15HTTPHeaderField6createEON3WTF6StringES3_(&nameString, &nullValue);
-    Require(!nullValueResult.hasValue && nameString.impl == &name);
+    Require(!Create(&nameString, &nullValue) && nameString.impl == &name);
     nameString.impl = nullptr;
 }
 
@@ -379,6 +384,17 @@ static void TestCreateValueGrammar() {
     Require(Accepts("\"x\"(y)"));
 }
 
+static void TestCreateWithoutResult() {
+    auto name = Make("Accept");
+    auto value = Make("*/*");
+    String nameString(&name);
+    String valueString(&value);
+    Require(Throws([&] { _ZN7WebCore15HTTPHeaderField6createEON3WTF6StringES3_(nullptr, &nameString, &valueString); }));
+    Require(nameString.impl == &name && valueString.impl == &value);
+    nameString.impl = nullptr;
+    valueString.impl = nullptr;
+}
+
 int main() {
     TestMoveConstruct();
     TestNullStrings();
@@ -386,10 +402,14 @@ int main() {
     TestAssign();
     TestAssignSharedFields();
     TestNull();
-    TestCreateMovesUntrimmedStrings();
-    TestCreateTrimsWhitespace();
-    TestCreate16BitStrings();
-    TestCreateRejectsInvalidFields();
-    TestCreateValueGrammar();
+    TestCreateWithoutResult();
+    ReturnedOptional::ForEachProgram([](NKWebKit::WebKitVersion version) {
+        currentVersion = version;
+        TestCreateMovesUntrimmedStrings();
+        TestCreateTrimsWhitespace();
+        TestCreate16BitStrings();
+        TestCreateRejectsInvalidFields();
+        TestCreateValueGrammar();
+    });
     return 0;
 }

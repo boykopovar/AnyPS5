@@ -1,5 +1,6 @@
 #include "prx/libSceAgc/Shader/include/GsOversubscription.hpp"
 #include "SceShaders.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/Shutdown.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceAgc/Shader/include/ShaderConstants.hpp"
@@ -24,6 +25,16 @@ struct GsSetup {
 
 void check(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
+}
+
+template <typename TAction>
+void expectFault(TAction action) {
+    try {
+        action();
+    } catch (const GuestFaultError&) {
+        return;
+    }
+    throw std::runtime_error("expected a console fault");
 }
 
 template <typename TAction>
@@ -108,8 +119,9 @@ void testRejections() {
     makeGs(setup, 2u << 11u, 4, 3u << 2u, 0, 64, false);
     auto regs = filled();
     const auto saved = regs;
-    expectFailure([&] { sceAgcGetGsOversubscription(nullptr, &setup.shader, 1u << 20u, 0.5f); });
-    expectFailure([&] { sceAgcGetGsOversubscription(regs.data(), nullptr, 1u << 20u, 0.5f); });
+    expectFault([&] { sceAgcGetGsOversubscription(nullptr, &setup.shader, 1u << 20u, 0.5f); });
+    expectFault([&] { sceAgcGetGsOversubscription(nullptr, nullptr, 0, 0.5f); });
+    expectFault([&] { sceAgcGetGsOversubscription(regs.data(), nullptr, 0x10000u, 0.5f); });
     expectFailure([&] { sceAgcGetGsOversubscription(regs.data(), &setup.shader, 1u << 20u, -2.0f); });
     expectFailure([&] { sceAgcGetGsOversubscription(regs.data(), &setup.shader, 1u << 20u, std::nanf("")); });
     setup.shader.specials = nullptr;
@@ -130,8 +142,8 @@ void testUnmappedPointers() {
     auto* unmappedRegs = reinterpret_cast<ShaderRegister*>(std::uintptr_t{0x10});
     static const Registers readOnly{};
     auto* readOnlyRegs = const_cast<ShaderRegister*>(readOnly.data());
-    expectFailure([&] { sceAgcGetGsOversubscription(unmappedRegs, nullptr, 0, 0.5f); });
-    expectFailure([&] { sceAgcGetGsOversubscription(readOnlyRegs, &setup.shader, 1u << 20u, 0.5f); });
+    expectFault([&] { sceAgcGetGsOversubscription(unmappedRegs, nullptr, 0, 0.5f); });
+    expectFault([&] { sceAgcGetGsOversubscription(readOnlyRegs, &setup.shader, 1u << 20u, 0.5f); });
     check(readOnly[0].offset == 0 && readOnly[1].offset == 0, "a read-only register array was written");
     expectFailure([&] { sceAgcGetGsOversubscription(regs.data(), reinterpret_cast<const Shader*>(std::uintptr_t{0x10}), 1u << 20u, 0.5f); });
     setup.shader.specials = reinterpret_cast<ShaderSpecialRegs*>(std::uintptr_t{0x10});

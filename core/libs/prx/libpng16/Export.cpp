@@ -1,4 +1,5 @@
 #include "prx/libpng16/include/Exports.hpp"
+#include "prx/libc/include/General.hpp"
 #include <png.h>
 
 extern "C" {
@@ -12,11 +13,19 @@ void APS5_VABI png_build_grayscale_palette_nid_postfix(int bit_depth, png_colorp
 }
 
 void APS5_VABI png_convert_from_struct_tm_nid_postfix(png_timep ptime, const std::tm *ttime) {
-    png_convert_from_struct_tm(ptime, ttime);
+    std::tm localTime{};
+    png_time local{};
+    if (!GuestCopyIn_nid_no_patch(&localTime, ttime, sizeof(localTime))) GuestFault_nid_no_patch(__func__);
+    if (!GuestWritable_nid_no_patch(ptime, sizeof(local))) GuestFault_nid_no_patch(__func__);
+    png_convert_from_struct_tm(&local, &localTime);
+    if (!GuestCopyOut_nid_no_patch(ptime, &local, sizeof(local))) GuestFault_nid_no_patch(__func__);
 }
 
 void APS5_VABI png_convert_from_time_t_nid_postfix(png_timep ptime, time_t ttime) {
-    png_convert_from_time_t(ptime, ttime);
+    png_time local{};
+    if (!GuestWritable_nid_no_patch(ptime, sizeof(local))) GuestFault_nid_no_patch(__func__);
+    png_convert_from_time_t(&local, ttime);
+    if (!GuestCopyOut_nid_no_patch(ptime, &local, sizeof(local))) GuestFault_nid_no_patch(__func__);
 }
 
 png_const_charp APS5_VABI png_convert_to_rfc1123_nid_postfix(png_structp png_ptr, png_const_timep ptime) {
@@ -44,15 +53,24 @@ int APS5_VABI png_reset_zstream_nid_postfix(png_structp png_ptr) {
 }
 
 void APS5_VABI png_save_int_32_nid_postfix(png_bytep buf, png_int_32 i) {
-    png_save_int_32(buf, i);
+    png_byte local[4];
+    if (!GuestWritable_nid_no_patch(buf, sizeof(local))) GuestFault_nid_no_patch(__func__);
+    png_save_int_32(local, i);
+    if (!GuestCopyOut_nid_no_patch(buf, local, sizeof(local))) GuestFault_nid_no_patch(__func__);
 }
 
 void APS5_VABI png_save_uint_16_nid_postfix(png_bytep buf, unsigned int i) {
-    png_save_uint_16(buf, i);
+    png_byte local[2];
+    if (!GuestWritable_nid_no_patch(buf, sizeof(local))) GuestFault_nid_no_patch(__func__);
+    png_save_uint_16(local, i);
+    if (!GuestCopyOut_nid_no_patch(buf, local, sizeof(local))) GuestFault_nid_no_patch(__func__);
 }
 
 void APS5_VABI png_save_uint_32_nid_postfix(png_bytep buf, png_uint_32 i) {
-    png_save_uint_32(buf, i);
+    png_byte local[4];
+    if (!GuestWritable_nid_no_patch(buf, sizeof(local))) GuestFault_nid_no_patch(__func__);
+    png_save_uint_32(local, i);
+    if (!GuestCopyOut_nid_no_patch(buf, local, sizeof(local))) GuestFault_nid_no_patch(__func__);
 }
 
 }
