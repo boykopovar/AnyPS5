@@ -302,11 +302,11 @@ std::int32_t lineWidth(std::size_t characters) {
     return characters == 0 ? 0 : static_cast<std::int32_t>(characters) * KeyboardMetrics::Advance - 1;
 }
 
-void line(OverlayLayout& layout, const std::u16string& text, const OverlayRect& panel, std::int32_t x, std::int32_t width, std::int32_t y, std::int32_t scale, OverlayColor color) {
+void line(OverlayLayout& layout, const std::u16string& text, const OverlayRect& panel, std::int32_t x, std::int32_t width, std::int32_t y, std::int32_t scale, OverlayColor color, std::size_t maxColumns = std::u16string::npos) {
     std::size_t unused = 0;
     auto characters = decode(text, 0, &unused);
     const auto fits = static_cast<std::size_t>(std::max(0, width - 2 * KeyboardMetrics::Gap + 1) / KeyboardMetrics::Advance);
-    characters.resize(std::min(characters.size(), fits));
+    characters.resize(std::min({characters.size(), fits, maxColumns}));
     const auto start = x + (width - lineWidth(characters.size())) / 2;
     for (std::size_t index = 0; index < characters.size(); ++index) glyph(layout, KeyboardGlyph(characters[index]), panel.x + (start + static_cast<std::int32_t>(index) * KeyboardMetrics::Advance) * scale, panel.y + y * scale, scale, color);
 }
@@ -547,7 +547,7 @@ OverlayLayout LayOutDialog(const ModalDialogView& view, VkExtent2D extent) {
         } else {
             rect(x, rowTop, w, DialogMetrics::ButtonHeight, OverlayColor::Key);
         }
-        line(layout, button.label.substr(0, DialogMetrics::ButtonMaxColumns), layout.bounds, x, w, rowTop + (DialogMetrics::ButtonHeight - KeyboardMetrics::GlyphHeight) / 2, scale, OverlayColor::Text);
+        line(layout, button.label, layout.bounds, x, w, rowTop + (DialogMetrics::ButtonHeight - KeyboardMetrics::GlyphHeight) / 2, scale, OverlayColor::Text, DialogMetrics::ButtonMaxColumns);
         x += w + DialogMetrics::ButtonGap;
     }
     return layout;
