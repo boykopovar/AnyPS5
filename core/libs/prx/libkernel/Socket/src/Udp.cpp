@@ -122,10 +122,11 @@ int NativeSendFlags(int flags) {
 #endif
 }
 int NativeReceiveFlags(int flags, int type) {
-    const int waitAll = type == 1 && (flags & GuestWaitAll) != 0 ? MSG_WAITALL : 0;
 #ifdef _WIN32
-    return (flags & GuestPeek ? MSG_PEEK : 0) | waitAll;
+    static_cast<void>(type);
+    return flags & GuestPeek ? MSG_PEEK : 0;
 #else
+    const int waitAll = type == 1 && (flags & GuestWaitAll) != 0 ? MSG_WAITALL : 0;
     return (flags & GuestPeek ? MSG_PEEK : 0) | (flags & GuestDontWait ? MSG_DONTWAIT : 0) | waitAll;
 #endif
 }
