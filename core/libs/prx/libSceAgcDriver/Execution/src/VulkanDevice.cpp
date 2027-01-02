@@ -8372,6 +8372,7 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
         recorder.OnDiscard([kept, writers] { Graphics::DropCopiedWriter(*writers, kept); });
         if (resources.HasCopiedWrites()) Graphics::AddCopiedWriter(*writers, kept);
     }
+    resources.StoreEvictedImages();
     recordStep(PhaseRecordCompletion);
 }
 
