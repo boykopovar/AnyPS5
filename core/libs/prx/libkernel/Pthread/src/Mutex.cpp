@@ -300,30 +300,22 @@ int APS5_VABI scePthreadMutexDestroy(PthreadMutex* mutex) {
     PthreadMutex destroyed = destroyedMutex();
     if (*mutex == destroyed)
         return SCE_KERNEL_ERROR_EINVAL;
-    if (*mutex == adaptiveInitializer()) {
-        if (!GuestCopyOut_nid_no_patch(mutex, &destroyed, sizeof(destroyed)))
-            return SCE_KERNEL_ERROR_EFAULT;
-        return 0;
-    }
     PthreadMutex released = *mutex;
-    if (released) {
-        if (released->_owner.load(std::memory_order_acquire) != std::thread::id{})
-            return SCE_KERNEL_ERROR_EBUSY;
-        const bool locked = released->_type == MutexType::Recursive ? released->_rmtx.try_lock() : released->_mtx.try_lock();
-        if (!locked)
-            return SCE_KERNEL_ERROR_EBUSY;
-        if (!GuestCopyOut_nid_no_patch(mutex, &destroyed, sizeof(destroyed))) {
-            if (released->_type == MutexType::Recursive) released->_rmtx.unlock();
-            else released->_mtx.unlock();
-            return SCE_KERNEL_ERROR_EFAULT;
-        }
+    if (!isInitializedMutex(released))
+        return 0;
+    if (released->_owner.load(std::memory_order_acquire) != std::thread::id{})
+        return SCE_KERNEL_ERROR_EBUSY;
+    const bool locked = released->_type == MutexType::Recursive ? released->_rmtx.try_lock() : released->_mtx.try_lock();
+    if (!locked)
+        return SCE_KERNEL_ERROR_EBUSY;
+    if (!GuestCopyOut_nid_no_patch(mutex, &destroyed, sizeof(destroyed))) {
         if (released->_type == MutexType::Recursive) released->_rmtx.unlock();
         else released->_mtx.unlock();
-        delete released;
-        return 0;
-    }
-    if (!GuestCopyOut_nid_no_patch(mutex, &destroyed, sizeof(destroyed)))
         return SCE_KERNEL_ERROR_EFAULT;
+    }
+    if (released->_type == MutexType::Recursive) released->_rmtx.unlock();
+    else released->_mtx.unlock();
+    delete released;
     return 0;
 }
 

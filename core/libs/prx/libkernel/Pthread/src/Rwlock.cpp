@@ -82,13 +82,18 @@ static bool ProbeRwlockSlot(const PthreadRwlock* rwlock, PthreadRwlock* value = 
     return true;
 }
 
-bool RwlockOperations::InitializeSlot(PthreadRwlock* rwlock, const char* funcName) {
+PthreadRwlock RwlockOperations::LoadSlot(PthreadRwlock* rwlock, const char* funcName) {
     const int savedErrno = errno;
     const bool readable = ProbeRwlockSlot(rwlock);
     errno = savedErrno;
     if (!readable) GuestFault_nid_no_patch(funcName);
+    return std::atomic_ref<PthreadRwlock>(*rwlock).load(std::memory_order_acquire);
+}
+
+bool RwlockOperations::InitializeSlot(PthreadRwlock* rwlock, const char* funcName) {
+    const int savedErrno = errno;
+    PthreadRwlock current = LoadSlot(rwlock, funcName);
     std::atomic_ref<PthreadRwlock> slot(*rwlock);
-    PthreadRwlock current = slot.load(std::memory_order_acquire);
     if (current == nullptr) {
         if (!GuestWritable_nid_no_patch(rwlock, sizeof(*rwlock))) {
             errno = savedErrno;
@@ -402,9 +407,9 @@ int APS5_VABI scePthreadRwlockTimedwrlock(PthreadRwlock* rwlock, KernelUseconds 
 }
 
 int APS5_VABI scePthreadRwlockUnlock(PthreadRwlock* rwlock) {
-    int error = 0;
-    auto* lock = RequireRwlock(rwlock, __func__, &error);
-    if (!lock) return error ? error : SCE_KERNEL_ERROR_EINVAL;
+    if (!rwlock) throw std::runtime_error(std::string(__func__) + ": null rwlock");
+    auto* lock = RwlockOperations::LoadSlot(rwlock, __func__);
+    if (!lock || lock == DestroyedRwlock) return SCE_KERNEL_ERROR_EINVAL;
     auto state = static_cast<std::uint32_t>(lock->_readers.load(std::memory_order_acquire));
     if ((state & RwlockWriteBit) != 0) {
         if (!OwnsWrite(lock)) return SCE_KERNEL_ERROR_EPERM;

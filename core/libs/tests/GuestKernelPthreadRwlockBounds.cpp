@@ -619,14 +619,14 @@ void TestRwlockLockPointerFaults() {
     checkEfault([&] { return pthread_rwlock_timedwrlock_nid_postfix(readOnly, nullptr) == PosixEfault; });
     checkEfault([&] { return pthread_rwlock_reltimedrdlock_np_nid_postfix(readOnly, 1000) == PosixEfault; });
     checkEfault([&] { return pthread_rwlock_reltimedwrlock_np_nid_postfix(readOnly, 1000) == PosixEfault; });
-    checkEfault([&] { return pthread_rwlock_unlock_nid_postfix(readOnly) == PosixEfault; });
+    Require(pthread_rwlock_unlock_nid_postfix(readOnly) == PosixEinval && *readOnly == nullptr && errno == 71);
     checkEfault([&] { return scePthreadRwlockRdlock(readOnly) == SceKernelErrorEfault; });
     checkEfault([&] { return scePthreadRwlockWrlock(readOnly) == SceKernelErrorEfault; });
     checkEfault([&] { return scePthreadRwlockTryrdlock(readOnly) == SceKernelErrorEfault; });
     checkEfault([&] { return scePthreadRwlockTrywrlock(readOnly) == SceKernelErrorEfault; });
     checkEfault([&] { return scePthreadRwlockTimedrdlock(readOnly, 1000) == SceKernelErrorEfault; });
     checkEfault([&] { return scePthreadRwlockTimedwrlock(readOnly, 1000) == SceKernelErrorEfault; });
-    checkEfault([&] { return scePthreadRwlockUnlock(readOnly) == SceKernelErrorEfault; });
+    Require(scePthreadRwlockUnlock(readOnly) == SceKernelErrorEinval && *readOnly == nullptr && errno == 71);
 
     guard.ProtectReadWrite();
     PthreadRwlock* const initialized = guard.WritableSlot();
