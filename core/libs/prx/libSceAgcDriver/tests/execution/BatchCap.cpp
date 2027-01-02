@@ -138,6 +138,11 @@ void WaitEqual(std::vector<std::uint32_t>& words, volatile std::uint32_t* target
     words.insert(words.end(), {0xc0053c00u, 0x13u, Low(target), High(target), value, 0xffffffffu, 0x19u});
 }
 
+void WaitDeviceIdle(AgcDriver::VulkanDevice& device) {
+    std::lock_guard gpuLock(AgcDriver::GuestMemory::GpuMutex());
+    device.WaitIdle();
+}
+
 void OpenBatch(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
     std::lock_guard gpuLock(AgcDriver::GuestMemory::GpuMutex());
     const std::array<std::uint32_t, 4> zero{};
@@ -180,7 +185,7 @@ void CheckCap(AgcDriver::VulkanDevice& device, const GuestBlock& block, std::uin
         std::lock_guard gpuLock(AgcDriver::GuestMemory::GpuMutex());
         device.SubmitRecorded(false);
     }
-    device.WaitIdle();
+    WaitDeviceIdle(device);
     std::cout << "batch cap " << cap << ": " << site << " checked\n";
 }
 
@@ -237,7 +242,7 @@ void CheckIdleGpu(AgcDriver::VulkanDevice& device, const GuestBlock& block, cons
     RecordWork(device, work, 1);
     Fire(device, packets);
     Require(device.SubmittedEpoch() == epoch + 1 && recorder->OpenBatchSerial() == 0 && Recorder::OpenGuestWork() == 0, "batch cap: " + site + " did not submit the open batch to an idle GPU at the idle cap");
-    device.WaitIdle();
+    WaitDeviceIdle(device);
     std::cout << "batch cap: " << site << " submitted at the idle cap of " << idleCap << " to an idle GPU\n";
 }
 
@@ -253,7 +258,7 @@ void CheckFillBehindIdleSubmit(AgcDriver::VulkanDevice& device, const GuestBlock
     gpuLock.unlock();
     DriverTestAccess::SubmitOpenWork();
     Require(Recorder::Active()->OpenBatchSerial() == 0, "batch cap: the end of a submission left a fill open that followed a submit to an idle GPU");
-    device.WaitIdle();
+    WaitDeviceIdle(device);
 }
 
 struct QueuedCommitBatches {
@@ -298,7 +303,7 @@ void BeforeQueuedDispatch(std::span<const AgcDriver::Graphics::GuestMemorySnapsh
 }
 
 void CheckQueuedDraws(AgcDriver::VulkanDevice& device, const ShaderRecompiler::RecompileResult& work, std::uint64_t idleCap) {
-    device.WaitIdle();
+    WaitDeviceIdle(device);
     QueuedCommitBatches draws{&device, device.SubmittedEpoch()};
     for (std::uint64_t index = 0; index < QueuedCommits; ++index) {
         DrawPipeline::Queue0().Enqueue(DrawPipeline::CommitKind::Draw, [&] {
@@ -313,7 +318,7 @@ void CheckQueuedDraws(AgcDriver::VulkanDevice& device, const ShaderRecompiler::R
     draws.Check("draws", idleCap);
     DriverTestAccess::SubmitOpenWork();
     Require(Recorder::Active()->OpenBatchSerial() == 0, "batch cap: the end of a submission left the last queued draws open after a submit to an idle GPU");
-    device.WaitIdle();
+    WaitDeviceIdle(device);
 }
 
 void SubmitDispatches(Slot& slot, std::uint64_t count) {
@@ -365,7 +370,7 @@ bool HeldWhileBusy(AgcDriver::VulkanDevice& device, GuestBlock& block, const Sha
         Require(device.SubmittedEpoch() == epoch + 1, "batch cap: " + site + " did not submit at the cap while the GPU was busy");
     }
     SubmitOpenBatch(device);
-    device.WaitIdle();
+    WaitDeviceIdle(device);
     return busy;
 }
 
@@ -405,7 +410,7 @@ int RunIdle(std::uint64_t expected) {
 }
 
 void CheckEndOfQueuedDraws(AgcDriver::VulkanDevice& device, const ShaderRecompiler::RecompileResult& work, std::uint64_t cap) {
-    device.WaitIdle();
+    WaitDeviceIdle(device);
     std::atomic<bool> queued{false};
     for (std::uint64_t index = 0; index < cap; ++index) {
         DrawPipeline::Queue0().Enqueue(DrawPipeline::CommitKind::Draw, [&] {
@@ -421,7 +426,7 @@ void CheckEndOfQueuedDraws(AgcDriver::VulkanDevice& device, const ShaderRecompil
     Require(device.SubmittedEpoch() == epoch + 1 && Recorder::Active()->OpenBatchSerial() != 0, "batch cap: the queued draws were not submitted once at the cap");
     DriverTestAccess::SubmitOpenWork();
     Require(Recorder::Active()->OpenBatchSerial() == 0, "batch cap: the end of a submission left the draws open that were recorded after the submit at the cap");
-    device.WaitIdle();
+    WaitDeviceIdle(device);
     std::cout << "batch cap " << cap << ": the end of a submission submitted the draws recorded after the submit at the cap\n";
 }
 

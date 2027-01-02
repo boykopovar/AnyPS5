@@ -296,7 +296,13 @@ void Driver::ReleaseWindow(void* window) {
     if (!device || device->Window() != window) return;
     device->CloseHandoverRequests();
     AwaitLibraryPrebuilds();
-    device.Reset();
+    std::shared_ptr<VulkanDevice> retiring;
+    {
+        std::lock_guard retirement(deviceRetirement);
+        retiring = device.Load();
+        device.Reset();
+    }
+    retiring.reset();
 }
 
 void Driver::checkShaderHotReload() {

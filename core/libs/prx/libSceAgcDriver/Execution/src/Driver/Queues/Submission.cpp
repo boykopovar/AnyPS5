@@ -845,6 +845,24 @@ void Driver::waitRecordedWork(std::shared_ptr<VulkanDevice> localDevice, std::ui
             localDevice.reset();
             throw;
         }
+        bool settled = false;
+        try {
+            settled = localDevice->SettleRecorded(workSerial);
+        } catch (...) {
+            GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Wait);
+            std::lock_guard gpuLock(GuestMemory::GpuMutex());
+            localDevice.reset();
+            throw;
+        }
+        if (settled) {
+            std::lock_guard retirement(deviceRetirement);
+            if (device.Load() == localDevice) {
+                localDevice.reset();
+                GuestMemory::NoteFlipWait(false);
+                return;
+            }
+        }
+        GuestMemory::NoteFlipWait(true);
         GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Wait);
         std::lock_guard gpuLock(GuestMemory::GpuMutex());
         localDevice->ReapRecorded(workSerial);

@@ -233,7 +233,7 @@ private:
     void finishFlipWork(const std::shared_ptr<FlipWork>& work, std::uint64_t workSerial);
     std::uint64_t submitFlipWork(std::uint32_t queue, SubmitCause cause);
     void waitFlipWork(std::uint64_t workSerial);
-    static void waitRecordedWork(std::shared_ptr<VulkanDevice> localDevice, std::uint64_t workSerial);
+    void waitRecordedWork(std::shared_ptr<VulkanDevice> localDevice, std::uint64_t workSerial);
     static void noteCensusCommands(Submission& submission);
     static QueueCensusSegment censusSegment(const Submission& submission);
     static void censusFailureReport() noexcept;
@@ -675,6 +675,7 @@ private:
     std::map<std::uint64_t, ReopenExemption> reopenExemptions;
     static std::optional<ReopenExemption> reopenExemptionOf(const Submission& submission);
     DevicePointer device;
+    AgcDriver::Mutex deviceRetirement;
 
     AgcDriver::Mutex labelStoresMutex;
     std::unordered_map<std::uint64_t, std::array<LabelStore, LabelStoreHistory>> labelStores;
