@@ -2498,7 +2498,207 @@ static void TestCustomMasteringModules() {
 }
 #endif
 
+static void TestUserFx2GuestCopy() {
+    struct Pair {
+        float gain;
+        float bias;
+    };
+    struct State {
+        std::vector<std::uint32_t> flags;
+        uintptr_t target = 0;
+        uintptr_t zeroTarget = 0;
+        void* unreadable = nullptr;
+        void* straddling = nullptr;
+        void* validSplit = nullptr;
+        int tick = 0;
+        int zeroCalls = 0;
+    };
+    static constexpr auto SetupPair = [](Ngs2UserFx2SetupContext* context) APS5_VABI -> std::int32_t {
+        *static_cast<Pair*>(context->param) = {0.5f, 0.25f};
+        return SCE_NGS2_OK;
+    };
+    static constexpr auto ProcessPair = [](Ngs2UserFx2ProcessContext* context) APS5_VABI -> std::int32_t {
+        auto& state = *reinterpret_cast<State*>(context->user_data);
+        const auto* pair = static_cast<const Pair*>(context->param);
+        state.flags.push_back(context->flags);
+        for (std::uint32_t c = 0; c < context->num_output_channels; ++c) {
+            for (std::uint32_t i = 0; i < context->num_grain_samples; ++i) {
+                context->channel_data[c][i] = context->channel_data[c][i] * pair->gain + pair->bias;
+            }
+        }
+        return SCE_NGS2_OK;
+    };
+    static constexpr auto ProcessZero = [](Ngs2UserFx2ProcessContext* context) APS5_VABI -> std::int32_t {
+        auto& state = *reinterpret_cast<State*>(context->user_data);
+        ++state.zeroCalls;
+        return SCE_NGS2_OK;
+    };
+    static constexpr auto SendDeferred = [](Ngs2UserFxProcessContext* context) APS5_VABI -> int {
+        auto& state = *reinterpret_cast<State*>(context->user_data0);
+        if (state.tick == 0) {
+            errno = EDOM;
+            Require(ControlResult(state.target, SCE_NGS2_CUSTOM_VOICE_PARAM_USER_FX2 | 0,
+                                  Ngs2CustomVoiceUserFx2Param{{}, state.unreadable, sizeof(Pair)}) == SCE_NGS2_ERROR_INVALID_OUT_ADDRESS);
+            Require(errno == EDOM);
+            errno = EDOM;
+            Require(ControlResult(state.target, SCE_NGS2_CUSTOM_VOICE_PARAM_USER_FX2 | 0,
+                                  Ngs2CustomVoiceUserFx2Param{{}, state.straddling, sizeof(Pair)}) == SCE_NGS2_ERROR_INVALID_OUT_ADDRESS);
+            Require(errno == EDOM);
+            errno = EDOM;
+            Require(ControlResult(state.zeroTarget, SCE_NGS2_CUSTOM_VOICE_PARAM_USER_FX2 | 0,
+                                  Ngs2CustomVoiceUserFx2Param{{}, state.unreadable, 0}) == SCE_NGS2_OK);
+            Require(errno == EDOM);
+            errno = EDOM;
+            Require(ControlResult(state.zeroTarget, SCE_NGS2_CUSTOM_VOICE_PARAM_USER_FX2 | 0,
+                                  Ngs2CustomVoiceUserFx2Param{{}, nullptr, 0}) == SCE_NGS2_OK);
+            Require(errno == EDOM);
+        } else if (state.tick == 1) {
+            const Pair next{0.75f, 0.0625f};
+            const Pair poison{9.0f, 9.0f};
+            std::memcpy(state.validSplit, &next, sizeof(next));
+            errno = EDOM;
+            Require(ControlResult(state.target, SCE_NGS2_CUSTOM_VOICE_PARAM_USER_FX2 | 0,
+                                  Ngs2CustomVoiceUserFx2Param{{}, state.validSplit, sizeof(Pair)}) == SCE_NGS2_OK);
+            Require(errno == EDOM);
+            std::memcpy(state.validSplit, &poison, sizeof(poison));
+        }
+        ++state.tick;
+        for (std::uint32_t c = 0; c < context->num_channels; ++c) {
+            std::fill_n(context->channel_data[c], context->num_grain_samples, 0.0f);
+        }
+        return SCE_NGS2_OK;
+    };
+
+#ifdef _WIN32
+    SYSTEM_INFO sysInfo{};
+    GetSystemInfo(&sysInfo);
+    const std::size_t page = sysInfo.dwPageSize;
+    auto* guarded = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, 2 * page, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    auto* split = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, 2 * page, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    DWORD previous = 0;
+    Require(guarded != nullptr && split != nullptr);
+    Require(VirtualProtect(guarded + page, page, PAGE_NOACCESS, &previous) != 0);
+#else
+    const auto page = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+    void* guardMap = mmap(nullptr, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    void* splitMap = mmap(nullptr, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(guardMap != MAP_FAILED && splitMap != MAP_FAILED);
+    auto* guarded = static_cast<std::uint8_t*>(guardMap);
+    auto* split = static_cast<std::uint8_t*>(splitMap);
+    Require(mprotect(guarded + page, page, PROT_NONE) == 0);
+#endif
+    const float sentinel = 9.0f;
+    std::memcpy(guarded + page - sizeof(float), &sentinel, sizeof(sentinel));
+    const Pair initialSplit{0.25f, 0.125f};
+    std::memcpy(split + page - sizeof(float), &initialSplit, sizeof(initialSplit));
+
+    State state{};
+    state.unreadable = guarded + page;
+    state.straddling = guarded + page - sizeof(float);
+    state.validSplit = split + page - sizeof(float);
+
+    const auto system = CreateSystem();
+    const auto master = Mastering(system, 2);
+    const Ngs2CustomUserFx2ModuleOption pairModule{
+        {sizeof(Ngs2CustomUserFx2ModuleOption)}, SetupPair, nullptr, nullptr, ProcessPair, 0, sizeof(Pair), 0, reinterpret_cast<std::uintptr_t>(&state)};
+    const Ngs2CustomUserFx2ModuleOption zeroModule{
+        {sizeof(Ngs2CustomUserFx2ModuleOption)}, nullptr, nullptr, nullptr, ProcessZero, 0, 0, 0, reinterpret_cast<std::uintptr_t>(&state)};
+    const auto pairRack = CustomRack(system, RackOption(&pairModule, 1));
+    const auto zeroRack = CustomRack(system, RackOption(&zeroModule, 1));
+    const auto target = Voice(pairRack);
+    const auto zeroTarget = Voice(zeroRack);
+    state.target = target;
+    state.zeroTarget = zeroTarget;
+    Control(target, SCE_NGS2_CUSTOM_SUBMIXER_VOICE_PARAM_SETUP, Ngs2CustomSubmixerVoiceSetupParam{{}, 2, 2, 0, 0});
+    Control(zeroTarget, SCE_NGS2_CUSTOM_SUBMIXER_VOICE_PARAM_SETUP, Ngs2CustomSubmixerVoiceSetupParam{{}, 2, 2, 0, 0});
+    Patch(target, master);
+    Patch(zeroTarget, master);
+    Event(target, SCE_NGS2_VOICE_EVENT_PLAY);
+    Event(zeroTarget, SCE_NGS2_VOICE_EVENT_PLAY);
+
+    std::vector<std::int16_t> pcm(Grain * 2 * 14, 16384);
+    const auto sampler = Sampler(system, pcm);
+    Patch(sampler, target);
+    Event(sampler, SCE_NGS2_VOICE_EVENT_PLAY);
+
+    errno = EDOM;
+    Require(ControlResult(target, SCE_NGS2_CUSTOM_VOICE_PARAM_USER_FX2 | 0,
+                          Ngs2CustomVoiceUserFx2Param{{}, state.unreadable, sizeof(Pair)}) == SCE_NGS2_ERROR_INVALID_OUT_ADDRESS);
+    Require(errno == EDOM);
+    errno = EDOM;
+    Require(ControlResult(target, SCE_NGS2_CUSTOM_VOICE_PARAM_USER_FX2 | 0,
+                          Ngs2CustomVoiceUserFx2Param{{}, state.straddling, sizeof(Pair)}) == SCE_NGS2_ERROR_INVALID_OUT_ADDRESS);
+    Require(errno == EDOM);
+    auto out = Render(system);
+    Require(out[10 * 2] == 0.5f && out[10 * 2 + 1] == 0.5f);
+    Require(state.flags.empty());
+
+    const Pair initialParam{0.5f, 0.25f};
+    Control(target, SCE_NGS2_CUSTOM_VOICE_PARAM_USER_FX2 | 0, Ngs2CustomVoiceUserFx2Param{{}, &initialParam, sizeof(initialParam)});
+    out = Render(system);
+    Require(out[10 * 2] == 0.5f && out[10 * 2 + 1] == 0.5f);
+    Require(state.flags == (std::vector<std::uint32_t>{3}));
+    out = Render(system);
+    Require(out[10 * 2] == 0.5f && state.flags == (std::vector<std::uint32_t>{3, 0}));
+
+    errno = EDOM;
+    Require(ControlResult(target, SCE_NGS2_CUSTOM_VOICE_PARAM_USER_FX2 | 0,
+                          Ngs2CustomVoiceUserFx2Param{{}, state.unreadable, sizeof(Pair)}) == SCE_NGS2_ERROR_INVALID_OUT_ADDRESS);
+    Require(errno == EDOM);
+    errno = EDOM;
+    Require(ControlResult(target, SCE_NGS2_CUSTOM_VOICE_PARAM_USER_FX2 | 0,
+                          Ngs2CustomVoiceUserFx2Param{{}, state.straddling, sizeof(Pair)}) == SCE_NGS2_ERROR_INVALID_OUT_ADDRESS);
+    Require(errno == EDOM);
+    errno = EDOM;
+    Require(ControlResult(zeroTarget, SCE_NGS2_CUSTOM_VOICE_PARAM_USER_FX2 | 0,
+                          Ngs2CustomVoiceUserFx2Param{{}, state.unreadable, 0}) == SCE_NGS2_OK);
+    Require(errno == EDOM);
+    errno = EDOM;
+    Require(ControlResult(zeroTarget, SCE_NGS2_CUSTOM_VOICE_PARAM_USER_FX2 | 0,
+                          Ngs2CustomVoiceUserFx2Param{{}, nullptr, 0}) == SCE_NGS2_OK);
+    Require(errno == EDOM);
+    out = Render(system);
+    Require(out[10 * 2] == 0.5f && out[10 * 2 + 1] == 0.5f);
+    Require(state.flags == (std::vector<std::uint32_t>{3, 0, 0}));
+
+    errno = EDOM;
+    Require(ControlResult(target, SCE_NGS2_CUSTOM_VOICE_PARAM_USER_FX2 | 0,
+                          Ngs2CustomVoiceUserFx2Param{{}, state.validSplit, sizeof(Pair)}) == SCE_NGS2_OK);
+    Require(errno == EDOM);
+    out = Render(system);
+    Require(out[10 * 2] == 0.25f && out[10 * 2 + 1] == 0.25f);
+    Require(state.flags == (std::vector<std::uint32_t>{3, 0, 0, 2}));
+
+    const auto sender = Voice(CreateRack(system, SCE_NGS2_RACK_ID_SUBMIXER));
+    Control(sender, SCE_NGS2_SUBMIXER_VOICE_PARAM_SETUP, Ngs2SubmixerVoiceSetupParam{{}, 2, 0});
+    Control(sender, SCE_NGS2_SUBMIXER_VOICE_PARAM_USER_FX,
+            Ngs2SubmixerVoiceUserFxParam{{}, SendDeferred, reinterpret_cast<std::uintptr_t>(&state), 0, 0});
+    Patch(sender, master);
+    Event(sender, SCE_NGS2_VOICE_EVENT_PLAY);
+
+    out = Render(system);
+    Require(state.tick == 1 && out[10 * 2] == 0.25f && state.flags == (std::vector<std::uint32_t>{3, 0, 0, 2, 0}));
+    out = Render(system);
+    Require(state.tick == 2 && out[10 * 2] == 0.25f && state.flags == (std::vector<std::uint32_t>{3, 0, 0, 2, 0, 0}));
+    out = Render(system);
+    Require(state.tick == 3 && out[10 * 2] == 0.4375f && out[10 * 2 + 1] == 0.4375f);
+    Require(state.flags == (std::vector<std::uint32_t>{3, 0, 0, 2, 0, 0, 2}));
+    Require(state.zeroCalls > 0);
+
+    Require(sceNgs2RackDestroy(pairRack, nullptr) == SCE_NGS2_OK);
+    Require(sceNgs2RackDestroy(zeroRack, nullptr) == SCE_NGS2_OK);
+    Require(sceNgs2SystemDestroy(system, nullptr) == SCE_NGS2_OK);
+#ifdef _WIN32
+    Require(VirtualFree(guarded, 0, MEM_RELEASE) != 0);
+    Require(VirtualFree(split, 0, MEM_RELEASE) != 0);
+#else
+    Require(munmap(guarded, 2 * page) == 0);
+    Require(munmap(split, 2 * page) == 0);
+#endif
+}
+
 int main() {
+    TestUserFx2GuestCopy();
     for (const auto count : {1u, 2u, 24u}) {
         TestCustomDelayOptionErrors(count);
         for (const auto delay : {DelayOption{}, DelayOption{20, 1, 1, 1.0f, 0}, DelayOption{20, 1, 8, 20000.0f, 0}}) {
