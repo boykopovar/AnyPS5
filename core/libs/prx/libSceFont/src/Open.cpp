@@ -281,13 +281,13 @@ int CallOpenFontObject(FontHandle fontHandle, TCall call) {
 }
 
 template <typename TOpen>
-int WithGuestHandle(FontHandle* guestHandle, TOpen open) {
+int WithGuestHandle(FontHandle* guestHandle, TOpen open, bool closeOnCopyOutFailure = true) {
     if (!guestHandle) return open(nullptr);
     FontHandle handle = nullptr;
     if (!CopyInGuest(handle, guestHandle) || !OutputWritable(guestHandle)) return SCE_FONT_ERROR_INVALID_PARAMETER;
     const int rc = open(&handle);
     if (CopyOutGuest(guestHandle, handle)) return rc;
-    if (rc == SCE_FONT_OK && handle) sceFontCloseFont(handle);
+    if (closeOnCopyOutFailure && rc == SCE_FONT_OK && handle) sceFontCloseFont(handle);
     return SCE_FONT_ERROR_INVALID_PARAMETER;
 }
 
@@ -410,17 +410,9 @@ static int OpenFontInstanceLocal(FontHandle fontHandle, FontHandle setupFont, Fo
         target = static_cast<FontHandle>(library->iface->alloc(library->alloc_ctx, sizeof(FontHandleOpaque)));
         if (!target) return fail(SCE_FONT_ERROR_ALLOCATION_FAILED);
         owned = true;
-    } else {
-        RemoveState(target);
     }
-    std::memcpy(target, fontHandle, sizeof(FontHandleOpaque));
-    auto* font = GetNativeFont(target);
-    font->lock_word = 0;
-    font->cached_style.cache_lock_word = 0;
-    font->flags = static_cast<std::uint16_t>((font->flags & 0xFF0Fu) | (owned ? HANDLE_OWNED : 0u));
     auto* entries = static_cast<FontCtxEntry*>(header->base);
     if (!entries || header->max_entries < 1) {
-        font->magic = 0;
         if (owned) library->iface->dealloc(library->alloc_ctx, target);
         return fail(SCE_FONT_ERROR_INVALID_PARAMETER);
     }
@@ -436,33 +428,39 @@ static int OpenFontInstanceLocal(FontHandle fontHandle, FontHandle setupFont, Fo
             std::uint32_t updated = previous;
             if ((previous & OPEN_BIT) == 0) {
                 rc = SCE_FONT_ERROR_INVALID_FONT_HANDLE;
-            } else if ((previous & COUNT_MASK) == COUNT_MASK) {
+            } else if ((previous & COUNT_MASK) == COUNT_MASK && target != fontHandle) {
                 rc = SCE_FONT_ERROR_FONT_OPEN_MAX;
             } else if (!node) {
                 rc = SCE_FONT_ERROR_FATAL;
-            } else if (RetainFontObject(node)) {
-                ++updated;
-            } else {
-                rc = SCE_FONT_ERROR_FATAL;
+            } else if (target != fontHandle) {
+                if (RetainFontObject(node)) {
+                    ++updated;
+                } else {
+                    rc = SCE_FONT_ERROR_FATAL;
+                }
             }
             std::atomic_ref<std::uint32_t>(*lockWord).store(updated & ~LOCK_BIT, std::memory_order_release);
         }
     }
     if (rc != SCE_FONT_OK) {
-        font->magic = 0;
-        font->open_info = {};
-        font->library = library;
-        const std::uint16_t previousFlags = font->flags;
-        font->flags = 0;
-        if ((previousFlags & HANDLE_OWNED) != 0) library->iface->dealloc(library->alloc_ctx, target);
-        RemoveState(target);
+        if (owned) library->iface->dealloc(library->alloc_ctx, target);
         return fail(rc);
     }
-    if (owned) LinkFontToLibrary(library, target);
-    FontState& targetState = ResetState(target);
-    if (FontState* sourceState = TryGetState(fontHandle)) {
-        if (sourceState->faceData && !sourceState->faceData->empty()) LoadStateFace(targetState, sourceState->faceData, subFontIndex);
-        for (const FallbackFace& fallback : sourceState->fallbacks) AddStateFallbackFace(targetState, fallback.data, fallback.subFontIndex);
+    if (target != fontHandle) {
+        static_assert(sizeof(FontHandleNative) == sizeof(FontHandleOpaque));
+        std::memcpy(target, fontHandle, offsetof(FontHandleNative, prevFont));
+        auto* font = GetNativeFont(target);
+        font->lock_word = 0;
+        font->cached_style.cache_lock_word = 0;
+        font->prevFont = nullptr;
+        font->nextFont = nullptr;
+        font->flags = static_cast<std::uint16_t>((font->flags & 0xFF0Fu) | (owned ? HANDLE_OWNED : 0u));
+        if (owned) LinkFontToLibrary(library, target);
+        FontState& targetState = ResetState(target);
+        if (FontState* sourceState = TryGetState(fontHandle)) {
+            if (sourceState->faceData && !sourceState->faceData->empty()) LoadStateFace(targetState, sourceState->faceData, subFontIndex);
+            for (const FallbackFace& fallback : sourceState->fallbacks) AddStateFallbackFace(targetState, fallback.data, fallback.subFontIndex);
+        }
     }
     ReleaseFontLock(source, sourceLock);
     if (pFontHandle) *pFontHandle = target;
@@ -528,7 +526,7 @@ int APS5_VABI sceFontOpenFontFile(FontLibrary library, const char* path, std::ui
 }
 
 int APS5_VABI sceFontOpenFontInstance(FontHandle fontHandle, FontHandle setupFont, FontHandle* pFontHandle) {
-    return WithGuestHandle(pFontHandle, [&](FontHandle* handle) { return OpenFontInstanceLocal(fontHandle, setupFont, handle); });
+    return WithGuestHandle(pFontHandle, [&](FontHandle* handle) { return OpenFontInstanceLocal(fontHandle, setupFont, handle); }, !setupFont || setupFont != fontHandle);
 }
 
 int APS5_VABI sceFontOpenFontSet(FontLibrary library, std::uint32_t fontSetType, std::uint32_t openMode, const FontOpenDetail* openDetail, FontHandle* pFontHandle) {
