@@ -75,6 +75,7 @@ class MockElement extends EventTarget {
 }
 
 function matches(node, selector) {
+    if (selector === '[hidden]') return node.hidden;
     if (selector.startsWith('.')) return node.className.split(/\s+/u).includes(selector.slice(1));
     if (selector === '[aria-invalid="true"]') return node.getAttribute('aria-invalid') === 'true';
     if (selector === '[aria-expanded="true"]') return node.getAttribute('aria-expanded') === 'true';
@@ -946,6 +947,30 @@ for (const [event, view, editor, staysOpen] of [
             assert.equal(window.dispatchEvent(key), !staysOpen);
             assert.equal(app.get('preview').value, staysOpen ? 'Cross = KEY:J\n' : 'Cross = KEY:K\n');
         }
+    });
+}
+
+for (const [event, focus] of [
+    ['popstate', 'preview'],
+    ['hashchange', 'body'],
+    ['popstate', 'settings']
+]) {
+    test(`returning to Controls via ${event} with focus on ${focus}`, async t => {
+        const app = await setup(t, `controls-history-${focus}`);
+        viewLink('configuration').dispatchEvent(viewClick());
+        const preview = app.get('preview');
+        preview.remove();
+        app.get('configuration').append(preview);
+        preview.focus();
+
+        location.hash = '#controls';
+        window.dispatchEvent(new Event(event));
+        if (focus === 'body') document.body.focus();
+        if (focus === 'settings') app.get('settings').focus();
+        await setImmediate();
+
+        assert.equal(app.get('configuration').hidden, true);
+        assert.ok(document.activeElement === app.get(focus === 'settings' ? 'settings' : 'content'));
     });
 }
 

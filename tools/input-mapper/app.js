@@ -792,11 +792,14 @@ byId('controller-remap-scope').addEventListener('change', renderControllerRemaps
 function restoreView() {
     const view = location.hash.slice(1) || 'controls';
     if (!['controls', 'configuration', 'help'].includes(view)) return;
+    const enteringControls = view === 'controls' && activeView !== view;
     showView(view, false, false);
     const picker = byId('picker-dialog');
-    if (!picker.open) return;
+    if (!picker.open && !enteringControls) return;
     window.requestAnimationFrame(() => {
-        if (picker.open && document.activeElement === document.body) byId('picker-search').focus({preventScroll: true});
+        if (document.activeElement !== document.body && !document.activeElement?.closest('[hidden]')) return;
+        if (picker.open) byId('picker-search').focus({preventScroll: true});
+        else if (enteringControls && activeView === 'controls') byId('content').focus({preventScroll: true});
     });
 }
 window.addEventListener('popstate', restoreView);
