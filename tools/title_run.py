@@ -565,6 +565,12 @@ def take_report(work, run_dir):
 def validate_comparison(document):
     if not isinstance(document, dict) or not isinstance(document.get("titles"), dict):
         raise ValueError("comparison summary must be an object with a titles object")
+    cancelled = document.get("cancelled")
+    if cancelled is not None and (not isinstance(cancelled, dict) or not isinstance(cancelled.get("title"), str) or
+                                  not isinstance(cancelled.get("name"), str) or
+                                  (cancelled.get("run") is not None and
+                                   (type(cancelled["run"]) is not int or cancelled["run"] < 1))):
+        raise ValueError("comparison summary cancelled must contain a title, name, and optional positive run number")
     for title_id, title in document["titles"].items():
         if not isinstance(title, dict) or not isinstance(title.get("name"), str):
             raise ValueError(f"comparison title {title_id} must be an object with a name")
@@ -1964,28 +1970,122 @@ def saved_smoke_group(runs):
     return {"outcomes": [run["outcome"] for run in runs], "fps": fps}
 
 
-def saved_smoke_title(title):
-    if title is None:
+def saved_smoke_title(title, cancelled=None):
+    if title is None and cancelled is None:
         return None
     groups = {"cold": [], "warm": [], "unknown": []}
-    for run in title["runs"]:
-        cache = run.get("cache")
-        groups[cache if cache in ("cold", "warm") else "unknown"].append(run)
-    version = title.get("version")
-    return {"version": version if isinstance(version, str) else None,
-            "groups": {cache: saved_smoke_group(runs) for cache, runs in groups.items() if runs}}
+    if title is not None:
+        for run in title["runs"]:
+            cache = run.get("cache")
+            groups[cache if cache in ("cold", "warm") else "unknown"].append(run)
+    version = title.get("version") if title is not None else None
+    result = {"version": version if isinstance(version, str) else None,
+              "groups": {cache: saved_smoke_group(runs) for cache, runs in groups.items() if runs}}
+    if cancelled is not None:
+        result["cancelled"] = {"run": cancelled.get("run")}
+    return result
 
 
-def render_saved_smoke_comparison(titles):
-    lines = ["FPS uses recorded samples from rendering runs. Cold and warm are saved run labels.", "",
-             "| Title | ID | Side | Version | Cache | Outcomes | FPS samples | Median FPS | FPS range |",
-             "| --- | --- | --- | --- | --- | --- | ---: | ---: | ---: |"]
+def mixed_smoke_outcomes(titles):
+    mixed = []
+    for title_id, title in titles.items():
+        for side in ("baseline", "candidate"):
+            entry = title[side]
+            if entry is None:
+                continue
+            for cache, group in entry["groups"].items():
+                counts = dict(sorted(Counter(group["outcomes"]).items()))
+                if len(counts) > 1:
+                    mixed.append({"title": title["name"], "id": title_id, "side": side,
+                                  "cache": cache, "outcomes": counts})
+    return mixed
+
+
+def saved_smoke_provenance(document):
+    build = document.get("build")
+    if not isinstance(build, dict):
+        build = {}
+    commit = build.get("commit")
+    dirty = build.get("dirty")
+    driver_cache = document.get("driver_cache")
+    return {"commit": commit if isinstance(commit, str) and commit else None,
+            "dirty": dirty if type(dirty) is bool else None,
+            "driver_cache": driver_cache if isinstance(driver_cache, str) and driver_cache else None}
+
+
+def render_saved_smoke_comparison(titles, provenance):
+    baseline, candidate = provenance["baseline"], provenance["candidate"]
+    display_value = lambda value: "unknown" if value is None else str(value)
+    lines = ["Build and cache provenance:", "",
+             "| Side | Commit | Dirty | Driver cache |",
+             "| --- | --- | --- | --- |"]
+    for side, details in (("baseline", baseline), ("candidate", candidate)):
+        dirty = "unknown" if details["dirty"] is None else "yes" if details["dirty"] else "no"
+        row = [side.capitalize(), display_value(details["commit"]), dirty,
+               display_value(details["driver_cache"])]
+        lines.append("| " + " | ".join(map(markdown_cell, row)) + " |")
+    if baseline["driver_cache"] != candidate["driver_cache"]:
+        lines.extend(["", "Warning: driver-cache isolation differs between baseline "
+                      f"({display_value(baseline['driver_cache'])}) and candidate "
+                      f"({display_value(candidate['driver_cache'])})."])
+    lines.extend(["", "FPS uses recorded samples from rendering runs. Cold and warm are saved run labels.", "",
+                  "| Title | ID | Side | Version | Cache | Outcomes | FPS samples | Median FPS | FPS range | Cancelled during |",
+                  "| --- | --- | --- | --- | --- | --- | ---: | ---: | ---: | --- |"])
+    for title_id, title in titles.items():
+        for side in ("baseline", "candidate"):
+            entry = title[side]
+            if entry is None:
+                continue
+            for cache, group in entry["groups"].items():
+                counts = dict(sorted(Counter(group["outcomes"]).items()))
+                if len(counts) > 1:
+                    mixed.append({"title": title["name"], "id": title_id, "side": side,
+                                  "cache": cache, "outcomes": counts})
+    return mixed
+
+
+def saved_smoke_provenance(document):
+    build = document.get("build")
+    if not isinstance(build, dict):
+        build = {}
+    commit = build.get("commit")
+    dirty = build.get("dirty")
+    driver_cache = document.get("driver_cache")
+    return {"commit": commit if isinstance(commit, str) and commit else None,
+            "dirty": dirty if type(dirty) is bool else None,
+            "driver_cache": driver_cache if isinstance(driver_cache, str) and driver_cache else None}
+
+
+def render_saved_smoke_comparison(titles, provenance):
+    baseline, candidate = provenance["baseline"], provenance["candidate"]
+    display_value = lambda value: "unknown" if value is None else str(value)
+    lines = ["Build and cache provenance:", "",
+             "| Side | Commit | Dirty | Driver cache |",
+             "| --- | --- | --- | --- |"]
+    for side, details in (("baseline", baseline), ("candidate", candidate)):
+        dirty = "unknown" if details["dirty"] is None else "yes" if details["dirty"] else "no"
+        row = [side.capitalize(), display_value(details["commit"]), dirty,
+               display_value(details["driver_cache"])]
+        lines.append("| " + " | ".join(map(markdown_cell, row)) + " |")
+    if baseline["driver_cache"] != candidate["driver_cache"]:
+        lines.extend(["", "Warning: driver-cache isolation differs between baseline "
+                      f"({display_value(baseline['driver_cache'])}) and candidate "
+                      f"({display_value(candidate['driver_cache'])})."])
+    lines.extend(["", "FPS uses recorded samples from rendering runs. Cold and warm are saved run labels.", "",
+             "| Title | ID | Side | Version | Cache | Outcomes | FPS samples | Median FPS | FPS range | Cancelled during |",
+             "| --- | --- | --- | --- | --- | --- | ---: | ---: | ---: | --- |"])
     for title_id, title in titles.items():
         for side in ("baseline", "candidate"):
             heading = [title["name"], title_id, side.capitalize()]
             entry = title[side]
+            cancelled = entry.get("cancelled") if entry is not None else None
+            stage = (f"run {cancelled['run']}" if cancelled.get("run") else "preparation") if cancelled else "-"
             if entry is None:
-                row = heading + ["-", "-", "not recorded", "-", "-", "-"]
+                row = heading + ["-", "-", "not recorded", "-", "-", "-", "-"]
+                lines.append("| " + " | ".join(map(markdown_cell, row)) + " |")
+                continue
+            if not entry["groups"]:
+                row = heading + [entry["version"] or "-", "-", "not recorded", "-", "-", "-", stage]
                 lines.append("| " + " | ".join(map(markdown_cell, row)) + " |")
                 continue
             for cache, group in entry["groups"].items():
@@ -1993,8 +2093,18 @@ def render_saved_smoke_comparison(titles):
                 fps = group["fps"]
                 bounds = f"{display(fps['min'])} to {display(fps['max'])}" if fps["count"] else "-"
                 row = heading + [entry["version"] or "-", cache, outcomes,
-                                 f"{fps['count']}/{len(group['outcomes'])}", display(fps["median"]), bounds]
+                                 f"{fps['count']}/{len(group['outcomes'])}", display(fps["median"]), bounds,
+                                 stage if cache == next(iter(entry["groups"])) else "-"]
                 lines.append("| " + " | ".join(map(markdown_cell, row)) + " |")
+    mixed = mixed_smoke_outcomes(titles)
+    if mixed:
+        lines.extend(["", "Mixed outcomes within cache groups:", "",
+                      "| Title | ID | Side | Cache | Outcomes |",
+                      "| --- | --- | --- | --- | --- |"])
+        for entry in mixed:
+            outcomes = ", ".join(f"{name} {count}" for name, count in entry["outcomes"].items())
+            row = [entry["title"], entry["id"], entry["side"].capitalize(), entry["cache"], outcomes]
+            lines.append("| " + " | ".join(map(markdown_cell, row)) + " |")
     return "\n".join(lines)
 
 
@@ -2004,7 +2114,7 @@ def compare_saved_smoke_runs(argv):
     parser.add_argument("candidate", type=Path, help="candidate summary.json")
     parser.add_argument("--json", action="store_true", help="print the comparison as JSON")
     args = parser.parse_args(argv)
-    summaries = []
+    documents = []
     for path in (args.baseline, args.candidate):
         try:
             document = load_json(path.read_text(encoding="utf-8-sig"), path)
@@ -2013,17 +2123,35 @@ def compare_saved_smoke_runs(argv):
             validate_comparison(document)
         except (OSError, ValueError) as error:
             parser.error(f"{path}: {error}")
-        summaries.append(document["titles"])
-    baseline, candidate = summaries
+        documents.append(document)
+    baseline, candidate = (document["titles"] for document in documents)
+    baseline_cancelled, candidate_cancelled = (document.get("cancelled") for document in documents)
+    cancelled = {"baseline": baseline_cancelled, "candidate": candidate_cancelled}
+    provenance = {"baseline": saved_smoke_provenance(documents[0]),
+                  "candidate": saved_smoke_provenance(documents[1])}
+    warnings = []
+    if provenance["baseline"]["driver_cache"] != provenance["candidate"]["driver_cache"]:
+        baseline_cache = provenance["baseline"]["driver_cache"] or "unknown"
+        candidate_cache = provenance["candidate"]["driver_cache"] or "unknown"
+        warnings.append(f"Driver-cache isolation differs: baseline {baseline_cache}, "
+                        f"candidate {candidate_cache}.")
     titles = {}
-    for title_id in sorted(baseline.keys() | candidate.keys()):
+    title_ids = baseline.keys() | candidate.keys()
+    title_ids |= {record["title"] for record in cancelled.values() if record is not None}
+    for title_id in sorted(title_ids):
         before, after = baseline.get(title_id), candidate.get(title_id)
-        titles[title_id] = {"name": (after or before)["name"], "baseline": saved_smoke_title(before),
-                            "candidate": saved_smoke_title(after)}
+        before_cancelled = baseline_cancelled if baseline_cancelled and baseline_cancelled["title"] == title_id else None
+        after_cancelled = candidate_cancelled if candidate_cancelled and candidate_cancelled["title"] == title_id else None
+        source = after or before or after_cancelled or before_cancelled
+        titles[title_id] = {"name": source["name"], "baseline": saved_smoke_title(before, before_cancelled),
+                            "candidate": saved_smoke_title(after, after_cancelled)}
     if args.json:
-        print(json.dumps({"format": "title-run-repeatability", "version": 1, "titles": titles}, indent=2, allow_nan=False))
+        result = {"format": "title-run-repeatability", "version": 1, "provenance": provenance,
+                  "warnings": warnings, "titles": titles,
+                  "mixed_outcomes": mixed_smoke_outcomes(titles)}
+        print(json.dumps(result, indent=2, allow_nan=False))
     else:
-        print(render_saved_smoke_comparison(titles))
+        print(render_saved_smoke_comparison(titles, provenance))
     return 0
 
 

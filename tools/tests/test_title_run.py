@@ -3252,6 +3252,62 @@ class SavedSmokeComparisonTests(unittest.TestCase):
                          {"count": 0, "min": None, "median": None, "max": None})
         self.assertEqual(title["candidate"]["groups"]["unknown"]["fps"]["median"], 21.0)
 
+    def test_mixed_outcome_summary_is_limited_to_each_side_and_cache_group(self):
+        baseline = {"titles": {"PPSA00001": {"name": "Game", "runs": [
+            {"cache": "warm", "outcome": "rendering", "fps": 60.0},
+            {"cache": "warm", "outcome": "crashed", "fps": 0.0},
+            {"cache": "cold", "outcome": "crashed", "fps": 0.0},
+            {"outcome": "rendering", "fps": 60.0},
+            {"outcome": "crashed", "fps": 0.0},
+        ]}}}
+        candidate = {"titles": {"PPSA00001": {"name": "Game", "runs": [
+            {"cache": "cold", "outcome": "crashed", "fps": 0.0},
+            {"cache": "warm", "outcome": "rendering", "fps": 60.0},
+        ]}}}
+
+        result = self.compare(baseline, candidate, "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        mixed = json.loads(result.stdout)["mixed_outcomes"]
+        self.assertEqual([(entry["side"], entry["cache"]) for entry in mixed],
+                         [("baseline", "warm"), ("baseline", "unknown")])
+        self.assertEqual(mixed[0]["outcomes"], {"crashed": 1, "rendering": 1})
+
+        table = self.compare(baseline, candidate)
+        self.assertEqual(table.returncode, 0, table.stderr)
+        self.assertIn("Mixed outcomes within cache groups:", table.stdout)
+        self.assertIn("| Game | PPSA00001 | Baseline | warm | crashed 1, rendering 1 |", table.stdout)
+        self.assertIn("| Game | PPSA00001 | Baseline | unknown | crashed 1, rendering 1 |", table.stdout)
+
+    def test_comparison_retains_side_provenance_and_warns_on_cache_difference(self):
+        baseline = {"build": {"commit": "abc123", "dirty": False},
+                    "driver_cache": "isolated", "titles": {}}
+        candidate = {"build": {"commit": "def456", "dirty": True},
+                     "driver_cache": "shared (not isolated)", "titles": {}}
+
+        result = self.compare(baseline, candidate, "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["provenance"], {
+            "baseline": {"commit": "abc123", "dirty": False, "driver_cache": "isolated"},
+            "candidate": {"commit": "def456", "dirty": True,
+                          "driver_cache": "shared (not isolated)"},
+        })
+        self.assertEqual(len(report["warnings"]), 1)
+        self.assertIn("Driver-cache isolation differs", report["warnings"][0])
+
+        table = self.compare(baseline, candidate)
+        self.assertIn("abc123", table.stdout)
+        self.assertIn("def456", table.stdout)
+        self.assertIn("Warning: driver-cache isolation differs", table.stdout)
+
+    def test_legacy_comparison_metadata_is_rendered_as_unknown(self):
+        legacy = {"titles": {}}
+        result = self.compare(legacy, legacy)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("| Baseline | unknown | unknown | unknown |", result.stdout)
+        self.assertIn("| Candidate | unknown | unknown | unknown |", result.stdout)
+        self.assertNotIn("Warning: driver-cache isolation differs", result.stdout)
+
     def test_markdown_displays_titles_missing_from_one_side(self):
         baseline = {"titles": {"PPSA00001": {"name": "Old | Title", "version": "01.000.000", "runs": [
             {"cache": "cold", "outcome": "rendering", "fps": 7.5},
@@ -3265,6 +3321,44 @@ class SavedSmokeComparisonTests(unittest.TestCase):
         self.assertIn("Old \\| Title | PPSA00001 | Candidate | - | - | not recorded", result.stdout)
         self.assertIn("Nouveau cinéma | PPSA00002 | Baseline | - | - | not recorded", result.stdout)
         self.assertIn("Nouveau cinéma | PPSA00002 | Candidate | - | warm | crashed 1 | 0/1", result.stdout)
+        self.assertNotIn("Mixed outcomes within cache groups:", result.stdout)
+
+    def test_candidate_cancellation_without_a_finished_title_is_visible_without_fps(self):
+        baseline = {"titles": {"PPSA00001": {"name": "Game", "runs": [
+            {"cache": "cold", "outcome": "rendering", "fps": 24.0},
+        ]}}}
+        candidate = {"titles": {}, "cancelled": {"title": "PPSA00001", "name": "Game", "run": 1}}
+        result = self.compare(baseline, candidate, "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        title = json.loads(result.stdout)["titles"]["PPSA00001"]
+        self.assertEqual(title["baseline"]["groups"]["cold"]["fps"]["median"], 24.0)
+        self.assertEqual(title["candidate"], {"version": None, "groups": {}, "cancelled": {"run": 1}})
+        text = self.compare(baseline, candidate).stdout
+        self.assertIn("Game | PPSA00001 | Candidate | - | - | not recorded | - | - | - | run 1", text)
+
+    def test_cancellation_on_both_sides_before_preparation_keeps_the_title_visible(self):
+        baseline = {"titles": {}, "cancelled": {"title": "PPSA00001", "name": "Game", "run": None}}
+        candidate = {"titles": {}, "cancelled": {"title": "PPSA00001", "name": "Game", "run": None}}
+        result = self.compare(baseline, candidate, "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        title = json.loads(result.stdout)["titles"]["PPSA00001"]
+        self.assertEqual(title["baseline"]["cancelled"], {"run": None})
+        self.assertEqual(title["candidate"]["cancelled"], {"run": None})
+        text = self.compare(baseline, candidate).stdout
+        self.assertIn("Game | PPSA00001 | Baseline | - | - | not recorded | - | - | - | preparation", text)
+        self.assertIn("Game | PPSA00001 | Candidate | - | - | not recorded | - | - | - | preparation", text)
+
+    def test_cancellation_after_a_finished_cold_trial_preserves_its_sample(self):
+        summary = {"titles": {"PPSA00001": {"name": "Game", "runs": [
+            {"cache": "cold", "outcome": "rendering", "fps": 24.0},
+        ]}}, "cancelled": {"title": "PPSA00001", "name": "Game", "run": 2}}
+        result = self.compare(summary, summary, "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        title = json.loads(result.stdout)["titles"]["PPSA00001"]
+        self.assertEqual(title["candidate"]["groups"]["cold"]["fps"]["median"], 24.0)
+        self.assertEqual(title["candidate"]["cancelled"], {"run": 2})
+        text = self.compare(summary, summary).stdout
+        self.assertIn("Game | PPSA00001 | Candidate | - | cold | rendering 1 | 1/1 | 24.0 | 24.0 to 24.0 | run 2", text)
 
     def test_performance_capture_is_rejected_as_a_smoke_summary(self):
         result = self.compare({"titles": {}}, {"format": "anyps5-performance-capture/1", "titles": {}}, "--json")
