@@ -1391,7 +1391,11 @@ static void CheckTriggerEffect(int user, int handle) {
     const std::array<std::uint8_t, 11> weaponMax{0x25, 0x80, 0x01, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
     const std::array<std::uint8_t, 11> vibrationMidFreq{0x26, 0xfc, 0x03, 0x00, 0x49, 0x92, 0x24, 0x00, 0x00, 0x80, 0x00};
     Require(scePadSetTriggerEffect(handle, nullptr) == PAD_ERROR_INVALID_ARG);
+    param[0] = 0x1;
     for (const int other : {handle + 1, 0x999, -1}) Require(scePadSetTriggerEffect(other, param.data()) == PAD_ERROR_INVALID_HANDLE);
+    param[0] = 0x0;
+    for (const int other : {handle + 1, 0x999, -1}) Require(scePadSetTriggerEffect(other, param.data()) == PAD_ERROR_INVALID_ARG);
+    param[0] = 0x1;
     for (const int other : {handle + 1, 0x999, -1}) Require(scePadSetTriggerEffect(other, nullptr) == PAD_ERROR_INVALID_ARG);
     for (const std::uint8_t invalidMask : {0x00, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x0c, 0xff}) {
         param[0] = invalidMask;
@@ -2483,8 +2487,10 @@ int main() {
     const std::array<std::uint8_t, 120> triggerOff{0x3};
     Require(scePadSetTriggerEffect(handle2, triggerZero.data()) == PAD_ERROR_INVALID_ARG);
     Require(scePadSetTriggerEffect(handle2, triggerOff.data()) == PAD_OK);
-    Require(scePadSetTriggerEffect(handle2 + 99, triggerZero.data()) == PAD_ERROR_INVALID_HANDLE);
-    Require(scePadSetTriggerEffect(-1, triggerZero.data()) == PAD_ERROR_INVALID_HANDLE);
+    Require(scePadSetTriggerEffect(handle2 + 99, triggerZero.data()) == PAD_ERROR_INVALID_ARG);
+    Require(scePadSetTriggerEffect(-1, triggerZero.data()) == PAD_ERROR_INVALID_ARG);
+    Require(scePadSetTriggerEffect(handle2 + 99, triggerOff.data()) == PAD_ERROR_INVALID_HANDLE);
+    Require(scePadSetTriggerEffect(-1, triggerOff.data()) == PAD_ERROR_INVALID_HANDLE);
     Require(scePadSetTriggerEffect(handle2, nullptr) == PAD_ERROR_INVALID_ARG);
     errno = 71;
     Require(scePadSetTriggerEffect(handle2, reinterpret_cast<const void*>(0x10)) == PAD_ERROR_INVALID_ARG);

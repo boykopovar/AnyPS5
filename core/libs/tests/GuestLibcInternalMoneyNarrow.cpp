@@ -5,6 +5,7 @@
 #include "prx/libc/include/GuestLocale.hpp"
 #include "prx/libc/include/SonyCrt.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include "tests/GuardedBuffer.hpp"
 #include <array>
 #include <cmath>
 #include <cstddef>
@@ -194,6 +195,9 @@ void CheckConstruction() {
         Require(ThrowsGuestFault([&] { located[index](nullptr, info, 0); }), "constructor faults on a null object");
         Require(ThrowsGuestFault([&] { located[index](&first, nullptr, 0); }), "constructor faults on a null _Locinfo");
         Require(ThrowsGuestFault([&] { plain[index](nullptr, 0); }), "default constructor faults on a null object");
+        GuardedBuffer page;
+        page.ReadOnly();
+        Require(ThrowsGuestFault([&] { plain[index](page.Front<GuestLocale::Facet>(), 7); }), "default constructor faults on a read-only object");
     }
 
     using Getcat = std::size_t (APS5_VABI*)(GuestLocale::Facet**, const GuestLocale::Implementation* const*);
@@ -210,7 +214,15 @@ void CheckConstruction() {
         const auto& vtable = *created->vtable;
         vtable.retain(created);
         Require(created->references == 1 && vtable.release(created) == created, "the facet counts references");
+        Require(ThrowsGuestFault([&] { vtable.retain(nullptr); }), "retaining a null facet faults");
+        Require(ThrowsGuestFault([&] { vtable.release(nullptr); }), "releasing a null facet faults");
+        Require(ThrowsGuestFault([&] { vtable.deleteObject(nullptr); }), "deleting a null facet faults");
         vtable.deleteObject(created);
+        GuardedBuffer page;
+        auto** const slot = page.Front<GuestLocale::Facet*>();
+        *slot = nullptr;
+        page.ReadOnly();
+        Require(ThrowsGuestFault([&] { getcat(slot, nullptr); }), "_Getcat faults on an empty read-only slot");
     }
 }
 
@@ -308,6 +320,16 @@ void CheckCustomCtype() {
     std::int32_t state = 0;
     Require(Parse(facets.get, "-__cb", stream, state, true) == -21.0L && state == 1, "do_get uses the ctype atoms and space table");
     Require(Format(facets.put, -21.0L, stream, ' ') == "-cb", "do_put widens the digits through ctype");
+
+    GuardedBuffer unreadable;
+    unreadable.NoAccess();
+    ctype.classification = unreadable.Front<std::int16_t>();
+    Require(ThrowsGuestFault([&] { Parse(facets.get, "-_b", stream, state, true); }), "do_get faults on an unreadable space table");
+    GuardedBuffer truncated;
+    auto* const header = reinterpret_cast<GuestLocale::Facet*>(truncated.At<unsigned char>(sizeof(GuestLocale::Facet)));
+    *header = ctype.base;
+    slots[id] = header;
+    Require(ThrowsGuestFault([&] { Parse(facets.get, "-_b", stream, state, true); }), "do_get faults on a ctype facet whose space table pointer is unreadable");
     _ZNSt5ctypeIcE2idE_nid_postfix = saved;
 }
 

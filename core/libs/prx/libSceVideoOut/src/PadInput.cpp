@@ -703,7 +703,9 @@ PadInputState PadInput::sampleController(int slot) {
 }
 
 void PadInput::HandleEvent(const SDL_Event& event, DisplayWindow& window) {
-    if (applyMappingSnapshot()) publish(window.FrameNumber(), 0);
+    const bool mappingChanged = applyMappingSnapshot();
+    const bool mouseReleased = keyboardMouse.SetTitleReadsMouse(MouseIsOpen_nid_no_patch(), std::chrono::steady_clock::now());
+    if (mappingChanged || mouseReleased) publish(window.FrameNumber(), 0);
     if (event.type == SDL_CONTROLLERDEVICEADDED) {
         openController(event.cdevice.which);
         return;
@@ -729,22 +731,37 @@ void PadInput::HandleEvent(const SDL_Event& event, DisplayWindow& window) {
         else if (event.type == SDL_CONTROLLERDEVICEREMAPPED) which = event.cdevice.which;
         for (int slot = 0; slot < PAD_MAX_CONTROLLERS; ++slot) {
             if (slots[slot].controller != nullptr && slots[slot].instanceId == which) {
+                bool sharedChordInput = false;
                 if (event.type == SDL_CONTROLLERDEVICEREMAPPED) {
                     readBindings(slot);
                 } else if (event.type == SDL_CONTROLLERAXISMOTION) {
                     const auto axis = static_cast<SDL_GameControllerAxis>(event.caxis.axis);
-                    if (axis < SDL_CONTROLLER_AXIS_MAX && slots[slot].readTogether[SDL_CONTROLLER_BUTTON_MAX + axis] != 0) readPolled(slot, slots[slot].readTogether[SDL_CONTROLLER_BUTTON_MAX + axis]);
-                    else if (axis < SDL_CONTROLLER_AXIS_MAX) slots[slot].hostAxes[axis] = event.caxis.value;
+                    if (axis < SDL_CONTROLLER_AXIS_MAX) {
+                        const auto outputs = slots[slot].readTogether[SDL_CONTROLLER_BUTTON_MAX + axis];
+                        if (outputs != 0) {
+                            const auto buttons = slots[slot].hostButtons;
+                            const auto left = slots[slot].hostAxes[SDL_CONTROLLER_AXIS_TRIGGERLEFT];
+                            const auto right = slots[slot].hostAxes[SDL_CONTROLLER_AXIS_TRIGGERRIGHT];
+                            readPolled(slot, outputs);
+                            sharedChordInput = buttons != slots[slot].hostButtons ||
+                                left != slots[slot].hostAxes[SDL_CONTROLLER_AXIS_TRIGGERLEFT] ||
+                                right != slots[slot].hostAxes[SDL_CONTROLLER_AXIS_TRIGGERRIGHT];
+                        } else {
+                            slots[slot].hostAxes[axis] = event.caxis.value;
+                        }
+                    }
                 } else if (event.cbutton.button < SDL_CONTROLLER_BUTTON_MAX) {
                     const auto button = static_cast<SDL_GameControllerButton>(event.cbutton.button);
                     if (button == SDL_CONTROLLER_BUTTON_MISC1 && event.type == SDL_CONTROLLERBUTTONDOWN) pressMuteButton(slot);
                     if (slots[slot].readTogether[button] != 0) readPolled(slot, slots[slot].readTogether[button]);
                     else slots[slot].hostButtons[button] = event.type == SDL_CONTROLLERBUTTONDOWN;
                 }
+                const auto previousButtons = slots[slot].state.buttons;
                 slots[slot].state = sampleController(slot);
-                const bool trigger = event.type == SDL_CONTROLLERAXISMOTION &&
-                    (event.caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERLEFT || event.caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERRIGHT);
-                if (slot == 0 && (event.type == SDL_CONTROLLERBUTTONDOWN || event.type == SDL_CONTROLLERBUTTONUP || trigger)) dispatchPadChords(window);
+                const bool axisInput = event.type == SDL_CONTROLLERAXISMOTION &&
+                    (event.caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERLEFT || event.caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERRIGHT ||
+                     (sharedChordInput && slots[slot].state.buttons != previousButtons));
+                if (slot == 0 && (event.type == SDL_CONTROLLERBUTTONDOWN || event.type == SDL_CONTROLLERBUTTONUP || axisInput)) dispatchPadChords(window);
                 publish(window.FrameNumber(), slot);
                 return;
             }
@@ -763,7 +780,6 @@ void PadInput::HandleEvent(const SDL_Event& event, DisplayWindow& window) {
     if (!input || HostInputIgnored()) return;
     if (event.type == SDL_KEYDOWN && ImeCapturesKeyboard_nid_postfix()) return;
     if (event.type != SDL_KEYUP && event.type != SDL_MOUSEBUTTONUP && ModalDialogCapturesInput_nid_postfix()) return;
-    keyboardMouse.SetTitleReadsMouse(MouseIsOpen_nid_no_patch());
     static const bool mouseTouchpad = std::getenv("ANYPS5_MOUSE_TOUCHPAD") != nullptr && std::string_view(std::getenv("ANYPS5_MOUSE_TOUCHPAD")) == "1";
     keyboardMouse.SetMouseTouchpad(mouseTouchpad);
     if (event.type == SDL_MOUSEBUTTONUP && event.button.button == SDL_BUTTON_LEFT && keyboardMouse.HasPendingMouseTouch()) {
@@ -841,10 +857,12 @@ void PadInput::Update(const DisplayWindow& window) {
             showMouseModeStatus();
         }
     }
-    const bool changed = keyboardMouse.Advance(std::chrono::steady_clock::now());
+    const auto now = std::chrono::steady_clock::now();
+    const bool mouseReleased = keyboardMouse.SetTitleReadsMouse(MouseIsOpen_nid_no_patch(), now);
+    const bool changed = keyboardMouse.Advance(now);
     const bool captured = ImeCapturesPad_nid_postfix() || ModalDialogCapturesInput_nid_postfix();
     const bool captureChanged = slots[0].intercepted != captured;
-    if (slots[0].controller != nullptr || keyboardMouse.MouseMode() || changed || captured || captureChanged || mappingChanged) {
+    if (slots[0].controller != nullptr || keyboardMouse.MouseMode() || changed || mouseReleased || captured || captureChanged || mappingChanged) {
         publish(window.FrameNumber(), 0);
     }
     for (int slot = 1; slot < PAD_MAX_CONTROLLERS; ++slot) {

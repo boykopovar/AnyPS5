@@ -3,6 +3,7 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libSceAgc/Command/include/Packet.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/CompileBudget.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PipelineLinkOptimization.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "Triangle_frag_spv.h"
@@ -12234,16 +12235,13 @@ bool untrackedForgetTests(const Device& device, Recorder& recorder) {
     constexpr std::uint32_t side = 256;
     constexpr std::size_t surfaceBytes = side * side * 4;
     constexpr std::size_t otherBytes = 65536;
-    const auto allocate = [](std::size_t bytes) -> void* {
 #ifdef _WIN32
-        return VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    void* block = VirtualAlloc(nullptr, surfaceBytes + otherBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
 #else
-        return std::aligned_alloc(65536, bytes);
+    void* block = std::aligned_alloc(65536, surfaceBytes + otherBytes);
 #endif
-    };
-    void* block = allocate(surfaceBytes);
-    void* other = allocate(otherBytes);
-    Require(block != nullptr && other != nullptr, "cannot allocate the untracked comparison blocks");
+    Require(block != nullptr, "cannot allocate the untracked comparison blocks");
+    void* other = static_cast<std::uint8_t*>(block) + surfaceBytes;
     std::memset(block, 0x55, surfaceBytes);
     std::memset(other, 0x11, otherBytes);
     const auto address = reinterpret_cast<std::uint64_t>(block);
@@ -12310,9 +12308,6 @@ bool untrackedForgetTests(const Device& device, Recorder& recorder) {
         image->Refresh();
         Require(StorageTexture::UntrackedCompares() == compares + 1, "forgetting the surface's own memory left its comparison memo standing");
     }
-#ifdef _WIN32
-    VirtualFree(other, 0, MEM_RELEASE);
-#endif
     std::cout << "untracked comparison memo: ok\n";
     return true;
 }
@@ -24896,6 +24891,11 @@ private:
     static inline LibraryCreateFlags* active = nullptr;
 };
 
+AgcDriver::CompileMemory& ampleCompileMemory() {
+    static AgcDriver::CompileMemory memory([] { return std::optional<std::uint64_t>{std::uint64_t{1} << 30u}; });
+    return memory;
+}
+
 void pipelineLibraryLtoInfoTests(const Device& device) {
     std::lock_guard gpu(GpuMutex());
     const auto& context = device.GetContext();
@@ -24929,6 +24929,7 @@ void pipelineLibraryLtoInfoTests(const Device& device) {
     fast.pipelineLinkTimeOptimization = false;
     auto optimizing = fast;
     optimizing.pipelineLinkTimeOptimization = true;
+    optimizing.compileMemory = &ampleCompileMemory();
     const bool lto = std::getenv("APS5_NO_PIPELINE_LTO") == nullptr;
     const auto fastPipeline = CachedPipeline(fast, state, input, resources, shaders, VK_IMAGE_LAYOUT_GENERAL);
     const auto fastLibraries = created.Libraries();
@@ -24952,7 +24953,8 @@ void pipelineLibraryLtoInfoTests(const Device& device) {
 
 void pipelineLibraryTests(const Device& device) {
     std::lock_guard gpu(GpuMutex());
-    const auto& context = device.GetContext();
+    auto context = device.GetContext();
+    context.compileMemory = &ampleCompileMemory();
     struct Cleanup {
         VkDevice device;
         ~Cleanup() { ClearCachedPipelines(device); }

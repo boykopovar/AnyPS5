@@ -528,7 +528,16 @@ static void VerifyInvalidQueueAttributes() {
     const KernelUseconds timeout = 0;
     Require(sceKernelWaitEqueue(eq, &event, 0, &count, &timeout) == SCE_KERNEL_ERROR_EINVAL);
     Require(sceKernelWaitEqueue(eq, &event, -1, &count, &timeout) == SCE_KERNEL_ERROR_EINVAL);
+    Require(sceKernelWaitEqueue(eq, &event, 0, nullptr, &timeout) == SCE_KERNEL_ERROR_EINVAL);
+    Require(sceKernelWaitEqueue(0, &event, 1, nullptr, &timeout) == SCE_KERNEL_ERROR_EBADF);
+    Require(sceKernelWaitEqueue(eq, nullptr, 1, nullptr, &timeout) == SCE_KERNEL_ERROR_EFAULT);
+    Require(sceKernelWaitEqueue(eq, reinterpret_cast<KernelEvent*>(1), 1, nullptr, &timeout) == SCE_KERNEL_ERROR_EFAULT);
+    Require(sceKernelWaitEqueue(eq, &event, 1, nullptr, reinterpret_cast<const KernelUseconds*>(1)) == SCE_KERNEL_ERROR_EFAULT);
+    KernelEvent sentinel;
+    std::memset(&sentinel, 0x5a, sizeof(sentinel));
+    std::memset(&event, 0x5a, sizeof(event));
     Require(Faults("sceKernelWaitEqueue", [&] { sceKernelWaitEqueue(eq, &event, 1, nullptr, &timeout); }));
+    Require(std::memcmp(&event, &sentinel, sizeof(event)) == 0);
     Require(sceKernelWaitEqueue(eq, nullptr, 1, &count, &timeout) == SCE_KERNEL_ERROR_EFAULT);
     Require(sceKernelDeleteEqueue(eq) == SCE_OK);
 }
@@ -739,6 +748,26 @@ static void VerifyFaultedWaitKeepsEvents() {
     Require(sceKernelDeleteEqueue(eq) == SCE_OK);
 }
 
+static void VerifyNullResultFaultReportsEvent() {
+    KernelEqueue eq = 0;
+    Require(sceKernelCreateEqueue(&eq, "null result fault") == SCE_OK);
+    int payload = 0;
+    Require(sceKernelAddUserEventEdge(eq, 9) == SCE_OK);
+    Require(sceKernelTriggerUserEvent(eq, 9, &payload) == SCE_OK);
+    KernelEvent events[2];
+    std::memset(events, 0x5a, sizeof(events));
+    const KernelUseconds poll = 0;
+    Require(Faults("sceKernelWaitEqueue", [&] { sceKernelWaitEqueue(eq, events, 2, nullptr, &poll); }));
+    Require(sceKernelGetEventId(&events[0]) == 9);
+    Require(sceKernelGetEventFilter(&events[0]) == EVFILT_USER);
+    Require(sceKernelGetEventData(&events[0]) == reinterpret_cast<intptr_t>(&payload));
+    Require(sceKernelGetEventUserData(&events[0]) == &payload);
+    KernelEvent sentinel;
+    std::memset(&sentinel, 0x5a, sizeof(sentinel));
+    Require(std::memcmp(&events[1], &sentinel, sizeof(sentinel)) == 0);
+    Require(sceKernelDeleteEqueue(eq) == SCE_OK);
+}
+
 static void VerifyCreateNameErrno() {
     const int saved = *__error_nid_postfix();
     struct Case { const char* call; const char* name; int result; int error; };
@@ -773,6 +802,7 @@ int main() {
     VerifyInvalidQueueAttributes();
     VerifyFailedWaitClearsCount();
     VerifyFaultedWaitKeepsEvents();
+    VerifyNullResultFaultReportsEvent();
     VerifyStaleHandleRefusedAfterDescriptorReuse();
     VerifyEqueueDeleteEvent();
     VerifyPeriodicTimer();

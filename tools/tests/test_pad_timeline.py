@@ -99,15 +99,23 @@ class TimelineTests(unittest.TestCase):
         at_limit = {"version": 1, "events": [{"at_ms": 3599999, "hold_ms": 1, "buttons": ["cross"]}]}
         self.assertIn("3599999 1", pad_timeline.compile_timeline(at_limit, 1))
 
+    def test_out_of_order_nonoverlapping_event_is_rejected_without_negative_conflict(self):
+        document = {"version": 1, "events": [
+            {"at_ms": 10, "hold_ms": 10, "buttons": ["cross"]},
+            {"at_ms": 0, "hold_ms": 1, "buttons": ["release"]},
+        ]}
+        with self.assertRaisesRegex(ValueError, r"events\[1\].*starts before events\[0\]"):
+            pad_timeline.compile_timeline(document, 1)
+
     def test_cli_distinguishes_event_overlap_from_one_hour_overrun(self):
         cases = (
             ({"version": 1, "events": [
                 {"at_ms": 0, "hold_ms": 100, "buttons": ["cross"]},
-                {"at_ms": 50, "hold_ms": 10, "buttons": ["release"]},
-            ]}, "events[1].at_ms 50 overlaps an earlier event; earliest permitted start is 100 ms"),
+                {"at_ms": 95, "hold_ms": 10, "buttons": ["release"]},
+            ]}, "events[1] [95, 105) ms overlaps events[0] [0, 100) ms by 5 ms"),
             ({"version": 1, "events": [
                 {"at_ms": 3599999, "hold_ms": 10, "buttons": ["cross"]},
-            ]}, "ends at 3600009 ms, beyond one-hour limit of 3600000 ms"),
+            ]}, "one-hour limit is 3600000 ms; events[0] ends at 3600009 ms"),
         )
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

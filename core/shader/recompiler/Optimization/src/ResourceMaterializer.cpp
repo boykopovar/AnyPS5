@@ -4032,7 +4032,7 @@ std::vector<ImageResource> runtimeImageModes(const ImageResource& image, bool gc
         constexpr std::array formats{IrBufferFormat::Format16Float, IrBufferFormat::Format16_16Float, IrBufferFormat::Format16_16_16_16Float};
         for (const auto format : formats) append(IrTextureNumericClass::Uint, format, IrBufferFormat::Invalid, false, false);
     }
-    if (image.depthCompare && !table && (image.emulatedCompare & EmulatedCompare::Unsupported) == 0u && (image.dimension == RdnaImageDimension::Dim2D || image.dimension == RdnaImageDimension::Dim2DArray || (volumeCompare(image) && !image.gathered))) {
+    if (image.depthCompare && !table && (image.emulatedCompare & EmulatedCompare::Unsupported) == 0u && (image.dimension == RdnaImageDimension::Dim2D || image.dimension == RdnaImageDimension::Dim2DArray || volumeCompare(image))) {
         auto mode = image;
         mode.numericClass = IrTextureNumericClass::Float;
         mode.depthCompare = false;
@@ -4351,15 +4351,16 @@ std::uint32_t ResourceMaterializer::VolumeCompareState(const ShaderInfo& info, c
         const auto magFilter = (words[2] >> 20u) & 0x3u;
         const auto minFilter = (words[2] >> 22u) & 0x3u;
         const auto zFilter = (words[2] >> 24u) & 0x3u;
-        if (magFilter != minFilter || magFilter > 1u || zFilter > 2u) throw std::runtime_error("a 3D depth comparison is implemented only with equal point or bilinear minification and magnification filters");
-        const bool linearXy = magFilter == 1u;
-        const bool linearZ = zFilter == 2u || (zFilter == 0u && linearXy);
+        const bool filtered = !pair.volumeGather || (info.samplers[pair.sampler].uses & (SamplerUseExplicitLod | SamplerUseImplicitLod | SamplerUseGradient)) != 0u;
+        if (filtered && (magFilter != minFilter || magFilter > 1u || zFilter > 2u)) throw std::runtime_error("a 3D depth comparison is implemented only with equal point or bilinear minification and magnification filters");
+        const bool linearXy = filtered && magFilter == 1u;
+        const bool linearZ = filtered && (zFilter == 2u || (zFilter == 0u && linearXy));
         const auto address = [&](std::uint32_t shift, bool linear) {
             const auto clamp = (words[0] >> shift) & 0x7u;
             return !linear && (clamp & 6u) == 4u ? (clamp & 1u) | 2u : clamp;
         };
-        const auto clampX = address(0u, linearXy);
-        const auto clampY = address(3u, linearXy);
+        const auto clampX = address(0u, linearXy || image.volumeGather);
+        const auto clampY = address(3u, linearXy || image.volumeGather);
         const auto clampZ = address(6u, linearZ);
         const bool bordered = clampX >= 4u || clampY >= 4u || clampZ >= 4u;
         const auto border = (words[3] >> 30u) & 0x3u;

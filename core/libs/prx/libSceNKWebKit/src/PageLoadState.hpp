@@ -66,6 +66,7 @@ public:
     void CommitChanges();
     void Reset();
 
+    std::optional<std::string> ActiveURL() const;
     std::optional<std::string> CommittedURL() const;
     std::optional<std::string> ResourceDirectory() const;
 
