@@ -1,3 +1,4 @@
+#include "prx/libSceAgcDriver/Execution/include/CompileBudget.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
@@ -12,6 +13,7 @@
 #include <cstring>
 #include <iostream>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -156,6 +158,8 @@ void CheckDrawn(PipelineTrace& trace, bool optimized) {
 }
 
 void Run(AgcDriver::VulkanDevice& device, Context context, PipelineTrace& trace, std::uint32_t waveSize, VkFormat depthFormat, bool optimize) {
+    static AgcDriver::CompileMemory memory([] { return std::optional<std::uint64_t>{std::uint64_t{1} << 30u}; });
+    context.compileMemory = &memory;
     const bool masked = depthFormat == VK_FORMAT_UNDEFINED;
     const auto target = device.Target();
     const auto vertices = masked ? std::span<const std::array<float, 4>>(Triangle) : std::span<const std::array<float, 4>>(DepthTriangles);

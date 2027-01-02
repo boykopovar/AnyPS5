@@ -57,6 +57,30 @@ class ComputedEnvironmentTests(unittest.TestCase):
             code = env_reference.check(found, doc, BOTH, out)
             return code, out.getvalue()
 
+    def test_python_reader_inside_a_triple_quoted_example_is_ignored(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        (root / "core").mkdir()
+        (root / "core" / "sample.py").write_text(
+            '"""Example:\n'
+            'os.environ.get("APS5_FAKE")\n'
+            '"""\n'
+            'value = os.environ.get("APS5_REAL")\n', encoding="utf-8")
+        found = env_reference.reads([root / "core"], BOTH)
+        self.assertEqual(set(found), {"APS5_REAL"})
+        self.assertEqual(found["APS5_REAL"][0][1], 4)
+
+    def test_python_reader_without_a_final_newline_is_read_at_its_line(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        (root / "core").mkdir()
+        (root / "core" / "sample.py").write_text('import os\nvalue = os.environ.get("APS5_REAL")', encoding="utf-8")
+        found = env_reference.reads([root / "core"], BOTH)
+        self.assertEqual(set(found), {"APS5_REAL"})
+        self.assertEqual(found["APS5_REAL"][0][1], 2)
+
     def test_a_name_built_from_literals_and_to_string_is_read_for_every_slot(self):
         root = self.fixture('for (std::size_t slot = 0; slot < 2; ++slot) {\n'
                             '    const std::string name = "ANYPS5_PAD_PLAYER_" + std::to_string(slot + 1) + "_SERIAL";\n'
@@ -296,9 +320,8 @@ class EnvReferenceTests(unittest.TestCase):
                           'value = os.getenv("APS5_REAL")  # getenv("APS5_INLINE")\n'
                           'generated = \'\'\'\nstd::getenv("APS5_GENERATED");\n\'\'\'\n', encoding="utf-8")
         found = env_reference.reads([root / "core"])
-        self.assertEqual(set(found), {"APS5_REAL", "APS5_GENERATED"})
+        self.assertEqual(set(found), {"APS5_REAL"})
         self.assertEqual(found["APS5_REAL"][0][1], 4)
-        self.assertEqual(found["APS5_GENERATED"][0][1], 6)
 
     def test_invalid_python_tokens_report_the_source(self):
         root = self.fixture()

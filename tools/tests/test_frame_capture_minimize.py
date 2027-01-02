@@ -120,13 +120,16 @@ else:
             (capture / "capture.json").write_text(json.dumps({
                 "calls": [
                     {"index": 0, "kind": "frame-start", "memory_group": None},
-                    {"index": 1, "kind": "submit", "memory_group": None},
-                    {"index": 2, "kind": "end", "memory_group": None},
+                    {"index": 1, "kind": "memory", "memory_group": 4},
+                    {"index": 2, "kind": "memory", "memory_group": 4},
+                    {"index": 3, "kind": "submit", "memory_group": None},
+                    {"index": 4, "kind": "end", "memory_group": None},
                 ],
                 "chunks": [
-                    {"index": 0, "kind": "range", "group": 0},
-                    {"index": 1, "kind": "snapshot", "group": 0, "name": "trigger"},
-                    {"index": 2, "kind": "snapshot", "group": 0, "name": "noise"},
+                    {"index": 0, "kind": "range", "group": 4},
+                    {"index": 1, "kind": "delta", "group": 4},
+                    {"index": 2, "kind": "snapshot", "group": 4, "name": "trigger"},
+                    {"index": 3, "kind": "snapshot", "group": 5, "name": "noise"},
                 ],
             }), encoding="utf-8")
             capture_filter = root / "filter.py"
@@ -154,15 +157,26 @@ print('frame failure observed' if failed else 'no failure')
 raise SystemExit(7 if failed else 0)
 """, encoding="utf-8")
             output = root / "minimized"
+            plan_output = root / "minimized.plan"
             arguments = ["--capture", str(capture), "--replay", str(replay), "--filter", str(capture_filter), "--output", str(output), "--expect-exit-code", "7", "--match-regex", "frame failure observed", "--confirm-runs", "2", "--max-trials", "20"]
+            arguments.extend(["--plan-output", str(plan_output)])
             stdout = io.StringIO()
             stderr = io.StringIO()
             with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
                 result = frame_capture_minimize.main(arguments)
             self.assertEqual(result, 0, stderr.getvalue())
             minimized = json.loads((output / "capture.json").read_text(encoding="utf-8"))
-            self.assertEqual([call["kind"] for call in minimized["calls"]], ["frame-start", "submit", "end"])
+            self.assertEqual([call["index"] for call in minimized["calls"]], [0, 3, 4])
             self.assertEqual([chunk.get("name", chunk["kind"]) for chunk in minimized["chunks"]], ["range", "trigger"])
+            self.assertEqual(plan_output.read_text(encoding="ascii"), "aps5-frame-filter 1\ncall 1\ncall 2\nchunk 1\nchunk 3\n")
+            reapplied = root / "reapplied"
+            result = subprocess.run([sys.executable, str(capture_filter), "apply", str(capture), str(plan_output), str(reapplied)], capture_output=True, text=True, encoding="utf-8", errors="replace")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            replayed_capture = json.loads((reapplied / "capture.json").read_text(encoding="utf-8"))
+            self.assertEqual([call["index"] for call in replayed_capture["calls"]], [call["index"] for call in minimized["calls"]])
+            self.assertEqual([chunk["index"] for chunk in replayed_capture["chunks"]], [chunk["index"] for chunk in minimized["chunks"]])
+            self.assertIn("explicit chunk removals: 1; dependent delta removals (automatic): 1", stdout.getvalue())
+            self.assertIn(f"wrote removal plan {plan_output}", stdout.getvalue())
             self.assertIn("final predicate confirmed 2 times", stdout.getvalue())
 
     def test_cli_reduces_capture_while_preserving_both_original_display_images(self):
@@ -614,11 +628,29 @@ if command == 'inspect':
             root = Path(directory)
             replay = "import pathlib, sys\nif pathlib.Path(sys.argv[1]).name == 'result': print('normal') ; raise SystemExit(0)\nprint('failure')\nraise SystemExit(7)\n"
             arguments, _, _, output = self.empty_cli(root, replay_source=replay)
+            plan_output = root / "result.plan"
+            arguments.extend(["--plan-output", str(plan_output)])
             stderr = io.StringIO()
             with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr):
                 result = frame_capture_minimize.main(arguments)
             self.assertEqual(result, 1)
             self.assertIn("final capture failed confirmation", stderr.getvalue())
+            self.assertFalse(output.exists())
+            self.assertFalse(plan_output.exists())
+
+    def test_plan_output_does_not_overwrite_an_existing_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            arguments, _, _, output = self.empty_cli(root)
+            plan_output = root / "existing.plan"
+            plan_output.write_text("keep", encoding="ascii")
+            arguments.extend(["--plan-output", str(plan_output)])
+            stderr = io.StringIO()
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr):
+                result = frame_capture_minimize.main(arguments)
+            self.assertEqual(result, 2)
+            self.assertIn("plan output already exists", stderr.getvalue())
+            self.assertEqual(plan_output.read_text(encoding="ascii"), "keep")
             self.assertFalse(output.exists())
 
     def test_replay_arg_expands_trial_directory(self):

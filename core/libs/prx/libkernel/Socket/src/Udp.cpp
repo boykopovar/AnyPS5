@@ -67,6 +67,7 @@
 #include "prx/libkernel/Socket/include/SocketBorrow.hpp"
 #include "prx/libkernel/Socket/include/PendingConnect.hpp"
 #include "prx/libkernel/Socket/include/SocketConnect.hpp"
+#include "prx/libkernel/Socket/include/SocketDiscard.hpp"
 #include "prx/libkernel/Socket/include/SubmittedRecords.hpp"
 #include "prx/libkernel/Socket/include/WindowsPoll.hpp"
 #include <algorithm>
@@ -211,6 +212,7 @@ struct Socket : KernelSocketPoll::NativeOwner {
         if (value == Invalid) return;
 #ifdef _WIN32
         if (pairCreated && type == 1) DiscardUnread();
+        else if (type == 1 && !externalPeer) GuestSockets::DiscardUnreadStream(value);
         closesocket(value);
 #else
         ::close(value);

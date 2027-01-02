@@ -50,7 +50,16 @@ SDLButton:b = Cross
 SDLButton:back = None
 ```
 
-Her SDL düğmesi dosyada bir kez görünebilir. Atlanan bir düğme varsayılanını ya da paylaşılan dosyadaki atamasını korur. Bu geçersiz kılmalar tüm kumanda yuvalarına uygulanır. SDL düğme adlarında büyük/küçük harf önemsizdir ve aygıta bağlı olarak `a`, `b`, `x`, `y`, `back`, `start`, `leftshoulder`, `rightshoulder`, `leftstick`, `rightstick`, `dpup`, `dpdown`, `dpleft`, `dpright`, `guide`, `misc1`, `paddle1` ile `paddle4` arası ve `touchpad` adlarını içerir. Hedef, `PAD:` akorlarıyla aynı düğme adlarını ya da `None` kabul eder. Bir düğmeyi `L2` veya `R2`'ye eşlemek, tam bir tetik basışı üretir. `PAD:` kısayolları, ortaya çıkan PlayStation düğme atamalarını izler.
+Her SDL düğmesi dosyada bir kez görünebilir. Atlanan bir düğme varsayılanını ya da paylaşılan dosyadaki atamasını korur. Bu geçersiz kılmalar tüm kumanda yuvalarına uygulanır. SDL düğme adlarında büyük/küçük harf önemsizdir ve aygıta bağlı olarak `a`, `b`, `x`, `y`, `back`, `start`, `leftshoulder`, `rightshoulder`, `leftstick`, `rightstick`, `dpup`, `dpdown`, `dpleft`, `dpright`, `guide`, `misc1`, `paddle1` ile `paddle4` arası ve `touchpad` adlarını içerir. Hedef, `PAD:` akorlarıyla aynı düğme adlarını, ayrıca `TouchLeft`, `TouchRight` ve `None` kabul eder. Bir düğmeyi `L2` veya `R2`'ye eşlemek, tam bir tetik basışı üretir. `PAD:` kısayolları, ortaya çıkan PlayStation düğme atamalarını izler.
+
+`TouchLeft` ve `TouchRight` ile kumanda düğmelerini dokunmatik yüzeyin sol ve sağ yarısına eşleyebilirsiniz. Oyun sol yarıyı Select, sağ yarıyı Start için kullanıyorsa şu satırları [oyun profiline](#oyun-başına-profiller) ekleyin. Bu satırlar Xbox kumandasındaki View ve Menu düğmelerinin varsayılan atamalarını değiştirir.
+
+```ini
+SDLButton:back = TouchLeft
+SDLButton:start = TouchRight
+```
+
+Düğmeye bastığınızda ilgili yarının ortasına tıklanır. İki düğmeyi de basılı tutarsanız sağ yarıya öncelik verilir. Parmağınız fiziksel dokunmatik yüzeye değiyorsa oyun gerçek temas konumunu alır.
 
 ### Kumanda çubuğu ve tetik yeniden eşleme
 
@@ -288,7 +297,7 @@ Yapılandırma sayfasında, [oyun başına profili](#oyun-başına-profiller), �
 
 Yapılandırma sayfasındaki **Controller buttons** bölümünde bir SDL düğmesini PlayStation düğmesine atayın. Devre dışı bırakmak için `None`, `SDLButton:` satırını atlayıp devralınan eşlemeyi korumak için **No override** seçin. `SDLAxis:` satırları için aynısını **Kontrolcü çubukları ve tetikleri** bölümünde yapın. Atamalar tüm bağlı kumandalara uygulanır.
 
-Native settings bölümünde `MouseSensitivity` ve `ToggleActions` gibi ayarları düzenleyin. Değeri devralmak için alanı boş bırakın. Yapılandırıcı ayarları ve düğme atamalarını doğrulayıp önizlemeye, panoya ve indirilen dosyaya ekler. Geçersiz veya yinelenen girdiler satır numarasıyla bildirilir.
+Yapılandırma sayfasındaki **Giriş ayarları** bölümünde `MouseSensitivity` ve `ToggleActions` gibi ayarları düzenleyin. Değeri devralmak için alanı boş bırakın. Yapılandırıcı ayarları ve düğme atamalarını doğrulayıp önizlemeye, panoya ve indirilen dosyaya ekler. Geçersiz veya yinelenen girdiler satır numarasıyla bildirilir.
 
 Depo kökünden, Node.js 22 veya daha yenisiyle:
 

@@ -904,6 +904,11 @@ if(BUILD_TESTING)
         add_test(NAME check_test_registration_script COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_check_test_registration.py)
         set_tests_properties(check_test_registration_script PROPERTIES TIMEOUT 60)
+        if(NOT WIN32)
+            add_test(NAME tools_linux_job COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_linux_job.py)
+            set_tests_properties(tools_linux_job PROPERTIES TIMEOUT 30)
+        endif()
         add_test(NAME check_skips COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_check_skips.py
             SkipJsonTests RequiredTestsTests SkipReportTests NotRunTests)

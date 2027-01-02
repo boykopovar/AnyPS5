@@ -39,6 +39,12 @@ class MockElement extends EventTarget {
         this.children = [];
         this.append(...nodes);
     }
+    replaceWith(next) {
+        const parent = this.parentElement;
+        parent.children[parent.children.indexOf(this)] = next;
+        next.parentElement = parent;
+        this.parentElement = null;
+    }
     focus() {
         this.focused = true;
         document.activeElement = this;
@@ -75,6 +81,7 @@ class MockElement extends EventTarget {
 }
 
 function matches(node, selector) {
+    if (selector === '[hidden]') return node.hidden;
     if (selector.startsWith('.')) return node.className.split(/\s+/u).includes(selector.slice(1));
     if (selector === '[aria-invalid="true"]') return node.getAttribute('aria-invalid') === 'true';
     if (selector === '[aria-expanded="true"]') return node.getAttribute('aria-expanded') === 'true';
@@ -641,6 +648,23 @@ test('importing a custom filename preserves the dirty profile destination', asyn
     assert.equal(window.dispatchEvent(new Event('beforeunload', {cancelable: true})), true);
 });
 
+test('category searches match translated labels without changing key or kana distinctions', async t => {
+    const app = await setup(t, 'localized-category-search');
+    const language = app.get('language-control').querySelector('select');
+    const search = app.get('search');
+    const crossVisible = query => {
+        changeValue(search, query, 'input');
+        return !app.get('mappings').querySelector('[data-action="Cross"]').hidden;
+    };
+
+    changeValue(language, 'pt-BR');
+    assert.equal(crossVisible('BOTOES PRINCIPAIS'), true);
+    assert.equal(crossVisible('KEY:Spacé'), false);
+    changeValue(language, 'ja');
+    assert.equal(crossVisible('メインホ\u3099タン'), true);
+    assert.equal(crossVisible('メインホタン'), false);
+});
+
 test('replacing a built-in search result keeps the new binding reachable until it has a value', async t => {
     const app = await setup(t, 'search-add');
     const search = app.get('search');
@@ -949,6 +973,30 @@ for (const [event, view, editor, staysOpen] of [
     });
 }
 
+for (const [event, focus] of [
+    ['popstate', 'preview'],
+    ['hashchange', 'body'],
+    ['popstate', 'settings']
+]) {
+    test(`returning to Controls via ${event} with focus on ${focus}`, async t => {
+        const app = await setup(t, `controls-history-${focus}`);
+        viewLink('configuration').dispatchEvent(viewClick());
+        const preview = app.get('preview');
+        preview.remove();
+        app.get('configuration').append(preview);
+        preview.focus();
+
+        location.hash = '#controls';
+        window.dispatchEvent(new Event(event));
+        if (focus === 'body') document.body.focus();
+        if (focus === 'settings') app.get('settings').focus();
+        await setImmediate();
+
+        assert.equal(app.get('configuration').hidden, true);
+        assert.ok(document.activeElement === app.get(focus === 'settings' ? 'settings' : 'content'));
+    });
+}
+
 for (const [event, view, state] of [
     ['hashchange', 'help', 'lost focus'],
     ['popstate', 'configuration', 'lost focus'],
@@ -1002,6 +1050,33 @@ test('skip to content focuses the current view without navigating away from it',
     assert.equal(app.get('configuration').hidden, false);
 });
 
+test('pointer edits keep a filtered chord visible when the browser leaves focus outside the picker', async t => {
+    const app = await setup(t, 'search-chord-pointer');
+    await app.importFile('input.ini', 'Screenshot = PAD:L1+R1\n');
+    const search = app.get('search');
+    search.value = 'PAD:L1+R1';
+    search.dispatchEvent(new Event('input'));
+    const action = app.get('mappings').querySelector('[data-action="Screenshot"]');
+    const picker = action.querySelector('.chord-picker');
+    picker.open = true;
+
+    for (const name of ['R1', 'L2']) {
+        app.get('mappings').focus();
+        const input = picker.querySelectorAll('input').find(item => item.value === name);
+        input.checked = !input.checked;
+        const change = new Event('change', {bubbles: true});
+        Object.defineProperty(change, 'target', {value: input});
+        picker.querySelector('.chord-buttons').dispatchEvent(change);
+        assert.equal(action.hidden, false);
+        assert.ok(document.activeElement === input);
+    }
+    assert.equal(app.get('preview').value, 'Screenshot = PAD:L1+L2\n');
+    picker.open = false;
+    picker.dispatchEvent(new Event('toggle'));
+    assert.equal(action.hidden, true);
+    assert.ok(document.activeElement === search);
+});
+
 test('a chord search result stays visible while changing its buttons in the open picker', async t => {
     const app = await setup(t, 'search-edit-chord');
     await app.importFile('input.ini', 'Screenshot = PAD:L1+R1\n');
@@ -1025,13 +1100,49 @@ test('a chord search result stays visible while changing its buttons in the open
     assert.equal(document.activeElement, search);
 });
 
-test('imported Turbo bindings show their mode and offer only compatible types', async t => {
+test('new pad bindings can switch Turbo on and off without losing the key or mouse button', async t => {
+    const app = await setup(t, 'edit-turbo');
+    const cross = () => app.get('mappings').querySelector('[data-action="Cross"]');
+    cross().querySelector('.add-binding').click();
+    const row = cross().querySelector('.binding');
+    const [type, key] = row.querySelectorAll('select');
+    assert.deepEqual(type.children.slice(1).map(option => option.value), ['KEY', 'MOUSE', 'WHEEL', 'TURBO KEY', 'TURBO MOUSE']);
+    changeValue(key, 'V');
+    changeValue(type, 'TURBO KEY');
+    assert.equal(app.get('preview').value, 'Cross = TURBO KEY:V\n');
+    changeValue(type, 'KEY');
+    assert.equal(app.get('preview').value, 'Cross = KEY:V\n');
+    changeValue(type, 'TURBO MOUSE');
+    assert.equal(app.get('download').disabled, true);
+    changeValue(row.querySelectorAll('select')[1], 'Right');
+    assert.equal(app.get('preview').value, 'Cross = TURBO MOUSE:Right\n');
+    changeValue(type, 'MOUSE');
+    assert.equal(app.get('preview').value, 'Cross = MOUSE:Right\n');
+    changeValue(type, 'TURBO MOUSE');
+    assert.equal(app.get('preview').value, 'Cross = TURBO MOUSE:Right\n');
+    changeValue(type, 'WHEEL');
+    assert.equal(app.get('download').disabled, true);
+    changeValue(row.querySelectorAll('select')[1], 'Up');
+    assert.equal(app.get('preview').value, 'Cross = WHEEL:Up\n');
+});
+
+test('stick directions and emulator shortcuts have no Turbo choices', async t => {
+    const app = await setup(t, 'turbo-unavailable');
+    await app.importFile('anyps5-input.ini', 'LeftStickLeft = KEY:J\nScreenshot = PAD:Cross\n');
+    const rows = app.get('mappings').querySelectorAll('.binding');
+    assert.equal(rows.length, 2);
+    for (const row of rows) {
+        assert.ok(!row.querySelector('select').children.some(option => option.value.startsWith('TURBO')));
+    }
+});
+
+test('imported Turbo bindings keep their mode during value edits', async t => {
     const app = await setup(t, 'import-turbo');
     await app.importFile('anyps5-input.ini', 'Cross = KEY:F\nCross = TURBO KEY:F\n');
     const [held, turbo] = app.get('mappings').querySelector('[data-action="Cross"]').querySelectorAll('.binding');
     const [type, value] = turbo.querySelectorAll('select');
-    assert.deepEqual(type.children.slice(1).map(option => [option.value, option.textContent]),
-        [['KEY', 'TURBO KEY'], ['MOUSE', 'TURBO MOUSE']]);
+    assert.equal(type.value, 'TURBO KEY');
+    assert.ok(!type.children.some(option => option.value === 'TURBO WHEEL'));
     assert.equal(turbo.querySelector('.dropdown-value').textContent, 'TURBO KEY');
     assert.equal(held.querySelector('.dropdown-value').textContent, 'KEY');
     assert.ok(held.querySelector('select').children.some(option => option.value === 'WHEEL'));

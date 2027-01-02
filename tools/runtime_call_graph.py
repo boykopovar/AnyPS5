@@ -14,6 +14,13 @@ import trace_digest
 OFFSET = re.compile(r"0x[0-9a-f]+\Z")
 
 
+def _validate_unresolved_selection(unresolved_only, unresolved_endpoint):
+    if unresolved_endpoint not in (None, "consumer", "provider", "both"):
+        raise ValueError("unresolved_endpoint must be consumer, provider, both or None")
+    if unresolved_only and unresolved_endpoint is not None:
+        raise ValueError("unresolved_only cannot be combined with unresolved_endpoint")
+
+
 def _count(value, location):
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         raise ValueError(f"{location}: expected a non-negative integer")
@@ -40,11 +47,19 @@ def _image(value, location, needs_address):
 
 
 def _matches(consumer, provider, library, selection):
-    from_module, to_module, import_library, unresolved_only = selection
+    from_module, to_module, import_library, unresolved_only, unresolved_endpoint = selection
+    if unresolved_endpoint == "consumer":
+        unresolved = consumer is None
+    elif unresolved_endpoint == "provider":
+        unresolved = provider is None
+    elif unresolved_endpoint == "both":
+        unresolved = consumer is None and provider is None
+    else:
+        unresolved = not unresolved_only or consumer is None or provider is None
     return ((from_module is None or consumer == from_module)
             and (to_module is None or provider == to_module)
             and (import_library is None or library == import_library)
-            and (not unresolved_only or consumer is None or provider is None))
+            and unresolved)
 
 
 def _rank(edge):
@@ -53,16 +68,19 @@ def _rank(edge):
             edge["provider"]["offset"] or "", edge["consumer"]["address"])
 
 
-def load_graph(path, *, limit=None, consumer=None, provider=None, library=None, unresolved_only=False):
+def load_graph(path, *, limit=None, consumer=None, provider=None, library=None, unresolved_only=False,
+               unresolved_endpoint=None):
     try:
         value = performance_capture.strict_json(Path(path).read_bytes(), str(path))
     except (OSError, UnicodeError, json.JSONDecodeError, ValueError) as error:
         raise ValueError(f"cannot read graph {path}: {error}") from error
     return validate_graph(value, path, limit=limit, consumer=consumer, provider=provider, library=library,
-                          unresolved_only=unresolved_only)
+                          unresolved_only=unresolved_only, unresolved_endpoint=unresolved_endpoint)
 
 
-def validate_graph(value, path, *, limit=None, consumer=None, provider=None, library=None, unresolved_only=False):
+def validate_graph(value, path, *, limit=None, consumer=None, provider=None, library=None, unresolved_only=False,
+                   unresolved_endpoint=None):
+    _validate_unresolved_selection(unresolved_only, unresolved_endpoint)
     if not isinstance(value, dict):
         raise ValueError(f"{path}: expected a graph object")
     version = value.get("version")
@@ -74,8 +92,8 @@ def validate_graph(value, path, *, limit=None, consumer=None, provider=None, lib
     if not isinstance(edges, list):
         raise ValueError(f"{path}.edges: expected an array")
     aggregate = {}
-    selection = (consumer, provider, library, unresolved_only)
-    filtered = any(value is not None for value in selection[:3]) or unresolved_only
+    selection = (consumer, provider, library, unresolved_only, unresolved_endpoint)
+    filtered = any(value is not None for value in selection[:3]) or unresolved_only or unresolved_endpoint is not None
     for index, edge in enumerate(edges):
         location = f"{path}.edges[{index}]"
         if not isinstance(edge, dict):
@@ -114,17 +132,19 @@ def _cell(value):
     return trace_digest.table_cell(" ".join(str(value).split()))
 
 
-def _select_edges(graph, limit, consumer, provider, library, unresolved_only):
-    selection = (consumer, provider, library, unresolved_only)
+def _select_edges(graph, limit, consumer, provider, library, unresolved_only, unresolved_endpoint):
+    _validate_unresolved_selection(unresolved_only, unresolved_endpoint)
+    selection = (consumer, provider, library, unresolved_only, unresolved_endpoint)
     edges = [edge for edge in graph["edges"]
              if _matches(edge["consumer"]["module"], edge["provider"]["module"], edge["import"]["library"], selection)]
     return edges if limit is None else edges[:limit]
 
 
-def report(graph, limit=None, consumer=None, provider=None, library=None, unresolved_only=False):
+def report(graph, limit=None, consumer=None, provider=None, library=None, unresolved_only=False, unresolved_endpoint=None):
     edges = graph["edges"]
-    if limit is not None or consumer is not None or provider is not None or library is not None or unresolved_only:
-        edges = _select_edges(graph, limit, consumer, provider, library, unresolved_only)
+    if (limit is not None or consumer is not None or provider is not None or library is not None
+            or unresolved_only or unresolved_endpoint is not None):
+        edges = _select_edges(graph, limit, consumer, provider, library, unresolved_only, unresolved_endpoint)
     calls = sum(edge["calls"] for edge in edges)
     lines = ["# Runtime import provider graph", "",
              f"{calls} calls across {len(edges)} shown edges; {graph['dropped_callsite_events']} callsite events were not recorded.", "",
@@ -214,16 +234,22 @@ def main(argv=None):
     parser.add_argument("--library", help="keep imports from this guest library")
     parser.add_argument("--limit", type=int, help="show at most this many edges")
     parser.add_argument("--unresolved", action="store_true", help="show edges with an unresolved consumer or provider image")
+    parser.add_argument("--unresolved-endpoint", choices=("consumer", "provider", "both"),
+                        help="show edges with an unresolved consumer, provider, or both endpoints")
     parser.add_argument("--json", action="store_true", help="write the validated, aggregated graph as JSON")
     args = parser.parse_args(argv)
     if args.limit is not None and args.limit < 0:
         parser.error("--limit must be non-negative")
+    if args.unresolved and args.unresolved_endpoint is not None:
+        parser.error("--unresolved cannot be combined with --unresolved-endpoint")
     if args.compare is not None and (args.consumer is not None or args.provider is not None or args.library is not None
-                                     or args.limit is not None or args.unresolved):
+                                     or args.limit is not None or args.unresolved
+                                     or args.unresolved_endpoint is not None):
         parser.error("--compare cannot be combined with graph filters or --limit")
     try:
         graph = load_graph(args.graph, limit=args.limit, consumer=args.consumer, provider=args.provider,
-                           library=args.library, unresolved_only=args.unresolved)
+                           library=args.library, unresolved_only=args.unresolved,
+                           unresolved_endpoint=args.unresolved_endpoint)
         if args.compare is not None:
             comparison = compare_graphs(graph, load_graph(args.compare))
             sys.stdout.write((json.dumps(comparison, ensure_ascii=False, indent=2) + "\n")

@@ -8,6 +8,17 @@ import {
 
 const setting = name => settings.find(item => item.name === name);
 
+test('shared inputs list each action once across held and Turbo bindings', () => {
+    for (const [source, extra] of [['KEY:V', ''], ['MOUSE:X1', ' and L2 (built-in)']]) {
+        const text = `Cross = ${source}\nCross = TURBO ${source}\nCircle = ${source}\n`;
+        const {entries} = parseIni(text);
+        assert.equal(serialize(entries), text);
+        assert.deepEqual(validate(entries).warnings, [{message: `${source} controls Cross and Circle${extra}.`}]);
+    }
+    const {entries} = parseIni('Cross = KEY:V\nCross = TURBO KEY:V\n');
+    assert.deepEqual(validate(entries).warnings, []);
+});
+
 test('validation shares its destination and controller button catalogues', () => {
     assert.deepEqual(mouseStickTargets, ['Left', 'Right']);
     assert.equal(sdlControllerButtons.length, 21);
