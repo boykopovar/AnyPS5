@@ -126,7 +126,7 @@ Bignum* ToBignum(const mbedtls_mpi& number) {
     std::vector<unsigned char> bytes(mbedtls_mpi_size(&number));
     if (mbedtls_mpi_write_binary(&number, bytes.data(), bytes.size()) != 0)
         throw std::runtime_error("ECDSA_do_sign: mbedtls_mpi_write_binary failed");
-    return BN_bin2bn_nid_postfix(bytes.data(), static_cast<int>(bytes.size()), nullptr);
+    return LibreSslBinToBignum_nid_no_patch(bytes.data(), static_cast<int>(bytes.size()), nullptr);
 }
 
 void FreeObject(LibreSslAsn1Object* object) {

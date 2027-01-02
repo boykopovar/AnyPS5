@@ -87,15 +87,15 @@ void Transfer(Fios::FileHandle& file, Fios::Completion& completion, void* buffer
         }
         const std::int64_t readOffset = positioned ? offset : file.archiveOffset;
         const std::int64_t count = Fios::ArchiveReadFile(*file.archiveFile, buffer, static_cast<std::uint64_t>(length), readOffset);
-        if (count < 0) completion.error = static_cast<std::int32_t>(count);
-        else {
-            if (!positioned) file.archiveOffset += count;
-            completion.result = count;
-        }
+        if (count > 0 && !positioned) file.archiveOffset += count;
+        Fios::CompleteRead(completion, count, static_cast<std::uint64_t>(length));
         return;
     }
-    const std::int64_t count = write ? Fios::WriteFully(file.descriptor, buffer, static_cast<std::uint64_t>(length), offset, positioned)
-                                     : Fios::ReadFully(file.descriptor, buffer, static_cast<std::uint64_t>(length), offset, positioned);
+    if (!write) {
+        Fios::CompleteRead(completion, Fios::ReadFully(file.descriptor, buffer, static_cast<std::uint64_t>(length), offset, positioned), static_cast<std::uint64_t>(length));
+        return;
+    }
+    const std::int64_t count = Fios::WriteFully(file.descriptor, buffer, static_cast<std::uint64_t>(length), offset, positioned);
     if (count < 0) completion.error = static_cast<std::int32_t>(count);
     else completion.result = count;
 }
@@ -148,8 +148,9 @@ SceFiosOp StartVectors(const SceFiosOpAttr* attr, SceFiosFH handle, const SceFio
             }
             completion.result += count;
             position += count;
-            if (static_cast<std::uint64_t>(count) < vector.length) return;
+            if (static_cast<std::uint64_t>(count) < vector.length) break;
         }
+        if (!write && completion.result == 0 && request != 0) completion.error = SCE_FIOS_ERROR_EOF;
     }, policy);
 }
 

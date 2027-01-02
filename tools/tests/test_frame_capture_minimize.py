@@ -1,6 +1,7 @@
 from pathlib import Path
 from types import SimpleNamespace
 import contextlib
+import errno
 import io
 import json
 import os
@@ -177,6 +178,50 @@ raise SystemExit(7 if failed else 0)
             self.assertIn("explicit chunk removals: 1; dependent delta removals (automatic): 1", stdout.getvalue())
             self.assertIn(f"wrote removal plan {plan_output}", stdout.getvalue())
             self.assertIn("final predicate confirmed 2 times", stdout.getvalue())
+
+    def test_cli_reduces_capture_while_preserving_both_original_display_images(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            filter_source = """import json, pathlib, sys
+operation, source, *rest = sys.argv[1:]
+calls = json.loads((pathlib.Path(source) / 'calls.json').read_text())
+if operation == 'inspect':
+    print(json.dumps({'calls': calls, 'chunks': []}))
+else:
+    plan, output = map(pathlib.Path, rest)
+    removed = {int(line.split()[1]) for line in plan.read_text().splitlines()[1:]}
+    output.mkdir()
+    (output / 'calls.json').write_text(json.dumps([call for call in calls if call['index'] not in removed]))
+"""
+            replay_source = """import json, pathlib, struct, sys
+calls = json.loads((pathlib.Path(sys.argv[1]) / 'calls.json').read_text())
+assert '--strict' in sys.argv and '--no-synthesize' in sys.argv
+if not any(call['kind'] == 'display-buffer' for call in calls):
+    raise SystemExit(0)
+frames = pathlib.Path(sys.argv[sys.argv.index('--frames') + 1])
+frames.mkdir()
+reference = pathlib.Path(__file__).stem == 'baseline'
+has_submit = any(call['kind'] == 'submit' for call in calls)
+pixel = bytes((0 if reference else 255 if has_submit else 128, 0, 0, 255))
+header = struct.pack('<2sIHHIIiiHHIIiiII', b'BM', 58, 0, 0, 54, 40, 1, 1, 1, 32, 0, 4, 0, 0, 0, 0)
+(frames / 'replay-0.bmp').write_bytes(header + pixel)
+"""
+            arguments, _, replay, output = self.empty_cli(root, filter_source, replay_source)
+            reference = root / "baseline.py"
+            reference.write_bytes(replay.read_bytes())
+            (root / "capture" / "calls.json").write_text(json.dumps([
+                {"index": 0, "kind": "submit", "memory_group": None},
+                {"index": 1, "kind": "flip", "memory_group": None},
+                {"index": 2, "kind": "display-buffer", "memory_group": None},
+            ]), encoding="utf-8")
+            arguments = [*arguments[:-4], "--reference-replay", str(reference), "--match-display", "0"]
+            stderr = io.StringIO()
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr):
+                self.assertEqual(frame_capture_minimize.main(arguments), 0, stderr.getvalue())
+            minimized = json.loads((output / "calls.json").read_text(encoding="utf-8"))
+            self.assertEqual([call["kind"] for call in minimized], ["submit", "display-buffer"])
+            self.assertIn("differs from the original output pair", stderr.getvalue())
+            self.assertIn("did not produce display 0", stderr.getvalue())
 
     def test_cli_reports_a_non_ascii_output_path_as_utf8(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -562,6 +607,21 @@ if command == 'inspect':
                 result = frame_capture_minimize.main(arguments)
             self.assertEqual(result, 0)
             self.assertEqual(counter.read_text(encoding="utf-8"), "4")
+
+    def test_summary_error_preserves_confirmed_capture(self):
+        cases = ((OSError(errno.ENOSPC, "stdout full"), 2, "stdout full"),
+                 (KeyboardInterrupt(), 130, "minimization interrupted"))
+        for error, status, diagnostic in cases:
+            with self.subTest(error=error), tempfile.TemporaryDirectory() as directory:
+                arguments, capture_filter, _, output = self.empty_cli(Path(directory))
+                with capture_filter.open("a", encoding="utf-8") as script:
+                    script.write("    (target / 'capture.bin').write_bytes(b'confirmed')\n")
+                stderr = io.StringIO()
+                with patch.object(frame_capture_minimize, "write_stdout", side_effect=error), contextlib.redirect_stderr(stderr):
+                    result = frame_capture_minimize.main(arguments)
+                self.assertEqual(result, status)
+                self.assertIn(diagnostic, stderr.getvalue())
+                self.assertEqual((output / "capture.bin").read_bytes(), b"confirmed")
 
     def test_failed_final_confirmation_removes_output(self):
         with tempfile.TemporaryDirectory() as directory:

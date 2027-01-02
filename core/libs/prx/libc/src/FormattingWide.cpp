@@ -14,7 +14,6 @@
 
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
-#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/FileStream.hpp"
 #include "prx/libc/include/HostErrno.hpp"
 #include "prx/libc/include/WindowsFormatting.hpp"
@@ -90,11 +89,9 @@ std::string ToUtf8(const std::u16string& text) {
 }
 
 template<class TValue> void AppendNumber(std::u16string& out, const std::string& spec, TValue value) {
-    const int size = std::snprintf(nullptr, 0, spec.c_str(), value);
-    if (size < 0) throw std::runtime_error("Formatting conversion failed");
-    std::string text(static_cast<std::size_t>(size) + 1, '\0');
-    std::snprintf(&text[0], text.size(), spec.c_str(), value);
-    out.append(text.begin(), text.begin() + size);
+    std::string text;
+    LibcDetail::FormatOutput(nullptr, 0, &text).Value(spec, value);
+    out.append(text.begin(), text.end());
 }
 
 int AppendDecimalDigit(int value, char16_t digit) {
@@ -394,12 +391,22 @@ int FormatWideSecure(const char* name, bool terminated, char16_t* buffer, std::s
         const std::string message = std::string(name) + ": " + what;
         SonyInvokeConstraintHandler(message.c_str(), nullptr, error);
     };
+    const auto store = [name, buffer](const std::u16string& units) {
+        if (!GuestCopyOut_nid_no_patch(buffer, units.data(), units.size() * sizeof(char16_t))) GuestFault_nid_no_patch(name);
+    };
+    const auto storeCleared = [&store, size](const std::u16string& text) {
+        std::u16string units = text.substr(0, size - 1);
+        if (units.empty()) units.push_back(0);
+        units[0] = 0;
+        store(units);
+    };
+    const std::u16string empty(1, u'\0');
     if (buffer == nullptr || size == 0 || size > RsizeMax) {
         report("bad argument", GuestEinval);
         return terminated ? 0 : -1;
     }
     if (format == nullptr) {
-        buffer[0] = 0;
+        store(empty);
         report("bad format argument", GuestEinval);
         return terminated ? 0 : -1;
     }
@@ -407,29 +414,28 @@ int FormatWideSecure(const char* name, bool terminated, char16_t* buffer, std::s
     try {
         FormatWideInto(text, format, args, true);
     } catch (const WideFormatViolation& violation) {
-        std::memcpy(buffer, text.data(), std::min(text.size(), size - 1) * sizeof(char16_t));
-        buffer[0] = 0;
+        storeCleared(text);
         SonyInvokeConstraintHandler(violation.what(), nullptr, GuestEinval);
         if (terminated && text.size() >= size) report("buffer overflow", GuestErange);
         return terminated ? 0 : -23;
     } catch (const std::invalid_argument&) {
-        buffer[0] = 0;
+        store(empty);
         return -1;
     }
     if (text.size() > static_cast<std::size_t>(INT_MAX)) {
-        buffer[0] = 0;
+        store(empty);
         return -1;
     }
     if (terminated && text.size() >= size) {
-        std::memcpy(buffer, text.data(), (size - 1) * sizeof(char16_t));
-        buffer[0] = 0;
+        storeCleared(text);
         report("buffer overflow", GuestErange);
         return 0;
     }
-    const std::size_t copied = text.size() < size - 1 ? text.size() : size - 1;
-    std::memcpy(buffer, text.data(), copied * sizeof(char16_t));
-    buffer[copied] = 0;
-    return static_cast<int>(text.size());
+    const auto length = static_cast<int>(text.size());
+    text.resize(std::min(text.size(), size - 1));
+    text.push_back(0);
+    store(text);
+    return length;
 }
 
 }  // namespace
@@ -438,9 +444,8 @@ extern "C" {
 extern FileStream* __stdoutp_nid_postfix;
 
 int APS5_VABI vswprintf_nid_no_patch(char16_t* buffer, std::size_t size, const char16_t* format, VaList* args) {
-    if (buffer == nullptr && size != 0) { errno = 22; return -1; }
     const auto store = [buffer, size](const std::u16string& text) {
-        if (size == 0) return true;
+        if (size == 0 || (buffer == nullptr && (size == 1 || text.empty()))) return true;
         const std::size_t copied = text.size() < size - 1 ? text.size() : size - 1;
         const std::u16string stored = text.substr(0, copied);
         return GuestCopyOut_nid_no_patch(buffer, stored.c_str(), (copied + 1) * sizeof(char16_t));
@@ -450,7 +455,7 @@ int APS5_VABI vswprintf_nid_no_patch(char16_t* buffer, std::size_t size, const c
         if (!store(text)) { errno = 22; return -1; }
         return text.size() < size || text.empty() ? static_cast<int>(text.size()) : -1;
     } catch (const WideEncodingError& error) {
-        if (!store(error.partial)) { errno = 22; return -1; }
+        if ((buffer == nullptr && size != 0) || !store(error.partial)) { errno = 22; return -1; }
         if (error.invalidSequence) errno = 86;
         return -1;
     } catch (const GuestFaultError&) {
@@ -648,33 +653,24 @@ char16_t* APS5_VABI fgetws_nid_postfix(char16_t* buffer, int size, FileStream* s
     const FileStreamOperation_nid_no_patch operation(stream);
     if (!operation.Valid()) { errno = 9; return nullptr; }
     stream->Orientation(1);
-    if (buffer == nullptr) {
-        stream->SetError();
-        errno = 22;
-        return nullptr;
-    }
-    const auto unwritable = [stream] {
-        stream->SetError();
-        errno = 22;
-        return nullptr;
-    };
-    const int savedErrno = errno;
-    bool writable = false;
-    {
-        const GuestArena::HostWrite writeGuard(buffer, sizeof(char16_t));
-        writable = writeGuard.Open() && GuestWritable_nid_no_patch(buffer, sizeof(char16_t));
-    }
-    errno = savedErrno;
-    if (!writable) return unwritable();
-    std::u16string line;
-    while (line.size() < static_cast<std::size_t>(size - 1)) {
+    std::size_t stored = 0;
+    while (stored < static_cast<std::size_t>(size - 1)) {
         const std::int32_t character = fgetwc_nid_postfix(stream);
         if (character == -1) break;
-        line.push_back(static_cast<char16_t>(character));
+        const char16_t unit = static_cast<char16_t>(character);
+        const int savedErrno = errno;
+        const bool copied = GuestCopyOut_nid_no_patch(buffer == nullptr ? nullptr : buffer + stored, &unit, sizeof(unit));
+        errno = savedErrno;
+        if (!copied) GuestFault_nid_no_patch(__func__);
+        ++stored;
         if (character == static_cast<std::int32_t>(u'\n')) break;
     }
-    if (line.empty()) return nullptr;
-    if (!GuestCopyOut_nid_no_patch(buffer, line.c_str(), (line.size() + 1) * sizeof(char16_t))) return unwritable();
+    if (stored == 0) return nullptr;
+    const char16_t terminator = 0;
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(buffer + stored, &terminator, sizeof(terminator));
+    errno = savedErrno;
+    if (!copied) GuestFault_nid_no_patch(__func__);
     return buffer;
 }
 

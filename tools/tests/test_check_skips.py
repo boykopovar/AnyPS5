@@ -98,6 +98,26 @@ class SkipJsonTests(unittest.TestCase):
             with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 check_skips.main([str(report), "--json", "--list"])
 
+    def test_contradictory_skip_records_are_rejected_in_every_mode(self):
+        bodies = (
+            '<failure message="boom"/><skipped message="no display"/>',
+            '<error message="boom"/><skipped message="no display"/>',
+            '<skipped message="no display"/><skipped message="flaky"/>',
+        )
+        for body in bodies:
+            with self.subTest(body=body):
+                report_text = f'<testsuite><testcase name="window" status="run">{body}</testcase></testsuite>'
+                with tempfile.TemporaryDirectory() as directory:
+                    report = Path(directory) / "contradiction.xml"
+                    report.write_text(report_text, encoding="utf-8")
+                    for mode in ([], ["--json"], ["--list"]):
+                        output, errors = io.StringIO(), io.StringIO()
+                        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors), self.assertRaises(SystemExit) as caught:
+                            check_skips.main([str(report), *mode])
+                        self.assertEqual(caught.exception.code, 2)
+                        self.assertEqual(output.getvalue(), "")
+                        self.assertIn("window", errors.getvalue())
+
     def test_duplicate_names_are_rejected_in_text_and_json(self):
         report_text = '<testsuite>' + ''.join(
             f'<testcase name="{name}"><skipped message="{reason}"/></testcase>'
@@ -302,6 +322,40 @@ class CtestSkipPolicyTests(unittest.TestCase):
                     self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                     self.assertIn(f"error: guest_probe skipped: {expected}", result.stdout)
 
+    def test_device_creation_log_lines_do_not_hide_the_reason(self):
+        lines = (
+            "[features] ANYPS5_COMPILE_SLOTS=<set> unknown",
+            '[features] ANYPS5_REQUIRE_VULKAN="1"',
+            "[features] known=958 set=5 unknown=2 known_hash=1d074a66 revision=ae7e5d7d79dd dirty=0 shader_cache_build_source_version=1c24d1d7d66acb69 shader_cache_source_version=none",
+            "[barycentrics] fragment barycentric built-ins: native (alone, 0 of 64 perspective and 0 of 64 linear probe results differ, 3 ms)",
+            "[image-lod] T# MIN_LOD in the image view (0 of 16 image_sample_d_cl probe results through the image view clamp differ from the Vulkan levels, 4 ms)",
+            "[lane-operations] not checked: subgroups of 8 lanes do not hold half a wave64",
+        )
+        reason = "the test wrote this"
+        refresh = "current display does not provide 120 Hz"
+        for line in (*lines, "\n".join(lines)):
+            with self.subTest(line=line):
+                self.assertEqual(check_skips.skip_summary(f"{line}\n{reason}"),
+                                 f"the test stated no reason; its output starts with: {reason}")
+                self.assertTrue(check_skips.high_refresh_limitation(f"{line}\n{refresh}"))
+                self.assertFalse(check_skips.high_refresh_limitation(f"{line}\n{reason}\n{refresh}"))
+                self.assertFalse(check_skips.high_refresh_limitation(line))
+                self.assertFalse(check_skips.device_limitations(line, (check_skips.DEVICE_LIMITATION,)))
+
+    def test_device_creation_failures_stay_visible(self):
+        refresh = "current display does not provide 120 Hz"
+        for line in (
+            "[features] manifest failed: unknown error",
+            "[image-lod] T# MIN_LOD in the image view, the probe is inconclusive: ErrorDeviceLost (4 ms)",
+            "[features] skipped, flaky",
+            "[lane-operations] skipped, flaky",
+            "[features]unexpected failure detail",
+        ):
+            with self.subTest(line=line):
+                self.assertIn(line, check_skips.skip_summary(f"{line}\nthe test wrote this"))
+                self.assertFalse(check_skips.high_refresh_limitation(f"{line}\n{refresh}"))
+                self.assertFalse(check_skips.no_reserved_core("agc_worker_affinity", f"{line}\n{check_skips.NO_RESERVED_CORE}"))
+
     def test_worker_affinity_without_a_reserved_core_is_expected_on_linux(self):
         banner = "[src/HostCpu.cpp:220 operator()] host CPU AMD Ryzen 9 7950X3D 16-Core Processor: has SSE, SSE2, AVX2; lacks none"
         cases = (
@@ -323,21 +377,19 @@ class CtestSkipPolicyTests(unittest.TestCase):
                                             capture_output=True, encoding="utf-8")
                     self.assertEqual(result.returncode, code, result.stdout + result.stderr)
 
-    def test_library_oracle_without_its_measurements_is_expected_in_both_jobs(self):
+    def test_library_oracle_without_its_measurements_is_unexpected_in_both_jobs(self):
         offline = "skipped, the libc measurements are not cached and could not be downloaded: <urlopen error timed out>"
-        cases = (("library_oracle_libc", offline, 0), ("library_oracle_kernelx", offline.replace("libc", "kernelx"), 0), ("library_oracle", offline, 1), ("other", offline, 1),
-                 ("library_oracle_libc", "skipped, another reason", 1), ("library_oracle_libc", offline + "\nskipped, another reason", 1))
         for job in ("linux", "windows"):
-            for name, reason, code in cases:
-                with self.subTest(job=job, name=name, reason=reason), tempfile.TemporaryDirectory() as directory:
+            for name in ("library_oracle_libc", "library_oracle_kernelx"):
+                with self.subTest(job=job, name=name), tempfile.TemporaryDirectory() as directory:
                     junit = Path(directory) / "ctest.xml"
                     suite = ET.Element("testsuite")
                     case = ET.SubElement(suite, "testcase", name=name, status="notrun")
                     ET.SubElement(case, "skipped", message="SKIP_RETURN_CODE=77")
-                    ET.SubElement(case, "system-out").text = reason + "\n"
+                    ET.SubElement(case, "system-out").text = offline.replace("libc", name.removeprefix("library_oracle_")) + "\n"
                     ET.ElementTree(suite).write(junit)
                     with contextlib.redirect_stdout(io.StringIO()):
-                        self.assertEqual(check_skips.main([str(junit), "--job", job]), code)
+                        self.assertEqual(check_skips.main([str(junit), "--job", job]), 1)
 
     def test_stated_reason_is_quoted_unchanged(self):
         reports = (

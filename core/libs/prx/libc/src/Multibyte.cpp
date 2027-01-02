@@ -8,7 +8,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <climits>
 #include <stdexcept>
 
 namespace {
@@ -263,9 +262,7 @@ extern "C" {
 
 int __mb_cur_max_nid_postfix = 1;
 
-int APS5_VABI ___mb_cur_max_nid_postfix() {
-    return 1;
-}
+int APS5_VABI ___mb_cur_max_nid_postfix() { return static_cast<int>(LocaleMaxLength); }
 
 int APS5_VABI _Getmbcurmax_nid_postfix() { return static_cast<int>(LocaleMaxLength); }
 
@@ -444,80 +441,93 @@ std::size_t APS5_VABI wcsrtombs_nid_postfix(char* destination, const std::uint16
     }
 }
 
+struct WideToLocaleMessages {
+    const char* badArgument;
+    const char* bufferTooSmall;
+    const char* unreadableSource;
+    const char* unwritableSource;
+    const char* unwritableDestination;
+    const char* unwritableResult;
+};
+
 static int WideToLocaleChecked(
     std::size_t* result, char* destination, std::size_t capacity, const std::uint16_t** source, std::size_t limit,
-    void* state, bool stopAtLimit, const char* badArgument, const char* bufferTooSmall
+    bool hasState, bool stopAtLimit, const WideToLocaleMessages& messages
 ) {
     constexpr int GuestEinval = 22;
     constexpr int GuestErange = 34;
-    constexpr int GuestEilseq = 86;
     constexpr auto Failed = static_cast<std::size_t>(-1);
     constexpr std::size_t RsizeMax = SIZE_MAX >> 3;
     const auto violation = [](const char* message, int error) {
         SonyInvokeConstraintHandler(message, nullptr, error);
         return error;
     };
-    if (!result || !source || !state || !*source || (destination && (capacity == 0 || capacity > RsizeMax || limit > RsizeMax))) {
-        if (destination && capacity != 0 && capacity <= RsizeMax) destination[0] = '\0';
-        if (result) *result = Failed;
-        return violation(badArgument, GuestEinval);
+    const auto storeResult = [&](std::size_t value) {
+        GuestCopyOutOrThrow(result, &value, sizeof(value), messages.unwritableResult);
+    };
+    const auto storeSource = [&](const std::uint16_t* next) {
+        GuestCopyOutOrThrow(source, &next, sizeof(next), messages.unwritableSource);
+    };
+    const auto clearDestination = [&] {
+        const char terminator = '\0';
+        GuestCopyOutOrThrow(destination, &terminator, sizeof(terminator), messages.unwritableDestination);
+    };
+    const std::uint16_t* wide = nullptr;
+    const bool badSizes = destination && (capacity == 0 || capacity > RsizeMax || limit > RsizeMax);
+    if (result && source && hasState) GuestCopyInOrThrow(&wide, source, sizeof(wide), messages.unreadableSource);
+    if (!wide || badSizes) {
+        if (destination && capacity != 0 && capacity <= RsizeMax) clearDestination();
+        if (result) storeResult(Failed);
+        return violation(messages.badArgument, GuestEinval);
     }
     if (!destination && capacity) {
-        *result = Failed;
-        return violation(badArgument, GuestEinval);
+        storeResult(Failed);
+        return violation(messages.badArgument, GuestEinval);
     }
-    const auto* wide = *source;
-    char bytes[MB_LEN_MAX];
+    GuestSourceWindow<std::uint16_t> input(wide, SIZE_MAX, messages.unreadableSource);
+    char bytes[LocaleMaxLength];
     if (!destination) {
         std::size_t total = 0;
-        for (;; ++wide) {
-            const auto length = wcrtomb_nid_postfix(bytes, *wide, state);
-            if (length == Failed) {
-                *result = Failed;
-                return GuestEilseq;
-            }
-            if (length && bytes[length - 1] == '\0') {
-                *result = total + length - 1;
-                return 0;
-            }
-            total += length;
+        for (std::size_t index = 0;; ++index) {
+            const std::uint16_t unit = input[index];
+            if (unit == 0) break;
+            total += EncodeUtf8(bytes, unit);
         }
+        storeResult(total);
+        return 0;
     }
+    GuestDestinationWindow<char> output(destination, messages.unwritableDestination);
+    const auto tooSmall = [&](const std::uint16_t* next) {
+        output.Flush();
+        storeSource(next);
+        clearDestination();
+        storeResult(Failed);
+        return violation(messages.bufferTooSmall, GuestErange);
+    };
     std::size_t written = 0;
+    std::size_t index = 0;
     while (limit) {
-        const auto length = wcrtomb_nid_postfix(bytes, *wide, state);
-        if (length == Failed) {
-            destination[written] = '\0';
-            *result = Failed;
-            return GuestEilseq;
-        }
+        const std::uint16_t unit = input[index];
+        const std::size_t length = EncodeUtf8(bytes, unit);
         if (length > limit && stopAtLimit) break;
-        if (length > limit || length > capacity) {
-            *source = wide;
-            destination[0] = '\0';
-            *result = Failed;
-            return violation(bufferTooSmall, GuestErange);
-        }
-        std::memcpy(destination + written, bytes, length);
-        written += length;
-        if (length && destination[written - 1] == '\0') {
-            *source = nullptr;
-            *result = written - 1;
+        if (length > limit || length > capacity) return tooSmall(wide + index);
+        for (std::size_t byte = 0; byte < length; ++byte) output.Put(bytes[byte]);
+        if (unit == 0) {
+            output.Flush();
+            storeSource(nullptr);
+            storeResult(written);
             return 0;
         }
-        ++wide;
+        written += length;
+        ++index;
         capacity -= length;
-        if (!capacity) {
-            *source = wide;
-            destination[0] = '\0';
-            *result = Failed;
-            return violation(bufferTooSmall, GuestErange);
-        }
+        if (!capacity) return tooSmall(wide + index);
         limit -= length;
     }
-    *source = wide;
-    destination[written] = '\0';
-    *result = written;
+    output.Put('\0');
+    output.Flush();
+    storeSource(wide + index);
+    storeResult(written);
     return 0;
 }
 
@@ -525,14 +535,21 @@ int APS5_VABI wcsrtombs_s_nid_postfix(
     std::size_t* result, char* destination, std::size_t capacity, const std::uint16_t** source, std::size_t limit,
     void* state
 ) {
-    return WideToLocaleChecked(result, destination, capacity, source, limit, state, false, "wcsrtombs_s: bad argument", "wcstombs_s: buffer too small");
+    static constexpr WideToLocaleMessages Messages{
+        "wcsrtombs_s: bad argument", "wcstombs_s: buffer too small", "wcsrtombs_s: unreadable source",
+        "wcsrtombs_s: unwritable source pointer", "wcsrtombs_s: unwritable destination", "wcsrtombs_s: unwritable result",
+    };
+    return WideToLocaleChecked(result, destination, capacity, source, limit, state != nullptr, false, Messages);
 }
 
 int WideToMultibyteChecked_nid_no_patch(
     std::size_t* result, char* destination, std::size_t capacity, const std::uint16_t* source, std::size_t limit
 ) {
-    std::array<std::uint64_t, 16> state{};
-    return WideToLocaleChecked(result, destination, capacity, &source, limit, state.data(), limit < capacity, "wcstombs_s: bad argument", "wcstombs_s: buffer overflow");
+    static constexpr WideToLocaleMessages Messages{
+        "wcstombs_s: bad argument", "wcstombs_s: buffer overflow", "wcstombs_s: unreadable source",
+        "wcstombs_s: unwritable source pointer", "wcstombs_s: unwritable destination", "wcstombs_s: unwritable result",
+    };
+    return WideToLocaleChecked(result, destination, capacity, &source, limit, true, limit < capacity, Messages);
 }
 
 int APS5_VABI wcstombs_s_nid_postfix(

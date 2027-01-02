@@ -659,6 +659,65 @@ void CheckConcurrentUseIsKeptForUse() {
     Require(run(reserve + 3 * cost), "a build ahead was held although it left room for the two compiles at use seen at once and the reserve");
 }
 
+void CheckBatchedUseKeepsOneMemberForUse() {
+    const auto giant = CompileMemory::EstimateHostBytes(Giant);
+    const auto small = CompileMemory::EstimateHostBytes(0);
+    const auto reserve = 10 * GiB;
+    const auto run = [&](std::uint64_t free) {
+        CompileMemory memory([free] { return std::optional<std::uint64_t>{free}; }, 1ms, reserve);
+        std::atomic<int> running{0};
+        std::atomic<bool> release{false};
+        std::vector<std::thread> compiles;
+        for (int index = 0; index < 3; ++index) {
+            compiles.emplace_back([&] {
+                const CompileMemory::Batch batch;
+                static_cast<void>(memory.Compile(Giant, "test", [&] {
+                    ++running;
+                    while (!release) std::this_thread::sleep_for(1ms);
+                    return VK_SUCCESS;
+                }));
+            });
+        }
+        const bool concurrent = Eventually([&] { return running == 3; });
+        release = true;
+        for (auto& compile : compiles) compile.join();
+        Require(concurrent, "three batched compiles at use never ran at once");
+        const CompileMemory::Background admission(memory, 0);
+        return admission.Admitted();
+    };
+    Require(!run(reserve + giant + small - 1), "a small build ahead started with no room left for one giant compile at use of a finished batch");
+    Require(run(reserve + giant + small), "a small build ahead was held for more than one giant compile at use of a finished batch");
+}
+
+void CheckUseBesideABatchKeepsBoth() {
+    const auto giant = CompileMemory::EstimateHostBytes(Giant);
+    const auto cost = CompileMemory::EstimateHostBytes(MiB);
+    const auto small = CompileMemory::EstimateHostBytes(0);
+    const auto reserve = 10 * GiB;
+    const auto run = [&](std::uint64_t free) {
+        CompileMemory memory([free] { return std::optional<std::uint64_t>{free}; }, 1ms, reserve);
+        std::atomic<bool> running{false};
+        std::atomic<bool> release{false};
+        std::thread batched([&] {
+            const CompileMemory::Batch batch;
+            static_cast<void>(memory.Compile(Giant, "test", [&] {
+                running = true;
+                while (!release) std::this_thread::sleep_for(1ms);
+                return VK_SUCCESS;
+            }));
+        });
+        const bool started = Eventually([&] { return running.load(); });
+        if (started) static_cast<void>(memory.Compile(MiB, "test", [] { return VK_SUCCESS; }));
+        release = true;
+        batched.join();
+        Require(started, "the batched compile at use never started");
+        const CompileMemory::Background admission(memory, 0);
+        return admission.Admitted();
+    };
+    Require(!run(reserve + giant + cost + small - 1), "a small build ahead started with no room left for a compile at use that ran beside a batched one");
+    Require(run(reserve + giant + cost + small), "a small build ahead was held although it left room for a compile at use and the batched one beside it");
+}
+
 constexpr std::uint64_t Module = 1u << 20u;
 const std::uint64_t ModuleCost = CompileMemory::EstimateHostBytes(Module);
 
@@ -1075,6 +1134,8 @@ int main() {
         CheckGiantsByFreeMemory();
         CheckLargestSeenIsKeptForUse();
         CheckConcurrentUseIsKeptForUse();
+        CheckBatchedUseKeepsOneMemberForUse();
+        CheckUseBesideABatchKeepsBoth();
         CheckUnknownHeadroomUsesWorkerLimit();
         CheckBackgroundThatFitsAlonePasses();
         CheckBackgroundThatNeverFitsIsSkipped();

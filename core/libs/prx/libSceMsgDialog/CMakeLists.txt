@@ -38,4 +38,18 @@ if(BUILD_TESTING)
         set_tests_properties(guest_msg_dialog PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceMsgDialog>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIme>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
+
+    if(NOT APPLE)
+        find_package(Threads REQUIRED)
+        add_test_executable(msg_dialog_host_box_lifecycle_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/HostMessageBoxLifecycle.cpp ${CMAKE_CURRENT_SOURCE_DIR}/Export.cpp)
+        target_include_directories(msg_dialog_host_box_lifecycle_tests PRIVATE ${LIBS_INCLUDE_DIR})
+        target_link_libraries(msg_dialog_host_box_lifecycle_tests PRIVATE libSceIme libc Threads::Threads)
+        configure_windows_unwind(msg_dialog_host_box_lifecycle_tests)
+        add_test(NAME msg_dialog_host_box_lifecycle COMMAND msg_dialog_host_box_lifecycle_tests)
+        set_tests_properties(msg_dialog_host_box_lifecycle PROPERTIES TIMEOUT 20)
+        if(WIN32)
+            set_tests_properties(msg_dialog_host_box_lifecycle PROPERTIES ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIme>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+        endif()
+    endif()
 endif()

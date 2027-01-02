@@ -1,10 +1,13 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
 
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <source_location>
+#include <stdexcept>
 
 namespace {
 
@@ -54,22 +57,36 @@ void TestNullResults() {
 }
 
 void TestIdentifiers() {
-    int client = 0;
-    OptionalIdentifier page;
-    std::memset(&page, 0xa5, sizeof(page));
-    page = _ZNK7WebCore22EmptyFrameLoaderClient6pageIDEv(&client);
-    Require(!page.engaged);
-    OptionalIdentifier frame;
-    std::memset(&frame, 0xa5, sizeof(frame));
-    frame = _ZNK7WebCore22EmptyFrameLoaderClient7frameIDEv(&client);
-    Require(!frame.engaged);
-    Require(!_ZNK7WebCore22EmptyFrameLoaderClient6pageIDEv(nullptr).engaged);
-    Require(!_ZNK7WebCore22EmptyFrameLoaderClient7frameIDEv(nullptr).engaged);
+    for (const auto function : {_ZNK7WebCore22EmptyFrameLoaderClient6pageIDEv, _ZNK7WebCore22EmptyFrameLoaderClient7frameIDEv}) {
+        for (const std::uint32_t sdkVersion : {0x06000000u, 0x08600000u, 0x09000000u, 0x13400000u, 0u}) {
+            ProgramSdkVersion::Set(sdkVersion);
+            std::uint64_t object[2]{0x1122334455667788, 0x99aabbccddeeff00};
+            Require(!static_cast<unsigned char>(function(object).second));
+            Require(object[0] == 0x1122334455667788 && object[1] == 0x99aabbccddeeff00);
+            Require(!static_cast<unsigned char>(function(nullptr).second));
+        }
+        for (const std::uint32_t sdkVersion : {0x03200000u, 0x05000000u, 0x05ffffffu}) {
+            ProgramSdkVersion::Set(sdkVersion);
+            OptionalIdentifier results[2]{{true, 77}, {true, 77}};
+            Require(function(results).first == reinterpret_cast<std::uintptr_t>(results));
+            Require(!results[0].engaged && !results[0].value);
+            Require(results[1].engaged && results[1].value == 77);
+            bool rejected = false;
+            try {
+                function(nullptr);
+            } catch (const std::invalid_argument&) {
+                rejected = true;
+            }
+            Require(rejected);
+        }
+    }
+    ProgramSdkVersion::Set(0);
 }
 
 }
 
 int main() {
+    ProgramSdkVersion::Set(0);
     TestMimeType();
     TestNoOps();
     TestNullResults();

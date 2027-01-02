@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/LabelDeadlines.hpp"
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <limits>
@@ -7,6 +8,10 @@
 
 namespace {
 
+using AgcDriver::DriverDetail::ActiveLabelWaiter;
+using AgcDriver::DriverDetail::ActiveLabelWaiterCount;
+using AgcDriver::DriverDetail::EffectiveLabelIdleDeadline;
+using AgcDriver::DriverDetail::LabelDeadlines;
 using AgcDriver::DriverDetail::ReadLabelDeadlines;
 using AgcDriver::DriverDetail::ReadTrappedLabelDeadline;
 using std::chrono::microseconds;
@@ -74,6 +79,24 @@ void optIn() {
     require(ReadLabelDeadlines("60000000", "2000", true).idle == microseconds(60000000), "a waiter deadline past the idle one raises it");
 }
 
+void activeWaitersSelectTheWaiterDeadline() {
+    require(ReadLabelDeadlines(nullptr, nullptr, true).idle == microseconds(100), "unset idle deadline does not inherit the batched waiter deadline");
+    require(ReadLabelDeadlines(nullptr, nullptr, false).idle == microseconds(250), "unset idle deadline does not inherit the unbatched waiter deadline");
+    const LabelDeadlines batched = ReadLabelDeadlines(nullptr, "2000", true);
+    const LabelDeadlines unbatched = ReadLabelDeadlines(nullptr, "2000", false);
+    require(batched.waiter == microseconds(100) && unbatched.waiter == microseconds(250), "waiter deadlines are not 100 and 250 us");
+    require(batched.idle == microseconds(2000) && unbatched.idle == microseconds(2000), "the idle deadline override was not selected");
+    require(ActiveLabelWaiterCount() == 0, "a waiter is counted before the test makes one");
+    require(EffectiveLabelIdleDeadline(batched) == batched.idle && EffectiveLabelIdleDeadline(unbatched) == unbatched.idle, "an idle boundary did not use the idle deadline");
+    {
+        ActiveLabelWaiter waiter;
+        require(ActiveLabelWaiterCount() == 1, "an active waiter was not counted");
+        require(EffectiveLabelIdleDeadline(batched) == batched.waiter && EffectiveLabelIdleDeadline(unbatched) == unbatched.waiter, "a boundary with an active waiter did not use the waiter deadline");
+    }
+    require(ActiveLabelWaiterCount() == 0, "an active waiter was left counted");
+    require(EffectiveLabelIdleDeadline(batched) == batched.idle, "a boundary did not return to the idle deadline");
+}
+
 void trappedDeadline() {
     require(ReadTrappedLabelDeadline(nullptr, microseconds(1000)) == microseconds(4000), "unset APS5_LABEL_TRAPPED_FLUSH_US is 4000 us");
     require(ReadTrappedLabelDeadline("10000", microseconds(1000)) == microseconds(10000), "APS5_LABEL_TRAPPED_FLUSH_US sets the trapped deadline");
@@ -88,6 +111,7 @@ int main() {
     passed &= invalidSettings();
     try {
         optIn();
+        activeWaitersSelectTheWaiterDeadline();
         trappedDeadline();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "label deadlines: %s\n", error.what());

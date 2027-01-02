@@ -25,6 +25,17 @@ def c_locale():
 
 
 class BaseRefTests(unittest.TestCase):
+    def test_silent_fatal_git_error_reports_the_exit_status(self):
+        failures = [subprocess.CompletedProcess([], 1, "", ""),
+                    subprocess.CompletedProcess([], 128, "", " \t\n"),
+                    subprocess.CompletedProcess([], 0, "local-main\n", "")]
+        with patch("base_ref.subprocess.run", side_effect=failures) as probe:
+            with self.assertRaises(ValueError) as caught:
+                base_ref.resolve(self.repo)
+        self.assertIn(str(self.repo.resolve()), str(caught.exception))
+        self.assertIn("exit status 128", str(caught.exception))
+        self.assertEqual(probe.call_count, 2)
+
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)

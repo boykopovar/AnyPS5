@@ -929,6 +929,26 @@ static void ReceivePauseReplay() {
     Require(Descriptors() == before);
 }
 
+static void WaitWritesOnlyReturnedEvents() {
+    auto* multi = curl_multi_init_nid_postfix();
+    Require(multi != nullptr);
+    int pair[2]{};
+    Require(socketpair_nid_postfix(1, 1, 0, pair) == 0);
+    guest_curl_waitfd extra{pair[1], CURL_WAIT_POLLIN, 0};
+    int ready = -1;
+    std::thread other([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(80));
+        extra.fd = 1234;
+        extra.events = CURL_WAIT_POLLOUT;
+    });
+    const auto result = curl_multi_wait_nid_postfix(multi, &extra, 1, 400, &ready);
+    other.join();
+    Require(result == CURLM_OK && ready == 0 && extra.revents == 0);
+    Require(extra.fd == 1234 && extra.events == CURL_WAIT_POLLOUT);
+    Require(close_nid_postfix(pair[0]) == 0 && close_nid_postfix(pair[1]) == 0);
+    Require(curl_multi_cleanup_nid_postfix(multi) == CURLM_OK);
+}
+
 int main(int argc, char** argv) {
     ApplicationHeapInitialize_nid_no_patch(ApplicationEmptyProcessParameters_nid_no_patch());
     Require(curl_global_init_nid_postfix(CURL_GLOBAL_DEFAULT) == CURLE_OK);
@@ -949,6 +969,7 @@ int main(int argc, char** argv) {
     CallbackOwnership();
     ErrorsAndExtraDescriptors();
     MultiWakeupPoll();
+    WaitWritesOnlyReturnedEvents();
     ReceivePauseReplay();
     UnixSocketGuestPath();
     curl_global_cleanup_nid_postfix();
