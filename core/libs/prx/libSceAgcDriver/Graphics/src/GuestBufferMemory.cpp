@@ -9445,6 +9445,7 @@ void GuestBufferMemory::UploadPrepare(bool addressable) {
             region.pending = true;
             continue;
         }
+        static_cast<void>(FlushDepthPlanes(region.begin, static_cast<std::size_t>(region.end - region.begin)));
         copyRegion(region, addressable);
     }
 }
