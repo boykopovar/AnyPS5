@@ -605,6 +605,17 @@ static void CheckTextCodes(const FontMemory* memory, FontHandle font) {
     };
     const unsigned forwardThree[]{0, 1, 2};
     checkVisual(latinCodes, latinCodes, forwardThree, 3, 0x10, false);
+    const std::uint32_t arabicGroups[]{0x0661, 0x0662, ' ', 0x0663, 0x0664};
+    const std::uint32_t arabicGroupsVisual[]{0x0663, 0x0664, ' ', 0x0661, 0x0662};
+    const unsigned arabicGroupsOrder[]{3, 4, 2, 0, 1};
+    for (int form : {0x10, 0x12})
+        checkVisual(arabicGroups, arabicGroupsVisual, arabicGroupsOrder, 5, form, false);
+
+    const unsigned numberOrder[]{0, 1, 2, 3, 4};
+    const std::uint32_t thousandsSeparator[]{0x0661, 0x0662, 0x066C, 0x0663, 0x0664};
+    const std::uint32_t persianGroups[]{0x06F1, 0x06F2, ' ', 0x06F3, 0x06F4};
+    checkVisual(thousandsSeparator, thousandsSeparator, numberOrder, 5, 0x10, false);
+    checkVisual(persianGroups, persianGroups, numberOrder, 5, 0x10, false);
     const std::uint32_t hebrewVisual[]{0x05DC, 0x05E9};
     const unsigned reverseTwo[]{1, 0};
     checkVisual(hebrewCodes, hebrewVisual, reverseTwo, 2, 0x10);

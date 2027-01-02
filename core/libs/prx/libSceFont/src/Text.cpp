@@ -187,6 +187,8 @@ bool LayoutVisual(FontStringData& data, bool arabic) {
     if (!bidi) return false;
     ubidi_orderParagraphsLTR(bidi.get(), true);
     ubidi_setPara(bidi.get(), text.data(), length, data.writingForm == WRITING_FORM_HORIZONTAL_RTL, nullptr, &status);
+    if (U_FAILURE(status)) return false;
+    if (!arabic && data.writingForm == WRITING_FORM_HORIZONTAL_LTR && ubidi_getDirection(bidi.get()) == UBIDI_LTR) return true;
     const auto* levels = ubidi_getLevels(bidi.get(), &status);
     if (U_FAILURE(status) || !levels) return false;
     std::vector<UBiDiLevel> characterLevels;
@@ -505,7 +507,7 @@ int APS5_VABI sceFontCreateString(const FontMemory* fontMemory, FontTextSource* 
     const bool visual = arabic || data->writingForm == WRITING_FORM_HORIZONTAL_RTL || std::any_of(characters.begin(), characters.end(), [](const auto& c) {
         const auto direction = u_charDirection(static_cast<UChar32>(c.characterCode));
         return direction == U_RIGHT_TO_LEFT || direction == U_RIGHT_TO_LEFT_ARABIC || direction == U_RIGHT_TO_LEFT_EMBEDDING ||
-               direction == U_RIGHT_TO_LEFT_OVERRIDE || direction == U_RIGHT_TO_LEFT_ISOLATE;
+               direction == U_RIGHT_TO_LEFT_OVERRIDE || direction == U_RIGHT_TO_LEFT_ISOLATE || direction == U_ARABIC_NUMBER;
     });
     if (visual && data->textCount && !LayoutVisual(*data, arabic)) state = SCE_FONT_ERROR_ALLOCATION_FAILED;
     if (state == SCE_FONT_OK && !CopyOutGuest(pFontString, reinterpret_cast<FontString>(data))) state = SCE_FONT_ERROR_INVALID_PARAMETER;
