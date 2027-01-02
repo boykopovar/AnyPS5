@@ -53,6 +53,8 @@
 #include "prx/libSceNKWebKit/include/SessionCookieExports.hpp"
 #include "prx/libSceNKWebKit/include/UrlParserExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
+#include "prx/libSceNKWebKit/src/CookieUtil.hpp"
+#include "prx/libSceNKWebKit/src/NetworkStorageSessionAbi.hpp"
 #include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 #include "prx/libSceNKWebKit/src/SessionCookieJar.hpp"
 
@@ -62,6 +64,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -82,8 +85,11 @@ using NKWebKit::WebCoreAbi::OptionalDouble;
 using NKWebKit::WebCoreAbi::SessionCookies;
 using NKWebKit::WtfAbi::String;
 using NKWebKit::WtfAbi::StringImpl;
+using NKWebKit::WtfAbi::StringVector;
 using NKWebKit::WtfAbi::StringView;
 using NKWebKit::WtfAbi::URL;
+
+using LegacyDomains = NKWebKit::NetworkAbi::LegacyNetworkStorageSession::Domains;
 
 struct RawPortsVector {
     const std::uint16_t* buffer;
@@ -91,7 +97,7 @@ struct RawPortsVector {
     unsigned size;
 };
 
-struct RawCookieVector {
+struct RawVector {
     const void* buffer;
     unsigned capacity;
     unsigned size;
@@ -114,7 +120,7 @@ struct RawCookie {
 };
 
 static_assert(sizeof(RawPortsVector) == sizeof(NKWebKit::WtfAbi::Vector<std::uint16_t>));
-static_assert(sizeof(RawCookieVector) == sizeof(CookieVector));
+static_assert(sizeof(RawVector) == sizeof(CookieVector));
 static_assert(sizeof(RawCookie) == sizeof(Cookie));
 static_assert(offsetof(RawCookie, name) == offsetof(Cookie, name));
 static_assert(offsetof(RawCookie, value) == offsetof(Cookie, value));
@@ -192,6 +198,20 @@ String CloneGuestString(const StringImpl* guestImpl, const char* message) {
     return is8Bit
         ? _ZN3WTF10StringImpl6createEPKhj(bytes.data(), implCopy.length)
         : _ZN3WTF10StringImpl6createEPKDsj(reinterpret_cast<const char16_t*>(bytes.data()), implCopy.length);
+}
+
+String ReadGuestString(const String* guestString, const char* message) {
+    StringImpl* impl{};
+    if (!CopyIn(guestString, impl)) throw std::invalid_argument(message);
+    return CloneGuestString(impl, message);
+}
+
+std::vector<String> ReadGuestStrings(const StringVector* guestStrings, const char* message) {
+    RawVector raw{};
+    if (!CopyIn(guestStrings, raw) || raw.size > raw.capacity || (raw.size && !raw.buffer)) throw std::invalid_argument(message);
+    std::vector<String> strings;
+    for (unsigned index = 0; index < raw.size; ++index) strings.push_back(ReadGuestString(static_cast<const String*>(raw.buffer) + index, message));
+    return strings;
 }
 
 struct OwnedUrl {
@@ -313,9 +333,7 @@ void DeleteCookieAt(NKWebKit::WebCoreAbi::SessionCookieJar& jar, const String& a
 
 void DeleteCookieOfUrl(const void* session, const URL* url, const String* name, const char* message) {
     const OwnedUrl ownedUrl = ReadGuestUrl(url, message);
-    StringImpl* nameImpl{};
-    if (!CopyIn(name, nameImpl)) throw std::invalid_argument(message);
-    const String ownedName = CloneGuestString(nameImpl, message);
+    const String ownedName = ReadGuestString(name, message);
     auto& jar = SessionCookies(session);
     if (!ownedUrl.backing.impl) return;
     auto text = NKWebKit::WtfAbi::ViewOf(ownedUrl.backing.impl);
@@ -324,6 +342,18 @@ void DeleteCookieOfUrl(const void* session, const URL* url, const String* name, 
         --text.length;
     }
     DeleteCookieAt(jar, TextOf(text), ownedName);
+}
+
+void DeleteCookiesForHostnames(const void* session, const StringVector* hostnames, bool includeHTTPOnly) {
+    auto& jar = SessionCookies(session);
+    for (const auto& hostname : ReadGuestStrings(hostnames, "WebCore::NetworkStorageSession::deleteCookiesForHostnames: unreadable host names"))
+        jar.deleteCookiesOfDomain(hostname, includeHTTPOnly);
+}
+
+void CapLifetime(OptionalDouble& expires, double lifetime) {
+    constexpr double millisecondsPerSecond = 1000;
+    const double latest = _ZN3WTF8WallTime3nowEv().m_value + lifetime;
+    if (expires.has && latest < expires.value / millisecondsPerSecond) expires.value = latest * millisecondsPerSecond;
 }
 
 String AddressOf(const Cookie& cookie) {
@@ -409,7 +439,7 @@ void APS5_VABI _ZN7WebCore21NetworkStorageSession10setCookiesERKN3WTF6VectorINS_
     if (!session) throw std::invalid_argument("NetworkStorageSession requires a session");
     const OwnedUrl ownedUrl = ReadGuestUrl(url, "WebCore::NetworkStorageSession::setCookies: unreadable URL");
     static_cast<void>(ReadGuestUrl(firstParty, "WebCore::NetworkStorageSession::setCookies: unreadable first-party URL"));
-    RawCookieVector rawVector{};
+    RawVector rawVector{};
     if (!CopyIn(cookies, rawVector)) throw std::invalid_argument("WebCore::NetworkStorageSession::setCookies: unreadable cookie vector");
     if (rawVector.size > rawVector.capacity) throw std::invalid_argument("WebCore::NetworkStorageSession::setCookies: invalid cookie vector");
     std::vector<Cookie> clonedCookies;
@@ -493,6 +523,42 @@ bool APS5_VABI _ZNK7WebCore21NetworkStorageSession13getRawCookiesERKN3WTF3URLERK
     CookieVector found = WithExpiresLayout(std::move(*cookies), true);
     rawCookies->swap(found);
     return true;
+}
+
+void APS5_VABI _ZN7WebCore21NetworkStorageSession25deleteCookiesForHostnamesERKN3WTF6VectorINS1_6StringELm0ENS1_15CrashOnOverflowELm16ENS1_10FastMallocEEE(const void* session, const StringVector* hostnames) {
+    DeleteCookiesForHostnames(session, hostnames, true);
+}
+
+void APS5_VABI _ZN7WebCore21NetworkStorageSession25deleteCookiesForHostnamesERKN3WTF6VectorINS1_6StringELm0ENS1_15CrashOnOverflowELm16ENS1_10FastMallocEEENS_22IncludeHttpOnlyCookiesE(const void* session, const StringVector* hostnames, std::uint8_t includeHttpOnlyCookies) {
+    DeleteCookiesForHostnames(session, hostnames, includeHttpOnlyCookies != 0);
+}
+
+void APS5_VABI _ZN7WebCore21NetworkStorageSession23getHostnamesWithCookiesERN3WTF7HashSetINS1_6StringENS1_11DefaultHashIS3_EENS1_10HashTraitsIS3_EEEE(const void* session, void* hostnames) {
+    if (!hostnames) throw std::invalid_argument("WebCore::NetworkStorageSession::getHostnamesWithCookies requires a set");
+    LegacyDomains domains;
+    for (const auto& domain : SessionCookies(session).domains()) domains.Add(domain.impl);
+    *static_cast<LegacyDomains*>(hostnames) = std::move(domains);
+}
+
+void APS5_VABI _ZNK7WebCore21NetworkStorageSession17setCookiesFromDOMERKN3WTF3URLERKNS_12SameSiteInfoES4_NS1_8OptionalINS1_16ObjectIdentifierINS_19FrameIdentifierTypeEEEEENS8_INS9_INS_18PageIdentifierTypeEEEEENS_12ShouldAskITPERKNS1_6StringENS_35ShouldRelaxThirdPartyCookieBlockingE(const void* session, const URL* firstParty, const LegacySameSiteInfo*, const URL* url, const LegacyOptionalIdentifier*, const LegacyOptionalIdentifier* page, std::uint8_t, const String* value, std::uint8_t) {
+    const auto* const message = "WebCore::NetworkStorageSession::setCookiesFromDOM: unreadable argument";
+    auto& jar = SessionCookies(session);
+    const OwnedUrl ownedFirstParty = ReadGuestUrl(firstParty, message);
+    const OwnedUrl ownedUrl = ReadGuestUrl(url, message);
+    const String cookieLine = ReadGuestString(value, message);
+    LegacyOptionalIdentifier pageID{};
+    if (!CopyIn(page, pageID)) throw std::invalid_argument(message);
+    if (!NKWebKit::WebCoreAbi::View(ownedUrl.backing).length || !NKWebKit::WebCoreAbi::View(cookieLine).length) return;
+    auto cookie = NKWebKit::WebCoreAbi::ParseCookieHeader(cookieLine);
+    if (!cookie) return;
+    if (!NKWebKit::WebCoreAbi::View(cookie->domain).length) {
+        const String host = TextOf(_ZNK3WTF3URL4hostEv(&ownedUrl.url));
+        cookie->domain = _ZNK3WTF6String23convertToASCIILowercaseEv(&host);
+    }
+    if (!NKWebKit::WebCoreAbi::View(cookie->path).length) cookie->path = _ZN7WebCore10CookieUtil17defaultPathForURLERKN3WTF3URLE(&ownedUrl.url);
+    if (!jar.canAcceptCookieFromScript(*cookie, ownedUrl.url)) return;
+    if (const auto cap = NKWebKit::NetworkAbi::ClientSideCookieCap(session, ownedFirstParty.url, pageID.engaged ? std::optional(pageID.value) : std::nullopt)) CapLifetime(cookie->expires, *cap);
+    jar.setCookie(*cookie);
 }
 
 }
