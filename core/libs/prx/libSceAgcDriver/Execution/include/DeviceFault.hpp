@@ -612,8 +612,11 @@ inline std::vector<std::string> DeviceFaultLastWorkLines(const FaultTokenRing& r
         const std::uint64_t waited = progress.waited;
         const std::uint64_t firstUnfinished = progress.firstUnfinished;
         const std::uint64_t submitted = progress.submitted;
+        const std::uint64_t attempted = progress.attempted > submitted ? progress.attempted : 0;
+        constexpr const char* attemptedWhy = "the batch being submitted when the loss was reported, submit outcome unknown";
         std::uint64_t serial = 0;
         const char* why = "";
+        bool finished = false;
         char stalledWhy[128];
         if (waited != 0 && firstUnfinished != 0 && firstUnfinished <= waited) {
             serial = firstUnfinished;
@@ -628,9 +631,11 @@ inline std::vector<std::string> DeviceFaultLastWorkLines(const FaultTokenRing& r
             serial = progress.stalled;
             std::snprintf(stalledWhy, sizeof(stalledWhy), "not seen to advance for %llu ms, then reported finished with every later batch", static_cast<unsigned long long>(progress.stalledMs));
             why = stalledWhy;
+            finished = true;
         }
         if (serial != 0 && holds(serial)) {
             DeviceFaultAppendBatchWork(lines, work, serial, why, progress);
+            if (finished && attempted != 0 && holds(attempted)) DeviceFaultAppendBatchWork(lines, work, attempted, attemptedWhy, progress);
             return lines;
         }
         if (serial != 0) {
@@ -638,7 +643,6 @@ inline std::vector<std::string> DeviceFaultLastWorkLines(const FaultTokenRing& r
             std::snprintf(line, sizeof(line), "[device-fault] no recorded work for batch %llu (%s) in the fault-token ring", static_cast<unsigned long long>(serial), why);
             lines.emplace_back(line);
         }
-        const std::uint64_t attempted = progress.attempted > submitted ? progress.attempted : 0;
         const std::uint64_t limit = attempted != 0 ? attempted : submitted;
         std::uint64_t newest = 0;
         for (const FaultTokenEntry& entry : work) {
@@ -648,7 +652,7 @@ inline std::vector<std::string> DeviceFaultLastWorkLines(const FaultTokenRing& r
             lines.emplace_back("[device-fault] last recorded work: no submitted batch in the fault-token ring");
             return lines;
         }
-        const char* newestWhy = attempted != 0 && newest == attempted ? "the batch being submitted when the loss was reported, submit outcome unknown" : submitted != 0 ? "the newest submitted batch in the ring" : "the newest batch in the ring";
+        const char* newestWhy = attempted != 0 && newest == attempted ? attemptedWhy : submitted != 0 ? "the newest submitted batch in the ring" : "the newest batch in the ring";
         DeviceFaultAppendBatchWork(lines, work, newest, newestWhy, progress);
     } catch (...) {
     }

@@ -1258,17 +1258,40 @@ void LastWorkStalledThenAllFinished() {
     const AgcDriver::StalledBatches::Clock::time_point start{};
     const AgcDriver::FaultToken token = ClaimWork(*ring, 6, 0x40, 0x6000, AgcDriver::FaultStage::compute, "dispatch 1x1x1", 0);
     ClaimWork(*ring, 7, 0, 0x7000, AgcDriver::FaultStage::compute, "dispatch 1x1x1", 0);
-    ClaimWork(*ring, 8, 0, 0x8000, AgcDriver::FaultStage::compute, "dispatch 1x1x1", 0);
+    const AgcDriver::FaultToken submitting = ClaimWork(*ring, 8, 0, 0x8000, AgcDriver::FaultStage::compute, "dispatch 1x1x1", 0);
     stalled.NoteSubmitted(5, start);
     stalled.NoteSubmitted(6, start);
     stalled.NoteReached(5, start + 10ms);
     stalled.NoteSubmitted(7, start + 20ms);
     stalled.NoteReached(7, start + 5010ms);
-    stalled.NoteAttempted(8);
-    const auto lines = AgcDriver::DeviceFaultLastWorkLines(*ring, stalled);
+    stalled.NoteAttempted(7);
+    auto lines = AgcDriver::DeviceFaultLastWorkLines(*ring, stalled);
     Require(lines.size() == 2, "a batch that stalled before every batch was reported finished is not reported");
     Require(lines[0] == "[device-fault] last recorded work in batch 6 (not seen to advance for 5000 ms, then reported finished with every later batch; waited on 0, first unfinished 8, last submitted 7): 1 tokens on 1 queues, 2 tokens in later batches", "the stalled batch header changed");
     Require(lines[1] == WorkLine(0x40, 6, token, 0x6000, "compute", "dispatch 1x1x1"), "the stalled batch line changed");
+    stalled.NoteAttempted(8);
+    lines = AgcDriver::DeviceFaultLastWorkLines(*ring, stalled);
+    Require(lines.size() == 4, "the batch being submitted after a stall is missing from the report");
+    Require(lines[1] == WorkLine(0x40, 6, token, 0x6000, "compute", "dispatch 1x1x1"), "the stalled batch does not come first");
+    Require(lines[2] == "[device-fault] last recorded work in batch 8 (the batch being submitted when the loss was reported, submit outcome unknown; waited on 0, first unfinished 8, last submitted 7): 1 tokens on 1 queues, 0 tokens in later batches", "the header of the batch being submitted changed");
+    Require(lines[3] == WorkLine(0, 8, submitting, 0x8000, "compute", "dispatch 1x1x1"), "the line of the batch being submitted changed");
+    stalled.NoteAttempted(9);
+    Require(AgcDriver::DeviceFaultLastWorkLines(*ring, stalled).size() == 2, "a batch being submitted without recorded work added lines");
+}
+
+void StalledBatchSeenByWatcher() {
+    using namespace std::chrono_literals;
+    const AgcDriver::StalledBatches::Clock::time_point start{};
+    AgcDriver::StalledBatches stalled;
+    stalled.NoteSubmitted(5, start);
+    stalled.NoteSubmitted(6, start);
+    stalled.NoteReached(5, start + 10ms);
+    stalled.NoteSubmitted(7, start + 15ms);
+    stalled.NoteReached(6, start + 20ms);
+    stalled.NoteReached(7, start + 4010ms);
+    Require(stalled.Progress().stalled == 7 && stalled.Progress().stalledMs == 3990, "a batch seen finished early was taken for the one that stalled");
+    stalled.NoteReached(7, start + 4020ms);
+    Require(stalled.Progress().stalled == 7, "seeing the same batch finished twice cleared the stall");
 }
 
 void StalledBatchForgotten() {
@@ -1428,6 +1451,7 @@ int main() {
         LastWorkFullBatchBound();
         LastWorkInferredFirstUnfinished();
         LastWorkStalledThenAllFinished();
+        StalledBatchSeenByWatcher();
         StalledBatchForgotten();
         LastWorkSubmitAttempt();
         EffectiveBracketFromCheckpoint();

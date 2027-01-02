@@ -1593,8 +1593,8 @@ struct Recorder::ProgressWatcher {
     std::atomic<std::uint32_t> wakes{0};
     std::thread thread;
 
-    ProgressWatcher(VkDevice device, VkSemaphore timeline, PFN_vkWaitSemaphoresKHR waitSemaphores, PFN_vkGetSemaphoreCounterValueKHR counterValue, std::atomic<bool>& lost) {
-        thread = std::thread([this, device, timeline, waitSemaphores, counterValue, &lost] {
+    ProgressWatcher(VkDevice device, VkSemaphore timeline, PFN_vkWaitSemaphoresKHR waitSemaphores, PFN_vkGetSemaphoreCounterValueKHR counterValue, std::atomic<bool>& lost, StalledBatches& progress) {
+        thread = std::thread([this, device, timeline, waitSemaphores, counterValue, &lost, &progress] {
             CpuTopology::PinHelperThread("GPU progress watcher");
             std::uint64_t seen = 0;
             for (;;) {
@@ -1623,6 +1623,7 @@ struct Recorder::ProgressWatcher {
                 if (read == VK_ERROR_DEVICE_LOST) lost.store(true, std::memory_order_relaxed);
                 if (read != VK_SUCCESS) value = target;
                 seen = std::max(target, value);
+                progress.NoteReached(seen);
                 reached.store(seen, std::memory_order_release);
                 KernelWakeSleepers_nid_no_patch();
             }
@@ -6542,7 +6543,7 @@ void Recorder::Submit() {
     const auto sealStart = batchTrace != nullptr ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     if (timeline != VK_NULL_HANDLE && !progressWatcher) {
         progressWatcher = std::make_unique<ProgressWatcher>(context.device, timeline, context.Function<PFN_vkWaitSemaphoresKHR>("vkWaitSemaphoresKHR"),
-                                                            context.Function<PFN_vkGetSemaphoreCounterValueKHR>("vkGetSemaphoreCounterValueKHR"), deviceLost);
+                                                            context.Function<PFN_vkGetSemaphoreCounterValueKHR>("vkGetSemaphoreCounterValueKHR"), deviceLost, faultBatchProgress);
     }
     auto* const submitter = QueueSubmitter::Enabled() ? &QueueSubmitter::For(context.device, context.queue, function(queueSubmit, "vkQueueSubmit")) : nullptr;
     noteLoss(DestroyDeferredAtIdle(context));
