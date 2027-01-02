@@ -1542,7 +1542,7 @@ void requireEveryFieldCounts(const Target& base, const std::array<FieldChange<Ta
 void descriptorFields() {
     {
         using Target = ColorTarget;
-        const std::array<FieldChange<Target>, 47> changes{{
+        const std::array<FieldChange<Target>, 48> changes{{
             {"address", [](Target& target) { ++target.address; }},
             {"extent.width", [](Target& target) { ++target.extent.width; }},
             {"extent.height", [](Target& target) { ++target.extent.height; }},
@@ -1587,6 +1587,7 @@ void descriptorFields() {
             {"gcnFmaskBytes", [](Target& target) { ++target.gcnFmaskBytes; }},
             {"partialWriteMask", [](Target& target) { ++target.partialWriteMask; }},
             {"mergeBlend", [](Target& target) { ++target.mergeBlend; }},
+            {"mergeBlendConstants", [](Target& target) { ++target.mergeBlendConstants[0]; }},
             {"staged", [](Target& target) { target.staged = !target.staged; }},
             {"stagedMask", [](Target& target) { ++target.stagedMask; }},
             {"stagedFormat", [](Target& target) { target.stagedFormat = VK_FORMAT_R8_UNORM; }}

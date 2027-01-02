@@ -2540,12 +2540,38 @@ void VerifyLaneOrderedLdsAtomicsField() {
     }
 }
 
+void VerifyPackedBlendConstantsField() {
+    const ShaderRecompiler::RequestSerializer serializer;
+    ShaderRecompiler::RecompileRequest request{};
+    request.context.pixel = ShaderRecompiler::ShaderPixelStageInfo{};
+    ShaderRecompiler::TargetMerge first{};
+    first.mask = 0x0fu;
+    ShaderRecompiler::TargetMerge second{};
+    second.target = 1u;
+    second.mask = 0xf0u;
+    request.context.pixel->targetMerges = {first, second};
+    const auto plain = serializer.Serialize(request);
+    request.context.pixel->targetMerges[0].blendConstants = {0x3f800000u, 0x40000000u, 0x40400000u, 0x40800000u};
+    request.context.pixel->targetMerges[1].blendConstants = {5u, 6u, 7u, 8u};
+    request.target.sharedInt64Atomics = true;
+    request.target.coupledF16F64Denorms = true;
+    request.target.descriptorLimits = ShaderRecompiler::DescriptorTargetLimits{1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 10u, 11u, 12u, 13u, 14u, 15u, 16u, 17u, 18u, 19u, 20u, 21u, 22u, 23u, 24u, 0x00f0e0d0c0b0a090ull};
+    const auto encoded = serializer.Serialize(request);
+    Require(encoded != plain);
+    const auto replay = serializer.Deserialize(encoded);
+    Require(replay.request.context.pixel.has_value() && replay.request.context.pixel->targetMerges == request.context.pixel->targetMerges);
+    Require(replay.request.target.sharedInt64Atomics && replay.request.target.coupledF16F64Denorms);
+    if (ShaderRecompiler::PipelineSpecialization::RuntimeDescriptorFields(true)) Require(replay.request.target.descriptorLimits == request.target.descriptorLimits);
+    Require(serializer.Serialize(replay.request) == encoded);
+}
+
 int main(int argc, char** argv) {
     VerifyGraphicsFields();
     VerifyRequestLayouts();
     VerifyOnChipTessellation();
     VerifyTargetOptionsField();
     VerifyLaneOrderedLdsAtomicsField();
+    VerifyPackedBlendConstantsField();
     if (argc == 2 && std::string_view(argv[1]) == "--layouts") return 0;
     VerifyGraphicsFieldsTarget();
     VerifyVersion74Tessellation();

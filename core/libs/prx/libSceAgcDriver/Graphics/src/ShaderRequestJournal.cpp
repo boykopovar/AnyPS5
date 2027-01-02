@@ -54,7 +54,7 @@ namespace {
 #if defined(__linux__) && defined(__x86_64__) && defined(__GLIBCXX__)
 static_assert(sizeof(ShaderRecompiler::ShaderComputeStageInfo) == 48, "ShaderComputeStageInfo changed: update ShaderRequestJournal codec");
 static_assert(sizeof(ShaderRecompiler::TargetBlend) == 28, "TargetBlend changed: update ShaderRequestJournal codec");
-static_assert(sizeof(ShaderRecompiler::TargetMerge) == 92, "TargetMerge changed: update ShaderRequestJournal codec");
+static_assert(sizeof(ShaderRecompiler::TargetMerge) == 108, "TargetMerge changed: update ShaderRequestJournal codec");
 static_assert(sizeof(ShaderRecompiler::ShaderPixelStageInfo) == 296, "ShaderPixelStageInfo changed: update ShaderRequestJournal codec");
 static_assert(sizeof(ShaderRecompiler::ShaderVertexBufferResource) == 16, "ShaderVertexBufferResource changed: update ShaderRequestJournal codec");
 static_assert(sizeof(ShaderRecompiler::ShaderVertexResourceDestination) == 16, "ShaderVertexResourceDestination changed: update ShaderRequestJournal codec");
@@ -91,7 +91,7 @@ constexpr std::size_t fieldCount() {
 static_assert(sizeof(ShaderRecompiler::ShaderVertexBufferResource) == 16, "ShaderVertexBufferResource changed: update ShaderRequestJournal codec");
 static_assert(fieldCount<ShaderRecompiler::ShaderComputeStageInfo>() == 9, "ShaderComputeStageInfo changed: update ShaderRequestJournal codec");
 static_assert(fieldCount<ShaderRecompiler::TargetBlend>() == 10, "TargetBlend changed: update ShaderRequestJournal codec");
-static_assert(fieldCount<ShaderRecompiler::TargetMerge>() == 12, "TargetMerge changed: update ShaderRequestJournal codec");
+static_assert(fieldCount<ShaderRecompiler::TargetMerge>() == 13, "TargetMerge changed: update ShaderRequestJournal codec");
 static_assert(fieldCount<ShaderRecompiler::ShaderPixelStageInfo>() == 45, "ShaderPixelStageInfo changed: update ShaderRequestJournal codec");
 static_assert(fieldCount<ShaderRecompiler::ShaderVertexResourceDestination>() == 4, "ShaderVertexResourceDestination changed: update ShaderRequestJournal codec");
 static_assert(fieldCount<ShaderRecompiler::ShaderVertexStageInfo>() == 13, "ShaderVertexStageInfo changed: update ShaderRequestJournal codec");
@@ -447,6 +447,11 @@ bool validPixelPositionLocation(std::uint8_t value) {
 
 bool validWaveSize(std::uint32_t value) {
     return value == 32u || value == 64u;
+}
+
+bool storesBlendConstants(const ShaderRecompiler::TargetMerge& merge) {
+    const auto constant = [](std::uint32_t factor) { return factor == 13u || factor == 14u || factor == 19u || factor == 20u; };
+    return merge.packing == ShaderRecompiler::ColorExportPacking::Float11_11_10 && (constant(merge.blendControl & 0x1fu) || constant((merge.blendControl >> 8u) & 0x1fu));
 }
 
 void encodeCompute(Writer& writer, const ShaderRecompiler::ShaderComputeStageInfo& compute) {
@@ -851,6 +856,7 @@ bool prepareRequestRecord(const ShaderRecompiler::RecompileRequest& request, Pre
         }
         for (const auto& merge : request.context.pixel->targetMerges) {
             if (!validColorExportPacking(static_cast<std::uint8_t>(merge.packing))) return false;
+            if (!storesBlendConstants(merge) && merge.blendConstants != decltype(merge.blendConstants){}) return false;
         }
     }
     if (request.context.vertex && request.context.vertex->resourcesNum > ShaderRecompiler::ShaderVertexStageInfo::MaxResources) return false;
@@ -925,6 +931,12 @@ bool prepareRequestRecord(const ShaderRecompiler::RecompileRequest& request, Pre
     }
     if ((flags & FlagInstanceStepRate) != 0u) writer.U32(request.context.vertex->instanceStepRate);
     if ((flags & FlagMeshLayerLocation) != 0u) writer.U32(request.graphics->meshLayerLocation);
+    if (request.context.pixel) {
+        for (const auto& merge : request.context.pixel->targetMerges) {
+            if (!storesBlendConstants(merge)) continue;
+            for (const auto value : merge.blendConstants) writer.U32(value);
+        }
+    }
 
     out.requestId = ShaderRecompiler::HashBytes<2>(canonical, IdSeeds);
     out.requestPayload.clear();
@@ -1050,6 +1062,12 @@ bool decodeRequestRecordPayload(std::span<const std::byte> payload, JournaledSha
         if (!out.graphics) return false;
         out.graphics->meshLayerLocation = reader.U32();
         if (out.graphics->meshLayerLocation == ShaderRecompiler::BarycentricEmulationLayout::NoLocation) return false;
+    }
+    if (out.pixel) {
+        for (auto& merge : out.pixel->targetMerges) {
+            if (!storesBlendConstants(merge)) continue;
+            for (auto& value : merge.blendConstants) value = reader.U32();
+        }
     }
     return reader.Done();
 }
