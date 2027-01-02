@@ -302,11 +302,16 @@ void Pad::KeyboardMouse::SetMouseMode(bool enabled, Clock::time_point now) {
 
 bool Pad::KeyboardMouse::releaseMouseBindings(Clock::time_point now) {
     bool changed = false;
-    if (configuration.settings.triggerRampMs > 0.0) {
+    const bool rampSticks = configuration.settings.keyboardRampMs > 0.0;
+    const bool rampTriggers = configuration.settings.triggerRampMs > 0.0;
+    if (rampSticks || rampTriggers) {
         for (std::size_t index = 0; index < configuration.bindings.size(); ++index) {
             const auto& binding = configuration.bindings[index];
-            if (binding.control != InputControl::Button || (binding.button != PadButton::L2 && binding.button != PadButton::R2)) continue;
             if (binding.mouseButton == MouseButton::None && binding.wheelDirection == 0 && binding.wheelTilt == 0) continue;
+            const bool stick = binding.control == InputControl::StickModifier ||
+                (binding.control >= InputControl::LeftStickLeft && binding.control <= InputControl::RightStickDown);
+            const bool trigger = binding.control == InputControl::Button && (binding.button == PadButton::L2 || binding.button == PadButton::R2);
+            if (!(rampSticks && stick) && !(rampTriggers && trigger)) continue;
             if (isToggleBinding(binding) ? !toggles.MouseHeld(static_cast<std::uint32_t>(binding.button)) : !pressed[index]) continue;
             changed = advanceAxes(now);
             break;

@@ -417,6 +417,31 @@ void testTriggerRamp() {
     check(byteDistance(keyboardMouse.Compose(controller).analogButtonsR2, 77) <= 1, "a ramp above a controller trigger is passed on");
 }
 
+void testMouseStickHandoff() {
+    auto configuration = withModifier(0.25);
+    configuration.settings.keyboardRampMs = 100.0;
+    configuration.bindings.push_back({SDL_SCANCODE_UNKNOWN, Pad::MouseButton::Left, Pad::InputControl::LeftStickLeft});
+    const auto start = Pad::KeyboardMouse::Clock::time_point{};
+    const auto at = [&](int ms) { return start + std::chrono::milliseconds(ms); };
+    const auto sample = [&](Uint8 button, bool handoff) {
+        Pad::KeyboardMouse input(configuration);
+        input.HandleEvent(KeyEvent(SDL_SCANCODE_D, true), start);
+        input.HandleEvent(PadSimulation::ButtonEvent(button, true), start);
+        input.Advance(at(40));
+        check(input.Compose(PadInputState{}).sticks[0] == (button == SDL_BUTTON_LEFT ? 128 : 160), "stick reaches its mouse-limited tilt");
+        if (handoff) check(input.SetTitleReadsMouse(true, at(70)), "opening the mouse releases the stick binding");
+        else input.HandleEvent(PadSimulation::ButtonEvent(button, false), at(70));
+        input.Advance(at(90));
+        return input.Compose(PadInputState{}).sticks[0];
+    };
+    const auto direction = sample(SDL_BUTTON_LEFT, false);
+    check(direction == 153, "D ramps from center for 20 ms after releasing the opposing direction");
+    check(sample(SDL_BUTTON_LEFT, true) == direction, "a mouse direction must oppose D until handoff");
+    const auto modifier = sample(SDL_BUTTON_X2, false);
+    check(modifier == 185, "D ramps from quarter tilt for 20 ms after releasing the modifier");
+    check(sample(SDL_BUTTON_X2, true) == modifier, "a mouse modifier must limit D until handoff");
+}
+
 void testMouseTriggerHandoff() {
     auto configuration = defaults();
     configuration.settings.triggerRampMs = 100.0;
@@ -1212,6 +1237,7 @@ int main() {
             {"keyboard ramp", testKeyboardRamp},
             {"trigger ramp", testTriggerRamp},
             {"ramp keeps advance reporting", testRampKeepsAdvanceReporting},
+            {"mouse stick handoff", testMouseStickHandoff},
             {"mouse trigger handoff", testMouseTriggerHandoff},
             {"wheel press", testWheelPress},
             {"wheel tilt", testWheelTilt},
