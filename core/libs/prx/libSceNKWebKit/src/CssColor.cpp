@@ -87,7 +87,8 @@ std::uint32_t DigitOf(char16_t unit) {
 
 std::optional<std::uint32_t> ConsumeChannel(TokenRange& range) {
     const auto& token = range.Peek();
-    if (token.Type() != TokenType::Number || token.Numeric() != NumericType::Integer) return std::nullopt;
+    constexpr double most = 2147483647.0;
+    if (token.Type() != TokenType::Number || token.Numeric() != NumericType::Integer || token.Number() > most) return std::nullopt;
     range.ConsumeIncludingWhitespace();
     return static_cast<std::uint32_t>(std::clamp(token.Number(), 0.0, 255.0));
 }

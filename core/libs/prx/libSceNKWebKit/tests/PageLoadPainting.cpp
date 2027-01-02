@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -98,6 +99,23 @@ void TestBack() {
     scene.RequireRepaint(kRed);
 }
 
+void TestChangeWhileLoading() {
+    constexpr std::uint32_t white = 0xffffffff;
+    PaintedScene scene;
+    scene.RunURL("white.html");
+    scene.RequireRepaint(white);
+    server->TakeRequests();
+    scene.LoadURL("slow.html");
+    scene.RunUntil({"\nstart"});
+    WKViewSetDrawsBackground(scene.view, false);
+    RunUntilIdle();
+    Require(scene.displays == 0 && scene.Paint() == white);
+    while (server->TakeRequests().empty()) std::this_thread::yield();
+    server->Release();
+    scene.Wait();
+    scene.RequireRepaint(kBlue);
+}
+
 void TestUndrawnPages() {
     PaintedScene scene;
     scene.RunURL("import.html");
@@ -118,6 +136,8 @@ int main() {
     RunNetworkTests({[] {
         server->Serve("red.html", {PageOf("<!doctype html><body bgcolor=red>")});
         server->Serve("blue.html", {PageOf("<!doctype html><body bgcolor=blue>")});
+        server->Serve("white.html", {PageOf("<!doctype html>")});
+        server->Serve("slow.html", {{"", false, PageOf("<!doctype html><body bgcolor=blue>").text}});
         server->Serve("sheet.css", {PageOf("body{background:lime}", "Content-Type: text/css\r\n")});
         server->Serve("import.html", {PageOf("<!doctype html><style>@import url(sheet.css);</style><body bgcolor=red>")});
         server->Serve("image.html", {PageOf("<!doctype html><body background=red.png>")});
@@ -125,6 +145,7 @@ int main() {
         TestReload();
         TestScale();
         TestBack();
+        TestChangeWhileLoading();
         TestUndrawnPages();
     }});
 }

@@ -491,6 +491,11 @@ struct Style {
     Margins margins;
 };
 
+bool CanHaveStyleAttribute(const Dom::Element& element) {
+    const auto space = Dom::NamespaceOf(element);
+    return space == Dom::Namespace::HTML || space == Dom::Namespace::SVG;
+}
+
 bool IsHiddenByDefault(const Dom::Element& element) {
     switch (Dom::ElementNameOf(element)) {
     case HTML_head:
@@ -502,7 +507,7 @@ bool IsHiddenByDefault(const Dom::Element& element) {
     case HTML_title:
         return true;
     default:
-        return Dom::FindAttribute(element, WtfAbi::String(WtfAbi::AtomFrom("hidden"))) != nullptr;
+        return Dom::NamespaceOf(element) == Dom::Namespace::HTML && Dom::FindAttribute(element, WtfAbi::String(WtfAbi::AtomFrom("hidden")));
     }
 }
 
@@ -599,7 +604,7 @@ private:
             }
             if (best) cascade.Add(rule.Read(), false, *best, order);
         }
-        if (const auto* text = Dom::AttributeValue(element, Dom::NodeName::styleAttr)) {
+        if (const auto* text = CanHaveStyleAttribute(element) ? Dom::AttributeValue(element, Dom::NodeName::styleAttr) : nullptr) {
             const Css::Tokenizer tokenizer(WtfAbi::MakeString(Dom::UnitsOf(text)));
             if (Dom::IsStyleAllowed(element, Dom::StyleSource::Attribute, text)) cascade.Add(ReadDeclarations(tokenizer.Range()), true, {}, 0);
         }

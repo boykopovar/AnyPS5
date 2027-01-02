@@ -163,6 +163,10 @@ void TestPaintRightAfterResize() {
     Require(page.Paint(80, 50).IsAll(kWhite));
     RunUntilIdle();
     Require(page.Paint(80, 50).Is([](int x, int y) { return x < 40 && y < 30 ? kWhite : 0u; }));
+    page.Resize(64, 48);
+    page.Resize(80, 50);
+    RunUntilIdle();
+    Require(page.displays.back() == "80x50" && page.Paint(80, 50).IsAll(kWhite));
 }
 
 void TestRects() {
@@ -450,6 +454,10 @@ void TestUnsupportedLayouts() {
     Require(stop() == "no error");
     page.Show("<!doctype html><body style='margin:49px'>");
     Require(stop() == "WKViewPaint: a page that can scroll is not drawn yet not implemented");
+    page.Show("<!doctype html><html style='margin:24px'><body style='margin:0'>");
+    Require(stop() == "no error");
+    page.Show("<!doctype html><html style='margin:25px'><body style='margin:0'>");
+    Require(stop() == "WKViewPaint: a page that can scroll is not drawn yet not implemented");
 }
 
 void TestBackground() {
@@ -507,6 +515,8 @@ void TestPictures() {
         {"<!doctype html><style>html{background-color:#00ff00}</style>", "ff00ff00"},
         {"<!doctype html><style>html{background-color:rgb(1,2,3)}</style>", "ff010203"},
         {"<!doctype html><style>html{background-color:rgb(300,-5,10)}</style>", "ffff000a"},
+        {"<!doctype html><style>html{background-color:rgb(2147483647,-99999999999999999999,0)}</style>", "ffff0000"},
+        {"<!doctype html><style>html{background-color:rgb(99999999999999999999,0,0)}</style>", "a value of the property background-color"},
         {"<!doctype html><style>html{color:teal;background-color:currentcolor}</style>", "ff008080"},
         {"<!doctype html><style>html{background-color:rebeccapurple}</style>", "ff663399"},
         {"<!doctype html><style>html{background:red}html{background:initial}body{background:lime}</style>", "ff00ff00"},
@@ -533,6 +543,14 @@ void TestPictures() {
         {"<!doctype html><style>body{background:red}</style><div style='display:none'>text</div>", "ffff0000"},
         {"<!doctype html><style>body{background:red}</style><div hidden>text</div>", "ffff0000"},
         {"<!doctype html><style>p{display:none}body{background:red}</style><p>text", "ffff0000"},
+        {"<!doctype html><body bgcolor=lime><svg hidden></svg>", "the element svg"},
+        {"<!doctype html><body bgcolor=lime><svg style='display:none'><text>text</text></svg>", "ff00ff00"},
+        {"<!doctype html><body bgcolor=lime><svg style='display:none'><style>body{background:red}</style></svg>", "ffff0000"},
+        {"<!doctype html><style>svg{display:none}</style><body bgcolor=lime><svg hidden></svg>", "ff00ff00"},
+        {"<!doctype html><body bgcolor=lime><math hidden><mi>x</mi></math>", "the element math"},
+        {"<!doctype html><body bgcolor=lime><math style='display:none'><mi>x</mi></math>", "the element math"},
+        {"<!doctype html><style>math{display:none}</style><body bgcolor=lime><math style='display:block'><mi>x</mi></math>", "ff00ff00"},
+        {"<!doctype html><body bgcolor=lime><unknown hidden>text</unknown>", "ff00ff00"},
         {"<!doctype html><style>body{background:red;font-size:100px}</style><span></span>", "ffff0000"},
         {"<!doctype html><style>body{background:red}div{margin:30px}</style><div></div><div></div>", "ffff0000"},
         {"<!doctype html><style>body{background:red;margin-left:5000px}</style>", "ffff0000"},
