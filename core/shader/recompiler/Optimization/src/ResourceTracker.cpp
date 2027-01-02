@@ -1,3 +1,4 @@
+#include "Optimization/MaskedSelectEliminator.hpp"
 #include "Optimization/ResourceTracker.hpp"
 #include "Optimization/DeadCodeEliminator.hpp"
 #include "Optimization/SrtWalker.hpp"
@@ -2384,18 +2385,24 @@ private:
     }
 
     static IrValue* ObservingCondition(const IrValue& inst) {
+        constexpr std::size_t limit = 1024u;
         IrValue* condition = nullptr;
         std::vector<const IrValue*> pending {&inst};
+        std::unordered_set<const IrValue*> reached {&inst};
         while (!pending.empty()) {
             const IrValue* value = pending.back();
             pending.pop_back();
+            if (reached.size() > limit) {
+                return nullptr;
+            }
             for (const IrUse& use : value->OperandUses()) {
                 const IrValue* user = use.user;
-                if (user->IsIdentity() || (user->Opcode() == IrOpcode::CompositeExtractU32x4 && use.operand == 0u)) {
-                    pending.push_back(user);
+                const bool select = user->Opcode() == IrOpcode::SelectU32 && user->ArgumentCount() == 3u && use.operand == 1u;
+                if (!select && (user->IsIdentity() || IrOpcodeIsLaneLocal(user->Opcode()))) {
+                    if (reached.insert(user).second) pending.push_back(user);
                     continue;
                 }
-                if (user->Opcode() != IrOpcode::SelectU32 || user->ArgumentCount() != 3u || use.operand != 1u) {
+                if (!select) {
                     return nullptr;
                 }
                 IrValue* selector = user->Argument(0)->Resolve();

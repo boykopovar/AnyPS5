@@ -99,9 +99,12 @@ void TestUserAttributes() {
         Require(context.value == 0xFFFFFFFFu && port.value == 0xFFFFFFFFu);
     }
     Require(sceAudioOut2UserDestroy(0) == static_cast<int>(0x80268010));
+    Require(sceAudioOut2UserDestroy(std::numeric_limits<AudioOut2UserHandle>::max()) == static_cast<int>(0x80268010));
+    Require(sceAudioOut2UserDestroy(static_cast<AudioOut2UserHandle>(0x12345678u)) == static_cast<int>(0x80268010));
     Require(sceAudioOut2UserGetSupportedAttributes(first, &context.value, &port.value) == 0);
     context.value = port.value = 0xFFFFFFFFu;
     Require(sceAudioOut2UserDestroy(first) == 0);
+    Require(sceAudioOut2UserDestroy(first) == static_cast<int>(0x80268010));
     rejects(first, false, false);
     std::thread([&] {
         Require(sceAudioOut2UserGetSupportedAttributes(second, &context.value, &port.value) == 0);
@@ -113,6 +116,7 @@ void TestUserAttributes() {
     Require(sceAudioOut2UserGetSupportedAttributes(next, &context.value, &port.value) == 0);
     Require(context.value == 0 && port.value == 3);
     Require(sceAudioOut2UserDestroy(next) == 0 && sceAudioOut2UserDestroy(second) == 0);
+    Require(sceAudioOut2UserDestroy(next) == static_cast<int>(0x80268010) && sceAudioOut2UserDestroy(second) == static_cast<int>(0x80268010));
     Require(context.before == 0x12345678u && context.after == 0x87654321u);
     Require(port.before == 0x12345678u && port.after == 0x87654321u);
 }

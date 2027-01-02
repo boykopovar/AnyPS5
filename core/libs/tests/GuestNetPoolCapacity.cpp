@@ -41,11 +41,13 @@ int main(int argc, char** argv) {
     const int replacement = sceNetPoolCreate("replacement", 8192, 0);
     Require(replacement > 0);
     NetMemoryPoolStats stats{};
-    Require(sceNetGetMemoryPoolStats(replacement, &stats) == 0 && stats.pool_size == 8192);
+    Require(sceNetGetMemoryPoolStats(replacement, &stats) == 0 && stats.pool_size == 8192 && stats.max_inuse_size == 4 && stats.current_inuse_size == 4);
     for (const int id : pools) {
         Require(id != replacement);
-        Require(sceNetGetMemoryPoolStats(id, &stats) == 0 && stats.pool_size == 4096);
+        Require(sceNetGetMemoryPoolStats(id, &stats) == 0 && stats.pool_size == 4096 && stats.max_inuse_size == 4 && stats.current_inuse_size == 4);
     }
+    NetMemoryPoolStats unknown{7, 7, 7};
+    Require(sceNetGetMemoryPoolStats(12345, &unknown) == static_cast<int>(0x80410109u) && unknown.pool_size == 7 && unknown.max_inuse_size == 7 && unknown.current_inuse_size == 7);
     pools.push_back(replacement);
     Exhausted();
     Require(sceNetTerm() == 0);
