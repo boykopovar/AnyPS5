@@ -1,5 +1,7 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libSceVideoOut/include/VideoOutDriver.hpp"
+#include "prx/libSceMouse/include/Api.hpp"
+#include "prx/libSceMouse/include/mouse_structs.h"
 #include "prx/libSceVideoOut/include/Buffer.hpp"
 #include "prx/libSceVideoOut/include/Output.hpp"
 #include "prx/libSceVideoOut/include/VideoOut.hpp"
@@ -1063,6 +1065,39 @@ void testPadStatus() {
     LibcRunShutdown_nid_postfix();
 }
 
+unsigned displayWindowId() {
+    for (unsigned id = 1; id < 64; ++id) {
+        if (SDL_GetWindowFromID(id) != nullptr) return id;
+    }
+    throw std::runtime_error("the display window was not found");
+}
+
+MouseData overlayMouseMotion(int handle) {
+    SDL_Event event{};
+    const auto windowId = displayWindowId();
+    event.type = SDL_WINDOWEVENT;
+    event.window.windowID = windowId;
+    event.window.event = SDL_WINDOWEVENT_FOCUS_GAINED;
+    check(SDL_PushEvent(&event) == 1, "the focus event was not queued");
+    event = {};
+    event.type = SDL_MOUSEMOTION;
+    event.motion.windowID = windowId;
+    event.motion.xrel = 1 << 20;
+    event.motion.yrel = -(1 << 20);
+    check(SDL_PushEvent(&event) == 1, "the mouse motion was not queued");
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (std::chrono::steady_clock::now() < deadline) {
+        MouseData data[MOUSE_MAX_DATA_NUM]{};
+        const int count = sceMouseRead(handle, data, MOUSE_MAX_DATA_NUM);
+        check(count >= 0, "the mouse read failed");
+        for (int i = 0; i < count; ++i) {
+            if (data[i].x_axis > 1024 && data[i].y_axis < -1024) return data[i];
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    throw std::runtime_error("the queued mouse motion did not reach the title");
+}
+
 void testOverlay() {
     const int mainHandle = sceVideoOutOpen(255, 0, 0, nullptr);
     const int overlayHandle = sceVideoOutOpen(255, 1, 0, nullptr);
@@ -1074,12 +1109,13 @@ void testOverlay() {
     const auto mainStorage = alignedBuffer(mainAllocation);
     const auto overlayStorage = alignedBuffer(overlayAllocation);
     fillBuffer(mainStorage, 259, 137);
-    fillBuffer(overlayStorage, 259, 137);
+    fillBuffer(overlayStorage, 128, 64);
     VideoOutBuffers mainBuffer{mainStorage.data(), nullptr, {nullptr, nullptr}};
     VideoOutBuffers overlayBuffer{overlayStorage.data(), nullptr, {nullptr, nullptr}};
     VideoOutBufferAttribute2 attribute{};
     sceVideoOutSetBufferAttribute2(&attribute, 0x8000000000000000ull, 0, 259, 137, 0, 0, 0);
     check(sceVideoOutRegisterBuffers2(mainHandle, 0, 0, &mainBuffer, 1, &attribute, 0, nullptr) == 0, "main buffer registration failed");
+    sceVideoOutSetBufferAttribute2(&attribute, 0x8000000000000000ull, 0, 128, 64, 0, 0, 0);
     check(sceVideoOutRegisterBuffers2(overlayHandle, 0, 0, &overlayBuffer, 1, &attribute, 0, nullptr) == 0, "overlay buffer registration failed");
     const auto flip = [](int handle, const std::shared_ptr<VideoOutConfig>& cfg, std::int64_t argument, int index = 0) {
         std::uint64_t target;
@@ -1105,10 +1141,17 @@ void testOverlay() {
     const auto afterMain = presentsAfter(start);
     check(afterMain > start, "a main-bus flip was not presented");
     check(planes() == planesAtStart, "a main-bus flip composited an overlay that never flipped");
+    check(sceMouseInit() == 0, "mouse init failed");
+    const int mouse = sceMouseOpen(255, 0, 0, nullptr);
+    check(mouse >= 0, "mouse open failed");
+    const auto before = overlayMouseMotion(mouse);
     flip(overlayHandle, overlayCfg, 2);
     flip(overlayHandle, overlayCfg, 3);
     std::this_thread::sleep_for(std::chrono::milliseconds(500));
     check(AgcDriver::VulkanDevice::PresentCounts().presents == afterMain, "an overlay-bus flip replaced the main output");
+    const auto after = overlayMouseMotion(mouse);
+    check(sceMouseClose(mouse) == 0, "mouse close failed");
+    check(std::abs(after.x_axis - before.x_axis) <= 1 && std::abs(after.y_axis - before.y_axis) <= 1, "overlay flips changed the mouse scale without a new presentation");
     flip(mainHandle, mainCfg, 4);
     const auto afterOverlay = presentsAfter(afterMain);
     check(afterOverlay > afterMain, "a main-bus flip after overlay flips was not presented");
@@ -1233,13 +1276,6 @@ void testFrameLimit() {
     sceVideoOutUnregisterBuffers(handle, 0);
     sceVideoOutClose(handle);
     LibcRunShutdown_nid_postfix();
-}
-
-unsigned displayWindowId() {
-    for (unsigned id = 1; id < 64; ++id) {
-        if (SDL_GetWindowFromID(id) != nullptr) return id;
-    }
-    throw std::runtime_error("the display window was not found");
 }
 
 void pushKey(unsigned windowId, SDL_Scancode key) {
