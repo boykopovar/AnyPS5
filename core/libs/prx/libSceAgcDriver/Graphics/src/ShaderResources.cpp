@@ -7232,7 +7232,7 @@ void ResourceCache::noteEvicted(const Key& key) {
     if (const auto found = evictedKeys.find(hash); found != evictedKeys.end()) evictedOrder.erase(found->second);
     evictedOrder.push_front(hash);
     evictedKeys[hash] = evictedOrder.begin();
-    while (evictedOrder.size() > capacity) {
+    while (evictedOrder.size() + capacity > MaximumEntries) {
         evictedKeys.erase(evictedOrder.back());
         evictedOrder.pop_back();
     }

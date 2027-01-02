@@ -1139,7 +1139,7 @@ public:
     std::uint64_t TableElements() const;
     static std::uint64_t TableElementBudget();
     static constexpr std::size_t InitialEntries = 1024;
-    static constexpr std::size_t MaximumEntries = 16384;
+    static constexpr std::size_t MaximumEntries = 32768;
 
 private:
     void erase(const Key& key);
