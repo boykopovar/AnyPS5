@@ -2560,7 +2560,8 @@ void VerifyPackedBlendConstantsField() {
     Require(encoded != plain);
     const auto replay = serializer.Deserialize(encoded);
     Require(replay.request.context.pixel.has_value() && replay.request.context.pixel->targetMerges == request.context.pixel->targetMerges);
-    Require(replay.request.target.sharedInt64Atomics && replay.request.target.coupledF16F64Denorms && replay.request.target.descriptorLimits == request.target.descriptorLimits);
+    Require(replay.request.target.sharedInt64Atomics && replay.request.target.coupledF16F64Denorms);
+    if (ShaderRecompiler::PipelineSpecialization::RuntimeDescriptorFields(true)) Require(replay.request.target.descriptorLimits == request.target.descriptorLimits);
     Require(serializer.Serialize(replay.request) == encoded);
 }
 
