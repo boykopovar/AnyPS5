@@ -456,28 +456,63 @@ const GuestLocale::NumpunctVtable& Punctuation(const GuestLocale::Facet* facet) 
     return *reinterpret_cast<const GuestLocale::NumpunctVtable*>(facet->vtable);
 }
 
-const GuestLocale::NumpunctFacet* AsNumpunct(const GuestLocale::Facet* facet) {
-    return reinterpret_cast<const GuestLocale::NumpunctFacet*>(facet);
-}
-
 const GuestLocale::NumpunctFacet* RequireNumpunct(const GuestLocale::NumpunctFacet* self, const char* function) {
     if (self == nullptr || self->base.vtable == nullptr) throw std::invalid_argument(std::string(function) + ": null facet");
     return self;
 }
 
-std::string TakeString(GuestLocale::String* (APS5_VABI* method)(GuestLocale::String*, const GuestLocale::NumpunctFacet*), const GuestLocale::Facet* facet) {
+template<typename Text = char, typename Punct> std::basic_string<Text> TakeString(GuestLocale::String* (APS5_VABI* method)(GuestLocale::String*, const Punct*), const GuestLocale::Facet* facet) {
     GuestLocale::String value{};
-    method(&value, AsNumpunct(facet));
-    const bool onHeap = value.capacity > GuestLocale::StringInlineCapacity;
-    std::string text(onHeap ? value.pointer : value.buffer, value.size);
-    if (onHeap) GuestStringStorage::Deallocate(value.pointer, value.capacity + 1);
+    method(&value, reinterpret_cast<const Punct*>(facet));
+    const bool onHeap = value.capacity > sizeof(value.buffer) / sizeof(Text) - 1;
+    std::basic_string<Text> text(value.size, Text{});
+    std::memcpy(text.data(), onHeap ? value.pointer : value.buffer, value.size * sizeof(Text));
+    if (onHeap) GuestStringStorage::Deallocate(value.pointer, (value.capacity + 1) * sizeof(Text));
     return text;
 }
 
-std::string Widen(const GuestLocale::IosBase* stream, const char* text, std::size_t count) {
-    std::string result(text, count);
+void PutElement(GuestLocale::OutputIterator& out, char element) {
+    PutCharacter(out, element);
+}
+
+void PutElement(GuestLocale::OutputIterator& out, std::uint16_t element) {
+    PutWideElement(out, element);
+}
+
+template<typename Text> struct NumPutFacets;
+
+template<> struct NumPutFacets<char> {
+    using Punct = GuestLocale::NumpunctFacet;
+    using Numpunct = GuestLocale::NumpunctVtable;
+    static const GuestLocale::Facet* StreamPunct(const GuestLocale::IosBase* stream, GuestLocale::GlobalLocaleHold& hold) { return StreamNumpunct(stream, hold); }
+    static const GuestLocale::Facet* StreamCtype(const GuestLocale::IosBase* stream, GuestLocale::GlobalLocaleHold& hold) { return FindFacet(stream, _ZNSt5ctypeIcE2idE_nid_postfix, hold); }
+    static void WidenRange(const GuestLocale::Facet* ctype, const char* first, const char* last, char* destination) { reinterpret_cast<const GuestLocale::CtypeVtable*>(ctype->vtable)->widenRange(ctype, first, last, destination); }
+};
+
+template<> struct NumPutFacets<std::uint16_t> {
+    using Punct = GuestLocale::WideNumpunctFacet;
+    using Numpunct = GuestLocale::WideNumpunctVtable;
+    static const GuestLocale::Facet* StreamPunct(const GuestLocale::IosBase* stream, GuestLocale::GlobalLocaleHold& hold) {
+        if (const GuestLocale::Facet* facet = FindFacet(stream, _ZNSt8numpunctIwE2idE_nid_postfix, hold)) return facet;
+        static GuestLocale::Facet* const fallback = [] {
+            GuestLocale::Facet* created = nullptr;
+            _ZNSt8numpunctIwE7_GetcatEPPKNSt6locale5facetEPKS1__nid_postfix(&created, nullptr);
+            return created;
+        }();
+        return fallback;
+    }
+    static const GuestLocale::Facet* StreamCtype(const GuestLocale::IosBase* stream, GuestLocale::GlobalLocaleHold& hold) { return FindFacet(stream, _ZNSt5ctypeIwE2idE_nid_postfix, hold); }
+    static void WidenRange(const GuestLocale::Facet* ctype, const char* first, const char* last, std::uint16_t* destination) {
+        using Method = const char* (APS5_VABI*)(const GuestLocale::Facet*, const char*, const char*, std::uint16_t*);
+        reinterpret_cast<Method>(const_cast<void*>(reinterpret_cast<const GuestLocale::WideCtypeVtable*>(ctype->vtable)->widenMethods[1]))(ctype, first, last, destination);
+    }
+};
+
+template<typename Text> std::basic_string<Text> Widen(const GuestLocale::IosBase* stream, const char* text, std::size_t count) {
+    std::basic_string<Text> result(count, Text{});
+    std::transform(text, text + count, result.begin(), [](char character) { return static_cast<Text>(static_cast<unsigned char>(character)); });
     GuestLocale::GlobalLocaleHold hold;
-    if (const GuestLocale::Facet* ctype = FindFacet(stream, _ZNSt5ctypeIcE2idE_nid_postfix, hold)) reinterpret_cast<const GuestLocale::CtypeVtable*>(ctype->vtable)->widenRange(ctype, text, text + count, result.data());
+    if (const GuestLocale::Facet* ctype = NumPutFacets<Text>::StreamCtype(stream, hold)) NumPutFacets<Text>::WidenRange(ctype, text, text + count, result.data());
     return result;
 }
 
@@ -498,35 +533,36 @@ template<typename Text> void InsertSeparators(std::basic_string<Text>& text, con
     }
 }
 
-GuestLocale::OutputIterator PutField(GuestLocale::OutputIterator out, GuestLocale::IosBase* stream, char fill, const std::string& text, std::size_t prefix) {
+template<typename Text> GuestLocale::OutputIterator PutField(GuestLocale::OutputIterator out, GuestLocale::IosBase* stream, Text fill, const std::basic_string<Text>& text, std::size_t prefix) {
     const std::int32_t width = stream->width;
     std::size_t fillCount = width <= 0 || static_cast<std::size_t>(width) <= text.size() ? 0 : static_cast<std::size_t>(width) - text.size();
     const std::int32_t adjust = stream->flags & IosAdjustField;
     if (adjust != IosLeft && adjust != IosInternal) {
-        for (; fillCount != 0; --fillCount) PutCharacter(out, fill);
+        for (; fillCount != 0; --fillCount) PutElement(out, fill);
     }
-    for (std::size_t index = 0; index < prefix; ++index) PutCharacter(out, text[index]);
+    for (std::size_t index = 0; index < prefix; ++index) PutElement(out, text[index]);
     if (adjust == IosInternal) {
-        for (; fillCount != 0; --fillCount) PutCharacter(out, fill);
+        for (; fillCount != 0; --fillCount) PutElement(out, fill);
     }
-    for (std::size_t index = prefix; index < text.size(); ++index) PutCharacter(out, text[index]);
+    for (std::size_t index = prefix; index < text.size(); ++index) PutElement(out, text[index]);
     stream->width = 0;
-    for (; fillCount != 0; --fillCount) PutCharacter(out, fill);
+    for (; fillCount != 0; --fillCount) PutElement(out, fill);
     return out;
 }
 
-GuestLocale::OutputIterator PutInteger(GuestLocale::OutputIterator out, GuestLocale::IosBase* stream, char fill, const char* digits, std::size_t count) {
+template<typename Text> GuestLocale::OutputIterator PutInteger(GuestLocale::OutputIterator out, GuestLocale::IosBase* stream, Text fill, const char* digits, std::size_t count) {
     std::size_t prefix = SignPrefix(digits, count);
     if ((stream->flags & IosBaseField) == IosHex && HexPrefix(digits, prefix, count)) prefix += 2;
-    std::string text = Widen(stream, digits, count);
+    std::basic_string<Text> text = Widen<Text>(stream, digits, count);
     GuestLocale::GlobalLocaleHold hold;
-    const GuestLocale::Facet* punct = StreamNumpunct(stream, hold);
-    const std::string grouping = TakeString(Punctuation(punct).grouping, punct);
-    if (static_cast<signed char>(grouping[0]) != CHAR_MAX && static_cast<signed char>(grouping[0]) > 0) InsertSeparators(text, grouping, Punctuation(punct).thousandsSep(AsNumpunct(punct)), count, prefix);
+    const GuestLocale::Facet* punct = NumPutFacets<Text>::StreamPunct(stream, hold);
+    const auto& punctuation = *reinterpret_cast<const typename NumPutFacets<Text>::Numpunct*>(punct->vtable);
+    const std::string grouping = TakeString(punctuation.grouping, punct);
+    if (static_cast<signed char>(grouping[0]) != CHAR_MAX && static_cast<signed char>(grouping[0]) > 0) InsertSeparators(text, grouping, punctuation.thousandsSep(reinterpret_cast<const typename NumPutFacets<Text>::Punct*>(punct)), count, prefix);
     return PutField(out, stream, fill, text, prefix);
 }
 
-GuestLocale::OutputIterator PutFloating(GuestLocale::OutputIterator out, GuestLocale::IosBase* stream, char fill, const char* digits, std::size_t count) {
+template<typename Text> GuestLocale::OutputIterator PutFloating(GuestLocale::OutputIterator out, GuestLocale::IosBase* stream, Text fill, const char* digits, std::size_t count) {
     const std::size_t sign = SignPrefix(digits, count);
     const std::size_t prefix = sign != 0 ? sign : HexPrefix(digits, 0, count) ? 2 : 0;
     const bool hex = (stream->flags & IosHexFloat) == IosHexFloat;
@@ -534,30 +570,25 @@ GuestLocale::OutputIterator PutFloating(GuestLocale::OutputIterator out, GuestLo
     const char upperExp = hex ? 'P' : 'E';
     std::size_t exponent = 0;
     while (exponent < count && digits[exponent] != lowerExp && digits[exponent] != upperExp) ++exponent;
-    char widenedPoint = localeconv_nid_postfix()->decimal_point[0];
-    if (count != 0) {
-        GuestLocale::GlobalLocaleHold ctypeHold;
-        if (const GuestLocale::Facet* ctype = FindFacet(stream, _ZNSt5ctypeIcE2idE_nid_postfix, ctypeHold)) {
-            widenedPoint = reinterpret_cast<const GuestLocale::CtypeVtable*>(ctype->vtable)->widen(ctype, widenedPoint);
-        }
-    }
-    std::string text = Widen(stream, digits, count);
-    const std::size_t pointOffset = text.find(widenedPoint);
+    const auto pointOffset = static_cast<std::size_t>(std::find(digits, digits + count, localeconv_nid_postfix()->decimal_point[0]) - digits);
+    std::basic_string<Text> text = Widen<Text>(stream, digits, count);
     GuestLocale::GlobalLocaleHold hold;
-    const GuestLocale::Facet* punct = StreamNumpunct(stream, hold);
-    const std::string grouping = TakeString(Punctuation(punct).grouping, punct);
-    const char separator = Punctuation(punct).thousandsSep(AsNumpunct(punct));
+    const GuestLocale::Facet* punct = NumPutFacets<Text>::StreamPunct(stream, hold);
+    const auto* facet = reinterpret_cast<const typename NumPutFacets<Text>::Punct*>(punct);
+    const auto& punctuation = *reinterpret_cast<const typename NumPutFacets<Text>::Numpunct*>(punct->vtable);
+    const std::string grouping = TakeString(punctuation.grouping, punct);
+    const Text separator = punctuation.thousandsSep(facet);
     std::size_t offset = exponent;
-    if (pointOffset != std::string::npos) {
+    if (pointOffset != count) {
         offset = pointOffset;
-        text[pointOffset] = Punctuation(punct).decimalPoint(AsNumpunct(punct));
+        text[pointOffset] = punctuation.decimalPoint(facet);
     }
     const char lead = prefix < count ? digits[prefix] : '\0';
     if (lead != 'I' && lead != 'N' && lead != 'i' && lead != 'n') InsertSeparators(text, grouping, separator, offset, prefix);
     return PutField(out, stream, fill, text, prefix);
 }
 
-template<typename Value> GuestLocale::OutputIterator PutFormattedInteger(GuestLocale::OutputIterator out, GuestLocale::IosBase* stream, char fill, const char* qualifier, char decimal, Value value) {
+template<typename Text, typename Value> GuestLocale::OutputIterator PutFormattedInteger(GuestLocale::OutputIterator out, GuestLocale::IosBase* stream, Text fill, const char* qualifier, char decimal, Value value) {
     const std::int32_t flags = stream->flags;
     const std::int32_t base = flags & IosBaseField;
     const char conversion = base == IosOct ? 'o' : base != IosHex ? decimal : (flags & IosUppercase) != 0 ? 'X' : 'x';
@@ -567,7 +598,7 @@ template<typename Value> GuestLocale::OutputIterator PutFormattedInteger(GuestLo
     return PutInteger(out, stream, fill, digits, static_cast<std::size_t>(count));
 }
 
-template<typename Value> GuestLocale::OutputIterator PutFormattedFloating(GuestLocale::OutputIterator out, GuestLocale::IosBase* stream, char fill, const char* qualifier, Value value) {
+template<typename Text, typename Value> GuestLocale::OutputIterator PutFormattedFloating(GuestLocale::OutputIterator out, GuestLocale::IosBase* stream, Text fill, const char* qualifier, Value value) {
     const std::int32_t flags = stream->flags;
     const std::int32_t field = flags & IosHexFloat;
     const std::int32_t precision = field == IosHexFloat ? 6 : stream->precision;
@@ -620,6 +651,36 @@ GuestLocale::OutputIterator APS5_VABI NumPutLongDouble(const GuestLocale::Facet*
 }
 
 GuestLocale::OutputIterator APS5_VABI NumPutPointer(const GuestLocale::Facet*, GuestLocale::OutputIterator out, GuestLocale::IosBase* stream, char fill, const void* value) {
+    char digits[64];
+    const int count = snprintf_nid_postfix(digits, sizeof(digits), "%p", value);
+    return PutInteger(out, stream, fill, digits, static_cast<std::size_t>(count));
+}
+
+GuestLocale::OutputIterator APS5_VABI WideNumPutBool(const GuestLocale::Facet* self, GuestLocale::OutputIterator out, GuestLocale::IosBase* stream, std::uint16_t fill, bool value) {
+    if ((stream->flags & IosBoolAlpha) == 0) return reinterpret_cast<const GuestLocale::WideNumPutVtable*>(self->vtable)->putLong(self, out, stream, fill, value ? 1 : 0);
+    GuestLocale::GlobalLocaleHold hold;
+    const GuestLocale::Facet* punct = NumPutFacets<std::uint16_t>::StreamPunct(stream, hold);
+    const auto& punctuation = *reinterpret_cast<const GuestLocale::WideNumpunctVtable*>(punct->vtable);
+    return PutField(out, stream, fill, TakeString<std::uint16_t>(value ? punctuation.truename : punctuation.falsename, punct), 0);
+}
+
+GuestLocale::OutputIterator APS5_VABI WideNumPutLong(const GuestLocale::Facet*, GuestLocale::OutputIterator out, GuestLocale::IosBase* stream, std::uint16_t fill, std::int64_t value) {
+    return PutFormattedInteger(out, stream, fill, "l", 'd', value);
+}
+
+GuestLocale::OutputIterator APS5_VABI WideNumPutUnsignedLong(const GuestLocale::Facet*, GuestLocale::OutputIterator out, GuestLocale::IosBase* stream, std::uint16_t fill, std::uint64_t value) {
+    return PutFormattedInteger(out, stream, fill, "l", 'u', value);
+}
+
+GuestLocale::OutputIterator APS5_VABI WideNumPutDouble(const GuestLocale::Facet*, GuestLocale::OutputIterator out, GuestLocale::IosBase* stream, std::uint16_t fill, double value) {
+    return PutFormattedFloating(out, stream, fill, "", value);
+}
+
+GuestLocale::OutputIterator APS5_VABI WideNumPutLongDouble(const GuestLocale::Facet*, GuestLocale::OutputIterator out, GuestLocale::IosBase* stream, std::uint16_t fill, long double value) {
+    return PutFormattedFloating(out, stream, fill, "L", value);
+}
+
+GuestLocale::OutputIterator APS5_VABI WideNumPutPointer(const GuestLocale::Facet*, GuestLocale::OutputIterator out, GuestLocale::IosBase* stream, std::uint16_t fill, const void* value) {
     char digits[64];
     const int count = snprintf_nid_postfix(digits, sizeof(digits), "%p", value);
     return PutInteger(out, stream, fill, digits, static_cast<std::size_t>(count));
@@ -1853,7 +1914,22 @@ std::uint64_t _ZNSt7num_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE2idE_n
 std::uintptr_t _ZTVSt7num_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE_nid_postfix[17] {};
 std::uint64_t _ZNSt8time_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE2idE_nid_postfix = 0;
 std::uint64_t _ZNSt7num_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE2idE_nid_postfix = 0;
-std::uintptr_t _ZTVSt7num_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE_nid_postfix[14] {};
+std::uintptr_t _ZTVSt7num_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE_nid_postfix[kNumPutWideVtableSlots] {
+    0,
+    0,
+    reinterpret_cast<std::uintptr_t>(&DestroyCollate),
+    reinterpret_cast<std::uintptr_t>(&DeleteCollate),
+    reinterpret_cast<std::uintptr_t>(&RetainFacet),
+    reinterpret_cast<std::uintptr_t>(&ReleaseFacet),
+    reinterpret_cast<std::uintptr_t>(&WideNumPutBool),
+    reinterpret_cast<std::uintptr_t>(&WideNumPutLong),
+    reinterpret_cast<std::uintptr_t>(&WideNumPutUnsignedLong),
+    reinterpret_cast<std::uintptr_t>(&WideNumPutLong),
+    reinterpret_cast<std::uintptr_t>(&WideNumPutUnsignedLong),
+    reinterpret_cast<std::uintptr_t>(&WideNumPutDouble),
+    reinterpret_cast<std::uintptr_t>(&WideNumPutLongDouble),
+    reinterpret_cast<std::uintptr_t>(&WideNumPutPointer),
+};
 std::uint64_t _ZNSt8numpunctIcE2idE_nid_postfix = 0;
 std::uint64_t _ZNSt8numpunctIwE2idE_nid_postfix = 0;
 std::uint64_t _ZNSt8messagesIcE2idE_nid_postfix = 0;
