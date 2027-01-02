@@ -415,6 +415,51 @@ void testTriggerRamp() {
     check(keyboardMouse.Compose(controller).analogButtonsR2 == 200, "a controller trigger above the ramp is passed on");
     controller.analogButtonsR2 = 10;
     check(byteDistance(keyboardMouse.Compose(controller).analogButtonsR2, 77) <= 1, "a ramp above a controller trigger is passed on");
+    const auto l2 = static_cast<std::uint32_t>(Pad::PadButton::L2);
+    for (bool mouseFirst : {false, true}) {
+        for (bool sameBinding : {false, true}) {
+            Pad::KeyboardMouse input(configuration);
+            const auto send = [&](bool mouse, bool down, int ms) {
+                input.HandleEvent(mouse ? PadSimulation::ButtonEvent(SDL_BUTTON_X1, down) : KeyEvent(SDL_SCANCODE_R, down), start + std::chrono::milliseconds(ms));
+            };
+            input.Advance(start);
+            send(mouseFirst, true, 0);
+            input.Advance(start + std::chrono::milliseconds(100));
+            input.SetTriggerCapture(true);
+            check(input.Compose({}).analogButtonsL2 == 255, "capture did not receive the full trigger");
+            if (sameBinding) {
+                send(mouseFirst, false, 100);
+                input.SetTriggerCapture(true);
+            }
+            send(sameBinding ? mouseFirst : !mouseFirst, true, 125);
+            input.SetTriggerCapture(false);
+            const auto state = input.Compose({});
+            check(byteDistance(state.analogButtonsL2, sameBinding ? 191 : 0) <= 1, "captured pressure did not stay with its binding");
+            check(((state.buttons & l2) != 0) == sameBinding, "wrong trigger button at the press edge");
+            if (!sameBinding) {
+                input.Advance(start + std::chrono::milliseconds(225));
+                send(!mouseFirst, false, 225);
+                auto recaptured = input;
+                recaptured.Advance(start + std::chrono::milliseconds(325));
+                check(recaptured.Compose({}).analogButtonsL2 == 0, "released trigger did not return to zero");
+                recaptured.SetTriggerCapture(true);
+                recaptured.Advance(start + std::chrono::milliseconds(425));
+                const auto full = recaptured.Compose({});
+                check(full.analogButtonsL2 == 255 && (full.buttons & l2) != 0, "recapture did not rebuild full pressure");
+                recaptured.HandleEvent(mouseFirst ? KeyEvent(SDL_SCANCODE_R, true) : PadSimulation::ButtonEvent(SDL_BUTTON_X1, true), start + std::chrono::milliseconds(425));
+                recaptured.SetTriggerCapture(false);
+                const auto rebuilt = recaptured.Compose({});
+                check(rebuilt.analogButtonsL2 == 0 && (rebuilt.buttons & l2) == 0, "new trigger inherited rebuilt pressure");
+                input.SetTriggerCapture(true);
+                send(mouseFirst, false, 225);
+                input.SetTriggerCapture(true);
+                send(mouseFirst, true, 250);
+                input.SetTriggerCapture(false);
+                const auto again = input.Compose({});
+                check(again.analogButtonsL2 == 0 && (again.buttons & l2) == 0, "recapture handed the other binding's ramp back to the first");
+            }
+        }
+    }
 }
 
 void testMouseStickHandoff() {
