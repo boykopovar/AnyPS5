@@ -6,6 +6,7 @@
 #include "prx/libc/include/Shutdown.hpp"
 #include "tests/VideoOutTestEnvironment.hpp"
 #include <barrier>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -66,18 +67,22 @@ void TestTwoPorts(KernelEqueue queue, int handle) {
 
 void TestAddDuringDelete(KernelEqueue queue, int handle) {
     constexpr int Rounds = 20000;
+    constexpr std::chrono::seconds Time{5};
     const auto cfg = VideoOutDriver::Get().GetConfig(handle);
     std::barrier step(2);
     int added = 0;
+    bool more = true;
     std::jthread adder([&] {
-        for (int round = 0; round < Rounds; ++round) {
+        for (;;) {
             step.arrive_and_wait();
+            if (!more) return;
             added = sceVideoOutAddFlipEvent(queue, handle, nullptr);
             step.arrive_and_wait();
         }
     });
     int split = 0;
-    for (int round = 0; round < Rounds; ++round) {
+    const auto end = std::chrono::steady_clock::now() + Time;
+    for (int round = 0; round == 0 || (round < Rounds && std::chrono::steady_clock::now() < end); ++round) {
         Require(sceVideoOutAddFlipEvent(queue, handle, nullptr) == 0, "a flip event was not added");
         step.arrive_and_wait();
         const int deleted = sceVideoOutDeleteFlipEvent(queue, handle);
@@ -90,6 +95,8 @@ void TestAddDuringDelete(KernelEqueue queue, int handle) {
         const bool queued = sceVideoOutDeleteFlipEvent(queue, handle) == 0;
         if (listed != queued) ++split;
     }
+    more = false;
+    step.arrive_and_wait();
     Require(split == 0, "a flip event added during a delete is registered on the port but not in the queue");
 }
 

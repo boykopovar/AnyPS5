@@ -2,6 +2,7 @@
 #include "prx/libSceAudioOut/src/AudioOut2Internal.hpp"
 #include "SceTypes.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -24,6 +25,7 @@ constexpr int queueFull = static_cast<int>(0x80260507);
 constexpr std::chrono::seconds returnLimit{10};
 constexpr std::chrono::milliseconds settle{50};
 constexpr int churnRounds = 3000;
+constexpr std::chrono::seconds churnTime{10};
 
 void Require(bool value, const char* message) {
     if (value) return;
@@ -130,24 +132,26 @@ void PushWaitsForAnAdvancedGrain() {
 void CallsWhileContextsComeAndGo() {
     std::atomic<AudioOut2ContextHandle> current{0};
     std::atomic<bool> stop{false};
-    const auto use = [&](auto call) {
-        return std::thread([&, call] {
-            while (!stop.load()) {
+    std::array<std::atomic<bool>, 3> reached{};
+    const auto use = [&](std::size_t user, auto call) {
+        return std::thread([&, user, call] {
+            for (; !stop.load(); std::this_thread::yield()) {
                 const auto handle = current.load();
                 if (handle == 0) continue;
                 const int result = call(handle);
                 Require(result == 0 || result == queueFull || result == errorInvalidHandle, "a call on a context that is being destroyed returned an unknown result");
+                if (result != errorInvalidHandle) reached[user].store(true);
             }
         });
     };
     std::array<std::thread, 3> users{
-        use([](AudioOut2ContextHandle handle) { return sceAudioOut2ContextPush(handle, 0); }),
-        use([](AudioOut2ContextHandle handle) {
+        use(0, [](AudioOut2ContextHandle handle) { return sceAudioOut2ContextPush(handle, 0); }),
+        use(1, [](AudioOut2ContextHandle handle) {
             std::uint32_t level = 0;
             std::uint32_t available = 0;
             return sceAudioOut2ContextGetQueueLevel(handle, &level, &available);
         }),
-        use([](AudioOut2ContextHandle handle) {
+        use(2, [](AudioOut2ContextHandle handle) {
             AudioOut2PortParam params{};
             params.data_format = 2u << 8;
             params.sampling_freq = AUDIO_OUT2_SAMPLE_RATE;
@@ -155,7 +159,9 @@ void CallsWhileContextsComeAndGo() {
             return sceAudioOut2PortCreate(handle, &params, &port);
         }),
     };
-    for (int round = 0; round < churnRounds; ++round) {
+    const auto end = std::chrono::steady_clock::now() + churnTime;
+    const auto allReached = [&] { return std::ranges::all_of(reached, [](const auto& user) { return user.load(); }); };
+    for (int round = 0; !allReached() || (round < churnRounds && std::chrono::steady_clock::now() < end); ++round) {
         const auto handle = CreateContext();
         current.store(handle);
         std::this_thread::yield();

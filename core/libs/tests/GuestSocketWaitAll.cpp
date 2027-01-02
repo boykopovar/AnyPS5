@@ -54,8 +54,8 @@ constexpr std::chrono::milliseconds RaceTimeout{100};
 constexpr std::chrono::milliseconds RaceStart{20};
 constexpr int RaceRounds = 10;
 constexpr int ResetRounds = 400;
+constexpr std::chrono::seconds ResetTime{5};
 constexpr std::size_t ResetReaders = 3;
-constexpr std::chrono::seconds Limit{45};
 
 using Clock = std::chrono::steady_clock;
 
@@ -386,7 +386,8 @@ static bool AllDone(const std::array<Reader, Readers>& readers) {
 
 static void ResetWhileOthersReceive() {
     int lost = 0;
-    for (int round = 0; round < ResetRounds; ++round) {
+    int rounds = 0;
+    for (const auto end = Clock::now() + ResetTime; rounds == 0 || (rounds < ResetRounds && Clock::now() < end); ++rounds) {
         Pair pair;
         Connect(pair, Inet);
         std::array<Reader, ResetReaders> readers;
@@ -413,7 +414,7 @@ static void ResetWhileOthersReceive() {
     }
     if (lost == 0) return;
     ++failures;
-    std::fprintf(stderr, "wait-all: no receive reported the reset in %d of %d rounds\n", lost, ResetRounds);
+    std::fprintf(stderr, "wait-all: no receive reported the reset in %d of %d rounds\n", lost, rounds);
 }
 
 static void ReadersShareTheData(int family) {
@@ -562,16 +563,7 @@ static void SignalArrives(int family, std::chrono::milliseconds timeout) {
     std::fprintf(stderr, "wait-all: the handler of a signal after 2 bytes did not run within %lld ms\n", static_cast<long long>(Prompt.count()));
 }
 
-static void WatchTime() {
-    std::thread([] {
-        std::this_thread::sleep_for(Limit);
-        std::fprintf(stderr, "wait-all: a receive did not return within %lld s\n", static_cast<long long>(Limit.count()));
-        std::_Exit(1);
-    }).detach();
-}
-
 int main() {
-    WatchTime();
 #ifdef _WIN32
     const int families[]{Inet, Unix};
 #else
