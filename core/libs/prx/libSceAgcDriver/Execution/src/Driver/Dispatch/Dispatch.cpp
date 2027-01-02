@@ -225,6 +225,37 @@ void Driver::SetDispatchItemHook(void (*hook)(std::span<const Graphics::GuestMem
     dispatchItemHook.store(hook, std::memory_order_release);
 }
 
+std::uint64_t Driver::mixDispatchKey(std::uint64_t key, std::uint64_t value) {
+    return (key ^ value) * 0x100000001b3ull;
+}
+
+std::uint64_t Driver::dispatchKey(std::uint64_t address, std::uint32_t initiator, const std::array<std::uint32_t, 3>& partialThreads, std::span<const std::uint32_t> userData, const Registers& shader, bool windowSelects, bool splitWaveGroups, std::span<const std::uint32_t> liftedOffsets) {
+    std::uint64_t key = 0xcbf29ce484222325ull;
+    key = mixDispatchKey(key, address);
+    key = mixDispatchKey(key, initiator & 0x8000u);
+    for (const auto threads : partialThreads) key = mixDispatchKey(key, threads);
+    for (const auto word : userData) key = mixDispatchKey(key, word);
+    if (windowSelects) key = mixDispatchKey(key, 0x57534c43u);
+    if (splitWaveGroups) key = mixDispatchKey(key, 0x53504c49u);
+    if (!liftedOffsets.empty()) {
+        key = mixDispatchKey(key, 0x4c494654u);
+        for (const auto programCounter : liftedOffsets) key = mixDispatchKey(key, programCounter);
+    }
+    static const bool keyHygiene = std::getenv("APS5_NO_DISPATCH_KEY_HYGIENE") == nullptr;
+    if (keyHygiene) {
+        for (const auto offset : {0x207u, 0x208u, 0x209u, 0x212u, 0x213u, 0x228u}) {
+            const auto found = shader.find(offset);
+            key = mixDispatchKey(key, found == shader.end() ? (1ull << 32u) : found->second);
+        }
+    } else {
+        for (const auto& [offset, value] : shader) {
+            key = mixDispatchKey(key, offset);
+            key = mixDispatchKey(key, value);
+        }
+    }
+    return key;
+}
+
 bool Driver::pipelineDispatch() {
     return DispatchItemsEnabled();
 }
@@ -831,42 +862,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         ~ProbeScope() { if (active) ShaderRecompiler::SetDebugProbeActive(false); }
     } probeScope{probeThis};
     bool noDispatchCache = noDispatchCacheEnv || probeThis;
-    std::uint64_t key = 0xcbf29ce484222325ull;
-    std::uint64_t identity = 0xcbf29ce484222325ull;
-    const auto mix = [&](std::uint64_t value) {
-        key ^= value;
-        key *= 0x100000001b3ull;
-        identity ^= value;
-        identity *= 0x100000001b3ull;
-    };
-    const auto mixUser = [&](std::uint64_t value) {
-        key ^= value;
-        key *= 0x100000001b3ull;
-    };
-    mix(address);
-    mix(packet[4] & 0x8000u);
-    for (const auto threads : compute.partialThreads) mix(threads);
-    for (const auto word : userData) mixUser(word);
-    if (request.target.windowSelects) mix(0x57534c43u);
-    if (request.target.splitWaveGroups) mix(0x53504c49u);
-    if (!request.context.liftedOffsets.empty()) {
-        mix(0x4c494654u);
-        for (const auto programCounter : request.context.liftedOffsets) mix(programCounter);
-    }
-
-    static const bool keyHygiene = std::getenv("APS5_NO_DISPATCH_KEY_HYGIENE") == nullptr;
-    if (keyHygiene) {
-        for (const auto offset : {0x207u, 0x208u, 0x209u, 0x212u, 0x213u, 0x228u}) {
-            const auto found = queue.shader.find(offset);
-
-            mix(found == queue.shader.end() ? (1ull << 32u) : found->second);
-        }
-    } else {
-        for (const auto& [offset, value] : queue.shader) {
-            mix(offset);
-            mix(value);
-        }
-    }
+    std::uint64_t key = dispatchKey(address, packet[4], compute.partialThreads, userData, queue.shader, request.target.windowSelects, request.target.splitWaveGroups, request.context.liftedOffsets);
     std::shared_ptr<const ShaderRecompiler::RecompileResult> compiledResult;
 
     std::shared_ptr<DispatchVariant> keepVariant;
@@ -919,8 +915,9 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         previous.key = key;
     }
 
-    mix(reinterpret_cast<std::uintptr_t>(registeredShader.get()));
+    key = mixDispatchKey(key, reinterpret_cast<std::uintptr_t>(registeredShader.get()));
     const bool relocating = !noDispatchCache && !stampValidate() && dispatchRelocationEnabled();
+    const std::uint64_t identity = relocating ? mixDispatchKey(dispatchKey(address, packet[4], compute.partialThreads, {}, queue.shader, request.target.windowSelects, request.target.splitWaveGroups, request.context.liftedOffsets), reinterpret_cast<std::uintptr_t>(registeredShader.get())) : 0;
     if (relocating && !fromAhead) relocateDispatchEntry(identity, key, userData);
     if (fromAhead && key != ahead.key) {
         fromAhead = false;
