@@ -1,6 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/AspectFit.hpp"
 #include <algorithm>
-#include <cmath>
 #include <cstdlib>
 #include <limits>
 #include <stdexcept>
@@ -14,9 +13,9 @@ void require(bool condition, const char* reason) {
     if (!condition) throw std::runtime_error(std::string("AspectFit: ") + reason);
 }
 
-std::uint32_t roundToExtent(double value) {
-    require(value >= 0.0 && value <= static_cast<double>(std::numeric_limits<std::uint32_t>::max()), "computed extent is out of range");
-    return static_cast<std::uint32_t>(std::lround(value));
+std::uint32_t roundToExtent(std::uint64_t numerator, std::uint32_t denominator) {
+    require(numerator <= std::uint64_t{std::numeric_limits<std::uint32_t>::max()} * denominator, "computed extent is out of range");
+    return std::max<std::uint32_t>(1, static_cast<std::uint32_t>((numerator + denominator / 2) / denominator));
 }
 
 AspectFitRect centeredRect(AspectFitSize size, std::uint32_t destinationWidth, std::uint32_t destinationHeight) {
@@ -56,6 +55,7 @@ AspectFitRect ComputeOverlayPresentationRect(AspectFitSize overlaySize, AspectFi
         return ComputePresentationRect(aspect, overlaySize.width, overlaySize.height, destinationSize.width, destinationSize.height);
     }
     const auto main = ComputePresentationRect(aspect, mainSize.width, mainSize.height, destinationSize.width, destinationSize.height);
+    if (overlaySize.width != 0 && std::uint64_t{overlaySize.width} * mainSize.height == std::uint64_t{overlaySize.height} * mainSize.width) return main;
     auto overlay = ComputeContainRect_nid_postfix(overlaySize.width, overlaySize.height, main.width, main.height);
     overlay.x += main.x;
     overlay.y += main.y;
@@ -72,8 +72,13 @@ double ComputeContainScale_nid_postfix(std::uint32_t sourceWidth, std::uint32_t 
 }
 
 AspectFitSize ComputeContainSize_nid_postfix(std::uint32_t sourceWidth, std::uint32_t sourceHeight, std::uint32_t boundsWidth, std::uint32_t boundsHeight, bool allowUpscale) {
-    const auto scale = ComputeContainScale_nid_postfix(sourceWidth, sourceHeight, boundsWidth, boundsHeight, allowUpscale);
-    return AspectFitSize{std::max<std::uint32_t>(1, roundToExtent(sourceWidth * scale)), std::max<std::uint32_t>(1, roundToExtent(sourceHeight * scale))};
+    require(sourceWidth != 0 && sourceHeight != 0, "source extent must be non-zero");
+    require(boundsWidth != 0 && boundsHeight != 0, "bounds extent must be non-zero");
+    if (!allowUpscale && sourceWidth <= boundsWidth && sourceHeight <= boundsHeight) return {sourceWidth, sourceHeight};
+    const auto scaledHeight = std::uint64_t{boundsWidth} * sourceHeight;
+    const auto scaledWidth = std::uint64_t{boundsHeight} * sourceWidth;
+    if (scaledHeight <= scaledWidth) return {boundsWidth, roundToExtent(scaledHeight, sourceWidth)};
+    return {roundToExtent(scaledWidth, sourceHeight), boundsHeight};
 }
 
 AspectFitRect ComputeContainRect_nid_postfix(std::uint32_t sourceWidth, std::uint32_t sourceHeight, std::uint32_t destinationWidth, std::uint32_t destinationHeight) {
@@ -83,12 +88,12 @@ AspectFitRect ComputeContainRect_nid_postfix(std::uint32_t sourceWidth, std::uin
 
 std::uint32_t ComputeWidthForHeight_nid_postfix(std::uint32_t sourceWidth, std::uint32_t sourceHeight, std::uint32_t height) {
     require(sourceWidth != 0 && sourceHeight != 0, "source extent must be non-zero");
-    return std::max<std::uint32_t>(1, roundToExtent(static_cast<double>(height) * sourceWidth / sourceHeight));
+    return roundToExtent(std::uint64_t{height} * sourceWidth, sourceHeight);
 }
 
 std::uint32_t ComputeHeightForWidth_nid_postfix(std::uint32_t sourceWidth, std::uint32_t sourceHeight, std::uint32_t width) {
     require(sourceWidth != 0 && sourceHeight != 0, "source extent must be non-zero");
-    return std::max<std::uint32_t>(1, roundToExtent(static_cast<double>(width) * sourceHeight / sourceWidth));
+    return roundToExtent(std::uint64_t{width} * sourceHeight, sourceWidth);
 }
 
 bool PresentationStretches_nid_postfix() {

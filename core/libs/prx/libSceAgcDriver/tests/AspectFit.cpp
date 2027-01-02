@@ -86,6 +86,14 @@ int main() {
     expectSizeEq(AgcDriver::ComputeContainSize_nid_postfix(1, 10000, 10, 10, true), {1, 10}, "ComputeContainSize extreme: 1x10000 into 10x10");
     expectSizeEq(AgcDriver::ComputeContainSize_nid_postfix(100, 100, 101, 101, true), {101, 101}, "ComputeContainSize rounding: 100x100 into 101x101");
 
+    const AgcDriver::AspectFitSize layers[] = {{1280, 720}, {1920, 1080}, {2560, 1440}, {3840, 2160}};
+    for (const auto [width, height] : layers) {
+        expectRectEq(AgcDriver::ComputeContainRect_nid_postfix(width, height, 696, 522), {0, 65, 696, 392},
+                     "equal aspect layers round a half-pixel height up");
+        expectRectEq(AgcDriver::ComputeContainRect_nid_postfix(height, width, 522, 696), {65, 0, 392, 696},
+                     "equal aspect layers round a half-pixel width up");
+    }
+
     expectUintEq(AgcDriver::ComputeWidthForHeight_nid_postfix(100, 50, 100), 200, "ComputeWidthForHeight: 100x50 at height 100");
     expectUintEq(AgcDriver::ComputeWidthForHeight_nid_postfix(100, 100, 101), 101, "ComputeWidthForHeight: 100x100 at height 101");
     expectUintEq(AgcDriver::ComputeWidthForHeight_nid_postfix(3, 2, 5), 8, "ComputeWidthForHeight: 3x2 at height 5 (round 7.5->8)");
@@ -99,6 +107,17 @@ int main() {
     expectUintEq(AgcDriver::ComputeHeightForWidth_nid_postfix(100, 100, 1), 1, "ComputeHeightForWidth: 100x100 at width 1");
     expectUintEq(AgcDriver::ComputeHeightForWidth_nid_postfix(10000, 1, 1), 1, "ComputeHeightForWidth extreme: 10000x1 at width 1 -> min 1");
     expectUintEq(AgcDriver::ComputeHeightForWidth_nid_postfix(10000, 1, 10), 1, "ComputeHeightForWidth extreme: 10000x1 at width 10 -> min 1");
+
+#ifdef _WIN32
+    if (_putenv_s("ANYPS5_ASPECT", "native") != 0) return 1;
+#else
+    if (setenv("ANYPS5_ASPECT", "native", 1) != 0) return 1;
+#endif
+    expectRectEq(AgcDriver::ComputeOverlayPresentationRect({1280, 720}, {694, 522}, {1920, 1080}), {0, 66, 694, 390},
+                 "native overlay matches the main image after downscaling");
+    expectRectEq(AgcDriver::ComputeOverlayPresentationRect({640, 480}, {694, 522}, {1920, 1080}), {87, 66, 520, 390},
+                 "native overlay with a different aspect fits inside the main image");
+    expectThrow([] { AgcDriver::ComputeOverlayPresentationRect({0, 0}, {694, 522}, {1920, 1080}); }, "native accepted an empty overlay");
 
     const auto native = AgcDriver::SelectPresentationAspect("native");
     if (native != AgcDriver::PresentationAspect::Native) return 1;
