@@ -345,9 +345,16 @@ static std::int64_t NativeWrite(int fd, const void* buf, std::size_t n) {
 #ifdef __APPLE__
     const auto appending = File::LockAppendingTransfer(fd);
 #endif
-    const iovec whole{const_cast<void*>(buf), n};
-    const auto parts = File::TransferInParts(fd, &whole, 1, nullptr, true);
-    return parts == -2 ? ::write(fd, buf, n) : parts;
+    const auto write = [&]() -> std::int64_t {
+        const iovec whole{const_cast<void*>(buf), n};
+        const auto parts = File::TransferInParts(fd, &whole, 1, nullptr, true);
+        return parts == -2 ? ::write(fd, buf, n) : parts;
+    };
+#ifdef __APPLE__
+    return File::WriteLockedAppend(fd, appending.has_value(), write);
+#else
+    return write();
+#endif
 }
 static int NativeClose(int fd) { return ::close(fd); }
 static int NativeUnlink(const std::filesystem::path& p) {

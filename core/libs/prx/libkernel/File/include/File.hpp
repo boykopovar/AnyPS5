@@ -11,6 +11,7 @@
 #include <optional>
 #ifndef _WIN32
 #include <sys/uio.h>
+#include <unistd.h>
 #endif
 
 #include "SceTypes.hpp"
@@ -108,6 +109,16 @@ inline std::size_t TransferPartBytes(std::size_t total, std::size_t done) {
 #elif defined(__APPLE__)
 std::int64_t WritevAtEnd(int descriptor, const iovec* iov, int iovcnt);
 [[nodiscard]] std::optional<PositionedTransferLock> LockAppendingTransfer(int descriptor);
+template <typename TWrite>
+std::int64_t WriteLockedAppend(int descriptor, bool appending, TWrite write) {
+    const off_t position = appending ? ::lseek(descriptor, 0, SEEK_CUR) : -1;
+    const std::int64_t result = write();
+    if (result >= 0 || position < 0) return result;
+    const int error = errno;
+    ::lseek(descriptor, position, SEEK_SET);
+    errno = error;
+    return result;
+}
 #endif
 #ifndef _WIN32
 std::int64_t TransferInParts(int descriptor, const iovec* iov, int iovcnt, const std::int64_t* offset, bool write);

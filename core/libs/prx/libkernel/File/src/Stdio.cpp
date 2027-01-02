@@ -2404,8 +2404,15 @@ static int64_t KernelWritev(int d, const KernelIovec* guestIov, int iovcnt) {
     if (iovcnt == 0) return EmptyIovecsResult(d, true, false);
     const auto appending = File::LockAppendingTransfer(d);
 #endif
-    const auto parts = File::TransferInParts(d, NativeIovecs(iov), iovcnt, nullptr, true);
-    const auto result = parts == -2 ? static_cast<std::int64_t>(::writev(d, NativeIovecs(iov), iovcnt)) : parts;
+    const auto write = [&] {
+        const auto parts = File::TransferInParts(d, NativeIovecs(iov), iovcnt, nullptr, true);
+        return parts == -2 ? static_cast<std::int64_t>(::writev(d, NativeIovecs(iov), iovcnt)) : parts;
+    };
+#ifdef __APPLE__
+    const auto result = File::WriteLockedAppend(d, appending.has_value(), write);
+#else
+    const auto result = write();
+#endif
     return result < 0 ? SceErrorFromErrno(errno) : result;
 }
 
