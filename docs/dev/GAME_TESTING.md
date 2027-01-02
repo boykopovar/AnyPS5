@@ -76,6 +76,8 @@ cmd /c '.\app.exe > run.log 2>&1'
   AnyPS5 shader cache versions under the same cache root. When checking that a run reuses a warm
   cache, launch the same build configuration that warmed it. Record the build configuration with
   the cache state so other testers can reproduce the result.
+  All configurations write the libraries to the same `build/core/libs/libs`, so build `libs` with
+  `--config <configuration>` again after switching before you copy them.
 
   Say in the report whether the caches were empty or warm. A first run that ends in device lost (`VK_ERROR_DEVICE_LOST`) or a GPU wait timeout while large pipelines are still being built, seen on AMD, often is the cache and not a regression: run again with the caches warm and report both runs.
 - **Power and display:** on a laptop, run on AC power; a run on battery can make a neutral change look like a regression. Note the display's refresh rate: a title that asks for 120 Hz output can stop at start on a 60 Hz display. Keep the display awake for long or unattended runs: a title started while it sleeps stops with `SDL_GetWindowDisplayIndex failed: Couldn't find any displays`.

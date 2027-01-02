@@ -146,17 +146,16 @@ endif()
 set(UNPATCHED_DIR ${CMAKE_CURRENT_BINARY_DIR}/libs/unpatched)
 set(PATCHED_DIR ${CMAKE_CURRENT_BINARY_DIR}/libs)
 set(IMPLIB_DIR ${PATCHED_DIR}/implib)
+include(${CMAKE_SOURCE_DIR}/cmake/PatchedRuntimeTargets.cmake)
 set(RELEASE_IMPLIBS "libc=$<TARGET_LINKER_FILE:libc>\n")
 
 set_target_properties(libc PROPERTIES
         PREFIX ""
         SUFFIX .prx
-        RUNTIME_OUTPUT_DIRECTORY ${UNPATCHED_DIR}
-        LIBRARY_OUTPUT_DIRECTORY ${UNPATCHED_DIR}
-        ARCHIVE_OUTPUT_DIRECTORY ${IMPLIB_DIR}
         BUILD_WITH_INSTALL_RPATH ON
         INSTALL_RPATH "${ANYPS5_PRX_RPATH}"
 )
+set_unpatched_library_directories(libc "${UNPATCHED_DIR}" "${IMPLIB_DIR}")
 
 set(LIBC_UNPATCHED ${UNPATCHED_DIR}/libc.prx)
 set(LIBC_PATCHED ${PATCHED_DIR}/libc.prx)
@@ -222,12 +221,10 @@ foreach(LIB_DIR ${LIBS_DIRS})
         set_target_properties(${LIB_NAME} PROPERTIES
                 PREFIX ""
                 SUFFIX .prx
-                RUNTIME_OUTPUT_DIRECTORY ${UNPATCHED_DIR}
-                LIBRARY_OUTPUT_DIRECTORY ${UNPATCHED_DIR}
-                ARCHIVE_OUTPUT_DIRECTORY ${IMPLIB_DIR}
                 BUILD_WITH_INSTALL_RPATH ON
                 INSTALL_RPATH "${ANYPS5_PRX_RPATH}"
         )
+        set_unpatched_library_directories(${LIB_NAME} "${UNPATCHED_DIR}" "${IMPLIB_DIR}")
 
         set(UNPATCHED_FILE ${UNPATCHED_DIR}/${LIB_NAME}.prx)
         set(PATCHED_FILE ${PATCHED_DIR}/${LIB_NAME}.prx)
@@ -389,15 +386,10 @@ endif()
 
 include(prx/libSceFreeType/BuildInfo.cmake)
 
-include(${CMAKE_SOURCE_DIR}/cmake/PatchedRuntimeTargets.cmake)
 add_patched_runtime_targets(libs ${PATCHED_OUTPUTS})
 
 if(APS5_ENABLE_TRACY)
-    set_target_properties(TracyClient PROPERTIES
-            RUNTIME_OUTPUT_DIRECTORY ${UNPATCHED_DIR}
-            LIBRARY_OUTPUT_DIRECTORY ${UNPATCHED_DIR}
-            ARCHIVE_OUTPUT_DIRECTORY ${IMPLIB_DIR}
-    )
+    set_unpatched_library_directories(TracyClient "${UNPATCHED_DIR}" "${IMPLIB_DIR}")
     add_custom_target(libs_TracyClient
             COMMAND "${CMAKE_COMMAND}" -E make_directory "${PATCHED_DIR}"
             COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:TracyClient>" "${PATCHED_DIR}"
@@ -739,6 +731,13 @@ if(BUILD_TESTING)
             set_tests_properties(nid_patch_dependencies nid_patch_dependencies_helper PROPERTIES TIMEOUT 20)
             set_tests_properties(nid_patch_module_targets PROPERTIES TIMEOUT 30)
         endif()
+    endif()
+    if(CMAKE_GENERATOR MATCHES "^Ninja")
+        add_test(NAME patched_library_configurations COMMAND ${CMAKE_COMMAND}
+            "-DTEST_ROOT=${CMAKE_CURRENT_BINARY_DIR}/patched library configurations"
+            "-DNINJA=${CMAKE_MAKE_PROGRAM}" "-DCXX_COMPILER=${CMAKE_CXX_COMPILER}"
+            -P ${CMAKE_SOURCE_DIR}/cmake/tests/PatchedLibraryConfigurations.cmake)
+        set_tests_properties(patched_library_configurations PROPERTIES TIMEOUT 30)
     endif()
     add_test_executable(patched_libraries_tests tests/PatchedLibraries.cpp)
     add_dependencies(patched_libraries_tests libs)
