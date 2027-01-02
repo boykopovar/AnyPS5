@@ -2033,6 +2033,215 @@ static void ThrowSnapshotAllocationFailure() {
     throw std::bad_alloc();
 }
 
+static unsigned char* g_snapshotReusedObject = nullptr;
+static unsigned char* g_snapshotReusedReplacement = nullptr;
+static void* g_snapshotReusedMapping = nullptr;
+static int g_snapshotReusedCalls = 0;
+
+static void APS5_VABI MapReusedArenaForSnapshotPointer(void* object) {
+    ++g_snapshotReusedCalls;
+    std::free(object);
+    void* mapping = nullptr;
+    Require(sceKernelMapNamedFlexibleMemory(&mapping, 0x80000, 3, 0, "SnapshotReuseMapping") == 0);
+    Require(mapping != nullptr);
+    g_snapshotReusedMapping = mapping;
+    const auto address = reinterpret_cast<std::uintptr_t>(g_snapshotReusedObject);
+    const auto base = reinterpret_cast<std::uintptr_t>(mapping);
+    Require(address >= base && address - base <= 0x80000 - ObjectSize);
+    auto* replacement = static_cast<unsigned char*>(mapping) + (address - base);
+    g_snapshotReusedReplacement = replacement;
+    std::memset(replacement, 0x5a, ObjectSize);
+    WriteCount(replacement, 0, 1);
+}
+
+static std::uint64_t* g_snapshotReinitContext = nullptr;
+static int g_snapshotReinitCalls = 0;
+static int g_snapshotReinitStatus = -1;
+static char* g_snapshotOldStringBuffer = nullptr;
+static char* g_snapshotLiveStringBuffer = nullptr;
+static std::size_t g_snapshotReinitInuse = 0;
+static VectorHandleStorage g_snapshotReinitPointerStorage{};
+static VectorHandleStorage g_snapshotReinitStringStorage{};
+static unsigned char* g_snapshotReinitDummy = nullptr;
+
+static void APS5_VABI ReinitSameContextForSnapshotString(void* object) {
+    ++g_snapshotReinitCalls;
+    std::free(object);
+    alignas(8) unsigned char params[0x28];
+    std::memset(params, 0, sizeof(params));
+    _ZN3sce2Np9CppWebApi6Common10InitParamsC1Ev(params);
+    g_snapshotReinitStatus = _ZN3sce2Np9CppWebApi6Common10initializeERKNS2_10InitParamsERNS2_10LibContextE(
+        params, g_snapshotReinitContext);
+    if (g_snapshotReinitStatus != 0) return;
+
+    IntrusivePtr& ptrVec = *reinterpret_cast<IntrusivePtr*>(g_snapshotReinitPointerStorage.bytes);
+    _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_14SessionManager2V126RequestPlayerSessionPlayerEEEEC1EPNS2_10LibContextE(
+        &ptrVec, g_snapshotReinitContext);
+    g_snapshotReinitDummy = static_cast<unsigned char*>(std::calloc(1, ObjectSize));
+    Require(g_snapshotReinitDummy != nullptr);
+    WriteCount(g_snapshotReinitDummy, 0, 0);
+    IntrusivePtr dummyElement{g_snapshotReinitDummy, RecordFree, g_snapshotReinitContext};
+    Require(_ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_14SessionManager2V126RequestPlayerSessionPlayerEEEE8pushBackERKS8_(
+                &ptrVec, &dummyElement) == 0);
+
+    IntrusivePtr& strVec = *reinterpret_cast<IntrusivePtr*>(g_snapshotReinitStringStorage.bytes);
+    _ZN3sce2Np9CppWebApi6Common6VectorINS2_6StringEEC1EPNS2_10LibContextE(&strVec, g_snapshotReinitContext);
+    CommonString replacement{};
+    _ZN3sce2Np9CppWebApi6Common6StringC1Ev(&replacement);
+    Require(_ZN3sce2Np9CppWebApi6Common6String6appendEPKc(&replacement, "keep-me-alive-01234567") == 0);
+    Require(_ZN3sce2Np9CppWebApi6Common6VectorINS2_6StringEE8pushBackERKS4_(&strVec, &replacement) == 0);
+    _ZN3sce2Np9CppWebApi6Common6StringD1Ev(&replacement);
+
+    void* body = strVec.object;
+    void* elements = nullptr;
+    std::memcpy(&elements, static_cast<const unsigned char*>(body) + 0x38, sizeof(elements));
+    g_snapshotLiveStringBuffer = static_cast<const CommonString*>(elements)->buffer;
+    Require(g_snapshotLiveStringBuffer == g_snapshotOldStringBuffer);
+
+    MallocManagedSize stats{};
+    stats.size = sizeof(MallocManagedSize);
+    stats.version = 1;
+    Require(sceLibcMspaceMallocStats_nid_postfix(NpCppWebApiContextMspace(g_snapshotReinitContext), &stats) == 0);
+    g_snapshotReinitInuse = stats.currentInuseSize;
+}
+
+static void TestSnapshotSkipsArenaInternalPointerAfterReuse() {
+    alignas(8) unsigned char params[0x28];
+    std::memset(params, 0, sizeof(params));
+    _ZN3sce2Np9CppWebApi6Common10InitParamsC1Ev(params);
+    std::size_t baseline = 0;
+    Require(sceKernelAvailableFlexibleMemorySize(&baseline) == 0);
+    std::uint64_t context = 0;
+    _ZN3sce2Np9CppWebApi6Common10LibContextC1Ev(&context);
+    Require(_ZN3sce2Np9CppWebApi6Common10initializeERKNS2_10InitParamsERNS2_10LibContextE(params, &context) == 0);
+
+    VectorHandleStorage pointerStorage;
+    IntrusivePtr& pointerVector = *reinterpret_cast<IntrusivePtr*>(pointerStorage.bytes);
+    _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_14SessionManager2V126RequestPlayerSessionPlayerEEEEC1EPNS2_10LibContextE(
+        &pointerVector, &context);
+    auto* external = static_cast<unsigned char*>(std::calloc(1, ObjectSize));
+    Require(external != nullptr);
+    std::memset(external, 0x5a, ObjectSize);
+    WriteCount(external, 0, 0);
+    auto* internal = static_cast<unsigned char*>(NpCppWebApiContextAllocate(&context, ObjectSize));
+    Require(internal != nullptr);
+    std::memset(internal, 0x5a, ObjectSize);
+    WriteCount(internal, 0, 0);
+
+    g_snapshotReusedObject = internal;
+    g_snapshotReusedReplacement = nullptr;
+    g_snapshotReusedMapping = nullptr;
+    g_snapshotReusedCalls = 0;
+    deleterCalls = 0;
+    deletedObject = nullptr;
+    IntrusivePtr externalElement{external, MapReusedArenaForSnapshotPointer, &context};
+    IntrusivePtr internalElement{internal, RecordDelete, &context};
+    Require(_ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_14SessionManager2V126RequestPlayerSessionPlayerEEEE8pushBackERKS8_(
+                &pointerVector, &externalElement) == 0);
+    Require(_ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_14SessionManager2V126RequestPlayerSessionPlayerEEEE8pushBackERKS8_(
+                &pointerVector, &internalElement) == 0);
+    Require(ReadCount(external, 0) == 1 && ReadCount(internal, 0) == 1);
+
+    Require(_ZN3sce2Np9CppWebApi6Common9terminateERNS2_10LibContextE(&context) == 0);
+    Require(g_snapshotReusedCalls == 1 && g_snapshotReusedMapping != nullptr && g_snapshotReusedReplacement != nullptr);
+    Require(ReadCount(g_snapshotReusedReplacement, 0) == 1);
+    Require(deleterCalls == 0 && deletedObject == nullptr);
+    g_snapshotReusedReplacement = nullptr;
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(g_snapshotReusedMapping), 0x80000) == 0);
+    g_snapshotReusedMapping = nullptr;
+    g_snapshotReusedObject = nullptr;
+    std::size_t available = 0;
+    Require(sceKernelAvailableFlexibleMemorySize(&available) == 0 && available == baseline);
+
+    _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_14SessionManager2V126RequestPlayerSessionPlayerEEEED1Ev(&pointerVector);
+    Require(pointerVector.object == nullptr && pointerVector.deleter == nullptr);
+}
+
+static void TestSnapshotSkipsArenaInternalStringAfterReinit() {
+    alignas(8) unsigned char params[0x28];
+    std::memset(params, 0, sizeof(params));
+    _ZN3sce2Np9CppWebApi6Common10InitParamsC1Ev(params);
+    std::size_t baseline = 0;
+    Require(sceKernelAvailableFlexibleMemorySize(&baseline) == 0);
+    std::uint64_t context = 0;
+    _ZN3sce2Np9CppWebApi6Common10LibContextC1Ev(&context);
+    Require(_ZN3sce2Np9CppWebApi6Common10initializeERKNS2_10InitParamsERNS2_10LibContextE(params, &context) == 0);
+
+    VectorHandleStorage pointerStorage;
+    IntrusivePtr& pointerVector = *reinterpret_cast<IntrusivePtr*>(pointerStorage.bytes);
+    _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_14SessionManager2V126RequestPlayerSessionPlayerEEEEC1EPNS2_10LibContextE(
+        &pointerVector, &context);
+    auto* external = static_cast<unsigned char*>(std::calloc(1, ObjectSize));
+    Require(external != nullptr);
+    std::memset(external, 0x5a, ObjectSize);
+    WriteCount(external, 0, 0);
+    IntrusivePtr externalElement{external, ReinitSameContextForSnapshotString, &context};
+    Require(_ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_14SessionManager2V126RequestPlayerSessionPlayerEEEE8pushBackERKS8_(
+                &pointerVector, &externalElement) == 0);
+
+    VectorHandleStorage stringStorage;
+    IntrusivePtr& stringVector = *reinterpret_cast<IntrusivePtr*>(stringStorage.bytes);
+    _ZN3sce2Np9CppWebApi6Common6VectorINS2_6StringEEC1EPNS2_10LibContextE(&stringVector, &context);
+    CommonString text{};
+    _ZN3sce2Np9CppWebApi6Common6StringC1Ev(&text);
+    Require(_ZN3sce2Np9CppWebApi6Common6String6appendEPKc(&text, "reinit-snapshot-string") == 0);
+    Require(_ZN3sce2Np9CppWebApi6Common6VectorINS2_6StringEE8pushBackERKS4_(&stringVector, &text) == 0);
+
+    void* stringBody = stringVector.object;
+    Require(stringBody != nullptr);
+    void* stringElements = nullptr;
+    std::memcpy(&stringElements, static_cast<const unsigned char*>(stringBody) + 0x38, sizeof(stringElements));
+    Require(stringElements != nullptr);
+    auto* storedString = static_cast<const CommonString*>(stringElements);
+    char* const oldStringBuffer = storedString->buffer;
+    Require(oldStringBuffer != nullptr);
+
+    g_snapshotOldStringBuffer = oldStringBuffer;
+    g_snapshotLiveStringBuffer = nullptr;
+    g_snapshotReinitInuse = 0;
+    g_snapshotReinitDummy = nullptr;
+    std::memset(g_snapshotReinitPointerStorage.bytes, 0, sizeof(g_snapshotReinitPointerStorage.bytes));
+    std::memset(g_snapshotReinitStringStorage.bytes, 0, sizeof(g_snapshotReinitStringStorage.bytes));
+    g_snapshotReinitContext = &context;
+    g_snapshotReinitCalls = 0;
+    g_snapshotReinitStatus = -1;
+    Require(_ZN3sce2Np9CppWebApi6Common9terminateERNS2_10LibContextE(&context) == 0);
+    g_snapshotReinitContext = nullptr;
+    Require(g_snapshotReinitCalls == 1 && g_snapshotReinitStatus == 0 && context != 0);
+
+    MallocManagedSize stats{};
+    stats.size = sizeof(MallocManagedSize);
+    stats.version = 1;
+    Require(sceLibcMspaceMallocStats_nid_postfix(NpCppWebApiContextMspace(&context), &stats) == 0);
+    Require(stats.currentInuseSize == g_snapshotReinitInuse);
+    Require(std::strcmp(g_snapshotLiveStringBuffer, "keep-me-alive-01234567") == 0);
+    deleterCalls = 0;
+    deletedObject = nullptr;
+    deletedCount = -1;
+    Require(_ZN3sce2Np9CppWebApi6Common9terminateERNS2_10LibContextE(&context) == 0);
+    Require(deleterCalls == 1 && deletedObject == g_snapshotReinitDummy && deletedCount == 0);
+    std::size_t available = 0;
+    Require(sceKernelAvailableFlexibleMemorySize(&available) == 0 && available == baseline);
+
+    auto& reusedStringVector = *reinterpret_cast<IntrusivePtr*>(g_snapshotReinitStringStorage.bytes);
+    auto& reusedPointerVector = *reinterpret_cast<IntrusivePtr*>(g_snapshotReinitPointerStorage.bytes);
+    _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS2_6StringEEEED1Ev(&reusedStringVector);
+    _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_14SessionManager2V126RequestPlayerSessionPlayerEEEED1Ev(&reusedPointerVector);
+    _ZN3sce2Np9CppWebApi6Common12IntrusivePtrINS2_6VectorINS2_6StringEEEED1Ev(&stringVector);
+    _ZN3sce2Np9CppWebApi6Common6VectorINS2_12IntrusivePtrINS1_14SessionManager2V126RequestPlayerSessionPlayerEEEED1Ev(&pointerVector);
+    Require(reusedStringVector.object == nullptr && reusedStringVector.deleter == nullptr);
+    Require(reusedPointerVector.object == nullptr && reusedPointerVector.deleter == nullptr);
+    Require(stringVector.object == nullptr && stringVector.deleter == nullptr);
+    Require(pointerVector.object == nullptr && pointerVector.deleter == nullptr);
+    _ZN3sce2Np9CppWebApi6Common6StringD1Ev(&text);
+    g_snapshotOldStringBuffer = nullptr;
+    g_snapshotLiveStringBuffer = nullptr;
+    g_snapshotReinitDummy = nullptr;
+    deleterCalls = 0;
+    deletedObject = nullptr;
+    deletedCount = -1;
+}
+
 static void TestUnregisteredCopyInReusedMapping() {
     alignas(8) unsigned char params[0x28];
     std::memset(params, 0, sizeof(params));
@@ -3134,6 +3343,8 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::strcmp(argv[1], "arena-copy-invalid") == 0) { TestUnregisteredArenaCopyStaysInvalid(); return 0; }
     if (argc == 2 && std::strcmp(argv[1], "arena-copy-reused") == 0) { TestUnregisteredArenaCopyStaysInvalidAfterAddressReuse(); return 0; }
     if (argc == 2 && std::strcmp(argv[1], "snapshot-failure") == 0) { TestSnapshotFailureReleasesVectorElements(); return 0; }
+    if (argc == 2 && std::strcmp(argv[1], "snapshot-pointer-reuse") == 0) { TestSnapshotSkipsArenaInternalPointerAfterReuse(); return 0; }
+    if (argc == 2 && std::strcmp(argv[1], "snapshot-string-reinit") == 0) { TestSnapshotSkipsArenaInternalStringAfterReinit(); return 0; }
     if (argc == 2 && std::strcmp(argv[1], "reused-mapping") == 0) { TestReusedGuestMappingReleasesAdoptedObject(); return 0; }
     if (argc == 2 && std::strcmp(argv[1], "host-body") == 0) { TestHostBackedBodySurvivesSourceTerminate(); return 0; }
     if (argc == 2 && std::strcmp(argv[1], "arena-reuse") == 0) { TestArenaReuseKeepsOldVectorInvalid(); return 0; }
@@ -3304,6 +3515,8 @@ int main(int argc, char** argv) {
     TestUnregisteredArenaCopyStaysInvalid();
     TestUnregisteredArenaCopyStaysInvalidAfterAddressReuse();
     TestSnapshotFailureReleasesVectorElements();
+    TestSnapshotSkipsArenaInternalPointerAfterReuse();
+    TestSnapshotSkipsArenaInternalStringAfterReinit();
     TestReusedGuestMappingReleasesAdoptedObject();
     TestHostBackedBodySurvivesSourceTerminate();
     TestArenaReuseKeepsOldVectorInvalid();
