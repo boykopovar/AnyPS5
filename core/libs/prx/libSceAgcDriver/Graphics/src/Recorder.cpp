@@ -4836,6 +4836,45 @@ void Recorder::KeepBytes(const void* owner, std::size_t bytes) {
     charged = bytes;
 }
 
+void Recorder::KeepBytesWithOutstanding(const void* owner, std::size_t bytes) {
+    if (owner == nullptr || bytes == 0) return;
+    ensureOpen();
+    if (inFlight.empty()) {
+        KeepBytes(owner, bytes);
+        return;
+    }
+    auto& previous = *inFlight.back();
+    const auto [standby, added] = previous.keptOwners.try_emplace(owner, 0);
+    const auto eachParked = [&](auto&& visit) {
+        for (auto* parked = previous.parked.get(); parked != nullptr; parked = parked->parked.get()) {
+            if (const auto found = parked->keptOwners.find(owner); found != parked->keptOwners.end()) visit(*parked, found->second);
+        }
+    };
+    bytes = std::max(bytes, standby->second);
+    eachParked([&](const Batch&, std::size_t charge) { bytes = std::max(bytes, charge); });
+    try {
+        open->outstandingKept.emplace_back(owner, previous.serial);
+        try {
+            KeepBytes(owner, bytes);
+        } catch (...) {
+            open->outstandingKept.pop_back();
+            throw;
+        }
+    } catch (...) {
+        if (added) previous.keptOwners.erase(standby);
+        throw;
+    }
+    previous.keptBytes -= standby->second;
+    inFlightKeptBytes -= standby->second;
+    standby->second = 0;
+    eachParked([&](Batch& parked, std::size_t& charge) {
+        parked.keptBytes -= charge;
+        previous.parkedBytes -= charge;
+        inFlightKeptBytes -= charge;
+        charge = 0;
+    });
+}
+
 void Recorder::CountRetainedBytes(const void* owner, std::size_t bytes) {
     GuestMemory::AssertGpuLockHeld("Recorder::CountRetainedBytes");
     if (owner == nullptr || bytes == 0) return;
@@ -4857,7 +4896,7 @@ void Recorder::CountRetainedBytes(const void* owner, std::size_t bytes) {
     }
 }
 
-void Recorder::ForgetKeptBytes(const void* owner) {
+void Recorder::ForgetKeptBytes(const void* owner) noexcept {
     GuestMemory::AssertGpuLockHeld("Recorder::ForgetKeptBytes");
     if (owner == nullptr) return;
     const auto forget = [&](Batch& batch) {
@@ -7585,6 +7624,19 @@ void Recorder::discard(std::unique_ptr<Batch> batch) noexcept {
         std::fprintf(stderr, "[samples] %zu occlusion samples folded by a discarded batch are lost: no capacity was reserved to restore them\n", batch->foldedSamples.size());
     }
     runDiscards(*batch);
+    for (const auto& [owner, serial] : batch->outstandingKept) {
+        const auto charged = batch->keptOwners.find(owner);
+        if (charged == batch->keptOwners.end() || charged->second == 0 || inFlight.empty() || inFlight.back()->serial != serial) continue;
+        auto& previous = *inFlight.back();
+        const auto standby = previous.keptOwners.find(owner);
+        if (standby == previous.keptOwners.end()) continue;
+        const auto bytes = std::exchange(charged->second, 0);
+        batch->keptBytes -= bytes;
+        if (bytes <= standby->second) continue;
+        previous.keptBytes += bytes - standby->second;
+        inFlightKeptBytes += bytes - standby->second;
+        standby->second = bytes;
+    }
     removeLabels(*batch);
     if (batch->completionLabelCount != 0) SubtractCount(completionLabels, batch->completionLabelCount);
     if (batch->completionStoreCount != 0) SubtractCount(completionStores, batch->completionStoreCount);
