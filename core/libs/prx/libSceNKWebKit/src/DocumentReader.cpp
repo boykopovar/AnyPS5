@@ -96,7 +96,7 @@ DocumentFindings DocumentReader::Read(std::span<const std::uint8_t> bytes, bool 
     const auto knownBefore = KnownEncoding().decodedAs;
     const auto text = decoder.Read(bytes, isComplete);
     if (hadDecided != decoder.HasDecided() || knownBefore != KnownEncoding().decodedAs) {
-        if (isMarkup) RequireEncoding(KnownEncoding(), settings, caller);
+        if (isMarkup && !bytes.empty()) RequireEncoding(KnownEncoding(), settings, caller);
         Dom::SetPageEncoding(*document, KnownNameOf(KnownEncoding().decodedAs));
     }
     if (!isMarkup && !text.empty()) parser->BeginPlainText();
