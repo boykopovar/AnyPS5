@@ -163,6 +163,49 @@ std::array<std::uint32_t, 8> Image(std::uint32_t texture) {
     return {static_cast<std::uint32_t>(address >> 8u), static_cast<std::uint32_t>(address >> 40u) | (format << 20u) | (3u << 30u), 7u, 0x90000facu, 0u, 0u, 0u, 0u};
 }
 
+alignas(256) constexpr std::array<std::uint32_t, 55> ChosenFirstLaneWave32{
+    0x2c1c0082u, 0x7e1e0280u, 0x7e140280u, 0xf42c0600u, 0xfa000000u, 0xf42c0800u, 0xfa000020u, 0xbf8c0000u,
+    0x36020081u, 0x7d8a0280u, 0x7e040220u, 0x02040418u, 0x7e060221u, 0x02060619u, 0x7e080222u, 0x0208081au,
+    0x7e0a0223u, 0x020a0a1bu, 0x7e0c0224u, 0x020c0c1cu, 0x7e0e0225u, 0x020e0e1du, 0x7e100226u, 0x0210101eu,
+    0x7e120227u, 0x0212121fu, 0xbea8037eu, 0xbeaa037eu, 0x7e100502u, 0x7e120503u, 0x7e140504u, 0x7e160505u,
+    0x7e180506u, 0x7e1a0507u, 0x7e1c0508u, 0x7e1e0509u, 0xbeae037eu, 0x7da40408u, 0x7da40609u, 0x7da4080au,
+    0x7da40a0bu, 0x7da40c0cu, 0x7da40e0du, 0x7da4100eu, 0x7da4120fu, 0xf0000f08u, 0x00020a0eu, 0x8a287e28u,
+    0x8a7e7e2eu, 0xbf89ffeau, 0xbefe032au, 0xbf8c0000u, 0xe0702000u, 0x80010a00u, 0xbf810000u,
+};
+
+alignas(256) constexpr std::array<std::uint32_t, 64> ChosenReadLaneWave32{
+    0x2c1c0082u, 0x7e1e0280u, 0x7e140280u, 0xf42c0600u, 0xfa000000u, 0xf42c0800u, 0xfa000020u, 0xbf8c0000u,
+    0x36020081u, 0x7d8a0280u, 0x7e040220u, 0x02040418u, 0x7e060221u, 0x02060619u, 0x7e080222u, 0x0208081au,
+    0x7e0a0223u, 0x020a0a1bu, 0x7e0c0224u, 0x020c0c1cu, 0x7e0e0225u, 0x020e0e1du, 0x7e100226u, 0x0210101eu,
+    0x7e120227u, 0x0212121fu, 0xbea8037eu, 0xbeaa037eu, 0xbeac1328u, 0xd7600008u, 0x00005902u, 0xd7600009u,
+    0x00005903u, 0xd760000au, 0x00005904u, 0xd760000bu, 0x00005905u, 0xd760000cu, 0x00005906u, 0xd760000du,
+    0x00005907u, 0xd760000eu, 0x00005908u, 0xd760000fu, 0x00005909u, 0xbeae037eu, 0x7da40408u, 0x7da40609u,
+    0x7da4080au, 0x7da40a0bu, 0x7da40c0cu, 0x7da40e0du, 0x7da4100eu, 0x7da4120fu, 0xf0000f08u, 0x00020a0eu,
+    0x8a287e28u, 0x8a7e7e2eu, 0xbf89ffe1u, 0xbefe032au, 0xbf8c0000u, 0xe0702000u, 0x80010a00u, 0xbf810000u,
+};
+
+alignas(256) constexpr std::array<std::uint32_t, 58> ChosenUnderExecWave32{
+    0x2c1c0082u, 0x7e1e0280u, 0x7e140280u, 0xf42c0600u, 0xfa000000u, 0xf42c0800u, 0xfa000020u, 0xbf8c0000u,
+    0x36020081u, 0x7d8a0280u, 0xbeb23c6au, 0x7e040220u, 0x7e060221u, 0x7e080222u, 0x7e0a0223u, 0x7e0c0224u,
+    0x7e0e0225u, 0x7e100226u, 0x7e120227u, 0x897e327eu, 0x7e040218u, 0x7e060219u, 0x7e08021au, 0x7e0a021bu,
+    0x7e0c021cu, 0x7e0e021du, 0x7e10021eu, 0x7e12021fu, 0xbefe0332u, 0xbea8037eu, 0xbeaa037eu, 0x7e100502u,
+    0x7e120503u, 0x7e140504u, 0x7e160505u, 0x7e180506u, 0x7e1a0507u, 0x7e1c0508u, 0x7e1e0509u, 0xbeae037eu,
+    0x7da40408u, 0x7da40609u, 0x7da4080au, 0x7da40a0bu, 0x7da40c0cu, 0x7da40e0du, 0x7da4100eu, 0x7da4120fu,
+    0xf0000f08u, 0x00020a0eu, 0x8a287e28u, 0x8a7e7e2eu, 0xbf89ffeau, 0xbefe032au, 0xbf8c0000u, 0xe0702000u,
+    0x80010a00u, 0xbf810000u,
+};
+
+alignas(256) constexpr std::array<std::uint32_t, 64> ChosenReadLaneWave64{
+    0x2c1c0082u, 0x7e1e0280u, 0x7e140280u, 0xf42c0600u, 0xfa000000u, 0xf42c0800u, 0xfa000020u, 0xbf8c0000u,
+    0x36020081u, 0x7d8a0280u, 0x7e040220u, 0x02040418u, 0x7e060221u, 0x02060619u, 0x7e080222u, 0x0208081au,
+    0x7e0a0223u, 0x020a0a1bu, 0x7e0c0224u, 0x020c0c1cu, 0x7e0e0225u, 0x020e0e1du, 0x7e100226u, 0x0210101eu,
+    0x7e120227u, 0x0212121fu, 0xbea8047eu, 0xbeaa047eu, 0xbeac1428u, 0xd7600008u, 0x00005902u, 0xd7600009u,
+    0x00005903u, 0xd760000au, 0x00005904u, 0xd760000bu, 0x00005905u, 0xd760000cu, 0x00005906u, 0xd760000du,
+    0x00005907u, 0xd760000eu, 0x00005908u, 0xd760000fu, 0x00005909u, 0xbeae047eu, 0x7da40408u, 0x7da40609u,
+    0x7da4080au, 0x7da40a0bu, 0x7da40c0cu, 0x7da40e0du, 0x7da4100eu, 0x7da4120fu, 0xf0000f08u, 0x00020a0eu,
+    0x8aa87e28u, 0x8afe7e2eu, 0xbf89ffe1u, 0xbefe042au, 0xbf8c0000u, 0xe0702000u, 0x80010a00u, 0xbf810000u,
+};
+
 std::uint32_t TextureOf(std::uint32_t iteration, std::uint32_t key) {
     return key == Records - 1u - iteration ? Textures : (key + iteration) % Textures;
 }
@@ -299,6 +342,29 @@ void Run(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, s
             const auto actual = guest[iteration].output[lane];
             Require(actual == expected, what + ": iteration " + std::to_string(iteration) + " lane " + std::to_string(lane) + " read " + std::to_string(actual) + ", expected " + std::to_string(expected));
         }
+    }
+}
+
+void RunChosen(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, std::uint32_t wave, const std::string& what, bool nullChoice = false) {
+    for (std::uint32_t texture = 0u; texture < Textures; ++texture) {
+        for (std::uint32_t x = 0u; x < textures[texture].size(); ++x) textures[texture][x] = 0x1000u * (texture + 1u) + x;
+    }
+    auto& data = guest[0];
+    for (std::uint32_t key = 0u; key < Records; ++key) data.table[key] = Image(key % Textures);
+    if (nullChoice) data.table[1] = {};
+    data.output.fill(0xdeadbeefu);
+    const auto lanes = wave == 64u ? 64u : std::min(32u, device.Target().subgroupSize);
+    const auto userData = UserData(data, lanes);
+    const std::array regions{MemoryRegion{reinterpret_cast<std::uintptr_t>(&data), std::as_bytes(std::span(&data, 1u))}};
+    auto request = Request(device, code, wave, lanes, userData, regions);
+    request.useCache = false;
+    std::vector<RecompileResult> shaders;
+    shaders.push_back(Recompile(request));
+    const auto outcome = Dispatch(device, shaders);
+    Require(outcome.failure.empty() && outcome.Text().find("BDA access failed") == std::string::npos, what + " failed:\n" + outcome.Text());
+    for (std::uint32_t lane = 0u; lane < lanes; ++lane) {
+        const auto expected = lane % 2u == 0u ? textures[0][lane / 4u] : nullChoice ? 0u : textures[1][lane / 4u];
+        Require(data.output[lane] == expected, what + ": lane " + std::to_string(lane) + " read " + std::to_string(data.output[lane]) + ", expected " + std::to_string(expected));
     }
 }
 
@@ -448,6 +514,11 @@ int main(int argc, char** argv) {
         Run(*device, FirstLaneWave32, 32u, false, "wave32 waterfall picking lanes with v_readfirstlane");
         Run(*device, Compare64Wave32, 32u, false, "wave32 waterfall comparing the T# with v_cmpx_eq_u64");
         Run(*device, GuardedWave32, 32u, false, "wave32 waterfall behind a branch over the lanes inside the table");
+        RunChosen(*device, ChosenFirstLaneWave32, 32u, "wave32 waterfall over one of two T#s that each lane picks");
+        RunChosen(*device, ChosenFirstLaneWave32, 32u, "wave32 waterfall over a T# or a null T# that each lane picks", true);
+        RunChosen(*device, ChosenReadLaneWave32, 32u, "wave32 waterfall with v_readlane over one of two T#s that each lane picks");
+        RunChosen(*device, ChosenUnderExecWave32, 32u, "wave32 waterfall over one of two T#s written under EXEC");
+        RunChosen(*device, ChosenReadLaneWave64, 64u, "wave64 waterfall over one of two T#s that each lane picks");
         RunWithoutRecords(*device, {0u, 0u, 0u, 0u}, "a waterfall no lane enters over a null table V#");
         RunWithoutRecords(*device, Buffer(guest[0].table.data(), 0u, 0u), "a waterfall no lane enters over a table V# with stride 0 and no records");
         auto unchecked = Buffer(guest[0].table.data(), 32u, 0u);
