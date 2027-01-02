@@ -2540,12 +2540,27 @@ void VerifyLaneOrderedLdsAtomicsField() {
     }
 }
 
+void VerifyPointSpriteControlField() {
+    const ShaderRecompiler::RequestSerializer serializer;
+    ShaderRecompiler::RecompileRequest request{};
+    request.context.pixel = ShaderRecompiler::ShaderPixelStageInfo{};
+    const auto plain = serializer.Serialize(request);
+    Require(!serializer.Deserialize(plain).request.context.pixel->pointSpriteControl);
+    request.context.pixel->pointSpriteControl = 0x486au;
+    const auto encoded = serializer.Serialize(request);
+    Require(encoded != plain);
+    const auto replay = serializer.Deserialize(encoded);
+    Require(replay.request.context.pixel.has_value() && replay.request.context.pixel->pointSpriteControl == 0x486au);
+    Require(serializer.Serialize(replay.request) == encoded);
+}
+
 int main(int argc, char** argv) {
     VerifyGraphicsFields();
     VerifyRequestLayouts();
     VerifyOnChipTessellation();
     VerifyTargetOptionsField();
     VerifyLaneOrderedLdsAtomicsField();
+    VerifyPointSpriteControlField();
     if (argc == 2 && std::string_view(argv[1]) == "--layouts") return 0;
     VerifyGraphicsFieldsTarget();
     VerifyVersion74Tessellation();

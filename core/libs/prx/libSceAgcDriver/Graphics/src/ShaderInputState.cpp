@@ -109,10 +109,23 @@ ShaderRecompiler::ShaderComputeStageInfo DecodeComputeStageInfo(const Registers&
     };
 }
 
+std::uint32_t PointSpriteControl(std::uint32_t control, const ShaderRecompiler::ShaderPixelStageInfo& pixel) {
+    bool sprite = false;
+    for (std::uint32_t input = 0; control != 0u && input < pixel.interpolatorCount && input < pixel.interpolatorSettings.size(); ++input) {
+        const auto setting = pixel.interpolatorSettings[input];
+        if ((setting & 0x800000u) != 0u) throw std::runtime_error("AGC graphics: point sprite texture coordinates of a 16-bit input's second half (SPI_PS_INPUT_CNTL PT_SPRITE_TEX_ATTR1) are not implemented");
+        sprite = sprite || (setting & 0x20000u) != 0u;
+    }
+    return sprite ? control : 0u;
+}
+
 ShaderRecompiler::ShaderPixelStageInfo DefaultUnexportedInputs(ShaderRecompiler::ShaderPixelStageInfo pixel, std::span<const std::uint32_t> parameterExports) {
+    const auto select = [&](std::uint32_t component) { return (pixel.pointSpriteControl >> (2u + 3u * component)) & 0x7u; };
+    const bool spriteReplacesAll = (pixel.pointSpriteControl & 0x2u) != 0u && select(0) != 4u && select(1) != 4u && select(2) != 4u && select(3) != 4u;
     for (std::uint32_t input = 0; input < pixel.interpolatorCount && input < pixel.interpolatorSettings.size(); ++input) {
         auto& setting = pixel.interpolatorSettings[input];
         if ((setting & 0x20u) != 0u || std::ranges::find(parameterExports, setting & 0x1fu) != parameterExports.end()) continue;
+        if (spriteReplacesAll && (setting & 0x20000u) != 0u) continue;
         setting = (setting & ~0x700u) | 0x20u;
         if ((setting & 0x80000u) != 0u) setting = (setting & ~0x600000u) | 0x100000u;
     }

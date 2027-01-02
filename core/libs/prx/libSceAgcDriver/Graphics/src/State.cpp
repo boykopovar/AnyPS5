@@ -273,13 +273,13 @@ void decodePointSize(const QueueState& queue, State& result) {
     result.pointSize = static_cast<float>(size & 0xffffu) / 8.0f;
     result.pointSizeMin = static_cast<float>(limits & 0xffffu) / 8.0f;
     result.pointSizeMax = static_cast<float>(limits >> 16u) / 8.0f;
+}
+
+void decodePointSprite(const Registers& cx, State& result) {
     const auto interpolation = find(cx, 0x1b5);
     const auto inputs = find(cx, 0x1b6);
     if (interpolation == cx.end() || (interpolation->second & 2u) == 0 || inputs == cx.end()) return;
-    for (std::uint32_t input = 0; input < (inputs->second & 0x3fu); ++input) {
-        const auto control = find(cx, 0x191 + input);
-        Require(control == cx.end() || (control->second & 0x820000u) == 0, "point sprite texture coordinates (SPI_PS_INPUT_CNTL PT_SPRITE_TEX) are not implemented");
-    }
+    result.pointSpriteControl = interpolation->second & 0x7ffeu;
 }
 
 constexpr std::uint32_t DepthControlMask = ~0x007007f0u;
@@ -2055,6 +2055,7 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
     Require(std::popcount(read(cx, 0x207) & 0xffffu) <= 8, "more than eight clip and cull distances are unsupported");
     result.paClVsOutCntl = read(cx, 0x207);
     if (result.vertexPoints || (result.stages.mesh.has_value() && result.stages.mesh->outputPrimitiveSize == 1u)) decodePointSize(queue, result);
+    if (result.vertexPoints || (result.stages.mesh.has_value() && result.stages.mesh->outputPrimitiveSize == 1u) || (result.stages.tessellationGeometry.has_value() && result.stages.tessellationGeometry->outputPrimitiveSize == 1u)) decodePointSprite(cx, result);
     result.samples = decodeSamples(cx);
     Require(coveredCentroidSupported(queue), "COVERED_CENTROID_IS_CENTER with active or unspecified centroid inputs is not implemented");
     decodeSampleLocations(cx, result);
