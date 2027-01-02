@@ -88,6 +88,44 @@ void Begin(std::uint64_t interval = 1000) {
     Pad::ReadState();
 }
 
+void CheckMotionResume() {
+    PadInputState moving;
+    moving.hasMotion = true;
+    moving.gyro[1] = 1.0f;
+    for (int port : {2, 3}) {
+        Pad::SetConnected(port, false);
+        Pad::SetConnected(port, true);
+        Pad::ResetOrientation(port);
+        PadPublishInputForPort_nid_postfix(port, moving);
+    }
+    nowUs += 30000;
+    for (int port : {2, 3}) {
+        if (Pad::ReadState(port).orientation_y <= 0.0f) {
+            ++failures;
+            std::fprintf(stderr, "port %d did not rotate before motion was disabled\n", port);
+        }
+        Pad::SetMotionEnabled(port, false);
+    }
+    nowUs += 100000;
+    Pad::ReadState(3);
+    for (int port : {2, 3}) {
+        Pad::SetMotionEnabled(port, true);
+        const auto resumed = Pad::ReadState(port);
+        if (resumed.orientation_y != 0.0f || resumed.orientation_w != 1.0f || resumed.angular_velocity_y != 1.0f) {
+            ++failures;
+            std::fprintf(stderr, "port %d resumed with orientation y %f and gyro y %f\n", port, resumed.orientation_y, resumed.angular_velocity_y);
+        }
+    }
+    nowUs += 10000;
+    Pad::SetMotionEnabled(2, true);
+    const auto first = Pad::ReadState(2);
+    const auto second = Pad::ReadState(3);
+    if (first.orientation_y <= 0.0f || first.orientation_y != second.orientation_y) {
+        ++failures;
+        std::fprintf(stderr, "a repeated enable changed motion integration\n");
+    }
+}
+
 void CheckStaleMotionReplay(bool sameTime) {
     PadInputState idle;
     idle.sticks[0] = 180;
@@ -663,6 +701,7 @@ int main(int argc, char** argv) {
         else CheckScriptDialog();
         return failures == 0 ? 0 : 1;
     }
+    CheckMotionResume();
     CheckStaleMotionReplay(false);
     CheckStaleMotionReplay(true);
     CheckTiltCorrection();
