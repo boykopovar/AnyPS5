@@ -10,6 +10,7 @@
 
 #include "prx/libSceIcu/UnicodeStringSearch.hpp"
 #include "prx/libSceIcu/GuestUnicodeString.hpp"
+#include "prx/libSceIcu/include/LegacyExports.hpp"
 #include "prx/libSceIcu/Utf16Search.hpp"
 #include <algorithm>
 #include <cstdint>
@@ -28,6 +29,16 @@ extern "C" {
 
 std::int32_t APS5_VABI _ZNK6icu_6813UnicodeString11lastIndexOfEDs_nid_postfix(const Icu::UnicodeString* self, char16_t unit) {
     return Read(self, __func__).lastIndexOf(unit);
+}
+
+std::int32_t APS5_VABI _ZNK6icu_6813UnicodeString13doLastIndexOfEDsii_nid_postfix(const Icu::UnicodeString* self, char16_t value,
+    std::int32_t start, std::int32_t length) {
+    return Read(self, __func__).lastIndexOf(value, start, length);
+}
+
+std::int32_t APS5_VABI _ZNK6icu_6813UnicodeString13doLastIndexOfEiii_nid_postfix(const Icu::UnicodeString* self, std::int32_t value,
+    std::int32_t start, std::int32_t length) {
+    return Read(self, __func__).lastIndexOf(value, start, length);
 }
 
 std::int32_t APS5_VABI _ZNK6icu_6813UnicodeString11lastIndexOfEi_nid_postfix(const Icu::UnicodeString* self, std::int32_t codePoint) {
