@@ -21,7 +21,12 @@ uint32_t APS5_VABI sceAgcAcbCondExecGetSize(void) {
 }
 
 std::uint32_t* APS5_VABI sceAgcAcbWaitRegMem(CommandBuffer* buf, std::uint8_t size, std::uint8_t compareFunction, std::uint8_t cachePolicy, const volatile void* address, std::uint64_t reference, std::uint64_t mask, std::uint32_t pollCycles) {
+#ifdef APS5_AGC_VSH
+    GuestFault_nid_no_patch(__func__);
+    return nullptr;
+#else
     return Agc::Command::WriteWait(buf, true, size, compareFunction, 0, cachePolicy, address, reference, mask, pollCycles, __func__);
+#endif
 }
 
 std::uint64_t APS5_VABI sceAgcAcbWaitOnAddressGetSize(std::uint32_t size) {

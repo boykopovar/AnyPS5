@@ -85,10 +85,11 @@ void TestStop() {
         scene.LoadURL("slow");
         scene.RunUntil({"\ncommit"});
         scene.Take();
-        const auto events = scene.RunURL("a.html");
+        scene.LoadURL("a.html");
+        scene.RunUntil({"\nfinish"});
+        const auto events = scene.Take();
         RequirePart(events, stopped.substr(0, stopped.find('|')));
         RequirePart(events, "\nbroken WebKitErrorDomain 302 'Load request cancelled' slow | ");
-        if (events.find("\nfinish") == std::string::npos) scene.RunUntil({"\nfinish"});
         Require(TitleOf(scene) == "A");
     }
     {
@@ -391,10 +392,7 @@ void ServeInParts(const char* path, const std::string& first, const std::string&
     server->Serve(path, {{text.substr(0, text.size() - rest.size()), false, rest}});
 }
 
-void TestTreeWhileArriving() {
-    ServeInParts("tree", "<title>T</title><p id=first>one", " more<p id=second>two");
-    NetworkScene scene;
-    scene.LoadURL("tree");
+void ArriveAsOneTree(NetworkScene& scene) {
     scene.RunUntil({"\ncommit"});
     const auto* document = &DocumentOf(scene);
     const auto* first = ElementOf(scene, u"first");
@@ -406,6 +404,31 @@ void TestTreeWhileArriving() {
     Require(document == &DocumentOf(scene) && first == ElementOf(scene, u"first") && ElementOf(scene, u"second"));
     Require(!document->bParsing && document->readyState == NKWebKit::WebCoreAbi::ReadyStateComplete);
     RequireText(NKWebKit::EncodeUtf8(NKWebKit::Dom::UnitsOf(NKWebKit::Dom::TextContent(*first, false).impl)), "one more");
+}
+
+void TestTreeWhileArriving() {
+    const auto load = [](NetworkScene& scene) { scene.LoadURL("tree"); };
+    const auto reload = [](NetworkScene& scene) {
+        scene.RunURL("tree");
+        WKPageReload(scene.page);
+    };
+    const auto goBack = [](NetworkScene& scene) {
+        scene.RunURL("tree");
+        scene.RunURL("b.html");
+        WKPageTerminate(scene.page);
+        scene.Reload();
+        WKPageGoBack(scene.page);
+    };
+    using Start = void (*)(NetworkScene& scene);
+    for (const Start start : {Start(load), Start(reload), Start(goBack)}) {
+        const std::string first = "<title>T</title><p id=first>one", rest = " more<p id=second>two";
+        const auto text = PageOf(first + rest, "Content-Type: text/html; charset=utf-8\r\n").text;
+        const Reply inParts{text.substr(0, text.size() - rest.size()), false, rest};
+        server->Serve("tree", start == Start(load) ? std::deque<Reply>{inParts} : std::deque<Reply>{Reply{text}, inParts});
+        NetworkScene scene;
+        start(scene);
+        ArriveAsOneTree(scene);
+    }
 }
 
 void TestParsingAfterABreak() {

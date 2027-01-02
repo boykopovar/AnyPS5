@@ -151,6 +151,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <string_view>
 #include <utility>
 
 namespace NKWebKit {
@@ -183,14 +184,27 @@ WebCoreAbi::SessionCookieJar& CookiesOf(const Page& page) {
     return static_cast<WebsiteDataStore&>(*page.configuration->websiteDataStore).cookies;
 }
 
-std::vector<std::string> HeadersFor(const Page& page, const DocumentLoad& load, const WtfAbi::URL& url) {
-    std::vector<std::string> headers{"Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"};
-    if (!load.url.starts_with("https:")) headers.emplace_back("Upgrade-Insecure-Requests: 1");
+void AddReloadHeaders(RequestFields& fields) {
+    if (!fields.keptHeaders.empty() || !fields.reloadHeaders.empty()) return;
+    const auto isMissing = [&fields](std::string_view name) { return std::ranges::none_of(fields.cacheHeaders, [name](const std::string& header) { return header.starts_with(name); }); };
+    for (const auto* header : {"Pragma: no-cache", "Cache-Control: no-cache"}) {
+        if (isMissing(std::string_view(header).substr(0, std::string_view(header).find(' ')))) fields.reloadHeaders.emplace_back(header);
+    }
+}
+
+std::vector<std::string> HeadersFor(const Page& page, DocumentLoad& load, const WtfAbi::URL& url) {
+    auto headers = load.fields.cacheHeaders;
+    headers.emplace_back("Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
+    load.fields.asksForUpgrade = load.fields.asksForUpgrade || !load.url.starts_with("https:");
+    if (load.fields.asksForUpgrade) headers.emplace_back("Upgrade-Insecure-Requests: 1");
     const auto version = ProgramWebKitVersion();
     if (version == WebKitVersion::V610 && static_cast<const Preferences&>(*page.preferences).GetBool(u"DoNotTrackEnabled")) headers.emplace_back("DNT: 1");
     if (version == WebKitVersion::V616 && WebCoreAbi::IsPotentiallyTrustworthy(url))
         headers.insert(headers.end(), {"Sec-Fetch-Dest: document", "Sec-Fetch-Mode: navigate", "Sec-Fetch-Site: none"});
+    headers.insert(headers.end(), load.fields.keptHeaders.begin(), load.fields.keptHeaders.end());
     headers.push_back("User-Agent: " + load.userAgent);
+    if (version == WebKitVersion::V616 && load.type == LoadType::ReloadFromOrigin) AddReloadHeaders(load.fields);
+    headers.insert(headers.end(), load.fields.reloadHeaders.begin(), load.fields.reloadHeaders.end());
     if (const auto languages = PreferredLanguages_nid_no_patch(); !languages.empty()) headers.push_back("Accept-Language: " + languages);
     if (const auto cookies = CookieHeader(CookiesOf(page), url); !cookies.empty()) headers.push_back("Cookie: " + cookies);
     return headers;
@@ -344,6 +358,7 @@ void PageLoader::webPageReceiveRedirect(const Load& load, const std::string& add
     const bool isNewAddress = load->requestURL != target.text;
     const bool asksPolicy = load->redirects == 1 || isNewAddress;
     load->requestURL = target.text;
+    load->fields.firstPartyURL = target.text;
     load->source.url = target.url;
     load->isRedirecting = true;
     if (isNewAddress) post([address = target.text](PageLoader& loader) { loader.didChangeProvisionalURL(address); });
@@ -389,6 +404,7 @@ void PageLoader::webPageFinishTransfer(const Load& load, const std::optional<Loa
         load->content->Break();
         load->hasLostData = true;
         load->isStillParsing = true;
+        webPageRestorePageScaleFactor(*load);
         post(&PageLoader::didFinishProgress);
         post([load, reason = *error](PageLoader& loader) { loader.didFailLoad(load, reason); });
     } else {
@@ -409,6 +425,7 @@ void PageLoader::webPageCancelArrivingLoad() {
     load->content->Stop();
     post([load](PageLoader& loader) { loader.didFinishDocumentLoad(load); });
     post([](PageLoader& loader) { loader.setNetworkRequestsInProgress(false); });
+    webPageRestorePageScaleFactor(*load);
     post(&PageLoader::didFinishProgress);
     post([load](PageLoader& loader) { loader.didFailLoad(load, CancelledError()); });
 }
