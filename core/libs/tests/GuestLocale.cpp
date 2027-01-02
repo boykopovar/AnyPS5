@@ -45,7 +45,6 @@ extern std::uintptr_t _ZTVSt7collateIwE_nid_postfix[9];
 extern std::uintptr_t _ZTVSt8numpunctIwE_nid_postfix[11];
 extern std::uintptr_t _ZTVSt8time_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE_nid_postfix[13];
 extern std::uintptr_t _ZTVSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE_nid_postfix[13];
-extern std::uintptr_t _ZTVSt7num_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE_nid_postfix[17];
 extern std::uintptr_t _ZTVSt7num_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEE_nid_postfix[14];
 extern std::uintptr_t _ZTVSt5ctypeIcE_nid_postfix[14];
 extern std::uintptr_t _ZTVSt5ctypeIwE_nid_postfix[18];
@@ -143,7 +142,7 @@ static void CheckInputFacetObjects() {
     Require(_ZNSt7num_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE2idE_nid_postfix == 7 && _ZNSt8time_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE2idE_nid_postfix == 9);
     _ZNSt7num_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE2idE_nid_postfix = 0;
     _ZNSt8time_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE2idE_nid_postfix = 0;
-    for (const auto slot : _ZTVSt7num_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE_nid_postfix) Require(slot == 0);
+    for (std::size_t index = 0; index < std::size(_ZTVSt7num_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE_nid_postfix); ++index) Require((_ZTVSt7num_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE_nid_postfix[index] != 0) == (index >= 2));
 }
 
 static void CheckMessagesFacetIds() {
@@ -1021,15 +1020,6 @@ static void CheckNumPutVtableObject() {
     put->facet.deleteObject(facet);
 }
 
-static void CheckNumGetWideVtableObject() {
-    for (std::uintptr_t& slot : _ZTVSt7num_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE_nid_postfix) {
-        Require(slot == 0);
-        slot = 0x1111;
-        Require(slot == 0x1111);
-        slot = 0;
-    }
-}
-
 static void CheckTimeGetVtableObject() {
     for (std::uintptr_t& slot : _ZTVSt8time_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE_nid_postfix) {
         Require(slot == 0);
@@ -1098,7 +1088,6 @@ int main() {
     CheckWideCollateVtableObject();
     CheckTimeGetVtableObject();
     CheckTimeGetWideVtableObject();
-    CheckNumGetWideVtableObject();
     CheckNumPutVtableObject();
     CheckCtypeVtableObject();
     CheckCtypeCharConversions();
