@@ -5392,6 +5392,7 @@ bool ShaderResources::recordsEveryTexture() const {
 // ValidatedSurface); the last record of an object is the freshest.
 void ShaderResources::captureValidation(bool spaceReusable) {
     depthSerialSeen = 0;
+    contestedSerial = 0;
     if (!keepsTemplateRecords() && !(spaceReusable && !RuntimeSwitches::Set(RuntimeSwitch::NoSpaceReuseRecords))) {
         validatedTextures.clear();
         lookupLog().clear();
@@ -5618,7 +5619,6 @@ bool ShaderResources::fastRevalidate(std::uint64_t serialBefore, std::span<const
     }
     if (!pending.empty()) {
         if (!StorageTexture::ScanPending(pending)) return fail(FastFail::ClearedView);
-        if (only == nullptr) sharedViews = false;
         const auto refreshedOwner = [&](const PendingOverlap& owner) {
             return std::find_if(refreshed.begin(), refreshed.end(), [&](const PendingOverlap& entry) { return entry.element == owner.element && entry.storage == owner.storage; });
         };
@@ -5633,7 +5633,6 @@ bool ShaderResources::fastRevalidate(std::uint64_t serialBefore, std::span<const
             if (const auto entry = refreshedOwner(owners[k]); entry != refreshed.end() && (entry->storage || pending[k].found == pending[k].except || (pending[k].found == nullptr && entry->sourceEligible) || (entry->alias != nullptr && pending[k].found == entry->alias) || lookupAccepts(*entry))) {
                 if (BuildProfiled()) Revalidations().refreshedOverlaps.fetch_add(1, std::memory_order_relaxed);
                 accepted = true;
-                sharedViews = sharedViews || !owners[k].storage;
                 continue;
             }
             overlapping.push_back(owners[k]);
@@ -5669,8 +5668,30 @@ bool ShaderResources::variantWritesHold() const {
     return writeExtentsHold(variantWrites);
 }
 
-bool ShaderResources::sharedViewsHold() const {
-    return !sharedViews || std::none_of(validatedTextures.begin(), validatedTextures.end(), [](const auto& surface) { return surface.valid && surface.source != nullptr && surface.source->OlderThanPending(surface.resource.baseAddress, static_cast<std::size_t>(surface.bytes)); });
+bool ShaderResources::sharedViewsHold() {
+    if (const auto serial = StorageTexture::PendingSerial(); contestedSerial != serial) {
+        contestedViews.clear();
+        struct ContestedTag {};
+        auto& queries = ThreadScratch<std::vector<StorageTexture::PendingQuery>, ContestedTag>();
+        queries.clear();
+        for (std::size_t i = 0; i < validatedTextures.size(); ++i) {
+            const auto& surface = validatedTextures[i];
+            if (!surface.valid || surface.source == nullptr) continue;
+            queries.push_back({surface.resource.baseAddress, surface.resource.baseAddress + surface.bytes, surface.source, nullptr, false});
+            contestedViews.push_back(i);
+        }
+        if (!queries.empty()) StorageTexture::ScanPending(queries);
+        std::size_t kept = 0;
+        for (std::size_t k = 0; k < queries.size(); ++k) {
+            if (queries[k].overlaps) contestedViews[kept++] = contestedViews[k];
+        }
+        contestedViews.resize(kept);
+        contestedSerial = serial;
+    }
+    return std::none_of(contestedViews.begin(), contestedViews.end(), [&](std::size_t i) {
+        const auto& surface = validatedTextures[i];
+        return surface.source->OlderThanPending(surface.resource.baseAddress, static_cast<std::size_t>(surface.bytes));
+    });
 }
 
 bool ShaderResources::fastRevalidateEach() {
@@ -6292,6 +6313,7 @@ bool ShaderResources::reresolveElements(const std::vector<std::size_t>& elements
         countIndex(IndexRebound);
     }
     const auto& log = lookupLog();
+    contestedSerial = 0;
     for (const auto i : elements) {
         const auto found = std::find_if(log.rbegin(), log.rend(), [&](const LookupRecord& record) { return record.object == textures[i].get(); });
         if (found == log.rend() || found->clamped) {
@@ -6317,14 +6339,16 @@ ShaderResources::IndexOutcome ShaderResources::indexRevalidate(std::span<const C
         return result;
     };
     const auto fallback = [&] { return outcome(IndexOutcome::Fallback); };
-    if (!variantKeySpansHold() || !variantWritesHold() || !sharedViewsHold()) return fallback();
+    if (!variantKeySpansHold() || !variantWritesHold()) return fallback();
+    const bool pendingMoved = subscribedPendingSerial == 0 || subscribedPendingSerial != serialBefore;
+    if (!pendingMoved && !sharedViewsHold()) return fallback();
     if (depthSerialSeen != DepthSurfacesSerial()) return fallback();
     auto& subscription = *writeSubscription;
     for (const auto& [begin, end] : GuestMemory::SubscriptionSpans(subscription)) {
         if (!FlushDepthPlanes(begin, static_cast<std::size_t>(end - begin)).empty()) return fallback();
     }
     if (!GuestMemory::SweepSubscription(subscription)) return fallback();
-    if ((subscribedPendingSerial == 0 || subscribedPendingSerial != serialBefore) && !IndexBroken("pending")) {
+    if (pendingMoved && !IndexBroken("pending")) {
         thread_local std::vector<StorageTexture::PendingQuery>* regionsSlot = nullptr;
         auto& regions = ShaderRecompiler::ThreadOwned(regionsSlot);
         regions.clear();

@@ -11797,6 +11797,12 @@ public:
         Require(!AgcDriver::Graphics::ShaderResources::EpochProofs(), "an unchanged variant table never took the epoch exit");
     }
 
+    void Rebuild() { resources.emplace(context, shader); }
+
+    bool ViewsOnly(const AgcDriver::Graphics::StorageTexture* image) const {
+        return std::ranges::all_of(resources->SampledTextures(), [&](const auto& texture) { return texture->SharedStorageSource().get() == image; });
+    }
+
     std::pair<bool, bool> Prove() {
         const auto before = AgcDriver::Graphics::EpochProofCounts().resourceReuses.Sum();
         const bool current = resources->Revalidate(shader);
@@ -11932,6 +11938,45 @@ void imageTableVariantExitTests(std::string_view only) {
         Require(!table.Prove().second, "the epoch exit was taken over a newer image that starts below the texels");
     }
     Require(mock.live == 0, "the variant table under another image leaked Vulkan objects");
+    if (runs("write-orders") && GuestMemory::WriteWatched()) {
+        const VariantExitMemory both(VariantExitMemory::TexelGranules);
+        std::size_t taken = 0, refused = 0;
+        for (std::uint32_t seed = 1; seed <= 24; ++seed) {
+            VariantExitTable table(both);
+            const std::array images{&table.StoreBelow(both), &table.Store(0), &table.Store(1)};
+            table.Rebuild();
+            const StorageTexture* last = nullptr;
+            std::string order;
+            auto state = seed * 2654435761u;
+            for (std::uint32_t step = 0; step < 160; ++step) {
+                state ^= state << 13u;
+                state ^= state >> 17u;
+                state ^= state << 5u;
+                const auto pick = (state >> 8u) % 10u;
+                order += static_cast<char>('0' + pick);
+                if (pick < images.size()) {
+                    images[pick]->MarkDirty();
+                    last = images[pick];
+                } else if (pick == 3u) {
+                    GuestMemory::BumpCollectEpoch();
+                } else if (pick == 4u) {
+                    StorageTexture::BumpPendingSerial();
+                } else if (pick == 5u) {
+                    both.Remap(VariantExitMemory::KeyTail);
+                } else {
+                    const bool stale = last != nullptr && !table.ViewsOnly(last);
+                    const auto [current, exited] = table.Prove();
+                    Require(!stale || !exited, "the epoch exit was taken over a newer image, seed " + std::to_string(seed) + " order " + order);
+                    taken += exited;
+                    refused += stale;
+                    if (!current) table.Rebuild();
+                    if (!exited) last = nullptr;
+                }
+            }
+        }
+        Require(refused > 100u && (taken > 100u) == exits, "the write orders took the epoch exit " + std::to_string(taken) + " times and met " + std::to_string(refused) + " newer images");
+    }
+    Require(mock.live == 0, "the variant table's write orders leaked Vulkan objects");
     if (runs("stale-plane")) {
         VariantExitTable table(narrowOnly);
         DepthTarget target{tail, 0, {128, 128}, VK_FORMAT_D32_SFLOAT, 1.0f, 0};
