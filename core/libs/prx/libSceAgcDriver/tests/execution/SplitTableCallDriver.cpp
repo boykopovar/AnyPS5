@@ -73,7 +73,7 @@ constexpr std::size_t ShiftedCalleeOffset = 0x1f800;
 constexpr std::uint32_t FirstTargets = 40;
 constexpr std::uint32_t DisjointTargets = 60;
 
-enum class Mode { Loop, TwoSites, TwoSitesFar, TwoSitesScc, Wide, StraightOver, StraightAt, MisalignedCallee, LongCallees, TableSequence, ManyTargets, WrittenBefore, Async };
+enum class Mode { Loop, TwoSites, TwoSitesFar, TwoSitesScc, Wide, StraightOver, StraightAt, MisalignedCallee, LongCallees, TableSequence, ManyTargets, WrittenBefore, StoreBefore, Async };
 
 struct Callee {
     std::vector<std::uint32_t> code;
@@ -96,6 +96,24 @@ std::vector<std::uint32_t> LoopCaller(bool loops) {
     code.insert(code.end(), {0xbefe042au, 0xe0701000u, 0x80010102u});
     if (!loops) code.push_back(0xbf8a0000u);
     code.push_back(0xbf810000u);
+    return code;
+}
+
+std::vector<std::uint32_t> StoreBeforeCaller(bool wave32) {
+    const auto wide = wave32 ? 0u : 0x100u;
+    std::vector<std::uint32_t> code{
+        0x8f15860eu, 0xbe97030eu, 0x4a060015u, 0x34040682u, 0xe0301000u, 0x80000102u, 0xbf8c3f70u, 0xbeaa037eu + wide, 0xbe960380u,
+        0x36080087u, 0x36080817u, 0x4a080881u, 0x2c0a0085u, 0x4a080905u, 0x34160082u, 0xbefc03c1u,
+        0xe0301000u | Lanes * Groups * 4u, 0x80011502u, 0xbf8c3f70u, 0x7e620515u,
+        0xd7610014u, 0x00010004u, 0xd7610014u, 0x00010205u, 0xd7610014u, 0x00010406u, 0xd7610014u, 0x00010607u,
+        0x7e140281u, 0xe0c81000u | Lanes * Groups * 4u, 0x80010a02u, 0xd8340000u, 0x0000010bu,
+    };
+    const auto loop = static_cast<std::int32_t>(code.size());
+    code.insert(code.end(), {0xd7610014u, 0x00010a16u, 0x8f148416u, 0xf4080406u, 0xfa000270u, 0xbf8cc07fu, 0xf4280208u, 0x28000000u, 0xbf8cc07fu, 0xbe8e0308u, 0xbe8f0309u, 0xbe8e210eu, 0xd8000000u, 0x0000010bu, 0x80168116u, 0x7da20816u});
+    code.push_back(0xbf890000u | (static_cast<std::uint32_t>(loop - static_cast<std::int32_t>(code.size() + 1u)) & 0xffffu));
+    code.insert(code.end(), {0xbefe032au + wide, 0xd8d80000u, 0x0e00000bu, 0xbf8c0000u, 0x3a02030eu,
+        0xd760002cu, 0x00010114u, 0xd760002du, 0x00010314u, 0xd760002eu, 0x00010514u, 0xd760002fu, 0x00010714u, 0xd7600030u, 0x00010b14u,
+        0x4a020230u, 0x4a020231u, 0x4a020315u, 0xe0701000u, 0x800b0102u, 0xbf810000u});
     return code;
 }
 
@@ -136,6 +154,21 @@ std::uint32_t Expected(std::uint32_t input, std::uint32_t index, bool loops) {
     return value;
 }
 
+std::uint32_t ExpectedStoreBefore(std::uint32_t input, std::uint32_t index, std::uint32_t waveSize) {
+    const auto callsOf = [](std::uint32_t at) { return (at % Lanes & 7u & at / Lanes) + (at % Lanes >> 5u) + 1u; };
+    const auto calls = callsOf(index);
+    const auto first = index - index % waveSize;
+    std::uint32_t rounds = 0;
+    for (std::uint32_t lane = 0; lane < waveSize; ++lane) rounds = std::max(rounds, callsOf(first + lane));
+    auto value = input;
+    auto shared = input;
+    for (std::uint32_t call = 0; call < calls; ++call) {
+        value = Served(value, call);
+        shared += value;
+    }
+    return (value ^ shared) + rounds - 1u + 0x100u + first + 0x100u + index;
+}
+
 std::uint64_t Address(const void* data) { return static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(data)); }
 
 std::uint8_t* NewBlock(std::size_t bytes = BlockBytes) {
@@ -173,16 +206,16 @@ const std::vector<std::uint32_t>& Writer() {
     return code;
 }
 
-void AppendDispatch(std::vector<std::uint32_t>& packet, std::uint64_t code, const std::vector<std::uint32_t>& userData) {
+void AppendDispatch(std::vector<std::uint32_t>& packet, std::uint64_t code, const std::vector<std::uint32_t>& userData, std::uint32_t ldsGranules = 0u, bool wave32 = false) {
     SetRegister(packet, 0x20c, static_cast<std::uint32_t>(code >> 8u));
     SetRegister(packet, 0x20d, static_cast<std::uint32_t>(code >> 40u) & 0xffu);
     SetRegister(packet, 0x212, 13u);
     SetRegister(packet, 0x207, Lanes);
     SetRegister(packet, 0x208, 1u);
     SetRegister(packet, 0x209, 1u);
-    SetRegister(packet, 0x213, (static_cast<std::uint32_t>(userData.size()) << 1u) | (1u << 7u));
+    SetRegister(packet, 0x213, (static_cast<std::uint32_t>(userData.size()) << 1u) | (1u << 7u) | (ldsGranules << 15u));
     for (std::uint32_t i = 0; i < userData.size(); ++i) SetRegister(packet, 0x240 + i, userData[i]);
-    packet.insert(packet.end(), {0xc0000000u | (3u << 16u) | (DispatchDirect << 8u), Groups, 1u, 1u, 0x41u});
+    packet.insert(packet.end(), {0xc0000000u | (3u << 16u) | (DispatchDirect << 8u), Groups, 1u, 1u, wave32 ? 0x8041u : 0x41u});
 }
 
 void AppendWrite(std::vector<std::uint32_t>& packet, std::uint64_t address, std::uint64_t value) {
@@ -219,6 +252,10 @@ std::vector<std::vector<std::uint64_t>> TableStages(Mode mode, const std::array<
         case Mode::Wide:
             loopEntries(targets);
             returns(WideTargets - 3u);
+            break;
+        case Mode::StoreBefore:
+            loopEntries(targets);
+            returns(LinkedTargets);
             break;
         case Mode::StraightOver:
             entries.push_back(targets[0]);
@@ -488,6 +525,7 @@ int main(int argc, char** argv) {
         bool holdBackground = false;
         bool twoQueues = false;
         bool typedLoads = false;
+        bool wave32 = false;
         for (int index = 1; index < argc; ++index) {
             const std::string_view argument(argv[index]);
             if (argument == "--cpu-rounds") cpuRounds = true;
@@ -507,8 +545,10 @@ int main(int argc, char** argv) {
             else if (argument == "--table-sequence") mode = Mode::TableSequence;
             else if (argument == "--many-targets") mode = Mode::ManyTargets;
             else if (argument == "--written-before") mode = Mode::WrittenBefore;
+            else if (argument == "--store-before") mode = Mode::StoreBefore;
+            else if (argument == "--wave32") wave32 = true;
             else if (argument == "--async") mode = Mode::Async;
-            else throw std::runtime_error("usage: [--cpu-rounds] [--short-parts] [--typed-loads] [--two-sites | --two-sites-far | --two-sites-scc | --wide-table | --straight-over | --straight-at | --misaligned-callee | --long-callees | --table-sequence | --many-targets | --written-before | --async]");
+            else throw std::runtime_error("usage: [--cpu-rounds] [--short-parts] [--typed-loads] [--two-sites | --two-sites-far | --two-sites-scc | --wide-table | --straight-over | --straight-at | --misaligned-callee | --long-callees | --table-sequence | --many-targets | --written-before | --store-before [--wave32] | --async]");
         }
         const bool loops = mode != Mode::StraightOver && mode != Mode::StraightAt;
         setenv("APS5_SPLIT_TABLE_CALLS", "1", 1);
@@ -525,6 +565,10 @@ int main(int argc, char** argv) {
             const auto probe = OpenVulkanTestDevice();
             if (!probe) return VulkanTestSkipped;
             driver = probe->DriverId();
+            if (const auto lanes = probe->ComputeTarget(wave32 ? 32u : 64u).subgroupSize; mode == Mode::StoreBefore && lanes < 32u) {
+                std::printf("skipped, a continued call that skips stores or keeps LDS needs subgroup size 32 or more, device reports %u\n", lanes);
+                return VulkanTestSkipped;
+            }
         }
         if (twoQueues || sampledQueues) {
             if (sampledQueues) RunSampledQueues();
@@ -534,7 +578,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         auto* block = NewBlock();
-        const auto caller = mode == Mode::TwoSites ? TwoSiteCaller() : mode == Mode::TwoSitesFar ? TwoSiteFarCaller() : mode == Mode::TwoSitesScc ? TwoSiteSccCaller() : LoopCaller(loops);
+        const auto caller = mode == Mode::TwoSites ? TwoSiteCaller() : mode == Mode::TwoSitesFar ? TwoSiteFarCaller() : mode == Mode::TwoSitesScc ? TwoSiteSccCaller() : mode == Mode::StoreBefore ? StoreBeforeCaller(wave32) : LoopCaller(loops);
         const auto callerBytes = caller.size() * sizeof(std::uint32_t);
         auto* callerBlock = callerBytes > WriterOffset ? NewBlock((callerBytes + BlockBytes - 1u) / BlockBytes * BlockBytes) : block + CallerOffset;
         std::memcpy(callerBlock, caller.data(), callerBytes);
@@ -565,7 +609,8 @@ int main(int argc, char** argv) {
         const auto stages = TableStages(mode, targets, shifted, block);
         std::vector<std::uint32_t> userData(UserData, 0u);
         const auto inputDescriptor = BufferDescriptor(Address(input), Lanes * Groups * 4u);
-        const auto outputDescriptor = BufferDescriptor(Address(output), Lanes * Groups * 4u);
+        const auto outputDescriptor = BufferDescriptor(Address(output), Lanes * Groups * (mode == Mode::StoreBefore ? 8u : 4u));
+        for (std::uint32_t index = 0; mode == Mode::StoreBefore && index < Lanes * Groups; ++index) output[Lanes * Groups + index] = 0x100u + index;
         std::copy(inputDescriptor.begin(), inputDescriptor.end(), userData.begin());
         std::copy(outputDescriptor.begin(), outputDescriptor.end(), userData.begin() + 4);
         const auto userBlock = Address(block + UserBlockOffset);
@@ -614,7 +659,7 @@ int main(int argc, char** argv) {
             const auto batches = AgcDriver::Graphics::Recorder::SubmittedBatches();
             for (std::uint32_t attempt = 0;; ++attempt) {
                 const auto prepared = AgcDriver::DriverDetail::SplitTableCallPartsPrepared();
-                AppendDispatch(packet, Address(callerBlock), userData);
+                AppendDispatch(packet, Address(callerBlock), userData, mode == Mode::StoreBefore ? 1u : 0u, wave32);
                 Submit(packet);
                 Require(!held || !held->Expired(), "the active split dispatch waited for a background compile slot");
                 AgcDriver::GuestMemory::Read(Address(output), std::as_writable_bytes(std::span(output, Lanes * Groups)));
@@ -650,13 +695,20 @@ int main(int argc, char** argv) {
                 }
             }
             for (std::uint32_t index = 0; index < Lanes * Groups; ++index) {
-                const auto wanted = mode == Mode::TwoSites || mode == Mode::TwoSitesFar || mode == Mode::TwoSitesScc ? Served(Served(input[index], 0u), 1u) : Expected(input[index], index, loops);
+                const auto wanted = mode == Mode::TwoSites || mode == Mode::TwoSitesFar || mode == Mode::TwoSitesScc ? Served(Served(input[index], 0u), 1u) : mode == Mode::StoreBefore ? ExpectedStoreBefore(input[index], index, wave32 ? 32u : 64u) : Expected(input[index], index, loops);
                 if (output[index] != wanted) {
                     char text[192];
                     std::snprintf(text, sizeof(text), "split table call driver: table %zu of %zu: invocation %u holds 0x%08x, expected 0x%08x", stage + 1u, stages.size(), index, output[index], wanted);
                     throw std::runtime_error(text);
                 }
             }
+        }
+        if (mode == Mode::StoreBefore) {
+            const auto slices = AgcDriver::DriverDetail::SplitTableCallSlicesRun();
+            Require((slices > 1u) == (std::getenv("APS5_SPLIT_STATE_BYTES") != nullptr), "split table call driver: the dispatch ran in " + std::to_string(slices) + " slices");
+            const auto* counters = output + Lanes * Groups;
+            AgcDriver::GuestMemory::Read(Address(counters), std::as_writable_bytes(std::span(output + Lanes * Groups, Lanes * Groups)));
+            for (std::uint32_t index = 0; index < Lanes * Groups; ++index) Require(counters[index] == 0x101u + index, "split table call driver: the store before the loop of invocation " + std::to_string(index) + " left " + std::to_string(counters[index]) + ", expected " + std::to_string(0x101u + index));
         }
         if (asynchronous) {
             auto* writerOutput = reinterpret_cast<std::uint32_t*>(block + WriterOutputOffset);

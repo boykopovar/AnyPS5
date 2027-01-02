@@ -280,6 +280,197 @@ void CheckMergedTableCalls() {
     for (std::size_t callee = 0; callee < programs.callees.size(); ++callee) CheckSplitModule(RecompileSplit(*programs.callees[callee], userData, 0x750000u + callee * 0x1000u), "merged callee " + std::to_string(callee));
     CheckSplitModule(RecompileSplit(programs.resume, userData, 0x770000u), "merged resume");
 }
+
+void CheckKeptMemory() {
+    const std::vector<TableCallee> callees{{0x10000u, {0x4a020285u, 0xbe80200eu}}, {0x20000u, {0x4a0202c0u, 0xbe80200eu}}};
+    const auto caller = [](std::vector<std::uint32_t> before, std::vector<std::uint32_t> inside) {
+        std::vector<std::uint32_t> code{0xbe960380u, 0xbe97030eu};
+        code.insert(code.end(), before.begin(), before.end());
+        const auto loop = static_cast<std::int32_t>(code.size());
+        code.insert(code.end(), {0x8f148416u, 0xf4080406u, 0xfa000270u, 0xbf8cc07fu, 0xf4280208u, 0x28000000u, 0xbf8cc07fu, 0xbe8e0308u, 0xbe8f0309u, 0xbe8e210eu});
+        code.insert(code.end(), inside.begin(), inside.end());
+        code.insert(code.end(), {0x80168116u, 0x7da20816u});
+        code.push_back(0xbf890000u | (static_cast<std::uint32_t>(loop - static_cast<std::int32_t>(code.size() + 1u)) & 0xffffu));
+        code.insert(code.end(), {0xbeac0381u, 0xbf810000u});
+        return code;
+    };
+    const auto continues = [&](const std::vector<std::uint32_t>& code, std::string& refusal) -> std::optional<TableCallContinuation> {
+        const auto program = RdnaInstructionDecoder{}.Decode(code);
+        const auto calls = FindTableCalls(program, SwappcInfo{false, 0u, 14u, 64u});
+        Check(calls.size() == 1u, "the kept memory caller does not hold one table call");
+        return ContinueTableCall(program, calls[0], callees, 4u, refusal);
+    };
+    const auto runsOnce = [&](const std::vector<std::uint32_t>& code, const TableCallContinuation& continuation, std::uint32_t word) {
+        const auto program = RdnaInstructionDecoder{}.Decode(code);
+        const auto programs = BuildTableCallContinuation(program, FindTableCalls(program, SwappcInfo{false, 0u, 14u, 64u})[0], callees, continuation);
+        const auto holds = [&](const SplitTableCallProgram& part) { return std::ranges::find(part.code, word) != part.code.end(); };
+        return holds(programs.entry) && !holds(programs.resume) && std::ranges::none_of(programs.callees, [&](const auto& callee) { return holds(*callee); });
+    };
+    const auto saves = [](const TableCallContinuation& continuation, std::uint32_t reg) { return std::ranges::find(continuation.registers, reg) != continuation.registers.end(); };
+    const auto guards = [](const TableCallContinuation& continuation, std::uint32_t reg) { return std::ranges::find(continuation.guarded, reg) != continuation.guarded.end(); };
+    constexpr auto scalar = SplitStateAbi::ScalarBase;
+    const std::vector<std::uint32_t> ldsWrite{0xd8340000u, 0x0000010bu};
+    const std::vector<std::uint32_t> scratchStore{0xdc704004u, 0x007d010cu};
+    const std::vector<std::uint32_t> bufferStore{0xe0701000u, 0x80010102u};
+    const std::vector<std::uint32_t> bufferLoadToLds{0xe0310000u, 0x80010000u};
+    const auto stored = [&](std::vector<std::uint32_t> after) {
+        after.insert(after.begin(), bufferStore.begin(), bufferStore.end());
+        return caller(after, {});
+    };
+    std::string refusal;
+    const auto plain = continues(caller({}, {}), refusal);
+    Check(plain.has_value() && !plain->keepsMemory && plain->skipped.empty() && plain->guarded.empty(), "a caller without LDS, scratch or stores keeps memory, skips instructions or does not continue: " + refusal);
+    for (const auto& access : {ldsWrite, scratchStore, bufferLoadToLds}) {
+        const auto inside = continues(caller({}, access), refusal);
+        Check(inside.has_value() && inside->keepsMemory && inside->skipped.empty(), "a caller that accesses LDS or scratch in its loop does not keep it: " + refusal);
+        const auto before = continues(caller(access, {}), refusal);
+        Check(before.has_value() && before->keepsMemory && runsOnce(caller(access, {}), *before, access[0]), "an LDS or scratch access before the loop runs in more than the first round: " + refusal);
+    }
+    const auto store = continues(stored({}), refusal);
+    Check(store.has_value() && !store->keepsMemory && store->skipped == std::vector<std::uint32_t>{8u} && runsOnce(stored({}), *store, bufferStore[0]), "a store before the loop runs in more than the first round: " + refusal);
+    Check(!saves(*store, scalar + 44u), "a scalar written only after the loop is restored");
+    struct ScalarAccess {
+        std::string_view name;
+        std::vector<std::uint32_t> code;
+        std::uint32_t returned;
+    };
+    const std::vector<ScalarAccess> scalarAccesses{
+        {"s_store_dword s40, s[12:13]", {0xf4400a06u, 0xfa000000u}, 0u},
+        {"s_buffer_store_dword s40, s[4:7]", {0xf4600a02u, 0xfa000000u}, 0u},
+        {"s_buffer_store_dwordx2 s[40:41], s[4:7]", {0xf4640a02u, 0xfa000000u}, 0u},
+        {"s_atomic_add s40, s[12:13]", {0xf6080a06u, 0xfa000000u}, 0u},
+        {"s_atomic_add s40, s[12:13] glc", {0xf6090a06u, 0xfa000000u}, 1u},
+        {"s_buffer_atomic_add s40, s[4:7]", {0xf5080a02u, 0xfa000000u}, 0u},
+        {"s_buffer_atomic_add s40, s[4:7] glc", {0xf5090a02u, 0xfa000000u}, 1u},
+    };
+    for (const auto& access : scalarAccesses) {
+        const auto code = caller(access.code, {});
+        const auto once = continues(code, refusal);
+        Check(once.has_value() && runsOnce(code, *once, access.code[0]), std::string(access.name) + " before the loop runs in more than the first round: " + refusal);
+        Check(saves(*once, scalar + 40u) == (access.returned != 0u), std::string(access.name) + " before the loop: its result is not restored exactly when it returns one");
+    }
+    struct VectorWrite {
+        std::string_view name;
+        std::vector<std::uint32_t> code;
+        std::uint32_t reg;
+    };
+    const std::vector<VectorWrite> vectorWrites{
+        {"v_swap_b32 v3, v0", {0x7e06cb00u}, 0u},
+        {"v_swaprel_b32 v3, v0", {0x7e06d100u}, 0u},
+        {"v_mqsad_u32_u8 v[0:3], v[4:5], v6, v[8:11]", {0xd5750000u, 0x04220d04u}, 3u},
+    };
+    for (const auto& write : vectorWrites) {
+        auto before = ldsWrite;
+        before.insert(before.end(), write.code.begin(), write.code.end());
+        const auto restored = continues(caller(before, {}), refusal);
+        Check(restored.has_value() && saves(*restored, write.reg), std::string(write.name) + " before the loop: v" + std::to_string(write.reg) + " is not restored: " + refusal);
+    }
+    const auto execZero = continues(stored({0xbea803fcu}), refusal);
+    Check(execZero.has_value() && saves(*execZero, scalar + 40u), "a scalar read from src_execz is not restored: " + refusal);
+    const auto waits = continues(caller({0xe0c45000u, 0x80010102u, 0x7d8a0501u, 0xbf87fffcu, 0xbeaa0381u}, {}), refusal);
+    Check(!waits.has_value() && refusal.find("can depend on the result") != std::string::npos, "a loop that waits for a skipped atomic continues: " + refusal);
+    const auto nested = continues(caller({0x7d8a0501u, 0xbf87fffeu, 0xd8d80000u, 0x0300000bu, 0xbf85fffbu, 0xbeaa0381u}, {}), refusal);
+    Check(!nested.has_value() && refusal.find("can depend on the result") != std::string::npos, "an inner loop before an LDS read of its outer loop continues: " + refusal);
+    Check(continues(stored({0x7d8a0501u, 0xbf87fffeu, 0xbeaa0381u}), refusal).has_value(), "a loop after a store that returns nothing does not continue: " + refusal);
+    const std::vector<std::uint32_t> vectorLoad{0xe0301000u, 0x80010102u};
+    const std::vector<std::uint32_t> waitsForLoad{0x7d8a0501u, 0xbf87fffeu, 0xbeaa0381u};
+    const auto joined = [](std::initializer_list<std::vector<std::uint32_t>> pieces) {
+        std::vector<std::uint32_t> code;
+        for (const auto& piece : pieces) code.insert(code.end(), piece.begin(), piece.end());
+        return code;
+    };
+    const auto reread = continues(caller(joined({vectorLoad, bufferStore, waitsForLoad}), {}), refusal);
+    Check(!reread.has_value() && refusal.find("read again after a store or atomic") != std::string::npos, "a loop that waits for a load which a skipped store can change continues: " + refusal);
+    const auto loadedLast = continues(caller(joined({bufferStore, vectorLoad, waitsForLoad}), {}), refusal);
+    Check(loadedLast.has_value(), "a loop that waits for a load after the last store does not continue: " + refusal);
+    const std::vector<std::uint32_t> scalarLoad{0xf4200c82u, 0xfa000000u};
+    const auto witnesses = [&](const std::optional<TableCallContinuation>& continuation, std::uint32_t programCounter) {
+        return continuation.has_value() && continuation->witnessed == std::vector<std::uint32_t>{programCounter} && guards(*continuation, scalar + continuation->witnessRegister) && !saves(*continuation, scalar + 50u);
+    };
+    const auto changed = continues(caller(joined({scalarLoad, bufferStore}), {}), refusal);
+    Check(witnesses(changed, 8u), "a scalar load that a store before the loop can change is not checked in later rounds: " + refusal);
+    const auto changedInside = continues(caller(scalarLoad, bufferStore), refusal);
+    Check(witnesses(changedInside, 8u), "a scalar load that a store in the loop can change is not checked in later rounds: " + refusal);
+    const auto unchanged = continues(caller(scalarLoad, {}), refusal);
+    Check(unchanged.has_value() && unchanged->witnessed.empty() && unchanged->witnessRegister == SplitStateAbi::NoWitness && unchanged->guarded.empty(), "a scalar load that nothing can change is checked in later rounds: " + refusal);
+    const std::vector<std::uint32_t> loadLate{0xe0301000u, 0x80010002u};
+    const std::vector<std::uint32_t> loadOther{0xe0301000u, 0x80010302u};
+    const std::vector<std::uint32_t> storeLate{bufferStore[0], bufferStore[1], 0x7e0e0300u};
+    const auto reloaded = continues(caller(loadLate, storeLate), refusal);
+    Check(reloaded.has_value() && saves(*reloaded, 0u), "a vector load that a store in the loop can change is not restored: " + refusal);
+    const auto reloadedKept = continues(caller(loadLate, joined({storeLate, ldsWrite})), refusal);
+    Check(reloadedKept.has_value() && reloadedKept->keepsMemory && saves(*reloadedKept, 0u), "a vector load that a store in a loop with LDS can change is not restored: " + refusal);
+    const auto unused = continues(caller(loadLate, bufferStore), refusal);
+    Check(unused.has_value() && !saves(*unused, 0u), "a vector load that nothing uses after the code before the loop is restored: " + refusal);
+    const auto steady = continues(caller(loadLate, {0x7e0e0300u}), refusal);
+    Check(steady.has_value() && !saves(*steady, 0u), "a vector load that nothing can change is restored: " + refusal);
+    const auto computed = continues(caller({0x7e000281u}, storeLate), refusal);
+    Check(computed.has_value() && !saves(*computed, 0u), "a vector that no load reaches is restored because the loop stores: " + refusal);
+    const auto derived = continues(caller(joined({loadOther, {0x4a000681u}}), storeLate), refusal);
+    Check(derived.has_value() && saves(*derived, 0u), "a vector computed from a load that a store in the loop can change is not restored: " + refusal);
+    const std::vector<std::uint32_t> readsScalar{0xbeab0328u};
+    const auto picked = continues(caller(joined({loadLate, {0x7e500500u, 0x81298128u}}), joined({storeLate, readsScalar})), refusal);
+    Check(picked.has_value() && guards(*picked, scalar + 40u) && !saves(*picked, scalar + 41u), "a scalar read from a vector load that a store in the loop can change is not compared: " + refusal);
+    const auto pickedLater = continues(caller(joined({loadLate, {0x7e520500u, 0x81288129u}}), joined({storeLate, readsScalar})), refusal);
+    Check(pickedLater.has_value() && guards(*pickedLater, scalar + 40u), "a scalar computed from a lane of a vector load that a store in the loop can change is not compared: " + refusal);
+    const auto masked = continues(caller(joined({loadLate, {0xd4c20028u, 0x00010100u}}), joined({storeLate, readsScalar})), refusal);
+    Check(masked.has_value() && saves(*masked, scalar + 40u) && !guards(*masked, scalar + 40u), "a lane mask computed from a vector load that a store in the loop can change is not restored: " + refusal);
+    const auto underMask = continues(caller(joined({loadOther, {0x7da40680u, 0x7e000281u}}), storeLate), refusal);
+    Check(underMask.has_value() && saves(*underMask, 0u), "a vector written under an execution mask from a vector load that a store in the loop can change is not restored: " + refusal);
+    const auto waitsInside = continues(caller(joined({vectorLoad, waitsForLoad}), joined({bufferStore, ldsWrite})), refusal);
+    Check(!waitsInside.has_value() && refusal.find("read again after a store or atomic") != std::string::npos, "a loop that waits for a load which a store in the loop around the call can change continues with LDS: " + refusal);
+    const auto waitsElsewhere = continues(caller(joined({loadOther, waitsForLoad}), joined({bufferStore, ldsWrite})), refusal);
+    Check(waitsElsewhere.has_value(), "a loop that does not depend on a load which a store can change does not continue: " + refusal);
+    Check(continues(caller(joined({vectorLoad, waitsForLoad}), bufferStore), refusal).has_value(), "a caller without LDS or scratch is refused for an earlier loop that waits for a load: " + refusal);
+    {
+        const auto code = caller(loadLate, {});
+        const auto program = RdnaInstructionDecoder{}.Decode(code);
+        const auto call = FindTableCalls(program, SwappcInfo{false, 0u, 14u, 64u})[0];
+        const std::vector<TableCallee> storing{{0x10000u, {storeLate[0], storeLate[1], storeLate[2], 0xbe80200eu}}, {0x20000u, {0x4a0202c0u, 0xbe80200eu}}};
+        const auto inCallee = ContinueTableCall(program, call, storing, 4u, refusal);
+        Check(inCallee.has_value() && saves(*inCallee, 0u), "a vector load that a store in a callee can change is not restored: " + refusal);
+        Check(ContinueTableCall(program, call, storing, 4u, refusal, 64u, 8u).has_value(), "a caller without LDS or scratch does not continue on narrow subgroups when a callee stores: " + refusal);
+    }
+    const auto ended = continues(caller(joined({scalarLoad, {0xbf068032u, 0xbf840001u, 0xbf810000u, 0xbf068080u, 0xbf850001u, 0xbf810000u}, bufferStore}), {}), refusal);
+    Check(ended.has_value() && ended->ended == std::vector<std::uint32_t>{24u}, "an end of the program before the loop does not stop a later round that reaches it: " + refusal);
+    {
+        const auto code = caller(scalarLoad, {});
+        const auto program = RdnaInstructionDecoder{}.Decode(code);
+        const auto call = FindTableCalls(program, SwappcInfo{false, 0u, 14u, 64u})[0];
+        const std::vector<TableCallee> storing{{0x10000u, {bufferStore[0], bufferStore[1], 0xbe80200eu}}, {0x20000u, {0x4a0202c0u, 0xbe80200eu}}};
+        Check(witnesses(ContinueTableCall(program, call, storing, 4u, refusal), 8u), "a scalar load that a store in a callee can change is not checked in later rounds: " + refusal);
+        Check(ContinueTableCall(program, call, callees, 4u, refusal, 64u, 8u).has_value(), "a caller without LDS, scratch or stores does not continue on narrow subgroups: " + refusal);
+    }
+    for (const auto& access : {ldsWrite, scratchStore, bufferStore}) {
+        const auto code = caller(access, {});
+        const auto program = RdnaInstructionDecoder{}.Decode(code);
+        const auto call = FindTableCalls(program, SwappcInfo{false, 0u, 14u, 64u})[0];
+        Check(!ContinueTableCall(program, call, callees, 4u, refusal, 64u, 16u).has_value() && refusal.find("host subgroup of 16") != std::string::npos, "a caller that keeps memory or skips a store continues on narrow subgroups: " + refusal);
+    }
+    const auto lane = continues(stored({0x7e500501u, 0xbea90328u, 0xbeaa0381u}), refusal);
+    Check(lane.has_value() && saves(*lane, scalar + 40u) && saves(*lane, scalar + 41u) && !saves(*lane, scalar + 42u) && lane->guarded.empty(), "the scalars a lane's value reaches are not the ones restored: " + refusal);
+    const auto spills = continues(caller({0xe0701000u, 0x80010102u, 0xd7610003u, 0x00010004u}, {0xd7610003u, 0x00010416u}), refusal);
+    Check(spills.has_value() && spills->lanes.size() == 1u && spills->lanes[0].reg == 3u && spills->lanes[0].lanes == 4u, "the lanes restored of a spill register are not the ones its loop writes: " + refusal);
+    const auto kept = continues(caller({0xe0701000u, 0x80010102u, 0xd7610003u, 0x00010004u}, {}), refusal);
+    Check(kept.has_value() && kept->lanes.empty() && !saves(*kept, 3u), "a spill register written only before the loop is restored: " + refusal);
+    const auto branched = continues(stored({0xbf880001u, 0xbeaa0381u, 0xbeab0381u}), refusal);
+    Check(branched.has_value() && guards(*branched, scalar + 42u) && !saves(*branched, scalar + 43u), "a scalar written under a branch on the execution mask is not guarded: " + refusal);
+    const auto rewritten = continues(stored({0x7e500501u, 0xbea80381u}), refusal);
+    Check(rewritten.has_value() && !saves(*rewritten, scalar + 40u), "a scalar written again after a lane's value is restored: " + refusal);
+    Check(!continues(stored({0xbf880001u, 0xbf810000u, 0xbeaa0381u, 0xbf850001u, 0xbf810000u}), refusal).has_value() && refusal.find("depends on vector data") != std::string::npos, "a repeated round can end before its loop: " + refusal);
+    Check(!continues(caller({}, {0xd8020000u, 0x0000010bu}), refusal).has_value() && refusal.find("GDS") != std::string::npos, "a caller that accesses GDS continues: " + refusal);
+    Check(!continues(caller({}, {0xbf8a0000u}), refusal).has_value() && refusal.find("s_barrier") != std::string::npos, "a caller with an s_barrier continues: " + refusal);
+    auto calleeLds = callees;
+    calleeLds[0].code.insert(calleeLds[0].code.begin(), ldsWrite.begin(), ldsWrite.end());
+    const auto words = caller({}, {});
+    const auto program = RdnaInstructionDecoder{}.Decode(words);
+    const auto calls = FindTableCalls(program, SwappcInfo{false, 0u, 14u, 64u});
+    Check(!ContinueTableCall(program, calls[0], calleeLds, 4u, refusal).has_value() && refusal.find("accesses LDS") != std::string::npos, "a callee that accesses LDS continues: " + refusal);
+    auto calleeScratch = callees;
+    calleeScratch[0].code.insert(calleeScratch[0].code.begin(), scratchStore.begin(), scratchStore.end());
+    const auto keeps = ContinueTableCall(program, calls[0], calleeScratch, 4u, refusal);
+    Check(keeps.has_value() && keeps->keepsMemory, "a callee's scratch is not kept: " + refusal);
+}
 }
 
 int main() {
@@ -289,6 +480,7 @@ int main() {
         CheckInterpolationAfterCallReadsM0();
         CheckLazyContinuationMatches();
         CheckMergedTableCalls();
+        CheckKeptMemory();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "split table call: %s\n", error.what());
         return 1;

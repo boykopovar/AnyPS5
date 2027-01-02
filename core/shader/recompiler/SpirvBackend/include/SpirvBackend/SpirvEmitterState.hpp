@@ -386,6 +386,7 @@ struct SpirvEmitterState {
     std::array<std::vector<std::uint32_t>, 2> vectorWindowSlots {};
     bool meshWindowBuffer = false;
     bool splitState = false;
+    std::uint32_t splitMemorySlot = 0;
     bool sharesReadSites = false;
     std::uint32_t splitStateVariable = 0;
     std::uint32_t meshWindowBufferVariable = 0;

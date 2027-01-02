@@ -385,6 +385,8 @@ std::uint32_t SplitTableCallTargetSlot(const SplitTableCallParts& parts);
 void NoteSplitTableCallPartBuilding(SplitTableCallParts& parts, std::optional<std::size_t> part);
 std::vector<std::size_t> SplitTableCallPartsToTryFirst(SplitTableCallParts& parts, std::span<const std::size_t> which);
 std::uint64_t SplitTableCallPartsPrepared();
+std::uint64_t SplitTableCallSlicesRun();
+void NoteSplitTableCallSlice();
 SplitTableCallPart CompileSplitTableCallPart(ShaderMemory& memory, SplitTableCallParts& parts, std::size_t part, const ShaderRecompiler::RecompileRequest& request, bool pausePreparation);
 std::vector<SplitTableCallPart> CompileSplitTableCallParts(std::span<ShaderMemory* const> memories, SplitTableCallParts& parts, std::span<const std::size_t> which, const ShaderRecompiler::RecompileRequest& request, bool pausePreparation);
 void ForEachSplitTableCallPart(std::size_t count, const std::function<void(std::size_t)>& work);

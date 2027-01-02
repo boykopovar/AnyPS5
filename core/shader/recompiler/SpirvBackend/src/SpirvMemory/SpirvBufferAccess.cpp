@@ -161,7 +161,7 @@ std::uint32_t LdsMemoryBarrierScope(const SpirvEmitterState& state) {
 
 void EmitLdsBufferBase(SpirvEmitterState& state) {
     EmitPixelFunctionLdsBase(state);
-    if (!LdsInDeviceMemory(state)) {
+    if (!LdsInDeviceMemory(state) || state.splitMemorySlot != 0u) {
         return;
     }
     if (state.ldsBufferVariable == 0u || state.numWorkgroupsVariable == 0u) {
@@ -302,7 +302,7 @@ MemoryResourceAccess PrepareMemoryResourceAccess(SpirvEmitterState& state, const
         access.length = state.gdsGuestLength;
         return access;
     case ResourceKind::Scratch:
-        if (ScratchPoolActive(state)) {
+        if (ScratchInBuffer(state)) {
             access.objectPointer = state.scratchPoolVariable;
             access.length = ConstantU32(state, state.program.Info().scratchDwords);
             return access;
@@ -388,7 +388,7 @@ std::uint32_t EmitMemoryElementPointer(SpirvEmitterState& state, const MemoryRes
     if (access.kind == ResourceKind::Lds && LdsInDeviceMemory(state)) {
         return EmitStorageBufferElementPointer(state, access, EmitAddU32(state, state.ldsBufferBase, index), TypeStorageBufferElementPointer(state));
     }
-    if (access.kind == ResourceKind::Scratch && ScratchPoolActive(state)) {
+    if (access.kind == ResourceKind::Scratch && ScratchInBuffer(state)) {
         return EmitScratchPoolElementPointer(state, index);
     }
     if (access.kind == ResourceKind::Lds || access.kind == ResourceKind::Scratch) {

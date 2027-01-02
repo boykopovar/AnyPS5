@@ -127,6 +127,9 @@ std::uint32_t LdsMemorySemantics(const SpirvEmitterState& state);
 std::uint32_t LdsMemoryBarrierScope(const SpirvEmitterState& state);
 void EmitLdsBufferBase(SpirvEmitterState& state);
 bool ScratchPoolActive(const SpirvEmitterState& state);
+bool ScratchInBuffer(const SpirvEmitterState& state);
+std::uint32_t SplitMemoryDwords(const SpirvEmitterState& state);
+void EmitSplitMemoryBases(SpirvEmitterState& state);
 std::uint32_t ScratchPoolSlotDwords(const SpirvEmitterState& state);
 void DefineScratchPool(SpirvEmitterState& state);
 void EmitScratchPoolAcquire(SpirvEmitterState& state);
@@ -302,7 +305,7 @@ std::uint32_t EmitValueIfElse(SpirvEmitterState& state, std::uint32_t condition,
 
 template<typename TFunction>
 std::uint32_t AtomicUpdateTyped(SpirvEmitterState& state, std::uint32_t pointer, ResourceKind kind, std::uint32_t type, TFunction&& function) {
-    if (kind == ResourceKind::Scratch && ScratchPoolActive(state)) {
+    if (kind == ResourceKind::Scratch && ScratchInBuffer(state)) {
         const auto previous = state.module.AllocateId();
         state.module.AddFunction(spv::OpLoad, type, previous, pointer);
         state.module.AddFunction(spv::OpStore, pointer, function(previous));

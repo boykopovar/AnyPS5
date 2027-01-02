@@ -357,6 +357,7 @@ void Driver::dispatchSplitTableCall(QueueState& queue, std::span<const std::uint
     for (const auto& part : parts) {
         if (part.result != nullptr && part.result->splitStateLanes != lanesPerGroup) throw fail("its parts disagree on the lanes of a workgroup");
     }
+    const auto memoryDwords = parts.front().result->splitMemoryDwords;
     static const std::uint32_t stateLanes = [] {
         const char* text = std::getenv("APS5_SPLIT_STATE_LANES");
         return text != nullptr ? static_cast<std::uint32_t>(std::strtoul(text, nullptr, 0)) : 1u << 21u;
@@ -369,7 +370,7 @@ void Driver::dispatchSplitTableCall(QueueState& queue, std::span<const std::uint
         const char* text = std::getenv("APS5_SPLIT_SLICES");
         return text != nullptr ? std::max<std::uint64_t>(std::strtoull(text, nullptr, 0), 1u) : 1u;
     }();
-    const auto stateSlots = SplitTableCallStateSlots(split);
+    const auto stateSlots = SplitTableCallStateSlots(split) + ShaderRecompiler::SplitStateAbi::MemorySlots(memoryDwords, lanesPerGroup);
     const auto groupsInRange = (localDevice->StorageBufferRangeLimit() / sizeof(std::uint32_t) - ShaderRecompiler::SplitStateAbi::HeaderDwords) / (static_cast<std::uint64_t>(stateSlots) * lanesPerGroup);
     const auto groupsInBudget = stateBytes / (static_cast<std::uint64_t>(stateSlots) * lanesPerGroup * sizeof(std::uint32_t));
     const auto groupsPerSlice = std::max<std::uint64_t>(std::min({groupsInRange, groupsInBudget, static_cast<std::uint64_t>(localDevice->WorkGroupCountLimit()[0])}), 1u);
@@ -402,6 +403,7 @@ void Driver::dispatchSplitTableCall(QueueState& queue, std::span<const std::uint
     std::optional<std::chrono::steady_clock::time_point> recordingSince;
     const auto run = [&](std::size_t part, std::uint64_t slice, bool readTargets, const GroupRuns* runs = nullptr, std::int32_t listed = -1, const std::vector<std::uint64_t>* select = nullptr, bool selectBegin = false) {
         const auto& compiled = *parts[part].result;
+        if (compiled.splitMemoryDwords != memoryDwords) throw fail("its parts disagree on the LDS and scratch of a workgroup");
         const auto* views = &parts[part].capture->snapshot.registeredImages;
         if (!recordingSince) recordingSince = std::chrono::steady_clock::now();
         try {
@@ -479,6 +481,7 @@ void Driver::dispatchSplitTableCall(QueueState& queue, std::span<const std::uint
     }();
     std::lock_guard splitLock(splitTableCallMutex);
     for (std::uint64_t slice = 0; slice < slices; ++slice) {
+        NoteSplitTableCallSlice();
         auto targets = run(0, slice, true);
         std::uint32_t gpuBatch = 4u;
         for (std::uint32_t round = 0; !targets.empty(); ++round) {

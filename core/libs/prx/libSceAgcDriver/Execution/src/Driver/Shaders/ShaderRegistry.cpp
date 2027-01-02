@@ -1599,7 +1599,7 @@ std::shared_ptr<SplitTableCallParts> SplitTableCallPartsFor(const ShaderRecompil
             if (!merged) return nullptr;
             auto decodedMerged = ShaderRecompiler::RdnaInstructionDecoder{}.Decode(merged->code);
             std::string continuationRefusal;
-            if (!whole && !ShaderRecompiler::ContinueTableCall(decodedMerged, merged->call, callees, vectorCount, continuationRefusal)) continue;
+            if (!whole && !ShaderRecompiler::ContinueTableCall(decodedMerged, merged->call, callees, vectorCount, continuationRefusal, request.context.waveSize, request.target.subgroupSize)) continue;
             std::fprintf(stderr, "[gpu] compute shader 0x%llx: %zu table call sites merged into one at pc 0x%x, selecting the site in s%u%s\n", static_cast<unsigned long long>(request.shader.codeAddress), site->calls.size(), merged->call.programCounter, merged->selector, whole ? ", the whole program after its first two instructions continued" : "");
             mergedCode = std::move(merged->code);
             mergedProgram = std::move(decodedMerged);
@@ -1624,7 +1624,7 @@ std::shared_ptr<SplitTableCallParts> SplitTableCallPartsFor(const ShaderRecompil
         parts->continuation = built.continuation;
     } else {
         std::string continuationRefusal;
-        const auto continuation = ShaderRecompiler::ContinueTableCall(program, call, callees, vectorCount, continuationRefusal);
+        const auto continuation = ShaderRecompiler::ContinueTableCall(program, call, callees, vectorCount, continuationRefusal, request.context.waveSize, request.target.subgroupSize);
         static std::mutex reportMutex;
         static std::set<std::array<std::uint64_t, 3>> reported;
         {
@@ -1695,6 +1695,16 @@ static std::atomic<std::uint64_t> splitTableCallPartsPrepared{0};
 
 std::uint64_t SplitTableCallPartsPrepared() {
     return splitTableCallPartsPrepared.load(std::memory_order_relaxed);
+}
+
+static std::atomic<std::uint64_t> splitTableCallSlicesRun{0};
+
+std::uint64_t SplitTableCallSlicesRun() {
+    return splitTableCallSlicesRun.load(std::memory_order_relaxed);
+}
+
+void NoteSplitTableCallSlice() {
+    splitTableCallSlicesRun.fetch_add(1, std::memory_order_relaxed);
 }
 
 std::uint32_t SplitTableCallTargetSlot(const SplitTableCallParts& parts) {
