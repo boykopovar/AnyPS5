@@ -2,7 +2,8 @@
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_GRAPHICS_INCLUDE_SLIMMUTEX_HPP
 
 #include <atomic>
-#include <thread>
+#include <cstdint>
+#include "prx/libSceAgcDriver/Execution/include/Mutex.hpp"
 #include "prx/libc/include/PreciseWait.hpp"
 
 namespace AgcDriver::Graphics {
@@ -14,23 +15,26 @@ public:
     SlimMutex& operator=(const SlimMutex&) = delete;
 
     void lock() {
-        for (unsigned spins = 0;;) {
-            if (!locked.exchange(true, std::memory_order_acquire)) return;
-            while (locked.load(std::memory_order_relaxed)) {
-                if (spins < 128) {
-                    ++spins;
-                    PreciseSpinPause();
-                } else {
-                    std::this_thread::yield();
-                }
-            }
+        if (try_lock()) return;
+        for (unsigned spins = 0; spins < 128; ++spins) {
+            PreciseSpinPause();
+            if (state.load(std::memory_order_relaxed) == Unlocked && try_lock()) return;
         }
+        while (state.exchange(Contended, std::memory_order_acquire) != Unlocked) WaitWhile(state, Contended);
     }
-    bool try_lock() { return !locked.load(std::memory_order_relaxed) && !locked.exchange(true, std::memory_order_acquire); }
-    void unlock() { locked.store(false, std::memory_order_release); }
+    bool try_lock() {
+        std::uint32_t expected = Unlocked;
+        return state.load(std::memory_order_relaxed) == Unlocked && state.compare_exchange_strong(expected, Locked, std::memory_order_acquire, std::memory_order_relaxed);
+    }
+    void unlock() {
+        if (state.exchange(Unlocked, std::memory_order_release) == Contended) WakeOne(state);
+    }
 
 private:
-    std::atomic<bool> locked{false};
+    static constexpr std::uint32_t Unlocked = 0;
+    static constexpr std::uint32_t Locked = 1;
+    static constexpr std::uint32_t Contended = 2;
+    std::atomic<std::uint32_t> state{Unlocked};
 };
 
 }
