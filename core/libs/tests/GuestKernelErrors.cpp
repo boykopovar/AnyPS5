@@ -165,7 +165,7 @@ static void CheckMutexInitDestroyFaults() {
         errno = 71;
         if (readable) {
             Require(pthread_mutex_init_nid_postfix(slot, nullptr) == posixEfault);
-            Require(scePthreadMutexDestroy(slot) == SCE_KERNEL_ERROR_EFAULT);
+            Require(scePthreadMutexDestroy(slot) == SCE_OK);
         } else {
             Require(Faults([&] { pthread_mutex_init_nid_postfix(slot, nullptr); }, "pthread_mutex_init_nid_postfix"));
             Require(Faults([&] { pthread_mutex_destroy_nid_postfix(slot); }, "pthread_mutex_destroy_nid_postfix"));

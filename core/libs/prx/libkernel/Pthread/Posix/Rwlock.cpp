@@ -147,7 +147,8 @@ int APS5_VABI pthread_rwlock_trywrlock_nid_postfix(PthreadRwlock* rwlock) {
 }
 
 int APS5_VABI pthread_rwlock_unlock_nid_postfix(PthreadRwlock* rwlock) {
-    if (!initializeStatic(rwlock, __func__)) return PosixThread::GUEST_EFAULT;
+    if (!rwlock) GuestFault_nid_no_patch(__func__);
+    RwlockOperations::LoadSlot(rwlock, __func__);
     return toPosix(scePthreadRwlockUnlock(rwlock));
 }
 

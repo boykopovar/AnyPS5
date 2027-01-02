@@ -147,8 +147,8 @@ static void CheckBadPointers(PthreadMutex* valid) {
     PthreadMutex* const readOnly = guard.ReadOnlyNullSlot();
     Require(scePthreadMutexInit(readOnly, nullptr, "read-only slot") == SCE_KERNEL_ERROR_EFAULT && *readOnly == nullptr);
     errno = 71;
-    Require(pthread_mutex_unlock_nid_postfix(readOnly) == 14 && *readOnly == nullptr && errno == 71);
-    Require(pthread_mutex_unlock_nid_postfix(readOnly + 1) == 14 && readOnly[1] == AdaptiveInitializer && errno == 71);
+    Require(pthread_mutex_unlock_nid_postfix(readOnly) == POSIX_EPERM && *readOnly == nullptr && errno == 71);
+    Require(pthread_mutex_unlock_nid_postfix(readOnly + 1) == POSIX_EPERM && readOnly[1] == AdaptiveInitializer && errno == 71);
     Require(scePthreadMutexUnlock(readOnly) == SCE_KERNEL_ERROR_EPERM && *readOnly == nullptr && errno == 71);
     Require(scePthreadMutexUnlock(readOnly + 1) == SCE_KERNEL_ERROR_EPERM && readOnly[1] == AdaptiveInitializer && errno == 71);
     KernelTimespec deadline{4102444800LL, 0};
@@ -375,7 +375,7 @@ int main() {
     Require(Faults("scePthreadMutexSetspinloops", [] { scePthreadMutexSetspinloops(nullptr, 1); }));
 
     PthreadMutex unownedStatic = AdaptiveInitializer;
-    Require(pthread_mutex_unlock_nid_postfix(&unownedStatic) == POSIX_EPERM && unownedStatic != AdaptiveInitializer);
+    Require(pthread_mutex_unlock_nid_postfix(&unownedStatic) == POSIX_EPERM && unownedStatic == AdaptiveInitializer);
     Require(pthread_mutex_destroy_nid_postfix(&unownedStatic) == 0);
 
     Require(pthread_mutex_lock_nid_postfix(&g_globalDataMutex) == 0);

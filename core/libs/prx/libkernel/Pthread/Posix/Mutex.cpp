@@ -94,10 +94,6 @@ int APS5_VABI pthread_mutex_destroy_nid_postfix(PthreadMutex* mutex) {
     if (!mutex) GuestFault_nid_no_patch(__func__);
     PthreadMutex current = nullptr;
     _readOrFault(&current, mutex, sizeof(current), __func__);
-    if (_isStaticInitializer(current)) {
-        if (current && !GuestCopyOut_nid_no_patch(mutex, &(current = nullptr), sizeof(current))) return PosixThread::GUEST_EFAULT;
-        return 0;
-    }
     return PosixThread::ToErrno(scePthreadMutexDestroy(mutex));
 }
 
@@ -147,12 +143,7 @@ int APS5_VABI pthread_mutex_trylock_nid_postfix(PthreadMutex* mutex) {
 
 int APS5_VABI pthread_mutex_unlock_nid_postfix(PthreadMutex* mutex) {
     if (!mutex) GuestFault_nid_no_patch(__func__);
-    PthreadMutex probe = nullptr;
-    if (!MutexOperations::ProbeSlot(mutex, &probe)) return PosixThread::GUEST_EFAULT;
-    if (_isStaticInitializer(probe)) {
-        if (!GuestWritable_nid_no_patch(mutex, sizeof(*mutex))) return PosixThread::GUEST_EFAULT;
-        _initializeStatic(mutex, __func__);
-    }
+    if (!MutexOperations::ProbeSlot(mutex)) return PosixThread::GUEST_EFAULT;
     return PosixThread::ToErrno(MutexOperations::Unlock(mutex));
 }
 
