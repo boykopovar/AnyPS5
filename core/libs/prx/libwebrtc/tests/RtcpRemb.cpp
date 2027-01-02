@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 
 #ifdef _WIN32
@@ -355,6 +356,109 @@ void TestInaccessibleGuestPointersThrow() {
     Require(std::memcmp(&remb, &before, sizeof(remb)) == 0 && storage.As<std::uint32_t>()[1] == 8);
 }
 
+std::size_t fakeDerivedBlockLength = 0;
+
+std::size_t APS5_VABI DerivedBlockLength(const WebRtcRtcpRemb*) {
+    return fakeDerivedBlockLength;
+}
+
+struct MutatingFlush {
+    WebRtcRtcpRemb* remb;
+    std::uint32_t* begin;
+    std::size_t newCount;
+    int calls = 0;
+};
+
+void APS5_VABI MutatingSend(void* function, const std::uint8_t*, std::size_t) {
+    auto* state = static_cast<MutatingFlush*>(function);
+    ++state->calls;
+    state->remb->ssrcBegin = state->newCount ? state->begin : nullptr;
+    state->remb->ssrcEnd = state->newCount ? state->begin + state->newCount : nullptr;
+    state->remb->ssrcCapacityEnd = state->remb->ssrcEnd;
+}
+
+void TestCreateBoundsAndSsrcRange() {
+    std::vector<std::uint32_t> ssrcs(256, 0x01020304u);
+    WebRtcRtcpRemb remb = Constructed();
+    remb.ssrcBegin = ssrcs.data();
+    remb.ssrcEnd = ssrcs.data() + ssrcs.size();
+    remb.ssrcCapacityEnd = remb.ssrcEnd;
+    std::vector<std::uint8_t> buffer(20 + ssrcs.size() * 4, 0xee);
+    Sent sent;
+    std::size_t index = 0;
+    Require(ThrowsInvalidArgument([&] { Slot<Create>(remb, 3)(&remb, buffer.data(), &index, buffer.size(), &sent, &Send); }));
+    Require(index == 0 && sent.packets.empty() && buffer[0] == 0xee);
+
+    remb.ssrcBegin = nullptr;
+    remb.ssrcEnd = nullptr;
+    remb.ssrcCapacityEnd = nullptr;
+    std::vector<std::uint8_t> small(24, 0xee);
+    index = 25;
+    Require(ThrowsInvalidArgument([&] { Slot<Create>(remb, 3)(&remb, small.data(), &index, 20, &sent, &Send); }));
+    Require(index == 25 && sent.packets.empty() && small[0] == 0xee);
+    index = std::numeric_limits<std::size_t>::max() - 10;
+    Require(ThrowsInvalidArgument([&] { Slot<Create>(remb, 3)(&remb, small.data(), &index, 20, &sent, &Send); }));
+    Require(index == std::numeric_limits<std::size_t>::max() - 10 && sent.packets.empty() && small[0] == 0xee);
+
+    auto checkInvalidRange = [&](std::uint32_t* begin, std::uint32_t* end) {
+        remb.ssrcBegin = begin;
+        remb.ssrcEnd = end;
+        remb.ssrcCapacityEnd = end;
+        index = 0;
+        Require(ThrowsInvalidArgument([&] { Slot<BlockLength>(remb, 2)(&remb); }));
+        Require(ThrowsInvalidArgument([&] { Slot<Create>(remb, 3)(&remb, buffer.data(), &index, buffer.size(), &sent, &Send); }));
+        Require(index == 0 && sent.packets.empty());
+    };
+    checkInvalidRange(nullptr, ssrcs.data() + 1);
+    checkInvalidRange(ssrcs.data() + 1, nullptr);
+    checkInvalidRange(ssrcs.data() + 2, ssrcs.data() + 1);
+    checkInvalidRange(ssrcs.data(), reinterpret_cast<std::uint32_t*>(reinterpret_cast<std::uint8_t*>(ssrcs.data()) + 1));
+
+    WebRtcRtcpRemb derived = Constructed();
+    std::array<const void*, 4> derivedVtable {};
+    std::memcpy(derivedVtable.data(), derived.vtable, sizeof(derivedVtable));
+    derivedVtable[2] = reinterpret_cast<const void*>(&DerivedBlockLength);
+    derived.vtable = derivedVtable.data();
+    for (const std::size_t badLength : {std::size_t {0}, std::size_t {16}, std::size_t {21}, std::size_t {24}, std::size_t {262144}, std::size_t {262148}, std::numeric_limits<std::size_t>::max()}) {
+        fakeDerivedBlockLength = badLength;
+        index = 4;
+        Require(ThrowsInvalidArgument([&] { Slot<Create>(derived, 3)(&derived, small.data(), &index, small.size(), &sent, &Send); }));
+        Require(index == 4 && sent.packets.empty() && small[0] == 0xee);
+    }
+    derived.ssrcBegin = ssrcs.data();
+    derived.ssrcEnd = ssrcs.data() + 1;
+    derived.ssrcCapacityEnd = derived.ssrcEnd;
+    fakeDerivedBlockLength = 20;
+    index = 0;
+    Require(ThrowsInvalidArgument([&] { Slot<Create>(derived, 3)(&derived, small.data(), &index, small.size(), &sent, &Send); }));
+    Require(index == 0 && sent.packets.empty() && small[0] == 0xee);
+
+    WebRtcRtcpRemb mutating = Constructed();
+    mutating.ssrcBegin = ssrcs.data();
+    mutating.ssrcEnd = ssrcs.data() + 1;
+    mutating.ssrcCapacityEnd = mutating.ssrcEnd;
+    MutatingFlush clearState {&mutating, ssrcs.data(), 0};
+    index = 4;
+    Require(Slot<Create>(mutating, 3)(&mutating, small.data(), &index, small.size(), &clearState, &MutatingSend));
+    Require(clearState.calls == 1 && index == 20 && small[2] == 0 && small[3] == 4 && small[16] == 0);
+
+    mutating.ssrcBegin = ssrcs.data();
+    mutating.ssrcEnd = ssrcs.data() + 1;
+    mutating.ssrcCapacityEnd = mutating.ssrcEnd;
+    MutatingFlush growState {&mutating, ssrcs.data(), 2};
+    index = 4;
+    Require(!Slot<Create>(mutating, 3)(&mutating, small.data(), &index, small.size(), &growState, &MutatingSend));
+    Require(growState.calls == 1 && index == 0);
+
+    mutating.ssrcBegin = ssrcs.data();
+    mutating.ssrcEnd = ssrcs.data() + 1;
+    mutating.ssrcCapacityEnd = mutating.ssrcEnd;
+    MutatingFlush overflowState {&mutating, ssrcs.data(), 256};
+    index = 4;
+    Require(ThrowsInvalidArgument([&] { Slot<Create>(mutating, 3)(&mutating, small.data(), &index, small.size(), &overflowState, &MutatingSend); }));
+    Require(overflowState.calls == 1 && index == 0);
+}
+
 void TestConstructorAndDestructorRejectInaccessibleObjects() {
     const int freed = frees;
     GuardedPages readOnly;
@@ -387,6 +491,7 @@ int main() {
         TestCreateRoundTrip();
         TestCreateBitrates();
         TestCreateFullBuffer();
+        TestCreateBoundsAndSsrcRange();
         TestDestructors();
         TestInaccessibleGuestPointersThrow();
         TestConstructorAndDestructorRejectInaccessibleObjects();
