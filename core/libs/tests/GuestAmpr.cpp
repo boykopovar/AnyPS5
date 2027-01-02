@@ -370,6 +370,34 @@ void TestFullBuffer() {
     ReleaseRecorderBuffer(reads);
 }
 
+void TestScatterReadsOnFullBuffer() {
+    std::array<std::uint8_t, 16> destination{};
+    Recorder full(32);
+    auto* buffer = &full.buffer;
+    auto* map = &full.gatherState;
+    auto* state = &full.scatterState;
+    Require(sceAmprAprCommandBufferReadFile(buffer, map, state, 1, destination.data(), 8, 0) == 0);
+    Require(sceAmprAprCommandBufferReadFileScatter(buffer, map, state, destination.data(), 8) == 0);
+    Require(sceAmprAprCommandBufferReadFileScatter(buffer, map, state, destination.data(), 8) == busy);
+    Require(sceAmprAprCommandBufferReadFileGather(buffer, map, state, 8, 0) == busy);
+    Require(sceAmprAprCommandBufferReadFileGatherScatter(buffer, map, state, destination.data(), 8, 0) == busy);
+    Require(full.Offset() == 32 && full.Commands() == 2);
+    Require(buffer->base == full.memory.data() && buffer->size == 32);
+
+    Recorder gathered(40);
+    Require(sceAmprAprCommandBufferReadFile(&gathered.buffer, &gathered.gatherState, &gathered.scatterState, 1, destination.data(), 8, 0) == 0);
+    Require(sceAmprAprCommandBufferReadFileGather(&gathered.buffer, &gathered.gatherState, &gathered.scatterState, 8, 0) == 0);
+    Require(sceAmprAprCommandBufferReadFile(&gathered.buffer, &gathered.gatherState, &gathered.scatterState, 1, destination.data(), 8, 0) == busy);
+    Require(gathered.Offset() == 28 && gathered.Commands() == 2 && gathered.buffer.base == gathered.memory.data());
+
+    Recorder encoded(40);
+    Require(sceAmprAprCommandBufferReadFile(&encoded.buffer, &encoded.gatherState, &encoded.scatterState, 1, destination.data(), 8, 0) == 0);
+    Require(sceAmprCommandBufferPushMarker(&encoded.buffer, "m") == 0);
+    Require(sceAmprAprCommandBufferReadFileScatter(&encoded.buffer, &encoded.gatherState, &encoded.scatterState, destination.data(), 8) == 0);
+    Require(encoded.Commands() == 3 && encoded.buffer.base != encoded.memory.data());
+    ReleaseRecorderBuffer(encoded);
+}
+
 void TestOffsetPastBuffer() {
     constexpr std::array<std::uint32_t, 3> invalidOffsets{33u, 64u, 0xffffffffu};
     for (const auto offset : invalidOffsets) {
@@ -3113,6 +3141,7 @@ int main() try {
     TestReadFileRejections();
     TestReadFileDescriptorOverlap();
     TestFullBuffer();
+    TestScatterReadsOnFullBuffer();
     TestOffsetPastBuffer();
     TestSubmission();
     TestWriteAddressCommand();

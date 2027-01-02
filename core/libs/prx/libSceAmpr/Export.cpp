@@ -219,7 +219,7 @@ static void* OriginalBufferBase(const Apr::CommandBufferObject* buffer, void* ba
     return base;
 }
 
-static int Append(Apr::CommandBufferObject* buffer, const void* command, uint32_t bytes, std::uint16_t clearFlags = 0) {
+static int Append(Apr::CommandBufferObject* buffer, const void* command, uint32_t bytes, std::uint16_t clearFlags = 0, std::uint16_t setFlags = Apr::HostEncoded) {
     Apr::CommandBufferObject local{};
     {
         const ErrnoGuard guard;
@@ -233,7 +233,7 @@ static int Append(Apr::CommandBufferObject* buffer, const void* command, uint32_
     if (!GuestCopyOut_nid_no_patch(local.base + local.offset, command, bytes)) return SCE_KERNEL_ERROR_EFAULT;
     local.offset += bytes;
     ++local.numCommands;
-    local.recording = static_cast<std::uint16_t>((local.recording | Apr::HostEncoded) & ~clearFlags);
+    local.recording = static_cast<std::uint16_t>((local.recording | setFlags) & ~clearFlags);
     auto* const rawBuffer = reinterpret_cast<std::uint8_t*>(buffer);
     if (!GuestCopyOut_nid_no_patch(rawBuffer + offsetof(Apr::CommandBufferObject, offset), &local.offset, sizeof(local.offset)) ||
         !GuestCopyOut_nid_no_patch(rawBuffer + offsetof(Apr::CommandBufferObject, numCommands), &local.numCommands, sizeof(local.numCommands)) ||
@@ -313,6 +313,11 @@ static int RequireRecordable(Apr::CommandBufferObject* buffer, std::optional<Gue
     return 0;
 }
 
+static int AppendConsoleRead(Apr::CommandBufferObject* buffer, const Apr::CommandBufferObject& state, const void* command, std::uint32_t bytes) {
+    if ((state.recording & Apr::HostEncoded) == 0u && RemainingCommandBytes(state) < bytes) return SCE_KERNEL_ERROR_EBUSY;
+    return Append(buffer, command, bytes, 0, 0);
+}
+
 static int AppendScatterRead(Apr::CommandBufferObject* buffer, Apr::Opcode opcode, const void* destination, std::uint64_t size, std::uint64_t offset, std::uint32_t bytes, const char* function) {
     std::optional<GuestArena::HostWrite> objectGuard;
     if (const int refused = RequireRecordable(buffer, objectGuard, function); refused != 0) return refused;
@@ -327,7 +332,7 @@ static int AppendScatterRead(Apr::CommandBufferObject* buffer, Apr::Opcode opcod
         static_cast<std::uint32_t>(opcode) | static_cast<std::uint32_t>(address >> 32u) << 8u | (bytes == sizeof(command) ? Apr::CompactWideOffset : 0u),
         static_cast<std::uint32_t>(size - 1u), static_cast<std::uint32_t>(address),
         static_cast<std::uint32_t>(offset), static_cast<std::uint32_t>(offset >> 32u)};
-    return Append(buffer, &command, bytes);
+    return AppendConsoleRead(buffer, local, &command, bytes);
 }
 
 static void LoadConstructibleCommandBuffer(Apr::CommandBufferObject* buffer, Apr::CommandBufferObject& local, const char* function) {
@@ -720,7 +725,7 @@ int APS5_VABI sceAmprAprCommandBufferReadFileGather(Apr::CommandBufferObject* bu
     const Apr::CompactReadFileGatherCommand command{
         static_cast<std::uint32_t>(Apr::Opcode::CompactReadFileGather) | offsetField,
         static_cast<std::uint32_t>(size - 1u), static_cast<std::uint32_t>(offset)};
-    return Append(buffer, &command, bytes);
+    return AppendConsoleRead(buffer, local, &command, bytes);
 }
 
 int APS5_VABI sceAmprAprCommandBufferReadFileGatherScatter(Apr::CommandBufferObject* buffer, std::uint64_t* mapState, std::uint64_t* scatterGatherState, void* destination, std::uint64_t size, std::uint64_t offset) {
