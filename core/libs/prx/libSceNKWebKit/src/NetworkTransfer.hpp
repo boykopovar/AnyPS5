@@ -2,6 +2,7 @@
 
 #include "prx/libSceNKWebKit/src/HttpResponse.hpp"
 #include "prx/libSceNKWebKit/src/LoadError.hpp"
+#include "prx/libSceNKWebKit/src/RequestBody.hpp"
 
 #include <chrono>
 #include <cstdint>
@@ -17,6 +18,7 @@ struct NetworkRequest {
     std::string address;
     std::vector<std::string> headers;
     std::chrono::seconds timeout;
+    std::shared_ptr<const RequestBody> body = {};
 };
 
 class NetworkTransfer {

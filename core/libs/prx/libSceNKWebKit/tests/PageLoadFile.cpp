@@ -6,6 +6,11 @@
 #include <string>
 #include <utility>
 
+#ifndef _WIN32
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
 namespace {
 
 using namespace PageLoadScene;
@@ -105,6 +110,15 @@ void TestTypes() {
     scene.onResponse = nullptr;
     scene.Load("file:///dev/urandom", "file:///dev/");
     Require(Stopped(&RunUntilIdle) == "NKWebKit page load: the device /dev/urandom not implemented");
+    scene.onResponse = [](Scene& at, const void* listener) {
+        WKFramePolicyListenerUse(listener);
+        WKPageStopLoading(at.page);
+    };
+    scene.Take();
+    scene.Load("file:///dev/urandom", "file:///dev/");
+    RunUntilIdle();
+    Require(scene.Take().find("\nfail WebKitErrorDomain 302 'Load request cancelled' ") != std::string::npos);
+    scene.onResponse = nullptr;
     scene.Load("file:///page/in");
     Require(Stopped(&RunUntilIdle) == "NKWebKit page load: the MIME type \"application/octet-stream\" not implemented");
 
@@ -114,6 +128,19 @@ void TestTypes() {
         Require(events.find("\nfail CurlErrorDomain 37 'Couldn't read a file:// file' " + name + " | ") != std::string::npos && TitleOf(next) == "Network Error");
     }
 }
+
+#ifndef _WIN32
+void TestPipe(const Folder& folder) {
+    const auto pipe = folder.root / "pipe.html";
+    Require(::mkfifo(pipe.c_str(), 0600) == 0);
+    Scene scene;
+    scene.Load("file:///page/pipe.html");
+    ::alarm(5);
+    Require(Stopped(&RunUntilIdle) == "NKWebKit page load: the device /page/pipe.html not implemented");
+    ::alarm(0);
+    std::filesystem::remove(pipe);
+}
+#endif
 
 void TestPolicyClient() {
     Scene scene;
@@ -440,6 +467,9 @@ int main() {
         TestTextInsteadOfErrorPage();
         TestLongFile();
         TestTypes();
+#ifndef _WIN32
+        TestPipe(folder);
+#endif
         TestPolicyClient();
         TestAnswers();
         TestLateAnswers();

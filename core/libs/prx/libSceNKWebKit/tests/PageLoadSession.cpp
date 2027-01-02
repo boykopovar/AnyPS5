@@ -1,28 +1,16 @@
-#include "prx/libSceNKWebKit/src/SessionState.hpp"
-#include "prx/libSceNKWebKit/tests/PageLoadServer.hpp"
+#include "prx/libSceNKWebKit/tests/PageLoadRestoredScene.hpp"
 
 #include <set>
 
 namespace {
 
 using namespace PageLoadServer;
+using PageLoadServer::TextOf;
 using NKWebKit::SessionHistory;
 using NKWebKit::SessionItem;
 
 constexpr float kNoScale = 0.0f;
 const std::string kFile = "file:///page/a.html";
-
-SessionHistory SavedListOf(const Scene& scene) {
-    const Owned saved(WKPageCopySessionState(scene.page, nullptr, nullptr));
-    auto history = NKWebKit::ReadSessionState(*static_cast<const NKWebKit::Data*>(saved.Get()));
-    Require(history.has_value());
-    return *std::move(history);
-}
-
-std::string TextOf(const NKWebKit::SessionText& text) {
-    const auto characters = NKWebKit::CharactersOf(text);
-    return std::string(characters.begin(), characters.end());
-}
 
 std::string TextOf(const SessionItem& item) {
     const auto shorten = [](const std::string& address) { return address.starts_with(start) ? address.substr(start.size()) : address; };
@@ -228,29 +216,6 @@ void TestRestoredList() {
     Require(history.items[2].itemIdentifier != 0 && history.items[3].itemIdentifier != history.items[2].itemIdentifier);
 }
 
-struct RestoredScene : NetworkScene {
-    RestoredScene() = default;
-    explicit RestoredScene(const void* state) { Restore(state); }
-
-    void Restore(const void* state) { WKPageRestoreFromSessionStateWithoutNavigation(page, state); }
-
-    void EndProcess() {
-        WKPageTerminate(page);
-        RunUntilIdle();
-        Take();
-    }
-
-    std::string Go(int offset) {
-        WKPageGoToBackForwardListItem(page, WKBackForwardListGetItemAtIndex(WKPageGetBackForwardList(page), offset));
-        return Wait();
-    }
-
-    void Expect(const char* title, double scale) const {
-        RequireText(TitleOf(*this), title);
-        Require(WKPageGetScaleFactor(page) == scale);
-    }
-};
-
 void TestLoadsOfARestoredList() {
     NetworkScene first;
     first.Run(kFile.c_str());
@@ -329,33 +294,6 @@ void TestPolicyThatAnEndedProcessDidNotSend() {
     RequireText(TextOf(SavedListOf(scene)), ": untitled.html from turn 1.00 0\nB: b.html from b.html 0.00 1\n");
 }
 
-struct ShortListScene : RestoredScene {
-    ShortListScene(const std::string& address, SessionItem entry = {}) {
-        SessionHistory history{{std::move(entry), {}}, 1};
-        for (std::int64_t i = 0; i < 2; ++i) {
-            auto& item = history.items[i];
-            item.processIdentifier = 1;
-            item.itemIdentifier = i + 1;
-            item.externalURLsPolicy = 1;
-            auto& frame = item.mainFrame;
-            frame.url = frame.originalURL = TextFrom(i ? server->root + "b.html" : address);
-            frame.itemSequenceNumber = 2 * i + 1;
-            frame.documentSequenceNumber = 2 * i + 2;
-            frame.pageScaleFactor = 1.5f;
-        }
-        Restore(NKWebKit::EncodeSessionState(history).Get());
-        Reload();
-    }
-
-    static NKWebKit::SessionText TextFrom(const std::string& text) { return NKWebKit::ToSessionText({text.begin(), text.end()}); }
-
-    void ExpectNumbersOfFirst(bool areKept) const {
-        const auto history = SavedListOf(*this);
-        Require((history.items[0].mainFrame.itemSequenceNumber == 1) == areKept && (history.items[0].mainFrame.documentSequenceNumber == 2) == areKept);
-        Require(history.items[1].mainFrame.itemSequenceNumber == 3 && history.items[1].mainFrame.documentSequenceNumber == 4);
-    }
-};
-
 void TestRestoredEntryWithoutAnAddress() {
     ShortListScene scene("");
     const auto events = scene.Go(-1);
@@ -413,9 +351,9 @@ void TestRestoredEntriesWithBadAddresses() {
 
 void TestSavedValuesOfRestoredEntries() {
     SessionItem entry;
-    entry.mainFrame.referrer = ShortListScene::TextFrom("http://from.test/");
-    entry.mainFrame.target = ShortListScene::TextFrom("t");
-    entry.mainFrame.documentState = {ShortListScene::TextFrom("f")};
+    entry.mainFrame.referrer = SavedText("http://from.test/");
+    entry.mainFrame.target = SavedText("t");
+    entry.mainFrame.documentState = {SavedText("f")};
     entry.mainFrame.stateObject = entry.stateObject = NKWebKit::SessionBytes{1, 2};
     entry.mainFrame.children.resize(1);
     for (const bool isRedirected : {false, true}) {
@@ -433,17 +371,9 @@ void TestSavedValuesOfRestoredEntries() {
     }
 }
 
-void TestRestoredEntryWithAForm() {
-    SessionItem entry;
-    entry.mainFrame.form.emplace();
-    ShortListScene scene(server->root + "a.html", entry);
-    WKPageGoToBackForwardListItem(scene.page, WKBackForwardListGetItemAtIndex(WKPageGetBackForwardList(scene.page), -1));
-    Require(Stopped(&RunUntilIdle) == "NKWebKit page load: an item with form data not implemented");
-}
-
 }  // namespace
 
 int main() {
     RunNetworkTests({&TestSavedPages, &TestSavedErrorPages, &TestExternalAddresses, &TestSameAddressWithAnotherTarget, &TestTextForTheOriginalAddress, &TestPolicyOfTheLastPage, &TestAlternatePageForAnItem, &TestRestoredList, &TestLoadsOfARestoredList, &TestAccessOfARestoredFile, &TestReloadAfterARestore,
-        &TestPolicyOfAReload, &TestPolicyThatAnEndedProcessDidNotSend, &TestRestoredEntryWithoutAnAddress, &TestEntryWithoutAnAddressAsFirstPage, &TestPolicyOfAPageThatIsLeftForAnEntry, &TestEntriesWhosePageIsNotCached, &TestRestoredEntriesWithBadAddresses, &TestSavedValuesOfRestoredEntries, &TestRestoredEntryWithAForm});
+        &TestPolicyOfAReload, &TestPolicyThatAnEndedProcessDidNotSend, &TestRestoredEntryWithoutAnAddress, &TestEntryWithoutAnAddressAsFirstPage, &TestPolicyOfAPageThatIsLeftForAnEntry, &TestEntriesWhosePageIsNotCached, &TestRestoredEntriesWithBadAddresses, &TestSavedValuesOfRestoredEntries});
 }

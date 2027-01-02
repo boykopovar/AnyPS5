@@ -194,17 +194,21 @@ void AddReloadHeaders(RequestFields& fields) {
 
 std::vector<std::string> HeadersFor(const Page& page, DocumentLoad& load, const WtfAbi::URL& url) {
     auto headers = load.fields.cacheHeaders;
+    const auto formHeaders = load.fields.form.FirstHeaders();
+    headers.insert(headers.end(), formHeaders.begin(), formHeaders.end());
     headers.emplace_back("Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
     load.fields.asksForUpgrade = load.fields.asksForUpgrade || !load.url.starts_with("https:");
     if (load.fields.asksForUpgrade) headers.emplace_back("Upgrade-Insecure-Requests: 1");
     const auto version = ProgramWebKitVersion();
     if (version == WebKitVersion::V610 && static_cast<const Preferences&>(*page.preferences).GetBool(u"DoNotTrackEnabled")) headers.emplace_back("DNT: 1");
     if (version == WebKitVersion::V616 && WebCoreAbi::IsPotentiallyTrustworthy(url))
-        headers.insert(headers.end(), {"Sec-Fetch-Dest: document", "Sec-Fetch-Mode: navigate", "Sec-Fetch-Site: none"});
+        headers.insert(headers.end(), {"Sec-Fetch-Dest: document", "Sec-Fetch-Mode: navigate", "Sec-Fetch-Site: " + std::string(NameOf(load.site))});
     headers.insert(headers.end(), load.fields.keptHeaders.begin(), load.fields.keptHeaders.end());
     headers.push_back("User-Agent: " + load.userAgent);
     if (version == WebKitVersion::V616 && load.type == LoadType::ReloadFromOrigin) AddReloadHeaders(load.fields);
     headers.insert(headers.end(), load.fields.reloadHeaders.begin(), load.fields.reloadHeaders.end());
+    const auto lastHeaders = load.fields.form.LastHeaders();
+    headers.insert(headers.end(), lastHeaders.begin(), lastHeaders.end());
     if (const auto languages = PreferredLanguages_nid_no_patch(); !languages.empty()) headers.push_back("Accept-Language: " + languages);
     if (const auto cookies = CookieHeader(CookiesOf(page), url); !cookies.empty()) headers.push_back("Cookie: " + cookies);
     return headers;
@@ -279,7 +283,8 @@ void PageLoader::networkStartTransfer(const Load& load) {
         forward([&error](PageLoader& loader, const Load& current) { loader.networkFinishTransfer(current, std::move(error)); });
     };
     load->hasSignIn = load->hasSignIn || HasSignIn(address.url);
-    load->transfer = std::make_unique<NetworkTransfer>(NetworkRequest{WithoutSignIn(address.text), HeadersFor(page, *load, address.url), Timeout()}, std::move(client));
+    load->request = {WithoutSignIn(address.text), HeadersFor(page, *load, address.url), Timeout(), load->fields.form.Body()};
+    load->transfer = std::make_unique<NetworkTransfer>(load->request, std::move(client));
 }
 
 void PageLoader::networkReceiveResponse(const Load& load, HttpResponse response) {
@@ -292,7 +297,7 @@ void PageLoader::networkReceiveResponse(const Load& load, HttpResponse response)
         const auto scheme = ParseURL(target).scheme;
         if (ProgramWebKitVersion() != WebKitVersion::V610 && (scheme == "ftp" || scheme == "ftps"))
             return networkFinishTransfer(load, LoadError{u"WebKitInternal", 0, u"FTP URLs are disabled", false, load->requestURL});
-        return postToWebPage([load, target](PageLoader& loader) { loader.webPageReceiveRedirect(load, target); });
+        return postToWebPage([load, redirect = FormRedirect{response.statusCode, target, response.JoinedHeader("referrer-policy")}](PageLoader& loader) { loader.webPageReceiveRedirect(load, redirect); });
     }
     if (response.HasEmptyLocation()) {
         load->transfer = nullptr;
@@ -341,9 +346,9 @@ std::function<std::string(const std::string& address)> PageLoader::userAgentOfPa
     };
 }
 
-void PageLoader::webPageReceiveRedirect(const Load& load, const std::string& address) {
+void PageLoader::webPageReceiveRedirect(const Load& load, const FormRedirect& redirect) {
     if (provisionalLoad != load) return;
-    const auto target = ParseURL(address);
+    const auto target = ParseURL(redirect.address);
     if (!target.isValid) return webPageEndProvisionalLoad(CannotShowURLError());
     const auto refuse = [this, &target](LoadError reason) {
         reason.address = target.text;
@@ -356,9 +361,13 @@ void PageLoader::webPageReceiveRedirect(const Load& load, const std::string& add
     if (!_ZN3WTF11portAllowedERKNS_3URLE(&target.url)) return refuse(BlockedError());
 
     const bool isNewAddress = load->requestURL != target.text;
-    const bool asksPolicy = load->redirects == 1 || isNewAddress;
+    if (ProgramWebKitVersion() == WebKitVersion::V616) load->site = SiteAfterRedirect(load->firstForm, load->requestURL, target, load->site);
     load->requestURL = target.text;
     load->fields.firstPartyURL = target.text;
+    load->referrerPolicy = RequestReferrerPolicyOf(redirect.referrerPolicy).value_or(load->referrerPolicy);
+    const bool wasPost = load->fields.form.IsPost();
+    load->fields.form = FormAfterRedirect(load->firstForm, load->fields.form, redirect.statusCode, load->referrerPolicy, ParseURL(load->url), target);
+    const bool asksPolicy = load->redirects == 1 || isNewAddress || load->fields.form.IsPost() != wasPost;
     load->source.url = target.url;
     load->isRedirecting = true;
     if (isNewAddress) post([address = target.text](PageLoader& loader) { loader.didChangeProvisionalURL(address); });
@@ -385,10 +394,12 @@ void PageLoader::webPageFinishTransfer(const Load& load, const std::optional<Loa
     if (provisionalLoad != load && arrivingLoad != load) return;
     load->source.isComplete = !error;
     if (provisionalLoad == load) {
+        if (error && load->looksForCachedAnswer) return webPageSendFormAgain(load);
         if (error) return webPageEndProvisionalLoad(*error, true);
         webPageCommitArrivingDocument(load);
     }
     if (arrivingLoad != load) return;
+    if (error && load->looksForCachedAnswer) return webPageCancelArrivingLoad();
     arrivingLoad = nullptr;
     webPageReadArrived(load);
     if (error) {

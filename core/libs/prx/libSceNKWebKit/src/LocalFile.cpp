@@ -30,6 +30,7 @@
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfValueExports.hpp"
 #include "prx/libSceNKWebKit/src/RequestAddress.hpp"
+#include "prx/libSceNKWebKit/src/WtfFileSystem.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestFilesystemPrimitives.hpp"
 #include "prx/libkernel/include/Api.hpp"
@@ -59,39 +60,45 @@ bool HasParentSegment(std::string_view path) {
     return false;
 }
 
-class OpenFile {
-public:
-    explicit OpenFile(const WtfAbi::String& path)
-        : handle(_ZN3WTF14FileSystemImpl8openFileERKNS_6StringENS0_12FileOpenModeENS0_20FileAccessPermissionEb(path, 0, true, false)) {}
-    OpenFile(const OpenFile&) = delete;
-    OpenFile& operator=(const OpenFile&) = delete;
-    ~OpenFile() { _ZN3WTF14FileSystemImpl9closeFileERi(handle); }
-
-    bool IsOpen() const { return handle != kNoHandle; }
-
-    bool IsDevice() const {
-        FileStat status{};
-        if (_fstat_nid_postfix(handle, &status) != 0) return false;
-        const auto type = GuestFilesystem::TypeOfMode(status.st_mode);
-        return type != GuestFilesystem::TypeRegular && type != GuestFilesystem::TypeDirectory;
-    }
-
-    std::vector<std::uint8_t> ReadAll() const {
-        std::vector<std::uint8_t> bytes;
-        for (std::size_t end = 0;;) {
-            bytes.resize(end + kReadSize);
-            const auto size = read_nid_postfix(handle, bytes.data() + end, kReadSize);
-            if (size > 0) end += static_cast<std::size_t>(size);
-            bytes.resize(end);
-            if (size <= 0) return bytes;
-        }
-    }
-
-private:
-    int handle;
-};
+bool IsDevice(const FileStat& status) {
+    const auto type = GuestFilesystem::TypeOfMode(status.st_mode);
+    return type != GuestFilesystem::TypeRegular && type != GuestFilesystem::TypeDirectory;
+}
 
 }  // namespace
+
+OpenFile::OpenFile(const WtfAbi::String& path)
+    : handle(_ZN3WTF14FileSystemImpl8openFileERKNS_6StringENS0_12FileOpenModeENS0_20FileAccessPermissionEb(path, 0, true, false)) {}
+
+OpenFile::~OpenFile() { _ZN3WTF14FileSystemImpl9closeFileERi(handle); }
+
+bool OpenFile::IsOpen() const { return handle != kNoHandle; }
+
+bool OpenFile::IsDevice() const {
+    FileStat status{};
+    return _fstat_nid_postfix(handle, &status) == 0 && NKWebKit::IsDevice(status);
+}
+
+std::optional<std::size_t> OpenFile::Read(void* buffer, std::size_t size) const {
+    const auto count = read_nid_postfix(handle, buffer, size);
+    return count < 0 ? std::nullopt : std::optional(static_cast<std::size_t>(count));
+}
+
+std::vector<std::uint8_t> OpenFile::ReadAll() const {
+    std::vector<std::uint8_t> bytes;
+    for (std::size_t end = 0;;) {
+        bytes.resize(end + kReadSize);
+        const auto size = Read(bytes.data() + end, kReadSize).value_or(0);
+        end += size;
+        bytes.resize(end);
+        if (size == 0) return bytes;
+    }
+}
+
+bool IsDeviceFile(const WtfAbi::String& path) {
+    FileStat status{};
+    return WtfAbi::Status(path, status, true) && IsDevice(status);
+}
 
 bool IsLocalFile(const WtfAbi::URL& url) {
     return _ZNK3WTF3URL10protocolIsENS_10StringViewE(&url, {"file", 4, true});
@@ -114,9 +121,12 @@ LocalFile ReadLocalFile(const WtfAbi::URL& url, const char* caller) {
     const auto path = PathOfLocalFile(url);
     if (!path || path->find('\0') != std::string::npos) return {{}, CurlError(3, u"URL using bad/illegal format or missing URL")};
     if (HasParentSegment(*path)) NotImplemented_nid_no_patch((std::string(caller) + ": a file address with an encoded parent directory").c_str());
-    const OpenFile file(_ZNK3WTF3URL14fileSystemPathEv(&url));
+    const auto refuseDevice = [&] { NotImplemented_nid_no_patch((std::string(caller) + ": the device " + *path).c_str()); };
+    const WtfAbi::String systemPath = _ZNK3WTF3URL14fileSystemPathEv(&url);
+    if (IsDeviceFile(systemPath)) refuseDevice();
+    const OpenFile file(systemPath);
     if (!file.IsOpen()) return {{}, CurlError(37, u"Couldn't read a file:// file")};
-    if (file.IsDevice()) NotImplemented_nid_no_patch((std::string(caller) + ": the device " + *path).c_str());
+    if (file.IsDevice()) refuseDevice();
     return {file.ReadAll(), std::nullopt};
 }
 

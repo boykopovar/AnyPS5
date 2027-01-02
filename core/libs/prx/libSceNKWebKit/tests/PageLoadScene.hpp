@@ -173,6 +173,7 @@ struct Scene {
     std::function<void(Scene& scene)> onFail;
     std::string events;
     std::string response;
+    bool hearsMovesInDocument = false;
 };
 
 inline Scene& SceneOf(const void* clientInfo) { return *const_cast<Scene*>(static_cast<const Scene*>(clientInfo)); }
@@ -212,6 +213,12 @@ inline void APS5_VABI Failed(const void*, const void*, const void* error, const 
 inline void APS5_VABI Broken(const void*, const void*, const void* error, const void*, const void* clientInfo) { SceneOf(clientInfo).Add("broken " + TextOfError(error)); }
 inline void APS5_VABI Redirected(const void*, const void*, const void*, const void* clientInfo) { SceneOf(clientInfo).Add("redirect"); }
 
+inline void APS5_VABI MovedInDocument(const void* page, const void* navigation, std::uint32_t type, const void* userData, const void* clientInfo) {
+    auto& scene = SceneOf(clientInfo);
+    Require(page == scene.page && !userData);
+    scene.Add("within " + std::to_string(type) + (navigation ? " of a navigation" : " of no navigation"));
+}
+
 inline void Scene::Listen() {
     WKPageNavigationClientV3 client{};
     client.base = {3, this};
@@ -220,11 +227,17 @@ inline void Scene::Listen() {
     client.didStartProvisionalNavigation = &Started;
     client.didCommitNavigation = &Committed;
     client.didFinishDocumentLoad = &Parsed;
+    if (hearsMovesInDocument) client.didSameDocumentNavigation = &MovedInDocument;
     client.didFinishNavigation = &Finished;
     client.didFailProvisionalNavigation = &Failed;
     client.didFailNavigation = &Broken;
     client.didReceiveServerRedirectForProvisionalNavigation = &Redirected;
     WKPageSetPageNavigationClient(page, &client.base);
+}
+
+inline std::string OtherMethodOf(const void* request) {
+    const auto method = TextOf(Owned(WKURLRequestCopyHTTPMethod(request)));
+    return method == "GET" ? "" : " by " + method;
 }
 
 inline std::string ResponseText(Scene& scene, const void* frame, const void* response, const void* request) {
@@ -233,7 +246,7 @@ inline std::string ResponseText(Scene& scene, const void* frame, const void* res
     scene.response = std::to_string(WKURLResponseHTTPStatusCode(response)) + " " + std::to_string(WKURLResponseGetExpectedContentLength(response))
         + (WKURLResponseIsAttachment(response) ? " attachment '" : " '") + TextOf(Owned(WKURLResponseCopySuggestedFilename(response))) + "'";
     return AddressOf(Owned(WKURLResponseCopyURL(response))) + " " + TextOf(Owned(WKURLResponseCopyMIMEType(response))) + " for " + AddressOf(Owned(WKURLRequestCopyURL(request)))
-        + " of " + AddressOf(Owned(WKURLRequestCopyFirstPartyForCookies(request)));
+        + " of " + AddressOf(Owned(WKURLRequestCopyFirstPartyForCookies(request))) + OtherMethodOf(request);
 }
 
 inline void APS5_VABI DecideResponseV0(const void*, const void* frame, const void* response, const void* request, const void* listener, const void* userData, const void* clientInfo) {
@@ -260,7 +273,7 @@ inline void APS5_VABI Navigated(const void*, const void* page, const void* data,
     auto& scene = SceneOf(clientInfo);
     Require(page == scene.page && frame == WKPageGetMainFrame(page));
     const Owned request(WKNavigationDataCopyOriginalRequest(data));
-    scene.Add("navigated " + AddressOf(Owned(WKNavigationDataCopyNavigationDestinationURL(data))) + " from " + AddressOf(Owned(WKURLRequestCopyURL(request.Get()))));
+    scene.Add("navigated " + AddressOf(Owned(WKNavigationDataCopyNavigationDestinationURL(data))) + " from " + AddressOf(Owned(WKURLRequestCopyURL(request.Get()))) + (request.Get() ? OtherMethodOf(request.Get()) : ""));
 }
 
 inline void APS5_VABI HistoryTitled(const void*, const void*, const void* title, const void* url, const void*, const void* clientInfo) {
@@ -362,6 +375,8 @@ public:
         std::filesystem::remove_all(root, error);
     }
 
+    std::filesystem::path root;
+
 private:
     void Write(const std::filesystem::path& name, const std::string& text) const {
         std::ofstream output(root / name, std::ios::binary);
@@ -369,8 +384,6 @@ private:
         output.close();
         Require(output.good());
     }
-
-    std::filesystem::path root;
 };
 
 }  // namespace PageLoadScene

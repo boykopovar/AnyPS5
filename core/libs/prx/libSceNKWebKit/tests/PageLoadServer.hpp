@@ -69,6 +69,7 @@ struct Reply {
     std::string text;
     bool staysOpen = false;
     std::string rest = {};
+    bool skipsBody = false;
 };
 
 class Server {
@@ -129,13 +130,14 @@ private:
             if (received <= 0 || (request.empty() && buffer[0] == kTlsHandshake)) return CloseSocket(client);
             request.append(buffer, static_cast<std::size_t>(received));
         }
+        if (!SkipsBodyOf(request) && !ReceiveBody(client, request)) return CloseSocket(client);
         const auto reply = Next(std::move(request));
 #ifdef MSG_NOSIGNAL
         constexpr int flags = MSG_NOSIGNAL;
 #else
         constexpr int flags = 0;
 #endif
-        if (reply.staysOpen) ++waitingAnswers;
+        if (reply.staysOpen || reply.skipsBody) ++waitingAnswers;
         if (!reply.text.empty()) send(client, reply.text.data(), static_cast<int>(reply.text.size()), flags);
         if (!reply.rest.empty()) {
             while (releases == release && !isClosing) std::this_thread::sleep_for(1ms);
@@ -148,10 +150,35 @@ private:
         CloseSocket(client);
     }
 
+    static std::string PathOf(const std::string& request) {
+        const auto start = request.find(' ') + 1;
+        return request.substr(start, request.find(' ', start) - start);
+    }
+
+    bool SkipsBodyOf(const std::string& request) {
+        const std::lock_guard lock(mutex);
+        const auto list = replies.find(PathOf(request));
+        return list != replies.end() && !list->second.empty() && list->second.front().skipsBody;
+    }
+
+    static bool ReceiveBody(Socket client, std::string& request) {
+        constexpr std::string_view kLength = "\r\nContent-Length: ", kContinue = "HTTP/1.1 100 Continue\r\n\r\n";
+        const auto length = request.find(kLength);
+        if (length == std::string::npos) return true;
+        const auto end = request.find("\r\n\r\n") + 4 + std::stoul(request.substr(length + kLength.size()));
+        if (request.find("\r\nExpect: 100-continue\r\n") != std::string::npos) send(client, kContinue.data(), static_cast<int>(kContinue.size()), 0);
+        char buffer[4096];
+        while (request.size() < end) {
+            const auto received = recv(client, buffer, sizeof(buffer), 0);
+            if (received <= 0) return false;
+            request.append(buffer, static_cast<std::size_t>(received));
+        }
+        return true;
+    }
+
     Reply Next(std::string request) {
         const std::lock_guard lock(mutex);
-        const auto start = request.find(' ') + 1;
-        auto& list = replies[request.substr(start, request.find(' ', start) - start)];
+        auto& list = replies[PathOf(request)];
         requests.push_back(std::move(request));
         if (list.empty()) return {"HTTP/1.1 404 Not Found\r\nContent-Type: text/html\r\nContent-Length: 20\r\n\r\n<title>None</title>\n"};
         auto reply = list.front();

@@ -52,6 +52,8 @@
  */
 
 #include "prx/libSceNKWebKit/src/SessionHistoryEncoding.hpp"
+
+#include "prx/libc/include/General.hpp"
 #include <algorithm>
 #include <cstddef>
 #include <cstring>
@@ -318,13 +320,21 @@ private:
         return Read(form.contentType) && ReadList(form.elements);
     }
 
+    bool ReadChildren(std::vector<SessionFrame>& children) {
+        constexpr int kDeepestFrame = 4096;
+        if (++depth > kDeepestFrame) NotImplemented_nid_no_patch("WebKit::FrameState::decode: more than 4096 nested frames");
+        const bool isRead = ReadList(children);
+        --depth;
+        return isRead;
+    }
+
     bool Read(SessionFrame& frame) {
         const bool isDocumentStateLast = version == WebKitVersion::V616;
         return Read(frame.url) && Read(frame.originalURL) && Read(frame.referrer) && Read(frame.target)
             && (isDocumentStateLast || ReadList(frame.documentState)) && ReadOptional(frame.stateObject)
             && Read(frame.documentSequenceNumber) && Read(frame.itemSequenceNumber) && Read(frame.scrollX) && Read(frame.scrollY)
             && ReadFlag(frame.shouldRestoreScrollPosition) && Read(frame.pageScaleFactor) && ReadOptional(frame.form)
-            && ReadList(frame.children) && (!isDocumentStateLast || ReadList(frame.documentState));
+            && ReadChildren(frame.children) && (!isDocumentStateLast || ReadList(frame.documentState));
     }
 
     bool ReadIdentifier(std::uint64_t& identifier) {
@@ -382,6 +392,7 @@ private:
     const std::span<const std::uint8_t> bytes;
     const WebKitVersion version;
     std::size_t position = 0;
+    int depth = 0;
 };
 
 }  // namespace

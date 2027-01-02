@@ -21,6 +21,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -36,12 +37,15 @@ void Check(bool value, int line) {
 #define Require(value) Check((value), __LINE__)
 
 constexpr std::int32_t kLowSpeedLimit = 19, kLowSpeedTime = 20, kNoProgress = 43, kFollowLocation = 52, kVerifyPeer = 64, kConnectTimeout = 78, kHttpGet = 80, kVerifyHost = 81, kNoSignal = 99, kProtocols = 181;
-constexpr std::int32_t kWriteData = 10001, kUrl = 10002, kProxy = 10004, kNameAndPassword = 10005, kHttpHeader = 10023, kHeaderData = 10029, kProgressData = 10057, kCertificateFile = 10065;
-constexpr std::int32_t kWriteFunction = 20011, kHeaderFunction = 20079, kProgressFunction = 20219;
+constexpr std::int32_t kWriteData = 10001, kUrl = 10002, kProxy = 10004, kNameAndPassword = 10005, kReadData = 10009, kPostFields = 10015, kHttpHeader = 10023, kHeaderData = 10029, kProgressData = 10057, kCertificateFile = 10065;
+constexpr std::int32_t kPost = 47, kPostFieldSize = 60, kPostFieldSizeLarge = 30120;
+constexpr std::int32_t kWriteFunction = 20011, kReadFunction = 20012, kHeaderFunction = 20079, kProgressFunction = 20219;
 constexpr std::int32_t kInfoResponseCode = 0x200002;
 constexpr std::int32_t kErrorWrite = 23;
+constexpr std::size_t kAbortReading = 0x10000000;
 
 using Receive = std::size_t(APS5_VABI*)(char* data, std::size_t size, std::size_t count, void* context);
+using SendBody = std::size_t(APS5_VABI*)(char* buffer, std::size_t size, std::size_t count, void* context);
 using Progress = int(APS5_VABI*)(void* context, std::int64_t, std::int64_t, std::int64_t, std::int64_t);
 
 struct Handle {
@@ -60,12 +64,19 @@ struct Handle {
     }
     bool ReceivesHeader(const std::string& line) const { return Receives(kHeaderFunction, kHeaderData, line); }
     bool ReceivesData(const std::string& text) const { return Receives(kWriteFunction, kWriteData, text); }
+    std::pair<std::size_t, std::string> Send(std::size_t size) const {
+        std::string text(size, '-');
+        const auto length = reinterpret_cast<SendBody>(Of(kReadFunction))(text.data(), 1, size, reinterpret_cast<void*>(Of(kReadData)));
+        return {length, text.substr(0, length > size ? 0 : length)};
+    }
     bool IsAborted() const { return reinterpret_cast<Progress>(Of(kProgressFunction))(reinterpret_cast<void*>(Of(kProgressData)), 0, 0, 0, 0) != 0; }
 };
 
 std::function<std::int32_t(const Handle&)> transfer;
 std::optional<Handle> last;
 std::int32_t refusedOption = 0;
+std::deque<std::optional<std::string>> pieces;
+std::vector<std::size_t> askedSizes;
 std::atomic<int> created{0}, performed{0}, freed{0};
 
 std::mutex mutex;
@@ -93,6 +104,18 @@ void DispatchOnMainRunLoop(std::function<void()> task) {
         tasks.push_back(std::move(task));
     }
     changed.notify_one();
+}
+
+OpenFile::~OpenFile() = default;
+
+std::optional<std::size_t> RequestBodyReader::Read(char* buffer, std::size_t size) {
+    askedSizes.push_back(size);
+    Require(!pieces.empty());
+    const auto piece = std::move(pieces.front());
+    pieces.pop_front();
+    if (!piece) return std::nullopt;
+    Require(piece->size() <= size);
+    return piece->copy(buffer, size);
 }
 
 }  // namespace NKWebKit
@@ -169,7 +192,7 @@ struct Told {
     std::optional<NKWebKit::LoadError> error;
 };
 
-Told Run(const std::string& address, std::chrono::seconds timeout = 60s, std::vector<std::string> headers = {}) {
+Told Run(const std::string& address, std::chrono::seconds timeout = 60s, std::vector<std::string> headers = {}, std::shared_ptr<const NKWebKit::RequestBody> body = nullptr) {
     Told told;
     std::unique_ptr<NKWebKit::NetworkTransfer> running;
     NKWebKit::NetworkTransfer::Client client;
@@ -183,7 +206,7 @@ Told Run(const std::string& address, std::chrono::seconds timeout = 60s, std::ve
         told.isFinished = true;
         told.error = std::move(error);
     };
-    running = std::make_unique<NKWebKit::NetworkTransfer>(NKWebKit::NetworkRequest{address, std::move(headers), timeout}, std::move(client));
+    running = std::make_unique<NKWebKit::NetworkTransfer>(NKWebKit::NetworkRequest{address, std::move(headers), timeout, std::move(body)}, std::move(client));
     while (!told.isFinished) RunNextTask();
     return told;
 }
@@ -211,6 +234,43 @@ void TestOptions() {
         Require(options.Of(kVerifyPeer) == 1 && options.Of(kVerifyHost) == 2);
         Require(options.texts.at(kCertificateFile) == std::string("/") + sceKernelGetFsSandboxRandomWord() + "/common/cert/CA_LIST.cer");
     }
+}
+
+void TestBody() {
+    std::string given;
+    transfer = [&](const Handle& handle) {
+        Require(!handle.Has(kHttpGet) && handle.Of(kPost) == 1 && handle.Of(kPostFields) != 0 && !handle.Has(kReadFunction) && !handle.Has(kPostFieldSizeLarge));
+        given.assign(reinterpret_cast<const char*>(handle.Of(kPostFields)), handle.Of(kPostFieldSize));
+        return GivePage(handle);
+    };
+    NKWebKit::RequestBody body;
+    Require(!Run("http://127.0.0.1/a", 60s, {}, std::make_shared<NKWebKit::RequestBody>(body)).error && given.empty());
+    body.parts.push_back({{'a', 0, 'b'}, std::nullopt});
+    body.length = 3;
+    Require(!Run("http://127.0.0.1/a", 60s, {}, std::make_shared<NKWebKit::RequestBody>(body)).error && given == std::string("a\0b", 3));
+}
+
+void TestStreamedBody() {
+    const NKWebKit::RequestBody body{{}, 5, true};
+    using Sent = std::vector<std::pair<std::size_t, std::string>>;
+    const auto require = [&](std::deque<std::optional<std::string>> given, const Sent& expected, const std::vector<std::size_t>& sizes, std::optional<std::int32_t> code) {
+        pieces = std::move(given);
+        askedSizes.clear();
+        transfer = [&](const Handle& handle) {
+            Require(!handle.Has(kHttpGet) && handle.Of(kPost) == 1 && handle.Of(kPostFieldSizeLarge) == 5 && !handle.Has(kPostFields));
+            for (const auto& sent : expected) {
+                Require(handle.Send(4) == sent);
+                if (sent.first == kAbortReading) return 42;
+            }
+            return GivePage(handle);
+        };
+        const auto told = Run("http://127.0.0.1/a", 60s, {}, std::make_shared<NKWebKit::RequestBody>(body));
+        Require(told.error.has_value() == code.has_value() && (!code || told.error->code == *code) && askedSizes == sizes && pieces.empty());
+    };
+    require({"abcd", "e"}, {{4, "abcd"}, {1, "e"}, {0, ""}}, {4, 1}, std::nullopt);
+    require({"ab", "cde"}, {{2, "ab"}, {3, "cde"}, {0, ""}, {0, ""}}, {4, 3}, std::nullopt);
+    require({"ab", ""}, {{2, "ab"}, {kAbortReading, ""}}, {4, 3}, 26);
+    require({"ab", std::nullopt}, {{2, "ab"}, {kAbortReading, ""}}, {4, 3}, 42);
 }
 
 void TestRefusedOptions() {
@@ -292,6 +352,8 @@ int main() {
     ApplicationHeapInitialize_nid_no_patch(ApplicationEmptyProcessParameters_nid_no_patch());
     ProgramSdk::Install();
     TestOptions();
+    TestBody();
+    TestStreamedBody();
     TestRefusedOptions();
     TestErrors();
     TestResponses();

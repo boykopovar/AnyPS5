@@ -1,0 +1,185 @@
+#include "prx/libSceNKWebKit/tests/PageLoadFormScene.hpp"
+
+#include <algorithm>
+
+namespace {
+
+using namespace PageLoadServer;
+
+void TestFormOfARestoredEntry() {
+    const auto request = PostText("a.html", TypeAndOrigin("null"));
+    FormScene scene("a.html", PostOf());
+    scene.ListenToRequests();
+    RequirePart(scene.Go(-1), "action 2 a.html of a.html from a.html of a.html");
+    RequireText(TakeText(), request);
+    scene.Expect("A", 1.5);
+    RequireText(FormOf(scene.SavedEntry()), kFormType + " [a=1]");
+    RequirePart(scene.Reload(), "action 4 a.html of a.html from a.html of a.html");
+    RequireText(TakeText(), request);
+}
+
+void TestSameAddressWithoutAForm() {
+    FormScene scene("a.html", PostOf());
+    scene.Send();
+    scene.RunURL("a.html");
+    RequireText(TakeText(), GetText("a.html"));
+    RequireText(FormOf(scene.SavedEntry()), "no form");
+}
+
+void TestFailedFormIsSentAgain() {
+    server->Serve("gone", {Reply{}});
+    FormScene scene("gone", PostOf());
+    scene.ListenToRequests();
+    WKPageGoToBackForwardListItem(scene.page, WKBackForwardListGetItemAtIndex(WKPageGetBackForwardList(scene.page), -1));
+    scene.RunUntil({"\nfail CurlErrorDomain 52 "});
+    const auto events = scene.Take();
+    RequirePart(events, " 302 'Load request cancelled' gone");
+    RequirePart(events, "action 4 gone of gone from gone of gone");
+    RequirePart(events, "\nfail ");
+    const auto request = PostText("gone", TypeAndOrigin("null"));
+    RequireText(TakeText(), request + request);
+}
+
+void TestFormWhoseAnswerBreaksOff() {
+    server->Serve("half", {PartOf("<title>Half</title>", false)});
+    FormScene scene("half", PostOf());
+    WKPageGoToBackForwardListItem(scene.page, WKBackForwardListGetItemAtIndex(WKPageGetBackForwardList(scene.page), -1));
+    scene.RunUntil({"\nbroken "});
+    RequirePart(scene.Take(), "\nbroken WebKitErrorDomain 302 'Load request cancelled' half");
+    const auto request = PostText("half", TypeAndOrigin("null"));
+    RequireText(TakeText(), request);
+    WKPageReload(scene.page);
+    scene.RunUntil({"\nbroken "});
+    RequirePart(scene.Take(), "\nbroken CurlErrorDomain 18 ");
+    RequireText(TakeText(), request);
+}
+
+void TestRefusedForms() {
+    const auto useThenIgnore = [](Scene& scene, const void* listener) {
+        scene.onAction = [](Scene&, const void* second) { WKFramePolicyListenerIgnore(second); };
+        WKFramePolicyListenerUse(listener);
+    };
+    const auto request = PostText("send", TypeAndOrigin("null"));
+    server->Serve("send", {MovedTo("/a.html", 307)});
+    FormScene redirected("send", PostOf());
+    redirected.onAction = useThenIgnore;
+    RequirePart(redirected.Go(-1), "\nfail WebKitErrorDomain 102 ");
+    RequireText(TakeText(), request);
+
+    server->Serve("send", {Reply{}});
+    FormScene again("send", PostOf());
+    again.onAction = useThenIgnore;
+    RequirePart(again.Go(-1), " 302 'Load request cancelled' send");
+    RunUntilIdle();
+    RequireText(TakeText(), request);
+    RequireText(TitleOf(again), "B");
+}
+
+constexpr const char* kContinue = "HTTP/1.1 100 Continue\r\n\r\n";
+
+SessionItem LargePost() { return EntryOf({}, SessionForm{SavedText(kFormType), {DataOf(std::string(3'000'000, 'x'))}}); }
+
+void TestConnectionThatEndsBeforeAnAnswer() {
+    server->Serve("send", {Reply{.text = kContinue, .skipsBody = true}});
+    FormScene scene("send", LargePost());
+    WKPageGoToBackForwardListItem(scene.page, WKBackForwardListGetItemAtIndex(WKPageGetBackForwardList(scene.page), -1));
+    scene.RunUntil({"\nfail CurlErrorDomain "});
+    const auto events = scene.Take();
+    RequirePart(events, " 302 'Load request cancelled' send");
+    Require(CountOf(events, "\nresponse not shown") == (ProgramWebKitVersion() == WebKitVersion::V616 ? 0 : 2));
+    Require(server->TakeRequests().size() == 2);
+}
+
+void TestShownEntry() {
+    FormScene scene("a.html", PostOf());
+    const auto sent = scene.Send();
+    scene.Go(0);
+    RequireText(TakeText(), sent);
+}
+
+void TestEndsWhileAFormIsSent() {
+    const std::string cancelled = "\nfail WebKitErrorDomain 302 'Load request cancelled' send";
+    for (const auto end : {&WKPageStopLoading, &WKPageClose, &WKPageTerminate, &WKPageReload}) {
+        server->Serve("send", {Reply{.text = kContinue, .rest = " ", .skipsBody = true}});
+        FormScene scene("send", LargePost());
+        const auto waiting = server->waitingAnswers.load();
+        WKPageGoToBackForwardListItem(scene.page, WKBackForwardListGetItemAtIndex(WKPageGetBackForwardList(scene.page), -1));
+        while (server->waitingAnswers == waiting) RunUntilIdle();
+        end(scene.page);
+        if (end == &WKPageReload) scene.RunUntil({"\nfinish"});
+        RunUntilIdle();
+        Require(CountOf(scene.Take(), cancelled) == (end == &WKPageStopLoading || end == &WKPageReload));
+        server->SendRest();
+        RunUntilIdle();
+        RequireText(scene.Take(), "");
+        Require(CountOf(TakeText(), "POST ") == 1);
+    }
+}
+
+void TestRestoreThatLoads() {
+    auto history = ShortListOf(server->root + "a.html", PostOf(), 0);
+    const auto restore = [&history](NetworkScene& scene) { WKPageRestoreFromSessionState(scene.page, NKWebKit::EncodeSessionState(history).Get()); };
+    NetworkScene entry;
+    server->TakeRequests();
+    restore(entry);
+    RequirePart(entry.Wait(), "\nfinish");
+    RequireText(TakeText(), PostText("a.html", TypeAndOrigin("null")));
+
+    history.provisionalURL = SavedText(server->root + "b.html");
+    NetworkScene provisional;
+    restore(provisional);
+    RequirePart(provisional.Wait(), "\nfinish");
+    RequireText(TakeText(), GetText("b.html"));
+    Require(SavedListOf(provisional).items.size() == 2);
+
+    NetworkScene empty;
+    history = {};
+    restore(empty);
+    RunUntilIdle();
+    RequireText(empty.Take() + TakeText(), "");
+}
+
+void TestJoinedData() {
+    auto entry = PostOf();
+    entry.mainFrame.form->elements = {DataOf("a="), DataOf(""), DataOf("1")};
+    FormScene scene("a.html", entry);
+    RequireText(scene.Send(), PostText("a.html", TypeAndOrigin("null")));
+    RequireText(FormOf(scene.SavedEntry()), kFormType + " [a=1]");
+}
+
+void TestEmptyForms() {
+    FormScene typed("a.html", EntryOf({}, SessionForm{SavedText(kFormType), {}}));
+    RequireText(typed.Send(), "POST /a.html HTTP/1.1\n" + TypeAndOrigin("null") + "User-Agent\nContent-Length: 0\n[]\n");
+    FormScene untyped("a.html", EntryOf({}, SessionForm{{}, {DataOf("a=1")}}));
+    RequireText(untyped.Send(), PostText("a.html", "Content-Type:\nOrigin: null\n"));
+}
+
+void TestLargeForms() {
+    constexpr std::size_t kLargestWithoutQuestion = 1048576;
+    for (const bool asksFirst : {false, true}) {
+        const std::string body(kLargestWithoutQuestion + asksFirst, 'x');
+        FormScene scene("a.html", EntryOf({}, SessionForm{SavedText(kFormType), {DataOf(body)}}));
+        const auto request = scene.Send();
+        Require((request.find("Expect: 100-continue\n") != std::string::npos) == asksFirst);
+        Require(request.ends_with("[" + body + "]\n"));
+    }
+}
+
+void TestSavedReferrer() {
+    const auto referrer = server->root + "form.html", origin = server->root.substr(0, server->root.size() - 1);
+    FormScene form("a.html", PostOf(SavedText(referrer)));
+    const auto request = PostText("a.html", "Referer: " + referrer + "\n" + TypeAndOrigin(origin));
+    RequireText(form.Send(), request);
+    RequireText(form.ReloadAgain(), request);
+    FormScene page("a.html", EntryOf(SavedText(referrer), std::nullopt));
+    RequireText(page.Send(), GetText("a.html", "Referer: " + referrer + "\n"));
+    const std::string site = "http://site.test/";
+    FormScene lengthy("a.html", EntryOf(SavedText(site + std::string(4096, 'x')), std::nullopt));
+    RequireText(lengthy.Send(), GetText("a.html", "Referer: " + (ProgramWebKitVersion() == WebKitVersion::V610 ? site.substr(0, site.size() - 1) : site) + "\n"));
+}
+
+}  // namespace
+
+int main() {
+    RunNetworkTests({&TestRefusedForms, &TestConnectionThatEndsBeforeAnAnswer, &TestShownEntry, &TestEndsWhileAFormIsSent, &TestFormOfARestoredEntry, &TestSameAddressWithoutAForm, &TestFailedFormIsSentAgain, &TestFormWhoseAnswerBreaksOff, &TestRestoreThatLoads, &TestJoinedData, &TestEmptyForms, &TestLargeForms, &TestSavedReferrer});
+}

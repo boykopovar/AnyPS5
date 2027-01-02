@@ -222,7 +222,6 @@ int APS5_VABI WKPageLoadWebArchiveDataWithUserData();
 int APS5_VABI WKPageLoadedSubresourceDomains();
 int APS5_VABI WKPagePostMessageToInjectedBundle();
 int APS5_VABI WKPageRequestStorageAccessConfirmResultListenerCall();
-int APS5_VABI WKPageRestoreFromSessionState();
 int APS5_VABI WKPageRunBeforeUnloadConfirmPanelResultListenerCall();
 int APS5_VABI WKPageRunJavaScriptAlertResultListenerCall();
 int APS5_VABI WKPageRunJavaScriptConfirmResultListenerCall();
