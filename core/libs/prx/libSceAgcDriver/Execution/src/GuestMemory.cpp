@@ -1976,6 +1976,7 @@ struct WriteTracker {
     std::unordered_map<std::uint64_t, std::uint64_t> unwatchedStamps;
     std::atomic<bool> anyGenuineStamp{false};
     bool rewatching = false;
+    bool rewatchingPrivate = false;
 
     void noteGenuineStore(std::uint64_t block, std::uint64_t stampGeneration) {
         auto& genuine = (rewatching ? unwatchedStamps : genuineStamps)[block];
@@ -2062,7 +2063,7 @@ struct WriteTracker {
     }
 
     void noteProvenStore(std::uint64_t begin, std::uint64_t end, std::uint64_t stampGeneration) {
-        if (rewatching) return;
+        if (rewatching || (rewatchingPrivate && !covers(begin, static_cast<std::size_t>(end - begin)))) return;
         for (auto block = blockOf(begin); block <= blockOf(end - 1); ++block) {
             const auto from = std::max(begin, blockBegin(block));
             const auto to = std::min<std::uint64_t>(end, blockBegin(block) + WriteBlockBytes);
@@ -3921,7 +3922,15 @@ bool RewatchPrivate(std::uint64_t address, std::size_t bytes) {
         return false;
     };
     const auto beforeWalk = tracker.generation.load(std::memory_order_relaxed);
+    struct PrivateWalk {
+        explicit PrivateWalk(WriteTracker& tracker) : tracker(tracker) { tracker.rewatchingPrivate = true; }
+        ~PrivateWalk() { tracker.rewatchingPrivate = false; }
+        PrivateWalk(const PrivateWalk&) = delete;
+        PrivateWalk& operator=(const PrivateWalk&) = delete;
+        WriteTracker& tracker;
+    };
     try {
+        const PrivateWalk walk(tracker);
         if (!walkWrites(tracker, first, stop, StampKind::Cpu, false, nullptr, true)) return refuse();
     } catch (const std::system_error&) {
         return refuse();
