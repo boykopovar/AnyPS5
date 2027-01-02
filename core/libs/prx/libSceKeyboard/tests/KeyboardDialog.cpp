@@ -45,7 +45,42 @@ void OpenDialog() {
     Require(ModalDialogOpen_nid_postfix(request), "the dialog did not open");
 }
 
+void IdleCapture(KeyboardInput& input, KeyboardData* data, bool ime) {
+    input.HandleEvent(Key(SDL_KEYDOWN, SDL_SCANCODE_LSHIFT), Window);
+    input.HandleEvent(Key(SDL_KEYDOWN, SDL_SCANCODE_W), Window);
+    Require(Read(data) == 2 && data[1].modifier_key == KEYBOARD_MOD_LEFT_SHIFT && data[1].key_code[0] == SDL_SCANCODE_W, "the title did not receive Shift and W");
+    if (ime) ImeSetHostTextSink_nid_no_patch(&IgnoreText);
+    else OpenDialog();
+    input.UpdateCapture();
+    KeyboardData state{};
+    Require(sceKeyboardReadState(KEYBOARD_HANDLE, &state) == KEYBOARD_OK && state.connected, "keyboard disconnected during capture");
+    Require(state.modifier_key == 0 && state.length == 1 && state.key_code[0] == 0, "keys stayed down until another keyboard event");
+    input.UpdateCapture();
+    input.HandleEvent(Key(SDL_KEYDOWN, SDL_SCANCODE_W, 1), Window);
+    Require(Read(data) == 1 && data[0].modifier_key == 0 && data[0].key_code[0] == 0, "capture did not release held keys exactly once");
+    SDL_Event focus{};
+    focus.type = SDL_WINDOWEVENT;
+    focus.window.windowID = Window;
+    focus.window.event = SDL_WINDOWEVENT_FOCUS_LOST;
+    input.HandleEvent(focus, Window);
+    input.UpdateCapture();
+    focus.window.event = SDL_WINDOWEVENT_FOCUS_GAINED;
+    input.HandleEvent(focus, Window);
+    input.UpdateCapture();
+    Require(Read(data) == 0, "changing focus during capture repeated the key reset");
+    if (ime) ImeSetHostTextSink_nid_no_patch(nullptr);
+    else ModalDialogReset_nid_postfix();
+    input.UpdateCapture();
+    input.HandleEvent(Key(SDL_KEYUP, SDL_SCANCODE_W), Window);
+    input.HandleEvent(Key(SDL_KEYUP, SDL_SCANCODE_LSHIFT), Window);
+    Require(Read(data) == 0, "key releases reached the title twice");
+}
+
 void IgnoredHostInput(KeyboardInput& input, KeyboardData* data) {
+    ImeSetHostTextSink_nid_no_patch(&IgnoreText);
+    input.UpdateCapture();
+    ImeSetHostTextSink_nid_no_patch(nullptr);
+    Require(Read(data) == 0, "capture published a key reset with APS5_NO_PAD_INPUT");
     input.HandleEvent(Key(SDL_KEYDOWN, SDL_SCANCODE_B), Window);
     input.HandleEvent(Key(SDL_KEYUP, SDL_SCANCODE_B), Window);
     Require(Read(data) == 0, "a key press or release reached the title with APS5_NO_PAD_INPUT");
@@ -71,6 +106,8 @@ int main(int argc, char**) {
         return 0;
     }
     ModalDialogSetPresenter_nid_postfix(true);
+    IdleCapture(input, data, false);
+    IdleCapture(input, data, true);
 
     input.HandleEvent(Key(SDL_KEYDOWN, SDL_SCANCODE_B), Window);
     Require(Read(data) == 1 && data[0].key_code[0] == 0x05, "a key press did not reach the title without a dialog");

@@ -31,6 +31,7 @@ std::vector<std::uint8_t> GuestModuleWriter::WriteMacOs(const Relinker::GuestIma
     input.Headers = &guest.Headers;
     input.Image = &image;
     input.Message = message;
+    input.TailEntries = guest.Dynamic.TailEntries;
 
     const auto tls = std::find_if(guest.Headers.begin(), guest.Headers.end(), [](const auto& header) { return header.Type == 7; });
     const auto apply = [&](const std::vector<std::uint8_t>& table) {
@@ -51,7 +52,7 @@ std::vector<std::uint8_t> GuestModuleWriter::WriteMacOs(const Relinker::GuestIma
                 const auto templateEnd = static_cast<std::uint64_t>(templateRva) + header.FileSize;
                 if (rva >= templateEnd || static_cast<std::uint64_t>(rva) + 8 <= templateRva) continue;
                 if (rva < templateRva || templateEnd - rva < 8) throw Domain::RelinkerException("Guest relocation crosses the TLS template boundary", target);
-                if (type == 16 || imported) throw Domain::RelinkerException("Runtime-bound guest TLS template relocation is not supported", target);
+                if (imported) throw Domain::RelinkerException("Runtime-bound guest TLS template relocation is not supported", target);
             }
             image.RequireWritable(target, 8);
             if (type == 8) {

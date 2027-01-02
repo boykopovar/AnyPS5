@@ -1015,14 +1015,14 @@ int AddVnodeEvent(const KernelEqueueRef& queue, int descriptor, std::uint32_t ff
         CloseHostWatch(host);
         return result == EQUEUE_OK ? 0 : result & 0xffff;
     }
-    Libc::StartHostThread([run = PrepareHostWatch(watch, std::move(host))]() mutable {
+    Libc::StartDetachedHostThread([run = PrepareHostWatch(watch, std::move(host))]() mutable {
         try {
             run();
         } catch (const std::exception& error) {
             std::fprintf(stderr, "%s\n", error.what());
             std::fflush(stderr);
         }
-    }).detach();
+    });
     return 0;
 }
 

@@ -2,6 +2,7 @@
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_GRAPHICS_INCLUDE_TEXTURESWIZZLEEQUATIONS_HPP
 
 #include <array>
+#include <bit>
 #include <cstdint>
 
 namespace AgcDriver::Graphics {
@@ -106,6 +107,19 @@ inline const TextureSwizzleEquation* FindTextureSwizzleEquation(std::uint32_t sw
         if (equation.swizzleMode == swizzleMode && equation.elementBytes == elementBytes) return &equation;
     }
     return nullptr;
+}
+
+inline std::uint32_t SwizzleElementOffset(const TextureSwizzleEquation& equation, std::uint32_t x, std::uint32_t y, std::uint32_t slice) {
+    const auto coordinates = (x & 0xfffu) | ((y & 0xfffu) << 12u) | (slice << 24u);
+    std::uint32_t offset = 0;
+    for (std::uint32_t bit = 0; bit < equation.bits.size(); ++bit) {
+        offset ^= (std::popcount(equation.bits[bit] & coordinates) & 1u) << bit;
+    }
+    return offset;
+}
+
+inline std::uint32_t SwizzleSliceXor(const TextureSwizzleEquation& equation, std::uint32_t slice) {
+    return SwizzleElementOffset(equation, 0u, 0u, slice);
 }
 
 }

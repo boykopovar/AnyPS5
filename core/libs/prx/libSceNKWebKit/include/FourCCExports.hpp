@@ -21,6 +21,6 @@ static_assert(offsetof(OptionalFourCC, value) == 4);
 
 extern "C" {
 
-NKWebKit::WebCoreAbi::OptionalFourCC* APS5_VABI _ZN7WebCore6FourCC10fromStringERKN3WTF6StringE(NKWebKit::WebCoreAbi::OptionalFourCC* result, const NKWebKit::WtfAbi::String* string);
+std::uint64_t APS5_VABI _ZN7WebCore6FourCC10fromStringERKN3WTF6StringE(void* first, const void* second);
 
 }

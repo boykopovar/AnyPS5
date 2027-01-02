@@ -2,6 +2,6 @@
 
 ## add Functional
 
-- [WTF::StringView::GraphemeClusters::Iterator::operator!=](../../../core/libs/prx/libSceJsc/src/WtfGraphemeClusters.cpp) (libSceJsc) - not compared with a console module; the console WTF version and the 32-byte `Iterator::Impl` layout (`StringView` reference, `Optional<NonSharedCharacterBreakIterator>` with its flag at 8 and pointer at 16, `m_index` at 24, `m_indexEnd` at 28) are unverified. It follows pinned [StringView.cpp](https://github.com/WebKit/WebKit/blob/c55364d53f971f63a709976f168d932d558b8909/Source/WTF/wtf/text/StringView.cpp#L163-L220): the iterators differ when their `m_index` differs. A null iterator or `Impl` pointer throws where WebKit dereferences it. Closes when: compared with a console module.
+- [WTF::StringView::GraphemeClusters::Iterator::operator!=](../../../core/libs/prx/libSceJsc/src/WtfGraphemeClusters.cpp) (libSceJsc) - Compares only the index. For positive SDKs below 6, [610](https://github.com/WebKit/WebKit/blob/43f3e97af583e463b214bdee5b6277e568522d2e/Source/WTF/wtf/text/StringView.cpp#L163-L220) references a view with index at 24. SDK zero and 6 onward use the [613](https://github.com/WebKit/WebKit/blob/b71d8cc46d0dada06db3311cf4c56933fd561138/Source/WTF/wtf/text/StringView.cpp#L164-L221) inline view with index at 32. Serving this NID on 616 assumes the inverse of equality. Closes when: console comparisons confirm layouts, SDK boundary and NID behavior.
 
 ## remove | `_ZNK3WTF10StringView16GraphemeClusters8IteratorneERKS2_` | `vFWzXVdtsvk` |

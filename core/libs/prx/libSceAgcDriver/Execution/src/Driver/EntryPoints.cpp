@@ -1,8 +1,10 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ThreadPriority.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/FrameRecorder.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceOverlay.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Screenshot.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
@@ -29,9 +31,13 @@ void Submit(const Packet* packet, std::uint32_t queue) try {
         return;
     }
     GuestMemory::CheckRange(packet, sizeof(Packet), alignof(Packet));
+    Packet local{};
+    if (!GuestCopyIn_nid_no_patch(&local, packet, sizeof(local))) {
+        throw std::runtime_error("AGC driver: unreadable submission packet");
+    }
     recorder->RewindTailFlips(driver.RewindTailFlips());
     const auto flips = driver.FlipSubmissions();
-    recorder->Submit(*packet, queue, [&] { driver.Submit(packet, queue); });
+    recorder->Submit(local, queue, [&] { driver.Submit(&local, queue); });
     if (driver.FlipSubmissions() != flips) recorder->FrameBoundary();
 } catch (const ProcessShutdown&) {
     LibcAwaitExit_nid_postfix();
@@ -281,6 +287,10 @@ extern "C" void AgcDriverRequestBatchStamps_nid_postfix() {
     AgcDriver::Graphics::Recorder::RequestBatchStamps();
 }
 
+extern "C" void AgcDriverProfileLine_nid_postfix(const char* line) {
+    AgcDriver::ProfilePrint_nid_no_patch(line);
+}
+
 extern "C" void AgcDriverSetAheadAdoptHook_nid_postfix(void (*hook)()) {
     AgcDriver::DriverDetail::Driver::Get().SetAheadAdoptHook(hook);
 }
@@ -356,6 +366,14 @@ void captureFailure(std::exception_ptr* failure, Work&& work) noexcept {
     }
 }
 
+}
+
+extern "C" void AgcDriverSetPacketObserver_nid_no_patch(AgcDriver::IPacketObserver* observer, std::exception_ptr* failure) {
+    captureFailure(failure, [&] { AgcDriver::DriverDetail::Driver::Get().SetPacketObserver(observer); });
+}
+
+extern "C" void AgcDriverFinishObservedWork_nid_no_patch(std::uint32_t queue, std::exception_ptr* failure) {
+    captureFailure(failure, [&] { AgcDriver::DriverDetail::Driver::Get().FinishObservedWork(queue); });
 }
 
 extern "C" void AgcDriverFlushGuestMemory_nid_no_patch(std::uint64_t address, std::size_t bytes, std::exception_ptr* failure) {

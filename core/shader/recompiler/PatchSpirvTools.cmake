@@ -104,6 +104,150 @@ set(spirvToolsPatchedSource "${spirvToolsPatchedDir}/redundancy_elimination.cpp"
 file(MAKE_DIRECTORY "${spirvToolsPatchedDir}")
 file(CONFIGURE OUTPUT "${spirvToolsPatchedSource}" CONTENT "${spirvToolsRedundancy}" @ONLY)
 
+set(spirvToolsFoldingSource "${spirvToolsSourceDir}/folding_rules.cpp")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${spirvToolsFoldingSource}")
+file(READ "${spirvToolsFoldingSource}" spirvToolsFolding)
+set(spirvToolsOldAndShift [=[
+FoldingRule RedundantAndShift() {
+  return [](IRContext* context, Instruction* inst,
+            const std::vector<const analysis::Constant*>& constants) {
+    assert(inst->opcode() == spv::Op::OpBitwiseAnd && "Wrong opcode.");
+    const analysis::Type* type =
+        context->get_type_mgr()->GetType(inst->type_id());
+    uint32_t width = ElementWidth(type);
+    if ((width != 32) && (width != 64)) return false;
+
+    analysis::ConstantManager* const_mgr = context->get_constant_mgr();
+    const analysis::Constant* const_input1 = ConstInput(constants);
+    if (!const_input1) return false;
+    Instruction* other_inst = NonConstInput(context, constants[0], inst);
+
+    spv::Op other_op = other_inst->opcode();
+    if (other_op == spv::Op::OpShiftLeftLogical ||
+        other_op == spv::Op::OpShiftRightLogical) {
+      std::vector<const analysis::Constant*> other_constants =
+          const_mgr->GetOperandConstants(other_inst);
+
+      // Only valid  if const is on the right
+      if (other_constants[0]) {
+        return false;
+      }
+      const analysis::Constant* const_input2 = other_constants[1];
+      if (!const_input2) return false;
+
+      bool can_convert_to_zero = true;
+      ForEachIntegerConstantPair(
+          const_mgr, const_input1, const_input2,
+          [&can_convert_to_zero, other_op](auto lhs, auto rhs) {
+            if (other_op == spv::Op::OpShiftRightLogical) {
+              can_convert_to_zero = can_convert_to_zero && (lhs << rhs) == 0;
+            } else {
+              can_convert_to_zero = can_convert_to_zero && (lhs >> rhs) == 0;
+            }
+          });
+
+      if (can_convert_to_zero) {
+        auto zero_id = context->get_constant_mgr()->GetNullConstId(type);
+        inst->SetOpcode(spv::Op::OpCopyObject);
+        inst->SetInOperands({{SPV_OPERAND_TYPE_ID, {zero_id}}});
+        return true;
+      }
+    }
+    return false;
+  };
+}
+]=])
+set(spirvToolsNewAndShift [=[
+FoldingRule RedundantAndShift() {
+  return [](IRContext* context, Instruction* inst,
+            const std::vector<const analysis::Constant*>& constants) {
+    assert(inst->opcode() == spv::Op::OpBitwiseAnd && "Wrong opcode.");
+    const analysis::Type* type =
+        context->get_type_mgr()->GetType(inst->type_id());
+    uint32_t width = ElementWidth(type);
+    if (width != 8 && width != 16 && width != 32 && width != 64) return false;
+    const uint64_t width_mask =
+        (width == 64) ? ~0ull : ((1ull << width) - 1ull);
+
+    analysis::ConstantManager* const_mgr = context->get_constant_mgr();
+    const analysis::Constant* const_input1 = ConstInput(constants);
+    if (!const_input1) return false;
+    Instruction* other_inst = NonConstInput(context, constants[0], inst);
+
+    spv::Op other_op = other_inst->opcode();
+    if (other_op != spv::Op::OpShiftLeftLogical &&
+        other_op != spv::Op::OpShiftRightLogical) {
+      return false;
+    }
+
+    std::vector<const analysis::Constant*> other_constants =
+        const_mgr->GetOperandConstants(other_inst);
+
+    if (other_constants[0]) return false;
+    const analysis::Constant* const_input2 = other_constants[1];
+    if (!const_input2) return false;
+
+    auto get_value_u64 =
+        [](const analysis::Constant* c) -> std::optional<uint64_t> {
+      if (!c) return std::nullopt;
+      const analysis::Integer* int_t = c->type()->AsInteger();
+      if (!int_t) return std::nullopt;
+      return c->GetZeroExtendedValue();
+    };
+
+    auto can_fold_component =
+        [&](const analysis::Constant* mask_const,
+            const analysis::Constant* shift_const) -> std::optional<bool> {
+      auto lhs = get_value_u64(mask_const);
+      auto rhs = get_value_u64(shift_const);
+      if (!lhs || !rhs) return std::nullopt;
+      if (*rhs >= width) return false;
+      uint64_t lhs_masked = *lhs & width_mask;
+      if (other_op == spv::Op::OpShiftRightLogical) {
+        return ((lhs_masked << *rhs) & width_mask) == 0;
+      }
+      return ((lhs_masked >> *rhs) & width_mask) == 0;
+    };
+
+    if (const analysis::Vector* mask_vec = type->AsVector()) {
+      const analysis::Vector* shift_vec = const_input2->type()->AsVector();
+      if (!shift_vec ||
+          shift_vec->element_count() != mask_vec->element_count()) {
+        return false;
+      }
+      const auto mask_components = const_input1->GetVectorComponents(const_mgr);
+      const auto shift_components =
+          const_input2->GetVectorComponents(const_mgr);
+      for (uint32_t i = 0; i != mask_vec->element_count(); ++i) {
+        auto result =
+            can_fold_component(mask_components[i], shift_components[i]);
+        if (!result || !*result) return false;
+      }
+    } else {
+      if (const_input2->type()->AsVector()) return false;
+      auto result = can_fold_component(const_input1, const_input2);
+      if (!result || !*result) return false;
+    }
+
+    auto zero_id = context->get_constant_mgr()->GetNullConstId(type);
+    inst->SetOpcode(spv::Op::OpCopyObject);
+    inst->SetInOperands({{SPV_OPERAND_TYPE_ID, {zero_id}}});
+    return true;
+  };
+}
+]=])
+set(spirvToolsFoldingInclude "#include \"ir_builder.h\"")
+foreach(expected IN ITEMS "${spirvToolsOldAndShift}" "${spirvToolsFoldingInclude}")
+    string(FIND "${spirvToolsFolding}" "${expected}" spirvToolsFoldingPosition)
+    if(spirvToolsFoldingPosition EQUAL -1)
+        message(FATAL_ERROR "SPIRV-Tools and-shift folding has changed; review the local shift width fix")
+    endif()
+endforeach()
+string(REPLACE "${spirvToolsOldAndShift}" "${spirvToolsNewAndShift}" spirvToolsFolding "${spirvToolsFolding}")
+string(REPLACE "${spirvToolsFoldingInclude}" "#include <optional>\n\n#include \"source/opt/ir_builder.h\"" spirvToolsFolding "${spirvToolsFolding}")
+set(spirvToolsPatchedFolding "${spirvToolsPatchedDir}/folding_rules.cpp")
+file(CONFIGURE OUTPUT "${spirvToolsPatchedFolding}" CONTENT "${spirvToolsFolding}" @ONLY)
+
 get_target_property(spirvToolsSources SPIRV-Tools-opt SOURCES)
 set(spirvToolsPatchedSources)
 set(spirvToolsReplacements 0)
@@ -112,12 +256,15 @@ foreach(source IN LISTS spirvToolsSources)
     if(sourcePath STREQUAL spirvToolsRedundancySource)
         list(APPEND spirvToolsPatchedSources "${spirvToolsPatchedSource}")
         math(EXPR spirvToolsReplacements "${spirvToolsReplacements} + 1")
+    elseif(sourcePath STREQUAL spirvToolsFoldingSource)
+        list(APPEND spirvToolsPatchedSources "${spirvToolsPatchedFolding}")
+        math(EXPR spirvToolsReplacements "${spirvToolsReplacements} + 1")
     else()
         list(APPEND spirvToolsPatchedSources "${source}")
     endif()
 endforeach()
-if(NOT spirvToolsReplacements EQUAL 1)
-    message(FATAL_ERROR "SPIRV-Tools optimizer sources have changed; review the local memory fix")
+if(NOT spirvToolsReplacements EQUAL 2)
+    message(FATAL_ERROR "SPIRV-Tools optimizer sources have changed; review the local memory and shift width fixes")
 endif()
 set_property(TARGET SPIRV-Tools-opt PROPERTY SOURCES "${spirvToolsPatchedSources}")
 

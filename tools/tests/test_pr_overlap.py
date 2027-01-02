@@ -1052,6 +1052,18 @@ class ReportSizeCapTests(unittest.TestCase):
         self.assertRegex(report, r"_Report truncated: \d+ more lines omitted\._\n\Z")
 
 
+class CommitGraphTests(unittest.TestCase):
+    def test_full_clone_workflows_write_a_commit_graph_before_scanning(self):
+        workflows = Path(__file__).resolve().parents[2] / ".github/workflows"
+        for name, tool in (("pr-overlap.yml", "tools/pr_overlap.py"), ("pages.yml", "tools/progress_prs.py")):
+            with self.subTest(workflow=name):
+                steps = (workflows / name).read_text(encoding="utf-8").split("\n      - ")
+                checkout = next(i for i, step in enumerate(steps) if step.startswith("uses: actions/checkout@"))
+                self.assertIn("fetch-depth: 0", steps[checkout])
+                self.assertEqual(steps[checkout + 1].split(), ["run:", "git", "commit-graph", "write", "--reachable", "continue-on-error:", "true"])
+                self.assertGreater(next(i for i, step in enumerate(steps) if f"python3 {tool}" in step), checkout + 1)
+
+
 class CommentStateTests(unittest.TestCase):
     def setUp(self):
         if os.name == "nt" or not all(shutil.which(tool) for tool in ("bash", "jq", "sed", "sha256sum")):
@@ -1078,7 +1090,7 @@ class CommentStateTests(unittest.TestCase):
         found = {7: {"conflicts": {"core/a.cpp": [lines]}, "added": set()}}
         return pr_overlap.report(found, f"https://github.com/owner/project/blob/{commit}")
 
-    def run_step(self, report, comment):
+    def run_step(self, report, comment, hour="08"):
         (self.root / "overlap" / "42.md").write_bytes(report.encode("utf-8"))
         (self.root / "comment").write_bytes((json.dumps([5, comment]) + "\n" if comment else "").encode("utf-8"))
         calls = self.root / "calls"
@@ -1086,6 +1098,7 @@ class CommentStateTests(unittest.TestCase):
         script = "\n".join([
             "set -eo pipefail",
             "python3() { :; }",
+            f"date() {{ echo {hour}; }}",
             'gh() { printf \'%s\\n\' "$*" >> "$RUNNER_TEMP/calls"; case "$*" in "api repos/"*) cat "$RUNNER_TEMP/comment";; esac; }',
             self.step,
         ])
@@ -1099,6 +1112,14 @@ class CommentStateTests(unittest.TestCase):
         first = self.report("a" * 40, (3, 4))
         self.assertEqual(self.run_step(first, None), [["api", "repos/owner/project/issues/42/comments", "--paginate"], ["pr", "comment", "42"]])
         self.assertEqual(self.run_step(self.report("b" * 40, (3, 4)), first), [])
+
+    def test_unchanged_report_is_rechecked_in_the_hour_of_its_number(self):
+        first = self.report("a" * 40, (3, 4))
+        lookup = ["api", "repos/owner/project/issues/42/comments", "--paginate"]
+        self.run_step(first, None)
+        self.assertEqual(self.run_step(first, first, hour="18"), [lookup])
+        self.assertEqual(self.run_step(first, None, hour="18"), [lookup, ["pr", "comment", "42"]])
+        self.assertEqual(self.run_step(first, None, hour="19"), [])
 
     def test_lost_state_reads_the_comment_without_rewriting_it(self):
         (self.root / "overlap-state.json").write_text("{}", encoding="utf-8")

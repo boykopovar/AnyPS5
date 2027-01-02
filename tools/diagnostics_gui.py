@@ -115,30 +115,47 @@ class Window:
         frame = ttk.Frame(self.tabs)
         self.tabs.add(frame, text=name)
         tree = ttk.Treeview(frame, columns=columns, show="headings")
+        tree.data = {}
+        tree.order = None
         scroll = ttk.Scrollbar(frame, command=tree.yview)
         scroll.pack(side="right", fill="y")
         tree.configure(yscrollcommand=scroll.set)
         tree.pack(fill="both", expand=True)
         for column in columns:
             tree.heading(column, text=column.title(), command=lambda c=column: self.sort(tree, c))
-        tree.bind("<Double-1>", lambda _: self.show_selection())
+        tree.bind("<Double-1>", self.show_selection)
         tree.bind("<Control-c>", lambda _: self.copy_row())
         return tree
 
-    def sort(self, tree, column):
-        reverse = getattr(tree, "order", None) == column
-        tree.order = None if reverse else column
-        for n, key in enumerate(sorted(tree.get_children(), key=lambda k: tree.set(k, column), reverse=reverse)):
-            tree.move(key, "", n)
+    def sort(self, tree, column=None):
+        if column is not None:
+            tree.order = column, tree.order == (column, False)
+        if tree.order is None:
+            return
+        column, reverse = tree.order
+        keys = sorted(tree.get_children(), key=lambda k: str(tree.data[k].get(column, "")), reverse=reverse)
+        tree.set_children("", *keys)
 
     def populate(self):
+        query = self.filter.get().casefold()
         for tree, rows in ((self.table, self.report.get("findings", [])), (self.extra, self.tools)):
+            selected = {id(tree.data[k]) for k in tree.selection()}
+            focused = tree.data.get(tree.focus())
             tree.delete(*tree.get_children())
             tree.data = {}
+            columns = tree["columns"]
             for row in rows:
-                if self.filter.get().casefold() in json.dumps(row, ensure_ascii=False).casefold():
-                    key = tree.insert("", "end", values=[str(row.get(c, ""))[:500] for c in tree["columns"]])
-                    tree.data[key] = row
+                values = [str(row.get(c, "")) for c in columns]
+                if query and not any(query in value.casefold() for value in values):
+                    if query not in json.dumps(row, ensure_ascii=False).casefold():
+                        continue
+                key = tree.insert("", "end", values=[value[:500] for value in values])
+                tree.data[key] = row
+                if id(row) in selected:
+                    tree.selection_add(key)
+                if row is focused:
+                    tree.focus(key)
+            self.sort(tree)
 
     def selection(self):
         if self.tabs.index("current") == 2:
@@ -146,7 +163,14 @@ class Window:
         tree = self.extra if self.tabs.index("current") == 3 else self.table
         return [tree.data[k] for k in tree.selection()]
 
-    def show_selection(self):
+    def show_selection(self, event=None):
+        if event is not None:
+            tree = event.widget
+            key = tree.identify_row(event.y)
+            if not key or tree.identify_region(event.x, event.y) != "cell":
+                return
+            tree.selection_set(key)
+            tree.focus(key)
         self.evidence_rows = self.selection()
         self.display(self.details, self.evidence_rows)
         self.tabs.select(2)
@@ -154,7 +178,11 @@ class Window:
     def display(self, widget, data):
         widget.configure(state="normal")
         widget.delete("1.0", "end")
-        widget.insert("end", json.dumps(data, indent=2, ensure_ascii=False)[:250000])
+        text = json.dumps(data, indent=2, ensure_ascii=False)
+        limit = 250_000
+        if len(text) > limit:
+            text = f"Showing the first {limit:,} of {len(text):,} characters.\n\n{text[:limit]}"
+        widget.insert("end", text)
         widget.configure(state="disabled")
 
     def copy(self, data):
@@ -291,7 +319,7 @@ class Window:
             self.step.set("")
             self.step.configure(values=[])
             self.display(self.guide, {})
-        if self.operation == "analyze" and not getattr(self, "automatic", False):
+        if self.operation in ("analyze", "compare") and not getattr(self, "automatic", False):
             self.analyzed = None
             self.report = {}
             self.tools = [x for x in self.tools if x["status"] != "output"]
@@ -352,7 +380,11 @@ class Window:
         if self.closing:
             self.root.destroy()
             return
-        self.status.set(str(data.get("errors") or data.get("reason") or data["status"])[:180])
+        capture = self.report if self.operation == "analyze" else data
+        notice = ""
+        if capture.get("process_left_running"):
+            notice = f"Process {capture['pid']} was running when recording ended. "
+        self.status.set(notice + str(data.get("errors") or data.get("reason") or data["status"])[:180])
         if data["status"] == "error":
             self.evidence_rows = []
             self.display(self.details, data)
@@ -396,8 +428,6 @@ class Window:
             for item in data.get("artifacts", []):
                 for name, value in item.get("additional", {}).items():
                     self.tools.append({"name": name, "status": "output", "description": item["artifact"], "value": value})
-            if data.get("process_left_running"):
-                self.status.set(f"Recording ended. Process {data['pid']} is still running.")
             self.display(self.raw, data)
             self.display(self.details, data.get("artifacts", data))
             self.display(self.overview, engine.overview(data))
@@ -412,8 +442,8 @@ class Window:
                         self.analyze()
                     finally:
                         self.automatic = False
-                    if self.child and data.get("process_left_running"):
-                        self.status.set(f"Analyzing. Process {data['pid']} is still running.")
+                    if notice:
+                        self.status.set(notice + self.status.get())
         self.populate()
 
     def cancel(self):

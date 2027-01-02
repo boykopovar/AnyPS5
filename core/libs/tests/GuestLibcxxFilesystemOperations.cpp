@@ -23,6 +23,9 @@ constexpr auto Filename = _ZNKSt3__14__fs10filesystem4path10__filenameEv_nid_pos
 constexpr auto Extension = _ZNKSt3__14__fs10filesystem4path11__extensionEv_nid_postfix;
 constexpr auto ParentPath = _ZNKSt3__14__fs10filesystem4path13__parent_pathEv_nid_postfix;
 constexpr auto Status = _ZNSt3__14__fs10filesystem8__statusERKNS1_4pathEPNS_10error_codeE_nid_postfix;
+constexpr auto SymlinkStatus = _ZNSt3__14__fs10filesystem16__symlink_statusERKNS1_4pathEPNS_10error_codeE_nid_postfix;
+constexpr auto LastWriteTime = _ZNSt3__14__fs10filesystem17__last_write_timeERKNS1_4pathEPNS_10error_codeE_nid_postfix;
+constexpr auto RemoveAll = _ZNSt3__14__fs10filesystem12__remove_allERKNS1_4pathEPNS_10error_codeE_nid_postfix;
 constexpr auto FileSize = _ZNSt3__14__fs10filesystem11__file_sizeERKNS1_4pathEPNS_10error_codeE_nid_postfix;
 constexpr auto GetCurrent = _ZNSt3__14__fs10filesystem14__current_pathEPNS_10error_codeE_nid_postfix;
 constexpr auto SetCurrent = _ZNSt3__14__fs10filesystem14__current_pathERKNS1_4pathEPNS_10error_codeE_nid_postfix;
@@ -36,6 +39,7 @@ constexpr int NoSuchFile = 2;
 constexpr int Exists = 17;
 constexpr int NotDirectory = 20;
 constexpr int IsDirectory = 21;
+constexpr int ReadOnly = 30;
 constexpr int NotSupported = 45;
 #ifndef _WIN32
 constexpr int NameTooLong = 63;
@@ -178,7 +182,7 @@ void CheckPaths() {
     }
 }
 
-void RequireStatus(const std::string& path, int type, int error, int permissions = -1) {
+void RequireStatus(const std::string& path, int type, int error, int permissions = -1, decltype(Status) query = Status) {
     struct {
         unsigned char type = 0xcc;
         std::array<unsigned char, 3> padding{0xcc, 0xcc, 0xcc};
@@ -186,7 +190,7 @@ void RequireStatus(const std::string& path, int type, int error, int permissions
     } status;
     static_assert(sizeof(status) == 8);
     ErrorCode code;
-    Require(Status(&status, GuestPath(path), &code) == &status, "__status did not return its result object for", path);
+    Require(query(&status, GuestPath(path), &code) == &status, "__status did not return its result object for", path);
     RequireError(code, error, "__status " + path);
     Require(status.type == static_cast<unsigned char>(type) && status.padding[0] == 0xcc, "__status type of", path);
     if (error != 0) Require(status.permissions == UnknownPermissions, "__status permissions of a missing", path);
@@ -323,6 +327,170 @@ void CheckOperations() {
     enter(base, 0);
 }
 
+void WriteFile(const std::filesystem::path& path) {
+    std::ofstream(path, std::ios::binary) << "hello";
+}
+
+void CheckSymlinkStatus([[maybe_unused]] const std::filesystem::path& host) {
+    const auto require = [](const std::string& path, int type, int error) { RequireStatus(path, type, error, -1, SymlinkStatus); };
+    require("t", 1, 0);
+    require("n", 2, 0);
+    require("missing", -1, NoSuchFile);
+    require("t/x", -1, NotDirectory);
+#ifndef _WIN32
+    std::filesystem::create_symlink("t", host / "link");
+    std::filesystem::create_symlink("missing", host / "dangling");
+    require("link", 3, 0);
+    RequireStatus("link", 1, 0);
+    require("dangling", 3, 0);
+    RequireStatus("dangling", -1, NoSuchFile);
+    require(std::string(2000, 'x'), 0, NameTooLong);
+    std::filesystem::remove(host / "link");
+    std::filesystem::remove(host / "dangling");
+#endif
+}
+
+int APS5_VABI DistantStat(const char*, FileStat* status) {
+    *status = {};
+    status->st_mtim = {INT64_MIN, 999999999};
+    return 0;
+}
+
+void CheckLastWriteTime() {
+    constexpr __int128 Earliest = static_cast<__int128>(static_cast<unsigned __int128>(1) << 127);
+    const auto lastWriteTime = [](const std::string& path, __int128 expected, int error) {
+        RequireResult([&](void* code) { return LastWriteTime(GuestPath(path), code); }, expected, error, "__last_write_time " + path);
+    };
+    const KernelTimeval times[2]{{1000000000, 0}, {1234567890, 250000}};
+    Require(utimes_nid_postfix("t", times) == 0, "utimes of the test file");
+    lastWriteTime("t", static_cast<__int128>(1234567890) * 1000000000 + 250000000, 0);
+    FileStat attributes{};
+    Require(stat_nid_postfix("n", &attributes) == 0, "stat of the test directory");
+    lastWriteTime("n", static_cast<__int128>(attributes.st_mtim.tv_sec) * 1000000000 + attributes.st_mtim.tv_nsec, 0);
+    lastWriteTime("missing", Earliest, NoSuchFile);
+    lastWriteTime("t/x", Earliest, NotDirectory);
+    const auto* const registered = RegisteredFilesystemForwards_nid_no_patch();
+    auto forwards = *registered;
+    forwards.posixStat = DistantStat;
+    RegisterFilesystemForwards_nid_no_patch(&forwards);
+    ErrorCode code;
+    const auto distant = LastWriteTime(GuestPath("t"), &code);
+    RegisterFilesystemForwards_nid_no_patch(registered);
+    RequireError(code, 0, "__last_write_time of a distant time");
+    Require(distant == static_cast<__int128>(INT64_MIN) * 1000000000 + 999999999, "__last_write_time lost the high bits");
+}
+
+int APS5_VABI DeniedLstat(const char* path, FileStat* status) {
+    if (std::string_view(path) == "tree/denied") {
+        *__error_nid_postfix() = 13;
+        return -1;
+    }
+    return lstat_nid_postfix(path, status);
+}
+
+void CheckRemoveAll(const std::filesystem::path& host) {
+    const auto removeAll = [](const std::string& path, std::uint64_t expected, int error) {
+        RequireResult([&](void* code) { return RemoveAll(GuestPath(path), code); }, expected, error, "__remove_all " + path);
+    };
+    const auto build = [&host] {
+        std::filesystem::create_directories(host / "tree/a/b");
+        std::filesystem::create_directories(host / "tree/empty");
+        WriteFile(host / "tree/one");
+        WriteFile(host / "tree/a/two");
+        WriteFile(host / "tree/a/b" / std::string(60, 'n'));
+    };
+    removeAll("missing", 0, 0);
+    removeAll("missing/x", 0, 0);
+    removeAll("t/x", UnknownSize, NotDirectory);
+    WriteFile(host / "single");
+    removeAll("single", 1, 0);
+    build();
+    removeAll("tree", 7, 0);
+    Require(!std::filesystem::exists(host / "tree"), "__remove_all left the tree");
+    build();
+    removeAll("tree/a/", 4, 0);
+    Require(!std::filesystem::exists(host / "tree/a") && std::filesystem::exists(host / "tree/one"), "__remove_all removed the wrong directory");
+    removeAll("tree", 3, 0);
+#ifndef _WIN32
+    build();
+    std::filesystem::create_directory_symlink("../n", host / "tree/link");
+    removeAll("tree/link", 1, 0);
+    std::filesystem::create_directory_symlink("../n", host / "tree/link");
+    removeAll("tree", 8, 0);
+    Require(std::filesystem::exists(host / "n/o"), "__remove_all followed a symbolic link");
+#endif
+
+    std::filesystem::create_directory(host / "tree");
+    WriteFile(host / "tree/denied");
+    const auto* const registered = RegisteredFilesystemForwards_nid_no_patch();
+    auto forwards = *registered;
+    forwards.posixLstat = DeniedLstat;
+    RegisterFilesystemForwards_nid_no_patch(&forwards);
+    ErrorCode code;
+    const auto child = RemoveAll(GuestPath("tree/denied"), &code);
+    ErrorCode parentCode;
+    const auto parent = RemoveAll(GuestPath("tree"), &parentCode);
+    RegisterFilesystemForwards_nid_no_patch(registered);
+    RequireError(code, 13, "__remove_all of a denied entry");
+    RequireError(parentCode, NotEmpty, "__remove_all of a directory with a denied entry");
+    Require(child == UnknownSize && parent == UnknownSize && std::filesystem::exists(host / "tree/denied"), "__remove_all ignored a denied entry");
+    removeAll("tree", 2, 0);
+}
+
+void CheckRemoveAllApp0(const std::filesystem::path& host) {
+    const auto removeAll = [](const std::string& path, std::uint64_t expected, int error) {
+        RequireResult([&](void* code) { return RemoveAll(GuestPath(path), code); }, expected, error, "__remove_all " + path);
+    };
+    const auto app0 = host / "title/app0";
+    std::filesystem::create_directories(app0 / "data/inner");
+    std::filesystem::create_directories(host / "title/beside");
+    for (const char* const file : {"title/before", "title/zlast", "title/app0/eboot.bin", "title/app0/data/one", "title/app0/data/inner/two"}) WriteFile(host / file);
+    const auto entries = [&host] {
+        std::size_t count = 0;
+        for (const auto& entry : std::filesystem::recursive_directory_iterator(host / "title")) count += entry.exists() ? 1 : 0;
+        return count;
+    };
+    const auto complete = entries();
+    const auto refuse = [&](const std::string& path) {
+        removeAll(path, UnknownSize, ReadOnly);
+        Require(entries() == complete, "__remove_all deleted part of the title through", path);
+    };
+    const char* const sandbox = "/mnt/sandbox/TEST00000_000/app0";
+    const char* const nested = "/libcxx-filesystem-operations/outer/app0";
+    AddPathAlias_nid_no_patch("/app0", app0.string().c_str());
+    AddPathAlias_nid_no_patch(sandbox, app0.string().c_str());
+    for (const char* const path : {"/app0", "/app0/", "/app0/.", "/app0/data/..", "/mnt/sandbox/TEST00000_000/app0", "/mnt/sandbox/TEST00000_000/app0/data/..",
+                                   "title/app0", "title", "title/", "title/beside/..", "."})
+        refuse(path);
+#ifndef _WIN32
+    std::filesystem::create_directory_symlink("title", host / "way");
+    std::filesystem::create_directory_symlink("title/app0", host / "link");
+    for (const char* const path : {"way/", "way/app0", "way/app0/data/..", "link/"}) refuse(path);
+    removeAll("link", 1, 0);
+    removeAll("way", 1, 0);
+    Require(entries() == complete, "__remove_all followed a link to the title");
+#endif
+    std::filesystem::create_directories(host / "outer/app0");
+    AddPathAlias_nid_no_patch(nested, app0.string().c_str());
+    removeAll("outer", UnknownSize, NotEmpty);
+    Require(entries() == complete, "__remove_all deleted the title through a mounted folder");
+    RemovePathAlias_nid_no_patch(nested);
+    removeAll("outer", 2, 0);
+
+    removeAll("title/beside", 1, 0);
+    removeAll("/app0/data", 4, 0);
+    removeAll("/mnt/sandbox/TEST00000_000/app0/eboot.bin", 1, 0);
+    Require(std::filesystem::is_empty(app0), "__remove_all must remove entries inside the title");
+    removeAll("/app0", UnknownSize, ReadOnly);
+    Require(std::filesystem::exists(app0), "__remove_all deleted an empty title folder");
+    std::filesystem::remove(app0);
+    removeAll("title", UnknownSize, ReadOnly);
+    Require(std::filesystem::exists(host / "title/before"), "__remove_all deleted the folder of a missing title folder");
+    RemovePathAlias_nid_no_patch(sandbox);
+    RemovePathAlias_nid_no_patch("/app0");
+    removeAll("title", 3, 0);
+}
+
 #ifndef __APPLE__
 struct ThrownError {
     const void* const* vtable;
@@ -382,16 +550,19 @@ void CheckExceptions() {
     RequireThrown([&] { std::array<unsigned char, 8> status{}; Status(&status, GuestPath(tooLong), nullptr); }, NameTooLong,
         "filesystem error: in posix_stat: failed to determine attributes for the specified path: File name too long [\"" + tooLong + "\"]", tooLong, "");
 #endif
+    RequireThrown([] { LastWriteTime(GuestPath("missing"), nullptr); }, NoSuchFile,
+        "filesystem error: in last_write_time: No such file or directory [\"missing\"]", "missing", "");
+    RequireThrown([] { RemoveAll(GuestPath("t/x"), nullptr); }, NotDirectory,
+        "filesystem error: in remove_all: Not a directory [\"t/x\"]", "t/x", "");
     std::array<unsigned char, 8> status{};
+    SymlinkStatus(&status, GuestPath("missing"), nullptr);
+    Require(status[0] == 0xff, "__symlink_status without an error_code must return not_found for a missing path");
+    status = {};
     Status(&status, GuestPath("missing"), nullptr);
     Require(status[0] == 0xff, "__status without an error_code must return not_found for a missing path");
     Require(!Remove(GuestPath("missing"), nullptr), "__remove without an error_code must return false for a missing path");
 }
 #endif
-
-void WriteFile(const std::filesystem::path& path) {
-    std::ofstream(path, std::ios::binary) << "hello";
-}
 
 }
 
@@ -413,6 +584,10 @@ int main() {
     Require(stat_nid_postfix("f", &attributes) == 0 && attributes.st_size == 5, "libkernel stat of the test file");
     const auto before = liveAllocations;
     CheckOperations();
+    CheckSymlinkStatus(host);
+    CheckLastWriteTime();
+    CheckRemoveAll(host);
+    CheckRemoveAllApp0(host);
     Require(liveAllocations == before, "operations leaked guest allocations");
 #ifndef __APPLE__
     CheckExceptions();

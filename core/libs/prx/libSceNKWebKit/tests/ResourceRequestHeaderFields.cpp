@@ -1,5 +1,6 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/tests/ResourceRequestPrograms.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -10,9 +11,9 @@
 
 using NKWebKit::HttpAbi::HTTPHeaderMap;
 using NKWebKit::HttpAbi::HTTPHeaderName;
-using NKWebKit::WebCoreAbi::ResourceRequestBase;
 using NKWebKit::WtfAbi::String;
 using NKWebKit::WtfAbi::StringImpl;
+using ResourceRequestPrograms::ForEachRequestLayout;
 
 static void Check(bool value, int line) {
     if (!value) {
@@ -42,18 +43,19 @@ static std::string Text(const String& value) {
     return std::string(static_cast<const char*>(value.impl->data), value.impl->length);
 }
 
-static HTTPHeaderMap& Headers(ResourceRequestBase& request) {
+static HTTPHeaderMap& Headers(auto& request) {
     return *reinterpret_cast<HTTPHeaderMap*>(&request.httpHeaderFields);
 }
 
-static ResourceRequestBase MakeRequest() {
-    ResourceRequestBase request = ResourceRequestBase();
+template<typename Request>
+static Request MakeRequest() {
+    Request request{};
     request.resourceRequestUpdated = true;
     request.platformRequestUpdated = true;
     return request;
 }
 
-static void Clear(ResourceRequestBase& request) {
+static void Clear(auto& request) {
     auto& map = Headers(request);
     while (map.common.size) _ZN7WebCore13HTTPHeaderMap6removeENS_14HTTPHeaderNameE(&map, map.common.buffer[0].key);
     while (map.uncommon.size) {
@@ -65,8 +67,9 @@ static void Clear(ResourceRequestBase& request) {
     map = HTTPHeaderMap{};
 }
 
+template<typename Request>
 static void TestNamedSetAndGet() {
-    auto request = MakeRequest();
+    auto request = MakeRequest<Request>();
     auto html = Make("text/html");
     auto json = Make("application/json");
     String htmlText(&html);
@@ -111,8 +114,9 @@ static void TestNamedSetAndGet() {
     Clear(request);
 }
 
+template<typename Request>
 static void TestAliases() {
-    auto request = MakeRequest();
+    auto request = MakeRequest<Request>();
     auto referrer = Make("https://example.test/page");
     auto agent = Make("Agent/1.0");
     auto origin = Make("https://example.test");
@@ -145,8 +149,9 @@ static void TestAliases() {
     Require(referrer.refCount == 4 && agent.refCount == 4 && origin.refCount == 4);
 }
 
+template<typename Request>
 static void TestAdd() {
-    auto request = MakeRequest();
+    auto request = MakeRequest<Request>();
     auto first = Make("gzip");
     auto second = Make("br");
     String firstText(&first);
@@ -180,8 +185,9 @@ static void TestAdd() {
     Require(first.refCount == 4 && second.refCount == 4);
 }
 
+template<typename Request>
 static void TestStringNames() {
-    auto request = MakeRequest();
+    auto request = MakeRequest<Request>();
     auto knownName = Make("content-TYPE");
     auto customName = Make("X-Custom");
     auto customNameOtherCase = Make("x-custom");
@@ -226,8 +232,9 @@ static void TestStringNames() {
     Require(one.refCount == 4 && two.refCount == 4);
 }
 
+template<typename Request>
 static void TestLongReferrer() {
-    auto request = MakeRequest();
+    auto request = MakeRequest<Request>();
     std::vector<char> characters(4097, 'a');
     StringImpl limit{4, 4096, characters.data(), 4};
     StringImpl tooLong{4, 4097, characters.data(), 4};
@@ -248,10 +255,11 @@ static void TestLongReferrer() {
         return std::string(static_cast<const char*>(stored.impl->data), stored.impl->length);
     };
     const std::string path(4096, 'a');
-    Require(referrerAfterSetting("https://user:pw@X.Test:443/" + path) == "https://x.test/");
+    const std::string end = ResourceRequestPrograms::IsWebKit610() ? "" : "/";
+    Require(referrerAfterSetting("https://user:pw@X.Test:443/" + path) == "https://x.test" + end);
     Require(!request.platformRequestUpdated);
-    Require(referrerAfterSetting("http://x.test:8080/" + path) == "http://x.test:8080/");
-    Require(referrerAfterSetting("file:///" + path) == "file:///");
+    Require(referrerAfterSetting("http://x.test:8080/" + path) == "http://x.test:8080" + end);
+    Require(referrerAfterSetting("file:///" + path) == "file://" + end);
     Require(referrerAfterSetting(std::string(4097, 'a')) == "null");
     Require(referrerAfterSetting("data:text/plain," + path) == "null");
 
@@ -265,8 +273,9 @@ static void TestLongReferrer() {
 
     request.resourceRequestUpdated = false;
     _ZN7WebCore19ResourceRequestBase15setHTTPReferrerERKN3WTF6StringE(&request, &hostText);
-    Require(Throws([&] { _ZN7WebCore19ResourceRequestBase15setHTTPReferrerERKN3WTF6StringE(&request, &tooLongText); }));
-    request.resourceRequestUpdated = true;
+    Require(!request.resourceRequestUpdated);
+    _ZN7WebCore19ResourceRequestBase15setHTTPReferrerERKN3WTF6StringE(&request, &tooLongText);
+    Require(request.resourceRequestUpdated && Text(_ZNK7WebCore19ResourceRequestBase12httpReferrerEv(&request)) == "null");
     Require(tooLong.refCount == 4 && hostImpl.refCount == 4);
 
     String null;
@@ -277,8 +286,44 @@ static void TestLongReferrer() {
     Clear(request);
 }
 
+template<typename Request>
+static void TestUpdateMark() {
+    auto request = MakeRequest<Request>();
+    auto valueImpl = Make("v");
+    auto nameImpl = Make("X-Name");
+    String value(&valueImpl);
+    String name(&nameImpl);
+    valueImpl.refCount += 2;
+    nameImpl.refCount += 2;
+    const auto marks = [&request](auto call) {
+        request.resourceRequestUpdated = false;
+        call();
+        return static_cast<bool>(request.resourceRequestUpdated);
+    };
+    Require(marks([&] { _ZN7WebCore19ResourceRequestBase18setHTTPHeaderFieldENS_14HTTPHeaderNameERKN3WTF6StringE(&request, HTTPHeaderName::Accept, &value); }));
+    Require(!marks([&] { Require(_ZNK7WebCore19ResourceRequestBase18hasHTTPHeaderFieldENS_14HTTPHeaderNameE(&request, HTTPHeaderName::Accept)); }));
+    Require(marks([&] { Require(Text(_ZNK7WebCore19ResourceRequestBase15httpHeaderFieldENS_14HTTPHeaderNameE(&request, HTTPHeaderName::Accept)) == "v"); }));
+    Require(marks([&] { _ZN7WebCore19ResourceRequestBase18setHTTPHeaderFieldERKN3WTF6StringES4_(&request, &name, &value); }));
+    Require(marks([&] { _ZN7WebCore19ResourceRequestBase18addHTTPHeaderFieldENS_14HTTPHeaderNameERKN3WTF6StringE(&request, HTTPHeaderName::Accept, &value); }));
+    Require(marks([&] { _ZN7WebCore19ResourceRequestBase18addHTTPHeaderFieldERKN3WTF6StringES4_(&request, &name, &value); }));
+    Require(marks([&] { _ZN7WebCore19ResourceRequestBase30addHTTPHeaderFieldIfNotPresentENS_14HTTPHeaderNameERKN3WTF6StringE(&request, HTTPHeaderName::Accept, &value); }));
+    Require(marks([&] { _ZN7WebCore19ResourceRequestBase15setHTTPReferrerERKN3WTF6StringE(&request, &value); }));
+    Require(marks([&] { _ZN7WebCore19ResourceRequestBase16setHTTPUserAgentERKN3WTF6StringE(&request, &value); }));
+    Require(marks([&] { _ZN7WebCore19ResourceRequestBase18setHTTPContentTypeERKN3WTF6StringE(&request, &value); }));
+    Require(marks([&] { Require(Text(_ZNK7WebCore19ResourceRequestBase12httpReferrerEv(&request)) == "v"); }));
+    Require(marks([&] { Require(Text(_ZNK7WebCore19ResourceRequestBase13httpUserAgentEv(&request)) == "v"); }));
+    Require(marks([&] { Require(Text(_ZNK7WebCore19ResourceRequestBase15httpContentTypeEv(&request)) == "v"); }));
+    Require(marks([&] { Require(Text(_ZNK7WebCore19ResourceRequestBase10httpOriginEv(&request)) == "<null>"); }));
+    Require(Text(_ZNK7WebCore19ResourceRequestBase15httpHeaderFieldENS_14HTTPHeaderNameE(&request, HTTPHeaderName::Accept)) == "v, v");
+    Require(Headers(request).common.size == 4 && Headers(request).uncommon.size == 1);
+
+    Clear(request);
+    Require(valueImpl.refCount == 4 && nameImpl.refCount == 4);
+}
+
+template<typename Request>
 static void TestRefusals() {
-    auto request = MakeRequest();
+    auto request = MakeRequest<Request>();
     auto valueImpl = Make("v");
     auto nameImpl = Make("X-Name");
     String value(&valueImpl);
@@ -287,27 +332,7 @@ static void TestRefusals() {
     nameImpl.refCount += 2;
     _ZN7WebCore19ResourceRequestBase18setHTTPHeaderFieldENS_14HTTPHeaderNameERKN3WTF6StringE(&request, HTTPHeaderName::Accept, &value);
     request.platformRequestUpdated = true;
-    request.resourceRequestUpdated = false;
 
-    Require(_ZNK7WebCore19ResourceRequestBase18hasHTTPHeaderFieldENS_14HTTPHeaderNameE(&request, HTTPHeaderName::Accept));
-    Require(Throws([&] { _ZNK7WebCore19ResourceRequestBase15httpHeaderFieldENS_14HTTPHeaderNameE(&request, HTTPHeaderName::Accept); }));
-    Require(Throws([&] { _ZNK7WebCore19ResourceRequestBase12httpReferrerEv(&request); }));
-    Require(Throws([&] { _ZNK7WebCore19ResourceRequestBase15httpContentTypeEv(&request); }));
-    Require(Throws([&] { _ZNK7WebCore19ResourceRequestBase13httpUserAgentEv(&request); }));
-    Require(Throws([&] { _ZNK7WebCore19ResourceRequestBase10httpOriginEv(&request); }));
-    Require(Throws([&] { _ZN7WebCore19ResourceRequestBase18setHTTPHeaderFieldENS_14HTTPHeaderNameERKN3WTF6StringE(&request, HTTPHeaderName::Accept, &value); }));
-    Require(Throws([&] { _ZN7WebCore19ResourceRequestBase18setHTTPHeaderFieldERKN3WTF6StringES4_(&request, &name, &value); }));
-    Require(Throws([&] { _ZN7WebCore19ResourceRequestBase18addHTTPHeaderFieldENS_14HTTPHeaderNameERKN3WTF6StringE(&request, HTTPHeaderName::Accept, &value); }));
-    Require(Throws([&] { _ZN7WebCore19ResourceRequestBase18addHTTPHeaderFieldERKN3WTF6StringES4_(&request, &name, &value); }));
-    Require(Throws([&] { _ZN7WebCore19ResourceRequestBase30addHTTPHeaderFieldIfNotPresentENS_14HTTPHeaderNameERKN3WTF6StringE(&request, HTTPHeaderName::Age, &value); }));
-    Require(Throws([&] { _ZN7WebCore19ResourceRequestBase15setHTTPReferrerERKN3WTF6StringE(&request, &value); }));
-    Require(Throws([&] { _ZN7WebCore19ResourceRequestBase16setHTTPUserAgentERKN3WTF6StringE(&request, &value); }));
-    Require(Throws([&] { _ZN7WebCore19ResourceRequestBase18setHTTPContentTypeERKN3WTF6StringE(&request, &value); }));
-    Require(request.platformRequestUpdated);
-    Require(Headers(request).common.size == 1 && Headers(request).uncommon.size == 0);
-    Require(valueImpl.refCount == 6);
-
-    request.resourceRequestUpdated = true;
     Require(Throws([&] { _ZNK7WebCore19ResourceRequestBase15httpHeaderFieldENS_14HTTPHeaderNameE(nullptr, HTTPHeaderName::Accept); }));
     Require(Throws([&] { _ZNK7WebCore19ResourceRequestBase18hasHTTPHeaderFieldENS_14HTTPHeaderNameE(nullptr, HTTPHeaderName::Accept); }));
     Require(Throws([&] { _ZNK7WebCore19ResourceRequestBase12httpReferrerEv(nullptr); }));
@@ -327,11 +352,14 @@ static void TestRefusals() {
 }
 
 int main() {
-    TestNamedSetAndGet();
-    TestAliases();
-    TestAdd();
-    TestStringNames();
-    TestLongReferrer();
-    TestRefusals();
+    ForEachRequestLayout([]<typename Request>() {
+        TestNamedSetAndGet<Request>();
+        TestAliases<Request>();
+        TestAdd<Request>();
+        TestStringNames<Request>();
+        TestLongReferrer<Request>();
+        TestUpdateMark<Request>();
+        TestRefusals<Request>();
+    });
     return 0;
 }
