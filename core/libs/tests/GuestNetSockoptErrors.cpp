@@ -175,8 +175,8 @@ int main() {
     Require(SetOption(stream, socketLevel, 0x1200, &one, sizeof(one)) == 0);
     const std::int64_t timeout[2] = {2, 0};
     Require(SetOption(stream, socketLevel, 0x1005, timeout, sizeof(timeout)) == 0);
-    for (const int option : {0x4, 0x8, 0x10, 0x20, 0x80, 0x100, 0x200, 0x1001, 0x1002, 0x1005, 0x1006, 0x1007, 0x1008, 0x1016, 0x1105,
-             0x1106, 0x1109, 0x1200, 0x10000}) {
+    for (const int option : {0x4, 0x8, 0x10, 0x20, 0x80, 0x100, 0x200, 0x1001, 0x1002, 0x1005, 0x1006, 0x1007, 0x1008, 0x1011, 0x1012,
+             0x1013, 0x1016, 0x1017, 0x1105, 0x1106, 0x1107, 0x1108, 0x1109, 0x1200, 0x1201, 0x1203, 0x10000, 0x20000}) {
         const std::uint32_t full = option == 0x80 ? 8 : option == 0x1005 || option == 0x1006 ? 16 : 4;
         std::array<std::uint8_t, 24> reference{};
         size = static_cast<std::uint32_t>(reference.size());
@@ -206,6 +206,31 @@ int main() {
         RequireError(GetOption(stream, socketLevel, option, unmapped, &size), fault);
         Require(size == 24);
     }
+    for (const int socket : {stream, datagram}) {
+        for (const int option : {0x1011, 0x1012, 0x1013, 0x1017, 0x1107, 0x1108, 0x1201, 0x1203, 0x20000}) {
+            int value = -1;
+            size = sizeof(value);
+            Require(GetOption(socket, socketLevel, option, &value, &size) == 0);
+            Require(size == sizeof(value) && value == 0);
+        }
+        int value = -1;
+        size = sizeof(value);
+        RequireError(GetOption(socket, socketLevel, 0x40000, &value, &size), unsupported);
+    }
+    const int peer = sceNetSocket("sockopt-peer", 2, 6, 0);
+    Require(peer >= 0);
+    int peerValue = -1;
+    size = sizeof(peerValue);
+    Require(GetOption(peer, socketLevel, 0x20000, &peerValue, &size) == 0 && size == sizeof(peerValue) && peerValue == 0);
+    Require(SetOption(peer, socketLevel, 0x20000, &one, sizeof(one)) == 0);
+    peerValue = -1;
+    size = sizeof(peerValue);
+    Require(GetOption(peer, socketLevel, 0x20000, &peerValue, &size) == 0 && size == sizeof(peerValue) && peerValue == 1);
+    Require(SetOption(peer, socketLevel, 0x40000, &one, sizeof(one)) == 0);
+    peerValue = -1;
+    size = sizeof(peerValue);
+    Require(GetOption(peer, socketLevel, 0x40000, &peerValue, &size) == 0 && size == sizeof(peerValue) && peerValue == 1);
+    Require(sceNetSocketClose(peer) == 0);
     size = 4;
     Require(GetOption(stream, 6, 1, nullptr, &size) == 0 && size == 0);
     std::uint16_t narrow = 0xa5a5;

@@ -3,10 +3,12 @@
 #include "prx/libSceNKWebKit/include/ContextClientExports.hpp"
 #include "prx/libSceNKWebKit/src/Object.hpp"
 #include "prx/libSceNKWebKit/src/Preferences.hpp"
+#include "prx/libSceNKWebKit/src/SessionCookieJar.hpp"
 #include "prx/libSceNKWebKit/src/Types.hpp"
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -83,6 +85,7 @@ public:
     std::optional<float> customDeviceScaleFactor;
     bool isClosed = false;
     bool activeDOMObjectsAndAnimationsSuspended = false;
+    mutable std::mutex loadStateMutex;
     std::optional<std::u16string> title;
     Retained<URL> activeURL;
     Retained<URL> provisionalURL;
@@ -141,6 +144,7 @@ public:
     std::set<std::pair<std::string, std::string>> topFrameUniqueRedirectFromPairs;
     std::set<std::pair<std::string, std::string>> topFrameUniqueRedirectToPairs;
     std::unordered_set<std::string> veryPrevalentResourceHosts;
+    WebCoreAbi::SessionCookieJar cookies;
 };
 const Retained<Object>& DefaultWebsiteDataStore();
 

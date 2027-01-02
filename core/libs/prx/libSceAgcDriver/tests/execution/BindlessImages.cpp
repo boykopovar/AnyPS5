@@ -5,7 +5,6 @@
 #include "VulkanTestDevice.hpp"
 #include <algorithm>
 #include <array>
-#include <cstdlib>
 #include <cstring>
 #include <cstdlib>
 #include <iostream>
@@ -211,10 +210,6 @@ int main(int argc, char** argv) {
             const auto& reason = device->BindlessUnsupportedReason();
             Require(!reason.empty(), "a supported device failed to initialize the bindless heap");
             std::cout << "bindless images: skipped, the device lacks " << reason << '\n';
-            return VulkanTestSkipped;
-        }
-        if (heap && device->DriverId() == VK_DRIVER_ID_MESA_LLVMPIPE) {
-            std::cout << "bindless images: skipped, unproven on CPU Vulkan (llvmpipe): it faults on a raw-address load that no invocation takes (issue #29543)\n";
             return VulkanTestSkipped;
         }
         const char* lazy = std::getenv("APS5_BINDLESS_LAZY");
