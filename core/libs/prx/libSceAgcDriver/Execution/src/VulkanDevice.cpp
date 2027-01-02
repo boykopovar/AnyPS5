@@ -953,6 +953,7 @@ struct VulkanDevice::State {
     VkFence acquireFence = VK_NULL_HANDLE;
     VkCommandBuffer hmdCommands = VK_NULL_HANDLE;
     std::unique_ptr<PresentationScaler> hmdScaler;
+    std::array<std::unique_ptr<PresentationScaler>, 2> hmdEncoded;
     VkFence hmdFence = VK_NULL_HANDLE;
     VkPresentModeKHR presentMode = VK_PRESENT_MODE_FIFO_KHR;
     std::uint64_t presentedAddress = 0;
@@ -1741,6 +1742,7 @@ struct VulkanDevice::State {
             scaler.reset();
             hdrScaler.reset();
             hmdScaler.reset();
+            hmdEncoded = {};
             pipelineCache.reset();
             context.bufferPool.reset();
             bufferPool.reset();
@@ -5785,7 +5787,7 @@ bool VulkanDevice::PresentDisplayBuffer(const DisplayBuffer& buffer, const Displ
     return true;
 }
 
-bool VulkanDevice::HmdBlit(const DisplayBuffer& buffer, std::span<const VkImage> eyes, std::span<const VkExtent2D> extents) {
+bool VulkanDevice::HmdBlit(const DisplayBuffer& buffer, std::span<const VkImage> eyes, std::span<const VkExtent2D> extents, VkFormat format) {
     require(eyes.size() == 2 && extents.size() == 2, "the headset needs one image per eye");
     if (buffer.width < 2) return false;
     VkFilter filter = VK_FILTER_LINEAR;
@@ -5808,6 +5810,15 @@ bool VulkanDevice::HmdBlit(const DisplayBuffer& buffer, std::span<const VkImage>
     if (fromGuest || convert) {
         if (!state->hmdScaler) state->hmdScaler = std::make_unique<PresentationScaler>(graphicsContext(), VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_UNORM);
         state->hmdScaler->EnsureSourceImage(buffer.width, buffer.height);
+    }
+    const bool srgb = format == VK_FORMAT_R8G8B8A8_SRGB || format == VK_FORMAT_B8G8R8A8_SRGB;
+    if (srgb) {
+        const VkFormat encoded = format == VK_FORMAT_R8G8B8A8_SRGB ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_B8G8R8A8_UNORM;
+        for (std::uint32_t eye = 0; eye < 2; ++eye) {
+            auto& scaled = state->hmdEncoded[eye];
+            if (!scaled || scaled->SourceFormat() != encoded) scaled = std::make_unique<PresentationScaler>(graphicsContext(), encoded, encoded);
+            scaled->EnsureSourceImage(extents[eye].width, extents[eye].height);
+        }
     }
     SubmitRecorded(false);
     auto device = state->device;
@@ -5880,7 +5891,21 @@ bool VulkanDevice::HmdBlit(const DisplayBuffer& buffer, std::span<const VkImage>
         region.srcOffsets[1] = {area.sourceRight, static_cast<std::int32_t>(buffer.height), 1};
         region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         region.dstOffsets[1] = {area.targetWidth, static_cast<std::int32_t>(extents[eye].height), 1};
-        blit(commands, source, sourceLayout, eyes[eye], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region, filter);
+        if (!srgb) {
+            blit(commands, source, sourceLayout, eyes[eye], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region, filter);
+            continue;
+        }
+        const VkImage scaled = state->hmdEncoded[eye]->SourceImage();
+        const auto toWrite = imageBarrier(scaled, 0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        pipelineBarrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &toWrite);
+        blit(commands, source, sourceLayout, scaled, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region, filter);
+        const auto toRead = imageBarrier(scaled, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        pipelineBarrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &toRead);
+        VkImageCopy copy{};
+        copy.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        copy.dstSubresource = copy.srcSubresource;
+        copy.extent = {static_cast<std::uint32_t>(area.targetWidth), extents[eye].height, 1};
+        state->DeviceFunction<PFN_vkCmdCopyImage>("vkCmdCopyImage")(commands, scaled, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, eyes[eye], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
     }
     std::array<VkImageMemoryBarrier, 3> after{
         imageBarrier(eyes[0], VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL),

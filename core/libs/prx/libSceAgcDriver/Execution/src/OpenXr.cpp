@@ -291,7 +291,7 @@ bool CreateSwapchains(Runtime& rt) {
     if (!Check(rt.xrEnumerateSwapchainFormats(rt.session, 0, &formatCount, nullptr), "xrEnumerateSwapchainFormats")) return false;
     std::vector<std::int64_t> formats(formatCount);
     if (!Check(rt.xrEnumerateSwapchainFormats(rt.session, formatCount, &formatCount, formats.data()), "xrEnumerateSwapchainFormats")) return false;
-    const std::array<std::int64_t, 4> preferred{VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_B8G8R8A8_SRGB};
+    const std::array<std::int64_t, 4> preferred{VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_B8G8R8A8_SRGB, VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_B8G8R8A8_UNORM};
     rt.swapchainFormat = formats.empty() ? 0 : formats.front();
     for (const auto format : preferred) {
         if (std::find(formats.begin(), formats.end(), format) != formats.end()) {
@@ -399,7 +399,7 @@ bool CopyEyes(Runtime& rt) {
     rt.shown.reset();
     try {
         const std::array<VkExtent2D, kEyes> extents{VkExtent2D{rt.eyes[0].width, rt.eyes[0].height}, VkExtent2D{rt.eyes[1].width, rt.eyes[1].height}};
-        rt.shown = Hmd::Show([&](const DisplayBuffer& buffer) { return DriverDetail::Driver::Get().HmdBlit(buffer, images, extents); });
+        rt.shown = Hmd::Show([&](const DisplayBuffer& buffer) { return DriverDetail::Driver::Get().HmdBlit(buffer, images, extents, static_cast<VkFormat>(rt.swapchainFormat)); });
     } catch (const ProcessShutdown&) {
         return false;
     } catch (const std::exception& error) {

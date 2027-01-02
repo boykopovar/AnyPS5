@@ -76,12 +76,12 @@ void Driver::UnregisterVideoOutput(std::uint32_t handle, const std::shared_ptr<I
     outputs.erase(it);
 }
 
-bool Driver::HmdBlit(const DisplayBuffer& buffer, std::span<const VkImage> eyes, std::span<const VkExtent2D> extents) {
+bool Driver::HmdBlit(const DisplayBuffer& buffer, std::span<const VkImage> eyes, std::span<const VkExtent2D> extents, VkFormat format) {
     CheckFailure();
     GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Present);
     std::lock_guard lock(GuestMemory::GpuMutex());
     const auto current = device.Load();
-    return current != nullptr && current->HmdBlit(buffer, eyes, extents);
+    return current != nullptr && current->HmdBlit(buffer, eyes, extents, format);
 }
 
 bool Driver::VideoOutputRegistered(std::uint32_t handle) {

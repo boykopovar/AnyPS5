@@ -43,9 +43,9 @@ constexpr std::uint32_t Height = 256;
 constexpr std::uint32_t Half = Width / 2;
 constexpr std::size_t BlockBytes = 1024u * 1024u;
 constexpr std::uint32_t Red = 0xffff0000u;
-constexpr std::uint32_t Yellow = 0xffffff00u;
+constexpr std::uint32_t Yellow = 0xff806000u;
 constexpr std::uint32_t Green = 0xff00ff00u;
-constexpr std::uint32_t Blue = 0xff0000ffu;
+constexpr std::uint32_t Blue = 0xff204080u;
 constexpr std::uint32_t White = 0xffffffffu;
 constexpr std::uint32_t Cleared = 0u;
 constexpr std::array<VkExtent2D, 2> Extents{VkExtent2D{96, 48}, VkExtent2D{64, 80}};
@@ -201,7 +201,7 @@ DisplayBuffer Prepare(std::uint8_t* memory) {
     return buffer;
 }
 
-std::vector<std::uint32_t> Read(const AgcDriver::Graphics::Context& context, VkImage image, VkExtent2D extent) {
+std::vector<std::uint32_t> Read(const AgcDriver::Graphics::Context& context, VkImage image, VkExtent2D extent, VkFormat format) {
     AgcDriver::Graphics::Buffer readback(context, std::size_t{extent.width} * extent.height * 4u, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
     AgcDriver::Graphics::CommandBatch batch(context);
     VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
@@ -222,6 +222,9 @@ std::vector<std::uint32_t> Read(const AgcDriver::Graphics::Context& context, VkI
     readback.Invalidate();
     std::vector<std::uint32_t> texels(std::size_t{extent.width} * extent.height);
     std::memcpy(texels.data(), readback.Bytes().data(), texels.size() * sizeof(std::uint32_t));
+    if (format == VK_FORMAT_R8G8B8A8_UNORM || format == VK_FORMAT_R8G8B8A8_SRGB) {
+        for (auto& texel : texels) texel = (texel & 0xff00ff00u) | (texel >> 16 & 0xffu) | (texel & 0xffu) << 16;
+    }
     return texels;
 }
 
@@ -303,13 +306,13 @@ void InputTests() {
     Hmd::SetSession(false);
 }
 
-void CopyTests(AgcDriver::VulkanDevice& device) {
+void CopyTests(AgcDriver::VulkanDevice& device, VkFormat format) {
     GuestBlock block;
     const auto buffer = Prepare(block.Data());
     const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
-    const auto target = [](VkExtent2D extent) {
+    const auto target = [&](VkExtent2D extent) {
         AgcDriver::Graphics::ColorTarget result{};
-        result.format = VK_FORMAT_B8G8R8A8_UNORM;
+        result.format = format;
         result.extent = extent;
         result.bytes = std::size_t{extent.width} * extent.height * 4u;
         return result;
@@ -319,22 +322,22 @@ void CopyTests(AgcDriver::VulkanDevice& device) {
     const AgcDriver::Graphics::RenderTarget right(context, target(Extents[1]), false);
     const std::array<VkImage, 2> eyes{left.Image(), right.Image()};
 
-    Require(device.HmdBlit(buffer, eyes, Extents), "the eye buffer is not copied");
-    Expect(Read(context, eyes[0], Extents[0]), Extents[0], 0, Extents[0].width - 1, Red, Yellow, "left eye");
-    Expect(Read(context, eyes[1], Extents[1]), Extents[1], 1, Extents[1].width - 1, Green, Blue, "right eye");
+    Require(device.HmdBlit(buffer, eyes, Extents, format), "the eye buffer is not copied");
+    Expect(Read(context, eyes[0], Extents[0], format), Extents[0], 0, Extents[0].width - 1, Red, Yellow, "left eye");
+    Expect(Read(context, eyes[1], Extents[1], format), Extents[1], 1, Extents[1].width - 1, Green, Blue, "right eye");
 
     Hmd::SetMonoscopic(true);
-    Require(device.HmdBlit(buffer, eyes, Extents), "the monoscopic eye buffer is not copied");
+    Require(device.HmdBlit(buffer, eyes, Extents, format), "the monoscopic eye buffer is not copied");
     Hmd::SetMonoscopic(false);
     const auto shown = static_cast<std::uint32_t>(Hmd::RegionOf(1, true, Width, Extents[1].width).targetWidth);
-    Expect(Read(context, eyes[0], Extents[0]), Extents[0], 0, Extents[0].width - 1, Red, Yellow, "left eye, monoscopic");
-    const auto mirrored = Read(context, eyes[1], Extents[1]);
+    Expect(Read(context, eyes[0], Extents[0], format), Extents[0], 0, Extents[0].width - 1, Red, Yellow, "left eye, monoscopic");
+    const auto mirrored = Read(context, eyes[1], Extents[1], format);
     Expect(mirrored, Extents[1], 0, shown - 1, Red, Yellow, "right eye, monoscopic");
     Expect(mirrored, Extents[1], shown, Extents[1].width, Cleared, Cleared, "right eye outside the monoscopic picture");
 
     auto linear = buffer;
     linear.tilingMode = 1;
-    Require(!device.HmdBlit(linear, eyes, Extents), "a linear eye buffer is copied as a tiled one");
+    Require(!device.HmdBlit(linear, eyes, Extents, format), "a linear eye buffer is copied as a tiled one");
     device.WaitIdle();
 }
 
@@ -348,7 +351,7 @@ int main() {
         InputTests();
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
-        CopyTests(*device);
+        for (const auto format : {VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_SRGB, VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_SRGB}) CopyTests(*device, format);
         std::puts("headset output tests passed");
         return 0;
     } catch (const std::exception& error) {
