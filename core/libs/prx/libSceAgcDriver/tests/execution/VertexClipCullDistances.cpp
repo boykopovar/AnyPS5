@@ -58,8 +58,15 @@ constexpr std::array<float, 3> PositionX{-3.0f, 1.0f, 1.0f};
 constexpr std::array<float, 3> PositionY{-1.0f, -1.0f, 3.0f};
 constexpr std::array<float, 3> Negative{-1.0f, -1.0f, -1.0f};
 constexpr std::array<float, 3> Mixed{-1.0f, 1.0f, -1.0f};
+constexpr std::array<float, 3> Positive{1.0f, 1.0f, 1.0f};
+constexpr std::uint32_t EightDistances = DistanceVector | 0x0f0fu;
 
-enum class Visible { All, None, X, Y, XAndY };
+using Positions = std::array<std::array<float, 4>, 3>;
+constexpr Positions Screen{{{PositionX[0], PositionY[0], 0.5f, 1.0f}, {PositionX[1], PositionY[1], 0.5f, 1.0f}, {PositionX[2], PositionY[2], 0.5f, 1.0f}}};
+constexpr Positions ZeroW{{{-1.0f, -1.0f, 0.0f, 0.0f}, {1.0f, -1.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f, 0.0f}}};
+constexpr Positions ZeroVertex{{{-1.0f, -0.5f, 0.0f, 1.0f}, {1.0f, -0.5f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f, 0.0f}}};
+
+enum class Visible { All, None, X, Y, XAndY, NothingBelow };
 
 struct Row {
     const char* name;
@@ -68,9 +75,10 @@ struct Row {
     std::array<float, 3> component0;
     std::array<float, 3> component1;
     std::array<float, 3> component2;
+    Positions positions = Screen;
 };
 
-const std::array<Row, 7> Rows{{
+const std::array<Row, 11> Rows{{
     {"no enable bits", DistanceVector, Visible::All, Negative, Negative, Negative},
     {"clip plane 0 from component 0", DistanceVector | 0x1u, Visible::X, PositionX, Negative, Negative},
     {"clip plane 1 alone, from component 1", DistanceVector | 0x2u, Visible::Y, Negative, PositionY, Negative},
@@ -78,6 +86,10 @@ const std::array<Row, 7> Rows{{
     {"cull plane 0, every vertex negative", DistanceVector | 0x100u, Visible::None, Negative, Negative, Negative},
     {"cull plane 0, one vertex not negative", DistanceVector | 0x100u, Visible::All, Mixed, Negative, Negative},
     {"cull plane 0 from component 2, sparse 0x4", DistanceVector | 0x400u, Visible::None, Mixed, Negative, Negative},
+    {"no enable bits, every w 0", DistanceVector, Visible::None, Positive, Positive, Positive, ZeroW},
+    {"eight distances, every w 0", EightDistances, Visible::None, Positive, Positive, Positive, ZeroW},
+    {"no enable bits, a vertex at (0, 0, 0, 0)", DistanceVector, Visible::NothingBelow, Positive, Positive, Positive, ZeroVertex},
+    {"eight distances, a vertex at (0, 0, 0, 0)", EightDistances, Visible::NothingBelow, Positive, Positive, Positive, ZeroVertex},
 }};
 
 std::array<std::uint32_t, 4> BufferDescriptor(const void* data, std::uint32_t stride, std::uint32_t count) {
@@ -90,7 +102,8 @@ bool Expected(Visible visible, std::uint32_t pixel) {
     const double y = 1.0 - 2.0 * ((pixel / Width) + 0.5) / Height;
     switch (visible) {
         case Visible::All: return true;
-        case Visible::None: return false;
+        case Visible::None:
+        case Visible::NothingBelow: return false;
         case Visible::X: return x >= 0.0;
         case Visible::Y: return y >= 0.0;
         case Visible::XAndY: return x >= 0.0 && y >= 0.0;
@@ -102,9 +115,11 @@ void Draw(AgcDriver::VulkanDevice& device, std::uint32_t waveSize, const Row& ro
     Pixels.fill(std::byte{0});
     std::array<Vertex, 3> vertices{};
     for (std::size_t i = 0; i < vertices.size(); ++i) {
-        vertices[i] = {{PositionX[i], PositionY[i], 0.5f, 1.0f}, {row.component0[i], row.component1[i], row.component2[i], 0.0f}};
+        vertices[i] = {row.positions[i], {row.component0[i], row.component1[i], row.component2[i], 0.0f}};
     }
 
+    auto target = device.Target();
+    if (row.control == EightDistances) target.depthRangeRemap = false;
     std::vector<std::uint32_t> vertexUserData(mesh ? 12u : 4u, 0u);
     const auto vertexBuffer = BufferDescriptor(vertices.data(), sizeof(Vertex), static_cast<std::uint32_t>(vertices.size()));
     std::copy(vertexBuffer.begin(), vertexBuffer.end(), vertexUserData.begin() + (mesh ? 8 : 0));
@@ -117,7 +132,7 @@ void Draw(AgcDriver::VulkanDevice& device, std::uint32_t waveSize, const Row& ro
     ShaderRecompiler::RecompileRequest vertex{
         {stage, reinterpret_cast<std::uintptr_t>(code.data()), code, 0, {}},
         {waveSize, 0, vertexUserData, std::nullopt, std::nullopt, vertexInfo, vertexMemory},
-        device.Target(),
+        target,
         {0, 0, 0, mesh ? ShaderRecompiler::MeshDrawPushOffsetBytes : 64u}
     };
     if (mesh) vertex.graphics = ShaderRecompiler::GraphicsCompileContext{0, {}, Subgroup, std::nullopt, {draw.indexAddress, draw.indexCount, draw.indexSize, draw.instanceCount}};
@@ -134,14 +149,14 @@ void Draw(AgcDriver::VulkanDevice& device, std::uint32_t waveSize, const Row& ro
     ShaderRecompiler::RecompileRequest fragment{
         {ShaderStage::Fragment, reinterpret_cast<std::uintptr_t>(PixelCode.data()), PixelCode, 0, {}},
         {waveSize, 0, pixelUserData, std::nullopt, pixel, std::nullopt, pixelMemory},
-        device.Target(),
-        PixelPushLayout(vertexPush, device.Target())
+        target,
+        PixelPushLayout(vertexPush, target)
     };
     fragment.useCache = false;
     const auto pixelResult = ShaderRecompiler::Recompile(fragment);
     const std::array<AgcDriver::Graphics::CompiledShader, 2> shaders{{
         {stage, &vertexResult, 0},
-        {ShaderStage::Fragment, &pixelResult, PixelPushOffset(vertexPush, device.Target())}
+        {ShaderStage::Fragment, &pixelResult, PixelPushOffset(vertexPush, target)}
     }};
 
     AgcDriver::Graphics::State state{};
@@ -170,6 +185,7 @@ void Check(const Row& row, std::uint32_t waveSize, bool mesh) {
     for (std::uint32_t pixel = 0; pixel < Width * Height; ++pixel) {
         const auto value = std::to_integer<std::uint8_t>(Pixels[pixel * 4u]);
         Require(value == 0u || value == 255u, what + ": pixel " + std::to_string(pixel) + " stored " + std::to_string(value));
+        if (row.visible == Visible::NothingBelow && pixel / Width < Height * 3u / 4u) continue;
         const bool written = value == 255u;
         const bool expected = Expected(row.visible, pixel);
         Require(written == expected, what + ": pixel (" + std::to_string(pixel % Width) + ", " + std::to_string(pixel / Width) + ") is " + (written ? "written" : "clear") + ", expected " + (expected ? "written" : "clear"));
