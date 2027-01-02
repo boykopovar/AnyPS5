@@ -951,7 +951,7 @@ void SharedPendingReuse(AgcDriver::VulkanDevice& device, std::uint8_t* texels) {
         const auto before = behind ? source->Version() : 0;
         ShaderResources::ProofReport report;
         if (!proved || !resources->Revalidate(shader, &report)) resources = std::make_shared<ShaderResources>(context, shader);
-        if (behind) Require(source->Version() != before, std::string(proved ? "a proved view" : "a cached view") + " of the array was used without the draw's results of slice " + std::to_string(drawnSlice));
+        if (behind) Require(source->Version() != before && !source->Behind(surface + drawnSlice * LayerBytes, LayerBytes), std::string(proved ? "a proved view" : "a cached view") + " of the array was used without the draw's results of slice " + std::to_string(drawnSlice));
         shared += behind;
         refreshed += report.path == ShaderResources::ProofPath::OwnRefreshed;
         Require(!proved || !behind || !tracked || report.audited || report.path == ShaderResources::ProofPath::OwnRefreshed, "a proof of the array beside the draw's results did not refresh the array's own image");
