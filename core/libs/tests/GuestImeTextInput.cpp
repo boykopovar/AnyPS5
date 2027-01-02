@@ -200,14 +200,20 @@ void CheckEditingRange() {
     Open(param);
     const std::string text = "a\xf0\x9f\x98\x80\xe4\xbb\x8a\xf0\x9f\x8c\x8dxy";
 #ifdef __APPLE__
-    Edit("a\t\xf0\x9f\x98\x80\nbc", 2, 3);
-    const auto filtered = View();
-    Require(filtered.preedit == u"a\U0001f600bc" && filtered.preeditCursor == 1 && filtered.preeditSelection == 2, "filtered controls shifted the Cocoa preedit selection");
     constexpr int afterEmoji = 3;
     constexpr int selection = 3;
 #else
     constexpr int afterEmoji = 2;
     constexpr int selection = 2;
+#endif
+    const std::string mixed = std::string(30, 'a') + "\t\xf0\x9f\x98\x80" "a\nbc";
+    EditExtended(mixed.c_str(), 30 + afterEmoji, 3);
+    const auto range = View();
+    Require(range.preedit == std::u16string(30, u'a') + u"\U0001f600abc" && range.preeditCursor == 32 && range.preeditSelection == 2, "extended preedit range shifted when filtering controls");
+#ifdef __APPLE__
+    Edit("a\t\xf0\x9f\x98\x80\nbc", 2, 3);
+    const auto filtered = View();
+    Require(filtered.preedit == u"a\U0001f600bc" && filtered.preeditCursor == 1 && filtered.preeditSelection == 2, "filtered controls shifted the Cocoa preedit selection");
 #endif
     Edit(text.c_str(), afterEmoji, 0);
     Require(View().preeditCursor == 3 && View().preeditSelection == 0, "a preedit caret after a supplementary character skipped the next character");
