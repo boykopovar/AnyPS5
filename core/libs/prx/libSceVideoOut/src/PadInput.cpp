@@ -176,6 +176,7 @@ void PadInput::openController(int deviceIndex) {
     slots[slot].state = {};
     slots[slot].heldHostButtons = {};
     slots[slot].remappedHeldButtons = 0;
+    slots[slot].uncapturedHostButtons = 0;
     readBindings(slot);
     readHost(slot);
     slots[slot].outputSequence = 0;
@@ -363,6 +364,7 @@ void PadInput::closeController(int slot) {
     slots[slot].state = {};
     slots[slot].heldHostButtons = {};
     slots[slot].remappedHeldButtons = 0;
+    slots[slot].uncapturedHostButtons = 0;
     slots[slot].outputState = {};
     slots[slot].outputPending = false;
     if (slot > 0) {
@@ -630,6 +632,7 @@ PadInputState PadInput::sampleController(int slot) {
     };
     auto& host = slots[slot];
     host.remappedHeldButtons = 0;
+    host.uncapturedHostButtons = 0;
     for (std::size_t index = 0; index < DefaultControllerButtons.size(); ++index) {
         if (!host.hostButtons[index]) {
             host.heldHostButtons[index] = false;
@@ -640,10 +643,12 @@ PadInputState PadInput::sampleController(int slot) {
             ? Pad::PadButton::None : DefaultControllerButtons[index];
         const auto button = appliedMapping->ControllerButton(slot, index).value_or(defaultButton);
         const auto mask = static_cast<std::uint32_t>(button.value);
-        if (host.heldHostButtons[index] && (host.heldThroughCapture & mask) == 0) {
-            host.remappedHeldButtons |= mask;
+        if (host.heldHostButtons[index]) {
+            if ((host.heldThroughCapture & mask) == 0) host.remappedHeldButtons |= mask;
+            else result.buttons |= mask;
             continue;
         }
+        host.uncapturedHostButtons |= mask;
         press(button, source == SDL_CONTROLLER_BUTTON_TOUCHPAD);
     }
 
@@ -906,6 +911,7 @@ PadInputState PadInput::handOff(int slot, PadInputState state) {
         held = state.buttons;
         slots[slot].heldTouchLeft = state.touchLeft;
         slots[slot].heldTouchRight = state.touchRight;
+        slots[slot].uncapturedHostButtons = 0;
         if (slots[slot].controller != nullptr) slots[slot].heldHostButtons = slots[slot].hostButtons;
         PadInputState neutral;
         neutral.hasMotion = false;
@@ -914,20 +920,22 @@ PadInputState PadInput::handOff(int slot, PadInputState state) {
         return neutral;
     }
     held &= state.buttons;
-    state.buttons &= ~held;
+    const auto suppressed = held & ~slots[slot].uncapturedHostButtons;
+    state.buttons &= ~suppressed;
     slots[slot].heldTouchLeft &= state.touchLeft;
     slots[slot].heldTouchRight &= state.touchRight;
     if (slots[slot].heldTouchLeft) state.touchLeft = false;
     if (slots[slot].heldTouchRight) state.touchRight = false;
-    if ((held & static_cast<std::uint32_t>(Pad::PadButton::L2)) != 0) state.analogButtonsL2 = 0;
-    if ((held & static_cast<std::uint32_t>(Pad::PadButton::R2)) != 0) state.analogButtonsR2 = 0;
+    if ((suppressed & static_cast<std::uint32_t>(Pad::PadButton::L2)) != 0) state.analogButtonsL2 = 0;
+    if ((suppressed & static_cast<std::uint32_t>(Pad::PadButton::R2)) != 0) state.analogButtonsR2 = 0;
     return state;
 }
 
 void PadInput::publish(std::uint64_t frame, int slot) {
     if (slot < 0 || slot >= PAD_MAX_CONTROLLERS) return;
     auto controller = slots[slot].state.TakeForPublication();
-    if (slots[slot].touchFromButton && (slots[slot].heldThroughCapture & static_cast<std::uint32_t>(Pad::PadButton::TouchPad)) != 0) controller.touch = {};
+    const auto suppressed = slots[slot].heldThroughCapture & ~slots[slot].uncapturedHostButtons;
+    if (slots[slot].touchFromButton && (suppressed & static_cast<std::uint32_t>(Pad::PadButton::TouchPad)) != 0) controller.touch = {};
     if (slot == 0) {
         const auto composed = port0.Connected() ? keyboardMouse.Compose(controller) : PadInputState{};
         const auto state = handOff(0, composed);

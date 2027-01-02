@@ -525,6 +525,19 @@ void ControllerHotkeysAfterModal(PadInput& padInput, DisplayWindow& window, int 
         padInput.Update(window);
         Require((Pad::ReadState(0).buttons & (Cross | Circle | Square)) == expected, where);
     };
+    writeConfig("Square");
+    reloadMapping();
+    for (bool releaseHeldFirst : {false, true}) {
+        Require(ModalDialogOpen_nid_postfix(request));
+        button(SDL_CONTROLLER_BUTTON_A, true);
+        ModalDialogClose_nid_postfix();
+        button(SDL_CONTROLLER_BUTTON_X, true);
+        expectFace(Square);
+        button(releaseHeldFirst ? SDL_CONTROLLER_BUTTON_A : SDL_CONTROLLER_BUTTON_X, false);
+        expectFace(releaseHeldFirst ? Square : 0);
+        button(releaseHeldFirst ? SDL_CONTROLLER_BUTTON_X : SDL_CONTROLLER_BUTTON_A, false);
+        expectFace(0);
+    }
     for (bool capture : {false, true}) {
         writeConfig("Circle");
         reloadMapping();
