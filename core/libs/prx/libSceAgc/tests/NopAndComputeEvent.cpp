@@ -43,7 +43,17 @@ void testNop() {
     check(padding == storage.words.data() + 1 && std::equal(expected.begin(), expected.end(), padding), "four-dword NOP packet mismatch");
     check(storage.buffer.cursor_up == storage.words.data() + 5 && storage.words[5] == 0xaaaaaaaau, "NOP cursor advance mismatch");
     check(sceAgcCbNopGetSize(4) == expected.size() * sizeof(std::uint32_t), "four-dword NOP size mismatch");
-    expectFailure(storage, [&] { sceAgcCbNop_nid_postfix(&storage.buffer, 0); }, "an empty NOP was accepted");
+}
+
+void testEmptyNop() {
+    Storage storage;
+    storage.words.fill(0xaaaaaaaau);
+    const auto untouched = storage.words;
+    check(sceAgcCbNop_nid_postfix(&storage.buffer, 0) == nullptr, "an empty NOP did not return null");
+    check(storage.buffer.cursor_up == storage.words.data() && storage.words == untouched, "an empty NOP wrote to the command buffer");
+    check(sceAgcCbNopGetSize(0) == 0, "empty NOP size mismatch");
+    const auto* next = sceAgcCbNop_nid_postfix(&storage.buffer, 1);
+    check(next == storage.words.data() && next[0] == 0xffff1000u, "a NOP after an empty one is not at the cursor");
 }
 
 void testComputeEventWrite() {
@@ -75,6 +85,7 @@ void testComputeEventWrite() {
 int main() {
     try {
         testNop();
+        testEmptyNop();
         testComputeEventWrite();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());

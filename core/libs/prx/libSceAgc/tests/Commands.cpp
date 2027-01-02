@@ -216,7 +216,7 @@ void testNop() {
     check(single == storage.words.data() && pair == single + 1 && triple == pair + 2, "incorrect NOP placement");
     check(std::equal(expected.begin(), expected.end(), storage.words.begin()), "incorrect NOP packet");
     check(storage.buffer.cursor_up == storage.words.data() + 6, "incorrect NOP cursor advance");
-    expectFailure([&] { sceAgcCbNop_nid_postfix(&storage.buffer, 0); });
+    check(sceAgcCbNop_nid_postfix(&storage.buffer, 0) == nullptr, "an empty NOP did not return null");
     expectFailure([&] { sceAgcCbNop_nid_postfix(&storage.buffer, 0x4002u); });
     check(storage.buffer.cursor_up == storage.words.data() + 6, "invalid NOP advanced the cursor");
 
