@@ -35,6 +35,7 @@ namespace {
 
 std::atomic<void (*)(std::uint64_t, std::uint64_t)> bufferWaitObserver = nullptr;
 
+constexpr std::string_view MovDemuxer = "mov,mp4,m4a,3gp,3g2,mj2";
 constexpr std::uint32_t Ps5VideoPitchAlignment = 256;
 constexpr std::uint32_t Ps4VideoPitchAlignment = 64;
 constexpr std::uint32_t VideoBufferPitchAlignment = std::max(Ps5VideoPitchAlignment, Ps4VideoPitchAlignment);
@@ -960,7 +961,7 @@ private:
     bool canSeekFromAudio(int index) const {
         const auto* sound = format->streams[index];
         const std::string_view demuxer = format->iformat->name;
-        if (demuxer != "mov,mp4,m4a,3gp,3g2,mj2" && (demuxer != "matroska,webm" || sound->codecpar->codec_id == AV_CODEC_ID_AAC)) return false;
+        if (demuxer != MovDemuxer && (demuxer != "matroska,webm" || sound->codecpar->codec_id == AV_CODEC_ID_AAC)) return false;
         const int picture = video.stream.load();
         if (picture < 0) return true;
         const auto* image = format->streams[picture];
@@ -969,9 +970,17 @@ private:
     }
 
     int seek(std::uint64_t milliseconds) {
-        const auto position = static_cast<std::int64_t>(std::min<std::uint64_t>(milliseconds, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max() / 1000)) * 1000);
+        auto position = static_cast<std::int64_t>(std::min<std::uint64_t>(milliseconds, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max() / 1000)) * 1000);
         const auto origin = SourceStart(*format);
-        int reference = position == 0 ? audio.stream.load() : -1;
+        const int sound = audio.stream.load();
+        if (position > 0 && sound >= 0 && format->iformat->name == MovDemuxer) {
+            const auto* parameters = format->streams[sound]->codecpar;
+            if (parameters->codec_id == AV_CODEC_ID_AAC && parameters->frame_size > 0 && parameters->sample_rate > 0) {
+                const auto preroll = av_rescale_rnd(parameters->frame_size, AV_TIME_BASE, parameters->sample_rate, AV_ROUND_UP);
+                position = std::max<std::int64_t>(0, position - preroll);
+            }
+        }
+        int reference = position == 0 ? sound : -1;
         if (reference >= 0 && !canSeekFromAudio(reference)) reference = -1;
         auto target = reference >= 0 ? av_sat_sub64(origin, AV_TIME_BASE) : av_sat_add64(origin, position);
         if (reference >= 0) target = av_rescale_q(target, AVRational{1, AV_TIME_BASE}, format->streams[reference]->time_base);
