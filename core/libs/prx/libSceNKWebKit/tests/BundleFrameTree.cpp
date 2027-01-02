@@ -51,6 +51,13 @@ void RequireGuestFault(Function function, std::source_location location = std::s
     Require(threw, location);
 }
 
+NKWebKit::Retained<NKWebKit::SecurityOrigin> MakeOrigin(const char* text) {
+    const void* string = WKStringCreateWithUTF8CString(text);
+    const void* origin = WKSecurityOriginCreateFromString(string);
+    WKRelease(string);
+    return NKWebKit::Retained<NKWebKit::SecurityOrigin>::Adopt(const_cast<NKWebKit::SecurityOrigin*>(static_cast<const NKWebKit::SecurityOrigin*>(origin)));
+}
+
 NKWebKit::Retained<NKWebKit::BundleFrame> AddChild(NKWebKit::BundleFrame& parent) {
     auto child = NKWebKit::Make<NKWebKit::BundleFrame>();
     child->parentFrame = &parent;
@@ -93,8 +100,7 @@ void TestSubtreeOutlivesItsParent() {
         frame->pendingUnloadCount = 2;
         frame->url = NKWebKit::Make<NKWebKit::URL>("https://example.com/a");
         frame->provisionalURL = NKWebKit::Make<NKWebKit::URL>("https://example.com/b");
-        frame->securityOrigin = NKWebKit::Retained<NKWebKit::SecurityOrigin>::Adopt(const_cast<NKWebKit::SecurityOrigin*>(
-            static_cast<const NKWebKit::SecurityOrigin*>(WKSecurityOriginCreateFromString(WKStringCreateWithUTF8CString("https://example.com")))));
+        frame->securityOrigin = MakeOrigin("https://example.com");
     }
     main = nullptr;
     RequireDetached(*child);
@@ -146,8 +152,7 @@ void TestProperties() {
     frame->pendingUnloadCount = 3;
     frame->url = NKWebKit::Make<NKWebKit::URL>("https://example.com/a");
     frame->provisionalURL = NKWebKit::Make<NKWebKit::URL>("https://example.com/b");
-    frame->securityOrigin = NKWebKit::Retained<NKWebKit::SecurityOrigin>::Adopt(const_cast<NKWebKit::SecurityOrigin*>(
-        static_cast<const NKWebKit::SecurityOrigin*>(WKSecurityOriginCreateFromString(WKStringCreateWithUTF8CString("https://example.com")))));
+    frame->securityOrigin = MakeOrigin("https://example.com");
 
     const void* name = WKBundleFrameCopyName(frame.Get());
     const void* url = WKBundleFrameCopyURL(frame.Get());
