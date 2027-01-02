@@ -1125,6 +1125,10 @@ bool GuestArenaCollectWrites_nid_postfix(std::uintptr_t address, std::size_t byt
     return WindowsMappings::Get().Collect(address, bytes, pages, count, clear);
 }
 
+bool GuestArenaCollectPrivateWrites_nid_no_patch(std::uintptr_t address, std::size_t bytes, void** pages, std::size_t* count, bool clear) {
+    return WindowsMappings::Get().Collect(address, bytes, pages, count, clear, WindowsMappings::Collection::Private);
+}
+
 bool GuestArenaCollectArmedWrites_nid_postfix(std::uintptr_t address, std::size_t bytes, void** pages, std::size_t* count, bool clear) {
     return WindowsMappings::Get().Collect(address, bytes, pages, count, clear, WindowsMappings::Collection::Armed);
 }
@@ -1344,6 +1348,14 @@ bool armCompared() {
 void GuestArenaCompareWhenShared_nid_no_patch(std::uintptr_t address, std::size_t bytes) {
     if (armCompared()) return;
     WindowsMappings::Get().CompareWhenShared(address, bytes);
+}
+
+bool GuestArenaCompareWhenUnshared_nid_no_patch(std::uintptr_t address, std::size_t bytes) {
+    return WindowsMappings::Get().CompareWhenUnshared(address, bytes);
+}
+
+bool GuestArenaSharedViewsOverlap_nid_no_patch(std::uintptr_t address, std::size_t bytes) {
+    return WindowsMappings::Get().SharedViewsOverlap(address, bytes);
 }
 
 void GuestArenaCompareResidentWhenShared_nid_no_patch(std::uintptr_t address, std::size_t bytes) {
