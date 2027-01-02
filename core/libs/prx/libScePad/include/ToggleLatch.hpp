@@ -17,6 +17,10 @@ public:
         return (latched & buttons) != 0;
     }
 
+    bool MouseHeld(std::uint32_t buttons) const {
+        return (mouseLatched & buttons) != 0;
+    }
+
     bool ReleaseMouse() {
         if (mouseLatched == 0) return false;
         latched &= ~mouseLatched;

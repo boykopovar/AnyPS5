@@ -292,16 +292,27 @@ bool Pad::KeyboardMouse::Advance(Clock::time_point now) {
     return changed;
 }
 
-void Pad::KeyboardMouse::SetMouseMode(bool enabled) {
+void Pad::KeyboardMouse::SetMouseMode(bool enabled, Clock::time_point now) {
     if (enabled) setMouseTouch(std::nullopt);
     if (mouseMode && !enabled) clearMouseGyroMotion();
-    if (mouseMode && !enabled && titleReadsMouse) releaseMouseBindings();
+    if (mouseMode && !enabled && titleReadsMouse) releaseMouseBindings(now);
     mouseMode = enabled;
     mouse.Reset();
 }
 
-bool Pad::KeyboardMouse::releaseMouseBindings() {
-    bool changed = toggles.ReleaseMouse() || mouseTouch.has_value();
+bool Pad::KeyboardMouse::releaseMouseBindings(Clock::time_point now) {
+    bool changed = false;
+    if (configuration.settings.triggerRampMs > 0.0) {
+        for (std::size_t index = 0; index < configuration.bindings.size(); ++index) {
+            const auto& binding = configuration.bindings[index];
+            if (binding.control != InputControl::Button || (binding.button != PadButton::L2 && binding.button != PadButton::R2)) continue;
+            if (binding.mouseButton == MouseButton::None && binding.wheelDirection == 0 && binding.wheelTilt == 0) continue;
+            if (isToggleBinding(binding) ? !toggles.MouseHeld(static_cast<std::uint32_t>(binding.button)) : !pressed[index]) continue;
+            changed = Advance(now);
+            break;
+        }
+    }
+    changed = toggles.ReleaseMouse() || mouseTouch.has_value() || changed;
     setMouseTouch(std::nullopt);
     for (std::size_t index = 0; index < configuration.bindings.size(); ++index) {
         const auto& binding = configuration.bindings[index];
@@ -313,10 +324,10 @@ bool Pad::KeyboardMouse::releaseMouseBindings() {
     return changed;
 }
 
-bool Pad::KeyboardMouse::SetTitleReadsMouse(bool reads) {
+bool Pad::KeyboardMouse::SetTitleReadsMouse(bool reads, Clock::time_point now) {
     if (titleReadsMouse == reads) return false;
     titleReadsMouse = reads;
-    return reads && !mouseMode && releaseMouseBindings();
+    return reads && !mouseMode && releaseMouseBindings(now);
 }
 
 void Pad::KeyboardMouse::Release() {

@@ -704,7 +704,7 @@ PadInputState PadInput::sampleController(int slot) {
 
 void PadInput::HandleEvent(const SDL_Event& event, DisplayWindow& window) {
     const bool mappingChanged = applyMappingSnapshot();
-    const bool mouseReleased = keyboardMouse.SetTitleReadsMouse(MouseIsOpen_nid_no_patch());
+    const bool mouseReleased = keyboardMouse.SetTitleReadsMouse(MouseIsOpen_nid_no_patch(), std::chrono::steady_clock::now());
     if (mappingChanged || mouseReleased) publish(window.FrameNumber(), 0);
     if (event.type == SDL_CONTROLLERDEVICEADDED) {
         openController(event.cdevice.which);
@@ -842,8 +842,9 @@ void PadInput::Update(const DisplayWindow& window) {
             showMouseModeStatus();
         }
     }
-    const bool mouseReleased = keyboardMouse.SetTitleReadsMouse(MouseIsOpen_nid_no_patch());
-    const bool changed = keyboardMouse.Advance(std::chrono::steady_clock::now());
+    const auto now = std::chrono::steady_clock::now();
+    const bool mouseReleased = keyboardMouse.SetTitleReadsMouse(MouseIsOpen_nid_no_patch(), now);
+    const bool changed = keyboardMouse.Advance(now);
     const bool captured = ImeCapturesPad_nid_postfix() || ModalDialogCapturesInput_nid_postfix();
     const bool captureChanged = slots[0].intercepted != captured;
     if (slots[0].controller != nullptr || keyboardMouse.MouseMode() || changed || mouseReleased || captured || captureChanged || mappingChanged) {
