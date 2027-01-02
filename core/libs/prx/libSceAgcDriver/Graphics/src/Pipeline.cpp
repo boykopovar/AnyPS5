@@ -5,6 +5,7 @@
 #include "prx/libSceAgcDriver/Execution/include/CompileBudget.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceOverlay.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Depth16.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineLibrary.hpp"
@@ -625,22 +626,9 @@ RasterDepthClamp EffectiveDepthClamp(const Context& context, const State& state)
     return state.depthClamp;
 }
 
-std::uint32_t QuantizeDepth16Step(float value) {
-    if (!(value > 0.0f)) return 0u;
-    if (value >= 1.0f) return 65535u;
-    return static_cast<std::uint32_t>(std::rint(value * 65535.0f));
-}
-
 std::pair<float, float> HostDepthBounds(const Context& context, const State& state) {
     if (!FallbackDepth16(context, state)) return {state.minDepthBounds, state.maxDepthBounds};
-    const std::uint32_t minStep = QuantizeDepth16Step(state.minDepthBounds);
-    const std::uint32_t maxStep = QuantizeDepth16Step(state.maxDepthBounds);
-    if (minStep > maxStep) {
-        return {static_cast<float>(minStep) * (1.0f / 65535.0f), static_cast<float>(maxStep) * (1.0f / 65535.0f)};
-    }
-    const float minBound = minStep == 0u ? 0.0f : (static_cast<float>(minStep) - 0.25f) * (1.0f / 65535.0f);
-    const float maxBound = maxStep == 65535u ? 1.0f : (static_cast<float>(maxStep) + 0.25f) * (1.0f / 65535.0f);
-    return {minBound, maxBound};
+    return Depth16Bounds(state.minDepthBounds, state.maxDepthBounds);
 }
 
 std::vector<std::uint32_t> QuantizeFragmentDepth16(const CompiledShader& shader, std::span<const std::uint32_t> words) {
