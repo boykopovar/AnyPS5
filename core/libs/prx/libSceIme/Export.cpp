@@ -553,16 +553,15 @@ void ReconcileOneShotShift(Session& session, PendingOneShotShift shift, std::uin
     if (shift == PendingOneShotShift::None) return;
     if (session.keyboardCaseEpoch != shiftEpoch) return;
     if (session.keyboard.family == ImeDialog::PadKeyboardFamily::Symbols) return;
-    if (shift == PendingOneShotShift::Dropped && !inserted &&
-        session.keyboard.caseState == ImeDialog::PadKeyboardCase::Lower) {
+    if (inserted) {
+        if (session.keyboard.caseState == ImeDialog::PadKeyboardCase::Upper) {
+            session.keyboard.caseState = ImeDialog::PadKeyboardCase::Lower;
+            session.keyboard.wrapHold = false;
+        }
+        ++session.keyboardCaseEpoch;
+    } else if (shift == PendingOneShotShift::Dropped && session.keyboard.caseState == ImeDialog::PadKeyboardCase::Lower) {
         session.keyboard.caseState = ImeDialog::PadKeyboardCase::Upper;
         session.keyboard.wrapHold = false;
-        ++session.keyboardCaseEpoch;
-    } else if (shift == PendingOneShotShift::Kept && inserted &&
-               session.keyboard.caseState == ImeDialog::PadKeyboardCase::Upper) {
-        session.keyboard.caseState = ImeDialog::PadKeyboardCase::Lower;
-        session.keyboard.wrapHold = false;
-        ++session.keyboardCaseEpoch;
     }
 }
 
@@ -696,7 +695,7 @@ void ReceivePad(const ImeHostPad& pad) {
             const bool inserted = !projected.composition.Active() &&
                                   !AcceptedInsertUnits(result.text, projected.text.size(), session.param.max_text_length, multiline).empty();
             ImeDialog::PadKeyboardNoteInsert(session.keyboard, inserted);
-            if (typedCharacter) ++session.keyboardCaseEpoch;
+            if (typedCharacter && !wasUpper) ++session.keyboardCaseEpoch;
             PendingOneShotShift shift = PendingOneShotShift::None;
             if (typedCharacter && wasUpper) {
                 shift = session.keyboard.caseState == ImeDialog::PadKeyboardCase::Lower

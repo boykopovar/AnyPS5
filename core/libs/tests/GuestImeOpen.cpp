@@ -1269,6 +1269,79 @@ void CheckPadKeyboardOneShotShift() {
     Require(events.size() == 1, "next key after reconciled shift is lower case");
     RequireText(events[0], EventUpdateText, upper + lower, 2, 1, 1);
     Require(sceImeClose_nid_postfix() == 0, "freed-capacity shift close");
+
+    buffers = Buffers{};
+    param = MakeParam(buffers, 1);
+    g_strippedUnit = upper[0];
+    param.filter = reinterpret_cast<ImeTextFilter>(&StripUnitFilter);
+    Require(sceImeOpen_nid_postfix(&param, nullptr) == 0, "mixed shift open");
+    Drain();
+    Pad(0);
+    const char blocked[] = {static_cast<char>(upper[0]), 0};
+    Publish(ImeHostInputKind::Text, blocked);
+    Press(PadL2);
+    constexpr std::uint32_t padLeft = 0x0080;
+    constexpr std::uint32_t padRight = 0x0020;
+    Press(padLeft);
+    const auto adjacent = SelectedLabel();
+    Press(PadCross);
+    Press(PadSquare);
+    Press(padRight);
+    Require(SelectedLabel() == upper, "back to the filtered shifted key");
+    Press(PadCross);
+    events = Drain();
+    Require(events.size() == 2, "one shifted key and one deletion committed");
+    RequireText(events[0], EventUpdateText, adjacent, 1, 0, 1);
+    RequireText(events[1], EventUpdateText, u"", 0, 0, -1);
+    Require(ShiftSymbol() == ImeKeySymbol::ShiftOutline, "queued one-shot shift restored after a committed letter");
+    Require(sceImeClose_nid_postfix() == 0, "mixed shift close");
+
+    buffers = Buffers{};
+    param = MakeParam(buffers, 2);
+    param.filter = reinterpret_cast<ImeTextFilter>(&StripXFilter);
+    Require(sceImeOpen_nid_postfix(&param, nullptr) == 0, "two queued shifted keys open");
+    Drain();
+    Pad(0);
+    Publish(ImeHostInputKind::Text, "xx");
+    Press(PadL2);
+    Press(PadCross);
+    Press(PadCross);
+    events = Drain();
+    Require(events.size() == 2, "both queued keys fit after filtering");
+    RequireText(events[1], EventUpdateText, upper + upper, 2, 1, 1);
+    Require(ShiftSymbol() == ImeKeySymbol::ShiftOutline, "both selected labels survive and shift ends");
+    Require(sceImeClose_nid_postfix() == 0, "two queued shifted keys close");
+
+    for (bool renewShift : {false, true}) {
+        buffers = Buffers{};
+        param = MakeParam(buffers, 1);
+        param.filter = reinterpret_cast<ImeTextFilter>(&StripXFilter);
+        Require(sceImeOpen_nid_postfix(&param, nullptr) == 0, "queued shift open");
+        Drain();
+        Pad(0);
+        Publish(ImeHostInputKind::Text, "x");
+        Press(PadL2);
+        Press(PadCross);
+        Press(PadCross);
+        Require(ShiftSymbol() == ImeKeySymbol::ShiftFilled, "both keys see a full projected buffer");
+        if (renewShift) {
+            Press(PadL2);
+            Press(PadL2);
+            Press(PadL2);
+            Require(ShiftSymbol() == ImeKeySymbol::ShiftFilled, "selected a new one-shot shift");
+        }
+        events = Drain();
+        Require(events.size() == 1, "only the first queued character fits after filtering");
+        RequireText(events[0], EventUpdateText, upper, 1, 0, 1);
+        Require(ShiftSymbol() == (renewShift ? ImeKeySymbol::ShiftFilled : ImeKeySymbol::ShiftOutline), "queued one-shot shift consumed the wrong selection");
+        Press(PadSquare);
+        Drain();
+        Press(PadCross);
+        events = Drain();
+        Require(events.size() == 1, "next character fits after backspace");
+        RequireText(events[0], EventUpdateText, renewShift ? upper : lower, 1, 0, 1);
+        Require(sceImeClose_nid_postfix() == 0, "queued shift close");
+    }
 }
 
 int32_t APS5_VABI ExpandFilter(char16_t* outText, uint32_t* outTextLength, const char16_t* sourceText, uint32_t sourceTextLength) {
