@@ -463,7 +463,8 @@ float ScaledSine(float x, float y) {
     const float magnitude = std::fabs(x);
     float result;
     if (magnitude < 0x1p-12f) {
-        result = y == 1.0f ? magnitude : magnitude * y;
+        if (y == 1.0f) return x;
+        result = magnitude * y;
     } else if (magnitude < 0x1.193ea8p-1f) {
         const float z = magnitude * magnitude;
         const float denominator = (z * 0x1.e256c4p-10f + -0x1.f401b8p-5f) * z + 1.0f;

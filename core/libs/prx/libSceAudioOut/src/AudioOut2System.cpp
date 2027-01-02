@@ -31,7 +31,7 @@ int APS5_VABI sceAudioOut2Set3DLatency(int userId, std::uint32_t output) {
 }
 
 int APS5_VABI sceAudioOut2GetSystemState(AudioOut2SystemState* state) {
-    if (!state) return static_cast<int>(0x80260502);
+    if (!state) return SCE_AUDIO_OUT2_ERROR_INVALID_PARAM;
     const float loudness = 0.0f;
     const int savedErrno = errno;
     const bool copied = GuestCopyOut_nid_no_patch(state, &loudness, sizeof(loudness));

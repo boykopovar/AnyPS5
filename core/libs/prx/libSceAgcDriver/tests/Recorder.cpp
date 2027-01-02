@@ -3,6 +3,7 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libSceAgc/Command/include/Packet.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/CompileBudget.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PipelineLinkOptimization.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "Triangle_frag_spv.h"
@@ -3024,6 +3025,12 @@ std::array<std::uint32_t, 9> waitPacket64(const volatile std::uint32_t* address,
     return {0xc0079300, 0x13, static_cast<std::uint32_t>(target), static_cast<std::uint32_t>(static_cast<std::uint64_t>(target) >> 32u), static_cast<std::uint32_t>(reference), static_cast<std::uint32_t>(reference >> 32u), static_cast<std::uint32_t>(mask), static_cast<std::uint32_t>(mask >> 32u), 0x19};
 }
 
+bool ownStoreWaitPasses(std::span<const std::uint32_t> packet, std::uint32_t queue) {
+    const auto bytes = AgcDriver::Pm4::WaitAwaitedBytes(packet);
+    const auto awaited = (packet[2] & (bytes == 8 ? ~7u : ~3u)) | (static_cast<std::uint64_t>(packet[3]) << 32u);
+    return AgcDriver::Pm4::WaitSatisfiedUnchecked(packet) && !AgcDriver::DriverDetail::OwnStoreRejects(packet, awaited, bytes, queue);
+}
+
 void unlandedOwnStoreWaitTests(Recorder& recorder) {
     using AgcDriver::GuestMemory::TagGpuLockThread;
     const std::array<std::byte, 4> zero{};
@@ -3035,11 +3042,7 @@ void unlandedOwnStoreWaitTests(Recorder& recorder) {
     constexpr std::uint32_t consumer = 0x28, producer = 0, other = 0x29;
     alignas(8) static volatile std::uint32_t memory[18]{};
     const auto at = [](std::size_t word) { return reinterpret_cast<std::uint64_t>(&memory[word]); };
-    const auto passes = [](std::span<const std::uint32_t> packet, std::uint32_t queue) {
-        const auto bytes = AgcDriver::Pm4::WaitAwaitedBytes(packet);
-        const auto awaited = (packet[2] & (bytes == 8 ? ~7u : ~3u)) | (static_cast<std::uint64_t>(packet[3]) << 32u);
-        return AgcDriver::Pm4::WaitSatisfiedUnchecked(packet) && !AgcDriver::DriverDetail::OwnStoreRejects(packet, awaited, bytes, queue);
-    };
+    const auto passes = ownStoreWaitPasses;
     const auto ownMask = [](std::uint64_t address, std::size_t bytes, std::uint32_t queue) { return Recorder::UnlandedOwnLabel(address, bytes, queue).mask; };
     memory[0] = 1;
     recorder.NoteLabel(at(0), zero, 200, consumer);
@@ -3110,11 +3113,189 @@ void unlandedOwnStoreWaitTests(Recorder& recorder) {
     recorder.NotePendingWrite(inBlock(6), 4);
     Require(ownMask(inBlock(6), 4, consumer) == 0, "an overwritten own large store is reported");
     recorder.NoteLabel(inBlock(0), blockReset, 220, consumer);
-    recorder.NoteLabel(inBlock(0), blockReset, 221, producer);
+    auto blockSet = blockReset;
+    for (std::size_t offset = 0; offset < blockSet.size(); offset += 4) blockSet[offset] = std::byte{1};
+    recorder.NoteLabel(inBlock(0), blockSet, 221, producer);
     Require(passes(waitPacket(&block[8], 1, ~0u), consumer), "an own large store another queue's newer large store replaced held the wait");
     recorder.Sync();
     Require(passes(waitPacket(&memory[0], 1, ~0u), consumer) && passes(waitPacket64(&memory[6], 1, ~0ull), consumer) && passes(waitPacket64(&memory[10], 1, ~0ull), consumer), "an own store held a wait after its batch was reaped");
     Require(passes(waitPacket(&block[10], 1, ~0u), consumer), "an own large store held a wait after its batch was reaped");
+}
+
+void coveredOwnStoreWaitTests(Recorder& recorder) {
+    using AgcDriver::GuestMemory::TagGpuLockThread;
+    const std::array<std::byte, 4> zero{};
+    const std::array<std::byte, 4> one{std::byte{1}, std::byte{0}, std::byte{0}, std::byte{0}};
+    const std::array<std::byte, 4> two{std::byte{2}, std::byte{0}, std::byte{0}, std::byte{0}};
+    const std::array<std::byte, 8> zeros{};
+    const std::array<std::byte, 8> twoLow{std::byte{2}};
+    const std::array<std::byte, 8> twoHigh{std::byte{0}, std::byte{0}, std::byte{0}, std::byte{0}, std::byte{2}};
+    const std::array<std::byte, 72> block{};
+    static_assert(sizeof(block) > Recorder::LabelTableBytes);
+    const auto tag = AgcDriver::GuestMemory::GpuLockThreadTag();
+    constexpr std::uint32_t consumer = 0x28, producer = 0, other = 0x29;
+    alignas(8) static volatile std::uint32_t memory[36]{};
+    const auto at = [](std::size_t word) { return reinterpret_cast<std::uint64_t>(&memory[word]); };
+    const auto wait = [](std::size_t word) { return waitPacket(&memory[word], 1, ~0u); };
+    const auto queued = [&](std::size_t word, std::span<const std::byte> bytes, std::uint64_t stamp, std::uint32_t queue) {
+        TagGpuLockThread(queue);
+        Recorder::NoteQueuedLabel(at(word), bytes, stamp, queue);
+        TagGpuLockThread(tag);
+    };
+    const auto forget = [&](std::uint32_t queue) {
+        TagGpuLockThread(queue);
+        Recorder::ForgetQueuedLabels();
+        TagGpuLockThread(tag);
+    };
+    recorder.Sync();
+    for (auto& word : memory) word = 1;
+    recorder.NoteLabel(at(0), two, 300, consumer);
+    recorder.NoteLabel(at(0), zero, 301, producer);
+    Require(!ownStoreWaitPasses(wait(0), consumer), "a wait passed on memory older than its own queue's unlanded store because another queue stored the label after it");
+    Require(ownStoreWaitPasses(wait(0), other), "a queue without a store of its own was held by the unlanded stores of other queues");
+    recorder.NoteLabel(at(0), two, 302, other);
+    Require(!ownStoreWaitPasses(wait(0), consumer), "a wait passed on memory older than its own queue's unlanded store below the stores of two other queues");
+    recorder.NoteLabel(at(0), one, 303, producer);
+    Require(ownStoreWaitPasses(wait(0), consumer), "another queue's later store of the awaited value did not release the wait");
+    recorder.NoteLabel(at(2), one, 304, consumer);
+    recorder.NoteLabel(at(2), zero, 305, producer);
+    Require(ownStoreWaitPasses(wait(2), consumer), "an own unlanded store of the awaited value below another queue's store held the wait");
+    memory[5] = 0;
+    recorder.NoteLabel(at(4), twoLow, 306, consumer);
+    recorder.NoteLabel(at(4), zero, 307, producer);
+    Require(!ownStoreWaitPasses(waitPacket64(&memory[4], 1, ~0ull), consumer), "an 8-byte wait passed on memory older than its own queue's unlanded store whose low dword another queue stored later");
+    Require(ownStoreWaitPasses(waitPacket64(&memory[4], 0, 0xffffffff00000000ull), consumer), "an own store below another queue's held a wait whose mask ignores that dword");
+    memory[6] = 0;
+    recorder.NoteLabel(at(6), twoHigh, 308, consumer);
+    recorder.NoteLabel(at(7), zero, 309, producer);
+    Require(!ownStoreWaitPasses(waitPacket64(&memory[6], 0x100000000ull, ~0ull), consumer), "an 8-byte wait passed on memory older than its own queue's unlanded store whose high dword another queue stored later");
+    const std::array<std::byte, 8> ones{std::byte{1}, std::byte{0}, std::byte{0}, std::byte{0}, std::byte{1}};
+    const auto notZero = [](std::size_t word) {
+        auto packet = waitPacket64(&memory[word], 0, ~0ull);
+        packet[1] = 0x14;
+        return packet;
+    };
+    memory[25] = 2;
+    recorder.NoteLabel(at(24), ones, 310, consumer);
+    recorder.NoteLabel(at(25), two, 311, producer);
+    recorder.NoteLabel(at(24), two, 312, producer);
+    Require(ownStoreWaitPasses(waitPacket64(&memory[24], 0x200000001ull, ~0ull), consumer), "an 8-byte wait was held although its own queue's low dword and the high dword stored after it have the awaited value");
+    memory[22] = 2;
+    recorder.NoteLabel(at(22), ones, 313, consumer);
+    recorder.NoteLabel(at(22), two, 314, producer);
+    recorder.NoteLabel(at(23), two, 315, producer);
+    Require(ownStoreWaitPasses(waitPacket64(&memory[22], 0x100000002ull, ~0ull), consumer), "an 8-byte wait was held although its own queue's high dword and the low dword stored after it have the awaited value");
+    memory[27] = 0;
+    recorder.NoteLabel(at(26), zero, 316, consumer);
+    recorder.NoteLabel(at(26), one, 317, producer);
+    recorder.NoteLabel(at(27), one, 318, other);
+    Require(ownStoreWaitPasses(waitPacket64(&memory[26], 1, ~0ull), consumer), "an 8-byte wait was held by another queue's pending store of the dword its own queue did not store");
+    memory[29] = 0;
+    recorder.NoteLabel(at(28), zero, 319, consumer);
+    recorder.NoteLabel(at(29), one, 320, consumer);
+    recorder.NoteLabel(at(29), two, 321, producer);
+    Require(ownStoreWaitPasses(notZero(28), consumer), "a wait for a value other than 0 was held although every pending store of the high dword passes it");
+    memory[31] = 0;
+    recorder.NoteLabel(at(30), zero, 322, consumer);
+    recorder.NoteLabel(at(30), zero, 323, producer);
+    recorder.NoteLabel(at(31), two, 324, other);
+    Require(!ownStoreWaitPasses(notZero(30), consumer), "a wait passed on another queue's pending store of a dword its own queue did not store");
+    recorder.NoteLabel(at(12), zero, 325, consumer);
+    recorder.NoteLabel(at(12), one, 326, producer);
+    recorder.NoteLabel(at(12), two, 327, other);
+    Require(ownStoreWaitPasses(wait(12), consumer), "a wait was held although memory can show another queue's store between its own queue's and the newest one");
+    memory[13] = 7;
+    recorder.NoteLabel(at(13), zero, 328, consumer);
+    recorder.NoteLabel(at(13), one, 329, producer);
+    recorder.NoteLabel(at(13), two, 330, other);
+    Require(!ownStoreWaitPasses(waitPacket(&memory[13], 7, ~0u), consumer), "a wait passed on memory that no store since its own queue's leaves");
+    recorder.NoteLabel(at(3), zero, 331, consumer);
+    recorder.NoteLabel(at(3), one, 332, producer);
+    recorder.NoteLabel(at(3), two, 333, producer);
+    Require(ownStoreWaitPasses(wait(3), consumer), "a wait was held although memory can show the first of two stores of another queue after its own queue's");
+    memory[21] = 2;
+    recorder.NoteLabel(at(20), zeros, 334, consumer);
+    recorder.NoteLabel(at(20), one, 335, producer);
+    recorder.NoteLabel(at(21), two, 336, other);
+    recorder.NoteLabel(at(20), two, 337, other);
+    recorder.NoteLabel(at(21), one, 338, producer);
+    Require(ownStoreWaitPasses(waitPacket64(&memory[20], 0x200000001ull, ~0ull), consumer), "an 8-byte wait was held although memory can show a store between its own queue's and the newest one in each half");
+    recorder.NoteLabel(at(1), one, 339, consumer);
+    recorder.NoteLabel(at(1), zero, 340, consumer);
+    recorder.NoteLabel(at(1), two, 341, producer);
+    Require(!ownStoreWaitPasses(wait(1), consumer), "a wait passed on its own queue's store from before the newest own one below another queue's store");
+    recorder.NoteLabel(at(35), one, 342, producer);
+    recorder.NoteLabel(at(35), zero, 343, consumer);
+    recorder.NoteLabel(at(35), two, 344, producer);
+    Require(!ownStoreWaitPasses(wait(35), consumer), "a wait passed on another queue's store from before its own queue's");
+    recorder.NoteLabel(at(8), two, 345, consumer);
+    queued(8, zero, 346, other);
+    Require(!ownStoreWaitPasses(wait(8), consumer), "a wait passed on memory older than its own queue's unlanded store below another queue's queued store");
+    forget(other);
+    queued(10, two, 347, consumer);
+    recorder.NoteLabel(at(10), zero, 348, other);
+    Require(!ownStoreWaitPasses(wait(10), consumer), "a wait passed on memory older than its own queue's queued store below another queue's recorded store");
+    forget(consumer);
+    Require(ownStoreWaitPasses(wait(10), consumer), "a forgotten queued store below another queue's store held the wait");
+    recorder.NoteLabel(at(33), zero, 349, consumer);
+    queued(33, one, 350, producer);
+    queued(33, two, 351, producer);
+    Require(!ownStoreWaitPasses(wait(33), consumer), "a wait passed on memory older than its own queue's unlanded store below two queued stores of another queue");
+    recorder.NoteLabel(at(33), one, 352, producer);
+    recorder.NoteLabel(at(33), two, 353, producer);
+    forget(producer);
+    Require(ownStoreWaitPasses(wait(33), consumer), "a wait was held although the first of another queue's two queued stores is recorded and memory can show it");
+    recorder.NoteLabel(at(14), block, 354, consumer);
+    recorder.NoteLabel(at(14), two, 355, producer);
+    Require(!ownStoreWaitPasses(wait(14), consumer), "a wait passed on memory older than its own queue's unlanded large store below another queue's store");
+    recorder.NoteLabel(at(14), block, 356, producer);
+    Require(!ownStoreWaitPasses(wait(16), consumer), "a wait passed on memory older than its own queue's unlanded large store below another queue's large store");
+    Require(ownStoreWaitPasses(wait(16), other), "a queue without a store of its own was held by the unlanded large stores of other queues");
+    memory[17] = 1;
+    recorder.NoteLabel(at(17), one, 357, producer);
+    recorder.NoteLabel(at(17), two, 358, other);
+    Require(ownStoreWaitPasses(wait(17), consumer), "a wait was held although memory can show a store between its own queue's large store and the newest one");
+    recorder.Sync();
+    recorder.NoteLabel(at(18), two, 359, consumer);
+    recorder.NoteLabel(at(14), block, 360, producer);
+    Require(!ownStoreWaitPasses(wait(18), consumer), "a wait passed on memory older than its own queue's unlanded store below another queue's large store");
+    recorder.NotePendingWrite(at(18), 4);
+    Require(ownStoreWaitPasses(wait(18), consumer), "an own store below another queue's held the wait after a write whose value is unknown");
+    recorder.NoteLabel(at(32), two, 361, consumer);
+    recorder.NoteLabel(at(32), zero, 362, producer);
+    recorder.NotePendingWrite(at(32), 4);
+    recorder.NoteLabel(at(32), zero, 363, producer);
+    Require(ownStoreWaitPasses(wait(32), consumer), "an own store held the wait although a write whose value is unknown came between it and another queue's newest store");
+    recorder.NoteLabel(at(34), two, 364, consumer);
+    recorder.NotePendingWrite(at(34), 4);
+    recorder.NoteLabel(at(34), zero, 365, producer);
+    Require(ownStoreWaitPasses(wait(34), consumer), "an overwritten own store below another queue's held the wait");
+    auto blockSet = block;
+    for (std::size_t offset = 0; offset < blockSet.size(); offset += 4) blockSet[offset] = std::byte{1};
+    recorder.NoteLabel(at(22), zero, 366, consumer);
+    recorder.NoteLabel(at(14), blockSet, 367, producer);
+    recorder.NoteLabel(at(22), two, 368, other);
+    memory[22] = 1;
+    Require(ownStoreWaitPasses(wait(22), consumer), "a wait was held although memory can show another queue's large store between its own queue's store and the newest one");
+    recorder.NoteLabel(at(20), two, 369, consumer);
+    recorder.NoteLabel(at(20), zero, 370, producer);
+    recorder.NoteLabel(at(14), blockSet, 371, consumer);
+    recorder.NoteLabel(at(20), zero, 372, producer);
+    Require(ownStoreWaitPasses(wait(20), consumer), "an older own store held the wait instead of the newest own store below another queue's");
+    recorder.Sync();
+    recorder.NoteLabel(at(0), two, 373, consumer);
+    recorder.NoteLabel(at(2), two, 374, consumer);
+    recorder.NoteLabel(at(11), two, 375, producer);
+    recorder.Submit();
+    recorder.NoteLabel(at(11), zero, 376, consumer);
+    recorder.NoteLabel(at(11), two, 377, producer);
+    recorder.NoteLabel(at(0), zero, 378, producer);
+    Require(!ownStoreWaitPasses(wait(0), consumer), "a wait passed on memory older than its own queue's store in a submitted batch below another queue's store");
+    recorder.SyncThrough(at(2), 4);
+    Require(recorder.PendingLabels() == 2 && ownStoreWaitPasses(wait(0), consumer), "an own store below another queue's held the wait after its batch was reaped");
+    Require(!ownStoreWaitPasses(wait(11), consumer), "a wait passed on memory older than its own queue's store below another queue's after an earlier batch was reaped");
+    recorder.Sync();
+    Require(recorder.PendingLabels() == 0 && ownStoreWaitPasses(wait(0), consumer) && ownStoreWaitPasses(wait(8), consumer) && ownStoreWaitPasses(wait(18), consumer), "a store outlived its batch below another queue's store");
 }
 
 void largeLabelTests(Recorder& recorder) {
@@ -12054,16 +12235,13 @@ bool untrackedForgetTests(const Device& device, Recorder& recorder) {
     constexpr std::uint32_t side = 256;
     constexpr std::size_t surfaceBytes = side * side * 4;
     constexpr std::size_t otherBytes = 65536;
-    const auto allocate = [](std::size_t bytes) -> void* {
 #ifdef _WIN32
-        return VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    void* block = VirtualAlloc(nullptr, surfaceBytes + otherBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
 #else
-        return std::aligned_alloc(65536, bytes);
+    void* block = std::aligned_alloc(65536, surfaceBytes + otherBytes);
 #endif
-    };
-    void* block = allocate(surfaceBytes);
-    void* other = allocate(otherBytes);
-    Require(block != nullptr && other != nullptr, "cannot allocate the untracked comparison blocks");
+    Require(block != nullptr, "cannot allocate the untracked comparison blocks");
+    void* other = static_cast<std::uint8_t*>(block) + surfaceBytes;
     std::memset(block, 0x55, surfaceBytes);
     std::memset(other, 0x11, otherBytes);
     const auto address = reinterpret_cast<std::uint64_t>(block);
@@ -12130,9 +12308,6 @@ bool untrackedForgetTests(const Device& device, Recorder& recorder) {
         image->Refresh();
         Require(StorageTexture::UntrackedCompares() == compares + 1, "forgetting the surface's own memory left its comparison memo standing");
     }
-#ifdef _WIN32
-    VirtualFree(other, 0, MEM_RELEASE);
-#endif
     std::cout << "untracked comparison memo: ok\n";
     return true;
 }
@@ -24716,6 +24891,11 @@ private:
     static inline LibraryCreateFlags* active = nullptr;
 };
 
+AgcDriver::CompileMemory& ampleCompileMemory() {
+    static AgcDriver::CompileMemory memory([] { return std::optional<std::uint64_t>{std::uint64_t{1} << 30u}; });
+    return memory;
+}
+
 void pipelineLibraryLtoInfoTests(const Device& device) {
     std::lock_guard gpu(GpuMutex());
     const auto& context = device.GetContext();
@@ -24749,6 +24929,7 @@ void pipelineLibraryLtoInfoTests(const Device& device) {
     fast.pipelineLinkTimeOptimization = false;
     auto optimizing = fast;
     optimizing.pipelineLinkTimeOptimization = true;
+    optimizing.compileMemory = &ampleCompileMemory();
     const bool lto = std::getenv("APS5_NO_PIPELINE_LTO") == nullptr;
     const auto fastPipeline = CachedPipeline(fast, state, input, resources, shaders, VK_IMAGE_LAYOUT_GENERAL);
     const auto fastLibraries = created.Libraries();
@@ -24772,7 +24953,8 @@ void pipelineLibraryLtoInfoTests(const Device& device) {
 
 void pipelineLibraryTests(const Device& device) {
     std::lock_guard gpu(GpuMutex());
-    const auto& context = device.GetContext();
+    auto context = device.GetContext();
+    context.compileMemory = &ampleCompileMemory();
     struct Cleanup {
         VkDevice device;
         ~Cleanup() { ClearCachedPipelines(device); }
@@ -26210,6 +26392,7 @@ int main(int argc, char** argv) {
             ownLabelBytesTests(recorder);
             unlandedOwnLabelTests(recorder);
             unlandedOwnStoreWaitTests(recorder);
+            coveredOwnStoreWaitTests(recorder);
             std::cout << "Completion label storage and ordering tests passed\n";
             return 0;
         }
@@ -26712,6 +26895,7 @@ int main(int argc, char** argv) {
         ownLabelBytesTests(recorder);
         unlandedOwnLabelTests(recorder);
         unlandedOwnStoreWaitTests(recorder);
+        coveredOwnStoreWaitTests(recorder);
         unchangedSinceTests();
         closeRaceTests(device, recorder);
         keyProofTests(device, recorder);

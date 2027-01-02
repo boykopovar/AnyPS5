@@ -269,11 +269,13 @@ class PresentMonCompareTests(unittest.TestCase):
         second["pid"] = first["pid"]
         original = (self.root / first["capture"]).read_bytes()
         copy = self.root / second["capture"]
+        header, *rows = csv.reader(original.decode("utf-8-sig").splitlines())
         variants = {
             "LF": original.replace(b"\r\n", b"\n"),
             "no BOM": original[3:],
             "blank record": original + b"\r\n",
             "quoting": original.replace(b"Game.exe", b'"Game.exe"'),
+            "column order": self.csv(copy.name, [row[::-1] for row in rows], header[::-1]).read_bytes(),
         }
         for name, raw in variants.items():
             with self.subTest(name=name):

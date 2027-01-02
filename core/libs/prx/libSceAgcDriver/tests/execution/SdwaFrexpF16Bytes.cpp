@@ -119,8 +119,8 @@ void TestDecoderSdwaSelectors() {
             "SDWA destination unused 3 on byte destination must throw std::invalid_argument");
         ExpectDecodeThrows({opWord, 4u | (6u << 8u) | (3u << 11u) | (4u << 16u)},
             "SDWA destination unused 3 on dword destination must throw std::invalid_argument");
-        ExpectDecodeThrows({opWord, 4u | (0u << 8u) | (0u << 16u)},
-            "SDWA byte source selector must throw std::invalid_argument");
+        ExpectDecodeThrows({opWord, 4u | (0u << 8u) | (7u << 16u)},
+            "SDWA source selector 7 must throw std::invalid_argument");
     }
 
     {

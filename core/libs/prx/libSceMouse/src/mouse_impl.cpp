@@ -488,10 +488,12 @@ void Publish(const MouseInputEvent& event) {
         return;
     }
     if (!opened) return;
+    if (event.resetButtonsIfHeld && buttons == 0) return;
+    const bool resetButtons = event.resetButtons || event.resetButtonsIfHeld;
     const bool countsGiven = event.countsX != 0 || event.countsY != 0;
-    const bool motionOnly = event.button == 0 && !event.resetButtons && !event.connectionChange && event.wheel == 0 && event.tilt == 0;
+    const bool motionOnly = event.button == 0 && !resetButtons && !event.connectionChange && event.wheel == 0 && event.tilt == 0;
     if (motionOnly && event.x == 0 && event.y == 0 && !countsGiven) return;
-    if (event.resetButtons) buttons = 0;
+    if (resetButtons) buttons = 0;
     if (event.button != 0) {
         if (event.pressed) buttons |= event.button;
         else buttons &= ~event.button;

@@ -185,7 +185,7 @@ bool LayoutVisual(FontStringData& data, bool arabic) {
     }
     std::unique_ptr<UBiDi, decltype(&ubidi_close)> bidi(ubidi_open(), ubidi_close);
     if (!bidi) return false;
-    if (!arabic) ubidi_orderParagraphsLTR(bidi.get(), true);
+    ubidi_orderParagraphsLTR(bidi.get(), true);
     ubidi_setPara(bidi.get(), text.data(), length, data.writingForm == WRITING_FORM_HORIZONTAL_RTL, nullptr, &status);
     const auto* levels = ubidi_getLevels(bidi.get(), &status);
     if (U_FAILURE(status) || !levels) return false;
@@ -202,15 +202,21 @@ bool LayoutVisual(FontStringData& data, bool arabic) {
         levels = characterLevels.data();
         ubidi_reorderVisual(levels, n, order.data());
     }
-    if (!arabic) {
-        for (int i = 0; i < n; ++i) {
-            const auto level = levels[order[i]];
-            if (!(level & 1)) continue;
-            const int first = i;
-            while (i + 1 < n && order[i + 1] == order[i] - 1 && levels[order[i + 1]] == level &&
-                   (U_GET_GC_MASK(data.characters[order[i]].characterCode) & U_GC_M_MASK)) ++i;
-            if (i > first) std::reverse(order.begin() + first, order.begin() + i + 1);
+    const auto isMark = [&](int j) {
+        return (U_GET_GC_MASK(data.characters[j].characterCode) & U_GC_M_MASK) != 0;
+    };
+    for (int i = 0; i < n; ++i) {
+        const auto level = levels[order[i]];
+        if (!(level & 1)) continue;
+        const int first = i;
+        while (i + 1 < n && order[i + 1] == order[i] - 1 && levels[order[i + 1]] == level && isMark(order[i])) ++i;
+        if (i == first) continue;
+        if (arabic) {
+            const int base = order[i];
+            if (u_charDirection(static_cast<UChar32>(data.characters[base].characterCode)) != U_RIGHT_TO_LEFT ||
+                !std::equal(text.begin() + base, text.begin() + order[first] + 1, shaped.begin() + base)) continue;
         }
+        std::reverse(order.begin() + first, order.begin() + i + 1);
     }
     data.visual = AllocateView(data, data.characters, data.characters + n - 1);
     if (!data.visual) return false;

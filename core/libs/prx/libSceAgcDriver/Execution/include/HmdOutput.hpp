@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Execution/include/DisplayBuffer.hpp"
 #include <cstdint>
 #include <functional>
+#include <optional>
 
 struct AgcDriverHmdController {
     std::uint32_t tracked;
@@ -44,21 +45,32 @@ struct HeadPoses {
     Pose eyes[2];
 };
 
+struct ShownFrame {
+    std::uint64_t serial;
+    std::optional<Pose> head;
+};
+
+Pose Combine(const Pose& parent, const Pose& child);
+
 void SetMonoscopic(bool enabled);
 bool Monoscopic();
 
 bool RegisterBuffer(std::uint32_t index, const DisplayBuffer& buffer);
 void UnregisterBuffer(std::uint32_t index);
-bool Submit(std::uint32_t index);
+bool Submit(std::uint32_t index, std::uint64_t frame, const Pose* head);
+void Flip(std::int32_t index, std::uint64_t frame);
+std::optional<ShownFrame> Current();
 void SetSession(bool running);
 void SetVrMode(bool enabled);
-bool Show(const std::function<bool(const DisplayBuffer&)>& copy);
+std::optional<ShownFrame> Show(const std::function<bool(const DisplayBuffer&)>& copy);
 void WaitUnused();
 
 inline constexpr std::uint32_t ControllerPrimary = 1;
 inline constexpr std::uint32_t ControllerSecondary = 2;
 inline constexpr std::uint32_t ControllerStickClick = 4;
 inline constexpr std::uint32_t ControllerMenu = 8;
+inline constexpr std::uint32_t ControllerFaceUp = 32;
+inline constexpr std::uint32_t ControllerFaceDown = 64;
 inline constexpr std::uint32_t ControllerGripHeld = 128;
 inline constexpr std::uint32_t ControllerTriggerHeld = 256;
 
@@ -76,7 +88,8 @@ bool HeadTracked();
 
 extern "C" bool AgcDriverHmdRegisterBuffer_nid_no_patch(std::uint32_t index, const AgcDriver::DisplayBuffer* buffer);
 extern "C" void AgcDriverHmdUnregisterBuffer_nid_no_patch(std::uint32_t index);
-extern "C" bool AgcDriverHmdSubmit_nid_no_patch(std::uint32_t index);
+extern "C" bool AgcDriverHmdSubmit_nid_no_patch(std::uint32_t index, std::uint64_t frame, const float* head);
+extern "C" void AgcDriverHmdFlip_nid_no_patch(std::int32_t index, std::uint64_t frame);
 extern "C" void AgcDriverHmdSetVrMode_nid_no_patch(bool enabled);
 extern "C" void AgcDriverHmdWaitUnused_nid_no_patch();
 extern "C" void AgcDriverHmdSetMonoscopic_nid_no_patch(bool enabled);

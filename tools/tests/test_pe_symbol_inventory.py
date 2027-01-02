@@ -31,13 +31,19 @@ class Tests(unittest.TestCase):
         self.assertEqual(r.returncode,0,r.stderr)
         data=json.loads(r.stdout)
         self.assertEqual((data["image_base"],data["size"],data["timestamp"],data["symbol_source"]),(0x140000000,SIZE_OF_IMAGE,TIMESTAMP,"coff"))
+        self.assertEqual((data["code_symbol_count"], data["empty_code_range_count"]), (3, 0))
         self.assertEqual(data["code"],[{"rva":0x1000,"end":0x1100,"symbols":[
             {"rva":0x1010,"name":"short"},{"rva":0x1040,"name":"AgcDriver_long_function_name"},{"rva":0x1080,"name":"static_f"}]}])
         self.assertEqual(before,(path.read_bytes(),path.stat().st_mtime_ns))
         build_pe(path,with_symbols=False,with_exports=True)
-        data=json.loads(self.run_tool(path).stdout)
+        before=path.read_bytes(),path.stat().st_mtime_ns
+        result=self.run_tool(path)
+        self.assertEqual(result.returncode,0,result.stderr)
+        data=json.loads(result.stdout)
         self.assertEqual(data["symbol_source"],"exports")
+        self.assertEqual((data["code_symbol_count"], data["empty_code_range_count"]), (2, 0))
         self.assertEqual([x["name"] for x in data["code"][0]["symbols"]],["first_func","second_func"])
+        self.assertEqual(before,(path.read_bytes(),path.stat().st_mtime_ns))
 
     def test_malformed_images_fail_without_traceback(self):
         path=self.root/"bad.prx"
@@ -86,6 +92,7 @@ class Tests(unittest.TestCase):
         self.assertEqual(r.returncode,0,r.stderr)
         data=json.loads(r.stdout)
         self.assertEqual(data["symbol_source"],"exports")
+        self.assertEqual((data["code_symbol_count"], data["empty_code_range_count"]), (0, 1))
         self.assertEqual(data["leading_unmapped_ranges"],[{"section_rva":0x1000,"start":0x1000,"end":0x1100,"size":0x100}])
         self.assertEqual((data["unmapped_range_count"],data["unmapped_byte_count"]),(1,0x100))
         self.assertTrue(all(x["symbols"]==[] for x in data["code"]))

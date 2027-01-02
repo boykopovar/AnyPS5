@@ -1,4 +1,5 @@
 #include "SceTypes.hpp"
+#include "ProcessParametersFixture.hpp"
 #include "prx/libScePad/include/PadState.hpp"
 #include "prx/libScePad/include/PadTriggerEffect.hpp"
 #include "prx/libScePad/libScePad.hpp"
@@ -251,6 +252,7 @@ void TriggerStateClears() {
 }
 
 int main() {
+    Require(ProcessParametersFixture::SetCompiledSdkVersion(0x08000000), "process parameters are installed");
     Require(scePadInit_nid_postfix() == 0, "scePadInit succeeded");
     handle = scePadOpen_nid_postfix(0x10000000, 0, 0, nullptr);
     Require(handle > 0, "scePadOpen succeeded");

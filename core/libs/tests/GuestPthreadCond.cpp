@@ -24,13 +24,18 @@ void Require(bool value, const std::source_location location = std::source_locat
 }
 
 template <typename Call>
-bool Faults(Call call) {
+bool FaultsIn(const char* function, Call call) {
     try {
         call();
     } catch (const GuestFaultError& error) {
-        return std::strstr(error.what(), "faults on") != nullptr;
+        return std::strncmp(error.what(), function, std::strlen(function)) == 0 && std::strstr(error.what(), "faults on") != nullptr;
     }
     return false;
+}
+
+template <typename Call>
+bool Faults(Call call) {
+    return FaultsIn("", call);
 }
 
 struct WaiterContext {
@@ -112,9 +117,9 @@ int main() {
     PthreadCondattr attr = nullptr;
     const KernelTimespec abstime{100, 0};
 
-    Require(Faults([&] { pthread_cond_init_nid_postfix(nullptr, nullptr); }));
-    Require(Faults([&] { pthread_cond_init_nid_postfix(nullptr, &attr); }));
-    Require(Faults([&] { pthread_cond_destroy_nid_postfix(nullptr); }));
+    Require(FaultsIn("pthread_cond_init", [&] { pthread_cond_init_nid_postfix(nullptr, nullptr); }));
+    Require(FaultsIn("pthread_cond_init", [&] { pthread_cond_init_nid_postfix(nullptr, &attr); }));
+    Require(FaultsIn("pthread_cond_destroy", [&] { pthread_cond_destroy_nid_postfix(nullptr); }));
     Require(Faults([&] { scePthreadCondInit(nullptr, nullptr, nullptr); }));
     Require(Faults([&] { scePthreadCondInit(nullptr, &attr, "null"); }));
     Require(Faults([&] { scePthreadCondDestroy(nullptr); }));

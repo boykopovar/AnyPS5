@@ -534,6 +534,16 @@ static bool CheckWidePrecision() {
         }
         Require(faulted);
     }
+    Require(snprintf_nid_postfix(nullptr, 0, "%d", 1) == 1);
+    {
+        bool faulted = false;
+        try {
+            snprintf_nid_postfix(nullptr, 32, "%d", 1);
+        } catch (const GuestFaultError&) {
+            faulted = true;
+        }
+        Require(faulted);
+    }
     Require(snprintf_nid_postfix(output, sizeof(output), "%.1s", "\xc3\xa9") == 1 && static_cast<unsigned char>(output[0]) == 0xc3 && output[1] == 0);
     Require(FormatList(output, sizeof(output), "%S:%lc:%C:%d", u"\u00e9", 0x20ac, 0x41, 7) == 12 && std::strcmp(output, "\xc3\xa9:\xe2\x82\xac:%C:65") == 0);
     Require(snprintf_nid_postfix(output, sizeof(output), "%.*S", 3, u"\u00e9\u20ac") == 2 && std::strcmp(output, "\xc3\xa9") == 0);

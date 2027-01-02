@@ -1,0 +1,5 @@
+# libSceVideoOut
+
+## add Functional
+
+- [sceVideoOutOpen, user id](../../../core/libs/prx/libSceVideoOut/src/Output.cpp) (libSceVideoOut) - a user other than 255 and 0 returns `0x80290001`, also while the main bus is open. [obSCEne](https://github.com/project-oops/obSCEne/blob/de5efc406319ade18df00654025494804405a7fb/reports/hardware/report-20261018-gt14-census.log#L2425-L2427) measured it on a PS5 (firmware 12.40, payload process) for the initial user on the main bus with index 0 and a null param while the process held that bus, where user 255 got `0x80290009`, so the user is checked before the open bus. Not measured: the same call while the bus is free, other user ids, and a title process. User 0 opens the bus here; the console [returned `0x80290001`](https://github.com/project-oops/obSCEne/blob/de5efc406319ade18df00654025494804405a7fb/reports/hardware/report-20261014-004800.log#L17993) for it too while the bus was held, which is not followed because user 0 on a free bus is not measured and a title may rely on it

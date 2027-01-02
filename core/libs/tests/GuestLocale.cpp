@@ -386,6 +386,7 @@ static void CheckGuestCalls() {
     for (auto& thread : threads) thread.join();
     Require(locale->base.references == initial);
     Require(locale->facetCount == 1 && locale->facets[0] == nullptr);
+    Require(locale->category == 0x3f);
     Require(std::strcmp(locale->name, "C") == 0 && !locale->transparent);
 }
 
@@ -457,6 +458,7 @@ static void CheckCharacterConversionFaults() {
     RequireGuestFault([&] { _Mbtowcx_nid_postfix(&wide, "]", 1, static_cast<std::mbstate_t*>(unmapped)); });
     RequireGuestFault([&] { _Wctombx_nid_postfix(static_cast<char*>(unmapped), ']', &state); });
     RequireGuestFault([&] { _Wctombx_nid_postfix(&byte, ']', static_cast<std::mbstate_t*>(unmapped)); });
+    Require(byte == 0);
 
     const ProtectedPages source;
     source.End()[-1] = ']';
@@ -496,6 +498,7 @@ static void CheckMultibyteCharacterConversions() {
     Require(wide == 0x1234 && std::mbsinit(&state) == 0);
     Require(_Mbtowcx_nid_postfix(&wide, "\xa9", 1, &state) == 1 && wide == 0xe9 && std::mbsinit(&state) != 0);
     Require(_Mbtowcx_nid_postfix(&wide, "\xe2\x82\xac", 3, &state) == 3 && wide == 0x20ac);
+    RequireGuestFault([&] { _Mbtowcx_nid_postfix(&wide, "\xff", 1, reinterpret_cast<std::mbstate_t*>(0x10)); });
 #ifndef _WIN32
     wide = 0x1234;
     std::mbstate_t wideState{};
