@@ -2855,7 +2855,9 @@ bool PendingSourceServesSample(const Context& context, const StorageTexture& sou
 
 bool StorageViewUsesImage(const Context& context, const StorageTexture& image, const GuestTextureResource& requested) {
     if (!image.Cached() || requested.dimension == TextureDimension::k2DMsaa || requested.depthOrLastArray >= context.limits.maxImageArrayLayers || !StorageFormatAvailable(context, requested.format)) return false;
-    return SurfaceKey(context, image.Descriptor()) == SurfaceKey(context, StorageSurface(context, storageViewWindow(context, requested)));
+    if (DepthSurfaceAt(requested.baseAddress) || Depth16SurfaceAt(requested.baseAddress)) return false;
+    const auto resource = StorageSurface(context, storageViewWindow(context, requested));
+    return SurfaceKey(context, image.Descriptor()) == SurfaceKey(context, resource) && StorageImageServesMetadata(image, resource);
 }
 
 static bool ViewsAnOlderImage(const StorageTexture& image) {
@@ -2872,7 +2874,6 @@ static bool ViewsAnOlderImage(const StorageTexture& image) {
 
 bool SampledViewUsesImage(const Context& context, const StorageTexture& image, const GuestTextureResource& requested, std::uint64_t guestBytes, bool depthCompare) {
     if (requested.dimension == TextureDimension::k2DMsaa || requested.dimension == TextureDimension::k1DArray || requested.fmaskCmaskAddress != 0u || requested.depthOrLastArray >= context.limits.maxImageArrayLayers) return false;
-    if (image.Cached() && image.Descriptor().format == requested.format && SurfaceKey(context, image.Descriptor()) == SurfaceKey(context, requested)) return true;
     if (DepthSurfaceAt(requested.baseAddress) || Depth16SurfaceAt(requested.baseAddress) || ViewedArrayWindow(requested, true).baseAddress != requested.baseAddress) return false;
     if (requested.dccAddress != 0 && TextureClearKeys(requested, guestBytes) != DccKeys::Uncompressed) return false;
     const auto residency = depthCompare || SrgbExpandsToRgba8(context, requested.format) ? std::nullopt : MinLodResidentLevels(requested);
