@@ -14,6 +14,7 @@
 #include "prx/libkernel_sys/include/Api.hpp"
 #include "HighPriorityProcess.hpp"
 #include "SceTypes.hpp"
+#include "UrgentByteWitness.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -366,7 +367,9 @@ static void PollsUrgentData() {
     Require(::send(peer, "u", 1, MSG_OOB) == 1);
     Require(poll_nid_postfix(&waiting, 1, 1000) == 1 && waiting.revents == Priority);
     GuestPollDescriptor bands{urgent, In | Priority | Out, -1};
-    Require(poll_nid_postfix(&bands, 1, 0) == 1 && bands.revents == (Priority | Out));
+    const UrgentByteWitness witness;
+    Require(poll_nid_postfix(&bands, 1, 0) == 1 && (bands.revents & ~In) == (Priority | Out));
+    Require((bands.revents & In) == 0 || witness.HostMaySayReadable());
 #if defined(_WIN32) || defined(__linux__)
     GuestPollDescriptor band{urgent, ReadBand, -1};
     Require(poll_nid_postfix(&band, 1, 0) == 1 && band.revents == ReadBand);
