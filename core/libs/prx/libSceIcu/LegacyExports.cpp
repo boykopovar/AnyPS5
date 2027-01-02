@@ -328,10 +328,6 @@ int APS5_VABI _ZN6icu_6820CheckedArrayByteSink5ResetEv_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZNK6icu_6813UnicodeString11lastIndexOfEPKDsiiii_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZNK6icu_6810ICUService6getKeyERNS_13ICUServiceKeyEPNS_13UnicodeStringEPKNS_17ICUServiceFactoryER10UErrorCode_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -1526,10 +1522,6 @@ int APS5_VABI sceIcuLegacyUnknown_Equprw_minus_ihwk_nid_no_patch() {
 APS5_EXPORT("Equprw-ihwk", sceIcuLegacyUnknown_Equprw_minus_ihwk_nid_no_patch);
 
 int APS5_VABI _ZN6icu_6810UCharsTrie4stopEv_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK6icu_6813UnicodeString7indexOfEDs() {
     NotImplemented_nid_no_patch(__func__);
 }
 

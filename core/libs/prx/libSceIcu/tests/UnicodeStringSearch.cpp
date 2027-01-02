@@ -1,4 +1,5 @@
 #include "prx/libSceIcu/UnicodeStringSearch.hpp"
+#include "prx/libSceIcu/include/LegacyExports.hpp"
 #include "prx/libSceIcu/tests/RecoveredSignatureChecks.hpp"
 #include "tests/GuardedBuffer.hpp"
 #include "unicode/unistr.h"
@@ -150,6 +151,18 @@ void GuestMemory() {
 
 int main() {
     Expected();
+    const icu::UnicodeString repeated(u"ababa");
+    const auto* guest = Guest(repeated);
+    constexpr auto first = _ZNK6icu_6813UnicodeString7indexOfEDs;
+    constexpr auto last = _ZNK6icu_6813UnicodeString11lastIndexOfEPKDsiiii_nid_postfix;
+    Require(first(guest, u'b') == 1);
+    Require(first(guest, u'x') == -1);
+    Require(first(Guest(icu::UnicodeString(u"\U0001f600")), 0xd83d) == -1);
+    Require(last(guest, u"_aba", 1, 3, 0, 5) == 2);
+    Require(last(guest, u"_aba", 1, -1, 0, 4) == 0);
+    Require(last(guest, u"ab", -1, 1, 0, 5) == -1);
+    Require(last(guest, u"", 0, 0, 0, 5) == -1);
+    Require(last(guest, nullptr, 0, 1, 0, 5) == -1);
     MatchesIcu();
     SpecialStrings();
     GuestMemory();

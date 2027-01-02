@@ -52,6 +52,10 @@ std::u16string ReadPattern(const char16_t* pattern, std::int32_t offset, std::in
 
 extern "C" {
 
+std::int32_t APS5_VABI _ZNK6icu_6813UnicodeString7indexOfEDs(const void* self, char16_t unit) {
+    return ReadString(self, __func__).indexOf(unit);
+}
+
 std::int32_t APS5_VABI _ZNK6icu_6813UnicodeString7indexOfERKS0__nid_postfix(const void* self, const void* other) {
     return ReadString(self, __func__).indexOf(ReadString(other, __func__));
 }
@@ -75,6 +79,16 @@ std::int32_t APS5_VABI _ZNK6icu_6813UnicodeString7indexOfEPKDsiiii_nid_postfix(c
     const auto needle = ReadPattern(pattern, offset, count < -1 ? 1 : count, text.length(), __func__);
     if (count == -1 && needle.size() > static_cast<std::size_t>(text.length())) return -1;
     return text.indexOf(needle.data(), 0, count, start, length);
+}
+
+std::int32_t APS5_VABI _ZNK6icu_6813UnicodeString11lastIndexOfEPKDsiiii_nid_postfix(const void* self, const char16_t* pattern, std::int32_t offset, std::int32_t count,
+    std::int32_t start, std::int32_t length) {
+    if (!pattern || offset < 0 || count == 0) return -1;
+    const auto text = ReadString(self, __func__);
+    if (text.isBogus() || count > text.length()) return -1;
+    const auto needle = ReadPattern(pattern, offset, count < -1 ? 1 : count, text.length(), __func__);
+    if (count == -1 && needle.size() > static_cast<std::size_t>(text.length())) return -1;
+    return text.lastIndexOf(needle.data(), 0, count, start, length);
 }
 
 std::int8_t APS5_VABI _ZNK6icu_6813UnicodeString8endsWithERKS0__nid_postfix(const void* self, const void* other) {
