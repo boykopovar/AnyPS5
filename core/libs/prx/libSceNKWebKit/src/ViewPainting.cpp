@@ -112,7 +112,6 @@
 #include "prx/libSceNKWebKit/src/FirstError.hpp"
 #include "prx/libSceNKWebKit/src/PageLoader.hpp"
 #include "prx/libSceNKWebKit/src/ProgramBuiltBefore.hpp"
-#include "prx/libcairo/include/Context.hpp"
 #include "prx/libcairo/include/Surface.hpp"
 #include "prx/libc/include/General.hpp"
 
@@ -317,9 +316,12 @@ namespace {
 
 using namespace NKWebKit;
 
-constexpr int kArgb32 = 0;
-constexpr int kOperatorSource = 1;
 constexpr std::size_t kPixelBytes = 4;
+
+struct SurfaceRelease {
+    void operator()(CairoSurface* surface) const { CairoSurfaceDestroy_nid_no_patch(surface); }
+};
+using SurfaceOwner = std::unique_ptr<CairoSurface, SurfaceRelease>;
 
 int Truncated(double value) {
     constexpr double limit = std::numeric_limits<int>::max();
@@ -347,18 +349,11 @@ void Paint(const Page& page, unsigned char* surface, SizeValue surfaceSize, Rect
 
     const auto pixels = picture->PixelSize();
     if (pixels.IsEmpty()) return;
-    const std::unique_ptr<CairoSurface, decltype(&cairo_surface_destroy)> target(cairo_image_surface_create_for_data(surface, kArgb32, size.width, size.height, cairo_format_stride_for_width(kArgb32, size.width)), &cairo_surface_destroy);
-    if (cairo_surface_status(target.get()) != 0) return;
+    const SurfaceOwner target(CairoWrapPixels_nid_no_patch(surface, size.width, size.height, scale));
+    if (!target) return;
     RequireWritable(surface, size, rect, scale, function);
-    cairo_surface_set_device_scale(target.get(), scale, scale);
-    auto* const bytes = reinterpret_cast<unsigned char*>(const_cast<std::uint32_t*>(picture->pixels.data()));
-    const std::unique_ptr<CairoSurface, decltype(&cairo_surface_destroy)> source(cairo_image_surface_create_for_data(bytes, kArgb32, pixels.width, pixels.height, pixels.width * static_cast<int>(kPixelBytes)), &cairo_surface_destroy);
-    cairo_surface_set_device_scale(source.get(), picture->deviceScale, picture->deviceScale);
-    const std::unique_ptr<CairoContext, decltype(&cairo_destroy)> context(cairo_create(target.get()), &cairo_destroy);
-    cairo_set_operator(context.get(), kOperatorSource);
-    cairo_set_source_surface(context.get(), source.get(), 0, 0);
-    cairo_rectangle(context.get(), rect.x, rect.y, rect.width, rect.height);
-    cairo_fill(context.get());
+    const SurfaceOwner source(CairoWrapPixels_nid_no_patch(const_cast<std::uint32_t*>(picture->pixels.data()), pixels.width, pixels.height, picture->deviceScale));
+    if (source) CairoCopyRectangle_nid_no_patch(target.get(), source.get(), rect.x, rect.y, rect.width, rect.height);
 }
 
 WKViewClientV0 ReadViewClient(const WKViewClientBase* client, const char* function) {

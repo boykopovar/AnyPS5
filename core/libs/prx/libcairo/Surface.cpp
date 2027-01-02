@@ -94,6 +94,28 @@ void CairoSurfaceDestroy_nid_no_patch(CairoSurface* surface) {
     aps5_cairo_surface_destroy(Backend(surface));
 }
 
+CairoSurface* CairoWrapPixels_nid_no_patch(void* argbPixels, int width, int height, double deviceScale) {
+    const int stride = aps5_cairo_format_stride_for_width(CAIRO_FORMAT_ARGB32, width);
+    cairo_surface_t* const surface = aps5_cairo_image_surface_create_for_data(
+        static_cast<unsigned char*>(argbPixels), CAIRO_FORMAT_ARGB32, width, height, stride);
+    if (aps5_cairo_surface_status(surface) != CAIRO_STATUS_SUCCESS) {
+        aps5_cairo_surface_destroy(surface);
+        return nullptr;
+    }
+    aps5_cairo_surface_set_device_scale(surface, deviceScale, deviceScale);
+    return Guest(surface);
+}
+
+void CairoCopyRectangle_nid_no_patch(CairoSurface* target, CairoSurface* source,
+                                     double x, double y, double width, double height) {
+    cairo_t* const context = aps5_cairo_create(Backend(target));
+    aps5_cairo_set_operator(context, CAIRO_OPERATOR_SOURCE);
+    aps5_cairo_set_source_surface(context, Backend(source), 0, 0);
+    aps5_cairo_rectangle(context, x, y, width, height);
+    aps5_cairo_fill(context);
+    aps5_cairo_destroy(context);
+}
+
 void APS5_VABI cairo_surface_flush(CairoSurface* surface) {
     aps5_cairo_surface_flush(Backend(surface));
 }

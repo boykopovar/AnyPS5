@@ -47,5 +47,8 @@ int APS5_VABI cairo_surface_write_to_png_stream(CairoSurface* surface, CairoWrit
 
 CairoSurface* CairoSurfaceReference_nid_no_patch(CairoSurface* surface);
 void CairoSurfaceDestroy_nid_no_patch(CairoSurface* surface);
+CairoSurface* CairoWrapPixels_nid_no_patch(void* argbPixels, int width, int height, double deviceScale);
+void CairoCopyRectangle_nid_no_patch(CairoSurface* target, CairoSurface* source,
+                                     double x, double y, double width, double height);
 
 }
