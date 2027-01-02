@@ -24,11 +24,15 @@
  * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE. 
  */
 
+#include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libSceNKWebKit/include/WtfConcurrentPtrHashSet.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
+#include <cstddef>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -45,12 +49,70 @@ constexpr std::uint32_t kInlineTables = 4;
 constexpr std::size_t kMinTablesCapacity = 16;
 constexpr std::uint8_t kLockHeldBit = 1;
 
+struct ErrnoGuard {
+    int savedErrno = errno;
+    ~ErrnoGuard() noexcept { errno = savedErrno; }
+};
+
+template<typename T>
+T ReadGuest(const T* source, const char* caller) {
+    T value{};
+    const ErrnoGuard saved;
+    if (!GuestCopyIn_nid_no_patch(&value, source, sizeof(value)))
+        GuestFault_nid_no_patch(caller);
+    return value;
+}
+
+template<typename T>
+void WriteGuest(T* destination, const T& value, const char* caller) {
+    const ErrnoGuard saved;
+    if (!GuestCopyOut_nid_no_patch(destination, &value, sizeof(value)))
+        GuestFault_nid_no_patch(caller);
+}
+
+void RequireReadable(const void* source, std::size_t size, const char* caller) {
+    if (!size) return;
+    const ErrnoGuard saved;
+    GuestArena::GuestArenaPrepareHostRead_nid_no_patch(source, size);
+    if (!GuestReadable_nid_no_patch(source, size))
+        GuestFault_nid_no_patch(caller);
+}
+
+void RequireWritable(void* destination, std::size_t size, const char* caller) {
+    const ErrnoGuard saved;
+    const GuestArena::HostWrite guard(destination, size);
+    if (!guard.Open() || !GuestWritable_nid_no_patch(destination, size))
+        GuestFault_nid_no_patch(caller);
+}
+
+template<typename T, typename Operation>
+decltype(auto) WithAtomicWrite(T* target, const char* caller, Operation operation) {
+    const ErrnoGuard saved;
+    const GuestArena::HostWrite guard(target, sizeof(T));
+    if (!guard.Open() || !GuestWritable_nid_no_patch(target, sizeof(T)))
+        GuestFault_nid_no_patch(caller);
+    return operation(std::atomic_ref<T>(*target));
+}
+
+template<typename T, typename Operation>
+decltype(auto) WithAtomicRead(const T* target, const char* caller, Operation operation) {
+    const ErrnoGuard saved;
+    GuestArena::GuestArenaPrepareHostRead_nid_no_patch(target, sizeof(T));
+    if (!GuestReadable_nid_no_patch(target, sizeof(T)))
+        GuestFault_nid_no_patch(caller);
+    return operation(std::atomic_ref<T>(*const_cast<T*>(target)));
+}
+
 class SetLocker {
 public:
-    explicit SetLocker(Set* set)
-        : m_byte(set->lock) {
+    SetLocker(Set* set, const char* caller)
+        : m_lock(&set->lock), m_caller(caller) {
         std::uint8_t expected = 0;
-        while (!m_byte.compare_exchange_weak(expected, kLockHeldBit, std::memory_order_acquire)) {
+        for (;;) {
+            const bool acquired = WithAtomicWrite(m_lock, m_caller, [&](std::atomic_ref<std::uint8_t> byte) {
+                return byte.compare_exchange_weak(expected, kLockHeldBit, std::memory_order_acquire);
+            });
+            if (acquired) break;
             if (expected & ~kLockHeldBit)
                 throw std::runtime_error("ConcurrentPtrHashSet: lock has parked threads");
             expected = 0;
@@ -59,18 +121,22 @@ public:
     }
 
     ~SetLocker() {
-        m_byte.store(0, std::memory_order_release);
+        WithAtomicWrite(m_lock, m_caller, [](std::atomic_ref<std::uint8_t> byte) {
+            byte.store(0, std::memory_order_release);
+        });
     }
 
     SetLocker(const SetLocker&) = delete;
     SetLocker& operator=(const SetLocker&) = delete;
 
 private:
-    std::atomic_ref<std::uint8_t> m_byte;
+    std::uint8_t* m_lock;
+    const char* m_caller;
 };
 
-Set* CheckedSet(Set* set) {
+Set* CheckedSet(Set* set, const char* caller) {
     if (!set) throw std::invalid_argument("ConcurrentPtrHashSet: null set");
+    RequireWritable(set, sizeof(*set), caller);
     return set;
 }
 
@@ -87,104 +153,141 @@ unsigned PtrHash(void* ptr) {
     return static_cast<unsigned>(key);
 }
 
-std::atomic_ref<void*> Slot(Table* table, std::uint32_t index) {
+void** SlotPtr(Table* table, std::uint32_t index) {
     auto* array = reinterpret_cast<void**>(reinterpret_cast<std::byte*>(table) + offsetof(Table, array));
-    return std::atomic_ref<void*>(array[index]);
+    return &array[index];
 }
 
-std::atomic_ref<std::uint32_t> Load(Table* table) {
-    return std::atomic_ref<std::uint32_t>(table->load);
+void* SlotLoad(const Table* table, std::uint32_t index, std::memory_order order, const char* caller) {
+    auto* slot = SlotPtr(const_cast<Table*>(table), index);
+    return WithAtomicRead(slot, caller, [order](std::atomic_ref<void*> entry) { return entry.load(order); });
 }
 
-std::atomic_ref<Table*> Current(Set* set) {
-    return std::atomic_ref<Table*>(set->table);
+void SlotStore(Table* table, std::uint32_t index, void* value, std::memory_order order, const char* caller) {
+    WithAtomicWrite(SlotPtr(table, index), caller, [value, order](std::atomic_ref<void*> entry) { entry.store(value, order); });
 }
 
-Table* CreateTable(std::uint32_t size) {
+bool SlotCompareExchangeStrong(Table* table, std::uint32_t index, void*& expected, void* desired, const char* caller) {
+    return WithAtomicWrite(SlotPtr(table, index), caller, [&](std::atomic_ref<void*> entry) {
+        return entry.compare_exchange_strong(expected, desired);
+    });
+}
+
+std::uint32_t LoadGet(const Table* table, std::memory_order order, const char* caller) {
+    return WithAtomicRead(&table->load, caller, [order](std::atomic_ref<std::uint32_t> load) { return load.load(order); });
+}
+
+void LoadSet(Table* table, std::uint32_t value, std::memory_order order, const char* caller) {
+    WithAtomicWrite(&table->load, caller, [value, order](std::atomic_ref<std::uint32_t> load) { load.store(value, order); });
+}
+
+std::uint32_t LoadFetchAdd(Table* table, std::uint32_t delta, const char* caller) {
+    return WithAtomicWrite(&table->load, caller, [delta](std::atomic_ref<std::uint32_t> load) { return load.fetch_add(delta); });
+}
+
+Table* CurrentGet(const Set* set, std::memory_order order, const char* caller) {
+    return WithAtomicRead(&set->table, caller, [order](std::atomic_ref<Table*> current) { return current.load(order); });
+}
+
+void CurrentSet(Set* set, Table* table, std::memory_order order, const char* caller) {
+    WithAtomicWrite(&set->table, caller, [table, order](std::atomic_ref<Table*> current) { current.store(table, order); });
+}
+
+Table* CreateTable(std::uint32_t size, const char* caller) {
     auto* table = static_cast<Table*>(_ZN3WTF10fastMallocEm(offsetof(Table, array) + sizeof(void*) * std::size_t{size}));
-    table->size = size;
-    table->mask = size - 1;
-    Load(table).store(0, std::memory_order_relaxed);
-    for (std::uint32_t i = 0; i < size; ++i) Slot(table, i).store(nullptr, std::memory_order_relaxed);
+    WriteGuest(&table->size, size, caller);
+    WriteGuest(&table->mask, size - 1, caller);
+    LoadSet(table, 0, std::memory_order_relaxed, caller);
+    for (std::uint32_t i = 0; i < size; ++i) SlotStore(table, i, nullptr, std::memory_order_relaxed, caller);
     return table;
 }
 
-void InitializeStub(Table& stub) {
-    stub.size = 0;
-    stub.mask = 0;
-    Load(&stub).store(kStubDefaultLoad, std::memory_order_relaxed);
-    Slot(&stub, 0).store(nullptr, std::memory_order_relaxed);
+void InitializeStub(Table& stub, const char* caller) {
+    WriteGuest(&stub.size, std::uint32_t{0}, caller);
+    WriteGuest(&stub.mask, std::uint32_t{0}, caller);
+    LoadSet(&stub, kStubDefaultLoad, std::memory_order_relaxed, caller);
+    SlotStore(&stub, 0, nullptr, std::memory_order_relaxed, caller);
 }
 
-void InitializeTables(Set* set) {
-    set->tablesBuffer = set->tablesInline;
-    set->tablesCapacity = kInlineTables;
-    set->tablesSize = 0;
+void InitializeTables(Set* set, const char* caller) {
+    Table** const inlineTables = set->tablesInline;
+    WriteGuest(&set->tablesBuffer, inlineTables, caller);
+    WriteGuest(&set->tablesCapacity, kInlineTables, caller);
+    WriteGuest(&set->tablesSize, std::uint32_t{0}, caller);
 }
 
-void AppendTable(Set* set, Table* table) {
-    if (set->tablesSize == set->tablesCapacity) {
-        const std::size_t capacity = set->tablesCapacity;
+void AppendTable(Set* set, Table* table, const char* caller) {
+    auto tablesSize = ReadGuest(&set->tablesSize, caller);
+    const auto tablesCapacity = ReadGuest(&set->tablesCapacity, caller);
+    auto* tablesBuffer = ReadGuest(&set->tablesBuffer, caller);
+    if (tablesSize == tablesCapacity) {
+        const std::size_t capacity = tablesCapacity;
         const auto newCapacity = std::max<std::size_t>(capacity + 1, std::max(kMinTablesCapacity, capacity + capacity / 4 + 1));
         if (newCapacity > std::numeric_limits<std::uint32_t>::max() / sizeof(Table*))
             throw std::length_error("ConcurrentPtrHashSet: table list capacity overflow");
         auto* buffer = static_cast<Table**>(_ZN3WTF10fastMallocEm(newCapacity * sizeof(Table*)));
-        std::memcpy(buffer, set->tablesBuffer, set->tablesSize * sizeof(Table*));
-        if (set->tablesBuffer != set->tablesInline) _ZN3WTF8fastFreeEPv(set->tablesBuffer);
-        set->tablesBuffer = buffer;
-        set->tablesCapacity = static_cast<std::uint32_t>(newCapacity);
+        RequireReadable(tablesBuffer, tablesSize * sizeof(Table*), caller);
+        std::memcpy(buffer, tablesBuffer, tablesSize * sizeof(Table*));
+        if (tablesBuffer != set->tablesInline) _ZN3WTF8fastFreeEPv(tablesBuffer);
+        tablesBuffer = buffer;
+        WriteGuest(&set->tablesBuffer, tablesBuffer, caller);
+        WriteGuest(&set->tablesCapacity, static_cast<std::uint32_t>(newCapacity), caller);
     }
-    set->tablesBuffer[set->tablesSize++] = table;
+    WriteGuest(&tablesBuffer[tablesSize], table, caller);
+    WriteGuest(&set->tablesSize, static_cast<std::uint32_t>(tablesSize + 1), caller);
 }
 
-void DestroyTables(Set* set) {
-    if (set->tablesSize && !set->tablesBuffer) throw std::invalid_argument("ConcurrentPtrHashSet: null table list");
-    for (std::uint32_t i = 0; i < set->tablesSize; ++i) _ZN3WTF8fastFreeEPv(set->tablesBuffer[i]);
-    set->tablesSize = 0;
-    if (set->tablesBuffer != set->tablesInline) _ZN3WTF8fastFreeEPv(set->tablesBuffer);
-    InitializeTables(set);
+void DestroyTables(Set* set, const char* caller) {
+    const auto tablesSize = ReadGuest(&set->tablesSize, caller);
+    auto* tablesBuffer = ReadGuest(&set->tablesBuffer, caller);
+    if (tablesSize && !tablesBuffer) throw std::invalid_argument("ConcurrentPtrHashSet: null table list");
+    for (std::uint32_t i = 0; i < tablesSize; ++i) _ZN3WTF8fastFreeEPv(ReadGuest(&tablesBuffer[i], caller));
+    WriteGuest(&set->tablesSize, std::uint32_t{0}, caller);
+    if (tablesBuffer != set->tablesInline) _ZN3WTF8fastFreeEPv(tablesBuffer);
+    InitializeTables(set, caller);
 }
 
-void Initialize(Set* set) {
-    auto* table = CreateTable(kInitialSize);
-    Current(set).store(table, std::memory_order_relaxed);
-    AppendTable(set, table);
-    InitializeStub(set->stubTable);
+void Initialize(Set* set, const char* caller) {
+    auto* table = CreateTable(kInitialSize, caller);
+    CurrentSet(set, table, std::memory_order_relaxed, caller);
+    AppendTable(set, table, caller);
+    InitializeStub(set->stubTable, caller);
 }
 
-void Construct(Set* set) {
-    InitializeTables(CheckedSet(set));
-    set->lock = 0;
-    Initialize(set);
+void Construct(Set* set, const char* caller) {
+    CheckedSet(set, caller);
+    InitializeTables(set, caller);
+    WriteGuest(&set->lock, std::uint8_t{0}, caller);
+    Initialize(set, caller);
 }
 
-void Destroy(Set* set) {
-    DestroyTables(CheckedSet(set));
+void Destroy(Set* set, const char* caller) {
+    DestroyTables(CheckedSet(set, caller), caller);
 }
 
-void ResizeIfNecessary(Set* set) {
-    SetLocker locker(set);
-    auto* table = Current(set).load(std::memory_order_relaxed);
+void ResizeIfNecessary(Set* set, const char* caller) {
+    SetLocker locker(set, caller);
+    auto* table = CurrentGet(set, std::memory_order_relaxed, caller);
     if (table == &set->stubTable) throw std::runtime_error("ConcurrentPtrHashSet: stub table installed outside a resize");
-    if (Load(table).load(std::memory_order_relaxed) < table->size / 2) return;
-    if (table->size > std::numeric_limits<std::uint32_t>::max() / 2)
+    const auto tableSize = ReadGuest(&table->size, caller);
+    if (LoadGet(table, std::memory_order_relaxed, caller) < tableSize / 2) return;
+    if (tableSize > std::numeric_limits<std::uint32_t>::max() / 2)
         throw std::length_error("ConcurrentPtrHashSet: table size overflow");
 
-    Current(set).store(&set->stubTable);
+    CurrentSet(set, &set->stubTable, std::memory_order_seq_cst, caller);
 
-    auto* newTable = CreateTable(table->size * 2);
-    const auto mask = newTable->mask;
+    auto* newTable = CreateTable(tableSize * 2, caller);
+    const auto mask = ReadGuest(&newTable->mask, caller);
     std::uint32_t load = 0;
-    for (std::uint32_t i = 0; i < table->size; ++i) {
-        auto* ptr = Slot(table, i).load(std::memory_order_relaxed);
+    for (std::uint32_t i = 0; i < tableSize; ++i) {
+        auto* ptr = SlotLoad(table, i, std::memory_order_relaxed, caller);
         if (!ptr) continue;
         const auto startIndex = PtrHash(ptr) & mask;
         auto index = startIndex;
         for (;;) {
-            auto entry = Slot(newTable, index);
-            auto* value = entry.load(std::memory_order_relaxed);
+            auto* value = SlotLoad(newTable, index, std::memory_order_relaxed, caller);
             if (!value) {
-                entry.store(ptr, std::memory_order_relaxed);
+                SlotStore(newTable, index, ptr, std::memory_order_relaxed, caller);
                 break;
             }
             if (value == ptr) throw std::runtime_error("ConcurrentPtrHashSet: duplicate entry during resize");
@@ -193,39 +296,39 @@ void ResizeIfNecessary(Set* set) {
         }
         ++load;
     }
-    Load(newTable).store(load, std::memory_order_relaxed);
+    LoadSet(newTable, load, std::memory_order_relaxed, caller);
 
-    Current(set).store(newTable);
-    Load(&set->stubTable).store(kStubDefaultLoad);
-    AppendTable(set, newTable);
+    CurrentSet(set, newTable, std::memory_order_seq_cst, caller);
+    LoadSet(&set->stubTable, kStubDefaultLoad, std::memory_order_seq_cst, caller);
+    AppendTable(set, newTable, caller);
 }
 
-bool AddSlow(Set* set, Table* table, std::uint32_t mask, std::uint32_t startIndex, std::uint32_t index, void* ptr);
+bool AddSlow(Set* set, Table* table, std::uint32_t mask, std::uint32_t startIndex, std::uint32_t index, void* ptr, const char* caller);
 
-bool Add(Set* set, void* ptr) {
-    auto* table = Current(set).load(std::memory_order_relaxed);
-    const auto mask = table->mask;
+bool Add(Set* set, void* ptr, const char* caller) {
+    auto* table = CurrentGet(set, std::memory_order_relaxed, caller);
+    const auto mask = ReadGuest(&table->mask, caller);
     const auto startIndex = PtrHash(ptr) & mask;
     auto index = startIndex;
     for (;;) {
-        auto* entry = Slot(table, index).load(std::memory_order_relaxed);
-        if (!entry) return AddSlow(set, table, mask, startIndex, index, ptr);
+        auto* entry = SlotLoad(table, index, std::memory_order_relaxed, caller);
+        if (!entry) return AddSlow(set, table, mask, startIndex, index, ptr, caller);
         if (entry == ptr) return false;
         index = (index + 1) & mask;
         if (index == startIndex) throw std::runtime_error("ConcurrentPtrHashSet: table is full");
     }
 }
 
-bool AddSlow(Set* set, Table* table, std::uint32_t mask, std::uint32_t startIndex, std::uint32_t index, void* ptr) {
-    if (Load(table).fetch_add(1) >= table->size / 2) {
-        ResizeIfNecessary(set);
-        return Add(set, ptr);
+bool AddSlow(Set* set, Table* table, std::uint32_t mask, std::uint32_t startIndex, std::uint32_t index, void* ptr, const char* caller) {
+    if (LoadFetchAdd(table, 1, caller) >= ReadGuest(&table->size, caller) / 2) {
+        ResizeIfNecessary(set, caller);
+        return Add(set, ptr, caller);
     }
     for (;;) {
         void* oldEntry = nullptr;
-        Slot(table, index).compare_exchange_strong(oldEntry, ptr);
+        SlotCompareExchangeStrong(table, index, oldEntry, ptr, caller);
         if (!oldEntry) {
-            if (Current(set).load() != table) return Add(set, ptr);
+            if (CurrentGet(set, std::memory_order_seq_cst, caller) != table) return Add(set, ptr, caller);
             return true;
         }
         if (oldEntry == ptr) return false;
@@ -237,48 +340,55 @@ bool AddSlow(Set* set, Table* table, std::uint32_t mask, std::uint32_t startInde
 }
 
 extern "C" void APS5_VABI _ZN3WTF20ConcurrentPtrHashSetC1Ev(WTF::ConcurrentPtrHashSet* self) {
-    Construct(self);
+    Construct(self, __func__);
 }
 
 extern "C" void APS5_VABI _ZN3WTF20ConcurrentPtrHashSetC2Ev(WTF::ConcurrentPtrHashSet* self) {
-    Construct(self);
+    Construct(self, __func__);
 }
 
 extern "C" void APS5_VABI _ZN3WTF20ConcurrentPtrHashSetD1Ev(WTF::ConcurrentPtrHashSet* self) {
-    Destroy(self);
+    Destroy(self, __func__);
 }
 
 extern "C" void APS5_VABI _ZN3WTF20ConcurrentPtrHashSetD2Ev(WTF::ConcurrentPtrHashSet* self) {
-    Destroy(self);
+    Destroy(self, __func__);
 }
 
 extern "C" void APS5_VABI _ZN3WTF20ConcurrentPtrHashSet15deleteOldTablesEv(WTF::ConcurrentPtrHashSet* self) {
-    SetLocker locker(CheckedSet(self));
-    auto* current = Current(self).load(std::memory_order_relaxed);
+    const char* const caller = __func__;
+    CheckedSet(self, caller);
+    SetLocker locker(self, caller);
+    auto* current = CurrentGet(self, std::memory_order_relaxed, caller);
     if (current == &self->stubTable) throw std::runtime_error("ConcurrentPtrHashSet::deleteOldTables: stub table installed");
+    const auto tablesSize = ReadGuest(&self->tablesSize, caller);
+    auto* tablesBuffer = ReadGuest(&self->tablesBuffer, caller);
     std::uint32_t kept = 0;
-    for (std::uint32_t i = 0; i < self->tablesSize; ++i) {
-        auto* table = self->tablesBuffer[i];
+    for (std::uint32_t i = 0; i < tablesSize; ++i) {
+        auto* table = ReadGuest(&tablesBuffer[i], caller);
         if (table == current)
-            self->tablesBuffer[kept++] = table;
+            WriteGuest(&tablesBuffer[kept++], table, caller);
         else
             _ZN3WTF8fastFreeEPv(table);
     }
-    self->tablesSize = kept;
+    WriteGuest(&self->tablesSize, kept, caller);
 }
 
 extern "C" void APS5_VABI _ZN3WTF20ConcurrentPtrHashSet5clearEv(WTF::ConcurrentPtrHashSet* self) {
-    SetLocker locker(CheckedSet(self));
-    DestroyTables(self);
-    Initialize(self);
+    const char* const caller = __func__;
+    CheckedSet(self, caller);
+    SetLocker locker(self, caller);
+    DestroyTables(self, caller);
+    Initialize(self, caller);
 }
 
 extern "C" bool APS5_VABI _ZN3WTF20ConcurrentPtrHashSet7addSlowEPNS0_5TableEjjjPv(WTF::ConcurrentPtrHashSet* self,
     WTF::ConcurrentPtrHashSetTable* table, std::uint32_t mask, std::uint32_t startIndex, std::uint32_t index, void* ptr) {
-    CheckedSet(self);
+    const char* const caller = __func__;
+    CheckedSet(self, caller);
     if (!table) throw std::invalid_argument("ConcurrentPtrHashSet::addSlow: null table");
     if (!ptr) throw std::invalid_argument("ConcurrentPtrHashSet::addSlow: null pointer");
-    if (mask != table->mask || startIndex > mask || index > mask)
+    if (mask != ReadGuest(&table->mask, caller) || startIndex > mask || index > mask)
         throw std::invalid_argument("ConcurrentPtrHashSet::addSlow: index outside the table");
-    return AddSlow(self, table, mask, startIndex, index, ptr);
+    return AddSlow(self, table, mask, startIndex, index, ptr, caller);
 }
