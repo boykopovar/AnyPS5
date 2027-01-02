@@ -2455,6 +2455,7 @@ void EmitProgram(SpirvEmitterState& state) {
             if (variable != 0u) state.module.AddFunction(spv::OpStore, variable, ConstantI32(state, -1));
         }
     }
+    EmitBdaTableCheck(state);
     EmitBdaAnchors(state);
     if (state.pointSizeVariable != 0u && state.inputInfo.vertex != nullptr && state.inputInfo.vertex->pointList) {
         const auto& vertex = *state.inputInfo.vertex;

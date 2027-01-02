@@ -631,6 +631,18 @@ void RunBdaContractTests() {
         return count;
     };
     AgcDriver::Graphics::Require(countOpArrayLength(MakeBdaTestShader(0x1000, 32)) == 1u, "every BDA lookup function validated the page-table header again");
+    const auto checksHeaderInHelper = [](std::span<const std::uint32_t> module) {
+        std::uint32_t entry = 0u;
+        std::uint32_t function = 0u;
+        for (std::size_t at = 5u; at < module.size(); at += module[at] >> 16u) {
+            const auto opcode = module[at] & 0xffffu;
+            if (opcode == spv::OpEntryPoint) entry = module[at + 2u];
+            if (opcode == spv::OpFunction) function = module[at + 2u];
+            if (opcode == spv::OpArrayLength && function != entry) return true;
+        }
+        return false;
+    };
+    AgcDriver::Graphics::Require(!checksHeaderInHelper(MakeBdaTestShader(0x1000, 32)) && !checksHeaderInHelper(MakeBdaStoreTestShader(0x1000, 7, 32, false)), "a function called by the BDA lookups checks the page-table header, so a driver that inlines it repeats the check at every lookup");
     const std::array<std::uint32_t, 3> capabilities{spv::CapabilityInt64, spv::CapabilityPhysicalStorageBufferAddresses, spv::CapabilityStorageBuffer8BitAccess};
     const std::array<std::string_view, 2> extensions{"SPV_KHR_physical_storage_buffer", "SPV_KHR_8bit_storage"};
     SpirvTargetOptions target{0x00401000u, 0x00010300u, 32, BdaAbi::Version, capabilities, extensions};

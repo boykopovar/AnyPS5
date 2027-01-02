@@ -1024,10 +1024,57 @@ static void RunBdaExtendedStoreTests(const Context& context) {
     Require(recorded == std::set<std::uint64_t>{stored.begin >> Abi::WrittenPageShift}, "BDA store past the initial pool: the page map did not identify only the stored page (" + std::to_string(recorded.size()) + " pages)");
 }
 
+static void RunBdaTableHeaderTests(const Context& context) {
+    namespace Abi = ShaderRecompiler::BdaAbi;
+    constexpr std::uint64_t guest = 0x7fff12360000ULL;
+    constexpr std::uint32_t untouched = 0xcdcdcdcdu;
+    constexpr std::size_t tableBytes = sizeof(Abi::Header) + sizeof(Abi::Range);
+    constexpr Abi::Header valid{Abi::Version, 1, sizeof(Abi::Range), 0};
+    struct Case {
+        const char* name;
+        Abi::Header header;
+        std::size_t bytes;
+        bool accepted;
+    };
+    Buffer data(context, 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
+    Buffer fault(context, Abi::FaultBufferBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    Buffer output(context, 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    std::array<Abi::Range, 1> range{{{guest, guest + 4, data.DeviceAddress(), Abi::Read | Abi::Write, 0}}};
+    Require(Abi::AssignWrittenBlocks(range.data(), range.size()), "the BDA page-table header test did not fit the written-page pool");
+    for (const auto& test : {
+             Case{"valid", valid, tableBytes, true},
+             Case{"another version", {Abi::Version + 1u, 1, sizeof(Abi::Range), 0}, tableBytes, false},
+             Case{"too many ranges", {Abi::Version, 2, sizeof(Abi::Range), 0}, tableBytes, false},
+             Case{"too few ranges", {Abi::Version, 0, sizeof(Abi::Range), 0}, tableBytes, false},
+             Case{"another range size", {Abi::Version, 1, sizeof(Abi::Range) + 8u, 0}, tableBytes, false},
+             Case{"a reserved word", {Abi::Version, 1, sizeof(Abi::Range), 1}, tableBytes, false},
+             Case{"a partial last range", valid, tableBytes + sizeof(std::uint32_t), false},
+             Case{"a truncated header", valid, sizeof(Abi::Header) - sizeof(std::uint32_t), false},
+         }) {
+        const std::string label = std::string("BDA page table with ") + test.name + ": ";
+        std::array<std::byte, tableBytes> contents{};
+        std::memcpy(contents.data(), &test.header, sizeof(test.header));
+        std::memcpy(contents.data() + sizeof(test.header), range.data(), sizeof(range));
+        Buffer table(context, test.bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        std::memcpy(table.Bytes().data(), contents.data(), std::min(test.bytes, contents.size()));
+        std::memcpy(data.Bytes().data(), &untouched, sizeof(untouched));
+        std::memset(fault.Bytes().data(), 0, fault.Bytes().size());
+        Pipeline pipeline(context, MakeBdaStoreTestShader(guest, 0xa1b2c3d4u, 32, false), {&table, &fault, &output});
+        pipeline.Run(1);
+        Abi::Fault report{};
+        std::uint32_t stored = 0;
+        std::memcpy(&report, fault.Bytes().data(), sizeof(report));
+        std::memcpy(&stored, data.Bytes().data(), sizeof(stored));
+        if (test.accepted) Require(report.state == Abi::FaultState::Empty && stored == 0xa1b2c3d4u, label + "the store faulted or did not land");
+        else Require(report.state == Abi::FaultState::Ready && report.reason == Abi::FaultReason::InvalidTable && stored == untouched, label + "the store did not fault on the header");
+    }
+}
+
 void RunBdaStoreExecutionTests(const Context& context) {
     RunBdaStorePageTests(context);
     RunStorePageGatherTests(context);
     RunBdaRangeTailTests(context, true);
+    RunBdaTableHeaderTests(context);
     namespace Abi = ShaderRecompiler::BdaAbi;
     Buffer first(context, 2, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
     Buffer second(context, 3, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);

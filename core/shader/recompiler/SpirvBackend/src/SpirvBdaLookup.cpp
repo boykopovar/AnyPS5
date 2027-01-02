@@ -180,55 +180,13 @@ std::uint32_t DefineBdaStorePagePointer(SpirvEmitterState& state) {
 
 constexpr std::uint32_t BdaTableInvalid = 0xffffffffu;
 
-std::uint32_t DefineBdaTableCountFunction(SpirvEmitterState& state) {
-    const auto u32 = TypeU32(state);
-    const auto boolean = TypeBool(state);
-    const auto pointer = TypePointer(state, spv::StorageClassPrivate, u32);
-    if (state.bdaTableStateVariable == 0) state.bdaTableStateVariable = state.module.DefineInitializedGlobalVariable(pointer, spv::StorageClassPrivate, ConstantU32(state, 0u));
-    if (state.bdaTableCountVariable == 0) state.bdaTableCountVariable = state.module.DefineInitializedGlobalVariable(pointer, spv::StorageClassPrivate, ConstantU32(state, 0u));
-    const auto function = state.module.AllocateId();
-    state.module.AddName(function, "bda_table_count");
-    state.module.AddFunction(spv::OpFunction, u32, function, spv::FunctionControlDontInlineMask, state.module.Type(spv::OpTypeFunction, u32));
-    EmitLabel(state, state.module.AllocateId());
-    const auto load = [&](std::uint32_t variable) {
-        const auto value = state.module.AllocateId();
-        state.module.AddFunction(spv::OpLoad, u32, value, variable);
-        return value;
-    };
-    const auto store = [&](std::uint32_t variable, std::uint32_t value) { state.module.AddFunction(spv::OpStore, variable, value); };
-    const auto cached = load(state.bdaTableStateVariable);
-    const auto result = EmitValueIfElse(state, Binary(state, spv::OpINotEqual, boolean, cached, ConstantU32(state, 0u)), u32, [&] {
-        return Select(state, u32, Binary(state, spv::OpIEqual, boolean, cached, ConstantU32(state, 1u)), load(state.bdaTableCountVariable), ConstantU32(state, BdaTableInvalid));
-    }, [&] {
-        const auto length = state.module.AllocateId();
-        state.module.AddFunction(spv::OpArrayLength, u32, length, state.bdaPagetableVariable, 0u);
-        const auto enough = Binary(state, spv::OpUGreaterThanEqual, boolean, length, ConstantU32(state, 4u));
-        const auto loadHeader = [&](std::uint32_t index) {
-            return EmitValueOrDefaultIfCondition(state, enough, u32, ConstantU32(state, 0u), [&] { return BdaLoadWord(state, ConstantU32(state, index)); });
-        };
-        const auto version = loadHeader(0u);
-        const auto count = loadHeader(1u);
-        const auto rangeSize = loadHeader(2u);
-        const auto reserved = loadHeader(3u);
-        const auto available = Binary(state, spv::OpISub, u32, length, ConstantU32(state, 4u));
-        auto valid = Binary(state, spv::OpLogicalAnd, boolean, enough, Binary(state, spv::OpIEqual, boolean, version, ConstantU32(state, BdaAbi::Version)));
-        valid = Binary(state, spv::OpLogicalAnd, boolean, valid, Binary(state, spv::OpIEqual, boolean, rangeSize, ConstantU32(state, sizeof(BdaAbi::Range))));
-        valid = Binary(state, spv::OpLogicalAnd, boolean, valid, Binary(state, spv::OpIEqual, boolean, reserved, ConstantU32(state, 0u)));
-        valid = Binary(state, spv::OpLogicalAnd, boolean, valid, Binary(state, spv::OpIEqual, boolean, Binary(state, spv::OpBitwiseAnd, u32, available, ConstantU32(state, 7u)), ConstantU32(state, 0u)));
-        valid = Binary(state, spv::OpLogicalAnd, boolean, valid, Binary(state, spv::OpIEqual, boolean, count, Binary(state, spv::OpShiftRightLogical, u32, available, ConstantU32(state, 3u))));
-        store(state.bdaTableStateVariable, Select(state, u32, valid, ConstantU32(state, 1u), ConstantU32(state, 2u)));
-        store(state.bdaTableCountVariable, count);
-        return Select(state, u32, valid, count, ConstantU32(state, BdaTableInvalid));
-    });
-    state.module.AddFunction(spv::OpReturnValue, result);
-    state.module.AddFunction(spv::OpFunctionEnd);
-    return function;
-}
-
 // (u64 address, u32 bytes, u32 instruction) -> u64 device address of the range holding all the bytes,
 std::uint32_t DefineBdaLookup(SpirvEmitterState& state, const char* name, bool recordFaults, std::uint32_t permission = BdaAbi::Read, bool rangeResult = false) {
     if (state.bdaPagetableVariable == 0) throw std::runtime_error("BDA lookup needs a page table");
-    if (state.bdaTableCountFunction == 0) state.bdaTableCountFunction = DefineBdaTableCountFunction(state);
+    if (state.bdaTableCountVariable == 0) {
+        state.bdaTableCountVariable = state.module.DefineInitializedGlobalVariable(TypePointer(state, spv::StorageClassPrivate, TypeU32(state)), spv::StorageClassPrivate, ConstantU32(state, BdaTableInvalid));
+        state.module.AddName(state.bdaTableCountVariable, "bda_table_count");
+    }
     const auto u32 = TypeU32(state);
     const auto u64 = TypeScalarU64(state);
     const auto boolean = TypeBool(state);
@@ -281,7 +239,7 @@ std::uint32_t DefineBdaLookup(SpirvEmitterState& state, const char* name, bool r
         leaveIf(binary(spv::OpINotEqual, boolean, reason, constant(0u)), reason);
     };
     const auto count = state.module.AllocateId();
-    state.module.AddFunction(spv::OpFunctionCall, u32, count, state.bdaTableCountFunction);
+    state.module.AddFunction(spv::OpLoad, u32, count, state.bdaTableCountVariable);
     const auto end = binary(spv::OpIAdd, u64, address, Unary(state, spv::OpUConvert, u64, bytes));
     fail(binary(spv::OpIEqual, boolean, count, constant(BdaTableInvalid)), BdaAbi::FaultReason::InvalidTable);
     failFirst({
@@ -373,6 +331,28 @@ std::uint32_t DefineBdaLookup(SpirvEmitterState& state, const char* name, bool r
     return function;
 }
 
+}
+
+void EmitBdaTableCheck(SpirvEmitterState& state) {
+    if (state.bdaTableCountVariable == 0) return;
+    const auto u32 = TypeU32(state);
+    const auto boolean = TypeBool(state);
+    const auto length = state.module.AllocateId();
+    state.module.AddFunction(spv::OpArrayLength, u32, length, state.bdaPagetableVariable, 0u);
+    const auto enough = Binary(state, spv::OpUGreaterThanEqual, boolean, length, ConstantU32(state, 4u));
+    const auto word = [&](std::uint32_t index) { return BdaLoadWord(state, Select(state, u32, enough, ConstantU32(state, index), ConstantU32(state, 0u))); };
+    const auto same = [&](std::uint32_t left, std::uint32_t right) { return Binary(state, spv::OpIEqual, boolean, left, right); };
+    const auto count = word(1u);
+    const auto available = Binary(state, spv::OpISub, u32, length, ConstantU32(state, 4u));
+    auto valid = enough;
+    for (const auto condition : {
+             same(word(0u), ConstantU32(state, BdaAbi::Version)),
+             same(word(2u), ConstantU32(state, sizeof(BdaAbi::Range))),
+             same(word(3u), ConstantU32(state, 0u)),
+             same(Binary(state, spv::OpBitwiseAnd, u32, available, ConstantU32(state, 7u)), ConstantU32(state, 0u)),
+             same(count, Binary(state, spv::OpShiftRightLogical, u32, available, ConstantU32(state, 3u))),
+         }) valid = Binary(state, spv::OpLogicalAnd, boolean, valid, condition);
+    state.module.AddFunction(spv::OpStore, state.bdaTableCountVariable, Select(state, u32, valid, count, ConstantU32(state, BdaTableInvalid)));
 }
 
 void DefineBdaAnchorFunction(SpirvEmitterState& state) {

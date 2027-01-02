@@ -51,6 +51,7 @@ std::vector<std::uint32_t> MakeShader(std::uint64_t address, bool coherent, bool
     const auto main = state.module.AllocateId();
     state.module.AddFunction(spv::OpFunction, TypeVoid(state), main, spv::FunctionControlMaskNone, TypeFunction(state));
     EmitLabel(state, state.module.AllocateId());
+    EmitBdaTableCheck(state);
     SpirvValueEmitContext ctx(state);
     auto& instruction = writes ? program.CreateValue(IrOpcode::StoreAddressU32, IrType::Void) : extracted != 0u ? program.CreateValue(IrOpcode::LoadAddressU32x4, IrType::U32x4) : program.CreateValue(IrOpcode::LoadAddressU32, IrType::U32);
     IrBuilder ir(program);
@@ -202,6 +203,7 @@ std::vector<std::uint32_t> MakeBdaAnchoredReadTestShader(const BdaAnchoredReadPr
     const auto main = state.module.AllocateId();
     state.module.AddFunction(spv::OpFunction, TypeVoid(state), main, spv::FunctionControlMaskNone, TypeFunction(state));
     EmitLabel(state, state.module.AllocateId());
+    EmitBdaTableCheck(state);
     SpirvValueEmitContext ctx(state);
     const auto u32 = TypeU32(state);
     const auto u64 = TypeScalarU64(state);
