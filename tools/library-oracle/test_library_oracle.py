@@ -33,6 +33,22 @@ class Script:
 
 
 class ReplayTests(unittest.TestCase):
+    def test_inconsistent_or_malformed_success_summaries_fail_without_retry(self):
+        outputs = (
+            "SUMMARY\tcompared 1\tmismatched 1\tskipped 0\n",
+            "DIFF\ta\tfirst\nSUMMARY\tcompared 1\tmismatched 0\tskipped 0\n",
+            "SUMMARY\tcompared 1\tmismatched 0\tskipped 0\nSUMMARY\tcompared 1\tmismatched 0\tskipped 0\n",
+            "SUMMARY\n",
+            "SUMMARY\tcompared 1\tmismatched 2\tskipped 0\n",
+            "SUMMARY\tcompared 1\tmismatched 0\tskipped 0\nextra output\n",
+        )
+        for output in outputs:
+            with self.subTest(output=output):
+                run = Script(Done(0, output, "RUN\ta\n"))
+                with self.assertRaises(SystemExit):
+                    library_oracle.replay("replay", "modules", "x.golden.tsv", set(), 5, run)
+                self.assertEqual(len(run.commands), 1)
+
     def test_a_crash_is_recorded_and_the_case_skipped_on_the_next_run(self):
         run = Script(Done(3, "DIFF\ta\tf(i:1) ret console=0x1 anyps5=0x0\n", "RUN\ta\nRUN\tb\n"),
                      Done(0, "DIFF\ta\tf(i:1) ret console=0x1 anyps5=0x0\nSUMMARY\tcompared 1\tmismatched 1\tskipped 1\n", "RUN\ta\n"))
@@ -614,6 +630,25 @@ class OutputTests(unittest.TestCase):
         environment = mock.patch.dict(library_oracle.os.environ, CI="")
         environment.start()
         self.addCleanup(environment.stop)
+
+    def test_inconsistent_summary_never_writes_known_findings(self):
+        original_replay = library_oracle.replay
+
+        def replay_with_bad_summary(*args, **kwargs):
+            run = Script(Done(0, "SUMMARY\tcompared 1\tmismatched 1\tskipped 0\n", "RUN\ta\n"))
+            return original_replay(*args, run=run, **kwargs)
+
+        with tempfile.TemporaryDirectory() as directory:
+            golden = Path(directory) / "libc.golden.tsv"
+            golden.write_text("a\tcall\n", encoding="utf-8")
+            known = Path(directory) / "known.tsv"
+            known.write_text("known\tmissing\treason\n", encoding="utf-8")
+            with mock.patch.object(library_oracle, "fetch", return_value=golden), \
+                    mock.patch.object(library_oracle, "replay", side_effect=replay_with_bad_summary), \
+                    mock.patch.object(library_oracle, "write_known") as write:
+                with self.assertRaisesRegex(SystemExit, "mismatches but emitted 0 DIFF records"):
+                    library_oracle.main(["libc", "--replay", str(self.replay_binary), "--known", str(known), "--write-known"])
+            write.assert_not_called()
 
     def test_write_known_reports_a_non_ascii_path_as_utf8(self):
         from contextlib import redirect_stdout
