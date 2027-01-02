@@ -262,6 +262,13 @@ static void CheckFrameDpi(FontHandle font, FontRenderer renderer) {
         }
         Require(SameImage(inheritedPositioned, explicitPositioned));
     }
+    Require(sceFontSetupRenderScalePoint(font, 12.0f, 12.0f) == SCE_FONT_OK);
+    const auto square = render(nullptr, true);
+    Require(sceFontSetupRenderScalePoint(font, 12.0f, 0.0f) == SCE_FONT_OK);
+    Require(SameImage(square, render(nullptr, true)));
+    Require(sceFontStyleFrameSetScalePoint(&matching, 12.0f, 0.0f) == SCE_FONT_OK);
+    Require(SameImage(square, render(&matching, true)));
+    Require(sceFontStyleFrameUnsetScale(&matching) == SCE_FONT_OK);
     Require(sceFontSetupRenderScalePixel(font, 16.0f, 20.0f) == SCE_FONT_OK);
     Require(sceFontStyleFrameSetResolutionDpi(&matching, 192, 288) == SCE_FONT_OK);
     Require(SameImage(render(nullptr), render(&matching)));

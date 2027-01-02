@@ -90,32 +90,6 @@ struct HeldRenderExportName {
     ~HeldRenderExportName() { renderOutputExportName = previous; }
 };
 
-bool SurfaceScaleFrame(const FontStyleFrame* frame, const StyleStateBlock& base, StyleStateBlock& state, int& rc) {
-    if (!frame) return false;
-    StyleStateBlock frameScale{};
-    if ((frame->flags1 & STYLE_FRAME_FLAG_SCALE) != 0) {
-        frameScale.dpi_x = frame->hDpi;
-        frameScale.dpi_y = frame->vDpi;
-        frameScale.scale_unit = frame->scaleUnit;
-        frameScale.scale_w = frame->scalePixelW;
-        frameScale.scale_h = frame->scalePixelH;
-    } else {
-        if (base.scale_unit == 0) return false;
-        ApplyStyleFrameCopy(&base, *frame, frameScale);
-        if (frameScale.dpi_x == base.dpi_x && frameScale.dpi_y == base.dpi_y) return false;
-    }
-    state = {};
-    state.dpi_x = frameScale.dpi_x;
-    state.dpi_y = frameScale.dpi_y;
-    if ((frame->flags1 & STYLE_FRAME_FLAG_SLANT) != 0) state.slant_ratio = frame->slantRatio;
-    if ((frame->flags1 & STYLE_FRAME_FLAG_WEIGHT) != 0) {
-        state.effect_weight_x = frame->effectWeightX;
-        state.effect_weight_y = frame->effectWeightY;
-    }
-    rc = StyleStateGetScalePixel(&frameScale, &state.scale_w, &state.scale_h);
-    return true;
-}
-
 int CachedBaseline(FontHandle handle, FontHandleNative* font, float& baseline) {
     int rc = SCE_FONT_OK;
     const std::uint8_t flags = CachedStyleCacheFlags(font->cached_style);
@@ -143,14 +117,15 @@ int CachedColumnOffset(FontHandle handle, FontHandleNative* font, float& offset)
     return rc;
 }
 
-void LoadKerning(FontState& state, float scaleW, float scaleH, std::uint32_t preCode, std::uint32_t code, FontKerning* kerning) {
+void LoadKerning(FontState& state, float scaleW, float scaleH, std::uint32_t preCode, std::uint32_t code, FontKerning* kerning,
+                 std::uint32_t dpiX = 72, std::uint32_t dpiY = 72) {
     FT_UInt previousGlyph = 0;
     FT_UInt glyph = 0;
     const FT_Face face = FaceForCode(state, preCode, &previousGlyph);
     if (!face || FaceForCode(state, code, &glyph) != face) return;
     const auto charW = static_cast<FT_F26Dot6>(static_cast<std::int32_t>(scaleW * 64.0f));
     const auto charH = static_cast<FT_F26Dot6>(static_cast<std::int32_t>(scaleH * 64.0f));
-    if (SetStateFaceCharSize(state, face, charW, charH, 72, 72) != 0) return;
+    if (SetStateFaceCharSize(state, face, charW, charH, dpiX, dpiY) != 0) return;
     FT_Vector delta{};
     FT_Get_Kerning(face, previousGlyph, glyph, FT_KERNING_DEFAULT, &delta);
     kerning->offsetX = static_cast<float>(delta.x) / 64.0f;
@@ -416,14 +391,13 @@ int APS5_VABI sceFontGetRenderScaledKerning(FontHandle fontHandle, std::uint32_t
     }
     int rc = SCE_FONT_ERROR_NOT_BOUND_RENDERER;
     if (font->renderer) {
-        float scaleW = 0.0f;
-        float scaleH = 0.0f;
-        rc = StyleStateGetScalePixel(&font->cached_style.state, &scaleW, &scaleH);
-        FontState* state = TryGetState(fontHandle);
-        if (rc == SCE_FONT_OK && state) {
-            LoadKerning(*state, scaleW, scaleH, preCode, code, &localKerning);
-            if (!CopyOutGuest(kerning, localKerning)) rc = SCE_FONT_ERROR_INVALID_PARAMETER;
+        const auto& style = font->cached_style.state;
+        if (FontState* state = TryGetState(fontHandle)) {
+            const auto dpiX = style.scale_unit && style.dpi_x ? style.dpi_x : 72u;
+            const auto dpiY = style.scale_unit && style.dpi_y ? style.dpi_y : 72u;
+            LoadKerning(*state, style.scale_w, style.scale_h, preCode, code, &localKerning, dpiX, dpiY);
         }
+        rc = CopyOutGuest(kerning, localKerning) ? SCE_FONT_OK : SCE_FONT_ERROR_INVALID_PARAMETER;
     }
     ReleaseCachedStyleLock(font, cachedLock);
     ReleaseFontLock(font, fontLock);
@@ -454,8 +428,16 @@ int APS5_VABI sceFontRenderCharGlyphImage(FontHandle fontHandle, std::uint32_t c
             }
         }
     }
-    const FontStyleFrame* copiedFrame = hasFrame ? &localFrame : nullptr;
+    const auto& base = font->cached_style.state;
+    const StyleStateBlock* style = &base;
     StyleStateBlock frameState{};
+    bool frameLayout = false;
+    if (hasFrame && localFrame.magic == STYLE_FRAME_MAGIC) {
+        ApplyStyleFrameCopy(&base, localFrame, frameState);
+        style = &frameState;
+        frameLayout = (localFrame.flags1 & STYLE_FRAME_FLAG_SCALE) != 0 ||
+                      (base.scale_unit != 0 && (frameState.dpi_x != base.dpi_x || frameState.dpi_y != base.dpi_y));
+    }
     const bool horizontal = static_cast<std::int16_t>(font->flags) >= 0;
     float xUsed = x;
     float yUsed = y;
@@ -463,11 +445,11 @@ int APS5_VABI sceFontRenderCharGlyphImage(FontHandle fontHandle, std::uint32_t c
         auto* cachedScalePtr = reinterpret_cast<std::uint8_t*>(surface) + offsetof(FontRenderSurface, reserved_q) + offsetof(RenderSurfaceSystemUse, catchedScale);
         if (horizontal) {
             float baseline = 0.0f;
-            if (!SurfaceScaleFrame(copiedFrame, font->cached_style.state, frameState, preRc)) {
+            if (!frameLayout) {
                 preRc = CachedBaseline(fontHandle, font, baseline);
             } else {
                 std::uint8_t layout[HORIZONTAL_LAYOUT_SIZE] = {};
-                if (preRc == SCE_FONT_OK) preRc = ComputeHorizontalLayout(fontHandle, &frameState, layout);
+                preRc = ComputeHorizontalLayout(fontHandle, style, layout);
                 if (preRc == SCE_FONT_OK) {
                     baseline = LoadFloat(layout, HORIZONTAL_BASELINE);
                     if (!GuestCopyOut_nid_no_patch(cachedScalePtr, &baseline, sizeof(baseline))) preRc = SCE_FONT_ERROR_INVALID_PARAMETER;
@@ -477,11 +459,11 @@ int APS5_VABI sceFontRenderCharGlyphImage(FontHandle fontHandle, std::uint32_t c
             CachedStyleSetDirectionWord(font->cached_style, 1);
         } else {
             float offset = 0.0f;
-            if (!SurfaceScaleFrame(copiedFrame, font->cached_style.state, frameState, preRc)) {
+            if (!frameLayout) {
                 preRc = CachedColumnOffset(fontHandle, font, offset);
             } else {
                 std::uint8_t layout[VERTICAL_LAYOUT_SIZE] = {};
-                if (preRc == SCE_FONT_OK) preRc = ComputeVerticalLayout(fontHandle, &frameState, layout);
+                preRc = ComputeVerticalLayout(fontHandle, style, layout);
                 if (preRc == SCE_FONT_OK) {
                     offset = LoadFloat(layout, VERTICAL_BASELINE_OFFSET_X);
                     if (!GuestCopyOut_nid_no_patch(cachedScalePtr, &offset, sizeof(offset))) preRc = SCE_FONT_ERROR_INVALID_PARAMETER;
@@ -503,12 +485,6 @@ int APS5_VABI sceFontRenderCharGlyphImage(FontHandle fontHandle, std::uint32_t c
     } else if (!font->renderer) {
         rc = SCE_FONT_ERROR_NOT_BOUND_RENDERER;
     } else {
-        const StyleStateBlock* style = &font->cached_style.state;
-        StyleStateBlock surfaceStyle{};
-        if (hasFrame && localFrame.magic == STYLE_FRAME_MAGIC) {
-            ApplyStyleFrameCopy(&font->cached_style.state, localFrame, surfaceStyle);
-            style = &surfaceStyle;
-        }
         rc = RenderCodeWithStyle(fontHandle, code, style, localSurface, xUsed, yUsed, metrics, result);
     }
     if (rc != SCE_FONT_OK) ClearRenderOutputs(metrics, result);
