@@ -2799,6 +2799,16 @@ static void ForgetArenaVectorBody(const void* body) {
     g_arenaVectorBodies.erase(body);
 }
 
+static bool ShouldReleaseArenaPointer(const IntrusivePtr& element, const LibContextState* state) {
+    return element.object != nullptr &&
+           !ArenaAddressInside(reinterpret_cast<std::uintptr_t>(element.object), state->mapping, state->mappingSize);
+}
+
+static bool ShouldReleaseArenaString(const CommonString& element, const LibContextState* state) {
+    return element.buffer != nullptr &&
+           !ArenaAddressInside(reinterpret_cast<std::uintptr_t>(element.buffer), state->mapping, state->mappingSize);
+}
+
 static bool SnapshotArenaVectorBodiesLocked(LibContextState* state, ArenaVectorContents* contents) {
     std::size_t pointerCount = 0;
     std::size_t stringCount = 0;
@@ -2806,8 +2816,17 @@ static bool SnapshotArenaVectorBodiesLocked(LibContextState* state, ArenaVectorC
         if (entry.second.state != state) continue;
         const auto* body = static_cast<const VectorBody*>(entry.first);
         if (body->elements == nullptr) continue;
-        if (entry.second.elementKind == 1) pointerCount += static_cast<std::size_t>(body->size);
-        else if (entry.second.elementKind == 2) stringCount += static_cast<std::size_t>(body->size);
+        if (entry.second.elementKind == 1) {
+            const auto* elements = static_cast<const IntrusivePtr*>(body->elements);
+            for (std::uint64_t index = 0; index < body->size; ++index) {
+                if (ShouldReleaseArenaPointer(elements[index], state)) ++pointerCount;
+            }
+        } else if (entry.second.elementKind == 2) {
+            const auto* elements = static_cast<const CommonString*>(body->elements);
+            for (std::uint64_t index = 0; index < body->size; ++index) {
+                if (ShouldReleaseArenaString(elements[index], state)) ++stringCount;
+            }
+        }
     }
     try {
         contents->pointers.reserve(pointerCount);
@@ -2819,12 +2838,14 @@ static bool SnapshotArenaVectorBodiesLocked(LibContextState* state, ArenaVectorC
             if (entry.second.elementKind == 1) {
                 const auto* elements = static_cast<const IntrusivePtr*>(body->elements);
                 for (std::uint64_t index = 0; index < body->size; ++index) {
+                    if (!ShouldReleaseArenaPointer(elements[index], state)) continue;
                     if (const auto hook = g_stringCopyStartForTests.load(std::memory_order_acquire)) hook();
                     contents->pointers.push_back(elements[index]);
                 }
             } else if (entry.second.elementKind == 2) {
                 const auto* elements = static_cast<const CommonString*>(body->elements);
                 for (std::uint64_t index = 0; index < body->size; ++index) {
+                    if (!ShouldReleaseArenaString(elements[index], state)) continue;
                     if (const auto hook = g_stringCopyStartForTests.load(std::memory_order_acquire)) hook();
                     contents->strings.push_back(elements[index]);
                 }
@@ -2862,14 +2883,14 @@ static void ReleaseDeferredArena(LibContextState* state) {
             const auto* elements = static_cast<const IntrusivePtr*>(body->elements);
             for (std::uint64_t index = 0; index < body->size; ++index) {
                 IntrusivePtr element = elements[index];
-                if (element.object == nullptr) continue;
-                if (ArenaAddressInside(reinterpret_cast<std::uintptr_t>(element.object), state->mapping, state->mappingSize)) continue;
+                if (!ShouldReleaseArenaPointer(element, state)) continue;
                 ReleaseIntrusivePtr(&element, 0x00, nullptr);
             }
         } else if (elementKind == 2) {
             const auto* elements = static_cast<const CommonString*>(body->elements);
             for (std::uint64_t index = 0; index < body->size; ++index) {
                 CommonString element = elements[index];
+                if (!ShouldReleaseArenaString(element, state)) continue;
                 ResetString(&element);
             }
         }
