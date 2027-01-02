@@ -1156,6 +1156,14 @@ short closed_stream_events(int type, const KernelSocketPoll::NativeOwner& owner,
     native = static_cast<short>(native | (requested & POLLRDNORM));
     return (owner.shutdownFlags.load() & KernelSocketPoll::SendShut) ? native : static_cast<short>(native & ~POLLHUP);
 }
+
+short receive_shut_events(NativeSocket socket, const KernelSocketPoll::NativeOwner& owner, short native, short requested) {
+    if ((requested & POLLRDNORM) == 0 || (native & POLLNVAL) != 0 || (owner.shutdownFlags.load() & KernelSocketPoll::ReceiveShut) == 0) return native;
+    BOOL listening = FALSE;
+    int size = sizeof(listening);
+    if (::getsockopt(socket, SOL_SOCKET, SO_ACCEPTCONN, reinterpret_cast<char*>(&listening), &size) == 0 && listening) return native;
+    return static_cast<short>(native | POLLRDNORM);
+}
 #elif defined(__APPLE__)
 short closed_stream_events(int type, const KernelSocketPoll::NativeOwner& owner, short native, short requested) {
     if (type != NET_SOCK_STREAM || (native & (POLLHUP | POLLERR)) != POLLHUP || (owner.shutdownFlags.load() & KernelSocketPoll::SendShut)) return native;
@@ -4644,6 +4652,11 @@ int APS5_VABI sceNetEpollWait(int eid, NetEpollEvent* events, int maxevents, int
 #endif
 #endif
         if (ready_count < 0) return fail(native_error());
+#ifdef _WIN32
+        for (std::size_t index = 0; index < descriptors.size(); ++index)
+            if (const auto* owner = watches[index].Owner())
+                descriptors[index].revents = receive_shut_events(descriptors[index].fd, *owner, descriptors[index].revents, descriptors[index].events);
+#endif
         {
             std::lock_guard lk(g_mutex);
             if (g_epolls.count(eid) == 0) return fail(NET_EBADF);
