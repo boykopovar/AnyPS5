@@ -1,0 +1,5 @@
+# libSceAgcDriver
+
+## change [indirect buffer](
+
+- An [indirect buffer](../../../core/libs/prx/libSceAgcDriver/Execution/src/Driver/Queues/Submission.cpp) (INDIRECT_BUFFER or COND_INDIRECT_BUFFER) is copied at submit and read again at execution only if queued GPU work writes it; queued address-based readers count, since such stores are noted only as reads. One only the CPU rewrote runs as copied, even behind a WAIT_REG_MEM, where the CP reads the new contents. So do a predicated buffer, one that held no commands at submit, one a port reopened past, one holding a flip, an EOP flip release or a REWIND (their flips are not reserved), and one whose new contents fail to expand or validate; stderr names the first eight. A chained buffer, or one that calls others, is replaced with all its copy reached; those are then read again too, as the CP does. A rewritten buffer's rendering waits cover the flips the GPU queues have reached when they run; the copy stays if their output or buffer is not registered. Its label writes count as its submission's; its own waits are never held at submit.

@@ -1,20 +1,26 @@
 #include "prx/libcairo/include/Surface.hpp"
 #include "prx/libSceNKWebKit/include/DragImageExports.hpp"
 #include "prx/libSceNKWebKit/include/WebCoreExports.hpp"
+#include "prx/libSceNKWebKit/src/DragImageBefore9.hpp"
+#include "prx/libSceNKWebKit/src/GuestValue.hpp"
 #include "prx/libSceNKWebKit/src/ProgramColor.hpp"
+#include "prx/libSceNKWebKit/src/RequiredWebKitVersion.hpp"
 #include "prx/libc/include/General.hpp"
 
 #include <cstring>
 #include <new>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <utility>
 
 namespace {
 
 using NKWebKit::WebCoreAbi::DragImage;
+using NKWebKit::WebCoreAbi::DragImage610;
+using NKWebKit::WebCoreAbi::DragImage613;
 using NKWebKit::WebCoreAbi::Optional;
-using NKWebKit::WebCoreAbi::Path;
+using Path = NKWebKit::WebCoreAbi::DragImagePath;
 using NKWebKit::WebCoreAbi::TextIndicatorData;
 
 DragImage* Checked(DragImage* self, const char* operation) {
@@ -27,9 +33,9 @@ DragImage& Source(DragImage* other, const char* operation) {
     return *other;
 }
 
-bool IndicatorDataDestructible(const TextIndicatorData& data) {
-    return !data.contentImageWithHighlight.ptr && !data.contentImageWithoutSelection.ptr && !data.contentImage.ptr
-        && WebCore::IsReleasable(data.estimatedBackgroundColor);
+template<typename TData>
+bool IndicatorDataDestructible(const TData& data) {
+    return HoldsReleasableImages(data) && WebCore::IsReleasable(data.estimatedBackgroundColor);
 }
 
 void RequireComparable(const WebCore::Color& target, const WebCore::Color& source, const char* function) {
@@ -38,8 +44,16 @@ void RequireComparable(const WebCore::Color& target, const WebCore::Color& sourc
     static_cast<void>(WebCore::ReadStored(source, function));
 }
 
-bool PathDestructible(const Path& path) {
-    return path.index != 2 || path.impl == nullptr;
+template<typename TPath>
+bool PathDestructible(const TPath& path) {
+    if constexpr (std::is_same_v<TPath, Path>) return path.index != 2 || path.impl == nullptr;
+    return true;
+}
+
+template<typename TImage>
+void RequireDestructible(const TImage& image, const char* function) {
+    if (image.m_indicatorData.engaged && !IndicatorDataDestructible(image.m_indicatorData.value)) NotImplemented_nid_no_patch(function);
+    if (image.m_visiblePath.engaged && !PathDestructible(image.m_visiblePath.value)) NotImplemented_nid_no_patch(function);
 }
 
 void AdoptIndicatorData(TextIndicatorData& to, TextIndicatorData& from) {
@@ -50,9 +64,9 @@ void AdoptIndicatorData(TextIndicatorData& to, TextIndicatorData& from) {
     to.textRectsInBoundingRectCoordinates.capacity = std::exchange(from.textRectsInBoundingRectCoordinates.capacity, 0);
     to.textRectsInBoundingRectCoordinates.size = std::exchange(from.textRectsInBoundingRectCoordinates.size, 0);
     to.contentImageScaleFactor = from.contentImageScaleFactor;
-    to.contentImageWithHighlight.ptr = std::exchange(from.contentImageWithHighlight.ptr, nullptr);
-    to.contentImageWithoutSelection.ptr = std::exchange(from.contentImageWithoutSelection.ptr, nullptr);
-    to.contentImage.ptr = std::exchange(from.contentImage.ptr, nullptr);
+    Replace(to.contentImageWithHighlight, std::exchange(from.contentImageWithHighlight.ptr, nullptr));
+    Replace(to.contentImageWithoutSelection, std::exchange(from.contentImageWithoutSelection.ptr, nullptr));
+    Replace(to.contentImage, std::exchange(from.contentImage.ptr, nullptr));
     _ZN7WebCore5ColoraSEOS0_(&to.estimatedBackgroundColor, std::move(from.estimatedBackgroundColor));
     to.presentationTransition = from.presentationTransition;
     to.options = from.options;
@@ -64,8 +78,9 @@ void AssignIndicatorData(TextIndicatorData& to, TextIndicatorData& from) {
 }
 
 void DestroyIndicatorData(TextIndicatorData& data) {
-    data.textRectsInBoundingRectCoordinates.clear();
     WebCore::Deref(data.estimatedBackgroundColor);
+    ReleaseImages(data);
+    data.textRectsInBoundingRectCoordinates.clear();
 }
 
 void ConstructOptionalIndicator(Optional<TextIndicatorData>& to, Optional<TextIndicatorData>& from) {
@@ -124,21 +139,39 @@ void AssignOptionalPath(Optional<Path>& to, Optional<Path>& from) {
     }
 }
 
-void ConstructDefault(DragImage* self) {
+void ConstructDefault(DragImage* self, const char* function) {
     auto* image = Checked(self, "DragImage");
-    new (image) DragImage();
+    NKWebKit::RequireWebKitFrom610(function);
+    NKWebKit::WithProgramLayout<DragImage610, DragImage613, DragImage>([&]<typename TImage>(std::type_identity<TImage>) {
+        new (&NKWebKit::CheckedGuest(reinterpret_cast<TImage*>(image), function)) TImage();
+    });
 }
 
-void MoveConstruct(DragImage* self, DragImage* other) {
+void MoveInto(DragImage& target, DragImage& source) {
+    new (&target) DragImage();
+    target.m_dragImageRef.ptr = std::exchange(source.m_dragImageRef.ptr, nullptr);
+    ConstructOptionalIndicator(target.m_indicatorData, source.m_indicatorData);
+    ConstructOptionalPath(target.m_visiblePath, source.m_visiblePath);
+}
+
+void MoveConstruct(DragImage* self, DragImage* other, const char* function) {
     auto* target = Checked(self, "DragImage");
     auto& source = Source(other, "DragImage");
-    new (target) DragImage();
-    target->m_dragImageRef.ptr = std::exchange(source.m_dragImageRef.ptr, nullptr);
-    ConstructOptionalIndicator(target->m_indicatorData, source.m_indicatorData);
-    ConstructOptionalPath(target->m_visiblePath, source.m_visiblePath);
+    NKWebKit::RequireWebKitFrom610(function);
+    NKWebKit::WithProgramLayout<DragImage610, DragImage613, DragImage>([&]<typename TImage>(std::type_identity<TImage>) {
+        auto& to = NKWebKit::CheckedGuest(reinterpret_cast<TImage*>(target), function);
+        auto& from = NKWebKit::CheckedGuest(reinterpret_cast<TImage*>(&source), function);
+        if constexpr (std::is_same_v<TImage, DragImage>) {
+            MoveInto(to, from);
+        } else {
+            const auto& indicator = from.m_indicatorData;
+            if (indicator.engaged && !IndicatorDataDestructible(indicator.value)) GuestFault_nid_no_patch(function);
+            ConstructDragImage(to, from);
+        }
+    });
 }
 
-void Destruct(DragImage& image) {
+void DestroyDragImage(DragImage& image) {
     if (image.m_visiblePath.engaged) {
         image.m_visiblePath.engaged = false;
     }
@@ -152,14 +185,23 @@ void Destruct(DragImage& image) {
     }
 }
 
-DragImage& MoveAssignInto(DragImage& target, DragImage& source) {
+void Destroy(DragImage* self, const char* function) {
+    auto* image = Checked(self, "~DragImage");
+    NKWebKit::RequireWebKitFrom610(function);
+    NKWebKit::WithProgramLayout<DragImage610, DragImage613, DragImage>([&]<typename TImage>(std::type_identity<TImage>) {
+        auto& stored = NKWebKit::CheckedGuest(reinterpret_cast<TImage*>(image), function);
+        RequireDestructible(stored, function);
+        DestroyDragImage(stored);
+    });
+}
+
+void AssignDragImage(DragImage& target, DragImage& source) {
     auto* adopted = std::exchange(source.m_dragImageRef.ptr, nullptr);
     if (auto* previous = std::exchange(target.m_dragImageRef.ptr, adopted)) {
         CairoSurfaceDestroy_nid_no_patch(previous);
     }
     AssignOptionalIndicator(target.m_indicatorData, source.m_indicatorData);
     AssignOptionalPath(target.m_visiblePath, source.m_visiblePath);
-    return target;
 }
 
 }  // namespace
@@ -167,41 +209,27 @@ DragImage& MoveAssignInto(DragImage& target, DragImage& source) {
 extern "C" {
 
 void APS5_VABI _ZN7WebCore9DragImageC1EOS0_(DragImage* self, DragImage* other) {
-    MoveConstruct(self, other);
+    MoveConstruct(self, other, __func__);
 }
 
 void APS5_VABI _ZN7WebCore9DragImageC1Ev(DragImage* self) {
-    ConstructDefault(self);
+    ConstructDefault(self, __func__);
 }
 
 void APS5_VABI _ZN7WebCore9DragImageC2EOS0_(DragImage* self, DragImage* other) {
-    MoveConstruct(self, other);
+    MoveConstruct(self, other, __func__);
 }
 
 void APS5_VABI _ZN7WebCore9DragImageC2Ev(DragImage* self) {
-    ConstructDefault(self);
+    ConstructDefault(self, __func__);
 }
 
 void APS5_VABI _ZN7WebCore9DragImageD1Ev(DragImage* self) {
-    auto& image = *Checked(self, "~DragImage");
-    if (image.m_indicatorData.engaged && !IndicatorDataDestructible(image.m_indicatorData.value)) {
-        NotImplemented_nid_no_patch(__func__);
-    }
-    if (image.m_visiblePath.engaged && !PathDestructible(image.m_visiblePath.value)) {
-        NotImplemented_nid_no_patch(__func__);
-    }
-    Destruct(image);
+    Destroy(self, __func__);
 }
 
 void APS5_VABI _ZN7WebCore9DragImageD2Ev(DragImage* self) {
-    auto& image = *Checked(self, "~DragImage");
-    if (image.m_indicatorData.engaged && !IndicatorDataDestructible(image.m_indicatorData.value)) {
-        NotImplemented_nid_no_patch(__func__);
-    }
-    if (image.m_visiblePath.engaged && !PathDestructible(image.m_visiblePath.value)) {
-        NotImplemented_nid_no_patch(__func__);
-    }
-    Destruct(image);
+    Destroy(self, __func__);
 }
 
 DragImage& APS5_VABI _ZN7WebCore9DragImageaSEOS0_(DragImage* self, DragImage* other) {
@@ -210,16 +238,19 @@ DragImage& APS5_VABI _ZN7WebCore9DragImageaSEOS0_(DragImage* self, DragImage* ot
     if (&target == &source) {
         return target;
     }
-    if (target.m_indicatorData.engaged && !IndicatorDataDestructible(target.m_indicatorData.value)) {
-        NotImplemented_nid_no_patch(__func__);
-    }
-    if (target.m_visiblePath.engaged && !PathDestructible(target.m_visiblePath.value)) {
-        NotImplemented_nid_no_patch(__func__);
-    }
-    if (target.m_indicatorData.engaged && source.m_indicatorData.engaged) {
-        RequireComparable(target.m_indicatorData.value.estimatedBackgroundColor, source.m_indicatorData.value.estimatedBackgroundColor, __func__);
-    }
-    return MoveAssignInto(target, source);
+    const char* const function = __func__;
+    NKWebKit::RequireWebKitFrom610(function);
+    NKWebKit::WithProgramLayout<DragImage610, DragImage613, DragImage>([&]<typename TImage>(std::type_identity<TImage>) {
+        auto& to = NKWebKit::CheckedGuest(reinterpret_cast<TImage*>(&target), function);
+        auto& from = NKWebKit::CheckedGuest(reinterpret_cast<TImage*>(&source), function);
+        RequireDestructible(to, function);
+        if constexpr (!std::is_same_v<TImage, DragImage>) RequireDestructible(from, function);
+        if (to.m_indicatorData.engaged && from.m_indicatorData.engaged) {
+            RequireComparable(to.m_indicatorData.value.estimatedBackgroundColor, from.m_indicatorData.value.estimatedBackgroundColor, function);
+        }
+        AssignDragImage(to, from);
+    });
+    return target;
 }
 
 }

@@ -1,3 +1,4 @@
+import io
 import json
 import subprocess
 import sys
@@ -149,6 +150,33 @@ class AgainstCpuTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 against.compare(Path("replay"), Path("capture"), [Path("driver")], Path(directory))
         self.assertIsNotNone(started[0].poll())
+
+    def test_bad_passes_file_names_the_path(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "passes.jsonl"
+            for content in (b"{not json", b"\xff\xfe"):
+                with self.subTest(content=content):
+                    path.write_bytes(content)
+                    with self.assertRaises(ValueError) as raised:
+                        against.read_passes(path)
+                    self.assertIn(str(path), str(raised.exception))
+
+    def test_non_object_comparison_names_the_pass(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "passes.jsonl"
+            path.write_text(json.dumps({"pass": 7, "compared": []}) + "\n", encoding="utf-8")
+            with self.assertRaises(ValueError) as raised:
+                against.read_passes(path)
+            message = str(raised.exception)
+            self.assertIn(str(path), message)
+            self.assertIn("pass 7", message)
+
+    def test_invalid_limits_are_rejected_before_the_replay(self):
+        for arguments in (["--least", "nan"], ["--least", "1.5"], ["--least", "-0.1"], ["--top", "0"]):
+            with self.subTest(arguments=arguments), mock.patch("sys.stderr", io.StringIO()), \
+                    self.assertRaises(SystemExit) as raised:
+                against.main(["capture", "--replay", "replay", *arguments])
+            self.assertEqual(raised.exception.code, 2)
 
     def test_finds_the_cpu_driver(self):
         with tempfile.TemporaryDirectory() as directory:

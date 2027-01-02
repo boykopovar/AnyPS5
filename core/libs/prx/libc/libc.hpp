@@ -6,6 +6,7 @@
 #include "prx/libc/include/LibcxxIstream.hpp"
 #include "prx/libc/include/LibcxxIstreamExtract.hpp"
 #include "prx/libc/include/LibcxxIstringstreamVtable.hpp"
+#include "prx/libc/include/LibcxxCodecvtUtf8Wide.hpp"
 #include "prx/libc/include/exceptions/Runtime.hpp"
 #include "prx/libc/include/exceptions/Unwind.hpp"
 #include "prx/libc/include/SonyCrt.hpp"

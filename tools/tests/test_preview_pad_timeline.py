@@ -116,11 +116,11 @@ class TimelinePreviewTests(unittest.TestCase):
         cases = (
             ({"version": 1, "events": [
                 {"at_ms": 0, "hold_ms": 100, "buttons": ["cross"]},
-                {"at_ms": 50, "hold_ms": 10, "buttons": ["release"]},
-            ]}, "events[1].at_ms 50 overlaps an earlier event; earliest permitted start is 100 ms"),
+                {"at_ms": 95, "hold_ms": 10, "buttons": ["release"]},
+            ]}, "events[1] [95, 105) ms overlaps events[0] [0, 100) ms by 5 ms"),
             ({"version": 1, "events": [
                 {"at_ms": 3599999, "hold_ms": 10, "buttons": ["cross"]},
-            ]}, "events[0] ends at 3600009 ms, beyond one-hour limit of 3600000 ms"),
+            ]}, "one-hour limit is 3600000 ms; events[0] ends at 3600009 ms"),
         )
         with tempfile.TemporaryDirectory() as directory:
             timeline = Path(directory) / "timeline.json"

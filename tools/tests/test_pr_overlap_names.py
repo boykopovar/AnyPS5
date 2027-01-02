@@ -93,6 +93,21 @@ class NamesLookupTests(NamesLookupFixture):
         found = pr_overlap.pull_requests_with(["pending_nid_postfix", "legacy_target", "done", "absent"], self.prs, 2)
         self.assertEqual(found, {"pending": [1], "legacy_target": [2], "done": [], "absent": []})
 
+    def test_diffs_every_pull_request_in_one_batch(self):
+        calls = []
+        real = pr_overlap.git
+
+        def counting(*args, **options):
+            calls.append(args[:2])
+            return real(*args, **options)
+
+        with patch.object(pr_overlap, "git", counting):
+            found = pr_overlap.pull_requests_with(["pending_nid_postfix", "legacy_target", "done", "absent"], self.prs, 2)
+        self.assertEqual(found, {"pending": [1], "legacy_target": [2], "done": [], "absent": []})
+        self.assertEqual(sum(command == "diff-tree" for command, _ in calls), 2)
+        self.assertNotIn(("diff", "--name-status"), calls)
+        self.assertNotIn(("diff", "--find-renames"), calls)
+
     def test_finds_body_edits_without_reporting_other_exports_as_added(self):
         source = (
             'int APS5_VABI done_nid_postfix(int value) { const char* closing = "}";\n    return value;\n}\n'

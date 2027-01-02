@@ -54,7 +54,6 @@ using WtfAbi::StringImpl;
 using WtfAbi::StringView;
 
 constexpr int StackLimit = 1000;
-constexpr unsigned InitialJSONCapacity = 512;
 
 struct ObjectEntry {
     String key;
@@ -65,14 +64,7 @@ static_assert(sizeof(ObjectEntry) == sizeof(StringValuePair));
 static_assert(offsetof(ObjectEntry, key) == offsetof(StringValuePair, key));
 static_assert(offsetof(ObjectEntry, value) == offsetof(StringValuePair, value));
 
-struct QuadraticProbe {
-    unsigned step{0};
-
-    explicit QuadraticProbe(unsigned) {}
-    unsigned Next() { return ++step; }
-};
-
-using ObjectTable = WtfAbi::HashTable<WtfAbi::StringKeyTraits<ObjectEntry, &ObjectEntry::key>, QuadraticProbe>;
+using ObjectTable = WtfAbi::HashTable<WtfAbi::StringKeyTraits<ObjectEntry, &ObjectEntry::key>, WtfAbi::ProgramProbe>;
 
 ObjectTable TableOf(const ObjectBase& object) {
     return ObjectTable{reinterpret_cast<ObjectEntry*>(object.map.table)};
@@ -360,15 +352,6 @@ private:
     }
 };
 
-struct OwnedStringBuilder {
-    OwnedStringBuilder() { WtfAbi::Clear(builder); }
-    OwnedStringBuilder(const OwnedStringBuilder&) = delete;
-    OwnedStringBuilder& operator=(const OwnedStringBuilder&) = delete;
-    ~OwnedStringBuilder() { WtfAbi::Clear(builder); }
-
-    StringBuilder builder{};
-};
-
 }  // namespace
 
 String MakeString(std::initializer_list<TextPart> parts) {
@@ -405,11 +388,7 @@ RefPtr<Value> ParseJSON(const StringView& json) {
 }
 
 String ToJSONString(const Value& value) {
-    OwnedStringBuilder result;
-    result.builder.shouldCrashOnOverflow = true;
-    WtfAbi::ReserveCapacity(result.builder, InitialJSONCapacity);
-    value.vptr->writeJSON(&value, result.builder);
-    return WtfAbi::ToString(result.builder);
+    return _ZNK3WTF8JSONImpl5Value12toJSONStringEv(&value);
 }
 
 }  // namespace NKWebKit::JsonAbi

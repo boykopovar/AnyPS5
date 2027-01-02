@@ -112,7 +112,11 @@ bool AsyncDrawCompile() {
         const char* text = std::getenv("APS5_ASYNC_DRAW_COMPILE");
         return text != nullptr && std::strcmp(text, "0") != 0;
     }();
-    return enabled && !HostThreadSlot<bool, SynchronousDrawCompileTag>::Get();
+    return enabled && !SynchronousDrawCompile();
+}
+
+bool SynchronousDrawCompile() {
+    return HostThreadSlot<bool, SynchronousDrawCompileTag>::Get();
 }
 
 SynchronousDrawCompileScope::SynchronousDrawCompileScope() : previous(HostThreadSlot<bool, SynchronousDrawCompileTag>::Get()) {

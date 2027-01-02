@@ -46,6 +46,18 @@ struct DispatchCompletion;
 // The module, layout and pipeline a compute dispatch binds (VulkanDevice::createComputePipeline).
 struct ComputePipelineObjects;
 
+class PipelineBuildClockPause {
+public:
+    explicit PipelineBuildClockPause(bool wanted);
+    ~PipelineBuildClockPause();
+    PipelineBuildClockPause(const PipelineBuildClockPause&) = delete;
+    PipelineBuildClockPause& operator=(const PipelineBuildClockPause&) = delete;
+    static bool Enabled();
+
+private:
+    const bool paused;
+};
+
 struct DeviceQueuePlan {
     std::uint32_t mainCount = 1;
     bool settle = false;
@@ -124,7 +136,8 @@ public:
     PipelineAhead ComputePipelineAhead(const ShaderRecompiler::RecompileResult& shader, AheadDemand demand = AheadDemand::Dispatch);
     void AbandonComputePipelineAhead(const ShaderRecompiler::RecompileResult& shader);
     void ReleaseComputePipelineAhead(const ShaderRecompiler::RecompileResult& shader);
-    bool AwaitComputePipelineAhead(const ShaderRecompiler::RecompileResult& shader, std::chrono::steady_clock::time_point deadline);
+    bool AwaitComputePipelineAhead(const ShaderRecompiler::RecompileResult& shader, std::chrono::steady_clock::time_point deadline, std::chrono::steady_clock::duration total = std::chrono::steady_clock::duration::max());
+    bool ComputePipelineWaitSpent(const ShaderRecompiler::RecompileResult& shader, std::chrono::steady_clock::duration total);
     // Starts the journal replay if the device has not (a headless device starts it at its first
     // draw or dispatch) and joins it (tests; the teardown joins it anyway).
     void WaitForPipelineJournalReplay();
@@ -204,7 +217,7 @@ public:
     // APS5_DRAIN_COMPLETION_LABELS=1) and 3 memory not imported, 4 unsuitable size or alignment.
     // `reapFirst` retires finished batches before the checks; a caller recording a group of labels
     // under one lock passes it for the first label only.
-    int WriteLabelOnGpu(std::uint64_t address, std::span<const std::byte> bytes, std::uint64_t stamp, std::uint32_t queue, bool reapFirst = true, LabelWriteKind kind = LabelWriteKind::Store);
+    int WriteLabelOnGpu(std::uint64_t address, std::span<const std::byte> bytes, std::size_t labelWidth, std::uint64_t stamp, std::uint32_t queue, bool reapFirst = true, LabelWriteKind kind = LabelWriteKind::Store);
     void ReapAfterEarlyLabel(std::uint32_t queue);
     void DropEarlyLabelReap();
     bool AfterRecordedWork(std::function<void()> action, bool reapFirst);
@@ -216,7 +229,8 @@ public:
     void SealPassWriteOnly();
     bool RecordedWritesSettled(std::uint64_t address, std::size_t bytes) const;
     bool StoresPendingOver(std::uint64_t address, std::size_t bytes) const;
-    bool CpuReadSettled(std::uint64_t address, std::size_t bytes) const;
+    bool ReadsPendingOver(std::uint64_t address, std::size_t bytes) const;
+    bool CpuReadSettled(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) const;
     // Fills [address, address + bytes) of host-imported guest memory with a repeating 16-byte pattern,
     // recorded behind the open batch; false when the range is not imported (the caller stores it).
     // Recorded GPU stores over the range are ordered before the fill by its barrier; finished
@@ -354,16 +368,19 @@ public:
     // submitted (0: today's render fence wait before the flip completes, 1 default, 2; larger
     // values are refused; 0 when APS5_SYNC_FLIP is set).
     static std::size_t FlipInFlight();
+    static void LoseDeviceAtTeardownForTest();
     double RetirePresents(std::size_t keepInFlight);
     // Whether presenting `buffer` will use the single scaler source, staging or upload objects (a
     // GPU frame dump, the guest-memory path, a source-size change) while an in-flight blit still
     // reads them, i.e. wait for every slot: the presenter then retires them before taking the
     // mutex (the same wait under it is only the fallback when the answer changes in between).
     bool PresentWaitsForSlots(const DisplayBuffer* buffer) const;
+    void PrepareDisplayRead(const DisplayBuffer& buffer) const;
     bool AcquireImage();
     bool PresentClear(std::uint32_t width, std::uint32_t height, bool opaque, const DisplayBuffer* plane = nullptr);
     void PresentPixels(std::uint32_t width, std::uint32_t height, std::span<const std::byte> pixels);
     bool PresentDisplayBuffer(const DisplayBuffer& buffer, const DisplayBuffer* plane = nullptr);
+    bool HmdBlit(const DisplayBuffer& buffer, std::span<const VkImage> eyes, std::span<const VkExtent2D> extents);
     double FinishPresent();
     void QueuePresent();
     bool TakePresentTrace(std::uint32_t& width, std::uint32_t& height, std::uint64_t& serial);
@@ -459,7 +476,16 @@ public:
     bool DrawInputsInPlace() const;
     std::optional<std::string> KnownDrawRejection(const Graphics::State& graphics, std::span<const Graphics::CompiledShader> shaders) const;
     bool DrawDescriptorsFit(const Graphics::State& graphics, std::span<const Graphics::CompiledShader> shaders) const;
+    struct DescriptorLimitsForTest {
+        std::uint32_t stageStorageBuffers = 0;
+        std::uint32_t stageResources = 0;
+        std::uint32_t setStorageBuffers = 0;
+        std::uint32_t updateAfterBindStageStorageBuffers = 0;
+        std::uint32_t updateAfterBindStageResources = 0;
+        bool storageBufferUpdateAfterBind = true;
+    };
     static void ClampDescriptorLimitsForTest(std::uint32_t stageStorageBuffers, std::uint32_t stageResources, std::uint32_t setStorageBuffers);
+    static void ClampDescriptorLimitsForTest(const DescriptorLimitsForTest& limits);
     void ColorMetadataPass(const Graphics::ColorMetadataPass& pass);
     void DepthExpandPass(const Graphics::DepthExpandPass& pass);
     // A draw-cache hit recorded from its recipe (Graphics::DrawWithRecipe), under the mutex after
@@ -511,6 +537,7 @@ public:
         std::uint32_t lanesPerGroup = 0;
         std::vector<std::uint64_t> selectTargets;
         bool selectBegin = false;
+        std::uint64_t guestDispatch = 0;
     };
     void SetSplitSlice(const std::optional<SplitSlice>& slice);
     std::span<const std::uint32_t> SplitTargets();
@@ -527,6 +554,7 @@ private:
     Graphics::ComputePipelineReplayStatus warmComputePipeline(const ShaderRecompiler::RecompileResult& shader, bool pushConstants, std::stop_token stop);
     friend struct VulkanDeviceTestAccess;
     void setWorkGroupCountLimitX(std::uint32_t limit);
+    void setWorkGroupCountLimitY(std::uint32_t limit);
     std::pair<VkBuffer, std::uint64_t> scratchPoolHeader(const ShaderRecompiler::RecompileResult& shader) const;
     VkPipeline specializedComputePipeline(const Graphics::Context& context, const ShaderRecompiler::RecompileResult& shader, ComputePipelineObjects& objects, const std::array<std::uint32_t, 3>& base, bool storePages, std::uint64_t programAddress);
     ShaderRecompiler::SpirvTarget buildTarget() const;

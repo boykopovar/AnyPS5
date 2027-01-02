@@ -270,6 +270,80 @@ std::uint32_t FindTableItemByKey(
     return RES_BOGUS;
 }
 
+struct GuestTable {
+    const std::uint16_t* keys16;
+    const std::int32_t* keys32;
+    const std::uint16_t* items16;
+    const std::uint32_t* items32;
+    std::int32_t length;
+};
+
+struct GuestArray {
+    const std::uint16_t* items16;
+    const std::uint32_t* items32;
+    std::int32_t length;
+};
+
+constexpr std::size_t ValueDataOffset = 8;
+constexpr std::size_t ValueResourceOffset = 72;
+
+::ResourceData ReadValueData(const void* value, const char* caller) {
+    if (!value) {
+        GuestFault_nid_no_patch(caller);
+    }
+    return ReadValue<::ResourceData>(static_cast<const std::uint8_t*>(value) + ValueDataOffset, caller);
+}
+
+void WriteValueResource(void* value, std::uint32_t resource, const char* caller) {
+    if (!value) {
+        GuestFault_nid_no_patch(caller);
+    }
+    WriteValue(static_cast<std::uint8_t*>(value) + ValueResourceOffset, resource, caller);
+}
+
+const char* KeyAt(const GuestTable& table, const ::ResourceData& data, std::int32_t index, const char* caller) {
+    if (table.keys16) {
+        return ResolveKey16(data, ReadValue<std::uint16_t>(table.keys16 + index, caller), caller);
+    }
+    if (table.keys32) {
+        return ResolveKey32(data, ReadValue<std::int32_t>(table.keys32 + index, caller), caller);
+    }
+    GuestFault_nid_no_patch(caller);
+}
+
+std::uint32_t ItemAt(
+    const std::uint16_t* items16,
+    const std::uint32_t* items32,
+    const ::ResourceData& data,
+    std::int32_t index,
+    const char* caller) {
+    if (items16) {
+        return MakeResource16ViaIcu(data, ReadValue<std::uint16_t>(items16 + index, caller));
+    }
+    if (items32) {
+        return ReadValue<std::uint32_t>(items32 + index, caller);
+    }
+    GuestFault_nid_no_patch(caller);
+}
+
+std::int32_t FindKey(const GuestTable& table, const ::ResourceData& data, const std::string& wanted, const char* caller) {
+    std::int32_t start = 0;
+    std::int32_t limit = table.length;
+    while (start < limit) {
+        const std::int32_t mid = start + (limit - start) / 2;
+        const std::string tableKey = ReadGuestCString(KeyAt(table, data, mid, caller), caller);
+        const int cmp = CompareTableKeys(data.useNativeStrcmp != 0, wanted.c_str(), tableKey.c_str());
+        if (cmp < 0) {
+            limit = mid;
+        } else if (cmp > 0) {
+            start = mid + 1;
+        } else {
+            return mid;
+        }
+    }
+    return -1;
+}
+
 } // namespace
 
 extern "C" {
@@ -683,6 +757,41 @@ std::uint32_t APS5_VABI res_getResource_nid_postfix(
     std::int32_t localIndex = -1;
     const char* resolvedKey = key;
     return FindTableItemByKey(localData, localData.rootRes, hostKey, localIndex, resolvedKey, __func__);
+}
+
+std::int8_t APS5_VABI _ZNK6icu_6813ResourceArray8getValueEiRNS_13ResourceValueE_nid_postfix(const void* self, std::int32_t index, void* value) {
+    const PreservedErrno savedErrno;
+    const auto array = ReadValue<GuestArray>(self, __func__);
+    if (index < 0 || index >= array.length) return 0;
+    ::ResourceData data = ReadValueData(value, __func__);
+    std::uint32_t item = ItemAt(array.items16, array.items32, data, index, __func__);
+    WriteValueResource(value, item, __func__);
+    return 1;
+}
+
+std::int8_t APS5_VABI _ZNK6icu_6813ResourceTable14getKeyAndValueEiRPKcRNS_13ResourceValueE_nid_postfix(const void* self, std::int32_t index, const char** key, void* value) {
+    const PreservedErrno savedErrno;
+    const auto table = ReadValue<GuestTable>(self, __func__);
+    if (index < 0 || index >= table.length) return 0;
+    ::ResourceData data = ReadValueData(value, __func__);
+    const char* found = KeyAt(table, data, index, __func__);
+    std::uint32_t item = ItemAt(table.items16, table.items32, data, index, __func__);
+    WriteValue(key, found, __func__);
+    WriteValueResource(value, item, __func__);
+    return 1;
+}
+
+std::int8_t APS5_VABI _ZNK6icu_6813ResourceTable9findValueEPKcRNS_13ResourceValueE_nid_postfix(const void* self, const char* key, void* value) {
+    const PreservedErrno savedErrno;
+    const auto table = ReadValue<GuestTable>(self, __func__);
+    if (table.length <= 0) return 0;
+    const std::string wanted = ReadGuestCString(key, __func__);
+    ::ResourceData data = ReadValueData(value, __func__);
+    std::int32_t index = FindKey(table, data, wanted, __func__);
+    if (index == -1) return 0;
+    std::uint32_t item = ItemAt(table.items16, table.items32, data, index, __func__);
+    WriteValueResource(value, item, __func__);
+    return 1;
 }
 
 }

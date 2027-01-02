@@ -269,6 +269,43 @@ int main() {
             "selection dialog must retain the existing automatic response");
     Require(sceSaveDataDialogProgressBarInc(0, 10) == SAVE_DATA_DIALOG_ERROR_NOT_RUNNING, "progress inc on non-progress dialog");
     Require(sceSaveDataDialogProgressBarSetValue(0, 50) == SAVE_DATA_DIALOG_ERROR_NOT_RUNNING, "progress set value on non-progress dialog");
+    SaveDataDirName choices[]{{}, {"slot-10"}, {"slot-1"}};
+    items.dir_names = choices;
+    items.dir_names_num = 3;
+    const auto select = [&](const char* expected) {
+        Require(sceSaveDataDialogOpen(&param) == 0, "open a list of saves");
+        SaveDataDirName selected{};
+        SaveDataDialogResult result{};
+        result.dir_name = &selected;
+        Require(sceSaveDataDialogGetResult(&result) == 0 && std::strcmp(selected.data, expected) == 0,
+                "select the exact preferred directory or the first available save");
+    };
+#ifdef _WIN32
+    Require(_putenv("ANYPS5_SAVEDATA_DIALOG_DIR=slot-1") == 0, "set preferred directory");
+#else
+    Require(setenv("ANYPS5_SAVEDATA_DIALOG_DIR", "slot-1", 1) == 0, "set preferred directory");
+#endif
+    select("slot-1");
+    items.dir_names_num = 2;
+    select("slot-10");
+    items.dir_names_num = 0;
+    select("");
+    items.dir_names_num = 3;
+    param.mode = SAVE_DATA_DIALOG_MODE_PROGRESS_BAR;
+    Require(sceSaveDataDialogOpen(&param) == 0, "open progress with a preferred directory");
+    RequireRunning();
+    Require(sceSaveDataDialogClose(nullptr) == 0, "close progress with a preferred directory");
+    Require(sceSaveDataDialogGetResult(&keptResult) == 0 && std::strcmp(keptDir.data, "slot-10") == 0,
+            "progress keeps the first nonempty directory");
+#ifdef _WIN32
+    Require(_putenv("ANYPS5_SAVEDATA_DIALOG_DIR=") == 0, "clear preferred directory");
+#else
+    Require(unsetenv("ANYPS5_SAVEDATA_DIALOG_DIR") == 0, "clear preferred directory");
+#endif
+    param.mode = 1;
+    select("slot-10");
+    items.dir_names = names;
+    items.dir_names_num = 2;
     Require(sceSaveDataDialogTerminate() == 0, "terminate");
     Require(sceSaveDataDialogTerminate() == SAVE_DATA_DIALOG_ERROR_NOT_INITIALIZED, "terminate when already terminated");
     Require(sceSaveDataDialogGetStatus() == SAVE_DATA_DIALOG_STATUS_NONE, "terminated state");

@@ -124,7 +124,7 @@ void OpenBatchWithPendingLabel(AgcDriver::VulkanDevice& device, const GuestBlock
     const std::array<std::byte, 4> bytes{std::byte{LabelValue & 0xffu}, std::byte{(LabelValue >> 8u) & 0xffu}, std::byte{(LabelValue >> 16u) & 0xffu}, std::byte{LabelValue >> 24u}};
     {
         std::lock_guard gpuLock(AgcDriver::GuestMemory::GpuMutex());
-        const int reason = device.WriteLabelOnGpu(block.Address() + LabelOffset, bytes, 1, 0);
+        const int reason = device.WriteLabelOnGpu(block.Address() + LabelOffset, bytes, 4, 1, 0);
         Require(reason == 0, "wait label poll: the label was not recorded on the GPU (reason " + std::to_string(reason) + ")");
         if (withCompletion) {
             recorder->OnComplete([] {});

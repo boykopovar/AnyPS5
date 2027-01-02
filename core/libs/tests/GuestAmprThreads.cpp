@@ -359,13 +359,14 @@ static void TestConditionSignal() {
 
     RequireThrows<std::invalid_argument>([] { _Cnd_signal_nid_postfix(nullptr); });
     void* empty = nullptr;
-    RequireThrows<std::invalid_argument>([&] { _Cnd_signal_nid_postfix(&empty); });
+    Require(_Cnd_signal_nid_postfix(&empty) == ThrdSuccess);
+    _Cnd_destroy_nid_postfix(&empty);
     RequireThrows<std::invalid_argument>([&] { _Cnd_signal_nid_postfix(&context.mutex); });
     RequireThrows<GuestFaultError>([] { _Cnd_init_with_name_nid_postfix(nullptr, "AmprSignal"); });
     _Cnd_destroy_nid_postfix(&context.condition);
 
     Require(context.condition == reinterpret_cast<void*>(std::uintptr_t{1}));
-    RequireThrows<std::invalid_argument>([&] { _Cnd_signal_nid_postfix(&context.condition); });
+    Require(_Cnd_signal_nid_postfix(&context.condition) == ThrdSuccess);
 
     void* unnamed = nullptr;
     Require(_Cnd_init_with_name_nid_postfix(&unnamed, nullptr) == ThrdSuccess && unnamed != nullptr);

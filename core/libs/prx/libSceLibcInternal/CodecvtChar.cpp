@@ -47,11 +47,20 @@ int Noconv(const char* function, const char** next1, const char* first1, char** 
     return kCodecvtNoconv;
 }
 
+void StoreConstructedFacet(GuestLocale::Facet* self, const GuestLocale::Facet& facet, const char* function) {
+    const int savedErrno = errno;
+    const bool copied = GuestWritable_nid_no_patch(self, sizeof(facet)) && GuestCopyOut_nid_no_patch(self, &facet, sizeof(facet));
+    errno = savedErrno;
+    if (!copied) GuestFault_nid_no_patch(function);
+}
+
 void ConstructCodecvtChar(GuestLocale::Facet* self, std::size_t refs, const char* function) {
     if (self == nullptr) throw std::invalid_argument(std::string(function) + ": null object");
-    self->vtable = reinterpret_cast<const GuestLocale::FacetVtable*>(&_ZTVSt7codecvtIcc9_MbstatetE_nid_postfix[2]);
-    self->references = static_cast<std::uint32_t>(refs);
-    self->reserved = static_cast<std::uint32_t>(static_cast<std::uint64_t>(refs) >> 32);
+    const GuestLocale::Facet facet{
+        reinterpret_cast<const GuestLocale::FacetVtable*>(&_ZTVSt7codecvtIcc9_MbstatetE_nid_postfix[2]),
+        static_cast<std::uint32_t>(refs),
+        static_cast<std::uint32_t>(static_cast<std::uint64_t>(refs) >> 32)};
+    StoreConstructedFacet(self, facet, function);
 }
 
 void ConstructCodecvtCharFromLocinfo(GuestLocale::Facet* self, const GuestLocale::LocinfoStorage* info, std::size_t refs, const char* function) {
@@ -102,19 +111,19 @@ std::size_t APS5_VABI _ZNKSt7codecvtIcc9_MbstatetE6lengthERS0_PKcS4_m_nid_postfi
 }
 
 void APS5_VABI _ZNSt7codecvtIcc9_MbstatetEC1Em_nid_postfix(GuestLocale::Facet* self, std::size_t refs) {
-    ConstructCodecvtChar(self, refs, "codecvt<char, char>::codecvt");
+    ConstructCodecvtChar(self, refs, __func__);
 }
 
 void APS5_VABI _ZNSt7codecvtIcc9_MbstatetEC2Em_nid_postfix(GuestLocale::Facet* self, std::size_t refs) {
-    ConstructCodecvtChar(self, refs, "codecvt<char, char>::codecvt");
+    ConstructCodecvtChar(self, refs, __func__);
 }
 
 void APS5_VABI _ZNSt7codecvtIcc9_MbstatetEC1ERKSt8_Locinfom_nid_postfix(GuestLocale::Facet* self, const GuestLocale::LocinfoStorage* info, std::size_t refs) {
-    ConstructCodecvtCharFromLocinfo(self, info, refs, "codecvt<char, char>::codecvt");
+    ConstructCodecvtCharFromLocinfo(self, info, refs, __func__);
 }
 
 void APS5_VABI _ZNSt7codecvtIcc9_MbstatetEC2ERKSt8_Locinfom_nid_postfix(GuestLocale::Facet* self, const GuestLocale::LocinfoStorage* info, std::size_t refs) {
-    ConstructCodecvtCharFromLocinfo(self, info, refs, "codecvt<char, char>::codecvt");
+    ConstructCodecvtCharFromLocinfo(self, info, refs, __func__);
 }
 
 void APS5_VABI _ZNSt7codecvtIcc9_MbstatetED0Ev_nid_postfix(GuestLocale::Facet* self) {

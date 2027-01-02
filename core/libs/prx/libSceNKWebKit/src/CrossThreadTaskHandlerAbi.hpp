@@ -29,6 +29,13 @@ struct CrossThreadTaskHandler {
     VoidCallableWrapper* completionCallback;
 };
 
+struct CrossThreadTaskHandler610 {
+    const CrossThreadTaskHandlerVtable* vtable;
+    CrossThreadTaskHandlerState* state;
+    unsigned char unused[80];
+    VoidCallableWrapper* completionCallback;
+};
+
 static_assert(sizeof(CrossThreadTaskHandlerVtable) == 16);
 static_assert(offsetof(CrossThreadTaskHandlerVtable, completeDestructor) == 0);
 static_assert(offsetof(CrossThreadTaskHandlerVtable, deletingDestructor) == 8);
@@ -38,5 +45,8 @@ static_assert(offsetof(CrossThreadTaskHandler, vtable) == 0);
 static_assert(offsetof(CrossThreadTaskHandler, state) == 8);
 static_assert(offsetof(CrossThreadTaskHandler, unused) == 16);
 static_assert(offsetof(CrossThreadTaskHandler, completionCallback) == 112);
+static_assert(sizeof(CrossThreadTaskHandler610) == 104);
+static_assert(offsetof(CrossThreadTaskHandler610, state) == offsetof(CrossThreadTaskHandler, state));
+static_assert(offsetof(CrossThreadTaskHandler610, completionCallback) == 96);
 
 }  // namespace NKWebKit::WtfAbi

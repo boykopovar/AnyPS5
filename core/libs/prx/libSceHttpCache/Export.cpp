@@ -707,6 +707,14 @@ void RemoveStored(const Request& request) {
     }
 }
 
+void DropEntry(Request& request) {
+    RemoveStored(request);
+    request.state = State::Dropped;
+    request.lastResult = ResultMiss;
+    request.next.reset();
+    request.entry.reset();
+}
+
 std::shared_ptr<Entry> LookupStored(const Request& request) {
     const auto view = KeyViewFor(request);
     RejectSharedEntry(request.storeUser, view);
@@ -969,7 +977,7 @@ int Revalidate(Request& request, const ResponseData& response, std::shared_ptr<E
     if (request.state < State::Revalidate || !request.entry) return ResultMiss;
     const bool serverError = ServerError(response.status);
     if (!serverError && !StorableHeaders(response.headers)) {
-        RemoveStored(request);
+        DropEntry(request);
         return ResultMiss;
     }
     Entry& entry = *request.entry;
@@ -1000,8 +1008,7 @@ int Revalidate(Request& request, const ResponseData& response, std::shared_ptr<E
         entry.key = KeyFor(request);
         request.state = State::Replacing;
     } else {
-        RemoveStored(request);
-        request.state = State::Dropped;
+        DropEntry(request);
     }
     request.lastResult = result;
     return result;
@@ -1365,7 +1372,7 @@ int APS5_VABI sceHttpCacheSetResponseHeader(std::int32_t requestId, const HttpCa
     if (const int status = MakeResponse(header, received); status != 0) return status;
     if (request->state == State::Idle || !request->hasStore || !request->current) return 0;
     if (!StorableStatus(received.status) || !StorableHeaders(received.headers)) {
-        RemoveStored(*request);
+        DropEntry(*request);
         return 0;
     }
     auto entry = std::make_shared<Entry>();
@@ -1373,6 +1380,9 @@ int APS5_VABI sceHttpCacheSetResponseHeader(std::int32_t requestId, const HttpCa
     entry->pending = true;
     entry->key = KeyFor(*request);
     request->entry = std::move(entry);
+    if (request->state != State::Replacing) request->state = State::Miss;
+    request->lastResult = ResultMiss;
+    request->next.reset();
     return 0;
 }
 
