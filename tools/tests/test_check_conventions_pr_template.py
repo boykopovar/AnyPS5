@@ -1,3 +1,5 @@
+import contextlib
+import io
 import os
 import re
 import subprocess
@@ -7,6 +9,9 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tools"))
+from check_conventions import Check, output
+
 CHECKER = ROOT / "tools" / "check_conventions.py"
 TEMPLATE = ROOT / ".github" / "pull_request_template.md"
 PREFIX = "(pull request): error: [pr-template] Fill in the pull request template: "
@@ -42,14 +47,30 @@ class PullRequestTemplateTests(unittest.TestCase):
     def tearDownClass(cls):
         cls.directory.cleanup()
 
+    def run_in_process(self, title=None, body_path=None):
+        previous_cwd = Path.cwd()
+        previous_env = os.environ.copy()
+        captured = io.StringIO()
+        env = {key: value for key, value in previous_env.items()
+               if key not in ("GITHUB_EVENT_PATH", "GITHUB_STEP_SUMMARY", "GITHUB_ACTIONS")}
+        body_text = (self.root / body_path).read_text(encoding="utf-8-sig") if body_path else ""
+        try:
+            os.environ.clear()
+            os.environ.update(env)
+            os.chdir(self.root)
+            with contextlib.redirect_stdout(captured):
+                check = Check("HEAD", "HEAD")
+                check.pull_request(title or "", body_text, check_title=title is not None, check_body=bool(body_path))
+                code = output(check, os.environ.get("GITHUB_REPOSITORY", "boykopovar/AnyPS5"))
+        finally:
+            os.chdir(previous_cwd)
+            os.environ.clear()
+            os.environ.update(previous_env)
+        return subprocess.CompletedProcess([], code, captured.getvalue(), "")
+
     def run_checker(self, text, title="fix: x"):
         (self.root / "body.md").write_text(text, encoding="utf-8")
-        result = subprocess.run(
-            [sys.executable, "-I", str(CHECKER), "--base", "HEAD", "--head", "HEAD", "--title", title, "--body", "body.md"],
-            cwd=self.root, capture_output=True, text=True, encoding="utf-8",
-            env={key: value for key, value in os.environ.items()
-                 if key not in ("GITHUB_EVENT_PATH", "GITHUB_STEP_SUMMARY", "GITHUB_ACTIONS")},
-        )
+        result = self.run_in_process(title=title, body_path="body.md")
         findings = [line[len(PREFIX):] for line in result.stdout.splitlines() if line.startswith(PREFIX)]
         return result, findings
 

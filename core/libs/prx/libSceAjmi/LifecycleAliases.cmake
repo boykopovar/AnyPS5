@@ -13,7 +13,7 @@ if(BUILD_TESTING)
         else()
             set(ajmiLifecycleModuleDir ${UNPATCHED_DIR})
         endif()
-        foreach(operation IN ITEMS contexts instances batches)
+        foreach(operation IN ITEMS contexts instances batches sceajm-contexts sceajm-instances sceajm-batches sceajm-parsers)
             add_test(NAME guest_ajmi_lifecycle_${operation}_${variant}
                 COMMAND guest_ajmi_lifecycle_aliases_tests ${ajmiLifecycleModuleDir} ${operation} ${variant})
             set_tests_properties(guest_ajmi_lifecycle_${operation}_${variant} PROPERTIES TIMEOUT 20)

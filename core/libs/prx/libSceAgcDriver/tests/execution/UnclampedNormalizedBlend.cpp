@@ -2,12 +2,15 @@
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ColorTargetLayout.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/DccMetadata.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderInputState.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/State.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
@@ -62,6 +65,8 @@ constexpr std::uint32_t Unorm8888Info = 10u << 2u;
 constexpr std::uint32_t Snorm8888Info = (10u << 2u) | (1u << 8u);
 constexpr std::uint32_t Unorm88Info = 3u << 2u;
 constexpr std::uint32_t TiledAttrib3 = 0x4dc6c000u;
+constexpr std::uint32_t DccEnable = 0x10000000u;
+constexpr std::uint32_t RegisterTexel = 0x5a3c9612u;
 constexpr std::uint32_t Float32Export = 9;
 constexpr std::uint32_t PositionInputs = 0x300u;
 constexpr std::uint32_t DepthInput = 0x400u;
@@ -291,8 +296,9 @@ void Draw(AgcDriver::VulkanDevice& device, std::span<const Target> targets, std:
     const auto& merges = fragment.context.pixel->targetMerges;
     Require(merges.size() == targets.size() && std::ranges::all_of(merges, [&](const ShaderRecompiler::TargetMerge& merge) {
         const auto& entry = targets[static_cast<std::size_t>(&merge - merges.data())];
-        return merge.blend.enabled && merge.mask == AgcDriver::Graphics::UnclampedBlendMask && merge.target == entry.color.exportIndex && merge.blend.snorm == entry.blend.snorm;
-    }), "the draw's target merges do not describe one unclamped blend per target");
+        const auto surface = AgcDriver::Graphics::DecodeTextureResource(merge.descriptor);
+        return merge.blend.enabled && merge.mask == AgcDriver::Graphics::UnclampedBlendMask && merge.target == entry.color.exportIndex && merge.blend.snorm == entry.blend.snorm && surface.dccAddress == (entry.color.chainDccAddress != 0u ? entry.color.chainDccAddress : entry.color.dccAddress) && (entry.color.mipCount == 1u || (surface.baseLevel == entry.color.mip && surface.lastLevel == entry.color.mip)) && (entry.color.dccAddress == 0u || (surface.dccAlphaOnMsb == entry.color.dccAlphaOnMsb && surface.dccPipeAligned == entry.color.dccPipeAligned));
+    }), "the draw's target merges do not describe one unclamped blend per target with the target's DCC keys");
     const ShaderRecompiler::SrtRuntime runtime{};
     const auto invocation = AgcDriver::DriverDetail::InvocationFor(snapshot, 0, fragment);
     const auto pixelResult = invocation.Materialize(*invocation.Capture(runtime));
@@ -430,8 +436,8 @@ std::vector<std::uint8_t> Fill(Block& block, std::uint32_t seed) {
     return bytes;
 }
 
-std::array<std::uint8_t, 4> Texel(const std::vector<std::uint8_t>& bytes, const ColorTargetLayout& layout, std::uint32_t x, std::uint32_t y, std::uint32_t components) {
-    const auto offset = layout.Offset(x, y);
+std::array<std::uint8_t, 4> Texel(const std::vector<std::uint8_t>& bytes, const ColorTargetLayout& layout, std::uint32_t x, std::uint32_t y, std::uint32_t components, std::size_t origin = 0) {
+    const auto offset = origin + layout.Offset(x, y);
     std::array<std::uint8_t, 4> texel{0u, 0u, 0u, 0xffu};
     for (std::uint32_t channel = 0; channel < components; ++channel) texel[channel] = bytes[offset + channel];
     return texel;
@@ -445,7 +451,7 @@ int Difference(std::uint8_t left, std::uint8_t right, bool snorm) {
     return snorm ? std::abs(static_cast<int>(static_cast<std::int8_t>(left)) - static_cast<int>(static_cast<std::int8_t>(right))) : std::abs(static_cast<int>(left) - static_cast<int>(right));
 }
 
-Outcome Expect(AgcDriver::VulkanDevice& device, const Block& block, const ColorTargetLayout& layout, const std::vector<std::uint8_t>& before, bool snorm, std::uint32_t writeMask, const std::string& what, const std::function<std::array<std::uint8_t, 4>(const std::array<std::uint8_t, 4>&)>& expected, const std::function<std::array<std::uint8_t, 4>(const std::array<std::uint8_t, 4>&)>& clamped, std::uint32_t components = 4u) {
+Outcome Expect(AgcDriver::VulkanDevice& device, const Block& block, const ColorTargetLayout& layout, const std::vector<std::uint8_t>& before, bool snorm, std::uint32_t writeMask, const std::string& what, const std::function<std::array<std::uint8_t, 4>(const std::array<std::uint8_t, 4>&)>& expected, const std::function<std::array<std::uint8_t, 4>(const std::array<std::uint8_t, 4>&)>& clamped, std::uint32_t components = 4u, std::size_t storedOrigin = 0) {
     const auto stored = ReadBack(device, block);
     Outcome outcome;
     for (std::uint32_t y = 0; y < Height; ++y) {
@@ -453,7 +459,7 @@ Outcome Expect(AgcDriver::VulkanDevice& device, const Block& block, const ColorT
             const auto was = Texel(before, layout, x, y, components);
             const bool inside = x < ScissorWidth;
             const auto want = inside ? expected(was) : was;
-            const auto got = Texel(stored, layout, x, y, components);
+            const auto got = Texel(stored, layout, x, y, components, storedOrigin);
             if (inside && !std::equal(want.begin(), want.begin() + components, clamped(was).begin())) outcome.distinguished = true;
             for (std::uint32_t channel = 0; channel < components; ++channel) {
                 const bool written = inside && (writeMask & (1u << channel)) != 0u;
@@ -548,6 +554,175 @@ void Overdraw(AgcDriver::VulkanDevice& device, Block& block, const ColorTargetLa
         [&](const std::array<std::uint8_t, 4>& was) { return was; });
 }
 
+std::size_t KeyedTargetTests(AgcDriver::VulkanDevice& device) {
+    const ColorTargetLayout layout(Width, Height, ColorTileMode::RenderTarget, 4);
+    Block alignedBlock(layout.Bytes());
+    Block alignedKeys(BlockBytes);
+    Block unalignedBlock(layout.Bytes());
+    Block unalignedKeys(BlockBytes);
+    constexpr std::uint8_t PastKeys = 0x5a;
+    constexpr VkColorComponentFlags All = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+    const Case blend{"SRC_ALPHA, ONE_MINUS_SRC_ALPHA for color and ONE, ONE_MINUS_SRC_ALPHA for alpha with an out-of-range source", {VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, VK_BLEND_OP_ADD, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, VK_BLEND_OP_ADD, All, {}, false}, {1.25f, -0.25f, 0.5f, 0.5f}, true};
+    struct KeyedCase {
+        std::uint8_t key;
+        const char* code;
+        bool cleared;
+        std::array<std::uint8_t, 4> texel;
+    };
+    constexpr std::array<KeyedCase, 6> cases{{
+        {0xff, "uncompressed", false, {}},
+        {0x00, "0000", true, {0x00, 0x00, 0x00, 0x00}},
+        {0x40, "0001", true, {0x00, 0x00, 0x00, 0xff}},
+        {0x80, "1110", true, {0xff, 0xff, 0xff, 0x00}},
+        {0xc0, "1111", true, {0xff, 0xff, 0xff, 0xff}},
+        {0x20, "register", true, {static_cast<std::uint8_t>(RegisterTexel), static_cast<std::uint8_t>(RegisterTexel >> 8u), static_cast<std::uint8_t>(RegisterTexel >> 16u), static_cast<std::uint8_t>(RegisterTexel >> 24u)}},
+    }};
+    const auto program = Float32Program(blend.rgba);
+    std::uint32_t seed = 601;
+    std::size_t draws = 0;
+    for (const bool pipeAligned : {true, false}) {
+        Block& block = pipeAligned ? alignedBlock : unalignedBlock;
+        Block& keys = pipeAligned ? alignedKeys : unalignedKeys;
+        AgcDriver::Registers cx;
+        cx[0x318] = static_cast<std::uint32_t>(block.Address() >> 8u);
+        cx[0x31b] = 0;
+        cx[0x31c] = Unorm8888Info | DccEnable;
+        cx[0x31d] = 0;
+        cx[0x323] = RegisterTexel;
+        cx[0x324] = 0;
+        cx[0x325] = static_cast<std::uint32_t>(keys.Address() >> 8u);
+        cx[0x3a8] = static_cast<std::uint32_t>(keys.Address() >> 40u);
+        cx[0x3b0] = ((Width - 1u) << 14u) | (Height - 1u);
+        cx[0x3b8] = pipeAligned ? TiledAttrib3 : TiledAttrib3 & ~(1u << 30u);
+        cx[0x390] = static_cast<std::uint32_t>(block.Address() >> 40u);
+        const auto color = AgcDriver::Graphics::DecodeColorBuffer(cx, 0);
+        const auto keyCount = AgcDriver::Graphics::DccKeyCount(AgcDriver::Graphics::SurfaceForTarget(color), color.bytes);
+        const std::string target = std::string("a one-mip DCC 8_8_8_8 UNORM target with ") + (pipeAligned ? "pipe-aligned" : "unaligned") + " keys";
+        Require(color.format == VK_FORMAT_R8G8B8A8_UNORM && color.packing == ShaderRecompiler::ColorExportPacking::None && color.bytes == block.bytes && color.dccAddress == keys.Address() && color.dccAlphaOnMsb && color.dccPipeAligned == pipeAligned && keyCount != 0u && keyCount < keys.bytes, target + " did not decode with its keys, their alignment and its alpha on the last channel");
+        for (const auto& item : cases) {
+            auto before = Fill(block, seed++);
+            std::memset(keys.data, item.key, keyCount);
+            std::memset(keys.data + keyCount, PastKeys, keys.bytes - keyCount);
+            if (item.cleared) {
+                for (std::size_t at = 0; at + 4u <= before.size(); at += 4u) std::copy(item.texel.begin(), item.texel.end(), before.begin() + static_cast<std::ptrdiff_t>(at));
+            }
+            Draw(device, color, blend.blend, Float32Export, program);
+            const std::string what = std::string("unclamped blend ") + blend.name + " into " + target + " under " + item.code + " DCC keys";
+            const auto outcome = Expect(device, block, layout, before, false, blend.blend.writeMask, what,
+                [&](const std::array<std::uint8_t, 4>& was) { return Blended(blend.blend, blend.rgba, was, false); },
+                [&](const std::array<std::uint8_t, 4>& was) { return Blended(blend.blend, blend.rgba, was, true); });
+            Require(outcome.distinguished, what + " does not differ from Vulkan's clamped blend, so it cannot catch a clamping approximation");
+            std::vector<std::uint8_t> after(keys.bytes);
+            AgcDriver::GuestMemory::Read(keys.Address(), std::as_writable_bytes(std::span(after)), 1);
+            Require(std::all_of(after.begin(), after.begin() + static_cast<std::ptrdiff_t>(keyCount), [](std::uint8_t key) { return key == 0xffu; }), what + " left compressed DCC keys");
+            Require(std::all_of(after.begin() + static_cast<std::ptrdiff_t>(keyCount), after.end(), [](std::uint8_t key) { return key == PastKeys; }), what + " changed the bytes after its " + std::to_string(keyCount) + " DCC keys");
+            ++draws;
+        }
+    }
+    return draws;
+}
+
+std::size_t KeyedMipChainTests(AgcDriver::VulkanDevice& device) {
+    constexpr std::uint32_t ChainWidth = 2u * Width;
+    constexpr std::uint32_t ChainHeight = 2u * Height;
+    constexpr std::uint32_t ChainLevels = 4;
+    constexpr std::size_t ChainBytes = std::size_t{1} << 20u;
+    constexpr std::uint8_t PastKeys = 0x5a;
+    constexpr VkColorComponentFlags All = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+    const Case blend{"SRC_ALPHA, ONE_MINUS_SRC_ALPHA for color and ONE, ONE_MINUS_SRC_ALPHA for alpha with an out-of-range source", {VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, VK_BLEND_OP_ADD, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, VK_BLEND_OP_ADD, All, {}, false}, {1.25f, -0.25f, 0.5f, 0.5f}, true};
+    struct KeyedCase {
+        std::uint8_t key;
+        const char* code;
+        bool cleared;
+        std::array<std::uint8_t, 4> texel;
+    };
+    constexpr std::array<KeyedCase, 6> cases{{
+        {0xff, "uncompressed", false, {}},
+        {0x00, "0000", true, {0x00, 0x00, 0x00, 0x00}},
+        {0x40, "0001", true, {0x00, 0x00, 0x00, 0xff}},
+        {0x80, "1110", true, {0xff, 0xff, 0xff, 0x00}},
+        {0xc0, "1111", true, {0xff, 0xff, 0xff, 0xff}},
+        {0x20, "register", true, {static_cast<std::uint8_t>(RegisterTexel), static_cast<std::uint8_t>(RegisterTexel >> 8u), static_cast<std::uint8_t>(RegisterTexel >> 16u), static_cast<std::uint8_t>(RegisterTexel >> 24u)}},
+    }};
+    Block block(ChainBytes);
+    Block keys(BlockBytes);
+    const auto view = [&](std::uint32_t mip) {
+        AgcDriver::Registers cx;
+        cx[0x318] = static_cast<std::uint32_t>(block.Address() >> 8u);
+        cx[0x31b] = mip << 26u;
+        cx[0x31c] = Unorm8888Info | DccEnable;
+        cx[0x31d] = 0;
+        cx[0x323] = RegisterTexel;
+        cx[0x324] = 0;
+        cx[0x325] = static_cast<std::uint32_t>(keys.Address() >> 8u);
+        cx[0x3a8] = static_cast<std::uint32_t>(keys.Address() >> 40u);
+        cx[0x3b0] = ((ChainLevels - 1u) << 28u) | ((ChainWidth - 1u) << 14u) | (ChainHeight - 1u);
+        cx[0x3b8] = TiledAttrib3;
+        cx[0x390] = static_cast<std::uint32_t>(block.Address() >> 40u);
+        return AgcDriver::Graphics::DecodeColorBuffer(cx, 0);
+    };
+    const auto mip0 = view(0);
+    const auto mip1 = view(1);
+    const ColorTargetLayout layout0(ChainWidth, ChainHeight, ColorTileMode::RenderTarget, 4);
+    const ColorTargetLayout layout1(Width, Height, ColorTileMode::RenderTarget, 4);
+    Require(mip0.mip == 0u && mip1.mip == 1u && mip1.mipCount == ChainLevels && !mip1.mipTail && mip1.extent.width == Width && mip1.extent.height == Height && mip1.bytes == layout1.Bytes() && mip0.bytes == layout0.Bytes() && mip1.format == VK_FORMAT_R8G8B8A8_UNORM, "mips 0 and 1 of the DCC 8_8_8_8 UNORM chain did not decode as two views of one surface");
+    if (AgcDriver::Graphics::RuntimeSwitches::Set(AgcDriver::Graphics::RuntimeSwitch::NoDccMipFastClear)) {
+        Require(mip0.chainDccAddress == keys.Address() && mip1.chainDccAddress == keys.Address() && mip0.dccAddress == 0u && mip1.dccAddress == 0u, "with APS5_NO_DCC_MIP_FAST_CLEAR, mips 0 and 1 of the DCC chain decoded with a key range");
+        return 0;
+    }
+    Require(mip0.chainDccAddress == keys.Address() && mip1.chainDccAddress == keys.Address() && mip1.dccPipeAligned && mip1.dccAlphaOnMsb && mip0.dccAddress != 0u && mip1.dccAddress != 0u && mip0.dccAddress != mip1.dccAddress, "mips 0 and 1 of the DCC chain did not decode with the chain's keys and a key range each");
+    Require(AgcDriver::Graphics::SurfaceGuestBytes(AgcDriver::Graphics::SurfaceForTarget(mip1)) <= ChainBytes, "the mip chain does not fit the test surface");
+    const std::size_t mip0Offset = mip0.address - block.Address();
+    const std::size_t mip1Offset = mip1.address - block.Address();
+    const std::size_t keys0 = mip0.dccAddress - keys.Address();
+    const std::size_t keys1 = mip1.dccAddress - keys.Address();
+    const auto slice0 = AgcDriver::Graphics::DccMipKeySlice(ChainWidth, ChainHeight, 4u);
+    const auto slice1 = AgcDriver::Graphics::DccMipKeySlice(Width, Height, 4u);
+    Require(mip0Offset + layout0.Bytes() <= ChainBytes && mip1Offset + layout1.Bytes() <= ChainBytes && (mip0Offset + layout0.Bytes() <= mip1Offset || mip1Offset + layout1.Bytes() <= mip0Offset) && keys0 + slice0 <= keys.bytes && keys1 + slice1 <= keys.bytes && (keys0 + slice0 <= keys1 || keys1 + slice1 <= keys0), "the two mips' texels or key ranges overlap or leave the test blocks");
+    const auto program = Float32Program(blend.rgba);
+    std::uint32_t seed = 701;
+    std::size_t draws = 0;
+    for (std::size_t index = 0; index < cases.size(); ++index) {
+        const auto& item = cases[index];
+        const auto& other = cases[(index + 1u) % cases.size()];
+        Fill(block, seed++);
+        if (other.cleared) {
+            for (std::size_t at = mip0Offset; at + 4u <= mip0Offset + layout0.Bytes(); at += 4u) std::copy(other.texel.begin(), other.texel.end(), block.data + at);
+        }
+        const std::vector<std::uint8_t> chainBefore(block.data, block.data + block.bytes);
+        std::vector<std::uint8_t> before(chainBefore.begin() + static_cast<std::ptrdiff_t>(mip1Offset), chainBefore.begin() + static_cast<std::ptrdiff_t>(mip1Offset + layout1.Bytes()));
+        if (item.cleared) {
+            for (std::size_t at = 0; at + 4u <= before.size(); at += 4u) std::copy(item.texel.begin(), item.texel.end(), before.begin() + static_cast<std::ptrdiff_t>(at));
+        }
+        std::memset(keys.data, PastKeys, keys.bytes);
+        std::memset(keys.data + keys0, other.key, slice0);
+        std::memset(keys.data + keys1, item.key, slice1);
+        Draw(device, mip1, blend.blend, Float32Export, program);
+        const std::string what = std::string("unclamped blend ") + blend.name + " into mip 1 of a four-mip DCC 8_8_8_8 UNORM chain with mip 1 under " + item.code + " DCC keys and mip 0 under " + other.code + " DCC keys";
+        const auto outcome = Expect(device, block, layout1, before, false, blend.blend.writeMask, what,
+            [&](const std::array<std::uint8_t, 4>& was) { return Blended(blend.blend, blend.rgba, was, false); },
+            [&](const std::array<std::uint8_t, 4>& was) { return Blended(blend.blend, blend.rgba, was, true); },
+            4u, mip1Offset);
+        Require(outcome.distinguished, what + " does not differ from Vulkan's clamped blend, so it cannot catch a clamping approximation");
+        const auto stored = ReadBack(device, block);
+        for (std::size_t at = 0; at < stored.size(); ++at) {
+            if (at >= mip1Offset && at < mip1Offset + layout1.Bytes()) continue;
+            const bool inMip0 = at >= mip0Offset && at < mip0Offset + layout0.Bytes();
+            Require(stored[at] == chainBefore[at], what + " changed " + (inMip0 ? "mip 0's texels" : "the chain's bytes outside mips 0 and 1") + " at byte " + std::to_string(at));
+        }
+        std::vector<std::uint8_t> after(keys.bytes);
+        AgcDriver::GuestMemory::Read(keys.Address(), std::as_writable_bytes(std::span(after)), 1);
+        Require(std::all_of(after.begin() + static_cast<std::ptrdiff_t>(keys1), after.begin() + static_cast<std::ptrdiff_t>(keys1 + slice1), [](std::uint8_t key) { return key == 0xffu; }), what + " left compressed DCC keys in mip 1");
+        Require(std::all_of(after.begin() + static_cast<std::ptrdiff_t>(keys0), after.begin() + static_cast<std::ptrdiff_t>(keys0 + slice0), [&](std::uint8_t key) { return key == other.key; }), what + " changed mip 0's DCC keys");
+        for (std::size_t at = 0; at < after.size(); ++at) {
+            if ((at >= keys0 && at < keys0 + slice0) || (at >= keys1 && at < keys1 + slice1)) continue;
+            Require(after[at] == PastKeys, what + " changed the DCC key byte " + std::to_string(at) + " of another range");
+        }
+        ++draws;
+    }
+    return draws;
+}
+
 }
 
 int main() {
@@ -626,7 +801,9 @@ int main() {
                 RecoveryAtImageCreation::armed = true;
             });
         Require(RecoveryAtImageCreation::recoveries == 1u && RecoveryAtImageCreation::storageBytes != 0u, "the release at MRT1's image creation did not evict MRT0's resident image");
-        std::printf("unclamped normalized color blend tests passed: %zu UNORM draws, %zu SNORM draws, 2 same-draw overdraws of 16 layers, 3 draws blending two targets each (1 with a texture cache release at MRT1's image creation), 1 refusal without pixel interlock\n", unormCases.size(), snormCases.size());
+        const auto keyed = KeyedTargetTests(*device);
+        const auto keyedMips = KeyedMipChainTests(*device);
+        std::printf("unclamped normalized color blend tests passed: %zu UNORM draws, %zu SNORM draws, 2 same-draw overdraws of 16 layers, 3 draws blending two targets each (1 with a texture cache release at MRT1's image creation), %zu draws into a DCC target, %zu draws into mip 1 of a DCC mip chain, 1 refusal without pixel interlock\n", unormCases.size(), snormCases.size(), keyed, keyedMips);
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

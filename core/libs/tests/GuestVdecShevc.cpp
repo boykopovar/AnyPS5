@@ -9,6 +9,12 @@
 #include <cstring>
 #include <stdexcept>
 
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#endif
+
 namespace {
 
 using HandleCall = decltype(&sceSdecExecuteSwHevc);
@@ -44,6 +50,37 @@ std::uint64_t GetQuad(const std::array<unsigned char, 0x40>& block, std::size_t 
     std::uint64_t value = 0;
     std::memcpy(&value, block.data() + offset, sizeof(value));
     return value;
+}
+
+constexpr std::size_t PageSize = 4096;
+
+unsigned char* MapPages() {
+#ifdef _WIN32
+    void* pages = VirtualAlloc(nullptr, 2 * PageSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    Require(pages != nullptr);
+#else
+    void* pages = mmap(nullptr, 2 * PageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(pages != MAP_FAILED);
+#endif
+    std::memset(pages, 0x5A, 2 * PageSize);
+    return static_cast<unsigned char*>(pages);
+}
+
+void ProtectPage(unsigned char* page, bool readable) {
+#ifdef _WIN32
+    DWORD old = 0;
+    Require(VirtualProtect(page, PageSize, readable ? PAGE_READONLY : PAGE_NOACCESS, &old) != 0);
+#else
+    Require(mprotect(page, PageSize, readable ? PROT_READ : PROT_NONE) == 0);
+#endif
+}
+
+void UnmapPages(unsigned char* pages) {
+#ifdef _WIN32
+    Require(VirtualFree(pages, 0, MEM_RELEASE) != 0);
+#else
+    Require(munmap(pages, 2 * PageSize) == 0);
+#endif
 }
 
 void NoDecoderAnswers() {
@@ -124,6 +161,66 @@ void DestroyWithoutDecoder() {
     const auto clearedBefore = cleared;
     Require(sceSdecDestroySwHevc(cleared.data()) == 0);
     Require(cleared == clearedBefore);
+}
+
+void UnreadableHandlesFault() {
+    struct NamedCall {
+        HandleCall call;
+        const char* name;
+    };
+    const std::array<NamedCall, 9> calls{{
+        {sceSdecExecuteSwHevc, "sceSdecExecuteSwHevc"},
+        {sceSdecGetFrameSwHevc, "sceSdecGetFrameSwHevc"},
+        {sceSdecResetSwHevc, "sceSdecResetSwHevc"},
+        {libSceVdecShevcUnknown_79qqGAVnWfA_nid_no_patch, "libSceVdecShevcUnknown_79qqGAVnWfA_nid_no_patch"},
+        {libSceVdecShevcUnknown_PTO17yTeoSk_nid_no_patch, "libSceVdecShevcUnknown_PTO17yTeoSk_nid_no_patch"},
+        {libSceVdecShevcUnknown_hZXstu74B4I_nid_no_patch, "libSceVdecShevcUnknown_hZXstu74B4I_nid_no_patch"},
+        {libSceVdecShevcUnknown_lLaAHswK1zQ_nid_no_patch, "libSceVdecShevcUnknown_lLaAHswK1zQ_nid_no_patch"},
+        {libSceVdecShevcUnknown_wvq_plus_GPpswaw_nid_no_patch, "libSceVdecShevcUnknown_wvq_plus_GPpswaw_nid_no_patch"},
+        {libSceVdecShevcUnknown_xbRElcEVmdM_nid_no_patch, "libSceVdecShevcUnknown_xbRElcEVmdM_nid_no_patch"},
+    }};
+    void* const unmapped = reinterpret_cast<void*>(std::uintptr_t{0x10});
+
+    unsigned char* pages = MapPages();
+    ProtectPage(pages + PageSize, false);
+    unsigned char* const edge = pages + PageSize - 8;
+    const std::uint64_t object = 0x1234;
+    std::memcpy(edge, &object, sizeof(object));
+
+    for (const NamedCall& entry : calls) {
+        errno = 71;
+        Require(Faults([&] { entry.call(unmapped); }, entry.name));
+        Require(errno == 71);
+        Require(Faults([&] { entry.call(edge); }, entry.name));
+        Require(errno == 71);
+    }
+
+    errno = 71;
+    Require(Faults([&] { sceSdecDestroySwHevc(unmapped); }, "sceSdecDestroySwHevc"));
+    Require(errno == 71);
+    Require(Faults([&] { sceSdecDestroySwHevc(edge); }, "sceSdecDestroySwHevc"));
+    Require(errno == 71);
+    UnmapPages(pages);
+
+    pages = MapPages();
+    const std::uint64_t zero = 0;
+    const std::uint64_t field = 0x5678;
+    std::memcpy(pages + 0x10, &zero, sizeof(zero));
+    std::memcpy(pages + 0x8, &field, sizeof(field));
+    ProtectPage(pages, true);
+    errno = 71;
+    Require(Faults([&] { sceSdecDestroySwHevc(pages); }, "sceSdecDestroySwHevc"));
+    Require(errno == 71);
+    std::uint64_t kept = 0;
+    std::memcpy(&kept, pages + 0x8, sizeof(kept));
+    Require(kept == field);
+    UnmapPages(pages);
+
+    errno = 71;
+    Require(Faults([] { sceSdecCreateSwHevc(nullptr); }, "sceSdecCreateSwHevc"));
+    Require(errno == 71);
+    Require(Faults([&] { sceSdecCreateSwHevc(unmapped); }, "sceSdecCreateSwHevc"));
+    Require(errno == 71);
 }
 
 SdecHevcConfig MakeConfig(
@@ -408,6 +505,7 @@ int main() {
     NoDecoderAnswers();
     CreateRejects();
     DestroyWithoutDecoder();
+    UnreadableHandlesFault();
     QueryMemoryRejectsAndOrder();
     QueryMemoryDpbTable();
     QueryMemoryExactSizes();

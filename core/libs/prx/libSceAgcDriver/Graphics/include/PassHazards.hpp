@@ -68,6 +68,24 @@ private:
     std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
 };
 
+class DispatchRunAccess {
+public:
+    using Access = std::array<std::uint64_t, 3>;
+    static constexpr std::uint64_t Written = 1, Image = 2, Buffer = 4;
+
+    void Add(std::span<const Access> accesses);
+    bool Conflicts(std::span<const Access> accesses) const;
+    void Clear();
+
+private:
+    struct Sets {
+        GuestRangeSet reads;
+        GuestRangeSet writes;
+    };
+    static std::size_t kindOf(const Access& access) { return static_cast<std::size_t>((access[2] & (Image | Buffer)) / Image); }
+    std::array<Sets, 4> kinds;
+};
+
 class PassHazards {
 public:
     PassHazard Check(const PassAccess& access, bool samePass) const;

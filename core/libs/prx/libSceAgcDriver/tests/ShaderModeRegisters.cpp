@@ -543,6 +543,16 @@ void verifyRemainingDirectedF32() {
         const auto hostIr = opcodeSequence(translateWithOptions(p1p2Declared, pixelOptions(ShaderFloatMode{0x00u, true, true, false})));
         require(std::find(hostIr.begin(), hostIr.end(), static_cast<std::uint32_t>(IrOpcode::InterpolateHostP1)) != hostIr.end(),
                 "round32=0 pixel interpolation should emit InterpolateHostP1");
+        const auto perVertexNearest = [&](bool flushDeclared, bool flushToZero) {
+            auto options = pixelOptions(ShaderFloatMode{0x00u, true, true, false});
+            options.fragmentShaderBarycentricEnabled = true;
+            options.float32FlushDeclared = flushDeclared;
+            options.float32FlushToZero = flushToZero;
+            return opcodeSequence(translateWithOptions(p1p2Declared, options));
+        };
+        const auto softwareFlush = perVertexNearest(false, false);
+        require(perVertexNearest(true, false) == softwareFlush, "per-vertex p1/p2 f32 must flush when the device offers DenormFlushToZero 32 but the module does not declare it");
+        require(perVertexNearest(true, true) != softwareFlush, "per-vertex p1/p2 f32 must leave the flush to a module that declares DenormFlushToZero 32");
         std::vector<std::vector<std::uint32_t>> interpModes;
         for (std::uint32_t rounding = 1u; rounding < 4u; ++rounding) {
             const std::array<std::uint32_t, 4> runtime{roundMode(rounding), 0xc8000001u, 0xc8010002u, endProgram};

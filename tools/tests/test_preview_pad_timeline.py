@@ -112,6 +112,27 @@ class TimelinePreviewTests(unittest.TestCase):
             with self.subTest(repeat=repeat, gap=gap), self.assertRaises(ValueError):
                 preview_pad_timeline.preview(DOCUMENT, repeat, gap)
 
+    def test_cli_distinguishes_event_overlap_from_one_hour_overrun(self):
+        cases = (
+            ({"version": 1, "events": [
+                {"at_ms": 0, "hold_ms": 100, "buttons": ["cross"]},
+                {"at_ms": 50, "hold_ms": 10, "buttons": ["release"]},
+            ]}, "events[1].at_ms 50 overlaps an earlier event; earliest permitted start is 100 ms"),
+            ({"version": 1, "events": [
+                {"at_ms": 3599999, "hold_ms": 10, "buttons": ["cross"]},
+            ]}, "events[0] ends at 3600009 ms, beyond one-hour limit of 3600000 ms"),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            timeline = Path(directory) / "timeline.json"
+            for document, message in cases:
+                with self.subTest(message=message):
+                    timeline.write_text(json.dumps(document), encoding="utf-8")
+                    result = subprocess.run([sys.executable, preview_pad_timeline.__file__, str(timeline), "--json"],
+                                            capture_output=True, text=True, encoding="utf-8", timeout=5)
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertIn(message, result.stderr)
+                    self.assertEqual(result.stdout, "")
+
     def test_preview_accounts_for_full_command_header(self):
         document = {"version": 1, "events": [{"at_ms": 0, "hold_ms": 1, "buttons": ["cross"],
                                                 "left_stick": [255, 255], "right_stick": [255, 255]}]}

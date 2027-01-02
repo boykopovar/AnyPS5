@@ -1,5 +1,7 @@
 #include "prx/libSceAvPlayer/include/HttpStream.hpp"
 #include "prx/libSceHttp/libSceHttp.hpp"
+#include "prx/libkernel/include/Api.hpp"
+#include "SslCertificateFixture.hpp"
 #include <array>
 #include <chrono>
 #include <cstdio>
@@ -31,6 +33,13 @@ int main(int argc, char** argv) {
     {
         std::ofstream file("app0/alternate.bin", std::ios::binary);
         for (int byte = 0; byte < 777; ++byte) file.put(static_cast<char>((byte * 13 + 71) % 251));
+    }
+    if (std::string(argv[1]).starts_with("https://")) {
+        const auto path = std::filesystem::current_path() / sceKernelGetFsSandboxRandomWord() / "common" / "cert" / "CA_LIST.cer";
+        std::filesystem::create_directories(path.parent_path());
+        std::ofstream file(path, std::ios::binary | std::ios::trunc);
+        file << RootPem;
+        Require(static_cast<bool>(file.flush()), "writing the CA list failed");
     }
     {
         AvPlayer::HttpStream invalid;

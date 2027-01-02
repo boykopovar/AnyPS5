@@ -1,4 +1,5 @@
 #include <relinker/analysis/SyscallScanner.hpp>
+#include <relinker/analysis/SdkSyscallRoutes.hpp>
 #include <codegen/IInstructionScanner.hpp>
 #include <codegen/x86/DecodedInstruction.hpp>
 #include <codegen/x86/X64InstructionDecoder.hpp>
@@ -533,8 +534,8 @@ std::vector<std::size_t> SyscallScanner::ScanCodeSectionForSyscalls(const std::v
             return;
 
         if (routedStubs != nullptr && kind == ForbiddenInstruction::Invocation) {
-            if (const auto number = SdkSyscallStubNumber(codeSection, opcode, limit); number && *number == 191) {
-                routedStubs->push_back({opcode - 10u, 13u, 191});
+            if (const auto number = SdkSyscallStubNumber(codeSection, opcode, limit); number && FindSdkSyscallRoute(*number) != nullptr && recent.Contains(codeSectionOffset + opcode - 10u)) {
+                routedStubs->push_back({opcode - 10u, 13u, *number});
                 return;
             }
         }
@@ -596,6 +597,7 @@ std::unique_ptr<ISyscallScanner> MakeSyscallScanner(Domain::IProgress& progress,
 
 class NullSyscallScanner : public ISyscallScanner {
 public:
+    bool Scans() const override { return false; }
     std::vector<std::size_t> ScanCodeSectionForSyscalls(const std::vector<std::uint8_t>&, FileByteOffset, FileByteOffset, std::string_view, const std::vector<CodeRange>&, std::vector<RoutedSyscallStub>* = nullptr) override { return {}; }
 };
 

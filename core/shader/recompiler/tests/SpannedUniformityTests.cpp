@@ -32,6 +32,7 @@ enum Id : std::uint32_t {
     StoragePointer,
     Storage,
     PhysicalPointer,
+    Uint4,
     Snapshot,
     Writable,
     PrivatePointer,
@@ -69,6 +70,7 @@ public:
         emit(spv::OpTypePointer, {StoragePointer, spv::StorageClassStorageBuffer, Uint});
         emit(spv::OpVariable, {StoragePointer, Storage, spv::StorageClassStorageBuffer});
         emit(spv::OpTypePointer, {PhysicalPointer, spv::StorageClassPhysicalStorageBuffer, Uint});
+        emit(spv::OpTypeVector, {Uint4, Uint, 4u});
         emit(spv::OpVariable, {StoragePointer, Snapshot, spv::StorageClassStorageBuffer});
         emit(spv::OpDecorate, {Snapshot, spv::DecorationNonWritable});
         emit(spv::OpVariable, {StoragePointer, Writable, spv::StorageClassStorageBuffer});
@@ -105,6 +107,20 @@ void expect(const char* name, const Module& module, bool rejected, std::span<con
     const auto reason = ShaderRecompiler::SpannedBarrierInDivergentFlow(module.words, snapshots, unreachableExits, inlined);
     if (reason.has_value() == rejected) return;
     std::fprintf(stderr, "%s: expected %s, got %s\n", name, rejected ? "a rejection" : "no rejection", reason ? reason->c_str() : "none");
+    failed = true;
+}
+
+Module withBarrierScope(Module module, std::uint32_t scope) {
+    for (std::size_t cursor = 5u; cursor < module.words.size(); cursor += module.words[cursor] >> 16u) {
+        if ((module.words[cursor] & 0xffffu) == spv::OpControlBarrier) module.words[cursor + 1u] = module.words[cursor + 2u] = scope;
+    }
+    return module;
+}
+
+void expectSubgroup(const char* name, const Module& module, bool rejected, std::uint32_t barrier = Three, spv::Scope checked = spv::ScopeSubgroup, std::span<const std::uint32_t> snapshots = {}, std::span<const std::uint32_t> inlined = {}) {
+    const auto reason = ShaderRecompiler::SubgroupBarrierInDivergentFlow(withBarrierScope(module, barrier).words, checked, snapshots, inlined);
+    if (reason.has_value() == rejected) return;
+    std::fprintf(stderr, "%s (subgroup collectives): expected %s, got %s\n", name, rejected ? "a rejection" : "no rejection", reason ? reason->c_str() : "none");
     failed = true;
 }
 
@@ -487,6 +503,60 @@ int main() {
         module.emit(spv::OpLoad, {Uint, First + 6u, First + 5u});
         module.emit(spv::OpIEqual, {Bool, First + 8u, First + 6u, Two});
     }), true);
+    const auto ballotAny = [](std::uint32_t scope) {
+        return joined([scope](Module& module) {
+            module.emit(spv::OpULessThan, {Bool, First + 2u, First + 1u, Three});
+            module.emit(spv::OpGroupNonUniformBallot, {Uint4, First + 5u, scope, First + 2u});
+            module.emit(spv::OpCompositeExtract, {Uint, First + 6u, First + 5u, 0u});
+            module.emit(spv::OpINotEqual, {Bool, First + 8u, First + 6u, Two});
+        });
+    };
+    expect("a barrier under a subgroup ballot of a lane comparison", ballotAny(Three), true);
+    expectSubgroup("a barrier under a subgroup ballot of a lane comparison", ballotAny(Three), false);
+    expectSubgroup("a barrier under a workgroup-scope ballot of a lane comparison", ballotAny(Two), true);
+    expectSubgroup("a barrier under a lane comparison", selection(true), true);
+    expectSubgroup("a barrier in a loop a lane value leaves", loop(true, false), true);
+    const auto shuffled = [](std::uint32_t index) {
+        return joined([index](Module& module) {
+            module.emit(spv::OpGroupNonUniformShuffle, {Uint, First + 6u, Three, First + 1u, index});
+            module.emit(spv::OpIEqual, {Bool, First + 8u, First + 6u, Two});
+        });
+    };
+    expectSubgroup("a barrier under a shuffle from a uniform invocation", shuffled(Two), false);
+    expectSubgroup("a barrier under a shuffle from a per-lane invocation", shuffled(First + 1u), true);
+    const auto lowestBit = [](bool perLane) {
+        return joined([perLane](Module& module) {
+            const auto word = perLane ? First + 1u : Two;
+            module.emit(spv::OpCompositeConstruct, {Uint4, First + 5u, word, word, word, word});
+            module.emit(spv::OpGroupNonUniformBallotFindLSB, {Uint, First + 6u, Three, First + 5u});
+            module.emit(spv::OpIEqual, {Bool, First + 8u, First + 6u, Two});
+        });
+    };
+    expectSubgroup("a barrier under the lowest bit of a uniform mask", lowestBit(false), false);
+    expectSubgroup("a barrier under the lowest bit of a per-lane mask", lowestBit(true), true);
+    const auto counted = [](bool perLane) {
+        return joined([perLane](Module& module) {
+            const auto word = perLane ? First + 1u : Two;
+            module.emit(spv::OpCompositeConstruct, {Uint4, First + 5u, word, word, word, word});
+            module.emit(spv::OpGroupNonUniformBallotBitCount, {Uint, First + 6u, Three, spv::GroupOperationReduce, First + 5u});
+            module.emit(spv::OpIEqual, {Bool, First + 8u, First + 6u, Two});
+        });
+    };
+    expectSubgroup("a barrier under the bit count of a uniform mask", counted(false), false);
+    expectSubgroup("a barrier under the bit count of a per-lane mask", counted(true), true);
+    const auto summed = [](spv::GroupOperation operation) {
+        return joined([operation](Module& module) {
+            module.emit(spv::OpGroupNonUniformIAdd, {Uint, First + 6u, Three, static_cast<std::uint32_t>(operation), First + 1u});
+            module.emit(spv::OpIEqual, {Bool, First + 8u, First + 6u, Two});
+        });
+    };
+    expectSubgroup("a barrier under a subgroup sum", summed(spv::GroupOperationReduce), false);
+    expectSubgroup("a barrier under a subgroup prefix sum", summed(spv::GroupOperationExclusiveScan), true);
+    expectSubgroup("a workgroup barrier under a lane comparison, checking subgroup barriers", selection(true), false, Two);
+    expectSubgroup("a workgroup barrier under a lane comparison, checking workgroup barriers", selection(true), true, Two, spv::ScopeWorkgroup);
+    expectSubgroup("a call reaching a workgroup barrier under a lane comparison, checking subgroup barriers", call(true), false, Two);
+    expectSubgroup("a call reaching a subgroup barrier under a lane comparison", call(true), true);
+    expectSubgroup("a workgroup barrier under a subgroup ballot in a workgroup of one subgroup", ballotAny(Three), false, Two, spv::ScopeWorkgroup);
     const std::uint32_t listedSnapshot[] = {Snapshot};
     const std::uint32_t listedWritable[] = {Writable};
     const auto snapshotRead = [](std::uint32_t variable) {
@@ -513,6 +583,9 @@ int main() {
     };
     expect("a barrier under a snapshot word read at a uniform index with the default", joined(snapshotRead(Snapshot)), false, snapshotsFor(nullptr));
     expect("a barrier under a snapshot word read at a uniform index with the opt-out set", joined(snapshotRead(Snapshot)), true, snapshotsFor("1"));
+    expectSubgroup("a barrier under a listed snapshot word read at a uniform index after a device-address store", joined(snapshotRead(Snapshot)), false, Three, spv::ScopeSubgroup, listedSnapshot);
+    expectSubgroup("a barrier under an unlisted snapshot word read at a uniform index after a device-address store", joined(snapshotRead(Snapshot)), true);
+    expectSubgroup("a barrier under a listed word of a writable buffer", joined(snapshotRead(Writable)), true, Three, spv::ScopeSubgroup, listedWritable);
     const auto guarded = guardedUnreachable(spv::OpSpecConstant, false);
     expect("a barrier in a loop on a private word stored after a per-lane guard holding an OpUnreachable, counted as an exit", guarded, true);
     expect("a barrier in a loop on a private word stored after a per-lane guard holding an OpUnreachable, not counted as an exit", guarded, false, {}, false);

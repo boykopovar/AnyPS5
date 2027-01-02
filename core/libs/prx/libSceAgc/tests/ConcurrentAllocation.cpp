@@ -157,6 +157,104 @@ void testGrowthSerializesItsOwnBuffer() {
     check(first + next == 7, "a packet appended around growth was overwritten");
 }
 
+struct ResetGrowth {
+    std::vector<std::uint32_t> grown = std::vector<std::uint32_t>(GrownWords, 0xaaaaaaaau);
+    std::uint32_t calls = 0;
+};
+
+bool APS5_VABI growAfterReset(CommandBuffer* buffer, std::uint32_t, void* user) {
+    auto& growth = *static_cast<ResetGrowth*>(user);
+    ++growth.calls;
+    buffer->bottom = growth.grown.data();
+    buffer->top = growth.grown.data() + growth.grown.size();
+    buffer->cursor_up = buffer->bottom;
+    buffer->cursor_down = buffer->top;
+    return true;
+}
+
+void store(std::uint32_t*& cursor, std::uint32_t* value) {
+    std::atomic_ref(cursor).store(value, std::memory_order_release);
+}
+
+void testAppendDuringReset() {
+    for (const bool storageFirst : {true, false}) {
+        std::array<std::uint32_t, 16> old{};
+        ResetGrowth growth;
+        CommandBuffer buffer{old.data(), old.data() + old.size(), old.data() + 4, old.data() + old.size(), growAfterReset, &growth, 0};
+        std::atomic<bool> half{false};
+        std::thread reset([&] {
+            if (storageFirst) {
+                store(buffer.bottom, nullptr);
+                store(buffer.top, nullptr);
+            } else {
+                store(buffer.cursor_up, nullptr);
+            }
+            half.store(true);
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            store(buffer.cursor_up, nullptr);
+            store(buffer.cursor_down, nullptr);
+            if (storageFirst) return;
+            store(buffer.bottom, nullptr);
+            store(buffer.top, nullptr);
+        });
+        while (!half.load()) std::this_thread::yield();
+        std::string error;
+        try {
+            sceAgcCbNop_nid_postfix(&buffer, 2);
+        } catch (const std::exception& failure) {
+            error = failure.what();
+        }
+        reset.join();
+        check(error.empty(), "an append during a reset failed: " + error);
+        check(growth.calls == 1 && buffer.cursor_up == growth.grown.data() + 2, "an append during a reset did not go to new storage");
+        check(growth.grown[0] == 0xc0001000u, "an append during a reset lost its packet");
+    }
+}
+
+void testInvalidCursorsStillFail() {
+    std::array<std::uint32_t, 16> words{};
+    CommandBuffer buffer{nullptr, nullptr, words.data(), words.data() + words.size(), nullptr, nullptr, 0};
+    std::string error;
+    try {
+        sceAgcCbNop_nid_postfix(&buffer, 2);
+    } catch (const std::exception& failure) {
+        error = failure.what();
+    }
+    check(error.find("invalid command buffer cursors") != std::string::npos, "cursors that stay invalid were accepted: " + error);
+    check(buffer.cursor_up == words.data(), "a failed append moved the cursor");
+}
+
+void testAppendsBesideTheTitlesOwn() {
+    constexpr std::size_t Appends = 200000;
+    std::vector<std::uint32_t> words(Appends * 4, 0xaaaaaaaau);
+    CommandBuffer buffer{words.data(), words.data() + words.size(), words.data(), words.data() + words.size(), nullptr, nullptr, 0};
+    std::atomic<bool> started{false};
+    std::thread title([&] {
+        started.store(true);
+        for (std::size_t append = 0; append < Appends; ++append) {
+            auto* const at = std::atomic_ref(buffer.cursor_up).fetch_add(2, std::memory_order_acq_rel);
+            at[0] = 0xc0001000u;
+            at[1] = 1;
+        }
+    });
+    while (!started.load()) std::this_thread::yield();
+    std::string error;
+    try {
+        for (std::size_t append = 0; append < Appends; ++append) sceAgcCbNop_nid_postfix(&buffer, 2);
+    } catch (const std::exception& failure) {
+        error = failure.what();
+    }
+    title.join();
+    check(error.empty(), "an append beside the title's own failed: " + error);
+    check(buffer.cursor_up == buffer.top, "an append beside the title's own lost a cursor advance");
+    std::size_t own = 0;
+    for (std::size_t cursor = 0; cursor < words.size(); cursor += 2) {
+        check(words[cursor] == 0xc0001000u && words[cursor + 1] <= 1, "a packet beside the title's own was overwritten");
+        own += words[cursor + 1];
+    }
+    check(own == Appends, "packets of the title were overwritten");
+}
+
 }
 
 int main() {
@@ -164,6 +262,9 @@ int main() {
         testConcurrentNops();
         testGrowthDoesNotBlockOtherBuffers();
         testGrowthSerializesItsOwnBuffer();
+        testAppendDuringReset();
+        testInvalidCursorsStillFail();
+        testAppendsBesideTheTitlesOwn();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
         return 1;

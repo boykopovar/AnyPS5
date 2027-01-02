@@ -19,6 +19,10 @@ def output_key(paths, directory, output):
     return paths.normcase(paths.normpath(paths.join(directory, output)))
 
 
+def path_module(directory):
+    return ntpath if ntpath.splitdrive(directory)[0] else posixpath
+
+
 def latest_ninja_outputs(log, paths, build_directory):
     key = functools.lru_cache(maxsize=16384)(lambda output: output_key(paths, build_directory, output))
     if not stat.S_ISREG(log.stat().st_mode):
@@ -46,14 +50,19 @@ def latest_ninja_outputs(log, paths, build_directory):
 
 def add_ninja_timings(units, log, build_directory):
     directories = [directory for directory, _ in units]
-    candidates = directories + ([build_directory] if build_directory else [])
-    paths = ntpath if any(ntpath.splitdrive(directory)[0] for directory in candidates) else posixpath
     if build_directory is None:
+        path_families = {path_module(directory) for directory in directories}
+        if len(path_families) > 1:
+            raise ValueError("compile directories mix Windows and POSIX paths; specify --ninja-build-dir")
+        paths = next(iter(path_families), posixpath)
         try:
             build_directory = paths.commonpath(directories) if directories else "."
         except ValueError:
             raise ValueError("compile directories have no common root; specify --ninja-build-dir") from None
-    outputs = latest_ninja_outputs(log, paths, build_directory)
+    else:
+        paths = path_module(build_directory)
+    log_family = paths is ntpath
+    outputs = {(log_family, key): value for key, value in latest_ninja_outputs(log, paths, build_directory).items()}
     compile_outputs = set()
     entries_without_output = 0
     for (directory, _), records in units.items():
@@ -62,7 +71,8 @@ def add_ninja_timings(units, log, build_directory):
             if not output:
                 entries_without_output += 1
                 continue
-            key = output_key(paths, directory, output)
+            directory_paths = path_module(directory)
+            key = (directory_paths is ntpath, output_key(directory_paths, directory, output))
             compile_outputs.add(key)
             if key in outputs:
                 record["ninja_duration_ms"] = outputs[key]["duration_ms"]

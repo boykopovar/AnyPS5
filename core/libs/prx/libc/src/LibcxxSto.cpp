@@ -66,6 +66,11 @@ extern "C" int APS5_VABI _ZNSt3__14stoiERKNS_12basic_stringIcNS_11char_traitsIcE
     return static_cast<int>(result);
 }
 
+extern "C" std::int64_t APS5_VABI _ZNSt3__14stolERKNS_12basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEEPmi_nid_postfix(
+    const void* value, std::uint64_t* index, int base) {
+    return ConvertInteger(value, index, base, "stol: no conversion", "stol: out of range", SonyStrtollHost_nid_no_patch);
+}
+
 extern "C" std::uint64_t APS5_VABI _ZNSt3__15stoulERKNS_12basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEEPmi_nid_postfix(
     const void* value, std::uint64_t* index, int base) {
     return ConvertInteger(value, index, base, "stoul: no conversion", "stoul: out of range", SonyStrtoullHost_nid_no_patch);

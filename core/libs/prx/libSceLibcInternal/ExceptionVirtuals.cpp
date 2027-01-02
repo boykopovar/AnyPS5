@@ -22,6 +22,9 @@ using CategoryMessage = GuestLocale::String* (APS5_VABI *)(GuestLocale::String*,
 constexpr std::size_t WhatSlot = 4;
 constexpr std::size_t DoraiseSlot = 5;
 constexpr std::size_t MessageSlot = 5;
+constexpr std::size_t CategoryMessageSlot = 3;
+constexpr std::size_t ConditionSlot = 4;
+using CategoryCondition = LibcException::ErrorCode (APS5_VABI *)(const LibcException::CategoryObject*, int);
 
 template <typename TFunction>
 TFunction Slot(const void* const* table, std::size_t index) {
@@ -38,7 +41,7 @@ extern "C" {
 
 [[noreturn]] void APS5_VABI sceLibcInternalBadAllocDoraise_nid_no_patch(const LibcException::ExceptionObject* self) {
     if (!self) throw std::invalid_argument("exception object is null");
-    _ZSt11_Xbad_allocv_nid_postfix();
+    _ZSt11_Xbad_allocv_nid_no_patch();
 }
 APS5_EXPORT("pS-t9AJblSM", sceLibcInternalBadAllocDoraise_nid_no_patch);
 
@@ -73,6 +76,21 @@ GuestLocale::String* APS5_VABI sceLibcInternalFutureErrorCategoryMessage_nid_no_
     return Slot<CategoryMessage>(_ZTVSt22_Future_error_category_nid_postfix, MessageSlot)(result, self, value);
 }
 APS5_EXPORT("nWfZplDjbxQ", sceLibcInternalFutureErrorCategoryMessage_nid_no_patch);
+
+GuestLocale::String* APS5_VABI _ZNKSt22_System_error_category7messageEi_nid_postfix(GuestLocale::String* result, const LibcException::CategoryObject* self, int value) {
+    const auto* table = static_cast<const void* const*>(_ZSt15system_categoryv_nid_postfix()->vtable);
+    return Slot<CategoryMessage>(table, CategoryMessageSlot)(result, self, value);
+}
+
+LibcException::ErrorCode APS5_VABI _ZNKSt22_System_error_category23default_error_conditionEi_nid_postfix(const LibcException::CategoryObject* self, int value) {
+    const auto* table = static_cast<const void* const*>(_ZSt15system_categoryv_nid_postfix()->vtable);
+    return Slot<CategoryCondition>(table, ConditionSlot)(self, value);
+}
+
+GuestLocale::String* APS5_VABI _ZNKSt24_Iostream_error_category7messageEi_nid_postfix(GuestLocale::String* result, const LibcException::CategoryObject* self, int value) {
+    const auto* table = static_cast<const void* const*>(IostreamCategory_nid_no_patch()->vtable);
+    return Slot<CategoryMessage>(table, CategoryMessageSlot)(result, self, value);
+}
 
 [[noreturn]] void APS5_VABI sceLibcInternalSystemErrorDoraise_nid_no_patch(const LibcException::SystemErrorObject* self) {
     if (!self) throw std::invalid_argument("exception object is null");

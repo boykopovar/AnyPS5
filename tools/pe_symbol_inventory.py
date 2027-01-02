@@ -22,9 +22,20 @@ def main(argv=None):
                  for address, name in zip(addresses, names)]} for start, end, addresses, names in module.code]
     except (OSError, ValueError, struct.error) as error:
         parser.error(str(error))
+    leading_unmapped_ranges = []
+    for section in code:
+        start = section["rva"]
+        end = section["symbols"][0]["rva"] if section["symbols"] else section["end"]
+        if start < end:
+            leading_unmapped_ranges.append({"section_rva": start, "start": start, "end": end, "size": end - start})
+    unmapped_byte_count = sum(section["size"] for section in leading_unmapped_ranges)
     try:
         print(json.dumps({"image_base": module.image_base, "size": module.size, "timestamp": module.timestamp,
-                          "symbol_source": "exports" if module.exported else "coff", "code": code}, ensure_ascii=False, indent=2))
+                          "symbol_source": "exports" if module.exported else "coff",
+                          "leading_unmapped_ranges": leading_unmapped_ranges,
+                          "unmapped_range_count": len(leading_unmapped_ranges),
+                          "unmapped_byte_count": unmapped_byte_count, "code": code},
+                         ensure_ascii=False, indent=2))
         sys.stdout.flush()
     except OSError as exc:
         if not (isinstance(exc, BrokenPipeError) or (sys.platform == "win32" and exc.errno == errno.EINVAL)):

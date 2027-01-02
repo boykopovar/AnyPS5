@@ -25,7 +25,7 @@ struct RestoreQueueErrno {
 
 void* QueueField(void* element, std::size_t offset, const char* function) {
     const auto address = reinterpret_cast<std::uintptr_t>(element);
-    if (offset > std::numeric_limits<std::uintptr_t>::max() - address) NotImplemented_nid_no_patch(function);
+    if (offset > std::numeric_limits<std::uintptr_t>::max() - address) GuestFault_nid_no_patch(function);
     return reinterpret_cast<void*>(address + offset);
 }
 
@@ -40,29 +40,29 @@ class QueueWrite {
 
     static void* CheckedRange(void* destination, std::size_t bytes, const char* function) {
         const auto address = reinterpret_cast<std::uintptr_t>(destination);
-        if (address == 0 || bytes > std::numeric_limits<std::uintptr_t>::max() - address) NotImplemented_nid_no_patch(function);
+        if (address == 0 || bytes > std::numeric_limits<std::uintptr_t>::max() - address) GuestFault_nid_no_patch(function);
         return destination;
     }
 public:
     QueueWrite(void* destination, std::size_t bytes, const char* function)
         : destination(destination), bytes(bytes), function(function), guard(CheckedRange(destination, bytes, function), bytes) {
-        if (!guard.Open()) NotImplemented_nid_no_patch(function);
+        if (!guard.Open()) GuestFault_nid_no_patch(function);
 #if defined(__linux__) && defined(__x86_64__)
         if (faultCopy) {
-            if (!GuestFaultCopy::Copy(destination, destination, bytes)) NotImplemented_nid_no_patch(function);
+            if (!GuestFaultCopy::Copy(destination, destination, bytes)) GuestFault_nid_no_patch(function);
             return;
         }
 #endif
-        if (!GuestWritable_nid_no_patch(destination, bytes)) NotImplemented_nid_no_patch(function);
+        if (!GuestWritable_nid_no_patch(destination, bytes)) GuestFault_nid_no_patch(function);
     }
     void Store(const void* source) const {
 #if defined(__linux__) && defined(__x86_64__)
         if (faultCopy) {
-            if (!GuestFaultCopy::Copy(destination, source, bytes)) NotImplemented_nid_no_patch(function);
+            if (!GuestFaultCopy::Copy(destination, source, bytes)) GuestFault_nid_no_patch(function);
             return;
         }
 #endif
-        if (!GuestCopyOut_nid_no_patch(destination, source, bytes)) NotImplemented_nid_no_patch(function);
+        if (!GuestCopyOut_nid_no_patch(destination, source, bytes)) GuestFault_nid_no_patch(function);
     }
 };
 
@@ -70,10 +70,10 @@ public:
 
 extern "C" void APS5_VABI insque_nid_postfix(void* element, void* pred) {
     const RestoreQueueErrno restore;
-    if (element == nullptr) NotImplemented_nid_no_patch(__func__);
+    if (element == nullptr) GuestFault_nid_no_patch(__func__);
     GuestQueueElement links{};
     if (pred != nullptr) {
-        if (!GuestCopyIn_nid_no_patch(&links.q_forw, pred, sizeof(links.q_forw))) NotImplemented_nid_no_patch(__func__);
+        if (!GuestCopyIn_nid_no_patch(&links.q_forw, pred, sizeof(links.q_forw))) GuestFault_nid_no_patch(__func__);
         links.q_back = static_cast<GuestQueueElement*>(pred);
     }
     const QueueWrite elementWrite(element, sizeof(links), __func__);
@@ -90,7 +90,7 @@ extern "C" void APS5_VABI insque_nid_postfix(void* element, void* pred) {
 extern "C" void APS5_VABI remque_nid_postfix(void* element) {
     const RestoreQueueErrno restore;
     GuestQueueElement links{};
-    if (!GuestCopyIn_nid_no_patch(&links, element, sizeof(links))) NotImplemented_nid_no_patch(__func__);
+    if (!GuestCopyIn_nid_no_patch(&links, element, sizeof(links))) GuestFault_nid_no_patch(__func__);
     std::optional<QueueWrite> nextWrite;
     std::optional<QueueWrite> previousWrite;
     if (links.q_forw != nullptr) nextWrite.emplace(QueueField(links.q_forw, offsetof(GuestQueueElement, q_back), __func__), sizeof(void*), __func__);

@@ -10,7 +10,7 @@ from test_guest_intel_trampolines import elf_bytes_at, elf_loads, guest_fixture,
 GENERIC_STUB = bytes.fromhex(
     "48 89 f8 48 89 f7 48 89 d6 48 89 ca 4d 89 c2 4d 89 c8 "
     "4c 8b 4c 24 08 0f 05 c3")
-NUMBERED_STUB = bytes.fromhex("48 c7 c0 09 00 00 00 49 89 ca 0f 05 c3")
+NUMBERED_STUB = bytes.fromhex("48 c7 c0 14 00 00 00 49 89 ca 0f 05 c3")
 MPROTECT_INLINE = bytes.fromhex(
     "55 48 89 e5 53 50 89 d1 49 89 f0 48 89 fe f6 c1 04 75 31 48 63 d1 "
     "b8 4a 00 00 00 48 89 f7 4c 89 c6 45 31 d2 45 31 c0 45 31 c9 "

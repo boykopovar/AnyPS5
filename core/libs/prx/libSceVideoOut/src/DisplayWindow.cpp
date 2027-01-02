@@ -17,6 +17,7 @@
 #include <thread>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -45,6 +46,11 @@ int initialDisplayIndex() {
     const auto count = SDL_GetNumVideoDisplays();
     require(end != value && *end == '\0' && index >= 0 && index < count, "ANYPS5_DISPLAY_INDEX is not a connected display index");
     return static_cast<int>(index);
+}
+
+bool hostPlacesWindows() {
+    const char* driver = SDL_GetCurrentVideoDriver();
+    return driver != nullptr && std::strcmp(driver, "wayland") == 0;
 }
 
 void applyAppIcon(SDL_Window* window) {
@@ -164,6 +170,8 @@ void DisplayWindow::Destroy() noexcept {
     SDL_DestroyWindow(window);
     window = nullptr;
     shownTitle = {};
+    shaderStatus = nullptr;
+    compilingShaders = false;
     borderless = false;
 }
 
@@ -173,23 +181,33 @@ SDL_Window* DisplayWindow::Handle() const {
 
 void DisplayWindow::ToggleFullscreen() {
     require(window != nullptr && fullscreen != nullptr, "window must exist before toggling fullscreen");
-    if (borderless) leaveBorderless();
-    fullscreen->Toggle();
+    if (borderless && hostPlacesWindows() && hostWindow->IsFullscreen()) {
+        borderless = false;
+    } else {
+        if (borderless) leaveBorderless();
+        fullscreen->Toggle();
+    }
     fullscreen->Refresh(titleReadsHostMouse());
 }
 
 void DisplayWindow::ToggleBorderless() {
     require(window != nullptr && fullscreen != nullptr, "window must exist before toggling borderless");
-    if (borderless) {
+    const bool endedByHost = hostPlacesWindows() && !hostWindow->IsFullscreen();
+    if (borderless && !endedByHost) {
         leaveBorderless();
     } else {
-        if (hostWindow->IsFullscreen()) fullscreen->Toggle();
+        if (hostWindow->IsFullscreen() && !hostPlacesWindows()) fullscreen->Toggle();
         enterBorderless();
     }
     fullscreen->Refresh(titleReadsHostMouse());
 }
 
 void DisplayWindow::enterBorderless() {
+    if (hostPlacesWindows()) {
+        if (!hostWindow->IsFullscreen()) fullscreen->Toggle();
+        borderless = true;
+        return;
+    }
     const auto displayIndex = SDL_GetWindowDisplayIndex(window);
     require(displayIndex >= 0, SDL_GetError());
     SDL_Rect bounds{};
@@ -210,6 +228,11 @@ void DisplayWindow::enterBorderless() {
 }
 
 void DisplayWindow::leaveBorderless() {
+    if (hostPlacesWindows()) {
+        if (hostWindow->IsFullscreen()) fullscreen->Toggle();
+        borderless = false;
+        return;
+    }
     SDL_SetWindowBordered(window, SDL_TRUE);
     if (windowedRect.width > 0 && windowedRect.height > 0) {
         SDL_SetWindowSize(window, windowedRect.width, windowedRect.height);
@@ -333,27 +356,31 @@ void Beat() noexcept {
 
 }
 
-void DisplayWindow::UpdateTitle() {
+void DisplayWindow::UpdateTitle(WindowTitleUpdate::Clock::time_point now) {
     require(window != nullptr, "window must exist before updating title");
     frame_watchdog::Beat();
     frameNum++;
-    if (titleUpdate.Flip(frameNum, WindowTitleUpdate::Clock::now())) pushTitle();
+    if (titleUpdate.Flip(frameNum, now)) pushTitle();
     if (fullscreen) fullscreen->Refresh(titleReadsHostMouse());
     if (auto* telemetry = VideoOutTelemetry::Instance(); telemetry != nullptr && VideoOutTelemetry::SamplePresent(frameNum)) telemetry->EmitPresent(frameNum, titleUpdate.Fps());
 }
 
-void DisplayWindow::RefreshTitle() {
-    if (window != nullptr && titleUpdate.Refresh(WindowTitleUpdate::Clock::now())) pushTitle();
+void DisplayWindow::RefreshTitle(WindowTitleUpdate::Clock::time_point now) {
+    if (window != nullptr && titleUpdate.Refresh(now)) pushTitle();
 }
 
 void DisplayWindow::pushTitle() {
     static const AppTitle title = GetAppTitle_nid_postfix();
+    if (shaderStatus != nullptr && titleUpdate.FpsUpdated()) {
+        bool pending;
+        if (shaderStatus(pending)) compilingShaders = pending;
+    }
     WindowTitleUpdate::Pipelines pipelines;
     AgcDriverPipelineBuildProgress_nid_no_patch(&pipelines.building, &pipelines.built, &pipelines.replayDone, &pipelines.replayTotal);
     char suffix[96];
     WindowTitleUpdate::FormatPipelineSuffix(pipelines, suffix, sizeof(suffix));
     std::array<char, 256> text{};
-    std::snprintf(text.data(), text.size(), "%s | FPS: %.2f (%llu)%s", title.value, titleUpdate.Fps(), static_cast<unsigned long long>(frameNum), suffix);
+    std::snprintf(text.data(), text.size(), "%s | FPS: %.2f (%llu)%s%s", title.value, titleUpdate.Fps(), static_cast<unsigned long long>(frameNum), suffix, compilingShaders ? " | Compiling shaders" : "");
     if (text == shownTitle) return;
     shownTitle = text;
     SDL_SetWindowTitle(window, text.data());
