@@ -234,7 +234,10 @@ int Open(GuestStreamRec* stream, GuestStreamRec* source, TOpen open, const char*
         WriteSourcePos(source, state->input.pos);
         return error;
     }
-    if (aliased ? error == FT_Err_Ok : Overlaps(stream, source)) NotImplemented_nid_no_patch(function);
+    if (aliased ? error == FT_Err_Ok : Overlaps(stream, source)) {
+        if (output.close) output.close(&output);
+        NotImplemented_nid_no_patch(function);
+    }
     if (aliased) {
         state->output = state->input;
     } else {
