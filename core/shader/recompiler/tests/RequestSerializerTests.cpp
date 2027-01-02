@@ -2348,6 +2348,67 @@ void VerifyGraphicsFieldsTarget() {
     Require(listed == GraphicsFieldsTargetFlags.size());
 }
 
+struct AnyField {
+    template<typename TField>
+    operator TField() const;
+};
+
+template<typename TStruct, std::size_t... Index>
+constexpr bool BracedWith(std::index_sequence<Index...>) {
+    return requires { TStruct{(static_cast<void>(Index), AnyField{})...}; };
+}
+
+template<typename TStruct, std::size_t Count = 0>
+constexpr std::size_t FieldCount() {
+    if constexpr (BracedWith<TStruct>(std::make_index_sequence<Count + 1>{})) {
+        return FieldCount<TStruct, Count + 1>();
+    } else {
+        return Count;
+    }
+}
+
+void VerifyEveryTargetField() {
+    using namespace ShaderRecompiler;
+    static constexpr std::array<std::uint32_t, 1> capabilities{61u};
+    static constexpr std::array<std::string_view, 1> extensions{"SPV_KHR_storage_buffer_storage_class"};
+    using Change = void (*)(SpirvTarget& target);
+    constexpr auto changes = std::to_array<std::pair<std::string_view, Change>>({
+        {"vulkanVersion", [](SpirvTarget& target) { target.vulkanVersion += 7u; }},
+        {"spirvVersion", [](SpirvTarget& target) { target.spirvVersion += 7u; }},
+        {"subgroupSize", [](SpirvTarget& target) { target.subgroupSize += 7u; }},
+        {"bdaAbiVersion", [](SpirvTarget& target) { target.bdaAbiVersion += 7u; }},
+        {"maxWorkgroupInvocations", [](SpirvTarget& target) { target.maxWorkgroupInvocations += 7u; }},
+        {"maxWorkgroupSharedMemoryBytes", [](SpirvTarget& target) { target.maxWorkgroupSharedMemoryBytes += 7u; }},
+        {"srgbDecodeFormats", [](SpirvTarget& target) { target.srgbDecodeFormats += 7u; }},
+        {"maxImageArrayLayers", [](SpirvTarget& target) { target.maxImageArrayLayers += 7u; }},
+        {"registrationWordLimit", [](SpirvTarget& target) { target.registrationWordLimit += 7u; }},
+        {"pixelFunctionStorageDwords", [](SpirvTarget& target) { target.pixelFunctionStorageDwords += 7u; }},
+        {"supportedCapabilities", [](SpirvTarget& target) { target.supportedCapabilities = capabilities; }},
+        {"supportedExtensions", [](SpirvTarget& target) { target.supportedExtensions = extensions; }},
+        {"maxWorkgroupSize", [](SpirvTarget& target) { target.maxWorkgroupSize[2] += 7u; }},
+        {"mesh", [](SpirvTarget& target) { target.mesh.emplace().maxOutputVertices = 7u; }},
+        {"tessellation", [](SpirvTarget& target) { target.tessellation.emplace().maxPatchSize = 7u; }},
+        {"storageReadFormats", [](SpirvTarget& target) { target.storageReadFormats[1] = 1ull << 40u; }},
+        {"texelOffsetLimits", [](SpirvTarget& target) { target.texelOffsetLimits.minSample = -7; }}});
+    constexpr std::size_t digestFields = 2u;
+    constexpr std::size_t switchedFields = 1u;
+    static_assert(FieldCount<SpirvTarget>() == SpirvTargetBools.size() + changes.size() + digestFields + switchedFields, "SpirvTarget changed: list the field here and write it in the request text");
+    const auto unchanged = RequestSerializer{}.Serialize({});
+    std::string lost;
+    const auto verify = [&](std::string_view name, const auto& change) {
+        RecompileRequest request{};
+        change(request.target);
+        const auto text = RequestSerializer{}.Serialize(request);
+        if (text == unchanged || RequestSerializer{}.Serialize(RequestSerializer{}.Deserialize(text).request) != text) lost += " " + std::string(name);
+    };
+    for (const auto& [name, member] : SpirvTargetBools) {
+        if (member != &SpirvTarget::featureDigestSealed) verify(name, [member = member](SpirvTarget& target) { target.*member = !(target.*member); });
+    }
+    for (const auto& [name, change] : changes) verify(name, change);
+    if (PipelineSpecialization::RuntimeDescriptorFields(true)) verify("descriptorLimits", [](SpirvTarget& target) { target.descriptorLimits.emplace().stageResources = 7u; });
+    if (!lost.empty()) throw std::runtime_error("the request text loses these fields of SpirvTarget:" + lost);
+}
+
 std::vector<std::uint8_t> FieldListBytes(bool graphics, std::uint32_t mode, bool selectors, const std::vector<std::pair<std::uint32_t, std::string>>& fields) {
     std::string bytes;
     ShaderRecompiler::RequestWriter writer(bytes);
@@ -2548,6 +2609,7 @@ int main(int argc, char** argv) {
     VerifyLaneOrderedLdsAtomicsField();
     if (argc == 2 && std::string_view(argv[1]) == "--layouts") return 0;
     VerifyGraphicsFieldsTarget();
+    VerifyEveryTargetField();
     VerifyVersion74Tessellation();
     VerifyLiftedOffsets();
     VerifyLiftedOffsetsWithSplitState();

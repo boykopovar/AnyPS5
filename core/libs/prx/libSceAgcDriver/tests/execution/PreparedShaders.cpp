@@ -424,8 +424,6 @@ void RequestDumpCap() {
     Require(left(hashed(2, binding, "81985529216486895", " stage=4 resource=1"), "shader 0x2 stage 1: " + binding + "81985529216486895 stage=4 resource=1"), "reasons that differ in a decimal hash did not share the cap, or the hash was not printed");
     Require(kept(hashed(3, binding, "81985529216486895", " stage=4 resource=2")), "another reason with a hash shared a cap");
     Require(kept(hashed(1, "layout known_hash=", "11", " differs")) && kept(hashed(2, "layout known_hash=", "22", " differs")), "a word that only ends in hash= was taken for a shader hash");
-    const std::string replayHeader = "replay\nRecompileRequest (without SpirvTarget::runtimeBufferDescriptors, which it does not record: a replay compiles specialized buffers):\nQUJD";
-    Require(left(CapRequestDump(1, replayHeader, 0), "replay"), "a request dump under the longer header was not capped");
     const std::string plain = "shader 0x1 stage 1: " + std::string(4096, 'r') + "\nsecond line at pc=0x10";
     Require(CapRequestDump(1, plain, 0) == plain, "a long reason without a request dump was changed");
     for (const int limit : {-1, -5}) {
