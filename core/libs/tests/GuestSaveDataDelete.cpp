@@ -209,6 +209,20 @@ int main(int, char** argv) {
         Check(Delete("half", sizeof("half")) == 0, "the kept save is deleted once its transaction folder can be made");
         CheckDeleted(work, files, " once its transaction folder can be made");
     }
+    for (const char* slot : {"slot", "slot.param"}) {
+        SceSaveDataDirName name{};
+        std::snprintf(name.data, sizeof(name.data), "%s", slot);
+        SaveDataMount3 mount{};
+        mount.dir_name = &name;
+        mount.mount_mode = 2 | 4;
+        SaveDataMountResult result{};
+        Check(sceSaveDataMount3(&mount, &result) == 0, std::string("create save ") + slot);
+        Check(sceSaveDataUmount2(0, &result.mount_point) == 0, std::string("unmount save ") + slot);
+    }
+    Check(Delete("slot", sizeof("slot")) == static_cast<int>(0x809F000Bu), "a sibling save at the parameter path blocks metadata removal");
+    Check(!std::filesystem::exists(work / "_sd" / "slot"), "the requested save is gone");
+    Check(std::filesystem::is_directory(work / "_sd" / "slot.param"), "the empty sibling save survives");
+    Check(Delete("slot.param", sizeof("slot.param")) == 0, "the sibling save can be deleted by name");
 #ifdef _WIN32
     {
         const auto files = WriteSaveWithBackup(work);

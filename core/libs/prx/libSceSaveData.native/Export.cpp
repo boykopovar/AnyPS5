@@ -1577,11 +1577,13 @@ static int deleteSave(const SaveDataDelete* del, std::string* traceDir) {
         if (path_is_directory(path)) {
             remove_whole_directory(path);
         }
-        std::error_code ec;
-        std::filesystem::remove(param_path(path), ec);
-        if (ec) return SAVE_DATA_ERROR_INTERNAL;
-        std::filesystem::remove(blocks_path(path), ec);
-        if (ec) return SAVE_DATA_ERROR_INTERNAL;
+        for (const auto& sidecar : {param_path(path), blocks_path(path)}) {
+            const auto status = std::filesystem::symlink_status(sidecar, error);
+            if (status.type() == std::filesystem::file_type::not_found) continue;
+            if (error || std::filesystem::is_directory(status)) return SAVE_DATA_ERROR_INTERNAL;
+            std::filesystem::remove(sidecar, error);
+            if (error) return SAVE_DATA_ERROR_INTERNAL;
+        }
         for (const char* root : {BACKUP_STAGING_DIR, BACKUP_OLD_DIR, BACKUP_DIR}) {
             remove_backup_copy("backup.delete", backup_entry(root, dirName));
         }
