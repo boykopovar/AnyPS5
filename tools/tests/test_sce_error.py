@@ -5,7 +5,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -404,6 +404,33 @@ class SceErrorScanAndCliTests(unittest.TestCase):
         self.assertEqual([row["facility"] for row in rows], ["0x0AA", "0x0BB"])
         self.assertEqual(rows[0]["libraries"], ["libSceAlpha"])
         self.assertEqual(rows[0]["unique_codes"], 3)
+
+    def test_cli_groups_explicit_log_codes_without_echoing_log_text(self):
+        stream = ("failure text contains 0x80020016 and 0x80AA0001\n"
+                  "again 0x80020016 with 0x80BB0010\n"
+                  "third report 0x80BB0010 and embedded 0x80020016suffix\n")
+        output = io.StringIO()
+        with patch.object(sce_error.sys, "stdin", io.StringIO(stream)), redirect_stdout(output):
+            code = sce_error.main(["--root", str(self.root), "--log-stream", "--json"])
+        self.assertEqual(code, 0)
+        result = json.loads(output.getvalue())
+        by_code = {item["code"]: item for item in result}
+        self.assertEqual(by_code["0x80020016"]["count"], 2)
+        self.assertEqual(by_code["0x80020016"]["first_line"], 1)
+        self.assertEqual(by_code["0x80BB0010"]["count"], 2)
+        self.assertEqual(by_code["0x80BB0010"]["first_line"], 2)
+        self.assertEqual(by_code["0x80AA0001"]["definitions"][0]["name"], "SCE_ALPHA_ERROR_INVALID")
+        self.assertNotIn("failure text", output.getvalue())
+
+    def test_log_stream_rejects_other_inventory_modes_and_queries(self):
+        for args in (("--conflicts",), ("--facilities",), ("0x80020016",)):
+            with self.subTest(args=args):
+                errors = io.StringIO()
+                with patch.object(sce_error.sys, "stdin", io.StringIO("")), redirect_stderr(errors), \
+                        self.assertRaises(SystemExit) as raised:
+                    sce_error.main(["--root", str(self.root), "--log-stream", *args])
+                self.assertEqual(raised.exception.code, 2)
+                self.assertIn("--log-stream", errors.getvalue())
 
     def test_cli_conflicts_detects_name_and_same_library_code_conflicts(self):
         report = json.loads(self.run_cli("--conflicts", "--json"))

@@ -39,6 +39,7 @@ SIGNED_DECL = re.compile(
 ERROR_NAME_TOKEN = re.compile(
     r"(?:^|_)ERR(?:OR|NO)?(?:_|$)|(?:^|[a-z0-9])Err(?:or|no)?(?:[A-Z0-9_]|$)"
 )
+LOG_ERROR_CODE = re.compile(r"(?<![A-Za-z0-9_])0[xX]8[0-9A-Fa-f]{7}(?![A-Za-z0-9_])")
 
 
 @dataclass(frozen=True)
@@ -301,6 +302,36 @@ def query_name(definitions, pattern, *, exact=False):
     }
 
 
+def scan_log_stream(lines, definitions):
+    counts = {}
+    for line_number, line in enumerate(lines, 1):
+        for match in LOG_ERROR_CODE.finditer(line):
+            code = int(match.group(0), 16)
+            entry = counts.setdefault(code, {"count": 0, "first_line": line_number})
+            entry["count"] += 1
+    results = []
+    for code, occurrence in counts.items():
+        results.append({"code": f"0x{code:08X}", **occurrence,
+                        "definitions": [item.to_dict() for item in definitions if item.code == code]})
+    return sorted(results, key=lambda item: (-item["count"], item["first_line"], item["code"]))
+
+
+def render_log_stream(results):
+    if not results:
+        return "No explicit SCE error codes found in the log stream."
+    lines = [f"Found {sum(item['count'] for item in results)} SCE error code occurrences across "
+             f"{len(results)} distinct codes:"]
+    for item in results:
+        lines.append(f"  {item['code']}  {item['count']} occurrence(s)  first line {item['first_line']}")
+        if item["definitions"]:
+            for definition in item["definitions"]:
+                lines.append(f"    {definition['name']}  [{definition['library']}]  "
+                             f"{definition['path']}:{definition['line']}")
+        else:
+            lines.append("    No repository definition found.")
+    return "\n".join(lines)
+
+
 def render_code_result(result):
     decoded = result["decoded"]
     lines = [
@@ -428,6 +459,8 @@ def main(argv=None):
     parser.add_argument("--facility", help="filter by hex facility or prefix (0x002, 0x8002), or a full hex or decimal code")
     parser.add_argument("--facilities", action="store_true", help="list all discovered error facilities")
     parser.add_argument("--conflicts", action="store_true", help="report conflicting names or same-library code aliases")
+    parser.add_argument("--log-stream", action="store_true",
+                        help="read stdin, group explicit SCE error codes and report counts and definitions")
     parser.add_argument("--root", type=Path, default=PRX_DIR, help="PRX directory to scan (default: core/libs/prx)")
     parser.add_argument("--json", action="store_true", help="emit machine-readable JSON")
     parser.add_argument("--exact-name", action="store_true", help="match name queries exactly and case-sensitively; write hex codes with 0x")
@@ -448,12 +481,24 @@ def main(argv=None):
 
     if not args.root.is_dir():
         parser.error(f"scan root must be an existing directory: {args.root}")
+    if args.log_stream and args.queries:
+        parser.error("--log-stream cannot be combined with positional queries")
+    if args.log_stream and (args.facilities or args.conflicts):
+        parser.error("--log-stream cannot be combined with --facilities or --conflicts")
     repo_root = ROOT if args.root.resolve() == PRX_DIR.resolve() else args.root
     definitions = filter_definitions(
         scan_definitions(args.root, repo_root),
         library=args.library,
         facility=facility_filter,
     )
+
+    if args.log_stream:
+        results = scan_log_stream(sys.stdin, definitions)
+        if args.json:
+            write_stdout(json.dumps(results, indent=2) + "\n")
+        else:
+            write_stdout(render_log_stream(results) + "\n")
+        return 0
 
     if args.facilities:
         rows = build_facilities(definitions)
