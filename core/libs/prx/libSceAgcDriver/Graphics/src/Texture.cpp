@@ -3624,10 +3624,7 @@ bool StorageTexture::refresh(std::uint32_t firstLayer, std::uint32_t lastLayer, 
                     return refresh(firstLayer, lastLayer, false);
                 }
                 if (!aliasTracked || !alias->layerPending[theirs] || aliasStamped[unit] != 0 || alias->layerGeneration[theirs] == 0 || layerPending[unit]) continue;
-                if (sameBorrow && borrowedUnits[unit] && borrowedRecorded[unit] == alias->layerRecorded[theirs]) {
-                    alias->lent = true;
-                    continue;
-                }
+                if (sameBorrow && !changed[unit] && borrowedUnits[unit] && borrowedRecorded[unit] == alias->layerRecorded[theirs]) continue;
                 borrowed[unit] = true;
                 anyBorrowed = true;
                 changed[unit] = false;
@@ -6351,7 +6348,8 @@ void StorageTexture::markLayersPending(std::uint32_t first, std::uint32_t count,
     }
     ++version;
     if (const auto format = ResolveTextureFormat(descriptor.format); format == VK_FORMAT_R8_UINT || format == VK_FORMAT_R8_UNORM) eightBitWrites().fetch_add(1, std::memory_order_release);
-    const bool wasLent = std::exchange(lent, false);
+    const bool wasLent = !lentUnits.empty() && lentUnits.AnyIn(first, count);
+    if (wasLent) lentUnits.SetRange(first, count, false);
     if (dirty) {
         if (wasLent || newUnits || resolvedRewritten) BumpPendingSerial();
         return;
@@ -10047,11 +10045,12 @@ std::uint64_t StorageTexture::borrowUnits(StorageTexture& source, const std::vec
             borrowedFrom = source.weak_from_this();
             borrowedShift = shift;
         }
-        source.lent = true;
+        if (source.lentUnits.empty()) source.lentUnits.assign(source.trackedLayers, false);
         for (std::uint32_t unit = 0; unit < trackedLayers; ++unit) {
             if (!units[unit]) continue;
             borrowedUnits[unit] = true;
             borrowedRecorded[unit] = source.layerRecorded[unit - shift];
+            source.lentUnits[unit - shift] = true;
         }
     };
     if (regions.empty()) {

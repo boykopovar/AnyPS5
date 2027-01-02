@@ -998,6 +998,13 @@ void SharedPendingLentImage(AgcDriver::VulkanDevice& device, std::uint8_t* texel
     tall->MarkUnitsWritten({true, false, false});
     Require(StorageTexture::PendingSerial() != serial, "a write into results that another image took over did not move the pending serial");
     Require(small->OlderThanPending(surface, LayerBytes) && !small->OlderThanPending(surface + LayerBytes, LayerBytes), "the wrong block of the small image counts as older");
+    Require(image(2u * Side) == small, "the small image was replaced after the tall image's second write");
+    tall->MarkUnitsWritten({false, false, true});
+    const auto beside = StorageTexture::PendingSerial();
+    tall->MarkUnitsWritten({false, true, false});
+    Require(StorageTexture::PendingSerial() != beside, "a write beside the results that another image took over hid the next write into them");
+    small->ForgetUpload();
+    Require(image(2u * Side) == small && !small->OlderThanPending(surface, 2u * LayerBytes), "an upload of guest memory replaced results taken from the tall image");
     StorageTexture::FlushPending(surface, SurfaceBytes, nullptr, "test");
     device.WaitIdle();
     AgcDriver::Graphics::ClearCachedTextures(device.Device());

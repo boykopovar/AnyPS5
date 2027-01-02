@@ -1106,7 +1106,7 @@ private:
     // Units of this image were borrowed since it was last written: the borrower's proofs
     // (the resource cache's serial memo) hold only while this image's version does, so the next
     // write here bumps the pending serial although the image was pending already.
-    bool lent = false;
+    UnitFlags lentUnits;
     VkImage image = VK_NULL_HANDLE;
     ImageAllocation imageAllocation;
     VkDeviceSize memoryBytes = 0;
