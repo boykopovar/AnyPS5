@@ -531,6 +531,19 @@ int main(int argc, char** argv) {
         ChunkedInput();
         SourceExamples();
         Api();
+        auto* query = Open(1);
+        std::int32_t error = 0;
+        ubrk_setText(query, u"abc", 3, &error);
+        Equal(ubrk_next(query), 3, "word boundary");
+        Equal(ubrk_getRuleStatusVec_nid_postfix(query, nullptr, 0, &error), 1, "status preflight");
+        Equal(error, 15, "preflight overflow");
+        error = 0;
+        std::int32_t values[] = {-1, -1};
+        Equal(ubrk_getRuleStatusVec_nid_postfix(query, values, 1, &error), 1, "status count");
+        Equal(values[0], ubrk_getRuleStatus(query), "last status");
+        Equal(values[1], -1, "status guard");
+        for (auto type : {0, 1}) Expect(ubrk_getLocaleByType_nid_postfix(query, type, &error) && error <= 0, "locale");
+        ubrk_close(query);
         GuestDefault();
     }
 }
