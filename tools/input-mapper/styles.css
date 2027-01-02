@@ -90,6 +90,7 @@ input::placeholder { color: #b6b9c4; }
 .dropdown-trigger { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 44px; padding: 10px 13px; font-size: 13px; text-align: start; border-radius: 9px; background: #0e131e66; }
 .dropdown-trigger::after { content: ''; width: 6px; height: 6px; flex-shrink: 0; border-right: 1.5px solid #a7b2c5; border-bottom: 1.5px solid #a7b2c5; transform: rotate(45deg); margin-inline-start: auto; margin-top: -4px; }
 .dropdown-value { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.binding > .dropdown:first-child .dropdown-value { white-space: normal; }
 .dropdown-trigger[aria-expanded="true"] { background: #27344999; border-color: #677c9a; }
 .binding button { font-size: 12px; padding: 8px 11px; }
 .chord-picker { min-width: 0; border: 1px solid var(--line); border-radius: 9px; background: #0e131e66; font-size: 13px; }
