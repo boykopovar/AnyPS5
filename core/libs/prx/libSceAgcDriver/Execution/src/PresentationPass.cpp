@@ -258,6 +258,7 @@ const PresentationPass::Target& PresentationPass::target(VkFormat format, VkImag
         pipelineInfo.pDynamicState = &dynamic;
         pipelineInfo.layout = pipelineLayout;
         pipelineInfo.renderPass = created.renderPass;
+        const auto pipelineCacheLock = context.LockPipelineCacheForUse();
         Graphics::Check(context.Function<PFN_vkCreateGraphicsPipelines>("vkCreateGraphicsPipelines")(context.device, context.pipelineCache, 1, &pipelineInfo, nullptr, &created.pipeline), "vkCreateGraphicsPipelines presentation pass");
     } catch (...) {
         if (created.renderPass) context.Function<PFN_vkDestroyRenderPass>("vkDestroyRenderPass")(context.device, created.renderPass, nullptr);

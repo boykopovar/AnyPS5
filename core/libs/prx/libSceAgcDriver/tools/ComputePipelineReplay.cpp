@@ -4,11 +4,19 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string_view>
+#include <vector>
+#ifdef _WIN32
+#include <windows.h>
+#include <shellapi.h>
+#endif
 
 namespace {
+
+constexpr std::size_t MaxImportedCacheBytes = std::size_t{4} << 30u;
 
 struct Options {
     std::filesystem::path source;
@@ -18,15 +26,24 @@ struct Options {
     std::filesystem::path fixtureDirectory;
     bool fixture = false;
     bool inspect = false;
+    bool validateSpirv = true;
+    bool exactSpecialization = false;
+    bool captureDevice = false;
 };
 
-Options Parse(int argc, char** argv) {
+std::string OptionText(const std::filesystem::path& argument) {
+    std::string text;
+    for (const auto unit : argument.native()) text.push_back(static_cast<unsigned>(unit) < 0x80u ? static_cast<char>(unit) : '\x7f');
+    return text;
+}
+
+Options Parse(std::span<const std::filesystem::path> arguments) {
     Options result;
-    for (int index = 1; index < argc; ++index) {
-        const std::string_view argument(argv[index]);
+    for (std::size_t index = 1; index < arguments.size(); ++index) {
+        const auto argument = OptionText(arguments[index]);
         const auto value = [&](std::filesystem::path& destination) {
-            if (!destination.empty() || ++index == argc || *argv[index] == '\0') throw std::runtime_error("missing or repeated option: " + std::string(argument));
-            destination = argv[index];
+            if (!destination.empty() || ++index == arguments.size() || arguments[index].empty()) throw std::runtime_error("missing or repeated option: " + argument);
+            destination = arguments[index];
         };
         if (argument == "--cache-in") value(result.cacheIn);
         else if (argument == "--cache-out") value(result.cacheOut);
@@ -34,12 +51,15 @@ Options Parse(int argc, char** argv) {
         else if (argument == "--write-fixture") value(result.fixtureDirectory);
         else if (argument == "--fixture" && !result.fixture) result.fixture = true;
         else if (argument == "--inspect" && !result.inspect) result.inspect = true;
-        else if (argument.starts_with("--") || !result.source.empty()) throw std::runtime_error("unknown or repeated argument: " + std::string(argument));
-        else result.source = argument;
+        else if (argument == "--no-validate" && result.validateSpirv) result.validateSpirv = false;
+        else if (argument == "--exact-specialization" && !result.exactSpecialization) result.exactSpecialization = true;
+        else if (argument == "--capture-device" && !result.captureDevice) result.captureDevice = true;
+        else if (argument.starts_with("--") || !result.source.empty()) throw std::runtime_error("unknown or repeated argument: " + argument);
+        else result.source = arguments[index];
     }
     const auto sources = static_cast<int>(!result.source.empty()) + static_cast<int>(result.fixture) + static_cast<int>(!result.fixtureDirectory.empty());
     if (sources != 1) throw std::runtime_error("select a capture file, --fixture, or --write-fixture DIRECTORY");
-    if (!result.fixtureDirectory.empty() && (!result.cacheIn.empty() || !result.cacheOut.empty() || !result.output.empty() || result.inspect)) throw std::runtime_error("--write-fixture cannot be combined with replay options");
+    if (!result.fixtureDirectory.empty() && (!result.cacheIn.empty() || !result.cacheOut.empty() || !result.output.empty() || result.inspect || !result.validateSpirv || result.exactSpecialization || result.captureDevice)) throw std::runtime_error("--write-fixture cannot be combined with replay options");
     for (const auto& path : {result.cacheOut, result.output}) {
         if (!path.empty() && std::filesystem::exists(path)) throw std::runtime_error("output already exists: " + path.string());
     }
@@ -47,10 +67,22 @@ Options Parse(int argc, char** argv) {
     return result;
 }
 
+void SelectCaptureDevice(const std::string& deviceName) {
+    for (const char* name : {"ANYPS5_GPU", "ANYPS5_GPU_INDEX"}) {
+        const char* value = std::getenv(name);
+        if (value != nullptr && *value != '\0') return;
+    }
+#ifdef _WIN32
+    if (_putenv_s("ANYPS5_GPU", deviceName.c_str()) != 0) throw std::runtime_error("cannot select the capture's device " + deviceName);
+#else
+    if (setenv("ANYPS5_GPU", deviceName.c_str(), 1) != 0) throw std::runtime_error("cannot select the capture's device " + deviceName);
+#endif
+}
+
 std::vector<std::byte> ReadCache(const std::filesystem::path& path) {
     if (path.empty()) return {};
     const auto bytes = std::filesystem::file_size(path);
-    if (bytes == 0 || bytes > 64u * 1024u * 1024u) throw std::runtime_error("imported pipeline cache must contain 1 byte to 64 MiB");
+    if (bytes == 0 || bytes > MaxImportedCacheBytes) throw std::runtime_error("imported pipeline cache must contain 1 byte to 4 GiB");
     std::vector<std::byte> result(static_cast<std::size_t>(bytes));
     std::ifstream input(path, std::ios::binary);
     input.read(reinterpret_cast<char*>(result.data()), static_cast<std::streamsize>(result.size()));
@@ -131,15 +163,28 @@ std::string Report(const Options& options, const AgcDriver::ComputePipelineCaptu
 }
 
 int main(int argc, char** argv) {
-    if (argc == 2 && std::string_view(argv[1]) == "--help") {
-        std::cout << "agc_compute_pipeline_replay CAPTURE|--fixture [--cache-in FILE] [--cache-out FILE] [--output FILE] [--inspect]\n"
+#ifdef _WIN32
+    int wideCount = 0;
+    wchar_t** wide = CommandLineToArgvW(GetCommandLineW(), &wideCount);
+    if (wide == nullptr) {
+        std::cerr << "compute pipeline replay: cannot read the command line\n";
+        return 1;
+    }
+    const std::vector<std::filesystem::path> arguments(wide, wide + wideCount);
+    LocalFree(wide);
+#else
+    const std::vector<std::filesystem::path> arguments(argv, argv + argc);
+#endif
+    if (arguments.size() == 2 && OptionText(arguments[1]) == "--help") {
+        std::cout << "agc_compute_pipeline_replay CAPTURE|--fixture [--cache-in FILE] [--cache-out FILE] [--output FILE] [--inspect] [--no-validate] [--exact-specialization] [--capture-device]\n"
                      "agc_compute_pipeline_replay --write-fixture DIRECTORY\n"
                      "--inspect requires APS5_PIPELINE_STATS=1, prints executable counters to stderr and omits benchmark timings.\n"
+                     "--capture-device compiles on the device the capture names unless ANYPS5_GPU or ANYPS5_GPU_INDEX selects one, and fails on any other device.\n"
                      "Compiles one compute pipeline without dispatch. Fresh application cache does not clear driver caches.\n";
         return 0;
     }
     try {
-        const auto options = Parse(argc, argv);
+        const auto options = Parse(arguments);
         if (!options.fixtureDirectory.empty()) {
             std::cout << AgcDriver::ComputePipelineFixture().Write(options.fixtureDirectory).string() << '\n';
             return 0;
@@ -151,12 +196,14 @@ int main(int argc, char** argv) {
         const auto capture = options.fixture ? AgcDriver::ComputePipelineFixture() : AgcDriver::ComputePipelineCapture::Read(options.source);
         if (!options.inspect && (capture.flags & VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR) != 0) throw std::runtime_error("capture requests pipeline statistics; capture again with APS5_PIPELINE_STATS disabled");
         const auto cache = ReadCache(options.cacheIn);
+        if (options.captureDevice) SelectCaptureDevice(capture.deviceName);
         AgcDriver::VulkanDevice device(AgcDriver::VulkanDevice::CompileOnly{});
+        if (options.captureDevice && !device.MatchesCaptureDevice(capture)) throw std::runtime_error("the capture was made on " + capture.deviceName + ", but the selected device is " + device.DeviceName());
         const auto replay = [&] {
-            if (!options.inspect) return device.ReplayComputePipeline(capture, cache);
+            if (!options.inspect) return device.ReplayComputePipeline(capture, cache, options.validateSpirv, !options.cacheOut.empty(), options.exactSpecialization);
             auto inspection = capture;
             inspection.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
-            return device.ReplayComputePipeline(inspection, cache);
+            return device.ReplayComputePipeline(inspection, cache, options.validateSpirv, !options.cacheOut.empty(), options.exactSpecialization);
         }();
         if (!options.cacheOut.empty()) WriteBytes(options.cacheOut, replay.cache);
         const auto report = Report(options, capture, replay);
