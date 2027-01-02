@@ -210,6 +210,8 @@ struct Instance {
     std::uint32_t pcmSampleRate = 0;
     bool pcmResampled = false;
     SwrContext* srcSwr = nullptr;
+    std::vector<std::uint8_t> srcPending;
+    bool srcDrained = false;
     std::uint32_t srcChannels = 0;
     std::uint32_t srcMode = 0;
     std::uint32_t srcInputRate = 0;
@@ -1957,6 +1959,8 @@ AVSampleFormat SrcSampleFormat(std::uint32_t encoding) {
 }
 
 bool OpenSrc(Instance& instance) {
+    instance.srcPending.clear();
+    instance.srcDrained = false;
     if (instance.srcSwr) swr_free(&instance.srcSwr);
     if (instance.srcChannels == 0 || instance.srcChannels > 8 || instance.srcInputRate == 0 || instance.srcOutputRate == 0) return false;
     const AVSampleFormat format = SrcSampleFormat(PcmEncoding(instance));
@@ -2017,20 +2021,26 @@ void RunSrc(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, c
     if (outCapacity > 0) {
         std::vector<std::uint8_t> inBuf(inFrames * frameBytes);
         if (!inBuf.empty()) input.Copy(0, inBuf.data(), inBuf.size());
-        std::vector<std::uint8_t> outBuf(outCapacity * frameBytes);
-        std::uint8_t* outPtr = outBuf.data();
+        const bool flush = job.inputCount == 0;
+        const auto pending = instance.srcPending.size() / frameBytes;
+        const auto capacity = flush ? outCapacity + 1 : outCapacity;
+        std::vector<std::uint8_t> outBuf(capacity * frameBytes);
+        std::copy(instance.srcPending.begin(), instance.srcPending.end(), outBuf.begin());
+        std::uint8_t* outPtr = outBuf.data() + pending * frameBytes;
         const std::uint8_t empty = 0;
         const std::uint8_t* inPtr = inBuf.empty() ? &empty : inBuf.data();
-        const int converted = swr_convert(instance.srcSwr, &outPtr, static_cast<int>(outCapacity), job.inputCount == 0 ? nullptr : &inPtr, static_cast<int>(inFrames));
+        const int converted = swr_convert(instance.srcSwr, &outPtr, static_cast<int>(capacity - pending), flush ? nullptr : &inPtr, static_cast<int>(inFrames));
         if (converted < 0) {
             result |= AJM_RESULT_CODEC_ERROR;
         } else {
             consumed = inFrames * frameBytes;
-            if (converted > 0) {
-                pcmOutputs.Emit(outBuf.data(), static_cast<std::size_t>(converted) * frameBytes);
-                pcmOutputs.Flush();
-                instance.totalDecodedSamples += static_cast<std::uint64_t>(converted);
-            }
+            const auto available = pending + static_cast<std::size_t>(converted);
+            const auto produced = std::min(available, outCapacity);
+            instance.srcPending.assign(outBuf.data() + produced * frameBytes, outBuf.data() + available * frameBytes);
+            instance.srcDrained = flush && instance.srcPending.empty();
+            pcmOutputs.Emit(outBuf.data(), produced * frameBytes);
+            pcmOutputs.Flush();
+            instance.totalDecodedSamples += produced;
         }
     } else if (inFrames > 0) {
         result |= AJM_RESULT_NOT_ENOUGH_ROOM;
@@ -2266,9 +2276,10 @@ void Control(Instance& instance, const JobHeader& job, const AjmBuffer* inputs) 
 
 std::size_t HeldSamples(const Instance& instance) {
     if (instance.codec == CODEC_SRC) {
-        if (!instance.srcSwr || instance.srcOutputRate == 0) return 0;
+        if (!instance.srcSwr || instance.srcOutputRate == 0 || instance.srcDrained) return 0;
         const std::int64_t delay = swr_get_delay(instance.srcSwr, static_cast<std::int64_t>(instance.srcOutputRate));
-        return delay > 0 ? static_cast<std::size_t>(delay) : 0;
+        const std::size_t pending = instance.srcPending.empty() ? 0 : 1;
+        return pending + (delay > 0 ? static_cast<std::size_t>(delay) : 0);
     }
     const std::size_t channels = instance.codec == CODEC_PCM ? instance.pcmChannels : instance.codec == CODEC_OPUS ? instance.opusChannels : instance.codec == CODEC_MP3 ? instance.mp3Channels : instance.codec == CODEC_M4AAC ? instance.aacChannels : static_cast<std::size_t>(std::max(0, instance.info.channels));
     const auto held = ResamplerHeld(instance, channels);

@@ -243,7 +243,7 @@ void CheckEarlyAnswers() {
 void CheckBufferedResample() {
     std::array<float, 882> input{};
     for (std::size_t i = 0; i < input.size(); ++i) input[i] = static_cast<float>(i % 37) / 37.0f;
-    const auto run = [&](bool drain) {
+    const auto run = [&](bool drain, std::size_t expectedFrames = 0) {
         std::vector<std::uint8_t> handle(HANDLE_SIZE, 0);
         Require(sceSrcUtilityInitialize(1, 0, 44100, 48000, handle.data()) == 0, "streaming initialize");
         std::vector<float> result;
@@ -258,16 +258,29 @@ void CheckBufferedResample() {
         if (drain) convert(nullptr, 0, 512);
         convert(input.data() + 441, 441, 1024);
         std::uint32_t tail = 0;
-        Require(sceSrcUtilityFlush(handle.data(), 1024, output.data(), &tail) == 0 && tail <= output.size(), "streaming flush");
-        result.insert(result.end(), output.begin(), output.begin() + tail);
+        if (expectedFrames != 0) {
+            while (result.size() < expectedFrames) {
+                Require(sceSrcUtilityFlush(handle.data(), 1, output.data(), &tail) == 0 && tail == 1, "flush one remaining frame");
+                result.push_back(output[0]);
+            }
+        } else {
+            Require(sceSrcUtilityFlush(handle.data(), 1024, output.data(), &tail) == 0 && tail <= output.size(), "streaming flush");
+            result.insert(result.end(), output.begin(), output.begin() + tail);
+        }
+        constexpr int FLUSHED = static_cast<int>(0x815D000A);
+        Require(sceSrcUtilityFlush(handle.data(), 1, output.data(), &tail) == FLUSHED, "flush after the last frame must report flushed");
+        Require(sceSrcUtilityResample(handle.data(), 441, input.data(), 1024, output.data(), &tail) == FLUSHED, "resample after the last frame must report flushed");
         Require(sceSrcUtilityFinalize(handle.data()) == 0, "streaming finalize");
         return result;
     };
     const auto uninterrupted = run(false);
     const auto drained = run(true);
+    const auto split = run(false, uninterrupted.size());
+    Require(split.size() == uninterrupted.size(), "one-frame flushes changed the resampled length");
     Require(uninterrupted.size() == drained.size(), "draining changed the resampled length");
     for (std::size_t i = 0; i < drained.size(); ++i) {
         Require(std::fabs(uninterrupted[i] - drained[i]) < 1e-5f, "draining changed the resampled audio");
+        Require(std::fabs(uninterrupted[i] - split[i]) < 1e-5f, "one-frame flushes changed the resampled audio");
     }
 }
 
