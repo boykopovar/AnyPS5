@@ -474,8 +474,9 @@ python tools/diagnostics.py compare before after --json
 
 Inspect waits and GPU activity over the same interval before attributing a delay to a scope.
 Use the same scene and machine for both captures. Check the recorded configuration and loss
-before interpreting deltas. For a speed claim, include the [required evidence](../../CONTRIBUTING.md)
-from `tools/trace_digest.py` on main and the change.
+before interpreting deltas. For a speed claim, include the [required evidence](../../CONTRIBUTING.md#branches-and-pull-requests):
+the `aps5-summary.jsonl` lines of `main` and of the change, both traces and the output of
+`tools/trace_digest.py` for each.
 
 ### Compare report collections
 

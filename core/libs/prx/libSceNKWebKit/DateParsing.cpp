@@ -170,9 +170,7 @@ double DaysFrom1970ToYear(int year) {
 double YmdhmsToSeconds(int year, std::int64_t month, std::int64_t day, std::int64_t hour, std::int64_t minute, double second) {
     const int monthDay = FirstDayOfMonth[IsLeapYear(year)][month - 1];
     const double yearDays = DaysFrom1970ToYear(year);
-    std::int64_t days = 0;
-    if (__builtin_add_overflow(static_cast<std::int64_t>(monthDay), day, &days) || __builtin_sub_overflow(days, std::int64_t{1}, &days))
-        throw std::overflow_error("WTF date parsing: the day count overflows long, which is undefined in WebKit");
+    const auto days = static_cast<std::int64_t>(static_cast<std::uint64_t>(day) + static_cast<std::uint64_t>(monthDay) - 1);
     const double dateSeconds = second + minute * SecondsPerMinute + hour * SecondsPerHour + (days + yearDays) * SecondsPerDay;
     if (dateSeconds < -8640000000000.0 || dateSeconds > 8640000000000.0) return NaN();
     return dateSeconds;
@@ -384,10 +382,7 @@ double ParseDate(const char* dateString, bool& isLocalTime) {
                 int zoneMinutes;
                 if (!ParseInt(dateString, &end, &zoneMinutes)) return NaN();
                 dateString = end;
-                int total = 0;
-                if (__builtin_add_overflow(zone * 60, zoneMinutes, &total))
-                    throw std::overflow_error("WTF date parsing: the time zone offset overflows int, which is undefined in WebKit");
-                offset = total * sign;
+                offset = static_cast<int>((static_cast<unsigned>(zone * 60) + static_cast<unsigned>(zoneMinutes)) * static_cast<unsigned>(sign));
             }
             isLocalTime = false;
         } else {

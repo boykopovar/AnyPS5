@@ -5,6 +5,7 @@
 #include "prx/libc/include/General.hpp"
 #include "tests/GuardedBuffer.hpp"
 #include <array>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -29,6 +30,20 @@ void Require(bool condition, const char* message) {
     if (condition) return;
     std::fprintf(stderr, "failed: %s\n", message);
     std::abort();
+}
+
+template<typename TAction>
+void RequireFault(TAction action, const char* function, const char* message) {
+    errno = 71;
+    try {
+        action();
+    } catch (const GuestFaultError& error) {
+        Require(errno == 71, message);
+        const std::string expected = std::string(function) + " called with an input the console module faults on";
+        Require(std::strncmp(error.what(), expected.c_str(), expected.size()) == 0, message);
+        return;
+    }
+    Require(false, message);
 }
 
 Bytes Cat(std::initializer_list<Bytes> parts) {
@@ -398,6 +413,42 @@ void Positions() {
     X509_free_nid_postfix(certificate);
 }
 
+void GuestPointerFaults() {
+    const char* const infoFree = "LibreSslX509InfoFree_nid_no_patch";
+    const char* const extensionLookup = "X509_get_ext_d2i_nid_postfix";
+    GuardedBuffer pages;
+    auto* const readOnlyInfo = pages.Front<LibreSslX509Info>();
+    *readOnlyInfo = LibreSslX509Info{};
+    readOnlyInfo->references = 2;
+    pages.ReadOnly();
+    RequireFault([&] { X509_INFO_free_nid_postfix(readOnlyInfo); }, infoFree,
+        "a readable read-only X509_INFO faults when its references are updated");
+    Require(readOnlyInfo->references == 2, "a faulted X509_INFO_free leaves the read-only references unchanged");
+    RequireFault([&] { X509_INFO_free_nid_postfix(reinterpret_cast<LibreSslX509Info*>(std::uintptr_t{0x10})); }, infoFree,
+        "an unreadable X509_INFO faults");
+    int critical = 7;
+    int index = -1;
+    auto* const guardCertificate = reinterpret_cast<LibreSslX509*>(pages.At<unsigned char>(1) + 1);
+    RequireFault([&] { Lookup(guardCertificate, 85, &critical, &index); }, extensionLookup,
+        "a certificate in a guard page faults");
+    Require(critical == 7 && index == -1, "an unreadable certificate leaves the outputs unchanged");
+    LibreSslX509* certificate = WithExtensions(Extension(SubjectAltName, 1, Tlv(0x30, Tlv(0x82, Text("one")))));
+    auto* const info = certificate->certificateInfo;
+    auto* const extensions = info->extensions;
+    info->extensions = reinterpret_cast<LibreSslStack*>(std::uintptr_t{0x10});
+    RequireFault([&] { Lookup(certificate, 85, &critical, &index); }, extensionLookup, "an unreadable extension list faults");
+    info->extensions = extensions;
+    char* const entry = extensions->data[0];
+    extensions->data[0] = reinterpret_cast<char*>(std::uintptr_t{0x10});
+    RequireFault([&] { Lookup(certificate, 85, &critical, &index); }, extensionLookup, "an unreadable extension entry faults");
+    extensions->data[0] = entry;
+    char** const entries = extensions->data;
+    extensions->data = reinterpret_cast<char**>(std::uintptr_t{0x10});
+    RequireFault([&] { Lookup(certificate, 85, &critical, &index); }, extensionLookup, "an unreadable extension list array faults");
+    extensions->data = entries;
+    X509_free_nid_postfix(certificate);
+}
+
 std::vector<std::uint64_t> Queue() {
     std::vector<std::uint64_t> codes;
     for (std::uint64_t code = ERR_get_error_nid_postfix(); code != 0; code = ERR_get_error_nid_postfix()) codes.push_back(code);
@@ -567,5 +618,6 @@ int main(int argc, char**) {
     Constraints();
     Positions();
     InaccessibleOutputs();
+    GuestPointerFaults();
     ExtensionFailures();
 }

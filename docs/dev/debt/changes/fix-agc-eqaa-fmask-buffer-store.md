@@ -1,0 +1,5 @@
+# libSceAgcDriver
+
+## change [EQAA FMASK overwrite by a recognized fill]
+
+- [EQAA FMASK overwrite by a recognized fill](../../../core/libs/prx/libSceAgcDriver/Graphics/src/MultisampleTarget.cpp) (libSceAgcDriver) - a dispatch `MatchSgprPatternFill` recognizes whose fill range covers the whole FMASK of a guarded host-only multisampled color target retires that target before it runs (`RetireMultisampleColorTargetsOnFmaskWrite`): overwriting the FMASK abandons the host-held fragment map, as unmapping the guarded range does. A dispatch that stores to part of the FMASK through a guest buffer claims the target instead (see "Multisampled color targets under shader buffer stores"); copies and other shader writes over the FMASK still throw at the guard. Whether the console abandons the target on a guest FMASK overwrite or reads an all-zero fill as a fragment-map clear is not measured; PPSA01317 zeroes the whole FMASK of an EQAA target whose memory it reuses, and fills a 4 MiB buffer that starts inside the FMASK of another.

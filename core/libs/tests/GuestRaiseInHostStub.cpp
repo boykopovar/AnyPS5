@@ -45,6 +45,27 @@ static constexpr std::array<unsigned char, 64> Code{
     0x5b,
     0xc3};
 
+static constexpr std::size_t FaultHandlerOffset = 0x80;
+static constexpr std::size_t FaultCountOffset = 0xc0;
+static constexpr std::size_t HostBytes = 0x1000;
+static constexpr std::array<unsigned char, 55> FaultHandler{
+    0x48, 0x8b, 0x01,
+    0x81, 0x38, 0x05, 0x00, 0x00, 0xc0,
+    0x75, 0x29,
+    0x48, 0x8b, 0x51, 0x08,
+    0x48, 0x8d, 0x05, 0x98, 0xff, 0xff, 0xff,
+    0x48, 0x39, 0x82, 0xf8, 0x00, 0x00, 0x00,
+    0x75, 0x15,
+    0xf0, 0xff, 0x05, 0x1a, 0x00, 0x00, 0x00,
+    0x48, 0x83, 0x82, 0xf8, 0x00, 0x00, 0x00, 0x02,
+    0xb8, 0xff, 0xff, 0xff, 0xff,
+    0xc3,
+    0x31, 0xc0,
+    0xc3};
+static_assert(offsetof(EXCEPTION_POINTERS, ExceptionRecord) == 0 && offsetof(EXCEPTION_POINTERS, ContextRecord) == 8 && offsetof(EXCEPTION_RECORD, ExceptionCode) == 0 && offsetof(CONTEXT, Rip) == 0xf8);
+static_assert(EXCEPTION_ACCESS_VIOLATION == 0xc0000005 && EXCEPTION_CONTINUE_EXECUTION == -1 && EXCEPTION_CONTINUE_SEARCH == 0);
+static_assert(FaultingLoad == 0x2e && AfterLoad - FaultingLoad == 2 && Code.size() <= FaultHandlerOffset && FaultHandlerOffset + FaultHandler.size() <= FaultCountOffset);
+
 struct Call {
     std::atomic<std::uint64_t> spins{0};
     std::atomic<bool> leave{false};
@@ -66,8 +87,6 @@ struct Worker {
 };
 
 static std::atomic<int> deliveries{0};
-static std::atomic<std::uintptr_t> faultingLoad{0};
-static std::atomic<int> faults{0};
 static std::atomic<std::uint64_t> deliveredAt{0};
 static constexpr std::size_t ContextRip = 0xe0;
 static constexpr std::array<unsigned char, 16> Caller{
@@ -92,13 +111,6 @@ static void APS5_VABI Handler(int, void* context) {
     deliveries.fetch_add(1);
 }
 
-static LONG CALLBACK SkipLoad(EXCEPTION_POINTERS* info) {
-    if (info->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || info->ContextRecord->Rip != faultingLoad.load()) return EXCEPTION_CONTINUE_SEARCH;
-    faults.fetch_add(1);
-    info->ContextRecord->Rip += AfterLoad - FaultingLoad;
-    return EXCEPTION_CONTINUE_EXECUTION;
-}
-
 static void* APS5_VABI Run(void* opaque) {
     auto& worker = *static_cast<Worker*>(opaque);
     const Entry entry = worker.entry;
@@ -116,12 +128,17 @@ static void WaitUntil(Condition condition, const char* reason) {
     }
 }
 
-static Entry Place(void* code) {
-    std::memcpy(code, Code.data(), Code.size());
-    Require(FlushInstructionCache(GetCurrentProcess(), code, Code.size()) != 0, "FlushInstructionCache failed");
-    Entry entry = nullptr;
-    std::memcpy(&entry, &code, sizeof(code));
-    return entry;
+template <typename Function, std::size_t Size>
+static Function Place(void* code, const std::array<unsigned char, Size>& bytes) {
+    std::memcpy(code, bytes.data(), bytes.size());
+    Require(FlushInstructionCache(GetCurrentProcess(), code, bytes.size()) != 0, "FlushInstructionCache failed");
+    Function function = nullptr;
+    std::memcpy(&function, &code, sizeof(code));
+    return function;
+}
+
+static std::int32_t Faults(Entry stub) {
+    return std::atomic_ref<std::int32_t>(*reinterpret_cast<std::int32_t*>(reinterpret_cast<std::uintptr_t>(stub) + FaultCountOffset)).load();
 }
 
 static void KeepsHandlerOutOfHostStub(Entry stub, bool waits, const void* closed) {
@@ -134,7 +151,7 @@ static void KeepsHandlerOutOfHostStub(Entry stub, bool waits, const void* closed
         Require(worker.first.event != nullptr, "CreateEventW failed");
     }
     const int before = deliveries.load();
-    const int faultsBefore = faults.load();
+    const std::int32_t faultsBefore = Faults(stub);
     Pthread thread = nullptr;
     Require(scePthreadCreate(&thread, nullptr, Run, &worker, "in a host stub") == 0, "scePthreadCreate failed");
     WaitUntil([&] { return worker.first.entered.load() != 0; }, "the thread never entered the host stub");
@@ -146,7 +163,7 @@ static void KeepsHandlerOutOfHostStub(Entry stub, bool waits, const void* closed
         WaitUntil([&] { return worker.first.spins.load() != 0; }, "the thread never returned to the host stub");
         std::this_thread::sleep_for(Window);
     }
-    Require(faults.load() == faultsBefore + (closed != nullptr ? 1 : 0), "the load in the host stub did not fault once");
+    Require(Faults(stub) == faultsBefore + (closed != nullptr ? 1 : 0), "the load in the host stub did not fault once");
     Require(deliveries.load() == before, "the handler ran while its thread was in host code outside any image");
     worker.first.leave.store(true);
     WaitUntil([&] { return worker.second.spins.load() != 0; }, "the thread never entered the second host stub");
@@ -186,7 +203,7 @@ static void DeliversInMappedGuestCode(void* wanted, int flags, bool inArena) {
     Require(sceKernelMapNamedFlexibleMemory(&code, MapBytes, ReadWriteExecute, flags, "guest code") == 0, "sceKernelMapNamedFlexibleMemory failed");
     Require(GuestArena::GuestArenaContains_nid_postfix(code, MapBytes) == inArena, "the guest code was mapped on the wrong side of the arena's end");
     Worker worker;
-    worker.entry = Place(code);
+    worker.entry = Place<Entry>(code, Code);
     worker.second.leave.store(true);
     const int before = deliveries.load();
     Pthread thread = nullptr;
@@ -209,13 +226,12 @@ static void DeliversInMappedGuestCode(void* wanted, int flags, bool inArena) {
 }
 
 int main() {
-    void* const code = VirtualAlloc(nullptr, Code.size(), MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+    void* const code = VirtualAlloc(nullptr, HostBytes, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
     void* const closed = VirtualAlloc(nullptr, MapBytes, MEM_RESERVE, PAGE_NOACCESS);
     Require(code != nullptr && closed != nullptr, "VirtualAlloc failed");
-    Require(!GuestArena::GuestArenaContains_nid_postfix(code, Code.size()), "the host stub was placed in the guest arena");
-    const Entry stub = Place(code);
-    faultingLoad.store(reinterpret_cast<std::uintptr_t>(code) + FaultingLoad);
-    void* const vectored = AddVectoredExceptionHandler(1, SkipLoad);
+    Require(!GuestArena::GuestArenaContains_nid_postfix(code, HostBytes), "the host stub was placed in the guest arena");
+    const auto stub = Place<Entry>(code, Code);
+    void* const vectored = AddVectoredExceptionHandler(1, Place<PVECTORED_EXCEPTION_HANDLER>(static_cast<unsigned char*>(code) + FaultHandlerOffset, FaultHandler));
     Require(vectored != nullptr, "AddVectoredExceptionHandler failed");
     Require(sceKernelInstallExceptionHandler(SigUsr1, reinterpret_cast<void*>(&Handler)) == 0, "sceKernelInstallExceptionHandler failed");
     for (int round = 0; round < Rounds; ++round) {

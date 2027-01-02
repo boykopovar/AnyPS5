@@ -1,14 +1,12 @@
 #pragma once
 
-#include <winsock2.h>
-#include <windows.h>
-
 #include "SceTypes.hpp"
 #include "prx/libkernel/include/Api.hpp"
 
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <thread>
 #include <utility>
@@ -32,7 +30,7 @@ inline void Require(bool condition, const char* message) {
     if (condition) return;
     std::fprintf(stderr, "%s\n", message);
     std::fflush(stderr);
-    TerminateProcess(GetCurrentProcess(), 1);
+    std::_Exit(1);
 }
 
 inline void APS5_VABI Handler(int, void*) {
