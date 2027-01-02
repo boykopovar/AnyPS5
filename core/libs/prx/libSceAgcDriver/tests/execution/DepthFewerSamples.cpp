@@ -1037,6 +1037,10 @@ int main(int argc, char** argv) {
             std::puts("skipped, the device does not offer 2 samples for the depth/stencil format the test target uses");
             return VulkanTestSkipped;
         }
+        if (argc == 2 && std::string_view(argv[1]).starts_with("--undrawn-target-locations") && std::string_view(error.what()).find("cannot be sampled at 2 samples") != std::string_view::npos) {
+            std::puts("skipped, the device does not sample 2-sample images of the depth format the test target uses");
+            return VulkanTestSkipped;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--two-stored-fragments" && std::string_view(error.what()).find("the device cannot render color with the target's sample count") != std::string_view::npos) {
             std::puts("skipped, the device does not offer 2 samples for the color target");
             return VulkanTestSkipped;
