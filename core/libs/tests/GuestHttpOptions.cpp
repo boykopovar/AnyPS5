@@ -297,6 +297,72 @@ bool RefusesNull(int context, int* netPoolId, int* sslContextId) {
     return false;
 }
 
+void CheckTermEndsContextObjects() {
+    const int first = sceHttpInit_nid_postfix(1, 1, 0x10000);
+    const int second = sceHttpInit_nid_postfix(1, 1, 0x10000);
+    Require(first > 0 && second > 0 && first != second, "sceHttpInit failed");
+    const int firstTemplate = sceHttpCreateTemplate(first, "first-agent", 2, 0);
+    Require(sceHttpSetAutoRedirect(firstTemplate, 0) == 0, "sceHttpSetAutoRedirect failed");
+    Require(sceHttpSetDefaultAcceptEncodingGZIPEnabled(first, 1) == 0, "sceHttpSetDefaultAcceptEncodingGZIPEnabled failed");
+    const int firstGzipTemplate = sceHttpCreateTemplate(first, "first-gzip", 2, 0);
+    Require(Get(sceHttpGetAcceptEncodingGZIPEnabled, firstGzipTemplate) == 1, "first gzip template did not inherit gzip default");
+    const int firstConnection = sceHttpCreateConnectionWithURL(firstTemplate, "http://example.com/", 1);
+    const int firstNamedConnection = sceHttpCreateConnection(firstTemplate, "example.com", "http", 80, 1);
+    const int firstRequest = sceHttpCreateRequestWithURL(firstConnection, 0, "http://example.com/a", 0);
+    const int firstNamedRequest = sceHttpCreateRequest2(firstNamedConnection, "GET", "/b", 0);
+    const int firstUrlRequest = sceHttpCreateRequestWithURL2(firstNamedConnection, "GET", "http://example.com/c", 0);
+    const int firstPlainRequest = sceHttpCreateRequest(firstConnection, 0, "/d", 0);
+    const int firstDetachedTemplate = sceHttpCreateTemplate(first, "first-detached", 2, 0);
+    const int firstDetachedConnection = sceHttpCreateConnectionWithURL(firstDetachedTemplate, "http://example.com/", 1);
+    const int firstDetachedRequest = sceHttpCreateRequestWithURL(firstDetachedConnection, 0, "http://example.com/detached", 0);
+    Require(sceHttpDeleteTemplate(firstDetachedTemplate) == 0 && sceHttpDeleteConnection(firstDetachedConnection) == 0, "deleting detached parent objects failed");
+    Require(FindHttpOptions(firstDetachedRequest).has_value(), "deleting parent removed child request before sceHttpTerm");
+    const int secondTemplate = sceHttpCreateTemplate(second, "second-agent", 2, 0);
+    Require(sceHttpSetNonblock(secondTemplate, 1) == 0, "sceHttpSetNonblock failed");
+    const int secondConnection = sceHttpCreateConnectionWithURL(secondTemplate, "http://example.com/", 1);
+    const int secondRequest = sceHttpCreateRequestWithURL(secondConnection, 0, "http://example.com/e", 0);
+    const int orphanConnection = sceHttpCreateConnectionWithURL(UnknownId, "http://example.com/", 1);
+    const int unknownTemplate = sceHttpCreateTemplate(UnknownId, "unknown-agent", 2, 0);
+    Require(sceHttpTerm_nid_postfix(first) == 0, "sceHttpTerm failed on first context");
+    int value = -1;
+    HttpConnectionStat stat{};
+    std::memset(&stat, 0x5A, sizeof(stat));
+    const HttpConnectionStat statSentinel = stat;
+    const auto firstObjects = {firstTemplate, firstGzipTemplate, firstConnection, firstNamedConnection, firstRequest, firstNamedRequest, firstUrlRequest, firstPlainRequest, firstDetachedRequest};
+    for (const int id : firstObjects) {
+        Require(!FindHttpOptions(id).has_value(), "an object of the terminated context kept its options");
+        value = -1;
+        Require(sceHttpGetAutoRedirect(id, &value) == InvalidId && value == -1, "an object of the terminated context remained valid");
+        Require(sceHttpSetNonblock(id, 1) == InvalidId, "an object of the terminated context accepted option updates");
+    }
+    Require(sceHttpSendRequest(firstRequest, nullptr, 0) == InvalidId, "a request of the terminated context remained sendable");
+    Require(sceHttpGetConnectionStat(firstConnection, &stat) == InvalidId && std::memcmp(&stat, &statSentinel, sizeof(stat)) == 0, "a connection of the terminated context stayed valid or changed output");
+    Require(sceHttpDeleteTemplate(firstTemplate) == 0, "deleting a template of the terminated context failed");
+    for (const int id : {secondTemplate, secondConnection, secondRequest}) {
+        Require(FindHttpOptions(id).has_value(), "terminating one context removed another context's object");
+        Require(Get(sceHttpGetNonblock, id) == 1 && Get(sceHttpGetAutoRedirect, id) == 1, "terminating one context altered another context's options");
+    }
+    Require(sceHttpSendRequest(secondRequest, nullptr, 0) == Network, "terminating one context broke another context's request");
+    Require(FindHttpOptions(orphanConnection).has_value() && FindHttpOptions(unknownTemplate).has_value(), "terminating one context removed objects with no live context");
+    Require(sceHttpTerm_nid_postfix(second) == 0, "sceHttpTerm failed on second context");
+    for (const int id : {secondTemplate, secondConnection, secondRequest, orphanConnection, unknownTemplate}) {
+        Require(!FindHttpOptions(id).has_value(), "an object outlived the last sceHttpTerm");
+        value = -1;
+        Require(sceHttpGetAutoRedirect(id, &value) == BeforeInit && value == -1, "an object remained reachable after the last sceHttpTerm");
+    }
+    const int third = sceHttpInit_nid_postfix(1, 1, 0x10000);
+    Require(third > 0, "sceHttpInit failed after terminating all contexts");
+    for (const int id : firstObjects) {
+        value = -1;
+        Require(sceHttpGetAutoRedirect(id, &value) == InvalidId && value == -1, "a terminated first-context object reappeared in a later context");
+    }
+    for (const int id : {secondTemplate, secondConnection, secondRequest, orphanConnection, unknownTemplate}) {
+        value = -1;
+        Require(sceHttpGetAutoRedirect(id, &value) == InvalidId && value == -1, "a terminated object reappeared in a later context");
+    }
+    Require(sceHttpTerm_nid_postfix(third) == 0, "sceHttpTerm failed on third context");
+}
+
 void CheckRegisteredCtxIds() {
     int netPoolId = -1;
     int sslContextId = -1;
@@ -511,6 +577,7 @@ int main() {
     Require(sceHttpTerm_nid_postfix(context) == 0, "sceHttpTerm failed");
     Require(sceHttpSetDefaultAcceptEncodingGZIPEnabled(context, 1) == BeforeInit, "a gzip default was taken before sceHttpInit");
     CheckTermEndsOptions();
+    CheckTermEndsContextObjects();
     CheckRegisteredCtxIds();
     CheckOfflineSettersBeforeInit();
     std::puts("HTTP option tests passed");
