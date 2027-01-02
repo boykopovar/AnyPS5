@@ -491,7 +491,8 @@ void SampleHeldImage() {
     alignas(256) static constexpr std::array<std::uint32_t, 7> storeCode{0x7e040300u, 0x7e060280u, 0x7e0202ffu, 0xffffffffu, 0xf0200108u, 0x00020102u, 0xbf810000u};
     const auto address = Address(NewBlock());
     std::vector<std::uint32_t> userData(16, 0u);
-    const auto image = LinearTexture(address, 20u);
+    auto image = LinearTexture(address, 20u);
+    image[2] |= 1u << 14u;
     std::copy(image.begin(), image.end(), userData.begin() + 8);
     std::vector<std::uint32_t> store;
     AppendDispatch(store, Address(storeCode.data()), userData);
