@@ -171,6 +171,7 @@ struct Socket : KernelSocketPoll::NativeOwner {
     bool listenerShut = false;
     bool localAddressCleared = false;
     bool connectStarted = false;
+    bool passedOn = false;
 #if defined(_WIN32) || defined(__APPLE__)
     std::mutex acceptMutex;
 #endif
@@ -1959,13 +1960,6 @@ void KeepReceiveError(Socket& socket) {
     std::lock_guard lock(socket.modeMutex);
     socket.options.keptError = errno;
 }
-bool FailsWithKeptError(Socket& socket, int flags) {
-    std::lock_guard lock(socket.modeMutex);
-    if (socket.options.keptError == 0) return false;
-    errno = socket.options.keptError;
-    if ((flags & GuestPeek) == 0) socket.options.keptError = 0;
-    return true;
-}
 #endif
 #ifdef _WIN32
 bool ResetAlreadyReported(Socket& socket, int flags) {
@@ -1977,6 +1971,48 @@ bool ResetAlreadyReported(Socket& socket, int flags) {
     return false;
 }
 #endif
+bool MayLoseReset(const Socket& socket) {
+    return socket.type == 1 && socket.family != GuestUnix && !socket.passedOn && !socket.sendShut;
+}
+#ifndef _WIN32
+bool FailsWithKeptError(Socket& socket, int flags) {
+    std::lock_guard lock(socket.modeMutex);
+    const int kept = socket.options.keptError;
+    if (kept == 0) return false;
+    if ((flags & GuestPeek) == 0) socket.options.keptError = 0;
+#ifdef __linux__
+    if (GuestSockets::EndsStream(kept) && MayLoseReset(socket)) {
+        if (socket.options.reportedError != 0) return false;
+        if ((flags & GuestPeek) == 0) socket.options.reportedError = kept;
+    }
+#endif
+    errno = kept;
+    return true;
+}
+#endif
+#ifdef __linux__
+std::int64_t ReportReset(Socket& socket, int flags, std::int64_t received) {
+    const int error = received < 0 ? errno : ECONNRESET;
+    if (received > 0 || !GuestSockets::EndsStream(error)) return received;
+    std::lock_guard lock(socket.modeMutex);
+    if (!MayLoseReset(socket)) return received;
+    if (socket.options.reportedError != 0 || (received == 0 && !GuestSockets::StreamWasReset(socket.value))) return 0;
+    if ((flags & GuestPeek) == 0) socket.options.reportedError = error;
+    errno = error;
+    return -1;
+}
+#endif
+std::int64_t WithReportedEnd(Socket& socket, int flags, std::int64_t received) {
+#ifdef _WIN32
+    return received < 0 && ResetAlreadyReported(socket, flags) ? 0 : received;
+#elif defined(__linux__)
+    return ReportReset(socket, flags, received);
+#else
+    static_cast<void>(socket);
+    static_cast<void>(flags);
+    return received;
+#endif
+}
 bool AtUrgentMark(const Socket& socket) {
 #ifdef _WIN32
     static_cast<void>(socket);
@@ -2019,10 +2055,7 @@ std::int64_t ReceiveFirst(Socket& socket, int flags, int receiver, TReceive rece
         }
         received = ReceiveEnded(socket) ? 0 : attempt();
     }
-#ifdef _WIN32
-    if (received < 0 && ResetAlreadyReported(socket, flags)) return 0;
-#endif
-    return received;
+    return WithReportedEnd(socket, flags, received);
 }
 bool HungUp(const Socket& socket) {
     NativePollDescriptor entry{};
@@ -2779,7 +2812,7 @@ int APS5_VABI getsockopt_nid_postfix(int descriptor, int level, int option,
     const int error = level == 0    ? GuestSockets::GetIpLevelOption(socket->options, socket->family == 2, socket->type == 2, option, value, &declared)
                       : level == 6  ? GuestSockets::GetTcpLevelOption(native, socket->options, socket->family != GuestUnix && socket->type == 1, option, value, &declared)
                       : level == 41 ? GuestSockets::GetIpv6LevelOption(native, socket->family == 28, option, value, &declared)
-                                    : GuestSockets::GetSocketLevelOption(native, socket->options, socket->family, socket->type, option, value, &declared);
+                                    : GuestSockets::GetSocketLevelOption(native, socket->options, socket->family, socket->type, option, value, &declared, MayLoseReset(*socket));
     if (error != 0) return Fail(error);
     return GuestCopyOut_nid_no_patch(length, &declared, sizeof(declared)) ? 0 : Fail(14);
 }
@@ -3790,10 +3823,26 @@ int GuestFromHostSocket(int domain) {
 int GuestFromHostSocketType(int type) {
     return type == SOCK_STREAM ? 1 : type == SOCK_DGRAM ? 2 : type == SOCK_SEQPACKET ? 5 : -1;
 }
+#ifdef __linux__
+std::shared_ptr<Socket> OpenSocketOf(const struct stat& wanted) {
+    std::lock_guard lock(socketsMutex);
+    for (const auto& [descriptor, socket] : sockets) {
+        struct stat own{};
+        if (::fstat(socket->value, &own) == 0 && own.st_ino == wanted.st_ino && own.st_dev == wanted.st_dev) return socket;
+    }
+    return nullptr;
+}
+#endif
 std::shared_ptr<Socket> PassedSocket(int native) {
     struct stat status{};
     if (::fstat(native, &status) != 0) throw std::runtime_error("recvmsg: a received descriptor cannot be queried, errno " + std::to_string(errno));
     if (!S_ISSOCK(status.st_mode)) return nullptr;
+#ifdef __linux__
+    if (auto open = OpenSocketOf(status)) {
+        ::close(native);
+        return open;
+    }
+#endif
     sockaddr_storage address{};
     socklen_t addressLength = sizeof(address);
     int type = 0;
@@ -3808,6 +3857,7 @@ std::shared_ptr<Socket> PassedSocket(int native) {
     sockaddr_storage peer{};
     socklen_t peerLength = sizeof(peer);
     socket->connectStarted = guestType != 1 || ::getpeername(native, reinterpret_cast<sockaddr*>(&peer), &peerLength) == 0;
+    socket->passedOn = true;
     return socket;
 }
 class ReceivedRights {
@@ -4149,7 +4199,10 @@ std::int64_t APS5_VABI recvmsg_nid_postfix(int descriptor, GuestMsghdr* message,
         shut = ReceiveEnded(*socket);
         if (socket->type == 1 && !passing && !shut && (flags & GuestPeek) == 0 && !FirstOutputWritable(vectors)) {
             char next = 0;
-            const auto pending = ::recv(socket->value, &next, 1, NativeReceiveFlags((flags & ~GuestWaitAll) | GuestPeek, socket->type));
+#ifndef _WIN32
+            if (FailsWithKeptError(*socket, flags)) return Fail(NativeError());
+#endif
+            const auto pending = WithReportedEnd(*socket, flags, ::recv(socket->value, &next, 1, NativeReceiveFlags((flags & ~GuestWaitAll) | GuestPeek, socket->type)));
             if (pending < 0) return Fail(NativeError());
             if (pending > 0) return Fail(14);
         }
