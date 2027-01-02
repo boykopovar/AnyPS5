@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "Recompiler.hpp"
+#include "VulkanDeviceContext.hpp"
 #include "VulkanTestDevice.hpp"
 #include <array>
 #include <cstdint>
@@ -124,12 +125,18 @@ std::string RunZeroW(AgcDriver::VulkanDevice& device) {
         {"a strip of four vertices with w 0", {{-1.0f, -1.0f, 0.0f, 0.0f}, {1.0f, -1.0f, 0.0f, 0.0f}, {-1.0f, 1.0f, 0.0f, 0.0f}, {1.0f, 1.0f, 0.0f, 0.0f}}, {}, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP},
         {"three vertices with w 0 and z 0.5 without depth clipping", {{-1.0f, -1.0f, 0.5f, 0.0f}, {1.0f, -1.0f, 0.5f, 0.0f}, {0.0f, 1.0f, 0.5f, 0.0f}}, {}, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, RasterDepthClamp::WithoutClip},
         {"a vertex at (0,0,0.5,0) without depth clipping", {left, right, {0.0f, 0.0f, 0.5f, 0.0f}}, {}, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, RasterDepthClamp::WithoutClip},
+        {"a strip beyond the far plane without depth clipping", {{-0.5f, -0.5f, 2.0f, 1.0f}, {0.5f, -0.5f, 2.0f, 1.0f}, {-0.5f, 0.5f, 2.0f, 1.0f}, {0.5f, 0.5f, 2.0f, 1.0f}}, {4u, 4u, 12u, 12u}, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP, RasterDepthClamp::WithoutClip},
         {"one vertex with w 0", {left, right, {0.0f, 1.0f, 0.0f, 0.0f}}, {4u, 0u, 12u, 12u}},
         {"two vertices with w 0", {{0.0f, 0.0f, 0.0f, 1.0f}, {1.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f, 0.0f}}, {8u, 0u, 16u, 8u}},
         {"two vertices with w -0", {{0.0f, 0.0f, 0.0f, 1.0f}, {1.0f, 0.0f, 0.0f, -0.0f}, {0.0f, 1.0f, 0.0f, -0.0f}}, {8u, 0u, 16u, 8u}},
     };
+    const bool unclipped = AgcDriver::VulkanDeviceTestAccess::ContextOf(device).depthClamp;
     std::string failed;
     for (const auto& test : cases) {
+        if (test.depthClamp != RasterDepthClamp::Disabled && !unclipped) {
+            std::cout << "case " << test.name << " is left out, the device has no depthClamp\n";
+            continue;
+        }
         const auto count = static_cast<std::uint32_t>(test.positions.size());
         const auto counts = RunCase(device, test.name, count, test.positions, count, test.topology, test.depthClamp);
         bool matches = true;
