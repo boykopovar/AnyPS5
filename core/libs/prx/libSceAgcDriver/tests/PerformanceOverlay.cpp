@@ -793,9 +793,19 @@ void pageTwoSamplerTest(const Device& device) {
     Require(bounds.width == expected.width && bounds.height == expected.height, "page 2 is not drawn from its sample");
     std::printf("page 2 from its sampler (fake driver counters, a 'queue worker 0x0' thread, this process's OS counters):\n");
     for (const auto& line : content.below) std::printf("  |%-46s|\n", line.c_str());
+    present(1200ms, 0x2000, 9);
+    for (int i = 0; i < 8; ++i) AgcDriver::PerformanceCounters::CountPipeline();
+    present(5200ms, 0x2000, 9);
+    Require(overlay.Statistics().PipelinesInWindow() == 8 && near(sample.pipelinesPerSecond, 2), "eight pipelines in a four-second frame must give a pipeline rate of two per second");
+    AgcDriver::PerformanceCounters::CountPipeline();
+    present(7200ms, 0x2000, 9);
+    Require(near(sample.pipelinesPerSecond, 0.5), "one pipeline over two seconds must give half a pipeline per second");
+    AgcDriver::PerformanceCounters::CountPipeline();
+    present(7216ms, 0x2000, 9);
+    Require(near(sample.pipelinesPerSecond, 1), "after a slow frame the pipeline rate must use the last second again");
     PerformanceOverlay::Toggle();
     Require(PerformanceOverlay::Page() == 0 && !PerformanceTrace::Recording() && !PerformanceTrace::OverlayTotals(), "hiding the overlay leaves the trace totals on");
-    present(1200ms, 0x3000, 9);
+    present(7232ms, 0x3000, 9);
     Require(overlay.ShownPage() == 0 && overlay.DetailSample().fps == 0 && overlay.DetailSample().busy.empty() && !overlay.DetailSample().commit, "hiding the overlay kept page 2's sample");
     PerformanceOverlay::SetDriverCounters(nullptr);
 }
