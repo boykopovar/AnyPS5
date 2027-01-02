@@ -68,6 +68,25 @@ void ExpectLookup(const FragmentOutputLookups& before, const FragmentOutputLooku
     Expect(after.last - before.last == last && after.memo - before.memo == memo && after.validated - before.validated == validated, what + ": " + Describe(before, after));
 }
 
+void TestManyKeys(AgcDriver::VulkanDevice& device, const Shaders& shaders) {
+    constexpr std::uint64_t Keys = 1500;
+    auto variant = shaders;
+    const auto drawAll = [&](const std::string& round) {
+        for (std::uint64_t key = 0; key < Keys; ++key) {
+            variant.pixel.specializationId = (std::uint64_t{1} << 40u) + key;
+            Expect(Draw(device, variant, VK_CULL_MODE_NONE) == Covered, "key " + std::to_string(key) + " did not cover its target in the " + round + " round");
+        }
+    };
+    auto before = AgcDriver::Graphics::ThreadFragmentOutputLookups();
+    drawAll("first");
+    auto after = AgcDriver::Graphics::ThreadFragmentOutputLookups();
+    ExpectLookup(before, after, 0, 0, Keys, "the first draws of " + std::to_string(Keys) + " keys");
+    before = after;
+    drawAll("second");
+    after = AgcDriver::Graphics::ThreadFragmentOutputLookups();
+    ExpectLookup(before, after, 0, Keys, 0, "the second draws of " + std::to_string(Keys) + " keys");
+}
+
 }
 
 int main() {
@@ -101,6 +120,7 @@ int main() {
         Expect(Draw(*device, shaders, VK_CULL_MODE_FRONT_AND_BACK) == 0, "the other key repeated after a switch wrote pixels");
         after = AgcDriver::Graphics::ThreadFragmentOutputLookups();
         ExpectLookup(before, after, 0, 1, 0, "the other key after a switch back");
+        TestManyKeys(*device, shaders);
         std::printf("last fragment outputs tests passed (%s)\n", remembers ? "on" : "off");
         return 0;
     } catch (const std::exception& error) {
