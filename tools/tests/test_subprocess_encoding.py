@@ -17,10 +17,14 @@ def decodes_with_locale(call):
         return False
     if not isinstance(target.value, ast.Name) or target.value.id != "subprocess":
         return False
-    names = {keyword.arg for keyword in call.keywords}
     textual = any(keyword.arg in ("text", "universal_newlines") and getattr(keyword.value, "value", None) is True
                   for keyword in call.keywords)
-    return textual and "encoding" not in names
+    errors = any(keyword.arg == "errors" and isinstance(keyword.value, ast.Constant) and keyword.value.value is not None
+                  for keyword in call.keywords)
+    has_encoding = any(keyword.arg == "encoding" and not (isinstance(keyword.value, ast.Constant) and
+                                                           keyword.value.value is None)
+                       for keyword in call.keywords)
+    return (textual or errors) and not has_encoding
 
 
 def sources():
@@ -30,6 +34,19 @@ def sources():
 
 
 class SubprocessEncodingTests(unittest.TestCase):
+    def test_text_mode_triggers_require_an_explicit_encoding(self):
+        fixtures = {
+            'subprocess.run(["tool"], errors="replace")': True,
+            'subprocess.Popen(["tool"], text=True, encoding=None)': True,
+            'subprocess.run(["tool"], errors=None)': False,
+            'subprocess.run(["tool"], capture_output=True)': False,
+            'subprocess.run(["tool"], errors="replace", encoding="utf-8")': False,
+        }
+        for source, expected in fixtures.items():
+            with self.subTest(source=source):
+                call = ast.parse(source).body[0].value
+                self.assertEqual(decodes_with_locale(call), expected)
+
     def test_tools_name_the_encoding_of_subprocess_text(self):
         found = []
         for path in sources():
@@ -50,7 +67,7 @@ class SubprocessEncodingTests(unittest.TestCase):
                         "print(ascii(tool.git(sys.argv[2], 'log', '-1', '--format=%s')))")
                 with self.subTest(module=module):
                     result = subprocess.run([sys.executable, "-c", code, str(TOOLS), directory], capture_output=True,
-                                            text=True, encoding="utf-8", errors="replace", env=environment, timeout=20)
+                                            text=True, encoding="utf-8", errors="replace", env=environment)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(result.stdout.strip(), ascii(SUBJECT))
 

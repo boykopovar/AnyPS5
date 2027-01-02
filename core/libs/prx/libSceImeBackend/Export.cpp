@@ -90,7 +90,8 @@ bool ProbeWritable(void* address, std::size_t bytes) {
 
 bool CopyText(const std::u16string& source, char16_t* output, std::size_t capacity) {
     if (output == nullptr) return false;
-    const std::size_t count = std::min(source.size(), capacity);
+    std::size_t count = std::min(source.size(), capacity);
+    if (count > 0 && count < source.size() && IsHighSurrogate(source[count - 1]) && IsLowSurrogate(source[count])) --count;
     const std::size_t totalWords = count + 1;
     const std::size_t totalBytes = totalWords * sizeof(char16_t);
     const int savedErrno = errno;
@@ -221,10 +222,9 @@ int APS5_VABI sceImeBackendBackspaceCharacter(void) {
     State* state = CurrentState();
     if (state == nullptr) return kNotInitialized;
     if (state->status >= 2) return kInvalidState;
-    if (state->caret == 0) return 0;
-    state->text.erase(state->caret - 1, 1);
-    --state->caret;
-    if (state->caret > state->text.size()) state->caret = state->text.size();
+    const std::size_t units = UnitsBefore(state->text, state->caret);
+    state->caret -= units;
+    state->text.erase(state->caret, units);
     return 0;
 }
 
@@ -305,7 +305,7 @@ int APS5_VABI sceImeBackendModeCaretNext(void) {
     State* state = CurrentState();
     if (state == nullptr) return kNotInitialized;
     if (state->status >= 2) return kInvalidState;
-    if (state->caret < state->text.size()) ++state->caret;
+    state->caret += UnitsAfter(state->text, state->caret);
     return 0;
 }
 
@@ -314,7 +314,7 @@ int APS5_VABI sceImeBackendModeCaretPrevious(void) {
     State* state = CurrentState();
     if (state == nullptr) return kNotInitialized;
     if (state->status >= 2) return kInvalidState;
-    if (state->caret != 0) --state->caret;
+    state->caret -= UnitsBefore(state->text, state->caret);
     return 0;
 }
 
@@ -409,8 +409,7 @@ int APS5_VABI sceImeBackendDeleteCharacter(void) {
     State* state = CurrentState();
     if (state == nullptr) return kNotInitialized;
     if (state->status >= 2) return kInvalidState;
-    if (state->caret >= state->text.size()) return 0;
-    state->text.erase(state->caret, 1);
+    state->text.erase(state->caret, UnitsAfter(state->text, state->caret));
     return 0;
 }
 

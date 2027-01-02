@@ -128,8 +128,9 @@ private:
 VkImageView MultisampleTargetView(const Context& context, const ColorTarget& target, VkImage* image = nullptr);
 VkImageView MultisampleTargetView(const Context& context, const ColorTarget& target, std::shared_ptr<void>& owner, VkImage* image = nullptr);
 bool RepeatMultisampleTargetView(const Context& context, const ColorTarget& target, const std::shared_ptr<void>& owner, VkImage image, VkImageView view);
-void PrepareMultisampleTargetForDraw_nid_no_patch(const Context& context, const ColorTarget& target);
+void PrepareMultisampleTargetForDraw_nid_no_patch(const Context& context, const ColorTarget& target, bool drawn = true);
 void KeepMultisampleTarget_nid_no_patch(const std::shared_ptr<void>& owner);
+std::shared_ptr<void> ResidentMultisampleOwner(const Context& context, const ColorTarget& target);
 void MaterializeMultisampleTargetClear(const Context& context, const ColorTarget& target);
 VkImageView MultisampleTargetStorageView(const Context& context, const GuestTextureResource& resource, bool uintStorage = false);
 bool MultisampleTargetStorable(const Context& context, const ColorTarget& target);
@@ -155,13 +156,31 @@ void ClaimMultisampleTargetMemory(std::uint64_t address, std::uint64_t bytes);
 bool MultisampleColorTargetOverlaps(std::uint64_t address, std::uint64_t bytes);
 void MultisampleTargetsHoldSamples(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, std::span<bool> over);
 std::uint64_t MultisampleGuardSerial();
-void ClaimMultisampleTargetStore(std::uint64_t address, std::uint64_t bytes);
+void ClaimMultisampleTargetStore(std::uint64_t address, std::uint64_t bytes, std::vector<std::shared_ptr<std::atomic<bool>>>* taken = nullptr);
+class MultisampleStoreClaims {
+public:
+    MultisampleStoreClaims() = default;
+    MultisampleStoreClaims(const MultisampleStoreClaims&) = delete;
+    MultisampleStoreClaims& operator=(const MultisampleStoreClaims&) = delete;
+    ~MultisampleStoreClaims() { if (!claims.empty()) release(); }
+    void Claim(std::uint64_t address, std::uint64_t bytes) { ClaimMultisampleTargetStore(address, bytes, &claims); }
+    bool ClaimOwner(std::shared_ptr<std::atomic<bool>> owner);
+    void Commit() { claims.clear(); }
+
+private:
+    void release() noexcept;
+
+    std::vector<std::shared_ptr<std::atomic<bool>>> claims;
+};
 void GuardOneFragmentFmask(const Context& context, const ColorTarget& target);
 bool HoldsMultisampleTargetsLock();
 void RequireNoMultisampleTarget(std::uint64_t address, std::size_t bytes, const char* access, DepthReadCause cause = DepthReadCause::Access);
 void RequireNoMultisampleColorTarget(std::uint64_t address, std::size_t bytes, const char* access);
 void RetireMultisampleColorTarget(const std::shared_ptr<std::atomic<bool>>& active);
 void RetireMultisampleColorTargetsOnFmaskWrite(std::uint64_t address, std::size_t bytes);
+void ClaimMultisampleColorTargetsUnderFill(std::uint64_t address, std::size_t bytes);
+bool StoreClaimsMultisampleTargets(std::uint64_t address, std::size_t bytes);
+void ClaimMultisampleTargetsUnderStore(std::uint64_t address, std::size_t bytes);
 std::vector<std::pair<std::uint64_t, std::uint64_t>> HostOnlySampleRanges(std::uint64_t address, std::size_t bytes);
 struct RetiredGpuOwners {
     std::size_t color = 0;

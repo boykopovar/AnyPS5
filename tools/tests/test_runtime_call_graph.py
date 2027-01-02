@@ -80,6 +80,18 @@ class RuntimeCallGraphTests(unittest.TestCase):
         self.assertEqual(result["unresolved"]["current"], [])
         self.assertIn("1 unresolved edges", runtime_call_graph.comparison_report(result))
 
+    def test_equal_rank_edges_use_provider_address_for_full_and_limited_order(self):
+        high = edge(consumer=None, consumer_offset=None, address="0x9980", provider=None,
+                    provider_offset=None, provider_address="0x20")
+        low = {**high, "provider": {**high["provider"], "address": "0x10"}}
+        for records in ([high, low], [low, high]):
+            with self.subTest(order=[record["provider"]["address"] for record in records]):
+                value = {**document(), "edges": records}
+                graph = runtime_call_graph.validate_graph(value, "graph")
+                limited = runtime_call_graph.validate_graph(value, "graph", limit=1)
+                self.assertEqual([record["provider"]["address"] for record in graph["edges"]], ["0x10", "0x20"])
+                self.assertEqual([record["provider"]["address"] for record in limited["edges"]], ["0x10"])
+
     def test_loader_accepts_utf8_bom(self):
         self.path.write_bytes(json.dumps(document()).encode("utf-8-sig"))
         graph = runtime_call_graph.load_graph(self.path)
@@ -133,6 +145,50 @@ class RuntimeCallGraphTests(unittest.TestCase):
         self.assertIn("&lt;unresolved&gt; (0x9980)", text)
         self.assertIn("&lt;unresolved&gt; (0xabc0)", text)
         self.assertNotIn("engine.guest.prx", text)
+
+    def test_unresolved_endpoint_selectors_keep_both_and_legacy_semantics(self):
+        caller_only = edge(calls=1, consumer=None, consumer_offset=None, address="0x9910", name="sceCallerOnly")
+        provider_only = edge(calls=3, provider=None, provider_offset=None, provider_address="0x9930", name="sceProviderOnly")
+        both = edge(calls=2, consumer=None, consumer_offset=None, address="0x9920", name="sceBothMissing",
+                    provider=None, provider_offset=None, provider_address="0x9940")
+        provider_only["import"]["library"] = "libSceNet"
+        tool = Path(runtime_call_graph.__file__)
+
+        selections = ((["--unresolved-endpoint", "consumer"], {"sceCallerOnly", "sceBothMissing"}, 2),
+                      (["--unresolved-endpoint", "provider"], {"sceProviderOnly", "sceBothMissing"}, 2),
+                      (["--unresolved-endpoint", "both"], {"sceBothMissing"}, 1),
+                      (["--unresolved"], {"sceCallerOnly", "sceProviderOnly", "sceBothMissing"}, 3))
+        self.write(document([caller_only, provider_only, both]))
+        for options, names, count in selections:
+            for json_output in (False, True):
+                arguments = [*options] + (["--json"] if json_output else [])
+                with self.subTest(options=options, json_output=json_output):
+                    done = subprocess.run([sys.executable, str(tool), str(self.path), *arguments],
+                                          capture_output=True, text=True, timeout=10)
+                    self.assertEqual(done.returncode, 0, done.stderr)
+                    if json_output:
+                        data = json.loads(done.stdout)
+                        self.assertEqual(len(data["edges"]), count)
+                        self.assertEqual({item["import"]["name"] for item in data["edges"]}, names)
+                    else:
+                        self.assertIn(f"{count} shown edges", done.stdout)
+                        for name in names:
+                            self.assertIn(name, done.stdout)
+
+        filtered = runtime_call_graph.load_graph(self.path, library="libSceAudioOut", limit=1,
+                                                 unresolved_endpoint="provider")
+        self.assertEqual([item["import"]["name"] for item in filtered["edges"]], ["sceBothMissing"])
+
+        conflict = subprocess.run([sys.executable, str(tool), str(self.path), "--unresolved",
+                                   "--unresolved-endpoint", "consumer"], capture_output=True, text=True, timeout=10)
+        self.assertEqual(conflict.returncode, 2)
+        self.assertEqual(conflict.stdout, "")
+        self.assertIn("cannot be combined", conflict.stderr)
+
+    def test_unresolved_endpoint_selection_rejects_conflicting_api_flags(self):
+        with self.assertRaisesRegex(ValueError, "cannot be combined"):
+            runtime_call_graph.validate_graph(document(), "graph.json", unresolved_only=True,
+                                              unresolved_endpoint="consumer")
 
     def test_markdown_cells_escape_pipes_and_newlines(self):
         graph = runtime_call_graph.load_graph(self.write(document([edge(name="line|one\ntwo")])))

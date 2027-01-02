@@ -7,7 +7,8 @@ REPOSITORY = Path(__file__).resolve().parents[2]
 PORTABILITY = ".github/workflows/emscripten-libraries.yml"
 WORKFLOWS = (".github/workflows/release.yml", PORTABILITY)
 CLONE = re.compile(r"git clone --depth 1 --branch (\S+) https://github.com/emscripten-core/emsdk\.git")
-INSTALL = re.compile(r'"\$RUNNER_TEMP/emsdk/emsdk" (?:install|activate) (\S+)')
+INSTALL = re.compile(r'"\$RUNNER_TEMP/emsdk/emsdk" (install|activate) (\S+)')
+RELEASE = re.compile(r"^\d+\.\d+\.\d+$")
 
 
 class EmsdkPinTests(unittest.TestCase):
@@ -19,6 +20,11 @@ class EmsdkPinTests(unittest.TestCase):
         self.assertIsNotNone(match)
         return match.group(1)
 
+    def assert_pinned_workflow(self, text):
+        clone = self.clone_version(text)
+        self.assertRegex(clone, RELEASE)
+        self.assertEqual(INSTALL.findall(text), [("install", clone), ("activate", clone)])
+
     def test_every_emsdk_clone_is_a_release_tag(self):
         for name in WORKFLOWS:
             with self.subTest(workflow=name):
@@ -26,11 +32,31 @@ class EmsdkPinTests(unittest.TestCase):
 
     def test_each_job_installs_and_activates_the_version_it_clones(self):
         for name in WORKFLOWS:
-            text = self.workflow(name)
-            clone = self.clone_version(text)
-            versions = INSTALL.findall(text)
             with self.subTest(workflow=name):
-                self.assertEqual(versions, [clone, clone])
+                self.assert_pinned_workflow(self.workflow(name))
+
+    def test_invalid_release_and_setup_order_are_rejected(self):
+        for name in WORKFLOWS:
+            text = self.workflow(name)
+            version = self.clone_version(text)
+            install = f'"$RUNNER_TEMP/emsdk/emsdk" install {version}'
+            activate = f'"$RUNNER_TEMP/emsdk/emsdk" activate {version}'
+            reordered = re.sub(
+                re.escape(install) + r"(\r?\n[ \t]*)" + re.escape(activate),
+                lambda match: activate + match.group(1) + install,
+                text,
+                count=1,
+            )
+            self.assertNotEqual(reordered, text)
+            mutations = {
+                "latest instead of a release tag": text.replace(version, "latest"),
+                "repeated install without activation": text.replace(activate, install, 1),
+                "activation before installation": reordered,
+            }
+            for mutation, changed in mutations.items():
+                with self.subTest(workflow=name, mutation=mutation):
+                    with self.assertRaises(AssertionError):
+                        self.assert_pinned_workflow(changed)
 
     def test_the_release_and_the_portability_job_use_the_same_version(self):
         clones = {name: self.clone_version(self.workflow(name)) for name in WORKFLOWS}

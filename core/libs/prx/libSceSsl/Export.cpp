@@ -111,6 +111,7 @@ constexpr std::uint32_t FlagNotAfterCheck = 0x8;
 constexpr std::uint32_t FlagNotBeforeCheck = 0x10;
 constexpr std::uint32_t FlagKnownCaCheck = 0x20;
 constexpr std::uint32_t VerifyOptionMask = 0x3f;
+constexpr std::uint32_t DisableVerifyOptionMask = VerifyOptionMask | 0x2000;
 constexpr std::uint32_t InitialVerifyOptions = FlagServerVerify | FlagCnCheck | FlagKnownCaCheck;
 
 constexpr std::int64_t TicksPerSecond = 1000000;
@@ -444,6 +445,7 @@ struct Session {
     bool verifying = false;
     bool verified = false;
     bool closed = false;
+    bool ended = false;
     bool reset = false;
     bool gone = false;
     int verifyResult = 0;
@@ -842,29 +844,32 @@ int APS5_VABI sceSslLoadCert(int sslCtxId, int caCertNum, SceSsl::Data** caList,
         }
         authorities.push_back(std::move(chain));
     }
-    context.authorities.reserve(Add(context.authorities.size(), authorities.size()));
-    context.certificateHandles.reserve(Add(context.certificateHandles.size(), handles.size()));
-    for (auto& chain : authorities) context.authorities.push_back(std::move(chain));
-    for (auto& handle : handles) context.certificateHandles.push_back(std::move(handle));
+    std::shared_ptr<Identity> identity = context.identity;
+    bool replaceIdentity = false;
     if (cert) {
         SceSsl::Data localCert{};
         if (!CopyGuestIn(localCert, cert)) return ErrorInvalidValue;
         if (!localCert.ptr) return static_cast<int>(0x80951771);
-        context.identity = std::make_shared<Identity>();
-        context.identity->chain = ParseCertificate(localCert);
+        identity = std::make_shared<Identity>();
+        identity->chain = ParseCertificate(localCert);
+        replaceIdentity = true;
     }
     if (privateKey) {
         SceSsl::Data localKey{};
         if (!CopyGuestIn(localKey, privateKey)) return ErrorInvalidValue;
         if (!localKey.ptr) return static_cast<int>(0x80951771);
-        if (!context.identity) context.identity = std::make_shared<Identity>();
-        auto identity = std::make_shared<Identity>(*context.identity);
-        context.identity = identity;
-        identity->key.reset();
         auto bytes = Allocate(localKey.size);
         if (localKey.size != 0 && !CopyGuestInBytes(bytes.get(), localKey.ptr, localKey.size)) return ErrorInvalidValue;
-        identity->key = std::make_shared<EncodedPrivateKey>(EncodedPrivateKey{std::move(bytes), localKey.size});
+        auto encoded = std::make_shared<EncodedPrivateKey>(EncodedPrivateKey{std::move(bytes), localKey.size});
+        if (!replaceIdentity) identity = identity ? std::make_shared<Identity>(*identity) : std::make_shared<Identity>();
+        identity->key = std::move(encoded);
+        replaceIdentity = true;
     }
+    context.authorities.reserve(Add(context.authorities.size(), authorities.size()));
+    context.certificateHandles.reserve(Add(context.certificateHandles.size(), handles.size()));
+    for (auto& chain : authorities) context.authorities.push_back(std::move(chain));
+    for (auto& handle : handles) context.certificateHandles.push_back(std::move(handle));
+    if (replaceIdentity) context.identity = std::move(identity);
     return 0;
 }
 
@@ -1219,6 +1224,7 @@ int APS5_VABI sceSslRead(int sslConnectionId, void* buf, size_t len, int flags) 
             if (flags != 0 || session->singleTransfer) break;
             continue;
         }
+        if (session->ended) break;
         if (flags == 3 && !session->peekBuffer) session->peekBuffer = Allocate(MBEDTLS_SSL_IN_CONTENT_LEN);
         const int result = flags == 3
             ? mbedtls_ssl_read(&session->ssl, session->peekBuffer.get(), MBEDTLS_SSL_IN_CONTENT_LEN)
@@ -1232,7 +1238,10 @@ int APS5_VABI sceSslRead(int sslConnectionId, void* buf, size_t len, int flags) 
             if (flags != 0 || session->singleTransfer) break;
             continue;
         }
-        if (result == 0 || result == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY || result == MBEDTLS_ERR_SSL_CONN_EOF) break;
+        if (result == 0 || result == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY || result == MBEDTLS_ERR_SSL_CONN_EOF) {
+            session->ended = result == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY;
+            break;
+        }
         const int code = session->Code(result, Operation::Read);
         if (code == 0) session->Fail(__func__, result);
         if (received) break;
@@ -1340,7 +1349,7 @@ int APS5_VABI sceSslDisableVerifyOption(int sslConnectionId, std::uint32_t optio
     std::lock_guard lock(State().mutex);
     auto* connection = FindConnection(sslConnectionId);
     if (!connection) return ErrorInvalidId;
-    if (option & ~VerifyOptionMask) return ErrorInvalidValue;
+    if (option & ~DisableVerifyOptionMask) return ErrorInvalidValue;
     connection->verifyOptions &= ~option;
     return 0;
 }

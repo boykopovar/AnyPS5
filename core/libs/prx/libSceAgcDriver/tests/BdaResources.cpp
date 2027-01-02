@@ -3,6 +3,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ResidentMirror.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestHeap.hpp"
 #include "prx/libc/include/GuestArena.hpp"
@@ -17,6 +18,7 @@
 #endif
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -291,7 +293,8 @@ void readTrappableImportTests(const Context& context) {
 
 #if defined(__linux__)
 void trappedImportTests(const Context& context) {
-    if (!GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix() || !GuestWriteWatch::GuestWriteWatchSetReadTrapResolver_nid_postfix(+[](std::uintptr_t, std::uintptr_t) {})) {
+    static std::atomic<unsigned> resolves{0};
+    if (!GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix() || !GuestWriteWatch::GuestWriteWatchSetReadTrapResolver_nid_postfix(+[](std::uintptr_t, std::uintptr_t) { resolves.fetch_add(1, std::memory_order_acq_rel); })) {
         std::cout << "trapped import tests skipped, the device lacks the userfaultfd write watch read traps need\n";
         return;
     }
@@ -313,11 +316,15 @@ void trappedImportTests(const Context& context) {
     };
     Require(GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(first + page, page), "a page of the import range was not trapped");
     registry(true);
+    GuestWriteWatch::GuestWriteWatchSetReadTrapBypass_nid_postfix(&LabelTrapBypassed);
     {
+        const std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
         GuestBufferMemory leased(importing);
         leased.AcquireRegistered();
         Require(HostImportFor(importing, first, 2 * half) == nullptr && !HostImportCovers(importing, first, 2 * half), "an import pinned a range with a read-trapped page");
+        Require(resolves.load(std::memory_order_acquire) == 0 && !GuestWriteWatch::GuestWriteWatchBeginUntrappedAccess_nid_postfix(block, 2 * half), "the read trap in a refused import range was resolved although the GPU mutex was held");
     }
+    GuestWriteWatch::GuestWriteWatchSetReadTrapBypass_nid_postfix(nullptr);
     GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(first + page, page);
     {
         GuestBufferMemory leased(importing);
@@ -3621,6 +3628,7 @@ void spacePatchedAfterImportChangeTests(const Context& context) {
     auto importing = context;
     importing.hostImportAlignment = bytes;
     std::array<void*, 4> blocks{};
+    auto* region = static_cast<std::uint8_t*>(::operator new((2 * blocks.size() - 1) * bytes, std::align_val_t{bytes}));
     std::array<std::uintptr_t, 4> at{};
     const auto change = [&](std::size_t index, bool add) {
         auto* mutation = GuestAllocations::GuestAllocationsBegin_nid_postfix();
@@ -3629,7 +3637,7 @@ void spacePatchedAfterImportChangeTests(const Context& context) {
         GuestAllocations::GuestAllocationsEnd_nid_postfix(mutation);
     };
     for (std::size_t index = 0; index < blocks.size(); ++index) {
-        blocks[index] = ::operator new(bytes, std::align_val_t{bytes});
+        blocks[index] = region + 2 * index * bytes;
         std::memset(blocks[index], static_cast<int>(0x40 + index), bytes);
         at[index] = reinterpret_cast<std::uintptr_t>(blocks[index]);
         change(index, true);
@@ -3662,6 +3670,7 @@ void spacePatchedAfterImportChangeTests(const Context& context) {
     NoteHostImportFrame();
     NoteHostImportFrame();
     SetHostImportBudget(HostImportLiveBytes());
+    Require(!HostImportCovers(importing, at[3], 16), "the eviction target was already imported before its first use");
     const auto epoch = HostImportEpoch();
     use(3);
     Require(HostImportCovers(importing, at[3], 16) && !HostImportCovers(importing, at[2], 16) && HostImportEpoch() != epoch, "a range over the budget did not evict the least recent import");
@@ -3671,7 +3680,7 @@ void spacePatchedAfterImportChangeTests(const Context& context) {
     if (after.enabled) Require(after.hits == before.hits + 1 && after.patchedEpoch == before.patchedEpoch + 1 && after.rebuiltEpoch == before.rebuiltEpoch, "an import change outside the cached address space rebuilt it instead of patching it");
     SetHostImportBudget(0);
     for (std::size_t index = 0; index < blocks.size(); ++index) change(index, false);
-    for (auto* block : blocks) ::operator delete(block, std::align_val_t{bytes});
+    ::operator delete(region, std::align_val_t{bytes});
 }
 
 void spaceWriteMergedPastImportTests(const Context& context, const BdaTestAccess& access) {

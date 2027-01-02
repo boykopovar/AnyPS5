@@ -894,6 +894,14 @@ static Ngs2CustomSamplerRackOption LegacySamplerRackOption(const Ngs2CustomModul
     return rack;
 }
 
+static std::int32_t APS5_VABI ReplaceSamplerUserFx(Ngs2UserFxProcessContext* context) {
+    const auto id = static_cast<std::uint32_t>(context->user_data1);
+    const Ngs2CustomVoiceUserFxParam replacement{{}, ProcessLegacy, context->user_data2, 123, 456};
+    Require(!ControlThrows<std::runtime_error>(context->user_data0, id, replacement));
+    Require(ControlResult(context->user_data0, id + 1, replacement) == SCE_NGS2_ERROR_INVALID_PARAM_ID);
+    return SCE_NGS2_OK;
+}
+
 static void TestCustomSamplerLegacyUserFx(std::uint32_t moduleIndex) {
     const auto system = CreateSystem();
     const auto master = Mastering(system, 2);
@@ -916,13 +924,25 @@ static void TestCustomSamplerLegacyUserFx(std::uint32_t moduleIndex) {
 
     LegacyUserFxState state{};
     const auto param = Ngs2CustomVoiceUserFxParam{{}, ProcessLegacy, reinterpret_cast<std::uintptr_t>(&state), 123, 456};
-    Control(voice, SCE_NGS2_CUSTOM_VOICE_PARAM_USER_FX | (moduleIndex + FIRST_SAMPLER_POSITION), param);
+    const auto id = SCE_NGS2_CUSTOM_VOICE_PARAM_USER_FX | (moduleIndex + FIRST_SAMPLER_POSITION);
+    Control(voice, id, param);
     auto out = Render(system);
     Require(state.calls == 1 && state.flags == 3);
     for (std::uint32_t i = 0; i < Grain; i++) Require(out[i * 2] == 0.25f && out[i * 2 + 1] == 0.5f);
     out = Render(system);
     Require(state.calls == 2 && state.flags == 0);
     for (std::uint32_t i = 0; i < Grain; i++) Require(out[i * 2] == 0.25f && out[i * 2 + 1] == 0.5f);
+
+    LegacyUserFxState next{};
+    next.val0 = 0.125f;
+    next.val1 = 0.75f;
+    Control(voice, id, Ngs2CustomVoiceUserFxParam{{}, ReplaceSamplerUserFx, voice, id, reinterpret_cast<std::uintptr_t>(&next)});
+    out = Render(system);
+    Require(next.calls == 0);
+    for (float sample : out) Require(sample == 0.5f);
+    out = Render(system);
+    Require(next.calls == 1 && next.flags == 2);
+    for (std::uint32_t i = 0; i < Grain; i++) Require(out[i * 2] == next.val0 && out[i * 2 + 1] == next.val1);
 
     Ngs2CustomVoiceUserFxParam invalid{};
     invalid.header = {sizeof(invalid), 0, SCE_NGS2_CUSTOM_VOICE_PARAM_USER_FX | (moduleIndex + FIRST_SAMPLER_POSITION + 1)};
@@ -1225,8 +1245,7 @@ static void TestNativeSamplerConvolution(bool gainBefore, bool shortSource) {
 }
 #endif
 
-static void TestCustomConvolution(std::uint32_t grain, bool routed = false) {
-#ifndef APS5_NGS2_PS4_LIBRARY
+static void TestCustomConvolution(std::uint32_t grain, bool routed = false, std::vector<std::uint32_t> sizes = {}, std::uint32_t lastTap = 0) {
     const auto system = CreateSystem();
     Require(sceNgs2SystemSetGrainSamples(system, grain) == SCE_NGS2_OK);
     const auto master = Mastering(system, 2);
@@ -1259,9 +1278,10 @@ static void TestCustomConvolution(std::uint32_t grain, bool routed = false) {
     Patch(convVoice, master);
     Event(convVoice, SCE_NGS2_VOICE_EVENT_PLAY);
 
-    std::vector<float> ir(grain + 10, 0.0f);
+    if (lastTap == 0) lastTap = grain + 9;
+    std::vector<float> ir(lastTap + 1, 0.0f);
     ir[10] = 0.5f;
-    ir[grain + 9] = -0.25f;
+    ir.back() = -0.25f;
     Control(convVoice, SCE_NGS2_CUSTOM_VOICE_PARAM_CONVOLUTION, Ngs2CustomVoiceConvolutionParam{{}, ir.data(), static_cast<std::uint32_t>(ir.size()), 1.0f, 0.0f});
     const auto* unreadableIr = reinterpret_cast<const float*>(std::uintptr_t{0x10});
     Require(ControlThrows<std::runtime_error>(convVoice, SCE_NGS2_CUSTOM_VOICE_PARAM_CONVOLUTION,
@@ -1276,19 +1296,22 @@ static void TestCustomConvolution(std::uint32_t grain, bool routed = false) {
     const auto sampler = Sampler(system, impulse);
     Patch(sampler, convVoice);
     Event(sampler, SCE_NGS2_VOICE_EVENT_PLAY);
-    for (std::uint32_t frame = 0; frame < 3; ++frame) {
-        const auto out = Render(system, grain);
-        for (std::uint32_t sample = 0; sample < grain; ++sample) {
-            const auto absolute = frame * grain + sample;
+    if (sizes.empty()) sizes.assign(3, grain);
+    std::uint32_t absolute = 0;
+    for (const auto frames : sizes) {
+        Require(sceNgs2SystemSetGrainSamples(system, frames) == SCE_NGS2_OK);
+        const auto out = Render(system, frames);
+        for (std::uint32_t sample = 0; sample < frames; ++sample, ++absolute) {
             float expected = 0.0f;
             if (absolute == impulseSample + 3 + 10) expected = 0.25f;
-            if (absolute == impulseSample + 3 + grain + 9) expected = -0.125f;
+            if (absolute == impulseSample + 3 + lastTap) expected = -0.125f;
             Require(std::fabs(out[sample * 2] - expected) < 1e-3f);
             Require(std::fabs(out[sample * 2 + 1] - expected) < 1e-3f);
         }
     }
     Event(sampler, SCE_NGS2_VOICE_EVENT_STOP_IMM);
     Event(sampler, SCE_NGS2_VOICE_EVENT_PLAY);
+    Require(sceNgs2SystemSetGrainSamples(system, grain) == SCE_NGS2_OK);
     Render(system, grain);
     Event(sampler, SCE_NGS2_VOICE_EVENT_STOP_IMM);
     Event(convVoice, SCE_NGS2_VOICE_EVENT_STOP_IMM);
@@ -1298,7 +1321,6 @@ static void TestCustomConvolution(std::uint32_t grain, bool routed = false) {
     }
     Require(sceNgs2RackDestroy(rack, nullptr) == SCE_NGS2_OK);
     Require(sceNgs2SystemDestroy(system, nullptr) == SCE_NGS2_OK);
-#endif
 }
 
 static void TestCustomSamplerGain(std::uint32_t bufferCount) {
@@ -2487,6 +2509,10 @@ int main() {
     TestCustomConvolution(Grain);
     TestCustomConvolution(192);
     TestCustomConvolution(Grain, true);
+    for (const bool routed : {false, true}) {
+        TestCustomConvolution(512, routed, {512, 64, 320, 256});
+        TestCustomConvolution(512, routed, {512, 64, 320, 256, 512, 512, 448}, 2048);
+    }
     TestUserFxChain();
     TestWideCustomSubmixer();
     TestRackOptions();

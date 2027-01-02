@@ -40,10 +40,10 @@ void TestPreInitializationBounds() {
     Require(scePadEnableExtensionPort(true) == PAD_OK);
 
     for (int handle : {-1000, -1, 0, 1, 2, 16, 32, 100, 9999}) {
-        Require(scePadSetLightBarBaseBrightness(handle, 0) == PAD_ERROR_INVALID_HANDLE);
-        Require(scePadSetLightBarBaseBrightness(handle, 100) == PAD_ERROR_INVALID_HANDLE);
-        Require(scePadSetLightBarBaseBrightness(handle, 0xffffffffu) == PAD_ERROR_INVALID_HANDLE);
-        Require(scePadIsLightBarBaseBrightnessControllable(handle) == PAD_ERROR_INVALID_HANDLE);
+        Require(scePadSetLightBarBaseBrightness(handle, 0) == PAD_ERROR_NOT_INITIALIZED);
+        Require(scePadSetLightBarBaseBrightness(handle, 100) == PAD_ERROR_NOT_INITIALIZED);
+        Require(scePadSetLightBarBaseBrightness(handle, 0xffffffffu) == PAD_ERROR_NOT_INITIALIZED);
+        Require(scePadIsLightBarBaseBrightnessControllable(handle) == PAD_ERROR_NOT_INITIALIZED);
         Require(scePadDisableTriggerEffect(handle, true) == PAD_ERROR_NOT_INITIALIZED);
         Require(scePadDisableTriggerEffect(handle, false) == PAD_ERROR_NOT_INITIALIZED);
     }
@@ -179,14 +179,14 @@ void TestClosedStandardHandleBehavior() {
     const int handle0 = 1;
     Require(scePadClose_nid_postfix(handle0) == PAD_OK);
 
-    Require(scePadIsLightBarBaseBrightnessControllable(handle0) == 1);
+    Require(scePadIsLightBarBaseBrightnessControllable(handle0) == PAD_ERROR_INVALID_HANDLE);
 
     for (std::uint32_t brightness : {0u, 50u, 100u, 255u, 0xffffffffu}) {
-        Require(scePadSetLightBarBaseBrightness(handle0, brightness) == PAD_OK);
+        Require(scePadSetLightBarBaseBrightness(handle0, brightness) == PAD_ERROR_INVALID_HANDLE);
     }
 
-    Require(scePadDisableTriggerEffect(handle0, true) == PAD_OK);
-    Require(scePadDisableTriggerEffect(handle0, false) == PAD_OK);
+    Require(scePadDisableTriggerEffect(handle0, true) == PAD_ERROR_INVALID_HANDLE);
+    Require(scePadDisableTriggerEffect(handle0, false) == PAD_ERROR_INVALID_HANDLE);
 
     const int unopenedHandle = 4;
     Require(scePadIsLightBarBaseBrightnessControllable(unopenedHandle) == PAD_ERROR_INVALID_HANDLE);

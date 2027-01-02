@@ -320,6 +320,8 @@ static void CheckCheckedRanges() {
         "mbstowcs faults on a read-only destination");
     Require(faults([&] { mbsrtowcs_nid_postfix(readOnlyWide, &text, 4, state); }),
         "mbsrtowcs faults on a read-only destination");
+    Require(faults([&] { mbsrtowcs_nid_postfix(readOnlyWide, &text, 0, state); }),
+        "mbsrtowcs faults on a read-only destination without capacity");
 
     void* slotPage = MapReadOnly(&text, sizeof(text));
     auto* readOnlySlot = static_cast<const char**>(slotPage);

@@ -251,6 +251,28 @@ void RunHotplug(bool connectedAtOpen) {
     Require(clears == std::vector<int>{port} && timeline.Read(clockUs) == std::array<std::uint8_t, 2>{}, "native output left virtual haptics queued");
     Require(sceAudioOutClose(port) == 0 && closed == opened, "the recovered vibration device was not closed");
 }
+
+template<class TFlag>
+void RunFailedOpen(TFlag& failure) {
+    clockUs = 1000000;
+    failure = true;
+    const int port = sceAudioOutOpen(0x10000000, 10, 0, frames, frequency, 1);
+    failure = false;
+    Require(port == 1 && opened == 0, "a vibration port whose sound card failed did not open");
+    std::array<std::int16_t, frames * 2> samples{};
+    samples.fill(8192);
+    const auto output = [&] { Require(sceAudioOutOutput(port, samples.data()) == static_cast<int>(frames), "vibration output did not accept a grain"); };
+    const auto virtualBlocks = blocks.size();
+    const auto initialDiscoveries = discoveries.load();
+    output();
+    Require(blocks.size() == virtualBlocks + 1 && queued == 0 && discoveries == initialDiscoveries, "a failed sound card did not fall back to virtual haptics");
+    clockUs += 2000000;
+    output();
+    WaitForDiscovery(initialDiscoveries + 1);
+    if (queued == 0) output();
+    Require(opened == 1 && queued == 1, "the sound card was not retried after a failed open");
+    Require(sceAudioOutClose(port) == 0 && closed == 1, "the retried sound card was not closed with its port");
+}
 }
 
 extern "C" std::uint64_t APS5_VABI sceKernelGetProcessTime() {
@@ -376,51 +398,36 @@ int main(int argc, char** argv) {
             failController.clear();
             failOpen = true;
             openAttempts.clear();
-            std::string error;
-            try { static_cast<void>(sceAudioOutOpen(0x10000000, 10, 0, frames, frequency, 1)); }
-            catch (const std::runtime_error& exception) { error = exception.what(); }
-            Require(openAttempts.size() == 2 && error.find("DualSense Edge Wireless Controller") != std::string::npos,
-                    "the all-failed scan did not preserve the last candidate's diagnostic");
-            Require(opened == 0 && closed == 0 && paused == 0, "an all-failed scan changed device ownership");
+            RunFailedOpen(failOpen);
+            Require(openAttempts == std::vector<std::string>{"DualSense Wireless Controller", "DualSense Edge Wireless Controller", "DualSense Wireless Controller"},
+                    "the all-failed scan did not try every candidate, or the retry did not start over");
             std::puts("controller fallback tests passed");
             return 0;
         }
         if (mode == "open_failure") {
-            failOpen = true;
-            bool threw = false;
-            try { static_cast<void>(sceAudioOutOpen(0x10000000, 10, 0, frames, frequency, 1)); }
-            catch (const std::runtime_error&) { threw = true; }
-            Require(threw && opened == 0 && queued == 0, "a failed native open silently changed routes");
-            failOpen = false;
+            RunFailedOpen(failOpen);
+            opened = closed = queued = 0;
+            clockUs = 0;
             const int live = sceAudioOutOpen(0x10000000, 10, 0, frames, frequency, 1);
             Require(live == 1 && opened == 1, "first vibration device did not open");
             std::array<std::int16_t, frames * 2> samples{};
             for (int cycle = 0; cycle < 4; ++cycle) {
                 failOpen = true;
-                threw = false;
-                try { static_cast<void>(sceAudioOutOpen(0x10000000, 10, 0, frames, frequency, 1)); }
-                catch (const std::runtime_error&) { threw = true; }
+                const int failed = sceAudioOutOpen(0x10000000, 10, 0, frames, frequency, 1);
                 failOpen = false;
-                Require(threw && opened == 1 && closed == 0 && queued == cycle, "failed open changed live device ownership");
-                available = false;
-                const int recovered = sceAudioOutOpen(0x10000000, 10, 0, frames, frequency, 1);
-                available = true;
-                Require(recovered == 2, "failed open retained the second vibration slot");
-                Require(sceAudioOutClose(recovered) == 0 && closed == 0, "virtual close released the live device");
+                Require(failed == 2 && opened == 1 && closed == 0 && queued == cycle, "failed open changed live device ownership");
+                Require(sceAudioOutClose(failed) == 0 && closed == 0, "virtual close released the live device");
                 Require(sceAudioOutOutput(live, samples.data()) == static_cast<int>(frames) && queued == cycle + 1,
-                    "the original device stopped receiving vibration after rollback");
+                    "the original device stopped receiving vibration after a failed open");
             }
             Require(sceAudioOutClose(live) == 0 && closed == 1, "original vibration device was not released exactly once");
         }
         if (mode == "discovery_failure") {
-            for (bool* failure : {&failInitialize, &failEnumeration}) {
-                *failure = true;
-                bool threw = false;
-                try { static_cast<void>(sceAudioOutOpen(0x10000000, 10, 0, frames, frequency, 1)); }
-                catch (const std::runtime_error&) { threw = true; }
-                Require(threw && opened == 0 && queued == 0, "a discovery failure silently changed routes");
-                *failure = false;
-            }
+            RunFailedOpen(failInitialize);
+            opened = closed = queued = 0;
+            RunFailedOpen(failEnumeration);
+            opened = closed = queued = 0;
+            clockUs = 0;
         }
         const int expectedOpens = mode == "open_failure" ? 65 : 64;
         for (auto rate : {24000u, 48000u}) {

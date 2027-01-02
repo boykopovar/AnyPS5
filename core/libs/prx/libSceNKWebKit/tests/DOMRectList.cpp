@@ -1,4 +1,5 @@
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -177,6 +178,7 @@ static void ThrowsOnInvalidArguments() {
 }
 
 int main() {
+    ProgramSdkVersion::Set(0x09000000);
     ConstructsFromRects();
     ConstructsFromQuadBoundingBox();
     HandlesEmptyAndLargeVectors();

@@ -1,3 +1,4 @@
+#include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
@@ -117,13 +118,16 @@ int CommitterTouchesTrappedPages() {
 int main() {
     try {
 #if defined(__linux__) || defined(_WIN32)
-        return CommitterTouchesTrappedPages();
+        const int result = CommitterTouchesTrappedPages();
+        AgcDriverShutdown_nid_postfix();
+        return result;
 #else
         std::cout << "skipped, the label read traps this test drives are Linux and Windows only\n";
         return Skipped;
 #endif
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
+        try { AgcDriverShutdown_nid_postfix(); } catch (...) {}
         return 1;
     }
 }

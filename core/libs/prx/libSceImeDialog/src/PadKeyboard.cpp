@@ -482,13 +482,9 @@ StickPulse stickPulse(PadKeyboardState& state, double x, double y, const std::ar
     const double repeatInterval = std::lerp(0.20, 0.11, tilt);
     const bool edge = edges[static_cast<std::size_t>(direction - 1)];
     bool pulse = false;
-    if (state.stickDirection != direction) {
-        const bool fastRotate = state.stickDirection != 0 && now < state.stickNext;
-        pulse = state.stickDirection == 0 || edge || fastRotate;
-        state.stickDirection = direction;
-        state.stickNext = now + initialDelay;
-    } else if (edge) {
+    if (state.stickDirection != direction || edge) {
         pulse = true;
+        state.stickDirection = direction;
         state.stickNext = now + initialDelay;
     } else if (now >= state.stickNext) {
         pulse = true;
@@ -504,17 +500,17 @@ StickPulse stickPulse(PadKeyboardState& state, double x, double y, const std::ar
 }
 
 bool delayWrap(PadKeyboardState& state, int stepRow, int stepColumn, bool repeatHint, bool wraps, double now) {
-    if (state.wrapHold && (state.wrapRow != stepRow || state.wrapColumn != stepColumn)) state.wrapHold = false;
-    if (!wraps) return false;
-    const bool sameDirection = state.wrapHold && state.wrapRow == stepRow && state.wrapColumn == stepColumn;
-    if (!repeatHint && !sameDirection) return false;
-    if (!sameDirection) {
-        state.wrapHold = true;
+    if (!wraps || !repeatHint) {
+        state.wrapHold = false;
+        return false;
+    }
+    if (!state.wrapHold || state.wrapRow != stepRow || state.wrapColumn != stepColumn) {
         state.wrapRow = stepRow;
         state.wrapColumn = stepColumn;
         state.wrapRelease = now + PadEdgeWrapHold;
     }
-    return now < state.wrapRelease;
+    state.wrapHold = now < state.wrapRelease;
+    return state.wrapHold;
 }
 
 void move(PadKeyboardState& state, int stepRow, int stepColumn, bool repeatHint, double now) {

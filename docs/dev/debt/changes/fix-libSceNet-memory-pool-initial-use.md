@@ -1,0 +1,5 @@
+# libSceNet
+
+## change [sceHttp2GetMemoryPoolStats, sceSslGetMemoryPoolStats, sceNetGetMemoryPoolStats]
+
+- [sceHttp2GetMemoryPoolStats, sceSslGetMemoryPoolStats, sceNetGetMemoryPoolStats](../../../core/libs/prx/libSceNet/Export.cpp) (libSceHttp2, libSceSsl, libSceNet) - the signatures `(int id, stats*)`, the layouts (pool size, peak and current use, and for Http2 and Ssl a 32-bit reserved field) and the error codes were measured on a PS5 (firmware 13.60). The pool size is the one given at init or pool creation. Http2 and Net allocate nothing from these pools. Ssl counts its certificate backend allocations and returned data against its pool; C++ bookkeeping is outside that budget. Net now reports 4 bytes of initial use and Http2 0x1640; Ssl still reports zero instead of the measured 0x15C0. Later peak and lifetime accounting is unmodelled. Ssl's allocation sizes and peak usage do not reproduce the console's. sceNetGetMemoryPoolStats returns EFAULT and sceSslGetMemoryPoolStats SSL_ERROR_INVALID_VALUE for unwritable non-null outputs, AnyPS5 safety measures absent from the probed module.

@@ -2,9 +2,12 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include "SceTypes.hpp"
+#include <cerrno>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <initializer_list>
+#include <stdexcept>
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -21,6 +24,17 @@ static constexpr int PRIO_PROTECT = 2;
 static constexpr int GuestSched_Rr = 3;
 
 static void Require(bool value) { if (!value) std::abort(); }
+
+template <typename TCall>
+static bool Faults(TCall call, const char* function) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strstr(message, function) != nullptr && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
+}
 
 static constexpr int GUEST_EFAULT = 14;
 static constexpr int SCE_KERNEL_ERROR_EFAULT = static_cast<int>(0x8002000Eu);
@@ -96,7 +110,13 @@ static void CheckBadPointers() {
         Require(scePthreadMutexattrSetpshared(attrs, 0) == sceAttrError);
         Require(scePthreadMutexattrGetpshared(attrs, &value) == sceAttrError);
         Require(value == -1);
-        Require(pthread_mutexattr_init_nid_postfix(attrs) == GUEST_EFAULT);
+        if (null) {
+            errno = 71;
+            Require(Faults([&] { pthread_mutexattr_init_nid_postfix(attrs); }, "pthread_mutexattr_init"));
+            Require(errno == 71);
+        } else {
+            Require(pthread_mutexattr_init_nid_postfix(attrs) == GUEST_EFAULT);
+        }
         Require(scePthreadMutexattrInit(attrs) == SCE_KERNEL_ERROR_EFAULT);
 
         PthreadMutexattr attr = nullptr;
@@ -104,7 +124,13 @@ static void CheckBadPointers() {
         Require(pthread_mutexattr_setprotocol_nid_postfix(&attr, PRIO_PROTECT) == 0);
         Require(pthread_mutexattr_gettype_nid_postfix(&attr, out) == GUEST_EFAULT);
         Require(pthread_mutexattr_getpshared_nid_postfix(&attr, out) == GUEST_EFAULT);
-        Require(pthread_mutexattr_getprotocol_nid_postfix(&attr, out) == GUEST_EFAULT);
+        if (null) {
+            errno = 71;
+            Require(Faults([&] { pthread_mutexattr_getprotocol_nid_postfix(&attr, out); }, "pthread_mutexattr_getprotocol"));
+            Require(errno == 71);
+        } else {
+            Require(pthread_mutexattr_getprotocol_nid_postfix(&attr, out) == GUEST_EFAULT);
+        }
         Require(pthread_mutexattr_getprioceiling_nid_postfix(&attr, out) == GUEST_EFAULT);
         Require(scePthreadMutexattrGettype(&attr, out) == SCE_KERNEL_ERROR_EFAULT);
         Require(scePthreadMutexattrGetpshared(&attr, out) == SCE_KERNEL_ERROR_EFAULT);
@@ -367,7 +393,7 @@ int main() {
     Require(pthread_mutexattr_setprotocol_nid_postfix(&attr, PRIO_NONE) == 0);
     Require(pthread_mutexattr_getprotocol_nid_postfix(&attr, &protocol) == 0 && protocol == PRIO_NONE);
     Require(pthread_mutexattr_getprioceiling_nid_postfix(&attr, &ceiling) == GUEST_EINVAL);
-    Require(pthread_mutexattr_getprotocol_nid_postfix(&attr, nullptr) == GUEST_EFAULT);
+    Require(Faults([&] { pthread_mutexattr_getprotocol_nid_postfix(&attr, nullptr); }, "pthread_mutexattr_getprotocol"));
     Require(pthread_mutexattr_getprioceiling_nid_postfix(&attr, nullptr) == GUEST_EINVAL);
     Require(pthread_mutexattr_destroy_nid_postfix(&attr) == 0);
     CheckInvalidPriorityAttribute(&attr);

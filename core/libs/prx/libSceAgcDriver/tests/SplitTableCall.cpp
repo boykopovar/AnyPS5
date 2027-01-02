@@ -234,6 +234,12 @@ void CheckMergedTableCalls() {
     Check(MergeTableCalls(program, calls, sccCallees, false, refusal).has_value(), "a callee reading SCC on entry blocks the merge although each loop writes SCC before its call: " + refusal);
     Check(!MergeTableCalls(openProgram, openCalls, sccCallees, false, refusal).has_value() && refusal.find("a callee reads SCC on entry") != std::string::npos, "a callee reading SCC on entry merged although SCC reaches a call unwritten: " + refusal);
     Check(MergeTableCalls(openProgram, openCalls, callees, false, refusal).has_value(), "callees that write SCC before reading it do not merge: " + refusal);
+    const auto sameMerge = [](const std::optional<MergedTableCalls>& left, const std::optional<MergedTableCalls>& right) { return left && right && left->code == right->code; };
+    Check(sameMerge(MergeTableCalls(openProgram, openCalls, callees, false, refusal), MergeTableCalls(openProgram, openCalls, callees, false, refusal)), "merging the same table calls again gives another program");
+    const auto both = MergeTableCalls(program, calls, callees, false, refusal);
+    Check(MergeTableCalls(program, calls, std::span(callees).first(1), false, refusal).has_value(), "the first callee alone does not merge: " + refusal);
+    Check(sameMerge(both, MergeTableCalls(program, calls, callees, false, refusal)), "callees that leave the table and come back give another program");
+    for (int again = 0; again < 2; ++again) Check(!MergeTableCalls(openProgram, openCalls, sccCallees, false, refusal).has_value() && refusal.find("a callee reads SCC on entry") != std::string::npos, "a callee read again at the same address kept the registers of its former code: " + refusal);
     auto far = loop;
     far.insert(far.end(), 0x8000u, 0xbf800000u);
     far.insert(far.end(), loop.begin(), loop.end());

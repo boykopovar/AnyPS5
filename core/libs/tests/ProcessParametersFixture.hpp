@@ -1,6 +1,7 @@
 #ifndef CORE_LIBS_TESTS_PROCESSPARAMETERSFIXTURE_HPP
 #define CORE_LIBS_TESTS_PROCESSPARAMETERSFIXTURE_HPP
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -15,7 +16,6 @@
 #include <unistd.h>
 #elif defined(__APPLE__)
 #include "prx/libc/include/specifics/linux/ElfTypes.hpp"
-#include <array>
 #endif
 
 namespace ProcessParametersFixture {
@@ -106,6 +106,19 @@ bool Install(std::byte* process, std::size_t size) {
 #else
     return false;
 #endif
+}
+
+[[maybe_unused]] bool SetCompiledSdkVersion(std::uint32_t version) {
+    alignas(16) static std::array<std::byte, 0x40> process{};
+    std::memcpy(process.data() + 0x10, &version, sizeof(version));
+    static const bool installed = [] {
+        const std::uint64_t size = process.size();
+        const std::uint32_t magic = 0x4942524f;
+        std::memcpy(process.data(), &size, sizeof(size));
+        std::memcpy(process.data() + 8, &magic, sizeof(magic));
+        return Install(process.data(), process.size());
+    }();
+    return installed;
 }
 
 }

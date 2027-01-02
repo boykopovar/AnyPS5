@@ -81,7 +81,8 @@ void walkGraph(std::span<const std::uint8_t> text, VirtualAddress textVaddr, Vir
 
     enqueue(entryVaddr);
     for (VirtualAddress va : extraEntries) enqueue(va);
-    for (VirtualAddress va : relativeRelocations.Targets()) takeAddress(va);
+    if (data != nullptr)
+        for (VirtualAddress va : relativeRelocations.Targets()) takeAddress(va);
 
     while (!worklist.empty() || !speculative) {
         if (worklist.empty()) {

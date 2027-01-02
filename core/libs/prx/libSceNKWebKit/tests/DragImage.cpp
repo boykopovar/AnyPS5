@@ -1,16 +1,20 @@
 #include "prx/libcairo/include/Surface.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/tests/CountedImage.hpp"
+#include "prx/libSceNKWebKit/tests/HeapUse.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
 
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <new>
 #include <stdexcept>
+#include <vector>
 
 using NKWebKit::WebCoreAbi::DragImage;
 using NKWebKit::WebCoreAbi::Image;
-using NKWebKit::WebCoreAbi::Path;
+using Path = NKWebKit::WebCoreAbi::DragImagePath;
 using NKWebKit::WebCoreAbi::PathImpl;
 using NKWebKit::WebCoreAbi::PathLineTo;
 using NKWebKit::WebCoreAbi::PathRoundedRect;
@@ -324,30 +328,73 @@ static void DestructsFullyPopulatedReproducibleState() {
     _ZN7WebCore9DragImageD1Ev(&nullPath);
 }
 
-static void DtorThrowsForUnmodeledIndicatorImage() {
+static void ReleasesImages() {
     for (auto destruct : {&_ZN7WebCore9DragImageD1Ev, &_ZN7WebCore9DragImageD2Ev}) {
-        DragImage image;
-        Construct(&image);
-        image.m_indicatorData.engaged = true;
-        image.m_indicatorData.value.contentImage.ptr = reinterpret_cast<Image*>(1);
-        Require(ThrowsNotImplemented([&] { destruct(&image); }));
-        _ZN3WTF8fastFreeEPv(image.m_indicatorData.value.textRectsInBoundingRectCoordinates.buffer);
+        for (auto move : {&_ZN7WebCore9DragImageC1EOS0_, &_ZN7WebCore9DragImageC2EOS0_}) {
+            CountedImage highlight(1);
+            CountedImage withoutSelection(3);
+            CountedImage content(1);
+            DragImage source;
+            DragImage target;
+            Construct(&source);
+            source.m_indicatorData.engaged = true;
+            FillIndicatorData(source.m_indicatorData.value);
+            HoldImages(source.m_indicatorData.value, highlight, withoutSelection, content);
+            move(&target, &source);
+            Require(source.m_indicatorData.engaged && HoldsImages(source.m_indicatorData.value, nullptr, nullptr, nullptr));
+            Require(HoldsImages(target.m_indicatorData.value, highlight.Get(), withoutSelection.Get(), content.Get()));
+            Require(highlight.References() == 1 && withoutSelection.References() == 3 && content.References() == 1);
+            destruct(&source);
+            Require(withoutSelection.References() == 3 && CountedImage::WereDestroyed({}));
+            destruct(&target);
+            Require(HoldsImages(target.m_indicatorData.value, nullptr, nullptr, nullptr) && withoutSelection.References() == 2);
+            Require(CountedImage::WereDestroyed({content.Get(), highlight.Get()}));
+        }
     }
-    DragImage highlight;
-    Construct(&highlight);
-    highlight.m_indicatorData.engaged = true;
-    highlight.m_indicatorData.value.contentImageWithHighlight.ptr = reinterpret_cast<Image*>(1);
-    Require(ThrowsNotImplemented([&] { _ZN7WebCore9DragImageD2Ev(&highlight); }));
-    _ZN3WTF8fastFreeEPv(highlight.m_indicatorData.value.textRectsInBoundingRectCoordinates.buffer);
-    DragImage withoutSelection;
-    Construct(&withoutSelection);
-    withoutSelection.m_indicatorData.engaged = true;
-    withoutSelection.m_indicatorData.value.contentImageWithoutSelection.ptr = reinterpret_cast<Image*>(1);
-    Require(ThrowsNotImplemented([&] { _ZN7WebCore9DragImageD2Ev(&withoutSelection); }));
-    _ZN3WTF8fastFreeEPv(withoutSelection.m_indicatorData.value.textRectsInBoundingRectCoordinates.buffer);
 }
 
-static void MoveConstructAdoptsUnmodeledIndicatorImage() {
+static void AssignsImages() {
+    CountedImage old(1);
+    CountedImage kept(5);
+    CountedImage incoming(1);
+    DragImage target;
+    DragImage source;
+    DragImage empty;
+    for (DragImage* image : {&target, &source, &empty}) Construct(image);
+    target.m_indicatorData.engaged = true;
+    source.m_indicatorData.engaged = true;
+    HoldImages(target.m_indicatorData.value, old, kept, kept);
+    source.m_indicatorData.value.contentImageWithoutSelection.ptr = incoming.Get();
+    source.m_indicatorData.value.contentImage.ptr = kept.Get();
+    _ZN7WebCore9DragImageaSEOS0_(&target, &source);
+    Require(HoldsImages(target.m_indicatorData.value, nullptr, incoming.Get(), kept.Get()) && HoldsImages(source.m_indicatorData.value, nullptr, nullptr, nullptr));
+    Require(incoming.References() == 1 && kept.References() == 3 && CountedImage::WereDestroyed({old.Get()}));
+    _ZN7WebCore9DragImageaSEOS0_(&target, &empty);
+    Require(!target.m_indicatorData.engaged && kept.References() == 2 && CountedImage::WereDestroyed({incoming.Get()}));
+    for (DragImage* image : {&target, &source, &empty}) _ZN7WebCore9DragImageD2Ev(image);
+    Require(kept.References() == 2 && CountedImage::WereDestroyed({}));
+}
+
+static void RefusesUnreachableImages() {
+    Image withoutTable{nullptr, 1};
+    CountedImage valid(2);
+    for (Image* const broken : {reinterpret_cast<Image*>(1), reinterpret_cast<Image*>(8), &withoutTable}) {
+        for (auto member : {&TextIndicatorData::contentImageWithHighlight, &TextIndicatorData::contentImageWithoutSelection, &TextIndicatorData::contentImage}) {
+            DragImage image;
+            DragImage other;
+            Construct(&image);
+            Construct(&other);
+            image.m_indicatorData.engaged = true;
+            HoldImages(image.m_indicatorData.value, valid, valid, valid);
+            (image.m_indicatorData.value.*member).ptr = broken;
+            for (auto destruct : {&_ZN7WebCore9DragImageD1Ev, &_ZN7WebCore9DragImageD2Ev}) Require(ThrowsNotImplemented([&] { destruct(&image); }));
+            Require(ThrowsNotImplemented([&] { _ZN7WebCore9DragImageaSEOS0_(&image, &other); }));
+            Require(image.m_indicatorData.engaged && (image.m_indicatorData.value.*member).ptr == broken && valid.References() == 2);
+        }
+    }
+}
+
+static void MoveConstructAdoptsUnreachableImage() {
     DragImage source;
     Construct(&source);
     source.m_indicatorData.engaged = true;
@@ -554,7 +601,130 @@ static void ThrowsForOutOfLineColor() {
     _ZN7WebCore9DragImageD2Ev(&movedOnto);
 }
 
+static void MovesTheColorInTheFormOfTheProgram(std::uint32_t sdkVersion, std::uint64_t first, std::uint64_t second, std::uint64_t invalid) {
+    ProgramSdkVersion::Set(sdkVersion);
+    DragImage source;
+    DragImage target;
+    Construct(&source);
+    Construct(&target);
+    auto& sourceColor = source.m_indicatorData.value.estimatedBackgroundColor.m_colorAndFlags;
+    auto& targetColor = target.m_indicatorData.value.estimatedBackgroundColor.m_colorAndFlags;
+    source.m_indicatorData.engaged = true;
+    sourceColor = first;
+    _ZN7WebCore9DragImageC1EOS0_(&target, &source);
+    Require(targetColor == first && sourceColor == invalid);
+    sourceColor = second;
+    _ZN7WebCore9DragImageaSEOS0_(&target, &source);
+    Require(targetColor == second && sourceColor == invalid);
+    _ZN7WebCore9DragImageaSEOS0_(&target, &source);
+    Require(targetColor == invalid && sourceColor == invalid);
+    _ZN7WebCore9DragImageD1Ev(&source);
+    _ZN7WebCore9DragImageD2Ev(&target);
+}
+
+struct StoredColor {
+    std::uint32_t refCount;
+    float components[4];
+    std::uint8_t colorSpace;
+};
+
+static StoredColor* NewStoredColor(std::uint32_t refCount, float red) {
+    return new (_ZN3WTF10fastMallocEm(sizeof(StoredColor))) StoredColor{refCount, {red, 0.5f, 0.25f, 1.0f}, 0};
+}
+
+template<typename TDestroy>
+static void FreesTheOutOfLineColors(TDestroy destroy, std::uint64_t mark) {
+    std::vector<DragImage> images(4096);
+    for (DragImage& image : images) {
+        Construct(&image);
+        image.m_indicatorData.engaged = true;
+        image.m_indicatorData.value.estimatedBackgroundColor.m_colorAndFlags = reinterpret_cast<std::uintptr_t>(NewStoredColor(1, 0)) | mark;
+    }
+    const std::size_t before = LiveHeapBytes();
+    for (DragImage& image : images) destroy(&image);
+    Require(LiveHeapBytes() + images.size() * sizeof(StoredColor) / 2 < before);
+}
+
+static void ReleasesTheOutOfLineColorOfTheProgram(std::uint32_t sdkVersion, std::uint64_t mark, std::uint64_t invalid) {
+    ProgramSdkVersion::Set(sdkVersion);
+    StoredColor* first = NewStoredColor(4, 0.125f);
+    StoredColor* second = NewStoredColor(3, 0.75f);
+    const std::uint64_t firstColor = reinterpret_cast<std::uintptr_t>(first) | mark;
+    const std::uint64_t secondColor = reinterpret_cast<std::uintptr_t>(second) | mark;
+    const auto colorOf = [](DragImage& image) -> std::uint64_t& { return image.m_indicatorData.value.estimatedBackgroundColor.m_colorAndFlags; };
+    const auto hold = [&](DragImage& image, std::uint64_t color) {
+        Construct(&image);
+        image.m_indicatorData.engaged = true;
+        colorOf(image) = color;
+    };
+
+    SurfaceFlag flag;
+    DragImage image;
+    hold(image, firstColor);
+    image.m_dragImageRef.ptr = TrackedSurface(flag);
+    DragImage moved;
+    _ZN7WebCore9DragImageC1EOS0_(&moved, &image);
+    Require(colorOf(moved) == firstColor && colorOf(image) == invalid && first->refCount == 4);
+    _ZN7WebCore9DragImageD1Ev(&image);
+    Require(first->refCount == 4 && flag.destroyed == 0);
+    _ZN7WebCore9DragImageD1Ev(&moved);
+    Require(first->refCount == 3 && flag.destroyed == 1);
+
+    hold(image, firstColor);
+    _ZN7WebCore9DragImageD2Ev(&image);
+    Require(first->refCount == 2);
+
+    hold(image, firstColor);
+    hold(moved, secondColor);
+    _ZN7WebCore9DragImageaSEOS0_(&image, &moved);
+    Require(colorOf(image) == secondColor && colorOf(moved) == invalid);
+    Require(first->refCount == 1 && second->refCount == 3);
+
+    colorOf(moved) = secondColor;
+    _ZN7WebCore9DragImageaSEOS0_(&image, &moved);
+    Require(colorOf(image) == secondColor && colorOf(moved) == secondColor && second->refCount == 3);
+    _ZN7WebCore9DragImageD1Ev(&moved);
+    Require(second->refCount == 2);
+
+    DragImage empty;
+    Construct(&empty);
+    _ZN7WebCore9DragImageaSEOS0_(&image, &empty);
+    Require(!image.m_indicatorData.engaged && second->refCount == 1);
+    _ZN7WebCore9DragImageD1Ev(&image);
+    Require(second->refCount == 1);
+
+    hold(image, mark);
+    Require(ThrowsNotImplemented([&] { _ZN7WebCore9DragImageD1Ev(&image); }));
+    Require(ThrowsNotImplemented([&] { _ZN7WebCore9DragImageaSEOS0_(&image, &empty); }));
+    Require(image.m_indicatorData.engaged && colorOf(image) == mark);
+
+    SurfaceFlag targetFlag;
+    SurfaceFlag sourceFlag;
+    colorOf(image) = firstColor;
+    CairoSurface* const targetSurface = TrackedSurface(targetFlag);
+    image.m_dragImageRef.ptr = targetSurface;
+    hold(moved, mark | 8);
+    CairoSurface* const sourceSurface = TrackedSurface(sourceFlag);
+    moved.m_dragImageRef.ptr = sourceSurface;
+    Require(ThrowsNotImplemented([&] { _ZN7WebCore9DragImageaSEOS0_(&image, &moved); }));
+    Require(image.m_dragImageRef.ptr == targetSurface && moved.m_dragImageRef.ptr == sourceSurface);
+    Require(targetFlag.destroyed == 0 && sourceFlag.destroyed == 0);
+    Require(colorOf(image) == firstColor && colorOf(moved) == (mark | 8));
+    Require(first->refCount == 1 && second->refCount == 1);
+    colorOf(moved) = invalid;
+    _ZN7WebCore9DragImageD1Ev(&moved);
+
+    _ZN7WebCore9DragImageD1Ev(&image);
+    hold(image, secondColor);
+    _ZN7WebCore9DragImageD2Ev(&image);
+    _ZN7WebCore9DragImageD1Ev(&empty);
+    FreesTheOutOfLineColors(_ZN7WebCore9DragImageD1Ev, mark);
+    FreesTheOutOfLineColors(_ZN7WebCore9DragImageD2Ev, mark);
+}
+
 int main() {
+    MovesTheColorInTheFormOfTheProgram(0x09000000, 0x110400009abcdef0, 0x1105000011223344, 0);
+    ReleasesTheOutOfLineColorOfTheProgram(0x09000000, 0x110cULL << 48, 0);
     DefaultConstructsEmpty();
     MovesEmptyState();
     MovesSurfaceBetweenImages();
@@ -563,8 +733,10 @@ int main() {
     ThrowsForOutOfLineColor();
     MovesVisiblePath();
     DestructsFullyPopulatedReproducibleState();
-    DtorThrowsForUnmodeledIndicatorImage();
-    MoveConstructAdoptsUnmodeledIndicatorImage();
+    ReleasesImages();
+    AssignsImages();
+    RefusesUnreachableImages();
+    MoveConstructAdoptsUnreachableImage();
     DtorThrowsForUnmodeledPathImpl();
     MoveAssignThrowsForUnmodeledPathImpl();
     MoveAssignReplacesVisiblePathIndex();

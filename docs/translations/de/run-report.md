@@ -86,11 +86,12 @@ Jeder Textwert im Bericht durchläuft denselben Filter für Benutzernamen, Hostn
 | `averageFps`, `fpsWindowSeconds` | Bilder pro Sekunde, gemessen vom ersten bis zum letzten dargestellten Frame, und die Länge dieses Zeitfensters. Beide sind null bei weniger als zwei dargestellten Frames. |
 | `frameMs` | Perzentile der Frame-Zeit in Millisekunden: `p50`, `p90` und `p99` der Intervalle zwischen dargestellten Frames, über die letzten 2048 Intervalle. Null bei weniger als zwei dargestellten Frames oder wenn Meilensteine nicht abgedeckt sind. Für `n` sortierte Intervalle ist das Perzentil `p` der Wert an der nullbasierten Position `floor(p * n)` oder der letzte Wert, wenn diese Position hinter dem Ende liegt. Das ist dieselbe Rechnung, die der optionale Leistungs-Trace verwendet. Es ist nicht Nearest-Rank: Bei 10 Intervallen ist `p50` der 6. Wert und `p90` der 10., wo Nearest-Rank den 5. und den 9. ergibt. `tools/presentmon_compare.py` meldet Nearest-Rank, daher kann sein `p99` für dieselben Frames einen Rang niedriger liegen als dieses. |
 | `longestFrameMs` | Der längste Abstand zwischen zwei präsentierten Frames über den gesamten Lauf, in Millisekunden. Ein Frame, der den größten Teil des Laufs auf dem Bildschirm bleibt, weil die App eingefroren ist oder auf einem Bildschirm stand, der nicht neu zeichnet, ist hier sichtbar, auch wenn `averageFps` und `frameMs` gewöhnlich aussehen. Null bei weniger als zwei präsentierten Frames oder wenn Meilensteine nicht abgedeckt sind. Berichte von Builds vor diesem Feld haben kein `longestFrameMs`. |
+| `redZone` | Zählwerte zum Red-Zone-Framing, unter Windows aus dem Abschnitt `.rzframe` der ausführbaren Datei gelesen: `leaves` (gefundene Red-Zone-Leaf-Funktionen), `unframed` (Leaf-Funktionen, die ohne Frame blieben) und `imagesWithoutBounds` (Images ohne `.eh_frame`-Grenzen). Fehlt auf anderen Plattformen oder wenn die ausführbare Datei keinen Abschnitt `.rzframe` hat. |
 | `recovered`, `incomplete` | `incomplete` ist true, wenn eine Beobachtung verworfen werden musste. |
 
 ## Laufrezept
 
-Nach dem Schreiben von `anyps5-report.json` versucht die Laufzeitumgebung, `anyps5-recipe.json` daneben zu schreiben. Das Rezept enthält `run.id`, `anyps5.commit` (den Build-Commit oder null), `argv` (die Prozessargumente) und `environment` (die gesetzten `ANYPS5_*`-Variablen, die den Namensfilter passieren). `configFiles` enthält den Dateinamen aus `ANYPS5_INPUT_CONFIG`, sofern angegeben. Standard-Eingabebelegungen oder Profile pro Spiel ermittelt die Laufzeitumgebung für diese Liste nicht.
+Nach dem Schreiben von `anyps5-report.json` versucht die Laufzeitumgebung, `anyps5-recipe.json` daneben zu schreiben. Das Rezept enthält `run.id`, `anyps5.commit` (den Build-Commit oder null), `argv` (die Prozessargumente) und `environment` (die `ANYPS5_*`-Variablen, die beim Start des Prozesses gesetzt waren und den Namensfilter passieren; Werte aus der [Einstellungsdatei](USAGE.md#einstellungsdatei) gehören nicht dazu, diese nennt das Log). `configFiles` enthält den Dateinamen aus `ANYPS5_INPUT_CONFIG`, sofern angegeben. Standard-Eingabebelegungen oder Profile pro Spiel ermittelt die Laufzeitumgebung für diese Liste nicht.
 
 `input` hält fest, woher die Controller-Eingaben kamen. `recording` ist `anyps5-pad.txt`, wenn die Laufzeitumgebung die Eingaben des Laufs neben den Bericht geschrieben hat (siehe unten), sonst null, und `recordingTruncated` ist true, wenn diese Datei an ihrer Größengrenze aufgehört hat. `script`, `replay` und `record` sind die in `APS5_PAD_SCRIPT`, `APS5_PAD_REPLAY` und `APS5_PAD_RECORD` angegebenen Dateinamen ohne Ordner oder null; `scriptLoopMs` ist `APS5_PAD_SCRIPT_LOOP_MS`, wenn ein Skript in einer Schleife läuft. `live` ist true, wenn `APS5_PAD_INPUT_FILE` oder `APS5_PAD_SCRIPT_LIVE` gesetzt war, also einige Eingaben ankamen, während die App lief, und nur eine Aufzeichnung sie enthält. `keyboardIgnored` ist true, wenn `APS5_NO_PAD_INPUT` gesetzt war.
 
@@ -123,9 +124,30 @@ Werte durchlaufen denselben Textfilter wie der Bericht, sodass ein Pfad oder ein
 - `shaders.compiled` und `failed` zählen Kompilierungen dort, wo sie stattfinden (einmal pro Variante); die Wiederverwendung einer Variante, im Speicher oder aus dem Disk-Cache, zählt als Cache-Treffer.
 - `shaders.compileMs` ist die gesamte in diesen Kompilierungen verbrachte reale Zeit in Millisekunden, fehlgeschlagene eingeschlossen. `shaders.slowCompiles` zählt Kompilierungen, die länger als 100 ms gedauert haben. Beide fehlen, wenn die Shader-Abdeckung aus ist. Sie werden auf dem Rechner gemessen, auf dem die App lief; vergleiche sie daher nur auf demselben Rechner.
 - `shaders.unsupported` führt Instruktionen auf, die der Recompiler nicht übersetzen konnte, nach Kodierungsfamilie und numerischem Opcode (der Name ist null). Es führt auch Instruktionen aus Shadern auf, die vorbereitet und nie verwendet wurden, sodass ein Eintrag für sich nicht bedeutet, dass der Lauf daran gestoppt hat; das geben die Stopp-Angaben an.
-- `shaders.imageFormats` zählt Formatabfragen des Gasts, interne eingeschlossen, mit der Verwendung `other`, sowie die Formate, die die Laufzeitumgebung abgelehnt hat. Es misst, wie oft ein Format abgefragt wurde, nicht wie viele Bilder es verwendet haben. `shaders.descriptors` zählt die Bindings von Shadern, wie sie für einen Draw vorbereitet wurden; die Zahl misst Nutzung, nicht verschiedene Shader.
+- `shaders.imageFormats` zählt Formatabfragen des Gasts, ausgenommen die Prüfung der Gerätefunktionen beim Start, mit der Verwendung `other`, sowie die Formate, die die Laufzeitumgebung abgelehnt hat. Es misst, wie oft ein Format abgefragt wurde, nicht wie viele Bilder es verwendet haben. `shaders.descriptors` zählt die Bindings von Shadern, wie sie für einen Draw vorbereitet wurden; die Zahl misst Nutzung, nicht verschiedene Shader.
 - `truncated` zählt verworfene Einträge (eine Funktion, eine Instruktion, ein Format, eine Binding-Art), jeden einmal, gleich wie viele Aufrufe er hatte. Musste ein Hook eine Beobachtung aufgeben, weil der Collector belegt war, ist der zugehörige Zähler mindestens 1 und der Bericht ist als `incomplete` markiert.
 - Nichts in dieser Liste wird gesammelt, gezählt oder durchsucht, wenn der Bericht aus ist.
+
+## Grafikwarnungen
+
+`graphics.warnings` zählt Ereignisse, nach denen ein Bild falsch sein kann, obwohl der Lauf weitergeht. Schau zuerst hier nach, wenn ein Titel läuft und etwas Falsches zeigt. Ein Eintrag ist ein Hinweis, kein Beweis: Manche Titel überschreiben Ergebnisse absichtlich und sehen trotzdem richtig aus.
+
+| `id` | Was passiert ist |
+|---|---|
+| `image-results-dropped` | In den Speicher eines Bildes wurde geschrieben, während das Bild für denselben Block oder dieselbe Seite noch Ergebnisse der GPU hielt. Die geschriebenen Bytes blieben erhalten, und die Ergebnisse dieses Blocks oder dieser Seite wurden verworfen. Das ist normal, wenn ein Titel alles überschreibt. Ergebnisse, die die Laufzeitumgebung vergleichen konnte, werden nur in den 16 Bytes um einen Schreibzugriff verworfen, und diese werden nicht gezählt. |
+| `image-destroyed-with-results` | Ein Bild wurde freigegeben, bevor seine Ergebnisse den Speicher der App erreichten. Ganz am Ende eines Laufs ist das normal. |
+| `shadow-results-lost` | Ergebnisse, die die Laufzeitumgebung neben importiertem Speicher hielt, gingen verloren, als der Import endete oder sich änderte. |
+| `multisample-target-not-published` | Ein Multisample-Farbziel konnte nicht in den Speicher geschrieben werden, bevor die GPU es dort las. |
+| `write-back-failed` | Ein Schritt nach dem Ende der GPU-Arbeit schlug fehl, sodass dessen Ergebnisse im Speicher der App fehlen können. |
+| `labels-dropped` | Das Aufzeichnen von Labels, auf die die App möglicherweise wartet, schlug fehl. Einige davon wurden womöglich nicht geschrieben. |
+| `occlusion-samples-lost` | Gezählte Samples einer Occlusion-Abfrage gingen mit verworfener Arbeit verloren. |
+| `snapshot-changed` | Konstanten oder Deskriptoren änderten sich, nachdem der Draw oder Dispatch, der sie liest, vorbereitet worden war. |
+| `draw-skipped`, `dispatch-skipped` | Ein Schalter wie `APS5_SKIP_REFUSED_DRAWS`, `APS5_SKIP_REFUSED_DISPATCHES` oder `APS5_SKIP_SHADER` hat einen Draw oder Dispatch ausgelassen. |
+| `draw-not-compiled`, `dispatch-not-compiled` | Ein Draw oder Dispatch wurde ausgelassen, weil sein Shader noch kompiliert wurde. |
+| `viewport-index-ignored`, `layer-export-ignored` | Ein Shader kann einen Viewport oder Layer auswählen, dem der Draw nicht folgt. |
+| `mip-dcc-keys-ignored` | Kompressionsmetadaten eines Array- oder 3D-Farbziels mit Mipmaps werden nicht gelesen. |
+
+`count` gibt an, wie oft es passiert ist, und `firstSeconds` die Zeit seit dem Start, zu der es zum ersten Mal passierte. Die letzten drei IDs sind Einstellungen: Ihr `count` sagt, wie oft die Einstellung dekodiert wurde, nicht, wie viele Draws sie verändert hat. Die Liste ist leer, wenn nichts vermerkt wurde. `graphics` fehlt, wenn die App keine Grafikbibliothek geladen hat, und in Berichten älterer Builds.
 
 ## Listen, Abdeckung und Kürzung
 
