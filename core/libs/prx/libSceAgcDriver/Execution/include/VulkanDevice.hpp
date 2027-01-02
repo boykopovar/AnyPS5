@@ -229,6 +229,7 @@ public:
     void SealPassWriteOnly();
     bool RecordedWritesSettled(std::uint64_t address, std::size_t bytes) const;
     bool StoresPendingOver(std::uint64_t address, std::size_t bytes) const;
+    bool LandCopiesBeforeFill(std::uint64_t address, std::size_t bytes);
     bool ReadsPendingOver(std::uint64_t address, std::size_t bytes) const;
     bool CpuReadSettled(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) const;
     // Fills [address, address + bytes) of host-imported guest memory with a repeating 16-byte pattern,

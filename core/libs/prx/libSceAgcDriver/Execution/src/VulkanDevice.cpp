@@ -4765,6 +4765,21 @@ bool VulkanDevice::DumpSamplesOnGpu(std::uint64_t address, std::uint32_t blocks)
     return true;
 }
 
+bool VulkanDevice::LandCopiesBeforeFill(std::uint64_t address, std::size_t bytes) {
+    static const bool alwaysSync = std::getenv("APS5_FILL_SYNC") != nullptr;
+    if (!state->recorder) return false;
+    auto& recorder = *state->recorder;
+    bool sync = alwaysSync || state->CopiedWriterOverlaps(address, bytes);
+    if (!sync && Graphics::Recorder::PendingCompletionLabels() != 0) {
+        sync = recorder.CompletionLabelIn(address, bytes);
+        if (sync) ++fillCompletionSyncs;
+    }
+    if (!sync) return false;
+    Graphics::Recorder::CountSync(4);
+    recorder.SyncThrough(address, bytes);
+    return true;
+}
+
 bool VulkanDevice::FillBuffer(std::uint64_t address, std::size_t bytes, std::span<const std::uint32_t, 4> pattern) {
     if (!state->recorder || bytes == 0 || bytes % 16 != 0 || address % 16 != 0) return false;
     auto& recorder = *state->recorder;
@@ -4773,7 +4788,6 @@ bool VulkanDevice::FillBuffer(std::uint64_t address, std::size_t bytes, std::spa
     const Graphics::HostImport* import = Graphics::HostImportFor(context, address, bytes);
     if (import == nullptr) import = Graphics::HostImportJoinedFor(context, address, bytes);
     if (import == nullptr) return false;
-    static const bool alwaysSync = std::getenv("APS5_FILL_SYNC") != nullptr;
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     static std::uint64_t fills = 0, synced = 0, ordered = 0;
     static double syncedMs = 0;
@@ -4787,16 +4801,9 @@ bool VulkanDevice::FillBuffer(std::uint64_t address, std::size_t bytes, std::spa
     const auto fillDeferredRecordMs = deferredRecordMs;
     ++fills;
     if (recorder.PendingWriteOverlaps(address, bytes)) {
-        bool sync = alwaysSync || state->CopiedWriterOverlaps(address, bytes);
-        if (!sync && Graphics::Recorder::PendingCompletionLabels() != 0) {
-            sync = recorder.CompletionLabelIn(address, bytes);
-            if (sync) ++fillCompletionSyncs;
-        }
-        if (sync) {
+        const auto syncStart = std::chrono::steady_clock::now();
+        if (LandCopiesBeforeFill(address, bytes)) {
             ++synced;
-            const auto syncStart = std::chrono::steady_clock::now();
-            Graphics::Recorder::CountSync(4);
-            recorder.SyncThrough(address, bytes);
             syncedMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - syncStart).count();
             import = Graphics::HostImportFor(context, address, bytes);
             if (import == nullptr) import = Graphics::HostImportJoinedFor(context, address, bytes);
