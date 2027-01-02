@@ -493,6 +493,13 @@ void dialogLayoutTests() {
     std::printf("dialog layout: bounds, centring, buttons, focus\n");
 
     const VkExtent2D extent{1280, 720};
+    const auto buttonRects = [&](const std::u16string& label) {
+        return AgcDriver::LayOutDialog(dialogOf(u"Restore?", {label, u"Cancel"}, 0), extent).rects;
+    };
+    const auto slot = buttonRects(u"\U0001F4BE Restore Slot 1");
+    require(!sameRects(slot, buttonRects(u"\U0001F4BE Restore Slot 2")), "a surrogate pair hid the slot number in the last button column");
+    require(sameRects(slot, buttonRects(u"\U0001F4BE Restore Slot 12")), "a button label exceeded the column limit");
+
     const auto first = AgcDriver::LayOutDialog(dialogOf(u"Question", {u"Yes", u"No"}, 0), extent);
     const auto second = AgcDriver::LayOutDialog(dialogOf(u"Question", {u"Yes", u"No"}, 1), extent);
     require(first.bounds.x == second.bounds.x && first.bounds.width == second.bounds.width, "the focus changed the panel size");
