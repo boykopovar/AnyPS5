@@ -28,6 +28,7 @@ struct Shader;
 namespace ShaderRecompiler {
 class ShaderPreparationContext;
 struct LinkedCalls;
+struct SplitTableCallProgram;
 }
 
 namespace AgcDriver {
@@ -381,6 +382,8 @@ std::uint32_t SplitTableCallStateSlots(const SplitTableCallParts& parts);
 bool SplitTableCallContinues(const SplitTableCallParts& parts);
 std::optional<std::size_t> SplitTableCallRepeatPart(const SplitTableCallParts& parts);
 std::optional<std::size_t> SplitTableCallPartOf(const SplitTableCallParts& parts, std::uint64_t target);
+std::uint64_t SplitTableCallPartTarget(SplitTableCallParts& parts, std::size_t part);
+std::shared_ptr<const ShaderRecompiler::SplitTableCallProgram> CanonicalizeSplitTarget(const ShaderRecompiler::SplitTableCallProgram& program, std::uint64_t target);
 std::uint32_t SplitTableCallTargetSlot(const SplitTableCallParts& parts);
 void NoteSplitTableCallPartBuilding(SplitTableCallParts& parts, std::optional<std::size_t> part);
 std::vector<std::size_t> SplitTableCallPartsToTryFirst(SplitTableCallParts& parts, std::span<const std::size_t> which);

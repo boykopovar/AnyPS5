@@ -9,6 +9,8 @@
 #include "prx/libSceAgcDriver/Submit/include/Acb.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
+#include "ControlFlow/GraphBuilder.hpp"
+#include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "VulkanTestDevice.hpp"
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -477,10 +479,48 @@ void RunSampledQueues() {
     }
 }
 
+void CheckMovedCallees() {
+    constexpr std::array<std::uint64_t, 2> addresses{0x0000000812340000ull, 0x00007ff6fffff000ull};
+    const auto caller = LoopCaller(true);
+    const auto program = ShaderRecompiler::RdnaInstructionDecoder{}.Decode(caller);
+    const auto calls = ShaderRecompiler::FindTableCalls(program, ShaderRecompiler::SwappcInfo{false, 0u, UserData, Lanes});
+    Require(calls.size() == 1u, "split table call driver: the caller holds no table call");
+    std::array<std::vector<ShaderRecompiler::TableCallee>, 2> callees;
+    for (std::size_t copy = 0; copy < addresses.size(); ++copy) {
+        for (std::size_t index = 0; index < Callees().size(); ++index) {
+            auto code = Callees()[index].code;
+            code.insert(code.begin(), 0xbe9e1f00u);
+            callees[copy].push_back({addresses[copy] + index * 0x100u, std::move(code)});
+        }
+    }
+    std::array<ShaderRecompiler::SplitTableCallPrograms, 2> programs;
+    for (std::size_t copy = 0; copy < addresses.size(); ++copy) {
+        std::string refusal;
+        const auto continuation = ShaderRecompiler::ContinueTableCall(program, calls[0], callees[copy], 56u, refusal);
+        Require(continuation.has_value(), "split table call driver: the caller cannot continue: " + refusal);
+        programs[copy] = ShaderRecompiler::BuildTableCallContinuation(program, calls[0], callees[copy], *continuation);
+    }
+    for (std::size_t index = 0; index < Callees().size(); ++index) {
+        const auto name = "split table call driver: callee " + std::to_string(index);
+        const auto& first = *programs[0].callees[index];
+        const auto& moved = *programs[1].callees[index];
+        Require(first.code != moved.code && first.plan != moved.plan, name + " does not hold its address, so the check proves nothing");
+        const auto firstShared = AgcDriver::DriverDetail::CanonicalizeSplitTarget(first, callees[0][index].target);
+        const auto movedShared = AgcDriver::DriverDetail::CanonicalizeSplitTarget(moved, callees[1][index].target);
+        Require(firstShared != nullptr && movedShared != nullptr, name + " keeps its address in its request");
+        Require(firstShared->code == movedShared->code && firstShared->plan == movedShared->plan && firstShared->targetLiterals == movedShared->targetLiterals, name + " has another request at another address");
+    }
+}
+
 }
 
 int main(int argc, char** argv) {
     try {
+        if (argc == 2 && std::string_view(argv[1]) == "--moved-callees") {
+            CheckMovedCallees();
+            std::puts("split table call driver: moved callees have the same requests");
+            return 0;
+        }
         bool sampledQueues = false;
         Mode mode = Mode::Loop;
         bool cpuRounds = false;
@@ -508,7 +548,7 @@ int main(int argc, char** argv) {
             else if (argument == "--many-targets") mode = Mode::ManyTargets;
             else if (argument == "--written-before") mode = Mode::WrittenBefore;
             else if (argument == "--async") mode = Mode::Async;
-            else throw std::runtime_error("usage: [--cpu-rounds] [--short-parts] [--typed-loads] [--two-sites | --two-sites-far | --two-sites-scc | --wide-table | --straight-over | --straight-at | --misaligned-callee | --long-callees | --table-sequence | --many-targets | --written-before | --async]");
+            else throw std::runtime_error("usage: [--cpu-rounds] [--short-parts] [--typed-loads] [--two-sites | --two-sites-far | --two-sites-scc | --wide-table | --straight-over | --straight-at | --misaligned-callee | --long-callees | --table-sequence | --many-targets | --written-before | --async | --moved-callees]");
         }
         const bool loops = mode != Mode::StraightOver && mode != Mode::StraightAt;
         setenv("APS5_SPLIT_TABLE_CALLS", "1", 1);

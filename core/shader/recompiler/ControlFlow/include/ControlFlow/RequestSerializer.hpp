@@ -36,6 +36,7 @@ namespace ShaderRecompiler {
         std::vector<MemoryRegion> memory;
         std::vector<std::uint32_t> linkedCallFallbacks;
         std::vector<std::uint32_t> splitState;
+        std::vector<std::uint32_t> splitTargetLiterals;
         std::vector<std::uint32_t> liftedOffsets;
         std::vector<std::uint32_t> supportedCapabilities;
         std::vector<std::string> supportedExtensionStorage;

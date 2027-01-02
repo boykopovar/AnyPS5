@@ -123,6 +123,8 @@ private:
         for (const auto programCounter : request.context.linkedCallFallbacks) append(key, programCounter);
         append(key, request.context.splitState.size());
         for (const auto word : request.context.splitState) append(key, word);
+        append(key, request.context.splitTargetLiterals.size());
+        for (const auto literal : request.context.splitTargetLiterals) append(key, literal);
         append(key, request.context.liftedOffsets.size());
         for (const auto programCounter : request.context.liftedOffsets) append(key, programCounter);
     }

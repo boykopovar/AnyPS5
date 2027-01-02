@@ -103,7 +103,7 @@ static_assert(fieldCount<ShaderRecompiler::FragmentParameter>() == 8, "FragmentP
 static_assert(fieldCount<ShaderRecompiler::BarycentricEmulation>() == 4, "BarycentricEmulation changed: update ShaderRequestJournal codec");
 static_assert(fieldCount<ShaderRecompiler::MeshBarycentricLayout>() == 2, "MeshBarycentricLayout changed: update ShaderRequestJournal codec");
 static_assert(fieldCount<ShaderRecompiler::GraphicsDrawParameters>() == 4, "GraphicsDrawParameters changed: update ShaderRequestJournal codec");
-static_assert(fieldCount<ShaderRecompiler::GuestContext>() == 13, "GuestContext changed: update ShaderRequestJournal codec");
+static_assert(fieldCount<ShaderRecompiler::GuestContext>() == 14, "GuestContext changed: update ShaderRequestJournal codec");
 static_assert(fieldCount<ShaderRecompiler::GraphicsCompileContext>() == 9, "GraphicsCompileContext changed: update ShaderRequestJournal codec");
 
 using Hash128 = std::array<std::uint64_t, 2>;
@@ -142,11 +142,12 @@ constexpr std::uint32_t FlagSpecializedImageSelectors = 1u << 9u;
 constexpr std::uint32_t FlagHasLiftedOffsets = 1u << 10u;
 constexpr std::uint32_t FlagInstanceStepRate = 1u << 11u;
 constexpr std::uint32_t FlagMeshLayerLocation = 1u << 12u;
+constexpr std::uint32_t FlagSplitTargetLiterals = 1u << 18u;
 constexpr std::uint32_t AllRequestFlags =
     FlagHasCompute | FlagHasPixel | FlagHasVertex | FlagHasFloatMode |
     FlagHasGraphics | FlagConvertedSamples | FlagLayerRowSamples | FlagEmulateBarycentrics |
     FlagMeshVerticesPerPrimitive | FlagSpecializedImageSelectors | FlagHasLiftedOffsets |
-    FlagInstanceStepRate | FlagMeshLayerLocation;
+    FlagInstanceStepRate | FlagMeshLayerLocation | FlagSplitTargetLiterals;
 
 constexpr std::array<std::uint64_t, 2> IdSeeds{0x5eed0001ull, 0x5eed0002ull};
 
@@ -838,6 +839,7 @@ bool prepareRequestRecord(const ShaderRecompiler::RecompileRequest& request, Pre
     if (request.context.userData.size() > MaxUserDataCount) return false;
     if (request.context.linkedCallFallbacks.size() > MaxLinkedCallFallbacks) return false;
     if (request.context.splitState.size() > MaxSplitStateWords) return false;
+    if (request.context.splitTargetLiterals.size() > MaxCodeWords) return false;
     if (request.context.liftedOffsets.size() > MaxCodeWords) return false;
     if (request.context.pixel) {
         if (request.context.pixel->interpolatorCount > request.context.pixel->interpolatorSettings.size()) return false;
@@ -894,6 +896,7 @@ bool prepareRequestRecord(const ShaderRecompiler::RecompileRequest& request, Pre
     if (request.context.convertedSamples) flags |= FlagConvertedSamples;
     if (request.context.layerRowSamples) flags |= FlagLayerRowSamples;
     if (!request.context.liftedOffsets.empty()) flags |= FlagHasLiftedOffsets;
+    if (!request.context.splitTargetLiterals.empty()) flags |= FlagSplitTargetLiterals;
     writer.U32(flags);
 
     if (request.context.compute) encodeCompute(writer, *request.context.compute);
@@ -925,6 +928,10 @@ bool prepareRequestRecord(const ShaderRecompiler::RecompileRequest& request, Pre
     }
     if ((flags & FlagInstanceStepRate) != 0u) writer.U32(request.context.vertex->instanceStepRate);
     if ((flags & FlagMeshLayerLocation) != 0u) writer.U32(request.graphics->meshLayerLocation);
+    if ((flags & FlagSplitTargetLiterals) != 0u) {
+        writer.U32(static_cast<std::uint32_t>(request.context.splitTargetLiterals.size()));
+        for (const auto literal : request.context.splitTargetLiterals) writer.U32(literal);
+    }
 
     out.requestId = ShaderRecompiler::HashBytes<2>(canonical, IdSeeds);
     out.requestPayload.clear();
@@ -1050,6 +1057,10 @@ bool decodeRequestRecordPayload(std::span<const std::byte> payload, JournaledSha
         if (!out.graphics) return false;
         out.graphics->meshLayerLocation = reader.U32();
         if (out.graphics->meshLayerLocation == ShaderRecompiler::BarycentricEmulationLayout::NoLocation) return false;
+    }
+    if ((flags & FlagSplitTargetLiterals) != 0u) {
+        reader.U32List(out.splitTargetLiterals, MaxCodeWords);
+        if (out.splitTargetLiterals.empty()) return false;
     }
     return reader.Done();
 }

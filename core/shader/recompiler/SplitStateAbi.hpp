@@ -17,10 +17,18 @@ inline constexpr std::uint32_t GroupCountDword = 2u;
 inline constexpr std::uint32_t GroupListDword = 5u;
 inline constexpr std::uint32_t GroupListOffsetDword = 6u;
 inline constexpr std::uint32_t RoundDword = 7u;
-inline constexpr std::uint32_t HeaderDwords = 8u;
+inline constexpr std::uint32_t SelectedTargetDword = 8u;
+inline constexpr std::uint32_t HeaderDwords = 10u;
+inline constexpr std::uint32_t HeaderSlotFlag = 0x80000000u;
 
 enum class Action : std::uint32_t { ClearTarget, SaveTarget, Save, Load, SaveSelected, SaveState, LoadTarget, LoadState, StoreTarget, SavePick, LoadPick, SaveMarker, Repeat };
 enum class Area : std::uint32_t { Exit };
+
+inline constexpr std::uint32_t TargetCompareLow = 0u;
+inline constexpr std::uint32_t TargetCompareHigh = 1u;
+inline constexpr std::uint32_t TargetAddressLow = 2u;
+inline constexpr std::uint32_t TargetAddressHigh = 3u;
+inline constexpr std::uint32_t TargetLiteralKindMask = 3u;
 
 inline constexpr std::uint32_t VectorRegisters = 256u;
 inline constexpr std::uint32_t ScalarBase = 0x100u;
@@ -62,6 +70,7 @@ struct Plan {
     std::span<const std::uint32_t> assumed;
     std::uint32_t pickRegister = 0;
     std::uint32_t markerSlot = 0;
+    std::span<const std::uint32_t> targetLiterals;
 };
 
 [[nodiscard]] constexpr std::uint32_t AreaSlots(std::uint32_t vectorCount) {

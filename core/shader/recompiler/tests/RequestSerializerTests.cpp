@@ -2348,6 +2348,31 @@ void VerifyGraphicsFieldsTarget() {
     Require(listed == GraphicsFieldsTargetFlags.size());
 }
 
+void VerifySplitTargetLiterals() {
+    using namespace ShaderRecompiler;
+    const RequestSerializer serializer;
+    const std::vector<std::uint32_t> state{3u, 7u, 11u, 13u, 17u};
+    const std::vector<std::uint32_t> literals{0u, 13u, 34u, 43u};
+    const std::vector<std::uint32_t> offsets{4u, 12u};
+    for (const bool selectors : {false, true}) {
+        for (const bool lifted : {false, true}) {
+            RecompileRequest request{};
+            request.graphics.emplace();
+            request.graphics->specializedImageSelectors = selectors;
+            request.context.splitState = state;
+            if (lifted) request.context.liftedOffsets = offsets;
+            const auto without = serializer.Serialize(request);
+            Require(RequestSerializer::Version(without) != FieldListRequestVersion && serializer.Deserialize(without).request.context.splitTargetLiterals.empty());
+            request.context.splitTargetLiterals = literals;
+            const auto encoded = serializer.Serialize(request);
+            const auto replay = serializer.Deserialize(encoded);
+            Require(RequestSerializer::Version(encoded) == FieldListRequestVersion && std::ranges::equal(replay.request.context.splitTargetLiterals, literals));
+            Require(std::ranges::equal(replay.request.context.splitState, state) && std::ranges::equal(replay.request.context.liftedOffsets, request.context.liftedOffsets) && replay.request.graphics->specializedImageSelectors == selectors);
+            Require(serializer.Serialize(replay.request) == encoded);
+        }
+    }
+}
+
 std::vector<std::uint8_t> FieldListBytes(bool graphics, std::uint32_t mode, bool selectors, const std::vector<std::pair<std::uint32_t, std::string>>& fields) {
     std::string bytes;
     ShaderRecompiler::RequestWriter writer(bytes);
@@ -2551,6 +2576,7 @@ int main(int argc, char** argv) {
     VerifyVersion74Tessellation();
     VerifyLiftedOffsets();
     VerifyLiftedOffsetsWithSplitState();
+    VerifySplitTargetLiterals();
     VerifyMeshLayerLocationField();
     VerifyCoupledF16F64Denorms();
     VerifyDescriptorLimits();

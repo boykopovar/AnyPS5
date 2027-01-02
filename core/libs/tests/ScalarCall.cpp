@@ -7,6 +7,7 @@
 #include "ControlFlow/GraphBuilder.hpp"
 #include <array>
 #include <cstdint>
+#include <cstdlib>
 #include <cstdio>
 #include <algorithm>
 #include <initializer_list>
@@ -543,12 +544,13 @@ static std::uint32_t SplitOpcodes(const IrProgram& program, IrOpcode opcode) {
     return count;
 }
 
-static IrProgram TranslateSplit(std::span<const std::uint32_t> code, std::span<const std::uint32_t> plan, const SwappcInfo& swappc) {
-    const auto program = RdnaInstructionDecoder{}.Decode(code);
+static IrProgram TranslateSplit(const SplitTableCallProgram& part, const SwappcInfo& swappc) {
+    const auto program = RdnaInstructionDecoder{}.Decode(part.code);
     const auto cfg = GraphBuilder{}.Build(program, &swappc);
-    auto decoded = SplitStateAbi::Decode(plan);
+    auto decoded = SplitStateAbi::Decode(part.plan);
     decoded.plan.points = decoded.points;
     decoded.plan.registers = decoded.registers;
+    decoded.plan.targetLiterals = part.targetLiterals;
     ShaderComputeInputInfo computeInfo{};
     TranslateOptions options{};
     options.stage = ShaderStageKind::Compute;
@@ -587,7 +589,7 @@ static void CheckTableCallSplitPrograms() {
     Require(entryPlan.points[2].action == Action::SavePick && entryPlan.points[2].programCounter == 0x3cu && entryPlan.plan.pickRegister == 0u);
     Require(entryPlan.points[3].action == Action::Save && entryPlan.points[3].programCounter == 0x4cu);
     Require(entryPlan.plan.vectorCount == vectors && entryPlan.registers.size() == vectors && entryPlan.plan.targetRegister == calls[0].targetRegister);
-    const auto entryIr = TranslateSplit(entry.code, entry.plan, swappc);
+    const auto entryIr = TranslateSplit(entry, swappc);
     Require(SplitOpcodes(entryIr, IrOpcode::StoreSplitState) == 5u + vectors && SplitOpcodes(entryIr, IrOpcode::LoadSplitState) == 0u);
 
     Require(programs.callees.size() == callees.size());
@@ -599,8 +601,8 @@ static void CheckTableCallSplitPrograms() {
         const auto plan = SplitStateAbi::Decode(part.plan);
         Require(plan.plan.selectedTarget == callees[callee].target && plan.registers == std::vector<std::uint32_t>{0u, 1u} && plan.plan.pickRegister == shared && plan.points.size() == 4u);
         Require(plan.points[0].action == Action::LoadTarget && plan.points[0].programCounter == 0u && plan.points[1].action == Action::Load && plan.points[2].action == Action::LoadPick && plan.points[3].action == Action::SaveSelected);
-        const auto partIr = TranslateSplit(part.code, part.plan, swappc);
-        Require(SplitOpcodes(partIr, IrOpcode::StoreSplitState) == shared && SplitOpcodes(partIr, IrOpcode::LoadSplitState) == 5u + shared);
+        const auto partIr = TranslateSplit(part, swappc);
+        Require(SplitOpcodes(partIr, IrOpcode::StoreSplitState) == shared && SplitOpcodes(partIr, IrOpcode::LoadSplitState) == 5u + shared + (std::getenv("APS5_NO_SPLIT_RUNTIME_TARGET") == nullptr ? 8u : 0u));
     }
 
     const std::vector<std::uint32_t> wide{0x7e600281u, 0xbe80200eu};
@@ -617,7 +619,7 @@ static void CheckTableCallSplitPrograms() {
 
     const auto& resume = programs.resume;
     Require(resume.code.size() == caller.size() && resume.code[0] == caller[0] && resume.code[0x3cu / 4u] == 0xbf800000u && resume.code.back() == caller.back());
-    const auto resumeIr = TranslateSplit(resume.code, resume.plan, swappc);
+    const auto resumeIr = TranslateSplit(resume, swappc);
     Require(SplitOpcodes(resumeIr, IrOpcode::StoreSplitState) == 0u && SplitOpcodes(resumeIr, IrOpcode::LoadSplitState) == vectors);
 
     const auto refusedSplit = [&](std::vector<std::uint32_t> code, const char* needle) {

@@ -396,6 +396,7 @@ IrProgram BuildResourceProgram(const RecompileRequest& request, ShaderPreparatio
         splitState.plan.points = splitState.points;
         splitState.plan.registers = splitState.registers;
         splitState.plan.assumed = splitState.assumed;
+        splitState.plan.targetLiterals = request.context.splitTargetLiterals;
         translateOptions.splitState = &splitState.plan;
     }
     if (!request.context.liftedOffsets.empty() && stageKind != ShaderStageKind::Compute) throw LiftedOffsetError("only a compute program lifts load offsets");
@@ -700,6 +701,7 @@ struct SourceEntry : std::enable_shared_from_this<SourceEntry> {
     std::vector<std::uint32_t> code;
     std::vector<std::uint32_t> linkedCallFallbacks;
     std::vector<std::uint32_t> splitState;
+    std::vector<std::uint32_t> splitTargetLiterals;
     std::vector<std::uint32_t> liftedOffsets;
     std::shared_ptr<const IrResourcePlan> plan;
     std::vector<std::byte> planKey;
@@ -955,6 +957,7 @@ std::shared_ptr<SourceEntry> getSource(const RecompileRequest& request, ShaderPr
             source->code.assign(request.shader.code.begin(), request.shader.code.end());
             source->linkedCallFallbacks.assign(request.context.linkedCallFallbacks.begin(), request.context.linkedCallFallbacks.end());
             source->splitState.assign(request.context.splitState.begin(), request.context.splitState.end());
+            source->splitTargetLiterals.assign(request.context.splitTargetLiterals.begin(), request.context.splitTargetLiterals.end());
             source->liftedOffsets.assign(request.context.liftedOffsets.begin(), request.context.liftedOffsets.end());
             auto& bucket = sources[key];
             if (!bucket.empty()) {
@@ -3731,6 +3734,7 @@ std::span<const std::uint32_t> GetPreparedCode(const SourceHandle& handle) {
 PreparedShaderInvocation::PreparedShaderInvocation(const RecompileRequest& request, const std::shared_ptr<const SourceHandle>& handle) : request(request), handle(handle) {
     this->request.context.linkedCallFallbacks = handle->source->linkedCallFallbacks;
     this->request.context.splitState = handle->source->splitState;
+    this->request.context.splitTargetLiterals = handle->source->splitTargetLiterals;
     this->request.context.liftedOffsets = handle->source->liftedOffsets;
 }
 

@@ -680,6 +680,7 @@ inline PrecompileOutcome PrecompileJournaledRequest(
         request.context.floatMode = entry.floatMode;
         request.context.linkedCallFallbacks = entry.linkedCallFallbacks;
         request.context.splitState = entry.splitState;
+        request.context.splitTargetLiterals = entry.splitTargetLiterals;
         request.context.liftedOffsets = entry.liftedOffsets;
         request.context.convertedSamples = entry.convertedSamples;
         request.context.layerRowSamples = entry.layerRowSamples;

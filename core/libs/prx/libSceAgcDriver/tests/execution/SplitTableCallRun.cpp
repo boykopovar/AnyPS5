@@ -241,7 +241,7 @@ void Prepare() {
     std::copy(images.begin(), images.end(), Block.begin());
 }
 
-ShaderRecompiler::RecompileResult Compile(std::span<const std::uint32_t> code, std::span<const std::uint32_t> fallbacks, std::span<const std::uint32_t> plan, std::uint64_t address, const ShaderRecompiler::SpirvTarget& target, bool threadDimensions = false) {
+ShaderRecompiler::RecompileResult Compile(std::span<const std::uint32_t> code, std::span<const std::uint32_t> fallbacks, std::span<const std::uint32_t> plan, std::uint64_t address, const ShaderRecompiler::SpirvTarget& target, bool threadDimensions = false, std::span<const std::uint32_t> targetLiterals = {}) {
     const auto userData = UserDataWords();
     const std::array<ShaderRecompiler::MemoryRegion, 4> memory{{
         {address, std::as_bytes(code)},
@@ -259,6 +259,7 @@ ShaderRecompiler::RecompileResult Compile(std::span<const std::uint32_t> code, s
     };
     request.context.linkedCallFallbacks = fallbacks;
     request.context.splitState = plan;
+    request.context.splitTargetLiterals = targetLiterals;
     request.useCache = false;
     return ShaderRecompiler::Recompile(request);
 }
@@ -286,6 +287,10 @@ void RunLinked(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTar
     Check("linked", expectedOf);
 }
 
+std::uint64_t PlanTarget(const ShaderRecompiler::SplitTableCallProgram& program) {
+    return static_cast<std::uint64_t>(program.plan[2]) | static_cast<std::uint64_t>(program.plan[3]) << 32u;
+}
+
 void RunContinued(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTarget& target, const ShaderRecompiler::SplitTableCallPrograms& programs, bool gpuRounds = false) {
     Prepare();
     Require(programs.continuation, "the loop caller's programs do not continue across dispatches");
@@ -294,13 +299,14 @@ void RunContinued(AgcDriver::VulkanDevice& device, const ShaderRecompiler::Spirv
     parts.push_back(&programs.resume);
     std::vector<ShaderRecompiler::RecompileResult> results;
     for (std::size_t part = 0; part < parts.size(); ++part) {
-        results.push_back(Compile(parts[part]->code, {}, parts[part]->plan, 0x740000u + part * 0x1000u, target));
+        results.push_back(Compile(parts[part]->code, {}, parts[part]->plan, 0x740000u + part * 0x1000u, target, false, parts[part]->targetLiterals));
         Require(results.back().splitStateLanes == Lanes, "continued part " + std::to_string(part) + " reports " + std::to_string(results.back().splitStateLanes) + " lanes per workgroup");
     }
     const auto capacity = SliceGroups * Lanes;
     for (std::uint32_t slice = 0; slice * SliceGroups < Groups; ++slice) {
         const auto run = [&](std::size_t part, bool readTargets, std::int32_t listed = -1, const std::vector<std::uint64_t>* select = nullptr, bool selectBegin = false) {
             AgcDriver::VulkanDevice::SplitSlice current{capacity, slice * SliceGroups, SliceGroups, ShaderRecompiler::SplitStateAbi::TotalSlots(programs.stateVectors), readTargets, ShaderRecompiler::SplitStateAbi::TargetSlot(programs.stateVectors)};
+            current.selectedTarget = PlanTarget(*parts[part]);
             if (gpuRounds) {
                 current.listTargets = AgcDriver::VulkanDevice::SplitSelectMaxTargets;
                 current.lanesPerGroup = Lanes;
@@ -373,7 +379,7 @@ void RunSplit(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTarg
     parts.push_back(&programs.resume);
     std::vector<ShaderRecompiler::RecompileResult> results;
     for (std::size_t part = 0; part < parts.size(); ++part) {
-        results.push_back(Compile(parts[part]->code, {}, parts[part]->plan, 0x710000u + part * 0x1000u, target, threads != 0));
+        results.push_back(Compile(parts[part]->code, {}, parts[part]->plan, 0x710000u + part * 0x1000u, target, threads != 0, parts[part]->targetLiterals));
         Require(results.back().splitStateLanes == Lanes, "split part " + std::to_string(part) + " reports " + std::to_string(results.back().splitStateLanes) + " lanes per workgroup");
     }
     Require(!heap || results.back().bindlessHeap, "the split resume program does not read the bindless heap");
@@ -384,6 +390,7 @@ void RunSplit(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTarg
         std::vector<std::uint64_t> called;
         const auto run = [&](std::size_t part, bool readTargets, std::int32_t listed = -1, const std::vector<std::uint64_t>* select = nullptr, bool selectBegin = false) {
             AgcDriver::VulkanDevice::SplitSlice current{capacity, slice * SliceGroups, SliceGroups, ShaderRecompiler::SplitStateAbi::TotalSlots(programs.stateVectors), readTargets, ShaderRecompiler::SplitStateAbi::TargetSlot(programs.stateVectors)};
+            current.selectedTarget = PlanTarget(*parts[part]);
             if (gpuRounds) {
                 current.listTargets = AgcDriver::VulkanDevice::SplitSelectMaxTargets;
                 current.lanesPerGroup = Lanes;
