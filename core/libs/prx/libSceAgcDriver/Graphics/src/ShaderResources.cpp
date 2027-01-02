@@ -2853,6 +2853,20 @@ bool PendingSourceServesSample(const Context& context, const StorageTexture& sou
     return pendingLookupSource(context, resource, guestBytes, depthCompare).source.get() == &source;
 }
 
+bool StorageViewUsesImage(const Context& context, const StorageTexture& image, const GuestTextureResource& requested) {
+    if (!image.Cached() || requested.dimension == TextureDimension::k2DMsaa || requested.depthOrLastArray >= context.limits.maxImageArrayLayers || !StorageFormatAvailable(context, requested.format)) return false;
+    return SurfaceKey(context, image.Descriptor()) == SurfaceKey(context, StorageSurface(context, storageViewWindow(context, requested)));
+}
+
+bool SampledViewUsesImage(const Context& context, const StorageTexture& image, const GuestTextureResource& requested, std::uint64_t guestBytes, bool depthCompare) {
+    if (requested.dimension == TextureDimension::k2DMsaa || requested.dimension == TextureDimension::k1DArray || requested.fmaskCmaskAddress != 0u || requested.depthOrLastArray >= context.limits.maxImageArrayLayers) return false;
+    if (image.Cached() && image.Descriptor().format == requested.format && SurfaceKey(context, image.Descriptor()) == SurfaceKey(context, requested)) return true;
+    if (DepthSurfaceAt(requested.baseAddress) || Depth16SurfaceAt(requested.baseAddress) || ViewedArrayWindow(requested, true).baseAddress != requested.baseAddress) return false;
+    if (requested.dccAddress != 0 && TextureClearKeys(requested, guestBytes) != DccKeys::Uncompressed) return false;
+    const auto residency = depthCompare || SrgbExpandsToRgba8(context, requested.format) ? std::nullopt : MinLodResidentLevels(requested);
+    return PendingSourceServesSample(context, image, requested, residency.has_value() ? std::min(residency->bytes, guestBytes) : guestBytes, depthCompare);
+}
+
 bool SampledTexturesShareEntry(std::span<const std::uint32_t> first, std::span<const std::uint32_t> second) {
     Require(first.size() == 8 && second.size() == 8, "sampled texture keys take eight descriptor words");
     const VkComponentMapping components{VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_A};
@@ -3178,10 +3192,6 @@ std::uint64_t ReleaseTextureCaches(std::uint64_t bytes, bool newImage) {
     }
     if (profile) LookupOutcomes::Add(LookupOutcomes::Release, releaseStart);
     return freed;
-}
-
-bool SharesStorageSurface(const Context& context, const GuestTextureResource& a, const GuestTextureResource& b) {
-    return SurfaceKey(context, a) == SurfaceKey(context, b);
 }
 
 bool StorageImageCached(const Context& context, const StorageTexture* image) {
