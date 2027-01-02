@@ -121,9 +121,17 @@ int APS5_VABI sceGnmDrawIndexIndirectMulti_nid_disambig1(std::uint32_t* cmdbuf, 
 }
 
 int APS5_VABI sceGnmDrawIndexMultiInstanced_nid_disambig1(std::uint32_t* cmdbuf, std::uint32_t size, std::uint32_t indexCount, std::uint32_t instanceCount, std::uint64_t indexAddress, std::uint64_t objectIdAddress, std::uint32_t flags) {
-    if (sceKernelIsNeoMode() == 0) NotImplemented_nid_no_patch("sceGnmDrawIndexMultiInstanced outside Neo mode");
-    if (!cmdbuf || size != 13 || indexAddress == 0 || (indexAddress & 1) != 0 || objectIdAddress == 0 || (objectIdAddress & 0xff) != 0) return CommandFailed;
+    const bool neo = sceKernelIsNeoMode() != 0;
+    if (!cmdbuf || size != 13 || indexAddress == 0 || objectIdAddress == 0) return CommandFailed;
+    const bool misaligned = (indexAddress & 1) != 0 || (objectIdAddress & 0xff) != 0;
     std::array<std::uint32_t, 13> packet{};
+    if (!neo) {
+        if (misaligned) NotImplemented_nid_no_patch("sceGnmDrawIndexMultiInstanced with a misaligned address outside Neo mode");
+        if ((flags & ~1u) != 0) NotImplemented_nid_no_patch("sceGnmDrawIndexMultiInstanced with flags above bit 0 outside Neo mode");
+        Nop(packet.data(), 12);
+        return Emit(cmdbuf, packet, 0u, 2u) ? 0 : CommandFailed;
+    }
+    if (misaligned) return CommandFailed;
     packet[0] = Header(0x3a, 8, false, flags & 1);
     packet[1] = instanceCount;
     packet[2] = static_cast<std::uint32_t>(objectIdAddress);
@@ -198,8 +206,10 @@ int APS5_VABI sceGnmDrawIndirectMulti_nid_disambig1(std::uint32_t* cmdbuf, std::
 }
 
 int APS5_VABI sceGnmDrawOpaqueAuto_nid_disambig1(std::uint32_t* cmdbuf, std::uint32_t size, std::uint32_t flags) {
-    if (sceKernelIsNeoMode() == 0) NotImplemented_nid_no_patch("sceGnmDrawOpaqueAuto outside Neo mode");
-    if (!cmdbuf || size != 7 || (flags & 0x1ffffffeu) != 0) return CommandFailed;
+    const bool neo = sceKernelIsNeoMode() != 0;
+    if (!cmdbuf || size != 7) return CommandFailed;
+    if (!neo && (flags & ~1u) != 0) NotImplemented_nid_no_patch("sceGnmDrawOpaqueAuto with flags above bit 0 outside Neo mode");
+    if ((flags & 0x1ffffffeu) != 0) return CommandFailed;
     std::array<std::uint32_t, 7> packet{};
     packet[0] = Header(0x2d, 2, false, flags & 1);
     packet[1] = 0x10;

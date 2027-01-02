@@ -211,16 +211,25 @@ void OutsideNeo(TCall call) {
     } catch (const std::runtime_error& caught) {
         error = caught.what();
     }
-    Require(error.find("outside Neo mode not implemented") != std::string::npos, "a Neo-only draw writer did not throw outside Neo mode");
-    Require(std::all_of(words.begin(), words.end(), [](auto word) { return word == Sentinel; }), "a Neo-only draw writer modified memory outside Neo mode");
+    Require(error.find("outside Neo mode not implemented") != std::string::npos, "an unmeasured draw input did not throw outside Neo mode");
+    Require(std::all_of(words.begin(), words.end(), [](auto word) { return word == Sentinel; }), "an unmeasured draw input modified memory outside Neo mode");
     ++checked;
 }
 
 void CheckOutsideNeo(const Writers& writer) {
-    OutsideNeo([&](auto* p) { return writer.instanced(p, 13u, 3u, 5u, 0x1234567800000042ull, 0xab00001200ull, 0u); });
-    OutsideNeo([&](auto* p) { return writer.instanced(p, 0u, 3u, 5u, 0u, 0u, 0u); });
-    OutsideNeo([&](auto* p) { return writer.opaque(p, 7u, 0u); });
-    OutsideNeo([&](auto* p) { return writer.opaque(p, 0u, 2u); });
+    for (const auto address : {1ull, 0x1234567800000043ull, UINT64_MAX}) {
+        OutsideNeo([&](auto* p) { return writer.instanced(p, 13u, 3u, 5u, address, 0xab00001200ull, 0u); });
+    }
+    for (const auto objects : {1ull, 0x80ull, 0x1234567800000010ull, UINT64_MAX}) {
+        OutsideNeo([&](auto* p) { return writer.instanced(p, 13u, 3u, 5u, 2u, objects, 0u); });
+    }
+    for (std::uint32_t bit = 1u; bit < 32u; ++bit) {
+        for (std::uint32_t predicate = 0u; predicate < 2u; ++predicate) {
+            const auto flags = (1u << bit) | predicate;
+            OutsideNeo([&](auto* p) { return writer.instanced(p, 13u, 3u, 5u, 2u, 0x100u, flags); });
+            OutsideNeo([&](auto* p) { return writer.opaque(p, 7u, flags); });
+        }
+    }
 }
 
 void CheckUnknown(const Writers& writer, const std::string& mode) {
@@ -236,21 +245,19 @@ void CheckUnknown(const Writers& writer, const std::string& mode) {
     }
 }
 
-void CheckUnwritable(const Writers& writer, bool neo) {
+void CheckUnwritable(const Writers& writer) {
     auto* const unmapped = reinterpret_cast<std::uint32_t*>(0x10);
     Require(writer.index(unmapped, 10u, 3u, 0x1234567800000042ull, 0u, 0u) == -1, "an unwritable index draw packet was accepted");
     Require(writer.automatic(unmapped, 7u, 3u, 0u) == -1, "an unwritable auto draw packet was accepted");
     Require(writer.offset(unmapped, 9u, 5u, 3u, 0u) == -1, "an unwritable offset draw packet was accepted");
-    if (neo) {
-        Require(writer.instanced(unmapped, 13u, 3u, 5u, 0x1234567800000042ull, 0xab00001200ull, 0u) == -1, "an unwritable multi-instanced draw packet was accepted");
-        Require(writer.opaque(unmapped, 7u, 0u) == -1, "an unwritable opaque draw packet was accepted");
-    }
+    Require(writer.instanced(unmapped, 13u, 3u, 5u, 0x1234567800000042ull, 0xab00001200ull, 0u) == -1, "an unwritable multi-instanced draw packet was accepted");
+    Require(writer.opaque(unmapped, 7u, 0u) == -1, "an unwritable opaque draw packet was accepted");
     for (std::size_t i = 0u; i < 2u; ++i) {
         Require(writer.indirect[i](unmapped, 9u, 4u, 2u, 1u, 2u, 0u) == -1, "an unwritable indirect draw packet was accepted");
         Require(writer.multi[i](unmapped, 11u, 4u, 3u, 2u, 1u, 2u, 0u) == -1, "an unwritable multi draw packet was accepted");
         Require(writer.count[i](unmapped, 16u, 4u, 3u, 0x1234567800000042ull, 2u, 1u, 2u, 0u) == -1, "an unwritable counted draw packet was accepted");
     }
-    checked += neo ? 11u : 9u;
+    checked += 11u;
 }
 
 class GuardedPage {
@@ -304,10 +311,8 @@ void CheckPaddingUntouched(const Writers& writer, bool neo) {
     WritesOnlyPacket(page, 8u, [&](auto* p) { return writer.index(p, 10u, 3u, 0x1234567800000042ull, 0u, 0u); });
     WritesOnlyPacket(page, 5u, [&](auto* p) { return writer.automatic(p, 7u, 3u, 0u); });
     WritesOnlyPacket(page, 7u, [&](auto* p) { return writer.offset(p, 9u, 5u, 3u, 0u); });
-    if (neo) {
-        WritesOnlyPacket(page, 11u, [&](auto* p) { return writer.instanced(p, 13u, 3u, 5u, 0x1234567800000042ull, 0xab00001200ull, 0u); });
-        WritesOnlyPacket(page, 5u, [&](auto* p) { return writer.opaque(p, 7u, 0u); });
-    }
+    WritesOnlyPacket(page, neo ? 11u : 2u, [&](auto* p) { return writer.instanced(p, 13u, 3u, 5u, 0x1234567800000042ull, 0xab00001200ull, 0u); });
+    WritesOnlyPacket(page, 5u, [&](auto* p) { return writer.opaque(p, 7u, 0u); });
     for (std::size_t i = 0u; i < 2u; ++i) {
         WritesOnlyPacket(page, 7u, [&](auto* p) { return writer.indirect[i](p, 9u, 4u, 2u, 1u, 2u, 0u); });
         WritesOnlyPacket(page, 9u, [&](auto* p) { return writer.multi[i](p, 11u, 4u, 3u, 2u, 1u, 2u, 0u); });
@@ -320,7 +325,10 @@ void CheckRejected(const Writers& writer, bool unknown, bool neo, const std::str
         Refuses([&](auto* p) { return writer.index(p, size, 3u, 2u, 0u, 0u); });
         Refuses([&](auto* p) { return writer.automatic(p, size, 3u, 0u); });
         Refuses([&](auto* p) { return writer.offset(p, size, 3u, 4u, 0u); });
-        if (neo) {
+        if (unknown) {
+            Unknown([&](auto* p) { return writer.instanced(p, size, 3u, 5u, 2u, 0x100u, 0u); }, mode);
+            Unknown([&](auto* p) { return writer.opaque(p, size, 0u); }, mode);
+        } else {
             Refuses([&](auto* p) { return writer.instanced(p, size, 3u, 5u, 2u, 0x100u, 0u); });
             Refuses([&](auto* p) { return writer.opaque(p, size, 0u); });
         }
@@ -334,9 +342,11 @@ void CheckRejected(const Writers& writer, bool unknown, bool neo, const std::str
     Refuses([&](auto*) { return writer.index(nullptr, 10u, 1u, 2u, 0u, 0u); });
     Refuses([&](auto*) { return writer.automatic(nullptr, 7u, 1u, 0u); });
     Refuses([&](auto*) { return writer.offset(nullptr, 9u, 0u, 1u, 0u); });
-    if (neo) {
+    if (!unknown) {
         Refuses([&](auto*) { return writer.instanced(nullptr, 13u, 1u, 1u, 2u, 0x100u, 0u); });
         Refuses([&](auto*) { return writer.opaque(nullptr, 7u, 0u); });
+        Refuses([&](auto* p) { return writer.instanced(p, 13u, 1u, 1u, 0u, 0x100u, 0u); });
+        Refuses([&](auto* p) { return writer.instanced(p, 13u, 1u, 1u, 2u, 0u, 0u); });
     }
     for (std::size_t i = 0u; i < 2u; ++i) {
         Refuses([&](auto*) { return writer.indirect[i](nullptr, 9u, 0u, 2u, 0u, 0u, 0u); });
@@ -391,7 +401,13 @@ void CheckDirect(const Writers& writer, bool neo) {
                 const std::array<std::uint32_t, 7> automatic{0xc0012d00u, count, initiator | 2u, 0xc0021000u, 0u, Sentinel, Sentinel};
                 Writes(automatic, [&](auto* p, auto size) { return writer.automatic(p, size, count, flags); });
                 for (const auto instances : {0u, 1u, UINT32_MAX}) {
-                    if (!neo) break;
+                    if (!neo) {
+                        if (high == 0u) {
+                            const std::array<std::uint32_t, 13> skipped{0xc00b1000u, 0u, Sentinel, Sentinel, Sentinel, Sentinel, Sentinel, Sentinel, Sentinel, Sentinel, Sentinel, Sentinel, Sentinel};
+                            Writes(skipped, [&](auto* p, auto size) { return writer.instanced(p, size, count, instances, 2u, 0x100u, flags); });
+                        }
+                        continue;
+                    }
                     for (const auto address : {2ull, 0x1234567800000042ull, 0xfffffffffffffffeull}) {
                         for (const auto objects : {0x100ull, 0xab00001200ull, 0xffffffffffffff00ull}) {
                             const std::array<std::uint32_t, 13> instanced{0xc0073a00u | predicate, instances, static_cast<std::uint32_t>(objects), static_cast<std::uint32_t>(objects >> 32u), count, static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u), count, initiator | 0x80u, 0xc0021000u, 0u, Sentinel, Sentinel};
@@ -405,7 +421,7 @@ void CheckDirect(const Writers& writer, bool neo) {
                 }
             }
             const std::array<std::uint32_t, 7> opaque{0xc0012d00u | predicate, 0x10u, initiator | 0x42u, 0xc0021000u, 0u, Sentinel, Sentinel};
-            if (neo) Writes(opaque, [&](auto* p, auto size) { return writer.opaque(p, size, flags); });
+            if (neo || high == 0u) Writes(opaque, [&](auto* p, auto size) { return writer.opaque(p, size, flags); });
         }
     }
 }
@@ -458,7 +474,7 @@ int main(int argc, char** argv) {
         if (unknown) CheckUnknown(writer, mode);
         else {
             if (!neo) CheckOutsideNeo(writer);
-            CheckUnwritable(writer, neo);
+            CheckUnwritable(writer);
             if (normal) CheckPaddingUntouched(writer, neo);
             CheckDirect(writer, neo);
             CheckIndirect(writer, neo);
