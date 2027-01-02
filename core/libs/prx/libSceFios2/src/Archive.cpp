@@ -296,6 +296,10 @@ void RegisterDirectoryHierarchy(MountedArchive& archive, const std::string& clea
     }
 }
 
+int OpenArchive(const std::string& path) {
+    return sceKernelOpen(ResolveOverlay(path, 0).c_str(), SCE_KERNEL_O_RDONLY, 0);
+}
+
 std::vector<std::shared_ptr<MountedArchive>> SnapshotArchives() {
     const std::lock_guard lock(Archives().mutex);
     return Archives().mounts;
@@ -304,7 +308,7 @@ std::vector<std::shared_ptr<MountedArchive>> SnapshotArchives() {
 } // namespace
 
 std::int32_t ArchiveQueryMountBufferSize(const std::string& archivePath, std::int64_t& outSize) {
-    const int descriptor = sceKernelOpen(archivePath.c_str(), SCE_KERNEL_O_RDONLY, 0);
+    const int descriptor = OpenArchive(archivePath);
     if (descriptor < 0) return FromKernelError(descriptor);
     std::array<std::uint8_t, PsarcHeaderBytes> raw{};
     const bool readOk = ReadExactKernel(descriptor, raw.data(), raw.size(), 0);
@@ -329,7 +333,7 @@ std::int32_t ArchiveMount(const std::string& archivePath, const std::string& mou
             return out;
         }
     };
-    ScopedDescriptor descriptor{sceKernelOpen(archivePath.c_str(), SCE_KERNEL_O_RDONLY, 0)};
+    ScopedDescriptor descriptor{OpenArchive(archivePath)};
     if (descriptor.fd < 0) return FromKernelError(descriptor.fd);
 
     std::array<std::uint8_t, PsarcHeaderBytes> rawHeader{};

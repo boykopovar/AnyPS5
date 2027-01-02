@@ -218,7 +218,7 @@ SceFiosOp StartArchiveGetMountBufferSize(const SceFiosOpAttr* attr, const char* 
     const std::string target = info.path;
     return Fios::Submit(attr, std::move(info), [target, outSize](Fios::Completion& completion) {
         std::int64_t size = 0;
-        const std::int32_t error = Fios::ArchiveQueryMountBufferSize(Fios::ResolveOverlay(target, 0), size);
+        const std::int32_t error = Fios::ArchiveQueryMountBufferSize(target, size);
         if (error != SCE_FIOS_OK) {
             completion.error = error;
             return;
@@ -245,7 +245,7 @@ SceFiosOp StartArchiveMountWithOrder(const SceFiosOpAttr* attr, SceFiosFH* outAr
             return;
         }
         SceFiosFH handle = 0;
-        const std::int32_t error = Fios::ArchiveMount(Fios::ResolveOverlay(archiveTarget, 0), mountTarget, bufferSize, order, handle);
+        const std::int32_t error = Fios::ArchiveMount(archiveTarget, mountTarget, bufferSize, order, handle);
         if (error != SCE_FIOS_OK) {
             completion.error = error;
             return;

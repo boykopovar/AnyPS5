@@ -127,6 +127,40 @@ void WriteFile(const std::filesystem::path& path, const std::vector<std::uint8_t
     REQUIRE(stream.good());
 }
 
+void CheckArchiveOverlayPath(const std::string& source) {
+    struct Overlay {
+        std::uint8_t type;
+        std::uint8_t order;
+        std::uint16_t destinationLength;
+        std::uint16_t sourceLength;
+        std::uint16_t reserved;
+        std::int32_t processId;
+        std::int32_t id;
+        char destination[292] = "/virtual";
+        char source[292];
+    } overlay{};
+    static_assert(sizeof(Overlay) == 0x258);
+    REQUIRE(source.size() < sizeof(overlay.source));
+    std::memcpy(overlay.source, source.c_str(), source.size() + 1);
+    std::int32_t id = 0;
+    REQUIRE(sceFiosOverlayAdd(&overlay, &id) == SCE_FIOS_OK);
+    const std::string path = "/virtual/base.psarc";
+    const auto size = sceFiosArchiveGetMountBufferSizeSync(nullptr, path.c_str(), nullptr);
+    REQUIRE(size > 0);
+    std::vector<std::uint8_t> buffer(static_cast<std::size_t>(size));
+    SceFiosFH archive = 0;
+    REQUIRE(sceFiosArchiveMountSync(nullptr, &archive, path.c_str(), "/mounted", buffer.data(), buffer.size(), nullptr) == SCE_FIOS_OK);
+    REQUIRE(sceFiosOverlayRemove(id) == SCE_FIOS_OK);
+    REQUIRE(sceFiosFileExistsSync(nullptr, "/mounted/hello.txt"));
+    const char* handlePath = sceFiosFHGetPath(archive);
+    REQUIRE(handlePath && path == handlePath);
+    const SceFiosOp unmount = sceFiosArchiveUnmount(nullptr, archive);
+    REQUIRE(unmount > 0);
+    const char* unmountPath = sceFiosOpGetPath(unmount);
+    REQUIRE(unmountPath && path == unmountPath);
+    REQUIRE(sceFiosOpSyncWait(unmount) == SCE_FIOS_OK);
+}
+
 struct ArchiveCallbackContext {
     const char* path = nullptr;
     SceFiosSize size = 0;
@@ -158,6 +192,8 @@ int main() {
         {"hello.txt", std::vector<std::uint8_t>(textPayload.begin(), textPayload.end()), false},
         {"assets/mesh.bin", bigPayload, true},
     }, 4096u, 1u));
+
+    CheckArchiveOverlayPath(tempRoot.generic_string());
 
     const std::string overrideText = "override from higher priority archive";
     const auto psarc2Path = tempRoot / "patch.psarc";
