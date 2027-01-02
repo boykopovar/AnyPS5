@@ -3,6 +3,7 @@
 #include "prx/libSceAgcDriver/Graphics/src/CacheFileLock.hpp"
 #include "prx/libc/include/HostThread.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/PipelineCache.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineInputs.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
@@ -616,55 +617,6 @@ struct RecordSpan {
     bool decodable = false;
 };
 
-class PayloadHash {
-public:
-    explicit PayloadHash(std::uint64_t bytes) : hash(bytes * Multiplier) {}
-
-    void Update(std::span<const std::byte> bytes) {
-        while (!bytes.empty()) {
-            const auto take = std::min(bytes.size(), carry.size() - carryBytes);
-            std::memcpy(carry.data() + carryBytes, bytes.data(), take);
-            carryBytes += take;
-            bytes = bytes.subspan(take);
-            if (carryBytes == carry.size()) {
-                std::uint64_t chunk = 0;
-                std::memcpy(&chunk, carry.data(), sizeof(chunk));
-                Mix(chunk);
-                carryBytes = 0;
-            }
-        }
-    }
-
-    [[nodiscard]] std::uint64_t Finish() {
-        if (carryBytes != 0) {
-            std::uint64_t chunk = 0;
-            std::memcpy(&chunk, carry.data(), carryBytes);
-            Mix(chunk ^ 0x8000000000000000ull);
-            carryBytes = 0;
-        }
-        hash ^= hash >> 33u;
-        hash *= 0xff51afd7ed558ccdull;
-        hash ^= hash >> 33u;
-        hash *= 0xc4ceb9fe1a85ec53ull;
-        hash ^= hash >> 33u;
-        return hash;
-    }
-
-private:
-    static constexpr std::uint64_t Multiplier = 0x9e3779b97f4a7c15ull;
-
-    void Mix(std::uint64_t chunk) {
-        chunk *= 0xff51afd7ed558ccdull;
-        chunk ^= chunk >> 32u;
-        hash = (hash ^ chunk) * Multiplier;
-        hash = (hash << 27u) | (hash >> 37u);
-    }
-
-    std::uint64_t hash;
-    std::array<std::byte, 8> carry{};
-    std::size_t carryBytes = 0;
-};
-
 struct SpanScan {
     bool headerValid = false;
     std::vector<RecordSpan> spans;
@@ -884,17 +836,16 @@ public:
             inputWork = true;
             constexpr std::size_t MaxInputBytes = std::size_t{64} << 20u;
             if (bytes > MaxInputBytes - queuedInputBytes) {
-                ++failedInputJobs;
-                failedInputWithoutGeneration = true;
-                if (lastInputGeneration) {
-                    try {
-                        failedInputGenerations.insert(*lastInputGeneration);
-                    } catch (const std::bad_alloc&) {
-                    }
-                }
+                loseInput();
+                return false;
+            }
+            auto use = sharedUse();
+            if (!use) {
+                loseInput();
                 return false;
             }
             Pending pending;
+            pending.use = std::move(use);
             pending.input = std::move(work);
             pending.inputBytes = bytes;
             queue.push_back(std::move(pending));
@@ -923,11 +874,14 @@ public:
         if (pendingInputJobs == 0 && failedInputJobs == 0) idle.wait_until(lock, deadline, idleWriter);
         const auto inputJobs = pendingInputJobs + failedInputJobs;
         const auto journalJobs = queue.size() + static_cast<std::size_t>(writing) - pendingInputJobs;
+        auto use = writerUse.lock();
         lock.unlock();
         if (journalJobs != 0) std::fprintf(stderr, "[pipeline-journal] shutdown stopped waiting for %zu writes\n", journalJobs);
         if (inputJobs == 0) return;
         try {
-            std::packaged_task<std::size_t()> publish([this, inputs = PipelineInputsPath()]() -> std::size_t {
+            if (!use) use = PipelineJournalUse::TryAcquire(path.parent_path(), PipelineJournalUse::Mode::Shared);
+            std::packaged_task<std::size_t()> publish([this, inputs = PipelineInputsPath(), use = std::move(use)]() mutable -> std::size_t {
+                const auto held = std::move(use);
                 std::size_t jobs = 0;
                 bool unresolvedGeneration = false;
                 std::set<std::uint64_t> generations;
@@ -995,6 +949,7 @@ private:
         std::vector<PendingModule> modules;
         std::vector<std::byte> payload;
         std::function<void(const SetPipelineInputGeneration&)> input;
+        std::shared_ptr<PipelineJournalUse> use;
         std::size_t inputBytes = 0;
     };
 
@@ -1166,9 +1121,29 @@ private:
         return indexLocked();
     }
 
+    std::shared_ptr<PipelineJournalUse> sharedUse() {
+        auto use = writerUse.lock();
+        if (!use) {
+            use = PipelineJournalUse::TryAcquire(path.parent_path(), PipelineJournalUse::Mode::Shared);
+            writerUse = use;
+        }
+        return use;
+    }
+
+    void loseInput() {
+        ++failedInputJobs;
+        failedInputWithoutGeneration = true;
+        if (!lastInputGeneration) return;
+        try {
+            failedInputGenerations.insert(*lastInputGeneration);
+        } catch (const std::bad_alloc&) {
+        }
+    }
+
     void enqueue(Pending pending) {
         {
             std::lock_guard lock(mutex);
+            pending.use = sharedUse();
             queue.push_back(std::move(pending));
         }
         wake.notify_one();
@@ -1227,6 +1202,7 @@ private:
                 }
                 activeInputGeneration.reset();
                 pending.input = {};
+                pending.use.reset();
                 queuedInputBytes -= pending.inputBytes;
                 writing = false;
                 if (queue.empty()) idle.notify_all();
@@ -1478,6 +1454,7 @@ private:
     std::condition_variable wake;
     std::condition_variable idle;
     std::deque<Pending> queue;
+    std::weak_ptr<PipelineJournalUse> writerUse;
     std::size_t queuedInputBytes = 0;
     std::size_t pendingInputJobs = 0;
     std::size_t failedInputJobs = 0;
@@ -2134,6 +2111,10 @@ void RecordComputePipeline(const ShaderRecompiler::RecompileResult& shader, bool
 
 bool RunOnPipelineJournalWriter(std::function<void(const SetPipelineInputGeneration&)> work, std::size_t bytes) {
     return Journal::Instance().Run(std::move(work), bytes);
+}
+
+bool BindPipelineJournal(std::uint64_t deviceFingerprint) {
+    return PipelineJournalEnabled() && Journal::Instance().Bind(deviceFingerprint);
 }
 
 void FlushPipelineJournal() {
