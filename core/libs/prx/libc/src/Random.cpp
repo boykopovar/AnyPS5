@@ -1,5 +1,6 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libc/include/HostEntropy.hpp"
 #include <array>
@@ -123,7 +124,11 @@ std::uint64_t NextGuestRand48(std::uint16_t* seed, const char* function) {
     const int savedErrno = errno;
     const bool read = GuestCopyIn_nid_no_patch(words, seed, sizeof(words));
     const std::uint64_t value = read ? NextRand48(words) : 0;
-    const bool written = read && GuestCopyOut_nid_no_patch(seed, words, sizeof(words));
+    bool written = false;
+    if (read) {
+        const GuestArena::HostWrite guard(seed, sizeof(words));
+        written = guard.Open() && GuestWritable_nid_no_patch(seed, sizeof(words)) && GuestCopyOut_nid_no_patch(seed, words, sizeof(words));
+    }
     errno = savedErrno;
     if (!written) GuestFault_nid_no_patch(function);
     return value;
