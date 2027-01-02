@@ -397,6 +397,8 @@ function renderBinding(entry, position) {
         if (entry.type !== rest) {
             entry.type = rest;
             entry.value = '';
+            const search = byId('search').value.trim().toLowerCase();
+            if (search) unfinishedSearches.set(entry.action, search);
             const next = renderBindingValue(entry, valueLabel);
             value.replaceWith(next);
             value = next;
