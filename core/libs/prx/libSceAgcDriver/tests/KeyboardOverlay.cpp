@@ -453,6 +453,10 @@ void dialogWrapTests() {
     require(WrapDialogMessage(u"a\vb\fc\u0085d\u2028e\u2029f", 20, 8) == Lines{U"a", U"b", U"c", U"d", U"e", U"f"}, "a mandatory break is drawn as text");
     require(WrapDialogMessage(u"abcde\r\nfghi\rj", 5, 2) == Lines{U"abcde", U"fg..."}, "a third line after a carriage return is not marked with dots");
     require(WrapDialogMessage(u"  spaced   out  ", 20, 8) == Lines{U"spaced out"}, "extra spaces are kept");
+    for (const auto space : {u'\u00A0', u'\u2007', u'\u202F'}) {
+        require(WrapDialogMessage(std::u16string(u"A 1") + space + u"MB", 4, 8) == Lines{U"A", U"1 MB"}, "a nonbreaking space split the size or drew a box");
+    }
+    require(WrapDialogMessage(u"A\t\u2003 1\u3000MB", 4, 8) == Lines{U"A 1", U"MB"}, "horizontal spaces did not wrap like ordinary spaces");
     require(WrapDialogMessage(u"", 20, 8) == Lines{U""}, "an empty message has no line");
     require(WrapDialogMessage(u"one\n", 20, 8) == Lines{U"one"}, "a trailing line break adds a line");
     require(WrapDialogMessage(u"a\U0001F600b", 4, 8) == Lines{U"a\U0001F600b"}, "a surrogate pair counts as two characters");
