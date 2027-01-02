@@ -84,10 +84,11 @@ void TestStop() {
         scene.LoadURL("slow");
         scene.RunUntil({"\ncommit"});
         scene.Take();
-        const auto events = scene.RunURL("a.html");
+        scene.LoadURL("a.html");
+        scene.RunUntil({"\nfinish"});
+        const auto events = scene.Take();
         RequirePart(events, stopped.substr(0, stopped.find('|')));
         RequirePart(events, "\nbroken WebKitErrorDomain 302 'Load request cancelled' slow | ");
-        if (events.find("\nfinish") == std::string::npos) scene.RunUntil({"\nfinish"});
         Require(TitleOf(scene) == "A");
     }
     {

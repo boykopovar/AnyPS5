@@ -67,6 +67,7 @@
 #include "prx/libkernel/Socket/include/PendingConnect.hpp"
 #include "prx/libkernel/Socket/include/SocketConnect.hpp"
 #include "prx/libkernel/Socket/include/SubmittedRecords.hpp"
+#include "prx/libkernel/Socket/include/WindowsPoll.hpp"
 #include <algorithm>
 #include <array>
 #include <bitset>
@@ -431,10 +432,10 @@ void ReleaseMarkedNumber(int number) {
     if (number >= 0 && number < GuestSocketDescriptorLimit) releasingNumbers.reset(static_cast<std::size_t>(number));
 }
 int Install(std::shared_ptr<Socket> socket) {
+    std::lock_guard lock(socketsMutex);
     const int number = ReserveNumber(socket->value);
     if (number < 0) return -1;
     try {
-        std::lock_guard lock(socketsMutex);
         sockets.insert_or_assign(number, std::move(socket));
     } catch (const std::bad_alloc&) {
         ReleaseNumber(number);
@@ -923,7 +924,7 @@ bool GuestSockets::WaitAny(const std::vector<Interest>& interests, std::uint64_t
         if (remaining < 1000000) return false;
         timeout = static_cast<INT>(std::min<std::uint64_t>(remaining / 1000000, timeout));
     }
-    if (WSAPoll(entries.data(), static_cast<ULONG>(entries.size()), timeout) == SOCKET_ERROR)
+    if (GuestSockets::PollWithRefusals(entries.data(), entries.size(), timeout) == SOCKET_ERROR)
         throw std::runtime_error("equeue wait: WSAPoll failed, guest errno " + std::to_string(NativeError()));
     TimedWait::ReapDeliveryDrain();
 #elif defined(__APPLE__)
@@ -1139,6 +1140,7 @@ constexpr int FileAccessInformationClass = 8;
 constexpr int FilePipeLocalInformationClass = 24;
 constexpr ULONG PipeClosingState = 4;
 constexpr ULONG PipeAtomicBytes = 512;
+constexpr int PipeQueryAttempts = 8;
 bool QueryPipeHandle(HANDLE handle, const char* function, ACCESS_MASK& access, PipeLocalInformation& pipe) {
     static const auto query = reinterpret_cast<QueryInformationFile>(
         reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationFile")));
@@ -1148,10 +1150,12 @@ bool QueryPipeHandle(HANDLE handle, const char* function, ACCESS_MASK& access, P
         query(handle, &status, &pipe, sizeof(pipe), FilePipeLocalInformationClass) >= 0;
 }
 bool QueryPipe(int descriptor, const char* function, ACCESS_MASK& access, PipeLocalInformation& pipe) {
-    const auto handle = WindowsDescriptorHandle_nid_no_patch(descriptor);
-    if (handle == INVALID_HANDLE_VALUE || GetFileType(handle) != FILE_TYPE_PIPE) return false;
-    if (QueryPipeHandle(handle, function, access, pipe)) return true;
-    if (WindowsDescriptorHandle_nid_no_patch(descriptor) != handle || GetFileType(handle) != FILE_TYPE_PIPE) return false;
+    for (int attempt = 0; attempt < PipeQueryAttempts; ++attempt) {
+        const auto handle = WindowsDescriptorHandle_nid_no_patch(descriptor);
+        if (handle == INVALID_HANDLE_VALUE || GetFileType(handle) != FILE_TYPE_PIPE) return false;
+        if (QueryPipeHandle(handle, function, access, pipe)) return true;
+        if (WindowsDescriptorHandle_nid_no_patch(descriptor) != handle || GetFileType(handle) != FILE_TYPE_PIPE) return false;
+    }
     throw std::runtime_error(std::string(function) + ": querying pipe descriptor " + std::to_string(descriptor) + " failed");
 }
 bool PipeReadiness(int descriptor, short events, short& revents) {
@@ -1963,6 +1967,16 @@ bool FailsWithKeptError(Socket& socket, int flags) {
     return true;
 }
 #endif
+#ifdef _WIN32
+bool ResetAlreadyReported(Socket& socket, int flags) {
+    if (socket.type != 1 || !GuestSockets::IsStreamReset(WSAGetLastError())) return false;
+    std::lock_guard lock(socket.modeMutex);
+    if (socket.options.reportedError != 0) return true;
+    if ((flags & GuestPeek) == 0) socket.options.reportedError = WSAECONNRESET;
+    WSASetLastError(WSAECONNRESET);
+    return false;
+}
+#endif
 bool AtUrgentMark(const Socket& socket) {
 #ifdef _WIN32
     static_cast<void>(socket);
@@ -2005,6 +2019,9 @@ std::int64_t ReceiveFirst(Socket& socket, int flags, int receiver, TReceive rece
         }
         received = ReceiveEnded(socket) ? 0 : attempt();
     }
+#ifdef _WIN32
+    if (received < 0 && ResetAlreadyReported(socket, flags)) return 0;
+#endif
     return received;
 }
 bool HungUp(const Socket& socket) {
@@ -2247,7 +2264,7 @@ bool GuestSockets::Ready(int descriptor, bool write, std::int64_t* data, bool* e
     }
 #ifdef _WIN32
     WSAPOLLFD entry{socket->value, static_cast<SHORT>(write ? POLLWRNORM : POLLRDNORM), 0};
-    if (WSAPoll(&entry, 1, 0) <= 0 && !sendShut) return false;
+    if (GuestSockets::PollWithRefusals(&entry, 1, 0) <= 0 && !sendShut) return false;
     if (write && socket->type == 1 && socket->family != GuestUnix && (entry.revents & POLLERR) == 0) entry.revents = static_cast<SHORT>(entry.revents & ~POLLHUP);
 #elif defined(__APPLE__)
     pollfd entry{socket->value, static_cast<short>(write ? POLLOUT : POLLIN), 0};
@@ -2468,7 +2485,7 @@ int GuestSockets::Poll(KernelSocketPoll::Entry* entries, int count, int timeoutM
             native[index].fd = NeverConnectedStream(*held[index]) && !ReceiveShut(*held[index]) ? -1 : held[index]->value;
 #endif
 #ifdef _WIN32
-        result = WSAPoll(native.data(), static_cast<ULONG>(native.size()), slice);
+        result = GuestSockets::PollWithRefusals(native.data(), native.size(), slice);
 #else
         result = ::poll(native.data(), static_cast<nfds_t>(native.size()), slice);
 #endif
@@ -4546,7 +4563,7 @@ static bool SocketErrorPending(NativeSocket descriptor) {
 #endif
 
 #ifdef _WIN32
-static bool HostNullDevice(HANDLE handle) {
+static bool HostNullOrClosedDevice(HANDLE handle) {
     struct DeviceInformation {
         ULONG type;
         ULONG characteristics;
@@ -4554,12 +4571,14 @@ static bool HostNullDevice(HANDLE handle) {
     using QueryVolumeInformation = LONG(NTAPI*)(HANDLE, PipeIoStatus*, void*, ULONG, int);
     constexpr int DeviceInformationClass = 4;
     constexpr ULONG NullDeviceType = 0x15;
+    constexpr LONG InvalidHandleStatus = static_cast<LONG>(0xC0000008);
     static const auto query = reinterpret_cast<QueryVolumeInformation>(
         reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryVolumeInformationFile")));
     if (!query) throw std::runtime_error("poll: NtQueryVolumeInformationFile is unavailable");
     PipeIoStatus status{};
     DeviceInformation device{};
-    return query(handle, &status, &device, sizeof(device), DeviceInformationClass) >= 0 && device.type == NullDeviceType;
+    const LONG result = query(handle, &status, &device, sizeof(device), DeviceInformationClass);
+    return result == InvalidHandleStatus || (result >= 0 && device.type == NullDeviceType);
 }
 
 static bool PollUnsupported(int descriptor) {
@@ -4567,7 +4586,8 @@ static bool PollUnsupported(int descriptor) {
     const auto handle = WindowsDescriptorHandle_nid_no_patch(descriptor);
     if (handle == INVALID_HANDLE_VALUE) return false;
     const DWORD type = GetFileType(handle);
-    return type != FILE_TYPE_DISK && type != FILE_TYPE_PIPE && !HostNullDevice(handle) && WindowsDescriptorHandle_nid_no_patch(descriptor) == handle;
+    if (type == FILE_TYPE_UNKNOWN && GetLastError() == ERROR_INVALID_HANDLE) return false;
+    return type != FILE_TYPE_DISK && type != FILE_TYPE_PIPE && !HostNullOrClosedDevice(handle) && WindowsDescriptorHandle_nid_no_patch(descriptor) == handle;
 }
 
 static bool PollKindRecorded(int descriptor) {
@@ -4895,7 +4915,7 @@ static int PollDescriptors(GuestPollDescriptor* descriptors, std::uint32_t count
         if (!native.empty()) {
             for (auto& request : native) request.revents = 0;
 #ifdef _WIN32
-            if (WSAPoll(native.data(), static_cast<ULONG>(native.size()), slice) < 0) return Fail(NativeError());
+            if (GuestSockets::PollWithRefusals(native.data(), native.size(), slice) < 0) return Fail(NativeError());
 #else
             if (::poll(native.data(), static_cast<nfds_t>(native.size()), slice) < 0) return Fail(NativeError());
 #endif
@@ -4988,6 +5008,12 @@ extern "C" void GuestSocketPollScanBlockedForTests_nid_no_patch(void (*hook)()) 
 extern "C" void GuestSocketReceiveHeldForTests_nid_no_patch(void (*hook)()) {
     g_receiveHeldForTests.store(hook);
 }
+
+#ifdef _WIN32
+bool GuestSockets::PollUnsupported(int descriptor) {
+    return ::PollUnsupported(descriptor);
+}
+#endif
 
 std::int64_t GuestSockets::Read(int descriptor, void* buffer, std::size_t length) {
     if (length == 0) return Transfers(descriptor) ? 0 : Fail(9);
