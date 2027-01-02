@@ -628,6 +628,23 @@ static void CheckTextCodes(const FontMemory* memory, FontHandle font) {
     const std::uint32_t marksVisual[]{0x05DC, 0x05B7, 0x05E9, 0x05B0, 0x05C1};
     const unsigned marksOrder[]{3, 4, 0, 1, 2};
     checkVisual(marks, marksVisual, marksOrder, 5, 0x10);
+    const unsigned reverseFourMarks[]{3, 2, 1, 0};
+    const std::uint32_t presentationMark[]{0xFE8F, 0x0301, ' ', 0x062F};
+    const std::uint32_t presentationMarkVisual[]{0x062F, ' ', 0x0301, 0xFE8F};
+    checkVisual(presentationMark, presentationMarkVisual, reverseFourMarks, 4, 0x10);
+    const std::uint32_t transformedMark[]{0x05E9, 0x064E, ' ', 0x062F};
+    const std::uint32_t transformedMarkVisual[]{0x062F, ' ', 0xFE76, 0x05E9};
+    checkVisual(transformedMark, transformedMarkVisual, reverseFourMarks, 4, 0x10);
+
+    const std::uint32_t mixedMarks[]{0x05E9, 0x05B0, 0x05C1, 0x05DC, 0x05B7, ' ', 0x062F};
+    const std::uint32_t mixedMarksVisual[]{0x062F, ' ', 0x05DC, 0x05B7, 0x05E9, 0x05B0, 0x05C1};
+    const unsigned mixedMarksOrder[]{6, 5, 3, 4, 0, 1, 2};
+    checkVisual(mixedMarks, mixedMarksVisual, mixedMarksOrder, 7, 0x10);
+
+    const std::uint32_t shapedMark[]{0x05E9, 0x05B0, 0x05DC, ' ', 0x062F, 0x064E, 0x0630};
+    const std::uint32_t shapedMarkVisual[]{0x0630, 0xFE76, 0x062F, ' ', 0x05DC, 0x05E9, 0x05B0};
+    const unsigned shapedMarkOrder[]{6, 5, 4, 3, 2, 0, 1};
+    checkVisual(shapedMark, shapedMarkVisual, shapedMarkOrder, 7, 0x10);
     const std::uint32_t latinMark[]{'A', 0x0301, 0x05E9, 0x05DC};
     const std::uint32_t latinMarkVisual[]{'A', 0x0301, 0x05DC, 0x05E9};
     const unsigned latinMarkOrder[]{0, 1, 3, 2};
