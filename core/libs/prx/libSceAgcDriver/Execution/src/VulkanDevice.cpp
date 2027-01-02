@@ -1031,6 +1031,7 @@ struct VulkanDevice::State {
     bool subgroupControlBarriers = true;
     bool workgroupScopeFences = true;
     bool ldsLockFences = false;
+    bool laneOrderedLdsAtomics = false;
     bool deviceAtomicWorkgroupMemoryBarriers = false;
     bool coherentLoopLoadBarriers = false;
     bool descriptorIndexing = false;
@@ -2214,6 +2215,7 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
         APS5_LOG_OUT("Wave LDS barriers driver=%d version=0x%08x subgroupControlBarriers=%d", static_cast<int>(driver.driverID), state->properties.driverVersion, state->subgroupControlBarriers ? 1 : 0);
         state->workgroupScopeFences = WorkgroupScopeFenceUsable(driver.driverID);
         state->ldsLockFences = LdsLockFencesRequired(driver.driverID);
+        state->laneOrderedLdsAtomics = LdsAtomicLaneOrderRequired(driver.driverID);
         state->deviceAtomicWorkgroupMemoryBarriers = DeviceAtomicWorkgroupMemoryBarriersRequired(driver.driverID, driver.driverInfo);
         state->coherentLoopLoadBarriers = CoherentLoopLoadBarriersRequired(driver.driverID) && std::getenv("APS5_NO_COHERENT_LOOP_LOAD_BARRIERS") == nullptr;
     }
@@ -4600,6 +4602,11 @@ bool VulkanDevice::StoresPendingOver(std::uint64_t address, std::size_t bytes) c
     return state->recorder && (state->recorder->PendingWriteOverlaps(address, bytes) || state->recorder->PendingLabelIn(address, bytes));
 }
 
+bool VulkanDevice::ReadsPendingOver(std::uint64_t address, std::size_t bytes) const {
+    if (!state->recorder) return false;
+    return Graphics::Recorder::ReadTracking() ? state->recorder->PendingReadOverlaps(address, bytes) : !state->recorder->Idle();
+}
+
 bool VulkanDevice::CpuReadSettled(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) const {
     if (std::ranges::any_of(ranges, [](const auto& range) { return Graphics::Recorder::SnapshotWriteOverlaps(range.first, static_cast<std::size_t>(range.second - range.first)); })) return false;
     if (Graphics::StorageTexture::AnyPendingOverlaps(ranges) || Graphics::AnyShadowedOverlaps(ranges)) return false;
@@ -6582,6 +6589,7 @@ ShaderRecompiler::SpirvTarget VulkanDevice::buildTarget() const {
     target.pixelFunctionStorageDwords = state->pixelFunctionStorageDwords;
     target.deviceScopeLdsMemoryBarriers = !state->workgroupScopeFences;
     target.ldsLockFences = state->ldsLockFences;
+    target.laneOrderedLdsAtomics = state->laneOrderedLdsAtomics;
     target.deviceAtomicWorkgroupMemoryBarriers = state->deviceAtomicWorkgroupMemoryBarriers;
     target.coherentLoopLoadBarriers = state->coherentLoopLoadBarriers;
     target.meshWindowBuffer = state->driverId == VK_DRIVER_ID_NVIDIA_PROPRIETARY && std::getenv("APS5_NO_MESH_WINDOW_BUFFER") == nullptr;

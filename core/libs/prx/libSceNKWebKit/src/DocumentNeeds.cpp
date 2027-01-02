@@ -321,6 +321,7 @@ private:
     }
 
     void checkStyleElement(const Element& element) const {
+        if (!Dom::HasFlag(element, WebCoreAbi::NodeFlagIsParsingChildrenFinished)) return;
         const auto* type = Dom::AttributeValue(element, NodeName::typeAttr);
         const auto equals = Dom::NamespaceOf(element) == Namespace::HTML ? WtfAbi::EqualsLettersIgnoringAsciiCase : WtfAbi::EqualsLiteral;
         if (!type || !type->length || equals(type, "text/css")) CheckStyle(Dom::UnitsOf(Dom::TextContent(element, false).impl), caller + ": a document");

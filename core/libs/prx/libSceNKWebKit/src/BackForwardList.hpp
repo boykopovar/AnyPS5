@@ -4,6 +4,7 @@
 #include "prx/libSceNKWebKit/src/Types.hpp"
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -18,14 +19,35 @@ struct WebProcess;
 class BackForwardListItem final : public ObjectOf<ObjectType::BackForwardListItem> {
 public:
     BackForwardListItem() = default;
-    explicit BackForwardListItem(SessionItem state) : state(std::move(state)) {}
+    explicit BackForwardListItem(SessionItem state);
     BackForwardListItem(const std::optional<std::string>& url, const Retained<String>& title, const std::optional<std::string>& originalURL);
+
+    static bool AnyOf(const std::function<bool(const std::string& url)>& isWanted);
 
     std::optional<std::string> Address() const;
     std::optional<std::string> OriginalAddress() const;
+    void SendPolicy();
 
     SessionItem state;
+    std::optional<std::uint8_t> unsentPolicy;
+    std::weak_ptr<WebProcess> lastProcess;
     std::weak_ptr<WebProcess> processWithCachedPage;
+    std::optional<std::string> resourceDirectory;
+    std::optional<float> pageScaleFactor;
+
+private:
+    class Registration {
+    public:
+        explicit Registration(const BackForwardListItem& item);
+        Registration(const Registration&) = delete;
+        Registration& operator=(const Registration&) = delete;
+        ~Registration();
+
+    private:
+        const BackForwardListItem& item;
+    };
+
+    const Registration registration{*this};
 };
 
 class BackForwardList final : public ObjectOf<ObjectType::BackForwardList> {

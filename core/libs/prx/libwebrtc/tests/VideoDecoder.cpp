@@ -1,8 +1,10 @@
 #include "prx/libwebrtc/libwebrtc.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/GuestStringStorage.hpp"
+#include "prx/libc/include/General.hpp"
 
 #include <array>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -10,6 +12,18 @@
 #include <source_location>
 #include <stdexcept>
 #include <string>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -41,6 +55,61 @@ template<typename TAction> void RequireInvalidArgument(TAction action, std::sour
     }
     Require(false, location);
 }
+
+template<typename TAction>
+void RequireGuestFault(TAction action, const char* expected, std::source_location location = std::source_location::current()) {
+    try {
+        action();
+    } catch (const GuestFaultError& error) {
+        const char* message = error.what();
+        Require(std::strstr(message, expected) != nullptr && std::strstr(message, "faults on") != nullptr, location);
+        return;
+    }
+    Require(false, location);
+}
+
+enum class Access { ReadOnly, None };
+
+class HostPage {
+public:
+    explicit HostPage(Access access) {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        size = info.dwPageSize;
+        page = VirtualAlloc(nullptr, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        Require(page != nullptr);
+        std::memset(page, 0x5A, size);
+        DWORD previous = 0;
+        const DWORD mode = access == Access::ReadOnly ? PAGE_READONLY : PAGE_NOACCESS;
+        Require(VirtualProtect(page, size, mode, &previous) != 0);
+#else
+        size = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+        page = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(page != MAP_FAILED);
+        std::memset(page, 0x5A, size);
+        const int mode = access == Access::ReadOnly ? PROT_READ : PROT_NONE;
+        Require(mprotect(page, size, mode) == 0);
+#endif
+    }
+
+    ~HostPage() {
+#ifdef _WIN32
+        VirtualFree(page, 0, MEM_RELEASE);
+#else
+        munmap(page, size);
+#endif
+    }
+
+    HostPage(const HostPage&) = delete;
+    HostPage& operator=(const HostPage&) = delete;
+
+    void* Get() const { return page; }
+
+private:
+    void* page = nullptr;
+    std::size_t size = 0;
+};
 
 struct FakeDecoder {
     const void* const* vtable;
@@ -126,6 +195,38 @@ void TestInvalidArgumentsThrow() {
     Require(info.isHardwareAccelerated);
 }
 
+void TestGuestPointerFaults() {
+    const auto vtable = Vtable();
+    const HostPage noAccess(Access::None);
+    WebRtcVideoDecoderInfo info = Filled();
+    errno = 71;
+    RequireGuestFault([&] {
+        _ZNK6webrtc12VideoDecoder14GetDecoderInfoEv_nid_postfix(&info, reinterpret_cast<const WebRtcVideoDecoder*>(noAccess.Get()));
+    }, "libwebrtc: unreadable VideoDecoder called");
+    Require(errno == 71);
+    Require(info.isHardwareAccelerated);
+    FakeDecoder unreadableVtable{static_cast<const void* const*>(noAccess.Get()), "unknown", nullptr};
+    errno = 71;
+    RequireGuestFault([&] { GetDecoderInfo(&info, unreadableVtable); }, "libwebrtc: unreadable VideoDecoder vtable called");
+    Require(errno == 71);
+    Require(info.isHardwareAccelerated && unreadableVtable.asked == nullptr);
+    const HostPage readOnly(Access::ReadOnly);
+    const std::string name = "libvpx-vp9-12345";
+    FakeDecoder heapName{vtable.data(), name.c_str(), nullptr};
+    lastAllocated = nullptr;
+    lastFreed = nullptr;
+    errno = 71;
+    RequireGuestFault([&] {
+        GetDecoderInfo(reinterpret_cast<WebRtcVideoDecoderInfo*>(readOnly.Get()), heapName);
+    }, "libwebrtc: unwritable VideoDecoderInfo called");
+    Require(errno == 71);
+    Require(heapName.asked == &heapName);
+    Require(lastAllocated != nullptr && lastFreed == lastAllocated);
+    std::array<unsigned char, sizeof(WebRtcVideoDecoderInfo)> untouched{};
+    untouched.fill(0x5A);
+    Require(std::memcmp(readOnly.Get(), untouched.data(), untouched.size()) == 0);
+}
+
 }
 
 int main() {
@@ -139,5 +240,6 @@ int main() {
     TestHeapName();
     TestLargeName();
     TestInvalidArgumentsThrow();
+    TestGuestPointerFaults();
     return 0;
 }

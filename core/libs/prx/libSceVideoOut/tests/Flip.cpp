@@ -35,9 +35,6 @@
 #ifdef _WIN32
 #include <SDL.h>
 #endif
-#ifdef __APPLE__
-#include <crt_externs.h>
-#endif
 
 #undef main
 
@@ -2109,10 +2106,6 @@ void testOutputResolutionOverride() {
 
 }
 
-#ifdef __APPLE__
-extern "C" [[noreturn]] void Aps5StartGuest_nid_no_patch(void (*entry)(void*, void*), void* block);
-#endif
-
 int runTests(int argc, char** argv) {
     VideoOutTestEnvironment environment(argc == 2 && std::string_view(argv[1]) == "ps4_initial_status");
 #ifdef _WIN32
@@ -2185,11 +2178,5 @@ int runTests(int argc, char** argv) {
 }
 
 int main(int argc, char** argv) {
-#ifdef __APPLE__
-    static_cast<void>(argc);
-    static_cast<void>(argv);
-    Aps5StartGuest_nid_no_patch([](void*, void*) { std::exit(runTests(*_NSGetArgc(), *_NSGetArgv())); }, nullptr);
-#else
-    return runTests(argc, argv);
-#endif
+    return RunVideoOutTest<runTests>(argc, argv);
 }
