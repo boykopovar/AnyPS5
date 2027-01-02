@@ -23,6 +23,7 @@
 #include "prx/libc/include/PreciseWait.hpp"
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <limits>
 #include <optional>
 #include <string_view>
@@ -172,8 +173,24 @@ bool OwnStoreRejects(std::span<const std::uint32_t> packet, std::uint64_t awaite
     });
 }
 
+int ParseGpuWaitTimeoutMs(std::string_view text) noexcept {
+    constexpr auto isSpace = [](char value) { return value == ' ' || value == '\t' || value == '\n' || value == '\r' || value == '\f' || value == '\v'; };
+    while (!text.empty() && isSpace(text.front())) text.remove_prefix(1);
+    while (!text.empty() && isSpace(text.back())) text.remove_suffix(1);
+    if (!text.empty() && text.front() == '+') text.remove_prefix(1);
+    if (text.empty()) return 1000;
+    int value = 0;
+    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
+    if (error != std::errc{} || end != text.data() + text.size() || value < 0) return 1000;
+    return value;
+}
+
+std::int64_t WaitTimeoutWarningIntervalMs(int timeoutMs) noexcept {
+    return static_cast<std::int64_t>(timeoutMs) * 10;
+}
+
 int Driver::waitTimeoutMs() {
-    static const int value = [] { const char* text = std::getenv("APS5_GPU_WAIT_TIMEOUT_MS"); return text ? std::atoi(text) : 1000; }();
+    static const int value = [] { const char* text = std::getenv("APS5_GPU_WAIT_TIMEOUT_MS"); return text ? ParseGpuWaitTimeoutMs(text) : 1000; }();
     return value;
 }
 
@@ -724,11 +741,12 @@ void Driver::waitMemory(std::span<const std::uint32_t> packet, std::uint32_t que
                 context.Print(stderr, "[gpu]   preceding packet %s\n");
             }
         }
-        if (!stuckReported && std::chrono::steady_clock::now() - entered > std::chrono::milliseconds(10 * waitTimeoutMs())) {
+        const auto warningIntervalMs = WaitTimeoutWarningIntervalMs(waitTimeoutMs());
+        if (!stuckReported && std::chrono::steady_clock::now() - entered > std::chrono::milliseconds(warningIntervalMs)) {
             stuckReported = true;
             const std::uint64_t reference = wide ? packet[4] | (static_cast<std::uint64_t>(packet[5]) << 32u) : packet[4];
             const std::uint64_t current = Pm4::LoadLabel(awaited, awaitedBytes);
-            WriteLogLine(stderr, "[gpu] queue 0x%x WAIT_REG_MEM%s at 0x%llx still waiting after %dms (function %u ref 0x%llx value 0x%llx)\n", queue, wide ? "_64" : "", static_cast<unsigned long long>(awaited), 10 * waitTimeoutMs(), packet[1] & 7u,
+            WriteLogLine(stderr, "[gpu] queue 0x%x WAIT_REG_MEM%s at 0x%llx still waiting after %lldms (function %u ref 0x%llx value 0x%llx)\n", queue, wide ? "_64" : "", static_cast<unsigned long long>(awaited), static_cast<long long>(warningIntervalMs), packet[1] & 7u,
                          static_cast<unsigned long long>(reference), static_cast<unsigned long long>(current));
             PrintLaterWrites(following);
         }

@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Submit/include/CommandBuffer.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/WaitMemory.hpp"
 #include "prx/libc/include/Shutdown.hpp"
 #include "prx/libc/include/general/LogMacros.hpp"
 #include <array>
@@ -120,11 +121,26 @@ void CheckTimeoutReport() {
     AwaitValue(state.after, 1, "the second released wait did not complete");
 }
 
+void CheckTimeoutIntervals() {
+    using AgcDriver::DriverDetail::ParseGpuWaitTimeoutMs;
+    using AgcDriver::DriverDetail::WaitTimeoutWarningIntervalMs;
+    Require(ParseGpuWaitTimeoutMs("20") == 20, "the integration timeout was not parsed");
+    Require(ParseGpuWaitTimeoutMs("0") == 0, "zero was not preserved as a valid timeout");
+    Require(ParseGpuWaitTimeoutMs(" +20 \t") == 20, "a signed, whitespace-padded decimal timeout was not parsed");
+    Require(ParseGpuWaitTimeoutMs("300000000") == 300000000, "the large valid timeout was not parsed");
+    Require(WaitTimeoutWarningIntervalMs(20) == 200, "the warning interval did not scale the integration timeout");
+    Require(WaitTimeoutWarningIntervalMs(300000000) == 3000000000LL, "the scaled timeout overflowed its wide duration");
+    for (const auto* invalid : {"-1", "20ms", "1 2", "", "2147483648", "999999999999999999999999"}) {
+        Require(ParseGpuWaitTimeoutMs(invalid) == 1000, std::string("an invalid timeout did not use the documented default: ") + invalid);
+    }
+}
+
 }
 
 int main() {
     LogSink().store(&Capture, std::memory_order_release);
     try {
+        CheckTimeoutIntervals();
         CheckTimeoutReport();
         LogSink().store(nullptr, std::memory_order_release);
         LibcRunShutdown_nid_postfix();

@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <string_view>
 
 namespace AgcDriver::DriverDetail {
 
@@ -53,6 +54,9 @@ struct EpochBumps {
 };
 
 void PollSleep();
+
+int ParseGpuWaitTimeoutMs(std::string_view text) noexcept;
+std::int64_t WaitTimeoutWarningIntervalMs(int timeoutMs) noexcept;
 
 bool OwnStoreRejects(std::span<const std::uint32_t> packet, std::uint64_t awaited, std::size_t bytes, std::uint32_t queue);
 
