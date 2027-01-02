@@ -121,6 +121,36 @@ static void RequireMalformedRequestsFail(int descriptor) {
     }
 }
 
+static void SharedMemoryIsNotAFileForLocksAndFlags() {
+    const int shared = shm_open_nid_postfix(reinterpret_cast<const char*>(1), ReadWrite, 0600);
+    Require(shared >= 0);
+    for (const int command : {OldGetLock, OldSetLock, OldSetLockWait, GetLock, SetLock, SetLockWait}) {
+        for (const std::int16_t type : {ReadLock, WriteLock, Unlock}) {
+            GuestLock lock{0, 0, 0, type, FromStart, 0};
+            RequireFailure(fcntl_nid_postfix(shared, command, &lock), GuestEbadf);
+            Require(lock.type == type);
+        }
+        RequireFailure(fcntl_nid_postfix(shared, command, nullptr), GuestEfault);
+    }
+    for (const int amount : {0, 1, -1}) {
+        RequireFailure(fcntl_nid_postfix(shared, ReadAhead, amount), GuestEbadf);
+        RequireFailure(fcntl_nid_postfix(shared, DarwinReadAhead, amount), GuestEbadf);
+    }
+    Require(fcntl_nid_postfix(shared, GetFlags) == ReadWrite);
+    for (const int flag : {NonBlocking, Append, AsyncFlag, 0}) {
+        RequireFailure(fcntl_nid_postfix(shared, SetFlags, flag), GuestEnotty);
+        Require(fcntl_nid_postfix(shared, GetFlags) == (ReadWrite | flag));
+    }
+    constexpr int GetOwnerCommand = 5;
+    constexpr int SetOwnerCommand = 6;
+    RequireFailure(fcntl_nid_postfix(shared, GetOwnerCommand), GuestEnotty);
+    RequireFailure(fcntl_nid_postfix(shared, SetOwnerCommand, 0), GuestEnotty);
+    RequireFailure(fcntl_nid_postfix(shared, 99), GuestEinval);
+    Require(fcntl_nid_postfix(shared, GetDescriptorFlags) == 1);
+    Require(fcntl_nid_postfix(shared, SetDescriptorFlags, 1) == 0 && fcntl_nid_postfix(shared, GetDescriptorFlags) == 1);
+    Require(close_nid_postfix(shared) == 0);
+}
+
 static void SocketsKeepTheirPath() {
     const int socket = socket_nid_postfix(2, 2, 0);
     Require(socket >= 0);
@@ -1016,6 +1046,7 @@ static void NullPlaceholdersKeepNonblockingUnimplemented() {
 #endif
 
 int main() {
+    SharedMemoryIsNotAFileForLocksAndFlags();
     SocketsKeepTheirPath();
     LocalAndInternet6SocketsLeaveProtocolRequestsUnsupported();
     InternetSocketsAnswerAtMarkLikeSockatmark();

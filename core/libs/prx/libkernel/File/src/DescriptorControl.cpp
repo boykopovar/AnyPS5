@@ -417,8 +417,7 @@ Entry& Materialize(int fd) {
     return g_entries.emplace(fd, InitialEntry(fd)).first->second;
 }
 
-int ChangeStatus(int fd, Kind kind, int mask, int value, const char* function) {
-    std::lock_guard lock(g_mutex);
+int ChangeStatusLocked(int fd, Kind kind, int mask, int value, const char* function) {
     auto& status = *Materialize(fd).status;
     const int next = (status & ~mask) | (value & mask);
     const int changed = status ^ next;
@@ -428,12 +427,14 @@ int ChangeStatus(int fd, Kind kind, int mask, int value, const char* function) {
     return 0;
 }
 
-int RecordStatusThenFail(int fd, int value, int error) {
-    {
-        std::lock_guard lock(g_mutex);
-        auto& status = *Materialize(fd).status;
-        status = (status & ~SettableStatusFlags) | (value & SettableStatusFlags);
-    }
+int ChangeStatus(int fd, Kind kind, int mask, int value, const char* function) {
+    std::lock_guard lock(g_mutex);
+    return ChangeStatusLocked(fd, kind, mask, value, function);
+}
+
+int RecordStatusThenFailLocked(int fd, int value, int error) {
+    auto& status = *Materialize(fd).status;
+    status = (status & ~SettableStatusFlags) | (value & SettableStatusFlags);
     return Fail(error);
 }
 
@@ -462,7 +463,7 @@ int RecordLock(int fd, int command, std::intptr_t argument) {
     if (!GuestCopyIn_nid_no_patch(&lock, pointer, size)) return Fail(GuestEfault);
     if (File::IsVirtualDirectoryDescriptor(fd)) return Fail(GuestEinval);
     const auto kind = Classify(fd, "fcntl");
-    if (!kind || *kind == Kind::Pipe || *kind == Kind::Socket) return Fail(GuestEbadf);
+    if (!kind || *kind == Kind::Pipe || *kind == Kind::Socket || File::IsSharedMemoryDescriptor_nid_no_patch(fd)) return Fail(GuestEbadf);
     const bool device = *kind == Kind::RandomDevice || File::IsNullDevice(fd);
     if (*kind != Kind::File && *kind != Kind::Directory && !device) Unsupported("fcntl", "a record lock", *kind, fd);
     if (*kind == Kind::RandomDevice && lock.whence == FromCurrent && (current != GetLock || lock.type == ReadLock || lock.type == WriteLock || lock.type == Unlock))
@@ -505,7 +506,7 @@ int RecordLock(int fd, int command, std::intptr_t argument) {
 
 int ReadAheadControl(int fd, int command, std::intptr_t argument) {
     const auto kind = Classify(fd, "fcntl");
-    if (!kind || *kind == Kind::Pipe || *kind == Kind::Socket) return Fail(GuestEbadf);
+    if (!kind || *kind == Kind::Pipe || *kind == Kind::Socket || File::IsSharedMemoryDescriptor_nid_no_patch(fd)) return Fail(GuestEbadf);
     if (*kind != Kind::File && *kind != Kind::ArchivedFile) return Fail(GuestEnotty);
     std::lock_guard lock(g_mutex);
     auto& status = *Materialize(fd).status;
@@ -600,8 +601,10 @@ int Fcntl(int fd, int command, std::intptr_t argument) {
         case SetStatusFlags: {
             const auto kind = Classify(fd, "fcntl");
             if (!kind) return Fail(GuestEbadf);
-            if (IsKqueueDescriptor_nid_no_patch(fd) || IsKsemDescriptor(fd)) return RecordStatusThenFail(fd, static_cast<int>(argument), GuestEnotty);
-            return ChangeStatus(fd, *kind, SettableStatusFlags, static_cast<int>(argument), "fcntl");
+            const bool withoutHostStatus = IsKqueueDescriptor_nid_no_patch(fd) || IsKsemDescriptor(fd);
+            std::lock_guard lock(g_mutex);
+            if (withoutHostStatus || IsSharedMemoryDescriptor_nid_no_patch(fd)) return RecordStatusThenFailLocked(fd, static_cast<int>(argument), GuestEnotty);
+            return ChangeStatusLocked(fd, *kind, SettableStatusFlags, static_cast<int>(argument), "fcntl");
         }
         case GetOwner:
         case SetOwner: {
