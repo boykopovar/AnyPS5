@@ -208,8 +208,12 @@ static void* APS5_VABI WaitForPeerRemap(void* arg) {
 
 static void CheckPeerStackRemap() {
     PeerStack context;
+    PthreadAttr attr = nullptr;
+    Require(scePthreadAttrInit(&attr) == SCE_OK);
+    Require(scePthreadAttrSetstacksize(&attr, 1u << 20) == SCE_OK);
     Pthread thread = nullptr;
-    Require(scePthreadCreate(&thread, nullptr, WaitForPeerRemap, &context, nullptr) == SCE_OK);
+    Require(scePthreadCreate(&thread, &attr, WaitForPeerRemap, &context, nullptr) == SCE_OK);
+    Require(scePthreadAttrDestroy(&attr) == SCE_OK);
     context.phase.wait(0);
     Require(context.phase.load() == 1);
     CheckFixedStackRemap(context.low, context.start);
@@ -404,8 +408,12 @@ static void* APS5_VABI LeaveGuard(void* arg) {
 static void CheckGuardCleanup(GuardMode mode) {
     GuardContext context{mode};
     Require(scePthreadKeyCreate(&context.key, reinterpret_cast<pthread_key_destructor_func_t>(CheckRestoredGuard)) == SCE_OK);
+    PthreadAttr attr = nullptr;
+    Require(scePthreadAttrInit(&attr) == SCE_OK);
+    Require(scePthreadAttrSetstacksize(&attr, 1u << 20) == SCE_OK);
     Pthread thread = nullptr;
-    Require(scePthreadCreate(&thread, nullptr, LeaveGuard, &context, nullptr) == SCE_OK);
+    Require(scePthreadCreate(&thread, &attr, LeaveGuard, &context, nullptr) == SCE_OK);
+    Require(scePthreadAttrDestroy(&attr) == SCE_OK);
     Require(scePthreadJoin(thread, nullptr) == SCE_OK);
     Require(context.calls.load() == 1);
     Require(scePthreadKeyDelete(context.key) == SCE_OK);
@@ -634,8 +642,12 @@ int main(int argc, char** argv) {
     Require(pageBelowWorkerStack != nullptr && pageBelowWorkerStack != reinterpret_cast<void*>(-1));
 #endif
     std::atomic<bool> passed{false};
+    PthreadAttr attr = nullptr;
+    Require(scePthreadAttrInit(&attr) == SCE_OK);
+    Require(scePthreadAttrSetstacksize(&attr, 1u << 20) == SCE_OK);
     Pthread thread = nullptr;
-    Require(scePthreadCreate(&thread, nullptr, Worker, &passed, nullptr) == SCE_OK);
+    Require(scePthreadCreate(&thread, &attr, Worker, &passed, nullptr) == SCE_OK);
+    Require(scePthreadAttrDestroy(&attr) == SCE_OK);
     Require(scePthreadJoin(thread, nullptr) == SCE_OK);
     Require(passed.load());
 #ifdef __linux__

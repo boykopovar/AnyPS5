@@ -118,7 +118,7 @@ int main() {
 #ifdef _WIN32
     for (int iteration = 0; iteration < 100; ++iteration) {
         ThreadContext context;
-        context.stackSize = 1u << 20;
+        context.stackSize = 0x10000;
         if (scePthreadCreate(&context.thread, nullptr, CheckThread, &context, nullptr) != 0)
             throw std::runtime_error("Detach test creation failed");
         HANDLE handle = nullptr;
@@ -133,7 +133,7 @@ int main() {
         const std::uint32_t guestMxcsr = 0x9fc0;
         asm volatile("ldmxcsr %0" : : "m"(guestMxcsr));
         ThreadContext context;
-        context.stackSize = 1u << 20;
+        context.stackSize = 0x10000;
         if (scePthreadCreate(&context.thread, nullptr, CheckThread, &context, nullptr) != 0)
             throw std::runtime_error("Thread creation from a guest-MXCSR creator failed");
         context.checked.get_future().get();
@@ -151,7 +151,7 @@ int main() {
         const std::uint32_t guestMxcsr = 0x9fc0;
         asm volatile("ldmxcsr %0" : : "m"(guestMxcsr));
         ThreadContext context;
-        context.stackSize = 1u << 20;
+        context.stackSize = 0x10000;
         context.exitExplicitly = true;
         if (scePthreadCreate(&context.thread, nullptr, CheckThread, &context, nullptr) != 0)
             throw std::runtime_error("Thread creation from a guest-MXCSR creator failed");

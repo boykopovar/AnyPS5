@@ -8,7 +8,7 @@
 #include <cstring>
 
 static constexpr int POSIX_EINVAL = 22;
-static constexpr std::size_t INITIAL_DEFAULT = 1u << 20;
+static constexpr std::size_t INITIAL_DEFAULT = 0x10000;
 
 static void Require(bool value) { if (!value) std::abort(); }
 
@@ -40,9 +40,11 @@ static std::size_t DefaultThreadStackSize() {
 
 static void CheckDefaultStackSize() {
     Require(NewAttrStackSize() == INITIAL_DEFAULT);
+    Require(DefaultThreadStackSize() == INITIAL_DEFAULT);
     Require(pthread_set_defaultstacksize_np_nid_postfix(0) == POSIX_EINVAL);
     Require(scePthreadSetDefaultstacksize(0) == SCE_KERNEL_ERROR_EINVAL);
     Require(scePthreadSetDefaultstacksize(16383) == SCE_KERNEL_ERROR_EINVAL);
+    Require(pthread_set_defaultstacksize_np_nid_postfix(16383) == POSIX_EINVAL);
     Require(NewAttrStackSize() == INITIAL_DEFAULT);
 
     Require(scePthreadSetDefaultstacksize(16384) == 0);
