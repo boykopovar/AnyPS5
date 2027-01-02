@@ -364,6 +364,12 @@ python tools/diagnostics.py guide performance --budget-ms 16.667 --compact
 ```
 
 Read `suggested_topics` as investigation leads. A crash workflow can also cover an abort.
+
+On Linux x86-64, C++ termination through the guest runtime prints the thread name and a
+best-effort stack to stderr before aborting. An address such as `app.elf+0x…` identifies
+a file offset in the relinked executable. The frame chain can end early when frame
+pointers are omitted; the separate stack candidates are code addresses, not confirmed
+call frames.
 For example, the missing-function report has a recorded stop and a missing call. Use
 `inspect_finding` for the highest-ranked finding or choose a step from
 `workflows["missing-function"].steps` to inspect recorded calls. Steps are argument arrays.
@@ -468,8 +474,9 @@ python tools/diagnostics.py compare before after --json
 
 Inspect waits and GPU activity over the same interval before attributing a delay to a scope.
 Use the same scene and machine for both captures. Check the recorded configuration and loss
-before interpreting deltas. For a speed claim, include the [required evidence](../../CONTRIBUTING.md)
-from `tools/trace_digest.py` on main and the change.
+before interpreting deltas. For a speed claim, include the [required evidence](../../CONTRIBUTING.md#branches-and-pull-requests):
+the `aps5-summary.jsonl` lines of `main` and of the change, both traces and the output of
+`tools/trace_digest.py` for each.
 
 ### Compare report collections
 

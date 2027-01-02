@@ -440,7 +440,7 @@ int main(int argc, char** argv) {
     Http2MemoryPoolStats stats{1, 2, 3, 4};
     std::memset(reinterpret_cast<unsigned char*>(&stats) + 28, 0x5a, 4);
     Require(sceHttp2GetMemoryPoolStats(context, &stats) == 0);
-    Require(stats.pool_size == 0x80000 && stats.max_inuse_size == 0 && stats.current_inuse_size == 0 && stats.reserved == 0);
+    Require(stats.pool_size == 0x80000 && stats.max_inuse_size == 0x1640 && stats.current_inuse_size == 0x1640 && stats.reserved == 0);
     const auto* statBytes = reinterpret_cast<const unsigned char*>(&stats);
     Require(statBytes[28] == 0 && statBytes[29] == 0 && statBytes[30] == 0 && statBytes[31] == 0);
     Http2MemoryPoolStats missing{1, 2, 3, 4};

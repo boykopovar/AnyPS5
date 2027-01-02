@@ -134,9 +134,19 @@ bool PageLoadState::isLoading(const Data& data) {
     return data.pendingAPIRequest.url || data.state != State::Finished;
 }
 
+std::optional<std::string> PageLoadState::ActiveURL() const {
+    const auto lock = lockState();
+    return activeURL(committed);
+}
+
 std::optional<std::string> PageLoadState::CommittedURL() const {
     const auto lock = lockState();
     return committed.url;
+}
+
+std::optional<std::string> PageLoadState::ResourceDirectory() const {
+    const auto lock = lockState();
+    return committed.resourceDirectory;
 }
 
 void PageLoadState::Reset() {
@@ -146,13 +156,16 @@ void PageLoadState::Reset() {
     afterReset.canGoBack = data.canGoBack;
     afterReset.canGoForward = data.canGoForward;
     afterReset.certificateInfo = std::move(data.certificateInfo);
+    afterReset.resourceDirectory = std::move(data.resourceDirectory);
     data = std::move(afterReset);
     lastUnreachableURL.reset();
 }
 
-void PageLoadState::SetPendingAPIRequest(PendingAPIRequest request) {
+void PageLoadState::SetPendingAPIRequest(PendingAPIRequest request, std::optional<std::string> resourceDirectory) {
     const auto lock = lockState();
-    uncommittedChanges().pendingAPIRequest = std::move(request);
+    auto& data = uncommittedChanges();
+    data.pendingAPIRequest = std::move(request);
+    data.resourceDirectory = std::move(resourceDirectory);
 }
 
 void PageLoadState::ClearPendingAPIRequest() {
@@ -187,6 +200,11 @@ void PageLoadState::DidStartProvisionalLoad(const std::string& url, std::optiona
     setUnreachableURL(std::move(unreachableURL));
 }
 
+void PageLoadState::DidReceiveServerRedirectForProvisionalLoad(const std::string& url) {
+    const auto lock = lockState();
+    uncommittedChanges().provisionalURL = url;
+}
+
 void PageLoadState::DidFailProvisionalLoad() {
     const auto lock = lockState();
     auto& data = uncommittedChanges();
@@ -215,6 +233,11 @@ void PageLoadState::DidDisplayInsecureContent() {
     uncommittedChanges().hasInsecureContent = true;
 }
 
+void PageLoadState::DidFailLoad() {
+    const auto lock = lockState();
+    uncommittedChanges().state = State::Finished;
+}
+
 void PageLoadState::SetTitle(std::optional<std::u16string> title) {
     const auto lock = lockState();
     uncommittedChanges().title = std::move(title);
@@ -233,6 +256,11 @@ void PageLoadState::SetCanGoForward(bool canGoForward) {
 void PageLoadState::DidStartProgress() {
     const auto lock = lockState();
     uncommittedChanges().estimatedProgress = kInitialProgressValue;
+}
+
+void PageLoadState::DidChangeProgress(double value) {
+    const auto lock = lockState();
+    uncommittedChanges().estimatedProgress = value;
 }
 
 void PageLoadState::DidFinishProgress() {

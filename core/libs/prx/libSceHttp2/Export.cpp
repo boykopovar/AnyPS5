@@ -5,6 +5,7 @@
 #include "SceTypes.hpp"
 #include "Transport.hpp"
 #include "Cookies.hpp"
+#include "prx/libkernel/Time/include/TimedWait.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/HostThread.hpp"
@@ -14,8 +15,6 @@
 #include "prx/libSceSsl/include/Ssl.hpp"
 #include <atomic>
 #include <cerrno>
-#include <chrono>
-#include <condition_variable>
 #include <list>
 #include <exception>
 #include <mutex>
@@ -69,7 +68,7 @@ static std::list<std::shared_ptr<Http2AsyncOperation>> PrepareAsync(int request,
 
 struct Http2AsyncState {
     std::mutex mutex;
-    std::condition_variable changed;
+    TimedWait::Condition changed;
     std::list<std::shared_ptr<Http2AsyncOperation>> pending;
     std::list<std::shared_ptr<Http2AsyncOperation>> active;
     std::size_t InFlight() const { return active.size(); }
@@ -131,7 +130,7 @@ static void CompleteAsync(const std::shared_ptr<Http2AsyncState>& state,
     } catch (...) {
     }
     ObserveAsync(req_id, GuestSceHttp2Test::AsyncPhase::Published);
-    state->changed.notify_all();
+    state->changed.NotifyAll();
 }
 
 static std::unique_lock<std::mutex> LockAsync(const std::shared_ptr<Http2AsyncState>& state, int request) {
@@ -150,7 +149,7 @@ static void RetireAsync(const std::shared_ptr<Http2AsyncState>& state, int reque
         state->pending.clear();
         state->active.clear();
     }
-    state->changed.notify_all();
+    state->changed.NotifyAll();
 }
 
 static void DropAsync(const std::shared_ptr<Http2AsyncState>& state, int request) {
@@ -174,7 +173,7 @@ static void AbortAsync(const std::shared_ptr<Http2AsyncState>& state, int req_id
         }
     }
     ObserveAsync(req_id, GuestSceHttp2Test::AsyncPhase::Aborted);
-    state->changed.notify_all();
+    state->changed.NotifyAll();
 }
 
 namespace GuestSceHttp2Test {
@@ -237,18 +236,26 @@ static void DetachChild(int owner, int childId) {
     child->ownerIndex = ~std::size_t{0};
 }
 
-static void ReleaseOwnedHandles(int owner, bool terminated) {
+static std::size_t OwnedTransports(int owner) {
+    const auto* handle = FindAnyHandle(owner);
+    if (handle == nullptr) return 0;
+    std::size_t count = handle->transport != nullptr ? 1 : 0;
+    for (const int child : handle->children) count += OwnedTransports(child);
+    return count;
+}
+
+static void ReleaseOwnedHandles(int owner, std::vector<std::shared_ptr<Http2::Request>>& transports) {
     auto* ownerHandle = FindAnyHandle(owner);
     if (!ownerHandle || ownerHandle->children.empty()) return;
     std::vector<int> children = std::move(ownerHandle->children);
     ownerHandle->children.clear();
     for (const int id : children) {
         if (FindAnyHandle(id) == nullptr) continue;
-        ReleaseOwnedHandles(id, terminated);
+        ReleaseOwnedHandles(id, transports);
         auto* current = FindAnyHandle(id);
         if (current == nullptr) continue;
         RetireAsync(current->async, id);
-        if (current->transport) current->transport->Stop(terminated);
+        if (current->transport) transports.push_back(std::move(current->transport));
         g_handles.erase(id);
     }
 }
@@ -440,13 +447,18 @@ int APS5_VABI sceHttp2DeleteRequest(int req_id) {
 }
 
 int APS5_VABI sceHttp2DeleteTemplate(int tmpl_id) {
-    std::lock_guard lock(g_handlesMutex);
-    const auto* tmpl = FindHandle(tmpl_id, Http2Kind::Template);
-    if (!tmpl) return ERROR_INVALID_ID;
-    const int owner = tmpl->owner;
-    ReleaseOwnedHandles(tmpl_id, false);
-    DetachChild(owner, tmpl_id);
-    g_handles.erase(tmpl_id);
+    std::vector<std::shared_ptr<Http2::Request>> transports;
+    {
+        std::lock_guard lock(g_handlesMutex);
+        const auto* tmpl = FindHandle(tmpl_id, Http2Kind::Template);
+        if (!tmpl) return ERROR_INVALID_ID;
+        const int owner = tmpl->owner;
+        transports.reserve(OwnedTransports(tmpl_id));
+        ReleaseOwnedHandles(tmpl_id, transports);
+        DetachChild(owner, tmpl_id);
+        g_handles.erase(tmpl_id);
+    }
+    for (const auto& transport : transports) transport->Stop(false);
     return 0;
 }
 
@@ -710,10 +722,15 @@ int APS5_VABI sceHttp2SetMinSslVersion(int id, uint32_t ssl_version) {
 }
 
 int APS5_VABI sceHttp2Term(int lib_http2_ctx_id) {
-    std::lock_guard lock(g_handlesMutex);
-    if (!FindHandle(lib_http2_ctx_id, Http2Kind::Context)) return ERROR_INVALID_ID;
-    ReleaseOwnedHandles(lib_http2_ctx_id, true);
-    g_handles.erase(lib_http2_ctx_id);
+    std::vector<std::shared_ptr<Http2::Request>> transports;
+    {
+        std::lock_guard lock(g_handlesMutex);
+        if (!FindHandle(lib_http2_ctx_id, Http2Kind::Context)) return ERROR_INVALID_ID;
+        transports.reserve(OwnedTransports(lib_http2_ctx_id));
+        ReleaseOwnedHandles(lib_http2_ctx_id, transports);
+        g_handles.erase(lib_http2_ctx_id);
+    }
+    for (const auto& transport : transports) transport->Stop(true);
     return 0;
 }
 
@@ -742,16 +759,15 @@ int APS5_VABI sceHttp2WaitAsync(int req_id, Http2AsyncResult* result, uint32_t* 
         if (!state->retired && state->pending.empty()) {
             ObserveAsync(req_id, GuestSceHttp2Test::AsyncPhase::WaitPending);
             if (!Http2Guest::Store(timeout, budget)) return ERROR_INVALID_VALUE;
-            const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(budget);
-            const bool ready = state->changed.wait_until(lock, deadline, available);
-            const auto remaining = std::chrono::duration_cast<std::chrono::microseconds>(deadline - std::chrono::steady_clock::now());
-            const std::uint32_t left = remaining.count() > 0 ? static_cast<std::uint32_t>(remaining.count()) : 0;
+            const auto deadline = TimedWait::DeadlineNanos(budget);
+            const bool ready = state->changed.WaitUntil(lock, deadline, available);
+            const auto left = static_cast<std::uint32_t>(TimedWait::RemainingMicros(deadline));
             if (!Http2Guest::Store(timeout, left)) return ERROR_INVALID_VALUE;
             if (!ready) return ERROR_TIMEOUT;
         }
     } else {
         if (!available()) ObserveAsync(req_id, GuestSceHttp2Test::AsyncPhase::WaitPending);
-        state->changed.wait(lock, available);
+        state->changed.Wait(lock, available);
     }
     if (!state->pending.empty()) {
         if (const auto failure = state->pending.front()->completion.failure) {
@@ -788,6 +804,8 @@ int APS5_VABI sceHttp2GetMemoryPoolStats(int lib_http2_ctx_id, Http2MemoryPoolSt
     Http2MemoryPoolStats localStats{};
     std::memset(&localStats, 0, sizeof(localStats));
     localStats.pool_size = context->poolSize;
+    localStats.max_inuse_size = 0x1640;
+    localStats.current_inuse_size = 0x1640;
     if (!GuestCopyOut_nid_no_patch(stats, &localStats, sizeof(localStats))) return ERROR_NULL_POINTER;
     return 0;
 }

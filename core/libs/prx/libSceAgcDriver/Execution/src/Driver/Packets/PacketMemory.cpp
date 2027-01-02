@@ -26,14 +26,14 @@ namespace AgcDriver::DriverDetail {
 
 namespace {
 
-bool gdsWritesPending(std::span<const std::uint32_t> packet, const VulkanDevice* localDevice) {
+bool gdsWorkPending(std::span<const std::uint32_t> packet, const VulkanDevice* localDevice) {
     const auto address = Pm4::GdsAddress() + packet[4];
     const auto bytes = static_cast<std::size_t>(Pm4::DmaBytes(packet));
     const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> range{{{address, address + bytes}}};
     if (Graphics::Recorder::SnapshotWriteOverlaps(address, bytes) || Graphics::StorageTexture::AnyPendingOverlaps(range) || Graphics::AnyShadowedOverlaps(address, bytes)) return true;
     if (localDevice == nullptr || !Pm4::GdsImportable()) return false;
     std::lock_guard gpuLock(GuestMemory::GpuMutex());
-    return localDevice->StoresPendingOver(address, bytes);
+    return localDevice->StoresPendingOver(address, bytes) || localDevice->ReadsPendingOver(address, bytes);
 }
 
 std::uint64_t dmaAddress(std::uint32_t low, std::uint32_t high) {
@@ -195,7 +195,7 @@ bool Driver::preparePacketMemory(const Submission& submission, QueueState& queue
             ++copiesBehindPendingSources;
             wroteOnGpu = true;
             drained = false;
-        } else if (gdsDestination && !gdsWritesPending(packet, device.Load().get())) {
+        } else if (gdsDestination && !gdsWorkPending(packet, device.Load().get())) {
             orderedAlready = true;
             drained = false;
         } else if (const auto store = gdsDestination && !gdsOnGpu ? std::nullopt : Pm4::ResolveStore(packet, queue, gpuStoreLimit)) {
@@ -430,7 +430,7 @@ std::vector<std::byte> Driver::knownCopySource(const Pm4::MemoryCopy& copy) {
 bool Driver::enqueueDmaPacket(std::span<const std::uint32_t> packet, std::uint32_t opcode, std::uint32_t queue, const QueueState& state) {
     if (opcode != 0x50 || queue != 0 || packet.size() < 7 || !DrawPipeline::Active() || !deferredLabels().labels.empty()) return false;
     const auto source = ((packet[1] >> 29u) & 3u) | ((packet[6] >> 24u) & 4u) | ((packet[6] >> 25u) & 8u);
-    if (Pm4::DmaDestination(packet) == Pm4::DmaSelectGds && gdsWritesPending(packet, device.Load().get())) return false;
+    if (Pm4::DmaDestination(packet) == Pm4::DmaSelectGds && gdsWorkPending(packet, device.Load().get())) return false;
     constexpr std::size_t immediateLimit = std::size_t{16} << 20u;
     constexpr std::size_t gpuStoreLimit = 65536;
     if (source == 2 && Pm4::DmaBytes(packet) > gpuStoreLimit && Pm4::DmaDestination(packet) != Pm4::DmaSelectGds) {

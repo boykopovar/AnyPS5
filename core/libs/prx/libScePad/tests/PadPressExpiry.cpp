@@ -55,6 +55,29 @@ void Expect(const char* name, std::uint32_t buttons, unsigned r2 = 0, unsigned l
         data.buttons, data.analog_buttons_r2, data.analog_buttons_l2);
 }
 
+void CheckReplayOrigin() {
+    Publish(Circle);
+    nowUs += 300000;
+    Publish(0);
+    nowUs += 100000;
+    PadData samples[8]{};
+    if (Pad::Read(samples, 8) != 2 || samples[0].buttons != Cross || samples[1].buttons != Cross) {
+        ++failures;
+        std::fprintf(stderr, "queued input advanced replay before the first read\n");
+    }
+    Expect("first replay read", Cross);
+    nowUs += 149999;
+    Expect("before replay release", Cross);
+    Publish(Circle);
+    ++nowUs;
+    Publish(0);
+    Expect("at replay release", 0);
+    if (Pad::Read(samples, 8) != 2 || samples[0].buttons != Cross || samples[1].buttons != 0) {
+        ++failures;
+        std::fprintf(stderr, "buffered input lost the replay release boundary\n");
+    }
+}
+
 void Begin(std::uint64_t interval = 1000) {
     nowUs += 1000000;
     Publish(0);
@@ -622,6 +645,10 @@ extern "C" void LibcRunReportPadInput_nid_no_patch(const char*, unsigned long lo
 
 int main(int argc, char** argv) {
     Pad::Initialize();
+    if (argc == 2 && std::string_view(argv[1]) == "replay") {
+        CheckReplayOrigin();
+        return failures == 0 ? 0 : 1;
+    }
     if (argc == 2 && std::string_view(argv[1]) == "commands") {
         CheckCommandTimestamps();
         return failures == 0 ? 0 : 1;
