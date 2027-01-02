@@ -737,7 +737,7 @@ private:
     std::vector<VariantWrite> variantWrites;
     bool variantWritesHold() const;
     std::uint64_t contestedSerial = 0;
-    std::vector<std::size_t> contestedViews;
+    std::vector<StorageTexture::PendingQuery> contestedViews;
     bool sharedViewsHold();
     std::array<std::size_t, 2> tableBindings{std::numeric_limits<std::size_t>::max(), std::numeric_limits<std::size_t>::max()};
     std::array<std::uint32_t, 2> tableElements{};

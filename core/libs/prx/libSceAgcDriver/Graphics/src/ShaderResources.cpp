@@ -5671,27 +5671,18 @@ bool ShaderResources::variantWritesHold() const {
 bool ShaderResources::sharedViewsHold() {
     if (const auto serial = StorageTexture::PendingSerial(); contestedSerial != serial) {
         contestedViews.clear();
-        struct ContestedTag {};
-        auto& queries = ThreadScratch<std::vector<StorageTexture::PendingQuery>, ContestedTag>();
-        queries.clear();
-        for (std::size_t i = 0; i < validatedTextures.size(); ++i) {
-            const auto& surface = validatedTextures[i];
-            if (!surface.valid || surface.source == nullptr) continue;
-            queries.push_back({surface.resource.baseAddress, surface.resource.baseAddress + surface.bytes, surface.source, nullptr, false});
-            contestedViews.push_back(i);
+        for (std::size_t i = 0; i < textures.size(); ++i) {
+            const auto* source = textures[i] != nullptr ? textures[i]->StorageSource() : nullptr;
+            if (source == nullptr) continue;
+            const bool recorded = i < validatedTextures.size() && validatedTextures[i].valid;
+            const auto begin = recorded ? validatedTextures[i].resource.baseAddress : source->Descriptor().baseAddress;
+            contestedViews.push_back({begin, begin + (recorded ? validatedTextures[i].bytes : source->GuestBytes()), source, nullptr, false});
         }
-        if (!queries.empty()) StorageTexture::ScanPending(queries);
-        std::size_t kept = 0;
-        for (std::size_t k = 0; k < queries.size(); ++k) {
-            if (queries[k].overlaps) contestedViews[kept++] = contestedViews[k];
-        }
-        contestedViews.resize(kept);
+        if (!contestedViews.empty()) StorageTexture::ScanPending(contestedViews);
+        std::erase_if(contestedViews, [](const StorageTexture::PendingQuery& view) { return !view.overlaps; });
         contestedSerial = serial;
     }
-    return std::none_of(contestedViews.begin(), contestedViews.end(), [&](std::size_t i) {
-        const auto& surface = validatedTextures[i];
-        return surface.source->OlderThanPending(surface.resource.baseAddress, static_cast<std::size_t>(surface.bytes));
-    });
+    return std::ranges::none_of(contestedViews, [](const StorageTexture::PendingQuery& view) { return view.except->OlderThanPending(view.begin, static_cast<std::size_t>(view.end - view.begin)); });
 }
 
 bool ShaderResources::fastRevalidateEach() {
