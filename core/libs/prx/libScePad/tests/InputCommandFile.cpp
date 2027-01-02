@@ -306,6 +306,19 @@ int main() {
             Check(changes[0].second.buttons == 16384);
             Check(changes[1].first == 200000 && changes[1].second.buttons == 0);
         }
+        {
+            write("1 0 300\n");
+            Pad::InputCommandFile dialog(path);
+            write("APS5_PAD_TIMELINE 1 2 3\n10 30 4194304\n40 50 6291456\n100 50 4194304\n");
+            dialog.Poll(0);
+            dialog.TakeTransitions(45000, 0);
+            dialog.Capture(50000);
+            const auto changes = dialog.TakeTransitions(110000);
+            Check(changes.size() == 4);
+            Check(!changes[0].second.touchRight);
+            Check(!changes[1].second.touchLeft && !changes[1].second.touchRight);
+            Check(changes[3].second.touchRight);
+        }
         for (unsigned y : {942u, 943u, 1079u}) {
             write("1 0 300\n");
             Pad::InputCommandFile touch(path);

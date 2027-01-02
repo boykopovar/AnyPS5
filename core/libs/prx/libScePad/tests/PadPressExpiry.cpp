@@ -308,6 +308,39 @@ void CheckCommandTimestamps() {
         }
         std::fprintf(stderr, "\n");
     }
+
+    file = std::fopen(path, "w");
+    if (!file) {
+        ++failures;
+        return;
+    }
+    constexpr unsigned left = 0x200000, right = 0x400000;
+    std::fprintf(file, "APS5_PAD_TIMELINE 1 2 4\n0 100 %u\n100 100 %u\n200 50 %u\n300 50 %u\n",
+        left, left | Circle, left | right, left);
+    std::fclose(file);
+    nowUs += 100000;
+    PadInputState dialog{};
+    PadApplyInjectedInput_nid_postfix(&dialog);
+    Publish(0, 0, 0, true);
+    nowUs += 10000;
+    Pad::ReadState();
+    Publish(0);
+    const auto check = [](const char* label, unsigned buttons, unsigned x) {
+        const auto data = Pad::ReadState();
+        if (data.buttons != buttons || data.touch_data_touch_num != (x != 0) || data.touch_data_touch0_x != x) {
+            ++failures;
+            std::fprintf(stderr, "%s: buttons %x contacts %u x %u\n", label, data.buttons,
+                data.touch_data_touch_num, data.touch_data_touch0_x);
+        }
+    };
+    nowUs += 10000;
+    check("held half after dialog", 0, 0);
+    nowUs += 90000;
+    check("adjacent hold with fresh button", Circle, 0);
+    nowUs += 100000;
+    check("fresh opposite half", TouchPad, kTouchPadWidth * 3 / 4);
+    nowUs += 100000;
+    check("new press after unsampled gap", TouchPad, kTouchPadWidth / 4);
 }
 
 void CheckMixedDialog() {
