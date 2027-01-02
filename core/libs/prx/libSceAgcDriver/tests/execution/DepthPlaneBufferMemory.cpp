@@ -720,8 +720,9 @@ void DrawHalfOverHeldDraw(AgcDriver::VulkanDevice& device, const DepthFastClearH
     static_cast<void>(AgcDriver::Graphics::StorageTexture::FlushPending(target.depth, depthBytes));
     device.WaitIdle();
     const auto first = std::ranges::count(plane, 0.5f);
-    const auto last = std::ranges::count(plane, 0.75f) + std::ranges::count(plane, 1.0f);
-    Require(static_cast<std::size_t>(first) == plane.size() / 2u && first == last, "after a draw of 256 rows and one of 128 rows that a queued read held back, " + std::to_string(first) + " and " + std::to_string(last) + " of " + std::to_string(plane.size() / 2u) + " texels each are in memory");
+    const auto last = std::ranges::count(plane, 0.75f);
+    const auto stored = std::ranges::count(plane, 1.0f);
+    Require(static_cast<std::size_t>(first) == plane.size() / 2u && static_cast<std::size_t>(last) == plane.size() / 2u - LoadThreads && static_cast<std::size_t>(stored) == LoadThreads, "after a draw of 256 rows and one of 128 rows that a queued read held back, " + std::to_string(first) + " and " + std::to_string(last) + " of " + std::to_string(plane.size()) + " texels are in memory from the draws and " + std::to_string(stored) + " of " + std::to_string(LoadThreads) + " from the store after them");
 }
 
 void DrawSmallerAroundHeldDraw(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, const Surface& any, std::size_t mappings) {
