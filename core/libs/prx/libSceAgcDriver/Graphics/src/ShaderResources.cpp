@@ -6287,6 +6287,7 @@ bool ShaderResources::reresolveElements(const std::vector<std::size_t>& elements
         baseDrawBindings.reset();
         baseBindingsGeneration = 0;
     }
+    contestedSerial = 0;
     for (auto& [i, texture] : replaced) {
         replacedElements.push_back(i);
         recorder->Keep(textures[i]);
@@ -6304,7 +6305,6 @@ bool ShaderResources::reresolveElements(const std::vector<std::size_t>& elements
         countIndex(IndexRebound);
     }
     const auto& log = lookupLog();
-    contestedSerial = 0;
     for (const auto i : elements) {
         const auto found = std::find_if(log.rbegin(), log.rend(), [&](const LookupRecord& record) { return record.object == textures[i].get(); });
         if (found == log.rend() || found->clamped) {
