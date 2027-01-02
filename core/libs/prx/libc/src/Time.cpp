@@ -189,6 +189,16 @@ GuestTm* copyTmOut(GuestTm* result, const GuestTm& value) {
 
 }
 
+#ifndef _WIN32
+extern "C" const char* HostTimeZone_nid_no_patch() {
+    static const std::optional<std::string> zone = [] {
+        const char* value = std::getenv("TZ");
+        return value == nullptr || std::string_view(value) == ":/etc/localtime" ? std::nullopt : std::optional<std::string>(value);
+    }();
+    return zone ? zone->c_str() : nullptr;
+}
+#endif
+
 #ifdef __linux__
 #include <cstdlib>
 
@@ -196,6 +206,7 @@ namespace {
 
 const bool timeZoneFixed = [] {
     const int savedErrno = errno;
+    HostTimeZone_nid_no_patch();
     if (std::getenv("TZ") == nullptr) ::setenv("TZ", ":/etc/localtime", 0);
     ::tzset();
     errno = savedErrno;
@@ -211,6 +222,7 @@ bool setHostZone(const char* zone) {
 #ifdef _WIN32
     return _putenv_s("TZ", zone == nullptr ? "" : zone) == 0;
 #else
+    HostTimeZone_nid_no_patch();
     return zone == nullptr ? ::unsetenv("TZ") == 0 : ::setenv("TZ", zone, 1) == 0;
 #endif
 }

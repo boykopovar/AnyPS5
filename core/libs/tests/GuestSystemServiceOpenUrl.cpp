@@ -3,6 +3,7 @@
 #include "prx/libSceSystemService/HostUrl.hpp"
 #include "prx/libSceSystemService/HostUrlPolicy.hpp"
 #include "prx/libSceSystemService/HostUrlBackends.hpp"
+#include "prx/libc/include/Api.hpp"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -16,6 +17,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 #endif
+#include <cstdio>
 #include <cstdlib>
 #include <string>
 #include <vector>
@@ -270,6 +272,30 @@ std::vector<std::string> WaitForRecord(const std::filesystem::path& directory) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
     std::abort();
+}
+
+void CheckPosixLauncherTimeZone(const std::string& expected) {
+    const auto directory = MakeScratchDirectory();
+    const auto opener = directory / "opener.sh";
+    {
+        std::ofstream script(opener);
+        script << "#!/bin/sh\nprintf '%s\\n' \"${TZ-unset}\" > \"" << directory.string() << "/record.tmp\"\nmv \"" << directory.string() << "/record.tmp\" \""
+               << directory.string() << "/record\"\n";
+    }
+    std::filesystem::permissions(opener, std::filesystem::perms::owner_all);
+    HostBrowserLauncher launcher(opener.string());
+    for (const char* guest : {static_cast<const char*>(nullptr), "JST-9"}) {
+        if (guest != nullptr) Require(setenv_nid_postfix("TZ", guest, 1) == 0);
+        tzset_nid_postfix();
+        Require(launcher.Launch("https://example.com/"));
+        const auto lines = WaitForRecord(directory);
+        if (lines.size() != 1 || lines[0] != expected) {
+            std::fprintf(stderr, "the opener got TZ \"%s\" instead of \"%s\"\n", lines.empty() ? "" : lines[0].c_str(), expected.c_str());
+            std::abort();
+        }
+        std::filesystem::remove(directory / "record");
+    }
+    std::filesystem::remove_all(directory);
 }
 
 void CheckPosixLauncher() {
@@ -545,7 +571,13 @@ void CheckExportedConcurrentCallers() {
 
 }
 
-int main() {
+int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
+#ifndef _WIN32
+    if (argc == 3 && std::string(argv[1]) == "time-zone") {
+        CheckPosixLauncherTimeZone(argv[2]);
+        return 0;
+    }
+#endif
     CheckValidator();
     CheckScheme();
     CheckCharacters();

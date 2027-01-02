@@ -1,13 +1,17 @@
 #include "prx/libSceSystemService/HostUrl.hpp"
 #include "prx/libSceSystemService/HostUrlBackends.hpp"
+#include "prx/libc/include/GuestTimeZoneName.hpp"
 #include <cerrno>
 #include <csignal>
 #include <fcntl.h>
 #include <spawn.h>
+#include <string>
+#include <string_view>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <thread>
 #include <utility>
+#include <vector>
 #ifdef __APPLE__
 #include <crt_externs.h>
 #else
@@ -22,6 +26,15 @@ char** HostEnvironment() {
 #else
     return environ;
 #endif
+}
+
+std::vector<std::string> OpenerEnvironment() {
+    std::vector<std::string> variables;
+    for (char** variable = HostEnvironment(); variable != nullptr && *variable != nullptr; ++variable) {
+        if (!std::string_view(*variable).starts_with("TZ=")) variables.emplace_back(*variable);
+    }
+    if (const char* zone = HostTimeZone_nid_no_patch(); zone != nullptr) variables.push_back(std::string("TZ=") + zone);
+    return variables;
 }
 
 const char* DefaultProgram() {
@@ -47,6 +60,10 @@ bool HostBrowserLauncher::Launch(const std::string& url) {
     std::string name = program;
     std::string address = url;
     char* arguments[] = {name.data(), address.data(), nullptr};
+    auto variables = OpenerEnvironment();
+    std::vector<char*> environment;
+    for (auto& variable : variables) environment.push_back(variable.data());
+    environment.push_back(nullptr);
     posix_spawn_file_actions_t actions;
     if (posix_spawn_file_actions_init(&actions) != 0) {
         --*running;
@@ -73,7 +90,7 @@ bool HostBrowserLauncher::Launch(const std::string& url) {
     prepared = prepared && posix_spawn_file_actions_addclosefrom_np(&actions, 3) == 0;
 #endif
     pid_t child = 0;
-    const int error = prepared ? posix_spawnp(&child, name.c_str(), &actions, &attributes, arguments, HostEnvironment()) : -1;
+    const int error = prepared ? posix_spawnp(&child, name.c_str(), &actions, &attributes, arguments, environment.data()) : -1;
     posix_spawnattr_destroy(&attributes);
     posix_spawn_file_actions_destroy(&actions);
     if (error != 0) {
