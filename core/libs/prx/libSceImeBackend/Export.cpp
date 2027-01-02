@@ -33,7 +33,7 @@ constexpr std::size_t kInitialStringLimit = 0x3ff;
 
 struct State {
     std::u16string text;
-    std::size_t caret = 0;
+    std::uint32_t caret = 0;
     int convertMode = 0;
     int status = 0;
     int maxLength = 0;
@@ -213,7 +213,7 @@ int APS5_VABI sceImeBackendEnterCharacter(std::uint32_t character, char16_t* out
                     static_cast<char16_t>(character));
     if (!CopyText(nextText, output, kTextCapacity)) return kNullArgument;
     state->text = std::move(nextText);
-    ++state->caret;
+    state->caret += UnitsAfter(state->text, state->caret);
     return 0;
 }
 
@@ -225,6 +225,7 @@ int APS5_VABI sceImeBackendBackspaceCharacter(void) {
     const std::size_t units = UnitsBefore(state->text, state->caret);
     state->caret -= units;
     state->text.erase(state->caret, units);
+    MoveCaretOutOfCrLf(state->text, state->caret);
     return 0;
 }
 
@@ -410,6 +411,7 @@ int APS5_VABI sceImeBackendDeleteCharacter(void) {
     if (state == nullptr) return kNotInitialized;
     if (state->status >= 2) return kInvalidState;
     state->text.erase(state->caret, UnitsAfter(state->text, state->caret));
+    MoveCaretOutOfCrLf(state->text, state->caret);
     return 0;
 }
 

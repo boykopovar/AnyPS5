@@ -348,6 +348,38 @@ void CheckSurrogateDeletion() {
     Require(sceImeBackendClose() == 0);
 }
 
+void CheckJoinedLineBreaks() {
+    SceImeBackendParam param = MakeParam();
+    param.type = 2;
+    char16_t text[0x20]{};
+    for (bool backspace : {false, true}) {
+        param.initialString = u"A\rX\nB";
+        Require(sceImeBackendOpen(&param, nullptr) == 0);
+        Require(sceImeBackendModeCaretPrevious() == 0);
+        Require(sceImeBackendModeCaretPrevious() == 0);
+        if (backspace) {
+            Require(sceImeBackendBackspaceCharacter() == 0);
+        } else {
+            Require(sceImeBackendModeCaretPrevious() == 0);
+            Require(sceImeBackendDeleteCharacter() == 0);
+        }
+        Require(sceImeBackendGetConvertString(text) == 0 && TextEquals(text, u"A\r\nB"));
+        Require(sceImeBackendGetCaretIndex() == 1);
+        Require(sceImeBackendDeleteCharacter() == 0);
+        Require(sceImeBackendGetConfirmString(text) == 0 && TextEquals(text, u"AB"));
+        Require(sceImeBackendClose() == 0);
+    }
+
+    param.initialString = u"A\nB";
+    Require(sceImeBackendOpen(&param, nullptr) == 0);
+    Require(sceImeBackendModeCaretPrevious() == 0);
+    Require(sceImeBackendModeCaretPrevious() == 0);
+    Require(sceImeBackendEnterCharacter(u'\r', text) == 0 && TextEquals(text, u"A\r\nB"));
+    Require(sceImeBackendGetCaretIndex() == 3);
+    Require(sceImeBackendEnterCharacter(u'X', text) == 0 && TextEquals(text, u"A\r\nXB"));
+    Require(sceImeBackendClose() == 0);
+}
+
 void CheckStringCapacity() {
     SceImeBackendParam param = MakeParam();
     const char16_t initial[] = u"Abcd";
@@ -391,6 +423,7 @@ int main() {
     CheckEditing();
     CheckSurrogateCaret();
     CheckSurrogateDeletion();
+    CheckJoinedLineBreaks();
     CheckStringCapacity();
     return 0;
 }
