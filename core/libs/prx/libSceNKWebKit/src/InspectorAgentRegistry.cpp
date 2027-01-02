@@ -79,10 +79,13 @@
  * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
+#include "prx/libc/include/General.hpp"
 #include "prx/libSceNKWebKit/include/InspectorFrontendRouterExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 
+#include <cerrno>
 #include <stdexcept>
+#include <vector>
 
 namespace {
 
@@ -92,54 +95,90 @@ using NKWebKit::InspectorAbi::DisconnectReason;
 using NKWebKit::InspectorAbi::FrontendRouter;
 using NKWebKit::InspectorAbi::InspectorAgentBase;
 
-AgentRegistry& Checked(AgentRegistry* self) {
+struct ErrnoGuard {
+    int savedErrno = errno;
+    ~ErrnoGuard() noexcept { errno = savedErrno; }
+};
+
+template<typename T>
+T ReadGuest(const T* source, const char* caller) {
+    T value{};
+    const ErrnoGuard saved;
+    if (!GuestCopyIn_nid_no_patch(&value, source, sizeof(value)))
+        GuestFault_nid_no_patch(caller);
+    return value;
+}
+
+template<typename T>
+void WriteGuest(T* destination, const T& value, const char* caller) {
+    const ErrnoGuard saved;
+    if (!GuestCopyOut_nid_no_patch(destination, &value, sizeof(value)))
+        GuestFault_nid_no_patch(caller);
+}
+
+AgentRegistry* RequireRegistry(AgentRegistry* self) {
     if (!self) throw std::invalid_argument("null Inspector::AgentRegistry");
-    return *self;
+    return self;
 }
 
-InspectorAgentBase& CheckedAgent(InspectorAgentBase* agent) {
+InspectorAgentBase* RequireAgent(InspectorAgentBase* agent) {
     if (!agent) throw std::invalid_argument("null Inspector::InspectorAgentBase");
-    return *agent;
+    return agent;
 }
 
-void CheckAgents(const AgentRegistry& registry) {
-    for (unsigned i = 0; i < registry.size; ++i) CheckedAgent(registry.buffer[i]);
+const void* AgentSlot(InspectorAgentBase* agent, std::size_t slot, const char* caller) {
+    const void* const* const vtable = ReadGuest(&RequireAgent(agent)->vtable, caller);
+    if (!vtable) GuestFault_nid_no_patch(caller);
+    return ReadGuest(&vtable[slot], caller);
 }
 
-void DidCreateFrontendAndBackend(InspectorAgentBase& agent, FrontendRouter* frontendRouter, BackendDispatcher* backendDispatcher) {
+std::vector<InspectorAgentBase*> SnapshotAgents(const AgentRegistry* registry, const char* caller) {
+    const unsigned size = ReadGuest(&registry->size, caller);
+    std::vector<InspectorAgentBase*> agents;
+    if (!size) return agents;
+    InspectorAgentBase* const* const buffer = ReadGuest(&registry->buffer, caller);
+    if (!buffer) GuestFault_nid_no_patch(caller);
+    agents.reserve(size);
+    for (unsigned i = 0; i < size; ++i) agents.push_back(RequireAgent(ReadGuest(&buffer[i], caller)));
+    return agents;
+}
+
+void DidCreateFrontendAndBackend(InspectorAgentBase* agent, FrontendRouter* frontendRouter, BackendDispatcher* backendDispatcher, const char* caller) {
     using Function = void (APS5_VABI*)(InspectorAgentBase*, FrontendRouter*, BackendDispatcher*);
-    reinterpret_cast<Function>(const_cast<void*>(agent.vtable[2]))(&agent, frontendRouter, backendDispatcher);
+    reinterpret_cast<Function>(const_cast<void*>(AgentSlot(agent, 2, caller)))(agent, frontendRouter, backendDispatcher);
 }
 
-void WillDestroyFrontendAndBackend(InspectorAgentBase& agent, DisconnectReason reason) {
+void WillDestroyFrontendAndBackend(InspectorAgentBase* agent, DisconnectReason reason, const char* caller) {
     using Function = void (APS5_VABI*)(InspectorAgentBase*, DisconnectReason);
-    reinterpret_cast<Function>(const_cast<void*>(agent.vtable[3]))(&agent, reason);
+    reinterpret_cast<Function>(const_cast<void*>(AgentSlot(agent, 3, caller)))(agent, reason);
 }
 
-void DiscardValues(InspectorAgentBase& agent) {
+void DiscardValues(InspectorAgentBase* agent, const char* caller) {
     using Function = void (APS5_VABI*)(InspectorAgentBase*);
-    reinterpret_cast<Function>(const_cast<void*>(agent.vtable[4]))(&agent);
+    reinterpret_cast<Function>(const_cast<void*>(AgentSlot(agent, 4, caller)))(agent);
 }
 
-void DiscardAgent(InspectorAgentBase& agent) {
+void DiscardAgent(InspectorAgentBase* agent, const char* caller) {
     using Function = void (APS5_VABI*)(InspectorAgentBase*);
-    reinterpret_cast<Function>(const_cast<void*>(agent.vtable[5]))(&agent);
+    reinterpret_cast<Function>(const_cast<void*>(AgentSlot(agent, 5, caller)))(agent);
 }
 
-void DeleteAgent(InspectorAgentBase& agent) {
+void DeleteAgent(InspectorAgentBase* agent, const char* caller) {
     using Function = void (APS5_VABI*)(InspectorAgentBase*);
-    reinterpret_cast<Function>(const_cast<void*>(agent.vtable[1]))(&agent);
+    reinterpret_cast<Function>(const_cast<void*>(AgentSlot(agent, 1, caller)))(agent);
 }
 
-void Destroy(AgentRegistry& registry) {
-    CheckAgents(registry);
-    InspectorAgentBase** buffer = registry.buffer;
-    const unsigned count = registry.size;
-    for (unsigned i = 0; i < count; ++i) DiscardAgent(*buffer[i]);
-    for (unsigned i = 0; i < count; ++i) DeleteAgent(*buffer[i]);
+void Destroy(AgentRegistry* registry, const char* caller) {
+    RequireRegistry(registry);
+    const auto agents = SnapshotAgents(registry, caller);
+    InspectorAgentBase** const buffer = ReadGuest(&registry->buffer, caller);
+    for (InspectorAgentBase* agent : agents) DiscardAgent(agent, caller);
+    for (InspectorAgentBase* agent : agents) DeleteAgent(agent, caller);
     if (buffer) _ZN3WTF8fastFreeEPv(buffer);
-    registry.buffer = nullptr;
-    registry.capacity = 0;
+    InspectorAgentBase** const nullBuffer = nullptr;
+    const unsigned zero = 0;
+    WriteGuest(&registry->buffer, nullBuffer, caller);
+    WriteGuest(&registry->capacity, zero, caller);
 }
 
 }
@@ -147,45 +186,35 @@ void Destroy(AgentRegistry& registry) {
 extern "C" {
 
 void APS5_VABI _ZN9Inspector13AgentRegistryC2Ev(AgentRegistry* self) {
-    AgentRegistry& registry = Checked(self);
-    registry.buffer = nullptr;
-    registry.capacity = 0;
-    registry.size = 0;
+    RequireRegistry(self);
+    InspectorAgentBase** const nullBuffer = nullptr;
+    const unsigned zero = 0;
+    WriteGuest(&self->buffer, nullBuffer, __func__);
+    WriteGuest(&self->capacity, zero, __func__);
+    WriteGuest(&self->size, zero, __func__);
 }
 
 void APS5_VABI _ZN9Inspector13AgentRegistryD1Ev(AgentRegistry* self) {
-    Destroy(Checked(self));
+    Destroy(self, __func__);
 }
 
 void APS5_VABI _ZN9Inspector13AgentRegistryD2Ev(AgentRegistry* self) {
-    Destroy(Checked(self));
+    Destroy(self, __func__);
 }
 
 void APS5_VABI _ZN9Inspector13AgentRegistry13discardValuesEv(AgentRegistry* self) {
-    AgentRegistry& registry = Checked(self);
-    CheckAgents(registry);
-    InspectorAgentBase** buffer = registry.buffer;
-    const unsigned count = registry.size;
-    for (unsigned i = 0; i < count; ++i)
-        DiscardValues(CheckedAgent(buffer[i]));
+    const auto agents = SnapshotAgents(RequireRegistry(self), __func__);
+    for (InspectorAgentBase* agent : agents) DiscardValues(agent, __func__);
 }
 
 void APS5_VABI _ZN9Inspector13AgentRegistry27didCreateFrontendAndBackendEPNS_14FrontendRouterEPNS_17BackendDispatcherE(AgentRegistry* self, FrontendRouter* frontendRouter, BackendDispatcher* backendDispatcher) {
-    AgentRegistry& registry = Checked(self);
-    CheckAgents(registry);
-    InspectorAgentBase** buffer = registry.buffer;
-    const unsigned count = registry.size;
-    for (unsigned i = 0; i < count; ++i)
-        DidCreateFrontendAndBackend(CheckedAgent(buffer[i]), frontendRouter, backendDispatcher);
+    const auto agents = SnapshotAgents(RequireRegistry(self), __func__);
+    for (InspectorAgentBase* agent : agents) DidCreateFrontendAndBackend(agent, frontendRouter, backendDispatcher, __func__);
 }
 
 void APS5_VABI _ZN9Inspector13AgentRegistry29willDestroyFrontendAndBackendENS_16DisconnectReasonE(AgentRegistry* self, DisconnectReason reason) {
-    AgentRegistry& registry = Checked(self);
-    CheckAgents(registry);
-    InspectorAgentBase** buffer = registry.buffer;
-    const unsigned count = registry.size;
-    for (unsigned i = 0; i < count; ++i)
-        WillDestroyFrontendAndBackend(CheckedAgent(buffer[i]), reason);
+    const auto agents = SnapshotAgents(RequireRegistry(self), __func__);
+    for (InspectorAgentBase* agent : agents) WillDestroyFrontendAndBackend(agent, reason, __func__);
 }
 
 }

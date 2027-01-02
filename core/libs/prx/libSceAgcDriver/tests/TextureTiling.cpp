@@ -1129,6 +1129,59 @@ void RunTextureTilingTests() {
     }
 
     {
+        constexpr TextureSwizzleEquation standard64KB{9u, 4u, {0u, 0u, 0x1u, 0x2u, 0x1000u, 0x2000u, 0x4000u, 0x4u, 0x8000u, 0x8u, 0x10000u, 0x10u, 0x20000u, 0x20u, 0x40000u, 0x40u}};
+        constexpr std::array<TextureTileMode, 10> modes{TextureTileMode::kStandard64KB, TextureTileMode::kZ64KBX, TextureTileMode::kS64KBX, TextureTileMode::kD64KBX, TextureTileMode::kR64KBX, TextureTileMode::kS64KBT, TextureTileMode::kD64KB, TextureTileMode::kS4KBX, TextureTileMode::kD4KB, TextureTileMode::kD256B};
+        constexpr std::array<std::pair<std::uint32_t, std::uint32_t>, 5> sizes{{{80, 68}, {200, 150}, {300, 1}, {256, 128}, {129, 64}}};
+        std::size_t partial = 0;
+        for (const auto mode : modes) {
+            for (std::uint32_t bytesPerElement = 1; bytesPerElement <= 16; bytesPerElement *= 2) {
+                const bool standard = mode == TextureTileMode::kStandard64KB;
+                if (standard && bytesPerElement != standard64KB.elementBytes) continue;
+                const auto* equation = standard ? &standard64KB : FindTextureSwizzleEquation(EquationSwizzleMode(mode), bytesPerElement);
+                if (equation == nullptr) continue;
+                const auto block = ThinBlockLayout(mode, bytesPerElement);
+                const auto pipeBankXor = XorSwizzleMode(mode) != 0u ? 0x5a00u & (block[0] - 256u) : 0u;
+                for (const auto& [width, height] : sizes) {
+                    for (const auto& mip : ComputeElementMipLayout(mode, bytesPerElement, width, height, 3)) {
+                        for (const std::uint32_t slice : {0u, 1u, 6u}) {
+                            const auto what = "swizzle mode " + std::to_string(standard ? 9u : EquationSwizzleMode(mode)) + ", " + std::to_string(bytesPerElement) + " bytes, a " + std::to_string(mip.width) + "x" + std::to_string(mip.height) + " level of slice " + std::to_string(slice);
+                            const auto elements = PartlyCoveredBlockElements(mode, bytesPerElement, mip, slice, pipeBankXor);
+                            if (mip.tail) {
+                                Require(elements.empty(), what + ": a tail level has partly covered blocks");
+                                continue;
+                            }
+                            std::vector<bool> held(static_cast<std::size_t>(mip.tiledSize / bytesPerElement), false);
+                            std::vector<bool> reached(static_cast<std::size_t>(mip.tiledSize / block[0]), false);
+                            for (std::uint32_t y = 0; y < mip.height; ++y) {
+                                for (std::uint32_t x = 0; x < mip.width; ++x) {
+                                    const auto tile = static_cast<std::uint64_t>(y / block[2]) * mip.blocksPerRow + x / block[1];
+                                    held[static_cast<std::size_t>((tile * block[0] + (equationOffset(*equation, x, y, slice) ^ pipeBankXor)) / bytesPerElement)] = true;
+                                    reached[static_cast<std::size_t>(tile)] = true;
+                                }
+                            }
+                            for (const auto& [begin, end] : CoveredMipBytes(mode, bytesPerElement, mip)) {
+                                for (auto at = begin; at < end; at += block[0]) reached[static_cast<std::size_t>(at / block[0])] = false;
+                            }
+                            for (const auto element : elements) {
+                                if (element % bytesPerElement != 0 || element >= mip.tiledSize || !held[static_cast<std::size_t>(element / bytesPerElement)]) Require(false, what + ": a partly covered block names bytes no element holds");
+                                if (!reached[static_cast<std::size_t>(element / block[0])]) Require(false, what + ": a block is whole, untouched or named twice");
+                                reached[static_cast<std::size_t>(element / block[0])] = false;
+                            }
+                            Require(std::ranges::find(reached, true) == reached.end(), what + ": a partly covered block names no element");
+                            partial += elements.size();
+                        }
+                    }
+                }
+            }
+        }
+        Require(partial != 0, "no level has a partly covered block");
+        const auto linear = ComputeElementMipLayout(TextureTileMode::kLinear, 4, 200, 3, 1).front();
+        Require(PartlyCoveredBlockElements(TextureTileMode::kLinear, 4, linear, 0, 0).empty(), "a linear level has partly covered blocks");
+        const auto gcn = ComputeGcnMipLayout(TextureTileMode::kGcnThin2D, 20, 80, 68, 128, false, 1).front();
+        Require(PartlyCoveredBlockElements(TextureTileMode::kGcnThin2D, 4, gcn, 0, 0).empty(), "a PS4 level has partly covered blocks");
+    }
+
+    {
         const auto* equation = FindTextureSwizzleEquation(XorSwizzleMode(TextureTileMode::kZ64KBX), 4u);
         Require(equation != nullptr, "missing the 64KB Z_X swizzle equation of 4-byte elements");
         for (const auto mask : equation->bits) Require((mask & 0x00f80f80u) == 0u, "a 64KB Z_X address bit of a 4-byte element reads x or y bits past one 128x128 tile");

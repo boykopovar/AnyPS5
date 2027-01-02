@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Graphics/include/InlineList.hpp"
 #include "prx/libSceAgcDriver/Execution/include/HostStall.hpp"
+#include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/CompileBudget.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceOverlay.hpp"
@@ -603,6 +604,11 @@ void appendKey(std::vector<std::byte>& key, const TValue& value) {
     static_assert(std::is_trivially_copyable_v<TValue>);
     const auto bytes = std::as_bytes(std::span(&value, 1));
     key.insert(key.end(), bytes.begin(), bytes.end());
+}
+
+const VkViewport* ClippedDepthBiasViewport(const State& state) {
+    if (!state.extraViewports.empty() || state.depthRemap.mode != 0 || state.depthClamp == RasterDepthClamp::WithoutClip) return nullptr;
+    return &state.viewport;
 }
 
 bool FallbackDepth16(const Context& context, const State& state) {
@@ -1463,15 +1469,18 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
                 return context.Function<PFN_vkCreateGraphicsPipelines>("vkCreateGraphicsPipelines")(context.device, pipelineCache, 1, &pipelineInfo, nullptr, created);
             }), "vkCreateGraphicsPipelines");
         };
-        if (libraries) pipeline = LinkPipelineFromLibraries(context, pipelineInfo, rendering, layoutInfo, keys, shaderBytes, &optimized, false, _modules);
-        else create(&pipeline);
-        if (alternateAlpha) {
-            blend.pAttachments = secondChannels.data();
-            create(&secondChannel);
-        }
-        if (state.depthBiasPerFace) {
-            raster.cullMode = VK_CULL_MODE_FRONT_BIT;
-            create(&backFaces);
+        {
+            const PipelineBuildClockPause pause(HostStall::guestBlocking && !PipelineJournalReplaying());
+            if (libraries) pipeline = LinkPipelineFromLibraries(context, pipelineInfo, rendering, layoutInfo, keys, shaderBytes, &optimized, false, _modules);
+            else create(&pipeline);
+            if (alternateAlpha) {
+                blend.pAttachments = secondChannels.data();
+                create(&secondChannel);
+            }
+            if (state.depthBiasPerFace) {
+                raster.cullMode = VK_CULL_MODE_FRONT_BIT;
+                create(&backFaces);
+            }
         }
         for (const auto module : _modules) context.Function<PFN_vkDestroyShaderModule>("vkDestroyShaderModule")(context.device, module, nullptr);
         _modules.clear();
@@ -1661,7 +1670,7 @@ void Pipeline::Continue(CommandState& recording, const State& state, const State
         return;
     }
     if (depthBias) {
-        const auto constant = HostDepthBiasConstant(context, state.depth->format, state.depthBiasUnits, state.depthBiasConstant);
+        const auto constant = HostDepthBiasConstant(context, state.depth->format, state.depthBiasUnits, state.depthBiasConstant, ClippedDepthBiasViewport(state));
         recording.SetDepthBias(context, constant.value, state.depthBiasClamp, state.depthBiasSlope, constant.representation);
     }
     if (!depthBounds) return;
@@ -1674,7 +1683,7 @@ void Pipeline::setLibraryState(CommandState& recording, const State& state) cons
     const auto [minDepthBounds, maxDepthBounds] = depthBounds ? HostDepthBounds(context, state) : std::pair{0.0f, 1.0f};
     recording.SetCullMode(context, overrideNoCull ? VK_CULL_MODE_NONE : state.cullMode);
     recording.SetFrontFace(context, state.frontFace);
-    const auto constant = depthBias ? HostDepthBiasConstant(context, state.depth->format, state.depthBiasUnits, state.depthBiasConstant) : DepthBiasConstant{0.0f, VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORMAT_EXT};
+    const auto constant = depthBias ? HostDepthBiasConstant(context, state.depth->format, state.depthBiasUnits, state.depthBiasConstant, ClippedDepthBiasViewport(state)) : DepthBiasConstant{0.0f, VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORMAT_EXT};
     recording.SetDepthBias(context, constant.value, depthBias ? state.depthBiasClamp : 0.0f, depthBias ? state.depthBiasSlope : 0.0f, constant.representation);
     if (dynamicDepthBiasEnable) recording.SetDepthBiasEnable(context, depthBias);
     recording.SetDepthBounds(context, minDepthBounds, maxDepthBounds);
@@ -1738,7 +1747,7 @@ void Pipeline::ContinueBackFaces(CommandState& recording, const State& state, co
     recording.BindPipeline(context, backFaces, dynamicSlots);
     setColorWriteMasks(recording, state, masked, false);
     setViewports(recording, state);
-    const auto constant = HostDepthBiasConstant(context, state.depth->format, state.depthBiasUnits, state.backDepthBiasConstant);
+    const auto constant = HostDepthBiasConstant(context, state.depth->format, state.depthBiasUnits, state.backDepthBiasConstant, ClippedDepthBiasViewport(state));
     recording.SetDepthBias(context, constant.value, state.depthBiasClamp, state.backDepthBiasSlope, constant.representation);
     if (depthBounds) {
         const auto [minDepthBounds, maxDepthBounds] = HostDepthBounds(context, state);
@@ -2324,6 +2333,8 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
             if (waited[0] != '\0') traceFirstGraphicsUse(waited, "wait");
         }
         try {
+            const PipelineBuildClockPause pause(HostStall::guestBlocking && !PipelineJournalReplaying()
+                && joined->result.wait_for(std::chrono::seconds(0)) != std::future_status::ready);
             resident = joined->result.get();
         } catch (...) {
             if (buildingRequest) throw;

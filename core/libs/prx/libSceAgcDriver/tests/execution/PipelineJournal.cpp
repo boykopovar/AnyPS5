@@ -603,9 +603,11 @@ void JournalTests() {
     }
     Require(std::filesystem::exists(journalPath) && std::filesystem::file_size(journalPath) > 0, "the journal file was not written");
     {
+        const auto beforeReplay = KernelGuestClockPauseGeneration_nid_no_patch();
         const auto device = OpenVulkanTestDevice();
         Require(device != nullptr, "the second device could not be opened");
         device->WaitForPipelineJournalReplay();
+        Require(KernelGuestClockPauseGeneration_nid_no_patch() == beforeReplay, "pipeline journal replay held the guest clock");
         const auto replayed = Snapshot();
         Require(replayed.journal.loadedRecipes == 2 && replayed.journal.loadedModules == 3 && replayed.journal.droppedRecords == 0, "the second run did not load the two recorded pipelines and their three modules");
         Require(replayed.journal.replayedGraphics == 1 && replayed.journal.replayedCompute == 1 && replayed.journal.replayRejected == 0 && replayed.journal.replayFailed == 0 && replayed.journal.replayPresent == 0, "the replay did not build one graphics and one compute pipeline");
@@ -1180,6 +1182,57 @@ void OversizedRecordKeepsTheJournal() {
         device->WaitForPipelineJournalReplay();
         const auto replayed = Snapshot();
         Require(replayed.journal.replayedCompute == before2.journal.replayedCompute + 1, "the record that was in the journal did not survive the oversized one");
+    }
+}
+
+constexpr std::uint32_t JournalFormat = 25u;
+
+std::uint64_t ReplayedRecords(const Totals& before, const Totals& after) {
+    return (after.journal.replayedCompute - before.journal.replayedCompute) + (after.journal.replayedGraphics - before.journal.replayedGraphics) + (after.journal.replayPresent - before.journal.replayPresent) + (after.journal.replayRejected - before.journal.replayRejected);
+}
+
+void FormatNumberTests() {
+    using namespace NarrowConstantStoreFixture;
+    const auto path = AgcDriver::Graphics::PipelineJournalPath();
+    Block compute(BlockBytes);
+    const auto words = AddressWords(compute);
+    {
+        const auto device = OpenVulkanTestDevice();
+        Require(device != nullptr, "the device for the format number test could not be opened");
+        device->WaitForPipelineJournalReplay();
+        const auto code = ComputeCode(13);
+        const auto result = CompileCompute(*device, code, words, 32);
+        device->Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
+        device->WaitIdle();
+        AgcDriver::Graphics::FlushPipelineJournal();
+    }
+    std::vector<char> original;
+    {
+        std::ifstream input(path, std::ios::binary);
+        original.assign(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
+    }
+    Require(original.size() >= JournalHeaderBytes, "the journal has no header");
+    std::uint32_t written = 0;
+    std::memcpy(&written, original.data() + 4, sizeof(written));
+    Require(written == JournalFormat, "the journal is written as format " + std::to_string(written) + ", expected " + std::to_string(JournalFormat));
+    for (const std::uint32_t format : {19u, 20u, 21u, 22u, 23u, 24u, 26u, JournalFormat}) {
+        auto patched = original;
+        std::memcpy(patched.data() + 4, &format, sizeof(format));
+        {
+            std::ofstream out(path, std::ios::binary | std::ios::trunc);
+            out.write(patched.data(), static_cast<std::streamsize>(patched.size()));
+            out.flush();
+            Require(!out.fail(), "the patched journal could not be written");
+        }
+        const auto before = Snapshot();
+        {
+            const auto device = OpenVulkanTestDevice();
+            Require(device != nullptr, "the device for the format number replay could not be opened");
+            device->WaitForPipelineJournalReplay();
+            const auto replayed = ReplayedRecords(before, Snapshot());
+            if (format == JournalFormat) Require(replayed != 0, "a journal of the current format was not replayed");
+            else Require(replayed == 0, "a journal stamped format " + std::to_string(format) + " was replayed with " + std::to_string(replayed) + " records");
+        }
     }
 }
 
@@ -2768,6 +2821,11 @@ int main(int argc, char** argv) {
             std::puts("pipeline journal undecodable module passed");
             return 0;
         }
+        if (argc == 2 && std::string(argv[1]) == "--replay-clock") {
+            Require(KernelGuestClockPauseEnabled_nid_no_patch(), "the test needs pipeline clock holds enabled");
+            JournalTests();
+            return 0;
+        }
         if (argc == 2 && (std::string_view(argv[1]) == "--shared-start" || std::string_view(argv[1]) == "--foreign-start")) {
             SharedStartTests(argv[0], std::string_view(argv[1]) == "--foreign-start");
             std::puts("pipeline journal shared start passed");
@@ -2781,6 +2839,7 @@ int main(int argc, char** argv) {
         EvictionKeepsPendingModules();
         OversizedRecordKeepsTheJournal();
         HeldModuleTests();
+        FormatNumberTests();
         std::puts("pipeline journal record and replay passed");
         return 0;
     } catch (const std::exception& error) {

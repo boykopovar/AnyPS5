@@ -34,11 +34,12 @@ using PipelineInputTarget = std::vector<std::pair<std::string, std::uint64_t>>;
 inline constexpr std::uint32_t PipelineInputsMagic = 0x4e495041u;
 inline constexpr std::uint32_t PipelineInputsFormat = 4u;
 inline constexpr std::uint32_t PipelineInputsMinimumFormat = 3u;
-inline constexpr std::uint32_t PipelineInputsRecordVersion = 2u;
+inline constexpr std::uint32_t PipelineInputsRecordVersion = 3u;
 inline constexpr std::uint32_t PipelineInputsMinimumRecordVersion = 1u;
+inline constexpr std::uint32_t PortableGraphicsMinimumRecordVersion = 2u;
 
 inline constexpr std::uint32_t PipelineInputsRecipeVersion = PipelineJournalFileFormat;
-inline constexpr std::uint32_t PipelineInputsMinimumRecipeVersion = 23u;
+inline constexpr std::uint32_t PipelineInputsMinimumRecipeVersion = 24u;
 
 enum class PipelineInputKind : std::uint32_t {
     Request = 1,

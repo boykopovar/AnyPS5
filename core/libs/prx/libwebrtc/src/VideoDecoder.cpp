@@ -42,6 +42,7 @@
 
 #include "prx/libwebrtc/libwebrtc.hpp"
 #include "prx/libc/GuestStringStorage.hpp"
+#include "prx/libc/include/General.hpp"
 
 #include <cstddef>
 #include <cstring>
@@ -61,27 +62,41 @@ WebRtcVideoDecoderInfo* APS5_VABI _ZNK6webrtc12VideoDecoder14GetDecoderInfoEv_ni
         throw std::invalid_argument("VideoDecoder::GetDecoderInfo requires a result");
     if (!decoder)
         throw std::invalid_argument("VideoDecoder::GetDecoderInfo requires a decoder");
-    const void* const* vtable;
-    std::memcpy(&vtable, decoder, sizeof(vtable));
-    if (!vtable || !vtable[ImplementationNameSlot])
+    const void* const* vtable = nullptr;
+    if (!GuestCopyIn_nid_no_patch(&vtable, decoder, sizeof(vtable)))
+        GuestFault_nid_no_patch("libwebrtc: unreadable VideoDecoder");
+    if (!vtable)
+        throw std::invalid_argument("VideoDecoder::GetDecoderInfo requires ImplementationName");
+    const void* slot = nullptr;
+    if (!GuestCopyIn_nid_no_patch(&slot, vtable + ImplementationNameSlot, sizeof(slot)))
+        GuestFault_nid_no_patch("libwebrtc: unreadable VideoDecoder vtable");
+    if (!slot)
         throw std::invalid_argument("VideoDecoder::GetDecoderInfo requires ImplementationName");
     using ImplementationName = const char*(APS5_VABI*)(const WebRtcVideoDecoder*);
-    const char* name = reinterpret_cast<ImplementationName>(const_cast<void*>(vtable[ImplementationNameSlot]))(decoder);
+    const char* name = reinterpret_cast<ImplementationName>(const_cast<void*>(slot))(decoder);
     if (!name)
         throw std::invalid_argument("VideoDecoder::GetDecoderInfo: ImplementationName returned null");
     const std::size_t length = std::strlen(name);
-    WebRtcGuestString& string = info->implementationName;
+    WebRtcVideoDecoderInfo local{};
+    WebRtcGuestString& string = local.implementationName;
     string.reserved = 0;
-    char* data = string.buffer;
     string.capacity = WebRtcGuestStringInlineCapacity;
+    char* data = nullptr;
     if (length > WebRtcGuestStringInlineCapacity) {
         string.capacity = length | StringCapacityMask;
         data = static_cast<char*>(GuestStringStorage::Allocate(string.capacity + 1));
+        std::memcpy(data, name, length + 1);
         string.pointer = data;
+    } else {
+        std::memcpy(string.buffer, name, length + 1);
     }
-    std::memcpy(data, name, length + 1);
     string.size = length;
-    info->isHardwareAccelerated = false;
+    local.isHardwareAccelerated = false;
+    if (!GuestCopyOut_nid_no_patch(info, &local, sizeof(local))) {
+        if (data)
+            GuestStringStorage::Deallocate(data, string.capacity + 1);
+        GuestFault_nid_no_patch("libwebrtc: unwritable VideoDecoderInfo");
+    }
     return info;
 }
 

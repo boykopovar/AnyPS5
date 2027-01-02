@@ -39,6 +39,12 @@ inline std::string Escaped(const WtfAbi::StringImpl* string) {
     return result;
 }
 
+inline std::string EscapedValue(const WtfAbi::StringImpl* string) {
+    std::string result = Escaped(string);
+    for (auto space = result.find(' '); space != std::string::npos; space = result.find(' ', space)) result.replace(space, 1, "\\u0020");
+    return result;
+}
+
 inline std::string EscapedOrDash(const WtfAbi::StringImpl* string) {
     return string && string->length ? Escaped(string) : "-";
 }
@@ -67,7 +73,7 @@ inline std::string DescribeElement(const Dom::Element& element) {
         separator = ' ';
         Require(!attribute.name->m_prefix || attribute.name->m_namespace);
         if (attribute.name->m_prefix) result += Escaped(attribute.name->m_prefix) + ':';
-        result += Escaped(attribute.name->m_localName) + '=' + Escaped(attribute.value);
+        result += Escaped(attribute.name->m_localName) + '=' + EscapedValue(attribute.value);
     }
     if (separator == ' ') result += ']';
     std::string children = DescribeChildren(element);

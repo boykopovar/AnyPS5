@@ -119,6 +119,26 @@ void run() {
     requireRejected(image, {site(0x1002)}, fresh, endRva - SectionAlignment, "Windows trampoline section overlaps preceding section");
     requireRejected(image, {site(0x1002)}, sections, nextRva, "Duplicate Windows trampoline section");
 
+    auto inPlace = site(0x1010);
+    inPlace.Body = {0xEB, 0x02};
+    inPlace.Length = inPlace.Body.size();
+    inPlace.OriginalBytes.resize(inPlace.Length);
+    inPlace.InPlace = true;
+    auto mixedSections = WindowsLoadImage(image).TakeSections();
+    auto mixedRva = endRva;
+    WindowsTrampolineBuilder().Build({inPlace, site(0x1002)}, image, mixedSections, mixedRva);
+    require(mixedSections[0].Data[0x10] == 0xEB && mixedSections[0].Data[0x11] == 0x02 && mixedSections[0].Data[0x12] == SiteBytes[2] && mixedSections[0].Data[2] == 0xE9, "Bytes written in place were not put beside a stub's jump");
+    auto inPlaceSections = WindowsLoadImage(image).TakeSections();
+    auto inPlaceRva = endRva;
+    WindowsTrampolineBuilder().Build({inPlace}, image, inPlaceSections, inPlaceRva);
+    require(inPlaceSections.size() == fresh.size() && inPlaceRva == endRva && inPlaceSections[0].Data[0x10] == 0xEB, "Bytes written in place added a stub section");
+    requireRejected(image, {site(0x1010), inPlace}, fresh, endRva, "Overlapping AMD-only trampoline sites");
+    auto rewritten = inPlace;
+    rewritten.OriginalBytes[0] = 0x90;
+    requireRejected(image, {site(0x1002), rewritten}, fresh, endRva, "AMD-only site bytes changed before patching");
+    inPlace.Body.push_back(0x90);
+    requireRejected(image, {inPlace}, fresh, endRva, "Invalid AMD-only trampoline site");
+
     auto untouched = WindowsLoadImage(image).TakeSections();
     auto untouchedRva = endRva;
     WindowsTrampolineBuilder().Build({}, image, untouched, untouchedRva);

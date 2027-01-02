@@ -276,10 +276,6 @@ String EncodingTypeFor(const StringImpl* type) {
     return WtfAbi::MakeString(EqualLettersIgnoringASCIICase(ViewOf(type), "text/plain") ? u"text/plain" : u"application/x-www-form-urlencoded");
 }
 
-bool IsHiddenInput(const Element& element) {
-    return HasElementName(element, ElementName::HTML_input) && Dom::InputTypeOf(element) == InputType::Hidden;
-}
-
 bool IsSubmitButton(const Element& element) {
     const WtfAbi::StringView type = ViewOf(Dom::AttributeValue(element, NodeName::typeAttr));
     return HasElementName(element, ElementName::HTML_button) && !EqualLettersIgnoringASCIICase(type, "reset") && !EqualLettersIgnoringASCIICase(type, "button");
@@ -302,7 +298,7 @@ bool SupportsLabels(const Element& element) {
     case ElementName::HTML_textarea:
         return true;
     case ElementName::HTML_input:
-        return !IsHiddenInput(element);
+        return !Dom::IsHiddenInput(element);
     case ElementName::HTML_keygen:
         NotImplemented_nid_no_patch("WebCore::RuntimeEnabledFeatures::keygenElementEnabled");
     default:
@@ -356,7 +352,7 @@ String APS5_VABI _ZNK7WebCore22HTMLFormControlElement10formMethodEv(const Elemen
 
 String APS5_VABI _ZNK7WebCore22HTMLFormControlElement12autocompleteEv(const Element* self) {
     const Element& control = Checked(self, __func__);
-    return Dom::AutofillValue(Dom::AttributeValue(control, NodeName::autocompleteAttr), IsHiddenInput(control));
+    return Dom::AutofillDataFor(Dom::AttributeValue(control, NodeName::autocompleteAttr), Dom::IsHiddenInput(control), false).idlExposedValue;
 }
 
 bool APS5_VABI _ZNK7WebCore22HTMLFormControlElement12willValidateEv(const Element* self) {

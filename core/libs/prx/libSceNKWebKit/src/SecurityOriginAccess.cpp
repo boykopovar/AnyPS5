@@ -62,9 +62,11 @@
 #include "prx/libSceNKWebKit/include/WtfValueExports.hpp"
 #include "prx/libSceNKWebKit/src/SecurityOriginView.hpp"
 
+#include <cerrno>
 #include <cstdint>
 #include <cstring>
 #include <stdexcept>
+#include <vector>
 
 namespace {
 
@@ -73,20 +75,67 @@ using NKWebKit::WebCoreAbi::SecurityOrigin;
 using NKWebKit::WebCoreAbi::SecurityOriginView;
 using NKWebKit::WebCoreAbi::StorageBlockingPolicy;
 using NKWebKit::WtfAbi::String;
+using NKWebKit::WtfAbi::StringImpl;
 using NKWebKit::WtfAbi::StringView;
 using NKWebKit::WtfAbi::URL;
 
 constexpr unsigned MaximumURLSize = 0x04000000;
 constexpr std::uint32_t AlwaysAllowFromThirdParty = 0;
 
-SecurityOriginView Checked(const SecurityOrigin* origin) {
-    if (!origin) throw std::invalid_argument("null WebCore::SecurityOrigin");
-    return NKWebKit::WebCoreAbi::ViewSecurityOrigin(*origin);
+struct ErrnoGuard {
+    int savedErrno = errno;
+    ~ErrnoGuard() noexcept { errno = savedErrno; }
+};
+
+template<typename T>
+T ReadGuest(const T* source, const char* caller) {
+    T value{};
+    const ErrnoGuard saved;
+    if (!GuestCopyIn_nid_no_patch(&value, source, sizeof(value)))
+        GuestFault_nid_no_patch(caller);
+    return value;
 }
 
-const URL& Checked(const URL* url) {
+void CopyGuestInBytes(void* destination, const void* source, std::size_t size, const char* caller) {
+    if (!size) return;
+    const ErrnoGuard saved;
+    if (!GuestCopyIn_nid_no_patch(destination, source, size))
+        GuestFault_nid_no_patch(caller);
+}
+
+SecurityOriginView LoadOrigin(const SecurityOrigin* origin, unsigned char* storage, const char* caller) {
+    if (!origin) throw std::invalid_argument("null WebCore::SecurityOrigin");
+    const std::size_t size = NKWebKit::WebCoreAbi::WithSecurityOriginLayout([]<typename TOrigin>(std::type_identity<TOrigin>) { return sizeof(TOrigin); });
+    CopyGuestInBytes(storage, origin, size, caller);
+    return NKWebKit::WebCoreAbi::ViewSecurityOrigin(*reinterpret_cast<const SecurityOrigin*>(storage));
+}
+
+const URL& LoadURL(const URL* url, unsigned char* storage, const char* caller) {
     if (!url) throw std::invalid_argument("null WTF::URL");
-    return *url;
+    CopyGuestInBytes(storage, url, sizeof(URL), caller);
+    return *reinterpret_cast<const URL*>(storage);
+}
+
+StringView ReadStringView(const StringImpl* impl, const char* caller) {
+    if (!impl) return {nullptr, 0, true};
+    const void* const data = ReadGuest(&impl->data, caller);
+    const unsigned length = ReadGuest(&impl->length, caller);
+    const unsigned flags = ReadGuest(&impl->hashAndFlags, caller);
+    return {data, length, !!(flags & 4)};
+}
+
+std::vector<char16_t> LoadPrefixUnits(const StringView& view, unsigned count, const char* caller) {
+    std::vector<char16_t> units(count);
+    if (!count) return units;
+    if (!view.data) GuestFault_nid_no_patch(caller);
+    if (view.is8Bit) {
+        std::vector<unsigned char> raw(count);
+        CopyGuestInBytes(raw.data(), view.data, count, caller);
+        for (unsigned i = 0; i < count; ++i) units[i] = raw[i];
+    } else {
+        CopyGuestInBytes(units.data(), view.data, static_cast<std::size_t>(count) * sizeof(char16_t), caller);
+    }
+    return units;
 }
 
 bool Equal(const String& a, const String& b) {
@@ -97,22 +146,24 @@ bool EqualPorts(OptionalPort a, OptionalPort b) {
     return a.hasValue == b.hasValue && (!a.hasValue || a.value == b.value);
 }
 
-bool EqualsLiteral(const String& string, const char* literal) {
+bool EqualsLiteral(const String& string, const char* literal, const char* caller) {
     if (!string.impl) return false;
-    const auto view = NKWebKit::WtfAbi::ViewOf(string.impl);
-    const auto length = std::strlen(literal);
+    const auto view = ReadStringView(string.impl, caller);
+    const auto length = static_cast<unsigned>(std::strlen(literal));
     if (view.length != length) return false;
-    for (unsigned i = 0; i < view.length; ++i) {
-        if (NKWebKit::WtfAbi::CodeUnitAt(view, i) != static_cast<unsigned char>(literal[i])) return false;
+    const auto units = LoadPrefixUnits(view, length, caller);
+    for (unsigned i = 0; i < length; ++i) {
+        if (units[i] != static_cast<unsigned char>(literal[i])) return false;
     }
     return true;
 }
 
-bool HasASCIICaseInsensitivePrefix(const StringView& view, const char* lowercaseLetters) {
-    const auto length = std::strlen(lowercaseLetters);
+bool HasASCIICaseInsensitivePrefix(const StringView& view, const char* lowercaseLetters, const char* caller) {
+    const auto length = static_cast<unsigned>(std::strlen(lowercaseLetters));
     if (!view.data || view.length < length) return false;
+    const auto units = LoadPrefixUnits(view, length, caller);
     for (unsigned i = 0; i < length; ++i) {
-        char16_t unit = NKWebKit::WtfAbi::CodeUnitAt(view, i);
+        char16_t unit = units[i];
         if (unit >= u'A' && unit <= u'Z') unit = static_cast<char16_t>(unit + (u'a' - u'A'));
         if (unit != static_cast<unsigned char>(lowercaseLetters[i])) return false;
     }
@@ -151,28 +202,30 @@ bool IsAccessAllowed(const SecurityOrigin& activeOrigin, const URL& url) {
 }
 
 bool CanRequest(const SecurityOrigin* self, const URL& url, const char* caller) {
-    const auto origin = Checked(self);
+    alignas(SecurityOrigin) unsigned char originStorage[sizeof(SecurityOrigin)]{};
+    const auto origin = LoadOrigin(self, originStorage, caller);
     if (origin.universalAccess) return true;
     if (ProtocolIs(url, "blob")) NotImplemented_nid_no_patch(caller);
     if (origin.isUnique) return false;
     const auto targetOrigin = _ZN7WebCore14SecurityOrigin6createERKN3WTF3URLE(&url);
-    const auto target = Checked(targetOrigin.get());
+    alignas(SecurityOrigin) unsigned char targetStorage[sizeof(SecurityOrigin)]{};
+    const auto target = LoadOrigin(targetOrigin.get(), targetStorage, caller);
     if (target.isUnique) return false;
     if (IsSameSchemeHostPort(origin, target)) return true;
     if (NKWebKit::WebCoreAbi::SecurityPolicyIsAccessAllowed(*self, *targetOrigin)) return true;
     return false;
 }
 
-bool IsFeedWithNestedProtocolInHTTPFamily(const URL& url) {
-    const auto string = NKWebKit::WtfAbi::ViewOf(url.impl);
-    if (!HasASCIICaseInsensitivePrefix(string, "feed")) return false;
-    return HasASCIICaseInsensitivePrefix(string, "feed://")
-        || HasASCIICaseInsensitivePrefix(string, "feed:http:")
-        || HasASCIICaseInsensitivePrefix(string, "feed:https:")
-        || HasASCIICaseInsensitivePrefix(string, "feeds:http:")
-        || HasASCIICaseInsensitivePrefix(string, "feeds:https:")
-        || HasASCIICaseInsensitivePrefix(string, "feedsearch:http:")
-        || HasASCIICaseInsensitivePrefix(string, "feedsearch:https:");
+bool IsFeedWithNestedProtocolInHTTPFamily(const URL& url, const char* caller) {
+    const auto string = ReadStringView(url.impl, caller);
+    if (!HasASCIICaseInsensitivePrefix(string, "feed", caller)) return false;
+    return HasASCIICaseInsensitivePrefix(string, "feed://", caller)
+        || HasASCIICaseInsensitivePrefix(string, "feed:http:", caller)
+        || HasASCIICaseInsensitivePrefix(string, "feed:https:", caller)
+        || HasASCIICaseInsensitivePrefix(string, "feeds:http:", caller)
+        || HasASCIICaseInsensitivePrefix(string, "feeds:https:", caller)
+        || HasASCIICaseInsensitivePrefix(string, "feedsearch:http:", caller)
+        || HasASCIICaseInsensitivePrefix(string, "feedsearch:https:", caller);
 }
 
 }
@@ -180,8 +233,10 @@ bool IsFeedWithNestedProtocolInHTTPFamily(const URL& url) {
 extern "C" {
 
 bool APS5_VABI _ZNK7WebCore14SecurityOrigin9canAccessERKS0_(const SecurityOrigin* self, const SecurityOrigin* other) {
-    const auto origin = Checked(self);
-    const auto target = Checked(other);
+    alignas(SecurityOrigin) unsigned char originStorage[sizeof(SecurityOrigin)]{};
+    alignas(SecurityOrigin) unsigned char targetStorage[sizeof(SecurityOrigin)]{};
+    const auto origin = LoadOrigin(self, originStorage, __func__);
+    const auto target = LoadOrigin(other, targetStorage, __func__);
     if (origin.universalAccess) return true;
     if (self == other) return true;
     if (origin.isUnique || target.isUnique) return false;
@@ -200,16 +255,19 @@ bool APS5_VABI _ZNK7WebCore14SecurityOrigin9canAccessERKS0_(const SecurityOrigin
 }
 
 bool APS5_VABI _ZNK7WebCore14SecurityOrigin10canRequestERKN3WTF3URLE(const SecurityOrigin* self, const URL* url) {
-    return CanRequest(self, Checked(url), __func__);
+    alignas(URL) unsigned char urlStorage[sizeof(URL)]{};
+    return CanRequest(self, LoadURL(url, urlStorage, __func__), __func__);
 }
 
 bool APS5_VABI _ZNK7WebCore14SecurityOrigin10canDisplayERKN3WTF3URLE(const SecurityOrigin* self, const URL* target) {
-    const auto origin = Checked(self);
-    const auto& url = Checked(target);
+    alignas(SecurityOrigin) unsigned char originStorage[sizeof(SecurityOrigin)]{};
+    alignas(URL) unsigned char urlStorage[sizeof(URL)]{};
+    const auto origin = LoadOrigin(self, originStorage, __func__);
+    const auto& url = LoadURL(target, urlStorage, __func__);
     if (origin.universalAccess) return true;
     if (url.pathEnd > MaximumURLSize) return false;
-    if (EqualsLiteral(origin.data.protocol, "file") && IsLocalFile(url)) NotImplemented_nid_no_patch(__func__);
-    if (IsFeedWithNestedProtocolInHTTPFamily(url)) return true;
+    if (EqualsLiteral(origin.data.protocol, "file", __func__) && IsLocalFile(url)) NotImplemented_nid_no_patch(__func__);
+    if (IsFeedWithNestedProtocolInHTTPFamily(url, __func__)) return true;
     const auto protocol = ToString(_ZNK3WTF3URL8protocolEv(&url));
     if (NKWebKit::WebCoreAbi::CanDisplayOnlyIfCanRequest(protocol.impl)) return CanRequest(self, url, __func__);
     if (NKWebKit::WebCoreAbi::ShouldTreatURLSchemeAsDisplayIsolated(protocol.impl))
@@ -225,13 +283,15 @@ bool APS5_VABI _ZNK7WebCore14SecurityOrigin10canDisplayERKN3WTF3URLE(const Secur
 }
 
 bool APS5_VABI _ZNK7WebCore14SecurityOrigin16canAccessStorageEPKS0_NS0_25ShouldAllowFromThirdPartyE(const SecurityOrigin* self, const SecurityOrigin* topOrigin, std::uint32_t shouldAllowFromThirdParty) {
-    const auto origin = Checked(self);
+    alignas(SecurityOrigin) unsigned char originStorage[sizeof(SecurityOrigin)]{};
+    const auto origin = LoadOrigin(self, originStorage, __func__);
     if (!origin.storageBlockingPolicy) NotImplemented_nid_no_patch(__func__);
     if (origin.isUnique) return false;
     if (origin.isLocal && !origin.needsStorageAccessFromFileURLsQuirk && !origin.universalAccess && shouldAllowFromThirdParty != AlwaysAllowFromThirdParty) return false;
     if (origin.storageBlockingPolicy == StorageBlockingPolicy::BlockAll) return false;
     if (!topOrigin) return true;
-    const auto top = Checked(topOrigin);
+    alignas(SecurityOrigin) unsigned char topStorage[sizeof(SecurityOrigin)]{};
+    const auto top = LoadOrigin(topOrigin, topStorage, __func__);
     if (top.storageBlockingPolicy == StorageBlockingPolicy::BlockAll) return false;
     if (shouldAllowFromThirdParty == AlwaysAllowFromThirdParty) return true;
     if (origin.universalAccess) return true;

@@ -228,6 +228,7 @@ int main(int argc, char** argv) {
     try {
         const auto components = argc > 1 ? static_cast<std::uint32_t>(std::strtoul(argv[1], nullptr, 10)) : 4u;
         Require(components >= 2u && components <= 4u, "runtime buffer spans: invalid component count");
+        const bool defaults = argc == 1 || (argc > 2 && std::string_view(argv[2]) == "--defaults");
         const bool checkSpan = argc > 2 && std::string_view(argv[2]) == "--check-spans";
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
@@ -264,7 +265,7 @@ int main(int argc, char** argv) {
             for (const bool coherent : {false, true}) {
                 if (!selectedCoherent.empty() && coherent != (selectedCoherent == "1")) continue;
                 for (const bool barrier : {false, true}) {
-                    if (argc == 1 && barrier) continue;
+                    if (defaults && barrier) continue;
                     for (const auto& test : Cases) {
                         Run(*device, guest, components, wave, coherent, barrier, test, checkSpan);
                         ++checked;
