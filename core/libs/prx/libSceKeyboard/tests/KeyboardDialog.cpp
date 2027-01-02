@@ -45,6 +45,36 @@ void OpenDialog() {
     Require(ModalDialogOpen_nid_postfix(request), "the dialog did not open");
 }
 
+void CaptureAtFocusLoss(KeyboardInput& input, KeyboardData* data, bool ime, bool endsBeforeLoss) {
+    const auto endCapture = [ime] {
+        if (ime) ImeSetHostTextSink_nid_no_patch(nullptr);
+        else ModalDialogReset_nid_postfix();
+    };
+    for (int i = 0; i < KEYBOARD_MAX_DATA_NUM - 1; ++i) {
+        input.HandleEvent(Key(i % 2 == 0 ? SDL_KEYDOWN : SDL_KEYUP, SDL_SCANCODE_W), Window);
+    }
+    if (ime) ImeSetHostTextSink_nid_no_patch(&IgnoreText);
+    else OpenDialog();
+    if (endsBeforeLoss) {
+        input.UpdateCapture();
+        endCapture();
+    }
+    SDL_Event focus{};
+    focus.type = SDL_WINDOWEVENT;
+    focus.window.windowID = Window;
+    focus.window.event = SDL_WINDOWEVENT_FOCUS_LOST;
+    input.HandleEvent(focus, Window);
+    focus.window.event = SDL_WINDOWEVENT_FOCUS_GAINED;
+    input.HandleEvent(focus, Window);
+    input.UpdateCapture();
+    Require(Read(data) == KEYBOARD_MAX_DATA_NUM, "focus loss during capture did not fill the last history slot");
+    Require(data[0].key_code[0] == SDL_SCANCODE_W, "a duplicate focus reset evicted the first key press");
+    const auto& reset = data[KEYBOARD_MAX_DATA_NUM - 1];
+    Require(reset.connected && reset.modifier_key == 0 && reset.key_code[0] == 0, "capture on focus loss did not release the held key");
+    if (!endsBeforeLoss) endCapture();
+    input.UpdateCapture();
+}
+
 void IdleCapture(KeyboardInput& input, KeyboardData* data, bool ime) {
     input.HandleEvent(Key(SDL_KEYDOWN, SDL_SCANCODE_LSHIFT), Window);
     input.HandleEvent(Key(SDL_KEYDOWN, SDL_SCANCODE_W), Window);
@@ -164,6 +194,10 @@ int main(int argc, char**) {
     input.HandleEvent(Key(SDL_KEYUP, SDL_SCANCODE_A), Window);
     Require(Read(data) == 1 && data[0].key_code[0] == 0, "a key release did not reach the title after the IME dialog released the keyboard");
 
+    for (const bool endsBeforeLoss : {false, true}) {
+        CaptureAtFocusLoss(input, data, false, endsBeforeLoss);
+        CaptureAtFocusLoss(input, data, true, endsBeforeLoss);
+    }
     ModalDialogSetPresenter_nid_postfix(false);
     Require(sceKeyboardClose(KEYBOARD_HANDLE) == KEYBOARD_OK, "close failed");
 }
