@@ -8649,7 +8649,7 @@ static std::shared_ptr<Graphics::StorageTexture> storeForQueuedReads(const Shade
         for (std::size_t at = 0; at + 8u <= binding.guestDescriptor.size(); at += 8u) {
             const auto surface = boundSurface(std::span<const std::uint32_t>(binding.guestDescriptor).subspan(at, 8u), sampled);
             if (!surface) continue;
-            if (auto held = Graphics::StorageTexture::StoreForQueuedReads(surface->first, surface->second)) return held;
+            if (auto held = Graphics::StorageTexture::StoreForQueuedReads(surface->first, surface->second, sampled, at / 8u < binding.imageDepthCompare.size() && binding.imageDepthCompare[at / 8u])) return held;
         }
     }
     return nullptr;

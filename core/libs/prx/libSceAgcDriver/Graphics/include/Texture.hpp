@@ -364,7 +364,7 @@ public:
     // with a pending unit inside the range are stored (APS5_NO_FLUSH_PRETEST=1 lists every
     // overlapping pending image, as before).
     static bool FlushPending(std::uint64_t address, std::size_t bytes, const StorageTexture* except = nullptr, const char* reason = "memory access", PublishScope scope = PublishScope::Whole, bool* published = nullptr, bool waited = false, VkDevice device = VK_NULL_HANDLE);
-    static std::shared_ptr<StorageTexture> StoreForQueuedReads(const GuestTextureResource& used, std::uint64_t usedBytes);
+    static std::shared_ptr<StorageTexture> StoreForQueuedReads(const GuestTextureResource& used, std::uint64_t usedBytes, bool sampled, bool depthCompare);
     void StoreAfterQueuedReads(std::uint64_t written) const;
     static bool FlushPendingForGpuAccess(std::uint64_t address, std::size_t bytes, const char* reason);
     static void FlushAllPending(const char* reason, VkDevice device = VK_NULL_HANDLE);
@@ -993,6 +993,7 @@ private:
     // The pending images FlushPending(address, bytes) would store (not the one a Refresh validates,
     // a pending unit inside the range), kept alive across the caller's use.
     static std::vector<std::shared_ptr<StorageTexture>> overlappingPending(std::uint64_t address, std::size_t bytes);
+    static StorageTexture* registeredPending(std::uint64_t address, std::uint64_t bytes, bool newest);
     static bool blocksKept(std::span<const std::shared_ptr<StorageTexture>> images, std::uint64_t address, std::size_t bytes);
     // Under GuestMemory::GpuMutex, after blocksKept approved the access: the layers a write-back for
     // it would select (see writeBack; every pending one of an image no consumer proved current for

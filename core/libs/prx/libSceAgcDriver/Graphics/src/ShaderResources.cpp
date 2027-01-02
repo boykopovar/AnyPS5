@@ -2853,6 +2853,33 @@ bool PendingSourceServesSample(const Context& context, const StorageTexture& sou
     return pendingLookupSource(context, resource, guestBytes, depthCompare).source.get() == &source;
 }
 
+bool StorageViewUsesImage(const Context& context, const StorageTexture& image, const GuestTextureResource& requested) {
+    if (!image.Cached() || requested.dimension == TextureDimension::k2DMsaa || requested.depthOrLastArray >= context.limits.maxImageArrayLayers || !StorageFormatAvailable(context, requested.format)) return false;
+    if (DepthSurfaceAt(requested.baseAddress) || Depth16SurfaceAt(requested.baseAddress)) return false;
+    const auto resource = StorageSurface(context, storageViewWindow(context, requested));
+    return SurfaceKey(context, image.Descriptor()) == SurfaceKey(context, resource) && StorageImageServesMetadata(image, resource);
+}
+
+static bool ViewsAnOlderImage(const StorageTexture& image) {
+    std::vector<std::shared_ptr<StorageTexture>> viewed;
+    {
+        auto& cache = Textures();
+        std::lock_guard lock(cache.mutex);
+        for (const auto& [source, entry] : cache.views) {
+            if (source != &image && entry->address == image.Descriptor().baseAddress) viewed.push_back(entry->source);
+        }
+    }
+    return std::ranges::any_of(viewed, [&](const auto& source) { return source->IsPendingAlias(image); });
+}
+
+bool SampledViewUsesImage(const Context& context, const StorageTexture& image, const GuestTextureResource& requested, std::uint64_t guestBytes, bool depthCompare) {
+    if (requested.dimension == TextureDimension::k2DMsaa || requested.dimension == TextureDimension::k1DArray || requested.fmaskCmaskAddress != 0u || requested.depthOrLastArray >= context.limits.maxImageArrayLayers) return false;
+    if (DepthSurfaceAt(requested.baseAddress) || Depth16SurfaceAt(requested.baseAddress) || ViewedArrayWindow(requested, true).baseAddress != requested.baseAddress) return false;
+    if (requested.dccAddress != 0 && TextureClearKeys(requested, guestBytes) != DccKeys::Uncompressed) return false;
+    const auto residency = depthCompare || SrgbExpandsToRgba8(context, requested.format) ? std::nullopt : MinLodResidentLevels(requested);
+    return PendingSourceServesSample(context, image, requested, residency.has_value() ? std::min(residency->bytes, guestBytes) : guestBytes, depthCompare) && !ViewsAnOlderImage(image);
+}
+
 bool SampledTexturesShareEntry(std::span<const std::uint32_t> first, std::span<const std::uint32_t> second) {
     Require(first.size() == 8 && second.size() == 8, "sampled texture keys take eight descriptor words");
     const VkComponentMapping components{VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_A};
