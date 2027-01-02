@@ -26,6 +26,16 @@
 #include <utility>
 
 static constexpr std::uint64_t FileRepollNs = 1000000;
+static std::atomic<void (*)(int descriptor)> g_measureFileEnteredForTests{nullptr};
+static std::atomic<void (*)(int descriptor)> g_measureWaitEnteredForTests{nullptr};
+
+extern "C" void EqueueMeasureFileEnteredForTests_nid_no_patch(void (*hook)(int descriptor)) {
+    g_measureFileEnteredForTests.store(hook, std::memory_order_release);
+}
+
+extern "C" void EqueueMeasureWaitEnteredForTests_nid_no_patch(void (*hook)(int descriptor)) {
+    g_measureWaitEnteredForTests.store(hook, std::memory_order_release);
+}
 
 struct UnreadFile {
     bool measured = false;
@@ -273,7 +283,7 @@ void KernelEqueuePrivate::MeasureFiles(std::unique_lock<std::mutex>& lock, std::
                     queue.m_measuring.erase(found);
                 }
             }
-            queue.m_measured.notify_all();
+            queue.m_measured.NotifyAll();
         }
 
         void Release() {
@@ -306,6 +316,7 @@ void KernelEqueuePrivate::MeasureFiles(std::unique_lock<std::mutex>& lock, std::
         lock.unlock();
     }
     for (const auto& [file, owner] : files) {
+        if (const auto hook = g_measureFileEnteredForTests.load(std::memory_order_acquire)) hook(file);
         measured.push_back(UnreadFileBytes(file));
     }
     {
@@ -876,7 +887,33 @@ int KernelEqueuePrivate::DeleteEvent(uintptr_t ident, int16_t filter, const std:
 }
 
 void KernelEqueuePrivate::RemoveDescriptorEvents(uintptr_t ident) {
-    std::unique_lock lock(m_mutex);
+    struct WaitStateLock {
+        std::mutex& mutex;
+        int ident;
+        bool waiting = false;
+#ifndef _WIN32
+        std::optional<TimedWait::DeliveryDeferral> deferral{};
+#endif
+        void lock() {
+#ifndef _WIN32
+            deferral.emplace();
+#endif
+            mutex.lock();
+        }
+        void unlock() {
+            mutex.unlock();
+#ifndef _WIN32
+            deferral.reset();
+            TimedWait::DeliverDeferred();
+#endif
+            if (waiting) {
+                waiting = false;
+                if (const auto hook = g_measureWaitEnteredForTests.load(std::memory_order_acquire)) hook(ident);
+            }
+        }
+    };
+    WaitStateLock waitState{m_mutex, static_cast<int>(ident)};
+    std::unique_lock<WaitStateLock> lock(waitState);
     bool removed = false;
     for (auto it = m_events.begin(); it != m_events.end();) {
         if (it->event.ident != ident || (it->event.filter != EVFILT_READ && it->event.filter != EVFILT_WRITE && it->event.filter != EVFILT_VNODE)) {
@@ -893,7 +930,11 @@ void KernelEqueuePrivate::RemoveDescriptorEvents(uintptr_t ident) {
     if (removed) {
         WakePollers();
     }
-    m_measured.wait(lock, [&] { return std::find(m_measuring.begin(), m_measuring.end(), static_cast<int>(ident)) == m_measuring.end(); });
+    if (std::find(m_measuring.begin(), m_measuring.end(), static_cast<int>(ident)) == m_measuring.end()) {
+        return;
+    }
+    waitState.waiting = true;
+    m_measured.Wait(lock, [&] { return std::find(m_measuring.begin(), m_measuring.end(), static_cast<int>(ident)) == m_measuring.end(); });
 }
 
 void KernelEqueuePrivate::WakeReadWaiters(uintptr_t ident) {

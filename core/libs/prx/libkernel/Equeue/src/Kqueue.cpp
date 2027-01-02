@@ -766,23 +766,47 @@ std::optional<bool> KqueueReadable(int descriptor) {
 }
 
 void KqueueDescriptorClosed(int descriptor) {
-    KernelEqueueRef closed;
-    std::vector<KernelEqueueRef> queues;
+    struct Snapshot {
+        KernelEqueueRef closed;
+        std::vector<KernelEqueueRef> queues;
+        TimedWait::ThreadExitCleanup exitCleanup;
+        static void ReleaseOnThreadExit(void* raw) {
+            auto* self = static_cast<Snapshot*>(raw);
+            TimedWait::ReleaseAbandonedWaits();
+            self->closed.reset();
+            std::vector<KernelEqueueRef>().swap(self->queues);
+        }
+    } snapshot;
     {
+#ifndef _WIN32
+        struct DeliverAfterUnlock {
+            ~DeliverAfterUnlock() { TimedWait::DeliverDeferred(); }
+        } deliverAfterUnlock;
+        TimedWait::DeliveryDeferral deferral;
+#endif
         std::lock_guard lock(Kqueues().mutex);
         const auto found = Kqueues().queues.find(descriptor);
         if (found != Kqueues().queues.end()) {
-            closed = std::move(found->second);
+            snapshot.closed = std::move(found->second);
             Kqueues().queues.erase(found);
         }
+        snapshot.queues.reserve(Kqueues().queues.size());
         for (const auto& [kqueueDescriptor, queue] : Kqueues().queues) {
-            queues.push_back(queue);
+            snapshot.queues.push_back(queue);
         }
+        snapshot.exitCleanup.Register(&Snapshot::ReleaseOnThreadExit, &snapshot);
     }
-    if (closed) {
-        closed->Close();
+    if (snapshot.closed) {
+#ifndef _WIN32
+        struct DeliverAfterClose {
+            ~DeliverAfterClose() { TimedWait::DeliverDeferred(); }
+        } deliverAfterClose;
+        TimedWait::DeliveryDeferral deferral;
+#endif
+        snapshot.closed->Close();
+        snapshot.closed.reset();
     }
-    for (const auto& queue : queues) {
+    for (const auto& queue : snapshot.queues) {
         queue->RemoveDescriptorEvents(static_cast<std::uintptr_t>(descriptor));
     }
 }
