@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -26,6 +27,14 @@ namespace {
 struct ErrnoGuard {
     int saved = errno;
     ~ErrnoGuard() { errno = saved; }
+};
+
+struct FaultErrnoGuard {
+    int saved = errno;
+    bool active = true;
+    ~FaultErrnoGuard() {
+        if (active) errno = saved;
+    }
 };
 
 std::uintptr_t FieldAddress(const void* base, std::size_t offset, std::size_t bytes, const char* function) {
@@ -53,7 +62,12 @@ TValue ReadGuestField(const void* base, std::size_t offset, const char* function
 template <typename TValue>
 void WriteGuestField(void* base, std::size_t offset, const TValue& value, const char* function) {
     const auto address = FieldAddress(base, offset, sizeof(TValue), function);
-    if (!GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(address), &value, sizeof(TValue))) GuestFault_nid_no_patch(function);
+    auto* const target = reinterpret_cast<void*>(address);
+    const ErrnoGuard savedErrno;
+    const GuestArena::HostWrite write(target, sizeof(TValue));
+    if (!write.Open() || !GuestWritable_nid_no_patch(target, sizeof(TValue)) || !GuestCopyOut_nid_no_patch(target, &value, sizeof(TValue))) {
+        GuestFault_nid_no_patch(function);
+    }
 }
 
 constexpr int MinimumNodes = 4;
@@ -150,46 +164,49 @@ LibreSslStack* APS5_VABI X509_STORE_CTX_get1_chain_nid_postfix(LibreSslX509Store
         throw std::invalid_argument(std::string(function) + ": malformed chain stack");
     }
     std::vector<char*> entries;
-    if (localChain.num > 0) {
-        const auto count = static_cast<std::size_t>(localChain.num);
-        if (count > std::numeric_limits<std::size_t>::max() / sizeof(char*)) GuestFault_nid_no_patch(function);
-        const auto dataAddress = FieldAddress(localChain.data, 0, count * sizeof(char*), function);
-        for (std::size_t copied = 0; copied < count;) {
-            const std::size_t batch = std::min(ChainCopyChunkEntries, count - copied);
-            const std::size_t oldSize = entries.size();
-            entries.resize(oldSize + batch);
-            const auto* const source = reinterpret_cast<const void*>(dataAddress + copied * sizeof(char*));
-            if (!GuestCopyIn_nid_no_patch(entries.data() + oldSize, source, batch * sizeof(char*))) GuestFault_nid_no_patch(function);
-            copied += batch;
-        }
-    }
     std::vector<std::int32_t*> referencePointers;
-    referencePointers.reserve(entries.size());
-    for (char* entry : entries) {
-        if (!entry) throw std::invalid_argument(std::string(function) + ": null certificate in the chain");
-        const auto refAddress = FieldAddress(entry, offsetof(LibreSslX509, references), sizeof(std::int32_t), function);
-        if ((refAddress % std::atomic_ref<std::int32_t>::required_alignment) != 0) GuestFault_nid_no_patch(function);
-        auto* const references = reinterpret_cast<std::int32_t*>(refAddress);
-        std::int32_t current = 0;
-        if (!GuestCopyIn_nid_no_patch(&current, references, sizeof(current)) || !GuestWritable_nid_no_patch(references, sizeof(*references))) {
-            GuestFault_nid_no_patch(function);
-        }
-        referencePointers.push_back(references);
-    }
-    const int entryErrno = errno;
-    StackGuard copy{Duplicate(localChain, entries)};
-    if (!copy.stack) return nullptr;
     try {
-        for (std::int32_t* references : referencePointers) {
-            const ErrnoGuard savedErrno;
-            const GuestArena::HostWrite write(references, sizeof(*references));
-            if (!write.Open() || !GuestWritable_nid_no_patch(references, sizeof(*references))) GuestFault_nid_no_patch(function);
-            std::atomic_ref<std::int32_t>(*references).fetch_add(1);
+        if (localChain.num > 0) {
+            const auto count = static_cast<std::size_t>(localChain.num);
+            if (count > std::numeric_limits<std::size_t>::max() / sizeof(char*)) GuestFault_nid_no_patch(function);
+            const auto dataAddress = FieldAddress(localChain.data, 0, count * sizeof(char*), function);
+            for (std::size_t copied = 0; copied < count;) {
+                const std::size_t batch = std::min(ChainCopyChunkEntries, count - copied);
+                const std::size_t oldSize = entries.size();
+                entries.resize(oldSize + batch);
+                const auto* const source = reinterpret_cast<const void*>(dataAddress + copied * sizeof(char*));
+                if (!GuestCopyIn_nid_no_patch(entries.data() + oldSize, source, batch * sizeof(char*))) GuestFault_nid_no_patch(function);
+                copied += batch;
+            }
         }
-    } catch (...) {
-        errno = entryErrno;
-        throw;
+        referencePointers.reserve(entries.size());
+        for (char* entry : entries) {
+            if (!entry) throw std::invalid_argument(std::string(function) + ": null certificate in the chain");
+            const auto refAddress = FieldAddress(entry, offsetof(LibreSslX509, references), sizeof(std::int32_t), function);
+            if ((refAddress % std::atomic_ref<std::int32_t>::required_alignment) != 0) GuestFault_nid_no_patch(function);
+            auto* const references = reinterpret_cast<std::int32_t*>(refAddress);
+            std::int32_t current = 0;
+            if (!GuestCopyIn_nid_no_patch(&current, references, sizeof(current)) || !GuestWritable_nid_no_patch(references, sizeof(*references))) {
+                GuestFault_nid_no_patch(function);
+            }
+            referencePointers.push_back(references);
+        }
+    } catch (const std::bad_alloc&) {
+        return nullptr;
     }
+    FaultErrnoGuard faultErrno;
+    StackGuard copy{Duplicate(localChain, entries)};
+    if (!copy.stack) {
+        faultErrno.active = false;
+        return nullptr;
+    }
+    for (std::int32_t* references : referencePointers) {
+        const ErrnoGuard savedErrno;
+        const GuestArena::HostWrite write(references, sizeof(*references));
+        if (!write.Open() || !GuestWritable_nid_no_patch(references, sizeof(*references))) GuestFault_nid_no_patch(function);
+        std::atomic_ref<std::int32_t>(*references).fetch_add(1);
+    }
+    faultErrno.active = false;
     auto* const result = copy.stack;
     copy.stack = nullptr;
     return result;

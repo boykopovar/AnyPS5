@@ -282,13 +282,17 @@ struct MappedPage : MappedRegion {
 std::uintptr_t watchAddress = 0;
 std::size_t watchSize = 0;
 std::size_t watchHits = 0;
+MappedPage* writeUnlockPage = nullptr;
 MappedPage* readUnlockPage = nullptr;
 std::uintptr_t readWatchAddress = 0;
 std::size_t readWatchSize = 0;
 std::size_t readWatchHits = 0;
 
 void WatchWriteHook(std::uintptr_t address, std::size_t bytes) {
-    if (address == watchAddress && bytes == watchSize) ++watchHits;
+    if (address == watchAddress && bytes == watchSize) {
+        ++watchHits;
+        if (writeUnlockPage) writeUnlockPage->SetProtection(false, false);
+    }
     errno = EIO;
 }
 
@@ -301,7 +305,8 @@ void WatchReadHook(std::uintptr_t address, std::size_t bytes) {
 }
 
 struct WriteHookScope {
-    WriteHookScope(void* address, std::size_t bytes) {
+    WriteHookScope(void* address, std::size_t bytes, MappedPage* unlock = nullptr) {
+        writeUnlockPage = unlock;
         watchAddress = reinterpret_cast<std::uintptr_t>(address);
         watchSize = bytes;
         watchHits = 0;
@@ -310,6 +315,7 @@ struct WriteHookScope {
 
     ~WriteHookScope() {
         GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+        writeUnlockPage = nullptr;
     }
 };
 
@@ -362,6 +368,15 @@ static void TestGuestFaults() {
         RequireFault([&] { X509_STORE_CTX_set_error_nid_postfix(readOnlyContext, 9); }, "X509_STORE_CTX_set_error_nid_postfix");
         Require(errno == 73);
         Require(watchHits == 1);
+    }
+    {
+        auto* errorField = static_cast<std::uint8_t*>(readOnlyContextPage.ptr) + ErrorOffset;
+        WriteHookScope hook(errorField, sizeof(std::int32_t), &readOnlyContextPage);
+        errno = 72;
+        X509_STORE_CTX_set_error_nid_postfix(readOnlyContext, 42);
+        Require(errno == 72);
+        Require(watchHits >= 1);
+        Require(X509_STORE_CTX_get_error_nid_postfix(readOnlyContext) == 42);
     }
 
     TestContext context;
@@ -532,12 +547,22 @@ static void TestGuestFaults() {
     auto* straddleContext = reinterpret_cast<LibreSslX509StoreContext*>(straddleBytes);
     X509_STORE_CTX_set_error_nid_postfix(straddleContext, 0x12345678);
     Require(X509_STORE_CTX_get_error_nid_postfix(straddleContext) == 0x12345678);
+    const std::int32_t expectedError = 0x12345678;
+    unsigned char expectedLowBytes[2] {};
+    std::memcpy(expectedLowBytes, &expectedError, sizeof(expectedLowBytes));
+    auto* const straddleErrorLow = straddleBytes + ErrorOffset;
+    straddle.ProtectPage(1, true, false);
+    errno = 96;
+    RequireFault([&] { X509_STORE_CTX_set_error_nid_postfix(straddleContext, 0x01020304); }, "X509_STORE_CTX_set_error_nid_postfix");
+    Require(errno == 96);
+    Require(std::memcmp(straddleErrorLow, expectedLowBytes, sizeof(expectedLowBytes)) == 0);
     straddle.ProtectPage(1, false, true);
     errno = 96;
     RequireFault([&] { X509_STORE_CTX_get_error_nid_postfix(straddleContext); }, "X509_STORE_CTX_get_error_nid_postfix");
     Require(errno == 96);
     RequireFault([&] { X509_STORE_CTX_set_error_nid_postfix(straddleContext, 0x01020304); }, "X509_STORE_CTX_set_error_nid_postfix");
     Require(errno == 96);
+    Require(std::memcmp(straddleErrorLow, expectedLowBytes, sizeof(expectedLowBytes)) == 0);
 
     auto* misaligned = reinterpret_cast<char*>(writableCertPage.ptr) + 1;
     char* misalignedCerts[1] {misaligned};
