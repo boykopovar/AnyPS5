@@ -157,7 +157,7 @@ constexpr std::size_t fieldCount() {
 
 static_assert(fieldCount<ShaderInfo>() == 24, "ShaderInfo changed: update the info encoder");
 static_assert(fieldCount<BufferResource>() == 18, "BufferResource changed: update the info encoder");
-static_assert(fieldCount<ImageResource>() == 58, "ImageResource changed: update the info encoder");
+static_assert(fieldCount<ImageResource>() == 59, "ImageResource changed: update the info encoder");
 static_assert(fieldCount<SamplerResource>() == 9, "SamplerResource changed: update the info encoder");
 static_assert(fieldCount<SampledResourcePair>() == 5, "SampledResourcePair changed: update the info encoder");
 static_assert(fieldCount<StageInput>() == 5, "StageInput changed: update the info encoder");
@@ -1237,6 +1237,7 @@ void encodeShaderInfo(Writer& writer, const ShaderInfo& info) {
         out.Value(image.emulatedCompare);
         out.Value(image.table);
         out.Value(image.tableOperation);
+        out.Value(image.levelUses);
         out.Value(image.nestedTable);
         out.Value(image.laneTable);
         out.Value(image.targetMerge);
@@ -1317,7 +1318,7 @@ void decodeShaderInfo(Reader& reader, ShaderInfo& info) {
             nested.Value(proof.mask);
         });
     });
-    reader.List(info.images, 236, [](Reader& in, ImageResource& image) {
+    reader.List(info.images, 237, [](Reader& in, ImageResource& image) {
         in.Value(image.source);
         in.Value(image.firstUsePc);
         in.Value(image.resourceClass);
@@ -1372,6 +1373,7 @@ void decodeShaderInfo(Reader& reader, ShaderInfo& info) {
         in.Value(image.emulatedCompare);
         in.Value(image.table);
         in.Value(image.tableOperation);
+        in.Value(image.levelUses);
         in.Value(image.nestedTable);
         in.Value(image.laneTable);
         in.Value(image.targetMerge);
