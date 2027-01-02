@@ -1488,6 +1488,25 @@ void CheckRecipeDepth(AgcDriver::VulkanDevice& device, const Context& context, c
     std::printf("%s: a depth-only 2x draw replayed from its recipe as the first draw of a pass leaves the depth the recorded draw left%s, bit for bit\n", what.c_str(), readAtGuestLocations ? "" : " as the device reads both back");
 }
 
+std::optional<Context> ReorderingContext(const Context& context, std::uint32_t samples, const std::string& what) {
+    auto emulated = context;
+    emulated.sampleLocationGridSampleCounts = 0u;
+    AgcDriver::Graphics::State probe{};
+    probe.samples = samples;
+    probe.customSampleLocations = true;
+    probe.sampleLocationGrid = true;
+    probe.sampleLocations = VillageLocations;
+    probe.depth = AgcDriver::Graphics::DepthTarget{0x100000u, 0u, ReferenceExtent, VK_FORMAT_D32_SFLOAT, 1.0f, 0};
+    probe.depth->samples = samples;
+    const auto refusal = AgcDriver::Graphics::SampleOrderRefusal(emulated, probe);
+    if (!refusal.empty()) {
+        std::printf("%s is not checked: the device does not put its samples in the guest's order: %s\n", what.c_str(), refusal.c_str());
+        return std::nullopt;
+    }
+    Require(AgcDriver::Graphics::ReordersSamples(AgcDriver::Graphics::HostSampleLocationsFor(emulated, probe).order), "the context without a 2x2 grid did not take the exact path");
+    return emulated;
+}
+
 int RecipeDepthLocations(AgcDriver::VulkanDevice& device) {
     const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
     ClearTargets clearTargets{device, context.device};
@@ -1505,23 +1524,10 @@ int RecipeDepthLocations(AgcDriver::VulkanDevice& device) {
         return VulkanTestSkipped;
     }
     CheckRecipeDepth(device, context, UniformLocations(VillageLocations, 0u), 0u, "pixel (0,0)'s locations in every pixel", false);
-    auto emulated = context;
-    emulated.sampleLocationGridSampleCounts = 0u;
-    AgcDriver::Graphics::State probe{};
-    probe.samples = samples;
-    probe.customSampleLocations = true;
-    probe.sampleLocationGrid = true;
-    probe.sampleLocations = VillageLocations;
-    probe.depth = AgcDriver::Graphics::DepthTarget{0x100000u, 0u, ReferenceExtent, VK_FORMAT_D32_SFLOAT, 1.0f, 0};
-    probe.depth->samples = samples;
-    const auto refusal = AgcDriver::Graphics::SampleOrderRefusal(emulated, probe);
-    if (!refusal.empty()) {
-        std::printf("the checkerboard through the exact path is not checked: the device does not put its samples in the guest's order: %s\n", refusal.c_str());
-        return 0;
-    }
-    Require(AgcDriver::Graphics::ReordersSamples(AgcDriver::Graphics::HostSampleLocationsFor(emulated, probe).order), "the context without a 2x2 grid did not take the exact path");
-    CheckRecipeDepth(device, emulated, UniformLocations(VillageLocations, 0u), 1u, "pixel (0,0)'s locations in every pixel, without a 2x2 grid", false);
-    CheckRecipeDepth(device, emulated, VillageLocations, 2u, "the 2x checkerboard through the exact path", true);
+    const auto emulated = ReorderingContext(context, samples, "the checkerboard through the exact path");
+    if (!emulated) return 0;
+    CheckRecipeDepth(device, *emulated, UniformLocations(VillageLocations, 0u), 1u, "pixel (0,0)'s locations in every pixel, without a 2x2 grid", false);
+    CheckRecipeDepth(device, *emulated, VillageLocations, 2u, "the 2x checkerboard through the exact path", true);
     return 0;
 }
 
@@ -1679,6 +1685,103 @@ int PublishedDepthLocations(AgcDriver::VulkanDevice& device) {
     return 0;
 }
 
+PFN_vkGetDeviceProcAddr countedProc = nullptr;
+PFN_vkCmdPipelineBarrier countedBarrier = nullptr;
+std::uint32_t evaluations = 0;
+
+VKAPI_ATTR void VKAPI_CALL CountEvaluations(VkCommandBuffer commands, VkPipelineStageFlags from, VkPipelineStageFlags to, VkDependencyFlags flags, std::uint32_t memoryCount, const VkMemoryBarrier* memory, std::uint32_t bufferCount, const VkBufferMemoryBarrier* buffers, std::uint32_t imageCount, const VkImageMemoryBarrier* images) {
+    for (const auto& image : std::span(images, imageCount)) {
+        const auto* next = static_cast<const VkBaseInStructure*>(image.pNext);
+        if (next != nullptr && next->sType == VK_STRUCTURE_TYPE_SAMPLE_LOCATIONS_INFO_EXT && image.oldLayout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL) ++evaluations;
+    }
+    countedBarrier(commands, from, to, flags, memoryCount, memory, bufferCount, buffers, imageCount, images);
+}
+
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL CountingProc(VkDevice device, const char* name) {
+    if (std::string_view(name) == "vkCmdPipelineBarrier") return reinterpret_cast<PFN_vkVoidFunction>(&CountEvaluations);
+    return countedProc(device, name);
+}
+
+struct LocatedDraw {
+    const Vertices* vertices;
+    bool writes;
+    VkCompareOp compare;
+};
+
+void CheckEvaluations(AgcDriver::VulkanDevice& device, const Context& context, const AgcDriver::Graphics::DepthTarget& depth, const std::array<std::uint8_t, 32>& locations, std::span<const LocatedDraw> draws, std::uint32_t expected, const std::string& what) {
+    Settle(device);
+    evaluations = 0;
+    std::optional<std::uint64_t> generation;
+    for (const auto& draw : draws) {
+        Pass pass;
+        pass.vertices = draw.vertices;
+        pass.code = NullExportCode;
+        pass.samples = depth.samples;
+        pass.extent = depth.extent;
+        pass.depth = depth;
+        pass.depthWrite = draw.writes;
+        pass.depthCompare = draw.compare;
+        pass.locations = locations;
+        Draw(device, context, pass);
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        Require(context.recorder->RenderPassOpen(), what + ": a draw left no render pass open");
+        Require(!generation || *generation == context.recorder->RenderPassGeneration(), what + ": the draws did not share one render pass");
+        generation = context.recorder->RenderPassGeneration();
+    }
+    Settle(device);
+    std::printf("%s: %zu draws in one pass, depth evaluated at the guest's sample locations %u times\n", what.c_str(), draws.size(), evaluations);
+    Require(evaluations == expected, what + ": depth was evaluated " + std::to_string(evaluations) + " times instead of " + std::to_string(expected));
+}
+
+int PassDepthEvaluations(AgcDriver::VulkanDevice& device) {
+    auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    ClearTargets clearTargets{device, context.device};
+    constexpr std::uint32_t samples = 2u;
+    if ((context.limits.framebufferDepthSampleCounts & context.sampleLocationSampleCounts & samples) == 0u || !DepthSampleable(context, VK_FORMAT_D32_SFLOAT, samples) || !AgcDriver::Graphics::SampleLocationsCompatibleDepth(context, VK_FORMAT_D32_SFLOAT, samples)) {
+        std::printf("skipped, the device has no custom sample locations for sampleable 2x depth\n");
+        return VulkanTestSkipped;
+    }
+    countedProc = context.deviceProc;
+    countedBarrier = context.Function<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier");
+    context.functions = nullptr;
+    context.deviceProc = &CountingProc;
+    const auto locations = UniformLocations(VillageLocations, 0u);
+    const auto target = [&](std::size_t slot) {
+        AgcDriver::Graphics::DepthTarget depth{reinterpret_cast<std::uintptr_t>(DepthMemory.data()) + 256u * 1024u * slot, 0u, ReferenceExtent, VK_FORMAT_D32_SFLOAT, 1.0f, 0};
+        depth.samples = samples;
+        return depth;
+    };
+    const Vertices screen = Screen(ClearDepth);
+    const LocatedDraw clear{&screen, true, VK_COMPARE_OP_ALWAYS}, slopes{&Slopes, true, VK_COMPARE_OP_LESS}, reads{&Slopes, false, VK_COMPARE_OP_EQUAL};
+    const auto written = target(0u);
+    CheckEvaluations(device, context, written, locations, std::array{clear, slopes}, 1u, "a pass that writes depth");
+    const auto reference = ReadDepth(context, written, samples);
+    const auto located = PrintDepthLocations("the depth it left", LocateDepth(reference, locations));
+    Require(located.sloped != 0u && located.sloped != reference.size(), "the slopes did not leave depth both at and below the clear value");
+    const auto matches = [&](const AgcDriver::Graphics::DepthTarget& depth, const std::string& what) {
+        Require(Differences(reference, ReadDepth(context, depth, samples), samples, what, true) == 0u, what + " left other depth than the pass that only writes it");
+    };
+    CheckEvaluations(device, context, written, locations, std::array{reads, reads}, 0u, "a pass that only reads depth");
+    matches(written, "a pass that only reads depth");
+    const auto readFirst = target(1u);
+    CheckEvaluations(device, context, readFirst, locations, std::array{clear}, 1u, "a clear before a pass that reads first");
+    CheckEvaluations(device, context, readFirst, locations, std::array{reads, slopes}, 1u, "a pass that reads depth, then writes it");
+    matches(readFirst, "a pass that reads depth, then writes it");
+    const auto writeFirst = target(2u);
+    CheckEvaluations(device, context, writeFirst, locations, std::array{clear}, 1u, "a clear before a pass that writes first");
+    CheckEvaluations(device, context, writeFirst, locations, std::array{slopes, reads}, 1u, "a pass that writes depth, then reads it");
+    matches(writeFirst, "a pass that writes depth, then reads it");
+    const auto reordering = ReorderingContext(context, samples, "a pass that only reads depth and reorders its samples");
+    if (!reordering) return 0;
+    const auto swapped = target(3u);
+    CheckEvaluations(device, *reordering, swapped, VillageLocations, std::array{clear}, 3u, "a clear that reorders its samples");
+    CheckEvaluations(device, *reordering, swapped, VillageLocations, std::array{slopes}, 3u, "a pass that writes depth and reorders its samples");
+    const auto before = ReadDepth(context, swapped, samples);
+    CheckEvaluations(device, *reordering, swapped, VillageLocations, std::array{reads}, 3u, "a pass that only reads depth and reorders its samples");
+    Require(Differences(before, ReadDepth(context, swapped, samples), samples, "a pass that only reads depth and reorders its samples", true) == 0u, "a pass that only reads depth and reorders its samples changed the depth");
+    return 0;
+}
+
 int Bench(AgcDriver::VulkanDevice& device, VkExtent2D extent, std::uint32_t samples, std::uint32_t frames) {
     const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
     if ((context.limits.framebufferColorSampleCounts & samples) == 0u || (context.limits.framebufferDepthSampleCounts & samples) == 0u) {
@@ -1770,6 +1873,7 @@ int main(int argc, char** argv) {
         if (mode == "--recipe-depth-locations") return RecipeDepthLocations(*device);
         if (mode == "--render-pass-depth-locations") return RenderPassDepthLocations(*device);
         if (mode == "--published-depth-locations") return PublishedDepthLocations(*device);
+        if (mode == "--pass-depth-evaluations") return PassDepthEvaluations(*device);
         if (mode == "--bench") {
             VkExtent2D extent{1920u, 2160u};
             if (argc > 2) Require(std::sscanf(argv[2], "%ux%u", &extent.width, &extent.height) == 2, "--bench takes WIDTHxHEIGHT");

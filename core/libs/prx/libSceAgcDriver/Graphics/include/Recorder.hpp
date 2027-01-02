@@ -210,6 +210,8 @@ public:
     };
     DrawPassStart StartDrawPass(std::uint64_t key, bool forced, bool fenced, const PassAccess& access, bool secondaryContents = false);
     void LeaveRenderPassOpen(std::uint64_t key, std::uint32_t timing, bool fenced, const PassAccess& access, std::function<void(CommandState&)> afterPass = {}, bool secondaryContents = false);
+    void NotePassDepthWritten();
+    bool PassDepthWritten() const;
     void AfterRenderPass(std::function<void(Recorder&)> work);
     static constexpr std::size_t MaxDeferredPastPass = 256;
     bool DeferPastPass(std::pair<std::uint64_t, std::uint64_t> writes, std::function<void(Recorder&)> work);
@@ -1105,6 +1107,7 @@ private:
             bool open = false;
             bool fenced = false;
             bool secondaryContents = false;
+            bool depthWritten = false;
             std::uint64_t key = 0;
             std::uint32_t timing = NoTiming;
             std::function<void(CommandState&)> afterPass;

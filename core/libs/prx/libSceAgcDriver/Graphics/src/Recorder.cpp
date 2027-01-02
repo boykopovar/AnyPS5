@@ -2658,6 +2658,15 @@ void Recorder::LeaveRenderPassOpen(std::uint64_t key, std::uint32_t timing, bool
     if (open->passHazards.HasWriteOnly()) setWriteOnlyHazards(true);
 }
 
+void Recorder::NotePassDepthWritten() {
+    Require(RenderPassOpen(), "a depth write was noted without an open render pass");
+    open->renderPass.depthWritten = true;
+}
+
+bool Recorder::PassDepthWritten() const {
+    return RenderPassOpen() && open->renderPass.depthWritten;
+}
+
 void Recorder::AfterRenderPass(std::function<void(Recorder&)> work) {
     Require(RenderPassOpen(), "work after a render pass without an open render pass");
     open->renderPass.afterEnd.push_back(std::move(work));

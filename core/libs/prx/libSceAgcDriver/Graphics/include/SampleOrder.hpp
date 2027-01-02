@@ -57,6 +57,7 @@ struct DepthSampleLocations {
     std::uint32_t samples = 1;
     VkExtent2D grid{1, 1};
     std::array<VkSampleLocationEXT, 32> locations{};
+    bool written = true;
     std::shared_ptr<void> keep;
 };
 
