@@ -440,7 +440,7 @@ void DecodeStageVertexInfo(DrawTail& tail, std::size_t i) {
     if (program.binary.stage == Stage::Fragment || tail.decode->roles[i] == Role::GeometryBack) return;
     const auto& graphics = tail.decode->state;
     auto& info = tail.vertexInfos[i];
-    info = DecodeOrderedVertexStageInfo(program.binary.header, program.binary.headerAddress, program.userData, tail.decodeReads[i], 8u - program.firstUserSgpr);
+    info = DecodeOrderedVertexStageInfo(program.binary.header, program.binary.headerAddress, program.userData, tail.decodeReads[i], program.hiddenUserWords);
     if (!info) return;
     info->paClVsOutCntl = PositionExportLayout(program.snapshot.get(), program.codeOffset, program.binary.code, tail.reg207, program.tailContinuation.get()) | graphics.layerExports | graphics.viewportExports;
     info->depthRemapMode = graphics.depthRemap.mode;
@@ -1148,7 +1148,7 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
         if (location == 0x280u) return std::nullopt;
         for (std::size_t i = 0; i < programs.size(); ++i) {
             if (roles[i] == Role::Fragment || roles[i] == Role::GeometryBack || location < programs[i].userDataBase) continue;
-            const auto word = location - programs[i].userDataBase + (8u - programs[i].firstUserSgpr);
+            const auto word = location - programs[i].userDataBase + programs[i].hiddenUserWords;
             if (word < programs[i].userData.size()) return std::make_pair(i, static_cast<std::size_t>(word));
         }
         return std::nullopt;
@@ -1157,7 +1157,7 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
         const auto& program = programs[i];
         if (program.binary.stage == Stage::Fragment || roles[i] == Role::GeometryBack) return;
         decodeReads[i].clear();
-        vertexInfos[i] = Graphics::DecodeVertexStageInfo(program.binary.header, program.binary.headerAddress, program.userData, &decodeReads[i], false, 8u - program.firstUserSgpr);
+        vertexInfos[i] = Graphics::DecodeVertexStageInfo(program.binary.header, program.binary.headerAddress, program.userData, &decodeReads[i], false, program.hiddenUserWords);
         if (vertexInfos[i]) {
             vertexInfos[i]->paClVsOutCntl = PositionExportLayout(program.snapshot.get(), program.codeOffset, program.binary.code, tail.reg207, program.tailContinuation.get()) | graphics.layerExports | graphics.viewportExports;
             vertexInfos[i]->depthRemapMode = graphics.depthRemap.mode;
@@ -1780,7 +1780,7 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
                         }
                     }
                     const auto rebuiltState = stageGraphics(programIndex);
-                    const auto materialized = materializeDrawStage(programIndex, recordCursor, queue, submission, packetOffset, trace.token, programs, rebuiltState ? *rebuiltState : graphics, pixel, vertexInfos, memory, linked, tessellation ? direct : drawParameters, localDevice, *shaderMemory, stageCaptures, recompiled, drawHit, matched, matchedRegions, profile, dumpTarget, dumpSlot1, captures, phaseTiming, phaseMs, rejected, meshBarycentrics, forcedBarycentrics);
+                    const auto materialized = materializeDrawStage(programIndex, recordCursor, queue, submission, packetOffset, trace.token, programs, rebuiltState ? *rebuiltState : graphics, pixel, vertexInfos, memory, linked, tessellation ? direct : drawParameters, localDevice, *shaderMemory, stageCaptures, recompiled, drawHit, matched, matchedRegions, profile, dumpTarget, dumpSlot1, captures, phaseTiming, phaseMs, rejected, meshBarycentrics, meshLayerLocation, forcedBarycentrics);
                     if (!rejected.empty()) return DrawVerdict::Rejected;
                     require(materialized->pushConstants.size() <= pushBudget, "stage push constants exceed the pipeline push constant block");
                     if (captureInputs) programResult = materialized.get();

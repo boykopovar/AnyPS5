@@ -20,11 +20,13 @@
 #include "prx/libSceAgcDriver/Execution/include/VideoOutput.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Acb.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
+#include "prx/libSceAgcDriver/tools/FrameCaptureFilter.hpp"
 #include "prx/libSceAgcDriver/tools/PassStream.hpp"
 #include "prx/libc/include/FailureReport.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
+#include "prx/libkernel/include/Api.hpp"
 #include "SceTypes.hpp"
 #include <algorithm>
 #include <array>
@@ -1313,6 +1315,108 @@ std::vector<std::byte> replayed(const std::filesystem::path& tool, const std::fi
     return readFile(dump);
 }
 
+struct DirectAliases {
+    static constexpr std::size_t Bytes = 65536;
+    std::int64_t physical = -1;
+    void* writer = nullptr;
+    void* reader = nullptr;
+
+    void Map() {
+        check(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, Bytes, Bytes, 0, &physical) == 0, "cannot allocate shared direct memory");
+        check(sceKernelMapDirectMemory(&writer, Bytes, 0x33, 0, physical, Bytes) == 0, "cannot map the first direct-memory view");
+        check(sceKernelMapDirectMemory(&reader, Bytes, 0x33, 0, physical, Bytes) == 0, "cannot map the second direct-memory view");
+        check(writer != reader, "the direct-memory views have the same guest address");
+    }
+
+    ~DirectAliases() {
+        if (reader != nullptr) sceKernelMunmap(at(reader), Bytes);
+        if (writer != nullptr) sceKernelMunmap(at(writer), Bytes);
+        if (physical >= 0) sceKernelReleaseDirectMemory(physical, Bytes);
+    }
+};
+
+void testDirectMemoryAliases(const std::filesystem::path& tool) {
+    constexpr auto AliasBytes = DirectAliases::Bytes;
+    DirectAliases aliases;
+    const char* directory = std::getenv("APS5_FRAME_CAPTURE");
+    check(directory != nullptr && *directory != '\0', "APS5_FRAME_CAPTURE is not set");
+    const std::filesystem::path capture(directory);
+    const auto layout = allocate();
+    aliases.Map();
+
+    const auto initial = pattern(41);
+    const auto written = pattern(157);
+    std::memcpy(aliases.writer, initial.data(), initial.size());
+    std::memcpy(layout.source, written.data(), written.size());
+    const auto* const reader = static_cast<const std::byte*>(aliases.reader);
+    check(equal(reader, initial), "the second direct-memory view did not share the starting contents");
+#ifdef _WIN32
+    std::array<void*, 1> pages{};
+    auto pageCount = pages.size();
+    check(GuestArena::GuestArenaCollectWrites_nid_postfix(at(aliases.writer), PageBytes, pages.data(), &pageCount, true),
+        "could not arm write tracking on the first shared page");
+    MEMORY_BASIC_INFORMATION armed{}, writable{};
+    check(VirtualQuery(reader, &armed, sizeof(armed)) != 0 && VirtualQuery(reader + PageBytes, &writable, sizeof(writable)) != 0 &&
+        armed.Protect == PAGE_READONLY && writable.Protect == PAGE_READWRITE,
+        "the shared view did not split at the write-tracking boundary");
+#endif
+    std::uint32_t writerWatch = 0, readerWatch = 0;
+#if defined(__linux__) || defined(__APPLE__)
+    if (GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(at(aliases.writer), AliasBytes)) writerWatch = AgcDriver::FrameRangeAccess::AliasWatched;
+    if (GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(at(reader), AliasBytes)) readerWatch = AgcDriver::FrameRangeAccess::AliasWatched;
+#endif
+    auto output = std::make_shared<Output>();
+    AgcDriverRegisterVideoOutput_nid_postfix(Handle, output);
+    flip();
+    AgcDriverWaitIdle_nid_postfix();
+
+    auto* const words = layout.firstCommands;
+    const auto copied = encodeCopy(words, CommandBytes, reader, layout.secondTarget, layout.label);
+    const auto stored = encodeCopy(words + copied, CommandBytes - copied * sizeof(std::uint32_t), layout.source,
+                                   static_cast<std::byte*>(aliases.writer), layout.label);
+    Packet packet{words, copied + stored, 0, {}};
+    check(sceAgcDriverSubmitDcb(&packet) == 0, "the shared direct-memory copy submission failed");
+    flip();
+    AgcDriverWaitIdle_nid_postfix();
+    AgcDriver::GuestMemory::FlushGpuWrites(at(aliases.writer), DataBytes);
+    check(equal(layout.secondTarget, initial), "the original run did not read the starting contents through the second direct-memory view");
+    check(equal(reader, written), "the original run did not read the data written through the other direct-memory view");
+
+    const FrameCaptureReader captureReader(capture);
+    check(!captureReader.Truncated(), "the capture is truncated");
+    check(captureReader.Header().find("\"frames\":1") != std::string::npos, "the capture did not record one frame");
+    const auto recorded = [&](const void* address, std::uint32_t watch) {
+        return std::any_of(captureReader.Chunks().begin(), captureReader.Chunks().end(), [&](const auto& chunk) {
+            return chunk.kind == FrameMemoryKind::Range && chunk.rangeKind == AgcDriver::FrameRangeKind::DirectAlias &&
+                chunk.address == at(address) && chunk.bytes == AliasBytes && chunk.group == static_cast<std::uint64_t>(aliases.physical) &&
+                (chunk.access & AgcDriver::FrameRangeAccess::AliasWatched) == watch;
+        });
+    };
+    check(recorded(aliases.writer, writerWatch) && recorded(aliases.reader, readerWatch),
+        "the capture did not record both complete direct-memory views with their write tracking");
+    const auto replayCapture = capture.parent_path() / (capture.filename().string() + "-without-read-view-deltas");
+    AgcDriverTools::FrameCaptureFilterPlan withoutCopyResults;
+    for (std::size_t index = 0; index < captureReader.Chunks().size(); ++index) {
+        const auto& chunk = captureReader.Chunks()[index];
+        const auto inside = [&](std::uint64_t address, std::size_t bytes) {
+            return chunk.address >= address && chunk.address + chunk.bytes <= address + bytes;
+        };
+        if ((chunk.kind == FrameMemoryKind::Delta && (inside(at(reader), AliasBytes) || inside(at(layout.secondTarget), DataBytes))) ||
+            (chunk.kind == FrameMemoryKind::Snapshot && inside(at(reader), AliasBytes))) {
+            withoutCopyResults.chunks.insert(index);
+        }
+    }
+    std::filesystem::remove_all(replayCapture);
+    AgcDriverTools::FilterFrameCapture(capture, replayCapture, withoutCopyResults);
+    const auto initialDump = replayCapture / "initial-copy.bin";
+    const auto dump = " --repeat 2 --verify-reset --dump " + std::to_string(at(layout.secondTarget)) + ":" + std::to_string(DataBytes) + ":\"" + initialDump.string() + "\"";
+    for (const auto* pacing : {"", " --no-pace"}) {
+        const auto replay = replayed(tool, replayCapture, reader, DataBytes, dump + pacing);
+        check(readFile(initialDump) == initial, "the replay did not copy the initial contents through the second direct-memory view");
+        check(replay == written, "frame replay did not preserve the two views of the same direct-memory backing");
+    }
+}
+
 std::vector<std::byte> contentsAtFirstSubmit(const FrameCaptureReader& reader, std::uint64_t address, std::size_t bytes) {
     auto result = snapshotOf(reader, address, bytes);
     bool started = false;
@@ -1552,12 +1656,15 @@ void testStoreAfterGatedCopy(const std::filesystem::path& tool) {
 
     flip();
     auto* const gate = layout.label + 1;
+    auto* const landed = layout.label + 2;
     auto* const control = submitRewound(layout.firstCommands, [&](CommandBuffer& buffer) {
         sceAgcDcbWaitRegMem(&buffer, 0, 3, 0, 0, gate, Done, 0xffffffffu, 0);
         sceAgcDcbDmaData(&buffer, 0, DmaMemory, 0, at(layout.firstTarget), DmaMemory, 0, at(layout.source), DataBytes, 0, 1, 0);
+        writeDone(buffer, landed);
     }, [&](CommandBuffer& buffer) { writeDone(buffer, layout.label); });
     std::atomic_ref<std::uint32_t>(*gate).store(Done, std::memory_order_release);
-    waitUntil([&] { return equal(layout.firstTarget, copied); }, "the copy before the REWIND did not land");
+    waitUntil([&] { return std::atomic_ref<std::uint32_t>(*landed).load(std::memory_order_acquire) == Done; }, "the copy before the REWIND did not land");
+    check(equal(layout.firstTarget, copied), "the label after the copy before the REWIND landed ahead of the copy");
     std::memcpy(layout.firstTarget, stored.data(), stored.size());
     flip();
     release(control);
@@ -2377,7 +2484,7 @@ std::filesystem::path withDeltaByte(const std::filesystem::path& capture, const 
     for (const auto& call : reader.Calls()) writer.WriteCall(call);
     for (const auto& chunk : chunks) {
         if (chunk.kind == FrameMemoryKind::Range) {
-            writer.WriteRange(chunk.address, chunk.bytes, chunk.rangeKind, chunk.protection, chunk.access);
+            writer.WriteRange(chunk.address, chunk.bytes, chunk.rangeKind, chunk.protection, chunk.access, -1, chunk.group);
             continue;
         }
         const auto bytes = reader.Read(chunk);
@@ -2390,11 +2497,15 @@ std::filesystem::path withDeltaByte(const std::filesystem::path& capture, const 
     return edited;
 }
 
-void testHeldLabelByte(const std::filesystem::path& tool) {
+void checkHeldLabelByte(const std::filesystem::path& tool, bool aliased) {
     constexpr std::uint32_t ComputeQueue = 0x20;
     constexpr std::uint32_t Graphics = 1;
     constexpr std::uint32_t Compute = 2;
     const auto layout = allocate();
+    DirectAliases aliases;
+    if (aliased) aliases.Map();
+    auto* const label = aliased ? static_cast<std::uint32_t*>(aliases.writer) : layout.label;
+    auto* const deltaLabel = aliased ? static_cast<std::uint32_t*>(aliases.reader) : label;
     auto output = std::make_shared<Output>();
     AgcDriverRegisterVideoOutput_nid_postfix(Handle, output);
 
@@ -2404,28 +2515,42 @@ void testHeldLabelByte(const std::filesystem::path& tool) {
     auto graphics = commands(layout.firstCommands);
     sceAgcDcbWaitRegMem(&graphics, 0, 3, 0, 0, fence, Done, 0xffffffffu, 0);
     sceAgcDcbWriteData(&graphics, GraphicsMemory, 0, at(order), &Graphics, 1, 0, 1);
-    releaseMem(graphics, layout.label);
+    releaseMem(graphics, label);
     Packet producer{layout.firstCommands, static_cast<std::uint32_t>(graphics.cursor_up - layout.firstCommands), 0, {}};
     check(sceAgcDriverSubmitDcb(&producer) == 0, "graphics submission failed");
     auto compute = commands(layout.secondCommands);
-    sceAgcAcbWaitRegMem(&compute, 0, 3, 0, layout.label, Done, 0xffffffffu, 0);
+    sceAgcAcbWaitRegMem(&compute, 0, 3, 0, label, Done, 0xffffffffu, 0);
     sceAgcAcbWriteData(&compute, ComputeMemory, 0, at(order), &Compute, 1, 0, 1);
     Packet consumer{layout.secondCommands, static_cast<std::uint32_t>(compute.cursor_up - layout.secondCommands), 0, {}};
     check(sceAgcDriverSubmitAcb(ComputeQueue, &consumer) == 0, "compute submission failed");
     std::atomic_ref<std::uint32_t>(*fence).store(Done, std::memory_order_release);
     AgcDriverWaitIdle_nid_postfix();
     check(*order == Compute, "the compute queue did not write after the graphics queue released its label");
+    if (aliased) {
+        label[1] = Graphics;
+        deltaLabel[2] = Compute;
+    }
     flip();
     flip();
     AgcDriverWaitIdle_nid_postfix();
     const auto capture = checkCapture(0);
     {
         const FrameCaptureReader reader(capture);
-        check(!deltaStoredBytes(reader, layout.label) && !deltaStoredBytes(reader, order), "the capture restores words the queues stored, so the replay order is not observable");
+        if (aliased) check(deltaStoredBytes(reader, label + 1) && deltaStoredBytes(reader, deltaLabel + 2), "the capture missed CPU writes through one of the shared views");
+        check(!deltaStoredBytes(reader, label) && !deltaStoredBytes(reader, deltaLabel) && !deltaStoredBytes(reader, order),
+            "the capture restores words the queues stored, so the replay order is not observable");
     }
-    const auto edited = withDeltaByte(capture, fence, Done, layout.label, std::byte{Done});
+    const auto edited = withDeltaByte(capture, fence, Done, deltaLabel, std::byte{Done});
     const auto replayedOrder = replayed(tool, edited, order, 4);
     check(replayedOrder == std::vector<std::byte>{std::byte{Compute}, std::byte{0}, std::byte{0}, std::byte{0}}, "the replay released the compute queue through a delta byte of its label before the graphics queue's fence, so graphics wrote last");
+}
+
+void testHeldLabelByte(const std::filesystem::path& tool) {
+    checkHeldLabelByte(tool, false);
+}
+
+void testAliasLabelByte(const std::filesystem::path& tool) {
+    checkHeldLabelByte(tool, true);
 }
 
 void testHeldUnrestoredBytes(const std::filesystem::path& tool) {
@@ -3029,6 +3154,8 @@ int main(int argc, char** argv) {
         {"rewind_store", testStoreAfterGatedCopy}, {"store_idle", testStoreAfterGatedCopyIdle}, {"store_idle_rewind", testStoreAfterRewoundCopyIdle}, {"store_idle_unwatched", testUnwatchedStoreBeforeReservation}, {"store_second_wait", testStoreBeforeSecondWaitOnGate}, {"rewind_copy", testCopyInFlightAtDelta}, {"rewind_copy_held", testStoreBesideHeldCopy}, {"rewind_compute", testComputeWaitBehindRewind}, {"rewind_release", testReleaseDuringDelta}, {"rewind_fill", testFilledRewindTail}, {"rewind_split", testRewindFilledAcrossChunks}, {"wait_label", testLabelFromLaterSubmission}, {"gpu_store", testGpuStoreBehindRewind}, {"gpu_store_half", testGpuStoreOverHalfLabel}, {"gpu_fill", testFillRewrittenByTitle}, {"gpu_fill_half", testFillWordHalfStored}, {"gpu_restore_cached", testGpuFillRestoredToCachedValue}, {"unwatched_start", testInitiallyUnwatchedTitleStores}, {"unwatched_late", testLaterUnwatchedTitleStores}, {"unwatched_shared", testSharedTitleStores}, {"section_once", testUnchangedSectionStoredOnce}, {"partly_watched_once", testPartlyWatchedBlockOnce}, {"gpu_cleared", testFillClearedBeforeRange}, {"fence_reuse", testFenceReused}, {"busy_queue", testQueueBusyPastPacing}, {"held_label_byte", testHeldLabelByte}, {"held_shared_byte", testHeldSharedByte}, {"held_unrestored_bytes", testHeldUnrestoredBytes}, {"rewind_page", testRewindPageRestored}, {"allocation_ranges", testRegisteredRangeBoundaries}, {"gpu_only", testGpuOnlyRange}, {"rewind_after_last_call", testRewindReleasedAfterLastCall}, {"rewind_release_gpu_store", testReleaseDeltaKeepsControl}, {"unfinished_exit", testUnfinishedReplayExits},
         {"capture_driver_failure", [](const std::filesystem::path& tool) { testCaptureStoppedByFailure(tool, false); }},
         {"capture_terminated", [](const std::filesystem::path& tool) { testCaptureStoppedByFailure(tool, true); }},
+        {"direct_memory_aliases", testDirectMemoryAliases},
+        {"direct_memory_alias_labels", testAliasLabelByte},
         {"capture_multiline_failure", testCaptureStoppedByMultilineFailure},
         {"capture_long_failure", testCaptureStoppedByLongFailure}};
     const std::map<std::string, void (*)(const std::filesystem::path&)> restored{

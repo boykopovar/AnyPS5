@@ -894,29 +894,54 @@ inline std::uint32_t CompactListRestart(std::span<std::byte> indices, std::uint3
     return static_cast<std::uint32_t>(primitiveStart);
 }
 
-inline std::vector<std::uint32_t> MeshRestartTable(std::span<const std::byte> indices, std::uint32_t indexSize) {
+inline std::vector<std::uint32_t> RestartPositions(std::span<const std::byte> indices, std::uint32_t indexSize) {
     Require(indexSize == 2 || indexSize == 4, "unsupported index size");
-    const auto restartIndex = indexSize == 2 ? 0xffffu : 0xffffffffu;
-    std::vector<std::uint32_t> starts(indices.size() / indexSize);
-    std::uint32_t stripStart = 0;
-    bool restarted = false;
-    for (std::size_t position = 0; position < starts.size(); ++position) {
-        std::uint32_t index = 0;
-        if (indexSize == 2) {
-            std::uint16_t value = 0;
-            std::memcpy(&value, indices.data() + position * 2u, sizeof(value));
-            index = value;
-        } else {
-            std::memcpy(&index, indices.data() + position * 4u, sizeof(index));
-        }
-        if (index == restartIndex) {
-            restarted = true;
-            stripStart = static_cast<std::uint32_t>(position) + 1u;
-        }
-        starts[position] = stripStart;
+    std::vector<std::uint32_t> restarts;
+    for (std::size_t offset = 0; offset + indexSize <= indices.size(); offset += indexSize) {
+        std::uint32_t index = indexSize == 2 ? 0xffff0000u : 0u;
+        std::memcpy(&index, indices.data() + offset, indexSize);
+        if (index == 0xffffffffu) restarts.push_back(static_cast<std::uint32_t>(offset / indexSize));
     }
-    if (!restarted) starts.clear();
-    return starts;
+    return restarts;
+}
+
+inline std::vector<std::uint32_t> MeshStripRestartTable(std::span<const std::byte> indices, std::uint32_t indexSize, std::uint32_t primitiveSize) {
+    auto restarts = RestartPositions(indices, indexSize);
+    if (restarts.empty()) return {};
+    const auto length = static_cast<std::uint32_t>(indices.size() / indexSize);
+    std::vector<std::uint32_t> table(1u + 2u * static_cast<std::size_t>(length));
+    table[0] = length;
+    restarts.push_back(length);
+    std::uint32_t begin = 0;
+    std::uint32_t primitives = 0;
+    for (const auto end : restarts) {
+        const auto complete = std::max(end - begin, primitiveSize - 1u) - (primitiveSize - 1u);
+        for (auto position = begin; position < end; ++position) {
+            table[1u + position] = begin;
+            table[1u + length + position] = primitives + std::min(position - begin, complete);
+        }
+        primitives += complete;
+        begin = end + 1u;
+        if (end == length) break;
+        table[1u + end] = begin;
+        table[1u + length + end] = primitives;
+    }
+    return table;
+}
+
+inline std::vector<std::uint32_t> MeshListRestartTable(std::span<const std::byte> indices, std::uint32_t indexSize, std::uint32_t primitiveSize) {
+    auto restarts = RestartPositions(indices, indexSize);
+    if (restarts.empty()) return {};
+    restarts.push_back(static_cast<std::uint32_t>(indices.size() / indexSize));
+    std::vector<std::uint32_t> table(1u);
+    std::uint32_t begin = 0;
+    for (const auto end : restarts) {
+        const auto kept = begin + (end - begin) / primitiveSize * primitiveSize;
+        for (auto position = begin; position < kept; ++position) table.push_back(position);
+        begin = end + 1u;
+    }
+    table[0] = static_cast<std::uint32_t>(table.size() - 1u);
+    return table;
 }
 
 inline std::vector<std::size_t> SoloZeroPaddedFetchIndices(const std::vector<VertexFetch>& fetches, const std::vector<std::size_t>& fetchValid, const std::vector<std::uint64_t>& fetchBindingEnd) {

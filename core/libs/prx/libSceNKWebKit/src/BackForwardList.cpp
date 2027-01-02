@@ -35,6 +35,7 @@
 #include "prx/libc/include/General.hpp"
 #include <algorithm>
 #include <iterator>
+#include <mutex>
 
 namespace NKWebKit {
 
@@ -42,9 +43,27 @@ namespace {
 
 constexpr std::size_t kCapacity = 100;
 
+struct Items {
+    std::mutex mutex;
+    std::vector<const BackForwardListItem*> all;
+};
+
+Items& AllItems() {
+    static auto& items = *new Items;
+    return items;
+}
+
 std::optional<std::string> AddressOfText(const SessionText& text) {
     if (std::holds_alternative<std::monostate>(text)) return std::nullopt;
     return EncodeUtf8(CharactersOf(text));
+}
+
+SessionItem StateOf(const std::optional<std::string>& url, const Retained<String>& title, const std::optional<std::string>& originalURL) {
+    SessionItem state;
+    if (url) state.mainFrame.url = SessionTextOfAddress(*url);
+    if (originalURL) state.mainFrame.originalURL = SessionTextOfAddress(*originalURL);
+    if (title && !title->null) state.title = ToSessionText(title->characters);
+    return state;
 }
 
 const Retained<BackForwardListItem>& EntryAt(const std::vector<Retained<BackForwardListItem>>& entries, std::size_t index) {
@@ -54,11 +73,30 @@ const Retained<BackForwardListItem>& EntryAt(const std::vector<Retained<BackForw
 
 }  // namespace
 
-BackForwardListItem::BackForwardListItem(const std::optional<std::string>& url, const Retained<String>& title, const std::optional<std::string>& originalURL) {
-    if (url) state.mainFrame.url = SessionTextOfAddress(*url);
-    if (originalURL) state.mainFrame.originalURL = SessionTextOfAddress(*originalURL);
-    if (title && !title->null) state.title = ToSessionText(title->characters);
+BackForwardListItem::Registration::Registration(const BackForwardListItem& item) : item(item) {
+    auto& items = AllItems();
+    const std::lock_guard lock(items.mutex);
+    items.all.push_back(&item);
 }
+
+BackForwardListItem::Registration::~Registration() {
+    auto& items = AllItems();
+    const std::lock_guard lock(items.mutex);
+    std::erase(items.all, &item);
+}
+
+bool BackForwardListItem::AnyOf(const std::function<bool(const std::string& url)>& isWanted) {
+    auto& items = AllItems();
+    const std::lock_guard lock(items.mutex);
+    return std::ranges::any_of(items.all, [&isWanted](const BackForwardListItem* item) {
+        const auto address = item->Address();
+        const auto original = item->OriginalAddress();
+        return (address && isWanted(*address)) || (original && isWanted(*original));
+    });
+}
+
+BackForwardListItem::BackForwardListItem(const std::optional<std::string>& url, const Retained<String>& title, const std::optional<std::string>& originalURL)
+    : BackForwardListItem(StateOf(url, title, originalURL)) {}
 
 std::optional<std::string> BackForwardListItem::Address() const {
     return AddressOfText(state.mainFrame.url);

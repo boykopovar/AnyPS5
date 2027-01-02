@@ -1,5 +1,6 @@
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
 #include "prx/libSceLibreSsl3/include/Objects.hpp"
+#include "prx/libSceLibreSsl3/include/X509EncodingInternal.hpp"
 #include "X509V3ExtD2iTypes.hpp"
 #include "prx/libSceLibreSsl/include/Error.hpp"
 #include "prx/libc/include/Api.hpp"
@@ -2030,6 +2031,10 @@ LibreSslX509Name* LibreSsl3DecodeX509Name_nid_no_patch(std::span<const unsigned 
 
 bool LibreSsl3ReencodeX509Name_nid_no_patch(LibreSslX509Name* name) {
     return ReencodeName(name);
+}
+
+bool LibreSsl3Internal::ValidAsn1Time_nid_no_patch(std::span<const unsigned char> text, bool generalized) {
+    return ValidTime(text, generalized);
 }
 
 extern "C" {

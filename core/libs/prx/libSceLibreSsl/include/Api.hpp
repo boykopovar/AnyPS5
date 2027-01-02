@@ -299,6 +299,16 @@ struct LibreSslX509Info {
     std::int32_t references;
 };
 
+struct LibreSslOtherName {
+    LibreSslAsn1Object* typeId;
+    LibreSslAsn1Type* value;
+};
+
+struct LibreSslEdiPartyName {
+    Asn1String* nameAssigner;
+    Asn1String* partyName;
+};
+
 inline constexpr int LibreSslX509LookupFail = 0;
 inline constexpr int LibreSslX509LookupX509 = 1;
 inline constexpr int LibreSslX509LookupCrl = 2;
@@ -998,7 +1008,8 @@ const char* APS5_VABI OCSP_response_status_str_nid_postfix(std::int64_t status);
 int APS5_VABI OCSP_single_get0_status_nid_postfix(const LibreSslOcspSingleResponse* single, int* reason, Asn1String** revocationTime, Asn1String** thisUpdate, Asn1String** nextUpdate);
 void APS5_VABI OPENSSL_add_all_algorithms_noconf_nid_postfix(void);
 void APS5_VABI OPENSSL_load_builtin_modules_nid_postfix(void);
-int APS5_VABI PEM_X509_INFO_read_bio_nid_postfix(void);
+LibreSslStack* APS5_VABI PEM_X509_INFO_read_bio_nid_postfix(LibreSsl::Bio* bio, LibreSslStack* list,
+                                                              LibreSslPemPasswordCallback callback, void* userData);
 LibreSslRsa* APS5_VABI PEM_read_RSAPrivateKey_nid_postfix(void* stream, LibreSslRsa** rsa,
                                                     LibreSslPemPasswordCallback passwordCallback, void* userData);
 LibreSslX509* APS5_VABI PEM_read_X509_nid_postfix(void* stream, LibreSslX509** certificate,
@@ -1056,7 +1067,7 @@ void* APS5_VABI SSL_CTX_get_ex_data_nid_postfix(const LibreSslCtx* ctx, int inde
 int APS5_VABI SSL_CTX_get_ex_new_index_nid_postfix(std::int64_t argl, void* argp, LibreSslExNew newFunction, LibreSslExDup dupFunction, LibreSslExFree freeFunction);
 int APS5_VABI SSL_CTX_get_verify_mode_nid_postfix(LibreSslCtx* ctx);
 int APS5_VABI SSL_CTX_load_verify_locations_nid_postfix(LibreSslCtx* ctx, const char* file, const char* path);
-int APS5_VABI SSL_CTX_load_verify_mem_nid_postfix(void);
+int APS5_VABI SSL_CTX_load_verify_mem_nid_postfix(LibreSslCtx* ctx, void* buffer, int length);
 LibreSslCtx* APS5_VABI SSL_CTX_new_nid_postfix(const LibreSslMethod* method);
 void* LibreSslNewContext_nid_no_patch(const void* method);
 void APS5_VABI SSL_CTX_sess_set_new_cb_nid_postfix(LibreSslCtx* ctx, void* callback);
@@ -1186,7 +1197,7 @@ void APS5_VABI X509_VERIFY_PARAM_set_hostflags_nid_postfix(LibreSslX509VerifyPar
 int APS5_VABI X509_check_issued_nid_postfix(LibreSslX509* issuer, LibreSslX509* subject);
 void APS5_VABI X509_free_nid_postfix(LibreSslX509* certificate);
 void APS5_VABI LibreSslX509FreeWithKeyRelease_nid_no_patch(LibreSslX509* certificate, void (APS5_VABI* releaseKey)(void*));
-int APS5_VABI X509_get_ext_d2i_nid_postfix(void);
+void* APS5_VABI X509_get_ext_d2i_nid_postfix(const LibreSslX509* certificate, int nid, int* critical, int* index);
 void* APS5_VABI X509_get_issuer_name_nid_postfix(const LibreSslX509* certificate);
 void* APS5_VABI X509_get_pubkey_nid_postfix(LibreSslX509* certificate);
 void* APS5_VABI X509_get_serialNumber_nid_postfix(const LibreSslX509* certificate);
@@ -1216,6 +1227,8 @@ int APS5_VABI AES_set_encrypt_key_nid_postfix(const unsigned char* userKey, int 
 int APS5_VABI AES_set_decrypt_key_nid_postfix(const unsigned char* userKey, int bits, AesKey* key);
 void APS5_VABI AES_encrypt_nid_postfix(const unsigned char* in, unsigned char* out, const AesKey* key);
 void APS5_VABI AES_decrypt_nid_postfix(const unsigned char* in, unsigned char* out, const AesKey* key);
+void APS5_VABI AesEncryptBlock_nid_no_patch(const unsigned char* in, unsigned char* out, const AesKey* key);
+void APS5_VABI AesDecryptBlock_nid_no_patch(const unsigned char* in, unsigned char* out, const AesKey* key);
 void APS5_VABI AES_ecb_encrypt_nid_postfix(const unsigned char* in, unsigned char* out, const AesKey* key, int encrypt);
 void APS5_VABI AES_cbc_encrypt_nid_postfix(const unsigned char* in, unsigned char* out, std::size_t length, const AesKey* key, unsigned char* ivec, int encrypt);
 void APS5_VABI AES_cfb128_encrypt_nid_postfix(const unsigned char* in, unsigned char* out, std::size_t length, const AesKey* key, unsigned char* ivec, int* num, int encrypt);
@@ -1252,7 +1265,7 @@ void APS5_VABI CRYPTO_free_nid_postfix(void* pointer);
 int APS5_VABI CRYPTO_set_mem_functions_nid_postfix(void*, void*, void*);
 
 void* APS5_VABI NCONF_new_nid_no_patch(const void* method);
-int APS5_VABI NCONF_load_nid_no_patch(void* conf, const char* file, long* eline);
+int APS5_VABI NCONF_load_nid_no_patch(void* conf, const char* file, std::int64_t* eline);
 void APS5_VABI NCONF_free_nid_no_patch(void* conf);
 void* APS5_VABI NCONF_get_section_nid_no_patch(void* conf, const char* section);
 const char* APS5_VABI NCONF_get_string_nid_no_patch(const void* conf, const char* section, const char* name);

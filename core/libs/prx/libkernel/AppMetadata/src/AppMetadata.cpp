@@ -1,6 +1,7 @@
 #include "prx/libkernel/AppMetadata/include/AppMetadata.hpp"
 #include "prx/libkernel/AppMetadata/include/ParamJsonParser.hpp"
 #include "prx/libkernel/AppMetadata/include/ParamSfoParser.hpp"
+#include "prx/libc/include/AppArchive.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/RunReport.hpp"
 #include "prx/libc/include/RunReportComponent.hpp"
@@ -147,12 +148,17 @@ const bool g_dataMounted = [] {
     }
 }();
 
-void ensureIconLoaded() {
-    std::lock_guard lock(g_metadataMutex);
-    if (g_iconAttempted) return;
-    g_iconAttempted = true;
-    const auto resolvedPath = ResolvePath_nid_no_patch(AppMetadataIconGuestPath);
-    if (!fileExists(resolvedPath)) return;
+std::vector<std::uint8_t> ReadIconBytes(const std::filesystem::path& resolvedPath) {
+    if (AppArchiveOnly_nid_no_patch(resolvedPath)) {
+        AppArchiveNode node{};
+        if (!AppArchiveLookup_nid_no_patch(resolvedPath, &node) || node.Directory) throw std::runtime_error("failed to open icon0.png");
+        if (node.Size == 0) throw std::runtime_error("icon0.png is empty or unreadable");
+        std::vector<std::uint8_t> bytes(node.Size);
+        if (AppArchiveRead_nid_no_patch(node.Handle, 0, bytes.data(), bytes.size()) != bytes.size())
+            throw std::runtime_error("failed to read icon0.png");
+        return bytes;
+    }
+    if (!fileExists(resolvedPath)) return {};
     std::ifstream file(resolvedPath, std::ios::binary);
     if (!file.is_open()) throw std::runtime_error("failed to open icon0.png");
     file.seekg(0, std::ios::end);
@@ -162,6 +168,15 @@ void ensureIconLoaded() {
     std::vector<std::uint8_t> bytes(static_cast<std::size_t>(fileSize));
     file.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
     if (!file || file.gcount() != static_cast<std::streamsize>(bytes.size())) throw std::runtime_error("failed to read icon0.png");
+    return bytes;
+}
+
+void ensureIconLoaded() {
+    std::lock_guard lock(g_metadataMutex);
+    if (g_iconAttempted) return;
+    g_iconAttempted = true;
+    auto bytes = ReadIconBytes(ResolveArchivedPath_nid_no_patch(AppMetadataIconGuestPath));
+    if (bytes.empty()) return;
     constexpr std::uint8_t PngSignature[8] = {0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A};
     if (bytes.size() < 8 || std::memcmp(bytes.data(), PngSignature, sizeof(PngSignature)) != 0) throw std::runtime_error("icon0.png is not a valid PNG file");
     g_iconBytes = std::move(bytes);

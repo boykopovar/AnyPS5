@@ -67,7 +67,7 @@ int APS5_VABI AES_wrap_key_nid_postfix(AesKey* key, const unsigned char* iv, uns
             std::memcpy(block, a, 8);
             std::memcpy(block + 8, r.data() + (index - 1) * 8, 8);
             unsigned char encrypted[16];
-            AES_encrypt_nid_postfix(block, encrypted, &schedule);
+            AesEncryptBlock_nid_no_patch(block, encrypted, &schedule);
             std::memcpy(a, encrypted, 8);
             std::memcpy(r.data() + (index - 1) * 8, encrypted + 8, 8);
             const std::uint64_t counter = static_cast<std::uint64_t>(blocks) * round + index;
