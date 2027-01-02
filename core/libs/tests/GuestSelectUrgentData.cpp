@@ -25,10 +25,12 @@
 #ifdef _WIN32
 using NativeSocket = SOCKET;
 constexpr NativeSocket NativeInvalid = INVALID_SOCKET;
+constexpr int NativeShutWrite = SD_SEND;
 static void CloseNative(NativeSocket socket) { closesocket(socket); }
 #else
 using NativeSocket = int;
 constexpr NativeSocket NativeInvalid = -1;
+constexpr int NativeShutWrite = SHUT_WR;
 static void CloseNative(NativeSocket socket) { close(socket); }
 #endif
 
@@ -185,6 +187,17 @@ static void SelectsNetSocketUrgentData() {
     exceptional.Add(client);
     Require(select_nid_postfix(client + 1, readable.words.data(), nullptr, exceptional.words.data(), &now) == 1);
     Require(!readable.Has(client) && exceptional.Has(client));
+
+    Require(::shutdown(peer, NativeShutWrite) == 0);
+    GuestPollDescriptor ended{client, In, 0};
+    Require(poll_nid_postfix(&ended, 1, 5000) == 1);
+    Require(SelectUrgent(client, &longWait) == 1);
+    readable = {};
+    exceptional = {};
+    readable.Add(client);
+    exceptional.Add(client);
+    Require(select_nid_postfix(client + 1, readable.words.data(), nullptr, exceptional.words.data(), &longWait) == 2);
+    Require(readable.Has(client) && exceptional.Has(client));
 
     CloseNative(peer);
     CloseNative(listener);
