@@ -461,7 +461,7 @@ static void ReleaseContextlessStack() {}
 
 #endif
 
-static bool CopyGuestIn(void* dst, const void* src, std::size_t size) {
+[[gnu::noinline]] static bool CopyGuestIn(void* dst, const void* src, std::size_t size) {
     const auto preserved = errno;
     const bool ok = GuestCopyIn_nid_no_patch(dst, src, size);
     errno = preserved;
@@ -631,7 +631,7 @@ static int32_t InitializeFiber(FiberObject* object, const char* name, GuestFiber
     return SCE_OK;
 }
 
-static bool CopyGuestOut(void* dst, const void* src, std::size_t size) {
+[[gnu::noinline]] static bool CopyGuestOut(void* dst, const void* src, std::size_t size) {
     const auto preserved = errno;
     const bool ok = GuestCopyOut_nid_no_patch(dst, src, size);
     errno = preserved;
