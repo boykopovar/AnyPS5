@@ -150,6 +150,7 @@ private:
         append(key, barycentrics->emulation.active);
         append(key, barycentrics->emulation.smooth);
         append(key, barycentrics->emulation.linear);
+        append(key, barycentrics->emulation.smoothOffset);
         append(key, barycentrics->parameters.size());
         for (const auto& parameter : barycentrics->parameters) {
             append(key, parameter.location);

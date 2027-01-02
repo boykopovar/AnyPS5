@@ -902,6 +902,7 @@ void encodeArtifact(Writer& writer, const CompiledShaderArtifact& result, bool c
         writer.Value(result.meshBarycentrics->emulation.active);
         writer.Value(result.meshBarycentrics->emulation.smooth);
         writer.Value(result.meshBarycentrics->emulation.linear);
+        writer.Value(result.meshBarycentrics->emulation.smoothOffset);
         writer.List(result.meshBarycentrics->parameters, [](Writer& out, const FragmentParameter& parameter) {
             out.Value(parameter.location);
             out.Value(parameter.sourceLocation);
@@ -983,6 +984,7 @@ void decodeArtifact(Reader& reader, CompiledShaderArtifact& result) {
         reader.Value(layout.emulation.active);
         reader.Value(layout.emulation.smooth);
         reader.Value(layout.emulation.linear);
+        reader.Value(layout.emulation.smoothOffset);
         reader.List(layout.parameters, 9, [](Reader& in, FragmentParameter& parameter) {
             in.Value(parameter.location);
             in.Value(parameter.sourceLocation);

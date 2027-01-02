@@ -339,7 +339,7 @@ RecompileResult sampleResult() {
     result.poisonedSrtReads = 3;
     result.shaderDataUserWords = {2u, 0xffffffffu, 9u};
     result.barycentricEmulation = {true, false, true};
-    result.meshBarycentrics = MeshBarycentricLayout{{true, true, false}, {FragmentParameter{0, 2, false, true}, FragmentParameter{3, 3, false, false}}};
+    result.meshBarycentrics = MeshBarycentricLayout{{true, true, false, true}, {FragmentParameter{0, 2, false, true}, FragmentParameter{3, 3, false, false}}};
     result.variantId = 99;
     result.imageTablePoison = {{{1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u}, 8u, 2u, 6u}, {{9u, 0u, 0u, 0u, 0u, 0u, 0u, 0u}, 4u, 0xffffffffu, 19u}};
     result.imageTableRanges = {{0x1000u, 0x200u}, {0x5000000000ull, 48u}};
@@ -1323,7 +1323,8 @@ void verifyArtifactStorageIsolation() {
 }
 
 void verifyMeshBarycentricRequestSerialization() {
-    for (const auto& layout : {std::optional<MeshBarycentricLayout>{}, std::optional<MeshBarycentricLayout>{MeshBarycentricLayout{{true, true, true}, {FragmentParameter{0, 2, false, true}, FragmentParameter{4, 4, false, false}}}}}) {
+    for (const auto& layout : {std::optional<MeshBarycentricLayout>{}, std::optional<MeshBarycentricLayout>{MeshBarycentricLayout{{true, true, true}, {FragmentParameter{0, 2, false, true}, FragmentParameter{4, 4, false, false}}}},
+                               std::optional<MeshBarycentricLayout>{MeshBarycentricLayout{{true, true, false, true}, {FragmentParameter{0, 2, false, true}}}}}) {
         SampleRequest sample;
         sample.request.shader.stage = ShaderStage::Mesh;
         sample.request.context.compute.reset();
@@ -1456,6 +1457,7 @@ void verifyKeySensitivity() {
         {"smooth mesh barycentrics", MeshBarycentricLayout{{true, true, false}, {}}},
         {"linear mesh barycentrics", MeshBarycentricLayout{{true, false, true}, {}}},
         {"smooth and linear mesh barycentrics", MeshBarycentricLayout{{true, true, true}, {}}},
+        {"offset smooth mesh barycentrics", MeshBarycentricLayout{{true, true, false, true}, {}}},
         {"a per-vertex mesh parameter", MeshBarycentricLayout{{true, true, false}, {FragmentParameter{0, 0, false, true}}}},
         {"another per-vertex mesh parameter source", MeshBarycentricLayout{{true, true, false}, {FragmentParameter{0, 1, false, true}}}},
         {"a flat mesh parameter", MeshBarycentricLayout{{true, true, false}, {FragmentParameter{0, 0, false, false}}}},
