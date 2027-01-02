@@ -49,7 +49,7 @@ struct InputSettings {
 
 enum class StickAxis : std::uint8_t { LeftX, LeftY, RightX, RightY };
 
-enum class TouchPosition : std::uint8_t { Center, Left, Right };
+enum class TouchPosition : std::uint8_t { Center, Left, Right, RightStick };
 
 struct ControllerButtonTarget {
     PadButton value;

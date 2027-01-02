@@ -52,7 +52,7 @@ SDLButton:b = Cross
 SDLButton:back = None
 ```
 
-Each SDL button can appear once per scope per file. An omitted button keeps its default or its shared-file assignment. Overrides without a player prefix apply to all controller slots. SDL button names are case-insensitive and include `a`, `b`, `x`, `y`, `back`, `start`, `leftshoulder`, `rightshoulder`, `leftstick`, `rightstick`, `dpup`, `dpdown`, `dpleft`, `dpright`, `guide`, `misc1`, `paddle1` through `paddle4`, and `touchpad`, depending on the device. The destination accepts the same button names as `PAD:` chords, plus `TouchLeft`, `TouchRight` and `None`. Mapping a button to `L2` or `R2` produces a full trigger press. `PAD:` hotkeys follow the resulting PlayStation button assignments.
+Each SDL button can appear once per scope per file. An omitted button keeps its default or its shared-file assignment. Overrides without a player prefix apply to all controller slots. SDL button names are case-insensitive and include `a`, `b`, `x`, `y`, `back`, `start`, `leftshoulder`, `rightshoulder`, `leftstick`, `rightstick`, `dpup`, `dpdown`, `dpleft`, `dpright`, `guide`, `misc1`, `paddle1` through `paddle4`, and `touchpad`, depending on the device. The destination accepts the same button names as `PAD:` chords, plus `TouchLeft`, `TouchRight`, `TouchRightStick` and `None`. Mapping a button to `L2` or `R2` produces a full trigger press. `PAD:` hotkeys follow the resulting PlayStation button assignments.
 
 For games that use the left and right halves of the touchpad for Select and Start, put these lines in the [per-app profile](#per-app-profiles). They replace the usual View and Menu assignments on an Xbox controller.
 
@@ -62,6 +62,14 @@ SDLButton:start = TouchRight
 ```
 
 Each press clicks the touchpad halfway down at one quarter or three quarters of its width. If both are held, the right half wins. A finger on a physical touchpad keeps its actual position.
+
+For games that require a swipe, put this line in the per-app profile to position a touch with the right stick while holding View on an Xbox controller.
+
+```ini
+SDLButton:back = TouchRightStick
+```
+
+For a downward stroke, tilt the right stick up, hold View, move the stick down, then release View. The game receives a touchpad click and one moving contact. It still receives the stick movement, so the camera may also move. The contact follows the controller's right stick after axis remapping, deadzone and saturation. A finger on the physical touchpad takes priority, followed by `TouchRightStick` and then the fixed positions.
 
 ### Controller stick and trigger remapping
 

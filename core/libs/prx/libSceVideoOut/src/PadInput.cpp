@@ -710,9 +710,19 @@ PadInputState PadInput::sampleController(int slot) {
     slots[slot].touchFromButton = touch && !result.touch[0].active && !result.touch[1].active;
     if (slots[slot].touchFromButton) {
         std::uint16_t x = kTouchPadWidth / 2;
+        std::uint16_t y = kTouchPadHeight / 2;
         if (*touch == Pad::TouchPosition::Left) x = kTouchPadWidth / 4;
         if (*touch == Pad::TouchPosition::Right) x = kTouchPadWidth * 3 / 4;
-        result.touch[0] = {true, x, kTouchPadHeight / 2, 0};
+        if (*touch == Pad::TouchPosition::RightStick) {
+            const auto coordinate = [](int value, int extent) {
+                const int center = extent / 2;
+                if (value <= 128) return (value * center + 64) / 128;
+                return center + ((value - 128) * (extent - 1 - center) + 63) / 127;
+            };
+            x = static_cast<std::uint16_t>(coordinate(right[0], kTouchPadWidth));
+            y = static_cast<std::uint16_t>(coordinate(right[1], kTouchPadHeight));
+        }
+        result.touch[0] = {true, x, y, 0};
     }
     return result;
 }
