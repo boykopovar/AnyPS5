@@ -1460,6 +1460,8 @@ std::map<std::vector<std::uint64_t>, std::string>& validationFailures() {
     return failures;
 }
 
+constexpr std::size_t ValidationMemoEntries = 16384;
+
 struct ValidationKeyTag {};
 
 std::vector<std::uint64_t>& validationKeyScratch() {
@@ -1538,7 +1540,7 @@ std::uint32_t CachedFragmentOutputs(const Context& context, std::span<const Comp
     if (keyed) {
         std::lock_guard lock(validationMutex());
         // A handful of configurations recur; a runaway key space is dropped wholesale.
-        if (memo.size() >= 1024) memo.clear();
+        if (memo.size() >= ValidationMemoEntries) memo.clear();
         memo.emplace(key, outputs);
     }
     remember(outputs);
