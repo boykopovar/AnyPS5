@@ -8,4 +8,15 @@ NKWebKit::RectValue APS5_VABI WKBundleNodeHandleGetElementBounds(const void* nod
     return handle->elementBounds;
 }
 
+NKWebKit::RectValue APS5_VABI WKBundleNodeHandleGetHTMLInputElementAutoFillButtonBounds(const void* nodeHandleRef) {
+    (void)nodeHandleRef;
+    return {{0.0, 0.0}, {0.0, 0.0}};
+}
+
+NKWebKit::RectValue APS5_VABI WKBundleNodeHandleGetRenderRect(const void* nodeHandleRef, bool* isReplaced) {
+    (void)nodeHandleRef;
+    (void)isReplaced;
+    return {{0.0, 0.0}, {0.0, 0.0}};
+}
+
 }

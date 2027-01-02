@@ -1059,7 +1059,9 @@ JSValue CallIntrinsicGetter(OpaqueJSContextGroup* group, JSContext* qctx, JSValu
     JSValue result = JS_EXCEPTION;
     const int found = JS_GetOwnProperty(uctx, &desc, prototype, atom);
     if (found > 0) {
-        result = JS_Call(qctx, desc.getter, receiver, 0, nullptr);
+        const bool deadlineArmed = std::exchange(group->deadlineArmed, false);
+        result = JS_Call(uctx, desc.getter, receiver, 0, nullptr);
+        group->deadlineArmed = deadlineArmed;
         JS_FreeValue(uctx, desc.value);
         JS_FreeValue(uctx, desc.getter);
         JS_FreeValue(uctx, desc.setter);
@@ -1118,12 +1120,13 @@ BufferViewMetrics ReadBufferViewMetrics(JSContextRef ctx, JSObjectRef object) {
         return metrics;
     }
     std::size_t bytesPerElement = 0;
-    JSValue buffer = JS_GetTypedArrayBuffer(qctx, object->qval, &metrics.byteOffset, &metrics.byteLength, &bytesPerElement);
+    JSValue buffer = JS_GetTypedArrayBuffer(qctx, object->qval, &metrics.byteOffset, nullptr, &bytesPerElement);
     if (JS_IsException(buffer)) {
         DropPendingException(qctx);
         return BufferViewMetrics{};
     }
     JS_FreeValue(qctx, buffer);
+    metrics.byteLength = TakeSizeOrZero(qctx, CallIntrinsicGetter(object->group, qctx, object->qval, "Uint8Array", true, "byteLength"));
     metrics.length = bytesPerElement > 0 ? metrics.byteLength / bytesPerElement : 0;
     return metrics;
 }

@@ -318,6 +318,7 @@ public:
     bool isUsingDarkAppearance = false;
     double pageZoomFactor = 1.0;
     double textZoomFactor = 1.0;
+    Retained<Object> userContentController;
 };
 
 class BundlePageGroup final : public ObjectOf<ObjectType::BundlePageGroup> {

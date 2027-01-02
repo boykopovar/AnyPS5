@@ -4,7 +4,6 @@ namespace {
 using Export = int (APS5_VABI *)();
 
 constexpr Export kExports[] = {
-    &WKAccessibilityEnableEnhancedAccessibility,
     &WKUserMediaPermissionRequestAudioDeviceUIDs,
     &WKUserMediaPermissionRequestVideoDeviceUIDs,
     &_ZN3JSC11createErrorEPNS_14JSGlobalObjectENS_9ErrorTypeERKN3WTF6StringE,
