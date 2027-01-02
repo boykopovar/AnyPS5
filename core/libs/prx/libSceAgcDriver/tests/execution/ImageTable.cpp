@@ -2264,10 +2264,11 @@ void RunStoreFormatTests(AgcDriver::VulkanDevice& device, bool half) {
     } registeredTexels(StoreFormatTexels.data(), sizeof(StoreFormatTexels)), registeredSecond(StoreFormatSecondTexels.data(), sizeof(StoreFormatSecondTexels)), registeredValues(StoreFormatValues.data(), sizeof(StoreFormatValues));
     constexpr std::array<std::uint32_t, 26> formats{30u, 34u, 36u, 37u, 41u, 43u, 44u, 48u, 133u, 134u, 135u, 136u, 6u, 12u, 19u, 21u, 28u, 61u, 63u, 70u, 76u, 13u, 29u, 71u, 20u, 22u};
     constexpr std::array<std::uint32_t, 4> swizzles{0xf2eu, 0x24cu, 0x977u, 0x3acu};
-    constexpr std::array<std::uint32_t, 24> edges{
+    constexpr std::array<std::uint32_t, 32> edges{
         0x00000000u, 0x80000000u, 0x3f800000u, 0xbf800000u, 0x3f000000u, 0x7f800000u, 0xff800000u, 0x7fc00000u,
         0xffc12345u, 0x00000001u, 0x807fffffu, 0x477fe000u, 0x477ff000u, 0x38800000u, 0x387fc000u, 0x33000001u,
         0x7fffffffu, 0xffffffffu, 0x000003ffu, 0x00000400u, 0xffffff80u, 0xffffff7fu, 0x3b008081u, 0x3d042108u,
+        0x3dcccccdu, 0x3c909091u, 0x3e99999au, 0xbefbf7f0u, 0x3d112245u, 0x3c004101u, 0xbd112245u, 0xbc004101u,
     };
     std::uint32_t random = 0x2545f491u;
     const auto next = [&] {
@@ -2349,6 +2350,12 @@ void RunStoreFormatTests(AgcDriver::VulkanDevice& device, bool half) {
             const auto direct = run(false);
             same(name(format, selectors) + " type " + std::to_string(type), direct, run(true));
         }
+        for (const auto format : {1u, 2u, 7u, 8u, 14u, 15u, 23u, 24u, 56u, 57u, 65u, 66u}) {
+            const auto channels = format < 14u ? 0x204u : format < 56u ? 0x22cu : 0xfacu;
+            bind(0u, withSelectors(Image(StoreFormatTexels.data(), format), channels));
+            const auto direct = run(false);
+            same(name(format, channels), direct, run(true));
+        }
         if (half) continue;
         for (const auto format : {6u, 22u, 19u, 29u, 61u, 70u, 76u}) {
             for (const auto selectors : {0xfacu, 0x3acu, 0xf2eu, 0x22cu, 0x004u, 0x204u, 0x225u, 0xfa5u, 0x205u, 0x3a8u, 0x977u, 0xe29u, 0xf35u, 0x07eu}) {
@@ -2361,7 +2368,7 @@ void RunStoreFormatTests(AgcDriver::VulkanDevice& device, bool half) {
             std::uint32_t format = 0;
             std::uint32_t selectors = 0;
         };
-        for (const auto& [first, second] : {std::pair{Record{61u, 0x3acu}, Record{19u, 0xfacu}}, std::pair{Record{76u, 0x3acu}, Record{22u, 0xf35u}}, std::pair{Record{29u, 0xfacu}, Record{70u, 0xf35u}}}) {
+        for (const auto& [first, second] : {std::pair{Record{61u, 0x3acu}, Record{19u, 0xfacu}}, std::pair{Record{76u, 0x3acu}, Record{22u, 0xf35u}}, std::pair{Record{29u, 0xfacu}, Record{70u, 0xf35u}}, std::pair{Record{56u, 0xfacu}, Record{22u, 0x204u}}, std::pair{Record{57u, 0xfacu}, Record{65u, 0xfacu}}}) {
             bind(0u, withSelectors(Image(StoreFormatTexels.data(), second.format), second.selectors));
             const auto directSecond = run(false);
             bind(0u, withSelectors(Image(StoreFormatTexels.data(), first.format), first.selectors));

@@ -260,6 +260,15 @@ std::array<std::uint32_t, PipelineSpecialization::StoreQuantizeWords> StoreQuant
     return {quantized ? 1u : 0u, std::bit_cast<std::uint32_t>(scale), std::bit_cast<std::uint32_t>(reciprocal), quantized && snorm ? 1u : 0u};
 }
 
+std::uint32_t StoreQuantizeKind(std::uint32_t code) {
+    const auto values = StoreQuantizeValues(code);
+    if (values[0] == 0u) return 0u;
+    for (std::uint32_t index = 0; index < StoreQuantizeFormats.size(); ++index) {
+        if (values == StoreQuantizeValues(static_cast<std::uint32_t>(StoreQuantizeFormats[index]))) return index + 1u;
+    }
+    throw std::runtime_error("StoreQuantizeKind: format " + std::to_string(code) + " is quantized to a width without a kind");
+}
+
 std::uint32_t FormattedSelector(IrBufferFormat format, std::uint32_t output, std::uint32_t selector) {
     const bool ownChannel = selector == 2u && !GcnGuestShaders() && format <= IrBufferFormat::Format32_32_32_32Float && output < GetFormatInfo(format).componentCount;
     return ownChannel ? 4u + output : selector;

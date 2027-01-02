@@ -28,6 +28,8 @@ inline constexpr std::uint32_t StoreChannelInteger = 8u;
 [[nodiscard]] SpirvBufferFormatInfo GetFormatInfo(IrBufferFormat format);
 [[nodiscard]] SpirvBufferFormatInfo GetImageFormatInfo(IrBufferFormat format);
 [[nodiscard]] std::array<std::uint32_t, PipelineSpecialization::StoreQuantizeWords> StoreQuantizeValues(std::uint32_t code);
+inline constexpr std::array StoreQuantizeFormats{IrBufferFormat::Format8UNorm, IrBufferFormat::Format8SNorm, IrBufferFormat::Format16UNorm, IrBufferFormat::Format16SNorm};
+[[nodiscard]] std::uint32_t StoreQuantizeKind(std::uint32_t code);
 [[nodiscard]] std::uint32_t FormattedSelector(IrBufferFormat format, std::uint32_t output, std::uint32_t selector);
 [[nodiscard]] SpirvFormattedSource ResolveFormattedSource(const SpirvBufferFormatInfo& info, std::uint32_t selector);
 [[nodiscard]] std::uint32_t FormattedConstantBits(const SpirvBufferFormatInfo& info, SpirvFormattedSourceKind kind);

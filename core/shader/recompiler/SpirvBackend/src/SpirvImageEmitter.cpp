@@ -2696,6 +2696,16 @@ std::uint32_t ImageSampleIndex(SpirvValueEmitContext& ctx, const ImageEmitAccess
 std::array<std::uint32_t, PipelineSpecialization::StoreQuantizeWords> StoreQuantizeWordValues(SpirvEmitterState& state, std::uint32_t resource) {
     const auto u32 = TypeU32(state);
     std::array<std::uint32_t, PipelineSpecialization::StoreQuantizeWords> words{};
+    if (state.tableAccess.storeQuantize != 0u) {
+        const auto unquantized = StoreQuantizeValues(0u);
+        for (std::uint32_t index = 0; index < words.size(); ++index) words[index] = ConstantU32(state, unquantized[index]);
+        for (std::uint32_t kind = 0; kind < StoreQuantizeFormats.size(); ++kind) {
+            const auto values = StoreQuantizeValues(static_cast<std::uint32_t>(StoreQuantizeFormats[kind]));
+            const auto match = Binary(state, spv::OpIEqual, TypeBool(state), state.tableAccess.storeQuantize, ConstantU32(state, kind + 1u));
+            for (std::uint32_t index = 0; index < words.size(); ++index) words[index] = Select(state, u32, match, ConstantU32(state, values[index]), words[index]);
+        }
+        return words;
+    }
     if (!state.registrationModules) {
         const auto first = PipelineSpecialization::StoreQuantizeBase + resource * PipelineSpecialization::StoreQuantizeWords;
         for (std::uint32_t index = 0; index < words.size(); ++index) words[index] = state.module.SpecializationConstant(u32, first + index, 0u);
@@ -2943,7 +2953,7 @@ void EmitWriteOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access) {
         const auto mipLod = access.image.mipMode == ImageMipMode::DynamicStorage ? LodU32(ctx, access) : 0u;
         const auto coord = CoordU32(ctx, access);
         auto texel = access.mem.imagePacked ? PackedStoreTexel(ctx, access, ctx.Arg(access.inst, 2)) : StoreTexel(ctx, access, ctx.Arg(access.inst, 2), uintImage);
-        if (!uintImage && !access.mem.imagePacked && !access.image.atomic && access.image.table == NoTable && access.image.conversionFormat == IrBufferFormat::Invalid) texel = QuantizeStoreTexel(state, access.mem.resource, texel);
+        if (!uintImage && !access.mem.imagePacked && !access.image.atomic && (access.image.table == NoTable || state.tableAccess.storeQuantize != 0u) && access.image.conversionFormat == IrBufferFormat::Invalid) texel = QuantizeStoreTexel(state, access.mem.resource, texel);
         if (access.image.atomic64) {
             EmitAtomic64ImageStore(ctx, access, coord, texel);
             return;
@@ -4881,7 +4891,11 @@ TableAccessResult EmitTableAccess(SpirvValueEmitContext& ctx, const IrValue& ins
         state.tableAccess.uniform = base.source < sources.size() && sources[base.source].tableColumn.has_value() && sources[base.source].tableColumn->selected;
         if (!state.tableAccess.uniform) DecorateTableNonUniform(state, state.tableAccess.element);
         state.tableAccess.dword3 = dword3;
-        if (inst.Opcode() == IrOpcode::ImageWrite) state.tableAccess.storeClass = Binary(state, spv::OpBitwiseAnd, u32, Binary(state, spv::OpShiftRightLogical, u32, flags, ConstantU32(state, ImageTableAbi::StoreChannelsShift)), ConstantU32(state, ImageTableAbi::StoreChannelsMask));
+        if (inst.Opcode() == IrOpcode::ImageWrite) {
+            const auto field = [&](std::uint32_t shift, std::uint32_t mask) { return Binary(state, spv::OpBitwiseAnd, u32, Binary(state, spv::OpShiftRightLogical, u32, flags, ConstantU32(state, shift)), ConstantU32(state, mask)); };
+            state.tableAccess.storeClass = field(ImageTableAbi::StoreChannelsShift, ImageTableAbi::StoreChannelsMask);
+            state.tableAccess.storeQuantize = field(ImageTableAbi::StoreQuantizeShift, ImageTableAbi::StoreQuantizeMask);
+        }
         if (inst.Opcode() == IrOpcode::ImageQueryDimensions || inst.Opcode() == IrOpcode::ImageRead) state.tableAccess.ownExtent = driverFault;
         const bool swizzled = inst.Opcode() != IrOpcode::ImageQueryDimensions && inst.Opcode() != IrOpcode::ImageQueryLod && ImageOpcodeInfoOf(inst.Opcode()).access != ImageAccess::Atomic;
         for (std::uint32_t component = 0u; swizzled && component < state.tableAccess.swizzle.size(); ++component) {
