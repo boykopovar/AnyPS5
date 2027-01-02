@@ -2466,10 +2466,6 @@ int APS5_VABI _ZNK6icu_6815MaybeStackArrayIcLi40EE13getArrayLimitEv_nid_postfix(
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZNK6icu_6813UnicodeString13doLastIndexOfEiii_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI sceIcuLegacyUnknown_RKPntPwRVJ0_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -4745,10 +4741,6 @@ int APS5_VABI _ZN6icu_6816ReorderingBuffer18setReorderingLimitEPDs_nid_postfix()
 }
 
 int APS5_VABI _ZN6icu_6813ResourceValueD2Ev_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK6icu_6813UnicodeString13doLastIndexOfEDsii_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }
 

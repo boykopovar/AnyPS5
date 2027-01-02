@@ -5,6 +5,7 @@
 
 namespace Icu {
 struct Converter;
+struct UnicodeString;
 struct LocaleByteSink;
 union Element {
     void* pointer;
@@ -620,7 +621,8 @@ int APS5_VABI sceIcuLegacyUnknown_R1y2_minus__minus_hQVMY_nid_no_patch();
 void APS5_VABI uprv_sortArray_nid_postfix(void* array, std::int32_t length, std::int32_t itemSize, std::int32_t (APS5_VABI* cmp)(const void*, const void*, const void*), const void* context, std::int8_t sortStable, std::int32_t* pErrorCode);
 int APS5_VABI _ZNK6icu_6815MaybeStackArrayIcLi40EE13getArrayLimitEv_nid_postfix();
 std::int32_t APS5_VABI uloc_getDisplayName_nid_postfix(const char*, const char*, char16_t*, std::int32_t, std::int32_t*);
-int APS5_VABI _ZNK6icu_6813UnicodeString13doLastIndexOfEiii_nid_postfix();
+std::int32_t APS5_VABI _ZNK6icu_6813UnicodeString13doLastIndexOfEiii_nid_postfix(const Icu::UnicodeString* self, std::int32_t value,
+    std::int32_t start, std::int32_t length);
 int APS5_VABI sceIcuLegacyUnknown_RKPntPwRVJ0_nid_no_patch();
 int APS5_VABI _ZN6icu_6810StringPairC2ERKNS_13UnicodeStringES3__nid_postfix();
 int APS5_VABI sceIcuLegacyUnknown_RXBUX0DSi4A_nid_no_patch();
@@ -1155,7 +1157,8 @@ int APS5_VABI sceIcuLegacyUnknown_tJCcHU3yuD4_nid_no_patch();
 int APS5_VABI sceIcuLegacyUnknown_tLuHMUUGAbU_nid_no_patch();
 int APS5_VABI _ZN6icu_6816ReorderingBuffer18setReorderingLimitEPDs_nid_postfix();
 int APS5_VABI _ZN6icu_6813ResourceValueD2Ev_nid_postfix();
-int APS5_VABI _ZNK6icu_6813UnicodeString13doLastIndexOfEDsii_nid_postfix();
+std::int32_t APS5_VABI _ZNK6icu_6813UnicodeString13doLastIndexOfEDsii_nid_postfix(const Icu::UnicodeString* self, char16_t value,
+    std::int32_t start, std::int32_t length);
 int APS5_VABI sceIcuLegacyUnknown_tiMMuYmTWRo_nid_no_patch();
 int APS5_VABI sceIcuLegacyUnknown_tmx6qeUDqns_nid_no_patch();
 int APS5_VABI _ZN6icu_6810Normalizer17previousNormalizeEv_nid_postfix();

@@ -1,4 +1,5 @@
 #include "prx/libSceIcu/UnicodeStringSearch.hpp"
+#include "prx/libSceIcu/include/LegacyExports.hpp"
 #include "prx/libSceIcu/tests/RecoveredSignatureChecks.hpp"
 #include "tests/GuardedBuffer.hpp"
 #include "unicode/unistr.h"
@@ -51,6 +52,14 @@ void Expected() {
 
     const icu::UnicodeString pairs(u"\U0001f642x\U0001f642y");
     Require(LastCodePoint(Guest(pairs), 0x1f642) == 3);
+    constexpr auto reverseUnit = _ZNK6icu_6813UnicodeString13doLastIndexOfEDsii_nid_postfix;
+    constexpr auto reversePoint = _ZNK6icu_6813UnicodeString13doLastIndexOfEiii_nid_postfix;
+    Require(reversePoint(Guest(pairs), 0x1f642, 0, 5) == 3);
+    Require(reversePoint(Guest(pairs), 0x1f642, 0, 4) == 0);
+    Require(reverseUnit(Guest(pairs), 0xd83d, 0, 6) == -1);
+    Require(reverseUnit(Guest(text), u'a', -3, Maximum) == 3);
+    Require(reverseUnit(Guest(text), u'a', 0, 0) == -1);
+    Require(reversePoint(Guest(text), 0x110000, 0, Maximum) == -1);
     Require(LastUnit(Guest(pairs), 0xd83d) == -1);
     Require(LastUnit(Guest(pairs), 0xde42) == -1);
     Require(LastText(Guest(pairs), Guest(icu::UnicodeString(char16_t{0xde42}))) == -1);
