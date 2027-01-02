@@ -614,10 +614,12 @@ public:
         std::lock_guard lock(mutex);
         if (bytes == 0 || address % pageBytes != 0 || bytes % pageBytes != 0) return false;
         const auto end = address + bytes;
+        bool shared = false;
+        for (auto it = views.lower_bound(address); it != views.end() && it->first < end; ++it) shared = shared || !it->second.resident;
         auto page = address;
         for (auto it = views.lower_bound(address); page < end; ++it, page += pageBytes) {
             if (it == views.end() || it->first != page || it->second.viewBytes != pageBytes) return false;
-            if (it->second.resident ? it->second.comparedWhenShared : it->second.page == nullptr || it->second.page->comparedWhenShared) return false;
+            if (it->second.resident ? it->second.comparedWhenShared && !shared : it->second.page == nullptr || it->second.page->comparedWhenShared) return false;
             if ((it->second.resident ? it->second.pins : it->second.page->pins) != 0) return false;
             if (!it->second.resident) continue;
             const auto run = std::prev(residentRuns.upper_bound(page));
@@ -639,7 +641,16 @@ public:
 
     void KeepTracking(std::uintptr_t address, std::size_t bytes) {
         std::lock_guard lock(mutex);
-        for (auto it = views.lower_bound(address & ~(pageBytes - 1)); it != views.end() && it->first < address + bytes; ++it) it->second.aliasDemoted = false;
+        collectableRanges.clear();
+        for (auto it = views.lower_bound(address & ~(pageBytes - 1)); it != views.end() && it->first < address + bytes; ++it) {
+            auto& view = it->second;
+            if (!view.aliasDemoted) continue;
+            view.aliasDemoted = false;
+            if (view.resident) continue;
+            view.page->comparedWhenShared = false;
+            view.slot->comparedWhenShared = false;
+            for (const auto alias : view.page->aliases) views.at(alias).unreported = 0;
+        }
     }
 
     void* MapAlias(std::uintptr_t address, std::size_t bytes, bool* boundsRefused = nullptr) {
