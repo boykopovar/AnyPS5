@@ -51,7 +51,7 @@ python3 tools/relinker_fuzz_seeds.py build-fuzz/fuzz-corpus
 build-fuzz/tests/relinker_conversion_fuzzer build-fuzz/fuzz-corpus -fork=2 -max_total_time=1200 -timeout=20
 ```
 
-`relinker_fuzz_seeds.py` writes the executables and guest modules built by the relinker's Python tests as seeds: one per target system and one with `--to-intel`, or one per selector configuration with `--all-configurations`. SELF seeds wrap each of them in both container formats. With `BUILD_TESTING=ON`, CTest runs each target for 5000 to 20000 inputs, `relinker_guest_module_fuzzer`, `relinker_self_reader_fuzzer` and `relinker_elf_reader_fuzzer` from their seeds and the others from an empty corpus. Findings are written to the working directory as `crash-*`, `timeout-*` or `oom-*`; reproduce one by passing it to its target, such as `build-fuzz/tests/relinker_conversion_fuzzer <file>`.
+`relinker_fuzz_seeds.py` writes the executables and guest modules built by the relinker's Python tests as seeds: one per target system and one with `--to-intel`, or one per selector configuration with `--all-configurations`. SELF seeds wrap each of them in both container formats. With `BUILD_TESTING=ON`, CTest runs each target for 2000 to 20000 inputs from its seeds. Findings are written to the working directory as `crash-*`, `timeout-*` or `oom-*`; reproduce one by passing it to its target, such as `build-fuzz/tests/relinker_conversion_fuzzer <file>`.
 
 `tools/relinker_seed_manifest.py <corpus>` describes each file of a flat fuzz corpus as one JSON object: its name, its size, the SHA-256 of its content and its first byte, which selects the target system.
 The JSON has a `seeds` array in filename order. An empty seed has a null `selector`. The corpus must be a flat directory
