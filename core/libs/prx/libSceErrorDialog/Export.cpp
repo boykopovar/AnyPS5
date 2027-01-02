@@ -55,6 +55,7 @@ int APS5_VABI sceErrorDialogInitialize(void) {
 
 int APS5_VABI sceErrorDialogOpen(const void* param) {
  std::lock_guard g(g_lock);
+ Refresh();
  if (g_status != kStatusInitialized && g_status != kStatusFinished) return kErrInvalidState;
  if (param == nullptr) return kErrParam;
  std::uint8_t buffer[kParamSize];
