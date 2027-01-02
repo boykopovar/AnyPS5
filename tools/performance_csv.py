@@ -81,8 +81,7 @@ def main(argv=None):
     parser.add_argument("candidate", type=Path)
     performance_compare.add_summary_selectors(parser)
     parser.add_argument("--require-matching-context", action="store_true")
-    parser.add_argument("--frame-intervals-base", type=Path, help="Optional raw frame-interval file for the baseline tail and hitch rows")
-    parser.add_argument("--frame-intervals-candidate", type=Path, help="Optional raw frame-interval file for the candidate tail and hitch rows")
+    performance_compare.add_frame_interval_options(parser)
     parser.add_argument("--spreadsheet-safe", action="store_true",
                         help="opt-in tab prefix changes text cells; spreadsheet behavior varies and save/reopen not guaranteed")
     args = parser.parse_args(argv)
@@ -92,11 +91,7 @@ def main(argv=None):
         if (args.frame_intervals_base is None) != (args.frame_intervals_candidate is None):
             raise ValueError("--frame-intervals-base and --frame-intervals-candidate must be passed together")
         report = performance_compare.compare(baseline, candidate)
-        if args.frame_intervals_base is not None:
-            report["frame_intervals"] = performance_compare.compare_frame_intervals(
-                performance_compare.load_frame_intervals(args.frame_intervals_base),
-                performance_compare.load_frame_intervals(args.frame_intervals_candidate),
-            )
+        performance_compare.add_frame_intervals(report, args)
         if args.require_matching_context and report["configuration_differences"]:
             raise ValueError("recorded configuration differs: " + ", ".join(report["configuration_differences"]))
         output = render_csv(report, spreadsheet_safe=args.spreadsheet_safe)
