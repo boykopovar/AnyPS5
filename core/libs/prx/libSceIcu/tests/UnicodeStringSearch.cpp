@@ -1,4 +1,5 @@
 #include "prx/libSceIcu/UnicodeStringSearch.hpp"
+#include "prx/libSceIcu/include/LegacyExports.hpp"
 #include "prx/libSceIcu/tests/RecoveredSignatureChecks.hpp"
 #include "tests/GuardedBuffer.hpp"
 #include "unicode/unistr.h"
@@ -60,6 +61,17 @@ void Expected() {
 }
 
 void MatchesIcu() {
+    constexpr auto parse = _ZN6icu_6811ICU_Utility9parseCharERKNS_13UnicodeStringERiDs_nid_postfix;
+    constexpr auto number = _ZN6icu_6811ICU_Utility17parseAsciiIntegerERKNS_13UnicodeStringERi_nid_postfix;
+    constexpr auto unprintable = _ZN6icu_6811ICU_Utility13isUnprintableEi_nid_postfix;
+    const icu::UnicodeString rule(u"  :00123x");
+    std::int32_t pos = 0;
+    Require(!parse(Guest(rule), &pos, u';') && pos == 0);
+    Require(parse(Guest(rule), &pos, u':') && pos == 3);
+    Require(number(Guest(rule), &pos) == 123 && pos == 8);
+    Require(number(Guest(rule), &pos) == 0 && pos == 8);
+    Require(unprintable(31) && !unprintable(32));
+    Require(!unprintable(126) && unprintable(127));
     const std::vector<std::u16string> texts = {
         u"", u"a", u"aa", u"abab", u"ab\U0001f642ab\U0001f642", std::u16string{0xde42, u'a', 0xd83d},
         std::u16string{u'a', 0, u'b', 0}, std::u16string(40, u'a') + u"b", std::u16string(1100, u'b') + u"ab"};

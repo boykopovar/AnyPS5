@@ -10,9 +10,12 @@
 
 #include "prx/libSceIcu/UnicodeStringSearch.hpp"
 #include "prx/libSceIcu/GuestUnicodeString.hpp"
+#include "prx/libSceIcu/include/LegacyExports.hpp"
 #include "prx/libSceIcu/Utf16Search.hpp"
 #include <algorithm>
 #include <cstdint>
+#include "prx/libc/include/General.hpp"
+#include "util.h"
 
 namespace {
 
@@ -37,6 +40,32 @@ std::int32_t APS5_VABI _ZNK6icu_6813UnicodeString11lastIndexOfEi_nid_postfix(con
 std::int32_t APS5_VABI _ZNK6icu_6813UnicodeString11lastIndexOfEiii_nid_postfix(const Icu::UnicodeString* self, std::int32_t codePoint,
                                                                                std::int32_t start, std::int32_t length) {
     return Read(self, __func__).lastIndexOf(static_cast<UChar32>(codePoint), start, length);
+}
+
+std::int8_t APS5_VABI _ZN6icu_6811ICU_Utility13isUnprintableEi_nid_postfix(std::int32_t point) {
+    return icu::ICU_Utility::isUnprintable(point);
+}
+
+std::int8_t APS5_VABI _ZN6icu_6811ICU_Utility9parseCharERKNS_13UnicodeStringERiDs_nid_postfix(const void* input, std::int32_t* position, char16_t unit) {
+    icu::UnicodeString text;
+    Icu::ReadGuestUnicodeString_nid_no_patch(text, input, __func__);
+    std::int32_t start = 0;
+    if (!GuestCopyIn_nid_no_patch(&start, position, sizeof(start))) GuestFault_nid_no_patch(__func__);
+    auto cursor = start;
+    const auto result = icu::ICU_Utility::parseChar(text, cursor, unit);
+    if (cursor != start && !GuestCopyOut_nid_no_patch(position, &cursor, sizeof(cursor))) GuestFault_nid_no_patch(__func__);
+    return result;
+}
+
+std::int32_t APS5_VABI _ZN6icu_6811ICU_Utility17parseAsciiIntegerERKNS_13UnicodeStringERi_nid_postfix(const void* input, std::int32_t* position) {
+    icu::UnicodeString text;
+    Icu::ReadGuestUnicodeString_nid_no_patch(text, input, __func__);
+    std::int32_t start = 0;
+    if (!GuestCopyIn_nid_no_patch(&start, position, sizeof(start))) GuestFault_nid_no_patch(__func__);
+    auto cursor = start;
+    const auto result = icu::ICU_Utility::parseAsciiInteger(text, cursor);
+    if (cursor != start && !GuestCopyOut_nid_no_patch(position, &cursor, sizeof(cursor))) GuestFault_nid_no_patch(__func__);
+    return result;
 }
 
 std::int32_t APS5_VABI _ZNK6icu_6813UnicodeString11lastIndexOfEPKDsii_nid_postfix(const Icu::UnicodeString* self,
