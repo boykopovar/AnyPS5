@@ -15,6 +15,7 @@ struct MouseInputEvent {
     bool resetButtons = false;
     bool connectionChange = false;
     bool connected = true;
+    bool resetButtonsIfHeld = false;
 };
 
 namespace Mouse {

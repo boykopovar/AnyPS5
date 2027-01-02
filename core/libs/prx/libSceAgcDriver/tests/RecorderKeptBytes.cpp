@@ -323,6 +323,30 @@ void ForgottenOwnerLeavesTheBudget() {
     recorder.Sync();
 }
 
+void ParkedBatchFollowsItsOwners() {
+    mock = MockDevice{};
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    Recorder recorder(mockContext());
+    recorder.Keep(std::make_shared<int>(0));
+    recorder.Submit();
+    auto counted = std::make_shared<int>(1);
+    auto later = std::make_shared<int>(2);
+    recorder.Keep(counted);
+    recorder.KeepBytes(counted.get(), Budget);
+    recorder.Keep(later);
+    Recorder::FailNextSubmitsForTest(1);
+    bool threw = false;
+    try { recorder.Submit(); }
+    catch (const std::runtime_error&) { threw = true; }
+    Expect(threw && recorder.InFlightBatches() == 1 && recorder.InFlightKeptBytes() == Budget, "the discarded batch was not parked with its kept bytes");
+    recorder.CountRetainedBytes(later.get(), 64);
+    Expect(recorder.InFlightKeptBytes() == Budget + 64, "an owner charged after its batch was parked counts " + std::to_string(recorder.InFlightKeptBytes()) + " kept bytes in flight");
+    recorder.ForgetKeptBytes(counted.get());
+    Expect(recorder.InFlightKeptBytes() == 64, "an owner forgotten after its batch was parked leaves " + std::to_string(recorder.InFlightKeptBytes()) + " kept bytes in flight");
+    recorder.Sync();
+    Expect(recorder.InFlightKeptBytes() == 0, "the finish of a batch with a parked one left " + std::to_string(recorder.InFlightKeptBytes()) + " kept bytes in flight");
+}
+
 void ChargeFollowsRetainingBatches() {
     mock = MockDevice{};
     std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
@@ -375,6 +399,9 @@ public:
         auto& batch = Open();
         if (!inFlight.empty()) {
             bytes = std::max(bytes, std::exchange(inFlight.back().charges[owner], 0));
+            for (auto& parked : inFlight.back().parked) {
+                if (const auto charge = parked.charges.find(owner); charge != parked.charges.end()) bytes = std::max(bytes, std::exchange(charge->second, 0));
+            }
             batch.moved.emplace_back(owner, inFlight.back().serial);
         }
         raise(batch, owner, bytes);
@@ -416,9 +443,10 @@ public:
             const auto charge = open->charges.find(owner);
             if (charge == open->charges.end() || inFlight.empty() || inFlight.back().serial != serial) continue;
             const auto standby = inFlight.back().charges.find(owner);
-            if (standby == inFlight.back().charges.end() || standby->second != 0) continue;
-            standby->second = std::exchange(charge->second, 0);
+            if (standby == inFlight.back().charges.end()) continue;
+            standby->second = std::max(standby->second, std::exchange(charge->second, 0));
         }
+        if (!inFlight.empty()) inFlight.back().parked.push_back(std::move(*open));
         open.reset();
         check("discarded Submit", -1);
     }
@@ -441,9 +469,11 @@ private:
         std::set<int> retained;
         std::map<int, std::size_t> charges;
         std::vector<std::pair<int, std::uint64_t>> moved;
+        std::vector<Batch> parked;
         std::size_t Bytes() const {
             std::size_t bytes = 0;
             for (const auto& [owner, charge] : charges) bytes += charge;
+            for (const auto& batch : parked) bytes += batch.Bytes();
             return bytes;
         }
     };
@@ -461,7 +491,10 @@ private:
     template<typename Visit>
     void each(Visit&& visit) {
         if (open) visit(*open);
-        for (auto& batch : inFlight) visit(batch);
+        for (auto& batch : inFlight) {
+            visit(batch);
+            for (auto& parked : batch.parked) visit(parked);
+        }
     }
     void check(const char* step, int owner) {
         std::size_t submitted = 0;
@@ -550,6 +583,23 @@ void MovedChargesStayBalanced() {
         model.ExpectCounts(100, 0);
         model.Complete();
         model.Discard();
+        model.ExpectCounts(0, 0);
+    }
+    {
+        KeptBytesModel model("a charge of a parked batch that the next batch takes over");
+        model.Retain(1);
+        model.Submit();
+        model.Retain(0);
+        model.Keep(0, 100);
+        model.Keep(2, 7);
+        model.Discard();
+        model.ExpectCounts(0, 107);
+        model.Retain(0);
+        model.KeepWithOutstanding(0, 80);
+        model.ExpectCounts(100, 7);
+        model.Discard();
+        model.ExpectCounts(0, 107);
+        model.Complete();
         model.ExpectCounts(0, 0);
     }
 }
@@ -677,6 +727,7 @@ void FailedSubmission(VkResult endResult, VkResult submitResult, VkResult idleRe
     bool completed = false;
     bool earlierCompleted = false;
     bool earlierWrittenBack = false;
+    std::weak_ptr<int> released;
     {
         Recorder recorder(mockContext());
         recorder.Activate();
@@ -689,7 +740,7 @@ void FailedSubmission(VkResult endResult, VkResult submitResult, VkResult idleRe
             Expect(!mock.lostSubmissionPending, "kept resources were destroyed before the lost submission finished");
             delete object;
         });
-        std::weak_ptr<int> released = kept;
+        released = kept;
         if (budgetedKeep) {
             recorder.Keep(kept, Budget);
         } else {
@@ -699,7 +750,7 @@ void FailedSubmission(VkResult endResult, VkResult submitResult, VkResult idleRe
         kept.reset();
         recorder.NoteLabel(address + 8, std::span<const std::byte>(memory).first(4), 2, 0);
         recorder.NoteLabel(address + 16, std::span<const std::byte>(memory).first(Recorder::LabelTableBytes + 4), 3, 0);
-        recorder.AfterCompletions(address + 96, std::span<const std::byte>(memory).first(4), 4, 0, false);
+        recorder.AfterCompletions(address + 96, std::span<const std::byte>(memory).first(4), 4, 4, 0, false);
         recorder.OnComplete([&] { completed = true; });
         Expect(recorder.AfterRecordedWork([&] { completed = true; }), "the failed batch did not accept its completion");
         mock.endResult = endResult;
@@ -713,9 +764,9 @@ void FailedSubmission(VkResult endResult, VkResult submitResult, VkResult idleRe
             failed = std::string_view(error.what()).find(operation) != std::string_view::npos;
         }
         Expect(failed, "submission did not report its Vulkan failure");
-        Expect(released.expired() && !completed, "a failed batch retained objects or ran its completions");
-        Expect(!recorder.Recording() && recorder.Submissions() == 1 && recorder.InFlightBatches() == 1 && recorder.InFlightKeptBytes() == 17,
-            "the failed batch changed the earlier in-flight submission");
+        Expect(!released.expired() && !completed, "a failed batch released its objects before the earlier submission completed, or ran its completions");
+        Expect(!recorder.Recording() && recorder.Submissions() == 1 && recorder.InFlightBatches() == 1 && recorder.InFlightKeptBytes() == 17 + Budget,
+            "the failed batch changed the earlier in-flight submission, or its objects were not counted in flight on it");
         Expect(recorder.PendingLabels() == 1 && recorder.PendingLabelIn(address, 4), "a failed batch retained labels or removed the earlier batch's label");
         Expect(!recorder.PendingLabelIn(address + 8, 4) && !recorder.PendingLabelIn(address + 16, Recorder::LabelTableBytes + 4),
             "a failed batch retained a narrow or wide label");
@@ -728,13 +779,22 @@ void FailedSubmission(VkResult endResult, VkResult submitResult, VkResult idleRe
         Expect(mock.idleWaits == (submitResult == VK_ERROR_DEVICE_LOST ? 1u : 0u), "a failed submission did not settle device loss before releasing its resources");
         mock.lostSubmissionPending = false;
         mock.endResult = mock.submitResult = VK_SUCCESS;
-        recorder.Sync();
-        Expect(recorder.Idle() && !completed && earlierCompleted && earlierWrittenBack,
-            "sync ran the failed batch's completions or lost the earlier batch's completions");
+        const bool lost = submitResult == VK_ERROR_DEVICE_LOST;
+        bool lossReported = false;
+        try {
+            recorder.Sync();
+        } catch (const std::exception&) {
+            lossReported = true;
+        }
+        Expect(lossReported == lost, lost ? "sync after the device was lost did not report it" : "sync after a failed submission threw");
+        Expect(recorder.Idle() && !completed && earlierCompleted == !lost && earlierWrittenBack == !lost,
+            lost ? "sync after the device was lost ran a batch's completions" : "sync ran the failed batch's completions or lost the earlier batch's completions");
+        Expect(recorder.InFlightKeptBytes() == 0, "the failed batch's objects stayed counted in flight after the earlier batch's completion");
         Expect(Recorder::PendingCompletionLabels() == 0 && Recorder::PendingWriteBackCompletions() == 0,
             "sync left stale completion counts after submission failure");
     }
     Expect(mock.signaled.empty() && mock.allocatedCommands == mock.freedCommands, "a failed submission leaked its fence or command buffer");
+    Expect(released.expired(), "the failed batch's objects outlived its recorder");
 }
 
 }
@@ -775,6 +835,7 @@ int main() {
         RetentionAfterFailedSubmission();
         SubmittedWorkRunningFollowsTheLastBatch();
         ForgottenOwnerLeavesTheBudget();
+        ParkedBatchFollowsItsOwners();
         ChargeFollowsRetainingBatches();
         MovedChargesStayBalanced();
         MixedChargesStayBalanced();

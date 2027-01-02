@@ -714,6 +714,36 @@ class SymbolizeSamplesTests(unittest.TestCase):
         written = sorted(out.read_text(encoding="utf-8").splitlines())
         self.assertEqual(written, ["ntdll.dll+0x1;libSceAgcDriver.prx!AgcDriver_long_function_name 3", "ntdll.dll+0x1;libSceAgcDriver.prx!short 3"])
 
+    def test_since_writes_empty_output_when_no_samples_were_added(self):
+        earlier = self.root / "worker-early.collapsed.txt"
+        later = self.root / "worker-late.collapsed.txt"
+        for capture in (earlier, later):
+            capture.write_text("libSceAgcDriver.prx+0x1011 4\n", encoding="utf-8")
+        output = self.root / "window.collapsed.txt"
+        output.write_text("old!sample 99\n", encoding="utf-8")
+
+        lines, errors = self.run_main(later, "--since", earlier, "--libs", self.libs, "--out", output)
+
+        self.assertEqual(lines, ["0 samples"])
+        self.assertEqual(errors, "")
+        self.assertEqual(output.read_bytes(), b"")
+
+    def test_since_protects_a_referenced_module_when_no_samples_were_added(self):
+        module = self.libs / "module"
+        module.write_bytes(b"referenced input")
+        earlier = self.root / "worker-early.collapsed.txt"
+        later = self.root / "worker-late.collapsed.txt"
+        for capture in (earlier, later):
+            capture.write_text("module+0x1011 4\n", encoding="utf-8")
+
+        result = subprocess.run([sys.executable, symbolize_samples.__file__, str(later),
+                                 "--since", str(earlier), "--libs", str(self.libs), "--out", str(module)],
+                                capture_output=True, text=True)
+
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("symbolized output must be separate from module inputs", result.stderr)
+        self.assertEqual(module.read_bytes(), b"referenced input")
+
     def run_main(self, *arguments):
         printed = io.StringIO()
         errors = io.StringIO()
@@ -730,6 +760,42 @@ class SymbolizeSamplesTests(unittest.TestCase):
         inclusive = lines[lines.index("hottest by inclusive:") + 1:]
         self.assertIn("13 260.0%  libSceAgcDriver.prx!short", inclusive[0])
         self.assertIn("5 100.0%  libSceAgcDriver.prx!AgcDriver_long_function_name", inclusive[1])
+
+    def test_summary_rejects_mixed_unheaded_and_process_thread_addresses(self):
+        samples = self.root / "mixed-threads.txt"
+        samples.write_text("module.prx 0x1010 5 5\n"
+                           "thread 1 samples 10\n  module.prx 0x1010 10 10\n", encoding="utf-8")
+        command = [sys.executable, symbolize_samples.__file__, str(samples), "--libs", str(self.libs)]
+        for options in ([], ["--json"]):
+            with self.subTest(options=options):
+                result = subprocess.run(command + options, capture_output=True, text=True, timeout=5)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("mixes single-thread and process-thread address records", result.stderr)
+
+        samples.write_text("thread 1 samples 10\n  module.prx 0x1010 10 10\n", encoding="utf-8")
+        result = subprocess.run(command, capture_output=True, text=True, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("10 samples", result.stdout)
+        self.assertIn("100.0%", result.stdout)
+
+    def test_summary_rejects_mixed_unheaded_and_process_thread_addresses(self):
+        samples = self.root / "mixed-threads.txt"
+        samples.write_text("module.prx 0x1010 5 5\n"
+                           "thread 1 samples 10\n  module.prx 0x1010 10 10\n", encoding="utf-8")
+        command = [sys.executable, symbolize_samples.__file__, str(samples), "--libs", str(self.libs)]
+        for options in ([], ["--json"]):
+            with self.subTest(options=options):
+                result = subprocess.run(command + options, capture_output=True, text=True, timeout=5)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("mixes single-thread and process-thread address records", result.stderr)
+
+        samples.write_text("thread 1 samples 10\n  module.prx 0x1010 10 10\n", encoding="utf-8")
+        result = subprocess.run(command, capture_output=True, text=True, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("10 samples", result.stdout)
+        self.assertIn("100.0%", result.stdout)
 
     def test_address_file_rejects_nonhexadecimal_offsets(self):
         samples = self.root / "bad-address.txt"
@@ -1074,8 +1140,7 @@ class SymbolizeSamplesTests(unittest.TestCase):
 
         address = self.root / "unicode-address.txt"
         address.write_text(
-            "# 9 samples\n"
-            + header
+            header
             + "thread 7 samples 9\n"
             + f"  {unicode_name} 0x1011 4 9\n"
             + f"  {unicode_name} 0x1045 0 5\n",

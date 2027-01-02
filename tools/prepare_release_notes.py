@@ -61,7 +61,7 @@ def unique_release_object(pairs):
     return result
 
 
-def prepare_notes(source, body, full, check=False, *, marker=None, diagnostics=None):
+def prepare_notes(source, body, full, check=False, *, marker=None, diagnostics=None, trimming_summary=None):
     paths = (source, body, full)
     for index, first in enumerate(paths):
         for second in paths[index + 1:]:
@@ -80,7 +80,17 @@ def prepare_notes(source, body, full, check=False, *, marker=None, diagnostics=N
     if not isinstance(notes, str):
         raise ValueError("Generated release notes body must be a string")
     suffix = f"\n{marker}\n" if marker is not None else ""
-    body_text = release_body(notes, BODY_LIMIT - len(suffix)) + suffix
+    shortened = release_body(notes, BODY_LIMIT - len(suffix))
+    body_text = shortened + suffix
+    if trimming_summary is not None:
+        trimming_summary.clear()
+    if trimming_summary is not None and len(shortened) != len(notes):
+        trimming_summary.update({
+            "original_length": len(notes),
+            "final_length": len(body_text),
+            "removed_section_length": len(notes) - len(shortened),
+            "marker_cost": len(suffix),
+        })
     if len(body_text) > BODY_LIMIT:
         raise ValueError(f"Release notes body exceeds {BODY_LIMIT} characters after removing What's Changed")
     outputs = ((body, body_text.encode("utf-8")), (full, notes.encode("utf-8")))
@@ -183,12 +193,15 @@ def main(argv=None):
     parser.add_argument("--marker", help="append a workflow marker within the release body limit")
     parser.add_argument("--check", action="store_true", help="fail with status 1 when outputs differ; never create or modify files")
     parser.add_argument("--check-details", action="store_true", help="name each missing or stale output with --check")
+    parser.add_argument("--report-trimming", action="store_true", help="report release body size and removed section length when trimming occurs")
     args = parser.parse_args(argv)
     if args.check_details and not args.check:
         parser.error("--check-details requires --check")
     try:
         diagnostics = [] if args.check_details else None
-        matched = prepare_notes(args.input, args.body, args.full, args.check, marker=args.marker, diagnostics=diagnostics)
+        trimming_summary = {} if args.report_trimming else None
+        matched = prepare_notes(args.input, args.body, args.full, args.check, marker=args.marker,
+                                diagnostics=diagnostics, trimming_summary=trimming_summary)
         if args.check and not matched:
             if diagnostics:
                 for destination, reason in diagnostics:
@@ -196,6 +209,13 @@ def main(argv=None):
             else:
                 print("Release note outputs are missing or stale", file=sys.stderr)
             return 1
+        if trimming_summary:
+            print("Release note body trimmed: " + "; ".join((
+                f"original {trimming_summary['original_length']} characters",
+                f"final {trimming_summary['final_length']} characters",
+                f"removed section {trimming_summary['removed_section_length']} characters",
+                f"marker cost {trimming_summary['marker_cost']} characters",
+            )))
     except (OSError, ValueError) as error:
         parser.error(str(error))
     return 0

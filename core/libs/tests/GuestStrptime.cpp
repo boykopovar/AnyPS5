@@ -124,6 +124,43 @@ static void TestTwelveHourAmPm() {
     Require(tm.tm_hour == 12);
 }
 
+static void TestAmPmAfterTwentyFourHour() {
+    struct HourCase {
+        const char* input;
+        const char* format;
+        int hour;
+    };
+    constexpr HourCase cases[] = {
+        {"03:30 PM", "%H:%M %p", 15},
+        {"03:30 AM", "%H:%M %p", 3},
+        {"12:30 AM", "%H:%M %p", 0},
+        {"12:30 PM", "%H:%M %p", 12},
+        {"00:30 PM", "%H:%M %p", 12},
+        {"00:30 AM", "%H:%M %p", 0},
+        {"3:30pm", "%k:%M%p", 15},
+        {"03:30 PM", "%R %p", 15},
+        {"03:30:15 PM", "%T %p", 15},
+        {"PM 15:30", "%p %H:%M", 15},
+        {"03 PM 15", "%I %p %H", 15},
+        {"15 03 PM", "%H %I %p", 15},
+        {"15 03", "%H %I", 3},
+        {"03 15", "%I %H", 15},
+        {"15:30", "%H:%M", 15},
+    };
+    for (const HourCase& entry : cases) {
+        GuestTm tm{};
+        const char* rem = strptime_nid_postfix(entry.input, entry.format, &tm);
+        Require(rem != nullptr && *rem == '\0');
+        Require(tm.tm_hour == entry.hour);
+    }
+    for (const char* input : {"13:30 PM", "13:30 AM", "15:30 PM", "23:59 AM"}) {
+        GuestTm tm{};
+        tm.tm_hour = 7;
+        Require(strptime_nid_postfix(input, "%H:%M %p", &tm) == nullptr);
+        Require(tm.tm_hour == 7);
+    }
+}
+
 static void TestTwoDigitYearAndCentury() {
     GuestTm tm{};
     const char in1[] = "99-05-10";
@@ -216,6 +253,26 @@ static void TestCompoundFormats() {
     Require(tm.tm_min == 15);
 }
 
+static void TestLocalZoneNames() {
+    Require(setenv_nid_postfix("TZ", "EST5EDT", 1) == 0);
+    GuestTm tm{};
+    const char* rem = strptime_nid_postfix("2026-11-01 01:30 EDT", "%F %R %Z", &tm);
+    Require(rem != nullptr && *rem == '\0');
+    Require(tm.tm_hour == 1 && tm.tm_min == 30 && tm.tm_isdst == 1);
+
+    rem = strptime_nid_postfix("2026-11-01 01:30 EST", "%F %R %Z", &tm);
+    Require(rem != nullptr && *rem == '\0');
+    Require(tm.tm_hour == 1 && tm.tm_min == 30 && tm.tm_isdst == 0);
+
+    Require(setenv_nid_postfix("TZ", "PST8PDT", 1) == 0);
+    rem = strptime_nid_postfix("PDT", "%Z", &tm);
+    Require(rem != nullptr && *rem == '\0' && tm.tm_isdst == 1);
+
+    tm.tm_isdst = -1;
+    rem = strptime_nid_postfix("EST", "%Z", &tm);
+    Require(rem != nullptr && *rem == '\0' && tm.tm_isdst == -1);
+}
+
 static void TestTimezone() {
     Require(setenv_nid_postfix("TZ", "UTC-2", 1) == 0);
     tzset_nid_postfix();
@@ -276,6 +333,11 @@ static void TestWhitespaceAndRemainder() {
     Require(tm.tm_year == 126);
     Require(tm.tm_mon == 10);
     Require(tm.tm_mday == 23);
+
+    rem = strptime_nid_postfix("\t7 Mar 2025, 11:22", "%e %b %Y", &tm);
+    Require(rem != nullptr && std::strcmp(rem, ", 11:22") == 0);
+    Require(tm.tm_mday == 7 && tm.tm_mon == 2 && tm.tm_year == 125);
+    Require(strptime_nid_postfix("\t 7", "%e", &tm) == nullptr);
 }
 
 static void TestModifiersAndEscapes() {
@@ -591,6 +653,11 @@ static void TestEpochSeconds() {
         Require(tm.tm_wday == expected.tm_wday);
         Require(tm.tm_yday == expected.tm_yday);
         Require(tm.tm_isdst == expected.tm_isdst);
+
+        std::snprintf(input, sizeof(input), "%12lld,", static_cast<long long>(epoch));
+        GuestTm padded{};
+        Require(strptime_nid_postfix(input, "%s", &padded) == input + 12);
+        Require(std::memcmp(&padded, &expected, sizeof(padded)) == 0);
     }
 
     GuestTm tmOverride{};
@@ -662,14 +729,17 @@ static void TestEpochSeconds() {
     GuestTm tmBad{};
     Require(strptime_nid_postfix("99999999999999999999", "%s", &tmBad) == nullptr);
     Require(strptime_nid_postfix("abc", "%s", &tmBad) == nullptr);
+    Require(strptime_nid_postfix("  - 1", "%s", &tmBad) == nullptr);
 }
 
 int main() {
     TestIsoDateTime();
     TestMonthAndWeekdayNames();
     TestTwelveHourAmPm();
+    TestAmPmAfterTwentyFourHour();
     TestTwoDigitYearAndCentury();
     TestCompoundFormats();
+    TestLocalZoneNames();
     TestTimezone();
     TestWhitespaceAndRemainder();
     TestModifiersAndEscapes();

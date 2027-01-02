@@ -204,6 +204,17 @@ bool contiguousElements(const MemoryInfo& memory) {
     return memory.idxen && !GcnGuestShaders();
 }
 
+std::uint32_t boundWord3(SpirvValueEmitContext& context, const IrValue& handle, std::uint32_t word3, bool gpuDescriptor) {
+    auto& state = context.state;
+    if (!absentWord3Zero(state, gpuDescriptor)) return word3;
+    const auto bound = both(state, nonzero(state, context.Arg(handle, 2u)), Binary(state, spv::OpLogicalOr, TypeBool(state), nonzero(state, context.Arg(handle, 0u)), nonzero(state, field(state, context.Arg(handle, 1u), 0u, 16u))));
+    return Select(state, TypeU32(state), bound, word3, ConstantU32(state, 0u));
+}
+
+bool keepsType2Destination(const IrValue& instruction, const MemoryInfo& memory) {
+    return instruction.ArgumentCount() > 4u && !memory.ignoresPrevious && !GcnGuestShaders();
+}
+
 RuntimeDescriptor descriptor(SpirvValueEmitContext& context, const IrValue& instruction, std::uint32_t guard, bool preserveType2 = false) {
     auto& state = context.state;
     const auto* handle = instruction.Argument(0)->Resolve();
@@ -221,10 +232,7 @@ RuntimeDescriptor descriptor(SpirvValueEmitContext& context, const IrValue& inst
     auto word3 = cachedWord3 ? known(&RuntimeBufferFields::word3) : runtimeFormat ? context.Arg(*handle, 3u) : state.module.SpecializationConstant(TypeU32(state), first + 1u, 0u);
     if (runtimeFormat && !cachedWord3 && GcnGuestShaders()) word3 = gcnWord3(state, word1, word3);
     const auto u32 = TypeU32(state);
-    if (runtimeFormat && absentWord3Zero(state, memory.gpuDescriptor)) {
-        const auto bound = both(state, nonzero(state, context.Arg(*handle, 2u)), Binary(state, spv::OpLogicalOr, TypeBool(state), nonzero(state, context.Arg(*handle, 0u)), nonzero(state, field(state, context.Arg(*handle, 1u), 0u, 16u))));
-        word3 = Select(state, u32, bound, word3, ConstantU32(state, 0u));
-    }
+    if (runtimeFormat) word3 = boundWord3(context, *handle, word3, memory.gpuDescriptor);
     auto base = ConstantU32(state, 0u);
     if (memory.gpuDescriptor || BufferAccessOf(instruction.Opcode()) == BufferAccess::Atomic) {
         const auto u64 = TypeScalarU64(state);
@@ -923,7 +931,7 @@ std::uint32_t formatted(SpirvValueEmitContext& context, const IrValue& instructi
             }
         }
         addresses[component] = addressWithContext(context, instruction, resource, prepared, GetFormatComponentByteOffset(info, component), info.packedBitfield ? 4u : info.componentBits[component] / 8u, true);
-        inBounds = both(state, inBounds, Binary(state, spv::OpLogicalOr, TypeBool(state), Unary(state, spv::OpLogicalNot, TypeBool(state), required[component]), addresses[component].inBounds));
+        inBounds = both(state, inBounds, addresses[component].inBounds);
     }
     if (const auto alignment = std::min(info.byteSize, 4u); alignment > 1u) inBounds = both(state, inBounds, elementAligned(context, instruction, resource, addresses[0].relative, ConstantU32(state, alignment)));
     if (store) {
@@ -1190,7 +1198,7 @@ std::uint32_t genericFormattedLoad(SpirvValueEmitContext& context, const IrValue
             const auto u64 = TypeScalarU64(state);
             addresses[component].guest = Binary(state, spv::OpIAdd, u64, resource.base, Unary(state, spv::OpUConvert, u64, addresses[component].guest));
         }
-        inBounds = Select(state, boolean, required[component], both(state, inBounds, addresses[component].inBounds), inBounds);
+        inBounds = Select(state, boolean, active[component], both(state, inBounds, addresses[component].inBounds), inBounds);
     }
     inBounds = both(state, inBounds, elementAligned(context, instruction, resource, addresses[0].relative, genericAlignment(state, packed, bits)));
     const auto vector = TypeU32Vector(state, 4u);
@@ -1198,7 +1206,7 @@ std::uint32_t genericFormattedLoad(SpirvValueEmitContext& context, const IrValue
     const auto bitsVector = state.module.AllocateId();
     state.module.AddFunction(spv::OpCompositeConstruct, vector, bitsVector, bits[0], bits[1], bits[2], bits[3]);
     std::array<std::uint32_t, 4> wanted{};
-    for (std::uint32_t component = 0; component < 4u; ++component) wanted[component] = Select(state, u32, Select(state, boolean, required[component], inBounds, ConstantBool(state, false)), constant(1u), constant(0u));
+    for (std::uint32_t component = 0; component < 4u; ++component) wanted[component] = Select(state, u32, required[component], constant(1u), constant(0u));
     const auto wantedVector = state.module.AllocateId();
     state.module.AddFunction(spv::OpCompositeConstruct, vector, wantedVector, wanted[0], wanted[1], wanted[2], wanted[3]);
     std::vector<std::pair<SpirvFormatComponentType, std::uint32_t>> conversions;
@@ -1232,7 +1240,7 @@ std::uint32_t genericFormattedLoad(SpirvValueEmitContext& context, const IrValue
     state.module.AddFunction(spv::OpVectorExtractDynamic, u32, componentWanted, wantedVector, component);
     auto guest = addresses[0].guest;
     for (std::uint32_t index = 1u; index < 4u; ++index) guest = Select(state, addressType, equal(state, component, constant(index)), addresses[index].guest, guest);
-    const auto value = EmitValueOrZeroIfCondition(state, nonzero(state, componentWanted), [&] {
+    const auto value = EmitValueOrZeroIfCondition(state, both(state, nonzero(state, componentWanted), inBounds), [&] {
         const auto width = Select(state, u32, packed, constant(32u), componentBits);
         const auto dword = equal(state, width, constant(32u));
         const auto raw = memory.gpuDescriptor
@@ -1285,6 +1293,18 @@ std::uint32_t genericFormattedLoad(SpirvValueEmitContext& context, const IrValue
 std::uint32_t formatSwitch(SpirvValueEmitContext& context, const IrValue& instruction, const RuntimeDescriptor& resource, std::uint32_t components, bool store, std::uint32_t data);
 std::uint32_t formattedCall(SpirvValueEmitContext& context, const IrValue& instruction, const RuntimeDescriptor& resource, std::uint32_t components, bool store, std::uint32_t data);
 std::uint32_t formattedGpuCall(SpirvValueEmitContext& context, const IrValue& instruction, const RuntimeDescriptor& resource, std::uint32_t components, bool store, std::uint32_t data);
+std::uint32_t formattedGpuFunction(SpirvValueEmitContext& context, const IrValue& instruction, std::uint32_t components, bool store);
+
+void formattedLoadSelectorCheck(SpirvValueEmitContext& context, const IrValue& instruction, const RuntimeDescriptor& resource, std::uint32_t components) {
+    auto& state = context.state;
+    auto invalid = ConstantBool(state, false);
+    for (std::uint32_t component = 0; component < components; ++component) {
+        const auto selector = field(state, resource.word3, component * 3u, 3u);
+        const auto reserved = equal(state, selector, ConstantU32(state, 3u));
+        invalid = Binary(state, spv::OpLogicalOr, TypeBool(state), invalid, GcnGuestShaders() ? Binary(state, spv::OpLogicalOr, TypeBool(state), equal(state, selector, ConstantU32(state, 2u)), reserved) : reserved);
+    }
+    if (!faultCheckCovered(state, faultCheckKey(context, instruction, 9u + components), context.Arg(instruction, instruction.ArgumentCount() - 1u))) faultIf(context, instruction, invalid, resource.base, 0u, BdaAbi::FaultReason::InvalidDescriptor);
+}
 
 std::uint32_t formattedDispatch(SpirvValueEmitContext& context, const IrValue& instruction, const RuntimeDescriptor& resource, std::uint32_t components, bool store, std::uint32_t data) {
     auto& state = context.state;
@@ -1294,19 +1314,12 @@ std::uint32_t formattedDispatch(SpirvValueEmitContext& context, const IrValue& i
         if (info.type == SpirvFormatComponentType::Unknown) context.Fail(instruction, "typed buffer instruction has an invalid format");
         return formatted(context, instruction, resource, info, components, store, data);
     }
-    if (!store && memory.gpuDescriptor) {
-        auto invalid = ConstantBool(state, false);
-        for (std::uint32_t component = 0; component < components; ++component) {
-            const auto selector = field(state, resource.word3, component * 3u, 3u);
-            const auto reserved = equal(state, selector, ConstantU32(state, 3u));
-            invalid = Binary(state, spv::OpLogicalOr, TypeBool(state), invalid, GcnGuestShaders() ? Binary(state, spv::OpLogicalOr, TypeBool(state), equal(state, selector, ConstantU32(state, 2u)), reserved) : reserved);
-        }
-        if (!faultCheckCovered(state, faultCheckKey(context, instruction, 9u + components), context.Arg(instruction, instruction.ArgumentCount() - 1u))) faultIf(context, instruction, invalid, resource.base, 0u, BdaAbi::FaultReason::InvalidDescriptor);
-    }
+    if (!store && memory.gpuDescriptor) formattedLoadSelectorCheck(context, instruction, resource, components);
     const auto* word = instruction.Argument(0)->Resolve()->Argument(3)->Resolve();
     if (memory.gpuDescriptor && word->HasImmediate()) {
         const auto bits = (word->ImmediateU32() >> 12u) & 0x7fu;
         const auto format = static_cast<IrBufferFormat>(GcnGuestShaders() ? GcnBufferFormats()[bits] : bits);
+        if (!GcnGuestShaders() && bits == 0u) return store || components == 1u ? ConstantU32(state, 0u) : ConstantU32CompositeZero(state, components);
         if (format == IrBufferFormat::Invalid) context.Fail(instruction, "formatted buffer instruction has an invalid constant format");
         return formatted(context, instruction, resource, GetFormatInfo(format), components, store, data);
     }
@@ -1322,21 +1335,25 @@ std::uint32_t formatSwitch(SpirvValueEmitContext& context, const IrValue& instru
     if (!store) {
         const auto type = components == 1u ? TypeU32(state) : TypeU32Composite(state, components);
         const auto zero = components == 1u ? ConstantU32(state, 0u) : ConstantU32CompositeZero(state, components);
-        const auto unsupported = Binary(state, spv::OpLogicalOr, TypeBool(state), equal(state, format, ConstantU32(state, 0u)), Binary(state, spv::OpUGreaterThan, TypeBool(state), format, ConstantU32(state, count)));
+        const auto above = Binary(state, spv::OpUGreaterThan, TypeBool(state), format, ConstantU32(state, count));
+        const auto unsupported = Binary(state, spv::OpLogicalOr, TypeBool(state), equal(state, format, ConstantU32(state, 0u)), above);
+        const auto faults = GcnGuestShaders() ? unsupported : above;
         const auto result = EmitValueIfElse(state, unsupported, type, [&] {
-            if (memory.gpuDescriptor) RecordBdaFault(state, resource.base, ConstantU32(state, 0u), BdaInstructionPc(state, instruction), BdaAbi::FaultReason::InvalidDescriptor);
+            if (memory.gpuDescriptor) EmitIfCondition(state, faults, [&] { RecordBdaFault(state, resource.base, ConstantU32(state, 0u), BdaInstructionPc(state, instruction), BdaAbi::FaultReason::InvalidDescriptor); });
             return zero;
         }, [&] { return genericFormattedLoad(context, instruction, resource, components, format, count); });
-        if (memory.gpuDescriptor) StopBdaInvocationIf(state, unsupported);
+        if (memory.gpuDescriptor) StopBdaInvocationIf(state, faults);
         return result;
     }
     if (memory.gpuDescriptor) {
-        const auto unsupported = Binary(state, spv::OpLogicalOr, TypeBool(state), equal(state, format, ConstantU32(state, 0u)), Binary(state, spv::OpUGreaterThan, TypeBool(state), format, ConstantU32(state, count)));
+        const auto above = Binary(state, spv::OpUGreaterThan, TypeBool(state), format, ConstantU32(state, count));
+        const auto unsupported = Binary(state, spv::OpLogicalOr, TypeBool(state), equal(state, format, ConstantU32(state, 0u)), above);
+        const auto faults = GcnGuestShaders() ? unsupported : above;
         const auto result = EmitValueIfElse(state, unsupported, TypeU32(state), [&] {
-            RecordBdaFault(state, resource.base, ConstantU32(state, 0u), BdaInstructionPc(state, instruction), BdaAbi::FaultReason::InvalidDescriptor);
+            EmitIfCondition(state, faults, [&] { RecordBdaFault(state, resource.base, ConstantU32(state, 0u), BdaInstructionPc(state, instruction), BdaAbi::FaultReason::InvalidDescriptor); });
             return ConstantU32(state, 0u);
         }, [&] { return genericFormattedStore(context, instruction, resource, components, format, count, data); });
-        StopBdaInvocationIf(state, unsupported);
+        StopBdaInvocationIf(state, faults);
         return result;
     }
     const auto merge = state.module.AllocateId();
@@ -1485,7 +1502,7 @@ std::uint32_t reservedOwnChannel(SpirvEmitterState& state, std::uint32_t word3, 
     return both(state, nonzero(state, known), reserved);
 }
 
-std::uint32_t formattedGpuCall(SpirvValueEmitContext& context, const IrValue& instruction, const RuntimeDescriptor& resource, std::uint32_t components, bool store, std::uint32_t data) {
+std::uint32_t formattedGpuFunction(SpirvValueEmitContext& context, const IrValue& instruction, std::uint32_t components, bool store) {
     auto& state = context.state;
     const auto& memory = context.Memory(instruction);
     const auto u32 = TypeU32(state);
@@ -1555,8 +1572,20 @@ std::uint32_t formattedGpuCall(SpirvValueEmitContext& context, const IrValue& in
         state.module.AddFunction(spv::OpFunctionEnd);
         function = state.formattedGpuBufferFunctions.emplace(key, id).first;
     }
+    return function->second;
+}
+
+std::uint32_t formattedGpuCall(SpirvValueEmitContext& context, const IrValue& instruction, const RuntimeDescriptor& resource, std::uint32_t components, bool store, std::uint32_t data) {
+    auto& state = context.state;
+    const auto& memory = context.Memory(instruction);
+    const auto u32 = TypeU32(state);
+    const auto boolean = TypeBool(state);
+    const bool reportsFault = state.bdaStopsInvocations || state.bdaFaultMasksWrites;
+    const auto valueType = components == 1u ? u32 : TypeU32Composite(state, components);
+    const auto resultType = reportsFault ? (store ? u32 : state.module.Type(spv::OpTypeStruct, valueType, u32)) : (store ? state.module.Type(spv::OpTypeVoid) : valueType);
+    const auto functionId = formattedGpuFunction(context, instruction, components, store);
     const auto offset = Binary(state, spv::OpIAdd, u32, context.Arg(instruction, 2u), ConstantU32(state, memory.offset));
-    std::vector<std::uint32_t> call{spv::OpFunctionCall, resultType, state.module.AllocateId(), function->second, resource.base, resource.records, resource.stride, resource.word3, resource.swizzle, resource.index, resource.valid, offset, context.Arg(instruction, 3u), BdaInstructionPc(state, instruction)};
+    std::vector<std::uint32_t> call{spv::OpFunctionCall, resultType, state.module.AllocateId(), functionId, resource.base, resource.records, resource.stride, resource.word3, resource.swizzle, resource.index, resource.valid, offset, context.Arg(instruction, 3u), BdaInstructionPc(state, instruction)};
     if (store) call.push_back(data);
     state.module.AddFunction(call);
     const auto result = call[2];
@@ -1571,6 +1600,329 @@ std::uint32_t formattedGpuCall(SpirvValueEmitContext& context, const IrValue& in
     const auto value = state.module.AllocateId();
     state.module.AddFunction(spv::OpCompositeExtract, valueType, value, result, 0u);
     return value;
+}
+
+bool formattedLoopGroupable(SpirvValueEmitContext& context, const IrValue& instruction) {
+    const auto& memory = context.Memory(instruction);
+    if (!memory.formatted || memory.typed || !memory.gpuDescriptor) return false;
+    const auto* handle = instruction.Argument(0)->Resolve();
+    if (handle->Opcode() != IrOpcode::GetBufferResource || handle->ArgumentCount() != 4u) return false;
+    return !handle->Argument(3)->Resolve()->HasImmediate();
+}
+
+bool writesMemoryOpcode(IrOpcode opcode) {
+    const auto buffer = BufferAccessOf(opcode);
+    const auto shared = SharedAccessOf(opcode);
+    const auto address = AddressOpcodeInfoOf(opcode).access;
+    const auto image = ImageOpcodeInfoOf(opcode).access;
+    return buffer == BufferAccess::Write || buffer == BufferAccess::Atomic || (shared != SharedAccess::None && shared != SharedAccess::Read) || address == AddressAccess::Write || address == AddressAccess::Atomic ||
+        image == ImageAccess::Write || image == ImageAccess::Atomic || opcode == IrOpcode::Barrier || opcode == IrOpcode::StoreVectorWindow || opcode == IrOpcode::StoreSplitState;
+}
+
+std::vector<const IrValue*> formattedLoopMembers(SpirvValueEmitContext& context, const IrValue& instruction, bool (*groupable)(SpirvValueEmitContext&, const IrValue&) = formattedLoopGroupable) {
+    auto& state = context.state;
+    std::vector<const IrValue*> members{&instruction};
+    const IrBlock* block = instruction.Parent();
+    if (block == nullptr || state.laneCount != 1u) return members;
+    const auto& instructions = block->Instructions();
+    std::unordered_map<const IrValue*, std::size_t> position;
+    std::size_t at = 0;
+    for (const IrValue* value : instructions) position[value] = at++;
+    const auto head = position.find(&instruction);
+    if (head == position.end()) return members;
+    const auto available = [&](const IrValue* value) {
+        if (value == nullptr) return false;
+        value = value->Resolve();
+        if (value->HasImmediate() || value->Parent() != block) return true;
+        const auto found = position.find(value);
+        return found != position.end() && found->second < head->second;
+    };
+    const auto& memory = context.Memory(instruction);
+    auto next = std::find(instructions.begin(), instructions.end(), &instruction);
+    for (++next; next != instructions.end() && members.size() < 8u; ++next) {
+        const IrValue* other = *next;
+        if (writesMemoryOpcode(other->Opcode())) break;
+        if (other->Opcode() != instruction.Opcode() || state.formattedLoopLoads.contains(other) || !groupable(context, *other)) continue;
+        const auto& otherMemory = context.Memory(*other);
+        if (otherMemory.d16 != memory.d16 || otherMemory.coherent != memory.coherent || otherMemory.kind != memory.kind || otherMemory.idxen != memory.idxen) continue;
+        bool ready = true;
+        for (std::size_t index = 1; index < other->ArgumentCount() && ready; ++index) ready = index == 4u || available(other->Argument(index));
+        const auto* handle = other->Argument(0)->Resolve();
+        for (std::size_t index = 0; index < handle->ArgumentCount() && ready; ++index) ready = available(handle->Argument(index));
+        if (ready) members.push_back(other);
+    }
+    return members;
+}
+
+std::uint32_t formattedLoopGroup(SpirvValueEmitContext& context, const std::vector<const IrValue*>& members, std::uint32_t components) {
+    auto& state = context.state;
+    const auto u32 = TypeU32(state);
+    const auto u64 = TypeScalarU64(state);
+    const auto boolean = TypeBool(state);
+    const bool reportsFault = state.bdaStopsInvocations || state.bdaFaultMasksWrites;
+    const auto valueType = components == 1u ? u32 : TypeU32Composite(state, components);
+    const auto resultType = reportsFault ? state.module.Type(spv::OpTypeStruct, valueType, u32) : valueType;
+    const auto zero = components == 1u ? ConstantU32(state, 0u) : ConstantU32CompositeZero(state, components);
+    const auto function = formattedGpuFunction(context, *members.front(), components, false);
+    const std::array<std::uint32_t, 11> fieldTypes{u64, u32, u32, u32, boolean, u32, boolean, u32, u32, u32, boolean};
+    const auto packType = state.module.Type(spv::OpTypeStruct, fieldTypes[0], fieldTypes[1], fieldTypes[2], fieldTypes[3], fieldTypes[4], fieldTypes[5], fieldTypes[6], fieldTypes[7], fieldTypes[8], fieldTypes[9], fieldTypes[10]);
+    const auto noPack = state.module.Constant(spv::OpConstantNull, packType);
+    const auto count = static_cast<std::uint32_t>(members.size());
+    const auto selectValue = [&](std::uint32_t condition, std::uint32_t whenTrue, std::uint32_t whenFalse) {
+        if (components == 1u) return Select(state, u32, condition, whenTrue, whenFalse);
+        std::array<std::uint32_t, 4> parts{};
+        for (std::uint32_t component = 0; component < components; ++component) {
+            const auto left = state.module.AllocateId();
+            state.module.AddFunction(spv::OpCompositeExtract, u32, left, whenTrue, component);
+            const auto right = state.module.AllocateId();
+            state.module.AddFunction(spv::OpCompositeExtract, u32, right, whenFalse, component);
+            parts[component] = Select(state, u32, condition, left, right);
+        }
+        return composite(state, components, parts);
+    };
+    const auto entry = state.currentLabel;
+    const auto header = state.module.AllocateId();
+    const auto body = state.module.AllocateId();
+    const auto continuation = state.module.AllocateId();
+    const auto merge = state.module.AllocateId();
+    const auto index = state.module.AllocateId();
+    const auto nextIndex = state.module.AllocateId();
+    std::vector<std::uint32_t> gathered(count), nextGathered(count);
+    for (std::uint32_t item = 0; item < count; ++item) {
+        gathered[item] = state.module.AllocateId();
+        nextGathered[item] = state.module.AllocateId();
+    }
+    state.module.AddFunction(spv::OpBranch, header);
+    EmitLabel(state, header);
+    state.module.AddFunction(spv::OpPhi, u32, index, ConstantU32(state, 0u), entry, nextIndex, continuation);
+    for (std::uint32_t item = 0; item < count; ++item) state.module.AddFunction(spv::OpPhi, valueType, gathered[item], zero, entry, nextGathered[item], continuation);
+    const auto more = Binary(state, spv::OpULessThan, boolean, index, ConstantU32(state, count));
+    state.module.AddFunction(spv::OpLoopMerge, merge, continuation, spv::LoopControlDontUnrollMask);
+    state.module.AddFunction(spv::OpBranchConditional, more, body, merge);
+    EmitLabel(state, body);
+    std::vector<std::uint32_t> isItem(count), packs(count);
+    for (std::uint32_t item = 0; item < count; ++item) {
+        const auto& member = *members[item];
+        isItem[item] = equal(state, index, ConstantU32(state, item));
+        packs[item] = EmitValueOrDefaultIfCondition(state, isItem[item], packType, noPack, [&] {
+            const auto active = context.Arg(member, member.ArgumentCount() - 1u);
+            return EmitValueOrDefaultIfCondition(state, active, packType, noPack, [&] {
+                const auto resource = descriptor(context, member, active, keepsType2Destination(member, context.Memory(member)));
+                EmitIfCondition(state, resource.valid, [&] { formattedLoadSelectorCheck(context, member, resource, components); });
+                const auto offset = Binary(state, spv::OpIAdd, u32, context.Arg(member, 2u), ConstantU32(state, context.Memory(member).offset));
+                const auto pack = state.module.AllocateId();
+                std::vector<std::uint32_t> words{spv::OpCompositeConstruct, packType, pack, resource.base, resource.records, resource.stride, resource.word3, resource.swizzle, resource.index, resource.valid, offset, context.Arg(member, 3u), BdaInstructionPc(state, member), resource.valid};
+                state.module.AddFunction(std::span<const std::uint32_t>(words));
+                return pack;
+            });
+        });
+    }
+    std::array<std::uint32_t, 11> arguments{};
+    for (std::uint32_t field = 0; field < 11u; ++field) {
+        std::vector<std::uint32_t> values(count);
+        for (std::uint32_t item = 0; item < count; ++item) {
+            values[item] = state.module.AllocateId();
+            state.module.AddFunction(spv::OpCompositeExtract, fieldTypes[field], values[item], packs[item], field);
+        }
+        auto picked = values[count - 1u];
+        for (std::uint32_t item = count - 1u; item-- > 0u;) picked = Select(state, fieldTypes[field], isItem[item], values[item], picked);
+        arguments[field] = picked;
+    }
+    const auto value = EmitValueOrDefaultIfCondition(state, arguments[10], valueType, zero, [&] {
+        const auto result = state.module.AllocateId();
+        std::vector<std::uint32_t> call{spv::OpFunctionCall, resultType, result, function};
+        call.insert(call.end(), arguments.begin(), arguments.begin() + 10);
+        state.module.AddFunction(std::span<const std::uint32_t>(call));
+        if (!reportsFault) return result;
+        const auto stopped = state.module.AllocateId();
+        state.module.AddFunction(spv::OpCompositeExtract, u32, stopped, result, 1u);
+        StopBdaInvocationIf(state, Binary(state, spv::OpINotEqual, boolean, stopped, ConstantU32(state, 0u)));
+        const auto loaded = state.module.AllocateId();
+        state.module.AddFunction(spv::OpCompositeExtract, valueType, loaded, result, 0u);
+        return loaded;
+    });
+    for (std::uint32_t item = 0; item < count; ++item) state.module.AddFunction(spv::OpCopyObject, valueType, nextGathered[item], selectValue(isItem[item], value, gathered[item]));
+    state.module.AddFunction(spv::OpBranch, continuation);
+    EmitLabel(state, continuation);
+    state.module.AddFunction(spv::OpIAdd, u32, nextIndex, index, ConstantU32(state, 1u));
+    state.module.AddFunction(spv::OpBranch, header);
+    EmitLabel(state, merge);
+    for (std::uint32_t item = 1; item < count; ++item) state.formattedLoopLoads[members[item]] = gathered[item];
+    return gathered[0];
+}
+
+std::uint32_t groupedLoadValue(SpirvValueEmitContext& context, const IrValue& instruction, std::uint32_t value, std::uint32_t components) {
+    auto& state = context.state;
+    const auto& memory = context.Memory(instruction);
+    if (!keepsType2Destination(instruction, memory)) return value;
+    const auto u32 = TypeU32(state);
+    const auto* handle = instruction.Argument(0)->Resolve();
+    const auto* cached = cachedFields(context, handle);
+    const auto word3 = boundWord3(context, *handle, cached != nullptr && cached->word3 != 0u ? cached->word3 : context.Arg(*handle, 3u), memory.gpuDescriptor);
+    const auto discarded = both(state, context.Arg(instruction, instruction.ArgumentCount() - 1u), equal(state, field(state, word3, 30u, 2u), ConstantU32(state, 2u)));
+    const auto previous = context.Arg(instruction, 4u);
+    if (components == 1u) return Select(state, u32, discarded, previous, value);
+    std::array<std::uint32_t, 4> values{};
+    for (std::uint32_t component = 0; component < components; ++component) {
+        const auto kept = state.module.AllocateId();
+        state.module.AddFunction(spv::OpCompositeExtract, u32, kept, previous, component);
+        const auto loaded = state.module.AllocateId();
+        state.module.AddFunction(spv::OpCompositeExtract, u32, loaded, value, component);
+        values[component] = Select(state, u32, discarded, kept, loaded);
+    }
+    return composite(state, components, values);
+}
+
+bool bufferLoopGroupable(SpirvValueEmitContext& context, const IrValue& instruction) {
+    const auto& memory = context.Memory(instruction);
+    const auto opcode = instruction.Opcode();
+    if (opcode != IrOpcode::LoadBufferU32 && opcode != IrOpcode::LoadBufferU32x2 && opcode != IrOpcode::LoadBufferU32x3 && opcode != IrOpcode::LoadBufferU32x4) return false;
+    if (memory.formatted || !memory.gpuDescriptor || memory.dataBits != 32u || BdaByteReadsForced() || context.state.bdaProbeFunction == 0) return false;
+    if (opcode == IrOpcode::LoadBufferU32 && memory.coherent) return false;
+    const auto* handle = instruction.Argument(0)->Resolve();
+    return handle->Opcode() == IrOpcode::GetBufferResource && handle->ArgumentCount() == 4u;
+}
+
+std::uint32_t bufferLoopGroup(SpirvValueEmitContext& context, const std::vector<const IrValue*>& members, std::uint32_t components) {
+    auto& state = context.state;
+    const auto u32 = TypeU32(state);
+    const auto u64 = TypeScalarU64(state);
+    const auto boolean = TypeBool(state);
+    const auto vector = TypeU32Vector(state, 4);
+    const auto count = static_cast<std::uint32_t>(members.size());
+    std::vector<std::uint32_t> fieldTypes{boolean};
+    for (std::uint32_t component = 0; component < components; ++component) fieldTypes.push_back(u64);
+    for (std::uint32_t component = 0; component < components; ++component) fieldTypes.push_back(boolean);
+    const auto packType = [&] {
+        switch (components) {
+            case 1u: return state.module.Type(spv::OpTypeStruct, fieldTypes[0], fieldTypes[1], fieldTypes[2]);
+            case 2u: return state.module.Type(spv::OpTypeStruct, fieldTypes[0], fieldTypes[1], fieldTypes[2], fieldTypes[3], fieldTypes[4]);
+            case 3u: return state.module.Type(spv::OpTypeStruct, fieldTypes[0], fieldTypes[1], fieldTypes[2], fieldTypes[3], fieldTypes[4], fieldTypes[5], fieldTypes[6]);
+            default: return state.module.Type(spv::OpTypeStruct, fieldTypes[0], fieldTypes[1], fieldTypes[2], fieldTypes[3], fieldTypes[4], fieldTypes[5], fieldTypes[6], fieldTypes[7], fieldTypes[8]);
+        }
+    }();
+    const auto noPack = state.module.Constant(spv::OpConstantNull, packType);
+    struct Prepared {
+        std::uint32_t contiguous;
+        std::array<std::uint32_t, 4> guest{};
+        std::array<std::uint32_t, 4> inBounds{};
+    };
+    std::vector<Prepared> prepared(count);
+    for (std::uint32_t item = 0; item < count; ++item) {
+        const auto& member = *members[item];
+        const auto active = context.Arg(member, member.ArgumentCount() - 1u);
+        const auto pack = EmitValueOrDefaultIfCondition(state, active, packType, noPack, [&] {
+            const auto resource = descriptor(context, member, active, keepsType2Destination(member, context.Memory(member)));
+            const auto addressContext = prepareAddressContext(context, member, resource);
+            std::array<RuntimeAddress, 4> spanAddresses{};
+            for (std::uint32_t component = 0; component < components; ++component) spanAddresses[component] = addressWithContext(context, member, resource, addressContext, component * 4u, 4u, true);
+            auto contiguous = spanAddresses[0].inBounds;
+            for (std::uint32_t component = 1; component < components; ++component) {
+                const auto next = Binary(state, spv::OpIAdd, u64, spanAddresses[0].guest, BdaConstant(state, component * 4u));
+                contiguous = both(state, contiguous, both(state, spanAddresses[component].inBounds, equal(state, spanAddresses[component].guest, next)));
+            }
+            std::vector<std::uint32_t> words{spv::OpCompositeConstruct, packType, state.module.AllocateId(), contiguous};
+            for (std::uint32_t component = 0; component < components; ++component) words.push_back(spanAddresses[component].guest);
+            for (std::uint32_t component = 0; component < components; ++component) words.push_back(spanAddresses[component].inBounds);
+            state.module.AddFunction(std::span<const std::uint32_t>(words));
+            return words[2];
+        });
+        const auto extract = [&](std::uint32_t type, std::uint32_t field) {
+            const auto value = state.module.AllocateId();
+            state.module.AddFunction(spv::OpCompositeExtract, type, value, pack, field);
+            return value;
+        };
+        prepared[item].contiguous = extract(boolean, 0u);
+        for (std::uint32_t component = 0; component < components; ++component) {
+            prepared[item].guest[component] = extract(u64, 1u + component);
+            prepared[item].inBounds[component] = extract(boolean, 1u + components + component);
+        }
+    }
+    const auto zero = ConstantU32(state, 0u);
+    const auto entry = state.currentLabel;
+    const auto header = state.module.AllocateId();
+    const auto body = state.module.AllocateId();
+    const auto continuation = state.module.AllocateId();
+    const auto merge = state.module.AllocateId();
+    const auto index = state.module.AllocateId();
+    const auto nextIndex = state.module.AllocateId();
+    const auto slots = count * components;
+    std::vector<std::uint32_t> gathered(slots), nextGathered(slots);
+    for (std::uint32_t slot = 0; slot < slots; ++slot) {
+        gathered[slot] = state.module.AllocateId();
+        nextGathered[slot] = state.module.AllocateId();
+    }
+    state.module.AddFunction(spv::OpBranch, header);
+    EmitLabel(state, header);
+    state.module.AddFunction(spv::OpPhi, u32, index, zero, entry, nextIndex, continuation);
+    for (std::uint32_t slot = 0; slot < slots; ++slot) state.module.AddFunction(spv::OpPhi, u32, gathered[slot], zero, entry, nextGathered[slot], continuation);
+    const auto more = Binary(state, spv::OpULessThan, boolean, index, ConstantU32(state, slots));
+    state.module.AddFunction(spv::OpLoopMerge, merge, continuation, spv::LoopControlDontUnrollMask);
+    state.module.AddFunction(spv::OpBranchConditional, more, body, merge);
+    EmitLabel(state, body);
+    const auto itemIndex = Binary(state, spv::OpUDiv, u32, index, ConstantU32(state, components));
+    const auto componentIndex = Binary(state, spv::OpUMod, u32, index, ConstantU32(state, components));
+    std::vector<std::uint32_t> isItem(count);
+    std::array<std::uint32_t, 4> isComponent{};
+    for (std::uint32_t item = 0; item < count; ++item) isItem[item] = equal(state, itemIndex, ConstantU32(state, item));
+    for (std::uint32_t component = 0; component < components; ++component) isComponent[component] = equal(state, componentIndex, ConstantU32(state, component));
+    const auto pick = [&](std::uint32_t type, auto&& valueOf) {
+        auto value = valueOf(count - 1u);
+        for (std::uint32_t item = count - 1u; item-- > 0u;) value = Select(state, type, isItem[item], valueOf(item), value);
+        return value;
+    };
+    const auto contiguous = pick(boolean, [&](std::uint32_t item) { return prepared[item].contiguous; });
+    auto guest = pick(u64, [&](std::uint32_t item) {
+        auto value = prepared[item].guest[components - 1u];
+        for (std::uint32_t component = components - 1u; component-- > 0u;) value = Select(state, u64, isComponent[component], prepared[item].guest[component], value);
+        return value;
+    });
+    auto inBounds = pick(boolean, [&](std::uint32_t item) {
+        auto value = prepared[item].inBounds[components - 1u];
+        for (std::uint32_t component = components - 1u; component-- > 0u;) value = Select(state, boolean, isComponent[component], prepared[item].inBounds[component], value);
+        return value;
+    });
+    const auto first = pick(u64, [&](std::uint32_t item) { return prepared[item].guest[0]; });
+    guest = Select(state, u64, contiguous, first, guest);
+    inBounds = Select(state, boolean, contiguous, isComponent[0], inBounds);
+    const auto used = Select(state, u32, contiguous, ConstantU32(state, (1u << components) - 1u), ConstantU32(state, 1u));
+    const auto pc = pick(u32, [&](std::uint32_t item) { return BdaInstructionPc(state, *members[item]); });
+    const auto read = EmitValueOrDefaultIfCondition(state, inBounds, vector, ConstantU32CompositeZero(state, 4u), [&] {
+        const auto savedPc = std::exchange(state.bdaPcOverride, pc);
+        const auto values = EmitBdaSpanRead(context, *members.front(), guest, used);
+        state.bdaPcOverride = savedPc;
+        const auto quad = state.module.AllocateId();
+        state.module.AddFunction(spv::OpCompositeConstruct, vector, quad, values[0], values[1], values[2], values[3]);
+        return quad;
+    });
+    std::array<std::uint32_t, 4> values{};
+    for (std::uint32_t dword = 0; dword < 4u; ++dword) {
+        values[dword] = state.module.AllocateId();
+        state.module.AddFunction(spv::OpCompositeExtract, u32, values[dword], read, dword);
+    }
+    for (std::uint32_t item = 0; item < count; ++item) {
+        for (std::uint32_t component = 0; component < components; ++component) {
+            const auto slot = item * components + component;
+            const auto fromContiguous = Select(state, u32, isComponent[0], values[component], gathered[slot]);
+            const auto fromSingle = Select(state, u32, isComponent[component], values[0], gathered[slot]);
+            const auto updated = Select(state, u32, contiguous, fromContiguous, fromSingle);
+            state.module.AddFunction(spv::OpCopyObject, u32, nextGathered[slot], Select(state, u32, isItem[item], updated, gathered[slot]));
+        }
+    }
+    state.module.AddFunction(spv::OpBranch, continuation);
+    EmitLabel(state, continuation);
+    state.module.AddFunction(spv::OpIAdd, u32, nextIndex, index, ConstantU32(state, 1u));
+    state.module.AddFunction(spv::OpBranch, header);
+    EmitLabel(state, merge);
+    std::uint32_t headValue = 0;
+    for (std::uint32_t item = 0; item < count; ++item) {
+        std::array<std::uint32_t, 4> parts{};
+        for (std::uint32_t component = 0; component < components; ++component) parts[component] = gathered[item * components + component];
+        const auto value = composite(state, components, parts);
+        if (item == 0u) headValue = value;
+        else state.formattedLoopLoads[members[item]] = value;
+    }
+    return headValue;
 }
 
 struct CoherentPair {
@@ -1657,10 +2009,19 @@ void PlanFaultCheckDominators(SpirvEmitterState& state, const IrProgram& program
 std::uint32_t EmitRuntimeBufferLoad(SpirvValueEmitContext& context, const IrValue& instruction, std::uint32_t components) {
     auto& state = context.state;
     const auto& memory = context.Memory(instruction);
+    if (const auto grouped = state.formattedLoopLoads.find(&instruction); grouped != state.formattedLoopLoads.end()) return groupedLoadValue(context, instruction, grouped->second, components);
+    if (state.sharesReadSites && formattedLoopGroupable(context, instruction)) {
+        const auto members = formattedLoopMembers(context, instruction);
+        if (members.size() >= 2u) return groupedLoadValue(context, instruction, formattedLoopGroup(context, members, components), components);
+    }
+    if (state.sharesReadSites && bufferLoopGroupable(context, instruction)) {
+        const auto members = formattedLoopMembers(context, instruction, bufferLoopGroupable);
+        if (members.size() >= 2u) return groupedLoadValue(context, instruction, bufferLoopGroup(context, members, components), components);
+    }
     const auto type = components == 1u ? TypeU32(state) : TypeU32Composite(state, components);
     const auto zero = components == 1u ? ConstantU32(state, 0u) : ConstantU32CompositeZero(state, components);
-    const std::uint32_t previous = instruction.ArgumentCount() > 4u ? context.Arg(instruction, 4u) : 0u;
-    const bool preserveType2 = previous != 0u && !memory.lds && !GcnGuestShaders();
+    const bool preserveType2 = keepsType2Destination(instruction, memory);
+    const std::uint32_t previous = preserveType2 ? context.Arg(instruction, 4u) : 0u;
     return EmitValueOrDefaultIfCondition(state, context.Arg(instruction, instruction.ArgumentCount() - 1u), type, zero, [&] {
         const auto resource = descriptor(context, instruction, context.Arg(instruction, instruction.ArgumentCount() - 1u), preserveType2);
         const auto read = [&]() -> std::uint32_t {
@@ -1686,6 +2047,67 @@ std::uint32_t EmitRuntimeBufferLoad(SpirvValueEmitContext& context, const IrValu
                 for (std::uint32_t component = 1; component < components; ++component) {
                     const auto next = Binary(state, spv::OpIAdd, TypeScalarU64(state), spanAddresses[0].guest, BdaConstant(state, component * 4u));
                     contiguous = both(state, contiguous, both(state, spanAddresses[component].inBounds, equal(state, spanAddresses[component].guest, next)));
+                }
+                if (state.sharesReadSites && state.bdaProbeFunction != 0) {
+                    const auto u32 = TypeU32(state);
+                    const auto u64 = TypeScalarU64(state);
+                    const auto boolean = TypeBool(state);
+                    const auto vector = TypeU32Vector(state, 4);
+                    const auto zero = ConstantU32(state, 0u);
+                    const auto entry = state.currentLabel;
+                    const auto header = state.module.AllocateId();
+                    const auto body = state.module.AllocateId();
+                    const auto continuation = state.module.AllocateId();
+                    const auto merge = state.module.AllocateId();
+                    const auto index = state.module.AllocateId();
+                    const auto nextIndex = state.module.AllocateId();
+                    std::array<std::uint32_t, 4> gathered{};
+                    std::array<std::uint32_t, 4> nextGathered{};
+                    for (std::uint32_t component = 0; component < components; ++component) {
+                        gathered[component] = state.module.AllocateId();
+                        nextGathered[component] = state.module.AllocateId();
+                    }
+                    const auto passes = Select(state, u32, contiguous, ConstantU32(state, 1u), ConstantU32(state, components));
+                    state.module.AddFunction(spv::OpBranch, header);
+                    EmitLabel(state, header);
+                    state.module.AddFunction(spv::OpPhi, u32, index, zero, entry, nextIndex, continuation);
+                    for (std::uint32_t component = 0; component < components; ++component) state.module.AddFunction(spv::OpPhi, u32, gathered[component], zero, entry, nextGathered[component], continuation);
+                    const auto more = Binary(state, spv::OpULessThan, boolean, index, passes);
+                    state.module.AddFunction(spv::OpLoopMerge, merge, continuation, spv::LoopControlDontUnrollMask);
+                    state.module.AddFunction(spv::OpBranchConditional, more, body, merge);
+                    EmitLabel(state, body);
+                    std::array<std::uint32_t, 4> isComponent{};
+                    for (std::uint32_t component = 0; component < components; ++component) isComponent[component] = equal(state, index, ConstantU32(state, component));
+                    auto guest = spanAddresses[components - 1u].guest;
+                    auto inBounds = spanAddresses[components - 1u].inBounds;
+                    for (std::uint32_t component = components - 1u; component-- > 0u;) {
+                        guest = Select(state, u64, isComponent[component], spanAddresses[component].guest, guest);
+                        inBounds = Select(state, boolean, isComponent[component], spanAddresses[component].inBounds, inBounds);
+                    }
+                    guest = Select(state, u64, contiguous, spanAddresses[0].guest, guest);
+                    inBounds = Select(state, boolean, contiguous, ConstantBool(state, true), inBounds);
+                    const auto used = Select(state, u32, contiguous, ConstantU32(state, (1u << components) - 1u), ConstantU32(state, 1u));
+                    const auto read = EmitValueOrDefaultIfCondition(state, inBounds, vector, ConstantU32CompositeZero(state, 4u), [&] {
+                        const auto values = EmitBdaSpanRead(context, instruction, guest, used);
+                        const auto quad = state.module.AllocateId();
+                        state.module.AddFunction(spv::OpCompositeConstruct, vector, quad, values[0], values[1], values[2], values[3]);
+                        return quad;
+                    });
+                    std::array<std::uint32_t, 4> values{};
+                    for (std::uint32_t dword = 0; dword < 4u; ++dword) {
+                        values[dword] = state.module.AllocateId();
+                        state.module.AddFunction(spv::OpCompositeExtract, u32, values[dword], read, dword);
+                    }
+                    for (std::uint32_t component = 0; component < components; ++component) {
+                        const auto single = Select(state, u32, isComponent[component], values[0], gathered[component]);
+                        state.module.AddFunction(spv::OpCopyObject, u32, nextGathered[component], Select(state, u32, contiguous, values[component], single));
+                    }
+                    state.module.AddFunction(spv::OpBranch, continuation);
+                    EmitLabel(state, continuation);
+                    state.module.AddFunction(spv::OpIAdd, u32, nextIndex, index, ConstantU32(state, 1u));
+                    state.module.AddFunction(spv::OpBranch, header);
+                    EmitLabel(state, merge);
+                    return composite(state, components, gathered);
                 }
                 return EmitValueIfElse(state, contiguous, type, [&] {
                     return composite(state, components, EmitBdaDwordReads(context, instruction, spanAddresses[0].guest, 0u, components, true));

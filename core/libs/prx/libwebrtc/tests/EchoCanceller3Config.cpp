@@ -1,11 +1,24 @@
 #include "prx/libwebrtc/libwebrtc.hpp"
 
+#include <cerrno>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <source_location>
 #include <stdexcept>
+#include <string_view>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -23,6 +36,59 @@ template<typename TAction> void RequireInvalidArgument(TAction action, std::sour
     }
     Require(false, location);
 }
+
+template<typename TAction> void RequireFault(TAction action, std::source_location location = std::source_location::current()) {
+    try {
+        action();
+    } catch (const std::runtime_error& error) {
+        Require(std::string_view(error.what()).find("faults on") != std::string_view::npos, location);
+        return;
+    }
+    Require(false, location);
+}
+
+enum class Access { ReadOnly, None };
+
+struct GuardedPages {
+    unsigned char* base = nullptr;
+    std::size_t pageSize = 4096;
+
+    GuardedPages() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        pageSize = info.dwPageSize ? static_cast<std::size_t>(info.dwPageSize) : 4096;
+        base = static_cast<unsigned char*>(VirtualAlloc(nullptr, pageSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        Require(base != nullptr);
+#else
+        const long size = sysconf(_SC_PAGESIZE);
+        pageSize = size > 0 ? static_cast<std::size_t>(size) : 4096;
+        void* mapped = mmap(nullptr, pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(mapped != MAP_FAILED);
+        base = static_cast<unsigned char*>(mapped);
+#endif
+    }
+
+    ~GuardedPages() {
+        if (!base) return;
+#ifdef _WIN32
+        VirtualFree(base, 0, MEM_RELEASE);
+#else
+        munmap(base, pageSize);
+#endif
+    }
+
+    template<typename T> T* As() const { return reinterpret_cast<T*>(base); }
+
+    void Protect(Access access) const {
+#ifdef _WIN32
+        DWORD previous = 0;
+        Require(VirtualProtect(base, pageSize, access == Access::ReadOnly ? PAGE_READONLY : PAGE_NOACCESS, &previous) != 0);
+#else
+        Require(mprotect(base, pageSize, access == Access::ReadOnly ? PROT_READ : PROT_NONE) == 0);
+#endif
+    }
+};
 
 struct ByteRange {
     std::size_t first;
@@ -229,6 +295,33 @@ void TestAssignment() {
     Require(std::memcmp(&target, &assigned, sizeof(target)) == 0);
 }
 
+void TestGuardedPointers() {
+    const WebRtcEchoCanceller3Config readOnlyBytes = Pattern(19);
+    const WebRtcEchoCanceller3Config source = Pattern(37);
+    const WebRtcEchoCanceller3Config sourceBytes = source;
+    GuardedPages readOnly;
+    *readOnly.As<WebRtcEchoCanceller3Config>() = readOnlyBytes;
+    readOnly.Protect(Access::ReadOnly);
+    GuardedPages hidden;
+    hidden.Protect(Access::None);
+    auto* destination = readOnly.As<WebRtcEchoCanceller3Config>();
+    auto* unreadable = hidden.As<WebRtcEchoCanceller3Config>();
+    errno = 73;
+    RequireFault([&] { _ZN6webrtc20EchoCanceller3ConfigC1Ev_nid_postfix(destination); });
+    Require(errno == 73 && std::memcmp(destination, &readOnlyBytes, sizeof(readOnlyBytes)) == 0);
+    RequireFault([&] { _ZN6webrtc20EchoCanceller3ConfigC1ERKS0__nid_postfix(destination, &source); });
+    Require(errno == 73 && std::memcmp(destination, &readOnlyBytes, sizeof(readOnlyBytes)) == 0);
+    RequireFault([&] { _ZN6webrtc20EchoCanceller3ConfigaSERKS0__nid_postfix(destination, &source); });
+    Require(errno == 73 && std::memcmp(destination, &readOnlyBytes, sizeof(readOnlyBytes)) == 0);
+    Require(std::memcmp(&source, &sourceBytes, sizeof(source)) == 0);
+    WebRtcEchoCanceller3Config target = Pattern(23);
+    const WebRtcEchoCanceller3Config targetBytes = target;
+    RequireFault([&] { _ZN6webrtc20EchoCanceller3ConfigC1ERKS0__nid_postfix(&target, unreadable); });
+    Require(errno == 73 && std::memcmp(&target, &targetBytes, sizeof(target)) == 0);
+    RequireFault([&] { _ZN6webrtc20EchoCanceller3ConfigaSERKS0__nid_postfix(&target, unreadable); });
+    Require(errno == 73 && std::memcmp(&target, &targetBytes, sizeof(target)) == 0);
+}
+
 void TestNullArgumentsThrow() {
     WebRtcEchoCanceller3Config config = Pattern(5);
     WebRtcEchoCanceller3Config expected = config;
@@ -245,6 +338,7 @@ int main() {
     TestDefaultConstructor();
     TestCopyConstructor();
     TestAssignment();
+    TestGuardedPointers();
     TestNullArgumentsThrow();
     return 0;
 }

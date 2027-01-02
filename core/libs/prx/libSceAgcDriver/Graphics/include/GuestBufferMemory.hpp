@@ -121,6 +121,8 @@ struct HostImportRequesterCounts {
     std::uint64_t failed = 0;
     std::uint64_t remembered = 0;
     std::uint64_t deferredByHostStores = 0;
+    std::uint64_t fenced = 0;
+    std::uint64_t unfenced = 0;
 };
 
 struct HostImportCounts {
@@ -421,6 +423,8 @@ struct ResidentStatistics {
 ResidentStatistics ResidentCounts();
 using ResidentCopyHook = void (*)(std::uint64_t begin, std::uint64_t end, bool copied);
 void SetResidentCopyHookForTests(ResidentCopyHook hook);
+using MirrorPublishHook = void (*)(bool picked);
+void SetMirrorPublishHookForTests(MirrorPublishHook hook);
 
 bool ResidentDeferEnabled();
 bool ResidentOwedAny();
@@ -453,6 +457,7 @@ struct RetainedAddressSpace {
 };
 void ClearRetainedSpaces(VkDevice device);
 void ClearUploadCopies(VkDevice device);
+void ReleaseIdleUploadCopy();
 std::size_t RetainedSpaceCount();
 
 struct AddressCopy {

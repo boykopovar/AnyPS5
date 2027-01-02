@@ -110,6 +110,33 @@ def check_entry_roots(relinker, directory):
         check_rewritten(f"entry-{root}", code, ENTRY_GS_LOAD)
 
 
+def check_amd_only_overlap(relinker, directory):
+    amd_only = bytes.fromhex("0f 38 c8 04 25 30 00 00 00")
+    gs_load = REWRITTEN_FORMS["gs-load-rcx"]
+    bodies = {
+        "amd-only-beside-gs": (amd_only + gs_load + amd_only + gs_load, None),
+        "amd-only-gs-first": (b"\x65" + amd_only + amd_only + gs_load + amd_only, 0x1240),
+        "amd-only-gs-last": (amd_only + gs_load + amd_only + b"\x65" + amd_only, 0x1240 + 27),
+    }
+    for name, (body, conflict) in bodies.items():
+        source = Path(directory) / f"{name}.elf"
+        output = Path(directory) / name
+        source.write_bytes(bytes(make_image("register", "unwind", body=body + b"\xc3")))
+        result = subprocess.run([str(relinker), "--macos", "--to-intel", "--skip-sce-module", str(source), str(output)],
+                                capture_output=True, text=True, timeout=60)
+        if conflict is None:
+            if result.returncode != 0:
+                raise SystemExit(f"{name}: relinker failed: {result.stdout}{result.stderr}")
+            data = output.read_bytes()
+            code = b"".join(data[lo:hi] for lo, hi in MachO(data).executable_ranges())
+            if body in code or amd_only in code or gs_load in code:
+                raise SystemExit(f"{name}: an AMD-only instruction or a GS access was left in the code")
+        elif (result.returncode != 2 or output.exists()
+                or f"AMD-only instruction is also a guest GS access (offset {conflict + 0x10000:#x})" not in result.stderr):
+            raise SystemExit(f"{name}: expected a refusal at {conflict + 0x10000:#x}: "
+                             f"{result.returncode} {result.stdout}{result.stderr}")
+
+
 def check_rewritten(name, code, instruction):
     if instruction + b"\xc3" in code:
         raise SystemExit(f"{name}: the GS access was left in the code")
@@ -141,6 +168,7 @@ def main():
         check_rewritten("gs-without-pt-tls", convert(relinker, directory, "gs-without-pt-tls", image), instruction)
         check_refused(relinker, directory, "branch-into-gs", bytes.fromhex("74 01 65 48 8b 0c 25 78 03 00 00 c3"),
                       "Branch enters a guest GS instruction")
+        check_amd_only_overlap(relinker, directory)
         check_entry_roots(relinker, directory)
     print("macOS GS rewrite and trap checks passed")
 

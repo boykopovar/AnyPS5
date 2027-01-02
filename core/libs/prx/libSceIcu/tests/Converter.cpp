@@ -5,13 +5,29 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <new>
 #include <stdexcept>
 #include <string>
+
+#ifdef __linux__
+namespace {
+thread_local bool refuseHostAllocations = false;
+}
+
+void* operator new(std::size_t bytes) {
+    if (refuseHostAllocations) throw std::bad_alloc();
+    if (void* pointer = std::malloc(bytes ? bytes : 1)) return pointer;
+    throw std::bad_alloc();
+}
+void operator delete(void* pointer) noexcept { std::free(pointer); }
+void operator delete(void* pointer, std::size_t) noexcept { std::free(pointer); }
+#endif
 
 namespace {
 
 constexpr std::int32_t Success = 0;
 constexpr std::int32_t IllegalArgument = 1;
+constexpr std::int32_t MemoryAllocationError = 7;
 constexpr std::int32_t IndexOutOfBounds = 8;
 constexpr std::int32_t BufferOverflow = 15;
 constexpr std::int32_t NotTerminated = -124;
@@ -390,6 +406,26 @@ void TestUnsupported() {
     ExpectThrow<std::invalid_argument>([] { ucnv_getName_nid_postfix(nullptr, nullptr); }, "ucnv_getName(null status)");
 }
 
+#ifdef __linux__
+void TestCreateWithoutMemory() {
+    const std::string longName(60, 'A');
+    for (const char* name : {"utf8", longName.c_str()}) {
+        std::int32_t error = Success;
+        Icu::Converter* converter = nullptr;
+        bool threw = false;
+        refuseHostAllocations = true;
+        try {
+            converter = ucnv_createConverter_nid_postfix(nullptr, name, &error);
+        } catch (...) {
+            threw = true;
+        }
+        refuseHostAllocations = false;
+        Expect(!threw && converter == nullptr, "a name copy without memory returns no converter");
+        ExpectInt(error, MemoryAllocationError, "a name copy without memory reports U_MEMORY_ALLOCATION_ERROR");
+    }
+}
+#endif
+
 void TestCreate() {
     alignas(16) std::array<unsigned char, 1024> memory;
     auto* storage = reinterpret_cast<Icu::Converter*>(memory.data() + 16);
@@ -758,6 +794,30 @@ void TestInaccessible() {
     std::memcpy(text.At<char16_t>(60), longName.data(), 120);
     Expect(ucnv_openU_nid_postfix(text.At<char16_t>(60), &error) == nullptr, "a long wide name before a guard page");
     ExpectInt(error, IllegalArgument, "a long wide name status");
+    auto* const narrow = text.At<char>(60);
+    std::memset(narrow, 'a', 60);
+    error = Success;
+    Expect(ucnv_open_nid_postfix(narrow, &error) == nullptr, "a long name before a guard page");
+    ExpectInt(error, IllegalArgument, "a long name status");
+    error = Success;
+    Expect(ucnv_createConverter_nid_postfix(nullptr, narrow, &error) == nullptr, "a long created name before a guard page");
+    ExpectInt(error, IllegalArgument, "a long created name status");
+    error = Success;
+    ExpectInt(ucnv_convert_nid_postfix("UTF-8", narrow, bytes, 8, "a", 1, &error), 0, "a long source name before a guard page");
+    ExpectInt(error, IllegalArgument, "a long source name status");
+    error = Success;
+    faults([&] { ucnv_open_nid_postfix(narrow + 1, &error); }, "ucnv_open name reaching a guard page");
+    std::memcpy(text.At<char>(16), "UTF-7,version=1", 16);
+    opened = ucnv_open_nid_postfix(text.At<char>(16), &error);
+    Expect(opened != nullptr && error == Success, "a name with options before a guard page");
+    ucnv_close_nid_postfix(opened);
+
+    ucnv_getInvalidChars_nid_postfix(converter, nullptr, badLength, &error);
+    ExpectInt(error, IllegalArgument, "a null buffer is rejected before the length is read");
+    error = Success;
+    ucnv_getInvalidUChars_nid_postfix(nullptr, units, badLength, &error);
+    ExpectInt(error, IllegalArgument, "a null converter is rejected before the length is read");
+    error = Success;
 
     GuardedBuffer control;
     auto* const status = control.At<std::int32_t>(1);
@@ -779,6 +839,9 @@ int main() {
     TestOpen();
     TestUnsupported();
     TestCreate();
+#ifdef __linux__
+    TestCreateWithoutMemory();
+#endif
     TestToUChars();
     TestFromUChars();
     TestSubstitution();

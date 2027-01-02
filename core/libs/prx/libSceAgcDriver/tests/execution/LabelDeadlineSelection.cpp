@@ -156,7 +156,7 @@ int Run() {
         }
         {
             auto& deferred = AgcDriver::DriverDetail::deferredLabels();
-            AgcDriver::DriverDetail::DeferredLabel label{block.Address() + 256u, sizeof(std::uint32_t), {}};
+            AgcDriver::DriverDetail::DeferredLabel label{block.Address() + 256u, sizeof(std::uint32_t), sizeof(std::uint32_t), {}};
             constexpr std::uint32_t Value = 0x12345678u;
             std::memcpy(label.bytes.data(), &Value, sizeof(Value));
             deferred.labels.push_back(label);
