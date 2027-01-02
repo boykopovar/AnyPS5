@@ -2936,6 +2936,16 @@ void TestReadFileGrowsBehindHostCommands() {
     Require(read() == 0 && buffer.base != small.data() && buffer.numCommands == 3);
     Require(sceAmprCommandBufferGetBufferBaseAddress(&buffer) == small.data());
 
+    Apr::CommandBufferObject other{};
+    Require(sceAmprCommandBufferConstructor(&other) == 0);
+    Require(sceAmprCommandBufferSetBuffer(&other, small.data(), static_cast<std::uint32_t>(small.size())) == 0);
+    Require(sceAmprCommandBufferClearBuffer(&other) == small.data());
+    Require(sceAmprCommandBufferDestructor(&other) == 0);
+    Require(buffer.base == small.data() && buffer.offset == 0 && buffer.numCommands == 0);
+    fill();
+    Require(read() == busy && buffer.base == small.data() && buffer.numCommands == 2);
+
+    Require(wait() == 0 && hostEncoded() && buffer.base != small.data());
     Require(sceAmprCommandBufferClearBuffer(&buffer) == small.data() && !hostEncoded());
     Require(sceAmprCommandBufferSetBuffer(&buffer, small.data(), static_cast<std::uint32_t>(small.size())) == 0);
     Require(wait() == 0 && hostEncoded());
