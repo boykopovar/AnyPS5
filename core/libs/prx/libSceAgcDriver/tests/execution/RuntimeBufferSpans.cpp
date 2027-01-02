@@ -18,7 +18,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <list>
 #include <map>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -37,9 +39,9 @@ class GuestBlock {
 public:
     GuestBlock() {
 #ifdef _WIN32
-        data = static_cast<std::uint32_t*>(VirtualAlloc(nullptr, TotalBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        data = static_cast<std::uint32_t*>(VirtualAlloc(nullptr, TotalBytes + BlockBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
 #else
-        data = static_cast<std::uint32_t*>(std::aligned_alloc(BlockBytes, TotalBytes));
+        data = static_cast<std::uint32_t*>(std::aligned_alloc(BlockBytes, TotalBytes + BlockBytes));
 #endif
         Require(data != nullptr, "runtime buffer spans: cannot allocate guest memory");
         for (std::size_t offset = 0; offset < TotalBytes; offset += BlockBytes) GuestAllocations::Mutation().Add(reinterpret_cast<std::byte*>(data) + offset, BlockBytes, true, true, true);
@@ -174,7 +176,7 @@ bool HasVectorSpan(const ShaderRecompiler::SharedSpirv& spirv, std::uint32_t mas
     return false;
 }
 
-void Run(AgcDriver::VulkanDevice& device, GuestBlock& guest, std::uint32_t components, std::uint32_t wave, bool coherent, bool barrier, const Case& test, bool checkSpan) {
+void Run(AgcDriver::VulkanDevice& device, GuestBlock& guest, std::uint32_t components, std::uint32_t wave, bool coherent, bool barrier, const Case& test, bool checkSpan, std::optional<bool> sharedLookup = std::nullopt) {
     std::vector<std::uint32_t> expected(TotalBytes / 4u, Guard);
     for (std::size_t index = 0; index < OutputBase / 4u; ++index) expected[index] = 0x52000000u + static_cast<std::uint32_t>(index) * 0x00010203u;
     if (test.mappedLanes != 0u) {
@@ -199,6 +201,7 @@ void Run(AgcDriver::VulkanDevice& device, GuestBlock& guest, std::uint32_t compo
         {ShaderRecompiler::ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(code.data()), code, 0u, {}},
         {wave, 0u, userData, compute, std::nullopt, std::nullopt, regions},
         device.ComputeTarget(32), {0u, 0u, 0u, 128u}};
+    if (sharedLookup) request.target.sharedBdaSpanLookup = *sharedLookup;
     request.useCache = false;
     const auto shader = ShaderRecompiler::Recompile(request);
     if (checkSpan) Require(HasVectorSpan(shader.spirv, (1u << components) - 1u), "runtime buffer vector load was split into one span lookup per component");
@@ -279,10 +282,18 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (argc > 2 && std::string_view(argv[2]) == "--mixed") {
-            for (const auto wave : {32u, 64u}) {
-                for (const std::uint32_t shift : {0u, 1u, 2u, 3u}) {
-                    const Case test{"lanes past the mapped memory", TotalBytes - 21u * 16u - shift, Threads * 16u, false, false, 0, false, false, false, 0, 21u};
-                    Run(*device, guest, components, wave, false, false, test, false);
+            if (!device->graphicsContext().hostPointerImport) {
+                std::puts("skipped, the device does not import host pointers, so a faulting dispatch writes nothing back");
+                return VulkanTestSkipped;
+            }
+            std::list<GuestBlock> blocks;
+            for (const bool sharedLookup : {false, true}) {
+                if (sharedLookup && device->DriverId() == VK_DRIVER_ID_NVIDIA_PROPRIETARY) continue;
+                for (const auto wave : {32u, 64u}) {
+                    for (const std::uint32_t shift : {0u, 1u, 2u, 3u}) {
+                        const Case test{"lanes past the mapped memory", TotalBytes - 21u * 16u - shift, Threads * 16u, false, false, 0, false, false, false, 0, 21u};
+                        Run(*device, blocks.emplace_back(), components, wave, false, false, test, false, sharedLookup);
+                    }
                 }
             }
             std::puts("runtime buffer spans keep the values of mapped lanes beside refused lanes of the same wave");

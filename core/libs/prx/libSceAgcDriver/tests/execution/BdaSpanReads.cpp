@@ -228,21 +228,27 @@ int main() {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         GuestBlock guest;
-        const auto native = device->Target();
-        const auto split = device->ComputeTarget(32);
+        auto native = device->Target();
+        auto split = device->ComputeTarget(32);
         std::uint32_t faultingWrites = 0u;
-        for (const bool coherent : {false, true}) {
-            for (const bool barrier : {false, true}) {
-                Run(*device, guest, coherent, barrier, 32, native, "wave32");
-                Run(*device, guest, coherent, barrier, 64, native, "wave64");
-                if (split.subgroupSize != native.subgroupSize) Run(*device, guest, coherent, barrier, 64, split, "wave64 split");
-                faultingWrites += RunFault(*device, guest, coherent, barrier, 32, native, "wave32") ? 1u : 0u;
-                faultingWrites += RunFault(*device, guest, coherent, barrier, 64, native, "wave64") ? 1u : 0u;
-                if (split.subgroupSize != native.subgroupSize) faultingWrites += RunFault(*device, guest, coherent, barrier, 64, split, "wave64-split") ? 1u : 0u;
-                if (barrier && native.subgroupSize >= 32u) {
-                    faultingWrites += RunFault(*device, guest, coherent, barrier, 32, native, "wave32", true) ? 1u : 0u;
-                    faultingWrites += RunFault(*device, guest, coherent, barrier, 64, native, "wave64", true) ? 1u : 0u;
-                    if (split.subgroupSize != native.subgroupSize) faultingWrites += RunFault(*device, guest, coherent, barrier, 64, split, "wave64-split", true) ? 1u : 0u;
+        for (const bool sharedLookup : {false, true}) {
+            if (sharedLookup && device->DriverId() == VK_DRIVER_ID_NVIDIA_PROPRIETARY) continue;
+            native.sharedBdaSpanLookup = sharedLookup;
+            split.sharedBdaSpanLookup = sharedLookup;
+            for (const bool coherent : {false, true}) {
+                if (sharedLookup && coherent) continue;
+                for (const bool barrier : {false, true}) {
+                    Run(*device, guest, coherent, barrier, 32, native, "wave32");
+                    Run(*device, guest, coherent, barrier, 64, native, "wave64");
+                    if (split.subgroupSize != native.subgroupSize) Run(*device, guest, coherent, barrier, 64, split, "wave64 split");
+                    faultingWrites += RunFault(*device, guest, coherent, barrier, 32, native, "wave32") ? 1u : 0u;
+                    faultingWrites += RunFault(*device, guest, coherent, barrier, 64, native, "wave64") ? 1u : 0u;
+                    if (split.subgroupSize != native.subgroupSize) faultingWrites += RunFault(*device, guest, coherent, barrier, 64, split, "wave64-split") ? 1u : 0u;
+                    if (barrier && native.subgroupSize >= 32u) {
+                        faultingWrites += RunFault(*device, guest, coherent, barrier, 32, native, "wave32", true) ? 1u : 0u;
+                        faultingWrites += RunFault(*device, guest, coherent, barrier, 64, native, "wave64", true) ? 1u : 0u;
+                        if (split.subgroupSize != native.subgroupSize) faultingWrites += RunFault(*device, guest, coherent, barrier, 64, split, "wave64-split", true) ? 1u : 0u;
+                    }
                 }
             }
         }

@@ -373,7 +373,8 @@ std::uint32_t DefineSharedBdaSpanReadFunction(SpirvEmitterState& state, std::uin
     state.module.AddFunction(spv::OpFunctionParameter, u32, used);
     state.module.AddFunction(spv::OpFunctionParameter, u32, instruction);
     EmitLabel(state, state.module.AllocateId());
-    const auto first = Select(state, u32, binary(spv::OpIEqual, boolean, used, zero), zero, EmitGlsl<GLSLstd450FindILsb, IrType::U32>(state, used));
+    const auto unused = binary(spv::OpIEqual, boolean, used, zero);
+    const auto first = Select(state, u32, unused, zero, EmitGlsl<GLSLstd450FindILsb, IrType::U32>(state, used));
     const auto last = EmitGlsl<GLSLstd450FindUMsb, IrType::U32>(state, used);
     const auto firstBytes = binary(spv::OpShiftLeftLogical, u32, first, constant(2u));
     const auto span = binary(spv::OpISub, u32, binary(spv::OpShiftLeftLogical, u32, binary(spv::OpIAdd, u32, last, constant(1u)), constant(2u)), firstBytes);
@@ -433,7 +434,7 @@ std::uint32_t DefineSharedBdaSpanReadFunction(SpirvEmitterState& state, std::uin
     state.module.AddFunction(spv::OpVectorExtractDynamic, u32, previous, gathered, dword);
     const auto joined = binary(spv::OpBitwiseOr, u32, previous, binary(spv::OpShiftLeftLogical, u32, loadedByte, binary(spv::OpShiftLeftLogical, u32, byte, constant(3u))));
     state.module.AddFunction(spv::OpVectorInsertDynamic, values, nextGathered, gathered, joined, dword);
-    const auto finished = binary(spv::OpLogicalOr, boolean, wide, binary(spv::OpIEqual, boolean, step, constant(16u)));
+    const auto finished = binary(spv::OpLogicalOr, boolean, binary(spv::OpLogicalOr, boolean, wide, unused), binary(spv::OpIEqual, boolean, step, constant(16u)));
     state.module.AddFunction(spv::OpBranch, continuation);
     EmitLabel(state, continuation);
     state.module.AddFunction(spv::OpIAdd, u32, nextStep, step, constant(1u));
