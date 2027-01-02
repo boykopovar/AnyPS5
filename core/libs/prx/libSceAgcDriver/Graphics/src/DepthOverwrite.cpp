@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Graphics/include/DepthOverwrite.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/RenderOverride.hpp"
 #include <spirv/unified1/spirv.hpp>
 #include <algorithm>
 #include <bit>
@@ -60,9 +61,11 @@ public:
         if (!run()) return std::nullopt;
         for (const auto& [id, builtIn] : builtIns) {
             if (builtIn != spv::BuiltInClipDistance && builtIn != spv::BuiltInCullDistance) continue;
-            for (const auto& word : memory[id]) {
+            const auto& distances = memory[id];
+            for (const auto& word : distances) {
                 if (!word || !(std::bit_cast<float>(*word) >= 0.0f)) return std::nullopt;
             }
+            if (clipDistances.try_emplace(id, distances).first->second != distances) return std::nullopt;
         }
         const auto [variable, offset] = positions.front();
         const auto& stored = memory[variable];
@@ -431,6 +434,7 @@ private:
     std::unordered_map<std::uint32_t, std::size_t> labels;
     std::unordered_map<std::uint32_t, Pointer> pointers;
     std::unordered_map<std::uint32_t, std::vector<std::optional<std::uint32_t>>> memory;
+    std::unordered_map<std::uint32_t, std::vector<std::optional<std::uint32_t>>> clipDistances;
     std::vector<std::pair<std::uint32_t, std::uint32_t>> positionMembers;
     std::vector<std::pair<std::uint32_t, std::uint32_t>> positions;
 };
@@ -496,6 +500,7 @@ bool CoversViewport(const ClipTriangle& corners, bool rectangle) {
         return (double{to[0]} - from[0]) * (y - from[1]) - (double{to[1]} - from[1]) * (x - from[0]);
     };
     if (rectangle) {
+        if (corners[1][2] != corners[0][2] || corners[2][2] != corners[0][2]) return false;
         const auto aligned = [](const std::array<float, 4>& corner, const std::array<float, 4>& next, const std::array<float, 4>& last) {
             return (next[0] == corner[0] && last[1] == corner[1]) || (next[1] == corner[1] && last[0] == corner[0]);
         };
@@ -518,12 +523,12 @@ bool CoversViewport(const ClipTriangle& corners, bool rectangle) {
 
 bool OverwritesDepthPlane(const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders) {
     using Stage = ShaderRecompiler::ShaderStage;
-    if (!replacesEveryTexel(state) || !fillsExtent(state)) return false;
+    if (CurrentRenderOverride().Any() || !replacesEveryTexel(state) || !fillsExtent(state)) return false;
     if (draw.indexed || draw.indirect || draw.indexCount != 3u || draw.instanceCount != 1u) return false;
     if (state.stages.path != ShaderPath::Vertex || state.stages.mesh || state.stages.tessellation || state.quadList || (!state.rectList && state.topology != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST)) return false;
     const auto* vertex = stageOf(shaders, Stage::Vertex);
     const auto* fragment = stageOf(shaders, Stage::Fragment);
-    if (vertex == nullptr || fragment == nullptr || stageOf(shaders, Stage::Geometry) != nullptr || (!state.rectList && shaders.size() != 2u) || !readsNothing(*vertex->program)) return false;
+    if (vertex == nullptr || fragment == nullptr || stageOf(shaders, Stage::Geometry) != nullptr || (!state.rectList && shaders.size() != 2u) || !readsNothing(*vertex->program) || !fragment->program->bindings.empty()) return false;
     static std::mutex mutex;
     static std::map<std::tuple<std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t, std::uint32_t, std::uint32_t, bool>, bool> remembered;
     const auto vertexHash = vertex->program->spirv.ContentHash();

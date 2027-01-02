@@ -119,6 +119,10 @@ void testCoverage() {
     auto perspective = covering;
     perspective[2][3] = 2.0f;
     Require(!CoversViewport(perspective, false), "a triangle with unequal w is seen as covering the viewport");
+    auto tilted = half;
+    tilted[1][2] = 0.25f;
+    tilted[2][2] = 0.25f;
+    Require(!CoversViewport(tilted, true), "a rectangle whose fourth corner can be clipped is seen as covering the viewport");
     const ClipTriangle flat{covering[0], covering[0], covering[0]};
     Require(!CoversViewport(flat, false), "a triangle without area is seen as covering the viewport");
 }
@@ -144,6 +148,17 @@ void testHandover(AgcDriver::VulkanDevice& device, const Shaders& shaders, const
     for (std::size_t unit = 1; unit < Units; ++unit) {
         Require(plane.Count(unit, Far) == 0u, what + " changed memory outside its target");
     }
+}
+
+void testPadding(AgcDriver::VulkanDevice& device, const Shaders& shaders) {
+    constexpr VkExtent2D Partial{192, 128};
+    Plane plane(device);
+    plane.Draw(shaders, Large, Near, {{0, 0}, Large});
+    plane.Draw(shaders, Partial, Far, {{0, 0}, Partial});
+    plane.Store();
+    Require(plane.Count(0, Far) == UnitTexels, "a target that ends inside a unit did not replace its first unit");
+    Require(plane.Count(1, Far) == UnitTexels / 2u && plane.Count(1, Near) == UnitTexels / 2u, "a target that ends inside a unit left " + std::to_string(plane.Count(1, Far)) + " new and " + std::to_string(plane.Count(1, Near)) + " old texels there");
+    for (std::size_t unit = 2; unit < Units; ++unit) Require(plane.Count(unit, Near) == UnitTexels, "the larger target lost a unit outside a target that ends inside a unit");
 }
 
 void testStencil(AgcDriver::VulkanDevice& device, const Shaders& shaders, bool replaced, bool metadata) {
@@ -203,6 +218,7 @@ int main() {
         testHandover(*device, buffered, {{0, 0}, Small}, 1u, "a draw with vertices in memory");
         testHandover(*device, masked, {{0, 0}, Small}, 1u, "a draw whose pixel shader can drop fragments");
         testKeptTail(*device, covering);
+        testPadding(*device, covering);
         for (const bool replaced : {false, true}) {
             for (const bool metadata : {false, true}) testStencil(*device, covering, replaced, metadata);
         }

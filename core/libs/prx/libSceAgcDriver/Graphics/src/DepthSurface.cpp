@@ -7169,17 +7169,28 @@ VkImageView DepthSurfaceView(const Context& context, const DepthTarget& target, 
 namespace {
 
 bool dropOverwrittenUnits(const Context& context, const DepthTarget& target, const DepthSurface* surface) {
-    if (target.samples != 1u || !mirrorable(target)) return false;
+    if (target.samples != 1u || !mirrorable(target) || target.gcnTileMode.has_value()) return false;
+    constexpr std::uint64_t BlockBytes = 0x10000u;
+    constexpr std::uint32_t BlockHeight = 128u;
     const bool d16 = target.format == VK_FORMAT_D16_UNORM || target.format == VK_FORMAT_D16_UNORM_S8_UINT;
     const auto begin = target.address;
     const auto end = begin + DepthPlaneBytes(target, d16 ? 2u : 4u);
+    const std::uint32_t blockWidth = d16 ? 256u : 128u;
+    const auto blocksPerRow = (target.extent.width + blockWidth - 1u) / blockWidth;
+    const auto filled = [&](std::uint64_t from, std::uint64_t to) {
+        if (from < begin || to > end) return false;
+        for (auto block = (from - begin) / BlockBytes; block <= (to - 1u - begin) / BlockBytes; ++block) {
+            if ((block % blocksPerRow + 1u) * blockWidth > target.extent.width || (block / blocksPerRow + 1u) * BlockHeight > target.extent.height) return false;
+        }
+        return true;
+    };
     bool dropped = false;
     for (const auto& other : surfaces()) {
         if (other.get() == surface || other->context.device != context.device || !other->active->load(std::memory_order_acquire) || !other->AnyStale() || !mirrorable(other->target) || (other->pendingClear & VK_IMAGE_ASPECT_DEPTH_BIT) != 0u) continue;
         auto units = other->StaleUnitsIn(other->MirrorBytes(), begin, end);
         for (std::size_t unit = 0; unit < units.size(); ++unit) {
             const auto unitBegin = other->target.address + unit * other->unitBytes;
-            if (units[unit] && (unitBegin < begin || std::min(unitBegin + other->unitBytes, other->target.address + other->MirrorBytes()) > end)) units[unit] = false;
+            if (units[unit] && !filled(unitBegin, std::min(unitBegin + other->unitBytes, other->target.address + other->MirrorBytes()))) units[unit] = false;
         }
         if (!anyUnit(units)) continue;
         const auto range = stalePlaneRange(*other);

@@ -5796,7 +5796,7 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
     if (!repeatedColors && !prepared.attachmentsFromMemo) prepareColors();
     const auto prepareDepth = [&] {
         noteTargetMemo(TargetMemoEvent::DepthFallback);
-        return DepthSurfaceViewWithStencilWriteIntent(context, *state.depth, state.depthWrite, state.stencilTest, writesStencilTarget(state), overwrittenStencil(state), OverwritesDepthPlane(state, draw, shaders));
+        return DepthSurfaceViewWithStencilWriteIntent(context, *state.depth, state.depthWrite, state.stencilTest, writesStencilTarget(state), overwrittenStencil(state), !DefersPipelineBuild(shaders) && OverwritesDepthPlane(state, draw, shaders));
     };
     auto depthView = memoServes ? repeatDepth(context, state, repeatedColors ? &targetProof : nullptr) : VkImageView{VK_NULL_HANDLE};
     bool repeatedDepth = state.depth && depthView != VK_NULL_HANDLE;
