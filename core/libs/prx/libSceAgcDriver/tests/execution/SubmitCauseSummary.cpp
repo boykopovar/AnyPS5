@@ -17,6 +17,7 @@
 #endif
 #include <array>
 #include <atomic>
+#include <barrier>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -143,6 +144,45 @@ void RequireOne(const SubmitWaitCounts& counts, SubmitCause cause, const std::st
 void RequireNone(const SubmitWaitCounts& counts, const std::string& what) {
     Require(Total(counts) == 0 && counts.gpuWriteWaits == 0 && counts.gpuWriteWaitNs == 0, "submit causes: " + what + " counted:" + Describe(counts));
     std::cout << "submit causes: " << what << " counted nothing\n";
+}
+
+int RunScopedWorkers() {
+    std::barrier scopesReady(3);
+    std::barrier nestedCauseReady(2);
+    std::barrier guestCauseRecorded(2);
+    const auto before = PerformanceTrace::SubmitWaits();
+    std::jthread nestedWorker([&] {
+        {
+            PerformanceTrace::SubmitCauseScope outer(SubmitCause::BatchCap);
+            scopesReady.arrive_and_wait();
+            {
+                PerformanceTrace::SubmitCauseScope nested(SubmitCause::LabelRead);
+                nestedCauseReady.arrive_and_wait();
+                guestCauseRecorded.arrive_and_wait();
+                PerformanceTrace::Submitted();
+            }
+            PerformanceTrace::Submitted();
+        }
+        PerformanceTrace::Submitted();
+    });
+    std::jthread guestWorker([&] {
+        {
+            PerformanceTrace::SubmitCauseScope cause(SubmitCause::GuestWait);
+            scopesReady.arrive_and_wait();
+            nestedCauseReady.arrive_and_wait();
+            PerformanceTrace::Submitted();
+            guestCauseRecorded.arrive_and_wait();
+        }
+        PerformanceTrace::Submitted();
+    });
+    scopesReady.arrive_and_wait();
+    nestedWorker.join();
+    guestWorker.join();
+    const auto counts = Since(before);
+    Require(Count(counts, SubmitCause::BatchCap) == 1 && Count(counts, SubmitCause::GuestWait) == 1 && Count(counts, SubmitCause::LabelRead) == 1 && Count(counts, SubmitCause::Other) == 2 && Total(counts) == 5,
+        "submit causes: nested worker scopes did not retain and restore their thread-local causes:" + Describe(counts));
+    std::cout << "submit causes: interleaved workers retained guest_wait, nested label_read, restored batch_cap, and returned to other\n";
+    return 0;
 }
 
 void OpenBatch(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
@@ -644,6 +684,7 @@ int RunFlip(const std::string& mode) {
 int main(int argc, char** argv) {
     const std::string mode = argc > 1 ? argv[1] : "direct";
     try {
+        if (mode == "scopes") return RunScopedWorkers();
         if (!Counted && mode != "window" && mode != "interval") throw std::runtime_error("submit causes: mode " + mode + " is registered on Windows only");
         if (mode == "direct") return RunDirect();
         if (mode == "guest") return RunGuest();
