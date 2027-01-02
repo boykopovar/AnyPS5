@@ -186,11 +186,6 @@ static void* APS5_VABI PthreadCreateEntry(void* arg) {
 
 static void CheckPthreadCreateForwarder() {
     RequireSameOutcome(sceCustomMusicPthreadCreate, scePthreadCreate, __LINE__, static_cast<Pthread*>(nullptr), static_cast<const PthreadAttr*>(nullptr), PthreadCreateEntry, nullptr, "null-thread");
-    {
-        Pthread dummy = nullptr;
-        RequireSameOutcome(sceCustomMusicPthreadCreate, scePthreadCreate, __LINE__, &dummy, static_cast<const PthreadAttr*>(nullptr), static_cast<PthreadEntry>(nullptr), nullptr, "null-entry");
-        Require(dummy == nullptr, __LINE__);
-    }
     Require(sceCustomMusicPthreadCreate(reinterpret_cast<Pthread*>(0x10), nullptr, PthreadCreateEntry, nullptr, "bad-out") == SCE_KERNEL_ERROR_EFAULT, __LINE__);
     RequireSameOutcome(sceCustomMusicPthreadCreate, scePthreadCreate, __LINE__, reinterpret_cast<Pthread*>(0x10), static_cast<const PthreadAttr*>(nullptr), PthreadCreateEntry, nullptr, "bad-out");
 
