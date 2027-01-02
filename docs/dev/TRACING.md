@@ -15,11 +15,11 @@ Set a switch before starting the emulator. Unless noted, any value enables it. M
 | `APS5_TRACE_CALLS_FILE` | With `APS5_TRACE_CALLS`, a file rewritten every 10 seconds with every traced import called so far, most called first: number of calls, library and import name. |
 | `APS5_TRACE_CALLS_GRAPH_FILE` | With `APS5_TRACE_CALLS`, a versioned JSON file rewritten every 10 seconds with bounded per-import callsite counts, consumer and actual provider image names and offsets. Use `tools/runtime_call_graph.py` to summarize it. |
 | `APS5_TRACE_EQUEUE` | Pending events an equeue drops past its 64-event cap, and waits whose event count is capped at 1024, at the first occurrence and each power of two. |
-| `APS5_TRACE_EXIT` | Guest `exit` and `_Exit` calls and process-exit backtraces. |
+| `APS5_TRACE_EXIT` | Guest `exit` and `_Exit` calls (caller address only); on Windows also a backtrace when libc runs its static destructors, which `_Exit` skips. |
 | `APS5_TRACE_FIBER` | Fiber initialization, switches and returns. |
 | `APS5_TRACE_MEMORY` | Direct-memory allocation, mapping and protection operations, and direct-memory and virtual queries whose `info_size` truncates the result. |
 | `APS5_TRACE_PREPARATION_WAIT` | Shader preparation tasks moved to the front of the queue to satisfy a waiting caller. |
-| `APS5_TRACE_SSE4A` | Each emulated SSE4A instruction once per guest instruction address (Windows). |
+| `APS5_TRACE_SSE4A` | Each emulated SSE4A instruction once per guest instruction address (Windows). An empty value or `0` does not enable it. |
 | `APS5_TRACE_SYNC` | Event-flag and semaphore operations and their wait and wake results. The value `ring` records semaphore operations into a memory ring of the last 65,536 operations instead of logging them one by one; the ring is written out only by the crash and abort reports, as the operation, object, name, thread, microsecond time and per-operation values of each record. `ring:<name>` narrows the records to the signals and wait ends of the semaphore of that name. |
 | `APS5_TRACE_TIMERS` | Timing measurements for the host wait primitives used by the emulator. |
 | `APS5_TRACE_UDS` | Universal Data System events posted to a context, and the trophy title data it cannot find. |
