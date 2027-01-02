@@ -2254,9 +2254,10 @@ void PageLoader::webPageSetPageScaleFactor(double scale) {
 }
 
 void PageLoader::webPageRestorePageScaleFactor(const DocumentLoad& load) {
-    if ((load.type != LoadType::BackForward && !IsReload(load.type)) || !currentItem || !currentItem->pageScaleFactor) return;
+    if ((load.type != LoadType::BackForward && !IsReload(load.type)) || !currentItem) return;
+    if (drawingArea) drawingArea->WebPageSetNeedsDisplay();
+    if (!currentItem->pageScaleFactor) return;
     webPageScaleFactor = *currentItem->pageScaleFactor;
-    webPageMayHaveChanged();
     post([scale = webPageScaleFactor](PageLoader& loader) { loader.page.pageScaleFactor = scale; });
 }
 
