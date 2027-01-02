@@ -50,6 +50,10 @@ public:
         recorder.HoldNextSubmit(semaphore, armed.fetch_add(1, std::memory_order_acq_rel) + 1);
     }
 
+    void ArmTransfer(AgcDriver::Graphics::Recorder& recorder) {
+        recorder.HoldNextTransfer(semaphore, armed.fetch_add(1, std::memory_order_acq_rel) + 1);
+    }
+
     VkResult Release() {
         std::lock_guard lock(signalMutex);
         const auto value = armed.load(std::memory_order_acquire);

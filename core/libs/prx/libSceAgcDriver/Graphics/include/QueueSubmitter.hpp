@@ -22,6 +22,9 @@ public:
         VkSemaphore signal = VK_NULL_HANDLE;
         std::uint64_t signalValue = 0;
         VkResult* result = nullptr;
+        VkSemaphore transfer = VK_NULL_HANDLE;
+        std::uint64_t transferValue = 0;
+        VkPipelineStageFlags transferStages = 0;
     };
 
     static bool Enabled();
