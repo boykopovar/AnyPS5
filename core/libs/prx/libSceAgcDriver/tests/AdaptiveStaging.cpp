@@ -84,6 +84,54 @@ void CheckBackOffGrowsToTheCap() {
     Require(title.Count("next probe in 320 s") == 0, "the back-off grew past 160 s");
 }
 
+void CheckSparseProbeRetries() {
+    Title title;
+    title.policy.InPlace(Begin, End, true, title.frames, title.busyMs, title.nowMs);
+    title.frames = 1;
+    title.busyMs = 91.0;
+    title.nowMs += FrameMs;
+    bool inPlace = title.policy.InPlace(Begin, End, true, title.frames, title.busyMs, title.nowMs);
+    for (int advance = 0; advance < 3; ++advance) {
+        const auto frames = title.frames + 12;
+        const auto busyMs = title.busyMs + 12.0 * (inPlace ? 73.0 : 91.0);
+        const auto nowMs = title.nowMs + 12 * FrameMs;
+        inPlace = title.policy.InPlace(Begin, End, true, frames, busyMs, nowMs);
+        title.frames = frames;
+        title.busyMs = busyMs;
+        title.nowMs = nowMs;
+    }
+    Require(title.Count("(not measured)") == 1, "a sparse probe did not report insufficient measurements");
+    Require(title.Count("next probe in 20 s") == 1, "a sparse probe did not schedule the 20 s retry");
+
+    const auto earlyFrames = title.frames + 199;
+    const auto earlyBusyMs = title.busyMs + 199.0 * (inPlace ? 73.0 : 91.0);
+    const auto earlyNowMs = title.nowMs + 199 * FrameMs;
+    inPlace = title.policy.InPlace(Begin, End, true, earlyFrames, earlyBusyMs, earlyNowMs);
+    title.frames = earlyFrames;
+    title.busyMs = earlyBusyMs;
+    title.nowMs = earlyNowMs;
+    Require(title.Count("(not measured)") == 1, "the sparse probe retried before its 20 s delay elapsed");
+
+    const auto retryFrames = title.frames + 1;
+    const auto retryBusyMs = title.busyMs + (inPlace ? 73.0 : 91.0);
+    const auto retryNowMs = title.nowMs + FrameMs;
+    inPlace = title.policy.InPlace(Begin, End, true, retryFrames, retryBusyMs, retryNowMs);
+    title.frames = retryFrames;
+    title.busyMs = retryBusyMs;
+    title.nowMs = retryNowMs;
+    for (int frame = 0; frame < 100; ++frame) {
+        const auto frames = title.frames + 1;
+        const auto busyMs = title.busyMs + (inPlace ? 73.0 : 91.0);
+        const auto nowMs = title.nowMs + FrameMs;
+        inPlace = title.policy.InPlace(Begin, End, true, frames, busyMs, nowMs);
+        title.frames = frames;
+        title.busyMs = busyMs;
+        title.nowMs = nowMs;
+    }
+    Require(inPlace, "a complete retry did not select in-place access after a clear advantage");
+    Require(title.Count("-> in place") == 1, "the retry did not report its in-place decision exactly once");
+}
+
 void CheckSceneChangeProbesAgain() {
     Title title;
     const std::int64_t changeMs = 60000;
@@ -147,6 +195,7 @@ int main() {
         CheckFasterStagedStaysStaged();
         CheckNoiseKeepsTheMode();
         CheckBackOffGrowsToTheCap();
+        CheckSparseProbeRetries();
         CheckSceneChangeProbesAgain();
         CheckSmallElementIsNotProbed();
         CheckMovedElementsAreForgotten();
