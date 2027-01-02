@@ -1371,12 +1371,46 @@ int32_t APS5_VABI NestedCommitFilter(char16_t* outText, uint32_t* outTextLength,
 int32_t APS5_VABI UpdateOnJoinedBreak(char16_t* outText, uint32_t* outTextLength, const char16_t* sourceText,
                                       uint32_t sourceTextLength) {
     std::u16string_view text(sourceText, sourceTextLength);
-    if (text == u"a\r\nb" || text == u"a\r\n\r\nb" || text == u"ab\r\nb") g_nestedUpdateRc = sceImeUpdate(Record);
+    if (text == u"a\n\r\nb" || text == u"a\r\nb" || text == u"a\r\n\r\nb" || text == u"ab\r\nb") {
+        g_nestedUpdateRc = sceImeUpdate(Record);
+    }
     if (text == u"a\r\n\r\nb") text = u"a\rZ\n\r\nb";
     if (text == u"ab\r\nb") text.remove_prefix(2);
     std::memcpy(outText, text.data(), text.size() * sizeof(char16_t));
     *outTextLength = static_cast<uint32_t>(text.size());
     return 0;
+}
+
+int32_t APS5_VABI RestoreNestedText(char16_t* outText, uint32_t* outTextLength, const char16_t* sourceText,
+                                    uint32_t sourceTextLength) {
+    std::u16string_view text(sourceText, sourceTextLength);
+    if (text == u"a" || text == u"aa") Require(sceImeUpdate(Record) == 0, "run nested tentative edit");
+    if (text == u"a") text = u"aa";
+    else if (text == u"aa") text = u"a";
+    else if (text == u"aax") text = u"aa";
+    std::memcpy(outText, text.data(), text.size() * sizeof(char16_t));
+    *outTextLength = static_cast<uint32_t>(text.size());
+    return 0;
+}
+
+void CheckNestedRollbackCaret() {
+    Buffers buffers;
+    Param param = MakeParam(buffers, 16);
+    param.filter = reinterpret_cast<ImeTextFilter>(&RestoreNestedText);
+    Require(sceImeOpen_nid_postfix(&param, nullptr) == 0, "open for nested rollback");
+    Drain();
+    Require(sceImeSetText(u"aa", 2) == 0, "set repeated text");
+    Caret caret{};
+    Require(sceImeSetCaret(&caret) == 0, "start before the first letter");
+    Publish(ImeHostInputKind::Delete);
+    Publish(ImeHostInputKind::End);
+    Publish(ImeHostInputKind::Text, "a");
+    Publish(ImeHostInputKind::Text, "x");
+    RequireCaretSteps(Drain(), 2, 1);
+    ImeKeyboardView view;
+    Require(ImeReadKeyboardView_nid_postfix(view) && view.text == u"aa" && view.caret == 1,
+            "host and guest agree after nested rollback");
+    Require(sceImeClose_nid_postfix() == 0, "close after nested rollback");
 }
 
 void CheckNestedEraseAtJoinedBreak() {
@@ -1426,6 +1460,18 @@ void CheckNestedEraseAtJoinedBreak() {
     rollback({Input::Right}, {right, right, left}, u"a\rZ\nX\r\nb", 4);
     rollback({Input::End, Input::Left}, {right, right, right, right, right, left, right}, u"a\rZ\n\r\nbX", 7);
     rollback({Input::End, Input::Left, Input::Left}, {right, right, right, right, right, left, left, left}, u"a\rZ\nX\r\nb", 4);
+    Require(sceImeSetText(u"\n\r\nb", 4) == 0, "set breaks before nested commit");
+    caret.index = 0;
+    Require(sceImeSetCaret(&caret) == 0, "start before breaks");
+    Publish(Input::Text, "a");
+    Publish(Input::Text, "\rZ");
+    Publish(Input::Backspace);
+    Publish(Input::Right);
+    const auto committed = Drain();
+    Require(committed.size() == 4, "rollback after nested commit corrects the caret");
+    Require(committed[0].id == EventUpdateText && committed[0].param.text.caret_index == 3, "nested commit at Z");
+    RequireCaretSteps({committed[1], committed[2]}, right, 2);
+    RequireCaretSteps({committed[3]}, left, 1);
     Require(sceImeSetText(u"ab\rZ\nb", 6) == 0, "set text before filtered removal");
     caret.index = 4;
     Require(sceImeSetCaret(&caret) == 0, "set caret before filtered removal");
@@ -1773,6 +1819,7 @@ int main() {
     CheckRefusedFilterKeepsCaret();
     CheckRefusedFilterKeepsNestedCommit();
     CheckNestedEraseAtJoinedBreak();
+    CheckNestedRollbackCaret();
     CheckStaleOuterFilterAfterNestedCommit();
     CheckHostEvents();
     CheckMultilineHostNavigation();

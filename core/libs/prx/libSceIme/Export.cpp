@@ -116,6 +116,7 @@ struct Session {
     bool hasCommittedText = false;
     std::uint32_t caret = 0;
     std::uint32_t reportedCaret = 0;
+    std::size_t filterDepth = 0;
     std::deque<ImeEvent> events;
     std::deque<PendingInput> hostInputs;
     ImeComposition composition;
@@ -258,6 +259,7 @@ bool SyncBuffers(Session& session, const std::u16string& text) {
     }
     session.committedText = text;
     session.hasCommittedText = true;
+    session.filterDepth = 0;
     ++session.committedRevision;
     errno = savedErrno;
     return true;
@@ -345,7 +347,7 @@ void RestoreRefusedFilteredEdit(Session& session, const std::u16string& oldText,
     if (navigated != 0) MoveCaretOutOfCrLf(session.text, session.caret);
     NormalizeCaret(session);
     const auto reported = session.reportedCaret;
-    if (reported != session.caret && session.text == session.committedText) {
+    if (session.filterDepth == 0 && reported != session.caret) {
         if (reported > session.caret) QueueCaretSteps(session, CaretMoveLeft, reported - session.caret);
         else QueueCaretSteps(session, CaretMoveRight, session.caret - reported);
     }
@@ -1313,7 +1315,8 @@ int APS5_VABI sceImeUpdate(EventHandler handler) {
                     filterText = g_session->text;
                     filterOldText = outcome.deferred->oldText;
                     filterOldCaret = outcome.deferred->oldCaret;
-                    if (filterOldText == g_session->committedText) g_session->reportedCaret = filterOldCaret;
+                    if (g_session->filterDepth == 0) g_session->reportedCaret = filterOldCaret;
+                    ++g_session->filterDepth;
                     filterEditCaret = g_session->caret;
                     if (filterText.size() < filterOldText.size()) MoveCaretOutOfCrLf(filterText, g_session->caret);
                     filterTentativeCaret = g_session->caret;
@@ -1336,6 +1339,7 @@ int APS5_VABI sceImeUpdate(EventHandler handler) {
             const bool accepted = RunTextFilter(filter, filterText, filterMaxLength, filterMultiline, &filtered);
             std::lock_guard lock(g_imeMutex);
             if (g_session && g_session->id == sessionId) {
+                if (g_session->committedRevision == sessionCommittedRevision) --g_session->filterDepth;
                 if (g_session->revision == sessionRevision && g_session->committedRevision == sessionCommittedRevision) {
                     if (!CommitFilteredEdit(*g_session, accepted ? &filtered : nullptr, filterOldText, filterOldCaret,
                                             filterTentativeCaret, filterEditCaret)) {
