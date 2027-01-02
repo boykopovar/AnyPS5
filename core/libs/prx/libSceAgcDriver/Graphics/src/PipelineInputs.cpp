@@ -155,7 +155,7 @@ struct RecordHeader {
 static_assert(sizeof(RecordHeader) == 32 && std::is_trivially_copyable_v<RecordHeader>);
 
 constexpr std::uint32_t HashedRecordHeaderFormat = 4u;
-static_assert(PipelineJournalFileFormat == 24u, "portable graphics records store a journal recipe without its version: raise PipelineInputsRecordVersion and PortableGraphicsMinimumRecordVersion with the recipe layout");
+static_assert(PipelineJournalFileFormat == 25u, "portable graphics records store a journal recipe without its version: raise PipelineInputsRecordVersion and PortableGraphicsMinimumRecordVersion with the recipe layout");
 
 bool readableFormat(std::uint32_t format) {
     return format >= PipelineInputsMinimumFormat && format <= PipelineInputsFormat;

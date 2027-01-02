@@ -665,6 +665,8 @@ inline PrecompileOutcome PrecompileJournaledRequest(
             context.emulateBarycentrics = entry.graphics->emulateBarycentrics;
             context.meshLayerLocation = entry.graphics->meshLayerLocation;
             context.specializedImageSelectors = entry.graphics->specializedImageSelectors;
+            context.tessellationConstants = entry.graphics->tessellationConstants;
+            context.geometry = entry.graphics->geometry;
             graphics = std::move(context);
         }
         ShaderRecompiler::RecompileRequest request{};

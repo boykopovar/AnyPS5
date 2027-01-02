@@ -424,7 +424,7 @@ PipelineInputGenerator generatorOf(const State& state, std::span<const CompiledS
     using Stage = ShaderRecompiler::ShaderStage;
     const bool tessellation = shader.stage == Stage::TessellationControl || shader.stage == Stage::TessellationEvaluation;
     if (state.rectList && tessellation) return PipelineInputGenerator::RectList;
-    if (shader.stage == Stage::Geometry) return state.stages.tessellationGeometry ? PipelineInputGenerator::TessellationCaptureGeometry : StereoGeometryStage(state, shaders) ? PipelineInputGenerator::StereoGeometry : PipelineInputGenerator::BarycentricGeometry;
+    if (shader.stage == Stage::Geometry) return state.stages.legacyGeometry ? PipelineInputGenerator::Guest : state.stages.tessellationGeometry ? PipelineInputGenerator::TessellationCaptureGeometry : StereoGeometryStage(state, shaders) ? PipelineInputGenerator::StereoGeometry : PipelineInputGenerator::BarycentricGeometry;
     if (!tessellation || registered || state.stages.tessellation) return PipelineInputGenerator::Guest;
     const auto fragment = std::ranges::find_if(shaders, [](const CompiledShader& candidate) { return candidate.stage == Stage::Fragment; });
     if (fragment != shaders.end() && fragment->program != nullptr && fragment->program->barycentricEmulation.active) return PipelineInputGenerator::BarycentricTessellation;

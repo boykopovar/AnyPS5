@@ -388,7 +388,7 @@ DrawFinisher::Pending heldWrites(const DrawTail& tail) {
     }
     const auto& roles = tail.decode->roles;
     for (std::size_t i = 0; i < tail.matched.size(); ++i) {
-        if (i < roles.size() && roles[i] == ShaderRecompiler::ProgramRole::GeometryBack) continue;
+        if (i < roles.size() && ShaderRecompiler::LinkedOnlyRole(roles[i])) continue;
         const auto& variant = tail.matched[i];
         if (variant == nullptr || variant->compiled == nullptr) {
             const bool candidates = !tail.drawHit && i < tail.dataCandidates.size() && !tail.dataCandidates[i].empty();
@@ -435,14 +435,14 @@ bool DeferredDrawLookup() {
 
 void DecodeStageVertexInfo(DrawTail& tail, std::size_t i) {
     using Stage = ShaderRecompiler::ShaderStage;
-    using Role = ShaderRecompiler::ProgramRole;
     const auto& program = (*tail.programs)[i];
-    if (program.binary.stage == Stage::Fragment || tail.decode->roles[i] == Role::GeometryBack) return;
+    if (program.binary.stage == Stage::Fragment || ShaderRecompiler::LinkedOnlyRole(tail.decode->roles[i])) return;
     const auto& graphics = tail.decode->state;
     auto& info = tail.vertexInfos[i];
     info = DecodeOrderedVertexStageInfo(program.binary.header, program.binary.headerAddress, program.userData, tail.decodeReads[i], program.hiddenUserWords);
     if (!info) return;
-    info->paClVsOutCntl = PositionExportLayout(program.snapshot.get(), program.codeOffset, program.binary.code, tail.reg207, program.tailContinuation.get()) | graphics.layerExports | graphics.viewportExports;
+    const auto& exporter = PositionExportProgram(*tail.programs, tail.decode->roles, i);
+    info->paClVsOutCntl = PositionExportLayout(exporter.snapshot.get(), exporter.codeOffset, exporter.binary.code, tail.reg207, exporter.tailContinuation.get()) | graphics.layerExports | graphics.viewportExports;
     info->depthRemapMode = graphics.depthRemap.mode;
     Graphics::ApplyPointSize(graphics, *info);
     Graphics::ApplyInstanceStepRate(graphics, *info);
@@ -859,7 +859,8 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
     tail.dataCandidates.resize(programs.size());
     tail.reused.assign(programs.size(), false);
     tail.stageData.resize(programs.size());
-    tail.stageEntries = useDrawEntries && !(graphics.stages.tessellation && !drawParameters.indirect && drawParameters.instanceCount > 1u);
+    const bool onChipTessellation = graphics.stages.tessellation && graphics.stages.tessellation->onChip;
+    tail.stageEntries = useDrawEntries && !onChipTessellation && !(graphics.stages.tessellation && !drawParameters.indirect && drawParameters.instanceCount > 1u);
     tail.submission = &submission;
     tail.traceToken = traceToken;
     tail.trace = {traceToken, submission.serial, submission.queue, packetOffset, graphics.hasColorTarget ? graphics.color.address : 0};
@@ -1097,6 +1098,11 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
     const auto compareRequired = [&] {
         return tail.behindWait || !tail.userPatches.empty() || (shaderMemory != nullptr && shaderMemory->ServedKnownValues()) || std::any_of(tail.programs->begin(), tail.programs->end(), [](const DrawProgram& program) { return !program.nullPixel && program.binary.header.empty(); });
     };
+    const auto captureChanged = [&](std::span<Graphics::GuestMemorySnapshot> compared) {
+        if (capturedMemoryChanged(memory, compared, nullptr, compareRequired())) return true;
+        const auto pinned = shaderMemory != nullptr ? shaderMemory->PinnedRegions() : std::vector<ShaderRecompiler::MemoryRegion>{};
+        return !pinned.empty() && capturedMemoryChanged(pinned, {}, nullptr, true);
+    };
     auto& results = tail.results;
     auto& compiledStages = tail.compiledStages;
     auto& stages = tail.stages;
@@ -1147,7 +1153,7 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
     const auto locate = [&](std::uint32_t location) -> std::optional<std::pair<std::size_t, std::size_t>> {
         if (location == 0x280u) return std::nullopt;
         for (std::size_t i = 0; i < programs.size(); ++i) {
-            if (roles[i] == Role::Fragment || roles[i] == Role::GeometryBack || location < programs[i].userDataBase) continue;
+            if (roles[i] == Role::Fragment || ShaderRecompiler::LinkedOnlyRole(roles[i]) || location < programs[i].userDataBase) continue;
             const auto word = location - programs[i].userDataBase + programs[i].hiddenUserWords;
             if (word < programs[i].userData.size()) return std::make_pair(i, static_cast<std::size_t>(word));
         }
@@ -1155,11 +1161,12 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
     };
     const auto decodeVertexInfo = [&](std::size_t i) {
         const auto& program = programs[i];
-        if (program.binary.stage == Stage::Fragment || roles[i] == Role::GeometryBack) return;
+        if (program.binary.stage == Stage::Fragment || ShaderRecompiler::LinkedOnlyRole(roles[i])) return;
         decodeReads[i].clear();
         vertexInfos[i] = Graphics::DecodeVertexStageInfo(program.binary.header, program.binary.headerAddress, program.userData, &decodeReads[i], false, program.hiddenUserWords);
         if (vertexInfos[i]) {
-            vertexInfos[i]->paClVsOutCntl = PositionExportLayout(program.snapshot.get(), program.codeOffset, program.binary.code, tail.reg207, program.tailContinuation.get()) | graphics.layerExports | graphics.viewportExports;
+            const auto& exporter = PositionExportProgram(programs, roles, i);
+            vertexInfos[i]->paClVsOutCntl = PositionExportLayout(exporter.snapshot.get(), exporter.codeOffset, exporter.binary.code, tail.reg207, exporter.tailContinuation.get()) | graphics.layerExports | graphics.viewportExports;
             vertexInfos[i]->depthRemapMode = graphics.depthRemap.mode;
             Graphics::ApplyPointSize(graphics, *vertexInfos[i]);
             Graphics::ApplyInstanceStepRate(graphics, *vertexInfos[i]);
@@ -1246,7 +1253,7 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
         return std::nullopt;
     };
     for (std::size_t i = 0; i < programs.size(); ++i) {
-        if (roles[i] == Role::GeometryBack) continue;
+        if (ShaderRecompiler::LinkedOnlyRole(roles[i])) continue;
         const auto& program = programs[i];
         pushCursorBytes = Graphics::StagePushOffset(pushCursorBytes, program.binary.stage, fixedSlots);
         require(pushCursorBytes <= Graphics::PushBlockBytes(fixedSlots), "stage push constant offset exceeds the pipeline push constant block");
@@ -1592,7 +1599,7 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
                     drainBeforeInline();
                     lockForDraw();
                     runCaptureCheckHook();
-                    if (tail.queue != nullptr && capturedMemoryChanged(memory, snapshots, nullptr, compareRequired())) {
+                    if (tail.queue != nullptr && captureChanged(snapshots)) {
                         gpuLock.unlock();
                         const RecaptureScope recapture;
                         return draw(*tail.queue, tail.packet, submission, tail.packetOffset, rejected, *tail.split);
@@ -1812,7 +1819,7 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
             }
             if (pipelined && pipelinedIndirect && record == lastDrawable && !gpuLock.owns_lock() && deferredLabels().labels.empty()) {
                 runCaptureCheckHook();
-                if (tail.queue != nullptr && capturedMemoryChanged(memory, {}, nullptr, compareRequired())) {
+                if (tail.queue != nullptr && captureChanged({})) {
                     const RecaptureScope recapture;
                     return draw(*tail.queue, tail.packet, submission, tail.packetOffset, rejected, *tail.split);
                 }
@@ -1839,7 +1846,7 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
             lockForDraw();
             if (!recordedOne) {
                 runCaptureCheckHook();
-                if (tail.queue != nullptr && capturedMemoryChanged(memory, snapshots, nullptr, compareRequired())) {
+                if (tail.queue != nullptr && captureChanged(snapshots)) {
                     gpuLock.unlock();
                     const RecaptureScope recapture;
                     return draw(*tail.queue, tail.packet, submission, tail.packetOffset, rejected, *tail.split);
@@ -1858,7 +1865,7 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
     }
 
     std::vector<std::shared_ptr<DispatchVariant>> recipeStages;
-    if (registerKey && !drawParameters.indirect && !patchedStages && !graphics.stages.tessellationGeometry && Graphics::DrawRecipes()) {
+    if (registerKey && !drawParameters.indirect && !patchedStages && !graphics.stages.tessellationGeometry && !(graphics.stages.tessellation && graphics.stages.tessellation->onChip) && Graphics::DrawRecipes()) {
         recipeStages.reserve(programs.size());
         for (std::size_t i = 0; i < programs.size(); ++i) recipeStages.push_back(drawHit ? (matched[i] != nullptr && matched[i]->donor != nullptr ? matched[i]->donor : matched[i]) : fresh[i]);
         if (std::all_of(recipeStages.begin(), recipeStages.end(), [](const std::shared_ptr<DispatchVariant>& variant) { return variant == nullptr; })) recipeStages.clear();
@@ -1886,7 +1893,7 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
     }
     if (pipelined && (!drawParameters.indirect || pipelinedIndirect) && (tail.queue == nullptr || deferredLabels().labels.empty())) {
         runCaptureCheckHook();
-        if (capturedMemoryChanged(memory, {}, nullptr, compareRequired())) {
+        if (captureChanged({})) {
             const RecaptureScope recapture;
             if (tail.queue != nullptr) return draw(*tail.queue, tail.packet, submission, tail.packetOffset, rejected, *tail.split);
             restartFinishedDraw(tail);
@@ -1917,7 +1924,7 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
     if (pipeline == nullptr && !gpuLock.owns_lock()) pipeline = localDevice->PrebuildDrawPipeline(graphics, stages);
     lockForDraw();
     runCaptureCheckHook();
-    if (tail.queue != nullptr && capturedMemoryChanged(memory, snapshots, nullptr, compareRequired())) {
+    if (tail.queue != nullptr && captureChanged(snapshots)) {
         gpuLock.unlock();
         const RecaptureScope recapture;
         return draw(*tail.queue, tail.packet, submission, tail.packetOffset, rejected, *tail.split);
@@ -1962,6 +1969,14 @@ void Driver::restartFinishedDraw(DrawTail& tail) {
             program.memory = {{{fresh.codeAddress, std::as_bytes(std::span(fresh.code))}, {fresh.headerAddress, fresh.header}}};
             if (fresh.header.empty()) NoteRawGraphicsDraw(fresh);
             program.snapshot = std::move(snapshot);
+        }
+        if (tail.decode->state.stages.legacyGeometry) {
+            auto exports = GeometryCopyExports(*tail.decode, tail.writablePrograms);
+            if (exports != tail.decode->state.stages.legacyGeometry->exports) {
+                auto refreshed = std::make_shared<DrawDecode>(*tail.decode);
+                refreshed->state.stages.legacyGeometry->exports = std::move(exports);
+                tail.decode = std::move(refreshed);
+            }
         }
     }
     if (tail.drawHit && !tail.userPatches.empty()) {

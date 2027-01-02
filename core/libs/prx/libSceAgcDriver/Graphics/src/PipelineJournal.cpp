@@ -57,10 +57,12 @@ static_assert(sizeof(VkStencilOpState) == 28, "VkStencilOpState changed: update 
 static_assert(sizeof(VkVertexInputBindingDescription) == 12, "VkVertexInputBindingDescription changed: update the recipe codec");
 static_assert(sizeof(VkVertexInputAttributeDescription) == 16, "VkVertexInputAttributeDescription changed: update the recipe codec");
 #if defined(__linux__) && defined(__x86_64__) && defined(__GLIBCXX__)
-static_assert(sizeof(State) == 1088, "State changed: update CanonicalPipelineState and the recipe codec");
-static_assert(sizeof(ShaderStages) == 176, "ShaderStages changed: update the recipe codec");
+static_assert(sizeof(State) == 1144, "State changed: update CanonicalPipelineState and the recipe codec");
+static_assert(sizeof(ShaderStages) == 232, "ShaderStages changed: update the recipe codec");
 static_assert(sizeof(ShaderRecompiler::MeshConfiguration) == 44, "MeshConfiguration changed: update the recipe codec");
 static_assert(sizeof(ShaderRecompiler::TessellationConfiguration) == 40, "TessellationConfiguration changed: update the recipe codec");
+static_assert(sizeof(ShaderRecompiler::GeometryConfiguration) == 48, "GeometryConfiguration changed: update the recipe codec");
+static_assert(sizeof(ShaderRecompiler::GeometryCopyExport) == 32, "GeometryCopyExport changed: update the recipe codec");
 #endif
 
 constexpr std::uint32_t FileMagic = 0x4c4a5041u;
@@ -205,6 +207,26 @@ void decodeTessellation(Reader& reader, ShaderRecompiler::TessellationConfigurat
     tessellation.onChip = reader.Bool();
 }
 
+void encodeGeometry(Writer& writer, const ShaderRecompiler::GeometryConfiguration& geometry) {
+    for (const auto value : {geometry.inputVertices, geometry.outputTopology, geometry.maxVertices, geometry.instances, geometry.esgsItemDwords, geometry.vertexDwords}) writer.U32(value);
+    writer.U32(static_cast<std::uint32_t>(geometry.exports.size()));
+    for (const auto& copy : geometry.exports) {
+        for (const auto value : {copy.target, copy.enable, copy.constants, copy.values[0], copy.values[1], copy.values[2], copy.values[3]}) writer.U32(value);
+        writer.Bool(copy.done);
+    }
+}
+
+void decodeGeometry(Reader& reader, ShaderRecompiler::GeometryConfiguration& geometry) {
+    for (auto* value : {&geometry.inputVertices, &geometry.outputTopology, &geometry.maxVertices, &geometry.instances, &geometry.esgsItemDwords, &geometry.vertexDwords}) *value = reader.U32();
+    const auto count = reader.U32();
+    if (count > 36u) throw std::runtime_error("pipeline journal: geometry copy export count exceeds the export targets");
+    geometry.exports.resize(count);
+    for (auto& copy : geometry.exports) {
+        for (auto* value : {&copy.target, &copy.enable, &copy.constants, &copy.values[0], &copy.values[1], &copy.values[2], &copy.values[3]}) *value = reader.U32();
+        copy.done = reader.Bool();
+    }
+}
+
 void encodeState(Writer& writer, const State& state) {
     writer.U32(static_cast<std::uint32_t>(state.stages.path));
     writer.U32(state.stages.vertexWaveSize);
@@ -215,6 +237,7 @@ void encodeState(Writer& writer, const State& state) {
     encodeOptional(writer, state.stages.tessellation, encodeTessellation);
     writer.U32(state.stages.hullWaveSize);
     encodeOptional(writer, state.stages.tessellationGeometry, encodeMesh);
+    encodeOptional(writer, state.stages.legacyGeometry, encodeGeometry);
     writer.Bool(state.depth.has_value());
     if (state.depth) {
         writer.U32(static_cast<std::uint32_t>(state.depth->format));
@@ -307,6 +330,7 @@ void decodeState(Reader& reader, State& state) {
     if (reader.Bool()) decodeTessellation(reader, state.stages.tessellation.emplace());
     state.stages.hullWaveSize = reader.U32();
     if (reader.Bool()) decodeMesh(reader, state.stages.tessellationGeometry.emplace());
+    if (reader.Bool()) decodeGeometry(reader, state.stages.legacyGeometry.emplace());
     if (reader.Bool()) {
         auto& depth = state.depth.emplace();
         depth.format = reader.Enum(VK_FORMAT_ASTC_12x12_SRGB_BLOCK);
@@ -1852,6 +1876,7 @@ State CanonicalPipelineState(const State& state) {
     canonical.stages.tessellation = state.stages.tessellation;
     canonical.stages.hullWaveSize = state.stages.hullWaveSize;
     canonical.stages.tessellationGeometry = state.stages.tessellationGeometry;
+    canonical.stages.legacyGeometry = state.stages.legacyGeometry;
     if (state.depth) {
         DepthTarget depth{};
         depth.format = state.depth->format;
@@ -1917,7 +1942,7 @@ State CanonicalPipelineState(const State& state) {
 
 bool GeneratedPipelineStage(const State& state, std::span<const CompiledShader> shaders, ShaderRecompiler::ShaderStage stage) {
     using Stage = ShaderRecompiler::ShaderStage;
-    if (stage == Stage::Geometry) return true;
+    if (stage == Stage::Geometry) return !state.stages.legacyGeometry;
     const bool tessellation = stage == Stage::TessellationControl || stage == Stage::TessellationEvaluation;
     return tessellation && (state.rectList || BarycentricPatches(state, shaders));
 }

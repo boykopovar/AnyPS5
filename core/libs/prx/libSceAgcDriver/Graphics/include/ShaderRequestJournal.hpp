@@ -13,7 +13,7 @@
 namespace AgcDriver::Graphics {
 
 inline constexpr std::uint32_t ShaderRequestJournalMagic = 0x4a525341u;
-inline constexpr std::uint32_t ShaderRequestJournalFormat = 2u;
+inline constexpr std::uint32_t ShaderRequestJournalFormat = 3u;
 
 struct JournaledGraphicsContext {
     std::uint32_t firstUserSgpr = 0u;
@@ -25,6 +25,8 @@ struct JournaledGraphicsContext {
     bool emulateBarycentrics = false;
     std::uint32_t meshLayerLocation = ShaderRecompiler::BarycentricEmulationLayout::NoLocation;
     bool specializedImageSelectors = false;
+    std::optional<std::array<std::uint32_t, ShaderRecompiler::TessellationConstantWords>> tessellationConstants;
+    std::optional<ShaderRecompiler::GeometryConfiguration> geometry;
 };
 
 struct JournaledShaderRequest {

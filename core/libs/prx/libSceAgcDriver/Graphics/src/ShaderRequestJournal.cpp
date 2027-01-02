@@ -104,7 +104,9 @@ static_assert(fieldCount<ShaderRecompiler::BarycentricEmulation>() == 4, "Baryce
 static_assert(fieldCount<ShaderRecompiler::MeshBarycentricLayout>() == 2, "MeshBarycentricLayout changed: update ShaderRequestJournal codec");
 static_assert(fieldCount<ShaderRecompiler::GraphicsDrawParameters>() == 4, "GraphicsDrawParameters changed: update ShaderRequestJournal codec");
 static_assert(fieldCount<ShaderRecompiler::GuestContext>() == 13, "GuestContext changed: update ShaderRequestJournal codec");
-static_assert(fieldCount<ShaderRecompiler::GraphicsCompileContext>() == 9, "GraphicsCompileContext changed: update ShaderRequestJournal codec");
+static_assert(fieldCount<ShaderRecompiler::GraphicsCompileContext>() == 11, "GraphicsCompileContext changed: update ShaderRequestJournal codec");
+static_assert(fieldCount<ShaderRecompiler::GeometryConfiguration>() == 7, "GeometryConfiguration changed: update ShaderRequestJournal codec");
+static_assert(fieldCount<ShaderRecompiler::GeometryCopyExport>() == 5, "GeometryCopyExport changed: update ShaderRequestJournal codec");
 
 using Hash128 = std::array<std::uint64_t, 2>;
 
@@ -126,6 +128,7 @@ constexpr std::uint32_t MaxTargetMerges = 8u;
 constexpr std::uint32_t MaxLinkedCallFallbacks = 4096u;
 constexpr std::uint32_t MaxSplitStateWords = 4096u;
 constexpr std::uint32_t MaxMeshBarycentricParameters = 64u;
+constexpr std::uint32_t MaxGeometryCopyExports = 36u;
 constexpr std::uint64_t DefaultMaxMiB = 512u;
 constexpr std::uint32_t DefaultInstanceStepRate = 1u;
 
@@ -142,11 +145,14 @@ constexpr std::uint32_t FlagSpecializedImageSelectors = 1u << 9u;
 constexpr std::uint32_t FlagHasLiftedOffsets = 1u << 10u;
 constexpr std::uint32_t FlagInstanceStepRate = 1u << 11u;
 constexpr std::uint32_t FlagMeshLayerLocation = 1u << 12u;
+constexpr std::uint32_t FlagTessellationConstants = 1u << 13u;
+constexpr std::uint32_t FlagGeometryConfiguration = 1u << 14u;
 constexpr std::uint32_t AllRequestFlags =
     FlagHasCompute | FlagHasPixel | FlagHasVertex | FlagHasFloatMode |
     FlagHasGraphics | FlagConvertedSamples | FlagLayerRowSamples | FlagEmulateBarycentrics |
     FlagMeshVerticesPerPrimitive | FlagSpecializedImageSelectors | FlagHasLiftedOffsets |
-    FlagInstanceStepRate | FlagMeshLayerLocation;
+    FlagInstanceStepRate | FlagMeshLayerLocation | FlagTessellationConstants |
+    FlagGeometryConfiguration;
 
 constexpr std::array<std::uint64_t, 2> IdSeeds{0x5eed0001ull, 0x5eed0002ull};
 
@@ -824,6 +830,46 @@ void decodeMeshBarycentrics(Reader& reader, ShaderRecompiler::MeshBarycentricLay
     }
 }
 
+void encodeGeometry(Writer& writer, const ShaderRecompiler::GeometryConfiguration& geometry) {
+    writer.U32(geometry.inputVertices);
+    writer.U32(geometry.outputTopology);
+    writer.U32(geometry.maxVertices);
+    writer.U32(geometry.instances);
+    writer.U32(geometry.esgsItemDwords);
+    writer.U32(geometry.vertexDwords);
+    writer.U32(static_cast<std::uint32_t>(geometry.exports.size()));
+    for (const auto& copy : geometry.exports) {
+        writer.U32(copy.target);
+        writer.U32(copy.enable);
+        writer.U32(copy.constants);
+        for (const auto value : copy.values) writer.U32(value);
+        writer.Bool(copy.done);
+    }
+}
+
+void decodeGeometry(Reader& reader, ShaderRecompiler::GeometryConfiguration& geometry) {
+    geometry = {};
+    geometry.inputVertices = reader.U32();
+    geometry.outputTopology = reader.U32();
+    geometry.maxVertices = reader.U32();
+    geometry.instances = reader.U32();
+    geometry.esgsItemDwords = reader.U32();
+    geometry.vertexDwords = reader.U32();
+    const auto count = reader.U32();
+    if (!reader.Ok() || count > MaxGeometryCopyExports) {
+        reader.Fail();
+        return;
+    }
+    geometry.exports.resize(count);
+    for (auto& copy : geometry.exports) {
+        copy.target = reader.U32();
+        copy.enable = reader.U32();
+        copy.constants = reader.U32();
+        for (auto& value : copy.values) value = reader.U32();
+        copy.done = reader.Bool();
+    }
+}
+
 struct PreparedRecord {
     Hash128 codeId{};
     Hash128 requestId{};
@@ -857,6 +903,7 @@ bool prepareRequestRecord(const ShaderRecompiler::RecompileRequest& request, Pre
     if (request.graphics) {
         if (request.graphics->firstUserSgpr > MaxFirstUserSgpr) return false;
         if (request.graphics->meshBarycentrics && request.graphics->meshBarycentrics->parameters.size() > MaxMeshBarycentricParameters) return false;
+        if (request.graphics->geometry && request.graphics->geometry->exports.size() > MaxGeometryCopyExports) return false;
     }
 
     out.codeId = computeCodeId(request.shader.code);
@@ -890,6 +937,8 @@ bool prepareRequestRecord(const ShaderRecompiler::RecompileRequest& request, Pre
         if (request.graphics->emulateBarycentrics) flags |= FlagEmulateBarycentrics;
         if (request.graphics->specializedImageSelectors) flags |= FlagSpecializedImageSelectors;
         if (request.graphics->meshLayerLocation != ShaderRecompiler::BarycentricEmulationLayout::NoLocation) flags |= FlagMeshLayerLocation;
+        if (request.graphics->tessellationConstants) flags |= FlagTessellationConstants;
+        if (request.graphics->geometry) flags |= FlagGeometryConfiguration;
     }
     if (request.context.convertedSamples) flags |= FlagConvertedSamples;
     if (request.context.layerRowSamples) flags |= FlagLayerRowSamples;
@@ -925,6 +974,10 @@ bool prepareRequestRecord(const ShaderRecompiler::RecompileRequest& request, Pre
     }
     if ((flags & FlagInstanceStepRate) != 0u) writer.U32(request.context.vertex->instanceStepRate);
     if ((flags & FlagMeshLayerLocation) != 0u) writer.U32(request.graphics->meshLayerLocation);
+    if ((flags & FlagTessellationConstants) != 0u) {
+        for (const auto value : *request.graphics->tessellationConstants) writer.U32(value);
+    }
+    if ((flags & FlagGeometryConfiguration) != 0u) encodeGeometry(writer, *request.graphics->geometry);
 
     out.requestId = ShaderRecompiler::HashBytes<2>(canonical, IdSeeds);
     out.requestPayload.clear();
@@ -1050,6 +1103,14 @@ bool decodeRequestRecordPayload(std::span<const std::byte> payload, JournaledSha
         if (!out.graphics) return false;
         out.graphics->meshLayerLocation = reader.U32();
         if (out.graphics->meshLayerLocation == ShaderRecompiler::BarycentricEmulationLayout::NoLocation) return false;
+    }
+    if ((flags & FlagTessellationConstants) != 0u) {
+        if (!out.graphics) return false;
+        for (auto& value : out.graphics->tessellationConstants.emplace()) value = reader.U32();
+    }
+    if ((flags & FlagGeometryConfiguration) != 0u) {
+        if (!out.graphics) return false;
+        decodeGeometry(reader, out.graphics->geometry.emplace());
     }
     return reader.Done();
 }

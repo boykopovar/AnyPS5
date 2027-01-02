@@ -367,15 +367,37 @@ void TestAllStageRoundtrip(const std::filesystem::path& dir) {
     meshReq.graphics->meshLayerLocation = 5u;
     Require(writer.Record(meshReq), "mesh layer location variant was not recorded");
 
+    const std::array<std::uint32_t, TessellationConstantWords> tessConstants{11u, 22u, 33u, 44u, 55u, 66u, 77u, 88u, 99u};
+    tessReq.graphics->tessellationConstants = tessConstants;
+    Require(writer.Record(tessReq), "tessellation constants variant was not recorded");
+
+    RecompileRequest geometryReq{};
+    geometryReq.gcnGuestShaders = true;
+    geometryReq.shader = {ShaderStage::Geometry, 0x60006000ull, tessCode, 0u, {}};
+    geometryReq.context.waveSize = 64u;
+    geometryReq.context.userData = psUserData;
+    geometryReq.layout = {0u, 0u, 0u, 128u};
+    GraphicsCompileContext geometryGraphics{};
+    geometryGraphics.geometry = GeometryConfiguration{1u, 2u, 4u, 3u, 6u, 8u, {
+        GeometryCopyExport{12u, 15u, 8u, {0u, 1u, 2u, 0x3f800000u}, false},
+        GeometryCopyExport{32u, 3u, 0u, {4u, 5u, 6u, 7u}, true},
+    }};
+    geometryReq.graphics = geometryGraphics;
+    Require(writer.Record(geometryReq), "geometry request was not recorded");
+    geometryReq.graphics->geometry->exports[1].values[3] = 9u;
+    Require(writer.Record(geometryReq), "geometry copy export variant was not recorded");
+    geometryReq.graphics->geometry->exports.resize(37u);
+    Require(!writer.Record(geometryReq), "a geometry request with too many copy exports was recorded");
+
     Require(IsShaderRequestJournalFile(path), "journal magic not detected");
     std::vector<JournaledShaderRequest> loaded;
     ShaderRequestJournalLoadStats stats{};
     Require(LoadShaderRequestJournal(path, loaded, &stats), "roundtrip journal failed to load");
     Require(stats.headerValid, "roundtrip header not valid");
     Require(stats.codeRecords == 5u, "unexpected code record count");
-    Require(stats.requestRecords == 8u, "unexpected request record count");
+    Require(stats.requestRecords == 11u, "unexpected request record count");
     Require(stats.droppedRecords == 0u, "unexpected dropped records");
-    Require(loaded.size() == 8u, "unexpected loaded request count");
+    Require(loaded.size() == 11u, "unexpected loaded request count");
 
     const auto& cs = loaded[0];
     Require(cs.stage == ShaderStage::Compute && !cs.gcnGuestShaders && cs.codeAddress == 0x10001000ull, "compute header mismatch");
@@ -427,6 +449,14 @@ void TestAllStageRoundtrip(const std::filesystem::path& dir) {
     Require(tess.graphics.has_value() && tess.graphics->tessellation.has_value(), "tessellation config missing");
     Require(tess.graphics->tessellation->breakAtInstance && tess.graphics->tessellation->instancePatches == 16u && tess.graphics->tessellation->drawParameters && tess.graphics->tessellation->mergedHull && tess.graphics->tessellation->onChip, "tessellation fields mismatch");
     Require(tess.graphics->drawIndexCount == 300u && tess.graphics->drawInstanceCount == 4u, "tessellation draw counts mismatch");
+    Require(!tess.graphics->tessellationConstants, "absent tessellation constants mismatch");
+    const auto& constants = loaded[8];
+    Require(constants.graphics && constants.graphics->tessellation && constants.graphics->tessellation->onChip && constants.graphics->tessellationConstants == tessConstants && constants.requestId != tess.requestId, "tessellation constants mismatch");
+    Require(!tess.graphics->geometry && !constants.graphics->geometry, "absent geometry configuration mismatch");
+    const auto& geometry = loaded[9];
+    Require(geometry.stage == ShaderStage::Geometry && geometry.gcnGuestShaders && geometry.graphics && geometry.graphics->geometry == geometryGraphics.geometry, "geometry configuration mismatch");
+    const auto& copied = loaded[10];
+    Require(copied.graphics && copied.graphics->geometry && copied.graphics->geometry->exports.size() == 2u && copied.graphics->geometry->exports[1].values[3] == 9u && copied.graphics->geometry->exports[1].done && copied.requestId != geometry.requestId, "geometry copy export mismatch");
 }
 
 void TestDedupAndTornTail(const std::filesystem::path& dir) {

@@ -81,6 +81,7 @@ std::uint32_t EmitMeshRestartWord(SpirvValueEmitContext& ctx, const IrValue& ins
 std::uint32_t EmitMeshCapturedWord(SpirvValueEmitContext& ctx, const IrValue& inst);
 std::uint32_t EmitGetTessellationAttribute(SpirvValueEmitContext& ctx, const IrValue& inst);
 void EmitSetTessellationAttribute(SpirvValueEmitContext& ctx, const IrValue& inst);
+void EmitGeometryVertex(SpirvValueEmitContext& ctx, const IrValue& inst);
 std::uint32_t EmitGetUserData(SpirvEmitterState& state, ScalarReg reg);
 std::uint32_t EmitGetBuiltin(SpirvValueEmitContext& ctx, const IrValue* kind, const IrValue* index);
 std::uint32_t EmitUndefU1(SpirvEmitterState& state, const IrValue& inst);
