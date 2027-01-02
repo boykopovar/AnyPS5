@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/MemoryAccounting.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "VulkanTestDevice.hpp"
 #ifdef __linux__
@@ -75,28 +76,42 @@ GuestAllocations::Mapped Register(std::uint8_t* memory, std::uint64_t size) {
     return ranges;
 }
 
-void FillAndCheck(AgcDriver::VulkanDevice& device, std::uint8_t* begin, std::uint32_t value, const std::string& what) {
-    std::memset(begin - 65536, 0x44, static_cast<std::size_t>(RangeBytes + 131072));
+std::string ImportSizes(const AgcDriver::VulkanDevice& device, std::uint64_t expected, bool& found) {
+    const auto snapshot = AgcDriver::Graphics::MemoryAccounting::Read(AgcDriver::VulkanDeviceTestAccess::ContextOf(device).device);
+    Require(snapshot.complete, "chunk window import: the memory accounting is incomplete");
+    std::string sizes;
+    found = false;
+    for (const auto& allocation : snapshot.allocations) {
+        if (allocation.category != "dma-buf import") continue;
+        found = found || allocation.bytes == expected;
+        sizes += " " + std::to_string(allocation.bytes);
+    }
+    return sizes;
+}
+
+void FillAndCheck(AgcDriver::VulkanDevice& device, std::uint8_t* begin, std::uint64_t bytes, std::uint32_t value, const std::string& what) {
+    std::memset(begin - 65536, 0x44, static_cast<std::size_t>(bytes + 131072));
     bool filled = false;
     {
         std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
         const std::array<std::uint32_t, 4> pattern{value, value, value, value};
-        filled = device.FillBuffer(reinterpret_cast<std::uint64_t>(begin), RangeBytes, pattern);
+        filled = device.FillBuffer(reinterpret_cast<std::uint64_t>(begin), bytes, pattern);
         device.WaitIdle();
     }
     Require(filled, what + ": the fill was not served by the import");
-    for (std::uint64_t offset = 0; offset < RangeBytes; offset += 4) {
+    for (std::uint64_t offset = 0; offset < bytes; offset += 4) {
         std::uint32_t stored = 0;
         std::memcpy(&stored, begin + offset, sizeof(stored));
         Require(stored == value, what + ": the GPU fill did not reach the backing memory at offset " + std::to_string(offset));
     }
-    Require(begin[-1] == 0x44 && begin[RangeBytes] == 0x44, what + ": the GPU fill reached past its range");
+    Require(begin[-1] == 0x44 && begin[bytes] == 0x44, what + ": the GPU fill reached past its range");
 }
 
 }
 
 int main() {
     try {
+        setenv("APS5_TRACE_MEMORY_BUDGET", "1", 1);
         const int udmabuf = open("/dev/udmabuf", O_RDWR | O_CLOEXEC);
         if (udmabuf < 0) {
             std::printf("skipped, /dev/udmabuf is not accessible\n");
@@ -123,16 +138,26 @@ int main() {
             return VulkanTestSkipped;
         }
         Require(insideShape.chunked && !insideShape.ownMemory, "chunk window import: a range inside one chunk was not bound into the chunk import");
-        FillAndCheck(*device, inside, 0x1A51DE00u, "range inside one chunk");
+        FillAndCheck(*device, inside, RangeBytes, 0x1A51DE00u, "range inside one chunk");
         GuestAllocations::Mutation().Remove(inside);
 
-        auto* straddling = mapping + ChunkBytes - RangeBytes / 2;
-        device->ImportGuestMemory(Register(straddling, RangeBytes), GuestAllocations::GuestAllocationsGeneration_nid_postfix(), false);
-        const auto straddlingShape = ShapeOf(*device, reinterpret_cast<std::uint64_t>(straddling), static_cast<std::size_t>(RangeBytes));
-        Require(straddlingShape.found && straddlingShape.dmaBuf, "chunk window import: a 2 MiB range across a chunk boundary was not imported through dma-buf");
-        Require(straddlingShape.chunked && !straddlingShape.ownMemory, "chunk window import: a 2 MiB range across a chunk boundary was imported as a buffer object of its own instead of being bound into the chunk window that holds it");
-        FillAndCheck(*device, straddling, 0x5A9D1E00u, "range across a chunk boundary");
-        GuestAllocations::Mutation().Remove(straddling);
+        const auto across = [&](std::uint64_t below, std::uint64_t above, std::uint64_t window, std::uint32_t value, const std::string& what) {
+            auto* begin = mapping + ChunkBytes - below;
+            const auto bytes = below + above;
+            device->ImportGuestMemory(Register(begin, bytes), GuestAllocations::GuestAllocationsGeneration_nid_postfix(), false);
+            const auto shape = ShapeOf(*device, reinterpret_cast<std::uint64_t>(begin), static_cast<std::size_t>(bytes));
+            Require(shape.found && shape.dmaBuf, "chunk window import: " + what + " was not imported through dma-buf");
+            Require(shape.chunked && !shape.ownMemory, "chunk window import: " + what + " was imported as a buffer object of its own instead of being bound into a chunk window");
+            bool sized = false;
+            const auto sizes = ImportSizes(*device, window, sized);
+            Require(sized, "chunk window import: " + what + " has no import of " + std::to_string(window) + " bytes, only of" + sizes);
+            FillAndCheck(*device, begin, bytes, value, what);
+            GuestAllocations::Mutation().Remove(begin);
+        };
+        constexpr std::uint64_t MiB = std::uint64_t{1} << 20u;
+        across(RangeBytes / 2, RangeBytes / 2, 2 * MiB, 0x5A9D1E00u, "a 2 MiB range across a chunk boundary");
+        across(9 * MiB, 65536, 17 * MiB, 0x5A9D1E01u, "a range mostly below a chunk boundary");
+        across(65536, 20 * MiB, 33 * MiB, 0x5A9D1E02u, "a range mostly above a chunk boundary");
 
         std::cout << "AGC chunk window dma-buf import tests passed\n";
         return 0;
