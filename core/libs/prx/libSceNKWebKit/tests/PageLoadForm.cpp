@@ -66,13 +66,31 @@ void TestRefusedForms() {
     RequirePart(redirected.Go(-1), "\nfail WebKitErrorDomain 102 ");
     RequireText(TakeText(), request);
 
-    server->Serve("send", {Reply{}});
-    FormScene again("send", PostOf());
-    again.onAction = useThenIgnore;
-    RequirePart(again.Go(-1), " 302 'Load request cancelled' send");
-    RunUntilIdle();
-    RequireText(TakeText(), request);
-    RequireText(TitleOf(again), "B");
+    std::optional<Owned> kept;
+    const auto useThenKeep = [&kept](Scene& scene, const void* listener) {
+        scene.onAction = [&kept](Scene&, const void* second) { kept.emplace(WKRetain(second)); };
+        WKFramePolicyListenerUse(listener);
+    };
+    enum class Answer { Accepted, Refused, Ignored };
+    for (const auto answer : {Answer::Accepted, Answer::Refused, Answer::Ignored}) {
+        const bool isAccepted = answer == Answer::Accepted;
+        server->Serve("send", {Reply{}, PageOf("<title>Sent</title>")});
+        FormScene again("send", PostOf());
+        again.ListenToState();
+        if (answer == Answer::Refused) again.onAction = useThenIgnore;
+        if (answer == Answer::Ignored) again.onAction = useThenKeep;
+        WKPageGoToBackForwardListItem(again.page, WKBackForwardListGetItemAtIndex(WKPageGetBackForwardList(again.page), -1));
+        again.RunUntil({isAccepted ? "\nfinish" : "\nfail "});
+        RunUntilIdle();
+        if (answer == Answer::Ignored) WKPageStopLoading(again.page);
+        RunUntilIdle();
+        const auto events = again.Take();
+        const auto failure = events.find("\nfail WebKitErrorDomain 302 'Load request cancelled' send");
+        Require(failure != std::string::npos && CountOf(events.substr(0, failure), "\nnetwork") == 2);
+        Require(CountOf(events, "\nnetwork") == (isAccepted ? 4 : 2));
+        RequireText(TakeText(), isAccepted ? request + request : request);
+        RequireText(TitleOf(again), isAccepted ? "Sent" : "B");
+    }
 }
 
 constexpr const char* kContinue = "HTTP/1.1 100 Continue\r\n\r\n";

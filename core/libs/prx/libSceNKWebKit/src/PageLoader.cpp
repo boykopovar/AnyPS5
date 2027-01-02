@@ -1987,7 +1987,7 @@ void PageLoader::webPageReload(const Retained<Navigation>& navigation, const Ret
 }
 
 void PageLoader::webPageSendFormAgain(const Load& load) {
-    webPageEndProvisionalLoad(CancelledError(), true);
+    webPageEndProvisionalLoad(CancelledError());
     const auto again = LoadOfItem(load->targetItem, nullptr);
     again->pageSettings = load->pageSettings;
     again->looksForCachedAnswer = false;
