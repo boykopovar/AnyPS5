@@ -120,7 +120,7 @@ class TitlesTests(unittest.TestCase):
         catalog = {"PPSA00001": {"pad": pad}}
         self.assertEqual(title_run.load_titles(self.write(catalog)), catalog)
         pad["repeat"] = 2297
-        with self.assertRaisesRegex(ValueError, "PPSA00001: timeline command file .*runtime reads at most 65536"):
+        with self.assertRaisesRegex(ValueError, "PPSA00001: repeat 2297 .*largest legal repeat is 2296"):
             title_run.load_titles(self.write(catalog))
 
     def test_hostapp_from_app0_requires_a_boolean(self):

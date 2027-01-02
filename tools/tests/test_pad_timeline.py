@@ -162,14 +162,14 @@ class TimelineTests(unittest.TestCase):
             "716300 100 18432", "716600 200 64", "717000 100 18432", "717300 200 64",
         ])
         self.assertEqual(rows[-2:], ["1433100 100 18432", "1433400 200 64"])
-        with self.assertRaisesRegex(ValueError, "1 to 4096 events after repetition"):
+        with self.assertRaisesRegex(ValueError, "largest legal repeat is 2048"):
             pad_timeline.compile_timeline(self.document, 42, 2049, 0)
 
     def test_command_file_fits_the_runtime_read_limit(self):
         document = {"version": 1, "events": [
             {"at_ms": 0, "hold_ms": 1, "buttons": ["cross"], "left_stick": [255, 255], "right_stick": [255, 255]}]}
         self.assertEqual(len(pad_timeline.compile_timeline(document, 10**6, 2297, 0).encode("ascii")), 64 * 1024)
-        with self.assertRaisesRegex(ValueError, "65537 bytes; the runtime reads at most 65536"):
+        with self.assertRaisesRegex(ValueError, "largest legal repeat is 2296"):
             pad_timeline.compile_timeline(document, 10**7, 2297, 0)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -179,7 +179,7 @@ class TimelineTests(unittest.TestCase):
             timeline.write_text(json.dumps(document), encoding="utf-8")
             result = self.run_cli(timeline, output, "--repeat", "4096", "--gap-ms", "0")
             self.assertEqual(result.returncode, 2, result.stderr)
-            self.assertIn("the runtime reads at most 65536", result.stderr)
+            self.assertIn("largest legal repeat is", result.stderr)
             self.assertNotIn("Queued", result.stdout)
             self.assertEqual(output.read_bytes(), original)
 
@@ -188,7 +188,7 @@ class TimelineTests(unittest.TestCase):
         self.assertEqual(
             pad_timeline.compile_timeline(document, 42, 2, 3590000),
             "APS5_PAD_TIMELINE 1 42 2\n0 5000 16384\n3595000 5000 16384\n")
-        with self.assertRaisesRegex(ValueError, "repeated timeline exceeds one hour"):
+        with self.assertRaisesRegex(ValueError, "largest legal repeat is 1"):
             pad_timeline.compile_timeline(document, 42, 2, 3590001)
 
     def test_sequence_bounds(self):
