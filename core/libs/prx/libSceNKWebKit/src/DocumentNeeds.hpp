@@ -4,6 +4,7 @@
 
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <vector>
 
 namespace NKWebKit {
@@ -15,11 +16,21 @@ struct DocumentSettings {
     bool isHttpEquivEnabled = false;
     Dom::OriginSettings origin{};
     std::vector<std::string> secureSchemes{};
+    std::vector<std::string> policyBypassingSchemes{};
 
     bool operator==(const DocumentSettings&) const = default;
 };
 
+struct UncheckedElements {
+    void Add(Dom::Element& element);
+
+    std::vector<Dom::Ref<Dom::Element>> elements;
+    std::unordered_set<const Dom::Element*> waiting;
+    bool hasForm = false;
+    bool hasControl = false;
+};
+
 void CheckStyle(std::u16string_view style, const std::string& caller);
-void CheckDocument(const Dom::Document& document, const DocumentSettings& settings, const std::string& caller);
+void CheckDocument(const Dom::Document& document, UncheckedElements& unchecked, const DocumentSettings& settings, const std::string& caller);
 
 }  // namespace NKWebKit

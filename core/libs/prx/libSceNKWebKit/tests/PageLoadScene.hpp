@@ -301,6 +301,26 @@ inline std::string ItemsOf(const Scene& scene) {
 
 inline std::string TitleOf(const Scene& scene) { return TextOf(Owned(WKPageCopyTitle(scene.page))); }
 
+inline void LoadAlternate(const Scene& scene, const std::string& html, const std::string& base) {
+    const Owned text(WKStringCreateWithUTF8CString(html.c_str())), address(WKURLCreateWithUTF8CString(base.c_str()));
+    WKPageLoadAlternateHTMLString(scene.page, text.Get(), address.Get(), address.Get());
+}
+
+inline void LoadAlternateOfFailedLoad(Scene& scene, const std::string& html, const std::string& base) {
+    scene.onStart = [](Scene& started) { WKPageStopLoading(started.page); };
+    scene.onFail = [html, base](Scene& failed) { LoadAlternate(failed, html, base); };
+    scene.Load("file:///page/missing.html");
+}
+
+constexpr const char* kUnreadableSheet = "@charset \"shift_jis\"; /* \x82 */";
+constexpr const char* kPagesThatStop[] = {
+    "<link rel=stylesheet href=unreadable.css>",
+    "<link rel=stylesheet href=importing.css>",
+    "<link rel=preload as=style href=unreadable.css><link rel=stylesheet href=importing.css>",
+    "<style>@import 'unreadable.css';</style>",
+    "<img srcset='a.png 1w, b.png 2w'>",
+};
+
 inline std::string SourceOf(const Scene& scene) {
     const auto* shown = NKWebKit::PageLoader::Of(scene.page, __func__).ShownDocument();
     return shown ? std::string(shown->source.bytes.begin(), shown->source.bytes.end()) : "none";
@@ -362,7 +382,6 @@ public:
         std::filesystem::remove_all(root, error);
     }
 
-private:
     void Write(const std::filesystem::path& name, const std::string& text) const {
         std::ofstream output(root / name, std::ios::binary);
         output << text;
@@ -370,6 +389,13 @@ private:
         Require(output.good());
     }
 
+    std::string HostAddressOf(const std::filesystem::path& name) const {
+        const auto path = (root / name).generic_u8string();
+        const std::string text(path.begin(), path.end());
+        return "file://" + std::string(text.starts_with('/') ? "" : "/") + text;
+    }
+
+private:
     std::filesystem::path root;
 };
 

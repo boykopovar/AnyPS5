@@ -131,21 +131,6 @@ constexpr auto DirectiveNames = std::to_array<DirectiveName>({
     {"upgrade-insecure-requests", Directive::UpgradeInsecureRequests, false},
 });
 
-enum SandboxFlag : std::uint32_t {
-    SandboxOrigin = 1 << 2,
-    SandboxForms = 1 << 3,
-    SandboxScripts = 1 << 4,
-    SandboxTopNavigation = 1 << 5,
-    SandboxPopups = 1 << 6,
-    SandboxAutomaticFeatures = 1 << 7,
-    SandboxPointerLock = 1 << 8,
-    SandboxPropagatesToAuxiliaryBrowsingContexts = 1 << 9,
-    SandboxTopNavigationByUserActivation = 1 << 10,
-    SandboxModals = 1 << 12,
-    SandboxStorageAccessByUserActivation = 1 << 13,
-    SandboxAll = ~std::uint32_t{0},
-};
-
 struct SandboxToken {
     std::string_view text;
     std::uint32_t allowedFlags;
@@ -187,10 +172,6 @@ bool IsValueUnit(char16_t unit) {
 
 bool IsMediaTypeUnit(char16_t unit) {
     return IsNotSpace(unit) && unit != '/';
-}
-
-bool IsNotHTMLSpace(char16_t unit) {
-    return IsNotSpace(unit) || unit == '\v';
 }
 
 bool SkipMediaType(Cursor& text) {
@@ -272,7 +253,7 @@ private:
                 m_host.UpgradeInsecureRequests();
                 break;
             default:
-                ReadSources(name, value, m_host);
+                m_policy.sourceLists.emplace(known->directive, ReadSources(name, value, m_host));
         }
     }
 
@@ -304,9 +285,8 @@ private:
         std::uint32_t flags = SandboxAll;
         std::string unknownTokens;
         unsigned unknownCount = 0;
-        const auto skipSpaces = [](Cursor& text) { text.SkipWhile([](char16_t unit) { return !IsNotHTMLSpace(unit); }); };
         Cursor text(value);
-        for (skipSpaces(text); !text.AtEnd(); skipSpaces(text)) {
+        for (text.SkipWhile(IsHTMLSpace); !text.AtEnd(); text.SkipWhile(IsHTMLSpace)) {
             const unsigned start = text.Position();
             text.SkipWhile(IsNotHTMLSpace);
             const StringView token = text.From(start);
@@ -353,6 +333,17 @@ std::unique_ptr<Policy> ReadPolicy(const StringView& header, HeaderType type, IP
     policy->type = type;
     PolicyReader(*policy, host).Read(header);
     return policy;
+}
+
+void ReadPolicies(const StringView& headers, HeaderType type, IPolicyHost& host, const std::function<void(std::unique_ptr<Policy>)>& add) {
+    Cursor text(headers);
+    if (ProgramWebKitVersion() != WebKitVersion::V610) text.SkipWhile(IsSpace);
+    while (!text.AtEnd()) {
+        const unsigned start = text.Position();
+        text.SkipUntil(',');
+        add(ReadPolicy(text.From(start), type, host));
+        text.Skip(',');
+    }
 }
 
 }  // namespace NKWebKit::ContentPolicy

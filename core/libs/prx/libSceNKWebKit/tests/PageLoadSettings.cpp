@@ -17,8 +17,8 @@ const void* PreferencesOf(const Scene& scene) { return WKPageGroupGetPreferences
 
 Document& DocumentOf(const Scene& scene) {
     const auto* shown = NKWebKit::PageLoader::Of(scene.page, __func__).ShownDocument();
-    Require(shown && shown->content.document);
-    return *shown->content.document;
+    Require(shown && shown->content);
+    return shown->content->Document();
 }
 
 Settings* SettingsOf(const Scene& scene) {
@@ -210,8 +210,46 @@ void TestEndDuringATransfer() {
     }
 }
 
+void TestPagesWithAPolicy() {
+    const std::string type = "Content-Type: text/html\r\n", policy = "Content-Security-Policy: script-src 'none'\r\n", script = "NKWebKit page load: a document with the element script not implemented";
+    const std::string body = "<title>Policy</title><script>1</script>";
+    const auto text = PageOf(body, type + policy).text;
+    const auto rest = text.find("<script>");
+    server->Serve("policy", {PageOf(body, type + policy)});
+    server->Serve("to-policy", {RedirectTo("/policy")});
+    server->Serve("no-policy", {PageOf(body, type)});
+    server->Serve("from-policy", {RedirectTo("/no-policy", policy)});
+    server->Serve("half-policy", {{text.substr(0, rest), false, text.substr(rest)}});
+    for (const auto* const address : {"policy", "to-policy"}) {
+        NetworkScene scene;
+        WKPageSetUseFixedLayout(scene.page, true);
+        scene.RunURL(address);
+        RequireText(TitleOf(scene), "Policy");
+        RequireText(ValuesOf(SettingsOf(scene)), Expected("script fixed"));
+        scene.Reload();
+        RequireText(TitleOf(scene), "Policy");
+        RequireText(ValuesOf(SettingsOf(scene)), Expected("script fixed"));
+        const Owned alternate(WKStringCreateWithUTF8CString(body.c_str())), shown(WKPageCopyActiveURL(scene.page));
+        WKPageLoadAlternateHTMLString(scene.page, alternate.Get(), shown.Get(), shown.Get());
+        RequireText(Stopped(&RunUntilIdle), script);
+    }
+    {
+        NetworkScene scene;
+        scene.LoadURL("half-policy");
+        scene.RunUntil({"\ncommit"});
+        WKPreferencesSetHTTPEquivEnabled(PreferencesOf(scene), false);
+        WKPageSetUseFixedLayout(scene.page, true);
+        SendRestUntil(scene, "\nfinish");
+        RequireText(TitleOf(scene), "Policy");
+        RequireText(ValuesOf(SettingsOf(scene)), Expected("script fixed"));
+        RequireText(scene.StopReason("no-policy"), script);
+    }
+    NetworkScene scene;
+    RequireText(scene.StopReason("from-policy"), script);
+}
+
 }  // namespace
 
 int main() {
-    RunNetworkTests({&TestOneObjectForEveryPage, &TestChangesOnTheWay, &TestLoadsOfAnotherThread, &TestLoadAfterTheEndOfTheProcess, &TestReloadsAndListItems, &TestEndDuringATransfer});
+    RunNetworkTests({&TestOneObjectForEveryPage, &TestChangesOnTheWay, &TestLoadsOfAnotherThread, &TestLoadAfterTheEndOfTheProcess, &TestReloadsAndListItems, &TestEndDuringATransfer, &TestPagesWithAPolicy});
 }

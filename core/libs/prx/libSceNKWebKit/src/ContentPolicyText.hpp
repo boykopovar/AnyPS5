@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <string>
 #include <string_view>
 
 namespace NKWebKit::ContentPolicy {
@@ -16,12 +17,32 @@ inline WtfAbi::String StringOf(const WtfAbi::StringView& view) {
     return string;
 }
 
+inline std::u16string UnitsOf(const WtfAbi::StringView& view) {
+    std::u16string units(view.length, u'\0');
+    for (unsigned index = 0; index < view.length; ++index) units[index] = WtfAbi::CodeUnitAt(view, index);
+    return units;
+}
+
+inline std::string LowercaseAscii(const WtfAbi::StringView& view) {
+    std::string text(view.length, '\0');
+    for (unsigned index = 0; index < view.length; ++index) text[index] = static_cast<char>(WtfAbi::ToASCIILower(WtfAbi::CodeUnitAt(view, index)));
+    return text;
+}
+
 inline bool IsSpace(char16_t unit) {
     return unit == ' ' || (unit >= '\t' && unit <= '\r');
 }
 
 inline bool IsNotSpace(char16_t unit) {
     return !IsSpace(unit);
+}
+
+inline bool IsHTMLSpace(char16_t unit) {
+    return IsSpace(unit) && unit != '\v';
+}
+
+inline bool IsNotHTMLSpace(char16_t unit) {
+    return !IsHTMLSpace(unit);
 }
 
 inline bool IsDigit(char16_t unit) {
@@ -53,6 +74,7 @@ public:
     WtfAbi::StringView From(unsigned start) const { return Between(start, m_position); }
     WtfAbi::StringView Rest() const { return Between(m_position, m_view.length); }
 
+    void SkipCount(unsigned count) { m_position += count; }
     template<typename TPredicate>
     void SkipWhile(TPredicate predicate) {
         while (!AtEnd() && predicate(WtfAbi::CodeUnitAt(m_view, m_position))) ++m_position;

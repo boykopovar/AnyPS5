@@ -86,7 +86,8 @@ private:
     void setCompatibilityModeFromDoctype(const Token& token);
     std::optional<std::size_t> indexOfFirstUnopenFormattingElement();
 
-    static void executeTask(Task& task);
+    void executeTask(Task& task);
+    void tellPlaced(Dom::Node& node);
     static void insert(Task& task);
 
     Dom::Document& document;

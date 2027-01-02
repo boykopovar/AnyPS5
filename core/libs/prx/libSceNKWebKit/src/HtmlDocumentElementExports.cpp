@@ -167,7 +167,7 @@ String APS5_VABI _ZNK7WebCore15HTMLBaseElement4hrefEv(const Element* self) {
     const Element& base = Checked(self, __func__);
     const String& value = ValueOf(base, NodeName::hrefAttr).string;
     const String& href = value.impl ? value : Dom::EmptyAtom().string;
-    OwnedUrl url = Dom::CompleteFallbackUrl(Dom::DocumentOf(base), _ZN7WebCore33stripLeadingAndTrailingHTMLSpacesERKN3WTF6StringE(href));
+    OwnedUrl url = Dom::CompleteFallbackUrl(Dom::DocumentOf(base), _ZN7WebCore33stripLeadingAndTrailingHTMLSpacesERKN3WTF6StringE(href), false);
     return Dom::IsValid(url) ? String(std::exchange(url.impl, nullptr)) : href;
 }
 

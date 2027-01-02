@@ -66,8 +66,8 @@ void Load(const Owned& view) {
 NKWebKit::WebCoreAbi::Settings& SettingsOf(const Owned& view) {
     const auto* page = static_cast<const NKWebKit::Page*>(WKViewGetPage(view.Get()));
     const auto* shown = page->loader->ShownDocument();
-    Require(shown && shown->content.document->settings);
-    return *shown->content.document->settings;
+    Require(shown && shown->content->Document().settings);
+    return *shown->content->Document().settings;
 }
 
 void ToggleScripts(const Owned& preferences) {

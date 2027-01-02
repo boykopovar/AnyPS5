@@ -105,7 +105,7 @@ struct SharedDispatchTimer {
 void InitializeMainRunLoop();
 bool IsMainRunLoop();
 void WakeUpRunLoop(RunLoop& loop);
-void StartMainRunLoopTimer(VoidFunction& function);
+void StartMainRunLoopTimer(VoidFunction& function, double delay);
 
 static_assert(sizeof(ScheduledTask) == 40);
 static_assert(offsetof(ScheduledTask, timer) == 8);

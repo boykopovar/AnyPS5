@@ -3,10 +3,13 @@
 #include "prx/libSceNKWebKit/src/Configuration.hpp"
 #include "prx/libSceNKWebKit/src/PageLoader.hpp"
 #include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
+#include "prx/libSceNKWebKit/src/RequestAddress.hpp"
 #include "prx/libSceNKWebKit/src/RunLoop.hpp"
+#include "prx/libc/include/General.hpp"
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -61,21 +64,43 @@ void AskForText(const NKWebKit::Page& page, void* context, WKResultErrorFunction
     page.loader->AskWebPageForText([context, callback] { AnswerEmptyString(context, callback, false); }, function);
 }
 
+std::optional<std::u16string> PlainAsciiOf(const NKWebKit::DocumentLoad& document) {
+    const auto& encoding = document.content->KnownEncoding();
+    if (!encoding.isDefault || document.source.isMarkup) return std::nullopt;
+    return NKWebKit::DecodePlainAscii(document.source.bytes, encoding.name);
+}
+
+std::u16string WithLineFeeds(const std::u16string& text) {
+    std::u16string result;
+    for (std::size_t index = 0; index < text.size(); ++index) {
+        if (text[index] == u'\n' && index && text[index - 1] == u'\r') continue;
+        result.push_back(text[index] == u'\r' ? u'\n' : text[index]);
+    }
+    return result;
+}
+
 std::u16string SourceOf(const NKWebKit::PageLoader::AskedDocument& document, const char* function) {
-    const auto& [load, provisionalLoad, emptyDocument, hasUserStyle, hasLostData] = document;
+    const auto& [load, provisionalLoad, emptyEncoding, hasUserStyle, hasLostData] = document;
     if (!load && !provisionalLoad) return {};
     if (provisionalLoad ? provisionalLoad->readsAddress : hasLostData) return {};
-    const auto& decoded = load ? load->content.decoded : emptyDocument;
-    NKWebKit::RequireEncoding(decoded, load ? load->settings : NKWebKit::DocumentSettings(), function);
-    if (provisionalLoad) return *NKWebKit::Decode(provisionalLoad->source.bytes, decoded.decodedAs);
-    return decoded.hasByteOrderMark ? u"\ufeff" + *decoded.text : *decoded.text;
+    const auto& bytes = (provisionalLoad ? provisionalLoad : load)->source.bytes;
+    if (bytes.empty()) return {};
+    if (!provisionalLoad) {
+        if (auto text = PlainAsciiOf(*load)) return std::move(*text);
+    }
+    const auto& encoding = load ? load->content->KnownEncoding() : emptyEncoding;
+    NKWebKit::RequireEncoding(encoding, load ? load->settings : NKWebKit::DocumentSettings(), function);
+    return *NKWebKit::Decode(bytes, encoding.decodedAs);
 }
 
 std::u16string ContentsOf(const NKWebKit::DocumentLoad* document, bool hasUserStyle, const char* function) {
     if (!document) return {};
     NKWebKit::PageLoader::RequireTextDocument(*document, hasUserStyle, function);
-    NKWebKit::RequireEncoding(document->content.decoded, document->settings, function);
-    return NKWebKit::Dom::UnitsOf(NKWebKit::Dom::TextContent(*NKWebKit::Dom::DocumentElementOf(*document->content.document), false).impl);
+    if (document->source.bytes.empty()) return {};
+    if (const auto text = PlainAsciiOf(*document)) return WithLineFeeds(*text);
+    NKWebKit::RequireEncoding(document->content->KnownEncoding(), document->settings, function);
+    const auto* root = NKWebKit::Dom::DocumentElementOf(document->content->Document());
+    return root ? NKWebKit::Dom::UnitsOf(NKWebKit::Dom::TextContent(*root, false).impl) : std::u16string();
 }
 
 }  // namespace
@@ -134,8 +159,11 @@ void APS5_VABI WKFrameGetMainResourceData(const void* frameRef, WKResultErrorFun
 }
 
 void APS5_VABI WKFrameGetResourceData(const void* frameRef, const void* urlRef, WKResultErrorFunction callback, void* context) {
-    NKWebKit::Cast<NKWebKit::URL>(urlRef, __func__);
-    AskForData(frameRef, context, callback, __func__, [](const NKWebKit::DocumentLoad&) { return std::vector<std::uint8_t>(); });
+    const auto address = NKWebKit::ParseURL(NKWebKit::Cast<NKWebKit::URL>(urlRef, __func__)->text).text;
+    AskForData(frameRef, context, callback, __func__, [address](const NKWebKit::DocumentLoad& document) {
+        if (document.files && document.files->HasLoaded(address)) NotImplemented_nid_no_patch("WKFrameGetResourceData: the content of a style sheet or an image");
+        return std::vector<std::uint8_t>();
+    });
 }
 
 void APS5_VABI WKFrameGetWebArchive(const void* frameRef, WKResultErrorFunction callback, void* context) {
