@@ -650,6 +650,12 @@ void pageTwoComposeTests() {
     const auto idle = AgcDriver::ComposeOverlayDetails(pipelines);
     require(idle.below.size() == 2 && idle.below.back() == "PIPELINES: COMPILING 1234  NEW/S 0", "a zero rate must leave out the estimate and its continuation row");
 
+    pipelines.pipelinesCompiling = 3;
+    pipelines.pipelinesPerSecond = 0.375;
+    const auto fractional = AgcDriver::ComposeOverlayDetails(pipelines);
+    require(fractional.below.size() == 2 && fractional.below.back() == "PIPELINES: COMPILING 3  NEW/S 0.38  LEFT 8.0 S", "a fractional pipeline rate must keep the unrounded estimate");
+    requireDrawable(fractional, "a fractional pipeline rate");
+
     AgcDriver::OverlayDetailSample title;
     title.title = "Example Title";
     title.presentMode = "FIFO_LATEST_READY";

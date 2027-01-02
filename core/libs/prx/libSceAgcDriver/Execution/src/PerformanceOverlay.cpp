@@ -567,7 +567,10 @@ OverlayContent ComposeOverlayDetails(const OverlayDetailSample& sample) {
     joined("RENDER PASSES/FRAME:", {shown(sample.renderPassesPerFrame, value)});
     std::optional<double> compileSecondsLeft;
     if (sample.pipelinesCompiling && sample.pipelinesPerSecond && *sample.pipelinesPerSecond > 0) compileSecondsLeft = static_cast<double>(*sample.pipelinesCompiling) / *sample.pipelinesPerSecond;
-    joined("PIPELINES:", {shown(sample.pipelinesCompiling, [&](std::uint64_t pending) { return "COMPILING " + count(static_cast<double>(pending)); }), shown(sample.pipelinesPerSecond, [&](double made) { return "NEW/S " + count(made); }), shown(compileSecondsLeft, [&](double seconds) { return "LEFT " + FormatOverlayRate(seconds) + " S"; })});
+    const auto pipelineRate = [&](double made) {
+        return "NEW/S " + (made < 10000.0 && made != std::floor(made) ? rate(made) : count(made));
+    };
+    joined("PIPELINES:", {shown(sample.pipelinesCompiling, [&](std::uint64_t pending) { return "COMPILING " + count(static_cast<double>(pending)); }), shown(sample.pipelinesPerSecond, pipelineRate), shown(compileSecondsLeft, [&](double seconds) { return "LEFT " + FormatOverlayRate(seconds) + " S"; })});
     joined("HIT %:", {shown(sample.drawCacheHitPercent, [&](double percent) { return "DRAW CACHE " + value(percent); }), shown(sample.pipelineCacheHitPercent, [&](double percent) { return "PIPELINES " + value(percent); })});
     joined("", {shown(sample.flipsPerSecond, [&](double flips) { return "FLIPS/S: " + rate(flips); }), shown(sample.presentsPerSecond, [&](double presents) { return "PRESENTS/S: " + rate(presents); })});
     joined("", {shown(sample.droppedFrames, [&](std::uint64_t dropped) { return "DROPPED/S: " + count(static_cast<double>(dropped)); }), shown(sample.repeatedPresents, [&](std::uint64_t repeated) { return "REPEATED/S: " + count(static_cast<double>(repeated)); })});
@@ -1021,7 +1024,8 @@ void PerformanceOverlay::noteDetailPresent(OverlayStatistics::Clock::time_point 
     detailSample.fps = statistics.Fps();
     detailSample.frameMs = statistics.LastFrameMs();
     detailSample.presentsPerSecond = statistics.Fps();
-    detailSample.pipelinesPerSecond = static_cast<double>(statistics.PipelinesInWindow());
+    const double pipelineSeconds = std::max(1.0, detailSample.frameMs / 1000.0);
+    detailSample.pipelinesPerSecond = static_cast<double>(statistics.PipelinesInWindow()) / pipelineSeconds;
     if (OverlaySampleDue(detail.sampledAt, at)) sampleDetails(at, info);
 }
 
