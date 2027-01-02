@@ -140,6 +140,9 @@ extern "C" int KeepHostStandardOutput_nid_no_patch();
 
 class FileStream;
 struct FileStreamGate {
+#ifdef _WIN32
+    ~FileStreamGate() { pthread_mutex_destroy(mutex.native_handle()); }
+#endif
     std::recursive_mutex mutex;
     std::FILE* pushbackHandle = nullptr;
     std::string pushedBackBytes;
