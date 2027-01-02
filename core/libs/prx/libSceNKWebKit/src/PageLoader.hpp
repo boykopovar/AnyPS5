@@ -290,6 +290,7 @@ public:
     void DeviceScaleFactorDidChange();
     void DrawingSettingsDidChange();
     DrawingArea::Picture PictureToPaint() const { return finishedPicture.Get(); }
+    bool HasFixedLayoutWithoutSize() const;
     void ViewClientWillChange(const WKViewClientV0& client, const char* function) const;
     void Close();
     void Terminate();
@@ -392,7 +393,7 @@ private:
     void startDrawing();
     void stopDrawing();
     const char* undrawnSetting() const;
-    DrawingArea::Picture webPageDraw(ViewSize size, float deviceScale) const;
+    ViewPicture webPageDescribe(ViewSize size, float deviceScale) const;
     void webPageMayHaveChanged();
     void webPageSetFrozen(bool isFrozen);
     void startSettings();

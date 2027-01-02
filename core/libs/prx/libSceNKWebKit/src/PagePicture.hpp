@@ -9,6 +9,7 @@ namespace NKWebKit {
 
 constexpr std::uint32_t kOpaqueWhite = 0xffffffff;
 
-ViewPicture DrawPage(PageStyle style, ViewSize size, float deviceScale, std::uint32_t baseColor);
+ViewPicture DescribePage(PageStyle style, ViewSize size, float deviceScale, std::uint32_t baseColor);
+void DrawPage(ViewPicture& picture);
 
 }  // namespace NKWebKit

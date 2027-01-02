@@ -72,7 +72,8 @@ void PageLoader::startDrawing() {
     DrawingArea::Host host;
     host.toWebPage = [this](DrawingArea::Message message) { postToWebPage([message = std::move(message)](PageLoader&) { message(); }); };
     host.toView = [this](DrawingArea::Message message) { post([message = std::move(message)](PageLoader&) { message(); }); };
-    host.draw = [this](ViewSize size, float deviceScale) { return webPageDraw(size, deviceScale); };
+    host.describe = [this](ViewSize size, float deviceScale) { return webPageDescribe(size, deviceScale); };
+    host.draw = &DrawPage;
     host.finish = [this](const DrawingArea::Picture& picture) { finishedPicture.Set(picture); };
     host.needsDisplay = [this](ViewSize size) {
         const auto* view = page.view;
@@ -121,12 +122,16 @@ const char* PageLoader::undrawnSetting() const {
     return nullptr;
 }
 
-DrawingArea::Picture PageLoader::webPageDraw(ViewSize size, float deviceScale) const {
-    if (const auto* const undrawn = undrawnSetting()) return std::make_shared<ViewPicture>(ViewPicture{size, deviceScale, {}, undrawn});
+bool PageLoader::HasFixedLayoutWithoutSize() const {
+    return ProgramWebKitVersion() == WebKitVersion::V610 && page.useFixedLayout && drawingArea && ShownDocument() && SizeOf(page.view).IsEmpty();
+}
+
+ViewPicture PageLoader::webPageDescribe(ViewSize size, float deviceScale) const {
+    if (const auto* const undrawn = undrawnSetting()) return {size, deviceScale, 0, undrawn, {}};
     const auto* const document = link->document.get();
     auto style = document && document->content ? StyleOfPage(document->content->Document(), document->files->sheets) : PageStyle{};
     const bool drawsBackground = !page.view || page.view->drawsBackground;
-    return std::make_shared<ViewPicture>(DrawPage(std::move(style), size, deviceScale, drawsBackground ? kOpaqueWhite : 0));
+    return DescribePage(std::move(style), size, deviceScale, drawsBackground ? kOpaqueWhite : 0);
 }
 
 }  // namespace NKWebKit

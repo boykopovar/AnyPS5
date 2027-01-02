@@ -460,6 +460,29 @@ void TestUnsupportedLayouts() {
     Require(stop() == "WKViewPaint: a page that can scroll is not drawn yet not implemented");
 }
 
+void TestSizesThatAreNotDrawn() {
+    PaintedPage page;
+    page.Show("<!doctype html><style>body{display:none}</style>");
+    for (const auto& [width, height] : {std::pair{30000.0, 30000.0}, std::pair{2000000000.0, 2000000000.0}, std::pair{32768.0, 1.0}, std::pair{1.0, 32768.0}}) {
+        page.displays.clear();
+        page.Resize(width, height);
+        RunUntilIdle();
+        Require(page.displays.size() == 1);
+        RequireText(Stopped([&] { page.Paint(64, 48); }), "WKViewPaint: a view of this size is not drawn yet not implemented");
+    }
+    page.Resize(32767, 1);
+    RunUntilIdle();
+    Require(page.Paint(64, 1).IsAll(kWhite));
+
+    PaintedPage empty;
+    WKPageSetUseFixedLayout(empty.page, true);
+    Require(empty.Paint(64, 48).IsAll(kUntouched));
+    empty.Show(kWhitePage);
+    Require(Stopped([&] { empty.Paint(64, 48); }) == (Program() < 0x05000000 ? "WKViewPaint: a fixed layout is not drawn yet not implemented" : "no error"));
+    WKPageSetUseFixedLayout(empty.page, false);
+    Require(empty.Paint(64, 48).IsAll(kUntouched));
+}
+
 void TestBackground() {
     PaintedPage page;
     page.Resize(64, 48);
@@ -543,6 +566,7 @@ void TestPictures() {
         {"<!doctype html><style>body{background:red}</style><div style='display:none'>text</div>", "ffff0000"},
         {"<!doctype html><style>body{background:red}</style><div hidden>text</div>", "ffff0000"},
         {"<!doctype html><style>p{display:none}body{background:red}</style><p>text", "ffff0000"},
+        {"<!doctype html><style>body::first-line{background:red}</style>", "a selector of a sheet"},
         {"<!doctype html><body bgcolor=lime><svg hidden></svg>", "the element svg"},
         {"<!doctype html><body bgcolor=lime><svg style='display:none'><text>text</text></svg>", "ff00ff00"},
         {"<!doctype html><body bgcolor=lime><svg style='display:none'><style>body{background:red}</style></svg>", "ffff0000"},
@@ -628,6 +652,7 @@ int main() {
         TestClientVersions();
         TestDeviceScale();
         TestUnsupportedLayouts();
+        TestSizesThatAreNotDrawn();
         TestBackground();
         TestPictures();
     }

@@ -277,7 +277,7 @@ void DrawingArea::webPageDidUpdate() {
 DrawingArea::Picture DrawingArea::webPageTakePicture() {
     if (webPage.size.IsEmpty() || (!webPage.isDirty && !webPage.mayHaveChanged)) return nullptr;
     const auto& last = webPage.lastPicture;
-    if (webPage.isDirty || !last || *host.draw(webPage.size, last->deviceScale) != *last) return webPageDraw();
+    if (webPage.isDirty || !last || !host.describe(webPage.size, last->deviceScale).ShowsSameAs(*last)) return webPageDraw();
     webPage.mayHaveChanged = false;
     return nullptr;
 }
@@ -286,7 +286,9 @@ DrawingArea::Picture DrawingArea::webPageDraw() {
     webPage.isDirty = false;
     webPage.mayHaveChanged = false;
     webPage.isTimerActive = false;
-    return webPage.lastPicture = host.draw(webPage.size, webPage.deviceScale);
+    auto picture = std::make_shared<ViewPicture>(host.describe(webPage.size, webPage.deviceScale));
+    host.draw(*picture);
+    return webPage.lastPicture = std::move(picture);
 }
 
 DrawingArea::Picture DrawingArea::webPageUpdateBackingStoreState(ViewSize size, float deviceScale) {
@@ -338,6 +340,7 @@ void Paint(const Page& page, unsigned char* surface, SizeValue surfaceSize, Rect
     const ViewRect rect{Truncated(paintRect.origin.x), Truncated(paintRect.origin.y), Truncated(paintRect.size.width), Truncated(paintRect.size.height)};
     if (!surface || size.IsEmpty()) return;
     const auto picture = page.loader ? page.loader->PictureToPaint() : nullptr;
+    if (!picture && page.loader && page.loader->HasFixedLayoutWithoutSize()) NotImplemented_nid_no_patch((std::string(function) + ": a fixed layout is not drawn yet").c_str());
     if (!picture || rect.width == 0 || rect.height == 0) return;
     if (!picture->undrawn.empty()) NotImplemented_nid_no_patch((std::string(function) + ": " + picture->undrawn).c_str());
     if (page.loader->HasUserStyle()) NotImplemented_nid_no_patch((std::string(function) + ": a user style sheet is not drawn yet").c_str());

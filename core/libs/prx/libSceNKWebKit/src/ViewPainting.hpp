@@ -62,11 +62,12 @@ struct ViewRect {
 struct ViewPicture {
     ViewSize size;
     float deviceScale{1.0f};
-    std::vector<std::uint32_t> pixels;
+    std::uint32_t color{};
     std::string undrawn;
+    std::vector<std::uint32_t> pixels;
 
     ViewSize PixelSize() const { return {static_cast<int>(static_cast<float>(size.width) * deviceScale), static_cast<int>(static_cast<float>(size.height) * deviceScale)}; }
-    bool operator==(const ViewPicture&) const = default;
+    bool ShowsSameAs(const ViewPicture& other) const { return size == other.size && deviceScale == other.deviceScale && color == other.color && undrawn == other.undrawn; }
 };
 
 class FinishedPicture {
@@ -93,7 +94,8 @@ public:
     struct Host {
         std::function<void(Message message)> toWebPage;
         std::function<void(Message message)> toView;
-        std::function<Picture(ViewSize size, float deviceScale)> draw;
+        std::function<ViewPicture(ViewSize size, float deviceScale)> describe;
+        std::function<void(ViewPicture& picture)> draw;
         std::function<void(const Picture& picture)> finish;
         std::function<void(ViewSize size)> needsDisplay;
         std::function<bool()> usesFixedLayout;
