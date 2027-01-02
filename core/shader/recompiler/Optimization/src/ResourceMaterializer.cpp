@@ -1008,6 +1008,12 @@ private:
     mutable std::uint32_t indirectDwords = 0;
     mutable std::uint32_t indirectDword = 0;
     mutable std::uint32_t accessibleChecks = 0;
+    static constexpr std::uint32_t StoredRecordsTakenWhole = 64;
+    bool awaitsKeys = false;
+
+    bool StoredColumn(std::uint32_t source) const {
+        return std::ranges::any_of(plan.info.images, [&](const ImageResource& image) { return image.source == source && (image.written || image.atomic); });
+    }
 
     bool Accessible(std::uint64_t address, std::uint64_t bytes) const {
         return runtime.accessible == nullptr || runtime.accessible(runtime.userContext, address, bytes);
@@ -1114,10 +1120,12 @@ private:
                 skip(NarrowSkip::KeyScan);
                 return;
             }
-            if (positions != 0u && runtime.pendingWrite != nullptr && runtime.pendingWrite(runtime.userContext, base + first, size - first)) {
+            const bool pending = positions != 0u && runtime.pendingWrite != nullptr && runtime.pendingWrite(runtime.userContext, base + first, size - first);
+            if (pending && (!awaitsKeys || records.keys <= StoredRecordsTakenWhole)) {
                 skip(NarrowSkip::Pending);
                 return;
             }
+            const SrtForceSyncScope settled(runtime, pending);
             if (runtime.readWords != nullptr && positions != 0u && domain.stride % 4u == 0u && domain.stride <= 64u) {
                 const auto words = static_cast<std::size_t>(((positions - 1u) * domain.stride) / 4u + 1u);
                 for (std::uint64_t page = (base + first) & ~(PageBytes - 1u); page < base + first + words * 4u; page += PageBytes) {
@@ -1374,6 +1382,7 @@ private:
     }
 
     void ReadColumn(const TableColumn& column, std::uint32_t source, ColumnRecords& records) {
+        awaitsKeys = false;
         stamp = {};
         comparedRuns.clear();
         comparedWords.clear();
@@ -1390,7 +1399,7 @@ private:
         if (plan.descriptorSources.at(column.heapSource).tableColumn.has_value()) {
             const auto& parent = *plan.descriptorSources.at(column.heapSource).tableColumn;
             if (column.buffer || !parent.buffer || plan.descriptorSources.at(parent.heapSource).tableColumn.has_value()) throw std::runtime_error("image table has an unsupported nested descriptor");
-            NestedColumn(column, records);
+            NestedColumn(column, source, records);
             return;
         }
         if (column.address) {
@@ -1416,6 +1425,7 @@ private:
                 if (column.buffer) records.readRanges.emplace_back(records.base, records.size);
             }
         }
+        awaitsKeys = StoredColumn(source);
         if (!column.buffer) {
             ReadColumn(column, records, ImageTableAbi::MaxKeys, LayoutOnlyColumn(column, source));
             return;
@@ -2175,7 +2185,7 @@ private:
         return out;
     }
 
-    void NestedColumn(const TableColumn& column, ColumnRecords& records) {
+    void NestedColumn(const TableColumn& column, std::uint32_t source, ColumnRecords& records) {
         const auto& parent = Column(column.heapSource);
         records = parent;
         records.readRanges = parent.contents.readRanges.Copy();
@@ -2196,6 +2206,7 @@ private:
             }
             NestedChild child;
             child.column = &column;
+            child.source = source;
             const auto heap = decodeBufferDescriptor(value);
             if (heap.Type() != 0u) {
                 child.fault = ImageTableAbi::PoisonCode(static_cast<std::uint32_t>(PoisonReason::NotBuffer));
@@ -2256,7 +2267,10 @@ private:
             records.size = child.size;
             records.records = child.records;
             records.fault = child.fault;
-            if (records.fault == 0u) ReadColumn(*child.column, records, limits[index], false);
+            if (records.fault == 0u) {
+                awaitsKeys = StoredColumn(child.source);
+                ReadColumn(*child.column, records, limits[index], false);
+            }
             if (!records.sealed) Seal(records);
             tables.nested.push_back(CopyRecords(records, false));
         }
@@ -2313,6 +2327,7 @@ private:
 
     struct NestedChild {
         const TableColumn* column = nullptr;
+        std::uint32_t source = 0;
         std::uint64_t base = 0;
         std::uint64_t size = 0;
         std::uint32_t records = 0;
