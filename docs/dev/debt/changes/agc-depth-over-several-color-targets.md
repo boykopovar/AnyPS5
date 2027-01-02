@@ -1,0 +1,9 @@
+# libSceAgcDriver
+
+## change [Native D32S8 publication over a colour alias]
+
+- [Native D32S8 publication over a colour alias](../../../core/libs/prx/libSceAgcDriver/Graphics/src/DepthSurface.cpp) retires the colour targets after publishing over them, without writing the published bytes into their host samples, so a later colour use of the memory starts a new target. It is taken only for the depth-plane aliases as they stand at the last depth clear or, while no depth write waits to be published, at the last bind or sample, or the R8 stencil-plane alias whose content the owner took at import or from its last plane fill, and only if none of them has cleared, drawn or taken a fill over the plane since and no other colour target covers it; that the owner's writes are then newer than their samples is inferred from that order, not measured on the console.
+
+## change [Native multisampled depth sampling under a colour target]
+
+- [Native multisampled depth sampling under a colour target](../../../core/libs/prx/libSceAgcDriver/Graphics/src/DepthSurface.cpp) (libSceAgcDriver) - that tiles HTILE proves cleared read `DB_DEPTH_CLEAR` whatever colour targets stored over the plane follows the HTILE fast-clear rule and is not measured on PS5 hardware. As an exception to the refusal above, multisampled colour targets of the depth target's sample count over the depth plane are accepted, in either HTILE layout, as they stand at a clear every HTILE word proves or at the next bind after it. Then a sample refuses once one of them clears or draws again, takes a fill over the plane other than whole-range ones of its recorded clear value's bits, or another colour target covers the plane. HTILE inside their memory is accepted where one fill of part of it since each target's last draw or whole fill covers the HTILE; reading it ends those targets, losing their samples elsewhere, which stderr reports for the first eight.

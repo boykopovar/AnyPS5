@@ -55,17 +55,32 @@ public:
     void Discard();
     std::optional<std::uint32_t> Pending() const { return filled; }
     const std::string& Refusal() const { return refusal; }
-    std::uint64_t Noted() const { return noted; }
-    std::uint64_t SameRun() const { return sameRun; }
+    std::uint64_t NotedOver(std::uint64_t begin, std::uint64_t end) const;
+    std::uint64_t UnlikeOver(std::uint64_t begin, std::uint64_t end) const;
+    bool StoredOver(std::uint64_t begin, std::uint64_t end) const;
+    bool MixedOver(std::uint64_t begin, std::uint64_t end) const;
 
 private:
+    struct Partial {
+        std::uint64_t begin = 0;
+        std::uint64_t end = 0;
+        std::uint64_t note = 0;
+
+        bool Overlaps(std::uint64_t first, std::uint64_t last) const { return begin < last && first < end; }
+    };
+
+    static void Add(std::vector<Partial>& fills, const Partial& fill);
+    static std::uint64_t NewestOver(std::span<const Partial> fills, std::uint64_t begin, std::uint64_t end);
+
     std::uint64_t address = 0;
     std::uint64_t bytes = 0;
     std::optional<std::uint32_t> filled;
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> partial;
+    std::vector<Partial> partial;
+    std::vector<Partial> betweenWhole;
     std::string refusal;
     std::uint64_t noted = 0;
-    std::uint64_t sameRun = 0;
+    std::uint64_t whole = 0;
+    std::uint64_t unlikeWhole = 0;
 };
 
 enum class MultisampleColorContent { Unknown, Fill, FastClear, Clear, Drawn };
@@ -82,7 +97,9 @@ struct MultisampleColorAlias {
     std::uint64_t contents = 0;
     std::uint64_t filledBytes = 0;
     std::uint64_t fills = 0;
-    std::uint64_t sameRun = 0;
+    std::uint64_t unlikeFills = 0;
+    bool stored = false;
+    bool drawn = false;
 };
 
 std::optional<MultisampleColorAlias> MultisampleColorTargetOver(std::uint64_t address, std::size_t bytes);

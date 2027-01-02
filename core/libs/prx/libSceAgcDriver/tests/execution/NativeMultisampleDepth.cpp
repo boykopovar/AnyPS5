@@ -3191,7 +3191,7 @@ void CheckGhostSequence(Context context, std::uint32_t fragments, GhostFill path
     std::printf("Native depth after HTILE and stencil plane fills samples=%u path=%u: imported, sampled the cleared depth and stencil-tested the filled stencil\n", fragments, static_cast<std::uint32_t>(path));
 }
 
-enum class AliasCase { Cleared, DrawnAfterClear, OtherFormat, OtherSamples, Drawn };
+enum class AliasCase { Cleared, DrawnAfterClear, OtherFormat, OtherSamples, Drawn, SecondTarget, SecondTargetAfterImport };
 
 constexpr std::string_view stencilAliasRefusal = "native multisample stencil plane aliases a multisampled colour target whose samples are only on the host";
 
@@ -3231,6 +3231,14 @@ void CheckAliasedStencil(Context context, std::uint32_t fragments, AliasCase whi
     MultisampleTargetView(context, color);
     if (which != AliasCase::Drawn) absorb(cleared);
     if (which == AliasCase::DrawnAfterClear) MultisampleTargetView(context, color);
+    const auto drawSecond = [&] {
+        auto second = color;
+        second.format = VK_FORMAT_R8_UINT;
+        MultisampleTargetView(context, second);
+        const auto owners = MultisampleColorTargetsOver(stencil.Address(), stencilBytes);
+        Require(owners.size() == 2u && owners.front().byte == cleared, "the stencil plane does not lie under two colour targets of which the first holds its fill");
+    };
+    if (which == AliasCase::SecondTarget) drawSecond();
     const auto view = DepthSurfaceView(context, target);
     const auto words = DepthSampleWords(target);
     auto texture = CachedSampledTexture(context, words);
@@ -3262,6 +3270,15 @@ void CheckAliasedStencil(Context context, std::uint32_t fragments, AliasCase whi
         read(drawn);
     };
     const auto untouched = [&] { return std::all_of(stencil.Data(), stencil.Data() + stencilBytes, [](auto value) { return value == std::byte{0xa5}; }); };
+    if (which == AliasCase::SecondTargetAfterImport) {
+        std::memset(output.Bytes().data(), 0xa5, output.Bytes().size());
+        read(std::nullopt);
+        drawSecond();
+        TargetRefuses([&] { CachedSampledTexture(context, words); }, stencilAliasRefusal);
+        texture.reset();
+        std::printf("Native depth over a stencil plane aliased by an R8 colour target samples=%u: imported from its clear, refused once a second colour target covered the plane\n", fragments);
+        return;
+    }
     if (which != AliasCase::Cleared) {
         std::memset(output.Bytes().data(), 0xa5, output.Bytes().size());
         read(std::nullopt);
@@ -5366,6 +5383,391 @@ void CheckExpandedHtileUnderColorTargets(Context context, std::uint32_t samples,
     DepthSurfaceView(context, target);
     TargetRefuses([&] { CachedSampledTexture(context, DepthSampleWords(target)); }, unprovenHtileRefusal);
     std::printf("Native depth samples=%u: a depth plane with expanded HTILE under %zu colour target(s) refused\n", samples, colorTargets);
+}
+
+enum class UnderColorTargets { Imported, NextFrame, PublishedNextFrame, ResidentNextFrame, DrawnAfterClear, Published, HtileUnstored, HtilePartlyStored, OtherSamples, DrawnAfterImport, NewTargetAfterImport, FillOverPlaneAfterImport };
+
+void CheckDepthUnderColorTargets(Context context, VkFormat format, std::uint32_t samples, UnderColorTargets which) {
+    constexpr std::size_t block = 65536u;
+    constexpr std::uint32_t clearWord = 0xfffffff0u;
+    const bool d16 = format == VK_FORMAT_D16_UNORM;
+    const auto depthElementBytes = d16 ? 2u : 4u;
+    VkExtent2D extent{1u, 3u};
+    while (MultisampledDepthBytes_nid_no_patch(extent, depthElementBytes, samples) < 2u * block) ++extent.width;
+    const auto depthBytes = static_cast<std::size_t>(MultisampledDepthBytes_nid_no_patch(extent, depthElementBytes, samples));
+    const auto metadataBytes = static_cast<std::size_t>(HtileMetadataBytes(extent));
+    Require(depthBytes == 2u * block && metadataBytes < block, "the depth planes under colour targets do not have the footprint the case needs");
+    TargetMemory memory(5u * block, true), metadata(block, true);
+    const auto storeWords = [](std::uint64_t address, std::size_t bytes, std::uint32_t word) { std::fill_n(reinterpret_cast<std::uint32_t*>(address), bytes / sizeof(word), word); };
+    std::memset(memory.Data(), 0x5c, 5u * block);
+    storeWords(memory.Address() + 2u * block, metadataBytes, clearWord);
+    storeWords(metadata.Address(), metadataBytes, clearWord);
+    const auto depthTarget = [&](std::uint64_t address, std::uint64_t htile) {
+        DepthTarget target{address, 0u, extent, format, 1.0f, 0u, htile, false, samples};
+        target.depthSwizzle = 24u;
+        target.iterate256 = target.htilePipeAligned = target.htileDepthOnly = true;
+        return target;
+    };
+    const auto inside = depthTarget(memory.Address(), memory.Address() + 2u * block), outside = depthTarget(memory.Address() + 3u * block, metadata.Address());
+    const auto colorTarget = [&](VkFormat colorFormat, std::uint32_t colorSamples, std::size_t dccOffset) {
+        ColorTarget color{};
+        color.address = color.surfaceAddress = memory.Address();
+        color.extent = color.surfaceExtent = {colorSamples == 2u ? 256u : 128u, colorSamples == 8u ? 64u : 128u};
+        color.format = colorFormat;
+        color.elementBytes = 4u;
+        color.tileMode = ColorTileMode::RenderTarget;
+        color.samples = colorSamples;
+        color.bytes = static_cast<std::size_t>(color.extent.width) * color.extent.height * color.elementBytes;
+        Require(MultisampledColorBytes(color) == 4u * block, "the colour targets over the depth planes do not have the footprint the case needs");
+        if (dccOffset != 0u) {
+            color.dccAddress = memory.Address() + dccOffset;
+            color.dccPipeAligned = true;
+            Require(MultisampledDccBytes(color) <= block / 2u, "the DCC of a colour target over the depth planes reaches past its half of a block");
+            std::memset(reinterpret_cast<void*>(color.dccAddress), 0xc0, MultisampledDccBytes(color));
+        }
+        return color;
+    };
+    Recorder recorder(context);
+    recorder.Activate();
+    struct Cleanup {
+        Recorder& recorder;
+        Context context;
+        ~Cleanup() { recorder.Sync(); ClearCachedTextures(context.device); ClearDepthSurfaces(context.device); ClearMultisampleTargets(context.device); }
+    } cleanup{recorder, context};
+    const auto fill = [&](std::uint64_t address, std::size_t bytes, std::uint32_t word) {
+        NoteDepthMetadataFill(address, bytes, word);
+        NoteColorMetadataFill(address, bytes, word);
+        AgcDriver::GuestMemory::StoreOwnBytes(address, bytes, [&] { storeWords(address, bytes, word); });
+    };
+    const auto read = [&](const DepthTarget& target, const std::function<float(std::uint32_t)>& expected, const char* what) {
+        auto texture = CachedSampledTexture(context, DepthSampleWords(target));
+        Require(texture != nullptr, std::string(what) + " was not sampled natively");
+        recorder.Sync();
+        const auto count = extent.width * extent.height * samples;
+        Buffer output(context, (count + 2u) * 16u, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        std::memset(output.Bytes().data(), 0xa5, output.Bytes().size());
+        const Fetch fetch(context, *texture, output, FetchShader(extent.width, extent.height, samples, false, true));
+        CommandBatch batch(context);
+        fetch.Run(batch.Handle(), count);
+        RecordMemoryBarrier(context, batch.Handle(), VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
+        batch.SubmitAndWait();
+        output.Invalidate();
+        for (std::uint32_t index = 0u; index < count; ++index) {
+            std::array<float, 4> value{};
+            std::memcpy(value.data(), output.Bytes().data() + (index + 1u) * 16u, sizeof(value));
+            Require(std::abs(value[0] - expected(index % samples)) <= (d16 ? 1.0f / 65535.0f : 0.0f) && value[3] == 1.0f, std::string(what) + " lost sample " + std::to_string(index) + ": read " + std::to_string(value[0]) + ", expected " + std::to_string(expected(index % samples)));
+        }
+    };
+    const auto cleared = [](std::uint32_t) { return 1.0f; };
+    const auto drawn = [&](const DepthTarget& target, float base) {
+        const auto view = DepthSurfaceView(context, target);
+        const DepthRaster raster(context, target, view);
+        CommandBatch batch(context);
+        raster.Run(batch.Handle(), base);
+        batch.SubmitAndWait();
+        NoteDepthSurfaceWrite(context, target);
+        read(target, [&](std::uint32_t sample) { return base + static_cast<float>(sample + 1u) / 16.0f; }, "a drawn depth plane under two colour targets");
+    };
+    const auto colorTargets = [&](const DepthTarget& target) { return MultisampleColorTargetsOver(target.address, depthBytes).size(); };
+    const auto refused = [&](const DepthTarget& target) { TargetRefuses([&] { CachedSampledTexture(context, DepthSampleWords(target)); }, depthAliasRefusal); };
+    const bool resident = which == UnderColorTargets::ResidentNextFrame || which == UnderColorTargets::DrawnAfterClear;
+    const bool bothDcc = resident || which == UnderColorTargets::PublishedNextFrame;
+    const auto first = colorTarget(bothDcc ? VK_FORMAT_R16G16_SFLOAT : VK_FORMAT_R32_UINT, samples, bothDcc ? 4u * block + block / 2u : 0u), second = colorTarget(VK_FORMAT_R8G8B8A8_UNORM, which == UnderColorTargets::OtherSamples ? (samples == 4u ? 2u : 4u) : samples, 4u * block);
+    std::vector<MultisampleColorAlias> earlier;
+    for (std::uint32_t frame = 0u; frame < (which == UnderColorTargets::NextFrame || bothDcc ? 2u : 1u); ++frame) {
+        if (frame != 0u) {
+            if (which == UnderColorTargets::PublishedNextFrame) {
+                std::array<std::byte, 4> probe{};
+                for (const auto& target : {inside, outside}) AgcDriver::GuestMemory::Read(target.address, probe);
+            }
+            if (bothDcc) fill(first.dccAddress, MultisampledDccBytes(first), 0xc0c0c0c0u);
+            else PrepareMultisampleTargetForDraw_nid_no_patch(context, first);
+            fill(second.dccAddress, MultisampledDccBytes(second), 0xc0c0c0c0u);
+        }
+        MultisampleTargetView(context, first);
+        MultisampleTargetView(context, second);
+        Require(colorTargets(inside) == 2u && colorTargets(outside) == 2u, "the depth planes do not lie under two colour targets");
+        Require(frame == 0u || which != UnderColorTargets::PublishedNextFrame || (DepthSurfaceAt(inside.address) && DepthSurfaceAt(outside.address)), "the published depth planes did not stay resident under the colour targets of the next frame");
+        if (resident) {
+            const auto owners = MultisampleColorTargetsOver(outside.address, depthBytes);
+            Require(frame == 0u || std::ranges::equal(owners, earlier, [](const auto& now, const auto& before) { return now.active == before.active && now.contents != before.contents; }), "the two DCC colour targets did not stay resident or were not drawn again in the next frame");
+            earlier = owners;
+        }
+        fill(outside.htileAddress, metadataBytes, clearWord);
+        if (which == UnderColorTargets::DrawnAfterClear && frame != 0u) {
+            const auto clear = [&](bool dispatched) {
+                if (!dispatched) return fill(outside.htileAddress, metadataBytes, clearWord);
+                Require(NoteHtileDepthClear(outside.htileAddress, metadataBytes, metadataBytes), "an HTILE clear dispatch of a depth plane under two colour targets was not a completion candidate");
+                ArmHtileDepthClear(outside.htileAddress, metadataBytes);
+                AgcDriver::GuestMemory::StoreOwnBytes(outside.htileAddress, metadataBytes, [&] { storeWords(outside.htileAddress, metadataBytes, clearWord); });
+            };
+            for (const bool dispatched : {false, true}) {
+                clear(dispatched);
+                read(outside, cleared, "a depth plane cleared after its two colour targets drew, sampled before it is bound");
+                clear(dispatched);
+                MultisampleTargetView(context, second);
+                refused(outside);
+            }
+        }
+        if (which == UnderColorTargets::HtileUnstored || which == UnderColorTargets::HtilePartlyStored) {
+            if (which == UnderColorTargets::HtilePartlyStored) fill(inside.htileAddress, metadataBytes / 2u, clearWord);
+            DepthSurfaceView(context, inside);
+            refused(inside);
+            continue;
+        }
+        DepthSurfaceView(context, outside);
+        if (which == UnderColorTargets::OtherSamples) {
+            refused(outside);
+            continue;
+        }
+        read(outside, cleared, "a cleared depth plane under two drawn colour targets");
+        Require(colorTargets(outside) == 2u, "a depth plane whose HTILE proves its clear retired the colour targets over it");
+        if (resident) {
+            drawn(outside, 0.5f);
+            if (frame == 0u) continue;
+            MultisampleTargetView(context, second);
+            refused(outside);
+            continue;
+        }
+        if (which == UnderColorTargets::DrawnAfterImport) {
+            MultisampleTargetView(context, first);
+            refused(outside);
+            continue;
+        }
+        fill(memory.Address() + 2u * block + metadataBytes, block - metadataBytes, 0x12345678u);
+        read(outside, cleared, "a cleared depth plane after a fill of other bytes of its colour targets");
+        if (which == UnderColorTargets::NewTargetAfterImport || which == UnderColorTargets::FillOverPlaneAfterImport) {
+            if (which == UnderColorTargets::NewTargetAfterImport) MultisampleTargetView(context, colorTarget(VK_FORMAT_R16G16_SFLOAT, samples, 0u));
+            else NoteColorMetadataFill(outside.address, block / 2u, 0u);
+            refused(outside);
+            continue;
+        }
+        if (which == UnderColorTargets::Published) {
+            drawn(outside, 0.5f);
+            std::array<std::byte, 4> probe{};
+            AgcDriver::GuestMemory::Read(outside.address, probe);
+            Require(MultisampleColorTargetsOver(memory.Address(), 4u * block).empty(), "a published depth plane kept a colour target it replaced");
+            Require(*reinterpret_cast<const std::uint32_t*>(outside.htileAddress) == 0xfffc000fu, "a depth plane published under two colour targets did not leave its HTILE expanded");
+            float published = 0.0f;
+            const MultisampleTextureLayout layout(TextureTileMode::kZ64KBX, 4u, samples, extent.width, extent.height, 1u, 0u);
+            std::memcpy(&published, reinterpret_cast<const std::byte*>(outside.address) + layout.Offset(0u, 0u, 0u, 0u), sizeof(published));
+            Require(published == 0.5f + 1.0f / 16.0f, "a depth plane published under two colour targets did not store its samples");
+            continue;
+        }
+        fill(inside.htileAddress, metadataBytes, clearWord);
+        DepthSurfaceView(context, inside);
+        read(inside, cleared, "a cleared depth plane whose HTILE a fill stored over two drawn colour targets");
+        Require(MultisampleColorTargetsOver(memory.Address(), 4u * block).empty(), "reading the HTILE a fill stored over two colour targets kept them");
+        read(outside, cleared, "a cleared depth plane whose colour targets ended");
+        drawn(inside, 0.25f);
+        drawn(outside, 0.5f);
+    }
+    std::printf("Native depth format=%d samples=%u under two colour targets: case %u passed\n", static_cast<int>(format), samples, static_cast<std::uint32_t>(which));
+}
+
+void CheckFillsUnderColorTargets(Context context, std::uint32_t samples) {
+    constexpr std::size_t block = 65536u;
+    const VkExtent2D extent{5u, 3u};
+    const auto depthBytes = static_cast<std::size_t>(MultisampledDepthBytes_nid_no_patch(extent, 4u, samples));
+    const auto metadataBytes = static_cast<std::size_t>(HtileMetadataBytes(extent));
+    Require(depthBytes == block, "the depth plane does not take one block of its colour targets");
+    TargetMemory memory(4u * block, true), metadata(block, true);
+    DepthTarget target{memory.Address() + block, 0u, extent, VK_FORMAT_D32_SFLOAT, 1.0f, 0u, metadata.Address(), false, samples};
+    target.depthSwizzle = 24u;
+    target.iterate256 = target.htilePipeAligned = target.htileDepthOnly = true;
+    const auto colorTarget = [&](VkFormat format, VkExtent2D colorExtent, ColorTileMode mode, std::uint64_t address) {
+        ColorTarget color{};
+        color.address = color.surfaceAddress = address;
+        color.extent = color.surfaceExtent = colorExtent;
+        color.format = format;
+        color.elementBytes = 4u;
+        color.tileMode = mode;
+        color.samples = samples;
+        color.bytes = mode == ColorTileMode::Standard4KB ? 4096u : static_cast<std::size_t>(colorExtent.width) * colorExtent.height * color.elementBytes;
+        return color;
+    };
+    const VkExtent2D fourBlocks{samples == 2u ? 256u : 128u, samples == 8u ? 64u : 128u};
+    const std::array colors{colorTarget(VK_FORMAT_R32_UINT, fourBlocks, ColorTileMode::RenderTarget, memory.Address()), colorTarget(VK_FORMAT_R8G8B8A8_UNORM, fourBlocks, ColorTileMode::RenderTarget, memory.Address())};
+    Require(MultisampledColorBytes(colors.front()) == 4u * block, "the colour targets do not take four blocks");
+    Recorder recorder(context);
+    recorder.Activate();
+    const auto words = DepthSampleWords(target);
+    const auto cleared = [&] {
+        recorder.Sync();
+        ClearCachedTextures(context.device);
+        ClearDepthSurfaces(context.device);
+        ClearMultisampleTargets(context.device);
+    };
+    struct Cleanup {
+        const std::function<void()> action;
+        ~Cleanup() { action(); }
+    } cleanup{cleared};
+    const auto clearDepth = [&](bool dispatched) {
+        if (dispatched) {
+            Require(NoteHtileDepthClear(target.htileAddress, metadataBytes, metadataBytes), "an HTILE clear dispatch of a depth plane under two cleared colour targets was not a completion candidate");
+            ArmHtileDepthClear(target.htileAddress, metadataBytes);
+        } else {
+            NoteDepthMetadataFill(target.htileAddress, metadataBytes, 0xfffffff0u);
+        }
+        AgcDriver::GuestMemory::StoreOwnBytes(target.htileAddress, metadataBytes, [&] { std::fill_n(reinterpret_cast<std::uint32_t*>(target.htileAddress), metadataBytes / sizeof(std::uint32_t), 0xfffffff0u); });
+    };
+    enum class Step { Whole, Before, After, Over, Other, ClearByFill, ClearByDispatch, Sample, Draw, Depth };
+    std::optional<float> drawn;
+    const auto start = [&](std::initializer_list<Step> steps, const char* what) {
+        cleared();
+        drawn.reset();
+        std::fill_n(reinterpret_cast<std::uint32_t*>(metadata.Address()), metadataBytes / sizeof(std::uint32_t), 0xfffffff0u);
+        for (const auto& color : colors) MaterializeMultisampleTargetClear(context, color);
+        NoteColorMetadataFill(memory.Address(), 4u * block, 0u);
+        for (const auto& color : colors) MaterializeMultisampleTargetClear(context, color);
+        const auto owners = MultisampleColorTargetsOver(target.address, depthBytes);
+        Require(owners.size() == 2u && std::ranges::all_of(owners, [](const auto& owner) { return owner.newest == MultisampleColorContent::Clear && !owner.drawn; }), "the depth plane does not lie under two cleared colour targets");
+        DepthSurfaceView(context, target);
+        const auto texture = CachedSampledTexture(context, words);
+        Require(texture != nullptr, "a depth plane under two cleared colour targets was not imported");
+        for (const auto step : steps) {
+            if (step == Step::Before) NoteColorMetadataFill(memory.Address(), block, 7u);
+            else if (step == Step::After) NoteColorMetadataFill(memory.Address() + 2u * block, block / 2u, 7u);
+            else if (step == Step::Over) NoteColorMetadataFill(memory.Address() + block + block / 2u, block, 0u);
+            else if (step == Step::ClearByFill || step == Step::ClearByDispatch) {
+                clearDepth(step == Step::ClearByDispatch);
+                drawn.reset();
+            } else if (step == Step::Depth) {
+                drawn = drawn.value_or(0.125f) + 0.125f;
+                const DepthRaster raster(context, target, DepthSurfaceView(context, target));
+                recorder.Sync();
+                CommandBatch batch(context);
+                raster.Run(batch.Handle(), *drawn);
+                batch.SubmitAndWait();
+                NoteDepthSurfaceWrite(context, target);
+            } else if (step == Step::Sample) Require(CachedSampledTexture(context, words) == texture, std::string(what) + " refused the depth plane at the first use after its clear or replaced its view");
+            else if (step == Step::Draw) MultisampleTargetView(context, colors.front());
+            else NoteColorMetadataFill(memory.Address(), 4u * block, step == Step::Whole ? 0u : 7u);
+        }
+        return texture;
+    };
+    const auto run = [&](std::initializer_list<Step> steps, bool kept, const char* what) {
+        const auto texture = start(steps, what);
+        if (kept) Require(CachedSampledTexture(context, words) == texture, std::string(what) + " refused the depth plane or replaced its view");
+        else TargetRefuses([&] { CachedSampledTexture(context, words); }, depthAliasRefusal);
+    };
+    const auto publish = [&](std::initializer_list<Step> steps, bool published, const char* what) {
+        start(steps, what);
+        std::array<std::byte, 4> probe{};
+        const auto readPlane = [&] { AgcDriver::GuestMemory::Read(target.address, probe); };
+        if (!published) return TargetRefuses(readPlane, "native multisample depth publication over a resident colour target is not implemented");
+        readPlane();
+        const MultisampleTextureLayout layout(TextureTileMode::kZ64KBX, 4u, samples, extent.width, extent.height, 1u, 0u);
+        for (std::uint32_t y = 0u; y < extent.height; ++y) {
+            for (std::uint32_t x = 0u; x < extent.width; ++x) {
+                for (std::uint32_t sample = 0u; sample < samples; ++sample) {
+                    float stored = 0.0f;
+                    std::memcpy(&stored, reinterpret_cast<const std::byte*>(target.address) + layout.Offset(x, y, 0u, sample), sizeof(stored));
+                    Require(stored == (drawn ? *drawn + static_cast<float>(sample + 1u) / 16.0f : 1.0f), std::string(what) + " published other samples than the depth plane holds");
+                }
+            }
+        }
+        Require(*reinterpret_cast<const std::uint32_t*>(target.htileAddress) == 0xfffc000fu && MultisampleColorTargetsOver(target.address, depthBytes).empty(), std::string(what) + " did not expand the HTILE or kept a colour target the depth plane replaced");
+    };
+    for (const auto beside : {Step::Before, Step::After}) {
+        run({Step::Whole, beside}, true, "a fill beside the plane after a fill that repeats the clear of both colour targets");
+        run({beside, Step::Whole}, true, "a fill that repeats the clear of both colour targets after a fill beside the plane");
+        run({Step::Whole, beside, Step::Whole}, true, "a fill beside the plane between fills that repeat the clear of both colour targets");
+    }
+    run({Step::Before, Step::After, Step::Whole}, true, "a fill that repeats the clear of both colour targets after fills on both sides of the plane");
+    run({Step::Whole, Step::After, Step::Before, Step::Whole}, true, "fills on both sides of the plane between fills that repeat the clear of both colour targets");
+    for (const auto clear : {Step::ClearByFill, Step::ClearByDispatch}) {
+        run({clear, Step::Sample, Step::Whole, Step::Sample}, true, "a fill that repeats the clear of both colour targets after a proven depth clear");
+        run({clear, Step::Whole, Step::Sample}, true, "a fill that repeats the clear of both colour targets between a depth clear and the check that proves it");
+        run({clear, Step::Whole, Step::Sample, Step::Whole, Step::Sample, clear, Step::Whole, Step::Sample}, true, "fills that repeat the clear of both colour targets around a second depth clear");
+        run({Step::Whole, clear, Step::Sample, Step::Whole, Step::Sample}, true, "fills that repeat the clear of both colour targets before a depth clear and after the check that proves it");
+        run({Step::Whole, clear, Step::Sample, Step::Whole, Step::Sample, Step::Draw}, false, "a draw to a colour target after fills on both sides of a depth clear");
+        run({Step::Whole, clear, Step::Sample, Step::Over}, false, "a fill over part of the plane after a fill and a proven depth clear");
+        run({Step::Whole, clear, Step::Sample, Step::Other}, false, "a fill of another value after a fill and a proven depth clear");
+        run({clear, Step::Whole, Step::Sample, Step::Draw}, false, "a draw to a colour target after a fill between a depth clear and the check that proves it");
+        run({clear, Step::Whole, Step::Sample, Step::Other}, false, "a fill of another value after a fill between a depth clear and the check that proves it");
+        run({clear, Step::Other}, false, "a fill of another value between a depth clear and the check that proves it");
+        publish({clear, Step::Sample, Step::Depth}, true, "a depth draw after a proven depth clear");
+        publish({Step::Whole, clear, Step::Sample, Step::Depth}, true, "a depth draw after a fill of both colour targets and a proven depth clear");
+        publish({Step::Whole, clear, Step::Depth}, true, "a depth draw that proves the depth clear after a fill of both colour targets");
+        publish({clear, Step::Whole, Step::Sample, Step::Depth}, true, "a depth draw after a fill of both colour targets between a depth clear and the sample that proves it");
+        publish({clear, Step::Whole, Step::Depth}, true, "a fill of both colour targets between a depth clear and the depth draw that proves it");
+        publish({clear, Step::Sample, Step::Whole, Step::Depth}, true, "a depth draw after a proven depth clear and a fill of both colour targets");
+        publish({clear, Step::Depth, Step::Whole, clear, Step::Sample, Step::Depth}, true, "a depth draw after a second depth clear behind a fill over the drawn plane");
+        publish({clear, Step::Depth, Step::Whole, clear}, true, "a second depth clear behind a fill over the drawn plane");
+        publish({clear, Step::Sample, Step::Draw, clear, Step::Sample, Step::Depth}, true, "a depth draw after a second depth clear behind a draw to a colour target");
+        publish({clear, Step::Sample, Step::Draw, clear, Step::Depth}, true, "a depth draw that proves a second depth clear behind a draw to a colour target");
+        publish({clear, Step::Depth, Step::Draw, clear, Step::Sample, Step::Depth}, true, "a depth draw after a second depth clear behind a draw to a colour target over the drawn plane");
+        publish({clear, Step::Depth, Step::Draw, clear, Step::Depth}, true, "a depth draw that proves a second depth clear behind a draw to a colour target over the drawn plane");
+        publish({clear, Step::Depth, Step::Draw, clear}, true, "a second depth clear behind a draw to a colour target over the drawn plane");
+        publish({clear, Step::Depth, clear, Step::Draw, Step::Depth}, true, "a draw to a colour target between a second depth clear and the depth draw that proves it");
+        publish({clear, Step::Depth, Step::Draw, clear, Step::Depth, Step::Draw}, false, "a draw to a colour target after the depth draw behind a second depth clear");
+        publish({clear, Step::Depth, Step::Whole}, false, "a fill of both colour targets after a depth draw");
+        publish({clear, Step::Depth, Step::Whole, Step::Depth}, false, "a fill of both colour targets between two depth draws");
+        publish({clear, Step::Depth, Step::Draw}, false, "a draw to a colour target after a depth draw");
+    }
+    publish({Step::Whole, Step::Depth}, true, "a depth draw after the import and a fill of both colour targets");
+    publish({Step::Depth, Step::Whole, Step::Depth}, false, "a fill of both colour targets between two depth draws after the import");
+    run({Step::Before, Step::Over, Step::After, Step::Whole}, false, "a fill over part of the plane between fills on both its sides");
+    run({Step::Over, Step::Whole}, false, "a fill over part of the plane before a fill of both colour targets");
+    run({Step::Whole, Step::Over, Step::Whole}, false, "a fill over part of the plane between fills of both colour targets");
+    run({Step::Whole, Step::Other, Step::Whole}, false, "a fill of another value between fills of both colour targets");
+    cleared();
+    const auto small = colorTarget(VK_FORMAT_R32_UINT, {1u, 1u}, ColorTileMode::Standard4KB, memory.Address());
+    const std::size_t guardedBytes = small.bytes * samples;
+    Require(MultisampledColorBytes(small) == 4096u, "the small colour target does not take one 4 KiB block");
+    MultisampleTargetView(context, small);
+    const auto storedOver = [&] {
+        const auto owners = MultisampleColorTargetsOver(memory.Address() + 2048u, block);
+        Require(owners.size() == 1u && owners.front().bytes == guardedBytes, "the small colour target does not guard one 4 KiB block per sample");
+        return owners.front().stored;
+    };
+    NoteColorMetadataFill(memory.Address() + 2048u, 2048u, 0u);
+    Require(!storedOver(), "a fill up to the end of the modeled footprint counts as stored over the rest of the guarded range");
+    NoteColorMetadataFill(memory.Address() + 2048u, guardedBytes - 2048u, 0u);
+    Require(storedOver(), "a fill over the whole guarded overlap does not count as stored");
+    Require(MultisampledColorFillAbsorbs(memory.Address(), 4096u, 0u), "the small colour target does not absorb a fill of its footprint");
+    NoteColorMetadataFill(memory.Address(), 4096u, 0u);
+    Require(!storedOver(), "a fill the colour target absorbs, which never reaches guest memory, counts as stored");
+    std::printf("Native depth samples=%u under two cleared colour targets: fills on either side of the plane kept it, fills over it refused it, publication took them only before the depth draws, stored coverage follows the guarded range and leaves out an absorbed fill\n", samples);
+}
+
+void CheckPlainDepthUnderColorTargets(Context context, std::uint32_t samples, bool stencilPlane) {
+    const VkExtent2D extent{5u, 3u};
+    const auto depthBytes = static_cast<std::size_t>(MultisampledDepthBytes_nid_no_patch(extent, 4u, samples));
+    const auto stencilBytes = static_cast<std::size_t>(MultisampledDepthBytes_nid_no_patch(extent, 1u, samples));
+    TargetMemory memory(depthBytes), stencil(stencilBytes);
+    std::memset(memory.Data(), 0, depthBytes);
+    std::memset(stencil.Data(), 0x5a, stencilBytes);
+    DepthTarget target{memory.Address(), stencilPlane ? stencil.Address() : 0u, extent, stencilPlane ? VK_FORMAT_D32_SFLOAT_S8_UINT : VK_FORMAT_D32_SFLOAT, 0.0f, 0u, 0u, false, samples};
+    target.depthSwizzle = 24u;
+    ColorTarget color{};
+    color.address = color.surfaceAddress = memory.Address();
+    color.extent = color.surfaceExtent = extent;
+    color.format = VK_FORMAT_R32_SFLOAT;
+    color.elementBytes = 4u;
+    color.tileMode = ColorTileMode::RenderTarget;
+    color.samples = samples;
+    color.bytes = static_cast<std::size_t>(extent.width) * extent.height * color.elementBytes;
+    Recorder recorder(context);
+    recorder.Activate();
+    struct Cleanup {
+        Recorder& recorder;
+        Context context;
+        ~Cleanup() { recorder.Sync(); ClearCachedTextures(context.device); ClearDepthSurfaces(context.device); ClearMultisampleTargets(context.device); }
+    } cleanup{recorder, context};
+    MultisampleTargetView(context, color);
+    NoteColorMetadataFill(color.address, depthBytes, std::bit_cast<std::uint32_t>(1.0f));
+    auto second = color;
+    second.format = VK_FORMAT_R8G8B8A8_UNORM;
+    MultisampleTargetView(context, second);
+    const auto owners = MultisampleColorTargetsOver(target.address, depthBytes);
+    Require(owners.size() == 2u && owners.front().newest == MultisampleColorContent::Fill && owners.front().value && owners.front().value->float32[0] == 1.0f, "the plain depth plane does not lie under two colour targets of which the first holds a depth value");
+    for (std::uint32_t use = 0u; use < 2u; ++use) {
+        Require(DepthSurfaceView(context, target) != VK_NULL_HANDLE, "a plain depth plane under two colour targets has no attachment view");
+        TargetRefuses([&] { CachedSampledTexture(context, DepthSampleWords(target)); }, depthAliasRefusal);
+    }
+    std::printf("Native depth without HTILE samples=%u stencil=%u under two colour targets: bound twice, refused to sample\n", samples, stencilPlane);
 }
 
 int CheckFillOverPendingImports() {
@@ -7954,6 +8356,36 @@ int main(int argc, char** argv) {
             std::printf("Native depth expanded-HTILE cases checked=%u unavailable=%u\n", checked, unavailable);
             return checked != 0u ? 0 : VulkanTestSkipped;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--under-color-targets") {
+            const Device sampleDevice(false, true);
+            auto importing = sampleDevice.GetContext();
+            std::unique_lock lock(AgcDriver::GuestMemory::GpuMutex());
+            TextureDetiler detiler(importing);
+            importing.detiler = &detiler;
+            std::uint32_t checked = 0u, unavailable = 0u;
+            for (const auto format : {VK_FORMAT_D16_UNORM, VK_FORMAT_D32_SFLOAT}) {
+                for (const auto samples : {2u, 4u, 8u}) {
+                    if (HostDepthFormat(importing, format) != format || !DepthSupported(importing, format, samples) || (importing.limits.framebufferColorSampleCounts & samples) == 0u) { ++unavailable; continue; }
+                    for (const auto which : {UnderColorTargets::Imported, UnderColorTargets::NextFrame, UnderColorTargets::PublishedNextFrame, UnderColorTargets::ResidentNextFrame, UnderColorTargets::DrawnAfterClear, UnderColorTargets::Published, UnderColorTargets::HtileUnstored, UnderColorTargets::HtilePartlyStored, UnderColorTargets::OtherSamples, UnderColorTargets::DrawnAfterImport, UnderColorTargets::NewTargetAfterImport, UnderColorTargets::FillOverPlaneAfterImport}) {
+                        if ((which == UnderColorTargets::Published || which == UnderColorTargets::NextFrame || which == UnderColorTargets::PublishedNextFrame) && format == VK_FORMAT_D16_UNORM) continue;
+                        if (which == UnderColorTargets::OtherSamples && (importing.limits.framebufferColorSampleCounts & (samples == 4u ? 2u : 4u)) == 0u) { ++unavailable; continue; }
+                        CheckDepthUnderColorTargets(importing, format, samples, which);
+                        ++checked;
+                    }
+                }
+            }
+            for (const auto samples : {2u, 4u, 8u}) {
+                if ((importing.limits.framebufferColorSampleCounts & samples) == 0u || !DepthSupported(importing, VK_FORMAT_D32_SFLOAT, samples)) { unavailable += 3u; continue; }
+                CheckFillsUnderColorTargets(importing, samples);
+                CheckPlainDepthUnderColorTargets(importing, samples, false);
+                checked += 2u;
+                if (HostDepthFormat(importing, VK_FORMAT_D32_SFLOAT_S8_UINT) != VK_FORMAT_D32_SFLOAT_S8_UINT || !DepthSupported(importing, VK_FORMAT_D32_SFLOAT_S8_UINT, samples) || (importing.limits.framebufferStencilSampleCounts & samples) == 0u) { ++unavailable; continue; }
+                CheckPlainDepthUnderColorTargets(importing, samples, true);
+                ++checked;
+            }
+            std::printf("Native depth under two colour targets cases checked=%u unavailable=%u\n", checked, unavailable);
+            return checked != 0u ? 0 : VulkanTestSkipped;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--htile-plane-alias") {
             const auto supported = [&](std::uint32_t samples) { return DepthSupported(context, HostDepthFormat(context, VK_FORMAT_D32_SFLOAT_S8_UINT), samples) && (context.limits.framebufferStencilSampleCounts & samples) != 0u && (context.limits.framebufferColorSampleCounts & samples) != 0u; };
             Require(supported(4u), "the aliased HTILE depth-plane regression requires sampled D32S8 and multisampled colour with four samples");
@@ -8143,9 +8575,11 @@ int main(int argc, char** argv) {
             const auto refusal = stencilAliasRefusal;
             std::uint32_t checked = 0u, unavailable = 0u;
             for (const auto samples : {2u, 4u, 8u}) {
-                if (!supported(samples)) { unavailable += 11u; continue; }
+                if (!supported(samples)) { unavailable += 13u; continue; }
                 CheckAliasedStencil(context, samples, AliasCase::Cleared);
-                ++checked;
+                CheckAliasedStencil(context, samples, AliasCase::SecondTarget, 0u, false);
+                CheckAliasedStencil(context, samples, AliasCase::SecondTargetAfterImport);
+                checked += 3u;
                 for (const auto which : {AliasCase::Drawn, AliasCase::DrawnAfterClear}) {
                     for (const bool filled : {true, false}) { CheckAliasedStencil(context, samples, which, 0u, filled); ++checked; }
                 }
