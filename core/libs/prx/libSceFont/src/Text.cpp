@@ -317,12 +317,13 @@ const FontTextCharacter* PopulateWritingStep(FontWritingData& writing, std::size
 void AccumulateWritingMetrics(FontWritingData& writing) {
     const FontWritingMetrics previous = writing.metrics;
     const FontGlyphMetrics& glyphMetrics = writing.hasRawGlyphMetrics ? writing.rawGlyphMetrics : writing.step.GlyphMetrics;
+    writing.metrics.advanceX = writing.step.x + writing.step.advanceX;
+    writing.metrics.advanceY = writing.step.y + writing.step.advanceY;
+    if (glyphMetrics.width == 0.0f && glyphMetrics.height == 0.0f) return;
     const float left = writing.step.x + glyphMetrics.Horizontal.bearingX;
     const float right = left + glyphMetrics.width;
     const float top = writing.step.y - glyphMetrics.Horizontal.bearingY;
     const float bottom = top + glyphMetrics.height;
-    writing.metrics.advanceX = writing.step.x + writing.step.advanceX;
-    writing.metrics.advanceY = writing.step.y + writing.step.advanceY;
     if (!writing.hasAggregateMetrics) {
         writing.metrics.Extent = {top, bottom, left, right};
         writing.hasAggregateMetrics = true;
