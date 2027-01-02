@@ -830,6 +830,13 @@ void TestSetWritableFromParsedDocument() {
     const XmlNodeId tail = Sibling(&doc, cdata);
     Require(TextOf(&doc, tail) == "tail", "converted trailing text");
 
+    XmlNodeId moved{};
+    _ZN3sce3Xml3Dom8Document10insertNodeENS1_6NodeIdES3_S3_(&moved, &doc, writableDocRoot, root, pi);
+    Require(SameId(moved, pi) && SameId(Sibling(&doc, root), pi), "move a processing instruction after the root element");
+    Require(SameId(LastChild(&doc, writableDocRoot), pi), "the last document child is the trailing processing instruction");
+    _ZN3sce3Xml3Dom8Document10insertNodeENS1_6NodeIdES3_S3_(&moved, &doc, writableDocRoot, XmlNodeId{}, pi);
+    Require(SameId(FirstChild(&doc, writableDocRoot), root) && SameId(LastChild(&doc, writableDocRoot), root), "a leading processing instruction stays outside the child walk");
+
     XmlNodeId writableAgain{};
     _ZN3sce3Xml3Dom8Document11setWritableEv(&writableAgain, &doc);
     Require(SameId(writableAgain, writableDocRoot) && SameId(Root(&doc), root), "setWritable is idempotent and preserves NodeIds");

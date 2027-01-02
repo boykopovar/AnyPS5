@@ -392,14 +392,7 @@ DomNode* WritableTree::FirstChild(const DomNode* node) const {
 }
 
 DomNode* WritableTree::LastChild(const DomNode* node) const {
-    if (node == nullptr || node->children.empty()) return nullptr;
-    if (node == docRoot) {
-        for (auto it = node->children.rbegin(); it != node->children.rend(); ++it) {
-            if (!IsSkippedText(*it)) return *it;
-        }
-        return nullptr;
-    }
-    return node->children.back();
+    return FirstChild(node) == nullptr ? nullptr : node->children.back();
 }
 
 DomNode* WritableTree::NextSibling(const DomNode* node) const {
