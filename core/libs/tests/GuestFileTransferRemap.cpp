@@ -198,6 +198,25 @@ bool WritesTrappedSource(FileStream* stream, int descriptor, const std::vector<s
     Require(unmapped, "the source of fwrite was not trapped");
     return count == 2 * TrappedBytes && flushed && whole;
 }
+
+bool WritesTrappedConsoleSource() {
+    constexpr char Line[] = "a line from a source that a read trap covers\n";
+    constexpr std::size_t Length = sizeof(Line) - 1;
+    std::int64_t physical = 0;
+    Require(sceKernelAllocateDirectMemory(0, 0x300000000, RunBytes, RunBytes, 0, &physical) == 0, "sceKernelAllocateDirectMemory failed");
+    auto* const run = Map(physical, RunBytes);
+    std::memcpy(run, Line, Length);
+    static_cast<void>(GuestWriteWatch::GuestWriteWatchSetReadTrapResolver_nid_postfix([](std::uintptr_t begin, std::uintptr_t end) {
+        static_cast<void>(DirectMemoryAliased_nid_postfix(begin, static_cast<std::size_t>(end - begin)));
+    }));
+    const bool trapped = GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(reinterpret_cast<std::uintptr_t>(run), TrappedBytes) && !GuestReadable_nid_no_patch(run, Length);
+    const auto written = sceKernelWrite(2, run, Length);
+    Unmap(run, RunBytes);
+    Require(sceKernelReleaseDirectMemory(physical, RunBytes) == 0, "sceKernelReleaseDirectMemory failed");
+    Require(trapped, "the source of the console write was not trapped");
+    return written == static_cast<std::int64_t>(Length);
+}
+
 bool ThreadWaits(DWORD thread) {
     using QuerySystem = NTSTATUS(NTAPI*)(SYSTEM_INFORMATION_CLASS, PVOID, ULONG, PULONG);
     static const auto query = reinterpret_cast<QuerySystem>(reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQuerySystemInformation")));
@@ -354,6 +373,10 @@ int Run(const std::string& part) {
     }
     if (part == "trap" && !WritesTrappedSource(stream, descriptor, pattern)) {
         std::fprintf(stderr, "fwrite lost bytes of a source that a read trap covers\n");
+        ++failed;
+    }
+    if (part == "trap" && !WritesTrappedConsoleSource()) {
+        std::fprintf(stderr, "sceKernelWrite refused a console source that a read trap covers\n");
         ++failed;
     }
 #endif

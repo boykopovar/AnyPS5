@@ -292,23 +292,47 @@ bool Pad::KeyboardMouse::Advance(Clock::time_point now) {
     return changed;
 }
 
-void Pad::KeyboardMouse::SetMouseMode(bool enabled) {
+void Pad::KeyboardMouse::SetMouseMode(bool enabled, Clock::time_point now) {
     if (enabled) setMouseTouch(std::nullopt);
     if (mouseMode && !enabled) clearMouseGyroMotion();
-    if (mouseMode && !enabled && titleReadsMouse) {
-        for (std::size_t index = 0; index < configuration.bindings.size(); ++index) {
-            const auto& binding = configuration.bindings[index];
-            if (binding.mouseButton == MouseButton::None && binding.wheelDirection == 0 && binding.wheelTilt == 0) continue;
-            pressed[index] = false;
-            wheelReleaseTimes[index] = {};
-        }
-    }
+    if (mouseMode && !enabled && titleReadsMouse) releaseMouseBindings(now);
     mouseMode = enabled;
     mouse.Reset();
 }
 
-void Pad::KeyboardMouse::SetTitleReadsMouse(bool reads) {
+bool Pad::KeyboardMouse::releaseMouseBindings(Clock::time_point now) {
+    bool changed = false;
+    const bool rampSticks = configuration.settings.keyboardRampMs > 0.0;
+    const bool rampTriggers = configuration.settings.triggerRampMs > 0.0;
+    if (rampSticks || rampTriggers) {
+        for (std::size_t index = 0; index < configuration.bindings.size(); ++index) {
+            const auto& binding = configuration.bindings[index];
+            if (binding.mouseButton == MouseButton::None && binding.wheelDirection == 0 && binding.wheelTilt == 0) continue;
+            const bool stick = binding.control == InputControl::StickModifier ||
+                (binding.control >= InputControl::LeftStickLeft && binding.control <= InputControl::RightStickDown);
+            const bool trigger = binding.control == InputControl::Button && (binding.button == PadButton::L2 || binding.button == PadButton::R2);
+            if (!(rampSticks && stick) && !(rampTriggers && trigger)) continue;
+            if (isToggleBinding(binding) ? !toggles.MouseHeld(static_cast<std::uint32_t>(binding.button)) : !pressed[index]) continue;
+            changed = advanceAxes(now);
+            break;
+        }
+    }
+    changed = toggles.ReleaseMouse() || mouseTouch.has_value() || changed;
+    setMouseTouch(std::nullopt);
+    for (std::size_t index = 0; index < configuration.bindings.size(); ++index) {
+        const auto& binding = configuration.bindings[index];
+        if (binding.mouseButton == MouseButton::None && binding.wheelDirection == 0 && binding.wheelTilt == 0) continue;
+        if (pressed[index]) changed = true;
+        pressed[index] = false;
+        wheelReleaseTimes[index] = {};
+    }
+    return changed;
+}
+
+bool Pad::KeyboardMouse::SetTitleReadsMouse(bool reads, Clock::time_point now) {
+    if (titleReadsMouse == reads) return false;
     titleReadsMouse = reads;
+    return reads && !mouseMode && releaseMouseBindings(now);
 }
 
 void Pad::KeyboardMouse::Release() {
@@ -356,7 +380,7 @@ void Pad::KeyboardMouse::setMouseTouch(std::optional<PadTouchPoint> next) {
     mouseTouch = next;
 }
 
-Pad::InputRequests Pad::KeyboardMouse::HandleEvent(const SDL_Event& event, Clock::time_point now) {
+Pad::InputRequests Pad::KeyboardMouse::HandleEvent(const SDL_Event& event, Clock::time_point now, bool allowPadToggles) {
     InputRequests requests;
     if (event.type == SDL_WINDOWEVENT) {
         if (event.window.event != SDL_WINDOWEVENT_FOCUS_LOST && event.window.event != SDL_WINDOWEVENT_CLOSE) return requests;
@@ -409,7 +433,9 @@ Pad::InputRequests Pad::KeyboardMouse::HandleEvent(const SDL_Event& event, Clock
             ? binding.key != SDL_SCANCODE_UNKNOWN && binding.key == event.key.keysym.scancode
             : binding.mouseButton != MouseButton::None && binding.mouseButton == static_cast<MouseButton>(event.button.button);
         if (!matches) continue;
-        if (down && !pressed[index] && isToggleBinding(binding)) toggles.Toggle(static_cast<std::uint32_t>(binding.button));
+        if (allowPadToggles && down && !pressed[index] && isToggleBinding(binding)) {
+            toggles.Toggle(static_cast<std::uint32_t>(binding.button), !keyboard);
+        }
         if (binding.control == InputControl::ToggleFullscreen && keyboard && down && !pressed[index]) requests.toggleFullscreen = true;
         if (binding.control == InputControl::ToggleBorderless && keyboard && down && !pressed[index]) requests.toggleBorderless = true;
         if (binding.control == InputControl::TogglePerformanceOverlay && keyboard && down && !pressed[index]) requests.togglePerformanceOverlay = true;
@@ -436,6 +462,7 @@ Pad::InputRequests Pad::KeyboardMouse::PadChordRequests(std::uint32_t buttons) {
         const bool held = (buttons & binding.padButtons) == binding.padButtons;
         if (!held || wasHeld) continue;
         if (binding.control == InputControl::ToggleFullscreen) requests.toggleFullscreen = true;
+        if (binding.control == InputControl::ToggleBorderless) requests.toggleBorderless = true;
         if (binding.control == InputControl::TogglePerformanceOverlay) requests.togglePerformanceOverlay = true;
         if (binding.control == InputControl::Screenshot) requests.screenshot = true;
         if (binding.control == InputControl::ShowPadStatus) requests.showPadStatus = true;
@@ -475,6 +502,7 @@ PadInputState Pad::KeyboardMouse::Compose(const PadInputState& controller) const
                 state.hasMotion = true;
                 state.accel = {sign * ShakeAcceleration, 9.80665f, 0.0f};
                 state.gyro = {0.0f, 0.0f, sign * ShakeAngularVelocity};
+                state.gyroSource = PadGyroSource::Simulated;
                 break;
             }
             case InputControl::ToggleMouse: break;
@@ -505,6 +533,8 @@ PadInputState Pad::KeyboardMouse::Compose(const PadInputState& controller) const
         state.analogButtonsR2 = std::max(state.analogButtonsR2, triggerByte(triggerAxes[1]));
     }
     if (mouseGyro && mouseMode && (gyroRate[0] != 0.0 || gyroRate[1] != 0.0)) {
+        const bool measured = state.hasMotion && state.gyroSource != PadGyroSource::Simulated;
+        state.gyroSource = measured ? PadGyroSource::ControllerAndSimulated : PadGyroSource::Simulated;
         state.hasMotion = true;
         state.gyro[0] -= static_cast<float>(gyroRate[1] * MouseGyroRadiansPerCount);
         state.gyro[1] -= static_cast<float>(gyroRate[0] * MouseGyroRadiansPerCount);

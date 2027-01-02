@@ -2,7 +2,7 @@
 
 ## add Silent stubs
 
-- [sceHmd2ReprojectionBeginFrame, sceHmd2ReprojectionDisableMirroring, sceHmd2ReprojectionDisableVrMode, sceHmd2ReprojectionEnableMirroring, sceHmd2ReprojectionSetMirroringOption and sceHmd2ReprojectionSetRenderConfig with an OpenXR headset](../../../core/libs/prx/libSceHmd2/Export.cpp) (libSceHmd2) - with `APS5_OPENXR` and a runtime that reports a headset they return 0 inside a reprojection session without acting on their arguments, which PPSA05666 needs to finish its PS VR2 set-up; the OpenXR runtime does the reprojection and the title's mirroring buffer is not written. Their console answers inside a session are not measured. Outside a session they return `ReprojectionNotInitialized`, bad `sceHmd2ReprojectionSetRenderConfig` arguments return `ParameterInvalid`, and inside a session without a headset they still throw
+- [sceHmd2ReprojectionBeginFrame, sceHmd2ReprojectionDisableMirroring, sceHmd2ReprojectionEnableMirroring and sceHmd2ReprojectionSetMirroringOption with an OpenXR headset](../../../core/libs/prx/libSceHmd2/Export.cpp) (libSceHmd2) - with `APS5_OPENXR` and a runtime that reports a headset they return 0 inside a reprojection session without acting on their arguments, which PPSA05666 needs to finish its PS VR2 set-up; the OpenXR runtime does the reprojection and the title's mirroring buffer is not written. `sceHmd2ReprojectionDisableVrMode` and `sceHmd2ReprojectionSetRenderConfig` act on the headset output there and answer 0. None of these console answers inside a session are measured. Outside a session they return `ReprojectionNotInitialized`, bad `sceHmd2ReprojectionSetRenderConfig` arguments return `ParameterInvalid`, and inside a session without a headset they still throw
 
 ## add Functional
 

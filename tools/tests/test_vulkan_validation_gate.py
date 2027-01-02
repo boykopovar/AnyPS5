@@ -30,6 +30,15 @@ PYTHON = probe_command()
 
 
 class ReportTests(unittest.TestCase):
+    def test_cache_decode_error_names_the_cache(self):
+        with tempfile.TemporaryDirectory() as directory:
+            build = Path(directory)
+            cache = build / "CMakeCache.txt"
+            cache.write_bytes(b"\xff\xfe")
+            with self.assertRaises(ValueError) as raised:
+                gate.cache_values(build)
+            self.assertIn(str(cache), str(raised.exception))
+
     def test_oversized_ctest_listing_retains_incomplete_report(self):
         for value in (10 ** 400, -(10 ** 400)):
             with self.subTest(value=value), tempfile.TemporaryDirectory() as temporary:

@@ -1,4 +1,5 @@
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -137,6 +138,7 @@ void AutofillFieldNames() {
 }
 
 int main() {
+    ProgramSdkVersion::Set(0x09000000);
     UnionRect();
     ExposedTileEdges();
     SVGFeatures();

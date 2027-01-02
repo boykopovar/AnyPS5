@@ -1,9 +1,12 @@
 #include "prx/libpng16/libpng16.hpp"
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
+#include "tests/GuardedBuffer.hpp"
 #include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <limits>
 #include <png.h>
 #include <stdexcept>
@@ -36,7 +39,7 @@ void RequireGuestFault(TCall call, const char* name, const char* message) {
     *__error_nid_postfix() = 71;
     try {
         call();
-    } catch (const std::runtime_error& error) {
+    } catch (const GuestFaultError& error) {
         const std::string text = error.what();
         Require(text.starts_with(name) && text.find("faults on") != std::string::npos && *__error_nid_postfix() == 71, message);
         return;
@@ -174,6 +177,83 @@ int main() {
     crossing32[2] = 0x56;
     crossing32[3] = 0x78;
     Require(png_get_uint_32_nid_postfix(crossing32) == 0x12345678u, "png_get_uint_32 failed on a mapped page boundary");
+
+    RequireGuestFault([] { png_get_int_32_nid_postfix(nullptr); }, "png_get_int_32_nid_postfix", "png_get_int_32 did not fault on a null buffer");
+    RequireGuestFault([unmapped] { png_get_int_32_nid_postfix(unmapped); }, "png_get_int_32_nid_postfix", "png_get_int_32 did not fault on an unmapped buffer");
+
+    GuardPages intPages;
+    auto* straddlingInt = intPages.End() - 3;
+    const std::uint8_t straddlingIntBytes[] = {0x12, 0x34, 0x56};
+    std::memcpy(straddlingInt, straddlingIntBytes, sizeof(straddlingIntBytes));
+    RequireGuestFault([straddlingInt] { png_get_int_32_nid_postfix(straddlingInt); }, "png_get_int_32_nid_postfix", "png_get_int_32 did not fault on a straddling buffer");
+    intPages.MapSecondPage();
+    auto* crossingInt = intPages.End() - 2;
+    const std::uint8_t crossingIntBytes[] = {0xff, 0xff, 0xff, 0xfe};
+    std::memcpy(crossingInt, crossingIntBytes, sizeof(crossingIntBytes));
+    Require(png_get_int_32_nid_postfix(crossingInt) == -2, "png_get_int_32 failed on a mapped page boundary");
+
+    struct SaveCase {
+        const char* exportName;
+        std::size_t width;
+        void (*save)(png_bytep);
+        std::array<std::uint8_t, 4> expected;
+        const char* nullMessage;
+        const char* unmappedMessage;
+        const char* readOnlyMessage;
+        const char* straddlingMessage;
+        const char* intactMessage;
+        const char* crossingMessage;
+    };
+    const std::array<SaveCase, 3> saveCases{{
+        {"png_save_int_32_nid_postfix", 4, [](png_bytep buf) { png_save_int_32_nid_postfix(buf, -2); }, {0xff, 0xff, 0xff, 0xfe},
+            "png_save_int_32 did not fault on a null buffer",
+            "png_save_int_32 did not fault on an unmapped buffer",
+            "png_save_int_32 did not fault on a read-only buffer",
+            "png_save_int_32 did not fault on a straddling buffer",
+            "png_save_int_32 wrote a rejected buffer",
+            "png_save_int_32 failed on a mapped page boundary"},
+        {"png_save_uint_16_nid_postfix", 2, [](png_bytep buf) { png_save_uint_16_nid_postfix(buf, 0x1234u); }, {0x12, 0x34, 0, 0},
+            "png_save_uint_16 did not fault on a null buffer",
+            "png_save_uint_16 did not fault on an unmapped buffer",
+            "png_save_uint_16 did not fault on a read-only buffer",
+            "png_save_uint_16 did not fault on a straddling buffer",
+            "png_save_uint_16 wrote a rejected buffer",
+            "png_save_uint_16 failed on a mapped page boundary"},
+        {"png_save_uint_32_nid_postfix", 4, [](png_bytep buf) { png_save_uint_32_nid_postfix(buf, 0x12345678u); }, {0x12, 0x34, 0x56, 0x78},
+            "png_save_uint_32 did not fault on a null buffer",
+            "png_save_uint_32 did not fault on an unmapped buffer",
+            "png_save_uint_32 did not fault on a read-only buffer",
+            "png_save_uint_32 did not fault on a straddling buffer",
+            "png_save_uint_32 wrote a rejected buffer",
+            "png_save_uint_32 failed on a mapped page boundary"},
+    }};
+    auto* unmappedOut = reinterpret_cast<png_bytep>(std::uintptr_t{0x10});
+    for (const SaveCase& item : saveCases) {
+        RequireGuestFault([&] { item.save(nullptr); }, item.exportName, item.nullMessage);
+        RequireGuestFault([&] { item.save(unmappedOut); }, item.exportName, item.unmappedMessage);
+
+        GuardedBuffer readOnly;
+        std::memset(readOnly.Front(), Sentinel, item.width);
+        readOnly.ReadOnly();
+        RequireGuestFault([&] { item.save(readOnly.Front()); }, item.exportName, item.readOnlyMessage);
+        bool intact = true;
+        for (std::size_t i = 0; i < item.width; ++i) intact = intact && readOnly.Front()[i] == Sentinel;
+        Require(intact, item.intactMessage);
+
+        GuardedBuffer straddling;
+        auto* straddlingOut = straddling.At(item.width) + 1;
+        std::memset(straddlingOut, Sentinel, item.width - 1);
+        RequireGuestFault([&] { item.save(straddlingOut); }, item.exportName, item.straddlingMessage);
+        intact = true;
+        for (std::size_t i = 0; i < item.width - 1; ++i) intact = intact && straddlingOut[i] == Sentinel;
+        Require(intact, item.intactMessage);
+
+        GuardPages crossing;
+        crossing.MapSecondPage();
+        auto* crossingOut = crossing.End() - item.width / 2;
+        item.save(crossingOut);
+        Require(std::equal(item.expected.begin(), item.expected.begin() + static_cast<std::ptrdiff_t>(item.width), crossingOut), item.crossingMessage);
+    }
 
     return failures == 0 ? 0 : 1;
 }

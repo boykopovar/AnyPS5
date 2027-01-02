@@ -20,6 +20,7 @@
 #else
 #include <sys/mman.h>
 #endif
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cmath>
@@ -47,6 +48,7 @@ constexpr std::uint32_t Color565StandardInfo = 0x8040u;
 constexpr std::uint32_t Color565ReversedInfo = 0x9040u;
 constexpr std::uint32_t TiledAttrib3 = 0x4dc6c000u;
 constexpr std::uint32_t LinearAttrib3 = 0x09000000u;
+constexpr std::uint32_t DccEnable = 0x10000000u;
 constexpr std::uint32_t Float32Export = 9;
 
 alignas(256) constexpr std::array<std::uint32_t, 6> VertexCode{
@@ -313,6 +315,47 @@ void TargetTests(AgcDriver::VulkanDevice& device, Block& block, std::uint32_t at
     programCount = 0;
 }
 
+void DccClearTests(AgcDriver::VulkanDevice& device, Block& block, Block& keys, bool reversed) {
+    const ColorTargetLayout layout(Width, Height, ColorTileMode::RenderTarget, 2);
+    AgcDriver::Registers cx;
+    cx[0x318] = static_cast<std::uint32_t>(block.Address() >> 8u);
+    cx[0x31b] = 0;
+    cx[0x31c] = (reversed ? Color565ReversedInfo : Color565StandardInfo) | DccEnable;
+    cx[0x31d] = 0;
+    cx[0x323] = 0;
+    cx[0x324] = 0;
+    cx[0x325] = static_cast<std::uint32_t>(keys.Address() >> 8u);
+    cx[0x3a8] = static_cast<std::uint32_t>(keys.Address() >> 40u);
+    cx[0x3b0] = ((Width - 1u) << 14u) | (Height - 1u);
+    cx[0x3b8] = TiledAttrib3;
+    cx[0x390] = static_cast<std::uint32_t>(block.Address() >> 40u);
+    const auto color = AgcDriver::Graphics::DecodeColorBuffer(cx, 0);
+    Require(color.format == VK_FORMAT_R5G6B5_UNORM_PACK16 && color.dccAddress == keys.Address(), "the DCC 5_6_5 unorm target lost its format or keys");
+    const Color drawn{3.0f / 31.0f, 40.0f / 63.0f, 21.0f / 31.0f, 1.0f};
+    constexpr std::array<std::pair<std::uint8_t, std::uint16_t>, 2> codes{{{0x00, 0x0000u}, {0xc0, 0xffffu}}};
+    for (const auto mode : {AgcDriver::Graphics::ColorMetadataPass::Mode::EliminateFastClear, AgcDriver::Graphics::ColorMetadataPass::Mode::DccDecompress}) {
+        for (const auto& [key, cleared] : codes) {
+            Fill(block);
+            std::memset(keys.data, key, BlockBytes / 256);
+            AgcDriver::Graphics::ColorMetadataPass pass{};
+            pass.mode = mode;
+            pass.targets = {color};
+            device.ColorMetadataPass(pass);
+            const auto stored = ReadBack(device, block);
+            const std::string what = "a CB metadata pass over a 5_6_5 unorm target under DCC key " + std::to_string(key);
+            Require(std::all_of(stored.begin(), stored.end(), [cleared](std::uint16_t texel) { return texel == cleared; }), what + " did not store the clear color");
+        }
+    }
+    for (const auto& [key, cleared] : codes) {
+        Fill(block);
+        std::memset(keys.data, key, BlockBytes / 256);
+        Draw(device, color, Float32Export, Program(drawn));
+        const std::string what = "a draw into a 5_6_5 unorm target under DCC key " + std::to_string(key);
+        ExpectSurface(device, block, layout, std::vector<std::uint16_t>(block.bytes / 2u, cleared), Texel(drawn, reversed), what);
+        programCount = 0;
+    }
+}
+
 }
 
 int main() {
@@ -321,9 +364,11 @@ int main() {
         if (!device) return VulkanTestSkipped;
         Block tiled(ColorTargetLayout(Width, Height, ColorTileMode::RenderTarget, 2).Bytes());
         Block linear(ColorTargetLayout(Width, Height, ColorTileMode::Linear, 2).Bytes());
+        Block keys(BlockBytes);
         for (const bool reversed : {true, false}) {
             TargetTests(*device, tiled, TiledAttrib3, ColorTileMode::RenderTarget, reversed, "tiled");
             TargetTests(*device, linear, LinearAttrib3, ColorTileMode::Linear, reversed, "linear");
+            DccClearTests(*device, tiled, keys, reversed);
         }
         std::puts("5_6_5 color target: original 44 draws plus 24 constant-blend draws passed");
         return 0;

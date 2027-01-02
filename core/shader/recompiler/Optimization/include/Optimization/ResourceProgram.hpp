@@ -17,7 +17,7 @@ public:
     [[nodiscard]] std::uint32_t ResourcePrograms() const;
 
 private:
-    friend IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparationContext* preparation);
+    friend IrProgram BuildResourceProgram(const RecompileRequest& request, ShaderPreparationContext* preparation, bool bufferLoadsIgnorePrevious);
     friend struct PreparedInterface;
     std::shared_ptr<const PreparedControlFlow> frontend;
     std::shared_ptr<SourceEntry> interfaceSource;

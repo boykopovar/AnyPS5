@@ -57,11 +57,19 @@ static void RequireInvalidArguments() {
         if (attr >= 0x100 && attr <= 0x102) continue;
         Require(sceKernelCreateSema(&rejected, "rejected", attr, 0, 1, nullptr) == SCE_KERNEL_ERROR_EINVAL);
     }
-    for (const auto& name : {std::string{}, std::string(80, 'x')}) {
+    for (const auto& name : {std::string{}, std::string(30, 'x'), std::string(31, 'x')}) {
         KernelSema accepted = nullptr;
         Require(sceKernelCreateSema(&accepted, name.c_str(), 0, 0, 1, nullptr) == SCE_OK && accepted != nullptr);
         Require(sceKernelDeleteSema(accepted) == SCE_OK);
     }
+    for (const std::size_t length : {32u, 33u, 34u, 40u, 64u, 100u}) {
+        KernelSema untouched = reinterpret_cast<KernelSema>(1);
+        *__error_nid_postfix() = 77;
+        Require(sceKernelCreateSema(&untouched, std::string(length, 'x').c_str(), 0, 0, 1, nullptr) == SCE_KERNEL_ERROR_ENAMETOOLONG);
+        Require(*__error_nid_postfix() == 63);
+        Require(untouched == reinterpret_cast<KernelSema>(1));
+    }
+    Require(sceKernelCreateSema(&rejected, std::string(32, 'x').c_str(), 3, 0, 1, nullptr) == SCE_KERNEL_ERROR_EINVAL);
     for (const std::uint32_t attr : {0x100u, 0x101u, 0x102u}) {
         KernelSema accepted = nullptr;
         Require(sceKernelCreateSema(&accepted, "accepted", attr, 0, 1, nullptr) == SCE_OK);
@@ -341,6 +349,9 @@ static void RequireGuestErrno() {
     CheckErrno("create, attribute 3", sceKernelCreateSema(&sem, "errno", 3, 0, 64, nullptr), SCE_KERNEL_ERROR_EINVAL, 22);
     CheckErrno("create, null name", sceKernelCreateSema(&sem, nullptr, 1, 0, 64, nullptr), SCE_KERNEL_ERROR_EINVAL, 22);
     CheckErrno("create, unreadable name", sceKernelCreateSema(&sem, reinterpret_cast<const char*>(1), 1, 0, 64, nullptr), SCE_KERNEL_ERROR_EFAULT, 77);
+    KernelSema untouched = reinterpret_cast<KernelSema>(1);
+    CheckErrno("create, 32-byte name", sceKernelCreateSema(&untouched, std::string(32, 'x').c_str(), 1, 0, 64, nullptr), SCE_KERNEL_ERROR_ENAMETOOLONG, 63);
+    Require(untouched == reinterpret_cast<KernelSema>(1));
     Require(sem == nullptr);
     CheckErrno("create", sceKernelCreateSema(&sem, "errno", 1, 1, 10, nullptr), SCE_OK, 77);
 

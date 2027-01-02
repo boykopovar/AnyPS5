@@ -23,6 +23,7 @@
 #pragma once
 
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
+#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -60,6 +61,18 @@ struct DoubleHashProbe {
 
     explicit DoubleHashProbe(unsigned hash) : step(1 | DoubleHash(hash)) {}
     unsigned Next() const { return step; }
+};
+
+struct ProgramProbe {
+    unsigned step{0};
+    unsigned growth{1};
+
+    explicit ProgramProbe(unsigned hash) {
+        if (ProgramWebKitVersion() == WebKitVersion::V616) return;
+        step = 1U | DoubleHash(hash);
+        growth = 0;
+    }
+    unsigned Next() { return step += growth; }
 };
 
 template<typename TTraits, typename TProbe = DoubleHashProbe>

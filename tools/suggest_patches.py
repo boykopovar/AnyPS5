@@ -194,22 +194,39 @@ def validate_metadata(entry):
         records = metadata["tested"]
         if not isinstance(records, list) or not records:
             raise ValueError("tested must be a nonempty array")
-        for record in records:
-            if not isinstance(record, dict) or not {"stage", "result", "evidence"} <= set(record) or set(record) - {"stage", "result", "evidence", "environment", "date"}:
-                raise ValueError("invalid tested record fields")
-            if not isinstance(record["stage"], str) or record["stage"] not in TEST_STAGES or not isinstance(record["result"], str) or record["result"] not in TEST_RESULTS:
-                raise ValueError("invalid tested stage or result")
-            single_line(record["evidence"], "tested evidence")
+        for index, record in enumerate(records):
+            prefix = f"tested[{index}]"
+            if not isinstance(record, dict):
+                raise ValueError(f"{prefix}: invalid tested record fields (expected an object)")
+            missing = {"stage", "result", "evidence"} - set(record)
+            extra = set(record) - {"stage", "result", "evidence", "environment", "date"}
+            if missing:
+                field = sorted(missing)[0]
+                raise ValueError(f"{prefix}.{field}: invalid tested record fields (required field missing)")
+            if extra:
+                field = sorted(extra)[0]
+                raise ValueError(f"{prefix}.{field}: invalid tested record fields (unknown field)")
+            if not isinstance(record["stage"], str) or record["stage"] not in TEST_STAGES:
+                raise ValueError(f"{prefix}.stage: invalid tested stage or result")
+            if not isinstance(record["result"], str) or record["result"] not in TEST_RESULTS:
+                raise ValueError(f"{prefix}.result: invalid tested stage or result")
+            try:
+                single_line(record["evidence"], "tested evidence")
+            except ValueError as error:
+                raise ValueError(f"{prefix}.evidence: {error}") from error
             if "environment" in record:
-                single_line(record["environment"], "tested environment")
+                try:
+                    single_line(record["environment"], "tested environment")
+                except ValueError as error:
+                    raise ValueError(f"{prefix}.environment: {error}") from error
             if "date" in record:
                 value = record["date"]
                 if not isinstance(value, str) or not TEST_DATE.fullmatch(value):
-                    raise ValueError("tested date must be YYYY-MM-DD")
+                    raise ValueError(f"{prefix}.date: tested date must be YYYY-MM-DD")
                 try:
                     date.fromisoformat(value)
                 except ValueError as error:
-                    raise ValueError("tested date must be a valid calendar date") from error
+                    raise ValueError(f"{prefix}.date: tested date must be a valid calendar date") from error
     return metadata
 
 
@@ -257,8 +274,16 @@ def print_metadata(metadata):
 
 
 def validate_entry(directory, entry):
-    if not {"titleId", "contentVersion", "patch", "targets"} <= set(entry) or set(entry) - ENTRY_FIELDS:
-        raise ValueError("invalid fields")
+    required = {"titleId", "contentVersion", "patch", "targets"}
+    missing = sorted(required - set(entry))
+    unknown = sorted(set(entry) - ENTRY_FIELDS)
+    if missing or unknown:
+        details = []
+        if missing:
+            details.append("missing: " + ", ".join(missing))
+        if unknown:
+            details.append("unknown: " + ", ".join(unknown))
+        raise ValueError("invalid fields (" + "; ".join(details) + ")")
     metadata = validate_metadata(entry)
     patch = confined(directory, entry["patch"])
     targets = entry["targets"]

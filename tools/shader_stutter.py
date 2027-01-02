@@ -183,6 +183,9 @@ def main():
         result = {"first": analyze(args.trace, args.jobs, args.report)}
         if args.compare:
             result["second"] = analyze(args.compare, args.compare_jobs, args.compare_report)
+            for side, path in (("first", args.trace), ("second", args.compare)):
+                if not result[side]["frames"]:
+                    parser.error(f"{path} ({side} trace) has no complete frames; comparison deltas are not meaningful")
             result["slow_count_delta"] = len(result["second"]["slow"]) - len(result["first"]["slow"])
             result["overlap_delta_ms"] = result["second"]["slow_overlap_ms"] - result["first"]["slow_overlap_ms"]
         elif args.compare_jobs or args.compare_report:

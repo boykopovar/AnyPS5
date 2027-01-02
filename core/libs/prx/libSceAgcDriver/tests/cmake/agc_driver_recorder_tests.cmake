@@ -18,6 +18,10 @@ target_include_directories(agc_driver_recorder_tests PRIVATE
 
 set_property(SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/tests/Recorder.cpp APPEND PROPERTY COMPILE_DEFINITIONS VK_ENABLE_BETA_EXTENSIONS)
 
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    target_compile_options(agc_driver_recorder_tests PRIVATE $<$<CONFIG:Release>:-O1>)
+endif()
+
 target_link_libraries(agc_driver_recorder_tests PRIVATE
         libSceAgc
         libkernel
@@ -33,6 +37,20 @@ if(BUILD_TESTING)
     set_property(TEST agc_multisample_use_collect_no_memo APPEND PROPERTY ENVIRONMENT "APS5_NO_COLLECT_MEMO=1")
     if(WIN32)
         set_tests_properties(agc_multisample_use_collect agc_multisample_use_collect_no_memo PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+    add_test(NAME agc_driver_dcc_alpha_placement COMMAND agc_driver_recorder_tests --dcc-alpha-placement-only)
+    set_tests_properties(agc_driver_dcc_alpha_placement PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+    if(WIN32)
+        set_tests_properties(agc_driver_dcc_alpha_placement PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+    add_test(NAME agc_driver_dcc_restored_keys COMMAND agc_driver_recorder_tests --dcc-restored-keys-only)
+    add_test(NAME agc_driver_dcc_restored_keys_no_key_fast_path COMMAND agc_driver_recorder_tests --dcc-restored-keys-only)
+    add_test(NAME agc_driver_dcc_restored_keys_no_epoch_revalidate COMMAND agc_driver_recorder_tests --dcc-restored-keys-only)
+    set_tests_properties(agc_driver_dcc_restored_keys agc_driver_dcc_restored_keys_no_key_fast_path agc_driver_dcc_restored_keys_no_epoch_revalidate PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+    set_tests_properties(agc_driver_dcc_restored_keys_no_key_fast_path PROPERTIES ENVIRONMENT "APS5_NO_KEY_FAST_PATH=1")
+    set_tests_properties(agc_driver_dcc_restored_keys_no_epoch_revalidate PROPERTIES ENVIRONMENT "APS5_NO_EPOCH_REVALIDATE=1")
+    if(WIN32)
+        set_tests_properties(agc_driver_dcc_restored_keys agc_driver_dcc_restored_keys_no_key_fast_path agc_driver_dcc_restored_keys_no_epoch_revalidate PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
     add_test(NAME agc_completion_label_wait COMMAND agc_driver_recorder_tests --completion-wait-only)
     add_test(NAME agc_recorder_unfinished_guest_touch COMMAND agc_driver_recorder_tests --unfinished-guest-touch-only)
@@ -481,8 +499,10 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME agc_read_written_staging COMMAND agc_driver_recorder_tests --read-written-staging-only)
     add_test(NAME agc_read_written_staging_all_written COMMAND agc_driver_recorder_tests --read-written-staging-only)
-    set_tests_properties(agc_read_written_staging agc_read_written_staging_all_written PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
-    set_tests_properties(agc_read_written_staging_all_written PROPERTIES ENVIRONMENT "APS5_ALL_BUFFERS_WRITTEN=1")
+    set_tests_properties(agc_read_written_staging agc_read_written_staging_all_written PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30
+        FAIL_REGULAR_EXPRESSION "SYNC-HAZARD"
+        ENVIRONMENT "VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT")
+    set_property(TEST agc_read_written_staging_all_written APPEND PROPERTY ENVIRONMENT "APS5_ALL_BUFFERS_WRITTEN=1")
     if(WIN32)
         set_tests_properties(agc_read_written_staging agc_read_written_staging_all_written PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
@@ -714,6 +734,12 @@ if(BUILD_TESTING)
         set_tests_properties(agc_draw_index_flush PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
+    add_test(NAME agc_draw_snapshot_bindings COMMAND agc_driver_recorder_tests --draw-snapshot-bindings-only)
+    set_tests_properties(agc_draw_snapshot_bindings PROPERTIES SKIP_RETURN_CODE 77)
+    if(WIN32)
+        set_tests_properties(agc_draw_snapshot_bindings PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
     add_test(NAME agc_draw_inputs_in_place COMMAND agc_driver_recorder_tests --draw-inputs-in-place-only)
     add_test(NAME agc_pending_write_snapshot COMMAND agc_driver_recorder_tests --pending-write-snapshot-only)
     set_tests_properties(agc_pending_write_snapshot PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
@@ -876,6 +902,16 @@ if(BUILD_TESTING)
             ENVIRONMENT "APS5_ASYNC_SUBMIT=1;APS5_BATCH_FENCES=1")
     if(WIN32)
         set_property(TEST agc_driver_async_timeline_return agc_driver_async_timeline_return_fences APPEND PROPERTY
+                ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+endif()
+
+if(BUILD_TESTING)
+    add_test(NAME agc_driver_async_submit_toggle COMMAND agc_driver_recorder_tests --async-submit-toggle-only)
+    set_tests_properties(agc_driver_async_submit_toggle PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77
+            ENVIRONMENT "APS5_ASYNC_SUBMIT=1" ENVIRONMENT_MODIFICATION "APS5_BATCH_FENCES=unset:")
+    if(WIN32)
+        set_property(TEST agc_driver_async_submit_toggle APPEND PROPERTY
                 ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
 endif()

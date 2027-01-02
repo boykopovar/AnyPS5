@@ -131,6 +131,32 @@ class SanitizerReportTests(unittest.TestCase):
         self.assertEqual((code, stderr), (1, ""))
         self.assertEqual(json.loads(stdout)["tests"][0]["report"], report)
 
+    def test_json_stdout_may_not_be_the_summary_file_or_a_hard_link_to_it(self):
+        junit = self.write(suite(case("unit", "fail", '<failure message="Failed"/>')))
+        summary = self.write("", "summary.md")
+        for target in (summary, Path(self.directory.name) / "link.md"):
+            if target != summary:
+                os.link(summary, target)
+            with self.subTest(target=target.name), open(target, "a", encoding="utf-8") as redirected:
+                completed = subprocess.run([sys.executable, str(Path(sanitizer_report.__file__)), str(junit),
+                                            "--json", "--summary", str(summary)],
+                                           stdout=redirected, stderr=subprocess.PIPE, timeout=10)
+            self.assertEqual(completed.returncode, 2, completed.stderr.decode("utf-8"))
+            self.assertIn(b"must not be the same file as stdout", completed.stderr)
+        self.assertEqual(summary.read_text(encoding="utf-8"), "")
+
+    def test_json_stdout_to_a_different_file_still_writes_both_outputs(self):
+        junit = self.write(suite(case("unit", "fail", '<failure message="Failed"/>')))
+        summary = self.write("", "summary.md")
+        other = self.write("", "stdout.json")
+        with open(other, "a", encoding="utf-8") as redirected:
+            completed = subprocess.run([sys.executable, str(Path(sanitizer_report.__file__)), str(junit),
+                                        "--json", "--summary", str(summary)],
+                                       stdout=redirected, stderr=subprocess.PIPE, timeout=10)
+        self.assertEqual(completed.returncode, 1, completed.stderr.decode("utf-8"))
+        self.assertIn('"unexpected_failure": true', other.read_text(encoding="utf-8"))
+        self.assertIn("| `unit` |", summary.read_text(encoding="utf-8"))
+
     def test_summary_is_preferred_in_json_and_markdown(self):
         summary = "SUMMARY: AddressSanitizer: heap-buffer-overflow in Inspect"
         path = self.write(suite(case("address", body=(

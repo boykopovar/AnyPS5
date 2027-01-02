@@ -27,6 +27,8 @@ namespace InspectorTest {
 
 #ifdef _WIN32
 
+constexpr bool CanCountLibraryHeap = true;
+
 inline std::mutex libraryHeapMutex;
 inline std::map<void*, std::size_t> libraryAllocations;
 inline decltype(&std::malloc) libraryMalloc;
@@ -80,7 +82,9 @@ inline std::size_t LibraryAllocationCount() {
 
 #else
 
-inline bool CountLibraryHeap() { return true; }
+constexpr bool CanCountLibraryHeap = false;
+
+inline bool CountLibraryHeap() { return false; }
 inline std::size_t LibraryAllocationCount() { return 0; }
 
 #endif

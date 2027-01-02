@@ -150,11 +150,58 @@ class SelectTests(SelectFixture):
 
     def test_global_files_run_everything(self):
         for changed in ("CMakeLists.txt", "cmake/Toolchain.cmake", ".github/workflows/build.yml", "3rdparty/x/y.c",
-                        "tools/select_tests.py"):
+                        ".github/workflows/build-linux.yml", "tools/select_tests.py"):
             with self.subTest(changed=changed):
                 output, selected = self.select("alpha/alpha.h", changed)
                 self.assertIsNone(selected)
                 self.assertIn(changed, output)
+
+
+class DuplicateRegistrationTests(SelectFixture):
+    def test_same_named_tests_keep_both_indices_inputs_and_targets_in_either_order(self):
+        root_cmake = self.source / "CMakeLists.txt"
+        alpha_cmake = self.source / "alpha/CMakeLists.txt"
+        beta_cmake = self.source / "beta/CMakeLists.txt"
+        originals = [path.read_text(encoding="utf-8") for path in (root_cmake, alpha_cmake, beta_cmake)]
+        alpha_cmake.write_text(originals[1] +
+                               "add_test(NAME shared_smoke COMMAND alpha_tests ${CMAKE_SOURCE_DIR}/alpha/alpha.h)\n"
+                               "set_tests_properties(shared_smoke PROPERTIES FIXTURES_SETUP alpha_smoke)\n",
+                               encoding="utf-8")
+        beta_cmake.write_text(originals[2] +
+                              "add_test(NAME shared_smoke COMMAND beta_tests ${CMAKE_SOURCE_DIR}/beta/main.c)\n"
+                              "set_tests_properties(shared_smoke PROPERTIES FIXTURES_SETUP beta_smoke)\n",
+                              encoding="utf-8")
+        configure = ["cmake", "-S", str(self.source), "-B", str(self.build), "-G", "Ninja"]
+        try:
+            for directories in (("alpha", "beta"), ("beta", "alpha")):
+                with self.subTest(directories=directories):
+                    ordered = originals[0].replace(
+                        "add_subdirectory(alpha)\nadd_subdirectory(beta)",
+                        f"add_subdirectory({directories[0]})\nadd_subdirectory({directories[1]})",
+                    )
+                    root_cmake.write_text(ordered, encoding="utf-8")
+                    subprocess.run(configure, check=True, capture_output=True)
+                    graph_path = self.build / "duplicate-graph.json"
+                    self.tool("dump", self.build, graph_path)
+                    graph = json.loads(graph_path.read_text(encoding="utf-8"))
+                    shared = graph["tests"]["shared_smoke"]
+                    self.assertIsNone(shared["target"])
+                    self.assertEqual(set(shared["registered"]), {"alpha/CMakeLists.txt", "beta/CMakeLists.txt"})
+                    self.assertEqual(set(shared["arguments"]), {"alpha/alpha.h", "beta/main.c"})
+                    self.assertEqual(set(shared["sets"]), {"alpha_smoke", "beta_smoke"})
+                    picked, full = select_tests.select(graph, ["alpha/main.c"])
+                    self.assertEqual(full, [])
+                    run, targets, _ = select_tests.plan(select_tests.Build(self.build), graph, picked)
+                    indices = [index for index, name in run.items() if name == "shared_smoke"]
+                    self.assertEqual(len(indices), 2)
+                    target_names = {Path(target).stem for target in targets}
+                    self.assertIn("alpha_tests", target_names)
+                    self.assertIn("beta_tests", target_names)
+                    self.assertNotIn("fixture_prepare_tests", target_names)
+        finally:
+            for path, content in zip((root_cmake, alpha_cmake, beta_cmake), originals):
+                path.write_text(content, encoding="utf-8")
+            subprocess.run(configure, check=True, capture_output=True)
 
 @unittest.skipUnless(shutil.which("cmake") and shutil.which("ninja") and (shutil.which("gcc") or shutil.which("cc")),
                      "needs CMake, Ninja and a C compiler")
@@ -1027,18 +1074,24 @@ class ReferenceTests(unittest.TestCase):
                 path.write_text(text, encoding="utf-8")
             subprocess.run(["git", "add", "core"], cwd=root, check=True)
             (root / "core/libs/tests/untracked.cpp").write_text("probe();", encoding="utf-8")
-            graph = {"tests": {"z": {"target": "bin/run"}, "a": {"target": "bin/run"},
-                               "other": {"target": "other"}, "script": {"target": None}},
+            graph = {"tests": {"z": {"target": "bin/run", "arguments": []},
+                               "a": {"target": "bin/run", "arguments": []},
+                               "other": {"target": "other", "arguments": []},
+                               "script": {"target": None, "arguments": [shared]},
+                               "unrelated_wrapper": {"target": None, "arguments": ["core/libs/tests/Other.cpp"]}},
                      "closures": {"bin/run": [shared, shared], "other": [shared]}}
             report = select_tests.test_references(root, "probe", graph)
             self.assertEqual(report["references"], [
-                {"path": local, "lines": [1], "executables": []},
+                {"path": local, "lines": [1], "executables": [], "argument_tests": []},
                 {"path": shared, "lines": [1, 3], "executables": [
-                    {"output": "bin/run", "tests": ["a", "z"]}, {"output": "other", "tests": ["other"]}]}])
+                    {"output": "bin/run", "tests": ["a", "z"]}, {"output": "other", "tests": ["other"]}],
+                 "argument_tests": ["script"]}])
             self.assertEqual(select_tests.test_references(root, "absent", graph)["references"], [])
-            self.assertIsNone(select_tests.test_references(root, "probe", None)["references"][0]["executables"])
+            unknown = select_tests.test_references(root, "probe", None)["references"][0]
+            self.assertIsNone(unknown["executables"])
+            self.assertIsNone(unknown["argument_tests"])
             for test in graph["tests"].values():
-                test.update(registered=[], arguments=[], sets=[], requires=[], depends=[])
+                test.update(registered=[], sets=[], requires=[], depends=[])
             saved = root / "graph.json"
             saved.write_text(json.dumps(graph), encoding="utf-8")
             subprocess.run(["git", "config", "grep.column", "true"], cwd=root, check=True)
@@ -1082,10 +1135,12 @@ class ReferenceTests(unittest.TestCase):
                      "closures": {"bin/unit": [header, c_source], "bin/other": [header]}}
             report = select_tests.test_references(root, "probe", graph)
             self.assertEqual(report["references"], [
-                {"path": c_source, "lines": [1], "executables": [{"output": "bin/unit", "tests": ["unit"]}]},
-                {"path": c_header, "lines": [1], "executables": []},
+                {"path": c_source, "lines": [1], "executables": [{"output": "bin/unit", "tests": ["unit"]}],
+                 "argument_tests": []},
+                {"path": c_header, "lines": [1], "executables": [], "argument_tests": []},
                 {"path": header, "lines": [1], "executables": [
-                    {"output": "bin/other", "tests": ["other"]}, {"output": "bin/unit", "tests": ["unit"]}]}])
+                    {"output": "bin/other", "tests": ["other"]}, {"output": "bin/unit", "tests": ["unit"]}],
+                 "argument_tests": []}])
 
 
 class GitChangedPathTests(unittest.TestCase):

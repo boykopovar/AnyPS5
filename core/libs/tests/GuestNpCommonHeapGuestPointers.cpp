@@ -138,6 +138,11 @@ int main() {
     Require(ThrowsGuestFault([&] { _sceNpHeapStrdup(unmappedHeap, "text"); }));
     Require(ThrowsGuestFault([&] { _sceNpHeapStrndup(unmappedHeap, "text", 4); }));
     Require(ThrowsGuestFault([&] { _sceNpHeapMalloc_nid_postfix(unmappedHeap, 8); }));
+    NpAllocator unmappedMemoryAllocator{};
+    sceNpMemoryHeapGetAllocator(unmappedMemoryHeap, &unmappedMemoryAllocator);
+    Require(ThrowsGuestFault([&] { _sceNpAllocatorMalloc(&unmappedMemoryAllocator, 8); }));
+    Require(ThrowsGuestFault([&] { _sceNpAllocatorRealloc(&unmappedMemoryAllocator, nullptr, 8); }));
+    Require(ThrowsGuestFault([&] { _sceNpAllocatorFree(&unmappedMemoryAllocator, span.base); }));
     Require(errno == 71);
 
     Require(ThrowsGuestFault([&] { sceNpHeapInit(unmappedHeap, span.base, span.pageSize, "unmapped"); }));

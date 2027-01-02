@@ -118,7 +118,7 @@ private:
 std::uint32_t Ngs2Voice::UserFxFlags(std::uint32_t flags) const {
     if (outputTransition == Ngs2VoiceTransition::Stop) flags |= 8;
     else if (outputTransition == Ngs2VoiceTransition::Kill) flags |= 32;
-    else if (state == Ngs2PlayState::Paused && outputTransition != Ngs2VoiceTransition::Pause) flags |= 4;
+    else if (state == Ngs2PlayState::Paused && !Ngs2IsPauseTransition(outputTransition)) flags |= 4;
     return flags;
 }
 
@@ -164,6 +164,7 @@ void Ngs2Voice::SetEvent(std::uint32_t eventId) {
                     }
                     for (auto& overlap : conv.overlap) std::fill(overlap.begin(), overlap.end(), 0.0f);
                     conv.fdlCursor = 0;
+                    conv.partitionOffset = 0;
                     conv.pendingTail = 0;
                 }
                 if (IsSampler()) {
@@ -205,13 +206,22 @@ void Ngs2Voice::SetEvent(std::uint32_t eventId) {
         case SCE_NGS2_VOICE_EVENT_PAUSE:
             if (state == Ngs2PlayState::Playing) {
                 state = Ngs2PlayState::Paused;
-                if (Ngs2HasPitchShift(*this) || IsSampler() || IsMixer()) outputTransition = Ngs2VoiceTransition::Pause;
+                if (!PS4_LIBRARY && rack->rackId == SCE_NGS2_RACK_ID_SAMPLER && outputTransition == Ngs2VoiceTransition::Resume) {
+                    outputTransition = Ngs2VoiceTransition::PauseAfterResume;
+                } else if (Ngs2HasPitchShift(*this) || IsSampler() || IsMixer()) {
+                    outputTransition = Ngs2VoiceTransition::Pause;
+                }
             }
             break;
         case SCE_NGS2_VOICE_EVENT_RESUME:
             if (state == Ngs2PlayState::Paused) {
                 state = Ngs2PlayState::Playing;
-                if (Ngs2HasPitchShift(*this) || IsSampler() || IsMixer()) outputTransition = Ngs2VoiceTransition::Resume;
+                if (!PS4_LIBRARY && rack->rackId == SCE_NGS2_RACK_ID_SAMPLER && outputTransition == Ngs2VoiceTransition::Pause &&
+                    (stateFlags & SCE_NGS2_VOICE_STATE_FLAG_PAUSED) == 0) {
+                    outputTransition = Ngs2VoiceTransition::None;
+                } else if (Ngs2HasPitchShift(*this) || IsSampler() || IsMixer()) {
+                    outputTransition = Ngs2VoiceTransition::Resume;
+                }
             }
             break;
         default: throw std::invalid_argument("NGS2: unknown voice event " + Ngs2Hex(eventId));
@@ -224,11 +234,11 @@ static void ValidateDeferredEvent(const Ngs2Voice& voice, std::uint32_t event) {
     if (PS4_LIBRARY && event == 0) return;
     if (PS4_LIBRARY && event != 0 && (event & ~0x3fu) == 0) {
         if ((event & SCE_NGS2_VOICE_EVENT_PLAY) != 0 && PendingChannels(voice) == 0) throw Ngs2ReturnCode{SCE_NGS2_ERROR_INVALID_VOICE_ACCESS};
-        if (!voice.IsSampler() && !voice.IsMixer()) throw std::runtime_error("NGS2: deferred events for this voice configuration are not implemented");
+        if (!voice.IsSampler() && !voice.IsMixer() && !voice.IsReverb()) throw std::runtime_error("NGS2: deferred events for this voice configuration are not implemented");
         return;
     }
     if (event == SCE_NGS2_VOICE_EVENT_PLAY && PendingChannels(voice) == 0) throw Ngs2ReturnCode{SCE_NGS2_ERROR_INVALID_VOICE_ACCESS};
-    if (!voice.IsSampler() && !voice.IsMixer()) throw std::runtime_error("NGS2: deferred events for this voice configuration are not implemented");
+    if (!voice.IsSampler() && !voice.IsMixer() && !voice.IsReverb()) throw std::runtime_error("NGS2: deferred events for this voice configuration are not implemented");
     switch (event) {
         case SCE_NGS2_VOICE_EVENT_PLAY:
         case SCE_NGS2_VOICE_EVENT_STOP:
@@ -429,6 +439,18 @@ static Ngs2SamplerShape CurrentShape(const Ngs2Voice& voice) {
             jobs ? voice.decodePendingAtGrain : Ngs2DecodePending(voice), voice.queuedTailBytes, pcmStarted, !voice.samplerReplayBlocks.empty()};
 }
 
+static bool EmptyFloatBlock(std::uint32_t waveformType, std::uint32_t flags, const Ngs2WaveformBlock& block) {
+    return !PS4_LIBRARY && waveformType == SCE_NGS2_WAVEFORM_TYPE_PCM_F32L &&
+           (flags == 0 || flags == SCE_NGS2_WAVEFORM_BLOCKS_FLAG_SILENCE) &&
+           block.data_size == 0 && block.num_repeats == 0 && block.num_skip_samples == 0;
+}
+
+static const std::uint8_t* BlockData(std::uint32_t waveformType, const Ngs2SamplerVoiceWaveformBlocksParam& param, const Ngs2WaveformBlock& block) {
+    const auto* data = static_cast<const std::uint8_t*>(param.data);
+    if (data == nullptr || EmptyFloatBlock(waveformType, param.flags, block)) return data;
+    return data + block.data_offset;
+}
+
 static bool QueueBlocks(Ngs2SamplerShape& shape, const Ngs2SamplerVoiceWaveformBlocksParam& blocks, std::uint32_t maxBlocks) {
     const bool reset = (blocks.flags & SCE_NGS2_WAVEFORM_BLOCKS_FLAG_RESET) != 0;
     if (!shape.accepts && !reset) return false;
@@ -439,7 +461,7 @@ static bool QueueBlocks(Ngs2SamplerShape& shape, const Ngs2SamplerVoiceWaveformB
     const auto superframeBytes = shape.waveformType == SCE_NGS2_WAVEFORM_TYPE_ATRAC9 ? shape.frame.superframeBytes : 0;
     for (std::uint32_t i = 0; blocks.blocks != nullptr && i < blocks.num_blocks; ++i) {
         const auto& block = blocks.blocks[i];
-        const auto* data = blocks.data == nullptr ? nullptr : static_cast<const std::uint8_t*>(blocks.data) + block.data_offset;
+        const auto* data = BlockData(shape.waveformType, blocks, block);
         if (block.data_size == 0 && block.num_samples == 0) continue;
         if ((blocks.flags & SCE_NGS2_WAVEFORM_BLOCKS_FLAG_APPEND) == 0 || data != end || block.user_data != lastUserData ||
             (superframeBytes != 0 && tailBytes % superframeBytes == 0)) {
@@ -460,6 +482,8 @@ static bool QueueBlocks(Ngs2SamplerShape& shape, const Ngs2SamplerVoiceWaveformB
     shape.tailBytes = tailBytes;
     return true;
 }
+
+static constexpr std::size_t VAG_FRAME_BYTES = 16;
 
 static bool CanLoopPcmPastData(const Ngs2SamplerVoiceWaveformBlocksParam& param, std::uint32_t index, std::size_t frameBytes, bool preservePcm) {
     const auto& block = param.blocks[index];
@@ -488,9 +512,10 @@ static void CheckBlocks(const Ngs2SamplerShape& shape, const Ngs2SamplerVoiceWav
     const bool atrac9 = shape.waveformType == SCE_NGS2_WAVEFORM_TYPE_ATRAC9;
     const bool vag = shape.waveformType == SCE_NGS2_WAVEFORM_TYPE_VAG;
     const bool compressed = atrac9 || vag;
+    const std::size_t vagFrameBytes = vag ? VAG_FRAME_BYTES * shape.channels : 0;
     const std::size_t frameBytes = shape.channels == 0 || compressed ? 0 : shape.channels * Ngs2PcmSampleBytes(shape.waveformType);
     if ((param.flags & SCE_NGS2_WAVEFORM_BLOCKS_FLAG_APPEND) != 0) {
-        if (vag) throw std::runtime_error("NGS2: appending VAG data is not implemented");
+        if (vag && reset && param.num_blocks != 0) throw std::runtime_error("NGS2: appending VAG data with a reset is not implemented");
         const bool leadingStereoPiece = !PS4_LIBRARY && !reset && !compressed && shape.channels == 2 && shape.waveformType == SCE_NGS2_WAVEFORM_TYPE_PCM_I16L &&
                                    param.num_blocks == 1 && param.blocks[0].data_size != 0 && shape.blocks == 0 && !shape.decodePending && !shape.replaySaved;
         const bool leadingPiece = !reset && !compressed && param.num_blocks == 1 && param.blocks[0].data_size != 0 && (shape.channels == 1 || leadingStereoPiece);
@@ -498,6 +523,10 @@ static void CheckBlocks(const Ngs2SamplerShape& shape, const Ngs2SamplerVoiceWav
         for (std::uint32_t i = 0; i < param.num_blocks; ++i) {
             if (param.blocks[i].data_size != 0 && !compressed && param.blocks[i].data_size % frameBytes != 0 && !leadingStereoPiece) {
                 throw std::runtime_error("NGS2: appending a partial PCM frame is not implemented");
+            }
+            if (vag) {
+                if (param.blocks[i].data_size % vagFrameBytes != 0) throw std::runtime_error("NGS2: appending a partial VAG frame is not implemented");
+                Ngs2CheckVag(shape.channels, static_cast<const std::uint8_t*>(param.data) + param.blocks[i].data_offset, param.blocks[i].data_size);
             }
         }
         return;
@@ -509,6 +538,7 @@ static void CheckBlocks(const Ngs2SamplerShape& shape, const Ngs2SamplerVoiceWav
     for (std::uint32_t i = 0; i < param.num_blocks; i++) {
         const auto& block = param.blocks[i];
         if (block.num_samples == 0 && block.data_size == 0) continue;
+        if (EmptyFloatBlock(shape.waveformType, param.flags, block)) continue;
         if (allowsSilence && block.data_size == 0) {
             if (shape.waveformType != SCE_NGS2_WAVEFORM_TYPE_PCM_I16L) throw std::runtime_error("NGS2: a dataless waveform block under the silence flag is not implemented for this format");
             continue;
@@ -519,11 +549,12 @@ static void CheckBlocks(const Ngs2SamplerShape& shape, const Ngs2SamplerVoiceWav
         const bool streaming = block.num_samples != 0 && bytes > block.data_size && streamablePcm &&
                                block.num_skip_samples == 0 && block.num_repeats == 0 && block.data_size >= frameBytes && block.data_size % frameBytes == 0;
         const bool compressedStream = atrac9 && accepts && block.num_repeats == 0;
+        const bool vagStream = vag && accepts && block.num_repeats == 0 && block.num_skip_samples == 0 && block.data_size != 0 && block.data_size % vagFrameBytes == 0;
         const bool loopsPastData = !compressed && bytes > block.data_size && CanLoopPcmPastData(param, i, frameBytes, reset && shape.pcmStarted);
-        if (block.num_samples == 0 || (bytes > block.data_size && !streaming && !compressedStream && !loopsPastData)) {
+        if (block.num_samples == 0 || (bytes > block.data_size && !streaming && !compressedStream && !vagStream && !loopsPastData)) {
             throw std::invalid_argument("NGS2: waveform block " + std::to_string(i) + " does not fit its data");
         }
-        if (vag) Ngs2CheckVag(shape.channels, static_cast<const std::uint8_t*>(param.data) + block.data_offset, block);
+        if (vag) Ngs2CheckVag(shape.channels, static_cast<const std::uint8_t*>(param.data) + block.data_offset, std::min<std::size_t>(bytes, block.data_size));
     }
 }
 
@@ -611,7 +642,7 @@ void Ngs2DetachPendingPatches(Ngs2Voice& voice, const Ngs2Rack& rack) {
 
 static Ngs2ParamControl CopyParam(const Ngs2VoiceParamHeader& param) {
     const auto* bytes = reinterpret_cast<const std::uint8_t*>(&param);
-    return {{bytes, bytes + param.size}};
+    return {{bytes, bytes + std::max<std::size_t>(param.size, sizeof(Ngs2VoiceParamHeader))}};
 }
 
 static bool SetupPending(const Ngs2Voice& voice) {
@@ -786,6 +817,12 @@ static Ngs2PendingControl CaptureParamControl(Ngs2Voice& voice, const Ngs2VoiceP
         CheckPeakMeterMode(meter.detect_type);
         return meter;
     }
+    if (voice.IsReverb() && param.id == SCE_NGS2_REVERB_VOICE_PARAM_I3DL2) {
+        Ngs2CheckReverbParams(ParamAs<Ngs2ReverbVoiceI3DL2Param>(param).i3dl2);
+        return CopyParam(param);
+    }
+    if (voice.IsSampler() && (param.id == SCE_NGS2_SAMPLER_VOICE_PARAM_EXIT_LOOP || param.id == SCE_NGS2_CUSTOM_SAMPLER_VOICE_PARAM_EXIT_LOOP) && (param.id >> 16) == voice.rack->rackId)
+        return CopyParam(Ngs2VoiceParamHeader{sizeof(Ngs2VoiceParamHeader), 0, param.id});
     if (IsMasteringEffect(voice, param.id)) {
         CheckMasteringEffect(param);
         return CopyParam(param);
@@ -850,9 +887,9 @@ static Ngs2PendingControl CaptureParamControl(Ngs2Voice& voice, const Ngs2VoiceP
         CheckFilter(voice, SamplerFilterParam(param));
         return CopyParam(param);
     }
-    if (voice.rack->rackId == SCE_NGS2_RACK_ID_CUSTOM_SUBMIXER && (param.id & ~0x1fu) == SCE_NGS2_CUSTOM_VOICE_PARAM_USER_FX) {
-        const auto index = param.id & 0x1fu;
-        if (index >= voice.customUserFx.size() || voice.rack->customModuleIds[index] != SCE_NGS2_CUSTOM_MODULE_ID_USER_FX) APS5_INVALID_ARG_EX;
+    if ((voice.rack->rackId == SCE_NGS2_RACK_ID_CUSTOM_SUBMIXER || voice.rack->rackId == SCE_NGS2_RACK_ID_CUSTOM_SAMPLER) &&
+        (param.id & ~0x1fu) == SCE_NGS2_CUSTOM_VOICE_PARAM_USER_FX) {
+        Ngs2CustomUserFxIndex(voice, param.id);
         return ParamAs<Ngs2CustomVoiceUserFxParam>(param);
     }
     if ((param.id & ~0x1fu) == SCE_NGS2_CUSTOM_VOICE_PARAM_USER_FX2) {
@@ -872,6 +909,19 @@ static Ngs2PendingControl CaptureParamControl(Ngs2Voice& voice, const Ngs2VoiceP
     }
     if (Ngs2IsMasteringModuleParam(voice, param.id)) {
         Ngs2CheckMasteringModuleParam(param);
+        return CopyParam(param);
+    }
+    if ((param.id & ~0xffu) == SCE_NGS2_CUSTOM_VOICE_PARAM_CHANNEL_MIXER) {
+        Ngs2CustomChannelMixerIndex(voice, param.id);
+        return CopyParam(param);
+    }
+    if ((param.id & ~0x1fu) == SCE_NGS2_CUSTOM_VOICE_PARAM_FILTER) {
+        const auto filter = Ngs2CustomFilterParam(voice, param);
+        if (!Ngs2IsCustomModuleFilter(voice, filter.index)) CheckFilter(voice, filter);
+        return CopyParam(param);
+    }
+    if ((param.id & ~0xffu) == SCE_NGS2_CUSTOM_VOICE_PARAM_REVERB) {
+        Ngs2CustomReverbParam(voice, param);
         return CopyParam(param);
     }
     throw std::runtime_error("NGS2: this buffered voice parameter is not implemented");
@@ -905,7 +955,9 @@ void Ngs2Voice::ApplyPendingControls() {
     std::uint32_t stopEvent = 0;
     std::uint32_t pause = 0;
     const auto reduceEvent = [&](std::uint32_t event) {
-        if (event == SCE_NGS2_VOICE_EVENT_PLAY) {
+        if (IsReverb()) {
+            if (event != 0) SetEvent(event);
+        } else if (event == SCE_NGS2_VOICE_EVENT_PLAY) {
             restart = true;
             stop = kill = false;
             stopEvent = 0;
@@ -1026,6 +1078,7 @@ static void Patch(Ngs2Voice& voice, const Ngs2VoicePatchParam& patch) {
     auto& port = PortAt(voice, patch.port);
     auto* dest = PatchDest(voice, patch);
     if (port.dest != dest && voice.rack->system != nullptr) ++voice.rack->system->topologyGeneration;
+    if (PS4_LIBRARY && dest == nullptr) port.mixed = false;
     port.dest = dest;
     port.detachedDest = 0;
     port.destInput = patch.dest_input_id;
@@ -1090,6 +1143,7 @@ static void AppendStreamData(Ngs2Voice& voice, const Ngs2SamplerVoiceWaveformBlo
             (!voice.blocks.empty() && voice.blocks.back().info.data_size % voice.atrac9.superframeBytes != 0);
         if (midSuperframe && !voice.blocks.empty() && voice.blocks.back().data + voice.blocks.back().info.data_size == data && voice.blocks.back().info.user_data == info.user_data) {
             voice.blocks.back().info.data_size += info.data_size;
+            if (voice.waveformType == SCE_NGS2_WAVEFORM_TYPE_VAG) Ngs2AppendVag(voice, voice.blocks.back(), data, info.data_size);
             if (!voice.samplerReplayBlocks.empty()) {
                 const auto last = voice.samplerWritePosition == 0 ? voice.samplerReplayBlocks.size() - 1 : voice.samplerWritePosition - 1;
                 voice.samplerReplayBlocks[last].info.data_size += info.data_size;
@@ -1100,6 +1154,7 @@ static void AppendStreamData(Ngs2Voice& voice, const Ngs2SamplerVoiceWaveformBlo
         info.num_skip_samples = 0;
         info.num_samples = 0;
         voice.blocks.push_back({data, info});
+        if (voice.waveformType == SCE_NGS2_WAVEFORM_TYPE_VAG) Ngs2AppendVag(voice, voice.blocks.back(), data, info.data_size);
         Ngs2SaveSamplerBlock(voice, voice.blocks.back());
     }
 }
@@ -1130,12 +1185,12 @@ static void AddWaveformBlocks(Ngs2Voice& voice, const Ngs2SamplerVoiceWaveformBl
     for (std::uint32_t i = 0; i < param.num_blocks; i++) {
         const auto& block = param.blocks[i];
         if (block.num_samples == 0 && block.data_size == 0) continue;
-        if (allowsSilence && block.data_size == 0) {
+        if (allowsSilence && block.data_size == 0 && voice.waveformType == SCE_NGS2_WAVEFORM_TYPE_PCM_I16L) {
             voice.blocks.push_back({nullptr, block});
             Ngs2SaveSamplerBlock(voice, voice.blocks.back());
             continue;
         }
-        voice.blocks.push_back({static_cast<const std::uint8_t*>(param.data) + block.data_offset, block});
+        voice.blocks.push_back({BlockData(voice.waveformType, param, block), block});
         if (voice.waveformType == SCE_NGS2_WAVEFORM_TYPE_VAG) Ngs2DecodeVag(voice, voice.blocks.back());
         Ngs2SaveSamplerBlock(voice, voice.blocks.back());
     }
@@ -1195,7 +1250,7 @@ static void ApplySamplerParam(Ngs2Voice& voice, const Ngs2VoiceParamHeader& para
             break;
         case SCE_NGS2_SAMPLER_VOICE_PARAM_EXIT_LOOP:
         case SCE_NGS2_CUSTOM_SAMPLER_VOICE_PARAM_EXIT_LOOP: {
-            const auto looping = std::find_if(voice.blocks.begin(), voice.blocks.end(), [](const Ngs2Block& block) { return block.info.num_repeats != 0; });
+            const auto looping = std::find_if(voice.blocks.begin(), voice.blocks.end(), [](const Ngs2Block& block) { return block.info.num_repeats > 1; });
             if (looping != voice.blocks.end()) looping->info.num_repeats = 0;
             break;
         }
@@ -1382,7 +1437,7 @@ int APS5_VABI sceNgs2VoiceControl(uintptr_t voice_handle, const Ngs2VoiceParamHe
                     continue;
                 }
             }
-            if (DeferringControls(voice) && (param->id != SCE_NGS2_VOICE_PARAM_CALLBACK || SetupPending(voice))) {
+            if (param->id != SCE_NGS2_VOICE_PARAM_PORT_DELAY && DeferringControls(voice) && (param->id != SCE_NGS2_VOICE_PARAM_CALLBACK || SetupPending(voice))) {
                 EnqueueControl(voice, CaptureParamControl(voice, *param));
                 if (param->next == 0) break;
                 continue;
@@ -1519,11 +1574,14 @@ int APS5_VABI sceNgs2VoiceGetState(uintptr_t voice_handle, Ngs2VoiceState* state
             if (!WriteGuestBytes(state, &sampler, sizeof(sampler))) return SCE_NGS2_ERROR_INVALID_OUT_ADDRESS;
             return SCE_NGS2_OK;
         }
+        case SCE_NGS2_RACK_ID_MASTERING:
+            if (PS4_LIBRARY) throw std::runtime_error("NGS2: the legacy mastering voice state is not implemented");
+            [[fallthrough]];
         case SCE_NGS2_RACK_ID_REVERB: {
             if (state_size != sizeof(Ngs2VoiceState)) return SCE_NGS2_ERROR_INVALID_OUT_SIZE;
-            Ngs2VoiceState reverb{};
-            reverb.state_flags = QueriedStateFlags(voice);
-            if (!WriteGuest(state, reverb)) return SCE_NGS2_ERROR_INVALID_OUT_ADDRESS;
+            Ngs2VoiceState common{};
+            common.state_flags = QueriedStateFlags(voice);
+            if (!WriteGuest(state, common)) return SCE_NGS2_ERROR_INVALID_OUT_ADDRESS;
             return SCE_NGS2_OK;
         }
         case SCE_NGS2_RACK_ID_SUBMIXER: {

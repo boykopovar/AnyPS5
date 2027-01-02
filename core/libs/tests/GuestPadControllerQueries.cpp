@@ -76,7 +76,7 @@ int main() {
     Require(scePadGetJackState(handle, &jack) == PAD_OK);
 
     Require(scePadClose_nid_postfix(handle) == PAD_OK);
-    Require(scePadGetJackState(handle, &jack) == PAD_OK);
+    Require(scePadGetJackState(handle, &jack) == PAD_ERROR_INVALID_HANDLE);
 
     const int special = scePadOpen_nid_postfix(0x10000000, PAD_PORT_TYPE_SPECIAL, 0, nullptr);
     Require(special > 0);

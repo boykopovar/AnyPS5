@@ -30,7 +30,7 @@
 #include "prx/libc/include/General.hpp"
 
 #include <cstddef>
-#include <cstring>
+#include <cstdint>
 #include <stdexcept>
 #include <string>
 
@@ -41,14 +41,15 @@ constexpr std::size_t kHandleSlotSize = 8;
 const void* HandleSlot(const void* value, const char* function) {
     if (!value) throw std::invalid_argument(std::string(function) + " requires a ScriptValue");
     const void* slot = nullptr;
-    std::memcpy(&slot, value, kHandleSlotSize);
+    if (!GuestCopyIn_nid_no_patch(&slot, value, kHandleSlotSize)) GuestFault_nid_no_patch(function);
     return slot;
 }
 
 void CopyEmpty(void* self, const void* other, const char* function) {
     if (!self) throw std::invalid_argument(std::string(function) + " requires a ScriptValue");
     if (HandleSlot(other, function)) NotImplemented_nid_no_patch(function);
-    std::memset(self, 0, kHandleSlotSize);
+    const std::uint64_t zero = 0;
+    if (!GuestCopyOut_nid_no_patch(self, &zero, kHandleSlotSize)) GuestFault_nid_no_patch(function);
 }
 
 void DestroyEmpty(void* self, const char* function) {
