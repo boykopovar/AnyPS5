@@ -43,6 +43,7 @@ static constexpr int ERROR_SSL_POOL_TOO_SMALL = static_cast<int>(0x817B121C);
 static constexpr int ERROR_POOL_TOO_SMALL = static_cast<int>(0x817B121D);
 static constexpr int ERROR_NOT_CONNECTED = static_cast<int>(0x817B1065);
 static constexpr int ERROR_UNSUPPORTED_SCHEME = static_cast<int>(0x817B1061);
+static constexpr int ERROR_INVALID_URL = static_cast<int>(0x80433060);
 static constexpr std::uint32_t WEBSOCKET_MIN_PERIOD = 1000000;
 
 enum class Http2Kind : std::uint8_t { Context, Template, Request, CookieBox };
@@ -376,10 +377,10 @@ static int Read(int id, TRead read) {
     return read(handle->settings);
 }
 
-static bool CopyHeaderString(const char* source, std::string& destination) {
-    constexpr std::size_t maxHeaderStringBytes = 65536;
+static bool CopyGuestString(const char* source, std::string& destination) {
+    constexpr std::size_t maxStringBytes = 65536;
     const int savedErrno = errno;
-    const int result = CopyGuestString_nid_no_patch(source, maxHeaderStringBytes, destination);
+    const int result = CopyGuestString_nid_no_patch(source, maxStringBytes, destination);
     errno = savedErrno;
     if (result == 12) throw std::bad_alloc();
     return result == 0;
@@ -443,7 +444,7 @@ int APS5_VABI sceHttp2AddRequestHeader(int id, const char* name, const char* val
     if (mode > 1) return ERROR_INVALID_VALUE;
     std::string copiedName;
     if (name) {
-        if (!CopyHeaderString(name, copiedName)) return ERROR_INVALID_VALUE;
+        if (!CopyGuestString(name, copiedName)) return ERROR_INVALID_VALUE;
         if (IsConnectionHeader(copiedName)) return ERROR_HTTP_INVALID_VALUE;
     }
     {
@@ -453,25 +454,32 @@ int APS5_VABI sceHttp2AddRequestHeader(int id, const char* name, const char* val
         if (handle->transport) NotImplemented_nid_no_patch(__func__);
     }
     std::string copiedValue;
-    if (name && value && !CopyHeaderString(value, copiedValue)) return ERROR_INVALID_VALUE;
+    if (name && value && !CopyGuestString(value, copiedValue)) return ERROR_INVALID_VALUE;
     return Update(id, __func__, [&](auto& settings) {
         return Http2::AddHeader(settings, name ? copiedName.c_str() : nullptr, (name && value) ? copiedValue.c_str() : nullptr, mode);
     });
 }
 
 int APS5_VABI sceHttp2CreateRequestWithURL(int tmpl_id, const char* method, const char* url, uint64_t content_length) {
+    {
+        std::lock_guard lock(g_handlesMutex);
+        if (!FindHandle(tmpl_id, Http2Kind::Template)) return ERROR_INVALID_ID;
+    }
+    if (!method || !url) NotImplemented_nid_no_patch(__func__);
+    std::string copiedMethod;
+    std::string copiedUrl;
+    if (!CopyGuestString(method, copiedMethod) || !CopyGuestString(url, copiedUrl)) return ERROR_INVALID_VALUE;
     std::lock_guard lock(g_handlesMutex);
     const auto* parent = FindHandle(tmpl_id, Http2Kind::Template);
     if (!parent) return ERROR_INVALID_ID;
-    if (!method || !url) NotImplemented_nid_no_patch(__func__);
     Http2Handle handle{Http2Kind::Request, tmpl_id, 0};
     handle.sslContext = parent->sslContext;
     handle.capacity = parent->capacity;
     handle.version = parent->version;
     handle.settings = parent->settings;
     handle.settings.contentLength = content_length;
-    handle.method = method;
-    handle.url = url;
+    handle.method = std::move(copiedMethod);
+    handle.url = std::move(copiedUrl);
     const int id = g_nextHandle.fetch_add(1, std::memory_order_relaxed);
     g_handles.emplace(id, std::move(handle));
     AttachChild(tmpl_id, id);
@@ -479,16 +487,22 @@ int APS5_VABI sceHttp2CreateRequestWithURL(int tmpl_id, const char* method, cons
 }
 
 int APS5_VABI sceHttp2CreateTemplate(int lib_http2_ctx_id, const char* user_agent, int http_ver, int is_auto_proxy_conf) {
+    {
+        std::lock_guard lock(g_handlesMutex);
+        if (!FindHandle(lib_http2_ctx_id, Http2Kind::Context)) return ERROR_INVALID_ID;
+    }
+    if ((is_auto_proxy_conf != 0 && is_auto_proxy_conf != 1) || http_ver < 1 || http_ver > 3) NotImplemented_nid_no_patch(__func__);
+    std::string copiedUserAgent;
+    if (user_agent != nullptr && !CopyGuestString(user_agent, copiedUserAgent)) return ERROR_INVALID_VALUE;
     std::lock_guard lock(g_handlesMutex);
     const auto* parent = FindHandle(lib_http2_ctx_id, Http2Kind::Context);
     if (!parent) return ERROR_INVALID_ID;
-    if ((is_auto_proxy_conf != 0 && is_auto_proxy_conf != 1) || http_ver < 1 || http_ver > 3) NotImplemented_nid_no_patch(__func__);
     Http2Handle handle{Http2Kind::Template, lib_http2_ctx_id, 0};
     handle.sslContext = parent->sslContext;
     handle.capacity = parent->capacity;
     handle.version = http_ver;
     handle.settings = parent->settings;
-    handle.settings.userAgent = user_agent != nullptr ? user_agent : "";
+    handle.settings.userAgent = std::move(copiedUserAgent);
     handle.reports->Join(parent->reports);
     const int id = g_nextHandle.fetch_add(1, std::memory_order_relaxed);
     g_handles.emplace(id, std::move(handle));
@@ -962,17 +976,23 @@ int APS5_VABI sceHttp2WebSocketCreateRequest(std::int32_t templateId, const char
         if (!Http2Guest::CopyOut(static_cast<std::byte*>(receiveBuffer) + offset, zeros, chunk)) return ERROR_INVALID_VALUE;
         offset += chunk;
     }
+    {
+        std::lock_guard lock(g_handlesMutex);
+        if (FindHandle(templateId, Http2Kind::Template) == nullptr) return ERROR_INVALID_ID;
+    }
+    std::string copiedUrl;
+    if (!CopyGuestString(url, copiedUrl)) return ERROR_INVALID_URL;
+    if (const int result = WebSocketScheme(copiedUrl.c_str()); result < 0) return result;
     std::lock_guard lock(g_handlesMutex);
     const auto* parent = FindHandle(templateId, Http2Kind::Template);
     if (parent == nullptr) return ERROR_INVALID_ID;
-    if (const int result = WebSocketScheme(url); result < 0) return result;
     Http2Handle handle{Http2Kind::Request, templateId, 0};
     handle.sslContext = parent->sslContext;
     handle.capacity = parent->capacity;
     handle.version = parent->version;
     handle.settings = parent->settings;
     handle.method = "GET";
-    handle.url = url;
+    handle.url = std::move(copiedUrl);
     handle.reports->Join(parent->reports);
     handle.webSocket = std::make_shared<const Http2WebSocket>(Http2WebSocket{errorCallback, userData, handle.reports});
     const int id = g_nextHandle.fetch_add(1, std::memory_order_relaxed);
@@ -1054,7 +1074,8 @@ int APS5_VABI sceHttp2RedirectCacheFlush(int lib_http2_ctx_id) {
 
 int APS5_VABI sceHttp2RemoveRequestHeader(int id, const char* name) {
     if (!name) return ERROR_NOT_FOUND;
-    std::string key = name;
+    std::string key;
+    if (!CopyGuestString(name, key)) return ERROR_INVALID_VALUE;
     for (char& c : key) {
         if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
     }
