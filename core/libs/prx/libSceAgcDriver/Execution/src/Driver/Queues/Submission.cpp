@@ -22,6 +22,7 @@
 #include "prx/libSceAgcDriver/Eq/include/Event.hpp"
 #include "ThreadOwned.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/PassHazards.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include <algorithm>
 #include <array>
@@ -94,7 +95,7 @@ void noteStores(std::span<const std::uint32_t> packet, Submission& submission) {
         } else {
             submission.storedRanges.emplace_back(label->address, label->address + bytes.size());
         }
-    } else if (opcode == 0x40 || opcode == 0x50 || opcode == 0x83) {
+    } else if (opcode == 0x1e || opcode == 0x40 || opcode == 0x50 || opcode == 0x83) {
         for (const auto& store : Pm4::DecodeStores(packet)) submission.storedRanges.emplace_back(store.address, store.address + store.bytes);
     }
 }
@@ -195,7 +196,7 @@ bool EopRelease(std::span<const std::uint32_t> words) {
 }
 
 bool ScannedPacket(std::uint32_t header, std::uint32_t opcode) {
-    return header == FlipPacketHeader || header == RenderingWaitPacketHeader || opcode == 0x49u || opcode == 0x37u || opcode == 0x3cu || opcode == 0x93u || opcode == 0x40u || opcode == 0x50u || opcode == 0x83u;
+    return header == FlipPacketHeader || header == RenderingWaitPacketHeader || opcode == 0x49u || opcode == 0x37u || opcode == 0x3cu || opcode == 0x93u || opcode == 0x1eu || opcode == 0x40u || opcode == 0x50u || opcode == 0x83u;
 }
 
 template<typename TAction>
@@ -526,6 +527,7 @@ bool Driver::refreshIndirectSegment(Submission& submission, std::size_t index) {
     shiftKeys(submission.renderingWaits, segment.start, end, delta);
     for (auto& [cursor, wait] : expanded.renderingWaits) submission.renderingWaits.emplace(segment.start + cursor, std::move(wait));
     submission.registerLists.replace(segment.start, end, delta, std::move(expanded.registerLists));
+    submission.registerLists.markRuntimeReads(submission.commands);
     std::map<std::size_t, std::size_t> ends;
     for (const auto& [begin, rangeEnd] : submission.conditionalEnds) {
         if (!inside(begin)) ends.emplace(moved(begin), moved(rangeEnd));
@@ -617,8 +619,7 @@ ReferencedProgramScan ReferencedPrograms(std::span<const std::uint32_t> commands
             for (std::size_t i = 2; i < words; ++i) write(offset + static_cast<std::uint32_t>(i - 2), packet[i], conditional);
         } else if (opcode == 0x63u) {
             const auto* list = registerLists.find(cursor);
-            if (list == nullptr) continue;
-            if (!Pm4::IndirectRegistersValid(*list)) {
+            if (list == nullptr || !Pm4::IndirectRegistersValid(*list)) {
                 scan.complete = false;
                 continue;
             }
@@ -633,6 +634,29 @@ ReferencedProgramScan ReferencedPrograms(std::span<const std::uint32_t> commands
     return scan;
 }
 
+void RegisterLists::markRuntimeReads(std::span<const std::uint32_t> commands) {
+    auto entry = entries.begin();
+    Graphics::GuestRangeSet written;
+    for (std::size_t cursor = 0; cursor < commands.size() && entry != entries.end();) {
+        const auto header = commands[cursor];
+        if (Pm4::FillerPacket(header)) {
+            ++cursor;
+            continue;
+        }
+        const auto packet = commands.subspan(cursor, Pm4::PacketWords(header));
+        if (entry->cursor == cursor) {
+            const auto [begin, bytes] = Pm4::IndirectRegisterRange(packet);
+            entry->runtimeRead = written.Overlaps(begin, begin + bytes);
+            ++entry;
+        } else {
+            for (const auto& store : Pm4::DecodeStores(packet)) {
+                if (store.value == Pm4::PacketStore::Value::RunTime) written.Insert(store.address, store.address + store.bytes);
+            }
+        }
+        cursor += packet.size();
+    }
+}
+
 void Driver::readRegisterLists(Submission& submission) {
     submission.registerLists.clear();
     for (std::size_t cursor = 0; cursor < submission.commands.size(); cursor += Pm4::PacketWords(submission.commands[cursor])) {
@@ -644,6 +668,7 @@ void Driver::readRegisterLists(Submission& submission) {
             throw std::runtime_error("AGC driver: " + Pm4::Name(header) + " at DWORD " + std::to_string(cursor) + ": " + error.what());
         }
     }
+    submission.registerLists.markRuntimeReads(submission.commands);
 }
 
 void Driver::waitForFlipRoom(const Submission& submission) {

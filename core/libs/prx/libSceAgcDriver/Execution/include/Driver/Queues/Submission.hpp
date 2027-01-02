@@ -29,7 +29,7 @@ public:
     void clear() { entries.clear(); }
     void append(std::size_t cursor, std::vector<std::uint32_t> pairs) {
         if (entries.empty()) entries.reserve(16);
-        entries.emplace_back(cursor, std::move(pairs));
+        entries.push_back({cursor, std::move(pairs)});
     }
     const std::vector<std::uint32_t>& at(std::size_t cursor) const {
         const auto* found = find(cursor);
@@ -37,24 +37,35 @@ public:
         return *found;
     }
     const std::vector<std::uint32_t>* find(std::size_t cursor) const {
-        const auto found = std::lower_bound(entries.begin(), entries.end(), cursor, [](const auto& entry, std::size_t key) { return entry.first < key; });
-        return found == entries.end() || found->first != cursor ? nullptr : &found->second;
+        const auto found = std::lower_bound(entries.begin(), entries.end(), cursor, [](const auto& entry, std::size_t key) { return entry.cursor < key; });
+        return found == entries.end() || found->cursor != cursor || found->runtimeRead ? nullptr : &found->pairs;
     }
+    void markRuntimeReads(std::span<const std::uint32_t> commands);
     void replace(std::size_t start, std::size_t end, std::ptrdiff_t delta, RegisterLists&& inner) {
-        std::vector<std::pair<std::size_t, std::vector<std::uint32_t>>> replaced;
+        std::vector<Entry> replaced;
         replaced.reserve(entries.size() + inner.entries.size());
         auto entry = entries.begin();
-        for (; entry != entries.end() && entry->first < start; ++entry) replaced.push_back(std::move(*entry));
-        for (auto& listed : inner.entries) replaced.emplace_back(start + listed.first, std::move(listed.second));
+        for (; entry != entries.end() && entry->cursor < start; ++entry) replaced.push_back(std::move(*entry));
+        for (auto& listed : inner.entries) {
+            listed.cursor += start;
+            replaced.push_back(std::move(listed));
+        }
         for (; entry != entries.end(); ++entry) {
-            if (entry->first >= end) replaced.emplace_back(static_cast<std::size_t>(static_cast<std::ptrdiff_t>(entry->first) + delta), std::move(entry->second));
+            if (entry->cursor < end) continue;
+            entry->cursor = static_cast<std::size_t>(static_cast<std::ptrdiff_t>(entry->cursor) + delta);
+            replaced.push_back(std::move(*entry));
         }
         entries = std::move(replaced);
     }
     std::size_t size() const { return entries.size(); }
 
 private:
-    std::vector<std::pair<std::size_t, std::vector<std::uint32_t>>> entries;
+    struct Entry {
+        std::size_t cursor;
+        std::vector<std::uint32_t> pairs;
+        bool runtimeRead = false;
+    };
+    std::vector<Entry> entries;
 };
 
 struct FlipWork {

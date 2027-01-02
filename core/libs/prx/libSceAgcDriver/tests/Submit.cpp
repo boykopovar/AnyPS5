@@ -518,6 +518,22 @@ void testLabelTakenAndResetInOneSubmission() {
     AgcDriverWaitIdle_nid_postfix();
 }
 
+void testLabelTakenAndResetByAtomic() {
+    alignas(64) static volatile std::uint32_t gate = 0, label = 0, first = 0, waiting = 0, second = 0;
+    const auto address = reinterpret_cast<std::uintptr_t>(&label);
+    const std::array<std::uint32_t, 9> atomicReset{0xc0071e00u, 0x07u, static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u), 0, 0, 0, 0, 0};
+    submit(0x20, commands(waitEqual(&gate, 1), waitEqual(&label, 1), atomicReset, writeData(&first, 1), writeData(&waiting, 1), waitEqual(&label, 1), writeData(&second, 1)));
+    submit(0, commands(writeData(&label, 1)));
+    waitFor(&label, 1, "producer label never landed");
+    gate = 1;
+    waitFor(&waiting, 1, "consumer never reached its second label wait");
+    std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+    check(first == 1 && second == 0, "a label store its own queue had taken and reset with ATOMIC_MEM satisfied the queue's next wait, or the wait expired");
+    submit(0, commands(writeData(&label, 1)));
+    waitFor(&second, 1, "consumer did not resume after a new producer label");
+    AgcDriverWaitIdle_nid_postfix();
+}
+
 void testLabelTakenAndResetByEarlierSubmission() {
     alignas(64) static volatile std::uint32_t gate = 0, label = 0, first = 0, second = 0;
     submit(0x20, commands(waitEqual(&gate, 1), waitEqual(&label, 1), writeData(&label, 0), writeData(&first, 1)));
@@ -1571,6 +1587,7 @@ int main(int argc, char** argv) {
         testEndOfPipeLabelsWithoutWork();
         testLabelHeldAtSubmission();
         testLabelTakenAndResetInOneSubmission();
+        testLabelTakenAndResetByAtomic();
         testLabelTakenAndResetByEarlierSubmission();
         testOwnLabelTakenAndReset();
         testOwnLabelTakenBeforeItWasRecorded();

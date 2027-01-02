@@ -73,7 +73,7 @@ void Driver::noteLabelIssue(std::span<const std::uint32_t> packet, std::uint32_t
             take(label->address, label->Bytes().size());
             return;
         }
-        case 0x40: case 0x50: case 0x83: break;
+        case 0x1e: case 0x40: case 0x50: case 0x83: break;
         default: return;
     }
     auto stores = Pm4::DecodeStores(packet);

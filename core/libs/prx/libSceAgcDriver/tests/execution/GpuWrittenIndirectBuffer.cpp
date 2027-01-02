@@ -174,6 +174,7 @@ void HeldWaitAfterRewrites(const GuestBlock& block) {
         HeldWaitAfterRewrite(block, "WRITE_DATA", Pm4(0x37, {0x500u, Low(label), High(label), 0}), sameSubmission);
         HeldWaitAfterRewrite(block, "COPY_DATA", Pm4(0x40, {0x100205u, 0, 0, Low(label), High(label)}), sameSubmission);
         HeldWaitAfterRewrite(block, "DMA_DATA", Pm4(0x50, {0x40000000u, 0, 0, Low(label), High(label), 4}), sameSubmission);
+        HeldWaitAfterRewrite(block, "ATOMIC_MEM", Pm4(0x1e, {0x07u, Low(label), High(label), 0, 0, 0, 0, 0}), sameSubmission);
     }
 }
 
@@ -215,6 +216,7 @@ void HeldWaitAfterPacketStores(const GuestBlock& block) {
     const auto label = block.At(LabelOffset);
     HeldWaitAfterPacketStore(block, "COPY_DATA", Pm4(0x40, {0x100205u, 0, 0, Low(label), High(label)}));
     HeldWaitAfterPacketStore(block, "DMA_DATA", Pm4(0x50, {0x40000000u, 0, 0, Low(label), High(label), 4}));
+    HeldWaitAfterPacketStore(block, "ATOMIC_MEM", Pm4(0x1e, {0x07u, Low(label), High(label), 0, 0, 0, 0, 0}));
     HeldWaitAfterPacketStore(block, "68-byte WRITE_DATA", Pm4(0x37, {0x500u, Low(label), High(label), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}));
 }
 
