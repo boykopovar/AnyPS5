@@ -158,15 +158,21 @@ inline constexpr Row ChineseRows[] = {
     {"zh", "", "", ChineseSimplified},
     {"zh", "Hans", "", ChineseSimplified},
     {"zh", "Hant", "", ChineseTraditional},
-    {"zh", "", "TW", ChineseTraditional},
+    {"zh", "", "AU", ChineseTraditional},
+    {"zh", "", "BN", ChineseTraditional},
+    {"zh", "", "GB", ChineseTraditional},
+    {"zh", "", "GF", ChineseTraditional},
     {"zh", "", "HK", ChineseTraditional},
+    {"zh", "", "ID", ChineseTraditional},
     {"zh", "", "MO", ChineseTraditional},
-    {"cmn", "", "", ChineseSimplified},
-    {"cmn", "Hans", "", ChineseSimplified},
-    {"cmn", "Hant", "", ChineseTraditional},
-    {"cmn", "", "TW", ChineseTraditional},
-    {"cmn", "", "HK", ChineseTraditional},
-    {"cmn", "", "MO", ChineseTraditional},
+    {"zh", "", "PA", ChineseTraditional},
+    {"zh", "", "PF", ChineseTraditional},
+    {"zh", "", "PH", ChineseTraditional},
+    {"zh", "", "SR", ChineseTraditional},
+    {"zh", "", "TH", ChineseTraditional},
+    {"zh", "", "TW", ChineseTraditional},
+    {"zh", "", "US", ChineseTraditional},
+    {"zh", "", "VN", ChineseTraditional},
     {"yue", "", "", ChineseTraditional},
     {"yue", "Hans", "", ChineseSimplified},
 };
@@ -287,11 +293,12 @@ inline bool ParseLocale(std::string_view text, Tag& tag) {
 }
 
 inline int ConsoleLanguageForTag(const Tag& tag) {
+    const std::string_view language = tag.language == "cmn" ? "zh" : std::string_view(tag.language);
     int best = NoConsoleLanguage;
     int bestScore = -1;
     for (const std::span<const Row> group : Detail::RowGroups) {
         for (const Row& row : group) {
-            if (row.language != tag.language) continue;
+            if (row.language != language) continue;
             if (!row.script.empty() && row.script != tag.script) continue;
             if (!row.region.empty() && row.region != tag.region) continue;
             const int score = (row.script.empty() ? 0 : 2) + (row.region.empty() ? 0 : 1);
