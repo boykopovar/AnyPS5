@@ -2312,7 +2312,14 @@ int APS5_VABI _ZN3sce2np9NpTitleId5ParseEPS1_PKcm(NpTitleIdObject* out, const ch
 int APS5_VABI _ZN3sce2np9NpTitleId5BuildERKS1_Pcm(const NpTitleIdObject* titleId, char* text, std::size_t size) {
     if (size <= NP_TITLE_ID_LENGTH) return NP_ERROR_TITLE_ID_BUFFER_TOO_SMALL;
     if (!ClearGuestBytes(text, size)) return NP_ERROR_INVALID_ARGUMENT_UTIL;
-    const bool copied = GuestCopyOut_nid_no_patch(text, titleId->titleId.data, NP_TITLE_ID_LENGTH + 1);
+    constexpr std::size_t dataOffset = offsetof(NpTitleIdObject, titleId) + offsetof(NpTitleId, data);
+    const auto address = reinterpret_cast<std::uintptr_t>(titleId);
+    if (titleId == nullptr || address > std::numeric_limits<std::uintptr_t>::max() - dataOffset) return NP_ERROR_INVALID_ARGUMENT_UTIL;
+    char local[NP_TITLE_ID_LENGTH + 1] = {};
+    if (!GuestCopyIn_nid_no_patch(local, reinterpret_cast<const void*>(address + dataOffset), sizeof(local))) {
+        return NP_ERROR_INVALID_ARGUMENT_UTIL;
+    }
+    const bool copied = GuestCopyOut_nid_no_patch(text, local, sizeof(local));
     if (!copied) return NP_ERROR_INVALID_ARGUMENT_UTIL;
     return 0;
 }
