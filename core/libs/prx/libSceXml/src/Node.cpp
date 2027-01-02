@@ -136,8 +136,7 @@ XmlString* NodeName(XmlString* result, const XmlNode* self, const char* function
     if (generation == nullptr) return SetConstant(result, nullptr, 0, function);
     switch (GenerationNodeType(*generation, local.id)) {
     case NodeTypeDocument: return SetConstant(result, DeclarationName, sizeof(DeclarationName) - 1, function);
-    case NodeTypeElement:
-    case NodeTypeCreatedElement: return GenerationString(result, *generation, StringQuery::NodeName, local.id, function);
+    case NodeTypeElement: return GenerationString(result, *generation, StringQuery::NodeName, local.id, function);
     case NodeTypeAttribute: return GenerationString(result, *generation, StringQuery::AttributeName, local.id, function);
     default: return SetConstant(result, nullptr, 0, function);
     }
