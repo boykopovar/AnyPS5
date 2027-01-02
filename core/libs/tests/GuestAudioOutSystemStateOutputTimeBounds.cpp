@@ -18,7 +18,7 @@ constexpr int ErrorClosedMainPort = static_cast<int>(0x80260001);
 constexpr int ErrorInvalidPort = static_cast<int>(0x80260003);
 constexpr int ErrorInvalidPointer = static_cast<int>(0x80260004);
 constexpr int ErrorInvalidPortType = static_cast<int>(0x8026000A);
-constexpr int ErrorAudioOut2InvalidArgument = static_cast<int>(0x80260502);
+constexpr int ErrorAudioOut2InvalidParam = static_cast<int>(0x80268001);
 constexpr int ErrorAudioOut2NotInitialized = static_cast<int>(0x80268006);
 
 constexpr int PortTypeMain = 0;
@@ -72,7 +72,7 @@ int main() {
     Require(sceAudioOutGetSystemState(&systemState) == 0);
     Require(std::memcmp(&systemState, expectedZeroState.data(), sizeof(systemState)) == 0);
 
-    Require(sceAudioOut2GetSystemState(nullptr) == ErrorAudioOut2InvalidArgument);
+    Require(sceAudioOut2GetSystemState(nullptr) == ErrorAudioOut2InvalidParam);
 
     systemState2.loudness = 5.0f;
     Require(sceAudioOut2GetSystemState(&systemState2) == 0);

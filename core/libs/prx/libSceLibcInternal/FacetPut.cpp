@@ -32,11 +32,20 @@ const GuestLocale::NumPutVtable& NumPut(const GuestLocale::Facet* self) {
     return *reinterpret_cast<const GuestLocale::NumPutVtable*>(self->vtable);
 }
 
+void StoreConstructedFacet(GuestLocale::Facet* self, const GuestLocale::Facet& facet, const char* function) {
+    const int savedErrno = errno;
+    const bool copied = GuestWritable_nid_no_patch(self, sizeof(facet)) && GuestCopyOut_nid_no_patch(self, &facet, sizeof(facet));
+    errno = savedErrno;
+    if (!copied) GuestFault_nid_no_patch(function);
+}
+
 void InitCharNumPutFacet(GuestLocale::Facet* self, std::size_t refs, const char* function) {
     if (self == nullptr) GuestFault_nid_no_patch(function);
-    self->vtable = reinterpret_cast<const GuestLocale::FacetVtable*>(&_ZTVSt7num_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEE_nid_postfix[2]);
-    self->references = static_cast<std::uint32_t>(refs);
-    self->reserved = static_cast<std::uint32_t>(static_cast<std::uint64_t>(refs) >> 32);
+    const GuestLocale::Facet facet{
+        reinterpret_cast<const GuestLocale::FacetVtable*>(&_ZTVSt7num_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEE_nid_postfix[2]),
+        static_cast<std::uint32_t>(refs),
+        static_cast<std::uint32_t>(static_cast<std::uint64_t>(refs) >> 32)};
+    StoreConstructedFacet(self, facet, function);
 }
 
 }

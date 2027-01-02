@@ -17,6 +17,7 @@ void DestroyAtom(StringImpl* impl);
 
 bool EqualStrings(const StringImpl* left, const StringImpl* right);
 bool EqualsLiteral(const StringImpl* string, std::string_view literal);
+bool EqualsIgnoringAsciiCase(const StringImpl* string, std::string_view lowercase);
 bool EqualsLettersIgnoringAsciiCase(const StringImpl* string, std::string_view lowercaseLetters);
 
 }  // namespace NKWebKit::WtfAbi

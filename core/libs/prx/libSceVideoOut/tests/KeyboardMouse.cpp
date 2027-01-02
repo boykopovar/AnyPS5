@@ -604,6 +604,7 @@ void testShake() {
     const auto& first = samples[1].state;
     const auto& second = samples[6].state;
     check(first.hasMotion && second.hasMotion, "a held shake key reports motion");
+    check(first.gyroSource == PadGyroSource::Simulated && second.gyroSource == PadGyroSource::Simulated, "the shake replaces the controller's gyro");
     check(std::fabs(first.accel[0]) == Pad::ShakeAcceleration && second.accel[0] == -first.accel[0], "the shake acceleration flips every half period");
     check(second.gyro[2] == -first.gyro[2] && std::fabs(first.gyro[2]) == Pad::ShakeAngularVelocity, "the shake angular velocity flips with it");
     check(!samples[25].state.hasMotion && samples[25].state.accel == PadInputState{}.accel, "releasing the shake key stops the motion");
@@ -1029,7 +1030,13 @@ void testMouseGyro() {
     PadInputState controller;
     controller.hasMotion = true;
     controller.gyro = {0.25f, -0.5f, 0.75f};
-    check(turned(drag(10, -5, 40, controller), 0.75, -1.5, 0.75), "a mouse drag adds to the controller's own rotation about the same axes");
+    check(keyboard.Compose(PadInputState{}).gyroSource == PadGyroSource::Simulated, "a mouse drag without controller motion is all simulated");
+    const auto added = drag(10, -5, 40, controller);
+    check(turned(added, 0.75, -1.5, 0.75), "a mouse drag adds to the controller's own rotation about the same axes");
+    check(added.gyroSource == PadGyroSource::ControllerAndSimulated, "a mouse drag keeps the controller's share of the gyro");
+    PadInputState shaken = controller;
+    shaken.gyroSource = PadGyroSource::Simulated;
+    check(keyboard.Compose(shaken).gyroSource == PadGyroSource::Simulated, "a mouse drag over simulated motion stays all simulated");
     keyboard.Advance(start + std::chrono::milliseconds(50));
     check(!keyboard.Compose(PadInputState{}).hasMotion, "a still mouse leaves the gyro idle");
     keyboard.SetMouseGyro(false);
@@ -1051,7 +1058,7 @@ void testMouseGyro() {
     physical.hasMotion = true;
     physical.gyro = {0.25f, -0.5f, 0.75f};
     const auto handedBack = pending.Compose(physical);
-    check(handedBack.hasMotion && handedBack.gyro == physical.gyro, "discarding mouse motion leaves physical controller gyro data unchanged");
+    check(handedBack.hasMotion && handedBack.gyroSource == PadGyroSource::Controller && handedBack.gyro == physical.gyro, "discarding mouse motion leaves physical controller gyro data unchanged");
 
     Pad::KeyboardMouse sampled(defaults());
     sampled.SetMouseGyro(true);

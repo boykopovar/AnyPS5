@@ -98,7 +98,7 @@ ConversionOutput Conversion::Convert(ConversionInput input, const ConversionOpti
             functions = Relinker::UnusedNidFilter::ReadExceptionFunctions(reader.GetRawBytes(), segments, {}, {});
         }
         tables = Relinker::DataTableRanges(reader.GetRawBytes(), segments, functions, pltGot, pltRelocationsSize);
-        if (options.ToIntel) dataTables = tables;
+        dataTables = tables;
         auto loweredData = tables;
         for (const auto& range : Relinker::SceTrailingDataRanges(reader.GetRawBytes(), segments, functions, pltGot, pltRelocationsSize)) loweredData.push_back(range);
         std::vector<Domain::CodeRange> unwindRanges;
@@ -148,13 +148,12 @@ ConversionOutput Conversion::Convert(ConversionInput input, const ConversionOpti
         for (std::size_t index = 0; index < patch.Bytes.size(); ++index) sourceBytes[patch.Offset + index] = patch.Bytes[index];
     }
     const auto intelSites = trampolines.size();
-    std::vector<Codegen::RedZoneDisplacement> displacements;
     RedZoneCoverage redZoneCoverage;
     if (options.FrameRedZone) {
         const auto headers = Relinker::ElfReader(sourceBytes).ReadProgramHeaders();
-        displacements = FrameImageRedZone(sourceBytes, headers, tables, trampolines, redZoneCoverage, [&](std::string_view text) { inputProgress.Message(text); }, Io::Utf8Path(input.InputPath.filename()), options.RequireRedZoneBounds, options.RequireRedZoneBounds);
+        FrameImageRedZone(sourceBytes, headers, tables, trampolines, redZoneCoverage, [&](std::string_view text) { inputProgress.Message(text); }, Io::Utf8Path(input.InputPath.filename()), options.RequireRedZoneBounds, options.RequireRedZoneBounds);
     }
-    GamePatch::CheckOverlaps(options.TargetName, patchedRanges, {.RelinkPatches = result.Patches, .RelaData = result.DynamicSection.RelaData, .RelaPltData = result.DynamicSection.RelaPltData, .RedZoneSites = std::span<const Codegen::TrampolineSite>(trampolines).subspan(intelSites), .RedZoneDisplacements = displacements, .RedZoneDefault = !options.RequireRedZoneBounds});
+    GamePatch::CheckOverlaps(options.TargetName, patchedRanges, {.RelinkPatches = result.Patches, .RelaData = result.DynamicSection.RelaData, .RelaPltData = result.DynamicSection.RelaPltData, .RedZoneSites = std::span<const Codegen::TrampolineSite>(trampolines).subspan(intelSites), .RedZoneDefault = !options.RequireRedZoneBounds});
 
     if (!options.Patches.empty()) {
         for (auto& module : input.Modules) {

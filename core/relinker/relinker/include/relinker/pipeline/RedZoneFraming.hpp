@@ -2,7 +2,6 @@
 #define RELINKER_PIPELINE_REDZONEFRAMING_HPP
 
 #include <codegen/CodegenTypes.hpp>
-#include <codegen/x86/RedZoneFramer.hpp>
 #include <domain/Types.hpp>
 #include <cstdint>
 #include <functional>
@@ -20,7 +19,7 @@ struct RedZoneCoverage {
     bool Complete() const { return Unframed == 0 && ImagesWithoutBounds == 0; }
 };
 
-std::vector<Codegen::RedZoneDisplacement> FrameImageRedZone(std::vector<std::uint8_t>& bytes, const std::vector<Domain::ProgramHeader>& headers, const std::vector<Domain::CodeRange>& tables, std::vector<Codegen::TrampolineSite>& trampolines, RedZoneCoverage& coverage, const std::function<void(std::string_view)>& message, const std::string& label, bool requiredBounds = false, bool requiredDecode = false);
+void FrameImageRedZone(const std::vector<std::uint8_t>& bytes, const std::vector<Domain::ProgramHeader>& headers, const std::vector<Domain::CodeRange>& tables, std::vector<Codegen::TrampolineSite>& trampolines, RedZoneCoverage& coverage, const std::function<void(std::string_view)>& message, const std::string& label, bool requiredBounds = false, bool requiredDecode = false);
 
 std::vector<std::uint8_t> RedZoneCoverageRecord(const RedZoneCoverage& coverage);
 

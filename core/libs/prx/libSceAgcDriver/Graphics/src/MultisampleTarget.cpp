@@ -46,6 +46,9 @@
 #include <vector>
 
 namespace AgcDriver::Graphics {
+
+static std::vector<const std::atomic<bool>*>& drawAttachments();
+
 namespace {
 
 bool singleSliceAtBase(const ColorTarget& target) {
@@ -68,6 +71,10 @@ VkFormat uintStorageViewFormat(VkFormat format) {
         case VK_FORMAT_R32G32B32A32_SINT: return VK_FORMAT_R32G32B32A32_UINT;
         default: return VK_FORMAT_UNDEFINED;
     }
+}
+
+VkFormat guestStorageForm(const Context& context, VkFormat format) {
+    return HostStorageFormat(context, format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 && context.imageViewFormatReinterpretation ? VK_FORMAT_R32_UINT : format);
 }
 
 std::uint32_t MultisampledBlockLog2(ColorTileMode mode) {
@@ -273,7 +280,7 @@ public:
         if (sampleable) usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
         Check(context.imageFormatProperties(context.physical, target.format, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, usage, orderFlags, &supported), "vkGetPhysicalDeviceImageFormatProperties multisampled target");
         Require((supported.sampleCounts & samples) != 0 && target.extent.width <= supported.maxExtent.width && target.extent.height <= supported.maxExtent.height, "multisampled render target exceeds device image limits");
-        storageFormat = HostStorageFormat(context, target.format);
+        storageFormat = guestStorageForm(context, target.format);
         const auto uintFormat = uintStorageViewFormat(storageFormat);
         storageFlags = storageFormat != target.format || (uintFormat != VK_FORMAT_UNDEFINED && uintFormat != target.format) ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT : 0u;
         const auto storageSupports = [&](VkFormat format, VkImageUsageFlags formatUsage, VkImageCreateFlags flags) {
@@ -540,11 +547,22 @@ public:
         }
     }
 
-    void ApplyFastClear(const ColorTarget& use, std::span<const std::pair<std::uint64_t, std::uint64_t>> kept = {}) {
+    void RequireDccLayout(const ColorTarget& use) const {
+        if (dccRanges.empty()) {
+            Require(use.dccAddress == 0, "adding DCC to a resident multisampled color target is not implemented");
+            return;
+        }
+        Require(metadataValid->load(std::memory_order_acquire), "multisampled DCC metadata was released while its color target remains resident");
+        static_cast<void>(MultisampledDccBytes(use));
+        Require(use.address == target.address && use.dccAddress == target.dccAddress && use.dccControl == target.dccControl && use.dccAlphaOnMsb == target.dccAlphaOnMsb && use.dccPipeAligned == target.dccPipeAligned && use.cmaskAddress == target.cmaskAddress && use.cmaskBytes == target.cmaskBytes && use.tileMode == target.tileMode && use.elementBytes == target.elementBytes && use.pipeBankXor == target.pipeBankXor, "multisampled DCC target layout or metadata changed");
+    }
+
+    bool ApplyFastClear(const ColorTarget& use, std::span<const std::pair<std::uint64_t, std::uint64_t>> kept = {}) {
+        RequireDccLayout(use);
         VkClearColorValue clear{};
         const bool refilled = absorbDccFill(use, clear);
         checkDccCurrent(use, refilled);
-        if (!refilled && !TakeMultisampledClear(cmask, colorFill, use, clear, kept)) return;
+        if (!refilled && !TakeMultisampledClear(cmask, colorFill, use, clear, kept)) return false;
         Keep();
         recordCommands(context, [&](VkCommandBuffer commands, Recorder* recorder) {
             RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
@@ -556,6 +574,7 @@ public:
         cleared = clear;
         drawn = false;
         ++contents;
+        return true;
     }
 
     void Recreate(const ColorTarget& use) {
@@ -679,6 +698,7 @@ public:
         ApplyFastClear(target, kept);
         recorder.Sync();
         Require(active->load(std::memory_order_acquire), "multisampled color target was retired during sample readback");
+        RequireDccLayout(target);
         checkDccCurrent(target, false);
         const auto snapshot = allocate(readUsage, readFlags, format);
         try {
@@ -1229,6 +1249,7 @@ private:
         for (std::size_t index = 0; index < dccRanges.size(); ++index) {
             auto& range = dccRanges[index];
             GuestMemory::CheckRange(reinterpret_cast<const void*>(range.address), range.bytes, 256);
+            GuestMemory::FlushGpuWrites(range.address, range.bytes);
             if (!WatchedAfterSettle(context, range.address, range.bytes) && ComparedHostImportCovers(context, range.address, range.bytes)) {
                 dccCopies[index].compared = true;
                 continue;
@@ -1256,6 +1277,7 @@ private:
             fmaskRange = GuestMemory::UnchangedQuery{use.fmaskAddress, static_cast<std::size_t>(SurfaceGuestBytes(resource)), 0};
             auto& range = *fmaskRange;
             GuestMemory::CheckRange(reinterpret_cast<const void*>(range.address), range.bytes, 65536u);
+            GuestMemory::FlushGpuWrites(range.address, range.bytes);
             fmaskCopy.compared = !WatchedAfterSettle(context, range.address, range.bytes) && ComparedHostImportCovers(context, range.address, range.bytes);
             Require(fmaskCopy.compared || GuestMemory::Watched(range.address, range.bytes), "native FMASK contents require watched guest memory");
             if (!fmaskCopy.compared) {
@@ -1306,13 +1328,7 @@ private:
     }
 
     void checkDccCurrent(const ColorTarget& use, bool metadataRefilled) const {
-        if (dccRanges.empty()) {
-            Require(use.dccAddress == 0, "adding DCC to a resident multisampled color target is not implemented");
-            return;
-        }
-        Require(metadataValid->load(std::memory_order_acquire), "multisampled DCC metadata was released while its color target remains resident");
-        static_cast<void>(MultisampledDccBytes(use));
-        Require(use.address == target.address && use.dccAddress == target.dccAddress && use.dccControl == target.dccControl && use.dccAlphaOnMsb == target.dccAlphaOnMsb && use.dccPipeAligned == target.dccPipeAligned && use.cmaskAddress == target.cmaskAddress && use.cmaskBytes == target.cmaskBytes && use.tileMode == target.tileMode && use.elementBytes == target.elementBytes && use.pipeBankXor == target.pipeBankXor, "multisampled DCC target layout or metadata changed");
+        if (dccRanges.empty()) return;
         checkDccWrites(metadataRefilled ? std::size_t{1} : dccRanges.size());
         if (fmaskRange) {
             Require(use.fmaskAddress == target.fmaskAddress && use.fmaskPipeBankXor == target.fmaskPipeBankXor, "native FMASK target layout changed");
@@ -1366,7 +1382,7 @@ struct GuardedRange {
     std::weak_ptr<MultisampleTarget> dccOwner;
 };
 
-std::shared_mutex& guardedMutex() {
+PrimedSharedMutex& guardedMutex() {
     static PrimedSharedMutex mutex;
     return mutex;
 }
@@ -1671,6 +1687,37 @@ void requireNoTextureHost(const Context& context, const ColorTarget& target) {
     }
 }
 
+bool guardRetires(const GuardedRange& range, std::uint64_t address, std::size_t bytes, bool collect = true) {
+    if (!range.use->hostOnly.load(std::memory_order_acquire) || range.use->claimed.load(std::memory_order_acquire)) return true;
+    if (range.metadataValid) return false;
+    const auto used = range.use->writes.load(std::memory_order_acquire);
+    const auto begin = std::max(address, range.address);
+    const auto overlap = static_cast<std::size_t>(std::min(address + bytes, range.address + range.bytes) - begin);
+    if (!collect) return used != 0 && GuestMemory::CpuWroteSinceLastCollect(begin, overlap, used);
+    return used != 0 && GuestMemory::Watched(begin, overlap) && !GuestMemory::UnchangedSinceCollected(begin, overlap, used);
+}
+
+void retireReusedOwners(const Context& context, std::uint64_t address, std::size_t bytes, const std::shared_ptr<std::atomic<bool>>& serving) {
+    if (!anyGuarded().load(std::memory_order_acquire) || !mayOverlapGuarded(address, bytes)) return;
+    std::vector<std::shared_ptr<std::atomic<bool>>> reused;
+    const auto& attachments = drawAttachments();
+    {
+        std::shared_lock lock(guardedMutex());
+        for (const auto& range : guarded()) {
+            if (range.fmask || range.active == serving || range.device != context.device || address >= range.address + range.bytes || range.address >= address + bytes) continue;
+            if (std::ranges::find(attachments, range.active.get()) != attachments.end()) continue;
+            if (guardRetires(range, address, bytes) || GuestMemory::OverwrittenAllSince_nid_no_patch(address, bytes, range.use->writes.load(std::memory_order_acquire))) reused.push_back(range.active);
+        }
+    }
+    for (const auto& active : reused) RetireMultisampleColorTarget(active);
+}
+
+void retireOwnersUnderMetadata(const Context& context, const ColorTarget& target, const std::shared_ptr<std::atomic<bool>>& serving = nullptr) {
+    if (target.dccAddress == 0u && !target.cmaskFastClear) return;
+    if (target.dccAddress != 0u) retireReusedOwners(context, target.dccAddress, MultisampledDccBytes(target), serving);
+    if (target.cmaskAddress != 0u) retireReusedOwners(context, target.cmaskAddress, static_cast<std::size_t>(target.cmaskBytes), serving);
+}
+
 MultisampleTarget* acquireExisting(const Context& context, const ColorTarget& requested, const MultisampleTarget* expected = nullptr, VkImage expectedImage = VK_NULL_HANDLE) {
     discardRetiredTargets();
     for (const auto& target : targets()) {
@@ -1683,6 +1730,7 @@ MultisampleTarget* acquireExisting(const Context& context, const ColorTarget& re
         if (expected != nullptr && (target.get() != expected || target->image != expectedImage || recreate)) return nullptr;
         if (recreate) {
             if (takesRegisterState) target->CheckTextureImport();
+            retireOwnersUnderMetadata(context, use, target->active);
             {
                 std::unique_lock lock(guardedMutex());
                 if (!target->active->load(std::memory_order_acquire)) continue;
@@ -1706,6 +1754,7 @@ MultisampleTarget* acquireExisting(const Context& context, const ColorTarget& re
             }
             return target.get();
         }
+        target->RequireDccLayout(use);
         {
             std::unique_lock lock(guardedMutex());
             if (!target->active->load(std::memory_order_acquire)) continue;
@@ -1728,7 +1777,7 @@ MultisampleTarget* acquireExisting(const Context& context, const ColorTarget& re
         target->target.fmaskCompression = target->target.fmaskCompression || use.fmaskCompression;
         target->Keep();
         target->SettleStorageWrites();
-        target->ApplyFastClear(use);
+        if (target->ApplyFastClear(use)) retireOwnersUnderMetadata(context, use, target->active);
         collectFmaskWrites(target->target);
         stampUse(*target->use, target->target.address, guardedColorBytes(target->target));
         return target.get();
@@ -1740,6 +1789,7 @@ MultisampleTarget& acquire(const Context& context, const ColorTarget& requested,
     if (auto* existing = acquireExisting(context, requested)) return *existing;
     const auto& use = requested;
     requireNoTextureHost(context, use);
+    retireOwnersUnderMetadata(context, use);
     auto target = std::make_shared<MultisampleTarget>(context, use, false, initialClear, std::move(initialUpload), std::move(initialBaseline));
     target->Keep();
     targets().push_back(std::move(target));
@@ -2141,7 +2191,22 @@ bool TakeMultisampledClear(MultisampledCmask& cmask, MultisampledColorFill& colo
     return true;
 }
 
-void PrepareMultisampleTargetForDraw_nid_no_patch(const Context& context, const ColorTarget& target) {
+static void claimCompressedOwners(const Context& context, const ColorTarget& target, std::size_t bytes, MultisampleStoreClaims& claims) {
+    const auto compressed = [](const ColorTarget& color) { return color.dccAddress != 0u || color.cmaskAddress != 0u || color.fmaskCompression; };
+    if (compressed(target) || target.tileMode != ColorTileMode::RenderTarget) return;
+    const auto& attachments = drawAttachments();
+    TargetsLock lock;
+    for (const auto& owner : targets()) {
+        const auto& held = owner->target;
+        if (!owner->active->load(std::memory_order_acquire) || owner->context.device != context.device || !compressed(held) || held.address == target.address) continue;
+        if (!footprintOverlaps(*owner, target.address, bytes) || std::ranges::find(attachments, owner->active.get()) != attachments.end()) continue;
+        if (!claims.ClaimOwner({owner->use, &owner->use->claimed})) continue;
+        static std::atomic<int> reports{0};
+        if (reports.fetch_add(1) < 8) std::fprintf(stderr, "[gpu] a new multisampled color target 0x%llx+0x%zx takes the memory of compressed multisampled color target 0x%llx+0x%llx (%u samples)\n", static_cast<unsigned long long>(target.address), bytes, static_cast<unsigned long long>(held.address), static_cast<unsigned long long>(guardedColorBytes(held)), held.samples);
+    }
+}
+
+void PrepareMultisampleTargetForDraw_nid_no_patch(const Context& context, const ColorTarget& target, bool drawn) {
     std::lock_guard gpu(GuestMemory::GpuMutex());
     {
         TargetsLock lock;
@@ -2166,7 +2231,10 @@ void PrepareMultisampleTargetForDraw_nid_no_patch(const Context& context, const 
     if (ResidentDepthGuardOverlaps_nid_no_patch(target.address, static_cast<std::size_t>(bytes))) requireNoColorOwner();
     Require(GuestMemory::Accessible(reinterpret_cast<const void*>(target.address), static_cast<std::size_t>(bytes)), "initial multisample color contents are not fully mapped");
     RequireNoResidentDepthRead_nid_no_patch(target.address, static_cast<std::size_t>(bytes), std::nullopt, true, DepthReadCause::Attachment);
+    MultisampleStoreClaims claims;
+    if (drawn) claimCompressedOwners(context, target, static_cast<std::size_t>(bytes), claims);
     SynchronizeMultisampleTargetRead_nid_no_patch(target.address, static_cast<std::size_t>(bytes));
+    claims.Commit();
     requireUnowned();
     GuestMemory::MaterializeKnownZero(target.address, static_cast<std::size_t>(bytes));
     std::vector<std::byte> snapshot(static_cast<std::size_t>(bytes));
@@ -2245,6 +2313,14 @@ void KeepMultisampleTarget_nid_no_patch(const std::shared_ptr<void>& owner) {
     std::static_pointer_cast<MultisampleTarget>(owner)->Keep();
 }
 
+std::shared_ptr<void> ResidentMultisampleOwner(const Context& context, const ColorTarget& target) {
+    TargetsLock lock;
+    for (const auto& owner : targets()) {
+        if (owner->active->load(std::memory_order_acquire) && owner->context.device == context.device && owner->Serves(target)) return owner;
+    }
+    return nullptr;
+}
+
 namespace {
 
 bool redBlueSwapped(VkFormat rendered, VkFormat sampled) {
@@ -2264,13 +2340,20 @@ VkComponentMapping swapRedBlue(VkComponentMapping components) {
 
 bool sameStorageForm(const Context& context, VkFormat rendered, VkFormat requested) {
     if (rendered == requested) return true;
-    const auto storage = HostStorageFormat(context, rendered);
-    return storage != VK_FORMAT_UNDEFINED && storage == HostStorageFormat(context, requested);
+    const auto storage = guestStorageForm(context, rendered);
+    return storage != VK_FORMAT_UNDEFINED && storage == guestStorageForm(context, requested);
 }
 
 VkFormat sampledFormat(const Context& context, std::uint32_t guestFormat) {
     Require(!IsUnpackedDepthStencilFormat(guestFormat), "sampling a multisampled texture of packed depth-stencil format " + std::to_string(guestFormat) + " is not implemented");
     return IsRepackedTextureFormat(guestFormat) ? ResolveTextureFormat(guestFormat) : SampledTextureFormat(context, guestFormat);
+}
+
+void requireDccAlphaPlacement(const ColorTarget& rendered, const GuestTextureResource& resource, const char* access) {
+    if (rendered.dccAddress == 0 || resource.dccAddress != rendered.dccAddress || resource.dccAlphaOnMsb == rendered.dccAlphaOnMsb) return;
+    char text[320];
+    std::snprintf(text, sizeof(text), "AGC graphics: %s multisampled DCC color target 0x%llx through a T# whose DCC alpha placement (ALPHA_IS_ON_MSB %d) differs from the target's is not implemented", access, static_cast<unsigned long long>(resource.baseAddress), resource.dccAlphaOnMsb ? 1 : 0);
+    throw std::runtime_error(text);
 }
 
 }
@@ -2286,6 +2369,7 @@ std::shared_ptr<Texture> MultisampleTargetTexture(const Context& context, const 
         if (target->context.device != context.device || target->target.surfaceAddress != resource.baseAddress) continue;
         const auto& rendered = target->target;
         if (rendered.eqaaFragments != 0) throw std::runtime_error(eqaaReadRefusal("sampling", rendered, resource));
+        requireDccAlphaPlacement(rendered, resource, "sampling");
         const bool sameShape = rendered.extent.width == resource.width && rendered.extent.height == resource.height && rendered.samples == resource.samples && rendered.mip == 0;
         if (sameShape && rendered.format == format) return target->Sampled(components, viewType);
         if (sameShape && redBlueSwapped(rendered.format, format)) return target->Sampled(swapRedBlue(components), viewType);
@@ -2311,6 +2395,7 @@ std::shared_ptr<Texture> MultisampleTargetFirstSample(const Context& context, co
         if (!target->active->load(std::memory_order_acquire)) continue;
         if (target->context.device != context.device || target->target.surfaceAddress != resource.baseAddress) continue;
         const auto& rendered = target->target;
+        requireDccAlphaPlacement(rendered, resource, "reading sample 0 of");
         const bool sameShape = rendered.extent.width == resource.width && rendered.extent.height == resource.height && rendered.samples == resource.samples && rendered.mip == 0;
         if (sameShape && rendered.format == format) return target->FirstSample(components);
         if (sameShape && redBlueSwapped(rendered.format, format)) return target->FirstSample(swapRedBlue(components));
@@ -2494,6 +2579,7 @@ VkImageView MultisampleTargetStorageView(const Context& context, const GuestText
         if (target->context.device != context.device || target->target.surfaceAddress != resource.baseAddress) continue;
         const auto& rendered = target->target;
         if (rendered.eqaaFragments != 0) throw std::runtime_error(eqaaReadRefusal("storage image access to", rendered, resource));
+        requireDccAlphaPlacement(rendered, resource, "storage image access to");
         if (sameStorageForm(context, rendered.format, format) && rendered.extent.width == resource.width && rendered.extent.height == resource.height && rendered.samples == resource.samples && rendered.mip == 0) {
             if (!holdHostOnly(*target)) continue;
             return target->Storage(StorageFormatForGuest(context, resource.format), uintStorage);
@@ -2876,6 +2962,16 @@ void ClaimMultisampleTargetStore(std::uint64_t address, std::uint64_t bytes, std
     if (claimed) guardStateSerial().fetch_add(1, std::memory_order_acq_rel);
 }
 
+bool MultisampleStoreClaims::ClaimOwner(std::shared_ptr<std::atomic<bool>> owner) {
+    claims.push_back(owner);
+    if (owner->exchange(true, std::memory_order_acq_rel)) {
+        claims.pop_back();
+        return false;
+    }
+    guardStateSerial().fetch_add(1, std::memory_order_acq_rel);
+    return true;
+}
+
 void MultisampleStoreClaims::release() noexcept {
     for (const auto& claim : claims) {
         claimsReleased().fetch_add(1, std::memory_order_seq_cst);
@@ -3012,16 +3108,6 @@ void ReportGuardSpanMiss(const char* list, std::uint64_t address, std::uint64_t 
     NoteGuardSpans(GuardSpanEvent::Missed);
 }
 
-static bool guardRetires(const GuardedRange& range, std::uint64_t address, std::size_t bytes, bool collect = true) {
-    if (!range.use->hostOnly.load(std::memory_order_acquire) || range.use->claimed.load(std::memory_order_acquire)) return true;
-    if (range.metadataValid) return false;
-    const auto used = range.use->writes.load(std::memory_order_acquire);
-    const auto begin = std::max(address, range.address);
-    const auto overlap = static_cast<std::size_t>(std::min(address + bytes, range.address + range.bytes) - begin);
-    if (!collect) return used != 0 && GuestMemory::CpuWroteSinceLastCollect(begin, overlap, used);
-    return used != 0 && GuestMemory::Watched(begin, overlap) && !GuestMemory::UnchangedSinceCollected(begin, overlap, used);
-}
-
 void MultisampleTargetsHoldSamples(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, std::span<bool> over) {
     Require(over.size() == ranges.size(), "a batched multisample guard query has another number of answers than ranges");
     if (!anyGuarded().load(std::memory_order_acquire)) return;
@@ -3124,6 +3210,39 @@ void ClaimMultisampleColorTargetsUnderFill(std::uint64_t address, std::size_t by
         claimed = true;
         static std::atomic<int> reports{0};
         if (reports.fetch_add(1) < 8) std::fprintf(stderr, "[gpu] a fill of 0x%llx+0x%zx claims the memory of multisampled color target 0x%llx+0x%llx (%u samples)\n", static_cast<unsigned long long>(address), bytes, static_cast<unsigned long long>(target.address), static_cast<unsigned long long>(guardedColorBytes(target)), target.samples);
+    }
+    if (claimed) guardStateSerial().fetch_add(1, std::memory_order_acq_rel);
+}
+
+static bool overlapsColorPlane(const ColorTarget& target, std::uint64_t address, std::size_t bytes) {
+    return address < target.address + guardedColorBytes(target) && target.address < address + bytes;
+}
+
+bool StoreClaimsMultisampleTargets(std::uint64_t address, std::size_t bytes) {
+    if (bytes == 0 || targetsMutexHeld || !anyGuarded().load(std::memory_order_acquire) || !mayOverlapGuarded(address, bytes)) return false;
+    const auto& attachments = drawAttachments();
+    bool claims = false;
+    TargetsLock lock;
+    std::shared_lock guardLock(guardedMutex());
+    for (const auto& range : guarded()) {
+        if (address >= range.address + range.bytes || range.address >= address + bytes || guardRetires(range, address, bytes)) continue;
+        const auto owner = std::ranges::find_if(targets(), [&](const auto& target) { return target->active == range.active; });
+        if (owner == targets().end() || std::ranges::find(attachments, range.active.get()) != attachments.end() || !overlapsColorPlane((*owner)->target, address, bytes)) return false;
+        claims = true;
+    }
+    return claims;
+}
+
+void ClaimMultisampleTargetsUnderStore(std::uint64_t address, std::size_t bytes) {
+    if (bytes == 0 || !anyGuarded().load(std::memory_order_acquire) || !mayOverlapGuarded(address, bytes)) return;
+    TargetsLock lock;
+    bool claimed = false;
+    for (const auto& owner : targets()) {
+        const auto& target = owner->target;
+        if (!owner->active->load(std::memory_order_acquire) || !owner->use->hostOnly.load(std::memory_order_acquire) || !overlapsColorPlane(target, address, bytes) || owner->use->claimed.exchange(true, std::memory_order_acq_rel)) continue;
+        claimed = true;
+        static std::atomic<int> reports{0};
+        if (reports.fetch_add(1) < 8) std::fprintf(stderr, "[gpu] a shader store to the buffer 0x%llx+0x%zx claims the memory of multisampled color target 0x%llx+0x%llx (%u samples)\n", static_cast<unsigned long long>(address), bytes, static_cast<unsigned long long>(target.address), static_cast<unsigned long long>(guardedColorBytes(target)), target.samples);
     }
     if (claimed) guardStateSerial().fetch_add(1, std::memory_order_acq_rel);
 }

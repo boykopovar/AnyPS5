@@ -3197,7 +3197,13 @@ static void TestSessionState() {
     Require(WKSessionStateCreateFromData(nullptr) == nullptr);
     Require(WKSessionStateCopyData(nullptr) == nullptr);
 
-    const unsigned char raw[] = { 0x12, 0x34, 0x56, 0x78 };
+    const unsigned char damaged[] = { 0x12, 0x34, 0x56, 0x78 };
+    auto* damagedData = WKDataCreate(damaged, sizeof(damaged));
+    Require(WKSessionStateCreateFromData(damagedData) == nullptr);
+    WKRelease(damagedData);
+
+    unsigned char raw[44] = { 0, 0, 0x9E, 0x08 };
+    std::memset(raw + 40, 0xFF, 4);
     auto* d = WKDataCreate(raw, sizeof(raw));
     auto* sessionState = WKSessionStateCreateFromData(d);
     Require(sessionState != nullptr);
@@ -3516,28 +3522,26 @@ static void TestFrame() {
     Require(WKGetTypeID(unreachUrlRef) == WKURLGetTypeID());
     WKRelease(unreachUrlRef);
 
-    Require(WKFrameGetMainResourceData(ref) == nullptr);
     Require(WKFrameGetPage(ref) == nullptr);
-    Require(WKFrameGetWebArchive(ref) == nullptr);
     WKFrameStopLoading(ref);
 
-    auto dummyData = NKWebKit::Make<NKWebKit::Data>(std::vector<std::uint8_t>{1, 2, 3});
-    frame->mainResourceData = std::move(dummyData);
-    auto* mainData = WKFrameGetMainResourceData(ref);
-    Require(mainData != nullptr);
-    Require(WKGetTypeID(mainData) == WKDataGetTypeID());
+    auto* resourceUrl = WKURLCreateWithUTF8CString("https://example.test/a");
+    int emptyAnswers = 0;
+    const WKResultErrorFunction countEmpty = [](const void* result, const void* error, void* context) APS5_VABI {
+        Require(!result && !error);
+        ++*static_cast<int*>(context);
+    };
+    WKFrameGetMainResourceData(ref, countEmpty, &emptyAnswers);
+    WKFrameGetResourceData(ref, resourceUrl, countEmpty, &emptyAnswers);
+    WKFrameGetWebArchive(ref, countEmpty, &emptyAnswers);
+    Require(emptyAnswers == 3);
+    WKFrameGetMainResourceData(ref, nullptr, nullptr);
 
     auto dummyPage = NKWebKit::Make<NKWebKit::ObjectOf<NKWebKit::ObjectType::Page>>();
     frame->page = dummyPage.Get();
     auto* page = WKFrameGetPage(ref);
     Require(page != nullptr);
     Require(WKGetTypeID(page) == WKPageGetTypeID());
-
-    auto dummyArchive = NKWebKit::Make<NKWebKit::Data>(std::vector<std::uint8_t>{4, 5, 6});
-    frame->webArchive = std::move(dummyArchive);
-    auto* archive = WKFrameGetWebArchive(ref);
-    Require(archive != nullptr);
-    Require(WKGetTypeID(archive) == WKDataGetTypeID());
 
     auto checkThrows = [](auto fn) {
         bool threw = false;
@@ -3603,9 +3607,12 @@ static void TestFrame() {
     }
     Require(threwMime);
 
-    checkThrows(WKFrameGetMainResourceData);
+    checkThrows([](const void* missing) { WKFrameGetMainResourceData(missing, nullptr, nullptr); });
+    checkThrows([&](const void* missing) { WKFrameGetResourceData(missing, resourceUrl, nullptr, nullptr); });
+    checkThrows([&](const void* missing) { WKFrameGetResourceData(ref, missing, nullptr, nullptr); });
+    checkThrows([](const void* missing) { WKFrameGetWebArchive(missing, nullptr, nullptr); });
+    WKRelease(resourceUrl);
     checkThrows(WKFrameGetPage);
-    checkThrows(WKFrameGetWebArchive);
     checkThrows(WKFrameStopLoading);
 }
 

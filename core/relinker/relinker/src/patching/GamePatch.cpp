@@ -612,8 +612,7 @@ void CheckOverlaps(const std::string& target, const std::vector<PatchedRange>& p
     for (const auto& site : writers.Trampolines) sites.push_back({site.Offset, site.Length, "Intel trampoline site", {}});
     for (const auto& patch : writers.RelinkPatches) sites.push_back({patch.Offset, patch.Bytes.size(), "relinker patch", {}});
     for (const auto& trap : writers.Traps) sites.push_back({trap.Offset, trap.Length, trap.Writer, {}});
-    for (const auto& site : writers.RedZoneSites) sites.push_back({site.Offset, site.Length, "red-zone frame site", redZoneSuffix});
-    for (const auto& moved : writers.RedZoneDisplacements) sites.push_back({moved.Offset, moved.Bytes.size(), "red-zone moved displacement", redZoneSuffix});
+    for (const auto& site : writers.RedZoneSites) sites.push_back({site.Offset, site.Length, site.InPlace ? "red-zone moved displacement" : "red-zone frame site", redZoneSuffix});
     const auto relaViolation = [&](const std::span<const std::uint8_t> table, const char* name, const PatchedRange& range) {
         for (std::size_t position = 0; position + 24 <= table.size(); position += 24) {
             std::uint64_t relocation = 0;

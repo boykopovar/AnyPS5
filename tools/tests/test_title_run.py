@@ -153,7 +153,7 @@ class TitlesTests(unittest.TestCase):
                 title_run.load_titles(path)
 
     def test_files_refuse_colons_in_every_path_component(self):
-        cases = [{f"{root}/asset.bin:note": {"text": ""}} for root in ("app0", "data", "download0", "_sd")]
+        cases = [{f"{root}/asset.bin:note": {"text": ""}} for root in ("app0", "data", "download0", "_sd", "_sd_mem")]
         cases += [
             {"app0/nested/asset.bin:note:$DATA": {"text": ""}},
             {"app0/nested/C:asset.bin": {"text": ""}},
@@ -2607,6 +2607,36 @@ class PadTests(unittest.TestCase):
                 with self.subTest(root=root, target=target):
                     self.assertEqual(title_run.pad_paths_match(external, target, work), expected)
             self.assertTrue(title_run.pad_paths_match(external, saved))
+
+    def test_replay_reset_recognizes_short_windows_names(self):
+        from pathlib import PureWindowsPath
+
+        short, full = "C:/Users/RUNNER~1", "C:/Users/runneradmin"
+
+        class WindowsPath(PureWindowsPath):
+            def is_symlink(self):
+                return self.resolve() in links
+
+            def readlink(self):
+                return links[self.resolve()]
+
+            def resolve(self):
+                return type(self)(str(self).replace("RUNNER~1", "runneradmin"))
+
+            def samefile(self, other):
+                return self.resolve() == other.resolve()
+
+        work = WindowsPath(full, "work")
+        saved = WindowsPath(short, "saved.txt")
+        links = {work / "record.txt": saved, WindowsPath(full, "external"): WindowsPath(short, "work/record.txt")}
+        for name in ("work", "Work"):
+            record = WindowsPath(short, name, "record.txt")
+            with self.subTest(name=name):
+                self.assertTrue(title_run.pad_paths_match(saved, record))
+                self.assertFalse(title_run.pad_paths_match(saved, record, work))
+                self.assertTrue(title_run.pad_paths_match(work / "record.txt", record, work))
+        self.assertFalse(title_run.pad_paths_match(WindowsPath(short, "external"), saved, work))
+        self.assertFalse(title_run.pad_paths_match(WindowsPath(full, "work~1/other.txt"), work / "other.txt", work))
 
     def test_replay_parent_traversal_follows_the_host(self):
         work = self.work.resolve()

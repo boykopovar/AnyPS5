@@ -128,8 +128,9 @@ private:
 VkImageView MultisampleTargetView(const Context& context, const ColorTarget& target, VkImage* image = nullptr);
 VkImageView MultisampleTargetView(const Context& context, const ColorTarget& target, std::shared_ptr<void>& owner, VkImage* image = nullptr);
 bool RepeatMultisampleTargetView(const Context& context, const ColorTarget& target, const std::shared_ptr<void>& owner, VkImage image, VkImageView view);
-void PrepareMultisampleTargetForDraw_nid_no_patch(const Context& context, const ColorTarget& target);
+void PrepareMultisampleTargetForDraw_nid_no_patch(const Context& context, const ColorTarget& target, bool drawn = true);
 void KeepMultisampleTarget_nid_no_patch(const std::shared_ptr<void>& owner);
+std::shared_ptr<void> ResidentMultisampleOwner(const Context& context, const ColorTarget& target);
 void MaterializeMultisampleTargetClear(const Context& context, const ColorTarget& target);
 VkImageView MultisampleTargetStorageView(const Context& context, const GuestTextureResource& resource, bool uintStorage = false);
 bool MultisampleTargetStorable(const Context& context, const ColorTarget& target);
@@ -163,6 +164,7 @@ public:
     MultisampleStoreClaims& operator=(const MultisampleStoreClaims&) = delete;
     ~MultisampleStoreClaims() { if (!claims.empty()) release(); }
     void Claim(std::uint64_t address, std::uint64_t bytes) { ClaimMultisampleTargetStore(address, bytes, &claims); }
+    bool ClaimOwner(std::shared_ptr<std::atomic<bool>> owner);
     void Commit() { claims.clear(); }
 
 private:
@@ -177,6 +179,8 @@ void RequireNoMultisampleColorTarget(std::uint64_t address, std::size_t bytes, c
 void RetireMultisampleColorTarget(const std::shared_ptr<std::atomic<bool>>& active);
 void RetireMultisampleColorTargetsOnFmaskWrite(std::uint64_t address, std::size_t bytes);
 void ClaimMultisampleColorTargetsUnderFill(std::uint64_t address, std::size_t bytes);
+bool StoreClaimsMultisampleTargets(std::uint64_t address, std::size_t bytes);
+void ClaimMultisampleTargetsUnderStore(std::uint64_t address, std::size_t bytes);
 std::vector<std::pair<std::uint64_t, std::uint64_t>> HostOnlySampleRanges(std::uint64_t address, std::size_t bytes);
 struct RetiredGpuOwners {
     std::size_t color = 0;

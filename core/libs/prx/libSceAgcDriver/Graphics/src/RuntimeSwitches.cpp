@@ -3,7 +3,7 @@
 #include <array>
 #include <atomic>
 #include <cctype>
-#include <cerrno>
+#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -68,6 +68,8 @@ constexpr std::array<const char*, SwitchCount> SwitchNames{
     "APS5_NO_TABLE_COMPARE_SKIP",
     "APS5_NO_JOIN_RETIRES_DIRECT_IMPORTS",
     "APS5_NO_DEPTH_UNIT_READ",
+    "APS5_NO_BINDLESS_DCC_KEEP",
+    "APS5_NO_GPU_SINGLE_KEYS",
 };
 
 struct SwitchValues {
@@ -125,6 +127,8 @@ struct SwitchValues {
             std::getenv("APS5_NO_TABLE_COMPARE_SKIP") != nullptr,
             std::getenv("APS5_NO_JOIN_RETIRES_DIRECT_IMPORTS") != nullptr,
             std::getenv("APS5_NO_DEPTH_UNIT_READ") != nullptr,
+            std::getenv("APS5_NO_BINDLESS_DCC_KEEP") != nullptr,
+            std::getenv("APS5_NO_GPU_SINGLE_KEYS") != nullptr,
         };
         for (std::size_t index = 0; index < SwitchCount; ++index) set[index].store(environment[index], std::memory_order_relaxed);
     }
@@ -146,6 +150,13 @@ double ParseSeconds(std::string_view text, const char* what) {
     char* end = nullptr;
     const double value = std::strtod(copy.c_str(), &end);
     if (copy.empty() || end != copy.c_str() + copy.size() || !std::isfinite(value) || value < 0) throw std::invalid_argument(std::string(what) + ": '" + copy + "' is not a number of seconds");
+    return value;
+}
+
+std::uint64_t ParsePresents(std::string_view text, const char* what) {
+    std::uint64_t value = 0;
+    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
+    if (text.empty() || error != std::errc{} || end != text.data() + text.size()) throw std::invalid_argument(std::string(what) + ": '" + std::string(text) + "' is neither a number of presents nor <n>s");
     return value;
 }
 
@@ -237,8 +248,14 @@ AbSchedule::Config AbSchedule::Parse(std::string_view ab, std::string_view start
     ab = Trim(ab);
     const auto colon = ab.find(':');
     if (colon == std::string_view::npos) throw std::invalid_argument("APS5_AB: expected <seconds>:<switch>[+<switch>...] or <seconds>:<arm>|<arm>[|...], got '" + std::string(ab) + "'");
-    config.phaseSeconds = ParseSeconds(ab.substr(0, colon), "APS5_AB phase length");
-    if (config.phaseSeconds < 1) throw std::invalid_argument("APS5_AB: a phase must last at least 1 s");
+    const auto length = Trim(ab.substr(0, colon));
+    if (length.ends_with('p')) {
+        config.phasePresents = ParsePresents(length.substr(0, length.size() - 1), "APS5_AB phase length");
+        if (config.phasePresents < 2) throw std::invalid_argument("APS5_AB: a phase in presents must last at least 2 presents, since it settles at its second flip at the earliest");
+    } else {
+        config.phaseSeconds = ParseSeconds(length, "APS5_AB phase length");
+        if (config.phaseSeconds < 1) throw std::invalid_argument("APS5_AB: a phase must last at least 1 s");
+    }
     const auto list = Trim(ab.substr(colon + 1));
     if (list.empty()) throw std::invalid_argument("APS5_AB: no switch listed after the phase length");
     if (list.find('|') == std::string_view::npos && list.find('=') == std::string_view::npos) {
@@ -262,16 +279,12 @@ AbSchedule::Config AbSchedule::Parse(std::string_view ab, std::string_view start
         if (start.back() == 's') {
             config.startSeconds = ParseSeconds(start.substr(0, start.size() - 1), "APS5_AB_START");
         } else {
-            const std::string copy(start);
-            char* end = nullptr;
-            errno = 0;
-            const auto value = std::strtoull(copy.c_str(), &end, 10);
-            if (end != copy.c_str() + copy.size() || errno == ERANGE || copy.front() < '0' || copy.front() > '9') throw std::invalid_argument("APS5_AB_START: '" + copy + "' is neither a present index nor <n>s");
-            config.startPresent = value;
+            config.startPresent = ParsePresents(start, "APS5_AB_START");
         }
     }
     if (!Trim(settle).empty()) config.settleSeconds = ParseSeconds(settle, "APS5_AB_SETTLE");
-    if (config.settleSeconds >= config.phaseSeconds) throw std::invalid_argument("APS5_AB_SETTLE must be shorter than the phase");
+    else if (config.phasePresents != 0) config.settleSeconds = 0;
+    if (config.phasePresents == 0 && config.settleSeconds >= config.phaseSeconds) throw std::invalid_argument("APS5_AB_SETTLE must be shorter than the phase");
     return config;
 }
 
@@ -291,12 +304,14 @@ AbSchedule::Step AbSchedule::AtPresent(std::uint64_t present, double seconds) {
         started = true;
         settled = false;
         phase = 0;
+        phaseFirst = present;
         phaseStart = seconds;
         return {Event::Begin, 0, 0};
     }
-    if (seconds - phaseStart >= config.phaseSeconds) {
+    if (config.phasePresents != 0 ? present - phaseFirst >= config.phasePresents : seconds - phaseStart >= config.phaseSeconds) {
         ++phase;
         settled = false;
+        phaseFirst = present;
         phaseStart = seconds;
         return {Event::Begin, phase, ArmOfPhase(phase)};
     }
@@ -375,7 +390,10 @@ std::vector<std::string> AbAtPresent(std::uint64_t present, double seconds) {
             char from[96];
             if (config.startSeconds.has_value()) std::snprintf(from, sizeof(from), "%.1f s after the first present", *config.startSeconds);
             else std::snprintf(from, sizeof(from), "present %llu", static_cast<unsigned long long>(config.startPresent));
-            std::snprintf(text, sizeof(text), "[ab] in-run A/B: phases of %.1f s from %s, settle %.1f s", config.phaseSeconds, from, config.settleSeconds);
+            char length[48];
+            if (config.phasePresents != 0) std::snprintf(length, sizeof(length), "%llu presents", static_cast<unsigned long long>(config.phasePresents));
+            else std::snprintf(length, sizeof(length), "%.1f s", config.phaseSeconds);
+            std::snprintf(text, sizeof(text), "[ab] in-run A/B: phases of %s from %s, settle %.1f s", length, from, config.settleSeconds);
             std::string header = text;
             if (config.rotate) header += ", the arm order rotates by one at every cycle of " + std::to_string(config.arms.size()) + " phases";
             for (std::size_t index = 0; index < config.arms.size(); ++index) header += "; " + config.arms[index].name + ": " + SwitchSettings(state, index);

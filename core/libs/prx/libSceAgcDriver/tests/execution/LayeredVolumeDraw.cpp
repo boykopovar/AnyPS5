@@ -440,10 +440,6 @@ int main(int argc, char** argv) {
             std::puts("skipped, the device has no usable mesh shader support");
             return VulkanTestSkipped;
         }
-        if (meshExecution && target.subgroupSize != 32u && target.subgroupSize != 64u) {
-            std::puts("skipped, mesh execution requires a supported 32- or 64-lane host subgroup layout");
-            return VulkanTestSkipped;
-        }
         std::printf("graphics pipeline libraries: %s\n", device->GraphicsPipelineLibraries() ? "enabled" : "disabled");
         BuildBands();
         const GuestVolume volume((VolumeTarget(nullptr).bytes + 65535u) & ~std::size_t{65535u});

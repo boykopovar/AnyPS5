@@ -44,6 +44,8 @@ struct SpirvTargetOptions {
     bool float32FlushToZero = false;
     bool float32DenormPreserve = false;
     bool fusedExactArithmetic = false;
+    bool fmaFloat16 = false;
+    bool fmaFloat32 = false;
     bool meshBarycentricPixel = false;
     bool meshBarycentricVertex = false;
     std::uint32_t barycentricSmoothLocation = 0xffffffffu;
@@ -57,7 +59,9 @@ struct SpirvTargetOptions {
     std::uint32_t pixelFunctionStorageDwords = 4096u;
     bool deviceScopeLdsMemoryBarriers = false;
     bool ldsLockFences = false;
+    bool laneOrderedLdsAtomics = false;
     bool deviceAtomicWorkgroupMemoryBarriers = false;
+    bool coherentLoopLoadBarriers = false;
     bool meshWindowBuffer = false;
     bool float16WidenNans = false;
     bool float16NarrowNans = false;
@@ -101,6 +105,10 @@ struct NarrowReadFirstLaneUnsupported : std::runtime_error {
 };
 
 struct NarrowWaveExchangeUnsupported : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+struct LaneOrderedLdsAtomicsUnsupported : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 

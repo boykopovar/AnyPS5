@@ -1,5 +1,7 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "ProgramSdkVersion.hpp"
+#include "ResourceErrorForms.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -14,10 +16,15 @@
 #include <sys/mman.h>
 #endif
 
-using NKWebKit::WebCoreAbi::ResourceError;
 using NKWebKit::WebCoreAbi::ResourceErrorType;
 using NKWebKit::WtfAbi::StringImpl;
 using NKWebKit::WtfAbi::URL;
+using ResourceErrorForms::CodeOffset;
+using ResourceErrorForms::DescriptionOffset;
+using ResourceErrorForms::FailingUrlOffset;
+using ResourceErrorForms::Form;
+using ResourceErrorForms::Memory;
+using ResourceErrorForms::TypeOffset;
 
 namespace {
 
@@ -36,7 +43,34 @@ std::string Read(const StringImpl* impl) {
     return std::string(static_cast<const char*>(impl->data), impl->length);
 }
 
-void TestInternalError() {
+StringImpl* Domain(const Memory& error) {
+    return error.Read<StringImpl*>(0);
+}
+
+StringImpl* Description(const Memory& error) {
+    return error.Read<StringImpl*>(DescriptionOffset);
+}
+
+StringImpl* UrlText(const Memory& error) {
+    return error.Read<StringImpl*>(FailingUrlOffset);
+}
+
+void CheckFields(const Memory& error, const Form& form) {
+    Require(Read(Domain(error)) == "WebKitErrorDomain");
+    Require(Read(Description(error)) == "WebKit encountered an internal error");
+    Require(error.Read<int>(CodeOffset) == 300);
+    Require(error.Read<ResourceErrorType>(TypeOffset) == ResourceErrorType::General);
+    Require(error.HasUnsetPlatformFields(form));
+}
+
+void ReleaseTexts(const Memory& error) {
+    NKWebKit::WtfAbi::Release(Domain(error));
+    NKWebKit::WtfAbi::Release(Description(error));
+    NKWebKit::WtfAbi::Release(UrlText(error));
+}
+
+void TestInternalError(const Form& form) {
+    ProgramSdkVersion::Set(form.sdk);
     const char text[] = "https://user@example.com/path?q#f";
     StringImpl urlImpl{0x40000002, static_cast<unsigned>(sizeof(text) - 1), text, 4};
     URL url{};
@@ -50,34 +84,41 @@ void TestInternalError() {
     url.pathEnd = 29;
     url.queryEnd = 31;
 
-    ResourceError first = _ZN7WebCore13internalErrorERKN3WTF3URLE(&url);
-    Require(Read(first.domain) == "WebKitErrorDomain");
-    Require(first.domain->refCount == 2);
-    Require(Read(first.localizedDescription) == "WebKit encountered an internal error");
-    Require(first.errorCode == 300);
-    Require(first.type == ResourceErrorType::General);
-    Require(!first.isSanitized);
-    Require(first.tlsVerificationError == 0 && first.tlsVerificationErrorDescription == nullptr);
-    Require(std::memcmp(&first.failingURL, &url, sizeof(URL)) == 0);
+    Memory first;
+    Require(_ZN7WebCore13internalErrorERKN3WTF3URLE(first.Get(), &url) == first.Get());
+    CheckFields(first, form);
+    Require(Domain(first)->refCount == 2);
+    const URL failingUrl = first.Read<URL>(FailingUrlOffset);
+    Require(std::memcmp(&failingUrl, &url, sizeof(URL)) == 0);
     Require(urlImpl.refCount == 0x40000004);
 
-    unsigned char bytes[sizeof(ResourceError)];
-    std::memcpy(bytes, &first, sizeof(first));
-    Require(bytes[56] == 0x2C && bytes[57] == 0x01 && bytes[58] == 0 && bytes[59] == 0);
-    Require(bytes[60] == 1 && bytes[61] == 0 && bytes[62] == 0 && bytes[63] == 0);
+    Memory copy;
+    _ZNK7WebCore17ResourceErrorBase12isolatedCopyEv(copy.Get(), first.Get());
+    CheckFields(copy, form);
+    Require(Domain(copy) != Domain(first) && UrlText(copy) != &urlImpl && Read(UrlText(copy)) == text);
 
-    ResourceError second = _ZN7WebCore13internalErrorERKN3WTF3URLE(&url);
-    Require(second.domain != first.domain);
+    Memory second;
+    _ZN7WebCore13internalErrorERKN3WTF3URLE(second.Get(), &url);
+    Require(Domain(second) != Domain(first));
     Require(urlImpl.refCount == 0x40000006);
 
     URL null{};
-    ResourceError withoutURL = _ZN7WebCore13internalErrorERKN3WTF3URLE(&null);
-    Require(withoutURL.failingURL.impl == nullptr);
-    Require(Read(withoutURL.domain) == "WebKitErrorDomain" && withoutURL.errorCode == 300);
+    Memory withoutURL;
+    _ZN7WebCore13internalErrorERKN3WTF3URLE(withoutURL.Get(), &null);
+    Require(withoutURL.IsZero({FailingUrlOffset, sizeof(URL)}));
+    CheckFields(withoutURL, form);
 
+    Memory unused;
     bool threw = false;
     try {
-        _ZN7WebCore13internalErrorERKN3WTF3URLE(nullptr);
+        _ZN7WebCore13internalErrorERKN3WTF3URLE(unused.Get(), nullptr);
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    Require(threw);
+    threw = false;
+    try {
+        _ZN7WebCore13internalErrorERKN3WTF3URLE(nullptr, &url);
     } catch (const std::invalid_argument&) {
         threw = true;
     }
@@ -91,7 +132,7 @@ void TestInternalError() {
         threw = false;
         int savedErrno = errno;
         try {
-            _ZN7WebCore13internalErrorERKN3WTF3URLE(bad);
+            _ZN7WebCore13internalErrorERKN3WTF3URLE(unused.Get(), bad);
         } catch (const std::invalid_argument&) {
             threw = true;
         }
@@ -105,7 +146,7 @@ void TestInternalError() {
     badImplGuest.impl = reinterpret_cast<StringImpl*>(std::uintptr_t{0x10});
     threw = false;
     try {
-        _ZN7WebCore13internalErrorERKN3WTF3URLE(&badImplGuest);
+        _ZN7WebCore13internalErrorERKN3WTF3URLE(unused.Get(), &badImplGuest);
     } catch (const std::invalid_argument&) {
         threw = true;
     }
@@ -135,7 +176,7 @@ void TestInternalError() {
     readOnlyImplGuest.impl = static_cast<StringImpl*>(readOnlyPage);
     threw = false;
     try {
-        _ZN7WebCore13internalErrorERKN3WTF3URLE(&readOnlyImplGuest);
+        _ZN7WebCore13internalErrorERKN3WTF3URLE(unused.Get(), &readOnlyImplGuest);
     } catch (const std::invalid_argument&) {
         threw = true;
     }
@@ -150,17 +191,13 @@ void TestInternalError() {
     Require(munmap(readOnlyPage, 4096) == 0);
 #endif
 
-    for (ResourceError* error : {&first, &second, &withoutURL}) {
-        NKWebKit::WtfAbi::Release(error->domain);
-        NKWebKit::WtfAbi::Release(error->localizedDescription);
-        NKWebKit::WtfAbi::Release(error->failingURL.impl);
-    }
+    for (const auto* error : {&first, &copy, &second, &withoutURL}) ReleaseTexts(*error);
     Require(urlImpl.refCount == 0x40000002);
 }
 
 }
 
 int main() {
-    TestInternalError();
+    for (const auto& form : ResourceErrorForms::Forms) TestInternalError(form);
     return 0;
 }

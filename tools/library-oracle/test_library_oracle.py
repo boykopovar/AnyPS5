@@ -307,6 +307,9 @@ class KnownTests(unittest.TestCase):
                  ("ret=*", " ret console=0x693020 anyps5=0x7f00", True),
                  ("ret=*", " ret console=0x693020 anyps5=0x7f00 a0 console=01 anyps5=00", False),
                  ("ret=*", " a0 console=01 anyps5=00", False),
+                 ("errno=0", " errno console=22 anyps5=0", True),
+                 ("errno=0", " errno console=22 anyps5=2", False),
+                 ("ret=*", " ret console=0x693020 anyps5=0x7f00 errno console=22 anyps5=0", False),
                  ("", " ret console=0x0 anyps5=0x16", False))
         for values, difference, accepted in cases:
             with self.subTest(values=values, difference=difference):

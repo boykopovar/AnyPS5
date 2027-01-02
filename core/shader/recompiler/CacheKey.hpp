@@ -169,6 +169,7 @@ private:
         if (tessellation == nullptr) return;
         for (const auto value : {tessellation->inputControlPoints, tessellation->outputControlPoints, tessellation->domain, tessellation->partitioning, tessellation->outputTopology}) append(key, value);
         if (request.shader.stage != ShaderStage::TessellationEvaluation) append(key, tessellation->mergedHull);
+        append(key, tessellation->onChip);
         if (request.shader.stage == ShaderStage::Local) return;
         append(key, tessellation->patchesPerGroup);
         append(key, tessellation->primitiveGroupSize);
@@ -419,11 +420,15 @@ private:
         append(key, value.float32DenormPreserve);
         append(key, value.exactRobustLoads);
         append(key, value.fusedExactArithmetic);
+        append(key, value.fmaFloat16);
+        append(key, value.fmaFloat32);
         append(key, value.largePixelFunctionLdsBuffer);
         append(key, value.pixelFunctionStorageDwords);
         append(key, value.deviceScopeLdsMemoryBarriers);
         append(key, value.ldsLockFences);
+        append(key, value.laneOrderedLdsAtomics);
         append(key, value.deviceAtomicWorkgroupMemoryBarriers);
+        append(key, value.coherentLoopLoadBarriers);
         append(key, value.meshWindowBuffer);
         append(key, value.hostInterpolationFirst);
         append(key, value.shaderImageMinLod);

@@ -15,7 +15,8 @@ import zlib
 from io import BufferedReader, StringIO, TextIOWrapper
 from pathlib import Path
 
-from performance_compare import CONTEXT, OPTIONAL_INTEGERS, OPTIONAL_STRINGS, unique_json_object
+from performance_compare import (CONTEXT, OPTIONAL_INTEGERS, OPTIONAL_STRINGS, unbound_counts,
+                                 unique_json_object, validate_trace_drops)
 
 DESCRIPTION = """Digest of an APS5_TRACE_FRAMES / APS5_TRACE_SECONDS capture (aps5-trace-*.json.gz) for an issue or a
 pull request: the summary line, the slowest frames with their largest slices, the busy and wait time of each
@@ -859,8 +860,10 @@ def validate_interval(record):
     gpu_write_waits_per_present(record)
     validate_cpu(record)
     validate_transfer_bytes(record)
-    if "trace_dropped" in record and type(record["trace_dropped"]) is not bool:
-        raise ValueError("trace_dropped must be a boolean")
+    if "trace_dropped" in record:
+        validate_trace_drops(record)
+        if not record["trace_dropped"] and unbound_counts(record):
+            raise ValueError("unbound counts disagree with trace_dropped")
     for field in INTERVAL_IDENTITY_STRINGS:
         if field in record and not isinstance(record[field], str):
             raise ValueError(f"{field} must be a string")
@@ -1130,13 +1133,17 @@ def batch_delays(trace, frames, top):
     duplicates = set()
     starts = [frame[1] for frame in frames]
     for tid, ts, duration, name, batch in trace.batched:
-        if trace.name(tid) != "gpu":
-            if batch not in recorded or ts + duration > recorded[batch][0]:
-                recorded[batch] = (ts + duration, tid, name, ts)
-        elif name == "batch":
+        gpu = trace.name(tid) == "gpu"
+        if gpu and name != "batch":
+            continue
+        finish = float(decimal.Decimal(str(ts)) + decimal.Decimal(str(duration)))
+        if not gpu:
+            if batch not in recorded or finish > recorded[batch][0]:
+                recorded[batch] = (finish, tid, name, ts)
+        else:
             if batch in batches:
                 duplicates.add(batch)
-            batches[batch] = (ts, ts + duration)
+            batches[batch] = (ts, finish)
     gaps = []
     negative = []
     unmatched = 0

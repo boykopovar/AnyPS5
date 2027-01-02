@@ -103,26 +103,51 @@ std::string AddressOf(const void* urlRef, const char* function) {
     return url ? url->text : std::string();
 }
 
-std::vector<std::uint8_t> CodeUnitsOf(const void* stringRef, const char* function) {
-    const auto text = StringOf(stringRef, function).value_or(std::u16string());
+struct EncodedText {
     std::vector<std::uint8_t> data;
-    data.reserve(text.size() * 2);
+    const char16_t* encoding;
+};
+
+EncodedText EncodedTextOf(const void* stringRef, const char* function) {
+    const auto string = StringOf(stringRef, function);
+    const auto text = string.value_or(std::u16string());
+    const bool isWide = !string || std::ranges::any_of(text, [](char16_t unit) { return unit >= 0x80; });
+    std::vector<std::uint8_t> data;
+    data.reserve(isWide ? text.size() * 2 : text.size());
     for (const auto unit : text) {
         data.push_back(static_cast<std::uint8_t>(unit));
-        data.push_back(static_cast<std::uint8_t>(unit >> 8));
+        if (isWide) data.push_back(static_cast<std::uint8_t>(unit >> 8));
     }
-    return data;
+    return {std::move(data), isWide ? u"utf-16" : u"latin1"};
 }
 
 void LoadString(const void* pageRef, const void* stringRef, const char* mimeType, std::string baseURL, const char* function) {
     auto& loader = NKWebKit::PageLoader::OfMutable(pageRef, function);
-    loader.LoadData(CodeUnitsOf(stringRef, function), mimeType, u"utf-16", std::move(baseURL), function);
+    const auto text = EncodedTextOf(stringRef, function);
+    loader.LoadData(text.data, mimeType, text.encoding, std::move(baseURL), function);
 }
 
 void LoadAlternateString(const void* pageRef, const void* stringRef, const void* baseURLRef, const void* unreachableURLRef, const char* function) {
     auto& loader = NKWebKit::PageLoader::OfMutable(pageRef, function);
     const auto unreachableURL = unreachableURLRef ? std::optional(AddressOf(unreachableURLRef, function)) : std::nullopt;
-    loader.LoadAlternateHTML(CodeUnitsOf(stringRef, function), u"utf-16", AddressOf(baseURLRef, function), unreachableURL, function);
+    const auto text = EncodedTextOf(stringRef, function);
+    loader.LoadAlternateHTML(text.data, text.encoding, AddressOf(baseURLRef, function), unreachableURL, function);
+}
+
+void LoadURL(const void* pageRef, const void* urlRef, NKWebKit::ExternalAddresses externalAddresses, const char* function) {
+    auto& loader = NKWebKit::PageLoader::OfMutable(pageRef, function);
+    loader.LoadURL(AddressOf(urlRef, function), externalAddresses, function);
+}
+
+void LoadURLRequest(const void* pageRef, const void* urlRequestRef, NKWebKit::ExternalAddresses externalAddresses, const char* function) {
+    auto& loader = NKWebKit::PageLoader::OfMutable(pageRef, function);
+    loader.LoadURL(AddressOf(NKWebKit::Cast<NKWebKit::URLRequest>(urlRequestRef, function)->url.Get(), function), externalAddresses, function);
+}
+
+void LoadFile(const void* pageRef, const void* fileURLRef, const void* resourceDirectoryURLRef, const char* function) {
+    auto& loader = NKWebKit::PageLoader::OfMutable(pageRef, function);
+    const auto resourceDirectory = resourceDirectoryURLRef ? std::optional(AddressOf(resourceDirectoryURLRef, function)) : std::nullopt;
+    loader.LoadFile(AddressOf(fileURLRef, function), resourceDirectory, function);
 }
 
 void LoadData(const void* pageRef, const void* dataRef, const void* mimeTypeRef, const void* encodingRef, const void* baseURLRef, const char* function) {
@@ -250,6 +275,34 @@ void APS5_VABI WKPageLoadData(const void* pageRef, const void* dataRef, const vo
 
 void APS5_VABI WKPageLoadDataWithUserData(const void* pageRef, const void* dataRef, const void* mimeTypeRef, const void* encodingRef, const void* baseURLRef, const void*) {
     LoadData(pageRef, dataRef, mimeTypeRef, encodingRef, baseURLRef, __func__);
+}
+
+void APS5_VABI WKPageLoadURL(const void* pageRef, const void* urlRef) {
+    LoadURL(pageRef, urlRef, NKWebKit::ExternalAddresses::OnlyOtherSchemes, __func__);
+}
+
+void APS5_VABI WKPageLoadURLWithUserData(const void* pageRef, const void* urlRef, const void*) {
+    LoadURL(pageRef, urlRef, NKWebKit::ExternalAddresses::NotAllowed, __func__);
+}
+
+void APS5_VABI WKPageLoadURLWithShouldOpenExternalURLsPolicy(const void* pageRef, const void* urlRef, bool shouldOpenExternalURLs) {
+    LoadURL(pageRef, urlRef, shouldOpenExternalURLs ? NKWebKit::ExternalAddresses::Allowed : NKWebKit::ExternalAddresses::NotAllowed, __func__);
+}
+
+void APS5_VABI WKPageLoadURLRequest(const void* pageRef, const void* urlRequestRef) {
+    LoadURLRequest(pageRef, urlRequestRef, NKWebKit::ExternalAddresses::OnlyOtherSchemes, __func__);
+}
+
+void APS5_VABI WKPageLoadURLRequestWithUserData(const void* pageRef, const void* urlRequestRef, const void*) {
+    LoadURLRequest(pageRef, urlRequestRef, NKWebKit::ExternalAddresses::NotAllowed, __func__);
+}
+
+void APS5_VABI WKPageLoadFile(const void* pageRef, const void* fileURLRef, const void* resourceDirectoryURLRef) {
+    LoadFile(pageRef, fileURLRef, resourceDirectoryURLRef, __func__);
+}
+
+void APS5_VABI WKPageLoadFileWithUserData(const void* pageRef, const void* fileURLRef, const void* resourceDirectoryURLRef, const void*) {
+    LoadFile(pageRef, fileURLRef, resourceDirectoryURLRef, __func__);
 }
 
 void APS5_VABI WKPageLoadHTMLString(const void* pageRef, const void* htmlStringRef, const void* baseURLRef) {

@@ -238,8 +238,7 @@ void Require(bool condition) {
 }
 
 bool Failed(const std::int32_t* status) {
-    Require(status != nullptr);
-    return *status > 0;
+    return Load<std::int32_t>(status) > 0;
 }
 
 template <typename TFunction>
@@ -907,7 +906,7 @@ void SortElements(const Builder& builder, std::int32_t* status) {
     Require(GuestCopyOut_nid_no_patch(builder.elements, elements.data(), elements.size() * sizeof(Element)));
     for (std::size_t i = 1; i < elements.size(); ++i) {
         if (View(text, elements[i - 1].stringOffset) == View(text, elements[i].stringOffset)) {
-            *status = IllegalArgument;
+            Store(status, IllegalArgument);
             return;
         }
     }
@@ -955,9 +954,9 @@ void APS5_VABI _ZN6icu_6817StringTrieBuilder20createCompactBuilderEiR10UErrorCod
     if (Failed(status)) return;
     UHashtable* nodes = uhash_openSize_nid_postfix(&HashCallback, &EqualCallback, nullptr, sizeGuess, status);
     StoreAt(self, offsetof(Base, nodes), nodes);
-    if (*status > 0) return;
+    if (Failed(status)) return;
     if (!nodes) {
-        *status = MemoryAllocationError;
+        Store(status, MemoryAllocationError);
     } else {
         uhash_setKeyDeleter_nid_postfix(nodes, &uprv_deleteUObject_nid_postfix);
     }
@@ -1132,11 +1131,11 @@ void* APS5_VABI _ZN6icu_6817StringTrieBuilder17makeBranchSubNodeEiiiiR10UErrorCo
         start = i;
         length = length - length / 2;
     }
-    if (*status > 0) return nullptr;
+    if (Failed(status)) return nullptr;
     ListBranchNode list{{ListBranchTable().slots, 0x444444, 0}, 0, {}, 0, {}, {}};
     void* listNode = New(list);
     if (!listNode) {
-        *status = MemoryAllocationError;
+        Store(status, MemoryAllocationError);
         return nullptr;
     }
     const auto add = [&list, listNode](std::int32_t unit, void* node, std::int32_t value) {
@@ -1184,7 +1183,7 @@ void* APS5_VABI _ZN6icu_6817StringTrieBuilder12registerNodeEPNS0_4NodeER10UError
         return nullptr;
     }
     if (!newNode) {
-        *status = MemoryAllocationError;
+        Store(status, MemoryAllocationError);
         return nullptr;
     }
     UHashtable* nodes = Nodes(self);
@@ -1193,7 +1192,7 @@ void* APS5_VABI _ZN6icu_6817StringTrieBuilder12registerNodeEPNS0_4NodeER10UError
         return old->key.pointer;
     }
     uhash_puti_nid_postfix(nodes, newNode, 1, status);
-    if (*status > 0) return AddFailed(nodes, newNode);
+    if (Failed(status)) return AddFailed(nodes, newNode);
     return newNode;
 }
 
@@ -1204,11 +1203,11 @@ void* APS5_VABI _ZN6icu_6817StringTrieBuilder18registerFinalValueEiR10UErrorCode
     if (const UHashElement* old = uhash_find_nid_postfix(nodes, &key)) return old->key.pointer;
     void* newNode = New(key);
     if (!newNode) {
-        *status = MemoryAllocationError;
+        Store(status, MemoryAllocationError);
         return nullptr;
     }
     uhash_puti_nid_postfix(nodes, newNode, 1, status);
-    if (*status > 0) return AddFailed(nodes, newNode);
+    if (Failed(status)) return AddFailed(nodes, newNode);
     return newNode;
 }
 
@@ -1246,7 +1245,7 @@ void* APS5_VABI _ZN6icu_6817UCharsTrieBuilder3addERKNS_13UnicodeStringEiR10UErro
     if (Failed(status)) return self;
     auto builder = Load<Builder>(self);
     if (builder.output.length > 0) {
-        *status = NoWritePermission;
+        Store(status, NoWritePermission);
         return self;
     }
     const std::vector<char16_t> text = ReadText(string);
@@ -1256,7 +1255,7 @@ void* APS5_VABI _ZN6icu_6817UCharsTrieBuilder3addERKNS_13UnicodeStringEiR10UErro
                                 ? static_cast<Element*>(uprv_malloc_nid_postfix(static_cast<std::size_t>(newCapacity) * sizeof(Element)))
                                 : nullptr;
         if (!newElements) {
-            *status = MemoryAllocationError;
+            Store(status, MemoryAllocationError);
             return self;
         }
         if (builder.elementsLength > 0) {
@@ -1269,16 +1268,18 @@ void* APS5_VABI _ZN6icu_6817UCharsTrieBuilder3addERKNS_13UnicodeStringEiR10UErro
         builder.elementsCapacity = static_cast<std::int32_t>(newCapacity);
     }
     Element* element = builder.elements + builder.elementsLength++;
+    std::int32_t error = 0;
     if (text.size() > 0xffff) {
-        *status = IndexOutOfBounds;
+        error = IndexOutOfBounds;
     } else {
         Store(element, Element{Length(builder.strings), value});
         const auto length = static_cast<char16_t>(text.size());
         Append(builder.strings, &length, 1);
         Append(builder.strings, text.data(), static_cast<std::int32_t>(text.size()));
-        if (Flags(builder.strings) & IsBogus) *status = MemoryAllocationError;
+        if (Flags(builder.strings) & IsBogus) error = MemoryAllocationError;
     }
     Store(self, builder);
+    if (error != 0) Store(status, error);
     return self;
 }
 
@@ -1290,15 +1291,15 @@ void APS5_VABI _ZN6icu_6817UCharsTrieBuilder11buildUCharsE22UStringTrieBuildOpti
     if (output.uchars && output.length > 0) return;
     if (output.length == 0) {
         if (builder.elementsLength == 0) {
-            *status = IndexOutOfBounds;
+            Store(status, IndexOutOfBounds);
             return;
         }
         if (Flags(builder.strings) & IsBogus) {
-            *status = MemoryAllocationError;
+            Store(status, MemoryAllocationError);
             return;
         }
         SortElements(builder, status);
-        if (*status > 0) return;
+        if (Failed(status)) return;
     }
     output.length = 0;
     const std::int32_t capacity = std::max(Length(builder.strings), 1024);
@@ -1306,26 +1307,26 @@ void APS5_VABI _ZN6icu_6817UCharsTrieBuilder11buildUCharsE22UStringTrieBuildOpti
         uprv_free_nid_postfix(output.uchars);
         output.uchars = static_cast<char16_t*>(uprv_malloc_nid_postfix(static_cast<std::size_t>(capacity) * sizeof(char16_t)));
         if (!output.uchars) {
-            *status = MemoryAllocationError;
             output.capacity = 0;
             StoreOutput(self, output);
+            Store(status, MemoryAllocationError);
             return;
         }
         output.capacity = capacity;
     }
     StoreOutput(self, output);
     _ZN6icu_6817StringTrieBuilder5buildE22UStringTrieBuildOptioniR10UErrorCode_nid_postfix(self, buildOption, builder.elementsLength, status);
-    if (!LoadOutput(self).uchars) *status = MemoryAllocationError;
+    if (!LoadOutput(self).uchars) Store(status, MemoryAllocationError);
 }
 
 void* APS5_VABI _ZN6icu_6817UCharsTrieBuilder5buildE22UStringTrieBuildOptionR10UErrorCode_nid_postfix(void* self, std::int32_t buildOption,
                                                                                                      std::int32_t* status) {
     _ZN6icu_6817UCharsTrieBuilder11buildUCharsE22UStringTrieBuildOptionR10UErrorCode_nid_postfix(self, buildOption, status);
-    if (*status > 0) return nullptr;
+    if (Failed(status)) return nullptr;
     Output output = LoadOutput(self);
     void* trie = uprv_malloc_nid_postfix(sizeof(Trie));
     if (!trie) {
-        *status = MemoryAllocationError;
+        Store(status, MemoryAllocationError);
         return nullptr;
     }
     const char16_t* start = output.uchars + (output.capacity - output.length);
