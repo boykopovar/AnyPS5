@@ -644,7 +644,19 @@ A missing or malformed `trophyNN.ucp` or `udsNN.ucp` turns off only what it prov
 
 ### PlayGo dumps without metadata
 
-When a dump has neither `sce_sys/playgo-chunk.dat` nor `sce_sys/playgo-scenario.json`, AnyPS5 cannot tell which nonzero PlayGo chunk IDs exist. By default, when `sce_sys` holds no `playgo-` file at all, chunk IDs 0 to 999 answer as installed (`LOCAL_FAST`) and IDs from 1000 up return `SCE_PLAYGO_ERROR_BAD_CHUNK_ID`; the bound of 1000 comes from title runs, not from a console. Set `APS5_PLAYGO_UNLISTED_CHUNKS` to choose another answer for that dump:
+If a title skips content or keeps looking for more chunks, check which PlayGo files the dump contains before setting `APS5_PLAYGO_UNLISTED_CHUNKS`.
+
+AnyPS5 first reads `playgo-chunkdefs.xml` at the root of `app0/` or `app0.zar` (loose file first), then falls back to `sce_sys/playgo-chunk.dat`. If either supplies a chunk list, the setting has no effect.
+
+If neither file supplies a list, the answer depends on what remains in `sce_sys/`.
+
+| Files | Unset or empty | With `installed` or `absent` |
+|-------|----------------|------------------------------|
+| No `playgo-*` files | IDs 0 to 999 are listed as installed. Higher IDs return `SCE_PLAYGO_ERROR_BAD_CHUNK_ID`. | Only chunk 0 is listed. The setting answers queries for every other ID. |
+| `playgo-scenario.json` | IDs 0 to 999 are listed as installed. Asking for a higher ID stops the app with an error. | IDs 0 to 999 stay on the list. The setting answers queries for higher IDs. |
+| Other `playgo-*` files only, such as `playgo-ficm.dat` or `playgo-hash-table.dat` | `scePlayGoGetLocus` stops the app with an error naming the file. | The same error occurs. Supply an explicit list of installed IDs. |
+
+If the title builds its list from `scePlayGoGetChunkId`, use an explicit list to change which IDs it sees. For example, `APS5_PLAYGO_UNLISTED_CHUNKS=1,1000` lists only chunks 0, 1 and 1000 in all three cases. Chunk 0 is always included. Use decimal IDs from 0 to 65535.
 
 | Value | Answer for an unlisted chunk ID | Observed title that needs it |
 |-------|---------------------------------|------------------------------|
@@ -652,9 +664,7 @@ When a dump has neither `sce_sys/playgo-chunk.dat` nor `sce_sys/playgo-scenario.
 | `absent` | Return `SCE_PLAYGO_ERROR_BAD_CHUNK_ID`. | Sifu (PPSA03001), Demon Slayer: Kimetsu no Yaiba - The Hinokami Chronicles (PPSA03490) and Guilty Gear -Strive- (PPSA02257) use this result to end their chunk-ID search. With `installed`, PPSA03490 keeps asking about higher chunk IDs forever, so its chunk list grows until startup fails with a `Ran out of memory allocating 5565054976 bytes` error. PPSA02257 fails the same way after about 245 million `scePlayGoGetLocus` calls in 30 seconds. |
 | A comma-separated list of IDs, e.g. `0,1` | Report those IDs as installed (`LOCAL_FAST`) and every other unlisted ID as absent (`SCE_PLAYGO_ERROR_BAD_CHUNK_ID`). | The Medium (PPSA03718) needs chunks 0 and 1; with `installed` it asks about every ID and UE4 runs out of memory. |
 
-An explicit list also works when a dump has only scenario, FICM or hash-table metadata. A valid `playgo-chunk.dat` or `playgo-chunkdefs.xml` takes precedence over the list. With only `sce_sys/playgo-scenario.json` and no explicit list, IDs 0 to 999 are listed. For IDs from 1000 up, `installed` reports the chunk as installed and `absent` returns `SCE_PLAYGO_ERROR_BAD_CHUNK_ID`. An unset or empty value stops with an error for those chunks.
-
-A list holds decimal chunk IDs from 0 to 65535 and is added to chunk 0. Other values stop with an error when used. If `playgo-chunkdefs.xml` at the root of `app0/` or `app0.zar` supplies the chunk list, the variable has no effect. A loose copy takes precedence over the archived copy. A readable `sce_sys/playgo-chunk.dat` also supplies the list. These title-specific results come from emulator runs and have not been verified against a console.
+Other values stop the app with an error when used. The default range of 0 to 999 comes from title runs. Neither that range nor the title results above have been verified on a console.
 
 ### Screenshots
 

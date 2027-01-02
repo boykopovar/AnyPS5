@@ -990,7 +990,7 @@ The code reads environment names through `getenv`, `IsEnvironmentSet`, `kibSetti
 
 | Name | Kind | Source | Default | Description |
 |------|------|--------|---------|-------------|
-| `APS5_PLAYGO_UNLISTED_CHUNKS` | string | `core/libs/prx/libScePlayGo/Export.cpp` |  | answer for a chunk ID the playgo manifest does not list: installed, absent, or a comma-separated list of installed chunk ids; unset throws instead of answering |
+| `APS5_PLAYGO_UNLISTED_CHUNKS` | string | `core/libs/prx/libScePlayGo/Export.cpp` | unset | Without a chunk table or XML definitions, set `installed`, `absent` or a comma-separated list of installed IDs. With no PlayGo files, the default lists IDs 0 to 999 as installed and rejects higher IDs. See [defaults by dump layout](../user/USAGE.md#playgo-dumps-without-metadata). |
 
 ### libSceSaveData.native
 
