@@ -30,7 +30,14 @@ def number_text(value):
     return str(value) if is_finite_number(value) else "unknown"
 
 
+def display_count(value):
+    if type(value) is float and value.is_integer() and 0 <= value <= MAX_REPORT_COUNT:
+        return int(value)
+    return value if type(value) is int and value >= 0 else None
+
+
 def count_text(value, noun):
+    value = display_count(value)
     return f"{number_text(value)} {noun}{'' if value == 1 else 's'}"
 
 
@@ -41,15 +48,28 @@ def diagnostic_entries(report, section, key):
     return entries
 
 
+def counted_entries(report, section, key, counter):
+    entries = diagnostic_entries(report, section, key)
+    return [item if display_count(item.get(counter)) else {**item, counter: None} for item in entries]
+
+
 def total_count(items, key):
     counts = [item.get(key, 0) for item in items if isinstance(item, dict)]
-    if any(not is_finite_number(count) for count in counts):
+    if all(type(count) is int and count >= 0 for count in counts):
+        return sum(counts)
+    counts = [display_count(count) for count in counts]
+    if any(count is None or count > MAX_REPORT_COUNT for count in counts):
         return None
-    try:
-        total = sum(counts)
-    except OverflowError:
-        return None
-    return total if is_finite_number(total) else None
+    return sum(counts)
+
+
+def diagnostic_summary(items, key, unit, noun, omitted):
+    if display_count(omitted):
+        if not items:
+            return "no entries retained"
+        noun = f"retained {noun}"
+    total = total_count(items, key)
+    return f"{count_text(total, unit)} across {count_text(len(items), noun)}"
 
 
 def validate_recipe(recipe):
@@ -188,18 +208,18 @@ def render(report, recipe=None):
     lines.append(f"Result: {result}")
     lines.append(f"Progress: {text(run.get('stage'))} after {number_text(run.get('seconds'))} seconds")
 
-    frames = run.get("framesPresented")
     if coverage.get("milestones"):
-        frames_valid = type(frames) is int and frames >= 0
-        frame_summary = count_text(frames, "frame") if frames_valid else "unknown frame count"
+        frames = display_count(run.get("framesPresented"))
+        frame_summary = count_text(frames, "frame") if frames is not None else "unknown frame count"
+        has_intervals = frames is not None and frames > 1
         fps = run.get("averageFps")
-        if frames_valid and frames > 1 and is_finite_number(fps) and fps >= 0:
+        if has_intervals and is_finite_number(fps) and fps >= 0:
             fps_text = f"{fps}.00" if type(fps) is int else f"{fps:.2f}"
             frame_summary += f", {fps_text} average FPS"
-        elif frames_valid and frames > 1:
+        elif has_intervals:
             frame_summary += ", average FPS unavailable"
         lines.append(f"Rendering: {frame_summary}")
-        frame_times = render_frame_times(run)
+        frame_times = render_frame_times(run) if has_intervals else None
         if frame_times:
             lines.append(f"Frame times: {frame_times}")
     else:
@@ -230,9 +250,12 @@ def render(report, recipe=None):
     lines.append(f"Stop: {stop_summary}")
 
     if coverage.get("missing"):
-        functions = diagnostic_entries(report, "missing", "functions")
-        calls = total_count(functions, "calls")
-        lines.append(f"Missing functions: {count_text(calls, 'call')} across {count_text(len(functions), 'function')}")
+        functions = counted_entries(report, "missing", "functions", "calls")
+        if "functions" in report["missing"]:
+            summary = diagnostic_summary(functions, "calls", "call", "function", truncated.get("functions"))
+            lines.append(f"Missing functions: {summary}")
+        else:
+            lines.append("Missing functions: unavailable")
         for item in functions[:DIAGNOSTIC_PREVIEW_LIMIT]:
             library = text(item.get("library"))
             lines.append(f"  - {library}::{text(item.get('name'))} ({count_text(item.get('calls', 0), 'call')})")
@@ -245,13 +268,17 @@ def render(report, recipe=None):
         lines.append("Missing functions: not collected")
 
     if coverage.get("shaders"):
-        lines.append(f"Shaders: {number_text(shaders.get('compiled', 0))} compiled, {count_text(shaders.get('failed', 0), 'failure')}")
+        compiled = display_count(shaders.get("compiled"))
+        lines.append(f"Shaders: {number_text(compiled)} compiled, {count_text(shaders.get('failed'), 'failure')}")
     else:
         lines.append("Shaders: compilation data was not collected")
     if coverage.get("unsupported"):
-        unsupported = diagnostic_entries(report, "shaders", "unsupported")
-        total = total_count(unsupported, "count")
-        lines.append(f"Unsupported shader instructions: {count_text(total, 'occurrence')} across {count_text(len(unsupported), 'instruction')}")
+        unsupported = counted_entries(report, "shaders", "unsupported", "count")
+        if "unsupported" in shaders:
+            summary = diagnostic_summary(unsupported, "count", "occurrence", "instruction", truncated.get("unsupported"))
+            lines.append(f"Unsupported shader instructions: {summary}")
+        else:
+            lines.append("Unsupported shader instructions: unavailable")
         for item in unsupported[:DIAGNOSTIC_PREVIEW_LIMIT]:
             opcode_value = item.get("opcodeValue")
             instruction = item.get("opcode") or (opcode_value if opcode_value is not None else "unknown instruction")
@@ -265,10 +292,16 @@ def render(report, recipe=None):
         lines.append("Unsupported shader instructions: not collected")
 
     if "graphics" in report:
-        warnings = diagnostic_entries(report, "graphics", "warnings")
-        lines.append(f"Graphics warnings: {count_text(len(warnings), 'kind') if warnings else 'none'}")
+        warnings = counted_entries(report, "graphics", "warnings", "count")
+        identifiers = [item.get("id") for item in warnings]
+        kinds = len(set(identifiers)) if all(isinstance(name, str) and name for name in identifiers) else None
+        lines.append(f"Graphics warnings: {count_text(kinds, 'kind') if warnings else 'none'}")
         for item in warnings:
-            lines.append(f"  - {text(item.get('id'))} ({count_text(item.get('count', 0), 'time')}, first after {number_text(item.get('firstSeconds'))} seconds)")
+            first = item.get("firstSeconds")
+            if not is_finite_number(first) or first < 0:
+                first = None
+            elapsed = "1 second" if first == 1 else f"{number_text(first)} seconds"
+            lines.append(f"  - {text(item.get('id'))} ({count_text(item['count'], 'time')}, first after {elapsed})")
 
     if recipe is not None:
         lines.extend(render_recipe(recipe, run.get("id")))
@@ -276,7 +309,7 @@ def render(report, recipe=None):
         lines.append("Warning: recovered report; the run ended without writing its normal report")
     if run.get("incomplete"):
         lines.append("Warning: one or more observations were dropped")
-    if any(value for value in truncated.values() if isinstance(value, int) and not isinstance(value, bool)):
+    if any(display_count(value) for value in truncated.values()):
         lines.append("Warning: one or more diagnostic lists were truncated")
     lines.append("This summary uses only the fields present in the local run report; it does not upload data.")
     return "\n".join(lines)

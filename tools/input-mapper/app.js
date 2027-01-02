@@ -63,8 +63,14 @@ function setStatus(key, values = {}) {
 }
 
 function showView(view, focus = true, updateHash = true) {
-    activeView = view;
     const controls = view === 'controls';
+    const leavingControls = activeView === 'controls' && !controls;
+    const picker = byId('picker-dialog');
+    const dismissPicker = leavingControls && picker.open && byId('mappings').querySelector('[aria-expanded="true"]');
+    const dismissCapture = leavingControls && captureTarget;
+    if (dismissPicker) picker.close();
+    if (dismissCapture) cancelCapture('captureCancelled');
+    activeView = view;
     byId('categories').hidden = !controls;
     byId('toolbar').hidden = !controls;
     byId('mappings').hidden = !controls;
@@ -83,10 +89,8 @@ function showView(view, focus = true, updateHash = true) {
         else link.removeAttribute('aria-current');
     }
     if (updateHash && location.hash !== `#${view}`) history.pushState(null, '', `#${view}`);
-    if (focus) {
-        byId('content').focus({preventScroll: true});
-        window.scrollTo({top: 0, behavior: 'auto'});
-    }
+    if (focus || dismissPicker || dismissCapture) byId('content').focus({preventScroll: true});
+    if (focus) window.scrollTo({top: 0, behavior: 'auto'});
 }
 
 function renderHelp() {
@@ -297,6 +301,7 @@ function renderCategories() {
         icon.append(mark);
         category.append(icon, element('span', t(`group${index}`), 'category-label'));
         category.addEventListener('keydown', event => {
+            if (event.altKey || event.ctrlKey || event.metaKey) return;
             const direction = document.documentElement.dir === 'rtl' ? -1 : 1;
             const offset = event.key === 'ArrowRight' ? direction : event.key === 'ArrowLeft' ? -direction : 0;
             if (!offset && event.key !== 'Home' && event.key !== 'End') return;
@@ -785,9 +790,14 @@ for (const link of document.querySelectorAll('[data-view]')) {
 byId('back-controls').addEventListener('click', () => showView('controls'));
 byId('controller-remap-scope').addEventListener('change', renderControllerRemaps);
 function restoreView() {
-    const view = location.hash.slice(1);
-    if (['controls', 'configuration', 'help'].includes(view)) showView(view, false, false);
-    else if (!view) showView('controls', false, false);
+    const view = location.hash.slice(1) || 'controls';
+    if (!['controls', 'configuration', 'help'].includes(view)) return;
+    showView(view, false, false);
+    const picker = byId('picker-dialog');
+    if (!picker.open) return;
+    window.requestAnimationFrame(() => {
+        if (picker.open && document.activeElement === document.body) byId('picker-search').focus({preventScroll: true});
+    });
 }
 window.addEventListener('popstate', restoreView);
 window.addEventListener('hashchange', restoreView);

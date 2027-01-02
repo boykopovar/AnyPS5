@@ -62,11 +62,11 @@ bool APS5_VABI _ZNSt10filesystem12_Current_getERA260_c_nid_postfix(char* target)
 }
 
 char* APS5_VABI _ZNSt10filesystem9_Read_dirERA260_cPvRNS_9file_typeE_nid_postfix(char* target, void* handle, int* type) {
-    return GuestFilesystem::ReadDir(target, handle, type);
+    return GuestFilesystem::ReadDir(target, handle, type, __func__);
 }
 
 void* APS5_VABI _ZNSt10filesystem9_Open_dirERA260_cPKcRiRNS_9file_typeE_nid_postfix(char* target, const char* path, int* error, int* type) {
-    return GuestFilesystem::OpenDir(target, path, error, type);
+    return GuestFilesystem::OpenDir(target, path, error, type, __func__);
 }
 
 int APS5_VABI _ZNSt10filesystem10_Close_dirEPv_nid_postfix(void* handle) {

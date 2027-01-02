@@ -485,7 +485,7 @@ def mapping_data(item, path, options):
             if label != "samples at":
                 finding(item, "audio", "audio", label, evidence, "medium",
                         "Repeated messages may be sampled", "Check the selected audio device and port")
-        if not counts:
+        if not mapped:
             return
     if not mapped:
         raise ValueError("no memory mapping records")
@@ -657,6 +657,7 @@ def comparison_context(item):
 
 def compare_captures(before, after):
     results = []
+    limitations = ["Matching fields cannot verify scene, cache or physical host", "Absence is not proof of resolution"]
     for kind in sorted({x["kind"] for x in before["artifacts"]} & {x["kind"] for x in after["artifacts"]}):
         pairs = [[x for x in result["artifacts"] if x["kind"] == kind] for result in (before, after)]
         if any(len(group) != 1 for group in pairs):
@@ -669,7 +670,9 @@ def compare_captures(before, after):
             changes = native["configuration_differences"].copy()
             row["native"] = native
         else:
-            keys = set(a) | set(b) if kind == "report" else set(digest.INTERVAL_IDENTITY_KEYS) - {"commit"}
+            keys = set(a) | set(b) if kind == "report" else set(digest.INTERVAL_IDENTITY_KEYS) - {"commit", "dirty"}
+            if kind != "report" and a.get("dirty") != b.get("dirty"):
+                limitations.append("Source tree state differs, the commit alone does not identify the build")
             changes = {key: [a.get(key), b.get(key)] for key in sorted(keys) if a.get(key) != b.get(key)}
             if kind == "summary":
                 specs = [v["window"].get("spec") if isinstance(v.get("window"), dict) else None for v in (a, b)]
@@ -699,8 +702,7 @@ def compare_captures(before, after):
         results.append(row)
     if not results:
         raise ValueError("captures have no common artifact type")
-    return {"comparisons": results, "limitations": ["Matching fields cannot verify scene, cache or physical host",
-            "Absence is not proof of resolution"], "errors": before["errors"] + after["errors"],
+    return {"comparisons": results, "limitations": limitations, "errors": before["errors"] + after["errors"],
             "status": "complete" if before["status"] == after["status"] == "complete" else "incomplete"}
 
 
@@ -823,10 +825,7 @@ def timeline(options):
     if not options.path.is_file():
         raise ValueError("expected a trace file")
     trace = digest.Trace(read_document(options.path))
-    end = max(max(trace.frame_boundaries(), default=0), max((t + duration for rows in trace.slices.values()
-                                                            for t, duration, *_ in rows), default=0))
-    end = max(end, max((ts for _, ts, _ in trace.losses), default=0),
-              max((ts for rows in trace.folded.values() for ts, _ in rows), default=0))
+    end = trace_timeline.trace_end(trace)
     if end <= 0:
         raise ValueError("no timeline window")
     if options.thread:
@@ -851,6 +850,10 @@ GUEST_FUNCTION = r"(?:_{0,2}sce[A-Z]|_{1,2}Z)\w{0,255}"
 PUBLIC = re.compile(
     rf"(?:lib\w{{1,64}}|\?)!{GUEST_FUNCTION}|{GUEST_FUNCTION}|{GUEST_LIBRARY}"
     rf"|Called (?:lib\w{{1,64}} )?{GUEST_FUNCTION}, which is not implemented\.", re.ASCII)
+REPOSITORY_LINK = re.compile(r"((?:core|relinker|tools)/(?:[\w-]+(?:\.[\w-]+)*/)*[\w-]+(?:\.[\w-]+)*\.(?:cpp|hpp|c|h|py)"
+                             r"|docs/dev/debt/[\w-]+(?:\.[\w-]+)*\.md)(?::[0-9]+)?")
+FINDING_LISTS = {"comparisons": ("new", "no_longer_observed"),
+                 "transitions": ("first_observed", "persistent", "seen_again", "unconfirmed", "no_longer_observed")}
 
 
 def sanitize_finding(value):
@@ -860,21 +863,27 @@ def sanitize_finding(value):
     return sanitize(value)
 
 
-def sanitize_comparison(row, labels):
+def sanitize_row(row, names, labels):
     result = sanitize(row, report=False, labels=labels)
     if isinstance(row, dict):
-        for key in ("new", "no_longer_observed"):
+        for key in names:
             entries = row.get(key)
             if isinstance(entries, list) and all(isinstance(entry, str) for entry in entries):
                 result[key] = [sanitize_finding(entry) for entry in entries]
+            missing = row.get(key + "_missing")
+            if isinstance(missing, list):
+                for entry, clean in zip(missing, result[key + "_missing"]):
+                    if isinstance(entry, dict) and isinstance(entry.get("label"), str):
+                        clean["label"] = sanitize_finding(entry["label"])
     return result
 
 
 def sanitize_text(value):
+    link = REPOSITORY_LINK.fullmatch(value)
+    if link and (not SENSITIVE.search(value) or os.path.isfile(ROOT.parent / link[1])):
+        return value
     if SENSITIVE.search(value):
         return "[redacted]"
-    if re.fullmatch(r"(?:core|relinker|tools)/(?:[\w-]+/)*[\w-]+\.(?:cpp|hpp|c|h|py)(?::[0-9]+)?", value):
-        return value
     return PRIVATE.sub("[redacted]", value)
 
 
@@ -894,8 +903,8 @@ def sanitize(value, *, report=True, labels=None):
                 label += "-"
             if label != key:
                 labels[id(result), key] = label
-            if report and key == "comparisons" and isinstance(child, list):
-                result[label] = [sanitize_comparison(row, labels) for row in child]
+            if report and key in FINDING_LISTS and isinstance(child, list):
+                result[label] = [sanitize_row(row, FINDING_LISTS[key], labels) for row in child]
             elif key in ("artifact", "baseline", "candidate") and isinstance(child, str):
                 result[label] = sanitize_text(child)
             else:

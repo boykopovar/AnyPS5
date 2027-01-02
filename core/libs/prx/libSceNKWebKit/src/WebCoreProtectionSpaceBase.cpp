@@ -50,10 +50,12 @@
  * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE. 
  */
 
+#include "prx/libc/include/General.hpp"
 #include "prx/libSceNKWebKit/include/WebCoreExports.hpp"
 #include "prx/libSceNKWebKit/src/LegacyProtectionSpaceBaseAbi.hpp"
 #include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 
+#include <cerrno>
 #include <cstdint>
 #include <stdexcept>
 
@@ -90,35 +92,49 @@ struct Kind {
     std::uint32_t authenticationScheme;
 };
 
-Kind KindOf(const LegacyProtectionSpaceBase& space) {
-    return {space.serverType, space.authenticationScheme};
+struct ErrnoGuard {
+    int savedErrno = errno;
+    ~ErrnoGuard() noexcept { errno = savedErrno; }
+};
+
+template<typename T>
+T ReadGuest(const T* source, const char* caller) {
+    T value{};
+    const ErrnoGuard saved;
+    if (!GuestCopyIn_nid_no_patch(&value, source, sizeof(value)))
+        GuestFault_nid_no_patch(caller);
+    return value;
 }
 
-Kind KindOf(const WebCore::ProtectionSpaceBase& space) {
-    return {space.m_serverType, space.m_authenticationScheme};
+Kind ReadKind(const LegacyProtectionSpaceBase* space, const char* caller) {
+    return {ReadGuest(&space->serverType, caller), ReadGuest(&space->authenticationScheme, caller)};
 }
 
-Kind KindOf(const void* self) {
+Kind ReadKind(const WebCore::ProtectionSpaceBase* space, const char* caller) {
+    return {ReadGuest(&space->m_serverType, caller), ReadGuest(&space->m_authenticationScheme, caller)};
+}
+
+Kind KindOf(const void* self, const char* caller) {
     if (!self) throw std::invalid_argument("ProtectionSpaceBase: null self");
     return NKWebKit::WithProgramLayout<LegacyProtectionSpaceBase, WebCore::ProtectionSpaceBase, WebCore::ProtectionSpaceBase>([&]<typename Space>(std::type_identity<Space>) {
-        return KindOf(*static_cast<const Space*>(self));
+        return ReadKind(static_cast<const Space*>(self), caller);
     });
 }
 
 }
 
 extern "C" bool APS5_VABI _ZNK7WebCore19ProtectionSpaceBase7isProxyEv(const WebCore::ProtectionSpaceBase* self) {
-    const auto type = KindOf(self).serverType;
+    const auto type = KindOf(self, __func__).serverType;
     return type == ProxyHTTP || type == ProxyHTTPS || type == ProxyFTP || type == ProxySOCKS;
 }
 
 extern "C" bool APS5_VABI _ZNK7WebCore19ProtectionSpaceBase26receivesCredentialSecurelyEv(const WebCore::ProtectionSpaceBase* self) {
-    const auto kind = KindOf(self);
+    const auto kind = KindOf(self, __func__);
     return kind.serverType == HTTPS || kind.serverType == FTPS || kind.serverType == ProxyHTTPS || kind.authenticationScheme == HTTPDigest;
 }
 
 extern "C" bool APS5_VABI _ZNK7WebCore19ProtectionSpaceBase15isPasswordBasedEv(const WebCore::ProtectionSpaceBase* self) {
-    switch (KindOf(self).authenticationScheme) {
+    switch (KindOf(self, __func__).authenticationScheme) {
     case Default:
     case HTTPBasic:
     case HTTPDigest:
