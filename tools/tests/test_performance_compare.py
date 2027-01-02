@@ -150,6 +150,40 @@ class PerformanceCompareTests(unittest.TestCase):
         self.assertEqual(report["baseline"], self.baseline)
         self.assertEqual(report["candidate"], self.candidate)
 
+    def test_frame_output_handle_selects_intervals_only(self):
+        self.write(self.before, self.baseline)
+        self.write(self.after, self.candidate)
+        base = self.before.with_suffix(".log")
+        cand = self.after.with_suffix(".log")
+        frames = "[FrameTiming] output=0 flip_interval_ms=16\n" * 20
+        base.write_text(frames, encoding="utf-8")
+        cand.write_text(frames + "[FrameTiming] output=10 flip_interval_ms=80\n" * 4 +
+                        "[FrameTiming] flip_interval_ms=120\n", encoding="utf-8")
+        pair = ("--frame-intervals-base", str(base), "--frame-intervals-candidate", str(cand))
+        all_outputs = json.loads(self.run_cli(*pair, "--json").stdout)
+        self.assertEqual(all_outputs["frame_intervals"]["candidate"]["hitches_50ms"], 5)
+        flags = (*pair, "--frame-output-handle", "0")
+        result = self.run_cli(*flags, "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["metrics_ms"], all_outputs["metrics_ms"])
+        self.assertEqual(report["frame_intervals"]["candidate"]["count"], 20)
+        self.assertEqual(report["frame_intervals"]["deltas"]["p99_ms"]["change"], 0)
+        self.assertIn("Frame intervals selected for output handle 0.", report["notes"])
+        self.assertIn("Frame intervals selected for output handle 0.", self.run_cli(*flags).stdout)
+
+        for args, message in (
+            (("--frame-output-handle", "0"), "requires both frame interval files"),
+            ((*pair, "--frame-output-handle", "10"), f"{base}: no frame intervals found for output handle 10"),
+            ((*pair, "--frame-output-handle", "-1"), "must be between 0 and 4294967295"),
+            ((*pair, "--frame-output-handle", "4294967296"), "must be between 0 and 4294967295"),
+        ):
+            with self.subTest(args=args):
+                error = self.run_cli(*args)
+                self.assertEqual(error.returncode, 2)
+                self.assertIn(message, error.stderr)
+                self.assertEqual(error.stdout, "")
+
     def test_mean_uses_each_captures_own_present_count(self):
         self.candidate["presents"] = 8
         report = performance_compare.compare(self.baseline, self.candidate)
@@ -1163,6 +1197,23 @@ class FrameIntervalSummaryTests(unittest.TestCase):
                         errors.getvalue(),
                         f"warning: {path}:2: skipped unterminated frame timing record\n",
                     )
+
+    def test_frame_output_handle_requires_identifiable_timing_samples(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "intervals"
+            path.write_text("[FrameTiming] output=4294967295 flip_interval_ms=16\n"
+                            "[FrameTiming] output=4294967295 flip_interval_ms=100", encoding="utf-8")
+            with patch.object(sys, "stderr", new_callable=io.StringIO) as errors:
+                self.assertEqual(performance_compare.load_frame_intervals(path, output_handle=4294967295), [16])
+            self.assertIn(":2: skipped unterminated frame timing record", errors.getvalue())
+            for data in ("[16]", '{"ms":16}', '{"ms":16}\n{"ms":18}', "16 18"):
+                path.write_text(data, encoding="utf-8")
+                with self.subTest(data=data), self.assertRaisesRegex(ValueError, "requires a frame timing log"):
+                    performance_compare.load_frame_intervals(path, output_handle=1)
+            for fields in ("output=1 output=2", "output=1x", "output=4294967296"):
+                path.write_text(f"# timing\n[FrameTiming] {fields} flip_interval_ms=16\n", encoding="utf-8")
+                with self.subTest(fields=fields), self.assertRaisesRegex(ValueError, ":2: invalid frame timing output"):
+                    performance_compare.load_frame_intervals(path, output_handle=1)
 
     def test_invalid_frame_intervals_rejected(self):
         with tempfile.TemporaryDirectory() as directory:

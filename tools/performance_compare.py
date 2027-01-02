@@ -311,7 +311,7 @@ def is_frame_timing_record(line):
     return "[FrameTiming]" in item and not item.startswith(("#", "{"))
 
 
-def load_frame_intervals(path):
+def load_frame_intervals(path, *, output_handle=None):
     text = Path(path).read_text(encoding="utf-8-sig")
     stripped = text.strip()
     if not stripped:
@@ -350,6 +350,8 @@ def load_frame_intervals(path):
             else:
                 raise ValueError(f"{path}: expected JSON array or object")
 
+    if output_handle is not None and parsed_whole_json:
+        raise ValueError(f"{path}: --frame-output-handle requires a frame timing log")
     intervals = []
 
     def location(line_number):
@@ -383,6 +385,17 @@ def load_frame_intervals(path):
             item = line.strip()
             if not item or item.startswith("#"):
                 continue
+            if output_handle is not None:
+                if not is_frame_timing_record(item):
+                    raise ValueError(f"{path}:{line_number}: --frame-output-handle requires a frame timing log")
+                handles = re.findall(r"(?:^|\s)output=(\S*)", item)
+                if not handles:
+                    continue
+                handle = int(handles[0]) if len(handles) == 1 and re.fullmatch(r"[0-9]+", handles[0]) else -1
+                if not 0 <= handle <= 0xffffffff:
+                    raise ValueError(f"{path}:{line_number}: invalid frame timing output handle")
+                if handle != output_handle:
+                    continue
             if item.startswith("{"):
                 try:
                     record = json.loads(item, object_pairs_hook=unique_json_object)
@@ -421,6 +434,8 @@ def load_frame_intervals(path):
         for value in raw_values:
             append_interval(value)
     if not intervals:
+        if output_handle is not None:
+            raise ValueError(f"{path}: no frame intervals found for output handle {output_handle}")
         raise ValueError(f"{path}: no frame intervals found")
     return intervals
 
@@ -774,6 +789,30 @@ def write_stdout(text):
             sys.stdout = io.StringIO()
 
 
+def add_frame_interval_options(parser):
+    parser.add_argument("--frame-intervals-base", type=Path, help="Optional raw frame-interval file for baseline tail & hitch summary")
+    parser.add_argument("--frame-intervals-candidate", type=Path, help="Optional raw frame-interval file for candidate tail & hitch summary")
+    parser.add_argument("--frame-output-handle", type=int, metavar="HANDLE",
+                        help="Use only this video output in both frame timing logs for interval and hitch metrics. "
+                             "Without this option all outputs contribute. Summary metrics are unchanged.")
+
+
+def add_frame_intervals(report, args):
+    handle = args.frame_output_handle
+    if handle is not None:
+        if args.frame_intervals_base is None:
+            raise ValueError("--frame-output-handle requires both frame interval files")
+        if not 0 <= handle <= 0xffffffff:
+            raise ValueError("--frame-output-handle must be between 0 and 4294967295")
+    if args.frame_intervals_base is not None:
+        report["frame_intervals"] = compare_frame_intervals(
+            load_frame_intervals(args.frame_intervals_base, output_handle=handle),
+            load_frame_intervals(args.frame_intervals_candidate, output_handle=handle),
+        )
+        if handle is not None:
+            report["notes"].append(f"Frame intervals selected for output handle {handle}.")
+
+
 def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -786,8 +825,7 @@ def main(argv=None):
     parser.add_argument("--require-matching-context", action="store_true",
                         help="reject differences in recorded configuration, including optional machine/title metadata; scene identity is not checked")
     add_summary_selectors(parser)
-    parser.add_argument("--frame-intervals-base", type=Path, help="Optional raw frame-interval file for baseline tail & hitch summary")
-    parser.add_argument("--frame-intervals-candidate", type=Path, help="Optional raw frame-interval file for candidate tail & hitch summary")
+    add_frame_interval_options(parser)
     parser.add_argument("--visual-triplet", nargs=3, type=Path, metavar=("BASE_A", "BASE_A2", "CANDIDATE_B"),
                         help="Optional A/A2/B 24/32-bit BMP or P6 PPM triplet for local-tile visual gate")
     parser.add_argument("--tile-size", type=positive_line_number, default=16, help="Local tile size in pixels for --visual-triplet (default: 16)")
@@ -799,11 +837,7 @@ def main(argv=None):
         baseline = load_summary(args.baseline, args.baseline_trace, summary_line=args.baseline_line)
         candidate = load_summary(args.candidate, args.candidate_trace, summary_line=args.candidate_line)
         report = compare(baseline, candidate)
-        if args.frame_intervals_base is not None:
-            report["frame_intervals"] = compare_frame_intervals(
-                load_frame_intervals(args.frame_intervals_base),
-                load_frame_intervals(args.frame_intervals_candidate),
-            )
+        add_frame_intervals(report, args)
         if args.visual_triplet is not None:
             report["visual_triplet"] = evaluate_visual_triplet(*args.visual_triplet, tile_size=args.tile_size)
         if args.require_matching_context and report["configuration_differences"]:

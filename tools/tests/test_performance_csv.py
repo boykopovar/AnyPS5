@@ -242,6 +242,17 @@ class PerformanceCsvTests(unittest.TestCase):
         self.assertEqual(interval["one_pct_low_fps"]["unit"], "fps")
         self.assertEqual(interval["hitches_100ms_per_min"]["unit"], "events/min")
 
+    def test_frame_output_handle_excludes_other_outputs(self):
+        path = self.root / "timing.log"
+        path.write_text("[FrameTiming] output=1 flip_interval_ms=16\n"
+                        "[FrameTiming] output=11 flip_interval_ms=100\n", encoding="utf-8")
+        rows = self.rows(self.run_intervals("--frame-intervals-base", str(path), "--frame-intervals-candidate", str(path),
+                                            "--frame-output-handle", "1"))
+        interval = {row["name"]: row for row in rows if row["kind"] == "interval"}
+        self.assertEqual(float(interval["p99_ms"]["baseline"]), 16)
+        self.assertEqual(float(interval["hitches_100ms"]["candidate"]), 0)
+        self.assertIn("Frame intervals selected for output handle 1.", [row["name"] for row in rows if row["kind"] == "note"])
+
     def test_replay_intervals_include_zero_milliseconds(self):
         base = self.root / "base.json"
         cand = self.root / "cand.json"
