@@ -82,6 +82,7 @@ public:
     bool HasPendingMouseTouch() const { return mouseTouchChanged && mouseTouch.has_value(); }
     void SetMouseGyro(bool enabled);
     void SetViewport(int width, int height);
+    bool TitleReadsMouse() const { return titleReadsMouse; }
     bool SetTitleReadsMouse(bool reads, Clock::time_point now);
     void Release();
     bool MouseMode() const;

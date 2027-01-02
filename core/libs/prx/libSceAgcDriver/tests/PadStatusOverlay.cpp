@@ -173,11 +173,18 @@ void requestTests() {
 void mouseModeTests() {
     PadStatusDisplay display(PadStatusMode::Off);
     require(!display.OverlayLines(at(0)), "an untouched mouse mode shows a notice");
+    display.RefreshMouseModeShortcut(at(50), "F4");
+    require(!display.OverlayLines(at(50)), "refreshing an untouched mouse mode shows a notice");
     display.ShowMouseMode(at(100), "F7", true);
     const std::vector<std::string> enabled{"MOUSE AS STICK ON", "TOGGLE: F7"};
     require(display.OverlayLines(at(4099)) == enabled, "the default mouse notice is wrong");
     require(!display.Wants(at(100)), "a mouse notice starts controller polling");
+    display.RefreshMouseModeShortcut(at(4099), "F4");
+    require(display.OverlayLines(at(4099)) == std::vector<std::string>{"MOUSE AS STICK ON", "TOGGLE: F4"}, "the active shortcut did not change");
     require(!display.OverlayLines(at(4100)), "the mouse notice has not expired");
+
+    display.RefreshMouseModeShortcut(at(4200), "F7");
+    require(!display.OverlayLines(at(4200)), "refreshing an expired mouse notice restores it");
 
     display.Request(at(5000));
     display.ShowMouseMode(at(5100), "F4", false);
@@ -186,8 +193,13 @@ void mouseModeTests() {
     display.ShowMouseMode(at(5200), nullptr, false);
     require(display.OverlayLines(at(5200)) == std::vector<std::string>{"NO CONTROLLER"}, "clearing the notice changed controller status");
 
+    display.RefreshMouseModeShortcut(at(5300), "F7");
+    require(display.OverlayLines(at(5300)) == std::vector<std::string>{"NO CONTROLLER"}, "refreshing a cleared mouse notice changed controller status");
+
     display.ShowMouseMode(at(10000), "", false);
     require(display.OverlayLines(at(10000)) == std::vector<std::string>{"MOUSE AS STICK OFF", "TOGGLE INPUT UNAVAILABLE"}, "an unavailable toggle has a wrong hint");
+    display.RefreshMouseModeShortcut(at(10500), "Middle click");
+    require(display.OverlayLines(at(10500)) == std::vector<std::string>{"MOUSE AS STICK OFF", "TOGGLE: MIDDLE CLICK"}, "the mouse shortcut did not become available");
     display.ShowMouseMode(at(11000), std::string(64, 'x').c_str(), false);
     const auto lines = display.OverlayLines(at(11000)).value();
     require(lines.back().size() == AgcDriver::PadStatusMetrics::Columns, "a long shortcut does not fit the panel");

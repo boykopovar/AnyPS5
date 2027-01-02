@@ -476,6 +476,7 @@ bool PadInput::applyMappingSnapshot() {
     if (snapshot == appliedMapping) return false;
     appliedMapping = snapshot;
     keyboardMouse.Replace(*snapshot);
+    refreshMouseModeShortcut();
     for (int slot = 0; slot < PAD_MAX_CONTROLLERS; ++slot) {
         if (slots[slot].controller != nullptr) slots[slot].state = sampleController(slot);
     }
@@ -520,6 +521,18 @@ void PadInput::pauseMouseMode() {
     setMouseMode(false);
     mouseModePaused = true;
     AgcDriverPadStatusMouseMode_nid_postfix(nullptr, false);
+}
+
+bool PadInput::syncTitleReadsMouse(std::chrono::steady_clock::time_point now) {
+    const bool reads = MouseIsOpen_nid_no_patch();
+    if (reads == keyboardMouse.TitleReadsMouse()) return false;
+    const bool released = keyboardMouse.SetTitleReadsMouse(reads, now);
+    refreshMouseModeShortcut();
+    return released;
+}
+
+void PadInput::refreshMouseModeShortcut() const {
+    AgcDriverRefreshMouseModeShortcut_nid_postfix(keyboardMouse.MouseModeShortcut(keyboardMouse.TitleReadsMouse()));
 }
 
 void PadInput::showMouseModeStatus() const {
@@ -719,7 +732,7 @@ PadInputState PadInput::sampleController(int slot) {
 
 void PadInput::HandleEvent(const SDL_Event& event, DisplayWindow& window) {
     const bool mappingChanged = applyMappingSnapshot();
-    const bool mouseReleased = keyboardMouse.SetTitleReadsMouse(MouseIsOpen_nid_no_patch(), std::chrono::steady_clock::now());
+    const bool mouseReleased = syncTitleReadsMouse(std::chrono::steady_clock::now());
     if (mappingChanged || mouseReleased) publish(window.FrameNumber(), 0);
     if (event.type == SDL_CONTROLLERDEVICEADDED) {
         openController(event.cdevice.which);
@@ -873,7 +886,7 @@ void PadInput::Update(const DisplayWindow& window) {
         }
     }
     const auto now = std::chrono::steady_clock::now();
-    const bool mouseReleased = keyboardMouse.SetTitleReadsMouse(MouseIsOpen_nid_no_patch(), now);
+    const bool mouseReleased = syncTitleReadsMouse(now);
     const bool changed = keyboardMouse.Advance(now);
     const bool captured = ImeCapturesPad_nid_postfix() || ModalDialogCapturesInput_nid_postfix();
     const bool captureChanged = slots[0].intercepted != captured;

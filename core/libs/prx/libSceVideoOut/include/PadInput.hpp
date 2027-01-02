@@ -79,6 +79,8 @@ private:
     void publish(std::uint64_t frame, int slot);
     void setMouseMode(bool enabled);
     void pauseMouseMode();
+    bool syncTitleReadsMouse(std::chrono::steady_clock::time_point now);
+    void refreshMouseModeShortcut() const;
     void showMouseModeStatus() const;
     void openAvailableControllers();
     void openController(int deviceIndex);
