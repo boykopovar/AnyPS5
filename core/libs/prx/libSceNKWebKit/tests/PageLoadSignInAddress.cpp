@@ -138,6 +138,27 @@ void TestProxyOfSecurePage() {
     RequireText(scene.Visit(remote, {Use("name", "word")}), gate + "\nfail CurlErrorDomain 35 'SSL connect error' " + remote + "\n" + target + "\n" + target + "\n" + target + Known() + "\nNetwork Error");
 }
 
+void TestProxyChangedWhileItAsks() {
+    const Store store;
+    SignInScene scene(store.Get());
+    Server second;
+    const auto setProxy = [&store](const Server& proxy) {
+        const Owned address(WKURLCreateWithUTF8CString(proxy.root.c_str()));
+        WKWebsiteDataStoreEnableCustomNetworkProxySettings(store.Get(), address.Get(), nullptr);
+    };
+    const std::string remote = "http://far.invalid/a.html";
+    const auto refusal = PageOf("", "Content-Type: text/html\r\nProxy-Authenticate: Basic realm=\"gate\"\r\n", "407 Proxy Authentication Required");
+    setProxy(*server);
+    server->ServeTarget(remote, {refusal});
+    second.ServeTarget(remote, {refusal, PageOf("<title>Far</title>")});
+    scene.LoadUntilAsked(remote);
+    setProxy(second);
+    Use("name", "word")(scene.kept.front());
+    scene.RunUntil({"\nfinish"});
+    RequireText(SignInScene::Requests(), remote + "\n");
+    RequireText(SignInScene::TextOfRequests(second.TakeRequests()) + TitleOf(scene), remote + "\n" + remote + Known() + "\nFar");
+}
+
 void TestProxyLoginAfterItsStore() {
     const std::string remote = "http://far.invalid/a.html";
     const Store remaining;
@@ -159,5 +180,5 @@ void TestProxyLoginAfterItsStore() {
 }  // namespace
 
 int main() {
-    RunNetworkTests({&TestNamesInAddresses, &TestRedirectsOfNamedAddresses, &TestRedirects, &TestProxy, &TestProxyOfSecurePage, &TestProxyLoginAfterItsStore});
+    RunNetworkTests({&TestNamesInAddresses, &TestRedirectsOfNamedAddresses, &TestRedirects, &TestProxy, &TestProxyOfSecurePage, &TestProxyChangedWhileItAsks, &TestProxyLoginAfterItsStore});
 }
