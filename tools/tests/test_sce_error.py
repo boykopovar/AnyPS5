@@ -5,7 +5,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -404,6 +404,22 @@ class SceErrorScanAndCliTests(unittest.TestCase):
         self.assertEqual([row["facility"] for row in rows], ["0x0AA", "0x0BB"])
         self.assertEqual(rows[0]["libraries"], ["libSceAlpha"])
         self.assertEqual(rows[0]["unique_codes"], 3)
+
+    def test_cli_rejects_conflicting_inventory_modes_and_queries(self):
+        for options, message in ((["--facilities", "--conflicts"], "cannot be combined"),
+                                 (["--facilities", "0x80020016"], "positional queries"),
+                                 (["--conflicts", "0x80020016"], "positional queries")):
+            with self.subTest(options=options):
+                errors = io.StringIO()
+                output = io.StringIO()
+                with redirect_stderr(errors), redirect_stdout(output), self.assertRaises(SystemExit) as raised:
+                    sce_error.main(["--root", str(self.root), *options])
+                self.assertEqual(raised.exception.code, 2)
+                self.assertEqual(output.getvalue(), "")
+                self.assertIn(message, errors.getvalue())
+        report = self.run_cli("--conflicts", "--library", "Alpha")
+        self.assertIn("Same-library code aliases", report)
+        self.assertNotIn("libSceBeta", report)
 
     def test_cli_conflicts_detects_name_and_same_library_code_conflicts(self):
         report = json.loads(self.run_cli("--conflicts", "--json"))

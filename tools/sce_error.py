@@ -485,6 +485,13 @@ def main(argv=None):
     else:
         args.queries.extend(argv[end_of_options + 1:])
 
+    if args.facilities and args.conflicts:
+        parser.error("--facilities cannot be combined with --conflicts")
+    if args.facilities and args.queries:
+        parser.error("--facilities cannot be combined with positional queries")
+    if args.conflicts and args.queries:
+        parser.error("--conflicts cannot be combined with positional queries")
+
     facility_filter = None
     if args.facility is not None:
         try:
