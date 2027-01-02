@@ -438,8 +438,8 @@ private:
     static std::vector<std::byte> knownCopySource(const Pm4::MemoryCopy& copy);
     bool enqueueDmaPacket(std::span<const std::uint32_t> packet, std::uint32_t opcode, std::uint32_t queue, const QueueState& state);
     bool enqueueSampleDumpPacket(std::span<const std::uint32_t> packet, std::uint32_t opcode, std::uint32_t queue, std::uint32_t blocks);
-    bool enqueueConstantRamDump(std::span<const std::uint32_t> packet, std::uint32_t opcode, std::uint32_t queue, const QueueState& state);
-    void commitStore(std::uint32_t queue, std::uint64_t address, std::span<const std::byte> bytes, std::uint64_t issued = 0);
+    bool enqueueResolvedStore(std::span<const std::uint32_t> packet, std::uint32_t opcode, std::uint32_t queue, const QueueState& state);
+    void commitStore(std::uint32_t queue, std::uint64_t address, std::span<const std::byte> bytes, std::uint64_t issued = 0, bool clock = false);
     void commitLabel(std::uint32_t queue, std::uint64_t issued, std::uint32_t opcode, std::uint64_t address, std::span<const std::byte> bytes, std::size_t width, std::optional<std::uint32_t> interrupt);
     void submitDueAfterCommit(VulkanDevice* localDevice);
     std::optional<WrittenBuffer> newestWriterLocked(std::uint64_t begin, std::uint64_t end) const;

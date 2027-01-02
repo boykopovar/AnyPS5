@@ -222,7 +222,7 @@ bool Driver::preparePacketMemory(const Submission& submission, QueueState& queue
                     else ++storesBehindCompletions;
                     wroteOnGpu = true;
                     drained = false;
-                } else if (reason == 1 || reason == 7 || (reason == 3 && opcode == 0x40 && Pm4::CopyDataSource(packet) == Pm4::CopyDataGpuClockSource && !localDevice->StoresPendingOver(store->address, bytes.size()))) {
+                } else if (reason == 1 || reason == 7 || (reason == 3 && Pm4::CopiesGpuClockToMemory(packet) && !localDevice->StoresPendingOver(store->address, bytes.size()))) {
                     FrameRecorder::StoreGpuBytes(store->address, bytes);
                     if (reason == 7) ++storesSyncedUnimported;
                     else ++storesOnCpu;
@@ -514,9 +514,11 @@ bool Driver::enqueueDmaPacket(std::span<const std::uint32_t> packet, std::uint32
     return true;
 }
 
-bool Driver::enqueueConstantRamDump(std::span<const std::uint32_t> packet, std::uint32_t opcode, std::uint32_t queue, const QueueState& state) {
-    static const bool enabled = std::getenv("APS5_PIPELINE_DRAIN_DUMPS") == nullptr && std::getenv("APS5_CPU_STORES") == nullptr;
-    if (!enabled || opcode != 0x83 || queue != 0 || !DrawPipeline::Active() || !deferredLabels().labels.empty()) return false;
+bool Driver::enqueueResolvedStore(std::span<const std::uint32_t> packet, std::uint32_t opcode, std::uint32_t queue, const QueueState& state) {
+    static const bool enabled = std::getenv("APS5_CPU_STORES") == nullptr;
+    static const bool queueDumps = std::getenv("APS5_PIPELINE_DRAIN_DUMPS") == nullptr;
+    const bool clock = Pm4::CopiesGpuClockToMemory(packet);
+    if (!enabled || !(clock || (opcode == 0x83 && queueDumps)) || queue != 0 || !DrawPipeline::Active() || !deferredLabels().labels.empty()) return false;
     constexpr std::size_t gpuStoreLimit = 65536;
     const auto store = Pm4::ResolveStore(packet, state, gpuStoreLimit);
     if (!store.has_value()) return false;
@@ -526,14 +528,14 @@ bool Driver::enqueueConstantRamDump(std::span<const std::uint32_t> packet, std::
     const auto address = store->address;
     std::vector<std::byte> bytes(stored.begin(), stored.end());
     auto queued = bytes;
-    DrawPipeline::Queue0().EnqueueStore([this, queue, issued = issueLabelStore(queue, address, stored.size()), address, bytes = std::move(bytes)] {
-        GuestMemory::SetCurrentPacket(0x83, queue);
-        commitStore(queue, address, bytes, issued);
+    DrawPipeline::Queue0().EnqueueStore([this, opcode, queue, issued = issueLabelStore(queue, address, stored.size()), address, clock, bytes = std::move(bytes)] {
+        GuestMemory::SetCurrentPacket(opcode, queue);
+        commitStore(queue, address, bytes, issued, clock);
     }, address, std::move(queued));
     return true;
 }
 
-void Driver::commitStore(std::uint32_t queue, std::uint64_t address, std::span<const std::byte> bytes, std::uint64_t issued) {
+void Driver::commitStore(std::uint32_t queue, std::uint64_t address, std::span<const std::byte> bytes, std::uint64_t issued, bool clock) {
     constexpr std::size_t gpuStoreLimit = 65536;
     GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Label);
     std::lock_guard gpuLock(GuestMemory::GpuMutex());
@@ -552,11 +554,13 @@ void Driver::commitStore(std::uint32_t queue, std::uint64_t address, std::span<c
         if (reason == 0) ++storesOnGpu;
         else ++storesBehindCompletions;
     } else {
-        if (reason != 1 && reason != 7 && localDevice != nullptr) localDevice->WaitIdle();
+        const bool settled = localDevice == nullptr || reason == 1 || reason == 7 || (clock && reason == 3 && !localDevice->StoresPendingOver(address, bytes.size()));
+        if (!settled) localDevice->WaitIdle();
         FrameRecorder::StoreGpuBytes(address, bytes);
         noteLabelStore(address, bytes, stamp != 0 ? stamp : ++eventSerial, queue, false, issued);
         if (reason == 7) ++storesSyncedUnimported;
-        else ++storesOnCpu;
+        else if (settled) ++storesOnCpu;
+        else ++storesDrained;
     }
     Graphics::Recorder::CloseLabelGroup(GuestMemory::TrackerGeneration());
     if (reason == 7) {
