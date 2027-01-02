@@ -746,7 +746,7 @@ void DrawBeforeRewatch(AgcDriver::VulkanDevice& device, const DepthFastClearHarn
     Require(passed == Covered, std::to_string(passed) + " of " + std::to_string(Covered) + " samples hold what the driver stored into a stencil plane before one of its pages was watched again");
 }
 
-void StoreAfterGuestWrite(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, const Surface& any, std::uint32_t slice, bool stencil, bool storedBefore) {
+void StoreAfterGuestWrite(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, const Surface& any, std::uint32_t slice, bool stencil, bool storedBefore, bool sameEpoch) {
     const auto planes = reinterpret_cast<std::uintptr_t>(AllocateWatched(Block * (slice + 1u)));
     const auto unused = reinterpret_cast<std::uintptr_t>(AllocateWatched(Block));
     const auto begin = planes + slice * Block;
@@ -776,14 +776,18 @@ void StoreAfterGuestWrite(AgcDriver::VulkanDevice& device, const DepthFastClearH
         static_cast<void>(AgcDriver::Graphics::StorageTexture::FlushPending(begin, Block));
     }
     AgcDriver::GuestMemory::SetCollectPrefetch(false);
+    if (sameEpoch) {
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        AgcDriver::GuestMemory::CollectWrites(begin, Block);
+    }
     if (stencil) std::fill_n(reinterpret_cast<std::uint8_t*>(begin), Block, std::uint8_t{1});
     else std::fill_n(reinterpret_cast<float*>(begin), Block / sizeof(float), 0.25f);
-    AgcDriver::GuestMemory::BumpCollectEpoch();
+    if (!sameEpoch) AgcDriver::GuestMemory::BumpCollectEpoch();
     store(other);
     AgcDriver::GuestMemory::SetCollectPrefetch(true);
     Require(count(4u) == LoadThreads, "texels stored through " + name + " after a guest write are not in the memory");
     const auto lost = Block / (stencil ? 1u : sizeof(float)) - LoadThreads - count(1u);
-    Require(lost == 0u, "a store through " + name + (storedBefore ? " after another store" : "") + " replaced " + std::to_string(lost) + " texels that the guest wrote after the last draw");
+    Require(lost == 0u, "a store through " + name + (storedBefore ? " after another store" : "") + (sameEpoch ? " in the epoch of an earlier collect" : "") + " replaced " + std::to_string(lost) + " texels that the guest wrote after the last draw");
 }
 
 void StoresStayOnTheGpu(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, const Surface& any, bool stencil) {
@@ -1014,7 +1018,7 @@ int main(int argc, char** argv) {
                 DrawPatternedPlane(*device, shaders, depth, slice, sliceXor, sharesHtile);
             }
             TestClearedStencil(*device, shaders, depth, slice);
-            for (const bool storedBefore : {false, true}) StoreAfterGuestWrite(*device, shaders, depth, slice, false, storedBefore);
+            for (const bool storedBefore : {false, true}) StoreAfterGuestWrite(*device, shaders, depth, slice, false, storedBefore, false);
             for (const bool bound : {false, true}) {
                 ClearAfterPlainStore(*device, shaders, depth, slice, bound);
             }
@@ -1025,7 +1029,9 @@ int main(int argc, char** argv) {
         }
 
         for (const bool storedBefore : {false, true}) {
-            for (const bool stencil : {false, true}) StoreAfterGuestWrite(*device, shaders, depth, 0u, stencil, storedBefore);
+            for (const bool stencil : {false, true}) {
+                for (const bool sameEpoch : {false, true}) StoreAfterGuestWrite(*device, shaders, depth, 0u, stencil, storedBefore, sameEpoch);
+            }
         }
         for (const bool stencil : {false, true}) StoresStayOnTheGpu(*device, shaders, depth, stencil);
         for (const bool cleared : {false, true}) StoreIntoUndrawnPlane(*device, shaders, depth, cleared);
