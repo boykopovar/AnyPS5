@@ -630,6 +630,18 @@ void NestedFinish(const Graphics::Context& context) {
     std::printf("a nested finish: the outer batch's writes stayed published through the inner finish\n");
 }
 
+void WatcherNotesProgress(const Graphics::Context& context) {
+    Marker marker(context);
+    Graphics::Recorder recorder(context, true);
+    RecordMarker(context, recorder, marker.buffer);
+    recorder.Submit();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (recorder.FaultBatchProgress().Progress().firstUnfinished == 0 && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    if (recorder.FaultBatchProgress().Progress().firstUnfinished == 0) Fail("the progress watcher did not note a finished batch before the recorder synced");
+    Drain(recorder, "the progress watcher");
+    std::printf("the progress watcher: noted a finished batch without a sync\n");
+}
+
 void ReserveRetentionLimits(const Graphics::Context& context) {
     Graphics::Recorder recorder(context, true);
     const auto first = KeepSentinel(recorder);
@@ -1388,6 +1400,7 @@ int main(int argc, char** argv) {
             ran = true;
             Timed("sync sweep", [&] { SyncSweep(probed); });
             Timed("nested finish", [&] { NestedFinish(context); });
+            Timed("progress watcher", [&] { WatcherNotesProgress(context); });
             Timed("sample read failure", [&] { SampleReadFailure(probed); });
             Timed("non-standard completion", [&] { NonStandardCompletion(context); });
             Timed("completion report sweep", [&] { CompletionReportSweep(context, false); });
