@@ -11771,16 +11771,17 @@ public:
 
     const AgcDriver::Graphics::Context& Device() const { return context; }
 
-    AgcDriver::Graphics::StorageTexture& Store(std::size_t entry) {
-        storage.push_back(AgcDriver::Graphics::StorageTexture::Create(context, detiler, AgcDriver::Graphics::DecodeTextureResource(images.at(entry)), 0));
+    AgcDriver::Graphics::StorageTexture& Store(std::size_t entry, bool cached = true) {
+        const auto resource = AgcDriver::Graphics::DecodeTextureResource(images.at(entry));
+        storage.push_back(cached ? AgcDriver::Graphics::CachedStorageSurface(context, resource) : AgcDriver::Graphics::StorageTexture::Create(context, detiler, resource, 0));
         storage.back()->MarkDirty();
         return *storage.back();
     }
 
-    AgcDriver::Graphics::StorageTexture& StoreBelow(const VariantExitMemory& memory) {
+    AgcDriver::Graphics::StorageTexture& StoreBelow(const VariantExitMemory& memory, bool cached) {
         const auto keys = memory.Address(VariantExitMemory::KeyTail) - NarrowKeys;
         images.push_back(image(texels - VariantExitMemory::Granule, keys, WideWidth, Format32Float));
-        return Store(images.size() - 1u);
+        return Store(images.size() - 1u, cached);
     }
 
     void Settle(bool shared = true) {
@@ -11807,9 +11808,13 @@ public:
         return std::ranges::any_of(resources->SampledTextures(), [&](const auto& texture) { return texture->SharedStorageSource() != nullptr && texture->SharedStorageSource()->OlderThanPending(texels, VariantExitMemory::Granule); });
     }
 
+    std::size_t Fast() const { return fast; }
+
     std::pair<bool, bool> Prove() {
         const auto before = AgcDriver::Graphics::EpochProofCounts().resourceReuses.Sum();
-        const bool current = resources->Revalidate(shader);
+        AgcDriver::Graphics::ShaderResources::ProofReport report;
+        const bool current = resources->Revalidate(shader, &report);
+        fast += current && report.path == AgcDriver::Graphics::ShaderResources::ProofPath::Fast;
         return {current, AgcDriver::Graphics::EpochProofCounts().resourceReuses.Sum() != before};
     }
 
@@ -11851,6 +11856,7 @@ private:
     const AgcDriver::Graphics::CompiledShader shader{ShaderRecompiler::ShaderStage::Compute, &program, 0};
     std::vector<std::shared_ptr<AgcDriver::Graphics::StorageTexture>> storage;
     std::optional<AgcDriver::Graphics::ShaderResources> resources;
+    std::size_t fast = 0;
 };
 
 std::array<std::uint64_t, 6> variantExitStamp() {
@@ -11925,11 +11931,12 @@ void imageTableVariantExitTests(std::string_view only) {
         Require(table.Prove() == std::pair{false, false}, "the variant table kept the narrow texture after the wide image was written");
     }
     Require(mock.live == 0, "the written variant table leaked Vulkan objects");
-    if (runs("write-below") && GuestMemory::WriteWatched()) {
+    for (const bool cached : {true, false}) {
+        if (!runs("write-below") || !GuestMemory::WriteWatched()) break;
         const VariantExitMemory both(VariantExitMemory::TexelGranules);
         VariantExitTable table(both);
-        auto& below = table.StoreBelow(both);
-        auto& narrow = table.Store(0);
+        auto& below = table.StoreBelow(both, cached);
+        auto& narrow = table.Store(0, cached);
         below.MarkDirty();
         narrow.MarkDirty();
         table.Settle();
@@ -11944,10 +11951,11 @@ void imageTableVariantExitTests(std::string_view only) {
     Require(mock.live == 0, "the variant table under another image leaked Vulkan objects");
     if (runs("write-orders") && GuestMemory::WriteWatched()) {
         const VariantExitMemory both(VariantExitMemory::TexelGranules);
-        std::size_t taken = 0, refused = 0;
-        for (std::uint32_t seed = 1; seed <= 24; ++seed) {
+        std::size_t taken = 0, fast = 0, refused = 0, stored = 0;
+        for (std::uint32_t seed = 1; seed <= 200; ++seed) {
             VariantExitTable table(both);
-            const std::array images{&table.StoreBelow(both), &table.Store(0), &table.Store(1)};
+            const bool cached = seed % 2u != 0u;
+            const std::array images{&table.StoreBelow(both, cached), &table.Store(0, cached), &table.Store(1, cached)};
             table.Rebuild();
             const StorageTexture* last = nullptr;
             std::string order;
@@ -11956,8 +11964,8 @@ void imageTableVariantExitTests(std::string_view only) {
                 state ^= state << 13u;
                 state ^= state >> 17u;
                 state ^= state << 5u;
-                const auto pick = (state >> 8u) % 10u;
-                order += static_cast<char>('0' + pick);
+                const auto pick = (state >> 8u) % 14u;
+                order += static_cast<char>('a' + pick);
                 if (pick < images.size()) {
                     images[pick]->MarkDirty();
                     last = images[pick];
@@ -11967,8 +11975,10 @@ void imageTableVariantExitTests(std::string_view only) {
                     StorageTexture::BumpPendingSerial();
                 } else if (pick == 5u) {
                     both.Remap(VariantExitMemory::KeyTail);
+                } else if (pick == 6u || pick == 7u) {
+                    stored += StorageTexture::FlushPendingForGpuAccess(both.Address(VariantExitMemory::Texels) - (pick == 6u ? VariantExitMemory::Granule : 0u), 1u, "write order test");
                 } else {
-                    const bool stale = last != nullptr && !table.ViewsOnly(last);
+                    const bool stale = last != nullptr && last->Dirty() && !table.ViewsOnly(last);
                     const auto [current, exited] = table.Prove();
                     Require(!stale || !exited, "the epoch exit was taken over a newer image, seed " + std::to_string(seed) + " order " + order);
                     Require(!current || !table.ViewsOlderThanPending(), "a proof was accepted over a newer image, seed " + std::to_string(seed) + " order " + order);
@@ -11978,8 +11988,9 @@ void imageTableVariantExitTests(std::string_view only) {
                     if (!exited) last = nullptr;
                 }
             }
+            fast += table.Fast();
         }
-        Require(refused > 100u && (exits ? taken > 100u : taken == 0u), "the write orders took the epoch exit " + std::to_string(taken) + " times and met " + std::to_string(refused) + " newer images");
+        Require(fast > 100u && refused > 100u && stored > 100u && (exits ? taken > 100u : taken == 0u), "the write orders took the epoch exit " + std::to_string(taken) + " times, the fast proof " + std::to_string(fast) + " times, met " + std::to_string(refused) + " newer images and stored " + std::to_string(stored) + " times");
     }
     Require(mock.live == 0, "the variant table's write orders leaked Vulkan objects");
     if (runs("stale-plane")) {
