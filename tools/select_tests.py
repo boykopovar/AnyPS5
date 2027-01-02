@@ -310,8 +310,10 @@ def load_graph(path):
         raise ValueError(f"{path}: test graph is nested too deeply") from error
     if not isinstance(graph, dict) or not isinstance(graph.get("tests"), dict) or not isinstance(graph.get("closures"), dict):
         raise ValueError(f"{path}: invalid test graph (expected tests and closures objects)")
-    fields = ("registered", "arguments", "sets", "requires", "depends")
+    fields = ("registered", "arguments", "sets", "requires", "depends", "cleanups")
     for name, test in graph["tests"].items():
+        if isinstance(test, dict):
+            test.setdefault("cleanups", [])
         if (not isinstance(name, str) or not isinstance(test, dict) or "target" not in test
                 or not (test["target"] is None or isinstance(test["target"], str))
                 or any(not isinstance(test.get(field), list)
@@ -376,7 +378,7 @@ def dump(build, out):
         inputs = {repo(a) for a in paths((test.get("command") or [])[1:])} - {None}
         inputs.update(path for target in arguments[test["name"]] & outputs for path in closures[target])
         entry = tests.setdefault(test["name"], {"registered": set(), "arguments": set(), "requires": set(),
-                                                  "sets": set(), "depends": set(),
+                                                  "sets": set(), "depends": set(), "cleanups": set(),
                                                   "target": build.target(test) if registrations[test["name"]] == 1 else None})
         entry["registered"].update(registered - {None})
         if registrations[test["name"]] > 1:
@@ -385,8 +387,9 @@ def dump(build, out):
         entry["requires"].update(props.get("FIXTURES_REQUIRED", []))
         entry["sets"].update(props.get("FIXTURES_SETUP", []))
         entry["depends"].update(props.get("DEPENDS", []))
+        entry["cleanups"].update(props.get("FIXTURES_CLEANUP", []))
     for entry in tests.values():
-        for field in ("registered", "arguments", "requires", "sets", "depends"):
+        for field in ("registered", "arguments", "requires", "sets", "depends", "cleanups"):
             entry[field] = sorted(entry[field])
     with open(out, "w", encoding="utf-8") as file:
         json.dump({"tests": tests, "closures": closures}, file)
@@ -439,11 +442,14 @@ def select(graph, changed, reasons=None):
         name = todo.pop()
         test = tests[name]
         for extra in set(test["depends"]).union(*(setups[f] for f in test["requires"]),
-                                               *(consumers[f] for f in test["sets"])):
+                                               *(consumers[f] for f in test["sets"]),
+                                               *(consumers[f] for f in test.get("cleanups", []))):
             if extra not in tests:
                 continue
             if reasons is not None:
-                if set(test["requires"]) & set(tests[extra]["sets"]):
+                if set(test.get("cleanups", [])) & set(tests[extra]["requires"]):
+                    kind = "fixture consumer of cleanup: "
+                elif set(test["requires"]) & set(tests[extra]["sets"]):
                     kind = "fixture setup for: "
                 elif set(test["sets"]) & set(tests[extra]["requires"]):
                     kind = "fixture consumer of: "
