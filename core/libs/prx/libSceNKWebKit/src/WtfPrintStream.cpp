@@ -80,8 +80,11 @@
 
 #include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
+#include <cerrno>
 #include <cstdarg>
+#include <cstddef>
 
 using NKWebKit::WtfAbi::CString;
 using NKWebKit::WtfDumpAbi::Print;
@@ -95,8 +98,22 @@ using NKWebKit::WtfDumpAbi::VprintfFunction;
 
 namespace {
 
+struct ErrnoGuard {
+    int savedErrno = errno;
+    ~ErrnoGuard() noexcept { errno = savedErrno; }
+};
+
+void RequireReadable(const void* source, std::size_t size, const char* caller) {
+    if (!size) return;
+    const ErrnoGuard saved;
+    GuestArena::GuestArenaPrepareHostRead_nid_no_patch(source, size);
+    if (!GuestReadable_nid_no_patch(source, size))
+        GuestFault_nid_no_patch(caller);
+}
+
 PrintStream& Require(PrintStream* out, const char* function) {
     if (!out) GuestFaultAt_nid_no_patch(function, __FILE__, __LINE__);
+    RequireReadable(out, sizeof(*out), function);
     return *out;
 }
 
@@ -191,6 +208,8 @@ void PrintValue(PrintStream& out, double value) { Printf_nid_no_patch(out, "%lf"
 void PrintValue(PrintStream& out, const void* value) { Printf_nid_no_patch(out, "%p", value); }
 
 void PrintValue(PrintStream& out, const CString& value) {
+    RequireReadable(&value, sizeof(value), __func__);
+    if (value.buffer) RequireReadable(value.buffer, sizeof(*value.buffer), __func__);
     PrintValue(out, value.buffer ? reinterpret_cast<const char*>(value.buffer + 1) : static_cast<const char*>(nullptr));
 }
 
@@ -237,8 +256,10 @@ void APS5_VABI _ZN3WTF13printInternalERNS_11PrintStreamEPKc(PrintStream* out, co
 }
 
 void APS5_VABI _ZN3WTF13printInternalERNS_11PrintStreamERKNS_7CStringE(PrintStream* out, const CString* string) {
-    PrintStream& stream = Require(out, __func__);
-    if (!string) GuestFault_nid_no_patch(__func__);
+    const char* const caller = __func__;
+    PrintStream& stream = Require(out, caller);
+    if (!string) GuestFault_nid_no_patch(caller);
+    RequireReadable(string, sizeof(*string), caller);
     PrintValue(stream, *string);
 }
 

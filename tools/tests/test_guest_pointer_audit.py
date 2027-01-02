@@ -614,11 +614,13 @@ class SafeCopyWrapperTests(unittest.TestCase):
     def test_a_namespace_qualified_address_only_name_keeps_the_exemption_off(self):
         source = (
             "int APS5_VABI sceExampleQualified(Info* info) { return Other::FreeTypeIsRegisteredBitmap_nid_no_patch(&info->bitmap) ? 0 : 1; }\n"
+            "int APS5_VABI sceExampleSpaceQualified(Info* info) { return Other ::FreeTypeIsRegisteredBitmap_nid_no_patch(&info->bitmap) ? 0 : 1; }\n"
             "int APS5_VABI sceExampleGlobal(Info* info) { return ::FreeTypeIsRegisteredBitmap_nid_no_patch(&info->bitmap) ? 0 : 1; }\n"
             "int APS5_VABI sceExampleNested(Info* info) { return Other::Inner::FreeTypeIsRegisteredBitmap_nid_no_patch(&info->bitmap) ? 0 : 1; }\n"
         )
         self.assertEqual(findings(source), [
             ("sceExampleQualified", "info", ["member"]),
+            ("sceExampleSpaceQualified", "info", ["member"]),
             ("sceExampleNested", "info", ["member"]),
         ])
 

@@ -1,5 +1,12 @@
+#ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#else
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
 
 #include "ProcessParametersFixture.hpp"
 #include "RaiseWhileBlocked.hpp"
@@ -22,24 +29,42 @@
 
 using RaiseWhileBlocked::Require;
 
+#ifdef _WIN32
+using NativeSocket = SOCKET;
+using SocketLength = int;
+static constexpr NativeSocket NativeInvalid = INVALID_SOCKET;
+static void CloseNative(NativeSocket socket) { closesocket(socket); }
+static void StartSockets() {
+    WSADATA winsock{};
+    Require(WSAStartup(MAKEWORD(2, 2), &winsock) == 0, "WSAStartup failed");
+}
+#else
+using NativeSocket = int;
+using SocketLength = socklen_t;
+static constexpr NativeSocket NativeInvalid = -1;
+static void CloseNative(NativeSocket socket) { close(socket); }
+static void StartSockets() {}
+#endif
+
 static constexpr int BodySize = 4;
 static constexpr std::uint32_t WaitBudget = 60000000;
 static constexpr std::string_view Headers = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n";
 static constexpr std::string_view Body = "done";
 
 static std::array<std::byte, 64> process{};
-static HANDLE answer = nullptr;
+static std::atomic<bool> answered{false};
 static std::atomic<bool> asked{false};
 static std::atomic<bool> abandoned{false};
 static std::atomic<int> paused{0};
 static std::atomic<bool> resumed{false};
 
 static void WaitForAnswer() {
-    Require(WaitForSingleObject(answer, INFINITE) == WAIT_OBJECT_0, "waiting for the answer failed");
+    answered.wait(false);
 }
 
 static void Answer() {
-    Require(SetEvent(answer) != 0, "SetEvent failed");
+    answered.store(true);
+    answered.notify_all();
 }
 
 static int SlowLookup(const char*) {
@@ -51,11 +76,11 @@ class Server {
 public:
     explicit Server(bool headersFirst, int clients = 1) : headersFirst(headersFirst), clients(clients) {
         listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-        Require(listener != INVALID_SOCKET, "server socket failed");
+        Require(listener != NativeInvalid, "server socket failed");
         sockaddr_in address{};
         address.sin_family = AF_INET;
         address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        int size = sizeof(address);
+        SocketLength size = sizeof(address);
         Require(bind(listener, reinterpret_cast<sockaddr*>(&address), size) == 0, "server bind failed");
         Require(listen(listener, 1) == 0, "server listen failed");
         Require(getsockname(listener, reinterpret_cast<sockaddr*>(&address), &size) == 0, "server port failed");
@@ -64,10 +89,9 @@ public:
     }
 
     ~Server() {
-        const bool unasked = abandoned.load() && !asked.load();
-        if (unasked) closesocket(listener);
+        if (abandoned.load() && !asked.load()) ConnectOnce();
         worker.join();
-        if (!unasked) closesocket(listener);
+        CloseNative(listener);
     }
 
     std::string Url() const { return "http://127.0.0.1:" + std::to_string(port) + "/"; }
@@ -75,12 +99,23 @@ public:
 private:
     const bool headersFirst;
     const int clients;
-    SOCKET listener = INVALID_SOCKET;
+    NativeSocket listener = NativeInvalid;
     std::uint16_t port = 0;
     std::thread worker;
 
-    static void Send(SOCKET client, std::string_view text) {
+    static void Send(NativeSocket client, std::string_view text) {
         Require(send(client, text.data(), static_cast<int>(text.size()), 0) == static_cast<int>(text.size()), "server send failed");
+    }
+
+    void ConnectOnce() const {
+        const NativeSocket client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        Require(client != NativeInvalid, "server wake socket failed");
+        sockaddr_in address{};
+        address.sin_family = AF_INET;
+        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        address.sin_port = htons(port);
+        Require(connect(client, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == 0, "server wake failed");
+        CloseNative(client);
     }
 
     void Serve() const {
@@ -88,13 +123,16 @@ private:
     }
 
     void ServeOne() const {
-        const SOCKET client = accept(listener, nullptr, nullptr);
-        if (client == INVALID_SOCKET && abandoned.load()) return;
-        Require(client != INVALID_SOCKET, "server accept failed");
+        const NativeSocket client = accept(listener, nullptr, nullptr);
+        Require(client != NativeInvalid, "server accept failed");
+        if (abandoned.load()) {
+            CloseNative(client);
+            return;
+        }
         std::string request;
         std::array<char, 1024> chunk{};
         while (request.find("\r\n\r\n") == std::string::npos) {
-            const int count = recv(client, chunk.data(), static_cast<int>(chunk.size()), 0);
+            const auto count = recv(client, chunk.data(), static_cast<int>(chunk.size()), 0);
             Require(count > 0, "the request ended early");
             request.append(chunk.data(), static_cast<std::size_t>(count));
         }
@@ -105,7 +143,7 @@ private:
             if (!headersFirst) Send(client, Headers);
             Send(client, Body);
         }
-        closesocket(client);
+        CloseNative(client);
     }
 };
 
@@ -208,13 +246,13 @@ static void EndPausedRequest(bool term, int context, int request) {
     std::function<void()> end = [&] { ended = term ? sceHttp2Term(context) : sceHttp2DeleteRequest(request); };
     const Pthread sender = PauseInside(send, AwaitRequest);
     const Pthread ender = PauseInside(end, AwaitEntry);
-    std::atomic<bool> answered{false};
+    std::atomic<bool> finished{false};
     std::thread other([&] {
         Require(sceHttp2DeleteRequest(0) != 0, "an unknown request was deleted");
-        answered.store(true);
+        finished.store(true);
     });
     const auto deadline = std::chrono::steady_clock::now() + RaiseWhileBlocked::DeliveryLimit;
-    while (!answered.load()) {
+    while (!finished.load()) {
         Require(std::chrono::steady_clock::now() < deadline, "a paused thread keeps other calls out of the library");
         std::this_thread::yield();
     }
@@ -274,10 +312,7 @@ int main(int argc, char** argv) {
     const std::uint32_t sdk = 0x13590001;
     std::memcpy(process.data() + 16, &sdk, sizeof(sdk));
     Require(ProcessParametersFixture::Install(process.data(), process.size()), "process parameters failed");
-    WSADATA winsock{};
-    Require(WSAStartup(MAKEWORD(2, 2), &winsock) == 0, "WSAStartup failed");
-    answer = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    Require(answer != nullptr, "CreateEventW failed");
+    StartSockets();
     Require(sceNetInit_nid_postfix() == 0, "sceNetInit failed");
     const int ssl = sceSslInit_nid_postfix(1024 * 1024);
     Require(ssl > 0, "sceSslInit failed");
