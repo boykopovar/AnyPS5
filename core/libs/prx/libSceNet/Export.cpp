@@ -354,6 +354,7 @@ struct NativeSocketHandle : KernelSocketPoll::NativeOwner {
     const bool stream;
 #ifdef _WIN32
     GuestSockets::LingerValue udpLinger;
+    mutable std::mutex receiveOrder;
 #endif
     std::atomic<bool> nonblock{false};
     std::mutex statusMutex;
@@ -1195,6 +1196,15 @@ bool receive_shut_down(const Sock& socket) {
 }
 #endif
 
+#ifdef _WIN32
+template <typename TOperation>
+auto receive_in_order(const NativeSocketHandle& socket, TOperation operation) {
+    std::unique_lock order(socket.receiveOrder, std::defer_lock);
+    if (socket.stream) order.lock();
+    return operation();
+}
+#endif
+
 template <typename TOperation>
 auto native_transfer(const NativeSocketHandle& socket, int flags, bool send, TOperation operation, bool timed = true, int length = 0,
     std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now()) {
@@ -1207,7 +1217,8 @@ auto native_transfer(const NativeSocketHandle& socket, int flags, bool send, TOp
         : std::chrono::steady_clock::time_point::max();
     int transferred = 0;
     for (;;) {
-        const auto result = operation(transferred, flags);
+        const auto result = send ? operation(transferred, flags)
+            : receive_in_order(socket, [&] { return operation(transferred, flags); });
         if (result != static_cast<Result>(-1)) {
             if (completeLength == 0) return result;
             transferred += static_cast<int>(result);
@@ -1275,11 +1286,12 @@ auto receive_remainder(const NativeSocketHandle& socket, int flags, TOperation o
     const auto deadline = timeout > 0 ? std::chrono::steady_clock::now() + std::chrono::microseconds(timeout)
         : std::chrono::steady_clock::time_point::max();
     for (;;) {
-        const auto result = operation(0, flags);
 #ifdef _WIN32
+        const auto result = receive_in_order(socket, [&] { return operation(0, flags); });
         if (result != -1 || WSAGetLastError() != WSAEWOULDBLOCK) return result;
         WSAPOLLFD descriptor{socket.value, POLLRDNORM, 0};
 #else
+        const auto result = operation(0, flags);
         if (result != -1 || (errno != EAGAIN && errno != EWOULDBLOCK)) return result;
         pollfd descriptor{socket.value, POLLIN, 0};
 #endif
