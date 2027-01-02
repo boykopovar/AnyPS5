@@ -196,8 +196,47 @@ void TestSavedReferrer() {
     RequireText(lengthy.Send(), GetText("a.html", "Referer: " + (ProgramWebKitVersion() == WebKitVersion::V610 ? site.substr(0, site.size() - 1) : site) + "\n"));
 }
 
+void TestControlCharactersInHeaders() {
+    const std::string type = "text/plain", added = "X-Added: 1";
+    const auto origin = server->root.substr(0, server->root.size() - 1), referrer = server->root + "form.html";
+    for (const auto& control : {std::string("\r"), std::string("\n"), std::string("\r\n"), std::string(1, '\0')}) {
+        for (const bool isAtEnd : {false, true}) {
+            const auto with = [&](const std::string& value) { return SavedText(value + control + (isAtEnd ? "" : added)); };
+            FormScene scene("a.html", EntryOf(with(referrer), SessionForm{with(type), {DataOf("a=1")}}));
+            RequireText(scene.Send(), PostText("a.html", "Referer: " + referrer + "\nContent-Type: " + type + "\nOrigin: " + origin + "\n"));
+        }
+        const auto before = [&](const std::string& value) { return SavedText(control + value); };
+        FormScene scene("a.html", EntryOf(before(referrer), SessionForm{before(type), {DataOf("a=1")}}));
+        RequireText(scene.Send(), PostText("a.html", "Origin: " + origin + "\n"));
+    }
+}
+
+void TestLineBreaksInTheUserAgentAndACookie() {
+    server->Serve("cookie", {PageOf("", "Content-Type: text/html\r\nSet-Cookie: a=1\rX-Added: 1; Path=/\r\n")});
+    for (const auto* lineBreak : {"\r", "\n", "\r\n"}) {
+        server->TakeRequests();
+        NetworkScene scene;
+        WKPreferencesSetNeedsSiteSpecificQuirks(WKPageGroupGetPreferences(WKPageGetPageGroup(scene.page)), false);
+        WKPageSetCustomUserAgent(scene.page, Owned(WKStringCreateWithUTF8CString((std::string("agent") + lineBreak + "X-Added: 1").c_str())).Get());
+        scene.RunURL("cookie");
+        scene.RunURL("a.html");
+        const auto requests = server->TakeRequests();
+        Require(requests.size() == 2);
+        for (const auto& request : requests) {
+            RequirePart(request, "\r\nUser-Agent: agent\r\n");
+            RequireText(request.substr(std::min(request.find("X-Added"), request.size())), "");
+        }
+        RequirePart(requests[1], "\r\nCookie: a=1\r\n");
+    }
+    server->Serve("expired", {PageOf("", "Content-Type: text/html\r\nSet-Cookie: a=; Max-Age=0; Path=/\r\n")});
+    NetworkScene scene;
+    scene.RunURL("expired");
+    scene.RunURL("a.html");
+    Require(server->TakeRequests().back().find("\r\nCookie: ") == std::string::npos);
+}
+
 }  // namespace
 
 int main() {
-    RunNetworkTests({&TestRefusedForms, &TestConnectionThatEndsBeforeAnAnswer, &TestShownEntry, &TestEndsWhileAFormIsSent, &TestFormOfARestoredEntry, &TestSameAddressWithoutAForm, &TestFailedFormIsSentAgain, &TestFormWhoseAnswerBreaksOff, &TestRestoreThatLoads, &TestJoinedData, &TestEmptyForms, &TestLargeForms, &TestSavedReferrer});
+    RunNetworkTests({&TestRefusedForms, &TestConnectionThatEndsBeforeAnAnswer, &TestShownEntry, &TestEndsWhileAFormIsSent, &TestFormOfARestoredEntry, &TestSameAddressWithoutAForm, &TestFailedFormIsSentAgain, &TestFormWhoseAnswerBreaksOff, &TestRestoreThatLoads, &TestJoinedData, &TestEmptyForms, &TestLargeForms, &TestSavedReferrer, &TestControlCharactersInHeaders, &TestLineBreaksInTheUserAgentAndACookie});
 }

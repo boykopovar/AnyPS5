@@ -129,6 +129,11 @@ TValue Information(CURL* handle, std::int32_t information, TValue fallback) {
     return curl_easy_getinfo_nid_postfix(handle, information, &value) == 0 ? value : fallback;
 }
 
+std::vector<std::string> UpToLineBreaks(std::vector<std::string> headers) {
+    for (auto& header : headers) header.resize(std::min(header.find_first_of("\r\n"), header.size()));
+    return headers;
+}
+
 std::vector<CurlSlist> ListOf(std::vector<std::string>& lines) {
     std::vector<CurlSlist> list(lines.size());
     for (std::size_t i = 0; i < list.size(); ++i) list[i] = {lines[i].data(), i + 1 < list.size() ? &list[i + 1] : nullptr};
@@ -238,7 +243,8 @@ std::int32_t Transfer::perform() {
     const Handle owner(curl_easy_init_nid_postfix());
     if (!owner) throw std::bad_alloc();
     handle = owner.get();
-    auto headers = ListOf(request.headers);
+    auto lines = UpToLineBreaks(request.headers);
+    auto headers = ListOf(lines);
     auto routes = RoutesOf(request.address);
     auto connectTo = ListOf(routes);
 
