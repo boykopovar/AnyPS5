@@ -123,12 +123,6 @@ int main() {
     Require(std::filesystem::create_directory(directory));
     std::filesystem::current_path(directory);
     std::filesystem::create_directories("app0/sce_sys");
-    {
-        std::ofstream param("app0/sce_sys/param.json", std::ios::binary);
-        param << R"({"titleId":"PPSA00000","localizedParameters":{"en-US":{"titleName":"Example"}},"downloadDataSize":0,)"
-              R"("userDefinedParam1":23566,"userDefinedParam2":-7,"userDefinedParam3":0,"userDefinedParam4":2147483647})";
-        Require(static_cast<bool>(param));
-    }
     AppContentInitParam init{};
     AppContentBootParam boot{};
     Require(sceAppContentInitialize(nullptr, &boot) == ErrorParameter);
@@ -176,6 +170,25 @@ int main() {
         }
         return false;
     };
+    int32_t userParam = 0x5a5a5a5a;
+    Require(sceAppContentAppParamGetInt(1, nullptr) == ErrorParameter);
+    for (uint32_t id = 1; id <= 4; ++id) {
+        errno = EBUSY;
+        Require(sceAppContentAppParamGetInt(id, &userParam) == ErrorNotFound);
+        Require(userParam == 0x5a5a5a5a && errno == EBUSY);
+    }
+    int32_t sku = 0;
+    Require(sceAppContentAppParamGetInt(0, &sku) == 0 && sku == 3);
+    std::ofstream("app0/sce_sys/param.json") << "{";
+    Require(reachesService([&] { sceAppContentAppParamGetInt(1, &userParam); }));
+    Require(userParam == 0x5a5a5a5a);
+    {
+        std::ofstream param("app0/sce_sys/param.json", std::ios::binary);
+        param << R"({"titleId":"PPSA00000","localizedParameters":{"en-US":{"titleName":"Example"}},"downloadDataSize":0,)"
+              R"("userDefinedParam1":23566,"userDefinedParam2":-7,"userDefinedParam3":0,"userDefinedParam4":2147483647})";
+        Require(static_cast<bool>(param));
+    }
+    Require(sceAppContentAppParamGetInt(1, &userParam) == 0 && userParam == 23566);
     Require(sceAppContentAppParamGetString(0, nullptr, sizeof(appParam)) == ErrorParameter);
     Require(reachesService([&] { sceAppContentAppParamGetString(0, appParam, sizeof(appParam)); }));
     size_t blockSize = 12345;

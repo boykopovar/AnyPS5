@@ -256,7 +256,6 @@ int main() {
             std::puts("heap draw pass: skipped, the device lacks the descriptor indexing features for the bindless descriptor heap");
             return VulkanTestSkipped;
         }
-        if (SkipOnLlvmpipe(*device, "bindless heap reads (issue #29543)")) return VulkanTestSkipped;
         Run(*device);
         std::puts("heap draw pass tests passed");
         return 0;

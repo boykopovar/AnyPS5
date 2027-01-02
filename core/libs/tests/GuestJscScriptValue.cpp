@@ -1,19 +1,36 @@
 #include "prx/libSceJsc/include/Api.hpp"
 #include "prx/libSceJsc/include/InventoryExports.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include "tests/GuardedBuffer.hpp"
 
 #include <array>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <string>
 #include <type_traits>
 
 namespace {
 
 void Require(bool condition) {
     if (!condition) std::abort();
+}
+
+template <typename Function>
+bool GuestFaults(Function function, const char* name) {
+    try {
+        static_cast<void>(function());
+    } catch (const GuestFaultError& error) {
+        const std::string message = error.what();
+        return message.find(name) != std::string::npos && message.find("faults on") != std::string::npos;
+    } catch (const std::runtime_error&) {
+        return false;
+    }
+    return false;
 }
 
 std::array<unsigned char, 16> ValueHolding(const std::uint64_t* slot) {
@@ -110,6 +127,45 @@ void TestScriptObjectLifetime() {
     }
 }
 
+void TestGuestFaults() {
+    const Object source = EmptyValue(0xA5);
+    {
+        GuardedBuffer mapped;
+        mapped.NoAccess();
+        void* const unreadable = mapped.Front<void>();
+        for (const Destroy destroy : {&_ZN10Deprecated11ScriptValueD1Ev, &_ZN10Deprecated11ScriptValueD2Ev}) {
+            const char* const name = destroy == &_ZN10Deprecated11ScriptValueD1Ev ? "_ZN10Deprecated11ScriptValueD1Ev" : "_ZN10Deprecated11ScriptValueD2Ev";
+            errno = 71;
+            Require(GuestFaults([&] { destroy(unreadable); }, name) && errno == 71);
+        }
+        for (const Copy copy : {&_ZN10Deprecated11ScriptValueC1ERKS0_, &_ZN10Deprecated11ScriptValueC2ERKS0_}) {
+            const char* const name = copy == &_ZN10Deprecated11ScriptValueC1ERKS0_ ? "_ZN10Deprecated11ScriptValueC1ERKS0_" : "_ZN10Deprecated11ScriptValueC2ERKS0_";
+            Object target = EmptyValue(0x5A);
+            errno = 71;
+            Require(GuestFaults([&] { copy(target.data(), unreadable); }, name) && errno == 71);
+            Require(IsEmptyValue(target, 0x5A));
+        }
+        Object target = EmptyValue(0x5A);
+        errno = 71;
+        Require(GuestFaults([&] { return _ZN10Deprecated11ScriptValueaSERKS0_(target.data(), unreadable); }, "_ZN10Deprecated11ScriptValueaSERKS0_") && errno == 71);
+        Require(IsEmptyValue(target, 0x5A));
+        errno = 71;
+        Require(GuestFaults([&] { return _ZN10Deprecated11ScriptValueaSERKS0_(unreadable, source.data()); }, "_ZN10Deprecated11ScriptValueaSERKS0_") && errno == 71);
+    }
+    {
+        GuardedBuffer mapped;
+        std::memcpy(mapped.Front<unsigned char>(), source.data(), source.size());
+        mapped.ReadOnly();
+        void* const readOnly = mapped.Front<void>();
+        for (const Copy copy : {&_ZN10Deprecated11ScriptValueC1ERKS0_, &_ZN10Deprecated11ScriptValueC2ERKS0_}) {
+            const char* const name = copy == &_ZN10Deprecated11ScriptValueC1ERKS0_ ? "_ZN10Deprecated11ScriptValueC1ERKS0_" : "_ZN10Deprecated11ScriptValueC2ERKS0_";
+            errno = 71;
+            Require(GuestFaults([&] { copy(readOnly, source.data()); }, name) && errno == 71);
+            Require(std::memcmp(mapped.Front<unsigned char>(), source.data(), source.size()) == 0);
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -154,4 +210,5 @@ int main() {
     TestCopyEmpty();
     TestAssignEmpty();
     TestScriptObjectLifetime();
+    TestGuestFaults();
 }
