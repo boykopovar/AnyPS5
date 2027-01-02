@@ -46,6 +46,7 @@ function(ensure_agc_glslang)
     set(ENABLE_GLSLANG_BINARIES ON)
     set(ENABLE_SPIRV ON)
     set(ENABLE_SPVREMAPPER OFF)
+    set(ENABLE_HLSL OFF)
     set(ENABLE_OPT OFF)
 
     add_subdirectory(
@@ -531,7 +532,9 @@ set(agcDriverSources
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/TraceFile.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/ThreadPriority.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/GuestMemory.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/MemoryTypes.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/ShaderMemory.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/AliasWrites.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/BdaFeatures.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/SubgroupClock.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/HostReport.cpp
@@ -584,6 +587,7 @@ set(agcDriverSources
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/PipelineLibrary.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/PipelineCache.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/PipelineJournal.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/ShaderRequestJournal.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/RuntimeSwitches.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/PipelineInputs.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/PipelineInputRecording.cpp
@@ -939,7 +943,8 @@ foreach(agcExecutionTestSource IN LISTS agcExecutionTestSources)
             OR agcExecutionTestName STREQUAL "LabelDemandTexturePage"
             OR agcExecutionTestName STREQUAL "UploadCacheUnreadablePiece"
             OR agcExecutionTestName STREQUAL "TransferBytesSummary"
-            OR agcExecutionTestName STREQUAL "LabelReadTrapStores"))
+            OR agcExecutionTestName STREQUAL "LabelReadTrapStores"
+            OR agcExecutionTestName STREQUAL "MemoryTypes"))
         continue()
     endif()
     if(NOT APPLE AND agcExecutionTestName STREQUAL "ImportOverReadTrap")
@@ -964,20 +969,24 @@ foreach(agcExecutionTestSource IN LISTS agcExecutionTestSources)
             ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR}
             ${ANYPS5_SPIRV_HEADERS_INCLUDE_DIR}
     )
-    target_link_libraries(${agcExecutionTest} PRIVATE libSceAgcDriver SDL2-static libc)
     set_target_properties(${agcExecutionTest} PROPERTIES CXX_EXTENSIONS OFF)
     configure_windows_unwind(${agcExecutionTest})
     target_compile_definitions(${agcExecutionTest} PRIVATE VK_ENABLE_BETA_EXTENSIONS)
+    set(agcExecutionTestEnvironment)
     if(WIN32 AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
-        target_compile_options(${agcExecutionTest} PRIVATE
-                -include ${CMAKE_CURRENT_SOURCE_DIR}/tests/execution/TestEnvironment.hpp)
+        set(agcExecutionTestEnvironment ${CMAKE_CURRENT_SOURCE_DIR}/tests/execution/TestEnvironment.hpp)
+        if(agcExecutionTestObjects OR CMAKE_DISABLE_PRECOMPILE_HEADERS)
+            target_compile_options(${agcExecutionTest} PRIVATE -include ${agcExecutionTestEnvironment})
+        endif()
     endif()
     if(NOT agcExecutionTestObjects)
+        target_link_libraries(${agcExecutionTest} PRIVATE libSceAgcDriver SDL2-static libc)
         if(agcExecutionPchTarget)
             target_precompile_headers(${agcExecutionTest} REUSE_FROM ${agcExecutionPchTarget})
         else()
             set(agcExecutionPchTarget ${agcExecutionTest})
             target_precompile_headers(${agcExecutionTest} PRIVATE
+                    ${agcExecutionTestEnvironment}
                     ${CMAKE_CURRENT_SOURCE_DIR}/tests/execution/VulkanTestDevice.hpp
                     <array> <iostream> <span> <string> <vector>)
         endif()
@@ -1057,7 +1066,7 @@ endfunction()
 
 if(BUILD_TESTING)
     foreach(agcTest IN LISTS agcExecutionTests)
-        if(agcTest STREQUAL "agc_driver_constant_store_tests" OR agcTest STREQUAL "agc_driver_flat_apertures_tests" OR agcTest STREQUAL "agc_driver_image_packed_signed_tests" OR agcTest STREQUAL "agc_driver_pipeline_optimized_readback_tests" OR agcTest STREQUAL "agc_driver_rcp_hardware_tests" OR agcTest STREQUAL "agc_driver_root_hardware_tests" OR agcTest STREQUAL "agc_driver_transcendental_hardware_tests" OR (NOT WIN32 AND agcTest STREQUAL "agc_driver_submit_cause_summary_tests"))
+        if(agcTest STREQUAL "agc_driver_buffer_descriptor_differential_tests" OR agcTest STREQUAL "agc_driver_formatted_store_dst_sel_tests" OR agcTest STREQUAL "agc_driver_runtime_buffer_spans_tests" OR agcTest STREQUAL "agc_driver_constant_store_tests" OR agcTest STREQUAL "agc_driver_flat_apertures_tests" OR agcTest STREQUAL "agc_driver_image_packed_signed_tests" OR agcTest STREQUAL "agc_driver_pipeline_optimized_readback_tests" OR agcTest STREQUAL "agc_driver_rcp_hardware_tests" OR agcTest STREQUAL "agc_driver_root_hardware_tests" OR agcTest STREQUAL "agc_driver_transcendental_hardware_tests" OR (NOT WIN32 AND agcTest STREQUAL "agc_driver_submit_cause_summary_tests"))
             continue()
         endif()
         agc_add_default_test(${agcTest})
@@ -1070,6 +1079,12 @@ foreach(agcExecutionTestName IN LISTS ANYPS5_AGC_EXECUTION_TESTS)
     endif()
 endforeach()
 option(ANYPS5_REQUIRE_CPU_LEAD_TEST "Register agc_driver_sparse_dma_buf_cpu_lead, which fails instead of skipping when the nonzero-lead dma-buf CPU publish cannot run (bench only)" OFF)
+
+add_library(agc_allocation_failure_test_objects OBJECT EXCLUDE_FROM_ALL
+        tests/AllocationFailure.cpp
+)
+target_include_directories(agc_allocation_failure_test_objects PRIVATE ${LIBS_INCLUDE_DIR})
+set_target_properties(agc_allocation_failure_test_objects PROPERTIES CXX_EXTENSIONS OFF)
 
 if(BUILD_TESTING)
     if(MINGW)
@@ -1421,6 +1436,20 @@ target_link_libraries(agc_compute_pipeline_replay PRIVATE libSceAgcDriver libc)
 set_target_properties(agc_compute_pipeline_replay PROPERTIES CXX_EXTENSIONS OFF)
 configure_windows_unwind(agc_compute_pipeline_replay)
 
+add_executable(agc_pipeline_warm EXCLUDE_FROM_ALL tools/PipelineWarm.cpp)
+target_include_directories(agc_pipeline_warm PRIVATE
+        ${LIBS_INCLUDE_DIR}
+        ${CMAKE_SOURCE_DIR}/core/shader/recompiler
+        ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR}
+        ${ANYPS5_SPIRV_HEADERS_INCLUDE_DIR}
+)
+target_link_libraries(agc_pipeline_warm PRIVATE libSceAgcDriver libc)
+set_target_properties(agc_pipeline_warm PROPERTIES CXX_EXTENSIONS OFF)
+configure_windows_unwind(agc_pipeline_warm)
+if(WIN32)
+    target_compile_definitions(agc_pipeline_warm PRIVATE _WIN32_WINNT=0x0602)
+endif()
+
 add_executable(agc_pipeline_inputs_check EXCLUDE_FROM_ALL
     tools/PipelineInputsTool.cpp tools/PipelineInputsCheck.cpp Graphics/src/PipelineInputs.cpp)
 target_include_directories(agc_pipeline_inputs_check PRIVATE
@@ -1445,6 +1474,28 @@ target_include_directories(agc_journal_compute_bench PRIVATE
 target_link_libraries(agc_journal_compute_bench PRIVATE libSceAgcDriver libc $<$<PLATFORM_ID:Windows>:psapi>)
 set_target_properties(agc_journal_compute_bench PROPERTIES CXX_EXTENSIONS OFF)
 configure_windows_unwind(agc_journal_compute_bench)
+
+add_executable(agc_shader_precompile EXCLUDE_FROM_ALL tools/ShaderPrecompile.cpp)
+target_include_directories(agc_shader_precompile PRIVATE
+        ${LIBS_INCLUDE_DIR}
+        ${CMAKE_SOURCE_DIR}/core/shader/recompiler
+        ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR}
+        ${ANYPS5_SPIRV_HEADERS_INCLUDE_DIR}
+)
+target_link_libraries(agc_shader_precompile PRIVATE libSceAgcDriver libc)
+set_target_properties(agc_shader_precompile PROPERTIES CXX_EXTENSIONS OFF)
+if(MINGW)
+    target_link_options(agc_shader_precompile PRIVATE -municode)
+    add_custom_command(TARGET agc_shader_precompile POST_BUILD
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            "${replayCompilerDirectory}/libgcc_s_seh-1.dll"
+            "${replayCompilerDirectory}/libstdc++-6.dll"
+            "${replayCompilerDirectory}/libwinpthread-1.dll"
+            "$<TARGET_FILE_DIR:agc_shader_precompile>"
+            VERBATIM
+    )
+endif()
+configure_windows_unwind(agc_shader_precompile)
 
 add_library(agc_oracle_support STATIC tools/OracleCodeObject.cpp tools/OracleDispatch.cpp)
 target_include_directories(agc_oracle_support PUBLIC
@@ -1487,6 +1538,7 @@ if(BUILD_TESTING)
     set_property(TEST agc_driver_fill_completion_labels_inline APPEND PROPERTY ENVIRONMENT "APS5_LABEL_RUNS_INLINE=1")
     set_property(TEST agc_driver_fill_completion_labels_chain APPEND PROPERTY ENVIRONMENT "APS5_FILL_CHAIN=1")
     set_property(TEST agc_driver_fill_completion_labels_late APPEND PROPERTY ENVIRONMENT "APS5_LABEL_TRUST_LATE=1")
+    set_tests_properties(agc_driver_cpu_label_publish PROPERTIES TIMEOUT 30)
     if(WIN32)
         set_tests_properties(agc_driver_fill_completion_labels_cpu_overlap agc_driver_fill_completion_labels_cpu_disjoint agc_driver_fill_completion_labels_submitted agc_driver_fill_completion_labels_inline agc_driver_fill_completion_labels_chain agc_driver_fill_completion_labels_late PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
@@ -1526,4 +1578,4 @@ if(BUILD_TESTING)
     endif()
 endif()
 
-target_sources(agc_driver_scattered_runs_tests PRIVATE tests/AllocationFailure.cpp)
+target_sources(agc_driver_scattered_runs_tests PRIVATE $<TARGET_OBJECTS:agc_allocation_failure_test_objects>)

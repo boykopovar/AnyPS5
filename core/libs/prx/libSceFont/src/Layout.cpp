@@ -15,6 +15,8 @@
 #include "prx/libSceFont/include/FontFreeType.hpp"
 #include "prx/libSceFont/include/FontInternal.hpp"
 
+constinit thread_local const char* renderOutputExportName = nullptr;
+
 namespace {
 
 using namespace Font;
@@ -68,20 +70,20 @@ void ClearVerticalLayout(std::uint8_t* outWords) {
     std::memset(outWords + 0x14, 0, 0x0C);
 }
 
-void FillImageMetrics(FontRenderOutput* result, const FontGlyphMetrics* metrics, float x, float y) {
-    const float leftF = x + metrics->Horizontal.bearingX;
-    const float topF = y + metrics->Horizontal.bearingY;
-    const float rightF = leftF + metrics->width;
-    const float bottomF = topF - metrics->height;
+void FillImageMetrics(FontRenderOutput& result, const FontGlyphMetrics& metrics, float x, float y) {
+    const float leftF = x + metrics.Horizontal.bearingX;
+    const float topF = y + metrics.Horizontal.bearingY;
+    const float rightF = leftF + metrics.width;
+    const float bottomF = topF - metrics.height;
     const auto left = FloorToInt(leftF);
     const auto top = CeilToInt(topF);
     const auto right = CeilToInt(rightF);
     const auto bottom = FloorToInt(bottomF);
-    const float advanceF = x + metrics->Horizontal.advance;
+    const float advanceF = x + metrics.Horizontal.advance;
     const auto advance = CeilToInt(advanceF);
-    result->ImageMetrics.bearingX = static_cast<float>(left) - x;
-    result->ImageMetrics.bearingY = static_cast<float>(top) - y;
-    result->ImageMetrics.advance = static_cast<float>(advance) - x;
+    result.ImageMetrics.bearingX = static_cast<float>(left) - x;
+    result.ImageMetrics.bearingY = static_cast<float>(top) - y;
+    result.ImageMetrics.advance = static_cast<float>(advance) - x;
     auto stride = advance;
     if (advanceF != static_cast<float>(advance)) {
         const auto candidate = static_cast<std::int64_t>((static_cast<float>(right) - rightF) + advanceF);
@@ -89,9 +91,24 @@ void FillImageMetrics(FontRenderOutput* result, const FontGlyphMetrics* metrics,
         if (advanceF <= rightF) stride = candidate;
         if (stride < candidate) stride = candidate;
     }
-    result->ImageMetrics.stride = static_cast<float>(stride) - x;
-    result->ImageMetrics.width = static_cast<std::uint32_t>(std::max<std::int64_t>(0, right - left));
-    result->ImageMetrics.height = static_cast<std::uint32_t>(std::max<std::int64_t>(0, top - bottom));
+    result.ImageMetrics.stride = static_cast<float>(stride) - x;
+    result.ImageMetrics.width = static_cast<std::uint32_t>(std::max<std::int64_t>(0, right - left));
+    result.ImageMetrics.height = static_cast<std::uint32_t>(std::max<std::int64_t>(0, top - bottom));
+}
+
+FT_Error LoadUnhintedGlyph(FT_Face face, FT_UInt glyphIndex, FT_Int32 flags) {
+    flags |= FT_LOAD_NO_HINTING | FT_LOAD_NO_BITMAP;
+    return FreeType::RoundsComponentOffsets(face, flags) ? FreeType::LoadRoundedComponents(face, glyphIndex, flags) : FT_Load_Glyph(face, glyphIndex, flags);
+}
+
+void FillVerticalMetrics(FT_Face face, FontGlyphMetrics& metrics, float ratioX, float ratioY) {
+    const bool vertical = FT_HAS_VERTICAL(face);
+    const FT_GlyphSlot slot = face->glyph;
+    const FT_Pos vertBearingX = vertical ? slot->metrics.vertBearingX : slot->metrics.horiBearingX - slot->metrics.horiAdvance / 2;
+    const FT_Pos vertBearingY = vertical ? slot->metrics.vertBearingY : (slot->metrics.vertAdvance - slot->metrics.height) / 2;
+    metrics.Vertical.bearingX = static_cast<float>(vertBearingX) / 64.0f * ratioX;
+    metrics.Vertical.bearingY = static_cast<float>(vertBearingY) / 64.0f * ratioY;
+    metrics.Vertical.advance = static_cast<float>(slot->metrics.vertAdvance) / 64.0f * ratioY;
 }
 
 void ApplyRenderSlant(FT_GlyphSlot slot, float slantRatio, FontGlyphMetrics& metrics, float scaleX) {
@@ -166,7 +183,8 @@ void BlitCoverageToSurface(std::uint8_t* targetBase, int widthByte, int bytesPer
 }
 
 int RenderGlyphIndexToSurface(FontObj& obj, std::uint32_t glyphIndex, float slantRatio, const FontRenderSurface& surface, float x, float y, FontGlyphMetrics* metrics, FontRenderOutput* result, FontState* state = nullptr) {
-    ClearRenderOutputs(metrics, result);
+    FontGlyphMetrics localMetrics{};
+    FontRenderOutput localResult{};
     if (!surface.buffer || surface.width < 0 || surface.height < 0 || surface.widthByte < 0 || surface.pixelSizeByte <= 0) return SCE_FONT_ERROR_NO_SUPPORT_SURFACE;
     const int bytesPerPixel = surface.pixelSizeByte;
     if (bytesPerPixel != 1 && bytesPerPixel != 4) return SCE_FONT_ERROR_NO_SUPPORT_SURFACE;
@@ -195,7 +213,7 @@ int RenderGlyphIndexToSurface(FontObj& obj, std::uint32_t glyphIndex, float slan
     int blitPitch = 0;
     bool blitMono = false;
     if (const RenderedGlyphCacheEntry* cached = state ? FindRenderedGlyph(*state, face, glyphIndex, xScale, yScale, xPpem, yPpem, slantBits, delta.x, delta.y) : nullptr) {
-        *metrics = cached->metrics;
+        localMetrics = cached->metrics;
         glyphW = cached->glyphW;
         glyphH = cached->glyphH;
         bitmapLeft = cached->bitmapLeft;
@@ -204,15 +222,16 @@ int RenderGlyphIndexToSurface(FontObj& obj, std::uint32_t glyphIndex, float slan
         blitPitch = glyphW;
     } else {
         FT_Set_Transform(face, nullptr, nullptr);
-        FT_Error error = FT_Load_Glyph(face, glyphIndex, FT_LOAD_NO_HINTING | FT_LOAD_NO_BITMAP | FT_LOAD_VERTICAL_LAYOUT);
+        FT_Error error = LoadUnhintedGlyph(face, glyphIndex, FT_LOAD_VERTICAL_LAYOUT);
         if (error != 0 || !face->glyph) return SCE_FONT_ERROR_NO_SUPPORT_GLYPH;
         const FT_GlyphSlot slot = face->glyph;
-        metrics->width = static_cast<float>(slot->metrics.width) / 64.0f;
-        metrics->height = static_cast<float>(slot->metrics.height) / 64.0f;
-        metrics->Horizontal.bearingX = static_cast<float>(slot->metrics.horiBearingX) / 64.0f;
-        metrics->Horizontal.bearingY = static_cast<float>(slot->metrics.horiBearingY) / 64.0f;
-        metrics->Horizontal.advance = static_cast<float>(slot->metrics.horiAdvance) / 64.0f;
-        ApplyRenderSlant(slot, slantRatio, *metrics, 1.0f);
+        localMetrics.width = static_cast<float>(slot->metrics.width) / 64.0f;
+        localMetrics.height = static_cast<float>(slot->metrics.height) / 64.0f;
+        localMetrics.Horizontal.bearingX = static_cast<float>(slot->metrics.horiBearingX) / 64.0f;
+        localMetrics.Horizontal.bearingY = static_cast<float>(slot->metrics.horiBearingY) / 64.0f;
+        localMetrics.Horizontal.advance = static_cast<float>(slot->metrics.horiAdvance) / 64.0f;
+        FillVerticalMetrics(face, localMetrics, 1.0f, 1.0f);
+        ApplyRenderSlant(slot, slantRatio, localMetrics, 1.0f);
         if (slot->format == FT_GLYPH_FORMAT_OUTLINE) FT_Outline_Translate(&slot->outline, delta.x, delta.y);
         error = FT_Render_Glyph(slot, FT_RENDER_MODE_NORMAL);
         if (error != 0) return SCE_FONT_ERROR_NO_SUPPORT_GLYPH;
@@ -226,7 +245,7 @@ int RenderGlyphIndexToSurface(FontObj& obj, std::uint32_t glyphIndex, float slan
             entry.glyphH = glyphH;
             entry.bitmapLeft = bitmapLeft;
             entry.bitmapTop = bitmapTop;
-            entry.metrics = *metrics;
+            entry.metrics = localMetrics;
             UnpackGlyphBitmap(slot->bitmap, glyphW, glyphH, entry.pixels);
             blitSource = entry.pixels.data();
             blitPitch = glyphW;
@@ -236,6 +255,7 @@ int RenderGlyphIndexToSurface(FontObj& obj, std::uint32_t glyphIndex, float slan
             blitMono = slot->bitmap.pixel_mode == FT_PIXEL_MODE_MONO;
         }
     }
+    if (!OutputWritable(metrics) || !OutputWritable(result)) GuestFault_nid_no_patch(renderOutputExportName);
     const int destX = static_cast<int>(std::clamp<std::int64_t>(static_cast<std::int64_t>(std::floor(x)) + bitmapLeft, -0x40000000, std::numeric_limits<int>::max()));
     const int destY = static_cast<int>(std::clamp<std::int64_t>(static_cast<std::int64_t>(std::floor(y)) - bitmapTop, -0x40000000, std::numeric_limits<int>::max()));
     const int clipX0 = std::clamp(static_cast<int>(surface.sc_x0), 0, surface.width);
@@ -260,17 +280,18 @@ int RenderGlyphIndexToSurface(FontObj& obj, std::uint32_t glyphIndex, float slan
             BlitCoverageToSurface(targetBase, surface.widthByte, bytesPerPixel, blitSource, blitPitch, blitMono, destX, destY, startRow, endRow, startColumn, endColumn);
         }
     }
-    result->stage = nullptr;
-    result->SurfaceImage.widthByte = static_cast<std::uint32_t>(surface.widthByte);
-    result->SurfaceImage.pixelSizeByte = static_cast<std::uint8_t>(surface.pixelSizeByte);
-    result->SurfaceImage.pixelFormat = 0;
-    result->SurfaceImage.pad16 = 0;
-    result->UpdateRect.x = static_cast<std::uint32_t>(std::max(updateX, 0));
-    result->UpdateRect.y = static_cast<std::uint32_t>(std::max(updateY, 0));
-    result->UpdateRect.w = static_cast<std::uint32_t>(std::max(updateW, 0));
-    result->UpdateRect.h = static_cast<std::uint32_t>(std::max(updateH, 0));
-    result->SurfaceImage.address = static_cast<std::uint8_t*>(surface.buffer) + static_cast<std::size_t>(result->UpdateRect.y) * static_cast<std::size_t>(surface.widthByte) + static_cast<std::size_t>(result->UpdateRect.x) * static_cast<std::size_t>(bytesPerPixel);
-    FillImageMetrics(result, metrics, x, y);
+    localResult.stage = nullptr;
+    localResult.SurfaceImage.widthByte = static_cast<std::uint32_t>(surface.widthByte);
+    localResult.SurfaceImage.pixelSizeByte = static_cast<std::uint8_t>(surface.pixelSizeByte);
+    localResult.SurfaceImage.pixelFormat = 0;
+    localResult.SurfaceImage.pad16 = 0;
+    localResult.UpdateRect.x = static_cast<std::uint32_t>(std::max(updateX, 0));
+    localResult.UpdateRect.y = static_cast<std::uint32_t>(std::max(updateY, 0));
+    localResult.UpdateRect.w = static_cast<std::uint32_t>(std::max(updateW, 0));
+    localResult.UpdateRect.h = static_cast<std::uint32_t>(std::max(updateH, 0));
+    localResult.SurfaceImage.address = static_cast<std::uint8_t*>(surface.buffer) + static_cast<std::size_t>(localResult.UpdateRect.y) * static_cast<std::size_t>(surface.widthByte) + static_cast<std::size_t>(localResult.UpdateRect.x) * static_cast<std::size_t>(bytesPerPixel);
+    FillImageMetrics(localResult, localMetrics, x, y);
+    if (!CopyOutGuest(metrics, localMetrics) || !CopyOutGuest(result, localResult)) GuestFault_nid_no_patch(renderOutputExportName);
     return SCE_FONT_OK;
 }
 
@@ -501,7 +522,7 @@ int Font::GetCharGlyphMetrics(FontHandle handle, std::uint32_t code, FontGlyphMe
     FT_F26Dot6 usedH = key.charH;
     if (SetStateFaceCharSize(*state, face, key.charW, key.charH, key.dpiX, key.dpiY, &usedW, &usedH) != 0) return finish(SCE_FONT_ERROR_NO_SUPPORT_GLYPH);
     FT_Set_Transform(face, nullptr, nullptr);
-    if (FT_Load_Glyph(face, glyphIndex, FT_LOAD_NO_HINTING | FT_LOAD_NO_BITMAP | FT_LOAD_VERTICAL_LAYOUT) != 0) return finish(SCE_FONT_ERROR_NO_SUPPORT_GLYPH);
+    if (LoadUnhintedGlyph(face, glyphIndex, FT_LOAD_VERTICAL_LAYOUT) != 0) return finish(SCE_FONT_ERROR_NO_SUPPORT_GLYPH);
     const auto ratio = [](FT_F26Dot6 requested, FT_F26Dot6 applied) {
         if (requested == 0 || applied == 0) return 1.0f;
         const double value = static_cast<double>(std::llabs(static_cast<long long>(requested))) / static_cast<double>(std::llabs(static_cast<long long>(applied)));
@@ -516,12 +537,7 @@ int Font::GetCharGlyphMetrics(FontHandle handle, std::uint32_t code, FontGlyphMe
     localMetrics.Horizontal.bearingX = static_cast<float>(slot->metrics.horiBearingX) / 64.0f * ratioX;
     localMetrics.Horizontal.bearingY = static_cast<float>(slot->metrics.horiBearingY) / 64.0f * ratioY;
     localMetrics.Horizontal.advance = static_cast<float>(slot->metrics.horiAdvance) / 64.0f * ratioX;
-    const bool vertical = FT_HAS_VERTICAL(face);
-    const FT_Pos vertBearingX = vertical ? slot->metrics.vertBearingX : slot->metrics.horiBearingX - slot->metrics.horiAdvance / 2;
-    const FT_Pos vertBearingY = vertical ? slot->metrics.vertBearingY : (slot->metrics.vertAdvance - slot->metrics.height) / 2;
-    localMetrics.Vertical.bearingX = static_cast<float>(vertBearingX) / 64.0f * ratioX;
-    localMetrics.Vertical.bearingY = static_cast<float>(vertBearingY) / 64.0f * ratioY;
-    localMetrics.Vertical.advance = static_cast<float>(slot->metrics.vertAdvance) / 64.0f * ratioY;
+    FillVerticalMetrics(face, localMetrics, ratioX, ratioY);
     if (useCachedStyle) ApplyRenderSlant(slot, style->slant_ratio, localMetrics, ratioX);
     StoreGlyphMetrics(*state, key, localMetrics);
     if (!CopyOutGuest(metrics, localMetrics)) return finish(SCE_FONT_ERROR_INVALID_PARAMETER);
@@ -609,8 +625,14 @@ int Font::RenderCodeWithStyle(FontHandle handle, std::uint32_t code, const Style
         if (entry) ReleaseFontCtxEntryLock(entry, modeLow, lockWord);
         return fail(SCE_FONT_ERROR_FATAL);
     }
+    struct HeldCtxLock {
+        FontCtxEntry* entry;
+        std::uint32_t modeLow;
+        std::uint32_t lockWord;
+        ~HeldCtxLock() { ReleaseFontCtxEntryLock(entry, modeLow, lockWord); }
+    };
+    const HeldCtxLock heldCtxLock{entry, modeLow, lockWord};
     const auto finish = [&](int rc) {
-        ReleaseFontCtxEntryLock(entry, modeLow, lockWord);
         if (rc != SCE_FONT_OK) ClearRenderOutputs(metrics, result);
         return rc;
     };
@@ -665,7 +687,7 @@ bool Font::BuildTrueOutline(GeneratedGlyph& glyph) {
     FT_F26Dot6 usedH = charH;
     if (SetStateFaceCharSize(*state, face, charW, charH, 72, 72, &usedW, &usedH) != 0 || usedW != charW || usedH != charH) return false;
     FT_Set_Transform(face, nullptr, nullptr);
-    if (FT_Load_Glyph(face, glyphIndex, FT_LOAD_NO_HINTING | FT_LOAD_NO_BITMAP) != 0) return false;
+    if (LoadUnhintedGlyph(face, glyphIndex, FT_LOAD_DEFAULT) != 0) return false;
     const FT_GlyphSlot slot = face->glyph;
     if (!slot || slot->format != FT_GLYPH_FORMAT_OUTLINE) return false;
     const FT_Outline& outline = slot->outline;

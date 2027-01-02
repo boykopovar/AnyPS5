@@ -444,12 +444,13 @@ auto WithCheckedOutputs(char** end, int* error, TConvert convert) {
     const int saved = guestErrno;
     char* stop = nullptr;
     int status = 0;
-    const auto value = convert(&stop, &status);
+    const bool aliased = error == &guestErrno;
+    const auto value = convert(&stop, aliased ? error : &status);
     const int converted = guestErrno;
     guestErrno = saved;
-    StoreError(error, status);
+    if (!aliased) StoreError(error, status);
     StoreEnd(end, stop);
-    guestErrno = error == &guestErrno ? status : converted;
+    guestErrno = converted;
     return value;
 }
 
@@ -572,6 +573,12 @@ short ClassifyValue(TFloat value) {
     if (magnitude == infinity) return Infinite;
     if (magnitude == 0) return Zero;
     return magnitude < normal ? Denormal : Finite;
+}
+
+template<typename TFloat>
+bool IsUnitMultiplier(TFloat value) {
+    using Bits = ExpBits<TFloat>;
+    return std::bit_cast<Bits>(value) == std::bit_cast<Bits>(TFloat{1});
 }
 
 template<typename TFloat>
@@ -709,7 +716,7 @@ short APS5_VABI _Exp_nid_postfix(double* value, double y, std::int64_t offset) {
         const short kind = ScaleProduct(output, y, offset);
         return WriteExpValue(value, output, kind, "_Exp");
     }
-    if (offset == 0 && x == 1.0 && y == 1.0) return WriteExpValue(value, E, Finite, "_Exp");
+    if (offset == 0 && x == 1.0 && IsUnitMultiplier(y)) return WriteExpValue(value, E, Finite, "_Exp");
     if (x < -HugeExp) {
         output = 0.0 * y;
         return WriteExpValue(value, output, Zero, "_Exp");
@@ -775,7 +782,7 @@ short APS5_VABI _FExp_nid_no_patch(float* value, float y, std::int64_t offset) {
         const short kind = ScaleProduct(output, y, offset);
         return WriteExpValue(value, output, kind, "_FExp");
     }
-    if (offset == 0 && x == 1.0f && y == 1.0f) return WriteExpValue(value, E, Finite, "_FExp");
+    if (offset == 0 && x == 1.0f && IsUnitMultiplier(y)) return WriteExpValue(value, E, Finite, "_FExp");
     if (x < -HugeExp) {
         output = 0.0f * y;
         return WriteExpValue(value, output, Zero, "_FExp");

@@ -15,6 +15,7 @@
 #include "prx/libc/include/HostThreadLocal.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/Shutdown.hpp"
+#include "prx/libkernel/DirectMemory/DirectMemory.hpp"
 #include "prx/libkernel/Time/include/Time.hpp"
 #include <algorithm>
 #include <array>
@@ -684,6 +685,12 @@ void FrameRecorder::emitDelta(std::optional<std::uint32_t> releasing, std::span<
     }
     if (releasing && !settle(releasing)) return;
     auto added = newRanges();
+    for (std::size_t index = 0; index < ranges.size(); ++index) {
+        auto& range = ranges[index];
+        if (range.directAlias && !range.readable && aliasReadable(range)) {
+            added.push_back(index);
+        }
+    }
     if ((!added.empty() || std::ranges::any_of(ranges, [](const Range& range) { return gpuHostRange(range); })) && !settle(releasing)) return;
     std::ranges::sort(added);
     std::vector<std::size_t> owners;
@@ -698,7 +705,60 @@ void FrameRecorder::emitDelta(std::optional<std::uint32_t> releasing, std::span<
     for (std::size_t index = 0; index < owners.size(); ++index) ranges[owners[index]].since = spans[index].since;
 }
 
+std::map<std::size_t, FrameRecorder::AliasFragments> FrameRecorder::identifyDirectAliases() {
+    constexpr std::uint64_t MappingAlignment = 65536;
+    constexpr auto RequiredAccess = FrameRangeAccess::Readable | FrameRangeAccess::Writable |
+                                   FrameRangeAccess::Gpu | FrameRangeAccess::GpuWritable;
+    const auto readableView = [&](const Range& range) {
+        return range.kind != FrameRangeKind::Host && range.readable && (range.access & RequiredAccess) == RequiredAccess;
+    };
+    std::map<std::pair<std::uint64_t, std::uint64_t>, AliasFragments> sharedRanges;
+    for (std::size_t index = 0; index < ranges.size(); ++index) {
+        const auto address = ranges[index].address;
+        if (address % MappingAlignment != 0 || !readableView(ranges[index])) continue;
+        std::uintptr_t end = 0;
+        std::uint64_t offset = 0;
+        if (!KernelDirectReadWriteView_nid_no_patch(address, &end, &offset) ||
+            end <= address || end % MappingAlignment != 0 || offset % MappingAlignment != 0) continue;
+        auto cursor = address;
+        auto next = index;
+        while (next < ranges.size() && cursor < end) {
+            const auto& fragment = ranges[next];
+            if (fragment.address != cursor || fragment.bytes > end - cursor || !readableView(fragment)) break;
+            cursor += fragment.bytes;
+            ++next;
+        }
+        if (cursor == end) {
+            sharedRanges[{offset, end - address}].emplace_back(index, next);
+            index = next - 1;
+        }
+    }
+    std::lock_guard lock(gpuStoresMutex);
+    std::map<std::size_t, AliasFragments> aliases;
+    for (auto& [key, mappings] : sharedRanges) {
+        if (mappings.size() < 2) continue;
+        for (const auto& [first, end] : mappings) {
+            aliasViews.Add(ranges[first].address, key.second, ranges[mappings.front().first].address);
+            bool watched = false;
+#if defined(__linux__) || defined(__APPLE__)
+            watched = GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(ranges[first].address, key.second);
+#endif
+            ranges[first].directAlias = Range::DirectAlias{key.first, key.second, watched};
+            for (auto index = first + 1; index < end; ++index) ranges[index].directAlias = Range::DirectAlias{};
+        }
+        const auto first = mappings.front().first;
+        aliases.emplace(first, std::move(mappings));
+    }
+    return aliases;
+}
+
 void FrameRecorder::writeRange(Range& range) {
+    if (const auto& alias = range.directAlias) {
+        if (alias->bytes == 0) return;
+        const auto access = range.access | (alias->watched ? FrameRangeAccess::AliasWatched : 0u);
+        range.recordOffset = writer->WriteRange(range.address, alias->bytes, FrameRangeKind::DirectAlias, 0x04u, access, range.recordOffset, alias->offset);
+        return;
+    }
     range.recordOffset = writer->WriteRange(range.address, range.bytes, range.kind, range.protection, range.access, range.recordOffset);
 }
 
@@ -911,10 +971,15 @@ void FrameRecorder::writeDelta(std::span<Span> spans, std::span<const std::pair<
     MergeOverlappingBlocks(blocks);
     const auto controlsMatch = [&](std::uint64_t address, std::span<const std::byte> bytes) {
         for (const auto& [control, sampled] : releaseControls) {
-            if (control < address || control - address >= bytes.size() || sizeof(sampled) > bytes.size() - (control - address)) continue;
-            std::uint32_t value = 0;
-            std::memcpy(&value, bytes.data() + (control - address), sizeof(value));
-            if (value != sampled) {
+            const auto translated = aliasViews.Address(control);
+            bool matches = true;
+            aliasViews.ForEach(address, bytes.size(), [&](auto canonical, auto offset, auto length) {
+                if (translated < canonical || translated - canonical >= length || sizeof(sampled) > length - (translated - canonical)) return;
+                std::uint32_t value = 0;
+                std::memcpy(&value, bytes.data() + offset + (translated - canonical), sizeof(value));
+                matches = matches && value == sampled;
+            });
+            if (!matches) {
                 stop("stopped: a REWIND control changed while recording its release delta");
                 return false;
             }
@@ -936,6 +1001,7 @@ void FrameRecorder::writeDelta(std::span<Span> spans, std::span<const std::pair<
     for (const auto index : added) {
         auto& range = ranges[index];
         settleTrapped(range);
+        if (range.directAlias && !range.readable) range.readable = aliasReadable(range);
         writeRange(range);
         const bool collected = collectsDeltas(range);
         if (collected) range.since = GuestMemory::CollectWrittenBlocks(range.address, static_cast<std::size_t>(range.bytes), std::numeric_limits<std::uint64_t>::max(), written);
@@ -991,28 +1057,51 @@ void FrameRecorder::endGpuStores() {
 
 void FrameRecorder::noteGpuStore(std::uint64_t address, std::span<const std::byte> bytes) {
     std::lock_guard lock(gpuStoresMutex);
-    gpuStores.Store(address, bytes);
+    aliasViews.ForEach(address, bytes.size(), [&](auto canonical, auto offset, auto length) {
+        if (bytes.size() > GpuStores::WordLimit) gpuStores.Forget(canonical, canonical + length);
+        else gpuStores.Store(canonical, bytes.subspan(offset, length));
+    });
 }
 
 void FrameRecorder::noteGpuFill(std::uint64_t address, std::uint64_t bytes, const std::array<std::uint32_t, 4>& pattern) {
     std::lock_guard lock(gpuStoresMutex);
-    gpuStores.Fill(address, bytes, pattern);
+    aliasViews.ForEach(address, bytes, [&](auto canonical, auto offset, auto length) {
+        if (address % 4 != 0 || bytes % 4 != 0) {
+            gpuStores.Forget(canonical, canonical + length);
+            return;
+        }
+        auto rotated = pattern;
+        std::ranges::rotate(rotated, rotated.begin() + (offset % 16) / 4);
+        gpuStores.Fill(canonical, length, rotated);
+    });
 }
 
 void FrameRecorder::keepTitleWords(std::uint64_t address, std::span<const std::byte> bytes, std::vector<std::pair<std::size_t, std::size_t>>& runs, bool zero, std::span<const std::pair<std::uint64_t, std::uint32_t>> controls) {
     std::lock_guard lock(gpuStoresMutex);
-    auto driverBytes = gpuStores.KeepTitleWords(address, bytes, runs, zero);
-    const auto end = address + bytes.size();
+    runs.clear();
+    std::vector<std::pair<std::size_t, std::size_t>> piece;
+    std::uint64_t driverBytes = 0;
+    aliasViews.ForEach(address, bytes.size(), [&](auto canonical, auto offset, auto length) {
+        if (length == bytes.size()) {
+            driverBytes += gpuStores.KeepTitleWords(canonical, bytes, runs, zero);
+            return;
+        }
+        driverBytes += gpuStores.KeepTitleWords(canonical, bytes.subspan(offset, length), piece, zero);
+        for (const auto& [first, count] : piece) runs.emplace_back(offset + first, count);
+    });
     std::uint64_t kept = 0;
     for (const auto& [offset, length] : runs) kept += length;
     bool forced = false;
     for (const auto& [control, value] : controls) {
-        const auto first = std::max(address, control);
-        const auto stop = std::min(end, control + sizeof(value));
-        if (first >= stop) continue;
-        runs.emplace_back(static_cast<std::size_t>(first - address), static_cast<std::size_t>(stop - first));
-        gpuStores.Forget(first, stop);
-        forced = true;
+        const auto translated = aliasViews.Address(control);
+        aliasViews.ForEach(address, bytes.size(), [&](auto canonical, auto offset, auto length) {
+            const auto first = std::max(canonical, translated);
+            const auto stop = std::min(canonical + length, translated + sizeof(value));
+            if (first >= stop) return;
+            runs.emplace_back(offset + first - canonical, stop - first);
+            gpuStores.Forget(first, stop);
+            forced = true;
+        });
     }
     if (forced) {
         std::ranges::sort(runs);
@@ -1203,6 +1292,58 @@ void FrameRecorder::snapshot(Range& range, const std::function<void(std::uint64_
     }
 }
 
+bool FrameRecorder::aliasReadable(const Range& range) {
+    if (aliasReadableForTest) return aliasReadableForTest(range.address, range.bytes);
+    return GuestMemory::Accessible(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(range.address)), range.bytes);
+}
+
+void FrameRecorder::snapshotAliases(const AliasFragments& mappings, const std::function<void(std::uint64_t, std::span<const std::byte>)>& inspect) {
+    const auto& canonical = ranges[mappings.front().first];
+    std::vector<std::size_t> fragments;
+    for (const auto& [first, end] : mappings) {
+        for (auto index = first; index < end; ++index) {
+            auto& fragment = ranges[index];
+            settleTrapped(fragment);
+            if (fragment.readable && !fragment.trapped) fragment.readable = aliasReadable(fragment);
+        }
+        writeRange(ranges[first]);
+        fragments.push_back(first);
+    }
+    std::vector<std::byte> bytes;
+    for (std::uint64_t offset = 0; offset < canonical.directAlias->bytes;) {
+        if (abandonIfDiskLow()) return;
+        auto count = std::min<std::uint64_t>(SnapshotPieceBytes, canonical.directAlias->bytes - offset);
+        std::optional<std::uint64_t> source;
+        for (std::size_t view = 0; view < mappings.size(); ++view) {
+            const auto begin = ranges[mappings[view].first].address + offset;
+            auto& index = fragments[view];
+            while (ranges[index].address + ranges[index].bytes <= begin) ++index;
+            const auto& fragment = ranges[index];
+            count = std::min(count, fragment.address + fragment.bytes - begin);
+            if (!source && fragment.readable) source = begin;
+        }
+        if (source) {
+            bytes.resize(static_cast<std::size_t>(count));
+            for (const auto& mapping : mappings) {
+                const auto address = ranges[mapping.first].address + offset;
+                if (address != *source) GuestMemory::FlushGpuWrites(address, bytes.size());
+            }
+            readGuest(*source, bytes);
+            for (const auto& mapping : mappings) {
+                const auto address = ranges[mapping.first].address + offset;
+                inspect(address, bytes);
+                seedComparedBytes(address, bytes);
+                snapshotBytes += writer->WriteSnapshot(address, bytes);
+            }
+        } else {
+            writer->WriteRange(canonical.address + offset, count, FrameRangeKind::Unwatched,
+                               FrameMemoryChunk::NoAccess, FrameRangeAccess::AliasUnread);
+            unreadableBytes += count;
+        }
+        offset += count;
+    }
+}
+
 void FrameRecorder::readGuest(std::uint64_t address, std::span<std::byte> bytes) {
     hostOnlySampleBytes += ReadAroundRanges(address, bytes, Graphics::HostOnlySampleRanges(address, bytes.size()), GuestMemory::ReadCommitted);
 }
@@ -1247,6 +1388,10 @@ void FrameRecorder::SetBeforeSnapshotForTest(std::function<void()> observer) {
 
 void FrameRecorder::SetAdmissionWaitForTest(std::function<void()> wait) {
     admissionWaitForTest = std::move(wait);
+}
+
+void FrameRecorder::SetAliasReadableForTest(std::function<bool(std::uint64_t, std::uint64_t)> readable) {
+    aliasReadableForTest = std::move(readable);
 }
 
 bool FrameRecorder::NotingGpuStoresForTest() {
@@ -1332,6 +1477,10 @@ void FrameRecorder::start(std::unique_lock<std::mutex>& lock) {
         GuestMemory::SetOwnStoreCompare(false);
         GuestMemory::SetLeftWatchCompare(false);
         endGpuStores();
+        {
+            std::lock_guard lock(gpuStoresMutex);
+            aliasViews = {};
+        }
         ranges.clear();
         comparedEdges.clear();
         hostPageHashes.clear();
@@ -1361,6 +1510,7 @@ void FrameRecorder::start(std::unique_lock<std::mutex>& lock) {
     allocationsGeneration = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
     ranges = committedRanges();
     writer = std::make_unique<FrameCaptureWriter>(directory, 1, FrameCaptureWriter::CachedDeltaBytes, FrameCaptureWriter::CallsVersion, busy);
+    const auto aliases = identifyDirectAliases();
     notingGpuStores = true;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> written;
     for (auto& range : ranges) {
@@ -1370,7 +1520,7 @@ void FrameRecorder::start(std::unique_lock<std::mutex>& lock) {
     if (beforeSnapshotForTest) beforeSnapshotForTest();
     struct SnapshotCommandRange {
         DriverDetail::CaptureCommandRange expected;
-        std::uint64_t read = 0;
+        FrameSnapshotPieces pieces{expected.address, expected.bytes};
         std::uint64_t hash = DriverDetail::CaptureCommandRange::HashStart;
     };
     struct SnapshotWait {
@@ -1396,17 +1546,17 @@ void FrameRecorder::start(std::unique_lock<std::mutex>& lock) {
             wait.read += piece.size();
         }
         for (auto& range : checked) {
-            const auto next = range.expected.address + range.read;
-            const auto end = std::min(address + bytes.size(), range.expected.address + range.expected.bytes);
-            if (next < address || next >= end) continue;
-            const auto piece = bytes.subspan(next - address, end - next);
-            range.hash = DriverDetail::CaptureCommandRange::Hash(piece, range.hash);
-            range.read += piece.size();
+            range.pieces.Add(address, bytes, [&](std::span<const std::byte> piece) { range.hash = DriverDetail::CaptureCommandRange::Hash(piece, range.hash); });
         }
     };
-    for (auto& range : ranges) {
-        settleTrapped(range);
-        snapshot(range, inspect);
+    for (std::size_t index = 0; index < ranges.size(); ++index) {
+        auto& range = ranges[index];
+        if (const auto group = aliases.find(index); group != aliases.end()) {
+            snapshotAliases(group->second, inspect);
+        } else if (!range.directAlias) {
+            settleTrapped(range);
+            snapshot(range, inspect);
+        }
         if (!writer) return;
     }
     for (const auto page : prologueHostPages) {
@@ -1441,7 +1591,7 @@ void FrameRecorder::start(std::unique_lock<std::mutex>& lock) {
         std::string refusal;
         const bool resumable = driver.ParkedSubmissions(still, finished, refusal);
         const bool commandsMatch = std::ranges::all_of(checked, [](const auto& range) {
-            return range.read == range.expected.bytes && range.hash == range.expected.hash;
+            return range.pieces.Complete() && range.hash == range.expected.hash;
         });
         const bool waitsBlocked = std::ranges::all_of(waits, [](const auto& snapshot) {
             const auto& wait = snapshot.expected;

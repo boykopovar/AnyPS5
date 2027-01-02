@@ -260,6 +260,9 @@ void SafePointerGuards() {
         RequireFault([&] { ctime_s_nid_postfix(text, 100, nullptr); }, "ctime_s terminator on an unwritable page");
         const auto* const unreadable = reinterpret_cast<const std::int64_t*>(pages.End());
         Require(ctime_s_nid_postfix(output.data(), textBytes, unreadable) == EINVAL && output[0] == '\0', "ctime_s with an unreadable time");
+        output.fill('#');
+        Require(asctime_s_nid_postfix(output.data(), textBytes - 1, reinterpret_cast<const GuestTm*>(pages.End())) == EINVAL, "asctime_s with a short buffer does not read the time");
+        Require(output[0] == '\0' && output[1] == '#', "asctime_s empties a short buffer");
     }
     {
         Pages pages;

@@ -1,11 +1,32 @@
 #include "prx/libSceVideoOut/include/ImeTextInput.hpp"
+#include "prx/libSceIme/include/ImeHostText.hpp"
 #include "prx/libSceIme/include/ImeInput.hpp"
 
+#include <algorithm>
 #include <cstring>
 
 #include "SDL_keyboard.h"
 
 namespace {
+
+void PublishPreedit(const char* text, std::size_t size, std::int32_t start, std::int32_t length) {
+#ifdef __APPLE__
+    const std::int64_t firstUnit = std::max(start, 0);
+    const std::int64_t endUnit = firstUnit + std::max(length, 0);
+    std::int64_t unit = 0;
+    start = 0;
+    length = 0;
+    for (const char32_t point : ImeHostText::DecodeUtf8Lenient(text, size, true)) {
+        if (unit >= endUnit) break;
+        if (!ImeHostText::IsControl(point)) {
+            if (unit < firstUnit) ++start;
+            else ++length;
+        }
+        unit += point >= 0x10000 ? 2 : 1;
+    }
+#endif
+    ImePublishPreedit_nid_postfix(text, size, start, length);
+}
 
 bool IsPasteShortcut(const SDL_KeyboardEvent& key) {
     const unsigned modifiers = key.keysym.mod;
@@ -26,16 +47,15 @@ void ImeTextInput::HandleEvent(const SDL_Event& event, unsigned windowId) {
     switch (event.type) {
         case SDL_TEXTEDITING_EXT:
             if (event.editExt.windowID != windowId || event.editExt.text == nullptr) return;
-            ImePublishPreedit_nid_postfix(event.editExt.text, std::strlen(event.editExt.text), event.editExt.start, event.editExt.length);
+            PublishPreedit(event.editExt.text, std::strlen(event.editExt.text), event.editExt.start, event.editExt.length);
             return;
-        case SDL_TEXTEDITING:
+        case SDL_TEXTEDITING: {
             if (event.edit.windowID != windowId) return;
-            static_assert(sizeof(input.text) >= sizeof(event.edit.text));
-            std::memcpy(input.text, event.edit.text, sizeof(event.edit.text));
-            input.kind = ImeHostInputKind::Preedit;
-            input.start = event.edit.start;
-            input.length = event.edit.length;
-            break;
+            const auto& text = event.edit.text;
+            const auto size = std::find(text, text + sizeof(text), '\0') - text;
+            PublishPreedit(text, size, event.edit.start, event.edit.length);
+            return;
+        }
         case SDL_TEXTINPUT:
             if (event.text.windowID != windowId) return;
             static_assert(sizeof(input.text) >= sizeof(event.text.text));

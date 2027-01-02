@@ -52,7 +52,16 @@ SDLButton:b = Cross
 SDLButton:back = None
 ```
 
-Jede SDL-Taste darf einmal pro Geltungsbereich und Datei vorkommen. Eine weggelassene Taste behält ihre Standardzuordnung oder ihre Zuordnung aus der gemeinsamen Datei. Überschreibungen ohne Spielerpräfix gelten für alle Controller-Plätze. Bei SDL-Tastennamen wird Groß- und Kleinschreibung nicht unterschieden; sie umfassen je nach Gerät `a`, `b`, `x`, `y`, `back`, `start`, `leftshoulder`, `rightshoulder`, `leftstick`, `rightstick`, `dpup`, `dpdown`, `dpleft`, `dpright`, `guide`, `misc1`, `paddle1` bis `paddle4` und `touchpad`. Das Ziel akzeptiert dieselben Tastennamen wie `PAD:`-Kombinationen oder `None`. Eine Zuordnung auf `L2` oder `R2` erzeugt einen vollen Triggerdruck. `PAD:`-Hotkeys folgen den resultierenden Zuordnungen der PlayStation-Tasten.
+Jede SDL-Taste darf einmal pro Geltungsbereich und Datei vorkommen. Eine weggelassene Taste behält ihre Standardzuordnung oder ihre Zuordnung aus der gemeinsamen Datei. Überschreibungen ohne Spielerpräfix gelten für alle Controller-Plätze. Bei SDL-Tastennamen wird Groß- und Kleinschreibung nicht unterschieden; sie umfassen je nach Gerät `a`, `b`, `x`, `y`, `back`, `start`, `leftshoulder`, `rightshoulder`, `leftstick`, `rightstick`, `dpup`, `dpdown`, `dpleft`, `dpright`, `guide`, `misc1`, `paddle1` bis `paddle4` und `touchpad`. Das Ziel akzeptiert dieselben Tastennamen wie `PAD:`-Kombinationen, außerdem `TouchLeft`, `TouchRight` und `None`. Eine Zuordnung auf `L2` oder `R2` erzeugt einen vollen Triggerdruck. `PAD:`-Hotkeys folgen den resultierenden Zuordnungen der PlayStation-Tasten.
+
+Mit `TouchLeft` und `TouchRight` kannst du den Controller-Tasten auch Klicks auf die linke und rechte Hälfte des Touchpads zuweisen. Nutzt ein Spiel diese Hälften für Select und Start, füge die folgenden Zeilen in das [Profil pro App](#profile-pro-app) ein. Sie ersetzen die Standardbelegung von View und Menü auf einem Xbox-Controller.
+
+```ini
+SDLButton:back = TouchLeft
+SDLButton:start = TouchRight
+```
+
+Ein Tastendruck löst einen Klick in der Mitte der jeweiligen Hälfte aus. Hältst du beide Tasten gleichzeitig gedrückt, hat die rechte Hälfte Vorrang. Berührst du ein echtes Touchpad, bleibt die tatsächliche Position deines Fingers erhalten.
 
 ### Controller-Sticks und -Trigger neu zuordnen
 

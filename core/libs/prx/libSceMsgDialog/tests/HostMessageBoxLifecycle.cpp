@@ -148,6 +148,12 @@ void TestUninterrupted() {
     Require(sceMsgDialogGetStatus() == StatusFinished, "cancelled host box finishes");
     Require(sceMsgDialogGetResult(&result) == 0 && result.button_id == 2, "cancelled host box uses cancel button");
 
+    Param okCancel(MsgDialog::ButtonTypeOkCancel);
+    ResetGate(MsgDialog::HostBoxAnswer{1});
+    ReleaseGate();
+    Require(sceMsgDialogOpen(&okCancel) == 0, "open host box with Cancel");
+    Require(sceMsgDialogGetResult(&result) == 0 && result.result == 1 && result.button_id == 0, "host Cancel was reported as No");
+
     ResetGate(std::nullopt);
     ReleaseGate();
     Require(sceMsgDialogOpen(&yesNo) == 0, "open unavailable host box");
@@ -185,7 +191,7 @@ void TestTerminateDuringHostBox(std::optional<MsgDialog::HostBoxAnswer> answer, 
     Require(PollSession() == ModalDialogState::Idle, "terminated dialog must not open overlay after host box return");
 }
 
-void TestCloseDuringHostBox(std::int32_t buttonType, int expectedButtonId, std::optional<MsgDialog::HostBoxAnswer> answer, const char* label) {
+void TestCloseDuringHostBox(std::int32_t buttonType, std::optional<MsgDialog::HostBoxAnswer> answer, const char* label) {
     ResetAll();
     Require(sceMsgDialogInitialize() == 0, label);
     Param param(buttonType);
@@ -200,7 +206,7 @@ void TestCloseDuringHostBox(std::int32_t buttonType, int expectedButtonId, std::
     Require(openResult == 0, label);
     Require(sceMsgDialogGetStatus() == StatusFinished, "closed dialog must stay finished after host box return");
     MsgDialogResult result{};
-    Require(sceMsgDialogGetResult(&result) == 0 && result.button_id == expectedButtonId, "closed dialog must keep button id after host box return");
+    Require(sceMsgDialogGetResult(&result) == 0 && result.result == 0 && result.button_id == 0, "a late host answer picked a button after close");
     Require(PollSession() == ModalDialogState::Idle, "closed dialog must not open overlay after host box return");
 }
 
@@ -297,10 +303,10 @@ int main() {
     TestTerminateDuringHostBox(MsgDialog::HostBoxAnswer{1}, "terminate while host box answered");
     TestTerminateDuringHostBox(MsgDialog::HostBoxAnswer{std::nullopt}, "terminate while host box cancelled");
     TestTerminateDuringHostBox(std::nullopt, "terminate while host box unavailable");
-    TestCloseDuringHostBox(MsgDialog::ButtonTypeYesNoFocusNo, MsgDialog::ButtonIdNo, MsgDialog::HostBoxAnswer{0}, "close focus-no while host box answered");
-    TestCloseDuringHostBox(MsgDialog::ButtonTypeYesNo, MsgDialog::ButtonIdOk, MsgDialog::HostBoxAnswer{1}, "close yes-no while host box answered");
-    TestCloseDuringHostBox(MsgDialog::ButtonTypeYesNoFocusNo, MsgDialog::ButtonIdNo, MsgDialog::HostBoxAnswer{std::nullopt}, "close while host box cancelled");
-    TestCloseDuringHostBox(MsgDialog::ButtonTypeYesNoFocusNo, MsgDialog::ButtonIdNo, std::nullopt, "close while host box unavailable");
+    TestCloseDuringHostBox(MsgDialog::ButtonTypeYesNoFocusNo, MsgDialog::HostBoxAnswer{0}, "close focus-no while host box answered");
+    TestCloseDuringHostBox(MsgDialog::ButtonTypeYesNo, MsgDialog::HostBoxAnswer{1}, "close yes-no while host box answered");
+    TestCloseDuringHostBox(MsgDialog::ButtonTypeYesNoFocusNo, MsgDialog::HostBoxAnswer{std::nullopt}, "close while host box cancelled");
+    TestCloseDuringHostBox(MsgDialog::ButtonTypeYesNoFocusNo, std::nullopt, "close while host box unavailable");
     TestTerminateInitDuringHostBox(MsgDialog::HostBoxAnswer{1}, "terminate and init while host box answered");
     TestTerminateInitDuringHostBox(std::nullopt, "terminate and init while host box unavailable");
     TestReplacementDuringHostBox(true, MsgDialog::HostBoxAnswer{1}, "terminate and reopen while host box answered");

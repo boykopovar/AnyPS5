@@ -51,6 +51,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
 #include "prx/libwebrtc/libwebrtc.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/libc.hpp"
 
 #include <limits>
@@ -60,55 +61,69 @@ extern "C" {
 
 void APS5_VABI _ZN3rtc14VideoSinkWantsC1Ev_nid_postfix(WebRtcVideoSinkWants* wants) {
     if (!wants) throw std::invalid_argument("VideoSinkWants requires an object");
-    wants->rotationApplied = false;
-    wants->blackFrames = false;
-    wants->maxPixelCount = std::numeric_limits<std::int32_t>::max();
-    wants->hasTargetPixelCount = false;
-    wants->maxFramerateFps = std::numeric_limits<std::int32_t>::max();
-    wants->resolutionAlignment = 1;
-    wants->resolutionsBegin = nullptr;
-    wants->resolutionsEnd = nullptr;
-    wants->resolutionsCapacity = nullptr;
-    wants->hasRequestedResolution = false;
-    wants->isActive = false;
-    wants->hasAggregates = false;
+    WebRtcVideoSinkWants local{};
+    local.rotationApplied = false;
+    local.blackFrames = false;
+    local.maxPixelCount = std::numeric_limits<std::int32_t>::max();
+    local.hasTargetPixelCount = false;
+    local.maxFramerateFps = std::numeric_limits<std::int32_t>::max();
+    local.resolutionAlignment = 1;
+    local.resolutionsBegin = nullptr;
+    local.resolutionsEnd = nullptr;
+    local.resolutionsCapacity = nullptr;
+    local.hasRequestedResolution = false;
+    local.isActive = false;
+    local.hasAggregates = false;
+    if (!GuestCopyOut_nid_no_patch(wants, &local, sizeof(local)))
+        GuestFault_nid_no_patch("libwebrtc: unwritable VideoSinkWants");
 }
 
 void APS5_VABI _ZN3rtc14VideoSinkWantsC1ERKS0__nid_postfix(WebRtcVideoSinkWants* wants, const WebRtcVideoSinkWants* other) {
     if (!wants || !other || wants == other) throw std::invalid_argument("VideoSinkWants copy requires distinct objects");
-    const auto begin = reinterpret_cast<std::uintptr_t>(other->resolutionsBegin);
-    const auto end = reinterpret_cast<std::uintptr_t>(other->resolutionsEnd);
-    const auto capacity = reinterpret_cast<std::uintptr_t>(other->resolutionsCapacity);
+    WebRtcVideoSinkWants src{};
+    if (!GuestCopyIn_nid_no_patch(&src, other, sizeof(src)))
+        GuestFault_nid_no_patch("libwebrtc: unreadable VideoSinkWants");
+    const auto begin = reinterpret_cast<std::uintptr_t>(src.resolutionsBegin);
+    const auto end = reinterpret_cast<std::uintptr_t>(src.resolutionsEnd);
+    const auto capacity = reinterpret_cast<std::uintptr_t>(src.resolutionsCapacity);
     if (end < begin || capacity < end || (!begin && capacity) ||
         begin % alignof(WebRtcVideoSinkFrameSize) || (end - begin) % sizeof(WebRtcVideoSinkFrameSize) ||
         (capacity - begin) % sizeof(WebRtcVideoSinkFrameSize))
         throw std::invalid_argument("VideoSinkWants requires a valid resolutions vector");
     const auto count = (end - begin) / sizeof(WebRtcVideoSinkFrameSize);
     auto* resolutions = count ? static_cast<WebRtcVideoSinkFrameSize*>(_Znwm_nid_postfix(end - begin)) : nullptr;
-    for (std::size_t i = 0; i < count; ++i) {
-        resolutions[i].width = other->resolutionsBegin[i].width;
-        resolutions[i].height = other->resolutionsBegin[i].height;
+    if (count && !GuestCopyIn_nid_no_patch(resolutions, src.resolutionsBegin, end - begin)) {
+        _ZdlPv_nid_postfix(resolutions);
+        GuestFault_nid_no_patch("libwebrtc: unreadable VideoSinkWants resolutions");
     }
-    wants->rotationApplied = other->rotationApplied;
-    wants->blackFrames = other->blackFrames;
-    wants->maxPixelCount = other->maxPixelCount;
-    wants->hasTargetPixelCount = other->hasTargetPixelCount;
-    if (other->hasTargetPixelCount) wants->targetPixelCount = other->targetPixelCount;
-    wants->maxFramerateFps = other->maxFramerateFps;
-    wants->resolutionAlignment = other->resolutionAlignment;
-    wants->resolutionsBegin = resolutions;
-    wants->resolutionsEnd = count ? resolutions + count : nullptr;
-    wants->resolutionsCapacity = wants->resolutionsEnd;
-    wants->hasRequestedResolution = other->hasRequestedResolution;
-    if (other->hasRequestedResolution) wants->requestedResolution = other->requestedResolution;
-    wants->isActive = other->isActive;
-    wants->hasAggregates = other->hasAggregates;
-    if (other->hasAggregates) wants->anyActiveWithoutRequestedResolution = other->anyActiveWithoutRequestedResolution;
+    WebRtcVideoSinkWants local{};
+    local.rotationApplied = src.rotationApplied;
+    local.blackFrames = src.blackFrames;
+    local.maxPixelCount = src.maxPixelCount;
+    local.hasTargetPixelCount = src.hasTargetPixelCount;
+    if (src.hasTargetPixelCount) local.targetPixelCount = src.targetPixelCount;
+    local.maxFramerateFps = src.maxFramerateFps;
+    local.resolutionAlignment = src.resolutionAlignment;
+    local.resolutionsBegin = resolutions;
+    local.resolutionsEnd = count ? resolutions + count : nullptr;
+    local.resolutionsCapacity = local.resolutionsEnd;
+    local.hasRequestedResolution = src.hasRequestedResolution;
+    if (src.hasRequestedResolution) local.requestedResolution = src.requestedResolution;
+    local.isActive = src.isActive;
+    local.hasAggregates = src.hasAggregates;
+    if (src.hasAggregates) local.anyActiveWithoutRequestedResolution = src.anyActiveWithoutRequestedResolution;
+    if (!GuestCopyOut_nid_no_patch(wants, &local, sizeof(local))) {
+        _ZdlPv_nid_postfix(resolutions);
+        GuestFault_nid_no_patch("libwebrtc: unwritable VideoSinkWants");
+    }
 }
 
 void APS5_VABI _ZN3rtc14VideoSinkWantsD1Ev_nid_postfix(WebRtcVideoSinkWants* wants) {
     if (!wants) throw std::invalid_argument("VideoSinkWants destructor requires an object");
-    _ZdlPv_nid_postfix(wants->resolutionsBegin);
+    WebRtcVideoSinkFrameSize* resolutionsBegin = nullptr;
+    if (!GuestCopyIn_nid_no_patch(&resolutionsBegin, &wants->resolutionsBegin, sizeof(resolutionsBegin)))
+        GuestFault_nid_no_patch("libwebrtc: unreadable VideoSinkWants");
+    _ZdlPv_nid_postfix(resolutionsBegin);
 }
 
 }

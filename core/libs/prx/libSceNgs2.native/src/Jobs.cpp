@@ -1,4 +1,3 @@
-#include <condition_variable>
 #include <deque>
 #include <exception>
 #include <map>
@@ -9,12 +8,13 @@
 
 #include "SceTypes.hpp"
 #include "Ngs2Internal.hpp"
+#include "prx/libkernel/Time/include/TimedWait.hpp"
 #include "prx/libkernel/include/Api.hpp"
 
 struct Ngs2HostJobPool {
     struct Job { Ngs2JobHandler handler; void* context; std::uint32_t index; std::uint64_t stage; };
     std::mutex mutex;
-    std::condition_variable changed;
+    TimedWait::Condition changed;
     std::deque<Job> jobs;
     std::map<std::uint64_t, std::size_t> pending;
     std::vector<Pthread> workers;
@@ -34,13 +34,13 @@ static void* APS5_VABI HostJobWorker(void* context) {
     auto& pool = *static_cast<Ngs2HostJobPool*>(context);
     std::unique_lock lock(pool.mutex);
     for (;;) {
-        pool.changed.wait(lock, [&] { return pool.stopping || (!pool.jobs.empty() && pool.jobs.front().stage == pool.runningStage); });
+        pool.changed.Wait(lock, [&] { return pool.stopping || (!pool.jobs.empty() && pool.jobs.front().stage == pool.runningStage); });
         if (pool.stopping && pool.jobs.empty()) return nullptr;
         if (pool.jobs.empty() || pool.jobs.front().stage != pool.runningStage) continue;
         const auto job = pool.jobs.front();
         pool.jobs.pop_front();
         ++pool.active;
-        pool.changed.notify_all();
+        pool.changed.NotifyAll();
         lock.unlock();
         std::exception_ptr error;
         try { job.handler(job.context, job.index); }
@@ -50,7 +50,7 @@ static void* APS5_VABI HostJobWorker(void* context) {
         --pool.active;
         if (--pool.pending.at(job.stage) == 0) pool.pending.erase(job.stage);
         pool.Advance();
-        pool.changed.notify_all();
+        pool.changed.NotifyAll();
     }
 }
 
@@ -78,7 +78,7 @@ static void StopHostJobs(Ngs2HostJobPool& pool) {
     {
         std::lock_guard lock(pool.mutex);
         pool.stopping = true;
-        pool.changed.notify_all();
+        pool.changed.NotifyAll();
     }
     for (auto worker : pool.workers) scePthreadJoin(worker, nullptr);
     pool.workers.clear();
@@ -131,10 +131,10 @@ static int APS5_VABI SubmitHostJobs(std::uintptr_t handle, Ngs2JobHandler handle
     auto& pool = *reinterpret_cast<Ngs2HostJobPool*>(handle);
     std::unique_lock lock(pool.mutex);
     for (std::uint32_t i = 0; i < count; ++i) {
-        pool.changed.wait(lock, [&] { return pool.jobs.size() < pool.capacity - 1; });
+        pool.changed.Wait(lock, [&] { return pool.jobs.size() < pool.capacity - 1; });
         pool.jobs.push_back({handler, context, i, pool.enqueueStage});
         ++pool.pending[pool.enqueueStage];
-        pool.changed.notify_all();
+        pool.changed.NotifyAll();
     }
     return SCE_NGS2_OK;
 }
@@ -144,14 +144,14 @@ static int APS5_VABI FlushHostJobs(std::uintptr_t handle) {
     std::lock_guard lock(pool.mutex);
     ++pool.enqueueStage;
     pool.Advance();
-    pool.changed.notify_all();
+    pool.changed.NotifyAll();
     return SCE_NGS2_OK;
 }
 
 static int APS5_VABI JoinHostJobs(std::uintptr_t handle) {
     auto& pool = *reinterpret_cast<Ngs2HostJobPool*>(handle);
     std::unique_lock lock(pool.mutex);
-    pool.changed.wait(lock, [&] { return pool.pending.empty() && pool.active == 0; });
+    pool.changed.Wait(lock, [&] { return pool.pending.empty() && pool.active == 0; });
     const auto error = std::exchange(pool.error, {});
     lock.unlock();
     if (error) std::rethrow_exception(error);

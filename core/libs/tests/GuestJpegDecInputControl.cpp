@@ -4,15 +4,30 @@
 #include "Decoder/Jpeg.hpp"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <iterator>
 #include <source_location>
+#include <stdexcept>
+#include <thread>
 #include <utility>
 #include <vector>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#undef far
+#undef near
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 #include <turbojpeg.h>
 
@@ -231,6 +246,96 @@ void RequireImageBoundary(const std::vector<std::uint8_t>& jpeg, std::uint32_t w
     Require(sceJpegDecDelete(decoder.handle) == 0);
 }
 
+std::size_t FirstScanEnd(const std::vector<std::uint8_t>& jpeg) {
+    std::size_t at = 2;
+    while (at + 3 < jpeg.size()) {
+        if (jpeg[at] != 0xFF) return 0;
+        while (at < jpeg.size() && jpeg[at] == 0xFF) ++at;
+        if (at >= jpeg.size()) return 0;
+        const std::uint8_t marker = jpeg[at++];
+        if (marker == 0xD9) return at;
+        if (marker == 0x01 || (marker >= 0xD0 && marker <= 0xD8)) continue;
+        if (at + 1 >= jpeg.size()) return 0;
+        const std::size_t length = (static_cast<std::size_t>(jpeg[at]) << 8) | jpeg[at + 1];
+        if (length < 2 || at + length > jpeg.size()) return 0;
+        at += length;
+        if (marker == 0xDA) return at;
+    }
+    return 0;
+}
+
+std::vector<std::uint8_t> WithCommentPayload(std::vector<std::uint8_t> jpeg, std::size_t payload) {
+    std::vector<std::uint8_t> comment(payload + 4, 0x43);
+    comment[0] = 0xFF;
+    comment[1] = 0xFE;
+    const std::size_t length = payload + 2;
+    comment[2] = static_cast<std::uint8_t>(length >> 8);
+    comment[3] = static_cast<std::uint8_t>(length);
+    jpeg.insert(jpeg.begin() + 609, comment.begin(), comment.end());
+    return jpeg;
+}
+
+void RequireRefillBoundary(const std::vector<std::uint8_t>& jpeg, std::uint32_t width, std::uint32_t height, std::size_t chunkSize) {
+    const std::size_t scanEnd = FirstScanEnd(jpeg);
+    Require(scanEnd != 0 && scanEnd <= jpeg.size());
+    const std::size_t parseBytes = std::min(jpeg.size(), ((scanEnd + chunkSize - 1) / chunkSize) * chunkSize);
+    JpegHandle decoder(width);
+    Source source{jpeg, chunkSize};
+    source.failure = -123;
+    source.failureAt = parseBytes;
+    auto parse = StreamParam(0x10, source);
+    JpegDecImageInfo info{};
+    Require(sceJpegDecDecodeWithInputControl(decoder.handle, &parse, &info) == 0);
+    Require(info.image_width == width && info.image_height == height);
+    Require(source.offset == parseBytes && source.calls == (parseBytes + chunkSize - 1) / chunkSize);
+    const std::size_t remaining = source.offset - scanEnd;
+    Require(remaining < chunkSize);
+    if (remaining < 0x3F0) Require(source.offset >= scanEnd);
+    else Require(remaining >= 0x3F0);
+
+    Source rest{std::vector<std::uint8_t>(jpeg.begin() + static_cast<std::ptrdiff_t>(source.offset), jpeg.end()), chunkSize};
+    auto decode = StreamParam(0x20, rest);
+    std::int32_t expected = 0;
+    const auto reference = Reference(jpeg, width, height, 1, &expected);
+    std::vector<std::uint8_t> image(reference.size(), 0xCD);
+    decode.image_mem_addr = image.data();
+    decode.image_mem_size = static_cast<std::uint32_t>(image.size());
+    Require(sceJpegDecDecodeWithInputControl(decoder.handle, &decode, nullptr) == expected && expected > 0);
+    Require(image == reference);
+    if (!rest.bytes.empty()) {
+        const std::size_t decodeBytes = std::min(rest.bytes.size(), ((rest.bytes.size() + chunkSize - 1) / chunkSize) * chunkSize);
+        Require(rest.offset == decodeBytes);
+    } else {
+        Require(rest.calls == 0);
+    }
+    Require(sceJpegDecDelete(decoder.handle) == 0);
+}
+
+void CheckRefillThresholdBoundaries() {
+    std::ifstream file(JPEG_TEST_IMAGE, std::ios::binary);
+    Require(file.is_open());
+    const std::vector<std::uint8_t> base{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+    Require(FirstScanEnd(base) == 623);
+    struct Case {
+        std::size_t scanTarget;
+        std::size_t chunkSize;
+    };
+    const Case cases[] = {
+        {623, 0x3EF}, {623, 0x3F0}, {623, 0x3F1},
+        {0x410, 0x3EF}, {0x410, 0x3F0}, {0x410, 0x3F1},
+        {0x800, 0x3EF}, {0x800, 0x3F0}, {0x800, 0x3F1},
+        {0x801, 1}, {0x801, 0x3F0}, {0x801, 0x800},
+        {0xC00, 0x3EF}, {0xC00, 0x3F0}, {0xC00, 0x3F1},
+    };
+    for (const Case& item : cases) {
+        std::vector<std::uint8_t> jpeg = base;
+        const std::size_t scanEnd = FirstScanEnd(jpeg);
+        if (item.scanTarget > scanEnd + 4) jpeg = WithCommentPayload(jpeg, item.scanTarget - scanEnd - 4);
+        Require(FirstScanEnd(jpeg) == item.scanTarget);
+        RequireRefillBoundary(jpeg, 227, 149, item.chunkSize);
+    }
+}
+
 void RequireHeaderBoundary(const std::vector<std::uint8_t>& jpeg, std::size_t chunkSize, std::size_t headerBytes) {
     constexpr std::uint32_t width = 227, height = 149;
     JpegHandle decoder(width);
@@ -369,10 +474,229 @@ void RequireStreamOutlivesHandle(const std::vector<std::uint8_t>& jpeg, std::uin
     Require(sceJpegDecDelete(completed.handle) == 0);
 }
 
+template <typename TAction>
+bool ThrowsRuntimeError(TAction&& action) {
+    try {
+        action();
+    } catch (const std::runtime_error&) {
+        return true;
+    }
+    return false;
+}
+
+struct ReadOnlyInfo {
+    std::uint8_t* page = nullptr;
+    std::size_t size = 0;
+
+    ReadOnlyInfo() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        size = info.dwPageSize;
+        page = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        Require(page != nullptr);
+        std::memset(page, 0xA5, size);
+        DWORD previous = 0;
+        Require(VirtualProtect(page, size, PAGE_READONLY, &previous) != 0);
+#else
+        size = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+        void* mapping = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(mapping != MAP_FAILED);
+        page = static_cast<std::uint8_t*>(mapping);
+        std::memset(page, 0xA5, size);
+        Require(mprotect(page, size, PROT_READ) == 0);
+#endif
+    }
+
+    ~ReadOnlyInfo() {
+        if (!page) return;
+#ifdef _WIN32
+        VirtualFree(page, 0, MEM_RELEASE);
+#else
+        munmap(page, size);
+#endif
+    }
+
+    JpegDecImageInfo* Pointer() const { return reinterpret_cast<JpegDecImageInfo*>(page); }
+};
+
+std::vector<std::uint8_t> OversizedProgressiveJpeg(std::vector<std::uint8_t> jpeg) {
+    std::size_t at = 2;
+    while (at + 3 < jpeg.size()) {
+        Require(jpeg[at] == 0xFF);
+        while (at < jpeg.size() && jpeg[at] == 0xFF) ++at;
+        Require(at < jpeg.size());
+        const std::uint8_t marker = jpeg[at++];
+        if (marker == 0xD9 || marker == 0xDA) break;
+        if (marker == 0x01 || (marker >= 0xD0 && marker <= 0xD8)) continue;
+        Require(at + 1 < jpeg.size());
+        const std::size_t length = (static_cast<std::size_t>(jpeg[at]) << 8) | jpeg[at + 1];
+        if (marker == 0xC2) {
+            Require(length >= 7 && at + 7 < jpeg.size());
+            jpeg[at + 3] = 0x9C;
+            jpeg[at + 4] = 0x40;
+            jpeg[at + 5] = 0x9C;
+            jpeg[at + 6] = 0x40;
+            return jpeg;
+        }
+        Require(length >= 2 && at + length <= jpeg.size());
+        at += length;
+    }
+    Require(false);
+    return {};
+}
+
+struct ReentrantParseState {
+    void* handle = nullptr;
+    std::vector<std::uint8_t>* memory = nullptr;
+    Source* nestedSource = nullptr;
+    bool recreate = false;
+    bool triggered = false;
+    std::size_t calls = 0;
+};
+
+std::int32_t APS5_VABI NestedParseThenFail(JpegDecInputChunk*, void* argument) {
+    auto* state = static_cast<ReentrantParseState*>(argument);
+    ++state->calls;
+    if (!std::exchange(state->triggered, true)) {
+        void* target = state->handle;
+        if (state->recreate) {
+            Require(sceJpegDecDelete(state->handle) == 0);
+            const JpegDecCreateParam create{sizeof(JpegDecCreateParam), 2, 96};
+            void* recreated = nullptr;
+            Require(sceJpegDecCreate(&create, state->memory->data(), static_cast<std::uint32_t>(state->memory->size()), &recreated) == 0);
+            Require(recreated == state->handle);
+            target = recreated;
+        }
+        JpegDecInputControlParam nested = StreamParam(0x10, *state->nestedSource);
+        JpegDecImageInfo nestedInfo{};
+        Require(sceJpegDecDecodeWithInputControl(target, &nested, &nestedInfo) == 0);
+    }
+    return -123;
+}
+
+void RequireFailedParseDropsStream(const std::vector<std::uint8_t>& jpeg, std::uint32_t width, std::uint32_t height,
+                                   const std::vector<std::uint8_t>& progressiveOdd) {
+    constexpr std::int32_t invalidAddr = static_cast<std::int32_t>(0x80650001);
+    constexpr std::int32_t coeffMemory = static_cast<std::int32_t>(0x80650005);
+    constexpr std::int32_t decodeError = static_cast<std::int32_t>(0x80650012);
+    constexpr std::int32_t callbackError = static_cast<std::int32_t>(0x8000BEEF);
+
+    std::int32_t expectedResult = 0;
+    const std::vector<std::uint8_t> reference = Reference(jpeg, width, height, 1, &expectedResult);
+    Require(expectedResult == static_cast<std::int32_t>((width << 16) | height));
+    const std::vector<std::uint8_t> garbage(5000, 0x11);
+    const std::vector<std::uint8_t> oversized = OversizedProgressiveJpeg(progressiveOdd);
+    const ReadOnlyInfo readOnlyInfo;
+
+    for (const bool preParsed : {false, true}) {
+        for (const int failure : {0, 1, 2, 3}) {
+            JpegHandle decoder(width);
+            Source initial{jpeg, 512};
+            JpegDecImageInfo info{};
+            if (preParsed) {
+                JpegDecInputControlParam parse = StreamParam(0x10, initial);
+                Require(sceJpegDecDecodeWithInputControl(decoder.handle, &parse, &info) == 0);
+            }
+
+            Source failSource{jpeg, 512};
+            JpegDecInputControlParam failParse = StreamParam(0x10, failSource);
+            if (failure == 0) {
+                failSource.failure = callbackError;
+                Require(sceJpegDecDecodeWithInputControl(decoder.handle, &failParse, &info) == callbackError);
+            } else if (failure == 1) {
+                failSource.bytes = garbage;
+                failSource.chunkSize = 1000;
+                Require(sceJpegDecDecodeWithInputControl(decoder.handle, &failParse, &info) == decodeError);
+            } else if (failure == 2) {
+                Require(sceJpegDecDecodeWithInputControl(decoder.handle, &failParse, readOnlyInfo.Pointer()) == invalidAddr);
+            } else {
+                failSource.bytes = oversized;
+                failSource.chunkSize = 512;
+                Require(sceJpegDecDecodeWithInputControl(decoder.handle, &failParse, &info) == coeffMemory);
+            }
+
+            std::vector<std::uint8_t> image(reference.size(), 0xCC);
+            JpegDecInputControlParam decode = StreamParam(0x20, preParsed ? initial : failSource);
+            decode.image_mem_addr = image.data();
+            decode.image_mem_size = static_cast<std::uint32_t>(image.size());
+            Require(ThrowsRuntimeError([&] { sceJpegDecDecodeWithInputControl(decoder.handle, &decode, nullptr); }));
+            Require(std::all_of(image.begin(), image.end(), [](std::uint8_t byte) { return byte == 0xCC; }));
+
+            Source recovery{jpeg, 512};
+            JpegDecInputControlParam recoveryParse = StreamParam(0x10, recovery);
+            Require(sceJpegDecDecodeWithInputControl(decoder.handle, &recoveryParse, &info) == 0);
+            decode.input_argument = &recovery;
+            Require(sceJpegDecDecodeWithInputControl(decoder.handle, &decode, nullptr) == expectedResult);
+            Require(image == reference);
+            Require(sceJpegDecDelete(decoder.handle) == 0);
+        }
+    }
+
+    for (const bool recreate : {false, true}) {
+        JpegHandle decoder(width);
+        Source nested{jpeg, 512};
+        ReentrantParseState state{decoder.handle, &decoder.memory, &nested, recreate};
+        JpegDecInputControlParam outer{};
+        outer.input = NestedParseThenFail;
+        outer.input_argument = &state;
+        outer.operation = 0x10;
+        outer.down_scale = 1;
+        JpegDecImageInfo info{};
+        Require(sceJpegDecDecodeWithInputControl(decoder.handle, &outer, &info) == -123);
+        Require(state.calls == 1);
+
+        std::vector<std::uint8_t> image(reference.size(), 0xCC);
+        JpegDecInputControlParam decode = StreamParam(0x20, nested);
+        decode.image_mem_addr = image.data();
+        decode.image_mem_size = static_cast<std::uint32_t>(image.size());
+        Require(sceJpegDecDecodeWithInputControl(decoder.handle, &decode, nullptr) == expectedResult);
+        Require(image == reference);
+        Require(sceJpegDecDelete(decoder.handle) == 0);
+    }
+
+    JpegHandle concurrent(width);
+    std::atomic<bool> start{false};
+    std::atomic<bool> done{false};
+    std::atomic<std::size_t> decodeAttempts{0};
+    std::thread parser([&] {
+        while (!start.load(std::memory_order_acquire)) std::this_thread::yield();
+        const auto parseOnce = [&] {
+            Source failSource{jpeg, 512};
+            JpegDecInputControlParam parse = StreamParam(0x10, failSource);
+            Require(sceJpegDecDecodeWithInputControl(concurrent.handle, &parse, readOnlyInfo.Pointer()) == invalidAddr);
+        };
+        for (int i = 0; i < 256; ++i) parseOnce();
+        while (decodeAttempts.load(std::memory_order_acquire) == 0) {
+            parseOnce();
+            std::this_thread::yield();
+        }
+        done.store(true, std::memory_order_release);
+    });
+    std::vector<std::uint8_t> concurrentImage(reference.size(), 0xCC);
+    std::thread decoderThread([&] {
+        start.store(true, std::memory_order_release);
+        while (!done.load(std::memory_order_acquire) || decodeAttempts.load(std::memory_order_acquire) == 0) {
+            Source src{jpeg, 512};
+            JpegDecInputControlParam decode = StreamParam(0x20, src);
+            decode.image_mem_addr = concurrentImage.data();
+            decode.image_mem_size = static_cast<std::uint32_t>(concurrentImage.size());
+            Require(ThrowsRuntimeError([&] { sceJpegDecDecodeWithInputControl(concurrent.handle, &decode, nullptr); }));
+            decodeAttempts.fetch_add(1, std::memory_order_release);
+        }
+    });
+    parser.join();
+    decoderThread.join();
+    Require(decodeAttempts.load(std::memory_order_acquire) > 0);
+    Require(std::all_of(concurrentImage.begin(), concurrentImage.end(), [](std::uint8_t byte) { return byte == 0xCC; }));
+    Require(sceJpegDecDelete(concurrent.handle) == 0);
+}
+
 }  // namespace
 
 int main() {
     CheckFirmwareHeaderFixture();
+    CheckRefillThresholdBoundaries();
     constexpr std::int32_t invalidAddr = static_cast<std::int32_t>(0x80650001);
     constexpr std::int32_t invalidSize = static_cast<std::int32_t>(0x80650002);
     constexpr std::int32_t invalidParam = static_cast<std::int32_t>(0x80650003);
@@ -533,4 +857,5 @@ int main() {
     const std::vector<std::uint8_t> progressiveOdd = ProgressiveOddJpeg();
     RequireStreamMatches(progressiveOdd, 97, 73, 2, 13, 208, true);
     RequireStreamMatches(progressiveOdd, 97, 73, 4, 19, 112, true);
+    RequireFailedParseDropsStream(jpeg, 96, 64, progressiveOdd);
 }

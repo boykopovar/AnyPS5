@@ -320,10 +320,11 @@ void FrameCaptureWriter::WriteCall(const FrameCall& call) {
     requireCapture(calls.good(), "cannot write " + (directory / CallsName).string());
 }
 
-std::streamoff FrameCaptureWriter::WriteRange(std::uint64_t address, std::uint64_t bytes, FrameRangeKind kind, std::uint32_t protection, std::uint32_t access, std::streamoff replace) {
+std::streamoff FrameCaptureWriter::WriteRange(std::uint64_t address, std::uint64_t bytes, FrameRangeKind kind, std::uint32_t protection, std::uint32_t access, std::streamoff replace, std::uint64_t directOffset) {
     FrameMemoryChunk chunk;
     chunk.kind = FrameMemoryKind::Range;
     chunk.rangeKind = kind;
+    chunk.group = directOffset;
     chunk.protection = protection;
     chunk.access = access;
     chunk.address = address;
@@ -589,7 +590,10 @@ FrameCaptureReader::FrameCaptureReader(const std::filesystem::path& directory) :
         FrameMemoryChunk chunk;
         const auto kind = decoder.Take<std::uint32_t>("memory kind");
         const auto rangeKind = decoder.Take<std::uint32_t>("range kind");
-        requireCapture(kind >= 1 && kind <= 4 && rangeKind >= 1 && rangeKind <= 6, memoryPath.string() + ": corrupt chunk header at byte " + std::to_string(offset));
+        const bool directAlias = rangeKind == static_cast<std::uint32_t>(FrameRangeKind::DirectAlias);
+        const bool validRangeKind = rangeKind >= 1 && (rangeKind <= static_cast<std::uint32_t>(FrameRangeKind::Host) ||
+            (directAlias && kind == static_cast<std::uint32_t>(FrameMemoryKind::Range)));
+        requireCapture(kind >= 1 && kind <= 4 && validRangeKind, memoryPath.string() + ": corrupt chunk header at byte " + std::to_string(offset));
         chunk.kind = static_cast<FrameMemoryKind>(kind);
         chunk.rangeKind = static_cast<FrameRangeKind>(rangeKind);
         chunk.protection = decoder.Take<std::uint32_t>("protection");
@@ -621,7 +625,9 @@ FrameCaptureReader::FrameCaptureReader(const std::filesystem::path& directory) :
         if (chunk.kind == FrameMemoryKind::Range) {
             const auto [known, first] = rangeChunks.try_emplace({chunk.address, chunk.bytes, chunk.rangeKind}, chunks.size());
             if (!first) {
-                chunks[known->second].access |= chunk.access;
+                auto& previous = chunks[known->second];
+                requireCapture(!directAlias || previous.group == chunk.group, memoryPath.string() + ": direct-memory alias changes backing at byte " + std::to_string(offset));
+                previous.access |= chunk.access;
                 continue;
             }
         }

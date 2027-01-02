@@ -161,7 +161,8 @@ void RequireHostPages() {
     refused();
     param.size = sizeof(param);
     param.base.magic ^= 1u;
-    refused();
+    Require(sceWebBrowserDialogOpen(&param) == COMMON_DIALOG_ERROR_PARAMETER);
+    Require(launcher.Count() == 5 && confirmation.Count() == 4);
     param.base.magic ^= 1u;
     const std::string longest = "https://example.com/" + std::string(HOST_URL_MAX_LENGTH - 20, 'a');
     const std::string tooLong = longest + "a";
@@ -362,6 +363,47 @@ void RequireRequests(const void* openParam) {
     Require(sceWebBrowserDialogGetEvent(&event) == COMMON_DIALOG_ERROR_NOT_INITIALIZED);
 }
 
+void RequireRefusedOpens() {
+    alignas(WebBrowserDialogParam) std::uint8_t zeroed[0x100] = {};
+    alignas(WebBrowserDialogParam) std::uint8_t sized[0x100] = {};
+    const std::uint32_t blockSize = sizeof(sized);
+    std::memcpy(sized, &blockSize, sizeof(blockSize));
+    WebBrowserDialogParam valid{};
+    SetBase(valid);
+    valid.size = sizeof(valid);
+    WebBrowserDialogParam reserved = valid;
+    SetBase(reserved);
+    reserved.base.reserved[35] = 1;
+    static WebBrowserDialogEvent event{};
+    event.size = sizeof(event);
+    WebBrowserDialogResult result{};
+    ModalDialogSetPresenter_nid_postfix(true);
+    PsnDialogNoticeSetMode_nid_postfix(PsnDialogNoticeMode::Show);
+    ModalDialogReset_nid_postfix(ModalDialogAnyOwner);
+    using Open = int (APS5_VABI*)(const void*);
+    for (const Open open : {Open{sceWebBrowserDialogOpen}, Open{libSceWebBrowserDialogUnknown_8r4EJ3FiX4w_nid_no_patch}}) {
+        Require(sceWebBrowserDialogInitialize() == 0);
+        for (const void* block : {static_cast<const void*>(zeroed), static_cast<const void*>(sized), static_cast<const void*>(&reserved)}) {
+            errno = 71;
+            Require(open(block) == static_cast<int>(0x80B8000Au));
+            Require(errno == 71);
+            Require(sceWebBrowserDialogGetStatus() == COMMON_DIALOG_STATUS_INITIALIZED);
+            Require(sceWebBrowserDialogGetEvent(&event) == COMMON_DIALOG_ERROR_NOT_INITIALIZED);
+            Require(sceWebBrowserDialogSetCookie(nullptr) == COMMON_DIALOG_ERROR_ARG_NULL);
+            Require(sceWebBrowserDialogGetResult(&result) == COMMON_DIALOG_ERROR_NOT_FINISHED);
+            Require(!GenericNoticeShown());
+        }
+        Require(open(&valid) == 0);
+        Require(sceWebBrowserDialogGetStatus() == COMMON_DIALOG_STATUS_FINISHED);
+        Require(open(zeroed) == static_cast<int>(0x80B8000Au));
+        Require(sceWebBrowserDialogGetStatus() == COMMON_DIALOG_STATUS_FINISHED);
+        Require(sceWebBrowserDialogTerminate() == 0);
+        ModalDialogReset_nid_postfix(ModalDialogAnyOwner);
+    }
+    ModalDialogSetPresenter_nid_postfix(false);
+    PsnDialogNoticeSetMode_nid_postfix(PsnDialogNoticeMode::Silent);
+}
+
 void RequireSerializedLifecycle(const void* param) {
     std::barrier sync(3);
     bool done = false;
@@ -405,7 +447,10 @@ void RequireSerializedLifecycle(const void* param) {
 int main() {
     GuestArena::GuestArenaSetHostReadHook_nid_no_patch(ClobberErrno);
     GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(ClobberErrno);
-    std::uint8_t param[64] = {};
+    WebBrowserDialogParam openParam{};
+    SetBase(openParam);
+    openParam.size = sizeof(openParam);
+    const void* param = &openParam;
     WebBrowserDialogAllowList allowList{};
     allowList.size = sizeof(allowList);
     allowList.addresses[0] = "test.invalid";
@@ -592,6 +637,7 @@ int main() {
     Require(sceWebBrowserDialogUpdateStatus() == COMMON_DIALOG_STATUS_NONE);
     RequireRequests(param);
     RequireSerializedLifecycle(param);
+    RequireRefusedOpens();
     RequireNotices(param);
     RequireHostPages();
     GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);

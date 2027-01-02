@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/FrameCapture.hpp"
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdio>
@@ -424,6 +425,33 @@ void testResumedCalls(const std::filesystem::path& directory) {
     }
 }
 
+void testSnapshotPieces() {
+    constexpr std::uint64_t Base = 0x10000;
+    constexpr std::size_t Piece = 64;
+    std::vector<std::byte> memory(6 * Piece);
+    for (std::size_t index = 0; index < memory.size(); ++index) memory[index] = static_cast<std::byte>(index * 7u + 1u);
+    const auto read = [&](std::size_t first, std::size_t count, std::span<const std::size_t> order) {
+        AgcDriver::FrameSnapshotPieces pieces(Base + first, count);
+        std::vector<std::byte> result;
+        for (const auto piece : order) {
+            pieces.Add(Base + piece * Piece, std::span(memory).subspan(piece * Piece, Piece), [&](std::span<const std::byte> bytes) { result.insert(result.end(), bytes.begin(), bytes.end()); });
+        }
+        return std::pair(pieces.Complete(), result);
+    };
+    const std::array<std::size_t, 6> ascending{0, 1, 2, 3, 4, 5};
+    const std::array<std::size_t, 6> aliased{0, 2, 4, 1, 3, 5};
+    const std::array<std::size_t, 6> descending{5, 4, 3, 2, 1, 0};
+    for (const auto& order : {ascending, aliased, descending}) {
+        for (const auto& [first, count] : {std::pair<std::size_t, std::size_t>{0, memory.size()}, {Piece - 4, 8}, {Piece + 12, 3 * Piece}, {2 * Piece, Piece}, {5 * Piece + 8, 16}}) {
+            const auto [complete, bytes] = read(first, count, order);
+            check(complete && std::ranges::equal(bytes, std::span(memory).subspan(first, count)), "snapshot pieces do not give a range of " + std::to_string(count) + " bytes at " + std::to_string(first) + " back in address order");
+        }
+    }
+    const std::array<std::size_t, 5> missing{0, 2, 4, 3, 5};
+    check(!read(Piece - 4, 8, missing).first && !read(0, memory.size(), missing).first, "a range with an unread piece counts as complete");
+    check(read(2 * Piece, 2 * Piece, missing).first, "an unread piece outside a range keeps it incomplete");
+}
+
 std::string fileText(const std::filesystem::path& path) {
     std::ifstream file(path, std::ios::binary);
     check(file.is_open(), "cannot open " + path.string());
@@ -650,6 +678,7 @@ int main(int argc, char** argv) {
     }
     testAllZero();
     testReadAroundRanges();
+    testSnapshotPieces();
     testRoundTrip(root / "capture");
     testTruncated(root / "capture", root / "truncated");
     testOlderVersion(root / "capture", root / "version-one", "aps5-frame-calls 1\n", 1);

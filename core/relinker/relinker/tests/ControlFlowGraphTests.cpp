@@ -745,6 +745,16 @@ void CheckTrailingJumpTableReachability() {
     const auto adjacentSwitchTables = Relinker::FindRelativeJumpTables(twoSwitchTables, TextAddress,
         {{TextAddress, TextAddress + secondFunc}, {TextAddress + secondFunc, TextAddress + twoSwitchTables.size()}});
     Require(adjacentSwitchTables.size() == 2, "Raw table bytes from one function hid the next function's table");
+    Bytes retractedTable = twoSwitchTables;
+    retractedTable.resize(tableOffset + 0x30, 0x90);
+    retractedTable[tableOffset + 0x20] = 0x0f;
+    retractedTable[tableOffset + 0x21] = 0x84;
+    SetDisplacement(retractedTable, tableOffset + 0x22, tableOffset + 0x26, TextAddress + tableOffset + 0x26);
+    retractedTable[tableOffset + 0x26] = 0xc3;
+    const std::vector<std::pair<VirtualAddress, VirtualAddress>> retractedFunctions{{TextAddress, TextAddress + secondFunc}, {TextAddress + secondFunc, TextAddress + tableOffset + 0x20}, {TextAddress + tableOffset + 0x20, TextAddress + retractedTable.size()}};
+    Require(Relinker::FindRelativeJumpTables(retractedTable, TextAddress, retractedFunctions).size() == 2, "A function that branches into neither table hid one");
+    SetDisplacement(retractedTable, tableOffset + 0x22, tableOffset + 0x26, TextAddress + tableOffset);
+    Require(Relinker::FindRelativeJumpTables(retractedTable, TextAddress, retractedFunctions).empty(), "Code uncovered by a rejected trailing table did not reject the table it branches into");
 
     Bytes gapStubCross = buildSwitch(tableOffset + 0x10, tableOffset + 0x40);
     gapStubCross[tableOffset + 0x10] = 0xc3;
