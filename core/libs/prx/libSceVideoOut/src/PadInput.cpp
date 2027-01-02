@@ -403,8 +403,10 @@ void PadInput::applyOutput() {
         PadOutputState fetched;
         if (PadFetchOutputForPort_nid_postfix(slot, &slots[slot].outputSequence, &fetched)) {
             const bool motionChanged = fetched.motionEnabled != slots[slot].outputState.motionEnabled;
+            const auto updates = fetched.sequence - slots[slot].outputState.sequence;
+            const auto lightBarUpdates = fetched.lightBarSequence - slots[slot].outputState.lightBarSequence;
+            if (updates != lightBarUpdates) slots[slot].outputPending = true;
             slots[slot].outputState = fetched;
-            slots[slot].outputPending = true;
             if (motionChanged) enableSensors(slot);
         }
         SDL_GameController* controller = slots[slot].controller;

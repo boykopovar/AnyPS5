@@ -786,6 +786,7 @@ void Pad::SetLightBar(int port, bool valid, std::uint8_t r, std::uint8_t g, std:
     output.lightBar[0] = r;
     output.lightBar[1] = g;
     output.lightBar[2] = b;
+    ++output.lightBarSequence;
     ++output.sequence;
 }
 

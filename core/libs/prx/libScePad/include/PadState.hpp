@@ -68,6 +68,7 @@ struct PadOutputState {
     std::uint8_t speakerVolume = 0;
     std::uint8_t headsetVolume = 0;
     std::uint8_t micGain = 0;
+    std::uint32_t lightBarSequence = 0;
 };
 
 struct PadConnection {
