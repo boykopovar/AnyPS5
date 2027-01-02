@@ -106,21 +106,6 @@ int APS5_VABI _ZNSt13basic_filebufIcSt11char_traitsIcEE8overflowEi_nid_no_patch(
 }
 APS5_EXPORT("oYMRgkQHoJM", _ZNSt13basic_filebufIcSt11char_traitsIcEE8overflowEi_nid_no_patch);
 
-int APS5_VABI _ZNSt13basic_filebufIcSt11char_traitsIcEED0Ev_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("MYCRRmc7cDA", _ZNSt13basic_filebufIcSt11char_traitsIcEED0Ev_nid_no_patch);
-
-int APS5_VABI _ZNSt13basic_filebufIcSt11char_traitsIcEED1Ev_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("Yc2gZRtDeNQ", _ZNSt13basic_filebufIcSt11char_traitsIcEED1Ev_nid_no_patch);
-
-int APS5_VABI _ZNSt13basic_filebufIcSt11char_traitsIcEED2Ev_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("gOxGOQmSVU0", _ZNSt13basic_filebufIcSt11char_traitsIcEED2Ev_nid_no_patch);
-
 int APS5_VABI _ZNSt13basic_filebufIwSt11char_traitsIwEE6setbufEPwi_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -130,21 +115,6 @@ int APS5_VABI _ZNSt13basic_filebufIwSt11char_traitsIwEE7seekposESt4fposI9_Mbstat
     NotImplemented_nid_no_patch(__func__);
 }
 APS5_EXPORT("10VcrHqHAlw", _ZNSt13basic_filebufIwSt11char_traitsIwEE7seekposESt4fposI9_MbstatetENSt5_IosbIiE9_OpenmodeE_nid_no_patch);
-
-int APS5_VABI _ZNSt13basic_filebufIwSt11char_traitsIwEE8overflowEi_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("PjH5dZGfQHQ", _ZNSt13basic_filebufIwSt11char_traitsIwEE8overflowEi_nid_no_patch);
-
-int APS5_VABI _ZNSt13basic_filebufIwSt11char_traitsIwEE9pbackfailEi_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("NeiFvKblpZM", _ZNSt13basic_filebufIwSt11char_traitsIwEE9pbackfailEi_nid_no_patch);
-
-int APS5_VABI _ZNSt13basic_filebufIwSt11char_traitsIwEED0Ev_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("JJ-mkOhdook", _ZNSt13basic_filebufIwSt11char_traitsIwEED0Ev_nid_no_patch);
 
 int APS5_VABI _ZNSt13basic_ostreamIwSt11char_traitsIwEE6sentryC2ERS2__nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
