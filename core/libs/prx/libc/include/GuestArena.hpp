@@ -155,6 +155,7 @@ void GuestArenaEndHostWrite_nid_postfix(void* pointer, std::size_t bytes);
 void GuestArenaSetHostWriteHook_nid_no_patch(void (*hook)(std::uintptr_t address, std::size_t bytes));
 void GuestArenaSetHostReadHook_nid_no_patch(void (*hook)(std::uintptr_t address, std::size_t bytes));
 void GuestArenaSetArmGate_nid_no_patch(bool (*gate)());
+void GuestArenaSetArmHook_nid_no_patch(void (*hook)(std::uintptr_t address));
 void GuestArenaPrepareHostRead_nid_no_patch(const void* pointer, std::size_t bytes);
 std::uint64_t GuestArenaBeginWrite_nid_no_patch(std::uintptr_t address, std::size_t bytes, bool hostWrite, bool* ranged) noexcept;
 void GuestArenaEndWrite_nid_no_patch(std::uint64_t token) noexcept;

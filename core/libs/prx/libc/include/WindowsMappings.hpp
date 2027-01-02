@@ -2217,6 +2217,7 @@ private:
         if (viewBytes != pageBytes) split(base, viewBytes);
         if (!map(section, GetCurrentProcess(), page, offset, sectionBytes, MEM_REPLACE_PLACEHOLDER, viewProtection, nullptr, 0)) fail("map shared guest page");
         if (!committed && query(base).State == MEM_RESERVE && !VirtualAlloc(page, viewBytes, MEM_COMMIT, PAGE_EXECUTE_READWRITE)) fail("commit shared guest page");
+        if ((viewProtection & PAGE_GUARD) != 0) return;
         DWORD previous;
         if (!VirtualProtect(page, viewBytes, protection, &previous)) fail("protect shared guest page");
         if (viewBytes == pageBytes) return;
@@ -2358,6 +2359,38 @@ private:
         return found != residentIndex.end() && found->second == run ? found : residentIndex.end();
     }
 
+    std::vector<std::uint8_t> settledSubpages(std::uintptr_t start, const Run& run) {
+        std::vector<std::uint8_t> settled((run.end - start) / pageBytes);
+        if (!run.watched) return settled;
+        std::vector<void*> written((run.end - start) / subpageBytes);
+        ULONG_PTR reported = written.size();
+        DWORD writeGranularity = 0;
+        if (collectOwnedWrites(0, reinterpret_cast<void*>(start), run.end - start, written.data(), &reported, &writeGranularity) != 0) return settled;
+        for (std::size_t bit = 0; bit < written.size(); ++bit) {
+            if (runCollected(run, bit)) settled[bit / subpages] |= static_cast<std::uint8_t>(1u << (bit % subpages));
+        }
+        for (ULONG_PTR index = 0; index < reported; ++index) {
+            const auto bit = (reinterpret_cast<std::uintptr_t>(written[index]) - start) / subpageBytes;
+            settled[bit / subpages] &= static_cast<std::uint8_t>(~(1u << (bit % subpages)));
+        }
+        for (auto page = start; page < run.end; page += pageBytes) {
+            const auto& view = views.at(page);
+            if (view.pins != 0 || view.hostWrites != 0 || view.comparedWhenShared || !readable(view.protection)) settled[(page - start) / pageBytes] = 0;
+        }
+        return settled;
+    }
+
+    static void keepSettled(std::uintptr_t base, View& view, std::uint8_t kept) {
+        if (const auto hook = armHook.load(std::memory_order_acquire)) hook(base);
+        if (writable(view.protection)) view.armed = kept;
+        for (std::size_t sub = 0; sub < subpages; ++sub) {
+            const auto protection = (view.armed & (1u << sub)) == 0 ? view.protection : view.protection == PAGE_EXECUTE_READWRITE ? PAGE_EXECUTE_READ : PAGE_READONLY;
+            DWORD previous;
+            if (!VirtualProtect(reinterpret_cast<void*>(base + sub * subpageBytes), subpageBytes, protection, &previous)) fail("keep shared memory write tracking");
+            if ((kept & (1u << sub)) != 0 && (previous & PAGE_GUARD) != 0) view.seen[sub] = view.page->generation[sub];
+        }
+    }
+
     void demote(std::uintptr_t address, bool alias = false) {
         mutex.Replace();
         const auto run = std::prev(residentRuns.upper_bound(address));
@@ -2365,7 +2398,6 @@ private:
         const auto stop = run->second.end;
         forgetClean(start, stop);
         disown(start, stop);
-        forgetOwnedPending(start, stop);
         forgetZero(start, stop);
         const auto entry = indexEntry(run);
         const bool indexed = entry != residentIndex.end();
@@ -2402,6 +2434,8 @@ private:
             }
         }
         close(window);
+        const auto settled = settledSubpages(start, run->second);
+        forgetOwnedPending(start, stop);
         forgetArmed(start, stop);
         if (!VirtualFree(reinterpret_cast<void*>(start), stop - start, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) fail("release resident guest pages");
         physical.merge(staged);
@@ -2409,7 +2443,8 @@ private:
         for (auto page = start; page < stop; page += pageBytes) {
             auto& view = views.at(page);
             takeFront(page, pageBytes, stop - page);
-            mapShared(page, view.section->handle, view.offset, view.protection, PAGE_EXECUTE_READWRITE, pageBytes, shortcuts && uniform);
+            const auto kept = settled[(page - start) / pageBytes];
+            mapShared(page, view.section->handle, view.offset, view.protection, kept != 0 ? PAGE_EXECUTE_READWRITE | PAGE_GUARD : PAGE_EXECUTE_READWRITE, pageBytes, shortcuts && uniform);
             auto& [shared, slot] = created[(page - start) / pageBytes];
             view.page = std::move(shared);
             view.slot = std::move(slot);
@@ -2424,6 +2459,7 @@ private:
                 if (runCollected(run->second, ((page - start) >> 12) + sub)) view.collected |= static_cast<std::uint8_t>(1u << sub);
             }
             invalidate(*view.page);
+            if (kept != 0) keepSettled(page, view, kept);
         }
         if (indexed) residentIndex.erase(entry);
         forgetArmed(run->first, run->second.end);
@@ -2579,10 +2615,12 @@ private:
     static bool writable(DWORD protection) {
         return protection == PAGE_READWRITE || protection == PAGE_EXECUTE_READWRITE;
     }
+    static bool readable(DWORD protection) {
+        return protection == PAGE_READONLY || protection == PAGE_READWRITE || protection == PAGE_WRITECOPY || protection == PAGE_EXECUTE_READ || protection == PAGE_EXECUTE_READWRITE || protection == PAGE_EXECUTE_WRITECOPY;
+    }
+
     static bool readable(const MEMORY_BASIC_INFORMATION& memory) {
-        const auto protection = memory.Protect & 0xffu;
-        return memory.State == MEM_COMMIT && (memory.Protect & PAGE_GUARD) == 0 &&
-            (protection == PAGE_READONLY || protection == PAGE_READWRITE || protection == PAGE_WRITECOPY || protection == PAGE_EXECUTE_READ || protection == PAGE_EXECUTE_READWRITE || protection == PAGE_EXECUTE_WRITECOPY);
+        return memory.State == MEM_COMMIT && (memory.Protect & PAGE_GUARD) == 0 && readable(memory.Protect & 0xffu);
     }
     using AllocateFunction = PVOID (WINAPI*)(HANDLE, PVOID, SIZE_T, ULONG, ULONG, MEM_EXTENDED_PARAMETER*, ULONG);
     using MapFunction = PVOID (WINAPI*)(HANDLE, HANDLE, PVOID, ULONG64, SIZE_T, ULONG, ULONG, MEM_EXTENDED_PARAMETER*, ULONG);

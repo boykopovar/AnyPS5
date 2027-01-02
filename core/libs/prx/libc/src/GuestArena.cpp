@@ -1504,6 +1504,14 @@ void GuestArenaSetArmGate_nid_no_patch(bool (*gate)()) {
 #endif
 }
 
+void GuestArenaSetArmHook_nid_no_patch(void (*hook)(std::uintptr_t)) {
+#ifdef _WIN32
+    WindowsMappings::SetArmHook(hook);
+#else
+    static_cast<void>(hook);
+#endif
+}
+
 void GuestArenaSetAccessObserver_nid_postfix(void (*callback)(std::uintptr_t address, std::size_t bytes)) {
     accessObserver.store(callback, std::memory_order_release);
 }

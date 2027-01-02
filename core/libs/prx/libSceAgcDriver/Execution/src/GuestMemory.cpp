@@ -1208,7 +1208,7 @@ bool describePages(std::uintptr_t address, std::size_t bytes, [[maybe_unused]] P
             return true;
         }
         if (VirtualQuery(reinterpret_cast<const void*>(cursor), &memory, sizeof(memory)) != sizeof(memory)) return false;
-        if (memory.State != MEM_COMMIT) static_cast<void>(GuestArena::GuestArenaQuerySettled_nid_no_patch(cursor, &memory));
+        if (memory.State != MEM_COMMIT || (memory.Protect & PAGE_GUARD) != 0) static_cast<void>(GuestArena::GuestArenaQuerySettled_nid_no_patch(cursor, &memory));
         // Debug aid: APS5_TRACE_QUERY prints every 16th page query with its cost.
         static const bool traceQuery = std::getenv("APS5_TRACE_QUERY") != nullptr;
         if (traceQuery) {

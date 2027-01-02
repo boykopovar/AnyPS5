@@ -330,6 +330,7 @@ static void CheckStoreBeforeChainedImports() {
 
 static LONG CALLBACK ResumeGuestWrite(EXCEPTION_POINTERS* info) {
     const auto* record = info->ExceptionRecord;
+    if (record->ExceptionCode == EXCEPTION_GUARD_PAGE) return EXCEPTION_CONTINUE_EXECUTION;
     if (record->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || record->NumberParameters < 2 || record->ExceptionInformation[0] != 1) return EXCEPTION_CONTINUE_SEARCH;
     return GuestArena::WindowsMappings::Get().HandleWrite(record->ExceptionInformation[1]) ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
 }
@@ -488,6 +489,254 @@ static void CheckFencedImportsLeavePinnedPagesWritable() {
     CloseHandle(section);
 }
 
+static void CheckAliasKeepsSettledPages() {
+    constexpr std::size_t bytes = 1024 * 1024;
+    constexpr std::size_t half = bytes / 2;
+    constexpr std::size_t written = 3 * 4096;
+    constexpr std::size_t settled = 5 * 4096;
+    constexpr std::size_t readOnly = 17 * 16384;
+    constexpr std::size_t executeOnly = 19 * 16384;
+    constexpr std::size_t readExecute = 21 * 16384;
+    auto& mappings = GuestArena::WindowsMappings::Get();
+    auto* handler = AddVectoredExceptionHandler(1, ResumeGuestWrite);
+    Require(handler != nullptr);
+    const auto section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE, 0, bytes, nullptr);
+    Require(section != nullptr);
+    {
+        SharedView view(mappings, section, bytes, true);
+        const auto start = view.start;
+        auto* memory = reinterpret_cast<volatile unsigned char*>(start);
+        for (std::size_t at = 0; at < bytes; at += 4096) memory[at] = 7;
+        Collected(mappings, start, half);
+        Require(Collected(mappings, start, half).empty());
+        memory[written] = 8;
+        std::vector<std::uint64_t> words(half / 65536);
+        Require(mappings.ArmOwned(start, half, words.data(), words.size()));
+        mappings.SetProtection(start + readOnly, 16384, PAGE_READONLY);
+        mappings.SetProtection(start + executeOnly, 16384, PAGE_EXECUTE);
+        mappings.SetProtection(start + readExecute, 16384, PAGE_EXECUTE_READ);
+
+        auto* alias = static_cast<volatile unsigned char*>(mappings.MapAlias(start, bytes));
+        Require(alias != nullptr);
+        Require(ProtectionAt(start + written) == PAGE_READWRITE);
+        Require(ProtectionAt(start + settled) == PAGE_READONLY);
+        Require(ProtectionAt(start + readOnly) == PAGE_READONLY);
+        Require(ProtectionAt(start + executeOnly) == PAGE_EXECUTE);
+        Require(ProtectionAt(start + readExecute) == PAGE_EXECUTE_READ);
+        std::set<std::uintptr_t> reported{start + written};
+        for (std::size_t at = 0; at < 16384; at += 4096) reported.insert(start + executeOnly + at);
+        Require(Collected(mappings, start, half) == reported);
+        Require(Collected(mappings, start + half, half).size() == half / 4096);
+        Require(Collected(mappings, start, bytes).empty());
+        for (std::size_t at = 0; at < bytes; at += 4096) Require(memory[at] == (at == written ? 8 : 7));
+
+        memory[settled] = 9;
+        Require(alias[settled] == 9);
+        Require(Collected(mappings, start, bytes) == std::set<std::uintptr_t>{start + settled});
+        mappings.UnmapAlias(const_cast<unsigned char*>(alias));
+    }
+    mappings.ForgetSection(section);
+    CloseHandle(section);
+    RemoveVectoredExceptionHandler(handler);
+}
+
+static std::uintptr_t storedWhileConverting = 0;
+
+static void StoreTheSameValue(std::uintptr_t page) {
+    if (page != (storedWhileConverting & ~std::uintptr_t{16383})) return;
+    auto* memory = reinterpret_cast<volatile unsigned char*>(storedWhileConverting);
+    *memory = 7;
+}
+
+static void CheckConversionReportsAStoreOfTheSameValue(DWORD protection) {
+    constexpr std::size_t bytes = 1024 * 1024;
+    auto& mappings = GuestArena::WindowsMappings::Get();
+    auto* handler = AddVectoredExceptionHandler(1, ResumeGuestWrite);
+    Require(handler != nullptr);
+    const auto section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE, 0, bytes, nullptr);
+    Require(section != nullptr);
+    {
+        SharedView view(mappings, section, bytes, true);
+        const auto start = view.start;
+        for (std::size_t at = 0; at < bytes; at += 4096) reinterpret_cast<unsigned char*>(start)[at] = 7;
+        Collected(mappings, start, bytes);
+        Require(Collected(mappings, start, bytes).empty());
+        storedWhileConverting = start + 5 * 16384 + 8192;
+        mappings.SetProtection(start + 5 * 16384, 16384, protection);
+        GuestArena::WindowsMappings::SetArmHook(StoreTheSameValue);
+        auto* alias = mappings.MapAlias(start, bytes);
+        GuestArena::WindowsMappings::SetArmHook(nullptr);
+        Require(alias != nullptr);
+        Require(Collected(mappings, start, bytes) == std::set<std::uintptr_t>{storedWhileConverting});
+        mappings.UnmapAlias(alias);
+    }
+    mappings.ForgetSection(section);
+    CloseHandle(section);
+    RemoveVectoredExceptionHandler(handler);
+}
+
+static void CheckConversionReportsAStoreThroughAReopenedPage() {
+    constexpr std::size_t bytes = 1024 * 1024;
+    constexpr std::size_t rounds = 48;
+    auto& mappings = GuestArena::WindowsMappings::Get();
+    auto* handler = AddVectoredExceptionHandler(1, ResumeGuestWrite);
+    Require(handler != nullptr);
+    std::size_t copied = 0;
+    std::size_t round = 0;
+    for (; round < rounds || (copied == 0 && round < 64 * rounds); ++round) {
+        const auto section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE, 0, bytes, nullptr);
+        Require(section != nullptr);
+        {
+            SharedView view(mappings, section, bytes, true);
+            const auto start = view.start;
+            const auto last = start + bytes - 4096;
+            for (std::size_t at = 0; at < bytes; at += 4096) reinterpret_cast<unsigned char*>(start)[at] = 7;
+            Collected(mappings, start, bytes);
+            Require(Collected(mappings, start, bytes).empty());
+
+            std::atomic<bool> starting{false};
+            std::atomic<bool> converted{false};
+            std::thread guest([&] {
+                const auto isPrivate = [&](DWORD& protection) {
+                    MEMORY_BASIC_INFORMATION memory{};
+                    Require(VirtualQuery(reinterpret_cast<const void*>(last), &memory, sizeof(memory)) == sizeof(memory));
+                    protection = memory.Protect;
+                    return memory.State == MEM_COMMIT && memory.Type == MEM_PRIVATE;
+                };
+                DWORD protection = 0;
+                starting.store(true, std::memory_order_release);
+                while (isPrivate(protection) && protection != PAGE_READONLY) {
+                    if (converted.load(std::memory_order_acquire)) return;
+                }
+                DWORD previous;
+                if (!isPrivate(protection) || !VirtualProtect(reinterpret_cast<void*>(last), 4096, PAGE_READWRITE, &previous) || !isPrivate(protection)) return;
+                *reinterpret_cast<volatile unsigned char*>(last) = 9;
+            });
+            while (!starting.load(std::memory_order_acquire)) std::this_thread::yield();
+            auto* alias = mappings.MapAlias(start, bytes);
+            converted.store(true, std::memory_order_release);
+            guest.join();
+            Require(alias != nullptr);
+            const bool stored = *reinterpret_cast<volatile unsigned char*>(last) == 9;
+            Require(!stored || Collected(mappings, start, bytes).contains(last));
+            copied += stored;
+            mappings.UnmapAlias(alias);
+        }
+        mappings.ForgetSection(section);
+        CloseHandle(section);
+    }
+    std::printf("%zu of %zu conversions copied a store through a page reopened under them\n", copied, round);
+    Require(copied != 0);
+    RemoveVectoredExceptionHandler(handler);
+}
+
+static void CheckSplitRunKeepsSettledPages() {
+    constexpr std::size_t bytes = 1024 * 1024;
+    constexpr std::size_t released = 65536;
+    constexpr std::size_t written = 21 * 4096;
+    auto& mappings = GuestArena::WindowsMappings::Get();
+    const auto section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE, 0, bytes, nullptr);
+    Require(section != nullptr);
+    {
+        SharedView view(mappings, section, bytes, true);
+        const auto start = view.start;
+        for (std::size_t at = 0; at < bytes; at += 4096) reinterpret_cast<unsigned char*>(start)[at] = 7;
+        Collected(mappings, start, bytes);
+        Require(Collected(mappings, start, bytes).empty());
+        reinterpret_cast<unsigned char*>(start)[written] = 8;
+        mappings.Reset(reinterpret_cast<void*>(start), released);
+        Require(Collected(mappings, start + released, bytes - released) == std::set<std::uintptr_t>{start + written});
+    }
+    mappings.ForgetSection(section);
+    CloseHandle(section);
+}
+
+static void CheckConversionLeavesPagesInUseAlone() {
+    constexpr std::size_t bytes = 1024 * 1024;
+    constexpr std::size_t hosted = 7 * 16384;
+    constexpr std::size_t pinned = 9 * 16384;
+    constexpr std::size_t compared = 11 * 16384;
+    constexpr std::size_t closed = 13 * 16384;
+    constexpr std::size_t settled = 15 * 16384;
+    auto& mappings = GuestArena::WindowsMappings::Get();
+    const auto section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE, 0, bytes, nullptr);
+    Require(section != nullptr);
+    {
+        SharedView view(mappings, section, bytes, true);
+        const auto start = view.start;
+        for (std::size_t at = 0; at < bytes; at += 4096) reinterpret_cast<unsigned char*>(start)[at] = 7;
+        Collected(mappings, start, bytes);
+        Require(Collected(mappings, start, bytes).empty());
+        mappings.Pin(start + pinned, 16384);
+        mappings.CompareWhenShared(start + compared, 16384);
+        mappings.SetProtection(start + closed, 16384, PAGE_NOACCESS);
+        Require(mappings.BeginHostWrite(start + hosted, 64));
+        {
+            SharedView second(mappings, section, bytes, false);
+            Require(ProtectionAt(start + hosted) == PAGE_READWRITE);
+            Require(ProtectionAt(start + pinned) == PAGE_READWRITE);
+            Require(ProtectionAt(start + compared) == PAGE_READWRITE);
+            Require(ProtectionAt(start + closed) == PAGE_NOACCESS);
+            Require(ProtectionAt(start + settled) == PAGE_READONLY);
+            reinterpret_cast<volatile unsigned char*>(start)[hosted] = 8;
+            Require(reinterpret_cast<volatile unsigned char*>(second.start)[hosted] == 8);
+            mappings.EndHostWrite(start + hosted, 64);
+            Require(Collected(mappings, start + hosted, 16384).contains(start + hosted));
+            mappings.Unpin(start + pinned, 16384);
+        }
+    }
+    mappings.ForgetSection(section);
+    CloseHandle(section);
+}
+
+static void CheckAliasReportsStoresDuringTheConversion() {
+    constexpr std::size_t bytes = 1024 * 1024;
+    constexpr std::size_t rounds = 48;
+    auto& mappings = GuestArena::WindowsMappings::Get();
+    auto* handler = AddVectoredExceptionHandler(1, ResumeGuestWrite);
+    Require(handler != nullptr);
+    std::size_t raced = 0;
+    for (std::size_t round = 0; round < rounds; ++round) {
+        const auto section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE, 0, bytes, nullptr);
+        Require(section != nullptr);
+        {
+            SharedView view(mappings, section, bytes, true);
+            const auto start = view.start;
+            auto* memory = reinterpret_cast<volatile unsigned char*>(start);
+            for (std::size_t at = 0; at < bytes; at += 4096) memory[at] = 7;
+            Collected(mappings, start, bytes);
+            Require(Collected(mappings, start, bytes).empty());
+
+            std::atomic<bool> starting{false};
+            std::atomic<bool> converted{false};
+            std::size_t stored = 0;
+            std::thread guest([&] {
+                starting.store(true, std::memory_order_release);
+                for (; stored < bytes / 4096 && !converted.load(std::memory_order_acquire); ++stored) {
+                    memory[stored * 4096] = 9;
+                    for (unsigned pause = 0; pause < 64; ++pause) YieldProcessor();
+                }
+            });
+            while (!starting.load(std::memory_order_acquire)) std::this_thread::yield();
+            auto* alias = mappings.MapAlias(start, bytes);
+            converted.store(true, std::memory_order_release);
+            guest.join();
+            Require(alias != nullptr);
+            const auto reported = Collected(mappings, start, bytes);
+            for (std::size_t page = 0; page < bytes / 4096; ++page) {
+                Require(memory[page * 4096] == (page < stored ? 9 : 7));
+                Require(reported.contains(start + page * 4096) == (page < stored));
+            }
+            raced += stored != 0 && stored != bytes / 4096;
+            mappings.UnmapAlias(alias);
+        }
+        mappings.ForgetSection(section);
+        CloseHandle(section);
+    }
+    std::printf("%zu of %zu conversions ended while the guest was storing\n", raced, rounds);
+    RemoveVectoredExceptionHandler(handler);
+}
+
 int main() {
     try {
         CheckConcurrentCollect();
@@ -495,6 +744,12 @@ int main() {
         CheckStoreBeforeChainedImports();
         CheckFencedImportsAgainstGuestStores();
         CheckFencedImportsLeavePinnedPagesWritable();
+        CheckAliasKeepsSettledPages();
+        for (const DWORD protection : {PAGE_READWRITE, PAGE_READONLY}) CheckConversionReportsAStoreOfTheSameValue(protection);
+        CheckConversionReportsAStoreThroughAReopenedPage();
+        CheckSplitRunKeepsSettledPages();
+        CheckConversionLeavesPagesInUseAlone();
+        CheckAliasReportsStoresDuringTheConversion();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
         return 1;

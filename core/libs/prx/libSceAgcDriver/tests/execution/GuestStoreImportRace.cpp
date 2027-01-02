@@ -19,6 +19,7 @@
 #include <cstring>
 #include <mutex>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #ifdef _WIN32
@@ -82,6 +83,99 @@ struct GuestStores {
     std::uint64_t lostMiddle = 0;
 };
 
+void KeepsUnwrittenPagesUnwritten(const Context& context) {
+    constexpr std::size_t Tracked = 65536;
+    constexpr std::size_t Written = 5 * Tracked;
+    constexpr std::size_t Later = 9 * Tracked;
+    DirectMemory direct(1);
+    const auto address = reinterpret_cast<std::uint64_t>(direct.memory);
+    std::memset(direct.memory, 7, BlockBytes);
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    const auto collected = AgcDriver::GuestMemory::CollectWritesUncached(address, BlockBytes);
+    Require(AgcDriver::GuestMemory::Watched(address, BlockBytes), "direct memory is outside the write watch");
+    direct.memory[Written] = 8;
+    const auto* import = HostImportFor(context, address, 16);
+    Require(import != nullptr && import->alias != nullptr, "the import did not share the direct memory");
+    AgcDriver::GuestMemory::CollectWritesUncached(address, BlockBytes);
+    std::size_t wrong = 0;
+    for (std::size_t at = 0; at < BlockBytes; at += Tracked) wrong += AgcDriver::GuestMemory::WrittenSince(address + at, Tracked, collected) != (at == Written);
+    if (wrong != 0) std::printf("%zu of %zu pieces of 64 KiB are reported wrongly after the import shared them\n", wrong, BlockBytes / Tracked);
+    Require(wrong == 0, "an import that shares direct memory changed which parts of it count as written by the CPU");
+    const auto shared = AgcDriver::GuestMemory::CollectWritesUncached(address, BlockBytes);
+    MEMORY_BASIC_INFORMATION later{};
+    Require(VirtualQuery(direct.memory + Later, &later, sizeof(later)) == sizeof(later) && later.Protect == PAGE_READONLY, "the import left a page open that nobody had written");
+    direct.memory[Later] = 9;
+    AgcDriver::GuestMemory::CollectWritesUncached(address, BlockBytes);
+    Require(AgcDriver::GuestMemory::WrittenSince(address + Later, Tracked, shared), "a guest store into shared direct memory was not reported");
+    ClearHostImports(context.device);
+}
+
+constexpr std::uintptr_t Stored = 12288;
+std::atomic<std::uintptr_t> guardedPage{0};
+std::atomic<bool> queryBegun{false}, queryEnded{false}, accessesCame{false};
+
+bool StoredPartIsGuarded(std::uintptr_t page) {
+    MEMORY_BASIC_INFORMATION part{};
+    return VirtualQuery(reinterpret_cast<const void*>(page + Stored), &part, sizeof(part)) == sizeof(part) && (part.Protect & PAGE_GUARD) != 0;
+}
+
+template<typename TCondition>
+bool AwaitFor(std::chrono::milliseconds time, TCondition condition) {
+    for (const auto limit = std::chrono::steady_clock::now() + time; !condition(); std::this_thread::yield()) {
+        if (std::chrono::steady_clock::now() >= limit) return false;
+    }
+    return true;
+}
+
+void HoldAtGuardedPage(std::uintptr_t page) {
+    if (guardedPage.load(std::memory_order_acquire) != 0 || !StoredPartIsGuarded(page)) return;
+    guardedPage.store(page, std::memory_order_release);
+    accessesCame.store(AwaitFor(std::chrono::seconds(10), [&] { return queryBegun.load(std::memory_order_acquire) && !StoredPartIsGuarded(page); }), std::memory_order_release);
+    AwaitFor(std::chrono::milliseconds(50), [] { return queryEnded.load(std::memory_order_acquire); });
+}
+
+void AccessesWaitForTheImport(const Context& context) {
+    constexpr std::size_t Tracked = 65536;
+    DirectMemory direct(1);
+    const auto address = reinterpret_cast<std::uint64_t>(direct.memory);
+    std::memset(direct.memory, 7, BlockBytes);
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    const auto collected = AgcDriver::GuestMemory::CollectWritesUncached(address, BlockBytes);
+    std::atomic<bool> imported{false};
+    bool whole = false;
+    const auto awaitGuard = [&] {
+        while (guardedPage.load(std::memory_order_acquire) == 0 && !imported.load(std::memory_order_acquire)) std::this_thread::yield();
+        return guardedPage.load(std::memory_order_acquire);
+    };
+    std::thread query([&] {
+        if (awaitGuard() == 0) return;
+        queryBegun.store(true, std::memory_order_release);
+        GuestAllocations::GuestAllocationsInvalidate_nid_postfix(static_cast<std::uintptr_t>(address), BlockBytes);
+        const auto ranges = AgcDriver::GuestMemory::CommittedRanges(address, BlockBytes);
+        whole = ranges.size() == 1 && ranges.front() == std::pair{address, address + BlockBytes};
+        queryEnded.store(true, std::memory_order_release);
+    });
+    std::thread store([&] {
+        if (const auto page = awaitGuard(); page != 0) *reinterpret_cast<volatile std::uint8_t*>(page + Stored) = 9;
+    });
+    GuestArena::GuestArenaSetArmHook_nid_no_patch(HoldAtGuardedPage);
+    const auto* import = HostImportFor(context, address, 16);
+    GuestArena::GuestArenaSetArmHook_nid_no_patch(nullptr);
+    imported.store(true, std::memory_order_release);
+    query.join();
+    store.join();
+    Require(import != nullptr && import->alias != nullptr, "the import did not share the direct memory beside other accesses");
+    const auto page = guardedPage.load(std::memory_order_acquire);
+    Require(page != 0, "the import kept no page unwritten");
+    Require(accessesCame.load(std::memory_order_acquire), "the query and the store did not begin while the import held a guarded page");
+    Require(whole, "guest memory was missing for a query while an import shared its pages");
+    AgcDriver::GuestMemory::CollectWritesUncached(address, BlockBytes);
+    std::size_t wrong = 0;
+    for (std::size_t at = 0; at < BlockBytes; at += Tracked) wrong += AgcDriver::GuestMemory::WrittenSince(address + at, Tracked, collected) != (at == (page - address) / Tracked * Tracked);
+    Require(*reinterpret_cast<const std::uint8_t*>(page + Stored) == 9 && wrong == 0, "a guest store into a page that an import was sharing was not reported alone");
+    ClearHostImports(context.device);
+}
+
 int Run() {
     setbuf(stdout, nullptr);
     const auto device = OpenVulkanTestDevice();
@@ -95,6 +189,9 @@ int Run() {
         VkDevice device;
         ~Clear() { ClearHostImports(device); }
     } clear{context.device};
+
+    KeepsUnwrittenPagesUnwritten(context);
+    AccessesWaitForTheImport(context);
 
     {
         DirectMemory fresh(1);
