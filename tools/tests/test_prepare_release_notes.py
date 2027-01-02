@@ -114,6 +114,17 @@ class PrepareBodyLimitTests(ReleaseNotesCase):
                 self.assertEqual(self.body.read_bytes(), (prefix + retained).encode())
                 self.assertEqual(self.full.read_bytes(), notes.encode())
 
+    def test_html_comments_do_not_change_shortening_boundaries_or_fence_state(self):
+        intro = "Intro\n```markdown\n<!--\n## Hidden in code\n-->\n```\n"
+        comment = ("<!--\n## Hidden heading\n**Full Changelog**: hidden link\n````\n"
+                   "## Hidden after fake fence\n-->\n")
+        retained = "## New Contributors\n* newcomer\n"
+        notes = intro + "## What's Changed\n" + comment + "x" * LIMIT + "\n" + retained
+        self.write_source(json.dumps({"body": notes}))
+        prepare_release_notes.prepare_notes(self.source, self.body, self.full)
+        self.assertEqual(self.body.read_text(encoding="utf-8"), intro + retained)
+        self.assertEqual(self.full.read_bytes(), notes.encode("utf-8"))
+
     def test_marker_is_counted_before_shortening_the_body(self):
         marker = "<!-- anyps5-release-workflow:" + "a" * 40 + " -->"
         prefix = "## What's Changed\n* "
