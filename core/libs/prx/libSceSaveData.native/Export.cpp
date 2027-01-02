@@ -223,33 +223,32 @@ static bool dir_name_match(const char* str, const char* pattern) {
     if (pattern == nullptr || pattern[0] == '\0') {
         return true;
     }
-    while (*str != '\0' && *pattern != '\0') {
+    const char* starPattern = nullptr;
+    const char* starStr = nullptr;
+    while (*str != '\0') {
         if (*pattern == '%') {
-            for (const char* s = str;; s++) {
-                if (dir_name_match(s, pattern + 1)) {
-                    return true;
-                }
-                if (*s == '\0') {
-                    break;
-                }
+            while (*pattern == '%') {
+                ++pattern;
             }
+            if (*pattern == '\0') {
+                return true;
+            }
+            starPattern = pattern;
+            starStr = str;
+        } else if (*pattern == '_' || *pattern == *str) {
+            ++str;
+            ++pattern;
+        } else if (starPattern != nullptr) {
+            pattern = starPattern;
+            str = ++starStr;
+        } else {
             return false;
         }
-        if (*pattern == '_') {
-            str++;
-            pattern++;
-            continue;
-        }
-        if (*pattern != *str) {
-            return false;
-        }
-        str++;
-        pattern++;
     }
     while (*pattern == '%') {
-        pattern++;
+        ++pattern;
     }
-    return *str == '\0' && *pattern == '\0';
+    return *pattern == '\0';
 }
 
 static void flush_path(const std::string& path, bool directory) {

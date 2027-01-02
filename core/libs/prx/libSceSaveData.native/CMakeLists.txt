@@ -36,6 +36,17 @@ if(BUILD_TESTING)
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceSaveData.native>")
     endif()
 
+    add_test_executable(guest_savedata_search_wildcard_tests ${LIBS_INCLUDE_DIR}/tests/GuestSaveDataSearchWildcard.cpp)
+    target_include_directories(guest_savedata_search_wildcard_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_savedata_search_wildcard_tests PRIVATE libSceSaveData.native libc)
+    configure_windows_unwind(guest_savedata_search_wildcard_tests)
+    add_test(NAME guest_savedata_search_wildcard COMMAND guest_savedata_search_wildcard_tests)
+    set_tests_properties(guest_savedata_search_wildcard PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_savedata_search_wildcard PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceSaveData.native>")
+    endif()
+
     add_test_executable(guest_savedata_size_tests ${LIBS_INCLUDE_DIR}/tests/GuestSaveDataSize.cpp)
     target_include_directories(guest_savedata_size_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_savedata_size_tests PRIVATE libSceSaveData.native libc)
