@@ -529,6 +529,19 @@ int main(int argc, char** argv) {
     else {
         UTextInput();
         ChunkedInput();
+        auto* source = Open(0);
+        std::int32_t status = 0;
+        ubrk_setText(source, u"abc", 3, &status);
+        Equal(ubrk_next(source), 1, "original position");
+        std::int32_t size = 0;
+        Expect(!ubrk_safeClone_nid_postfix(source, nullptr, &size, &status) && size > 0, "clone preflight");
+        auto* copy = ubrk_safeClone_nid_postfix(source, nullptr, &size, &status);
+        Expect(copy && status == -126, "allocated clone warning");
+        Equal(ubrk_next(copy), 2, "clone advances");
+        Equal(ubrk_current(source), 1, "independent original");
+        ubrk_close(source);
+        Equal(ubrk_next(copy), 3, "clone remains usable");
+        ubrk_close(copy);
         SourceExamples();
         Api();
         GuestDefault();
