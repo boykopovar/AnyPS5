@@ -150,6 +150,7 @@ public:
     struct RepackCopyTag {};
     Texture(const Context& context, const std::shared_ptr<StorageTexture>& source, const GuestTextureResource& descriptor, VkComponentMapping components, RepackCopyTag);
     static bool CanRepackCopyFrom(const StorageTexture& source, const GuestTextureResource& descriptor);
+    bool Update(TextureDetiler& detiler, const GuestTextureResource& descriptor, std::span<const std::pair<std::uint64_t, std::uint64_t>> changed);
     bool IsDepthCopy() const { return perUseCopy == PerUseCopy::RefreshedOnReuse; }
     bool RefreshDepthCopy();
     struct DepthCopyCounts {
@@ -260,6 +261,8 @@ private:
     std::atomic<bool> released{false};
     bool copiedOnce = false;
     bool srgbExpand = false;
+    std::optional<VkImageSubresourceRange> updateRange;
+    std::uint32_t updateLevel = 0;
     GuestTextureResource sourceDescriptor{};
     std::uint64_t copiedVersion = 0;
     VkFormat depthFormat = VK_FORMAT_UNDEFINED;

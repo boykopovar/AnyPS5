@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Execution/include/BdaFeatures.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/ColorTargetLayout.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
@@ -41,6 +42,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <optional>
 #include <set>
 #include <span>
@@ -353,8 +355,9 @@ void LargeTracked(const Context& context, ReservedSurface& surface, std::size_t 
     const auto words = Descriptor(address, LargeSide);
     const auto layout = committedBytes == LargeSurfaceBytes ? std::string("committed") : std::string("partially resident");
     Require(DescribeSurface(DecodeTextureResource(words)).guestBytes == LargeSurfaceBytes, "the large test descriptor does not describe the reserved surface");
+    const ColorTargetLayout tiling(LargeSide, LargeSide, ColorTileMode::RenderTarget);
     surface.Commit(0, committedBytes);
-    std::memset(surface.Data(), 0x5a, committedBytes);
+    std::iota(reinterpret_cast<std::uint32_t*>(surface.Data()), reinterpret_cast<std::uint32_t*>(surface.Data() + committedBytes), 1u);
     surfaceBegin = address;
     surfaceEnd = address + LargeSurfaceBytes;
     std::shared_ptr<Texture> previous;
@@ -364,8 +367,16 @@ void LargeTracked(const Context& context, ReservedSurface& surface, std::size_t 
         auto texture = CachedSampledTexture(context, words);
         Require(texture != nullptr && !texture->ViewsStorageImage(), "the large " + layout + " surface was not sampled through a snapshot " + when);
         const auto reads = surfaceReads.load();
-        if (uploaded && (reads == 0 || texture == previous)) throw std::runtime_error("sampling the large " + layout + " surface " + when + " kept the texture uploaded before it");
+        const auto held = TextureCacheUsage();
+        Require(held.snapshotEntries == 0 && held.digestEntries == 0, "the sampled cache kept bytes of the large " + layout + " surface to compare " + when);
+        const bool mustReplace = committedBytes != LargeSurfaceBytes;
+        if (uploaded && (reads == 0 || (mustReplace && texture == previous))) throw std::runtime_error("sampling the large " + layout + " surface " + when + " kept the texture uploaded before it");
         if (!uploaded && (reads != 0 || texture != previous)) throw std::runtime_error("sampling the large " + layout + " surface " + when + " uploaded it again although the write tracker saw no write (" + std::to_string(reads) + " reads)");
+        std::vector<std::uint32_t> stored(LargeSurfaceBytes / sizeof(std::uint32_t));
+        std::memcpy(stored.data(), surface.Data(), committedBytes);
+        std::vector<std::uint32_t> expected(stored.size());
+        tiling.Detile(std::as_bytes(std::span(stored)), std::as_writable_bytes(std::span(expected)));
+        Require(FetchTexels(context, *texture, LargeSide) == expected, "the texels the GPU read of the large " + layout + " surface " + when + " are not those of its guest memory");
         previous = texture;
     };
     AgcDriver::GuestMemory::SetFlushHook(&CountReads);

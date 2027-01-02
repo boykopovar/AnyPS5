@@ -94,6 +94,11 @@ SampledMemoryCounters& SampledMemoryCounter() {
     return counts;
 }
 
+bool syncUploads() {
+    static const bool set = std::getenv("APS5_SYNC_TEXTURE_UPLOAD") != nullptr;
+    return set;
+}
+
 }
 
 OwnedImage::~OwnedImage() {
@@ -812,8 +817,7 @@ Texture::Texture(const Context& context, TextureDetiler& detiler, const GuestTex
         }
 
         if (clear != nullptr) {
-            static const bool syncUploads = std::getenv("APS5_SYNC_TEXTURE_UPLOAD") != nullptr;
-            auto* recorder = syncUploads ? nullptr : Recorder::Active();
+            auto* recorder = syncUploads() ? nullptr : Recorder::Active();
             std::unique_ptr<CommandBatch> batch;
             VkCommandBuffer commands = VK_NULL_HANDLE;
             if (recorder != nullptr) {
@@ -857,8 +861,7 @@ Texture::Texture(const Context& context, TextureDetiler& detiler, const GuestTex
                 // Entries may also be extents ("3840x2160"), since heap addresses change between runs.
                 dumpWanted = dumpList.find(address) != std::string::npos || dumpList.find(extent) != std::string::npos;
             }
-            static const bool syncUploads = std::getenv("APS5_SYNC_TEXTURE_UPLOAD") != nullptr;
-            auto* recorder = dumpWanted || syncUploads ? nullptr : Recorder::Active();
+            auto* recorder = dumpWanted || syncUploads() ? nullptr : Recorder::Active();
             if (staging == nullptr && sources.empty() && !uploaded.empty()) {
                 staging = std::make_shared<Buffer>(context, snapshot.size(), VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
                 std::memcpy(staging->Bytes().data(), snapshot.data(), snapshot.size());
@@ -1084,6 +1087,12 @@ Texture::Texture(const Context& context, TextureDetiler& detiler, const GuestTex
             }
         }
 
+        const bool plain2D = descriptor.dimension == TextureDimension::k2D || descriptor.dimension == TextureDimension::k2DArray || descriptor.dimension == TextureDimension::kCube;
+        const bool converted = depthCompare || nativeDepth || srgbExpand || decodeBc1 || layerRows || depthToFloat || depth32Extract || unpackDepthStencil || IsRepackedTextureFormat(descriptor.format);
+        if (plain2D && !converted && clear == nullptr && !packedSlabs.has_value() && firstUploaded == 0u && HasTiledPieces(descriptor, geometry)) {
+            updateRange = VkImageSubresourceRange{aspect, 0, levelCount, 0, geometry.imageLayers};
+            updateLevel = firstLevel;
+        }
         const auto viewLayerCount = geometry.imageLayers - descriptor.baseArray;
         if (descriptor.dimension == TextureDimension::kCube) {
             Require(viewLayerCount >= 6u, "guest cube texture view holds fewer than 6 array slices");
@@ -1403,6 +1412,120 @@ Texture::Texture(const Context& context, const std::shared_ptr<StorageTexture>& 
         release();
         throw;
     }
+}
+
+bool Texture::Update(TextureDetiler& detiler, const GuestTextureResource& descriptor, std::span<const std::pair<std::uint64_t, std::uint64_t>> changed) {
+    if (!updateRange.has_value() || syncUploads()) return false;
+    const auto geometry = DescribeSurface(descriptor);
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+    ranges.reserve(changed.size());
+    for (const auto& [begin, end] : changed) ranges.emplace_back(begin - descriptor.baseAddress, end - descriptor.baseAddress);
+    const auto pieces = TiledPieces(descriptor, geometry, ranges, updateLevel, updateLevel + updateRange->levelCount - 1u);
+    if (pieces.empty()) return true;
+    const auto elementBytes = BytesPerElement(descriptor.format);
+    const auto texels = BlockWidth(descriptor.format);
+    const auto aligned = [](std::uint64_t bytes) { return (bytes + 255u) & ~std::uint64_t{255}; };
+    struct Placement {
+        std::uint64_t tiled;
+        std::uint64_t linear;
+        std::uint32_t columns;
+    };
+    std::vector<Placement> placements;
+    placements.reserve(pieces.size());
+    std::uint64_t tiledTotal = 0;
+    std::uint64_t linearTotal = 0;
+    for (std::size_t index = 0; index < pieces.size(); ++index) {
+        const auto& piece = pieces[index];
+        const bool shared = index != 0 && pieces[index - 1].tiledBegin == piece.tiledBegin && pieces[index - 1].tiledEnd == piece.tiledEnd;
+        const auto columns = piece.columnEnd - piece.columnBegin;
+        const auto tiledBytes = aligned(piece.tiledEnd - piece.tiledBegin);
+        const auto linearBytes = aligned(std::uint64_t{columns} * elementBytes * (piece.rowEnd - piece.rowBegin));
+        if (std::max(tiledBytes, linearBytes) > context.limits.maxStorageBufferRange) return false;
+        placements.push_back({shared ? placements.back().tiled : tiledTotal, linearTotal, columns});
+        if (!shared) tiledTotal += tiledBytes;
+        linearTotal += linearBytes;
+    }
+    const auto staging = std::make_shared<Buffer>(context, static_cast<std::size_t>(tiledTotal), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    {
+        const GuestMemory::ReadSiteScope site(GuestMemory::ReadSite::TextureRead);
+        for (std::size_t index = 0; index < pieces.size(); ++index) {
+            if (index != 0 && placements[index].tiled == placements[index - 1].tiled) continue;
+            const auto& piece = pieces[index];
+            GuestMemory::ReadCommitted(descriptor.baseAddress + piece.tiledBegin, staging->Bytes().subspan(static_cast<std::size_t>(placements[index].tiled), static_cast<std::size_t>(piece.tiledEnd - piece.tiledBegin)));
+        }
+    }
+    detiler.BeginBatch();
+    auto* recorder = Recorder::Active();
+    std::unique_ptr<CommandBatch> batch;
+    std::shared_ptr<DeviceBuffer> linear;
+    VkCommandBuffer commands = VK_NULL_HANDLE;
+    if (recorder != nullptr) {
+        commands = recorder->Commands(PassBreak::Upload);
+        linear = recorder->UploadScratchBuffer(Recorder::UploadScratch::Linear, static_cast<std::size_t>(linearTotal));
+        recorder->Keep(staging, static_cast<std::size_t>(tiledTotal));
+        recorder->Keep(owned);
+    } else {
+        batch = std::make_unique<CommandBatch>(context);
+        commands = batch->Handle();
+        linear = std::make_shared<DeviceBuffer>(context, static_cast<std::size_t>(linearTotal), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+    }
+    RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_HOST_BIT | Recorder::UploadScratchReuseStages, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_HOST_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+    std::vector<VkBufferImageCopy> regions;
+    regions.reserve(pieces.size());
+    for (std::size_t index = 0; index < pieces.size(); ++index) {
+        const auto& piece = pieces[index];
+        const auto& placement = placements[index];
+        auto mip = geometry.mips[piece.level];
+        const auto sliceBegin = geometry.GuestOffset(piece.layer, mip);
+        const auto rows = piece.rowEnd - piece.rowBegin;
+        mip.pitchBytes = placement.columns * elementBytes;
+        DetileWindow window;
+        window.rangeBegin = window.tiledBase = static_cast<std::uint32_t>(piece.tiledBegin - sliceBegin);
+        window.rangeEnd = static_cast<std::uint32_t>(piece.tiledEnd - sliceBegin);
+        window.linearBase = piece.rowBegin * mip.pitchBytes + piece.columnBegin * elementBytes;
+        window.linearBytes = std::uint64_t{mip.pitchBytes} * rows;
+        window.columnBegin = piece.columnBegin;
+        window.columnEnd = piece.columnEnd;
+        window.rowBegin = piece.rowBegin;
+        window.rowEnd = piece.rowEnd;
+        window.pipeBankXor = descriptor.pipeBankXor;
+        detiler.Dispatch(commands, descriptor.tileMode, elementBytes, staging->Handle(), placement.tiled, linear->Handle(), placement.linear, mip, false, piece.layer, false, window);
+        const auto x = piece.columnBegin * texels;
+        const auto y = piece.rowBegin * texels;
+        VkBufferImageCopy region{};
+        region.bufferOffset = placement.linear;
+        region.bufferRowLength = placement.columns * texels;
+        region.imageSubresource = {updateRange->aspectMask, piece.level - updateLevel, geometry.CopyLayer(piece.layer), 1};
+        region.imageOffset = {static_cast<std::int32_t>(x), static_cast<std::int32_t>(y), geometry.CopyDepth(piece.layer)};
+        region.imageExtent = {std::min(piece.columnEnd * texels, std::max(descriptor.width >> piece.level, 1u)) - x, std::min(piece.rowEnd * texels, std::max(descriptor.height >> piece.level, 1u)) - y, 1u};
+        regions.push_back(region);
+    }
+    VkBufferMemoryBarrier linearRead{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+    linearRead.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    linearRead.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    linearRead.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    linearRead.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    linearRead.buffer = linear->Handle();
+    linearRead.size = VK_WHOLE_SIZE;
+    VkImageMemoryBarrier toTransfer{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    toTransfer.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    toTransfer.oldLayout = layout;
+    toTransfer.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    toTransfer.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    toTransfer.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    toTransfer.image = image;
+    toTransfer.subresourceRange = *updateRange;
+    context.Function<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier")(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 1, &linearRead, 1, &toTransfer);
+    context.Function<PFN_vkCmdCopyBufferToImage>("vkCmdCopyBufferToImage")(commands, linear->Handle(), image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, static_cast<std::uint32_t>(regions.size()), regions.data());
+    auto toRead = toTransfer;
+    toRead.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    toRead.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    toRead.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    toRead.newLayout = layout;
+    context.Function<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier")(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &toRead);
+    AgcDriver::PerformanceTrace::Transferred(AgcDriver::TransferReason::DetileUpload, tiledTotal);
+    if (batch) batch->SubmitAndWait();
+    return true;
 }
 
 bool Texture::refreshSrgbExpand() {

@@ -88,6 +88,18 @@ struct SurfaceGeometry {
     bool HasLayer(std::uint32_t level, std::uint32_t layer) const { return imageDepth <= 1 || layer < std::max(imageDepth >> level, 1u); }
 };
 SurfaceGeometry DescribeSurface(const GuestTextureResource& descriptor);
+struct TiledPiece {
+    std::uint32_t layer;
+    std::uint32_t level;
+    std::uint64_t tiledBegin;
+    std::uint64_t tiledEnd;
+    std::uint32_t columnBegin;
+    std::uint32_t columnEnd;
+    std::uint32_t rowBegin;
+    std::uint32_t rowEnd;
+};
+bool HasTiledPieces(const GuestTextureResource& descriptor, const SurfaceGeometry& geometry);
+std::vector<TiledPiece> TiledPieces(const GuestTextureResource& descriptor, const SurfaceGeometry& geometry, std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, std::uint32_t firstLevel, std::uint32_t lastLevel);
 bool LevelsLieAsInChain(const GuestTextureResource& view, const GuestTextureResource& chain);
 std::uint64_t DescribeSurfaceGuestBytes(const GuestTextureResource& descriptor);
 std::uint64_t SurfaceGuestBytes(const GuestTextureResource& descriptor);

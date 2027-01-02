@@ -22378,9 +22378,14 @@ bool snapshotReadIntoStagingTests(const Device& device, Recorder& recorder) {
             Buffer probe(context, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
             Require(probe.Bytes().data() != poisoned, "the dropped snapshot of the " + what + " surface was not uploaded from the reused pooled staging buffer");
         }
-        for (std::size_t level = 0; level < levels.size(); ++level) expectRed(program.Red(texture->View(), texture->Layout(), static_cast<float>(level)), levels[level] / 255.0f, ("the dropped snapshot of the " + what + " surface read into a reused pooled staging buffer sampled the wrong bytes in level " + std::to_string(level)).c_str());
+        const auto expectLevels = [&](const Texture& sampled, const std::string& when) {
+            for (std::size_t level = 0; level < levels.size(); ++level) expectRed(program.Red(sampled.View(), sampled.Layout(), static_cast<float>(level)), levels[level] / 255.0f, ("the dropped snapshot of the " + what + " surface " + when + " sampled the wrong bytes in level " + std::to_string(level)).c_str());
+        };
+        expectLevels(*texture, "read into a reused pooled staging buffer");
+        const auto held = TextureCacheUsage();
+        Require(held.snapshotEntries == 0 && held.digestEntries == 0, "the snapshot of the " + what + " surface kept its bytes to compare");
         AgcDriver::GuestMemory::MarkWritten(DecodeTextureResource(words).baseAddress + 0x200, 4);
-        Require(lookup(words, what) != texture, "the snapshot of the " + what + " surface kept its bytes to compare after a driver store of the bytes already there");
+        expectLevels(*lookup(words, what), "read again after a driver store of the bytes already there");
         std::cout << "dropped snapshot read into its staging buffer, " << what << ": passed\n";
     };
     ClearCachedTextures(context.device);

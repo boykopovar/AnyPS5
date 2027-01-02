@@ -676,6 +676,8 @@ struct TextureCounters {
     std::atomic<std::uint64_t> aliasRefreshes{0};
     std::atomic<std::uint64_t> digested{0};
     std::atomic<std::uint64_t> digestCompares{0};
+    std::atomic<std::uint64_t> updated{0};
+    std::atomic<std::uint64_t> updatedBytes{0};
     std::atomic<std::uint64_t> precompared{0};
     std::atomic<std::uint64_t> precompareUsed{0};
     std::atomic<std::uint64_t> lookupsSkipped{0};
@@ -845,6 +847,7 @@ void reportTextureCounters() {
     const auto count = [](const std::atomic<std::uint64_t>& value) { return static_cast<unsigned long long>(value.load(std::memory_order_relaxed)); };
     AgcDriver::ProfilePrint_nid_no_patch("[textures] sampled created: %llu from storage images, %llu cleared on the GPU, %llu uploaded on the GPU from host imports, %llu snapshots (%llu snapshot reads over recorded writes inside cachedTexture, %llu storage-path fallbacks); stage-A records %llu: %llu fast hits, %llu full lookups; storage images %llu hits, %llu created, %llu own-object refreshes; image tables %llu reused (%llu found cached by the entry memo), %llu resolved; dynamic-resolution variants: %llu surfaces, %llu entries substituted, %llu entries rejected; %llu one-layer 2D array entries bound to the 2D texture of their surface; untracked snapshots %llu kept by the write-watch hint, %llu compared; views kept through a pending alias: %llu lookups, %llu revalidations\n", count(counters.fromStorage), count(counters.cleared), count(counters.imported), count(counters.snapshots), count(counters.pendingReads), count(counters.storageFallbacks), count(counters.records), count(counters.fastHits), count(counters.fastMisses), count(counters.storageHits), count(counters.storageCreated), count(counters.ownRefreshes), count(counters.tablesReused), count(counters.tableEntryMemoHits), count(counters.tablesResolved), count(counters.variantSurfaces), count(counters.variantSubstituted), count(counters.variantRejected), count(counters.arrayViewsShared), count(counters.untrackedKept), count(counters.untrackedCompared), count(counters.aliasViews), count(counters.aliasRefreshes));
     AgcDriver::ProfilePrint_nid_no_patch("[textures] page digests: %llu snapshots made as page digests, %llu snapshot compares against page digests\n", count(counters.digested), count(counters.digestCompares));
+    AgcDriver::ProfilePrint_nid_no_patch("[textures] updates in place: %llu, %llu KiB of guest memory changed\n", count(counters.updated), count(counters.updatedBytes) >> 10u);
     if (GuestMemory::DigestEpochMemo() != GuestMemory::DigestMemoMode::Off) AgcDriver::ProfilePrint_nid_no_patch("%s", GuestMemory::DigestMemoReport().c_str());
 }
 
@@ -1782,7 +1785,19 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
                 (same ? counters.untrackedKept : counters.untrackedCompared).fetch_add(1, std::memory_order_relaxed);
                 return same;
             };
-            if ((*keys != DccKeys::Uncompressed && *keys != DccKeys::ClearSingle) || unchanged() || kept() || equalsCommitted()) {
+            const auto updated = [&] {
+                if (RuntimeSwitches::Set(RuntimeSwitch::NoTextureUpdate) || *keys != DccKeys::Uncompressed || generation == 0 || it->generation == 0 || it->committed.has_value() || it->slabs.has_value()) return false;
+                if (!it->bytes.empty() || !it->digestMemo.Digests().empty() || Recorder::SnapshotWriteOverlaps(address, bytes)) return false;
+                std::vector<std::pair<std::uint64_t, std::uint64_t>> changed;
+                if (GuestMemory::ChangedSince(address, bytes, it->generation, changed) == 0) return false;
+                std::uint64_t changedBytes = 0;
+                for (const auto& [begin, end] : changed) changedBytes += end - begin;
+                if (changedBytes > bytes / 2 || !it->texture->Update(*context.detiler, resource, changed)) return false;
+                counters.updated.fetch_add(1, std::memory_order_relaxed);
+                counters.updatedBytes.fetch_add(changedBytes, std::memory_order_relaxed);
+                return true;
+            };
+            if ((*keys != DccKeys::Uncompressed && *keys != DccKeys::ClearSingle) || unchanged() || kept() || equalsCommitted() || updated()) {
                 it->generation = snapshotGeneration;
                 it->committed = std::move(committed);
                 it->untracked = precomparedUsed ? std::array<std::uint64_t, 4>{} : untracked;

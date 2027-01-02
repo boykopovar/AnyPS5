@@ -1,0 +1,15 @@
+if(BUILD_TESTING)
+    set_tests_properties(agc_driver_sampled_texture_update PROPERTIES TIMEOUT 60 ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1")
+    foreach(case whole:APS5_NO_TEXTURE_UPDATE synchronous:APS5_SYNC_TEXTURE_UPLOAD)
+        string(REPLACE ":" ";" case ${case})
+        list(GET case 0 name)
+        list(GET case 1 switch)
+        add_test(NAME agc_driver_sampled_texture_update_${name} COMMAND agc_driver_sampled_texture_update_tests)
+        set_tests_properties(agc_driver_sampled_texture_update_${name} PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77
+            WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;${switch}=1")
+        if(WIN32)
+            set_tests_properties(agc_driver_sampled_texture_update_${name} PROPERTIES ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+        endif()
+    endforeach()
+endif()
