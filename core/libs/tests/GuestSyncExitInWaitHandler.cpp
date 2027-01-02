@@ -206,6 +206,16 @@ static void EventFlagQueued() {
     Check(sceKernelDeleteEventFlag(flag) == 0, "delete event flag");
 }
 
+extern "C" std::size_t APS5_Test_GetAddressWaiterCount(void* address);
+
+static void AwaitAddressWaiters(std::size_t expected) {
+    const auto deadline = std::chrono::steady_clock::now() + Limit;
+    while (APS5_Test_GetAddressWaiterCount(&syncWord) != expected) {
+        Check(std::chrono::steady_clock::now() < deadline, "the thread did not wait on the address");
+        std::this_thread::yield();
+    }
+}
+
 static void SyncOnAddressQueued() {
     syncWord = 0;
     Worker exiting, waiting;
@@ -213,7 +223,7 @@ static void SyncOnAddressQueued() {
     exiting.address = waiting.address = &syncWord;
     Start(exiting);
     Start(waiting);
-    std::this_thread::sleep_for(Settle);
+    AwaitAddressWaiters(2);
     EnterHandler(exiting);
     ExitFromHandler(exiting);
     std::atomic_ref<std::uint64_t>(syncWord).store(1);
@@ -548,15 +558,37 @@ static void SyncOnAddressWoken() {
     exiting.kind = waiting.kind = WaitKind::SyncOnAddress;
     exiting.address = waiting.address = &syncWord;
     Start(exiting);
-    std::this_thread::sleep_for(Settle);
+    AwaitAddressWaiters(1);
     EnterHandler(exiting);
     Start(waiting);
-    std::this_thread::sleep_for(Settle);
+    AwaitAddressWaiters(2);
     Check(sceKernelSyncOnAddressWake(&syncWord, 1) == 1, "wake sync-on-address");
     ExitFromHandler(exiting);
     Await(waiting.woke, "the wake taken by the exiting waiter was lost");
     Join(waiting);
     Join(exiting);
+}
+
+static void SyncOnAddressLateWaiter(int wakeCount) {
+    syncWord = 0;
+    Worker exiting, waiting, late;
+    exiting.kind = waiting.kind = late.kind = WaitKind::SyncOnAddress;
+    exiting.address = waiting.address = late.address = &syncWord;
+    Start(exiting);
+    AwaitAddressWaiters(1);
+    EnterHandler(exiting);
+    Start(waiting);
+    AwaitAddressWaiters(2);
+    Check(sceKernelSyncOnAddressWake(&syncWord, wakeCount) == wakeCount, "wake original waiters");
+    Start(late);
+    AwaitAddressWaiters(3 - wakeCount);
+    if (wakeCount == 1) Check(sceKernelSyncOnAddressWake(&syncWord, 1) == 1, "wake second original waiter");
+    Await(waiting.woke, "the original waiter did not wake");
+    Join(waiting);
+    ExitFromHandler(exiting);
+    Join(exiting);
+    Check(sceKernelSyncOnAddressWake(&syncWord, 1) == 1, "an earlier wake reached a late waiter");
+    Join(late);
 }
 
 int main(int argc, char** argv) {
@@ -579,6 +611,8 @@ int main(int argc, char** argv) {
     else if (name == "evf_consumed_by_wait") EventFlagConsumedByWait();
     else if (name == "evf_signaled") EventFlagSignaled();
     else if (name == "sync_woken") SyncOnAddressWoken();
+    else if (name == "sync_late") SyncOnAddressLateWaiter(1);
+    else if (name == "sync_late_after_wake_all") SyncOnAddressLateWaiter(2);
     else Check(false, "a known case name");
     return 0;
 }
