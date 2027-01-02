@@ -6318,6 +6318,7 @@ bool storePendingDepthRanges(std::span<DepthSurface* const> pending, std::uint64
             entry.surface->ApplyFastClear();
         }
         entry.surface->ClearStale(entry.overlap);
+        if (mirror != nullptr) entry.surface->ClearStale(entry.units);
         if (!entry.surface->AnyStale()) {
             forgetStaleRange(stalePlaneRange(*entry.surface));
             if (entry.retireIfClean) {
@@ -7526,6 +7527,7 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> FlushDepthPlanes(std::uint6
             if (anyUnit(storeUnits)) {
                 auto mirror = entry.surface->StoreDepthPlane(entry.resource, storeUnits);
                 entry.surface->ClearStale(entry.units);
+                entry.surface->ClearStale(storeUnits);
                 const auto hull = entry.surface->UnitHull(storeUnits, entry.planeBytes);
                 ranges.emplace_back(hull.first, hull.second - hull.first);
                 stored.push_back({entry.surface, std::move(mirror), std::move(storeUnits), hull.first, hull.second, false});
