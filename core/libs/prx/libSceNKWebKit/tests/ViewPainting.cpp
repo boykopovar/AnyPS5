@@ -367,7 +367,6 @@ std::string PictureOf(const PaintedPage& page) {
 }
 
 void TestPictures() {
-    const char* const ofHas = Program() < 0x06000000 ? "ffffffff" : "a selector of a sheet";
     const PictureCase cases[] = {
         {"<!doctype html><body bgcolor=red>", "ffff0000"},
         {"<!doctype html><body bgcolor='#123456'>", "ff123456"},
@@ -425,7 +424,7 @@ void TestPictures() {
         {"<!doctype html><style>body{background:red}div{margin:30px}</style><div></div><div></div>", "ffff0000"},
         {"<!doctype html><style>body{background:red;margin-left:5000px}</style>", "ffff0000"},
         {"<!doctype html><style>html{display:flex;margin:9px;background:red}</style>", "ffff0000"},
-        {"<!doctype html><style>html:has(body){background:red}</style>", ofHas},
+        {"<!doctype html><style>html:has(body){background:red}</style>", "a selector of a sheet"},
         {"<!doctype html>text", "text"},
         {"<!doctype html><br>", "the element br"},
         {"<!doctype html><p></p>", "the element p"},

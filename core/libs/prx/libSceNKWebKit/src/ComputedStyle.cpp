@@ -331,8 +331,15 @@ bool IsKnownPseudoClass(TokenRange rest) {
     return IsOneOf(name, {"active", "checked", "disabled", "empty", "enabled", "first-child", "first-of-type", "focus", "focus-within", "hover", "last-child", "last-of-type", "link", "only-child", "only-of-type", "root", "target", "visited"});
 }
 
+bool IsPlain(TokenRange range) {
+    while (!range.AtEnd()) {
+        const auto& token = range.Consume();
+        if (token.Type() == TokenType::Colon || token.IsDelimiter(u'&')) return false;
+    }
+    return true;
+}
+
 bool IsKnownSelector(const TokenRange& prelude) {
-    if (!Css::SelectorParser::Parse(prelude, {}).First()) return false;
     int colons = 0;
     for (auto range = prelude; !range.AtEnd(); range.Consume()) {
         const auto& token = range.Peek();
@@ -440,6 +447,7 @@ private:
 
     void readStyleRule(const TokenRange& prelude, const TokenRange& block) {
         auto selectors = Css::SelectorParser::Parse(prelude, context);
+        if (selectors.IsEmpty() && IsPlain(prelude)) return;
         if (!IsKnownSelector(prelude) || selectors.IsEmpty() || !IsStatic(selectors)) Refuse("a selector of a sheet");
         rules.push_back({std::move(selectors), block, std::nullopt});
     }
