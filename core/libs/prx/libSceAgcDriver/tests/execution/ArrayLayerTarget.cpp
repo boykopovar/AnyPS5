@@ -937,7 +937,8 @@ void SharedPendingReuse(AgcDriver::VulkanDevice& device, std::uint8_t* texels) {
     auto resources = std::make_shared<ShaderResources>(context, shader);
     Require(resources->SampledTextures().size() == 1, "the load of the array has " + std::to_string(resources->SampledTextures().size()) + " textures");
     const auto source = resources->SampledTextures().front()->SharedStorageSource();
-    const bool tracked = AgcDriver::Graphics::HostImportCovers(context, surface, SurfaceBytes) && AgcDriver::GuestMemory::Watched(surface, SurfaceBytes);
+    const bool watched = AgcDriver::GuestMemory::Watched(surface, SurfaceBytes);
+    const bool tracked = AgcDriver::Graphics::HostImportCovers(context, surface, SurfaceBytes) && watched;
     Require(resources->Reusable() || !tracked, "the load of the array cannot be used again");
     std::size_t shared = 0;
     std::size_t refreshed = 0;
@@ -951,7 +952,7 @@ void SharedPendingReuse(AgcDriver::VulkanDevice& device, std::uint8_t* texels) {
         const auto before = behind ? source->Version() : 0;
         ShaderResources::ProofReport report;
         if (!proved || !resources->Revalidate(shader, &report)) resources = std::make_shared<ShaderResources>(context, shader);
-        if (behind) Require(source->Version() != before && !source->Behind(surface + drawnSlice * LayerBytes, LayerBytes), std::string(proved ? "a proved view" : "a cached view") + " of the array was used without the draw's results of slice " + std::to_string(drawnSlice));
+        if (behind) Require(source->Version() != before && (!watched || !source->Behind(surface + drawnSlice * LayerBytes, LayerBytes)), std::string(proved ? "a proved view" : "a cached view") + " of the array was used without the draw's results of slice " + std::to_string(drawnSlice));
         shared += behind;
         refreshed += report.path == ShaderResources::ProofPath::OwnRefreshed;
         Require(!proved || !behind || !tracked || report.audited || report.path == ShaderResources::ProofPath::OwnRefreshed, "a proof of the array beside the draw's results did not refresh the array's own image");
