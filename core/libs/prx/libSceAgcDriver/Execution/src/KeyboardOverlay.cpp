@@ -457,7 +457,12 @@ std::vector<std::u32string> WrapDialogMessage(const std::u16string& message, std
         if (crlf) continue;
         const bool lineBreak = character == U'\r' || character == U'\n' || character == U'\v' || character == U'\f' ||
                                character == U'\u0085' || character == U'\u2028' || character == U'\u2029';
-        if (character == U' ' || lineBreak) {
+        const bool nonbreaking = character == U'\u00A0' || character == U'\u2007' || character == U'\u202F';
+        const bool space = character == U' ' || character == U'\t' || character == U'\u1680' ||
+                           (character >= U'\u2000' && character <= U'\u200A') || character == U'\u205F' || character == U'\u3000';
+        if (nonbreaking) {
+            word.push_back(U' ');
+        } else if (space || lineBreak) {
             addWord(std::move(word));
             word.clear();
             if (lineBreak) {
