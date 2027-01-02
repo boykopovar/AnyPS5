@@ -10129,11 +10129,11 @@ GuestViews partsBeside(const GuestViews& views, std::uint64_t begin, std::uint64
 }
 
 std::optional<std::uint64_t> collectEveryView(std::uint64_t begin, std::uint64_t end) {
+    static_cast<void>(GuestMemory::CollectWrites(begin, static_cast<std::size_t>(end - begin)));
     const auto topology = guestTopology(begin, end);
     if (topology.listing != ViewListing::Listed) return std::nullopt;
-    auto views = partsBeside(topology.views, begin, end);
+    const auto views = partsBeside(topology.views, begin, end);
     if (views.empty()) return std::nullopt;
-    views.emplace_back(begin, end);
     for (const auto& [from, to] : views) static_cast<void>(GuestMemory::CollectWrites(from, static_cast<std::size_t>(to - from)));
     return GuestMemory::TrackerGeneration();
 }

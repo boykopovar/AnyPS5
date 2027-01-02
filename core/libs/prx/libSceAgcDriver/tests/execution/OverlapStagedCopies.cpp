@@ -302,6 +302,9 @@ int main() {
         Round(2, expected, "two unordered dispatches of one build");
         Round(4, expected, "four unordered dispatches of one build");
         std::printf("overlap staged reuse: %u increments kept\n", expected);
+        for (std::uint32_t lane = 0; lane < Lanes; ++lane) std::atomic_ref<std::uint32_t>(Data[lane]).store(100u, std::memory_order_release);
+        expected = 100;
+        Round(4, expected, "four unordered dispatches of one build after a CPU store");
         std::uint32_t counted = 0;
         for (int round = 0; round < 3; ++round) AtomicRound(counted, "two unordered atomic dispatches, round " + std::to_string(round + 1));
         std::printf("overlap staged atomics: %u atomic adds kept\n", counted);
