@@ -659,6 +659,17 @@ static void CheckTextCodes(const FontMemory* memory, FontHandle font) {
     const std::uint32_t leadingIcon[]{0x1F680, 0x641, 0x62D, 0x635};
     const std::uint32_t leadingIconVisual[]{0xFEBA, 0xFEA4, 0xFED3, 0x1F680};
     checkVisual(leadingIcon, leadingIconVisual, iconOrder, 4, 0x10);
+    const std::uint32_t bold[]{0x062F, ' ', 0x1D400, 0x1D401};
+    const std::uint32_t boldVisual[]{0x1D400, 0x1D401, ' ', 0x062F};
+    const unsigned boldOrder[]{2, 3, 1, 0};
+    checkVisual(bold, boldVisual, boldOrder, 4, 0x10);
+    const std::uint32_t boldBetween[]{0x062F, 0x1D400, 0x1D401, 0x0628, 0x062A};
+    const std::uint32_t boldBetweenVisual[]{0xFE96, 0xFE91, 0x1D400, 0x1D401, 0x062F};
+    const unsigned boldBetweenOrder[]{4, 3, 1, 2, 0};
+    checkVisual(boldBetween, boldBetweenVisual, boldBetweenOrder, 5, 0x10);
+    const std::uint32_t emoji[]{0x062F, ' ', 0x1F600, 0x1F603};
+    const std::uint32_t emojiVisual[]{0x1F603, 0x1F600, ' ', 0x062F};
+    checkVisual(emoji, emojiVisual, iconOrder, 4, 0x10);
     const std::uint32_t enter[]{0x62F, 0x62E, 0x648, 0x644};
     const std::uint32_t enterVisual[]{0x644, 0xFEEE, 0xFEA7, 0x62F};
     checkVisual(enter, enterVisual, iconOrder, 4, 0x11);
