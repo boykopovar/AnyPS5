@@ -1191,7 +1191,8 @@ bool message_flags_supported(int flags, int accepted) {
 
 #ifdef _WIN32
 bool receive_shut_down(const Sock& socket) {
-    return WSAGetLastError() == WSAESHUTDOWN && (socket.native->shutdownFlags.load() & KernelSocketPoll::ReceiveShut) != 0;
+    const int error = WSAGetLastError();
+    return (error == WSAESHUTDOWN || (socket.type == NET_SOCK_STREAM && error == WSAECONNABORTED)) && (socket.native->shutdownFlags.load() & KernelSocketPoll::ReceiveShut) != 0;
 }
 #endif
 
