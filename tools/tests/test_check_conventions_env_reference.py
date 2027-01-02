@@ -123,6 +123,12 @@ class EnvReferenceDiffTests(unittest.TestCase):
         self.assertEqual(self.run_case(base, head), [("env-reference", DOC, 0,
                                                     "APS5_DOCUMENTED is still read by the code but this pull request removes its row")])
 
+    def test_fencing_an_existing_row_reports_it_as_removed(self):
+        base = {DOC: DOC_TEXT, SAMPLE: 'static bool a = std::getenv("APS5_DOCUMENTED") != nullptr;\n'}
+        head = {DOC: "```markdown\n" + DOC_TEXT + "```\n"}
+        self.assertEqual(self.run_case(base, head), [("env-reference", DOC, 0,
+                                                    "APS5_DOCUMENTED is still read by the code but this pull request removes its row")])
+
     def test_editing_a_description_that_mentions_a_name_keeps_its_row(self):
         base = {DOC: "| `APS5_DOCUMENTED` | presence |\n| `APS5_GONE` | presence | unlike `APS5_DOCUMENTED` |\n",
                 SAMPLE: 'auto value = std::getenv("APS5_DOCUMENTED");\n'}
@@ -306,6 +312,23 @@ class EnvReferenceDiffTests(unittest.TestCase):
         head = {spaced: 'auto value = std::getenv("APS5_NEW_READ");\n'}
         self.assertEqual(self.run_case(base, head), [("env-reference", spaced, 1,
                                                     f"APS5_NEW_READ is read here but has no row in {DOC}")])
+
+    def test_a_new_multiline_getenv_is_reported_at_the_call(self):
+        base = {DOC: DOC_TEXT, SAMPLE: "int unrelated;\n"}
+        head = {SAMPLE: 'auto value = std::getenv(\n    "APS5_NEW_READ");\n'}
+        self.assertEqual(self.run_case(base, head), [("env-reference", SAMPLE, 1,
+                                                    f"APS5_NEW_READ is read here but has no row in {DOC}")])
+
+    def test_removing_the_last_multiline_getenv_reports_its_retained_row(self):
+        base = {DOC: DOC_TEXT, SAMPLE: 'auto value = std::getenv(\n    "APS5_DOCUMENTED");\n'}
+        head = {SAMPLE: "int unrelated;\n"}
+        self.assertEqual(self.run_case(base, head), [("env-reference", DOC, 0,
+                                                    "APS5_DOCUMENTED has a row but the code no longer reads it")])
+
+    def test_rewrapping_a_documented_getenv_keeps_its_row(self):
+        base = {DOC: DOC_TEXT, SAMPLE: 'auto value = std::getenv("APS5_DOCUMENTED");\n'}
+        head = {SAMPLE: 'auto value = std::getenv(\n    "APS5_DOCUMENTED");\n'}
+        self.assertEqual(self.run_case(base, head), [])
 
     def test_removing_a_compact_read_keeps_a_row_still_used_by_a_spaced_read(self):
         other = "core/libs/prx/libSceExample/Other.cpp"

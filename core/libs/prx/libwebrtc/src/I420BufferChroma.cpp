@@ -41,9 +41,9 @@
  */
 
 #include "prx/libwebrtc/libwebrtc.hpp"
+#include "prx/libc/include/General.hpp"
 
 #include <cstddef>
-#include <cstring>
 #include <limits>
 #include <stdexcept>
 
@@ -52,12 +52,18 @@ namespace {
 int ChromaDimension(const void* buffer, std::size_t slot) {
     if (!buffer)
         throw std::invalid_argument("I420BufferInterface requires a buffer");
-    const void* const* vtable;
-    std::memcpy(&vtable, buffer, sizeof(vtable));
-    if (!vtable || !vtable[slot])
+    const void* const* vtable = nullptr;
+    if (!GuestCopyIn_nid_no_patch(&vtable, buffer, sizeof(vtable)))
+        GuestFault_nid_no_patch("I420BufferInterface");
+    if (!vtable)
+        throw std::invalid_argument("I420BufferInterface requires a dimension virtual function");
+    const void* entry = nullptr;
+    if (!GuestCopyIn_nid_no_patch(&entry, vtable + slot, sizeof(entry)))
+        GuestFault_nid_no_patch("I420BufferInterface");
+    if (!entry)
         throw std::invalid_argument("I420BufferInterface requires a dimension virtual function");
     using Dimension = int(APS5_VABI*)(const void*);
-    const int dimension = reinterpret_cast<Dimension>(const_cast<void*>(vtable[slot]))(buffer);
+    const int dimension = reinterpret_cast<Dimension>(const_cast<void*>(entry))(buffer);
     if (dimension == std::numeric_limits<int>::max())
         throw std::invalid_argument("I420BufferInterface chroma dimension overflows");
     return (dimension + 1) / 2;

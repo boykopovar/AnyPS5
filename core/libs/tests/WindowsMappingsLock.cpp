@@ -328,11 +328,173 @@ static void CheckStoreBeforeChainedImports() {
     CloseHandle(section);
 }
 
+static LONG CALLBACK ResumeGuestWrite(EXCEPTION_POINTERS* info) {
+    const auto* record = info->ExceptionRecord;
+    if (record->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || record->NumberParameters < 2 || record->ExceptionInformation[0] != 1) return EXCEPTION_CONTINUE_SEARCH;
+    return GuestArena::WindowsMappings::Get().HandleWrite(record->ExceptionInformation[1]) ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
+}
+
+static DWORD ProtectionAt(std::uintptr_t address) {
+    MEMORY_BASIC_INFORMATION memory{};
+    Require(VirtualQuery(reinterpret_cast<const void*>(address), &memory, sizeof(memory)) == sizeof(memory));
+    return memory.Protect;
+}
+
+static void ExpectGuestStoreSurvives(GuestArena::WindowsMappings& mappings, volatile unsigned char* alias, std::uintptr_t importAt, std::size_t importBytes, std::size_t offset, std::uintptr_t storeAt, unsigned imports = 1) {
+    const unsigned char before = alias[offset];
+    const auto after = static_cast<unsigned char>(before + 1);
+    std::atomic<bool> starting{false};
+    std::atomic<bool> stored{false};
+    std::thread guest([&] {
+        starting.store(true, std::memory_order_release);
+        *reinterpret_cast<volatile unsigned char*>(storeAt) = after;
+        stored.store(true, std::memory_order_release);
+    });
+    while (!starting.load(std::memory_order_acquire)) std::this_thread::yield();
+    const auto waiting = StoreWaits(mappings, storeAt, importAt, importBytes);
+    const auto early = stored.load(std::memory_order_acquire);
+    alias[offset] = before;
+    for (unsigned open = imports; open > 1; --open) {
+        mappings.EndPointerImport(importAt, importBytes);
+        const auto still = StoreWaits(mappings, storeAt, importAt, importBytes);
+        if (!still || stored.load(std::memory_order_acquire)) std::_Exit(1);
+        alias[offset] = before;
+    }
+    mappings.EndPointerImport(importAt, importBytes);
+    guest.join();
+    Require(waiting);
+    Require(!early);
+    Require(alias[offset] == after);
+}
+
+static void CheckFencedImportsAgainstGuestStores() {
+    constexpr std::size_t bytes = 1024 * 1024;
+    constexpr std::size_t importBytes = 65536;
+    auto& mappings = GuestArena::WindowsMappings::Get();
+    auto* handler = AddVectoredExceptionHandler(1, ResumeGuestWrite);
+    Require(handler != nullptr);
+    const auto section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE, 0, bytes, nullptr);
+    Require(section != nullptr);
+    {
+        SharedView view(mappings, section, bytes, true);
+        const auto start = view.start;
+        for (std::size_t at = 0; at < bytes; at += 4096) reinterpret_cast<unsigned char*>(start)[at] = 7;
+        auto* alias = static_cast<volatile unsigned char*>(mappings.MapAlias(start, bytes));
+        Require(alias != nullptr);
+        Require(alias[4096] == 7);
+
+        Require(mappings.BeginPointerImport(start, importBytes, true));
+        Require(ProtectionAt(start) == PAGE_READONLY);
+        Require(ProtectionAt(start + importBytes) == PAGE_READWRITE);
+        ExpectGuestStoreSurvives(mappings, alias, start, importBytes, 4096, start + 4096);
+        Require(ProtectionAt(start) == PAGE_READWRITE);
+        Require(ProtectionAt(start + importBytes - 4096) == PAGE_READWRITE);
+
+        Require(mappings.BeginPointerImport(start, importBytes, true));
+        Require(mappings.BeginPointerImport(start, importBytes, true));
+        ExpectGuestStoreSurvives(mappings, alias, start, importBytes, 0, start, 2);
+        Require(ProtectionAt(start) == PAGE_READWRITE);
+
+        SharedView second(mappings, section, bytes, false);
+        Require(mappings.BeginPointerImport(start, importBytes, true));
+        Require(ProtectionAt(second.start + 8192) == PAGE_READONLY);
+        ExpectGuestStoreSurvives(mappings, alias, start, importBytes, 8192, second.start + 8192);
+        Require(ProtectionAt(second.start + 8192) == PAGE_READWRITE);
+
+        Require(mappings.BeginPointerImport(start, importBytes, true));
+        {
+            SharedView later(mappings, section, bytes, false);
+            Require(ProtectionAt(later.start) == PAGE_READONLY);
+            Require(ProtectionAt(later.start + importBytes) == PAGE_READWRITE);
+            ExpectGuestStoreSurvives(mappings, alias, start, importBytes, 12288, later.start + 12288);
+            Require(ProtectionAt(later.start) == PAGE_READWRITE);
+        }
+
+        Collected(mappings, start, bytes);
+        Require(Collected(mappings, start, bytes).empty());
+        Require(ProtectionAt(start) == PAGE_READONLY);
+        Require(mappings.BeginPointerImport(start, importBytes, true));
+        mappings.EndPointerImport(start, importBytes);
+        Require(ProtectionAt(start) == PAGE_READONLY);
+        Require(Collected(mappings, start, bytes).empty());
+        Require(mappings.BeginPointerImport(start, importBytes, true));
+        ExpectGuestStoreSurvives(mappings, alias, start, importBytes, 0, start);
+        Require(Collected(mappings, start, bytes) == std::set<std::uintptr_t>{start});
+
+        Require(mappings.BeginPointerImport(start, importBytes, true));
+        std::atomic<bool> protectedWhileOpen{false};
+        std::atomic<bool> ended{false};
+        std::thread protector([&] {
+            mappings.SetProtection(start, importBytes, PAGE_READWRITE);
+            if (!ended.load(std::memory_order_acquire)) protectedWhileOpen.store(true, std::memory_order_release);
+        });
+        const auto waiting = StoreWaits(mappings, start, start, importBytes);
+        ended.store(true, std::memory_order_release);
+        mappings.EndPointerImport(start, importBytes);
+        protector.join();
+        Require(waiting);
+        Require(!protectedWhileOpen.load(std::memory_order_acquire));
+        mappings.UnmapAlias(const_cast<unsigned char*>(alias));
+    }
+    mappings.ForgetSection(section);
+    CloseHandle(section);
+    RemoveVectoredExceptionHandler(handler);
+}
+
+static void CheckFencedImportsLeavePinnedPagesWritable() {
+    constexpr std::size_t bytes = 1024 * 1024;
+    constexpr std::size_t importBytes = 4 * 65536;
+    constexpr std::size_t pinnedAt = 65536;
+    constexpr std::size_t pinnedBytes = 65536;
+    auto& mappings = GuestArena::WindowsMappings::Get();
+    const auto section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE, 0, bytes, nullptr);
+    Require(section != nullptr);
+    {
+        SharedView view(mappings, section, bytes, true);
+        const auto start = view.start;
+        Require(mappings.Aliasable(start, bytes));
+        mappings.Pin(start + pinnedAt, pinnedBytes);
+        Require(!mappings.Aliasable(start, bytes));
+        mappings.Unpin(start + pinnedAt, pinnedBytes);
+        Require(mappings.Aliasable(start, bytes));
+
+        auto* alias = mappings.MapAlias(start, bytes);
+        Require(alias != nullptr);
+        Require(mappings.Aliasable(start, bytes));
+        mappings.Pin(start + pinnedAt, pinnedBytes);
+        Require(!mappings.Aliasable(start, importBytes));
+        Require(mappings.Aliasable(start + pinnedAt + pinnedBytes, importBytes));
+
+        Require(mappings.BeginPointerImport(start, importBytes, true));
+        Require(ProtectionAt(start) == PAGE_READONLY);
+        for (std::size_t at = pinnedAt; at < pinnedAt + pinnedBytes; at += 4096) Require(ProtectionAt(start + at) == PAGE_READWRITE);
+        Require(ProtectionAt(start + pinnedAt + pinnedBytes) == PAGE_READONLY);
+        {
+            SharedView later(mappings, section, bytes, false);
+            Require(ProtectionAt(later.start) == PAGE_READONLY);
+            Require(ProtectionAt(later.start + pinnedAt) == PAGE_READWRITE);
+        }
+        mappings.Unpin(start + pinnedAt, pinnedBytes);
+        mappings.EndPointerImport(start, importBytes);
+        for (std::size_t at = 0; at < importBytes; at += 4096) Require(ProtectionAt(start + at) == PAGE_READWRITE);
+
+        Require(mappings.BeginPointerImport(start, importBytes, true));
+        Require(ProtectionAt(start + pinnedAt) == PAGE_READONLY);
+        mappings.EndPointerImport(start, importBytes);
+        Require(ProtectionAt(start + pinnedAt) == PAGE_READWRITE);
+        mappings.UnmapAlias(alias);
+    }
+    mappings.ForgetSection(section);
+    CloseHandle(section);
+}
+
 int main() {
     try {
         CheckConcurrentCollect();
         CheckPointerImportsAgainstStores();
         CheckStoreBeforeChainedImports();
+        CheckFencedImportsAgainstGuestStores();
+        CheckFencedImportsLeavePinnedPagesWritable();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
         return 1;

@@ -11,6 +11,7 @@
 #endif
 
 #include "prx/libSceFont/include/FontInternal.hpp"
+#include "prx/libc/include/WindowsVerbatimPath.hpp"
 
 namespace {
 
@@ -117,7 +118,8 @@ std::optional<Font::SystemFontFile> FirstExisting(const std::filesystem::path& d
     for (const Font::SystemFontFile& candidate : candidates) {
         std::error_code error;
         const std::filesystem::path path = directory / candidate.path;
-        if (std::filesystem::is_regular_file(path, error)) return Font::SystemFontFile{path, candidate.subFontIndex};
+        const auto nativePath = NativeVerbatimPath_nid_no_patch(path, error);
+        if (!error && std::filesystem::is_regular_file(nativePath, error)) return Font::SystemFontFile{path, candidate.subFontIndex};
     }
     return std::nullopt;
 }
@@ -145,9 +147,10 @@ std::optional<Font::SystemFontFile> FindFamilyFile(const std::filesystem::path& 
     return FirstExisting(fontDirectory, {{std::filesystem::path(familyFiles[weight]), 0}, {std::filesystem::path(familyFiles[1]), 0}});
 #elif defined(__linux__)
     if (const char* configured = std::getenv("ANYPS5_SYSTEM_FONTS"); configured && *configured) return std::nullopt;
-    constexpr std::array<std::string_view, 4> directories{
+    constexpr std::array<std::string_view, 5> directories{
         "/usr/share/fonts/truetype/noto", "/usr/share/fonts/opentype/noto",
         "/usr/share/fonts/noto", "/usr/share/fonts/noto-cjk",
+        "/usr/share/fonts/google-noto-sans-cjk-fonts",
     };
     const auto& files = FAMILY_FILES[static_cast<std::size_t>(family)];
     for (const auto candidateWeight : {weight, std::size_t{1}}) {
@@ -221,7 +224,8 @@ std::filesystem::path Font::SystemFontDirectory() {
     if (!configured || configured[0] == 0) return ExecutableDirectory() / "anyps5-fonts";
     const std::filesystem::path directory(configured);
     std::error_code error;
-    if (!std::filesystem::is_directory(directory, error)) throw std::runtime_error("libSceFont: ANYPS5_SYSTEM_FONTS is not a directory: " + directory.string());
+    const auto nativeDirectory = NativeVerbatimPath_nid_no_patch(directory, error);
+    if (error || !std::filesystem::is_directory(nativeDirectory, error)) throw std::runtime_error("libSceFont: ANYPS5_SYSTEM_FONTS is not a directory: " + directory.string());
     return directory;
 }
 

@@ -1,13 +1,13 @@
 #pragma once
 
-#include <condition_variable>
+#include "prx/libkernel/Time/include/TimedWait.hpp"
 #include <cstdint>
 #include <mutex>
 #include <string>
 
 struct PthreadBarrierPrivate {
     std::mutex mutex;
-    std::condition_variable changed;
+    TimedWait::Condition changed;
     unsigned count;
     unsigned arrived = 0;
     unsigned active = 0;

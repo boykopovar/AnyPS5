@@ -6,7 +6,6 @@
 #include <cstring>
 #include <mutex>
 #include <string>
-#include <vector>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
@@ -102,12 +101,25 @@ int APS5_VABI sceShellUIUtilLaunchTask(std::int32_t taskToken, const char* uri, 
     if (uri == nullptr || capacity < TaskOutputMinimumCapacity || output == nullptr || StringTooLong(uri)) {
         return ErrorInvalidArgument;
     }
-    const std::vector<char> zeros(capacity, 0);
     const int savedErrno = errno;
-    const bool copied = GuestCopyOut_nid_no_patch(output, zeros.data(), capacity);
+    const bool writable = GuestWritable_nid_no_patch(output, capacity);
     errno = savedErrno;
-    if (!copied) {
+    if (!writable) {
         return ErrorInvalidArgument;
+    }
+    constexpr std::size_t zeroChunkBytes = 0x1000;
+    const char zeros[zeroChunkBytes]{};
+    char* destination = output;
+    std::size_t remaining = capacity;
+    while (remaining != 0) {
+        const std::size_t chunk = remaining < zeroChunkBytes ? remaining : zeroChunkBytes;
+        const bool copied = GuestCopyOut_nid_no_patch(destination, zeros, chunk);
+        errno = savedErrno;
+        if (!copied) {
+            return ErrorInvalidArgument;
+        }
+        destination += chunk;
+        remaining -= chunk;
     }
     return CallService(__func__);
 }

@@ -20,6 +20,8 @@ std::int32_t APS5_VABI ucnv_swap_nid_postfix(const UDataSwapper* swapper, const 
     void* outData, std::int32_t* status);
 std::int32_t APS5_VABI uchar_swapNames_nid_postfix(const UDataSwapper* swapper, const void* inData, std::int32_t length,
     void* outData, std::int32_t* status);
+std::int32_t APS5_VABI ures_swap_nid_postfix(const UDataSwapper* swapper, const void* inData, std::int32_t length,
+    void* outData, std::int32_t* status);
 std::int32_t APS5_VABI utrie_swap_nid_postfix(const UDataSwapper* swapper, const void* inData, std::int32_t length,
     void* outData, std::int32_t* status);
 std::int32_t APS5_VABI ubrk_swap_nid_postfix(const UDataSwapper* swapper, const void* inData, std::int32_t length,

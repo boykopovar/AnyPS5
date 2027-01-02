@@ -1,0 +1,5 @@
+# libSceAgc
+
+## change [sceAgcDcbSetFlip, sceAgcAcbSetFlip, sceAgcDcbWaitUntilSafeForRendering, sceAgcAcbWaitUntilSafeForRendering]
+
+- [sceAgcDcbSetFlip, sceAgcAcbSetFlip, sceAgcDcbWaitUntilSafeForRendering, sceAgcAcbWaitUntilSafeForRendering](../../../core/libs/prx/libSceAgc/DcbState/src/Display.cpp) (libSceAgc) - a PS5 payload process (firmware 14.40, no video output open) refuses the display buffer indices -3, 16 and 17 before it looks at the handle. With handle 1, the tried indices from -2 to 15 reach `sceVideoOutSubmitEopFlip` (flips, also with the modes 0 and `0x33333333`) or `sceVideoOutGetBufferLabelAddress` (waits), which return `0x8029000b`; the call then returns null and writes nothing. The draw form's wait for -2 or -1 is written without asking the video output: 32 dwords, two 0x342 markers and two NOPs. Here it is one NOP of a wait's size. Not measured: the compute form's wait for -2 or -1, taken to be the same; and everything with an open handle, such as an invalid flip mode. A null buffer throws. Closes when: measured on a PS5

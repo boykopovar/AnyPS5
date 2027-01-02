@@ -1,6 +1,7 @@
 #pragma once
 
 #include "SceTypes.hpp"
+#include "prx/libSceNKWebKit/src/DataViewAbi.hpp"
 #include "prx/libSceNKWebKit/src/IsoBoxAbi.hpp"
 
 #include <cstddef>
@@ -30,5 +31,35 @@ const NKWebKit::WtfAbi::String& APS5_VABI _ZNK7WebCore12ISOWebVTTCue17originalSt
 const NKWebKit::WtfAbi::String& APS5_VABI _ZNK7WebCore12ISOWebVTTCue8settingsEv(const NKWebKit::IsoAbi::WebVTTCue* self);
 const NKWebKit::WtfAbi::String& APS5_VABI _ZNK7WebCore12ISOWebVTTCue7cueTextEv(const NKWebKit::IsoAbi::WebVTTCue* self);
 NKWebKit::WtfAbi::String APS5_VABI _ZNK7WebCore12ISOWebVTTCue12toJSONStringEv(const NKWebKit::IsoAbi::WebVTTCue* self);
+void APS5_VABI _ZN7WebCore6ISOBoxC1Ev(NKWebKit::IsoAbi::Box* self);
+void APS5_VABI _ZN7WebCore6ISOBoxC2Ev(NKWebKit::IsoAbi::Box* self);
+void APS5_VABI _ZN7WebCore6ISOBoxC1ERKS0_(NKWebKit::IsoAbi::Box* self, const NKWebKit::IsoAbi::Box& other);
+void APS5_VABI _ZN7WebCore6ISOBoxC2ERKS0_(NKWebKit::IsoAbi::Box* self, const NKWebKit::IsoAbi::Box& other);
+void APS5_VABI _ZN7WebCore6ISOBoxD0Ev(NKWebKit::IsoAbi::Box* self);
+void APS5_VABI _ZN7WebCore6ISOBoxD1Ev(NKWebKit::IsoAbi::Box* self);
+void APS5_VABI _ZN7WebCore6ISOBoxD2Ev(NKWebKit::IsoAbi::Box* self);
+bool APS5_VABI _ZN7WebCore6ISOBox4readERN3JSC8DataViewE(NKWebKit::IsoAbi::Box* self, NKWebKit::JscAbi::DataView& view);
+bool APS5_VABI _ZN7WebCore6ISOBox4readERN3JSC8DataViewERj(NKWebKit::IsoAbi::Box* self, NKWebKit::JscAbi::DataView& view, std::uint32_t& offset);
+bool APS5_VABI _ZN7WebCore6ISOBox5parseERN3JSC8DataViewERj(NKWebKit::IsoAbi::Box* self, NKWebKit::JscAbi::DataView& view, std::uint32_t& offset);
+void* APS5_VABI _ZN7WebCore6ISOBox7peekBoxERN3JSC8DataViewEj(void* result, const NKWebKit::JscAbi::DataView& view, std::uint32_t offset);
+void APS5_VABI _ZN7WebCore10ISOFullBoxC1Ev(NKWebKit::IsoAbi::FullBox* self);
+void APS5_VABI _ZN7WebCore10ISOFullBoxC2Ev(NKWebKit::IsoAbi::FullBox* self);
+void APS5_VABI _ZN7WebCore10ISOFullBoxC1ERKS0_(NKWebKit::IsoAbi::FullBox* self, const NKWebKit::IsoAbi::FullBox& other);
+void APS5_VABI _ZN7WebCore10ISOFullBoxC2ERKS0_(NKWebKit::IsoAbi::FullBox* self, const NKWebKit::IsoAbi::FullBox& other);
+NKWebKit::IsoAbi::FullBox& APS5_VABI _ZN7WebCore10ISOFullBoxaSERKS0_(NKWebKit::IsoAbi::FullBox* self, const NKWebKit::IsoAbi::FullBox& other);
+void APS5_VABI _ZN7WebCore10ISOFullBoxD0Ev(NKWebKit::IsoAbi::FullBox* self);
+void APS5_VABI _ZN7WebCore10ISOFullBoxD1Ev(NKWebKit::IsoAbi::FullBox* self);
+void APS5_VABI _ZN7WebCore10ISOFullBoxD2Ev(NKWebKit::IsoAbi::FullBox* self);
+bool APS5_VABI _ZN7WebCore10ISOFullBox5parseERN3JSC8DataViewERj(NKWebKit::IsoAbi::FullBox* self, NKWebKit::JscAbi::DataView& view, std::uint32_t& offset);
+void APS5_VABI _ZN7WebCore12ISOWebVTTCueC1ERKN3WTF9MediaTimeES4_(NKWebKit::IsoAbi::WebVTTCue* self, const NKWebKit::MediaAbi::MediaTime& presentationTime, const NKWebKit::MediaAbi::MediaTime& duration);
+void APS5_VABI _ZN7WebCore12ISOWebVTTCueC2ERKN3WTF9MediaTimeES4_(NKWebKit::IsoAbi::WebVTTCue* self, const NKWebKit::MediaAbi::MediaTime& presentationTime, const NKWebKit::MediaAbi::MediaTime& duration);
+void APS5_VABI _ZN7WebCore12ISOWebVTTCueC1EON3WTF9MediaTimeES3_ONS1_6StringES5_S5_S5_S5_(NKWebKit::IsoAbi::WebVTTCue* self, NKWebKit::MediaAbi::MediaTime&& presentationTime, NKWebKit::MediaAbi::MediaTime&& duration, NKWebKit::WtfAbi::String&& first, NKWebKit::WtfAbi::String&& second, NKWebKit::WtfAbi::String&& third, NKWebKit::WtfAbi::String&& fourth, NKWebKit::WtfAbi::String&& fifth);
+void APS5_VABI _ZN7WebCore12ISOWebVTTCueC2EON3WTF9MediaTimeES3_ONS1_6StringES5_S5_S5_S5_(NKWebKit::IsoAbi::WebVTTCue* self, NKWebKit::MediaAbi::MediaTime&& presentationTime, NKWebKit::MediaAbi::MediaTime&& duration, NKWebKit::WtfAbi::String&& first, NKWebKit::WtfAbi::String&& second, NKWebKit::WtfAbi::String&& third, NKWebKit::WtfAbi::String&& fourth, NKWebKit::WtfAbi::String&& fifth);
+void APS5_VABI _ZN7WebCore12ISOWebVTTCueC1ERKS0_(NKWebKit::IsoAbi::WebVTTCue* self, const NKWebKit::IsoAbi::WebVTTCue& other);
+void APS5_VABI _ZN7WebCore12ISOWebVTTCueC2ERKS0_(NKWebKit::IsoAbi::WebVTTCue* self, const NKWebKit::IsoAbi::WebVTTCue& other);
+NKWebKit::IsoAbi::WebVTTCue& APS5_VABI _ZN7WebCore12ISOWebVTTCueaSERKS0_(NKWebKit::IsoAbi::WebVTTCue* self, const NKWebKit::IsoAbi::WebVTTCue& other);
+bool APS5_VABI _ZN7WebCore12ISOWebVTTCue5parseERN3JSC8DataViewERj(NKWebKit::IsoAbi::WebVTTCue* self, NKWebKit::JscAbi::DataView& view, std::uint32_t& offset);
+void APS5_VABI _ZN7WebCore12ISOWebVTTCueD0Ev(NKWebKit::IsoAbi::WebVTTCue* self);
+void APS5_VABI _ZN7WebCore12ISOWebVTTCueD2Ev(NKWebKit::IsoAbi::WebVTTCue* self);
 
 }

@@ -103,6 +103,55 @@ void CheckOtherCondition() {
     Require(Selects(result, p.condition, &kept, &inner), "a select nested under a different condition was folded");
 }
 
+void CheckNegatedConditionInTrueArm() {
+    Program p;
+    auto& fallback = p.value();
+    auto& innerTrue = p.value();
+    auto& innerFalse = p.value();
+    auto& negated = p.builder.LogicalNot(*p.condition);
+    auto& inner = p.select(negated, innerTrue, innerFalse);
+    const auto* result = p.folded(p.select(*p.condition, inner, fallback));
+    Require(Selects(result, p.condition, &innerFalse, &fallback), "a negated condition in the true arm did not select the opposite inner arm");
+    Require(!inner.HasUses(), "the folded inner select in the true arm is still used");
+}
+
+void CheckNegatedConditionInFalseArm() {
+    Program p;
+    auto& fallback = p.value();
+    auto& innerTrue = p.value();
+    auto& innerFalse = p.value();
+    auto& negated = p.builder.LogicalNot(*p.condition);
+    auto& inner = p.select(negated, innerTrue, innerFalse);
+    const auto* result = p.folded(p.select(*p.condition, fallback, inner));
+    Require(Selects(result, p.condition, &fallback, &innerTrue), "a negated condition in the false arm did not select the opposite inner arm");
+    Require(!inner.HasUses(), "the folded inner select in the false arm is still used");
+}
+
+void CheckSharedInnerSelectRemainsUsed() {
+    Program p;
+    auto& shared = p.value();
+    auto& innerOther = p.value();
+    auto& fallback = p.value();
+    auto& negated = p.builder.LogicalNot(*p.condition);
+    auto& inner = p.select(negated, innerOther, shared);
+    auto& innerReference = p.builder.Emit(IrOpcode::ReferenceU32, IrType::Void, {&inner});
+    const auto* result = p.folded(p.select(*p.condition, inner, fallback));
+    Require(Selects(result, p.condition, &shared, &fallback), "a shared negated-condition select chose the wrong arm");
+    Require(inner.HasUses() && innerReference.Argument(0)->Resolve() == &inner, "folding the outer select removed a still-referenced inner select");
+}
+
+void CheckNegatedOtherConditionIsNotRelated() {
+    Program p;
+    auto& kept = p.value();
+    auto& innerTrue = p.value();
+    auto& innerFalse = p.value();
+    auto& negatedOther = p.builder.LogicalNot(*p.other);
+    auto& inner = p.select(negatedOther, innerTrue, innerFalse);
+    const auto* result = p.folded(p.select(*p.condition, kept, inner));
+    Require(Selects(result, p.condition, &kept, &inner), "a negated unrelated predicate was treated as the outer condition");
+    Require(inner.Argument(0)->Resolve() == &negatedOther, "a negated unrelated predicate was removed from the inner select");
+}
+
 void CheckPhisOfDifferentMerges() {
     IrProgram program;
     for (std::uint32_t id = 0; id < 5u; ++id) {
@@ -171,6 +220,10 @@ int main() {
         CheckChain();
         CheckEqualArms();
         CheckOtherCondition();
+        CheckNegatedConditionInTrueArm();
+        CheckNegatedConditionInFalseArm();
+        CheckSharedInnerSelectRemainsUsed();
+        CheckNegatedOtherConditionIsNotRelated();
         CheckEqualConstants();
         CheckPhisOfDifferentMerges();
         std::puts("constant select tests passed");

@@ -1,5 +1,6 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/include/ScrollingConstraintsExports.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -226,6 +227,7 @@ void TestNullArguments() {
 }  // namespace
 
 int main() {
+    ProgramSdkVersion::Set(0x09000000);
     TestTranscripts();
     TestKnownPositions();
     TestNullArguments();

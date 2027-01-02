@@ -9,11 +9,13 @@
 #include <fstream>
 #include <iterator>
 #include <limits>
+#include <map>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 namespace Pad {
@@ -80,6 +82,7 @@ public:
 
     void SetScript(std::vector<Entry> entries) {
         script.clear();
+        scriptHolds.clear();
         scriptEnd = 0;
         for (auto& entry : entries) {
             const std::uint64_t startUs = entry.startMs * 1000;
@@ -139,6 +142,27 @@ public:
         return frame;
     }
 
+    std::uint32_t HeldUntil(std::uint64_t since, std::uint64_t until, std::uint32_t buttons, const auto& extend) {
+        if (!started || since < origin || until < since) return 0;
+        const auto length = scriptEnd + loopUs;
+        std::uint32_t held = 0;
+        for (const auto& [name, bit] : names()) {
+            if (!(bit & buttons)) continue;
+            const auto& fixed = holds(script, bit, scriptHolds);
+            const auto& appended = holds(live, bit, liveHolds);
+            auto covered = since - origin;
+            while (covered < until - origin) {
+                const auto position = loopUs ? covered % length : covered;
+                const auto scripted = std::max(remaining(fixed, position), remaining(appended, covered));
+                const auto span = extend(origin + covered, std::min(scripted, until - origin - covered), bit);
+                if (!span) break;
+                covered += std::min(span, until - origin - covered);
+            }
+            if (covered == until - origin) held |= bit;
+        }
+        return held;
+    }
+
     static std::string Describe(std::uint32_t buttons) {
         std::string text;
         for (const auto& name : names()) {
@@ -156,6 +180,35 @@ private:
         std::uint64_t endUs = 0;
         std::int64_t firedCycle = -1;
     };
+
+    using Holds = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
+
+    using HoldCache = std::map<std::uint32_t, Holds>;
+
+    static const Holds& holds(const std::vector<Scheduled>& events, std::uint32_t bit, HoldCache& cache) {
+        if (const auto it = cache.find(bit); it != cache.end()) return it->second;
+        Holds ranges;
+        for (const auto& event : events) {
+            if (event.entry.buttons & bit) ranges.emplace_back(event.startUs, event.endUs);
+        }
+        std::sort(ranges.begin(), ranges.end());
+        std::size_t count = 0;
+        for (const auto& range : ranges) {
+            if (count && ranges[count - 1].second >= range.first) {
+                ranges[count - 1].second = std::max(ranges[count - 1].second, range.second);
+            } else {
+                ranges[count++] = range;
+            }
+        }
+        ranges.resize(count);
+        return cache.emplace(bit, std::move(ranges)).first->second;
+    }
+
+    static std::uint64_t remaining(const Holds& ranges, std::uint64_t position) {
+        const auto it = std::upper_bound(ranges.begin(), ranges.end(), position,
+            [](std::uint64_t at, const auto& range) { return at < range.second; });
+        return it != ranges.end() && it->first <= position ? it->second - position : 0;
+    }
 
     using NameTable = std::array<std::pair<std::string_view, std::uint32_t>, 16>;
 
@@ -321,6 +374,7 @@ private:
         liveOffset += text.size();
         std::size_t position = 0;
         const std::uint64_t elapsed = now >= origin ? now - origin : 0;
+        liveHolds.clear();
         std::erase_if(live, [&](const Scheduled& event) { return event.endUs + 1000000 < elapsed; });
         while (position < text.size()) {
             const auto end = text.find('\n', position);
@@ -345,6 +399,8 @@ private:
 
     std::vector<Scheduled> script;
     std::vector<Scheduled> live;
+    HoldCache scriptHolds;
+    HoldCache liveHolds;
     std::uint64_t scriptEnd = 0;
     std::uint64_t loopUs = 0;
     bool started = false;

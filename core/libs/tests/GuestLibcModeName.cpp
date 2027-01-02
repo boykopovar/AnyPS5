@@ -7,6 +7,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <stdexcept>
+#include <string_view>
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -21,6 +23,17 @@ static void Require(bool condition) {
         std::fprintf(stderr, "mode name check failed\n");
         std::abort();
     }
+}
+
+template <typename Call>
+static bool Faults(Call call) {
+    errno = 777;
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        return std::string_view(error.what()).starts_with("fopen_nid_postfix called with an input the console module faults on") && errno == 777;
+    }
+    return false;
 }
 
 static std::size_t PageBytes() {
@@ -69,9 +82,7 @@ int main() {
 
     { std::FILE* probe = std::fopen("anyps5-mode-name.txt", "w"); Require(probe != nullptr); std::fclose(probe); }
 
-    errno = 777;
-    Require(fopen_nid_postfix("anyps5-mode-name.txt", unreadable) == nullptr);
-    Require(errno == 14);
+    Require(Faults([&] { fopen_nid_postfix("anyps5-mode-name.txt", unreadable); }));
     errno = 777;
     Require(fopen_nid_postfix("anyps5-mode-name.txt", unterminated) == nullptr);
     Require(errno == 14);

@@ -123,6 +123,9 @@ void AudioOut2WritePadFrames(const float* pad, const AudioOut2PadLayout& layout,
     if (layout.channels < AUDIO_OUT2_PAD_CHANNELS) throw std::invalid_argument("AudioOut2WritePadFrames: layout must have at least 4 channels");
     for (std::uint32_t channel = 0; channel < AUDIO_OUT2_PAD_CHANNELS; channel++) {
         if (layout.position[channel] >= layout.channels) throw std::invalid_argument("AudioOut2WritePadFrames: channel position out of bounds");
+        for (std::uint32_t previous = 0; previous < channel; previous++) {
+            if (layout.position[channel] == layout.position[previous]) throw std::invalid_argument("AudioOut2WritePadFrames: channel positions must be unique");
+        }
     }
     if (frames == 0) return;
     if (pad == nullptr || out == nullptr) throw std::invalid_argument("AudioOut2WritePadFrames: null audio buffer");

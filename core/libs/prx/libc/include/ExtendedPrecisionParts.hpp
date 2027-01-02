@@ -337,6 +337,54 @@ inline constexpr short FiniteCode = -1;
 inline constexpr short ZeroCode = 0;
 inline constexpr short InfiniteCode = 1;
 
+template<typename TBits, int FractionBits, int ExponentBits, bool Directed = false>
+short ScaleFieldBits(void* value, std::int64_t exponent) {
+    constexpr TBits Sign = TBits{1} << (FractionBits + ExponentBits);
+    constexpr TBits Hidden = TBits{1} << FractionBits;
+    constexpr TBits FractionMask = Hidden - 1;
+    constexpr std::int64_t Maximum = (std::int64_t{1} << ExponentBits) - 1;
+    TBits bits;
+    std::memcpy(&bits, value, sizeof(bits));
+    const TBits sign = bits & Sign;
+    TBits fraction = bits & FractionMask;
+    std::int64_t field = static_cast<std::int64_t>((bits >> FractionBits) & Maximum);
+    if (field == Maximum) return fraction != 0 ? NotANumber : InfiniteCode;
+    if (field == 0) {
+        if (fraction == 0) return ZeroCode;
+        const int shift = FractionBits + 1 - static_cast<int>(std::bit_width(fraction));
+        fraction = (fraction << shift) & FractionMask;
+        field = 1 - shift;
+    }
+    if (exponent > 0 && Maximum - field <= exponent) {
+        bits = sign | (static_cast<TBits>(Maximum) << FractionBits);
+        std::memcpy(value, &bits, sizeof(bits));
+        return InfiniteCode;
+    }
+    if (-field < exponent) {
+        bits = sign | (static_cast<TBits>(exponent + field) << FractionBits) | fraction;
+        std::memcpy(value, &bits, sizeof(bits));
+        return FiniteCode;
+    }
+    if (exponent < -FractionBits - field) {
+        std::memcpy(value, &sign, sizeof(sign));
+        return ZeroCode;
+    }
+    const int drop = static_cast<int>(1 - field - exponent);
+    const TBits significand = Hidden | fraction;
+    TBits result = significand >> drop;
+    const TBits lost = significand & ((TBits{1} << drop) - 1);
+    if (lost != 0) {
+        const TBits half = TBits{1} << (drop - 1);
+        const int rounding = Directed ? _Fltrounds_nid_postfix() : 1;
+        const bool up = rounding == 3 ? sign != 0 : rounding == 2 ? sign == 0 :
+            rounding != 0 && (lost > half || (lost == half && (result & 1) != 0));
+        if (up) ++result;
+    }
+    bits = sign | result;
+    std::memcpy(value, &bits, sizeof(bits));
+    return result != 0 ? FiniteCode : ZeroCode;
+}
+
 inline ExtendedWords WordsOf(const long double& value) {
     ExtendedWords words;
     std::memcpy(&words.mantissa, &value, sizeof(words.mantissa));

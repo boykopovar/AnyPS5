@@ -1,8 +1,11 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
 #include "prx/libSceAgcDriver/Execution/include/HostStall.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Mutex.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/ShaderRequestJournal.hpp"
 #include "ControlFlow/RequestSerializer.hpp"
 #include "Optimization/ResourceProgram.hpp"
+#include <cctype>
 #include <charconv>
 #include <atomic>
 #include <chrono>
@@ -20,6 +23,29 @@
 namespace AgcDriver::DriverDetail {
 
 namespace {
+
+class DrawPreparationClockPause {
+public:
+    explicit DrawPreparationClockPause(ShaderRecompiler::ShaderStage stage)
+        : paused(HostStall::guestBlocking && stage != ShaderRecompiler::ShaderStage::Compute && enabled()) {
+        if (paused) KernelPauseGuestClock_nid_no_patch();
+    }
+    ~DrawPreparationClockPause() {
+        if (paused) KernelResumeGuestClock_nid_no_patch();
+    }
+    DrawPreparationClockPause(const DrawPreparationClockPause&) = delete;
+    DrawPreparationClockPause& operator=(const DrawPreparationClockPause&) = delete;
+
+private:
+    static bool enabled() {
+        static const bool active = [] {
+            const char* value = std::getenv("APS5_PAUSE_CLOCK_FOR_PIPELINES");
+            return value != nullptr && std::string_view(value) == "1";
+        }();
+        return active;
+    }
+    const bool paused;
+};
 
 std::string captureSession() {
 #ifdef _WIN32
@@ -49,6 +75,53 @@ std::optional<std::set<std::uint64_t>> selectedPrograms() {
     return programs;
 }
 
+std::string requestDumpKey(std::string_view reason) {
+    std::string key;
+    if (reason.starts_with("shader 0x")) {
+        const auto stage = reason.find(" stage ");
+        const auto colon = reason.find(": ", stage);
+        if (colon != std::string_view::npos) {
+            key = reason.substr(stage, reason.find_first_of(" :", stage + 7) - stage);
+            reason.remove_prefix(colon + 2);
+        }
+    }
+    for (std::size_t index = 0; index < reason.size();) {
+        const auto rest = reason.substr(index);
+        const bool hash = rest.starts_with("hash=") && (index == 0 || (reason[index - 1] != '_' && !std::isalnum(static_cast<unsigned char>(reason[index - 1]))));
+        const std::size_t marker = rest.starts_with("pc=") ? 3 : rest.starts_with("at pc ") ? 6 : hash ? 5 : 0;
+        if (marker == 0) {
+            key += reason[index++];
+            continue;
+        }
+        key.append(rest.substr(0, marker));
+        index += marker;
+        if (reason.substr(index).starts_with("0x")) index += 2;
+        while (index < reason.size() && std::isxdigit(static_cast<unsigned char>(reason[index]))) ++index;
+    }
+    return key;
+}
+
+}
+
+int RequestDumpLimit() {
+    static const int limit = [] { const char* text = std::getenv("APS5_SKIP_REQUEST_DUMPS"); return text ? std::atoi(text) : 8; }();
+    return limit;
+}
+
+std::string CapRequestDump(std::uint64_t shader, const std::string& what, int limit) {
+    const auto request = what.find("\nRecompileRequest");
+    if (request == std::string::npos || limit < 0) return what;
+    const auto reason = what.substr(0, request);
+    const auto leftOut = reason + " (request left out; APS5_SKIP_REQUEST_DUMPS=-1 prints all, APS5_DUMP_SHADERS=failed writes failed requests to files)";
+    if (limit == 0) return leftOut;
+    static AgcDriver::Mutex mutex;
+    static auto& printed = *new std::map<std::string, std::set<std::uint64_t>>;
+    {
+        std::lock_guard lock(mutex);
+        auto& shaders = printed[requestDumpKey(reason)];
+        if (shaders.size() < static_cast<std::size_t>(limit) && shaders.insert(shader).second) return what;
+    }
+    return leftOut;
 }
 
 std::shared_ptr<const ShaderRecompiler::SourceHandle> PrepareShaderWithDiagnostics(const ShaderRecompiler::RecompileRequest& request, ShaderRecompiler::ShaderPreparationContext* preparation) {
@@ -72,7 +145,21 @@ std::shared_ptr<const ShaderRecompiler::SourceHandle> PrepareShaderWithDiagnosti
         }
     }
     try {
-        auto handle = ShaderRecompiler::PrepareShader(request, preparation);
+        std::shared_ptr<const ShaderRecompiler::SourceHandle> handle;
+        {
+            const DrawPreparationClockPause pause(request.shader.stage);
+            handle = ShaderRecompiler::PrepareShader(request, preparation);
+        }
+        if (handle != nullptr && !ShaderRecompiler::DebugProbeActive() && !DriverOwnedProgram(request.shader.codeAddress)) {
+            try {
+                if (Graphics::ShaderRequestJournalEnabled()) Graphics::RecordShaderRequest(request);
+            } catch (const std::exception& error) {
+                static std::atomic<bool> journalErrorReported{false};
+                if (!journalErrorReported.exchange(true, std::memory_order_relaxed)) {
+                    std::fprintf(stderr, "[shader-request-journal] capture failed: %s\n", error.what());
+                }
+            }
+        }
         if (!inputDump.empty()) std::fprintf(stderr, "[prepare-input] end %s\n", inputDump.c_str());
         return handle;
     } catch (...) {
@@ -88,7 +175,7 @@ std::shared_ptr<const ShaderRecompiler::SourceHandle> PrepareShaderWithDiagnosti
         where << "shader 0x" << std::hex << request.shader.codeAddress << " stage " << static_cast<unsigned>(request.shader.stage);
         if (!dump.empty()) where << " (" << dump << ")";
         where << ": ";
-        throw std::runtime_error(where.str() + error.what());
+        ShaderRecompiler::RethrowWithText(error, where.str() + error.what());
     }
 }
 

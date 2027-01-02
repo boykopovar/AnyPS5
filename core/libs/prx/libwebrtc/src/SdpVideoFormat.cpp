@@ -88,17 +88,22 @@ void Construct(WebRtcSdpVideoFormat* format, const WebRtcGuestString& name, cons
         }
     }
 
-    format->name = nameGuard.value;
+    WebRtcStringMap outputParameters = clonedMap;
+    if (outputParameters.size == 0) {
+        outputParameters.beginNode = EndNode(format->parameters);
+    } else {
+        WebRtcStringMapNode* parent = EndNode(format->parameters);
+        CopyOutChecked(&outputParameters.root->links.parent, &parent, sizeof(parent), message);
+    }
+    CopyOutChecked(&format->name, &nameGuard.value, sizeof(format->name), message);
     nameGuard.active = false;
-    format->parameters = clonedMap;
-    if (format->parameters.size == 0)
-        format->parameters.beginNode = EndNode(format->parameters);
-    else
-        format->parameters.root->links.parent = EndNode(format->parameters);
-    if (hasModes)
-        format->scalabilityModes = modes;
-    else
-        format->scalabilityModes.sizeAndIsAllocated = 0;
+    CopyOutChecked(&format->parameters, &outputParameters, sizeof(format->parameters), message);
+    if (hasModes) {
+        CopyOutChecked(&format->scalabilityModes, &modes, sizeof(format->scalabilityModes), message);
+    } else {
+        const std::uint64_t zero = 0;
+        CopyOutChecked(&format->scalabilityModes.sizeAndIsAllocated, &zero, sizeof(zero), message);
+    }
 }
 
 }
@@ -133,42 +138,61 @@ void APS5_VABI _ZN6webrtc14SdpVideoFormatC1EOS0__nid_postfix(WebRtcSdpVideoForma
     if (format == other)
         throw std::invalid_argument(message);
 
-    std::vector<WebRtcStringMapNode*> validated;
-    ValidateString(other->name, message);
-    ValidateMapNodes(other->parameters, message, validated);
-    ValidateModes(other->scalabilityModes, message);
+    WebRtcSdpVideoFormat otherSnapshot{};
+    CopyInChecked(&otherSnapshot, other, sizeof(otherSnapshot), message);
+    ValidateString(otherSnapshot.name, message);
+    VisitMapNodes(otherSnapshot.parameters, EndNode(other->parameters), message,
+                  [](WebRtcStringMapNode*, const WebRtcStringMapNode&, std::size_t, bool) {});
+    ValidateModes(otherSnapshot.scalabilityModes, message);
 
-    MoveString(format->name, other->name);
-    if (other->parameters.size == 0) {
-        format->parameters.beginNode = EndNode(format->parameters);
-        format->parameters.root = nullptr;
-        format->parameters.size = 0;
+    WebRtcGuestString dstName{};
+    MoveString(dstName, otherSnapshot.name);
+    WebRtcStringMap dstParams{};
+    if (otherSnapshot.parameters.size == 0) {
+        dstParams.beginNode = EndNode(format->parameters);
+        dstParams.root = nullptr;
+        dstParams.size = 0;
     } else {
-        format->parameters.beginNode = other->parameters.beginNode;
-        format->parameters.root = other->parameters.root;
-        format->parameters.size = other->parameters.size;
-        format->parameters.root->links.parent = EndNode(format->parameters);
-        other->parameters.beginNode = EndNode(other->parameters);
-        other->parameters.root = nullptr;
-        other->parameters.size = 0;
+        dstParams.beginNode = otherSnapshot.parameters.beginNode;
+        dstParams.root = otherSnapshot.parameters.root;
+        dstParams.size = otherSnapshot.parameters.size;
+        WebRtcStringMapNode* parent = EndNode(format->parameters);
+        CopyOutChecked(&dstParams.root->links.parent, &parent, sizeof(parent), message);
+        otherSnapshot.parameters.beginNode = EndNode(other->parameters);
+        otherSnapshot.parameters.root = nullptr;
+        otherSnapshot.parameters.size = 0;
     }
-    format->scalabilityModes = other->scalabilityModes;
-    other->scalabilityModes.sizeAndIsAllocated = 0;
+    const std::uint64_t zero = 0;
+    CopyOutChecked(&format->name, &dstName, sizeof(format->name), message);
+    CopyOutChecked(&format->parameters, &dstParams, sizeof(format->parameters), message);
+    CopyOutChecked(&format->scalabilityModes, &otherSnapshot.scalabilityModes, sizeof(format->scalabilityModes), message);
+    CopyOutChecked(&other->name, &otherSnapshot.name, sizeof(other->name), message);
+    CopyOutChecked(&other->parameters, &otherSnapshot.parameters, sizeof(other->parameters), message);
+    CopyOutChecked(&other->scalabilityModes.sizeAndIsAllocated, &zero, sizeof(zero), message);
 }
 
 void APS5_VABI _ZN6webrtc14SdpVideoFormatD1Ev_nid_postfix(WebRtcSdpVideoFormat* format) {
     constexpr const char* message = "SdpVideoFormat destructor requires a valid object";
     RequireWritable(format, sizeof(*format), message);
+    WebRtcSdpVideoFormat snapshot{};
+    CopyInChecked(&snapshot, format, sizeof(snapshot), message);
     std::vector<WebRtcStringMapNode*> nodes;
-    ValidateString(format->name, message);
-    ValidateMapNodes(format->parameters, message, nodes);
-    ValidateModes(format->scalabilityModes, message);
-    if (ModesAllocated(format->scalabilityModes)) {
-        GuestStringStorage::Deallocate(format->scalabilityModes.allocated.data, format->scalabilityModes.allocated.capacity);
-        format->scalabilityModes.sizeAndIsAllocated = 0;
+    ValidateString(snapshot.name, message);
+    VisitMapNodes(snapshot.parameters, EndNode(format->parameters), message,
+                  [&](WebRtcStringMapNode* address, const WebRtcStringMapNode&, std::size_t, bool) {
+                      nodes.push_back(address);
+                  });
+    ValidateModes(snapshot.scalabilityModes, message);
+    if (ModesAllocated(snapshot.scalabilityModes)) {
+        GuestStringStorage::Deallocate(snapshot.scalabilityModes.allocated.data, snapshot.scalabilityModes.allocated.capacity);
+        const std::uint64_t zero = 0;
+        CopyOutChecked(&format->scalabilityModes.sizeAndIsAllocated, &zero, sizeof(zero), message);
     }
-    DestroyMapNodes(nodes, format->parameters);
-    ReleaseString(format->name);
+    DestroyMapNodes(nodes, snapshot.parameters);
+    snapshot.parameters.beginNode = EndNode(format->parameters);
+    CopyOutChecked(&format->parameters, &snapshot.parameters, sizeof(format->parameters), message);
+    ReleaseString(snapshot.name);
+    CopyOutChecked(&format->name, &snapshot.name, sizeof(format->name), message);
 }
 
 }

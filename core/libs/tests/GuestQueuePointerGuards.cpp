@@ -93,19 +93,20 @@ public:
 };
 
 template <typename TCall>
-static void Refuses(const char* function, TCall call) {
+static void Faults(const char* function, TCall call) {
     const auto before = NotImplementedCalls_nid_no_patch();
     errno = 73;
-    bool threw = false;
+    bool faulted = false;
     try {
         call();
     } catch (const std::runtime_error& error) {
-        threw = std::string_view(error.what()).find(function) != std::string_view::npos;
+        const std::string_view message(error.what());
+        faulted = message.find(function) != std::string_view::npos && message.find("faults on") != std::string_view::npos;
     }
     const int afterErrno = errno;
-    Check(threw);
+    Check(faulted);
     Check(afterErrno == 73);
-    Check(NotImplementedCalls_nid_no_patch() == before + 1);
+    Check(NotImplementedCalls_nid_no_patch() == before);
 }
 
 static void InsqueGuards() {
@@ -113,35 +114,35 @@ static void InsqueGuards() {
     Links previous{};
     Links next{};
     Links element{&next, &previous};
-    auto refuses = [&](void* elem, void* pred) {
-        Refuses("insque_nid_postfix", [&] { insque_nid_postfix(elem, pred); });
+    auto faults = [&](void* elem, void* pred) {
+        Faults("insque_nid_postfix", [&] { insque_nid_postfix(elem, pred); });
     };
-    refuses(pages.End(), nullptr);
-    refuses(&element, pages.End());
+    faults(pages.End(), nullptr);
+    faults(&element, pages.End());
     Check(element.forward == &next && element.back == &previous);
     void* overflow = reinterpret_cast<void*>(std::numeric_limits<std::uintptr_t>::max() - 3);
-    refuses(overflow, nullptr);
-    refuses(&element, overflow);
+    faults(overflow, nullptr);
+    faults(&element, overflow);
     for (void* badNext : {static_cast<void*>(pages.End()), static_cast<void*>(pages.End() - sizeof(void*)), overflow}) {
         previous.forward = badNext;
-        refuses(&element, &previous);
+        faults(&element, &previous);
         Check(previous.forward == badNext && previous.back == nullptr);
         Check(element.forward == &next && element.back == &previous);
     }
     void* prefix = &previous;
     auto* split = pages.End() - sizeof(void*);
     std::memcpy(split, &prefix, sizeof(prefix));
-    refuses(split, nullptr);
+    faults(split, nullptr);
     void* observed;
     std::memcpy(&observed, split, sizeof(observed));
     Check(observed == prefix);
-    refuses(split, &previous);
+    faults(split, &previous);
     std::memcpy(&observed, split, sizeof(observed));
     Check(observed == prefix);
 
     const Links splitValue{&next, &previous};
     pages.ReadOnlyTail(splitValue);
-    refuses(split, nullptr);
+    faults(split, nullptr);
     Links splitObserved{};
     std::memcpy(&splitObserved, split, sizeof(splitObserved));
     Check(splitObserved.forward == splitValue.forward && splitObserved.back == splitValue.back);
@@ -149,14 +150,14 @@ static void InsqueGuards() {
     auto* readonly = reinterpret_cast<Links*>(pages.Start());
     *readonly = Links{&next, &previous};
     pages.ReadOnly();
-    refuses(readonly, nullptr);
-    refuses(readonly, &previous);
+    faults(readonly, nullptr);
+    faults(readonly, &previous);
     previous.forward = readonly;
-    refuses(&element, &previous);
+    faults(&element, &previous);
     Check(previous.forward == readonly && previous.back == nullptr);
     Check(element.forward == &next && element.back == &previous);
     Check(readonly->forward == &next && readonly->back == &previous);
-    refuses(&element, readonly);
+    faults(&element, readonly);
     Check(next.forward == nullptr && next.back == nullptr);
     Check(element.forward == &next && element.back == &previous);
 }
@@ -166,23 +167,23 @@ static void RemqueGuards() {
     Links previous{};
     Links next{};
     Links element{&next, &previous};
-    auto refuses = [&](void* elem) {
-        Refuses("remque_nid_postfix", [&] { remque_nid_postfix(elem); });
+    auto faults = [&](void* elem) {
+        Faults("remque_nid_postfix", [&] { remque_nid_postfix(elem); });
     };
-    refuses(pages.End());
-    refuses(pages.End() - sizeof(void*));
+    faults(pages.End());
+    faults(pages.End() - sizeof(void*));
     void* overflow = reinterpret_cast<void*>(std::numeric_limits<std::uintptr_t>::max() - 3);
-    refuses(overflow);
+    faults(overflow);
     for (void* badNext : {static_cast<void*>(pages.End()), static_cast<void*>(pages.End() - sizeof(void*)), overflow}) {
         element.forward = badNext;
-        refuses(&element);
+        faults(&element);
         Check(previous.forward == nullptr && previous.back == nullptr);
         Check(element.forward == badNext && element.back == &previous);
     }
     element.forward = &next;
     for (void* badPrevious : {static_cast<void*>(pages.End()), overflow}) {
         element.back = badPrevious;
-        refuses(&element);
+        faults(&element);
         Check(next.forward == nullptr && next.back == nullptr);
         Check(element.forward == &next && element.back == badPrevious);
     }
@@ -190,10 +191,10 @@ static void RemqueGuards() {
     *readonly = Links{&next, &previous};
     pages.ReadOnly();
     element = Links{readonly, &previous};
-    refuses(&element);
+    faults(&element);
     Check(previous.forward == nullptr && previous.back == nullptr);
     element = Links{&next, readonly};
-    refuses(&element);
+    faults(&element);
     Check(next.forward == nullptr && next.back == nullptr);
     Check(readonly->forward == &next && readonly->back == &previous);
     errno = 73;

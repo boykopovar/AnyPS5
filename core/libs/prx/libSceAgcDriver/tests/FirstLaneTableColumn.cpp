@@ -83,7 +83,9 @@ Planned PlanImage(bool innerAddend) {
     texel.dataDwords = 4u;
     texel.componentCount = 4u;
     program.Resources().memoryInfo.push_back(texel);
-    auto& sample = emit(IrOpcode::ImageRead, IrType::U32x4, {&image, &address, &enabled});
+    auto& zero = constant(0u);
+    auto& previous = emit(IrOpcode::CompositeConstructU32x4, IrType::U32x4, {&zero, &zero, &zero, &zero});
+    auto& sample = emit(IrOpcode::ImageRead, IrType::U32x4, {&image, &address, &previous, &enabled});
     sample.SetFlags(MemoryFlags{DescriptorDwords, 0u});
     emit(IrOpcode::ReferenceU32, IrType::Void, {&emit(IrOpcode::CompositeExtractU32x4, IrType::U32, {&sample, &constant(0u)})});
     ResourceTracker{}.Track(program);

@@ -8,6 +8,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <memory>
+#ifdef __linux__
+#include "prx/libc/include/GuestAllocations.hpp"
+#endif
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -215,6 +219,62 @@ static void CheckPeerStackRemap() {
 }
 #endif
 
+#ifdef __linux__
+struct PinProbe {
+    std::shared_ptr<const GuestAllocations::Range> pin;
+    std::uintptr_t earlier = 0;
+    std::uint64_t earlierBefore = 0;
+    bool earlierChanged = false;
+    unsigned waits = 0;
+};
+
+static PinProbe pinProbe;
+static void* pageBelowWorkerStack = nullptr;
+
+static bool ReleaseStackPin(std::uintptr_t, std::size_t) {
+    ++pinProbe.waits;
+    if (QueryPage(pinProbe.earlier).raw != pinProbe.earlierBefore) pinProbe.earlierChanged = true;
+    pinProbe.pin.reset();
+    return true;
+}
+
+static void* APS5_VABI HoldThreadHeap(void* arg) {
+    static_cast<std::atomic<unsigned>*>(arg)->wait(0);
+    return nullptr;
+}
+
+static void CheckPinnedLaterPart(std::uintptr_t low) {
+    std::uintptr_t earlier = 0;
+    {
+        const auto stack = GuestAllocations::GuestAllocationsLookup_nid_postfix(low, false);
+        Require(stack != nullptr && stack->allocationAddress % Page == 0 && stack->allocationAddress > Page);
+        earlier = static_cast<std::uintptr_t>(stack->allocationAddress) - Page;
+    }
+    Require(reinterpret_cast<std::uintptr_t>(pageBelowWorkerStack) <= earlier);
+    Require(munmap_nid_postfix(pageBelowWorkerStack, Page) == 0);
+    Require(GuestAllocations::GuestAllocationsLookup_nid_postfix(earlier, false) == nullptr);
+    Require(mmap_nid_postfix(reinterpret_cast<void*>(earlier), Page, 3, 0x1012, -1, 0) == reinterpret_cast<void*>(earlier));
+    for (const int protection : {0x11, 0}) {
+        pinProbe = {};
+        pinProbe.earlier = earlier;
+        pinProbe.earlierBefore = QueryPage(earlier).raw;
+        pinProbe.pin = GuestAllocations::GuestAllocationsLookup_nid_postfix(low, false);
+        Require(pinProbe.pin != nullptr);
+        GuestAllocations::GuestAllocationsSetPinWaiter_nid_postfix(&ReleaseStackPin);
+        const int protectedRange = mprotect_nid_postfix(reinterpret_cast<void*>(earlier), low + GuardBytes - earlier, protection);
+        GuestAllocations::GuestAllocationsSetPinWaiter_nid_postfix(nullptr);
+        Require(protectedRange == 0);
+        Require(pinProbe.waits != 0);
+        Require(!pinProbe.earlierChanged);
+        Require(!QueryPage(earlier).writable && !QueryPage(low).writable);
+        Require(mprotect_nid_postfix(reinterpret_cast<void*>(earlier), Page, 3) == 0);
+        Require(mprotect_nid_postfix(reinterpret_cast<void*>(low), GuardBytes, 3) == 0);
+        Require(QueryPage(earlier).writable && QueryPage(low).writable);
+    }
+    Require(munmap_nid_postfix(reinterpret_cast<void*>(earlier), Page) == 0);
+}
+#endif
+
 static void* APS5_VABI Worker(void* arg) {
     auto& passed = *static_cast<std::atomic<bool>*>(arg);
     int local = 0;
@@ -232,7 +292,7 @@ static void* APS5_VABI Worker(void* arg) {
     }
     Require(hostGuard != 0);
     const auto hostGuardBefore = QueryPage(hostGuard).raw;
-    Require(mprotect_nid_postfix(reinterpret_cast<void*>(hostGuard), Page, 3) == -1);
+    Require(mprotect_nid_postfix(reinterpret_cast<void*>(hostGuard), Page, 3) == 0);
     Require(QueryPage(hostGuard).raw == hostGuardBefore);
 #endif
     auto* guard = reinterpret_cast<volatile unsigned char*>(low);
@@ -255,19 +315,27 @@ static void* APS5_VABI Worker(void* arg) {
     static_cast<volatile unsigned char*>(start)[0] = 3;
     const auto outside = reinterpret_cast<std::uintptr_t>(start) & ~(Page - 1);
     if (outside >= Page) {
-        const int straddle = mprotect_nid_postfix(reinterpret_cast<void*>(outside - Page), 2 * Page, 3);
+        Require(mprotect_nid_postfix(reinterpret_cast<void*>(outside - Page), 2 * Page, 3) == 0);
         Require(QueryPage(below).raw == belowBefore);
-#ifndef __linux__
-        Require(straddle == 0);
-#else
-        (void)straddle;
+#ifdef __linux__
+        Require(mprotect_nid_postfix(reinterpret_cast<void*>(outside - Page), 3 * Page, 1) == 0);
+        Require(QueryPage(below).raw == belowBefore);
+        Require(!QueryPage(outside + Page).writable);
+        Require(mprotect_nid_postfix(start, GuardBytes, 3) == 0);
+        Require(QueryPage(outside + Page).writable);
 #endif
+        Require(mprotect_nid_postfix(reinterpret_cast<void*>(outside - Page), 2 * Page, 0x11) == 0);
+        Require(QueryPage(below).raw == belowBefore);
+        Require(mprotect_nid_postfix(start, GuardBytes, 3) == 0);
     }
     const auto stackBytes = reinterpret_cast<std::uintptr_t>(end) - reinterpret_cast<std::uintptr_t>(start);
     Require(mprotect_nid_postfix(start, stackBytes, 0xc2) == 0);
     Require(QueryPage(low).writable);
     static_cast<volatile unsigned char*>(start)[0] = 4;
     Require(mprotect_nid_postfix(start, stackBytes, 3) == 0);
+#ifdef __linux__
+    CheckPinnedLaterPart(low);
+#endif
 #ifdef _WIN32
     CheckFixedStackRemap(low, start);
 #endif
@@ -558,11 +626,23 @@ int main(int argc, char** argv) {
     (void)argv;
     ProtectStack(0);
 #endif
+#ifdef __linux__
+    std::atomic<unsigned> workerDone{0};
+    Pthread heapThread = nullptr;
+    Require(scePthreadCreate(&heapThread, nullptr, HoldThreadHeap, &workerDone, nullptr) == SCE_OK);
+    pageBelowWorkerStack = mmap_nid_postfix(nullptr, Page, 3, 0x1002, -1, 0);
+    Require(pageBelowWorkerStack != nullptr && pageBelowWorkerStack != reinterpret_cast<void*>(-1));
+#endif
     std::atomic<bool> passed{false};
     Pthread thread = nullptr;
     Require(scePthreadCreate(&thread, nullptr, Worker, &passed, nullptr) == SCE_OK);
     Require(scePthreadJoin(thread, nullptr) == SCE_OK);
     Require(passed.load());
+#ifdef __linux__
+    workerDone.store(1);
+    workerDone.notify_one();
+    Require(scePthreadJoin(heapThread, nullptr) == SCE_OK);
+#endif
     CheckGuardCleanup(GuardMode::Protect);
 #ifdef _WIN32
     CheckPeerStackRemap();

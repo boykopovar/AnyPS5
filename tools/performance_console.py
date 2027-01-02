@@ -73,18 +73,28 @@ class InteractiveConsole:
                                "verified": True, "window_visible": bool(user.IsWindowVisible(window))}
             return self
         except (OSError, AttributeError, ValueError) as error:
-            self.close()
+            self._close_keeping(error)
             command = [sys.executable, *sys.argv]
             text = subprocess.list2cmdline(command) if os.name == "nt" else shlex.join(command)
             raise RuntimeError("cannot establish unredirected console output: " + str(error) +
                                "; run this command in an interactive terminal: " + text) from error
-        except BaseException:
-            self.close()
+        except BaseException as error:
+            self._close_keeping(error)
             raise
 
     def __exit__(self, exception_type, exception, traceback):
-        self.close()
+        if exception is None:
+            self.close()
+        else:
+            self._close_keeping(exception)
         return False
+
+    def _close_keeping(self, primary):
+        try:
+            self.close()
+        except OSError as failure:
+            if hasattr(primary, "add_note"):
+                primary.add_note(f"console cleanup also failed: {failure}")
 
     def close(self):
         error = None
