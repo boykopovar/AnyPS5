@@ -258,6 +258,7 @@ struct DialogLayout {
     std::array<OverlayRect, ModalDialogMaxButtons> buttons{};
     std::size_t count = 0;
     std::int64_t sinceMs = 0;
+    bool eventsDrained = false;
 };
 
 DialogLayout pendingDialog;
@@ -599,6 +600,7 @@ void CommitDialogLayout(DialogFrame frame) {
             presentedDialog.extent.width == pendingDialog.extent.width && presentedDialog.extent.height == pendingDialog.extent.height;
         pendingDialog.sinceMs = unchanged ? presentedDialog.sinceMs :
             std::chrono::ceil<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        pendingDialog.eventsDrained = unchanged && presentedDialog.eventsDrained;
         presentedDialog = pendingDialog;
     } else if (frame != DialogFrame::Dropped) {
         presentedDialog = {};
@@ -630,11 +632,16 @@ extern "C" void AgcDriverSetSystemDialog_nid_postfix(const ModalDialogView* view
     else AgcDriver::systemDialog.reset();
 }
 
+extern "C" void AgcDriverDialogEventsDrained_nid_postfix() {
+    std::lock_guard lock(AgcDriver::systemOverlayMutex);
+    AgcDriver::presentedDialog.eventsDrained = true;
+}
+
 extern "C" std::uint64_t AgcDriverHitTestDialog_nid_postfix(std::uint32_t x, std::uint32_t y, std::uint32_t width, std::uint32_t height, std::int64_t eventTimeMs, std::size_t& index) {
     std::lock_guard lock(AgcDriver::systemOverlayMutex);
     const auto& dialog = AgcDriver::presentedDialog;
     if (!dialog.generation || dialog.extent.width != width || dialog.extent.height != height || x >= width || y >= height) return 0;
-    if (eventTimeMs <= dialog.sinceMs) return 0;
+    if (!dialog.eventsDrained || eventTimeMs <= dialog.sinceMs) return 0;
     for (std::size_t i = 0; i < dialog.count; ++i) {
         const auto& button = dialog.buttons[i];
         const auto dx = static_cast<std::int64_t>(x) - button.x;

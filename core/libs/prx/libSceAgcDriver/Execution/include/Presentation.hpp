@@ -36,6 +36,7 @@ extern "C" void AgcDriverReleaseWindow_nid_postfix(void* window);
 extern "C" void AgcDriverTogglePerformanceOverlay_nid_postfix();
 extern "C" bool AgcDriverShaderPreparationPending_nid_no_patch(bool& pending);
 extern "C" void AgcDriverSetSystemOverlay_nid_postfix(const ImeKeyboardView* view);
+extern "C" void AgcDriverDialogEventsDrained_nid_postfix();
 extern "C" std::uint64_t AgcDriverHitTestDialog_nid_postfix(std::uint32_t x, std::uint32_t y, std::uint32_t width, std::uint32_t height, std::int64_t eventTimeMs, std::size_t& index);
 extern "C" void AgcDriverSetSystemDialog_nid_postfix(const ModalDialogView* view);
 extern "C" void AgcDriverReportFailure_nid_postfix(std::exception_ptr error);
