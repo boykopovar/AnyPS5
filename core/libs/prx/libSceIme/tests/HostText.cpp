@@ -17,7 +17,7 @@ std::u16string clip(const std::string& utf8, bool multiline = false) {
 }
 
 std::u16string preedit(const std::string& utf8) {
-    return PreeditUnits(utf8.data(), utf8.size());
+    return PreeditUnits(utf8.data(), utf8.size(), 0, 0).units;
 }
 
 void decodes_valid_utf8() {

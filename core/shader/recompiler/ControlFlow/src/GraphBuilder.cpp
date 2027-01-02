@@ -555,6 +555,8 @@ bool readsVectorSources64(RdnaOpcode op) {
         case RdnaOpcode::VFractF64:
         case RdnaOpcode::VRcpF64:
         case RdnaOpcode::VRsqF64:
+        case RdnaOpcode::VRcpClampF64:
+        case RdnaOpcode::VRsqClampF64:
         case RdnaOpcode::VSqrtF64:
         case RdnaOpcode::VTrigPreopF64:
         case RdnaOpcode::VDivScaleF64:
@@ -2646,6 +2648,8 @@ std::uint32_t vectorOperandDwords(RdnaOpcode op) {
         case RdnaOpcode::VRcpF64:
         case RdnaOpcode::VRndneF64:
         case RdnaOpcode::VRsqF64:
+        case RdnaOpcode::VRcpClampF64:
+        case RdnaOpcode::VRsqClampF64:
         case RdnaOpcode::VSqrtF64:
         case RdnaOpcode::VTrigPreopF64:
         case RdnaOpcode::VTruncF64:

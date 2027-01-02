@@ -345,6 +345,7 @@ std::u16string EncodingFromMeta(const std::vector<Html::RawAttribute>& attribute
     if (!hasCharset && !isContentType) return {};
     while (!charset.empty() && IsSpace(charset.front())) charset.remove_prefix(1);
     while (!charset.empty() && IsSpace(charset.back())) charset.remove_suffix(1);
+    if (Lowered(charset) == u"x-user-defined") return u"windows-1252";
     return std::u16string(charset);
 }
 

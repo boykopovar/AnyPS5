@@ -57,9 +57,11 @@ bool mountDirectory(const std::filesystem::path& path) {
 }
 
 ParsedParamJson parseParams(const std::filesystem::path& paramJson, const std::filesystem::path& paramSfo) {
-    if (fileExists(paramJson)) return parseParamJson(paramJson);
-    if (fileExists(paramSfo)) return parseParamSfo(paramSfo);
-    throw std::runtime_error("param.json or param.sfo not found");
+    std::error_code jsonError, sfoError;
+    if (std::filesystem::exists(paramJson, jsonError)) return parseParamJson(paramJson);
+    if (std::filesystem::exists(paramSfo, sfoError)) return parseParamSfo(paramSfo);
+    if (jsonError || sfoError) throw std::system_error(jsonError ? jsonError : sfoError, "cannot check title metadata");
+    throw AppMetadataNotFound("param.json or param.sfo not found");
 }
 
 void ensureTitleLoaded() {

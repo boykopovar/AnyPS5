@@ -11,6 +11,7 @@
 #include <stdexcept>
 
 static constexpr int SYSTEM_USER = 255;
+static constexpr int INITIAL_USER = 0x10000000;
 static constexpr int MAIN_BUS = 0;
 static constexpr int HMD2_MAIN_BUS = 0x20;
 static constexpr int INVALID_VALUE = static_cast<int>(0x80290001);
@@ -33,7 +34,7 @@ static bool Faults(TAction&& action, const char* function) {
     return false;
 }
 
-int main() {
+static int RunTests() {
     VideoOutTestEnvironment environment;
     std::array<std::uint8_t, sizeof(VideoOutOutputOptions)> raw{};
     raw.fill(0xAA);
@@ -51,6 +52,7 @@ int main() {
     Require(sceVideoOutOpen(SYSTEM_USER, HMD2_MAIN_BUS, 0, nullptr) == INVALID_VALUE);
     Require(sceVideoOutOpen(SYSTEM_USER, HMD2_MAIN_BUS, 0, zeroedOpenParam.data()) == INVALID_VALUE);
     Require(sceVideoOutOpen(0, HMD2_MAIN_BUS, 0, nullptr) == INVALID_VALUE);
+    Require(sceVideoOutOpen(INITIAL_USER, MAIN_BUS, 0, nullptr) == INVALID_VALUE);
 
     int handle = 0;
     try {
@@ -68,6 +70,7 @@ int main() {
     }
     Require(handle > 0);
     Require(sceVideoOutOpen(SYSTEM_USER, MAIN_BUS, 0, nullptr) == RESOURCE_BUSY);
+    Require(sceVideoOutOpen(INITIAL_USER, MAIN_BUS, 0, nullptr) == INVALID_VALUE);
     Require(sceVideoOutIsOutputSupported(handle, 1, &options, nullptr, 0) == 1);
     Require(sceVideoOutIsOutputSupported(handle, 1, nullptr, nullptr, 0) == 1);
     const int highFrameRate = sceVideoOutIsOutputSupported(handle, 15, &options, nullptr, 0);
@@ -127,4 +130,9 @@ int main() {
     Require(sceVideoOutIsOutputSupported(handle, 1, &options, nullptr, 0) == INVALID_HANDLE);
     Require(sceVideoOutConfigureOutput(handle, 1, &options, nullptr, 0) == INVALID_HANDLE);
     LibcRunShutdown_nid_postfix();
+    return 0;
+}
+
+int main() {
+    return RunVideoOutTest<RunTests>();
 }
