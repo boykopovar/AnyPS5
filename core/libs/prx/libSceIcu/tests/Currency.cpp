@@ -5,6 +5,7 @@
 #include "unicode/uloc.h"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -15,7 +16,18 @@
 #include <source_location>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -60,6 +72,42 @@ template<class TValue>
 TValue* Unmapped() {
     return reinterpret_cast<TValue*>(std::uintptr_t{2});
 }
+
+struct ReadOnlyStatus {
+    std::int32_t* status = nullptr;
+    std::size_t size = 0;
+
+    explicit ReadOnlyStatus(std::int32_t value) {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        size = info.dwPageSize;
+        status = static_cast<std::int32_t*>(VirtualAlloc(nullptr, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+        Require(status != nullptr);
+        *status = value;
+        DWORD previous = 0;
+        Require(VirtualProtect(status, size, PAGE_READONLY, &previous) != 0);
+#else
+        size = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+        void* mapped = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(mapped != MAP_FAILED);
+        status = static_cast<std::int32_t*>(mapped);
+        *status = value;
+        Require(mprotect(mapped, size, PROT_READ) == 0);
+#endif
+    }
+
+    ~ReadOnlyStatus() {
+#ifdef _WIN32
+        VirtualFree(status, 0, MEM_RELEASE);
+#else
+        munmap(status, size);
+#endif
+    }
+
+    ReadOnlyStatus(const ReadOnlyStatus&) = delete;
+    ReadOnlyStatus& operator=(const ReadOnlyStatus&) = delete;
+};
 
 UErrorCode* Host(std::int32_t* status) {
     return reinterpret_cast<UErrorCode*>(status);
@@ -386,6 +434,13 @@ void CheckEnumerations() {
     status = 0;
     RequireFault("ucurr_getKeywordValuesForLocale", [&] { ucurr_getKeywordValuesForLocale_nid_postfix("currency", "en", 1, nullptr); });
     RequireFault("ucurr_getKeywordValuesForLocale", [&] { ucurr_getKeywordValuesForLocale_nid_postfix("currency", Unmapped<char>(), 1, &status); });
+    status = DefaultWarning;
+    auto* values = ucurr_getKeywordValuesForLocale_nid_postfix("currency", "en_US", 1, &status);
+    Require(values && status == 0);
+    uenum_close_nid_postfix(values);
+    const ReadOnlyStatus readOnly(DefaultWarning);
+    RequireFault("ucurr_getKeywordValuesForLocale", [&] { ucurr_getKeywordValuesForLocale_nid_postfix("currency", "en_US", 1, readOnly.status); });
+    Require(liveBlocks == 0);
 }
 
 void CheckRegistration() {
@@ -406,6 +461,24 @@ void CheckRegistration() {
     RequireFault("ucurr_register", [&] { ucurr_register_nid_postfix(Unmapped<char16_t>(), "ja_JP", &status); });
     RequireFault("ucurr_register", [&] { ucurr_register_nid_postfix(code, Unmapped<char>(), &status); });
     RequireFault("ucurr_unregister", [&] { ucurr_unregister_nid_postfix(first, Unmapped<std::int32_t>()); });
+}
+
+void CheckConcurrentRegistration() {
+    std::atomic<bool> finished = false;
+    std::thread registrar([&] {
+        for (int round = 0; round < 2000; ++round) {
+            std::int32_t status = 0;
+            const void* key = ucurr_register_nid_postfix(u"XTS", "ja_JP", &status);
+            Require(key && ucurr_unregister_nid_postfix(key, &status) == 1 && status == 0);
+        }
+        finished = true;
+    });
+    while (!finished) {
+        const auto code = GuestCurrency("ja_JP");
+        Require(code == u"JPY" || code == u"XTS");
+    }
+    registrar.join();
+    Require(GuestCurrency("ja_JP") == u"JPY");
 }
 
 void CheckDefaultLocale() {
@@ -444,6 +517,7 @@ int main() {
     CheckAvailability(codes);
     CheckEnumerations();
     CheckRegistration();
+    CheckConcurrentRegistration();
     CheckDefaultLocale();
     return 0;
 }

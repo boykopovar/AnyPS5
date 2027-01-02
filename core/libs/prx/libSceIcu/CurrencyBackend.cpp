@@ -25,8 +25,7 @@ UCurrencyUsage Usage(std::int32_t usage) {
     return usage == UCURR_USAGE_STANDARD || usage == UCURR_USAGE_CASH ? static_cast<UCurrencyUsage>(usage) : UCURR_USAGE_COUNT;
 }
 
-std::optional<double> Date(const UResourceBundle* currency, const char* key) {
-    UErrorCode status = U_ZERO_ERROR;
+std::optional<double> Date(const UResourceBundle* currency, const char* key, UErrorCode& status) {
     const icu::LocalUResourceBundlePointer field(ures_getByKey(currency, key, nullptr, &status));
     std::int32_t length = 0;
     const std::int32_t* words = ures_getIntVector(field.getAlias(), &length, &status);
@@ -79,8 +78,9 @@ std::int8_t IsAvailable(const char16_t* isoCode, double from, double to, std::in
     return Call(status, [&](UErrorCode* local) { return ucurr_isAvailable(isoCode, from, to, local); });
 }
 
-bool ReadsMissingDate(const char* locale, double date, std::optional<std::int32_t> index) {
-    UErrorCode status = U_ZERO_ERROR;
+namespace {
+
+bool ScanReadsMissingDate(const char* locale, double date, std::optional<std::int32_t> index, UErrorCode& status) {
     const icu::CharString region = ulocimp_getRegionForSupplementalData(locale, false, status);
     const icu::LocalUResourceBundlePointer data(ures_openDirect(U_ICUDATA_CURR, "supplementalData", &status));
     const icu::LocalUResourceBundlePointer map(ures_getByKey(data.getAlias(), "CurrencyMap", nullptr, &status));
@@ -91,16 +91,26 @@ bool ReadsMissingDate(const char* locale, double date, std::optional<std::int32_
     std::int32_t matches = 0;
     for (std::int32_t position = 0; position < size && matches != index; ++position) {
         const icu::LocalUResourceBundlePointer currency(ures_getByIndex(currencies.getAlias(), position, nullptr, &status));
-        const auto from = Date(currency.getAlias(), "from");
+        const auto from = Date(currency.getAlias(), "from", status);
         if (!from) return true;
         bool valid = *from <= date;
         if (ures_getSize(currency.getAlias()) > 2) {
-            const auto to = Date(currency.getAlias(), "to");
+            const auto to = Date(currency.getAlias(), "to", status);
             if (!to) return true;
             valid = valid && date < *to;
         }
         if (valid) ++matches;
     }
+    return false;
+}
+
+}
+
+bool ReadsMissingDate(const char* locale, double date, std::optional<std::int32_t> index, std::int32_t* status) {
+    UErrorCode local = U_ZERO_ERROR;
+    const bool missing = ScanReadsMissingDate(locale, date, index, local);
+    if (local != U_MEMORY_ALLOCATION_ERROR) return missing;
+    *status = static_cast<std::int32_t>(local);
     return false;
 }
 

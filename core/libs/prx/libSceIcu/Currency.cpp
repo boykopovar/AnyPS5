@@ -52,6 +52,17 @@ void WriteStatus(std::int32_t* status, std::int32_t incoming, std::int32_t outgo
     if (outgoing != incoming) CopyOut(status, &outgoing, sizeof(outgoing), caller);
 }
 
+UEnumeration* PublishEnumeration(UEnumeration* enumeration, std::int32_t* status, std::int32_t incoming, std::int32_t outgoing,
+                                 const char* caller) {
+    try {
+        WriteStatus(status, incoming, outgoing, caller);
+    } catch (...) {
+        if (enumeration) uenum_close_nid_postfix(enumeration);
+        throw;
+    }
+    return enumeration;
+}
+
 template<class TChar>
 std::optional<std::basic_string<TChar>> TryReadText(const TChar* source) {
     constexpr std::size_t PageBytes = 0x1000;
@@ -192,6 +203,7 @@ const void* APS5_VABI ucurr_register_nid_postfix(const char16_t* isoCode, const 
 std::int8_t APS5_VABI ucurr_unregister_nid_postfix(const void* key, std::int32_t* status) {
     if (!status) return 0;
     auto local = ReadStatus(status, __func__);
+    const std::lock_guard lock(Icu::hostDefaultLocaleMutex);
     return Backend::Unregister(key, &local);
 }
 
@@ -244,8 +256,7 @@ double APS5_VABI ucurr_getRoundingIncrementForUsage_nid_postfix(const char16_t* 
 UEnumeration* APS5_VABI ucurr_openISOCurrencies_nid_postfix(std::uint32_t currencyType, std::int32_t* status) {
     std::int32_t outgoing = 0;
     auto* enumeration = Backend::OpenIsoCurrencies(currencyType, &outgoing, __func__);
-    WriteStatus(status, 0, outgoing, __func__);
-    return enumeration;
+    return PublishEnumeration(enumeration, status, 0, outgoing, __func__);
 }
 
 std::int8_t APS5_VABI ucurr_isAvailable_nid_postfix(const char16_t* isoCode, double from, double to, std::int32_t* status) {
@@ -264,7 +275,8 @@ std::int32_t APS5_VABI ucurr_countCurrencies_nid_postfix(const char* locale, dou
     if (incoming > 0) return 0;
     auto outgoing = incoming;
     const auto count = WithLocale(locale, __func__, [&](const char* requested) -> std::optional<std::int32_t> {
-        if (Backend::ReadsMissingDate(requested, date, std::nullopt)) return std::nullopt;
+        if (Backend::ReadsMissingDate(requested, date, std::nullopt, &outgoing)) return std::nullopt;
+        if (outgoing > 0) return 0;
         return Backend::CountCurrencies(requested, date, &outgoing);
     });
     if (!count) GuestFault_nid_no_patch(__func__);
@@ -283,7 +295,8 @@ std::int32_t APS5_VABI ucurr_forLocaleAndDate_nid_postfix(const char* locale, do
     std::array<char16_t, ResultCapacity> text{};
     auto outgoing = incoming;
     const auto length = WithLocale(locale, __func__, [&](const char* requested) -> std::optional<std::int32_t> {
-        if (Backend::ReadsMissingDate(requested, date, index)) return std::nullopt;
+        if (Backend::ReadsMissingDate(requested, date, index, &outgoing)) return std::nullopt;
+        if (outgoing > 0) return 0;
         return Backend::ForLocaleAndDate(requested, date, index, text.data(), std::min(capacity, ResultCapacity), &outgoing);
     });
     if (!length) GuestFault_nid_no_patch(__func__);
@@ -299,8 +312,7 @@ UEnumeration* APS5_VABI ucurr_getKeywordValuesForLocale_nid_postfix(const char*,
     auto* enumeration = WithLocale(locale, __func__, [&](const char* requested) {
         return Backend::GetKeywordValuesForLocale(requested, commonlyUsed, &outgoing, "ucurr_getKeywordValuesForLocale_nid_postfix");
     });
-    WriteStatus(status, incoming, outgoing, __func__);
-    return enumeration;
+    return PublishEnumeration(enumeration, status, incoming, outgoing, __func__);
 }
 
 std::int32_t APS5_VABI ucurr_getNumericCode_nid_postfix(const char16_t* currency) {
