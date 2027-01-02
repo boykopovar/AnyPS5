@@ -557,6 +557,9 @@ class AbSplitTests(unittest.TestCase):
             self.assertIn("unfinished", text.stdout)
             data = json.loads(run(str(path), "--json").stdout)
             self.assertEqual(len(data["phases"]), 4)
+            diagnostic = json.loads(run(str(path), "--program", "0x01000", "--program-diagnostics", "--json").stdout)
+            self.assertEqual(diagnostic["program_diagnostics"][0]["program"], "0x1000")
+            self.assertEqual(run(str(path), "--program-diagnostics").returncode, 2)
             self.assertEqual(run(str(path), "--program", "1000").returncode, 2)
             empty = Path(directory) / "empty.log"
             empty.write_text("[gpu] nothing\n", encoding="utf-8")
@@ -646,6 +649,33 @@ class AbSplitTests(unittest.TestCase):
                         self.assertIn("settled does not match active phase", run.stderr)
                         self.assertNotIn("Traceback", run.stderr)
 
+    def test_program_diagnostics_distinguish_truncated_and_complete_rankings(self):
+        full = " ".join(f"0x{index:x} x1 1ms" for index in range(1, 13))
+        line = gputime(400.0, 40.0, 8.0)
+        truncated = ab_split.parse_report("gputime", line.split("by program:")[0] + "by program: " + full + "; by class:")
+        short = ab_split.parse_report("gputime", gputime(400.0, 40.0, 8.0))
+        phase = {"index": 7, "reports": {name: [] for name, _ in ab_split.KINDS}}
+        phase["reports"]["gputime"] = [truncated]
+        missing = ab_split.program_diagnostic(phase, "0x000ff")
+        self.assertEqual(missing, {"phase_index": 7, "program": "0xff", "value": None,
+                                   "truncated": True, "status": "truncated_ranking"})
+        phase["reports"]["gputime"] = [short]
+        absent = ab_split.program_diagnostic(phase, "0x000ff")
+        self.assertEqual(absent, {"phase_index": 7, "program": "0xff", "value": 0.0,
+                                  "truncated": False, "status": "absent_from_complete_ranking"})
+
+    def test_program_diagnostics_identify_no_reports_and_zero_present_samples(self):
+        phase = {"index": 3, "reports": {name: [] for name, _ in ab_split.KINDS}}
+        self.assertEqual(ab_split.program_diagnostic(phase, "0x1")["status"], "no_clean_reports")
+        phase["reports"]["gputime"] = [ab_split.parse_report("gputime", gputime(0.0, 0.0, 0.0, presents=0))]
+        self.assertEqual(ab_split.program_diagnostic(phase, "0x1")["status"], "zero_sampled_presents")
+
+    def test_program_diagnostics_are_opt_in_for_json_and_text(self):
+        plain = ab_split.split(log(), ["0x1000"])
+        self.assertNotIn("program_diagnostics", plain)
+        result = ab_split.split(log(), ["0x01000"], include_program_diagnostics=True)
+        self.assertEqual(result["program_diagnostics"][0]["program"], "0x1000")
+        self.assertIn("Requested GPU program measurements:", ab_split.text_report(result))
 
 class FiniteHelperTests(unittest.TestCase):
     def test_finite_returns_finite_values_unchanged(self):
