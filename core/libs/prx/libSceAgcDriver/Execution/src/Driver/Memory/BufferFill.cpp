@@ -512,6 +512,7 @@ void Driver::storeBufferFill(std::uint32_t queueId, std::uint64_t base, std::siz
         Graphics::NoteDepthMetadataFill(base, bytes, pattern[0]);
         Graphics::NoteColorMetadataFill(base, bytes, pattern[0]);
     }
+    if (uniform && !absorbed) Graphics::NoteDepthPlaneFillStored(base, bytes);
     if (profile) {
         const auto now = std::chrono::steady_clock::now();
         const auto cover = static_cast<std::size_t>(coverage.cover);
