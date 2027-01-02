@@ -3624,7 +3624,10 @@ bool StorageTexture::refresh(std::uint32_t firstLayer, std::uint32_t lastLayer, 
                     return refresh(firstLayer, lastLayer, false);
                 }
                 if (!aliasTracked || !alias->layerPending[theirs] || aliasStamped[unit] != 0 || alias->layerGeneration[theirs] == 0 || layerPending[unit]) continue;
-                if (sameBorrow && borrowedUnits[unit] && borrowedRecorded[unit] == alias->layerRecorded[theirs]) continue;
+                if (sameBorrow && borrowedUnits[unit] && borrowedRecorded[unit] == alias->layerRecorded[theirs]) {
+                    alias->lent = true;
+                    continue;
+                }
                 borrowed[unit] = true;
                 anyBorrowed = true;
                 changed[unit] = false;

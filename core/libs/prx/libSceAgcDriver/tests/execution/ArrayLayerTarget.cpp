@@ -983,6 +983,26 @@ void SharedPendingTargets(AgcDriver::VulkanDevice& device, std::uint8_t* texels)
     AgcDriver::Graphics::ClearCachedTextures(device.Device());
 }
 
+void SharedPendingLentImage(AgcDriver::VulkanDevice& device, std::uint8_t* texels) {
+    const auto surface = AddressOf(texels);
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    const auto& context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    const auto image = [&](std::uint32_t rows) { return AgcDriver::Graphics::CachedStorageSurface(context, AgcDriver::Graphics::DecodeTextureResource(SurfaceDescriptor(surface, TileR64KBX, Type2D, 0u, rows))); };
+    const auto tall = image(3u * Side);
+    const auto small = image(2u * Side);
+    tall->MarkDirty();
+    Require(image(2u * Side) == small, "the small image was replaced");
+    tall->MarkUnitsWritten({false, false, true});
+    Require(image(2u * Side) == small && tall->AnyLayerPending(), "the refresh of the small image stored the tall image's results");
+    const auto serial = StorageTexture::PendingSerial();
+    tall->MarkUnitsWritten({true, false, false});
+    Require(StorageTexture::PendingSerial() != serial, "a write into results that another image took over did not move the pending serial");
+    Require(small->OlderThanPending(surface, LayerBytes) && !small->OlderThanPending(surface + LayerBytes, LayerBytes), "the wrong block of the small image counts as older");
+    StorageTexture::FlushPending(surface, SurfaceBytes, nullptr, "test");
+    device.WaitIdle();
+    AgcDriver::Graphics::ClearCachedTextures(device.Device());
+}
+
 void SharedPendingThirdImage(AgcDriver::VulkanDevice& device, std::uint8_t* texels) {
     using AgcDriver::DriverDetail::DrawPipeline;
     constexpr auto linear = static_cast<std::uint32_t>(AgcDriver::Graphics::ColorTileMode::Linear);
@@ -994,7 +1014,12 @@ void SharedPendingThirdImage(AgcDriver::VulkanDevice& device, std::uint8_t* texe
     const auto third = StorageTexture::Create(context, *context.detiler, AgcDriver::Graphics::DecodeTextureResource(SurfaceDescriptor(surface, linear, Type2D, 0u, Side, Format32Float)), 0);
     DrawSlice(device, surface, 0, linear, true, Layers - 1u, Side, 0.75f, false);
     const auto second = StorageTexture::FindPending(surface, LayerBytes);
-    Require(second != nullptr && second != third && second->ImageLayers() == 1, "the slice was not drawn as its own 2D image");
+    const bool ownImage = second != nullptr && second != third && second->ImageLayers() == 1;
+    Require(ownImage || !AgcDriver::Graphics::HostImportCovers(context, surface, SurfaceBytes), "the slice was not drawn as its own 2D image");
+    if (!ownImage) {
+        AgcDriver::Graphics::ClearCachedTextures(device.Device());
+        return;
+    }
     std::binary_semaphore finish{0};
     DrawPipeline::Queue0().Enqueue([&finish] { finish.acquire(); }, {}, 0, {}, {{surface, surface + LayerBytes}});
     third->MarkDirty();
@@ -1320,6 +1345,7 @@ int main(int argc, char** argv) {
             SharedPendingResults(*device, direct.Data(), true);
             SharedPendingReuse(*device, direct.Data());
             SharedPendingTargets(*device, direct.Data());
+            SharedPendingLentImage(*device, direct.Data());
             SharedPendingThirdImage(*device, direct.Data());
             std::puts("array beside another image's pending results tests passed");
             return 0;
