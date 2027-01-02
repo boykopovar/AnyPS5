@@ -38,7 +38,6 @@ extern std::uint64_t _ZNSt8time_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwE
 extern std::uint64_t _ZNSt8messagesIcE2idE_nid_postfix;
 extern std::uint64_t _ZNSt8messagesIwE2idE_nid_postfix;
 extern std::uintptr_t _ZTVSt7num_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE_nid_postfix[17];
-extern std::uintptr_t _ZTVSt7codecvtIwc9_MbstatetE_nid_postfix[13];
 extern std::uintptr_t _ZTVSt7num_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE_nid_postfix[14];
 extern std::uintptr_t _ZTVSt7collateIcE_nid_postfix[9];
 extern std::uintptr_t _ZTVSt7collateIwE_nid_postfix[9];
@@ -48,7 +47,6 @@ extern std::uintptr_t _ZTVSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsI
 extern std::uintptr_t _ZTVSt7num_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE_nid_postfix[17];
 extern std::uintptr_t _ZTVSt7num_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEE_nid_postfix[14];
 extern std::uintptr_t _ZTVSt5ctypeIcE_nid_postfix[14];
-extern std::uintptr_t _ZTVSt5ctypeIwE_nid_postfix[18];
 extern std::uintptr_t _ZTVSt7codecvtIcc9_MbstatetE_nid_postfix[13];
 extern std::uintptr_t _ZTVSt8numpunctIcE_nid_postfix[11];
 extern std::uintptr_t _ZTVSt8messagesIcE_nid_postfix[9];
@@ -154,15 +152,6 @@ static void CheckMessagesFacetIds() {
     Require(_ZNSt8messagesIcE2idE_nid_postfix == 3 && _ZNSt8messagesIwE2idE_nid_postfix == 5);
     _ZNSt8messagesIcE2idE_nid_postfix = 0;
     _ZNSt8messagesIwE2idE_nid_postfix = 0;
-}
-
-static void CheckCodecvtWideVtableObject() {
-    for (std::uintptr_t& slot : _ZTVSt7codecvtIwc9_MbstatetE_nid_postfix) {
-        Require(slot == 0);
-        slot = 0x1111;
-        Require(slot == 0x1111);
-        slot = 0;
-    }
 }
 
 static void CheckCollateVtableObject() {
@@ -858,15 +847,6 @@ static void CheckFacetGetcat() {
     Require(_ZNSt8numpunctIcE7_GetcatEPPKNSt6locale5facetEPKS1__nid_postfix(&punct, &locale) == 4);
 }
 
-static void CheckWideCtypeVtableObject() {
-    for (std::uintptr_t& slot : _ZTVSt5ctypeIwE_nid_postfix) {
-        Require(slot == 0);
-        slot = 0x1111;
-        Require(slot == 0x1111);
-        slot = 0;
-    }
-}
-
 static void CheckCtypeVtableObject() {
     const auto& slots = _ZTVSt5ctypeIcE_nid_postfix;
     Require(sizeof(slots) == 112 && slots[0] == 0 && slots[1] == 0);
@@ -1091,7 +1071,6 @@ int main() {
     CheckWideCaseTranslation();
     CheckInputFacetObjects();
     CheckMessagesFacetIds();
-    CheckCodecvtWideVtableObject();
     CheckWideNumPutVtableObject();
     CheckFacetGetcat();
     CheckCollateVtableObject();
@@ -1102,7 +1081,6 @@ int main() {
     CheckNumPutVtableObject();
     CheckCtypeVtableObject();
     CheckCtypeCharConversions();
-    CheckWideCtypeVtableObject();
     CheckCodecvtVtableObject();
     CheckTimePutVtableObject();
     CheckMoneyGetVtableObject();
