@@ -423,25 +423,20 @@ std::pair<int, int> visibleCell(const PadKeyboardState& state) {
     return nearest(layout, std::clamp(state.cursorRow, 0, layout.rows - 1), std::clamp(state.cursorColumn, 0, Columns - 1));
 }
 
-Repeated repeatButton(bool down, bool edge, double now, PadRepeat& repeat) {
+Repeated repeatButton(bool down, bool edge, PadKeyboardState::Clock::time_point now, PadRepeat& repeat) {
     Repeated result;
     if (!down) {
         repeat = {};
         return result;
     }
-    if (!repeat.down) {
+    if (!repeat.down || edge) {
         repeat.down = true;
         repeat.next = now + PadKeyRepeatDelay;
         result.pressed = edge;
         return result;
     }
-    if (edge) {
-        repeat.next = now + PadKeyRepeatDelay;
-        result.pressed = true;
-        return result;
-    }
     if (now >= repeat.next) {
-        repeat.next = now + PadKeyRepeatRate;
+        repeat.next = now + PadKeyRepeatRate - (now - repeat.next) % PadKeyRepeatRate;
         result.pressed = true;
         result.repeat = true;
     }
@@ -721,17 +716,17 @@ PadKeyboardResult PadKeyboardStep(PadKeyboardState& state, const PadSample& samp
     if (!state.options.controller) {
         state.square = state.l1 = state.r1 = {};
         state.l2Armed = true;
-        state.triangleNext = 0.0;
+        state.triangle = {};
         state.stickDirection = 0;
         state.stickNext = 0.0;
         commit();
         return result;
     }
-    const auto crossRepeat = repeatButton(down(PadButtonCross), pressed(PadButtonCross), time, state.cross);
-    const auto left = repeatButton(down(PadButtonLeft), pressed(PadButtonLeft), time, state.left);
-    const auto right = repeatButton(down(PadButtonRight), pressed(PadButtonRight), time, state.right);
-    const auto upward = repeatButton(down(PadButtonUp), pressed(PadButtonUp), time, state.up);
-    const auto downward = repeatButton(down(PadButtonDown), pressed(PadButtonDown), time, state.down);
+    const auto crossRepeat = repeatButton(down(PadButtonCross), pressed(PadButtonCross), now, state.cross);
+    const auto left = repeatButton(down(PadButtonLeft), pressed(PadButtonLeft), now, state.left);
+    const auto right = repeatButton(down(PadButtonRight), pressed(PadButtonRight), now, state.right);
+    const auto upward = repeatButton(down(PadButtonUp), pressed(PadButtonUp), now, state.up);
+    const auto downward = repeatButton(down(PadButtonDown), pressed(PadButtonDown), now, state.down);
     std::array<bool, 4> stickEdges{};
     for (std::size_t i = 0; i < 4; ++i) stickEdges[i] = directions[i] && !state.previousStick[i];
     StickPulse stick;
@@ -768,11 +763,11 @@ PadKeyboardResult PadKeyboardStep(PadKeyboardState& state, const PadSample& samp
     }
     const bool l1Down = down(PadButtonL1);
     const bool l1Edge = pressed(PadButtonL1);
-    const bool l1Repeat = repeatButton(l1Down, l1Edge, time, state.l1).pressed;
+    const bool l1Repeat = repeatButton(l1Down, l1Edge, now, state.l1).pressed;
     const bool squareDown = down(PadButtonSquare);
     const bool squareEdge = pressed(PadButtonSquare);
-    const bool squareRepeat = repeatButton(squareDown, squareEdge, time, state.square).pressed;
-    const bool r1Repeat = repeatButton(down(PadButtonR1), pressed(PadButtonR1), time, state.r1).pressed;
+    const bool squareRepeat = repeatButton(squareDown, squareEdge, now, state.square).pressed;
+    const bool r1Repeat = repeatButton(down(PadButtonR1), pressed(PadButtonR1), now, state.r1).pressed;
     const bool l2Down = down(PadButtonL2);
     const bool l2Edge = pressed(PadButtonL2);
     const double l2Analog = std::max(static_cast<double>(sample.l2) / 255.0, l2Down ? 1.0 : 0.0);
@@ -784,9 +779,7 @@ PadKeyboardResult PadKeyboardStep(PadKeyboardState& state, const PadSample& samp
     }
     const bool triangleDown = down(PadButtonTriangle);
     const bool triangleEdge = pressed(PadButtonTriangle);
-    PadRepeat triangle{(state.previous & PadButtonTriangle) != 0, state.triangleNext};
-    const bool trianglePressed = repeatButton(triangleDown, triangleEdge, time, triangle).pressed;
-    state.triangleNext = triangle.next;
+    const bool trianglePressed = repeatButton(triangleDown, triangleEdge, now, state.triangle).pressed;
     if (!activated) {
         const bool clearAll = (l1Down && squareEdge) || (squareDown && l1Edge);
         const bool space = trianglePressed && !l2Down;

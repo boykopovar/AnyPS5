@@ -119,6 +119,31 @@ void spaceAndBackspace() {
     pad.Step(0);
     const auto spaces = count(pad.Hold(PadButtonTriangle, 0.5), PadEdit::Insert);
     check(spaces >= 4 && spaces <= 7, "Triangle repeats like Square: " + std::to_string(spaces));
+
+    for (const auto button : {PadButtonSquare, PadButtonTriangle}) {
+        auto state = PadKeyboardOpen({});
+        const auto edit = button == PadButtonSquare ? PadEdit::Backspace : PadEdit::Insert;
+        const auto poll = [&](int ms, PadEdit expected, bool held = true) {
+            const auto at = Clock::time_point{} + std::chrono::milliseconds{ms};
+            check(PadKeyboardStep(state, {held ? button : 0u, 128, 128, 0}, at).edit == expected,
+                  "Unexpected repeat for button " + std::to_string(button) + " at " + std::to_string(ms) + " ms");
+        };
+        poll(0, PadEdit::None, false);
+        poll(30, edit);
+        poll(304, PadEdit::None);
+        poll(312, edit);
+        poll(354, PadEdit::None);
+        poll(355, edit);
+        poll(355, PadEdit::None);
+        poll(1327, edit);
+        poll(1328, PadEdit::None);
+        poll(1354, PadEdit::None);
+        poll(1355, edit);
+        poll(1356, PadEdit::None, false);
+        poll(1357, edit);
+        poll(1631, PadEdit::None);
+        poll(1632, edit);
+    }
 }
 
 void caret() {
