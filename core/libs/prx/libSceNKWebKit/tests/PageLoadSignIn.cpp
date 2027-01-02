@@ -174,20 +174,17 @@ void TestOpenQuestion() {
     for (const bool cancels : {false, true}) {
         const Store fresh;
         SignInScene joined(fresh.Get());
+        SignInScene other(fresh.Get(), joined);
         serve("four");
+        server->Serve("k/b.html", {Refusal(BasicOf("four"), "Set-Cookie: refused=1; path=/\r\n"), PageOf("<title>In</title>")});
         joined.LoadUntilAsked("k/a.html");
         joined.LoadURL("k/b.html");
         const auto end = std::chrono::steady_clock::now() + kLongestWait;
-        while (joined.events.find("\nstart | k/b.html") == std::string::npos && std::chrono::steady_clock::now() < end) RunUntilIdle();
-        std::vector<std::string> requests;
-        while (requests.size() < 2 && std::chrono::steady_clock::now() < end) {
-            for (auto& request : server->TakeRequests()) requests.push_back(std::move(request));
-            RunUntilIdle();
-        }
-        for (int turn = 0; turn < 50; ++turn) {
-            RunUntilIdle();
-            WaitShortly();
-        }
+        const auto hasCookie = [&other] {
+            other.Visit("a.html");
+            return LineOf(other.lastRequests.back(), "Cookie") == "refused=1";
+        };
+        while (!hasCookie()) Require(std::chrono::steady_clock::now() < end);
         Require(joined.kept.size() == 1);
         joined.Take();
         if (cancels) Cancel(joined.kept.front());
