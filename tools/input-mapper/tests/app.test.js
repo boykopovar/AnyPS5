@@ -688,6 +688,28 @@ test('replacing a built-in search result keeps the new binding reachable until i
     assert.equal(app.get('preview').value, 'Screenshot = KEY:K\n');
 });
 
+test('a filtered binding stays visible when a pointer changes its type without focusing the row', async t => {
+    const app = await setup(t, 'search-type-pointer');
+    await app.importFile('input.ini', 'Screenshot = PAD:L1+R1\n');
+    const mappings = app.get('mappings');
+    const action = mappings.querySelector('[data-action="Screenshot"]');
+    const search = app.get('search');
+    changeValue(search, ' PAD:L1+R1 ', 'input');
+    assert.equal(action.hidden, false);
+
+    mappings.focus();
+    changeValue(action.querySelector('select'), 'KEY');
+    assert.equal(action.hidden, false);
+    assert.equal(action.parentElement.hidden, false);
+    assert.equal(app.get('download').disabled, true);
+
+    changeValue(action.querySelectorAll('select')[1], 'K');
+    assert.equal(action.hidden, true);
+    assert.equal(search.value, ' PAD:L1+R1 ');
+    assert.equal(app.get('download').disabled, false);
+    assert.equal(app.get('preview').value, 'Screenshot = KEY:K\n');
+});
+
 test('an unfinished search result stays editable after visiting Configuration', async t => {
     const app = await setup(t, 'search-return');
     const search = app.get('search');
