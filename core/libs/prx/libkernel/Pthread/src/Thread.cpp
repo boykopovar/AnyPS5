@@ -18,6 +18,7 @@
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestHeap.hpp"
 #include "prx/libkernel/DirectMemory/DirectMemory.hpp"
+#include "prx/libkernel/System/include/ThreadSignals.hpp"
 #include "prx/libc/include/GuestStacks.hpp"
 #include <algorithm>
 #include <array>
@@ -1219,6 +1220,7 @@ static void* AllocateExitStack() {
 }
 
 [[noreturn]] static void LeaveHostThread(PthreadPrivate* self) {
+    EndThreadSignals();
     EndedStack stack{self->stackAddress, self->stackSize};
     void* exitStack = AllocateExitStack();
     if (exitStack == nullptr) {
@@ -1700,6 +1702,7 @@ static void* StartNativeThread(void* opaque) {
     struct ThreadGuard {
         PthreadPrivate* self;
         ~ThreadGuard() {
+            EndThreadSignals();
             CurrentGuestState().current = nullptr;
             ReleaseThread(self);
         }
@@ -2040,6 +2043,7 @@ void APS5_VABI scePthreadExit(void* retval) {
 #else
     if (threadExitJump)
         _longjmp(*threadExitJump, 1);
+    EndThreadSignals();
     pthread_exit(retval);
 #endif
     throw std::runtime_error("Native thread exit returned");

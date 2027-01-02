@@ -10,6 +10,7 @@
 #include "prx/libkernel/Pthread/include/Pthread.hpp"
 #include "prx/libkernel/System/include/FaultSignals.hpp"
 #include "prx/libkernel/System/include/RaiseHold.hpp"
+#include "prx/libkernel/System/include/ThreadSignals.hpp"
 #include "prx/libkernel/System/include/TimerSignals.hpp"
 #include "prx/libkernel/Time/include/TimedWait.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
@@ -25,12 +26,14 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <new>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <unordered_map>
 #ifdef __APPLE__
 #include <pthread/introspection.h>
@@ -75,18 +78,42 @@ std::atomic<std::uintptr_t> siginfoHandlers[MaxSignal + 1]{};
 static_assert(std::atomic<GuestHandler>::is_always_lock_free);
 struct ThreadSignals {
     std::atomic<std::uint32_t> blocked[4]{};
+    std::atomic<unsigned> references{1};
+    std::optional<std::int64_t> registeredThread;
     std::atomic<std::uint64_t> holds[MaxSignal + 1]{};
     std::atomic<int> raised{0};
 };
+std::atomic<std::size_t> threadSignalsCount{0};
+constexpr std::uint32_t AllSignals = 0xffffffffu;
+constinit ThreadSignals endedThreadSignals{.blocked = {AllSignals, AllSignals, AllSignals, AllSignals}};
 thread_local ThreadSignals* currentSignals = nullptr;
 ThreadSignals* CreateThreadSignals() {
 #ifdef _WIN32
-    return new ThreadSignals();
+    auto* const created = new ThreadSignals();
 #else
     void* storage = ::mmap(nullptr, sizeof(ThreadSignals), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (storage == MAP_FAILED) throw std::bad_alloc();
-    return new (storage) ThreadSignals();
+    auto* const created = new (storage) ThreadSignals();
 #endif
+    threadSignalsCount.fetch_add(1, std::memory_order_relaxed);
+    return created;
+}
+struct ThreadSignalsRelease {
+    void operator()(ThreadSignals* signals) const {
+        if (signals->references.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
+#ifdef _WIN32
+        delete signals;
+#else
+        signals->~ThreadSignals();
+        ::munmap(signals, sizeof(ThreadSignals));
+#endif
+        threadSignalsCount.fetch_sub(1, std::memory_order_relaxed);
+    }
+};
+using HeldThreadSignals = std::unique_ptr<ThreadSignals, ThreadSignalsRelease>;
+HeldThreadSignals Hold(ThreadSignals& signals) {
+    signals.references.fetch_add(1, std::memory_order_relaxed);
+    return HeldThreadSignals(&signals);
 }
 ThreadSignals& CurrentSignals() {
     if (currentSignals == nullptr) currentSignals = CreateThreadSignals();
@@ -194,20 +221,19 @@ SignalThreads& Threads() {
 }
 
 void RegisterSignalThread(ThreadSignals& self) {
-    thread_local bool registered = false;
-    if (registered) return;
-    registered = true;
+    if (self.registeredThread || &self == &endedThreadSignals) return;
     const std::int64_t thread = scePthreadGetthreadid();
     auto& threads = Threads();
     std::lock_guard lock(threads.lock);
     threads.byThread[thread] = &self;
+    self.registeredThread = thread;
 }
 
-ThreadSignals* SignalThread(std::int64_t thread) {
+HeldThreadSignals SignalThread(std::int64_t thread) {
     auto& threads = Threads();
     std::lock_guard lock(threads.lock);
     const auto found = threads.byThread.find(thread);
-    return found == threads.byThread.end() ? nullptr : found->second;
+    return found == threads.byThread.end() ? nullptr : Hold(*found->second);
 }
 
 struct QueuedSignal {
@@ -781,7 +807,7 @@ struct AlarmState {
     std::optional<std::chrono::steady_clock::time_point> deadline;
     std::chrono::microseconds interval{0};
     bool threadStarted = false;
-    ThreadSignals* armer = nullptr;
+    HeldThreadSignals armer;
 };
 
 AlarmState& Alarms() {
@@ -841,11 +867,11 @@ void RunAlarms() {
             continue;
         }
         const auto interval = alarms.interval;
-        ThreadSignals& armer = *alarms.armer;
+        const auto armer = Hold(*alarms.armer);
         if (interval.count() == 0) alarms.deadline.reset();
         else alarms.deadline = deadline + ((now - deadline) / interval + 1) * interval;
         lock.unlock();
-        ExpireAlarm(interval, armer);
+        ExpireAlarm(interval, *armer);
         lock.lock();
     }
 }
@@ -869,7 +895,7 @@ struct CpuTimerState {
     std::optional<std::uint64_t> deadlineMicros;
     std::chrono::microseconds interval{0};
     bool threadStarted = false;
-    ThreadSignals* armer = nullptr;
+    HeldThreadSignals armer;
 };
 
 CpuTimerState& CpuTimer(int which) {
@@ -938,14 +964,14 @@ void RunCpuTimer(int which) {
             continue;
         }
         const auto interval = timer.interval;
-        ThreadSignals& armer = *timer.armer;
+        const auto armer = Hold(*timer.armer);
         if (interval.count() == 0) timer.deadlineMicros.reset();
         else {
             const std::uint64_t step = static_cast<std::uint64_t>(interval.count());
             timer.deadlineMicros = deadline + ((nowMicros - deadline) / step + 1) * step;
         }
         lock.unlock();
-        ExpireCpuTimer(which, interval, armer);
+        ExpireCpuTimer(which, interval, *armer);
         lock.lock();
     }
 }
@@ -975,7 +1001,7 @@ extern "C" unsigned int APS5_VABI GuestAlarm_nid_no_patch(unsigned int seconds) 
     if (seconds == 0) alarms.deadline.reset();
     else {
         alarms.deadline = now + std::chrono::seconds(seconds);
-        alarms.armer = &CurrentSignals();
+        alarms.armer = Hold(CurrentSignals());
     }
     NotifyAlarms(alarms);
     return remaining;
@@ -1058,7 +1084,7 @@ extern "C" int APS5_VABI setitimer_nid_postfix(int which, const GuestItimerval* 
                     timer.armer = nullptr;
                 } else {
                     timer.deadlineMicros = nowMicros + static_cast<std::uint64_t>(initial.count());
-                    timer.armer = &CurrentSignals();
+                    timer.armer = Hold(CurrentSignals());
                 }
                 NotifyCpuTimer(timer, which);
             }
@@ -1079,7 +1105,7 @@ extern "C" int APS5_VABI setitimer_nid_postfix(int which, const GuestItimerval* 
             alarms.interval = ItimerDuration(requested.interval);
             if (ItimerSet(requested.value)) {
                 alarms.deadline = now + ItimerDuration(requested.value);
-                alarms.armer = &CurrentSignals();
+                alarms.armer = Hold(CurrentSignals());
             } else alarms.deadline.reset();
             NotifyAlarms(alarms);
         }
@@ -1128,7 +1154,7 @@ bool SendTimerSignal(const TimerSignal& signal, std::int64_t missed) {
     GuestSigaction action = Disposition(signal.guest);
     KqueueSignalSent(signal.guest);
     if (IgnoredOnSend(signal.guest, action)) return true;
-    ThreadSignals* target = SignalThread(signal.thread);
+    const auto target = SignalThread(signal.thread);
     if (target != nullptr && SignalBlocked(*target, signal.guest)) {
         QueueTimerSignal(signal);
         std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -1189,13 +1215,30 @@ bool RemoveValueSignalLocked(int guest, std::uint64_t ticket) {
 
 }
 
+void EndThreadSignals() {
+    ThreadSignals* const ended = std::exchange(currentSignals, &endedThreadSignals);
+    if (ended == nullptr || ended == &endedThreadSignals) return;
+    if (ended->registeredThread) {
+        auto& threads = Threads();
+        std::lock_guard lock(threads.lock);
+        threads.byThread.erase(*ended->registeredThread);
+    }
+    HeldThreadSignals released(ended);
+}
+
+extern "C" std::size_t ThreadSignalsForTests_nid_no_patch() {
+    auto& threads = Threads();
+    std::lock_guard lock(threads.lock);
+    return threads.byThread.size() + threadSignalsCount.load(std::memory_order_relaxed);
+}
+
 extern "C" int SendValueSignal_nid_no_patch(int guest, std::int32_t code, std::int64_t value, std::int64_t thread, bool directed, std::uint64_t* ticket) {
     *ticket = 0;
     if (directed && !LiveGuestThreadExists(thread)) return SignalSendNoThread;
     GuestSigaction action = Disposition(guest);
     KqueueSignalSent(guest);
     if (IgnoredOnSend(guest, action)) return SignalSendDone;
-    ThreadSignals* target = SignalThread(thread);
+    const auto target = SignalThread(thread);
     if (target == nullptr || !SignalBlocked(*target, guest)) return SignalSendUnblocked;
     const std::uint64_t queued = QueueValueSignal(guest, code, value);
     std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -1220,7 +1263,7 @@ extern "C" void TakeValueSignal_nid_no_patch(int guest, std::uint64_t ticket) {
 }
 
 bool HoldRaisedException(std::int64_t thread, int guest) {
-    ThreadSignals* target = SignalThread(thread);
+    const auto target = SignalThread(thread);
     if (target == nullptr || !SignalBlocked(*target, guest)) return false;
     target->raised.store(guest);
     std::atomic_thread_fence(std::memory_order_seq_cst);
