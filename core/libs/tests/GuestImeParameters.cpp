@@ -1,11 +1,22 @@
 #include "prx/libSceIme/include/Api.hpp"
 #include "SceTypes.hpp"
 #include <array>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <string>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 static_assert(sizeof(Param) == 96);
 static_assert(offsetof(Param, option) == 32);
@@ -102,6 +113,7 @@ static void CheckErrors() {
     uint32_t unwritableWidth = width;
     Require(sceImeGetPanelSize(&param, &unwritableWidth, reinterpret_cast<uint32_t*>(0x10)) == InvalidAddress,
             "unwritable height");
+    Require(unwritableWidth == width, "width changed on unwritable height");
     for (uint32_t type : {5u, 0xffffffffu}) {
         param.type = type;
         Require(sceImeGetPanelSize(&param, &width, &height) == InvalidType, "invalid type");
@@ -243,10 +255,105 @@ static void CheckTextInfo() {
     RequireNotImplemented([] { sceImeCheckRemoteEventParam(nullptr, 0); }, "sceImeCheckRemoteEventParam");
 }
 
+static void CheckPanelSizePartialWrites() {
+    constexpr int InvalidAddress = static_cast<int>(0x80bc0031u);
+    struct GuardedPair {
+        uint8_t* data = nullptr;
+        size_t page = 0;
+
+        GuardedPair() {
+#ifdef _WIN32
+            SYSTEM_INFO info{};
+            GetSystemInfo(&info);
+            page = info.dwPageSize;
+            data = static_cast<uint8_t*>(VirtualAlloc(nullptr, page * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+            Require(data != nullptr, "VirtualAlloc failed");
+            DWORD previous = 0;
+            Require(VirtualProtect(data + page, page, PAGE_NOACCESS, &previous) != 0, "VirtualProtect guard failed");
+#else
+            const long pageSize = sysconf(_SC_PAGESIZE);
+            Require(pageSize > 0, "sysconf page size failed");
+            page = static_cast<size_t>(pageSize);
+            void* mapping = mmap(nullptr, page * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            Require(mapping != MAP_FAILED, "mmap failed");
+            data = static_cast<uint8_t*>(mapping);
+            Require(mprotect(data + page, page, PROT_NONE) == 0, "mprotect guard failed");
+#endif
+        }
+
+        ~GuardedPair() {
+#ifdef _WIN32
+            if (data) VirtualFree(data, 0, MEM_RELEASE);
+#else
+            if (data) munmap(data, page * 2);
+#endif
+        }
+
+        void SetFirstPageReadOnly(bool readOnly) const {
+#ifdef _WIN32
+            DWORD previous = 0;
+            Require(VirtualProtect(data, page, readOnly ? PAGE_READONLY : PAGE_READWRITE, &previous) != 0,
+                    "VirtualProtect page mode failed");
+#else
+            Require(mprotect(data, page, readOnly ? PROT_READ : (PROT_READ | PROT_WRITE)) == 0,
+                    "mprotect page mode failed");
+#endif
+        }
+
+        uint8_t* Guard() const { return data + page; }
+    };
+
+    GuardedPair pair;
+    Param param{};
+    constexpr uint32_t SentinelWidth = 0x12345678u;
+    constexpr uint32_t SentinelHeight = 0x87654321u;
+
+    uint8_t* const straddlingBytes = pair.Guard() - 2;
+    auto* const straddling = reinterpret_cast<uint32_t*>(straddlingBytes);
+    std::array<uint8_t, 2> savedPrefix{0xa5u, 0x5au};
+
+    uint32_t width = SentinelWidth;
+    std::memcpy(straddlingBytes, savedPrefix.data(), savedPrefix.size());
+    errno = 71;
+    Require(sceImeGetPanelSize(&param, &width, straddling) == InvalidAddress, "straddling height must fail");
+    Require(errno == 71, "straddling height must preserve errno");
+    Require(width == SentinelWidth, "width changed on straddling height");
+    Require(std::memcmp(straddlingBytes, savedPrefix.data(), savedPrefix.size()) == 0,
+            "straddling height prefix was modified");
+
+    uint32_t height = SentinelHeight;
+    std::memcpy(straddlingBytes, savedPrefix.data(), savedPrefix.size());
+    errno = 71;
+    Require(sceImeGetPanelSize(&param, straddling, &height) == InvalidAddress, "straddling width must fail");
+    Require(errno == 71, "straddling width must preserve errno");
+    Require(height == SentinelHeight, "height changed on straddling width");
+    Require(std::memcmp(straddlingBytes, savedPrefix.data(), savedPrefix.size()) == 0,
+            "straddling width prefix was modified");
+
+    auto* const readOnlyWord = reinterpret_cast<uint32_t*>(pair.data);
+    *readOnlyWord = 0xdeadbeefu;
+    pair.SetFirstPageReadOnly(true);
+
+    width = SentinelWidth;
+    errno = 71;
+    Require(sceImeGetPanelSize(&param, &width, readOnlyWord) == InvalidAddress, "read-only height must fail");
+    Require(errno == 71, "read-only height must preserve errno");
+    Require(width == SentinelWidth, "width changed on read-only height");
+
+    height = SentinelHeight;
+    errno = 71;
+    Require(sceImeGetPanelSize(&param, readOnlyWord, &height) == InvalidAddress, "read-only width must fail");
+    Require(errno == 71, "read-only width must preserve errno");
+    Require(height == SentinelHeight, "height changed on read-only width");
+
+    pair.SetFirstPageReadOnly(false);
+}
+
 int main() {
     CheckInitialization();
     CheckPanelSizes();
     CheckErrors();
+    CheckPanelSizePartialWrites();
     CheckClosedPanel();
     CheckOpenPanel();
     CheckKeyboardResourceIds();

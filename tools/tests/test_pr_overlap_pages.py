@@ -71,6 +71,14 @@ class PaginationTests(unittest.TestCase):
         self.assertEqual(set(self.open_prs(served)), set(range(1, 43)))
         self.assertEqual(served.requested, [1])
 
+    def test_null_authors_are_retained_without_inventing_an_identity(self):
+        output = response([1, 2]).replace('"user": {"login": "author1"}', '"user": null')
+        with patch.object(pr_overlap, "REPO", "owner/project", create=True), \
+                patch.object(pr_overlap, "gh", return_value=output), patch.object(pr_overlap, "progress"):
+            found = pr_overlap.open_prs("main")
+        self.assertIsNone(found[1]["author"])
+        self.assertEqual(found[2]["author"], "author2")
+
     def test_next_links_without_a_last_link_are_followed_even_on_short_pages(self):
         pages = {1: range(1, 3), 2: range(3, 5), 3: range(5, 6)}
         served = ServedPages(pages, last=None)

@@ -75,7 +75,9 @@ static int registerVideoOutEvent(int handle, KernelEqueue eq, int16_t eventKind,
         ) & 0xfffu;
         const uint64_t payload = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(data));
         const uint64_t newData = tsc | (counter << 12u) | ((payload & 0x0000ffffffffffffULL) << 16u);
-        e->event.fflags = e->event.fflags < 0xfu ? e->event.fflags + 1u : e->event.fflags;
+        if ((static_cast<std::uint64_t>(e->event.ident) >> 48u) != VIDEO_OUT_KERNEL_EVENT_FLIP) {
+            e->event.fflags = e->event.fflags < 0xfu ? e->event.fflags + 1u : e->event.fflags;
+        }
         e->event.data = static_cast<intptr_t>(newData);
         e->triggered = true;
     };

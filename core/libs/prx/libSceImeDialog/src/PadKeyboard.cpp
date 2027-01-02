@@ -504,17 +504,17 @@ StickPulse stickPulse(PadKeyboardState& state, double x, double y, const std::ar
 }
 
 bool delayWrap(PadKeyboardState& state, int stepRow, int stepColumn, bool repeatHint, bool wraps, double now) {
-    if (state.wrapHold && (state.wrapRow != stepRow || state.wrapColumn != stepColumn)) state.wrapHold = false;
-    if (!wraps) return false;
-    const bool sameDirection = state.wrapHold && state.wrapRow == stepRow && state.wrapColumn == stepColumn;
-    if (!repeatHint && !sameDirection) return false;
-    if (!sameDirection) {
-        state.wrapHold = true;
+    if (!wraps || !repeatHint) {
+        state.wrapHold = false;
+        return false;
+    }
+    if (!state.wrapHold || state.wrapRow != stepRow || state.wrapColumn != stepColumn) {
         state.wrapRow = stepRow;
         state.wrapColumn = stepColumn;
         state.wrapRelease = now + PadEdgeWrapHold;
     }
-    return now < state.wrapRelease;
+    state.wrapHold = now < state.wrapRelease;
+    return state.wrapHold;
 }
 
 void move(PadKeyboardState& state, int stepRow, int stepColumn, bool repeatHint, double now) {
@@ -770,29 +770,29 @@ PadKeyboardResult PadKeyboardStep(PadKeyboardState& state, const PadSample& samp
             }
         }
     }
+    const bool l1Down = down(PadButtonL1);
+    const bool l1Edge = pressed(PadButtonL1);
+    const bool l1Repeat = repeatButton(l1Down, l1Edge, time, state.l1).pressed;
+    const bool squareDown = down(PadButtonSquare);
+    const bool squareEdge = pressed(PadButtonSquare);
+    const bool squareRepeat = repeatButton(squareDown, squareEdge, time, state.square).pressed;
+    const bool r1Repeat = repeatButton(down(PadButtonR1), pressed(PadButtonR1), time, state.r1).pressed;
+    const bool l2Down = down(PadButtonL2);
+    const bool l2Edge = pressed(PadButtonL2);
+    const double l2Analog = std::max(static_cast<double>(sample.l2) / 255.0, l2Down ? 1.0 : 0.0);
+    if (!l2Down && l2Analog <= PadTriggerRelease) state.l2Armed = true;
+    bool l2Pressed = false;
+    if (state.l2Armed && l2Edge) {
+        state.l2Armed = false;
+        l2Pressed = true;
+    }
+    const bool triangleDown = down(PadButtonTriangle);
+    const bool triangleEdge = pressed(PadButtonTriangle);
+    PadRepeat triangle{(state.previous & PadButtonTriangle) != 0, state.triangleNext};
+    const bool trianglePressed = repeatButton(triangleDown, triangleEdge, time, triangle).pressed;
+    state.triangleNext = triangle.next;
     if (!activated) {
-        const bool l1Down = down(PadButtonL1);
-        const bool l1Edge = pressed(PadButtonL1);
-        const bool l1Repeat = repeatButton(l1Down, l1Edge, time, state.l1).pressed;
-        const bool squareDown = down(PadButtonSquare);
-        const bool squareEdge = pressed(PadButtonSquare);
-        const bool squareRepeat = repeatButton(squareDown, squareEdge, time, state.square).pressed;
-        const bool r1Repeat = repeatButton(down(PadButtonR1), pressed(PadButtonR1), time, state.r1).pressed;
         const bool clearAll = (l1Down && squareEdge) || (squareDown && l1Edge);
-        const bool l2Down = down(PadButtonL2);
-        const bool l2Edge = pressed(PadButtonL2);
-        const double l2Analog = std::max(static_cast<double>(sample.l2) / 255.0, l2Down ? 1.0 : 0.0);
-        if (!l2Down && l2Analog <= PadTriggerRelease) state.l2Armed = true;
-        bool l2Pressed = false;
-        if (state.l2Armed && l2Edge) {
-            state.l2Armed = false;
-            l2Pressed = true;
-        }
-        const bool triangleDown = down(PadButtonTriangle);
-        const bool triangleEdge = pressed(PadButtonTriangle);
-        PadRepeat triangle{(state.previous & PadButtonTriangle) != 0, state.triangleNext};
-        const bool trianglePressed = repeatButton(triangleDown, triangleEdge, time, triangle).pressed;
-        state.triangleNext = triangle.next;
         const bool space = trianglePressed && !l2Down;
         const bool symbols = (l2Down && triangleEdge) || (triangleDown && l2Pressed);
         if (symbols) {

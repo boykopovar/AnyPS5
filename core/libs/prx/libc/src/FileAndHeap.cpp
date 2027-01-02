@@ -27,6 +27,7 @@
 #include <io.h>
 #include <windows.h>
 #include "prx/libc/include/WindowsDescriptor.hpp"
+#include "prx/libc/include/WindowsHeldFile.hpp"
 #include "prx/libc/include/WindowsVerbatimPath.hpp"
 #else
 #include <fcntl.h>
@@ -37,6 +38,8 @@
 #include "prx/libc/include/FileStream.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#include "prx/libc/include/GuestWriteWatch.hpp"
 #include "prx/libc/include/FilesystemError.hpp"
 #include "prx/libc/include/HostErrno.hpp"
 #include "prx/libc/include/AppArchive.hpp"
@@ -79,9 +82,20 @@ static std::optional<GuestFileMode> ParseFileMode(std::string_view mode) {
 }
 
 #ifdef _WIN32
+static const std::filesystem::path NullDevicePath = "NUL";
+#else
+static const std::filesystem::path NullDevicePath = "/dev/null";
+#endif
+
+static bool IsNullDevicePath(std::string_view path) {
+    return path == "/dev/null";
+}
+
+#ifdef _WIN32
 static constexpr DWORD AppendOnlyAccess = FILE_GENERIC_WRITE & ~FILE_WRITE_DATA;
 
 static std::optional<std::wstring> HostOpenName(const std::filesystem::path& path) {
+    if (path == NullDevicePath) return path.native();
     std::error_code pathError;
     const auto resolved = NativeVerbatimPath_nid_no_patch(path, pathError);
     if (pathError) { errno = pathError.default_error_condition().value(); return std::nullopt; }
@@ -97,11 +111,14 @@ static int OpenNativeDescriptor(const std::filesystem::path& path, const std::st
     const DWORD desired = update ? GENERIC_READ | writes : access == 'r' ? GENERIC_READ : writes;
     const DWORD disposition = access == 'r' ? OPEN_EXISTING
         : nativeMode.find('x') != std::string::npos ? CREATE_NEW : access == 'w' ? CREATE_ALWAYS : OPEN_ALWAYS;
+    if (disposition == CREATE_NEW && path == NullDevicePath) { errno = EEXIST; return -1; }
     SECURITY_ATTRIBUTES security{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
     const auto filename = HostOpenName(path);
     if (!filename) return -1;
-    const auto handle = CreateFileW(filename->c_str(), desired, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, &security,
-        disposition, FILE_ATTRIBUTE_NORMAL, nullptr);
+    const auto handle = File::RetryWhileHeld([&] {
+        return CreateFileW(filename->c_str(), desired, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, &security,
+            disposition, FILE_ATTRIBUTE_NORMAL, nullptr);
+    }, [](HANDLE opened) { return opened == INVALID_HANDLE_VALUE && GetLastError() == ERROR_SHARING_VIOLATION; });
     if (handle == INVALID_HANDLE_VALUE) {
         errno = WindowsOpenError_nid_no_patch(GetLastError());
         return -1;
@@ -480,12 +497,6 @@ static bool IsRandomDevicePath(std::string_view path) {
     return path == "/dev/random" || path == "/dev/urandom";
 }
 
-#ifdef _WIN32
-static const std::filesystem::path NullDevicePath = "NUL";
-#else
-static const std::filesystem::path NullDevicePath = "/dev/null";
-#endif
-
 static std::FILE* OpenNullDevice() {
     return std::fopen(NullDevicePath.string().c_str(), "rb");
 }
@@ -542,6 +553,16 @@ void ForgetDirectoryStream_nid_no_patch(int descriptor) {
 void DuplicateDirectoryStream_nid_no_patch(int from, int to) {
     if (!g_duplicateDirectoryDescriptor) throw std::runtime_error("DuplicateDirectoryStream: libkernel has not registered its directory descriptors");
     g_duplicateDirectoryDescriptor(from, to);
+}
+
+static bool (*g_isPipe)(int) = nullptr;
+
+void LibcRegisterPipes_nid_no_patch(bool (*isPipe)(int)) {
+    g_isPipe = isPipe;
+}
+
+bool IsGuestPipe_nid_no_patch(int descriptor) {
+    return g_isPipe && g_isPipe(descriptor);
 }
 
 static int OpenDirectoryDescriptor(const std::filesystem::path& path, const std::string& = {}) {
@@ -612,6 +633,46 @@ struct ReopenCleanup {
 
 }
 
+static int ArchivedOpenError(const std::filesystem::path& path, const GuestFileMode& parsed) {
+    if (AppArchiveOnly_nid_no_patch(path)) return parsed.exclusive ? 17 : parsed.writes ? 30 : 0;
+    return parsed.native.front() == 'r' ? 0 : AppArchiveCreateError_nid_no_patch(path);
+}
+
+#ifdef _WIN32
+static int OpenArchivedDescriptor(const std::filesystem::path& path, const std::string&) {
+    AppArchiveNode node{};
+    if (!AppArchiveLookup_nid_no_patch(path, &node)) throw std::logic_error("freopen: " + path.string() + " left app0.zar while opening");
+    return AppArchiveMaterialize_nid_no_patch(node, 0, node.Size);
+}
+#endif
+
+static bool ReopenArchived(FileStream* stream, const std::filesystem::path& path) {
+    AppArchiveNode node{};
+    if (!AppArchiveLookup_nid_no_patch(path, &node)) throw std::logic_error("freopen: " + path.string() + " left app0.zar while opening");
+#ifdef _WIN32
+    if (!stream->Reopen(path, "rb", node.Directory ? OpenDirectoryDescriptor : OpenArchivedDescriptor, node.Directory)) return false;
+    const int attached = ::_fileno(stream->GetHandle());
+#else
+    if (!stream->Reopen(NullDevicePath, "r", OpenNullDeviceForReopen)) return false;
+    const int attached = ::fileno(stream->GetHandle());
+    if (!node.Directory) {
+        const int source = AppArchiveMaterialize_nid_no_patch(node, 0, node.Size);
+        const int moved = source < 0 ? -1 : ::dup2(source, attached);
+        const int error = errno;
+        if (source >= 0) ::close(source);
+        if (moved < 0) {
+            static_cast<void>(stream->CloseNativeUnderGate_nid_no_patch());
+            errno = error;
+            return false;
+        }
+    }
+#endif
+    if (node.Directory) stream->MarkArchivedDirectory();
+    else AppArchiveAttachMaterialized_nid_no_patch(attached, node);
+    SynchronizeFileStreamAliases_nid_no_patch(stream, stream->RawHandle_nid_no_patch());
+    return true;
+}
+
 FileStream* APS5_VABI freopen_nid_postfix(const char* filename, const char* mode, FileStream* stream) {
     if (!stream || !mode) { errno = 22; return nullptr; }
     auto lease = AcquireFileStreamLease_nid_no_patch(stream, true);
@@ -645,13 +706,21 @@ FileStream* APS5_VABI freopen_nid_postfix(const char* filename, const char* mode
             return stream;
         }
         std::filesystem::path path;
-        if (const int error = *filename ? ResolvePathError_nid_no_patch(filename, path) : 2) {
+        const bool nullDevice = IsNullDevicePath(filename);
+        int openError = 0;
+        if (nullDevice) path = NullDevicePath;
+        else {
+            openError = *filename ? ResolvePathError_nid_no_patch(filename, path, false, true) : 2;
+            if (!openError) openError = ArchivedOpenError(path, *parsed);
+        }
+        if (openError) {
             if (stream->IsHostStandard()) stream->Detach();
             else if (stream->IsOpen()) static_cast<void>(stream->CloseNativeUnderGate_nid_no_patch());
             RetireFileStream_nid_no_patch(stream);
-            errno = error;
+            errno = openError;
             return nullptr;
         }
+        const bool archived = !nullDevice && AppArchiveOnly_nid_no_patch(path);
         const auto reservation = ReserveFileStreamReopen_nid_no_patch(stream);
         if (!reservation) { errno = 9; return nullptr; }
         ReopenCleanup cleanup(stream, *reservation);
@@ -660,13 +729,14 @@ FileStream* APS5_VABI freopen_nid_postfix(const char* filename, const char* mode
             std::error_code status;
             return std::filesystem::is_directory(path, status);
         }();
-        bool reopened = stream->Reopen(path, parsed->native.c_str(), directory ? OpenDirectoryDescriptor : OpenNativeDescriptor, directory);
+        bool reopened = archived ? ReopenArchived(stream, path)
+            : stream->Reopen(path, parsed->native.c_str(), directory ? OpenDirectoryDescriptor : OpenNativeDescriptor, directory);
         if (reopened && directory) {
             stream->MarkDirectory();
             SynchronizeFileStreamAliases_nid_no_patch(stream, stream->RawHandle_nid_no_patch());
         }
 #else
-        bool reopened = stream->Reopen(path, parsed->native.c_str(), OpenNative);
+        bool reopened = archived ? ReopenArchived(stream, path) : stream->Reopen(path, parsed->native.c_str(), OpenNative);
 #endif
         cleanup.armed = reopened;
         int captured = 0;
@@ -679,7 +749,7 @@ FileStream* APS5_VABI freopen_nid_postfix(const char* filename, const char* mode
 #endif
         if (reopened) {
             if (parsed->append) static_cast<void>(std::fseek(stream->GetHandle(), 0, SEEK_END));
-            if (!path.empty() && parsed->writes) RecordWrittenPath_nid_no_patch(path);
+            if (!path.empty() && parsed->writes && !nullDevice) RecordWrittenPath_nid_no_patch(path);
             PublishFileStreamReopen_nid_no_patch(stream, *reservation);
             cleanup.committed = true;
             return stream;
@@ -753,9 +823,13 @@ static std::optional<FileStream*> OpenArchivedStream(const std::filesystem::path
     return stream.release();
 }
 
-FileStream* APS5_VABI fopen_nid_postfix(const char* filename, const char* mode) {
-    if (!mode) throw std::runtime_error(std::string(__func__) + ": " + FOPEN_MSG_NULL_ARG);
+FileStream* APS5_VABI fopen_nid_no_patch(const char* filename, const char* mode) {
+    if (!mode) GuestFault_nid_no_patch("fopen_nid_postfix");
     [[maybe_unused]] const int callerErrno = errno;
+    char first = 0;
+    const bool readable = GuestCopyIn_nid_no_patch(&first, mode, sizeof(first));
+    errno = callerErrno;
+    if (!readable) GuestFault_nid_no_patch("fopen_nid_postfix");
     std::string modeText;
     if (const int error = CopyGuestMode_nid_no_patch(mode, modeText)) { errno = error; return nullptr; }
     const auto parsed = ParseFileMode(modeText);
@@ -771,7 +845,7 @@ FileStream* APS5_VABI fopen_nid_postfix(const char* filename, const char* mode) 
     }
     filename = guestName.c_str();
     if (IsRandomDevicePath(filename)) {
-        if (parsed->writes) throw std::runtime_error(std::string(__func__) + ": writing to " + filename + " is not implemented");
+        if (parsed->writes) throw std::runtime_error(std::string("fopen_nid_postfix") + ": writing to " + filename + " is not implemented");
         std::unique_ptr<std::FILE, int (*)(std::FILE*)> device(OpenNullDevice(), std::fclose);
         if (!device) return nullptr;
         auto preallocatedGate = std::make_shared<FileStreamGate>();
@@ -782,9 +856,11 @@ FileStream* APS5_VABI fopen_nid_postfix(const char* filename, const char* mode) 
         return stream.release();
     }
     std::filesystem::path fpath;
-    if (const int error = *filename ? ResolvePathError_nid_no_patch(filename, fpath, false, true) : 2) { errno = error; return nullptr; }
+    const bool nullDevice = IsNullDevicePath(filename);
+    if (nullDevice) fpath = NullDevicePath;
+    else if (const int error = *filename ? ResolvePathError_nid_no_patch(filename, fpath, false, true) : 2) { errno = error; return nullptr; }
     if (const auto archived = OpenArchivedStream(fpath, *parsed)) return *archived;
-    if (parsed->native.front() != 'r')
+    if (parsed->native.front() != 'r' && !nullDevice)
         if (const int error = AppArchiveCreateError_nid_no_patch(fpath)) { errno = error; return nullptr; }
     std::unique_ptr<std::FILE, int (*)(std::FILE*)> handle(OpenNative(fpath, parsed->native), std::fclose);
     if (!handle) {
@@ -803,7 +879,7 @@ FileStream* APS5_VABI fopen_nid_postfix(const char* filename, const char* mode) 
     }
     // APS5_LOG_OUT("success: \"%s\"", abs_path.c_str());
     if (parsed->append) static_cast<void>(std::fseek(handle.get(), 0, SEEK_END));
-    if (parsed->writes) RecordWrittenPath_nid_no_patch(fpath);
+    if (parsed->writes && !nullDevice) RecordWrittenPath_nid_no_patch(fpath);
     auto preallocatedGate = std::make_shared<FileStreamGate>();
     auto stream = std::make_unique<FileStream>(handle.get(), true, FileStream::Registration::Deferred);
     stream->Register_nid_no_patch(std::move(preallocatedGate));
@@ -811,7 +887,12 @@ FileStream* APS5_VABI fopen_nid_postfix(const char* filename, const char* mode) 
     return stream.release();
 }
 
-int APS5_VABI fopen_s_nid_postfix(FileStream** result, const char* filename, const char* mode) {
+
+FileStream* APS5_VABI fopen_nid_postfix(const char* filename, const char* mode) {
+    return fopen_nid_no_patch(filename, mode);
+}
+
+int APS5_VABI fopen_s_nid_no_patch(FileStream** result, const char* filename, const char* mode) {
     constexpr int GuestEinval = 22;
     FileStream* nullStream = nullptr;
     const int savedErrno = errno;
@@ -838,6 +919,11 @@ int APS5_VABI fopen_s_nid_postfix(FileStream** result, const char* filename, con
     }
     errno = openErrno;
     return 0;
+}
+
+
+int APS5_VABI fopen_s_nid_postfix(FileStream** result, const char* filename, const char* mode) {
+    return fopen_s_nid_no_patch(result, filename, mode);
 }
 
 int APS5_VABI freopen_s_nid_postfix(FileStream** result, const char* filename, const char* mode, FileStream* stream) {
@@ -954,6 +1040,11 @@ void UnpinFileStream_nid_no_patch(FileStream* stream) {
     if (destroy) delete stream;
 }
 
+extern "C" bool FileStreamIsClosed_nid_no_patch(FileStream* stream) {
+    const FileStreamOperation_nid_no_patch operation(stream);
+    return operation.Valid() && !operation.Open();
+}
+
 void RetireFileStream_nid_no_patch(FileStream* stream) {
     if (!stream) return;
     std::lock_guard<std::recursive_mutex> lock(FileStreamRegistryMutex_nid_no_patch());
@@ -1049,6 +1140,7 @@ void SynchronizeFileStreamAliases_nid_no_patch(FileStream* source, std::FILE* me
         cur->randomDevice = source->randomDevice;
         cur->_orientation.store(source->_orientation.load(std::memory_order_relaxed), std::memory_order_relaxed);
         cur->directory = source->directory;
+        cur->archivedDirectory = source->archivedDirectory;
         cur->lowSurrogate = source->lowSurrogate;
         cur->pushedBack = source->pushedBack;
         cur->seekableCache = source->seekableCache;
@@ -1057,7 +1149,7 @@ void SynchronizeFileStreamAliases_nid_no_patch(FileStream* source, std::FILE* me
 
 extern "C" {
 
-int APS5_VABI fclose_nid_postfix(FileStream* stream) {
+int APS5_VABI fclose_nid_no_patch(FileStream* stream) {
     if (!stream) { errno = 9; return -1; }
     auto lease = AcquireFileStreamLease_nid_no_patch(stream);
     if (!lease.Valid()) { errno = 9; return -1; }
@@ -1078,6 +1170,11 @@ int APS5_VABI fclose_nid_postfix(FileStream* stream) {
         RetireFileStream_nid_no_patch(stream);
     }
     return result;
+}
+
+
+int APS5_VABI fclose_nid_postfix(FileStream* stream) {
+    return fclose_nid_no_patch(stream);
 }
 
 void APS5_VABI fcloseall_nid_postfix() {
@@ -1318,34 +1415,329 @@ static std::size_t TransferStream(FileStream* stream, std::FILE* native, std::si
     return done;
 }
 }
+
+static std::size_t ReadInParts(char* buffer, std::size_t bytes, std::size_t largest, std::FILE* native) {
+    std::size_t done = 0;
+    while (done < bytes) {
+        const auto part = std::min(bytes - done, largest);
+        const auto taken = std::fread(buffer + done, 1, part, native);
+        done += taken;
+        if (taken < part) break;
+    }
+    return done;
+}
 #endif
 
-size_t APS5_VABI fread_nid_postfix(void* buffer, size_t size, size_t count, FileStream* stream) {
+static std::size_t ReadThroughHostBuffer(char* buffer, std::size_t bytes, FileStream* stream, std::FILE* native, int previousError, char* scratch, std::size_t scratchBytes) {
+    std::size_t total = 0;
+    while (total < bytes) {
+        std::size_t chunk = std::min(scratchBytes, bytes - total);
+#ifdef _WIN32
+        chunk = std::min(chunk, stream->LargestRead(bytes));
+#endif
+        if (chunk == 0) break;
+        const auto got = std::fread(scratch, 1, chunk, native);
+        if (got != 0) {
+            bool copied = false;
+#ifdef _WIN32
+            GuestArena::RetryWhileReplaced([&] {
+                copied = GuestCopyOut_nid_no_patch(buffer + total, scratch, got);
+                return !copied;
+            });
+#else
+            copied = GuestCopyOut_nid_no_patch(buffer + total, scratch, got);
+#endif
+            if (!copied) {
+                errno = previousError;
+                GuestFault_nid_no_patch("fread_nid_postfix");
+            }
+            total += got;
+        }
+        if (got < chunk) break;
+    }
+    return total;
+}
+
+#ifdef _WIN32
+static std::optional<std::int64_t> RegularFileSize(std::FILE* native);
+
+static bool ResolveReadTrapsForHostTransfer(const void* pointer, std::size_t bytes) {
+    constexpr std::uintptr_t PageBytes = 0x1000;
+    const auto start = reinterpret_cast<std::uintptr_t>(pointer);
+    const auto last = start + bytes;
+    bool resolved = false;
+    for (auto page = start & ~(PageBytes - 1); page < last; page += PageBytes) {
+        if (GuestReadable_nid_no_patch(reinterpret_cast<const void*>(page), 1)) continue;
+        if (!GuestWriteWatch::GuestWriteWatchHandleFault_nid_postfix(page, false) &&
+            !GuestArena::GuestArenaHandleRead_nid_postfix(page)) return false;
+        if (!GuestReadable_nid_no_patch(reinterpret_cast<const void*>(page), 1)) return false;
+        resolved = true;
+    }
+    return resolved;
+}
+
+extern "C" bool ReadableForHostTransfer_nid_no_patch(const void* pointer, std::size_t bytes) {
+    const int savedErrno = errno;
+    auto replacements = GuestArena::GuestArenaReplacements_nid_no_patch();
+    GuestArena::GuestArenaPrepareHostRead_nid_no_patch(pointer, bytes);
+    for (;;) {
+        if (GuestReadable_nid_no_patch(pointer, bytes)) { errno = savedErrno; return true; }
+        if (ResolveReadTrapsForHostTransfer(pointer, bytes) && GuestReadable_nid_no_patch(pointer, bytes)) {
+            errno = savedErrno;
+            return true;
+        }
+        if (!GuestArena::GuestArenaReplacedSince_nid_no_patch(replacements)) { errno = savedErrno; return false; }
+        replacements = GuestArena::GuestArenaReplacements_nid_no_patch();
+        GuestArena::GuestArenaPrepareHostRead_nid_no_patch(pointer, bytes);
+    }
+}
+
+static bool WritableForHostTransfer(void* pointer, std::size_t bytes) {
+    const int savedErrno = errno;
+    for (;;) {
+        const auto replacements = GuestArena::GuestArenaReplacements_nid_no_patch();
+        if (GuestWritable_nid_no_patch(pointer, bytes)) { errno = savedErrno; return true; }
+        if (!GuestArena::GuestArenaReplacedSince_nid_no_patch(replacements)) { errno = savedErrno; return false; }
+    }
+}
+
+static std::optional<bool> TextModeStream(std::FILE* native) {
+    const int savedErrno = errno;
+    const int descriptor = ::_fileno(native);
+    if (descriptor < 0) { errno = EBADF; return std::nullopt; }
+    errno = 0;
+    const int duplicate = ::_dup(descriptor);
+    const int duplicateError = errno;
+    if (duplicate < 0) { errno = duplicateError != 0 ? GuestErrnoFromHost_nid_no_patch(duplicateError) : EIO; return std::nullopt; }
+    errno = 0;
+    const int previous = ::_setmode(duplicate, _O_BINARY);
+    const int modeError = errno;
+    ::_close(duplicate);
+    if (previous == -1) { errno = modeError != 0 ? GuestErrnoFromHost_nid_no_patch(modeError) : EIO; return std::nullopt; }
+    errno = savedErrno;
+    return previous == _O_TEXT;
+}
+
+static std::optional<std::size_t> TextModeDeliverable(std::FILE* native, std::size_t request) {
+    const int savedErrno = errno;
+    NativeStreamLock lock(native);
+    auto* const state = reinterpret_cast<UcrtStreamState*>(native);
+    const long flags = std::atomic_ref<long>(state->flags).load();
+    if ((flags & 0x0002) != 0) { errno = EIO; return std::nullopt; }
+    std::size_t produced = 0;
+    if (state->count > 0) produced = std::min(request, static_cast<std::size_t>(state->count));
+    if (produced >= request || (flags & 0x0008) != 0) { errno = savedErrno; return produced; }
+    const int descriptor = ::_fileno(native);
+    if (descriptor < 0) { errno = EBADF; return std::nullopt; }
+    const auto handle = reinterpret_cast<HANDLE>(::_get_osfhandle(descriptor));
+    if (handle == INVALID_HANDLE_VALUE) { errno = EBADF; return std::nullopt; }
+    LARGE_INTEGER zero{};
+    LARGE_INTEGER position{};
+    if (!::SetFilePointerEx(handle, zero, &position, FILE_CURRENT)) { errno = EIO; return std::nullopt; }
+    const auto scan = ::ReOpenFile(handle, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_FLAG_SEQUENTIAL_SCAN);
+    if (scan == INVALID_HANDLE_VALUE) { errno = WindowsOpenError_nid_no_patch(::GetLastError()); return std::nullopt; }
+    if (!::SetFilePointerEx(scan, position, nullptr, FILE_BEGIN)) {
+        ::CloseHandle(scan);
+        errno = EIO;
+        return std::nullopt;
+    }
+    unsigned char raw[4096];
+    bool ok = true;
+    bool stopped = false;
+    bool pendingCR = false;
+    while (produced < request && !stopped) {
+        DWORD got = 0;
+        if (!::ReadFile(scan, raw, sizeof(raw), &got, nullptr)) { ok = false; break; }
+        if (got == 0) break;
+        for (DWORD index = 0; index < got && produced < request; ++index) {
+            const unsigned char byte = raw[index];
+            if (pendingCR) {
+                pendingCR = false;
+                if (byte == '\n') { ++produced; continue; }
+                ++produced;
+                if (produced >= request) break;
+            }
+            if (byte == '\r') pendingCR = true;
+            else if (byte == 0x1A) { stopped = true; break; }
+            else ++produced;
+        }
+    }
+    ::CloseHandle(scan);
+    if (!ok) { errno = EIO; return std::nullopt; }
+    if (pendingCR && produced < request) ++produced;
+    errno = savedErrno;
+    return produced;
+}
+
+static std::size_t BufferedInputBytes(std::FILE* native) {
+    const int savedErrno = errno;
+    NativeStreamLock lock(native);
+    auto* const state = reinterpret_cast<UcrtStreamState*>(native);
+    const long flags = std::atomic_ref<long>(state->flags).load();
+    const auto count = (flags & 0x0002) == 0 && state->count > 0 ? static_cast<std::size_t>(state->count) : std::size_t{0};
+    errno = savedErrno;
+    return count;
+}
+
+enum class StreamEndState { More, End, Unknown };
+
+static StreamEndState EndOfStreamState(FileStream* stream, std::FILE* native, bool textMode) {
+    const int savedErrno = errno;
+    StreamEndState result = StreamEndState::Unknown;
+    if (textMode) {
+        const auto available = TextModeDeliverable(native, 1);
+        if (available) {
+            result = *available == 0 ? StreamEndState::End : StreamEndState::More;
+        } else if (errno == 0) {
+            errno = EIO;
+        }
+    } else {
+        const auto fileSize = RegularFileSize(native);
+        const auto position = stream->TellSeekable();
+        if (fileSize && position >= 0) {
+            const auto buffered = BufferedInputBytes(native);
+            const auto bufferedEnd = position + static_cast<std::int64_t>(buffered);
+            const auto fromDisk = *fileSize > bufferedEnd ? *fileSize - bufferedEnd : std::int64_t{0};
+            result = buffered + static_cast<std::size_t>(fromDisk) == 0 ? StreamEndState::End : StreamEndState::More;
+        } else {
+            errno = EIO;
+        }
+    }
+    if (result != StreamEndState::Unknown) errno = savedErrno;
+    return result;
+}
+
+static void MarkEndOfFile(std::FILE* native) {
+    const int savedErrno = errno;
+    NativeStreamLock lock(native);
+    auto* const state = reinterpret_cast<UcrtStreamState*>(native);
+    std::atomic_ref<long>(state->flags).fetch_or(0x0008);
+    errno = savedErrno;
+}
+#endif
+
+size_t APS5_VABI fread_nid_no_patch(void* buffer, size_t size, size_t count, FileStream* stream) {
     if (size == 0 || count == 0) return 0;
     if (count > std::numeric_limits<std::size_t>::max() / size) { errno = EINVAL; return 0; }
+    if (!stream) GuestFault_nid_no_patch("fread_nid_postfix");
     const FileStreamOperation_nid_no_patch operation(stream);
-    if (stream && !operation.Open()) { errno = 9; return 0; }
+    if (!operation.Open()) { errno = 9; return 0; }
     auto* handle = GetStreamHandle(stream);
     stream->Orientation(-1);
-    if (!buffer) throw std::runtime_error("fread: null buffer");
+    if (!buffer) GuestFault_nid_no_patch("fread_nid_postfix");
     const auto bytes = size * count;
     if (bytes > std::numeric_limits<std::uintptr_t>::max() - reinterpret_cast<std::uintptr_t>(buffer)) throw std::overflow_error("fread: buffer address overflow");
-    const GuestArena::HostWrite destination(buffer, bytes);
-    if (!destination.Open()) throw std::runtime_error("fread: buffer is not writable");
+#ifdef _WIN32
+    const bool wholeWritable = WritableForHostTransfer(buffer, bytes);
+#else
+    const bool wholeWritable = true;
+#endif
     if (stream->IsRandomDevice()) {
+        const GuestArena::HostWrite destination(buffer, bytes);
+#ifdef _WIN32
+        if (!destination.Open() || !WritableForHostTransfer(buffer, bytes)) GuestFault_nid_no_patch("fread_nid_postfix");
+#else
+        if (!destination.Open()) GuestFault_nid_no_patch("fread_nid_postfix");
+#endif
         HostEntropy_nid_no_patch(buffer, bytes);
         stream->SyncStatus();
         return count;
     }
     const int previousError = errno;
-    errno = 0;
-    if (!stream->SwitchToReading()) { errno = errno != 0 ? GuestErrnoFromHost_nid_no_patch(errno) : previousError; return 0; }
+    std::size_t deliverable = bytes;
 #ifdef _WIN32
-    const auto result = TransferStream(stream, handle, bytes, [&](std::size_t done) {
-        return std::fread(static_cast<char*>(buffer) + done, 1, bytes - done, handle);
-    }) / size;
+    bool textModeStream = false;
+    int postReadError = 0;
+    if (!wholeWritable && !WritableForHostTransfer(buffer, 1)) {
+        errno = previousError;
+        GuestFault_nid_no_patch("fread_nid_postfix");
+    }
+    if (!wholeWritable) {
+        const auto fileSize = RegularFileSize(handle);
+        if (!fileSize) {
+            errno = previousError;
+            GuestFault_nid_no_patch("fread_nid_postfix");
+        }
+        const auto textMode = TextModeStream(handle);
+        if (!textMode) {
+            return 0;
+        }
+        textModeStream = *textMode;
+        if (textModeStream) {
+            const auto available = TextModeDeliverable(handle, bytes);
+            if (!available) {
+                return 0;
+            }
+            deliverable = *available;
+        } else {
+            const auto position = stream->TellSeekable();
+            if (position < 0) {
+                errno = previousError;
+                GuestFault_nid_no_patch("fread_nid_postfix");
+            }
+            const auto buffered = BufferedInputBytes(handle);
+            const auto bufferedEnd = position + static_cast<std::int64_t>(buffered);
+            const auto fromDisk = *fileSize > bufferedEnd ? *fileSize - bufferedEnd : std::int64_t{0};
+            const auto remaining = buffered + static_cast<std::size_t>(fromDisk);
+            deliverable = std::min(bytes, remaining);
+        }
+        if (deliverable != 0 && !WritableForHostTransfer(buffer, deliverable)) {
+            errno = previousError;
+            GuestFault_nid_no_patch("fread_nid_postfix");
+        }
+    }
+#endif
+    std::vector<char> scratch;
+    const std::size_t fallbackLimit = deliverable == 0 ? 1 : deliverable;
+    if (!wholeWritable) {
+        try {
+            scratch.resize(std::min<std::size_t>(fallbackLimit, 0x10000));
+        } catch (const std::bad_alloc&) {
+            errno = ENOMEM;
+            return 0;
+        }
+    }
+    std::optional<GuestArena::HostWrite> destination;
+    if (wholeWritable) {
+        destination.emplace(buffer, bytes);
+        if (!destination->Open()) {
+            errno = previousError;
+            GuestFault_nid_no_patch("fread_nid_postfix");
+        }
+    }
+    errno = 0;
+    if (!stream->ReadyToRead()) { errno = errno != 0 ? GuestErrnoFromHost_nid_no_patch(errno) : previousError; return 0; }
+    std::size_t result;
+    if (wholeWritable) {
+#ifdef _WIN32
+        const auto largest = stream->LargestRead(bytes);
+        result = TransferStream(stream, handle, bytes, [&](std::size_t done) {
+            return ReadInParts(static_cast<char*>(buffer) + done, bytes - done, largest, handle);
+        }) / size;
 #else
-    const auto result = std::fread(buffer, size, count, handle);
+        result = std::fread(buffer, size, count, handle);
+#endif
+    } else {
+        const auto readBytes = ReadThroughHostBuffer(static_cast<char*>(buffer), fallbackLimit, stream, handle, previousError, scratch.data(), scratch.size());
+        result = readBytes / size;
+#ifdef _WIN32
+        if (fallbackLimit < bytes && readBytes == fallbackLimit) {
+            const int afterReadError = errno;
+            const auto endState = EndOfStreamState(stream, handle, textModeStream);
+            if (endState == StreamEndState::End) MarkEndOfFile(handle);
+            else if (endState == StreamEndState::Unknown) postReadError = errno != 0 ? errno : EIO;
+            errno = afterReadError;
+        }
+#endif
+    }
+#ifdef _WIN32
+    if (postReadError != 0) {
+        stream->SetError();
+        stream->SyncStatus();
+        errno = postReadError;
+        stream->KeepDirectoryReadError(result < count);
+        return result;
+    }
 #endif
     const int nativeError = errno;
     stream->SyncStatus();
@@ -1355,18 +1747,28 @@ size_t APS5_VABI fread_nid_postfix(void* buffer, size_t size, size_t count, File
     return result;
 }
 
-size_t APS5_VABI fwrite_nid_postfix(const void* buffer, size_t size, size_t count, FileStream* stream) {
+
+size_t APS5_VABI fread_nid_postfix(void* buffer, size_t size, size_t count, FileStream* stream) {
+    return fread_nid_no_patch(buffer, size, count, stream);
+}
+
+size_t APS5_VABI fwrite_nid_no_patch(const void* buffer, size_t size, size_t count, FileStream* stream) {
     if (size * count == 0) return 0;
+    if (!stream) GuestFault_nid_no_patch("fwrite_nid_postfix");
     const FileStreamOperation_nid_no_patch operation(stream);
-    if (stream && !operation.Open()) { errno = 9; return 0; }
+    if (!operation.Open()) { errno = 9; return 0; }
     auto* handle = GetStreamHandle(stream);
     stream->Orientation(-1);
-    if (!buffer) throw std::runtime_error("fwrite: null buffer");
+    if (!buffer) GuestFault_nid_no_patch("fwrite_nid_postfix");
     if (count > std::numeric_limits<std::size_t>::max() / size) return 0;
     const auto bytes = size * count;
     if (bytes > std::numeric_limits<std::uintptr_t>::max() - reinterpret_cast<std::uintptr_t>(buffer)) throw std::overflow_error("fwrite: buffer address overflow");
-    if (!stream->SwitchToWriting()) return 0;
+#ifdef _WIN32
+    if (!ReadableForHostTransfer_nid_no_patch(buffer, bytes)) GuestFault_nid_no_patch("fwrite_nid_postfix");
+#else
     GuestArena::GuestArenaPrepareHostRead_nid_no_patch(buffer, bytes);
+#endif
+    if (!stream->SwitchToWriting()) return 0;
     const int previousError = errno;
     errno = 0;
 #ifdef _WIN32
@@ -1381,6 +1783,11 @@ size_t APS5_VABI fwrite_nid_postfix(const void* buffer, size_t size, size_t coun
     stream->SyncStatus();
     errno = nativeError != 0 ? GuestErrnoFromHost_nid_no_patch(nativeError) : previousError;
     return result;
+}
+
+
+size_t APS5_VABI fwrite_nid_postfix(const void* buffer, size_t size, size_t count, FileStream* stream) {
+    return fwrite_nid_no_patch(buffer, size, count, stream);
 }
 
 static bool WritingStream(std::FILE* native) {
@@ -1443,16 +1850,32 @@ static bool ResolveSeekTarget(FileStream* stream, std::int64_t& offset, int& ori
     return true;
 }
 
+#ifdef _WIN32
+static int SeekPipe(FileStream* stream, std::FILE* native, std::int64_t offset, int origin) {
+    if (WritingStream(native)) {
+        _doserrno = 0;
+        if (fflush_nid_postfix(stream) != 0) {
+            if (_doserrno == ERROR_NO_DATA || _doserrno == ERROR_BROKEN_PIPE) errno = 32;
+            return -1;
+        }
+    }
+    if (origin != SEEK_CUR || offset != 0 || stream->HasUnreadInput()) { errno = 29; return -1; }
+    stream->ClearEndOfFile();
+    stream->SetLowSurrogate(0);
+    return 0;
+}
+#endif
+
 int APS5_VABI fseeko_nid_postfix(FileStream* stream, std::int64_t offset, int origin) {
     const FileStreamOperation_nid_no_patch operation(stream);
     if (stream && !operation.Open()) { errno = 9; return -1; }
     if (origin != SEEK_SET && origin != SEEK_CUR && origin != SEEK_END) { errno = 22; return -1; }
     if (origin == SEEK_SET && offset == -1) return -1;
+    const SeekLock lock(stream);
 #ifdef _WIN32
     auto* native = GetNativeStream(stream);
-    if (IsPipeStream(native)) { errno = 29; return -1; }
+    if (IsPipeStream(native)) return SeekPipe(stream, native, offset, origin);
 #endif
-    const SeekLock lock(stream);
     if (!ResolveSeekTarget(stream, offset, origin)) return -1;
 #ifdef _WIN32
     if (!WritingStream(native)) stream->DropPushbackBuffer();
@@ -1463,6 +1886,9 @@ int APS5_VABI fseeko_nid_postfix(FileStream* stream, std::int64_t offset, int or
 #endif
     const int nativeError = errno;
     stream->SyncStatus();
+#ifdef __GLIBC__
+    if (result == 0) stream->NotePositioned();
+#endif
     if (result) errno = GuestErrnoFromHost_nid_no_patch(nativeError);
     else stream->SetLowSurrogate(0);
     return result;
@@ -1483,13 +1909,23 @@ std::int64_t APS5_VABI ftello_nid_postfix(FileStream* stream) {
     return result;
 }
 
-int APS5_VABI fseek_nid_postfix(FileStream* stream, std::int64_t offset, int origin) {
+int APS5_VABI fseek_nid_no_patch(FileStream* stream, std::int64_t offset, int origin) {
     return fseeko_nid_postfix(stream, offset, origin);
 }
 
-std::int64_t APS5_VABI ftell_nid_postfix(FileStream* stream) { return ftello_nid_postfix(stream); }
 
-int APS5_VABI fgetpos_nid_postfix(FileStream* stream, std::int64_t* position) {
+int APS5_VABI fseek_nid_postfix(FileStream* stream, std::int64_t offset, int origin) {
+    return fseek_nid_no_patch(stream, offset, origin);
+}
+
+std::int64_t APS5_VABI ftell_nid_no_patch(FileStream* stream) { return ftello_nid_postfix(stream); }
+
+
+std::int64_t APS5_VABI ftell_nid_postfix(FileStream* stream) {
+    return ftell_nid_no_patch(stream);
+}
+
+int APS5_VABI fgetpos_nid_no_patch(FileStream* stream, std::int64_t* position) {
     if (!position) throw std::invalid_argument("fgetpos: null position");
     const int savedErrno = errno;
     std::int64_t current = 0;
@@ -1510,7 +1946,12 @@ int APS5_VABI fgetpos_nid_postfix(FileStream* stream, std::int64_t* position) {
     return 0;
 }
 
-int APS5_VABI fsetpos_nid_postfix(FileStream* stream, const std::int64_t* position) {
+
+int APS5_VABI fgetpos_nid_postfix(FileStream* stream, std::int64_t* position) {
+    return fgetpos_nid_no_patch(stream, position);
+}
+
+int APS5_VABI fsetpos_nid_no_patch(FileStream* stream, const std::int64_t* position) {
     if (!position) throw std::invalid_argument("fsetpos: null position");
     const int savedErrno = errno;
     std::int64_t target = 0;
@@ -1520,6 +1961,11 @@ int APS5_VABI fsetpos_nid_postfix(FileStream* stream, const std::int64_t* positi
     }
     errno = savedErrno;
     return fseeko_nid_postfix(stream, target, SEEK_SET);
+}
+
+
+int APS5_VABI fsetpos_nid_postfix(FileStream* stream, const std::int64_t* position) {
+    return fsetpos_nid_no_patch(stream, position);
 }
 
 extern "C" std::int64_t LibcFilePosition_nid_no_patch(FileStream* stream, std::int64_t* position) {
@@ -1671,20 +2117,35 @@ int APS5_VABI _malloc_fini_nid_postfix() {
     return 0;
 }
 
-size_t APS5_VABI malloc_usable_size_nid_postfix(void* pointer) {
+size_t APS5_VABI malloc_usable_size_nid_no_patch(void* pointer) {
     return ApplicationHeapUsableSize_nid_no_patch(pointer);
 }
 
-void* APS5_VABI malloc_nid_postfix(size_t size) {
+
+size_t APS5_VABI malloc_usable_size_nid_postfix(void* pointer) {
+    return malloc_usable_size_nid_no_patch(pointer);
+}
+
+void* APS5_VABI malloc_nid_no_patch(size_t size) {
     return heapAllocation(size, [size] { return ApplicationHeapAllocate_nid_no_patch(size); });
+}
+
+
+void* APS5_VABI malloc_nid_postfix(size_t size) {
+    return malloc_nid_no_patch(size);
 }
 
 void APS5_VABI __std_free_crt_nid_postfix(void* ptr) {
     free_nid_postfix(ptr);
 }
 
-void APS5_VABI free_nid_postfix(void* ptr) {
+void APS5_VABI free_nid_no_patch(void* ptr) {
     ApplicationHeapFree_nid_no_patch(ptr);
+}
+
+
+void APS5_VABI free_nid_postfix(void* ptr) {
+    free_nid_no_patch(ptr);
 }
 
 void APS5_VABI freezero_nid_postfix(void* ptr, size_t size) {
@@ -1694,8 +2155,13 @@ void APS5_VABI freezero_nid_postfix(void* ptr, size_t size) {
     free_nid_postfix(ptr);
 }
 
-void* APS5_VABI realloc_nid_postfix(void* ptr, size_t newSize) {
+void* APS5_VABI realloc_nid_no_patch(void* ptr, size_t newSize) {
     return heapAllocation(newSize, [ptr, newSize] { return ApplicationHeapReallocate_nid_no_patch(ptr, newSize); });
+}
+
+
+void* APS5_VABI realloc_nid_postfix(void* ptr, size_t newSize) {
+    return realloc_nid_no_patch(ptr, newSize);
 }
 
 void* APS5_VABI reallocf_nid_postfix(void* ptr, size_t newSize) {
@@ -1753,6 +2219,7 @@ static bool ZeroGuestBuffer(void* pointer, std::size_t bytes) {
  * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
  */
 void* APS5_VABI recallocarray_nid_postfix(void* ptr, size_t oldnmemb, size_t nmemb, size_t size) {
+    const int savedErrno = errno;
     if (size != 0 && nmemb > std::numeric_limits<size_t>::max() / size) {
         errno = 12;
         return nullptr;
@@ -1773,12 +2240,12 @@ void* APS5_VABI recallocarray_nid_postfix(void* ptr, size_t oldnmemb, size_t nme
         if (d < oldsize / 2 && d < 16384) {
             const auto address = reinterpret_cast<std::uintptr_t>(ptr);
             if (d != 0 && newsize > UINTPTR_MAX - address) {
-                errno = 14;
-                return nullptr;
+                errno = savedErrno;
+                GuestFault_nid_no_patch(__func__);
             }
             if (!ZeroGuestBuffer(reinterpret_cast<void*>(address + newsize), d)) {
-                errno = 14;
-                return nullptr;
+                errno = savedErrno;
+                GuestFault_nid_no_patch(__func__);
             }
             return ptr;
         }
@@ -1802,26 +2269,26 @@ void* APS5_VABI recallocarray_nid_postfix(void* ptr, size_t oldnmemb, size_t nme
     } allocation{newptr};
     if (newsize > oldsize) {
         if (oldsize != 0 && !CopyGuestRange(newptr, ptr, oldsize)) {
-            errno = 14;
-            return nullptr;
+            errno = savedErrno;
+            GuestFault_nid_no_patch(__func__);
         }
         std::memset(static_cast<char*>(newptr) + oldsize, 0, newsize - oldsize);
     } else {
         if (newsize != 0 && !CopyGuestRange(newptr, ptr, newsize)) {
-            errno = 14;
-            return nullptr;
+            errno = savedErrno;
+            GuestFault_nid_no_patch(__func__);
         }
     }
     if (!ZeroGuestBuffer(ptr, oldsize)) {
-        errno = 14;
-        return nullptr;
+        errno = savedErrno;
+        GuestFault_nid_no_patch(__func__);
     }
     allocation.pointer = nullptr;
     free_nid_postfix(ptr);
     return newptr;
 }
 
-void* APS5_VABI memalign_nid_postfix(size_t alignment, size_t size) {
+void* APS5_VABI memalign_nid_no_patch(size_t alignment, size_t size) {
     if (!ApplicationHeapDefault_nid_no_patch()) {
         if (!validAlignment(alignment)) {
             errno = 22;
@@ -1834,12 +2301,22 @@ void* APS5_VABI memalign_nid_postfix(size_t alignment, size_t size) {
     return defaultHeapAllocation(size, alignment, [rounded, size] { return ApplicationHeapAlign_nid_no_patch(rounded, size); });
 }
 
-void* APS5_VABI aligned_alloc_nid_postfix(size_t alignment, size_t size) {
+
+void* APS5_VABI memalign_nid_postfix(size_t alignment, size_t size) {
+    return memalign_nid_no_patch(alignment, size);
+}
+
+void* APS5_VABI aligned_alloc_nid_no_patch(size_t alignment, size_t size) {
     if (ApplicationHeapDefault_nid_no_patch() && !validAlignment(alignment)) return nullptr;
     return memalign_nid_postfix(alignment, size);
 }
 
-void* APS5_VABI reallocalign_nid_postfix(void* ptr, size_t size, size_t alignment) {
+
+void* APS5_VABI aligned_alloc_nid_postfix(size_t alignment, size_t size) {
+    return aligned_alloc_nid_no_patch(alignment, size);
+}
+
+void* APS5_VABI reallocalign_nid_no_patch(void* ptr, size_t size, size_t alignment) {
     if (!ApplicationHeapDefault_nid_no_patch()) {
         if (size != 0 && !validAlignment(alignment)) {
             errno = 22;
@@ -1852,18 +2329,28 @@ void* APS5_VABI reallocalign_nid_postfix(void* ptr, size_t size, size_t alignmen
     return defaultHeapAllocation(size, alignment, [ptr, size, rounded] { return ApplicationHeapRealign_nid_no_patch(ptr, size, rounded); });
 }
 
-void* APS5_VABI calloc_nid_postfix(size_t count, size_t size) {
+
+void* APS5_VABI reallocalign_nid_postfix(void* ptr, size_t size, size_t alignment) {
+    return reallocalign_nid_no_patch(ptr, size, alignment);
+}
+
+void* APS5_VABI calloc_nid_no_patch(size_t count, size_t size) {
     const auto allocate = [count, size] { return ApplicationHeapCalloc_nid_no_patch(count, size); };
     if (!ApplicationHeapDefault_nid_no_patch()) return allocationOrNull(allocate);
     if (size != 0 && count > std::numeric_limits<size_t>::max() / size) return nullptr;
     return defaultHeapAllocation(count * size, 0, allocate);
 }
 
+
+void* APS5_VABI calloc_nid_postfix(size_t count, size_t size) {
+    return calloc_nid_no_patch(count, size);
+}
+
 void* APS5_VABI __std_calloc_crt_nid_postfix(size_t count, size_t size) {
     return calloc_nid_postfix(count, size);
 }
 
-int APS5_VABI posix_memalign_nid_postfix(void** pointer, size_t alignment, size_t size) {
+int APS5_VABI posix_memalign_nid_no_patch(void** pointer, size_t alignment, size_t size) {
     if (!pointer || alignment < sizeof(void*) || (alignment & (alignment - 1)) != 0) return 22;
     const int savedError = errno;
     const int result = ApplicationHeapPosixAlign_nid_no_patch(pointer, alignment, size);
@@ -1873,7 +2360,12 @@ int APS5_VABI posix_memalign_nid_postfix(void** pointer, size_t alignment, size_
     return result;
 }
 
-void* APS5_VABI bsearch_nid_postfix(const void* key, const void* base, size_t count,
+
+int APS5_VABI posix_memalign_nid_postfix(void** pointer, size_t alignment, size_t size) {
+    return posix_memalign_nid_no_patch(pointer, alignment, size);
+}
+
+void* APS5_VABI bsearch_nid_no_patch(const void* key, const void* base, size_t count,
     size_t size, int (APS5_VABI *compare)(const void*, const void*)) {
     if (count == 0) return nullptr;
     if (!compare)
@@ -1892,6 +2384,11 @@ void* APS5_VABI bsearch_nid_postfix(const void* key, const void* base, size_t co
         else { first = middle + 1; count -= half + 1; }
     }
     return nullptr;
+}
+
+
+void* APS5_VABI bsearch_nid_postfix(const void* key, const void* base, size_t count, size_t size, int (APS5_VABI *compare)(const void*, const void*)) {
+    return bsearch_nid_no_patch(key, base, count, size, compare);
 }
 
 void* APS5_VABI lfind_nid_postfix(const void* key, const void* base, size_t* count,
@@ -1965,11 +2462,16 @@ void* APS5_VABI lsearch_nid_postfix(const void* key, void* base, size_t* count,
     return tail;
 }
 
-void APS5_VABI qsort_nid_postfix(void* base, size_t count, size_t size, int (APS5_VABI *compare)(const void*, const void*)) {
+void APS5_VABI qsort_nid_no_patch(void* base, size_t count, size_t size, int (APS5_VABI *compare)(const void*, const void*)) {
     if (!base || !compare) return;
-    if (size == 0 && count >= 33) GuestFault_nid_no_patch(__func__);
+    if (size == 0 && count >= 33) GuestFault_nid_no_patch("qsort_nid_postfix");
     if (size != 0 && count > std::numeric_limits<size_t>::max() / size) throw std::overflow_error("qsort: array size overflow");
     SortElements(static_cast<unsigned char*>(base), count, count, size, compare);
+}
+
+
+void APS5_VABI qsort_nid_postfix(void* base, size_t count, size_t size, int (APS5_VABI *compare)(const void*, const void*)) {
+    qsort_nid_no_patch(base, count, size, compare);
 }
 
 int APS5_VABI qsort_s_nid_postfix(void* base, size_t count, size_t size, GuestContextCompare compare, void* context) {

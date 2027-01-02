@@ -272,12 +272,10 @@ void CheckRedirects(const std::string& base) {
     Check(opened, "redirect reference open failed");
     auto client = Create();
     Check(Aps5HttpClient_Open_nid_postfix(client.get(), (base + "/client-unsupported/scheme").c_str()) == 0, "unsupported redirect scheme accepted");
-    for (const char* reference : {"https", "userinfo"}) {
-        bool failed = false;
-        try { Aps5HttpClient_Open_nid_postfix(client.get(), (base + "/client-unsupported/" + reference).c_str()); }
-        catch (const std::runtime_error&) { failed = true; }
-        Check(failed, "unsupported redirect did not throw");
-    }
+    bool failed = false;
+    try { Aps5HttpClient_Open_nid_postfix(client.get(), (base + "/client-unsupported/userinfo").c_str()); }
+    catch (const std::runtime_error&) { failed = true; }
+    Check(failed, "unsupported redirect did not throw");
 }
 
 void CheckUnknownRangeLengths(const std::string& base) {

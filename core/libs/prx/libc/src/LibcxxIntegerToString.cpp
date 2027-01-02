@@ -37,3 +37,11 @@ extern "C" void* APS5_VABI _ZNSt3__19to_stringEm_nid_postfix(void* string, std::
 extern "C" void* APS5_VABI _ZNSt3__19to_stringEx_nid_postfix(void* string, std::int64_t value) {
     return FormatInteger(string, value);
 }
+
+extern "C" void* APS5_VABI _ZNSt3__19to_stringEl_nid_postfix(void* string, std::int64_t value) {
+    return FormatInteger(string, value);
+}
+
+extern "C" void* APS5_VABI _ZNSt3__19to_stringEy_nid_postfix(void* string, std::uint64_t value) {
+    return FormatInteger(string, value);
+}

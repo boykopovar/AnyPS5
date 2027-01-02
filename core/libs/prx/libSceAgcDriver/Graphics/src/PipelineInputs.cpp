@@ -1,18 +1,22 @@
 #include "prx/libSceAgcDriver/Graphics/include/PipelineInputs.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
+#include "prx/libSceAgcDriver/Graphics/src/CacheFileLock.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
-#include "CacheFileLock.hpp"
 #include "ShaderCacheDirectory.hpp"
 #include "ShaderDiskCache.hpp"
 #include <cstddef>
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <charconv>
+#include <chrono>
 #include <cstring>
 #include <fstream>
 #include <functional>
 #include <limits>
 #include <mbedtls/sha256.h>
+#include <optional>
+#include <random>
 #include <set>
 #include <stdexcept>
 #include <string_view>
@@ -24,12 +28,85 @@ namespace AgcDriver::Graphics {
 
 namespace {
 
+constexpr const char* ShutdownIncomplete = "incomplete: the input store's writer did not finish its work";
+
+std::filesystem::path incompletePath(const std::filesystem::path& store) {
+    std::error_code error;
+#ifdef _WIN32
+    const auto& text = store.native();
+    auto path = text.starts_with(L"\\\\?\\UNC\\") ? std::filesystem::path(L"\\\\" + text.substr(8)) : text.starts_with(L"\\\\?\\") ? std::filesystem::path(text.substr(4)) : store;
+    path = std::filesystem::weakly_canonical(path, error);
+    if (!error) path = ShaderRecompiler::NativeCachePath_nid_no_patch(path, error);
+#else
+    auto path = std::filesystem::weakly_canonical(store, error);
+#endif
+    if (error) path = store;
+    path += ".incomplete";
+    return path;
+}
+
+struct IncompleteMark {
+    bool present = false;
+    bool readable = false;
+    bool unknownGeneration = false;
+    std::string detail;
+    std::vector<std::uint64_t> generations;
+};
+
+IncompleteMark readIncompleteMark(const std::filesystem::path& store) {
+    IncompleteMark mark;
+    const auto file = incompletePath(store);
+    std::error_code error;
+    const bool exists = std::filesystem::exists(file, error);
+    if (!error && !exists) return mark;
+    mark.present = true;
+    if (error) return mark;
+    std::ifstream in(file, std::ios::binary);
+    if (!in || !std::getline(in, mark.detail)) return mark;
+    const auto trim = [](std::string& line) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+    };
+    trim(mark.detail);
+    std::string line;
+    while (std::getline(in, line)) {
+        trim(line);
+        if (line.empty()) continue;
+        if (line == "unknown generation") {
+            mark.unknownGeneration = true;
+            continue;
+        }
+        constexpr std::string_view Prefix = "generation ";
+        if (!line.starts_with(Prefix)) return mark;
+        std::uint64_t generation = 0;
+        const auto* begin = line.data() + Prefix.size();
+        const auto* end = line.data() + line.size();
+        const auto parsed = std::from_chars(begin, end, generation, 16);
+        if (begin == end || parsed.ec != std::errc{} || parsed.ptr != end) return mark;
+        mark.generations.push_back(generation);
+    }
+    if (in.bad()) return mark;
+    mark.readable = true;
+    return mark;
+}
+
+bool markBinds(const IncompleteMark& mark, std::optional<std::uint64_t> generation) {
+    if (!generation || !mark.readable || mark.unknownGeneration || mark.generations.empty()) return true;
+    return std::ranges::find(mark.generations, *generation) != mark.generations.end();
+}
+
+std::string markReason(const IncompleteMark& mark) {
+    if (!mark.readable) return std::string(ShutdownIncomplete) + " (the mark beside the store cannot be read)";
+    const auto unresolved = mark.unknownGeneration ? ", unresolved store generation" : "";
+    return std::string(ShutdownIncomplete) + " (" + mark.detail + unresolved + ")";
+}
+
 struct TargetFlag {
     const char* name;
     bool ShaderRecompiler::SpirvTarget::*member;
+    bool offWhenAbsent = false;
 };
 
-constexpr std::array<TargetFlag, 14> targetFlags{{
+constexpr std::array<TargetFlag, 15> targetFlags{{
     {"pixelWave32Subgroups", &ShaderRecompiler::SpirvTarget::pixelWave32Subgroups},
     {"robustBufferAccess2", &ShaderRecompiler::SpirvTarget::robustBufferAccess2},
     {"exactRobustLoads", &ShaderRecompiler::SpirvTarget::exactRobustLoads},
@@ -39,6 +116,7 @@ constexpr std::array<TargetFlag, 14> targetFlags{{
     {"deviceAtomicWorkgroupMemoryBarriers", &ShaderRecompiler::SpirvTarget::deviceAtomicWorkgroupMemoryBarriers},
     {"meshWindowBuffer", &ShaderRecompiler::SpirvTarget::meshWindowBuffer},
     {"float16HostNans", &ShaderRecompiler::SpirvTarget::float16HostNans},
+    {"float16FusedFma", &ShaderRecompiler::SpirvTarget::float16FusedFma, true},
     {"meshInlineFunctions", &ShaderRecompiler::SpirvTarget::meshInlineFunctions},
     {"spannedShuffleThroughMemory", &ShaderRecompiler::SpirvTarget::spannedShuffleThroughMemory},
     {"spannedUnreachableStays", &ShaderRecompiler::SpirvTarget::spannedUnreachableStays},
@@ -46,9 +124,15 @@ constexpr std::array<TargetFlag, 14> targetFlags{{
     {"twoLaneSpanReadInline", &ShaderRecompiler::SpirvTarget::twoLaneSpanReadInline},
 }};
 
+constexpr std::array<TargetFlag, 4> optionalTargetFlags{{
+    {"inlineNanRepairs", &ShaderRecompiler::SpirvTarget::inlineNanRepairs},
+    {"barycentricBuiltinsReadFragCoord", &ShaderRecompiler::SpirvTarget::barycentricBuiltinsReadFragCoord},
+    {"laneOrderedLdsAtomics", &ShaderRecompiler::SpirvTarget::laneOrderedLdsAtomics},
+    {"coherentLoopLoadBarriers", &ShaderRecompiler::SpirvTarget::coherentLoopLoadBarriers},
+}};
+
 constexpr std::array<const char*, 2> storageReadFormatNames{"storageReadFormats0", "storageReadFormats1"};
 constexpr const char* BindlessImagesName = "bindlessImages";
-constexpr const char* InlineNanRepairsName = "inlineNanRepairs";
 constexpr const char* GcnGuestShadersName = "gcnGuestShaders";
 constexpr const char* ConvertedSamplesName = "convertedSamples";
 constexpr const char* LayerRowSamplesName = "layerRowSamples";
@@ -56,11 +140,10 @@ constexpr const char* LayerRowSamplesName = "layerRowSamples";
 struct FileHeader {
     std::uint32_t magic;
     std::uint32_t format;
-    std::uint32_t reserved0;
-    std::uint32_t reserved1;
+    std::uint64_t generation;
 };
 static_assert(sizeof(FileHeader) == 16 && std::is_trivially_copyable_v<FileHeader>);
-constexpr FileHeader CurrentHeader{PipelineInputsMagic, PipelineInputsFormat, 0u, 0u};
+constexpr FileHeader CurrentHeader{PipelineInputsMagic, PipelineInputsFormat, 0u};
 
 struct RecordHeader {
     std::uint32_t kind;
@@ -72,7 +155,7 @@ struct RecordHeader {
 static_assert(sizeof(RecordHeader) == 32 && std::is_trivially_copyable_v<RecordHeader>);
 
 constexpr std::uint32_t HashedRecordHeaderFormat = 4u;
-static_assert(PipelineJournalFileFormat == 23u, "portable graphics records store a journal recipe without its version: raise PipelineInputsRecordVersion with the recipe layout");
+static_assert(PipelineJournalFileFormat == 24u, "portable graphics records store a journal recipe without its version: raise PipelineInputsRecordVersion and PortableGraphicsMinimumRecordVersion with the recipe layout");
 
 bool readableFormat(std::uint32_t format) {
     return format >= PipelineInputsMinimumFormat && format <= PipelineInputsFormat;
@@ -287,7 +370,7 @@ bool decodeStages(std::span<const std::byte> bytes, std::vector<PipelineInputSta
         if (!validShaderStage(shaderStage)) return false;
         stage.stage = static_cast<ShaderRecompiler::ShaderStage>(shaderStage);
         const auto generator = cursor.Raw<std::uint32_t>();
-        if (generator > static_cast<std::uint32_t>(PipelineInputGenerator::TessellationCaptureGeometry)) return false;
+        if (generator > static_cast<std::uint32_t>(PipelineInputGenerator::StereoGeometry)) return false;
         stage.generator = static_cast<PipelineInputGenerator>(generator);
         const auto substitution = cursor.Raw<std::uint8_t>();
         if (substitution > static_cast<std::uint8_t>(PipelineInputSubstitution::Copied)) return false;
@@ -403,7 +486,8 @@ std::string parseFields(std::span<const std::byte> payload, PipelineInputKind ki
 
 std::string recordProblem(const RecordHeader& record) {
     if (!knownKind(record.kind)) return "incompatible: unknown record kind " + std::to_string(record.kind);
-    if (record.version < PipelineInputsMinimumRecordVersion) return "incompatible: record version " + std::to_string(record.version) + " below minimum " + std::to_string(PipelineInputsMinimumRecordVersion);
+    const auto minimum = record.kind == static_cast<std::uint32_t>(PipelineInputKind::PortableGraphics) ? PortableGraphicsMinimumRecordVersion : PipelineInputsMinimumRecordVersion;
+    if (record.version < minimum) return "incompatible: record version " + std::to_string(record.version) + " below minimum " + std::to_string(minimum);
     if (record.version > PipelineInputsRecordVersion) return "incompatible: record version " + std::to_string(record.version) + " above this build's " + std::to_string(PipelineInputsRecordVersion);
     return {};
 }
@@ -421,6 +505,7 @@ struct Scan {
     bool checksumMismatch = false;
     bool oversizedRecord = false;
     std::uint32_t format = 0;
+    std::uint64_t generation = 0;
     std::uint64_t size = 0;
     std::uint64_t validBytes = 0;
 };
@@ -455,11 +540,12 @@ Scan scanFile(const std::filesystem::path& path, std::uint64_t from, const std::
         for (auto format = PipelineInputsMinimumFormat; format <= PipelineInputsFormat; ++format) {
             auto expected = CurrentHeader;
             expected.format = format;
-            scan.repairableHeader = scan.repairableHeader || std::memcmp(&header, &expected, static_cast<std::size_t>(headerBytes)) == 0;
+            scan.repairableHeader = scan.repairableHeader || std::memcmp(&header, &expected, std::min<std::size_t>(headerBytes, offsetof(FileHeader, generation))) == 0;
         }
         return scan;
     }
     scan.format = header.format;
+    scan.generation = header.generation;
     scan.headerValid = header.magic == PipelineInputsMagic && readableFormat(header.format);
     if (!scan.headerValid) return scan;
     const auto headerSize = recordHeaderBytes(header.format);
@@ -520,6 +606,7 @@ std::vector<std::byte> field(PipelineInputField tag, std::span<const std::byte> 
 
 constexpr std::uint64_t MaxDecodedRequestBytes = std::uint64_t{64} << 20u;
 constexpr std::size_t RecordBookkeepingBytes = 128u;
+constexpr std::string_view HoldLimitReason = "unreadable: pipeline input records exceed the ";
 std::atomic<std::size_t> readHoldLimit{std::size_t{512} << 20u};
 
 std::size_t heldRequestBytes(const PipelineInputRequest& request) {
@@ -856,6 +943,51 @@ struct PendingPortableRecord {
     PipelineInputKind kind{};
     PipelineInputId id{};
     std::vector<std::byte> encoded;
+    ShaderRecompiler::PipelineIdentity output{};
+    bool pushConstants = false;
+    const PortableGraphicsRecipe* graphics = nullptr;
+};
+
+class PortableInputBound {
+public:
+    void StoreStageOutput(const PipelineInputId& id, const ShaderRecompiler::PipelineIdentity& output) {
+        if (!output.Empty()) stageOutputs.emplace(id, output);
+    }
+
+    void CountModule(PipelineInputKind kind, const ShaderRecompiler::PipelineIdentity& output, bool pushConstants) {
+        if (!output.Empty()) ++modules[{kind, output, pushConstants}];
+    }
+
+    void CountPipeline(const PortableGraphicsRecipe& recipe) {
+        if (const auto id = pipelineId(recipe)) ++pipelines[*id];
+    }
+
+    [[nodiscard]] std::uint64_t Modules(PipelineInputKind kind, const ShaderRecompiler::PipelineIdentity& output, bool pushConstants) const {
+        const auto found = modules.find({kind, output, pushConstants});
+        return found == modules.end() ? 0u : found->second;
+    }
+
+    [[nodiscard]] std::uint64_t Pipelines(const PortableGraphicsRecipe& recipe) const {
+        const auto id = pipelineId(recipe);
+        const auto found = id ? pipelines.find(*id) : pipelines.end();
+        return found == pipelines.end() ? 0u : found->second;
+    }
+
+private:
+    std::optional<PipelineInputId> pipelineId(const PortableGraphicsRecipe& recipe) const {
+        Bytes bytes;
+        for (const auto& stage : recipe.stages) {
+            const auto output = stageOutputs.find(stage.stageInputId);
+            if (output == stageOutputs.end()) return std::nullopt;
+            bytes.Raw(static_cast<std::uint32_t>(stage.stage)).Identity(output->second).Raw(stage.pushConstantOffset);
+        }
+        bytes.Span(recipe.recipeBytes);
+        return hashId(bytes.out, 0x5049504200000001ull);
+    }
+
+    std::map<std::tuple<PipelineInputKind, ShaderRecompiler::PipelineIdentity, bool>, std::uint64_t> modules;
+    std::map<PipelineInputId, ShaderRecompiler::PipelineIdentity> stageOutputs;
+    std::map<PipelineInputId, std::uint64_t> pipelines;
 };
 
 std::filesystem::path nativeStorePath(const std::filesystem::path& path) {
@@ -910,7 +1042,8 @@ void requireIntactStore(const Scan& scan) {
     if (scan.present && (!scan.headerValid || scan.validBytes != scan.size)) throw std::runtime_error("cannot extend a damaged pipeline inputs file");
 }
 
-std::size_t appendPortableBatch(const std::filesystem::path& path, std::span<const PendingPortableRecord> records) {
+std::size_t appendPortableBatch(const std::filesystem::path& path, std::span<const PendingPortableRecord> records, std::size_t* refused) {
+    if (refused) *refused = 0;
     if (records.empty()) return 0;
     std::set<std::pair<PipelineInputKind, PipelineInputId>> wanted;
     for (const auto& record : records) wanted.emplace(record.kind, record.id);
@@ -919,6 +1052,8 @@ std::size_t appendPortableBatch(const std::filesystem::path& path, std::span<con
     const CacheFileLock lock(PipelineInputsLockPath(path));
     if (!lock.Held()) throw std::runtime_error("cannot lock portable pipeline inputs");
     std::set<std::pair<PipelineInputKind, PipelineInputId>> existing;
+    PortableInputBound bound;
+    std::vector<PortableGraphicsRecipe> storedGraphics;
     std::uint64_t storedRecords = 0;
     const auto scan = scanFile(native, 0, [&](const ScannedRecord& record) {
         ++storedRecords;
@@ -932,30 +1067,86 @@ std::size_t appendPortableBatch(const std::filesystem::path& path, std::span<con
         if (!parseFields(record.payload, kind, fields).empty() ||
             !readId(at(fields, PipelineInputField::Id), id)) return;
         const std::pair key{kind, id};
-        if (!wanted.contains(key) || existing.contains(key)) return;
-        if (readablePortableRecord(kind, fields, id)) existing.insert(key);
+        ShaderRecompiler::PipelineIdentity output;
+        const auto named = fields.find(static_cast<std::uint32_t>(PipelineInputField::Output));
+        const bool hasOutput = named != fields.end() && readIdentity(named->second, output) && !output.Empty();
+        const bool bounded = hasOutput || kind == PipelineInputKind::PortableGraphics;
+        if ((!wanted.contains(key) && !bounded) || existing.contains(key) || !readablePortableRecord(kind, fields, id)) return;
+        existing.insert(key);
+        if (kind == PipelineInputKind::PortableGraphics) {
+            auto& recipe = storedGraphics.emplace_back();
+            if (!decodePortableGraphics(id, fields, recipe).empty()) storedGraphics.pop_back();
+        } else if (hasOutput) {
+            std::uint8_t pushConstants = 0;
+            if (kind == PipelineInputKind::PortableCompute) static_cast<void>(readRaw(at(fields, PipelineInputField::PushConstants), pushConstants));
+            else bound.StoreStageOutput(id, output);
+            bound.CountModule(kind, output, pushConstants != 0);
+        }
     });
     requireIntactStore(scan);
 
-    const auto header = scan.present ? std::vector<std::byte>{} : EncodePipelineInputsHeader();
+    for (const auto& recipe : storedGraphics) bound.CountPipeline(recipe);
+    for (const auto& record : records) {
+        if (record.kind == PipelineInputKind::PortableStage) bound.StoreStageOutput(record.id, record.output);
+    }
+    const auto perPipeline = PipelineInputsPerPipeline();
+    std::set<PipelineInputId> requiredStages;
+    std::set<std::pair<PipelineInputKind, PipelineInputId>> admitted;
+    bool newPipeline = false;
+    const auto refuse = [&] { if (refused) ++*refused; };
+    for (const auto& record : records) {
+        if (!record.graphics || existing.contains({record.kind, record.id}) || admitted.contains({record.kind, record.id})) continue;
+        const auto count = bound.Pipelines(*record.graphics);
+        if (count >= perPipeline) {
+            refuse();
+            continue;
+        }
+        newPipeline |= count == 0;
+        bound.CountPipeline(*record.graphics);
+        admitted.emplace(record.kind, record.id);
+        for (const auto& stage : record.graphics->stages) requiredStages.insert(stage.stageInputId);
+    }
+    for (const auto& record : records) {
+        if (record.graphics || existing.contains({record.kind, record.id}) || admitted.contains({record.kind, record.id})) continue;
+        const auto count = bound.Modules(record.kind, record.output, record.pushConstants);
+        const bool required = record.kind == PipelineInputKind::PortableStage && requiredStages.contains(record.id);
+        if (count >= perPipeline && !required) {
+            refuse();
+            continue;
+        }
+        newPipeline |= count == 0;
+        bound.CountModule(record.kind, record.output, record.pushConstants);
+        admitted.emplace(record.kind, record.id);
+    }
+
+    const auto header = scan.present ? std::vector<std::byte>{} : EncodePipelineInputsHeader(NewPipelineInputStoreGeneration());
     std::vector<std::span<const std::byte>> additions{header};
     for (const auto& record : records) {
-        if (existing.emplace(record.kind, record.id).second) additions.push_back(record.encoded);
+        if (admitted.erase({record.kind, record.id}) != 0) additions.push_back(record.encoded);
     }
     const auto added = additions.size() - 1;
     if (added == 0) return 0;
     auto bytes = scan.size;
     if (scan.present) bytes += storedRecords * (sizeof(RecordHeader) - recordHeaderBytes(scan.format));
     for (const auto addition : additions) bytes += addition.size();
-    if (bytes > PipelineInputsMaxBytes()) throw std::runtime_error("the pipeline input store reached its size limit");
+    const auto maxBytes = PipelineInputsMaxBytes();
+    if (bytes > (newPipeline ? maxBytes : maxBytes - maxBytes / 4u)) throw std::runtime_error("the pipeline input store reached its size limit");
     rewriteStore(native, scan, additions);
     return added;
 }
 
 }
 
+bool SkipsOnlyPortableInputs(const PipelineInputsContents& contents, std::string_view reason) {
+    return !contents.recordErrors && reason.starts_with(HoldLimitReason);
+}
+
 std::uint64_t PipelineInputsMaxBytes() {
     return std::min(PipelineSwitch("APS5_PIPELINE_INPUTS_MAX_MIB", 1024u), std::numeric_limits<std::uint64_t>::max() >> 20u) << 20u;
+}
+
+std::uint64_t PipelineInputsPerPipeline() {
+    return std::max(PipelineSwitch("APS5_PIPELINE_INPUTS_PER_MODULE", 2u), std::uint64_t{1});
 }
 
 std::filesystem::path PipelineInputsLockPath(const std::filesystem::path& path) {
@@ -1248,22 +1439,67 @@ bool AppendPortableGraphicsRecipe(const std::filesystem::path& path, const Porta
 std::size_t AppendPortableInputs(const std::filesystem::path& path,
         std::span<const PortableComputeInput> compute,
         std::span<const PortableStageInput> stages,
-        std::span<const PortableGraphicsRecipe> graphics) {
+        std::span<const PortableGraphicsRecipe> graphics, std::size_t* refused) {
     std::vector<PendingPortableRecord> records;
     records.reserve(compute.size() + stages.size() + graphics.size());
     for (const auto& input : compute) {
         if (input.id != portableId(input)) throw std::runtime_error("portable compute input ID mismatch");
-        records.push_back({PipelineInputKind::PortableCompute, input.id, EncodePortableComputeInput(input)});
+        records.push_back({PipelineInputKind::PortableCompute, input.id, EncodePortableComputeInput(input), input.output, input.pushConstants});
     }
     for (const auto& input : stages) {
         if (input.id != portableId(input)) throw std::runtime_error("portable stage input ID mismatch");
-        records.push_back({PipelineInputKind::PortableStage, input.id, EncodePortableStageInput(input)});
+        records.push_back({PipelineInputKind::PortableStage, input.id, EncodePortableStageInput(input), input.output});
     }
     for (const auto& input : graphics) {
         if (input.id != portableId(input)) throw std::runtime_error("portable graphics input ID mismatch");
-        records.push_back({PipelineInputKind::PortableGraphics, input.id, EncodePortableGraphicsRecipe(input)});
+        records.push_back({PipelineInputKind::PortableGraphics, input.id, EncodePortableGraphicsRecipe(input), {}, false, &input});
     }
-    return appendPortableBatch(path, records);
+    return appendPortableBatch(path, records, refused);
+}
+
+std::optional<std::uint64_t> ReadPipelineInputsGeneration(const std::filesystem::path& path) {
+#ifdef _WIN32
+    std::error_code error;
+    const auto native = ShaderRecompiler::NativeCachePath_nid_no_patch(path, error);
+    if (error) return std::nullopt;
+#else
+    const auto& native = path;
+#endif
+    std::ifstream in(native, std::ios::binary);
+    FileHeader header{};
+    in.read(reinterpret_cast<char*>(&header), sizeof(header));
+    if (in.gcount() != sizeof(header) || header.magic != PipelineInputsMagic || !readableFormat(header.format)) return std::nullopt;
+    return header.generation;
+}
+
+std::uint64_t NewPipelineInputStoreGeneration() {
+    std::random_device random;
+    const auto clock = static_cast<std::uint64_t>(std::chrono::high_resolution_clock::now().time_since_epoch().count());
+    const auto value = ((static_cast<std::uint64_t>(random()) << 32u) | random()) ^ clock;
+    return value == 0 ? 1u : value;
+}
+
+bool MarkPipelineInputsIncomplete(const std::filesystem::path& path, std::size_t pendingJobs,
+                                  std::span<const std::uint64_t> lostGenerations, bool unresolvedGeneration) {
+    if (path.has_parent_path()) std::filesystem::create_directories(path.parent_path());
+    auto lockPath = path;
+    lockPath += ".incomplete.lock";
+    const CacheFileLock lock(lockPath);
+    if (!lock.Held()) return false;
+    const auto previous = readIncompleteMark(path);
+    const bool unknownPreviousGeneration = previous.present && (!previous.readable || previous.generations.empty());
+    std::set<std::uint64_t> generations(previous.generations.begin(), previous.generations.end());
+    generations.insert(lostGenerations.begin(), lostGenerations.end());
+    auto text = std::to_string(pendingJobs) + " input writes failed or remained pending at shutdown\n";
+    if (unresolvedGeneration || lostGenerations.empty() || previous.unknownGeneration || unknownPreviousGeneration) text += "unknown generation\n";
+    for (const auto generation : generations) {
+        std::array<char, 16> digits{};
+        const auto converted = std::to_chars(digits.data(), digits.data() + digits.size(), generation, 16);
+        text += "generation ";
+        text.append(digits.data(), converted.ptr);
+        text += '\n';
+    }
+    return ShaderRecompiler::WriteFileAtomically(incompletePath(path), std::as_bytes(std::span(text)));
 }
 
 PipelineInputId PipelineRequestInputId(const PipelineInputRequest& request) {
@@ -1276,7 +1512,9 @@ PipelineInputTarget PipelineInputTargetFields(const ShaderRecompiler::SpirvTarge
     fields.emplace_back(BindlessImagesName, target.bindlessImages ? 1u : 0u);
     for (std::size_t index = 0; index < storageReadFormatNames.size(); ++index) fields.emplace_back(storageReadFormatNames[index], target.storageReadFormats[index]);
     fields.emplace_back(GcnGuestShadersName, ShaderRecompiler::GcnGuestShaders() ? 1u : 0u);
-    if (target.inlineNanRepairs) fields.emplace_back(InlineNanRepairsName, 1u);
+    for (const auto& flag : optionalTargetFlags) {
+        if (target.*flag.member) fields.emplace_back(flag.name, 1u);
+    }
     return fields;
 }
 
@@ -1290,24 +1528,27 @@ std::string ApplyPipelineInputTarget(const PipelineInputTarget& recorded, Shader
         return found == recorded.end() ? std::nullopt : std::optional(found->second);
     };
     for (const auto& [name, ignored] : recorded) {
-        const bool known = std::ranges::any_of(targetFlags, [&](const TargetFlag& flag) { return name == flag.name; }) || std::ranges::find(storageReadFormatNames, name) != storageReadFormatNames.end() || name == GcnGuestShadersName || name == BindlessImagesName || name == InlineNanRepairsName;
+        const auto named = [&](const TargetFlag& flag) { return name == flag.name; };
+        const bool known = std::ranges::any_of(targetFlags, named) || std::ranges::any_of(optionalTargetFlags, named) || std::ranges::find(storageReadFormatNames, name) != storageReadFormatNames.end() || name == GcnGuestShadersName || name == BindlessImagesName;
         if (!known) return "incompatible: unknown target field " + name;
     }
     if (const auto heap = value(BindlessImagesName); heap && *heap != 0u) return "incompatible: a request needs bindless images";
     for (const auto& flag : targetFlags) {
         const auto recordedValue = value(flag.name);
-        if (!recordedValue) return std::string("incompatible: input missing: target ") + flag.name;
-        if (*recordedValue > 1u) return std::string("unreadable: malformed target ") + flag.name;
-        target.*flag.member = *recordedValue == 1u;
+        if (!recordedValue && !flag.offWhenAbsent) return std::string("incompatible: input missing: target ") + flag.name;
+        if (recordedValue.value_or(0u) > 1u) return std::string("unreadable: malformed target ") + flag.name;
+        target.*flag.member = recordedValue.value_or(0u) == 1u;
     }
     for (std::size_t index = 0; index < storageReadFormatNames.size(); ++index) {
         const auto recordedValue = value(storageReadFormatNames[index]);
         if (!recordedValue) return std::string("incompatible: input missing: target ") + storageReadFormatNames[index];
         target.storageReadFormats[index] = *recordedValue;
     }
-    const auto inlineNanRepairs = value(InlineNanRepairsName);
-    if (inlineNanRepairs && *inlineNanRepairs > 1u) return std::string("unreadable: malformed target ") + InlineNanRepairsName;
-    target.inlineNanRepairs = inlineNanRepairs.value_or(0u) == 1u;
+    for (const auto& flag : optionalTargetFlags) {
+        const auto recordedValue = value(flag.name).value_or(0u);
+        if (recordedValue > 1u) return std::string("unreadable: malformed target ") + flag.name;
+        target.*flag.member = recordedValue == 1u;
+    }
     const auto gcn = value(GcnGuestShadersName);
     if (!gcn) return std::string("incompatible: input missing: target ") + GcnGuestShadersName;
     if (*gcn > 1u) return std::string("unreadable: malformed target ") + GcnGuestShadersName;
@@ -1338,9 +1579,9 @@ void SetPipelineInputsReadLimitForTest(std::size_t bytes) {
     readHoldLimit.store(bytes, std::memory_order_relaxed);
 }
 
-std::vector<std::byte> EncodePipelineInputsHeader() {
+std::vector<std::byte> EncodePipelineInputsHeader(std::uint64_t generation) {
     Bytes bytes;
-    bytes.Raw(CurrentHeader);
+    bytes.Raw(FileHeader{PipelineInputsMagic, PipelineInputsFormat, generation});
     return std::move(bytes.out);
 }
 
@@ -1384,6 +1625,18 @@ std::vector<std::byte> EncodePipelineInputCompute(const PipelineInputCompute& co
     return EncodePipelineInputRecord(PipelineInputKind::Compute, PipelineInputsRecordVersion, fields);
 }
 
+std::vector<std::byte> EncodePipelineInputRecipeKey(GraphicsPipelineRecipe recipe) {
+    auto& state = recipe.state;
+    state.depthBiasClamp = state.depth && state.depthBias && state.depthBiasClamp != 0.0f ? 1.0f : 0.0f;
+    return EncodeGraphicsPipelineRecipe(recipe);
+}
+
+PipelineInputId PipelineInputRecipeId(std::span<const std::byte> recipe) {
+    GraphicsPipelineRecipe decoded;
+    if (!DecodeGraphicsPipelineRecipe(recipe, decoded)) throw std::invalid_argument("invalid graphics pipeline recipe");
+    return hashId(EncodePipelineInputRecipeKey(std::move(decoded)), 0x5049475243ull);
+}
+
 PipelineInputId GraphicsPipelineInputId(std::span<const PipelineInputStage> stages, std::span<const std::byte> canonicalRecipe) {
     Bytes bytes;
     bytes.Raw(static_cast<std::uint64_t>(stages.size()));
@@ -1414,14 +1667,15 @@ std::vector<std::byte> EncodePipelineInputGraphics(const PipelineInputGraphics& 
 PipelineInputsContents ReadPipelineInputs(const std::filesystem::path& path,
     const std::function<void(const PipelineInputRequest&)>& visitRequest,
     const std::function<void(const PipelineInputGraphics&)>& visitGraphics) {
+    const auto mark = readIncompleteMark(path);
     PipelineInputsContents contents;
-    std::set<std::tuple<PipelineInputId, ShaderRecompiler::ShaderStage, std::uint64_t>> seenRequests;
+    std::set<std::tuple<PipelineInputId, ShaderRecompiler::ShaderStage, std::uint64_t, ShaderRecompiler::PipelineIdentity>> seenRequests;
     std::set<std::tuple<PipelineInputId, ShaderRecompiler::PipelineIdentity, bool>> seenCompute;
-    std::set<PipelineInputId> seenGraphics;
+    std::set<std::pair<PipelineInputId, PipelineInputId>> seenGraphics;
     std::set<PipelineInputId> seenPortable;
     std::vector<std::pair<PipelineInputKind, std::size_t>> portableOrder;
     const auto holdLimit = readHoldLimit.load(std::memory_order_relaxed);
-    const auto holdLimitReason = "unreadable: pipeline input records exceed the " + std::to_string(holdLimit >> 20u) + " MiB a read holds in memory";
+    const auto holdLimitReason = std::string(HoldLimitReason) + std::to_string(holdLimit >> 20u) + " MiB a read holds in memory";
     std::size_t heldBytes = 0;
     std::size_t heldPortableBytes = 0;
     const auto skipped = [&](const std::string& reason) { ++contents.skipped[reason]; };
@@ -1488,7 +1742,7 @@ PipelineInputsContents ReadPipelineInputs(const std::filesystem::path& path,
                 request.sourceVersion = build.Raw<std::uint64_t>();
                 if (!build.Done()) return badRecord("unreadable: malformed build");
                 if (PipelineRequestInputId(request) != id) return badRecord("unreadable: input id mismatch");
-                if (!seenRequests.emplace(id, request.stage, request.sourceVersion).second) return skipped("duplicate: record held twice");
+                if (!seenRequests.emplace(id, request.stage, request.sourceVersion, request.output).second) return skipped("duplicate: record held twice");
                 if (visitRequest) return visitRequest(request);
                 if (!hold(heldRequestBytes(request))) return badRecord(holdLimitReason);
                 contents.requests.push_back(std::move(request));
@@ -1521,7 +1775,7 @@ PipelineInputsContents ReadPipelineInputs(const std::filesystem::path& path,
                 for (auto& stage : decoded.stages) stage.identity = {};
                 if (GraphicsPipelineInputId(graphics.stages, EncodeGraphicsPipelineRecipe(decoded)) != id)
                     return badRecord("unreadable: graphics input id mismatch");
-                if (!seenGraphics.insert(id).second) return skipped("duplicate: record held twice");
+                if (!seenGraphics.emplace(id, PipelineInputRecipeId(recipe)).second) return skipped("duplicate: record held twice");
                 graphics.recipe.assign(recipe.begin(), recipe.end());
                 if (visitGraphics) return visitGraphics(graphics);
                 if (!hold(heldGraphicsBytes(graphics))) return badRecord(holdLimitReason);
@@ -1562,12 +1816,16 @@ PipelineInputsContents ReadPipelineInputs(const std::filesystem::path& path,
     contents.headerValid = scan.headerValid;
     contents.repairableHeader = scan.repairableHeader;
     contents.format = scan.format;
+    contents.generation = scan.generation;
     contents.validBytes = scan.validBytes;
     contents.bytes = scan.size;
     if (scan.oversizedRecord) badRecord("unreadable: the encoded pipeline input record exceeds 128 MiB");
     if (scan.present && !scan.headerValid) skipped(scan.size < sizeof(FileHeader) ? std::string("unreadable: file header missing") : "incompatible: file format " + std::to_string(scan.format) + ", this build reads " + std::to_string(PipelineInputsMinimumFormat) + " to " + std::to_string(PipelineInputsFormat));
     if (scan.checksumMismatch) badRecord("unreadable: record checksum mismatch");
     else if (scan.headerValid && scan.validBytes < scan.size) skipped("unreadable: torn tail");
+    if (mark.present && markBinds(mark, scan.headerValid ? std::optional(scan.generation) : std::nullopt)) {
+        skipped(markReason(mark));
+    }
     return contents;
 }
 

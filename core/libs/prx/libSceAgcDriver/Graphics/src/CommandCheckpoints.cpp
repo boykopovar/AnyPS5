@@ -451,4 +451,8 @@ void NoteRecordedCheckpoint(VkCommandBuffer commands, AgcDriver::FaultToken toke
     recorded.tokenIsLast = true;
 }
 
+std::vector<AgcDriver::FaultTokenEntry> RecordedFaultTokens() {
+    return AgcDriver::FaultTokenRing::Instance().Recorded();
+}
+
 }

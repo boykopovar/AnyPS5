@@ -76,6 +76,7 @@ constexpr std::size_t RetiredAliasRg8Offset = 28u << 16u;
 constexpr std::size_t Raw16UsageViewOffset = 29u << 16u;
 constexpr std::size_t Raw16UsageCubeOffset = 32u << 16u;
 constexpr std::size_t FloatPlaneViewOffset = 36u << 16u;
+constexpr std::size_t PlainAndOneLayerOffset = 38u << 16u;
 constexpr std::uint32_t ArrayLayers = 3;
 
 struct FormatFilter {
@@ -164,6 +165,10 @@ alignas(256) constexpr std::array<std::uint32_t, 10> StoreLayerCode{
 
 alignas(256) constexpr std::array<std::uint32_t, 10> StoreTwoViewsCode{
     0x7e280d00u, 0x102828ffu, 0x3c800000u, 0x7e3c0300u, 0x7e3e0280u, 0xf0201108u, 0x0001141eu, 0xf0201108u, 0x0003141eu, 0xbf810000u,
+};
+
+alignas(256) constexpr std::array<std::uint32_t, 11> StoreTwoRowsCode{
+    0x7e280d00u, 0x102828ffu, 0x3c800000u, 0x7e3c0300u, 0x7e3e0280u, 0xf0201108u, 0x0001141eu, 0x7e3e0281u, 0xf0201108u, 0x0003141eu, 0xbf810000u,
 };
 
 alignas(256) constexpr std::array<std::uint32_t, 11> LoadLayerCode{
@@ -975,6 +980,33 @@ void RefusedTypedFormatListCase(AgcDriver::VulkanDevice& device, std::uint8_t* b
         reason.ends_with("not implemented"), "refusing both depth backings did not report both formats and usages");
 }
 
+void PlainAndOneLayerViewCase(AgcDriver::VulkanDevice& device, const Shaders& shaders, std::uint8_t* block) {
+    auto* depth = block + PlainAndOneLayerOffset;
+    const Surface surface{reinterpret_cast<std::uintptr_t>(depth), 0, 0, false, VK_FORMAT_D32_SFLOAT};
+    for (const bool layeredFirst : {false, true}) {
+        const std::string order = layeredFirst ? "the one-layer view first" : "the 2D view first";
+        Require(Draw(device, shaders, surface, {.depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS}) == Covered, "the producer of the depth plane with a 2D and a one-layer view did not cover its surface");
+        std::vector<std::uint32_t> userData(20, 0u);
+        const auto first = TextureDescriptor(depth, Format32Float, layeredFirst ? Type2DArray : Type2D);
+        const auto second = TextureDescriptor(depth, Format32Float, layeredFirst ? Type2D : Type2DArray);
+        std::copy(first.begin(), first.end(), userData.begin() + 4);
+        std::copy(second.begin(), second.end(), userData.begin() + 12);
+        device.Dispatch(Compile(device, StoreTwoRowsCode, userData), 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(StoreTwoRowsCode.data()));
+        device.WaitIdle();
+        Require(Draw(device, shaders, surface, {.depthCompare = VK_COMPARE_OP_EQUAL}) == Covered - Threads * 2u, "the depth surface did not take the rows stored through both views, " + order);
+        AgcDriver::Graphics::StorageTexture::FlushPending(reinterpret_cast<std::uintptr_t>(depth), Width * Height * sizeof(float), nullptr, "test");
+        device.WaitIdle();
+        for (std::uint32_t row = 0; row < 3; ++row) {
+            for (std::uint32_t x = 0; x < Width; ++x) {
+                float texel = 0.0f;
+                std::memcpy(&texel, depth + (static_cast<std::size_t>(row) * Width + x) * sizeof(float), sizeof(texel));
+                const float expected = row < 2 && x < Threads ? static_cast<float>(x) / 64.0f : 0.5f;
+                Require(texel == expected, "guest depth texel " + std::to_string(x) + " of row " + std::to_string(row) + " is " + std::to_string(texel) + ", expected " + std::to_string(expected) + ", " + order);
+            }
+        }
+    }
+}
+
 void TwoViewsCase(AgcDriver::VulkanDevice& device, std::uint8_t* block) {
     std::vector<std::uint32_t> userData(20, 0u);
     const auto first = TextureDescriptor(block, Format32Float, Type2D, TileLinear);
@@ -995,6 +1027,7 @@ int main() {
         const auto shaders = DepthFastClearHarness::Compile(*device);
         StoreBackCase(*device, shaders, block.Data());
         ArrayViewCase(*device, shaders, block.Data());
+        PlainAndOneLayerViewCase(*device, shaders, block.Data());
         LayeredArrayViewCase(*device, shaders, block.Data());
         MultisampledCase(*device, shaders, block.Data());
         AliasStorageColorControl(*device, block.Data());

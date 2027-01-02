@@ -303,13 +303,20 @@ Map MapDirectory(Device& device, std::uint32_t slot, const char* directory, cons
     return {std::move(canonical), std::move(path)};
 }
 
+std::int32_t ClientGate() {
+    auto& service = State();
+    std::lock_guard lock(service.mutex);
+    return service.initialized ? 0 : UsbStorage::ClientNotValid;
+}
+
 std::int32_t RegisterMapCallback(std::vector<MapRegistration>& registrations, std::uint32_t device, const char* directory,
                                  UsbStorageCallback callback, void* arg, const char* function) {
+    if (const std::int32_t gate = ClientGate(); gate != 0) return gate;
     if (directory == nullptr || callback == nullptr) return UsbStorage::InvalidArgument;
     const std::string canonical = CanonicalDirectory(directory, function);
     auto& service = State();
     std::lock_guard lock(service.mutex);
-    if (!service.initialized) throw std::runtime_error(std::string(function) + ": registering before sceUsbStorageInit is not implemented");
+    if (!service.initialized) return UsbStorage::ClientNotValid;
     const auto existing = std::find_if(registrations.begin(), registrations.end(), [&](const auto& registration) {
         return registration.device == device && registration.directory == canonical && registration.callback == callback;
     });
@@ -318,12 +325,26 @@ std::int32_t RegisterMapCallback(std::vector<MapRegistration>& registrations, st
     return 0;
 }
 
+std::unique_lock<std::recursive_mutex> HoldDispatch(Service& service) {
+    bool fromCallback = false;
+    {
+        std::lock_guard lock(service.mutex);
+        fromCallback = service.monitor != nullptr && scePthreadEqual(scePthreadSelf(), service.monitor) != 0;
+    }
+    std::unique_lock calling(service.dispatch, std::defer_lock);
+    if (!fromCallback) calling.lock();
+    return calling;
+}
+
 std::int32_t UnregisterMapCallback(std::vector<MapRegistration>& registrations, std::uint32_t device, const char* directory,
                                    UsbStorageCallback callback, const char* function) {
+    if (const std::int32_t gate = ClientGate(); gate != 0) return gate;
     if (directory == nullptr || callback == nullptr) return UsbStorage::InvalidArgument;
     const std::string canonical = CanonicalDirectory(directory, function);
     auto& service = State();
+    const auto calling = HoldDispatch(service);
     std::lock_guard lock(service.mutex);
+    if (!service.initialized) return UsbStorage::ClientNotValid;
     const auto found = std::find_if(registrations.begin(), registrations.end(), [&](const auto& registration) {
         return registration.device == device && registration.directory == canonical && registration.callback == callback;
     });
@@ -412,6 +433,7 @@ std::int32_t APS5_VABI sceUsbStorageTerm(void) {
 }
 
 std::int32_t APS5_VABI sceUsbStorageRegisterCallback(std::int32_t eventType, UsbStorageCallback callback, void* arg) {
+    if (const std::int32_t gate = ClientGate(); gate != 0) return gate;
     if (callback == nullptr) {
         return UsbStorage::InvalidArgument;
     }
@@ -420,7 +442,7 @@ std::int32_t APS5_VABI sceUsbStorageRegisterCallback(std::int32_t eventType, Usb
     }
     auto& service = State();
     std::lock_guard lock(service.mutex);
-    if (!service.initialized) throw std::runtime_error("sceUsbStorageRegisterCallback: registering before sceUsbStorageInit is not implemented");
+    if (!service.initialized) return UsbStorage::ClientNotValid;
     if (Registered(service, eventType, callback) != service.registrations.end()) {
         throw std::runtime_error("sceUsbStorageRegisterCallback: registering a registered callback again is not implemented");
     }
@@ -429,6 +451,7 @@ std::int32_t APS5_VABI sceUsbStorageRegisterCallback(std::int32_t eventType, Usb
 }
 
 std::int32_t APS5_VABI sceUsbStorageUnregisterCallback(std::int32_t eventType, UsbStorageCallback callback) {
+    if (const std::int32_t gate = ClientGate(); gate != 0) return gate;
     if (callback == nullptr) {
         return UsbStorage::InvalidArgument;
     }
@@ -436,14 +459,9 @@ std::int32_t APS5_VABI sceUsbStorageUnregisterCallback(std::int32_t eventType, U
         return UsbStorage::InvalidArgument;
     }
     auto& service = State();
-    bool fromCallback = false;
-    {
-        std::lock_guard lock(service.mutex);
-        fromCallback = service.monitor != nullptr && scePthreadEqual(scePthreadSelf(), service.monitor) != 0;
-    }
-    std::unique_lock calling(service.dispatch, std::defer_lock);
-    if (!fromCallback) calling.lock();
+    const auto calling = HoldDispatch(service);
     std::lock_guard lock(service.mutex);
+    if (!service.initialized) return UsbStorage::ClientNotValid;
     const auto found = Registered(service, eventType, callback);
     if (found != service.registrations.end()) {
         service.registrations.erase(found);
@@ -470,6 +488,7 @@ std::int32_t APS5_VABI sceUsbStorageUnregisterCallbackForMapUnavailable(std::uin
 }
 
 std::int32_t APS5_VABI sceUsbStorageGetDeviceInfo(std::uint32_t device, UsbStorageDeviceInfo* info) {
+    if (const std::int32_t gate = ClientGate(); gate != 0) return gate;
     if (info == nullptr) {
         return UsbStorage::InvalidArgument;
     }
@@ -504,6 +523,7 @@ static bool CopyOut(void* destination, const void* source, std::size_t bytes) {
 }
 
 std::int32_t APS5_VABI sceUsbStorageGetDeviceList(std::uint32_t* devices, std::int32_t* count) {
+    if (const std::int32_t gate = ClientGate(); gate != 0) return gate;
     if (devices == nullptr || count == nullptr) {
         return UsbStorage::InvalidArgument;
     }
@@ -524,6 +544,7 @@ std::int32_t APS5_VABI sceUsbStorageGetDeviceList(std::uint32_t* devices, std::i
 }
 
 std::int32_t APS5_VABI sceUsbStorageGetMountPointOfShellCore(std::uint32_t device, char* mountPoint) {
+    if (const std::int32_t gate = ClientGate(); gate != 0) return gate;
     if (mountPoint == nullptr) {
         return UsbStorage::InvalidArgument;
     }
@@ -539,6 +560,7 @@ std::int32_t APS5_VABI sceUsbStorageGetMountPointOfShellCore(std::uint32_t devic
 }
 
 bool APS5_VABI sceUsbStorageIsExist(std::uint32_t device, const char* directory, std::uint8_t* exists) {
+    if (const std::int32_t gate = ClientGate(); gate != 0) return false;
     if (exists == nullptr) throw std::runtime_error("sceUsbStorageIsExist: a null output is not implemented");
     auto& service = State();
     std::lock_guard lock(service.mutex);
@@ -554,6 +576,7 @@ bool APS5_VABI sceUsbStorageIsExist(std::uint32_t device, const char* directory,
 
 std::int32_t APS5_VABI sceUsbStorageRequestMap(std::uint32_t device, const char* directory, std::int32_t flags,
                                                std::uint64_t volumeSize, char* mountPoint, std::uint64_t* mountId) {
+    if (const std::int32_t gate = ClientGate(); gate != 0) return gate;
     auto& service = State();
     Map map;
     std::uint64_t volumeFlags = 0;
@@ -578,6 +601,7 @@ std::int32_t APS5_VABI sceUsbStorageRequestMap(std::uint32_t device, const char*
 }
 
 std::int32_t APS5_VABI sceUsbStorageRequestUnmap(std::uint32_t device, const char* directory) {
+    if (const std::int32_t gate = ClientGate(); gate != 0) return gate;
     if (directory == nullptr) {
         return UsbStorage::InvalidArgument;
     }
@@ -611,6 +635,7 @@ std::int32_t APS5_VABI sceUsbStorageRequestUnmap(std::uint32_t device, const cha
 }
 
 std::int32_t APS5_VABI sceUsbStorageGetdentsOpen(std::uint32_t device, std::int32_t* fd, std::uint64_t* bufferSize) {
+    if (const std::int32_t gate = ClientGate(); gate != 0) return gate;
     if (fd == nullptr || bufferSize == nullptr) {
         return UsbStorage::InvalidArgument;
     }
@@ -643,6 +668,7 @@ std::int32_t APS5_VABI sceUsbStorageGetdentsOpen(std::uint32_t device, std::int3
 }
 
 std::int32_t APS5_VABI sceUsbStorageGetdentsRead(std::int32_t fd, void* buffer, std::uint64_t bufferSize, std::uint64_t* bytesRead) {
+    if (const std::int32_t gate = ClientGate(); gate != 0) return gate;
     if (buffer == nullptr || bytesRead == nullptr) {
         return UsbStorage::InvalidArgument;
     }
@@ -685,6 +711,7 @@ std::int32_t APS5_VABI sceUsbStorageGetdentsRead(std::int32_t fd, void* buffer, 
 }
 
 std::int32_t APS5_VABI sceUsbStorageGetdentsClose(std::int32_t fd) {
+    if (const std::int32_t gate = ClientGate(); gate != 0) return gate;
     auto& service = State();
     std::lock_guard lock(service.mutex);
     if (service.scans.erase(fd) == 1) {
@@ -701,6 +728,7 @@ int APS5_VABI sceUsbStorageClearFakeWriteProtection() {
 
 std::int32_t APS5_VABI sceUsbStorageRequestMapWSB(std::uint32_t device, const char* subpath, std::int32_t flags,
                                                   std::int32_t unknown, char* mountPath, std::int32_t* status) {
+    if (const std::int32_t gate = ClientGate(); gate != 0) return gate;
     auto& service = State();
     Map map;
     std::uint64_t volumeFlags = 0;

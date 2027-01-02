@@ -19,9 +19,28 @@ static void Status(int actual, int expected, const std::string& message) {
     if (actual != expected) throw std::runtime_error(message);
 }
 
-static void Invalid(std::string_view api, uintptr_t handle) {
+static void Invalid(std::string_view api, uintptr_t handle, bool expectQueryError) {
     alignas(16) std::array<unsigned char, 128> output;
     output.fill(0xa5);
+    if (api == "query") {
+        if (expectQueryError) {
+            Status(sceNgs2VoiceQueryInfo(handle, SCE_NGS2_VOICE_INFO_CHANNELS, output.data(), sizeof(Ngs2VoiceChannelsInfo)), InvalidVoice,
+                "query returned the wrong invalid-voice error for a high-address non-voice handle");
+            Require(std::all_of(output.begin(), output.end(), [](auto byte) { return byte == 0xa5; }));
+            return;
+        }
+        bool faulted = false;
+        try {
+            sceNgs2VoiceQueryInfo(handle, 0x4001u, output.data(), sizeof(Ngs2VoiceChannelsInfo));
+        } catch (const std::runtime_error& error) {
+            const std::string message = error.what();
+            faulted = message.find("sceNgs2VoiceQueryInfo") != std::string::npos &&
+                message.find("faults on") != std::string::npos;
+        }
+        if (!faulted) throw std::runtime_error("query did not guest-fault for a low-address handle");
+        Require(std::all_of(output.begin(), output.end(), [](auto byte) { return byte == 0xa5; }));
+        return;
+    }
     const Ngs2VoiceEventParam event{{sizeof(Ngs2VoiceEventParam), 0, SCE_NGS2_VOICE_PARAM_EVENT}, SCE_NGS2_VOICE_EVENT_STOP_IMM};
     const Ngs2VoiceCommand command{2, 0, 4, 0, {.u = SCE_NGS2_VOICE_EVENT_STOP_IMM}};
     int result = 0;
@@ -29,7 +48,6 @@ static void Invalid(std::string_view api, uintptr_t handle) {
     else if (api == "commands") result = sceNgs2VoiceRunCommands(handle, &command, 1);
     else if (api == "state") result = sceNgs2VoiceGetState(handle, reinterpret_cast<Ngs2VoiceState*>(output.data()), sizeof(Ngs2SamplerVoiceState));
     else if (api == "port") result = sceNgs2VoiceGetPortInfo(handle, 0, reinterpret_cast<Ngs2VoicePortInfo*>(output.data()), sizeof(Ngs2VoicePortInfo));
-    else if (api == "query") result = sceNgs2VoiceQueryInfo(handle, SCE_NGS2_VOICE_INFO_CHANNELS, output.data(), sizeof(Ngs2VoiceChannelsInfo));
     else if (api == "flags") result = sceNgs2VoiceGetStateFlags(handle, reinterpret_cast<std::uint32_t*>(output.data()));
     else if (api == "owner") result = sceNgs2VoiceGetOwner(handle, reinterpret_cast<uintptr_t*>(output.data()), reinterpret_cast<std::uint32_t*>(output.data() + 16));
     else throw std::runtime_error("unknown voice API test selection");
@@ -93,14 +111,14 @@ int main(int argc, char** argv) {
     try {
         if (argc > 2 || (argc == 2 && std::find(Names.begin(), Names.end(), std::string_view(argv[1])) == Names.end())) throw std::runtime_error("unknown voice API test selection");
         const auto selected = [&](auto name) { return argc == 1 || std::string_view(argv[1]) == name; };
-        for (auto name : Names) if (selected(name)) { Invalid(name, 0); Invalid(name, 0x1234); }
+        for (auto name : Names) if (selected(name)) { Invalid(name, 0, false); Invalid(name, 0x1234, false); }
         Status(sceNgs2VoiceControl(0x1234, nullptr), NullList, "Control parameter-list precedence differs from PS5");
         Status(sceNgs2VoiceGetState(0x1234, nullptr, 0), InvalidVoice, "GetState checked output before the voice");
         Status(sceNgs2VoiceGetOwner(0x1234, nullptr, nullptr), InvalidVoice, "GetOwner checked output before the voice");
         const auto system = CreateSystem();
         const auto rack = CreateRack(system, SCE_NGS2_RACK_ID_SAMPLER);
         const auto voice = Voice(rack);
-        for (auto name : Names) if (selected(name)) { Invalid(name, system); Invalid(name, rack); }
+        for (auto name : Names) if (selected(name)) { Invalid(name, system, true); Invalid(name, rack, true); }
         Status(sceNgs2VoiceControl(voice, nullptr), NullList, "live voice lost the null parameter-list error");
         Status(sceNgs2VoiceGetState(voice, nullptr, 0), SCE_NGS2_ERROR_INVALID_OUT_SIZE, "GetState checked null output before its minimum size");
         Status(sceNgs2VoiceGetState(voice, nullptr, sizeof(Ngs2VoiceState) - 1), SCE_NGS2_ERROR_INVALID_OUT_SIZE, "GetState lost its minimum-size boundary");
@@ -154,7 +172,7 @@ int main(int argc, char** argv) {
         Status(sceNgs2VoiceRunCommands(voice, &badLevels, 1), SCE_NGS2_ERROR_INVALID_OUT_ADDRESS, "VoiceRunCommands accepted unreadable matrix levels");
         Require(errno == 71);
         Require(sceNgs2RackDestroy(rack, nullptr) == SCE_NGS2_OK);
-        for (auto name : Names) if (selected(name)) Invalid(name, voice);
+        for (auto name : Names) if (selected(name)) Invalid(name, voice, true);
         Require(sceNgs2SystemDestroy(system, nullptr) == SCE_NGS2_OK);
         if (argc == 1) MatrixInfo();
         std::cout << "NGS2 invalid voice errors, outputs and precedence checked\n";

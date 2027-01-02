@@ -16,11 +16,11 @@ void Require(bool condition) {
 void TestSysconfPositiveParameters() {
     *__error_nid_postfix() = 42;
     const auto nprocConf = sysconf_nid_postfix(57);
-    Require(nprocConf > 0);
+    Require(nprocConf == 16);
     Require(*__error_nid_postfix() == 42);
 
     const auto nprocOnln = sysconf_nid_postfix(58);
-    Require(nprocOnln > 0);
+    Require(nprocOnln == 16);
     Require(nprocOnln <= nprocConf);
     Require(*__error_nid_postfix() == 42);
 

@@ -42,6 +42,21 @@ static char Permissions(std::uintptr_t address) {
     return result;
 }
 
+static std::uintptr_t MappingEnd(std::uintptr_t address) {
+    std::FILE* maps = std::fopen("/proc/self/maps", "r");
+    Require(maps != nullptr);
+    char line[512];
+    while (std::fgets(line, sizeof(line), maps) != nullptr) {
+        unsigned long long low = 0;
+        unsigned long long high = 0;
+        if (std::sscanf(line, "%llx-%llx", &low, &high) != 2 || address < low || address >= high) continue;
+        std::fclose(maps);
+        return static_cast<std::uintptr_t>(high);
+    }
+    std::fclose(maps);
+    return 0;
+}
+
 struct WorkerContext {
     std::atomic<bool> queried{false};
     void* local = nullptr;
@@ -55,6 +70,7 @@ static void* APS5_VABI Worker(void* arg) {
     int local = 0;
     context.local = &local;
     context.result = sceKernelIsStack(&local, &context.start, &context.end);
+    Require(MappingEnd(reinterpret_cast<std::uintptr_t>(context.end) - 1) >= reinterpret_cast<std::uintptr_t>(context.end) + 0x10000);
     context.queried.store(true);
     return nullptr;
 }
@@ -89,6 +105,13 @@ static void APS5_VABI Entry(void* arguments) {
     Require(high - low >= SmallestStack);
     Require(Permissions(low) == 'w' && Permissions(high - 1) == 'w');
     Require(Permissions(low - 1) == '-');
+    Require(Permissions(high) == 'w');
+    Require(MappingEnd(high - 1) >= high + 0x10000);
+    auto* const above = reinterpret_cast<volatile unsigned char*>(high);
+    const unsigned char saved = *above;
+    *above = 0x5a;
+    Require(*above == 0x5a);
+    *above = saved;
 
     const auto self = scePthreadSelf();
     Require(!initialThread || self == initialThread);

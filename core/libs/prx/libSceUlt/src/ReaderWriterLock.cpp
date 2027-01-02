@@ -117,20 +117,27 @@ int APS5_VABI sceUltReaderWriterLockCreate(void* rwlock, const char* name, void*
     if (rwlock == nullptr) {
         return ULT_ERROR_NULL;
     }
-    if (waitingQueueResourcePool != nullptr && !UltWaitingPoolExists(waitingQueueResourcePool)) {
-        return ULT_ERROR_INVALID;
-    }
     auto state = std::make_shared<UltReaderWriterLockState>();
     state->_waitingPool = waitingQueueResourcePool;
     if (!CopyUltName(state->_name, name)) return ULT_ERROR_NULL;
-    auto& shard = gLockShards[RwShardIndex(rwlock)];
-    std::lock_guard<std::mutex> lock(shard.mutex);
-    if (shard.entries.contains(rwlock)) {
-        return ULT_ERROR_STATE;
-    }
-    if (!ClearUltObject(rwlock, 256)) return ULT_ERROR_NULL;
-    shard.entries[rwlock] = std::move(state);
-    return ULT_OK;
+    struct Registration {
+        void* rwlock;
+        std::shared_ptr<UltReaderWriterLockState> state;
+    } registration{rwlock, std::move(state)};
+    return UltWithReaderWriterLockCreateLocks(
+        waitingQueueResourcePool,
+        [](void* context) -> int {
+            auto& pending = *static_cast<Registration*>(context);
+            auto& shard = gLockShards[RwShardIndex(pending.rwlock)];
+            std::lock_guard<std::mutex> lock(shard.mutex);
+            if (shard.entries.contains(pending.rwlock)) {
+                return ULT_ERROR_STATE;
+            }
+            if (!ClearUltObject(pending.rwlock, 256)) return ULT_ERROR_NULL;
+            shard.entries[pending.rwlock] = std::move(pending.state);
+            return ULT_OK;
+        },
+        &registration);
 }
 
 int APS5_VABI sceUltReaderWriterLockDestroy(void* rwlock) {

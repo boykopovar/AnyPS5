@@ -1,4 +1,5 @@
 #include "prx/libSceVideoArbitration/include/Api.hpp"
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
@@ -54,12 +55,16 @@ int APS5_VABI sceVideoArbitrationEnable(std::uint64_t reserved, void* callback) 
 int APS5_VABI sceVideoArbitrationInitialize(const void* param) {
     if (param == nullptr) return SCE_VIDEO_ARBITRATION_ERROR_INVALID_ARGUMENT;
     VideoArbitrationParam localParam{};
-    if (!GuestCopyIn_nid_no_patch(&localParam, param, sizeof(localParam))) {
-        return SCE_VIDEO_ARBITRATION_ERROR_INVALID_ARGUMENT;
-    }
+    const int savedErrno = errno;
+    const bool sizeRead = GuestCopyIn_nid_no_patch(&localParam.size, param, sizeof(localParam.size));
+    errno = savedErrno;
+    if (!sizeRead) GuestFault_nid_no_patch(__func__);
     if (localParam.size != VideoArbitrationParamSize) {
         return SCE_VIDEO_ARBITRATION_ERROR_INVALID_ARGUMENT;
     }
+    const bool paramRead = GuestCopyIn_nid_no_patch(&localParam, param, sizeof(localParam));
+    errno = savedErrno;
+    if (!paramRead) GuestFault_nid_no_patch(__func__);
     std::lock_guard<std::mutex> lock(g_mutex);
     if (g_initialized) return SCE_VIDEO_ARBITRATION_ERROR_ALREADY_INITIALIZED;
     g_initialized = true;

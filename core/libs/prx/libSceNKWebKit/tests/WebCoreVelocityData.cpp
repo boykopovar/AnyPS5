@@ -132,7 +132,6 @@ void TestDeltaEqualToThreshold() {
 TextStream NewStream(unsigned flags, bool multiLine, int indent) {
     StringBuilder builder{String()};
     builder.shouldCrashOnOverflow = true;
-    builder.is8Bit = true;
     TextStream stream{builder};
     stream.formattingFlags = flags;
     stream.multiLineMode = multiLine;

@@ -133,7 +133,7 @@ constexpr Case Cases[]{
     {"short", 1024, 3},
     {"empty", 1024, 0},
     {"split", BlockBytes - 4, 1024},
-    {"swizzled", 1024, 1024, true},
+    {"swizzle bit without index", 1024, 1024, true},
     {"wrapped offset", 1024, 16, false, true},
     {"structured", 1024, 37, false, false, 16},
     {"structured partial", 1024, 10, false, false, 6},
@@ -207,9 +207,9 @@ void Run(AgcDriver::VulkanDevice& device, GuestBlock& guest, std::uint32_t compo
             const std::uint32_t offset = (test.wrappedIndex ? 0xfffffff8u : test.wrap ? 0xfffffffcu : test.stride != 0u ? 0u : lane * 16u) + component * 4u;
             std::uint32_t value = 0;
             const bool structuredInBounds = test.oob == 2u ? test.records != 0u : lane < test.records && (test.oob == 1u || offset + 4u <= test.stride);
-            const bool inBounds = test.stride != 0u ? structuredInBounds : test.records >= 4u && offset <= test.records - 4u && (!test.swizzle || test.wrappedIndex || offset <= 1020u);
+            const bool inBounds = test.stride != 0u ? structuredInBounds : test.records >= 4u && offset <= test.records - 4u;
             if (inBounds) {
-                const auto physical = test.base + (test.wrappedIndex ? offset + 8u : test.stride != 0u ? lane * test.stride + offset : offset * (test.swizzle ? 8u : 1u));
+                const auto physical = test.base + (test.wrappedIndex ? offset + 8u : test.stride != 0u ? lane * test.stride + offset : offset);
                 std::memcpy(&value, reinterpret_cast<const std::byte*>(expected.data()) + physical, 4u);
             }
             expected[OutputBase / 4u + lane * 4u + component] = value;
@@ -228,6 +228,7 @@ int main(int argc, char** argv) {
     try {
         const auto components = argc > 1 ? static_cast<std::uint32_t>(std::strtoul(argv[1], nullptr, 10)) : 4u;
         Require(components >= 2u && components <= 4u, "runtime buffer spans: invalid component count");
+        const bool defaults = argc == 1 || (argc > 2 && std::string_view(argv[2]) == "--defaults");
         const bool checkSpan = argc > 2 && std::string_view(argv[2]) == "--check-spans";
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
@@ -264,7 +265,7 @@ int main(int argc, char** argv) {
             for (const bool coherent : {false, true}) {
                 if (!selectedCoherent.empty() && coherent != (selectedCoherent == "1")) continue;
                 for (const bool barrier : {false, true}) {
-                    if (argc == 1 && barrier) continue;
+                    if (defaults && barrier) continue;
                     for (const auto& test : Cases) {
                         Run(*device, guest, components, wave, coherent, barrier, test, checkSpan);
                         ++checked;

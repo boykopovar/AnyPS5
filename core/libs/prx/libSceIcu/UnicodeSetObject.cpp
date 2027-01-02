@@ -3,6 +3,16 @@
 // https://github.com/unicode-org/icu/blob/84e1f26ea77152936e70d53178a816dbfbf69989/icu4c/source/common/unifilt.cpp
 // https://github.com/unicode-org/icu/blob/84e1f26ea77152936e70d53178a816dbfbf69989/icu4c/source/common/usetiter.cpp
 // https://github.com/unicode-org/icu/blob/84e1f26ea77152936e70d53178a816dbfbf69989/icu4c/source/common/unifunct.cpp
+// https://github.com/unicode-org/icu/blob/84e1f26ea77152936e70d53178a816dbfbf69989/icu4c/source/common/unicode/rep.h
+// https://github.com/unicode-org/icu/blob/84e1f26ea77152936e70d53178a816dbfbf69989/icu4c/source/common/unistr.cpp
+//
+// The notices of rep.h and unistr.cpp, verbatim:
+//   © 2016 and later: Unicode, Inc. and others.
+//   License & terms of use: http://www.unicode.org/copyright.html
+//   Copyright (C) 1999-2012, International Business Machines Corporation and
+//   others. All Rights Reserved.
+//   Copyright (C) 1999-2016, International Business Machines Corporation and
+//   others. All Rights Reserved.
 //
 // The notice of uniset.cpp, verbatim:
 //   © 2016 and later: Unicode, Inc. and others.
@@ -352,6 +362,10 @@ std::int8_t Advance(void* self, bool wholeRange) {
     return 1;
 }
 
+const void* APS5_VABI ReplaceableClassId(const void*) {
+    return nullptr;
+}
+
 Slot VirtualSlot(const void* object, std::size_t index) {
     const Slot* table = nullptr;
     Slot slot = nullptr;
@@ -612,6 +626,51 @@ void Icu::ApplyIntPropertyValue(void* object, std::int32_t property, std::int32_
 }
 
 extern "C" {
+
+void APS5_VABI _ZN6icu_6811ReplaceableC2ERKS0__nid_postfix(void* self, const void*) {
+    static const Vtable<11> table{
+        0, nullptr,
+        {At(&_ZN6icu_6811ReplaceableD1Ev_nid_postfix),
+         At(&_ZN6icu_6811ReplaceableD0Ev_nid_postfix),
+         At(&ReplaceableClassId),
+         At(&__cxa_pure_virtual_nid_postfix),
+         At(&__cxa_pure_virtual_nid_postfix),
+         At(&__cxa_pure_virtual_nid_postfix),
+         At(&_ZNK6icu_6811Replaceable11hasMetaDataEv_nid_postfix),
+         At(&_ZNK6icu_6811Replaceable5cloneEv_nid_postfix),
+         At(&__cxa_pure_virtual_nid_postfix),
+         At(&__cxa_pure_virtual_nid_postfix),
+         At(&__cxa_pure_virtual_nid_postfix)}};
+    const Slot* addressPoint = table.slots;
+    if (!self || !GuestCopyOut_nid_no_patch(self, &addressPoint, sizeof(addressPoint))) APS5_INVALID_ARG_EX;
+}
+
+void APS5_VABI _ZN6icu_6811ReplaceableD0Ev_nid_postfix(void* self) {
+    _ZN6icu_6811ReplaceableD1Ev_nid_postfix(self);
+    if (self) uprv_free_nid_postfix(self);
+}
+
+void APS5_VABI _ZN6icu_6811ReplaceableD1Ev_nid_postfix(void* self) {
+    _ZN6icu_6811ReplaceableD2Ev_nid_postfix(self);
+}
+
+void APS5_VABI _ZN6icu_6811ReplaceableD2Ev_nid_postfix(void*) {}
+
+std::int8_t APS5_VABI _ZNK6icu_6811Replaceable11hasMetaDataEv_nid_postfix(const void*) {
+    return 1;
+}
+
+void* APS5_VABI _ZNK6icu_6811Replaceable5cloneEv_nid_postfix(const void*) {
+    return nullptr;
+}
+
+char16_t APS5_VABI _ZNK6icu_6811Replaceable6charAtEi_nid_postfix(const void* self, std::int32_t offset) {
+    return TextCharAt(self, offset);
+}
+
+std::int32_t APS5_VABI _ZNK6icu_6811Replaceable8char32AtEi_nid_postfix(const void* self, std::int32_t offset) {
+    return TextChar32At(self, offset);
+}
 
 void APS5_VABI _ZN6icu_6810UnicodeSetC2Ev_nid_postfix(void* self) {
     Construct(self, std::make_unique<icu::UnicodeSet>());

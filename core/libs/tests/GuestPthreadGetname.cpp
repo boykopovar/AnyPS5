@@ -1,7 +1,9 @@
+#include "prx/libc/include/GuestErrno.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include "SceTypes.hpp"
 #include <array>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -73,8 +75,37 @@ static void CheckUnusableBuffers(Pthread self, Pthread joined) {
     Require(munmap_nid_postfix(memory, 3 * Page) == 0);
 }
 
+static void CheckErrno(Pthread self) {
+    char name[64];
+    char* const low = reinterpret_cast<char*>(0x10);
+    const auto noThread = reinterpret_cast<Pthread>(0x10);
+    struct Case { const char* call; bool posix; Pthread thread; char* buffer; int result; int error; };
+    const Case cases[] = {
+        {"scePthreadGetname, null buffer", false, self, nullptr, SCE_KERNEL_ERROR_EFAULT, 14},
+        {"scePthreadGetname, buffer 0x10", false, self, low, SCE_KERNEL_ERROR_EFAULT, 14},
+        {"scePthreadGetname, null thread", false, nullptr, name, SCE_KERNEL_ERROR_ESRCH, 77},
+        {"scePthreadGetname, thread 0x10", false, noThread, name, SCE_KERNEL_ERROR_ESRCH, 77},
+        {"scePthreadGetname", false, self, name, 0, 77},
+        {"pthread_getname_np, null buffer", true, self, nullptr, GUEST_EFAULT, 14},
+        {"pthread_getname_np, buffer 0x10", true, self, low, GUEST_EFAULT, 14},
+        {"pthread_getname_np, null thread", true, nullptr, name, GUEST_ESRCH, 77},
+        {"pthread_getname_np", true, self, name, 0, 77},
+    };
+    bool passed = true;
+    for (const auto& entry : cases) {
+        *__error_nid_postfix() = 77;
+        const int result = entry.posix ? pthread_getname_np_nid_postfix(entry.thread, entry.buffer) : scePthreadGetname(entry.thread, entry.buffer);
+        const int error = *__error_nid_postfix();
+        if (result == entry.result && error == entry.error) continue;
+        passed = false;
+        std::fprintf(stderr, "%s: result 0x%x errno %d; expected 0x%x errno %d\n", entry.call, static_cast<unsigned>(result), error, static_cast<unsigned>(entry.result), entry.error);
+    }
+    Require(passed);
+}
+
 int main() {
     const Pthread self = pthread_self_nid_postfix();
+    CheckErrno(self);
     for (const char* name : {"", "A", "AnyPS5Probe", "0123456789012345678901234567890"}) {
         Require(pthread_rename_np_nid_postfix(self, name) == 0);
         RequireName(self, name);

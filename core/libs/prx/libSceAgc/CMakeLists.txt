@@ -134,6 +134,21 @@ if(BUILD_TESTING)
     endif()
 endif()
 
+add_test_executable(agc_acb_initialize_hardware_tests EXCLUDE_FROM_ALL tests/AcbInitializeHardware.cpp)
+target_include_directories(agc_acb_initialize_hardware_tests PRIVATE ${LIBS_INCLUDE_DIR})
+target_link_libraries(agc_acb_initialize_hardware_tests PRIVATE libSceAgc libc)
+configure_windows_unwind(agc_acb_initialize_hardware_tests)
+if(BUILD_TESTING)
+    set_target_properties(agc_acb_initialize_hardware_tests PROPERTIES EXCLUDE_FROM_ALL OFF)
+    foreach(mode uninitialized 0 8 10 13)
+        add_test(NAME agc_acb_initialize_hardware_${mode} COMMAND agc_acb_initialize_hardware_tests ${mode})
+        if(WIN32)
+            set_tests_properties(agc_acb_initialize_hardware_${mode} PROPERTIES ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+        endif()
+    endforeach()
+endif()
+
 add_test_executable(agc_draw_index_multi_instanced_tests EXCLUDE_FROM_ALL tests/DrawIndexMultiInstanced.cpp)
 target_include_directories(agc_draw_index_multi_instanced_tests PRIVATE ${LIBS_INCLUDE_DIR})
 target_link_libraries(agc_draw_index_multi_instanced_tests PRIVATE libSceAgc libc)
@@ -253,9 +268,30 @@ if(BUILD_TESTING)
     endif()
 endif()
 
+add_library(agc_test_packet OBJECT EXCLUDE_FROM_ALL
+        Command/src/Packet.cpp
+)
+add_library(agc_test_memory OBJECT EXCLUDE_FROM_ALL
+        Command/src/Memory.cpp
+)
+add_library(agc_test_control OBJECT EXCLUDE_FROM_ALL
+        Command/src/Control.cpp
+)
+add_library(agc_test_branch OBJECT EXCLUDE_FROM_ALL
+        Cb/src/Branch.cpp
+)
+add_library(agc_test_data OBJECT EXCLUDE_FROM_ALL
+        Acb/src/Memory.cpp
+        DcbFlow/src/Memory.cpp
+)
+foreach(target IN ITEMS agc_test_packet agc_test_memory agc_test_control agc_test_branch agc_test_data)
+    target_include_directories(${target} PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(${target} PRIVATE libSceAgcDriver libc)
+endforeach()
+
 add_test_executable(agc_register_command_tests EXCLUDE_FROM_ALL
         tests/RegisterCommands.cpp
-        Command/src/Packet.cpp
+        $<TARGET_OBJECTS:agc_test_packet>
         Cb/src/Registers.cpp
         DcbState/src/Registers.cpp
         Patch/src/IndirectRegisters.cpp
@@ -274,10 +310,10 @@ endif()
 
 add_test_executable(agc_cb_cond_write_tests EXCLUDE_FROM_ALL
         tests/CbCondWrite.cpp
-        Command/src/Packet.cpp
-        Command/src/Memory.cpp
-        Command/src/Control.cpp
-        Cb/src/Branch.cpp
+        $<TARGET_OBJECTS:agc_test_packet>
+        $<TARGET_OBJECTS:agc_test_memory>
+        $<TARGET_OBJECTS:agc_test_control>
+        $<TARGET_OBJECTS:agc_test_branch>
 )
 target_include_directories(agc_cb_cond_write_tests PRIVATE ${LIBS_INCLUDE_DIR})
 target_link_libraries(agc_cb_cond_write_tests PRIVATE libSceAgcDriver libc)
@@ -319,7 +355,7 @@ endif()
 
 add_test_executable(agc_end_of_pipe_address_header_read_tests EXCLUDE_FROM_ALL
         tests/EndOfPipeAddressHeaderRead.cpp
-        Command/src/Packet.cpp
+        $<TARGET_OBJECTS:agc_test_packet>
         Patch/src/QueueEndOfPipeAction.cpp
 )
 target_include_directories(agc_end_of_pipe_address_header_read_tests PRIVATE ${LIBS_INCLUDE_DIR})
@@ -362,8 +398,8 @@ endif()
 
 add_test_executable(agc_branch_patch_tests EXCLUDE_FROM_ALL
         tests/BranchPatch.cpp
-        Command/src/Packet.cpp
-        Cb/src/Branch.cpp
+        $<TARGET_OBJECTS:agc_test_packet>
+        $<TARGET_OBJECTS:agc_test_branch>
         Patch/src/Branch.cpp
 )
 target_include_directories(agc_branch_patch_tests PRIVATE ${LIBS_INCLUDE_DIR})
@@ -380,8 +416,8 @@ endif()
 
 add_test_executable(agc_predication_tests EXCLUDE_FROM_ALL
         tests/Predication.cpp
-        Command/src/Packet.cpp
-        Command/src/Control.cpp
+        $<TARGET_OBJECTS:agc_test_packet>
+        $<TARGET_OBJECTS:agc_test_control>
         DcbState/src/Predication.cpp
         DcbDraw/src/IndexBuffer.cpp
         Predication/src/Predication.cpp
@@ -583,10 +619,9 @@ endif()
 
 add_test_executable(agc_dma_data_tests EXCLUDE_FROM_ALL
         tests/DmaData.cpp
-        Command/src/Packet.cpp
-        Command/src/Memory.cpp
-        Acb/src/Memory.cpp
-        DcbFlow/src/Memory.cpp
+        $<TARGET_OBJECTS:agc_test_packet>
+        $<TARGET_OBJECTS:agc_test_memory>
+        $<TARGET_OBJECTS:agc_test_data>
         Patch/src/Dma.cpp
 )
 target_include_directories(agc_dma_data_tests PRIVATE ${LIBS_INCLUDE_DIR})
@@ -603,10 +638,9 @@ endif()
 
 add_test_executable(agc_write_data_patch_tests EXCLUDE_FROM_ALL
         tests/WriteDataPatch.cpp
-        Command/src/Packet.cpp
-        Command/src/Memory.cpp
-        Acb/src/Memory.cpp
-        DcbFlow/src/Memory.cpp
+        $<TARGET_OBJECTS:agc_test_packet>
+        $<TARGET_OBJECTS:agc_test_memory>
+        $<TARGET_OBJECTS:agc_test_data>
         Patch/src/WaitRegMem.cpp
 )
 target_include_directories(agc_write_data_patch_tests PRIVATE ${LIBS_INCLUDE_DIR})
@@ -623,10 +657,9 @@ endif()
 
 add_test_executable(agc_prime_utcl2_tests EXCLUDE_FROM_ALL
         tests/PrimeUtcl2.cpp
-        Command/src/Packet.cpp
-        Command/src/Memory.cpp
-        Acb/src/Memory.cpp
-        DcbFlow/src/Memory.cpp
+        $<TARGET_OBJECTS:agc_test_packet>
+        $<TARGET_OBJECTS:agc_test_memory>
+        $<TARGET_OBJECTS:agc_test_data>
         DcbState/src/Display.cpp
 )
 target_include_directories(agc_prime_utcl2_tests PRIVATE ${LIBS_INCLUDE_DIR})
@@ -643,9 +676,9 @@ endif()
 
 add_test_executable(agc_cond_exec_patch_tests EXCLUDE_FROM_ALL
         tests/CondExecPatch.cpp
-        Command/src/Packet.cpp
-        Command/src/Memory.cpp
-        Command/src/Control.cpp
+        $<TARGET_OBJECTS:agc_test_packet>
+        $<TARGET_OBJECTS:agc_test_memory>
+        $<TARGET_OBJECTS:agc_test_control>
         DcbFlow/src/Sync.cpp
         Acb/src/Sync.cpp
         Patch/src/CondExec.cpp
