@@ -1963,12 +1963,13 @@ void KeepReceiveError(Socket& socket) {
 }
 #endif
 #ifdef _WIN32
-bool ResetAlreadyReported(Socket& socket, int flags) {
-    if (socket.type != 1 || !GuestSockets::IsStreamReset(WSAGetLastError())) return false;
+bool StreamEndAlreadyReported(Socket& socket, int flags) {
+    const int ended = socket.type == 1 ? GuestSockets::StreamEndError(WSAGetLastError()) : 0;
+    if (ended == 0) return false;
     std::lock_guard lock(socket.modeMutex);
     if (socket.options.reportedError != 0) return true;
-    if ((flags & GuestPeek) == 0) socket.options.reportedError = WSAECONNRESET;
-    WSASetLastError(WSAECONNRESET);
+    if ((flags & GuestPeek) == 0) socket.options.reportedError = ended;
+    WSASetLastError(ended);
     return false;
 }
 #endif
@@ -2005,7 +2006,7 @@ std::int64_t ReportReset(Socket& socket, int flags, std::int64_t received) {
 #endif
 std::int64_t WithReportedEnd(Socket& socket, int flags, std::int64_t received) {
 #ifdef _WIN32
-    return received < 0 && ResetAlreadyReported(socket, flags) ? 0 : received;
+    return received < 0 && StreamEndAlreadyReported(socket, flags) ? 0 : received;
 #elif defined(__linux__)
     return ReportReset(socket, flags, received);
 #else
@@ -2813,7 +2814,7 @@ int APS5_VABI getsockopt_nid_postfix(int descriptor, int level, int option,
     const int error = level == 0    ? GuestSockets::GetIpLevelOption(socket->options, socket->family == 2, socket->type == 2, option, value, &declared)
                       : level == 6  ? GuestSockets::GetTcpLevelOption(native, socket->options, socket->family != GuestUnix && socket->type == 1, option, value, &declared)
                       : level == 41 ? GuestSockets::GetIpv6LevelOption(native, socket->family == 28, option, value, &declared)
-                                    : GuestSockets::GetSocketLevelOption(native, socket->options, socket->family, socket->type, option, value, &declared, MayLoseReset(*socket));
+                                    : GuestSockets::GetSocketLevelOption(native, socket->options, socket->family, socket->type, option, value, &declared, MayLoseReset(*socket), socket->receiveShut);
     if (error != 0) return Fail(error);
     return GuestCopyOut_nid_no_patch(length, &declared, sizeof(declared)) ? 0 : Fail(14);
 }

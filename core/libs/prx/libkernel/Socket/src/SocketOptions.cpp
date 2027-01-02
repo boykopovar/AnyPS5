@@ -348,7 +348,7 @@ bool NativeListening(std::uintptr_t native, bool& listening) {
     return true;
 }
 
-int GetSocketLevelOption(std::uintptr_t native, SocketOptionState& state, int family, int type, int option, void* value, std::uint32_t* length, bool mayLoseReset) {
+int GetSocketLevelOption(std::uintptr_t native, SocketOptionState& state, int family, int type, int option, void* value, std::uint32_t* length, bool mayLoseReset, [[maybe_unused]] bool receiveShut) {
     const auto handle = static_cast<NativeHandle>(native);
     if (option == GuestAcceptFilter) {
         bool listening = false;
@@ -398,8 +398,8 @@ int GetSocketLevelOption(std::uintptr_t native, SocketOptionState& state, int fa
         socklen_t size = sizeof(pending);
         if (::getsockopt(handle, SOL_SOCKET, SO_ERROR, reinterpret_cast<NativeOptionOutput>(&pending), &size)) return HostError();
 #ifdef _WIN32
-        if (type == 1 && (pending == 0 ? StreamWasReset(handle) : IsStreamReset(pending))) pending = WSAECONNRESET;
-        if (pending != 0 && pending == state.reportedError) pending = 0;
+        if (type == 1) pending = StreamPendingError(handle, pending, receiveShut);
+        if (pending != 0 && AlreadyReported(pending, state.reportedError)) pending = 0;
         else if (pending != 0) state.reportedError = pending;
 #else
         if (pending == 0) pending = std::exchange(state.keptError, 0);

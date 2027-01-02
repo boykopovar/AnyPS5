@@ -1191,7 +1191,8 @@ bool message_flags_supported(int flags, int accepted) {
 
 #ifdef _WIN32
 bool receive_shut_down(const Sock& socket) {
-    return WSAGetLastError() == WSAESHUTDOWN && (socket.native->shutdownFlags.load() & KernelSocketPoll::ReceiveShut) != 0;
+    const int error = WSAGetLastError();
+    return (error == WSAESHUTDOWN || (socket.type == NET_SOCK_STREAM && error == WSAECONNABORTED)) && (socket.native->shutdownFlags.load() & KernelSocketPoll::ReceiveShut) != 0;
 }
 #endif
 
@@ -1341,6 +1342,10 @@ int native_message_flags(int flags) {
 
 constexpr int RECEIVE_NOTHING = -1;
 
+bool stream_receive_shut(const Sock& socket) {
+    return socket.type == NET_SOCK_STREAM && !socket.aborted && (socket.native->shutdownFlags.load() & KernelSocketPoll::ReceiveShut) != 0;
+}
+
 #ifdef __linux__
 Sock* stream_that_may_lose_reset(int s, const Sock& socket) {
     const auto it = g_socks.find(s);
@@ -1383,13 +1388,14 @@ int receive_error(int s, const Sock& socket, int flags) {
     const int error = WSAGetLastError();
     if (receive_shut_down(socket)) return RECEIVE_NOTHING;
     if (socket.type == NET_SOCK_DGRAM && error == WSAECONNRESET) return NET_ECONNREFUSED;
-    if (socket.type != NET_SOCK_STREAM || !GuestSockets::IsStreamReset(error)) return net_error(error);
+    const int ended = socket.type == NET_SOCK_STREAM ? GuestSockets::StreamEndError(error) : 0;
+    if (ended == 0) return net_error(error);
     std::lock_guard lk(g_mutex);
     const auto it = g_socks.find(s);
-    if (it == g_socks.end() || it->second.native != socket.native) return net_error(WSAECONNRESET);
+    if (it == g_socks.end() || it->second.native != socket.native) return net_error(ended);
     if (it->second.reported_error != 0) return RECEIVE_NOTHING;
-    if ((flags & NET_MSG_PEEK) == 0) it->second.reported_error = WSAECONNRESET;
-    return net_error(WSAECONNRESET);
+    if ((flags & NET_MSG_PEEK) == 0) it->second.reported_error = ended;
+    return net_error(ended);
 #elif defined(__linux__)
     const int error = errno;
     if (!GuestSockets::EndsStream(error)) return net_error(error);
@@ -1427,6 +1433,7 @@ int empty_stream_receive(const Sock& socket) {
 
 #if !defined(_WIN32) && !defined(__APPLE__)
 int wait_for_local_address(int, const Sock& socket, bool empty, int, std::chrono::steady_clock::time_point) {
+    if (stream_receive_shut(socket)) return RECEIVE_NOTHING;
     return socket.type == NET_SOCK_STREAM && empty ? empty_stream_receive(socket) : 0;
 }
 #endif
@@ -1513,6 +1520,7 @@ int await_connection(int s, const Sock& socket, int flags, std::chrono::steady_c
 #endif
 
 int wait_for_local_address(int s, const Sock& socket, bool empty, int flags, [[maybe_unused]] std::chrono::steady_clock::time_point started) {
+    if (stream_receive_shut(socket)) return RECEIVE_NOTHING;
     if (socket.type == NET_SOCK_STREAM) {
 #ifdef _WIN32
         return empty ? empty_stream_receive(socket) : await_connection(s, socket, flags, started);
@@ -4057,8 +4065,9 @@ int APS5_VABI sceNetGetsockopt(int s, int level, int optname, void* optval, uint
             std::lock_guard lk(g_mutex);
             auto it = g_socks.find(s);
             if (it == g_socks.end() || it->second.native != socket.native) return fail(NET_EBADF);
-            if (socket.type == NET_SOCK_STREAM && (pending == 0 ? GuestSockets::StreamWasReset(socket.native->value) : GuestSockets::IsStreamReset(pending))) pending = WSAECONNRESET;
-            if (pending != 0 && pending == it->second.reported_error) pending = 0;
+            if (socket.type == NET_SOCK_STREAM) pending = GuestSockets::StreamPendingError(socket.native->value, pending,
+                (socket.native->shutdownFlags.load() & KernelSocketPoll::ReceiveShut) != 0);
+            if (pending != 0 && GuestSockets::AlreadyReported(pending, it->second.reported_error)) pending = 0;
             else if (pending != 0) it->second.reported_error = pending;
 #elif defined(__linux__)
             if ((pending == 0 || pending == EPIPE) && lost_reset(s, socket)) pending = ECONNRESET;

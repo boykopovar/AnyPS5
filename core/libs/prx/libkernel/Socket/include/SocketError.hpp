@@ -115,17 +115,28 @@ constexpr int GuestErrorFromHost(int hostError) {
 }
 
 #ifdef _WIN32
-constexpr bool IsStreamReset(int hostError) {
-    return hostError == WSAECONNRESET || hostError == WSAECONNABORTED;
+constexpr int StreamEndError(int hostError) {
+    if (hostError == WSAECONNRESET || hostError == WSAECONNABORTED) return WSAECONNRESET;
+    return hostError == WSAETIMEDOUT ? WSAETIMEDOUT : 0;
 }
 
-inline bool StreamWasReset(SOCKET socket) {
+constexpr bool AlreadyReported(int pending, int reported) {
+    return pending == reported || (StreamEndError(pending) != 0 && StreamEndError(reported) != 0);
+}
+
+inline int StreamPendingError(SOCKET socket, int pending, bool receiveShut) {
+    if (pending != 0) {
+        const int ended = StreamEndError(pending);
+        return ended != 0 ? ended : pending;
+    }
+    if (receiveShut) return 0;
     WSAPOLLFD entry{};
     entry.fd = socket;
     entry.events = POLLRDNORM;
     char probe = 0;
-    return ::WSAPoll(&entry, 1, 0) > 0 && (entry.revents & (POLLERR | POLLHUP)) != 0 &&
-        ::recv(socket, &probe, sizeof(probe), MSG_PEEK) < 0 && IsStreamReset(::WSAGetLastError());
+    if (::WSAPoll(&entry, 1, 0) <= 0 || (entry.revents & (POLLERR | POLLHUP)) == 0 ||
+        ::recv(socket, &probe, sizeof(probe), MSG_PEEK) >= 0) return 0;
+    return StreamEndError(::WSAGetLastError());
 }
 #elif defined(__linux__)
 inline bool StreamWasReset(int socket) {
