@@ -239,7 +239,8 @@ bool PassesAccessCheck(const Dom::Document& document, const PageFile& file, cons
 }
 
 bool PassesResourcePolicy(const Dom::Document& document, const PageFile& file, const HttpResponse& response) {
-    const auto policy = StripSpace(response.Header("cross-origin-resource-policy"));
+    const auto header = response.Header("cross-origin-resource-policy");
+    const auto policy = StripSpace(header);
     if (policy == "same-origin") return false;
     if (policy != "same-site") return true;
     const auto origin = WebCoreAbi::ViewSecurityOrigin(Dom::SecurityOriginOf(document));
