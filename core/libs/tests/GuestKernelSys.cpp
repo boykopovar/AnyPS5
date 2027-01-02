@@ -1462,8 +1462,8 @@ static void CheckProcessQueries() {
         Require(sceKernelTitleWorkaroundIsEnabled2(nullptr, selector, 3, &enabled) == static_cast<int>(0x8002000E));
         Require(sceKernelTitleWorkaroundIsEnabled2(&workaround, selector, 3, nullptr) == static_cast<int>(0x8002000E));
     }
-    Require(sceKernelGetProcessType(getpid_nid_postfix()) == 0);
-    Require(sceKernelGetProcessType(-1) == 0);
+    Require(sceKernelGetProcessType(getpid_nid_postfix()) == 2);
+    Require(sceKernelGetProcessType(-1) == 2);
     Require(sceKernelGetProcessType(0) == static_cast<int>(0x80020002));
     Require(sceKernelGetProcessType(1) == static_cast<int>(0x80020002));
     Require(sceKernelGetProcessType(getpid_nid_postfix() + 1) == static_cast<int>(0x80020003));

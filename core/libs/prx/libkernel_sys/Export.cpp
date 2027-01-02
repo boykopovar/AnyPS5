@@ -1410,7 +1410,7 @@ int APS5_VABI sceKernelTitleWorkaroundIsEnabled2(const KernelTitleWorkaround* wo
 int APS5_VABI sceKernelGetProcessType(int pid) {
     if (pid == 0 || pid == 1) return static_cast<int>(0x80020002);
     if (pid != getpid_nid_no_patch() && pid != -1) return static_cast<int>(0x80020003);
-    return 0;
+    return 2;
 }
 
 int APS5_VABI scePthreadMutexIsowned(PthreadMutex* mutex) {
