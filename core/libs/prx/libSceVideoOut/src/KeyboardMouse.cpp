@@ -446,7 +446,13 @@ Pad::InputRequests Pad::KeyboardMouse::HandleEvent(const SDL_Event& event, Clock
         if (binding.control == InputControl::ToggleMute && keyboard && down && !pressed[index]) requests.toggleMute = true;
         if (binding.control == InputControl::ToggleMouse && down && !pressed[index]) requests.toggleMouse = true;
         if (binding.control == InputControl::ReloadInputMapping && keyboard && down && !pressed[index]) requests.reloadInputMapping = true;
-        if (down && !pressed[index]) pressedAt[index] = now;
+        if (down && !pressed[index]) {
+            pressedAt[index] = now;
+            if (binding.control == InputControl::Button && (binding.button == PadButton::L2 || binding.button == PadButton::R2) &&
+                (!isToggleBinding(binding) || bindingHeld(index))) {
+                requests.pressedTriggers |= static_cast<std::uint32_t>(binding.button);
+            }
+        }
         pressed[index] = down;
     }
     return requests;

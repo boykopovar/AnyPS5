@@ -55,6 +55,7 @@ private:
 };
 
 struct InputRequests {
+    std::uint32_t pressedTriggers = 0;
     bool toggleFullscreen = false;
     bool toggleBorderless = false;
     bool togglePerformanceOverlay = false;

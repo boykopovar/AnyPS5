@@ -816,6 +816,7 @@ void PadInput::HandleEvent(const SDL_Event& event, DisplayWindow& window) {
     if (window.Handle() != nullptr) SDL_GetWindowSize(window.Handle(), &viewportWidth, &viewportHeight);
     keyboardMouse.SetViewport(viewportWidth, viewportHeight);
     const auto requests = keyboardMouse.HandleEvent(event, std::chrono::steady_clock::now(), port0.Connected());
+    heldKeyboardTriggers &= ~requests.pressedTriggers;
     const bool targetsWindow = window.Handle() != nullptr && event.key.windowID == SDL_GetWindowID(window.Handle());
     applyRequests(requests, targetsWindow, window);
     if (requests.toggleMouse) {
@@ -939,7 +940,7 @@ PadInputState PadInput::handOff(int slot, PadInputState state) {
             if (keyboard == 0) heldKeyboardTriggers &= ~mask;
             else if ((heldKeyboardTriggers & mask) != 0) keyboard = 0;
             else freshTriggers |= mask;
-            keyboard = std::max(keyboard, controller);
+            if ((slots[slot].uncapturedHostButtons & mask) != 0) keyboard = std::max(keyboard, controller);
         };
         merge(Pad::PadButton::L2, slots[slot].state.analogButtonsL2, state.analogButtonsL2);
         merge(Pad::PadButton::R2, slots[slot].state.analogButtonsR2, state.analogButtonsR2);
