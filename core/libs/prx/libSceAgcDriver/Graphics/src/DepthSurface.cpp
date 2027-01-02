@@ -2314,14 +2314,6 @@ public:
         return mirrorPlane.storage.get();
     }
 
-    bool MirrorPending() const {
-        return (mirrorPlane.storage != nullptr && mirrorPlane.storage->Dirty()) || (stencilMirror.storage != nullptr && stencilMirror.storage->Dirty());
-    }
-
-    bool MirrorPendingBeside(std::uint64_t begin, std::uint64_t end) const {
-        return mirrorPlane.storage != nullptr && mirrorPlane.storage->Dirty() && !mirrorPlane.storage->PendingOverlapsRange(begin, static_cast<std::size_t>(end - begin));
-    }
-
     bool SplitsUnit(std::uint64_t edge) const {
         return edge > target.address && edge < target.address + planeBytes && (edge - target.address) % unitBytes != 0u;
     }
@@ -4851,7 +4843,7 @@ void releaseRetired(const Context& context, std::span<const DepthTarget> bound, 
         const bool nativeReleased = surface.target.samples != 1u && !surface.active->load(std::memory_order_acquire) && !surface.hostWritten->load(std::memory_order_acquire);
         const bool holdsClear = surface.target.samples == 1u && surface.shaderCleared && (surface.MetadataClears() & VK_IMAGE_ASPECT_DEPTH_BIT) != 0u;
         const bool clearsBound = holdsClear && std::ranges::any_of(bound, [&](const auto& target) { return target.htileAddress == surface.htileTarget.htileAddress; });
-        if ((!surface.retired && !nativeReleased) || surface.context.device != context.device || (surface.target.samples != 1u && !nativeReleased) || surface.SampledElsewhere() || clearsBound || surface.MirrorPending() || (surface.retired && surface.retiredPresent + idlePresents > Recorder::Presents())) {
+        if ((!surface.retired && !nativeReleased) || surface.context.device != context.device || (surface.target.samples != 1u && !nativeReleased) || surface.SampledElsewhere() || clearsBound || (surface.retired && surface.retiredPresent + idlePresents > Recorder::Presents())) {
             ++it;
             continue;
         }
@@ -6860,6 +6852,11 @@ void storeResultsOverPlane(const DepthTarget& target) {
     GuestMemory::CollectWritesUncached(target.address, bytes);
 }
 
+bool queuedDrawReadsUnstored(const DepthSurface& surface) {
+    const auto read = [](const std::pair<std::uint64_t, std::uint64_t>& range) { return AgcDriver::DriverDetail::DrawPipeline::HeldReads(range.first, static_cast<std::size_t>(range.second - range.first)); };
+    return (surface.AnyStale() && read(stalePlaneRange(surface))) || (surface.stencilStale && read(staleStencilRange(surface)));
+}
+
 void retireCrossedSurfaces(const DepthSurface& surface) {
     if (!mirrorable(surface.target)) return;
     const auto plane = stalePlaneRange(surface);
@@ -6878,7 +6875,7 @@ void retireCrossedSurfaces(const DepthSurface& surface) {
         return false;
     });
     for (auto* other : crossed) {
-        if (other->AnyStale() && !other->StoresUnits(*other->Mirror(mirrorResource(other->target)))) continue;
+        if (queuedDrawReadsUnstored(*other) || (other->AnyStale() && !other->StoresUnits(*other->Mirror(mirrorResource(other->target))))) continue;
         retireStoringStale(*other, plane);
     }
 }
@@ -6945,7 +6942,7 @@ void bindSurface(const Context& context, DepthSurface* surface, const DepthTarge
             const auto otherPlane = stalePlaneRange(*other);
             if (otherPlane == plane || otherPlane.first >= plane.second || plane.first >= otherPlane.second) continue;
             other->ClearStale(other->StaleUnitsIn(other->MirrorBytes(), plane.first, plane.second));
-            if (!other->MirrorPendingBeside(plane.first, plane.second)) other->DropMirror();
+            other->DropMirror();
         }
     }
     if (depthWritten || cleared) retireCrossedSurfaces(*surface);

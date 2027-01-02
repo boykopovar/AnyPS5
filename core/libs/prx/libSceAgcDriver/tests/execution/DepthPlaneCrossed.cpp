@@ -401,21 +401,37 @@ void TestStencilThatCannotBeStored(Planes& planes) {
     Require(held == SmallGcnTexels, std::to_string(held) + " of " + std::to_string(SmallGcnTexels) + " samples hold the stencil of a PS4-tiled map after a newer map was drawn over its depth plane");
 }
 
-void TestHeldStencilStoreSurvivesTheRelease(Planes& planes) {
+void TestCrossedSurfaceWaitsForAQueuedRead(Planes& planes, bool stencil) {
     planes.Begin();
+    const std::string plane = stencil ? "stencil" : "depth";
     {
-        const QueuedRead read({{planes.At(20), planes.At(22)}});
+        const QueuedRead read({stencil ? std::pair{planes.At(20), planes.At(22)} : std::pair{planes.At(0), planes.At(1)}});
         planes.ClearHtile(0);
-        Require(planes.MapWithStencil(0, 20, 0, Older) == PlaneTexels, "the older map's draw did not cover it");
+        Require((stencil ? planes.MapWithStencil(0, 20, 0, Older) : planes.Map(0, 0, Older)) == PlaneTexels, "the older map's draw did not cover it");
         planes.ClearHtile(1);
         Require(planes.Map(1, 1, Newer) == PlaneTexels, "the newer map's draw did not cover it");
         planes.Bind(40, 2);
+        Require(DepthSurfaceAt(planes.At(0)), "a crossed map was retired while a queued draw still reads its " + plane);
     }
+    Require(planes.Map(1, 1, Newer) == PlaneTexels, "the newer map's second draw did not cover it");
+    Require(!DepthSurfaceAt(planes.At(0)), "a crossed map whose " + plane + " a queued draw read stayed live after that draw had run");
     planes.Finish();
-    planes.RequireStencil(20, "the stencil of a crossed map whose store a queued draw held back when a new surface was made");
+    planes.RequireBlock(0, Older, UnitTexels, "the rest of a crossed map whose " + plane + " a queued draw read");
+    if (stencil) planes.RequireStencil(20, "the stencil of a crossed map that a queued draw read");
 }
 
-void TestHeldStoreBesideALaterMap(Planes& planes, std::size_t older, std::size_t newer, std::size_t third) {
+void TestStoredSurfaceDoesNotWaitForAQueuedRead(Planes& planes) {
+    planes.Begin();
+    planes.ClearHtile(0);
+    Require(planes.Map(0, 0, Older) == PlaneTexels, "the older map's draw did not cover it");
+    planes.Store(0, Units);
+    const QueuedRead read({{planes.At(0), planes.At(Units)}});
+    planes.ClearHtile(1);
+    Require(planes.Map(1, 1, Newer) == PlaneTexels, "the newer map's draw did not cover it");
+    Require(!DepthSurfaceAt(planes.At(0)), "a crossed map that has nothing left to store stayed live because a queued draw reads its memory");
+}
+
+void TestQueuedReadBesideALaterMap(Planes& planes, std::size_t older, std::size_t newer, std::size_t third) {
     planes.Begin();
     const std::size_t unit = older < newer ? 0u : Units - 1u;
     {
@@ -427,11 +443,12 @@ void TestHeldStoreBesideALaterMap(Planes& planes, std::size_t older, std::size_t
         planes.ClearHtile(2);
         Require(planes.Map(third, 2, Newer) == PlaneTexels, "the third map's draw did not cover it");
     }
+    planes.Store(older + unit, 1);
     planes.Finish();
-    planes.RequireBlock(older + unit, Older, Texels(unit), std::string("the rest of a crossed map whose store a queued draw held back when a third map was drawn over its ") + (older < newer ? "end" : "beginning"));
+    planes.RequireBlock(older + unit, Older, Texels(unit), std::string("the rest of a crossed map that a queued draw read while a third map was drawn over its ") + (older < newer ? "end" : "beginning"));
 }
 
-void TestHeldStoreUnderALaterMap(Planes& planes) {
+void TestQueuedReadUnderALaterMap(Planes& planes) {
     planes.Begin();
     {
         const QueuedRead read({{planes.At(5), planes.At(6)}});
@@ -442,9 +459,10 @@ void TestHeldStoreUnderALaterMap(Planes& planes) {
         planes.ClearHtile(2);
         Require(planes.Map(5, 2, Newer) == PlaneTexels, "the third map's draw did not cover it");
     }
-    planes.Store(5, Units);
+    planes.Store(0, 5u + Units);
     planes.Finish();
-    for (std::size_t unit = 0; unit < Units; ++unit) planes.RequireBlock(5u + unit, Newer, Texels(unit), "the third map, drawn over the end of a crossed one whose store a queued draw held back");
+    for (std::size_t unit = 0; unit < Units; ++unit) planes.RequireBlock(5u + unit, Newer, Texels(unit), "the third map, drawn over the end of a crossed one while a queued draw read it");
+    for (const std::size_t unit : {0u, 1u, 3u, 4u}) planes.RequireBlock(unit, Older, Texels(unit), "the rest of a crossed map that a queued draw read while a third map was drawn over its end");
 }
 
 void TestMirrorThatStoresTheWholePlane(Planes& planes) {
@@ -552,10 +570,12 @@ int main(int argc, char** argv) {
         TestCoveredWholeUnitPlane(planes);
         TestMapAcrossBlocksOfTheOlderOne(planes);
         TestStencilThatCannotBeStored(planes);
-        TestHeldStencilStoreSurvivesTheRelease(planes);
-        TestHeldStoreBesideALaterMap(planes, 0, 1, 4);
-        TestHeldStoreBesideALaterMap(planes, 4, 3, 0);
-        TestHeldStoreUnderALaterMap(planes);
+        TestCrossedSurfaceWaitsForAQueuedRead(planes, false);
+        TestCrossedSurfaceWaitsForAQueuedRead(planes, true);
+        TestStoredSurfaceDoesNotWaitForAQueuedRead(planes);
+        TestQueuedReadBesideALaterMap(planes, 0, 1, 4);
+        TestQueuedReadBesideALaterMap(planes, 4, 3, 0);
+        TestQueuedReadUnderALaterMap(planes);
         TestReadingKeepsTheCrossedSurface(planes);
         TestNeighboursStay(planes);
         for (const bool whileLive : {true, false}) {
