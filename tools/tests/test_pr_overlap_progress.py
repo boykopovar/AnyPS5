@@ -283,11 +283,12 @@ class ProgressTests(unittest.TestCase):
         prs = {0: {"ref": "branch", "files_on_scan": {"shared.txt"}}}
         prs.update({n: {"ref": f"refs/pr/{n}"} for n in range(1, 251)})
 
-        def fake_probe(pr):
+        def fake_probe(pr, bases=None, prefetched=None):
             number = int(pr["ref"].rsplit("/", 1)[1])
             return ({"shared.txt"} if number % 25 == 0 else {"other.txt"}), (set(), {}), set()
 
         with patch.object(pr_overlap, "scan", side_effect=self.fake_scan), patch.object(pr_overlap, "probe", side_effect=fake_probe), \
+                patch.object(pr_overlap, "diff_many", side_effect=lambda pairs, *options: [""] * len(pairs)), \
                 patch.object(pr_overlap, "git", return_value="shared.txt\0other.txt\0"):
             _, lines = self.capture(pr_overlap.scan_all, prs, 2)
         self.assertEqual(lines, [

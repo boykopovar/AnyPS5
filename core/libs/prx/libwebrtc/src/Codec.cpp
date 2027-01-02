@@ -133,9 +133,11 @@ void* const CodecVtable[] = {
     reinterpret_cast<void*>(&CodecToCodecParameters_nid_no_patch),
 };
 
-void InitOptionalEmpty(WebRtcOptionalString& optional) {
-    reinterpret_cast<unsigned char*>(&optional.value)[0] = 0;
-    optional.engaged = false;
+void InitOptionalEmpty(WebRtcOptionalString& optional, const char* message) {
+    const unsigned char zero = 0;
+    const bool disengaged = false;
+    CopyOutChecked(&optional.value, &zero, sizeof(zero), message);
+    CopyOutChecked(&optional.engaged, &disengaged, sizeof(disengaged), message);
 }
 
 void ValidateOptional(const WebRtcOptionalString& optional, const char* message) {
@@ -207,19 +209,20 @@ std::string ReadText(const WebRtcGuestString& string, const char* message) {
     return text;
 }
 
-const WebRtcStringMapNode* FindParam(const WebRtcStringMap& params, std::string_view key, const char* message) {
-    std::vector<WebRtcStringMapNode*> nodes;
-    ValidateMapNodes(params, message, nodes);
+const WebRtcStringMapNode* FindParam(const WebRtcStringMap& params, const WebRtcStringMapNode* end, std::string_view key, const char* message) {
+    VisitMapNodes(params, end, message, [](WebRtcStringMapNode*, const WebRtcStringMapNode&, std::size_t, bool) {});
     const WebRtcStringMapNode* candidate = nullptr;
     std::string candidateKey;
     for (const WebRtcStringMapNode* node = params.root; node;) {
-        std::string nodeKey = ReadText(node->key, message);
+        WebRtcStringMapNode copy{};
+        CopyInChecked(&copy, node, sizeof(copy), message);
+        std::string nodeKey = ReadText(copy.key, message);
         if (nodeKey.compare(key) >= 0) {
             candidate = node;
             candidateKey = std::move(nodeKey);
-            node = node->links.left;
+            node = copy.links.left;
         } else {
-            node = node->links.right;
+            node = copy.links.right;
         }
     }
     if (!candidate || key.compare(candidateKey) < 0)
@@ -233,13 +236,16 @@ void AssignString(WebRtcGuestString* out, const std::string& text, const char* m
     ValidateString(target, message);
     RequireWritable(out, sizeof(*out), message);
     const std::size_t size = text.size();
+    const char terminator = '\0';
     if (size <= target.capacity) {
         if (target.capacity > WebRtcGuestStringInlineCapacity) {
             RequireWritable(target.pointer, size + 1, message);
-            std::memcpy(target.pointer, text.data(), size);
-            target.pointer[size] = '\0';
+            if (size > 0)
+                CopyOutChecked(target.pointer, text.data(), size, message);
+            CopyOutChecked(target.pointer + size, &terminator, 1, message);
         } else {
-            std::memcpy(target.buffer, text.data(), size);
+            if (size > 0)
+                std::memcpy(target.buffer, text.data(), size);
             target.buffer[size] = '\0';
         }
     } else {
@@ -256,7 +262,7 @@ void AssignString(WebRtcGuestString* out, const std::string& text, const char* m
         target.capacity = capacity;
     }
     target.size = size;
-    std::memcpy(out, &target, sizeof(target));
+    CopyOutChecked(out, &target, sizeof(target), message);
 }
 
 }
@@ -292,70 +298,101 @@ WebRtcCodec* APS5_VABI _ZN7cricket16CreateVideoCodecERKN6webrtc14SdpVideoFormatE
             DestroyMapNodes(nodes, clonedMap);
             throw;
         }
-        std::memcpy(allocatedModes, sourceModes, modeCount);
+        try {
+            CopyInChecked(allocatedModes, sourceModes, modeCount, message);
+        } catch (...) {
+            GuestStringStorage::Deallocate(allocatedModes, allocatedCapacity);
+            std::vector<WebRtcStringMapNode*> nodes;
+            ValidateMapNodes(clonedMap, message, nodes);
+            DestroyMapNodes(nodes, clonedMap);
+            throw;
+        }
     }
 
-    result->vtable = CodecVtable + 2;
-    result->type = WebRtcCodecTypeVideo;
-    result->id = WebRtcCodecIdNotSet;
-    result->name = nameGuard.value;
+    const void* const vtable = CodecVtable + 2;
+    const std::uint32_t type = WebRtcCodecTypeVideo;
+    const std::int32_t id = WebRtcCodecIdNotSet;
+    const std::int32_t clockrate = WebRtcVideoCodecClockrate;
+    const std::uint32_t zero32 = 0;
+    const std::size_t zeroSize = 0;
+    CopyOutChecked(&result->vtable, &vtable, sizeof(result->vtable), message);
+    CopyOutChecked(&result->type, &type, sizeof(result->type), message);
+    CopyOutChecked(&result->id, &id, sizeof(result->id), message);
+    CopyOutChecked(&result->name, &nameGuard.value, sizeof(result->name), message);
     nameGuard.active = false;
-    result->clockrate = WebRtcVideoCodecClockrate;
-    result->bitrate = 0;
-    result->channels = 0;
-    InitOptionalEmpty(result->packetization);
+    CopyOutChecked(&result->clockrate, &clockrate, sizeof(result->clockrate), message);
+    CopyOutChecked(&result->bitrate, &zero32, sizeof(result->bitrate), message);
+    CopyOutChecked(&result->channels, &zeroSize, sizeof(result->channels), message);
+    InitOptionalEmpty(result->packetization, message);
     if (allocatedModes) {
-        result->scalabilityModes.allocated.data = allocatedModes;
-        result->scalabilityModes.allocated.capacity = allocatedCapacity;
-        result->scalabilityModes.sizeAndIsAllocated = (modeCount << 1) | 1;
+        WebRtcScalabilityModeVector modes{};
+        modes.allocated.data = allocatedModes;
+        modes.allocated.capacity = allocatedCapacity;
+        modes.sizeAndIsAllocated = (modeCount << 1) | 1;
+        CopyOutChecked(&result->scalabilityModes, &modes, sizeof(modes), message);
     } else {
         if (modeCount > 0)
-            std::memcpy(result->scalabilityModes.inlined, sourceModes, modeCount);
-        result->scalabilityModes.sizeAndIsAllocated = modeCount << 1;
+            CopyOutChecked(result->scalabilityModes.inlined, sourceModes, modeCount, message);
+        const std::uint64_t sizeAndIsAllocated = modeCount << 1;
+        CopyOutChecked(&result->scalabilityModes.sizeAndIsAllocated, &sizeAndIsAllocated, sizeof(sizeAndIsAllocated), message);
     }
-    InitOptionalEmpty(result->txMode);
-    result->params = clonedMap;
-    if (result->params.size == 0)
-        result->params.beginNode = EndNode(result->params);
-    else
-        result->params.root->links.parent = EndNode(result->params);
-    result->feedbackParams.begin = nullptr;
-    result->feedbackParams.end = nullptr;
-    result->feedbackParams.capacityEnd = nullptr;
+    InitOptionalEmpty(result->txMode, message);
+    WebRtcStringMap outputParams = clonedMap;
+    if (outputParams.size == 0) {
+        outputParams.beginNode = EndNode(result->params);
+    } else {
+        WebRtcStringMapNode* parent = EndNode(result->params);
+        CopyOutChecked(&outputParams.root->links.parent, &parent, sizeof(parent), message);
+    }
+    CopyOutChecked(&result->params, &outputParams, sizeof(outputParams), message);
+    const WebRtcFeedbackParamVector emptyFeedback{nullptr, nullptr, nullptr};
+    CopyOutChecked(&result->feedbackParams, &emptyFeedback, sizeof(emptyFeedback), message);
     return result;
 }
 
 void APS5_VABI _ZN7cricket5CodecD1Ev_nid_postfix(WebRtcCodec* codec) {
     constexpr const char* message = "Codec destructor requires a valid object";
     RequireWritable(codec, sizeof(*codec), message);
+    WebRtcCodec snapshot{};
+    CopyInChecked(&snapshot, codec, sizeof(snapshot), message);
     std::vector<WebRtcStringMapNode*> nodes;
-    ValidateString(codec->name, message);
-    ValidateOptional(codec->packetization, message);
-    ValidateModes(codec->scalabilityModes, message);
-    ValidateOptional(codec->txMode, message);
-    ValidateMapNodes(codec->params, message, nodes);
-    const std::size_t feedbackCount = ValidateFeedback(codec->feedbackParams, message);
+    ValidateString(snapshot.name, message);
+    ValidateOptional(snapshot.packetization, message);
+    ValidateModes(snapshot.scalabilityModes, message);
+    ValidateOptional(snapshot.txMode, message);
+    VisitMapNodes(snapshot.params, EndNode(codec->params), message,
+                  [&](WebRtcStringMapNode* address, const WebRtcStringMapNode&, std::size_t, bool) {
+                      nodes.push_back(address);
+                  });
+    const std::size_t feedbackCount = ValidateFeedback(snapshot.feedbackParams, message);
 
     for (std::size_t index = feedbackCount; index > 0; --index) {
-        WebRtcFeedbackParam& entry = codec->feedbackParams.begin[index - 1];
+        WebRtcFeedbackParam entry{};
+        CopyInChecked(&entry, snapshot.feedbackParams.begin + (index - 1), sizeof(entry), message);
         ReleaseString(entry.param);
         ReleaseString(entry.id);
+        CopyOutChecked(snapshot.feedbackParams.begin + (index - 1), &entry, sizeof(entry), message);
     }
-    if (codec->feedbackParams.begin) {
-        const auto capacityBytes = static_cast<std::size_t>(reinterpret_cast<std::uintptr_t>(codec->feedbackParams.capacityEnd) - reinterpret_cast<std::uintptr_t>(codec->feedbackParams.begin));
-        WebRtcModuleStorage::Free(codec->feedbackParams.begin, capacityBytes);
-        codec->feedbackParams.begin = nullptr;
-        codec->feedbackParams.end = nullptr;
-        codec->feedbackParams.capacityEnd = nullptr;
+    if (snapshot.feedbackParams.begin) {
+        const auto capacityBytes = static_cast<std::size_t>(reinterpret_cast<std::uintptr_t>(snapshot.feedbackParams.capacityEnd) - reinterpret_cast<std::uintptr_t>(snapshot.feedbackParams.begin));
+        WebRtcModuleStorage::Free(snapshot.feedbackParams.begin, capacityBytes);
+        const WebRtcFeedbackParamVector emptyFeedback{nullptr, nullptr, nullptr};
+        CopyOutChecked(&codec->feedbackParams, &emptyFeedback, sizeof(emptyFeedback), message);
     }
-    DestroyMapNodes(nodes, codec->params);
-    ReleaseOptional(codec->txMode);
-    if (ModesAllocated(codec->scalabilityModes)) {
-        GuestStringStorage::Deallocate(codec->scalabilityModes.allocated.data, codec->scalabilityModes.allocated.capacity);
-        codec->scalabilityModes.sizeAndIsAllocated = 0;
+    DestroyMapNodes(nodes, snapshot.params);
+    snapshot.params.beginNode = EndNode(codec->params);
+    CopyOutChecked(&codec->params, &snapshot.params, sizeof(snapshot.params), message);
+    ReleaseOptional(snapshot.txMode);
+    CopyOutChecked(&codec->txMode, &snapshot.txMode, sizeof(snapshot.txMode), message);
+    if (ModesAllocated(snapshot.scalabilityModes)) {
+        GuestStringStorage::Deallocate(snapshot.scalabilityModes.allocated.data, snapshot.scalabilityModes.allocated.capacity);
+        const std::uint64_t zero = 0;
+        CopyOutChecked(&codec->scalabilityModes.sizeAndIsAllocated, &zero, sizeof(zero), message);
     }
-    ReleaseOptional(codec->packetization);
-    ReleaseString(codec->name);
+    ReleaseOptional(snapshot.packetization);
+    CopyOutChecked(&codec->packetization, &snapshot.packetization, sizeof(snapshot.packetization), message);
+    ReleaseString(snapshot.name);
+    CopyOutChecked(&codec->name, &snapshot.name, sizeof(snapshot.name), message);
 }
 
 bool APS5_VABI _ZNK7cricket5Codec8GetParamERKNSt8__sce_v212basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEEPS7__nid_postfix(const WebRtcCodec* codec, const WebRtcGuestString* name, WebRtcGuestString* out) {
@@ -365,12 +402,14 @@ bool APS5_VABI _ZNK7cricket5Codec8GetParamERKNSt8__sce_v212basic_stringIcNS1_11c
     WebRtcGuestString key{};
     CopyInChecked(&key, name, sizeof(key), message);
     const std::string text = ReadText(key, message);
-    const WebRtcStringMapNode* const node = FindParam(codec->params, text, message);
+    const WebRtcStringMapNode* const node = FindParam(snapshot.params, EndNode(codec->params), text, message);
     if (!node)
         return false;
     if (out == &node->value)
         return true;
-    AssignString(out, ReadText(node->value, message), message);
+    WebRtcGuestString value{};
+    CopyInChecked(&value, &node->value, sizeof(value), message);
+    AssignString(out, ReadText(value, message), message);
     return true;
 }
 

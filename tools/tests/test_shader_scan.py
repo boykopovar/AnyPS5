@@ -294,6 +294,20 @@ class ScanTests(unittest.TestCase):
         self.assertEqual([(s["file"], s["line"]) for s in sites], [("Ir/Lower.cpp", 1), ("Ir/Lower.cpp", 6), ("Ir/Lower.cpp", 7), ("Top.cpp", 1)])
         self.assertEqual(sites[0]["message"], "Unsupported image type")
 
+    def test_unsupported_throws_ignore_throws_quoted_inside_literals(self):
+        source = ('const char* example = R"probe(\n'
+                  '    throw UnsupportedInstructionError(op);\n'
+                  ')probe";\n'
+                  'const char* plain = "throw UnsupportedInstructionError(op);";\n'
+                  'void b() { throw UnsupportedInstructionError(1'"'"'024); }\n')
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "core/shader/recompiler/Ir/Examples.cpp"
+            path.parent.mkdir(parents=True)
+            path.write_text(source, encoding="utf-8")
+            sites = shader_scan.unsupported_throws(shader_scan.read_tree(directory))
+        self.assertEqual([(s["file"], s["line"], s["message"]) for s in sites],
+                         [("Ir/Examples.cpp", 5, "throw UnsupportedInstructionError(1'024);")])
+
     def test_unsupported_throws_match_digit_separators(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "core/shader/recompiler/Ir/Separator.cpp"
@@ -368,6 +382,62 @@ class ReportTests(unittest.TestCase):
         self.assertIn("gfx1013 reference", badge)
         self.assertIn("3/5", badge)
         self.assertEqual(data["shader_source"]["profiles"]["gfx1013"]["instructions"], self.SOURCE["instructions"])
+
+    def test_page_lists_the_counts_of_each_form_for_every_measured_profile(self):
+        def form_rows(page):
+            table = page.partition("<tr><th>Encoding</th>")[2].partition("</table>")[0]
+            return [tuple(re.findall(r"<td>(.*?)</td>", row)) for row in table.split("<tr>")[1:]]
+
+        profile = {"instructions": {"total": 9, "decoded": 7, "translated": 6}, "dpp": {"total": 4, "decoded": 0}, "untranslated": ["S_A"],
+                   "forms": [{"encoding": "SOP1", "form": "base", "total": 6, "decoded": 5, "translated": 4, "missing": ["S_B"], "untranslated": ["S_A"]},
+                             {"encoding": "MIMG", "form": "base", "total": 3, "decoded": 2, "translated": 2, "missing": ["I_B"], "untranslated": []},
+                             {"encoding": "VOP1", "form": "dpp8", "total": 4, "decoded": 0, "translated": 0, "missing": ["V_B"], "untranslated": []}]}
+        rdna2 = [("SOP1", "base", "1", "1", "2"), ("VOP2", "vop3", "2", "0", "3"), ("VOP2", "dpp16", "1", "0", "2")]
+        page = progress.summary(self.GROUP, self.GROUP, {**self.SOURCE, "profiles": {"gfx1013": profile}})
+        gfx1013, _, reference = page.partition("<h2>RDNA2 reference: counted from the code</h2>")
+        self.assertEqual(form_rows(gfx1013.partition("<h2>gfx1013 reference shader coverage</h2>")[2]),
+                         [("SOP1", "base", "5", "4", "6"), ("MIMG", "base", "2", "2", "3"), ("VOP1", "dpp8", "0", "0", "4")])
+        self.assertEqual(form_rows(reference), rdna2)
+        alone = progress.summary(self.GROUP, self.GROUP, self.SOURCE)
+        self.assertNotIn("gfx1013", alone)
+        self.assertEqual(alone.count("<th>Encoding</th>"), 1)
+        self.assertEqual(form_rows(alone), rdna2)
+
+    def test_page_lists_decoded_forms_without_a_translator_case_for_every_measured_profile(self):
+        def listed(page, heading):
+            table = page.partition(heading)[2].partition("</table>")[0]
+            return re.findall(r"<td>(.*?)</td><td class='names'><code>(.*?)</code>", table)
+
+        forms = [{"encoding": "MIMG", "form": "base", "total": 3, "decoded": 2, "translated": 0, "missing": ["I_MISSING"], "untranslated": ["I_A", "I_B"]},
+                 {"encoding": "VOP1", "form": "dpp8", "total": 1, "decoded": 1, "translated": 0, "missing": [], "untranslated": ["V_DPP"]}]
+        profile = {"instructions": {"total": 3, "decoded": 2, "translated": 0}, "dpp": {"total": 1, "decoded": 1}, "untranslated": ["I_A"], "forms": forms}
+        rdna2 = [("VOP2 vop3", "V_A, V_B"), ("VOP2 dpp16", "V_Z")]
+        page = progress.summary(self.GROUP, self.GROUP, {**self.SOURCE, "profiles": {"gfx1013": profile}})
+        gfx1013, _, reference = page.partition("<h2>RDNA2 reference: counted from the code</h2>")
+        self.assertEqual(listed(gfx1013, "<h3>gfx1013 reference forms decoded, no translator case</h3>"), [("MIMG", "I_A, I_B"), ("VOP1 dpp8", "V_DPP")])
+        self.assertEqual(listed(gfx1013, "<h3>gfx1013 reference forms not decoded</h3>"), [("MIMG", "I_MISSING")])
+        self.assertEqual(listed(reference, "<h4>Decoded, no translator case (3)</h4>"), rdna2)
+        translated = {**profile, "forms": [{**form, "untranslated": []} for form in forms]}
+        page = progress.summary(self.GROUP, self.GROUP, {**self.SOURCE, "profiles": {"gfx1013": translated}})
+        self.assertIn("<p>Every decoded form has a translator case.</p>", page)
+        alone = progress.summary(self.GROUP, self.GROUP, self.SOURCE)
+        self.assertNotIn("gfx1013", alone)
+        self.assertEqual(listed(alone, "<h4>Decoded, no translator case (3)</h4>"), rdna2)
+
+    def test_profile_tables_are_named(self):
+        both = {**self.SOURCE, "profiles": {"gfx1013": self.SOURCE}}
+        for source in (None, self.SOURCE, both):
+            with self.subTest(profiles=source and list(source.get("profiles", {}))):
+                page = progress.summary(self.GROUP, self.GROUP, source)
+                names = re.findall(r'<table aria-label="([^"]+)">', page)
+                self.assertEqual(len(set(names)), page.count("<table"))
+                self.assertIn("System libraries", names)
+                if source is None:
+                    self.assertIn("GPU shader instructions", names)
+                if source is both:
+                    for profile in ("gfx1013", "RDNA2"):
+                        self.assertIn(f"{profile} instruction forms", names)
+                        self.assertIn(f"{profile} coverage", names)
 
     def test_unavailable_profile_does_not_leave_a_stale_badge(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -518,6 +588,17 @@ class ReportTests(unittest.TestCase):
         rows = re.findall(r'<rect x="([\d.]+)" y="([\d.]+)" width="([\d.]+)" height="14" fill="(#[0-9a-f]{6})"/>', svg)
         texts = re.findall(r'<text x="([\d.]+)" y="([\d.]+)" font-family="[\w-]+" font-size="\d+" fill="#ffffff" text-anchor="(\w+)">([^<]*)</text>', svg)
         return [(float(x), float(y), float(w), fill) for x, y, w, fill in rows], [(float(x), float(y), anchor, value) for x, y, anchor, value in texts]
+
+    def test_still_needed_panel_starts_below_both_shader_maps(self):
+        profile = {key: self.SOURCE[key] for key in ("instructions", "dpp", "forms", "untranslated")}
+        both = {**self.SOURCE, "profiles": {"gfx1013": {"isa": "LLVM gfx1013 reference", **profile}}}
+
+        def heading_y(svg, title):
+            return float(re.search(r'<text x="[^"]+" y="([^"]+)"[^>]*>' + re.escape(title), svg).group(1))
+
+        for source, offset in ((both, 0.0), (self.SOURCE, float(progress.HEADER + progress.MAP_HEIGHT))):
+            svg = progress.render(dict(self.GROUP), dict(self.GROUP), source)
+            self.assertEqual(heading_y(svg, "Unsupported-throw sites by area") - heading_y(svg, "Instruction forms still needed"), offset)
 
     def test_still_needed_panel_lists_names_and_draws_the_bars(self):
         svg = progress.render(dict(self.GROUP), dict(self.GROUP), self.SOURCE)

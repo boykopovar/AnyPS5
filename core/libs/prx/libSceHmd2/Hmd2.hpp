@@ -44,6 +44,7 @@ inline constexpr std::uint64_t ReprojectionPositionalBufferSizeStep = 0x1000000;
 inline constexpr std::uint64_t ReprojectionPositionalBufferAlign = 0x1000;
 
 enum class DeviceStatus : std::uint32_t {
+    Ready = 0,
     NotDetected = 2,
 };
 

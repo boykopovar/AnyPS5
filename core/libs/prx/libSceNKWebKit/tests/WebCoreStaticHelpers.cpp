@@ -1,5 +1,6 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -143,7 +144,12 @@ static void TestMediaCacheDirectory() {
     Require(&_ZN7WebCore16HTMLMediaElement19mediaCacheDirectoryEv() == &initial);
 }
 
+static void TestProgramWithoutParameters() {
+    Require(NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V613);
+}
+
 int main() {
+    TestProgramWithoutParameters();
     TestDOMExceptionDescription();
     TestComputeCurrentAge();
     TestMediaCacheDirectory();

@@ -88,6 +88,10 @@ int APS5_VABI sceNpTrophy2GetTrophyInfo(int context, int handle, int trophy_id, 
         if (details != nullptr) fillDetails(trophy->second, &localDetails);
         if (data != nullptr) fillData(*owner, trophy->second, &localData);
     }
+    if ((details != nullptr && !GuestWritable_nid_no_patch(details, sizeof(*details))) ||
+        (data != nullptr && !GuestWritable_nid_no_patch(data, sizeof(*data)))) {
+        APS5_INVALID_ARG_EX;
+    }
     if (details != nullptr && !GuestCopyOut_nid_no_patch(details, &localDetails, sizeof(localDetails))) {
         APS5_INVALID_ARG_EX;
     }

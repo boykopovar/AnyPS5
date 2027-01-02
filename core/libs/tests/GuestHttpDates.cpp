@@ -35,6 +35,25 @@ int main() {
             std::fprintf(stderr, "HTTP date %s: expected %s, received %s\n", test.input, test.expected, actual.c_str());
         }
     }
+    const auto redirected = [](const char* base, const char* location) {
+        try { return Redirect(Parse(base), location); } catch (const HttpFailure&) { return std::string("refused"); }
+    };
+    const struct { std::string actual; const char* expected; } urls[] = {
+        {Parse("https://media.example/a").port, "443"}, {Parse("HTTPS://[2001:db8::1]?q").port, "443"},
+        {Parse("HTTPS://[2001:db8::1]?q").host, "2001:db8::1"}, {Parse("https://media.example:8443/a").port, "8443"},
+        {Parse("http://media.example/a").port, "80"},
+        {redirected("https://media.example/a", "/b"), "https://media.example/b"},
+        {redirected("https://media.example/a", "//other.example/b"), "https://other.example/b"},
+        {redirected("https://media.example/a", "http://media.example/b"), "refused"},
+        {redirected("http://media.example/a", "https://media.example/b"), "https://media.example/b"},
+        {redirected("http://media.example/a", "//other.example/b"), "http://other.example/b"},
+    };
+    bool resolved = true;
+    for (const auto& url : urls) {
+        if (url.actual == url.expected) continue;
+        resolved = false;
+        std::fprintf(stderr, "HTTP URL: expected %s, received %s\n", url.expected, url.actual.c_str());
+    }
     std::printf("HTTP date deterministic cases: %d/12\n", passed);
-    return passed == 12 ? 0 : 1;
+    return passed == 12 && resolved ? 0 : 1;
 }

@@ -90,6 +90,47 @@ class TimelineTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             pad_timeline.compile_timeline(self.document, 1)
 
+    def test_adjacent_events_and_exact_one_hour_end_are_valid(self):
+        adjacent = {"version": 1, "events": [
+            {"at_ms": 0, "hold_ms": 100, "buttons": ["cross"]},
+            {"at_ms": 100, "hold_ms": 10, "buttons": ["release"]},
+        ]}
+        self.assertIn("100 10 0", pad_timeline.compile_timeline(adjacent, 1))
+        at_limit = {"version": 1, "events": [{"at_ms": 3599999, "hold_ms": 1, "buttons": ["cross"]}]}
+        self.assertIn("3599999 1", pad_timeline.compile_timeline(at_limit, 1))
+
+    def test_out_of_order_nonoverlapping_event_is_rejected_without_negative_conflict(self):
+        document = {"version": 1, "events": [
+            {"at_ms": 10, "hold_ms": 10, "buttons": ["cross"]},
+            {"at_ms": 0, "hold_ms": 1, "buttons": ["release"]},
+        ]}
+        with self.assertRaisesRegex(ValueError, r"events\[1\].*starts before events\[0\]"):
+            pad_timeline.compile_timeline(document, 1)
+
+    def test_cli_distinguishes_event_overlap_from_one_hour_overrun(self):
+        cases = (
+            ({"version": 1, "events": [
+                {"at_ms": 0, "hold_ms": 100, "buttons": ["cross"]},
+                {"at_ms": 95, "hold_ms": 10, "buttons": ["release"]},
+            ]}, "events[1] [95, 105) ms overlaps events[0] [0, 100) ms by 5 ms"),
+            ({"version": 1, "events": [
+                {"at_ms": 3599999, "hold_ms": 10, "buttons": ["cross"]},
+            ]}, "one-hour limit is 3600000 ms; events[0] ends at 3600009 ms"),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            timeline, output = root / "sequence.json", root / "command"
+            original = b"777 0 100\n"
+            output.write_bytes(original)
+            for document, message in cases:
+                with self.subTest(message=message):
+                    timeline.write_text(json.dumps(document), encoding="utf-8")
+                    result = self.run_cli(timeline, output)
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertIn(message, result.stderr)
+                    self.assertNotIn("Queued", result.stdout)
+                    self.assertEqual(output.read_bytes(), original)
+
     def test_integer_bounds(self):
         for field, values in {"at_ms": [-1, True, 1.5, 3600001], "hold_ms": [0, True, 5001]}.items():
             for value in values:

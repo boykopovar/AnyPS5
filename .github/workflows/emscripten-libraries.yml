@@ -2,14 +2,20 @@ name: Emscripten library portability
 
 on:
   pull_request:
-    paths:
+    paths: &portability_paths
       - .github/workflows/emscripten-libraries.yml
       - core/libs/**
+      - '!core/libs/**.cpp'
+      - core/libs/prx/libSceNet/**
+      - core/libs/prx/libSceSysmodule/**
+      - core/libs/prx/libc/**
+      - core/libs/prx/libkernel/**
+      - core/libs/tests/emscripten/**
+      - core/libs/tests/EmscriptenModuleUnwind.cpp
+      - core/libs/tests/GuestLongDouble.cpp
   push:
     branches: [main]
-    paths:
-      - .github/workflows/emscripten-libraries.yml
-      - core/libs/**
+    paths: *portability_paths
 
 permissions:
   contents: read

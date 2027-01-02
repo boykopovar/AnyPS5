@@ -1,10 +1,12 @@
 #include "prx/libSceBgft/libSceBgft.hpp"
 #include "SceTypes.hpp"
+#include <barrier>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 
 static void Require(bool value) { if (!value) std::abort(); }
 
@@ -29,6 +31,46 @@ private:
 static void Fill(char* text, std::size_t length) {
     std::memset(text, 'A', length);
     text[length] = 0;
+}
+
+static void CheckConcurrentTransitions(const BgftInitParam& params) {
+    constexpr int alreadyInitialized = static_cast<int>(0x80990001);
+    constexpr int notInitialized = static_cast<int>(0x80990002);
+    for (int iteration = 0; iteration < 32; ++iteration) {
+        int publicInit = -1;
+        int internalInit = -1;
+        std::barrier initGate(3);
+        std::thread publicInitializer([&] {
+            initGate.arrive_and_wait();
+            publicInit = sceBgftServiceInit(&params);
+        });
+        std::thread internalInitializer([&] {
+            initGate.arrive_and_wait();
+            internalInit = sceBgftServiceIntInit(&params);
+        });
+        initGate.arrive_and_wait();
+        publicInitializer.join();
+        internalInitializer.join();
+        Require((publicInit == 0 && internalInit == alreadyInitialized) ||
+                (internalInit == 0 && publicInit == alreadyInitialized));
+
+        int publicTerm = -1;
+        int internalTerm = -1;
+        std::barrier termGate(3);
+        std::thread publicTerminator([&] {
+            termGate.arrive_and_wait();
+            publicTerm = sceBgftServiceTerm();
+        });
+        std::thread internalTerminator([&] {
+            termGate.arrive_and_wait();
+            internalTerm = sceBgftServiceIntTerm();
+        });
+        termGate.arrive_and_wait();
+        publicTerminator.join();
+        internalTerminator.join();
+        Require((publicTerm == 0 && internalTerm == notInitialized) ||
+                (internalTerm == 0 && publicTerm == notInitialized));
+    }
 }
 
 int main() {
@@ -273,5 +315,6 @@ int main() {
     Require(sceBgftServiceIntDownloadRegisterTaskByStorage(valid.AsParams(), nullptr) == invalidArgument);
     Require(taskId == 0x5a5a5a5a);
     Require(sceBgftServiceIntTerm() == 0);
+    CheckConcurrentTransitions(initialized);
     return 0;
 }

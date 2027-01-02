@@ -2,6 +2,19 @@
 #include "prx/libc/libc.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
+#include <cerrno>
+#include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -18,6 +31,57 @@ std::size_t freed = 0;
 void Require(bool condition) {
     if (!condition) throw std::runtime_error("CodecSpecificInfo assertion failed");
 }
+
+struct GuardedPage {
+    void* base = nullptr;
+    std::size_t size = 0;
+
+    GuardedPage() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        size = info.dwPageSize;
+        base = VirtualAlloc(nullptr, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+#else
+        size = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+        base = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (base == MAP_FAILED) base = nullptr;
+#endif
+        Require(base != nullptr);
+    }
+
+    ~GuardedPage() {
+        if (!base) return;
+#ifdef _WIN32
+        VirtualFree(base, 0, MEM_RELEASE);
+#else
+        munmap(base, size);
+#endif
+    }
+
+    GuardedPage(const GuardedPage&) = delete;
+    GuardedPage& operator=(const GuardedPage&) = delete;
+
+    template<typename T> T* As() const { return static_cast<T*>(base); }
+
+    void SetReadOnly() const {
+#ifdef _WIN32
+        DWORD previous = 0;
+        Require(VirtualProtect(base, size, PAGE_READONLY, &previous) != 0);
+#else
+        Require(mprotect(base, size, PROT_READ) == 0);
+#endif
+    }
+
+    void SetInaccessible() const {
+#ifdef _WIN32
+        DWORD previous = 0;
+        Require(VirtualProtect(base, size, PAGE_NOACCESS, &previous) != 0);
+#else
+        Require(mprotect(base, size, PROT_NONE) == 0);
+#endif
+    }
+};
 
 void* APS5_VABI Allocate_nid_no_patch(std::size_t size) {
     auto* pointer = std::malloc(size);
@@ -60,6 +124,54 @@ void Inline(WebRtcInlinedVector<TInlineBytes>& vector, std::size_t size) {
 void Construct(WebRtcCodecSpecificInfo& info) {
     std::memset(&info, 0xa5, sizeof(info));
     _ZN6webrtc17CodecSpecificInfoC1Ev_nid_postfix(&info);
+}
+
+template <typename Call>
+void RequireInvalidArgumentKeepingErrno(Call call) {
+    errno = 71;
+    try {
+        call();
+    } catch (const std::invalid_argument&) {
+        Require(errno == 71);
+        return;
+    }
+    Require(false);
+}
+
+void RequireTemplateDestructorThrows(WebRtcFrameDependencyTemplate* templates) {
+    WebRtcCodecSpecificInfo info;
+    Construct(info);
+    info.hasTemplateStructure = true;
+    std::memset(&info.templateStructure, 0, sizeof(info.templateStructure));
+    info.templateStructure.templatesBegin = templates;
+    info.templateStructure.templatesEnd = templates + 1;
+    info.templateStructure.templatesCapacity = templates + 1;
+    RequireInvalidArgumentKeepingErrno([&] { _ZN6webrtc17CodecSpecificInfoD1Ev_nid_postfix(&info); });
+    info.hasTemplateStructure = false;
+    _ZN6webrtc17CodecSpecificInfoD1Ev_nid_postfix(&info);
+}
+
+void TestConstructorGuards() {
+    RequireInvalidArgumentKeepingErrno([] { _ZN6webrtc17CodecSpecificInfoC1Ev_nid_postfix(reinterpret_cast<WebRtcCodecSpecificInfo*>(static_cast<std::uintptr_t>(0x10))); });
+    GuardedPage guard;
+    guard.SetInaccessible();
+    RequireInvalidArgumentKeepingErrno([&] { _ZN6webrtc17CodecSpecificInfoC1Ev_nid_postfix(guard.As<WebRtcCodecSpecificInfo>()); });
+    GuardedPage readOnly;
+    std::memset(readOnly.As<WebRtcCodecSpecificInfo>(), 0xa5, sizeof(WebRtcCodecSpecificInfo));
+    const WebRtcCodecSpecificInfo saved = *readOnly.As<WebRtcCodecSpecificInfo>();
+    readOnly.SetReadOnly();
+    RequireInvalidArgumentKeepingErrno([&] { _ZN6webrtc17CodecSpecificInfoC1Ev_nid_postfix(readOnly.As<WebRtcCodecSpecificInfo>()); });
+    Require(std::memcmp(readOnly.As<void>(), &saved, sizeof(saved)) == 0);
+}
+
+void TestDestructorGuards() {
+    RequireInvalidArgumentKeepingErrno([] { _ZN6webrtc17CodecSpecificInfoD1Ev_nid_postfix(reinterpret_cast<WebRtcCodecSpecificInfo*>(static_cast<std::uintptr_t>(0x10))); });
+    GuardedPage guard;
+    guard.SetInaccessible();
+    RequireInvalidArgumentKeepingErrno([&] { _ZN6webrtc17CodecSpecificInfoD1Ev_nid_postfix(guard.As<WebRtcCodecSpecificInfo>()); });
+    RequireTemplateDestructorThrows(reinterpret_cast<WebRtcFrameDependencyTemplate*>(static_cast<std::uintptr_t>(0x10)));
+    RequireTemplateDestructorThrows(guard.As<WebRtcFrameDependencyTemplate>());
+    Require(allocated == freed && allocations.empty());
 }
 
 void TestDefault() {
@@ -182,9 +294,15 @@ int main(int argc, char** argv) {
     ApplicationHeapRegister_nid_no_patch(api);
     try {
         Require(argc == 2);
-        if (std::strcmp(argv[1], "default") == 0) TestDefault();
-        else if (std::strcmp(argv[1], "destructor") == 0) TestDestructor();
-        else Require(false);
+        if (std::strcmp(argv[1], "default") == 0) {
+            TestDefault();
+            TestConstructorGuards();
+        } else if (std::strcmp(argv[1], "destructor") == 0) {
+            TestDestructor();
+            TestDestructorGuards();
+        } else {
+            Require(false);
+        }
         Require(allocations.empty() && allocated == freed);
     } catch (const std::exception& error) {
         std::fprintf(stderr, "CodecSpecificInfo exception: %s\n", error.what());

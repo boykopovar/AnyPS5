@@ -60,6 +60,19 @@ bool HostBounds(std::uintptr_t stackPointer, StackBounds& bounds) {
     bounds = {base + memory.RegionSize, base, reinterpret_cast<std::uintptr_t>(memory.AllocationBase)};
     return true;
 }
+
+[[noreturn]] void EnterStack(const StackBounds& bounds, void* arguments, void (APS5_VABI* entry)(void*)) {
+    CONTEXT context{};
+    RtlCaptureContext(&context);
+    context.Rsp = bounds.base - 40;
+    context.Rbp = 0;
+    context.Rdi = reinterpret_cast<DWORD64>(arguments);
+    context.Rip = reinterpret_cast<DWORD64>(entry);
+    *reinterpret_cast<std::uintptr_t*>(context.Rsp) = 0;
+    ApplyBounds(bounds);
+    RtlRestoreContext(&context, nullptr);
+    std::abort();
+}
 #endif
 
 }
@@ -139,16 +152,12 @@ void APS5_VABI GuestStackSwitch_nid_no_patch(std::uintptr_t stackPointer) {
     }
     GuestCpu::X87ClearExceptions();
     GuestCpu::SetX87Control(initialFpuControl);
-    CONTEXT context{};
-    RtlCaptureContext(&context);
-    context.Rsp = low + capacity - 40;
-    context.Rbp = 0;
-    context.Rdi = reinterpret_cast<DWORD64>(arguments);
-    context.Rip = reinterpret_cast<DWORD64>(entry);
-    *reinterpret_cast<std::uintptr_t*>(context.Rsp) = 0;
-    ApplyBounds({low + capacity, low, reinterpret_cast<std::uintptr_t>(allocation)});
-    RtlRestoreContext(&context, nullptr);
-    std::abort();
+    EnterStack({low + capacity, low, reinterpret_cast<std::uintptr_t>(allocation)}, arguments, entry);
+}
+
+[[noreturn]] void APS5_VABI EnterHostStack_nid_no_patch(void* allocation, std::size_t bytes, void* arguments, void (APS5_VABI* entry)(void*)) {
+    const auto low = reinterpret_cast<std::uintptr_t>(allocation);
+    EnterStack({low + bytes, low, low}, arguments, entry);
 }
 #endif
 

@@ -64,7 +64,18 @@ alignas(256) constexpr std::array<std::uint32_t, 12> StoreAfterReadCode{
     0x00010103, 0x7e048500, 0x7e040208, 0xe0702000, 0x80010201, 0xbf810000,
 };
 
+alignas(256) constexpr std::array<std::uint32_t, 18> SpillBesideLoopCounterCode{
+    0x7e020300, 0xbefc030c, 0xd7610003, 0x0001000d, 0xbe900382, 0xd7610003, 0x00010210, 0x80908110, 0xbf078010,
+    0xbf85fffb, 0x7e040287, 0x7e048500, 0xd7600008, 0x00010103, 0x7e040208, 0xe0702000, 0x80010201, 0xbf810000,
+};
+
+alignas(256) constexpr std::array<std::uint32_t, 17> SpillOnBothSidesCode{
+    0x7e020300, 0xbefc030c, 0xbf07800e, 0xbf850003, 0xd7610003, 0x0001020d, 0xbf820002, 0xd7610003, 0x0001020f,
+    0x7e040287, 0x7e048500, 0xd7600008, 0x00010303, 0x7e040208, 0xe0702000, 0x80010201, 0xbf810000,
+};
+
 constexpr std::uint32_t Spilled = 0x1234u;
+constexpr std::uint32_t SpilledElsewhere = 0x5678u;
 
 class StderrCapture {
 public:
@@ -121,13 +132,15 @@ ShaderRecompiler::RecompileResult Compile(AgcDriver::VulkanDevice& device, std::
     return ShaderRecompiler::Recompile(request);
 }
 
-std::string Run(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, std::uint32_t relativeIndex = 0, std::uint32_t waveSize = Threads) {
+std::string Run(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, std::uint32_t relativeIndex = 0, std::uint32_t waveSize = Threads, std::uint32_t otherSide = 0) {
     Output.fill(0xdeadbeefu);
     std::vector<std::uint32_t> userData(16, 0u);
     const auto output = BufferDescriptor(Output.data(), static_cast<std::uint32_t>(Output.size()));
     std::copy(output.begin(), output.end(), userData.begin() + 4);
     userData[12] = relativeIndex;
     userData[13] = Spilled;
+    userData[14] = otherSide;
+    userData[15] = SpilledElsewhere;
     const auto result = Compile(device, code, userData, waveSize);
     StderrCapture log;
     device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
@@ -137,10 +150,10 @@ std::string Run(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> 
 
 constexpr std::string_view Overwritten = "which holds a scalar spilled with v_writelane_b32 that a later v_readlane_b32 was replaced with";
 
-void CheckSpilled(const std::string& log, const std::string& name, std::uint32_t lanes = Threads) {
+void CheckSpilled(const std::string& log, const std::string& name, std::uint32_t lanes = Threads, std::uint32_t expected = Spilled) {
     Require(log.find(Overwritten) == std::string::npos, name + ": reported an overwritten spill: " + log);
     for (std::uint32_t tid = 0; tid < lanes; ++tid) {
-        Require(Output[tid] == Spilled, name + ": lane " + std::to_string(tid) + " stored " + std::to_string(Output[tid]) + ", expected the spilled " + std::to_string(Spilled));
+        Require(Output[tid] == expected, name + ": lane " + std::to_string(tid) + " stored " + std::to_string(Output[tid]) + ", expected the spilled " + std::to_string(expected));
     }
 }
 
@@ -182,6 +195,15 @@ int main() {
         const auto aliased = Run(*device, AliasingStoreCode, 1);
         Require(aliased.find(Overwritten) != std::string::npos, "window lane spill overwritten by an indexed store with m0 = 1 was not reported: " + aliased);
         CheckSpilled(Run(*device, StoreAfterReadCode, 1), "window lane spill overwritten by an indexed store with m0 = 1 after its v_readlane");
+        CheckSpilled(Run(*device, SpillBesideLoopCounterCode, 0), "window lane spill beside a loop counter past an indexed store with m0 = 0");
+        const auto beside = Run(*device, SpillBesideLoopCounterCode, 1);
+        Require(beside.find(Overwritten) != std::string::npos, "window lane spill beside a loop counter overwritten by an indexed store with m0 = 1 was not reported: " + beside);
+        for (const std::uint32_t otherSide : {0u, 1u}) {
+            const auto side = " on side " + std::to_string(otherSide) + " of a branch";
+            CheckSpilled(Run(*device, SpillOnBothSidesCode, 0, Threads, otherSide), "window lane spill" + side + " past an indexed store with m0 = 0", Threads, otherSide != 0u ? SpilledElsewhere : Spilled);
+            const auto written = Run(*device, SpillOnBothSidesCode, 1, Threads, otherSide);
+            Require(written.find(Overwritten) != std::string::npos, "window lane spill" + side + " overwritten by an indexed store with m0 = 1 was not reported: " + written);
+        }
         if (device->Target().subgroupSize >= WideThreads) {
             CheckSpilled(Run(*device, WideAliasingStoreCode, 0, WideThreads), "wave64 window lane spill in lane 40 past an indexed store with m0 = 0", WideThreads);
             const auto wide = Run(*device, WideAliasingStoreCode, 1, WideThreads);

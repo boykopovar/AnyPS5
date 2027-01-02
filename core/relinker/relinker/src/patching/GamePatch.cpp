@@ -591,6 +591,12 @@ PatchedTarget PatchTarget(std::vector<std::uint8_t>& bytes, const std::string& t
     return patched;
 }
 
+std::vector<Domain::CodeRange> PatchedCode(const std::vector<PatchedRange>& patched) {
+    std::vector<Domain::CodeRange> ranges;
+    for (const auto& range : patched) ranges.push_back({range.VirtualAddress, range.VirtualAddress + range.Length});
+    return ranges;
+}
+
 void CheckOverlaps(const std::string& target, const std::vector<PatchedRange>& patched, const WriterSites& writers) {
     if (patched.empty()) return;
     std::vector<WriterRange> sites;
@@ -599,15 +605,14 @@ void CheckOverlaps(const std::string& target, const std::vector<PatchedRange>& p
     for (const auto& site : writers.Trampolines) sites.push_back({site.Offset, site.Length, "Intel trampoline site"});
     for (const auto& patch : writers.RelinkPatches) sites.push_back({patch.Offset, patch.Bytes.size(), "relinker patch"});
     sites.insert(sites.end(), writers.Traps.begin(), writers.Traps.end());
-    for (const auto& site : writers.RedZoneSites) sites.push_back({site.Offset, site.Length, "red-zone frame site"});
-    for (const auto& moved : writers.RedZoneDisplacements) sites.push_back({moved.Offset, moved.Bytes.size(), "red-zone moved displacement"});
+    for (const auto& site : writers.RedZoneSites) sites.push_back({site.Offset, site.Length, site.InPlace ? "red-zone moved displacement" : "red-zone frame site"});
     const auto relaViolation = [&](const std::span<const std::uint8_t> table, const char* name, const PatchedRange& range) {
         for (std::size_t position = 0; position + 24 <= table.size(); position += 24) {
             std::uint64_t relocation = 0;
             for (unsigned byte = 0; byte < 8; ++byte) relocation |= static_cast<std::uint64_t>(table[position + byte]) << (8 * byte);
             std::uint32_t type = 0;
             for (unsigned byte = 0; byte < 4; ++byte) type |= static_cast<std::uint32_t>(table[position + 8 + byte]) << (8 * byte);
-            const std::uint64_t extent = type == Elfpatcher::R_X86_64_TLSDESC ? 16 : 8;
+            const std::uint64_t extent = type == Elfpatcher::R_X86_64_TLSDESC ? 16 : type == Elfpatcher::R_X86_64_PC32 || type == Elfpatcher::R_X86_64_32 ? 4 : 8;
             if (Overlaps(range.VirtualAddress, range.Length, relocation, extent))
                 throw Domain::RelinkerException("patch " + target + " va=" + HexValue(range.VirtualAddress) + " off=" + HexValue(range.Offset) + " overlaps " + name + " relocation target at va=" + HexValue(relocation), range.Offset);
         }

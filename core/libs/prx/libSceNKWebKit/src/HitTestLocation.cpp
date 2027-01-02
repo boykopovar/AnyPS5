@@ -52,9 +52,12 @@
  */
 
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libSceNKWebKit/include/HitTestLocationExports.hpp"
 #include "prx/libSceNKWebKit/src/WebCoreLayoutUnit.hpp"
 
+#include <cerrno>
 #include <climits>
 #include <cmath>
 #include <stdexcept>
@@ -79,29 +82,50 @@ float ToFloat(int value) {
     return static_cast<float>(value) / kFixedPointDenominator;
 }
 
-void Construct(LegacyHitTestLocation* self, const WebCore::FloatPoint* point) {
+WebCore::FloatPoint CopyInPoint(const WebCore::FloatPoint* point, const char* function) {
+    WebCore::FloatPoint value{};
+    const int savedErrno = errno;
+    GuestArena::GuestArenaPrepareHostRead_nid_no_patch(point, sizeof(value));
+    const bool copied = GuestReadable_nid_no_patch(point, sizeof(value)) && GuestCopyIn_nid_no_patch(&value, point, sizeof(value));
+    errno = savedErrno;
+    if (!copied) GuestFault_nid_no_patch(function);
+    return value;
+}
+
+void CopyOutLocation(LegacyHitTestLocation* self, const LegacyHitTestLocation& location, const char* function) {
+    const int savedErrno = errno;
+    const GuestArena::HostWrite guard(self, sizeof(location));
+    const bool copied = guard.Open() && GuestWritable_nid_no_patch(self, sizeof(location)) && GuestCopyOut_nid_no_patch(self, &location, sizeof(location));
+    errno = savedErrno;
+    if (!copied) GuestFault_nid_no_patch(function);
+}
+
+void Construct(LegacyHitTestLocation* self, const WebCore::FloatPoint* point, const char* function) {
     if (!self) throw std::invalid_argument("WebCore::HitTestLocation::HitTestLocation: null this");
     if (!point) throw std::invalid_argument("WebCore::HitTestLocation::HitTestLocation: null WebCore::FloatPoint");
-    const int x = FromFloatFloor(point->m_x);
-    const int y = FromFloatFloor(point->m_y);
-    self->point.m_x.m_value = x;
-    self->point.m_y.m_value = y;
-    self->boundingBox.m_location.m_x = Floor(x);
-    self->boundingBox.m_location.m_y = Floor(y);
-    self->boundingBox.m_size.m_width = 1;
-    self->boundingBox.m_size.m_height = 1;
-    self->transformedPoint.m_x = ToFloat(x);
-    self->transformedPoint.m_y = ToFloat(y);
-    const float left = static_cast<float>(self->boundingBox.m_location.m_x);
-    const float top = static_cast<float>(self->boundingBox.m_location.m_y);
+    const WebCore::FloatPoint copied = CopyInPoint(point, function);
+    const int x = FromFloatFloor(copied.m_x);
+    const int y = FromFloatFloor(copied.m_y);
+    LegacyHitTestLocation location{};
+    location.point.m_x.m_value = x;
+    location.point.m_y.m_value = y;
+    location.boundingBox.m_location.m_x = Floor(x);
+    location.boundingBox.m_location.m_y = Floor(y);
+    location.boundingBox.m_size.m_width = 1;
+    location.boundingBox.m_size.m_height = 1;
+    location.transformedPoint.m_x = ToFloat(x);
+    location.transformedPoint.m_y = ToFloat(y);
+    const float left = static_cast<float>(location.boundingBox.m_location.m_x);
+    const float top = static_cast<float>(location.boundingBox.m_location.m_y);
     const float right = left + 1.0f;
     const float bottom = top + 1.0f;
-    self->transformedRect.m_p1 = {left, top};
-    self->transformedRect.m_p2 = {right, top};
-    self->transformedRect.m_p3 = {right, bottom};
-    self->transformedRect.m_p4 = {left, bottom};
-    self->isRectBased = false;
-    self->isRectilinear = true;
+    location.transformedRect.m_p1 = {left, top};
+    location.transformedRect.m_p2 = {right, top};
+    location.transformedRect.m_p3 = {right, bottom};
+    location.transformedRect.m_p4 = {left, bottom};
+    location.isRectBased = false;
+    location.isRectilinear = true;
+    CopyOutLocation(self, location, function);
 }
 
 }  // namespace
@@ -109,11 +133,11 @@ void Construct(LegacyHitTestLocation* self, const WebCore::FloatPoint* point) {
 extern "C" {
 
 void APS5_VABI _ZN7WebCore15HitTestLocationC1ERKNS_10FloatPointE(LegacyHitTestLocation* self, const WebCore::FloatPoint* point) {
-    Construct(self, point);
+    Construct(self, point, __func__);
 }
 
 void APS5_VABI _ZN7WebCore15HitTestLocationC2ERKNS_10FloatPointE(LegacyHitTestLocation* self, const WebCore::FloatPoint* point) {
-    Construct(self, point);
+    Construct(self, point, __func__);
 }
 
 }

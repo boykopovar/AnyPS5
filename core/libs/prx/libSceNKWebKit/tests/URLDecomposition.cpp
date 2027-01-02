@@ -1,5 +1,7 @@
+#include "prx/libc/include/General.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
 
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <source_location>
@@ -22,6 +24,15 @@ template<typename TAction> void RequireInvalidArgument(TAction action, std::sour
     try {
         action();
     } catch (const std::invalid_argument&) {
+        return;
+    }
+    Require(false, location);
+}
+
+template<typename TAction> void RequireGuestFault(TAction action, std::source_location location = std::source_location::current()) {
+    try {
+        action();
+    } catch (const GuestFaultError&) {
         return;
     }
     Require(false, location);
@@ -146,6 +157,26 @@ void TestJavaScriptAndInvalid() {
     Require(null.IsNull(_ZNK7WebCore16URLDecomposition8pathnameEv));
 }
 
+void APS5_VABI FullURLUnmappedImpl(URL* result, const URLDecomposition* self) {
+    auto* fake = reinterpret_cast<FakeDecomposition*>(const_cast<URLDecomposition*>(self));
+    ++fake->calls;
+    *result = fake->url;
+}
+
+const void* const UnmappedVtable[] = {reinterpret_cast<const void*>(&Unused), reinterpret_cast<const void*>(&Unused), reinterpret_cast<const void*>(&FullURLUnmappedImpl), reinterpret_cast<const void*>(&Unused)};
+
+void TestUnmappedImpl() {
+    auto* const unmapped = reinterpret_cast<NKWebKit::WtfAbi::StringImpl*>(std::uintptr_t{0x1000});
+    FakeDecomposition fake{{UnmappedVtable}, {unmapped, 1U | 2U | (5U << 3) | (5U << 6), 8, 13, 20, 36, 45, 49, 57}, 0};
+    for (auto getter : {_ZNK7WebCore16URLDecomposition8protocolEv, _ZNK7WebCore16URLDecomposition4hostEv, _ZNK7WebCore16URLDecomposition8hostnameEv,
+             _ZNK7WebCore16URLDecomposition4portEv, _ZNK7WebCore16URLDecomposition8pathnameEv, _ZNK7WebCore16URLDecomposition6searchEv,
+             _ZNK7WebCore16URLDecomposition4hashEv}) {
+        const int calls = fake.calls;
+        RequireGuestFault([&] { getter(&fake.base); });
+        Require(fake.calls == calls + 1);
+    }
+}
+
 void TestNullObjects() {
     URLDecomposition noVtable{nullptr};
     for (auto getter : {_ZNK7WebCore16URLDecomposition8protocolEv, _ZNK7WebCore16URLDecomposition4hostEv, _ZNK7WebCore16URLDecomposition8hostnameEv,
@@ -163,6 +194,7 @@ int main() {
     TestEmptyParts();
     TestSixteenBitString();
     TestJavaScriptAndInvalid();
+    TestUnmappedImpl();
     TestNullObjects();
     std::puts("URLDecomposition tests passed");
     return 0;

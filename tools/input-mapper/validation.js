@@ -28,7 +28,7 @@ export const sdlControllerButtons = [
     'a', 'b', 'x', 'y', 'back', 'guide', 'start', 'leftstick', 'rightstick', 'leftshoulder', 'rightshoulder',
     'dpup', 'dpdown', 'dpleft', 'dpright', 'misc1', 'paddle1', 'paddle2', 'paddle3', 'paddle4', 'touchpad'
 ];
-export const controllerDestinations = [...chordButtons, 'None'];
+export const controllerDestinations = [...chordButtons, 'TouchLeft', 'TouchRight', 'None'];
 
 export const sdlControllerAxes = ['leftx', 'lefty', 'rightx', 'righty', 'lefttrigger', 'righttrigger'];
 export const controllerSlots = ['P1', 'P2', 'P3', 'P4'];
@@ -140,6 +140,28 @@ export function splitMode(source) {
     return {mode: 'TURBO', rest: asciiTrim(text.slice(space + 1))};
 }
 
+function padChordConflicts(sources) {
+    const chords = new Map();
+    for (const [source, owners] of sources) {
+        if (!source.startsWith('PAD:')) continue;
+        let mask = 0;
+        for (const button of source.slice(4).split('+')) mask |= 1 << chordButtons.indexOf(button);
+        chords.set(mask, {source, owners});
+    }
+    if (chords.size < 2) return;
+    for (const [mask, {source, owners}] of chords) {
+        const actions = new Map(owners.map(owner => [owner.action, owner]));
+        for (let subset = (mask - 1) & mask; subset; subset = (subset - 1) & mask) {
+            const shorter = chords.get(subset);
+            if (!shorter) continue;
+            for (const owner of shorter.owners) {
+                if (!actions.has(owner.action)) actions.set(owner.action, owner);
+            }
+        }
+        sources.set(source, [...actions.values()]);
+    }
+}
+
 export function validate(entries) {
     const errors = [];
     const warnings = [];
@@ -183,6 +205,7 @@ export function validate(entries) {
         owners.push(binding);
         sources.set(binding.source, owners);
     }
+    padChordConflicts(sources);
     for (const [source, owners] of sources) {
         if (owners.length > 1 && owners.some(owner => !owner.builtin)) {
             warnings.push({message: `${source} controls ${owners.map(owner => `${owner.action}${owner.builtin ? ' (built-in)' : ''}`).join(' and ')}.`});
@@ -206,7 +229,7 @@ export function serialize(entries, configuration = [], controllerRemaps = [], ax
     }
     for (const setting of settings) {
         const found = checked.settings.find(item => item.name === setting.name);
-        if (found) lines.push(`${found.name} = ${found.value}`);
+        if (found) lines.push(`${found.name} = ${found.value.replace(/[\r\n]+/gu, ' ')}`);
     }
     const used = new Set();
     for (const remap of controllerRemaps) {

@@ -98,7 +98,7 @@ file(GENERATE OUTPUT "${{CMAKE_CURRENT_BINARY_DIR}}/runtime-sources-$<CONFIG>.tx
         self.generated = self.build / 'shader_recompiler_probe_generated'
         self.listing = self.generated / 'sources.txt'
         ninja = (self.build / 'build.ninja').read_text(encoding=select_tests.Build(self.build).encoding)
-        command = next(line for line in ninja.splitlines() if line.startswith('  COMMAND = ') and 'ShaderCacheVersion.cmake' in line)
+        command = next(line for line in ninja.splitlines() if line.startswith('  COMMAND = ') and 'ShaderCacheVersion.cmake' in line and '-DEXTRA=' in line)
         self.extra = re.search(r'"-DEXTRA=([^"]*)"', command).group(1)
         self.compiled = []
         for line in ninja.splitlines():
@@ -132,6 +132,26 @@ class ShaderCacheRuntimeSourceTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory(prefix='shader_cache_sources_')
         self.addCleanup(temporary.cleanup)
         return Fixture(Path(temporary.name), spirv_tools)
+
+    def test_driver_edit_checks_guard_without_regenerating_version(self):
+        fixture = self.fixture()
+        output = fixture.generated / 'ShaderCacheVersion.cpp'
+        command = [CMAKE, '--build', str(fixture.build), '--target',
+                   output.relative_to(fixture.build).as_posix(), 'shader_recompiler_probe_cache_guard']
+        subprocess.run(command, check=True, capture_output=True, timeout=60)
+        stamp = fixture.generated / 'guard.stamp'
+        self.assertTrue(stamp.is_file())
+        fixture.version()
+        self.assertEqual(output.read_bytes(), (fixture.build / 'probe-version-1.cpp').read_bytes())
+        fixture.guard.write_text('ShaderRecompiler::UnreviewedFixtureCall();\n', encoding='utf-8')
+        result = subprocess.run([CMAKE, '--build', str(fixture.build), '--target', 'shader_recompiler_probe'],
+                                capture_output=True, text=True, timeout=60)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('has not been reviewed', result.stdout + result.stderr)
+        self.assertFalse((fixture.root / 'compiler-invoked').exists())
+        self.assertNotIn('Hashing the shader recompiler sources', result.stdout)
+        fixture.guard.write_text('int fixed;\n', encoding='utf-8')
+        subprocess.run(command, check=True, capture_output=True, timeout=60)
 
     def test_compiler_metadata_queries_and_compilation_guard(self):
         fixture = self.fixture()
@@ -167,11 +187,11 @@ class ShaderCacheRuntimeSourceTests(unittest.TestCase):
         for enabled in (False, True):
             with self.subTest(spirv_tools=enabled):
                 fixture = self.fixture(enabled)
-                generated = fixture.generated / 'ShaderCacheVersion.cpp'
+                generated = {fixture.generated / 'ShaderCacheVersion.cpp', fixture.generated / 'RequestFieldTable.cpp'}
                 selected = {Path(line) for line in (fixture.build / 'runtime-sources-Release.txt').read_text(encoding='utf-8').splitlines()}
                 self.assertEqual(set(fixture.compiled), selected)
-                self.assertNotIn(generated, fixture.sources())
-                self.assertEqual({path for path in fixture.sources() if path.suffix in ('.cpp', '.cc', '.cxx')}, selected - {generated})
+                self.assertTrue(generated.isdisjoint(fixture.sources()))
+                self.assertEqual({path for path in fixture.sources() if path.suffix in ('.cpp', '.cc', '.cxx')}, selected - generated)
                 self.assertIn(fixture.recompiler / 'tests/DummyShaders.cpp', fixture.sources())
                 self.assertEqual(fixture.recompiler / 'SpirvBackend/src/SpirvOptimizer.cpp' in fixture.sources(), enabled)
                 fixture.version()

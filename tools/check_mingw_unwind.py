@@ -36,7 +36,7 @@ def section_sizes(path):
             name = data[start:end].decode("ascii", "replace")
         else:
             name = raw
-        sizes[name] = int.from_bytes(data[offset + 16:offset + 20], "little")
+        sizes[name] = sizes.get(name, 0) + int.from_bytes(data[offset + 16:offset + 20], "little")
     return sizes
 
 

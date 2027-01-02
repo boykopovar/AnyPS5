@@ -8,6 +8,7 @@
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/Shutdown.hpp"
 #include "VulkanTestDevice.hpp"
+#include "../WatchedBlock.hpp"
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -53,11 +54,12 @@ std::uint32_t* Source = nullptr;
 std::uint32_t* Target = nullptr;
 std::array<std::uint32_t*, 4> Staged{};
 
-std::uint32_t* NewBlock() {
+std::uint32_t* NewBlock(bool watched = false) {
+    auto* block = watched ? static_cast<std::uint32_t*>(AllocateWatched(BlockBytes, BlockBytes)) : nullptr;
 #ifdef _WIN32
-    auto* block = static_cast<std::uint32_t*>(VirtualAlloc(nullptr, BlockBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    if (block == nullptr) block = static_cast<std::uint32_t*>(VirtualAlloc(nullptr, BlockBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
 #else
-    auto* block = static_cast<std::uint32_t*>(std::aligned_alloc(BlockBytes, BlockBytes));
+    if (block == nullptr) block = static_cast<std::uint32_t*>(std::aligned_alloc(BlockBytes, BlockBytes));
 #endif
     if (block == nullptr) throw std::runtime_error("overlap staged copies: cannot allocate a guest block");
     std::memset(block, 0, BlockBytes);
@@ -241,9 +243,14 @@ void RefusedRun() {
 void Round(std::uint32_t dispatches, std::uint32_t& expected, const std::string& what) {
     auto words = Dispatches(dispatches);
     Packet packet{words.data(), static_cast<std::uint32_t>(words.size()), 0, {}};
+    const auto carried = AgcDriver::Graphics::GuestBufferMemory::CarriedShadowCopies();
     check(sceAgcDriverSubmitAcb(ComputeQueue, &packet) == 0, "submission failed");
     AgcDriverWaitIdle_nid_postfix();
     expected += dispatches;
+    const auto reused = AgcDriver::Graphics::GuestBufferMemory::CarriedShadowCopies() - carried;
+    const bool carries = AgcDriver::Graphics::Recorder::DispatchOverlapEnabled() && AgcDriver::GuestMemory::Watched(reinterpret_cast<std::uintptr_t>(Data), BufferBytes);
+    std::printf("overlap staged reuse: %s took %llu of %u copy-ins from the device shadow%s\n", what.c_str(), static_cast<unsigned long long>(reused), dispatches, carries ? "" : " (not checked: the block is not watched)");
+    check(!carries || reused == dispatches - 1, what + ": " + std::to_string(reused) + " copy-ins taken from the device shadow, expected " + std::to_string(dispatches - 1));
     AgcDriver::GuestMemory::FlushGpuWrites(reinterpret_cast<std::uintptr_t>(Data), BufferBytes);
     for (std::uint32_t lane = 0; lane < Lanes; ++lane) {
         const auto value = std::atomic_ref<std::uint32_t>(Data[lane]).load(std::memory_order_acquire);
@@ -286,10 +293,12 @@ int main() {
         Register(AtomicAddCode.data(), sizeof(AtomicAddCode));
         Register(AtomicAddCopy.data(), sizeof(AtomicAddCopy));
 
-        Data = NewBlock();
+        Data = NewBlock(true);
         Counters = NewBlock();
         std::uint32_t expected = 0;
         Round(1, expected, "one dispatch");
+        const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> watched{{{reinterpret_cast<std::uintptr_t>(Data), reinterpret_cast<std::uintptr_t>(Data) + BlockBytes}}};
+        AgcDriver::GuestMemory::Rewatch(watched);
         Round(2, expected, "two unordered dispatches of one build");
         Round(4, expected, "four unordered dispatches of one build");
         std::printf("overlap staged reuse: %u increments kept\n", expected);

@@ -29,7 +29,7 @@ void RequireAbort(const char* message, const char* expected) {
         dup2(pipeEnds[1], 2);
         const rlimit noCore{1, 1};
         setrlimit(RLIMIT_CORE, &noCore);
-        libSceLibcInternalInventory_237_nid_no_patch(message);
+        _ZSt10_Rng_abortPKc_nid_no_patch(message);
     }
     close(pipeEnds[1]);
     char output[256] = {};
@@ -48,7 +48,7 @@ void RequireAbort(const char* message, const char* expected) {
 int main() {
     bool threw = false;
     try {
-        libSceLibcInternalInventory_237_nid_no_patch(nullptr);
+        _ZSt10_Rng_abortPKc_nid_no_patch(nullptr);
     } catch (const std::exception&) {
         threw = true;
     }
