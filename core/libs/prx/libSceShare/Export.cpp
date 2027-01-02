@@ -30,8 +30,6 @@ constexpr std::int32_t REQUEST_ID_INVALID = -1;
 std::mutex shareStateMutex;
 bool shareInitialized = false;
 std::vector<void*> contentEventCallbacks;
-
-std::mutex uploadCallbacksMutex;
 std::vector<void*> uploadCallbacks;
 
 bool WriteRequestIdInvalid(std::int32_t* requestId) {
@@ -136,6 +134,7 @@ int APS5_VABI sceShareTerminate(void) {
     std::lock_guard lock(shareStateMutex);
     shareInitialized = false;
     contentEventCallbacks.clear();
+    uploadCallbacks.clear();
     return 0;
 }
 
@@ -202,7 +201,7 @@ int APS5_VABI sceShareFeatureExProhibit(uint32_t feature_flags) {
 int APS5_VABI sceShareRegisterUploadCallback(void* callback, void* user_data) {
     (void)user_data;
     if (callback == nullptr) return ERROR_INVALID_PARAM;
-    std::lock_guard lock(uploadCallbacksMutex);
+    std::lock_guard lock(shareStateMutex);
     if (std::find(uploadCallbacks.begin(), uploadCallbacks.end(), callback) != uploadCallbacks.end()) return ERROR_INVALID_PARAM;
     uploadCallbacks.push_back(callback);
     return 0;
@@ -210,7 +209,7 @@ int APS5_VABI sceShareRegisterUploadCallback(void* callback, void* user_data) {
 
 int APS5_VABI sceShareUnregisterUploadCallback(void* callback) {
     if (callback == nullptr) return ERROR_INVALID_PARAM;
-    std::lock_guard lock(uploadCallbacksMutex);
+    std::lock_guard lock(shareStateMutex);
     const auto found = std::find(uploadCallbacks.begin(), uploadCallbacks.end(), callback);
     if (found == uploadCallbacks.end()) return ERROR_INVALID_PARAM;
     uploadCallbacks.erase(found);

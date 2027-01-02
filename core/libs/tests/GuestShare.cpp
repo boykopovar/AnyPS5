@@ -49,8 +49,11 @@ int main() {
         Require(sceShareUnregisterUploadCallback(&first) == 0);
         Require(sceShareUnregisterUploadCallback(&first) == invalid);
         Require(sceShareRegisterUploadCallback(&first, &data) == 0);
+        Require(sceShareTerminate() == 0);
+        Require(sceShareInitialize(0x20000, 700, 0x1fff) == 0);
+        Require(sceShareRegisterUploadCallback(&first, &data) == 0);
         Require(sceShareUnregisterUploadCallback(&first) == 0);
-        Require(sceShareUnregisterUploadCallback(&second) == 0);
+        Require(sceShareUnregisterUploadCallback(&second) == invalid);
     }
     {
         constexpr std::int32_t invalid = static_cast<std::int32_t>(0x81960002);
