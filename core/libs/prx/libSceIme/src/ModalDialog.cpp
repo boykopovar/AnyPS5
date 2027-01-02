@@ -14,15 +14,14 @@ constexpr std::uint32_t PadButtonDown = 0x0040;
 constexpr std::uint32_t PadButtonLeft = 0x0080;
 constexpr std::uint32_t PadButtonCircle = 0x2000;
 constexpr std::uint32_t PadButtonCross = 0x4000;
-constexpr std::uint8_t StickLow = 64;
-constexpr std::uint8_t StickHigh = 192;
 constexpr std::uint32_t StickLeft = 0x80000000;
 constexpr std::uint32_t StickRight = 0x40000000;
 
 std::uint32_t PadButtons(const ImeHostPad& pad) {
     std::uint32_t now = pad.buttons;
-    if (pad.leftX < StickLow) now |= StickLeft;
-    if (pad.leftX > StickHigh) now |= StickRight;
+    const int direction = ModalDialogStickDirection(pad.leftX);
+    if (direction < 0) now |= StickLeft;
+    if (direction > 0) now |= StickRight;
     return now;
 }
 

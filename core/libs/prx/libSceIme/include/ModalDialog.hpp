@@ -40,6 +40,10 @@ inline constexpr std::uint32_t ModalDialogShowTimeoutMilliseconds = 3000;
 
 enum class ModalDialogInputKind : std::uint8_t { Previous, Next, Confirm, Cancel };
 
+inline constexpr int ModalDialogStickDirection(std::uint8_t x) {
+    return x < 64 ? -1 : x > 192 ? 1 : 0;
+}
+
 void DisarmModalPad(const ImeHostPad& pad);
 
 extern "C" void ModalDialogSetPresenter_nid_postfix(bool present);

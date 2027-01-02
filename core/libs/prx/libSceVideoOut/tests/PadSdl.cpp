@@ -180,6 +180,78 @@ void HandOff(PadInput& padInput, const DisplayWindow& window, int device) {
     Require(ModalDialogCapturesInput_nid_postfix());
     ModalDialogClose_nid_postfix();
     ModalDialogReset_nid_postfix();
+
+    request.focus = 1;
+    for (const bool stick : {false, true}) {
+        const auto left = [&](bool down) {
+            if (!stick) {
+                button(SDL_CONTROLLER_BUTTON_DPAD_LEFT, down);
+                return;
+            }
+            Require(SDL_JoystickSetVirtualAxis(joystick, SDL_CONTROLLER_AXIS_LEFTX,
+                                               down ? SDL_JOYSTICK_AXIS_MIN : 0) == 0);
+            UpdateWithReports(padInput, window);
+        };
+        const auto focused = [&](std::size_t index) {
+            ModalDialogView view;
+            Require(ModalDialogReadView_nid_postfix(view));
+            Require(view.buttons.size() == 2 && view.buttons[index].selected);
+        };
+        for (const bool gameplayHeld : {false, true}) {
+            left(gameplayHeld);
+            const PadData before = Pad::ReadState(0);
+            Require((before.buttons & Intercepted) == 0);
+            Require(stick ? (before.left_stick_x < 64) == gameplayHeld
+                          : ((before.buttons & 0x0080) != 0) == gameplayHeld);
+
+            Require(ModalDialogOpen_nid_postfix(request));
+            if (gameplayHeld) UpdateWithReports(padInput, window);
+            else left(true);
+            focused(gameplayHeld ? 1 : 0);
+            UpdateWithReports(padInput, window);
+            focused(gameplayHeld ? 1 : 0);
+            const PadData captured = Pad::ReadState(0);
+            Require(captured.buttons == Intercepted && captured.left_stick_x == 128);
+
+            left(false);
+            focused(gameplayHeld ? 1 : 0);
+            left(true);
+            focused(0);
+
+            button(SDL_CONTROLLER_BUTTON_A, true);
+            chosen = ModalDialogNoButton;
+            Require(ModalDialogPoll_nid_postfix(chosen) == ModalDialogState::Answered && chosen == 0);
+
+            Require(ModalDialogOpen_nid_postfix(request));
+            button(SDL_CONTROLLER_BUTTON_A, false);
+            focused(1);
+            left(false);
+            left(true);
+            focused(0);
+            left(false);
+            ModalDialogReset_nid_postfix();
+        }
+    }
+
+    constexpr std::uint32_t Left = 0x0080;
+    button(SDL_CONTROLLER_BUTTON_DPAD_LEFT, true);
+    Require((Pad::ReadState(0).buttons & (Left | Intercepted)) == Left);
+    Require(ModalDialogOpen_nid_postfix(request));
+    UpdateWithReports(padInput, window);
+    Require(Pad::ReadState(0).buttons == Intercepted);
+    button(SDL_CONTROLLER_BUTTON_A, true);
+    chosen = ModalDialogNoButton;
+    Require(ModalDialogPoll_nid_postfix(chosen) == ModalDialogState::Answered && chosen == 1);
+    for (int update = 0; update < 3; ++update) {
+        UpdateWithReports(padInput, window);
+        Require((Pad::ReadState(0).buttons & (Left | Cross | Intercepted)) == 0);
+    }
+    button(SDL_CONTROLLER_BUTTON_A, false);
+    button(SDL_CONTROLLER_BUTTON_DPAD_LEFT, false);
+    button(SDL_CONTROLLER_BUTTON_DPAD_LEFT, true);
+    Require((Pad::ReadState(0).buttons & (Left | Intercepted)) == Left);
+    button(SDL_CONTROLLER_BUTTON_DPAD_LEFT, false);
+    ModalDialogReset_nid_postfix();
     ModalDialogSetPresenter_nid_postfix(false);
 }
 
