@@ -38,6 +38,7 @@
 #include "prx/libSceAgcDriver/Execution/include/ImageViewMinLodProbe.hpp"
 #include "prx/libSceAgcDriver/Execution/include/LaneOperationProbe.hpp"
 #include "prx/libSceAgcDriver/Execution/include/StartupProbeCache.hpp"
+#include "prx/libSceAgcDriver/Execution/include/FirstPipeline.hpp"
 #include "CacheKey.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "prx/libSceAgcDriver/Execution/include/FragmentBarycentricProbe.hpp"
@@ -3321,6 +3322,12 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
     }
     deviceInfo.pNext = &bdaFeatures;
     check(state->InstanceFunction<PFN_vkCreateDevice>("vkCreateDevice")(selected, &deviceInfo, nullptr, &state->device), "vkCreateDevice");
+    if (state->driverId == VK_DRIVER_ID_NVIDIA_PROPRIETARY && std::getenv("APS5_NO_FIRST_PIPELINE_ALONE") == nullptr) {
+        const auto unique = static_cast<std::uint64_t>(std::chrono::system_clock::now().time_since_epoch().count());
+        if (const auto result = BuildFirstPipelineAlone(state->device, state->deviceProc, unique); result != VK_SUCCESS) {
+            std::fprintf(stderr, "[pipeline] building the first pipeline alone failed (VkResult %d); going on without it\n", static_cast<int>(result));
+        }
+    }
     if (state->bindlessImages) {
         Graphics::Context heapContext{};
         heapContext.device = state->device;

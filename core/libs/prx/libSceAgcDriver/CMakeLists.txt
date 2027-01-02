@@ -180,6 +180,19 @@ add_custom_command(
         VERBATIM
 )
 
+set(agcFirstPipelineShaderSource ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/shaders/FirstPipeline.comp)
+set(agcFirstPipelineShaderSpv ${agcTextureDetileGeneratedDir}/FirstPipeline.spv)
+set(agcFirstPipelineShaderHeader ${agcTextureDetileGeneratedDir}/FirstPipeline_spv.h)
+add_custom_command(
+        OUTPUT "${agcFirstPipelineShaderHeader}"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${agcTextureDetileGeneratedDir}"
+        COMMAND "$<TARGET_FILE:glslang-standalone>" -V --target-env vulkan1.1 -o "${agcFirstPipelineShaderSpv}" "${agcFirstPipelineShaderSource}"
+        COMMAND ${CMAKE_COMMAND} -DINPUT=${agcFirstPipelineShaderSpv} -DOUTPUT=${agcFirstPipelineShaderHeader}
+        -DSYMBOL=FIRST_PIPELINE_SPV -P "${CMAKE_CURRENT_SOURCE_DIR}/embed_spirv.cmake"
+        DEPENDS "${agcFirstPipelineShaderSource}" glslang-standalone
+        VERBATIM
+)
+
 set(agcPackedMergeShaderSource ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/shaders/PackedMerge.comp)
 set(agcPackedMergeShaderSpv ${agcTextureDetileGeneratedDir}/PackedMerge.spv)
 set(agcPackedMergeShaderHeader ${agcTextureDetileGeneratedDir}/PackedMerge_spv.h)
@@ -562,6 +575,7 @@ set(agcDriverSources
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/ImageViewMinLodProbe.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/LaneOperationProbe.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/StartupProbeCache.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/FirstPipeline.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/AspectFit.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/PresentationScaler.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/PresentationPass.cpp
@@ -644,6 +658,7 @@ set(agcDriverSources
         ${agcCmaskClearShaderHeader}
         ${agcPackedMergeShaderHeader}
         ${agcMeshArgumentsShaderHeader}
+        ${agcFirstPipelineShaderHeader}
         ${agcStagingCopyBackShaderHeader}
         ${agcTextureDetileImageShaderHeader}
         ${agcTextureRepackShaderHeader}
