@@ -753,13 +753,20 @@ static int PositionedArgumentError(int descriptor, bool write, bool nullBuffer, 
 }
 
 static int TransferArgumentError(int descriptor, bool nullBuffer) {
-    if (!nullBuffer || IsKqueueDescriptor_nid_no_patch(descriptor) || IsKsemDescriptor(descriptor)) return 0;
+    if (!nullBuffer || IsKqueueDescriptor_nid_no_patch(descriptor) || IsKsemDescriptor(descriptor) || File::IsPhysicalSharedMemoryDescriptor_nid_no_patch(descriptor)) return 0;
     return (GuestSockets::IsOpen(descriptor) || DescriptorIsOpen_nid_no_patch(descriptor)) ? GUEST_EFAULT : GUEST_EBADF;
 }
 
 static int SceErrorFromErrno(int error) {
     int guest = error > 0 && error <= 34 ? error : error == GUEST_ENOTEMPTY ? error : GUEST_EIO;
     if (error == EAGAIN) guest = GUEST_EWOULDBLOCK;
+    else if (error == GUEST_EOPNOTSUPP) guest = GUEST_EOPNOTSUPP;
+#ifdef EOPNOTSUPP
+    else if (error == EOPNOTSUPP) guest = GUEST_EOPNOTSUPP;
+#endif
+#ifdef ENOTSUP
+    else if (error == ENOTSUP) guest = GUEST_EOPNOTSUPP;
+#endif
 #ifdef EDEADLK
     else if (error == EDEADLK) guest = GUEST_EDEADLK;
 #endif
@@ -1728,6 +1735,7 @@ int APS5_VABI _open_nid_postfix(const char* path, int flags, ...) {
 
 int64_t APS5_VABI pread_nid_postfix(int d, void* buf, size_t nbytes, int64_t offset) {
     if (File::IsDirectoryDescriptor(d)) return PosixFailure(GUEST_EISDIR);
+    if (File::IsPhysicalSharedMemoryDescriptor_nid_no_patch(d)) return PosixFailure(GUEST_EOPNOTSUPP);
     if (ExceedsTransferLimit(nbytes)) return PosixFailure(GUEST_EINVAL);
     if (const int error = PositionedArgumentError(d, false, buf == nullptr && nbytes != 0, offset)) return PosixFailure(error);
     if (FailPosixPositionedGuestSocket(d)) return -1;
@@ -1746,6 +1754,7 @@ int64_t APS5_VABI pwrite_nid_disambig1_nid_postfix(int d, const void* buf, size_
 
 std::int64_t PosixPwrite_nid_no_patch(int d, const void* buf, std::size_t nbytes, std::int64_t offset) {
     if (File::IsVirtualDirectoryDescriptor(d)) return PosixFailure(GUEST_EISDIR);
+    if (File::IsPhysicalSharedMemoryDescriptor_nid_no_patch(d)) return PosixFailure(GUEST_EOPNOTSUPP);
     if (ExceedsTransferLimit(nbytes)) return PosixFailure(GUEST_EINVAL);
     if (const int error = PositionedArgumentError(d, true, buf == nullptr && nbytes != 0, offset)) return PosixFailure(error);
     if (FailPosixPositionedGuestSocket(d)) return -1;
@@ -2220,6 +2229,7 @@ static void PrepareWriteIovecs(const KernelIovec* iov, int iovcnt) {
 
 static int64_t KernelPread(int d, void* buf, size_t nbytes, int64_t offset) {
     if (File::IsDirectoryDescriptor(d)) return SceErrorFromErrno(GUEST_EISDIR);
+    if (File::IsPhysicalSharedMemoryDescriptor_nid_no_patch(d)) return SCE_KERNEL_ERROR_EOPNOTSUPP;
     if (const int error = PositionedArgumentError(d, false, buf == nullptr && nbytes != 0, offset)) return SceErrorFromErrno(error);
     if (const auto error = PositionedGuestSocketError(d); error != 0) return error;
     const GuestArena::HostWrite destination(buf, nbytes);
@@ -2233,6 +2243,7 @@ static int64_t KernelPread(int d, void* buf, size_t nbytes, int64_t offset) {
 
 static int64_t KernelPwrite(int d, const void* buf, size_t nbytes, int64_t offset) {
     if (File::IsVirtualDirectoryDescriptor(d)) return SceErrorFromErrno(GUEST_EISDIR);
+    if (File::IsPhysicalSharedMemoryDescriptor_nid_no_patch(d)) return SCE_KERNEL_ERROR_EOPNOTSUPP;
     if (const int error = PositionedArgumentError(d, true, buf == nullptr && nbytes != 0, offset)) return SceErrorFromErrno(error);
     if (const auto error = PositionedGuestSocketError(d); error != 0) return error;
     GuestArena::GuestArenaPrepareHostRead_nid_no_patch(buf, nbytes);
@@ -2246,6 +2257,7 @@ static std::int64_t TransferIovecs(int d, const KernelIovec* guestIov, int iovcn
     std::vector<KernelIovec> vectors;
     if (const int error = CopyIovecs(guestIov, iovcnt, vectors)) return error;
     const auto* iov = vectors.data();
+    if (File::IsPhysicalSharedMemoryDescriptor_nid_no_patch(d)) return SCE_KERNEL_ERROR_EOPNOTSUPP;
     if (offset != nullptr) {
         if (const int error = PositionedArgumentError(d, write, false, *offset)) return SceErrorFromErrno(error);
     }
@@ -2334,6 +2346,7 @@ static int64_t KernelPwritev(int d, const KernelIovec* iov, int iovcnt, int64_t 
 
 static int64_t KernelPread(int d, void* buf, size_t nbytes, int64_t offset) {
     if (File::IsDirectoryDescriptor(d)) return SceErrorFromErrno(GUEST_EISDIR);
+    if (File::IsPhysicalSharedMemoryDescriptor_nid_no_patch(d)) return SCE_KERNEL_ERROR_EOPNOTSUPP;
     if (const int error = PositionedArgumentError(d, false, buf == nullptr && nbytes != 0, offset)) return SceErrorFromErrno(error);
     if (const auto error = PositionedGuestSocketError(d); error != 0) return error;
     const GuestArena::HostWrite destination(buf, nbytes);
@@ -2346,6 +2359,7 @@ static int64_t KernelPread(int d, void* buf, size_t nbytes, int64_t offset) {
 
 static int64_t KernelPwrite(int d, const void* buf, size_t nbytes, int64_t offset) {
     if (File::IsVirtualDirectoryDescriptor(d)) return SceErrorFromErrno(GUEST_EISDIR);
+    if (File::IsPhysicalSharedMemoryDescriptor_nid_no_patch(d)) return SCE_KERNEL_ERROR_EOPNOTSUPP;
     if (const int error = PositionedArgumentError(d, true, buf == nullptr && nbytes != 0, offset)) return SceErrorFromErrno(error);
     if (const auto error = PositionedGuestSocketError(d); error != 0) return error;
     GuestArena::GuestArenaPrepareHostRead_nid_no_patch(buf, nbytes);
@@ -2368,6 +2382,7 @@ static int64_t KernelReadv(int d, const KernelIovec* guestIov, int iovcnt) {
     std::vector<KernelIovec> vectors;
     if (const int error = CopyIovecs(guestIov, iovcnt, vectors)) return error;
     const auto* iov = vectors.data();
+    if (File::IsPhysicalSharedMemoryDescriptor_nid_no_patch(d)) return SCE_KERNEL_ERROR_EOPNOTSUPP;
     if (IsKqueueDescriptor_nid_no_patch(d) || IsKsemDescriptor(d)) return KqueueIovecsResult(iov, iovcnt, false);
     std::deque<GuestArena::HostWrite> destinations;
     if (!OpenIovecs(iov, iovcnt, destinations)) return SceErrorFromErrno(GUEST_EFAULT);
@@ -2391,6 +2406,7 @@ static int64_t KernelWritev(int d, const KernelIovec* guestIov, int iovcnt) {
     std::vector<KernelIovec> vectors;
     if (const int error = CopyIovecs(guestIov, iovcnt, vectors)) return error;
     const auto* iov = vectors.data();
+    if (File::IsPhysicalSharedMemoryDescriptor_nid_no_patch(d)) return SCE_KERNEL_ERROR_EOPNOTSUPP;
     if (IsKqueueDescriptor_nid_no_patch(d) || IsKsemDescriptor(d)) return KqueueIovecsResult(iov, iovcnt, true);
     if (GuestSockets::Transfers(d)) {
         const auto result = GuestSockets::Writev(d, reinterpret_cast<const GuestSockets::Iovec*>(iov), iovcnt);
@@ -2414,6 +2430,7 @@ static int64_t KernelPreadv(int d, const KernelIovec* guestIov, int iovcnt, int6
     std::vector<KernelIovec> vectors;
     if (const int error = CopyIovecs(guestIov, iovcnt, vectors)) return error;
     const auto* iov = vectors.data();
+    if (File::IsPhysicalSharedMemoryDescriptor_nid_no_patch(d)) return SCE_KERNEL_ERROR_EOPNOTSUPP;
     if (const int error = PositionedArgumentError(d, false, false, offset)) return SceErrorFromErrno(error);
     if (const auto error = PositionedGuestSocketError(d); error != 0) return error;
     std::deque<GuestArena::HostWrite> destinations;
@@ -2433,6 +2450,7 @@ static int64_t KernelPwritev(int d, const KernelIovec* guestIov, int iovcnt, int
     std::vector<KernelIovec> vectors;
     if (const int error = CopyIovecs(guestIov, iovcnt, vectors)) return error;
     const auto* iov = vectors.data();
+    if (File::IsPhysicalSharedMemoryDescriptor_nid_no_patch(d)) return SCE_KERNEL_ERROR_EOPNOTSUPP;
     if (const int error = PositionedArgumentError(d, true, false, offset)) return SceErrorFromErrno(error);
     if (const auto error = PositionedGuestSocketError(d); error != 0) return error;
     const File::WriteSync sync(d);
@@ -2590,6 +2608,7 @@ static int KernelFchmod(int d, std::uint16_t mode) {
     if (GuestSockets::Transfers(d) || IsKqueueDescriptor_nid_no_patch(d)) return SceErrorFromErrno(GUEST_EINVAL);
     if (KsemChangeMode(d, mode)) return 0;
     if (IsPipeDescriptor(d)) return SceErrorFromErrno(GUEST_EINVAL);
+    if (File::IsPhysicalSharedMemoryDescriptor_nid_no_patch(d)) return SCE_KERNEL_ERROR_EOPNOTSUPP;
     File::RefuseArchivedFile(d, "fchmod");
 #ifdef _WIN32
     const int sharedMemoryResult = File::SetSharedMemoryMode_nid_no_patch(d, mode);

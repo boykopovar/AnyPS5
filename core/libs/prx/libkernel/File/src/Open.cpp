@@ -377,6 +377,13 @@ static int MapFlags(int sceFlags) {
 #endif
 
 static int SceErrorFromErrno(int error) {
+    if (error == 45) return SCE_KERNEL_ERROR_EOPNOTSUPP;
+#ifdef EOPNOTSUPP
+    if (error == EOPNOTSUPP) return SCE_KERNEL_ERROR_EOPNOTSUPP;
+#endif
+#ifdef ENOTSUP
+    if (error == ENOTSUP) return SCE_KERNEL_ERROR_EOPNOTSUPP;
+#endif
     const int guest = error > 0 && error <= 34 ? error : FilesystemError(std::error_code(error, std::generic_category()));
     return static_cast<int>(0x80020000u | static_cast<unsigned>(guest));
 }
@@ -697,6 +704,7 @@ int APS5_VABI sceKernelClose(int d) {
 static std::int64_t KernelRead(int d, void* buf, std::size_t nbytes) {
     if (File::IsDirectoryDescriptor(d)) return SceErrorFromErrno(EISDIR);
     if (IsKqueueDescriptor_nid_no_patch(d) || IsKsemDescriptor(d)) return nbytes == 0 ? 0 : SCE_KERNEL_ERROR_EOPNOTSUPP;
+    if (File::IsPhysicalSharedMemoryDescriptor_nid_no_patch(d)) return SCE_KERNEL_ERROR_EOPNOTSUPP;
     if (GuestSockets::Transfers(d)) {
         const auto n = GuestSockets::Read(d, buf, nbytes);
         return n < 0 ? SceKernelError(*__error_nid_postfix()) : n;
@@ -723,6 +731,7 @@ std::int64_t APS5_VABI sceKernelRead(int d, void* buf, std::size_t nbytes) {
 static std::int64_t KernelWrite(int d, const void* buf, std::size_t nbytes) {
     if (File::IsVirtualDirectoryDescriptor(d)) return SceErrorFromErrno(EISDIR);
     if (IsKqueueDescriptor_nid_no_patch(d) || IsKsemDescriptor(d)) return SCE_KERNEL_ERROR_EOPNOTSUPP;
+    if (File::IsPhysicalSharedMemoryDescriptor_nid_no_patch(d)) return SCE_KERNEL_ERROR_EOPNOTSUPP;
     if (GuestSockets::Transfers(d)) {
         const auto n = GuestSockets::Write(d, buf, nbytes);
         return n < 0 ? SceKernelError(*__error_nid_postfix()) : n;

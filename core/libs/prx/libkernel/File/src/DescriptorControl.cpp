@@ -663,6 +663,12 @@ int Ioctl(int fd, std::uint64_t request, void* argument) {
         SetCloseOnExec(fd, command == CloseOnExecRequest);
         return 0;
     }
+    if (File::IsPhysicalSharedMemoryDescriptor_nid_no_patch(fd)) {
+        if (command != 0x4004a200) return Fail(GuestEnotty);
+        const int value = File::IsAnonymousPhysicalSharedMemoryDescriptor_nid_no_patch(fd) ? 1 : 0;
+        if (!GuestCopyOut_nid_no_patch(argument, &value, sizeof(value))) return Fail(GuestEfault);
+        return 0;
+    }
     if (IsKsemDescriptor(fd)) return Fail(GuestEnotty);
     if (IsKqueueDescriptor_nid_no_patch(fd)) return Fail(GuestEnotty);
     if (command == NonblockingRequest || command == AsynchronousRequest) {

@@ -1,6 +1,7 @@
 #include "prx/libkernel/File/include/NativeStat.hpp"
 #include "prx/libkernel/File/include/ArchivedFile.hpp"
 #include "prx/libkernel/File/include/DirectoryDescriptor.hpp"
+#include "prx/libkernel/File/include/SharedMemory.hpp"
 #include "prx/libc/include/General.hpp"
 
 #include <algorithm>
@@ -373,6 +374,20 @@ bool FillFileStatFromDescriptor(int fd, FileStat* sb) {
     NativeStat st{};
     if (DoFstat(fd, &st) != 0) return false;
     CopyNativeStat(st, sb);
+    if (File::IsPhysicalSharedMemoryDescriptor_nid_no_patch(fd)) {
+        const auto permissions = sb->st_mode & 0777;
+        const auto uid = sb->st_uid;
+        const auto gid = sb->st_gid;
+        const auto size = static_cast<std::uint64_t>(std::max<std::int64_t>(sb->st_size, 0));
+        const auto pages = (size + 0x3fff) / 0x4000;
+        *sb = FileStat{};
+        sb->st_mode = static_cast<std::uint16_t>(0x9000 | permissions);
+        sb->st_uid = uid;
+        sb->st_gid = gid;
+        sb->st_size = static_cast<std::int64_t>(pages * 0x4000);
+        sb->st_blocks = static_cast<std::int64_t>(pages);
+        sb->st_blksize = 0x4000;
+    }
     return true;
 }
 

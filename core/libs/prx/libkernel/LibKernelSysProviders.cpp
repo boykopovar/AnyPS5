@@ -602,12 +602,12 @@ int APS5_VABI pause_nid_no_patch(void) {
     return pause_nid_postfix();
 }
 
-int APS5_VABI physhm_open_nid_no_patch(void) {
-    return physhm_open_nid_postfix();
+int APS5_VABI physhm_open_nid_no_patch(const char* path, int flags, int mode, int type) {
+    return physhm_open_nid_postfix(path, flags, mode, type);
 }
 
-int APS5_VABI physhm_unlink_nid_no_patch(void) {
-    return physhm_unlink_nid_postfix();
+int APS5_VABI physhm_unlink_nid_no_patch(const char* path) {
+    return physhm_unlink_nid_postfix(path);
 }
 
 int APS5_VABI pipe_nid_no_patch(int* descriptors) {

@@ -32,9 +32,11 @@
 #include <aclapi.h>
 #include <sddl.h>
 #include "nid/Sha1.hpp"
+#include "prx/libkernel/File/include/WindowsPermissions.hpp"
 extern "C" _invalid_parameter_handler _set_thread_local_invalid_parameter_handler(_invalid_parameter_handler);
 #else
 #include "nid/Sha1.hpp"
+#include <dirent.h>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -50,9 +52,23 @@ extern "C" _invalid_parameter_handler _set_thread_local_invalid_parameter_handle
 
 namespace {
 
+enum class HostSharedMemoryKind { None, Shared, Physical };
+
+std::atomic<bool> physicalSharedMemoryUsed{false};
+
+struct HostSharedMemoryIdentity {
+    HostSharedMemoryKind kind = HostSharedMemoryKind::None;
+    bool anonymous = false;
+};
+
 #ifdef _WIN32
+struct WindowsSharedMemoryDescriptor {
+    bool writable = false;
+    bool physical = false;
+    bool anonymous = false;
+};
 std::mutex sharedDescriptorAccessMutex;
-std::unordered_map<int, bool> sharedDescriptorAccess;
+std::unordered_map<int, WindowsSharedMemoryDescriptor> sharedDescriptorAccess;
 
 const std::wstring& WindowsNamedRoot() {
     static const std::wstring root = [] {
@@ -92,76 +108,143 @@ const char* NamedObjectDirectory() {
 }
 #endif
 
-bool IsHostSharedMemoryDescriptor(int descriptor) {
+HostSharedMemoryIdentity IdentifyHostSharedMemory(int descriptor) {
 #ifdef __linux__
     char descriptorPath[64];
     std::snprintf(descriptorPath, sizeof(descriptorPath), "/proc/self/fd/%d", descriptor);
     char objectPath[4096];
     const auto length = ::readlink(descriptorPath, objectPath, sizeof(objectPath) - 1);
-    if (length < 0) return false;
+    if (length < 0) return {};
     objectPath[length] = '\0';
-    return std::string_view(objectPath).starts_with("/dev/shm/anyps5-shm-") ||
-        std::string_view(objectPath).starts_with("/memfd:anyps5 shm_open");
+    const std::string_view path(objectPath);
+    if (path.starts_with("/dev/shm/anyps5-shm-") || path.starts_with("/memfd:anyps5 shm_open"))
+        return {HostSharedMemoryKind::Shared, path.starts_with("/memfd:anyps5 shm_open")};
+    if (path.starts_with("/dev/shm/anyps5-physhm-") || path.starts_with("/memfd:anyps5 physhm_open"))
+        return {HostSharedMemoryKind::Physical, path.starts_with("/memfd:anyps5 physhm_open")};
+    return {};
 #elif defined(_WIN32)
+    WindowsSharedMemoryDescriptor recorded{};
     {
         std::lock_guard lock(sharedDescriptorAccessMutex);
-        if (!sharedDescriptorAccess.contains(descriptor)) return false;
+        const auto found = sharedDescriptorAccess.find(descriptor);
+        if (found == sharedDescriptorAccess.end()) return {};
+        recorded = found->second;
     }
     const auto previous = _set_thread_local_invalid_parameter_handler(IgnoreDescriptorParameter);
     const auto handleValue = ::_get_osfhandle(descriptor);
     _set_thread_local_invalid_parameter_handler(previous);
-    if (handleValue == -1) return false;
+    if (handleValue == -1) return {};
     const auto handle = reinterpret_cast<HANDLE>(handleValue);
     std::vector<wchar_t> pathBuffer(32768);
     const DWORD length = ::GetFinalPathNameByHandleW(handle, pathBuffer.data(), static_cast<DWORD>(pathBuffer.size()), FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
-    if (length == 0 || length >= pathBuffer.size()) return false;
+    if (length == 0 || length >= pathBuffer.size()) return {};
     std::wstring objectPath(pathBuffer.data(), length);
     std::wstring_view root;
     try {
         root = WindowsNamedRoot();
     } catch (...) {
-        return false;
+        return {};
     }
-    if (objectPath.size() <= root.size() || objectPath[root.size()] != L'\\') return false;
-    if (::CompareStringOrdinal(objectPath.data(), static_cast<int>(root.size()), root.data(), static_cast<int>(root.size()), TRUE) != CSTR_EQUAL) return false;
+    if (objectPath.size() <= root.size() || objectPath[root.size()] != L'\\') return {};
+    if (::CompareStringOrdinal(objectPath.data(), static_cast<int>(root.size()), root.data(), static_cast<int>(root.size()), TRUE) != CSTR_EQUAL) return {};
     const std::wstring_view relative(objectPath.data() + root.size() + 1, objectPath.size() - root.size() - 1);
-    if (relative.find_first_of(L"\\/") != std::wstring_view::npos) return false;
+    if (relative.find_first_of(L"\\/") != std::wstring_view::npos) return {};
+    std::wstring_view name = relative;
+    bool physicalName = false;
+    constexpr std::wstring_view physicalPrefix = L"anyps5-physhm-";
+    if (name.starts_with(physicalPrefix)) {
+        physicalName = true;
+        name.remove_prefix(physicalPrefix.size());
+    }
+    if (physicalName != recorded.physical) return {};
     const auto validHex = [](wchar_t character) {
         return (character >= L'0' && character <= L'9') || (character >= L'a' && character <= L'f');
     };
-    if (relative.size() < 44 || !std::all_of(relative.begin(), relative.begin() + 40, validHex)) return false;
-    if (relative.substr(40) == L".dat") return true;
-    constexpr std::wstring_view marker = L"-unlinked-";
-    if (!relative.substr(40).starts_with(marker) || !relative.ends_with(L".dat")) return false;
-    const auto suffix = relative.substr(40 + marker.size(), relative.size() - 40 - marker.size() - 4);
-    const auto separator = suffix.find(L'-');
-    if (separator == std::wstring_view::npos || separator == 0 || separator + 1 == suffix.size()) return false;
-    const auto decimal = [](std::wstring_view value) {
-        return std::all_of(value.begin(), value.end(), [](wchar_t character) { return character >= L'0' && character <= L'9'; });
-    };
-    return decimal(suffix.substr(0, separator)) && decimal(suffix.substr(separator + 1));
+    if (name.size() < 44 || !std::all_of(name.begin(), name.begin() + 40, validHex)) return {};
+    bool validTail = false;
+    if (name.substr(40) == L".dat") validTail = true;
+    else {
+        constexpr std::wstring_view marker = L"-unlinked-";
+        if (name.substr(40).starts_with(marker) && name.ends_with(L".dat")) {
+            const auto suffix = name.substr(40 + marker.size(), name.size() - 40 - marker.size() - 4);
+            const auto separator = suffix.find(L'-');
+            const auto decimal = [](std::wstring_view value) {
+                return std::all_of(value.begin(), value.end(), [](wchar_t character) { return character >= L'0' && character <= L'9'; });
+            };
+            validTail = separator != std::wstring_view::npos && separator != 0 && separator + 1 != suffix.size() &&
+                decimal(suffix.substr(0, separator)) && decimal(suffix.substr(separator + 1));
+        }
+    }
+    if (!validTail) return {};
+    return {recorded.physical ? HostSharedMemoryKind::Physical : HostSharedMemoryKind::Shared, recorded.anonymous};
 #elif defined(__APPLE__)
     struct stat status{};
-    if (::fstat(descriptor, &status) != 0 || !S_ISREG(status.st_mode) || status.st_nlink > 1) return false;
+    if (::fstat(descriptor, &status) != 0 || !S_ISREG(status.st_mode) || status.st_nlink > 1) return {};
     char objectPath[MAXPATHLEN];
-    if (::fcntl(descriptor, F_GETPATH, objectPath) != 0) return false;
+    if (::fcntl(descriptor, F_GETPATH, objectPath) != 0) return {};
     const std::string_view path(objectPath);
     const auto slash = path.rfind('/');
-    if (slash == std::string_view::npos) return false;
-    constexpr std::string_view prefix = "anyps5-shm-";
+    if (slash == std::string_view::npos) return {};
     const auto name = path.substr(slash + 1);
-    if (!name.starts_with(prefix)) return false;
-    if (status.st_nlink == 1) {
-        const auto digest = name.substr(prefix.size());
-        const auto hex = [](char character) { return (character >= '0' && character <= '9') || (character >= 'a' && character <= 'f'); };
-        if (digest.size() != 40 || !std::all_of(digest.begin(), digest.end(), hex)) return false;
-    }
+    constexpr std::string_view sharedPrefix = "anyps5-shm-";
+    constexpr std::string_view physicalPrefix = "anyps5-physhm-";
+    const bool physical = name.starts_with(physicalPrefix);
+    if (!physical && !name.starts_with(sharedPrefix)) return {};
+    const std::string_view suffix = name.substr(physical ? physicalPrefix.size() : sharedPrefix.size());
+    const auto hex = [](char character) { return (character >= '0' && character <= '9') || (character >= 'a' && character <= 'f'); };
+    if (suffix.size() == 40 && !std::all_of(suffix.begin(), suffix.end(), hex)) return {};
+    if (status.st_nlink == 1 && suffix.size() != 40) return {};
     const std::string_view directory = NamedObjectDirectory();
-    return !directory.empty() && path.substr(0, slash) == directory;
+    if (directory.empty() || path.substr(0, slash) != directory) return {};
+    return {physical ? HostSharedMemoryKind::Physical : HostSharedMemoryKind::Shared, suffix.size() != 40};
 #else
     (void)descriptor;
-    return false;
+    return {};
 #endif
+}
+
+#if defined(__linux__) || defined(__APPLE__)
+void SeedInheritedPhysicalSharedMemory() {
+#ifdef __APPLE__
+    const char* const directory = "/dev/fd";
+#else
+    const char* const directory = "/proc/self/fd";
+#endif
+    const int savedError = errno;
+    DIR* listing = ::opendir(directory);
+    if (listing != nullptr) {
+        const int listingDescriptor = ::dirfd(listing);
+        while (const dirent* entry = ::readdir(listing)) {
+            const char* text = entry->d_name;
+            if (*text < '0' || *text > '9') continue;
+            int descriptor = 0;
+            bool valid = true;
+            for (const char* digit = text; *digit != '\0'; ++digit) {
+                if (*digit < '0' || *digit > '9') { valid = false; break; }
+                const int value = *digit - '0';
+                if (descriptor > (std::numeric_limits<int>::max() - value) / 10) { valid = false; break; }
+                descriptor = descriptor * 10 + value;
+            }
+            if (!valid || descriptor == listingDescriptor) continue;
+            if (IdentifyHostSharedMemory(descriptor).kind == HostSharedMemoryKind::Physical) {
+                physicalSharedMemoryUsed.store(true, std::memory_order_release);
+                break;
+            }
+        }
+        ::closedir(listing);
+    }
+    errno = savedError;
+}
+
+struct SeedInheritedPhysicalSharedMemoryOnLoad {
+    SeedInheritedPhysicalSharedMemoryOnLoad() { SeedInheritedPhysicalSharedMemory(); }
+};
+
+const SeedInheritedPhysicalSharedMemoryOnLoad seedInheritedPhysicalSharedMemory;
+#endif
+
+bool IsHostSharedMemoryDescriptor(int descriptor) {
+    return IdentifyHostSharedMemory(descriptor).kind != HostSharedMemoryKind::None;
 }
 
 class HostShmLock {
@@ -195,10 +278,27 @@ constexpr int GuestNoMemory = 12;
 constexpr int GuestInvalid = 22;
 constexpr int GuestTooManyFilesInSystem = 23;
 constexpr int GuestTooManyFiles = 24;
+constexpr int GuestOperationNotSupported = 45;
 constexpr int GuestCloseOnExec = 0x00100000;
 constexpr int AcceptedFlags = SCE_KERNEL_O_ACCMODE | SCE_KERNEL_O_CREAT | SCE_KERNEL_O_EXCL | SCE_KERNEL_O_TRUNC | GuestCloseOnExec;
+constexpr int PhysicalAcceptedFlags = SCE_KERNEL_O_RDWR | SCE_KERNEL_O_CREAT | SCE_KERNEL_O_EXCL | SCE_KERNEL_O_TRUNC | 0x00200000;
+constexpr std::uint64_t PhysicalPageSize = 0x4000;
+constexpr int PhysicalIoTypes = 0x15;
+constexpr int PhysicalRejectedIoType = 0xa;
+
+#ifdef EOPNOTSUPP
+constexpr int HostOperationNotSupported = EOPNOTSUPP;
+#elif defined(ENOTSUP)
+constexpr int HostOperationNotSupported = ENOTSUP;
+#else
+constexpr int HostOperationNotSupported = GuestOperationNotSupported;
+#endif
 
 const char* const anonymousObject = reinterpret_cast<const char*>(1);
+
+bool ValidPhysicalType(int type) {
+    return static_cast<unsigned>(type) < PhysicalIoTypes && type != PhysicalRejectedIoType;
+}
 
 int Fail(int error) {
     *__error_nid_postfix() = error;
@@ -243,7 +343,7 @@ int NamedGuestError(int error) {
     }
 }
 
-std::string NamedHostName(const char* path, int& error) {
+std::string NamedHostName(const char* path, HostSharedMemoryKind kind, int& error) {
     if (path == nullptr) { error = EFAULT; return {}; }
     std::size_t length = 0;
     while (length < 1024 && path[length] != '\0') ++length;
@@ -252,7 +352,9 @@ std::string NamedHostName(const char* path, int& error) {
     const auto digest = Nid::Sha1(std::vector<std::uint8_t>(path, path + length));
     std::string hostName;
 #ifndef _WIN32
-    hostName = "/anyps5-shm-";
+    hostName = kind == HostSharedMemoryKind::Physical ? "/anyps5-physhm-" : "/anyps5-shm-";
+#else
+    if (kind == HostSharedMemoryKind::Physical) hostName = "anyps5-physhm-";
 #endif
     for (const auto byte : digest) {
         hostName += "0123456789abcdef"[byte >> 4];
@@ -401,10 +503,10 @@ private:
     bool locked = false;
 };
 
-int OpenNamedFile(const char* path, int flags, int mode) {
+int OpenNamedFile(const char* path, int flags, int mode, HostSharedMemoryKind kind, int type) {
     const int savedError = errno;
     int validationError = 0;
-    const auto hostName = NamedHostName(path, validationError);
+    const auto hostName = NamedHostName(path, kind, validationError);
     if (validationError != 0) return Fail(NamedGuestError(validationError) ? NamedGuestError(validationError) : GuestInvalid);
 
     WindowsNamedLock namespaceLock(hostName);
@@ -425,9 +527,10 @@ int OpenNamedFile(const char* path, int flags, int mode) {
     }
 
     const bool readWrite = (flags & SCE_KERNEL_O_ACCMODE) == SCE_KERNEL_O_RDWR;
-    const DWORD access = GENERIC_READ | (readWrite ? GENERIC_WRITE : 0) | WRITE_DAC;
     const bool create = (flags & SCE_KERNEL_O_CREAT) != 0;
-    const DWORD creationAccess = access | (create ? WRITE_DAC | DELETE : 0);
+    const DWORD access = GENERIC_READ | (readWrite ? GENERIC_WRITE : 0) | WRITE_DAC;
+    const DWORD creationAccess = access | (create ? WRITE_DAC | DELETE : 0) |
+        (create && kind == HostSharedMemoryKind::Physical ? FILE_WRITE_EA : 0);
     ::SetLastError(ERROR_SUCCESS);
     HANDLE handle = ::CreateFileW(objectPath.c_str(), creationAccess, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                   nullptr, create ? CREATE_NEW : OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
@@ -442,6 +545,19 @@ int OpenNamedFile(const char* path, int flags, int mode) {
         const DWORD nativeError = createResult;
         if (const int guest = WindowsNamedError(nativeError)) return Fail(NamedGuestError(guest));
         throw std::runtime_error("shm_open: opening the host named object failed, error=" + std::to_string(nativeError));
+    }
+
+    if (kind == HostSharedMemoryKind::Physical && !created && (flags & SCE_KERNEL_O_TRUNC)) {
+        ::CloseHandle(handle);
+        errno = savedError;
+        return Fail(GuestOperationNotSupported);
+    }
+    if (kind == HostSharedMemoryKind::Physical && created && !ValidPhysicalType(type)) {
+        FILE_DISPOSITION_INFO deletion{TRUE};
+        ::SetFileInformationByHandle(handle, FileDispositionInfo, &deletion, sizeof(deletion));
+        ::CloseHandle(handle);
+        errno = savedError;
+        return Fail(GuestInvalid);
     }
 
     BY_HANDLE_FILE_INFORMATION status{};
@@ -459,7 +575,9 @@ int OpenNamedFile(const char* path, int flags, int mode) {
 
     if (created) {
         const int permissions = (mode & 0777) & ~File::GetCreationMask_nid_no_patch();
-        const DWORD nativeError = SetWindowsNamedPermissions(handle, permissions);
+        DWORD nativeError = SetWindowsNamedPermissions(handle, permissions);
+        if (nativeError == ERROR_SUCCESS && kind == HostSharedMemoryKind::Physical)
+            nativeError = File::WindowsPermissions::Store(handle, static_cast<std::uint16_t>(permissions));
         if (nativeError != ERROR_SUCCESS) {
             FILE_DISPOSITION_INFO deletion{TRUE};
             ::SetFileInformationByHandle(handle, FileDispositionInfo, &deletion, sizeof(deletion));
@@ -469,7 +587,7 @@ int OpenNamedFile(const char* path, int flags, int mode) {
         }
     }
 
-    if ((flags & SCE_KERNEL_O_TRUNC) && readWrite) {
+    if (kind != HostSharedMemoryKind::Physical && (flags & SCE_KERNEL_O_TRUNC) && readWrite) {
         WindowsNamedLock objectLock(handle);
         if (objectLock.Error() != ERROR_SUCCESS) {
             const DWORD nativeError = objectLock.Error();
@@ -486,11 +604,12 @@ int OpenNamedFile(const char* path, int flags, int mode) {
         }
     }
 
-    const int nativeFlags = _O_BINARY | (readWrite ? _O_RDWR : _O_RDONLY);
+    const int nativeFlags = _O_BINARY | (readWrite ? _O_RDWR : _O_RDONLY) | (kind == HostSharedMemoryKind::Physical ? _O_NOINHERIT : 0);
     const int descriptor = ::_open_osfhandle(reinterpret_cast<std::intptr_t>(handle), nativeFlags);
     if (descriptor >= 0) {
-        File::TrackSharedMemoryDescriptor_nid_no_patch(descriptor, readWrite);
-        File::RememberDescriptor(descriptor, flags | GuestCloseOnExec);
+        if (kind == HostSharedMemoryKind::Physical) File::TrackPhysicalSharedMemoryDescriptor_nid_no_patch(descriptor, readWrite, false);
+        else File::TrackSharedMemoryDescriptor_nid_no_patch(descriptor, readWrite);
+        File::RememberDescriptor(descriptor, flags | GuestCloseOnExec, kind == HostSharedMemoryKind::Physical);
         errno = savedError;
         return descriptor;
     }
@@ -500,10 +619,10 @@ int OpenNamedFile(const char* path, int flags, int mode) {
     throw std::runtime_error("shm_open: converting the host named object to a descriptor failed, errno=" + std::to_string(nativeError));
 }
 
-int UnlinkNamedFile(const char* path) {
+int UnlinkNamedFile(const char* path, HostSharedMemoryKind kind) {
     const int savedError = errno;
     int validationError = 0;
-    const auto hostName = NamedHostName(path, validationError);
+    const auto hostName = NamedHostName(path, kind, validationError);
     if (validationError != 0) return Fail(NamedGuestError(validationError) ? NamedGuestError(validationError) : GuestInvalid);
     WindowsNamedLock namespaceLock(hostName);
     if (namespaceLock.Error() != ERROR_SUCCESS) {
@@ -570,7 +689,9 @@ int SetSharedMemoryModeInternal(int descriptor, int mode) {
         errno = error ? error : EIO;
         return -1;
     }
-    const DWORD nativeError = SetWindowsNamedPermissions(handle, mode & 0777);
+    DWORD nativeError = SetWindowsNamedPermissions(handle, mode & 0777);
+    if (nativeError == ERROR_SUCCESS && IdentifyHostSharedMemory(descriptor).kind == HostSharedMemoryKind::Physical)
+        nativeError = File::WindowsPermissions::Store(handle, static_cast<std::uint16_t>(mode & 07777));
     if (nativeError == ERROR_SUCCESS) return 0;
     const int error = WindowsNamedError(nativeError);
     errno = error ? error : EACCES;
@@ -642,9 +763,9 @@ int UnlinkHostNamedObject(const std::string& hostName) {
 #endif
 }
 
-int OpenNamedFile(const char* path, int flags, int mode) {
+int OpenNamedFile(const char* path, int flags, int mode, HostSharedMemoryKind kind, int type) {
     int validationError = 0;
-    const auto hostName = NamedHostName(path, validationError);
+    const auto hostName = NamedHostName(path, kind, validationError);
     if (validationError != 0) return Fail(NamedGuestError(validationError) ? NamedGuestError(validationError) : GuestInvalid);
     HostShmLock namespaceLock;
     if (namespaceLock.Error() != 0) {
@@ -655,7 +776,7 @@ int OpenNamedFile(const char* path, int flags, int mode) {
     int hostFlags = (flags & SCE_KERNEL_O_ACCMODE) == SCE_KERNEL_O_RDWR ? O_RDWR : O_RDONLY;
     if (flags & SCE_KERNEL_O_CREAT) hostFlags |= O_CREAT;
     if (flags & SCE_KERNEL_O_EXCL) hostFlags |= O_EXCL;
-    if ((flags & SCE_KERNEL_O_TRUNC) && (flags & SCE_KERNEL_O_ACCMODE) == SCE_KERNEL_O_RDWR) hostFlags |= O_TRUNC;
+    if (kind != HostSharedMemoryKind::Physical && (flags & SCE_KERNEL_O_TRUNC) && (flags & SCE_KERNEL_O_ACCMODE) == SCE_KERNEL_O_RDWR) hostFlags |= O_TRUNC;
     const auto permissions = (mode & 0777) & ~File::GetCreationMask_nid_no_patch();
     bool created = false;
     int descriptor;
@@ -663,12 +784,22 @@ int OpenNamedFile(const char* path, int flags, int mode) {
         descriptor = OpenHostNamedObject(hostName, hostFlags | O_CLOEXEC | O_EXCL, permissions);
         created = descriptor >= 0;
         if (descriptor < 0 && errno == EEXIST && !(flags & SCE_KERNEL_O_EXCL)) {
+            if (kind == HostSharedMemoryKind::Physical && (flags & SCE_KERNEL_O_TRUNC)) return Fail(GuestOperationNotSupported);
             descriptor = OpenHostNamedObject(hostName, (hostFlags & ~(O_CREAT | O_EXCL)) | O_CLOEXEC, 0);
         }
     } else {
         descriptor = OpenHostNamedObject(hostName, hostFlags | O_CLOEXEC, 0);
+        if (descriptor >= 0 && kind == HostSharedMemoryKind::Physical && (flags & SCE_KERNEL_O_TRUNC)) {
+            ::close(descriptor);
+            return Fail(GuestOperationNotSupported);
+        }
     }
     if (descriptor >= 0) {
+        if (kind == HostSharedMemoryKind::Physical && created && !ValidPhysicalType(type)) {
+            ::close(descriptor);
+            UnlinkHostNamedObject(hostName);
+            return Fail(GuestInvalid);
+        }
         if (!created || ::fchmod(descriptor, permissions) == 0) return descriptor;
         const int error = errno;
         ::close(descriptor);
@@ -682,7 +813,7 @@ int OpenNamedFile(const char* path, int flags, int mode) {
 }
 #endif
 
-int CreateAnonymousFile() {
+int CreateAnonymousFile(HostSharedMemoryKind kind) {
 #ifdef _WIN32
     static std::atomic<unsigned> sequence{0};
     const auto root = std::filesystem::path(WindowsNamedRoot());
@@ -705,13 +836,36 @@ int CreateAnonymousFile() {
             name += "0123456789abcdef"[byte >> 4];
             name += "0123456789abcdef"[byte & 15];
         }
+        if (kind == HostSharedMemoryKind::Physical) name = "anyps5-physhm-" + name;
         const auto path = root / (name + ".dat");
+        if (kind == HostSharedMemoryKind::Physical) {
+            const HANDLE handle = ::CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE | WRITE_DAC | DELETE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, CREATE_NEW,
+                FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+            if (handle != INVALID_HANDLE_VALUE) {
+                const int descriptor = ::_open_osfhandle(reinterpret_cast<std::intptr_t>(handle), _O_RDWR | _O_BINARY | _O_NOINHERIT);
+                if (descriptor >= 0) {
+                    File::TrackPhysicalSharedMemoryDescriptor_nid_no_patch(descriptor, true, true);
+                    return descriptor;
+                }
+                const int nativeError = errno;
+                ::CloseHandle(handle);
+                errno = nativeError != 0 ? nativeError : EMFILE;
+                return -1;
+            }
+            const DWORD nativeError = ::GetLastError();
+            if (nativeError == ERROR_FILE_EXISTS || nativeError == ERROR_ALREADY_EXISTS) continue;
+            const int mapped = WindowsNamedError(nativeError);
+            errno = mapped != 0 ? mapped : EIO;
+            return -1;
+        }
         int descriptor = -1;
         const int error = _wsopen_s(&descriptor, path.c_str(),
                                     _O_CREAT | _O_EXCL | _O_RDWR | _O_BINARY | _O_TEMPORARY | _O_SHORT_LIVED | _O_NOINHERIT,
                                     _SH_DENYNO, _S_IREAD | _S_IWRITE);
         if (error == 0) {
-            File::TrackSharedMemoryDescriptor_nid_no_patch(descriptor, true);
+            if (kind == HostSharedMemoryKind::Physical) File::TrackPhysicalSharedMemoryDescriptor_nid_no_patch(descriptor, true, true);
+            else File::TrackSharedMemoryDescriptor_nid_no_patch(descriptor, true);
             return descriptor;
         }
         if (error != EEXIST) {
@@ -722,12 +876,13 @@ int CreateAnonymousFile() {
     errno = EEXIST;
     return -1;
 #elif defined(__APPLE__)
-    auto path = (std::filesystem::temp_directory_path() / "anyps5-shm-XXXXXX").string();
+    const auto pattern = kind == HostSharedMemoryKind::Physical ? "anyps5-physhm-XXXXXX" : "anyps5-shm-XXXXXX";
+    auto path = (std::filesystem::temp_directory_path() / pattern).string();
     const int descriptor = mkostemp(path.data(), O_CLOEXEC);
     if (descriptor >= 0) ::unlink(path.c_str());
     return descriptor;
 #else
-    const int descriptor = memfd_create("anyps5 shm_open", MFD_CLOEXEC);
+    const int descriptor = memfd_create(kind == HostSharedMemoryKind::Physical ? "anyps5 physhm_open" : "anyps5 shm_open", MFD_CLOEXEC);
     return descriptor;
 #endif
 }
@@ -738,6 +893,17 @@ namespace File {
 
 bool IsSharedMemoryDescriptor_nid_no_patch(int descriptor) {
     return IsHostSharedMemoryDescriptor(descriptor);
+}
+
+bool IsPhysicalSharedMemoryDescriptor_nid_no_patch(int descriptor) {
+    if (!physicalSharedMemoryUsed.load(std::memory_order_acquire)) return false;
+    return IdentifyHostSharedMemory(descriptor).kind == HostSharedMemoryKind::Physical;
+}
+
+bool IsAnonymousPhysicalSharedMemoryDescriptor_nid_no_patch(int descriptor) {
+    if (!physicalSharedMemoryUsed.load(std::memory_order_acquire)) return false;
+    const auto identity = IdentifyHostSharedMemory(descriptor);
+    return identity.kind == HostSharedMemoryKind::Physical && identity.anonymous;
 }
 
 #ifdef _WIN32
@@ -796,12 +962,24 @@ int SharedMemoryDescriptorWritable_nid_no_patch(int descriptor) {
     if (!IsHostSharedMemoryDescriptor(descriptor)) return -2;
     std::lock_guard lock(sharedDescriptorAccessMutex);
     const auto found = sharedDescriptorAccess.find(descriptor);
-    return found != sharedDescriptorAccess.end() && found->second ? 1 : 0;
+    return found != sharedDescriptorAccess.end() && found->second.writable ? 1 : 0;
 }
 
 void TrackSharedMemoryDescriptor_nid_no_patch(int descriptor, bool writable) {
     std::lock_guard lock(sharedDescriptorAccessMutex);
-    sharedDescriptorAccess[descriptor] = writable;
+    WindowsSharedMemoryDescriptor state;
+    state.writable = writable;
+    sharedDescriptorAccess[descriptor] = state;
+}
+
+void TrackPhysicalSharedMemoryDescriptor_nid_no_patch(int descriptor, bool writable, bool anonymous) {
+    std::lock_guard lock(sharedDescriptorAccessMutex);
+    WindowsSharedMemoryDescriptor state;
+    state.writable = writable;
+    state.physical = true;
+    state.anonymous = anonymous;
+    sharedDescriptorAccess[descriptor] = state;
+    physicalSharedMemoryUsed.store(true, std::memory_order_release);
 }
 
 void ForgetSharedMemoryDescriptor_nid_no_patch(int descriptor) {
@@ -849,6 +1027,7 @@ public:
 #endif
             return;
         }
+        identity = IdentifyHostSharedMemory(value);
         shared = true;
         hostLock.emplace();
         if (hostLock->Error() != 0) { error = hostLock->Error(); return; }
@@ -857,7 +1036,8 @@ public:
 #ifdef _WIN32
         DuplicateSharedMemoryDescriptor_nid_no_patch(value, descriptor);
 #endif
-        if (!IsHostSharedMemoryDescriptor(descriptor)) { error = EBADF; return; }
+        identity = IdentifyHostSharedMemory(descriptor);
+        if (identity.kind == HostSharedMemoryKind::None) { error = EBADF; return; }
         if (!Refresh()) { error = errno; return; }
 #ifdef __linux__
         if (status.st_dev != originalStatus.st_dev || status.st_ino != originalStatus.st_ino) error = EBADF;
@@ -884,6 +1064,7 @@ public:
     }
 
     bool IsShared() const { return shared; }
+    const HostSharedMemoryIdentity& Identity() const { return identity; }
     int Error() const { return error; }
     int Descriptor() const { return descriptor; }
     bool Refresh() {
@@ -918,6 +1099,7 @@ private:
 #endif
     bool shared = false;
     int error = 0;
+    HostSharedMemoryIdentity identity;
 };
 }
 
@@ -925,6 +1107,7 @@ std::int64_t WriteSharedMemory_nid_no_patch(int descriptor, const void* buffer, 
     SharedMemoryLock guard(descriptor);
     if (!guard.IsShared()) return -2;
     if (guard.Error() != 0) { errno = guard.Error(); return -1; }
+    if (guard.Identity().kind == HostSharedMemoryKind::Physical) { errno = HostOperationNotSupported; return -1; }
     if (!guard.Refresh()) return -1;
     const auto fd = guard.Descriptor();
 #ifdef _WIN32
@@ -957,6 +1140,7 @@ std::int64_t PwriteSharedMemory_nid_no_patch(int descriptor, const void* buffer,
     SharedMemoryLock guard(descriptor);
     if (!guard.IsShared()) return -2;
     if (guard.Error() != 0) { errno = guard.Error(); return -1; }
+    if (guard.Identity().kind == HostSharedMemoryKind::Physical) { errno = HostOperationNotSupported; return -1; }
     if (!guard.Refresh()) return -1;
     const auto fd = guard.Descriptor();
 #ifdef _WIN32
@@ -997,6 +1181,7 @@ std::int64_t SeekSharedMemory_nid_no_patch(int descriptor, std::int64_t offset, 
     SharedMemoryLock guard(descriptor);
     if (!guard.IsShared()) return -2;
     if (guard.Error() != 0) { errno = guard.Error(); return -1; }
+    if (guard.Identity().kind == HostSharedMemoryKind::Physical) { errno = ESPIPE; return -1; }
     if (!guard.Refresh()) return -1;
     const auto fd = guard.Descriptor();
     const auto& status = guard.status;
@@ -1037,6 +1222,7 @@ static std::int64_t TransferSharedMemoryVectors(int descriptor, const struct iov
     SharedMemoryLock guard(descriptor);
     if (!guard.IsShared()) return -2;
     if (guard.Error() != 0) { errno = guard.Error(); return -1; }
+    if (guard.Identity().kind == HostSharedMemoryKind::Physical) { errno = HostOperationNotSupported; return -1; }
     const auto fd = guard.Descriptor();
     const int access = ::fcntl(fd, F_GETFL);
     if (access < 0) return -1;
@@ -1095,6 +1281,41 @@ int TruncateSharedMemory_nid_no_patch(int descriptor, std::int64_t length) {
 #endif
     }
     const auto fd = guard.Descriptor();
+    if (guard.Identity().kind == HostSharedMemoryKind::Physical) {
+        const auto failure = [](int error) {
+            errno = error;
+#ifdef _WIN32
+            return error;
+#else
+            return -1;
+#endif
+        };
+#ifdef _WIN32
+        if (SharedMemoryDescriptorWritable_nid_no_patch(fd) == 0) return failure(EINVAL);
+#else
+        const int access = ::fcntl(fd, F_GETFL);
+        if (access < 0) return failure(errno);
+        if ((access & O_ACCMODE) == O_RDONLY) return failure(EINVAL);
+#endif
+        if (length < 0) return failure(EINVAL);
+        const auto bytes = static_cast<std::uint64_t>(length);
+        if (bytes > std::numeric_limits<std::uint64_t>::max() - (PhysicalPageSize - 1)) return failure(ENOMEM);
+        const auto requestedPages = (bytes + PhysicalPageSize - 1) / PhysicalPageSize;
+        if (!guard.Refresh()) return failure(EIO);
+        const auto currentBytes = static_cast<std::uint64_t>(guard.status.st_size);
+        const auto currentPages = (currentBytes + PhysicalPageSize - 1) / PhysicalPageSize;
+        if (requestedPages < currentPages) return failure(HostOperationNotSupported);
+        if (requestedPages == currentPages) return 0;
+        if (requestedPages > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) / PhysicalPageSize) return failure(ENOMEM);
+        const auto target = static_cast<std::int64_t>(requestedPages * PhysicalPageSize);
+#ifdef _WIN32
+        if (::_chsize_s(fd, target) != 0) return failure(ENOMEM);
+        return 0;
+#else
+        if (::ftruncate(fd, static_cast<off_t>(target)) != 0) return failure(ENOMEM);
+        return 0;
+#endif
+    }
 #ifdef _WIN32
     const int result = static_cast<int>(::_chsize_s(fd, length));
 #else
@@ -1113,14 +1334,10 @@ extern "C" int APS5_VABI shm_open_nid_postfix(const char* path, int flags, int m
         std::string copy;
         if (const int error = CopyGuestPath_nid_no_patch(path, copy)) return Fail(error);
         path = copy.c_str();
-#ifdef _WIN32
-        return OpenNamedFile(path, flags, mode);
-#else
-        return OpenNamedFile(path, flags, mode);
-#endif
+        return OpenNamedFile(path, flags, mode, HostSharedMemoryKind::Shared, 0);
     }
     if (accessMode == SCE_KERNEL_O_RDONLY) return Fail(GuestInvalid);
-    const int descriptor = CreateAnonymousFile();
+    const int descriptor = CreateAnonymousFile(HostSharedMemoryKind::Shared);
     if (descriptor >= 0) {
 #ifdef _WIN32
         File::RememberDescriptor(descriptor, flags | GuestCloseOnExec, true);
@@ -1132,15 +1349,10 @@ extern "C" int APS5_VABI shm_open_nid_postfix(const char* path, int flags, int m
     throw std::runtime_error("shm_open: creating the host anonymous file failed, errno=" + std::to_string(error));
 }
 
-extern "C" int APS5_VABI shm_unlink_nid_postfix(const char* path) {
-    std::string copy;
-    if (const int error = CopyGuestPath_nid_no_patch(path, copy)) return Fail(error);
-    path = copy.c_str();
-#ifdef _WIN32
-    return UnlinkNamedFile(path);
-#else
+#ifndef _WIN32
+int UnlinkNamedHostObject(const char* path, HostSharedMemoryKind kind) {
     int validationError = 0;
-    const auto hostName = NamedHostName(path, validationError);
+    const auto hostName = NamedHostName(path, kind, validationError);
     if (validationError != 0) return Fail(NamedGuestError(validationError) ? NamedGuestError(validationError) : GuestInvalid);
     HostShmLock namespaceLock;
     if (namespaceLock.Error() != 0) {
@@ -1158,5 +1370,70 @@ extern "C" int APS5_VABI shm_unlink_nid_postfix(const char* path) {
     const int error = errno;
     if (const int guest = NamedGuestError(error)) return Fail(guest);
     throw std::runtime_error("shm_unlink: removing the host named object failed, errno=" + std::to_string(error));
+}
+#endif
+
+extern "C" int APS5_VABI shm_unlink_nid_postfix(const char* path) {
+    std::string copy;
+    if (const int error = CopyGuestPath_nid_no_patch(path, copy)) return Fail(error);
+    path = copy.c_str();
+#ifdef _WIN32
+    return UnlinkNamedFile(path, HostSharedMemoryKind::Shared);
+#else
+    return UnlinkNamedHostObject(path, HostSharedMemoryKind::Shared);
+#endif
+}
+
+extern "C" int APS5_VABI physhm_open_nid_postfix(const char* path, int flags, int mode, int type) {
+    const bool anonymous = path == anonymousObject;
+    std::string copy;
+    if (!anonymous) {
+        if (const int error = CopyGuestPath_nid_no_patch(path, copy)) return Fail(error);
+        if (copy.empty() || copy[0] != '/') return Fail(GuestInvalid);
+    }
+    if ((flags & SCE_KERNEL_O_WRONLY) != 0 || (flags & ~PhysicalAcceptedFlags) != 0) return Fail(GuestInvalid);
+    if (anonymous) {
+        if ((flags & SCE_KERNEL_O_ACCMODE) == SCE_KERNEL_O_RDONLY) return Fail(GuestInvalid);
+        if (!ValidPhysicalType(type)) return Fail(GuestInvalid);
+        const int descriptor = CreateAnonymousFile(HostSharedMemoryKind::Physical);
+        if (descriptor >= 0) {
+            const int permissions = (mode & 0777) & ~File::GetCreationMask_nid_no_patch();
+#ifdef _WIN32
+            const int modeResult = File::SetSharedMemoryMode_nid_no_patch(descriptor, permissions);
+            if (modeResult != 0) {
+                const int error = errno;
+                File::CloseSharedMemoryDescriptor_nid_no_patch(descriptor);
+                if (const int guest = GuestError(error)) return Fail(guest);
+                throw std::runtime_error("physhm_open: setting guest creation permissions failed, errno=" + std::to_string(error));
+            }
+            File::RememberDescriptor(descriptor, flags | GuestCloseOnExec, true);
+#else
+            if (::fchmod(descriptor, permissions) != 0) {
+                const int error = errno;
+                ::close(descriptor);
+                if (const int guest = NamedGuestError(error)) return Fail(guest);
+                throw std::runtime_error("physhm_open: setting guest creation permissions failed, errno=" + std::to_string(error));
+            }
+#endif
+            physicalSharedMemoryUsed.store(true, std::memory_order_release);
+            return descriptor;
+        }
+        const int error = errno;
+        if (const int guest = GuestError(error)) return Fail(guest);
+        throw std::runtime_error("physhm_open: creating the host anonymous file failed, errno=" + std::to_string(error));
+    }
+    const int descriptor = OpenNamedFile(copy.c_str(), flags, mode, HostSharedMemoryKind::Physical, type);
+    if (descriptor >= 0) physicalSharedMemoryUsed.store(true, std::memory_order_release);
+    return descriptor;
+}
+
+extern "C" int APS5_VABI physhm_unlink_nid_postfix(const char* path) {
+    std::string copy;
+    if (const int error = CopyGuestPath_nid_no_patch(path, copy)) return Fail(error);
+    if (copy.empty() || copy[0] != '/') return Fail(2);
+#ifdef _WIN32
+    return UnlinkNamedFile(copy.c_str(), HostSharedMemoryKind::Physical);
+#else
+    return UnlinkNamedHostObject(copy.c_str(), HostSharedMemoryKind::Physical);
 #endif
 }

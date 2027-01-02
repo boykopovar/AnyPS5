@@ -586,12 +586,12 @@ int APS5_VABI pause_nid_disambig2_nid_postfix(void) {
     return pause_nid_no_patch();
 }
 
-int APS5_VABI physhm_open_nid_disambig2_nid_postfix(void) {
-    return physhm_open_nid_no_patch();
+int APS5_VABI physhm_open_nid_disambig2_nid_postfix(const char* path, int flags, int mode, int type) {
+    return physhm_open_nid_no_patch(path, flags, mode, type);
 }
 
-int APS5_VABI physhm_unlink_nid_disambig2_nid_postfix(void) {
-    return physhm_unlink_nid_no_patch();
+int APS5_VABI physhm_unlink_nid_disambig2_nid_postfix(const char* path) {
+    return physhm_unlink_nid_no_patch(path);
 }
 
 int APS5_VABI pipe_nid_disambig2_nid_postfix(int* descriptors) {
