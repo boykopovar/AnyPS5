@@ -128,8 +128,6 @@ using Dom::Element;
 using Dom::ElementName;
 using Dom::NodeName;
 
-enum class MediaAnswer : std::uint8_t { No, Yes, Unknown };
-
 constexpr std::u16string_view kOtherMedia[] = {u"aural", u"braille", u"embossed", u"handheld", u"print", u"projection", u"speech", u"tty", u"tv"};
 
 std::u16string TextOf(const Element& element, NodeName attribute) {
@@ -141,21 +139,8 @@ bool Has(const Element& element, NodeName attribute) {
 }
 
 MediaAnswer AnswerForMedium(std::u16string_view medium) {
-    if (medium.empty() || medium == u"all" || medium == u"screen") return MediaAnswer::Yes;
-    return IsOtherMedium(medium) ? MediaAnswer::No : MediaAnswer::Unknown;
-}
-
-MediaAnswer AnswerForMedia(std::u16string_view media) {
-    const auto lowered = Lowered(media);
-    auto result = MediaAnswer::No;
-    for (std::size_t start = 0; start <= lowered.size();) {
-        const auto end = std::min(lowered.find(u',', start), lowered.size());
-        const auto answer = AnswerForMedium(Trimmed(std::u16string_view(lowered).substr(start, end - start)));
-        if (answer == MediaAnswer::Yes) return answer;
-        if (answer == MediaAnswer::Unknown) result = answer;
-        start = end + 1;
-    }
-    return result;
+    if (medium == u"all" || medium == u"screen") return MediaAnswer::Yes;
+    return medium.empty() || IsOtherMedium(medium) ? MediaAnswer::No : MediaAnswer::Unknown;
 }
 
 std::optional<RequestReferrerPolicy> PolicyFromWord(std::u16string_view word) {
@@ -212,6 +197,20 @@ bool IsSheetType(const Element& link) {
 }
 
 }  // namespace
+
+MediaAnswer AnswerForMedia(std::u16string_view media) {
+    const auto lowered = Lowered(media);
+    if (Trimmed(std::u16string_view(lowered)).empty()) return MediaAnswer::Yes;
+    auto result = MediaAnswer::No;
+    for (std::size_t start = 0; start <= lowered.size();) {
+        const auto end = std::min(lowered.find(u',', start), lowered.size());
+        const auto answer = AnswerForMedium(Trimmed(std::u16string_view(lowered).substr(start, end - start)));
+        if (answer == MediaAnswer::Yes) return answer;
+        if (answer == MediaAnswer::Unknown) result = answer;
+        start = end + 1;
+    }
+    return result;
+}
 
 bool IsOtherMedium(std::u16string_view medium) {
     return std::ranges::find(kOtherMedia, medium) != std::end(kOtherMedia);

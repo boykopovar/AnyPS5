@@ -33,6 +33,9 @@ struct DocumentFile {
     bool isDecided{};
 };
 
+enum class MediaAnswer : std::uint8_t { No, Yes, Unknown };
+
+MediaAnswer AnswerForMedia(std::u16string_view media);
 bool IsOtherMedium(std::u16string_view medium);
 
 class DocumentFiles {
