@@ -335,9 +335,12 @@ function renderChordControl(entry, label) {
         summary.textContent = entry.value || t('select');
         summary.setAttribute('aria-label', `${label} (${summary.textContent})`);
     };
-    options.addEventListener('change', () => {
+    options.addEventListener('change', event => {
         entry.value = checkboxes.filter(checkbox => checkbox.checked).map(checkbox => checkbox.value).join('+');
         updateSummary();
+        if (control.open && byId('search').value.trim() && document.activeElement?.closest('.chord-picker') !== control) {
+            event.target.focus({preventScroll: true});
+        }
         updateOutput();
     });
     control.dir = 'ltr';
