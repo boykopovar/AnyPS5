@@ -122,7 +122,8 @@ ConversionOutput Conversion::Convert(ConversionInput input, const ConversionOpti
         }
         for (const auto& [name, count] : stubsByName)
             { std::ostringstream message; message << "Intel substitution: " << name << " -> stub at " << count << " sites\n"; inputProgress.Message(message.str()); }
-        { std::ostringstream message; message << "Intel conversion: " << converted.ReplacedCount << " in place, " << trampolines.size() << " stubs, " << converted.KeptCount << " kept\n"; inputProgress.Message(message.str()); }
+        const auto stubs = std::count_if(trampolines.begin(), trampolines.end(), [](const Codegen::TrampolineSite& site) { return !site.InPlace; });
+        { std::ostringstream message; message << "Intel conversion: " << converted.ReplacedCount << " in place, " << stubs << " stubs, " << converted.KeptCount << " kept\n"; inputProgress.Message(message.str()); }
     }
 
     auto elfReader = std::make_shared<Relinker::ElfReader>(std::move(sourceBytes));

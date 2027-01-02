@@ -54,6 +54,7 @@ struct RedZoneDisplacement {
 };
 
 bool StubKeepsRedZone(const TrampolineSite& site);
+bool StubStoresBelowRedZone(const TrampolineSite& site, std::int64_t loweredByLeaf);
 void LowerRspAroundStub(TrampolineSite& site);
 
 std::vector<TrampolineSite> FrameRedZoneFunctions(

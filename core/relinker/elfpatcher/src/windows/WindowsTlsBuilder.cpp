@@ -10,6 +10,7 @@
 #include <iomanip>
 #include <limits>
 #include <optional>
+#include <span>
 #include <sstream>
 #include <string>
 
@@ -94,6 +95,16 @@ void patchAccess(std::vector<PeSection>& sections, const TlsAccess& access, cons
         return;
     }
     throw Domain::RelinkerException("TLS instruction is outside the PE image", access.Rva);
+}
+
+std::span<const std::uint8_t> imageBytes(const std::vector<PeSection>& sections, const std::uint32_t rva, const std::size_t limit) {
+    for (const auto& section : sections) {
+        if (rva < section.Rva || rva - section.Rva >= section.Data.size())
+            continue;
+        const auto bytes = std::span(section.Data).subspan(rva - section.Rva);
+        return bytes.first(std::min(bytes.size(), limit));
+    }
+    throw Domain::RelinkerException("Instruction behind a short guest TLS access is outside the PE image", rva);
 }
 
 void trapInstruction(std::vector<PeSection>& sections, const std::uint32_t rva, const std::size_t length) {
@@ -184,13 +195,14 @@ PeDirectory WindowsTlsBuilder::Build(const std::vector<std::uint8_t>& source, co
                     while (length < kJumpSize) {
                         if (length >= header.FileSize - offset)
                             throw Domain::RelinkerException("Short guest TLS instruction ends its segment", header.Offset + offset);
-                        const auto next = decoder.DecodeInstruction(bytes + length, header.FileSize - offset - length);
+                        const auto following = imageBytes(sections, CheckedRva(rva + length), header.FileSize - offset - length);
+                        const auto next = decoder.DecodeInstruction(following.data(), following.size());
                         const bool relativeBranch =
                             (next.FlowKind == Codegen::ControlFlowKind::ConditionalBranch && !next.TruncatesBranchTarget && (next.IsTwoByteOpcode ? next.Opcode >= 0x80 && next.Opcode <= 0x8f : next.Opcode >= 0x70 && next.Opcode <= 0x7f)) ||
                             (next.FlowKind == Codegen::ControlFlowKind::UnconditionalJump && !next.TruncatesBranchTarget && !next.HasRipRelativeDisp && !next.IsTwoByteOpcode && (next.Opcode == 0xe9 || next.Opcode == 0xeb));
                         if (!relativeBranch && (next.FlowKind != Codegen::ControlFlowKind::Sequential || next.HasBranchTarget || next.SegmentPrefix != 0))
                             throw Domain::RelinkerException("Short guest TLS instruction is followed by an instruction that cannot move", header.Offset + offset + length);
-                        std::vector<std::uint8_t> movedBytes(bytes + length, bytes + length + next.Length);
+                        std::vector<std::uint8_t> movedBytes(following.begin(), following.begin() + static_cast<std::ptrdiff_t>(next.Length));
                         std::optional<std::uint32_t> branchTarget;
                         std::size_t branchDisplacementOffset = 0;
                         if (relativeBranch) {

@@ -262,6 +262,11 @@ if(BUILD_TESTING)
     add_test(NAME red_zone_framing COMMAND red_zone_framing_tests)
     set_tests_properties(red_zone_framing PROPERTIES TIMEOUT 20)
 
+    add_test_executable(amd64_only_tls_order_tests ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/Amd64OnlyTlsOrderTests.cpp)
+    target_link_libraries(amd64_only_tls_order_tests PRIVATE relinker_core)
+    add_test(NAME amd64_only_tls_order COMMAND amd64_only_tls_order_tests)
+    set_tests_properties(amd64_only_tls_order PROPERTIES TIMEOUT 20)
+
     add_test_executable(call_registry_writer_tests ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/CallRegistryWriterTests.cpp)
     target_link_libraries(call_registry_writer_tests PRIVATE relinker_core)
     add_test(NAME call_registry_writer COMMAND call_registry_writer_tests)

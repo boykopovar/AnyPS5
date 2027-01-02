@@ -13,10 +13,15 @@ PLAIN_SITE = b"\x90" * len(SITE)
 RIP_DISPLACEMENT = 0x10F6
 RIP_SITE = bytes.fromhex("0f 38 cc 15") + struct.pack("<i", RIP_DISPLACEMENT)
 EXTRQ_SITE = bytes.fromhex("66 0f 78 c0 07 03")
-CASES = (("plain", PLAIN_SITE), ("stub", SITE), ("rip", RIP_SITE), ("symbolic", SITE), ("extrq", EXTRQ_SITE))
+SHORT_EXTRQ = bytes.fromhex("66 0f 79 c1")
+ISLAND_ENTRY = bytes.fromhex("74 02 eb 04")
+ISLAND_SITE = ISLAND_ENTRY + SHORT_EXTRQ + bytes.fromhex("48 83 c0 01") * 4
+SHORT_TLS_LOAD = bytes.fromhex("64 48 8b 00")
+CLZERO = bytes.fromhex("0f 01 fc")
+CASES = (("plain", PLAIN_SITE), ("stub", SITE), ("rip", RIP_SITE), ("symbolic", SITE), ("extrq", EXTRQ_SITE), ("island", ISLAND_SITE))
 
 
-def guest_fixture(site, symbolic=False):
+def guest_fixture(site, symbolic=False, spacing=0x10):
     image = bytearray(0xA00)
     image[:16] = b"\x7fELF\x02\x01\x01" + bytes(9)
     struct.pack_into("<HHIQQQIHHHHHH", image, 16,
@@ -35,7 +40,7 @@ def guest_fixture(site, symbolic=False):
     image[0x400:0x500] = b"\x90" * 0x100
     code = bytes((0xEB, len(site))) + site + b"\xc3"
     image[0x400:0x400 + len(code)] = code
-    image[0x410:0x410 + len(code)] = code
+    image[0x400 + spacing:0x400 + spacing + len(code)] = code
     for index, tag in enumerate(tags):
         struct.pack_into("<qQ", image, 0x600 + index * 16, *tag)
     struct.pack_into("<II", image, 0x840, 1, 1)
@@ -125,6 +130,89 @@ def check_extrq_trampoline(read, site_address):
     assert continuation == site_address + len(EXTRQ_SITE), (target, continuation)
 
 
+def check_island(read, site_address):
+    jump = site_address + len(ISLAND_ENTRY)
+    patched = read(jump, len(SHORT_EXTRQ))
+    assert patched[0] == 0xEB and patched[2:] == b"\xcc\xcc", patched.hex()
+    island = jump + 2 + struct.unpack_from("<b", patched, 1)[0]
+    patched = read(island, 5)
+    assert patched[0] == 0xE9, patched.hex()
+    target = island + 5 + struct.unpack_from("<i", patched, 1)[0]
+    body = read(target, 160)
+    continuations = [target + at + 5 + struct.unpack_from("<i", body, at + 1)[0]
+                     for at in range(len(body) - 4) if body[at] == 0xE9]
+    assert jump + len(SHORT_EXTRQ) in continuations, body.hex()
+
+
+def short_tls_fixture(amd_only, skipped, guest):
+    code = SHORT_TLS_LOAD + amd_only
+    if skipped:
+        code = bytes((0x85, 0xFF, 0x74, len(code))) + code
+    code += bytes.fromhex("48 83 c0 01") * 4 + b"\xc3"
+    if guest:
+        image = guest_fixture(PLAIN_SITE)
+        struct.pack_into("<H", image, 56, 4)
+        header, offset = 232, 0x400
+        tls = (0x900, 0x2300)
+    else:
+        image = main_fixture()
+        header, offset = 176, 0x4000
+        tls = (0x4700, 0x4700)
+    image[offset:offset + 0x100] = code.ljust(0x100, b"\x90")
+    struct.pack_into("<IIQQQQQQ", image, header, 7, 4, tls[0], tls[1], tls[1], 0x10, 0x10, 0x10)
+    return image
+
+
+def jump_targets(read, address, size):
+    body = read(address, size)
+    return [address + at + 5 + struct.unpack_from("<i", body, at + 1)[0]
+            for at in range(size - 4) if body[at] == 0xE9]
+
+
+def check_short_tls(data, amd_only, skipped):
+    sections = pe_sections(data)
+    read = lambda address, size: pe_bytes_at(data, sections, address, size)
+    bounds = {name: (rva, rva + size) for name, rva, size, _, _ in sections}
+    inside = lambda name, address: bounds[name][0] <= address < bounds[name][1]
+    code = next(rva for name, rva, _, _, flags in sections if name.startswith(b".elf") and flags & 0x20000000)
+    access = code + (4 if skipped else 0)
+    instruction = access + len(SHORT_TLS_LOAD)
+    patched = read(access, 5)
+    assert patched[0] == 0xE9, patched.hex()
+    tls_stub = access + 5 + struct.unpack_from("<i", patched, 1)[0]
+    assert inside(b".gtcode", tls_stub), hex(tls_stub)
+    targets = jump_targets(read, tls_stub, bounds[b".gtcode"][1] - tls_stub)
+    stubs = [target for target in targets if inside(b".amdstub", target)]
+    for target in targets:
+        if code < target < code + 0x40 and read(target, 1) == b"\xe9":
+            stubs += [stub for stub in jump_targets(read, target, 5) if inside(b".amdstub", stub)]
+    assert len(stubs) == 1, ([hex(target) for target in targets], read(code, 0x20).hex())
+    returns = jump_targets(read, stubs[0], min(160, bounds[b".amdstub"][1] - stubs[0]))
+    assert any(instruction + len(amd_only) <= target <= code + 0x20 for target in returns), [hex(target) for target in returns]
+
+
+def check_short_tls_before_trampolines(relinker, work):
+    for guest in (False, True):
+        for name, amd_only in (("clzero", CLZERO), ("extrq register", SHORT_EXTRQ), ("extrq", EXTRQ_SITE), ("insertq", SITE)):
+            for skipped in (False, True):
+                case = work / "short-tls" / f"{guest}-{name}-{skipped}"
+                case.mkdir(parents=True)
+                source = case / "input.elf"
+                output = case / "output.exe"
+                arguments = [str(relinker), "--to-intel", "--windows"]
+                if guest:
+                    (case / "sce_module").mkdir()
+                    (case / "sce_module" / "sample.prx").write_bytes(short_tls_fixture(amd_only, skipped, True))
+                    source.write_bytes(main_fixture())
+                else:
+                    arguments.append("--skip-sce-module")
+                    source.write_bytes(short_tls_fixture(amd_only, skipped, False))
+                result = subprocess.run(arguments + [str(source), str(output)], capture_output=True, text=True, timeout=30)
+                assert result.returncode == 0, f"a short TLS access before {name} was not converted: guest module {guest}, skipped {skipped}: {result.stderr}"
+                module = case / "app0" / "sce_module" / "sample.prx.guest.prx" if guest else output
+                check_short_tls(module.read_bytes(), amd_only, skipped)
+
+
 def main():
     relinker = Path(sys.argv[1]).resolve()
     with tempfile.TemporaryDirectory(prefix="anyps5-guest-intel-") as directory:
@@ -132,13 +220,14 @@ def main():
         for windows in (False, True):
             for kind, site in CASES:
                 has_stub = kind != "plain"
+                spacing = 0x20 if kind == "island" else 0x10
                 case = work / ("windows" if windows else "linux") / kind
                 module_dir = case / "sce_module"
                 module_dir.mkdir(parents=True)
                 source = case / "input.elf"
                 output = case / ("output.exe" if windows else "output.elf")
                 source.write_bytes(main_fixture())
-                (module_dir / "sample.prx").write_bytes(guest_fixture(site, symbolic=kind == "symbolic"))
+                (module_dir / "sample.prx").write_bytes(guest_fixture(site, symbolic=kind == "symbolic", spacing=spacing))
                 arguments = [str(relinker), "--to-intel"]
                 if windows:
                     arguments.append("--windows")
@@ -151,13 +240,13 @@ def main():
                     assert data[:2] == b"MZ", (windows, has_stub)
                     sections = pe_sections(data)
                     code = next(section for section in sections if section[0] == b".elf0")
-                    site_addresses = (code[1] + 2, code[1] + 0x12)
+                    site_addresses = (code[1] + 2, code[1] + 2 + spacing)
                     read = lambda address, size: pe_bytes_at(data, sections, address, size)
                     assert any(section[0] == b".amdstub" for section in sections) == has_stub
                 else:
                     assert data[:4] == b"\x7fELF", (windows, has_stub)
                     loads = elf_loads(data)
-                    site_addresses = SITE_ADDRESSES
+                    site_addresses = (SITE_ADDRESSES[0], SITE_ADDRESSES[0] + spacing)
                     read = lambda address, size: elf_bytes_at(data, loads, address, size)
                 if kind == "rip":
                     for site_address in site_addresses:
@@ -165,12 +254,16 @@ def main():
                 elif kind == "extrq":
                     for site_address in site_addresses:
                         check_extrq_trampoline(read, site_address)
+                elif kind == "island":
+                    for site_address in site_addresses:
+                        check_island(read, site_address)
                 elif has_stub:
                     for site_address in site_addresses:
                         check_trampoline(read, site_address)
                 else:
                     for site_address in site_addresses:
                         assert read(site_address, len(SITE)) == PLAIN_SITE
+        check_short_tls_before_trampolines(relinker, work)
     print("Guest Intel trampoline integration tests passed")
 
 

@@ -903,10 +903,11 @@ void converterShortSiteNeighbours() {
         require(call.Trampolines.size() == 1 && call.Trampolines[0].Offset == 0x200 && call.Trampolines[0].Length == size + 5, "A short instruction before a call did not take the call into its stub");
 
         const auto island = convert(join({instruction, addPacked, addPacked, addPacked, addPacked, ret, {0xEB, 0xED}}));
-        require(island.Trampolines.size() == 2 && island.Reports.size() == 1 && island.Reports[0].InstructionName == name, "A short instruction between branch targets was not lowered through an island");
-        require(island.Bytes[0x200] == 0xEB && Bytes(island.Bytes.begin() + 0x200 + static_cast<std::ptrdiff_t>(size), island.Bytes.begin() + 0x204 + static_cast<std::ptrdiff_t>(size)) == addPacked, "A short instruction between branch targets did not become a short jump");
+        require(island.Trampolines.size() == 3 && island.Reports.size() == 1 && island.Reports[0].InstructionName == name, "A short instruction between branch targets was not lowered through an island");
+        require(Bytes(island.Bytes.begin() + 0x200, island.Bytes.begin() + 0x200 + static_cast<std::ptrdiff_t>(size)) == instruction && Bytes(island.Bytes.begin() + 0x200 + static_cast<std::ptrdiff_t>(size), island.Bytes.begin() + 0x204 + static_cast<std::ptrdiff_t>(size)) == addPacked, "A short instruction between branch targets changed the source bytes before patching");
         const auto islandOffset = 0x200 + size + 2 * addPacked.size();
-        require(island.Bytes[0x201] == islandOffset - 0x202 && island.Trampolines[1].Offset == islandOffset, "The short jump does not reach the island's stub");
+        const auto& shortJump = island.Trampolines[2];
+        require(shortJump.InPlace && shortJump.Offset == 0x200 && shortJump.Length == size && shortJump.OriginalBytes == instruction && shortJump.Body[0] == 0xEB && shortJump.Body[1] == islandOffset - 0x202 && island.Trampolines[1].Offset == islandOffset, "The short jump does not reach the island's stub");
     }
 }
 
@@ -1158,16 +1159,17 @@ void converterWideStoreWindows() {
     Bytes after = {0xC3, 0xEB, 0xFD};
     after.insert(after.end(), adds.begin(), adds.end());
     const auto island = convert(withStore({0xE8, 0x00, 0x00, 0x00, 0x00}, after));
-    require(island.Trampolines.size() == 2 && island.KeptCount == 0, "A 256-bit store with no movable neighbours was not lowered through an island");
+    require(island.Trampolines.size() == 3 && island.KeptCount == 0, "A 256-bit store with no movable neighbours was not lowered through an island");
     const auto& moved = island.Trampolines[0];
     const auto& lowered = island.Trampolines[1];
+    const auto& shortJump = island.Trampolines[2];
     expected = adds;
     expected.insert(expected.end(), {0xE9, 0, 0, 0, 0});
     require(moved.Offset == 0x20C && moved.Length == 8 && body(moved) == expected && moved.Relocations.size() == 1 && moved.Relocations[0].SiteTarget == 16, "The instructions under the island were not moved and continued after it");
     expected = halves;
     expected.insert(expected.end(), {0xE9, 0, 0, 0, 0});
     require(lowered.Offset == 0x214 && lowered.Length == 5 && body(lowered) == expected && lowered.Relocations.size() == 1 && lowered.Relocations[0].SiteTarget == -11, "The island does not store both halves and return after the original store");
-    require(Bytes(island.Bytes.begin() + 0x205, island.Bytes.begin() + 0x209) == Bytes{0xEB, 0x0D, 0xCC, 0xCC}, "The 256-bit store was not replaced by a short jump to its island");
+    require(Bytes(island.Bytes.begin() + 0x205, island.Bytes.begin() + 0x209) == store && shortJump.InPlace && shortJump.Offset == 0x205 && shortJump.Length == 4 && shortJump.OriginalBytes == store && shortJump.Body == Bytes{0xEB, 0x0D, 0xCC, 0xCC}, "The 256-bit store was not replaced by an in-place short jump to its island");
 
     requireFailure([&] { (void)convert(withStore({0xE8, 0x00, 0x00, 0x00, 0x00}, {0xC3, 0xEB, 0xFD})); }, "A 256-bit store with no room for a stub jump was kept");
 
@@ -1254,32 +1256,32 @@ void converterWideStoreWindows() {
     throwing.insert(throwing.end(), {0xFF, 0xD0});
     throwing.insert(throwing.end(), adds.begin(), adds.end());
     const auto farther = convert(withStore({0xE8, 0x00, 0x00, 0x00, 0x00}, throwing));
-    require(farther.Trampolines.size() == 2 && farther.Trampolines[0].Offset == 0x21A && farther.Trampolines[1].Offset == 0x222, "An island that would move a register call was not passed over for the next one");
-    require(Bytes(farther.Bytes.begin() + 0x205, farther.Bytes.begin() + 0x207) == Bytes{0xEB, 0x1B}, "The 256-bit store does not jump to the island after the register call");
+    require(farther.Trampolines.size() == 3 && farther.Trampolines[0].Offset == 0x21A && farther.Trampolines[1].Offset == 0x222, "An island that would move a register call was not passed over for the next one");
+    require(farther.Trampolines[2].InPlace && farther.Trampolines[2].Offset == 0x205 && Bytes(farther.Trampolines[2].Body.begin(), farther.Trampolines[2].Body.begin() + 2) == Bytes{0xEB, 0x1B}, "The 256-bit store does not jump to the island after the register call");
 
     Bytes reentered = {0xFF, 0xD0, 0xEB, 0xF8};
     reentered.insert(reentered.end(), adds.begin(), adds.end());
     const auto beyondStore = convert(withStore(Bytes(adds.begin(), adds.begin() + 8), reentered));
-    require(beyondStore.Trampolines.size() == 2 && beyondStore.Trampolines[0].Offset == 0x210 && beyondStore.Trampolines[1].Offset == 0x218, "An island before a 256-bit store that is a branch target took the store with it");
-    require(Bytes(beyondStore.Bytes.begin() + 0x208, beyondStore.Bytes.begin() + 0x20A) == Bytes{0xEB, 0x0E}, "The 256-bit store that is a branch target does not jump to the island after it");
+    require(beyondStore.Trampolines.size() == 3 && beyondStore.Trampolines[0].Offset == 0x210 && beyondStore.Trampolines[1].Offset == 0x218, "An island before a 256-bit store that is a branch target took the store with it");
+    require(beyondStore.Trampolines[2].InPlace && beyondStore.Trampolines[2].Offset == 0x208 && Bytes(beyondStore.Trampolines[2].Body.begin(), beyondStore.Trampolines[2].Body.begin() + 2) == Bytes{0xEB, 0x0E}, "The 256-bit store that is a branch target does not jump to the island after it");
 
     const Bytes farCall = {0xE8, 0x40, 0x00, 0x00, 0x00};
     Bytes claimedFirst = {0xFF, 0xD0};
     claimedFirst.insert(claimedFirst.end(), adds.begin(), adds.end());
     const auto afterSequence = convert(withStore({0xC5, 0xF8, 0x53, 0xC1, 0x48, 0x83, 0xC1, 0x01}, claimedFirst));
-    require(afterSequence.Trampolines.size() == 3 && afterSequence.Trampolines[0].Offset == 0x200 && afterSequence.Trampolines[0].Length == 8 && afterSequence.Trampolines[1].Offset == 0x20E && afterSequence.Trampolines[2].Offset == 0x216, "A 256-bit store moved an instruction already moved into the stub of the instruction before it");
+    require(afterSequence.Trampolines.size() == 4 && afterSequence.Trampolines[0].Offset == 0x200 && afterSequence.Trampolines[0].Length == 8 && afterSequence.Trampolines[1].Offset == 0x20E && afterSequence.Trampolines[2].Offset == 0x216 && afterSequence.Trampolines[3].InPlace && afterSequence.Trampolines[3].Offset == 0x208, "A 256-bit store moved an instruction already moved into the stub of the instruction before it");
 
     Bytes pendingRun = {0xFF, 0xD0, 0x48, 0x83, 0xC1, 0x01, 0xC5, 0xFC, 0x11, 0x47, 0x10};
     pendingRun.insert(pendingRun.end(), adds.begin(), adds.end());
     const auto pendingIsland = convert(withStore(farCall, pendingRun));
-    require(pendingIsland.Trampolines.size() == 3 && pendingIsland.Trampolines[0].Offset == 0x214 && pendingIsland.Trampolines[1].Offset == 0x21C && pendingIsland.Trampolines[2].Offset == 0x20F && pendingIsland.Trampolines[2].Length == 5, "An island moved the call before a 256-bit store or another store that still needs its own stub");
+    require(pendingIsland.Trampolines.size() == 4 && pendingIsland.Trampolines[0].Offset == 0x214 && pendingIsland.Trampolines[1].Offset == 0x21C && pendingIsland.Trampolines[2].InPlace && pendingIsland.Trampolines[2].Offset == 0x205 && pendingIsland.Trampolines[3].Offset == 0x20F && pendingIsland.Trampolines[3].Length == 5, "An island moved the call before a 256-bit store or another store that still needs its own stub");
 
     Bytes enteredRun = {0xFF, 0xD0};
     for (int index = 0; index < 6; ++index)
         enteredRun.insert(enteredRun.end(), add.begin(), add.end());
     enteredRun.insert(enteredRun.end(), {0xEB, 0xEE});
     const auto enteredIsland = convert(withStore(farCall, enteredRun));
-    require(enteredIsland.Trampolines.size() == 2 && enteredIsland.Trampolines[0].Offset == 0x213 && enteredIsland.Trampolines[1].Offset == 0x21B, "An island was placed over a branch target");
+    require(enteredIsland.Trampolines.size() == 3 && enteredIsland.Trampolines[0].Offset == 0x213 && enteredIsland.Trampolines[1].Offset == 0x21B && enteredIsland.Trampolines[2].InPlace && enteredIsland.Trampolines[2].Offset == 0x205, "An island was placed over a branch target");
 
     Bytes returning = {0xFF, 0xD0};
     for (int index = 0; index < 3; ++index)
@@ -1288,7 +1290,7 @@ void converterWideStoreWindows() {
     const auto returnIsland = convert(withStore(farCall, returning));
     expected = Bytes(adds.begin(), adds.begin() + 12);
     expected.push_back(0xC3);
-    require(returnIsland.Trampolines.size() == 2 && returnIsland.Trampolines[0].Offset == 0x20B && body(returnIsland.Trampolines[0]) == expected, "Instructions moved for an island that end in a return jump back after it");
+    require(returnIsland.Trampolines.size() == 3 && returnIsland.Trampolines[0].Offset == 0x20B && body(returnIsland.Trampolines[0]) == expected && returnIsland.Trampolines[2].InPlace && returnIsland.Trampolines[2].Offset == 0x205, "Instructions moved for an island that end in a return jump back after it");
 
     const auto intoStore = convert(withStore({0x73, 0x01}, {0xC3}));
     expected = halves;
@@ -1340,7 +1342,7 @@ void converterWideStoreKeepsSegmentAccesses() {
             text.insert(text.end(), add.begin(), add.end());
         const auto access = 5 + store.size();
         const auto kept = convert(converter, text);
-        require(kept.KeptCount == 0 && kept.Trampolines.size() == 2, "A 256-bit store before an FS or GS access was not lowered through an island when segment accesses must stay in place");
+        require(kept.KeptCount == 0 && kept.Trampolines.size() == 3, "A 256-bit store before an FS or GS access was not lowered through an island when segment accesses must stay in place");
         require(!covers(kept, access, access + segmentRead.size()), "A 256-bit store moved an FS or GS access that must stay in place for the macOS writer");
         const auto moved = convert(fallback, text);
         require(covers(moved, access, access + segmentRead.size()), "Without the option, a 256-bit store with no other movable neighbour no longer falls back to the following FS or GS access");
@@ -1365,7 +1367,7 @@ void converterWideStoreKeepsSegmentAccesses() {
             text.insert(text.end(), add.begin(), add.end());
         const auto access = 5 + store.size();
         const auto kept = convert(converter, text);
-        require(kept.KeptCount == 0 && kept.ReplacedCount == 1 && kept.Trampolines.size() == 2, "A 256-bit store before a segment-prefixed XSAVEOPT did not use an island and rewrite XSAVEOPT in place");
+        require(kept.KeptCount == 0 && kept.ReplacedCount == 1 && kept.Trampolines.size() == 3, "A 256-bit store before a segment-prefixed XSAVEOPT did not use an island and rewrite XSAVEOPT in place");
         require(!covers(kept, access, access + prefixedXsaveopt.size()), "A 256-bit store moved a segment-prefixed XSAVEOPT that must stay in place");
         require(Bytes(kept.Bytes.begin() + 0x200 + static_cast<std::ptrdiff_t>(access), kept.Bytes.begin() + 0x200 + static_cast<std::ptrdiff_t>(access + rewrittenXsave.size())) == rewrittenXsave, "Kept segment-prefixed XSAVEOPT after a 256-bit store was not rewritten to XSAVE in place");
         const auto moved = convert(fallback, text);
@@ -1387,7 +1389,7 @@ void converterIslandIndirectEntries() {
         Bytes file(0x300 + text.size(), 0xCC);
         std::copy(text.begin(), text.end(), file.begin() + 0x200);
         const auto result = converter->Convert(file, {segmentHeader(text.size())});
-        require(result.Trampolines.size() == 2 && result.KeptCount == 0, "A 256-bit store before a function that only a pointer reaches was not lowered through an island");
+        require(result.Trampolines.size() == 3 && result.KeptCount == 0, "A 256-bit store before a function that only a pointer reaches was not lowered through an island");
         for (const auto& site : result.Trampolines)
             require(site.Offset >= entry || site.Offset + site.Length <= entry, "An island covered the entry of a function that follows a jump and its padding");
         require(result.Trampolines[0].Offset == entry, "An island next to a function that follows a jump and its padding did not start at its entry");
@@ -1404,7 +1406,7 @@ void converterIslandInTrapPadding() {
     Bytes file(0x300 + text.size(), 0xCC);
     std::copy(text.begin(), text.end(), file.begin() + 0x200);
     const auto result = converter->Convert(file, {segmentHeader(text.size())});
-    require(result.Trampolines.size() == 2 && result.KeptCount == 0, "A 256-bit store before int3 padding and a function that cannot move was not lowered through an island");
+    require(result.Trampolines.size() == 3 && result.KeptCount == 0, "A 256-bit store before int3 padding and a function that cannot move was not lowered through an island");
     for (const auto& site : result.Trampolines)
         require(site.Offset + site.Length <= entry, "An island in the int3 padding after a jump ran into the next function");
 }
@@ -1430,17 +1432,18 @@ void converterIslandAfterTargetedReturn() {
         return converter->Convert(file, {segmentHeader(text.size())});
     };
     const auto result = convert(false);
-    require(result.Trampolines.size() == 2 && result.KeptCount == 0, "A short store next to a targeted return did not use the trap padding");
-    require(result.Bytes[0x209] == 0xEB && result.Bytes[0x20A] == 4, "The short jump did not land in the trap padding");
+    require(result.Trampolines.size() == 3 && result.KeptCount == 0, "A short store next to a targeted return did not use the trap padding");
+    const auto& shortJump = result.Trampolines[2];
+    require(result.Bytes[0x209] == 0xC5 && shortJump.InPlace && shortJump.Offset == 0x209 && shortJump.Length == 4 && shortJump.Body == Bytes{0xEB, 0x04, 0xCC, 0xCC}, "The short jump did not land in the trap padding");
     require(result.Bytes[0x20D] == 0xC3, "The targeted return was changed");
     require(result.Bytes[0x20E] == 0xCC, "The first trap after the return was changed");
-    const auto& island = result.Trampolines.back();
+    const auto& island = result.Trampolines[1];
     require(island.Offset == 0x20F && island.Length == 5, "The island was not confined to the trap padding");
     require(!island.Relocations.empty() && island.Relocations.back().SiteTarget == -2, "The island did not return to the original return instruction");
     requireFailure([&] { (void)convert(true); }, "The island replaced a branch target in the trap padding");
 
     const auto regular = convert(false, true);
-    require(regular.KeptCount == 0 && !regular.Trampolines.empty() && regular.Trampolines.back().Offset >= 0x217, "The return padding took precedence over a regular island");
+    require(regular.KeptCount == 0 && regular.Trampolines.size() == 4 && regular.Trampolines[2].Offset >= 0x217 && regular.Trampolines[3].InPlace && regular.Trampolines[3].Offset == 0x209, "The return padding took precedence over a regular island");
     require(regular.Bytes[0x20F] == 0xCC, "The return padding was used when a regular island was available");
 }
 
@@ -1482,18 +1485,18 @@ void converterWideStoreIslandAcrossInt64Max() {
     };
     const auto low = convertAt(0x1000);
     const auto high = convertAt(0x8000000000000000 - 0x10);
-    require(high.Trampolines.size() == 2 && high.KeptCount == 0, "A 256-bit store just below 2^63 was not lowered through an island above it");
+    require(high.Trampolines.size() == 3 && high.KeptCount == 0, "A 256-bit store just below 2^63 was not lowered through an island above it");
     require(high.Bytes == low.Bytes, "An island across 2^63 changed the segment bytes");
-    for (std::size_t index = 0; index < 2; ++index) {
+    for (std::size_t index = 0; index < 3; ++index) {
         const auto& site = high.Trampolines[index];
         const auto& reference = low.Trampolines[index];
-        require(site.Offset == reference.Offset && site.Length == reference.Length && site.Body == reference.Body, "An island across 2^63 changed a trampoline");
+        require(site.Offset == reference.Offset && site.Length == reference.Length && site.Body == reference.Body && site.InPlace == reference.InPlace, "An island across 2^63 changed a trampoline");
         require(site.Relocations.size() == reference.Relocations.size(), "An island across 2^63 changed the number of relocations");
         for (std::size_t relocation = 0; relocation < site.Relocations.size(); ++relocation)
             require(site.Relocations[relocation].DisplacementOffset == reference.Relocations[relocation].DisplacementOffset &&
                     site.Relocations[relocation].SiteTarget == reference.Relocations[relocation].SiteTarget, "An island across 2^63 changed where a stub jumps");
     }
-    require(Bytes(high.Bytes.begin() + 0x205, high.Bytes.begin() + 0x207) == Bytes{0xEB, 0x0D}, "The short jump to an island across 2^63 has the wrong displacement");
+    require(high.Trampolines[2].InPlace && high.Trampolines[2].Offset == 0x205 && high.Trampolines[2].Body == Bytes{0xEB, 0x0D, 0xCC, 0xCC}, "The short jump to an island across 2^63 has the wrong displacement");
 }
 
 void converterAddressSizeJumpTableTargets() {
@@ -1732,7 +1735,7 @@ void cacheFlushTrampolineNeighbours() {
     const auto rosetta = convert(Codegen::Amd64OnlyTarget::Rosetta,
         {0xE8, 0, 0, 0, 0, 0xC5, 0xFC, 0x11, 0x07, 0xC3, 0xEB, 0xFD,
          0x0F, 0xAE, 0x3D, 0, 0, 0, 0, 0x66, 0x0F, 0xAE, 0x35, 0, 0, 0, 0});
-    require(rosetta.Trampolines.size() == 2 && rosetta.ReplacedCount == 2, "Cache flushes cannot make room for a nearby branch island");
+    require(rosetta.Trampolines.size() == 3 && rosetta.ReplacedCount == 2, "Cache flushes cannot make room for a nearby branch island");
     const auto& moved = rosetta.Trampolines.front();
     const Bytes nops = {0x0F, 0x1F, 0x80, 0, 0, 0, 0, 0x0F, 0x1F, 0x80, 0, 0, 0, 0, 0x90};
     require(moved.Offset == 0x20C && moved.Length == 7 && moved.Relocations.size() == 1 && moved.Body.size() >= nops.size() &&
@@ -2167,6 +2170,12 @@ void linuxPlacement() {
     auto altered = converted.Bytes;
     altered[0x205] = 0xDC;
     requireFailure([&] { (void)patcher.Patch(altered, headers, {}, 0, "$ORIGIN/libs", true, false, converted.Trampolines); }, "Changed Linux site bytes were accepted");
+
+    const auto islandSource = elfFixture({0x0F, 0x01, 0xFC, 0xC5, 0xF9, 0xD4, 0xC1, 0xC5, 0xF9, 0xD4, 0xC1, 0xC5, 0xF9, 0xD4, 0xC1, 0xC5, 0xF9, 0xD4, 0xC1, 0xC3, 0xEB, 0xED});
+    const auto islandConverted = Codegen::MakeAmd64OnlyConverter()->Convert(islandSource, {headers[0]});
+    require(islandConverted.Trampolines.size() == 3 && islandConverted.Trampolines[2].InPlace && islandConverted.Bytes == islandSource, "Linux island conversion mutated source bytes before patching");
+    const auto islandOutput = patcher.Patch(islandConverted.Bytes, headers, {}, 0, "$ORIGIN/libs", true, false, islandConverted.Trampolines);
+    require(Bytes(islandOutput.begin() + 0x200, islandOutput.begin() + 0x203) == Bytes{0xEB, 0x09, 0xCC} && islandOutput[0x203] == 0xE9 && islandOutput[0x20B] == 0xE9, "Linux patcher did not write the in-place island short jump");
 }
 
 void linuxRipRelativePlacement() {

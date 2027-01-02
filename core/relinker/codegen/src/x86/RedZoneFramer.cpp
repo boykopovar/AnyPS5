@@ -66,6 +66,26 @@ bool pushesOrPops(const std::uint8_t* code, const Insn& insn) {
     return (info.Opcode >= 0x50 && info.Opcode <= 0x5f) || info.Opcode == 0x68 || info.Opcode == 0x6a || info.Opcode == 0x9c || info.Opcode == 0x9d || (info.Opcode == 0x8f && info.HasModRm && reg == 0) || (info.Opcode == 0xff && info.HasModRm && reg == 6);
 }
 
+bool entersOrLeaves(const std::uint8_t* code, const Insn& insn) {
+    return !insn.Info.IsTwoByteOpcode && (code[insn.Info.OpcodeOffset] == 0xc8 || code[insn.Info.OpcodeOffset] == 0xc9);
+}
+
+const TrampolineSite* stubThatRuns(const std::vector<TrampolineSite>& sites, const Domain::VirtualAddress address) {
+    const auto covering = [&](const Domain::VirtualAddress at) {
+        const auto site = std::find_if(sites.begin(), sites.end(), [&](const TrampolineSite& candidate) { return candidate.Address <= at && at - candidate.Address < candidate.Length; });
+        return site == sites.end() ? nullptr : &*site;
+    };
+    const auto island = [](const TrampolineSite& site) -> std::optional<Domain::VirtualAddress> {
+        if (!site.InPlace || site.Body.size() < 2 || site.Body[0] != 0xeb) return std::nullopt;
+        return site.Address + 2 + static_cast<Domain::VirtualAddress>(static_cast<std::int64_t>(static_cast<std::int8_t>(site.Body[1])));
+    };
+    const auto* site = covering(address);
+    if (site == nullptr) return nullptr;
+    if (const auto target = island(*site)) return covering(*target);
+    const bool isIsland = std::any_of(sites.begin(), sites.end(), [&](const TrampolineSite& candidate) { return island(candidate) == site->Address; });
+    return isIsland ? covering(site->Address - 1) : site;
+}
+
 bool pushOpcode(const Insn& insn) {
     const auto& info = insn.Info;
     const auto reg = static_cast<std::uint8_t>((info.ModRmByte >> 3) & 7);
@@ -2364,7 +2384,7 @@ void frameSegment(
             const auto lowered = [&](const std::size_t k) {
                 const auto& insn = body[k];
                 if (insn.Info.FlowKind != ControlFlowKind::Sequential || pushesOrPops(at(k), insn) || segmentAccess(insn.Info)) return false;
-                if (!insn.Info.IsTwoByteOpcode && insn.Info.RexPrefix == 0 && (at(k)[insn.Info.OpcodeOffset] == 0xc8 || at(k)[insn.Info.OpcodeOffset] == 0xc9)) return false;
+                if (entersOrLeaves(at(k), insn)) return false;
                 const auto use = memoryUse(at(k), insn);
                 const auto op = insn.Info.Opcode;
                 const bool highByte = !insn.Info.IsTwoByteOpcode && insn.Info.RexPrefix == 0 && insn.Info.HasModRm && (insn.Info.ModRmByte >> 6) != 3 && ((op <= 0x3a && (op & 7) <= 2 && (op & 1) == 0) || op == 0x84 || op == 0x86 || op == 0x88 || op == 0x8a);
@@ -2400,6 +2420,11 @@ void frameSegment(
                     if (from >= start && to <= fdeEnd && startsInstruction(from) && !targets.contains(from) && !cases.contains(from) && !targetInside(from, to) && !caseInside(from, to) && entries.lower_bound(from) == entries.lower_bound(to)) spare.emplace_back(from, to);
             spare.insert(spare.end(), padding.begin(), padding.end());
             std::size_t stores = 0;
+            std::int64_t loweredByLeaf = 0;
+            for (std::size_t k = 0; k < body.size(); ++k) {
+                if (pushedRegister(at(k), body[k])) loweredByLeaf += 8;
+                else if (const auto adjustment = rspAdjustment(at(k), body[k])) loweredByLeaf -= std::min<std::int64_t>(*adjustment, 0);
+            }
             const auto reached = [&](const std::size_t offset) { return targets.contains(offset) || cases.contains(offset); };
             const auto free = [&](const std::size_t begin, const std::size_t end) {
                 return !overlapsExisting(begin, end) && std::none_of(claimed.begin(), claimed.end(), [&](const auto& range) { return begin < range.second && range.first < end; }) && std::none_of(guards.begin(), guards.end(), [&](const auto& other) { return begin < other.End && other.Begin < end; });
@@ -2411,9 +2436,9 @@ void frameSegment(
                 if (!guards.empty() && k < guards.back().Last) continue;
                 if (!lowered(k)) { reasonOut = "store that cannot run with rsp lowered"; return false; }
                 if (overlapsExisting(body[k].Offset, body[k].Offset + body[k].Length)) {
-                    const auto address = ph.MappedAddress + body[k].Offset;
-                    const auto site = std::find_if(existing.begin(), existing.end(), [&](const TrampolineSite& candidate) { return candidate.Address <= address && address - candidate.Address < candidate.Length; });
-                    if (site == existing.end() || !stubKeepsRsp(*site)) { reasonOut = "store inside another stub"; return false; }
+                    const auto* site = stubThatRuns(existing, ph.MappedAddress + body[k].Offset);
+                    if (site != nullptr && StubStoresBelowRedZone(*site, loweredByLeaf)) continue;
+                    if (site == nullptr || !stubKeepsRsp(*site)) { reasonOut = "store inside another stub"; return false; }
                     lowers.insert(site->Address);
                     continue;
                 }
@@ -2615,14 +2640,22 @@ void frameSegment(
 
 namespace {
 
+std::size_t stubEnd(const TrampolineSite& site) {
+    const auto end = site.ReturnBranchOffset;
+    const bool leaves = end >= kJumpBytes && end <= site.Body.size() && site.Body[end - kJumpBytes] == 0xe9 &&
+        std::any_of(site.Relocations.begin(), site.Relocations.end(), [&](const StubRelocation& relocation) { return relocation.DisplacementOffset == end - kJumpBytes + 1; });
+    return leaves ? end - kJumpBytes : end;
+}
+
 template <typename Visit>
 bool visitStub(const TrampolineSite& site, Visit&& visit) {
     if (site.ReturnBranchOffset > site.Body.size()) return false;
     const X64InstructionDecoder decoder;
-    for (std::size_t at = 0; at < site.ReturnBranchOffset;) {
+    const auto end = stubEnd(site);
+    for (std::size_t at = 0; at < end;) {
         DecodedInstructionInfo info;
         try {
-            info = decoder.DecodeInstruction(site.Body.data() + at, site.ReturnBranchOffset - at);
+            info = decoder.DecodeInstruction(site.Body.data() + at, end - at);
         } catch (const CodegenException&) {
             return false;
         }
@@ -2644,12 +2677,12 @@ std::optional<std::size_t> internalRipTarget(const TrampolineSite& site, const I
 }
 
 bool StubKeepsRedZone(const TrampolineSite& site) {
+    if (site.InPlace) return false;
     std::int64_t depth = 0;
     const bool decoded = visitStub(site, [&](const Insn& insn) {
         const auto* code = site.Body.data() + insn.Offset;
         const auto& info = insn.Info;
-        if (info.FlowKind != ControlFlowKind::Sequential || pushesOrPops(code, insn)) return false;
-        if (!info.IsTwoByteOpcode && info.RexPrefix == 0 && (code[info.OpcodeOffset] == 0xc8 || code[info.OpcodeOffset] == 0xc9)) return false;
+        if (info.FlowKind != ControlFlowKind::Sequential || pushesOrPops(code, insn) || entersOrLeaves(code, insn)) return false;
         if (const auto adjustment = rspAdjustment(code, insn)) {
             depth += *adjustment;
             return depth <= 0;
@@ -2661,10 +2694,34 @@ bool StubKeepsRedZone(const TrampolineSite& site) {
     return decoded && depth == 0;
 }
 
+bool StubStoresBelowRedZone(const TrampolineSite& site, const std::int64_t loweredByLeaf) {
+    if (site.InPlace) return false;
+    std::int64_t depth = 0;
+    return visitStub(site, [&](const Insn& insn) {
+        const auto* code = site.Body.data() + insn.Offset;
+        if (insn.Info.FlowKind != ControlFlowKind::Sequential) return false;
+        const bool below = depth <= -kRedZoneBytes - loweredByLeaf;
+        if (const auto adjustment = rspAdjustment(code, insn)) {
+            depth += *adjustment;
+            return true;
+        }
+        if (pushedRegister(code, insn)) {
+            depth -= 8;
+            return below;
+        }
+        if (poppedRegister(code, insn)) {
+            depth += 8;
+            return true;
+        }
+        return !pushesOrPops(code, insn) && !entersOrLeaves(code, insn) && !memoryUse(code, insn).RegisterRsp && (below || !writesMemory(code, insn));
+    });
+}
+
 void LowerRspAroundStub(TrampolineSite& site) {
     const auto lower = lowerRsp(kRedZoneBytes);
     const auto raise = raiseRsp(kRedZoneBytes);
     const auto added = lower.size() + raise.size();
+    const auto end = static_cast<std::ptrdiff_t>(stubEnd(site));
     const auto constants = site.ReturnBranchOffset + kJumpBytes;
     const std::size_t padding = site.Body.size() > constants ? (Amd64OnlySubstitutionTable::kStubAlignment - added % Amd64OnlySubstitutionTable::kStubAlignment) % Amd64OnlySubstitutionTable::kStubAlignment : 0;
     auto original = site.Body;
@@ -2681,12 +2738,16 @@ void LowerRspAroundStub(TrampolineSite& site) {
     });
     site.Body = std::move(original);
     std::vector<std::uint8_t> body(lower.begin(), lower.end());
-    body.insert(body.end(), site.Body.begin(), site.Body.begin() + static_cast<std::ptrdiff_t>(site.ReturnBranchOffset));
+    body.insert(body.end(), site.Body.begin(), site.Body.begin() + end);
     body.insert(body.end(), raise.begin(), raise.end());
-    body.insert(body.end(), site.Body.begin() + static_cast<std::ptrdiff_t>(site.ReturnBranchOffset), site.Body.begin() + static_cast<std::ptrdiff_t>(constants));
+    body.insert(body.end(), site.Body.begin() + end, site.Body.begin() + static_cast<std::ptrdiff_t>(constants));
     body.insert(body.end(), padding, Amd64OnlySubstitutionTable::kTrapFill);
     body.insert(body.end(), site.Body.begin() + static_cast<std::ptrdiff_t>(constants), site.Body.end());
-    shiftRelocations(site.Relocations, lower.size());
+    for (auto& relocation : site.Relocations) {
+        const auto shift = relocation.DisplacementOffset < static_cast<std::size_t>(end) ? lower.size() : added;
+        relocation.DisplacementOffset += shift;
+        relocation.InstructionEnd += shift;
+    }
     site.ReturnBranchOffset += added;
     site.Body = std::move(body);
 }

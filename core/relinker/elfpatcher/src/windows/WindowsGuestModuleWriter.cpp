@@ -76,6 +76,7 @@ std::vector<std::uint8_t> GuestModuleWriter::WriteWindows(const Relinker::GuestI
     auto sections = image.TakeSections();
     auto nextRva = image.GetEndRva();
     std::array<PeDirectory, 16> directories{};
+    WindowsTrampolineBuilder().Build(guest.Trampolines, image, sections, nextRva);
     WindowsTlsLayout tlsLayout;
     try {
         directories[9] = WindowsTlsBuilder().Build(guest.Bytes, guest.Headers, image, sections, relocations, nextRva, &tlsLayout, {}, message, guest.FunctionSymbolRoots, guest.Dynamic.TailEntries);
@@ -83,7 +84,6 @@ std::vector<std::uint8_t> GuestModuleWriter::WriteWindows(const Relinker::GuestI
         if (error.InputPath.empty()) error.InputPath = Io::Utf8Path(guest.SourcePath);
         throw;
     }
-    WindowsTrampolineBuilder().Build(guest.Trampolines, image, sections, nextRva);
     for (const auto& [target, rva] : tlsModules) {
         if (tlsLayout.IndexRva == 0) throw Domain::RelinkerException("Guest TLS relocation has no TLS block", target);
         bool written = false;

@@ -101,14 +101,22 @@ Converted convert(const Program& program, const bool frame) {
     auto sections = Elfpatcher::Windows::WindowsLoadImage(image).TakeSections();
     auto nextRva = image.GetEndRva();
     std::vector<std::uint32_t> relocations;
-    (void)Elfpatcher::Windows::WindowsTlsBuilder().Build(bytes, headers, image, sections, relocations, nextRva);
     Elfpatcher::Windows::WindowsTrampolineBuilder().Build(result.Sites, image, sections, nextRva);
+    (void)Elfpatcher::Windows::WindowsTlsBuilder().Build(bytes, headers, image, sections, relocations, nextRva);
+    const auto tlsCode = std::find_if(sections.begin(), sections.end(), [](const auto& section) { return section.Name == ".gtcode"; });
     const auto mapped = [&](const std::uint64_t address) {
         const auto rva = image.GetRva(address, CodeSize);
         const auto section = std::find_if(sections.begin(), sections.end(), [&](const auto& candidate) { return rva >= candidate.Rva && rva - candidate.Rva < candidate.Data.size(); });
         require(section != sections.end(), "the converted image lost a segment");
         const auto begin = section->Data.begin() + (rva - section->Rva);
-        return Bytes(begin, begin + CodeSize);
+        Bytes code(begin, begin + CodeSize);
+        for (std::size_t at = 0; tlsCode != sections.end() && at + 5 <= code.size(); ++at) {
+            const auto stubOffset = static_cast<std::int64_t>(rva + at + 5) + static_cast<std::int32_t>(Io::ReadU32(code, at + 1)) - static_cast<std::int64_t>(tlsCode->Rva);
+            if (code[at] != 0xe9 || stubOffset < 0 || stubOffset >= static_cast<std::int64_t>(tlsCode->Data.size())) continue;
+            Io::WriteU32(code, at + 1, static_cast<std::uint32_t>(stubOffset));
+            at += 4;
+        }
+        return code;
     };
     result.Code = mapped(CodeAt);
     if (program.Alias) result.Alias = mapped(AliasAt);

@@ -86,7 +86,7 @@ struct Placement {
 class WindowPlacer {
 public:
     WindowPlacer(
-        const std::span<std::uint8_t> seg,
+        const std::span<const std::uint8_t> seg,
         const std::vector<InstructionMatch>& matches,
         const Domain::ProgramHeader& ph,
         const std::vector<Domain::CodeRange>& data,
@@ -122,7 +122,7 @@ public:
         return fallback;
     }
 
-    [[nodiscard]] std::optional<Placement> Island(const std::size_t index) {
+    [[nodiscard]] std::optional<Placement> Island(const std::size_t index) const {
         const auto store = _address(index);
         for (const bool useReturnPadding : {false, true}) {
             for (std::size_t distance = 1;; ++distance) {
@@ -146,7 +146,7 @@ public:
     }
 
 private:
-    std::span<std::uint8_t> _seg;
+    std::span<const std::uint8_t> _seg;
     const std::vector<InstructionMatch>& _matches;
     const Domain::ProgramHeader& _ph;
     const std::vector<Domain::CodeRange>& _data;
@@ -343,7 +343,7 @@ private:
         return placement;
     }
 
-    [[nodiscard]] std::optional<Placement> _islandAt(const std::size_t index, const std::size_t start) {
+    [[nodiscard]] std::optional<Placement> _islandAt(const std::size_t index, const std::size_t start) const {
         using Amd64OnlySubstitutionTable::kJmpRel32;
         std::size_t head = 0;
         for (auto last = start; last < _matches.size(); ++last) {
@@ -368,7 +368,7 @@ private:
         return std::nullopt;
     }
 
-    [[nodiscard]] std::optional<Placement> _returnPaddingAt(const std::size_t index, const std::size_t start) {
+    [[nodiscard]] std::optional<Placement> _returnPaddingAt(const std::size_t index, const std::size_t start) const {
         using Amd64OnlySubstitutionTable::kJmpRel32;
         if (start == 0 || start + kJmpRel32.Size >= _matches.size() ||
             _info(start - 1).FlowKind != ControlFlowKind::Return || !_int3(start) ||
@@ -400,7 +400,7 @@ private:
         return placement;
     }
 
-    [[nodiscard]] Placement _buildIsland(const std::size_t index, const std::size_t start, const std::size_t last, const std::size_t head) {
+    [[nodiscard]] Placement _buildIsland(const std::size_t index, const std::size_t start, const std::size_t last, const std::size_t head) const {
         using Amd64OnlySubstitutionTable::kJmpRel32;
         const auto windowStart = _address(start);
         const auto windowEnd = _end(last);
@@ -419,8 +419,12 @@ private:
         return placement;
     }
 
-    void _appendIsland(Placement& placement, const std::size_t index, const std::uint64_t island) {
+    void _appendIsland(Placement& placement, const std::size_t index, const std::uint64_t island) const {
         using Amd64OnlySubstitutionTable::kJmpRel32;
+        const auto offset = static_cast<std::size_t>(_matches[index].Offset);
+        const auto length = _matches[index].Length;
+        if (length < static_cast<std::size_t>(kShortJumpSize))
+            throw CodegenException("Short instruction is too short for a jump to an island", offset);
         const auto store = _address(index);
         StubBodyBuilder lowered;
         lowered.Seek(_distance(store, island));
@@ -430,10 +434,19 @@ private:
         placement.ReplacementLength = placement.Sites.back().Body.size();
         placement.Claimed.push_back(index);
 
-        const auto offset = _matches[index].Offset;
-        std::fill_n(_seg.begin() + static_cast<std::ptrdiff_t>(offset), _matches[index].Length, Amd64OnlySubstitutionTable::kTrapFill);
-        _seg[offset] = X64OpcodeConstants::OneByteJmpRel8;
-        _seg[offset + 1] = static_cast<std::uint8_t>(static_cast<std::int8_t>(_distance(island, store + kShortJumpSize)));
+        std::vector<std::uint8_t> jump(length, Amd64OnlySubstitutionTable::kTrapFill);
+        jump[0] = X64OpcodeConstants::OneByteJmpRel8;
+        jump[1] = static_cast<std::uint8_t>(static_cast<std::int8_t>(_distance(island, store + kShortJumpSize)));
+        placement.Sites.push_back({
+            static_cast<Domain::FileByteOffset>(_ph.Offset + offset),
+            static_cast<Domain::VirtualAddress>(store),
+            length,
+            std::vector<std::uint8_t>(_seg.begin() + static_cast<std::ptrdiff_t>(offset), _seg.begin() + static_cast<std::ptrdiff_t>(offset + length)),
+            std::move(jump),
+            0,
+            {},
+            true
+        });
     }
 };
 
@@ -861,11 +874,8 @@ void Amd64OnlyConverter::_convertSegment(
             if (substitution.RelocatableWindow && match.Length < Amd64OnlySubstitutionTable::kJmpRel32.Size) {
                 WindowPlacer placer(seg, matches, ph, data, branchTargets, pendingIndices, movableNops, movableNopOffsets, claimed, analysis.InstructionStarts, analysis.NonEntryWindowStarts, analysis.CodeRunBreaks, firstModifiedOffset, *_matcher, _keepSegmentAccesses);
                 auto placement = placer.Window(item.Index);
-                if (!placement) {
+                if (!placement)
                     placement = placer.Island(item.Index);
-                    if (placement)
-                        noteModification(static_cast<std::size_t>(match.Offset));
-                }
                 if (!placement)
                     throw CodegenException("No room for a jump to the stub of " + substitution.InstructionName + " within its neighbours or a nearby island", fileOffset);
                 for (auto& site : placement->Sites)

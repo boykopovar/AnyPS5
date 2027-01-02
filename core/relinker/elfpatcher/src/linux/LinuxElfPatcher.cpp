@@ -476,12 +476,16 @@ void LinuxElfPatcher::_appendTrampoline(
     const std::optional<std::uint64_t> sharedDataAddress) const
 {
     using namespace Codegen::Amd64OnlySubstitutionTable;
-    if (site.Length < kJmpRel32.Size || site.OriginalBytes.size() != site.Length || site.Body.size() < kJmpRel32.Size || site.ReturnBranchOffset > site.Body.size() - kJmpRel32.Size || site.Body[site.ReturnBranchOffset] != kJmpRel32.Bytes[0])
+    if (site.OriginalBytes.size() != site.Length || (site.InPlace ? site.Body.size() != site.Length : site.Length < kJmpRel32.Size || site.Body.size() < kJmpRel32.Size || site.ReturnBranchOffset > site.Body.size() - kJmpRel32.Size || site.Body[site.ReturnBranchOffset] != kJmpRel32.Bytes[0]))
         throw Domain::RelinkerException("Invalid AMD-only trampoline site", site.Offset);
     if (site.Offset > extraBlockOffset || site.Length > extraBlockOffset - site.Offset)
         throw Domain::RelinkerException("AMD-only instruction is outside the original image", site.Offset);
     if (!std::equal(site.OriginalBytes.begin(), site.OriginalBytes.end(), buf.begin() + static_cast<std::ptrdiff_t>(site.Offset)))
         throw Domain::RelinkerException("AMD-only site bytes changed before patching", site.Offset);
+    if (site.InPlace) {
+        std::copy(site.Body.begin(), site.Body.end(), buf.begin() + static_cast<std::ptrdiff_t>(site.Offset));
+        return;
+    }
 
     while (buf.size() % kStubAlignment != 0)
         buf.push_back(kTrapFill);
