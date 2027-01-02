@@ -127,6 +127,15 @@ void ShownDialog() {
     Require(sceErrorDialogOpen(&param) == 0 && Session() == ModalDialogState::Showing);
     ModalDialogPublishInput_nid_postfix(ModalDialogInputKind::Cancel);
     Require(sceErrorDialogUpdateStatus() == kStatusFinished);
+
+    Require(sceErrorDialogOpen(&param) == 0);
+    ErrorDialogParam next{16, static_cast<std::int32_t>(0x80020002), 0, 0};
+    Require(sceErrorDialogOpen(&next) == kErrInvalidState);
+    ModalDialogPublishInput_nid_postfix(ModalDialogInputKind::Confirm);
+    Require(sceErrorDialogOpen(&next) == 0);
+    Require(ModalDialogReadView_nid_postfix(view) && view.message == u"An error occurred.\nError code: 0x80020002");
+    ModalDialogPublishInput_nid_postfix(ModalDialogInputKind::Confirm);
+    Require(sceErrorDialogUpdateStatus() == kStatusFinished);
     Require(sceErrorDialogTerminate() == 0);
     ModalDialogSetPresenter_nid_postfix(false);
 }
