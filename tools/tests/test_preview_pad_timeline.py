@@ -17,6 +17,61 @@ DOCUMENT = {"version": 1, "events": [{"at_ms": 10, "hold_ms": 25, "buttons": ["c
 
 
 class TimelinePreviewTests(unittest.TestCase):
+    def test_byte_budget_reports_exact_encoded_size_with_maximum_sequence_width(self):
+        document = {"version": 1, "events": [{"at_ms": 0, "hold_ms": 1, "buttons": [], "left_stick": [255, 128]}]}
+        result = preview_pad_timeline.preview(document, repeat=3, gap_ms=20, byte_budget=True)
+        compiled = pad_timeline.compile_timeline(document, pad_timeline.MAX_SEQUENCE, repeat=3, gap_ms=20)
+        budget = result["byte_budget"]
+        self.assertEqual(budget["encoded_bytes"], len(compiled.encode("ascii")))
+        self.assertEqual(budget["remaining_bytes"], 65536 - len(compiled.encode("ascii")))
+        self.assertEqual(budget["encoded_bytes"] + budget["remaining_bytes"], 65536)
+        self.assertEqual(budget["sequence_width"], 20)
+
+    def test_byte_budget_cli_is_opt_in_and_reports_capacity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            timeline = Path(directory) / "timeline.json"
+            timeline.write_text(json.dumps(DOCUMENT), encoding="utf-8")
+            default = subprocess.run([sys.executable, preview_pad_timeline.__file__, str(timeline)], capture_output=True,
+                                     text=True, encoding="utf-8", timeout=5)
+            self.assertEqual(default.returncode, 0, default.stderr)
+            self.assertFalse(any("Command bytes:" in line for line in default.stdout.splitlines()))
+            result = subprocess.run([sys.executable, preview_pad_timeline.__file__, str(timeline), "--json", "--byte-budget"],
+                                    capture_output=True, text=True, encoding="utf-8", timeout=5)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            budget = json.loads(result.stdout)["byte_budget"]
+            self.assertEqual(budget["encoded_bytes"] + budget["remaining_bytes"], 65536)
+
+    def test_button_names_are_optional_and_follow_button_order(self):
+        document = {"version": 1, "events": [
+            {"at_ms": 0, "hold_ms": 10, "buttons": ["cross", "r1"]},
+            {"at_ms": 20, "hold_ms": 10, "buttons": [], "left_stick": [255, 128]},
+        ]}
+        plain = preview_pad_timeline.preview(document)
+        named = preview_pad_timeline.preview(document, button_names=True)
+        self.assertNotIn("button_names", plain["events"][0])
+        self.assertEqual(named["events"][0]["button_names"], ["r1", "cross"])
+        self.assertEqual(named["events"][0]["buttons"], 0x4800)
+        self.assertEqual(named["events"][1]["button_names"], [])
+        self.assertEqual(named["events"][1]["left_stick"], [255, 128])
+
+    def test_button_names_cli_supports_json_and_text_without_changing_default(self):
+        document = {"version": 1, "events": [{"at_ms": 0, "hold_ms": 10, "buttons": ["cross", "r1"]}]}
+        with tempfile.TemporaryDirectory() as directory:
+            timeline = Path(directory) / "timeline.json"
+            timeline.write_text(json.dumps(document), encoding="utf-8")
+            default = subprocess.run([sys.executable, preview_pad_timeline.__file__, str(timeline)],
+                                     capture_output=True, text=True, encoding="utf-8", timeout=5)
+            self.assertEqual(default.returncode, 0, default.stderr)
+            self.assertEqual(default.stdout.splitlines()[-1], "0 10 0x4800")
+            text = subprocess.run([sys.executable, preview_pad_timeline.__file__, str(timeline), "--button-names"],
+                                  capture_output=True, text=True, encoding="utf-8", timeout=5)
+            self.assertEqual(text.returncode, 0, text.stderr)
+            self.assertEqual(text.stdout.splitlines()[-1], "0 10 0x4800 [r1, cross]")
+            data = subprocess.run([sys.executable, preview_pad_timeline.__file__, str(timeline), "--json", "--button-names"],
+                                  capture_output=True, text=True, encoding="utf-8", timeout=5)
+            self.assertEqual(data.returncode, 0, data.stderr)
+            self.assertEqual(json.loads(data.stdout)["events"][0]["button_names"], ["r1", "cross"])
+
     def test_cli_accepts_utf8_bom_without_changing_input(self):
         with tempfile.TemporaryDirectory() as directory:
             timeline = Path(directory) / "timeline.json"
@@ -42,6 +97,74 @@ class TimelinePreviewTests(unittest.TestCase):
         self.assertEqual([list(map(int, line.split())) for line in compiled.splitlines()[1:]],
                          [[event["at_ms"], event["hold_ms"], event["buttons"]] for event in result["events"]])
 
+    def test_preview_lists_leading_and_inter_event_idle_intervals(self):
+        document = {"version": 1, "events": [
+            {"at_ms": 50, "hold_ms": 20, "buttons": ["cross"]},
+            {"at_ms": 100, "hold_ms": 15, "buttons": ["release"]},
+        ]}
+        result = preview_pad_timeline.preview(document)
+        self.assertEqual(result["idle_intervals"], [
+            {"start_ms": 0, "end_ms": 50}, {"start_ms": 70, "end_ms": 100},
+        ])
+        touching = {"version": 1, "events": [
+            {"at_ms": 0, "hold_ms": 10, "buttons": ["cross"]},
+            {"at_ms": 10, "hold_ms": 5, "buttons": ["release"]},
+        ]}
+        self.assertEqual(preview_pad_timeline.preview(touching)["idle_intervals"], [])
+
+    def test_poll_interval_flags_short_holds_and_repeat_boundary_gaps_only(self):
+        document = {"version": 1, "events": [
+            {"at_ms": 0, "hold_ms": 10, "buttons": ["cross"]},
+            {"at_ms": 100, "hold_ms": 100, "buttons": ["release"]},
+            {"at_ms": 300, "hold_ms": 16, "buttons": ["r1"]},
+        ]}
+        result = preview_pad_timeline.preview(document, repeat=2, gap_ms=5, poll_interval_ms=16)
+        self.assertEqual(result["sampling_warnings"], [
+            {"kind": "hold", "event_index": 0, "start_ms": 0, "duration_ms": 10},
+            {"kind": "idle", "start_ms": 316, "duration_ms": 5},
+            {"kind": "hold", "event_index": 3, "start_ms": 321, "duration_ms": 10},
+        ])
+        self.assertEqual(result["poll_interval_ms"], 16)
+        with tempfile.TemporaryDirectory() as directory:
+            timeline = Path(directory) / "timeline.json"
+            timeline.write_text(json.dumps(document), encoding="utf-8")
+            cli = subprocess.run([sys.executable, preview_pad_timeline.__file__, str(timeline), "--repeat", "2",
+                                  "--gap-ms", "5", "--poll-interval-ms", "16", "--json"],
+                                 capture_output=True, text=True, encoding="utf-8", timeout=5)
+            self.assertEqual(cli.returncode, 0, cli.stderr)
+            self.assertEqual(json.loads(cli.stdout), result)
+            text = subprocess.run([sys.executable, preview_pad_timeline.__file__, str(timeline), "--repeat", "2",
+                                   "--gap-ms", "5", "--poll-interval-ms", "16"],
+                                  capture_output=True, text=True, encoding="utf-8", timeout=5)
+            self.assertEqual(text.returncode, 0, text.stderr)
+            self.assertIn("State-only polling every 16 ms may miss these short intervals:", text.stdout)
+            self.assertIn("event 0 at 0 ms: 10 ms hold", text.stdout)
+            self.assertIn("idle [316, 321) ms: 5 ms", text.stdout)
+            for interval in ("0", "-1"):
+                invalid = subprocess.run([sys.executable, preview_pad_timeline.__file__, str(timeline),
+                                          "--poll-interval-ms", interval], capture_output=True, text=True,
+                                         encoding="utf-8", timeout=5)
+                self.assertEqual(invalid.returncode, 2)
+                self.assertEqual(invalid.stdout, "")
+                self.assertIn("positive integer", invalid.stderr)
+
+    def test_start_delay_offsets_preview_once_and_preserves_repeat_period(self):
+        result = preview_pad_timeline.preview(DOCUMENT, repeat=2, gap_ms=20, start_delay_ms=500)
+        self.assertEqual([event["at_ms"] for event in result["events"]], [510, 550, 590, 630])
+        self.assertEqual(result["duration_ms"], 640)
+        self.assertEqual(result["idle_intervals"], [
+            {"start_ms": 0, "end_ms": 510}, {"start_ms": 535, "end_ms": 550},
+            {"start_ms": 560, "end_ms": 590}, {"start_ms": 615, "end_ms": 630},
+        ])
+        with tempfile.TemporaryDirectory() as directory:
+            timeline = Path(directory) / "timeline.json"
+            timeline.write_text(json.dumps(DOCUMENT), encoding="utf-8")
+            cli = subprocess.run([sys.executable, preview_pad_timeline.__file__, str(timeline), "--repeat", "2",
+                                  "--gap-ms", "20", "--start-delay-ms", "500", "--json"],
+                                 capture_output=True, text=True, encoding="utf-8", timeout=5)
+            self.assertEqual(cli.returncode, 0, cli.stderr)
+            self.assertEqual(json.loads(cli.stdout), result)
+
     def test_stick_positions_are_previewed(self):
         document = {"version": 1, "events": [{"at_ms": 0, "hold_ms": 300, "buttons": [], "left_stick": [255, 128]},
                                              {"at_ms": 400, "hold_ms": 100, "buttons": ["cross"]}]}
@@ -60,6 +183,7 @@ class TimelinePreviewTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(result.stdout.splitlines(), [
                 "Preview only: 2 events, ending at 500 ms. No controller command file was written.",
+                "Idle intervals: [300, 400) ms.",
                 "at_ms hold_ms button_mask",
                 "0 300 0x0 left [255, 128] right [128, 128]",
                 f"400 100 0x{pad_timeline.BUTTONS['cross']:x}"])
@@ -137,7 +261,7 @@ class TimelinePreviewTests(unittest.TestCase):
         document = {"version": 1, "events": [{"at_ms": 0, "hold_ms": 1, "buttons": ["cross"],
                                                 "left_stick": [255, 255], "right_stick": [255, 255]}]}
         self.assertEqual(preview_pad_timeline.preview(document, repeat=2296, gap_ms=0)["event_count"], 2296)
-        with self.assertRaisesRegex(ValueError, "runtime reads at most 65536"):
+        with self.assertRaisesRegex(ValueError, "largest legal repeat is 2296"):
             preview_pad_timeline.preview(document, repeat=2297, gap_ms=0)
 
     def test_bad_json_and_invalid_events_return_usage_errors_without_a_preview(self):
