@@ -5875,22 +5875,14 @@ bool VulkanDevice::HmdBlit(const DisplayBuffer& buffer, std::span<const VkImage>
         sourceLayer = 0;
     }
     auto blit = state->DeviceFunction<PFN_vkCmdBlitImage>("vkCmdBlitImage");
-    const bool monoscopic = Hmd::Monoscopic();
-    if (monoscopic) {
-        const VkClearColorValue black{};
-        const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        state->DeviceFunction<PFN_vkCmdClearColorImage>("vkCmdClearColorImage")(commands, eyes[1], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &range);
-        const auto cleared = imageBarrier(eyes[1], VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-        pipelineBarrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &cleared);
-    }
     for (std::uint32_t eye = 0; eye < 2; ++eye) {
-        const auto area = Hmd::RegionOf(eye, monoscopic, buffer.width, extents[eye].width);
+        const auto area = Hmd::RegionOf(eye, buffer.width);
         VkImageBlit region{};
         region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, sourceLayer, 1};
         region.srcOffsets[0] = {area.sourceLeft, 0, 0};
         region.srcOffsets[1] = {area.sourceRight, static_cast<std::int32_t>(buffer.height), 1};
         region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        region.dstOffsets[1] = {area.targetWidth, static_cast<std::int32_t>(extents[eye].height), 1};
+        region.dstOffsets[1] = {static_cast<std::int32_t>(extents[eye].width), static_cast<std::int32_t>(extents[eye].height), 1};
         if (!srgb) {
             blit(commands, source, sourceLayout, eyes[eye], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region, filter);
             continue;
@@ -5904,7 +5896,7 @@ bool VulkanDevice::HmdBlit(const DisplayBuffer& buffer, std::span<const VkImage>
         VkImageCopy copy{};
         copy.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         copy.dstSubresource = copy.srcSubresource;
-        copy.extent = {static_cast<std::uint32_t>(area.targetWidth), extents[eye].height, 1};
+        copy.extent = {extents[eye].width, extents[eye].height, 1};
         state->DeviceFunction<PFN_vkCmdCopyImage>("vkCmdCopyImage")(commands, scaled, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, eyes[eye], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
     }
     std::array<VkImageMemoryBarrier, 3> after{
