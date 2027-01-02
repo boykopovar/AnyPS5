@@ -941,5 +941,44 @@ class WriteStdoutTests(unittest.TestCase):
             subject.sys.stdout = original
 
 
+class DurationTests(BundleFixture, unittest.TestCase):
+    def test_paired_passes_show_candidate_minus_baseline_and_budget_crossings(self):
+        baseline = self.bundle([{"name": "slow", "time": "28"}, {"name": "exact", "time": "28"}])
+        candidate = self.bundle([{"name": "slow", "time": "31.5"}, {"name": "exact", "time": "30"}])
+        report = self.compare(baseline, candidate)
+        rows = subject.duration_observations(report)
+        by_name = {row["name"]: row for row in rows}
+        self.assertEqual(by_name["slow"]["delta_s"], 3.5)
+        self.assertTrue(by_name["slow"]["crosses_budget"])
+        self.assertEqual(by_name["exact"]["delta_s"], 2.0)
+        self.assertFalse(by_name["exact"]["crosses_budget"])
+        self.assertEqual(sum(row["crosses_budget"] for row in rows), 1)
+        self.assertEqual(rows[0]["name"], "slow")
+
+    def test_one_sided_missing_invalid_and_skipped_timings_have_no_delta(self):
+        baseline = self.bundle([{"name": "missing_candidate", "time": "1"}, {"name": "invalid", "time": "nan"},
+                                {"name": "skipped", "time": "1", "details": [{"kind": "skipped", "message": "no display"}]},
+                                {"name": "failed", "time": "1", "status": "fail", "details": [{"kind": "failure", "message": "x"}]}])
+        candidate = self.bundle([{"name": "invalid", "time": "2"}, {"name": "skipped", "time": "5"},
+                                 {"name": "failed", "time": "5", "status": "fail", "details": [{"kind": "failure", "message": "x"}]},
+                                 {"name": "missing_baseline", "time": "5"}])
+        report = self.compare(baseline, candidate)
+        self.assertEqual(subject.duration_observations(report), [])
+
+    def test_text_and_json_include_durations_only_when_requested(self):
+        baseline = self.bundle([{"name": "slow", "time": "28"}])
+        candidate = self.bundle([{"name": "slow", "time": "31.5"}])
+        code, default_text, _ = self.cli(baseline, candidate)
+        self.assertEqual(code, 0)
+        self.assertNotIn("Elapsed time", default_text)
+        code, text, _ = self.cli(baseline, candidate, "--durations")
+        self.assertEqual(code, 0)
+        self.assertIn('"slow": 28 s -> 31.5 s (+3.5 s); crosses 30 s budget', text)
+        code, plain, _ = self.cli(baseline, candidate, "--json")
+        self.assertNotIn("durations", json.loads(plain))
+        code, json_text, _ = self.cli(baseline, candidate, "--json", "--durations")
+        self.assertEqual(json.loads(json_text)["durations"][0]["delta_s"], 3.5)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -524,7 +524,25 @@ def observation_priority(item):
     return (3 if row["state_equal"] else 2, name)
 
 
-def render_ctest_bundle_comparison(report):
+DURATION_BUDGET_S = 30.0
+
+
+def duration_observations(report):
+    rows = []
+    for name, row in report["cases"].items():
+        before, after = row["baseline"], row["candidate"]
+        if before is None or after is None or before["state"] != "passed" or after["state"] != "passed":
+            continue
+        if before["duration_s"] is None or after["duration_s"] is None:
+            continue
+        rows.append({"name": name, "baseline_s": before["duration_s"], "candidate_s": after["duration_s"],
+                     "delta_s": round(after["duration_s"] - before["duration_s"], 3),
+                     "crosses_budget": before["duration_s"] <= DURATION_BUDGET_S < after["duration_s"]})
+    rows.sort(key=lambda row: (not row["crosses_budget"], -row["delta_s"], row["name"]))
+    return rows
+
+
+def render_ctest_bundle_comparison(report, durations=None):
     summary = report["summary"]
     lines = ["Pinned CTest bundle observations", ""]
     for side in ("baseline", "candidate"):
@@ -555,6 +573,14 @@ def render_ctest_bundle_comparison(report):
         for name, row in noteworthy[:50]:
             lines.append(f"  {json.dumps(name, ensure_ascii=False)}: {row['transition']}; "
                          f"retained diagnostics equal: {row['diagnostics_equal']}")
+    if durations is not None:
+        crossings = sum(1 for row in durations if row["crosses_budget"])
+        lines += ["", f"Elapsed time, candidate minus baseline (single observations; {len(durations)} paired passes, "
+                      f"{crossings} crossing the {DURATION_BUDGET_S:g} s budget):"]
+        for row in durations[:50]:
+            flag = f"; crosses {DURATION_BUDGET_S:g} s budget" if row["crosses_budget"] else ""
+            lines.append(f"  {json.dumps(row['name'], ensure_ascii=False)}: {row['baseline_s']:g} s -> "
+                         f"{row['candidate_s']:g} s ({row['delta_s']:+g} s){flag}")
     for key in ("differences", "unknowns"):
         rows = report["context"][key]
         if rows:
@@ -604,6 +630,8 @@ def main(argv=None):
     parser.add_argument("--expect-baseline-head")
     parser.add_argument("--expect-candidate-head")
     parser.add_argument("--json", action="store_true")
+    parser.add_argument("--durations", action="store_true",
+                        help="add elapsed-time differences for paired passes and flag crossings of the 30 s budget")
     args = parser.parse_args(argv)
     if (args.expect_baseline_head is None) != (args.expect_candidate_head is None):
         parser.error("expected source heads must be supplied together")
@@ -617,8 +645,14 @@ def main(argv=None):
         baseline = load(args.baseline, args.expect_baseline_head)
         candidate = load(args.candidate, args.expect_candidate_head)
         report = compare_ctest_bundles(baseline, candidate)
-        write_stdout((json.dumps(report, ensure_ascii=False, sort_keys=True, allow_nan=False) if args.json else
-                      render_ctest_bundle_comparison(report)) + "\n")
+        durations = duration_observations(report) if args.durations else None
+        if args.json:
+            if durations is not None:
+                report["durations"] = durations
+            text = json.dumps(report, ensure_ascii=False, sort_keys=True, allow_nan=False)
+        else:
+            text = render_ctest_bundle_comparison(report, durations)
+        write_stdout(text + "\n")
     except (OSError, ValueError, TypeError, RecursionError) as error:
         print(f"CTest bundle comparison: {error}", file=sys.stderr)
         return 2
