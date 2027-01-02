@@ -369,6 +369,7 @@ static void RunUnmappedArrayViewTests() {
     view.depthOrLastArray = 5248;
     Require(SurfaceGuestBytes(view) >= (1ull << 30u), "the unmapped view test needs a view of at least 1 GiB");
     const auto slice = UnmappedArrayViewSlice(view);
+    Require(!HoldsViewedLevels(view, SurfaceGuestBytes(view), SurfaceGuestBytes(slice)), "a texture made of an array view's first slice while the rest was unmapped serves the whole view");
     Require(slice.baseAddress == view.baseAddress && slice.baseArray == 2u && slice.depthOrLastArray == 2u, "a huge array view starting in no registered allocation was not read as its first slice");
     auto keyed = view;
     keyed.dccAddress = 0x7f0000000000ull;
