@@ -32,6 +32,19 @@ Versiunea care conține exclusiv relinker-ul rulează pe macOS, inclusiv pe Appl
 
 Starea fiecărui joc și rapoartele de testare sunt disponibile în discuțiile [Game bring-up](https://github.com/boykopovar/AnyPS5/discussions/categories/game-bring-up), câte un fir pentru fiecare titlu. Vezi și [anyps5.gg](https://anyps5.gg).
 
+## Rularea testelor
+
+[Testele relinker-ului](../../dev/BUILD.md#relinker-only) nu necesită submodule sau GPU.
+Din rădăcina depozitului, rulează:
+
+```sh
+cmake -S . -B build-relinker -G Ninja -DCMAKE_BUILD_TYPE=Release -DANYPS5_RELINKER_ONLY=ON -DBUILD_TESTING=ON
+cmake --build build-relinker
+ctest --test-dir build-relinker --output-on-failure
+```
+
+Pentru suita completă de teste, consultă [Build and test](../../../CONTRIBUTING.md#build-and-test).
+
 ## AnyPS5 Diagnostics
 
 Analizați local rapoartele de execuție și urmele de performanță cu Python 3.10 sau o versiune mai recentă. Din rădăcina depozitului, examinați exemplul fără a compila AnyPS5 sau a porni un joc.

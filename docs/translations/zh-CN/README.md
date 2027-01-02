@@ -32,6 +32,19 @@
 
 每个游戏的状态和测试报告都在 [Game bring-up](https://github.com/boykopovar/AnyPS5/discussions/categories/game-bring-up) 讨论区，每个游戏一个帖子。 另见 [anyps5.gg](https://anyps5.gg).
 
+## 运行测试
+
+[relinker 测试](../../dev/BUILD.md#relinker-only)不需要子模块或 GPU。
+在仓库根目录运行：
+
+```sh
+cmake -S . -B build-relinker -G Ninja -DCMAKE_BUILD_TYPE=Release -DANYPS5_RELINKER_ONLY=ON -DBUILD_TESTING=ON
+cmake --build build-relinker
+ctest --test-dir build-relinker --output-on-failure
+```
+
+完整测试套件见 [Build and test](../../../CONTRIBUTING.md#build-and-test)。
+
 ## AnyPS5 Diagnostics
 
 使用 Python 3.10 或更高版本在本地分析运行报告和性能跟踪数据。在仓库根目录执行以下命令即可查看示例报告，无需构建 AnyPS5 或启动游戏。

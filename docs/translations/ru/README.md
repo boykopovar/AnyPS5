@@ -32,6 +32,19 @@
 
 Статус каждой игры и отчёты о тестировании находятся в обсуждениях [Game bring-up](https://github.com/boykopovar/AnyPS5/discussions/categories/game-bring-up), по одной теме на игру. См. также [anyps5.gg](https://anyps5.gg).
 
+## Запуск тестов
+
+[Тесты релинкера](../../dev/BUILD.md#relinker-only) не требуют субмодулей или GPU.
+Из корня репозитория выполните:
+
+```sh
+cmake -S . -B build-relinker -G Ninja -DCMAKE_BUILD_TYPE=Release -DANYPS5_RELINKER_ONLY=ON -DBUILD_TESTING=ON
+cmake --build build-relinker
+ctest --test-dir build-relinker --output-on-failure
+```
+
+Полный набор тестов описан в разделе [Build and test](../../../CONTRIBUTING.md#build-and-test).
+
 ## AnyPS5 Diagnostics
 
 Для локального анализа отчётов о запуске и трассировок производительности нужен Python 3.10 или новее. Выполните команду в корне репозитория. Собирать AnyPS5 и запускать игру не нужно.
