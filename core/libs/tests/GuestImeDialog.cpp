@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <stdexcept>
 #include <string>
 
@@ -106,6 +107,29 @@ void Close() {
     Require(sceImeDialogGetStatus() == StatusNone);
 }
 
+void CheckInitialLineBreaks() {
+    const auto edit = [](const char16_t* initial, std::initializer_list<SDL_Scancode> keys, const char16_t* expected) {
+        char16_t buffer[16]{};
+        std::u16string(initial).copy(buffer, 15);
+        auto param = DialogParam(buffer, 15);
+        param.option = 1;
+        Open(param);
+        for (auto key : keys) Press(key);
+        Type("X");
+        Require(std::u16string(buffer) == initial);
+        Press(SDL_SCANCODE_RETURN);
+        Require(EndStatus() == EndStatusOk && std::u16string(buffer) == expected);
+        Close();
+    };
+    edit(u"a\r\nb", {SDL_SCANCODE_LEFT, SDL_SCANCODE_LEFT}, u"aX\r\nb");
+    edit(u"a\r\nb", {SDL_SCANCODE_HOME, SDL_SCANCODE_RIGHT, SDL_SCANCODE_RIGHT}, u"a\r\nXb");
+    edit(u"a\r\nb", {SDL_SCANCODE_LEFT, SDL_SCANCODE_BACKSPACE}, u"aXb");
+    edit(u"a\r\nb", {SDL_SCANCODE_HOME, SDL_SCANCODE_RIGHT, SDL_SCANCODE_DELETE}, u"aXb");
+    edit(u"a\rZ\nb", {SDL_SCANCODE_LEFT, SDL_SCANCODE_LEFT, SDL_SCANCODE_BACKSPACE}, u"aX\r\nb");
+    edit(u"a\rZ\nb", {SDL_SCANCODE_HOME, SDL_SCANCODE_RIGHT, SDL_SCANCODE_RIGHT, SDL_SCANCODE_DELETE}, u"aX\r\nb");
+    edit(u"a\nb", {SDL_SCANCODE_LEFT, SDL_SCANCODE_BACKSPACE}, u"aXb");
+}
+
 void CheckInitialTextSurrogateBoundary() {
     char16_t buffer[] = u"A\U0001F600";
     ImeKeyboardView view;
@@ -176,6 +200,7 @@ int main() {
     Close();
     Require(sceImeDialogTerm() == ErrorNotInUse);
 
+    CheckInitialLineBreaks();
     CheckInitialTextSurrogateBoundary();
 
     buffer[0] = u'\0';
