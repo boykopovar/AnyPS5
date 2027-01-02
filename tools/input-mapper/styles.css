@@ -44,7 +44,7 @@ main:focus { outline: none; box-shadow: none; }
 #categories { display: flex; align-items: flex-start; gap: 20px; padding: 16px 8px 22px; margin-inline-start: -8px; min-height: 155px; overflow-x: auto; }
 .category { background: transparent; border: 0; padding: 0; width: 108px; flex: 0 0 108px; text-align: center; }
 .category:hover:not(:disabled), .category:focus-visible:not(:disabled) { background: transparent; color: white; }
-.category:focus-visible { outline: none; box-shadow: none; }
+.category:focus-visible { box-shadow: none; }
 .category-icon { display: grid; place-items: center; height: 92px; width: 92px; margin: 0 auto 13px; border-radius: 16px; border: 1px solid #ffffff24; background: linear-gradient(145deg, #565860a0, #272b33c0); color: #eeeeef; box-shadow: 0 8px 20px #0002; transition: transform .3s var(--ease), box-shadow .3s, background .3s; }
 .category[aria-pressed="true"] .category-icon, .category:focus-visible .category-icon { transform: scale(1.06); background: linear-gradient(145deg, #6a778db0, #354359c0); border-color: #91a4c366; box-shadow: 0 12px 30px #0004; }
 .category:hover .category-icon { transform: translateY(-3px); }
@@ -214,4 +214,5 @@ kbd { border: 1px solid #ffffff50; border-radius: 4px; padding: 1px 5px; font: i
     .action-title { flex-basis: 100%; }
 }
 @media (max-width: 360px) { #clock { display: none; } .system-tools { gap: 16px; } .binding { grid-template-columns: 94px minmax(0, 1fr); } }
+@media (forced-colors: active) { :focus-visible { outline: 2px solid Highlight; } }
 @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } *, *::before, *::after { animation: none !important; transition: none !important; } }
