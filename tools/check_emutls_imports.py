@@ -177,7 +177,10 @@ def main(argv=None):
         print(f"error: {error}", file=sys.stderr)
         return 1
     if args.print_allowed:
-        write_stdout("ALLOWED = {\n" + "".join(f'    "{name}",\n' for name in sorted(importers)) + "}\n")
+        if not importers:
+            write_stdout("ALLOWED = set()\n")
+        else:
+            write_stdout("ALLOWED = {\n" + "".join(f'    "{name}",\n' for name in sorted(importers)) + "}\n")
         return 0
     new = sorted(set(importers) - ALLOWED)
     stale = sorted(ALLOWED & {module.name for module in modules} - set(importers))

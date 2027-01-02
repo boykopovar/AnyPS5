@@ -75,6 +75,28 @@ void CheckAllocation() {
     Check("release", sceKernelReleaseDirectMemory(physical, 0x200000), 0, Preset);
 }
 
+void CheckFlexibleNames() {
+    const struct { const char* call; const char* name; int result; int error; } cases[] = {
+        {"map flexible, 32 characters", LongName, SCE_KERNEL_ERROR_ENAMETOOLONG, 63},
+        {"map flexible, null name", nullptr, SCE_KERNEL_ERROR_EFAULT, 14},
+        {"map flexible, empty name", "", 0, Preset},
+        {"map flexible, 31 characters", LongName + 1, 0, Preset},
+    };
+    for (const auto& item : cases) {
+        for (const auto map : {sceKernelMapNamedFlexibleMemory, sceKernelMapNamedSystemFlexibleMemory}) {
+            void* mapped = nullptr;
+            *__error_nid_postfix() = Preset;
+            Check(item.call, map(&mapped, Page, 3, 0, item.name), item.result, item.error);
+            Require(mapped != nullptr);
+            Check("unmap", sceKernelMunmap(reinterpret_cast<std::uint64_t>(mapped), Page), 0, Preset);
+        }
+    }
+    const auto* const unreadable = reinterpret_cast<const char*>(0x10);
+    void* mapped = nullptr;
+    Check("map flexible, unreadable name", sceKernelMapNamedFlexibleMemory(&mapped, Page, 3, 0, unreadable), SCE_KERNEL_ERROR_EFAULT, 14);
+    Check("unmap", sceKernelMunmap(reinterpret_cast<std::uint64_t>(mapped), Page), 0, Preset);
+}
+
 void CheckQueries() {
     void* mapped = nullptr;
     Require(sceKernelMapNamedFlexibleMemory(&mapped, 4 * Page, 3, 0, "errno") == 0);
@@ -114,10 +136,30 @@ void CheckQueries() {
     Check("unlock, unmapped address", sceKernelMunlock_nid_postfix(mapped, Page), SCE_KERNEL_ERROR_ENOMEM, Preset);
 }
 
+void CheckDmemAliasing() {
+    *__error_nid_postfix() = Preset;
+    Check("enable aliasing", sceKernelEnableDmemAliasing(), 0, Preset);
+    const auto end = static_cast<std::int64_t>(sceKernelGetDirectMemorySize());
+    std::int64_t physical = -1;
+    Check("allocate aliased memory", sceKernelAllocateDirectMemory(0, end, Page, 0, 0, &physical), 0, Preset);
+    void* first = nullptr;
+    void* second = nullptr;
+    Check("map aliased memory", sceKernelMapDirectMemory(&first, Page, 3, 0, physical, 0), 0, Preset);
+    Check("map aliased memory again", sceKernelMapDirectMemory(&second, Page, 3, 0, physical, 0), 0, Preset);
+    Require(first != nullptr && second != nullptr && first != second);
+    static_cast<unsigned char*>(first)[0] = 42;
+    Require(static_cast<unsigned char*>(second)[0] == 42);
+    Check("unmap aliased memory", sceKernelMunmap(reinterpret_cast<std::uint64_t>(second), Page), 0, Preset);
+    Check("unmap original memory", sceKernelMunmap(reinterpret_cast<std::uint64_t>(first), Page), 0, Preset);
+    Check("release aliased memory", sceKernelReleaseDirectMemory(physical, Page), 0, Preset);
+}
+
 }
 
 int main() {
     CheckAllocation();
+    CheckFlexibleNames();
     CheckQueries();
+    CheckDmemAliasing();
     return mismatches == 0 ? 0 : 1;
 }

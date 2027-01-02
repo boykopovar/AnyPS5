@@ -1,6 +1,8 @@
 #ifndef CORE_LIBS_PRX_LIBSCEAGCDRIVER_TOOLS_PASSRECORDER_HPP
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_TOOLS_PASSRECORDER_HPP
 
+#include "PassStream.hpp"
+#include "WordCloseness.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PacketObserver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include <atomic>
@@ -30,6 +32,8 @@ struct PassRecorderTotals {
     std::uint64_t changedPages = 0;
     std::uint64_t unattributedPages = 0;
     std::uint64_t skipped = 0;
+    std::uint64_t compared = 0;
+    std::uint64_t apart = 0;
     std::size_t frames = 0;
 };
 
@@ -39,6 +43,8 @@ public:
     PassRecorder(const PassRecorder&) = delete;
     PassRecorder& operator=(const PassRecorder&) = delete;
 
+    void SendTo(PassStream stream);
+    void CompareWith(PassStream stream);
     void RegisterProgram(std::uint64_t header);
     void Start();
     void BeforePacket(const ObservedPacket& packet) override;
@@ -116,11 +122,19 @@ private:
     void addWork(Lane& lane, const StagePrograms& stages);
     void addStores(Lane& lane, const ObservedPacket& packet, std::span<const Pm4::PacketStore> stores);
     void writeEntry(const std::string& entry, const std::vector<PageChange>& changes);
+    void keepShadow(const std::vector<MemoryRuns>& perRange);
+    MemoryRuns pagesOf(const std::vector<PageChange>& changes, const MemoryRuns& runs) const;
+    void send(const std::string& pass, const MemoryRuns& pages);
+    std::string compareWithReference(const std::string& pass, const std::vector<PageChange>& changes);
+    std::byte* shadowOf(std::uint64_t address, std::uint64_t bytes);
+    std::uint64_t& knownDigest(std::uint64_t address);
+    std::pair<std::uint64_t, std::uint64_t> pageAround(std::uint64_t address) const;
 
     void flush() const;
     std::vector<PageChange> scan(bool whole);
     std::vector<PageChange> compare(const std::vector<MemoryRuns>& perRange);
     std::uint64_t digestOf(std::uint64_t begin, std::uint64_t end) const;
+    void maskClocks(std::uint64_t begin, std::span<std::byte> bytes) const;
     std::pair<std::uint64_t, std::uint64_t> pageSpan(const Range& range, std::uint64_t page) const;
     const Range* rangeOf(std::uint64_t address, std::uint64_t bytes) const;
     void noteStore(std::uint64_t address, std::uint64_t bytes, bool clock);
@@ -141,6 +155,9 @@ private:
     std::map<std::uint32_t, Lane> lanes;
     std::mutex programsMutex;
     std::map<std::uint64_t, Program> programs;
+    std::optional<PassStream> outgoing;
+    std::optional<PassStream> reference;
+    std::vector<std::vector<std::byte>> shadow;
     std::ofstream passes;
     std::ofstream pages;
     std::uint64_t writes = 0;

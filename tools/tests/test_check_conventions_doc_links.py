@@ -8,14 +8,27 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import check_conventions
 if __package__:
+    from .test_check_conventions_comments import create_template_repo, run_checker_in_process
     from .test_check_conventions_env_reference import repository
+    from .test_check_conventions_unknown_nids import import_commit_pair
 else:
+    from test_check_conventions_comments import create_template_repo, run_checker_in_process
     from test_check_conventions_env_reference import repository
+    from test_check_conventions_unknown_nids import import_commit_pair
 
 FENCE = "`" * 3
 
 
 class DocLinkTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.template_dir, cls.template_root = create_template_repo()
+        cls.case_index = 0
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.template_dir.cleanup()
+
     def test_escaped_opening_brackets_follow_backslash_parity(self):
         for count in range(1, 7):
             with self.subTest(backslashes=count):
@@ -67,18 +80,16 @@ class DocLinkTests(unittest.TestCase):
 
     def test_cli_accepts_escaped_literal_links_and_checks_escaped_paths(self):
         slash = chr(92)
-        checker = str(Path(check_conventions.__file__))
         for exists in (True, False):
-            with self.subTest(exists=exists), tempfile.TemporaryDirectory() as directory:
-                root = Path(directory)
+            with self.subTest(exists=exists):
+                type(self).case_index += 1
+                base_ref = f"refs/heads/doclink-{self.case_index}-base"
+                head_ref = f"refs/heads/doclink-{self.case_index}-head"
                 name = "guide" if exists else "missing"
                 base = {"README.md": "Guide\n", "docs/user/guide(draft).md": "Draft\n"}
                 head = {"README.md": f"{slash}[literal](absent.md) [guide](docs/user/{name}{slash}(draft{slash}).md)\n"}
-                repository(root, base, head)
-                result = subprocess.run([sys.executable, checker, "--base", "base", "--head", "HEAD"],
-                                        cwd=root, capture_output=True, encoding="utf-8", errors="strict",
-                                        env={key: value for key, value in os.environ.items()
-                                             if key not in ("GITHUB_ACTIONS", "GITHUB_EVENT_PATH", "GITHUB_STEP_SUMMARY")})
+                import_commit_pair(self.template_root, base_ref, head_ref, base, head, "test: base", "test: head")
+                result = run_checker_in_process(self.template_root, base=base_ref, head=head_ref)
                 self.assertEqual(result.returncode, 0 if exists else 1, result.stdout + result.stderr)
                 if not exists:
                     self.assertEqual(result.stdout.count("[doc-link]"), 1, result.stdout)
@@ -204,18 +215,31 @@ class DocLinkTests(unittest.TestCase):
 
 
 class RemovedDocLinkGitTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.template_dir, cls.template_root = create_template_repo()
+        cls.case_index = 0
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.template_dir.cleanup()
+
     def check_revision(self, base, head, environment=None):
-        if environment is None:
-            environment = os.environ
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            repository(root, base, head)
-            return subprocess.run(
-                [sys.executable, str(Path(check_conventions.__file__)), "--base", "base", "--head", "HEAD"],
-                cwd=root, capture_output=True, encoding="utf-8", errors="strict",
-                env={key: value for key, value in environment.items()
-                     if key not in ("GITHUB_ACTIONS", "GITHUB_EVENT_PATH", "GITHUB_STEP_SUMMARY")},
-            )
+        if environment is not None:
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                repository(root, base, head)
+                return subprocess.run(
+                    [sys.executable, str(Path(check_conventions.__file__)), "--base", "base", "--head", "HEAD"],
+                    cwd=root, capture_output=True, encoding="utf-8", errors="strict",
+                    env={key: value for key, value in environment.items()
+                         if key not in ("GITHUB_ACTIONS", "GITHUB_EVENT_PATH", "GITHUB_STEP_SUMMARY")},
+                )
+        type(self).case_index += 1
+        base_ref = f"refs/heads/removed-{self.case_index}-base"
+        head_ref = f"refs/heads/removed-{self.case_index}-head"
+        import_commit_pair(self.template_root, base_ref, head_ref, base, head, "test: base", "test: head")
+        return run_checker_in_process(self.template_root, base=base_ref, head=head_ref)
 
     def test_cli_fixture_ignores_inherited_workflow_environment(self):
         with tempfile.TemporaryDirectory() as directory:

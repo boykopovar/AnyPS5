@@ -152,7 +152,7 @@ int main() {
     try {
         EVP_EncryptInit_nid_postfix(nullptr, &cipher, key, iv);
     } catch (const std::runtime_error& error) {
-        threw = std::string(error.what()).starts_with("EVP_CIPHER_CTX_init_nid_postfix");
+        threw = std::string(error.what()).starts_with("EVP_EncryptInit_nid_postfix");
     }
     Require(threw);
     TestRsaSet0LeavesComponentFlags();

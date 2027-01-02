@@ -402,6 +402,23 @@ Encoded encodeGcn(std::span<const std::uint32_t> code, std::uint32_t index, std:
     throw std::invalid_argument("unknown GCN instruction family at program counter " + std::to_string(programCounter) + " raw word " + std::to_string(word));
 }
 
+std::optional<RdnaOpcode> gcnOnlyOpcode(std::uint32_t word) {
+    std::uint32_t vop3 = 0;
+    if ((word >> 26u) == 0x34u) vop3 = vop3Opcode(word);
+    else if ((word >> 25u) == 0x3fu) vop3 = 0x180u + ((word >> 9u) & 0xffu);
+    else if ((word >> 31u) == 0) vop3 = 0x100u + (word >> 25u);
+    switch (vop3) {
+        case 0x10du: return RdnaOpcode::VMinLegacyF32;
+        case 0x10eu: return RdnaOpcode::VMaxLegacyF32;
+        case 0x1a6u: return RdnaOpcode::VLogClampF32;
+        case 0x1a8u: return RdnaOpcode::VRcpClampF32;
+        case 0x1a9u: return RdnaOpcode::VRcpLegacyF32;
+        case 0x1acu: return RdnaOpcode::VRsqClampF32;
+        case 0x1adu: return RdnaOpcode::VRsqLegacyF32;
+        default: return std::nullopt;
+    }
+}
+
 }
 
 enum class GcnGuestShadersOverride : std::uint8_t { None, Disabled, Enabled };
@@ -430,10 +447,7 @@ RdnaInstruction DecodeGcnInstruction(std::uint32_t programCounter, std::span<con
     auto instruction = DecodeRdnaEncodedInstruction(programCounter, std::span<const std::uint32_t>(encoded.words.data(), encoded.rdnaWords), 0);
     instruction.wordCount = encoded.gcnWords;
     instruction.addr64 = encoded.addr64;
-    const auto word = code[wordIndex];
-    const bool vop1RsqClamp = (word >> 25u) == 0x3fu && ((word >> 9u) & 0xffu) == 0x2cu;
-    const bool vop3RsqClamp = (word >> 26u) == 0x34u && ((word >> 17u) & 0x1ffu) == 0x1acu;
-    if (vop1RsqClamp || vop3RsqClamp) instruction.op = RdnaOpcode::VRsqClampF32;
+    if (const auto op = gcnOnlyOpcode(code[wordIndex])) instruction.op = *op;
     if (encoded.compareDestination) instruction.destination2 = DecodeRdnaScalarDestination(*encoded.compareDestination, programCounter);
     return instruction;
 }

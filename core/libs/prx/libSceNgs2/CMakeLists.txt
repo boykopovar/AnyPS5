@@ -73,6 +73,7 @@ if(BUILD_TESTING)
         set_tests_properties(ngs2_core_voiceevents PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceNgs2>")
     endif()
+    add_sce_ngs2_test(libSceNgs2 ngs2_core_create_handles Ngs2CreateHandles.cpp)
     add_sce_ngs2_test(libSceNgs2 ngs2_core_custom Ngs2Custom.cpp)
     target_compile_definitions(ngs2_core_custom_tests PRIVATE APS5_NGS2_PS4_LIBRARY)
 endif()

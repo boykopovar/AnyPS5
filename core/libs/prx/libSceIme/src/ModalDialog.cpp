@@ -1,8 +1,10 @@
 #include "prx/libSceIme/include/ModalDialog.hpp"
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <mutex>
+#include <optional>
 
 namespace {
 
@@ -17,6 +19,13 @@ constexpr std::uint8_t StickHigh = 192;
 constexpr std::uint32_t StickLeft = 0x80000000;
 constexpr std::uint32_t StickRight = 0x40000000;
 
+std::uint32_t PadButtons(const ImeHostPad& pad) {
+    std::uint32_t now = pad.buttons;
+    if (pad.leftX < StickLow) now |= StickLeft;
+    if (pad.leftX > StickHigh) now |= StickRight;
+    return now;
+}
+
 struct Session {
     std::uint32_t owner = ModalDialogAnyOwner;
     ModalDialogState state = ModalDialogState::Idle;
@@ -27,10 +36,16 @@ struct Session {
     bool armed = false;
     bool drawn = false;
     std::chrono::steady_clock::time_point openedAt;
+
+    void DisarmPad(const ImeHostPad& pad) {
+        held = PadButtons(pad);
+        armed = false;
+    }
 };
 
 std::mutex g_mutex;
 Session g_session;
+std::array<std::optional<std::size_t>, ModalDialogOwnerPsnNotice + 1> g_answers;
 std::atomic<bool> g_presenter{false};
 std::atomic<std::uint32_t> g_showTimeout{ModalDialogShowTimeoutMilliseconds};
 
@@ -70,6 +85,11 @@ void Apply(Session& session, ModalDialogInputKind kind) {
 
 }
 
+void DisarmModalPad(const ImeHostPad& pad) {
+    std::lock_guard lock(g_mutex);
+    g_session.DisarmPad(pad);
+}
+
 extern "C" {
 
 void ModalDialogSetPresenter_nid_postfix(bool present) {
@@ -92,6 +112,10 @@ bool ModalDialogOpen_nid_postfix(const ModalDialogRequest& request) {
     std::lock_guard lock(g_mutex);
     Expire(g_session);
     if (g_session.state == ModalDialogState::Showing) return false;
+    if (g_session.state == ModalDialogState::Answered && g_session.owner != ModalDialogAnyOwner && g_session.owner < g_answers.size()) {
+        g_answers[g_session.owner] = g_session.chosen;
+    }
+    if (request.owner < g_answers.size()) g_answers[request.owner].reset();
     g_session = Session{};
     g_session.owner = request.owner;
     g_session.request = request;
@@ -105,6 +129,10 @@ ModalDialogState ModalDialogPoll_nid_postfix(std::size_t& chosen, std::uint32_t 
     std::lock_guard lock(g_mutex);
     Expire(g_session);
     if (!OwnedBy(g_session, owner)) {
+        if (owner < g_answers.size() && g_answers[owner]) {
+            chosen = *g_answers[owner];
+            return ModalDialogState::Answered;
+        }
         chosen = ModalDialogNoButton;
         return ModalDialogState::Idle;
     }
@@ -119,6 +147,8 @@ void ModalDialogClose_nid_postfix(std::uint32_t owner) {
 
 void ModalDialogReset_nid_postfix(std::uint32_t owner) {
     std::lock_guard lock(g_mutex);
+    if (owner == ModalDialogAnyOwner) g_answers = {};
+    else if (owner < g_answers.size()) g_answers[owner].reset();
     if (OwnedBy(g_session, owner)) g_session = Session{};
 }
 
@@ -153,16 +183,13 @@ void ModalDialogPublishInput_nid_postfix(ModalDialogInputKind kind) {
 void ModalDialogPublishPad_nid_postfix(const ImeHostPad& pad) {
     std::lock_guard lock(g_mutex);
     if (InputOwnedByIme()) {
-        g_session.held = 0;
-        g_session.armed = false;
+        g_session.DisarmPad(pad);
         return;
     }
     Session& session = g_session;
     Expire(session);
     if (session.state != ModalDialogState::Showing) return;
-    std::uint32_t now = pad.buttons;
-    if (pad.leftX < StickLow) now |= StickLeft;
-    if (pad.leftX > StickHigh) now |= StickRight;
+    const auto now = PadButtons(pad);
     const std::uint32_t pressed = now & ~session.held;
     session.held = now;
     if ((now & (PadButtonCross | PadButtonCircle)) == 0) session.armed = true;

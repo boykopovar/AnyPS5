@@ -1,6 +1,7 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
 #include "prx/libSceNKWebKit/src/WebCoreTypes.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -81,6 +82,7 @@ static void UnmapPage(void* page) {
 }
 
 int main() {
+    ProgramSdkVersion::Set(0x09000000);
     WebCore::FloatRect rect{{1.0f, 2.0f}, {3.0f, 4.0f}};
     _ZN7WebCore9FloatRect5uniteERKS0_(&rect, WebCore::FloatRect{{0.0f, 0.0f}, {2.0f, 2.0f}});
     Require(rect.m_location.m_x == 0.0f && rect.m_location.m_y == 0.0f && rect.m_size.m_width == 4.0f && rect.m_size.m_height == 6.0f);
@@ -134,6 +136,11 @@ int main() {
     Require(Constructs([&](WebCore::RoundedRect* out) { _ZN7WebCore11RoundedRectC2ERKNS_10LayoutRectERKNS_10LayoutSizeES6_S6_S6_(out, layoutRect, topLeft, topRight, bottomLeft, bottomRight); }, roundedRect));
     Require(_ZN7WebCore25TextureMapperBackingStore25calculateExposedTileEdgesERKNS_9FloatRectES3_(WebCore::FloatRect{{0.0f, 0.0f}, {4.0f, 4.0f}}, WebCore::FloatRect{{0.0f, 0.0f}, {4.0f, 4.0f}}) != 0);
 
+    const struct {
+        std::uintptr_t buffer;
+        std::uint32_t capacity, size;
+    } unreadableRects{0x10, 1, 1};
+    Require(FaultsAsNotImplemented([&] { static_cast<void>(_ZN7WebCore9unionRectERKN3WTF6VectorINS_9FloatRectELm0ENS0_15CrashOnOverflowELm16ENS0_10FastMallocEEE(reinterpret_cast<const NKWebKit::WtfAbi::Vector<WebCore::FloatRect>&>(unreadableRects))); return 0; }, "_ZN7WebCore9unionRectERKN3WTF6VectorINS_9FloatRectELm0ENS0_15CrashOnOverflowELm16ENS0_10FastMallocEEE"));
     Require(FaultsAsNotImplemented([&] { static_cast<void>(_ZN7WebCore10FloatPoint9normalizeEv(reinterpret_cast<WebCore::FloatPoint*>(std::uintptr_t{0x10}))); return 0; }, "_ZN7WebCore10FloatPoint9normalizeEv"));
     Require(FaultsAsNotImplemented([&] { static_cast<void>(_ZN7WebCore10FloatPointC1ERKNS_8IntPointE(reinterpret_cast<WebCore::FloatPoint*>(std::uintptr_t{0x10}), Good<WebCore::IntPoint>())); return 0; }, "_ZN7WebCore10FloatPointC1ERKNS_8IntPointE"));
     Require(FaultsAsNotImplemented([&] { static_cast<void>(_ZN7WebCore10FloatPointC1ERKNS_8IntPointE(&Good<WebCore::FloatPoint>(), *reinterpret_cast<const WebCore::IntPoint*>(std::uintptr_t{0x10}))); return 0; }, "_ZN7WebCore10FloatPointC1ERKNS_8IntPointE"));

@@ -43,7 +43,49 @@ def unique_json_keys(pairs):
     return result
 
 
-def validate(directory, json_output=False):
+def evidence_summary(entries, records):
+    stages = ("verification", "conversion", "launch", "gameplay")
+    results = ("passed", "failed", "partial")
+    by_stage = dict.fromkeys(stages, 0)
+    by_result = dict.fromkeys(results, 0)
+    by_stage_and_result = {stage: dict.fromkeys(results, 0) for stage in stages}
+    with_evidence = without_evidence = invalid = 0
+    for entry, validation in zip(entries, records):
+        if not validation["valid"]:
+            invalid += 1
+            continue
+        tested = entry.get("tested", [])
+        if not tested:
+            without_evidence += 1
+            continue
+        with_evidence += 1
+        entry_stages = {record["stage"] for record in tested}
+        entry_results = {record["result"] for record in tested}
+        entry_pairs = {(record["stage"], record["result"]) for record in tested}
+        for stage in entry_stages:
+            by_stage[stage] += 1
+        for result in entry_results:
+            by_result[result] += 1
+        for stage, result in entry_pairs:
+            by_stage_and_result[stage][result] += 1
+    return {"entriesWithEvidence": with_evidence, "entriesWithoutEvidence": without_evidence,
+            "byStage": by_stage, "byResult": by_result, "byStageAndResult": by_stage_and_result,
+            "invalidEntriesExcluded": invalid}
+
+
+def render_evidence_summary(summary):
+    lines = ["Catalog evidence summary (contributor claims; not independently verified):",
+             f"  Entries with evidence: {summary['entriesWithEvidence']}",
+             f"  Entries without evidence: {summary['entriesWithoutEvidence']}",
+             "  Entries by stage and result:"]
+    for stage, results in summary["byStageAndResult"].items():
+        counts = ", ".join(f"{result} {count}" for result, count in results.items())
+        lines.append(f"    {stage}: {counts}")
+    lines.append(f"  Invalid entries excluded: {summary['invalidEntriesExcluded']}")
+    return "\n".join(lines) + "\n"
+
+
+def validate(directory, json_output=False, include_summary=False):
     index = Path(directory) / "index.json"
     try:
         entries = suggest_patches.read_catalog(directory, object_pairs_hook=unique_json_keys)
@@ -89,9 +131,15 @@ def validate(directory, json_output=False):
                 print(f"{label}: invalid: entry or patch file is nested too deeply", file=sys.stderr)
             errors += 1
         records.append(record)
+    summary = evidence_summary(entries, records) if include_summary else None
     if json_output:
-        write_stdout(json.dumps({"entries": records, "total": len(entries), "invalid": errors}, ensure_ascii=False, allow_nan=False, indent=2) + "\n")
+        output = {"entries": records, "total": len(entries), "invalid": errors}
+        if summary is not None:
+            output["evidenceSummary"] = summary
+        write_stdout(json.dumps(output, ensure_ascii=False, allow_nan=False, indent=2) + "\n")
         return 2 if errors else 0
+    if summary is not None:
+        write_stdout(render_evidence_summary(summary))
     if errors:
         print(f"Catalog validation: {errors} invalid of {len(entries)} entries.", file=sys.stderr)
         return 2
@@ -106,13 +154,14 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="Validate every entry in a local patch catalog without game files")
     parser.add_argument("--catalog", required=True, type=Path, help="directory containing index.json and patch files")
     parser.add_argument("--json", action="store_true", help="write per-entry validation results as JSON")
+    parser.add_argument("--summary", action="store_true", help="summarize declared evidence on valid entries")
     args = parser.parse_args(argv)
     try:
         try:
             catalog = args.catalog.resolve()
         except RuntimeError as error:
             raise ValueError(f"catalog path cannot be resolved: {error}") from error
-        return validate(catalog, args.json)
+        return validate(catalog, args.json, args.summary)
     except (OSError, ValueError, json.JSONDecodeError, tomllib.TOMLDecodeError) as error:
         if args.json:
             write_stdout(json.dumps({"error": str(error)}, ensure_ascii=False) + "\n")

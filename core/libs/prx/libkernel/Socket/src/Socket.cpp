@@ -42,6 +42,10 @@ constexpr int SelectWaitMilliseconds = SelectPollSliceMilliseconds;
 #else
 constexpr int SelectWaitMilliseconds = 100;
 #endif
+#ifdef _WIN32
+constexpr unsigned long long SelectRetryMicroseconds = 1000;
+constexpr auto SelectSettleLimit = std::chrono::milliseconds(100);
+#endif
 constexpr std::size_t SelectScanBytes = 4096;
 
 struct GuestTimeval {
@@ -238,7 +242,8 @@ bool KernelReapRaisedDeliveries_nid_no_patch() {
 #endif
 }
 
-static int SelectDescriptors(int nfds, void* readfds, void* writefds, void* exceptfds, const void* timeout) {
+static int SelectDescriptors(int nfds, void* readfds, void* writefds, void* exceptfds, const void* timeout,
+    [[maybe_unused]] std::chrono::steady_clock::time_point called = std::chrono::steady_clock::now()) {
     const auto* limit = static_cast<const GuestTimeval*>(timeout);
     if (nfds < 0 || (limit != nullptr && (limit->seconds < 0 || limit->microseconds < 0 || limit->microseconds >= 1000000))) {
         *__error_nid_postfix() = GuestEinval;
@@ -313,12 +318,18 @@ static int SelectDescriptors(int nfds, void* readfds, void* writefds, void* exce
                     *__error_nid_postfix() = GuestEbadf;
                     return -1;
                 }
+#ifdef _WIN32
+                if (!GuestSockets::PollUnsupported(entry.descriptor) && std::chrono::steady_clock::now() - called < SelectSettleLimit) {
+                    PreciseSleepUs(SelectRetryMicroseconds);
+                    return SelectDescriptors(nfds, readfds, writefds, exceptfds, timeout, called);
+                }
+#endif
                 throw std::runtime_error("select: descriptor " + std::to_string(entry.descriptor) + " is neither a socket, a pipe, a file, a directory nor a kqueue");
             }
             groups.push_back(std::move(hosts));
         }
     }
-    const auto start = std::chrono::steady_clock::now();
+    const auto start = called;
     const auto deadline = limit == nullptr ? std::chrono::steady_clock::time_point::max()
         : KernelSocketSelect::DeadlineAfter(start, limit->seconds, limit->microseconds);
     const bool waits = limit == nullptr || limit->seconds != 0 || limit->microseconds != 0;

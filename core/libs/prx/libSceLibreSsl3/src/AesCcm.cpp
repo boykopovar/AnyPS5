@@ -61,7 +61,7 @@ int TimingSafeCompare(const unsigned char* first, const unsigned char* second, s
 
 void Block(const Ccm128& ccm, const unsigned char* in, unsigned char* out) {
     if (!ccm.key) throw std::invalid_argument("CRYPTO_ccm128: no key was set, and LibreSSL calls a null block function");
-    AES_encrypt_nid_postfix(in, out, ccm.key);
+    AesEncryptBlock_nid_no_patch(in, out, ccm.key);
 }
 
 void Increment64(unsigned char* counter) {

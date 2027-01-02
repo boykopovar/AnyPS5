@@ -274,28 +274,48 @@ static int CreateRack(Ngs2Handle systemHandle, std::uint32_t rackId, const RackO
     if (setup < 0) return setup;
     system = Ngs2FindSystem(systemHandle);
     if (system == nullptr || system->uid != systemUid) return SCE_NGS2_ERROR_INVALID_SYSTEM_HANDLE;
+    const auto value = reinterpret_cast<Ngs2Handle>(rack);
+    bool written = false;
+    try {
+        if (system->racks.size() == system->racks.capacity()) {
+            system->racks.reserve(std::max<std::size_t>(1, system->racks.capacity() * 2));
+        }
+        written = GuestWritable_nid_no_patch(handle, sizeof(*handle)) && WriteGuest(handle, value);
+    } catch (...) {
+        Ngs2CleanupUserFx(*rack);
+        throw;
+    }
+    if (!written) {
+        Ngs2CleanupUserFx(*rack);
+        return SCE_NGS2_ERROR_INVALID_OUT_ADDRESS;
+    }
     rack->uid = system->nextRackUid++;
     system->racks.push_back(rack);
     ++system->topologyGeneration;
     pending.release();
-    *handle = reinterpret_cast<Ngs2Handle>(rack);
     return SCE_NGS2_OK;
 }
 
 int Ngs2DestroyRack(Ngs2Rack& rack, Ngs2ContextBufferInfo* outBufferInfo) {
     if (rack.lockDepth != 0) Ngs2LeaveExclusive(rack.lockDepth);
     rack.destroying = true;
-    auto& racks = rack.system != nullptr ? rack.system->racks : Ngs2DetachedRacks();
-    if (rack.system != nullptr) ++rack.system->topologyGeneration;
-    std::erase(racks, &rack);
-    Ngs2NotifyWaiters();
-    for (auto* other : racks) {
-        for (auto& voice : other->voices) {
+    const auto disconnect = [&](std::span<Ngs2Voice> voices) {
+        for (auto& voice : voices) {
             for (auto& port : voice.ports) {
                 if (port.dest != nullptr && port.dest->rack == &rack) port.dest = nullptr;
             }
             Ngs2DetachPendingPatches(voice, rack);
         }
+    };
+    if (rack.system != nullptr) {
+        ++rack.system->topologyGeneration;
+        std::erase(rack.system->racks, &rack);
+        Ngs2NotifyWaiters();
+        for (auto* other : rack.system->racks) disconnect(other->voices);
+    } else {
+        std::erase_if(Ngs2DetachedRacks(), [&](const Ngs2DetachedRack& detached) { return detached.rack == &rack; });
+        Ngs2NotifyWaiters();
+        for (const auto& detached : Ngs2DetachedRacks()) disconnect(detached.voices);
     }
     rack.system = nullptr;
     const auto bufferInfo = rack.bufferInfo;

@@ -1,4 +1,5 @@
 #include "prx/libSceNpCommon/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -22,13 +23,13 @@ static void CheckRingBufCheckoutNullBlockSize() {
     _ZN3sce2np7RingBufC1Ev(&ring);
     Require(_ZN3sce2np7RingBuf4InitEPvm(&ring, storage.data(), storage.size()) == 0);
 
-    bool writeThrew = false;
+    bool writeFaulted = false;
     try {
         (void)_ZN3sce2np7RingBuf16CheckoutForWriteEPm(&ring, nullptr);
-    } catch (const std::invalid_argument&) {
-        writeThrew = true;
+    } catch (const GuestFaultError&) {
+        writeFaulted = true;
     }
-    Require(writeThrew);
+    Require(writeFaulted);
 
     bool emptyReadThrew = false;
     try {

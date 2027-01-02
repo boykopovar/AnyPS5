@@ -37,6 +37,7 @@ struct SocketOptionState {
     int sendLowWater = 0;
     int receiveLowWater = 0;
     int ipTimeToLive = 64;
+    bool ipDontFrag = false;
     int ipTypeOfService = 0;
     int multicastTimeToLive = 1;
     bool multicastLoop = true;
@@ -47,7 +48,7 @@ struct SocketOptionState {
     int keptFlags = 0;
     int tcpFlags = 0;
     int ipReceiveOptions = 0;
-    std::uint32_t multicastInterface = 0;
+    std::uint32_t multicastInterfaceIndex = 0;
     std::vector<std::uint64_t> memberships;
 };
 

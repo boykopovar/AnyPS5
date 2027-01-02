@@ -167,7 +167,7 @@ void Buffers(AgcDriver::VulkanDevice& device, const Setting& setting, std::size_
     const std::array<std::pair<std::array<std::uint32_t, 4>, std::string>, 3> rejected{{
         {Buffer(std::uintptr_t{0u}, InputBytes, 0x7fu), "V# with address 0 and format 127, which the host refuses"},
         {Buffer(reinterpret_cast<std::uintptr_t>(Input.data()) + 2u, 0u, Format32UInt), "32_UINT V# with 0 records and a base 2 bytes past a dword"},
-        {Buffer(std::uintptr_t{0u}, InputBytes, Format32UInt, 0xfaau), "32_UINT V# with address 0 and the reserved DST_SEL 2 for x"},
+        {Buffer(std::uintptr_t{0u}, InputBytes, Format32UInt, 0xfabu), "32_UINT V# with address 0 and the reserved DST_SEL 3 for x"},
     }};
     for (const auto& [slot, name] : rejected) {
         const auto fallback = RunBuffer(device, boundFirst, target, slot, prefix + name);
@@ -254,7 +254,7 @@ void SampleImages(AgcDriver::VulkanDevice& device, const Setting& setting, std::
         return words;
     };
     const auto formatlessOnes = RunImage(device, code, target, ones(Image(0u, Type2D, 0u)), minimum, prefix + "min-reduction sample of a T# with address 0, no format and DST_SEL 1 for every component");
-    RequireNullReads(formatlessOnes, zero, prefix + "min-reduction sample of a T# with address 0, no format and DST_SEL 1 for every component");
+    for (std::uint32_t component = 0; component < Lanes * 4u; ++component) Require(formatlessOnes.output[component] == 1u, prefix + "min-reduction sample of a T# with address 0, no format and DST_SEL 1 for every component: lane " + std::to_string(component / 4u) + " component " + std::to_string(component % 4u) + " is " + Hex(formatlessOnes.output[component]) + ", expected the integer 1");
     const auto constantNull = RunImage(device, code, target, ones(Image(0u, Type2D, ImageFormat32Float)), minimum, prefix + "min-reduction sample of a 32_FLOAT T# with address 0 and DST_SEL 1 for every component");
     RequireNullReads(constantNull, zero, prefix + "min-reduction sample of a 32_FLOAT T# with address 0 and DST_SEL 1 for every component");
     Require(constantNull.SameModule(formatlessOnes), prefix + "a 32_FLOAT T# with address 0 and DST_SEL 1 for every component, whose bound mode returns the constants, did not keep mode 0");
@@ -314,7 +314,7 @@ void RegistrationBuffers(const AgcDriver::VulkanDevice& device, bool nullDescrip
     Require(buffer(Buffer(Input.data(), 0u, Format32UInt), "32_UINT V# with 0 records") == bound, prefix + "a 32_UINT V# with 0 records did not share the bound V#'s registration module");
     Require(buffer(Buffer(std::uintptr_t{0u}, InputBytes, 0x7fu), "V# with address 0 and format 127") == zero, prefix + "a V# with address 0 and format 127 did not fall back to the zero V#'s registration module");
     Require(buffer(Buffer(reinterpret_cast<std::uintptr_t>(Input.data()) + 2u, 0u, Format32UInt), "misaligned 32_UINT V# with 0 records") == zero, prefix + "a 32_UINT V# with 0 records and a base 2 bytes past a dword did not fall back to the zero V#'s registration module");
-    Require(buffer(Buffer(std::uintptr_t{0u}, InputBytes, Format32UInt, 0xfaau), "32_UINT V# with address 0 and DST_SEL 2 for x") == zero, prefix + "a 32_UINT V# with address 0 and the reserved DST_SEL 2 did not fall back to the zero V#'s registration module");
+    Require(buffer(Buffer(std::uintptr_t{0u}, InputBytes, Format32UInt, 0xfabu), "32_UINT V# with address 0 and DST_SEL 3 for x") == zero, prefix + "a 32_UINT V# with address 0 and the reserved DST_SEL 3 did not fall back to the zero V#'s registration module");
 }
 
 void RegistrationImages(const AgcDriver::VulkanDevice& device, bool nullDescriptor, std::size_t index) {

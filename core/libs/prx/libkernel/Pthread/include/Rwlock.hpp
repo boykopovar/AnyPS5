@@ -7,6 +7,7 @@
 class RwlockOperations {
 public:
     static bool LoadAttribute(const PthreadRwlockattr* attr, PthreadRwlockattr& handle);
+    static bool InitializeSlot(PthreadRwlock* rwlock, const char* funcName);
     static int ReadLockUntil(PthreadRwlock* rwlock, std::uint64_t deadlineNanos);
     static int WriteLockUntil(PthreadRwlock* rwlock, std::uint64_t deadlineNanos);
 };

@@ -395,6 +395,7 @@
  */
 #include "prx/libSceLibreSsl/include/Api.hpp"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <climits>
@@ -413,6 +414,7 @@
 #include "prx/libSceLibreSsl/include/Error.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestWindow.hpp"
 #include "prx/libc/include/HostEntropy.hpp"
 #include "mbedtls/bignum.h"
 #include "mbedtls/ecdh.h"
@@ -1397,9 +1399,24 @@ struct DerBytes {
     std::size_t size = 0;
 };
 
-bool ReadDerElement(const unsigned char*& cursor, const unsigned char* end, unsigned char tag, DerBytes& content) {
+std::vector<unsigned char> ReadGuestBytes(const void* source, std::size_t size, const char* message) {
+    std::vector<unsigned char> bytes;
+    std::array<unsigned char, 4096> chunk;
+    const auto address = reinterpret_cast<std::uintptr_t>(source);
+    for (std::size_t offset = 0; offset < size;) {
+        const std::size_t step = std::min(chunk.size() - (address + offset) % chunk.size(), size - offset);
+        GuestCopyInOrThrow(chunk.data(), reinterpret_cast<const void*>(address + offset), step, message);
+        bytes.insert(bytes.end(), chunk.begin(), chunk.begin() + static_cast<std::ptrdiff_t>(step));
+        offset += step;
+    }
+    return bytes;
+}
+
+constexpr const char* UnreadableSignature = "ECDSA_verify: unreadable signature";
+
+bool ReadDerLength(const unsigned char*& cursor, const unsigned char* end, unsigned char tag, std::size_t& length) {
     if (end - cursor < 2 || cursor[0] != tag) return false;
-    std::size_t length = cursor[1];
+    length = cursor[1];
     cursor += 2;
     if (length & 0x80) {
         const std::size_t count = length & 0x7f;
@@ -1408,6 +1425,16 @@ bool ReadDerElement(const unsigned char*& cursor, const unsigned char* end, unsi
         for (std::size_t i = 0; i < count; ++i) length = (length << 8) | *cursor++;
         if (length < 128) return false;
     }
+    return true;
+}
+
+bool ReadDerElement(const unsigned char*& cursor, const unsigned char* end, unsigned char tag, DerBytes& content) {
+    constexpr std::size_t HeaderSize = 2 + sizeof(int);
+    const std::vector<unsigned char> header = ReadGuestBytes(cursor, std::min(static_cast<std::size_t>(end - cursor), HeaderSize), UnreadableSignature);
+    const unsigned char* local = header.data();
+    std::size_t length = 0;
+    if (!ReadDerLength(local, header.data() + header.size(), tag, length)) return false;
+    cursor += local - header.data();
     if (static_cast<std::size_t>(end - cursor) < length) return false;
     content = {cursor, length};
     cursor += length;
@@ -1415,9 +1442,11 @@ bool ReadDerElement(const unsigned char*& cursor, const unsigned char* end, unsi
 }
 
 bool ReadDerInteger(const unsigned char*& cursor, const unsigned char* end, DerBytes& magnitude) {
-    if (!ReadDerElement(cursor, end, 0x02, magnitude) || magnitude.size == 0 || (magnitude.data[0] & 0x80)) return false;
-    if (magnitude.data[0] == 0) {
-        if (magnitude.size > 1 && !(magnitude.data[1] & 0x80)) return false;
+    if (!ReadDerElement(cursor, end, 0x02, magnitude) || magnitude.size == 0) return false;
+    const std::vector<unsigned char> leading = ReadGuestBytes(magnitude.data, std::min(magnitude.size, std::size_t{2}), UnreadableSignature);
+    if (leading[0] & 0x80) return false;
+    if (leading[0] == 0) {
+        if (leading.size() > 1 && !(leading[1] & 0x80)) return false;
         ++magnitude.data;
         --magnitude.size;
     }
@@ -1426,15 +1455,17 @@ bool ReadDerInteger(const unsigned char*& cursor, const unsigned char* end, DerB
 
 bool DecodeSignature(const unsigned char* signature, int length, DerBytes& r, DerBytes& s) {
     const unsigned char* cursor = signature;
+    const unsigned char* const end = signature + length;
     DerBytes sequence;
-    if (!ReadDerElement(cursor, signature + length, 0x30, sequence) || cursor != signature + length) return false;
+    if (!ReadDerElement(cursor, end, 0x30, sequence) || cursor != end) return false;
     const unsigned char* const sequenceEnd = sequence.data + sequence.size;
     return ReadDerInteger(sequence.data, sequenceEnd, r) && ReadDerInteger(sequence.data, sequenceEnd, s) && sequence.data == sequenceEnd;
 }
 
 bool ReadInRange(const DerBytes& magnitude, const mbedtls_mpi& order, mbedtls_mpi& out) {
     if (magnitude.size > mbedtls_mpi_size(&order)) return false;
-    Check(mbedtls_mpi_read_binary(&out, magnitude.data, magnitude.size), "ECDSA_verify");
+    const std::vector<unsigned char> bytes = ReadGuestBytes(magnitude.data, magnitude.size, UnreadableSignature);
+    Check(mbedtls_mpi_read_binary(&out, bytes.data(), bytes.size()), "ECDSA_verify");
     return mbedtls_mpi_cmp_int(&out, 0) > 0 && mbedtls_mpi_cmp_mpi(&out, &order) < 0;
 }
 
@@ -1442,7 +1473,8 @@ void DigestToInteger(const EcGroup& group, const unsigned char* digest, int leng
     const std::size_t bits = group.group.nbits;
     std::size_t used = static_cast<std::size_t>(length);
     if (8 * used > bits) used = (bits + 7) / 8;
-    Check(mbedtls_mpi_read_binary(&out, digest, used), "ECDSA_verify");
+    const std::vector<unsigned char> bytes = ReadGuestBytes(digest, used, "ECDSA_verify: unreadable digest");
+    Check(mbedtls_mpi_read_binary(&out, bytes.data(), bytes.size()), "ECDSA_verify");
     if (8 * used > bits) Check(mbedtls_mpi_shift_r(&out, 8 * used - bits), "ECDSA_verify");
 }
 
@@ -1450,12 +1482,23 @@ void RequireUsablePublicKey(const EcGroup& group, const EcPoint& point, const ch
     if (AtInfinity(point.point) || mbedtls_ecp_check_pubkey(&group.group, &point.point) != 0) NotImplemented_nid_no_patch(what);
 }
 
-void ReadScalar(const Bignum& scalar, const mbedtls_mpi& order, mbedtls_mpi& out) {
+bool ReadMagnitude(const Bignum* scalar, mbedtls_mpi& out, const char* message, const char* what) {
     static_assert(std::endian::native == std::endian::little);
-    const std::size_t size = scalar.top > 0 ? static_cast<std::size_t>(scalar.top) * sizeof(*scalar.d) : 0;
-    Check(mbedtls_mpi_read_binary_le(&out, reinterpret_cast<const unsigned char*>(scalar.d), size), "EC_POINT_mul");
+    Bignum number{};
+    GuestCopyInOrThrow(&number, scalar, sizeof(number), message);
+    const std::size_t size = number.top > 0 ? static_cast<std::size_t>(number.top) * sizeof(*number.d) : 0;
+    if (size > std::size_t{MBEDTLS_MPI_MAX_LIMBS} * sizeof(mbedtls_mpi_uint)) Check(MBEDTLS_ERR_MPI_ALLOC_FAILED, what);
+    std::vector<unsigned char> bytes = ReadGuestBytes(number.d, size, message);
+    const int result = bytes.empty() ? mbedtls_mpi_lset(&out, 0) : mbedtls_mpi_read_binary_le(&out, bytes.data(), bytes.size());
+    if (!bytes.empty()) mbedtls_platform_zeroize(bytes.data(), bytes.size());
+    Check(result, what);
+    return number.neg != 0;
+}
+
+void ReadScalar(const Bignum* scalar, const mbedtls_mpi& order, mbedtls_mpi& out) {
+    const bool negative = ReadMagnitude(scalar, out, "EC_POINT_mul: unreadable scalar", "EC_POINT_mul");
     Check(mbedtls_mpi_mod_mpi(&out, &out, &order), "EC_POINT_mul");
-    if (scalar.neg && mbedtls_mpi_cmp_int(&out, 0) != 0) Check(mbedtls_mpi_sub_mpi(&out, &order, &out), "EC_POINT_mul");
+    if (negative && mbedtls_mpi_cmp_int(&out, 0) != 0) Check(mbedtls_mpi_sub_mpi(&out, &order, &out), "EC_POINT_mul");
 }
 
 }
@@ -1513,7 +1556,8 @@ std::size_t APS5_VABI EC_POINT_point2oct_nid_postfix(const EcGroup* group, const
                 LibreSslPutError_nid_no_patch(ErrorLibraryEc, 0xfff, EcBufferTooSmall, __FILE__, __LINE__);
                 return 0;
             }
-            buffer[0] = 0;
+            const unsigned char infinity = 0;
+            GuestCopyOutOrThrow(buffer, &infinity, sizeof(infinity), "EC_POINT_point2oct: unwritable buffer");
         }
         return 1;
     }
@@ -1524,19 +1568,21 @@ std::size_t APS5_VABI EC_POINT_point2oct_nid_postfix(const EcGroup* group, const
         LibreSslPutError_nid_no_patch(ErrorLibraryEc, 0xfff, EcBufferTooSmall, __FILE__, __LINE__);
         return 0;
     }
-    const std::vector<unsigned char> uncompressed = EncodeUncompressed(*group, value);
-    buffer[0] = static_cast<unsigned char>(form != PointConversionUncompressed && (uncompressed.back() & 1) ? form + 1 : form);
-    std::memcpy(buffer + 1, uncompressed.data() + 1, size - 1);
+    std::vector<unsigned char> encoded = EncodeUncompressed(*group, value);
+    encoded[0] = static_cast<unsigned char>(form != PointConversionUncompressed && (encoded.back() & 1) ? form + 1 : form);
+    GuestCopyOutOrThrow(buffer, encoded.data(), size, "EC_POINT_point2oct: unwritable buffer");
     return size;
 }
 
-int APS5_VABI EC_POINT_oct2point_nid_postfix(const EcGroup* group, EcPoint* point, const unsigned char* buffer, std::size_t length, void*) {
+int APS5_VABI EC_POINT_oct2point_nid_postfix(const EcGroup* group, EcPoint* point, const unsigned char* source, std::size_t length, void*) {
     if (group == nullptr || point == nullptr) APS5_INVALID_ARG_EX;
     RequireSameCurve(*group, point->curve, "EC_POINT_oct2point: a point of another curve");
     if (length == 0) return RejectPoint(EcBufferTooSmall);
-    if (buffer == nullptr) APS5_INVALID_ARG_EX;
-    const int yBit = buffer[0] & 1;
-    const int form = buffer[0] & ~1;
+    if (source == nullptr) APS5_INVALID_ARG_EX;
+    unsigned char first = 0;
+    GuestCopyInOrThrow(&first, source, sizeof(first), "EC_POINT_oct2point: unreadable buffer");
+    const int yBit = first & 1;
+    const int form = first & ~1;
     if (form != 0 && form != PointConversionCompressed && form != PointConversionUncompressed && form != PointConversionHybrid) return RejectPoint(EcInvalidEncoding);
     if ((form == 0 || form == PointConversionUncompressed) && yBit) return RejectPoint(EcInvalidEncoding);
     if (form == 0) {
@@ -1546,15 +1592,18 @@ int APS5_VABI EC_POINT_oct2point_nid_postfix(const EcGroup* group, EcPoint* poin
     }
     const std::size_t fieldSize = FieldSize(*group);
     if (length != (form == PointConversionCompressed ? 1 + fieldSize : 1 + 2 * fieldSize)) return RejectPoint(EcInvalidEncoding);
+    std::vector<unsigned char> encoded(length);
+    GuestCopyInOrThrow(encoded.data(), source, encoded.size(), "EC_POINT_oct2point: unreadable buffer");
+    encoded[0] = first;
     const mbedtls_ecp_group& curve = group->group;
     Mpi coordinate;
-    Check(mbedtls_mpi_read_binary(&coordinate.value, buffer + 1, fieldSize), __func__);
+    Check(mbedtls_mpi_read_binary(&coordinate.value, encoded.data() + 1, fieldSize), __func__);
     if (mbedtls_mpi_cmp_mpi(&coordinate.value, &curve.P) >= 0) return RejectPoint(EcInvalidEncoding);
     if (form == PointConversionCompressed) {
         ERR_clear_error_nid_postfix();
         Point decoded;
         if (group->curve.serial == 0 && mbedtls_mpi_get_bit(&curve.P, 1) != 0) {
-            Check(mbedtls_ecp_point_read_binary(&curve, &decoded.value, buffer, length), __func__);
+            Check(mbedtls_ecp_point_read_binary(&curve, &decoded.value, encoded.data(), encoded.size()), __func__);
         } else {
             Mpi rhs;
             Mpi y;
@@ -1611,12 +1660,11 @@ int APS5_VABI EC_POINT_oct2point_nid_postfix(const EcGroup* group, EcPoint* poin
         Check(mbedtls_ecp_copy(&point->point, &decoded.value), __func__);
         return 1;
     }
-    Check(mbedtls_mpi_read_binary(&coordinate.value, buffer + 1 + fieldSize, fieldSize), __func__);
+    Check(mbedtls_mpi_read_binary(&coordinate.value, encoded.data() + 1 + fieldSize, fieldSize), __func__);
     if (mbedtls_mpi_cmp_mpi(&coordinate.value, &curve.P) >= 0) return RejectPoint(EcInvalidEncoding);
-    if (form == PointConversionHybrid && yBit != (buffer[length - 1] & 1)) return RejectPoint(EcInvalidEncoding);
-    std::vector<unsigned char> uncompressed(buffer, buffer + length);
-    uncompressed[0] = PointConversionUncompressed;
-    Check(mbedtls_ecp_point_read_binary(&curve, &point->point, uncompressed.data(), uncompressed.size()), __func__);
+    if (form == PointConversionHybrid && yBit != (encoded.back() & 1)) return RejectPoint(EcInvalidEncoding);
+    encoded[0] = PointConversionUncompressed;
+    Check(mbedtls_ecp_point_read_binary(&curve, &point->point, encoded.data(), encoded.size()), __func__);
     return mbedtls_ecp_check_pubkey(&curve, &point->point) == 0 ? 1 : RejectPoint(EcPointIsNotOnCurve);
 }
 
@@ -1627,7 +1675,7 @@ int APS5_VABI EC_POINT_mul_nid_postfix(const EcGroup* group, EcPoint* result, co
     mbedtls_ecp_group& curve = local.group;
     Mpi generatorFactor;
     Mpi pointFactor;
-    if (generatorScalar != nullptr) ReadScalar(*generatorScalar, curve.N, generatorFactor.value);
+    if (generatorScalar != nullptr) ReadScalar(generatorScalar, curve.N, generatorFactor.value);
     if (point != nullptr && pointScalar != nullptr) {
         RequireSameCurve(*group, point->curve, "EC_POINT_mul: a point of another curve");
         if (!AtInfinity(point->point)) {
@@ -1636,7 +1684,7 @@ int APS5_VABI EC_POINT_mul_nid_postfix(const EcGroup* group, EcPoint* result, co
             Check(mbedtls_mpi_copy(&cardinality.value, &curve.N), __func__);
             if (mbedtls_mpi_cmp_int(&local.cofactor, 1) > 0)
                 Check(mbedtls_mpi_mul_mpi(&cardinality.value, &cardinality.value, &local.cofactor), __func__);
-            ReadScalar(*pointScalar, cardinality.value, pointFactor.value);
+            ReadScalar(pointScalar, cardinality.value, pointFactor.value);
         }
     }
     const bool withGenerator = mbedtls_mpi_cmp_int(&generatorFactor.value, 0) != 0;
@@ -1709,14 +1757,11 @@ int APS5_VABI EC_KEY_set_private_key_nid_postfix(EcKey* key, const Bignum* priva
         key->privateKey = nullptr;
         return 0;
     }
-    static_assert(std::endian::native == std::endian::little);
     std::unique_ptr<EcPrivateKey> replacement = key->group
         ? std::make_unique<EcPrivateKey>(key->group->curve)
         : std::make_unique<EcPrivateKey>();
-    const std::size_t size = privateKey->top > 0 ? static_cast<std::size_t>(privateKey->top) * sizeof(*privateKey->d) : 0;
-    if (size == 0) Check(mbedtls_mpi_lset(&replacement->value, 0), __func__);
-    else Check(mbedtls_mpi_read_binary_le(&replacement->value, reinterpret_cast<const unsigned char*>(privateKey->d), size), __func__);
-    if (privateKey->neg && mbedtls_mpi_cmp_int(&replacement->value, 0) != 0)
+    const bool negative = ReadMagnitude(privateKey, replacement->value, "EC_KEY_set_private_key: unreadable private key", __func__);
+    if (negative && mbedtls_mpi_cmp_int(&replacement->value, 0) != 0)
         replacement->value.MBEDTLS_PRIVATE(s) = -1;
     delete key->privateKey;
     key->privateKey = replacement.release();
@@ -1829,15 +1874,8 @@ bool EcdsaSignNumbers_nid_no_patch(const unsigned char* digest, int digestLength
         return false;
     }
     if (digestLength < 0 || (digest == nullptr && digestLength > 0)) throw std::invalid_argument(std::string(function) + ": invalid argument");
-    std::vector<unsigned char> message;
-    unsigned char chunk[4096];
-    const auto address = reinterpret_cast<std::uintptr_t>(digest);
-    for (std::size_t offset = 0, total = static_cast<std::size_t>(digestLength); offset < total;) {
-        const std::size_t step = std::min(sizeof(chunk) - (address + offset) % sizeof(chunk), total - offset);
-        if (!GuestCopyIn_nid_no_patch(chunk, reinterpret_cast<const void*>(address + offset), step)) throw std::invalid_argument(std::string(function) + ": unreadable digest");
-        message.insert(message.end(), chunk, chunk + step);
-        offset += step;
-    }
+    const std::vector<unsigned char> message =
+        ReadGuestBytes(digest, static_cast<std::size_t>(digestLength), (std::string(function) + ": unreadable digest").c_str());
     Check(GroupEcdsaSign(&key->group->group, r, s, &key->privateKey->value, message.data(), message.size(), HostRandom, nullptr), function);
     return true;
 }
@@ -1948,8 +1986,13 @@ int APS5_VABI ECDH_compute_key_nid_postfix(void* out, std::size_t outLength, con
         return static_cast<int>(outLength);
     }
     if (out == nullptr) APS5_INVALID_ARG_EX;
-    std::memset(static_cast<unsigned char*>(out) + size, 0, outLength - size);
-    std::memcpy(out, secret.data(), size);
+    const std::array<unsigned char, 4096> zeros{};
+    for (std::size_t offset = size; offset < outLength;) {
+        const std::size_t step = std::min(zeros.size(), outLength - offset);
+        GuestCopyOutOrThrow(static_cast<unsigned char*>(out) + offset, zeros.data(), step, "ECDH_compute_key: unwritable output buffer");
+        offset += step;
+    }
+    GuestCopyOutOrThrow(out, secret.data(), size, "ECDH_compute_key: unwritable output buffer");
     return static_cast<int>(size);
 }
 

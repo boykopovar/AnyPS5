@@ -681,6 +681,39 @@ void ParameterReplacements() {
     Require(recreated.Query().attachedData == 3040, "new backend context recovers supported metadata");
 }
 
+void SequenceParameterReplacement() {
+    Decoder decoder(1);
+    const auto decode = [&](std::span<const std::uint8_t> bytes, std::uint64_t tag) {
+        decoder.Decode({bytes.begin(), bytes.end()}, tag);
+        if (!decoder.output.isValid) Require(sceVideodec2Flush_nid_postfix(decoder.handle, &decoder.frame, &decoder.output) == 0, "sequence boundary flush");
+        Require(decoder.output.isValid, "sequence boundary picture");
+        return decoder.Query();
+    };
+    const auto first = decode(HevcMetadataFixture::Rich, 10);
+    Require(first.idr && !first.defaultDisplayWindow, "first sequence has no display window");
+    const auto previous = decoder.output;
+    std::vector<std::uint8_t> storage;
+    const auto buffer = HevcFixture::AlignedFrameStorage(storage, decoder.buffer.size(), decoder.memory.frameBufferAlignment);
+    decoder.frame.frameBuffer = buffer.data();
+    const auto second = decode(HevcMetadataFixture::Windowed, 20);
+    Require(second.idr && second.defaultDisplayWindow && second.displayTop == 4 && second.ptsData == 1020, "IDR selects replacement SPS");
+    Videodec2Hevc::PictureInfo old{sizeof(old)};
+    Require(sceVideodec2GetHevcPictureInfo_nid_postfix(&previous, &old) == 0 && old.isValid && !old.defaultDisplayWindow && old.ptsData == 1010, "replacement changed the prior picture");
+    Require(!decode(HevcMetadataFixture::Rich, 30).defaultDisplayWindow, "next sequence restores original SPS");
+
+    Videodec2Hevc::State state;
+    Require(Videodec2Hevc::Parse_nid_no_patch(state, HevcMetadataFixture::Rich).unsupported.empty(), "initial SPS");
+    const std::array<std::uint8_t, 6> trail{0, 0, 1, 0x02, 1, 0xc0};
+    Require(Videodec2Hevc::Parse_nid_no_patch(state, trail).unsupported.empty(), "same SPS within sequence");
+    const auto& windowed = HevcMetadataFixture::Windowed;
+    const std::array<std::uint8_t, 3> startCode{0, 0, 1};
+    const auto slice = std::find_end(windowed.begin(), windowed.end(), startCode.begin(), startCode.end());
+    Require(slice != windowed.end(), "windowed fixture slice");
+    Videodec2Hevc::Parse_nid_no_patch(state, std::span(windowed.begin(), slice));
+    Require(!Videodec2Hevc::Parse_nid_no_patch(state, trail).unsupported.empty(), "SPS change inside a sequence");
+    Require(Videodec2Hevc::Parse_nid_no_patch(state, windowed).unsupported.empty(), "IDR starts a new sequence");
+}
+
 void ExtendedMetadata() {
     for (const bool interlaced : {false, true}) {
         const auto bytes = interlaced ? std::span<const std::uint8_t>(HevcMetadataFixture::Interlaced) : std::span<const std::uint8_t>(HevcMetadataFixture::Rich);
@@ -1116,6 +1149,7 @@ int main(int argc, char** argv) {
     Single(HevcFixture::HevcCroppedStream, 0, 2, false);
     UnsupportedPicture();
     ParameterReplacements();
+    SequenceParameterReplacement();
     ExtendedMetadata();
     CabacPadding();
     PictureTimingAssociation();

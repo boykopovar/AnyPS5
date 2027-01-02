@@ -32,9 +32,20 @@ class RunTests(unittest.TestCase):
     def test_command_carries_the_affinity_and_the_filter(self):
         stdout = MARKER + "\nmutex_mixed wall_ns=1 cpu_0=2\n"
         with mock.patch.object(bench.subprocess, "run", return_value=completed(stdout)) as run:
-            bench.run(Path("bench.exe"), "0-3", 4, "mutex")
+            bench.run(Path("bench.exe"), "0xf", 4, "mutex")
         self.assertEqual(run.call_args.args[0],
-                         ["bench.exe", "--bench", "--scale=4", "--affinity=0-3", "--filter=mutex"])
+                         ["bench.exe", "--bench", "--scale=4", "--affinity=0xf", "--filter=mutex"])
+
+    def test_repeated_scenario_or_metric_names_are_rejected_with_the_line(self):
+        cases = (
+            (MARKER + "\nmutex_mixed wall_ns=1\nmutex_mixed wall_ns=2\n", "duplicate benchmark scenario 'mutex_mixed' on line 3"),
+            (MARKER + "\nmutex_mixed wall_ns=1 wall_ns=2\n", "duplicate metric 'wall_ns' in 'mutex_mixed' on line 2"),
+        )
+        for stdout, message in cases:
+            with self.subTest(message=message), \
+                    mock.patch.object(bench.subprocess, "run", return_value=completed(stdout)):
+                with self.assertRaisesRegex(ValueError, message):
+                    bench.run(Path("bench.exe"), "", 1, "")
 
     def test_a_non_zero_exit_is_reported_with_both_streams(self):
         stdout = MARKER + "\nmutex_mixed wall_ns=1000 cpu_0=900\n"
@@ -148,6 +159,20 @@ class MainTests(unittest.TestCase):
             metrics["late_us_p50"] = late
         return {name: metrics}
 
+    def test_summary_shows_usable_pairs_beside_each_ratio(self):
+        samples = [self.rows(100.0, 90.0), self.rows(100.0, 90.0),
+                   self.rows(0.0, 90.0), self.rows(0.0, 90.0)]
+        samples = [samples[0], self.rows(120.0, 90.0), samples[2], self.rows(0.0, 90.0)]
+        lines = self.run_main(samples)
+        header = next(line for line in lines if line.startswith("scenario"))
+        row = next(line for line in lines if "wall_ns" in line)
+        self.assertTrue(header.endswith("pairs change/base"))
+        self.assertIn(" 1/2 ", row)
+        self.assertTrue(row.endswith("1.200"))
+        full = self.run_main([self.rows(100.0, 90.0), self.rows(110.0, 90.0),
+                              self.rows(100.0, 90.0), self.rows(110.0, 90.0)])
+        self.assertIn(" 2/2 ", next(line for line in full if "wall_ns" in line))
+
     def test_the_two_builds_alternate_which_one_runs_first(self):
         order = []
 
@@ -161,6 +186,26 @@ class MainTests(unittest.TestCase):
                 contextlib.redirect_stderr(io.StringIO()):
             bench.main()
         self.assertEqual(order, ["base.exe", "change.exe", "change.exe", "base.exe"])
+
+    def test_invalid_affinity_masks_do_not_launch_the_benchmark(self):
+        for mask in ("", "0", "-1", "2-5", "3,4", "0x10z", "078", "1_0", "18446744073709551616"):
+            with self.subTest(mask=mask), mock.patch.object(bench, "run", side_effect=RuntimeError("launched")) as run, \
+                    mock.patch.object(sys, "argv", self.argv([None, None], [f"--affinity={mask}"])), \
+                    contextlib.redirect_stderr(io.StringIO()) as error:
+                with self.assertRaises(SystemExit) as raised:
+                    bench.main()
+                run.assert_not_called()
+                self.assertEqual(raised.exception.code, 2)
+                self.assertIn("--affinity", error.getvalue())
+                self.assertIn("mask", error.getvalue())
+
+    def test_affinity_masks_reach_both_builds_unchanged(self):
+        for mask in ("60", "074", "0x3c", "+60", "0XFFFFFFFFFFFFFFFF"):
+            with self.subTest(mask=mask), mock.patch.object(bench, "run", return_value=self.rows(1, 2)) as run, \
+                    mock.patch.object(sys, "argv", self.argv([None, None], ["--affinity", mask])), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                bench.main()
+                self.assertEqual([call.args[1] for call in run.call_args_list], [mask, mask])
 
     def test_a_zero_run_count_is_refused(self):
         error = io.StringIO()
@@ -177,7 +222,8 @@ class MainTests(unittest.TestCase):
                                self.rows(100.0, 10.0), self.rows(200.0, 10.0),
                                self.rows(1000.0, 10.0), self.rows(2000.0, 10.0)])
         row = [line for line in lines if line.startswith("mutex_mixed") and "wall_ns" in line][0]
-        self.assertEqual([float(field) for field in row.split()[2:]], [200.0, 450.0, 300.0, 633.3, 2.0])
+        fields = [field for field in row.split()[2:] if "/" not in field]
+        self.assertEqual([float(field) for field in fields], [200.0, 450.0, 300.0, 633.3, 2.0])
 
     def test_a_metric_the_build_does_not_report_is_omitted(self):
         lines = self.run_main([self.rows(100.0, 90.0), self.rows(100.0, 90.0)])
@@ -200,7 +246,7 @@ class MainTests(unittest.TestCase):
     def test_the_header_names_every_column(self):
         lines = self.run_main([self.rows(100.0, 90.0), self.rows(100.0, 90.0)])
         self.assertEqual(lines[0].split(),
-                         ["scenario", "metric", "base", "spread%", "change", "spread%", "change/base"])
+                         ["scenario", "metric", "base", "spread%", "change", "spread%", "pairs", "change/base"])
 
     def test_a_failing_arm_exits_with_code_two(self):
         code, error = self.exit_main([self.rows(100.0, 90.0), RuntimeError("no marker")])

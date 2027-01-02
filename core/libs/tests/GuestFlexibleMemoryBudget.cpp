@@ -25,6 +25,14 @@ static void Require(bool condition, std::source_location location = std::source_
     }
 }
 
+template <typename Fn>
+static void RequireGuestFault(Fn&& operation, std::source_location location = std::source_location::current()) {
+    bool faulted = false;
+    try { operation(); }
+    catch (const GuestFaultError&) { faulted = true; }
+    Require(faulted, location);
+}
+
 static void CheckPosixRelease(std::size_t before) {
     constexpr std::size_t page = PS5_PAGE_SIZE;
     const auto checkBudget = [&](const char* stage, std::size_t expected) {
@@ -67,18 +75,20 @@ static void CheckPosixRelease(std::size_t before) {
 int main(int argc, char** argv) {
     Require(argc == 2);
     const std::string_view mode = argv[1];
-    Require(sceKernelConfiguredFlexibleMemorySize(nullptr) == SCE_KERNEL_ERROR_EINVAL);
-    Require(sceKernelAvailableFlexibleMemorySize(nullptr) == SCE_KERNEL_ERROR_EINVAL);
+    RequireGuestFault([] { sceKernelConfiguredFlexibleMemorySize(nullptr); });
+    RequireGuestFault([] { sceKernelAvailableFlexibleMemorySize(nullptr); });
     std::size_t configured = 0;
     if (mode == "invalid") {
         bool rejected = false;
         try { sceKernelConfiguredFlexibleMemorySize(&configured); }
+        catch (const GuestFaultError&) { Require(false); }
         catch (const std::runtime_error&) { rejected = true; }
         Require(rejected && configured == 0);
         return 0;
     }
     const std::size_t expected = (mode == "declared" ? 800u : mode == "limited" ? 16u : 448u) * 1024u * 1024u;
     Require(sceKernelConfiguredFlexibleMemorySize(&configured) == 0 && configured == expected);
+    RequireGuestFault([] { sceKernelConfiguredFlexibleMemorySize(reinterpret_cast<std::size_t*>(std::uintptr_t{0x1})); });
     const std::size_t direct = sceKernelGetDirectMemorySize();
     Require(direct == (std::getenv("APS5_DIRECT_MEMORY_FROM_FLEXIBLE") != nullptr ? GAME_MEMORY_SIZE - configured : DIRECT_MEMORY_SIZE));
     std::int64_t physical = -7;
