@@ -519,6 +519,33 @@ void ControllerHotkeysAfterModal(PadInput& padInput, DisplayWindow& window, int 
     button(SDL_CONTROLLER_BUTTON_RIGHTSHOULDER, true);
     checkMapping(Circle);
     button(SDL_CONTROLLER_BUTTON_RIGHTSHOULDER, false);
+
+    const auto expectFace = [&](std::uint32_t expected, std::source_location where = std::source_location::current()) {
+        padInput.Update(window);
+        Require((Pad::ReadState(0).buttons & (Cross | Circle | Square)) == expected, where);
+    };
+    for (bool capture : {false, true}) {
+        writeConfig("Circle");
+        reloadMapping();
+        button(SDL_CONTROLLER_BUTTON_A, true);
+        expectFace(Circle);
+        if (capture) {
+            Require(ModalDialogOpen_nid_postfix(request));
+            expectFace(0);
+            ModalDialogClose_nid_postfix();
+            expectFace(0);
+        }
+        writeConfig("Square");
+        reloadMapping();
+        expectFace(capture ? 0 : Square);
+        button(SDL_CONTROLLER_BUTTON_X, true);
+        expectFace(Square);
+        button(SDL_CONTROLLER_BUTTON_X, false);
+        expectFace(capture ? 0 : Square);
+        button(SDL_CONTROLLER_BUTTON_A, false);
+        expectFace(0);
+        checkMapping(Square);
+    }
     ModalDialogReset_nid_postfix();
     ModalDialogSetPresenter_nid_postfix(false);
 

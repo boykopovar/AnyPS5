@@ -45,6 +45,8 @@ private:
         SDL_JoystickID instanceId = -1;
         PadInputState state{};
         std::array<bool, SDL_CONTROLLER_BUTTON_MAX> hostButtons{};
+        std::array<bool, SDL_CONTROLLER_BUTTON_MAX> heldHostButtons{};
+        std::uint32_t remappedHeldButtons = 0;
         std::array<Sint16, SDL_CONTROLLER_AXIS_MAX> hostAxes{};
         std::array<std::uint32_t, HostOutputs> readTogether{};
         std::uint32_t outputSequence = 0;
