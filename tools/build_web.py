@@ -36,25 +36,33 @@ def release_web_files(revision):
         raise ValueError(f"Cannot resolve release revision: {revision}")
     try:
         tree = ast.parse(result.stdout)
+        definitions = []
         for node in tree.body:
-            value = None
             if isinstance(node, ast.Assign):
-                for target in node.targets:
-                    if isinstance(target, ast.Name) and target.id == "WEB_FILES":
-                        value = ast.literal_eval(node.value)
-                        break
-            elif isinstance(node, ast.AnnAssign):
-                if isinstance(node.target, ast.Name) and node.target.id == "WEB_FILES" and node.value is not None:
-                    value = ast.literal_eval(node.value)
-            if value is not None:
-                if (isinstance(value, (tuple, list)) and value
-                        and all(isinstance(item, str) and item and "\\" not in item
-                                and not item.startswith("/")
-                                and not any(part in ("..", ".", "") for part in item.split("/"))
-                                for item in value)
-                        and len(value) == len(set(value))):
-                    return set(value)
-                raise ValueError(f"Invalid web release definition in revision: {revision}")
+                targets = node.targets
+            elif isinstance(node, (ast.AnnAssign, ast.AugAssign)):
+                targets = [node.target]
+            else:
+                continue
+            if any(isinstance(target, ast.Name) and target.id == "WEB_FILES" for target in targets):
+                definitions.append(node)
+        if len(definitions) != 1:
+            raise ValueError(f"Invalid web release definition in revision: {revision}")
+        definition = definitions[0]
+        if isinstance(definition, ast.Assign) and len(definition.targets) == 1 and isinstance(definition.targets[0], ast.Name):
+            value = ast.literal_eval(definition.value)
+        elif isinstance(definition, ast.AnnAssign) and isinstance(definition.target, ast.Name) and definition.value is not None:
+            value = ast.literal_eval(definition.value)
+        else:
+            raise ValueError(f"Invalid web release definition in revision: {revision}")
+        if (isinstance(value, (tuple, list)) and value
+                and all(isinstance(item, str) and item and "\\" not in item
+                        and not item.startswith("/")
+                        and not any(part in ("..", ".", "") for part in item.split("/"))
+                        for item in value)
+                and len(value) == len(set(value))):
+            return set(value)
+        raise ValueError(f"Invalid web release definition in revision: {revision}")
     except (ValueError, SyntaxError, TypeError) as error:
         raise ValueError(f"Invalid web release definition in revision: {revision}") from error
     raise ValueError(f"Invalid web release definition in revision: {revision}")
