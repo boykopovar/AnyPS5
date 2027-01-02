@@ -1279,7 +1279,7 @@ std::optional<std::set<std::uint32_t>> Values(const IrProgram& program, const Ir
 
 }
 
-StencilExportMode SelectStencilExportMode(const IrProgram& program, std::span<const std::uint32_t> capabilities, bool operationValue, bool earlyTests, bool ordered) {
+StencilExportMode SelectStencilExportMode(const IrProgram& program, std::span<const std::uint32_t> capabilities, bool operationValue, bool earlyTests, bool ordered, bool automaticPrimitiveId) {
     const bool exports = program.Resources().stage == IrShaderStage::Pixel && std::ranges::any_of(program.Info().outputs, [](const StageOutput& output) { return output.kind == StageOutputKind::StencilRef; });
     if (!exports) return StencilExportMode::None;
     if (std::ranges::find(capabilities, static_cast<std::uint32_t>(spv::CapabilityStencilExportEXT)) != capabilities.end()) return StencilExportMode::Native;
@@ -1287,7 +1287,7 @@ StencilExportMode SelectStencilExportMode(const IrProgram& program, std::span<co
     if (values.empty() && !operationValue) throw std::runtime_error("stencil reference export emulation found no stencil export");
     if (!StencilReferenceDefinedForKeptInvocations(program)) throw std::runtime_error("stencil reference export emulation requires a stencil export on every kept path");
     if (earlyTests || ordered) throw std::runtime_error("stencil reference export emulation requires a replay-safe pixel shader with late tests");
-    if (!values.empty() && StencilReplaySafe(program, StencilReplayLanesFixed(capabilities))) return StencilExportMode::Replay;
+    if (!values.empty() && StencilReplaySafe(program, StencilReplayLanesFixed(capabilities), automaticPrimitiveId)) return StencilExportMode::Replay;
     if (!operationValue) throw std::runtime_error("stencil reference export emulation requires a replay-safe pixel shader with late tests");
     if (std::ranges::any_of(program.Info().outputs, [](const StageOutput& output) { return output.kind == StageOutputKind::Mrt && output.location == StencilAttachmentLocation; })) throw std::runtime_error("stencil operation value attachment export requires unused color output location 7");
     return StencilExportMode::Attachment;
@@ -1451,14 +1451,22 @@ bool StencilReplayLanesFixed(std::span<const std::uint32_t> capabilities) {
     return has(spv::CapabilityPhysicalStorageBufferAddresses) && has(spv::CapabilityInt64);
 }
 
-bool StencilReplayNeedsStore(const IrProgram& program, std::span<const std::uint32_t> capabilities) {
-    return StencilReplayLanesFixed(capabilities) && !StencilReplaySafe(program, false);
+bool StencilReplayNeedsStore(const IrProgram& program, std::span<const std::uint32_t> capabilities, bool automaticPrimitiveId) {
+    return StencilReplayLanesFixed(capabilities) && !StencilReplaySafe(program, false, automaticPrimitiveId);
 }
 
-bool StencilReplaySafe(const IrProgram& program, bool lanesFixed) {
+bool StencilReplaySafe(const IrProgram& program, bool lanesFixed, bool automaticPrimitiveId) {
     if (program.Info().sharedMemoryBytes != 0u || program.Info().bdaWrites || (program.Info().usesFaultBuffer && program.Resources().guardedSrtSlots.empty())) return false;
     if (program.Info().usesFaultBuffer && !FaultControlFlowAcyclic(program)) return false;
-    for (const auto& input : program.Info().inputs) if (input.kind == StageInputKind::PrimitiveId) return false;
+    if (!automaticPrimitiveId) {
+        for (const auto& input : program.Info().inputs) if (input.kind == StageInputKind::PrimitiveId) return false;
+    } else {
+        for (const auto& block : program.Blocks()) {
+            for (const auto* instruction : block->Instructions()) {
+                if (instruction->Opcode() == IrOpcode::GetBuiltin && instruction->ArgumentCount() == 2u && Immediate(instruction->Argument(0), static_cast<std::uint32_t>(StageInputKind::PrimitiveId))) return false;
+            }
+        }
+    }
     bool masks = false;
     WaveUniformValues uniform(program);
     for (const auto& info : program.Metadata().blockInfo) {

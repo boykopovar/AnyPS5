@@ -285,6 +285,7 @@ std::uint64_t TargetMemoEvents(TargetMemoEvent event);
 const char* TargetMemoEventName(TargetMemoEvent event);
 std::uint64_t TargetMemoBuildsForTest();
 std::uint64_t TargetMemoHitNanosecondsForTest(const Context& context, const State& state, std::size_t repeats, std::size_t& hits);
+void PatchObjectPrimitiveIdPush(std::array<std::byte, PipelinePushConstantBytes>& block, const State& state, std::span<const CompiledShader> shaders, std::optional<std::uint32_t> value = std::nullopt);
 
 }
 

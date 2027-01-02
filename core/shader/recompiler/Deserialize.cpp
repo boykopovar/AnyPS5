@@ -233,7 +233,7 @@ int main(int argc, char** argv) {
         std::cout << "ShaderInfoCollector::Collect OK\n";
 
         BindingAllocator bindingAllocator;
-        const auto bindings = bindingAllocator.Allocate(program, request.layout, request.target.registrationModules, false, true, request.context.pixel && request.context.pixel->RuntimeQuadPixelMask());
+        const auto bindings = bindingAllocator.Allocate(program, request.layout, request.target.registrationModules, false, true, request.context.pixel && request.context.pixel->RuntimeQuadPixelMask(), true, false, request.context.pixel && request.context.pixel->objectPrimitiveId);
 
         std::cout << "BindingAllocator::Allocate OK, bindings=" << bindings.bindings.size() << "\n";
         std::cout << "ALL STAGES OK\n";

@@ -1700,6 +1700,8 @@ bool DepthResummarizeDrawsNothing(const QueueState& queue) {
     if (control == cx.end() || control->second != 0x10u || depthControl == cx.end() || zInfo == cx.end() || stencilInfo == cx.end() || targetMask == cx.end() || shaderMask == cx.end()) return false;
     const auto depth = depthControl->second;
     const auto format = zInfo->second & 3u;
+    std::uint32_t objectOutput = 0;
+    if (ObjectPrimitiveIdTarget(cx, objectOutput)) return false;
     return (depth & 2u) != 0 && (depth & 0xc000000cu) == 0 && depthPassThrough(depth) && (format == 1u || format == 3u) && (stencilInfo->second & 1u) == 0 && ColorWriteMask(cx) == 0 && PixelProgramSkipped(queue);
 }
 
@@ -2130,6 +2132,13 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
     zero(cx, 0x293, ScanControlMask, "primitive discard or out-of-order rasterization");
     result.perSampleShading = result.samples > 1 && (read(cx, 0x293) & PixelShaderIteratesSamples) != 0;
     requireSampleCoverage(queue, result);
+    result.objectPrimitiveId = ObjectPrimitiveIdTarget(cx, result.objectPrimitiveIdOutput);
+    if (result.objectPrimitiveId) {
+        Require(!result.stages.mesh.has_value() && result.stages.path != ShaderPath::Geometry && result.stages.path != ShaderPath::TessellationGeometry, "object and primitive ID output does not support geometry shaders or mesh shaders");
+        Require(!result.quadList, "object and primitive ID output does not support quad lists");
+        const auto objectId = find(queue.userConfig, 0x248, RegisterBank::UserConfig);
+        result.objectId = objectId == queue.userConfig.end() ? 0u : objectId->second;
+    }
     if (depthKeepsSampleZero && result.samples > 1) {
         Require(rasterizesSampleZeroOnly(cx, result), "the depth target's sample count differs from the rasterizer's");
         rasterizeLeadingSamples(result, 1);
@@ -2141,7 +2150,7 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
         rasterizeLeadingSamples(result, storedFragments);
     }
     if (result.depth && result.depth->samples > 1 && result.depth->samples < result.samples && (read(cx, 0x292) & 1u) != 0) {
-        if (ColorExportCount(cx, ColorWriteMask(cx), ColorExportSlots(read(cx, 0x8f)).Span()) != 0) {
+        if (ColorExportCount(cx, ColorWriteMask(cx), ColorExportSlots(read(cx, 0x8f)).Span()) != 0 || result.objectPrimitiveId) {
             requireAnchoredDepthSamples(queue, result);
             result.depthAnchorSamples = result.depth->samples;
             result.depthAnchorMap = anchorMapOf(result, result.depth->samples);
@@ -2196,8 +2205,8 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
     const auto exportFormat = exportFormatEntry == cx.end() ? 0u : exportFormatEntry->second;
     const auto exportStorage = ColorExportSlots(shaderMask);
     const auto exportSlots = exportStorage.Span();
-    const auto exportCount = ColorExportCount(cx, targetMask, exportSlots);
-    result.hasColorTarget = exportCount != 0;
+    auto exportCount = ColorExportCount(cx, targetMask, exportSlots);
+    result.hasColorTarget = exportCount != 0 || result.objectPrimitiveId;
     APS5_LOG_OUT_DEBUG("hasColorTarget=%u exports=%u", result.hasColorTarget ? 1u : 0u, exportCount);
 
     // CB_COLOR_CONTROL mode 0 disables color writes, which only matters when a target is written.
@@ -2213,24 +2222,8 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
     } else {
         if (positionFormat != 4u) Require(false, "position export format " + std::to_string(positionFormat) + " is unsupported");
     }
-    for (std::uint32_t index = 0; index < exportCount; ++index) {
-        const auto slot = exportSlots[index];
-        if (((targetMask >> (4u * slot)) & 0xfu) == 0) continue;
-        // Export formats only matter for the targets the draw writes.
-        const auto slotExport = (exportFormat >> (4u * index)) & 0xfu;
-        if (slotExport == 0) continue;
-        if (slotExport > 9) throw std::runtime_error("AGC graphics: color export format " + std::to_string(slotExport) + " is unsupported");
-        auto color = DecodeColorBuffer(cx, slot);
+    const auto addColor = [&](ColorTarget color, std::uint32_t slot) {
         Require(storedFragments != 0 || scannedSamples == 1 || ShaderRecompiler::GcnGuestShaders() || storedFragmentsOf(cx, slot).stored == 0, "a color target's sample count differs from the rasterizer's");
-        if (slotExport == 8 && !NarrowSintFormat(color.format)) throw std::runtime_error("AGC graphics: color export format 8 (SINT16_ABGR) into a target that is not an 8- or 16-bit signed integer is unsupported");
-        if (slotExport == 7 && ((read(cx, 0x31c + slot * 0xfu) >> 8u) & 7u) != 4u) {
-            const auto alias = Uint16ExportAlias(color.format);
-            if (alias == VK_FORMAT_UNDEFINED) throw std::runtime_error("AGC graphics: color export format 7 (UINT16_ABGR) into a target that is not unsigned integer is unsupported");
-            color.format = alias;
-        }
-        color.exportIndex = index;
-        color.uintExport = slotExport == 7;
-        if (color.uintExport && color.packing == ShaderRecompiler::ColorExportPacking::Uint) color.packing = ShaderRecompiler::ColorExportPacking::None;
         if (color.samples == 1 && result.samples > 1 && result.colors.empty() && !result.depth && (read(cx, 0x292) & 1u) == 0) {
             const auto coverageInput = read(cx, 0x1b3) & read(cx, 0x1b4) & ShaderRecompiler::PixelInputBit(ShaderRecompiler::PixelInput::SampleCoverage);
             Require(coverageInput == 0 && (read(cx, 0x203) & 0x100u) == 0, "a one-sample color target under a multisampled rasterizer without MSAA_ENABLE is unsupported with a coverage input or a sample-mask export");
@@ -2261,6 +2254,36 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
             result.renderExtent = {std::min(result.renderExtent.width, color.extent.width), std::min(result.renderExtent.height, color.extent.height)};
         }
         result.colors.push_back(color);
+    };
+    for (std::uint32_t index = 0; index < exportCount; ++index) {
+        const auto slot = exportSlots[index];
+        if (((targetMask >> (4u * slot)) & 0xfu) == 0) continue;
+        const auto slotExport = (exportFormat >> (4u * index)) & 0xfu;
+        if (slotExport == 0) continue;
+        if (slotExport > 9) throw std::runtime_error("AGC graphics: color export format " + std::to_string(slotExport) + " is unsupported");
+        auto color = DecodeColorBuffer(cx, slot);
+        if (slotExport == 8 && !NarrowSintFormat(color.format)) throw std::runtime_error("AGC graphics: color export format 8 (SINT16_ABGR) into a target that is not an 8- or 16-bit signed integer is unsupported");
+        if (slotExport == 7 && ((read(cx, 0x31c + slot * 0xfu) >> 8u) & 7u) != 4u) {
+            const auto alias = Uint16ExportAlias(color.format);
+            if (alias == VK_FORMAT_UNDEFINED) throw std::runtime_error("AGC graphics: color export format 7 (UINT16_ABGR) into a target that is not unsigned integer is unsupported");
+            color.format = alias;
+        }
+        color.exportIndex = index;
+        color.uintExport = slotExport == 7;
+        if (color.uintExport && color.packing == ShaderRecompiler::ColorExportPacking::Uint) color.packing = ShaderRecompiler::ColorExportPacking::None;
+        addColor(color, slot);
+    }
+    if (result.objectPrimitiveId) {
+        const auto targetInfo = read(cx, 0x385);
+        Require(((targetInfo >> 2u) & 0x1fu) == 4u && ((targetInfo >> 8u) & 7u) == 4u, "AGC graphics: object and primitive ID output requires a 32-bit unsigned integer R32_UINT color target 7 (CB_COLOR_INFO FORMAT 4, NUMBER_TYPE uint)");
+        auto color = DecodeColorBuffer(cx, 7);
+        Require(color.format == VK_FORMAT_R32_UINT, "AGC graphics: object and primitive ID output requires an R32_UINT color target 7");
+        color.exportIndex = exportCount;
+        color.uintExport = true;
+        color.packing = ShaderRecompiler::ColorExportPacking::None;
+        color.componentMapping = 0xe4u;
+        addColor(color, 7);
+        ++exportCount;
     }
     if (result.hasColorTarget) {
         result.color = result.colors.front();
@@ -2394,12 +2417,13 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
     std::uint32_t requiredBlendMask = 0;
     for (auto& color : result.colors) {
         const auto slot = color.slot;
-        const auto blend = read(cx, 0x1e0 + slot);
+        const bool objectTarget = result.objectPrimitiveId && color.exportIndex == result.objectPrimitiveIdOutput;
+        const auto blend = objectTarget ? 0u : read(cx, 0x1e0 + slot);
         APS5_LOG_OUT_DEBUG("Blend %u control=0x%x", slot, blend);
         Require((blend & 0x0000e000u) == 0, "reserved blend control bits");
         VkPipelineColorBlendAttachmentState state{};
         const auto mapping = color.componentMapping;
-        const auto exportedMask = (targetMask >> (4u * slot)) & 0xfu;
+        const auto exportedMask = objectTarget ? 1u : (targetMask >> (4u * slot)) & 0xfu;
         for (std::uint32_t component = 0; component < 4; ++component) {
             if (((exportedMask >> ((mapping >> (2u * component)) & 3u)) & 1u) != 0) state.colorWriteMask |= 1u << component;
         }
@@ -2859,6 +2883,45 @@ std::uint32_t ColorWriteMask(const Registers& context) {
         if ((mask & channels) == 0) continue;
         const auto info = find(context, 0x31c + slot * 0xfu);
         if (info != context.end() && ((info->second >> 2u) & 0x1fu) == 0) mask &= ~channels;
+    }
+    return mask;
+}
+
+bool ObjectPrimitiveIdTarget(const Registers& context, std::uint32_t& outputIndex) {
+    const auto payload = find(context, 0x2a6);
+    if (payload == context.end() || (payload->second & 1u) == 0u) return false;
+    if (const auto colorControl = find(context, 0x202); colorControl != context.end() && ((colorControl->second >> 4u) & 7u) == 0u) return false;
+    const auto targetMask = find(context, 0x8e);
+    if (targetMask == context.end() || (targetMask->second & 0xf0000000u) == 0u) return false;
+    const auto targetInfo = find(context, 0x31c + 7u * 0xfu);
+    if (targetInfo == context.end() || ((targetInfo->second >> 2u) & 0x1fu) == 0u) return false;
+    if ((payload->second & 4u) != 0u) throw std::runtime_error("AGC graphics: object and primitive ID output with OBJECT_ID_INST_EN is unsupported");
+    const auto control = find(context, 0x20d);
+    if (control == context.end() || control->second != 2u || (payload->second & 8u) == 0u) {
+        throw std::runtime_error("AGC graphics: object and primitive ID output requires VGT_DRAW_PAYLOAD_CNTL bit 3, bit 0 and PA_CL_OBJPRIM_ID_CNTL = 2");
+    }
+    const auto shaderMask = read(context, 0x8f);
+    if ((shaderMask & 0xf0000000u) != 0u) {
+        throw std::runtime_error("AGC graphics: object and primitive ID output overlaps an explicit color target 7 export");
+    }
+    const auto slots = ColorExportSlots(shaderMask);
+    outputIndex = ColorExportCount(context, ColorWriteMask(context), slots.Span());
+    return true;
+}
+
+std::uint32_t ColorExportIndexMask(const Registers& context) {
+    const auto shaderMask = read(context, 0x8f);
+    const auto targetMask = ColorWriteMask(context);
+    const auto exportFormatEntry = find(context, 0x1c5);
+    const auto exportFormat = exportFormatEntry == context.end() ? 0u : exportFormatEntry->second;
+    const auto exportStorage = ColorExportSlots(shaderMask);
+    const auto exportSlots = exportStorage.Span();
+    std::uint32_t mask = 0;
+    for (std::uint32_t index = 0; index < static_cast<std::uint32_t>(exportSlots.size()); ++index) {
+        const auto slot = exportSlots[index];
+        if (((targetMask >> (4u * slot)) & 0xfu) == 0u) continue;
+        if (((exportFormat >> (4u * index)) & 0xfu) == 0u) continue;
+        mask |= 1u << index;
     }
     return mask;
 }
@@ -3420,7 +3483,9 @@ std::optional<DepthExpandPass> DecodeDepthExpandPass(const QueueState& queue) {
     if ((control & 0x40u) == 0) reject("without DEPTH_COMPRESS_DISABLE");
     if ((value(0x200) & 0xc000000fu) != 0) reject("with depth, stencil or depth bounds tests");
     const bool colorMasks = find(cx, 0x8e) != cx.end() && find(cx, 0x8f) != cx.end();
-    if (((value(0x202) >> 4u) & 7u) != 0 && colorMasks && ColorWriteMask(cx) != 0) reject("with color writes");
+    std::uint32_t objectOutput = 0;
+    const bool objectWrites = ObjectPrimitiveIdTarget(cx, objectOutput);
+    if (((value(0x202) >> 4u) & 7u) != 0 && colorMasks && (ColorWriteMask(cx) != 0 || objectWrites)) reject("with color writes");
     if ((zInfo & 3u) == 0u) reject("of a surface without a depth plane");
     if ((zInfo & 3u) == 2u) reject("of a Z_24 depth plane");
     if (((zInfo >> 2u) & 3u) != 0) reject("of a multisampled depth surface");

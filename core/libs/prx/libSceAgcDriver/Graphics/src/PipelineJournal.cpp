@@ -57,7 +57,7 @@ static_assert(sizeof(VkStencilOpState) == 28, "VkStencilOpState changed: update 
 static_assert(sizeof(VkVertexInputBindingDescription) == 12, "VkVertexInputBindingDescription changed: update the recipe codec");
 static_assert(sizeof(VkVertexInputAttributeDescription) == 16, "VkVertexInputAttributeDescription changed: update the recipe codec");
 #if defined(__linux__) && defined(__x86_64__) && defined(__GLIBCXX__)
-static_assert(sizeof(State) == 1088, "State changed: update CanonicalPipelineState and the recipe codec");
+static_assert(sizeof(State) == 1096, "State changed: update CanonicalPipelineState and the recipe codec");
 static_assert(sizeof(ShaderStages) == 176, "ShaderStages changed: update the recipe codec");
 static_assert(sizeof(ShaderRecompiler::MeshConfiguration) == 44, "MeshConfiguration changed: update the recipe codec");
 static_assert(sizeof(ShaderRecompiler::TessellationConfiguration) == 40, "TessellationConfiguration changed: update the recipe codec");
@@ -242,6 +242,8 @@ void encodeState(Writer& writer, const State& state) {
     writer.Raws(std::span<const VkPipelineColorBlendAttachmentState>(state.blends));
     for (const auto value : state.blendConstants) writer.Raw(value);
     writer.Bool(state.hasColorTarget);
+    writer.Bool(state.objectPrimitiveId);
+    writer.U32(state.objectPrimitiveIdOutput);
     writer.Bool(state.rectList);
     writer.Bool(state.dualSourceBlend);
     writer.U32(state.reversedBlend);
@@ -341,6 +343,8 @@ void decodeState(Reader& reader, State& state) {
     reader.List(state.blends, 8u, decodeBlend);
     for (auto& value : state.blendConstants) value = reader.Raw<float>();
     state.hasColorTarget = reader.Bool();
+    state.objectPrimitiveId = reader.Bool();
+    state.objectPrimitiveIdOutput = reader.U32();
     state.rectList = reader.Bool();
     state.dualSourceBlend = reader.Bool();
     state.reversedBlend = reader.U32();
@@ -1881,6 +1885,8 @@ State CanonicalPipelineState(const State& state) {
     canonical.blends = state.blends;
     canonical.blendConstants = state.blendConstants;
     canonical.hasColorTarget = state.hasColorTarget;
+    canonical.objectPrimitiveId = state.objectPrimitiveId;
+    canonical.objectPrimitiveIdOutput = state.objectPrimitiveIdOutput;
     canonical.rectList = state.rectList;
     canonical.dualSourceBlend = state.dualSourceBlend;
     canonical.reversedBlend = state.reversedBlend;

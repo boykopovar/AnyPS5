@@ -1121,12 +1121,13 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     constexpr BindingAllocator bindingAllocator;
     bool registration = request.target.registrationModules && request.shader.stage == ShaderStage::Fragment;
     program.Metadata().bindingLayoutComplete = false;
-    const auto stencilMode = SelectStencilExportMode(program, request.target.supportedCapabilities, inputInfo.pixel != nullptr && inputInfo.pixel->psStencilOperationValueExport, inputInfo.pixel != nullptr && inputInfo.pixel->psEarlyZ, inputInfo.pixel != nullptr && inputInfo.pixel->psOrderedPixelShader);
+    const bool objectPrimitiveId = request.shader.stage == ShaderStage::Fragment && request.context.pixel && request.context.pixel->objectPrimitiveId;
+    const auto stencilMode = SelectStencilExportMode(program, request.target.supportedCapabilities, inputInfo.pixel != nullptr && inputInfo.pixel->psStencilOperationValueExport, inputInfo.pixel != nullptr && inputInfo.pixel->psEarlyZ, inputInfo.pixel != nullptr && inputInfo.pixel->psOrderedPixelShader, objectPrimitiveId);
     const bool stencilReplay = stencilMode == StencilExportMode::Replay;
     const bool imageState = !request.graphics || !request.graphics->specializedImageSelectors;
     const bool quadPixelMask = request.shader.stage == ShaderStage::Fragment && request.context.pixel && request.context.pixel->RuntimeQuadPixelMask();
     const bool bindlessTables = BindlessLowering(request) && ResourceMaterializer::AllBindlessImageTables(program.Info(), program.Resources().stage);
-    auto bindings = bindingAllocator.Allocate(program, request.layout, registration, stencilReplay, true, quadPixelMask, imageState, bindlessTables);
+    auto bindings = bindingAllocator.Allocate(program, request.layout, registration, stencilReplay, true, quadPixelMask, imageState, bindlessTables, objectPrimitiveId);
     const bool usesBindlessHeap = BindlessLowering(request) && ResourceMaterializer::UsesBindlessImages(program.Info(), program.Resources().stage);
     const auto fitsDescriptorLimits = [&] {
         const bool compute = program.Resources().stage == IrShaderStage::Compute;
@@ -1146,7 +1147,7 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
             static std::set<std::uint64_t> logged;
             if (std::lock_guard lock(mutex); logged.insert(request.shader.codeAddress).second) std::fprintf(stderr, "[runtime-descriptor-fields] 0x%llx specializes its image and sampler heaps: %s\n", static_cast<unsigned long long>(request.shader.codeAddress), refusal);
             program.Metadata().bindingLayoutComplete = false;
-            bindings = bindingAllocator.Allocate(program, request.layout, false, stencilReplay, false, quadPixelMask, imageState, bindlessTables);
+            bindings = bindingAllocator.Allocate(program, request.layout, false, stencilReplay, false, quadPixelMask, imageState, bindlessTables, objectPrimitiveId);
         }
         if (usesBindlessHeap && request.target.descriptorLimits && !fitsDescriptorLimits()) {
             throw std::runtime_error("the bindless heap layout exceeds a descriptor limit of the device");
@@ -1297,7 +1298,7 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     if (registration && result.spirv.size() > request.target.registrationWordLimit) {
         registration = false;
         program.Metadata().bindingLayoutComplete = false;
-        bindings = bindingAllocator.Allocate(program, request.layout, false, stencilReplay, true, quadPixelMask, imageState, bindlessTables);
+        bindings = bindingAllocator.Allocate(program, request.layout, false, stencilReplay, true, quadPixelMask, imageState, bindlessTables, objectPrimitiveId);
         specializeUnfitLayout();
         targetOptions.registrationModules = false;
         result.spirv = emit();
@@ -1309,7 +1310,7 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     result.stencilAttachmentExport = stencilMode == StencilExportMode::Attachment;
     result.bindlessHeap = BindlessLowering(request) && ResourceMaterializer::UsesBindlessImages(program.Info(), program.Resources().stage);
     if (result.bindlessHeap) ResourceMaterializer::RegisterBindlessInterfaces(program.Info(), program.Resources().stage);
-    result.stencilReplaySafe = (request.shader.stage == ShaderStage::Vertex || stencilReplay) && StencilReplaySafe(program, stencilReplay && StencilReplayNeedsStore(program, request.target.supportedCapabilities));
+    result.stencilReplaySafe = (request.shader.stage == ShaderStage::Vertex || stencilReplay) && StencilReplaySafe(program, stencilReplay && StencilReplayNeedsStore(program, request.target.supportedCapabilities, objectPrimitiveId), objectPrimitiveId);
     result.bdaWrites = program.Info().bdaWrites;
     if (stencilReplay) {
         result.stencilReferences = StencilReferenceValues(program, request.context.pixel.has_value() && request.context.pixel->stencilOperationValueExport ? 8u : 0u);
@@ -2421,6 +2422,16 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
     if (std::ranges::none_of(result.bindings, [](const DescriptorBinding& binding) { return binding.role == DescriptorRole::BdaPagetable || binding.role == DescriptorRole::FaultBuffer; })) result.bdaAbiVersion = 0u;
     result.pushConstants = std::move(bindings.pushConstants);
     result.readsDepthRemapPush = depthRemap;
+    if (request.context.pixel && request.context.pixel->objectPrimitiveId) {
+        const auto stageStartDword = request.layout.pushConstantOffsetBytes / 4u;
+        if (variant.bindings.layout.objectPrimitiveIdDword == PushData::NoStart ||
+            variant.bindings.layout.objectPrimitiveIdDword < stageStartDword ||
+            (variant.bindings.layout.objectPrimitiveIdDword - stageStartDword) * sizeof(std::uint32_t) != result.pushConstants.size() ||
+            result.pushConstants.size() + sizeof(std::uint32_t) > request.layout.pushConstantSizeBytes) {
+            throw std::runtime_error("object and primitive ID output lies outside the push data");
+        }
+        result.pushConstants.resize(result.pushConstants.size() + sizeof(std::uint32_t));
+    }
     if (request.shader.stage == ShaderStage::Compute) {
         for (std::uint32_t component = 0; component < PipelineSpecialization::WorkgroupOffsetWords; ++component) result.specialization.push_back({PipelineSpecialization::WorkgroupOffsetBase + component, 0u});
         result.specialization.push_back({PipelineSpecialization::StorePages, 0u});
@@ -3715,10 +3726,14 @@ bool MatchesPreparedShader(const RecompileRequest& request, const SourceHandle& 
     if (layout.pushConstantOffsetBytes % 4u != 0u || layout.pushConstantSizeBytes % 4u != 0u || layout.pushConstantOffsetBytes > NativePushConstantSize || layout.pushConstantSizeBytes > NativePushConstantSize - layout.pushConstantOffsetBytes) return false;
     const auto words = prepared.ShaderDataDwords();
     const auto pushSize = layout.pushConstantSizeBytes / 4u;
-    const auto dataSize = !handle.artifact->artifact.stencilReferences.empty() && pushSize != 0u ? pushSize - 1u : pushSize;
-    const bool usesPush = words != 0u && words <= dataSize;
+    const bool objectPrimitiveId = request.context.pixel && request.context.pixel->objectPrimitiveId;
+    const auto reserved = (handle.artifact->artifact.stencilReferences.empty() ? 0u : 1u) + (objectPrimitiveId ? 1u : 0u);
+    if (pushSize < reserved) return false;
+    const auto dataSize = pushSize - reserved;
+    const bool usesPush = (words != 0u || objectPrimitiveId) && words <= dataSize;
     if (prepared.UsesPushData() != usesPush) return false;
-    if (!handle.artifact->artifact.stencilReferences.empty() && (prepared.stencilReferenceDword >= layout.pushConstantSizeBytes / 4u || prepared.stencilReferenceDword != (usesPush ? words : 0u))) return false;
+    if (objectPrimitiveId && prepared.objectPrimitiveIdDword != layout.pushConstantOffsetBytes / 4u + (usesPush ? words : 0u)) return false;
+    if (!handle.artifact->artifact.stencilReferences.empty() && (prepared.stencilReferenceDword >= layout.pushConstantSizeBytes / 4u || prepared.stencilReferenceDword != (usesPush ? words : 0u) + (objectPrimitiveId ? 1u : 0u))) return false;
     if (!std::ranges::equal(key, handle.staticKey) || handle.source->code.size() != request.shader.code.size()) return false;
     return handle.source->code.data() == request.shader.code.data() || std::ranges::equal(handle.source->code, request.shader.code);
 }

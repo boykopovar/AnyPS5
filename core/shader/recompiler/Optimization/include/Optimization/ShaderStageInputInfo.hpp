@@ -177,6 +177,9 @@ struct ShaderPixelInputInfo {
     std::uint8_t targetOutputMode[8] = {};
     std::array<ColorExportPacking, 8> targetExportPacking{};
     std::uint32_t scratchSizeDwords = 0;
+    bool objectPrimitiveId = false;
+    std::uint32_t objectPrimitiveIdOutput = 0;
+    std::uint32_t writtenColorExports = 0;
     bool psPosX = false;
     bool psPosY = false;
     bool psPosZ = false;

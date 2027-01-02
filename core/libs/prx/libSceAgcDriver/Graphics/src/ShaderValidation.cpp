@@ -174,7 +174,7 @@ struct Module {
             Require(value == spv::BuiltInPosition && signature == "f32x4" && !position, "unsupported or duplicate vertex built-in output");
             position = true;
         } else {
-            Require((storage == spv::StorageClassInput && ((value == spv::BuiltInFragCoord && signature == "f32x4") || ((value == spv::BuiltInFrontFacing || value == spv::BuiltInHelperInvocation) && signature == "bool") || ((value == spv::BuiltInSampleId || value == spv::BuiltInLayer) && signature == "i32") || (value == spv::BuiltInSampleMask && signature == "i32[1]"))) || (storage == spv::StorageClassOutput && ((value == spv::BuiltInFragDepth && signature == "f32") || (value == spv::BuiltInFragStencilRefEXT && (signature == "i32" || signature == "u32")) || (value == spv::BuiltInSampleMask && (signature == "i32[1]" || signature == "u32[1]")))), "unsupported fragment built-in");
+            Require((storage == spv::StorageClassInput && ((value == spv::BuiltInFragCoord && signature == "f32x4") || ((value == spv::BuiltInFrontFacing || value == spv::BuiltInHelperInvocation) && signature == "bool") || ((value == spv::BuiltInSampleId || value == spv::BuiltInLayer) && signature == "i32") || (value == spv::BuiltInPrimitiveId && signature == "i32") || (value == spv::BuiltInSampleMask && signature == "i32[1]"))) || (storage == spv::StorageClassOutput && ((value == spv::BuiltInFragDepth && signature == "f32") || (value == spv::BuiltInFragStencilRefEXT && (signature == "i32" || signature == "u32")) || (value == spv::BuiltInSampleMask && (signature == "i32[1]" || signature == "u32[1]")))), "unsupported fragment built-in");
         }
     }
 };
@@ -268,7 +268,7 @@ Module Inspect(const CompiledShader& compiled, const State& state, const VkPhysi
                      (capability == spv::CapabilityInt64 || capability == spv::CapabilityPhysicalStorageBufferAddresses));
 
                 const bool isTessellationCapability =
-                    (control || evaluation) &&
+                    (control || evaluation || (fragment && state.objectPrimitiveId)) &&
                     capability == spv::CapabilityTessellation;
 
                 if (fragment && capability == spv::CapabilityMeshShadingEXT) module.meshCapability = true;
@@ -777,10 +777,11 @@ std::set<std::uint32_t> ValidateShaders(std::span<const CompiledShader> shaders,
         }
         if (location >= attachments) continue;
         const auto color = std::find_if(state.colors.begin(), state.colors.end(), [&](const ColorTarget& target) { return target.exportIndex == location; });
+        const bool objectOutput = state.objectPrimitiveId && location == state.objectPrimitiveIdOutput;
         const bool uintExport = color != state.colors.end() && color->uintExport;
         const bool packed = color != state.colors.end() && color->packing != ShaderRecompiler::ColorExportPacking::None;
         const bool sintPacked = color != state.colors.end() && color->packing == ShaderRecompiler::ColorExportPacking::Sint;
-        Require(color == state.colors.end() || signature == (sintPacked ? "vertex:i32x4" : uintExport || packed ? "vertex:u32x4" : "vertex:f32x4"), sintPacked ? "fragment shader must export int4 colors to its signed integer attachment" : packed ? "fragment shader must export uint4 words to its packed color attachments" : uintExport ? "fragment shader must export uint4 colors to its unsigned integer attachments" : "fragment shader must export float4 colors to its attachments");
+        Require(color == state.colors.end() || signature == (objectOutput ? "vertex:u32" : sintPacked ? "vertex:i32x4" : uintExport || packed ? "vertex:u32x4" : "vertex:f32x4"), objectOutput ? "fragment shader must export an unsigned integer object and primitive ID to its target" : sintPacked ? "fragment shader must export int4 colors to its signed integer attachment" : packed ? "fragment shader must export uint4 words to its packed color attachments" : uintExport ? "fragment shader must export uint4 colors to its unsigned integer attachments" : "fragment shader must export float4 colors to its attachments");
         locations.insert(location);
     }
     Require((!state.dualSourceBlend && state.reversedBlend == 0) || previous.secondSource == "f32x4", "dual-source blending needs a float4 second color at location 0 index 1");

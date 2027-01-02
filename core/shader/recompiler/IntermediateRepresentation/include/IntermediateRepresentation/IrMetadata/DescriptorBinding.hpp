@@ -54,6 +54,7 @@ struct LiftedOffsetError : std::runtime_error {
 struct IrBindingLayout {
     std::uint32_t pushDataStartDword = PushData::NoStart;
     std::uint32_t stencilReferenceDword = PushData::NoStart;
+    std::uint32_t objectPrimitiveIdDword = PushData::NoStart;
     std::uint32_t memoryOffsetDword = 0;
     std::uint32_t memoryOffsetCount = 0;
     bool dispatchThreadLimit = false;
@@ -86,7 +87,8 @@ struct IrBindingLayout {
         return pushDataStartDword != PushData::NoStart;
     }
     [[nodiscard]] std::uint32_t PushSlotDword() const {
-        return UsesPushData() ? pushDataStartDword / PushData::DwordCount * PushData::DwordCount : 0u;
+        if (UsesPushData()) return pushDataStartDword / PushData::DwordCount * PushData::DwordCount;
+        return objectPrimitiveIdDword != PushData::NoStart ? objectPrimitiveIdDword / PushData::DwordCount * PushData::DwordCount : 0u;
     }
     void AdvancePushData(std::uint32_t& cursor) const {
         if (UsesPushData()) {

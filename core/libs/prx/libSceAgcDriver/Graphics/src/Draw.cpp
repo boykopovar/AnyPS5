@@ -3876,6 +3876,18 @@ void patchDepthRemapPush(std::array<std::byte, PipelinePushConstantBytes>& block
     std::memcpy(block.data() + ShaderRecompiler::DepthRemapPushOffsetBytes, words.data(), sizeof(words));
 }
 
+void patchObjectPrimitiveIdPush(std::array<std::byte, PipelinePushConstantBytes>& block, const State& state, std::span<const CompiledShader> shaders, std::optional<std::uint32_t> value = std::nullopt) {
+    if (!state.objectPrimitiveId) return;
+    const auto fragment = std::ranges::find_if(shaders, [](const CompiledShader& shader) { return shader.stage == ShaderRecompiler::ShaderStage::Fragment; });
+    Require(fragment != shaders.end() && fragment->program != nullptr, "object and primitive ID output has no fragment shader");
+    const auto reserved = (fragment->program->stencilReferences.empty() ? 1u : 2u) * sizeof(std::uint32_t);
+    Require(fragment->program->pushConstants.size() >= reserved, "fragment shader has no reserved push constant word for the object and primitive ID");
+    const auto offset = fragment->pushConstantOffset + fragment->program->pushConstants.size() - reserved;
+    Require(offset + sizeof(std::uint32_t) <= block.size(), "object and primitive ID lies outside the push constant block");
+    const auto objectId = value.value_or(state.objectId);
+    std::memcpy(block.data() + offset, &objectId, sizeof(objectId));
+}
+
 VkFrontFace FlippedFrontFace(VkFrontFace face) {
     return face == VK_FRONT_FACE_CLOCKWISE ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE;
 }
@@ -3938,6 +3950,7 @@ void recordStencilReplay(const Context& context, CommandState& recording, const 
         stages = PushConstantStages(shaders);
     }
     patchDepthRemapPush(block, state);
+    patchObjectPrimitiveIdPush(block, state, shaders);
     const auto fragment = std::ranges::find_if(shaders, [](const CompiledShader& shader) { return shader.stage == ShaderRecompiler::ShaderStage::Fragment && !shader.program->stencilReferences.empty(); });
     Require(fragment != shaders.end(), "stencil replay fragment stage is missing");
     const auto referenceOffset = fragment->pushConstantOffset + fragment->program->stencilReferenceDword * sizeof(std::uint32_t);
@@ -3949,9 +3962,10 @@ void recordStencilReplay(const Context& context, CommandState& recording, const 
     auto passes = StencilReplayPasses(state, pipeline, replay, false, bitwise);
     bool held = false;
     const ResumeSamples resume{sampleHolder};
-    const auto run = [&](const Pm4::DrawParameters& piece, std::optional<std::uint32_t> firstIndex, bool reversed) {
+    const auto run = [&](const Pm4::DrawParameters& piece, std::optional<std::uint32_t> firstIndex, bool reversed, std::uint32_t primitiveBase) {
         std::uint32_t unusedSubdraw = 0;
         if (held) sampleHolder->HoldSampledDraws();
+        patchObjectPrimitiveIdPush(block, state, shaders, state.objectId + primitiveBase);
         for (const auto& pass : passes) {
             if (held && pass.colorAndDepth) sampleHolder->ResumeSampledDraws();
             selected.stencilReplayReference = pass.reference;
@@ -3995,7 +4009,7 @@ void recordStencilReplay(const Context& context, CommandState& recording, const 
         if (!held) passes = StencilReplayPasses(state, pipeline, replay, true, bitwise);
     }
     if (!splits) {
-        for (const auto& [span, firstIndex] : spans) run(span, firstIndex, false);
+        for (const auto& [span, firstIndex] : spans) run(span, firstIndex, false, 0u);
         return;
     }
     for (const auto& [span, firstIndex] : spans) {
@@ -4009,7 +4023,7 @@ void recordStencilReplay(const Context& context, CommandState& recording, const 
                 piece.firstInstance = span.firstInstance + instance;
                 piece.indexCount = 3u;
                 if (!span.indexed) piece.firstVertex += first;
-                run(piece, span.indexed ? baseIndex + first : 0u, strip && (triangle & 1u) != 0u);
+                run(piece, span.indexed ? baseIndex + first : 0u, strip && (triangle & 1u) != 0u, triangle);
             }
         }
     }
@@ -4023,6 +4037,7 @@ void pushDrawConstants(const Pipeline& pipeline, VkCommandBuffer commands, const
         stages = PushConstantStages(shaders);
     }
     patchDepthRemapPush(block, state);
+    patchObjectPrimitiveIdPush(block, state, shaders);
     if (state.stages.tessellation) {
         for (const auto& shader : shaders) Require(shader.program->pushConstants.empty() || shader.pushConstantOffset >= PipelinePushSlotBytes || shader.pushConstantOffset + shader.program->pushConstants.size() <= ShaderRecompiler::TessellationLevelPushOffsetBytes, "a stage's push constants overlap the tessellation levels");
         const std::array<float, ShaderRecompiler::TessellationLevelPushBytes / 4> levels{state.stages.minTessellationLevel, state.stages.maxTessellationLevel};
@@ -4672,6 +4687,10 @@ bool RecordDraws() {
     return recordDraws;
 }
 
+}
+
+void PatchObjectPrimitiveIdPush(std::array<std::byte, PipelinePushConstantBytes>& block, const State& state, std::span<const CompiledShader> shaders, std::optional<std::uint32_t> value) {
+    patchObjectPrimitiveIdPush(block, state, shaders, value);
 }
 
 std::optional<std::string> KnownValidationFailure(const Context& context, std::span<const CompiledShader> shaders, const State& state) {

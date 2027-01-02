@@ -410,6 +410,10 @@ void DefineInputs(SpirvEmitterState& state) {
             break;
         }
         input.variableId = DefineInterfaceVariable(state, type, spv::StorageClassInput, input.debugName.c_str());
+        if (state.program.Resources().stage == IrShaderStage::Pixel && input.kind == StageInputKind::PrimitiveId) {
+            state.module.EmitCapability(spv::CapabilityTessellation);
+            state.module.AddAnnotation(spv::OpDecorate, input.variableId, spv::DecorationFlat);
+        }
         if (input.kind == StageInputKind::Layer || input.kind == StageInputKind::SampleId || input.kind == StageInputKind::SampleMask) {
             state.module.AddAnnotation(spv::OpDecorate, input.variableId, spv::DecorationFlat);
         }
@@ -584,16 +588,21 @@ void DefineOutputs(SpirvEmitterState& state) {
         case StageOutputKind::SampleMask:
             binding.variableId = BuiltIn(state.sampleMaskVariable, SampleMaskArrayType(state), "gl_SampleMask", spv::BuiltInSampleMask);
             break;
+        case StageOutputKind::ObjectPrimitiveId:
+            binding.variableId = DefineInterfaceVariable(state, TypeU32(state), spv::StorageClassOutput, binding.debugName.c_str());
+            state.objectPrimitiveIdVariable = binding.variableId;
+            state.module.AddAnnotation(spv::OpDecorate, binding.variableId, spv::DecorationLocation, binding.location);
+            break;
         case StageOutputKind::StencilRef: {
             const auto& pixel = PixelInfo(state);
-            const auto mode = SelectStencilExportMode(state.program, state.supportedCapabilities, pixel.psStencilOperationValueExport, pixel.psEarlyZ, pixel.psOrderedPixelShader);
+            const auto mode = SelectStencilExportMode(state.program, state.supportedCapabilities, pixel.psStencilOperationValueExport, pixel.psEarlyZ, pixel.psOrderedPixelShader, pixel.objectPrimitiveId);
             if (mode == StencilExportMode::Attachment) {
                 state.stencilAttachmentVariable = DefineInterfaceVariable(state, TypeU32(state), spv::StorageClassOutput, "out_stencilOperationValue");
                 state.module.AddAnnotation(spv::OpDecorate, state.stencilAttachmentVariable, spv::DecorationLocation, StencilAttachmentLocation);
                 binding.variableId = state.stencilAttachmentVariable;
             } else if (mode == StencilExportMode::Replay) {
                 state.stencilReplay = true;
-                state.stencilReplayLateStore = StencilReplayNeedsStore(state.program, state.supportedCapabilities);
+                state.stencilReplayLateStore = StencilReplayNeedsStore(state.program, state.supportedCapabilities, pixel.objectPrimitiveId);
                 state.stencilRefVariable = state.module.DefineGlobalVariable(TypePointer(state, spv::StorageClassPrivate, TypeI32(state)), spv::StorageClassPrivate);
                 if (state.spirvVersion >= 0x00010400u) state.interfaceVariables.push_back(state.stencilRefVariable);
                 binding.variableId = state.stencilRefVariable;
@@ -638,7 +647,7 @@ void DefineOutputs(SpirvEmitterState& state) {
 void DefineDescriptors(SpirvEmitterState& state) {
     const IrBindingLayout& layout = state.program.Metadata().bindings;
     const IrShaderStage stage = state.program.Resources().stage;
-    if (layout.UsesPushData() || state.stencilReplay || stage == IrShaderStage::Mesh || stage == IrShaderStage::TessellationControl || (state.depthRangeRemap && (stage == IrShaderStage::Vertex || stage == IrShaderStage::TessellationEvaluation))) {
+    if (layout.UsesPushData() || state.stencilReplay || state.objectPrimitiveIdVariable != 0u || stage == IrShaderStage::Mesh || stage == IrShaderStage::TessellationControl || (state.depthRangeRemap && (stage == IrShaderStage::Vertex || stage == IrShaderStage::TessellationEvaluation))) {
         const auto type = PushConstantBlockType(state);
         state.pushConstantVariable = state.module.DefineGlobalVariable(TypePointer(state, spv::StorageClassPushConstant, type), spv::StorageClassPushConstant);
         state.module.AddName(type, "BufferResource");

@@ -1297,7 +1297,7 @@ void DescriptorBindingBuilder::Populate(BindingAllocationResult& allocation, con
     allocation.pushConstants.clear();
     if (layout.UsesPushData()) {
         allocation.pushConstants.resize(static_cast<std::size_t>(shaderData.size()) * sizeof(std::uint32_t));
-        std::memcpy(allocation.pushConstants.data(), shaderData.data(), allocation.pushConstants.size());
+        if (!shaderData.empty()) std::memcpy(allocation.pushConstants.data(), shaderData.data(), allocation.pushConstants.size());
     }
 }
 

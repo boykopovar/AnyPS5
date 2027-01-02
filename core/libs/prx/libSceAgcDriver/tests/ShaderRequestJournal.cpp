@@ -239,6 +239,9 @@ void TestAllStageRoundtrip(const std::filesystem::path& dir) {
     pixel.targetExportMapping = {0xe4u, 0xe4u, 0xe4u, 0xe4u, 0xe4u, 0xe4u, 0xe4u, 0xe4u};
     pixel.targetExportPacking[0] = ColorExportPacking::Float11_11_10;
     pixel.targetExportPacking[1] = ColorExportPacking::UnormTruncated5_5_5_1;
+    pixel.objectPrimitiveId = true;
+    pixel.objectPrimitiveIdOutput = 1u;
+    pixel.writtenColorExports = 0x5u;
     pixel.dualSourceBlend = true;
     pixel.alphaToCoverage = true;
     pixel.stencilRefExportEnable = true;
@@ -392,6 +395,7 @@ void TestAllStageRoundtrip(const std::filesystem::path& dir) {
     Require(std::bit_cast<std::uint32_t>(ps.pixel->depthExportMin) == std::bit_cast<std::uint32_t>(0.25f), "pixel depthExportMin mismatch");
     Require(ps.pixel->conservativeZExport == ConservativeZExport::GreaterThanZ && ps.pixel->rasterPrimitive == RasterPrimitive::Rectangle && ps.pixel->singleSampleDither == SingleSampleDither::Rounded18701 && ps.pixel->positionLocation == PixelPositionLocation::Centroid, "pixel enums mismatch");
     Require(ps.pixel->targetExportPacking[0] == ColorExportPacking::Float11_11_10 && ps.pixel->targetExportPacking[1] == ColorExportPacking::UnormTruncated5_5_5_1, "pixel packing mismatch");
+    Require(ps.pixel->objectPrimitiveId && ps.pixel->objectPrimitiveIdOutput == 1u && ps.pixel->writtenColorExports == 0x5u, "pixel object and primitive ID mismatch");
     Require(ps.pixel->targetMerges.size() == 1u && ps.pixel->targetMerges[0] == merge, "pixel targetMerges mismatch");
     Require(ps.pixel->sampleOrder == std::array<std::uint32_t, 4>{3u, 2u, 1u, 0u}, "pixel sampleOrder mismatch");
     Require(ps.graphics.has_value() && ps.graphics->emulateBarycentrics, "pixel emulateBarycentrics mismatch");

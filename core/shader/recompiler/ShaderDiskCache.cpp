@@ -1121,6 +1121,7 @@ void decodeInvocation(Reader& reader, ShaderInvocation& invocation) {
 void encodeLayout(Writer& writer, const IrBindingLayout& layout) {
     writer.Value(layout.pushDataStartDword);
     writer.Value(layout.stencilReferenceDword);
+    writer.Value(layout.objectPrimitiveIdDword);
     writer.Value(layout.memoryOffsetDword);
     writer.Value(layout.memoryOffsetCount);
     writer.Value(layout.dispatchThreadLimit);
@@ -1138,6 +1139,7 @@ void encodeLayout(Writer& writer, const IrBindingLayout& layout) {
 void decodeLayout(Reader& reader, IrBindingLayout& layout) {
     reader.Value(layout.pushDataStartDword);
     reader.Value(layout.stencilReferenceDword);
+    reader.Value(layout.objectPrimitiveIdDword);
     reader.Value(layout.memoryOffsetDword);
     reader.Value(layout.memoryOffsetCount);
     reader.Value(layout.dispatchThreadLimit);
