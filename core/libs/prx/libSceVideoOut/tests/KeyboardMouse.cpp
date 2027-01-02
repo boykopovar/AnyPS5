@@ -221,6 +221,17 @@ void testReportRateSmoothing() {
         const double smoothing = mouse.SmoothingMs();
         check(std::abs(smoothing - std::max(10.0, 3000.0 / reportHz)) < 0.15 * smoothing, "smoothing " + std::to_string(smoothing) + " ms for a " + std::to_string(reportHz) + " Hz mouse");
     }
+    Pad::MouseStick mixed(defaults().settings);
+    for (int poll = 0; poll < 64; ++poll) {
+        mixed.Move(6, 0);
+        mixed.Move(poll % 2 == 0 ? 6 : -6, 0);
+        mixed.Advance(0.016);
+    }
+    check(std::abs(mixed.ReportRate() - 125.0) < 1e-6, "opposing reports count toward the mouse report rate");
+    check(std::abs(mixed.SmoothingMs() - 24.0) < 1e-6, "opposing reports keep the same three-interval smoothing");
+    mixed.Advance(0.015);
+    check(mixed.Speed() == 0.0, "opposing reports do not restart the idle decay timer");
+
     Pad::MouseStick slow(defaults().settings);
     for (int step = 0; step < 40; ++step) {
         slow.Move(30, 0);
