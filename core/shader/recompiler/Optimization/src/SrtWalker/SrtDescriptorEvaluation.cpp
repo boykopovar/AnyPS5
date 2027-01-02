@@ -199,9 +199,16 @@ bool evaluateRuntimeSources(const IrResourcePlan& program, std::span<const std::
                 return Fail(std::string(clean ? "clean " : "") + "SRT read at flat offset " + std::to_string(read.flatOffset) + ": " + DescribeValue(TNode::SrtRead(program, slot), 4));
             }
         }
+        const auto skipped = [&](const void* read) {
+            for (std::uint32_t slot = 0; slot < program.srtReads.size(); ++slot) {
+                const auto offset = program.srtReads[slot].flatOffset;
+                if (offset < activeFlat.size() && activeFlat[offset] == 0u && TNode::SrtRead(program, slot).Identity() == read) return true;
+            }
+            return false;
+        };
         for (const auto& [sourceIndex, read] : zeroedSources) {
             const auto pc = read.pc;
-            if (std::none_of(poisoned.begin(), poisoned.end(), [&](const SrtReadPoison& entry) { return entry.pc == pc && entry.address == read.address; })) {
+            if (!skipped(read.read) && std::none_of(poisoned.begin(), poisoned.end(), [&](const SrtReadPoison& entry) { return entry.pc == pc && entry.address == read.address; })) {
                 char address[64];
                 std::snprintf(address, sizeof(address), "0x%llx at pc 0x%x", static_cast<unsigned long long>(read.address), pc);
                 return Fail("descriptor source " + std::to_string(sourceIndex) + " reads inaccessible " + address + ", which no flat SRT slot records");

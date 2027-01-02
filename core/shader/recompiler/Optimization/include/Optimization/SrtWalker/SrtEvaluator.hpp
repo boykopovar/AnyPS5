@@ -75,6 +75,7 @@ struct InaccessibleRead {
     bool active = false;
     std::uint32_t pc = 0;
     std::uint64_t address = 0;
+    const void* read = nullptr;
 };
 
 enum class EvaluatorReads : std::uint8_t {

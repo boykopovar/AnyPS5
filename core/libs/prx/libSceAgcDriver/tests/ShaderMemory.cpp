@@ -4164,6 +4164,37 @@ void verifyGuardedDescriptorSources() {
     require(storePlan->info.images.size() == 2u && storePlan->descriptorSources.size() == 1u, "guarded images: the two stores were not planned as two images of one T#");
     static_cast<void>(compileStore(1u));
     expectFailure([&] { static_cast<void>(compileStore(0u)); }, "incompatible with the static runtime image interface", "guarded images: a store of the wrong dimension behind a taken branch was accepted");
+
+    std::vector<std::uint32_t> featureCode(300u, 0xbec60380u);
+    featureCode.insert(featureCode.end(), {0xf4080700u, 0xfa000050u, 0xf40c0200u, 0xfa000000u, 0xf4080500u, 0xfa000020u, 0xf4080600u, 0xfa000040u, 0xbf8c0000u, 0xbf06801cu, 0xbf850014u, 0xf4040080u, 0xfa000070u, 0xbf8c0000u, 0xf4080501u, 0xfa000000u, 0xbf06801du, 0xbf850006u, 0xf4040080u, 0xfa000068u, 0xbf8c0000u, 0xf40c0201u, 0xfa000000u, 0xbf820002u, 0x7d88001eu, 0xbf87000du, 0xf4040080u, 0xfa000060u, 0xbf8c0000u, 0xf40c0201u, 0xfa000000u, 0xbf8c0000u, 0x7e140280u, 0x7e160280u, 0xf09c0f08u, 0x00a2000au, 0xbf8c0000u, 0xe0700000u, 0x80060000u, 0xbf810000u});
+    auto featureRequest = request;
+    featureRequest.shader = {ShaderStage::Compute, 0x2b000u, featureCode, 0, {}};
+    const auto featurePlan = GetResourcePlan(featureRequest);
+    require(featurePlan->info.images.size() > 1u, "skipped sources: the image read was not copied onto the paths that reach it");
+    const auto setPointer = [&](std::uint32_t word, const auto* target) {
+        const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(target));
+        srt[word] = static_cast<std::uint32_t>(address);
+        srt[word + 1u] = static_cast<std::uint32_t>(address >> 32u);
+    };
+    const auto captureFeature = [&](std::uint32_t feature, const std::uint32_t* image, const std::uint32_t* featureSampler) {
+        fill(valid, feature);
+        setPointer(24u, image);
+        setPointer(26u, image);
+        setPointer(28u, featureSampler);
+        AgcDriver::ShaderMemory memory({});
+        return memory.Capture(featureRequest);
+    };
+    auto featureImage = valid;
+    featureImage[3] = 0xfacu ^ 0x208u ^ (Type2D << 28u);
+    const auto holds = [](const ResourceCapture& capture, const std::array<std::uint32_t, 8>& image) {
+        return std::ranges::any_of(capture.snapshot.images, [&](const DescriptorValue& value) { return std::equal(image.begin(), image.end(), value.dwords.begin()); });
+    };
+    const auto skippedFeature = captureFeature(0u, featureImage.data(), nullptr);
+    require(skippedFeature->snapshot.srtPoison.empty() && holds(*skippedFeature, valid), "skipped sources: a null sampler pointer behind a skipped branch was reported, or the default T# was not read");
+    const auto takenFeature = captureFeature(1u, featureImage.data(), sampler.data());
+    require(takenFeature->snapshot.srtPoison.empty() && holds(*takenFeature, featureImage), "skipped sources: the T# behind a taken branch was not read");
+    const auto faultingFeature = captureFeature(1u, featureImage.data(), nullptr);
+    require(std::ranges::any_of(faultingFeature->snapshot.srtPoison, [](const SrtReadPoison& entry) { return entry.address == 0u; }), "skipped sources: a null sampler pointer behind a taken branch was not recorded");
 }
 
 bool readDirect(void*, std::uint64_t address, std::uint32_t* value) {
