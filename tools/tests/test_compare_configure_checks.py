@@ -176,6 +176,17 @@ class Tests(unittest.TestCase):
             "name": "X", "before": {"value": "1", "help": "Test old help"},
             "after": {"value": "1", "help": "Test new help"},
         }])
+        values_only = self.run_tool(a, b, "--values-only")
+        self.assertEqual(values_only.returncode, 0, values_only.stderr)
+        self.assertEqual(json.loads(values_only.stdout), {"added": [], "removed": [], "changed": []})
+
+        b.write_text("//Test new help\nX:INTERNAL=2\n", encoding="utf-8")
+        values_changed = self.run_tool(a, b, "--values-only")
+        self.assertEqual(values_changed.returncode, 1, values_changed.stderr)
+        self.assertEqual(json.loads(values_changed.stdout)["changed"], [{
+            "name": "X", "before": {"value": "1", "help": "Test old help"},
+            "after": {"value": "2", "help": "Test new help"},
+        }])
 
     def test_multiline_probe_help_change(self):
         a, b = self.root / "a", self.root / "b"
@@ -197,6 +208,32 @@ class Tests(unittest.TestCase):
         change, = json.loads(result.stdout)["changed"]
         self.assertEqual((change["name"], change["before"]["value"], change["after"]["value"]),
                          ("HAVE_TIMEZONE", "1", ""))
+
+    def test_repeatable_probe_filters_apply_to_both_cache_sides(self):
+        baseline, candidate = self.root / "baseline", self.root / "candidate"
+        for cache, timezone, compile_result in ((baseline, "1", "TRUE"), (candidate, "0", "FALSE")):
+            cache.write_text("//Have variable timezone\n"
+                             f"HAVE_TIMEZONE:INTERNAL={timezone}\n"
+                             "//Result of TRY_COMPILE\n"
+                             f"COMPILE_RESULT:INTERNAL={compile_result}\n", encoding="utf-8")
+
+        unfiltered = self.run_tool(baseline, candidate)
+        self.assertEqual(unfiltered.returncode, 1, unfiltered.stderr)
+        self.assertEqual([change["name"] for change in json.loads(unfiltered.stdout)["changed"]],
+                         ["COMPILE_RESULT", "HAVE_TIMEZONE"])
+
+        included = self.run_tool(baseline, candidate, "--include", "HAVE_*")
+        self.assertEqual(included.returncode, 1, included.stderr)
+        self.assertEqual([change["name"] for change in json.loads(included.stdout)["changed"]], ["HAVE_TIMEZONE"])
+
+        repeated = self.run_tool(baseline, candidate, "--include", "HAVE_*", "--include", "COMPILE_*")
+        self.assertEqual(repeated.returncode, 1, repeated.stderr)
+        self.assertEqual([change["name"] for change in json.loads(repeated.stdout)["changed"]],
+                         ["COMPILE_RESULT", "HAVE_TIMEZONE"])
+
+        excluded = self.run_tool(baseline, candidate, "--include", "HAVE_*", "--exclude", "HAVE_TIMEZONE")
+        self.assertEqual(excluded.returncode, 0, excluded.stderr)
+        self.assertEqual(json.loads(excluded.stdout), {"added": [], "removed": [], "changed": []})
 
     def test_architecture_dependent_sizes_do_not_hide_compile_result_changes(self):
         baseline, candidate = self.root / "baseline", self.root / "candidate"
