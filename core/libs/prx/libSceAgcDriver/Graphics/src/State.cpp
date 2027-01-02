@@ -3038,6 +3038,7 @@ GuestTextureResource ArraySurfaceForTarget(const ColorTarget& color) {
     surface.height = color.surfaceExtent.height;
     surface.depthOrLastArray = color.arrayLastSlice;
     surface.dimension = TextureDimension::k2DArray;
+    surface.dccAddress = 0;
     if (ColorTileModeIsGcn(color.tileMode)) surface.pipeBankXor = color.gcnBaseSwizzle;
     return surface;
 }

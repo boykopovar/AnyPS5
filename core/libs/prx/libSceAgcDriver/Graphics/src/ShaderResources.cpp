@@ -915,7 +915,7 @@ void refreshForView(StorageTexture& source, const GuestTextureResource& resource
     else source.Refresh();
 }
 
-std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std::span<const std::uint32_t> words, const GuestTextureResource& resource, std::uint32_t mip, std::uint64_t guestBytes = 0, bool written = false, std::optional<std::pair<std::uint32_t, std::uint32_t>> layers = std::nullopt);
+std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std::span<const std::uint32_t> words, const GuestTextureResource& resource, std::uint32_t mip, std::uint64_t guestBytes = 0, bool written = false, std::optional<std::pair<std::uint32_t, std::uint32_t>> layers = std::nullopt, bool withoutKeys = false);
 
 bool MetadataMoved(const StorageTexture& image, const GuestTextureResource& resource) {
     const auto& own = image.Descriptor();
@@ -2451,7 +2451,7 @@ static void retireRepeatedStoredDepth(const Context& context, const StorageTextu
 }
 
 // `guestBytes` is the surface size when the caller described the surface already (0: described here).
-std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std::span<const std::uint32_t> words, const GuestTextureResource& requested, std::uint32_t mip, std::uint64_t guestBytes, bool written, std::optional<std::pair<std::uint32_t, std::uint32_t>> layers) {
+std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std::span<const std::uint32_t> words, const GuestTextureResource& requested, std::uint32_t mip, std::uint64_t guestBytes, bool written, std::optional<std::pair<std::uint32_t, std::uint32_t>> layers, bool withoutKeys) {
     const auto whole = ArrayLayerWindow(requested, context.limits.maxImageArrayLayers);
     const auto wholeBytes = whole.baseAddress == requested.baseAddress && guestBytes != 0 ? guestBytes : SurfaceGuestBytes(whole);
     const auto viewed = layers ? whole : storageViewWindow(context, requested);
@@ -2503,7 +2503,7 @@ std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std
             it = cache.entries.end();
         }
         std::shared_ptr<StorageTexture> detached;
-        if (it != cache.entries.end() && !StorageImageServesMetadata(*it->texture, resource)) {
+        if (it != cache.entries.end() && ((withoutKeys && it->texture->Descriptor().dccAddress != 0) || !StorageImageServesMetadata(*it->texture, resource))) {
             detached = evictStorage(cache, it, StorageEviction::Detach);
             evicted.emplace_back(detached);
             it = cache.entries.end();
@@ -3217,8 +3217,8 @@ std::shared_ptr<StorageTexture> CachedStorageSurface(const Context& context, con
     return cachedStorageTexture(context, {}, resource, 0);
 }
 
-std::shared_ptr<StorageTexture> CachedStorageLayers(const Context& context, const GuestTextureResource& resource, std::uint32_t firstLayer, std::uint32_t layerCount) {
-    return cachedStorageTexture(context, {}, resource, 0, 0, false, std::pair{firstLayer, layerCount});
+std::shared_ptr<StorageTexture> CachedStorageLayers(const Context& context, const GuestTextureResource& resource, std::uint32_t firstLayer, std::uint32_t layerCount, bool withoutKeys) {
+    return cachedStorageTexture(context, {}, resource, 0, 0, false, std::pair{firstLayer, layerCount}, withoutKeys);
 }
 
 bool StorageImageServesMetadata(const StorageTexture& image, const GuestTextureResource& resource) {
