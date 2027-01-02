@@ -3246,11 +3246,35 @@ class SavedSmokeComparisonTests(unittest.TestCase):
         title = json.loads(result.stdout)["titles"]["PPSA00001"]
         warm = title["baseline"]["groups"]["warm"]
         self.assertEqual(warm["outcomes"], ["rendering", "stalled", "rendering", "rendering"])
+        self.assertEqual(warm["rendering"], {"count": 3, "total": 4, "percent": 75.0})
         self.assertEqual(warm["fps"], {"count": 2, "min": 10.0, "median": 20.0, "max": 30.0})
         self.assertEqual(title["baseline"]["groups"]["cold"]["fps"]["median"], 8.0)
         self.assertEqual(title["candidate"]["groups"]["cold"]["fps"],
                          {"count": 0, "min": None, "median": None, "max": None})
         self.assertEqual(title["candidate"]["groups"]["unknown"]["fps"]["median"], 21.0)
+
+    def test_rendering_rate_distinguishes_retries_with_the_same_worst_outcome(self):
+        baseline = {"titles": {"PPSA00001": {"name": "Game", "runs": [
+            *({"cache": "warm", "outcome": "rendering", "fps": 60.0} for _ in range(9)),
+            {"cache": "warm", "outcome": "stalled", "fps": 0.0},
+        ]}}}
+        candidate = {"titles": {"PPSA00001": {"name": "Game", "runs": [
+            {"cache": "warm", "outcome": "rendering", "fps": 60.0},
+            *({"cache": "warm", "outcome": "stalled", "fps": 0.0} for _ in range(9)),
+        ]}}}
+        result = self.compare(baseline, candidate, "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        title = json.loads(result.stdout)["titles"]["PPSA00001"]
+        self.assertEqual(title["baseline"]["groups"]["warm"]["rendering"],
+                         {"count": 9, "total": 10, "percent": 90.0})
+        self.assertEqual(title["candidate"]["groups"]["warm"]["rendering"],
+                         {"count": 1, "total": 10, "percent": 10.0})
+        self.assertEqual(title["baseline"]["groups"]["warm"]["outcomes"][-1], "stalled")
+        self.assertEqual(title["candidate"]["groups"]["warm"]["outcomes"].count("stalled"), 9)
+        markdown = self.compare(baseline, candidate)
+        self.assertEqual(markdown.returncode, 0, markdown.stderr)
+        self.assertIn("9/10 (90.0%)", markdown.stdout)
+        self.assertIn("1/10 (10.0%)", markdown.stdout)
 
     def test_markdown_displays_titles_missing_from_one_side(self):
         baseline = {"titles": {"PPSA00001": {"name": "Old | Title", "version": "01.000.000", "runs": [
@@ -3264,7 +3288,7 @@ class SavedSmokeComparisonTests(unittest.TestCase):
         self.assertIn("Old \\| Title | PPSA00001 | Baseline | 01.000.000 | cold", result.stdout)
         self.assertIn("Old \\| Title | PPSA00001 | Candidate | - | - | not recorded", result.stdout)
         self.assertIn("Nouveau cinéma | PPSA00002 | Baseline | - | - | not recorded", result.stdout)
-        self.assertIn("Nouveau cinéma | PPSA00002 | Candidate | - | warm | crashed 1 | 0/1", result.stdout)
+        self.assertIn("Nouveau cinéma | PPSA00002 | Candidate | - | warm | crashed 1 | 0/1 (0.0%) | 0/1", result.stdout)
 
     def test_performance_capture_is_rejected_as_a_smoke_summary(self):
         result = self.compare({"titles": {}}, {"format": "anyps5-performance-capture/1", "titles": {}}, "--json")

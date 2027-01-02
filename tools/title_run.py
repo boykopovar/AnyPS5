@@ -1951,6 +1951,7 @@ def write_summary(output, summary):
 
 def saved_smoke_group(runs):
     samples = []
+    rendered = sum(run["outcome"] == "rendering" for run in runs)
     for run in runs:
         fps = run.get("fps")
         if run["outcome"] == "rendering" and type(fps) in (int, float) and 0 <= fps <= sys.float_info.max:
@@ -1961,7 +1962,9 @@ def saved_smoke_group(runs):
     if samples:
         lower, upper = samples[(count - 1) // 2], samples[count // 2]
         fps.update(min=samples[0], median=lower + (upper - lower) / 2, max=samples[-1])
-    return {"outcomes": [run["outcome"] for run in runs], "fps": fps}
+    return {"outcomes": [run["outcome"] for run in runs],
+            "rendering": {"count": rendered, "total": len(runs), "percent": rendered * 100 / len(runs)},
+            "fps": fps}
 
 
 def saved_smoke_title(title):
@@ -1978,21 +1981,24 @@ def saved_smoke_title(title):
 
 def render_saved_smoke_comparison(titles):
     lines = ["FPS uses recorded samples from rendering runs. Cold and warm are saved run labels.", "",
-             "| Title | ID | Side | Version | Cache | Outcomes | FPS samples | Median FPS | FPS range |",
-             "| --- | --- | --- | --- | --- | --- | ---: | ---: | ---: |"]
+             "Rendering rate counts runs that reached rendering, with the denominator shown.", "",
+             "| Title | ID | Side | Version | Cache | Outcomes | Rendering | FPS samples | Median FPS | FPS range |",
+             "| --- | --- | --- | --- | --- | --- | ---: | ---: | ---: | ---: |"]
     for title_id, title in titles.items():
         for side in ("baseline", "candidate"):
             heading = [title["name"], title_id, side.capitalize()]
             entry = title[side]
             if entry is None:
-                row = heading + ["-", "-", "not recorded", "-", "-", "-"]
+                row = heading + ["-", "-", "not recorded", "-", "-", "-", "-"]
                 lines.append("| " + " | ".join(map(markdown_cell, row)) + " |")
                 continue
             for cache, group in entry["groups"].items():
                 outcomes = ", ".join(f"{name} {count}" for name, count in Counter(group["outcomes"]).items())
                 fps = group["fps"]
                 bounds = f"{display(fps['min'])} to {display(fps['max'])}" if fps["count"] else "-"
+                rendering = group["rendering"]
                 row = heading + [entry["version"] or "-", cache, outcomes,
+                                 f"{rendering['count']}/{rendering['total']} ({rendering['percent']:.1f}%)",
                                  f"{fps['count']}/{len(group['outcomes'])}", display(fps["median"]), bounds]
                 lines.append("| " + " | ".join(map(markdown_cell, row)) + " |")
     return "\n".join(lines)
