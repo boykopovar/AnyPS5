@@ -2315,7 +2315,15 @@ public:
     }
 
     bool MirrorPending() const {
-        return mirrorPlane.storage != nullptr && mirrorPlane.storage->Dirty();
+        return (mirrorPlane.storage != nullptr && mirrorPlane.storage->Dirty()) || (stencilMirror.storage != nullptr && stencilMirror.storage->Dirty());
+    }
+
+    bool MirrorPendingBeside(std::uint64_t begin, std::uint64_t end) const {
+        return mirrorPlane.storage != nullptr && mirrorPlane.storage->Dirty() && !mirrorPlane.storage->PendingOverlapsRange(begin, static_cast<std::size_t>(end - begin));
+    }
+
+    bool SplitsUnit(std::uint64_t edge) const {
+        return edge > target.address && edge < target.address + planeBytes && (edge - target.address) % unitBytes != 0u;
     }
 
     bool AnyStale() const {
@@ -6861,6 +6869,7 @@ void retireCrossedSurfaces(const DepthSurface& surface) {
         if (other.context.device != surface.context.device || !other.active->load(std::memory_order_acquire) || !mirrorable(other.target)) return false;
         const auto range = stalePlaneRange(other);
         if (range == plane || range.first != held.begin) return false;
+        if (other.stencilUnstored || other.SplitsUnit(plane.first) || other.SplitsUnit(plane.second)) return false;
         if (other.stencilStale) {
             const auto stencil = staleStencilRange(other);
             if (stencil.first < plane.second && plane.first < stencil.second) return false;
@@ -6933,7 +6942,7 @@ void bindSurface(const Context& context, DepthSurface* surface, const DepthTarge
             const auto otherPlane = stalePlaneRange(*other);
             if (otherPlane == plane || otherPlane.first >= plane.second || plane.first >= otherPlane.second) continue;
             other->ClearStale(other->StaleUnitsIn(other->MirrorBytes(), plane.first, plane.second));
-            other->DropMirror();
+            if (!other->MirrorPendingBeside(plane.first, plane.second)) other->DropMirror();
         }
     }
     if (depthWritten || cleared) retireCrossedSurfaces(*surface);

@@ -1,3 +1,4 @@
+#include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
@@ -27,8 +28,11 @@
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <semaphore>
 #include <span>
 #include <string>
+#include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -44,18 +48,23 @@ using DepthFastClearHarness::Surface;
 
 constexpr VkExtent2D PlaneExtent{384, 200};
 constexpr VkExtent2D SmallExtent{128, 128};
+constexpr VkExtent2D GcnExtent{512, 128};
+constexpr VkExtent2D SmallGcnExtent{256, 128};
 constexpr std::size_t Block = 65536;
 constexpr std::size_t Units = 6;
 constexpr std::size_t PlaneBytes = Units * Block;
 constexpr std::size_t UnitTexels = Block / sizeof(float);
 constexpr std::size_t PlaneTexels = static_cast<std::size_t>(PlaneExtent.width) * PlaneExtent.height;
 constexpr std::size_t SmallTexels = static_cast<std::size_t>(SmallExtent.width) * SmallExtent.height;
+constexpr std::size_t GcnTexels = static_cast<std::size_t>(GcnExtent.width) * GcnExtent.height;
+constexpr std::size_t SmallGcnTexels = static_cast<std::size_t>(SmallGcnExtent.width) * SmallGcnExtent.height;
 constexpr std::size_t Blocks = 64;
 constexpr float Cleared = 1.0f;
 constexpr float Untouched = 0.125f;
 constexpr float Older = 0.5f;
 constexpr float Newer = 0.25f;
 constexpr std::uint32_t ExpandedHtile = 0xfffc000fu;
+constexpr std::uint8_t StencilMark = 0x5au;
 
 alignas(256) std::array<std::byte, PlaneTexels * 4u> Colors{};
 
@@ -81,6 +90,38 @@ std::byte* AllocateBlocks(std::size_t bytes) {
 std::size_t Texels(std::size_t unit) {
     return unit < 3u ? UnitTexels : 128u * (PlaneExtent.height - 128u);
 }
+
+std::size_t GcnBytes(VkExtent2D extent) {
+    return static_cast<std::size_t>(AgcDriver::Graphics::ComputeGcnMipLayout(AgcDriver::Graphics::TextureTileMode::kGcnDepth2D64, 22u, extent.width, extent.height, extent.width, false, 1u).front().tiledSize);
+}
+
+class QueuedRead {
+public:
+    explicit QueuedRead(std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges) {
+        Queue().Enqueue([this] {
+            running.release();
+            finish.acquire();
+        }, {});
+        running.acquire();
+        Queue().Enqueue([] {}, {}, 0, {}, std::move(ranges));
+    }
+
+    ~QueuedRead() {
+        finish.release();
+        while (Queue().Outstanding() != 0u) std::this_thread::yield();
+    }
+
+    QueuedRead(const QueuedRead&) = delete;
+    QueuedRead& operator=(const QueuedRead&) = delete;
+
+private:
+    static AgcDriver::DriverDetail::DrawPipeline& Queue() {
+        return AgcDriver::DriverDetail::DrawPipeline::Queue0();
+    }
+
+    std::binary_semaphore running{0};
+    std::binary_semaphore finish{0};
+};
 
 class Planes {
 public:
@@ -117,9 +158,17 @@ public:
 
     std::uint32_t MapWithStencil(std::size_t block, std::size_t stencilBlock, std::size_t htile, float depth) {
         const Surface surface{At(block), At(stencilBlock), Htile(htile), false, VK_FORMAT_D32_SFLOAT_S8_UINT, 0, 0, AgcDriver::Graphics::XorSwizzleMode(AgcDriver::Graphics::TextureTileMode::kZ64KBX)};
-        const VkStencilOpState stencil{VK_STENCIL_OP_REPLACE, VK_STENCIL_OP_REPLACE, VK_STENCIL_OP_REPLACE, VK_COMPARE_OP_ALWAYS, 0xffu, 0xffu, 0x5au};
+        const VkStencilOpState stencil{VK_STENCIL_OP_REPLACE, VK_STENCIL_OP_REPLACE, VK_STENCIL_OP_REPLACE, VK_COMPARE_OP_ALWAYS, 0xffu, 0xffu, StencilMark};
         const DrawOptions options{.depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS, .stencilTest = true, .stencil = stencil, .minDepth = depth, .maxDepth = depth};
         const auto covered = Draw(device, shaders, surface, options, PlaneExtent, std::span(Colors));
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        return covered;
+    }
+
+    std::uint32_t Gcn(std::uint64_t depth, std::uint64_t stencil, const DrawOptions& options, VkExtent2D extent) {
+        Surface surface{depth, stencil, 0, false, stencil != 0u ? VK_FORMAT_D32_SFLOAT_S8_UINT : VK_FORMAT_D32_SFLOAT};
+        surface.gcnTileMode = AgcDriver::Graphics::TextureTileMode::kGcnDepth2D64;
+        const auto covered = Draw(device, shaders, surface, options, extent, std::span(Colors).first(static_cast<std::size_t>(extent.width) * extent.height * 4u));
         AgcDriver::GuestMemory::BumpCollectEpoch();
         return covered;
     }
@@ -159,6 +208,12 @@ public:
         const auto* first = reinterpret_cast<const float*>(memory) + block * UnitTexels;
         const auto held = static_cast<std::size_t>(std::count(first, first + UnitTexels, depth));
         Require(held == count, what + ": block " + std::to_string(block) + " holds " + std::to_string(held) + " texels of " + std::to_string(depth) + " instead of " + std::to_string(count) + ", the first one is " + std::to_string(*first));
+    }
+
+    void RequireStencil(std::size_t block, const std::string& what) const {
+        const auto* first = reinterpret_cast<const std::uint8_t*>(memory) + block * Block;
+        const auto held = static_cast<std::size_t>(std::count(first, first + 2u * Block, StencilMark));
+        Require(held == PlaneTexels, what + ": " + std::to_string(held) + " of " + std::to_string(PlaneTexels) + " texels are in memory");
     }
 
 private:
@@ -291,6 +346,106 @@ void TestAlternatingMapsKeepTheirSurfaces(Planes& planes) {
     Require(AgcDriver::Graphics::DepthSurfacesReleased() == released, "maps that take turns every present had their surfaces released");
 }
 
+DrawOptions DepthOnly(float depth, bool write) {
+    return {.depthWrite = write, .depthCompare = write ? VK_COMPARE_OP_ALWAYS : VK_COMPARE_OP_EQUAL, .minDepth = depth, .maxDepth = depth};
+}
+
+DrawOptions StencilOnly(bool write) {
+    const VkStencilOpState stencil{VK_STENCIL_OP_KEEP, write ? VK_STENCIL_OP_REPLACE : VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, write ? VK_COMPARE_OP_ALWAYS : VK_COMPARE_OP_EQUAL, 0xffu, write ? 0xffu : 0u, StencilMark};
+    return {.depthTest = false, .stencilTest = true, .stencil = stencil};
+}
+
+void TestPartOfAWholeUnitPlane(Planes& planes, std::size_t older, std::size_t newer) {
+    planes.Begin();
+    const std::string what = std::string("a map over the ") + (older < newer ? "end" : "beginning") + " of a PS4-tiled one, whose plane is stored as one unit";
+    Require(planes.Gcn(planes.At(older), 0, DepthOnly(Older, true), GcnExtent) == GcnTexels, "the PS4-tiled map's draw did not cover it");
+    planes.ClearHtile(1);
+    Require(planes.Map(newer, 1, Newer) == PlaneTexels, "the draw of " + what + " did not cover it");
+    Require(DepthSurfaceAt(planes.At(older)), what + ", retired its surface");
+    planes.Bind(20, 2);
+    const auto held = planes.Gcn(planes.At(older), 0, DepthOnly(Older, false), GcnExtent);
+    Require(held == GcnTexels, what + ", left its depth in " + std::to_string(held) + " of " + std::to_string(GcnTexels) + " samples");
+}
+
+void TestCoveredWholeUnitPlane(Planes& planes) {
+    planes.Begin();
+    Require(planes.Gcn(planes.At(2), 0, DepthOnly(Older, true), SmallGcnExtent) == SmallGcnTexels, "the small PS4-tiled map's draw did not cover it");
+    planes.ClearHtile(0);
+    Require(planes.Map(0, 0, Newer) == PlaneTexels, "the draw of a map over the whole PS4-tiled one did not cover it");
+    Require(!DepthSurfaceAt(planes.At(2)), "a map over the whole of a PS4-tiled one left its surface live");
+    planes.Store(0, Units);
+    for (std::size_t unit = 0; unit < Units; ++unit) planes.RequireBlock(unit, Newer, Texels(unit), "the map over a PS4-tiled one in memory");
+}
+
+void TestMapAcrossBlocksOfTheOlderOne(Planes& planes) {
+    planes.Begin();
+    planes.ClearHtile(0);
+    Require(planes.Map(0, 0, Older) == PlaneTexels, "the older map's draw did not cover it");
+    Require(planes.Gcn(planes.At(2) + Block / 2u, 0, DepthOnly(Newer, true), SmallGcnExtent) == SmallGcnTexels, "the draw of a PS4-tiled map that starts inside a block did not cover it");
+    Require(DepthSurfaceAt(planes.At(0)), "a map that starts and ends inside blocks of an older one retired its surface");
+    planes.Bind(20, 2);
+    const auto held = planes.Map(0, 0, Older, false, VK_COMPARE_OP_EQUAL);
+    Require(held == PlaneTexels, std::to_string(held) + " of " + std::to_string(PlaneTexels) + " samples of a map hold its depth after a newer one was drawn over parts of two of its blocks");
+}
+
+void TestStencilThatCannotBeStored(Planes& planes) {
+    planes.Begin();
+    Require(planes.Gcn(planes.At(2), planes.At(30), DepthOnly(Older, true), SmallGcnExtent) == SmallGcnTexels, "the depth draw of the small PS4-tiled map did not cover it");
+    Require(planes.Gcn(planes.At(2), planes.At(30), StencilOnly(true), SmallGcnExtent) == SmallGcnTexels, "the stencil draw of the small PS4-tiled map did not cover it");
+    planes.ClearHtile(0);
+    Require(planes.Map(0, 0, Newer) == PlaneTexels, "the draw of a map over the PS4-tiled depth plane did not cover it");
+    Require(DepthSurfaceAt(planes.At(2)), "a map over the depth plane alone retired a surface whose stencil cannot be stored");
+    planes.Bind(20, 2);
+    const auto held = planes.Gcn(planes.At(2), planes.At(30), StencilOnly(false), SmallGcnExtent);
+    Require(held == SmallGcnTexels, std::to_string(held) + " of " + std::to_string(SmallGcnTexels) + " samples hold the stencil of a PS4-tiled map after a newer map was drawn over its depth plane");
+}
+
+void TestHeldStencilStoreSurvivesTheRelease(Planes& planes) {
+    planes.Begin();
+    {
+        const QueuedRead read({{planes.At(20), planes.At(22)}});
+        planes.ClearHtile(0);
+        Require(planes.MapWithStencil(0, 20, 0, Older) == PlaneTexels, "the older map's draw did not cover it");
+        planes.ClearHtile(1);
+        Require(planes.Map(1, 1, Newer) == PlaneTexels, "the newer map's draw did not cover it");
+        planes.Bind(40, 2);
+    }
+    planes.Finish();
+    planes.RequireStencil(20, "the stencil of a crossed map whose store a queued draw held back when a new surface was made");
+}
+
+void TestHeldStoreBesideALaterMap(Planes& planes, std::size_t older, std::size_t newer, std::size_t third) {
+    planes.Begin();
+    const std::size_t unit = older < newer ? 0u : Units - 1u;
+    {
+        const QueuedRead read({{planes.At(older + unit), planes.At(older + unit + 1u)}});
+        planes.ClearHtile(0);
+        Require(planes.Map(older, 0, Older) == PlaneTexels, "the older map's draw did not cover it");
+        planes.ClearHtile(1);
+        Require(planes.Map(newer, 1, Newer) == PlaneTexels, "the newer map's draw did not cover it");
+        planes.ClearHtile(2);
+        Require(planes.Map(third, 2, Newer) == PlaneTexels, "the third map's draw did not cover it");
+    }
+    planes.Finish();
+    planes.RequireBlock(older + unit, Older, Texels(unit), std::string("the rest of a crossed map whose store a queued draw held back when a third map was drawn over its ") + (older < newer ? "end" : "beginning"));
+}
+
+void TestHeldStoreUnderALaterMap(Planes& planes) {
+    planes.Begin();
+    {
+        const QueuedRead read({{planes.At(5), planes.At(6)}});
+        planes.ClearHtile(0);
+        Require(planes.Map(0, 0, Older) == PlaneTexels, "the older map's draw did not cover it");
+        planes.ClearHtile(1);
+        Require(planes.Map(2, 1, Newer, true, VK_COMPARE_OP_ALWAYS, SmallExtent) == SmallTexels, "the smaller map's draw did not cover it");
+        planes.ClearHtile(2);
+        Require(planes.Map(5, 2, Newer) == PlaneTexels, "the third map's draw did not cover it");
+    }
+    planes.Store(5, Units);
+    planes.Finish();
+    for (std::size_t unit = 0; unit < Units; ++unit) planes.RequireBlock(5u + unit, Newer, Texels(unit), "the third map, drawn over the end of a crossed one whose store a queued draw held back");
+}
+
 void TestReadingKeepsTheCrossedSurface(Planes& planes) {
     planes.Begin();
     planes.ClearHtile(0);
@@ -345,6 +500,7 @@ int main() {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         Require(AgcDriver::Graphics::DepthSliceBytes(PlaneExtent, 4u) == PlaneBytes, "the 384x200 depth plane is not six 64 KiB tiles");
+        Require(GcnBytes(GcnExtent) == 4u * Block && GcnBytes(SmallGcnExtent) == 2u * Block, "the PS4-tiled depth planes take " + std::to_string(GcnBytes(GcnExtent)) + " and " + std::to_string(GcnBytes(SmallGcnExtent)) + " bytes instead of four blocks and two");
         const auto shaders = Compile(*device);
         Planes planes(*device, shaders);
         if (!AgcDriver::GuestMemory::WriteWatched() || !AgcDriver::GuestMemory::Watched(planes.At(0), Blocks * Block)) {
@@ -360,6 +516,15 @@ int main() {
         TestBackAndForth(planes);
         TestUnusedCrossedSurfaceGoesWithoutANewOne(planes);
         TestAlternatingMapsKeepTheirSurfaces(planes);
+        TestPartOfAWholeUnitPlane(planes, 0, 1);
+        TestPartOfAWholeUnitPlane(planes, 4, 0);
+        TestCoveredWholeUnitPlane(planes);
+        TestMapAcrossBlocksOfTheOlderOne(planes);
+        TestStencilThatCannotBeStored(planes);
+        TestHeldStencilStoreSurvivesTheRelease(planes);
+        TestHeldStoreBesideALaterMap(planes, 0, 1, 4);
+        TestHeldStoreBesideALaterMap(planes, 4, 3, 0);
+        TestHeldStoreUnderALaterMap(planes);
         TestReadingKeepsTheCrossedSurface(planes);
         TestNeighboursStay(planes);
         for (const bool whileLive : {true, false}) {
