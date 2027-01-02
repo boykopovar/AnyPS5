@@ -36,9 +36,10 @@ void KeyboardInput::HandleEvent(const SDL_Event& event, unsigned windowId) {
         case SDL_WINDOWEVENT:
             if (event.window.windowID != windowId) return;
             if (event.window.event == SDL_WINDOWEVENT_FOCUS_LOST) {
+                const bool wasSuspended = suspended;
                 UpdateCapture();
                 focused = false;
-                if (suspended) return;
+                if (wasSuspended || suspended) return;
                 input.resetKeys = true;
             } else if (event.window.event == SDL_WINDOWEVENT_FOCUS_GAINED) {
                 focused = true;
