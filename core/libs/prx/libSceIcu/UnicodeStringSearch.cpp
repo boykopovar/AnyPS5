@@ -11,6 +11,9 @@
 #include "prx/libSceIcu/UnicodeStringSearch.hpp"
 #include "prx/libSceIcu/GuestUnicodeString.hpp"
 #include "prx/libSceIcu/Utf16Search.hpp"
+#include "prx/libSceIcu/Utf32.hpp"
+#include "prx/libSceIcu/include/LegacyExports.hpp"
+#include "prx/libc/include/General.hpp"
 #include <algorithm>
 #include <cstdint>
 
@@ -25,6 +28,17 @@ icu::UnicodeString Read(const Icu::UnicodeString* object, const char* caller) {
 }
 
 extern "C" {
+
+std::int32_t APS5_VABI _ZNK6icu_6813UnicodeString7toUTF32EPiiR10UErrorCode_nid_postfix(const Icu::UnicodeString* self, std::int32_t* output,
+    std::int32_t capacity, std::int32_t* error) {
+    std::int32_t raw = 0;
+    if (!GuestCopyIn_nid_no_patch(&raw, error, sizeof(raw))) GuestFault_nid_no_patch(__func__);
+    if (raw > 0) return 0;
+    const auto text = Read(self, __func__);
+    std::int32_t length = 0;
+    u_strToUTF32WithSub_nid_postfix(output, capacity, &length, text.getBuffer(), text.length(), 0xfffd, nullptr, error);
+    return length;
+}
 
 std::int32_t APS5_VABI _ZNK6icu_6813UnicodeString11lastIndexOfEDs_nid_postfix(const Icu::UnicodeString* self, char16_t unit) {
     return Read(self, __func__).lastIndexOf(unit);
