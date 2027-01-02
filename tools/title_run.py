@@ -1976,6 +1976,21 @@ def saved_smoke_title(title):
             "groups": {cache: saved_smoke_group(runs) for cache, runs in groups.items() if runs}}
 
 
+def mixed_smoke_outcomes(titles):
+    mixed = []
+    for title_id, title in titles.items():
+        for side in ("baseline", "candidate"):
+            entry = title[side]
+            if entry is None:
+                continue
+            for cache, group in entry["groups"].items():
+                counts = dict(sorted(Counter(group["outcomes"]).items()))
+                if len(counts) > 1:
+                    mixed.append({"title": title["name"], "id": title_id, "side": side,
+                                  "cache": cache, "outcomes": counts})
+    return mixed
+
+
 def render_saved_smoke_comparison(titles):
     lines = ["FPS uses recorded samples from rendering runs. Cold and warm are saved run labels.", "",
              "| Title | ID | Side | Version | Cache | Outcomes | FPS samples | Median FPS | FPS range |",
@@ -1995,6 +2010,15 @@ def render_saved_smoke_comparison(titles):
                 row = heading + [entry["version"] or "-", cache, outcomes,
                                  f"{fps['count']}/{len(group['outcomes'])}", display(fps["median"]), bounds]
                 lines.append("| " + " | ".join(map(markdown_cell, row)) + " |")
+    mixed = mixed_smoke_outcomes(titles)
+    if mixed:
+        lines.extend(["", "Mixed outcomes within cache groups:", "",
+                      "| Title | ID | Side | Cache | Outcomes |",
+                      "| --- | --- | --- | --- | --- |"])
+        for entry in mixed:
+            outcomes = ", ".join(f"{name} {count}" for name, count in entry["outcomes"].items())
+            row = [entry["title"], entry["id"], entry["side"].capitalize(), entry["cache"], outcomes]
+            lines.append("| " + " | ".join(map(markdown_cell, row)) + " |")
     return "\n".join(lines)
 
 
@@ -2021,7 +2045,9 @@ def compare_saved_smoke_runs(argv):
         titles[title_id] = {"name": (after or before)["name"], "baseline": saved_smoke_title(before),
                             "candidate": saved_smoke_title(after)}
     if args.json:
-        print(json.dumps({"format": "title-run-repeatability", "version": 1, "titles": titles}, indent=2, allow_nan=False))
+        result = {"format": "title-run-repeatability", "version": 1, "titles": titles,
+                  "mixed_outcomes": mixed_smoke_outcomes(titles)}
+        print(json.dumps(result, indent=2, allow_nan=False))
     else:
         print(render_saved_smoke_comparison(titles))
     return 0

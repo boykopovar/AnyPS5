@@ -3252,6 +3252,32 @@ class SavedSmokeComparisonTests(unittest.TestCase):
                          {"count": 0, "min": None, "median": None, "max": None})
         self.assertEqual(title["candidate"]["groups"]["unknown"]["fps"]["median"], 21.0)
 
+    def test_mixed_outcome_summary_is_limited_to_each_side_and_cache_group(self):
+        baseline = {"titles": {"PPSA00001": {"name": "Game", "runs": [
+            {"cache": "warm", "outcome": "rendering", "fps": 60.0},
+            {"cache": "warm", "outcome": "crashed", "fps": 0.0},
+            {"cache": "cold", "outcome": "crashed", "fps": 0.0},
+            {"outcome": "rendering", "fps": 60.0},
+            {"outcome": "crashed", "fps": 0.0},
+        ]}}}
+        candidate = {"titles": {"PPSA00001": {"name": "Game", "runs": [
+            {"cache": "cold", "outcome": "crashed", "fps": 0.0},
+            {"cache": "warm", "outcome": "rendering", "fps": 60.0},
+        ]}}}
+
+        result = self.compare(baseline, candidate, "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        mixed = json.loads(result.stdout)["mixed_outcomes"]
+        self.assertEqual([(entry["side"], entry["cache"]) for entry in mixed],
+                         [("baseline", "warm"), ("baseline", "unknown")])
+        self.assertEqual(mixed[0]["outcomes"], {"crashed": 1, "rendering": 1})
+
+        table = self.compare(baseline, candidate)
+        self.assertEqual(table.returncode, 0, table.stderr)
+        self.assertIn("Mixed outcomes within cache groups:", table.stdout)
+        self.assertIn("| Game | PPSA00001 | Baseline | warm | crashed 1, rendering 1 |", table.stdout)
+        self.assertIn("| Game | PPSA00001 | Baseline | unknown | crashed 1, rendering 1 |", table.stdout)
+
     def test_markdown_displays_titles_missing_from_one_side(self):
         baseline = {"titles": {"PPSA00001": {"name": "Old | Title", "version": "01.000.000", "runs": [
             {"cache": "cold", "outcome": "rendering", "fps": 7.5},
@@ -3265,6 +3291,7 @@ class SavedSmokeComparisonTests(unittest.TestCase):
         self.assertIn("Old \\| Title | PPSA00001 | Candidate | - | - | not recorded", result.stdout)
         self.assertIn("Nouveau cinéma | PPSA00002 | Baseline | - | - | not recorded", result.stdout)
         self.assertIn("Nouveau cinéma | PPSA00002 | Candidate | - | warm | crashed 1 | 0/1", result.stdout)
+        self.assertNotIn("Mixed outcomes within cache groups:", result.stdout)
 
     def test_performance_capture_is_rejected_as_a_smoke_summary(self):
         result = self.compare({"titles": {}}, {"format": "anyps5-performance-capture/1", "titles": {}}, "--json")
