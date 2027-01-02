@@ -83,6 +83,7 @@
 #include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 #include "prx/libc/include/General.hpp"
 
+#include <cerrno>
 #include <new>
 #include <stdexcept>
 
@@ -96,6 +97,27 @@ using NKWebKit::JscAbi::HandlesPerBlock;
 
 constexpr std::uint64_t NotCellMask = 0xfffe000000000000 | 0x2;
 
+struct ErrnoGuard {
+    int savedErrno = errno;
+    ~ErrnoGuard() noexcept { errno = savedErrno; }
+};
+
+template<typename T>
+T ReadGuest(const T* source, const char* caller) {
+    T value{};
+    const ErrnoGuard saved;
+    if (!GuestCopyIn_nid_no_patch(&value, source, sizeof(value)))
+        GuestFault_nid_no_patch(caller);
+    return value;
+}
+
+template<typename T>
+void WriteGuest(T* destination, const T& value, const char* caller) {
+    const ErrnoGuard saved;
+    if (!GuestCopyOut_nid_no_patch(destination, &value, sizeof(value)))
+        GuestFault_nid_no_patch(caller);
+}
+
 bool IsCell(std::uint64_t value) {
     return !(value & NotCellMask);
 }
@@ -104,46 +126,63 @@ HandleNode& NodeOf(std::uint64_t* slot) {
     return *reinterpret_cast<HandleNode*>(slot);
 }
 
-HandleSet& HandleSetOf(std::uint64_t* slot) {
-    return *reinterpret_cast<HandleBlock*>(reinterpret_cast<std::uintptr_t>(slot) & ~(HandleBlockSize - 1))->handleSet;
+HandleSet& HandleSetOf(std::uint64_t* slot, const char* caller) {
+    auto* const block = reinterpret_cast<HandleBlock*>(reinterpret_cast<std::uintptr_t>(slot) & ~(HandleBlockSize - 1));
+    HandleSet* const handleSet = ReadGuest(&block->handleSet, caller);
+    if (!handleSet) GuestFault_nid_no_patch(caller);
+    return *handleSet;
 }
 
-void Remove(HandleNode& node) {
-    node.prev->next = node.next;
-    node.next->prev = node.prev;
-    node.prev = nullptr;
-    node.next = nullptr;
+void Remove(HandleNode& node, const char* caller) {
+    HandleNode* const prev = ReadGuest(&node.prev, caller);
+    HandleNode* const next = ReadGuest(&node.next, caller);
+    if (!prev || !next) GuestFault_nid_no_patch(caller);
+    WriteGuest(&prev->next, next, caller);
+    WriteGuest(&next->prev, prev, caller);
+    HandleNode* const nullNode = nullptr;
+    WriteGuest(&node.prev, nullNode, caller);
+    WriteGuest(&node.next, nullNode, caller);
 }
 
-void Push(HandleNode& sentinel, HandleNode& node) {
-    node.prev = &sentinel;
-    node.next = sentinel.next;
-    sentinel.next->prev = &node;
-    sentinel.next = &node;
+void Push(HandleNode& sentinel, HandleNode& node, const char* caller) {
+    HandleNode* const first = ReadGuest(&sentinel.next, caller);
+    if (!first) GuestFault_nid_no_patch(caller);
+    HandleNode* const sentinelPtr = &sentinel;
+    HandleNode* const nodePtr = &node;
+    WriteGuest(&node.prev, sentinelPtr, caller);
+    WriteGuest(&node.next, first, caller);
+    WriteGuest(&first->prev, nodePtr, caller);
+    WriteGuest(&sentinel.next, nodePtr, caller);
 }
 
-void PushFree(HandleSet& handles, HandleNode& node) {
-    node.next = handles.freeList;
-    handles.freeList = &node;
+void PushFree(HandleSet& handles, HandleNode& node, const char* caller) {
+    HandleNode* const head = ReadGuest(&handles.freeList, caller);
+    WriteGuest(&node.next, head, caller);
+    HandleNode* const nodePtr = &node;
+    WriteGuest(&handles.freeList, nodePtr, caller);
 }
 
-std::uint64_t* Allocate(HandleSet& handles) {
-    if (!handles.freeList) _ZN3JSC9HandleSet4growEv(&handles);
-    HandleNode* const node = handles.freeList;
-    handles.freeList = node->next;
-    new (node) HandleNode{};
-    Push(handles.immediateList, *node);
+std::uint64_t* Allocate(HandleSet& handles, const char* caller) {
+    if (!ReadGuest(&handles.freeList, caller)) _ZN3JSC9HandleSet4growEv(&handles);
+    HandleNode* const node = ReadGuest(&handles.freeList, caller);
+    if (!node) GuestFault_nid_no_patch(caller);
+    HandleNode* const nextFree = ReadGuest(&node->next, caller);
+    WriteGuest(&handles.freeList, nextFree, caller);
+    const HandleNode empty{};
+    WriteGuest(node, empty, caller);
+    Push(handles.immediateList, *node, caller);
     return &node->value;
 }
 
-void Write(std::uint64_t* slot, std::uint64_t value) {
-    if (!value != !*slot || IsCell(value) != IsCell(*slot)) {
-        HandleSet& handles = HandleSetOf(slot);
+void Write(std::uint64_t* slot, std::uint64_t value, const char* caller) {
+    const std::uint64_t previous = ReadGuest(slot, caller);
+    if (!value != !previous || IsCell(value) != IsCell(previous)) {
+        HandleSet& handles = HandleSetOf(slot, caller);
         HandleNode& node = NodeOf(slot);
-        Remove(node);
-        Push(value && IsCell(value) ? handles.strongList : handles.immediateList, node);
+        Remove(node, caller);
+        Push(value && IsCell(value) ? handles.strongList : handles.immediateList, node, caller);
     }
-    *slot = value;
+    WriteGuest(slot, value, caller);
 }
 
 }  // namespace
@@ -155,20 +194,22 @@ void RequireKnownHandles(const char* name) {
 }
 
 Strong::Strong(const Strong& other) {
-    if (!other.slot) return;
+    std::uint64_t* const otherSlot = ReadGuest(&other.slot, __func__);
+    if (!otherSlot) return;
     RequireKnownHandles("JSC::HandleSet of another WebKit than 613");
-    slot = Allocate(HandleSetOf(other.slot));
-    Write(slot, other.Get());
+    slot = Allocate(HandleSetOf(otherSlot, __func__), __func__);
+    Write(slot, ReadGuest(otherSlot, __func__), __func__);
 }
 
 Strong& Strong::operator=(const Strong& other) {
-    if (!other.slot) {
+    std::uint64_t* const otherSlot = ReadGuest(&other.slot, __func__);
+    if (!otherSlot) {
         Clear();
         return *this;
     }
     RequireKnownHandles("JSC::HandleSet of another WebKit than 613");
-    if (!slot) slot = Allocate(HandleSetOf(other.slot));
-    Write(slot, other.Get());
+    if (!slot) slot = Allocate(HandleSetOf(otherSlot, __func__), __func__);
+    Write(slot, ReadGuest(otherSlot, __func__), __func__);
     return *this;
 }
 
@@ -176,8 +217,8 @@ void Strong::Clear() {
     if (!slot) return;
     RequireKnownHandles("JSC::HandleSet of another WebKit than 613");
     HandleNode& node = NodeOf(slot);
-    Remove(node);
-    PushFree(HandleSetOf(slot), node);
+    Remove(node, __func__);
+    PushFree(HandleSetOf(slot, __func__), node, __func__);
     slot = nullptr;
 }
 
@@ -188,11 +229,20 @@ extern "C" {
 void APS5_VABI _ZN3JSC9HandleSet4growEv(HandleSet* self) {
     if (!self) throw std::invalid_argument("null JSC::HandleSet");
     NKWebKit::JscAbi::RequireKnownHandles(__func__);
-    auto* const block = new (_ZN3WTF17fastAlignedMallocEmm(HandleBlockSize, HandleBlockSize)) HandleBlock{self->lastBlock, nullptr, self};
-    (self->lastBlock ? self->lastBlock->next : self->firstBlock) = block;
-    self->lastBlock = block;
+    HandleBlock* const lastBlock = ReadGuest(&self->lastBlock, __func__);
+    auto* const block = static_cast<HandleBlock*>(_ZN3WTF17fastAlignedMallocEmm(HandleBlockSize, HandleBlockSize));
+    if (!block) GuestFault_nid_no_patch(__func__);
+    const HandleBlock header{lastBlock, nullptr, self};
+    WriteGuest(block, header, __func__);
+    if (lastBlock) WriteGuest(&lastBlock->next, block, __func__);
+    else WriteGuest(&self->firstBlock, block, __func__);
+    WriteGuest(&self->lastBlock, block, __func__);
     auto* const nodes = reinterpret_cast<HandleNode*>(block + 1);
-    for (std::size_t i = HandlesPerBlock; i--;) PushFree(*self, *new (nodes + i) HandleNode{});
+    const HandleNode empty{};
+    for (std::size_t i = HandlesPerBlock; i--;) {
+        WriteGuest(nodes + i, empty, __func__);
+        PushFree(*self, *(nodes + i), __func__);
+    }
 }
 
 }

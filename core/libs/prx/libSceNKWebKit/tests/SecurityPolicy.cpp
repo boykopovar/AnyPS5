@@ -180,12 +180,106 @@ void TestGuestPointers() {
     std::puts("shouldHideReferrer: unreadable referrers throw and keep errno, reads stop at the scheme");
 }
 
+std::string ReadAscii(const String& string) {
+    if (!string.impl || !string.impl->length) return {};
+    const auto view = NKWebKit::WtfAbi::ViewOf(string.impl);
+    std::string out;
+    out.reserve(view.length);
+    for (unsigned i = 0; i < view.length; ++i) out.push_back(static_cast<char>(NKWebKit::WtfAbi::CodeUnitAt(view, i)));
+    return out;
+}
+
+void MakeUrl(URL& out, std::string_view text) {
+    const URL base{};
+    const String input = MakeString(text, false);
+    _ZN3WTF3URLC2ERKS0_RKNS_6StringEPKNS_15URLTextEncodingE(&out, &base, &input, nullptr);
+}
+
+void CheckHeader(NKWebKit::WebCoreAbi::ReferrerPolicy policy, const URL& url, const String& referrer,
+                 std::string_view expected, int line) {
+    const String actual = _ZN7WebCore14SecurityPolicy22generateReferrerHeaderENS_14ReferrerPolicyERKN3WTF3URLERKNS2_6StringE(
+        policy, &url, &referrer);
+    const std::string text = ReadAscii(actual);
+    if (text != expected) {
+        std::fprintf(stderr, "generateReferrerHeader mismatch at line %d: expected '%.*s' got '%s'\n",
+                     line, static_cast<int>(expected.size()), expected.data(), text.c_str());
+        std::abort();
+    }
+}
+
+void TestGenerateReferrerHeader() {
+    using RP = NKWebKit::WebCoreAbi::ReferrerPolicy;
+    const String httpsRef = MakeString("https://source.example/a/b?q=1", false);
+    const String httpRef = MakeString("http://source.example/a/b?q=1", false);
+    const String fileRef = MakeString("file:///tmp/index.html", false);
+    const String emptyRef;
+
+    URL sameOriginHttps{};
+    MakeUrl(sameOriginHttps, "https://source.example/other");
+    URL crossOriginHttps{};
+    MakeUrl(crossOriginHttps, "https://other.example/path");
+    URL crossOriginHttp{};
+    MakeUrl(crossOriginHttp, "http://other.example/path");
+    URL sameHostHttp{};
+    MakeUrl(sameHostHttp, "http://source.example/other");
+
+    CheckHeader(RP::EmptyString, sameOriginHttps, emptyRef, "", __LINE__);
+    CheckHeader(RP::UnsafeUrl, sameOriginHttps, fileRef, "", __LINE__);
+    CheckHeader(RP::NoReferrer, sameOriginHttps, httpsRef, "", __LINE__);
+    CheckHeader(RP::EmptyString, crossOriginHttps, httpsRef, "https://source.example/a/b?q=1", __LINE__);
+    CheckHeader(RP::EmptyString, crossOriginHttp, httpsRef, "", __LINE__);
+    CheckHeader(RP::NoReferrerWhenDowngrade, crossOriginHttps, httpsRef, "https://source.example/a/b?q=1", __LINE__);
+    CheckHeader(RP::NoReferrerWhenDowngrade, crossOriginHttp, httpsRef, "", __LINE__);
+    CheckHeader(RP::NoReferrerWhenDowngrade, crossOriginHttp, httpRef, "http://source.example/a/b?q=1", __LINE__);
+    CheckHeader(RP::SameOrigin, sameOriginHttps, httpsRef, "https://source.example/a/b?q=1", __LINE__);
+    CheckHeader(RP::SameOrigin, crossOriginHttps, httpsRef, "", __LINE__);
+    CheckHeader(RP::SameOrigin, sameHostHttp, httpsRef, "", __LINE__);
+    CheckHeader(RP::Origin, crossOriginHttps, httpsRef, "https://source.example/", __LINE__);
+    CheckHeader(RP::Origin, crossOriginHttp, httpsRef, "https://source.example/", __LINE__);
+    CheckHeader(RP::StrictOrigin, crossOriginHttps, httpsRef, "https://source.example/", __LINE__);
+    CheckHeader(RP::StrictOrigin, crossOriginHttp, httpsRef, "", __LINE__);
+    CheckHeader(RP::OriginWhenCrossOrigin, sameOriginHttps, httpsRef, "https://source.example/a/b?q=1", __LINE__);
+    CheckHeader(RP::OriginWhenCrossOrigin, crossOriginHttps, httpsRef, "https://source.example/", __LINE__);
+    CheckHeader(RP::OriginWhenCrossOrigin, crossOriginHttp, httpsRef, "https://source.example/", __LINE__);
+    CheckHeader(RP::StrictOriginWhenCrossOrigin, sameOriginHttps, httpsRef, "https://source.example/a/b?q=1", __LINE__);
+    CheckHeader(RP::StrictOriginWhenCrossOrigin, crossOriginHttps, httpsRef, "https://source.example/", __LINE__);
+    CheckHeader(RP::StrictOriginWhenCrossOrigin, crossOriginHttp, httpsRef, "", __LINE__);
+    CheckHeader(RP::UnsafeUrl, crossOriginHttp, httpsRef, "https://source.example/a/b?q=1", __LINE__);
+
+    bool nullRejected = false;
+    try {
+        static_cast<void>(_ZN7WebCore14SecurityPolicy22generateReferrerHeaderENS_14ReferrerPolicyERKN3WTF3URLERKNS2_6StringE(
+            RP::NoReferrer, &sameOriginHttps, nullptr));
+    } catch (const std::invalid_argument&) {
+        nullRejected = true;
+    }
+    Require(nullRejected, __LINE__);
+
+    for (const String* candidate : {&httpsRef, &emptyRef, &fileRef}) {
+        bool invalidPolicyRejected = false;
+        try {
+            static_cast<void>(_ZN7WebCore14SecurityPolicy22generateReferrerHeaderENS_14ReferrerPolicyERKN3WTF3URLERKNS2_6StringE(
+                static_cast<RP>(9), &sameOriginHttps, candidate));
+        } catch (const std::runtime_error&) {
+            invalidPolicyRejected = true;
+        }
+        Require(invalidPolicyRejected, __LINE__);
+    }
+
+    const String releasedSame(sameOriginHttps.impl);
+    const String releasedCrossHttps(crossOriginHttps.impl);
+    const String releasedCrossHttp(crossOriginHttp.impl);
+    const String releasedSameHttp(sameHostHttp.impl);
+    std::puts("generateReferrerHeader: all ReferrerPolicy cases and error guards passed");
+}
+
 }
 
 int main() {
     try {
         Test();
         TestGuestPointers();
+        TestGenerateReferrerHeader();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "SecurityPolicy test exception: %s\n", error.what());
         return 1;
