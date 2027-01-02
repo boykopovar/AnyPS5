@@ -1,7 +1,9 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -20,9 +22,33 @@ using NKWebKit::WtfAbi::String;
 using NKWebKit::WtfAbi::StringImpl;
 using NKWebKit::WtfAbi::StringView;
 
+struct Form {
+    std::size_t engaged;
+    std::size_t protocol;
+    std::size_t host;
+    std::size_t portEngaged;
+    std::size_t portValue;
+    std::size_t writtenBytes;
+};
+
+constexpr Form form610{0, 8, 16, 24, 26, 32};
+constexpr Form form613{24, 0, 8, 18, 16, 25};
+
+struct Program {
+    std::uint32_t sdkVersion;
+    const Form* form;
+};
+
+constexpr Program programs[] = {
+    {0, &form613},          {1, &form610},          {0x03200001, &form610}, {0x05ffffff, &form610}, {0x06000000, &form613},
+    {0x08ffffff, &form613}, {0x09000000, &form610}, {0x13400000, &form610}, {0xffffffff, &form610},
+};
+
+static Program program = programs[0];
+
 static void Check(bool value, int line) {
     if (!value) {
-        std::fprintf(stderr, "legacy security origin tuple check failed at line %d\n", line);
+        std::fprintf(stderr, "legacy security origin tuple check failed at line %d for SDK version %08x\n", line, program.sdkVersion);
         std::fflush(stderr);
         std::_Exit(1);
     }
@@ -62,19 +88,37 @@ static bool Is8Bit(const StringImpl* impl) {
 }
 
 struct Parsed {
-    alignas(8) unsigned char bytes[32];
+    alignas(8) unsigned char bytes[40];
 
     explicit Parsed(const String& identifier) {
         std::memset(bytes, 0xA5, sizeof(bytes));
         Require(fromDatabaseIdentifier(get(), &identifier) == get());
-        Require(bytes[0] == 0 || bytes[0] == 1);
+        Require(bytes[program.form->engaged] <= 1);
+        RequireUntouched(Engaged() ? program.form->writtenBytes : sizeof(LegacyOptionalSecurityOriginTuple));
     }
 
     ~Parsed() {
-        if (!get()->engaged) return;
-        NKWebKit::WtfAbi::Release(get()->value.protocol);
-        NKWebKit::WtfAbi::Release(get()->value.host);
+        if (!Engaged()) return;
+        NKWebKit::WtfAbi::Release(Protocol());
+        NKWebKit::WtfAbi::Release(Host());
     }
+
+    template<typename TValue>
+    TValue Read(std::size_t offset) const {
+        TValue value;
+        std::memcpy(&value, bytes + offset, sizeof(value));
+        return value;
+    }
+
+    void RequireUntouched(std::size_t first) const {
+        for (std::size_t index = first; index < sizeof(bytes); ++index) Require(bytes[index] == 0xA5);
+    }
+
+    bool Engaged() const { return bytes[program.form->engaged] == 1; }
+    StringImpl* Protocol() const { return Read<StringImpl*>(program.form->protocol); }
+    StringImpl* Host() const { return Read<StringImpl*>(program.form->host); }
+    bool PortEngaged() const { return bytes[program.form->portEngaged] == 1; }
+    std::uint16_t PortValue() const { return Read<std::uint16_t>(program.form->portValue); }
 
     LegacyOptionalSecurityOriginTuple* get() {
         return reinterpret_cast<LegacyOptionalSecurityOriginTuple*>(bytes);
@@ -86,16 +130,15 @@ static void RequireOrigin(const std::string& identifier, const std::u16string& p
     const unsigned before = text.impl->refCount;
     const unsigned emptyBefore = Empty()->refCount;
     Parsed parsed(text);
-    const LegacyOptionalSecurityOriginTuple& result = *parsed.get();
-    Check(result.engaged, line);
-    Check(result.value.protocol && result.value.host, line);
-    Check(Units(result.value.protocol) == protocol && Units(result.value.host) == host, line);
-    Check(result.value.port.engaged == (port != 0), line);
-    if (port) Check(result.value.port.value == port, line);
+    Check(parsed.Engaged(), line);
+    Check(parsed.Protocol() && parsed.Host(), line);
+    Check(Units(parsed.Protocol()) == protocol && Units(parsed.Host()) == host, line);
+    Check(parsed.PortEngaged() == (port != 0), line);
+    Check(parsed.PortValue() == port, line);
     Check(text.impl->refCount == before, line);
     const unsigned emptyParts = (protocol.empty() ? 1U : 0U) + (host.empty() ? 1U : 0U);
     Check(Empty()->refCount == emptyBefore + 2 * emptyParts, line);
-    for (const StringImpl* impl : {result.value.protocol, result.value.host}) {
+    for (const StringImpl* impl : {parsed.Protocol(), parsed.Host()}) {
         if (NKWebKit::WtfAbi::ViewOf(impl).length) {
             Check(impl->refCount == 2 && impl != text.impl, line);
             Check(Is8Bit(impl) == Is8Bit(text.impl), line);
@@ -108,12 +151,27 @@ static void RequireOrigin(const std::string& identifier, const std::u16string& p
 static void RequireNothing(const std::string& identifier, int line) {
     const String text = Text(identifier);
     Parsed parsed(text);
-    Check(!parsed.get()->engaged, line);
-    for (std::size_t index = 1; index < sizeof(parsed.bytes); ++index) Check(parsed.bytes[index] == 0xA5, line);
+    Check(!parsed.Engaged(), line);
+    for (std::size_t index = 0; index < sizeof(parsed.bytes); ++index) Check(parsed.bytes[index] == (index == program.form->engaged ? 0 : 0xA5), line);
 }
 
 #define Origin(identifier, protocol, host, port) RequireOrigin((identifier), (protocol), (host), (port), __LINE__)
 #define Nothing(identifier) RequireNothing((identifier), __LINE__)
+
+static void TestTheBytes() {
+    const Parsed parsed(Text("https_a.example_8443"));
+    Require(Units(parsed.Protocol()) == u"https" && Units(parsed.Host()) == u"a.example");
+    if (program.form == &form613) {
+        constexpr unsigned char port[] = {0xfb, 0x20, 1};
+        constexpr unsigned char engaged[] = {1, 0xA5, 0xA5, 0xA5, 0xA5, 0xA5, 0xA5, 0xA5};
+        Require(std::memcmp(parsed.bytes + 16, port, sizeof(port)) == 0);
+        Require(std::memcmp(parsed.bytes + 24, engaged, sizeof(engaged)) == 0);
+    } else {
+        constexpr unsigned char port[] = {0xfb, 0x20};
+        Require(parsed.bytes[0] == 1 && parsed.bytes[24] == 1);
+        Require(std::memcmp(parsed.bytes + 26, port, sizeof(port)) == 0);
+    }
+}
 
 static void TestTheSeparators() {
     Origin("http_example.com_80", u"http", u"example.com", 80);
@@ -133,7 +191,7 @@ static void TestTheSeparators() {
     {
         const String null;
         Parsed parsed(null);
-        Require(!parsed.get()->engaged);
+        Require(!parsed.Engaged());
     }
 }
 
@@ -142,9 +200,11 @@ static void TestThePort() {
     Origin("http_host_0080", u"http", u"host", 80);
     Origin("http_host_00", u"http", u"host", 0);
     Origin("http_host_+80", u"http", u"host", 80);
-    Origin("http_host_-0", u"http", u"host", 0);
+    if (program.form == &form613) Nothing("http_host_-0");
+    else Origin("http_host_-0", u"http", u"host", 0);
     Origin("http_host_ 80", u"http", u"host", 80);
     Origin("http_host_\t\n\r 80", u"http", u"host", 80);
+    Origin("http_host_\v\f80", u"http", u"host", 80);
     Origin("http_host_80abc", u"http", u"host", 80);
     Origin("http_host_80 ", u"http", u"host", 80);
     Origin("http_host_80+1", u"http", u"host", 80);
@@ -156,6 +216,9 @@ static void TestThePort() {
     Nothing("http_host_+");
     Nothing("http_host_-");
     Nothing("http_host_+-80");
+    Nothing("http_host_+ 80");
+    Nothing("http_host_++80");
+    Nothing("http_host_\x1c""80");
     Nothing("http_host_ +");
     Nothing("http_host_x80");
     Nothing("http_host_2147483647");
@@ -170,15 +233,21 @@ static void TestThePort() {
 static void TestWideStrings() {
     Origin("http_\xe4\xb8\xad\xe6\x96\x87_8080", u"http", u"中文", 8080);
     Origin("\xe4\xb8\xad_host_", u"中", u"host", 0);
-    Origin("http_host_\xe2\x80\x83""80\xe4\xb8\xad", u"http", u"host", 80);
-    Origin("http_host_\xe3\x80\x80+443\xe4\xb8\xad", u"http", u"host", 443);
+    Origin("http_host_80\xe4\xb8\xad", u"http", u"host", 80);
+    if (program.form == &form613) {
+        Nothing("http_host_\xe2\x80\x83""80\xe4\xb8\xad");
+        Nothing("http_host_\xe3\x80\x80+443\xe4\xb8\xad");
+    } else {
+        Origin("http_host_\xe2\x80\x83""80\xe4\xb8\xad", u"http", u"host", 80);
+        Origin("http_host_\xe3\x80\x80+443\xe4\xb8\xad", u"http", u"host", 443);
+    }
     Nothing("http_host_\xe4\xb8\xad""80");
     Nothing("http_\xe4\xb8\xad");
     const String wide = Text("http_host_\xe2\x80\x83""80\xe4\xb8\xad");
     Require(!Is8Bit(wide.impl));
     const String narrow = Text("http_host_\xc2\xa0""80");
     Parsed parsed(narrow);
-    Require(!parsed.get()->engaged);
+    Require(!parsed.Engaged());
 }
 
 std::uintptr_t g_rangeStart = 0;
@@ -198,14 +267,15 @@ static void TestChunkBoundary() {
 static void TestIdentifierReadBudget() {
     const std::string identifier(1000, 'a');
     const String text = Text(identifier);
-    LegacyOptionalSecurityOriginTuple parsed{};
+    alignas(8) unsigned char bytes[32]{};
+    auto* const parsed = reinterpret_cast<LegacyOptionalSecurityOriginTuple*>(bytes);
     g_rangeStart = reinterpret_cast<std::uintptr_t>(text.impl->data);
     g_rangeBytes = text.impl->length;
     g_rangeTotal = 0;
     GuestArena::GuestArenaSetHostReadHook_nid_no_patch(&CountRangeHook);
-    Require(fromDatabaseIdentifier(&parsed, &text) == &parsed);
+    Require(fromDatabaseIdentifier(parsed, &text) == parsed);
     GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
-    Require(!parsed.engaged);
+    Require(bytes[program.form->engaged] == 0);
     Require(g_rangeTotal == 2 * identifier.size());
 }
 
@@ -263,12 +333,17 @@ static void TestInvalidArguments() {
 }
 
 int main() {
-    TestTheSeparators();
-    TestThePort();
-    TestWideStrings();
-    TestChunkBoundary();
-    TestIdentifierReadBudget();
-    TestInvalidArguments();
+    for (const Program& tested : programs) {
+        program = tested;
+        ProgramSdkVersion::Set(program.sdkVersion);
+        TestTheBytes();
+        TestTheSeparators();
+        TestThePort();
+        TestWideStrings();
+        TestChunkBoundary();
+        TestIdentifierReadBudget();
+        TestInvalidArguments();
+    }
     std::puts("libSceNKWebKit legacy security origin tuple tests passed");
     return 0;
 }

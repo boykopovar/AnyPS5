@@ -1,0 +1,1 @@
+target_link_libraries(agc_driver_split_mapping_reads_tests PRIVATE libSceAmpr libkernel)

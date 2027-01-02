@@ -29,6 +29,7 @@ struct BufferResource {
     bool read = false;
     bool written = false;
     bool atomic = false;
+    bool ignoresPrevious = false;
     bool formatted = false;
     bool descriptorFormatted = false;
     std::uint32_t formattedReadMask = 0;
@@ -37,6 +38,7 @@ struct BufferResource {
     bool dynamicAccess = false;
     std::uint32_t staticReadExtent = 0;
     bool baseFormattedReads = false;
+    bool returnsData = false;
     std::vector<BufferReadZeroMask> baseReadZeroMasks;
 
     bool operator==(const BufferResource& other) const = default;
@@ -48,27 +50,19 @@ namespace EmulatedCompare {
 inline constexpr std::uint32_t ConvertedSampleUnsupported = 1u << 27u;
 inline constexpr std::uint32_t ConvertedSampleRequiresSingleLevel = 1u << 28u;
 inline constexpr std::uint32_t NativeOffsetUnsupported = 1u << 29u;
-inline constexpr std::uint32_t Unsupported = 1u << 31u;
 inline constexpr std::uint32_t RequiresSingleLevel = 1u << 30u;
+inline constexpr std::uint32_t Unsupported = 1u << 31u;
 inline constexpr std::uint32_t Enabled = 1u << 0u;
-inline constexpr std::uint32_t FunctionShift = 1u;
+[[nodiscard]] inline constexpr bool IsConstantColorCompare(RdnaImageDimension dimension, std::uint32_t state) {
+    return dimension != RdnaImageDimension::Dim3D && (state & Enabled) != 0u;
+}
 inline constexpr std::uint32_t Linear = 1u << 4u;
 inline constexpr std::uint32_t ClampXShift = 5u;
 inline constexpr std::uint32_t ClampYShift = 7u;
-inline constexpr std::uint32_t ReferenceShift = 9u;
-inline constexpr std::uint32_t SingleLevel = 1u << 11u;
-inline constexpr std::uint32_t BorderWhite = 1u << 12u;
 inline constexpr std::uint32_t AddressWrap = 0u;
 inline constexpr std::uint32_t AddressEdge = 1u;
-inline constexpr std::uint32_t AddressBorder = 2u;
-inline constexpr std::uint32_t ReferenceFloat = 0u;
-inline constexpr std::uint32_t ReferenceUnorm = 1u;
-inline constexpr std::uint32_t ReferenceSnorm = 2u;
-inline constexpr std::uint32_t ReferenceZero = 3u;
-[[nodiscard]] inline std::uint32_t Function(std::uint32_t state) { return (state >> FunctionShift) & 0x7u; }
 [[nodiscard]] inline std::uint32_t AddressX(std::uint32_t state) { return (state >> ClampXShift) & 0x3u; }
 [[nodiscard]] inline std::uint32_t AddressY(std::uint32_t state) { return (state >> ClampYShift) & 0x3u; }
-[[nodiscard]] inline std::uint32_t Reference(std::uint32_t state) { return (state >> ReferenceShift) & 0x3u; }
 }
 
 namespace VolumeFilter {
@@ -89,9 +83,15 @@ inline constexpr std::uint32_t ClampXShift = 0u;
 inline constexpr std::uint32_t ClampYShift = 3u;
 inline constexpr std::uint32_t ClampZShift = 6u;
 inline constexpr std::uint32_t BorderShift = 9u;
+inline constexpr std::uint32_t BorderOnesShift = 9u;
 inline constexpr std::uint32_t BorderTransparentBlack = 0u;
 inline constexpr std::uint32_t BorderOpaqueBlack = 1u;
 inline constexpr std::uint32_t BorderOpaqueWhite = 2u;
+inline constexpr std::uint32_t FunctionShift = 11u;
+inline constexpr std::uint32_t LinearXyShift = 14u;
+inline constexpr std::uint32_t LinearZShift = 15u;
+inline constexpr std::uint32_t UnormShift = 16u;
+inline constexpr std::uint32_t Compared = 1u << 17u;
 }
 
 inline constexpr std::uint32_t NoTable = std::numeric_limits<std::uint32_t>::max();
@@ -154,6 +154,7 @@ struct ImageResource {
     std::uint32_t table = NoTable;
     TableOperation tableOperation = TableOperation::Supported;
     bool nestedTable = false;
+    bool laneTable = false;
     bool targetMerge = false;
     ImageOverwrite overwrite;
 
@@ -186,10 +187,11 @@ enum SamplerUse : std::uint16_t {
     SamplerUseAdjust = 1u << 7u,
     SamplerUseNonZeroLod = 1u << 8u,
     SamplerUseGatherLod = 1u << 9u,
+    SamplerUsePackedGather = 1u << 10u,
 };
 
 inline bool ImageSampleExplicitLod(std::uint32_t flags, IrShaderStage stage) {
-    return (flags & (RdnaImageSampleFlagDerivative | RdnaImageSampleFlagLod | RdnaImageSampleFlagLevelZero)) != 0u || stage != IrShaderStage::Pixel;
+    return (flags & (RdnaImageSampleFlagDerivative | RdnaImageSampleFlagLod | RdnaImageSampleFlagLevelZero)) != 0u || (stage != IrShaderStage::Pixel && stage != IrShaderStage::Compute);
 }
 
 struct SamplerResource {
@@ -216,8 +218,10 @@ inline bool SamplesBaseLevelIfUnnormalized(const SamplerResource& sampler) {
     return (sampler.uses & (SamplerUseImplicitLod | SamplerUseGradient)) != 0u && (sampler.uses & ~static_cast<std::uint32_t>(SamplerUseExplicitLod | SamplerUseImplicitLod | SamplerUseGradient | SamplerUseNonZeroLod | SamplerUseOffset)) == 0u && !sampler.depthCompare;
 }
 
-inline bool SamplesScaledIfUnnormalized(const SamplerResource& sampler) {
-    return sampler.table == NoTable && !sampler.depthCompare && (sampler.uses & SamplerUseNonZeroLod) != 0u && (sampler.uses & ~static_cast<std::uint32_t>(SamplerUseExplicitLod | SamplerUseNonZeroLod | SamplerUseOffset)) == 0u;
+// A compute sample without a LOD reads LOD 0 through an unnormalized S#, so it scales like an explicit one. Other stages keep refusing it.
+inline bool SamplesScaledIfUnnormalized(const SamplerResource& sampler, bool compute) {
+    const std::uint32_t implicitLod = compute ? SamplerUseImplicitLod : 0u;
+    return sampler.table == NoTable && !sampler.depthCompare && (sampler.uses & (SamplerUseNonZeroLod | implicitLod)) != 0u && (sampler.uses & ~(SamplerUseExplicitLod | SamplerUseNonZeroLod | SamplerUseOffset | implicitLod)) == 0u;
 }
 
 inline bool MirrorsIfUnnormalized(const SamplerResource& sampler) {
@@ -237,6 +241,7 @@ struct SampledResourcePair {
     std::uint32_t sampler = 0;
     std::uint32_t firstUsePc = 0;
     bool volumeGather = false;
+    bool packedGather = false;
 
     bool operator==(const SampledResourcePair& other) const = default;
 };

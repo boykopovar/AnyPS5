@@ -1,0 +1,10 @@
+add_test_executable(guest_libcxx_filesystem_permissions_tests ${LIBS_INCLUDE_DIR}/tests/GuestLibcxxFilesystemPermissions.cpp)
+target_include_directories(guest_libcxx_filesystem_permissions_tests PRIVATE ${LIBS_INCLUDE_DIR})
+target_link_libraries(guest_libcxx_filesystem_permissions_tests PRIVATE libc libkernel)
+configure_windows_unwind(guest_libcxx_filesystem_permissions_tests)
+add_test(NAME guest_libcxx_filesystem_permissions COMMAND guest_libcxx_filesystem_permissions_tests)
+set_tests_properties(guest_libcxx_filesystem_permissions PROPERTIES TIMEOUT 20)
+if(WIN32)
+    set_tests_properties(guest_libcxx_filesystem_permissions PROPERTIES ENVIRONMENT_MODIFICATION
+        "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
+endif()

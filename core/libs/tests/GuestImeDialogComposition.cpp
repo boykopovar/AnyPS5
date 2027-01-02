@@ -187,6 +187,15 @@ void CheckSelectionAndCaretOffsets() {
     Publish(ImeHostInputKind::Preedit, "a\xf0\x9f\x98\x80z", 2, 1);
     auto view = View();
     Require(view.preedit == u"a\U0001F600z" && view.preeditCursor == 3 && view.preeditSelection == 1, "offsets count a surrogate pair as one character");
+    Publish(ImeHostInputKind::Preedit, "a\t\xf0\x9f\x98\x80z", 2, 1);
+    view = View();
+    Require(view.preedit == u"a\U0001F600z" && view.preeditCursor == 1 && view.preeditSelection == 2, "a stripped tab before the selection moved it off the surrogate pair");
+    Publish(ImeHostInputKind::Preedit, "ab\tcd", 2, 1);
+    view = View();
+    Require(view.preedit == u"abcd" && view.preeditCursor == 2 && view.preeditSelection == 0, "selecting only a stripped tab selected the next character");
+    Publish(ImeHostInputKind::Preedit, "\t\xf0\x9f\x98\x80" "a\xc2\x85" "bc", 2, 2);
+    view = View();
+    Require(view.preedit == u"\U0001F600abc" && view.preeditCursor == 2 && view.preeditSelection == 1, "controls before and within the selection changed its visible characters");
     Publish(ImeHostInputKind::Preedit, "abc", 40, 40);
     view = View();
     Require(view.preeditCursor == 3 && view.preeditSelection == 0, "offsets past the end are clamped");

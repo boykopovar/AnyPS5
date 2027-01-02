@@ -1,4 +1,5 @@
 // Derived from neonmodder123/PS5-WebKit-11.x/Source/WebCore/page/SecurityPolicy.cpp@80f77e94c63ee7202eec3d4b5b1a021dd89011ba
+// Derived from WebKit/WebKit/Source/WebCore/page/SecurityPolicy.cpp@43f3e97af583e463b214bdee5b6277e568522d2e
 /*
  * Copyright (C) 2011 Google Inc. All rights reserved.
  *
@@ -122,6 +123,7 @@
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfValueExports.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libSceNKWebKit/src/SecurityOriginView.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -137,8 +139,11 @@
 namespace {
 
 using NKWebKit::WebCoreAbi::LocalLoadPolicy;
+using NKWebKit::WebCoreAbi::ReferrerPolicy;
 using NKWebKit::WebCoreAbi::SecurityOrigin;
 using NKWebKit::WebCoreAbi::SecurityOriginTuple;
+using NKWebKit::WebCoreAbi::SecurityOriginView;
+using NKWebKit::WebCoreAbi::ViewSecurityOrigin;
 using NKWebKit::WtfAbi::String;
 using NKWebKit::WtfAbi::StringView;
 
@@ -220,6 +225,7 @@ struct OriginAccessEntry {
 
 struct OriginAccessAllowlist {
     SecurityOriginTuple origin;
+    String originText;
     std::vector<OriginAccessEntry> entries;
 };
 
@@ -230,32 +236,14 @@ std::vector<OriginAccessAllowlist>& OriginAccessMap() {
     return *originAccessMap;
 }
 
-const SecurityOrigin& CheckedOrigin(const SecurityOrigin* origin) {
+SecurityOriginView CheckedOrigin(const SecurityOrigin* origin) {
     if (!origin) throw std::invalid_argument("null WebCore::SecurityOrigin");
-    return *origin;
+    return ViewSecurityOrigin(*origin);
 }
 
 const String& CheckedString(const String* string) {
     if (!string) throw std::invalid_argument("null WTF::String");
     return *string;
-}
-
-bool IsOpaque(const SecurityOrigin& origin) {
-    if (origin.data.index > NKWebKit::WebCoreAbi::kSecurityOriginOpaqueIndex) throw std::logic_error("invalid WebCore::SecurityOriginData index");
-    return origin.data.index == NKWebKit::WebCoreAbi::kSecurityOriginOpaqueIndex;
-}
-
-const String& EmptyString() {
-    static const String empty(NKWebKit::WtfAbi::EmptyStringImpl());
-    return empty;
-}
-
-const String& Protocol(const SecurityOrigin& origin) {
-    return IsOpaque(origin) ? EmptyString() : origin.data.storage.tuple.protocol;
-}
-
-const String& Host(const SecurityOrigin& origin) {
-    return IsOpaque(origin) ? EmptyString() : origin.data.storage.tuple.host;
 }
 
 bool Equal(const String& a, const String& b) {
@@ -270,7 +258,7 @@ bool HostIsIPAddress(const String& host) {
     return _ZN3WTF3URL15hostIsIPAddressENS_10StringViewE(NKWebKit::WtfAbi::ViewOf(host.impl));
 }
 
-bool SameTuple(const SecurityOriginTuple& a, const SecurityOriginTuple& b) {
+bool SameTuple(const SecurityOriginTuple& a, const NKWebKit::WebCoreAbi::SecurityOriginDataView& b) {
     const bool samePort = a.port.hasValue == b.port.hasValue && (!a.port.hasValue || a.port.value == b.port.value);
     return Equal(a.protocol, b.protocol) && Equal(a.host, b.host) && samePort;
 }
@@ -302,10 +290,10 @@ bool EndsWith(const StringView& view, const StringView& suffix) {
     return true;
 }
 
-bool MatchesOrigin(const OriginAccessEntry& entry, const SecurityOrigin& origin) {
-    if (!Equal(entry.protocol, Protocol(origin))) return false;
+bool MatchesOrigin(const OriginAccessEntry& entry, const SecurityOriginView& origin) {
+    if (!Equal(entry.protocol, origin.data.protocol)) return false;
     if (entry.subdomainSettings == AllowSubdomains && IsEmpty(entry.host)) return true;
-    const auto& host = Host(origin);
+    const auto& host = origin.data.host;
     if (Equal(entry.host, host)) return true;
     if (entry.subdomainSettings == DisallowSubdomains) return false;
     if (entry.ipAddressSettings == TreatIPAddressAsIPAddress && (entry.hostIsIPAddress || HostIsIPAddress(host))) return false;
@@ -316,9 +304,14 @@ bool MatchesOrigin(const OriginAccessEntry& entry, const SecurityOrigin& origin)
         && EndsWith(hostView, entryHostView);
 }
 
-std::vector<OriginAccessAllowlist>::iterator FindAllowlist(const SecurityOrigin& origin) {
+std::vector<OriginAccessAllowlist>::iterator FindAllowlist(const SecurityOrigin* origin) {
     auto& map = OriginAccessMap();
-    return std::find_if(map.begin(), map.end(), [&](const OriginAccessAllowlist& list) { return SameTuple(list.origin, origin.data.storage.tuple); });
+    if (NKWebKit::ProgramWebKitVersion() == NKWebKit::WebKitVersion::V610) {
+        const String originText = _ZNK7WebCore14SecurityOrigin8toStringEv(origin);
+        return std::find_if(map.begin(), map.end(), [&](const OriginAccessAllowlist& list) { return Equal(list.originText, originText); });
+    }
+    const auto data = ViewSecurityOrigin(*origin).data;
+    return std::find_if(map.begin(), map.end(), [&](const OriginAccessAllowlist& list) { return SameTuple(list.origin, data); });
 }
 
 }
@@ -347,14 +340,27 @@ bool SecurityPolicyAllowSubstituteDataAccessToLocal() {
 }
 
 bool SecurityPolicyIsAccessAllowed(const SecurityOrigin& activeOrigin, const SecurityOrigin& targetOrigin) {
-    if (IsOpaque(activeOrigin)) return false;
+    if (ViewSecurityOrigin(activeOrigin).isUnique && NKWebKit::ProgramWebKitVersion() != NKWebKit::WebKitVersion::V610) return false;
+    const auto target = ViewSecurityOrigin(targetOrigin);
     std::lock_guard locker(originAccessMapLock);
-    const auto list = FindAllowlist(activeOrigin);
+    const auto list = FindAllowlist(&activeOrigin);
     if (list == OriginAccessMap().end()) return false;
     for (const auto& entry : list->entries) {
-        if (MatchesOrigin(entry, targetOrigin)) return true;
+        if (MatchesOrigin(entry, target)) return true;
     }
     return false;
+}
+
+}
+
+namespace {
+
+String ShareReferrer(const String* referrer) {
+    NKWebKit::WtfAbi::StringImpl* impl = nullptr;
+    const int savedErrno = errno;
+    RequireCopied(GuestCopyIn_nid_no_patch(&impl, &referrer->impl, sizeof(impl)), savedErrno, "referrer");
+    if (impl) impl->refCount += 2U;
+    return String(impl);
 }
 
 }
@@ -376,27 +382,78 @@ bool APS5_VABI _ZN7WebCore14SecurityPolicy18shouldHideReferrerERKN3WTF3URLERKNS1
     return !urlIsSecureURL;
 }
 
+String APS5_VABI _ZN7WebCore14SecurityPolicy22generateReferrerHeaderENS_14ReferrerPolicyERKN3WTF3URLERKNS2_6StringE(
+    ReferrerPolicy referrerPolicy, const NKWebKit::WtfAbi::URL* url, const String* referrer) {
+    if (!referrer) throw std::invalid_argument("null WTF::String reference");
+    if (static_cast<std::uint8_t>(referrerPolicy) > static_cast<std::uint8_t>(ReferrerPolicy::UnsafeUrl))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    const std::u16string prefix = ProtocolPrefix(referrer);
+    const bool referrerIsSecureURL = ProtocolIs(prefix, "https");
+    const bool referrerIsWebURL = referrerIsSecureURL || ProtocolIs(prefix, "http");
+    if (!referrerIsWebURL) return String();
+
+    switch (referrerPolicy) {
+    case ReferrerPolicy::EmptyString:
+    case ReferrerPolicy::NoReferrerWhenDowngrade:
+        break;
+    case ReferrerPolicy::NoReferrer:
+        return String();
+    case ReferrerPolicy::SameOrigin: {
+        const auto origin = _ZN7WebCore14SecurityOrigin16createFromStringERKN3WTF6StringE(referrer);
+        if (!_ZNK7WebCore14SecurityOrigin10canRequestERKN3WTF3URLE(origin.get(), url)) return String();
+        break;
+    }
+    case ReferrerPolicy::Origin:
+        return NKWebKit::WebCoreAbi::SecurityPolicyReferrerToOriginString(*referrer);
+    case ReferrerPolicy::StrictOrigin:
+        if (_ZN7WebCore14SecurityPolicy18shouldHideReferrerERKN3WTF3URLERKNS1_6StringE(url, referrer)) return String();
+        return NKWebKit::WebCoreAbi::SecurityPolicyReferrerToOriginString(*referrer);
+    case ReferrerPolicy::OriginWhenCrossOrigin: {
+        const auto origin = _ZN7WebCore14SecurityOrigin16createFromStringERKN3WTF6StringE(referrer);
+        if (!_ZNK7WebCore14SecurityOrigin10canRequestERKN3WTF3URLE(origin.get(), url))
+            return NKWebKit::WebCoreAbi::SecurityPolicyReferrerToOriginString(*referrer);
+        break;
+    }
+    case ReferrerPolicy::StrictOriginWhenCrossOrigin: {
+        const auto origin = _ZN7WebCore14SecurityOrigin16createFromStringERKN3WTF6StringE(referrer);
+        if (!_ZNK7WebCore14SecurityOrigin10canRequestERKN3WTF3URLE(origin.get(), url)) {
+            if (_ZN7WebCore14SecurityPolicy18shouldHideReferrerERKN3WTF3URLERKNS1_6StringE(url, referrer)) return String();
+            return NKWebKit::WebCoreAbi::SecurityPolicyReferrerToOriginString(*referrer);
+        }
+        break;
+    }
+    case ReferrerPolicy::UnsafeUrl:
+        return ShareReferrer(referrer);
+    default:
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    }
+
+    return _ZN7WebCore14SecurityPolicy18shouldHideReferrerERKN3WTF3URLERKNS1_6StringE(url, referrer)
+        ? String()
+        : ShareReferrer(referrer);
+}
+
 void APS5_VABI _ZN7WebCore14SecurityPolicy29addOriginAccessAllowlistEntryERKNS_14SecurityOriginERKN3WTF6StringES7_b(const SecurityOrigin* sourceOrigin, const String* destinationProtocol, const String* destinationDomain, bool allowDestinationSubdomains) {
-    const auto& origin = CheckedOrigin(sourceOrigin);
+    const auto origin = CheckedOrigin(sourceOrigin);
     const auto& protocol = CheckedString(destinationProtocol);
     const auto& domain = CheckedString(destinationDomain);
-    if (IsOpaque(origin)) return;
+    if (origin.isUnique) return;
     std::lock_guard locker(originAccessMapLock);
-    auto list = FindAllowlist(origin);
+    auto list = FindAllowlist(sourceOrigin);
     if (list == OriginAccessMap().end()) {
-        const auto& tuple = origin.data.storage.tuple;
-        list = OriginAccessMap().insert(OriginAccessMap().end(), OriginAccessAllowlist{{tuple.protocol, tuple.host, tuple.port}, {}});
+        const auto& data = origin.data;
+        list = OriginAccessMap().insert(OriginAccessMap().end(), OriginAccessAllowlist{{data.protocol, data.host, data.port}, _ZNK7WebCore14SecurityOrigin8toStringEv(sourceOrigin), {}});
     }
     list->entries.push_back(MakeOriginAccessEntry(protocol, domain, allowDestinationSubdomains));
 }
 
 void APS5_VABI _ZN7WebCore14SecurityPolicy32removeOriginAccessAllowlistEntryERKNS_14SecurityOriginERKN3WTF6StringES7_b(const SecurityOrigin* sourceOrigin, const String* destinationProtocol, const String* destinationDomain, bool allowDestinationSubdomains) {
-    const auto& origin = CheckedOrigin(sourceOrigin);
+    const auto origin = CheckedOrigin(sourceOrigin);
     const auto& protocol = CheckedString(destinationProtocol);
     const auto& domain = CheckedString(destinationDomain);
-    if (IsOpaque(origin)) return;
+    if (origin.isUnique) return;
     std::lock_guard locker(originAccessMapLock);
-    auto list = FindAllowlist(origin);
+    auto list = FindAllowlist(sourceOrigin);
     if (list == OriginAccessMap().end()) return;
     const auto entry = MakeOriginAccessEntry(protocol, domain, allowDestinationSubdomains);
     auto& entries = list->entries;

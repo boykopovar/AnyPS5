@@ -114,6 +114,7 @@ int FormatPlain(char* buffer, std::size_t size, const char* format, const void* 
 }
 
 int FormatIntoGuest(char* buffer, std::size_t size, const char* format, const void* arguments) {
+    if (buffer == nullptr && size != 0) GuestFault_nid_no_patch("snprintf");
     if (buffer == nullptr || size == 0) return FormatPlain(buffer, size, format, arguments);
     std::array<char, 512> local;
     local[0] = 0;
@@ -745,8 +746,9 @@ int ScanSource(TSource source, const char* format, bool secure, NextPointer next
         }
         if (!scanned) matched = source.Scan(directive.c_str(), suppress, narrowInteger ? &wideInteger : target, &consumed);
         if constexpr (TSource::Contiguous) if (floating) {
-            const bool outOfRange = consumed > 0 && DecimalOutOfRange(std::string(source.Remaining(), static_cast<std::size_t>(consumed)));
-            errno = outOfRange ? ERANGE : savedError;
+            const std::string field(source.Remaining(), static_cast<std::size_t>(std::max(consumed, 0)));
+            if (!field.empty() && !suppress && length == "l") *static_cast<double*>(target) = SonyStrtodHost_nid_no_patch(field.c_str(), nullptr);
+            errno = !field.empty() && DecimalOutOfRange(field) ? ERANGE : savedError;
         }
         if (consumed < 0 || (!suppress && matched != 1)) {
             const bool inputFailure = TSource::Contiguous ? source.Peek() == EOF : matched == EOF;

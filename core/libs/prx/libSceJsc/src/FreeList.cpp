@@ -25,14 +25,16 @@
  */
 
 #include "prx/libSceJsc/include/FreeListExports.hpp"
+#include "prx/libc/include/General.hpp"
 
 #include <stdexcept>
 
 namespace {
 
-Jsc::HeapAbi::FreeList& Checked(Jsc::HeapAbi::FreeList* self) {
-    if (!self) throw std::invalid_argument("null JSC::FreeList");
-    return *self;
+template<typename TValue>
+void WriteGuest(TValue* destination, TValue value) {
+    if (!GuestCopyOut_nid_no_patch(destination, &value, sizeof(value)))
+        GuestFault_nid_no_patch("libSceJsc: unwritable FreeList");
 }
 
 }  // namespace
@@ -40,21 +42,21 @@ Jsc::HeapAbi::FreeList& Checked(Jsc::HeapAbi::FreeList* self) {
 extern "C" {
 
 void APS5_VABI _ZN3JSC8FreeList14initializeBumpEPcj(Jsc::HeapAbi::FreeList* self, char* payloadEnd, unsigned remaining) {
-    auto& list = Checked(self);
-    list.scrambledHead = 0;
-    list.secret = 0;
-    list.payloadEnd = payloadEnd;
-    list.remaining = remaining;
-    list.originalSize = remaining;
+    if (!self) throw std::invalid_argument("null JSC::FreeList");
+    WriteGuest<std::uintptr_t>(&self->scrambledHead, 0);
+    WriteGuest<std::uintptr_t>(&self->secret, 0);
+    WriteGuest(&self->payloadEnd, payloadEnd);
+    WriteGuest(&self->remaining, remaining);
+    WriteGuest(&self->originalSize, remaining);
 }
 
 void APS5_VABI _ZN3JSC8FreeList14initializeListEPNS_8FreeCellEmj(Jsc::HeapAbi::FreeList* self, Jsc::HeapAbi::FreeCell* head, std::uintptr_t secret, unsigned bytes) {
-    auto& list = Checked(self);
-    list.scrambledHead = reinterpret_cast<std::uintptr_t>(head) ^ secret;
-    list.secret = secret;
-    list.payloadEnd = nullptr;
-    list.remaining = 0;
-    list.originalSize = bytes;
+    if (!self) throw std::invalid_argument("null JSC::FreeList");
+    WriteGuest(&self->scrambledHead, reinterpret_cast<std::uintptr_t>(head) ^ secret);
+    WriteGuest(&self->secret, secret);
+    WriteGuest<char*>(&self->payloadEnd, nullptr);
+    WriteGuest<unsigned>(&self->remaining, 0);
+    WriteGuest(&self->originalSize, bytes);
 }
 
 }

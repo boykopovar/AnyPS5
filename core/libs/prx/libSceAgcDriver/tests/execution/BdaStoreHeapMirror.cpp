@@ -2,11 +2,14 @@
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/BdaResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/ParallelCompare.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ResidentMirror.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
+#include "prx/libkernel/Time/include/Time.hpp"
 #include "BdaAbi.hpp"
 #include "Recompiler.hpp"
 #include "VulkanTestDevice.hpp"
@@ -22,6 +25,8 @@
 #endif
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -29,9 +34,11 @@
 #include <functional>
 #include <iostream>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -102,7 +109,7 @@ private:
 
 class GuestHeap {
 public:
-    explicit GuestHeap(bool writable, std::span<const std::pair<std::uint64_t, std::uint64_t>> runs = {}, std::uint64_t bytes = HeapBytes) : bytes(bytes) {
+    explicit GuestHeap(bool writable, std::span<const std::pair<std::uint64_t, std::uint64_t>> runs = {}, std::uint64_t bytes = HeapBytes, bool inArena = false) : bytes(bytes), inArena(inArena) {
 #ifdef _WIN32
         raw = GuestArena::GuestArenaAllocate_nid_postfix(bytes, Block);
         Require(raw != nullptr, "BDA store heap mirror: cannot allocate the guest heap");
@@ -110,7 +117,9 @@ public:
         if (runs.empty()) GuestArena::GuestArenaCommit_nid_postfix(raw, bytes, PAGE_READWRITE, bytes);
         for (const auto& [begin, end] : runs) GuestArena::GuestArenaCommit_nid_postfix(base + begin, end - begin, PAGE_READWRITE, Block);
 #else
-        raw = mmap(nullptr, bytes + Block, runs.empty() ? PROT_READ | PROT_WRITE : PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        auto* const arena = inArena ? GuestArena::GuestArenaAllocate_nid_postfix(bytes + Block, Block) : nullptr;
+        Require(!inArena || arena != nullptr, "BDA store heap mirror: cannot allocate the guest heap in the arena");
+        raw = mmap(arena, bytes + Block, runs.empty() ? PROT_READ | PROT_WRITE : PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | (inArena ? MAP_FIXED : 0), -1, 0);
         Require(raw != MAP_FAILED, "BDA store heap mirror: cannot map the guest heap");
         base = reinterpret_cast<std::uint8_t*>((reinterpret_cast<std::uintptr_t>(raw) + Block - 1) / Block * Block);
         for (const auto& [begin, end] : runs) Require(mprotect(base + begin, end - begin, PROT_READ | PROT_WRITE) == 0, "BDA store heap mirror: cannot commit a run of the sparse guest heap");
@@ -126,7 +135,8 @@ public:
         GuestArena::GuestArenaReset_nid_postfix(raw, bytes);
         GuestArena::GuestArenaRelease_nid_postfix(raw, bytes);
 #else
-        munmap(raw, bytes + Block);
+        if (!inArena) munmap(raw, bytes + Block);
+        else if (mmap(raw, bytes + Block, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0) == raw) GuestArena::GuestArenaRelease_nid_postfix(raw, bytes + Block);
 #endif
     }
 
@@ -148,6 +158,7 @@ public:
 
 private:
     std::uint64_t bytes = HeapBytes;
+    bool inArena = false;
     void* raw = nullptr;
     std::uint8_t* base = nullptr;
 };
@@ -264,6 +275,28 @@ void Copy(AgcDriver::VulkanDevice& device, std::uint64_t source, const OutputBlo
     Require(log.find("failed") == std::string::npos, "BDA store heap mirror: the copy dispatch failed:\n" + log);
 }
 
+std::string LoadUnderTheGpuMutex(AgcDriver::VulkanDevice& device, std::uint64_t source, const OutputBlock& output) {
+    std::fill(output.Data(), output.Data() + Threads, 0xdeadbeefu);
+    std::vector<std::uint32_t> userData(8, 0u);
+    const auto address = AddressData(source);
+    const auto out = BufferDescriptor(reinterpret_cast<std::uintptr_t>(output.Data()), static_cast<std::uint32_t>(Threads * sizeof(std::uint32_t)));
+    std::copy(address.begin(), address.end(), userData.begin());
+    std::copy(out.begin(), out.end(), userData.begin() + 4);
+    const auto result = Compile(device, LoadCode, userData);
+    StderrCapture log;
+    std::string thrown;
+    try {
+        {
+            const std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(LoadCode.data()));
+        }
+        device.WaitIdle();
+    } catch (const std::exception& error) {
+        thrown = error.what();
+    }
+    return log.Finish() + thrown;
+}
+
 void WritableTests(AgcDriver::VulkanDevice& device) {
     GuestHeap heap(true);
     const OutputBlock output;
@@ -355,7 +388,7 @@ LabelOutcome StoreBesideLabel(AgcDriver::VulkanDevice& device, const GuestHeap& 
         heap.Store(labelOffset, Reused);
         std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
         const auto counted = Recorder::PendingCompletionLabels();
-        recorder->AfterCompletions(heap.Address() + labelOffset, label, 1, 0, true);
+        recorder->AfterCompletions(heap.Address() + labelOffset, label, 4, 1, 0, true);
         outcome.countedLabels = Recorder::PendingCompletionLabels() - counted;
     });
     outcome.overLabels = Recorder::WriteBacksOverLabels() - overBefore;
@@ -762,6 +795,177 @@ void BudgetTests(AgcDriver::VulkanDevice& device, bool resident) {
     if (resident) Require(first.gathered == Page && second.spilled == Page, "BDA store heap mirror: " + what + "'s store into a bound block was not gathered or its store into an unbound block not spilled");
 }
 
+std::atomic<unsigned> trapResolves{0};
+std::atomic<unsigned> trappedHelperReads{0};
+
+void ResolveUnderTheGpuMutex(std::uintptr_t, std::uintptr_t) {
+    const std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+    trapResolves.fetch_add(1, std::memory_order_acq_rel);
+}
+
+std::atomic<unsigned> holderPauseMilliseconds{0};
+
+bool CountHelperReads() {
+    if (AgcDriver::Graphics::CompareHelperServesGpuHolder()) {
+        trappedHelperReads.fetch_add(1, std::memory_order_acq_rel);
+    } else if (AgcDriver::GuestMemory::GpuMutex().HeldByThisThread()) {
+        if (const auto pause = holderPauseMilliseconds.exchange(0, std::memory_order_acq_rel); pause != 0) std::this_thread::sleep_for(std::chrono::milliseconds(pause));
+    }
+    return AgcDriver::Graphics::LabelTrapBypassed();
+}
+
+bool HelpersReadTrapTest(AgcDriver::VulkanDevice& device) {
+    constexpr int Attempts = 5;
+    constexpr unsigned FirstPauseMilliseconds = 50;
+    static_cast<void>(AgcDriver::Graphics::LabelReadTrapsReady());
+    if (!GuestWriteWatch::GuestWriteWatchSetReadTrapResolver_nid_postfix(&ResolveUnderTheGpuMutex)) {
+        std::puts("skipped, the host write watch cannot set the read traps this test needs");
+        return false;
+    }
+    GuestWriteWatch::GuestWriteWatchSetReadTrapBypass_nid_postfix(&CountHelperReads);
+    GuestHeap heap(true, {}, HeapBytes, true);
+    const OutputBlock output;
+    const ImportBudget budget(AgcDriver::Graphics::HostImportLiveBytes() + Block);
+    const auto userData = AddressData(heap.Address() + StoreOffset);
+    const auto result = Compile(device, StoreCode, userData);
+    const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(StoreCode.data()));
+    const auto trapped = [&](std::uint64_t block) { return static_cast<std::uintptr_t>(heap.Address() + (block + 1) * Block - Page); };
+    for (std::uint64_t block = 0; block < HeapBytes / Block; ++block) heap.Store((block + 1) * Block - Page, 0xffffffffu);
+    device.Dispatch(result, 1, 1, 1, {}, address);
+    device.WaitIdle();
+    for (std::uint32_t attempt = 0; attempt < Attempts && trappedHelperReads.load(std::memory_order_acquire) == 0; ++attempt) {
+        for (std::uint64_t block = 0; block < HeapBytes / Block; ++block) {
+            heap.Store((block + 1) * Block - Page, static_cast<std::uint32_t>(block + 1) << 8u | attempt);
+            Require(GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(trapped(block), Page), "BDA store heap mirror: a page of the heap was not read-trapped");
+        }
+        holderPauseMilliseconds.store(FirstPauseMilliseconds << attempt, std::memory_order_release);
+        std::atomic<bool> finished{false};
+        std::string failure;
+        std::thread holder([&] {
+            try {
+                std::unique_lock gpuLock(AgcDriver::GuestMemory::GpuMutex());
+                device.Dispatch(result, 1, 1, 1, {}, address);
+            } catch (const std::exception& error) {
+                failure = error.what();
+            }
+            finished.store(true, std::memory_order_release);
+        });
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+        while (!finished.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        if (!finished.load(std::memory_order_acquire)) {
+            std::fputs("BDA store heap mirror: the mirror refresh of a GPU mutex holder did not finish reading read-trapped pages within 20 s\n", stderr);
+#ifdef _WIN32
+            TerminateProcess(GetCurrentProcess(), 1);
+#endif
+            std::_Exit(1);
+        }
+        holder.join();
+        for (std::uint64_t block = 0; block < HeapBytes / Block; ++block) GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(trapped(block), Page);
+        Require(failure.empty(), "BDA store heap mirror: the dispatch over read-trapped pages failed: " + failure);
+        device.WaitIdle();
+        Require(AgcDriver::Graphics::HeapMirrorsWithin(heap.Address(), heap.Address() + HeapBytes).mirrors == 1, "BDA store heap mirror: the heap with read-trapped pages was not heap mirrored");
+        for (std::uint64_t block = 0; block < HeapBytes / Block; ++block) {
+            Copy(device, trapped(block), output);
+            Require(output.Data()[0] == (static_cast<std::uint32_t>(block + 1) << 8u | attempt), "BDA store heap mirror: the mirror holds " + Hex(output.Data()[0]) + " of the read-trapped page of block " + std::to_string(block));
+        }
+    }
+    Require(trapResolves.load(std::memory_order_acquire) == 0, "BDA store heap mirror: a page that the mirror refresh of a GPU mutex holder read was resolved instead of read through the bypass");
+    Require(trappedHelperReads.load(std::memory_order_acquire) != 0, "BDA store heap mirror: no refresh helper read a trapped page in " + std::to_string(Attempts) + " attempts");
+    std::printf("%u trapped pages read by refresh helpers\n", trappedHelperReads.load(std::memory_order_acquire));
+    return true;
+}
+
+class PageTrap {
+public:
+    explicit PageTrap(std::uint64_t address) : page(static_cast<std::uintptr_t>(address)) {
+        Require(GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(page, Page), "BDA store heap mirror: a page of the heap was not read-trapped");
+    }
+    ~PageTrap() { GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(page, Page); }
+    PageTrap(const PageTrap&) = delete;
+    PageTrap& operator=(const PageTrap&) = delete;
+
+private:
+    std::uintptr_t page = 0;
+};
+
+void TrappedPageTest(AgcDriver::VulkanDevice& device, std::span<const std::pair<std::uint64_t, std::uint64_t>> runs, bool existing, bool resident, const std::string& what) {
+    constexpr std::uint64_t Trapped = 6 * Block - Page;
+    const GuestHeap heap(true, runs);
+    const OutputBlock output;
+    const ImportBudget budget(AgcDriver::Graphics::HostImportLiveBytes() + Block);
+    heap.Store(Trapped, 0x303u);
+    if (existing) RequireAccepted(Store(device, heap.Address() + StoreOffset), what + " before its page was read-trapped");
+    heap.Store(Trapped, 0x404u);
+    GuestAllocations::GuestAllocationsInvalidate_nid_postfix(static_cast<std::uintptr_t>(heap.Address()), static_cast<std::size_t>(heap.Bytes()));
+    const auto resolved = trapResolves.load(std::memory_order_acquire);
+    {
+        const PageTrap trap(heap.Address() + Trapped);
+        const auto log = LoadUnderTheGpuMutex(device, heap.Address() + Trapped, output);
+        Require(log.find("inaccessible") == std::string::npos, "BDA store heap mirror: a dispatch over " + what + " with a read-trapped page stopped:\n" + log);
+        RequireAccepted(log, what + " with a read-trapped page");
+    }
+    Require(trapResolves.load(std::memory_order_acquire) == resolved, "BDA store heap mirror: the read-trapped page of " + what + " was resolved instead of read through the bypass");
+    Require(AgcDriver::Graphics::HeapMirrorsWithin(heap.Address(), heap.Address() + HeapBytes).mirrors == 1, "BDA store heap mirror: " + what + " with a read-trapped page was not heap mirrored");
+    Require(Resident(heap) == resident, "BDA store heap mirror: " + what + " is " + (resident ? "copy-backed" : "resident"));
+    Require(output.Data()[0] == 0x404u, "BDA store heap mirror: " + what + " holds " + Hex(output.Data()[0]) + " of its read-trapped page, expected 0x404");
+}
+
+void StoreIntoTrappedPageTest(AgcDriver::VulkanDevice& device, std::span<const std::pair<std::uint64_t, std::uint64_t>> runs, bool resident, const std::string& what) {
+    constexpr std::uint64_t Trapped = 6 * Block - Page;
+    const GuestHeap heap(true, runs);
+    const ImportBudget budget(AgcDriver::Graphics::HostImportLiveBytes() + Block);
+    std::optional<PageTrap> trap;
+    const auto resolved = trapResolves.load(std::memory_order_acquire);
+    const auto log = [&] {
+        const std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        return Store(device, heap.Address() + Trapped, [&] {
+            GuestAllocations::GuestAllocationsInvalidate_nid_postfix(static_cast<std::uintptr_t>(heap.Address()), static_cast<std::size_t>(heap.Bytes()));
+            trap.emplace(heap.Address() + Trapped);
+        });
+    }();
+    trap.reset();
+    Require(trapResolves.load(std::memory_order_acquire) == resolved, "BDA store heap mirror: the read-trapped page of " + what + " was resolved during the write-back instead of written through the bypass");
+    Require(log.find("not writable") == std::string::npos, "BDA store heap mirror: the write-back of " + what + " refused a read-trapped page:\n" + log);
+    RequireAccepted(log, "a store into a page of " + what + " that was read-trapped before the write-back");
+    RequireStored(heap, Trapped, "a store into a page of " + what + " that was read-trapped before the write-back");
+    Require(AgcDriver::Graphics::HeapMirrorsWithin(heap.Address(), heap.Address() + HeapBytes).mirrors == 1, "BDA store heap mirror: " + what + " with a page read-trapped before the write-back was not heap mirrored");
+    Require(Resident(heap) == resident, "BDA store heap mirror: " + what + " is " + (resident ? "copy-backed" : "resident"));
+}
+
+bool TrappedPageTests(AgcDriver::VulkanDevice& device) {
+    static_cast<void>(AgcDriver::Graphics::LabelReadTrapsReady());
+    if (!GuestWriteWatch::GuestWriteWatchSetReadTrapResolver_nid_postfix(&ResolveUnderTheGpuMutex)) {
+        std::puts("skipped, the host write watch cannot set the read traps this test needs");
+        return false;
+    }
+    GuestWriteWatch::GuestWriteWatchSetReadTrapBypass_nid_postfix(&AgcDriver::Graphics::LabelTrapBypassed);
+    std::string failures;
+    const auto collect = [&](const std::function<void()>& test) {
+        try {
+            test();
+        } catch (const std::exception& error) {
+            failures += error.what();
+            failures += '\n';
+        }
+    };
+    const auto& context = device.graphicsContext();
+    const bool residentMirrors = context.sparseBinding && context.sparseResidencyBuffer && context.sparseResidencyAliased;
+    if (!residentMirrors) std::puts("resident mirrors skipped, the device cannot alias sparse buffer memory");
+    for (const bool copyBacked : {false, true}) {
+        if (!copyBacked && !residentMirrors) continue;
+        const AddressSpaceLimit limit(copyBacked ? 1 : 0);
+        for (const bool sparse : {false, true}) {
+            const auto runs = sparse ? std::span(SparseRuns) : std::span<const std::pair<std::uint64_t, std::uint64_t>>{};
+            const auto mirror = std::string(copyBacked ? "copy-backed " : "") + "mirror of a " + (sparse ? "sparse" : "whole") + " heap";
+            collect([&] { TrappedPageTest(device, runs, false, !copyBacked, "a new " + mirror); });
+            collect([&] { TrappedPageTest(device, runs, true, !copyBacked, "an existing " + mirror); });
+            collect([&] { StoreIntoTrappedPageTest(device, runs, !copyBacked, "a " + mirror); });
+        }
+    }
+    Require(failures.empty(), failures);
+    return true;
+}
+
 void ReadOnlyTests(AgcDriver::VulkanDevice& device) {
     GuestHeap heap(false);
     heap.Store(StoreOffset, 0x33333333u);
@@ -800,11 +1004,40 @@ void DeclaredHeapThenStoreTests(AgcDriver::VulkanDevice& device) {
 
 }
 
+void PipelineClockTests(AgcDriver::VulkanDevice& device) {
+    Require(KernelGuestClockPauseEnabled_nid_no_patch(), "BDA store heap mirror: the pipeline clock test needs APS5_PAUSE_CLOCK_FOR_PIPELINES=1");
+    GuestHeap heap(true);
+    const ImportBudget budget(AgcDriver::Graphics::HostImportLiveBytes() + Block);
+    const auto shader = Compile(device, StoreCode, AddressData(heap.Address() + StoreOffset));
+    const auto programAddress = reinterpret_cast<std::uintptr_t>(StoreCode.data());
+    const auto beforeAhead = KernelGuestClockPauseGeneration_nid_no_patch();
+    device.PrebuildComputePipeline(shader, programAddress);
+    Require(device.ComputePipelineReady(shader), "BDA store heap mirror: the store pipeline built ahead is not ready");
+    Require(KernelGuestClockPauseGeneration_nid_no_patch() == beforeAhead, "BDA store heap mirror: a compute pipeline built ahead held the guest clock");
+    const auto dispatch = [&] {
+        const auto created = device.ComputePipelinesCreated();
+        const auto generation = KernelGuestClockPauseGeneration_nid_no_patch();
+        device.Dispatch(shader, 1, 1, 1, {}, programAddress);
+        device.WaitIdle();
+        return std::pair{device.ComputePipelinesCreated() - created, KernelGuestClockPauseGeneration_nid_no_patch() - generation};
+    };
+    const auto [variants, holds] = dispatch();
+    Require(AgcDriver::Graphics::HeapMirrorsWithin(heap.Address(), heap.Address() + HeapBytes).mirrors == 1, "BDA store heap mirror: the pipeline clock heap was not heap mirrored");
+    Require(variants == 1, "BDA store heap mirror: a store into a heap mirror whose base pipeline was built ahead created " + std::to_string(variants) + " compute pipelines, expected only its store pages variant");
+    Require(holds != 0, "BDA store heap mirror: the guest clock ran while the store pages variant of a compute pipeline was built");
+    for (std::uint32_t thread = 0; thread < Threads; ++thread) {
+        Require(heap.Load(StoreOffset + thread * sizeof(std::uint32_t)) == Stored(thread), "BDA store heap mirror: the pipeline clock dispatch lost the store of thread " + std::to_string(thread));
+    }
+    const auto [rebuilt, held] = dispatch();
+    Require(rebuilt == 0 && held == 0, "BDA store heap mirror: a dispatch that reused its store pages variant built " + std::to_string(rebuilt) + " compute pipelines and held the guest clock " + std::to_string(held) + " times");
+}
+
 int main(int argc, char** argv) {
     try {
         const bool budget = argc > 1 && std::string_view(argv[1]) == "--budget";
         const bool storePages = argc > 1 && std::string_view(argv[1]) == "--store-pages";
         const bool storePagesDefault = argc > 1 && std::string_view(argv[1]) == "--store-pages-default";
+        const bool pipelineClock = argc > 1 && std::string_view(argv[1]) == "--pipeline-clock";
         const bool outsideMutex = argc > 1 && std::string_view(argv[1]) == "--store-pages-outside-mutex";
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
@@ -841,9 +1074,24 @@ int main(int argc, char** argv) {
             std::puts("BDA store heap mirror store page tests passed");
             return 0;
         }
+        if (pipelineClock) {
+            PipelineClockTests(*device);
+            std::puts("BDA store heap mirror pipeline clock tests passed");
+            return 0;
+        }
         if (outsideMutex) {
             StorePagesOutsideMutexTest(*device);
             std::puts("BDA store heap mirror store pages outside the GPU mutex test passed");
+            return 0;
+        }
+        if (argc > 1 && std::string_view(argv[1]) == "--helpers-read-trap") {
+            if (!HelpersReadTrapTest(*device)) return VulkanTestSkipped;
+            std::puts("BDA store heap mirror refresh helpers read trap test passed");
+            return 0;
+        }
+        if (argc > 1 && std::string_view(argv[1]) == "--read-trapped-pages") {
+            if (!TrappedPageTests(*device)) return VulkanTestSkipped;
+            std::puts("BDA store heap mirror read-trapped page tests passed");
             return 0;
         }
         if (storePagesDefault) {

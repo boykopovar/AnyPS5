@@ -213,6 +213,32 @@ void CheckGuestPointers() {
     RequireRejected([&] { uloc_getParent("en_US", output.data(), -1, readOnlyStatus); });
     assert(status == 0 && *readOnlyStatus == 0);
 
+    const struct {
+        LocaleFunction function;
+        std::string_view value;
+    } components[] = {{uloc_getLanguage, "en"}, {uloc_getScript, "Latn"}, {uloc_getCountry, "US"}};
+    char* const shortResult = guard.Unmapped() - 8;
+    for (const auto& [function, value] : components) {
+        const auto length = static_cast<std::int32_t>(value.size());
+        output.fill('Q');
+        assert(function("en_Latn_US", output.data(), 16, readOnlyStatus) == length && *readOnlyStatus == 0);
+        assert(std::string_view(output.data()) == value);
+        output.fill('Q');
+        assert(function("en_Latn_US", output.data(), length - 1, &status) == length && status == 15);
+        assert(output[0] == 'Q');
+        status = 0;
+        assert(function("en_Latn_US", shortResult, length - 1, &status) == length && status == 15);
+        status = 0;
+        RequireRejected([&] { function(unmapped, output.data(), 16, &status); });
+        RequireRejected([&] { function(straddling, output.data(), 16, &status); });
+        RequireRejected([&] { function("en_Latn_US", guard.Unmapped(), 16, &status); });
+        RequireRejected([&] { function("en_Latn_US", guard.ReadOnlyPage(), 16, &status); });
+        RequireRejected([&] { function("en_Latn_US", output.data(), 16, unmappedStatus); });
+        RequireRejected([&] { function("en_Latn_US", output.data(), length, readOnlyStatus); });
+        RequireRejected([&] { function("en_Latn_US", output.data(), -1, readOnlyStatus); });
+        assert(status == 0 && *readOnlyStatus == 0);
+    }
+
     RequireRejected([&] { uloc_getKeywordValue(unmapped, "x", output.data(), 16, &status); });
     RequireRejected([&] { uloc_getKeywordValue(straddling, "x", output.data(), 16, &status); });
     RequireRejected([&] { uloc_getKeywordValue("de@x=y", unmapped, output.data(), 16, &status); });

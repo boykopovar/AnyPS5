@@ -26,6 +26,7 @@
 
 #ifdef _WIN32
 extern "C" void ForgetUnloadedUnwindImages_nid_no_patch();
+extern "C" void RefreshRaiseImages_nid_no_patch();
 #endif
 
 namespace {
@@ -88,6 +89,7 @@ int releaseThreadAtexitImage(const void* address, const char* caller) {
 #ifdef _WIN32
     const bool released = FreeLibrary(static_cast<HMODULE>(handle));
     ForgetUnloadedUnwindImages_nid_no_patch();
+    RefreshRaiseImages_nid_no_patch();
     if (!released)
 #else
     if (dlclose(handle) != 0)

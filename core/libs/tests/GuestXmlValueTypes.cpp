@@ -210,6 +210,17 @@ void TestNode() {
         copy(node.As<XmlNode>(), source);
         Require(copied(node), "Node copy keeps its NodeId padding and copies the rest");
     }
+    const XmlNodeId id = NodeIdValue(0x1234, 0x5678, 1, 0x77);
+    using FromId = void (APS5_VABI *)(XmlNode*, XmlNodeId);
+    for (FromId ctor : {_ZN3sce3Xml3Dom4NodeC1ENS1_6NodeIdE, _ZN3sce3Xml3Dom4NodeC2ENS1_6NodeIdE}) {
+        Guarded<64> node;
+        ctor(node.As<XmlNode>(), id);
+        const auto* constructed = node.As<XmlNode>();
+        Require(constructed->id.first == id.first && constructed->id.second == id.second && constructed->id.flag == id.flag &&
+                constructed->document == id.first && constructed->node == id.second &&
+                node.Bytes(17, 24, FILL) && node.Bytes(40, 64, 0) && node.GuardsIntact(),
+                "Node(NodeId) keeps its NodeId padding and zeroes the state words");
+    }
     Guarded<64> node;
     Require(_ZN3sce3Xml3Dom4NodeaSERKS2_(node.As<XmlNode>(), source) == node.As<XmlNode>(), "Node::operator= returns this");
     Require(copied(node), "Node::operator= copies like the copy constructor");

@@ -41,8 +41,8 @@
  */
 
 #include "prx/libwebrtc/libwebrtc.hpp"
+#include "prx/libc/include/General.hpp"
 
-#include <cstring>
 #include <stdexcept>
 
 extern "C" {
@@ -51,7 +51,8 @@ void APS5_VABI _ZN6webrtc20EchoCanceller3ConfigC1Ev_nid_postfix(WebRtcEchoCancel
     if (!config)
         throw std::invalid_argument("EchoCanceller3Config constructor requires a config");
     const auto store = [config]<typename TValue>(unsigned offset, TValue value) {
-        std::memcpy(config->bytes + offset, &value, sizeof(value));
+        if (!GuestCopyOut_nid_no_patch(config->bytes + offset, &value, sizeof(value)))
+            GuestFault_nid_no_patch("libwebrtc: unwritable EchoCanceller3Config");
     };
     using namespace WebRtcEchoCanceller3ConfigOffset;
     store(BufferingExcessRenderDetectionIntervalBlocks, static_cast<std::size_t>(250));
@@ -195,7 +196,11 @@ void APS5_VABI _ZN6webrtc20EchoCanceller3ConfigC1ERKS0__nid_postfix(WebRtcEchoCa
         throw std::invalid_argument("EchoCanceller3Config copy constructor requires a config");
     if (!other)
         throw std::invalid_argument("EchoCanceller3Config copy constructor requires a source");
-    std::memmove(config, other, sizeof(WebRtcEchoCanceller3Config));
+    WebRtcEchoCanceller3Config local;
+    if (!GuestCopyIn_nid_no_patch(&local, other, sizeof(local)))
+        GuestFault_nid_no_patch("libwebrtc: unreadable EchoCanceller3Config");
+    if (!GuestCopyOut_nid_no_patch(config, &local, sizeof(local)))
+        GuestFault_nid_no_patch("libwebrtc: unwritable EchoCanceller3Config");
 }
 
 WebRtcEchoCanceller3Config* APS5_VABI _ZN6webrtc20EchoCanceller3ConfigaSERKS0__nid_postfix(WebRtcEchoCanceller3Config* config, const WebRtcEchoCanceller3Config* other) {
@@ -203,7 +208,11 @@ WebRtcEchoCanceller3Config* APS5_VABI _ZN6webrtc20EchoCanceller3ConfigaSERKS0__n
         throw std::invalid_argument("EchoCanceller3Config::operator= requires a config");
     if (!other)
         throw std::invalid_argument("EchoCanceller3Config::operator= requires a source");
-    std::memmove(config, other, sizeof(WebRtcEchoCanceller3Config));
+    WebRtcEchoCanceller3Config local;
+    if (!GuestCopyIn_nid_no_patch(&local, other, sizeof(local)))
+        GuestFault_nid_no_patch("libwebrtc: unreadable EchoCanceller3Config");
+    if (!GuestCopyOut_nid_no_patch(config, &local, sizeof(local)))
+        GuestFault_nid_no_patch("libwebrtc: unwritable EchoCanceller3Config");
     return config;
 }
 

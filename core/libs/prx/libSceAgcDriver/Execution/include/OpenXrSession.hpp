@@ -1,0 +1,7 @@
+#ifndef CORE_LIBS_PRX_LIBSCEAGCDRIVER_EXECUTION_INCLUDE_OPENXRSESSION_HPP
+#define CORE_LIBS_PRX_LIBSCEAGCDRIVER_EXECUTION_INCLUDE_OPENXRSESSION_HPP
+
+extern "C" bool AgcDriverOpenXrSessionActive_nid_no_patch();
+extern "C" bool AgcDriverOpenXrHeadsetAvailable_nid_no_patch();
+
+#endif

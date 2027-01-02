@@ -17,7 +17,7 @@ REGISTRATION_SPEC = importlib.util.spec_from_file_location("check_test_registrat
 REGISTRATION = importlib.util.module_from_spec(REGISTRATION_SPEC)
 REGISTRATION_SPEC.loader.exec_module(REGISTRATION)
 
-FULL = re.compile(r"^CMakeLists\.txt$|^core/libs/CMakeLists\.txt$|^\.github/workflows/build\.yml$"
+FULL = re.compile(r"^CMakeLists\.txt$|^core/libs/CMakeLists\.txt$|^\.github/workflows/build(?:-linux)?\.yml$"
                   r"|^3rdparty/|^cmake/|^\.gitmodules$|^tools/select_tests\.py$")
 LOCAL = re.compile(r"(^|/)CMakeLists\.txt$|\.cmake$")
 BATCH = 20000
@@ -167,6 +167,32 @@ class Build:
                     found[arguments[0]].add(tuple(arguments[1:]))
         return found
 
+    def test_registration_files(self, names):
+        found, visited, pending = collections.defaultdict(set), set(), [Path(self.path)]
+        while pending:
+            try:
+                directory = pending.pop().resolve()
+            except RuntimeError:
+                continue
+            file = directory / "CTestTestfile.cmake"
+            if directory in visited or not file.is_file():
+                continue
+            visited.add(directory)
+            try:
+                text = file.read_text(encoding="utf-8-sig")
+                commands = list(REGISTRATION.commands(text))
+            except (OSError, UnicodeError, ValueError):
+                continue
+            source = re.search(r"^# Source directory: (.+)$", text, re.MULTILINE)
+            for command, arguments in commands:
+                if command == "subdirs":
+                    pending.extend(directory / argument for argument in arguments)
+                elif command == "add_test" and arguments and arguments[0] in names and source:
+                    registration = self.repo(str(Path(source.group(1)) / "CMakeLists.txt"))
+                    if registration:
+                        found[arguments[0]].add(registration)
+        return found
+
     def output(self, path):
         absolute = self.absolute(path)
         build = real_path(self.path)
@@ -222,7 +248,7 @@ def relative(path, root):
 
 def paths(arguments):
     for argument in arguments:
-        value = argument.partition("=")[2] if argument.startswith("-D") else argument
+        value = argument.partition("=")[2] if argument.startswith(("-D", "--")) else argument
         if os.path.isabs(value):
             yield value
 
@@ -314,8 +340,15 @@ def dump(build, out):
                 deps[current].add(path)
     listing, listed = build.tests()
     graph = listing["backtraceGraph"]
-    arguments = {test["name"]: {build.output(path) for path in paths((test.get("command") or [])[1:])} - {None}
-                 for test in listed}
+    arguments = collections.defaultdict(set)
+    registrations = collections.Counter(test["name"] for test in listed)
+    duplicate_names = {name for name, count in registrations.items() if count > 1}
+    duplicate_registrations = build.test_registration_files(duplicate_names) if duplicate_names else {}
+    for test in listed:
+        for path in paths((test.get("command") or [])[1:]):
+            output = build.output(path)
+            if output is not None:
+                arguments[test["name"]].add(output)
     outputs = set(build.outputs(sorted(set().union(*arguments.values()))))
     targets = ({build.target(t) for t in listed} - {None}) | outputs
     nodes = build.walk(sorted(targets))
@@ -342,9 +375,19 @@ def dump(build, out):
         props = {p["name"]: p["value"] for p in test.get("properties", [])}
         inputs = {repo(a) for a in paths((test.get("command") or [])[1:])} - {None}
         inputs.update(path for target in arguments[test["name"]] & outputs for path in closures[target])
-        tests[test["name"]] = {"registered": sorted(registered - {None}), "arguments": sorted(inputs),
-                               "requires": props.get("FIXTURES_REQUIRED", []), "sets": props.get("FIXTURES_SETUP", []),
-                               "depends": props.get("DEPENDS", []), "target": build.target(test)}
+        entry = tests.setdefault(test["name"], {"registered": set(), "arguments": set(), "requires": set(),
+                                                  "sets": set(), "depends": set(),
+                                                  "target": build.target(test) if registrations[test["name"]] == 1 else None})
+        entry["registered"].update(registered - {None})
+        if registrations[test["name"]] > 1:
+            entry["registered"].update(duplicate_registrations[test["name"]])
+        entry["arguments"].update(inputs)
+        entry["requires"].update(props.get("FIXTURES_REQUIRED", []))
+        entry["sets"].update(props.get("FIXTURES_SETUP", []))
+        entry["depends"].update(props.get("DEPENDS", []))
+    for entry in tests.values():
+        for field in ("registered", "arguments", "requires", "sets", "depends"):
+            entry[field] = sorted(entry[field])
     with open(out, "w", encoding="utf-8") as file:
         json.dump({"tests": tests, "closures": closures}, file)
     print(f"{len(tests)} tests, {len(closures)} build targets, {len(deps)} objects with header deps")
@@ -356,6 +399,7 @@ def select(graph, changed, reasons=None):
         return None, full
     tests, closures = graph["tests"], {t: set(f) for t, f in graph["closures"].items()}
     files = set(changed)
+    ancestors = {path[:i] for path in files for i, char in enumerate(path) if char == "/"}
     unknown = {path for path in files if "/" in path and not LOCAL.search(path)}
     for scope in closures.values():
         if not unknown:
@@ -373,12 +417,14 @@ def select(graph, changed, reasons=None):
         arguments, registered = set(test["arguments"]), set(test["registered"])
         if (test["target"] is None or test["target"] in affected
                 or not files.isdisjoint(registered) or not files.isdisjoint(arguments)
+                or not ancestors.isdisjoint(arguments)
                 or (dirs and any(path.startswith(dirs) for path in arguments | registered))):
             picked.add(name)
             if reasons is not None:
                 scope = closures.get(test["target"], set()) | arguments
                 reasons[name] = (["no build executable"] if test["target"] is None else [])
                 reasons[name] += ["input: " + path for path in sorted(files & scope)]
+                reasons[name] += ["directory argument: " + path + "/" for path in sorted(ancestors & arguments)]
                 reasons[name] += ["registration: " + path for path in sorted(files & set(test["registered"]))]
                 reasons[name] += ["directory: " + directory for directory in dirs
                                   if any(path.startswith(directory) for path in scope | set(test["registered"]))]
@@ -655,7 +701,9 @@ def test_references(root, symbol, graph):
             for path in lines.keys() & graph["closures"][target]:
                 matches[path].append({"output": target, "tests": sorted(names[target])})
     return {"symbol": symbol, "references": [
-        {"path": path, "lines": lines[path], "executables": matches[path] if graph is not None else None}
+        {"path": path, "lines": lines[path], "executables": matches[path] if graph is not None else None,
+         "argument_tests": (sorted(name for name, test in graph["tests"].items()
+                                    if path in test.get("arguments", [])) if graph is not None else None)}
         for path in sorted(lines)],
         "limits": "Text matches in tracked core/**/tests/**/*.{c,cpp,h,hpp} include comments and strings. "
                   "Saved executable inputs do not establish execution or behavioral coverage."}
@@ -736,11 +784,11 @@ def main(argv=None):
                 try:
                     listing = ctest_listing(command, "-I", index_file)
                     names = [test["name"] for test in listing["tests"]]
-                    if collections.Counter(names) != collections.Counter(selection.values()):
+                    expected = [selection[index] for index in sorted(selection, key=int)]
+                    if names != expected:
                         parser.error(f"{selected}: CTest registration changed. Run select again and rebuild the selected targets")
                     if registry_args:
                         registry = ctest_listing(command, *registry_args, "-FA", ".*", "-I", index_file)
-                        expected = [selection[index] for index in sorted(selection, key=int)]
                         if [test["name"] for test in registry["tests"]] != expected:
                             parser.error(f"{selected}: CTest preset or configuration changes the saved test registration")
                     if rerun_failed:

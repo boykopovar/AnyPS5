@@ -123,6 +123,12 @@ class EnvReferenceDiffTests(unittest.TestCase):
         self.assertEqual(self.run_case(base, head), [("env-reference", DOC, 0,
                                                     "APS5_DOCUMENTED is still read by the code but this pull request removes its row")])
 
+    def test_fencing_an_existing_row_reports_it_as_removed(self):
+        base = {DOC: DOC_TEXT, SAMPLE: 'static bool a = std::getenv("APS5_DOCUMENTED") != nullptr;\n'}
+        head = {DOC: "```markdown\n" + DOC_TEXT + "```\n"}
+        self.assertEqual(self.run_case(base, head), [("env-reference", DOC, 0,
+                                                    "APS5_DOCUMENTED is still read by the code but this pull request removes its row")])
+
     def test_editing_a_description_that_mentions_a_name_keeps_its_row(self):
         base = {DOC: "| `APS5_DOCUMENTED` | presence |\n| `APS5_GONE` | presence | unlike `APS5_DOCUMENTED` |\n",
                 SAMPLE: 'auto value = std::getenv("APS5_DOCUMENTED");\n'}
@@ -135,6 +141,25 @@ class EnvReferenceDiffTests(unittest.TestCase):
                                                    "tools/tests/test_reader.py": read % "ANYPS5_FIXTURE"})
         self.assertEqual([finding for finding in findings if "ANYPS5_FIXTURE" in str(finding)], [])
         self.assertEqual(len([finding for finding in findings if "ANYPS5_TOOL" in str(finding)]), 1)
+
+    def test_python_triple_quoted_reader_example_is_not_reported(self):
+        source = (DOC, "tools/demo.py")
+        head = {"tools/demo.py": '"""Example:\n'
+                'os.environ.get("APS5_FAKE")\n'
+                '"""\n'
+                'value = os.environ.get("APS5_REAL")\n'}
+        self.assertEqual(self.run_case({DOC: DOC_TEXT}, head),
+                         [("env-reference", source[1], 4,
+                           f"APS5_REAL is read here but has no row in {DOC}")])
+
+    def test_python_triple_quoted_example_does_not_keep_a_removed_row_alive(self):
+        base = {DOC: "| `APS5_DOCUMENTED` | presence |\n",
+                "tools/demo.py": 'value = os.environ.get("APS5_DOCUMENTED")\n'}
+        head = {DOC: "", "tools/demo.py": '"""Example:\n'
+                'os.environ.get("APS5_DOCUMENTED")\n'
+                '"""\n'
+                'value = None\n'}
+        self.assertEqual(self.run_case(base, head), [])
 
     def test_a_new_spaced_read_is_reported_at_its_line(self):
         base = {DOC: DOC_TEXT, SAMPLE: "int unrelated;\n"}
