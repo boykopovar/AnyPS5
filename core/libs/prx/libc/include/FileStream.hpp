@@ -137,6 +137,9 @@ static constexpr const char* FOPEN_MSG_OPEN_FAILED = "open failed";
 
 extern "C" int KeepHostStandardError_nid_no_patch();
 extern "C" int KeepHostStandardOutput_nid_no_patch();
+extern "C" void LibcRegisterRandomDevices_nid_no_patch(bool (*isRandom)(int descriptor), void (*remember)(int descriptor));
+extern "C" bool IsRandomDescriptor_nid_no_patch(int descriptor);
+extern "C" void RememberRandomDescriptor_nid_no_patch(int descriptor);
 
 class FileStream;
 struct FileStreamGate {
@@ -465,7 +468,11 @@ public:
 
     void MarkRandomDevice() {
         randomDevice = true;
-        _guest.descriptor = -1;
+#ifdef _WIN32
+        RememberRandomDescriptor_nid_no_patch(::_fileno(GetHandle()));
+#else
+        RememberRandomDescriptor_nid_no_patch(::fileno(GetHandle()));
+#endif
         lowSurrogate = 0;
         pushedBack = 0;
         seekableCache = -1;

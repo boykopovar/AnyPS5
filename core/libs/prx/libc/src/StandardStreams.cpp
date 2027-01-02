@@ -493,9 +493,9 @@ void APS5_VABI clearerr_nid_postfix(FileStream* stream) {
 static int StreamDescriptor(FileStream* stream) {
     if (stream && !stream->IsOpen()) { errno = 9; return -1; }
 #ifdef _WIN32
-    const int descriptor = _fileno(GetNativeStream(stream));
+    const int descriptor = _fileno(GetStreamHandle(stream));
 #else
-    const int descriptor = ::fileno(GetNativeStream(stream));
+    const int descriptor = ::fileno(GetStreamHandle(stream));
 #endif
     stream->GuestState().descriptor = static_cast<std::int16_t>(descriptor);
     return descriptor;
