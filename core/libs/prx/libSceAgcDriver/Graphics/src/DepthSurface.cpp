@@ -7028,9 +7028,10 @@ void bindSurface(const Context& context, DepthSurface* surface, const DepthTarge
     const bool stencilFastCleared = (htileCleared & VK_IMAGE_ASPECT_STENCIL_BIT) != 0u || (surface->pendingClear & VK_IMAGE_ASPECT_STENCIL_BIT) != 0u;
     if (surface->StencilMirrorable()) {
         if (!stencilResized) surface->StoreForeignStencil(stencilCleared);
-        if (!stencilFastCleared) {
+        const bool stencilEndsInsideUnit = target.extent.width % 256u != 0u || target.extent.height % 256u != 0u;
+        if (!stencilFastCleared || stencilEndsInsideUnit) {
             const auto [stencilBegin, stencilEnd] = staleStencilRange(*surface);
-            if (storePendingDepthOverRange(*surface, stencilBegin, stencilEnd) && created) surface->unloadedPlanes |= VK_IMAGE_ASPECT_STENCIL_BIT;
+            if (storePendingDepthOverRange(*surface, stencilBegin, stencilEnd) && created && !stencilFastCleared) surface->unloadedPlanes |= VK_IMAGE_ASPECT_STENCIL_BIT;
         }
         surface->SyncStencilForDraw(stencilResource(target));
     }

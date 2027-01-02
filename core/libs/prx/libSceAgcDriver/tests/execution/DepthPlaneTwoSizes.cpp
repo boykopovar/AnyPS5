@@ -374,6 +374,34 @@ void TestStencilInsideLargerDepthTail(AgcDriver::VulkanDevice& device, const Dep
     Require(read5a == small.width * small.height, "stale " + format.name + " depth tail overwrote stencil value 0x5a on FlushDepthPlanes (" + std::to_string(read5a) + " passed)");
 }
 
+void TestClearedStencilInsideLargerDepthTail(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, const PlaneFormat& format) {
+    auto* const memory = AllocateWatched(Units * Unit);
+    auto* const ownDepth = AllocateWatched(Units * Unit);
+    auto* const htile = AllocateWatched(DepthFastClearHarness::HtileBytes);
+    std::memset(memory, 0, Units * Unit);
+    std::memset(ownDepth, 0, Units * Unit);
+    constexpr std::uint32_t ClearedHtile = 0xf0u;
+    for (std::size_t at = 0; at < DepthFastClearHarness::HtileBytes; at += sizeof(ClearedHtile)) std::memcpy(htile + at, &ClearedHtile, sizeof(ClearedHtile));
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const auto base = reinterpret_cast<std::uintptr_t>(memory);
+    const VkExtent2D large{format.block.width * 2u, format.block.height * 2u};
+    const VkExtent2D small{128, 128};
+    const Surface largeSurface{base, 0, 0, false, format.format, 0, 0, 24u};
+    const Surface smallSurface{reinterpret_cast<std::uintptr_t>(ownDepth), base + Unit, reinterpret_cast<std::uintptr_t>(htile), true, format.withStencil, 0, 0, 24u};
+    const auto filled = DepthFastClearHarness::Draw(device, shaders, largeSurface, {.depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS, .minDepth = 1.0f, .maxDepth = 1.0f}, large, std::span(Pixels).first(static_cast<std::size_t>(large.width) * large.height * 4u));
+    Require(filled == large.width * large.height, "large draw for " + format.name + " cleared-stencil-in-tail test did not cover large target");
+    const VkStencilOpState clearedStencil{VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_COMPARE_OP_EQUAL, 0xffu, 0x00u, 0u};
+    const auto passed = DepthFastClearHarness::Draw(device, shaders, smallSurface, {.depthTest = false, .depthWrite = false, .stencilTest = true, .stencil = clearedStencil}, small, std::span(Pixels).first(static_cast<std::size_t>(small.width) * small.height * 4u));
+    Require(passed == small.width * small.height, "the cleared stencil inside a larger " + format.name + " depth tail does not hold its clear value");
+    AgcDriver::Graphics::FlushDepthPlanes(base, Units * Unit);
+    device.WaitIdle();
+    const auto texel = format.Encode(1.0f);
+    std::size_t kept = 0;
+    for (std::size_t at = Unit; at < 2u * Unit; at += format.bytes) kept += std::memcmp(memory + at, texel.data(), format.bytes) == 0 ? 1u : 0u;
+    const auto expected = (Unit - std::size_t{small.width} * small.height) / format.bytes;
+    Require(kept >= expected, "a cleared stencil plane inside a larger " + format.name + " depth tail kept " + std::to_string(kept) + " depth texels beside it, expected " + std::to_string(expected));
+}
+
 }
 
 int main() {
@@ -404,6 +432,7 @@ int main() {
             TestDisplacedExtentAndRelease(*device, shaders, format);
             TestHtileInsideLargerDepthTail(*device, shaders, format);
             TestStencilInsideLargerDepthTail(*device, shaders, format);
+            TestClearedStencilInsideLargerDepthTail(*device, shaders, format);
         }
         std::puts("two target sizes on one depth plane passed");
         return 0;
