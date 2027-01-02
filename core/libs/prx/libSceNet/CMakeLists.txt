@@ -342,7 +342,7 @@ if(BUILD_TESTING)
         target_include_directories(guest_descriptor_reuse_tests PRIVATE ${LIBS_INCLUDE_DIR})
         target_link_libraries(guest_descriptor_reuse_tests PRIVATE libSceNet libkernel libc)
         configure_windows_unwind(guest_descriptor_reuse_tests)
-        foreach(kind socket net pipe kqueue)
+        foreach(kind socket net pipe kqueue mixed disconnected)
             add_test(NAME guest_descriptor_reuse_${kind} COMMAND guest_descriptor_reuse_tests ${kind})
             set_tests_properties(guest_descriptor_reuse_${kind} PROPERTIES TIMEOUT 30 PROCESSORS 4 ENVIRONMENT_MODIFICATION
                 "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceNet>")
