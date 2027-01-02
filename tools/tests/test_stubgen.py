@@ -56,6 +56,16 @@ class StubgenTests(unittest.TestCase):
                 with self.subTest(values=values, input=label):
                     self.assertEqual(stubgen.generate("libSceAmpr", factory(values), db), expected)
 
+    def test_generate_deduplicates_single_pass_inputs_before_allocating_stubs(self):
+        known = "6OkOa1SOKuY"
+        unknown = "AAAAAAAAAAA"
+        db = {known: "sceAmprUnknown00"}
+        expected = stubgen.generate("libSceAmpr", (known, unknown), db)
+        actual = stubgen.generate("libSceAmpr", (nid for nid in (known, unknown, known)), db)
+        self.assertEqual(actual, expected)
+        self.assertEqual(actual[0].count(f'APS5_EXPORT("{unknown}",'), 1)
+        self.assertEqual(actual[1].count("[sceAmprUnknown00]"), 1)
+
     def test_prx_suffix_is_stripped_from_module_name(self):
         nids = ["AAAAAAAAAAA", "BBBBBBBBBBB"]
         expected = stubgen.generate("libSceAmpr", nids, {})
