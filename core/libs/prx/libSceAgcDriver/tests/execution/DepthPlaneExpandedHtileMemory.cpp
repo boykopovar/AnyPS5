@@ -121,11 +121,11 @@ void RecordCopy(AgcDriver::VulkanDevice& device, std::uint64_t source, std::uint
 
 class Target {
 public:
-    Target(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, const Kind& kind, std::uint32_t htileWord, void* depthPlane = nullptr)
+    Target(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, const Kind& kind, std::uint32_t htileWord, void* depthPlane = nullptr, void* stencilPlane = nullptr)
         : device(device), shaders(shaders), kind(kind), name(kind.name), depthLayout(PlaneLayout(kind.TexelBytes(), kind.slice)), stencilLayout(PlaneLayout(1u, kind.slice)),
-          depthPlane(static_cast<std::byte*>(depthPlane != nullptr ? depthPlane : AllocateWatched(depthLayout.Bytes()))), stencilPlane(static_cast<std::byte*>(AllocateWatched(stencilLayout.Bytes()))),
+          depthPlane(static_cast<std::byte*>(depthPlane != nullptr ? depthPlane : AllocateWatched(depthLayout.Bytes()))), stencilPlane(static_cast<std::byte*>(stencilPlane != nullptr ? stencilPlane : AllocateWatched(stencilLayout.Bytes()))),
           htile(static_cast<std::uint32_t*>(AllocateWatched(HtileBytes))), depths(Texels), stencils(Texels) {
-        surface = {Address(this->depthPlane), kind.Stencil() ? Address(stencilPlane) : 0u, Address(htile), kind.htileStencil, kind.format, kind.slice, 0, 24u};
+        surface = {Address(this->depthPlane), kind.Stencil() ? Address(this->stencilPlane) : 0u, Address(htile), kind.htileStencil, kind.format, kind.slice, 0, 24u};
         std::fill_n(htile, HtileBytes / sizeof(*htile), htileWord);
         AgcDriver::GuestMemory::BumpCollectEpoch();
     }
@@ -191,7 +191,18 @@ public:
         stencils = other.stencils;
     }
 
+    void TakeDepthOf(const Target& other) { depths = other.depths; }
+
     void ExpectPlane(float depth) { depths.assign(Texels, Encode(depth)); }
+
+    void BindWith(const Target& next) {
+        auto layers = *DepthFastClearHarness::TargetState(surface, {}, Extent, std::span(Pixels).first(Texels * 4u)).depth;
+        layers.layers = 2;
+        layers.depthSlicePitch = static_cast<std::uint32_t>(next.surface.depth - surface.depth);
+        layers.stencilSlicePitch = static_cast<std::uint32_t>(next.surface.stencil - surface.stencil);
+        layers.htileSlicePitch = next.surface.htile - surface.htile;
+        static_cast<void>(AgcDriver::Graphics::DepthSurfaceView(AgcDriver::VulkanDeviceTestAccess::ContextOf(device), layers, false));
+    }
 
     void ExpectDepth(const std::string& when) {
         static_cast<void>(Draw({}));
@@ -383,24 +394,68 @@ void FailInHtile(std::uint64_t address, std::size_t bytes) {
     deviceFlush(address, bytes);
 }
 
+template <typename Bind>
+bool FailsInHtile(const Target& target, std::uint32_t flushes, const Kind& kind, const Bind& bind) {
+    failingAddress = target.Htile();
+    flushesBeforeFailure = flushes;
+    deviceFlush = AgcDriver::GuestMemory::CurrentFlushHook();
+    AgcDriver::GuestMemory::SetFlushHook(&FailInHtile);
+    bool failed = false;
+    try {
+        bind();
+    } catch (const std::bad_alloc&) {
+        failed = true;
+    }
+    AgcDriver::GuestMemory::SetFlushHook(deviceFlush);
+    Require(failed || flushes != 0u, std::string("the injected failure never reached the HTILE of the ") + kind.name);
+    return failed;
+}
+
 void TestFailedHtile(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, const Kind& kind) {
-    for (std::uint32_t flushes = 0;; ++flushes) {
+    bool failed = true;
+    for (std::uint32_t flushes = 0; failed; ++flushes) {
         Target target(device, shaders, kind, kind.Expanded());
         target.Write(37);
-        failingAddress = target.Htile();
-        flushesBeforeFailure = flushes;
-        deviceFlush = AgcDriver::GuestMemory::CurrentFlushHook();
-        AgcDriver::GuestMemory::SetFlushHook(&FailInHtile);
-        bool failed = false;
-        try {
-            static_cast<void>(target.Draw({}));
-        } catch (const std::bad_alloc&) {
-            failed = true;
-        }
-        AgcDriver::GuestMemory::SetFlushHook(deviceFlush);
-        Require(failed || flushes != 0u, std::string("the injected failure never reached the HTILE of the ") + kind.name);
+        failed = FailsInHtile(target, flushes, kind, [&] { static_cast<void>(target.Draw({})); });
         target.Expect("after a first draw that could not read its HTILE");
-        if (!failed) return;
+    }
+}
+
+void TestFailedHtileOtherStencil(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, const Kind& kind) {
+    bool failed = true;
+    for (std::uint32_t flushes = 0; failed; ++flushes) {
+        Target target(device, shaders, kind, kind.Expanded());
+        Target other(device, shaders, kind, kind.Expanded());
+        target.Write(41);
+        other.Write(43);
+        failed = FailsInHtile(target, flushes, kind, [&] { static_cast<void>(target.Draw({})); });
+        auto beside = target;
+        beside.TakeStencilOf(other);
+        beside.Expect("through a binding beside another stencil plane behind a first draw that could not read its HTILE");
+        beside.DrawOver(Across, 0.25f, 1);
+        target.TakeDepthOf(beside);
+        target.Expect("after a draw beside another stencil plane behind a first draw that could not read its HTILE");
+    }
+}
+
+void TestFailedLayer(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, const Kind& kind, std::uint32_t layer) {
+    auto behind = kind;
+    behind.slice = 1;
+    const auto depthBytes = PlaneLayout(kind.TexelBytes(), 0).Bytes();
+    const auto stencilBytes = PlaneLayout(1u, 0).Bytes();
+    bool failed = true;
+    for (std::uint32_t flushes = 0; failed; ++flushes) {
+        auto* depth = static_cast<std::byte*>(AllocateWatched(2u * depthBytes));
+        auto* stencil = static_cast<std::byte*>(AllocateWatched(2u * stencilBytes));
+        Target first(device, shaders, kind, kind.Expanded(), depth, stencil);
+        Target second(device, shaders, behind, kind.Expanded(), depth + depthBytes, stencil + stencilBytes);
+        first.Write(47);
+        second.Write(53);
+        failed = FailsInHtile(layer == 0u ? first : second, flushes, kind, [&] { first.BindWith(second); });
+        first.BindWith(second);
+        const auto when = "after a first binding of two layers that could not read the HTILE of layer " + std::to_string(layer);
+        first.Expect("in layer 0 " + when);
+        second.Expect("in layer 1 " + when);
     }
 }
 
@@ -423,6 +478,11 @@ void Run(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& 
     }
     TestFailedLoad(device, shaders, kind);
     TestFailedHtile(device, shaders, kind);
+    if (kind.Stencil()) TestFailedHtileOtherStencil(device, shaders, kind);
+    if (kind.slice == 0u) {
+        TestFailedLayer(device, shaders, kind, 0);
+        TestFailedLayer(device, shaders, kind, 1);
+    }
 }
 
 }
