@@ -160,6 +160,65 @@ void RequireGuestStatePointers(int callerApplication) {
     Require(sceOpusCeltEncDestroy(ToState(valid)) == 0);
 }
 
+void RequireGuestContextPointers(int callerApplication) {
+    constexpr std::uint32_t errorBase = 0x813F0000u;
+    auto* const unmapped = reinterpret_cast<const std::uint32_t*>(static_cast<std::uintptr_t>(0x10));
+    std::array<std::uint8_t, 1024> state{};
+    state.fill(0x5A);
+    const auto isUntouched = [&] { return std::all_of(state.begin(), state.end(), [](std::uint8_t byte) { return byte == 0x5A; }); };
+
+    errno = 71;
+    RequireThrows([&] { sceOpusCeltEncTerminate(unmapped); });
+    Require(errno == 71);
+
+    Require(sceOpusCeltEncCreateEx(unmapped, ToState(state), 0, 2, callerApplication) == static_cast<int>(errorBase + 0x10));
+    Require(isUntouched());
+    errno = 71;
+    RequireThrows([&] { sceOpusCeltEncCreateEx(unmapped, ToState(state), 48000, 2, callerApplication); });
+    Require(errno == 71);
+    Require(isUntouched());
+
+    const std::size_t page = PageBytes();
+    std::uint8_t* partial = MapPages(page * 2, true);
+    Require(partial != nullptr);
+#ifdef _WIN32
+    Require(VirtualFree(partial + page, page, MEM_DECOMMIT) != 0);
+#else
+    Require(munmap(partial + page, page) == 0);
+#endif
+    std::memset(partial, 0x5A, page);
+    auto* const straddling = reinterpret_cast<const std::uint32_t*>(partial + page - 2);
+    errno = 71;
+    RequireThrows([&] { sceOpusCeltEncTerminate(straddling); });
+    Require(errno == 71);
+    errno = 71;
+    RequireThrows([&] { sceOpusCeltEncCreateEx(straddling, ToState(state), 48000, 2, callerApplication); });
+    Require(errno == 71);
+    Require(isUntouched());
+#ifdef _WIN32
+    VirtualFree(partial, 0, MEM_RELEASE);
+#else
+    munmap(partial, page);
+#endif
+
+    std::uint8_t* readOnlyPage = MapPages(page, true);
+    Require(readOnlyPage != nullptr);
+    auto* const readOnlyContext = reinterpret_cast<std::uint32_t*>(readOnlyPage);
+    Require(sceOpusCeltEncInitialize(readOnlyContext) == 0);
+    Require(ProtectReadOnly(readOnlyPage, page));
+    errno = 71;
+    Require(sceOpusCeltEncCreateEx(readOnlyContext, ToState(state), 48000, 2, callerApplication) == 0);
+    Require(errno == 71);
+    errno = 71;
+    RequireThrows([&] { sceOpusCeltEncTerminate(readOnlyContext); });
+    Require(errno == 71);
+    Require(sceOpusCeltEncDestroy(ToState(state)) == 0);
+    errno = 71;
+    Require(sceOpusCeltEncTerminate(readOnlyContext) == 0);
+    Require(errno == 71);
+    UnmapPages(readOnlyPage, page);
+}
+
 std::uint32_t Word(const std::uint8_t* data, std::size_t offset) {
     std::uint32_t word = 0;
     std::memcpy(&word, data + offset, sizeof word);
@@ -904,6 +963,7 @@ int main() {
     RequireCrossKindReuse(callerApplication);
     RequireConcurrentDestroyAndIndependentEncoders(callerApplication, codecApplication);
     RequireGuestStatePointers(callerApplication);
+    RequireGuestContextPointers(callerApplication);
     GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
     GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
 }
