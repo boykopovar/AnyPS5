@@ -1280,6 +1280,8 @@ public:
     void Registered(std::uintptr_t begin, std::uintptr_t end) {
         if (end <= begin) return;
         const std::lock_guard lock(_lock);
+        for (const auto& trap : _traps)
+            if (trap.owner == 0 && trap.first < pageEnd(end) && pageStart(begin) < trap.last) countTrap(trap.first, trap.last, false);
         if (std::erase_if(_traps, [&](const Trap& trap) { return trap.owner == 0 && trap.first < pageEnd(end) && pageStart(begin) < trap.last; }) != 0) {
             _dropped.fetch_add(1, std::memory_order_release);
             ++_generation;
@@ -1350,12 +1352,19 @@ public:
         const std::lock_guard lock(_lock);
         if (publicationOverlapsLocked(first, last)) return false;
         if (held()) return true;
-        for (const auto& [hostBegin, hostEnd] : _hostWrites)
-            if (hostBegin < last && first < hostEnd) return false;
         if (!protectionIs(first, last, PROT_READ | PROT_WRITE)) return false;
         if (std::any_of(_traps.begin(), _traps.end(), [&](const Trap& held) { return held.owner != 0 && held.first < last && first < held.last; })) return false;
+        if (_traps.size() == _traps.capacity()) _traps.reserve(2 * _traps.size() + 1);
+        countTrap(first, last, true);
+        if (hostWriteOverlapsLocked(first, last)) {
+            countTrap(first, last, false);
+            return false;
+        }
         _trapping.store(true, std::memory_order_release);
-        if (::mprotect(reinterpret_cast<void*>(first), last - first, PROT_NONE) != 0) return false;
+        if (::mprotect(reinterpret_cast<void*>(first), last - first, PROT_NONE) != 0) {
+            countTrap(first, last, false);
+            return false;
+        }
         _traps.push_back(std::move(trap));
         return true;
     }
@@ -1446,7 +1455,7 @@ public:
     }
 
     void BeginHostWrite(std::uintptr_t begin, std::uintptr_t end) {
-        if (end <= begin) return;
+        if (end <= begin || beginUntrappedHostWrite(pageStart(begin), pageEnd(end))) return;
         withoutTraps(begin, end, [&] {
             _hostWrites.emplace_back(pageStart(begin), pageEnd(end));
             return 0;
@@ -1454,10 +1463,11 @@ public:
     }
 
     void EndHostWrite(std::uintptr_t begin, std::uintptr_t end) {
-        if (end <= begin) return;
+        if (end <= begin || endUntrappedHostWrite(pageStart(begin), pageEnd(end))) return;
         const std::lock_guard lock(_lock);
         const auto found = std::find(_hostWrites.begin(), _hostWrites.end(), std::pair{pageStart(begin), pageEnd(end)});
         if (found != _hostWrites.end()) _hostWrites.erase(found);
+        else endUntrappedHostWrite(pageStart(begin), pageEnd(end));
     }
 
     void NoteProtectionChange(std::uintptr_t begin, std::uintptr_t end) {
@@ -1511,7 +1521,18 @@ private:
     static constexpr std::size_t KernelContextBytes = offsetof(ucontext_t, uc_sigmask) + KernelSignals / 8;
     static constexpr std::uintptr_t FloatStateAlignment = 64;
 
+    static constexpr std::size_t HostWriteSlots = 64;
+    static constexpr std::size_t TrapCounts = 65536;
+    static constexpr unsigned TrapCountShift = 16;
+
     enum SlotState : unsigned { Free, Claimed, Queued, Running };
+    enum HostWriteState : std::uint64_t { HostWriteFree, HostWriteClaimed, HostWriteActive, HostWriteStates };
+
+    struct alignas(64) HostWriteSlot {
+        std::atomic<std::uint64_t> state{HostWriteFree};
+        std::atomic<std::uintptr_t> begin{0};
+        std::atomic<std::uintptr_t> end{0};
+    };
 
     struct Slot {
         std::atomic<unsigned> state{Free};
@@ -1893,6 +1914,62 @@ private:
         return all;
     }
 
+    void countTrap(std::uintptr_t first, std::uintptr_t last, bool added) {
+        const auto block = first >> TrapCountShift;
+        const auto blocks = std::min<std::uintptr_t>(((last - 1) >> TrapCountShift) - block + 1, TrapCounts);
+        for (std::uintptr_t index = 0; index < blocks; ++index) {
+            auto& count = _trapCounts[(block + index) % TrapCounts];
+            if (added) count.fetch_add(1, std::memory_order_seq_cst);
+            else count.fetch_sub(1, std::memory_order_seq_cst);
+        }
+    }
+
+    bool mayBeTrapped(std::uintptr_t first, std::uintptr_t last) const {
+        const auto block = first >> TrapCountShift;
+        const auto blocks = ((last - 1) >> TrapCountShift) - block + 1;
+        if (blocks > TrapCounts) return true;
+        for (std::uintptr_t index = 0; index < blocks; ++index)
+            if (_trapCounts[(block + index) % TrapCounts].load(std::memory_order_seq_cst) != 0) return true;
+        return false;
+    }
+
+    static std::size_t hostWriteSlot(std::uintptr_t first, std::size_t step) {
+        return ((first / PageBytes) * 0x9e3779b97f4a7c15ull / (std::numeric_limits<std::uint64_t>::max() / HostWriteSlots + 1) + step) % HostWriteSlots;
+    }
+
+    bool beginUntrappedHostWrite(std::uintptr_t first, std::uintptr_t last) {
+        if (last <= first || mayBeTrapped(first, last)) return false;
+        for (std::size_t step = 0; step < HostWriteSlots; ++step) {
+            auto& slot = _hostWriteSlots[hostWriteSlot(first, step)];
+            auto state = slot.state.load(std::memory_order_relaxed);
+            if (state % HostWriteStates != HostWriteFree || !slot.state.compare_exchange_strong(state, state + HostWriteClaimed, std::memory_order_seq_cst)) continue;
+            slot.begin.store(first, std::memory_order_seq_cst);
+            slot.end.store(last, std::memory_order_seq_cst);
+            auto published = state + HostWriteActive;
+            slot.state.store(published, std::memory_order_seq_cst);
+            if (!mayBeTrapped(first, last)) return true;
+            return !slot.state.compare_exchange_strong(published, state + HostWriteStates, std::memory_order_seq_cst);
+        }
+        return false;
+    }
+
+    bool endUntrappedHostWrite(std::uintptr_t first, std::uintptr_t last) {
+        for (std::size_t step = 0; step < HostWriteSlots; ++step) {
+            auto& slot = _hostWriteSlots[hostWriteSlot(first, step)];
+            auto state = slot.state.load(std::memory_order_seq_cst);
+            if (state % HostWriteStates != HostWriteActive || slot.begin.load(std::memory_order_seq_cst) != first || slot.end.load(std::memory_order_seq_cst) != last) continue;
+            if (slot.state.compare_exchange_strong(state, state - HostWriteActive + HostWriteStates, std::memory_order_seq_cst)) return true;
+        }
+        return false;
+    }
+
+    bool hostWriteOverlapsLocked(std::uintptr_t first, std::uintptr_t last) const {
+        if (std::any_of(_hostWrites.begin(), _hostWrites.end(), [&](const auto& write) { return write.first < last && first < write.second; })) return true;
+        return std::any_of(_hostWriteSlots.begin(), _hostWriteSlots.end(), [&](const HostWriteSlot& slot) {
+            return slot.state.load(std::memory_order_seq_cst) % HostWriteStates == HostWriteActive && slot.begin.load(std::memory_order_seq_cst) < last && first < slot.end.load(std::memory_order_seq_cst);
+        });
+    }
+
     void restore(const Trap& removed) {
         std::uintptr_t runStart = 0;
         std::uintptr_t runEnd = 0;
@@ -1914,6 +1991,7 @@ private:
             runEnd = page + PageBytes;
         }
         flush();
+        countTrap(removed.first, removed.last, false);
         ++_generation;
     }
 
@@ -1976,6 +2054,8 @@ private:
     std::atomic<pid_t> _resolverThread{0};
     sem_t _wake{};
     std::array<Slot, ResolveSlots> _slots;
+    std::array<HostWriteSlot, HostWriteSlots> _hostWriteSlots;
+    std::array<std::atomic<std::uint32_t>, TrapCounts> _trapCounts{};
     struct sigaction _previousBus {};
     struct sigaction _previousSegv {};
 };
