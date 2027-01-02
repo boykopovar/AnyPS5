@@ -57,7 +57,6 @@ constexpr std::uint32_t requestErrorOffset = 0x07u;
 constexpr std::uint32_t priorityErrorOffset = 0x14u;
 constexpr std::uint32_t lowestPriority = 20u;
 constexpr std::uint32_t highestPriority = 100u;
-constexpr std::uint32_t infiniteTimeout = 0xFFFFFFFFu;
 constexpr std::uint32_t firstRequest = 4000u;
 constexpr std::uint32_t requestCount = 32u;
 constexpr std::array<int, 4> otherRequests{-2, -1, 11002, 11003};
@@ -187,16 +186,16 @@ int APS5_VABI sceOpusSilkEncEncodeFloatWithPriority(OpusSilkEncoder* state, cons
 }
 
 int APS5_VABI sceOpusSilkEncEncodeWithPriorityAndTimeout(OpusSilkEncoder* state, const std::int16_t* samples, int frameSize, std::uint8_t* data, int maxDataBytes, std::uint32_t priority, std::uint32_t timeout, std::uint32_t* batchId) {
+    (void)timeout;
     (void)batchId;
     if (const int result = priorityEncodeError(state, samples, frameSize, data, maxDataBytes, priority); result != 0) return result;
-    if (timeout != infiniteTimeout) NotImplemented_nid_no_patch(__func__);
     return library.Encode(state, samples, frameSize, data, maxDataBytes);
 }
 
 int APS5_VABI sceOpusSilkEncEncodeFloatWithPriorityAndTimeout(OpusSilkEncoder* state, const float* samples, int frameSize, std::uint8_t* data, int maxDataBytes, std::uint32_t priority, std::uint32_t timeout, std::uint32_t* batchId) {
+    (void)timeout;
     (void)batchId;
     if (const int result = priorityEncodeFloatCheck(state, samples, frameSize, data, maxDataBytes, priority); result != 0) return result;
-    if (timeout != infiniteTimeout) NotImplemented_nid_no_patch(__func__);
     return library.EncodeFloat(state, samples, frameSize, data, maxDataBytes);
 }
 

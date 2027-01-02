@@ -123,6 +123,8 @@ void SetWord(std::uint8_t* data, std::size_t offset, std::uint32_t value) {
     std::memcpy(data + offset, &value, sizeof value);
 }
 
+constexpr std::array<std::uint32_t, 4> EncodeTimeouts{0u, 1u, 1000u, 0xFFFFFFFFu};
+
 int EncoderError(std::uint32_t offset) {
     return static_cast<int>(0x81770000u + offset);
 }
@@ -142,12 +144,14 @@ void RequireEarlyAnswers(int callerApplication) {
 
     const auto encode = [&](OpusSilkEncoder* state, const std::int16_t* samples, int frameSize, std::uint8_t* data, int maxDataBytes, std::uint32_t priority) {
         const int result = sceOpusSilkEncEncodeWithPriority(state, samples, frameSize, data, maxDataBytes, priority);
-        Require(sceOpusSilkEncEncodeWithPriorityAndTimeout(state, samples, frameSize, data, maxDataBytes, priority, 0xFFFFFFFFu, &batchId) == result);
+        for (const std::uint32_t timeout : EncodeTimeouts)
+            Require(sceOpusSilkEncEncodeWithPriorityAndTimeout(state, samples, frameSize, data, maxDataBytes, priority, timeout, &batchId) == result);
         return result;
     };
     const auto encodeFloat = [&](OpusSilkEncoder* state, const float* samples, int frameSize, std::uint8_t* data, int maxDataBytes, std::uint32_t priority) {
         const int result = sceOpusSilkEncEncodeFloatWithPriority(state, samples, frameSize, data, maxDataBytes, priority);
-        Require(sceOpusSilkEncEncodeFloatWithPriorityAndTimeout(state, samples, frameSize, data, maxDataBytes, priority, 0xFFFFFFFFu, &batchId) == result);
+        for (const std::uint32_t timeout : EncodeTimeouts)
+            Require(sceOpusSilkEncEncodeFloatWithPriorityAndTimeout(state, samples, frameSize, data, maxDataBytes, priority, timeout, &batchId) == result);
         return result;
     };
 
@@ -521,8 +525,15 @@ int main() {
     Require(timeoutIntResult > 2 && static_cast<int>(packet[0]) >> 3 < 12);
     const int timeoutIntExpectedBytes = opus_encode(floatReference, samples.data(), 960, floatExpected.data(), sizeof(floatExpected));
     Require(timeoutIntExpectedBytes == timeoutIntResult && std::equal(packet, packet + timeoutIntResult, floatExpected.begin()));
-    RequireThrows([&] { sceOpusSilkEncEncodeWithPriorityAndTimeout(ToState(floatState), samples.data(), 960, packet, static_cast<int>(sizeof(packet)), 40u, 1000u, &timeoutBatchId); });
-    RequireThrows([&] { sceOpusSilkEncEncodeFloatWithPriorityAndTimeout(ToState(floatState), floatSamples.data(), 960, packet, static_cast<int>(sizeof(packet)), 40u, 1000u, &timeoutBatchId); });
+    for (const std::uint32_t timeout : EncodeTimeouts) {
+        const int finiteIntResult = sceOpusSilkEncEncodeWithPriorityAndTimeout(ToState(floatState), samples.data(), 960, packet, static_cast<int>(sizeof(packet)), 40u, timeout, &timeoutBatchId);
+        const int finiteIntExpectedBytes = opus_encode(floatReference, samples.data(), 960, floatExpected.data(), sizeof(floatExpected));
+        Require(finiteIntResult > 2 && finiteIntExpectedBytes == finiteIntResult && std::equal(packet, packet + finiteIntResult, floatExpected.begin()));
+        const int finiteFloatResult = sceOpusSilkEncEncodeFloatWithPriorityAndTimeout(ToState(floatState), floatSamples.data(), 960, packet, static_cast<int>(sizeof(packet)), 40u, timeout, &timeoutBatchId);
+        const int finiteFloatExpectedBytes = opus_encode_float(floatReference, floatSamples.data(), 960, floatExpected.data(), sizeof(floatExpected));
+        Require(finiteFloatResult > 2 && finiteFloatExpectedBytes == finiteFloatResult && std::equal(packet, packet + finiteFloatResult, floatExpected.begin()));
+        Require(timeoutBatchId == 0x12345678u);
+    }
     opus_encoder_destroy(floatReference);
     Require(sceOpusSilkEncDestroy(ToState(floatState)) == 0);
 
