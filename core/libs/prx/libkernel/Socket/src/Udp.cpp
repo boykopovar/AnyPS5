@@ -3359,7 +3359,7 @@ int APS5_VABI bind_nid_postfix(int descriptor, const void* address, std::uint32_
     if (socket->type == 1 && Multicast(native)) return Fail(47);
     std::unique_lock lock(socket->modeMutex, std::defer_lock);
     if (socket->type == 2) lock.lock();
-    if (::bind(socket->value, reinterpret_cast<sockaddr*>(&native), size)) return Fail(NativeError());
+    if (::bind(socket->value, reinterpret_cast<sockaddr*>(&native), size)) return Fail(GuestSockets::BindError(NativeError()));
     if (socket->type == 2) socket->localAddressCleared = false;
     return 0;
 }

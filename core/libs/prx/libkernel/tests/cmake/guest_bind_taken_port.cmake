@@ -1,0 +1,12 @@
+if(BUILD_TESTING)
+    add_test_executable(guest_bind_taken_port_tests ${LIBS_INCLUDE_DIR}/tests/GuestBindTakenPort.cpp)
+    target_include_directories(guest_bind_taken_port_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_bind_taken_port_tests PRIVATE libSceNet libkernel libc)
+    configure_windows_unwind(guest_bind_taken_port_tests)
+    add_test(NAME guest_bind_taken_port COMMAND guest_bind_taken_port_tests)
+    set_tests_properties(guest_bind_taken_port PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_bind_taken_port PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceNet>")
+    endif()
+endif()

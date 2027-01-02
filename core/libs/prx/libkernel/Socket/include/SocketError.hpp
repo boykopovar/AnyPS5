@@ -14,6 +14,16 @@ namespace GuestSockets {
 
 constexpr int GuestErrorIo = 5;
 
+inline int BindError(int error) {
+#ifdef _WIN32
+    constexpr int PermissionDenied = 13;
+    constexpr int AddressInUse = 48;
+    return error == PermissionDenied ? AddressInUse : error;
+#else
+    return error;
+#endif
+}
+
 constexpr int GuestErrorFromHost(int hostError) {
     switch (hostError) {
 #ifdef _WIN32
