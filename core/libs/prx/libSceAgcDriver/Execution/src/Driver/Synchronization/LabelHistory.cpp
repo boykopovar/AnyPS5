@@ -94,14 +94,7 @@ bool Driver::findWaitProducer(std::uint64_t address, std::size_t bytes, std::uin
         std::vector<std::uint64_t> next;
         for (const auto current : frontier) {
             for (const auto& [queue, worker] : workers) {
-                bool holds = false;
-                for (std::size_t offset = 0; offset < span; offset += 4) {
-                    if (worker.unfinishedWrites.contains(current + offset)) {
-                        holds = true;
-                        break;
-                    }
-                }
-                if (!holds || !visited.insert(queue).second) continue;
+                if (!worker.Stores(current, span) || !visited.insert(queue).second) continue;
                 found = true;
                 std::uint64_t motion = worker.executingPacket.load(std::memory_order_relaxed) & 0xffffffffull;
                 motion |= static_cast<std::uint64_t>(worker.pending.size() & 0xffu) << 32;

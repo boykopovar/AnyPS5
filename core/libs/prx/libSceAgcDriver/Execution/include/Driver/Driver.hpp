@@ -251,13 +251,12 @@ private:
     bool queueBusy(std::uint32_t queue);
     void enqueue(Submission submission);
     void noteHeldAtSubmit(Submission& submission, std::size_t cursor);
-    static void forgetUnfinishedWrites(QueueWorker& worker, const Submission& submission);
-    static void forgetUnfinishedWrites(QueueWorker& worker, std::span<const std::uint64_t> labelWrites);
+    static void noteUnfinishedStores(QueueWorker& worker, std::uint64_t serial, StoredMemory stores);
     static bool& completionDeferred();
     void deferCompletion(const Submission& submission);
     void submitOpenWork(const std::shared_ptr<SubmissionProgress>& progress, SubmitCause cause);
     void wakeQueueZeroForCompletions();
-    void completeSubmission(std::uint64_t serial, std::uint64_t received, std::span<const std::uint64_t> labelWrites, const std::shared_ptr<SubmissionProgress>& progress, const std::shared_ptr<FlipWork>& flipWork);
+    void completeSubmission(std::uint64_t serial, std::uint64_t received, const std::shared_ptr<SubmissionProgress>& progress, const std::shared_ptr<FlipWork>& flipWork);
     static bool waitFree(const Submission& submission);
     static bool endWaitFree(QueueWorker& worker, const Submission& submission);
     bool queue0Before(std::uint64_t received) const;

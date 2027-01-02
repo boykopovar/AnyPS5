@@ -81,8 +81,8 @@ void Driver::deferCompletion(const Submission& submission) {
     completionDeferred() = true;
     static const bool traceGpu = std::getenv("APS5_TRACE_GPU") != nullptr;
     if (traceGpu) std::fprintf(stderr, "[gpu] %.1f deferred completion serial=%llu to the draw pipeline\n", TraceMs(), static_cast<unsigned long long>(submission.serial));
-    DrawPipeline::Queue0().Enqueue(DrawPipeline::CommitKind::Completion, [this, serial = submission.serial, received, labelWrites = submission.labelWrites, progress = submission.progress, flipWork = submission.holdsFlip ? submission.flipWork : nullptr] {
-        completeSubmission(serial, received, labelWrites, progress, flipWork);
+    DrawPipeline::Queue0().Enqueue(DrawPipeline::CommitKind::Completion, [this, serial = submission.serial, received, progress = submission.progress, flipWork = submission.holdsFlip ? submission.flipWork : nullptr] {
+        completeSubmission(serial, received, progress, flipWork);
     }, {});
 }
 
@@ -123,25 +123,24 @@ std::uint64_t Driver::submitFlipWork(std::uint32_t queue, SubmitCause cause) {
     return localDevice != nullptr ? localDevice->SubmitAndEpoch() : 0;
 }
 
-void Driver::completeSubmission(std::uint64_t serial, std::uint64_t received, std::span<const std::uint64_t> labelWrites, const std::shared_ptr<SubmissionProgress>& progress, const std::shared_ptr<FlipWork>& flipWork) {
+void Driver::completeSubmission(std::uint64_t serial, std::uint64_t received, const std::shared_ptr<SubmissionProgress>& progress, const std::shared_ptr<FlipWork>& flipWork) {
     struct Complete {
         Driver& driver;
         std::uint64_t serial, received;
-        std::span<const std::uint64_t> labelWrites;
         ~Complete() {
             bool notify = true;
             {
                 std::lock_guard lock(driver.mutex);
                 driver.queue0Deferred.erase(serial);
                 driver.markCompleted(serial);
-                driver.forgetUnfinishedWrites(driver.workers.at(0), labelWrites);
+                driver.workers.at(0).unfinishedStores.erase(serial);
                 const auto found = std::find(driver.queue0Uncommitted.begin(), driver.queue0Uncommitted.end(), received);
                 if (found != driver.queue0Uncommitted.end()) driver.queue0Uncommitted.erase(found);
                 notify = driver.idleWaiters != 0 || driver.orderHolders.load(std::memory_order_acquire) != 0 || completionsPending();
             }
             if (notify) driver.changed.notify_all();
         }
-    } complete{*this, serial, received, labelWrites};
+    } complete{*this, serial, received};
     try {
         if (flipWork != nullptr) finishFlipWork(flipWork, submitFlipWork(0, SubmitCause::EndOfSubmission));
         else submitOpenWork(progress, SubmitCause::EndOfSubmission);
@@ -427,7 +426,7 @@ void Driver::run(std::uint32_t id) noexcept {
                         rethrowFailure();
                     }
                     markCompleted(submission.serial);
-                    forgetUnfinishedWrites(worker, submission);
+                    worker.unfinishedStores.erase(submission.serial);
                 }
                 workers.at(id).executing = false;
                 if (id == 0) queue0Executing = 0;

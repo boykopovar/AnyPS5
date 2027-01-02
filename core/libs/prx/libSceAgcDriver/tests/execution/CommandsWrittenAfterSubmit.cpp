@@ -59,6 +59,8 @@ constexpr std::size_t GraphicsOffset = 0x6000;
 constexpr std::size_t NestedOffset = 0x7000;
 constexpr std::size_t LabelOffset = 0x8000;
 constexpr std::size_t AwaitedOffset = 0x8100;
+constexpr std::size_t ProceedOffset = 0x8200;
+constexpr std::size_t StartedOffset = 0x8300;
 constexpr std::uint32_t ComputeQueue = 0x20;
 constexpr std::uint32_t RewrittenQueue = 0x21;
 constexpr std::uint32_t RewindValid = 0x80000000u;
@@ -133,6 +135,38 @@ Words WriteWord(std::uint64_t address, std::uint32_t value) {
     Words words;
     Append(words, 0x37, {0x04100500u, Low(address), High(address), value});
     return words;
+}
+
+struct LabelStore {
+    const char* name;
+    Words packet;
+};
+
+LabelStore CopyWord(std::uint64_t address, std::uint32_t value) {
+    LabelStore store{"COPY_DATA", {}};
+    Append(store.packet, 0x40, {0x100205u, value, 0u, Low(address), High(address)});
+    return store;
+}
+
+LabelStore FillWords(std::uint64_t address, std::uint32_t value) {
+    LabelStore store{"128-byte DMA_DATA", {}};
+    Append(store.packet, 0x50, {0x40000000u, value, 0u, Low(address), High(address), 128u});
+    return store;
+}
+
+LabelStore WriteWords(std::uint64_t address, std::uint32_t value) {
+    LabelStore store{"68-byte WRITE_DATA", {0xc0133700u, 0x04100500u, Low(address), High(address)}};
+    store.packet.resize(21, value);
+    return store;
+}
+
+Words Unwritten(Words packet) {
+    packet[0] = (packet[0] & 0xffff00ffu) | 0x1000u;
+    return packet;
+}
+
+void AppendWait(Words& commands, std::uint64_t address, std::uint32_t value) {
+    Append(commands, 0x3c, {0x13u, Low(address), High(address), value, 0xffffffffu, 10u});
 }
 
 void BuildStore(StoreProgram& program, const std::array<std::uint32_t, 4>& words) {
@@ -256,14 +290,15 @@ void RunComputeWait(StoreProgram& program, const GuestBlock& memory) {
     std::printf("%s: correct\n", name.c_str());
 }
 
-void RunLaterWait(StoreProgram* program, const GuestBlock& memory, bool submittedLater) {
-    const std::string name = program == nullptr ? (submittedLater ? "a wait submitted while the commands behind a REWIND still had to store its label" : "a wait submitted before the commands behind a REWIND were read")
-        : submittedLater ? "a wait submitted while the rewritten commands still had to store its label"
-                         : "a wait submitted before a dispatch wrote a store to its label";
+enum class StoreIn { Submitted, BehindRewind, Rewritten, RewrittenCalled };
+
+void RunLaterWait(StoreProgram* program, const GuestBlock& memory, StoreIn where, bool submittedLater, const LabelStore& labelStore) {
+    constexpr std::array<const char*, 4> Places{"the commands of the submission before", "the commands behind a REWIND", "the rewritten commands", "a rewritten buffer that the commands call"};
+    const auto name = std::string("a wait submitted ") + (submittedLater ? "while " : "before ") + Places.at(static_cast<std::size_t>(where)) + (submittedLater ? " still had to store its label with a " : " were read, which store its label with a ") + labelStore.name;
     const std::atomic_ref<std::uint32_t> passed(*memory.Dwords(LabelOffset));
-    const std::atomic_ref<std::uint32_t> started(*memory.Dwords(LabelOffset + 32));
+    const std::atomic_ref<std::uint32_t> started(*memory.Dwords(StartedOffset));
     const std::atomic_ref<std::uint32_t> awaited(*memory.Dwords(AwaitedOffset));
-    const std::atomic_ref<std::uint32_t> proceed(*memory.Dwords(AwaitedOffset + 16));
+    const std::atomic_ref<std::uint32_t> proceed(*memory.Dwords(ProceedOffset));
     passed.store(0);
     started.store(0);
     awaited.store(1);
@@ -271,55 +306,107 @@ void RunLaterWait(StoreProgram* program, const GuestBlock& memory, bool submitte
     Words gate;
     Append(gate, 0x59, {0u});
     memory.Put(GateOffset, gate);
-    auto root = program == nullptr ? gate : Words{};
-    const auto start = WriteWord(memory.At(LabelOffset + 32), 1u);
-    root.insert(root.end(), start.begin(), start.end());
-    Append(root, 0x3c, {0x13u, Low(memory.At(AwaitedOffset + 16)), High(memory.At(AwaitedOffset + 16)), 1u, 0xffffffffu, 10u});
-    const auto storeAt = root.size();
-    auto store = WriteWord(memory.At(AwaitedOffset), 0u);
-    const auto storeHeader = store[0];
-    if (program != nullptr) store[0] = 0xc0031000u;
-    root.insert(root.end(), store.begin(), store.end());
-    memory.Put(RootOffset, root);
+    auto commands = where == StoreIn::BehindRewind ? gate : Words{};
+    const auto start = WriteWord(memory.At(StartedOffset), 1u);
+    commands.insert(commands.end(), start.begin(), start.end());
+    AppendWait(commands, memory.At(ProceedOffset), 1u);
+    const auto storeAt = commands.size();
+    const auto& store = labelStore.packet;
+    const auto submitted = program != nullptr ? Unwritten(store) : store;
+    commands.insert(commands.end(), submitted.begin(), submitted.end());
+    const auto commandsOffset = where == StoreIn::RewrittenCalled ? NestedOffset : RootOffset;
+    memory.Put(commandsOffset, commands);
+    auto root = commands;
+    if (where == StoreIn::RewrittenCalled) {
+        BuildStore(*program, {store[0], store[1], store[2], store[3]});
+        root = StoreFrom(*program, memory.At(NestedOffset) + storeAt * sizeof(std::uint32_t));
+        Append(root, 0x3f, {Low(memory.At(NestedOffset)), High(memory.At(NestedOffset)), static_cast<std::uint32_t>(commands.size())});
+        memory.Put(RootOffset, root);
+    }
     Words later;
-    Append(later, 0x3c, {0x13u, Low(memory.At(AwaitedOffset)), High(memory.At(AwaitedOffset)), 1u, 0xffffffffu, 10u});
+    AppendWait(later, memory.At(AwaitedOffset), 1u);
     const auto after = WriteWord(memory.At(LabelOffset), After);
     later.insert(later.end(), after.begin(), after.end());
     memory.Put(GraphicsOffset, later);
-    if (program != nullptr) {
-        BuildStore(*program, {storeHeader, store[1], store[2], store[3]});
+    if (where == StoreIn::Rewritten) {
+        BuildStore(*program, {store[0], store[1], store[2], store[3]});
         SubmitGraphics(memory.Dwords(GateOffset), gate.size());
     }
     SubmitGraphics(memory.Dwords(RootOffset), root.size());
     if (!submittedLater) SubmitGraphics(memory.Dwords(GraphicsOffset), later.size());
-    if (program != nullptr) SubmitStoreThenRelease(*program, memory.At(RootOffset) + storeAt * sizeof(std::uint32_t), memory.At(GateOffset) + sizeof(std::uint32_t));
-    else std::atomic_ref<std::uint32_t>(memory.Dwords(RootOffset)[1]).store(RewindValid);
+    if (where == StoreIn::Rewritten) SubmitStoreThenRelease(*program, memory.At(RootOffset) + storeAt * sizeof(std::uint32_t), memory.At(GateOffset) + sizeof(std::uint32_t));
+    else if (where == StoreIn::BehindRewind) std::atomic_ref<std::uint32_t>(memory.Dwords(RootOffset)[1]).store(RewindValid);
     if (submittedLater) {
-        const bool running = AwaitLabel(memory.Dwords(LabelOffset + 32)) != 0;
+        const bool running = AwaitLabel(memory.Dwords(StartedOffset)) != 0;
         SubmitGraphics(memory.Dwords(GraphicsOffset), later.size());
         proceed.store(1u);
         if (!running) throw std::runtime_error(name + ": the commands did not start");
     }
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-    while (awaited.load() != 0 && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    const bool stored = awaited.load() == 0;
+    const auto stored = [&] {
+        AgcDriver::GuestMemory::FlushGpuWrites(memory.At(AwaitedOffset), sizeof(std::uint32_t));
+        return awaited.load() == 0;
+    };
+    while (!stored() && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    const bool ran = stored();
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
     const bool early = passed.load() != 0;
     awaited.store(1u);
     const auto seen = AwaitLabel(memory.Dwords(LabelOffset));
     AgcDriverWaitIdle_nid_postfix();
-    if (!stored) throw std::runtime_error(name + ": the store did not run");
+    if (!ran) throw std::runtime_error(name + ": the store did not run");
     if (early) throw std::runtime_error(name + ": the wait passed on the value from before the store");
     if (seen != After) throw std::runtime_error(name + ": the wait never passed");
     std::printf("%s: correct\n", name.c_str());
 }
 
+void RunWaitWithoutStore(StoreProgram* removed, const GuestBlock& memory, const LabelStore& labelStore) {
+    const auto name = removed == nullptr ? std::string("a wait behind a REWIND whose label a later submission stores with a ") + labelStore.name : std::string("a wait of rewritten commands whose copy stored its label with a ") + labelStore.name;
+    const std::atomic_ref<std::uint32_t> awaited(*memory.Dwords(AwaitedOffset));
+    const std::atomic_ref<std::uint32_t> proceed(*memory.Dwords(ProceedOffset));
+    for (const auto offset : {LabelOffset, StartedOffset, ProceedOffset}) std::atomic_ref<std::uint32_t>(*memory.Dwords(offset)).store(0);
+    awaited.store(1);
+    Words gate;
+    Append(gate, 0x59, {0u});
+    memory.Put(GateOffset, gate);
+    auto root = removed == nullptr ? gate : labelStore.packet;
+    const auto start = WriteWord(memory.At(StartedOffset), 1u);
+    root.insert(root.end(), start.begin(), start.end());
+    AppendWait(root, memory.At(ProceedOffset), 1u);
+    AppendWait(root, memory.At(AwaitedOffset), 1u);
+    const auto after = WriteWord(memory.At(LabelOffset), After);
+    root.insert(root.end(), after.begin(), after.end());
+    memory.Put(RootOffset, root);
+    memory.Put(GraphicsOffset, labelStore.packet);
+    if (removed != nullptr) {
+        const auto unwritten = Unwritten(labelStore.packet);
+        BuildStore(*removed, {unwritten[0], unwritten[1], unwritten[2], unwritten[3]});
+        SubmitGraphics(memory.Dwords(GateOffset), gate.size());
+        SubmitGraphics(memory.Dwords(RootOffset), root.size());
+        SubmitStoreThenRelease(*removed, memory.At(RootOffset), memory.At(GateOffset) + sizeof(std::uint32_t));
+    } else {
+        SubmitGraphics(memory.Dwords(RootOffset), root.size());
+        SubmitGraphics(memory.Dwords(GraphicsOffset), labelStore.packet.size());
+        std::atomic_ref<std::uint32_t>(memory.Dwords(RootOffset)[1]).store(RewindValid);
+    }
+    const bool running = AwaitLabel(memory.Dwords(StartedOffset)) != 0;
+    awaited.store(0);
+    proceed.store(1u);
+    const auto seen = AwaitLabel(memory.Dwords(LabelOffset));
+    awaited.store(1u);
+    AgcDriverWaitIdle_nid_postfix();
+    if (!running) throw std::runtime_error(name + ": the commands did not start");
+    if (seen != After) throw std::runtime_error(name + ": the wait was satisfied when its commands were read but did not pass, as that store counted");
+    std::printf("%s: correct\n", name.c_str());
+}
+
 enum class FinishedStore { BeforeRewind, RewrittenBeforeRewind, RewrittenNested };
 
-void RunWaitAfterFinished(StoreProgram* program, const GuestBlock& memory, FinishedStore kind) {
-    const std::string name = kind == FinishedStore::BeforeRewind ? "a wait after a finished store ahead of a REWIND"
+void RunWaitAfterFinished(StoreProgram* program, const GuestBlock& memory, FinishedStore kind, const LabelStore& labelStore, std::uint32_t queue = 0) {
+    const auto submit = [&](std::size_t offset, std::size_t count) { queue == 0 ? SubmitGraphics(memory.Dwords(offset), count) : SubmitCompute(queue, memory.Dwords(offset), count); };
+    const std::string name = std::string(queue == 0 ? "" : "compute ") + labelStore.name + ": " + (kind == FinishedStore::BeforeRewind ? "a wait after a finished store ahead of a REWIND"
         : kind == FinishedStore::RewrittenBeforeRewind ? "a wait after a finished store of rewritten commands ahead of a REWIND"
-                                                       : "a wait after a finished store of a changed buffer inside rewritten commands";
+                                                       : "a wait after a finished store of a changed buffer inside rewritten commands");
     const std::atomic_ref<std::uint32_t> passed(*memory.Dwords(LabelOffset));
     const std::atomic_ref<std::uint32_t> awaited(*memory.Dwords(AwaitedOffset));
     const std::atomic_ref<std::uint32_t> control(memory.Dwords(GateOffset)[1]);
@@ -328,39 +415,36 @@ void RunWaitAfterFinished(StoreProgram* program, const GuestBlock& memory, Finis
     Words gate;
     Append(gate, 0x59, {0u});
     memory.Put(GateOffset, gate);
-    const auto unwritten = [](Words packet) {
-        packet[0] = 0xc0031000u;
-        return packet;
-    };
-    const auto store = WriteWord(memory.At(AwaitedOffset), 1u);
+    const auto& store = labelStore.packet;
     Words root;
     std::size_t storeAt = 0;
     auto stored = store;
     if (kind == FinishedStore::RewrittenNested) {
-        memory.Put(NestedOffset, unwritten(store));
+        memory.Put(NestedOffset, Unwritten(store));
         root = WriteWord(memory.At(NestedOffset), store[0]);
         storeAt = root.size();
         stored = WriteWord(memory.At(LabelOffset + 32), 1u);
-        const auto changed = unwritten(stored);
+        const auto changed = Unwritten(stored);
         root.insert(root.end(), changed.begin(), changed.end());
         Append(root, 0x3f, {Low(memory.At(NestedOffset)), High(memory.At(NestedOffset)), static_cast<std::uint32_t>(store.size())});
     } else {
-        root = kind == FinishedStore::BeforeRewind ? store : unwritten(store);
+        root = kind == FinishedStore::BeforeRewind ? store : Unwritten(store);
         Append(root, 0x59, {RewindValid});
     }
     const auto after = WriteWord(memory.At(LabelOffset), After);
     root.insert(root.end(), after.begin(), after.end());
     memory.Put(RootOffset, root);
     if (program == nullptr) {
-        SubmitGraphics(memory.Dwords(RootOffset), root.size());
+        submit(RootOffset, root.size());
     } else {
         BuildStore(*program, {stored[0], stored[1], stored[2], stored[3]});
-        SubmitGraphics(memory.Dwords(GateOffset), gate.size());
-        SubmitGraphics(memory.Dwords(RootOffset), root.size());
+        submit(GateOffset, gate.size());
+        submit(RootOffset, root.size());
         SubmitStoreThenRelease(*program, memory.At(RootOffset) + storeAt * sizeof(std::uint32_t), memory.At(GateOffset) + sizeof(std::uint32_t));
     }
     const bool finished = AwaitLabel(memory.Dwords(LabelOffset)) == After;
     AgcDriverWaitIdle_nid_postfix();
+    AgcDriver::GuestMemory::FlushGpuWrites(memory.At(AwaitedOffset), sizeof(std::uint32_t));
     if (!finished || awaited.load() != 1u) throw std::runtime_error(name + ": the store did not run");
 
     passed.store(0);
@@ -369,8 +453,8 @@ void RunWaitAfterFinished(StoreProgram* program, const GuestBlock& memory, Finis
     Append(later, 0x3c, {0x13u, Low(memory.At(AwaitedOffset)), High(memory.At(AwaitedOffset)), 1u, 0xffffffffu, 10u});
     later.insert(later.end(), after.begin(), after.end());
     memory.Put(GraphicsOffset, later);
-    SubmitGraphics(memory.Dwords(GateOffset), gate.size());
-    SubmitGraphics(memory.Dwords(GraphicsOffset), later.size());
+    submit(GateOffset, gate.size());
+    submit(GraphicsOffset, later.size());
     awaited.store(0);
     control.store(RewindValid);
     const auto seen = AwaitLabel(memory.Dwords(LabelOffset));
@@ -696,6 +780,30 @@ void RunWaitBehindWrittenFlip(StoreProgram& program, const GuestBlock& memory, c
     });
 }
 
+void RunStoreForWaitingGraphics(const GuestBlock& memory, const std::shared_ptr<TicketOutput>& output, const LabelStore& labelStore) {
+    const auto name = std::string("a compute submission that ends the wait of queue 0 with a ") + labelStore.name + " while another queue waits for the flip behind that wait";
+    const WaitCase test{name.c_str(), 11, true, true, true, {1}};
+    RunSubmittedWait(memory, output, test, [&] {
+        for (const auto offset : {LabelOffset, AwaitedOffset}) std::atomic_ref<std::uint32_t>(*memory.Dwords(offset)).store(0);
+        {
+            std::lock_guard lock(output->tickets->mutex);
+            output->tickets->issued.at(test.buffer) = 0;
+            output->tickets->completed.at(test.buffer).clear();
+        }
+        Words graphics;
+        AppendWait(graphics, memory.At(AwaitedOffset), 1u);
+        const auto flip = FlipOf(test.buffer);
+        graphics.insert(graphics.end(), flip.begin(), flip.end());
+        const auto wait = WaitThenLabel(memory, test.buffer);
+        memory.Put(GraphicsOffset, graphics);
+        memory.Put(RootOffset, wait);
+        memory.Put(NestedOffset, labelStore.packet);
+        SubmitGraphics(memory.Dwords(GraphicsOffset), graphics.size());
+        SubmitCompute(RewrittenQueue, memory.Dwords(RootOffset), wait.size());
+        SubmitCompute(ComputeQueue, memory.Dwords(NestedOffset), labelStore.packet.size());
+    });
+}
+
 std::string FailureOf(const std::function<void()>& call) {
     try {
         call();
@@ -866,7 +974,7 @@ int RunTruncatedWait(std::string& failure) {
 int RunAll(std::string& failure) {
     if (!OpenVulkanTestDevice()) return VulkanTestSkipped;
     const GuestBlock memory;
-    static std::array<StoreProgram, 25> programs;
+    static std::array<StoreProgram, 28> programs;
     const auto label = memory.At(LabelOffset);
     const auto before = WriteWord(label, Before);
     const auto after = WriteWord(label, After);
@@ -905,15 +1013,33 @@ int RunAll(std::string& failure) {
         {"the next rendering wait a dispatch wrote for that buffer", 2, false, true, true, {1}},
         {"a first rendering wait a dispatch wrote into unread commands for a buffer a later submission flips", 3, false, false, true, {0}},
     }};
-    const std::array<std::function<void()>, 33> waits{
+    const auto awaited = memory.At(AwaitedOffset);
+    const LabelStore cleared{"WRITE_DATA", WriteWord(awaited, 0u)};
+    const LabelStore set{"WRITE_DATA", WriteWord(awaited, 1u)};
+    const std::array<std::function<void()>, 48> waits{
         [&] { RunComputeWait(programs[cases.size()], memory); },
-        [&] { RunLaterWait(&programs[cases.size() + 1], memory, false); },
-        [&] { RunLaterWait(&programs[cases.size() + 2], memory, true); },
-        [&] { RunLaterWait(nullptr, memory, false); },
-        [&] { RunLaterWait(nullptr, memory, true); },
-        [&] { RunWaitAfterFinished(nullptr, memory, FinishedStore::BeforeRewind); },
-        [&] { RunWaitAfterFinished(&programs[cases.size() + 3], memory, FinishedStore::RewrittenBeforeRewind); },
-        [&] { RunWaitAfterFinished(&programs[cases.size() + 4], memory, FinishedStore::RewrittenNested); },
+        [&] { RunLaterWait(&programs[cases.size() + 1], memory, StoreIn::Rewritten, false, cleared); },
+        [&] { RunLaterWait(&programs[cases.size() + 2], memory, StoreIn::Rewritten, true, cleared); },
+        [&] { RunLaterWait(nullptr, memory, StoreIn::BehindRewind, false, cleared); },
+        [&] { RunLaterWait(nullptr, memory, StoreIn::BehindRewind, true, cleared); },
+        [&] { RunLaterWait(nullptr, memory, StoreIn::Submitted, true, cleared); },
+        [&] { RunLaterWait(nullptr, memory, StoreIn::Submitted, true, CopyWord(awaited, 0u)); },
+        [&] { RunLaterWait(nullptr, memory, StoreIn::Submitted, true, FillWords(awaited, 0u)); },
+        [&] { RunLaterWait(nullptr, memory, StoreIn::Submitted, true, WriteWords(awaited, 0u)); },
+        [&] { RunLaterWait(nullptr, memory, StoreIn::BehindRewind, true, CopyWord(awaited, 0u)); },
+        [&] { RunLaterWait(&programs[cases.size() + 21], memory, StoreIn::Rewritten, true, CopyWord(awaited, 0u)); },
+        [&] { RunLaterWait(&programs[cases.size() + 22], memory, StoreIn::RewrittenCalled, true, CopyWord(awaited, 0u)); },
+        [&] { RunWaitWithoutStore(nullptr, memory, cleared); },
+        [&] { RunWaitWithoutStore(nullptr, memory, CopyWord(awaited, 0u)); },
+        [&] { RunWaitWithoutStore(&programs[cases.size() + 23], memory, CopyWord(awaited, 0u)); },
+        [&] { RunWaitAfterFinished(nullptr, memory, FinishedStore::BeforeRewind, CopyWord(awaited, 1u), RewrittenQueue); },
+        [&] { RunWaitAfterFinished(nullptr, memory, FinishedStore::BeforeRewind, CopyWord(awaited, 1u)); },
+        [&] { RunWaitAfterFinished(nullptr, memory, FinishedStore::BeforeRewind, FillWords(awaited, 1u)); },
+        [&] { RunStoreForWaitingGraphics(memory, output, set); },
+        [&] { RunStoreForWaitingGraphics(memory, output, CopyWord(awaited, 1u)); },
+        [&] { RunWaitAfterFinished(nullptr, memory, FinishedStore::BeforeRewind, set); },
+        [&] { RunWaitAfterFinished(&programs[cases.size() + 3], memory, FinishedStore::RewrittenBeforeRewind, set); },
+        [&] { RunWaitAfterFinished(&programs[cases.size() + 4], memory, FinishedStore::RewrittenNested, set); },
         [&] { RunStoreBeforeCall(memory, 0); },
         [&] { RunStoreBeforeCall(memory, RewrittenQueue); },
         [&] { RunStoreOfSubmissionBefore(memory, true); },

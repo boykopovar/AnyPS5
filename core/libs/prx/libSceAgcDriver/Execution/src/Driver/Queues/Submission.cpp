@@ -84,31 +84,17 @@ void noteIndirectSegments(Submission& submission, std::span<const SegmentCopySta
 
 void noteStores(std::span<const std::uint32_t> packet, Submission& submission) {
     const auto opcode = (packet[0] >> 8u) & 0xffu;
-    if ((packet[0] >> 30u) != 3u) return;
-    if (opcode == 0x49 || opcode == 0x37) {
-        const auto label = Pm4::DecodeLabelWrite(packet);
-        if (!label.has_value()) return;
-        const auto bytes = label->Bytes();
-        if (label->address % 4 == 0 && bytes.size() <= 64) {
-            for (std::size_t offset = 0; offset < bytes.size(); offset += 4) submission.labelWrites.push_back(label->address + offset);
-        } else {
-            submission.storedRanges.emplace_back(label->address, label->address + bytes.size());
-        }
-    } else if (opcode == 0x40 || opcode == 0x50 || opcode == 0x83) {
-        for (const auto& store : Pm4::DecodeStores(packet)) submission.storedRanges.emplace_back(store.address, store.address + store.bytes);
-    }
+    if ((packet[0] >> 30u) != 3u || (opcode != 0x49 && opcode != 0x37 && opcode != 0x40 && opcode != 0x50 && opcode != 0x83)) return;
+    for (const auto& store : Pm4::DecodeStores(packet)) submission.stores.Add(store.address, store.bytes);
 }
 
-bool awaitsAny(std::span<const std::uint32_t> commands, std::size_t cursor, const std::set<std::uint64_t>& dwords, std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
+bool awaitsAny(std::span<const std::uint32_t> commands, std::size_t cursor, const StoredMemory& stores) {
     if (cursor >= commands.size()) return false;
     const auto packet = commands.subspan(cursor, std::min<std::size_t>(Pm4::PacketWords(commands[cursor]), commands.size() - cursor));
     const auto opcode = (packet[0] >> 8u) & 0xffu;
     if ((opcode != 0x3c && opcode != 0x93) || packet.size() < 7) return false;
     const auto wait = Pm4::DecodeWait(packet);
-    for (std::size_t offset = 0; offset < wait.bytes; offset += 4) {
-        if (dwords.contains(wait.address + offset)) return true;
-    }
-    return std::ranges::any_of(ranges, [&](const auto& range) { return range.first < wait.address + wait.bytes && wait.address < range.second; });
+    return stores.Overlaps(wait.address, wait.bytes);
 }
 
 template<typename Map>
@@ -554,15 +540,11 @@ bool Driver::refreshIndirectSegment(Submission& submission, std::size_t index) {
         if (Pm4::FillerPacket(expanded.commands[cursor])) continue;
         noteStores(std::span<const std::uint32_t>(expanded.commands).subspan(cursor, std::min<std::size_t>(Pm4::PacketWords(expanded.commands[cursor]), expanded.commands.size() - cursor)), expanded);
     }
-    if (!expanded.labelWrites.empty() || !expanded.storedRanges.empty()) {
-        std::lock_guard lock(mutex);
-        auto& worker = workers[submission.queue];
-        for (const auto dword : expanded.labelWrites) ++worker.unfinishedWrites[dword];
-        submission.labelWrites.insert(submission.labelWrites.end(), expanded.labelWrites.begin(), expanded.labelWrites.end());
-        const std::set<std::uint64_t> written(expanded.labelWrites.begin(), expanded.labelWrites.end());
+    if (!expanded.stores.Empty()) {
         const auto after = segment.start + expanded.commands.size();
-        std::erase_if(submission.heldAtSubmit, [&](std::size_t cursor) { return cursor >= after && awaitsAny(submission.commands, cursor, written, expanded.storedRanges); });
-        for (auto& later : worker.pending) std::erase_if(later.heldAtSubmit, [&](std::size_t cursor) { return awaitsAny(later.commands, cursor, written, expanded.storedRanges); });
+        std::erase_if(submission.heldAtSubmit, [&](std::size_t cursor) { return cursor >= after && awaitsAny(submission.commands, cursor, expanded.stores); });
+        std::lock_guard lock(mutex);
+        noteUnfinishedStores(workers.at(submission.queue), submission.serial, std::move(expanded.stores));
     }
     bool startsWaiting = false;
     {
@@ -1068,11 +1050,9 @@ bool Driver::executeRewrittenRoot(Submission& submission) {
     source.rewindTail = submission.root;
     source.rewindWords = submission.rootWords;
     GuestMemory::FlushGpuWrites(reinterpret_cast<std::uint64_t>(submission.root), submission.rootWords * sizeof(std::uint32_t));
-    source.labelWrites = std::move(submission.labelWrites);
     source.outputs = submission.outputs;
     source.progress = submission.progress;
     executeCommandsAt(source, timing, true);
-    submission.labelWrites = std::move(source.labelWrites);
     submission.rewindTail = source.rewindTail;
     return true;
 }
@@ -1081,6 +1061,7 @@ void Driver::executeCommandsAt(Submission& stalled, PerformanceTimer& timing, bo
     static const bool ring = ReadSubmissionRingSettings();
     Submission tail{};
     tail.queue = stalled.queue;
+    tail.serial = stalled.serial;
     tail.outputs = stalled.outputs;
     if (APS5_ENABLE_TIMING_LOG) tail.receivedAt = std::chrono::steady_clock::now();
     auto& released = releasedTails();
@@ -1120,21 +1101,14 @@ void Driver::executeCommandsAt(Submission& stalled, PerformanceTimer& timing, bo
         checkStopping();
         auto& worker = workers.at(tail.queue);
         if (rewritten) {
-            forgetUnfinishedWrites(worker, std::exchange(stalled.labelWrites, {}));
+            worker.unfinishedStores.erase(tail.serial);
             tail.progress = stalled.progress;
         }
         reserveOutputs(tail, true);
-        for (const auto dword : tail.labelWrites) ++worker.unfinishedWrites[dword];
-        const std::set<std::uint64_t> written(tail.labelWrites.begin(), tail.labelWrites.end());
-        if (!written.empty() || !tail.storedRanges.empty()) {
-            for (auto& later : worker.pending) std::erase_if(later.heldAtSubmit, [&](std::size_t cursor) { return awaitsAny(later.commands, cursor, written, tail.storedRanges); });
-        }
-        const auto carried = std::exchange(stalled.labelWrites, {});
-        tail.labelWrites.insert(tail.labelWrites.end(), carried.begin(), carried.end());
+        noteUnfinishedStores(worker, tail.serial, std::move(tail.stores));
         startsWaiting = endWaitFree(worker, tail);
         if (!tail.flips.empty()) rewindTailFlips.fetch_add(1, std::memory_order_acq_rel);
         tail.shaders = shaders;
-        tail.serial = stalled.serial;
         tail.received = ++eventSerial;
         if (QueueCensusEnabled()) {
             worker.executingPacket.store(0, std::memory_order_relaxed);
@@ -1155,7 +1129,6 @@ void Driver::executeCommandsAt(Submission& stalled, PerformanceTimer& timing, bo
     if (LabelLedgerEnabled()) LedgerQueued(tail.queue, tail.serial, ledgerHits, ledgerFlips, true);
     retireLabelTakes(tail.queue, retiredTakes);
     execute(tail);
-    stalled.labelWrites = std::move(tail.labelWrites);
     if (rewritten) stalled.rewindTail = tail.rewindTail;
 }
 
@@ -1274,6 +1247,7 @@ void Driver::Submit(const Packet* packet, std::uint32_t queue, bool cpuFlip) {
         rethrowFailure();
         checkStopping();
         require(accepted != std::numeric_limits<std::uint64_t>::max(), "submission serial overflow");
+        submission.serial = accepted + 1;
         reserveOutputs(submission, false);
         if (immediateFlip()) {
             const auto now = FrameTiming::Clock::now();
@@ -1288,7 +1262,6 @@ void Driver::Submit(const Packet* packet, std::uint32_t queue, bool cpuFlip) {
             return;
         }
         submission.shaders = shaders;
-        submission.serial = accepted + 1;
         if (trace) std::fprintf(stderr, "[gpu] %.1f accepted serial=%llu queue=0x%x dwords=%zu at %p%s\n", TraceMs(), static_cast<unsigned long long>(submission.serial), queue, submission.commands.size(),
                                 static_cast<const void*>(descriptor.addr), cpuFlip ? " (cpu flip)" : "");
 
@@ -1422,7 +1395,7 @@ bool Driver::orderReleased(std::uint32_t queue, std::uint64_t received) const {
     if (!queue0Before(received)) return true;
     const auto awaited = queue0Awaited.load(std::memory_order_acquire);
     if (awaited == 0) return false;
-    if (workers.at(queue).unfinishedWrites.contains(awaited & ~std::uint64_t{3})) return true;
+    if (workers.at(queue).Stores(awaited & ~std::uint64_t{3}, 4)) return true;
     return runningWorkers.load(std::memory_order_acquire) == 0 && !completionsPending() && !Graphics::Recorder::SnapshotWriteOverlaps(awaited, 4);
 }
 
@@ -1513,7 +1486,7 @@ void Driver::enqueue(Submission submission) {
     submission.waitFree = waitFree(submission);
     if (const auto exemption = reopenExemptionOf(submission)) reopenExemptions.emplace(submission.serial, *exemption);
     auto& worker = workers[queue];
-    for (const auto dword : submission.labelWrites) ++worker.unfinishedWrites[dword];
+    if (!submission.stores.Empty()) worker.unfinishedStores.emplace(submission.serial, std::move(submission.stores));
     worker.pending.push_back(std::move(submission));
     worker.queued.fetch_add(1, std::memory_order_acq_rel);
     if (!worker.thread.joinable()) worker.thread = Libc::StartHostThread([this, queue] {
@@ -1539,27 +1512,21 @@ void Driver::noteHeldAtSubmit(Submission& submission, std::size_t cursor) {
     const auto address = wait.address;
     const std::size_t bytes = wait.bytes;
     if (!GuestMemory::Accessible(reinterpret_cast<const void*>(address), bytes)) return;
-    const auto worker = workers.find(submission.queue);
-    for (std::size_t offset = 0; offset < bytes; offset += 4) {
-        const auto dword = address + offset;
-        if (std::find(submission.labelWrites.begin(), submission.labelWrites.end(), dword) != submission.labelWrites.end()) return;
-        if (worker != workers.end() && worker->second.unfinishedWrites.contains(dword)) return;
+    if (submission.stores.Overlaps(address, bytes)) return;
+    if (const auto worker = workers.find(submission.queue); worker != workers.end()) {
+        for (const auto& [serial, stores] : worker->second.unfinishedStores) {
+            if (serial > submission.serial) break;
+            if (stores.Overlaps(address, bytes)) return;
+        }
     }
-    if (!Pm4::WaitComparesValue(packet, Pm4::LoadLabel(address, bytes))) return;
-    if (std::any_of(submission.storedRanges.begin(), submission.storedRanges.end(), [&](const auto& range) { return range.first < address + bytes && address < range.second; })) return;
+    if (OwnStoreRejects(packet, address, bytes, submission.queue) || !Pm4::WaitComparesValue(packet, Pm4::LoadLabel(address, bytes))) return;
     submission.heldAtSubmit.insert(cursor);
 }
 
-void Driver::forgetUnfinishedWrites(QueueWorker& worker, const Submission& submission) {
-    forgetUnfinishedWrites(worker, submission.labelWrites);
-}
-
-void Driver::forgetUnfinishedWrites(QueueWorker& worker, std::span<const std::uint64_t> labelWrites) {
-    for (const auto dword : labelWrites) {
-        const auto found = worker.unfinishedWrites.find(dword);
-        if (found == worker.unfinishedWrites.end()) continue;
-        if (--found->second == 0) worker.unfinishedWrites.erase(found);
-    }
+void Driver::noteUnfinishedStores(QueueWorker& worker, std::uint64_t serial, StoredMemory stores) {
+    if (stores.Empty()) return;
+    for (auto& later : worker.pending) std::erase_if(later.heldAtSubmit, [&](std::size_t cursor) { return awaitsAny(later.commands, cursor, stores); });
+    worker.unfinishedStores[serial].Add(std::move(stores));
 }
 
 }

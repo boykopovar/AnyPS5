@@ -257,7 +257,7 @@ void Driver::stop() {
         eopFlips.clear();
         for (auto& [queue, worker] : workers) {
             worker.pending.clear();
-            worker.unfinishedWrites.clear();
+            worker.unfinishedStores.clear();
             worker.queued.store(0, std::memory_order_release);
         }
     }
@@ -654,7 +654,7 @@ void Driver::ReportFailure(std::exception_ptr error) {
                 for (const auto& [offset, flip] : item.flips) flip->Fail(failure);
             }
             worker.pending.clear();
-            worker.unfinishedWrites.clear();
+            worker.unfinishedStores.clear();
             worker.queued.store(0, std::memory_order_release);
         }
         if (first) PrintFailure(error);

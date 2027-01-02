@@ -39,7 +39,7 @@ struct DriverTestAccess {
         driver.rethrowFailure();
         driver.checkStopping();
     }
-    static void CompleteDeferred(std::uint64_t serial) { Driver::Get().completeSubmission(serial, serial, {}, nullptr, nullptr); }
+    static void CompleteDeferred(std::uint64_t serial) { Driver::Get().completeSubmission(serial, serial, nullptr, nullptr); }
 };
 
 }

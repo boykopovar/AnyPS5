@@ -5,6 +5,7 @@
 #include "prx/libSceAgcDriver/Execution/include/VideoOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Queues/SubmissionProgress.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Queues/QueueCensus.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/LabelStores.hpp"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -17,7 +18,6 @@
 #include <span>
 #include <stdexcept>
 #include <thread>
-#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -57,6 +57,32 @@ private:
     std::vector<std::pair<std::size_t, std::vector<std::uint32_t>>> entries;
 };
 
+class StoredMemory {
+public:
+    void Add(std::uint64_t address, std::uint64_t bytes) {
+        if (address % 4 != 0 || bytes > LabelStoreBytes) {
+            ranges.emplace_back(address, address + bytes);
+            return;
+        }
+        for (std::uint64_t offset = 0; offset < bytes; offset += 4) dwords.insert(address + offset);
+    }
+    void Add(StoredMemory other) {
+        dwords.merge(other.dwords);
+        ranges.insert(ranges.end(), other.ranges.begin(), other.ranges.end());
+    }
+    bool Empty() const { return dwords.empty() && ranges.empty(); }
+    bool Overlaps(std::uint64_t address, std::uint64_t bytes) const {
+        for (std::uint64_t offset = 0; offset < bytes; offset += 4) {
+            if (dwords.contains(address + offset)) return true;
+        }
+        return std::ranges::any_of(ranges, [&](const auto& range) { return range.first < address + bytes && address < range.second; });
+    }
+
+private:
+    std::unordered_set<std::uint64_t> dwords;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+};
+
 struct FlipWork {
     bool finished = false;
     std::uint64_t serial = 0;
@@ -84,8 +110,7 @@ struct Submission {
     std::shared_ptr<FlipWork> flipWork;
 
     std::uint64_t received = 0;
-    std::vector<std::uint64_t> labelWrites;
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> storedRanges;
+    StoredMemory stores;
     std::set<std::size_t> heldAtSubmit;
     std::chrono::steady_clock::time_point receivedAt{};
     std::chrono::steady_clock::time_point copiedAt{};
@@ -124,7 +149,10 @@ struct QueueWorker {
     std::deque<Submission> pending;
 
     std::atomic<std::uint64_t> queued{0};
-    std::unordered_map<std::uint64_t, std::uint32_t> unfinishedWrites;
+    std::map<std::uint64_t, StoredMemory> unfinishedStores;
+    bool Stores(std::uint64_t address, std::uint64_t bytes) const {
+        return std::ranges::any_of(unfinishedStores, [&](const auto& entry) { return entry.second.Overlaps(address, bytes); });
+    }
     std::uint64_t executingWaitFree = 0;
     bool executingWaits = false;
     bool executing = false;

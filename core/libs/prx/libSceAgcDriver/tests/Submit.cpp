@@ -74,6 +74,11 @@ struct DriverTestAccess {
         const auto slot = queue == 0 ? 0 : queue - 0x20 + 1;
         return driver.awaitedSlots[slot].address.load(std::memory_order_acquire);
     }
+    static bool Completed() {
+        auto& driver = Driver::Get();
+        std::lock_guard lock(driver.mutex);
+        return driver.completed == driver.accepted;
+    }
 };
 
 }
@@ -897,6 +902,112 @@ void testLargeDataFill() {
     GuestHeap::GuestHeapFree_nid_postfix(produced);
 }
 
+std::array<std::uint32_t, 6> immediateCopy(volatile std::uint32_t* address, std::uint32_t value) {
+    const auto to = reinterpret_cast<std::uintptr_t>(address);
+    return {0xc0044000, 0x00100205, value, 0, static_cast<std::uint32_t>(to), static_cast<std::uint32_t>(static_cast<std::uint64_t>(to) >> 32u)};
+}
+
+bool blocksOn(std::uint32_t queue, volatile std::uint32_t* label, volatile std::uint32_t* passed) {
+    const auto address = reinterpret_cast<std::uintptr_t>(label);
+    const auto start = std::chrono::steady_clock::now();
+    while (*passed == 0) {
+        if (AgcDriver::DriverDetail::DriverTestAccess::AwaitedAddress(queue) == address) return true;
+        check(std::chrono::steady_clock::now() - start < std::chrono::seconds(10), "a wait on a label neither passed nor blocked");
+        std::this_thread::sleep_for(std::chrono::microseconds(100));
+    }
+    return false;
+}
+
+void testLabelResetByEarlierSubmission() {
+    alignas(256) static volatile std::uint32_t labels[64] = {};
+    alignas(64) static volatile std::uint32_t gate = 0, passed = 0, zero = 0;
+    auto* const label = labels + 5;
+    const auto* const target = const_cast<const std::uint32_t*>(label);
+    const std::array<std::pair<const char*, std::vector<std::uint32_t>>, 5> resets{{
+        {"WRITE_DATA", commands(writeData(label, 0))},
+        {"DMA_DATA fill", commands(dataFill(target, 0, 4))},
+        {"DMA_DATA fill of 256 bytes", commands(dataFill(const_cast<const std::uint32_t*>(labels), 0, sizeof(labels)))},
+        {"DMA_DATA copy", commands(memoryCopy(target, const_cast<const std::uint32_t*>(&zero), 4))},
+        {"COPY_DATA", commands(immediateCopy(label, 0))},
+    }};
+    std::string early;
+    for (const std::uint32_t queue : {0x20u, 0u}) {
+        for (const auto& [name, reset] : resets) {
+            for (const std::string_view place : {"queued", "running", "behind a REWIND"}) {
+                gate = 0;
+                passed = 0;
+                *label = 1;
+                auto first = commands(waitEqual(&gate, 1));
+                if (place != "queued") first.insert(first.end(), reset.begin(), reset.end());
+                if (place == "behind a REWIND") first.insert(first.begin(), {0xc0005900u, 0x80000000u});
+                submit(queue, first);
+                check(blocksOn(queue, &gate, &passed), "the submission before a label reset did not wait for its gate");
+                if (place == "queued") submit(queue, reset);
+                submit(queue, commands(waitEqual(label, 1), writeData(&passed, 1)));
+                gate = 1;
+                if (!blocksOn(queue, label, &passed)) early += std::string(early.empty() ? "" : ", ") + name + " " + std::string(place) + " on queue " + std::to_string(queue);
+                *label = 1;
+                waitFor(&passed, 1, "a wait on a label an earlier submission reset did not pass once the label was stored again");
+                AgcDriverWaitIdle_nid_postfix();
+                gate = 0;
+                passed = 0;
+                submit(queue, commands(waitEqual(&gate, 1), waitEqual(label, 1), writeData(&passed, 1)));
+                *label = 0;
+                gate = 1;
+                waitFor(&passed, 1, "a finished submission's label reset kept a later wait from passing on the value it held at submission");
+                AgcDriverWaitIdle_nid_postfix();
+            }
+        }
+    }
+    check(early.empty(), ("a wait passed on a label value that an earlier submission of its queue was still to reset: " + early).c_str());
+}
+
+bool testLabelResetByEarlierSubmissionBeforeItLanded() {
+    alignas(64) static volatile std::uint32_t passed = 0;
+    constexpr std::uint32_t fillBytes = 32u << 20u, blockBytes = fillBytes + (1u << 20u);
+    auto* block = static_cast<std::uint32_t*>(GuestHeap::GuestHeapAlignForGpu_nid_postfix(65536, blockBytes));
+    auto* label = static_cast<volatile std::uint32_t*>(block + (fillBytes + 65536) / 4);
+    const auto* const target = const_cast<const std::uint32_t*>(label);
+    const auto fill = dataFill(block, 0x5a5a5a5au, fillBytes);
+    const std::array<std::pair<const char*, std::vector<std::uint32_t>>, 3> resets{{
+        {"WRITE_DATA", commands(writeData(label, 0))},
+        {"DMA_DATA fill", commands(dataFill(target, 0, 4))},
+        {"COPY_DATA", commands(immediateCopy(label, 0))},
+    }};
+    std::string early;
+    bool all = true;
+    for (const std::uint32_t queue : {0x20u, 0u}) {
+        for (const auto& [name, reset] : resets) {
+            bool pending = false;
+            for (std::size_t fills = 2; !pending && fills <= 32; fills *= 2) {
+                passed = 0;
+                submit(queue, commands(dataFill(target, 1, 4)));
+                AgcDriverWaitIdle_nid_postfix();
+                check(*label == 1, "the label before its reset did not land");
+                std::vector<std::uint32_t> words;
+                for (std::size_t i = 0; i < fills; ++i) words.insert(words.end(), fill.begin(), fill.end());
+                words.insert(words.end(), reset.begin(), reset.end());
+                submit(queue, words);
+                const auto start = std::chrono::steady_clock::now();
+                while (!AgcDriver::DriverDetail::DriverTestAccess::Completed()) check(std::chrono::steady_clock::now() - start < std::chrono::seconds(10), "the submission with a label reset never finished");
+                submit(queue, commands(waitEqual(label, 1), writeData(&passed, 1)));
+                pending = *label == 1;
+                const bool blocked = blocksOn(queue, label, &passed);
+                waitFor(label, 0, "the label reset never landed");
+                *label = 1;
+                waitFor(&passed, 1, "a wait on a label reset on the GPU did not pass once the label was stored again");
+                AgcDriverWaitIdle_nid_postfix();
+                if (pending && !blocked) early += std::string(early.empty() ? "" : ", ") + name + " on queue " + std::to_string(queue);
+            }
+            if (!pending) std::printf("skipped, the device does not keep a %s on queue %u from memory until a wait is submitted behind it\n", name, queue);
+            all = all && pending;
+        }
+    }
+    GuestHeap::GuestHeapFree_nid_postfix(block);
+    check(early.empty(), ("a wait passed on a label value that a finished submission of its queue had reset, before the reset reached memory: " + early).c_str());
+    return all;
+}
+
 std::array<std::uint32_t, 6> gpuClockCopy(void* destination) {
     const auto to = reinterpret_cast<std::uintptr_t>(destination);
     return {0xc0044000, 0x00010509, 0, 0, static_cast<std::uint32_t>(to), static_cast<std::uint32_t>(static_cast<std::uint64_t>(to) >> 32u)};
@@ -1479,6 +1590,14 @@ int main(int argc, char** argv) {
             std::puts("Small copies with APS5_COPY_SYNC passed");
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--label-reset-on-gpu") {
+            testHeaderWithoutProgramAddress();
+            const bool all = testLabelResetByEarlierSubmissionBeforeItLanded();
+            LibcRunShutdown_nid_postfix();
+            if (!all) return VulkanTestSkipped;
+            std::puts("Waits behind label resets on the GPU passed");
+            return 0;
+        }
         alignas(256) std::array<std::uint32_t, 64> rawCode{};
         rawCode.fill(0xbf800000);
         rawCode[0] = 0xbe8003ff;
@@ -1593,6 +1712,7 @@ int main(int argc, char** argv) {
         testLargeDataFill();
         testLabelResetByItsQueueBeforeItLanded();
         testWideLabelPartlyResetByItsQueueBeforeItLanded();
+        testLabelResetByEarlierSubmission();
         testSmallCopyBehindPendingSource();
         testGpuClockCopyBehindGpuWork();
         testRegisterList();

@@ -34,8 +34,10 @@ if(BUILD_TESTING)
     set_property(TEST agc_driver_ab_cpu_flips APPEND PROPERTY ENVIRONMENT_MODIFICATION "APS5_NO_BARRIER_BATCH=unset:" "APS5_CPU_FLIP_IN_ORDER=unset:" "APS5_SYNC_FLIP=unset:")
     add_test(NAME agc_driver_small_copy_sync COMMAND agc_driver_tests --small-copy-sync)
     set_tests_properties(agc_driver_small_copy_sync PROPERTIES TIMEOUT 30 ENVIRONMENT "APS5_COPY_SYNC=1" SKIP_RETURN_CODE 77)
+    add_test(NAME agc_driver_label_reset_on_gpu COMMAND agc_driver_tests --label-reset-on-gpu)
+    set_tests_properties(agc_driver_label_reset_on_gpu PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
     if(WIN32)
-        set_tests_properties(agc_driver_small_copy_sync PROPERTIES ENVIRONMENT_MODIFICATION
+        set_tests_properties(agc_driver_small_copy_sync agc_driver_label_reset_on_gpu PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
     agc_add_default_test(agc_driver_tests)
