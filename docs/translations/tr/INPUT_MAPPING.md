@@ -288,7 +288,7 @@ Yapılandırma sayfasında, [oyun başına profili](#oyun-başına-profiller), �
 
 Yapılandırma sayfasındaki **Controller buttons** bölümünde bir SDL düğmesini PlayStation düğmesine atayın. Devre dışı bırakmak için `None`, `SDLButton:` satırını atlayıp devralınan eşlemeyi korumak için **No override** seçin. `SDLAxis:` satırları için aynısını **Kontrolcü çubukları ve tetikleri** bölümünde yapın. Atamalar tüm bağlı kumandalara uygulanır.
 
-Native settings bölümünde `MouseSensitivity` ve `ToggleActions` gibi ayarları düzenleyin. Değeri devralmak için alanı boş bırakın. Yapılandırıcı ayarları ve düğme atamalarını doğrulayıp önizlemeye, panoya ve indirilen dosyaya ekler. Geçersiz veya yinelenen girdiler satır numarasıyla bildirilir.
+Yapılandırma sayfasındaki **Input settings** bölümünde `MouseSensitivity` ve `ToggleActions` gibi ayarları düzenleyin. Değeri devralmak için alanı boş bırakın. Yapılandırıcı ayarları ve düğme atamalarını doğrulayıp önizlemeye, panoya ve indirilen dosyaya ekler. Geçersiz veya yinelenen girdiler satır numarasıyla bildirilir.
 
 Depo kökünden, Node.js 22 veya daha yenisiyle:
 
