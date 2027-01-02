@@ -394,10 +394,9 @@ std::pair<std::uint64_t, std::uint64_t> rangesOver(std::uint64_t address, std::u
 }
 
 void announceRetired(MutationState* state) {
-    for (const auto& [begin, end] : state->retired) {
-        const std::pair<std::uint64_t, std::uint64_t> span{begin, end};
-        if (std::any_of(state->retiring.begin(), state->retiring.end(), [&](const AnnouncedRetiring& announced) { return announced.span == span; })) continue;
-        const auto logged = rangesOver(begin, end);
+    for (auto index = state->retiring.size(); index < state->retired.size(); ++index) {
+        const std::pair<std::uint64_t, std::uint64_t> span = state->retired[index];
+        const auto logged = rangesOver(span.first, span.second);
         state->retiring.push_back({span, logged});
         logRetiring(logged.first, logged.second);
     }
