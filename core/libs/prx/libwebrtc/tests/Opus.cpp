@@ -19,6 +19,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <new>
 #include <opus.h>
 #include <source_location>
@@ -380,6 +381,10 @@ void TestErrors() {
     Require(Encode(inst, pcm, 48 * 120 + 1, packet) == -1);
     Require(Encode(inst, pcm, 100, packet) == -1);
     Require(WebRtcOpus_Encode_nid_postfix(inst, pcm.data(), FrameSamples, 0, packet.data()) == -1);
+    Require(Encode(inst, pcm, 0, packet) == -1);
+    Require(WebRtcOpus_Encode_nid_postfix(inst, pcm.data(), FrameSamples, std::size_t{1} << 31, packet.data()) == -1);
+    Require(WebRtcOpus_Encode_nid_postfix(inst, pcm.data(), FrameSamples, std::numeric_limits<std::size_t>::max(), packet.data()) == -1);
+    Require(WebRtcOpus_Encode_nid_postfix(inst, pcm.data(), FrameSamples, (std::size_t{1} << 32) + PacketCapacity, packet.data()) > 0);
     Require(Encode(inst, pcm, 48 * 60, packet) > 0);
     Require(WebRtcOpus_EncoderFree_nid_postfix(inst) == 0);
 }
