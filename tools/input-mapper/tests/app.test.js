@@ -1050,6 +1050,33 @@ test('skip to content focuses the current view without navigating away from it',
     assert.equal(app.get('configuration').hidden, false);
 });
 
+test('pointer edits keep a filtered chord visible when the browser leaves focus outside the picker', async t => {
+    const app = await setup(t, 'search-chord-pointer');
+    await app.importFile('input.ini', 'Screenshot = PAD:L1+R1\n');
+    const search = app.get('search');
+    search.value = 'PAD:L1+R1';
+    search.dispatchEvent(new Event('input'));
+    const action = app.get('mappings').querySelector('[data-action="Screenshot"]');
+    const picker = action.querySelector('.chord-picker');
+    picker.open = true;
+
+    for (const name of ['R1', 'L2']) {
+        app.get('mappings').focus();
+        const input = picker.querySelectorAll('input').find(item => item.value === name);
+        input.checked = !input.checked;
+        const change = new Event('change', {bubbles: true});
+        Object.defineProperty(change, 'target', {value: input});
+        picker.querySelector('.chord-buttons').dispatchEvent(change);
+        assert.equal(action.hidden, false);
+        assert.ok(document.activeElement === input);
+    }
+    assert.equal(app.get('preview').value, 'Screenshot = PAD:L1+L2\n');
+    picker.open = false;
+    picker.dispatchEvent(new Event('toggle'));
+    assert.equal(action.hidden, true);
+    assert.ok(document.activeElement === search);
+});
+
 test('a chord search result stays visible while changing its buttons in the open picker', async t => {
     const app = await setup(t, 'search-edit-chord');
     await app.importFile('input.ini', 'Screenshot = PAD:L1+R1\n');
