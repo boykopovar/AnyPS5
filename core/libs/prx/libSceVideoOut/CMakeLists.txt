@@ -367,6 +367,9 @@ if(BUILD_TESTING)
     add_test(NAME pad_sdl_touch_release COMMAND pad_sdl_tests touch-release)
     set_tests_properties(pad_sdl_touch_release PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77 RESOURCE_LOCK videoout_app0
         ENVIRONMENT "${padTestSdlEnvironment};SDL_VIDEODRIVER=${ANYPS5_VIDEO_OUT_TEST_DRIVER};ANYPS5_MOUSE_TOUCHPAD=1")
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND ANYPS5_VIDEO_OUT_TEST_DRIVER STREQUAL "offscreen")
+        set_property(TEST pad_sdl_touch_release APPEND PROPERTY ENVIRONMENT "ANYPS5_HEADLESS=1")
+    endif()
     if(WIN32)
         set_tests_properties(pad_sdl pad_sdl_touch_release PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceVideoOut>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libScePad>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIme>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceUserService>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
