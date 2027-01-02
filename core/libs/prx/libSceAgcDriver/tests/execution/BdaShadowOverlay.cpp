@@ -700,6 +700,39 @@ int main() {
                 afterPublish = CollectShadowBdaOverlays(context.device, guest.Address(), guest.Bytes(), false);
             }
             Require(afterPublish.size() == 1 && afterPublish.front().begin == unit6Begin && afterPublish.front().end == unit6Begin + Unit, "BDA shadow overlay cache: PublishShadowsOnly did not invalidate unit 5 in slab cache");
+            {
+                std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+                const auto collect = [&](bool uncached) {
+                    RuntimeSwitches::Assign(RuntimeSwitch::NoShadowOverlayCache, uncached);
+                    auto overlays = CollectShadowBdaOverlays(context.device, guest.Address(), guest.Bytes(), false);
+                    RuntimeSwitches::Assign(RuntimeSwitch::NoShadowOverlayCache, false);
+                    return overlays;
+                };
+                const auto state = [] { return std::pair{AgcDriver::GuestMemory::CollectEpoch(), AgcDriver::GuestMemory::ProofSerial()}; };
+                AgcDriver::GuestMemory::BumpCollectEpoch();
+                ShadowFillRange(context, *import, unit5Begin, Unit, ShadowUnit1);
+                static_cast<void>(collect(false));
+                const auto before = state();
+                const auto known = collect(false);
+                Require(!known.empty() && known.front().begin == unit5Begin && sameOverlays(known, collect(false)), "BDA shadow overlay reuse: an unchanged range gave another list");
+                Require(state() == before, "BDA shadow overlay reuse: the epoch or the proof serial moved between two lists of an unchanged range");
+                ShadowFillRange(context, *import, unit6Begin, Unit, ShadowUnit2);
+                ShadowFillRange(context, *import, unit5Begin, Unit, ShadowUnit2);
+                const auto rewritten = collect(false);
+                Require(!sameOverlays(rewritten, known) && sameOverlays(rewritten, collect(true)), "BDA shadow overlay reuse: live units written again kept the earlier list");
+                static_cast<void>(collect(false));
+                const auto beforeStore = state();
+                guest.Words()[(5 * Unit) / 4u + 4u] = BdaWrite1;
+                Require(AgcDriver::GuestMemory::CollectWritesUncached(unit5Begin, Unit) != 0, "BDA shadow overlay reuse: the CPU store was not collected");
+                const auto cpuStored = collect(false);
+                Require(state() == beforeStore, "BDA shadow overlay reuse: the CPU store moved the epoch or the proof serial");
+                Require(cpuStored.size() == 1 && cpuStored.front().begin == unit6Begin && sameOverlays(cpuStored, collect(true)), "BDA shadow overlay reuse: a CPU store collected by another walk of the same epoch kept the earlier list");
+                ShadowFillRange(context, *import, unit5Begin, Unit, ShadowUnit1);
+                Require(collect(false).front().begin == unit5Begin, "BDA shadow overlay reuse: unit 5 was not shadowed again");
+                static_cast<void>(AgcDriver::GuestMemory::MarkWritten(unit5Begin + 16u, 4u));
+                const auto stored = collect(false);
+                Require(stored.size() == 1 && stored.front().begin == unit6Begin && sameOverlays(stored, collect(true)), "BDA shadow overlay reuse: a driver store in the same epoch kept the earlier list");
+            }
             Require(StorageTexture::PublishShadowsOnly(unit6Begin, Unit, PublishScope::Whole, "memory access"), "BDA shadow overlay cache: publish of unit 6 failed");
             SyncRecorder();
         }
