@@ -26,6 +26,7 @@
 #endif
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/AppArchive.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libkernel/AppMetadata/include/AppMetadata.hpp"
 #include "prx/libc/include/FilesystemError.hpp"
@@ -327,6 +328,7 @@ int SymbolicLinkLimitError(const std::filesystem::path& native, bool followLast,
 }
 
 std::int64_t ReadNativeLink(const std::filesystem::path& requested, char* buffer, std::size_t size) {
+    if (AppArchiveOnly_nid_no_patch(requested)) return Fail(GuestEinval);
     auto resolved = requested;
     if (const int error = SymbolicLinkLimitError(requested, false, &resolved)) return Fail(error);
     const auto native = HostLongPath(requested);
@@ -342,6 +344,7 @@ std::int64_t ReadNativeLink(const std::filesystem::path& requested, char* buffer
 #endif
     std::error_code error;
     const auto status = std::filesystem::symlink_status(resolved, error);
+    if (status.type() == std::filesystem::file_type::not_found && AppArchiveHasFilePrefix_nid_no_patch(requested)) return Fail(GuestEnotdir);
     if (error)
         return Fail(error == std::errc::no_such_file_or_directory && HasNonDirectoryPrefix(native) ? GuestEnotdir : GuestError(error));
     if (status.type() == std::filesystem::file_type::not_found)
@@ -362,7 +365,8 @@ bool HasLongComponent(std::string_view path) {
         if (end - start > GuestNameMax) {
             if (start == 0) return true;
             std::filesystem::path prefix;
-            if (ResolvePathError_nid_no_patch(std::string(path.substr(0, start)).c_str(), prefix)) return false;
+            if (ResolvePathError_nid_no_patch(std::string(path.substr(0, start)).c_str(), prefix, false, true)) return false;
+            if (AppArchiveOnly_nid_no_patch(prefix)) return AppArchiveHasDirectory_nid_no_patch(prefix);
             std::error_code error;
             return std::filesystem::is_directory(prefix, error);
         }
@@ -687,7 +691,7 @@ std::int64_t APS5_VABI readlink_nid_postfix(const char* path, char* buffer, std:
     std::string copy;
     if (const int error = CopyPath(path, copy)) return Fail(error);
     std::filesystem::path native;
-    if (const int error = ResolvePathError_nid_no_patch(path, native)) return Fail(error);
+    if (const int error = ResolvePathError_nid_no_patch(path, native, false, true)) return Fail(error);
     return ReadNativeLink(native, buffer, size);
 }
 
@@ -713,9 +717,11 @@ std::int64_t APS5_VABI pathconf_nid_postfix(const char* path, int name) {
     if (const int error = CopyPath(path, copy)) return Fail(error);
     if (copy.size() >= GuestPathMax || HasLongComponent(copy.c_str())) return Fail(GuestEnametoolong);
     std::filesystem::path native;
-    if (const int error = ResolvePathError_nid_no_patch(copy.c_str(), native)) return Fail(error);
+    if (const int error = ResolvePathError_nid_no_patch(copy.c_str(), native, false, true)) return Fail(error);
+    if (AppArchiveOnly_nid_no_patch(native)) return PathConfigurationValue(name);
     std::error_code error;
     const auto status = std::filesystem::status(native, error);
+    if (status.type() == std::filesystem::file_type::not_found && AppArchiveHasFilePrefix_nid_no_patch(native)) return Fail(GuestEnotdir);
     if (error) return Fail(error == std::errc::no_such_file_or_directory && HasNonDirectoryPrefix(native) ? GuestEnotdir : GuestError(error));
     if (!std::filesystem::exists(status)) return Fail(HasNonDirectoryPrefix(native) ? GuestEnotdir : GuestEnoent);
     return PathConfigurationValue(name);

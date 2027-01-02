@@ -27,7 +27,8 @@ inline constexpr std::uint32_t TableBaseLow = 4;
 inline constexpr std::uint32_t TableBaseHigh = 5;
 inline constexpr std::uint32_t TableOutsideCode = 6;
 inline constexpr std::uint32_t TableFault = 7;
-inline constexpr std::uint32_t TableWords = 8;
+inline constexpr std::uint32_t TableRecordCount = 8;
+inline constexpr std::uint32_t TableWords = 9;
 
 inline constexpr std::uint32_t ImageRecordFlags = 0;
 inline constexpr std::uint32_t ImageRecordDword3 = 1;
@@ -91,6 +92,8 @@ enum class PoisonReason : std::uint32_t {
     DriverRejected,
     UnsupportedOperation,
     OffsetCarry,
+    LaneRecordLayout,
+    LaneModes,
     Count
 };
 
@@ -118,6 +121,8 @@ constexpr std::string_view PoisonReasonName(PoisonReason reason) {
         case PoisonReason::DriverRejected: return "rejected by the driver";
         case PoisonReason::UnsupportedOperation: return "unsupported operation";
         case PoisonReason::OffsetCarry: return "record offset carries past 32 bits";
+        case PoisonReason::LaneRecordLayout: return "table V# indexed per lane is swizzled, adds the thread ID, has an unbounded range check, misaligned records or records smaller than the descriptor";
+        case PoisonReason::LaneModes: return "records indexed per lane need one image record under implicit derivatives";
         case PoisonReason::Count: break;
     }
     return "unknown";
@@ -148,8 +153,9 @@ constexpr std::optional<std::uint32_t> ScalarBufferDword(std::uint32_t offset, s
 }
 
 constexpr std::optional<std::uint64_t> ScalarAddressDword(std::uint64_t base, std::uint32_t offset, std::uint32_t immediate) {
-    const std::uint64_t first = base + (offset & ~3u);
-    if (first < base) return std::nullopt;
+    const std::uint64_t aligned = base & ~std::uint64_t{3};
+    const std::uint64_t first = aligned + (offset & ~3u);
+    if (first < aligned) return std::nullopt;
     const std::int64_t delta = static_cast<std::int32_t>(immediate & ~3u);
     const std::uint64_t magnitude = delta < 0 ? static_cast<std::uint64_t>(-delta) : static_cast<std::uint64_t>(delta);
     if (delta < 0) return magnitude > first ? std::nullopt : std::optional<std::uint64_t>(first - magnitude);

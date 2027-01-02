@@ -19,7 +19,6 @@ add_library(libSceVideoOut SHARED EXCLUDE_FROM_ALL
         ${CMAKE_CURRENT_SOURCE_DIR}/src/HostHdrProbe.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/HostPauseSettings.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/HostPause.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/../libkernel/Time/TimedWait.cpp
 )
 
 target_include_directories(libSceVideoOut PRIVATE
@@ -123,6 +122,12 @@ if(BUILD_TESTING)
     configure_windows_unwind(video_out_host_display_mode_tests)
     add_test(NAME video_out_host_display_mode COMMAND video_out_host_display_mode_tests)
     set_tests_properties(video_out_host_display_mode PROPERTIES TIMEOUT 20 PASS_REGULAR_EXPRESSION "video_out_host_display_mode: ok")
+    add_test_executable(video_out_current_output_mode_tests tests/CurrentOutputMode.cpp)
+    target_include_directories(video_out_current_output_mode_tests PRIVATE ${LIBS_INCLUDE_DIR} ${ANYPS5_SDL2_INCLUDE_DIR})
+    target_link_libraries(video_out_current_output_mode_tests PRIVATE libSceVideoOut libc libkernel)
+    configure_windows_unwind(video_out_current_output_mode_tests)
+    add_test(NAME video_out_current_output_mode COMMAND video_out_current_output_mode_tests)
+    set_tests_properties(video_out_current_output_mode PROPERTIES TIMEOUT 20 PASS_REGULAR_EXPRESSION "video_out_current_output_mode: ok")
     add_test_executable(video_out_buffer_and_flip_wakeup_tests tests/BufferAndFlipWakeup.cpp)
     target_include_directories(video_out_buffer_and_flip_wakeup_tests PRIVATE ${LIBS_INCLUDE_DIR} ${ANYPS5_SDL2_INCLUDE_DIR} ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR})
     target_link_libraries(video_out_buffer_and_flip_wakeup_tests PRIVATE libSceVideoOut libSceAgcDriver libc libkernel)
@@ -138,6 +143,8 @@ if(BUILD_TESTING)
         set_tests_properties(video_out_output_mode_policy PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
         set_tests_properties(video_out_host_display_mode PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+        set_tests_properties(video_out_current_output_mode PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
         set_tests_properties(video_out_buffer_and_flip_wakeup PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")

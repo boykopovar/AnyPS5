@@ -46,7 +46,7 @@ std::uint32_t* StreamTake(CommandBuffer* buffer, CommandBuffer& local, const std
 extern "C" {
 
 int APS5_VABI sceAgcSuspendPointAndCheckStatus_nid_no_patch(void) {
-    NotImplemented_nid_no_patch(__func__);
+    GuestFault_nid_no_patch("sceAgcSuspendPointAndCheckStatus");
     return 0;
 }
 APS5_EXPORT("b+fis+WZ3Ig", sceAgcSuspendPointAndCheckStatus_nid_no_patch);

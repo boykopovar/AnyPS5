@@ -27,42 +27,18 @@
  * Boston, MA 02110-1301, USA.
  */
 
-/*
- * Copyright (C) 1999 Lars Knoll (knoll@kde.org)
- *           (C) 1999 Antti Koivisto (koivisto@kde.org)
- * Copyright (C) 2004-2021 Apple Inc. All rights reserved.
- * Copyright (C) 2009 Torch Mobile Inc. All rights reserved. (http://www.torchmobile.com/)
- * Copyright (C) 2011 Motorola Mobility. All rights reserved.
- *
- * Derived from Source/WebCore/html/HTMLElement.cpp@b71d8cc46d0dada06db3311cf4c56933fd561138
- *
- * This library is free software; you can redistribute it and/or
- * modify it under the terms of the GNU Library General Public
- * License as published by the Free Software Foundation; either
- * version 2 of the License, or (at your option) any later version.
- *
- * This library is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
- * Library General Public License for more details.
- *
- * You should have received a copy of the GNU Library General Public License
- * along with this library; see the file COPYING.LIB.  If not, write to
- * the Free Software Foundation, Inc., 51 Franklin Street, Fifth Floor,
- * Boston, MA 02110-1301, USA.
- *
- */
-
 #include "prx/libSceNKWebKit/include/DocumentStateExports.hpp"
+#include "prx/libSceNKWebKit/include/InventoryExports.hpp"
 
 #include "prx/libc/include/Api.hpp"
-#include "prx/libc/include/HostThreadLocal.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/src/DomDocument.hpp"
 #include "prx/libSceNKWebKit/src/DomExportSupport.hpp"
+#include "prx/libSceNKWebKit/src/ElementAttributes.hpp"
+#include "prx/libSceNKWebKit/src/WebCoreSettings.hpp"
 #include "prx/libSceNKWebKit/src/WtfAtomString.hpp"
 
-#include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -109,24 +85,21 @@ const AtomString& BodyAttribute(const Document* self, Dom::NodeName attributeNam
     return Dom::NullAtom();
 }
 
-struct Directions {
-    std::array<AtomString, 3> values{AtomString{WtfAbi::AtomFrom("ltr")}, AtomString{WtfAbi::AtomFrom("rtl")}, AtomString{WtfAbi::AtomFrom("auto")}};
-};
-
-const AtomString& ValidDirectionValue(const WtfAbi::StringImpl* value) {
-    for (const AtomString& direction : HostThreadLocal<Directions, Directions>().values) {
-        const auto view = WtfAbi::ViewOf(direction.string.impl);
-        if (WtfAbi::EqualsLettersIgnoringAsciiCase(value, {static_cast<const char*>(view.data), view.length})) return direction;
-    }
-    return Dom::NullAtom();
-}
-
 String SuggestedMimeType(const Document& document) {
     if (document.documentClasses & DocumentClassXHTML) return WtfAbi::MakeString(u"application/xhtml+xml");
     if (document.documentClasses & DocumentClassSVG) return WtfAbi::MakeString(u"image/svg+xml");
     if (document.xmlStandalone == XmlStandalone::Standalone) return WtfAbi::MakeString(u"text/xml");
     if (document.documentClasses & DocumentClassHTML) return WtfAbi::MakeString(u"text/html");
     return String();
+}
+
+double ResponseTimeOf(const Document& document) {
+    RequireNoFrame(document, "WebCore::ResourceResponseBase::lastModified");
+    if (const Dom::LoadedPage* page = Dom::LoadedPageOf(document); page && !page->lastModified.empty()) {
+        const double milliseconds = _ZN3WTF37parseDateFromNullTerminatedCharactersEPKc(page->lastModified.c_str());
+        if (std::isfinite(milliseconds)) return milliseconds / 1000;
+    }
+    return _ZN3WTF8WallTime3nowEv().m_value;
 }
 
 }
@@ -216,12 +189,7 @@ String APS5_VABI _ZNK7WebCore8Document10designModeEv(const Document* self) {
 
 String APS5_VABI _ZNK7WebCore8Document12lastModifiedEv(const Document* self) {
     const Document& document = CheckedDocument(self, __func__);
-    double seconds = document.overrideLastModified.value;
-    if (!document.overrideLastModified.hasValue) {
-        RequireNoFrame(document, "WebCore::ResourceResponseBase::lastModified");
-        seconds = _ZN3WTF8WallTime3nowEv().m_value;
-    }
-    const auto time = static_cast<std::int64_t>(seconds);
+    const auto time = static_cast<std::int64_t>(document.overrideLastModified.hasValue ? document.overrideLastModified.value : ResponseTimeOf(document));
     GuestTm local{};
     if (!localtime_r_nid_postfix(&time, &local)) throw std::overflow_error(std::string(__func__) + ": time out of range");
     char text[64];
@@ -234,6 +202,13 @@ void APS5_VABI _ZN7WebCore8Document10setCharsetERKN3WTF6StringE(Document* self, 
     Checked(charset, __func__);
     if (document.decoder) NotImplemented_nid_no_patch("WebCore::TextResourceDecoder::setEncoding");
     RequireNoPage(document, "WebCore::TextResourceDecoder::setEncoding");
+}
+
+String APS5_VABI _ZNK7WebCore8Document31defaultCharsetForLegacyBindingsEv(const Document* self) {
+    const Document& document = CheckedDocument(self, __func__);
+    if (!document.settings) NotImplemented_nid_no_patch(__func__);
+    const Settings& settings = Dom::Readable(static_cast<const Settings*>(document.settings), __func__);
+    return settings.values.defaultTextEncodingName;
 }
 
 String APS5_VABI _ZNK7WebCore8Document28characterSetWithUTF8FallbackEv(const Document* self) {
@@ -258,7 +233,7 @@ Element* APS5_VABI _ZN7WebCore8Document13activeElementEv(Document* self) {
 const AtomString* APS5_VABI _ZNK7WebCore8Document3dirEv(const Document* self) {
     const Element* element = Dom::DocumentElementOf(CheckedDocument(self, __func__));
     if (!element || !Dom::HasElementName(*element, Dom::ElementName::HTML_html)) return &Dom::NullAtom();
-    return &ValidDirectionValue(Dom::AttributeValue(*element, Dom::NodeName::dirAttr));
+    return &Dom::ValidDirectionValue(Dom::AttributeValue(*element, Dom::NodeName::dirAttr));
 }
 
 const AtomString* APS5_VABI _ZNK7WebCore8Document7bgColorEv(const Document* self) {

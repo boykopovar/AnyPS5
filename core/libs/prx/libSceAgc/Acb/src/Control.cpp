@@ -58,7 +58,12 @@ std::uint32_t* APS5_VABI sceAgcAcbAtomicGds_0900(CommandBuffer* buf, std::uint32
 }
 
 std::uint32_t* APS5_VABI sceAgcAcbJump(CommandBuffer* buf, std::uint8_t cachePolicy, const std::uint32_t* target, std::uint32_t sizeInDwords) {
+#ifdef APS5_AGC_VSH
+    GuestFault_nid_no_patch(__func__);
+    return nullptr;
+#else
     return Agc::Command::WriteJump(buf, true, 1, cachePolicy, target, sizeInDwords, __func__);
+#endif
 }
 
 uint32_t APS5_VABI sceAgcAcbJumpGetSize(void) {
@@ -66,6 +71,10 @@ uint32_t APS5_VABI sceAgcAcbJumpGetSize(void) {
 }
 
 std::uint32_t* APS5_VABI sceAgcAcbResetQueue(CommandBuffer* buf, std::uint32_t flags, std::uint32_t instance) {
+#ifdef APS5_AGC_VSH
+    GuestFault_nid_no_patch(__func__);
+    return nullptr;
+#else
     Agc::Command::Require(buf != nullptr, __func__, "null command buffer");
     flags &= 0xffffu;
     if ((flags & 0x8000u) == 0 && instance >= 2) NotImplemented_nid_no_patch(__func__);
@@ -105,10 +114,16 @@ std::uint32_t* APS5_VABI sceAgcAcbResetQueue(CommandBuffer* buf, std::uint32_t f
     AgcDriverPrepareCommandWrite_nid_no_patch(reinterpret_cast<std::uint64_t>(buf->cursor_up), suffixWords * sizeof(*buf->cursor_up));
     buf->cursor_up += sceAgcDriverUserDataWritePacket(buf->cursor_up, 1, (marker & 0xcf600000u) | 0x800000u, nullptr, 0);
     return result;
+#endif
 }
 
 std::uint32_t* APS5_VABI sceAgcAcbRewind(CommandBuffer* buf, std::uint32_t initialState) {
+#ifdef APS5_AGC_VSH
+    GuestFault_nid_no_patch(__func__);
+    return nullptr;
+#else
     return Agc::Command::WriteRewind(buf, initialState, __func__);
+#endif
 }
 
 std::uint32_t APS5_VABI sceAgcAcbRewindGetSize() {
@@ -116,6 +131,10 @@ std::uint32_t APS5_VABI sceAgcAcbRewindGetSize() {
 }
 
 std::uint32_t* APS5_VABI sceAgcAcbWaitUntilSafeForRendering(CommandBuffer* buf, std::uint32_t videoOutHandle, std::uint32_t displayBufferIndex) {
+#ifdef APS5_AGC_VSH
+    GuestFault_nid_no_patch(__func__);
+    return nullptr;
+#else
     const auto index = static_cast<std::int32_t>(displayBufferIndex);
     if (buf != nullptr && !Agc::Command::ValidDisplayBufferIndex(index)) return nullptr;
     if (index < 0) return Agc::Command::WriteNop(buf, AgcDriver::RenderingWaitPacketWords, __func__);
@@ -126,9 +145,14 @@ std::uint32_t* APS5_VABI sceAgcAcbWaitUntilSafeForRendering(CommandBuffer* buf, 
     packet[2] = displayBufferIndex;
     packet[3] = 0;
     return packet;
+#endif
 }
 
 std::uint32_t* APS5_VABI sceAgcAcbSetFlip(CommandBuffer* buf, std::uint32_t videoOutHandle, std::int32_t displayBufferIndex, std::uint32_t flipMode, std::int64_t flipArg) {
+#ifdef APS5_AGC_VSH
+    GuestFault_nid_no_patch(__func__);
+    return nullptr;
+#else
     if (buf != nullptr && (!Agc::Command::ValidDisplayBufferIndex(displayBufferIndex) || !AgcDriverVideoOutputRegistered_nid_postfix(videoOutHandle))) return nullptr;
     auto* packet = Agc::Command::Allocate(buf, AgcDriver::FlipPacketWords, __func__);
     packet[0] = AgcDriver::FlipPacketHeader;
@@ -138,6 +162,7 @@ std::uint32_t* APS5_VABI sceAgcAcbSetFlip(CommandBuffer* buf, std::uint32_t vide
     packet[4] = static_cast<std::uint32_t>(static_cast<std::uint64_t>(flipArg));
     packet[5] = static_cast<std::uint32_t>(static_cast<std::uint64_t>(flipArg) >> 32u);
     return packet;
+#endif
 }
 
 std::uint32_t* APS5_VABI sceAgcAcbSetWorkloadsActive(CommandBuffer* buf, std::uint32_t streamId, const std::uint32_t* workloadIds, std::uint32_t workloadCount) {
@@ -194,11 +219,21 @@ uint32_t* APS5_VABI sceAgcAcbPopMarker(CommandBuffer* buf) {
 }
 
 uint32_t* APS5_VABI sceAgcAcbSetMarker(CommandBuffer* buf, const char* str, uint32_t color) {
+#ifdef APS5_AGC_VSH
+    GuestFault_nid_no_patch(__func__);
+    return nullptr;
+#else
     return Agc::Marker::Set(buf, str, color, 0u, __func__);
+#endif
 }
 
 std::uint32_t* APS5_VABI sceAgcAcbAtomicGds(CommandBuffer* buf, std::uint32_t control, std::uint32_t mode, std::uint32_t gdsOp, std::uint32_t src, std::uint16_t offset, std::uint16_t index, std::uint32_t mask, std::uint32_t data, std::uint64_t compareData, std::uint64_t extraData) {
+#ifdef APS5_AGC_VSH
+    GuestFault_nid_no_patch(__func__);
+    return nullptr;
+#else
     return sceAgcAcbAtomicGds_0900(buf, control & ~0x80u, mode, gdsOp, src, offset, index, mask, data, compareData, extraData);
+#endif
 }
 
 }

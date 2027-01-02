@@ -3,6 +3,7 @@
 #include "prx/libkernel/File/include/File.hpp"
 #include "SceTypes.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -24,6 +25,7 @@
 namespace {
 
 constexpr int WriteTruncate = 0x0401;
+constexpr int NoEntry = 2;
 unsigned failures = 0;
 
 void Require(bool value, const std::source_location& location = std::source_location::current()) {
@@ -51,7 +53,7 @@ std::string Read(const char* name) {
 
 template<class TCall>
 int WhileHeld(const char* name, bool release, TCall call) {
-    const HANDLE reader = CreateFileA(name, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    const HANDLE reader = CreateFileA(name, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
     Require(reader != INVALID_HANDLE_VALUE);
     std::thread releaser([&] {
         if (!release) return;
@@ -97,6 +99,36 @@ void Check(bool release) {
     const int removed = WhileHeld("held.bin", release, [] { return sceKernelUnlink("/held.bin"); });
     Expect("sceKernelUnlink", removed, release);
     Require(std::filesystem::exists("held.bin") == (removed != 0));
+
+    Write("held.bin", "longer");
+    const int truncated = WhileHeld("held.bin", release, [] { return truncate_nid_postfix("/held.bin", 4); });
+    Expect("truncate", truncated, release);
+    Require(Read("held.bin") == (truncated == 0 ? "long" : "longer"));
+
+    Require(std::filesystem::is_directory("held") || std::filesystem::create_directory("held"));
+    const int emptied = WhileHeld("held", release, [] { return sceKernelRmdir("/held"); });
+    Expect("sceKernelRmdir", emptied, release);
+    Require(std::filesystem::exists("held") == (emptied != 0));
+}
+
+void CheckSharedDirectory() {
+    std::atomic<bool> stop{false};
+    std::atomic<int> unexpected{0};
+    const auto turn = [&] {
+        while (!stop.load()) {
+            mkdir_nid_postfix("/shared", 0777);
+            if (rmdir_nid_postfix("/shared") != 0 && *__error_nid_postfix() != NoEntry) unexpected = *__error_nid_postfix();
+        }
+    };
+    std::thread first(turn);
+    std::thread second(turn);
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    stop = true;
+    first.join();
+    second.join();
+    if (unexpected.load() == 0) return;
+    std::fprintf(stderr, "rmdir of a directory two threads create and remove failed with %d\n", unexpected.load());
+    ++failures;
 }
 
 }
@@ -108,6 +140,7 @@ int main() {
     std::filesystem::current_path(root);
     Check(true);
     Check(false);
+    CheckSharedDirectory();
     std::filesystem::current_path(previous);
     std::filesystem::remove_all(root);
     return failures == 0 ? 0 : 1;
