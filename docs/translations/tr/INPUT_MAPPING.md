@@ -2,7 +2,7 @@
 
 AnyPS5, yerleşik klavye ve fare bağlamalarının yanı sıra SDL ile eşlenmiş oyun kumandalarını kabul eder. Aynı anda en fazla 4 kumanda desteklenir. Varsayılan olarak kumandalar algılanma sırasıyla 1 ile 4 arasındaki oyuncu yuvalarına atanır (`libSceUserService` kullanıcıları). Yalnızca Oyuncu 1'in girdisi klavye ve fareyle birleştirilir. Seri numarasına göre yuva ayırmak için [kararlı oyuncu atamasına](#kararlı-oyuncu-ataması) bakın. SDL'nin tanıdığı Xbox tarzı kumandalar ve PlayStation kumandaları standart PS düğme yerleşimini kullanır; çubuklar ve analog tetikler olduğu gibi aktarılır ve kumandalar oyun çalışırken dinamik olarak takılıp çıkarılabilir. AnyPS5, hiçbir yapılandırma dosyası yokken yerleşik girdi bağlamalarını kullanır. Girdi bağlamalarını değiştirmek için, oluşturulan oyun çalıştırılabilir dosyasının yanında `anyps5-input.ini` oluşturun. Başka bir yoldaki dosyayı kullanmak için `ANYPS5_INPUT_CONFIG` ayarlayın. Hem oyun dizini hem de bu yol `ü` veya `日本` gibi her türlü karakteri içerebilir. `ANYPS5_PAD_PORT0_STATE=controller` ile klavye ve fare girdisi oyuna yalnızca Oyuncu 1'e bir kumanda bağlıyken ulaşır; bkz. [Kumanda bağlantısı ve kullanıcı 0](USAGE.md#kumanda-bağlantısı-ve-kullanıcı-0).
 
-Xbox yerleşimli bir kumanda için A/B/X/Y düğmeleri Cross/Circle/Square/Triangle'a, LB/RB düğmeleri L1/R1'e ve LT/RT düğmeleri analog L2/R2'ye eşlenir. Start, Options'a eşlenir. Yön tuşu (D-pad) ve çubuğa basma düğmeleri desteklenir. Bir PlayStation kumandasında dokunmatik yüzey tıklamaları ve dokunmatik yüzeydeki en fazla iki parmağın konumları iletilir. Diğer kumandalarda View (Back), dokunmatik yüzeye tam ortasından basar.
+Xbox yerleşimli bir kumanda için A/B/X/Y düğmeleri Cross/Circle/Square/Triangle'a, LB/RB düğmeleri L1/R1'e ve LT/RT düğmeleri analog L2/R2'ye eşlenir. Start, Options'a eşlenir. Yön tuşu (D-pad) ve çubuğa basma düğmeleri desteklenir. Bir PlayStation kumandasında dokunmatik yüzey tıklamaları ve dokunmatik yüzeydeki en fazla iki parmağın konumları iletilir. Diğer kumandalarda View (Back), dokunmatik yüzeye tam ortasından basar; Create veya Share, SDL'nin dokunmatik yüzey düğmesini bildirmediği bir PlayStation kumandasında, örneğin Linux'un `/dev/hidraw` aygıtına erişmeden sürdüğü bir kumandada, aynısını yapar.
 
 Klavye, fare, tekerlek ve kısayol tuşu bağlamaları `Action = Type:Value` biçimini kullanır. Eylem adlarında büyük/küçük harf önemsizdir. `#` veya `;` bir yorum başlatır. Bir eylem için ilk satır yerleşik bağlamalarının yerini alır; aynı eylem için sonraki satırlar alternatif girdiler ekler. Aynı eylem için yinelenen girdiler yok sayılır. Dosyada atlanan eylemler yerleşik bağlamalarını korur. BOM'lu ya da BOM'suz UTF-8 dosyaları desteklenir.
 
@@ -16,6 +16,8 @@ Desteklenen girdi kaynakları şunlardır:
 Bir oyun fareyi açmışken (`sceMouseOpen`) ve pencere odaktayken AnyPS5, ana bilgisayar imlecini gizler ve yakalar; böylece oyunun kendi imleci tek imleç olur; yakalama, pencere odağı kaybettiğinde ya da fare-çubuk geçişi (`ToggleMouse`) açık olduğunda biter. Oyun fareye sahipken fare tıklamaları ve tekerlek, kumanda bağlamaları yerine oyuna gider. `ToggleMouse`'u tuşuyla (varsayılan olarak F7) açmak, kapatılana kadar fareyi tamamen kumandaya devreder: hareket çubuğu oynatır, tıklamalar ve tekerlek kumanda bağlamalarına basar; oyunun faresi ise hiçbir hareket, tıklama ya da tekerlek dönüşü bildirmez. Fareyi açan ama oyun sırasında yok sayan bir oyun bu şekilde oynanabilir. Fare hareketi, pencerenin sunulan imajından oyunun ekran çözünürlüğüne ölçeklenerek oyuna ulaşır; böylece oyunun imleci ana bilgisayar imlecinin gideceği kadar hareket eder.
 
 Pencere kısayol tuşları (`ToggleFullscreen`, `ToggleBorderless`, `TogglePerformanceOverlay`, `Screenshot`, `ShowPadStatus`, `VolumeDown`, `VolumeUp` ve `ToggleMute`) klavye tuşlarını ve `PAD:` akorlarını kabul eder. Kısayol tetiklendiğinde akordaki düğmeler yine oyuna ulaşır. Bir kısayola ve başka bir eyleme bağlanmış bir tuş, diğer her eylemde olduğu gibi ikisini de tetikler; yukarıdaki eylemlerin yerleşik tuşları hiçbirini paylaşmaz.
+
+Linux'ta bir PlayStation kumandasının dokunmatik yüzeyi, ışık çubuğu ve tetik efektleri, `/dev/hidraw` aygıtına okuma ve yazma erişimi ister. Steam'in kurduğu udev kuralları bu erişimi verir.
 
 Oyun kumandası bağlamaları otomatik olarak etkinleştirilir. Klavye ve fare geçersiz kılmaları, [kumanda düğmesi yeniden eşlemeden](#kumanda-düğmesi-yeniden-eşleme) bağımsız olarak uygulanır.
 
@@ -77,6 +79,16 @@ SDLAxis:righttrigger = L2
 | `lefttrigger`, `righttrigger` | `SDLButton:` ile aynı düğme adları ya da `None`. `L2` ve `R2` analog değeri korur. Diğer düğmeler yarı yoldan itibaren basılır. |
 
 Çubukları değiştirmek için dört çubuk ekseninin tümünü atayın. Birden çok SDL ekseni aynı hedefi paylaşırsa sapması en büyük olan geçerli olur. `LeftStickDeadzone` ve `RightStickDeadzone`, ortaya çıkan PlayStation çubuklarına uygulanır. Her SDL ekseni dosyada bir kez görünebilir. Atlanan bir eksen varsayılanını ya da paylaşılan dosyadaki atamasını korur. Bu geçersiz kılmalar tüm kumanda yuvalarına uygulanır ve adlarda büyük/küçük harf önemsizdir.
+
+Tek bir kumanda yuvasını özelleştirmek için ilk iki noktadan sonra `P1` ile `P4` kullanın. Bu ayarlar, [seri numarası ayırmaları](#kararlı-oyuncu-ataması) dahil, atanan oyuncu yuvasını izler. Yuvaya özel bir atama, tüm yuvalar için yapılan atamadan önceliklidir. Bir oyun profili, aynı kapsamdaki paylaşılan dosya atamasının yerini alabilir.
+
+Eski derlemeler bu oyuncu kapsamlı girdileri reddeder. Geri dönmeden önce paylaşılan INI dosyasının ve etkin oyun profillerinin uyumlu kopyalarını geri yükleyin ya da bu dosyalardan oyuncu kapsamlı düğme ve eksen girdilerini kaldırın.
+
+```ini
+SDLButton:a = Cross
+SDLButton:P2:a = Circle
+SDLAxis:P2:righty = -RightStickY
+```
 
 ### Eşlemeyi yeniden yükleme
 
@@ -140,6 +152,7 @@ Aynı dosya, her biri en fazla bir kez ve `Setting = Value` biçiminde şu ayarl
 | Ayar | Değer | Varsayılan |
 |---------|-------|---------|
 | `LeftStickDeadzone`, `RightStickDeadzone` | Kumanda çubuğunun hareketinin, merkezde okunan, 0 ile 90 arasında tam sayı yüzdesi. Bunun dışında hareket yeniden ölçeklenir, böylece çubuk yine tam aralığına ulaşır. Klavye ve fare çubuk bağlamaları etkilenmez. | `0` |
+| `LeftStickSaturation`, `RightStickSaturation` | Tam sapma için gereken, ölü bölgesinin ötesindeki kumanda çubuğu aralığının 50 ile 100 arasındaki yüzdesi. Örneğin 80, çubuğun o aralığın %80'inden sonra tam sapmaya ulaşmasını sağlar. Kumanda ekseni yeniden eşlemesinden sonra uygulanır. | `100` |
 | `MouseSensitivity` | 0'dan büyük ve en fazla 10 olan sayı. 1'de, fareyi saniyede 3000 sayım hareket ettirmek çubuğu tamamen yatırır; 1600 DPI'da saniyede yaklaşık 5 cm; daha büyük bir sayı daha az hareket gerektirir. | `1` |
 | `MouseStickTarget` | `Left` veya `Right`. `ToggleMouse` etkinken hangi analog çubuğun fare hareketiyle kontrol edileceğini seçer. | `Right` |
 | `MouseVerticalScale` | Dikey fare hızını çarpan, 0,1 ile 10 arasında bir sayı; dönmekten daha yavaş ya da daha hızlı eğilen (pitch) oyunlar için. | `1` |
@@ -297,7 +310,11 @@ Yapılandırma sayfasında, [oyun başına profili](#oyun-başına-profiller), �
 
 Yapılandırma sayfasındaki **Controller buttons** bölümünde bir SDL düğmesini PlayStation düğmesine atayın. Devre dışı bırakmak için `None`, `SDLButton:` satırını atlayıp devralınan eşlemeyi korumak için **No override** seçin. `SDLAxis:` satırları için aynısını **Kontrolcü çubukları ve tetikleri** bölümünde yapın. Atamalar tüm bağlı kumandalara uygulanır.
 
+Kaydedilmemiş düzenlemeler varken aynı sekmeyi yeniden yüklerseniz girdi eşleyici oturum taslağını geri yüklemeyi veya atmayı önerir. Taslak tarayıcı sekmesinde kalır ve oturum deposunun kullanılabilir olmasına bağlıdır. Yapılandırmayı o sekmenin dışında tutmak için INI dosyasını kopyalayın veya indirin.
+
 Yapılandırma sayfasındaki **Giriş ayarları** bölümünde `MouseSensitivity` ve `ToggleActions` gibi ayarları düzenleyin. Değeri devralmak için alanı boş bırakın. Yapılandırıcı ayarları ve düğme atamalarını doğrulayıp önizlemeye, panoya ve indirilen dosyaya ekler. Geçersiz veya yinelenen girdiler satır numarasıyla bildirilir.
+
+Sayısal alanlar seçili arayüz dilinin rakamlarını kabul eder; ondalık alanlar ayrıca o dilin ondalık ayırıcısını da kabul eder. Örneğin Fransızca seçiliyken `MouseSensitivity` için `1,5` girin; eşleyici `MouseSensitivity = 1.5` dışa aktarır. Bir INI dosyasında `0` ile `9` arasındaki rakamları ve ondalık noktayı kullanın; ondalık virgül hatadır.
 
 Depo kökünden, Node.js 22 veya daha yenisiyle:
 
@@ -313,7 +330,7 @@ npm --prefix tools/input-mapper test
 
 Kontroller, Yapılandırma ve Yardım ayrı görünümlerdir; görünümleri değiştirmek bağlamaları korur. Arama tüm kontrol gruplarını kapsar. Grup seçici ok tuşlarını, Home ve End'i destekler. Girdi ve dil menüleri aramayı, ok tuşlarını ve Enter'ı destekler; Escape seçimi iptal eder. Menüler büyük ekranlarda alanlarının yanında, telefonlarda alt sayfa olarak açılır. Arayüz sistem yazı tiplerini kullanır ve azaltılmış hareket tercihlerine uyar.
 
-Çeviri düğmesi, 24 arayüz ve SSS dilinden birini seçer. İlk ziyaretler İngilizce kullanır; kaydedilmiş bir dil seçimi önceliklidir. Mısır Arapçası dil listesinde ilk sırada görünür. Arapça, Urduca ve Farsça sağdan sola yerleşimleri kullanır. Yalnızca dil tercihi kalıcıdır; yeniden yüklemeden önce girdi değişikliklerini kopyalayın ya da indirin.
+Çeviri düğmesi, 24 arayüz ve SSS dilinden birini seçer. İlk ziyaretler İngilizce kullanır; kaydedilmiş bir dil seçimi önceliklidir. Mısır Arapçası dil listesinde ilk sırada görünür. Arapça, Urduca ve Farsça sağdan sola yerleşimleri kullanır. Dil tercihi ziyaretler arasında kaydedilir. Kaydedilmemiş girdi düzenlemeleri için yukarıda anlatılan aynı sekme taslak kurtarmasına bakın.
 
 Klavye yakalama, fiziksel tarayıcı tuş kodlarını SDL scancode adlarına dönüştürür. Escape yakalamayı iptal eder; atamak için Escape'i elle seçin. Birleştirme (composition), belirsiz tuşlar ve bazı tarayıcı ya da sistem kısayolları elle seçim gerektirir. `#` veya `;` içeren adlar dışa aktarılamaz, çünkü bu karakterler INI yorumlarını başlatır. Tuş kataloğu `3rdparty/SDL2` için sabitlenen `74be4c2836da0940f0144d0d97852606f9ab11e9` sürümünü izler. Kaynak-sözleşme testleri eylemleri, kısıtlamaları ve varsayılanları geçerli yerel girdi koduyla karşılaştırır.
 
