@@ -106,6 +106,8 @@ using WKPageNavigationPolicyCallbackV2 = void (APS5_VABI*)(const void* page, con
 using WKPageResponsePolicyCallbackV0 = void (APS5_VABI*)(const void* page, const void* frame, const void* response, const void* request, const void* listener, const void* userData, const void* clientInfo);
 using WKPageResponsePolicyCallbackV1 = void (APS5_VABI*)(const void* page, const void* frame, const void* response, const void* request, bool canShowMIMEType, const void* listener, const void* userData, const void* clientInfo);
 
+using WKPageSameDocumentNavigationCallback = void (APS5_VABI*)(const void* page, const void* navigation, std::uint32_t type, const void* userData, const void* clientInfo);
+
 struct WKPageNavigationClientV0 {
     WKPageClientBase base;
     WKPagePolicyCallback decidePolicyForNavigationAction;
@@ -119,7 +121,7 @@ struct WKPageNavigationClientV0 {
     WKPageNavigationFailCallback didFailNavigation;
     WKPageUnusedCallback didFailProvisionalLoadInSubframe;
     WKPageNavigationCallback didFinishDocumentLoad;
-    WKPageUnusedCallback didSameDocumentNavigation;
+    WKPageSameDocumentNavigationCallback didSameDocumentNavigation;
     WKPageUnusedCallback renderingProgressDidChange;
     WKPageUnusedCallback canAuthenticateAgainstProtectionSpace;
     WKPageUnusedCallback didReceiveAuthenticationChallenge;
@@ -304,6 +306,7 @@ void APS5_VABI WKPageLoadHTMLString(const void* pageRef, const void* htmlStringR
 void APS5_VABI WKPageLoadHTMLStringWithUserData(const void* pageRef, const void* htmlStringRef, const void* baseURLRef, const void* userDataRef);
 void APS5_VABI WKPageLoadPlainTextString(const void* pageRef, const void* plainTextStringRef);
 void APS5_VABI WKPageLoadPlainTextStringWithUserData(const void* pageRef, const void* plainTextStringRef, const void* userDataRef);
+void APS5_VABI WKPageRestoreFromSessionState(const void* pageRef, const void* sessionStateRef);
 void APS5_VABI WKPageRestoreFromSessionStateWithoutNavigation(const void* pageRef, const void* sessionStateRef);
 void APS5_VABI WKPageSetPageDiagnosticLoggingClient(const void* pageRef, const WKPageClientBase* client);
 void APS5_VABI WKPageSetPageLoaderClient(const void* pageRef, const WKPageClientBase* client);

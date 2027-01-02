@@ -1,10 +1,20 @@
 #include "prx/libSceNKWebKit/tests/PageLoadScene.hpp"
 
+#include <algorithm>
 #include <array>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
+
+#ifndef _WIN32
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -57,6 +67,46 @@ void TestFilesThatCannotBeRead() {
         "\ncommit | empty.html - empty.html - 0.10\nparsed | empty.html - empty.html - 0.10\nfinish | empty.html - empty.html - 1.00");
 }
 
+void TestLinks(const Folder& folder) {
+    const auto other = folder.root.string() + "-other", linked = folder.root.string() + "-linked", separated = folder.root.string() + "/";
+    std::filesystem::create_directories(other);
+    std::ofstream(std::filesystem::path(other) / "a.html") << "<title>Other</title>";
+    std::ofstream(std::filesystem::path(other) / "module.html.guest.prx") << "<title>Module</title>";
+    std::ofstream(folder.root / "in" / "module.html.guest.prx") << "<title>Module</title>";
+    const std::vector<std::filesystem::path> links{folder.root / "out", folder.root / "within", linked};
+    Link(links[0], other);
+    Link(links[1], folder.root / "in");
+    Link(links[2], other);
+    AddPathAlias_nid_no_patch("/linked", linked.c_str());
+    AddPathAlias_nid_no_patch("/separated", separated.c_str());
+    const auto titleOf = [](const std::string& address) {
+        Scene scene;
+        const auto events = scene.Run(address.c_str(), nullptr);
+        return TitleOf(scene) + (events.find("\nfail CurlErrorDomain 37 ") == std::string::npos ? "" : " 37");
+    };
+    RequireText(titleOf("file:///page/out/a.html"), "Network Error 37");
+    RequireText(titleOf("file:///separated/out/a.html"), "Network Error 37");
+    for (const std::string name : {"module.html", "MODULE.HTML", "module.html.guest.prx"}) RequireText(titleOf("file:///page/out/" + name), "Network Error 37");
+    RequireText(titleOf("file:///page/in/module.html"), "Module");
+    RequireText(titleOf("file:///linked/module.html"), "Module");
+    for (const std::string start : {"file:////", "file://///", "file:///%2F", "file:///%5C", "file:///%5C%5C/"}) {
+        RequireText(titleOf(start + "page/a.html"), "A");
+        RequireText(titleOf(start + "page/out/a.html"), "Network Error 37");
+    }
+    auto share = std::filesystem::path(other).generic_string();
+    std::ranges::replace(share, ':', '$');
+    RequireText(titleOf("file:////localhost/" + share + "/a.html"), "Network Error 37");
+    RequireText(titleOf("file:///dev/none.html"), "Network Error 37");
+    RequireText(titleOf("file:///page/within/b.html"), "B");
+    RequireText(titleOf("file:///separated/a.html"), "A");
+    RequireText(titleOf("file:///linked/a.html"), "Other");
+    RemovePathAlias_nid_no_patch("/linked");
+    RemovePathAlias_nid_no_patch("/separated");
+    for (const auto& link : links) std::filesystem::remove(link);
+    std::filesystem::remove(folder.root / "in" / "module.html.guest.prx");
+    std::filesystem::remove_all(other);
+}
+
 void TestTextInsteadOfErrorPage() {
     Scene scene;
     static const void* text;
@@ -105,6 +155,15 @@ void TestTypes() {
     scene.onResponse = nullptr;
     scene.Load("file:///dev/urandom", "file:///dev/");
     Require(Stopped(&RunUntilIdle) == "NKWebKit page load: the device /dev/urandom not implemented");
+    scene.onResponse = [](Scene& at, const void* listener) {
+        WKFramePolicyListenerUse(listener);
+        WKPageStopLoading(at.page);
+    };
+    scene.Take();
+    scene.Load("file:///dev/urandom", "file:///dev/");
+    RunUntilIdle();
+    Require(scene.Take().find("\nfail WebKitErrorDomain 302 'Load request cancelled' ") != std::string::npos);
+    scene.onResponse = nullptr;
     scene.Load("file:///page/in");
     Require(Stopped(&RunUntilIdle) == "NKWebKit page load: the MIME type \"application/octet-stream\" not implemented");
 
@@ -114,6 +173,19 @@ void TestTypes() {
         Require(events.find("\nfail CurlErrorDomain 37 'Couldn't read a file:// file' " + name + " | ") != std::string::npos && TitleOf(next) == "Network Error");
     }
 }
+
+#ifndef _WIN32
+void TestPipe(const Folder& folder) {
+    const auto pipe = folder.root / "pipe.html";
+    Require(::mkfifo(pipe.c_str(), 0600) == 0);
+    Scene scene;
+    scene.Load("file:///page/pipe.html");
+    ::alarm(5);
+    Require(Stopped(&RunUntilIdle) == "NKWebKit page load: the device /page/pipe.html not implemented");
+    ::alarm(0);
+    std::filesystem::remove(pipe);
+}
+#endif
 
 void TestPolicyClient() {
     Scene scene;
@@ -437,9 +509,13 @@ int main() {
         TestFile();
         TestNames();
         TestFilesThatCannotBeRead();
+        TestLinks(folder);
         TestTextInsteadOfErrorPage();
         TestLongFile();
         TestTypes();
+#ifndef _WIN32
+        TestPipe(folder);
+#endif
         TestPolicyClient();
         TestAnswers();
         TestLateAnswers();

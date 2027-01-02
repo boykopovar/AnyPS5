@@ -106,6 +106,16 @@ std::u16string Latin1Text(std::string_view text) {
     return wide;
 }
 
+std::string HttpResponse::JoinedHeader(std::string_view name) const {
+    std::string joined;
+    for (const std::string_view line : headers) {
+        if (!IsNamed(line, name)) continue;
+        if (!joined.empty()) joined += ", ";
+        joined += StripSpace(line.substr(line.find(':') + 1));
+    }
+    return joined;
+}
+
 std::string HttpResponse::Header(std::string_view name) const {
     for (auto header = headers.rbegin(); header != headers.rend(); ++header) {
         const std::string_view line = *header;

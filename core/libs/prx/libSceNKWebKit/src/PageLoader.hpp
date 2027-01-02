@@ -68,6 +68,7 @@
 #include "prx/libSceNKWebKit/src/NetworkTransfer.hpp"
 #include "prx/libSceNKWebKit/src/Object.hpp"
 #include "prx/libSceNKWebKit/src/PageLoadState.hpp"
+#include "prx/libSceNKWebKit/src/RequestForm.hpp"
 #include "prx/libSceNKWebKit/src/Types.hpp"
 #include "prx/libSceNKWebKit/src/WebCoreSettings.hpp"
 
@@ -168,6 +169,7 @@ struct RequestFields {
     std::vector<std::string> cacheHeaders;
     std::vector<std::string> keptHeaders;
     std::vector<std::string> reloadHeaders;
+    RequestForm form;
     bool asksForUpgrade = false;
 };
 
@@ -207,6 +209,12 @@ struct DocumentLoad {
     bool isBlobOfShownDocument = false;
     std::string originalURL;
     std::string originalFirstPartyURL;
+    RequestForm firstForm;
+    RequestSite site = RequestSite::None;
+    RequestReferrerPolicy referrerPolicy = RequestReferrerPolicy::NoReferrerWhenDowngrade;
+    NetworkRequest request;
+    bool looksForCachedAnswer = false;
+    bool sendsFormAgain = false;
     bool isErrorPage = false;
     HttpResponse response;
     LoadProgress progress;
@@ -263,6 +271,7 @@ public:
     void LogBackNavigation(std::size_t delta);
     void DidChangeBackForwardList(const Retained<BackForwardListItem>& added, std::vector<Retained<Object>> removed);
     void RestoreBackForwardList(SessionHistory history);
+    void RestoreSession(SessionHistory history, const char* function);
     void FocusMainFrame();
     void Close();
     void Terminate();
@@ -420,7 +429,8 @@ private:
     void logDiagnosticMessage(std::u16string_view message, std::u16string_view description);
     void reportPageLoadResult(LoadResult result);
     void requireNoWebPageDiagnostics() const;
-    void didNavigateWithNavigationData(const Load& load);
+    void didNavigateWithNavigationData(const std::string& destination, const std::string& original, const RequestForm& originalForm);
+    void didPopStateWithinPage(const Load& shown);
     void didPerformServerRedirect(const Load& load);
     void didUpdateHistoryTitle(const Load& load);
     void didReceiveTitle(const std::u16string& title);
@@ -429,6 +439,8 @@ private:
     void webPageReload(const Retained<Navigation>& navigation, const Retained<BackForwardListItem>& item, LoadType type);
     void webPageGoToItem(const Load& load);
     void webPageLoadItem(const Load& load);
+    bool webPageShowsCopyOf(const BackForwardListItem& item) const;
+    void webPageShowCopy(const Load& load);
     void webPageAskPolicy(const Load& load);
     void webPageRequireNoFragmentOfShownPage(const DocumentLoad& load) const;
     void webPageMoveList(const Retained<BackForwardListItem>& item, Message next);
@@ -439,12 +451,13 @@ private:
     void webPageEndProvisionalLoad(const LoadError& reason, bool isNetworkFailure = false);
     void webPageLoadErrorPage(const DocumentLoad& failed, const LoadError& reason);
     void webPageReceivedPolicyDecision(const Load& load, bool use);
-    void webPageReceiveRedirect(const Load& load, const std::string& address);
+    void webPageReceiveRedirect(const Load& load, const FormRedirect& redirect);
     void webPageReceivedRedirectPolicyDecision(const Load& load, bool use);
     void webPageReceiveResponse(const Load& load);
     void webPageReceivedResponsePolicyDecision(const Load& load, bool use);
     void webPageReceiveFile(const Load& load, const std::optional<LoadError>& error);
     void webPageReceiveData(const Load& load, const std::vector<std::uint8_t>& bytes);
+    void webPageSendFormAgain(const Load& load);
     void webPageFinishTransfer(const Load& load, const std::optional<LoadError>& error);
     void webPageReadSource(DocumentLoad& load) const;
     void webPageReadArrived(const Load& load);

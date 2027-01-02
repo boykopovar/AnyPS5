@@ -80,12 +80,21 @@ private:
     WKPageSessionStateFilterCallback callback;
 };
 
+NKWebKit::SessionItem CopyState(const NKWebKit::SessionItem& item) {
+    auto copy = item;
+    auto& form = copy.mainFrame.form;
+    if (form && form->isOfLoad && NKWebKit::ProgramWebKitVersion() != NKWebKit::WebKitVersion::V616) {
+        for (auto& element : form->elements) element.kind = NKWebKit::SessionFormElement::Kind::Data;
+    }
+    return copy;
+}
+
 void CopyList(const NKWebKit::BackForwardList& list, const SessionFilter& filter, NKWebKit::SessionHistory& history) {
     if (!list.attached || !list.currentIndex) return;
     std::size_t currentIndex = *list.currentIndex;
     for (std::size_t index = 0; index < list.entries.size(); ++index) {
         const auto item = list.entries[index];
-        if (filter.Keeps(*item)) history.items.push_back(item->state);
+        if (filter.Keeps(*item)) history.items.push_back(CopyState(item->state));
         else if (currentIndex != 0 && index <= currentIndex) --currentIndex;
     }
     if (!history.items.empty()) history.currentIndex = static_cast<std::uint32_t>(std::min(currentIndex, history.items.size() - 1));
@@ -96,6 +105,12 @@ NKWebKit::SessionText ProvisionalAddress(const NKWebKit::Page& page) {
     const std::lock_guard lock(page.loadStateMutex);
     const auto& url = hasText(page.pendingAPIRequestURL) ? page.pendingAPIRequestURL : page.provisionalURL;
     return hasText(url) ? NKWebKit::ParseSessionAddress(NKWebKit::SessionTextOfAddress(url->text)) : NKWebKit::SessionText();
+}
+
+std::optional<NKWebKit::SessionHistory> HistoryOf(const void* sessionStateRef, const char* function) {
+    const auto* object = NKWebKit::ToObject(sessionStateRef, function);
+    if (object->Type() == NKWebKit::ObjectType::Data) return NKWebKit::ReadSessionState(static_cast<const NKWebKit::Data&>(*object));
+    return NKWebKit::Cast<NKWebKit::SessionState>(sessionStateRef, function)->history;
 }
 
 }  // namespace
@@ -117,13 +132,14 @@ const void* APS5_VABI WKPageCopySessionState(const void* pageRef, void* context,
     return NKWebKit::ToRef(NKWebKit::EncodeSessionState(history));
 }
 
+void APS5_VABI WKPageRestoreFromSessionState(const void* pageRef, const void* sessionStateRef) {
+    auto& loader = NKWebKit::PageLoader::OfMutable(pageRef, __func__);
+    if (auto history = HistoryOf(sessionStateRef, __func__)) loader.RestoreSession(std::move(*history), __func__);
+}
+
 void APS5_VABI WKPageRestoreFromSessionStateWithoutNavigation(const void* pageRef, const void* sessionStateRef) {
     auto& loader = NKWebKit::PageLoader::OfMutable(pageRef, __func__);
-    const auto* object = NKWebKit::ToObject(sessionStateRef, __func__);
-    auto history = object->Type() == NKWebKit::ObjectType::Data
-        ? NKWebKit::ReadSessionState(static_cast<const NKWebKit::Data&>(*object))
-        : NKWebKit::Cast<NKWebKit::SessionState>(sessionStateRef, __func__)->history;
-    if (history) loader.RestoreBackForwardList(std::move(*history));
+    if (auto history = HistoryOf(sessionStateRef, __func__)) loader.RestoreBackForwardList(std::move(*history));
 }
 
 }
