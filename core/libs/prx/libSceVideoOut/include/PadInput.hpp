@@ -48,6 +48,9 @@ private:
         std::array<bool, SDL_CONTROLLER_BUTTON_MAX> heldHostButtons{};
         std::uint32_t remappedHeldButtons = 0;
         std::uint32_t uncapturedHostButtons = 0;
+        std::uint8_t heldHostL2 = 0;
+        std::array<bool, SDL_CONTROLLER_AXIS_MAX> activeHostAxes{};
+        std::array<bool, SDL_CONTROLLER_AXIS_MAX> heldHostAxes{};
         std::array<Sint16, SDL_CONTROLLER_AXIS_MAX> hostAxes{};
         std::array<std::uint32_t, HostOutputs> readTogether{};
         std::uint32_t outputSequence = 0;

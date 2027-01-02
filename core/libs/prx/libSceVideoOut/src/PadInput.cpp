@@ -177,6 +177,8 @@ void PadInput::openController(int deviceIndex) {
     slots[slot].heldHostButtons = {};
     slots[slot].remappedHeldButtons = 0;
     slots[slot].uncapturedHostButtons = 0;
+    slots[slot].heldHostL2 = 0;
+    slots[slot].heldHostAxes = {};
     readBindings(slot);
     readHost(slot);
     slots[slot].outputSequence = 0;
@@ -365,6 +367,8 @@ void PadInput::closeController(int slot) {
     slots[slot].heldHostButtons = {};
     slots[slot].remappedHeldButtons = 0;
     slots[slot].uncapturedHostButtons = 0;
+    slots[slot].heldHostL2 = 0;
+    slots[slot].heldHostAxes = {};
     slots[slot].outputState = {};
     slots[slot].outputPending = false;
     if (slot > 0) {
@@ -624,15 +628,26 @@ PadInputState PadInput::sampleController(int slot) {
     const bool hasTouchpadButton = (type == SDL_CONTROLLER_TYPE_PS4 || type == SDL_CONTROLLER_TYPE_PS5)
         && SDL_GameControllerHasButton(controller, SDL_CONTROLLER_BUTTON_TOUCHPAD) == SDL_TRUE;
     std::optional<Pad::TouchPosition> touch;
-    const auto press = [&](Pad::ControllerButtonTarget target, bool nativeTouchpad) {
-        result.buttons |= static_cast<std::uint32_t>(target.value);
+    auto& host = slots[slot];
+    host.remappedHeldButtons = 0;
+    host.uncapturedHostButtons = 0;
+    host.heldHostL2 = 0;
+    const auto press = [&](Pad::ControllerButtonTarget target, bool nativeTouchpad, bool held, std::uint8_t pressure = 255) {
+        const auto mask = static_cast<std::uint32_t>(target.value);
+        if (held) {
+            if ((host.heldThroughCapture & mask) == 0) host.remappedHeldButtons |= mask;
+            else result.buttons |= mask;
+            if (target.value == Pad::PadButton::L2) host.heldHostL2 = std::max(host.heldHostL2, pressure);
+            return;
+        }
+        host.uncapturedHostButtons |= mask;
+        result.buttons |= mask;
+        if (target.value == Pad::PadButton::L2) result.analogButtonsL2 = std::max(result.analogButtonsL2, pressure);
+        if (target.value == Pad::PadButton::R2) result.analogButtonsR2 = std::max(result.analogButtonsR2, pressure);
         if (target.value != Pad::PadButton::TouchPad) return;
         if (nativeTouchpad && target.position == Pad::TouchPosition::Center) return;
         if (!touch || target.position > *touch) touch = target.position;
     };
-    auto& host = slots[slot];
-    host.remappedHeldButtons = 0;
-    host.uncapturedHostButtons = 0;
     for (std::size_t index = 0; index < DefaultControllerButtons.size(); ++index) {
         if (!host.hostButtons[index]) {
             host.heldHostButtons[index] = false;
@@ -642,19 +657,11 @@ PadInputState PadInput::sampleController(int slot) {
         const auto defaultButton = source == SDL_CONTROLLER_BUTTON_BACK && hasTouchpadButton
             ? Pad::PadButton::None : DefaultControllerButtons[index];
         const auto button = appliedMapping->ControllerButton(slot, index).value_or(defaultButton);
-        const auto mask = static_cast<std::uint32_t>(button.value);
-        if (host.heldHostButtons[index]) {
-            if ((host.heldThroughCapture & mask) == 0) host.remappedHeldButtons |= mask;
-            else result.buttons |= mask;
-            continue;
-        }
-        host.uncapturedHostButtons |= mask;
-        press(button, source == SDL_CONTROLLER_BUTTON_TOUCHPAD);
+        press(button, source == SDL_CONTROLLER_BUTTON_TOUCHPAD, host.heldHostButtons[index]);
     }
 
     std::array<int, 4> stickAxes{};
-    std::uint8_t analogL2 = 0;
-    std::uint8_t analogR2 = 0;
+    host.activeHostAxes = {};
     for (std::size_t index = 0; index < DefaultControllerAxes.size(); ++index) {
         const auto target = appliedMapping->ControllerAxis(slot, index).value_or(DefaultControllerAxes[index]);
         const int value = slots[slot].hostAxes[index];
@@ -664,20 +671,15 @@ PadInputState PadInput::sampleController(int slot) {
             if (std::abs(directed) > std::abs(current)) current = directed;
             continue;
         }
-        if (target.button == Pad::PadButton::None) continue;
         const auto travel = static_cast<std::uint8_t>((std::clamp(value, 0, 32767) * 255 + 16383) / 32767);
-        if (target.button == Pad::PadButton::L2) {
-            analogL2 = std::max(analogL2, travel);
-        } else if (target.button == Pad::PadButton::R2) {
-            analogR2 = std::max(analogR2, travel);
-        } else if (travel >= TriggerButtonThreshold) {
-            press(target.button, false);
+        const bool digital = target.button != Pad::PadButton::None && target.button != Pad::PadButton::L2 && target.button != Pad::PadButton::R2;
+        host.activeHostAxes[index] = digital ? travel >= TriggerButtonThreshold : travel != 0;
+        if (!host.activeHostAxes[index]) {
+            host.heldHostAxes[index] = false;
+            continue;
         }
+        if (target.button != Pad::PadButton::None) press(target.button, false, host.heldHostAxes[index], travel);
     }
-    result.analogButtonsL2 = (result.buttons & static_cast<std::uint32_t>(Pad::PadButton::L2)) != 0 ? 255 : analogL2;
-    result.analogButtonsR2 = (result.buttons & static_cast<std::uint32_t>(Pad::PadButton::R2)) != 0 ? 255 : analogR2;
-    if (result.analogButtonsL2 != 0) result.buttons |= static_cast<std::uint32_t>(Pad::PadButton::L2);
-    if (result.analogButtonsR2 != 0) result.buttons |= static_cast<std::uint32_t>(Pad::PadButton::R2);
 
     const auto stick = [&stickAxes](Pad::StickAxis xAxis, Pad::StickAxis yAxis, int deadzonePercent, double saturationPercent) {
         return Pad::StickWithDeadzone(static_cast<std::int16_t>(stickAxes[static_cast<std::size_t>(xAxis)]),
@@ -904,7 +906,7 @@ PadInputState PadInput::handOff(int slot, PadInputState state) {
     slots[slot].intercepted = imeCaptures || ModalDialogCapturesInput_nid_postfix();
     if (slots[slot].intercepted) {
         state.buttons |= slots[slot].remappedHeldButtons;
-        if ((slots[slot].remappedHeldButtons & static_cast<std::uint32_t>(Pad::PadButton::L2)) != 0) state.analogButtonsL2 = 255;
+        state.analogButtonsL2 = std::max(state.analogButtonsL2, slots[slot].heldHostL2);
         if (slot == 0) PadApplyInjectedInput_nid_postfix(&state);
         if (slot == 0 && imeCaptures) ImePublishPad_nid_postfix({state.buttons, state.sticks[0], state.sticks[1], state.analogButtonsL2});
         else if (slot == 0) ModalDialogPublishPad_nid_postfix({state.buttons, state.sticks[0], state.sticks[1], state.analogButtonsL2});
@@ -912,7 +914,10 @@ PadInputState PadInput::handOff(int slot, PadInputState state) {
         slots[slot].heldTouchLeft = state.touchLeft;
         slots[slot].heldTouchRight = state.touchRight;
         slots[slot].uncapturedHostButtons = 0;
-        if (slots[slot].controller != nullptr) slots[slot].heldHostButtons = slots[slot].hostButtons;
+        if (slots[slot].controller != nullptr) {
+            slots[slot].heldHostButtons = slots[slot].hostButtons;
+            slots[slot].heldHostAxes = slots[slot].activeHostAxes;
+        }
         PadInputState neutral;
         neutral.hasMotion = false;
         neutral.deviceKind = state.deviceKind;

@@ -538,6 +538,65 @@ void ControllerHotkeysAfterModal(PadInput& padInput, DisplayWindow& window, int 
         button(releaseHeldFirst ? SDL_CONTROLLER_BUTTON_X : SDL_CONTROLLER_BUTTON_A, false);
         expectFace(0);
     }
+    const auto trigger = [&](bool down) {
+        Require(SDL_JoystickSetVirtualAxis(joystick, SDL_CONTROLLER_AXIS_TRIGGERLEFT, down ? SDL_JOYSTICK_AXIS_MAX : SDL_JOYSTICK_AXIS_MIN) == 0);
+        SDL_JoystickUpdate();
+        padInput.Update(window);
+    };
+    const auto expectTouch = [&](int x, std::source_location where = std::source_location::current()) {
+        const auto state = Pad::ReadState(0);
+        Require(((state.buttons & static_cast<std::uint32_t>(Pad::PadButton::TouchPad)) != 0) == (x != 0), where);
+        Require(state.touch_data_touch_num == (x != 0), where);
+        if (x != 0) Require(state.touch_data_touch0_x == x, where);
+    };
+    for (bool holdTrigger : {true, false}) {
+        writeConfig(holdTrigger ? "TouchLeft\nSDLAxis:lefttrigger = TouchRight" : "TouchRight\nSDLAxis:lefttrigger = TouchLeft");
+        reloadMapping();
+        const auto press = [&](bool held, bool down) {
+            if (held == holdTrigger) trigger(down);
+            else button(SDL_CONTROLLER_BUTTON_A, down);
+        };
+        Require(ModalDialogOpen_nid_postfix(request));
+        press(true, true);
+        ModalDialogClose_nid_postfix();
+        press(false, true);
+        expectTouch(kTouchPadWidth / 4);
+        press(false, false);
+        expectTouch(0);
+        press(true, false);
+        press(false, true);
+        press(true, true);
+        expectTouch(kTouchPadWidth * 3 / 4);
+        press(true, false);
+        press(false, false);
+    }
+    writeConfig("Circle\nSDLAxis:lefttrigger = TouchRight");
+    reloadMapping();
+    Require(ModalDialogOpen_nid_postfix(request));
+    trigger(true);
+    ModalDialogClose_nid_postfix();
+    writeConfig("Circle\nSDLAxis:lefttrigger = None");
+    reloadMapping();
+    trigger(false);
+    trigger(true);
+    writeConfig("Circle\nSDLAxis:lefttrigger = TouchRight");
+    reloadMapping();
+    padInput.Update(window);
+    expectTouch(kTouchPadWidth * 3 / 4);
+    trigger(false);
+    writeConfig("L2");
+    reloadMapping();
+    Require(ModalDialogOpen_nid_postfix(request));
+    button(SDL_CONTROLLER_BUTTON_A, true);
+    ModalDialogClose_nid_postfix();
+    Require(SDL_JoystickSetVirtualAxis(joystick, SDL_CONTROLLER_AXIS_TRIGGERLEFT, 0) == 0);
+    SDL_JoystickUpdate();
+    padInput.Update(window);
+    auto pressure = Pad::ReadState(0).analog_buttons_l2;
+    Require(pressure > 0 && pressure < 255);
+    trigger(false);
+    Require(Pad::ReadState(0).analog_buttons_l2 == 0);
+    button(SDL_CONTROLLER_BUTTON_A, false);
     for (bool capture : {false, true}) {
         writeConfig("Circle");
         reloadMapping();
