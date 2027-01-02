@@ -193,6 +193,7 @@ static OriginalBaseRelease ReleaseExpandedCommandBufferByOriginalBase(const void
                 local.size = it->second.originalSize;
                 local.offset = 0;
                 local.numCommands = 0;
+                local.recording &= static_cast<std::uint16_t>(~Apr::HostEncoded);
                 if (!CopyGuestOut(oldBuffer, local)) return OriginalBaseRelease::RestoreFailed;
             }
             GuestHeap::GuestHeapFree_nid_postfix(it->second.allocation);
