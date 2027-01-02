@@ -676,6 +676,7 @@ void PageLoader::webPageCheckFiles(const Load& load) {
     FileQueue::Shared().Release(load.get());
     files.isFinished = true;
     if (!files.documentError) return webPageFinishLoad(load);
+    webPageRestorePageScaleFactor(*load);
     post(&PageLoader::didFinishProgress);
     post([load](PageLoader& loader) { loader.didFailLoad(load, *load->files->documentError); });
 }
@@ -696,6 +697,7 @@ void PageLoader::webPageCancelFiles(const Load& load) {
     files.Close();
     if (wasTracked) webPageTellNetworkRequests();
     if (std::exchange(files.isFinished, true)) return;
+    webPageRestorePageScaleFactor(*load);
     post(&PageLoader::didFinishProgress);
     post([load](PageLoader& loader) { loader.didFailLoad(load, CancelledError()); });
     if (files.isDocumentRead && !files.hasShownLayout) webPageShowFirstLayout(load);

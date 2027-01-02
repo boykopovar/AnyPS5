@@ -102,6 +102,35 @@ void TestAnswers() {
     RequireText(importsOfOther(SheetOf(sheet, "Cross-Origin-Resource-Policy: same-origin\r\n"), ""), "sheet.css");
 }
 
+void TestReloadsAndListItems() {
+    ServeFiles();
+    server->Serve("files.html", {PageOf("<title>Files</title><img src=a.png><link rel=stylesheet href=b.css>")});
+    NetworkScene scene;
+    const auto requireFiles = [&scene](const std::string& events) {
+        RequirePart(events, "\nfinish");
+        Require(events.find("\nbroken") == std::string::npos);
+        RequireText(TitleOf(scene), "Files");
+        RequireText(Sorted(server->TakeRequests()), "a.png b.css files.html");
+    };
+    server->TakeRequests();
+    requireFiles(scene.RunURL("files.html"));
+    requireFiles(scene.Reload());
+
+    server->Serve("a.png", {Never(), ImageOf()});
+    WKPageReload(scene.page);
+    WaitForRequests(3);
+    scene.RunUntil({"\nparsed"});
+    scene.Take();
+    requireFiles(scene.Reload());
+
+    scene.RunURL("b.html");
+    WKPageTerminate(scene.page);
+    scene.Reload();
+    server->TakeRequests();
+    WKPageGoBack(scene.page);
+    requireFiles(scene.Wait());
+}
+
 void TestFilesInParts() {
     ServeFiles();
     struct Row {
@@ -261,5 +290,5 @@ void TestProgressOfEndedFiles() {
 }  // namespace
 
 int main() {
-    RunFileTests({&TestFilesOfElements, &TestAnswers, &TestFilesInParts, &TestPolicies, &TestInsecureFiles, &TestRedirectsToOneServer, &TestProgressAfterAnEndedFile, &TestProgressOfEndedFiles, &TestAlternatePagesThatStop});
+    RunFileTests({&TestFilesOfElements, &TestAnswers, &TestFilesInParts, &TestPolicies, &TestInsecureFiles, &TestRedirectsToOneServer, &TestProgressAfterAnEndedFile, &TestProgressOfEndedFiles, &TestAlternatePagesThatStop, &TestReloadsAndListItems});
 }
