@@ -1209,12 +1209,12 @@ bool NibblePacked(ShaderRecompiler::ColorExportPacking packing) {
 }
 
 bool AlphaPacked(ShaderRecompiler::ColorExportPacking packing) {
-    return NibblePacked(packing) || packing == ShaderRecompiler::ColorExportPacking::Unorm10_10_10_2;
+    return NibblePacked(packing) || ShaderRecompiler::IsPackedUnorm10_10_10_2(packing);
 }
 
 const char* PackedColorTargetName(ShaderRecompiler::ColorExportPacking packing) {
     if (NibblePacked(packing)) return "4_4_4_4 unorm";
-    if (packing == ShaderRecompiler::ColorExportPacking::Unorm10_10_10_2) return "10_10_10_2 unorm";
+    if (ShaderRecompiler::IsPackedUnorm10_10_10_2(packing)) return "10_10_10_2 unorm";
     if (UintPacked(packing)) return "unsigned integer";
     return packing == ShaderRecompiler::ColorExportPacking::Float11_11_10 ? "11_11_10 float" : "10_11_11 unorm";
 }
@@ -1256,7 +1256,7 @@ ShaderRecompiler::ColorExportPacking UnormTruncation(VkFormat format) {
 void ApplyRoundMode(ColorTarget& color, std::uint32_t info) {
     constexpr std::uint32_t RoundModeTruncate = 0x00040000u;
     if ((info & RoundModeTruncate) == 0) return;
-    Require(color.packing != ShaderRecompiler::ColorExportPacking::Unorm10_10_10_2, "truncating (ROUND_MODE) 10_10_10_2 unorm color targets are unsupported");
+    if (color.packing == ShaderRecompiler::ColorExportPacking::Unorm10_10_10_2) color.packing = ShaderRecompiler::ColorExportPacking::Unorm10_10_10_2Truncated;
     if (color.packing == ShaderRecompiler::ColorExportPacking::Unorm4_4_4_4) color.packing = ShaderRecompiler::ColorExportPacking::Unorm4_4_4_4Truncated;
     if (color.packing == ShaderRecompiler::ColorExportPacking::Unorm10_11_11) color.packing = ShaderRecompiler::ColorExportPacking::Unorm10_11_11Truncated;
     color.truncation = UnormTruncation(color.format);
@@ -2645,7 +2645,7 @@ std::uint32_t PackedWriteMask(ShaderRecompiler::ColorExportPacking packing, std:
     constexpr std::array<std::uint32_t, 4> unorms{0x000007ffu, 0x003ff800u, 0xffc00000u, 0u};
     constexpr std::array<std::uint32_t, 4> tens{0x00000003u, 0x00000ffcu, 0x003ff000u, 0xffc00000u};
     Require(AlphaPacked(packing) || packing == ShaderRecompiler::ColorExportPacking::Float11_11_10 || packing == ShaderRecompiler::ColorExportPacking::Unorm10_11_11 || packing == ShaderRecompiler::ColorExportPacking::Unorm10_11_11Truncated, "a write mask of a packed color target that is not 4_4_4_4 unorm, 10_10_10_2 unorm, 11_11_10 float or 10_11_11 unorm");
-    const auto& fields = NibblePacked(packing) ? nibbles : packing == ShaderRecompiler::ColorExportPacking::Unorm10_10_10_2 ? tens : packing == ShaderRecompiler::ColorExportPacking::Float11_11_10 ? floats : unorms;
+    const auto& fields = NibblePacked(packing) ? nibbles : ShaderRecompiler::IsPackedUnorm10_10_10_2(packing) ? tens : packing == ShaderRecompiler::ColorExportPacking::Float11_11_10 ? floats : unorms;
     std::uint32_t mask = 0;
     for (std::uint32_t component = 0; component < 4; ++component) {
         if (((exportedMask >> ((componentMapping >> (2u * component)) & 3u)) & 1u) != 0) mask |= fields[component];

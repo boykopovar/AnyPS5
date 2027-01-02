@@ -137,7 +137,8 @@ enum class ConservativeZExport : std::uint8_t {
 };
 
 enum class ColorExportPacking : std::uint8_t {
-    None,
+    Unorm10_10_10_2Truncated = 0x80u,
+    None = 0u,
     Unorm10_11_11,
     Float11_11_10,
     Unorm4_4_4_4,
@@ -163,6 +164,14 @@ inline constexpr auto LastColorExportPacking = ColorExportPacking::Unorm10_10_10
 
 constexpr bool TruncatesUnorm(ColorExportPacking packing) {
     return packing >= ColorExportPacking::UnormTruncated8 && packing <= ColorExportPacking::UnormTruncated5_5_5_1;
+}
+
+constexpr bool IsValidColorExportPacking(std::uint32_t value) {
+    return value <= static_cast<std::uint32_t>(LastColorExportPacking) || value == static_cast<std::uint32_t>(ColorExportPacking::Unorm10_10_10_2Truncated);
+}
+
+constexpr bool IsPackedUnorm10_10_10_2(ColorExportPacking packing) {
+    return packing == ColorExportPacking::Unorm10_10_10_2 || packing == ColorExportPacking::Unorm10_10_10_2Truncated;
 }
 
 enum class RasterPrimitive : std::uint8_t {

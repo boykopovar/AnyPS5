@@ -235,7 +235,8 @@ void TestAllStageRoundtrip(const std::filesystem::path& dir) {
     pixel.executeOnNoop = false;
     pixel.conservativeZExport = ConservativeZExport::GreaterThanZ;
     pixel.orderedPixelShader = true;
-    pixel.targetOutputMode = {4u, 9u, 0u, 0u, 0u, 0u, 0u, 0u};
+    pixel.targetOutputMode = {4u, 9u, 9u, 0u, 0u, 0u, 0u, 0u};
+    pixel.targetExportPacking[2] = ColorExportPacking::Unorm10_10_10_2Truncated;
     pixel.targetExportMapping = {0xe4u, 0xe4u, 0xe4u, 0xe4u, 0xe4u, 0xe4u, 0xe4u, 0xe4u};
     pixel.targetExportPacking[0] = ColorExportPacking::Float11_11_10;
     pixel.targetExportPacking[1] = ColorExportPacking::UnormTruncated5_5_5_1;
@@ -394,6 +395,7 @@ void TestAllStageRoundtrip(const std::filesystem::path& dir) {
     Require(ps.pixel->targetExportPacking[0] == ColorExportPacking::Float11_11_10 && ps.pixel->targetExportPacking[1] == ColorExportPacking::UnormTruncated5_5_5_1, "pixel packing mismatch");
     Require(ps.pixel->targetMerges.size() == 1u && ps.pixel->targetMerges[0] == merge, "pixel targetMerges mismatch");
     Require(ps.pixel->sampleOrder == std::array<std::uint32_t, 4>{3u, 2u, 1u, 0u}, "pixel sampleOrder mismatch");
+    Require(ps.pixel->targetExportPacking[2] == ColorExportPacking::Unorm10_10_10_2Truncated, "packed 10_10_10_2 truncation was lost from the journal");
     Require(ps.graphics.has_value() && ps.graphics->emulateBarycentrics, "pixel emulateBarycentrics mismatch");
     Require(ps.graphics->specializedImageSelectors, "pixel specialized image selectors mismatch");
 

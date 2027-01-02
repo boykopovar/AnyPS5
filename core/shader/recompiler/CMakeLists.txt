@@ -323,6 +323,8 @@ function(add_shader_recompiler target runtimeTarget)
             FindVertexLayerOutput
             FmaskLayoutOf
             IsFmaskTextureFormat
+            IsPackedUnorm10_10_10_2
+            IsValidColorExportPacking
             PipelineSpecialization::IsAtomicLockTable
             PipelineSpecialization::IsPipelineAddress
             PipelineSpecialization::IsSampleCounter

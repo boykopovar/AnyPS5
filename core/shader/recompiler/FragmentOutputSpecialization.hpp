@@ -34,7 +34,7 @@ inline std::vector<std::uint32_t> SpecializeFragmentOutputs(std::vector<std::uin
             reversed = constant.value;
         }
         if (constant.id < PipelineSpecialization::ExportPackingBase || constant.id >= PipelineSpecialization::ExportPackingBase + 8u) continue;
-        if (constant.value > static_cast<std::uint32_t>(LastColorExportPacking)) throw std::runtime_error("invalid prepared fragment export packing");
+        if (!IsValidColorExportPacking(constant.value)) throw std::runtime_error("invalid prepared fragment export packing");
         if (constant.value != static_cast<std::uint32_t>(ColorExportPacking::None) && !TruncatesUnorm(static_cast<ColorExportPacking>(constant.value))) packed.insert(constant.id - PipelineSpecialization::ExportPackingBase);
         if (constant.value == static_cast<std::uint32_t>(ColorExportPacking::Sint)) signedPacked.insert(constant.id - PipelineSpecialization::ExportPackingBase);
     }
