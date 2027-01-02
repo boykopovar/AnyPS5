@@ -2638,7 +2638,6 @@ public:
         } else {
             static_cast<void>(mirrorPlane.storage->Refresh());
         }
-        unitGeneration.assign(unitGeneration.size(), generation);
         const auto mirror = mirrorPlane.storage;
         static const bool fromAlias = std::getenv("APS5_NO_DEPTH_FROM_ALIAS") == nullptr;
         if (fromAlias && StoresUnits(*mirror)) {
@@ -2657,6 +2656,7 @@ public:
                     const auto rects = writer->UnitRects(units);
                     copyPlane(mirrorPlane, writer, false, false, true, &rects);
                 }
+                unitGeneration.assign(unitGeneration.size(), generation);
                 unloadedPlanes &= ~VK_IMAGE_ASPECT_DEPTH_BIT;
                 written = ++depthWrites;
                 return {std::move(changed), generation, false};
@@ -2669,6 +2669,7 @@ public:
             ClearStale();
             copyPlane(mirrorPlane, mirror, false, false, true);
         }
+        unitGeneration.assign(unitGeneration.size(), generation);
         commitGuestSnapshot(changed, observed);
         unloadedPlanes &= ~VK_IMAGE_ASPECT_DEPTH_BIT;
         written = ++depthWrites;
