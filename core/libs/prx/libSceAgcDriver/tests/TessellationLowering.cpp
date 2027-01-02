@@ -199,6 +199,9 @@ struct Outcome {
 const ShaderTessellationInputInfo Tessellation{.inputControlPoints = InputControlPoints, .outputControlPoints = InputControlPoints, .patchesPerGroup = 1u};
 const ShaderTessellationInputInfo RingTessellation{.inputControlPoints = InputControlPoints, .outputControlPoints = OutputControlPoints, .patchesPerGroup = 1u};
 const ShaderTessellationInputInfo GroupedTessellation{.inputControlPoints = InputControlPoints, .outputControlPoints = InputControlPoints, .patchesPerGroup = 1u, .primitiveGroupSize = 1u};
+const ShaderTessellationInputInfo SharedGroupTessellation{.inputControlPoints = InputControlPoints, .outputControlPoints = OutputControlPoints, .patchesPerGroup = 4u, .primitiveGroupSize = 8u, .instancePatches = 3u, .drawParameters = true};
+constexpr std::uint32_t ClearStride = PatchInstanceLocation * 16u;
+constexpr std::uint32_t CoveringStride = ClearStride + 16u;
 
 Outcome Lower(IrProgram& program, const ShaderTessellationInputInfo& tessellation = Tessellation) {
     Outcome outcome;
@@ -242,6 +245,35 @@ bool RingRefusedBecause(IrProgram& program, const char* reason) {
     if (outcome.lowered) std::fprintf(stderr, "lowered instead of refusing: %s\n", reason);
     if (!outcome.lowered && outcome.reason.find(reason) == std::string::npos) std::fprintf(stderr, "refused for another reason: %s\n", outcome.reason.c_str());
     return !outcome.lowered && outcome.reason.find(reason) != std::string::npos;
+}
+
+void AccessControlPoints(Hull& hull, IrShaderStage stage, std::uint32_t stride, bool data, bool reads = true) {
+    auto& builder = hull.builder;
+    hull.program.Resources().stage = stage;
+    auto& patch = builder.IMul(hull.relativePatch(), builder.Constant(OutputControlPoints * stride));
+    auto& last = builder.Constant(stride - 4u);
+    if (stage == IrShaderStage::TessellationControl) {
+        if (reads) static_cast<void>(hull.read(hull.inPatch(hull.computed(2u, LocalStride))));
+        hull.writeRing(builder.IAdd(patch, builder.IAdd(builder.IMul(hull.invocation(), builder.Constant(stride)), last)));
+    } else {
+        hull.readRing(builder.IAdd(patch, last), builder.ConstantBool(true));
+    }
+    if (data) static_cast<void>(builder.Emit(IrOpcode::ReferenceU32, IrType::Void, {&hull.relativePatch()}));
+}
+
+bool LowersSharedGroups(IrProgram& program) {
+    const Outcome outcome = Lower(program, SharedGroupTessellation);
+    if (!outcome.lowered) std::fprintf(stderr, "refused: %s\n", outcome.reason.c_str());
+    return outcome.lowered;
+}
+
+bool Accesses(const IrProgram& program, TessellationAttribute kind) {
+    for (const IrBlock* block : program.BlockOrder()) {
+        for (const IrValue* inst : block->Instructions()) {
+            if ((inst->Opcode() == IrOpcode::GetTessellationAttribute || inst->Opcode() == IrOpcode::SetTessellationAttribute) && IsKind(inst->Argument(0), kind)) return true;
+        }
+    }
+    return false;
 }
 
 bool IsBarrier(const IrValue* inst) {
@@ -978,6 +1010,49 @@ int main() {
         if (!outcome.lowered || outcome.emitted->Opcode() != IrOpcode::ISub32 || outcome.emitted->Argument(0)->Resolve() != address.Resolve()) return false;
         const IrValue* patch = outcome.emitted->Argument(1)->Resolve();
         return patch->Opcode() == IrOpcode::IMul32 && patch->Argument(1)->Resolve()->ImmediateU32() == PatchStride;
+    });
+
+    passed &= run("a hull program whose control points stay clear of the instance location hands its instance to the domain program", [] {
+        Hull hull;
+        AccessControlPoints(hull, IrShaderStage::TessellationControl, ClearStride, false);
+        return LowersSharedGroups(hull.program) && Accesses(hull.program, TessellationAttribute::PatchInstanceOutput);
+    });
+
+    passed &= run("a hull program whose control points cover the instance location lowers without handing its instance over", [] {
+        Hull hull;
+        AccessControlPoints(hull, IrShaderStage::TessellationControl, CoveringStride, false);
+        return LowersSharedGroups(hull.program) && !Accesses(hull.program, TessellationAttribute::PatchInstanceOutput);
+    });
+
+    passed &= run("a hull program whose control points cover the instance location still numbers its own patches across instances", [] {
+        Hull hull;
+        AccessControlPoints(hull, IrShaderStage::TessellationControl, CoveringStride, true);
+        return LowersSharedGroups(hull.program) && Accesses(hull.program, TessellationAttribute::InstanceInput) && !Accesses(hull.program, TessellationAttribute::PatchInstanceOutput);
+    });
+
+    passed &= run("a hull program that reads no control points lowers without taking an instance to hand over", [] {
+        Hull hull;
+        AccessControlPoints(hull, IrShaderStage::TessellationControl, ClearStride, false, false);
+        return LowersSharedGroups(hull.program) && !Accesses(hull.program, TessellationAttribute::InstanceInput) && !Accesses(hull.program, TessellationAttribute::PatchInstanceOutput);
+    });
+
+    passed &= run("a domain program whose control points stay clear of the instance location numbers its patches with the hull program's instance", [] {
+        Hull domain;
+        AccessControlPoints(domain, IrShaderStage::TessellationEvaluation, ClearStride, true);
+        return LowersSharedGroups(domain.program) && Accesses(domain.program, TessellationAttribute::PatchInstanceInput);
+    });
+
+    passed &= run("a domain program whose control points cover the instance location lowers when it needs no instance", [] {
+        Hull domain;
+        AccessControlPoints(domain, IrShaderStage::TessellationEvaluation, CoveringStride, false);
+        return LowersSharedGroups(domain.program) && !Accesses(domain.program, TessellationAttribute::PatchInstanceInput);
+    });
+
+    passed &= run("a domain program that numbers its patches across instances is refused when its control points cover the instance location", [] {
+        Hull domain;
+        AccessControlPoints(domain, IrShaderStage::TessellationEvaluation, CoveringStride, true);
+        const Outcome outcome = Lower(domain.program, SharedGroupTessellation);
+        return !outcome.lowered && outcome.reason.find("leave no location for the instance") != std::string::npos;
     });
 
     passed &= run("a hull read under its own lane's bit of a complemented ballot takes the select arm that bit implies", [] {

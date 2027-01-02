@@ -934,27 +934,51 @@ void RequireInstancedRelativePatches(AgcDriver::VulkanDevice& device, const Shad
     const auto center = Row(-0.5f + 1.0f / 3.0f);
     TessellationConfiguration restarting{3u, 3u, 1u, 2u, 2u, 4u, 8u};
     restarting.breakAtInstance = true;
-    for (const auto& [patches, first, last] : {std::tuple{PatchDraw{{3u, 3u, 1u, 2u, 2u, 4u, 8u}, Indices, 1.0f, 64.0f, 2u, 1u}, 128, 64}, std::tuple{PatchDraw{{3u, 3u, 1u, 2u, 2u, 3u, 3u}, Indices, 1.0f, 64.0f, 2u, 1u}, 32, 96}, std::tuple{PatchDraw{restarting, Indices, 1.0f, 64.0f, 2u, 1u}, 32, 96}}) {
-        std::uint32_t cursor = 0;
-        const Stages stages{
-            Compile(target, ShaderStage::Local, LocalCode, cursor, patches),
-            Compile(target, ShaderStage::TessellationControl, HullRelativeData, cursor, patches),
-            Compile(target, ShaderStage::TessellationEvaluation, DomainPatchRead, cursor, patches),
-            Compile(target, ShaderStage::Fragment, PixelCode, cursor, patches),
-        };
-        Draw(device, stages, VK_CULL_MODE_NONE, VK_FRONT_FACE_COUNTER_CLOCKWISE, patches);
-        for (const auto& [patch, expected] : {std::pair{0u, first}, std::pair{2u, last}}) {
-            const auto pixel = PixelAt(Column(patch, 0.25f), center);
-            Require(pixel[0] == 255 && std::abs(pixel[2] - expected) <= 1, "the patch in column " + std::to_string(patch) + " of an instanced draw with " + std::to_string(patches.configuration.patchesPerGroup) + " patches per group and " + std::to_string(patches.configuration.primitiveGroupSize) + " primitives per group" + (patches.configuration.breakAtInstance ? " and BREAK_WAVE_AT_EOI" : "") + " did not take its blue channel from the hull's relative patch index across instances, " + PixelText(pixel));
+    const auto widened = [](auto code) {
+        const auto record = std::ranges::find(code, 0x000000d0u);
+        Require(record != code.end(), "the fixture has no patch record of 0xd0 bytes");
+        *record = 0x000001d0u;
+        return code;
+    };
+    const auto wideHull = widened(HullRelativeData);
+    const auto wideDomain = widened(DomainPatchRead);
+    for (const auto& [hull, domain, name] : {std::tuple{std::span<const std::uint32_t>(HullRelativeData), std::span<const std::uint32_t>(DomainPatchRead), "hull"}, std::tuple{std::span<const std::uint32_t>(HullCode), std::span<const std::uint32_t>(DomainRelativeData), "domain"}, std::tuple{std::span<const std::uint32_t>(wideHull), std::span<const std::uint32_t>(wideDomain), "wide-record hull"}}) {
+        for (const auto& [patches, first, last] : {std::tuple{PatchDraw{{3u, 3u, 1u, 2u, 2u, 4u, 8u}, Indices, 1.0f, 64.0f, 2u, 1u}, 128, 64}, std::tuple{PatchDraw{{3u, 3u, 1u, 2u, 2u, 3u, 3u}, Indices, 1.0f, 64.0f, 2u, 1u}, 32, 96}, std::tuple{PatchDraw{restarting, Indices, 1.0f, 64.0f, 2u, 1u}, 32, 96}}) {
+            std::uint32_t cursor = 0;
+            const Stages stages{
+                Compile(target, ShaderStage::Local, LocalCode, cursor, patches),
+                Compile(target, ShaderStage::TessellationControl, hull, cursor, patches),
+                Compile(target, ShaderStage::TessellationEvaluation, domain, cursor, patches),
+                Compile(target, ShaderStage::Fragment, PixelCode, cursor, patches),
+            };
+            Draw(device, stages, VK_CULL_MODE_NONE, VK_FRONT_FACE_COUNTER_CLOCKWISE, patches);
+            for (const auto& [patch, expected] : {std::pair{0u, first}, std::pair{2u, last}}) {
+                const auto pixel = PixelAt(Column(patch, 0.25f), center);
+                Require(pixel[0] == 255 && std::abs(pixel[2] - expected) <= 1, "the patch in column " + std::to_string(patch) + " of an instanced draw with " + std::to_string(patches.configuration.patchesPerGroup) + " patches per group and " + std::to_string(patches.configuration.primitiveGroupSize) + " primitives per group" + (patches.configuration.breakAtInstance ? " and BREAK_WAVE_AT_EOI" : "") + " did not take its blue channel from the " + name + " program's relative patch index across instances, " + PixelText(pixel));
+            }
         }
     }
     const PatchDraw shared{{3u, 3u, 1u, 2u, 2u, 4u, 8u}, Indices, 1.0f, 64.0f, 2u, 1u};
-    ExpectRefusal(target, ShaderStage::TessellationEvaluation, DomainRelativeData, "domain program uses its relative patch index as data in an instanced draw", shared);
     std::vector<std::uint32_t> capabilities(target.supportedCapabilities.begin(), target.supportedCapabilities.end());
     std::erase(capabilities, static_cast<std::uint32_t>(spv::CapabilityDrawParameters));
     auto withoutDrawParameters = target;
     withoutDrawParameters.supportedCapabilities = capabilities;
     ExpectRefusal(withoutDrawParameters, ShaderStage::TessellationControl, HullRelativeData, "shaderDrawParameters", shared);
+    ExpectRefusal(withoutDrawParameters, ShaderStage::TessellationEvaluation, DomainRelativeData, "shaderDrawParameters", shared);
+    std::uint32_t cursor = 0;
+    const Stages unlinked{
+        Compile(target, ShaderStage::Local, LocalCode, cursor, shared),
+        Compile(target, ShaderStage::TessellationControl, wideHull, cursor, shared),
+        Compile(target, ShaderStage::TessellationEvaluation, DomainRelativeData, cursor, shared),
+        Compile(target, ShaderStage::Fragment, PixelCode, cursor, shared),
+    };
+    std::string refusal;
+    try {
+        Draw(device, unlinked, VK_CULL_MODE_NONE, VK_FRONT_FACE_COUNTER_CLOCKWISE, shared);
+    } catch (const std::exception& error) {
+        refusal = error.what();
+    }
+    Require(refusal.find("graphics interfaces disagree at location") != std::string::npos, "a domain program that needs the instance its hull program has no location for was not refused at the interface check: " + refusal);
 }
 
 class GuestBlock {

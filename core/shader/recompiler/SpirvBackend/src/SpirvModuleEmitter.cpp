@@ -1437,9 +1437,9 @@ std::uint32_t TessellationPointer(SpirvValueEmitContext& ctx, const IrValue& ins
     if (variable == 0u) {
         throw std::runtime_error("tessellation attribute has no interface variable");
     }
-    const bool input = kind == TessellationAttribute::ControlInput || kind == TessellationAttribute::EvaluationInput || kind == TessellationAttribute::PatchInput || kind == TessellationAttribute::InstanceInput;
+    const bool input = kind == TessellationAttribute::ControlInput || kind == TessellationAttribute::EvaluationInput || kind == TessellationAttribute::PatchInput || kind == TessellationAttribute::InstanceInput || kind == TessellationAttribute::PatchInstanceInput;
     const auto storage = input ? spv::StorageClassInput : spv::StorageClassOutput;
-    if (kind == TessellationAttribute::InstanceOutput) {
+    if (kind == TessellationAttribute::InstanceOutput || kind == TessellationAttribute::PatchInstanceOutput || kind == TessellationAttribute::PatchInstanceInput) {
         return variable;
     }
     const auto pointer = state.module.AllocateId();
@@ -1512,7 +1512,7 @@ std::uint32_t TessellationPointer(SpirvValueEmitContext& ctx, const IrValue& ins
 }
 
 void DefineTessellationInterfaces(SpirvEmitterState& state) {
-    std::array<bool, 11> used {};
+    std::array<bool, static_cast<std::size_t>(TessellationAttribute::Count)> used {};
     for (const IrBlock* block : state.program.BlockOrder()) {
         for (const IrValue* inst : block->Instructions()) {
             if (inst->Opcode() != IrOpcode::GetTessellationAttribute && inst->Opcode() != IrOpcode::SetTessellationAttribute) {
@@ -1533,10 +1533,11 @@ void DefineTessellationInterfaces(SpirvEmitterState& state) {
             continue;
         }
         const auto kind = static_cast<TessellationAttribute>(index);
-        const bool input = kind == TessellationAttribute::ControlInput || kind == TessellationAttribute::EvaluationInput || kind == TessellationAttribute::PatchInput || kind == TessellationAttribute::InstanceInput;
+        const bool input = kind == TessellationAttribute::ControlInput || kind == TessellationAttribute::EvaluationInput || kind == TessellationAttribute::PatchInput || kind == TessellationAttribute::InstanceInput || kind == TessellationAttribute::PatchInstanceInput;
         const bool patch = kind == TessellationAttribute::PatchOutput || kind == TessellationAttribute::PatchInput;
         const auto storage = input ? spv::StorageClassInput : spv::StorageClassOutput;
-        const bool instance = kind == TessellationAttribute::InstanceOutput || kind == TessellationAttribute::InstanceInput;
+        const bool patchInstance = kind == TessellationAttribute::PatchInstanceOutput || kind == TessellationAttribute::PatchInstanceInput;
+        const bool instance = kind == TessellationAttribute::InstanceOutput || kind == TessellationAttribute::InstanceInput || patchInstance;
         std::uint32_t type;
         if (kind == TessellationAttribute::Factor) {
             type = array(TypeF32(state), 4u);
@@ -1557,7 +1558,7 @@ void DefineTessellationInterfaces(SpirvEmitterState& state) {
         auto& variable = state.tessVariables.at(index);
         variable = DefineInterfaceVariable(state, type, storage, instance ? "tess_instance" : "tess_attributes");
         if (instance) {
-            state.module.AddAnnotation(spv::OpDecorate, variable, spv::DecorationLocation, (state.program.Metadata().tessellationLocalStride + 15u) / 16u);
+            state.module.AddAnnotation(spv::OpDecorate, variable, spv::DecorationLocation, patchInstance ? PatchInstanceLocation : (state.program.Metadata().tessellationLocalStride + 15u) / 16u);
         } else if (kind == TessellationAttribute::Factor) {
             state.module.AddAnnotation(spv::OpDecorate, variable, spv::DecorationBuiltIn, spv::BuiltInTessLevelOuter);
             state.tessInnerVariable = DefineInterfaceVariable(state, array(TypeF32(state), 2u), storage, "tess_inner");
@@ -1570,7 +1571,7 @@ void DefineTessellationInterfaces(SpirvEmitterState& state) {
             const auto location = patch ? controlLocations : kind == TessellationAttribute::ControlShared ? controlLocations + patchLocations : 0u;
             state.module.AddAnnotation(spv::OpDecorate, variable, spv::DecorationLocation, location);
         }
-        if (kind == TessellationAttribute::Factor || patch) {
+        if (kind == TessellationAttribute::Factor || patch || patchInstance) {
             state.module.AddAnnotation(spv::OpDecorate, variable, spv::DecorationPatch);
         }
     }
