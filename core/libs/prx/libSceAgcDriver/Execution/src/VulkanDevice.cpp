@@ -4621,6 +4621,7 @@ bool VulkanDevice::CpuReadSettled(std::span<const std::pair<std::uint64_t, std::
 }
 
 int VulkanDevice::WriteLabelOnGpu(std::uint64_t address, std::span<const std::byte> bytes, std::size_t labelWidth, std::uint64_t stamp, std::uint32_t queue, bool reapFirst, LabelWriteKind kind) {
+    static_cast<void>(Graphics::FlushDepthPlanes(address, bytes.size()));
     static const bool storeAtLabel = Graphics::StorageTexture::StoreAtLabelRequested(std::getenv("APS5_STORE_AT_LABEL"));
     if (storeAtLabel) Graphics::StorageTexture::FlushAllPending("label", state->device);
     if (queue == 0) static_cast<void>(Graphics::StorageTexture::StoreDrawnLinear("label"));

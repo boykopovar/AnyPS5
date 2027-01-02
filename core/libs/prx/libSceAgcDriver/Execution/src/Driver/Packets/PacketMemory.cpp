@@ -292,6 +292,8 @@ bool Driver::preparePacketMemory(const Submission& submission, QueueState& queue
         static_cast<void>(Graphics::StorageTexture::StoreSmallPending("flip"));
     }
 
+    if (opcode == 0x45 && ((packet[1] >> 8u) & 3u) == 1u) static_cast<void>(Graphics::FlushDepthPlanes(Pm4::DecodeConditionalWrite(packet).destination, sizeof(std::uint32_t)));
+
     static const bool syncFlip = std::getenv("APS5_SYNC_FLIP") != nullptr;
     const bool drains = drainAll ? ((Pm4::AccessesMemory(header) && opcode != 0x16) || opcode == 0x42 || opcode == 0x46 || opcode == 0x58 || header == FlipPacketHeader)
                                  : (!wroteOnGpu && !orderedAlready && (opcode == 0x49 || (opcode == 0x37 && !Pm4::WriteDataToRegister(packet)) || opcode == 0x40 || opcode == 0x45 || opcode == 0x50 || opcode == 0x83 || sampleDump || (drawPacket && drawDrain) || (header == FlipPacketHeader && syncFlip)));
