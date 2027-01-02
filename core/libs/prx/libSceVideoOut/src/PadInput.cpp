@@ -176,6 +176,10 @@ void PadInput::openController(int deviceIndex) {
     slots[slot].state = {};
     readBindings(slot);
     readHost(slot);
+    if (slot == 0) {
+        slots[slot].state = sampleController(slot);
+        static_cast<void>(keyboardMouse.PadChordRequests(slots[slot].state.buttons));
+    }
     slots[slot].outputSequence = 0;
     slots[slot].outputState = {};
     slots[slot].outputPending = true;

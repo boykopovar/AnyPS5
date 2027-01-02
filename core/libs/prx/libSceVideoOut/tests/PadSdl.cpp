@@ -1371,8 +1371,49 @@ int main(int argc, char** argv) {
     Require(!padInput.SlotOccupied(2));
     Require(!Pad::IsConnected(2));
 
-    detach(id2);
+    const auto filler = SDL_JoystickGetDeviceInstanceID(attach());
+    const int waitingDevice = attach();
+    auto* waiting = SDL_JoystickOpen(waitingDevice);
+    Require(waiting != nullptr);
+    const auto waitingId = SDL_JoystickInstanceID(waiting);
+    Require(SDL_GameControllerFromInstanceID(waitingId) == nullptr);
+    const auto reload = [&](const char* extra) {
+        std::ofstream(configPath) << "ReloadInputMapping = KEY:F1\n" << extra;
+        for (const Uint32 type : {SDL_KEYDOWN, SDL_KEYUP}) {
+            SDL_Event key{};
+            key.type = type;
+            key.key.keysym.scancode = SDL_SCANCODE_F1;
+            padInput.HandleEvent(key, window);
+        }
+    };
+    reload("ReloadInputMapping = PAD:R1\n");
+    const auto press = [&](SDL_GameControllerButton button, bool down) {
+        Require(SDL_JoystickSetVirtualButton(waiting, button, down ? 1 : 0) == 0);
+        SDL_GameControllerUpdate();
+        HandleQueuedEvents(padInput, window);
+    };
+    press(SDL_CONTROLLER_BUTTON_RIGHTSHOULDER, true);
+    std::ofstream(configPath) << "ReloadInputMapping = KEY:F1\nReloadInputMapping = PAD:R1\nSDLButton:a = Circle\n";
     detach(id0);
+    Require(SDL_GameControllerFromInstanceID(waitingId) != nullptr);
+    padInput.Update(window);
+    constexpr auto r1 = static_cast<std::uint32_t>(Pad::PadButton::R1);
+    Require(Pad::ReadState(0).buttons == r1);
+
+    press(SDL_CONTROLLER_BUTTON_A, true);
+    Require(Pad::ReadState(0).buttons == (r1 | static_cast<std::uint32_t>(Pad::PadButton::Cross)));
+    press(SDL_CONTROLLER_BUTTON_A, false);
+    press(SDL_CONTROLLER_BUTTON_RIGHTSHOULDER, false);
+    press(SDL_CONTROLLER_BUTTON_RIGHTSHOULDER, true);
+    press(SDL_CONTROLLER_BUTTON_A, true);
+    Require(Pad::ReadState(0).buttons == (r1 | static_cast<std::uint32_t>(Pad::PadButton::Circle)));
+    press(SDL_CONTROLLER_BUTTON_A, false);
+    press(SDL_CONTROLLER_BUTTON_RIGHTSHOULDER, false);
+    reload("");
+    SDL_JoystickClose(waiting);
+    detach(waitingId);
+    detach(filler);
+    detach(id2);
     Require(!padInput.SlotOccupied(0));
     Require(!padInput.SlotOccupied(1));
     Require(!padInput.SlotOccupied(2));
