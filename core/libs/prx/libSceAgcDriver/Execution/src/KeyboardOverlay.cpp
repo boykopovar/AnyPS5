@@ -374,6 +374,7 @@ OverlayLayout LayOutKeyboard(const ImeKeyboardView& view, VkExtent2D extent) {
     std::size_t caret = 0;
     auto characters = decode(view.text, view.caret, &caret);
     std::vector<std::uint8_t> marks(characters.size(), 0);
+    std::size_t compositionTail = 0;
     if (!view.preedit.empty()) {
         Graphics::Require(view.preeditCursor <= view.preedit.size() && view.preeditSelection <= view.preedit.size() - view.preeditCursor, "the system keyboard composition cursor is past its text");
         std::size_t cursor = 0;
@@ -384,12 +385,14 @@ OverlayLayout LayOutKeyboard(const ImeKeyboardView& view, VkExtent2D extent) {
         std::fill(composedMarks.begin() + static_cast<std::ptrdiff_t>(cursor), composedMarks.begin() + static_cast<std::ptrdiff_t>(selectionEnd), KeyboardSelectionMark);
         characters.insert(characters.begin() + static_cast<std::ptrdiff_t>(caret), composed.begin(), composed.end());
         marks.insert(marks.begin() + static_cast<std::ptrdiff_t>(caret), composedMarks.begin(), composedMarks.end());
+        compositionTail = composed.size() - cursor;
         caret += cursor;
     }
     const auto textLeft = KeyboardMetrics::Padding + KeyboardMetrics::FieldInset;
     const auto textTop = KeyboardMetrics::Padding + KeyboardMetrics::FieldInset;
     const auto visible = static_cast<std::size_t>((inner - 2 * KeyboardMetrics::FieldInset + 1) / KeyboardMetrics::Advance);
-    const auto first = caret > visible ? caret - visible : 0;
+    const auto beforeCaret = visible - std::min(visible, compositionTail);
+    const auto first = caret > beforeCaret ? caret - beforeCaret : 0;
     const auto last = std::min(characters.size(), first + visible);
     for (auto index = first; index < last; ++index) {
         const auto column = static_cast<std::int32_t>(index - first);
