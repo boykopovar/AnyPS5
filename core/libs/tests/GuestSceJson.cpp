@@ -436,6 +436,32 @@ static void Descendants() {
     Require(liveAllocations == baseline);
 }
 
+static void Ancestors() {
+    const long baseline = liveAllocations;
+    Value root {};
+    _ZN3sce4Json5ValueC1Ev_nid_no_patch(&root);
+    Reparse(root, "[7,8]");
+    Value* child = _ZN3sce4Json5Value10referValueEm_nid_no_patch(&root, 0);
+    _ZN3sce4Json5ValueaSERKS1__nid_no_patch(child, &root);
+    Require(Serialize(root) == "[[7,8],8]");
+
+    Reparse(root, "{\"child\":7,\"second\":8}");
+    child = _ZN3sce4Json5Value10referValueEm_nid_no_patch(&root, 0);
+    _ZN3sce4Json5Value3setERKSt3mapISbIcSt11char_traitsIcENS0_8StlAllocIcEEES1_St4lessIS7_ENS5_ISt4pairIS7_S1_EEEE_nid_no_patch(child, _ZNK3sce4Json5Value9getObjectEv_nid_no_patch(&root));
+    Require(Serialize(root) == "{\"child\":{\"child\":7,\"second\":8},\"second\":8}");
+
+    Reparse(root, "[{\"n\":5}]");
+    Value copy {};
+    _ZN3sce4Json5ValueC1ERKS1__nid_no_patch(&copy, &root);
+    Value* object = _ZN3sce4Json5Value10referValueEm_nid_no_patch(&copy, 0);
+    child = _ZN3sce4Json5Value10referValueEm_nid_no_patch(object, 0);
+    _ZN3sce4Json5Value3setERKSt4listIS1_NS0_8StlAllocIS1_EEE_nid_no_patch(child, _ZNK3sce4Json5Value8getArrayEv_nid_no_patch(&copy));
+    Require(Serialize(copy) == "[{\"n\":[{\"n\":5}]}]");
+    _ZN3sce4Json5ValueD1Ev_nid_no_patch(&copy);
+    _ZN3sce4Json5ValueD1Ev_nid_no_patch(&root);
+    Require(liveAllocations == baseline);
+}
+
 static void Files() {
     const char* path = "guest_sce_json.tmp";
     std::FILE* file = std::fopen(path, "wb");
@@ -568,6 +594,7 @@ static void AllocationFailures() {
         _ZN3sce4Json5ValueD1Ev_nid_no_patch(&value);
         Require(liveAllocations == baseline);
     }
+    FailedCopy("[7,8]", [](Value& value) { _ZN3sce4Json5Value3setERKS1__nid_no_patch(_ZN3sce4Json5Value10referValueEm_nid_no_patch(&value, 0), &value); }, "[[7,8],8]");
     FailedCopy("[\"destination text with ample existing capacity\", [\"source text longer than sixteen bytes\"]]",
         [](Value& value) { _ZN3sce4Json5ValueaSERKS1__nid_no_patch(&value, &Element(value, 1)); }, "[\"source text longer than sixteen bytes\"]");
     FailedCopy("[{\"k\": \"a value text longer than sixteen bytes\"}]",
@@ -748,6 +775,7 @@ int main() {
     Errors();
     Tree();
     Descendants();
+    Ancestors();
     AllocationFailures();
     AllocatorChangesValue();
     Require(_ZN3sce4Json11Initializer9terminateEv_nid_no_patch(&initializer) == 0);
