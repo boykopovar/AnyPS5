@@ -59,8 +59,10 @@ constexpr VkRect2D Whole{{0, 0}, Extent};
 constexpr std::uint32_t ClearedHtile = 0xfffffff0u;
 constexpr std::uint32_t CompressedHtile = 0xfffc0005u;
 constexpr std::uint32_t CopyThreads = 64;
+constexpr std::uint32_t RowTexels = 32;
 constexpr std::uint8_t Reference = 2;
 alignas(256) std::array<std::byte, static_cast<std::size_t>(LargerExtent.width) * LargerExtent.height * 4u> Pixels{};
+alignas(256) constexpr std::array<std::uint32_t, 6> StoreRowCode{0x7e02020du, 0x7e04020cu, 0x7e0602f2u, 0xf0201108u, 0x00010300u, 0xbf810000u};
 alignas(256) constexpr std::array<std::uint32_t, 9> CopyCode{0xd7460001u, 0x04010c10u, 0x34020282u, 0xe0301000u, 0x80000201u, 0xbf8c3f70u, 0xe0701000u, 0x80010201u, 0xbf810000u};
 
 struct Kind {
@@ -98,17 +100,8 @@ ColorTargetLayout PlaneLayout(std::uint32_t texelBytes, std::uint32_t slice) {
     return {Extent.width, Extent.height, ColorTileMode::Z64KBX, texelBytes, slice == 0u ? 0u : AgcDriver::Graphics::SwizzleSliceXor(*equation, slice)};
 }
 
-void RecordCopy(AgcDriver::VulkanDevice& device, std::uint64_t source, std::uint64_t destination, std::size_t bytes) {
-    std::vector<std::uint32_t> userData(16, 0u);
-    const auto describe = [&](std::size_t at, std::uint64_t address) {
-        const std::array<std::uint32_t, 4> descriptor{static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu), static_cast<std::uint32_t>(bytes), 0x31016facu};
-        std::copy(descriptor.begin(), descriptor.end(), userData.begin() + static_cast<std::ptrdiff_t>(at));
-    };
-    describe(0, source);
-    describe(4, destination);
-    const std::span<const std::uint32_t> code(CopyCode);
+void Dispatch(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, const std::vector<std::uint32_t>& userData, const ShaderRecompiler::ShaderComputeStageInfo& compute, std::uint32_t groups) {
     const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)}}};
-    const ShaderRecompiler::ShaderComputeStageInfo compute{{CopyThreads, 1, 1}, 0, {true, false, false}, false, 1};
     ShaderRecompiler::RecompileRequest request{
         {ShaderRecompiler::ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(code.data()), code, 0, {}},
         {32, 0, userData, compute, std::nullopt, std::nullopt, memory},
@@ -117,7 +110,18 @@ void RecordCopy(AgcDriver::VulkanDevice& device, std::uint64_t source, std::uint
     };
     request.useCache = false;
     const auto result = ShaderRecompiler::Recompile(request);
-    device.Dispatch(result, static_cast<std::uint32_t>(bytes / (CopyThreads * 4u)), 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
+    device.Dispatch(result, groups, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
+}
+
+void RecordCopy(AgcDriver::VulkanDevice& device, std::uint64_t source, std::uint64_t destination, std::size_t bytes) {
+    std::vector<std::uint32_t> userData(16, 0u);
+    const auto describe = [&](std::size_t at, std::uint64_t address) {
+        const std::array<std::uint32_t, 4> descriptor{static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu), static_cast<std::uint32_t>(bytes), 0x31016facu};
+        std::copy(descriptor.begin(), descriptor.end(), userData.begin() + static_cast<std::ptrdiff_t>(at));
+    };
+    describe(0, source);
+    describe(4, destination);
+    Dispatch(device, CopyCode, userData, {{CopyThreads, 1, 1}, 0, {true, false, false}, false, 1}, static_cast<std::uint32_t>(bytes / (CopyThreads * 4u)));
 }
 
 class Target {
@@ -193,6 +197,22 @@ public:
     }
 
     void TakeDepthOf(const Target& other) { depths = other.depths; }
+
+    void StoreRowThroughImage() {
+        const auto address = Address(depthPlane);
+        const std::array<std::uint32_t, 8> texture{static_cast<std::uint32_t>(address >> 8u), static_cast<std::uint32_t>((address >> 40u) & 0xffu) | ((kind.TexelBytes() == 2u ? 7u : 22u) << 20u) | (((Extent.width - 1u) & 3u) << 30u), ((Extent.width - 1u) >> 2u) | ((Extent.height - 1u) << 14u), 0xfacu | (24u << 20u) | (9u << 28u), 0u, 0u, 0u, 0u};
+        std::vector<std::uint32_t> userData(16, 0u);
+        std::ranges::copy(texture, userData.begin() + 4);
+        Dispatch(device, StoreRowCode, userData, {{RowTexels, 1, 1}, 0, {false, false, false}, false, 1}, 1);
+        std::fill_n(depths.begin(), RowTexels, Encode(1.0f));
+    }
+
+    void DropHtile() {
+        surface.htile = 0u;
+        surface.stencil = 0u;
+        surface.htileStencil = false;
+        surface.format = kind.TexelBytes() == 2u ? VK_FORMAT_D16_UNORM : VK_FORMAT_D32_SFLOAT;
+    }
 
     void ExpectPlane(float depth) { depths.assign(Texels, Encode(depth)); }
 
@@ -439,6 +459,20 @@ void TestFailedHtileOtherStencil(AgcDriver::VulkanDevice& device, const DepthFas
     }
 }
 
+void TestFailedHtileThenNone(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, const Kind& kind) {
+    bool failed = true;
+    for (std::uint32_t flushes = 0; failed; ++flushes) {
+        Target target(device, shaders, kind, kind.Expanded());
+        target.Write(59);
+        target.StoreRowThroughImage();
+        failed = FailsInHtile(target, flushes, kind, [&] { static_cast<void>(target.Draw({})); });
+        if (!failed) break;
+        auto bare = target;
+        bare.DropHtile();
+        bare.ExpectDepth("bound without HTILE behind a shader's stores and a first draw that could not read its HTILE");
+    }
+}
+
 void TestFailedLayer(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, const Kind& kind, std::uint32_t layer) {
     auto behind = kind;
     behind.slice = 1;
@@ -483,6 +517,7 @@ void Run(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& 
     TestFailedHtile(device, shaders, kind);
     if (kind.Stencil()) TestFailedHtileOtherStencil(device, shaders, kind);
     if (kind.slice == 0u) {
+        if (kind.Stencil() && kind.TexelBytes() == 4u) TestFailedHtileThenNone(device, shaders, kind);
         TestFailedLayer(device, shaders, kind, 0);
         TestFailedLayer(device, shaders, kind, 1);
     }
