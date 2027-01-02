@@ -2314,6 +2314,14 @@ public:
         return mirrorPlane.storage.get();
     }
 
+    bool StencilStorePending() const {
+        return stencilMirror.storage != nullptr && stencilMirror.storage->Dirty();
+    }
+
+    bool HoldsShaderClear() const {
+        return target.samples == 1u && shaderCleared && (MetadataClears() & VK_IMAGE_ASPECT_DEPTH_BIT) != 0u;
+    }
+
     bool SplitsUnit(std::uint64_t edge) const {
         return edge > target.address && edge < target.address + planeBytes && (edge - target.address) % unitBytes != 0u;
     }
@@ -4841,9 +4849,9 @@ void releaseRetired(const Context& context, std::span<const DepthTarget> bound, 
     for (auto it = list.begin(); it != list.end();) {
         auto& surface = **it;
         const bool nativeReleased = surface.target.samples != 1u && !surface.active->load(std::memory_order_acquire) && !surface.hostWritten->load(std::memory_order_acquire);
-        const bool holdsClear = surface.target.samples == 1u && surface.shaderCleared && (surface.MetadataClears() & VK_IMAGE_ASPECT_DEPTH_BIT) != 0u;
+        const bool holdsClear = surface.HoldsShaderClear();
         const bool clearsBound = holdsClear && std::ranges::any_of(bound, [&](const auto& target) { return target.htileAddress == surface.htileTarget.htileAddress; });
-        if ((!surface.retired && !nativeReleased) || surface.context.device != context.device || (surface.target.samples != 1u && !nativeReleased) || surface.SampledElsewhere() || clearsBound || (surface.retired && surface.retiredPresent + idlePresents > Recorder::Presents())) {
+        if ((!surface.retired && !nativeReleased) || surface.context.device != context.device || (surface.target.samples != 1u && !nativeReleased) || surface.SampledElsewhere() || clearsBound || surface.StencilStorePending() || (surface.retired && surface.retiredPresent + idlePresents > Recorder::Presents())) {
             ++it;
             continue;
         }
@@ -4871,10 +4879,10 @@ void releaseRetired(const Context& context, std::span<const DepthTarget> bound, 
 
 constexpr std::uint64_t RetiredSurfacePresents = 8u;
 
-void releaseIdleRetired(const Context& context, const DepthTarget& bound) {
+void releaseIdleRetired(const Context& context, std::span<const DepthTarget> bound) {
     static std::uint64_t checked = 0u;
     const auto present = Recorder::Presents();
-    if (std::exchange(checked, present) != present) releaseRetired(context, std::span(&bound, 1u), RetiredSurfacePresents);
+    if (std::exchange(checked, present) != present) releaseRetired(context, bound, RetiredSurfacePresents);
 }
 
 constexpr std::uint32_t DepthOnlyExpandedHtile = 0xfffc000fu;
@@ -6875,7 +6883,7 @@ void retireCrossedSurfaces(const DepthSurface& surface) {
         return false;
     });
     for (auto* other : crossed) {
-        if (queuedDrawReadsUnstored(*other) || (other->AnyStale() && !other->StoresUnits(*other->Mirror(mirrorResource(other->target))))) continue;
+        if (queuedDrawReadsUnstored(*other) || (other->stencilStale && other->HoldsShaderClear()) || (other->AnyStale() && !other->StoresUnits(*other->Mirror(mirrorResource(other->target))))) continue;
         retireStoringStale(*other, plane);
     }
 }
@@ -7030,6 +7038,7 @@ VkImageView layeredDepthView(const Context& context, const DepthTarget& target, 
     const auto& group = **found;
     for (std::uint32_t layer = 0; layer < target.layers; ++layer) bindSurface(context, group.slices[layer], slices[layer], created, cleared[layer], htileCleared[layer], depthWritten, stencilTested, stencilWritten, group.slices);
     drawnDepths.assign(group.slices.begin(), group.slices.end());
+    if (!created) releaseIdleRetired(context, slices);
     return group.view;
 }
 
@@ -7125,7 +7134,7 @@ VkImageView DepthSurfaceViewWithStencilWriteIntent(const Context& context, const
     clearedHtile.Consume();
     bindSurface(context, surface, target, created, cleared, htileCleared, depthWritten, stencilTested, stencilWritten, std::span<DepthSurface* const>(&surface, 1), retiled);
     drawnDepths.assign(1, surface);
-    if (!created) releaseIdleRetired(context, target);
+    if (!created) releaseIdleRetired(context, std::span(&target, 1u));
     return surface->view;
 }
 

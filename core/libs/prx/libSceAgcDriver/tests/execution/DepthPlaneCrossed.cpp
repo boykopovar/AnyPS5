@@ -157,6 +157,14 @@ public:
         static_cast<void>(AgcDriver::Graphics::DepthSurfaceView(Context(), *target, true, false));
     }
 
+    void BindLayers(std::size_t block, std::size_t htile) const {
+        const Surface surface{At(block), 0, Htile(htile), false, VK_FORMAT_D32_SFLOAT, 0, 0, AgcDriver::Graphics::XorSwizzleMode(AgcDriver::Graphics::TextureTileMode::kZ64KBX)};
+        auto target = *DepthFastClearHarness::TargetState(surface, {.depthWrite = true}, PlaneExtent, std::span(Colors)).depth;
+        target.layers = 2u;
+        target.lastSlice = 1u;
+        static_cast<void>(AgcDriver::Graphics::DepthSurfaceView(Context(), target, true, false));
+    }
+
     std::uint32_t MapWithStencil(std::size_t block, std::size_t stencilBlock, std::size_t htile, float depth) {
         const Surface surface{At(block), At(stencilBlock), Htile(htile), false, VK_FORMAT_D32_SFLOAT_S8_UINT, 0, 0, AgcDriver::Graphics::XorSwizzleMode(AgcDriver::Graphics::TextureTileMode::kZ64KBX)};
         const VkStencilOpState stencil{VK_STENCIL_OP_REPLACE, VK_STENCIL_OP_REPLACE, VK_STENCIL_OP_REPLACE, VK_COMPARE_OP_ALWAYS, 0xffu, 0xffu, StencilMark};
@@ -330,6 +338,22 @@ void TestUnusedCrossedSurfaceGoesWithoutANewOne(Planes& planes) {
     Require(AgcDriver::Graphics::DepthSurfacesReleased() == released + 1u, "a crossed surface that nothing uses any more waited for a new depth surface to be released");
 }
 
+void TestReusedLayersReleaseTheCrossedSurface(Planes& planes) {
+    planes.Begin();
+    planes.ClearHtile(0);
+    Require(planes.Map(0, 0, Older) == PlaneTexels, "the older map's draw did not cover it");
+    planes.Store(0, Units);
+    const auto released = AgcDriver::Graphics::DepthSurfacesReleased();
+    planes.BindLayers(1, 1);
+    Require(!DepthSurfaceAt(planes.At(0)), "a layered map over the older one left its depth surface live");
+    Present(1);
+    planes.BindLayers(1, 1);
+    Require(AgcDriver::Graphics::DepthSurfacesReleased() == released, "a surface that a layered map crossed was released after one present");
+    Present(64);
+    planes.BindLayers(1, 1);
+    Require(AgcDriver::Graphics::DepthSurfacesReleased() == released + 1u, "a surface that a layered map crossed waited for a new depth surface to be released");
+}
+
 void TestAlternatingMapsKeepTheirSurfaces(Planes& planes) {
     planes.Begin();
     for (const std::size_t block : {0u, 2u}) {
@@ -420,6 +444,21 @@ void TestCrossedSurfaceWaitsForAQueuedRead(Planes& planes, bool stencil) {
     if (stencil) planes.RequireStencil(20, "the stencil of a crossed map that a queued draw read");
 }
 
+void TestHeldStencilStoreSurvivesTheRelease(Planes& planes) {
+    planes.Begin();
+    planes.Bind(1, 1);
+    {
+        const QueuedRead read({{planes.At(20), planes.At(22)}});
+        Require(planes.MapWithStencil(0, 20, 0, Older) == PlaneTexels, "the older map's draw did not cover it");
+        planes.Store(20, 2);
+        Require(planes.Map(1, 1, Newer) == PlaneTexels, "the newer map's draw did not cover it");
+        Require(!DepthSurfaceAt(planes.At(0)), "a crossed map stayed live although a store of everything a queued draw reads was recorded");
+        planes.Bind(40, 2);
+    }
+    planes.Finish();
+    planes.RequireStencil(20, "the stencil of a crossed map whose store a queued draw held back while its surface was retired");
+}
+
 void TestStoredSurfaceDoesNotWaitForAQueuedRead(Planes& planes) {
     planes.Begin();
     planes.ClearHtile(0);
@@ -500,14 +539,14 @@ void TestNeighboursStay(Planes& planes) {
     for (const std::size_t block : {0u, 6u, 12u}) Require(DepthSurfaceAt(planes.At(block)), "the map at block " + std::to_string(block) + " was retired by a neighbour that only touches it");
 }
 
-void TestClearNotedOnTheCrossedSurface(Planes& planes, bool whileLive, bool releasedBefore, bool existing) {
+void TestClearNotedOnTheCrossedSurface(Planes& planes, bool whileLive, bool releasedBefore, bool existing, bool stencil) {
     planes.Begin();
     if (existing) {
         planes.ClearHtile(3);
         Require(planes.Map(30, 3, Newer) == PlaneTexels, "the map that takes over the cleared HTILE did not cover its plane");
     }
     planes.ClearHtile(0);
-    Require(planes.Map(0, 0, Older) == PlaneTexels, "the map whose HTILE is cleared again did not cover its plane");
+    Require((stencil ? planes.MapWithStencil(0, 50, 0, Older) : planes.Map(0, 0, Older)) == PlaneTexels, "the map whose HTILE is cleared again did not cover its plane");
     if (whileLive) planes.ClearHtile(0);
     planes.ClearHtile(1);
     Require(planes.Map(1, 1, Newer) == PlaneTexels, "the crossing map's draw did not cover it");
@@ -516,7 +555,7 @@ void TestClearNotedOnTheCrossedSurface(Planes& planes, bool whileLive, bool rele
         planes.ClearHtile(2);
         Require(planes.Map(20, 2, Newer) == PlaneTexels, "the unrelated map's draw did not cover it");
     }
-    const std::string clear = std::string("a clear of the HTILE noted ") + (whileLive ? "before" : "after") + " a crossing map retired its surface";
+    const std::string clear = std::string("a clear of the HTILE noted ") + (whileLive ? "before" : "after") + (stencil ? " another map crossed its surface, which has a stencil to store," : " a crossing map retired its surface");
     const std::string next = std::string(existing ? "one drawn before" : "a new one") + (releasedBefore ? ", once the surface was released" : "");
     Require(planes.Map(30, 0, Older, true, VK_COMPARE_OP_LESS) == PlaneTexels, clear + " did not reach the next map with that HTILE, " + next);
     Require(planes.Map(30, 0, Older, false, VK_COMPARE_OP_EQUAL) == PlaneTexels, clear + " reached the next map with that HTILE again after it was drawn, " + next);
@@ -564,6 +603,7 @@ int main(int argc, char** argv) {
         TestDriftingMapsStayBounded(planes);
         TestBackAndForth(planes);
         TestUnusedCrossedSurfaceGoesWithoutANewOne(planes);
+        TestReusedLayersReleaseTheCrossedSurface(planes);
         TestAlternatingMapsKeepTheirSurfaces(planes);
         TestPartOfAWholeUnitPlane(planes, 0, 1);
         TestPartOfAWholeUnitPlane(planes, 4, 0);
@@ -572,6 +612,7 @@ int main(int argc, char** argv) {
         TestStencilThatCannotBeStored(planes);
         TestCrossedSurfaceWaitsForAQueuedRead(planes, false);
         TestCrossedSurfaceWaitsForAQueuedRead(planes, true);
+        TestHeldStencilStoreSurvivesTheRelease(planes);
         TestStoredSurfaceDoesNotWaitForAQueuedRead(planes);
         TestQueuedReadBesideALaterMap(planes, 0, 1, 4);
         TestQueuedReadBesideALaterMap(planes, 4, 3, 0);
@@ -580,7 +621,9 @@ int main(int argc, char** argv) {
         TestNeighboursStay(planes);
         for (const bool whileLive : {true, false}) {
             for (const bool releasedBefore : {true, false}) {
-                for (const bool existing : {true, false}) TestClearNotedOnTheCrossedSurface(planes, whileLive, releasedBefore, existing);
+                for (const bool existing : {true, false}) {
+                    for (const bool stencil : {false, true}) TestClearNotedOnTheCrossedSurface(planes, whileLive, releasedBefore, existing, stencil);
+                }
             }
         }
         TestCrossedClearDoesNotRefuseTheNewestMap(planes);
