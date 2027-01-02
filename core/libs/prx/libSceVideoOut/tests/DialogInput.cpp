@@ -69,11 +69,11 @@ ModalDialogState State(std::size_t* chosen = nullptr) {
     return state;
 }
 
-void Open() {
+void Open(std::size_t focus = 0) {
     ModalDialogRequest request;
     request.message = u"Choose";
     request.buttons = {u"A", u"B", u"C"};
-    request.focus = 0;
+    request.focus = focus;
     request.cancel = 2;
     Require(ModalDialogOpen_nid_postfix(request), "the dialog did not open");
 }
@@ -173,6 +173,24 @@ int main() {
     input.HandleEvent(Key(SDL_SCANCODE_RETURN), Window);
     std::size_t chosen = 9;
     Require(State(&chosen) == ModalDialogState::Answered && chosen == 0, "Enter did not choose the focused button");
+
+    input.HandleEvent(Key(SDL_SCANCODE_LEFT), Window);
+    Open(1);
+    for (const auto key : {SDL_SCANCODE_LEFT, SDL_SCANCODE_UP, SDL_SCANCODE_RIGHT, SDL_SCANCODE_DOWN, SDL_SCANCODE_TAB}) {
+        input.HandleEvent(Key(key, Window, 1), Window);
+        Require(Focus() == 1, "repeated navigation moved focus");
+    }
+    input.HandleEvent(Key(SDL_SCANCODE_TAB, Window, 1, KMOD_LSHIFT), Window);
+    Require(Focus() == 1, "repeated Shift+Tab moved focus");
+    static unsigned leftCalls = 0;
+    ImeSetHostTextSink_nid_no_patch([](ImeHostInputKind kind, const char16_t*, std::size_t) {
+        if (kind == ImeHostInputKind::Left) ++leftCalls;
+    });
+    input.HandleEvent(Key(SDL_SCANCODE_LEFT, Window, 1), Window);
+    ImeSetHostTextSink_nid_no_patch(nullptr);
+    Require(leftCalls == 1 && Focus() == 1, "repeated Left did not reach only the IME");
+    input.HandleEvent(Key(SDL_SCANCODE_RETURN), Window);
+    Require(State(&chosen) == ModalDialogState::Answered && chosen == 1, "a held key changed the default choice");
 
     Open();
     input.HandleEvent(Key(SDL_SCANCODE_RIGHT), Window);

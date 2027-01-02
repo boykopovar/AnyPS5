@@ -19,6 +19,7 @@ void DialogInput::HandleEvent(const SDL_Event& event, unsigned windowId) {
                 textInput.HandleEvent(event, windowId);
                 return;
             }
+            if (event.key.repeat != 0) return;
             switch (event.key.keysym.scancode) {
                 case SDL_SCANCODE_LEFT:
                 case SDL_SCANCODE_UP:
@@ -34,11 +35,9 @@ void DialogInput::HandleEvent(const SDL_Event& event, unsigned windowId) {
                 case SDL_SCANCODE_RETURN:
                 case SDL_SCANCODE_KP_ENTER:
                 case SDL_SCANCODE_SPACE:
-                    if (event.key.repeat != 0) return;
                     kind = ModalDialogInputKind::Confirm;
                     break;
                 case SDL_SCANCODE_ESCAPE:
-                    if (event.key.repeat != 0) return;
                     kind = ModalDialogInputKind::Cancel;
                     break;
                 default:
