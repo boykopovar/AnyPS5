@@ -2298,6 +2298,9 @@ bool GuestSockets::Ready(int descriptor, bool write, std::int64_t* data, bool* e
         *eof = true;
         return true;
     }
+#ifdef __linux__
+    if (NeverConnectedStream(*socket) && !ReceiveShut(*socket)) return false;
+#endif
 #ifdef _WIN32
     WSAPOLLFD entry{socket->value, static_cast<SHORT>(write ? POLLWRNORM : POLLRDNORM), 0};
     if (GuestSockets::PollWithRefusals(&entry, 1, 0) <= 0 && !sendShut) return false;
