@@ -800,7 +800,7 @@ void ResetPadInputCapture(ImeDialog::PadKeyboardState& keyboard) {
     keyboard.square = {};
     keyboard.l1 = {};
     keyboard.r1 = {};
-    keyboard.triangleNext = 0.0;
+    keyboard.triangle = {};
     keyboard.previousStick = {};
     keyboard.stickDirection = 0;
     keyboard.stickNext = 0.0;

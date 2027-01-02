@@ -24,8 +24,8 @@ inline constexpr std::uint32_t PadButtonCircle = 0x2000;
 inline constexpr std::uint32_t PadButtonCross = 0x4000;
 inline constexpr std::uint32_t PadButtonSquare = 0x8000;
 
-inline constexpr double PadKeyRepeatDelay = 0.275;
-inline constexpr double PadKeyRepeatRate = 0.050;
+inline constexpr std::chrono::milliseconds PadKeyRepeatDelay{275};
+inline constexpr std::chrono::milliseconds PadKeyRepeatRate{50};
 inline constexpr double PadStickDeadzone = 0.24;
 inline constexpr double PadStickThreshold = 0.50;
 inline constexpr double PadTriggerRelease = 0.20;
@@ -74,7 +74,7 @@ struct PadKeyboardResult {
 
 struct PadRepeat {
     bool down = false;
-    double next = 0.0;
+    std::chrono::steady_clock::time_point next{};
 };
 
 struct PadKeyboardState {
@@ -104,7 +104,7 @@ struct PadKeyboardState {
     PadRepeat square;
     PadRepeat l1;
     PadRepeat r1;
-    double triangleNext = 0.0;
+    PadRepeat triangle;
     std::array<bool, 4> previousStick{};
     int stickDirection = 0;
     double stickNext = 0.0;
