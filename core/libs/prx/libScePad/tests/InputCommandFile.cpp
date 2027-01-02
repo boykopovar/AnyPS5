@@ -319,6 +319,18 @@ int main() {
             Check(!changes[1].second.touchLeft && !changes[1].second.touchRight);
             Check(changes[3].second.touchRight);
         }
+        for (const bool gap : {false, true}) {
+            write("1 0 300\n");
+            Pad::InputCommandFile dialog(path);
+            write("APS5_PAD_TIMELINE 1 2 2\n10 30 2113536\n40 100 " + std::to_string(gap ? 16384 : 2113536) + "\n");
+            dialog.Poll(0);
+            dialog.TakeTransitions(20000, 1);
+            Check(dialog.Reported().touchLeft && dialog.Reported().buttons == 16384);
+            write("3 2113536 50\n");
+            dialog.Poll(100000);
+            dialog.Capture(110000);
+            Check(dialog.Reported().touchLeft == gap && dialog.Reported().buttons == 0);
+        }
         for (unsigned y : {942u, 943u, 1079u}) {
             write("1 0 300\n");
             Pad::InputCommandFile touch(path);

@@ -341,6 +341,38 @@ void CheckCommandTimestamps() {
     check("fresh opposite half", TouchPad, kTouchPadWidth * 3 / 4);
     nowUs += 100000;
     check("new press after unsampled gap", TouchPad, kTouchPadWidth / 4);
+
+    Begin();
+    file = std::fopen(path, "w");
+    if (!file) {
+        ++failures;
+        return;
+    }
+    std::fprintf(file, "APS5_PAD_TIMELINE 1 3 2\n10 30 %u\n100 50 %u\n", left, left);
+    std::fclose(file);
+    nowUs += 100000;
+    const auto origin3 = nowUs;
+    Expect("arm separated touches", 0);
+    nowUs += 20000;
+    Publish(Circle);
+    nowUs += 10000;
+    Publish(0);
+    nowUs += 5000;
+    if (Pad::Read(samples, 1) != 1 || samples[0].timestamp != origin3 + 10000 || samples[0].buttons != TouchPad) {
+        ++failures;
+        std::fprintf(stderr, "first touch missing before capture\n");
+    }
+    nowUs = origin3 + 110000;
+    PadApplyInjectedInput_nid_postfix(&dialog);
+    const int queued = Pad::Read(samples, 8);
+    for (int i = 0; i < 2; ++i) {
+        if (queued <= i || samples[i].timestamp != origin3 + 20000 + i * 10000 ||
+            samples[i].buttons != (TouchPad | (i == 0 ? Circle : 0u)) ||
+            samples[i].touch_data_touch_num != 1 || samples[i].touch_data_touch0_x != kTouchPadWidth / 4) {
+            ++failures;
+            std::fprintf(stderr, "earlier touch lost from queued sample %d\n", i);
+        }
+    }
 }
 
 void CheckMixedDialog() {

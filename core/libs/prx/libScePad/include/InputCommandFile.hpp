@@ -79,6 +79,8 @@ public:
                 lastSequence = command.sequence;
                 const Input replaced = events.empty() || now < started ? Input{} : now == started ? inherited : InputAt(now - started - 1, Sample::Raw);
                 const auto replacedControls = now == started ? inheritedControls : now > started ? Controls(InputAt(now - started - 1)) : 0u;
+                if (now > started && now > reportedSampleAt && Controls(reported))
+                    carried &= HeldThrough(std::max(started, reportedSampleAt), now - 1);
                 appendTransitions(history, reportedAt, now);
                 if (history.size() > HistoryLimit) history.erase(history.begin(), history.end() - HistoryLimit);
                 events = std::move(command.events);
@@ -99,7 +101,10 @@ public:
         if (event == events.end() || event->start > elapsed) return;
         const auto pressed = Controls(event->input) & buttons & ~event->captured;
         if (!pressed) return;
-        Suppress(reported, pressed);
+        if (pressed & Controls(reported) & carried) {
+            const auto sample = std::max(started, reportedSampleAt);
+            Suppress(reported, pressed & carried & HeldThrough(std::min(sample, now), std::max(sample, now)));
+        }
         event->captured |= pressed;
         auto held = pressed;
         for (auto it = event; it != events.begin() && std::prev(it)->end == it->start;) {
@@ -129,6 +134,8 @@ public:
         auto changes = PendingTransitions(now);
         history.clear();
         reportedAt = std::max(reportedAt, now);
+        reportedSampleAt = now;
+        carried = ~0u;
         reported = events.empty() || now < started ? Input{} : InputAt(now - started);
         return changes;
     }
@@ -136,7 +143,13 @@ public:
     void TakeTransitions(std::uint64_t now, std::size_t count) {
         auto changes = PendingTransitions(now == std::numeric_limits<std::uint64_t>::max() ? now : now + 1);
         count = std::min(count, changes.size());
-        if (count > 0) reported = changes[count - 1].second;
+        if (count > 0) {
+            reported = changes[count - 1].second;
+            reportedSampleAt = changes[count - 1].first;
+            carried = ~0u;
+            for (auto i = count; i < changes.size() && changes[i].first < started; ++i)
+                carried &= Controls(changes[i].second);
+        }
         history.assign(changes.begin() + static_cast<std::ptrdiff_t>(count), changes.end());
         if (history.size() > HistoryLimit) history.erase(history.begin(), history.end() - HistoryLimit);
         reportedAt = std::max(reportedAt, now);
@@ -174,7 +187,7 @@ public:
         std::uint32_t held = ~0u;
         for (std::uint64_t covered = from; event != events.end() && event->start <= covered; ++event) {
             if (covered >= event->end) return 0;
-            held &= event->input.buttons;
+            held &= Controls(event->input);
             covered = event->end;
             if (to < covered) return held;
         }
@@ -412,6 +425,8 @@ private:
     std::uint32_t inheritedControls = 0;
     std::vector<std::pair<std::uint64_t, Input>> history;
     std::uint64_t reportedAt = 0;
+    std::uint64_t reportedSampleAt = 0;
+    std::uint32_t carried = ~0u;
     Input reported;
     static constexpr std::size_t HistoryLimit = 64;
 };
