@@ -281,7 +281,17 @@ def render(report, recipe=None):
             lines.append("Unsupported shader instructions: unavailable")
         for item in unsupported[:DIAGNOSTIC_PREVIEW_LIMIT]:
             opcode_value = item.get("opcodeValue")
-            instruction = item.get("opcode") or (opcode_value if opcode_value is not None else "unknown instruction")
+            name = item.get("opcode")
+            instruction = name or (opcode_value if opcode_value is not None else "unknown instruction")
+            if name and type(opcode_value) is int and 0 <= opcode_value <= 4294967295:
+                instruction = f"{name} (opcode {opcode_value})"
+            modifiers = item.get("modifiers")
+            if modifiers is not None:
+                if not isinstance(modifiers, list) or len(modifiers) > 16 or not all(
+                        isinstance(entry, str) and re.fullmatch(r"[a-z0-9][a-z0-9-]{0,31}", entry) for entry in modifiers):
+                    raise ValueError("invalid report field 'shaders.unsupported.modifiers'")
+                if modifiers:
+                    instruction = f"{instruction} with {', '.join(modifiers)}"
             lines.append(f"  - {text(item.get('encoding'))}: {text(str(instruction))} ({count_text(item.get('count', 0), 'occurrence')})")
         if len(unsupported) > DIAGNOSTIC_PREVIEW_LIMIT:
             remaining = len(unsupported) - DIAGNOSTIC_PREVIEW_LIMIT

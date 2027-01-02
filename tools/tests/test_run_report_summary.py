@@ -296,6 +296,28 @@ class RunReportSummaryTests(unittest.TestCase):
         report = self.report("stop-none.json")
         self.assertEqual(report["run"]["exit"], "clean")
         self.assertEqual(run_report_summary.triage_record(report)[2][0][0], "clean")
+    def test_unsupported_preview_distinguishes_variants_with_equal_names(self):
+        report = self.report("stop-unsupported-shader.json")
+        report["shaders"]["unsupported"] = [
+            {"encoding": "VOP3", "opcode": "V_CVT_PK_U8_F32", "opcodeValue": 494, "modifiers": ["clamp", "omod-2"], "count": 2},
+            {"encoding": "VOP3", "opcode": "V_CVT_PK_U8_F32", "opcodeValue": 495, "modifiers": None, "count": 2},
+            {"encoding": "SOPP", "opcode": "s_nop", "opcodeValue": 0, "modifiers": [], "count": 1},
+            {"encoding": "SOPP", "opcode": None, "opcodeValue": 7, "modifiers": None, "count": 1},
+        ]
+        text = render(report)
+        self.assertIn("  - VOP3: V_CVT_PK_U8_F32 (opcode 494) with clamp, omod-2 (2 occurrences)", text)
+        self.assertIn("  - VOP3: V_CVT_PK_U8_F32 (opcode 495) (2 occurrences)", text)
+        self.assertIn("  - SOPP: s_nop (opcode 0) (1 occurrence)", text)
+        self.assertIn("  - SOPP: 7 (1 occurrence)", text)
+        self.assertIn("Unsupported shader instructions: 6 occurrences across 4 instructions", text)
+
+    def test_unsupported_preview_rejects_malformed_modifiers(self):
+        for modifiers in ("clamp", ["Clamp"], ["clamp"] * 17, [""], [3]):
+            with self.subTest(modifiers=modifiers):
+                report = self.report("stop-unsupported-shader.json")
+                report["shaders"]["unsupported"][0]["modifiers"] = modifiers
+                with self.assertRaisesRegex(ValueError, "shaders.unsupported.modifiers"):
+                    render(report)
 
     def test_rejects_another_report_format_or_version(self):
         for change in ({"format": "other"}, {"version": 2}, {"version": True}):
@@ -575,7 +597,7 @@ class RunReportSummaryTests(unittest.TestCase):
                 self.assertIn("  - unknown additional functions omitted", summary)
                 self.assertIn("Shaders: unknown compiled, unknown failures", summary)
                 self.assertIn("Unsupported shader instructions: unknown occurrences across 1 instruction", summary)
-                self.assertIn("  - SOPP: s_nop (unknown occurrences)", summary)
+                self.assertIn("  - SOPP: s_nop (opcode 0) (unknown occurrences)", summary)
                 self.assertIn("  - unknown additional instructions omitted", summary)
 
     def test_overflowing_finite_totals_and_cli_non_finite_metrics_are_unknown(self):
