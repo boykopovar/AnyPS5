@@ -146,9 +146,11 @@ bool Ipv6Text(const std::uint8_t* source, int bits, std::size_t size, std::strin
             if ((in[i] | in[i + 1]) == 0) {
                 if (tmpZeroLength == 0) tmpZeroStart = i / 2;
                 tmpZeroLength++;
-            } else if (tmpZeroLength != 0 && zeroLength < tmpZeroLength) {
-                zeroStart = tmpZeroStart;
-                zeroLength = tmpZeroLength;
+            } else if (tmpZeroLength != 0) {
+                if (zeroLength < tmpZeroLength) {
+                    zeroStart = tmpZeroStart;
+                    zeroLength = tmpZeroLength;
+                }
                 tmpZeroLength = 0;
             }
         }
