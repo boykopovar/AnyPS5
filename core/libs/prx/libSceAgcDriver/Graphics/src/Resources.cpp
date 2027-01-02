@@ -1,3 +1,4 @@
+#include "prx/libSceAgcDriver/Execution/include/DeviceFault.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MemoryAccounting.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureDetiler.hpp"
@@ -121,7 +122,28 @@ std::shared_ptr<Buffer> Buffer::WithinDeviceLocalHeadroom(const Context& context
     return buffer->ready ? buffer : nullptr;
 }
 
+namespace {
+
+struct CreationTag {
+    const VkBuffer* handle;
+    AgcDriver::BindingReportRing::Creator creator{};
+    bool active = false;
+    explicit CreationTag(const VkBuffer* buffer) : handle(buffer) {
+#ifdef _WIN32
+        if (!AgcDriver::BindingReportRing::Requested()) return;
+        active = true;
+        creator.count = RtlCaptureStackBackTrace(1, static_cast<DWORD>(creator.frames.size()), creator.frames.data(), nullptr);
+#endif
+    }
+    ~CreationTag() {
+        if (active && *handle != VK_NULL_HANDLE) AgcDriver::BindingReportRing::Instance().Tag(reinterpret_cast<std::uint64_t>(*handle), creator);
+    }
+};
+
+}
+
 Buffer::Buffer(const Context& context, std::size_t size, VkBufferUsageFlags usage, VkMemoryPropertyFlags properties, bool headroom) : context(context), size(size), capacity(BufferPool::Capacity(size)), usage(BufferPool::Usage(usage, properties)), properties(properties) {
+    const CreationTag creationTag(&buffer);
     Require(size != 0, "zero-sized GPU buffer");
     const bool addressable = (usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) != 0;
     const bool transferOnly = TransferOnlyUsage(usage);
@@ -272,6 +294,7 @@ void Buffer::Invalidate() {
 }
 
 DeviceBuffer::DeviceBuffer(const Context& context, std::size_t size, VkBufferUsageFlags usage) : context(context), size(size), capacity(BufferPool::Capacity(size)), usage(BufferPool::Usage(usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) {
+    const CreationTag creationTag(&buffer);
     Require(size != 0, "zero-sized device buffer");
     const bool transferOnly = TransferOnlyUsage(usage);
     cache = GetBufferPool(context);

@@ -176,6 +176,15 @@ void ScalarBufferReadAlignsOffsetAndImmediate() {
     results.clear();
     Require(tape->Run(plan, runtime, results, flat, active), "the compiled walk refused the scalar buffer read");
     Require(results.at(0).dwords[0] == data[0], "the compiled walk read " + std::to_string(results.at(0).dwords[0]));
+    Require(tape->HasFlat(plan), "the scalar buffer read has no flat tape");
+    SrtRuntime flatRuntime{};
+    flatRuntime.readMemory = &ReadDirect;
+    flatRuntime.accessible = [](void*, std::uint64_t, std::uint64_t) { return true; };
+    results.clear();
+    flat.clear();
+    active.clear();
+    Require(tape->RunFlat(plan, {}, 0u, true, results, flat, active, &flatRuntime), "the flat walk refused the scalar buffer read");
+    Require(results.at(0).dwords[0] == data[0], "the flat walk read " + std::to_string(results.at(0).dwords[0]));
 }
 
 std::string BuildError(std::uint32_t index) {
