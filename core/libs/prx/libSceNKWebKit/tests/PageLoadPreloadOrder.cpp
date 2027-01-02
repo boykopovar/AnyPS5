@@ -34,16 +34,17 @@ void TestInsecureFiles() {
 }
 
 void TestOrderBesideAnOpenSheet() {
-    for (const char* name : {"never.css", "a", "b", "c", "d"}) server->Serve(name, {Never()});
+    for (const char* name : {"late.css", "a", "b", "c", "d"}) server->Serve(name, {Later(PageOf("x"))});
     const auto openBeside = [](const std::string& destination) {
-        server->Serve("order.html", {PageOf("<!doctype html><meta charset=utf-8><link rel=stylesheet href=never.css>" + Preload(destination, "a") + Preload(destination, "b") + Preload(destination, "c") + Preload(destination, "d"))});
+        server->Serve("order.html", {PageOf("<!doctype html><meta charset=utf-8><link rel=stylesheet href=late.css>" + Preload(destination, "a") + Preload(destination, "b") + Preload(destination, "c") + Preload(destination, "d"))});
         NetworkScene scene;
         scene.LoadURL("order.html");
         scene.RunUntil({"\nparsed"});
         RunUntilIdle();
         const auto count = std::to_string(NKWebKit::FileQueue::Shared().OpenConnections());
         WKPageStopLoading(scene.page);
-        WaitUntil([] { return server->waitingAnswers == 0 && NKWebKit::FileQueue::Shared().OpenConnections() == 0; }, __LINE__);
+        server->Release();
+        WaitUntil([] { return OpenConnections() == 0; }, __LINE__);
         return count;
     };
     RequireText(openBeside("track"), ProgramWebKitVersion() == WebKitVersion::V610 ? "5" : "2");
@@ -65,7 +66,7 @@ void TestDomainsOfRefusedFiles() {
 }
 
 void TestLayoutBesideOpenFonts() {
-    for (const char* name : {"one", "two", "picture.png"}) server->Serve(name, {Never()});
+    for (const char* name : {"one", "two", "picture.png"}) server->Serve(name, {Later(PageOf("x"))});
     const auto openBeside = [](const std::string& text) {
         server->Serve("fonts.html", {PageOf(Preload("font", "one") + Preload("font", "two") + "<p>" + text + "<img src=picture.png>")});
         NetworkScene scene;
@@ -74,7 +75,8 @@ void TestLayoutBesideOpenFonts() {
         RunUntilIdle();
         const auto count = std::to_string(NKWebKit::FileQueue::Shared().OpenConnections());
         WKPageStopLoading(scene.page);
-        WaitUntil([] { return server->waitingAnswers == 0 && NKWebKit::FileQueue::Shared().OpenConnections() == 0; }, __LINE__);
+        server->Release();
+        WaitUntil([] { return OpenConnections() == 0; }, __LINE__);
         return count;
     };
     RequireText(openBeside("x"), ProgramWebKitVersion() == WebKitVersion::V610 ? "3" : "2");
@@ -87,7 +89,8 @@ void TestProgressOfPreloads() {
         WaitUntil([end] { return std::chrono::steady_clock::now() > end; }, __LINE__);
     };
     const std::string text(40000, 'a');
-    server->Serve("picture.png", {Never()});
+    server->Serve("picture.png", {Later(RedirectTo("/late.png"))});
+    server->Serve("late.png", {Later(ImageOf())});
     for (const std::string destination : {"fetch", "track", "script"}) {
         if (destination != "fetch" && Program() != ProgramSdk::Sdk800) continue;
         server->Serve("pieces", {{"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 80000\r\n\r\n" + text, false, text}});
@@ -100,7 +103,7 @@ void TestProgressOfPreloads() {
         WaitForRequests(3);
         waitFor(250ms);
         server->Release();
-        WaitForRequests(1);
+        WaitForRequests(2);
         if (destination == "script") {
             waitFor(300ms);
             RequireText(WKPageGetEstimatedProgress(scene.page) > 0.5 ? "told" : "held", "held");
@@ -109,7 +112,7 @@ void TestProgressOfPreloads() {
         }
         WKPageStopLoading(scene.page);
         server->Release();
-        WaitUntil([] { return server->waitingAnswers == 0 && NKWebKit::FileQueue::Shared().OpenConnections() == 0; }, __LINE__);
+        WaitUntil([] { return OpenConnections() == 0; }, __LINE__);
     }
 }
 
