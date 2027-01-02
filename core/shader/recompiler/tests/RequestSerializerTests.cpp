@@ -2348,6 +2348,60 @@ void VerifyGraphicsFieldsTarget() {
     Require(listed == GraphicsFieldsTargetFlags.size());
 }
 
+void VerifyDitheredAlphaPixelOrder() {
+    using namespace ShaderRecompiler;
+    const RequestSerializer serializer;
+    const auto refused = [&](const RecompileRequest& request) {
+        try {
+            static_cast<void>(serializer.Serialize(request));
+        } catch (const std::runtime_error&) {
+            return true;
+        }
+        return false;
+    };
+    for (const bool single : {false, true}) {
+        for (const bool shared : {false, true}) {
+            for (const bool coupled : {false, true}) {
+                for (const bool selectors : {false, true}) {
+                    RecompileRequest request{};
+                    request.target.sharedInt64Atomics = shared;
+                    request.target.coupledF16F64Denorms = coupled;
+                    request.graphics.emplace();
+                    request.graphics->specializedImageSelectors = selectors;
+                    auto& pixel = request.context.pixel.emplace();
+                    pixel.alphaToCoverage = true;
+                    pixel.ditheredAlphaToCoverage = true;
+                    pixel.ditheredAlphaSamples = single ? 1u : 8u;
+                    pixel.singleSampleDither = single ? SingleSampleDither::Rounded18701 : SingleSampleDither::None;
+                    Require(RequestSerializer::Version(serializer.Serialize(request)) != FieldListRequestVersion);
+                    pixel.ditheredAlphaPixelOrder = 0x8du;
+                    const auto encoded = serializer.Serialize(request);
+                    const auto replay = serializer.Deserialize(encoded);
+                    Require(RequestSerializer::Version(encoded) == FieldListRequestVersion && replay.request.context.pixel->ditheredAlphaPixelOrder == 0x8du);
+                    Require(replay.request.target.sharedInt64Atomics == shared && replay.request.target.coupledF16F64Denorms == coupled && replay.request.graphics->specializedImageSelectors == selectors);
+                    Require(serializer.Serialize(replay.request) == encoded);
+                    auto defaultOrder = DecodeBase64(encoded);
+                    Require(defaultOrder.back() == 0x8du);
+                    defaultOrder.back() = 0xe4u;
+                    Require(Refused(defaultOrder, "RequestSerializer: invalid dithered alpha pixel order"));
+                }
+            }
+        }
+    }
+    RecompileRequest request{};
+    auto& pixel = request.context.pixel.emplace();
+    pixel.alphaToCoverage = true;
+    pixel.ditheredAlphaPixelOrder = 0x8du;
+    Require(refused(request));
+    pixel.ditheredAlphaToCoverage = true;
+    Require(!refused(request));
+    pixel.ditheredAlphaSamples = 2u;
+    Require(refused(request));
+    pixel.ditheredAlphaSamples = 1u;
+    pixel.singleSampleDither = SingleSampleDither::E701;
+    Require(refused(request));
+}
+
 std::vector<std::uint8_t> FieldListBytes(bool graphics, std::uint32_t mode, bool selectors, const std::vector<std::pair<std::uint32_t, std::string>>& fields) {
     std::string bytes;
     ShaderRecompiler::RequestWriter writer(bytes);
@@ -2551,6 +2605,7 @@ int main(int argc, char** argv) {
     VerifyVersion74Tessellation();
     VerifyLiftedOffsets();
     VerifyLiftedOffsetsWithSplitState();
+    VerifyDitheredAlphaPixelOrder();
     VerifyMeshLayerLocationField();
     VerifyCoupledF16F64Denorms();
     VerifyDescriptorLimits();
