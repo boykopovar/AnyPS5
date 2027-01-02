@@ -3572,6 +3572,33 @@ void verifyDescriptorWebSelectOrder() {
     CompileDescriptorWeb(code, 0x25000u, "descriptor web select order: per-lane T# selects in two blocks were not split into arms");
 }
 
+void verifyDescriptorWebLaneReadBesidePhi() {
+    using namespace ShaderRecompiler;
+    const auto split = [](const std::vector<std::uint32_t>& code, std::uint32_t address, bool fault, std::size_t images, std::size_t samplers, const char* message) {
+        WithDescriptorWebRequest(code, address, [&](RecompileRequest& request) {
+            const auto plan = GetResourcePlan(request);
+            require(plan->info.usesFaultBuffer == fault && plan->info.images.size() == images && plan->info.samplers.size() == samplers, message);
+            AgcDriver::ShaderMemory memory({});
+            const auto capture = memory.Capture(request);
+            const auto memoryRegions = memory.Regions();
+            request.context.memory = memoryRegions;
+            static_cast<void>(Recompile(request, *capture));
+        });
+    };
+    split({
+        0xf40c0200u, 0xfa000000u, 0xf4080500u, 0xfa000020u, 0xf4080600u, 0xfa000040u, 0xf4080400u, 0xfa000050u, 0xbf8cc07fu, 0xbf078010u,
+        0xbf840001u, 0x7daa0080u, 0x7e0e0280u, 0x7d8a0011u, 0xbea43c6au, 0x7e0e0281u, 0xbefe0324u, 0xbf078010u, 0xbf840001u, 0xbe950380u,
+        0x7e2c0507u, 0xf09c0f08u, 0x00a20000u, 0xbf8c3f70u, 0xe0700000u, 0x80060000u, 0xbf810000u}, 0x5b000u, false, 1u, 4u, "descriptor web lane read beside phi: an S# dword read from a lane where another dword's paths join was not split into arms");
+    split({
+        0xf40c0200u, 0xfa000000u, 0xf40c0700u, 0xfa000060u, 0xf4080500u, 0xfa000020u, 0xf4080600u, 0xfa000040u, 0xf4080400u, 0xfa000050u,
+        0xbf8cc07fu, 0xbf078010u, 0xbf840001u, 0x7daa0080u, 0x7e0e0208u, 0x7d8a0011u, 0xbea43c6au, 0x7e0e021cu, 0xbefe0324u, 0xbf078010u,
+        0xbf840001u, 0xbe89031du, 0x7e100507u, 0xf09c0f08u, 0x00a20000u, 0xbf8c3f70u, 0xe0700000u, 0x80060000u, 0xbf810000u}, 0x5c000u, true, 6u, 1u, "descriptor web lane read beside phi: a T# dword read from a lane where another dword's paths join was not split into arms");
+    split({
+        0xf40c0200u, 0xfa000000u, 0xf40c0700u, 0xfa000060u, 0xf4080500u, 0xfa000020u, 0xf4080600u, 0xfa000040u, 0xf4080400u, 0xfa000050u,
+        0xbf8cc07fu, 0xbf078010u, 0xbf840001u, 0x7daa0080u, 0xbf078010u, 0xbf840001u, 0xbe89031du, 0x7e0e0208u, 0x7d8a0011u, 0xbea43c6au,
+        0x7e0e021cu, 0xbefe0324u, 0x7e100507u, 0xf09c0f08u, 0x00a20000u, 0xbf8c3f70u, 0xe0700000u, 0x80060000u, 0xbf810000u}, 0x5d000u, true, 6u, 1u, "descriptor web lane select beside phi: a T# dword selected per lane where another dword's paths join was not split into arms");
+}
+
 void verifyDescriptorWebStateCap() {
     std::vector<std::uint32_t> code{
         0xf4000400u, 0xfa000050u, 0xf4080500u, 0xfa000020u, 0xf4080600u, 0xfa000040u, 0xf40c0200u, 0xfa000000u, 0xf40c0700u, 0xfa000060u, 0xbf8cc07fu};
@@ -3598,13 +3625,13 @@ void verifyDescriptorWebNestedSelectCap() {
         0xf4000400u, 0xfa000050u, 0xf4080500u, 0xfa000020u, 0xf4080600u, 0xfa000040u, 0xf40c0200u, 0xfa000000u, 0xf40c0700u, 0xfa000060u, 0xbf8cc07fu, 0x7d880090u,
         0x7e14021cu, 0x02041408u, 0x7e16021du, 0x02061609u, 0x7e18021eu, 0x0208180au, 0x7e1a021fu, 0x020a1a0bu, 0xbf068010u, 0xbf85000au, 0x7d880088u, 0x7e1c0220u,
         0x020c1c0cu, 0x7e1e0221u, 0x020e1e0du, 0x7e200222u, 0x0210200eu, 0x7e220223u, 0x0212220fu, 0xbf820004u, 0x7e0c020cu, 0x7e0e020du, 0x7e10020eu, 0x7e12020fu};
-    for (std::uint32_t select = 0; select < 300u; select++) {
+    for (std::uint32_t select = 0; select < 600u; select++) {
         code.push_back(0x7d880000u | (16u + select % 12u));
         code.push_back(0x7e000000u | (10u << 17u) | (1u << 9u) | (28u + select % 5u));
         code.push_back(0x02000000u | (2u << 17u) | (10u << 9u) | 0x102u);
     }
     code.insert(code.end(), {0x7e100502u, 0x7e120503u, 0x7e140504u, 0x7e160505u, 0x7e180506u, 0x7e1a0507u, 0x7e1c0508u, 0x7e1e0509u, 0xf09c0f08u, 0x00a20000u, 0xbf8c3f70u, 0xe0700000u, 0x80060000u, 0xbf810000u});
-    RefuseDescriptorWeb(code, 0x28000u, "; descriptor web: more than 512 descriptor states", "descriptor web nested select cap: a chain of 300 nested per-lane selects in one block, about 600 descriptor states, was not refused");
+    RefuseDescriptorWeb(code, 0x28000u, "; descriptor web: more than 512 descriptor states", "descriptor web nested select cap: a chain of 600 nested per-lane selects in one block, one descriptor state each, was not refused");
 }
 
 void verifyDescriptorWebFirstLane() {
@@ -19860,6 +19887,7 @@ int main(int argc, char** argv) {
         verifyDescriptorWebTexelFold();
         verifyDescriptorWebDeepDwordChain();
         verifyDescriptorWebSelectOrder();
+        verifyDescriptorWebLaneReadBesidePhi();
         verifyDescriptorWebStateCap();
         verifyDescriptorWebNestedSelectCap();
         verifyDescriptorWebFirstLane();

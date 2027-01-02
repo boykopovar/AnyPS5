@@ -2933,6 +2933,12 @@ private:
         inst.Parent()->RemoveInstruction(&inst);
     }
 
+    struct WebLanes {
+        const IrValue* mask = nullptr;
+        std::vector<bool> varying;
+        auto operator<=>(const WebLanes&) const = default;
+    };
+
     struct DescriptorWeb {
         static constexpr std::size_t maxStates = 512u;
         static constexpr std::size_t maxArms = 64u;
@@ -2940,7 +2946,7 @@ private:
         std::string failure;
         bool foldedValue = false;
         std::vector<std::vector<IrValue*>> arms;
-        std::map<std::vector<IrValue*>, IrValue*> selectors;
+        std::map<std::pair<std::vector<IrValue*>, WebLanes>, IrValue*> selectors;
         std::vector<std::pair<IrBlock*, IrValue*>> phis;
         std::vector<std::tuple<IrBlock*, IrValue*, IrValue*>> lanes;
         std::unordered_map<IrValue*, IrValue*> resolved;
@@ -2993,7 +2999,7 @@ private:
         return {};
     }
 
-    IrValue* WebSelector(std::vector<IrValue*> tuple, DescriptorWeb& web, IrValue& position) {
+    IrValue* WebSelector(std::vector<IrValue*> tuple, WebLanes lanes, DescriptorWeb& web, IrValue& position) {
         for (IrValue*& value : tuple) {
             value = value->Resolve();
             if (!value->IsPhi()) {
@@ -3006,7 +3012,15 @@ private:
             }
             value = entry->second;
         }
-        if (const auto known = web.selectors.find(tuple); known != web.selectors.end()) {
+        for (std::size_t index = 0; index < tuple.size(); index++) {
+            if (tuple[index]->HasImmediate()) {
+                lanes.varying[index] = false;
+            }
+        }
+        if (std::ranges::find(lanes.varying, true) == lanes.varying.end()) {
+            lanes.mask = nullptr;
+        }
+        if (const auto known = web.selectors.find({tuple, lanes}); known != web.selectors.end()) {
             return known->second;
         }
         if (web.order.empty()) {
@@ -3037,8 +3051,8 @@ private:
             const auto found = web.order.find(value->Parent());
             phiOrder = std::max(phiOrder, found == web.order.end() ? 0u : found->second);
         }
-        if (lane != nullptr && (phi == tuple.end() || laneOrder > phiOrder)) {
-            return LaneSelector(tuple, *lane, web, position);
+        if (lane != nullptr && (phi == tuple.end() || laneOrder >= phiOrder)) {
+            return LaneSelector(tuple, lanes, *lane, web, position);
         }
         if (phi == tuple.end()) {
             if (std::ranges::any_of(tuple, [](IrValue* value) { return Detail::HoldsFoldableValue(value, phiSearchDepth); })) {
@@ -3100,8 +3114,12 @@ private:
             }
         }
         IrValue& selector = m_program.CreateValue(IrOpcode::Phi, IrType::U32);
-        web.selectors.emplace(tuple, &selector);
+        web.selectors.emplace(std::pair{tuple, lanes}, &selector);
         web.phis.emplace_back(block, &selector);
+        WebLanes incomingLanes = lanes;
+        if (lanes.mask != nullptr && !lanes.mask->HasImmediate() && (lanes.mask->Parent() == block || !Dominates(lanes.mask->Parent(), block))) {
+            incomingLanes.mask = nullptr;
+        }
         for (IrBlock* predecessor : predecessors) {
             std::vector<IrValue*> incoming;
             for (IrValue* value : tuple) {
@@ -3111,7 +3129,7 @@ private:
                 }
                 incoming.push_back(edge);
             }
-            IrValue* edgeSelector = WebSelector(std::move(incoming), web, position);
+            IrValue* edgeSelector = WebSelector(std::move(incoming), incomingLanes, web, position);
             if (edgeSelector == nullptr) {
                 return nullptr;
             }
@@ -3134,10 +3152,10 @@ private:
         }
         const auto phiBlock = web.order.find(value.Parent());
         const auto laneBlock = web.order.find(block);
-        return phiBlock != web.order.end() && laneBlock != web.order.end() && phiBlock->second < laneBlock->second;
+        return phiBlock != web.order.end() && laneBlock != web.order.end() && phiBlock->second <= laneBlock->second;
     }
 
-    IrValue* LaneSelector(const std::vector<IrValue*>& tuple, IrValue& first, DescriptorWeb& web, IrValue& position) {
+    IrValue* LaneSelector(const std::vector<IrValue*>& tuple, const WebLanes& lanes, IrValue& first, DescriptorWeb& web, IrValue& position) {
         IrBlock* block = first.Parent();
         const auto op = first.Opcode();
         const bool select = op == IrOpcode::SelectU32;
@@ -3150,13 +3168,21 @@ private:
         IrValue* shared = first.Argument(select ? 0u : 1u);
         std::vector<IrValue*> left;
         std::vector<IrValue*> right;
-        for (IrValue* value : tuple) {
+        WebLanes armLanes = lanes;
+        if (!select) {
+            armLanes.mask = shared->Resolve();
+        }
+        const bool sameLanes = select || (lanes.mask != nullptr && EquivalentValue(m_program.Resources(), lanes.mask, shared));
+        for (std::size_t index = 0; index < tuple.size(); index++) {
+            IrValue* value = tuple[index];
             if (value->Opcode() == op && value->Parent() == block && value->ArgumentCount() == first.ArgumentCount() && EquivalentValue(m_program.Resources(), value->Argument(select ? 0u : 1u), shared)) {
                 left.push_back(value->Argument(select ? 1u : 0u));
                 if (select) {
                     right.push_back(value->Argument(2u));
+                } else {
+                    armLanes.varying[index] = true;
                 }
-            } else if (value->HasImmediate() || LaneInvariantDword(*value) || (select && !value->IsPhi() && value->Opcode() != IrOpcode::ReadFirstLane) || EarlierPhi(*value, block, web)) {
+            } else if (value->HasImmediate() || LaneInvariantDword(*value) || (select && !value->IsPhi() && value->Opcode() != IrOpcode::ReadFirstLane) || (EarlierPhi(*value, block, web) && (sameLanes || !lanes.varying[index]))) {
                 left.push_back(value);
                 if (select) {
                     right.push_back(value);
@@ -3176,14 +3202,14 @@ private:
             return GiveUp(web, "a per-lane descriptor selection is not in its block");
         }
         IrValue* before = std::next(latest) == instructions.end() ? nullptr : *std::next(latest);
-        IrValue* leftSelector = WebSelector(std::move(left), web, position);
+        IrValue* leftSelector = WebSelector(std::move(left), armLanes, web, position);
         if (leftSelector == nullptr) {
             return nullptr;
         }
         IrValue& node = m_program.CreateValue(op, IrType::U32, first.Flags<std::uint64_t>());
         IrValue* rightSelector = nullptr;
         if (select) {
-            rightSelector = WebSelector(std::move(right), web, position);
+            rightSelector = WebSelector(std::move(right), armLanes, web, position);
             if (rightSelector == nullptr) {
                 return nullptr;
             }
@@ -3199,7 +3225,7 @@ private:
             node.AddArgument(leftSelector);
             node.AddArgument(shared);
         }
-        web.selectors.emplace(tuple, &node);
+        web.selectors.emplace(std::pair{tuple, lanes}, &node);
         web.lanes.emplace_back(block, before, &node);
         return &node;
     }
@@ -3214,7 +3240,7 @@ private:
             }
         }
         DescriptorWeb web;
-        IrValue* selector = WebSelector(tuple, web, inst);
+        IrValue* selector = WebSelector(tuple, {nullptr, std::vector<bool>(tuple.size(), false)}, web, inst);
         const bool firstLane = (selector == nullptr || web.arms.empty() || web.foldedValue) && SplitFirstLaneEdges(inst, handles, split, handleCount, foldedImage);
         const bool select = !firstLane && selector != nullptr && !web.arms.empty() && (web.arms.size() > 1u || web.foldedValue);
         if (select) {
