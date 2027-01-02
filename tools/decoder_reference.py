@@ -35,7 +35,10 @@ class TableError(Exception):
 
 
 def opcode_names(text):
-    body = re.search(r"enum class RdnaOpcode[^{]*\{(.*?)\};", text, re.S).group(1)
+    match = re.search(r"enum class RdnaOpcode[^{]*\{(.*?)\};", text, re.S)
+    if match is None:
+        raise TableError("missing RdnaOpcode enum")
+    body = match.group(1)
     return {name for entry in body.split(",") if (name := entry.partition("=")[0].strip())}
 
 
@@ -77,8 +80,15 @@ def render(text, source, entries):
         quoted = line.replace('"', '\\"')
         encoded = ", ".join(f"0x{word:08x}u" for word in words)
         lines.append(f'    {{Op::{op}, {len(words)}u, {{{encoded}}}, "{quoted}"{f", {chr(34)}{ignored}{chr(34)}" if ignored else ""}}},\n')
-    head, _, rest = text.partition("LlvmReadings[] = {\n")
-    tail = rest[rest.index("};\n"):]
+    head, marker, rest = text.partition("LlvmReadings[] = {\n")
+    if not marker:
+        raise TableError("missing LlvmReadings table start")
+    _, marker, suffix = rest.partition("};\n")
+    if not marker:
+        raise TableError("missing LlvmReadings table end")
+    tail = marker + suffix
+    if SOURCE.search(head) is None:
+        raise TableError("missing Source marker")
     return SOURCE.sub(lambda match: f'Source = "{source}"', head) + "LlvmReadings[] = {\n" + "".join(lines) + tail
 
 
@@ -133,12 +143,18 @@ def main():
     parser.add_argument("--check", action="store_true", help="fail if the header differs instead of writing it")
     parser.add_argument("--add", action="append", default=[], metavar="TEXT", help="add an instruction as llvm-mc prints it")
     options = parser.parse_args()
-    text = HEADER.read_text(encoding="utf-8")
     try:
-        version = re.search(r"LLVM version (\S+)", subprocess.run([options.llvm_mc, "--version"], capture_output=True, text=True, encoding="utf-8", errors="replace", check=True).stdout).group(1)
+        text = HEADER.read_text(encoding="utf-8")
+        version_output = subprocess.run([options.llvm_mc, "--version"], capture_output=True, text=True, encoding="utf-8", errors="replace", check=True).stdout
+        version_match = re.search(r"LLVM version (\S+)", version_output)
+        if version_match is None:
+            version_line = next((line.strip() for line in version_output.splitlines() if line.strip()), "<empty output>")
+            raise TableError(f"{options.llvm_mc}: unrecognized version line: {version_line}")
+        version = version_match.group(1)
         source = f"llvm-mc {version} --disassemble {' '.join(TARGET)}"
-        new = regenerate(text, opcode_names(OPCODES.read_text(encoding="utf-8")), source, lambda arguments, lines: run_llvm(options.llvm_mc, arguments, lines), options.add)
-    except (OSError, TableError, subprocess.CalledProcessError) as error:
+        names = opcode_names(OPCODES.read_text(encoding="utf-8"))
+        new = regenerate(text, names, source, lambda arguments, lines: run_llvm(options.llvm_mc, arguments, lines), options.add)
+    except (OSError, UnicodeError, TableError, subprocess.CalledProcessError) as error:
         sys.exit(f"decoder_reference: {error}")
     if options.check:
         changed = [f"{HEADER.name}: {line}" for line in sorted(set(new.splitlines()) ^ set(text.splitlines()))]
