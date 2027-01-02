@@ -32,7 +32,7 @@ namespace GuestArena {
 
 class WindowsMappings {
 public:
-    enum class Collection { All, Armed, Fresh };
+    enum class Collection { All, Armed, Fresh, Private };
 
     static void SetArmGate(bool (*gate)()) {
         armGate.store(gate, std::memory_order_release);
@@ -373,6 +373,25 @@ public:
                 view.armed = 0;
             }
         }
+    }
+
+    bool CompareWhenUnshared(std::uintptr_t address, std::size_t bytes) {
+        if (bytes == 0 || bytes > UINTPTR_MAX - address) return false;
+        std::lock_guard lock(mutex);
+        const auto end = address + bytes;
+        if (hasSharedViews(address, end)) return false;
+        collectableRanges.clear();
+        for (auto it = views.lower_bound(address & ~(pageBytes - 1)); it != views.end() && it->first < end; ++it) {
+            it->second.comparedWhenShared = true;
+        }
+        return true;
+    }
+
+    bool SharedViewsOverlap(std::uintptr_t address, std::size_t bytes) {
+        if (bytes == 0) return false;
+        if (bytes > UINTPTR_MAX - address) return true;
+        std::lock_guard lock(mutex);
+        return hasSharedViews(address, address + bytes);
     }
 
     void ComparedPages(std::uintptr_t address, std::size_t bytes, void** pages, std::size_t* count, bool unreported) {
@@ -872,6 +891,11 @@ public:
     bool Collect(std::uintptr_t address, std::size_t bytes, void** pages, std::size_t* count, bool clear, Collection collection = Collection::All, bool skipRefused = false) {
         std::lock_guard lock(mutex);
         hearing = evidenceHook.load(std::memory_order_acquire);
+        if (collection == Collection::Private && (bytes == 0 || bytes > UINTPTR_MAX - address || hasSharedViews(address, address + bytes) || !collectable(address, address + bytes))) {
+            *count = 0;
+            return false;
+        }
+        if (collection == Collection::Private) collection = Collection::All;
         const auto end = address + bytes;
         if (clear) disown(address, end);
         const auto admission = admit(address, end, clear, collection, skipRefused);
@@ -926,6 +950,13 @@ public:
 private:
     struct OwnStoreSlot {};
     using OwnStores = HostThreadSlot<std::uintptr_t, OwnStoreSlot>;
+
+    bool hasSharedViews(std::uintptr_t address, std::uintptr_t end) const {
+        for (auto it = views.lower_bound(address & ~(pageBytes - 1)); it != views.end() && it->first < end; ++it) {
+            if (!it->second.resident) return true;
+        }
+        return false;
+    }
 
     enum class Admission { Refused, Empty, Walk };
 
@@ -2363,6 +2394,7 @@ private:
         const auto run = std::prev(residentRuns.upper_bound(address));
         const auto start = run->first;
         const auto stop = run->second.end;
+        collectableRanges.clear();
         forgetClean(start, stop);
         disown(start, stop);
         forgetOwnedPending(start, stop);
