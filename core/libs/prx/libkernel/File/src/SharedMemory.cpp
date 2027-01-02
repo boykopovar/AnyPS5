@@ -490,6 +490,7 @@ int OpenNamedFile(const char* path, int flags, int mode) {
     const int descriptor = ::_open_osfhandle(reinterpret_cast<std::intptr_t>(handle), nativeFlags);
     if (descriptor >= 0) {
         File::TrackSharedMemoryDescriptor_nid_no_patch(descriptor, readWrite);
+        File::RememberDescriptor(descriptor, flags | GuestCloseOnExec);
         errno = savedError;
         return descriptor;
     }
@@ -984,7 +985,7 @@ std::int64_t PwriteSharedMemory_nid_no_patch(int descriptor, const void* buffer,
         return GuestArena::HostRefusedBuffer(writeError);
     });
     if (!::SetFilePointerEx(handle, previous, nullptr, FILE_BEGIN)) throw std::runtime_error("pwrite: restoring the host file position failed");
-    if (writeError != ERROR_SUCCESS) { errno = writeError == ERROR_ACCESS_DENIED ? EBADF : EIO; return -1; }
+    if (writeError != ERROR_SUCCESS) { errno = GuestArena::HostRefusedBuffer(writeError) ? EFAULT : writeError == ERROR_ACCESS_DENIED ? EBADF : EIO; return -1; }
     const auto result = written;
 #else
     const auto result = ::pwrite(fd, buffer, static_cast<std::size_t>(count), static_cast<off_t>(offset));
@@ -1122,7 +1123,7 @@ extern "C" int APS5_VABI shm_open_nid_postfix(const char* path, int flags, int m
     const int descriptor = CreateAnonymousFile();
     if (descriptor >= 0) {
 #ifdef _WIN32
-        File::RememberDescriptor(descriptor, flags, true);
+        File::RememberDescriptor(descriptor, flags | GuestCloseOnExec, true);
 #endif
         return descriptor;
     }

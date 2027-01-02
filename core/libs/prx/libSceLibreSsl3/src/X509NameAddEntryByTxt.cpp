@@ -708,6 +708,26 @@ int PrintableType(const unsigned char* bytes, int length) {
     return Asn1PrintableString;
 }
 
+bool CopyInput(const unsigned char*& bytes, int& length, std::string& copied) {
+    constexpr auto function = "X509_NAME_add_entry_by_txt_nid_postfix";
+    constexpr int badAddress = 14;
+    if (length == 0) return true;
+    if (length < 0) {
+        const int failure = CopyGuestString_nid_no_patch(reinterpret_cast<const char*>(bytes), std::numeric_limits<std::size_t>::max(), copied);
+        if (failure == badAddress) GuestFault_nid_no_patch(function);
+        if (failure != 0 || copied.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+            PutAsn1Error(AllocationFailure);
+            return false;
+        }
+        length = static_cast<int>(copied.size());
+    } else {
+        copied.resize(static_cast<std::size_t>(length));
+        if (!GuestCopyIn_nid_no_patch(copied.data(), bytes, copied.size())) GuestFault_nid_no_patch(function);
+    }
+    bytes = reinterpret_cast<const unsigned char*>(copied.data());
+    return true;
+}
+
 bool SetByNid(Asn1String* value, int nid, const unsigned char* bytes, int len, int type) {
     Format input;
     switch (type) {
@@ -727,14 +747,8 @@ bool SetByNid(Asn1String* value, int nid, const unsigned char* bytes, int len, i
         PutAsn1Error(UnknownFormat);
         return false;
     }
-    if (len < 0) {
-        const std::size_t size = std::strlen(reinterpret_cast<const char*>(bytes));
-        if (size > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
-            PutAsn1Error(AllocationFailure);
-            return false;
-        }
-        len = static_cast<int>(size);
-    }
+    std::string copied;
+    if (!CopyInput(bytes, len, copied)) return false;
     int characters = 0;
     switch (input) {
     case Format::Bmp:
@@ -899,14 +913,8 @@ bool AcceptsDataType(int type, int length, int& reason) {
 
 DataResult SetData(Asn1String* value, int type, const unsigned char* bytes, int len) {
     int length = len;
-    if (length < 0) {
-        const std::size_t size = std::strlen(reinterpret_cast<const char*>(bytes));
-        if (size > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
-            PutAsn1Error(AllocationFailure);
-            return DataResult::Failed;
-        }
-        length = static_cast<int>(size);
-    }
+    std::string copied;
+    if (!CopyInput(bytes, length, copied)) return DataResult::Failed;
     if (!ASN1_STRING_set_nid_postfix(value, bytes, length)) return DataResult::Failed;
     if (type == Asn1ObjectType) return DataResult::Unsupported;
     if (type == Asn1AppChoose) type = PrintableType(bytes, length);
@@ -1156,7 +1164,12 @@ int APS5_VABI X509_NAME_add_entry_by_txt_nid_postfix(LibreSslX509Name* name, con
     const unsigned char* bytes, int len, int loc, int set) {
     if (!name) return 0;
     if (!field) throw std::invalid_argument(std::string(__func__) + ": null field name");
-    ResolvedObject resolved = ResolveField(field);
+    constexpr int outOfMemory = 12;
+    std::string copiedField;
+    const int failure = CopyGuestString_nid_no_patch(field, std::numeric_limits<std::size_t>::max(), copiedField);
+    if (failure == outOfMemory) throw std::bad_alloc();
+    if (failure != 0) GuestFault_nid_no_patch(__func__);
+    ResolvedObject resolved = ResolveField(copiedField.c_str());
     if (!resolved.object) return 0;
     if (!bytes && len != 0) {
         ReleaseObject(resolved);

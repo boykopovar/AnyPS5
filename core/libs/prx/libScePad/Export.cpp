@@ -255,6 +255,7 @@ bool ValidPort(int userId, int type, int index) {
 
 constexpr std::uint32_t PAD_THREE_VIBRATION_MODES_SDK_VERSION = 0x03000000;
 constexpr std::uint32_t PAD_FIVE_VIBRATION_MODES_SDK_VERSION = 0x08000000;
+constexpr std::uint32_t PAD_TRIGGER_EFFECT_MODES_SDK_VERSION = 0x04000000;
 constexpr std::uint16_t PAD_PS4_TOUCH_PAD_HEIGHT = 942;
 constexpr float PAD_PS4_TOUCH_SCALE = 0.87222224f;
 constexpr std::uint8_t PAD_PS4_LIGHT_BAR_MINIMUM = 13;
@@ -768,8 +769,6 @@ static bool ValidTriggerCommand(const std::uint8_t* command) {
 int APS5_VABI scePadSetTriggerEffect(int handle, const void* param) {
  if (!Pad::IsInitialized()) return PAD_ERROR_NOT_INITIALIZED;
  if (param == nullptr) return PAD_ERROR_INVALID_ARG;
- if (!KnownHandle(handle)) return PAD_ERROR_INVALID_HANDLE;
- if (SpecialPortHandle(handle)) return PAD_OK;
  std::array<std::uint8_t, 120> local{};
  const int savedErrno = errno;
  const bool copied = GuestCopyIn_nid_no_patch(local.data(), param, local.size());
@@ -781,8 +780,15 @@ int APS5_VABI scePadSetTriggerEffect(int handle, const void* param) {
   return PAD_ERROR_INVALID_ARG;
  }
  for (int trigger = 0; trigger < 2; ++trigger) {
-  if ((mask & (1u << trigger)) != 0 && !ValidTriggerCommand(bytes + 8 + 56 * trigger)) return PAD_ERROR_INVALID_ARG;
+  if ((mask & (1u << trigger)) == 0) continue;
+  const std::uint8_t* command = bytes + 8 + 56 * trigger;
+  if (!ValidTriggerCommand(command)) return PAD_ERROR_INVALID_ARG;
+  std::uint32_t mode = 0;
+  std::memcpy(&mode, command, sizeof(mode));
+  if (mode > 3 && !Ps4Process() && ApplicationCompiledSdkVersion() < PAD_TRIGGER_EFFECT_MODES_SDK_VERSION) return PAD_ERROR_INVALID_ARG;
  }
+ if (!KnownHandle(handle)) return PAD_ERROR_INVALID_HANDLE;
+ if (SpecialPortHandle(handle)) return PAD_OK;
  const int port = PortOf(handle);
  if (port >= 0) {
   for (int trigger = 0; trigger < 2; ++trigger) {
@@ -962,6 +968,16 @@ int APS5_VABI scePadLastLotusButtonData(std::int32_t handle, std::uint32_t param
 
 int APS5_VABI scePadReadStateExt(std::int32_t handle, PadDataExtended* data) {
     if (data == nullptr) return PAD_ERROR_INVALID_ARG;
+    PadData localData;
+    WriteDefaultData(&localData);
+    std::array<std::uint8_t, sizeof(PadData) + 8> record{};
+    std::memcpy(record.data(), &localData, sizeof(localData));
+    const int savedErrno = errno;
+    if (!GuestCopyOut_nid_no_patch(data, record.data(), record.size())) {
+        errno = savedErrno;
+        return PAD_ERROR_INVALID_ARG;
+    }
+    errno = savedErrno;
     if (!Pad::IsInitialized()) return PAD_ERROR_NOT_INITIALIZED;
     if (!KnownHandle(handle) && !RemoteHandle(handle)) return PAD_ERROR_INVALID_HANDLE;
     NotImplemented_nid_no_patch(__func__);

@@ -21,6 +21,27 @@ void RequireThrows(const std::function<void()>& operation, const std::string& me
     throw std::runtime_error(message);
 }
 
+void CheckSectionMerges() {
+    std::vector<PeSection> sections;
+    for (std::uint32_t index = 0; index < 97; ++index) {
+        const auto flags = SectionRead | (index % 2 == 0 ? SectionWrite : SectionExecute);
+        sections.push_back({".elf" + std::to_string(index), LoadRva + index * SectionAlignment, flags, {1}, SectionAlignment});
+    }
+    FitPeSectionLimit(sections);
+    if (sections.size() != 97)
+        throw std::runtime_error("Merged sections across a permission boundary");
+    sections[0].Characteristics = sections[1].Characteristics;
+    FitPeSectionLimit(sections);
+    if (sections.size() != 97)
+        throw std::runtime_error("Expanded a sparse gap larger than all backed data");
+    sections[0].Data.resize(SectionAlignment - 1, 2);
+    FitPeSectionLimit(sections);
+    if (sections.size() != 96 || sections[0].VirtualSize != 2 * SectionAlignment ||
+        sections[0].Data.size() != SectionAlignment + 1 || sections[0].Data[SectionAlignment - 1] != 0 ||
+        sections[0].Data.back() != 1 || sections[1].Rva != LoadRva + 2 * SectionAlignment)
+        throw std::runtime_error("Merging changed the mapped bytes or the virtual tail");
+}
+
 std::vector<std::uint8_t> ElfFixture() {
     std::vector<std::uint8_t> bytes(64, 0);
     bytes[0] = 0x7F;
@@ -39,6 +60,7 @@ std::vector<std::uint8_t> ElfFixture() {
 
 int main() {
     try {
+        CheckSectionMerges();
         const auto source = ElfFixture();
         const std::vector<Domain::ProgramHeader> headers = {{1, 5, 0, 0x1000, 0, 0, 0x1000, 0x1000}};
         const WindowsLoadImage image(source, headers, false);

@@ -1,5 +1,17 @@
 #include "prx/libwebrtc/libwebrtc.hpp"
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
+#include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -19,6 +31,57 @@ constexpr std::size_t kStorageSize = 384;
 
 struct alignas(8) Storage {
     unsigned char bytes[kStorageSize];
+};
+
+struct GuardedPage {
+    void* base = nullptr;
+    std::size_t size = 0;
+
+    GuardedPage() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        size = info.dwPageSize;
+        base = VirtualAlloc(nullptr, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+#else
+        size = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+        base = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (base == MAP_FAILED) base = nullptr;
+#endif
+        Require(base != nullptr);
+    }
+
+    ~GuardedPage() {
+        if (!base) return;
+#ifdef _WIN32
+        VirtualFree(base, 0, MEM_RELEASE);
+#else
+        munmap(base, size);
+#endif
+    }
+
+    GuardedPage(const GuardedPage&) = delete;
+    GuardedPage& operator=(const GuardedPage&) = delete;
+
+    template<typename T> T* As() const { return static_cast<T*>(base); }
+
+    void SetReadOnly() const {
+#ifdef _WIN32
+        DWORD previous = 0;
+        Require(VirtualProtect(base, size, PAGE_READONLY, &previous) != 0);
+#else
+        Require(mprotect(base, size, PROT_READ) == 0);
+#endif
+    }
+
+    void SetInaccessible() const {
+#ifdef _WIN32
+        DWORD previous = 0;
+        Require(VirtualProtect(base, size, PAGE_NOACCESS, &previous) != 0);
+#else
+        Require(mprotect(base, size, PROT_NONE) == 0);
+#endif
+    }
 };
 
 WebRtcAudioDeviceBuffer* Fill(Storage& storage) {
@@ -220,6 +283,18 @@ void RequireInvalidArgument(Call call) {
     Require(false);
 }
 
+template <typename Call>
+void RequireInvalidArgumentKeepingErrno(Call call, std::source_location location = std::source_location::current()) {
+    errno = 71;
+    try {
+        call();
+    } catch (const std::invalid_argument&) {
+        Require(errno == 71, location);
+        return;
+    }
+    Require(false, location);
+}
+
 void TestNullBufferThrows() {
     RequireInvalidArgument([] { _ZN6webrtc17AudioDeviceBuffer22SetRecordingSampleRateEj_nid_postfix(nullptr, 16000); });
     RequireInvalidArgument([] { _ZN6webrtc17AudioDeviceBuffer20SetPlayoutSampleRateEj_nid_postfix(nullptr, 16000); });
@@ -232,6 +307,70 @@ void TestNullBufferThrows() {
     RequireInvalidArgument([] { _ZN6webrtc17AudioDeviceBuffer13StopRecordingEv_nid_postfix(nullptr); });
 }
 
+void RequireUnreadableBufferThrows(WebRtcAudioDeviceBuffer* buffer) {
+    RequireInvalidArgumentKeepingErrno([&] { _ZN6webrtc17AudioDeviceBuffer22SetRecordingSampleRateEj_nid_postfix(buffer, 16000); });
+    RequireInvalidArgumentKeepingErrno([&] { _ZN6webrtc17AudioDeviceBuffer20SetPlayoutSampleRateEj_nid_postfix(buffer, 16000); });
+    RequireInvalidArgumentKeepingErrno([&] { _ZN6webrtc17AudioDeviceBuffer20SetRecordingChannelsEm_nid_postfix(buffer, 1); });
+    RequireInvalidArgumentKeepingErrno([&] { _ZN6webrtc17AudioDeviceBuffer18SetPlayoutChannelsEm_nid_postfix(buffer, 1); });
+    RequireInvalidArgumentKeepingErrno([&] { _ZN6webrtc17AudioDeviceBuffer21RegisterAudioCallbackEPNS_14AudioTransportE_nid_postfix(buffer, nullptr); });
+    RequireInvalidArgumentKeepingErrno([&] { _ZN6webrtc17AudioDeviceBuffer12StartPlayoutEv_nid_postfix(buffer); });
+    RequireInvalidArgumentKeepingErrno([&] { _ZN6webrtc17AudioDeviceBuffer11StopPlayoutEv_nid_postfix(buffer); });
+    RequireInvalidArgumentKeepingErrno([&] { _ZN6webrtc17AudioDeviceBuffer14StartRecordingEv_nid_postfix(buffer); });
+    RequireInvalidArgumentKeepingErrno([&] { _ZN6webrtc17AudioDeviceBuffer13StopRecordingEv_nid_postfix(buffer); });
+}
+
+void TestUnreadableBuffer() {
+    RequireUnreadableBufferThrows(reinterpret_cast<WebRtcAudioDeviceBuffer*>(static_cast<std::uintptr_t>(0x10)));
+    GuardedPage page;
+    page.SetInaccessible();
+    RequireUnreadableBufferThrows(page.As<WebRtcAudioDeviceBuffer>());
+}
+
+void TestReadOnlyBuffer() {
+    {
+        GuardedPage page;
+        auto* buffer = page.As<WebRtcAudioDeviceBuffer>();
+        std::memset(buffer, 0xA5, sizeof(*buffer));
+        buffer->playing = false;
+        buffer->recording = false;
+        const WebRtcAudioDeviceBuffer saved = *buffer;
+        page.SetReadOnly();
+        RequireInvalidArgumentKeepingErrno([&] { _ZN6webrtc17AudioDeviceBuffer22SetRecordingSampleRateEj_nid_postfix(buffer, 48000); });
+        RequireInvalidArgumentKeepingErrno([&] { _ZN6webrtc17AudioDeviceBuffer20SetPlayoutSampleRateEj_nid_postfix(buffer, 48000); });
+        RequireInvalidArgumentKeepingErrno([&] { _ZN6webrtc17AudioDeviceBuffer20SetRecordingChannelsEm_nid_postfix(buffer, 2); });
+        RequireInvalidArgumentKeepingErrno([&] { _ZN6webrtc17AudioDeviceBuffer18SetPlayoutChannelsEm_nid_postfix(buffer, 2); });
+        RequireInvalidArgumentKeepingErrno([&] { _ZN6webrtc17AudioDeviceBuffer21RegisterAudioCallbackEPNS_14AudioTransportE_nid_postfix(buffer, nullptr); });
+        Require(std::memcmp(buffer, &saved, sizeof(saved)) == 0);
+    }
+    for (const bool flags : {false, true}) {
+        GuardedPage page;
+        auto* buffer = page.As<WebRtcAudioDeviceBuffer>();
+        std::memset(buffer, 0xA5, sizeof(*buffer));
+        buffer->playing = flags;
+        buffer->recording = flags;
+        const WebRtcAudioDeviceBuffer saved = *buffer;
+        page.SetReadOnly();
+        if (flags) {
+            errno = 71;
+            Require(_ZN6webrtc17AudioDeviceBuffer12StartPlayoutEv_nid_postfix(buffer) == 0);
+            Require(errno == 71);
+            Require(_ZN6webrtc17AudioDeviceBuffer14StartRecordingEv_nid_postfix(buffer) == 0);
+            Require(errno == 71);
+            RequireInvalidArgumentKeepingErrno([&] { _ZN6webrtc17AudioDeviceBuffer11StopPlayoutEv_nid_postfix(buffer); });
+            RequireInvalidArgumentKeepingErrno([&] { _ZN6webrtc17AudioDeviceBuffer13StopRecordingEv_nid_postfix(buffer); });
+        } else {
+            RequireInvalidArgumentKeepingErrno([&] { _ZN6webrtc17AudioDeviceBuffer12StartPlayoutEv_nid_postfix(buffer); });
+            RequireInvalidArgumentKeepingErrno([&] { _ZN6webrtc17AudioDeviceBuffer14StartRecordingEv_nid_postfix(buffer); });
+            errno = 71;
+            Require(_ZN6webrtc17AudioDeviceBuffer11StopPlayoutEv_nid_postfix(buffer) == 0);
+            Require(errno == 71);
+            Require(_ZN6webrtc17AudioDeviceBuffer13StopRecordingEv_nid_postfix(buffer) == 0);
+            Require(errno == 71);
+        }
+        Require(std::memcmp(buffer, &saved, sizeof(saved)) == 0);
+    }
+}
+
 }
 
 int main() {
@@ -241,5 +380,7 @@ int main() {
     TestStartStopRecording();
     TestPlayoutAndRecordingAreIndependent();
     TestNullBufferThrows();
+    TestUnreadableBuffer();
+    TestReadOnlyBuffer();
     return 0;
 }

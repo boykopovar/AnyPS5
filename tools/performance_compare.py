@@ -306,6 +306,11 @@ FRAME_TIMING_INTERVAL_FIELD = re.compile(r"\bflip_interval_ms=(\S*)")
 INTERVAL_TOKEN = re.compile(r"(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?")
 
 
+def is_frame_timing_record(line):
+    item = line.strip()
+    return "[FrameTiming]" in item and not item.startswith(("#", "{"))
+
+
 def load_frame_intervals(path):
     text = Path(path).read_text(encoding="utf-8-sig")
     stripped = text.strip()
@@ -344,8 +349,37 @@ def load_frame_intervals(path):
                     raise ValueError(f"{path}: JSON object missing frame interval list")
             else:
                 raise ValueError(f"{path}: expected JSON array or object")
+
+    intervals = []
+
+    def location(line_number):
+        return path if line_number is None else f"{path}:{line_number}"
+
+    def append_interval(value, line_number=None):
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"{location(line_number)}: interval[{len(intervals)}] must be a number")
+        try:
+            val = float(value)
+        except OverflowError:
+            val = math.inf
+        if not math.isfinite(val) or val < 0 or (val == 0 and not replay):
+            bound = "non-negative" if replay else "positive"
+            raise ValueError(f"{location(line_number)}: interval[{len(intervals)}] must be finite and {bound}")
+        intervals.append(val)
+
     if not parsed_whole_json:
-        for line_number, line in enumerate(stripped.splitlines(), 1):
+        lines = text.splitlines(keepends=True)
+        if not text.endswith("\n"):
+            tail = lines[-1].strip()
+            cut_marker = tail and "[FrameTiming]".startswith(tail) and any(map(is_frame_timing_record, lines))
+            if is_frame_timing_record(tail) or cut_marker:
+                last_line = text.count("\n") + 1
+                print(f"warning: {path}:{last_line}: skipped unterminated frame timing record", file=sys.stderr)
+                lines.pop()
+        next_line_number = 1
+        for line in lines:
+            line_number = next_line_number
+            next_line_number += line.endswith("\n")
             item = line.strip()
             if not item or item.startswith("#"):
                 continue
@@ -358,7 +392,7 @@ def load_frame_intervals(path):
                     raise ValueError(f"{path}:{line_number}: expected JSON object")
                 for key in ("frame_ms", "interval_ms", "ms"):
                     if key in record:
-                        raw_values.append(record[key])
+                        append_interval(record[key], line_number)
                         break
                 else:
                     raise ValueError(f"{path}:{line_number}: missing interval field")
@@ -372,27 +406,22 @@ def load_frame_intervals(path):
                     value = float(token) if INTERVAL_TOKEN.fullmatch(token) else math.nan
                     if not math.isfinite(value) or value <= 0:
                         raise ValueError(f"{path}:{line_number}: invalid flip_interval_ms {token!r}")
-                    raw_values.append(value)
+                    append_interval(value, line_number)
                 continue
             else:
                 for token in re.split(r"[\s,]+", item):
                     if not token:
                         continue
                     try:
-                        raw_values.append(float(token))
+                        value = float(token)
                     except ValueError as error:
                         raise ValueError(f"{path}:{line_number}: invalid number {token!r}") from error
-    if not raw_values:
+                    append_interval(value, line_number)
+    else:
+        for value in raw_values:
+            append_interval(value)
+    if not intervals:
         raise ValueError(f"{path}: no frame intervals found")
-    intervals = []
-    for index, value in enumerate(raw_values):
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
-            raise ValueError(f"{path}: interval[{index}] must be a number")
-        val = float(value)
-        if not math.isfinite(val) or val < 0 or (val == 0 and not replay):
-            bound = "non-negative" if replay else "positive"
-            raise ValueError(f"{path}: interval[{index}] must be finite and {bound}")
-        intervals.append(val)
     return intervals
 
 

@@ -83,6 +83,7 @@ inline constexpr std::uint32_t ClampXShift = 0u;
 inline constexpr std::uint32_t ClampYShift = 3u;
 inline constexpr std::uint32_t ClampZShift = 6u;
 inline constexpr std::uint32_t BorderShift = 9u;
+inline constexpr std::uint32_t BorderOnesShift = 9u;
 inline constexpr std::uint32_t BorderTransparentBlack = 0u;
 inline constexpr std::uint32_t BorderOpaqueBlack = 1u;
 inline constexpr std::uint32_t BorderOpaqueWhite = 2u;
@@ -153,6 +154,7 @@ struct ImageResource {
     std::uint32_t table = NoTable;
     TableOperation tableOperation = TableOperation::Supported;
     bool nestedTable = false;
+    bool laneTable = false;
     bool targetMerge = false;
     ImageOverwrite overwrite;
 

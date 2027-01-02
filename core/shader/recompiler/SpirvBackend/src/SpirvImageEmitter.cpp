@@ -1698,9 +1698,82 @@ std::vector<std::pair<std::uint32_t, std::uint32_t>> ResolveVolumeTexels(SpirvEm
     return resolved;
 }
 
+struct VolumeComparison {
+    std::uint32_t reference;
+    std::uint32_t border;
+    std::uint32_t function;
+};
+
+VolumeComparison LoadVolumeComparison(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, const SampleSetup& setup, std::uint32_t samplerState) {
+    auto& state = ctx.state;
+    const auto f32 = TypeF32(state);
+    const auto field = [&](std::uint32_t shift, std::uint32_t mask) { return EmitAndConstant(state, Binary(state, spv::OpShiftRightLogical, TypeU32(state), samplerState, ConstantU32(state, shift)), mask); };
+    const auto equal = [&](std::uint32_t value, std::uint32_t literal) { return Binary(state, spv::OpIEqual, TypeBool(state), value, ConstantU32(state, literal)); };
+    const auto zero = ConstantF32(state, 0u);
+    const auto one = ConstantF32(state, 0x3f800000u);
+    const auto reference = CompareReferenceF32(ctx, access, DrefValueF32(ctx, access, setup.layout));
+    const auto clamped = state.module.AllocateId();
+    state.module.AddFunction(spv::OpExtInst, f32, clamped, GlslStd450(state), GLSLstd450NClamp, reference, zero, one);
+    return {
+        Select(state, f32, equal(field(VolumeGather::UnormShift, 1u), 1u), clamped, reference),
+        Select(state, f32, equal(field(VolumeGather::BorderShift, 3u), VolumeGather::BorderOpaqueWhite), one, zero),
+        field(VolumeGather::FunctionShift, 7u),
+    };
+}
+
+std::uint32_t CompareVolumeTexel(SpirvEmitterState& state, const ImageEmitAccess& access, const VolumeComparison& comparison, std::uint32_t texel, std::uint32_t outside) {
+    const auto f32 = TypeF32(state);
+    const auto boolean = TypeBool(state);
+    const auto equal = [&](std::uint32_t value, std::uint32_t literal) { return Binary(state, spv::OpIEqual, boolean, value, ConstantU32(state, literal)); };
+    const auto zero = ConstantF32(state, 0u);
+    const auto one = ConstantF32(state, 0x3f800000u);
+    const auto extract = [&](std::uint32_t index) {
+        const auto id = state.module.AllocateId();
+        state.module.AddFunction(spv::OpCompositeExtract, f32, id, texel, index);
+        return id;
+    };
+    auto red = extract(3u);
+    for (std::uint32_t channel = 3u; channel-- > 0u;) red = Select(state, f32, equal(RuntimeImageSwizzle(state, access.mem.resource, channel), 4u), extract(channel), red);
+    red = Select(state, f32, outside, comparison.border, red);
+    constexpr std::array<spv::Op, 6> operations{spv::OpFOrdLessThan, spv::OpFOrdEqual, spv::OpFOrdLessThanEqual, spv::OpFOrdGreaterThan, spv::OpFUnordNotEqual, spv::OpFOrdGreaterThanEqual};
+    auto passed = Select(state, f32, equal(comparison.function, 7u), one, zero);
+    for (std::uint32_t index = 0; index < operations.size(); ++index) {
+        passed = Select(state, f32, equal(comparison.function, index + 1u), Select(state, f32, Binary(state, operations[index], boolean, comparison.reference, red), one, zero), passed);
+    }
+    return passed;
+}
+
+std::uint32_t VolumeComparisonResult(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, std::uint32_t compared, bool gather) {
+    auto& state = ctx.state;
+    const auto u32 = TypeU32(state);
+    const auto boolean = TypeBool(state);
+    const auto equal = [&](std::uint32_t value, std::uint32_t literal) { return Binary(state, spv::OpIEqual, boolean, value, ConstantU32(state, literal)); };
+    const auto extract = [&](std::uint32_t composite, std::uint32_t index) {
+        const auto id = state.module.AllocateId();
+        state.module.AddFunction(spv::OpCompositeExtract, u32, id, composite, index);
+        return id;
+    };
+    std::uint32_t constants[4] = {};
+    for (std::uint32_t index = 0; index < 4u; ++index) {
+        const auto selector = RuntimeImageSwizzle(state, access.mem.resource, gather ? ImageGatherComponent(EffectiveDmask(access.mem)) : index);
+        constants[index] = Select(state, u32, equal(selector, 1u), ConstantU32(state, 1u), ConstantU32(state, 0u));
+    }
+    const auto constant = state.module.AllocateId();
+    state.module.AddFunction(spv::OpCompositeConstruct, TypeU32Vector(state, 4), constant, constants[0], constants[1], constants[2], constants[3]);
+    const auto comparedBits = ResultVector(ctx, access, compared, IrTextureNumericClass::Float, false, gather);
+    const auto constantBits = ResultVector(ctx, access, constant, IrTextureNumericClass::Uint, false, gather);
+    const auto format = CompareReferenceFormat(state, access);
+    const auto comparable = Binary(state, spv::OpLogicalOr, boolean, equal(format, static_cast<std::uint32_t>(IrBufferFormat::Format32Float)), equal(format, static_cast<std::uint32_t>(IrBufferFormat::Format16UNorm)));
+    std::uint32_t words[4] = {};
+    for (std::uint32_t index = 0; index < 4u; ++index) words[index] = Select(state, u32, comparable, extract(comparedBits, index), extract(constantBits, index));
+    const auto result = state.module.AllocateId();
+    state.module.AddFunction(spv::OpCompositeConstruct, TypeU32Vector(state, 4), result, words[0], words[1], words[2], words[3]);
+    return result;
+}
+
 std::uint32_t EmitVolumeGatherLz(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, const SampleSetup& setup) {
     auto& state = ctx.state;
-    const auto numericClass = access.image.numericClass;
+    const auto numericClass = setup.dref ? IrTextureNumericClass::Float : access.image.numericClass;
     const auto f32 = TypeF32(state);
     const auto i32 = TypeI32(state);
     const auto u32 = TypeU32(state);
@@ -1735,7 +1808,6 @@ std::uint32_t EmitVolumeGatherLz(SpirvValueEmitContext& ctx, const ImageEmitAcce
             starts[axis] = Binary(state, spv::OpIAdd, i32, starts[axis], offset);
         }
     }
-    const auto border = field(VolumeGather::BorderShift, 3u);
     const auto columns = ResolveVolumeTexels(state, {starts[0], Binary(state, spv::OpIAdd, i32, starts[0], ConstantI32(state, 1))}, extents[0], modes[0]);
     const auto rows = ResolveVolumeTexels(state, {starts[1], Binary(state, spv::OpIAdd, i32, starts[1], ConstantI32(state, 1))}, extents[1], modes[1]);
     const auto slice = ResolveVolumeTexels(state, {starts[2]}, extents[2], modes[2])[0];
@@ -1743,12 +1815,15 @@ std::uint32_t EmitVolumeGatherLz(SpirvValueEmitContext& ctx, const ImageEmitAcce
     const auto scalarType = ImageScalarType(state, numericClass);
     const auto component = GatheredViewComponent(access);
     std::uint32_t borderValue = 0u;
-    if (numericClass == IrTextureNumericClass::Float) {
-        const auto white = equal(border, VolumeGather::BorderOpaqueWhite);
-        const auto opaque = component == 3u ? Binary(state, spv::OpLogicalOr, boolean, white, equal(border, VolumeGather::BorderOpaqueBlack)) : white;
-        borderValue = Select(state, f32, opaque, ConstantF32(state, 0x3f800000u), ConstantF32(state, 0u));
+    VolumeComparison comparison{};
+    if (setup.dref) {
+        comparison = LoadVolumeComparison(ctx, access, setup, gatherState);
     } else {
-        borderValue = numericClass == IrTextureNumericClass::Sint ? ConstantI32(state, 0) : ConstantU32(state, 0u);
+        const auto borderConstant = [&](std::uint32_t value) {
+            if (numericClass == IrTextureNumericClass::Float) return ConstantF32Value(state, static_cast<float>(value));
+            return numericClass == IrTextureNumericClass::Sint ? ConstantI32(state, static_cast<std::int32_t>(value)) : ConstantU32(state, value);
+        };
+        borderValue = Select(state, scalarType, equal(field(VolumeGather::BorderOnesShift + component, 1u), 1u), borderConstant(1u), borderConstant(0u));
     }
     constexpr std::uint32_t footprint[4][2] = {{0u, 1u}, {1u, 1u}, {1u, 0u}, {0u, 0u}};
     std::uint32_t values[4] = {};
@@ -1759,9 +1834,14 @@ std::uint32_t EmitVolumeGatherLz(SpirvValueEmitContext& ctx, const ImageEmitAcce
         state.module.AddFunction(spv::OpCompositeConstruct, TypeI32Vector(state, 3), coord, column.first, row.first, slice.first);
         const auto texel = state.module.AllocateId();
         state.module.AddFunction(spv::OpImageFetch, vectorType, texel, image, coord, spv::ImageOperandsLodMask, ConstantU32(state, 0u));
+        const auto outside = Binary(state, spv::OpLogicalOr, boolean, Binary(state, spv::OpLogicalOr, boolean, column.second, row.second), slice.second);
+        if (setup.dref) {
+            const auto selector = RuntimeImageSwizzle(state, access.mem.resource, component);
+            values[index] = Select(state, f32, equal(selector, 0u), ConstantF32(state, 0u), Select(state, f32, equal(selector, 1u), ConstantF32(state, 0x3f800000u), CompareVolumeTexel(state, access, comparison, texel, outside)));
+            continue;
+        }
         const auto value = state.module.AllocateId();
         state.module.AddFunction(spv::OpCompositeExtract, scalarType, value, texel, component);
-        const auto outside = Binary(state, spv::OpLogicalOr, boolean, Binary(state, spv::OpLogicalOr, boolean, column.second, row.second), slice.second);
         values[index] = Select(state, scalarType, outside, borderValue, value);
     }
     const auto result = state.module.AllocateId();
@@ -3618,11 +3698,11 @@ void EmitGatherOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, con
         return;
     }
     if (dimension == RdnaImageDimension::Dim3D) {
-        if (setup.dref || !HasFlag(mem, RdnaImageSampleFlagLevelZero) || HasFlag(mem, RdnaImageSampleFlagGatherHorizontal)) {
+        if (!HasFlag(mem, RdnaImageSampleFlagLevelZero) || HasFlag(mem, RdnaImageSampleFlagGatherHorizontal)) {
             ctx.Fail(access.inst, "has an unsupported 3D gather variant");
         }
         const auto sample = EmitVolumeGatherLz(ctx, access, setup);
-        ctx.Define(access.inst, ResultVector(ctx, access, UnpackImageGather(ctx, access, sample), setup.numericClass, false, true));
+        ctx.Define(access.inst, setup.dref ? VolumeComparisonResult(ctx, access, sample, true) : ResultVector(ctx, access, UnpackImageGather(ctx, access, sample), setup.numericClass, false, true));
         return;
     }
     const auto sampled = MakeSampledImage(state, mem.resource, mem.sampler);
@@ -3837,9 +3917,15 @@ std::uint32_t EmitVolumeCompare(SpirvValueEmitContext& ctx, const ImageEmitAcces
     const auto size = state.module.AllocateId();
     state.module.AddFunction(spv::OpImageQuerySizeLod, TypeU32Vector(state, 3), size, image, ConstantU32(state, 0));
     const auto offsets = setup.layout.offset != NoImageComponent ? PackedOffset(ctx, access, setup.layout) : 0u;
-    const std::uint32_t modes[3] = {field(VolumeGather::ClampXShift, 7u), field(VolumeGather::ClampYShift, 7u), field(VolumeGather::ClampZShift, 7u)};
+    std::uint32_t modes[3] = {field(VolumeGather::ClampXShift, 7u), field(VolumeGather::ClampYShift, 7u), field(VolumeGather::ClampZShift, 7u)};
     const auto linearXy = equal(field(VolumeGather::LinearXyShift, 1u), 1u);
     const std::uint32_t linear[3] = {linearXy, linearXy, equal(field(VolumeGather::LinearZShift, 1u), 1u)};
+    if (state.program.Info().images.at(access.mem.resource).volumeGather) {
+        for (std::uint32_t axis = 0; axis < 2u; axis++) {
+            const auto edge = Select(state, u32, equal(EmitAndConstant(state, modes[axis], 6u), 4u), Binary(state, spv::OpBitwiseXor, u32, modes[axis], ConstantU32(state, 6u)), modes[axis]);
+            modes[axis] = Select(state, u32, linearXy, modes[axis], edge);
+        }
+    }
     std::vector<std::pair<std::uint32_t, std::uint32_t>> texels[3];
     std::uint32_t weights[3][2] = {};
     for (std::uint32_t axis = 0; axis < 3u; axis++) {
@@ -3859,10 +3945,7 @@ std::uint32_t EmitVolumeCompare(SpirvValueEmitContext& ctx, const ImageEmitAcces
         weights[axis][1] = Select(state, f32, linear[axis], Binary(state, spv::OpFMul, f32, fraction, ConstantF32Value(state, 1.0f / 256.0f)), zero);
         weights[axis][0] = Binary(state, spv::OpFSub, f32, one, weights[axis][1]);
     }
-    auto reference = CompareReferenceF32(ctx, access, DrefValueF32(ctx, access, setup.layout));
-    reference = Select(state, f32, equal(field(VolumeGather::UnormShift, 1u), 1u), ext(f32, GLSLstd450NClamp, reference, zero, one), reference);
-    const auto borderValue = Select(state, f32, equal(field(VolumeGather::BorderShift, 3u), VolumeGather::BorderOpaqueWhite), one, zero);
-    const auto function = field(VolumeGather::FunctionShift, 7u);
+    const auto comparison = LoadVolumeComparison(ctx, access, setup, samplerState);
     auto result = zero;
     for (std::uint32_t corner = 0; corner < 8u; corner++) {
         const auto& x = texels[0][corner & 1u];
@@ -3872,15 +3955,8 @@ std::uint32_t EmitVolumeCompare(SpirvValueEmitContext& ctx, const ImageEmitAcces
         state.module.AddFunction(spv::OpCompositeConstruct, TypeI32Vector(state, 3), coord, x.first, y.first, z.first);
         const auto texel = state.module.AllocateId();
         state.module.AddFunction(spv::OpImageFetch, ImageVectorType(state, IrTextureNumericClass::Float, 4), texel, image, coord, spv::ImageOperandsLodMask, ConstantU32(state, 0u));
-        auto red = extract(f32, texel, 3u);
-        for (std::uint32_t channel = 3u; channel-- > 0u;) red = Select(state, f32, equal(RuntimeImageSwizzle(state, access.mem.resource, channel), 4u), extract(f32, texel, channel), red);
         const auto outside = Binary(state, spv::OpLogicalOr, boolean, Binary(state, spv::OpLogicalOr, boolean, x.second, y.second), z.second);
-        red = Select(state, f32, outside, borderValue, red);
-        constexpr std::array<spv::Op, 6> operations{spv::OpFOrdLessThan, spv::OpFOrdEqual, spv::OpFOrdLessThanEqual, spv::OpFOrdGreaterThan, spv::OpFUnordNotEqual, spv::OpFOrdGreaterThanEqual};
-        auto passed = Select(state, f32, equal(function, 7u), one, zero);
-        for (std::uint32_t index = 0; index < operations.size(); ++index) {
-            passed = Select(state, f32, equal(function, index + 1u), Select(state, f32, Binary(state, operations[index], boolean, reference, red), one, zero), passed);
-        }
+        const auto passed = CompareVolumeTexel(state, access, comparison, texel, outside);
         const auto weight = Binary(state, spv::OpFMul, f32, Binary(state, spv::OpFMul, f32, weights[0][corner & 1u], weights[1][(corner >> 1u) & 1u]), weights[2][corner >> 2u]);
         result = Binary(state, spv::OpFAdd, f32, result, Binary(state, spv::OpFMul, f32, passed, weight));
     }
@@ -3965,7 +4041,7 @@ void EmitSampleOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, con
     const auto& mem = access.mem;
     const auto& image = access.image;
     if (setup.dref && image.dimension == RdnaImageDimension::Dim3D) {
-        ctx.Define(access.inst, ResultVector(ctx, access, EmitVolumeCompare(ctx, access, setup), IrTextureNumericClass::Float, false, false));
+        ctx.Define(access.inst, VolumeComparisonResult(ctx, access, EmitVolumeCompare(ctx, access, setup), false));
         return;
     }
     if (!setup.dref && IsConvertedSampleTextureFormat(image.conversionFormat)) {
@@ -4559,7 +4635,7 @@ struct TableWord {
     std::uint32_t poisoned = 0;
 };
 
-TableWord LookupTableWord(SpirvEmitterState& state, const TableColumn& column, std::uint32_t offset, std::uint32_t header, bool dynamicHeader = false) {
+TableWord LookupTableWord(SpirvEmitterState& state, const TableColumn& column, std::uint32_t offset, std::uint32_t header, bool dynamicHeader = false, std::uint32_t active = 0u) {
     const auto u32 = TypeU32(state);
     const auto boolean = TypeBool(state);
     const auto field = [&](std::uint32_t index) { return dynamicHeader ? TableMapAt(state, header, index) : LoadTableMap(state, ConstantU32(state, header + index)); };
@@ -4571,6 +4647,19 @@ TableWord LookupTableWord(SpirvEmitterState& state, const TableColumn& column, s
     const auto baseHigh = field(ImageTableAbi::TableBaseHigh);
     const auto outsideCode = field(ImageTableAbi::TableOutsideCode);
     const auto tableFault = field(ImageTableAbi::TableFault);
+    if (column.laneKey) {
+        const auto isActive = Binary(state, spv::OpINotEqual, boolean, active, ConstantU32(state, 0u));
+        const auto inMap = Binary(state, spv::OpULessThan, boolean, offset, keys);
+        const auto mapped = LoadTableMap(state, Select(state, u32, inMap, Binary(state, spv::OpIAdd, u32, mapStart, offset), ConstantU32(state, 0u)));
+        const auto loaded = Binary(state, spv::OpULessThan, boolean, offset, field(ImageTableAbi::TableRecordCount));
+        const auto outside = Select(state, u32, loaded, ConstantU32(state, ImageTableAbi::PoisonCode(ImageTableAbi::OutsideSnapshotPoison)), ConstantU32(state, ImageTableAbi::NullCode));
+        TableWord word;
+        word.code = Select(state, u32, isActive, Select(state, u32, Binary(state, spv::OpINotEqual, boolean, tableFault, ConstantU32(state, 0u)), tableFault, Select(state, u32, inMap, mapped, outside)), ConstantU32(state, ImageTableAbi::NullCode));
+        word.addressLow = baseLow;
+        word.addressHigh = baseHigh;
+        word.poisoned = Binary(state, spv::OpINotEqual, boolean, Binary(state, spv::OpBitwiseAnd, u32, word.code, ConstantU32(state, ImageTableAbi::PoisonFlag)), ConstantU32(state, 0u));
+        return word;
+    }
     const auto relative = Binary(state, spv::OpISub, u32, offset, ConstantU32(state, column.addend));
     const auto record = Binary(state, spv::OpUDiv, u32, relative, ConstantU32(state, column.stride));
     const auto remainder = Binary(state, spv::OpISub, u32, relative, Binary(state, spv::OpIMul, u32, record, ConstantU32(state, column.stride)));
@@ -4676,17 +4765,22 @@ TableWord EmitTableWord(SpirvValueEmitContext& ctx, const IrValue& inst, std::ui
     if (column.dynamic) ctx.Fail(inst, "reads a descriptor whose address is known only at run time outside the bindless heap");
     const auto offset = ctx.Def(handle->Argument(0));
     const auto header = ImageTableAbi::TableHeader(table);
+    std::uint32_t active = 0u;
+    if (column.laneKey) {
+        if (handle->ArgumentCount() < 2u) ctx.Fail(inst, "has a lane image table handle without its descriptor-load predicate");
+        active = ctx.Def(handle->Argument(1));
+    }
     const auto& parent = sources.at(column.heapSource).tableColumn;
     if (!parent.has_value() && column.pointerKeyed) {
         if (!column.indirect || handle->ArgumentCount() < 3u) ctx.Fail(inst, "has a pointer-keyed image table without its pointer");
         return LookupTablePointer(state, ctx.Def(handle->Argument(1)), ctx.Def(handle->Argument(2)), header);
     }
-    if (!parent.has_value()) return LookupTableWord(state, column, offset, header);
+    if (!parent.has_value()) return LookupTableWord(state, column, offset, header, false, active);
     if (!parent->buffer || !parent->indirect || handle->ArgumentCount() < 3u) ctx.Fail(inst, "has a nested image table without its buffer pointer");
     const auto root = LookupTablePointer(state, ctx.Def(handle->Argument(1)), ctx.Def(handle->Argument(2)), header);
     const auto u32 = TypeU32(state);
     const auto childHeader = Select(state, u32, root.poisoned, ConstantU32(state, header), root.code);
-    auto word = LookupTableWord(state, column, offset, childHeader, true);
+    auto word = LookupTableWord(state, column, offset, childHeader, true, active);
     word.code = Select(state, u32, root.poisoned, root.code, word.code);
     word.addressLow = Select(state, u32, root.poisoned, root.addressLow, word.addressLow);
     word.addressHigh = Select(state, u32, root.poisoned, root.addressHigh, word.addressHigh);
@@ -4727,6 +4821,19 @@ TableAccessResult EmitTableAccess(SpirvValueEmitContext& ctx, const IrValue& ins
     const auto negate = [&](std::uint32_t value) { return Unary(state, spv::OpLogicalNot, boolean, value); };
     const auto flagged = [&](std::uint32_t value) { return Binary(state, spv::OpINotEqual, boolean, Binary(state, spv::OpBitwiseAnd, u32, value, ConstantU32(state, ImageTableAbi::PoisonFlag)), ConstantU32(state, 0u)); };
     const auto exec = ctx.Arg(inst, inst.ArgumentCount() - 1u);
+    const IrValue* handle = inst.ArgumentCount() > 0u ? inst.Argument(0)->Resolve() : nullptr;
+    std::uint32_t active = ConstantU32(state, 1u);
+    std::uint32_t observed = ConstantU32(state, 1u);
+    if (base.table != NoTable && base.source < state.program.Resources().descriptorSources.size()) {
+        const auto& source = state.program.Resources().descriptorSources[base.source];
+        if (source.tableColumn.has_value() && source.tableColumn->laneKey && handle != nullptr && handle->ArgumentCount() > 1u) {
+            active = ctx.Def(handle->Argument(1));
+            if (handle->ArgumentCount() > 2u) observed = ctx.Def(handle->Argument(2));
+        }
+    }
+    const auto activeBool = Binary(state, spv::OpINotEqual, boolean, active, ConstantU32(state, 0u));
+    const auto observedBool = Binary(state, spv::OpINotEqual, boolean, observed, ConstantU32(state, 0u));
+    const auto faultBool = both(activeBool, observedBool);
     const bool mergeFaults = state.sharesReadSites;
     const auto emitOneFault = [&](const TableWord& word, std::initializer_list<std::pair<std::uint32_t, std::uint32_t>> checks, std::uint32_t guard) {
         auto failed = ConstantBool(state, false);
@@ -4744,7 +4851,7 @@ TableAccessResult EmitTableAccess(SpirvValueEmitContext& ctx, const IrValue& ins
     if (base.table != NoTable) {
         const auto word = EmitTableWord(ctx, inst, base.source, base.table, 0u);
         const bool unsupported = base.tableOperation == TableOperation::Unsupported || state.program.Info().runtimeImageModes.at(memory.resource).empty();
-        if (!mergeFaults || unsupported) EmitTableFault(ctx, inst, word, word.code, both(exec, word.poisoned));
+        if (!mergeFaults || unsupported) EmitTableFault(ctx, inst, word, word.code, both(both(exec, faultBool), word.poisoned));
         if (unsupported) {
             if (inst.Type() != IrType::Void) ctx.Define(inst, ZeroResult(ctx, inst));
             result.unsupported = true;
@@ -4756,16 +4863,16 @@ TableAccessResult EmitTableAccess(SpirvValueEmitContext& ctx, const IrValue& ins
         const auto dword3 = TableMapAt(state, record, ImageTableAbi::ImageRecordDword3);
         const auto element = TableMapAt(state, record, ImageTableAbi::ImageRecordElement);
         const auto rejected = both(selected, flagged(flags));
-        if (!mergeFaults) EmitTableFault(ctx, inst, word, flags, both(exec, rejected));
+        if (!mergeFaults) EmitTableFault(ctx, inst, word, flags, both(both(exec, faultBool), rejected));
         const auto inBounds = Binary(state, spv::OpULessThan, boolean, element, LoadTableMap(state, ConstantU32(state, ImageTableAbi::HeaderElementCount)));
         const auto outside = both(both(selected, negate(rejected)), negate(inBounds));
-        if (!mergeFaults) EmitTableFault(ctx, inst, word, ConstantU32(state, ImageTableAbi::OutsideSnapshotPoison), both(exec, outside));
+        if (!mergeFaults) EmitTableFault(ctx, inst, word, ConstantU32(state, ImageTableAbi::OutsideSnapshotPoison), both(both(exec, faultBool), outside));
         const auto checked = both(both(selected, negate(rejected)), inBounds);
         const auto faults = LoadTableMap(state, ConstantU32(state, ImageTableAbi::HeaderElementFaults));
         const auto driverFault = LoadTableMap(state, Select(state, u32, checked, Binary(state, spv::OpIAdd, u32, faults, element), ConstantU32(state, 0u)));
         const auto driverRejected = both(checked, flagged(driverFault));
-        if (!mergeFaults) EmitTableFault(ctx, inst, word, driverFault, both(exec, driverRejected));
-        else emitOneFault(word, {{word.poisoned, word.code}, {rejected, flags}, {outside, ConstantU32(state, ImageTableAbi::OutsideSnapshotPoison)}, {driverRejected, driverFault}}, exec);
+        if (!mergeFaults) EmitTableFault(ctx, inst, word, driverFault, both(both(exec, faultBool), driverRejected));
+        else emitOneFault(word, {{word.poisoned, word.code}, {rejected, flags}, {outside, ConstantU32(state, ImageTableAbi::OutsideSnapshotPoison)}, {driverRejected, driverFault}}, both(exec, faultBool));
         result.valid = both(checked, negate(driverRejected));
         result.flags = flags;
         live = selected;
@@ -4785,24 +4892,24 @@ TableAccessResult EmitTableAccess(SpirvValueEmitContext& ctx, const IrValue& ins
     if (tableSampler) {
         const auto& sampler = state.program.Info().samplers.at(memory.sampler);
         const auto word = EmitTableWord(ctx, inst, sampler.source, sampler.table, 1u);
-        if (!mergeFaults) EmitTableFault(ctx, inst, word, word.code, both(both(exec, live), word.poisoned));
+        if (!mergeFaults) EmitTableFault(ctx, inst, word, word.code, both(both(exec, both(live, observedBool)), word.poisoned));
         const auto selected = negate(word.poisoned);
         const auto record = Select(state, u32, selected, word.code, ConstantU32(state, 0u));
         const auto flags = TableMapAt(state, record, ImageTableAbi::SamplerRecordFlags);
         const auto element = TableMapAt(state, record, ImageTableAbi::SamplerRecordElement);
         const auto rejected = both(selected, flagged(flags));
-        if (!mergeFaults) EmitTableFault(ctx, inst, word, flags, both(both(exec, live), rejected));
+        if (!mergeFaults) EmitTableFault(ctx, inst, word, flags, both(both(exec, both(live, observedBool)), rejected));
         const auto hasIntegerBorder = Binary(state, spv::OpINotEqual, boolean, Binary(state, spv::OpBitwiseAnd, u32, flags, ConstantU32(state, ImageTableAbi::SamplerHasIntegerBorderFlag)), ConstantU32(state, 0u));
         const auto entryElements = Select(state, u32, hasIntegerBorder, ConstantU32(state, ImageTableAbi::SamplerBorderEntryElements), ConstantU32(state, ImageTableAbi::SamplerEntryElements));
         const auto end = Binary(state, spv::OpIAdd, u32, element, entryElements);
         const auto inBounds = Binary(state, spv::OpULessThanEqual, boolean, end, LoadTableMap(state, ConstantU32(state, ImageTableAbi::HeaderSamplerCount)));
         const auto outside = both(both(selected, negate(rejected)), negate(inBounds));
-        if (!mergeFaults) EmitTableFault(ctx, inst, word, ConstantU32(state, ImageTableAbi::OutsideSnapshotPoison), both(both(exec, live), outside));
+        if (!mergeFaults) EmitTableFault(ctx, inst, word, ConstantU32(state, ImageTableAbi::OutsideSnapshotPoison), both(both(exec, both(live, observedBool)), outside));
         const auto checked = both(both(selected, negate(rejected)), inBounds);
         const auto driverFault = LoadTableMap(state, Select(state, u32, checked, Binary(state, spv::OpIAdd, u32, LoadTableMap(state, ConstantU32(state, ImageTableAbi::HeaderSamplerFaults)), element), ConstantU32(state, 0u)));
         const auto driverRejected = both(checked, flagged(driverFault));
-        if (!mergeFaults) EmitTableFault(ctx, inst, word, driverFault, both(both(exec, live), driverRejected));
-        else emitOneFault(word, {{word.poisoned, word.code}, {rejected, flags}, {outside, ConstantU32(state, ImageTableAbi::OutsideSnapshotPoison)}, {driverRejected, driverFault}}, both(exec, live));
+        if (!mergeFaults) EmitTableFault(ctx, inst, word, driverFault, both(both(exec, both(live, observedBool)), driverRejected));
+        else emitOneFault(word, {{word.poisoned, word.code}, {rejected, flags}, {outside, ConstantU32(state, ImageTableAbi::OutsideSnapshotPoison)}, {driverRejected, driverFault}}, both(exec, both(live, observedBool)));
         result.valid = both(result.valid, both(checked, negate(driverRejected)));
         state.tableAccess.samplerElement = element;
         state.tableAccess.samplerHasIntegerBorder = hasIntegerBorder;

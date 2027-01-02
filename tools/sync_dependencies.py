@@ -204,12 +204,26 @@ def dot(result):
     lines = ["digraph dependencies {"]
     graph = result.get("synchronization", {})
     path = set(graph.get("critical_path", []))
+    cycle_waits = {
+        (row["thread"], row["owner"]): cycle["simultaneous_ms"]
+        for cycle in result.get("cycles", [])
+        for row in cycle["waits"]
+    }
     for i, operation in enumerate(graph.get("operations", [])):
         label = json.dumps(operation["lane"] + " " + operation["name"], ensure_ascii=False)
         colour = "red" if i in path else "black"
         lines.append(f"  op{i} [label={label},color={colour}];")
     for edge in graph.get("links", []):
         lines.append(f'  op{edge["source"]} -> op{edge["target"]} [label={json.dumps(edge["token"], ensure_ascii=False)}];')
+    external_nodes = {}
+    for edge in graph.get("external", []):
+        token = edge["token"]
+        if token not in external_nodes:
+            node = f"ext{len(external_nodes)}"
+            external_nodes[token] = node
+            label = json.dumps("external " + token, ensure_ascii=False)
+            lines.append(f"  {node} [label={label},shape=box,style=dashed];")
+        lines.append(f'  {external_nodes[token]} -> op{edge["waiter"]} [style=dashed];')
     for i, batch in enumerate(result["batches"]):
         label = "GPU batch " + str(batch["batch"]) + " at " + str(batch["start_us"]) + " us"
         lines.append(f'  b{i} [label={json.dumps(label, ensure_ascii=False)}];')
@@ -220,10 +234,17 @@ def dot(result):
         if row["kind"] == "recursive" and row["thread"] == row["owner"]:
             continue
         if row["owner"] is not None and row["kind"] != "sleep":
-            label = json.dumps(row["kind"] + " " + row["resource"], ensure_ascii=False)
+            cycle_ms = cycle_waits.get((row["thread"], row["owner"]))
+            text = row["kind"] + " " + row["resource"]
+            if cycle_ms is not None:
+                text += f" (cycle min {cycle_ms:g} ms)"
+            label = json.dumps(text, ensure_ascii=False)
             a, b = (json.dumps("tid " + row[k], ensure_ascii=False) for k in ("thread", "owner"))
             style = "solid" if not row["timed"] and row["kind"] in ("mutex", "recursive", "rwlock", "join") else "dashed"
-            lines.append(f"  {a} -> {b} [label={label},style={style}];")
+            attributes = f"label={label},style={style}"
+            if cycle_ms is not None:
+                attributes += ",color=red,penwidth=2"
+            lines.append(f"  {a} -> {b} [{attributes}];")
     return "\n".join(lines + ["}"])
 
 

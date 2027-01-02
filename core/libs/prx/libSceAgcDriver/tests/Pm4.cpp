@@ -1,9 +1,12 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libSceAgc/Acb/include/Memory.hpp"
+#include "prx/libSceAgc/Acb/include/Sync.hpp"
 #include "prx/libSceAgc/Cb/include/Registers.hpp"
+#include "prx/libSceAgc/Cb/include/Sync.hpp"
 #include "prx/libSceAgc/DcbDraw/include/DrawIndexed.hpp"
 #include "prx/libSceAgc/DcbDraw/include/DrawNonIndexed.hpp"
 #include "prx/libSceAgc/DcbFlow/include/Memory.hpp"
+#include "prx/libSceAgc/DcbFlow/include/Sync.hpp"
 #include "prx/libSceAgc/Patch/include/Nop.hpp"
 #include "prx/libSceAgc/Patch/include/Rewind.hpp"
 #include "prx/libSceAgc/Predication/include/Predication.hpp"
@@ -30,6 +33,7 @@
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -260,12 +264,45 @@ void testNopPad() {
         CommandBuffer buffer{};
         buffer.bottom = buffer.cursor_up = words.data();
         buffer.top = buffer.cursor_down = words.data() + words.size();
-        sceAgcSetPacketPredication(sceAgcSetNop(&buffer, count), 1);
+        sceAgcSetPacketPredication(sceAgcCbNop_nid_postfix(&buffer, count), 1);
         const std::vector<std::uint32_t> packet(words.data(), buffer.cursor_up);
         check((packet[0] & 1u) != 0 && AgcDriver::Pm4::PacketWords(packet[0]) == count, "a predicated NOP has another size than its builder wrote");
         for (const auto queue : {0u, 0x20u}) AgcDriver::Pm4::Validate(packet, queue);
         AgcDriver::QueueState state;
         execute(state, packet);
+    }
+    {
+        alignas(4) std::uint32_t condition = 0;
+        std::array<std::uint32_t, 8> words{};
+        CommandBuffer buffer{};
+        buffer.bottom = buffer.cursor_up = words.data();
+        buffer.top = buffer.cursor_down = words.data() + words.size();
+        auto* emptyCondExec = sceAgcDcbCondExec(&buffer, &condition, 0);
+        const std::array<std::uint32_t, 4> condPayload{emptyCondExec[1], emptyCondExec[2], emptyCondExec[3], emptyCondExec[4]};
+        check(sceAgcSetNop(emptyCondExec) == 0 && emptyCondExec[0] == 0xc0031000u && buffer.cursor_up == words.data() + 5,
+            "an empty COND_EXEC was not turned into a five-dword NOP in place");
+        check(emptyCondExec[1] == 0u && std::equal(condPayload.begin() + 1, condPayload.end(), emptyCondExec + 2),
+            "the patched NOP has unexpected payload words");
+        const std::vector<std::uint32_t> packet(words.data(), buffer.cursor_up);
+        for (const auto queue : {0u, 0x20u}) AgcDriver::Pm4::Validate(packet, queue);
+        AgcDriver::QueueState state;
+        execute(state, packet);
+    }
+    for (const auto emitCondExec : {sceAgcDcbCondExec, sceAgcAcbCondExec}) {
+        for (const auto address : {std::uintptr_t{0x1068740000ull}, std::uintptr_t{0x1068750000ull}, std::uintptr_t{0x106875fffcull}, std::uintptr_t{0x1068760000ull}}) {
+            std::array<std::uint32_t, 5> words{};
+            CommandBuffer buffer{};
+            buffer.bottom = buffer.cursor_up = words.data();
+            buffer.top = buffer.cursor_down = words.data() + words.size();
+            const auto* condition = reinterpret_cast<const volatile std::uint32_t*>(address);
+            auto* pkt = emitCondExec(&buffer, condition, 0);
+            check(pkt == words.data() && pkt[1] == static_cast<std::uint32_t>(address), "COND_EXEC encoded an unexpected address");
+            check(sceAgcSetNop(pkt) == 0 && pkt[0] == 0xc0031000u && pkt[1] == 0u, "the patched NOP has an unexpected header or marker word");
+            AgcDriver::Pm4::Validate({pkt, 5}, 0);
+            AgcDriver::Pm4::Validate({pkt, 5}, 0x20);
+            AgcDriver::QueueState queue;
+            AgcDriver::Pm4::Execute({pkt, 5}, queue);
+        }
     }
     AgcDriver::Pm4::Validate(makePacket(0x10, {0}), 0);
     std::vector<std::uint32_t> largest(0x4000, 0);
@@ -384,8 +421,13 @@ void testValidationMessages() {
         }
     }
     check(validationMessage(makePacket(0x10, {0}), 0).empty() && validationMessage(makePacket(0x10, {0x1234, 5, 6}), 0x20).empty(), "a plain NOP was rejected");
-    check(validationMessage(makePacket(0x10, {0x68750000u}), 0) == "typed user-data and legacy flip markers are not implemented", "the typed user-data NOP message changed");
-    check(validationMessage(makePacket(0x10, {0x687500ffu, 1}), 0x20) == "typed user-data and legacy flip markers are not implemented", "the typed user-data NOP message changed on a compute queue");
+    for (const auto queue : {0u, 0x20u}) {
+        for (const auto payload : {0x68750000u, 0x687500ffu, 0x68755220u, 0x6875ffffu}) check(validationMessage(makePacket(0x10, {payload, 1}), queue).empty(), "a NOP whose payload starts with the typed user-data tag was rejected");
+        std::vector<std::uint32_t> padding(64, 0x68755220u);
+        padding[0] = 0xc03e1000u;
+        check(validationMessage(padding, queue).empty(), "a 64-dword NOP whose payload starts with the typed user-data tag was rejected");
+        for (const auto flip : {0x68750777u, 0x68750778u}) check(validationMessage(makePacket(0x10, {flip}), queue) == "legacy flip markers are not implemented", "the legacy flip marker message changed");
+    }
     check(validationMessage(makePacket(0x10, {0x68740000u}), 0).empty(), "a NOP close to the typed user-data tag was rejected");
     check(validationMessage(makePacket(0x10, {0}, 3), 0) == "unsupported NOP header flags", "the NOP header flags message changed");
     check(validationMessage(makePacket(0x10, {0, 0, 0, 0, 0}, 0x5d), 0) == "unsupported NOP header flags", "a predicated flip was accepted as a NOP");
@@ -2131,12 +2173,23 @@ void testGcnReleaseMemSystemCounter() {
     check(stores.size() == 1 && stores[0].value == AgcDriver::Pm4::PacketStore::Value::RunTime && stores[0].bytes == 8, "a GCN DATA_SEL 4 RELEASE_MEM did not decode as an 8-byte run-time store");
 }
 
+void testNopWithUnwrittenPayload() {
+    alignas(8) static std::uint32_t target = 0;
+    for (const auto queue : {0u, 0x20u}) {
+        target = 0;
+        auto words = joinPackets({makePacket(0x10, {0x68755220u, 0x64202c65u}), writeWord(target, 1), makePacket(0x10, {0x6875ffffu})});
+        submitWords(words, queue);
+        AgcDriverWaitIdle_nid_postfix();
+        check(std::atomic_ref<std::uint32_t>(target).load() == 1, "a submission did not run past a NOP that holds text in its payload");
+    }
+}
+
 void testGcnCalledBufferPacketForms() {
     alignas(8) static std::uint32_t target = 0;
     const auto marker = [](std::uint32_t value) { return makePacket(0x10, {value, 0, 0, 0, 0}); };
     const auto release = [](std::uint32_t flags, std::uint32_t event = 0x0000062fu, std::uint32_t interrupt = 3u) { return makePacket(0x49, {event, (1u << 29u) | (interrupt << 24u), low(&target), high(&target), 0x150, 0}, flags); };
     const auto acquire = [](std::uint32_t control) { return makePacket(0x58, {control, 0, 0, 0, 0, 10}); };
-    expectFailure([&] { AgcDriver::Pm4::Validate(marker(0x68754000u), 0x20); }, "typed user-data and legacy flip markers are not implemented");
+    AgcDriver::Pm4::Validate(marker(0x68754000u), 0x20);
     expectFailure([&] { AgcDriver::Pm4::Validate(release(0), 0x20); }, "invalid packet size");
     expectFailure([&] { AgcDriver::Pm4::Validate(makePacket(0x49, {0x0000062f, 1u << 29u, low(&target), high(&target), 1, 0, 0}, 2u), 0x20); }, "PM4 header flags 0x2 are not implemented");
     expectFailure([&] { AgcDriver::Pm4::Validate(acquire(0x00c58000u), 0x20); }, "unsupported ACQUIRE_MEM control flags");
@@ -2793,8 +2846,8 @@ void testRejectionReportUsesTheSubmissionQueue() {
     std::string report;
     {
         CapturedStderr capture;
-        auto words = joinPackets({conditional(condition, 5, 3u << 25u), writeWord(written, 1), makePacket(0x10, {0x68750000u}), makePacket(0x12, {0})});
-        expectFailure([&] { submitWords(words, 0x20); }, "typed user-data and legacy flip markers are not implemented");
+        auto words = joinPackets({conditional(condition, 5, 3u << 25u), writeWord(written, 1), makePacket(0x10, {0x68750777u}), makePacket(0x12, {0})});
+        expectFailure([&] { submitWords(words, 0x20); }, "legacy flip markers are not implemented");
         AgcDriverWaitIdle_nid_postfix();
         report = capture.Text();
     }
@@ -4401,6 +4454,7 @@ int main(int argc, char** argv) {
         testEventWrite();
         testReleaseMemDataSelects();
         testGcnReleaseMemSystemCounter();
+        testNopWithUnwrittenPayload();
         testGcnCalledBufferPacketForms();
         testGcnIndirectDrawLocations();
         testGcnReachedBufferLowering();
