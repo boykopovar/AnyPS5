@@ -579,16 +579,41 @@ static bool SameContacts(const PadInputState& left, const PadInputState& right) 
         left.touch[0].active == right.touch[0].active && left.touch[1].active == right.touch[1].active && left.intercepted == right.intercepted;
 }
 
+static bool IsDragEndpoint(const PadSlot& slot, std::size_t index, bool sameAsRead) {
+    const auto& queue = slot.queue;
+    const auto& touch = queue[index].input.touch;
+    for (std::size_t finger = 0; finger < touch.size(); ++finger) {
+        if (!touch[finger].active) continue;
+        if (sameAsRead) {
+            if (!queue[index + 1].input.touch[finger].active && touch[finger] != slot.queueBase.touch[finger]) return true;
+            continue;
+        }
+        const bool wasActive = index == 0 ? slot.queueBaseRead && slot.queueBase.touch[finger].active
+                                          : queue[index - 1].input.touch[finger].active;
+        if (wasActive) continue;
+        auto lift = index + 1;
+        while (lift < queue.size() && queue[lift].input.touch[finger].active) ++lift;
+        if (lift < queue.size() && touch[finger] != queue[lift - 1].input.touch[finger]) return true;
+    }
+    return false;
+}
+
 static void MarkPassedSamples(PadSlot& slot, const std::vector<std::pair<std::uint64_t, Pad::InputCommandFile::Input>>& changes, std::size_t wanted) {
     auto& queue = slot.queue;
     std::size_t waiting = static_cast<std::size_t>(std::ranges::count(queue, false, &QueuedInput::passed)) + changes.size();
     std::size_t change = 0;
+    std::size_t retained = 0;
     bool known = slot.queueBaseRead;
     for (std::size_t index = 0; index + 1 < queue.size() && waiting > wanted; ++index) {
         while (change < changes.size() && changes[change].first < queue[index].timestamp) ++change;
+        if (retained + change >= wanted) break;
         known = known && SameContacts(slot.queueBase, queue[index].input);
         const bool followed = change == changes.size() || changes[change].first >= queue[index + 1].timestamp;
-        if (queue[index].passed || !followed || (!known && !SameContacts(queue[index].input, queue[index + 1].input))) continue;
+        if (queue[index].passed) continue;
+        if (!followed || (!known && !SameContacts(queue[index].input, queue[index + 1].input)) || IsDragEndpoint(slot, index, known)) {
+            ++retained;
+            continue;
+        }
         queue[index].passed = true;
         --waiting;
     }
