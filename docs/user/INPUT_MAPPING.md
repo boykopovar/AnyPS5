@@ -173,6 +173,26 @@ RightStickDeadzone = 8
 MouseSensitivity = 2.5
 ```
 
+## On-screen keyboard
+
+When a text entry dialog opens, release any held buttons and center the left stick. Use the D-pad or left stick to highlight a key and press Cross to type it. You can also type directly on the computer keyboard.
+
+During play, the [default bindings](#default-bindings) map Return to Cross and Escape to Options. In a text entry dialog (`sceImeDialogInit`), Return accepts the text and Escape cancels the dialog. In a multiline field opened with `sceImeOpen`, Return inserts a line break. Use R2 to submit the text.
+
+| Controller | Action |
+|---|---|
+| Triangle | Insert a space |
+| Square | Backspace |
+| L1 or R1 | Move the text cursor left or right |
+| L1 + Square | Clear the entire field |
+| L2 | Cycle through Shift, Caps Lock and lowercase on the letter layouts |
+| L3 | Switch between plain and accented letters |
+| L2 + Triangle | Switch between letters and symbols |
+| R2 or the on-screen Done key | Submit |
+| Circle | Cancel |
+
+While an input method is composing text, the first press of Return, Escape, R2 or Circle discards the composition. Press the key or button again for its usual action.
+
 ## Controller timelines
 
 Set `APS5_PAD_INPUT_FILE` as described in [Controller input for test runs](USAGE.md#controller-input-for-test-runs), then queue an entire button sequence after the application begins reading its controller. Save a JSON file such as `menu.json`:
