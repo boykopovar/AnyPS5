@@ -875,7 +875,7 @@ void* APS5_VABI NCONF_new_nid_no_patch(const void* method) {
     return new ConfData();
 }
 
-int APS5_VABI NCONF_load_nid_no_patch(void* conf, const char* file, long* eline) {
+int APS5_VABI NCONF_load_nid_no_patch(void* conf, const char* file, std::int64_t* eline) {
     auto* data = static_cast<ConfData*>(conf);
     if (!data || !file) return 0;
     FileStream* stream = fopen_nid_postfix(file, "rb");
@@ -891,7 +891,10 @@ int APS5_VABI NCONF_load_nid_no_patch(void* conf, const char* file, long* eline)
     char buffer[512];
     while (char* received = fgets_nid_postfix(buffer, sizeof(buffer), stream)) content.append(received);
     fclose_nid_postfix(stream);
-    const bool parsed = Parse(content, *data, eline);
+    long localLine = 0;
+    const bool parsed = Parse(content, *data, eline ? &localLine : nullptr);
+    const std::int64_t guestLine = localLine;
+    if (!parsed && eline && !GuestCopyOut_nid_no_patch(eline, &guestLine, sizeof(guestLine))) GuestFault_nid_no_patch(__func__);
     return parsed ? 1 : 0;
 }
 
@@ -954,7 +957,7 @@ int APS5_VABI LibreSslConfModulesLoadFile_nid_no_patch(
             if (!nconf) {
                 LibreSslPutError_nid_no_patch(ConfLibrary, UnnamedFunction, MallocFailure, __FILE__, __LINE__);
             } else {
-                long eline = 0;
+                std::int64_t eline = 0;
                 if (NCONF_load_nid_no_patch(nconf, path, &eline) <= 0) {
                     if ((flags & IgnoreMissingFile) != 0 && Reason(LibreSslPeekLastError_nid_no_patch()) == ConfNoSuchFile) {
                         ERR_clear_error_nid_postfix();

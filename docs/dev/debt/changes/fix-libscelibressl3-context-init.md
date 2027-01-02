@@ -1,0 +1,6 @@
+# libSceLibreSsl3
+
+## add Functional
+
+- [EVP_CIPHER_CTX_init](../../../core/libs/prx/libSceLibreSsl3/src/ContextInit.cpp) (libSceLibreSsl3) - not checked on a console. As in LibreSSL 4.0.0 [`evp_cipher.c`](https://github.com/libressl/openbsd/blob/ce488b78e0bd994780569df718596b9776ff681a/src/lib/libcrypto/evp/evp_cipher.c#L639-L673), it is `EVP_CIPHER_CTX_cleanup`: it runs the cipher's cleanup and ignores its result, wipes and frees the cipher data, clears the context and returns 1, also for a null context. As in libSceLibreSsl's cleanup, an engine (4.0.0 has no engine field) and cipher data with a negative size throw. Closes when: compared with the console.
+- [EVP_MD_CTX_init](../../../core/libs/prx/libSceLibreSsl3/src/EvpDigest.cpp) (libSceLibreSsl3) - not checked on a console. As in LibreSSL 4.0.0 [`evp_digest.c`](https://github.com/libressl/openbsd/blob/ce488b78e0bd994780569df718596b9776ff681a/src/lib/libcrypto/evp/evp_digest.c#L265-L304), it is `EVP_MD_CTX_cleanup`: it returns 1, and releases the state of a used context as `EVP_MD_CTX_free` does without freeing the context. An owned key context is freed and one flagged `KEEP_PKEY_CTX` is kept. An engine or a key context of another method throws, as in `EVP_MD_CTX_free`. Closes when: compared with the console.

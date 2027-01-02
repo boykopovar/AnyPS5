@@ -278,7 +278,12 @@ inline void CopyModes(const WebRtcScalabilityModeVector& source, WebRtcScalabili
     const std::uint64_t count = ModeCount(source);
     const std::uint64_t capacity = std::max<std::uint64_t>(2 * WebRtcScalabilityModeCount, count);
     auto* data = static_cast<std::uint8_t*>(GuestStringStorage::Allocate(capacity));
-    std::memcpy(data, source.allocated.data, count);
+    try {
+        CopyInChecked(data, source.allocated.data, count, "SdpFormatStorage copy modes requires readable modes");
+    } catch (...) {
+        GuestStringStorage::Deallocate(data, capacity);
+        throw;
+    }
     destination.allocated.data = data;
     destination.allocated.capacity = capacity;
     destination.sizeAndIsAllocated = source.sizeAndIsAllocated;

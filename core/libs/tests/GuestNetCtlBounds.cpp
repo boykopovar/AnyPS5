@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <source_location>
+#include <stdexcept>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -39,6 +40,17 @@ void Require(bool condition, std::source_location location = std::source_locatio
         std::fprintf(stderr, "NetCtl bounds check failed at line %u\n", location.line());
         std::abort();
     }
+}
+
+template <typename Fn>
+bool Faults(Fn&& fn) {
+    try {
+        fn();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strstr(message, "sceNetCtlGetNatInfo") != nullptr && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
 }
 
 bool OkOrDisconnected(int rc) {
@@ -252,7 +264,7 @@ void CheckGetIfStatBounds(const GuardSpan& span, const ReadOnlyPage& ro) {
 void CheckGetNatInfoBounds(const GuardSpan& span) {
     NetCtlSetStunServers_nid_no_patch(nullptr, 0, 1);
 
-    Require(sceNetCtlGetNatInfo(span.Straddle<NetCtlNatInfo>(sizeof(std::uint32_t), 1)) == kErrInvalidAddr);
+    Require(Faults([&] { sceNetCtlGetNatInfo(span.Straddle<NetCtlNatInfo>(sizeof(std::uint32_t), 1)); }));
 
     auto* badSize = reinterpret_cast<NetCtlNatInfo*>(span.base + span.pageSize - sizeof(std::uint32_t));
     std::uint32_t wrongSize = 0;

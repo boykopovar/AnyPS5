@@ -25,6 +25,7 @@ ENTRY_FIELDS = {"titleId", "contentVersion", "patch", "targets", "id", "name", "
 CATEGORIES = {"compatibility", "fps", "graphics", "memory", "other"}
 TEST_STAGES = {"verification", "conversion", "launch", "gameplay"}
 TEST_RESULTS = {"passed", "failed", "partial"}
+TIMEOUT_OUTPUT_LIMIT = 4096
 
 
 def relative_path(name):
@@ -76,6 +77,20 @@ def command_line(arguments):
     return subprocess.list2cmdline(arguments) if os.name == "nt" else shlex.join(arguments)
 
 
+def timeout_output_tail(value):
+    if isinstance(value, bytes):
+        text = value.decode("utf-8", errors="replace")
+    elif isinstance(value, str):
+        text = value
+    else:
+        text = ""
+    truncated = len(text) > TIMEOUT_OUTPUT_LIMIT
+    if truncated:
+        marker = "[earlier output truncated]\n"
+        text = marker + text[-(TIMEOUT_OUTPUT_LIMIT - len(marker)):]
+    return text, truncated
+
+
 def conversion_arguments(args, patch):
     options = ["--patches", str(patch)]
     if args.skip_sce_module:
@@ -119,16 +134,26 @@ def read_catalog(directory, object_pairs_hook=None, *, strict_numbers=False):
 
 
 def load_catalog(directory, title, version):
+    entries, _ = load_catalog_with_versions(directory, title, version)
+    return entries
+
+
+def load_catalog_with_versions(directory, title, version):
     entries = []
+    versions = set()
     try:
         found = read_catalog(directory, object_pairs_hook=unique_json_keys, strict_numbers=True)
     except (ValueError, RecursionError) as error:
         raise ValueError(f"{Path(directory) / 'index.json'}: {error}") from error
     for number, entry in enumerate(found, 1):
-        if not isinstance(entry, dict) or (entry.get("titleId"), entry.get("contentVersion")) != (title, version):
+        if not isinstance(entry, dict) or entry.get("titleId") != title:
             continue
-        entries.append((number, entry))
-    return entries
+        content_version = entry.get("contentVersion")
+        if isinstance(content_version, str) and content_version:
+            versions.add(content_version)
+        if content_version == version:
+            entries.append((number, entry))
+    return entries, sorted(versions)
 
 
 def single_line(value, field):
@@ -149,6 +174,10 @@ def validate_metadata(entry):
     if "source" in metadata:
         source = single_line(metadata["source"], "source")
         url = urlsplit(source)
+        try:
+            url.port
+        except ValueError as error:
+            raise ValueError("source must be an HTTPS URL") from error
         if url.scheme != "https" or not url.hostname or any(character.isspace() for character in source):
             raise ValueError("source must be an HTTPS URL")
     if "revision" in metadata and (type(metadata["revision"]) is not int or metadata["revision"] <= 0):
@@ -159,28 +188,45 @@ def validate_metadata(entry):
             raise ValueError("contributors must be a nonempty array")
         for contributor in contributors:
             single_line(contributor, "contributor")
-        if len({contributor.casefold() for contributor in contributors}) != len(contributors):
+        if len({contributor.strip().casefold() for contributor in contributors}) != len(contributors):
             raise ValueError("duplicate contributor")
     if "tested" in metadata:
         records = metadata["tested"]
         if not isinstance(records, list) or not records:
             raise ValueError("tested must be a nonempty array")
-        for record in records:
-            if not isinstance(record, dict) or not {"stage", "result", "evidence"} <= set(record) or set(record) - {"stage", "result", "evidence", "environment", "date"}:
-                raise ValueError("invalid tested record fields")
-            if not isinstance(record["stage"], str) or record["stage"] not in TEST_STAGES or not isinstance(record["result"], str) or record["result"] not in TEST_RESULTS:
-                raise ValueError("invalid tested stage or result")
-            single_line(record["evidence"], "tested evidence")
+        for index, record in enumerate(records):
+            prefix = f"tested[{index}]"
+            if not isinstance(record, dict):
+                raise ValueError(f"{prefix}: invalid tested record fields (expected an object)")
+            missing = {"stage", "result", "evidence"} - set(record)
+            extra = set(record) - {"stage", "result", "evidence", "environment", "date"}
+            if missing:
+                field = sorted(missing)[0]
+                raise ValueError(f"{prefix}.{field}: invalid tested record fields (required field missing)")
+            if extra:
+                field = sorted(extra)[0]
+                raise ValueError(f"{prefix}.{field}: invalid tested record fields (unknown field)")
+            if not isinstance(record["stage"], str) or record["stage"] not in TEST_STAGES:
+                raise ValueError(f"{prefix}.stage: invalid tested stage or result")
+            if not isinstance(record["result"], str) or record["result"] not in TEST_RESULTS:
+                raise ValueError(f"{prefix}.result: invalid tested stage or result")
+            try:
+                single_line(record["evidence"], "tested evidence")
+            except ValueError as error:
+                raise ValueError(f"{prefix}.evidence: {error}") from error
             if "environment" in record:
-                single_line(record["environment"], "tested environment")
+                try:
+                    single_line(record["environment"], "tested environment")
+                except ValueError as error:
+                    raise ValueError(f"{prefix}.environment: {error}") from error
             if "date" in record:
                 value = record["date"]
                 if not isinstance(value, str) or not TEST_DATE.fullmatch(value):
-                    raise ValueError("tested date must be YYYY-MM-DD")
+                    raise ValueError(f"{prefix}.date: tested date must be YYYY-MM-DD")
                 try:
                     date.fromisoformat(value)
                 except ValueError as error:
-                    raise ValueError("tested date must be a valid calendar date") from error
+                    raise ValueError(f"{prefix}.date: tested date must be a valid calendar date") from error
     return metadata
 
 
@@ -254,6 +300,25 @@ def validate_entry(directory, entry):
     if type(parsed.get("format")) is not int or parsed["format"] != 1:
         raise ValueError("patch file must have format 1")
     return patch, {name: digest.lower() for name, digest in targets.items()}, metadata
+
+
+def filter_duplicate_verified_ids(matches, records_by_number, emit):
+    id_counts = Counter(catalog_metadata["id"] for _, _, _, _, catalog_metadata in matches
+                        if "id" in catalog_metadata)
+    if not any(count > 1 for count in id_counts.values()):
+        return matches
+    unique = []
+    for match in matches:
+        number, entry, patch, targets, catalog_metadata = match
+        identifier = catalog_metadata.get("id")
+        if identifier is not None and id_counts[identifier] > 1:
+            record = records_by_number[number]
+            record.pop("conversion_options", None)
+            record.update(status="rejected", reason=f"duplicate verified id {identifier!r}")
+            emit(f"Catalog entry {number} ({entry['patch']!r}): rejected: duplicate verified id {identifier!r}")
+        else:
+            unique.append(match)
+    return unique
 
 
 def resolve_path(path):
@@ -330,6 +395,10 @@ def main(argv=None):
             raise ValueError("input and relinker must be files: " + ", ".join(invalid))
         if args.skip_sce_module and args.sce_module_path:
             raise ValueError("--skip-sce-module conflicts with --sce-module-path")
+        if args.skip_sce_module and args.module_dir:
+            raise ValueError("--skip-sce-module conflicts with --module-dir")
+        if args.skip_sce_module and args.executable:
+            raise ValueError("--skip-sce-module conflicts with --executable")
         if args.timeout_seconds <= 0:
             raise ValueError("timeout-seconds must be positive")
         if args.timeout_seconds > threading.TIMEOUT_MAX:
@@ -342,14 +411,20 @@ def main(argv=None):
         catalog = resolve_path(args.catalog)
         matches = []
         hash_cache = {}
-        entries = load_catalog(catalog, title, version)
+        entries, available_versions = load_catalog_with_versions(catalog, title, version)
         if not entries:
             emit(f"{prefix}: no catalog entry for {title} {version}.")
+            if not args.json and available_versions:
+                shown = available_versions[:10]
+                suffix = f" (+{len(available_versions) - len(shown)} more)" if len(available_versions) > len(shown) else ""
+                emit(f"Available content versions for {title} (unverified): {', '.join(shown)}{suffix}")
             return finish(1, "no_match")
         relinker_errors = False
+        records_by_number = {}
         for number, entry in entries:
             record = {"number": number, "patch": entry.get("patch"), "status": "rejected"}
             report["entries"].append(record)
+            records_by_number[number] = record
             label = f"Catalog entry {number} ({entry.get('patch')!r})"
             try:
                 patch, targets, catalog_metadata = validate_entry(catalog, entry)
@@ -383,8 +458,17 @@ def main(argv=None):
             try:
                 result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace",
                                         timeout=args.timeout_seconds)
-            except subprocess.TimeoutExpired:
+            except subprocess.TimeoutExpired as error:
                 record["reason"] = "verification_timeout"
+                stdout_tail, stdout_truncated = timeout_output_tail(error.stdout)
+                stderr_tail, stderr_truncated = timeout_output_tail(error.stderr)
+                record["verification"] = {
+                    "timeout_seconds": args.timeout_seconds,
+                    "stdout_tail": stdout_tail,
+                    "stdout_truncated": stdout_truncated,
+                    "stderr_tail": stderr_tail,
+                    "stderr_truncated": stderr_truncated,
+                }
                 emit(f"{label}: rejected: relinker verification exceeded {args.timeout_seconds} seconds")
                 continue
             summary = VERIFY_SUMMARY.search(result.stdout)
@@ -412,20 +496,7 @@ def main(argv=None):
             record.update(status="verified", targets=targets, metadata=catalog_metadata,
                           conversion_options=conversion_arguments(args, patch))
             matches.append((number, entry, patch, targets, catalog_metadata))
-        id_counts = Counter(catalog_metadata["id"] for _, _, _, _, catalog_metadata in matches if "id" in catalog_metadata)
-        if any(count > 1 for count in id_counts.values()):
-            unique = []
-            for match in matches:
-                number, entry, patch, targets, catalog_metadata = match
-                identifier = catalog_metadata.get("id")
-                if identifier is not None and id_counts[identifier] > 1:
-                    record = next(record for record in report["entries"] if record["number"] == number)
-                    record.pop("conversion_options", None)
-                    record.update(status="rejected", reason=f"duplicate verified id {identifier!r}")
-                    emit(f"Catalog entry {number} ({entry['patch']!r}): rejected: duplicate verified id {identifier!r}")
-                else:
-                    unique.append(match)
-            matches = unique
+        matches = filter_duplicate_verified_ids(matches, records_by_number, emit)
         if args.list_verified and matches:
             emit(f"Verified catalog entries: {len(matches)}")
             emit("Choose one patch file; listed entries are not combined.")

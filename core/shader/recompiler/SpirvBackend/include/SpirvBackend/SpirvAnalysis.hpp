@@ -22,6 +22,7 @@ struct SpirvRequirements {
     bool imageGatherExtended = false;
     bool functionLds = false;
     bool ldsLock = false;
+    bool orderedAppend = false;
     bool ldsBufferInt64Atomics = false;
     bool ldsSharedInt64Atomics = false;
     std::uint32_t functionLdsDwords = 0;
@@ -43,6 +44,7 @@ struct SpirvRequirements {
     bool narrowImageAtomicLocks = false;
     bool sharedInt64Atomics = false;
     bool orderedLdsLanes = false;
+    bool orderedWriteExchange = false;
     bool float64 = false;
     bool float64NeedsDevice = false;
     bool float64Rounded = false;

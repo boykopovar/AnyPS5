@@ -19,11 +19,13 @@ one settles, and how to cite it.
 
 When sources disagree, say so in the pull request and in the debt entry.
 
-[prosper](https://github.com/mattias800/prosper)'s console oracle has published such measurements for libSceRtc, libc, libSceHttp, libSceNet, libSceUserService, libkernel and libSceAgc's packet builders. `python3 tools/library-oracle/library_oracle.py` replays them against the built modules, after `cmake --build build --target library_oracle_replay libs`, which builds the replay executable and the unpatched modules it loads from `build/core/libs/libs/unpatched`: it downloads the measurements from a pinned commit, checks their digest and fails on a result that is not in [known.tsv](../../tools/library-oracle/known.tsv). A listed difference covers only the values in its last column, where `*` stands for any value, so another wrong result of the same call still fails. A pull request that fixes a listed case removes its line, and one that adds or changes a difference explains it there; `--write-known` fills in the values.
+[prosper](https://github.com/mattias800/prosper)'s console oracle has published such measurements for libSceRtc, libc, libSceHttp, libSceNet, libSceUserService, libkernel and libSceAgc's packet builders. `python3 tools/library-oracle/library_oracle.py` replays them against the built modules, after `cmake --build build --target library_oracle_replay libs`, which builds the replay executable and the unpatched modules it loads from `build/core/libs/libs/unpatched`: it downloads the measurements from a pinned commit, checks their digest and fails on a result that is not in [known.tsv](../../tools/library-oracle/known.tsv). A listed difference covers only the values in its last column, where `*` stands for any value, so another wrong result of the same call still fails. A pull request that fixes a listed case removes its line, and one that adds or changes a difference explains it there; `--write-known` fills in the values. The `agcbuild` measurements pass at most six arguments; [agcargs.golden.tsv](../../tools/library-oracle/agcargs.golden.tsv) (family `agcargs`, not downloaded) holds console calls of packet builders with all of their arguments set, and [agccmd.golden.tsv](../../tools/library-oracle/agccmd.golden.tsv) (family `agccmd`, likewise) calls of further builders.
+
+A row in a `golden.tsv` file can end with `errno=N`, the `errno` the console had after the call: the replay sets `errno` to 0 before the call and reports a different value. Use it only when the probe cleared `errno` right before the call. The flag `setup` in the `expect` column marks a call that only prepares later rows: it runs, but its result is not compared, so such a row cannot have `errno=N`.
 
 To replay only libc with the [single-configuration Ninja build](BUILD.md#full-build), run `cmake --build build --target library_oracle_replay libc`. On Windows, copy the [MinGW runtime DLLs](BUILD.md#windows-setup-and-troubleshooting) from the compiler used for the build into `build/core/libs/libs/unpatched` beside `libc.prx`. Run `python tools/library-oracle/library_oracle.py libc` on Windows or `python3 tools/library-oracle/library_oracle.py libc` on Linux. If the module fails to load, its cases can report `MISSING` even when the file exists.
 
-`python3 tools/run_job_manager_reference.py` runs the CPU JobManager fixtures of [JobManagerReference.cpp](../../core/libs/tests/JobManagerReference.cpp) through native relinker startup on Windows and Linux, against an owned `libSceJobManager.prx` (`--module`, a decrypted SELF or ELF) or the host fallback (`--host`). Configure with `BUILD_TESTING=ON` and build both `libs` and `job_manager_reference` before running it; the default build does not produce `job_manager_reference.prx`. It needs `--build` (a build directory with `core/libs/libs`) and `--relinker`, and on Windows `--toolchain`, the directory with the compiler runtime DLLs. Every fixture runs by default; `--cases` runs the named ones instead, and `--suite parity` leaves out `node_pool` and `worker_wait`, which stall with the owned module on host kernel services. Each fixture gets `--timeout` seconds (20 by default, at most 30) and prints one JSON result line. The per-fixture logs and `results.json` go to `--output`, which must not exist yet, or to a temporary directory whose path is printed. The exit status is 0 when every fixture passes, 1 when one fails or times out, and 2 when the arguments, staging or relinking fail.
+`python3 tools/run_job_manager_reference.py` runs the CPU JobManager fixtures of [JobManagerReference.cpp](../../core/libs/tests/JobManagerReference.cpp) through native relinker startup on Windows and Linux, against an owned `libSceJobManager.prx` (`--module`, a decrypted SELF or ELF) or the host fallback (`--host`). Configure with `BUILD_TESTING=ON` and build both `libs` and `job_manager_reference` before running it; the default build does not produce `job_manager_reference.prx`. It needs `--build` (a build directory with `core/libs/libs`) and `--relinker`, and on Windows `--toolchain`, the directory with the compiler runtime DLLs. By default or with `--suite all`, the runner runs every fixture available for the selected provider. The host list follows the [CPU case registrations](../../core/libs/prx/libSceJobManager/CMakeLists.txt) in this checkout, so rebuild the helper when those change. New fixtures are host-only until added to the shared list. If the registration is unavailable, host parity and explicit shared cases still run and report exclusions among shared cases only. The full host suite requires the registration. The runner's `--help` lists the host-only cases. Use `--cases` to select individual fixtures. On either provider, `--suite parity` runs the shared fixtures except `node_pool` and `worker_wait`, which stall with the owned module on host kernel services. Each fixture gets `--timeout` seconds (20 by default, at most 30) and prints one JSON result line. The per-fixture logs and `results.json` go to `--output`, which must not exist yet, or to a temporary directory whose path is printed. The exit status is 0 when every fixture passes, 1 when one fails or times out, and 2 when the arguments, staging or relinking fail.
 
 ## Public source baselines
 
@@ -143,7 +145,8 @@ buffer did not, so the export still throws. A silent stub is allowed only when i
    The assembly listing also labels these functions and the TLS descriptor trampoline (`elf_tlsdesc_plt`).
    Look for `; ===== elf_init_array_0` to find the first initializer and `; -> elf_init_array_0` to find
    direct calls and jumps to it. Disassembly restarts at `DT_INIT`, `DT_FINI` and `DT_TLSDESC_PLT` so that
-   padding before an entry cannot hide its first instruction. Array targets get labels only at decoded
+   padding before an entry cannot hide its first instruction. It also restarts at an exported function
+   that data before it would hide. Array targets get labels only at decoded
    instruction starts. Existing exports, import slots and stubs keep their names. If the array metadata
    is malformed, the listing skips array labels with a warning. The Ghidra export rejects malformed arrays.
 
@@ -189,6 +192,23 @@ For floating-point measurements, `python3 tools/behavior_replay.py reference.jso
 accepts `1.0` versus `1.125` but reports `1.0` versus `1.25`. The limit is absolute and applies to every
 floating-point field, so check that the same tolerance makes sense for all recorded units. Integers still
 compare exactly. A change from `1` to `1.0` changes the parsed type and still counts as a divergence.
+
+### Turning an AudioOut capture into a test
+
+The generator accepts a single signed 16-bit stereo stream (format 1). For a successful
+`sceAudioOutOpen`, the fourth argument (grain) must be between 1 and 8192 inclusive.
+Record Init, Open, Output and Close in
+`audio.jsonl`. Tag the successful Open result with `$handle` and reuse that tag for Output and
+Close. Use a tagged `$pointer` for a sample buffer or `null` for a null argument.
+
+```sh
+python3 tools/behavior_replay.py audio.jsonl --generate audio_case.cpp
+```
+
+Inspect the generated calls and result checks before registering the case in CTest. The scaffold
+uses the handle returned by the local Open call and substitutes silence for captured sample data.
+It cannot check the original audio content. Generation requires a new filename, so use a second path
+to compare a fresh scaffold with a hand-edited test.
 
 ## Citing it
 
@@ -255,4 +275,6 @@ unimplemented. Rerun startup to confirm whether the original failure is gone.
   `python3 tools/sce_error.py EINVAL --library libkernel`.
   An unknown code lists the libraries that use its facility. `--facilities` lists every facility, and `--conflicts` lists
   names with more than one code and codes with more than one name in a library. Add `--json` for machine-readable output.
+  Name queries are case-insensitive substring searches by default; add `--exact-name` to match a pasted identifier
+  exactly, including case. Facility and library filters still apply.
 - `tools/inspect_self.py <input>` prints the SELF record and inner ELF header metadata as JSON. It does not validate a conversion or decrypt segments.

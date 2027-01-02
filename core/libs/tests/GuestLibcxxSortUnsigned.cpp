@@ -200,16 +200,18 @@ int main() {
 
     MallocManagedSize stats{};
     stats.size = sizeof(MallocManagedSize);
-    *__error_nid_postfix() = 77;
-    Require(sceLibcMspaceMallocStats_nid_postfix(nullptr, &stats) == 22,
-            "sceLibcMspaceMallocStats with invalid handle did not return 22");
-    Require(*__error_nid_postfix() == 77,
-            "sceLibcMspaceMallocStats with invalid handle modified guest errno");
-    *__error_nid_postfix() = 77;
-    Require(sceLibcMspaceMallocStatsFast_nid_postfix(nullptr, &stats) == 22,
-            "sceLibcMspaceMallocStatsFast with invalid handle did not return 22");
-    Require(*__error_nid_postfix() == 77,
-            "sceLibcMspaceMallocStatsFast with invalid handle modified guest errno");
+    stats.version = 1;
+    for (const auto function : {sceLibcMspaceMallocStats_nid_postfix, sceLibcMspaceMallocStatsFast_nid_postfix}) {
+        *__error_nid_postfix() = 77;
+        bool faulted = false;
+        try {
+            function(nullptr, &stats);
+        } catch (const std::runtime_error&) {
+            faulted = true;
+        }
+        Require(faulted, "mspace statistics of a null heap did not fault");
+        Require(*__error_nid_postfix() == 77, "mspace statistics of a null heap modified guest errno");
+    }
 
     TestSortHostWriteGuards();
     return 0;

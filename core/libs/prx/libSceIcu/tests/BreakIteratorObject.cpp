@@ -688,8 +688,12 @@ void Dictionary() {
 
     Memory named;
     error = Success;
-    Expect(Missing([&] { Build(named.get(), u"[\\N{LATIN SMALL LETTER A}]+ {200};\n", error, parseError); }),
-           "character names need the console name data");
+    Build(named.get(), u"[\\N{LATIN SMALL LETTER A}]+ {200};\n", error, parseError);
+    ExpectInt(error, Success, "rules with a character name");
+    const StringMemory letters(u"aab");
+    Text(named.get(), letters);
+    ExpectInt(SlotAt<Move>(named.get(), 13)(named.get()), 2, "rules with a character name match that character");
+    _ZN6icu_6822RuleBasedBreakIteratorD1Ev_nid_postfix(named.get());
 }
 
 void Base() {

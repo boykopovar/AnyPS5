@@ -184,6 +184,16 @@ class SplitTextTests(unittest.TestCase):
 
 
 class ArgumentTests(unittest.TestCase):
+    def test_split_preserves_blank_lines_inside_a_retained_multiline_literal(self):
+        text = ("add_test_executable(agc_alpha_tests tests/Alpha.cpp)\n"
+                "set(NOTE [=[first\n\n\nlast]=])\n"
+                "\n\n"
+                "add_test(NAME agc_alpha COMMAND agc_alpha_tests)\n")
+        residual, _fragments = agc_test_split.split_text(text)
+        self.assertIn("set(NOTE [=[first\n\n\nlast]=])", residual)
+        self.assertNotIn("\n\n\n\n", residual)
+        self.assertTrue(residual.endswith("\n"))
+
     def test_long_bracket_delimiters(self):
         equals = "=" * 40
         for prefix, expected in (("", ["A", "x y", "tail"]), ("#", ["A", "tail"])):

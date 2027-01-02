@@ -54,6 +54,7 @@
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libc/include/General.hpp"
 
+#include <cerrno>
 #include <stdexcept>
 #include <utility>
 
@@ -66,32 +67,52 @@ using NKWebKit::WebCoreAbi::LegacyDeviceRef;
 using NKWebKit::WebCoreAbi::LegacyOptionalBool;
 using NKWebKit::WebCoreAbi::LegacyOptionalDouble;
 
+struct ErrnoGuard {
+    int savedErrno = errno;
+    ~ErrnoGuard() noexcept { errno = savedErrno; }
+};
+
 template<typename T>
-const T& Checked(const T* optional) {
-    if (!optional) throw std::invalid_argument("null WTF::Optional");
-    return *optional;
+T ReadGuest(const T* source, const char* caller) {
+    T value{};
+    const ErrnoGuard saved;
+    if (!GuestCopyIn_nid_no_patch(&value, source, sizeof(value)))
+        GuestFault_nid_no_patch(caller);
+    return value;
 }
 
 template<typename T>
-T Copy(const T& optional) {
+void WriteGuest(T* destination, const T& value, const char* caller) {
+    const ErrnoGuard saved;
+    if (!GuestCopyOut_nid_no_patch(destination, &value, sizeof(value)))
+        GuestFault_nid_no_patch(caller);
+}
+
+template<typename T>
+T Copy(const T* optional, const char* caller) {
+    if (!optional) throw std::invalid_argument("null WTF::Optional");
+    const T loaded = ReadGuest(optional, caller);
     T copy{};
-    if (optional.engaged) {
+    if (loaded.engaged) {
         copy.engaged = true;
-        copy.value = optional.value;
+        copy.value = loaded.value;
     }
     return copy;
 }
 
 template<typename T>
-T* Allocate() {
+T* Allocate(const char* caller) {
     auto* object = static_cast<T*>(_ZN3WTF10fastMallocEm(sizeof(T)));
-    object->refCount = 1;
+    if (!object) GuestFault_nid_no_patch(caller);
+    const unsigned one = 1;
+    WriteGuest(&object->refCount, one, caller);
     return object;
 }
 
 void ReleaseReference(LegacyDeviceMotionVector* reference) {
     if (reference == nullptr) return;
     try {
+        const ErrnoGuard saved;
         if (!GuestWritable_nid_no_patch(reference, sizeof(LegacyDeviceMotionVector))) return;
         reference->deref();
     } catch (...) {
@@ -115,6 +136,7 @@ struct ConsumedReference {
 
 LegacyDeviceMotionVector* TakeSlot(LegacyDeviceMotionVector** slot) {
     LegacyDeviceMotionVector* value = nullptr;
+    const ErrnoGuard saved;
     if (!GuestCopyIn_nid_no_patch(&value, slot, sizeof(value)))
         throw std::invalid_argument("WTF::RefPtr cannot be moved");
     if (!GuestWritable_nid_no_patch(slot, sizeof(value)))
@@ -133,15 +155,15 @@ extern "C" {
 
 LegacyDeviceRef<LegacyDeviceOrientationData> APS5_VABI _ZN7WebCore21DeviceOrientationData6createEN3WTF8OptionalIdEES3_S3_NS2_IbEE(
     const LegacyOptionalDouble* alpha, const LegacyOptionalDouble* beta, const LegacyOptionalDouble* gamma, const LegacyOptionalBool* absolute) {
-    const LegacyOptionalDouble alphaValue = Copy(Checked(alpha));
-    const LegacyOptionalDouble betaValue = Copy(Checked(beta));
-    const LegacyOptionalDouble gammaValue = Copy(Checked(gamma));
-    const LegacyOptionalBool absoluteValue = Copy(Checked(absolute));
-    auto* data = Allocate<LegacyDeviceOrientationData>();
-    data->alpha = alphaValue;
-    data->beta = betaValue;
-    data->gamma = gammaValue;
-    data->absolute = absoluteValue;
+    const LegacyOptionalDouble alphaValue = Copy(alpha, __func__);
+    const LegacyOptionalDouble betaValue = Copy(beta, __func__);
+    const LegacyOptionalDouble gammaValue = Copy(gamma, __func__);
+    const LegacyOptionalBool absoluteValue = Copy(absolute, __func__);
+    auto* data = Allocate<LegacyDeviceOrientationData>(__func__);
+    WriteGuest(&data->alpha, alphaValue, __func__);
+    WriteGuest(&data->beta, betaValue, __func__);
+    WriteGuest(&data->gamma, gammaValue, __func__);
+    WriteGuest(&data->absolute, absoluteValue, __func__);
     return LegacyDeviceRef<LegacyDeviceOrientationData>(data);
 }
 
@@ -149,15 +171,15 @@ LegacyDeviceRef<LegacyDeviceMotionData> APS5_VABI _ZN7WebCore16DeviceMotionData6
     LegacyDeviceMotionVector** acceleration, LegacyDeviceMotionVector** accelerationIncludingGravity, LegacyDeviceMotionVector** rotationRate,
     const LegacyOptionalDouble* interval) {
     if (!acceleration || !accelerationIncludingGravity || !rotationRate) throw std::invalid_argument("null WTF::RefPtr");
-    const LegacyOptionalDouble intervalValue = Copy(Checked(interval));
+    const LegacyOptionalDouble intervalValue = Copy(interval, __func__);
     ConsumedReference accelerationReference(TakeSlot(acceleration));
     ConsumedReference accelerationIncludingGravityReference(TakeSlot(accelerationIncludingGravity));
     ConsumedReference rotationRateReference(TakeSlot(rotationRate));
-    auto* data = Allocate<LegacyDeviceMotionData>();
-    data->acceleration = accelerationReference.Release();
-    data->accelerationIncludingGravity = accelerationIncludingGravityReference.Release();
-    data->rotationRate = rotationRateReference.Release();
-    data->interval = intervalValue;
+    auto* data = Allocate<LegacyDeviceMotionData>(__func__);
+    WriteGuest(&data->acceleration, accelerationReference.Release(), __func__);
+    WriteGuest(&data->accelerationIncludingGravity, accelerationIncludingGravityReference.Release(), __func__);
+    WriteGuest(&data->rotationRate, rotationRateReference.Release(), __func__);
+    WriteGuest(&data->interval, intervalValue, __func__);
     return LegacyDeviceRef<LegacyDeviceMotionData>(data);
 }
 

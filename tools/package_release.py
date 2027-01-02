@@ -262,14 +262,16 @@ def package(platform, build, output, version):
         manifest = build / "core/libs/release-implibs.txt"
         imports = {}
         directory = (build / "core/libs/libs/implib").resolve()
-        for line in manifest.read_text(encoding="utf-8").splitlines():
-            name, separator, value = line.partition("=")
-            if not separator or not value or name in imports:
-                raise RuntimeError(f"Invalid import library manifest: {manifest}")
-            path = Path(value)
-            if not path.is_absolute() or path.resolve().parent != directory or path.suffix != ".a":
-                raise RuntimeError(f"Invalid import library path: {value}")
-            imports[name] = path
+        with manifest.open(encoding="utf-8") as records:
+            for record in records:
+                line = record.removesuffix("\n")
+                name, separator, value = line.partition("=")
+                if not separator or not value or name in imports:
+                    raise RuntimeError(f"Invalid import library manifest: {manifest}")
+                path = Path(value)
+                if not path.is_absolute() or path.resolve().parent != directory or path.suffix != ".a":
+                    raise RuntimeError(f"Invalid import library path: {value}")
+                imports[name] = path
         if set(imports) != {Path(name).stem for name in expected} or len({path.name for path in imports.values()}) != len(imports):
             raise RuntimeError("Import library manifest does not match release libraries")
         unpatched.extend((imports[name], "libs/implib/" + imports[name].name) for name in sorted(imports))
@@ -407,7 +409,10 @@ def release_document(document, repository, revision, directories, submodule_link
         else:
             name = location.as_posix()
             route = "tree" if name in directories else "blob"
-            absolute = urlunsplit(("https", "github.com", f"/{repository}/{route}/{revision}/{quote(name)}", url.query, url.fragment))
+            path = f"/{repository}/{route}/{revision}"
+            if name != ".":
+                path += f"/{quote(name)}"
+            absolute = urlunsplit(("https", "github.com", path, url.query, url.fragment))
         parts.extend((text[cursor:start], f"<{absolute}>" if angle else absolute))
         cursor = end
     parts.append(text[cursor:])
@@ -450,6 +455,22 @@ def collect_docs(source, output, revision=None):
             members.add(member.casefold())
             guide = "USAGE" if document.name == "run-report.md" else document.stem
             archives.setdefault(f"{guide}.translations.zip", []).append((member, document))
+    if revision is not None:
+        release_documents = set(documents)
+        release_documents.update(document for entries in archives.values() for _, document in entries)
+        for document in sorted(release_documents):
+            relative = document.relative_to(ROOT).as_posix()
+            try:
+                subprocess.run(["git", "-C", str(ROOT), "cat-file", "-e", f"{revision}:{relative}"],
+                               check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except subprocess.CalledProcessError as error:
+                raise ValueError(f"Documentation input is not present at requested revision: {relative}") from error
+            result = subprocess.run(["git", "-C", str(ROOT), "diff", "--quiet", revision, "--", relative],
+                                    check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if result.returncode == 1:
+                raise ValueError(f"Documentation input differs from requested revision: {relative}")
+            if result.returncode != 0:
+                raise ValueError(f"Cannot compare documentation input with requested revision: {relative}")
     assets = [document.name for document in documents] + list(archives)
     names = {file.name.casefold() for file in output.iterdir()} if output.exists() else set()
     for name in assets:

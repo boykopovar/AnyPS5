@@ -298,8 +298,8 @@ int main() {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         if (!TargetHasCapability(device->Target(), spv::CapabilityFloat64)) {
-            std::printf("skipped f64 ldexp denormal mode tests, the device lacks the Float64 capability\n");
-            return 0;
+            std::puts("skipped, the device has no shaderFloat64");
+            return VulkanTestSkipped;
         }
         const Mode modes[] = {
             {"without a known float mode", std::nullopt, 0u, 3u},
