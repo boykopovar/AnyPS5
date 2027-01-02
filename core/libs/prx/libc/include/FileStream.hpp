@@ -227,6 +227,7 @@ class FileStream {
     }
     signed char seekableCache = -1;
 #ifdef _WIN32
+    std::FILE* lineBufferedHandle = nullptr;
     char* pushbackBuffer = nullptr;
     bool bufferHoldsPushback = false;
 
@@ -578,6 +579,9 @@ public:
         _orientation.store(0, std::memory_order_relaxed);
         lowSurrogate = 0;
         pushedBack = 0;
+#ifdef _WIN32
+        lineBufferedHandle = nullptr;
+#endif
         seekableCache = -1;
 #ifdef _WIN32
         std::wstring wideMode;
@@ -710,7 +714,34 @@ public:
 #endif
     }
 
+#ifdef _WIN32
+    void SetLineBuffered(bool enabled) {
+        lineBufferedHandle = enabled ? LoadHandleAtomic_nid_no_patch() : nullptr;
+    }
+
+    void WriteCompleteLines() {
+        auto* const native = LoadHandleAtomic_nid_no_patch();
+        if (!native || lineBufferedHandle != native) return;
+        constexpr long UcrtWriting = 0x0002;
+        const NativeStreamLock lock(native);
+        auto* const state = reinterpret_cast<UcrtStreamState*>(native);
+        if ((std::atomic_ref<long>(state->flags).load() & UcrtWriting) == 0 || !state->base || state->pointer <= state->base) return;
+        const std::string_view pending(state->base, static_cast<std::size_t>(state->pointer - state->base));
+        const auto newline = pending.rfind('\n');
+        if (newline == std::string_view::npos) return;
+        const std::string rest(pending.substr(newline + 1));
+        state->pointer -= rest.size();
+        state->count += static_cast<int>(rest.size());
+        const int previousError = errno;
+        if (std::fflush(native) == 0 && !rest.empty()) std::fwrite(rest.data(), 1, rest.size(), native);
+        errno = previousError;
+    }
+#endif
+
     void SyncStatus() {
+#ifdef _WIN32
+        WriteCompleteLines();
+#endif
         ClearPushback();
         RefreshStatus();
     }
@@ -722,6 +753,9 @@ public:
     }
 
     void SyncUnlockedStatus() {
+#ifdef _WIN32
+        WriteCompleteLines();
+#endif
         ClearPushback();
         RefreshUnlockedStatus();
     }

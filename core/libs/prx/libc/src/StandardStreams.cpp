@@ -538,6 +538,7 @@ int APS5_VABI setvbuf_nid_no_patch(FileStream* stream, char* buffer, int mode, s
     ::_lock_file(handle);
     const int result = std::setvbuf(handle, buffer, native, size);
     if (result == 0 && native == _IONBF) reinterpret_cast<UcrtStreamState*>(handle)->bufferSize = 1;
+    if (result == 0) stream->SetLineBuffered(native == _IOLBF);
     ::_unlock_file(handle);
 #else
     ::flockfile(handle);
