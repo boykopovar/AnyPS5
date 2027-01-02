@@ -1099,7 +1099,7 @@ int APS5_VABI _ZN6icu_6811ICUNotifierD1Ev_nid_postfix();
 int APS5_VABI _ZN6icu_6815MaybeStackArrayIcLi40EE6resizeEii_nid_postfix();
 int APS5_VABI _ZN6icu_6822SimpleLocaleKeyFactoryC1EPNS_7UObjectERKNS_6LocaleEii_nid_postfix();
 int APS5_VABI sceIcuLegacyUnknown_qsrqpMOCXYE_nid_no_patch();
-int APS5_VABI _ZNK6icu_6813UnicodeString10doHashCodeEv_nid_postfix();
+std::int32_t APS5_VABI _ZNK6icu_6813UnicodeString10doHashCodeEv_nid_postfix(const void* self);
 int APS5_VABI sceIcuLegacyUnknown_r2X_minus_hz282fU_nid_no_patch();
 int APS5_VABI _ZN6icu_6814ResourceBundleC1ERKS0__nid_postfix();
 int APS5_VABI _ZN6icu_6823FullCaseFoldingIterator4nextERNS_13UnicodeStringE_nid_postfix();

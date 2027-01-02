@@ -4535,10 +4535,6 @@ int APS5_VABI sceIcuLegacyUnknown_qsrqpMOCXYE_nid_no_patch() {
 }
 APS5_EXPORT("qsrqpMOCXYE", sceIcuLegacyUnknown_qsrqpMOCXYE_nid_no_patch);
 
-int APS5_VABI _ZNK6icu_6813UnicodeString10doHashCodeEv_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI sceIcuLegacyUnknown_r2X_minus_hz282fU_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
 }
