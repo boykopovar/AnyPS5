@@ -55,7 +55,19 @@ int Open(int busType) {
 
 int Submit(std::uint32_t set) {
     const Hmd2::ReprojectionParameter parameter{};
-    return sceHmd2ReprojectionSetParam(set, 0, &parameter, 0);
+    static std::uint64_t frame = 0;
+    const int result = sceHmd2ReprojectionSetParam(set, ++frame, &parameter, 0);
+    if (result != 0) return result;
+    VideoOutFlipStatus status{};
+    Require(sceVideoOutGetFlipStatus(VIDEO_OUT_HMD_HANDLE, &status) == 0, "the HMD2 output has no flip status");
+    const auto flips = status.count;
+    Require(sceVideoOutSubmitFlip(VIDEO_OUT_HMD_HANDLE, static_cast<int>(set), 1, static_cast<std::int64_t>(frame)) == 0, "the HMD2 buffer does not flip");
+    for (int i = 0; i < 1000 && status.count == flips; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        sceVideoOutGetFlipStatus(VIDEO_OUT_HMD_HANDLE, &status);
+    }
+    Require(status.count != flips, "the flip of the HMD2 buffer does not finish");
+    return result;
 }
 
 std::uint32_t ShownWidth() {

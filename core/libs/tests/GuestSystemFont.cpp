@@ -698,7 +698,8 @@ int main() {
         Require(SetAdvanceOf(library, European, 'A') > 0.0f);
     }
     if (std::filesystem::is_regular_file("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc") ||
-        std::filesystem::is_regular_file("/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc")) {
+        std::filesystem::is_regular_file("/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc") ||
+        std::filesystem::is_regular_file("/usr/share/fonts/google-noto-sans-cjk-fonts/NotoSansCJK-Regular.ttc")) {
         Require(SetAdvanceOf(library, 0x1808B4D4u, 0x65e5) > 0.0f);
     }
 #elif defined(__APPLE__)

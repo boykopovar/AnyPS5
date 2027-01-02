@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -24,6 +25,7 @@
 #include <cstring>
 #include <future>
 #include <new>
+#include <source_location>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -44,7 +46,12 @@ using NativeSocket = int;
 constexpr NativeSocket NativeInvalid = -1;
 static void CloseNative(NativeSocket socket) { close(socket); }
 #endif
-static void Require(bool value) { if (!value) std::abort(); }
+static void Require(bool value, const std::source_location where = std::source_location::current()) {
+    if (value) return;
+    const int host = errno;
+    std::fprintf(stderr, "guest_poll: the check at line %u failed (guest errno %d, host errno %d)\n", static_cast<unsigned>(where.line()), *__error_nid_postfix(), host);
+    std::abort();
+}
 #ifndef _WIN32
 static std::atomic<std::size_t> failAllocationOfSize{0};
 void* operator new(std::size_t bytes) {
@@ -514,12 +521,14 @@ static void PollsAPipeClosedDuringTheWait() {
         int pair[2]{-1, -1};
         Require(pipe_nid_postfix(pair) == 0);
         int result = 0;
+        int error = 0;
         short revents = 0;
         std::atomic<bool> started{false};
         std::thread waiter([&] {
             GuestPollDescriptor entry{pair[0], In, 0};
             started = true;
             result = poll_nid_postfix(&entry, 1, Timeout);
+            if (result < 0) error = *__error_nid_postfix();
             revents = entry.revents;
         });
         while (!started) std::this_thread::yield();
@@ -528,10 +537,12 @@ static void PollsAPipeClosedDuringTheWait() {
         waiter.join();
         Require(close_nid_postfix(pair[1]) == 0);
 #ifdef _WIN32
-        Require(result == 1 && revents == Invalid);
+        const bool accepted = result == 1 && revents == Invalid;
 #else
-        Require(result == 0 || (result == 1 && (revents & Invalid) != 0));
+        const bool accepted = result == 0 || (result == 1 && (revents & Invalid) != 0);
 #endif
+        if (!accepted) std::fprintf(stderr, "poll on a pipe closed during the wait returned %d (errno %d) with revents 0x%x in round %d\n", result, error, static_cast<unsigned>(static_cast<unsigned short>(revents)), attempt);
+        Require(accepted);
     }
 }
 
@@ -1059,7 +1070,7 @@ static void PollsLowWaterOnRecordSockets() {
     Require(sendto_nid_postfix(sender, "q", 1, 0, address.data(), size) == 1);
     bool datagramThrew = false;
     try {
-        poll_nid_postfix(&datagram, 1, 0);
+        poll_nid_postfix(&datagram, 1, 1000);
     } catch (const std::runtime_error&) {
         datagramThrew = true;
     }

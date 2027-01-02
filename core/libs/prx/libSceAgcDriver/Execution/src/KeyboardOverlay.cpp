@@ -450,12 +450,17 @@ std::vector<std::u32string> WrapDialogMessage(const std::u16string& message, std
         }
     };
     std::u32string word;
+    bool previousCR = false;
     for (const char32_t character : characters) {
-        if (character == U'\r') continue;
-        if (character == U' ' || character == U'\n') {
+        const bool crlf = previousCR && character == U'\n';
+        previousCR = character == U'\r';
+        if (crlf) continue;
+        const bool lineBreak = character == U'\r' || character == U'\n' || character == U'\v' || character == U'\f' ||
+                               character == U'\u0085' || character == U'\u2028' || character == U'\u2029';
+        if (character == U' ' || lineBreak) {
             addWord(std::move(word));
             word.clear();
-            if (character == U'\n') {
+            if (lineBreak) {
                 lines.push_back(std::move(current));
                 current.clear();
             }

@@ -526,6 +526,11 @@ OverlayContent ComposeOverlayDetails(const OverlayDetailSample& sample) {
         bool any = false;
         for (const auto& part : parts) {
             if (!part) continue;
+            if (any && line.size() + 2 + part->size() > width) {
+                add(std::move(line));
+                line = std::string(label.size(), ' ');
+                any = false;
+            }
             line += (line.empty() ? "" : any ? "  " : " ") + *part;
             any = true;
         }

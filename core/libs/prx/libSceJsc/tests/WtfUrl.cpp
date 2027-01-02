@@ -1,7 +1,9 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libSceJsc/libSceJsc.hpp"
 #include "prx/libSceNKWebKit/tests/ProgramSdk.hpp"
 
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -9,6 +11,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 
 using namespace Jsc::WtfAbi;
 
@@ -65,6 +68,32 @@ template<typename Function> bool ThrowsInvalidArgument(Function function) {
         return true;
     }
     return false;
+}
+
+template<typename Function> bool GuestFaults(Function function, const char* name) {
+    try {
+        function();
+    } catch (const GuestFaultError& error) {
+        const std::string_view message = error.what();
+        return message.find(name) != std::string_view::npos && message.find("faults on") != std::string_view::npos;
+    }
+    return false;
+}
+
+void TestUnreadableURL() {
+    const auto* const unreadable = reinterpret_cast<const URL*>(static_cast<std::uintptr_t>(0x10));
+    errno = 71;
+    Require(GuestFaults([&] { return _ZNK3WTF3URL4portEv(unreadable); }, "_ZNK3WTF3URL4portEv"));
+    Require(errno == 71);
+    errno = 71;
+    Require(GuestFaults([&] { return _ZNK3WTF3URL5queryEv(unreadable); }, "_ZNK3WTF3URL5queryEv"));
+    Require(errno == 71);
+    errno = 71;
+    Require(GuestFaults([&] { return _ZNK3WTF3URL38stringWithoutQueryOrFragmentIdentifierEv(unreadable); }, "_ZNK3WTF3URL38stringWithoutQueryOrFragmentIdentifierEv"));
+    Require(errno == 71);
+    errno = 71;
+    Require(GuestFaults([&] { return _ZNK3WTF3URL15protocolIsAboutEv(unreadable); }, "_ZNK3WTF3URL15protocolIsAboutEv"));
+    Require(errno == 71);
 }
 
 void TestPortAndQuery() {
@@ -280,6 +309,7 @@ int main() {
     TestPortAndQuery();
     TestPortParsing();
     TestProtocols();
+    TestUnreadableURL();
     TestDefaultPorts();
     TestTime();
     TestStringBuilderASCII();

@@ -77,18 +77,20 @@ public:
             auto command = read();
             if (command.sequence > lastSequence) {
                 lastSequence = command.sequence;
-                const Input replaced = events.empty() || now < started ? Input{} : now == started ? inherited : InputAt(now - started - 1, true);
-                const auto replacedButtons = now == started ? inheritedButtons : now > started ? InputAt(now - started - 1).buttons : 0u;
+                const Input replaced = events.empty() || now < started ? Input{} : now == started ? inherited : InputAt(now - started - 1, Sample::Raw);
+                const auto replacedControls = now == started ? inheritedControls : now > started ? Controls(InputAt(now - started - 1)) : 0u;
+                if (now > started && now > reportedSampleAt && Controls(reported))
+                    carried &= HeldThrough(std::max(started, reportedSampleAt), now - 1);
                 appendTransitions(history, reportedAt, now);
                 if (history.size() > HistoryLimit) history.erase(history.begin(), history.end() - HistoryLimit);
                 events = std::move(command.events);
                 started = now;
                 inherited = replaced;
-                inheritedButtons = replacedButtons;
+                inheritedControls = replacedControls;
             }
         }
         if (events.empty() || now < started) return {};
-        return InputAt(now - started, true);
+        return InputAt(now - started, Sample::Poll);
     }
 
     void Capture(std::uint64_t now, std::uint32_t buttons = ~0u) {
@@ -97,25 +99,28 @@ public:
         auto event = std::upper_bound(events.begin(), events.end(), elapsed,
             [](std::uint64_t time, const Event& candidate) { return time < candidate.end; });
         if (event == events.end() || event->start > elapsed) return;
-        const auto pressed = event->input.buttons & buttons & ~event->captured;
+        const auto pressed = Controls(event->input) & buttons & ~event->captured;
         if (!pressed) return;
-        reported.buttons &= ~pressed;
+        if (pressed & Controls(reported) & carried) {
+            const auto sample = std::max(started, reportedSampleAt);
+            Suppress(reported, pressed & carried & HeldThrough(std::min(sample, now), std::max(sample, now)));
+        }
         event->captured |= pressed;
         auto held = pressed;
         for (auto it = event; it != events.begin() && std::prev(it)->end == it->start;) {
             --it;
-            held &= it->input.buttons & ~it->captured;
+            held &= Controls(it->input) & ~it->captured;
             if (!held) break;
             it->captured |= held;
         }
         held = pressed;
         for (auto it = std::next(event); it != events.end() && std::prev(it)->end == it->start; ++it) {
-            held &= it->input.buttons & ~it->captured;
+            held &= Controls(it->input) & ~it->captured;
             if (!held) break;
             it->captured |= held;
         }
         for (auto& [at, input] : history) {
-            if (at >= started && input.buttons != 0) input.buttons &= InputAt(at - started).buttons;
+            if (at >= started && Controls(input)) Suppress(input, ~Controls(InputAt(at - started)));
         }
     }
 
@@ -129,6 +134,8 @@ public:
         auto changes = PendingTransitions(now);
         history.clear();
         reportedAt = std::max(reportedAt, now);
+        reportedSampleAt = now;
+        carried = ~0u;
         reported = events.empty() || now < started ? Input{} : InputAt(now - started);
         return changes;
     }
@@ -136,7 +143,13 @@ public:
     void TakeTransitions(std::uint64_t now, std::size_t count) {
         auto changes = PendingTransitions(now == std::numeric_limits<std::uint64_t>::max() ? now : now + 1);
         count = std::min(count, changes.size());
-        if (count > 0) reported = changes[count - 1].second;
+        if (count > 0) {
+            reported = changes[count - 1].second;
+            reportedSampleAt = changes[count - 1].first;
+            carried = ~0u;
+            for (auto i = count; i < changes.size() && changes[i].first < started; ++i)
+                carried &= Controls(changes[i].second);
+        }
         history.assign(changes.begin() + static_cast<std::ptrdiff_t>(count), changes.end());
         if (history.size() > HistoryLimit) history.erase(history.begin(), history.end() - HistoryLimit);
         reportedAt = std::max(reportedAt, now);
@@ -174,7 +187,7 @@ public:
         std::uint32_t held = ~0u;
         for (std::uint64_t covered = from; event != events.end() && event->start <= covered; ++event) {
             if (covered >= event->end) return 0;
-            held &= event->input.buttons;
+            held &= Controls(event->input);
             covered = event->end;
             if (to < covered) return held;
         }
@@ -200,7 +213,7 @@ private:
         const auto add = [&](std::uint64_t edge) {
             const std::uint64_t at = started + edge;
             if (at <= since || at >= now) return;
-            const Input input = InputAt(edge, true);
+            const Input input = InputAt(edge, Sample::Raw);
             if (changes.size() > first && changes.back().first == at) changes.back().second = input;
             else changes.emplace_back(at, input);
         };
@@ -212,24 +225,37 @@ private:
         std::size_t kept = first;
         for (std::size_t index = first; index < changes.size(); ++index) {
             const auto& [at, input] = changes[index];
-            const Input before = kept > first ? changes[kept - 1].second : at == started ? inherited : InputAt(at - started - 1, true);
-            if (input != before || (at == started && InputAt(0).buttons != inheritedButtons)) changes[kept++] = changes[index];
+            const Input before = kept > first ? changes[kept - 1].second : at == started ? inherited : InputAt(at - started - 1, Sample::Raw);
+            if (input != before || (at == started && Controls(InputAt(0)) != inheritedControls)) changes[kept++] = changes[index];
         }
         changes.resize(kept);
         for (std::size_t index = first; index < kept; ++index) {
             auto& [at, input] = changes[index];
-            if (input.buttons != 0) input.buttons = InputAt(at - started).buttons;
+            if (Controls(input)) input = InputAt(at - started);
         }
     }
 
-    Input InputAt(std::uint64_t elapsed, bool raw = false) const {
+    static std::uint32_t Controls(const Input& input) {
+        return input.buttons | (input.touchLeft ? TouchLeftBit : 0) | (input.touchRight ? TouchRightBit : 0);
+    }
+
+    static void Suppress(Input& input, std::uint32_t controls) {
+        input.buttons &= ~controls;
+        if (controls & TouchLeftBit) input.touchLeft = false;
+        if (controls & TouchRightBit) input.touchRight = false;
+    }
+
+    enum class Sample { Raw, Poll, Report };
+
+    Input InputAt(std::uint64_t elapsed, Sample sample = Sample::Report) const {
         const auto next = std::upper_bound(events.begin(), events.end(), elapsed,
             [](std::uint64_t time, const Event& event) { return time < event.start; });
         if (next == events.begin()) return {};
         const auto& event = *std::prev(next);
         if (elapsed >= event.end) return {};
         auto input = event.input;
-        if (!raw) input.buttons &= ~event.captured;
+        if (sample == Sample::Report) Suppress(input, event.captured);
+        if (sample == Sample::Poll) Suppress(input, event.captured & (TouchLeftBit | TouchRightBit));
         return input;
     }
 
@@ -387,8 +413,8 @@ private:
         return first != last && parsed.ec == std::errc{} && parsed.ptr == last;
     }
 
-    static constexpr std::uint64_t TouchLeftBit = 0x200000;
-    static constexpr std::uint64_t TouchRightBit = 0x400000;
+    static constexpr std::uint32_t TouchLeftBit = 0x200000;
+    static constexpr std::uint32_t TouchRightBit = 0x400000;
 
     std::filesystem::path path;
     std::uint64_t lastSequence = 0;
@@ -396,9 +422,11 @@ private:
     std::uint64_t started = 0;
     std::vector<Event> events;
     Input inherited;
-    std::uint32_t inheritedButtons = 0;
+    std::uint32_t inheritedControls = 0;
     std::vector<std::pair<std::uint64_t, Input>> history;
     std::uint64_t reportedAt = 0;
+    std::uint64_t reportedSampleAt = 0;
+    std::uint32_t carried = ~0u;
     Input reported;
     static constexpr std::size_t HistoryLimit = 64;
 };
