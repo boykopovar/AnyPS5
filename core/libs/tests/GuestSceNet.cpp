@@ -82,12 +82,16 @@ static bool FailResolverLookup(const char* hostname, int family, std::vector<std
 }
 
 static std::atomic<int> blockedResolverLookup{0};
+static std::atomic<int> blockedResolverEntries{0};
+static std::atomic<int> blockedResolverExits{0};
 
 static bool LoopbackResolverLookup(const char* hostname, int family, std::vector<std::array<std::uint8_t, 16>>& addresses) {
     if (hostname != nullptr && std::strcmp(hostname, "guest-sce-net.resolver-blocked") == 0) {
         blockedResolverLookup = 1;
+        ++blockedResolverEntries;
         while (blockedResolverLookup == 1) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    } else if (hostname == nullptr || std::strcmp(hostname, "guest-sce-net.resolver-epoll") != 0 || family != AF_INET) {
+        ++blockedResolverExits;
+    } else if (hostname == nullptr || (std::strcmp(hostname, "guest-sce-net.resolver-epoll") != 0 && std::strcmp(hostname, "127.0.0.1") != 0) || family != AF_INET) {
         return false;
     }
     addresses.push_back({127, 0, 0, 1});
@@ -1317,6 +1321,110 @@ static void CheckEmptyEpoll() {
     }
 }
 
+static int WaitForLookup(int resolver, const std::uint32_t& address) {
+    int status = 0;
+    for (int attempt = 0; attempt < 5000; ++attempt) {
+        Require(sceNetResolverGetError(resolver, &status) == 0);
+        if (status != 0 || address != 0) return status;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    Require(false);
+    return status;
+}
+
+static void CheckResolverInBackground() {
+    constexpr std::uint32_t in = 0x1, descid = 0x10000;
+    constexpr int async = 0x1;
+    constexpr int busy = 221;
+    ScopedResolverLookupOverride lookupOverride(LoopbackResolverLookup);
+    const int resolver = sceNetResolverCreate("background-resolver", 0, 0);
+    const int epoll = sceNetEpollCreate("background-epoll", 0);
+    Require(resolver >= 0 && epoll >= 0);
+    NetEpollEvent registration{};
+    registration.events = in;
+    Require(sceNetEpollControl(epoll, 1, resolver, &registration) == 0);
+    std::uint32_t address = 0;
+    std::uint32_t other = 0;
+    auto starting = std::async(std::launch::async, [resolver, &address] {
+        return sceNetResolverStartNtoa(resolver, "guest-sce-net.resolver-blocked", &address, 0, 0, async);
+    });
+    const bool returned = starting.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+    if (!returned) blockedResolverLookup = 0;
+    Require(returned && starting.get() == 0);
+    while (blockedResolverLookup != 1) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    NetEpollEvent ready{};
+    int status = -1;
+    Require(sceNetEpollWait(epoll, &ready, 1, 0) == 0);
+    Require(sceNetEpollWait(epoll, &ready, 1, 20000) == 0);
+    Require(sceNetResolverGetError(resolver, &status) == 0 && status == 0 && address == 0);
+    for (const int flags : {0, async})
+        Require(Failed(sceNetResolverStartNtoa(resolver, "guest-sce-net.resolver-epoll", &other, 0, 0, flags), busy));
+    blockedResolverLookup = 0;
+    Require(sceNetEpollWait(epoll, &ready, 1, 5000000) == 1 && ready.events == (in | descid));
+    Require(address == 0x0100007fu && other == 0);
+    Require(sceNetResolverStartNtoa(resolver, "guest-sce-net.resolver-epoll", &other, 0, 0, 0) == 0 && other == 0x0100007fu);
+    Require(sceNetEpollWait(epoll, &ready, 1, 0) == 0);
+
+    address = 0;
+    Require(sceNetResolverStartNtoa(resolver, "guest-sce-net.resolver-blocked", &address, 0, 0, async) == 0);
+    while (blockedResolverLookup != 1) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    Require(sceNetResolverAbort(resolver, 0) == 0);
+    Require(sceNetResolverGetError(resolver, &status) == 0 && status == static_cast<int>(0x80410104u));
+    blockedResolverLookup = 0;
+    Require(sceNetEpollWait(epoll, &ready, 1, 0) == 1);
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    Require(sceNetEpollWait(epoll, &ready, 1, 0) == 0 && address == 0);
+    Require(sceNetResolverStartNtoa(resolver, "guest-sce-net.resolver-epoll", reinterpret_cast<void*>(0x10), 0, 0, async) == 0);
+    Require(WaitForLookup(resolver, address) == static_cast<int>(0x8041010Eu));
+    other = 0;
+    const int entries = blockedResolverEntries;
+    const int exits = blockedResolverExits;
+    auto synchronous = std::async(std::launch::async, [resolver, &other] {
+        return sceNetResolverStartNtoa(resolver, "guest-sce-net.resolver-blocked", &other, 0, 0, 0);
+    });
+    while (blockedResolverLookup != 1) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    Require(sceNetResolverStartNtoa(resolver, "guest-sce-net.resolver-blocked", &address, 0, 0, async) == 0);
+    while (blockedResolverEntries != entries + 2) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    Require(sceNetEpollWait(epoll, &ready, 1, 0) == 0);
+    Require(sceNetResolverAbort(resolver, 0) == 0);
+    const bool ended = synchronous.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+    blockedResolverLookup = 0;
+    Require(ended && synchronous.get() == static_cast<int>(0x80410104u));
+    Require(sceNetResolverGetError(resolver, &status) == 0 && status == static_cast<int>(0x80410104u));
+    while (blockedResolverExits != exits + 2) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    Require(address == 0 && other == 0);
+    Require(sceNetEpollWait(epoll, &ready, 1, 0) == 1);
+
+    for (int round = 0; round < 100; ++round) {
+        std::array<std::uint32_t, 4> addresses{};
+        std::array<int, 4> results{};
+        std::atomic<int> waiting{0};
+        std::vector<std::thread> callers;
+        for (std::size_t index = 0; index < results.size(); ++index) {
+            callers.emplace_back([&, index] {
+                ++waiting;
+                while (waiting.load() != static_cast<int>(results.size())) {}
+                const char* const name = index == 0 ? "127.0.0.1" : "guest-sce-net.resolver-epoll";
+                results[index] = sceNetResolverStartNtoa(resolver, name, &addresses[index], 0, 0, async);
+            });
+        }
+        for (auto& caller : callers) caller.join();
+        const auto answered = [&] {
+            Require(sceNetResolverGetError(resolver, &status) == 0 && status == 0);
+            for (std::size_t index = 0; index < results.size(); ++index)
+                if (results[index] == 0 && addresses[index] == 0) return false;
+            return true;
+        };
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (!answered() && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        Require(answered());
+        for (std::size_t index = 0; index < results.size(); ++index)
+            Require(results[index] == 0 ? addresses[index] == 0x0100007fu : results[index] == static_cast<int>(0x804101DDu) && addresses[index] == 0);
+        Require(std::ranges::find(results, 0) != results.end());
+    }
+    Require(sceNetEpollDestroy(epoll) == 0 && sceNetResolverDestroy(resolver) == 0);
+}
+
 static void CheckResolverEpoll() {
     constexpr std::uint32_t in = 0x1, hup = 0x10, descid = 0x10000;
     constexpr int async = 0x1;
@@ -1353,7 +1461,7 @@ static void CheckResolverEpoll() {
     Require(sceNetEpollWait(epoll, &ready, 1, 0) == 0);
     address = 0;
     Require(sceNetResolverStartNtoa(resolver, "guest-sce-net.resolver-epoll", &address, 0, 0, async) == 0);
-    Require(address == 0x0100007fu);
+    Require(WaitForLookup(resolver, address) == 0 && address == 0x0100007fu);
     Require(Failed(sceNetEpollWait(epoll, reinterpret_cast<NetEpollEvent*>(0x10), 1, 0), 14));
     Require(sceNetEpollWait(epoll, &ready, 1, 0) == 1);
     Require(ready.events == (in | descid) && ready.ident == static_cast<std::uint64_t>(resolver) && ready.data.u64 == 0x1234 && ready.reserved == 0);
@@ -1361,8 +1469,8 @@ static void CheckResolverEpoll() {
 
     Require(sceNetResolverStartNtoa(resolver, "guest-sce-net.unknown", &address, 0, 0, async) == 0);
     int status = 0;
+    Require(sceNetEpollWait(epoll, &ready, 1, 5000000) == 1 && ready.events == (in | descid));
     Require(sceNetResolverGetError(resolver, &status) == 0 && status == static_cast<int>(0x804101E1u));
-    Require(sceNetEpollWait(epoll, &ready, 1, 0) == 1 && ready.events == (in | descid));
 
     auto waiter = std::async(std::launch::async, [epoll] {
         NetEpollEvent woken{};
@@ -1377,7 +1485,9 @@ static void CheckResolverEpoll() {
     const int writer = sceNetEpollCreate("resolver-writer", 0);
     registration.events = 0x2;
     Require(sceNetEpollControl(writer, 1, resolver, &registration) == 0);
+    address = 0;
     Require(sceNetResolverStartNtoa(resolver, "guest-sce-net.resolver-epoll", &address, 0, 0, async) == 0);
+    Require(WaitForLookup(resolver, address) == 0);
     Require(sceNetEpollWait(writer, &ready, 1, 0) == 0);
     Require(sceNetEpollControl(writer, 3, resolver, nullptr) == 0);
     Require(Failed(sceNetEpollControl(writer, 3, resolver, nullptr), 2));
@@ -1415,7 +1525,7 @@ static void CheckResolverEpoll() {
     Require(sceNetResolverAbort(replacement, 1) == 0);
     Require(Failed(sceNetResolverStartNtoa(replacement, "guest-sce-net.resolver-epoll", &address, 0, 0, 0), 4));
     Require(sceNetResolverStartNtoa(replacement, "guest-sce-net.resolver-epoll", &address, 0, 0, async) == 0);
-    Require(sceNetEpollWait(epoll, &ready, 1, 0) == 1 && ready.events == (in | descid));
+    Require(sceNetEpollWait(epoll, &ready, 1, 5000000) == 1 && ready.events == (in | descid));
     Require(sceNetResolverDestroy(replacement) == 0);
     Require(sceNetEpollDestroy(epoll) == 0);
 
@@ -4996,6 +5106,7 @@ int main(int argc, char** argv) {
     CheckNetMemory();
     CheckNetstat();
     CheckEmptyEpoll();
+    CheckResolverInBackground();
     CheckResolverEpoll();
     CheckIfFlags();
     CheckSendNeverConnected();
