@@ -18,6 +18,7 @@ constexpr int Readers = 8;
 constexpr int Rounds = 200;
 constexpr int Peek = 0x2;
 constexpr int DontWait = 0x80;
+constexpr int WouldBlock = 35;
 constexpr short Readable = 1;
 constexpr int LongestReceiveSeconds = 5;
 
@@ -72,7 +73,7 @@ void Compete(const char* name, const Link& link, int peekers) {
                 start.arrive_and_wait();
                 char byte = 0;
                 const auto received = recv_nid_postfix(link.reader, &byte, 1, peeks ? Peek | DontWait : DontWait);
-                Require(received == -1 || (received == 1 && byte == 'x'));
+                Require(received == 1 ? byte == 'x' : received == -1 && *__error_nid_postfix() == WouldBlock);
                 if (!peeks && received == 1) ++taken;
                 --waiting;
                 end.arrive_and_wait();
