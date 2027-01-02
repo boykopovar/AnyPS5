@@ -574,7 +574,6 @@ int main() {
     Require(sceWebBrowserDialogOpenForPredeterminedContent(param, &badSizeAllowList) == static_cast<int>(0x80B8000Au));
     allowList.addresses[0] = nullptr;
     Require(sceWebBrowserDialogOpenForPredeterminedContent(param, &allowList) == static_cast<int>(0x80B8000Au));
-    allowList.addresses[19] = "test.invalid";
     allowList.reserved[255] = 1;
     Require(sceWebBrowserDialogOpenForPredeterminedContent(param, &allowList) == static_cast<int>(0x80B8000Au));
     allowList.reserved[255] = 0;
@@ -583,12 +582,30 @@ int main() {
     char longAddress[257];
     std::fill(std::begin(longAddress), std::end(longAddress), 'a');
     longAddress[256] = '\0';
+    allowList.addresses[0] = "test.invalid";
     allowList.addresses[19] = longAddress;
+    ModalDialogSetPresenter_nid_postfix(true);
+    PsnDialogNoticeSetMode_nid_postfix(PsnDialogNoticeMode::Show);
+    ModalDialogReset_nid_postfix(ModalDialogAnyOwner);
+    WebBrowserDialogCookieParam cookie{};
+    cookie.size = sizeof(cookie);
+    cookie.address = "https://example.com";
+    cookie.cookie = "a=b";
+    Require(sceWebBrowserDialogGetStatus() == COMMON_DIALOG_STATUS_INITIALIZED);
     Require(sceWebBrowserDialogOpenForPredeterminedContent(param, &allowList) == static_cast<int>(0x80B8000Au));
+    Require(sceWebBrowserDialogGetStatus() == COMMON_DIALOG_STATUS_INITIALIZED);
+    Require(!GenericNoticeShown());
+    Require(sceWebBrowserDialogSetCookie(&cookie) == 0);
     longAddress[255] = '\0';
     Require(sceWebBrowserDialogOpenForPredeterminedContent(param, &allowList) == 0);
     Require(sceWebBrowserDialogGetStatus() == COMMON_DIALOG_STATUS_FINISHED);
+    Require(GenericNoticeShown());
+    Require(sceWebBrowserDialogSetCookie(&cookie) == COMMON_DIALOG_ERROR_INVALID_STATE);
     Require(sceWebBrowserDialogUpdateStatus() == COMMON_DIALOG_STATUS_FINISHED);
+    Require(sceWebBrowserDialogSetCookie(&cookie) == 0);
+    ModalDialogReset_nid_postfix(ModalDialogAnyOwner);
+    ModalDialogSetPresenter_nid_postfix(false);
+    PsnDialogNoticeSetMode_nid_postfix(PsnDialogNoticeMode::Silent);
 
     result.result = 0x5a5a5a5a;
     Require(sceWebBrowserDialogGetResult(&result) == 0);
