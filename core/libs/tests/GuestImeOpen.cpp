@@ -893,8 +893,10 @@ void CheckMultilineHostNavigation() {
     text.text.windowID = 7;
     std::strcpy(text.text.text, "X");
 
-    const auto check = [&](SDL_Scancode scancode, uint16_t mods, const char16_t* expected, const char* message) {
-        Require(sceImeSetText(u"a\r\nbc\nd", 7) == 0, "host navigation set text");
+    const auto check = [&](SDL_Scancode scancode, uint16_t mods, const char16_t* expected, const char* message,
+                           const char16_t* initial = u"a\r\nbc\nd") {
+        const auto length = static_cast<uint32_t>(std::char_traits<char16_t>::length(initial));
+        Require(sceImeSetText(initial, length) == 0, "host navigation set text");
         Caret caret{};
         caret.index = 4;
         Require(sceImeSetCaret(&caret) == 0, "host navigation set caret");
@@ -910,6 +912,15 @@ void CheckMultilineHostNavigation() {
     check(SDL_SCANCODE_END, KMOD_NONE, u"a\r\nbcX\nd", "End moves to the end of the current line");
     check(SDL_SCANCODE_HOME, KMOD_LCTRL, u"Xa\r\nbc\nd", "Ctrl+Home moves to the start of the buffer");
     check(SDL_SCANCODE_END, KMOD_RCTRL, u"a\r\nbc\ndX", "Ctrl+End moves to the end of the buffer");
+
+    constexpr char16_t mixed[] = u"ab\u2028cd\u2029e";
+    check(SDL_SCANCODE_HOME, KMOD_NONE, u"ab\u2028Xcd\u2029e", "Unicode Home stops after line separator", mixed);
+    check(SDL_SCANCODE_END, KMOD_NONE, u"ab\u2028cdX\u2029e", "End stops before paragraph separator", mixed);
+    check(SDL_SCANCODE_HOME, KMOD_LCTRL, u"Xab\u2028cd\u2029e", "Ctrl+Home crosses line separator", mixed);
+    check(SDL_SCANCODE_END, KMOD_RCTRL, u"ab\u2028cd\u2029eX", "Ctrl+End crosses paragraph separator", mixed);
+    check(SDL_SCANCODE_HOME, KMOD_NONE, u"ab\vXcd\fe", "Home stops after vertical tab", u"ab\vcd\fe");
+    check(SDL_SCANCODE_END, KMOD_NONE, u"ab\vcdX\fe", "End stops before form feed", u"ab\vcd\fe");
+    check(SDL_SCANCODE_END, KMOD_NONE, u"ab\r\nX\u0085e", "End stays on an empty line", u"ab\r\n\u0085e");
 
     const auto edit = [&](uint32_t index, SDL_Scancode scancode, const char16_t* initial = u"a\r\nb") {
         Require(sceImeSetText(initial, static_cast<uint32_t>(std::char_traits<char16_t>::length(initial))) == 0, "set line break text");

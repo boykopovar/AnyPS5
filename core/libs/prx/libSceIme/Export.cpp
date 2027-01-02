@@ -61,6 +61,7 @@ constexpr int ErrorInternal = static_cast<int>(0x80bc00ffu);
 constexpr uint32_t ValidKeyboardModes = 0x0000007f;
 constexpr uint32_t TypeNumber = 4;
 constexpr uint32_t ValidOptions = 0x00007bff;
+constexpr char16_t LineBreaks[] = u"\r\n\f\v\u0085\u2028\u2029";
 constexpr uint32_t OptionMultiline = 0x00000001;
 constexpr uint32_t OptionUseOver2K = 0x00004000;
 constexpr uint32_t EnterLabelLast = 3;
@@ -493,7 +494,7 @@ void StepProjected(ProjectedSession& state, const PendingInput& pending, std::ui
         case ImeHostInputKind::Home: {
             std::size_t target = 0;
             if (input.moveToLineBoundary && multiline && state.caret > 0) {
-                const std::size_t previous = state.text.find_last_of(u"\r\n", state.caret - 1);
+                const std::size_t previous = state.text.find_last_of(LineBreaks, state.caret - 1);
                 if (previous != std::u16string::npos) target = previous + 1;
             }
             state.caret = static_cast<std::uint32_t>(target);
@@ -502,7 +503,7 @@ void StepProjected(ProjectedSession& state, const PendingInput& pending, std::ui
         case ImeHostInputKind::End: {
             std::size_t target = state.text.size();
             if (input.moveToLineBoundary && multiline) {
-                const std::size_t next = state.text.find_first_of(u"\r\n", state.caret);
+                const std::size_t next = state.text.find_first_of(LineBreaks, state.caret);
                 if (next != std::u16string::npos) target = next;
             }
             state.caret = static_cast<std::uint32_t>(target);
@@ -617,7 +618,7 @@ EditOutcome Apply(Session& session, const PendingInput& pending) {
         case ImeHostInputKind::Home: {
             std::size_t target = 0;
             if (input.moveToLineBoundary && (session.param.option & OptionMultiline) != 0 && session.caret > 0) {
-                const std::size_t previous = session.text.find_last_of(u"\r\n", session.caret - 1);
+                const std::size_t previous = session.text.find_last_of(LineBreaks, session.caret - 1);
                 if (previous != std::u16string::npos) target = previous + 1;
             }
             const std::size_t units = session.caret - target;
@@ -628,7 +629,7 @@ EditOutcome Apply(Session& session, const PendingInput& pending) {
         case ImeHostInputKind::End: {
             std::size_t target = session.text.size();
             if (input.moveToLineBoundary && (session.param.option & OptionMultiline) != 0) {
-                const std::size_t next = session.text.find_first_of(u"\r\n", session.caret);
+                const std::size_t next = session.text.find_first_of(LineBreaks, session.caret);
                 if (next != std::u16string::npos) target = next;
             }
             const std::size_t units = target - session.caret;
