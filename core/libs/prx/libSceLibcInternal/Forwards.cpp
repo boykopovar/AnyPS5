@@ -17,8 +17,6 @@ extern "C" int ScanfStringSecureVaList_nid_no_patch(const char* buffer, const ch
 
 extern "C" {
 
-[[noreturn]] void abort_nid_no_patch(std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t);
-
 void APS5_VABI _Assert_nid_disambig1_nid_postfix(const char* message, const char* location) {
     _Assert_nid_no_patch(message, location);
 }
@@ -69,7 +67,7 @@ double APS5_VABI _Cosh_nid_disambig1_nid_postfix(double x, double y) {
 }
 
 void APS5_VABI _Exit_nid_disambig1_nid_postfix(int code) {
-    _Exit_nid_no_patch(code);
+    LibcTerminateFrom_nid_no_patch(code, __builtin_return_address(0));
 }
 
 float APS5_VABI _FCosh_nid_disambig1_nid_postfix(float x, float y) {
@@ -476,7 +474,7 @@ void APS5_VABI _init_env_nid_disambig1_nid_postfix(void) {
 }
 
 [[noreturn]] void APS5_VABI abort_nid_disambig1_nid_postfix(void) {
-    abort_nid_no_patch(0, 0, 0, 0, 0, 0);
+    LibcAbortFrom_nid_no_patch(__builtin_return_address(0));
 }
 
 double APS5_VABI acos_nid_disambig1_nid_postfix(double x) {
@@ -578,7 +576,7 @@ std::div_t APS5_VABI div_nid_disambig1_nid_postfix(int numerator, int denominato
 }
 
 void APS5_VABI exit_nid_disambig1_nid_postfix(int code) {
-    LibcExit_nid_no_patch(code);
+    LibcExitFrom_nid_no_patch(code, __builtin_return_address(0));
 }
 
 double APS5_VABI exp_nid_disambig1_nid_postfix(double x) {
