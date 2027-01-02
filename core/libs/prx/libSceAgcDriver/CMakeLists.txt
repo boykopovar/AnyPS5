@@ -69,6 +69,19 @@ if(BUILD_TESTING AND WIN32)
 endif()
 
 if(BUILD_TESTING)
+    add_test_executable(agc_recording_turn_tests tests/RecordingTurn.cpp Execution/src/Driver/Draw/RecordingTurn.cpp)
+    target_include_directories(agc_recording_turn_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(agc_recording_turn_tests PRIVATE libc)
+    configure_windows_unwind(agc_recording_turn_tests)
+    add_test(NAME agc_recording_turn COMMAND agc_recording_turn_tests)
+    set_tests_properties(agc_recording_turn PROPERTIES TIMEOUT 30)
+    if(WIN32)
+        set_tests_properties(agc_recording_turn PROPERTIES ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+endif()
+
+if(BUILD_TESTING)
     add_test_executable(agc_aspect_fit_tests tests/AspectFit.cpp Execution/src/AspectFit.cpp)
     target_include_directories(agc_aspect_fit_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(agc_aspect_fit_tests PRIVATE libc)
@@ -486,6 +499,7 @@ set(agcDriverSources
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Driver/Draw/DrawDecode.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Driver/Draw/DrawLookup.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Driver/Draw/DrawPipeline.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Driver/Draw/RecordingTurn.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Driver/Draw/DrawPrecheck.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Driver/Draw/DrawRegisterKey.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Driver/Draw/DrawRelocate.cpp

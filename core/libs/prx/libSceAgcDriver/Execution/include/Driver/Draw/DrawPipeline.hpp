@@ -52,6 +52,20 @@ public:
     enum class CommitKind : std::uint8_t { Other, Draw, IndirectDraw, ColorMetadata, Dispatch, SampleDump, DmaFill, DmaWrite, DmaCopy, Store, EndOfPipe, Seal, SubmitEnd, Completion, BufferFill, Count };
 
     static DrawPipeline& Queue0();
+    class SideJob {
+    public:
+        explicit SideJob(std::uint32_t queue);
+        ~SideJob();
+        SideJob(const SideJob&) = delete;
+        SideJob& operator=(const SideJob&) = delete;
+        void End();
+
+    private:
+        bool begun;
+    };
+    struct LeaveSideTurn {
+        ~LeaveSideTurn();
+    };
     static std::size_t Depth();
     static std::size_t ResumeDepth();
     static std::size_t QueuedItems();

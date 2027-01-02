@@ -56,6 +56,7 @@ void noteRingPacket(std::uint32_t queueId, std::uint64_t serial, std::uint32_t o
         if ((header & 0xfcu) == 0 || sub == 0x0b || sub == 0x0c) return;
     }
     ringOrder.afterDispatch = false;
+    if (queueId != 0) static_cast<void>(DrawPipeline::LeaveSideTurn{});
 }
 
 bool orderedFills() {
@@ -235,6 +236,7 @@ void Driver::execute(Submission& submission) {
     const bool pipelined = submission.queue == 0 && DrawPipeline::Depth() != 0;
     static const bool orderedWaits = std::getenv("APS5_PIPELINE_DRAIN_LABELS") == nullptr;
     DrawPipeline::Active() = pipelined;
+    const DrawPipeline::LeaveSideTurn leaveSideTurn;
     struct PipelineDrain {
         bool pipelined;
         ~PipelineDrain() {
@@ -401,7 +403,7 @@ void Driver::execute(Submission& submission) {
         }
         if (APS5_ENABLE_TIMING_LOG && submission.queue == 0 && pendingFrameTiming == nullptr) includeTimingSubmission(submission, false);
         PerformanceContext timingContext(submission.queue == 0 ? pendingFrameTiming.get() : FrameTiming::Async());
-        if (Graphics::Recorder::DispatchOverlapEnabled()) noteRingPacket(submission.queue, submission.serial, opcode, header);
+        noteRingPacket(submission.queue, submission.serial, opcode, header);
         PerformanceTimer timing("Driver.Packet");
         if (!predicated) noteLabelIssue(packet, submission.queue);
         if (!predicated && LabelLedgerEnabled()) LedgerReached(submission.queue, submission.serial, cursor, packet);

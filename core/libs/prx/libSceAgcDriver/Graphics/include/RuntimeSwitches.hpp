@@ -63,6 +63,7 @@ enum class RuntimeSwitch : std::size_t {
     NoDepthUnitRead,
     NoBindlessDccKeep,
     NoGpuSingleKeys,
+    NoRecordingTurns,
     Count,
 };
 

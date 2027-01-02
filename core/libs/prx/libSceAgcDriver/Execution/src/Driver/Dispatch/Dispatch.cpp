@@ -1456,6 +1456,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
             }
         }
         GuestMemory::TagGpuLockSite(indirectArguments != 0 ? GuestMemory::GpuLockSite::Indirect : GuestMemory::GpuLockSite::Dispatch);
+        DrawPipeline::SideJob sideJob(submission.queue);
         std::unique_lock gpuLock(GuestMemory::GpuMutex());
         phaseTiming.Phase(PhaseLockWait);
         if (!captureChecked) {
@@ -1463,6 +1464,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
             runCaptureCheckHook();
             if (capturedMemoryChanged(captured, snapshots, captureLinking, compareRequired())) {
                 gpuLock.unlock();
+                sideJob.End();
                 const RecaptureScope recapture;
                 dispatch(queue, packet, submission, indirectArguments);
                 return;
