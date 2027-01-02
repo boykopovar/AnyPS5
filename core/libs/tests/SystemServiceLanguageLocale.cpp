@@ -41,6 +41,8 @@ void RequireBcp47Parsing() {
         {"no-nyn", "no", "", ""},
         {"en-yue-US", "en", "", "US"},
         {"ZH-HANT", "zh", "Hant", ""},
+        {"zh-CHT", "zh", "Hant", ""},
+        {"zh-CHS", "zh", "Hans", ""},
         {"sr-Latn-RS", "sr", "Latn", "RS"},
         {"fil", "fil", "", ""},
         {"en-US-u-ca-gregory", "en", "", "US"},
@@ -176,6 +178,7 @@ void RequireIberianRows() {
 void RequireChineseRows() {
     using namespace SystemServiceLocale;
     constexpr LocaleLanguage entries[] = {
+        {"zh-cht", ChineseTraditional}, {"ZH_CHT.UTF-8", ChineseTraditional}, {"zh-CHS", ChineseSimplified},
         {"zh", ChineseSimplified}, {"zh-CN", ChineseSimplified}, {"zh_CN.UTF-8", ChineseSimplified}, {"zh-SG", ChineseSimplified}, {"zh_SG.utf8", ChineseSimplified},
         {"zh-Hans", ChineseSimplified}, {"zh-Hans-CN", ChineseSimplified}, {"zh-hans-sg", ChineseSimplified}, {"zh-Latn", ChineseSimplified}, {"zh-MY", ChineseSimplified},
         {"zh-Hant", ChineseTraditional}, {"zh-Hant-TW", ChineseTraditional}, {"zh_Hant_TW.UTF-8", ChineseTraditional}, {"zh-TW", ChineseTraditional}, {"zh_TW.UTF-8", ChineseTraditional},
@@ -324,6 +327,8 @@ void RequirePosixLanguageFallback() {
         std::vector<std::string> notices;
         Require(Resolve(Posix({{"LANG", "de_DE.UTF-8"}, {"LANGUAGE", preference}}), notices) == language && notices.size() == noticeCount, preference);
     };
+    require("zh-CHT:en", ChineseTraditional, 0);
+    require("zh-CHS:zh-TW", ChineseSimplified, 0);
     for (const std::string marker : {"C", "POSIX", "C.UTF-8"}) {
         require("lt:" + marker + ":fr", EnglishUs, 1);
         require("lt:" + marker, EnglishUs, 1);
