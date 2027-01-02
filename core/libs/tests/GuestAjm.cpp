@@ -1610,6 +1610,46 @@ std::vector<std::int16_t> DecodeAt9Superframe(std::uint32_t context, const std::
     return pcm;
 }
 
+void TestAt9DecodeSingle(std::uint32_t context) {
+    const std::uint8_t config[4] = {0xFE, 0x70, 0x0B, 0xF0};
+    std::vector<std::uint8_t> stream;
+    for (std::uint32_t frame = 0; frame < 4; ++frame) {
+        const auto block = SyntheticAt9Block({0x00, 0xA5, 27}, frame);
+        stream.insert(stream.end(), block.begin(), block.end());
+    }
+    stream.resize(384, 0x01);
+    const auto reference = DecodeAt9Superframe(context, config, stream, 1);
+    std::uint32_t instance = 0;
+    Require(sceAjmInstanceCreate(context, 1, 0, &instance) == 0);
+    std::vector<std::uint8_t> batch(4096);
+    AjmBatchInfo info{};
+    std::int32_t initResult[2] = {-1, -1};
+    Require(sceAjmBatchInitialize(batch.data(), batch.size(), &info) == 0);
+    Require(sceAjmBatchJobInitialize(&info, instance, config, sizeof(config), initResult) == 0);
+    Submit(context, info);
+    Require(initResult[0] == 0);
+    std::size_t offset = 0;
+    for (std::size_t sample = 0; sample < reference.size(); sample += 256) {
+        std::array<std::int16_t, 1024> pcm;
+        pcm.fill(12345);
+        DecodeSideband decoded{};
+        Require(sceAjmBatchInitialize(batch.data(), batch.size(), &info) == 0);
+        Require(sceAjmBatchJobDecodeSingle(&info, instance, stream.data() + offset, stream.size() - offset, pcm.data(), sizeof(pcm), &decoded) == 0);
+        Submit(context, info);
+        if (decoded.outputWritten != 256 * 2) {
+            std::fprintf(stderr, "ATRAC9 DecodeSingle wrote %d bytes, expected one 512-byte frame\n", decoded.outputWritten);
+            std::abort();
+        }
+        Require(decoded.result == 0 && decoded.totalDecodedSamples == sample + 256);
+        Require(decoded.inputConsumed > 0 && static_cast<std::size_t>(decoded.inputConsumed) <= stream.size() - offset);
+        offset += decoded.inputConsumed;
+        Require(std::equal(pcm.begin(), pcm.begin() + 256, reference.begin() + sample));
+        Require(std::all_of(pcm.begin() + 256, pcm.end(), [](std::int16_t value) { return value == 12345; }));
+    }
+    Require(offset == stream.size());
+    Require(sceAjmInstanceDestroy(context, instance) == 0);
+}
+
 void TestMultichannelAt9(std::uint32_t context) {
     constexpr int invalidParameter = static_cast<int>(0x80930005);
     const std::uint8_t thirdOrder[4] = {0x30, 0x73, 0xC1, 0x7E};
@@ -4693,6 +4733,7 @@ int main(int argc, char** argv) {
     TestBatchContextOwnership(context);
     TestControlAt9(context);
     TestMultichannelAt9(context);
+    TestAt9DecodeSingle(context);
     TestAt9ParseConfigConsoleWords();
     TestControlMp3(context);
     TestControlOpus(context);
