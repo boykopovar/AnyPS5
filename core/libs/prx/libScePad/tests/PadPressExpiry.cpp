@@ -491,6 +491,23 @@ void CheckInteractions() {
     Expect("expired before the first read", 0);
 
     Begin();
+    Publish(L2 | R2, 210, 180);
+    nowUs += 10000;
+    Publish(L2 | R2, 73, 1);
+    Expect("partly released triggers still held", L2 | R2, 73, 1);
+
+    Begin();
+    Publish(L2 | R2, 210, 180);
+    Publish(R2, 73);
+    Expect("L2 released while R2 stays down", L2 | R2, 73, 180);
+    Expect("only R2 remains held", R2, 73);
+
+    Begin();
+    Tap(L2 | R2);
+    Expect("digital trigger taps", L2 | R2, 255, 255);
+    Expect("digital trigger taps consumed", 0);
+
+    Begin();
     Tap(R2, 225);
     nowUs += 60000;
     Tap(Cross);

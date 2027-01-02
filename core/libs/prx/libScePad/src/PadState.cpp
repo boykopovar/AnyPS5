@@ -618,9 +618,13 @@ void Pad::ReadState(int port, PadData& data) {
         }
         const bool clicked = slot.pressedClickAt && now - *slot.pressedClickAt <= expiry;
         if (slot.pressedTouchKey && !clicked && (injected.hasTouch || data.touch_data_touch_num != 0)) slot.pressedSinceRead &= ~0x100000u;
+        const auto tapped = slot.pressedSinceRead & ~data.buttons;
+        const auto tapPressure = [](std::uint8_t current, std::uint8_t pressed) -> std::uint8_t {
+            return pressed == 0 ? 255 : std::max(current, pressed);
+        };
+        if (tapped & 0x100u) data.analog_buttons_l2 = tapPressure(data.analog_buttons_l2, slot.pressedAnalogL2);
+        if (tapped & 0x200u) data.analog_buttons_r2 = tapPressure(data.analog_buttons_r2, slot.pressedAnalogR2);
         data.buttons |= slot.pressedSinceRead;
-        if (slot.pressedSinceRead & 0x100u) data.analog_buttons_l2 = std::max(data.analog_buttons_l2, slot.pressedAnalogL2);
-        if (slot.pressedSinceRead & 0x200u) data.analog_buttons_r2 = std::max(data.analog_buttons_r2, slot.pressedAnalogR2);
         if ((slot.pressedSinceRead & 0x100000u) && !injected.hasTouch && data.touch_data_touch_num == 0) FillContacts(data, slot.pressedTouch);
     }
     slot.pressedSinceRead = 0;
