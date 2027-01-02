@@ -424,14 +424,17 @@ struct DeferredBatch {
     std::vector<std::function<void()>> completions;
     ParkedBatches parked{nullptr, nullptr};
 };
-struct DeferredBatchesTag {};
-auto& DeferredBatches() { return HostThreadLocal<std::vector<DeferredBatch>, DeferredBatchesTag>(); }
-struct DeferredBytesTag {};
-auto& DeferredBytes() { return HostThreadLocal<std::size_t, DeferredBytesTag>(); }
-std::vector<DeferredBatch> TakeDeferred() {
-    auto taken = std::move(DeferredBatches());
-    DeferredBatches().clear();
-    DeferredBytes() = 0;
+struct DeferredState {
+    std::vector<DeferredBatch> batches;
+    std::size_t bytes = 0;
+};
+struct DeferredStateTag {};
+DeferredState& Deferred() { return HostThreadLocal<DeferredState, DeferredStateTag>(); }
+DeferredState* DeferredIfPresent() noexcept { return HostThreadLocalIfPresent<DeferredState, DeferredStateTag>(); }
+std::vector<DeferredBatch> TakeDeferred(DeferredState& state) noexcept {
+    auto taken = std::move(state.batches);
+    state.batches.clear();
+    state.bytes = 0;
     return taken;
 }
 std::atomic<std::uint64_t> deferredPending{0};
@@ -546,19 +549,22 @@ void JoinReleaseThread() {
 // The unlock hook: hands what this thread deferred to the release thread, or destroys it here
 // (APS5_RELEASE_ON_UNLOCK=1, the queue is full or stopping, or the hand-off cannot be made).
 void ReleaseDeferredKeeps() {
-    if (DeferredBatches().empty()) return;
+    auto* deferred = DeferredIfPresent();
+    if (deferred == nullptr || deferred->batches.empty()) return;
     // Taken off the thread's list first: a destructor that took and released the mutex (none is
     // known to) would re-enter here and must find nothing.
-    auto releasing = TakeDeferred();
+    auto releasing = TakeDeferred(*deferred);
     if (ReleaseOnUnlock()) {
         DestroyDeferred(std::move(releasing), false);
         return;
     }
-    auto& queue = ReleaseThreadQueue();
+    ReleaseQueue* releaseQueue = nullptr;
     const bool profile = DrawProfiled();
     bool handedOff = false;
     bool overBound = false;
     try {
+        releaseQueue = &ReleaseThreadQueue();
+        auto& queue = *releaseQueue;
         std::lock_guard lock(queue.mutex);
         if (queue.items.size() + releasing.size() > ReleaseQueueBound()) {
             overBound = true;
@@ -588,7 +594,7 @@ void ReleaseDeferredKeeps() {
         DestroyDeferred(std::move(releasing), false);
         return;
     }
-    queue.wake.notify_one();
+    releaseQueue->wake.notify_one();
 }
 // Lock-free state of the active recorder's open batch, read by the queue workers between packets
 // and inside WAIT_REG_MEM polls (see the static readers in Recorder.hpp). Written under the mutex.
@@ -1770,7 +1776,7 @@ Recorder::~Recorder() {
     // other threads (an unlock hook that found the queue stopping or full) are waited for before
     // the caller destroys the device. The count is global: a newer recorder's batches (device
     // replacement) are waited for too, which only prolongs the spin.
-    if (!DeferredBatches().empty()) DestroyDeferred(TakeDeferred(), false);
+    if (auto* deferred = DeferredIfPresent(); deferred != nullptr && !deferred->batches.empty()) DestroyDeferred(TakeDeferred(*deferred), false);
     JoinReleaseThread();
     while (deferredPending.load(std::memory_order_acquire) != 0) std::this_thread::yield();
     {
@@ -2566,7 +2572,7 @@ std::uint64_t Recorder::ReapsWithWork() {
 }
 
 void Recorder::DestroyThreadDeferred() {
-    DestroyDeferred(TakeDeferred(), false);
+    if (auto* deferred = DeferredIfPresent(); deferred != nullptr) DestroyDeferred(TakeDeferred(*deferred), false);
 }
 
 VkCommandBuffer Recorder::Commands(PassBreak closedBy, VkAccessFlags* coveredAccess, VkPipelineStageFlags* coveredStages) {
@@ -4883,7 +4889,7 @@ void Recorder::BoundKeptBytes() {
     if (!GuestMemory::GpuMutex().HeldByThisThread()) return;
     if (validationFailure != nullptr) DrainValidationFailure();
     if (open != nullptr && open->keptBytes >= KeptBytesBudget) Submit();
-    if (DeferredBytes() != 0 && inFlightKeptBytes + DeferredBytes() > 2 * KeptBytesBudget) DestroyDeferred(TakeDeferred(), false);
+    if (auto* deferred = DeferredIfPresent(); deferred != nullptr && deferred->bytes != 0 && inFlightKeptBytes + deferred->bytes > 2 * KeptBytesBudget) DestroyDeferred(TakeDeferred(*deferred), false);
     while (!inFlight.empty() && inFlightKeptBytes > 2 * KeptBytesBudget) {
         try {
             finish(true, 4, true);
@@ -6908,7 +6914,7 @@ void Recorder::FlushDeferredReleases() {
 }
 
 void Recorder::ReleaseFinishedKeeps() {
-    DestroyDeferred(TakeDeferred(), false);
+    if (auto* deferred = DeferredIfPresent(); deferred != nullptr) DestroyDeferred(TakeDeferred(*deferred), false);
 }
 
 void Recorder::SyncThrough(std::uint64_t address, std::size_t bytes, bool waitUnlocked) {
@@ -7499,20 +7505,13 @@ void Recorder::finish(bool wait, int source, bool releaseNow, bool publishAction
     // reaped or synced the batch. Inside them the flush hook makes no pending-write wait (SyncThrough).
     const bool profile = DrawProfiled();
     const auto completionStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-    std::size_t ran = 0;
-    bool stopped = batch->completions.empty() && deviceLost;
     {
         struct InCompletion {
             InCompletion() { HostThreadSlot<int, CompletionDepthSlot>::Set(completionDepth() + 1); }
             ~InCompletion() { HostThreadSlot<int, CompletionDepthSlot>::Set(completionDepth() - 1); }
         } inCompletion;
         for (auto& action : batch->completions) {
-            if (deviceLost) {
-                stopped = true;
-                break;
-            }
-            if (validationFailure != nullptr) break;
-            ++ran;
+            if (deviceLost || validationFailure != nullptr) break;
             try {
                 try {
                     action();
@@ -7539,7 +7538,8 @@ void Recorder::finish(bool wait, int source, bool releaseNow, bool publishAction
             }
         }
     }
-    if (stopped) skipCompletions(*batch, ran != batch->completions.size());
+    const bool stopped = deviceLost;
+    if (stopped) skipCompletions(*batch, !batch->completions.empty());
     if (!batch->completions.empty()) KernelWakeSleepers_nid_no_patch();
     if (profile) holdCounters.completions += batch->completions.size();
     const auto keptStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -7555,9 +7555,10 @@ void Recorder::finish(bool wait, int source, bool releaseNow, bool publishAction
         // destroys the batch's objects here, under the mutex, counts nothing the destructor would
         // wait for and must not escape (the rest of finish() releases the fence and command buffer).
         try {
-            DeferredBatches().push_back({std::move(batch->kept), std::move(batch->completions), ParkedBatches{batch->parked.release(), [](void* parked) { delete static_cast<Batch*>(parked); }}});
+            auto& deferred = Deferred();
+            deferred.batches.push_back({std::move(batch->kept), std::move(batch->completions), ParkedBatches{batch->parked.release(), [](void* parked) { delete static_cast<Batch*>(parked); }}});
             deferredPending.fetch_add(1, std::memory_order_acq_rel);
-            DeferredBytes() += batch->keptBytes + batch->parkedBytes;
+            deferred.bytes += batch->keptBytes + batch->parkedBytes;
         } catch (...) {
         }
         batch->completions.clear();

@@ -1155,6 +1155,42 @@ void TeardownLosingInCompletion(Mode mode) {
     ExpectNoLeaks(mode);
 }
 
+void SyncLosingInLastCompletion(Mode mode, bool last) {
+    const std::string what = std::string("a sync whose batch lost the device in its ") + (last ? "last" : "first of two") + (last ? " completion" : " completions");
+    Begin(mode);
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    unsigned losing = 0;
+    unsigned other = 0;
+    unsigned discarded = 0;
+    bool threw = false;
+    {
+        const auto recorder = Make(mode);
+        auto* self = recorder.get();
+        if (last) recorder->OnComplete([&other] { ++other; });
+        recorder->OnComplete([&losing, self] {
+            ++losing;
+            mock.submitResult = VK_ERROR_DEVICE_LOST;
+            try {
+                Batch(*self, 4);
+            } catch (const std::exception&) {
+            }
+        });
+        if (!last) recorder->OnComplete([&other] { ++other; });
+        recorder->OnDiscard([&discarded] { ++discarded; });
+        Batch(*recorder, 0);
+        try {
+            recorder->Sync();
+        } catch (const std::exception& error) {
+            threw = std::string_view(error.what()).find("recorder batch finished after a device loss") != std::string_view::npos;
+        }
+        Expect(mode, AgcDriver::Graphics::RecorderTestAccess::DeviceLost(*recorder), what + ": the recorder did not take the loss");
+        Expect(mode, threw, what + " did not report the loss");
+        Expect(mode, losing == 1 && other == (last ? 1u : 0u), what + " ran the losing completion " + Count(losing) + " times and the other " + Count(other) + " times");
+        Expect(mode, discarded == 1, what + " ran its discard action " + Count(discarded) + " times, not once");
+    }
+    ExpectNoLeaks(mode);
+}
+
 void QueryLossAfterWait(Mode mode) {
     const std::string what = "a sync whose batch stamp read lost the device after the wait";
     Begin(mode);
@@ -2272,6 +2308,8 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
             TeardownAfterLoss(mode, Loss::SerialWait);
             TeardownAfterLoss(mode, Loss::Poll);
             TeardownLosingInCompletion(mode);
+            SyncLosingInLastCompletion(mode, true);
+            SyncLosingInLastCompletion(mode, false);
             TeardownAfterWatcherLoss(mode, false);
             TeardownAfterWatcherLoss(mode, true);
             TeardownAfterUnlockedWaitLoss(mode);
