@@ -1,7 +1,9 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/FilesystemForwards.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libkernel/include/Api.hpp"
+#include "GuardedBuffer.hpp"
 
 #include <array>
 #include <cstddef>
@@ -327,6 +329,37 @@ void CheckOperations() {
     enter(base, 0);
 }
 
+template <typename TOperation>
+void RequireFault(TOperation operation, const char* name) {
+    bool faulted = false;
+    try {
+        operation();
+    } catch (const GuestFaultError&) {
+        faulted = true;
+    }
+    Require(faulted, "no guest fault from", name);
+}
+
+void CheckFaults() {
+    ErrorCode code;
+    GuardedBuffer inaccessible;
+    auto* const text = inaccessible.At(24);
+    inaccessible.NoAccess();
+    RequireFault([&] { FileSize(text, &code); }, "__file_size of an unreadable path");
+    alignas(8) std::array<unsigned char, 24> path{};
+    const std::array<std::uint64_t, 3> header{33, 24, reinterpret_cast<std::uint64_t>(text)};
+    std::memcpy(path.data(), header.data(), sizeof(header));
+    RequireFault([&] { FileSize(path.data(), &code); }, "__file_size of an unreadable long path");
+
+    GuardedBuffer readOnly;
+    auto* const result = readOnly.At(24);
+    readOnly.ReadOnly();
+    RequireFault([&] { GetCurrent(result, &code); }, "__current_path with a read-only result");
+    RequireFault([&] { Status(result, GuestPath("t"), &code); }, "__status with a read-only result");
+    GuardedBuffer cut;
+    RequireFault([&] { Status(cut.At(4), GuestPath("t"), &code); }, "__status with unwritable permissions");
+}
+
 void WriteFile(const std::filesystem::path& path) {
     std::ofstream(path, std::ios::binary) << "hello";
 }
@@ -584,6 +617,7 @@ int main() {
     Require(stat_nid_postfix("f", &attributes) == 0 && attributes.st_size == 5, "libkernel stat of the test file");
     const auto before = liveAllocations;
     CheckOperations();
+    CheckFaults();
     CheckSymlinkStatus(host);
     CheckLastWriteTime();
     CheckRemoveAll(host);
