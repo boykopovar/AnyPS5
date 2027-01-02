@@ -154,6 +154,7 @@ constexpr EncodingName kEncodingNames[] = {
     {u"utf-16be", Encoding::Utf16BigEndian}, {u"unicodefffe", Encoding::Utf16BigEndian},
 };
 
+constexpr std::u16string_view kReplacedEncodings[] = {u"csiso2022kr", u"hz-gb-2312", u"iso-2022-cn", u"iso-2022-cn-ext", u"iso-2022-kr", u"replacement"};
 constexpr std::u16string_view kHeadElements[] = {u"base", u"link", u"meta", u"noscript", u"object", u"script", u"style", u"title"};
 constexpr std::u16string_view kRawTextElements[] = {u"iframe", u"noembed", u"noframes", u"style", u"xmp"};
 
@@ -415,6 +416,15 @@ std::u16string_view KnownNameOf(Encoding encoding) {
     case Encoding::Unknown: break;
     }
     return {};
+}
+
+std::optional<std::u16string> DecodePlainAscii(std::span<const std::uint8_t> bytes, std::u16string_view encoding) {
+    const auto known = EncodingOf(encoding);
+    const bool isReplaced = std::ranges::find(kReplacedEncodings, Lowered(encoding)) != std::end(kReplacedEncodings);
+    if (isReplaced || known == Encoding::Utf16LittleEndian || known == Encoding::Utf16BigEndian) return std::nullopt;
+    const auto isPlain = [](std::uint8_t byte) { return (byte >= 0x20 && byte < 0x7f) || byte == '\t' || byte == '\n' || byte == '\f' || byte == '\r'; };
+    if (!std::ranges::all_of(bytes, isPlain)) return std::nullopt;
+    return std::u16string(bytes.begin(), bytes.end());
 }
 
 DecodedDocument DecodeDocument(std::span<const std::uint8_t> bytes, const std::u16string& encoding, const std::u16string& defaultEncoding, bool isMarkup) {

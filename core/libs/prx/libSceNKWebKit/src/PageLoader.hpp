@@ -218,7 +218,6 @@ struct DocumentLoad {
     std::string userAgent;
     bool hasToldTitle = false;
     bool isTitleArriving = false;
-    std::size_t readLength = 0;
     bool hasOpenQuestion = false;
     bool hasLostData = false;
     bool isStillParsing = false;

@@ -375,8 +375,53 @@ void TestHeldText() {
     requireNoText(scene);
 }
 
+void APS5_VABI TakeContents(const void* answer, const void*, void* context) {
+    *static_cast<std::string*>(context) = TextOf(Owned(WKRetain(answer)));
+}
+
+void TestPlainTextWithoutItsEncoding() {
+    const std::string head = "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nContent-Type: text/", text = "plain ~ text", rest = " and more";
+    server->Serve("plain", {{head + "plain\r\n\r\n" + text, true, rest}});
+    server->Serve("markup", {{head + "html\r\n\r\n<p>x", true}});
+    for (const auto& [encoding, usesDetector] : {std::pair("windows-1252", false), std::pair("shift_jis", false), std::pair("windows-1252", true)}) {
+        NetworkScene scene;
+        SetEncoding(scene, encoding, usesDetector);
+        scene.LoadURL("plain");
+        scene.RunUntil({"\ncommit"});
+        const auto requireContents = [&](const std::string& expected) {
+            std::string contents;
+            WKPageGetContentsAsString(scene.page, &contents, &TakeContents);
+            RunUntilIdle();
+            RequireText(contents, expected);
+        };
+        RequireText(AnswersOf(scene).substr(0, text.size() + 10), "source '" + text + "' ");
+        requireContents(text);
+        const double progress = WKPageGetEstimatedProgress(scene.page);
+        server->SendRest();
+        const auto end = std::chrono::steady_clock::now() + kLongestWait;
+        while (WKPageGetEstimatedProgress(scene.page) == progress && std::chrono::steady_clock::now() < end) RunUntilIdle();
+        Require(WKPageGetEstimatedProgress(scene.page) > progress);
+        requireContents(text);
+        RequireText(AnswersOf(scene).substr(0, text.size() + 10), "source '" + text + "' ");
+        WKPageStopLoading(scene.page);
+        RunUntilIdle();
+        requireContents(text + rest);
+    }
+    std::string answers;
+    NetworkScene scene;
+    SetEncoding(scene, "shift_jis", false);
+    scene.LoadURL("markup");
+    scene.RunUntil({"\ncommit"});
+    AskForContent(scene, answers);
+    RequireText(Stopped(&RunUntilIdle), "WKPageGetSourceForFrame: the encoding \"shift_jis\" not implemented");
+    RunUntilIdle();
+    RequireText(answers, "data '<p>x' ");
+    WKPageStopLoading(scene.page);
+    scene.RunUntil({"\nbroken"});
+}
+
 }  // namespace
 
 int main() {
-    RunNetworkTests({&TestCutOff, &TestSource, &TestStop, &TestStateChanges, &TestLateData, &TestLateRefusal, &TestLateTitle, &TestTitleInParts, &TestNeedsInParts, &TestHeldText});
+    RunNetworkTests({&TestCutOff, &TestSource, &TestStop, &TestStateChanges, &TestLateData, &TestLateRefusal, &TestLateTitle, &TestTitleInParts, &TestNeedsInParts, &TestHeldText, &TestPlainTextWithoutItsEncoding});
 }

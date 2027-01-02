@@ -819,6 +819,7 @@ void AttributeAdded(Element& element, const Attribute& attribute) {
     if (IsLinkAttribute(element, attribute)) element.nodeFlags |= NodeFlagIsLink;
     if (IsAttributeNamed(attribute, NodeName::classAttr)) ClassAttributeChanged(element);
     if (IsAttributeNamed(attribute, NodeName::actionAttr) && HasElementName(element, ElementName::HTML_form)) CheckFormAction(element);
+    if (IsAttributeNamed(attribute, NodeName::autofocusAttr)) UnsupportedStateOf(DocumentOf(element)).hasAutofocus = true;
     const bool isWheelHandler = IsAttributeNamed(attribute, NodeName::onwheelAttr) || IsAttributeNamed(attribute, NodeName::onmousewheelAttr);
     if (isWheelHandler && (HasFlag(element, NodeFlagIsHTMLElement) || HasFlag(element, NodeFlagIsSVGElement))) UnsupportedStateOf(DocumentOf(element)).hasWheelEventHandler = true;
     if (IsAttributeNamed(attribute, NodeName::nameAttr)) {

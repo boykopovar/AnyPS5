@@ -20,6 +20,7 @@ struct DecodedDocument {
 };
 
 std::optional<std::u16string> Decode(std::span<const std::uint8_t> bytes, Encoding encoding);
+std::optional<std::u16string> DecodePlainAscii(std::span<const std::uint8_t> bytes, std::u16string_view encoding);
 DecodedDocument DecodeDocument(std::span<const std::uint8_t> bytes, const std::u16string& encoding, const std::u16string& defaultEncoding, bool isMarkup);
 std::u16string_view KnownNameOf(Encoding encoding);
 const void* QueryEncodingOf(std::u16string_view knownEncoding);

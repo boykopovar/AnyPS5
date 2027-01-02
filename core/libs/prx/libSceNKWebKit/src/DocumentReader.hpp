@@ -5,6 +5,7 @@
 #include "prx/libSceNKWebKit/src/DocumentNeeds.hpp"
 #include "prx/libSceNKWebKit/src/DomTree.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -30,6 +31,7 @@ struct LoadedDocument {
     std::optional<std::u16string> title;
     bool isTitleOpen = false;
     Dom::InsecureContent insecureContent{};
+    std::size_t readLength = 0;
 };
 
 LoadedDocument ReadDocument(const DocumentSource& source, const DocumentSettings& settings, WebCoreAbi::Settings* pageSettings, const std::string& caller);

@@ -76,6 +76,7 @@ std::optional<std::u16string> TitleOf(const Dom::Document& document) {
 
 LoadedDocument ReadDocument(const DocumentSource& source, const DocumentSettings& settings, WebCoreAbi::Settings* pageSettings, const std::string& caller) {
     LoadedDocument result{DecodeDocument(source.bytes, source.encoding, settings.defaultEncoding, source.isMarkup), nullptr, std::nullopt};
+    result.readLength = source.bytes.size();
     if (!result.decoded.text) return result;
     const Dom::LoadedPage page{WtfAbi::MakeString(source.mimeType), WtfAbi::MakeString(KnownNameOf(result.decoded.decodedAs)), settings.origin, settings.isHttpEquivEnabled, settings.secureSchemes,
         source.contentLanguage.empty() ? WtfAbi::String() : WtfAbi::MakeString(source.contentLanguage), source.hasContentSecurityPolicy, source.lastModified};

@@ -12,6 +12,8 @@ namespace NKWebKit {
 namespace {
 
 std::atomic<bool> wasKeygenElementEnabled{false};
+std::atomic<bool> wasFocusVisibleSwitchedOff{false};
+std::atomic<bool> wasHasSwitchedOff{false};
 
 enum class FeatureKind { None, Boolean, Experimental, Internal, Unverified };
 
@@ -622,11 +624,22 @@ void Preferences::Set(std::u16string_view key, Value value) {
 }
 
 void Preferences::SetExperimentalFeature(std::u16string_view key, bool value) {
-    if (IsFeatureOf(FeatureKind::Experimental, key)) Set(key, value);
+    if (!IsFeatureOf(FeatureKind::Experimental, key)) return;
+    if (!value && key == u"FocusVisibleEnabled") wasFocusVisibleSwitchedOff = true;
+    if (!value && key == u"HasPseudoClassEnabled") wasHasSwitchedOff = true;
+    Set(key, value);
 }
 
 bool Preferences::WasKeygenElementEnabled() {
     return wasKeygenElementEnabled;
+}
+
+bool Preferences::WasFocusVisibleSwitchedOff() {
+    return wasFocusVisibleSwitchedOff;
+}
+
+bool Preferences::WasHasSwitchedOff() {
+    return wasHasSwitchedOff;
 }
 
 void Preferences::SetInternalDebugFeature(std::u16string_view key, bool value) {

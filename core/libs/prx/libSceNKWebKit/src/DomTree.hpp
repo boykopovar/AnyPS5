@@ -121,6 +121,7 @@ struct UnsupportedState {
     bool isOriginUnknown{};
     bool hasWheelEventHandler{};
     bool hasUncertainFormAction{};
+    bool hasAutofocus{};
     InsecureContent insecureContent{};
 };
 

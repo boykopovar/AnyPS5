@@ -979,6 +979,7 @@ void TestDocumentsThatStop() {
         {"<svg xmlns:xlink=x><use xmlns:xlink='http://www.w3.org/1999/xlink'><set attributeName=xlink:href to='x#a'/></use></svg>", "the element set"},
         {"<svg><rect fill='url( \"x#a\")'/></svg>", "the style text url("},
         {"<svg><path clip-path='url(x#a)'/></svg>", "the style text url("},
+        {"<svg><path clip-path='\\75rl(x#a)'/></svg>", "the style text url("},
         {"<svg><path cursor='url(x#a)'/></svg>", "the style text url("},
         {"<svg><path filter='url(x#a)'/></svg>", "the style text url("},
         {"<svg><path marker-end='url(x#a)'/></svg>", "the style text url("},
@@ -990,9 +991,16 @@ void TestDocumentsThatStop() {
         {"<svg><path><animate attributeName=fill from='url(x#a)'/></path></svg>", "the style text url("},
         {"<svg><path><animate attributeName=fill to='url(x#a)'/></path></svg>", "the style text url("},
         {"<svg><path><animate attributeName=fill values='red;url(x#a)'/></path></svg>", "the style text url("},
-        {"<svg><path mask='u\\72l(x#a)'/></svg>", "the style text \\"},
+        {"<svg><path><animate attributeName=mask values='/*;url(x#a)'/></path></svg>", "the style text url("},
+        {"<svg><path><animate attributeName=mask values='\\;url(x#a)'/></path></svg>", "the style text url("},
+        {"<svg><path><animate attributeName=cursor values='/*;url(x#a),auto'/></path></svg>", "the style text url("},
+        {"<svg><path><animate attributeName=mask values='\";url(x#a);\"'/></path></svg>", "the style text url("},
+        {"<svg><path><animate attributeName=mask values='&#x3000;url(x#a)'/></path></svg>", "the style text url("},
+        {"<svg><path><animate attributeName=cursor values='red;&#x2003;&#x2028;url(x#a),auto'/></path></svg>", "the style text url("},
+        {"<svg><feImage><animate attributeName=href values='#&#11;&#x3000;'/></feImage></svg>", "the element animate"},
+        {"<svg><path mask='u\\72l(x#a)'/></svg>", "the style text url("},
         {"<svg><path mask='image-set(\"x\" 1x)'/></svg>", "the style text image-set("},
-        {"<svg><path><animate attributeName=mask to='u\\72l(x#a)'/></path></svg>", "the style text \\"},
+        {"<svg><path><animate attributeName=mask to='u\\72l(x#a)'/></path></svg>", "the style text url("},
         {"<link rel=stylesheet href=x>", "the element link"},
         {"<link rel='alternate\nStyleSheet' type='text/css; a=b' href=x>", "the element link"},
         {"<link rel=preload href=x as=image>", "the element link"},
@@ -1028,12 +1036,18 @@ void TestDocumentsThatStop() {
         {"<meta http-equiv=Refresh content=0>", "the http-equiv refresh"},
         {"<p style='background: URL(x)'>", "the style text url("},
         {"<p style='background: url&#40;x)'>", "the style text url("},
-        {"<p style='a\\62'>", "the style text \\"},
+        {"<p style='background: \\75 r\\6c(x)'>", "the style text url("},
+        {"<p style='background: url( \"x\" )'>", "the style text url("},
+        {"<p style='background: url()'>", "the style text url("},
+        {"<p style='background: url(\"\")'>", "the style text url("},
         {"<p style='background: image-set(x)'>", "the style text image-set("},
+        {"<p style='background: -webkit-Image-Set(x)'>", "the style text image-set("},
+        {"<p style='background: -Apple-image-set(\"x\" 1x)'>", "the style text image-set("},
         {"<style>@import 'x';</style>", "the style text @import"},
         {"<style type=''>@import 'x';</style>", "the style text @import"},
         {"<style type='Text&#15;css'>@import 'x';</style>", "the style text @import"},
         {"<svg><style type='text/css'>@import 'x';</style></svg>", "the style text @import"},
+        {"<style>a {} @IMPORT 'x';</style>", "the style text @import"},
         {"<svg><style>a { fill: url(x) }</style></svg>", "the style text url("},
         {"<style>@Font-Face { font-family: a; src: URL(#a) }</style>", "the style text url("},
         {"<p><meta http-equiv=refresh content='0;url=x'><frameset></frameset>", "the http-equiv refresh"},
@@ -1060,6 +1074,8 @@ void TestDocumentsThatNeedNothing() {
         "<svg viewBox='0 0 1 1'><use href='#a'/><rect id=a fill='url(#b)' style='fill: url( \"#b\" )'/><title>no</title></svg>",
         "<svg id='url(x#a)' class='url(x)'><path data-a='url(x)' d='url(x)' marker='url(x)' font-family='url(x)'/><title>url(x)</title></svg>",
         "<p fill='url(x#a)' mask='url(x)' to='url(x)'>a</p>",
+        "<p style='quotes: other(\"x\")'>a</p>",
+        "<style>@media print { a { fill: url(#b) } }</style>",
         "<svg><feImage/><feImage href='#a'/><feImage href='x#a'/><image href='' xlink:href=x /><image href=' '/><font-face-uri/></svg>",
         "<svg><use><set attributeName=href to='#a'/><animate attributeName=href values='#a; ; #b' dur=x /><set attributeName=xlink:href to='x#a'/><set attributeName=x to=x /></use></svg>",
         "<svg xmlns:xlink=x><use><set attributeName=xlink:href to='x#a'/></use></svg>",
@@ -1075,11 +1091,15 @@ void TestDocumentsThatNeedNothing() {
         "<script type=text/template><img src=x></script><script></script><noscript><img src=x></noscript>",
         "<template><img src=x><script>x()</script><p onclick=x><title>no</title></template>",
         "<svg><path d='\\' data-a='u\\72l(x)' font-family='\\61 image-set('/><text to=a>\\</text></svg><style>@font-face { src: local(a) }</style>",
+        "<style>/* @font-face */ a { fill: url(#a) } b { content: '@font-face'; mask: url( '#a' ) }</style>",
         "<video><track default src=x><track kind=Captions default src=x><track kind=forced default src=x><track kind=subtitles default src=x></video>",
         "<video><track kind=metadata src=x><track kind=metadata default src=' '><p><track kind=metadata default src=x></p></video><track kind=metadata default src=x>",
         "<object></object><embed><video></video><audio><p></audio><body background=''>",
         "<svg><style type='Text/css'>@import 'x';</style><style type='text&#15;css'>@import 'x';</style></svg>",
         "<style type=text/other>@import 'x';</style><p style='color: red' title='url(x)' none=onload>",
+        "<style>/* url(x) @import 'x'; image-set( */ a::before { content: 'url(x) @import'; color: \\72 ed }</style>",
+        "<style>a { b: url(#x) url( '#x' ) url(\\23 x) url(x y) url('x\n'); c: xurl(x) url image-set importurl(x) }</style>",
+        "<style>import 'x'; @media print { @important 'x'; }</style><p style='width: 50%\\9; content: \"\\201c\"'>",
         "<meta http-equiv=refresh><meta http-equiv=content-security-policy content=x><meta http-equiv=set-cookie content=x>",
         "<input><button></button><select><option>a</select><textarea></textarea>",
         "<form><input type=hidden><p></form>",
@@ -1121,6 +1141,10 @@ void TestNeedsThatDifferByVersion() {
         {"<svg><path cursor='url(#a), auto'/></svg>", webKit610, "the style text url("},
         {"<svg><path><set attributeName=cursor to='url(#a), auto'/></path></svg>", webKit610, "the style text url("},
         {"<svg><path fill='url(#a)' mask='url(#a)'/></svg>", none, nullptr},
+        {"<svg><path><animate attributeName=cursor values='/*;url(#a),auto'/></path></svg>", webKit610, "the style text url("},
+        {"<style>a { b: u+furl(/*) } body { background: url(/z) }</style>", webKit610, "the style text url("},
+        {"<style>a { b: U+furl(a\") } body { background: url(/z) }</style>", webKit610, "the style text url("},
+        {"<p style='b: u+furl(/*); background: url(/z)'>", webKit610, "the style text url("},
         {"<form action=x><input type=hidden></form>", none, nullptr},
     };
     for (const auto version : {webKit610, webKit613, webKit616}) {
@@ -2040,12 +2064,12 @@ void TestSourceAndBytes() {
     for (const bool usesDetector : {false, true}) {
         Scene scene("source of a plain text without an encoding");
         WKPreferencesSetEncodingDetectorEnabled(WKPageGroupGetPreferences(WKPageGetPageGroup(scene.page)), usesDetector);
-        LoadBytes(scene, "x", "text/plain", nullptr);
+        LoadBytes(scene, "\xe9", "text/plain", nullptr);
         scene.Turn();
         Text8 text;
         WKPageGetSourceForFrame(scene.page, WKPageGetMainFrame(scene.page), &text, &TakeText);
         Require(Stopped([&] { scene.Turn(); }) == (usesDetector ? "WKPageGetSourceForFrame: the encoding detector not implemented" : "no error"));
-        Require(text.text == (usesDetector ? "" : "x"));
+        Require(text.text == (usesDetector ? "" : "\xc3\xa9"));
     }
 }
 
@@ -4398,7 +4422,7 @@ void TestCallsThatStop() {
         Require(Stopped([&] { scene.Turn(); }) == "NKWebKit page load: user scripts not implemented");
     }
     for (const auto& [source, reason] : std::map<std::string, std::string>{{"@Import 'a.css';", "@import"}, {"p { background: URL(a.png) }", "url("},
-             {"p { background: \\75rl(a.png) }", "\\"}, {"p { background: image-set('a.png' 1x) }", "image-set("}, {"p { color: red }", ""}}) {
+             {"p { background: \\75rl(a.png) }", "url("}, {"p { background: image-set('a.png' 1x) }", "image-set("}, {"p { color: red }", ""}}) {
         Scene scene("user style sheets");
         const auto* group = WKPageGetPageGroup(scene.page);
         WKPageGroupAddUserStyleSheet(group, Text("p { color: red }").Get(), nullptr, nullptr, nullptr, 0);
@@ -5413,6 +5437,61 @@ void TestSourceBeforeTheFirstCommit() {
         Require(run(sdkVersion, Process::OfRelatedPage, "latin1", "utf-8", "utf-8") == asLatin1);
         Require(run(sdkVersion, Process::OfRelatedPage, "utf-8", "latin1", "latin1") == asUtf8);
         Require(run(sdkVersion, Process::OfRelatedPage, "shift_jis", "latin1", "latin1") == stops);
+    }
+}
+
+void TestPlainAsciiInEveryEncoding() {
+    struct Case {
+        const char* defaultEncoding;
+        std::string_view bytes;
+        const char* contents = nullptr;
+        const char* stop = nullptr;
+        bool usesDetector = false;
+    };
+    const Case cases[] = {
+        {"shift_jis", "a\r\nb\rc\nd\t~\\\f|", "'a\nb\nc\nd\t~\\\f|'"},
+        {"iso-2022-jp", "\r\r\n\n$B(J", "'\n\n\n$B(J'"},
+        {"x-unknown", "a", "'a'"},
+        {"euc-kr", "", "''"},
+        {"latin1", "a\r\nb", "'a\nb'", nullptr, true},
+        {"shift_jis", "a\r\nb", "'a\nb'", nullptr, true},
+        {"shift_jis", "a\x82\xa0", nullptr, "the encoding \"shift_jis\""},
+        {"shift_jis", "a\x7f", nullptr, "the encoding \"shift_jis\""},
+        {"iso-2022-jp", "\x1b$B", nullptr, "the encoding \"iso-2022-jp\""},
+        {"latin1", "caf\xe9", nullptr, "the encoding detector", true},
+        {"UTF-16", "ab", nullptr, "the encoding \"UTF-16\""},
+        {"unicodeFFFE", "ab", nullptr, "the encoding \"unicodeFFFE\""},
+        {"ISO-2022-KR", "ab", nullptr, "the encoding \"ISO-2022-KR\""},
+        {"hz-gb-2312", "ab", nullptr, "the encoding \"hz-gb-2312\""},
+        {"replacement", "ab", nullptr, "the encoding \"replacement\"", true},
+    };
+    for (const auto sdkVersion : kProgramsOfEachWebKit) {
+        const ProgramOf program(sdkVersion);
+        for (const auto& test : cases) {
+            Scene scene("plain ASCII in every encoding");
+            const auto* preferences = WKPageGroupGetPreferences(WKPageGetPageGroup(scene.page));
+            WKPreferencesSetDefaultTextEncodingName(preferences, Text(test.defaultEncoding).Get());
+            WKPreferencesSetEncodingDetectorEnabled(preferences, test.usesDetector);
+            LoadBytes(scene, test.bytes, "text/plain", nullptr);
+            scene.Turn();
+            std::string source;
+            const auto askForSource = [&] {
+                WKPageGetSourceForFrame(scene.page, WKPageGetMainFrame(scene.page), &source, &TakeContents);
+                RunUntilIdle();
+            };
+            if (test.stop) {
+                Require(Stopped([&] { ContentsOf(scene.page); }) == "WKPageGetContentsAsString: " + std::string(test.stop) + " not implemented");
+                Require(Stopped(askForSource) == "WKPageGetSourceForFrame: " + std::string(test.stop) + " not implemented");
+                continue;
+            }
+            ExpectEvents(ContentsOf(scene.page), test.contents, __LINE__);
+            askForSource();
+            ExpectEvents(source, "'" + std::string(test.bytes) + "'", __LINE__);
+        }
+        Scene scene("plain ASCII with a named encoding");
+        LoadBytes(scene, "ab", "text/plain", "shift_jis");
+        scene.Turn();
+        Require(Stopped([&] { ContentsOf(scene.page); }) == "WKPageGetContentsAsString: the encoding \"shift_jis\" not implemented");
     }
 }
 
@@ -7068,6 +7147,7 @@ int main() {
     TestData();
     TestDeclaredEncodings();
     TestDefaultEncoding();
+    TestPlainAsciiInEveryEncoding();
     TestPolicy();
     TestPolicyClient();
     TestLoaderClient();

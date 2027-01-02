@@ -2106,7 +2106,6 @@ void PageLoader::webPageReadSource(DocumentLoad& load) const {
     load.source.mimeType.assign(load.mimeType.begin(), load.mimeType.end());
     load.settings = documentSettings();
     ReadContent(load, kPageLoad);
-    load.readLength = load.source.bytes.size();
 }
 
 void PageLoader::webPageCommitDocument(const Load& load) {

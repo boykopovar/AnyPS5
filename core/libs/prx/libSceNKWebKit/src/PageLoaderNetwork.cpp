@@ -430,7 +430,7 @@ void PageLoader::webPageCommitArrivingDocument(const Load& load) {
 }
 
 void PageLoader::webPageReadArrived(const Load& load) {
-    if (load->readLength != load->source.bytes.size()) webPageReadSource(*load);
+    if (load->content.readLength != load->source.bytes.size()) webPageReadSource(*load);
     else if (load->source.isComplete && load->content.document) CheckDocument(*load->content.document, load->settings, kPageLoad);
     if (!load->source.isComplete && load->content.decoded.isReadAtEnd) return webPageDropHeldText(*load);
     if (load->source.isMarkup) RequireEncoding(load->content.decoded, load->settings, kPageLoad);
