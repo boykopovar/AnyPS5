@@ -101,15 +101,19 @@ void RecordGraphicsPipeline(const GraphicsPipelineRecipe& recipe, std::span<cons
 void RecordComputePipeline(const ShaderRecompiler::RecompileResult& shader, bool pushConstants);
 using SetPipelineInputGeneration = std::function<void(std::uint64_t)>;
 [[nodiscard]] bool RunOnPipelineJournalWriter(std::function<void(const SetPipelineInputGeneration&)> work, std::size_t bytes);
+[[nodiscard]] bool BindPipelineJournal(std::uint64_t deviceFingerprint);
 void FlushPipelineJournal();
 void FlushPipelineJournalAtShutdown(std::chrono::milliseconds timeout = std::chrono::seconds(60));
 struct JournalPipelineRecipes {
     std::uint64_t sourceVersion = 0;
+    std::uint64_t device = 0;
     std::vector<std::pair<ShaderRecompiler::PipelineIdentity, bool>> keys;
     std::set<std::vector<std::byte>> graphics;
 };
 
-[[nodiscard]] std::optional<JournalPipelineRecipes> ReadJournalPipelineRecipes(const std::filesystem::path& path);
+enum class JournalTail { Refuse, Cut };
+
+[[nodiscard]] std::optional<JournalPipelineRecipes> ReadJournalPipelineRecipes(const std::filesystem::path& path, JournalTail tail = JournalTail::Refuse);
 
 struct JournalComputePipeline {
     ShaderRecompiler::PipelineIdentity identity;
