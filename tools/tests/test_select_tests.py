@@ -51,6 +51,50 @@ def excessively_nested_json(test):
 
 
 class SharedTargetTests(unittest.TestCase):
+    def test_explain_indexes_direct_inputs_and_separates_fixture_additions(self):
+        graph = {"closures": {"shared": ["include/shared.h"], "unrelated": []}, "tests": {
+            "alpha": {"target": "shared", "arguments": [], "registered": [], "sets": ["data"], "requires": [], "depends": []},
+            "beta": {"target": "shared", "arguments": [], "registered": [], "sets": [], "requires": [], "depends": []},
+            "consumer": {"target": "unrelated", "arguments": [], "registered": [], "sets": [], "requires": ["data"], "depends": []}}}
+        details = {}
+        picked, full = select_tests.select(graph, ["include/shared.h"], details=details)
+        self.assertEqual(full, [])
+        self.assertEqual(picked, {"alpha", "beta", "consumer"})
+        self.assertEqual(details["direct_tests"], ["alpha", "beta"])
+        self.assertEqual(details["transitive_tests"], ["consumer"])
+        self.assertEqual(details["by_input"]["include/shared.h"],
+                         {"direct": ["alpha", "beta"], "directory_fallback": [], "unmatched": []})
+
+        fallback = {}
+        select_tests.select(graph, ["include/new.h"], details=fallback)
+        self.assertEqual(fallback["by_input"]["include/new.h"],
+                         {"direct": [], "directory_fallback": ["alpha", "beta"], "unmatched": []})
+
+    def test_explain_reports_only_unresolved_dependencies_of_selected_tests(self):
+        graph = {"closures": {"selected": [], "helper": [], "unrelated": []}, "tests": {
+            "selected": {"target": "selected", "arguments": ["src/selected.c"], "registered": [],
+                         "sets": [], "requires": [], "depends": ["helper", "obsolete"]},
+            "helper": {"target": "helper", "arguments": [], "registered": [],
+                       "sets": [], "requires": [], "depends": []},
+            "unrelated": {"target": "unrelated", "arguments": ["src/unrelated.c"], "registered": [],
+                          "sets": [], "requires": [], "depends": ["unlisted"]}}}
+        details = {}
+        picked, full = select_tests.select(graph, ["src/selected.c"], details=details)
+        expected = [{"dependency": "obsolete", "required_by": "selected"}]
+        self.assertEqual(picked, {"selected", "helper"})
+        self.assertEqual(full, [])
+        self.assertEqual(details["unresolved_dependencies"], expected)
+        with tempfile.TemporaryDirectory() as directory:
+            graph_path = Path(directory) / "graph.json"
+            changed_path = Path(directory) / "changed.txt"
+            graph_path.write_text(json.dumps(graph), encoding="utf-8")
+            changed_path.write_text("src/selected.c\n", encoding="utf-8")
+            report = json.loads(subprocess.run(
+                [sys.executable, str(TOOL), "explain", str(graph_path), str(changed_path)],
+                check=True, capture_output=True, text=True, encoding="utf-8").stdout)
+        self.assertEqual(report["tests"], ["helper", "selected"])
+        self.assertEqual(report["unresolved_dependencies"], expected)
+
     def test_directory_argument_selects_descendants_without_matching_sibling_prefixes(self):
         graph = {"closures": {"shared": [], "other": ["data/maps/known.txt"]}, "tests": {
             name: {"target": "shared", "arguments": [f"data/{name}"],
@@ -624,8 +668,12 @@ class SelectArgumentTests(SelectFixture):
                     if path == "alpha/alpha.h":
                         self.assertIn("input: alpha/alpha.h", report["reasons"]["alpha"])
                         self.assertIn("no build executable", report["reasons"]["script"])
+                        self.assertEqual(report["by_input"][path]["direct"], ["alpha", "alpha_data"])
+                        self.assertIn("script", report["by_input"][path]["unmatched"])
                     elif path == "beta/main.c":
                         self.assertIn("fixture setup for: beta", report["reasons"]["beta_setup"])
+                        self.assertIn("beta", report["direct_tests"])
+                        self.assertIn("beta_setup", report["transitive_tests"])
         finally:
             saved.rename(cache)
 
@@ -678,6 +726,28 @@ class FixtureBuildTests(unittest.TestCase):
         self.assertIn("beta_cleanup", output)
         self.assertNotIn("alpha", output)
         self.assertFalse(any(path.is_file() for path in (self.build / "alpha").glob("alpha_tests*")))
+
+    def test_cleanup_change_selects_fixture_consumers_and_explains_the_edge(self):
+        graph = select_tests.load_graph(self.graph)
+        reasons = {}
+        picked, full = select_tests.select(graph, ["cleanup/main.c"], reasons)
+        self.assertEqual(full, [])
+        self.assertTrue({"beta_cleanup", "beta", "beta_setup"} <= picked)
+        self.assertNotIn("alpha", picked)
+        self.assertIn("fixture consumer of cleanup: beta_cleanup", reasons["beta"])
+        output = self.run_selected("cleanup/main.c", self.graph)
+        for name in ("beta_setup", "beta", "beta_cleanup"):
+            self.assertIn(name, output)
+        self.assertNotIn("alpha", output)
+
+    def test_load_graph_defaults_missing_cleanup_lists_for_older_graphs(self):
+        graph = json.loads(self.graph.read_text(encoding="utf-8"))
+        for test in graph["tests"].values():
+            test.pop("cleanups", None)
+        older = self.build / "older-cleanup-graph.json"
+        older.write_text(json.dumps(graph), encoding="utf-8")
+        loaded = select_tests.load_graph(older)
+        self.assertTrue(all(test["cleanups"] == [] for test in loaded["tests"].values()))
 
     def test_targets_builds_cleanup_for_an_exact_regex(self):
         marker = self.build / "cleanup/cleanup.ran"
