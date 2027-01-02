@@ -8,28 +8,33 @@
 
 namespace NKWebKit::WebCoreAbi {
 
-struct FixedPositionViewportConstraints {
+template<typename TSize, typename TRect>
+struct FixedPositionViewportConstraintsOf {
     const void* vptr;
-    WebCore::FloatSize alignmentOffset;
+    TSize alignmentOffset;
     unsigned anchorEdges;
-    WebCore::FloatRect viewportRectAtLastLayout;
+    TRect viewportRectAtLastLayout;
     WebCore::FloatPoint layerPositionAtLastLayout;
 };
 
-struct StickyPositionViewportConstraints {
+template<typename TSize, typename TRect>
+struct StickyPositionViewportConstraintsOf {
     const void* vptr;
-    WebCore::FloatSize alignmentOffset;
+    TSize alignmentOffset;
     unsigned anchorEdges;
     float leftOffset;
     float rightOffset;
     float topOffset;
     float bottomOffset;
-    WebCore::FloatRect constrainingRectAtLastLayout;
-    WebCore::FloatRect containingBlockRect;
-    WebCore::FloatRect stickyBoxRect;
-    WebCore::FloatSize stickyOffsetAtLastLayout;
+    TRect constrainingRectAtLastLayout;
+    TRect containingBlockRect;
+    TRect stickyBoxRect;
+    TSize stickyOffsetAtLastLayout;
     WebCore::FloatPoint layerPositionAtLastLayout;
 };
+
+using FixedPositionViewportConstraints = FixedPositionViewportConstraintsOf<WebCore::FloatSize, WebCore::FloatRect>;
+using StickyPositionViewportConstraints = StickyPositionViewportConstraintsOf<WebCore::FloatSize, WebCore::FloatRect>;
 
 static_assert(std::is_standard_layout_v<FixedPositionViewportConstraints>);
 static_assert(sizeof(FixedPositionViewportConstraints) == 48);

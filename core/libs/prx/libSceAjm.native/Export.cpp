@@ -228,3 +228,85 @@ int APS5_VABI libSceAjm_nativeUnknown_qkuXdR4_minus_Ihc_nid_no_patch() {
 APS5_EXPORT("qkuXdR4-Ihc", libSceAjm_nativeUnknown_qkuXdR4_minus_Ihc_nid_no_patch);
 
 }
+
+extern "C" {
+
+int APS5_VABI sceAjmBatchCancel_nid_no_patch(uint32_t context, uint32_t batch) {
+    return sceAjmBatchCancel(context, batch);
+}
+
+int APS5_VABI sceAjmBatchErrorDump_nid_no_patch(const AjmBatchInfo* info, AjmBatchError* error) {
+    return sceAjmBatchErrorDump(info, error);
+}
+
+int APS5_VABI sceAjmBatchStartBuffer_nid_no_patch(uint32_t context, const uint8_t* batch, uint32_t batch_size, int priority, AjmBatchError* error, uint32_t* batch_id) {
+    return sceAjmBatchStartBuffer(context, batch, batch_size, priority, error, batch_id);
+}
+
+int APS5_VABI sceAjmBatchWait_nid_no_patch(uint32_t context, uint32_t batch, uint32_t timeout, AjmBatchError* error) {
+    return sceAjmBatchWait(context, batch, timeout, error);
+}
+
+int APS5_VABI sceAjmDecAt9ParseConfigData_nid_no_patch(const void* configData, AjmDecAt9ConfigDataInfo* configInfo) {
+    return sceAjmDecAt9ParseConfigData(configData, configInfo);
+}
+
+int APS5_VABI sceAjmDecMp3ParseFrame_nid_no_patch(const uint8_t* stream, uint32_t streamSize, int parseOfl, AjmDecMp3ParseFrame* frame) {
+    return sceAjmDecMp3ParseFrame(stream, streamSize, parseOfl, frame);
+}
+
+int APS5_VABI sceAjmFinalize_nid_no_patch(uint32_t context) {
+    return sceAjmFinalize(context);
+}
+
+int APS5_VABI sceAjmInitialize_nid_no_patch(int64_t reserved, uint32_t* context) {
+    return sceAjmInitialize(reserved, context);
+}
+
+int APS5_VABI sceAjmInstanceCreate_nid_no_patch(uint32_t context, uint32_t codec, uint64_t flags, uint32_t* instance) {
+    return sceAjmInstanceCreate(context, codec, flags, instance);
+}
+
+int APS5_VABI sceAjmInstanceDestroy_nid_no_patch(uint32_t context, uint32_t instance) {
+    return sceAjmInstanceDestroy(context, instance);
+}
+
+int APS5_VABI sceAjmMemoryRegister_nid_no_patch(uint32_t context, void* ptr, size_t pages) {
+    return sceAjmMemoryRegister(context, ptr, pages);
+}
+
+int APS5_VABI sceAjmMemoryUnregister_nid_no_patch(uint32_t context, void* ptr) {
+    return sceAjmMemoryUnregister(context, ptr);
+}
+
+int APS5_VABI sceAjmModuleRegister_nid_no_patch(uint32_t context, uint32_t codec, int64_t reserved) {
+    return sceAjmModuleRegister(context, codec, reserved);
+}
+
+int APS5_VABI sceAjmModuleUnregister_nid_no_patch(uint32_t context, uint32_t codec) {
+    return sceAjmModuleUnregister(context, codec);
+}
+
+const char* APS5_VABI sceAjmStrError_nid_no_patch(int error) {
+    return sceAjmStrError(error);
+}
+
+}
+
+#if defined(__ELF__)
+__asm__(".protected sceAjmBatchCancel");
+__asm__(".protected sceAjmBatchErrorDump");
+__asm__(".protected sceAjmBatchStartBuffer");
+__asm__(".protected sceAjmBatchWait");
+__asm__(".protected sceAjmDecAt9ParseConfigData");
+__asm__(".protected sceAjmDecMp3ParseFrame");
+__asm__(".protected sceAjmFinalize");
+__asm__(".protected sceAjmInitialize");
+__asm__(".protected sceAjmInstanceCreate");
+__asm__(".protected sceAjmInstanceDestroy");
+__asm__(".protected sceAjmMemoryRegister");
+__asm__(".protected sceAjmMemoryUnregister");
+__asm__(".protected sceAjmModuleRegister");
+__asm__(".protected sceAjmModuleUnregister");
+__asm__(".protected sceAjmStrError");
+#endif

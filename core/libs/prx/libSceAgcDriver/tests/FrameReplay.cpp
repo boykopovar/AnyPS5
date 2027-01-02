@@ -7,24 +7,33 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/FrameCapture.hpp"
+#include "prx/libSceAgcDriver/Execution/include/FrameRecorder.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PageDigest.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Presentation.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/ColorTargetLayout.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/TextureSwizzleEquations.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VideoOutput.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Acb.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
+#include "prx/libSceAgcDriver/tools/FrameCaptureFilter.hpp"
+#include "prx/libSceAgcDriver/tools/PassStream.hpp"
 #include "prx/libc/include/FailureReport.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
+#include "prx/libkernel/include/Api.hpp"
 #include "SceTypes.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <bit>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -90,6 +99,15 @@ void check(bool condition, const std::string& reason) {
 
 std::uint64_t at(const volatile void* pointer) {
     return static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(pointer));
+}
+
+void setVariable(const char* name, const std::string& value) {
+#ifdef _WIN32
+    _putenv_s(name, value.c_str());
+#else
+    if (value.empty()) unsetenv(name);
+    else setenv(name, value.c_str(), 1);
+#endif
 }
 
 int runTool(std::string command) {
@@ -886,7 +904,7 @@ void appendRegister(std::vector<std::uint32_t>& commands, std::uint32_t opcode, 
     commands.insert(commands.end(), {0xc0010000u | (opcode << 8u), offset, value});
 }
 
-void appendDepthDraw(std::vector<std::uint32_t>& commands, const std::uint32_t* vertex, const std::uint32_t* pixel, const float* color, std::uint64_t depth, std::uint64_t htile, bool depthCopy, std::uint32_t copySample = 0, std::uint32_t samplesLog2 = DepthSamplesLog2) {
+void appendDepthDraw(std::vector<std::uint32_t>& commands, const std::uint32_t* vertex, const std::uint32_t* pixel, const float* color, std::uint64_t depth, std::uint64_t htile, bool depthCopy, std::uint32_t copySample = 0, std::uint32_t samplesLog2 = DepthSamplesLog2, std::span<const std::pair<std::uint32_t, std::uint32_t>> changed = {}) {
     const auto colorAddress = at(color);
     const bool multisampled = samplesLog2 != 0u;
     const auto locations = depthCopy || !multisampled ? 0u : StandardLocations4x;
@@ -924,6 +942,7 @@ void appendDepthDraw(std::vector<std::uint32_t>& commands, const std::uint32_t* 
     };
     appendRegister(commands, 0x79, 0x242, 4);
     for (const auto& [offset, value] : context) appendRegister(commands, 0x69, offset, value);
+    for (const auto& [offset, value] : changed) appendRegister(commands, 0x69, offset, value);
     for (const auto& [offset, value] : shader) appendRegister(commands, 0x76, offset, value);
     commands.insert(commands.end(), {0xc0012d00u, 3u, 2u});
 }
@@ -1005,9 +1024,19 @@ void testSingleSampleDepthPasses(const std::filesystem::path& tool) {
     const auto result = capture / "single sample depth.json";
     const auto log = capture / "single sample depth.log";
     auto command = "\"" + tool.string() + "\" \"" + capture.string() + "\" --strict --verify-reset --repeat 2 --dump " + std::to_string(at(target)) + ":" + std::to_string(Bytes) + ":\"" + dump.string() + "\" > \"" + result.string() + "\" 2> \"" + log.string() + "\"";
+    setVariable("APS5_AB", "1:APS5_NO_SAMPLED_LOOKUP_MEMO");
+    setVariable("APS5_AB_SETTLE", "0");
     const auto code = runTool(command);
+    setVariable("APS5_AB_SETTLE", {});
+    setVariable("APS5_AB", {});
     const auto errors = readFile(log);
-    check(code == 0, "agc_frame_replay --repeat 2 of the single-sample depth frame exited with " + std::to_string(code) + ": " + std::string(reinterpret_cast<const char*>(errors.data()), errors.size()));
+    const std::string printed(reinterpret_cast<const char*>(errors.data()), errors.size());
+    check(code == 0, "agc_frame_replay --repeat 2 of the single-sample depth frame exited with " + std::to_string(code) + ": " + printed);
+    std::size_t place = 0;
+    for (const std::string line : {" at present 1 ", "[frame-replay] pass 1 ran from ", " at present 2 ", "[frame-replay] pass 2 ran from "}) {
+        place = printed.find(line, place);
+        check(place != std::string::npos, "a repeated replay did not print \"" + line + "\" in its place between the A/B phases and the passes: " + printed);
+    }
     const auto copies = readFile(dump);
     check(copies.size() == drawn.size(), "the replay dumped " + std::to_string(copies.size()) + " bytes of the single-sample DB depth copies");
     for (std::size_t index = 0; index < Copies * CopyTexels; ++index) {
@@ -1194,18 +1223,10 @@ void testMultisampleDepth(const std::filesystem::path& tool, bool faultsOnly) {
     if (faultsOnly) {
         for (const auto& [fault, expected] : {std::pair<std::string, std::string>{"owners", "survived the reset"}, {"omit", "survived the reset"}, {"bytes", "differs from the captured contents"}, {"remap", "mapped or unmapped during the reset"}}) {
             const auto faultLog = capture / ("multisample depth fault " + fault + ".log");
-#ifdef _WIN32
-            _putenv_s("APS5_REPLAY_RESET_FAULT_FOR_TEST", fault.c_str());
-#else
-            setenv("APS5_REPLAY_RESET_FAULT_FOR_TEST", fault.c_str(), 1);
-#endif
+            setVariable("APS5_REPLAY_RESET_FAULT_FOR_TEST", fault);
             auto command = "\"" + tool.string() + "\" \"" + capture.string() + "\" --strict --verify-reset --repeat 2 > \"" + (capture / "multisample depth fault.json").string() + "\" 2> \"" + faultLog.string() + "\"";
             const auto code = runTool(command);
-#ifdef _WIN32
-            _putenv_s("APS5_REPLAY_RESET_FAULT_FOR_TEST", "");
-#else
-            unsetenv("APS5_REPLAY_RESET_FAULT_FOR_TEST");
-#endif
+            setVariable("APS5_REPLAY_RESET_FAULT_FOR_TEST", {});
             const auto errors = readFile(faultLog);
             const std::string text(reinterpret_cast<const char*>(errors.data()), errors.size());
             check(code != 0 && text.find(expected) != std::string::npos, "--verify-reset accepted a reset made faulty by " + fault + " (exit " + std::to_string(code) + "): " + text);
@@ -1294,7 +1315,284 @@ std::vector<std::byte> replayed(const std::filesystem::path& tool, const std::fi
     return readFile(dump);
 }
 
-void testCaptureStoppedByFailure(const std::filesystem::path& tool, bool terminated) {
+struct DirectAliases {
+    static constexpr std::size_t Bytes = 65536;
+    std::int64_t physical = -1;
+    void* writer = nullptr;
+    void* reader = nullptr;
+
+    void Map() {
+        check(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, Bytes, Bytes, 0, &physical) == 0, "cannot allocate shared direct memory");
+        check(sceKernelMapDirectMemory(&writer, Bytes, 0x33, 0, physical, Bytes) == 0, "cannot map the first direct-memory view");
+        check(sceKernelMapDirectMemory(&reader, Bytes, 0x33, 0, physical, Bytes) == 0, "cannot map the second direct-memory view");
+        check(writer != reader, "the direct-memory views have the same guest address");
+    }
+
+    ~DirectAliases() {
+        if (reader != nullptr) sceKernelMunmap(at(reader), Bytes);
+        if (writer != nullptr) sceKernelMunmap(at(writer), Bytes);
+        if (physical >= 0) sceKernelReleaseDirectMemory(physical, Bytes);
+    }
+};
+
+void testDirectMemoryAliases(const std::filesystem::path& tool) {
+    constexpr auto AliasBytes = DirectAliases::Bytes;
+    DirectAliases aliases;
+    const char* directory = std::getenv("APS5_FRAME_CAPTURE");
+    check(directory != nullptr && *directory != '\0', "APS5_FRAME_CAPTURE is not set");
+    const std::filesystem::path capture(directory);
+    const auto layout = allocate();
+    aliases.Map();
+
+    const auto initial = pattern(41);
+    const auto written = pattern(157);
+    std::memcpy(aliases.writer, initial.data(), initial.size());
+    std::memcpy(layout.source, written.data(), written.size());
+    const auto* const reader = static_cast<const std::byte*>(aliases.reader);
+    check(equal(reader, initial), "the second direct-memory view did not share the starting contents");
+#ifdef _WIN32
+    std::array<void*, 1> pages{};
+    auto pageCount = pages.size();
+    check(GuestArena::GuestArenaCollectWrites_nid_postfix(at(aliases.writer), PageBytes, pages.data(), &pageCount, true),
+        "could not arm write tracking on the first shared page");
+    MEMORY_BASIC_INFORMATION armed{}, writable{};
+    check(VirtualQuery(reader, &armed, sizeof(armed)) != 0 && VirtualQuery(reader + PageBytes, &writable, sizeof(writable)) != 0 &&
+        armed.Protect == PAGE_READONLY && writable.Protect == PAGE_READWRITE,
+        "the shared view did not split at the write-tracking boundary");
+#endif
+    std::uint32_t writerWatch = 0, readerWatch = 0;
+#if defined(__linux__) || defined(__APPLE__)
+    if (GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(at(aliases.writer), AliasBytes)) writerWatch = AgcDriver::FrameRangeAccess::AliasWatched;
+    if (GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(at(reader), AliasBytes)) readerWatch = AgcDriver::FrameRangeAccess::AliasWatched;
+#endif
+    auto output = std::make_shared<Output>();
+    AgcDriverRegisterVideoOutput_nid_postfix(Handle, output);
+    flip();
+    AgcDriverWaitIdle_nid_postfix();
+
+    auto* const words = layout.firstCommands;
+    const auto copied = encodeCopy(words, CommandBytes, reader, layout.secondTarget, layout.label);
+    const auto stored = encodeCopy(words + copied, CommandBytes - copied * sizeof(std::uint32_t), layout.source,
+                                   static_cast<std::byte*>(aliases.writer), layout.label);
+    Packet packet{words, copied + stored, 0, {}};
+    check(sceAgcDriverSubmitDcb(&packet) == 0, "the shared direct-memory copy submission failed");
+    flip();
+    AgcDriverWaitIdle_nid_postfix();
+    AgcDriver::GuestMemory::FlushGpuWrites(at(aliases.writer), DataBytes);
+    check(equal(layout.secondTarget, initial), "the original run did not read the starting contents through the second direct-memory view");
+    check(equal(reader, written), "the original run did not read the data written through the other direct-memory view");
+
+    const FrameCaptureReader captureReader(capture);
+    check(!captureReader.Truncated(), "the capture is truncated");
+    check(captureReader.Header().find("\"frames\":1") != std::string::npos, "the capture did not record one frame");
+    const auto recorded = [&](const void* address, std::uint32_t watch) {
+        return std::any_of(captureReader.Chunks().begin(), captureReader.Chunks().end(), [&](const auto& chunk) {
+            return chunk.kind == FrameMemoryKind::Range && chunk.rangeKind == AgcDriver::FrameRangeKind::DirectAlias &&
+                chunk.address == at(address) && chunk.bytes == AliasBytes && chunk.group == static_cast<std::uint64_t>(aliases.physical) &&
+                (chunk.access & AgcDriver::FrameRangeAccess::AliasWatched) == watch;
+        });
+    };
+    check(recorded(aliases.writer, writerWatch) && recorded(aliases.reader, readerWatch),
+        "the capture did not record both complete direct-memory views with their write tracking");
+    const auto replayCapture = capture.parent_path() / (capture.filename().string() + "-without-read-view-deltas");
+    AgcDriverTools::FrameCaptureFilterPlan withoutCopyResults;
+    for (std::size_t index = 0; index < captureReader.Chunks().size(); ++index) {
+        const auto& chunk = captureReader.Chunks()[index];
+        const auto inside = [&](std::uint64_t address, std::size_t bytes) {
+            return chunk.address >= address && chunk.address + chunk.bytes <= address + bytes;
+        };
+        if ((chunk.kind == FrameMemoryKind::Delta && (inside(at(reader), AliasBytes) || inside(at(layout.secondTarget), DataBytes))) ||
+            (chunk.kind == FrameMemoryKind::Snapshot && inside(at(reader), AliasBytes))) {
+            withoutCopyResults.chunks.insert(index);
+        }
+    }
+    std::filesystem::remove_all(replayCapture);
+    AgcDriverTools::FilterFrameCapture(capture, replayCapture, withoutCopyResults);
+    const auto initialDump = replayCapture / "initial-copy.bin";
+    const auto dump = " --repeat 2 --verify-reset --dump " + std::to_string(at(layout.secondTarget)) + ":" + std::to_string(DataBytes) + ":\"" + initialDump.string() + "\"";
+    for (const auto* pacing : {"", " --no-pace"}) {
+        const auto replay = replayed(tool, replayCapture, reader, DataBytes, dump + pacing);
+        check(readFile(initialDump) == initial, "the replay did not copy the initial contents through the second direct-memory view");
+        check(replay == written, "frame replay did not preserve the two views of the same direct-memory backing");
+    }
+}
+
+std::vector<std::byte> contentsAtFirstSubmit(const FrameCaptureReader& reader, std::uint64_t address, std::size_t bytes) {
+    auto result = snapshotOf(reader, address, bytes);
+    bool started = false;
+    for (const auto& call : reader.Calls()) {
+        started = started || call.kind == FrameCallKind::FrameStart;
+        if (started && call.kind == FrameCallKind::Submit) break;
+        if (call.kind != FrameCallKind::Memory) continue;
+        for (const auto& chunk : reader.Chunks()) {
+            if (chunk.kind != FrameMemoryKind::Delta || chunk.group != call.values.at(0) || chunk.address + chunk.bytes <= address || address + bytes <= chunk.address) continue;
+            const auto piece = reader.Read(chunk);
+            const auto first = std::max(chunk.address, address);
+            const auto last = std::min(chunk.address + chunk.bytes, address + bytes);
+            std::memcpy(result.data() + (first - address), piece.data() + (first - chunk.address), static_cast<std::size_t>(last - first));
+        }
+    }
+    return result;
+}
+
+enum class DepthCapture { Plain, UnobservedStencil, Plain16, Stored16, Unobserved16, Rebound16, Redrawn16, Late16, LateUnobserved16, Cleared16, ClearedFirst16, Seeded16, Unwatched16, Taken16, Slice, Slice16, UnswizzledStencil, DiskLow };
+
+void testDepthDrawnBeforeCapture(const std::filesystem::path& tool, DepthCapture variant) {
+    constexpr std::size_t StencilOffset = 2 * HtileOffset;
+    constexpr std::size_t TakingStencilOffset = 3 * HtileOffset;
+    constexpr std::size_t Bytes = CopyTexels * sizeof(float);
+    constexpr std::uint8_t DrawnStencil = 0x5a;
+    constexpr std::uint16_t TitleDepth = 0x1234;
+    const bool sixteenBits = variant == DepthCapture::Plain16 || variant == DepthCapture::Seeded16 || variant == DepthCapture::Stored16 || variant == DepthCapture::Unobserved16 || variant == DepthCapture::Rebound16 || variant == DepthCapture::Redrawn16 || variant == DepthCapture::Late16 || variant == DepthCapture::LateUnobserved16 || variant == DepthCapture::Cleared16 || variant == DepthCapture::ClearedFirst16 || variant == DepthCapture::Unwatched16 || variant == DepthCapture::Taken16 || variant == DepthCapture::Slice16;
+    const bool sliced = variant == DepthCapture::Slice || variant == DepthCapture::Slice16;
+    const bool titleStore = variant == DepthCapture::Stored16 || variant == DepthCapture::Unobserved16 || variant == DepthCapture::Rebound16 || variant == DepthCapture::Redrawn16 || variant == DepthCapture::Late16 || variant == DepthCapture::LateUnobserved16 || variant == DepthCapture::Cleared16 || variant == DepthCapture::ClearedFirst16 || variant == DepthCapture::Unwatched16 || variant == DepthCapture::Taken16;
+    const bool drawnOverStore = variant == DepthCapture::Redrawn16 || variant == DepthCapture::Late16 || variant == DepthCapture::LateUnobserved16 || variant == DepthCapture::Taken16;
+    const char* directory = std::getenv("APS5_FRAME_CAPTURE");
+    check(directory != nullptr && *directory != '\0', "APS5_FRAME_CAPTURE is not set");
+    const std::filesystem::path capture(directory);
+    const auto layout = allocate();
+    const auto planes = allocate();
+    auto* const target = reinterpret_cast<float*>(layout.source);
+    std::fill(target, target + CopyTexels, Untouched);
+    auto* const shaders = reinterpret_cast<std::byte*>(layout.secondCommands);
+    const auto* const vertex = registerShader(shaders, DepthVertexCode, 2);
+    const auto* const pixel = registerShader(shaders + 1024, DepthPixelCode, 1);
+    auto output = std::make_shared<Output>();
+    AgcDriverRegisterVideoOutput_nid_postfix(Handle, output);
+
+    constexpr std::uint64_t SlicePitch = 65536;
+    const auto arrayBase = sliced ? SlicePitch : 0u;
+    const auto submit = [&](std::uint32_t* words, bool depthCopy, bool depthWrites, std::size_t stencilOffset) {
+        const auto stencil = at(planes.base + stencilOffset) - arrayBase;
+        std::vector<std::pair<std::uint32_t, std::uint32_t>> changed;
+        if (sixteenBits) {
+            changed = {{0x010, 1u | (24u << 4u) | (1u << 20u) | (1u << 29u)}, {0x000, 0u}};
+            if (variant == DepthCapture::Taken16) changed.insert(changed.end(), {{0x011, 0x20000181u}, {0x013, static_cast<std::uint32_t>(stencil >> 8u)}, {0x015, static_cast<std::uint32_t>(stencil >> 8u)}, {0x01b, static_cast<std::uint32_t>(stencil >> 40u)}, {0x01d, static_cast<std::uint32_t>(stencil >> 40u)}});
+            if (!depthCopy && !depthWrites) changed.emplace_back(0x200, 0x72u);
+        } else {
+            changed = {{0x011, 0x20000181u}, {0x013, static_cast<std::uint32_t>(stencil >> 8u)}, {0x015, static_cast<std::uint32_t>(stencil >> 8u)}, {0x01b, static_cast<std::uint32_t>(stencil >> 40u)}, {0x01d, static_cast<std::uint32_t>(stencil >> 40u)}, {0x10b, 3u << 4u}, {0x10c, 0x01ffff00u | DrawnStencil}};
+            if (variant == DepthCapture::UnswizzledStencil) changed.emplace_back(0x010, 3u | (26u << 4u) | (1u << 20u) | (1u << 29u));
+            if (!depthCopy) changed.emplace_back(0x200, 0x777u);
+        }
+        if (sliced) changed.emplace_back(0x002, 1u | (1u << 13u));
+        std::vector<std::uint32_t> commands;
+        appendDepthDraw(commands, vertex, pixel, target, at(planes.base) - arrayBase, at(planes.base + HtileOffset), depthCopy, 0, 0, changed);
+        std::copy(commands.begin(), commands.end(), words);
+        Packet packet{words, static_cast<std::uint32_t>(commands.size()), 0, {}};
+        check(sceAgcDriverSubmitDcb(&packet) == 0, depthCopy ? "the recorded draw was not submitted" : "the depth draw was not submitted");
+    };
+    constexpr std::uint16_t SeededDepth = 0x4000;
+    std::vector<std::byte> titleMemory(StencilOffset + HtileOffset);
+    if (variant == DepthCapture::Seeded16) {
+        for (std::size_t at = 0; at < HtileOffset; at += sizeof(SeededDepth)) std::memcpy(titleMemory.data() + at, &SeededDepth, sizeof(SeededDepth));
+        std::memcpy(planes.base, titleMemory.data(), HtileOffset);
+    }
+    if (titleStore) std::memcpy(titleMemory.data(), &TitleDepth, sizeof(TitleDepth));
+    constexpr auto TitleStencil = std::byte{0x77};
+    if (variant == DepthCapture::UnobservedStencil) titleMemory[StencilOffset] = TitleStencil;
+    const auto storeTitleDepth = [&] { std::memcpy(planes.base, &TitleDepth, sizeof(TitleDepth)); };
+    struct Restore {
+        ~Restore() {
+            AgcDriver::FrameRecorder::SetBeforeSnapshotForTest({});
+            AgcDriver::GuestMemory::SetObservationFailureForTest(false);
+        }
+    } restore;
+    if (variant == DepthCapture::Stored16) AgcDriver::FrameRecorder::SetBeforeSnapshotForTest(storeTitleDepth);
+    if (variant == DepthCapture::Unobserved16) {
+        AgcDriver::FrameRecorder::SetBeforeSnapshotForTest([&] {
+            storeTitleDepth();
+            AgcDriver::GuestMemory::SetObservationFailureForTest(true);
+        });
+    }
+    if (variant == DepthCapture::UnobservedStencil) {
+        AgcDriver::FrameRecorder::SetBeforeSnapshotForTest([&] {
+            *(planes.base + StencilOffset) = TitleStencil;
+            AgcDriver::GuestMemory::SetObservationFailureForTest(true);
+        });
+    }
+    if (variant == DepthCapture::ClearedFirst16) {
+        storeTitleDepth();
+        AgcDriver::Graphics::NoteHtileDepthClear(at(planes.base + HtileOffset), HtileOffset);
+    }
+    if (variant == DepthCapture::LateUnobserved16) AgcDriver::GuestMemory::SetObservationFailureForTest(true);
+    submit(layout.firstCommands, false, variant != DepthCapture::Late16 && variant != DepthCapture::LateUnobserved16, StencilOffset);
+    AgcDriverWaitIdle_nid_postfix();
+    AgcDriver::GuestMemory::SetObservationFailureForTest(false);
+    if (variant == DepthCapture::Unwatched16) AgcDriver::GuestMemory::Unwatch(at(planes.base), HtileOffset);
+    if (variant == DepthCapture::Rebound16 || variant == DepthCapture::Redrawn16 || variant == DepthCapture::Late16 || variant == DepthCapture::LateUnobserved16 || variant == DepthCapture::Cleared16 || variant == DepthCapture::Unwatched16) storeTitleDepth();
+    if (variant == DepthCapture::Cleared16) AgcDriver::Graphics::NoteHtileDepthClear(at(planes.base + HtileOffset), HtileOffset);
+    if (variant == DepthCapture::Rebound16 || variant == DepthCapture::Redrawn16 || variant == DepthCapture::Late16 || variant == DepthCapture::LateUnobserved16 || variant == DepthCapture::Cleared16) {
+        submit(layout.firstCommands + CommandBytes / 4 / sizeof(std::uint32_t), false, variant != DepthCapture::Rebound16, StencilOffset);
+        AgcDriverWaitIdle_nid_postfix();
+    }
+    if (variant == DepthCapture::Taken16) {
+        storeTitleDepth();
+        submit(layout.firstCommands + CommandBytes / 4 / sizeof(std::uint32_t), false, true, TakingStencilOffset);
+        AgcDriverWaitIdle_nid_postfix();
+        submit(layout.firstCommands + CommandBytes * 3 / 4 / sizeof(std::uint32_t), false, false, StencilOffset);
+        AgcDriverWaitIdle_nid_postfix();
+    }
+    flip();
+    submit(layout.firstCommands + CommandBytes / 2 / sizeof(std::uint32_t), true, false, StencilOffset);
+    flip();
+    AgcDriverWaitIdle_nid_postfix();
+    AgcDriver::GuestMemory::SetObservationFailureForTest(false);
+    std::vector<std::byte> memory(titleMemory.size());
+    AgcDriver::GuestMemory::ReadCommittedUnsynced(at(planes.base), std::span(memory).first(HtileOffset));
+    AgcDriver::GuestMemory::ReadCommittedUnsynced(at(planes.base + StencilOffset), std::span(memory).subspan(StencilOffset, HtileOffset));
+    check(memory == titleMemory, "the recorder changed the title's memory under a depth or stencil plane");
+    AgcDriver::GuestMemory::FlushGpuWrites(at(target), Bytes);
+    const auto drawn = sixteenBits ? 1.0f : DrawnDepth;
+    std::vector<bool> covered(CopyTexels);
+    for (std::size_t texel = 0; texel < CopyTexels; ++texel) covered[texel] = target[texel] == drawn;
+    const auto count = std::count(covered.begin(), covered.end(), true);
+    check(count != 0 && count != static_cast<std::ptrdiff_t>(CopyTexels), "the depth triangle covered " + std::to_string(count) + " texels, expected an edge through the target");
+    const std::vector<std::byte> targetBytes(layout.source, layout.source + Bytes);
+    AgcDriverShutdown_nid_postfix();
+
+    const FrameCaptureReader reader(capture);
+    const auto& header = reader.Header();
+    if (variant == DepthCapture::DiskLow) {
+        check(header.find("less than 4 GiB free") != std::string::npos && header.find("\"depth_planes\":0,") != std::string::npos, "a capture stopped for disk space before its snapshot wrote depth planes: " + header);
+        return;
+    }
+    const auto recorded = std::string("\"depth_planes\":") + (variant == DepthCapture::Plain || variant == DepthCapture::Slice ? "2" : variant == DepthCapture::UnobservedStencil || variant == DepthCapture::Plain16 || variant == DepthCapture::Slice16 || variant == DepthCapture::Seeded16 || variant == DepthCapture::Cleared16 || variant == DepthCapture::ClearedFirst16 || drawnOverStore ? "1" : "0") + ",";
+    const auto left = std::string("\"depth_planes_left\":") + (variant == DepthCapture::UnobservedStencil ? "1" : variant == DepthCapture::UnswizzledStencil ? "2" : "0");
+    check(header.find(recorded) != std::string::npos && header.find(left) != std::string::npos, "the capture header does not count the depth planes: " + header);
+    const auto plane = [&](const std::vector<std::byte>& bytes, std::size_t offset, std::uint32_t texelBytes, std::uint32_t value, const std::string& where) {
+        const auto sliceXor = sliced ? AgcDriver::Graphics::SwizzleSliceXor(*AgcDriver::Graphics::FindTextureSwizzleEquation(24u, texelBytes), 1u) : 0u;
+        check(!sliced || sliceXor != 0u, where + " has no slice swizzle to test");
+        const AgcDriver::Graphics::ColorTargetLayout tiles(DepthWidth, DepthHeight, AgcDriver::Graphics::ColorTileMode::Z64KBX, texelBytes, sliceXor);
+        check(tiles.Bytes() == HtileOffset && bytes.size() >= offset + HtileOffset, where + " has no whole plane");
+        std::vector<std::byte> expected(titleMemory.begin() + static_cast<std::ptrdiff_t>(offset), titleMemory.begin() + static_cast<std::ptrdiff_t>(offset + HtileOffset));
+        if ((!titleStore || drawnOverStore || variant == DepthCapture::Cleared16 || variant == DepthCapture::ClearedFirst16) && variant != DepthCapture::UnswizzledStencil && (variant != DepthCapture::UnobservedStencil || offset != StencilOffset)) {
+            std::vector<std::byte> linear(tiles.LinearBytes());
+            if (drawnOverStore) tiles.Detile(expected, linear);
+            for (std::size_t texel = 0; texel < CopyTexels; ++texel) {
+                if (covered[texel]) std::memcpy(linear.data() + texel * texelBytes, &value, texelBytes);
+            }
+            tiles.Tile(linear, expected);
+        }
+        std::size_t wrong = 0;
+        for (std::size_t at = 0; at < HtileOffset; at += texelBytes) wrong += std::memcmp(bytes.data() + offset + at, expected.data() + at, texelBytes) != 0 ? 1u : 0u;
+        check(wrong == 0, where + " differs from the title's memory and the " + std::to_string(count) + " texels drawn before the capture at " + std::to_string(wrong) + " texels");
+    };
+    const auto depthValue = sixteenBits ? static_cast<std::uint32_t>(std::lrint(DrawnDepth * 65535.0f)) : std::bit_cast<std::uint32_t>(DrawnDepth);
+    const auto verify = [&](const std::vector<std::byte>& bytes, const std::string& where) {
+        plane(bytes, 0, sixteenBits ? 2u : 4u, depthValue, where + "'s depth plane");
+        if (!sixteenBits) plane(bytes, StencilOffset, 1u, DrawnStencil, where + "'s stencil plane");
+    };
+    auto first = contentsAtFirstSubmit(reader, at(planes.base), HtileOffset);
+    const auto stencilFirst = contentsAtFirstSubmit(reader, at(planes.base + StencilOffset), HtileOffset);
+    first.resize(StencilOffset);
+    first.insert(first.end(), stencilFirst.begin(), stencilFirst.end());
+    verify(first, "the capture");
+    if (variant == DepthCapture::UnswizzledStencil) return;
+    verify(replayed(tool, capture, planes.base, StencilOffset + HtileOffset, " --verify-reset --repeat 2"), "the replay's memory");
+    check(replayed(tool, capture, layout.source, Bytes, " --verify-reset") == targetBytes, "the replay's copy target differs from the one the title's run wrote");
+}
+
+void testCaptureStoppedByFailure(const std::filesystem::path& tool, bool terminated, const std::string& failure = CaptureFailure, const std::string& warning = CaptureFailure) {
     const auto layout = allocate();
     const auto copied = pattern(9);
     std::memcpy(layout.source, copied.data(), copied.size());
@@ -1305,18 +1603,47 @@ void testCaptureStoppedByFailure(const std::filesystem::path& tool, bool termina
     copyFrame(layout.firstCommands, layout, layout.firstTarget);
     AgcDriverWaitIdle_nid_postfix();
     if (terminated) LibcRunFailureReports_nid_no_patch();
-    else AgcDriverReportFailure_nid_postfix(std::make_exception_ptr(std::runtime_error(CaptureFailure)));
+    else AgcDriverReportFailure_nid_postfix(std::make_exception_ptr(std::runtime_error(failure)));
 
     const char* directory = std::getenv("APS5_FRAME_CAPTURE");
     check(directory != nullptr && *directory != '\0', "APS5_FRAME_CAPTURE is not set");
     const std::filesystem::path capture(directory);
     check(std::filesystem::exists(capture / "capture.json"), "the capture stopped by a failure has no metadata");
     const FrameCaptureReader reader(capture);
-    const std::string reason = terminated ? "stopped: the process terminated" : std::string("stopped: driver failure: ") + CaptureFailure;
+    const std::string reason = terminated ? "stopped: the process terminated" : "stopped: driver failure: " + warning;
     check(!reader.Truncated(), "the capture stopped by a failure is truncated");
-    check(reader.Header().find(reason) != std::string::npos, "the capture header does not give the stop reason: " + reader.Header());
+    check(reader.Header().find("\"warnings\":[\"" + reason + "\"") != std::string::npos, "the capture header does not give the stop reason: " + reader.Header().substr(0, 8192));
     check(std::ranges::any_of(reader.Calls(), [](const auto& call) { return call.kind == FrameCallKind::Submit; }), "the submission before the failure was not flushed to the capture");
     check(replayed(tool, capture, layout.firstTarget, DataBytes) == copied, "the replay of the stopped capture did not run the recorded copy");
+}
+
+std::string multilineFailure() {
+    return std::string(CaptureFailure) + "\nRecompileRequest:\n" + std::string(8192, 'Q');
+}
+
+std::string longFailure() {
+    std::string failure = std::string(CaptureFailure) + " ";
+    for (std::size_t index = 0; index < 4096; ++index) failure += "\xc3\xa9";
+    return failure;
+}
+
+std::string injectedFailure(std::string_view mode) {
+    if (mode == "capture_driver_failure") return CaptureFailure;
+    if (mode == "capture_multiline_failure") return multilineFailure();
+    if (mode == "capture_long_failure") return longFailure();
+    return {};
+}
+
+void testCaptureStoppedByMultilineFailure(const std::filesystem::path& tool) {
+    testCaptureStoppedByFailure(tool, false, multilineFailure());
+}
+
+void testCaptureStoppedByLongFailure(const std::filesystem::path& tool) {
+    constexpr std::size_t WarningBytes = 4096;
+    const std::string prefix = "stopped: driver failure: ";
+    std::string warning = std::string(CaptureFailure) + " ";
+    while (prefix.size() + warning.size() + 2 <= WarningBytes) warning += "\xc3\xa9";
+    testCaptureStoppedByFailure(tool, false, longFailure(), warning);
 }
 
 void testStoreAfterGatedCopy(const std::filesystem::path& tool) {
@@ -1329,12 +1656,15 @@ void testStoreAfterGatedCopy(const std::filesystem::path& tool) {
 
     flip();
     auto* const gate = layout.label + 1;
+    auto* const landed = layout.label + 2;
     auto* const control = submitRewound(layout.firstCommands, [&](CommandBuffer& buffer) {
         sceAgcDcbWaitRegMem(&buffer, 0, 3, 0, 0, gate, Done, 0xffffffffu, 0);
         sceAgcDcbDmaData(&buffer, 0, DmaMemory, 0, at(layout.firstTarget), DmaMemory, 0, at(layout.source), DataBytes, 0, 1, 0);
+        writeDone(buffer, landed);
     }, [&](CommandBuffer& buffer) { writeDone(buffer, layout.label); });
     std::atomic_ref<std::uint32_t>(*gate).store(Done, std::memory_order_release);
-    waitUntil([&] { return equal(layout.firstTarget, copied); }, "the copy before the REWIND did not land");
+    waitUntil([&] { return std::atomic_ref<std::uint32_t>(*landed).load(std::memory_order_acquire) == Done; }, "the copy before the REWIND did not land");
+    check(equal(layout.firstTarget, copied), "the label after the copy before the REWIND landed ahead of the copy");
     std::memcpy(layout.firstTarget, stored.data(), stored.size());
     flip();
     release(control);
@@ -2129,7 +2459,12 @@ void testQueueBusyPastPacing(const std::filesystem::path& tool) {
     flip();
     flip();
     AgcDriverWaitIdle_nid_postfix();
-    check(replayed(tool, checkCapture(0), layout.firstTarget, DataBytes, " --pace-timeout-ms 1") == copied, "the replay gave up pacing or released the compute queue while the graphics queue was still copying");
+    const auto capture = checkCapture(0);
+    check(replayed(tool, capture, layout.firstTarget, DataBytes, " --pace-timeout-ms 1") == copied, "the replay gave up pacing or released the compute queue while the graphics queue was still copying");
+    const auto log = capture / "busy.log";
+    const auto code = runTool("\"" + tool.string() + "\" \"" + capture.string() + "\" --strict --pace-timeout-ms 0 --busy-timeout-ms 0 2> \"" + log.string() + "\"");
+    const auto text = readFile(log);
+    check(code != 0 && std::string_view(reinterpret_cast<const char*>(text.data()), text.size()).find("agc_frame_replay: frame replay: ") != std::string_view::npos, "the replay waited for a busy queue past --busy-timeout-ms");
 }
 
 std::filesystem::path withDeltaByte(const std::filesystem::path& capture, const std::uint32_t* beside, std::uint32_t besideValue, const std::uint32_t* address, std::byte value) {
@@ -2149,7 +2484,7 @@ std::filesystem::path withDeltaByte(const std::filesystem::path& capture, const 
     for (const auto& call : reader.Calls()) writer.WriteCall(call);
     for (const auto& chunk : chunks) {
         if (chunk.kind == FrameMemoryKind::Range) {
-            writer.WriteRange(chunk.address, chunk.bytes, chunk.rangeKind, chunk.protection, chunk.access);
+            writer.WriteRange(chunk.address, chunk.bytes, chunk.rangeKind, chunk.protection, chunk.access, -1, chunk.group);
             continue;
         }
         const auto bytes = reader.Read(chunk);
@@ -2162,11 +2497,15 @@ std::filesystem::path withDeltaByte(const std::filesystem::path& capture, const 
     return edited;
 }
 
-void testHeldLabelByte(const std::filesystem::path& tool) {
+void checkHeldLabelByte(const std::filesystem::path& tool, bool aliased) {
     constexpr std::uint32_t ComputeQueue = 0x20;
     constexpr std::uint32_t Graphics = 1;
     constexpr std::uint32_t Compute = 2;
     const auto layout = allocate();
+    DirectAliases aliases;
+    if (aliased) aliases.Map();
+    auto* const label = aliased ? static_cast<std::uint32_t*>(aliases.writer) : layout.label;
+    auto* const deltaLabel = aliased ? static_cast<std::uint32_t*>(aliases.reader) : label;
     auto output = std::make_shared<Output>();
     AgcDriverRegisterVideoOutput_nid_postfix(Handle, output);
 
@@ -2176,28 +2515,42 @@ void testHeldLabelByte(const std::filesystem::path& tool) {
     auto graphics = commands(layout.firstCommands);
     sceAgcDcbWaitRegMem(&graphics, 0, 3, 0, 0, fence, Done, 0xffffffffu, 0);
     sceAgcDcbWriteData(&graphics, GraphicsMemory, 0, at(order), &Graphics, 1, 0, 1);
-    releaseMem(graphics, layout.label);
+    releaseMem(graphics, label);
     Packet producer{layout.firstCommands, static_cast<std::uint32_t>(graphics.cursor_up - layout.firstCommands), 0, {}};
     check(sceAgcDriverSubmitDcb(&producer) == 0, "graphics submission failed");
     auto compute = commands(layout.secondCommands);
-    sceAgcAcbWaitRegMem(&compute, 0, 3, 0, layout.label, Done, 0xffffffffu, 0);
+    sceAgcAcbWaitRegMem(&compute, 0, 3, 0, label, Done, 0xffffffffu, 0);
     sceAgcAcbWriteData(&compute, ComputeMemory, 0, at(order), &Compute, 1, 0, 1);
     Packet consumer{layout.secondCommands, static_cast<std::uint32_t>(compute.cursor_up - layout.secondCommands), 0, {}};
     check(sceAgcDriverSubmitAcb(ComputeQueue, &consumer) == 0, "compute submission failed");
     std::atomic_ref<std::uint32_t>(*fence).store(Done, std::memory_order_release);
     AgcDriverWaitIdle_nid_postfix();
     check(*order == Compute, "the compute queue did not write after the graphics queue released its label");
+    if (aliased) {
+        label[1] = Graphics;
+        deltaLabel[2] = Compute;
+    }
     flip();
     flip();
     AgcDriverWaitIdle_nid_postfix();
     const auto capture = checkCapture(0);
     {
         const FrameCaptureReader reader(capture);
-        check(!deltaStoredBytes(reader, layout.label) && !deltaStoredBytes(reader, order), "the capture restores words the queues stored, so the replay order is not observable");
+        if (aliased) check(deltaStoredBytes(reader, label + 1) && deltaStoredBytes(reader, deltaLabel + 2), "the capture missed CPU writes through one of the shared views");
+        check(!deltaStoredBytes(reader, label) && !deltaStoredBytes(reader, deltaLabel) && !deltaStoredBytes(reader, order),
+            "the capture restores words the queues stored, so the replay order is not observable");
     }
-    const auto edited = withDeltaByte(capture, fence, Done, layout.label, std::byte{Done});
+    const auto edited = withDeltaByte(capture, fence, Done, deltaLabel, std::byte{Done});
     const auto replayedOrder = replayed(tool, edited, order, 4);
     check(replayedOrder == std::vector<std::byte>{std::byte{Compute}, std::byte{0}, std::byte{0}, std::byte{0}}, "the replay released the compute queue through a delta byte of its label before the graphics queue's fence, so graphics wrote last");
+}
+
+void testHeldLabelByte(const std::filesystem::path& tool) {
+    checkHeldLabelByte(tool, false);
+}
+
+void testAliasLabelByte(const std::filesystem::path& tool) {
+    checkHeldLabelByte(tool, true);
 }
 
 void testHeldUnrestoredBytes(const std::filesystem::path& tool) {
@@ -2423,6 +2776,234 @@ void testReleaseDeltaKeepsControl(const std::filesystem::path&) {
     check(covering(at(stored), sizeof(Stored)).empty(), "the release delta holds the word a queue worker stored beside the REWIND control");
 }
 
+constexpr std::uint32_t FillGroups = 16;
+constexpr std::uint32_t FillWords = FillGroups * 64;
+constexpr std::uint32_t FillOffset = 0x1234;
+constexpr std::array<std::uint32_t, 8> FillCode{0x8f048604u, 0x4a000004u, 0x16020087u, 0x4a0202ffu, FillOffset, 0xe0702000u, 0x80000100u, 0xbf810000u};
+
+void appendFill(std::vector<std::uint32_t>& commands, const std::uint32_t* program, const std::uint32_t* target) {
+    const auto address = at(target);
+    commands.insert(commands.end(), {
+        0xc0037600u, 0x207u, 64u, 1u, 1u,
+        0xc0027600u, 0x20cu, static_cast<std::uint32_t>(at(program) >> 8u), static_cast<std::uint32_t>(at(program) >> 40u),
+        0xc0017600u, 0x213u, (4u << 1u) | (1u << 7u),
+        0xc0047600u, 0x240u, static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u) | (4u << 16u), FillWords, 0x10014204u,
+        0xc0031500u, FillGroups, 1u, 1u, 0x41u,
+    });
+}
+
+struct PassEntry {
+    std::string line;
+    std::map<std::uint64_t, std::uint64_t> before;
+    std::map<std::uint64_t, std::uint64_t> after;
+};
+
+struct PassRecord {
+    std::vector<std::string> lines;
+    std::vector<PassEntry> entries;
+};
+
+PassRecord recordPasses(const std::filesystem::path& tool, const std::filesystem::path& capture, const std::string& name, const std::string& options = "") {
+    const auto directory = capture / name;
+    std::filesystem::remove_all(directory);
+    const auto log = capture / (name + ".log");
+    const auto code = runTool("\"" + tool.string() + "\" \"" + capture.string() + "\" --strict --gpu-passes \"" + directory.string() + "\"" + options + " > \"" + (capture / (name + ".json")).string() + "\" 2> \"" + log.string() + "\"");
+    const auto errors = readFile(log);
+    check(code == 0, "agc_frame_replay --gpu-passes exited with " + std::to_string(code) + ": " + std::string(reinterpret_cast<const char*>(errors.data()), errors.size()));
+    const auto bytes = readFile(directory / "pages.bin");
+    std::vector<std::array<std::uint64_t, 3>> pages(bytes.size() / (3 * sizeof(std::uint64_t)));
+    std::memcpy(pages.data(), bytes.data(), pages.size() * sizeof(pages[0]));
+    PassRecord record;
+    std::size_t next = 0;
+    std::ifstream file(directory / "passes.jsonl");
+    for (std::string line; std::getline(file, line);) {
+        record.lines.push_back(line);
+        if (!line.starts_with("{\"pass\":")) continue;
+        auto& entry = record.entries.emplace_back();
+        entry.line = line;
+        const auto last = next + passValues(line, "pages").at(0);
+        check(last <= pages.size(), "pages.bin ends before the pages of an entry: " + line);
+        for (; next < last; ++next) {
+            entry.before.emplace(pages[next][0], pages[next][1]);
+            entry.after.emplace(pages[next][0], pages[next][2]);
+        }
+    }
+    check(record.lines.size() == record.entries.size() + 2 && record.lines.front().starts_with("{\"kind\":\"start\"") && record.lines.back().starts_with("{\"kind\":\"end\"") && next == pages.size(), "the record " + name + " has no start or end line, or pages of no entry");
+    return record;
+}
+
+void testConcurrentRecords(const std::filesystem::path& tool) {
+    const std::filesystem::path capture(std::getenv("APS5_FRAME_CAPTURE"));
+    const auto first = recordPasses(tool, capture, "first record");
+    const auto second = recordPasses(tool, capture, "second record");
+    for (std::size_t index = 0; index < std::min(first.lines.size(), second.lines.size()); ++index) check(second.lines[index] == first.lines[index], "two records of two threads' submissions differ: " + second.lines[index] + " instead of " + first.lines[index]);
+    check(second.lines.size() == first.lines.size(), "two records of two threads' submissions hold different numbers of entries");
+}
+
+void testPassRecord(const std::filesystem::path& tool) {
+    constexpr std::uint32_t ComputeQueue = 0x20;
+    constexpr std::size_t FillAt = 256 * 1024;
+    constexpr std::size_t DepthCopyAt = 512 * 1024;
+    const auto layout = allocate();
+    const auto work = allocate();
+    const auto planes = allocate();
+    const auto* const fill = registerShader(work.base, FillCode, 0);
+    const auto* const vertex = registerShader(work.base + 1024, DepthVertexCode, 2);
+    const auto* const pixel = registerShader(work.base + 2048, DepthPixelCode, 1);
+    auto* const filled = reinterpret_cast<std::uint32_t*>(work.base + FillAt);
+    auto* const depthCopy = work.base + DepthCopyAt;
+    auto* const later = reinterpret_cast<std::uint32_t*>(work.base + 64 * 1024);
+    auto* const clock = layout.label + 2;
+    auto* const behind = layout.secondTarget;
+    const auto first = pattern(3);
+    const auto second = pattern(101);
+    auto output = std::make_shared<Output>();
+    AgcDriverRegisterVideoOutput_nid_postfix(Handle, output);
+
+    flip();
+    std::memcpy(layout.source, first.data(), first.size());
+    auto buffer = commands(layout.firstCommands);
+    sceAgcDcbDmaData(&buffer, 0, DmaMemory, 0, at(layout.firstTarget), DmaMemory, 0, at(layout.source), DataBytes, 0, 1, 0);
+    writeDone(buffer, layout.label);
+    const auto storeClock = [&](std::vector<std::uint32_t>& packets, const std::uint32_t* target) { packets.insert(packets.end(), {0xc0064900u, 0x06200504u, 0x60000000u, static_cast<std::uint32_t>(at(target)), static_cast<std::uint32_t>(at(target) >> 32u), 0u, 0u, 0u}); };
+    std::vector<std::uint32_t> words;
+    storeClock(words, clock);
+    appendFill(words, fill, filled);
+    storeClock(words, filled);
+    appendDepthDraw(words, vertex, pixel, reinterpret_cast<const float*>(depthCopy), at(planes.base), at(planes.base + HtileOffset), false, 0, 0);
+    words.insert(words.end(), {0xc0012d00u, 3u, 2u});
+    appendDepthDraw(words, vertex, pixel, reinterpret_cast<const float*>(depthCopy), at(planes.base), at(planes.base + HtileOffset), true, 0, 0);
+    buffer.cursor_up = std::copy(words.begin(), words.end(), buffer.cursor_up);
+    Packet frame{layout.firstCommands, static_cast<std::uint32_t>(buffer.cursor_up - layout.firstCommands), 0, {}};
+    check(sceAgcDriverSubmitDcb(&frame) == 0, "the first frame was not submitted");
+    AgcDriverWaitIdle_nid_postfix();
+    flip();
+    AgcDriverWaitIdle_nid_postfix();
+
+    std::memcpy(layout.source, second.data(), second.size());
+    layout.label[8] = Done;
+    auto graphics = commands(later);
+    sceAgcDcbDmaData(&graphics, 0, DmaMemory, 0, at(layout.firstTarget), DmaMemory, 0, at(layout.source), DataBytes, 0, 1, 0);
+    constexpr std::array<std::uint32_t, 2> Cleared{};
+    sceAgcDcbWriteData(&graphics, GraphicsMemory, 0, at(filled), Cleared.data(), 2, 0, 1);
+    writeDone(graphics, layout.label + 4);
+    sceAgcDcbWaitRegMem(&graphics, 0, 3, 0, 0, layout.label + 5, Done, 0xffffffffu, 0);
+    sceAgcDcbDmaData(&graphics, 0, DmaMemory, 0, at(behind), DmaMemory, 0, at(filled), DataBytes, 0, 1, 0);
+    Packet leading{later, static_cast<std::uint32_t>(graphics.cursor_up - later), 0, {}};
+    auto compute = commands(layout.secondCommands);
+    sceAgcAcbWaitRegMem(&compute, 0, 3, 0, layout.label + 4, Done, 0xffffffffu, 0);
+    sceAgcAcbDmaData(&compute, DmaMemory, 0, at(filled), DmaMemory, 0, at(layout.firstTarget), DataBytes, 0, 1);
+    releaseMem(compute, layout.label + 5);
+    Packet following{layout.secondCommands, static_cast<std::uint32_t>(compute.cursor_up - layout.secondCommands), 0, {}};
+    check(sceAgcDriverSubmitDcb(&leading) == 0 && sceAgcDriverSubmitAcb(ComputeQueue, &following) == 0, "the second frame was not submitted");
+    AgcDriverWaitIdle_nid_postfix();
+    flip();
+    AgcDriverWaitIdle_nid_postfix();
+    check(equal(behind, second), "the driver did not run the copies across the two queues");
+    AgcDriver::GuestMemory::FlushGpuWrites(at(depthCopy), CopyTexels * sizeof(float));
+    const std::vector<std::byte> drawn(depthCopy, depthCopy + CopyTexels * sizeof(float));
+    const auto capture = checkCapture(0);
+
+    const auto digest = [](std::span<const std::byte> page) { return AgcDriver::GuestMemory::PageDigest(page.data(), page.size()); };
+    using Pages = std::map<std::uint64_t, std::uint64_t>;
+    const std::vector<std::byte> untouched(PageBytes);
+    auto labels = untouched;
+    std::memcpy(labels.data(), &Done, sizeof(Done));
+    constexpr std::uint32_t ClockWords = 2;
+    std::array<std::uint32_t, FillWords> values{};
+    for (std::uint32_t index = ClockWords; index < FillWords; ++index) values[index] = index * 7u + FillOffset;
+    Pages depthPages;
+    for (std::size_t offset = 0; offset < drawn.size(); offset += PageBytes) {
+        const auto page = std::span(drawn).subspan(offset, PageBytes);
+        if (!std::equal(page.begin(), page.end(), untouched.begin())) depthPages.emplace(at(depthCopy) + offset, digest(page));
+    }
+    check(!depthPages.empty(), "the driver did not copy the drawn depth");
+
+    const auto record = recordPasses(tool, capture, "record");
+    Pages latest;
+    std::vector<PassEntry> passes;
+    for (const auto& entry : record.entries) {
+        for (const auto& [page, before] : entry.before) check(latest.emplace(page, before).first->second == before, "an entry does not start from the page that an earlier entry left: " + entry.line);
+        for (const auto& [page, after] : entry.after) latest[page] = after;
+        if (entry.line.find("\"kind\":\"cpu\"") == std::string::npos) passes.push_back(entry);
+    }
+    constexpr std::array<std::string_view, 9> Kinds{"copy", "dispatch", "draw", "draw", "flip", "copy", "copy", "copy", "flip"};
+    check(passes.size() == Kinds.size(), "the record holds " + std::to_string(passes.size()) + " passes, expected " + std::to_string(Kinds.size()));
+    for (std::size_t index = 0; index < Kinds.size(); ++index) {
+        const auto queue = index == 6 ? std::to_string(ComputeQueue) : "0";
+        check(passes[index].line.starts_with("{\"pass\":\"" + queue + ".") && passes[index].line.find("\"kind\":\"" + std::string(Kinds[index]) + "\"") != std::string::npos, "pass " + std::to_string(index) + " is not a " + std::string(Kinds[index]) + " of queue " + queue + ": " + passes[index].line);
+    }
+    check(record.lines.back().find("\"unattributed_pages\":0,") != std::string::npos, "memory changed outside every recorded pass and write: " + record.lines.back());
+    check(passes[0].after == Pages{{at(layout.firstTarget), digest(first)}, {at(layout.label), digest(labels)}}, "the first copy's pass does not hold the copied page and the label's page without its clock: " + passes[0].line);
+    check(passes[0].before.at(at(layout.firstTarget)) == digest(untouched), "the first copy's pass does not name the page's content before the copy: " + passes[0].line);
+    check(passes[1].after == Pages{{at(filled), digest(std::as_bytes(std::span(values)))}}, "the dispatch's pass does not hold the filled page without its clock: " + passes[1].line);
+    check(passes[1].line.find("\"stage\":\"compute\",\"address\":" + std::to_string(at(fill)) + ",") != std::string::npos && passes[1].line.find("\"groups\":[" + std::to_string(FillGroups) + ",1,1]") != std::string::npos, "the dispatch's pass does not name its program and size: " + passes[1].line);
+    const auto& depth = passes[2].after;
+    check(passValues(passes[2].line, "work").at(0) == 2 && !depth.empty() && depth.begin()->first >= at(planes.base) && depth.rbegin()->first < at(planes.base) + BlockBytes, "the two depth draws did not share a pass that changes the depth plane: " + passes[2].line);
+    check(passes[3].after == depthPages, "the depth copy's pass does not hold the pages that the driver wrote while capturing: " + passes[3].line);
+
+    check(recordPasses(tool, capture, "record again").lines == record.lines, "two records of one capture differ");
+    char program[17];
+    std::snprintf(program, sizeof(program), "%llx", static_cast<unsigned long long>(at(fill)));
+    const auto bytesFile = (capture / "pass bytes.bin").string();
+    const auto apart = [&](const PassEntry& entry) {
+        const auto found = entry.line.find("\"compared\":{");
+        check(found != std::string::npos, "a pass was not compared with the reference: " + entry.line);
+        const auto compared = entry.line.substr(found);
+        return passValues(compared, "rounding").at(0) + passValues(compared, "minor").at(0) + passValues(compared, "major").at(0);
+    };
+    check(recordPasses(tool, capture, "record with bytes", " --pass-bytes \"" + bytesFile + "\"").lines == record.lines, "sending the bytes of each pass changed the record");
+    for (const auto& entry : recordPasses(tool, capture, "record against itself", " --against \"" + bytesFile + "\"").entries) {
+        if (entry.line.find("\"kind\":\"cpu\"") == std::string::npos) check(apart(entry) == 0, "a pass differs from the same pass of an equal replay: " + entry.line);
+    }
+    const auto name = [&](std::size_t index) { return passes[index].line.substr(9, passes[index].line.find('"', 9) - 9); };
+    std::vector<AgcDriver::StreamedPass> streamed;
+    {
+        auto stream = AgcDriver::PassStream::Reader(bytesFile);
+        for (std::size_t index = 0; index < passes.size(); ++index) streamed.push_back(stream.Take(name(index)));
+        stream.End();
+    }
+    const auto holds = [&](std::size_t index, const std::uint32_t* word) { return std::ranges::any_of(streamed[index].runs, [&](const auto& run) { return at(word) >= run.address && at(word) < run.address + run.bytes; }); };
+    check(holds(5, layout.label + 4) && !holds(5, layout.label + 5) && holds(6, layout.label + 5) && !holds(6, layout.label + 4) && !holds(5, layout.label + 8) && !holds(6, layout.label + 8), "the passes of two queues that store into one page do not hold their own label only, without the word that the CPU stored there");
+    check(holds(1, filled) && holds(5, filled) && !passes[5].after.contains(at(filled)), "the pass that clears a clock does not send the cleared word: " + passes[5].line);
+    const auto otherFile = (capture / "other order.bin").string();
+    const auto sendOtherOrder = [&](bool extra) {
+        auto stream = AgcDriver::PassStream::Writer(otherFile);
+        for (const std::size_t index : {0, 1, 2, 3, 4, 6, 5, 7, 8}) stream.Send(name(index), streamed[index]);
+        if (extra) stream.Send("0.9.9", {});
+        stream.Finish();
+    };
+    sendOtherOrder(false);
+    for (const auto& entry : recordPasses(tool, capture, "record against another order", " --against \"" + otherFile + "\"").entries) {
+        if (entry.line.find("\"kind\":\"cpu\"") == std::string::npos) check(apart(entry) == 0, "a pass differs when the reference ran two queues in another order: " + entry.line);
+    }
+    sendOtherOrder(true);
+    const auto extraLog = capture / "extra.log";
+    const auto extraCode = runTool("\"" + tool.string() + "\" \"" + capture.string() + "\" --gpu-passes \"" + (capture / "extra").string() + "\" --against \"" + otherFile + "\" 2> \"" + extraLog.string() + "\"");
+    const auto extraText = readFile(extraLog);
+    check(extraCode != 0 && std::string_view(reinterpret_cast<const char*>(extraText.data()), extraText.size()).find("holds pass 0.9.9, which this replay did not run") != std::string_view::npos, "a reference with a pass that the replay did not run was accepted");
+    setVariable("APS5_SKIP_SHADER", program);
+    const auto skipped = recordPasses(tool, capture, "record without the fill");
+    const auto against = recordPasses(tool, capture, "record without the fill against the first", " --against \"" + bytesFile + "\"");
+    setVariable("APS5_SKIP_SHADER", "");
+    std::vector<PassEntry> compared;
+    std::ranges::copy_if(against.entries, std::back_inserter(compared), [](const PassEntry& entry) { return entry.line.find("\"kind\":\"cpu\"") == std::string::npos; });
+    check(compared.size() == passes.size(), "the replay without the fill compared " + std::to_string(compared.size()) + " passes, expected " + std::to_string(passes.size()));
+    for (std::size_t index = 0; index < compared.size(); ++index) check(apart(compared[index]) == (index == 1 ? FillWords - ClockWords : 0), "pass " + std::to_string(index) + " of a replay without the fill has " + std::to_string(apart(compared[index])) + " words that differ: " + compared[index].line);
+    const auto restored = [&](const PassEntry& entry) { return entry.line.find("\"kind\":\"cpu\"") != std::string::npos && entry.after.contains(at(filled)); };
+    check(std::ranges::any_of(skipped.entries, restored) && std::ranges::none_of(against.entries, restored), "the bytes of a wrong pass were not replaced by the reference's before the next frame");
+    check(compared[6].before.at(at(filled)) == digest(std::as_bytes(std::span(values))), "a later pass does not start from the reference's bytes after a wrong pass: " + compared[6].line);
+    const auto differing = std::mismatch(record.entries.begin(), record.entries.end(), skipped.entries.begin(), skipped.entries.end(), [](const PassEntry& expected, const PassEntry& found) { return expected.line == found.line; });
+    check(differing.first != record.entries.end() && differing.first->line == passes[1].line && differing.second->line.find("\"skipped\":1,") != std::string::npos, "the first entry that differs is not the dispatch that was left out: " + (differing.first == record.entries.end() ? std::string("none") : differing.first->line));
+
+    for (const std::string option : {" --repeat 2", " --no-pace", " --pass-bytes unused --against unused"}) {
+        const auto log = capture / "refused.log";
+        const auto code = runTool("\"" + tool.string() + "\" \"" + capture.string() + "\" --gpu-passes \"" + (capture / "refused").string() + "\"" + option + " 2> \"" + log.string() + "\"");
+        const auto text = readFile(log);
+        check(code != 0 && std::string_view(reinterpret_cast<const char*>(text.data()), text.size()).find("usage: agc_frame_replay ") != std::string_view::npos, "agc_frame_replay did not refuse --gpu-passes with" + option);
+    }
+}
+
 void testUnfinishedReplayExits(const std::filesystem::path& tool) {
     const auto layout = allocate();
     auto output = std::make_shared<Output>();
@@ -2572,11 +3153,15 @@ int main(int argc, char** argv) {
     const std::map<std::string, void (*)(const std::filesystem::path&)> rewound{
         {"rewind_store", testStoreAfterGatedCopy}, {"store_idle", testStoreAfterGatedCopyIdle}, {"store_idle_rewind", testStoreAfterRewoundCopyIdle}, {"store_idle_unwatched", testUnwatchedStoreBeforeReservation}, {"store_second_wait", testStoreBeforeSecondWaitOnGate}, {"rewind_copy", testCopyInFlightAtDelta}, {"rewind_copy_held", testStoreBesideHeldCopy}, {"rewind_compute", testComputeWaitBehindRewind}, {"rewind_release", testReleaseDuringDelta}, {"rewind_fill", testFilledRewindTail}, {"rewind_split", testRewindFilledAcrossChunks}, {"wait_label", testLabelFromLaterSubmission}, {"gpu_store", testGpuStoreBehindRewind}, {"gpu_store_half", testGpuStoreOverHalfLabel}, {"gpu_fill", testFillRewrittenByTitle}, {"gpu_fill_half", testFillWordHalfStored}, {"gpu_restore_cached", testGpuFillRestoredToCachedValue}, {"unwatched_start", testInitiallyUnwatchedTitleStores}, {"unwatched_late", testLaterUnwatchedTitleStores}, {"unwatched_shared", testSharedTitleStores}, {"section_once", testUnchangedSectionStoredOnce}, {"partly_watched_once", testPartlyWatchedBlockOnce}, {"gpu_cleared", testFillClearedBeforeRange}, {"fence_reuse", testFenceReused}, {"busy_queue", testQueueBusyPastPacing}, {"held_label_byte", testHeldLabelByte}, {"held_shared_byte", testHeldSharedByte}, {"held_unrestored_bytes", testHeldUnrestoredBytes}, {"rewind_page", testRewindPageRestored}, {"allocation_ranges", testRegisteredRangeBoundaries}, {"gpu_only", testGpuOnlyRange}, {"rewind_after_last_call", testRewindReleasedAfterLastCall}, {"rewind_release_gpu_store", testReleaseDeltaKeepsControl}, {"unfinished_exit", testUnfinishedReplayExits},
         {"capture_driver_failure", [](const std::filesystem::path& tool) { testCaptureStoppedByFailure(tool, false); }},
-        {"capture_terminated", [](const std::filesystem::path& tool) { testCaptureStoppedByFailure(tool, true); }}};
+        {"capture_terminated", [](const std::filesystem::path& tool) { testCaptureStoppedByFailure(tool, true); }},
+        {"direct_memory_aliases", testDirectMemoryAliases},
+        {"direct_memory_alias_labels", testAliasLabelByte},
+        {"capture_multiline_failure", testCaptureStoppedByMultilineFailure},
+        {"capture_long_failure", testCaptureStoppedByLongFailure}};
     const std::map<std::string, void (*)(const std::filesystem::path&)> restored{
-        {"rewind_chained", testChainedRewindGates}, {"rewind_page_start", testRewindControlAtPageStart}, {"rewind_zero_control", testZeroRewindControlRewritten}, {"rewind_zero_control_parked", testZeroRewindControlRestoredAtPark}, {"rewind_in_order", testEarlyReleaseRestoredInOrder}, {"rewind_kept_words", testRewindControlsKeptAnywhere}, {"multisample_depth", testMultisampleDepthPasses}, {"multisample_depth_faults", testMultisampleDepthFaults}, {"single_sample_depth", testSingleSampleDepthPasses}};
+        {"rewind_chained", testChainedRewindGates}, {"rewind_page_start", testRewindControlAtPageStart}, {"rewind_zero_control", testZeroRewindControlRewritten}, {"rewind_zero_control_parked", testZeroRewindControlRestoredAtPark}, {"rewind_in_order", testEarlyReleaseRestoredInOrder}, {"rewind_kept_words", testRewindControlsKeptAnywhere}, {"multisample_depth", testMultisampleDepthPasses}, {"multisample_depth_faults", testMultisampleDepthFaults}, {"passes", testPassRecord}, {"single_sample_depth", testSingleSampleDepthPasses}, {"depth_before_capture", [](const std::filesystem::path& tool) { testDepthDrawnBeforeCapture(tool, DepthCapture::Plain); }}, {"depth_unobserved_stencil_before_capture", [](const std::filesystem::path& tool) { testDepthDrawnBeforeCapture(tool, DepthCapture::UnobservedStencil); }}, {"depth16_before_capture", [](const std::filesystem::path& tool) { testDepthDrawnBeforeCapture(tool, DepthCapture::Plain16); }}, {"depth16_stored_before_capture", [](const std::filesystem::path& tool) { testDepthDrawnBeforeCapture(tool, DepthCapture::Stored16); }}, {"depth16_unobserved_before_capture", [](const std::filesystem::path& tool) { testDepthDrawnBeforeCapture(tool, DepthCapture::Unobserved16); }}, {"depth16_rebound_before_capture", [](const std::filesystem::path& tool) { testDepthDrawnBeforeCapture(tool, DepthCapture::Rebound16); }}, {"depth16_redrawn_before_capture", [](const std::filesystem::path& tool) { testDepthDrawnBeforeCapture(tool, DepthCapture::Redrawn16); }}, {"depth16_late_before_capture", [](const std::filesystem::path& tool) { testDepthDrawnBeforeCapture(tool, DepthCapture::Late16); }}, {"depth16_late_unobserved_before_capture", [](const std::filesystem::path& tool) { testDepthDrawnBeforeCapture(tool, DepthCapture::LateUnobserved16); }}, {"depth16_cleared_before_capture", [](const std::filesystem::path& tool) { testDepthDrawnBeforeCapture(tool, DepthCapture::Cleared16); }}, {"depth16_cleared_first_before_capture", [](const std::filesystem::path& tool) { testDepthDrawnBeforeCapture(tool, DepthCapture::ClearedFirst16); }}, {"depth16_seeded_before_capture", [](const std::filesystem::path& tool) { testDepthDrawnBeforeCapture(tool, DepthCapture::Seeded16); }}, {"depth16_unwatched_before_capture", [](const std::filesystem::path& tool) { testDepthDrawnBeforeCapture(tool, DepthCapture::Unwatched16); }}, {"depth16_taken_before_capture", [](const std::filesystem::path& tool) { testDepthDrawnBeforeCapture(tool, DepthCapture::Taken16); }}, {"depth_slice_before_capture", [](const std::filesystem::path& tool) { testDepthDrawnBeforeCapture(tool, DepthCapture::Slice); }}, {"depth16_slice_before_capture", [](const std::filesystem::path& tool) { testDepthDrawnBeforeCapture(tool, DepthCapture::Slice16); }}, {"depth_unswizzled_stencil_before_capture", [](const std::filesystem::path& tool) { testDepthDrawnBeforeCapture(tool, DepthCapture::UnswizzledStencil); }}, {"depth_disk_low_before_capture", [](const std::filesystem::path& tool) { testDepthDrawnBeforeCapture(tool, DepthCapture::DiskLow); }}};
     if (argc != 2 && !(argc == 3 && (mode == "concurrent" || mode == "subpage" || mode == "pipelines" || mode == "reservation_error" || mode == "rewind" || mode == "rewind_reuse" || mode == "rewind_shared_tail" || mode == "rewind_settled_tail" || rewound.contains(mode) || restored.contains(mode)))) {
-        std::fprintf(stderr, "usage: agc_driver_frame_replay_tests <agc_frame_replay> [concurrent|subpage|pipelines|reservation_error|rewind|rewind_store|store_idle|store_idle_rewind|store_idle_unwatched|store_second_wait|rewind_copy|rewind_compute|rewind_release|rewind_fill|rewind_split|wait_label|gpu_store|gpu_store_half|gpu_fill|gpu_fill_half|gpu_restore_cached|unwatched_start|unwatched_late|unwatched_shared|section_once|partly_watched_once|gpu_cleared|fence_reuse|busy_queue|held_label_byte|held_shared_byte|held_unrestored_bytes|rewind_reuse|rewind_shared_tail|rewind_settled_tail|rewind_page|rewind_chained|rewind_page_start|rewind_zero_control|rewind_zero_control_parked|rewind_in_order|rewind_kept_words|multisample_depth|multisample_depth_faults|single_sample_depth|allocation_ranges|gpu_only|rewind_after_last_call|rewind_release_gpu_store|unfinished_exit|capture_driver_failure|capture_terminated]\n");
+        std::fprintf(stderr, "usage: agc_driver_frame_replay_tests <agc_frame_replay> [concurrent|subpage|pipelines|reservation_error|rewind|rewind_store|store_idle|store_idle_rewind|store_idle_unwatched|store_second_wait|rewind_copy|rewind_compute|rewind_release|rewind_fill|rewind_split|wait_label|gpu_store|gpu_store_half|gpu_fill|gpu_fill_half|gpu_restore_cached|unwatched_start|unwatched_late|unwatched_shared|section_once|partly_watched_once|gpu_cleared|fence_reuse|busy_queue|held_label_byte|held_shared_byte|held_unrestored_bytes|rewind_reuse|rewind_shared_tail|rewind_settled_tail|rewind_page|rewind_chained|rewind_page_start|rewind_zero_control|rewind_zero_control_parked|rewind_in_order|rewind_kept_words|multisample_depth|multisample_depth_faults|single_sample_depth|depth_before_capture|depth16_before_capture|allocation_ranges|gpu_only|passes|rewind_after_last_call|rewind_release_gpu_store|unfinished_exit|capture_driver_failure|capture_terminated|capture_multiline_failure|capture_long_failure]\n");
         return 2;
     }
     int status = 0;
@@ -2590,8 +3175,10 @@ int main(int argc, char** argv) {
                 throw Inconclusive(std::string("no usable Vulkan device: ") + error.what());
             }
             test->second(argv[1]);
-        } else if (mode == "concurrent") testConcurrentCopies(argv[1]);
-        else if (mode == "subpage") testSubpageRanges(argv[1]);
+        } else if (mode == "concurrent") {
+            testConcurrentCopies(argv[1]);
+            testConcurrentRecords(argv[1]);
+        } else if (mode == "subpage") testSubpageRanges(argv[1]);
         else if (mode == "reservation_error") testReservationError(argv[1]);
         else if (mode == "rewind") testParkedRewindReplays(argv[1]);
         else if (mode == "rewind_reuse") testRewindTargetReuse(argv[1]);
@@ -2606,14 +3193,15 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "FAILED: %s\n", error.what());
         status = 1;
     }
+    const std::string injected = injectedFailure(mode);
     try {
         AgcDriverShutdown_nid_postfix();
-        if (mode == "capture_driver_failure" && status == 0) {
+        if (!injected.empty() && status == 0) {
             std::fprintf(stderr, "FAILED shutdown: the injected driver failure was not propagated\n");
             return 1;
         }
     } catch (const std::exception& error) {
-        if (mode != "capture_driver_failure" || std::string_view(error.what()) != CaptureFailure) {
+        if (injected.empty() || error.what() != injected) {
             std::fprintf(stderr, "FAILED shutdown: %s\n", error.what());
             return 1;
         }

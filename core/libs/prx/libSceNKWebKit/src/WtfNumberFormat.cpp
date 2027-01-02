@@ -51,9 +51,13 @@
 #include <algorithm>
 #include <charconv>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <system_error>
+
+#include "prx/libSceNKWebKit/include/WtfObjectDumpExports.hpp"
+#include "prx/libc/include/General.hpp"
 
 #include "WtfTextAbi.hpp"
 
@@ -244,3 +248,27 @@ std::string NumberToFixedPrecisionString(double number, unsigned significantFigu
 }
 
 }  // namespace NKWebKit::WtfAbi
+
+namespace {
+
+constexpr unsigned NumberToStringBufferSize = 124;
+
+std::string FixedWidthWithNegativePlaces(double number, unsigned negatedPlaces, const char* function) {
+    const std::string text = NKWebKit::WtfAbi::NumberToFixedWidthString(number, 0);
+    if (number == 0 || !text.ends_with('0') || std::fabs(number) >= 1) return text;
+    if (negatedPlaces > NumberToStringBufferSize - text.size()) GuestFault_nid_no_patch(function);
+    return text.substr(0, text.size() - 1) + std::string(negatedPlaces, '0');
+}
+
+}
+
+extern "C" NKWebKit::WtfAbi::String APS5_VABI _ZN3WTF6String24numberToStringFixedWidthEdj(double number, unsigned decimalPlaces) {
+    using namespace NKWebKit::WtfAbi;
+    const bool hasNegativePlaces = decimalPlaces > static_cast<unsigned>(std::numeric_limits<int>::max()) && std::fabs(number) < FirstNonFixed;
+    const std::string text = hasNegativePlaces ? FixedWidthWithNegativePlaces(number, 0u - decimalPlaces, __func__) : NumberToFixedWidthString(number, decimalPlaces);
+    if (text.empty()) return String(EmptyStringImpl());
+    void* characters = nullptr;
+    String result(CreateUninitialized(static_cast<unsigned>(text.size()), true, characters));
+    std::copy(text.begin(), text.end(), static_cast<char*>(characters));
+    return result;
+}

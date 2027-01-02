@@ -80,6 +80,7 @@ constexpr int Sigusr2 = 31;
 constexpr int SigBlock = 1;
 constexpr int SigUnblock = 2;
 constexpr int SiAsyncio = 0x10004;
+constexpr int SiLwp = 0x10007;
 constexpr int AfUnix = 1;
 constexpr int SockStream = 1;
 constexpr int AioNotCanceled = 2;
@@ -705,6 +706,16 @@ void SignalCompletion(int file) {
     Require(SignalPending(Sigusr1));
     GuestAiocb* completed = nullptr;
     Require(aio_waitcomplete_nid_postfix(&completed, nullptr) == static_cast<std::int64_t>(sizeof(buffer)) && completed == &waited);
+    Require(!SignalPending(Sigusr1));
+
+    auto noticed = Request(file, buffer, sizeof(buffer));
+    noticed.sigevent = {SigevSignal, Sigusr1, 0xac, {}};
+    Require(raise_nid_postfix(Sigusr1) == 0);
+    Require(aio_read_nid_postfix(&noticed) == 0);
+    Wait(noticed);
+    Require(aio_return_nid_postfix(&noticed) == static_cast<std::int64_t>(sizeof(buffer)));
+    Require(SignalPending(Sigusr1));
+    Require(TakeSignal(Sigusr1, 0, received) && received.code == SiLwp);
     Require(!SignalPending(Sigusr1));
 
     auto sharedFirst = Request(file, buffer, sizeof(buffer));

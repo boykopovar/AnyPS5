@@ -13,6 +13,8 @@ void APS5_VABI _ZN3WTF10ParkingLot9unparkAllEPKv(const void* address);
 void APS5_VABI _ZN3WTF4Lock8lockSlowEv(NKWebKit::WtfAbi::Lock* self);
 void APS5_VABI _ZN3WTF4Lock10unlockSlowEv(NKWebKit::WtfAbi::Lock* self);
 void APS5_VABI _ZN3WTF4Lock13safepointSlowEv(NKWebKit::WtfAbi::Lock* self);
+void APS5_VABI _ZN3WTF12CountingLock8lockSlowEv(std::uint32_t* self);
+void APS5_VABI _ZN3WTF12CountingLock10unlockSlowEv(std::uint32_t* self);
 void APS5_VABI _ZN3WTF8WordLock8lockSlowEv(NKWebKit::WtfAbi::WordLock* self);
 void APS5_VABI _ZN3WTF8WordLock10unlockSlowEv(NKWebKit::WtfAbi::WordLock* self);
 void APS5_VABI _ZN3WTF13ReadWriteLock8readLockEv(NKWebKit::WtfAbi::ReadWriteLock* self);

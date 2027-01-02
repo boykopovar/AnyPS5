@@ -2,7 +2,7 @@
 
 ## add Functional
 
-- [EmptyFrameLoaderClient error factories](../../../core/libs/prx/libSceNKWebKit/src/EmptyLoaderErrors.cpp) (libSceNKWebKit) - the `ResourceError` layout and its return in memory are not compared with a console module. The eight factories return an empty error, of type Cancellation for `cancelledError` and Null for the others, as the pinned [EmptyClients.cpp](https://github.com/neonmodder123/PS5-WebKit-11.x/blob/80f77e94c63ee7202eec3d4b5b1a021dd89011ba/Source/WebCore/loader/EmptyClients.cpp#L867-L919) does. The 80-byte [ResourceErrorAbi.hpp](../../../core/libs/prx/libSceNKWebKit/src/ResourceErrorAbi.hpp) follows the pinned ResourceErrorBase.h and curl [ResourceError.h](https://github.com/neonmodder123/PS5-WebKit-11.x/blob/80f77e94c63ee7202eec3d4b5b1a021dd89011ba/Source/WebCore/platform/network/curl/ResourceError.h); the empty `failingURL` is the zeroed `URL::invalidate` state.
+- [EmptyFrameLoaderClient error factories](../../../core/libs/prx/libSceNKWebKit/src/EmptyLoaderErrors.cpp) (libSceNKWebKit) - the `ResourceError` layout and its return in memory are not compared with a console module. The eight factories return an empty error, of type Cancellation for `cancelledError` and Null for the others, as the pinned [EmptyClients.cpp](https://github.com/neonmodder123/PS5-WebKit-11.x/blob/80f77e94c63ee7202eec3d4b5b1a021dd89011ba/Source/WebCore/loader/EmptyClients.cpp#L867-L919) does. They write the layout of the program's version from [NetworkValueAbi.hpp](../../../core/libs/prx/libSceNKWebKit/src/NetworkValueAbi.hpp), 88 bytes below 6.00 and 80 later; the empty `failingURL` is the zeroed `URL::invalidate` state.
 
 ## remove | `_ZNK7WebCore22EmptyFrameLoaderClient12blockedErrorERKNS_15ResourceRequestE` | `X1bFhjwBxXU` |
 

@@ -23,6 +23,10 @@ struct FilesystemForwardsRegistration {
             stat_nid_postfix,
             rmdir_nid_postfix,
             GuestPathIdentity_nid_no_patch,
+            lstat_nid_postfix,
+            sceKernelFtruncate,
+            mkdir_nid_postfix,
+            KernelLchmod_nid_no_patch,
         };
         RegisterFilesystemForwards_nid_no_patch(&forwards);
     }

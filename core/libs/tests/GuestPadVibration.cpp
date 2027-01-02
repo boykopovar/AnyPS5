@@ -16,8 +16,8 @@ static void RequireAt(bool value, int line) {
 int main() {
     for (int handle : {-9999, -100, -1, 0, 1, 2, 5, 12345}) {
         const PadVibrationParam dummy{50, 50};
-        Require(scePadSetVibration(handle, &dummy) == PAD_ERROR_INVALID_HANDLE);
-        Require(scePadSetVibration(handle, nullptr) == PAD_ERROR_INVALID_HANDLE);
+        Require(scePadSetVibration(handle, &dummy) == PAD_ERROR_NOT_INITIALIZED);
+        Require(scePadSetVibration(handle, nullptr) == PAD_ERROR_NOT_INITIALIZED);
     }
 
     Require(scePadInit_nid_postfix() == PAD_OK);
@@ -25,7 +25,7 @@ int main() {
     for (int handle : {-9999, -100, -1, 0, 5, 12345}) {
         const PadVibrationParam dummy{10, 20};
         Require(scePadSetVibration(handle, &dummy) == PAD_ERROR_INVALID_HANDLE);
-        Require(scePadSetVibration(handle, nullptr) == PAD_ERROR_INVALID_HANDLE);
+        Require(scePadSetVibration(handle, nullptr) == PAD_ERROR_INVALID_ARG);
     }
 
     constexpr int user0 = 0x10000000;

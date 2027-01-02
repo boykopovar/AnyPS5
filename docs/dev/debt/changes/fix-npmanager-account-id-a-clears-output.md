@@ -1,0 +1,9 @@
+# libSceNpManager
+
+## change [sceNpGetAccountId, sceNpSetGamePresenceOnline]
+
+- [sceNpGetAccountId, sceNpSetGamePresenceOnline](../../../core/libs/prx/libSceNpManager/Export.cpp) (libSceNpManager) - PS4 forms; the `(online id, account id output)` and `(request id, online id, presence)` signatures follow [shadPS4](https://github.com/shadps4-emu/shadPS4/blob/81be949167d0060b08f26dc3e055a0b640d129c8/src/core/libraries/np/np_manager.cpp#L1092-L1096). A null online id or output, or request id 0 for `sceNpSetGamePresenceOnline`, returns `SCE_NP_ERROR_INVALID_ARGUMENT`. `sceNpSetGamePresenceOnline` then returns `SCE_NP_ERROR_REQUEST_NOT_FOUND` for a request that was never created or was deleted, as [shadPS4](https://github.com/shadps4-emu/shadPS4/blob/c1b26558352b863f80142256e4df38585aa7d727/src/core/libraries/np/np_manager.cpp#L1098-L1104) does. Otherwise both return `SCE_NP_ERROR_SIGNED_OUT` without writing. The console's result for a signed-out user is not measured
+
+## add Functional
+
+- [sceNpGetAccountIdA](../../../core/libs/prx/libSceNpManager/Export.cpp) (libSceNpManager) - answers `SCE_NP_ERROR_SIGNED_OUT` (`0x80550006`) and writes 0 to the 8-byte account id, as a PS5 (logged as firmware 12.40, while `sceKernelGetSystemSwVersion` returned 13.090.001) did for its initial user, in a homebrew process, with the output filled with `0xA5` before each call ([first log](https://github.com/project-oops/obSCEne/blob/de5efc406319ade18df00654025494804405a7fb/reports/hardware/report-20261013-172400.log#L516-L525), [second log](https://github.com/project-oops/obSCEne/blob/de5efc406319ade18df00654025494804405a7fb/reports/hardware/report-20261014-004800.log#L1324-L1333)). Assumed: the same answer for every other user id but -1, and no error for an output that cannot be written. -1 and a null output return `INVALID_ARGUMENT` without writing, not measured. A title process may differ

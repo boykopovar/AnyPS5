@@ -116,7 +116,47 @@ static void TestEffectAndIndependentVoices() {
     Require(sceNgs2SystemDestroy(system, nullptr) == 0);
 }
 
+static void TestSampler() {
+    const auto system = CreateSystem();
+    const auto master = Mastering(system, 2);
+    const auto sink = Voice(CreateRack(system, SCE_NGS2_RACK_ID_SUBMIXER));
+    Control(sink, SCE_NGS2_SUBMIXER_VOICE_PARAM_SETUP, Ngs2SubmixerVoiceSetupParam{{}, 2, 0});
+    Patch(sink, master);
+    Event(sink, SCE_NGS2_VOICE_EVENT_PLAY);
+    const auto voice = Voice(CreateRack(system, SCE_NGS2_RACK_ID_SAMPLER));
+    Control(voice, SCE_NGS2_SAMPLER_VOICE_PARAM_SETUP,
+            Ngs2SamplerVoiceSetupParam{{}, {SCE_NGS2_WAVEFORM_TYPE_PCM_I16L, 2, 48000, 0, 0, 0}});
+    std::array<std::int16_t, Grain * 2> pcm{};
+    for (std::size_t i = 0; i < pcm.size(); ++i) pcm[i] = i % 2 == 0 ? 16384 : -8192;
+    const Ngs2WaveformBlock block{0, sizeof(pcm), 0, 0, Grain, 0, 0};
+    Control(voice, SCE_NGS2_SAMPLER_VOICE_PARAM_ADD_WAVEFORM_BLOCKS, Ngs2SamplerVoiceWaveformBlocksParam{{}, pcm.data(), 0, 1, &block});
+    State state{0, 0, 2, 0.5f, 0.0f};
+    Control(voice, SCE_NGS2_SAMPLER_VOICE_PARAM_USER_FX,
+            Ngs2SamplerVoiceUserFxParam{{}, Process, reinterpret_cast<std::uintptr_t>(&state), 123, 456});
+    Patch(voice, sink);
+    Event(voice, SCE_NGS2_VOICE_EVENT_PLAY);
+    const auto output = Render(system, 2);
+    Require(state.calls == 1 && state.flags == 3);
+    for (std::size_t i = 0; i < output.size(); ++i) Require(output[i] == (i < 6 ? 0.0f : (i % 2 == 0 ? 0.25f : -0.125f)));
+    Render(system, 2);
+    Require(state.calls == 2 && state.flags == 0);
+    Control(voice, SCE_NGS2_SAMPLER_VOICE_PARAM_USER_FX, Ngs2SamplerVoiceUserFxParam{});
+    Render(system, 2);
+    Require(state.calls == 2);
+    Control(voice, SCE_NGS2_SAMPLER_VOICE_PARAM_USER_FX,
+            Ngs2SamplerVoiceUserFxParam{{}, Process, reinterpret_cast<std::uintptr_t>(&state), 123, 456});
+    Control(voice, SCE_NGS2_SAMPLER_VOICE_PARAM_SETUP,
+            Ngs2SamplerVoiceSetupParam{{}, {SCE_NGS2_WAVEFORM_TYPE_PCM_I16L, 2, 48000, 0, 0, 0}});
+    Control(voice, SCE_NGS2_SAMPLER_VOICE_PARAM_ADD_WAVEFORM_BLOCKS, Ngs2SamplerVoiceWaveformBlocksParam{{}, pcm.data(), 0, 1, &block});
+    Patch(voice, sink);
+    Event(voice, SCE_NGS2_VOICE_EVENT_PLAY);
+    Render(system, 2);
+    Require(state.calls == 2);
+    Require(sceNgs2SystemDestroy(system, nullptr) == 0);
+}
+
 int main() {
     TestGenerator();
     TestEffectAndIndependentVoices();
+    TestSampler();
 }

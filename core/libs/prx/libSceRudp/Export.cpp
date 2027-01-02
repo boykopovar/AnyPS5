@@ -277,6 +277,37 @@ FlatSortedMap<int, RudpPoll> g_polls;
 FlatSortedMap<int, int> g_polls_leaving;
 TimedWait::Condition g_polls_changed;
 
+bool g_endingAbandoned = false;
+
+void CompleteAbandonedEnd() {
+    if (!g_ending || !g_endingAbandoned || !g_polls_leaving.empty() || g_accept_waiters != 0) return;
+    g_ending = false;
+    g_endingAbandoned = false;
+    g_polls_changed.NotifyAll();
+    g_accept_changed.NotifyAll();
+}
+
+void RetirePollWait(int pollId, uint64_t cancels) {
+    const auto poll = g_polls.find(pollId);
+    if (poll == g_polls.end()) {
+        const auto leaving = g_polls_leaving.find(pollId);
+        if (leaving != g_polls_leaving.end() && --leaving->second == 0) g_polls_leaving.erase(leaving);
+    } else if (poll->second.cancels == cancels) {
+        --poll->second.waiters;
+    } else {
+        --poll->second.draining;
+    }
+    CompleteAbandonedEnd();
+    g_polls_changed.NotifyAll();
+}
+
+void RetireAcceptWait() {
+    if (--g_accept_waiters == 0) {
+        CompleteAbandonedEnd();
+        g_accept_changed.NotifyAll();
+    }
+}
+
 struct RudpPollWaitRegistration {
     int pollId;
     uint64_t cancels;
@@ -286,19 +317,7 @@ struct RudpPollWaitRegistration {
         if (!lock.owns_lock()) {
             lock.lock();
         }
-        const auto poll = g_polls.find(pollId);
-        if (poll == g_polls.end()) {
-            const auto leaving = g_polls_leaving.find(pollId);
-            if (leaving != g_polls_leaving.end() && --leaving->second == 0) g_polls_leaving.erase(leaving);
-            g_polls_changed.NotifyAll();
-            return;
-        }
-        if (poll->second.cancels == cancels) {
-            --poll->second.waiters;
-        } else {
-            --poll->second.draining;
-        }
-        g_polls_changed.NotifyAll();
+        RetirePollWait(pollId, cancels);
     }
 };
 
@@ -309,9 +328,45 @@ struct RudpAcceptWaitRegistration {
         if (!lock.owns_lock()) {
             lock.lock();
         }
-        if (--g_accept_waiters == 0) g_accept_changed.NotifyAll();
+        RetireAcceptWait();
     }
 };
+
+struct RudpPollWaitExit {
+    int pollId;
+    uint64_t cancels;
+    std::unique_lock<std::mutex>* lock;
+};
+
+void RetirePollWaitOnThreadExit(void* raw) {
+    auto* context = static_cast<RudpPollWaitExit*>(raw);
+    if (context->lock->owns_lock()) context->lock->unlock();
+    const std::lock_guard<std::mutex> lock(g_mutex);
+    RetirePollWait(context->pollId, context->cancels);
+}
+
+struct RudpAcceptWaitExit {
+    std::unique_lock<std::mutex>* lock;
+};
+
+void RetireAcceptWaitOnThreadExit(void* raw) {
+    auto* context = static_cast<RudpAcceptWaitExit*>(raw);
+    if (context->lock->owns_lock()) context->lock->unlock();
+    const std::lock_guard<std::mutex> lock(g_mutex);
+    RetireAcceptWait();
+}
+
+struct RudpEndExit {
+    std::unique_lock<std::mutex>* lock;
+};
+
+void CompleteAbandonedEndOnThreadExit(void* raw) {
+    auto* context = static_cast<RudpEndExit*>(raw);
+    if (context->lock->owns_lock()) context->lock->unlock();
+    const std::lock_guard<std::mutex> lock(g_mutex);
+    g_endingAbandoned = true;
+    CompleteAbandonedEnd();
+}
 
 bool valid_ctx(int ctx) {
     return g_ctx.count(ctx) != 0;
@@ -421,8 +476,12 @@ int APS5_VABI sceRudpEnd(void) {
     g_polls_leaving.merge(leaving);
     g_polls_changed.NotifyAll();
     g_accept_changed.NotifyAll();
+    RudpEndExit exitContext{&lk};
+    TimedWait::ThreadExitCleanup exitCleanup;
+    exitCleanup.Register(CompleteAbandonedEndOnThreadExit, &exitContext);
     g_polls_changed.Wait(lk, [] { return g_polls_leaving.empty(); });
     g_accept_changed.Wait(lk, [] { return g_accept_waiters == 0; });
+    exitCleanup.Unregister();
     g_ending = false;
     g_polls_changed.NotifyAll();
     return 0;
@@ -881,6 +940,9 @@ int APS5_VABI sceRudpPollWait(int pollId, RudpPollEvent* events, std::size_t eve
     const uint64_t cancels = poll->second.cancels;
     ++poll->second.waiters;
     const RudpPollWaitRegistration registration{pollId, cancels, lk};
+    RudpPollWaitExit exitContext{pollId, cancels, &lk};
+    TimedWait::ThreadExitCleanup exitCleanup;
+    exitCleanup.Register(RetirePollWaitOnThreadExit, &exitContext);
     const auto woken = [pollId, cancels] {
         if (!g_inited) {
             return true;
@@ -894,6 +956,7 @@ int APS5_VABI sceRudpPollWait(int pollId, RudpPollEvent* events, std::size_t eve
     } else {
         signalled = g_polls_changed.WaitUntil(lk, TimedWait::DeadlineNanos(timeout), woken);
     }
+    exitCleanup.Unregister();
     if (!g_inited || g_polls.find(pollId) == g_polls.end()) {
         return RUDP_ERROR_CANCELLED;
     }
@@ -944,7 +1007,11 @@ int APS5_VABI sceRudpAccept(int ctxId, GuestRudpEventHandler handler, void* hand
     }
     ++g_accept_waiters;
     const RudpAcceptWaitRegistration registration{lk};
+    RudpAcceptWaitExit exitContext{&lk};
+    TimedWait::ThreadExitCleanup exitCleanup;
+    exitCleanup.Register(RetireAcceptWaitOnThreadExit, &exitContext);
     g_accept_changed.Wait(lk, [ctxId] { return !g_inited || !valid_ctx(ctxId); });
+    exitCleanup.Unregister();
     return RUDP_ERROR_CANCELLED;
 }
 

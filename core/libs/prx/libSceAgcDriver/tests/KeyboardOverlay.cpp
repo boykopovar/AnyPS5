@@ -448,6 +448,10 @@ void dialogWrapTests() {
     require(WrapDialogMessage(u"one\ntwo", 20, 8) == Lines{U"one", U"two"}, "a line break is not kept");
     require(WrapDialogMessage(u"one\n\ntwo", 20, 8) == Lines{U"one", U"", U"two"}, "a blank line is not kept");
     require(WrapDialogMessage(u"one\r\ntwo", 20, 8) == Lines{U"one", U"two"}, "a carriage return is drawn");
+    require(WrapDialogMessage(u"one\rtwo", 20, 8) == Lines{U"one", U"two"}, "a standalone carriage return joins two lines");
+    require(WrapDialogMessage(u"one\r\r\ntwo\r", 20, 8) == Lines{U"one", U"", U"two"}, "mixed line endings change the blank lines");
+    require(WrapDialogMessage(u"a\vb\fc\u0085d\u2028e\u2029f", 20, 8) == Lines{U"a", U"b", U"c", U"d", U"e", U"f"}, "a mandatory break is drawn as text");
+    require(WrapDialogMessage(u"abcde\r\nfghi\rj", 5, 2) == Lines{U"abcde", U"fg..."}, "a third line after a carriage return is not marked with dots");
     require(WrapDialogMessage(u"  spaced   out  ", 20, 8) == Lines{U"spaced out"}, "extra spaces are kept");
     require(WrapDialogMessage(u"", 20, 8) == Lines{U""}, "an empty message has no line");
     require(WrapDialogMessage(u"one\n", 20, 8) == Lines{U"one"}, "a trailing line break adds a line");

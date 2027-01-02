@@ -1,0 +1,5 @@
+# libScePad
+
+## change types 3 and 4 return `INVALID_ARG` for a valid user as a compatibility fallback
+
+- [scePadOpen and scePadGetHandle for VR controller ports](../../../core/libs/prx/libScePad/Export.cpp) (libScePad) - types 3 and 4 follow bit 0x400 of `attribute3`. Without it `scePadOpen` returns `INVALID_ARG` (0x80920001) before the user and index are checked and `scePadGetHandle` returns 0x80920008, as AC Mirage (PPSA07231, 0x00400000) answered in-process on 14.42 for users -1, 0x7ffffff0, its own and index 1. With it, each user's port of each type opens once, reading as a disconnected controller: Resident Evil Village (PPSA01557, 0x08460440) held both types' handles on 14.42, and GT7 (PPSA01317) gave the user, index, reopen and close answers ([evidence](https://github.com/boykopovar/AnyPS5/pull/10935#issuecomment-6408526250)). An unknown user returns 0x809b0081, a payload's answer; the user and index check order is unmeasured. Other calls on these handles keep their old, unmeasured answers; `scePadVrControllerReadCombinedState` and `scePadVrControllerSetTriggerEffect` still throw

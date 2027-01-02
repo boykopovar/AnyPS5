@@ -32,6 +32,8 @@ static bool Faults(TCall call, const char* function) {
 }
 static void CheckProcessorCountSysctl() {
     const int mib[] = {6, 3};
+    Require(sysconf_nid_postfix(57) == 16);
+    Require(sysconf_nid_postfix(58) == 16);
     const int processors = static_cast<int>(sysconf_nid_postfix(58));
     *__error_nid_postfix() = 13;
     std::size_t length = 0;
@@ -648,48 +650,50 @@ static void CheckBootTimeSysctl() {
     Require(sysctl_nid_postfix(mib, 2, &first, &length, &first, sizeof(first)) == -1 && *__error_nid_postfix() == 1);
     Require(sysctlbyname_nid_postfix("kern.boottime", &first, &length, &first, sizeof(first)) == -1 && *__error_nid_postfix() == 1);
 }
-struct LoadAverage {
-    std::uint32_t ldavg[3];
-    std::int64_t fscale;
-};
-static_assert(sizeof(LoadAverage) == 24);
-
 static void CheckLoadAverageSysctl() {
     const int mib[] = {2, 2};
+    unsigned char buffer[24];
+    std::memset(buffer, 0xaa, sizeof(buffer));
+    std::size_t length = sizeof(buffer);
     *__error_nid_postfix() = 13;
-    std::size_t length = 0;
-    Require(sysctl_nid_postfix(mib, 2, nullptr, &length, nullptr, 0) == 0 && length == sizeof(LoadAverage));
-    length = 0;
-    Require(sysctlbyname_nid_postfix("vm.loadavg", nullptr, &length, nullptr, 0) == 0 && length == sizeof(LoadAverage));
-    LoadAverage load;
-    std::memset(&load, 0xaa, sizeof(load));
-    length = sizeof(load);
-#ifndef _WIN32
-    double before[3]{};
-    Require(getloadavg(before, 3) == 3);
-#endif
-    Require(sysctl_nid_postfix(mib, 2, &load, &length, nullptr, 0) == 0 && length == sizeof(load) && load.fscale == 2048);
-    std::uint8_t padding[4];
-    std::memcpy(padding, reinterpret_cast<const std::uint8_t*>(&load) + 12, sizeof(padding));
-    Require(padding[0] == 0 && padding[1] == 0 && padding[2] == 0 && padding[3] == 0);
-#ifndef _WIN32
-    double after[3]{};
-    Require(getloadavg(after, 3) == 3);
-    const auto scaled = [](double average) { return static_cast<std::uint32_t>(average * 2048.0 + 0.5); };
-    for (int index = 0; index < 3; ++index) Require(load.ldavg[index] == scaled(before[index]) || load.ldavg[index] == scaled(after[index]));
-#endif
-    LoadAverage named{};
-    length = sizeof(named);
-    Require(sysctlbyname_nid_postfix("vm.loadavg", &named, &length, nullptr, 0) == 0 && length == sizeof(named) && named.fscale == 2048);
-    Require(*__error_nid_postfix() == 13);
+    Require(sysctl_nid_postfix(mib, 2, buffer, &length, nullptr, 0) == -1 && *__error_nid_postfix() == 2);
+    Require(length == sizeof(buffer) && Untouched(buffer, sizeof(buffer)));
+    length = 77;
+    *__error_nid_postfix() = 13;
+    Require(sysctl_nid_postfix(mib, 2, nullptr, &length, nullptr, 0) == -1 && *__error_nid_postfix() == 2 && length == 77);
+    *__error_nid_postfix() = 13;
+    Require(sysctl_nid_postfix(mib, 2, buffer, nullptr, nullptr, 0) == -1 && *__error_nid_postfix() == 2);
+    Require(Untouched(buffer, sizeof(buffer)));
+    *__error_nid_postfix() = 13;
+    Require(sysctl_nid_postfix(mib, 2, nullptr, nullptr, nullptr, 0) == -1 && *__error_nid_postfix() == 2);
+    length = sizeof(buffer);
+    Require(Throws([&] { sysctl_nid_postfix(mib, 2, buffer, &length, buffer, sizeof(buffer)); }));
+    Require(length == sizeof(buffer) && Untouched(buffer, sizeof(buffer)));
+
+    length = sizeof(buffer);
+    *__error_nid_postfix() = 13;
+    Require(sysctlbyname_nid_postfix("vm.loadavg", buffer, &length, nullptr, 0) == -1 && *__error_nid_postfix() == 2);
+    Require(length == sizeof(buffer) && Untouched(buffer, sizeof(buffer)));
+    length = 77;
+    *__error_nid_postfix() = 13;
+    Require(sysctlbyname_nid_postfix("vm.loadavg", nullptr, &length, nullptr, 0) == -1 && *__error_nid_postfix() == 2 && length == 77);
+    *__error_nid_postfix() = 13;
+    Require(sysctlbyname_nid_postfix("vm.loadavg", buffer, nullptr, nullptr, 0) == -1 && *__error_nid_postfix() == 2);
+    Require(Untouched(buffer, sizeof(buffer)));
+    *__error_nid_postfix() = 13;
+    Require(sysctlbyname_nid_postfix("vm.loadavg", nullptr, nullptr, nullptr, 0) == -1 && *__error_nid_postfix() == 2);
+    length = sizeof(buffer);
+    Require(Throws([&] { sysctlbyname_nid_postfix("vm.loadavg", buffer, &length, buffer, sizeof(buffer)); }));
+    Require(length == sizeof(buffer) && Untouched(buffer, sizeof(buffer)));
 
     int namedMib[3] = {0x5a5a5a5a, 0x5a5a5a5a, 0x5a5a5a5a};
     std::size_t mibLength = 3;
-    Require(sysctlnametomib_nid_postfix("vm.loadavg", namedMib, &mibLength) == 0 && mibLength == 2);
-    Require(namedMib[0] == 2 && namedMib[1] == 2 && namedMib[2] == 0x5a5a5a5a);
-
-    length = sizeof(load);
-    Require(sysctl_nid_postfix(mib, 2, &load, &length, &load, sizeof(load)) == -1 && *__error_nid_postfix() == 1);
+    *__error_nid_postfix() = 13;
+    Require(sysctlnametomib_nid_postfix("vm.loadavg", namedMib, &mibLength) == -1 && *__error_nid_postfix() == 2);
+    Require(mibLength == 3 && namedMib[0] == 0x5a5a5a5a && namedMib[1] == 0x5a5a5a5a && namedMib[2] == 0x5a5a5a5a);
+    mibLength = 0;
+    *__error_nid_postfix() = 13;
+    Require(sysctlnametomib_nid_postfix("vm.loadavg", nullptr, &mibLength) == -1 && *__error_nid_postfix() == 2 && mibLength == 0);
 }
 static void CheckLeafWithTrailingComponent() {
     const int leaves[][2] = {{6, 3}, {6, 2}, {6, 5}, {6, 7}, {6, 12}, {1, 21}, {1, 24}, {1, 37}, {1, 46}, {1, 50}, {2, 2}};
@@ -1500,8 +1504,8 @@ int main() {
     Require(sysconf_nid_postfix(47) == 0x4000);
     Require(sysconf_nid_postfix(56) == 1024);
     Require(getpagesize_nid_postfix() == sysconf_nid_postfix(47));
-    Require(sysconf_nid_postfix(57) > 0);
-    Require(sysconf_nid_postfix(58) > 0);
+    Require(sysconf_nid_postfix(57) == 16);
+    Require(sysconf_nid_postfix(58) == 16);
     Require(sysconf_nid_postfix(121) > 0);
     Require(*__error_nid_postfix() == 13);
     Require(sysconf_nid_postfix(-1) == -1); // verifies full-width signed return
