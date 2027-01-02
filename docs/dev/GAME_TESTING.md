@@ -224,6 +224,20 @@ Each trace selector must match exactly one row. For periodic summaries with an e
 row with `--baseline-line` or `--candidate-line`. Line numbers start at 1 and count blank lines. Use one
 selector per input.
 
+### Numbers for a perf pull request
+
+`tools/performance_pair.py` builds a pull request and the `main` commit it is based on, captures the same scene with both, and writes the numbers that remove the `perf numbers missing` label:
+
+```sh
+python tools/performance_pair.py PPSA00001 --games games --pull 1234 --trace-seconds 30:10 --seconds 120 --scene "Level and position, fixed camera, default settings" --out pair
+```
+
+It builds and runs the code of the pull request, so review it first. Before the build it checks the package, the window, the needed programs and files, and the terminal. The sources and builds take about 6 GB, stay under `--out` and are reused by the next run; remove one with `git worktree remove`. The build uses the options from [BUILD.md](BUILD.md); add others with `--cmake-arg`. On Windows, use a short `--out` such as `C:\pair`: the full build path is limited to 260 characters. `--builds <main> <change>` uses two finished build directories instead. In a clone of a fork, add the project repository as a remote named `upstream`.
+
+Each build is captured `--rounds` times (default 4) with the performance profile above, starting with main, change, change, main. Bring the title to the same scene each time, or use a pad recipe. With the default of eight captures the title starts 16 times, twice for each capture. Every capture starts from an empty runtime directory, so saves of earlier runs are not there. `--saves <directory>` takes a directory that holds `_sd/` or `_sd_mem/`, such as the runtime directory of an earlier run, and starts every capture from a copy of them. The recorded start then sees what the title saved during the warm-up.
+
+An incomplete capture is repeated once (`--retries`), and the report names it. The tool stops when it fails again, or when a capture ran another commit, had local changes, or differs from the first in its recorded configuration. Each run writes to a new `result-*` directory. Its `report.md` holds a table and one summary line of each build, and is meant to be pasted into the description. Attach `summaries.txt`, which holds every line, and the traces the tool lists. It also writes a digest of each trace. A row marked `overlap` does not show a difference. A row marked `separate` can still be chance: for two equally fast builds, each row is separate 33.3% of the time with two captures each, 10.0% with three and 2.9% with four.
+
 ## Reading a saturated benchmark interval
 
 Inspect the same retained intervals you plan to compare for each capture. For example,

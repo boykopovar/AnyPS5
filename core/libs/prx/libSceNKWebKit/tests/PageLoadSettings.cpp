@@ -160,6 +160,32 @@ void TestLoadAfterTheEndOfTheProcess() {
     }
 }
 
+void TestReloadsAndListItems() {
+    NetworkScene scene;
+    const auto go = [&scene](int offset) {
+        const Ref<Document> last(&DocumentOf(scene));
+        WKPageGoToBackForwardListItem(scene.page, WKBackForwardListGetItemAtIndex(WKPageGetBackForwardList(scene.page), offset));
+        scene.Wait();
+        Require(&DocumentOf(scene) != last.Get() && last->settings == DocumentOf(scene).settings);
+    };
+    scene.Run("file:///page/a.html");
+    auto* const first = SettingsOf(scene);
+    scene.Reload();
+    Require(SettingsOf(scene) == first);
+    scene.RunURL("moved");
+    scene.Reload();
+    Require(SettingsOf(scene) == first);
+
+    const Ref<Document> old(&DocumentOf(scene));
+    WKPageTerminate(scene.page);
+    WKPreferencesSetJavaScriptEnabled(PreferencesOf(scene), false);
+    scene.Reload();
+    RequireText(ValuesOf(SettingsOf(scene)), Expected("no script"));
+    RequireText(ValuesOf(old->settings), Expected("script"));
+    go(-1);
+    RequireText(ValuesOf(SettingsOf(scene)), Expected("no script"));
+}
+
 void TestEndDuringATransfer() {
     server->Serve("open", {PartOf("<title>Open</title>", true)});
     void (*const ends[])(NetworkScene& scene) = {
@@ -200,6 +226,9 @@ void TestPagesWithAPolicy() {
         scene.RunURL(address);
         RequireText(TitleOf(scene), "Policy");
         RequireText(ValuesOf(SettingsOf(scene)), Expected("script fixed"));
+        scene.Reload();
+        RequireText(TitleOf(scene), "Policy");
+        RequireText(ValuesOf(SettingsOf(scene)), Expected("script fixed"));
         const Owned alternate(WKStringCreateWithUTF8CString(body.c_str())), shown(WKPageCopyActiveURL(scene.page));
         RequireText(Stopped([&] { WKPageLoadAlternateHTMLString(scene.page, alternate.Get(), shown.Get(), shown.Get()); }), "WKPageLoadAlternateHTMLString: a document with the element script not implemented");
     }
@@ -221,5 +250,5 @@ void TestPagesWithAPolicy() {
 }  // namespace
 
 int main() {
-    RunNetworkTests({&TestOneObjectForEveryPage, &TestChangesOnTheWay, &TestLoadsOfAnotherThread, &TestLoadAfterTheEndOfTheProcess, &TestEndDuringATransfer, &TestPagesWithAPolicy});
+    RunNetworkTests({&TestOneObjectForEveryPage, &TestChangesOnTheWay, &TestLoadsOfAnotherThread, &TestLoadAfterTheEndOfTheProcess, &TestReloadsAndListItems, &TestEndDuringATransfer, &TestPagesWithAPolicy});
 }
