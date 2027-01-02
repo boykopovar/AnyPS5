@@ -183,6 +183,9 @@ void keepStorageTexture(Recorder& recorder, std::shared_ptr<StorageTexture> text
 // FlushPending that forced the write-back (the other callers name themselves: "refresh", "cache
 // eviction", "explicit"). `flushReason` is set by the caller around its writeBack calls.
 thread_local const char* flushReason = nullptr;
+// Set around the stores no access waits for (an eviction, a refresh, an explicit write-back): a
+// read-trapped image stored there keeps its pages trapped while the store is only recorded.
+thread_local bool unwaitedStore = false;
 // Likewise what made an upload necessary: "first" (a new image), "keys" (the DCC keys changed),
 // "cpu" (a CPU store stamped a changed unit), "flushed" (another image's results were stored over
 // the surface by this refresh), "store" (a driver store: a fill, a copy, a label, an earlier
@@ -3744,7 +3747,9 @@ bool StorageTexture::refresh(std::uint32_t firstLayer, std::uint32_t lastLayer, 
     if (lost) NoteResultWarning(ResultWarning::ImageResultsDropped);
     if (anyStored) {
         const auto previous = std::exchange(flushReason, "refresh");
+        const auto previousUnwaited = std::exchange(unwaitedStore, true);
         writeBackLayers(stored);
+        unwaitedStore = previousUnwaited;
         flushReason = previous;
     } else if (dropped) {
         reconcilePending();
@@ -5427,7 +5432,7 @@ std::uint64_t StorageTexture::uploadWindows(std::span<const ImportSegment> segme
     return uploadedBytes;
 }
 
-std::uint64_t StorageTexture::writeBackWindows(std::span<const ImportSegment> segments, std::span<const std::pair<std::uint64_t, std::uint64_t>> keep, std::uint64_t firstStored, std::uint64_t lastStored, std::vector<ShadowedRange>& shadowed, std::vector<std::pair<std::uint64_t, std::uint64_t>>& imported, Buffer* save) {
+std::uint64_t StorageTexture::writeBackWindows(std::span<const ImportSegment> segments, std::span<const std::pair<std::uint64_t, std::uint64_t>> keep, std::uint64_t firstStored, std::uint64_t lastStored, std::vector<ShadowedRange>& shadowed, std::vector<std::pair<std::uint64_t, std::uint64_t>>& imported, Buffer* save, bool shadows) {
     const auto elementBytes = BytesPerElement(descriptor.format);
     std::vector<std::pair<std::uint64_t, std::uint64_t>> runs, units;
     std::uint64_t storedBytes = 0;
@@ -5502,7 +5507,7 @@ std::uint64_t StorageTexture::writeBackWindows(std::span<const ImportSegment> se
             const auto& import = *segments[segment].import;
             auto pieceEnd = std::min(guestEnd, segments[segment].end);
             if (UnitShadowEnabled()) pieceEnd = std::min(pieceEnd, SlabBoundary(import, guestBegin));
-            const auto destination = spanWatched && guestBytes > SmallStoreBytes ? ShadowDestinationFor(context, import, guestBegin, pieceEnd) : std::nullopt;
+            const auto destination = shadows && spanWatched && guestBytes > SmallStoreBytes ? ShadowDestinationFor(context, import, guestBegin, pieceEnd) : std::nullopt;
             if (destination.has_value()) {
                 if (slabPieces.empty() || slabPieces.back().slab != destination->slab) slabPieces.push_back({destination->slab, destination->pin, {}});
                 slabPieces.back().copies.push_back({scratchOffset, destination->offset, pieceEnd - guestBegin});
@@ -6002,6 +6007,7 @@ namespace {
 std::atomic<std::uint64_t> flipSerial{0};
 std::atomic<std::uint64_t> occasionalLabelStores{0};
 std::atomic<std::uint64_t> completionLabelStores{0};
+std::atomic<std::uint64_t> occasionalLabelTraps{0};
 }
 
 void StorageTexture::NoteFlip() {
@@ -6018,6 +6024,10 @@ std::uint64_t StorageTexture::OccasionalLabelStores() {
 
 std::uint64_t StorageTexture::CompletionLabelStores() {
     return completionLabelStores.load(std::memory_order_relaxed);
+}
+
+std::uint64_t StorageTexture::OccasionalLabelTraps() {
+    return occasionalLabelTraps.load(std::memory_order_relaxed);
 }
 
 bool StorageTexture::hasTiledReadbackEdges() const {
@@ -6647,7 +6657,9 @@ void StorageTexture::Flush(const char* reason) {
     } unregister{this};
     if (const auto hook = flushingRangeHookForTest.load(std::memory_order_acquire)) hook(descriptor.baseAddress, static_cast<std::size_t>(guestBytes));
     const auto previous = std::exchange(flushReason, reason);
+    const auto previousUnwaited = std::exchange(unwaitedStore, true);
     writeBack(descriptor.baseAddress, static_cast<std::size_t>(guestBytes));
+    unwaitedStore = previousUnwaited;
     flushReason = previous;
 }
 
@@ -7052,6 +7064,10 @@ bool StorageTexture::flushPending(std::uint64_t address, std::size_t bytes, cons
         if (texture->guardsReads()) trapped.push_back(texture.get());
     }
     const auto previousReason = std::exchange(flushReason, reason);
+    // A refresh's ordered skip only records the stores: nothing waits for them here, so a
+    // read-trapped image keeps its pages trapped until the resolver waits for the recorded store.
+    // A label's ordered store lands before the label the CPU waits for, and releases the trap.
+    const auto previousUnwaited = std::exchange(unwaitedStore, unwaitedStore || (orderedSkip && Refreshing::Get() != nullptr));
     for (const auto& texture : flush) {
         try {
             // Only the pending layers the access overlaps are stored; the others stay pending (the
@@ -7063,6 +7079,7 @@ bool StorageTexture::flushPending(std::uint64_t address, std::size_t bytes, cons
             if (std::find(trapped.begin(), trapped.end(), texture.get()) != trapped.end()) failed.push_back(texture.get());
         }
     }
+    unwaitedStore = previousUnwaited;
     flushReason = previousReason;
 #if defined(__APPLE__) || defined(__linux__) || defined(_WIN32)
     if (!failed.empty()) {
@@ -7664,7 +7681,12 @@ void StorageTexture::StoreReadbackBeforeLabel(const char* reason, VkDevice devic
             auto& pending = Pending();
             std::lock_guard lock(pending.mutex);
             for (auto* texture : pending.textures) {
-                if ((texture->descriptor.tileMode != TextureTileMode::kLinear && texture->guestBytes > SmallStoreBytes) || texture->readTrapped.load(std::memory_order_acquire)) continue;
+#ifdef _WIN32
+                const bool occasionalTrap = texture->guestBytes <= OccasionalStoreBytes && texture->writtenOccasionally.load(std::memory_order_relaxed);
+#else
+                const bool occasionalTrap = false;
+#endif
+                if ((texture->descriptor.tileMode != TextureTileMode::kLinear && texture->guestBytes > SmallStoreBytes && !occasionalTrap) || texture->readTrapped.load(std::memory_order_acquire)) continue;
                 if (auto alive = texture->weak_from_this().lock()) imported.push_back(std::move(alive));
             }
         }
@@ -7756,6 +7778,23 @@ void StorageTexture::StoreReadbackBeforeLabel(const char* reason, VkDevice devic
             if (texture->descriptor.tileMode == TextureTileMode::kLinear || texture->guestBytes <= SmallStoreBytes || texture->guestBytes > FirstStoreBytes) continue;
             if (device != VK_NULL_HANDLE && texture->context.device != device) continue;
             const bool completionCandidate = completionLabel && texture->repeatedWriteThisFlip.load(std::memory_order_relaxed) && texture->hasTiledReadbackEdges();
+#ifdef _WIN32
+            const auto address = static_cast<std::uintptr_t>(texture->descriptor.baseAddress);
+            const auto bytes = static_cast<std::size_t>(texture->guestBytes);
+            const bool blocks = trap && blocksImport(texture);
+            if (trap && texture->readTrapped.load(std::memory_order_acquire)) {
+                if (!blocks && !completionCandidate && texture->readTrapGeneration == generation) continue;
+                texture->writtenOccasionally.store(false, std::memory_order_relaxed);
+                // A mapping aliasing the image may have appeared since the trap dropped; reads through it
+                // would not trip the trap, so an aliased image takes the occasional store instead.
+                if (!blocks && !completionCandidate && !sharesPage(texture) && !DirectMemoryAliased_nid_postfix(address, bytes) && GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(address, bytes)) {
+                    texture->readTrapGeneration = generation;
+                    continue;
+                }
+                tiled.push_back({texture->descriptor.baseAddress, static_cast<std::size_t>(texture->guestBytes), completionCandidate});
+                continue;
+            }
+#endif
             if (!texture->writtenOccasionally.load(std::memory_order_relaxed) && !completionCandidate) continue;
 #if defined(__APPLE__) || defined(_WIN32)
             const auto coversTrapped = [&](const StorageTexture* other) { return other != texture && other->guardsReads() && other->overlaps(texture->descriptor.baseAddress, static_cast<std::size_t>(texture->guestBytes)); };
@@ -7763,6 +7802,14 @@ void StorageTexture::StoreReadbackBeforeLabel(const char* reason, VkDevice devic
 #endif
             const bool writtenOccasionally = texture->writtenOccasionally.exchange(false, std::memory_order_relaxed);
             if (!writtenOccasionally && !completionCandidate) continue;
+#ifdef _WIN32
+            if (trap && writtenOccasionally && !completionCandidate && !blocks && !sharesPage(texture) && storesOverImport(texture) && !DirectMemoryAliased_nid_postfix(address, bytes) && GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(address, bytes)) {
+                texture->readTrapped.store(true, std::memory_order_release);
+                texture->readTrapGeneration = generation;
+                occasionalLabelTraps.fetch_add(1, std::memory_order_relaxed);
+                continue;
+            }
+#endif
             tiled.push_back({texture->descriptor.baseAddress, static_cast<std::size_t>(texture->guestBytes), !writtenOccasionally});
         }
     }
@@ -9329,7 +9376,9 @@ void StorageTexture::WriteBack() {
     } exempt{Refreshing::Get()};
     Refreshing::Set(this);
     const auto previous = std::exchange(flushReason, "explicit");
+    const auto previousUnwaited = std::exchange(unwaitedStore, true);
     writeBack(descriptor.baseAddress, static_cast<std::size_t>(guestBytes));
+    unwaitedStore = previousUnwaited;
     flushReason = previous;
 }
 
@@ -10081,10 +10130,10 @@ void StorageTexture::SharedReadTrap::Release() const {
 #endif
 }
 
-void StorageTexture::releaseOwnReadTrap(bool shared) const {
+void StorageTexture::releaseOwnReadTrap(bool shared, bool keepPages) const {
 #if defined(__APPLE__) || defined(__linux__) || defined(_WIN32)
     if (!labelTrapsSet.load(std::memory_order_relaxed)) return;
-    if (readTrapped.exchange(false, std::memory_order_acq_rel) && !takenOwnReadTrap()) GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(static_cast<std::uintptr_t>(descriptor.baseAddress), static_cast<std::size_t>(guestBytes));
+    if (readTrapped.exchange(false, std::memory_order_acq_rel) && !keepPages && !takenOwnReadTrap()) GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(static_cast<std::uintptr_t>(descriptor.baseAddress), static_cast<std::size_t>(guestBytes));
     if (!holdsTakenTraps.exchange(false, std::memory_order_acq_rel)) return;
     if (shared) {
         for (const auto& trap : takenReadTraps) trap->Release();
@@ -10139,12 +10188,12 @@ bool StorageTexture::sharesReadTrap(const StorageTexture& other) const {
     return std::any_of(takenReadTraps.begin(), takenReadTraps.end(), [&](const auto& trap) { return std::find(other.takenReadTraps.begin(), other.takenReadTraps.end(), trap) != other.takenReadTraps.end(); });
 }
 
-void StorageTexture::releaseReadTraps(bool sharingPages) {
+void StorageTexture::releaseReadTraps(bool sharingPages, bool keepPages) {
 #if defined(__APPLE__) || defined(__linux__) || defined(_WIN32)
     if (!labelTrapsSet.load(std::memory_order_relaxed)) return;
     auto& pending = Pending();
     std::lock_guard lock(pending.mutex);
-    releaseOwnReadTrap(sharingPages);
+    releaseOwnReadTrap(sharingPages, keepPages);
     if (!sharingPages) return;
     const auto page = TrapPage();
     const auto first = descriptor.baseAddress & ~(page - 1);
@@ -10157,6 +10206,7 @@ void StorageTexture::releaseReadTraps(bool sharingPages) {
     }
 #else
     static_cast<void>(sharingPages);
+    static_cast<void>(keepPages);
 #endif
 }
 
@@ -10355,11 +10405,31 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers, std::pair<std:
         ~Reconcile() { texture.reconcilePending(); }
     } reconcile{*this};
     bool dropped = false;
-    storeUnits(layers, accessBlocks, dropped);
+    // A read-trapped image's results go to the import itself (after the shadowed units over the
+    // span are published), never into a unit shadow nothing would publish before the CPU reads
+    // the import. A store no access waits for (an eviction, a refresh, an explicit write-back, a
+    // refresh's FlushPending under an ordered skip) that is only recorded leaves the pages trapped:
+    // the next access resolves the trap, and the resolver waits for the pending writes before the
+    // pages become readable. Any other FlushPending store is waited for by the access that asked for
+    // it (the batch holding it is synced) or lands before the label the CPU waits for, and releases
+    // the trap.
+    const bool trapped = guardsReads();
+    struct ReleaseReadTrap {
+        StorageTexture& texture;
+        bool trapped;
+        bool any;
+        int exceptions = std::uncaught_exceptions();
+        ~ReleaseReadTrap() {
+            if (std::uncaught_exceptions() != exceptions || !any) return;
+            const auto* recorder = trapped && unwaitedStore ? recorderFor(texture.context) : nullptr;
+            texture.releaseReadTraps(false, recorder != nullptr && recorder->PendingWriteOverlaps(texture.descriptor.baseAddress, static_cast<std::size_t>(texture.guestBytes)));
+        }
+    } releaseReadTrap{*this, trapped, std::find(layers.begin(), layers.end(), true) != layers.end()};
+    storeUnits(layers, accessBlocks, dropped, trapped);
     if (dropped) NoteResultWarning(ResultWarning::ImageResultsDropped);
 }
 
-void StorageTexture::storeUnits(const std::vector<bool>& layers, std::pair<std::uint64_t, std::uint64_t> accessBlocks, bool& dropped) {
+void StorageTexture::storeUnits(const std::vector<bool>& layers, std::pair<std::uint64_t, std::uint64_t> accessBlocks, bool& dropped, bool trapped) {
     CaptureTrace::Log("writeback image=%llx generation=%llu reason=%s units=%zu", static_cast<unsigned long long>(descriptor.baseAddress), static_cast<unsigned long long>(generation), flushReason, static_cast<std::size_t>(std::count(layers.begin(), layers.end(), true)));
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     PhaseTimer timer;
@@ -10385,13 +10455,6 @@ void StorageTexture::storeUnits(const std::vector<bool>& layers, std::pair<std::
         lastStored = std::max(lastStored, layerBegin(layer) + layerBytes(layer));
     }
     if (lastStored <= firstStored) return;
-    struct ReleaseReadTrap {
-        StorageTexture& texture;
-        int exceptions = std::uncaught_exceptions();
-        ~ReleaseReadTrap() {
-            if (std::uncaught_exceptions() == exceptions) texture.releaseReadTraps(false);
-        }
-    } releaseReadTrap{*this};
     constexpr std::uint64_t block = 65536;
     const auto spanBegin = firstStored & ~(block - 1);
     const auto spanBlocks = static_cast<std::size_t>((lastStored - spanBegin + block - 1) / block);
@@ -10654,8 +10717,8 @@ void StorageTexture::storeUnits(const std::vector<bool>& layers, std::pair<std::
     if (besideCpuWrites && !segments.empty()) {
         auto wholeLayer = layers;
         std::transform(layers.begin(), layers.end(), splitLayer.begin(), wholeLayer.begin(), std::greater<>{});
-        storeUnits(splitLayer, accessBlocks, dropped);
-        storeUnits(wholeLayer, accessBlocks, dropped);
+        storeUnits(splitLayer, accessBlocks, dropped, trapped);
+        storeUnits(wholeLayer, accessBlocks, dropped, trapped);
         return;
     }
     if (!segments.empty()) {
@@ -10663,9 +10726,9 @@ void StorageTexture::storeUnits(const std::vector<bool>& layers, std::pair<std::
         // Outside the write watch the stored bytes are what the next store compares with.
         const auto saveUnits = !writeBackObserver && GuestMemory::Watched(firstStored, static_cast<std::size_t>(lastStored - firstStored)) ? std::vector<std::uint32_t>{} : prepareStoredSave(layers, skippedLayer);
         if (blockUnits) {
-            if (guestBytes <= SmallStoreBytes) PublishShadow(firstStored, static_cast<std::size_t>(lastStored - firstStored), PublishScope::PartialUnits, PublishReason::Upload);
+            if (guestBytes <= SmallStoreBytes || trapped) PublishShadow(firstStored, static_cast<std::size_t>(lastStored - firstStored), PublishScope::PartialUnits, PublishReason::Upload);
             // The kept blocks alone pass through the retiler (windows of their slices).
-            const auto storedBytes = writeBackWindows(segments, keep, firstStored, lastStored, shadowed, imported, !saveUnits.empty() || writeBackObserver ? savedBytes.get() : nullptr);
+            const auto storedBytes = writeBackWindows(segments, keep, firstStored, lastStored, shadowed, imported, !saveUnits.empty() || writeBackObserver ? savedBytes.get() : nullptr, !trapped);
             countStorageWriteBack(storedBytes, true);
             if (profile) Profile().storageGpu += timer.lap();
             forgetStored();

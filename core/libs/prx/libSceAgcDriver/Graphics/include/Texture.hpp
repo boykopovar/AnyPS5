@@ -696,6 +696,7 @@ public:
     static std::uint64_t GuestSnapshots();
     static std::uint64_t OccasionalLabelStores();
     static std::uint64_t CompletionLabelStores();
+    static std::uint64_t OccasionalLabelTraps();
     std::uint64_t GuestBytes() const;
     std::uint64_t BudgetBytes() const;
     std::uint64_t SampleZeroBytes() const;
@@ -785,15 +786,17 @@ private:
         mutable std::atomic<bool> released{false};
     };
 
-    void releaseOwnReadTrap(bool shared = false) const;
+    void releaseOwnReadTrap(bool shared = false, bool keepPages = false) const;
     void takeReadTraps(const StorageTexture& source, const std::vector<std::pair<std::uint64_t, std::uint64_t>>& superseded) const;
     bool guardsReads() const;
     bool takenOwnReadTrap() const;
     bool sharesReadTrap(const StorageTexture& other) const;
-    void releaseReadTraps(bool sharingPages);
+    // `keepPages`: the flag drops but this image's pages stay trapped (its store is only recorded;
+    // the next access resolves the trap, which waits for the store).
+    void releaseReadTraps(bool sharingPages, bool keepPages = false);
     void storeTrappedOverlaps(const char* reason);
     void storeLayers(const std::vector<bool>& layers, std::pair<std::uint64_t, std::uint64_t> accessBlocks = {});
-    void storeUnits(const std::vector<bool>& layers, std::pair<std::uint64_t, std::uint64_t> accessBlocks, bool& dropped);
+    void storeUnits(const std::vector<bool>& layers, std::pair<std::uint64_t, std::uint64_t> accessBlocks, bool& dropped, bool trapped);
     bool changedByPartialStoreOnly(std::uint32_t layer) const;
     bool unchangedSinceBaseline(std::uint32_t unit, std::uint64_t from, std::uint64_t to) const;
     bool cpuLeftUnchanged(std::uint32_t layer, std::uint64_t from, std::uint64_t to, bool edge) const;
@@ -888,10 +891,12 @@ private:
     // both return the bytes moved. The upload reads each unit from its unit shadow while fresh,
     // else from the import (`discard`: the image has no layout yet, a whole-surface first upload).
     // The write-back retiles into the import's unit shadow where a slab takes the piece
-    // (`shadowed` receives those guest ranges, `imported` the pieces written to the import).
+    // (`shadowed` receives those guest ranges, `imported` the pieces written to the import);
+    // without `shadows` every piece goes to the import (a read-trapped image, whose pages become
+    // readable once it is stored).
     std::uint64_t uploadWindows(std::span<const ImportSegment> segments, std::span<const std::pair<std::uint64_t, std::uint64_t>> runs, bool discard = false, bool singleBlocks = false);
     bool singleBlocksDetilable() const;
-    std::uint64_t writeBackWindows(std::span<const ImportSegment> segments, std::span<const std::pair<std::uint64_t, std::uint64_t>> keep, std::uint64_t firstStored, std::uint64_t lastStored, std::vector<ShadowedRange>& shadowed, std::vector<std::pair<std::uint64_t, std::uint64_t>>& imported, Buffer* save = nullptr);
+    std::uint64_t writeBackWindows(std::span<const ImportSegment> segments, std::span<const std::pair<std::uint64_t, std::uint64_t>> keep, std::uint64_t firstStored, std::uint64_t lastStored, std::vector<ShadowedRange>& shadowed, std::vector<std::pair<std::uint64_t, std::uint64_t>>& imported, Buffer* save = nullptr, bool shadows = true);
     struct DrawnRect {
         std::uint32_t left = 0;
         std::uint32_t top = 0;
