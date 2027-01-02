@@ -185,6 +185,93 @@ static void CheckWaitForLaterCancellation() {
     }
 }
 
+static void CheckWaitUntilForLaterCancellation() {
+    SceFiosOp past = 0;
+    SceFiosOp zero = 0;
+    SceFiosOp timed = 0;
+    SceFiosOp cross = 0;
+    int pastResult = SCE_FIOS_OK;
+    int zeroResult = SCE_FIOS_OK;
+    int timedResult = SCE_FIOS_OK;
+    int crossResult = SCE_FIOS_OK;
+    int crossCallbackResult = SCE_FIOS_OK;
+    int pastAfter = -1;
+    int zeroAfter = -1;
+    int timedAfter = -1;
+    std::atomic<int> callers{0};
+    std::atomic<bool> bothCalling{false};
+    std::atomic<bool> crossEntered{false};
+    std::chrono::steady_clock::time_point crossDeadline{};
+    std::thread::id waiterThread{};
+    std::thread::id crossThread{};
+    Hook pastHook;
+    Hook zeroHook;
+    Hook timedHook;
+    Hook crossHook;
+    crossHook.onComplete = [&] {
+        crossThread = std::this_thread::get_id();
+        crossEntered.store(true, std::memory_order_release);
+        while (!bothCalling.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < crossDeadline) {
+            std::this_thread::yield();
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    };
+    Hook hook;
+    hook.onComplete = [&] {
+        pastResult = sceFiosOpWaitUntil(past, sceFiosTimeGetCurrent() - 1);
+        pastAfter = pastHook.completions;
+        zeroResult = sceFiosOpWaitUntil(zero, 0);
+        zeroAfter = zeroHook.completions;
+        timedResult = sceFiosOpWaitUntil(timed, sceFiosTimeGetCurrent() + 2'000'000'000);
+        timedAfter = timedHook.completions;
+        crossDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        std::thread waiter([&] {
+            waiterThread = std::this_thread::get_id();
+            if (callers.fetch_add(1, std::memory_order_acq_rel) == 1) bothCalling.store(true, std::memory_order_release);
+            crossResult = sceFiosOpWaitUntil(cross, sceFiosTimeGetCurrent() + 2'000'000'000);
+        });
+        struct JoinGuard {
+            std::thread& thread;
+            ~JoinGuard() {
+                if (thread.joinable()) thread.join();
+            }
+        } joinGuard{waiter};
+        if (callers.fetch_add(1, std::memory_order_acq_rel) == 1) bothCalling.store(true, std::memory_order_release);
+        crossCallbackResult = sceFiosOpWaitUntil(cross, sceFiosTimeGetCurrent() + 2'000'000'000);
+    };
+    const SceFiosOpAttr attr = Attributes(hook);
+    const SceFiosOpAttr pastAttr = Attributes(pastHook);
+    const SceFiosOpAttr zeroAttr = Attributes(zeroHook);
+    const SceFiosOpAttr timedAttr = Attributes(timedHook);
+    const SceFiosOpAttr crossAttr = Attributes(crossHook);
+    sceFiosSuspend();
+    const SceFiosOp first = sceFiosFileGetSize(&attr, g_fixture.c_str());
+    past = sceFiosFileGetSize(&pastAttr, g_fixture.c_str());
+    zero = sceFiosFileGetSize(&zeroAttr, g_fixture.c_str());
+    timed = sceFiosFileGetSize(&timedAttr, g_fixture.c_str());
+    cross = sceFiosFileGetSize(&crossAttr, g_fixture.c_str());
+    sceFiosCancelAllOps();
+    sceFiosResume();
+    std::fprintf(stderr, "later cancellation waituntil: past=0x%08x zero=0x%08x timed=0x%08x cross=0x%08x crossCallback=0x%08x failure='%s'\n",
+        static_cast<unsigned>(pastResult), static_cast<unsigned>(zeroResult), static_cast<unsigned>(timedResult),
+        static_cast<unsigned>(crossResult), static_cast<unsigned>(crossCallbackResult), hook.failure.c_str());
+    REQUIRE(hook.failure.empty() && hook.thread == std::this_thread::get_id());
+    REQUIRE(pastResult == SCE_FIOS_ERROR_TIMEOUT && pastAfter == 0);
+    REQUIRE(zeroResult == SCE_FIOS_ERROR_TIMEOUT && zeroAfter == 0);
+    REQUIRE(timedResult == SCE_FIOS_ERROR_CANCELLED && timedAfter == 1 && timedHook.thread == std::this_thread::get_id());
+    REQUIRE(bothCalling.load(std::memory_order_acquire) && crossEntered.load(std::memory_order_acquire));
+    REQUIRE(crossThread == hook.thread || crossThread == waiterThread);
+    REQUIRE(crossResult == SCE_FIOS_ERROR_CANCELLED && crossCallbackResult == SCE_FIOS_ERROR_CANCELLED);
+    REQUIRE(pastHook.completions == 1 && pastHook.error == SCE_FIOS_ERROR_CANCELLED);
+    REQUIRE(zeroHook.completions == 1 && zeroHook.error == SCE_FIOS_ERROR_CANCELLED);
+    REQUIRE(timedHook.completions == 1 && timedHook.error == SCE_FIOS_ERROR_CANCELLED);
+    REQUIRE(crossHook.completions == 1 && crossHook.error == SCE_FIOS_ERROR_CANCELLED);
+    for (const SceFiosOp op : {first, past, zero, timed, cross}) {
+        REQUIRE(sceFiosOpWait(op) == SCE_FIOS_ERROR_CANCELLED);
+        sceFiosOpDelete(op);
+    }
+}
+
 static void CheckCallbacksThatWaitForEachOther() {
     for (const bool workerWaitsFirst : {true, false}) {
         const auto pause = [](bool wait) { if (wait) std::this_thread::sleep_for(std::chrono::milliseconds(100)); };
@@ -238,6 +325,7 @@ int main(int argc, char** argv) {
     else if (mode == "sync-callback") CheckWaitsFromSyncCallback();
     else if (mode == "delete") CheckDeleteFinishesPendingOperation();
     else if (mode == "cancel") CheckWaitForLaterCancellation();
+    else if (mode == "cancel-until") CheckWaitUntilForLaterCancellation();
     else if (mode == "mutual") CheckCallbacksThatWaitForEachOther();
     else REQUIRE(false);
     REQUIRE(sceFiosIsIdle() && sceFiosGetAllOps(nullptr, 0) == 0);

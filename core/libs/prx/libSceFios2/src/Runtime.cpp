@@ -484,6 +484,13 @@ std::int32_t WaitUntil(SceFiosOp op, SceFiosTime deadline) {
     }
 
     const SceFiosTime now = sceFiosTimeGetCurrent();
+    if (deadline > now) {
+        CompleteDetachedCancellationLocked(lock, found);
+        if (found->callbackFinished && !found->callbackExecuting) {
+            if (found->exception) std::rethrow_exception(found->exception);
+            return found->error;
+        }
+    }
     const std::uint64_t wake = deadline > now ? TimedWait::NowNanos() + static_cast<std::uint64_t>(deadline - now) : 0;
     if (!Global().finished.WaitUntil(lock, wake, [&] { return found->callbackFinished && !found->callbackExecuting; })) {
         return SCE_FIOS_ERROR_TIMEOUT;
