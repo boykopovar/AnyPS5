@@ -218,7 +218,42 @@ double submitUs = 0, submitMaxUs = 0;
 constexpr std::size_t WaiterSlots = 16;
 std::atomic<int> unlockedWaiters[WaiterSlots]{};
 std::atomic<int>& WaitersOf(std::uint64_t id) { return unlockedWaiters[id % WaiterSlots]; }
-std::atomic<std::uint64_t> skippedCompletions{0};
+class SkipWatch {
+public:
+    SkipWatch(std::uint64_t recorder, std::uint64_t serial) : recorder(recorder), serial(serial) {
+        std::lock_guard lock(mutex);
+        next = std::exchange(first, this);
+    }
+    ~SkipWatch() {
+        std::lock_guard lock(mutex);
+        auto** link = &first;
+        while (*link != this) link = &(*link)->next;
+        *link = next;
+    }
+    SkipWatch(const SkipWatch&) = delete;
+    SkipWatch& operator=(const SkipWatch&) = delete;
+    static void Note(std::uint64_t recorder, std::uint64_t serial, VkResult result) noexcept {
+        std::lock_guard lock(mutex);
+        for (auto* watch = first; watch != nullptr; watch = watch->next) {
+            if (watch->recorder == recorder && serial <= watch->serial && watch->skipped == VK_SUCCESS) watch->skipped = result;
+        }
+    }
+    void CheckNoneSkipped() const {
+        const auto result = [&] {
+            std::lock_guard lock(mutex);
+            return skipped;
+        }();
+        Check(result, result == VK_ERROR_DEVICE_LOST ? "recorder completions skipped after a device loss" : "recorder completions skipped after a failed batch");
+    }
+
+private:
+    inline static AgcDriver::Mutex mutex;
+    inline static SkipWatch* first = nullptr;
+    const std::uint64_t recorder;
+    const std::uint64_t serial;
+    VkResult skipped = VK_SUCCESS;
+    SkipWatch* next = nullptr;
+};
 // Recorders alive, by id (own mutex, taken under the GpuMutex or with nothing held): a thread that
 // released the GpuMutex around a wait learns whether its recorder still exists before touching it.
 AgcDriver::Mutex liveRecordersMutex;
@@ -3772,7 +3807,10 @@ void Recorder::CountSamples() {
 }
 
 std::uint64_t Recorder::SamplesTotal() {
-    if (sampleCounterState <= 0) return samplesPassed.load(std::memory_order_acquire);
+    if (sampleCounterState <= 0) {
+        Check(sampleReadFailure, "vkGetQueryPoolResults occlusion");
+        return samplesPassed.load(std::memory_order_acquire);
+    }
     if (segmentMode() && !Idle()) Sync();
     std::uint64_t total = 0;
     std::memcpy(&total, sampleCounter->Bytes().data(), sizeof(total));
@@ -4599,6 +4637,7 @@ void Recorder::readSamples(Batch& batch) {
     if (noteLoss(result) != VK_SUCCESS) {
         NoteResultWarning(ResultWarning::OcclusionSamplesLost);
         std::fprintf(stderr, "[gpu] the occlusion samples of a finished batch were lost: vkGetQueryPoolResults returned %d\n", static_cast<int>(result));
+        sampleReadFailure = result;
         return;
     }
     samplesPassed.fetch_add(total, std::memory_order_acq_rel);
@@ -4885,10 +4924,8 @@ void Recorder::BoundKeptBytes() {
     if (open != nullptr && open->keptBytes >= KeptBytesBudget) Submit();
     if (DeferredBytes() != 0 && inFlightKeptBytes + DeferredBytes() > 2 * KeptBytesBudget) DestroyDeferred(TakeDeferred(), false);
     while (!inFlight.empty() && inFlightKeptBytes > 2 * KeptBytesBudget) {
-        try {
-            finish(true, 4, true);
-        } catch (...) {
-            if (!validationFailure) validationFailure = std::current_exception();
+        if (const auto failed = retireFront(true, 4, true)) {
+            if (!validationFailure) validationFailure = failed;
             DrainValidationFailure();
         }
     }
@@ -6574,10 +6611,7 @@ void Recorder::Submit() {
         for (const auto& [begin, end] : notedReads(*open)) open->readGeneration = std::max(open->readGeneration, GuestMemory::CollectWrites(begin, end - begin));
     }
     const std::uint64_t completedThrough = CompletedThrough();
-    inFlight.emplace_back();
-    EndGpuTiming(open->batchTiming);
-    auto batch = std::move(open);
-    setWriteOnlyHazards(false);
+    std::unique_ptr<Batch> batch;
     struct DiscardUnsubmitted {
         Recorder& recorder;
         std::unique_ptr<Batch>& batch;
@@ -6586,12 +6620,16 @@ void Recorder::Submit() {
             if (batch != nullptr && !batch->submitted) recorder.discard(std::move(batch));
         }
     } discardUnsubmitted{*this, batch};
+    inFlight.emplace_back();
     struct ReleaseUnfilledSlot {
         std::deque<std::unique_ptr<Batch>>* inFlight;
         ~ReleaseUnfilledSlot() {
             if (inFlight != nullptr) inFlight->pop_back();
         }
     } releaseUnfilledSlot{&inFlight};
+    EndGpuTiming(open->batchTiming);
+    batch = std::move(open);
+    setWriteOnlyHazards(false);
     Check(function(endCommandBuffer, "vkEndCommandBuffer")(batch->commands), "vkEndCommandBuffer recorder");
     if (injectedSubmitFailures.load(std::memory_order_relaxed) != 0 && injectedSubmitFailures.fetch_sub(1, std::memory_order_relaxed) != 0) throw std::runtime_error("vkQueueSubmit recorder: injected failure");
     VkSubmitInfo submission{VK_STRUCTURE_TYPE_SUBMIT_INFO};
@@ -6866,11 +6904,9 @@ void Recorder::FinishUpTo(std::uint64_t serial) {
     std::exception_ptr failure;
     bool draining = validationFailure != nullptr;
     while (!inFlight.empty() && inFlight.front()->serial <= serial) {
-        try {
-            finish(true, 0, false, !draining);
-        } catch (...) {
-            if (validationFailure == nullptr) throw;
-            if (!failure) failure = std::current_exception();
+        if (const auto failed = retireFront(true, 0, false, !draining)) {
+            if (validationFailure == nullptr) std::rethrow_exception(failed);
+            if (!failure) failure = failed;
             draining = true;
         }
     }
@@ -6890,11 +6926,9 @@ void Recorder::Sync() {
     std::exception_ptr failure;
     bool draining = validationFailure != nullptr;
     while (!inFlight.empty()) {
-        try {
-            finish(true, source, false, !draining);
-        } catch (...) {
-            if (validationFailure == nullptr) throw;
-            if (!failure) failure = std::current_exception();
+        if (const auto failed = retireFront(true, source, false, !draining)) {
+            if (validationFailure == nullptr) std::rethrow_exception(failed);
+            if (!failure) failure = failed;
             draining = true;
         }
     }
@@ -6974,11 +7008,9 @@ void Recorder::SyncThrough(std::uint64_t address, std::size_t bytes, bool waitUn
     std::exception_ptr failure;
     bool draining = validationFailure != nullptr;
     while (!inFlight.empty() && (draining || inFlight.front()->serial <= targetSerial)) {
-        try {
-            finish(true, source, false, !draining);
-        } catch (...) {
-            if (validationFailure == nullptr) throw;
-            if (!failure) failure = std::current_exception();
+        if (const auto failed = retireFront(true, source, false, !draining)) {
+            if (validationFailure == nullptr) std::rethrow_exception(failed);
+            if (!failure) failure = failed;
             draining = true;
         }
     }
@@ -7078,7 +7110,7 @@ bool Recorder::syncThroughUnlocked(std::uint64_t address, std::uint64_t end, int
     // teardown running under the GpuMutex (the driver's drain and failure paths reset the device
     // under it; a worker dropping its last device reference outside its lock would not).
     const auto myId = id;
-    const auto skippedBefore = skippedCompletions.load(std::memory_order_acquire);
+    const SkipWatch watch{myId, targetSerial};
     const auto device = context.device;
     const auto semaphore = timeline;
     const auto waitSemaphores = context.Function<PFN_vkWaitSemaphoresKHR>("vkWaitSemaphoresKHR");
@@ -7181,7 +7213,7 @@ bool Recorder::syncThroughUnlocked(std::uint64_t address, std::uint64_t end, int
         // Torn down meanwhile: its destructor's Sync() ran every completion, nothing is pending.
         ++holdCounters.hookUnlockedTornDown;
         Check(result, "vkWaitSemaphoresKHR recorder");
-        if (skippedCompletions.load(std::memory_order_acquire) != skippedBefore) Check(VK_ERROR_DEVICE_LOST, "recorder completions skipped after a device loss");
+        watch.CheckNoneSkipped();
         return true;
     }
     Check(result, "vkWaitSemaphoresKHR recorder");
@@ -7193,11 +7225,9 @@ bool Recorder::syncThroughUnlocked(std::uint64_t address, std::uint64_t end, int
     std::exception_ptr failure;
     bool draining = validationFailure != nullptr;
     while (!inFlight.empty() && (draining || inFlight.front()->serial <= targetSerial)) {
-        try {
-            finish(true, source, false, !draining);
-        } catch (...) {
-            if (validationFailure == nullptr) throw;
-            if (!failure) failure = std::current_exception();
+        if (const auto failed = retireFront(true, source, false, !draining)) {
+            if (validationFailure == nullptr) std::rethrow_exception(failed);
+            if (!failure) failure = failed;
             draining = true;
         }
     }
@@ -7207,7 +7237,7 @@ bool Recorder::syncThroughUnlocked(std::uint64_t address, std::uint64_t end, int
         DrainValidationFailure();
     }
     batchesLeftInFlight.fetch_add(inFlight.size(), std::memory_order_relaxed);
-    if (skippedCompletions.load(std::memory_order_acquire) != skippedBefore) Check(VK_ERROR_DEVICE_LOST, "recorder completions skipped after a device loss");
+    watch.CheckNoneSkipped();
     return true;
 }
 
@@ -7221,11 +7251,8 @@ void Recorder::DrainValidationFailure() {
     }
     std::exception_ptr failure = validationFailure;
     while (!inFlight.empty()) {
-        try {
-            finish(true, 4, false, false);
-        } catch (...) {
-            if (!failure) failure = std::current_exception();
-        }
+        const auto failed = retireFront(true, 4, false, false);
+        if (!failure) failure = failed;
     }
     if (!failure) failure = validationFailure;
     if (failure) std::rethrow_exception(failure);
@@ -7245,11 +7272,9 @@ bool Recorder::Reap() {
         if (front.submitter != nullptr && !front.submitter->Returned(front.submitPosition)) break;
         if (fenceless && front.serial > reachedSerial) break;
         if (front.fence != VK_NULL_HANDLE && fenceStatus(front.fence) != VK_SUCCESS) break;
-        try {
-            finish(false, 4, false, !draining);
-        } catch (...) {
-            if (validationFailure == nullptr) throw;
-            if (!failure) failure = std::current_exception();
+        if (const auto failed = retireFront(false, 4, false, !draining)) {
+            if (validationFailure == nullptr) std::rethrow_exception(failed);
+            if (!failure) failure = failed;
             draining = true;
         }
         ++retired;
@@ -7398,6 +7423,17 @@ VkResult Recorder::awaitSubmit(const Batch& batch) const {
     return batch.submitResult;
 }
 
+std::exception_ptr Recorder::retireFront(bool wait, int source, bool releaseNow, bool publishActions) {
+    const auto serial = inFlight.front()->serial;
+    try {
+        finish(wait, source, releaseNow, publishActions);
+    } catch (...) {
+        if (!inFlight.empty() && inFlight.front()->serial == serial) throw;
+        return std::current_exception();
+    }
+    return nullptr;
+}
+
 void Recorder::finish(bool wait, int source, bool releaseNow, bool publishActions) {
     const char* failedWait = fenceless ? "vkWaitSemaphoresKHR recorder" : "vkWaitForFences recorder";
     auto result = awaitSubmit(*inFlight.front());
@@ -7442,12 +7478,13 @@ void Recorder::finish(bool wait, int source, bool releaseNow, bool publishAction
     } finishingScope{*this, batch, batch.get()};
     batch->nextFinishing = finishing;
     finishing = batch.get();
+    const bool unvalidated = !batch->validations.empty() && (result != VK_SUCCESS || deviceLost);
     if (result != VK_SUCCESS) {
-        skipCompletions(*batch, !batch->completions.empty());
+        skipCompletions(*batch, unvalidated || !batch->completions.empty(), result);
         Check(result, failedWait);
     }
     if (!publishActions || validationFailure != nullptr) {
-        if (deviceLost) skipCompletions(*batch, !batch->completions.empty());
+        if (deviceLost) skipCompletions(*batch, unvalidated || !batch->completions.empty(), VK_ERROR_DEVICE_LOST);
         batch->validations.clear();
         batch->completions.clear();
         batch->kept.clear();
@@ -7539,7 +7576,7 @@ void Recorder::finish(bool wait, int source, bool releaseNow, bool publishAction
             }
         }
     }
-    if (stopped) skipCompletions(*batch, ran != batch->completions.size());
+    if (stopped) skipCompletions(*batch, unvalidated || ran != batch->completions.size(), VK_ERROR_DEVICE_LOST);
     if (!batch->completions.empty()) KernelWakeSleepers_nid_no_patch();
     if (profile) holdCounters.completions += batch->completions.size();
     const auto keptStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -7615,8 +7652,8 @@ void Recorder::runDiscards(Batch& batch) noexcept {
     batch.discards.clear();
 }
 
-void Recorder::skipCompletions(Batch& batch, bool skipped) noexcept {
-    if (skipped) skippedCompletions.fetch_add(1, std::memory_order_acq_rel);
+void Recorder::skipCompletions(Batch& batch, bool skipped, VkResult result) noexcept {
+    if (skipped) SkipWatch::Note(id, batch.serial, result);
     runDiscards(batch);
 }
 

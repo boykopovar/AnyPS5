@@ -107,6 +107,7 @@ struct MockDevice {
     VkResult waiterResult = VK_TIMEOUT;
     std::map<std::pair<VkQueryPool, std::uint32_t>, unsigned> queryWrites;
     std::uint64_t queryRewrites = 0;
+    bool failEndStamp = false;
     std::function<void()> beforeWaiterResult;
     bool lateHandlers = false;
     std::map<VkQueryPool, VkCommandBuffer> poolWriters;
@@ -351,6 +352,7 @@ VKAPI_ATTR void VKAPI_CALL mockCmdResetQueryPool(VkCommandBuffer, VkQueryPool po
 
 VKAPI_ATTR void VKAPI_CALL mockCmdWriteTimestamp(VkCommandBuffer commands, VkPipelineStageFlagBits, VkQueryPool pool, std::uint32_t query) {
     std::lock_guard lock(mockLock);
+    if (query % 2 == 1 && std::exchange(mock.failEndStamp, false)) throw std::runtime_error("injected end stamp failure");
     mock.poolWriters[pool] = commands;
     if (++mock.queryWrites[{pool, query}] > 1) ++mock.queryRewrites;
     ++mock.timestamps;
@@ -1152,6 +1154,191 @@ void TeardownLosingInCompletion(Mode mode) {
         Batch(*recorder, 1);
     }
     Expect(mode, completions[0] == 1 && completions[1] == 0 && completions[2] == 0, what + " ran the completions " + Count(completions[0]) + ", " + Count(completions[1]) + " and " + Count(completions[2]) + " times, not 1, 0 and 0");
+    ExpectNoLeaks(mode);
+}
+
+enum class DrainPath { Sync, FinishUpTo, SyncThrough, UnlockedSyncThrough, PendingFailure };
+
+const char* Name(DrainPath path) {
+    switch (path) {
+    case DrainPath::Sync: return "a sync";
+    case DrainPath::FinishUpTo: return "a finish up to a serial";
+    case DrainPath::SyncThrough: return "a sync through a range";
+    case DrainPath::UnlockedSyncThrough: return "an unlocked sync through a range";
+    case DrainPath::PendingFailure: return "a drain of a failure an earlier call reported";
+    }
+    return "";
+}
+
+void FailWaitsAndIdles() {
+    mock.waitResult = VK_ERROR_OUT_OF_HOST_MEMORY;
+    mock.waitFailures = 64;
+    mock.idleResult = VK_ERROR_OUT_OF_HOST_MEMORY;
+    mock.idleWaits = 0;
+}
+
+void RestoreWaitsAndIdles() {
+    mock.waitResult = VK_SUCCESS;
+    mock.idleResult = VK_SUCCESS;
+}
+
+template <typename Call>
+std::string ErrorOf(Call&& call) {
+    try {
+        call();
+    } catch (const std::exception& error) {
+        return error.what();
+    }
+    return {};
+}
+
+void DrainStopsAtAFailedWait(Mode mode, DrainPath path) {
+    if (path == DrainPath::UnlockedSyncThrough && mode != Mode::Fenced) return;
+    const std::string what = std::string(Name(path)) + " draining a failed validation past a batch whose wait and device idle fail";
+    Begin(mode);
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    unsigned completed = 0;
+    std::weak_ptr<int> kept;
+    {
+        const auto recorder = Make(mode);
+        recorder->OnValidated([] {
+            FailWaitsAndIdles();
+            throw std::runtime_error("failed validation");
+        });
+        Batch(*recorder, 0);
+        auto object = std::make_shared<int>(0);
+        kept = object;
+        recorder->Keep(std::move(object));
+        recorder->OnComplete([&completed] { ++completed; });
+        Batch(*recorder, 1);
+        if (path == DrainPath::PendingFailure) Expect(mode, ErrorOf([&] { recorder->FinishUpTo(1); }) == "failed validation", what + ": the first call did not report the validation");
+        const auto error = ErrorOf([&] {
+            switch (path) {
+            case DrainPath::Sync: recorder->Sync(); break;
+            case DrainPath::FinishUpTo: recorder->FinishUpTo(2); break;
+            case DrainPath::SyncThrough: recorder->SyncThrough(Address(1), Length); break;
+            case DrainPath::UnlockedSyncThrough: recorder->SyncThrough(Address(1), Length, true); break;
+            case DrainPath::PendingFailure: recorder->BoundKeptBytes(); break;
+            }
+        });
+        Expect(mode, mock.idleWaits == 1, what + " tried the same batch " + Count(mock.idleWaits) + " times");
+        Expect(mode, error.find("vkDeviceWaitIdle after recorder fence failure") != std::string::npos, what + " reported: " + error);
+        Expect(mode, recorder->InFlightBatches() == 1 && !kept.expired(), what + " gave up a batch no wait proved complete");
+        RestoreWaitsAndIdles();
+        Expect(mode, ErrorOf([&] { recorder->Sync(); }) == "failed validation", what + ": the sync after it did not report the validation");
+        Expect(mode, recorder->Idle(), what + ": the sync after it left batches in flight");
+    }
+    Expect(mode, completed == 0, what + ": a batch behind the failed validation ran its completion");
+    Expect(mode, kept.expired(), what + ": the batch's kept object outlived the recorder");
+    ExpectNoLeaks(mode);
+}
+
+void BudgetStopsAtAFailedWait(Mode mode) {
+    const std::string what = "a kept-bytes bound whose wait and device idle fail";
+    Begin(mode);
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    unsigned completed = 0;
+    {
+        const auto recorder = Make(mode);
+        recorder->Keep(std::make_shared<int>(0), 3 * Recorder::KeptBytesBudget);
+        recorder->OnComplete([&completed] { ++completed; });
+        FailWaitsAndIdles();
+        const auto error = ErrorOf([&] { recorder->BoundKeptBytes(); });
+        Expect(mode, mock.idleWaits == 1, what + " tried the same batch " + Count(mock.idleWaits) + " times");
+        Expect(mode, error.find("vkDeviceWaitIdle after recorder fence failure") != std::string::npos, what + " reported: " + error);
+        Expect(mode, recorder->InFlightBatches() == 1 && completed == 0, what + " gave up a batch no wait proved complete");
+        RestoreWaitsAndIdles();
+        const auto later = ErrorOf([&] { recorder->BoundKeptBytes(); });
+        Expect(mode, later.empty() && recorder->Idle() && completed == 1, what + ": the bound after it did not complete the batch once: " + later);
+    }
+    ExpectNoLeaks(mode);
+}
+
+void UnlockedWaitSeesSkippedBatch(Mode mode, VkResult result, bool later, bool validation) {
+    if (mode == Mode::NoTimeline || (!later && mode != Mode::Fenced)) return;
+    const std::string what = std::string("an unlocked sync whose ") + (later ? "later" : "own") + (validation ? " validation-only" : "") + " batch another thread finished with Vulkan result " + std::to_string(static_cast<int>(result));
+    Begin(mode);
+    auto& mutex = AgcDriver::GuestMemory::GpuMutex();
+    std::mutex gate;
+    std::condition_variable changed;
+    bool waiting = false;
+    bool released = false;
+    std::string waitError;
+    std::string finisherError;
+    std::array<unsigned, 2> completions{};
+    {
+        const QueuedSubmits queued;
+        std::unique_lock gpu(mutex);
+        auto recorder = Make(mode);
+        for (int index = 0; index < 2; ++index) {
+            if (index == 1) {
+                QueuedSubmits::Drain();
+                if (later) mock.submitResult = result;
+            }
+            const auto count = [&completions, index] { ++completions[index]; };
+            if (validation) recorder->OnValidated(count);
+            else recorder->OnComplete(count);
+            Batch(*recorder, index);
+        }
+        QueuedSubmits::Drain();
+        mock.waiterResult = VK_SUCCESS;
+        mock.beforeWaiterResult = [&] {
+            std::unique_lock lock(gate);
+            waiting = true;
+            changed.notify_all();
+            changed.wait(lock, [&] { return released; });
+        };
+        std::thread waiter([&] {
+            unlockedWaiter = true;
+            std::lock_guard hold(mutex);
+            waitError = ErrorOf([&] { recorder->SyncThrough(Address(0), Length, true); });
+        });
+        gpu.unlock();
+        bool entered = false;
+        {
+            std::unique_lock lock(gate);
+            entered = changed.wait_for(lock, std::chrono::seconds(10), [&] { return waiting; });
+        }
+        Expect(mode, entered, what + ": the sync did not wait without the GPU mutex");
+        gpu.lock();
+        if (!later) {
+            mock.waitResult = result;
+            mock.waitFailures = result == VK_ERROR_DEVICE_LOST ? 1 : 2;
+        }
+        finisherError = ErrorOf([&] { recorder->Sync(); });
+        mock.waitResult = VK_SUCCESS;
+        gpu.unlock();
+        {
+            std::lock_guard lock(gate);
+            released = true;
+        }
+        changed.notify_all();
+        waiter.join();
+        gpu.lock();
+        recorder.reset();
+    }
+    const auto code = "Vulkan result " + std::to_string(static_cast<int>(result));
+    Expect(mode, finisherError.find(code) != std::string::npos, what + ": the finishing thread reported: " + finisherError);
+    if (later) Expect(mode, waitError.empty() && completions[0] == 1, what + ": the sync whose own batch completed reported: " + waitError);
+    else Expect(mode, waitError.find(code) != std::string::npos && completions[0] == 0, what + ": the sync reported: " + waitError);
+}
+
+void EndStampFailure(Mode mode) {
+    const std::string what = "a submit whose batch end stamp failed";
+    Begin(mode);
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    unsigned completed = 0;
+    {
+        const auto recorder = Make(mode);
+        Batch(*recorder, 0);
+        recorder->OnComplete([&completed] { ++completed; });
+        mock.failEndStamp = true;
+        const auto error = ErrorOf([&] { Batch(*recorder, 1); });
+        Expect(mode, error == "injected end stamp failure", what + " reported: " + error);
+        Expect(mode, recorder->InFlightBatches() == 1 && recorder->Recording(), what + " left " + Count(recorder->InFlightBatches()) + " batches in flight, not one, or closed the open batch");
+        recorder->Sync();
+        Expect(mode, recorder->Idle() && recorder->Submissions() == 2 && completed == 1, what + ": the sync after it did not submit and complete the batch once");
+    }
     ExpectNoLeaks(mode);
 }
 
@@ -2279,6 +2466,14 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
             TeardownAfterHelperBatchDrainLoss(mode);
             TeardownWithUnsubmittedBatch(mode);
             FailedPoll(mode);
+            for (const auto path : {DrainPath::Sync, DrainPath::FinishUpTo, DrainPath::SyncThrough, DrainPath::UnlockedSyncThrough, DrainPath::PendingFailure}) DrainStopsAtAFailedWait(mode, path);
+            BudgetStopsAtAFailedWait(mode);
+            for (const auto result : {VK_ERROR_OUT_OF_HOST_MEMORY, VK_ERROR_DEVICE_LOST}) {
+                for (const bool validation : {false, true}) {
+                    UnlockedWaitSeesSkippedBatch(mode, result, true, validation);
+                    UnlockedWaitSeesSkippedBatch(mode, result, false, validation);
+                }
+            }
         }
         TimelineCreationFails();
         BusyCheckFollowsTheWatcher();
@@ -2299,6 +2494,7 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
         Recorder::RequestBatchStamps();
         for (const auto mode : Modes) {
             SubmitDrainFailure(mode);
+            EndStampFailure(mode);
             QueryLossAfterWait(mode);
         }
 #ifdef _WIN32
