@@ -2362,6 +2362,42 @@ void TestVariableDurationVideoSeek() {
     }
 }
 
+void TestAacSeekPreroll() {
+    auto movie = PrimedMovie;
+    const auto tracks = FindBoxes(movie, "trak");
+    Check(tracks.size() == 2, "unexpected primed MP4 tracks");
+    std::memcpy(movie.data() + tracks.front() + 4, "free", 4);
+    std::ofstream("app0/primed.m4a", std::ios::binary).write(reinterpret_cast<const char*>(movie.data()), static_cast<std::streamsize>(movie.size()));
+    const auto read = [](std::uint32_t position) {
+        Events events;
+        auto init = InitData(&events);
+        auto* player = sceAvPlayerInit(&init);
+        Check(player != nullptr, "AAC seek init failed");
+        Check(sceAvPlayerAddSource(player, "/app0/primed.m4a") == 0, "AAC seek source failed");
+        Check(sceAvPlayerEnableStream(player, 0) == 0, "AAC seek enable failed");
+        if (position != 0) Check(sceAvPlayerJumpToTime(player, position) == 0, "AAC seek failed");
+        Check(sceAvPlayerStart(player) == 0, "AAC seek start failed");
+        AvPlayerFrameInfo audio{};
+        std::vector<std::int16_t> pcm;
+        for (int packet = 0; packet < (position == 0 ? 3 : 1); ++packet) {
+            Check(WaitFor([&] { return sceAvPlayerGetAudioData(player, &audio) != 0; }), "missing AAC after seek");
+            Check(audio.details.audio.channel_count == 1 && audio.details.audio.sample_rate == SampleRate, "unexpected AAC format");
+            if (packet == 0) Check(audio.timestamp == position, "unexpected AAC seek timestamp");
+            const auto* samples = reinterpret_cast<const std::int16_t*>(audio.p_data);
+            pcm.insert(pcm.end(), samples, samples + audio.details.audio.size / sizeof(*samples));
+        }
+        Check(sceAvPlayerClose(player) == 0, "AAC seek close failed");
+        return pcm;
+    };
+    const auto reference = read(0);
+    for (const auto position : {1u, 22u, 43u}) {
+        const auto sought = read(position);
+        const auto skip = position * SampleRate / 1000;
+        Check(sought.size() == 1024 - skip % 1024 && skip + sought.size() <= reference.size(), "unexpected AAC seek length");
+        Check(std::equal(sought.begin(), sought.end(), reference.begin() + skip), "AAC seek changed the PCM at " + std::to_string(position) + " ms");
+    }
+}
+
 void TestCoarseVideoTimeBaseOrigin() {
     auto movie = Movie;
     const auto read = [&](std::size_t at) {
@@ -4297,6 +4333,7 @@ int main(int argc, char** argv) {
         TestAudioStartsAtTheFirstSample();
         TestStartKeepsTheFirstFrames();
         TestAudioSeekSampleBoundary();
+        TestAacSeekPreroll();
         TestNonzeroMediaOrigin();
         TestCoarseVideoTimeBaseOrigin();
         TestRestartAfterPausedJumpKeepsClockRunning();
