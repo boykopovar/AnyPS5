@@ -344,6 +344,7 @@ struct SpirvEmitterState {
     // host invocations (see WaveLdsScope); 0 when none are emitted.
     std::uint32_t waveLdsScope = 0;
     bool waveStoreBarriers = false;
+    bool atomicReleaseFences = false;
     bool insideLdsLock = false;
     // Debug aid (APS5_LOOP_GUARD=<exits>): after that many evaluated loop exits an invocation leaves its
     // loops, and the first loop that ran out is reported as a LoopLimit fault instead of hanging the GPU.

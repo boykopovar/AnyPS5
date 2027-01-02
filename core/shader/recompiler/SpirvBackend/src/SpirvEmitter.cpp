@@ -123,6 +123,24 @@ bool WaitsForWaveStores(const IrProgram& program) {
     return reads && writes && waits;
 }
 
+bool ReleasesStoresWithAtomics(const IrProgram& program) {
+    bool stores = false;
+    bool atomics = false;
+    bool waits = false;
+    for (const auto* block : program.BlockOrder()) {
+        for (const auto* instruction : block->Instructions()) {
+            const auto opcode = instruction->Opcode();
+            const auto buffer = BufferAccessOf(opcode);
+            const auto address = AddressOpcodeInfoOf(opcode).access;
+            const auto image = ImageOpcodeInfoOf(opcode).access;
+            stores |= buffer == BufferAccess::Write || address == AddressAccess::Write || image == ImageAccess::Write;
+            atomics |= buffer == BufferAccess::Atomic || address == AddressAccess::Atomic || image == ImageAccess::Atomic;
+            waits |= opcode == IrOpcode::Waitcnt && instruction->Flags<WaitcntFlags>().stores;
+        }
+    }
+    return stores && atomics && waits;
+}
+
 }
 
 SpirvEmitterState::SpirvEmitterState(const IrProgram& program, const ShaderStageInputInfo& inputInfo) : module(program.Resources().stage == IrShaderStage::Mesh ? 0x00010400u : 0x00010300u), program(program), inputInfo(inputInfo), requirements(AnalyzeProgramRequirements(program)) {
@@ -471,6 +489,7 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
         state.requirements.subgroupLocalInvocationId = true;
     }
     state.waveStoreBarriers = state.spannedWave && (state.splitWaves > 1u || spannedThreads == 64u) && WaitsForWaveStores(program);
+    state.atomicReleaseFences = !state.waveStoreBarriers && ReleasesStoresWithAtomics(program);
     if (const char* guard = std::getenv("APS5_LOOP_GUARD")) state.loopGuardLimit = static_cast<std::uint32_t>(std::strtoul(guard, nullptr, 0));
     // Stopped invocations would leave the wave LDS barriers incomplete.
     state.bdaStopsInvocations = state.waveLdsScope == 0 && !state.waveStoreBarriers && !state.narrowReadFirstLaneExchange && !state.narrowWaveExchange && !(state.requirements.orderedLdsLanes && OrderedLdsLanesActive(state)) && BdaInvocationsMayStop(program) && program.Resources().stage != IrShaderStage::Mesh;
