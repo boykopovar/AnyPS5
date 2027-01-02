@@ -1,4 +1,5 @@
 #include "Optimization/ResourceProgram.hpp"
+#include "prx/libSceAgcDriver/Execution/include/CompileBudget.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
@@ -22,6 +23,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <type_traits>
 #include <vector>
@@ -315,8 +317,36 @@ void CheckNonBlockingInvocationPreparation() {
     }
 }
 
-int main() {
+int CheckShutdownCancelsWaitingBuild() {
+    {
+        const auto device = OpenVulkanTestDevice();
+        if (!device) return VulkanTestSkipped;
+    }
+    if (!AgcDriver::HostCompileHeadroom().has_value()) return VulkanTestSkipped;
+    auto& memory = AgcDriver::PipelineCompileMemory();
+    bool waiting = false;
+    bool returned = false;
+    std::future<void> shutdown;
+    memory.Compile(4, "the build that holds the compile memory", [&] {
+        Output.fill(Untouched);
+        Dispatch();
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (memory.BackgroundWaiting() == 0 && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        waiting = memory.BackgroundWaiting() != 0;
+        shutdown = std::async(std::launch::async, [] { AgcDriverShutdown_nid_postfix(); });
+        returned = shutdown.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
+        return VK_SUCCESS;
+    });
+    shutdown.get();
+    Require(waiting, "no compute pipeline build waited for compile memory");
+    Require(returned, "the driver's shutdown waited for a build that was still waiting for compile memory");
+    std::puts("async draw compile shutdown test passed");
+    return 0;
+}
+
+int main(int argc, char** argv) {
     try {
+        if (argc > 1 && std::string_view(argv[1]) == "--shutdown-waiting-build") return CheckShutdownCancelsWaitingBuild();
         CheckSlidingWaitBudget();
         CheckFailedBuildAhead();
         CheckNonBlockingInvocationPreparation();
