@@ -142,8 +142,11 @@ int APS5_VABI WebRtcOpus_Encode_nid_postfix(WebRtcOpusEncInst* inst, const std::
     std::vector<std::int16_t> input(sampleCount);
     if (sampleCount > 0 && !CopyIn(input.data(), audioIn, sampleCount * sizeof(std::int16_t)))
         throw std::invalid_argument("WebRtcOpus_Encode requires a readable input buffer");
-    std::vector<std::uint8_t> output(lengthEncodedBuffer);
-    const int result = opus_encode(state.encoder, input.data(), static_cast<int>(samples), output.data(), static_cast<opus_int32>(lengthEncodedBuffer));
+    const auto outputCapacity = static_cast<opus_int32>(lengthEncodedBuffer);
+    if (samples == 0 || outputCapacity <= 0)
+        return -1;
+    std::vector<std::uint8_t> output(static_cast<std::size_t>(outputCapacity));
+    const int result = opus_encode(state.encoder, input.data(), static_cast<int>(samples), output.data(), outputCapacity);
     if (result <= 0)
         return -1;
     if (!CopyOut(encoded, output.data(), static_cast<std::size_t>(result)))
