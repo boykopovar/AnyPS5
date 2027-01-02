@@ -47,6 +47,12 @@ private:
     std::atomic<std::thread::id> owner{};
     int nested = 0;
 };
+#elif defined(_WIN32)
+class RecursiveTimedMutex : public std::recursive_timed_mutex {
+public:
+    RecursiveTimedMutex() = default;
+    ~RecursiveTimedMutex() { pthread_mutex_destroy(native_handle()); }
+};
 #else
 using RecursiveTimedMutex = std::recursive_timed_mutex;
 #endif
