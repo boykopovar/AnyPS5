@@ -841,8 +841,13 @@ const PadKey* PadKeyboardSelected(const PadKeyboardState& state) {
 
 std::u16string PadKeyboardLabel(const PadKeyboardState& state, const PadKey& key) {
     if (key.action == PadKeyAction::Done) return enterLabel(state.options.enterLabel);
-    if (key.action == PadKeyAction::Character && state.family == PadKeyboardFamily::Symbols && state.page == 0 && key.row == 3 && key.column == 5) return currencyLabel(state.options.currency);
-    return key.label != nullptr ? std::u16string(key.label) : std::u16string();
+    std::u16string label = key.label != nullptr ? key.label : u"";
+    if (state.family == PadKeyboardFamily::Symbols && key.action == PadKeyAction::Character) {
+        const auto preferred = currencyLabel(state.options.currency);
+        if (label == u"€") return preferred;
+        if (label == preferred) return u"€";
+    }
+    return label;
 }
 
 PadKeyboardCurrency PadKeyboardCurrencyFor(std::uint64_t supportedLanguages) {
