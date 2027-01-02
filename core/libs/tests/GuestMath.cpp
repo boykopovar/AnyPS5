@@ -3842,6 +3842,21 @@ static void CheckScaledSineBits() {
     };
     for (const auto& test : cases)
         Require(std::bit_cast<std::uint32_t>(_FSinh_nid_postfix(test.x, test.y)) == std::bit_cast<std::uint32_t>(test.expected));
+
+    const RestoreFloatingPointState saved;
+    for (const unsigned control : {0x1f80u, 0x1fc0u, 0x9f80u, 0x9fc0u}) {
+        _mm_setcsr(control);
+        errno = 37;
+        for (const std::uint32_t bits : {0x00000001u, 0x000116c2u, 0x003671f7u, 0x007fffffu, 0x00800000u}) {
+            const auto x = std::bit_cast<float>(bits);
+            Require(std::bit_cast<std::uint32_t>(_FSinh_nid_postfix(x, 1.0f)) == bits);
+            Require(std::bit_cast<std::uint32_t>(_FSinh_nid_postfix(-x, 1.0f)) == (bits | 0x80000000u));
+        }
+        Require(errno == 37);
+        const auto tiny = std::bit_cast<float>(0x000116c2u);
+        Require(std::bit_cast<std::uint32_t>(_FSinh_nid_postfix(tiny, 0.5f)) == (control == 0x1f80u ? 0x00008b61u : 0u));
+        Require(std::bit_cast<std::uint32_t>(_FSinh_nid_postfix(tiny, 2.0f)) == (control == 0x1f80u ? 0x00022d84u : 0u));
+    }
 }
 
 static void CheckScaledCosineBits() {

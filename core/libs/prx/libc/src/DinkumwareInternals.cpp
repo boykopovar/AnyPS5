@@ -576,6 +576,12 @@ short ClassifyValue(TFloat value) {
 }
 
 template<typename TFloat>
+bool IsUnitMultiplier(TFloat value) {
+    using Bits = ExpBits<TFloat>;
+    return std::bit_cast<Bits>(value) == std::bit_cast<Bits>(TFloat{1});
+}
+
+template<typename TFloat>
 short ScaleProduct(TFloat& value, TFloat product, std::int64_t offset, long power = 0) {
     constexpr int fraction = std::numeric_limits<TFloat>::digits - 1;
     constexpr int exponent = std::numeric_limits<ExpBits<TFloat>>::digits - 1 - fraction;
@@ -710,7 +716,7 @@ short APS5_VABI _Exp_nid_postfix(double* value, double y, std::int64_t offset) {
         const short kind = ScaleProduct(output, y, offset);
         return WriteExpValue(value, output, kind, "_Exp");
     }
-    if (offset == 0 && x == 1.0 && y == 1.0) return WriteExpValue(value, E, Finite, "_Exp");
+    if (offset == 0 && x == 1.0 && IsUnitMultiplier(y)) return WriteExpValue(value, E, Finite, "_Exp");
     if (x < -HugeExp) {
         output = 0.0 * y;
         return WriteExpValue(value, output, Zero, "_Exp");
@@ -776,7 +782,7 @@ short APS5_VABI _FExp_nid_no_patch(float* value, float y, std::int64_t offset) {
         const short kind = ScaleProduct(output, y, offset);
         return WriteExpValue(value, output, kind, "_FExp");
     }
-    if (offset == 0 && x == 1.0f && y == 1.0f) return WriteExpValue(value, E, Finite, "_FExp");
+    if (offset == 0 && x == 1.0f && IsUnitMultiplier(y)) return WriteExpValue(value, E, Finite, "_FExp");
     if (x < -HugeExp) {
         output = 0.0f * y;
         return WriteExpValue(value, output, Zero, "_FExp");

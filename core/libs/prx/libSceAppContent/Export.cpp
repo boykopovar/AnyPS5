@@ -373,9 +373,17 @@ int APS5_VABI sceAppContentAppParamGetInt(uint32_t param_id, int32_t* value) {
     case APPPARAM_ID_SKU_FLAG:
         result = SKU_FLAG_FULL;
         break;
-    case 1: case 2: case 3: case 4:
-        result = GetAppUserDefinedParam_nid_postfix(param_id - 1);
+    case 1: case 2: case 3: case 4: {
+        const int savedErrno = errno;
+        try {
+            result = GetAppUserDefinedParam_nid_postfix(param_id - 1);
+        } catch (const AppMetadataNotFound&) {
+            errno = savedErrno;
+            return SCE_APP_CONTENT_ERROR_NOT_FOUND;
+        }
+        errno = savedErrno;
         break;
+    }
     default:
         return SCE_APP_CONTENT_ERROR_PARAMETER;
     }

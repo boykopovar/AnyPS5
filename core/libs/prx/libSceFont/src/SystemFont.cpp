@@ -147,9 +147,10 @@ std::optional<Font::SystemFontFile> FindFamilyFile(const std::filesystem::path& 
     return FirstExisting(fontDirectory, {{std::filesystem::path(familyFiles[weight]), 0}, {std::filesystem::path(familyFiles[1]), 0}});
 #elif defined(__linux__)
     if (const char* configured = std::getenv("ANYPS5_SYSTEM_FONTS"); configured && *configured) return std::nullopt;
-    constexpr std::array<std::string_view, 4> directories{
+    constexpr std::array<std::string_view, 5> directories{
         "/usr/share/fonts/truetype/noto", "/usr/share/fonts/opentype/noto",
         "/usr/share/fonts/noto", "/usr/share/fonts/noto-cjk",
+        "/usr/share/fonts/google-noto-sans-cjk-fonts",
     };
     const auto& files = FAMILY_FILES[static_cast<std::size_t>(family)];
     for (const auto candidateWeight : {weight, std::size_t{1}}) {

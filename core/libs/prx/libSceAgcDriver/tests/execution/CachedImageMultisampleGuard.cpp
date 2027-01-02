@@ -95,7 +95,8 @@ void RequireColorGuard(TCall&& call, const char* failure) {
     try {
         call();
     } catch (const std::runtime_error& error) {
-        guarded = std::string_view(error.what()).find("multisampled color target") != std::string_view::npos;
+        const std::string_view text(error.what());
+        guarded = text.find("multisampled color target") != std::string_view::npos || text.find("the FMASK of EQAA color target") != std::string_view::npos;
         if (!guarded) throw;
     }
     Require(guarded, failure);
@@ -194,8 +195,8 @@ struct BufferUse {
     ShaderRecompiler::ElementFlags atomic = {false};
 };
 
-void CheckStoredBuffers(AgcDriver::VulkanDevice& device, bool draw, const char* name, const std::vector<BufferUse>& uses, std::uint32_t drawn, bool claimed) {
-    std::printf("checking %s over %u compressed 4x targets of a %s\n", name, drawn, draw ? "draw" : "dispatch");
+void CheckStoredBuffers(AgcDriver::VulkanDevice& device, bool draw, const char* name, const std::vector<BufferUse>& uses, std::uint32_t drawn, bool claimed, bool eqaa = false) {
+    std::printf("checking %s over %u %s 4x targets of a %s\n", name, drawn, eqaa ? "EQAA" : "compressed", draw ? "draw" : "dispatch");
     const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
     std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
     GuestBlock block(6 * BlockBytes);
@@ -209,9 +210,14 @@ void CheckStoredBuffers(AgcDriver::VulkanDevice& device, bool draw, const char* 
     std::vector<ColorTarget> compressed;
     for (std::uint32_t index = 0; index < drawn; ++index) {
         auto target = MultisampleTargetAt(block.Address() + (1u + 2u * index) * BlockBytes);
-        target.dccAddress = target.address + BlockBytes;
-        target.dccPipeAligned = true;
-        std::memset(reinterpret_cast<void*>(target.dccAddress), 0xc0, MultisampledDccBytes(target));
+        if (eqaa) {
+            target.eqaaFragments = 2;
+            target.fmaskAddress = target.address + BlockBytes;
+        } else {
+            target.dccAddress = target.address + BlockBytes;
+            target.dccPipeAligned = true;
+            std::memset(reinterpret_cast<void*>(target.dccAddress), 0xc0, MultisampledDccBytes(target));
+        }
         compressed.push_back(target);
     }
     ShaderRecompiler::RecompileResult vertex;
@@ -243,7 +249,7 @@ void CheckStoredBuffers(AgcDriver::VulkanDevice& device, bool draw, const char* 
         device.WaitIdle();
     };
     const auto requireHeld = [&](bool held, const char* failure) {
-        for (const auto& target : compressed) Require(HostOnly(target.address) == held && HostOnly(target.dccAddress) == held, failure);
+        for (const auto& target : compressed) Require(HostOnly(target.address) == held && HostOnly(target.address + BlockBytes) == held, failure);
     };
     drawTargets();
     requireHeld(true, "a drawn compressed 4x target does not report host-only samples");
@@ -810,6 +816,11 @@ int main() {
             CheckStoredBuffers(*device, draw, "a store to the keys of one target and the color of another", {{2u * BlockBytes, 2u * BlockBytes}}, 2u, false);
             CheckStoredBuffers(*device, draw, "a store before a load", {{0u, 3u * BlockBytes}, {BlockBytes, BlockBytes, {false}, {true}}}, 1u, false);
             CheckStoredBuffers(*device, draw, "a store after a load", {{BlockBytes, BlockBytes, {false}, {true}}, {0u, 3u * BlockBytes}}, 1u, false);
+            CheckStoredBuffers(*device, draw, "a store to the FMASK", {{2u * BlockBytes, BlockBytes}}, 1u, true, true);
+            CheckStoredBuffers(*device, draw, "a store from the end of the FMASK", {{3u * BlockBytes - 0x20u, BlockBytes}}, 1u, true, true);
+            CheckStoredBuffers(*device, draw, "a store to the FMASK of one target and the color of another", {{2u * BlockBytes, 2u * BlockBytes}}, 2u, true, true);
+            CheckStoredBuffers(*device, draw, "a load of the FMASK", {{2u * BlockBytes, BlockBytes, {false}, {true}}}, 1u, false, true);
+            CheckStoredBuffers(*device, draw, "a store to the color before a load of the FMASK", {{BlockBytes, BlockBytes}, {2u * BlockBytes, BlockBytes, {false}, {true}}}, 1u, false, true);
         }
         std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
         for (const bool draw : {false, true}) {

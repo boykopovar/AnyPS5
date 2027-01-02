@@ -440,15 +440,56 @@ struct Dump {
     std::vector<const void*> pointers;
     std::vector<std::u16string> strings;
     std::array<std::uint8_t, ArrayFields + TableFields> containers{};
+    std::vector<std::string> childKeys;
+    std::vector<std::int64_t> children;
 
     bool operator==(const Dump&) const = default;
 };
 
 constexpr std::size_t MaxStrings = 16;
+const std::array<const char*, 6> MissingKeys{"", "\x01", "decimaL", "decimal ", "missing", "\x7f"};
+
+struct GuestValue {
+    std::uint64_t vtable;
+    ResourceData data;
+    std::uint32_t resource;
+    std::uint32_t tail;
+};
+
+struct GuestArray {
+    const std::uint16_t* items16;
+    const std::uint32_t* items32;
+    std::int32_t length;
+};
+
+struct GuestTable {
+    const std::uint16_t* keys16;
+    const std::int32_t* keys32;
+    const std::uint16_t* items16;
+    const std::uint32_t* items32;
+    std::int32_t length;
+};
 
 void Note(Dump& dump, UErrorCode& status) {
     dump.numbers.push_back(status);
     status = U_ZERO_ERROR;
+}
+
+void WalkHost(Dump& dump, const icu::ResourceArray& array, const icu::ResourceTable& table, const icu::ResourceValue& value) {
+    icu::ResourceDataValue child;
+    child.setData(static_cast<const icu::ResourceDataValue&>(value).getData());
+    const auto note = [&](UBool found) {
+        dump.children.push_back(found);
+        dump.children.push_back(child.getResource());
+    };
+    for (std::int32_t index = -1; index <= array.getSize(); ++index) note(array.getValue(index, child));
+    for (std::int32_t index = -1; index <= table.getSize(); ++index) {
+        const char* key = "<untouched>";
+        note(table.getKeyAndValue(index, key, child));
+        dump.childKeys.push_back(key);
+        note(table.findValue(key, child));
+    }
+    for (const char* const key : MissingKeys) note(table.findValue(key, child));
 }
 
 Dump HostDump(const char* key, const icu::ResourceValue& value, UBool noFallback) {
@@ -480,6 +521,7 @@ Dump HostDump(const char* key, const icu::ResourceValue& value, UBool noFallback
     const auto table = value.getTable(status);
     std::memcpy(dump.containers.data() + ArrayFields, static_cast<const void*>(&table), TableFields);
     Note(dump, status);
+    WalkHost(dump, array, table, value);
     dump.numbers.push_back(value.isNoInheritanceMarker());
     for (const std::int32_t capacity : {static_cast<std::int32_t>(MaxStrings), 1, 0, -1}) {
         std::array<icu::UnicodeString, MaxStrings> strings;
@@ -505,6 +547,26 @@ std::array<GuestText, MaxStrings> EmptyTexts() {
     std::array<GuestText, MaxStrings> texts{};
     for (auto& text : texts) text.flags = 2;
     return texts;
+}
+
+void WalkGuest(Dump& dump, const void* array, const void* table, const void* value) {
+    GuestValue child;
+    std::memcpy(&child, value, sizeof(child));
+    child.resource = static_cast<std::uint32_t>(RES_BOGUS);
+    const auto note = [&](std::int8_t found) {
+        dump.children.push_back(found);
+        dump.children.push_back(child.resource);
+    };
+    const std::int32_t arrayLength = static_cast<const GuestArray*>(array)->length;
+    for (std::int32_t index = -1; index <= arrayLength; ++index) note(_ZNK6icu_6813ResourceArray8getValueEiRNS_13ResourceValueE_nid_postfix(array, index, &child));
+    const std::int32_t tableLength = static_cast<const GuestTable*>(table)->length;
+    for (std::int32_t index = -1; index <= tableLength; ++index) {
+        const char* key = "<untouched>";
+        note(_ZNK6icu_6813ResourceTable14getKeyAndValueEiRPKcRNS_13ResourceValueE_nid_postfix(table, index, &key, &child));
+        dump.childKeys.push_back(key);
+        note(_ZNK6icu_6813ResourceTable9findValueEPKcRNS_13ResourceValueE_nid_postfix(table, key, &child));
+    }
+    for (const char* const key : MissingKeys) note(_ZNK6icu_6813ResourceTable9findValueEPKcRNS_13ResourceValueE_nid_postfix(table, key, &child));
 }
 
 Dump GuestDump(const char* key, void* value, std::int8_t noFallback) {
@@ -540,6 +602,7 @@ Dump GuestDump(const char* key, void* value, std::int8_t noFallback) {
     Require(Method<Structure>(value, 11)(table.data(), value, &status) == table.data(), "getTable result pointer");
     std::memcpy(dump.containers.data() + ArrayFields, table.data(), TableFields);
     note();
+    WalkGuest(dump, array.data(), table.data(), value);
     dump.numbers.push_back(Method<std::int8_t APS5_VABI(const void*)>(value, 12)(value));
     for (const std::int32_t capacity : {static_cast<std::int32_t>(MaxStrings), 1, 0, -1}) {
         for (const std::size_t slot : {13, 14}) {
@@ -647,13 +710,6 @@ void CheckAllItems() {
     RequireFault([&] { ures_getAllItemsWithFallback_nid_postfix(empty.Get(), "", &sink, &status); }, "initialized stack bundle");
 }
 
-struct GuestValue {
-    std::uint64_t vtable;
-    ResourceData data;
-    std::uint32_t resource;
-    std::uint32_t tail;
-};
-
 void CheckValue() {
     constexpr std::uint64_t Marker = 0x1122334455667788ull;
     auto* const austria = Open("de_AT");
@@ -699,6 +755,65 @@ void CheckValue() {
     RequireFault([&] { ures_getValueWithFallback_nid_postfix(nullptr, "", stack.Get(), &value, &status); }, "null bundle with an empty path");
     RequireFault([&] { ures_getValueWithFallback_nid_postfix(austria, "", stack.Get(), nullptr, &status); }, "null value");
     RequireFault([&] { ures_getValueWithFallback_nid_postfix(austria, "", stack.Get(), &value, nullptr); }, "null status");
+}
+
+void CheckLookups() {
+    constexpr std::uint64_t Marker = 0x1122334455667788ull;
+    alignas(4) const char keys[] = "alpha\0beta\0gamma";
+    const std::array<std::int32_t, 3> keys32{0, 6, 11};
+    const std::array<std::uint32_t, 3> items32{URES_MAKE_RESOURCE(URES_INT, 10), URES_MAKE_RESOURCE(URES_INT, 20), URES_MAKE_RESOURCE(URES_INT, 30)};
+    GuestValue value{Marker, {}, 7, 0xa5a5a5a5u};
+    value.data.pRoot = reinterpret_cast<const std::int32_t*>(keys);
+    const GuestTable table{nullptr, keys32.data(), nullptr, items32.data(), 3};
+    const GuestArray array{nullptr, items32.data(), 3};
+
+    for (std::int32_t index = 0; index < 3; ++index) {
+        const char* key = nullptr;
+        value.resource = 7;
+        Require(_ZNK6icu_6813ResourceTable14getKeyAndValueEiRPKcRNS_13ResourceValueE_nid_postfix(&table, index, &key, &value) == 1 &&
+            key == keys + keys32[index] && value.resource == items32[index], "getKeyAndValue with 32-bit keys");
+        value.resource = 7;
+        Require(_ZNK6icu_6813ResourceTable9findValueEPKcRNS_13ResourceValueE_nid_postfix(&table, std::string(key).c_str(), &value) == 1 &&
+            value.resource == items32[index], "findValue with 32-bit keys");
+        value.resource = 7;
+        Require(_ZNK6icu_6813ResourceArray8getValueEiRNS_13ResourceValueE_nid_postfix(&array, index, &value) == 1 && value.resource == items32[index],
+            "getValue with 32-bit items");
+    }
+    value.resource = 7;
+    for (const char* const key : {"", "alph", "alphabet", "delta", "zeta"}) {
+        Require(_ZNK6icu_6813ResourceTable9findValueEPKcRNS_13ResourceValueE_nid_postfix(&table, key, &value) == 0 && value.resource == 7, "findValue found a missing key");
+    }
+    const char* const untouched = "untouched";
+    for (const std::int32_t index : {INT32_MIN, -1, 3, INT32_MAX}) {
+        const char* key = untouched;
+        Require(_ZNK6icu_6813ResourceTable14getKeyAndValueEiRPKcRNS_13ResourceValueE_nid_postfix(&table, index, &key, &value) == 0 && key == untouched &&
+            _ZNK6icu_6813ResourceArray8getValueEiRNS_13ResourceValueE_nid_postfix(&array, index, &value) == 0 && value.resource == 7, "an index outside the container");
+        Require(_ZNK6icu_6813ResourceTable14getKeyAndValueEiRPKcRNS_13ResourceValueE_nid_postfix(&table, index, nullptr, nullptr) == 0 &&
+            _ZNK6icu_6813ResourceArray8getValueEiRNS_13ResourceValueE_nid_postfix(&array, index, nullptr) == 0, "an index outside the container used the outputs");
+    }
+    const GuestTable empty{};
+    Require(_ZNK6icu_6813ResourceTable9findValueEPKcRNS_13ResourceValueE_nid_postfix(&empty, Unmapped<char>(), Unmapped<void>()) == 0, "findValue in an empty table");
+    Require(value.vtable == Marker && value.tail == 0xa5a5a5a5u, "a lookup wrote outside the value's resource");
+
+    const char* key = untouched;
+    RequireFault([&] { _ZNK6icu_6813ResourceTable9findValueEPKcRNS_13ResourceValueE_nid_postfix(Unmapped<void>(), "beta", &value); }, "findValue with an unmapped table");
+    RequireFault([&] { _ZNK6icu_6813ResourceTable9findValueEPKcRNS_13ResourceValueE_nid_postfix(&table, Unmapped<char>(), &value); }, "findValue with an unmapped key");
+    RequireFault([&] { _ZNK6icu_6813ResourceTable9findValueEPKcRNS_13ResourceValueE_nid_postfix(&table, nullptr, &value); }, "findValue with a null key");
+    RequireFault([&] { _ZNK6icu_6813ResourceTable9findValueEPKcRNS_13ResourceValueE_nid_postfix(&table, "beta", nullptr); }, "findValue with a null value");
+    RequireFault([&] { _ZNK6icu_6813ResourceTable14getKeyAndValueEiRPKcRNS_13ResourceValueE_nid_postfix(Unmapped<void>(), 0, &key, &value); }, "getKeyAndValue with an unmapped table");
+    RequireFault([&] { _ZNK6icu_6813ResourceTable14getKeyAndValueEiRPKcRNS_13ResourceValueE_nid_postfix(&table, 0, nullptr, &value); }, "getKeyAndValue with a null key");
+    RequireFault([&] { _ZNK6icu_6813ResourceTable14getKeyAndValueEiRPKcRNS_13ResourceValueE_nid_postfix(&table, 0, &key, nullptr); }, "getKeyAndValue with a null value");
+    RequireFault([&] { _ZNK6icu_6813ResourceArray8getValueEiRNS_13ResourceValueE_nid_postfix(Unmapped<void>(), 0, &value); }, "getValue with an unmapped array");
+    RequireFault([&] { _ZNK6icu_6813ResourceArray8getValueEiRNS_13ResourceValueE_nid_postfix(&array, 0, nullptr); }, "getValue with a null value");
+    const GuestTable broken{nullptr, keys32.data(), nullptr, Unmapped<std::uint32_t>(), 3};
+    RequireFault([&] { _ZNK6icu_6813ResourceTable14getKeyAndValueEiRPKcRNS_13ResourceValueE_nid_postfix(&broken, 0, &key, &value); }, "getKeyAndValue with unmapped items");
+    RequireFault([&] { _ZNK6icu_6813ResourceTable9findValueEPKcRNS_13ResourceValueE_nid_postfix(&broken, "beta", &value); }, "findValue with unmapped items");
+    Require(key == untouched && value.resource == 7, "a faulting lookup changed its outputs");
+    errno = 77;
+    _ZNK6icu_6813ResourceTable9findValueEPKcRNS_13ResourceValueE_nid_postfix(&table, "beta", &value);
+    _ZNK6icu_6813ResourceTable14getKeyAndValueEiRPKcRNS_13ResourceValueE_nid_postfix(&table, 0, &key, &value);
+    _ZNK6icu_6813ResourceArray8getValueEiRNS_13ResourceValueE_nid_postfix(&array, 0, &value);
+    Require(errno == 77, "a lookup changed errno");
 }
 
 struct RefCountedSink {
@@ -797,6 +912,7 @@ int main(int argc, char** argv) {
         CheckVersion();
         CheckAllItems();
         CheckValue();
+        CheckLookups();
         CheckStringTargets();
         CheckErrno();
         CheckSinkErrno();

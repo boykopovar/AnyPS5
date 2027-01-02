@@ -459,6 +459,15 @@ int main(int argc, char** argv) {
         faults([&] { recallocarray_nid_postfix(reinterpret_cast<void*>(0x10), 4, 6, 10); }, "recallocarray_nid_postfix", 71);
         *__error_nid_postfix() = 71;
         faults([&] { recallocarray_nid_postfix(reinterpret_cast<void*>(0x10), 4, 3, 10); }, "recallocarray_nid_postfix", 71);
+        {
+            std::array<unsigned char, 8> wrapped{};
+            wrapped.fill(0x5a);
+            const std::uintptr_t top = UINTPTR_MAX - 0xfff;
+            const std::size_t kept = reinterpret_cast<std::uintptr_t>(wrapped.data()) - top;
+            *__error_nid_postfix() = 71;
+            faults([&] { recallocarray_nid_postfix(reinterpret_cast<void*>(top), kept + wrapped.size(), kept, 1); }, "recallocarray_nid_postfix", 71);
+            for (const auto byte : wrapped) require(byte == 0x5a);
+        }
         pointer = static_cast<unsigned char*>(recallocarray_nid_postfix(nullptr, 0, 20, 1000));
         require(pointer != nullptr && ApplicationHeapUsableSize_nid_no_patch(pointer) == 20000);
         std::memset(pointer, 0x33, 20000);
