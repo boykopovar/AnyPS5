@@ -1,4 +1,5 @@
 #include "prx/libSceIcu/BreakIterator.hpp"
+#include "prx/libSceIcu/include/LegacyExports.hpp"
 #include "prx/libSceIcu/DefaultLocaleName.hpp"
 #include "prx/libSceIcu/BreakText.hpp"
 #include "prx/libc/include/General.hpp"
@@ -194,6 +195,24 @@ std::int8_t APS5_VABI ubrk_isBoundary(void* iterator, std::int32_t offset) {
 std::int32_t APS5_VABI ubrk_getRuleStatus(void* iterator) {
     if (!iterator) GuestFault_nid_no_patch(__func__);
     return ubrk_getRuleStatus_78(static_cast<UBreakIterator*>(iterator));
+}
+
+std::int32_t APS5_VABI ubrk_getRuleStatusVec_nid_postfix(void* iterator, std::int32_t* values, std::int32_t capacity, std::int32_t* error) {
+    auto status = LoadStatus(error, __func__);
+    if (U_FAILURE(status)) return 0;
+    if (!iterator) GuestFault_nid_no_patch(__func__);
+    const auto count = ubrk_getRuleStatusVec(static_cast<UBreakIterator*>(iterator), values, capacity, &status);
+    StoreStatus(error, status, __func__);
+    return count;
+}
+
+const char* APS5_VABI ubrk_getLocaleByType_nid_postfix(const void* iterator, std::int32_t type, std::int32_t* error) {
+    auto status = LoadStatus(error, __func__);
+    if (U_FAILURE(status)) return nullptr;
+    if (!iterator) GuestFault_nid_no_patch(__func__);
+    const auto* result = ubrk_getLocaleByType(static_cast<const UBreakIterator*>(iterator), static_cast<ULocDataLocaleType>(type), &status);
+    StoreStatus(error, status, __func__);
+    return result;
 }
 
 std::int32_t APS5_VABI ubrk_countAvailable() {
