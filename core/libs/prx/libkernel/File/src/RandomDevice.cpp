@@ -2,8 +2,12 @@
 #include "prx/libkernel/File/include/FileFlags.hpp"
 #include "prx/libkernel/File/include/NativeStat.hpp"
 #include "prx/libc/include/AppArchive.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/HostEntropy.hpp"
 
+#include <algorithm>
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -104,11 +108,18 @@ bool IsRandomDevice(int fd) {
     return g_descriptors.contains(fd);
 }
 
-bool ReadRandomDevice(int fd, void* buf, std::size_t nbytes) {
-    std::lock_guard lock(g_mutex);
-    if (!g_descriptors.contains(fd)) return false;
-    HostEntropy_nid_no_patch(buf, nbytes);
-    return true;
+std::optional<std::int64_t> ReadRandomDevice(int fd, void* buf, std::size_t nbytes) {
+    constexpr std::int64_t GuestEfault = 14;
+    if (!IsRandomDevice(fd)) return std::nullopt;
+    std::array<std::byte, 4096> block;
+    auto* const destination = static_cast<std::byte*>(buf);
+    for (std::size_t done = 0; done < nbytes;) {
+        const std::size_t part = std::min(block.size(), nbytes - done);
+        HostEntropy_nid_no_patch(block.data(), part);
+        if (!GuestCopyOut_nid_no_patch(destination + done, block.data(), part)) return -GuestEfault;
+        done += part;
+    }
+    return static_cast<std::int64_t>(nbytes);
 }
 
 void RememberRandomDevice(int fd, int source) {

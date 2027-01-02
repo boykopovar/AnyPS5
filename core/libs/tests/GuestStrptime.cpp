@@ -124,6 +124,43 @@ static void TestTwelveHourAmPm() {
     Require(tm.tm_hour == 12);
 }
 
+static void TestAmPmAfterTwentyFourHour() {
+    struct HourCase {
+        const char* input;
+        const char* format;
+        int hour;
+    };
+    constexpr HourCase cases[] = {
+        {"03:30 PM", "%H:%M %p", 15},
+        {"03:30 AM", "%H:%M %p", 3},
+        {"12:30 AM", "%H:%M %p", 0},
+        {"12:30 PM", "%H:%M %p", 12},
+        {"00:30 PM", "%H:%M %p", 12},
+        {"00:30 AM", "%H:%M %p", 0},
+        {"3:30pm", "%k:%M%p", 15},
+        {"03:30 PM", "%R %p", 15},
+        {"03:30:15 PM", "%T %p", 15},
+        {"PM 15:30", "%p %H:%M", 15},
+        {"03 PM 15", "%I %p %H", 15},
+        {"15 03 PM", "%H %I %p", 15},
+        {"15 03", "%H %I", 3},
+        {"03 15", "%I %H", 15},
+        {"15:30", "%H:%M", 15},
+    };
+    for (const HourCase& entry : cases) {
+        GuestTm tm{};
+        const char* rem = strptime_nid_postfix(entry.input, entry.format, &tm);
+        Require(rem != nullptr && *rem == '\0');
+        Require(tm.tm_hour == entry.hour);
+    }
+    for (const char* input : {"13:30 PM", "13:30 AM", "15:30 PM", "23:59 AM"}) {
+        GuestTm tm{};
+        tm.tm_hour = 7;
+        Require(strptime_nid_postfix(input, "%H:%M %p", &tm) == nullptr);
+        Require(tm.tm_hour == 7);
+    }
+}
+
 static void TestTwoDigitYearAndCentury() {
     GuestTm tm{};
     const char in1[] = "99-05-10";
@@ -699,6 +736,7 @@ int main() {
     TestIsoDateTime();
     TestMonthAndWeekdayNames();
     TestTwelveHourAmPm();
+    TestAmPmAfterTwentyFourHour();
     TestTwoDigitYearAndCentury();
     TestCompoundFormats();
     TestLocalZoneNames();

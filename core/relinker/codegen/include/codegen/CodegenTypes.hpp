@@ -40,6 +40,7 @@ struct TrampolineSite {
     std::vector<std::uint8_t> Body;
     std::size_t ReturnBranchOffset;
     std::vector<StubRelocation> Relocations = {};
+    bool InPlace = false;
 };
 
 struct ConvertResult {

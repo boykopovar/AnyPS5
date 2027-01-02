@@ -1,6 +1,7 @@
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
 #include "prx/libSceLibreSsl/include/Ec.hpp"
 #include "prx/libSceLibreSsl/include/Error.hpp"
+#include "prx/libc/include/General.hpp"
 
 #include <memory>
 #include <new>
@@ -28,9 +29,15 @@ EcPoint* APS5_VABI EC_POINT_dup_nid_postfix(const EcPoint* source, const EcGroup
         LibreSslPutError_nid_no_patch(EcLibrary, AnyFunction, ErrRPassedNullParameter);
         return nullptr;
     }
+    int sourceNid = 0;
+    int groupNid = 0;
+    if (!GuestCopyIn_nid_no_patch(&sourceNid, &source->curve.nid, sizeof(sourceNid)) ||
+        !GuestCopyIn_nid_no_patch(&groupNid, &group->curve.nid, sizeof(groupNid)) ||
+        !GuestReadable_nid_no_patch(source, sizeof(*source)))
+        GuestFault_nid_no_patch("libSceLibreSsl3: unreadable EC_POINT or EC_GROUP");
     std::unique_ptr<EcPoint, PointDeleter> copy(EC_POINT_new_nid_postfix(group));
     if (!copy) return nullptr;
-    if (source->curve.nid != group->curve.nid) {
+    if (sourceNid != groupNid) {
         LibreSslPutError_nid_no_patch(EcLibrary, AnyFunction, EcRIncompatibleObjects);
         return nullptr;
     }
