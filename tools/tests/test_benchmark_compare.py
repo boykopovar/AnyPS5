@@ -188,6 +188,31 @@ class BenchmarkCompareTests(unittest.TestCase):
             with self.subTest(selection=selection), self.assertRaises(ValueError):
                 benchmark_compare.summarize_benchmark(loaded, selection)
 
+    def test_ordinal_selection_maps_to_retained_indices_after_dropped_history(self):
+        intervals = [benchmark_interval([10000] * 10, start=float(index), end=float(index + 1), first=index * 10)
+                     for index in range(4)]
+        for dropped, expected_index in ((2, 3), (4, 1)):
+            data = benchmark_capture(intervals)
+            data["intervals_dropped"] = dropped
+            with self.subTest(dropped=dropped):
+                loaded = benchmark_compare.load_benchmark(self.write_capture(data=data))
+                by_ordinal = benchmark_compare.summarize_benchmark(loaded, ordinals=(dropped + expected_index, 1))
+                by_index = benchmark_compare.summarize_benchmark(loaded, intervals=(expected_index, 1))
+                self.assertEqual(by_ordinal["intervals"], by_index["intervals"])
+                self.assertEqual(by_ordinal["intervals"][0]["ordinal"], dropped + expected_index)
+
+    def test_ordinal_selection_rejects_discarded_and_partially_retained_ranges(self):
+        data = benchmark_capture([benchmark_interval([10000] * 10, start=float(index), end=float(index + 1),
+                                                     first=index * 10) for index in range(3)])
+        data["intervals_dropped"] = 2
+        loaded = benchmark_compare.load_benchmark(self.write_capture(data=data))
+        for ordinals in ((1, 2), (1, 1), (1, 3), (4, 2), (3, 3)):
+            with self.subTest(ordinals=ordinals), self.assertRaises(ValueError):
+                benchmark_compare.summarize_benchmark(loaded, ordinals=ordinals)
+        with self.assertRaisesRegex(ValueError, "choose either"):
+            benchmark_compare.summarize_benchmark(loaded, intervals=(0, 1), ordinals=(2, 1))
+        self.assertEqual(benchmark_compare.summarize_benchmark(loaded, intervals=(0, 1))["intervals"][0]["ordinal"], 2)
+
     def test_dropped_history_is_not_missing_selected_coverage(self):
         data = benchmark_capture([benchmark_interval([10000] * 100, start=10, end=11, first=1000)])
         data["intervals_dropped"] = 10

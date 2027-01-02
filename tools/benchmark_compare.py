@@ -206,9 +206,30 @@ def benchmark_metrics(intervals):
     }
 
 
-def summarize_benchmark(loaded, intervals=None):
+def ordinal_selection_to_indices(data, ordinals):
+    first_ordinal = data["intervals_dropped"]
+    retained = len(data["intervals"])
+    ordinal_start, count = ordinals
+    if ordinal_start < first_ordinal:
+        raise ValueError(f"ordinal selection starts at {ordinal_start}, which is discarded; "
+                         f"retained ordinals are {first_ordinal} to {first_ordinal + retained - 1}")
+    start = ordinal_start - first_ordinal
+    if start + count > retained:
+        raise ValueError(f"ordinal selection {ordinal_start}:{count} extends past retained ordinals "
+                         f"{first_ordinal} to {first_ordinal + retained - 1}")
+    return start, count
+
+
+def summarize_benchmark(loaded, intervals=None, ordinals=None):
     data = loaded["data"]
     available = data["intervals"]
+    if intervals is not None and ordinals is not None:
+        raise ValueError("choose either an index selection or an ordinal selection, not both")
+    if ordinals is not None:
+        if not isinstance(ordinals, (list, tuple)) or len(ordinals) != 2:
+            raise ValueError("ordinal selection must be START:COUNT")
+        intervals = ordinal_selection_to_indices(data, (benchmark_integer(ordinals[0], "ordinal start", MAX_INTERVALS),
+                                                        benchmark_integer(ordinals[1], "ordinal count", MAX_INTERVALS)))
     if intervals is None:
         start, count = 0, len(available)
     else:
@@ -690,7 +711,11 @@ def main(argv=None):
     commands = parser.add_subparsers(dest="command", required=True)
     summarize = commands.add_parser("summarize", help="summarize selected complete retained intervals")
     summarize.add_argument("capture", type=Path)
-    summarize.add_argument("--intervals", type=parse_benchmark_selection, metavar="START:COUNT")
+    selection = summarize.add_mutually_exclusive_group()
+    selection.add_argument("--intervals", type=parse_benchmark_selection, metavar="START:COUNT",
+                           help="select retained interval indices, starting at zero")
+    selection.add_argument("--ordinals", type=parse_benchmark_selection, metavar="START:COUNT",
+                           help="select original interval ordinals, counting intervals dropped from the start of the capture")
     summarize.add_argument("--json", action="store_true")
     compare = commands.add_parser("compare", help="compare an ordered aps5-bench-series/1 manifest")
     compare.add_argument("series", type=Path)
@@ -704,7 +729,7 @@ def main(argv=None):
     render = benchmark_report
     try:
         if args.command == "summarize":
-            report = summarize_benchmark(load_benchmark(args.capture), args.intervals)
+            report = summarize_benchmark(load_benchmark(args.capture), args.intervals, args.ordinals)
         elif args.command == "compare":
             report = compare_benchmark_runs(args.series, args.require_matching_context)
         else:
