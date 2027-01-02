@@ -40,6 +40,11 @@ static std::int64_t Receive(int descriptor, char* buffer, std::size_t length) {
     return g_net ? sceNetRecv(descriptor, buffer, length, 0) : recv_nid_postfix(descriptor, buffer, length, 0);
 }
 
+static std::int64_t Peek(int descriptor, char* buffer, std::size_t length) {
+    constexpr int MessagePeek = 2;
+    return g_net ? sceNetRecv(descriptor, buffer, length, MessagePeek) : recv_nid_postfix(descriptor, buffer, length, MessagePeek);
+}
+
 static int Shutdown(int descriptor, int how) {
     return g_net ? sceNetShutdown(descriptor, how) : shutdown_nid_postfix(descriptor, how);
 }
@@ -183,8 +188,13 @@ static void CheckClose() {
     Require(Close(reused) == 0 && Close(server) == 0 && Close(listener) == 0 && close_nid_postfix(queue) == 0);
 }
 
-#ifndef _WIN32
-static void CheckEdges() {
+static void ExpectEdge(int queue, int descriptor, std::int64_t data) {
+    KernelEvent event{};
+    Require(Collect(queue, event, 5000) == 1 && event.ident == static_cast<std::uintptr_t>(descriptor) && event.data == data);
+    Require(Collect(queue, event, 20) == 0);
+}
+
+static void CheckStreamEdges() {
     const int queue = kqueue_nid_postfix();
     const int listener = Open(1);
     const auto address = BindLoopback(listener);
@@ -192,14 +202,109 @@ static void CheckEdges() {
     const auto [client, server] = Connect(listener, address);
     Require(Change(queue, client, EVFILT_READ, EV_ADD | EV_CLEAR) == 0);
     KernelEvent event{};
-    Send(server, "one");
-    Require(Collect(queue, event, 5000) == 1 && event.data == 3);
     Require(Collect(queue, event, 20) == 0);
+    Send(server, "one");
+    ExpectEdge(queue, client, 3);
     Send(server, "two");
-    Require(Collect(queue, event, 5000) == 1 && event.data == 6);
+    ExpectEdge(queue, client, 6);
+    char received[8]{};
+    Require(Receive(client, received, sizeof(received)) == 6 && std::memcmp(received, "onetwo", 6) == 0);
+    Send(server, "sixsix");
+    ExpectEdge(queue, client, 6);
+    Require(Peek(client, received, sizeof(received)) == 6);
+    Require(Collect(queue, event, 20) == 0);
+    Require(Receive(client, received, 4) == 4);
+    Require(Collect(queue, event, 20) == 0);
+    Send(server, "a");
+    ExpectEdge(queue, client, 3);
+    Require(Shutdown(server, 1) == 0);
+    Require(Collect(queue, event, 5000) == 1 && (event.flags & EV_EOF) != 0);
+    Require(Collect(queue, event, 20) == 0);
     Require(Close(client) == 0 && Close(server) == 0 && Close(listener) == 0 && close_nid_postfix(queue) == 0);
 }
-#endif
+
+static void CheckListenerEdges() {
+    const int queue = kqueue_nid_postfix();
+    const int listener = Open(1);
+    const auto address = BindLoopback(listener);
+    Require(queue >= 0 && listen_nid_postfix(listener, 4) == 0);
+    Require(Change(queue, listener, EVFILT_READ, EV_ADD | EV_CLEAR) == 0);
+    std::array<Pair, 3> pairs{};
+    for (auto& pair : pairs) {
+        pair.client = Open(1);
+        Require(pair.client >= 0 && connect_nid_postfix(pair.client, address.data(), address.size()) == 0);
+        ExpectEdge(queue, listener, 1);
+        pair.server = Accept(listener);
+        Require(pair.server >= 0);
+    }
+    for (const auto& pair : pairs) Require(Close(pair.client) == 0 && Close(pair.server) == 0);
+    Require(Close(listener) == 0 && close_nid_postfix(queue) == 0);
+}
+
+static void CheckDatagramEdges() {
+    const int queue = kqueue_nid_postfix();
+    const int receiver = Open(2);
+    const int sender = Open(2);
+    Require(queue >= 0 && receiver >= 0 && sender >= 0);
+    const auto address = BindLoopback(receiver);
+    Require(connect_nid_postfix(sender, address.data(), address.size()) == 0);
+    Require(Change(queue, receiver, EVFILT_READ, EV_ADD | EV_CLEAR) == 0);
+    KernelEvent event{};
+    char received[8]{};
+    for (const char* text : {"first", "again", "abc"}) {
+        Send(sender, text);
+        Require(Collect(queue, event, 5000) == 1 && event.ident == static_cast<std::uintptr_t>(receiver));
+        Require(Collect(queue, event, 20) == 0);
+        const auto length = static_cast<std::int64_t>(std::strlen(text));
+        Require(Receive(receiver, received, sizeof(received)) == length);
+    }
+    Send(sender, "longer");
+    Require(Collect(queue, event, 5000) == 1);
+    Require(Receive(receiver, received, 2) == 2);
+    Send(sender, "b");
+    Require(Collect(queue, event, 5000) == 1 && event.data == 1);
+    Require(Collect(queue, event, 20) == 0);
+    Require(Receive(receiver, received, sizeof(received)) == 1 && received[0] == 'b');
+    Require(Close(receiver) == 0 && Close(sender) == 0 && close_nid_postfix(queue) == 0);
+}
+
+static void CheckWriteEdges() {
+    constexpr int SetStatusFlags = 4;
+    constexpr int NonBlocking = 4;
+    constexpr int WouldBlock = 35;
+    const int queue = kqueue_nid_postfix();
+    const int listener = Open(1);
+    const auto address = BindLoopback(listener);
+    Require(queue >= 0 && listen_nid_postfix(listener, 4) == 0);
+    const auto [client, server] = Connect(listener, address);
+    Require(fcntl_nid_postfix(client, SetStatusFlags, NonBlocking) == 0 && fcntl_nid_postfix(server, SetStatusFlags, NonBlocking) == 0);
+    Require(Change(queue, client, EVFILT_WRITE, EV_ADD | EV_CLEAR) == 0);
+    KernelEvent event{};
+    Require(Collect(queue, event, 5000) == 1 && event.filter == EVFILT_WRITE && event.data > 0);
+    Require(Collect(queue, event, 20) == 0);
+    static std::array<char, 65536> chunk{};
+    std::int64_t queued = 0;
+    for (int refused = 0; refused < 5;) {
+        const std::int64_t sent = send_nid_postfix(client, chunk.data(), chunk.size(), 0);
+        if (sent > 0) {
+            queued += sent;
+            refused = 0;
+            continue;
+        }
+        Require(*__error_nid_postfix() == WouldBlock);
+        ++refused;
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    while (Collect(queue, event, 20) == 1) {}
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (queued > 0) {
+        const std::int64_t got = recv_nid_postfix(server, chunk.data(), chunk.size(), 0);
+        if (got > 0) queued -= got;
+        else Require(got == -1 && *__error_nid_postfix() == WouldBlock && std::chrono::steady_clock::now() < deadline);
+    }
+    Require(Collect(queue, event, 5000) == 1 && event.filter == EVFILT_WRITE && event.data > 0);
+    Require(Close(client) == 0 && Close(server) == 0 && Close(listener) == 0 && close_nid_postfix(queue) == 0);
+}
 
 int main() {
     for (const bool net : {false, true}) {
@@ -207,9 +312,10 @@ int main() {
         CheckDatagramReads();
         CheckStream();
         CheckClose();
-#ifndef _WIN32
-        CheckEdges();
-#endif
+        CheckStreamEdges();
+        CheckListenerEdges();
+        CheckDatagramEdges();
+        CheckWriteEdges();
     }
     return 0;
 }

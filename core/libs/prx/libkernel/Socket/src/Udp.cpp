@@ -186,9 +186,6 @@ struct Socket : KernelSocketPoll::NativeOwner {
     std::uint64_t sentUnits = 0;
     std::uint64_t receivedUnits = 0;
     mutable std::mutex receiveOrder;
-    mutable ArrivalCount arrivals;
-    mutable std::atomic<std::uint64_t> unsizedReceives{0};
-    mutable std::atomic<std::uint64_t> refusedSends{0};
 #endif
 #ifdef __linux__
     bool connectPending = false;
@@ -2344,21 +2341,20 @@ bool GuestSockets::Ready(int descriptor, bool write, std::int64_t* data, bool* e
 
 #ifdef _WIN32
 std::weak_ptr<const void> GuestSockets::Identity(int descriptor) {
-    std::lock_guard lock(socketsMutex);
-    const auto found = sockets.find(descriptor);
-    return found == sockets.end() ? std::weak_ptr<const void>{} : std::weak_ptr<const void>(found->second);
+    std::shared_ptr<void> owner;
+    std::uintptr_t native = 0;
+    KernelLookupSocketNative_nid_no_patch(descriptor, &owner, &native);
+    return owner;
 }
 
 bool GuestSockets::MeasureTraffic(int descriptor, bool write, Traffic& traffic) {
-    std::shared_ptr<Socket> socket;
-    {
-        std::lock_guard lock(socketsMutex);
-        const auto found = sockets.find(descriptor);
-        if (found == sockets.end()) return false;
-        socket = found->second;
-    }
+    std::shared_ptr<void> owner;
+    std::uintptr_t native = 0;
+    const auto socket = Borrow(descriptor);
+    if (!socket || !KernelLookupSocketNative_nid_no_patch(descriptor, &owner, &native)) return false;
+    const auto& counts = *static_cast<const KernelSocketPoll::NativeOwner*>(owner.get());
     if (write) {
-        traffic.refusedSends = socket->refusedSends.load();
+        traffic.refusedSends = counts.refusedSends.load();
         const auto peer = SequencedPair(*socket) ? socket->peer.lock() : nullptr;
         if (peer) {
             traffic.arrived = peer->arrivals.Taken();
@@ -2366,8 +2362,8 @@ bool GuestSockets::MeasureTraffic(int descriptor, bool write, Traffic& traffic) 
         }
         return true;
     }
-    traffic.settled = socket->arrivals.Measure([&] {
-        traffic.unsizedReceives = socket->unsizedReceives.load();
+    traffic.settled = counts.arrivals.Measure([&] {
+        traffic.unsizedReceives = counts.unsizedReceives.load();
         if (Listening(*socket)) return static_cast<std::uint64_t>(ListenQueueLength(socket->value));
         unsigned long queued = 0;
         return ioctlsocket(socket->value, FIONREAD, &queued) == 0 ? static_cast<std::uint64_t>(queued) : std::uint64_t{0};

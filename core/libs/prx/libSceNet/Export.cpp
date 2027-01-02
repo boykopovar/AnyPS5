@@ -54,6 +54,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <type_traits>
 #include <utility>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
@@ -1194,6 +1195,27 @@ bool message_flags_supported(int flags, int accepted) {
 bool receive_shut_down(const Sock& socket) {
     return WSAGetLastError() == WSAESHUTDOWN && (socket.native->shutdownFlags.load() & KernelSocketPoll::ReceiveShut) != 0;
 }
+
+template <typename TOperation>
+auto count_attempt(const NativeSocketHandle& socket, int flags, bool send, TOperation operation) {
+    using Result = decltype(operation());
+    if (send) {
+        const auto result = operation();
+        if (result == static_cast<Result>(-1) && WSAGetLastError() == WSAEWOULDBLOCK) socket.refusedSends.fetch_add(1);
+        return result;
+    }
+    if ((flags & NET_MSG_PEEK) != 0) return operation();
+    ArrivalCount::Transfer transfer(socket.arrivals);
+    const auto result = operation();
+    const bool failed = result == static_cast<Result>(-1);
+    if constexpr (std::is_same_v<Result, NativeSocket>) {
+        if (!failed) transfer.Took(1);
+    } else {
+        if (!failed && result > 0) transfer.Took(static_cast<std::uint64_t>(result));
+        else if (!socket.stream && (!failed || WSAGetLastError() == WSAEMSGSIZE)) socket.unsizedReceives.fetch_add(1);
+    }
+    return result;
+}
 #endif
 
 template <typename TOperation>
@@ -1208,7 +1230,7 @@ auto native_transfer(const NativeSocketHandle& socket, int flags, bool send, TOp
         : std::chrono::steady_clock::time_point::max();
     int transferred = 0;
     for (;;) {
-        const auto result = operation(transferred, flags);
+        const auto result = count_attempt(socket, flags, send, [&] { return operation(transferred, flags); });
         if (result != static_cast<Result>(-1)) {
             if (completeLength == 0) return result;
             transferred += static_cast<int>(result);
@@ -1276,11 +1298,12 @@ auto receive_remainder(const NativeSocketHandle& socket, int flags, TOperation o
     const auto deadline = timeout > 0 ? std::chrono::steady_clock::now() + std::chrono::microseconds(timeout)
         : std::chrono::steady_clock::time_point::max();
     for (;;) {
-        const auto result = operation(0, flags);
 #ifdef _WIN32
+        const auto result = count_attempt(socket, flags, false, [&] { return operation(0, flags); });
         if (result != -1 || WSAGetLastError() != WSAEWOULDBLOCK) return result;
         WSAPOLLFD descriptor{socket.value, POLLRDNORM, 0};
 #else
+        const auto result = operation(0, flags);
         if (result != -1 || (errno != EAGAIN && errno != EWOULDBLOCK)) return result;
         pollfd descriptor{socket.value, POLLIN, 0};
 #endif
@@ -3496,8 +3519,8 @@ static int64_t ReceiveMessage(int s, NetMsghdr* msg, int flags) {
         const int savedErrno = errno;
         if (!nameOutput.Open() || !GuestWritable_nid_no_patch(header.name, nameBytes)) {
             char probe{};
-            const auto probed = native_transfer(*socket.native, flags, false, [&](int, int attemptFlags) {
-                return ::recvfrom(socket.native->value, &probe, sizeof(probe), MSG_PEEK | native_message_flags(attemptFlags), nullptr, nullptr);
+            const auto probed = native_transfer(*socket.native, flags | NET_MSG_PEEK, false, [&](int, int attemptFlags) {
+                return ::recvfrom(socket.native->value, &probe, sizeof(probe), native_message_flags(attemptFlags), nullptr, nullptr);
             });
 #ifdef _WIN32
             if (probed < 0 && WSAGetLastError() == WSAECONNRESET) return fail(NET_ECONNREFUSED);
