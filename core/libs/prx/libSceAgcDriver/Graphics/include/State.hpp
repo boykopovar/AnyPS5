@@ -217,6 +217,7 @@ struct State {
     std::uint32_t renderLayers = 1;
     std::uint32_t meshLayerBase = 0;
     std::uint32_t meshLayerCount = 0xffffffffu;
+    float fragCoordScale = 1.0f;
     std::uint32_t layerExports = 0;
     std::uint32_t viewportExports = 0;
     std::uint32_t stereoViewport = 0;

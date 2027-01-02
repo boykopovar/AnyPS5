@@ -789,6 +789,10 @@ FSR works on SDR and HDR10 output alike, on the values the display receives: sRG
 
 An empty value of either variable is the same as an unset one. The start fails on any other value of `ANYPS5_UPSCALE` than `fsr`, and on an `ANYPS5_FSR_SHARPNESS` that is not a number from 0.0 to 2.0.
 
+### Render resolution
+
+`APS5_RENDER_SCALE` renders the title at a fraction of its own resolution to relieve the GPU. It takes a number from `0.25` to `1` and multiplies both the width and the height: with `APS5_RENDER_SCALE=0.5` a title that renders at 3840x2160 is rendered at 1920x1080, and one that renders at 1920x1080 at 960x540. Unset or `1`, the title renders at its own resolution. Only images of at least 1280x720 are reduced, and the picture is softer, text included when the title draws it into the same image. It does not help when the CPU limits the frame rate, and it costs the CPU a little time of its own. The option is experimental: a title can stop with an error that names `APS5_RENDER_SCALE` when it draws in a way the option does not support.
+
 ### Benchmark reports
 
 To measure how a title runs on a machine, start it with `APS5_TRACE_SUMMARY_EVERY=30 APS5_TRACE_BENCH=1`, play the scene for a few minutes and quit. Every 30 seconds the runtime rewrites `aps5-bench-<commit>-<pid>.json.gz` in `APS5_TRACE_DIR` or the working directory and appends a line to `aps5-summary.jsonl`. The file holds the time between every two presents, the commit, GPU, driver, OS, CPU name, thread count and physical memory, and, when `app0/sce_sys/param.json` is present, the title ID, name and content version. It holds no app data. Only completed intervals are saved, keeping the most recent 240; `intervals_dropped` counts older intervals removed from the file. The interval still open when the title exits is not written. The fields are described under [summaries for a long session](../dev/BUILD.md#summaries-for-a-long-session).

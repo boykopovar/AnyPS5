@@ -527,6 +527,16 @@ void passPresentsSlice(const Context& context, PresentationPass& pass) {
     }
 }
 
+void passDumpsAtTheDisplaySize(const Context& context, PresentationPass& pass, const Source& source, const Image& resident) {
+    CommandBatch batch(context);
+    pass.Bind(0, resident.Handle(), source.width, source.height, source.pixelFormat, AgcDriver::SdrToneMapLuminanceNits, 0, {source.width * 2u, source.height * 2u});
+    pass.RecordDumpImage(batch.Handle(), 0, 1);
+    const auto extent = pass.DumpImageExtent(0);
+    batch.SubmitAndWait();
+    pass.Release(0);
+    Require(extent.width == source.width * 2u && extent.height == source.height * 2u, "a dump of a reduced source does not have the display size");
+}
+
 void passRefusesHalfFloat(PresentationPass& pass, const Image& resident) {
     bool refused = false;
     try {
@@ -836,6 +846,7 @@ void residentPresentTests(const Context& context) {
         passDumpMatchesSubsample(context, pass, source, *resident);
         if (AgcDriver::DisplayTenBit(pixelFormat)) passKeepsTenBits(context, pass, source, *resident);
         if (pixelFormat == Bgra8) passRefusesHalfFloat(pass, *resident);
+        if (pixelFormat == Bgra8) passDumpsAtTheDisplaySize(context, pass, source, *resident);
     }
     for (const auto& [pixelFormat, storage] : {std::pair{Rgb10Pq, VK_FORMAT_A2B10G10R10_UNORM_PACK32}, std::pair{Bgr10Pq, VK_FORMAT_A2R10G10B10_UNORM_PACK32}, std::pair{Bgr10Pq, VK_FORMAT_A2B10G10R10_UNORM_PACK32}}) {
         const auto source = makeSource(pixelFormat, storage, 200, 130);

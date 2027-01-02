@@ -24,13 +24,15 @@ void LogComputePipelineBuildStart(const ShaderRecompiler::RecompileResult& shade
 // the batch completes, so a recorded draw keeps the object (Recorder::Keep) like its pipeline.
 class Framebuffer {
 public:
-    Framebuffer(const Context& context, VkRenderPass renderPass, std::span<const VkImageView> targets, VkExtent2D extent, std::uint32_t layers = 1, std::uint64_t depthReleases = 0);
+    Framebuffer(const Context& context, VkRenderPass renderPass, std::span<const VkImageView> targets, VkExtent2D extent, std::uint32_t layers = 1, std::uint64_t depthReleases = 0, float renderScale = 1.0f);
     ~Framebuffer();
     Framebuffer(const Framebuffer&) = delete;
     Framebuffer& operator=(const Framebuffer&) = delete;
     VkFramebuffer Handle() const { return framebuffer; }
     std::span<const VkImageView> Views() const { return views; }
     std::uint64_t DepthReleases() const { return depthReleases; }
+    VkExtent2D Extent() const { return extent; }
+    float RenderScale() const { return renderScale; }
     // Forgets the handle without destroying it (the device it belongs to is already gone).
     void Abandon() noexcept;
 
@@ -39,6 +41,8 @@ private:
     VkFramebuffer framebuffer = VK_NULL_HANDLE;
     std::vector<VkImageView> views;
     std::uint64_t depthReleases;
+    VkExtent2D extent;
+    float renderScale;
 };
 
 // The shader modules, layout, render pass and VkPipeline of one draw configuration. Viewport,
@@ -59,15 +63,15 @@ public:
     Pipeline& operator=(const Pipeline&) = delete;
     VkPipelineLayout Layout() const;
     VkShaderStageFlags HeapStages() const { return heapStages; }
-    std::shared_ptr<Framebuffer> AcquireFramebuffer(std::span<const VkImageView> targets, std::span<const std::shared_ptr<void>> owners, VkExtent2D extent, std::uint32_t layers = 1);
+    std::shared_ptr<Framebuffer> AcquireFramebuffer(std::span<const VkImageView> targets, std::span<const std::shared_ptr<void>> owners, VkExtent2D extent, std::uint32_t layers = 1, float renderScale = 1.0f);
     // Begins the render pass on the framebuffer, binds the pipeline and sets its dynamic state.
     void Begin(CommandState& recording, const Framebuffer& framebuffer, VkExtent2D extent, const State& state, const State* masked = nullptr, bool secondaryContents = false, VkImageLayout colorLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, bool samplesDepth = false) const;
     // The same inside a render pass another pipeline of the same attachments began (compatible by
     // construction: the attachment formats alone decide).
-    void Continue(CommandState& recording, const State& state, const State* masked = nullptr) const;
+    void Continue(CommandState& recording, const State& state, const State* masked = nullptr, const Framebuffer* framebuffer = nullptr) const;
     bool SplitsFaces() const { return backFaces != VK_NULL_HANDLE; }
     bool Optimized() const { return optimized != nullptr && optimized->handle.load() != VK_NULL_HANDLE; }
-    void ContinueBackFaces(CommandState& recording, const State& state, const State* masked = nullptr) const;
+    void ContinueBackFaces(CommandState& recording, const State& state, const State* masked = nullptr, const Framebuffer* framebuffer = nullptr) const;
     bool SplitsSecondChannel() const { return secondChannel != VK_NULL_HANDLE; }
     void ContinueSecondChannel(CommandState& recording, const State& state, const State* masked = nullptr) const;
     bool MasksStencilReplayPasses(const State& state) const;
@@ -103,7 +107,7 @@ private:
     void release() noexcept;
     void setLibraryState(CommandState& recording, const State& state) const;
     void setColorWriteMasks(CommandState& recording, const State& state, const State* masked, bool secondChannel) const;
-    void setViewports(CommandState& recording, const State& state) const;
+    void setViewports(CommandState& recording, const State& state, const Framebuffer* framebuffer) const;
     Context context;
     std::vector<VkShaderModule> _modules;
     VkPipelineLayout layout = VK_NULL_HANDLE;

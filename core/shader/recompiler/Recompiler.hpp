@@ -487,6 +487,7 @@ struct SpirvTarget {
     bool coherentLoopLoadBarriers = false;
     bool fragmentBarycentricBuiltins = false;
     bool barycentricBuiltinsReadFragCoord = false;
+    bool renderScaled = false;
     bool meshWindowBuffer = false;
     bool hostInterpolationFirst = false;
     bool shaderImageMinLod = false;

@@ -14,6 +14,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/TextureDetiler.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DccMetadata.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/RenderScale.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/StagedMerge.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
@@ -4410,11 +4411,11 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
     };
     const auto recordPassOpen = [&](CommandState& rec, bool secondaryContents) {
     if (continued) {
-        record.pipeline->Continue(rec, state, record.masked);
+        record.pipeline->Continue(rec, state, record.masked, &*record.framebuffer);
         return;
     }
-    APS5_LOG_OUT_DEBUG("Beginning pipeline renderExtent=%ux%u", state.renderExtent.width, state.renderExtent.height);
-    record.pipeline->Begin(rec, *record.framebuffer, state.renderExtent, state, record.masked, secondaryContents, VK_IMAGE_LAYOUT_GENERAL, record.samplesDepth);
+    APS5_LOG_OUT_DEBUG("Beginning pipeline renderExtent=%ux%u", record.framebuffer->Extent().width, record.framebuffer->Extent().height);
+    record.pipeline->Begin(rec, *record.framebuffer, record.framebuffer->Extent(), state, record.masked, secondaryContents, VK_IMAGE_LAYOUT_GENERAL, record.samplesDepth);
     };
     DrawNotes notes{.pooled = parallelThis};
     const auto recordBody = [&](CommandState& rec) {
@@ -4453,7 +4454,7 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
     if (record.stencilReplay.empty()) recordDrawCommands(context, cb, state, draw, inputs, record.indirect, argumentBuffer, argumentOffset, trace, subdraw, notes);
     else recordStencilReplay(context, rec, state, record.masked, draw, inputs, record.indirect, record.stencilReplay, shaders, resources, recorder->CountingSamples(), recorder, notes, pushBytes, pushStages);
     if (record.pipeline->SplitsFaces()) {
-        record.pipeline->ContinueBackFaces(rec, state, record.masked);
+        record.pipeline->ContinueBackFaces(rec, state, record.masked, &*record.framebuffer);
         recordDrawCommands(context, cb, state, draw, inputs, record.indirect, argumentBuffer, argumentOffset, trace, subdraw, notes);
     }
     if (record.pipeline->SplitsSecondChannel()) {
@@ -4475,7 +4476,7 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
         pool.Record(assembly, sequence, inheritance, [&](VkCommandBuffer cb) {
             CommandState pooled;
             pooled.Begin(cb);
-            record.pipeline->Continue(pooled, state, record.masked);
+            record.pipeline->Continue(pooled, state, record.masked, &*record.framebuffer);
             recordBody(pooled);
         });
         auto result = assembly.Take(sequence);
@@ -4569,9 +4570,9 @@ struct StencilAttachment {
     DeviceBuffer transfer;
     DepthSampleLocations depth;
 
-    static ColorTarget Color(const State& state) {
+    static ColorTarget Color(const Context& context, const State& state) {
         ColorTarget result{};
-        result.extent = state.depth->extent;
+        result.extent = DepthSurfaceHostExtent(context, *state.depth);
         result.format = VK_FORMAT_R8_UINT;
         result.bytes = static_cast<std::size_t>(result.extent.width) * result.extent.height;
         result.elementBytes = 1u;
@@ -4581,7 +4582,7 @@ struct StencilAttachment {
     }
 
     StencilAttachment(const Context& context, const State& state)
-        : color(Color(state)), target(context, color, false), transfer(context, color.bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT), depth(DepthSurfaceSampleLocations(context, *state.depth)) {}
+        : color(Color(context, state)), target(context, color, false), transfer(context, color.bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT), depth(DepthSurfaceSampleLocations(context, *state.depth)) {}
 
     void Load(const Context& context, VkCommandBuffer commands) {
         VkBufferImageCopy copy{};
@@ -4785,9 +4786,37 @@ void noteShapeMemoVerified(bool pipeline) {
     std::fprintf(stderr, "[shape-memo] verified %llu targets and %llu pipelines\n", static_cast<unsigned long long>(targets.load()), static_cast<unsigned long long>(pipelines.load()));
 }
 
+struct HostTargets {
+    VkExtent2D extent{};
+    float scale = 1.0f;
+};
+
+template <typename Targets, typename Resident>
+HostTargets hostTargets(const Context& context, const State& state, const Targets& targets, Resident resident) {
+    HostTargets result{state.renderExtent, 1.0f};
+    if (!RenderScaleEnabled()) return result;
+    bool native = false;
+    const auto shrinkTo = [&](VkExtent2D host) {
+        if (result.scale >= 1.0f) result = {ScaleExtent(state.renderExtent, RenderScale()), RenderScale()};
+        result.extent = {std::min(result.extent.width, host.width), std::min(result.extent.height, host.height)};
+    };
+    for (const auto& target : targets) {
+        const auto* texture = resident(target);
+        if (texture == nullptr || !texture->IsScaled()) native = true;
+        else shrinkTo(texture->HostExtent());
+    }
+    if (state.depth.has_value()) {
+        if (!DepthSurfaceIsScaled(context, *state.depth)) native = true;
+        else shrinkTo(DepthSurfaceHostExtent(context, *state.depth));
+    }
+    Require(!native || result.scale >= 1.0f, "APS5_RENDER_SCALE: a draw with both scaled and unscaled targets is not implemented");
+    return result;
+}
+
 struct ShapeChoice {
     VkImageLayout attachmentLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     std::uint32_t fragmentOutputs = 0;
+    float fragCoordScale = 1.0f;
     std::vector<std::uint64_t> stages;
     std::vector<VkVertexInputBindingDescription> bindings;
     std::vector<VkVertexInputAttributeDescription> attributes;
@@ -4834,17 +4863,17 @@ bool sameStages(std::span<const std::uint64_t> kept, std::span<const CompiledSha
     return kept[at] == PushConstantStages(shaders);
 }
 
-bool sameChoice(const ShapeChoice& choice, const VertexInputLayout& input, const PipelineSetLayouts& layouts, std::span<const CompiledShader> shaders, VkImageLayout attachmentLayout, std::uint32_t fragmentOutputs) {
+bool sameChoice(const ShapeChoice& choice, const VertexInputLayout& input, const PipelineSetLayouts& layouts, std::span<const CompiledShader> shaders, VkImageLayout attachmentLayout, std::uint32_t fragmentOutputs, float fragCoordScale) {
     const auto sameBinding = [](const VkVertexInputBindingDescription& a, const VkVertexInputBindingDescription& b) { return a.binding == b.binding && a.stride == b.stride && a.inputRate == b.inputRate; };
     const auto sameAttribute = [](const VkVertexInputAttributeDescription& a, const VkVertexInputAttributeDescription& b) { return a.location == b.location && a.binding == b.binding && a.format == b.format && a.offset == b.offset; };
-    return choice.attachmentLayout == attachmentLayout && choice.fragmentOutputs == fragmentOutputs && std::ranges::equal(choice.bindings, input.bindings, sameBinding) && std::ranges::equal(choice.attributes, input.attributes, sameAttribute) && std::ranges::equal(choice.mainKey, layouts.mainKey) && std::ranges::equal(choice.fragmentKey, layouts.fragmentKey) && sameStages(choice.stages, shaders);
+    return choice.attachmentLayout == attachmentLayout && choice.fragmentOutputs == fragmentOutputs && choice.fragCoordScale == fragCoordScale && std::ranges::equal(choice.bindings, input.bindings, sameBinding) && std::ranges::equal(choice.attributes, input.attributes, sameAttribute) && std::ranges::equal(choice.mainKey, layouts.mainKey) && std::ranges::equal(choice.fragmentKey, layouts.fragmentKey) && sameStages(choice.stages, shaders);
 }
 
-std::shared_ptr<Pipeline> shapePipeline(const Context& context, std::uint64_t shape, const VertexInputLayout& input, const PipelineSetLayouts& layouts, std::span<const CompiledShader> shaders, VkImageLayout attachmentLayout, std::uint32_t fragmentOutputs) {
+std::shared_ptr<Pipeline> shapePipeline(const Context& context, std::uint64_t shape, const VertexInputLayout& input, const PipelineSetLayouts& layouts, std::span<const CompiledShader> shaders, VkImageLayout attachmentLayout, std::uint32_t fragmentOutputs, float fragCoordScale) {
     const auto* entry = findShape(context, shape);
     if (entry == nullptr) return nullptr;
     for (const auto& choice : entry->choices) {
-        if (!sameChoice(choice, input, layouts, shaders, attachmentLayout, fragmentOutputs)) continue;
+        if (!sameChoice(choice, input, layouts, shaders, attachmentLayout, fragmentOutputs, fragCoordScale)) continue;
         const auto hash = choice.hash;
         const auto& expected = choice.pipeline;
         return TouchCachedPipeline(context, hash, expected);
@@ -4852,7 +4881,7 @@ std::shared_ptr<Pipeline> shapePipeline(const Context& context, std::uint64_t sh
     return nullptr;
 }
 
-void rememberShape(const Context& context, std::uint64_t shape, std::span<const TargetBinding> targets, const std::shared_ptr<Pipeline>* pipeline, std::uint64_t hash, const VertexInputLayout& input, const PipelineSetLayouts& layouts, std::span<const CompiledShader> shaders, VkImageLayout attachmentLayout, std::uint32_t fragmentOutputs) {
+void rememberShape(const Context& context, std::uint64_t shape, std::span<const TargetBinding> targets, const std::shared_ptr<Pipeline>* pipeline, std::uint64_t hash, const VertexInputLayout& input, const PipelineSetLayouts& layouts, std::span<const CompiledShader> shaders, VkImageLayout attachmentLayout, std::uint32_t fragmentOutputs, float fragCoordScale) {
     if (shape == 0 || !ShapeMemoEnabled()) return;
     auto& entries = shapeMemo();
     if (entries.size() >= ShapeMemoEntries && !entries.contains(shape)) entries.clear();
@@ -4869,7 +4898,7 @@ void rememberShape(const Context& context, std::uint64_t shape, std::span<const 
     }
     if (pipeline == nullptr || hash == 0) return;
     auto& choices = entry.choices;
-    const auto kept = std::ranges::find_if(choices, [&](const ShapeChoice& choice) { return sameChoice(choice, input, layouts, shaders, attachmentLayout, fragmentOutputs); });
+    const auto kept = std::ranges::find_if(choices, [&](const ShapeChoice& choice) { return sameChoice(choice, input, layouts, shaders, attachmentLayout, fragmentOutputs, fragCoordScale); });
     if (kept != choices.end()) {
         kept->hash = hash;
         kept->pipeline = *pipeline;
@@ -4879,6 +4908,7 @@ void rememberShape(const Context& context, std::uint64_t shape, std::span<const 
     ShapeChoice choice;
     choice.attachmentLayout = attachmentLayout;
     choice.fragmentOutputs = fragmentOutputs;
+    choice.fragCoordScale = fragCoordScale;
     for (const auto& shader : shaders) {
         const auto identity = shader.program->Identity();
         if (identity.Empty()) return;
@@ -6141,6 +6171,17 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
         pipelineSource = &*overriddenState;
     }
     const State& pipelineState = *pipelineSource;
+    const auto host = hostTargets(context, state, targets, [](const TargetBinding& binding) { return binding.resident.get(); });
+    const float fragCoordScale = 1.0f / host.scale;
+    std::optional<State> scaledState;
+    const auto builtState = [&]() -> const State& {
+        if (host.scale >= 1.0f) return pipelineState;
+        if (!scaledState) {
+            scaledState = pipelineState;
+            scaledState->fragCoordScale = fragCoordScale;
+        }
+        return *scaledState;
+    };
     static const bool verifySetLayouts = std::getenv("APS5_VERIFY_SET_LAYOUTS") != nullptr;
     if (verifySetLayouts && context.descriptorCache != nullptr) {
         const auto described = DescribeSetLayouts(context, shaders);
@@ -6150,7 +6191,7 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
     const auto attachmentLayout = lean ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     auto& stencilReplay = prepared.stencilReplay;
     for (const auto reference : stencilReferences) {
-        auto selected = pipelineState;
+        auto selected = builtState();
         selected.stencilReplayReference = reference;
         selected.stencilFront.reference = reference;
         selected.stencilBack.reference = reference;
@@ -6166,22 +6207,22 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
         const bool memoized = !stencilAttachment && stencilReferences.empty() && std::none_of(targets.begin(), targets.end(), [](const TargetBinding& binding) { return binding.proxied || binding.multisampled; });
         const auto layouts = resources->SetLayouts();
         std::uint64_t storeHash = 0;
-        if (memoized) pipeline = shapePipeline(context, prepared.shape, inputs.VertexLayout(), layouts, shaders, attachmentLayout, inputs.fragmentOutputs);
+        if (memoized) pipeline = shapePipeline(context, prepared.shape, inputs.VertexLayout(), layouts, shaders, attachmentLayout, inputs.fragmentOutputs, fragCoordScale);
         if (pipeline != nullptr && VerifyShapeMemo()) {
-            Require(CachedPipeline(context, pipelineState, inputs.VertexLayout(), layouts, shaders, attachmentLayout) == pipeline, "APS5_VERIFY_SHAPE_MEMO: the shape memo's pipeline differs from the pipeline store's");
+            Require(CachedPipeline(context, builtState(), inputs.VertexLayout(), layouts, shaders, attachmentLayout) == pipeline, "APS5_VERIFY_SHAPE_MEMO: the shape memo's pipeline differs from the pipeline store's");
             noteShapeMemoVerified(true);
         }
         const bool repeated = pipeline != nullptr;
-        if (!repeated && DefersDrawPipelineBuild(context, pipelineState, shaders)) {
-            pipeline = ResidentPipelineOrDeferredBuild(context, pipelineState, inputs.VertexLayout(), layouts, shaders, attachmentLayout, &storeHash);
+        if (!repeated && DefersDrawPipelineBuild(context, builtState(), shaders)) {
+            pipeline = ResidentPipelineOrDeferredBuild(context, builtState(), inputs.VertexLayout(), layouts, shaders, attachmentLayout, &storeHash);
             if (pipeline == nullptr) {
                 report(" pipeline building in the background");
                 return skipDraw();
             }
         }
-        if (!repeated && pipeline == nullptr) pipeline = CachedPipeline(context, pipelineState, inputs.VertexLayout(), layouts, shaders, attachmentLayout, nullptr, &storeHash);
+        if (!repeated && pipeline == nullptr) pipeline = CachedPipeline(context, builtState(), inputs.VertexLayout(), layouts, shaders, attachmentLayout, nullptr, &storeHash);
         RecordGraphicsPipelineInputs(context, pipelineState, inputs.VertexLayout(), layouts, shaders, attachmentLayout, pipeline);
-        if (memoized) rememberShape(context, prepared.shape, targets, repeated ? nullptr : &pipeline, storeHash, inputs.VertexLayout(), layouts, shaders, attachmentLayout, inputs.fragmentOutputs);
+        if (memoized) rememberShape(context, prepared.shape, targets, repeated ? nullptr : &pipeline, storeHash, inputs.VertexLayout(), layouts, shaders, attachmentLayout, inputs.fragmentOutputs, fragCoordScale);
     }
     if (stencilAttachment) Require(!pipeline->SplitsFaces() && !pipeline->SplitsSecondChannel(), "stencil attachment export refuses pipeline face or channel splits");
     // Resident targets' views are stable while their storage image lives, so the framebuffer is
@@ -6209,7 +6250,7 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
     }
     auto& framebuffer = prepared.framebuffer;
     if (stencilAttachment) framebufferOwners.push_back(nullptr);
-    framebuffer = pipeline->AcquireFramebuffer(targetViews, framebufferOwners, state.renderExtent, state.renderLayers);
+    framebuffer = pipeline->AcquireFramebuffer(targetViews, framebufferOwners, host.extent, state.renderLayers, host.scale);
     auto& reordered = prepared.reordered;
     auto& reorderPass = prepared.reorderPass;
     if (pipeline->ReordersSamples()) {
@@ -6522,8 +6563,8 @@ void recordDrawWork(const Context& context, const State& state, const Pm4::DrawP
     RecordSampleOrder(context, recording, reorderPass, reordered, true, reorderKept);
     if (stencilTarget) stencilTarget->Load(context, commands);
     const auto savedDepth = prepared.maskedDepth ? RecordMaskedDepthSave(context, recording, prepared.maskedDepth->target, prepared.maskedDepth->extent) : nullptr;
-    APS5_LOG_OUT_DEBUG("Beginning pipeline renderExtent=%ux%u", state.renderExtent.width, state.renderExtent.height);
-    pipeline->Begin(recording, *framebuffer, state.renderExtent, stencilAttachment ? pipelineState : state, masked.has_value() ? &*masked : nullptr, false, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, prepared.samplesDepth);
+    APS5_LOG_OUT_DEBUG("Beginning pipeline renderExtent=%ux%u", framebuffer->Extent().width, framebuffer->Extent().height);
+    pipeline->Begin(recording, *framebuffer, framebuffer->Extent(), stencilAttachment ? pipelineState : state, masked.has_value() ? &*masked : nullptr, false, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, prepared.samplesDepth);
     APS5_LOG_CHARS_OUT_DEBUG("Pipeline Begin OK");
     const auto drawUse = recorded ? resources->BeginDrawUse(*recorder, true) : nullptr;
     resources->BindDrawUse(commands, pipeline->Layout(), drawUse.get());
@@ -6542,7 +6583,7 @@ void recordDrawWork(const Context& context, const State& state, const Pm4::DrawP
         if (recorded) for (const auto& [reference, selectedPipeline] : stencilReplay) recorder->Keep(selectedPipeline);
     }
     if (pipeline->SplitsFaces()) {
-        pipeline->ContinueBackFaces(recording, state, masked.has_value() ? &*masked : nullptr);
+        pipeline->ContinueBackFaces(recording, state, masked.has_value() ? &*masked : nullptr, &*framebuffer);
         recordDrawCommands(context, commands, state, draw, inputs, args != nullptr ? &indirect : nullptr, argumentBuffer, argumentOffset, prepared.trace, subdraw, notes);
     }
     if (pipeline->SplitsSecondChannel()) {
@@ -6849,11 +6890,13 @@ DrawResult Draw(const Context& context, const State& state, const Pm4::DrawParam
                         prepared.masked->colors = window.colors;
                         prepared.masked->color = window.color;
                     }
-                    const auto& pipelineState = prepared.masked.has_value() ? *prepared.masked : window;
+                    const auto host = hostTargets(context, window, prepared.targets, [](const TargetBinding& binding) { return binding.resident.get(); });
+                    auto pipelineState = prepared.masked.has_value() ? *prepared.masked : window;
+                    pipelineState.fragCoordScale = 1.0f / host.scale;
                     const auto layouts = prepared.resolved.resources->SetLayouts();
                     prepared.pipeline = CachedPipeline(context, pipelineState, prepared.inputs.VertexLayout(), layouts, shaders, VK_IMAGE_LAYOUT_GENERAL);
                     RecordGraphicsPipelineInputs(context, pipelineState, prepared.inputs.VertexLayout(), layouts, shaders, VK_IMAGE_LAYOUT_GENERAL, prepared.pipeline);
-                    prepared.framebuffer = prepared.pipeline->AcquireFramebuffer(prepared.targetViews, prepared.framebufferOwners, window.renderExtent, window.renderLayers);
+                    prepared.framebuffer = prepared.pipeline->AcquireFramebuffer(prepared.targetViews, prepared.framebufferOwners, host.extent, window.renderLayers, host.scale);
                     recordDrawWork(context, window, draw, shaders, prepared);
                     base += window.renderLayers;
                 }
@@ -7236,7 +7279,8 @@ DrawRecipeOutcome DrawWithRecipe(const Context& context, const State& state, con
     if (framebuffer == nullptr || (recipe.hasDepth && framebuffer->DepthReleases() != DepthSurfacesReleased())) {
         const auto stored = targets.Span();
         const auto framebufferOwners = multisampled ? multisampleOwners : std::vector<std::shared_ptr<void>>(stored.begin(), stored.end());
-        framebuffer = pipeline->AcquireFramebuffer(recipe.targetViews, framebufferOwners, state.renderExtent, state.renderLayers);
+        const auto host = hostTargets(context, state, stored, [](const auto& target) { return target.get(); });
+        framebuffer = pipeline->AcquireFramebuffer(recipe.targetViews, framebufferOwners, host.extent, state.renderLayers, host.scale);
     }
     timer.phase(PhasePipeline);
     const auto recordStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};

@@ -9,6 +9,7 @@
 #include "prx/libSceAgcDriver/Execution/include/FrameDumpIo.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineSpecialization.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/RenderScale.hpp"
 #include "PipelineSpecialization.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/VertexInput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/CaptureTrace.hpp"
@@ -5608,6 +5609,11 @@ bool RefreshPresented(Graphics::StorageTexture& resident, const DisplayBuffer& b
     return true;
 }
 
+VkExtent2D hostVisibleExtent(const Graphics::StorageTexture* resident, std::uint32_t width, std::uint32_t height) {
+    if (resident == nullptr || !resident->IsScaled()) return {width, height};
+    return Graphics::ScaledVisibleExtent({width, height}, resident->HostExtent(), Graphics::RenderScale());
+}
+
 struct PlaneSource {
     std::shared_ptr<Graphics::StorageTexture> resident;
     std::uint32_t layer = 0;
@@ -6052,7 +6058,8 @@ bool VulkanDevice::present(std::uint32_t width, std::uint32_t height, bool opaqu
         planeBarrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
         pipelineBarrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &planeBarrier);
         Graphics::Recorder::CountBarriers(CommandClass::PresentBlit);
-        state->planePass->Bind(planeSlot, planeSource.resident->Image(), plane->width, plane->height, plane->pixelFormat, whiteNits, planeSource.layer);
+        const auto planeExtent = hostVisibleExtent(planeSource.resident.get(), plane->width, plane->height);
+        state->planePass->Bind(planeSlot, planeSource.resident->Image(), planeExtent.width, planeExtent.height, plane->pixelFormat, whiteNits, planeSource.layer, {plane->width, plane->height});
     };
     const auto blendPlaneInto = [&](VkImage image, VkFormat format, VkExtent2D extent) {
         if (plane == nullptr) return;
@@ -6073,7 +6080,8 @@ bool VulkanDevice::present(std::uint32_t width, std::uint32_t height, bool opaqu
     } else {
         APS5_LOG_OUT_DEBUG("Recording swapchain scaled blit width=%u height=%u bytes=%zu buffer=%p image=%p", width, height, pixels.size(), reinterpret_cast<void*>(state->uploadBuffer), reinterpret_cast<void*>(barrier.image));
         require(scaler != nullptr && state->presentation != nullptr, "presentation scaler is unavailable");
-        if (shared) scaler->EnsureSourceImage(width, height);
+        const auto [sourceWidth, sourceHeight] = hostVisibleExtent(resident.get(), width, height);
+        if (shared) scaler->EnsureSourceImage(sourceWidth, sourceHeight);
         const auto slotIndex = static_cast<std::size_t>(&slot - state->presentSlots.data());
         VkImageMemoryBarrier residentBarrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
         const VkPipelineStageFlags residentStage = drawn ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT : VK_PIPELINE_STAGE_TRANSFER_BIT;
@@ -6090,7 +6098,7 @@ bool VulkanDevice::present(std::uint32_t width, std::uint32_t height, bool opaqu
             pipelineBarrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, residentStage, 0, 0, nullptr, 0, nullptr, 1, &residentBarrier);
             Graphics::Recorder::CountBarriers(CommandClass::PresentBlit);
             if (residentConvert && !drawn) {
-                state->colorTransfer->DetileImage(commands, resident->Image(), VK_IMAGE_LAYOUT_GENERAL, width, height, Graphics::ColorTileMode::RenderTarget, DisplayRedLow(display->pixelFormat), DisplayTenBit(display->pixelFormat), DisplayHalfFloat(display->pixelFormat), residentLayer);
+                state->colorTransfer->DetileImage(commands, resident->Image(), VK_IMAGE_LAYOUT_GENERAL, sourceWidth, sourceHeight, Graphics::ColorTileMode::RenderTarget, DisplayRedLow(display->pixelFormat), DisplayTenBit(display->pixelFormat), DisplayHalfFloat(display->pixelFormat), residentLayer);
                 scaler->RecordUpload(commands, state->colorTransfer->LinearBuffer());
             }
         } else {
@@ -6107,27 +6115,29 @@ bool VulkanDevice::present(std::uint32_t width, std::uint32_t height, bool opaqu
             const auto stageExtent = PresentationUpscaler::StageExtent(width, height, state->extent);
             const auto stage = state->upscaler->Stage(slotIndex, state->surfaceFormat, stageExtent);
             if (drawn) {
-                state->presentation->Bind(slotIndex, resident->Image(), width, height, display->pixelFormat, whiteNits, residentLayer);
+                state->presentation->Bind(slotIndex, resident->Image(), sourceWidth, sourceHeight, display->pixelFormat, whiteNits, residentLayer, {width, height});
                 state->presentation->RecordStage(commands, slotIndex, stage, state->surfaceFormat, state->surfaceColorSpace, stageExtent, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
             } else {
                 const AspectFitRect whole{0, 0, stageExtent.width, stageExtent.height};
                 state->upscaler->RecordStageTransferDestination(commands, slotIndex);
-                if (direct) PresentationScaler::RecordStretchFrom(graphicsContext(), commands, resident->Image(), VK_IMAGE_LAYOUT_GENERAL, width, height, residentFilter, stage, whole, residentLayer);
+                if (direct) PresentationScaler::RecordStretchFrom(graphicsContext(), commands, resident->Image(), VK_IMAGE_LAYOUT_GENERAL, sourceWidth, sourceHeight, residentFilter, stage, whole, residentLayer);
                 else scaler->RecordStretch(commands, stage, whole);
                 state->upscaler->RecordStageWritten(commands, slotIndex, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
             }
             state->upscaler->RecordPresent(commands, slotIndex, width, height, barrier.image, state->extent, drawsOver ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
         } else if (drawn) {
-            state->presentation->Bind(slotIndex, resident->Image(), width, height, display->pixelFormat, whiteNits, residentLayer);
+            state->presentation->Bind(slotIndex, resident->Image(), sourceWidth, sourceHeight, display->pixelFormat, whiteNits, residentLayer, {width, height});
             state->presentation->RecordPresent(commands, slotIndex, barrier.image, state->surfaceFormat, state->surfaceColorSpace, state->extent, drawsOver ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
         } else {
             scaler->RecordLetterbox(commands, width, height, barrier.image, state->extent.width, state->extent.height);
-            if (direct) PresentationScaler::RecordBlitFrom(graphicsContext(), commands, resident->Image(), VK_IMAGE_LAYOUT_GENERAL, width, height, residentFilter, barrier.image, state->extent.width, state->extent.height, residentLayer);
-            else scaler->RecordBlit(commands, barrier.image, state->extent.width, state->extent.height);
+            const auto rect = ComputePresentationRect_nid_postfix(width, height, state->extent.width, state->extent.height);
+            if (direct) PresentationScaler::RecordStretchFrom(graphicsContext(), commands, resident->Image(), VK_IMAGE_LAYOUT_GENERAL, sourceWidth, sourceHeight, residentFilter, barrier.image, rect, residentLayer);
+            else scaler->RecordStretch(commands, barrier.image, rect);
         }
         if (dumpFrame) {
             const auto scale = state->nextDumpScreenshot ? 1 : DumpScale();
-            if (drawn || direct) {
+            const bool resampled = sourceWidth != width || sourceHeight != height;
+            if (drawn || direct || resampled) {
                 const auto extent = PresentationPass::DumpExtent(width, height, scale);
                 slot.dumpWidth = extent.width;
                 slot.dumpHeight = extent.height;
@@ -6143,10 +6153,11 @@ bool VulkanDevice::present(std::uint32_t width, std::uint32_t height, bool opaqu
                 state->presentation->RecordDumpImage(commands, slotIndex, scale, dumpFormat);
                 blendPlaneInto(state->presentation->DumpImage(slotIndex), dumpFormat, state->presentation->DumpImageExtent(slotIndex));
                 state->presentation->RecordDumpReadback(commands, slotIndex, slot.dumpBuffer->Handle());
-            } else if (direct) {
+            } else if (direct || resampled) {
                 if (!slot.dumpScaler) slot.dumpScaler = std::make_unique<PresentationScaler>(graphicsContext(), VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_UNORM);
                 slot.dumpScaler->EnsureSourceImage(slot.dumpWidth, slot.dumpHeight);
-                slot.dumpScaler->RecordBlitInto(commands, resident->Image(), VK_IMAGE_LAYOUT_GENERAL, VK_FILTER_NEAREST, width, height, residentLayer);
+                if (direct) slot.dumpScaler->RecordBlitInto(commands, resident->Image(), VK_IMAGE_LAYOUT_GENERAL, VK_FILTER_NEAREST, sourceWidth, sourceHeight, residentLayer);
+                else slot.dumpScaler->RecordBlitInto(commands, scaler->SourceImage(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_FILTER_NEAREST, sourceWidth, sourceHeight);
                 blendPlaneInto(slot.dumpScaler->SourceImage(), VK_FORMAT_B8G8R8A8_UNORM, {slot.dumpWidth, slot.dumpHeight});
                 slot.dumpScaler->RecordReadback(commands, slot.dumpBuffer->Handle());
             } else {
@@ -6549,6 +6560,7 @@ ShaderRecompiler::SpirvTarget VulkanDevice::Target() const {
     target.fmaFloat32 = state->fmaFloat32;
     target.shaderImageMinLod = state->shaderImageMinLod;
     target.barycentricBuiltinsReadFragCoord = state->barycentricBuiltinsReadFragCoord;
+    target.renderScaled = Graphics::RenderScaleEnabled();
     if (state->barycentricBuiltinsWrong) {
         target.fragmentShaderBarycentricEnabled = false;
         target.fragmentBarycentricBuiltins = false;
