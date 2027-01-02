@@ -18,6 +18,7 @@ class BundleBackForwardList;
 class BundleBackForwardListItem;
 class BundlePageGroup;
 class BundlePage;
+class SecurityOrigin;
 
 std::optional<std::u16string> DecodeUtf8(const char* text, std::size_t length);
 std::optional<std::u16string> DecodeUtf8(const char* text);
@@ -212,6 +213,9 @@ public:
 
 class BundleFrame final : public ObjectOf<ObjectType::BundleFrame> {
 public:
+    ~BundleFrame() override;
+    void Detach();
+
     RectValue contentBounds{{0.0, 0.0}, {0.0, 0.0}};
     RectValue visibleContentBounds{{0.0, 0.0}, {0.0, 0.0}};
     RectValue visibleContentBoundsExcludingScrollbars{{0.0, 0.0}, {0.0, 0.0}};
@@ -235,6 +239,15 @@ public:
     Retained<String> suggestedFilenameForResource;
     bool hasDocumentBackgroundColor = false;
     double documentBackgroundColor[4] = {0.0, 0.0, 0.0, 0.0};
+    std::u16string name;
+    std::uint32_t loadState = 2;
+    std::uint32_t pendingUnloadCount = 0;
+    Retained<URL> url;
+    Retained<URL> provisionalURL;
+    Retained<SecurityOrigin> securityOrigin;
+    std::vector<Retained<BundleFrame>> childFrames;
+    BundleFrame* parentFrame = nullptr;
+    BundlePage* page = nullptr;
 };
 
 class BundleDOMWindowExtension final : public ObjectOf<ObjectType::BundleDOMWindowExtension> {
