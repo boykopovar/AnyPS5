@@ -1,6 +1,7 @@
 #include <codegen/x86/RedZoneFramer.hpp>
 #include <codegen/CodegenException.hpp>
 #include <codegen/IInstructionScanner.hpp>
+#include <codegen/x86/Amd64OnlySubstitutionTable.hpp>
 #include <codegen/x86/X64InstructionDecoder.hpp>
 #include <algorithm>
 #include <cstdio>
@@ -557,6 +558,12 @@ std::optional<RegisterMove> quadRegisterMove(const std::uint8_t* code, const Ins
     return info.Opcode == 0x89 ? RegisterMove{rm, reg} : RegisterMove{reg, rm};
 }
 
+bool isPadding(const Insn& insn) {
+    const auto& info = insn.Info;
+    if (info.IsTwoByteOpcode) return info.Opcode == 0x1f || info.Opcode == 0x0b;
+    return info.Opcode == 0xcc || (info.Opcode == 0x90 && (info.RexPrefix & 1) == 0);
+}
+
 bool switchDispatch(const std::vector<std::uint8_t>& seg, const std::vector<Insn>& body, const std::size_t k) {
     const auto& jump = body[k].Info;
     if (jump.IsTwoByteOpcode || jump.Opcode != 0xff || !jump.HasModRm || ((jump.ModRmByte >> 3) & 7) != 4) return false;
@@ -769,6 +776,11 @@ std::optional<TrampolineSite> relocateLeaf(
                 return std::nullopt;
             }
             indirectExits.insert(k);
+        }
+        for (std::size_t k = 0; !indirectExits.empty() && k < body.size(); ++k) {
+            if (depthAt[k] || isPadding(body[k])) continue;
+            refusal = "switch dispatch, whose cases would run in the original code unframed";
+            return std::nullopt;
         }
         if (rspFromRegister && !poppedSlots.empty()) {
             refusal = "rsp set from a register below a pushed register";
@@ -1374,15 +1386,18 @@ void frameSegment(
         const auto table = std::upper_bound(dataRanges.begin(), dataRanges.end(), begin, byEnd);
         return table == dataRanges.end() || table->Begin >= end ? end : static_cast<std::size_t>(std::max<std::uint64_t>(table->Begin, begin));
     };
-    std::vector<std::pair<std::size_t, std::size_t>> taken;
+    std::vector<bool> taken(segSize);
+    const auto take = [&](const std::size_t begin, const std::size_t length) {
+        std::fill_n(taken.begin() + static_cast<std::ptrdiff_t>(begin), std::min(length, segSize - begin), true);
+    };
     for (const auto& site : existing) {
         if (site.Address < ph.MappedAddress || site.Address - ph.MappedAddress >= segSize) continue;
-        const auto at = static_cast<std::size_t>(site.Address - ph.MappedAddress);
-        taken.emplace_back(at, at + site.Length);
+        take(static_cast<std::size_t>(site.Address - ph.MappedAddress), site.Length);
     }
+    for (const auto& [begin, end] : reserved) take(begin, end - begin);
     const auto overlapsExisting = [&](const std::size_t begin, const std::size_t end) {
-        const auto overlaps = [&](const auto& range) { return begin < range.second && range.first < end; };
-        return std::any_of(taken.begin(), taken.end(), overlaps) || std::any_of(reserved.begin(), reserved.end(), overlaps);
+        const auto last = taken.begin() + static_cast<std::ptrdiff_t>(end);
+        return std::find(taken.begin() + static_cast<std::ptrdiff_t>(begin), last, true) != last;
     };
     const auto targetInside = [&](const std::size_t begin, const std::size_t end) {
         const auto hit = targets.upper_bound(begin);
@@ -1417,7 +1432,7 @@ void frameSegment(
         site.ReturnBranchOffset = code.size();
         code.insert(code.end(), std::begin(kJumpBack), std::end(kJumpBack));
         site.Body = std::move(code);
-        taken.emplace_back(begin, end);
+        take(begin, end - begin);
         sites.push_back(std::move(site));
     };
     for (const auto& function : functions) {
@@ -1454,6 +1469,18 @@ void frameSegment(
         std::int64_t allocation = 0;
         if (!rbpPrologue && p < body.size())
             if (const auto adjustment = rspAdjustment(at(p), body[p]); adjustment && *adjustment < 0) { allocation = -*adjustment; ++p; }
+        std::optional<std::int64_t> frameBytes;
+        if (rbpPrologue) frameBytes = 8 * static_cast<std::int64_t>(pushed.size());
+        for (std::size_t k = 0; !rbpPrologue && k < body.size(); ++k) {
+            const auto move = quadRegisterMove(at(k), body[k]);
+            if (!move || move->Destination != kRegRbp || move->Source != kRegRsp) continue;
+            std::int64_t bytes = 0;
+            auto next = k + 1;
+            for (; next < body.size() && pushedRegister(at(next), body[next]); ++next) bytes += 8;
+            if (next < body.size())
+                if (const auto adjustment = rspAdjustment(at(next), body[next]); adjustment && *adjustment < 0) bytes -= *adjustment;
+            frameBytes = std::min(frameBytes.value_or(bytes), bytes);
+        }
         std::vector<std::uint8_t> expected(pushed.begin(), pushed.end());
         if (rbpPrologue) expected.insert(expected.begin(), kRegRbp);
         const auto popsBefore = [&](const std::size_t k) -> std::optional<std::size_t> {
@@ -1497,7 +1524,7 @@ void frameSegment(
                 if (flow == ControlFlowKind::Call || flow == ControlFlowKind::IndirectCall) { leaf = false; break; }
                 if (frees.contains(k)) continue;
                 const auto use = memoryUse(code, insn);
-                if (use.RbpBased && rbpPrologue && use.RbpDisp < -static_cast<std::int64_t>(8 * pushed.size())) redZone = true;
+                if (use.RbpBased && frameBytes && use.RbpDisp < -*frameBytes) redZone = true;
                 if (use.RspBased && use.RspDisp < 0) redZone = true;
                 if (reason != nullptr) continue;
                 if (code[insn.Info.OpcodeOffset] == 0xc9 || code[insn.Info.OpcodeOffset] == 0xc8) { reason = "leave or enter"; continue; }
@@ -1695,7 +1722,7 @@ void frameSegment(
                 addSite(exit.Begin, exit.End, std::move(code), std::move(relocations));
             }
             for (auto& stub : stubs) addSite(stub.Begin, stub.End, std::move(stub.Body), std::move(stub.Relocations));
-            for (auto& [k, move] : moves) displacements.push_back({ph.Offset + move.first, std::move(move.second)});
+            for (auto& [k, move] : moves) displacements.push_back({ph.Offset + move.first, ph.MappedAddress + move.first, std::move(move.second)});
             ++report.Framed;
             if (callMode) ++report.FramedByCall;
             if (!rbpPrologue) ++report.FramedWithoutFramePointer;
@@ -2370,7 +2397,7 @@ void frameSegment(
             };
             if (!tables)
                 for (const auto& [from, to] : deadNops)
-                    if (from >= start && to <= fdeEnd && !targets.contains(from) && !cases.contains(from) && !targetInside(from, to) && !caseInside(from, to) && entries.lower_bound(from) == entries.lower_bound(to)) spare.emplace_back(from, to);
+                    if (from >= start && to <= fdeEnd && startsInstruction(from) && !targets.contains(from) && !cases.contains(from) && !targetInside(from, to) && !caseInside(from, to) && entries.lower_bound(from) == entries.lower_bound(to)) spare.emplace_back(from, to);
             spare.insert(spare.end(), padding.begin(), padding.end());
             std::size_t stores = 0;
             const auto reached = [&](const std::size_t offset) { return targets.contains(offset) || cases.contains(offset); };
@@ -2416,7 +2443,7 @@ void frameSegment(
                         const auto j = g.First - 1;
                         const auto& prior = body[j];
                         const bool branch = prior.Info.FlowKind == ControlFlowKind::ConditionalBranch && terminal(j);
-                        if (prior.Offset + prior.Length != g.Begin || reached(g.Begin) || !(plain(j) || branch) || overlapsExisting(prior.Offset, g.Begin)) break;
+                        if (prior.Offset + prior.Length != g.Begin || reached(g.Begin) || !(plain(j) || branch) || !free(prior.Offset, g.Begin)) break;
                         if (!guards.empty() && prior.Offset < guards.back().End) break;
                         g.Begin = prior.Offset;
                         g.First = j;
@@ -2432,7 +2459,7 @@ void frameSegment(
                         for (const auto& [begin, end] : spare) {
                             if (end < low + kJumpBytes || begin > from + 127) continue;
                             for (auto candidate = std::max(begin, low); candidate + kJumpBytes <= end && candidate <= from + 127 && !slot; ++candidate)
-                                if (!overlapsExisting(candidate, candidate + kJumpBytes) && !targets.contains(candidate) && !targetInside(candidate, candidate + kJumpBytes) && !caseInside(candidate, candidate + kJumpBytes) && entries.lower_bound(candidate) == entries.lower_bound(candidate + kJumpBytes) && std::none_of(claimed.begin(), claimed.end(), [&](const auto& range) { return candidate < range.second && range.first < candidate + kJumpBytes; }))
+                                if (free(candidate, candidate + kJumpBytes) && !targets.contains(candidate) && !targetInside(candidate, candidate + kJumpBytes) && !caseInside(candidate, candidate + kJumpBytes) && entries.lower_bound(candidate) == entries.lower_bound(candidate + kJumpBytes))
                                     slot = candidate;
                             if (slot) break;
                         }
@@ -2507,9 +2534,9 @@ void frameSegment(
                     continue;
                 }
                 addSite(*g.Island, *g.Island + kJumpBytes, std::move(stub.first), std::move(stub.second));
-                if (g.Moved) taken.emplace_back(body[g.Moved->first].Offset, body[g.Moved->second - 1].Offset + body[g.Moved->second - 1].Length);
-                taken.emplace_back(g.Begin, g.End);
-                displacements.push_back({ph.Offset + g.Begin, {0xeb, static_cast<std::uint8_t>(static_cast<std::int8_t>(static_cast<std::int64_t>(*g.Island) - static_cast<std::int64_t>(g.Begin + 2)))}});
+                if (g.Moved) take(body[g.Moved->first].Offset, body[g.Moved->second - 1].Offset + body[g.Moved->second - 1].Length - body[g.Moved->first].Offset);
+                take(g.Begin, g.End - g.Begin);
+                displacements.push_back({ph.Offset + g.Begin, ph.MappedAddress + g.Begin, {0xeb, static_cast<std::uint8_t>(static_cast<std::int8_t>(static_cast<std::int64_t>(*g.Island) - static_cast<std::int64_t>(g.Begin + 2)))}});
                 ++report.IslandStubs;
             }
             for (auto& [begin, block] : moved) {
@@ -2571,7 +2598,7 @@ void frameSegment(
         std::size_t operands = 0;
         if (refusal == nullptr) {
             if (auto site = relocateLeaf(seg, ph, start, body, targets, overlapsExisting, refusal, operands)) {
-                taken.emplace_back(start, site->Length + start);
+                take(start, site->Length);
                 sites.push_back(std::move(*site));
                 ++report.Relocated;
                 report.RelocatedOperands += operands;
@@ -2637,6 +2664,9 @@ bool StubKeepsRedZone(const TrampolineSite& site) {
 void LowerRspAroundStub(TrampolineSite& site) {
     const auto lower = lowerRsp(kRedZoneBytes);
     const auto raise = raiseRsp(kRedZoneBytes);
+    const auto added = lower.size() + raise.size();
+    const auto constants = site.ReturnBranchOffset + kJumpBytes;
+    const std::size_t padding = site.Body.size() > constants ? (Amd64OnlySubstitutionTable::kStubAlignment - added % Amd64OnlySubstitutionTable::kStubAlignment) % Amd64OnlySubstitutionTable::kStubAlignment : 0;
     auto original = site.Body;
     visitStub(site, [&](const Insn& insn) {
         const auto target = internalRipTarget(site, insn);
@@ -2644,7 +2674,7 @@ void LowerRspAroundStub(TrampolineSite& site) {
             const auto field = insn.Offset + insn.Info.RipRelativeDispOffset;
             std::int32_t displacement = 0;
             std::memcpy(&displacement, original.data() + field, sizeof(displacement));
-            displacement += static_cast<std::int32_t>(raise.size());
+            displacement += static_cast<std::int32_t>(raise.size() + padding);
             std::memcpy(original.data() + field, &displacement, sizeof(displacement));
         }
         return true;
@@ -2653,9 +2683,11 @@ void LowerRspAroundStub(TrampolineSite& site) {
     std::vector<std::uint8_t> body(lower.begin(), lower.end());
     body.insert(body.end(), site.Body.begin(), site.Body.begin() + static_cast<std::ptrdiff_t>(site.ReturnBranchOffset));
     body.insert(body.end(), raise.begin(), raise.end());
-    body.insert(body.end(), site.Body.begin() + static_cast<std::ptrdiff_t>(site.ReturnBranchOffset), site.Body.end());
+    body.insert(body.end(), site.Body.begin() + static_cast<std::ptrdiff_t>(site.ReturnBranchOffset), site.Body.begin() + static_cast<std::ptrdiff_t>(constants));
+    body.insert(body.end(), padding, Amd64OnlySubstitutionTable::kTrapFill);
+    body.insert(body.end(), site.Body.begin() + static_cast<std::ptrdiff_t>(constants), site.Body.end());
     shiftRelocations(site.Relocations, lower.size());
-    site.ReturnBranchOffset += lower.size() + raise.size();
+    site.ReturnBranchOffset += added;
     site.Body = std::move(body);
 }
 

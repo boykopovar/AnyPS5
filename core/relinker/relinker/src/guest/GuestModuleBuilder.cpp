@@ -836,8 +836,8 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
         image.Dynamic.TailEntries = std::move(referencedTail.Continuations);
         if (redZoneCoverage != nullptr && windows) {
             const auto intelSites = image.Trampolines.size();
-            const auto displacements = FrameImageRedZone(image.Bytes, image.Headers, dataTables, image.Trampolines, *redZoneCoverage, [&](std::string_view text) { progress.Message(text); }, Io::Utf8Path(Io::LexicallyRelative(image.SourcePath, root)));
-            if (!image.PatchedRanges.empty()) GamePatch::CheckOverlaps(Io::Utf8Path(image.SourcePath), image.PatchedRanges, {.RedZoneSites = std::span<const Codegen::TrampolineSite>(image.Trampolines).subspan(intelSites), .RedZoneDisplacements = displacements});
+            FrameImageRedZone(image.Bytes, image.Headers, dataTables, image.Trampolines, *redZoneCoverage, [&](std::string_view text) { progress.Message(text); }, Io::Utf8Path(Io::LexicallyRelative(image.SourcePath, root)));
+            if (!image.PatchedRanges.empty()) GamePatch::CheckOverlaps(Io::Utf8Path(image.SourcePath), image.PatchedRanges, {.RedZoneSites = std::span<const Codegen::TrampolineSite>(image.Trampolines).subspan(intelSites)});
         }
         const auto relativeDirectory = appDirectory(image);
         const auto destination = outputDirectory / Io::NativePath(relativeDirectory).make_preferred();

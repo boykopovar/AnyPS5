@@ -1,13 +1,9 @@
 add_test_executable(agc_shader_memory_tests EXCLUDE_FROM_ALL
         tests/ShaderMemory.cpp
         Execution/src/ShaderMemory.cpp
-        Execution/src/GuestMemory.cpp
-        Execution/src/ProfileOutput.cpp
-        Graphics/src/RuntimeSwitches.cpp
-        Execution/src/PerformanceTraceThread.cpp
+        $<TARGET_OBJECTS:agc_guest_memory_test_objects>
         Graphics/src/GuestTextureResource.cpp
         Graphics/src/TextureTiling.cpp
-        Graphics/src/RuntimeSwitches.cpp
         Graphics/src/TextureFormat.cpp
 )
 target_include_directories(agc_shader_memory_tests PRIVATE ${LIBS_INCLUDE_DIR} ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR})
@@ -52,6 +48,7 @@ if(BUILD_TESTING)
         ENVIRONMENT "APS5_TRACE_TABLE_REPEATS=0;APS5_TRACE_SUMMARY_EVERY=1"
         FAIL_REGULAR_EXPRESSION "\\[table-repeats\\]")
     add_test(NAME agc_shader_bindless COMMAND agc_shader_memory_tests --bindless)
+    add_test(NAME agc_shader_lane_table_offset_carry COMMAND agc_shader_memory_tests --lane-table-offset-carry)
     add_test(NAME agc_shader_bindless_lazy COMMAND agc_shader_memory_tests --bindless-lazy)
     add_test(NAME agc_shader_bindless_tables_resolved COMMAND agc_shader_memory_tests --bindless)
     add_test(NAME agc_shader_bindless_tables_verified COMMAND agc_shader_memory_tests --bindless)
@@ -71,6 +68,7 @@ if(BUILD_TESTING)
     set_tests_properties(agc_shader_bindless_lazy PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_BINDLESS_LAZY=1" ENVIRONMENT_MODIFICATION "APS5_RESOLVE_UNBOUND_IMAGE_TABLES=unset:;APS5_NO_BINDLESS_UNREAD_TABLES=unset:;APS5_NO_TABLE_SNAPSHOT_REUSE=unset:;APS5_IMAGE_TABLE_STRICT=unset:;APS5_IMAGE_TABLE_KEY_SCAN=unset:" WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" TIMEOUT 30)
     set_tests_properties(agc_shader_bindless_tables_resolved PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_RESOLVE_UNBOUND_IMAGE_TABLES=1" WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" TIMEOUT 30)
     set_tests_properties(agc_shader_bindless_tables_verified PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_VERIFY_TABLE_RESOLUTION_REUSE=1" ENVIRONMENT_MODIFICATION "APS5_RESOLVE_UNBOUND_IMAGE_TABLES=unset:" WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" TIMEOUT 30)
+    set_tests_properties(agc_shader_lane_table_offset_carry PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1" WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" TIMEOUT 30)
     add_test(NAME agc_shader_selected_records_image_limit COMMAND agc_shader_memory_tests --selected-records-image-limit)
     add_test(NAME agc_shader_selected_records_pair_limit COMMAND agc_shader_memory_tests --selected-records-pair-limit)
     add_test(NAME agc_shader_selected_records_direct_image_limit COMMAND agc_shader_memory_tests --selected-records-direct-image-limit)
@@ -103,9 +101,10 @@ if(BUILD_TESTING)
         set_tests_properties(agc_shader_outlined_regions PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
     add_test(NAME agc_shader_descriptor_phis COMMAND agc_shader_memory_tests --descriptor-phis)
-    set_tests_properties(agc_shader_descriptor_phis PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_VERIFY_SRT_TAPE=1;APS5_VERIFY_SRT_COMPACT=1" WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" TIMEOUT 30)
+    add_test(NAME agc_shader_descriptor_first_lane COMMAND agc_shader_memory_tests --descriptor-first-lane)
+    set_tests_properties(agc_shader_descriptor_phis agc_shader_descriptor_first_lane PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_VERIFY_SRT_TAPE=1;APS5_VERIFY_SRT_COMPACT=1" WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" TIMEOUT 30)
     if(WIN32)
-        set_tests_properties(agc_shader_descriptor_phis PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+        set_tests_properties(agc_shader_descriptor_phis agc_shader_descriptor_first_lane PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
     add_test(NAME agc_shader_registered_view_churn COMMAND agc_shader_memory_tests --registered-view-churn)
     set_tests_properties(agc_shader_registered_view_churn PROPERTIES TIMEOUT 60)

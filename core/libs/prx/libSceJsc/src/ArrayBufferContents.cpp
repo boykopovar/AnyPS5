@@ -82,56 +82,97 @@ void Deref(SharedArrayBufferContents* shared) {
     free_nid_postfix(shared);
 }
 
-ArrayBufferContents& Checked(ArrayBufferContents* self, const char* function) {
+ArrayBufferContents* Checked(ArrayBufferContents* self, const char* function) {
     if (!self) throw std::invalid_argument(std::string(function) + " requires an ArrayBufferContents");
-    return *self;
+    return self;
+}
+
+ArrayBufferContents LoadContents(const ArrayBufferContents* self, const char* function) {
+    ArrayBufferContents local{};
+    const int savedErrno = errno;
+    const bool ok = GuestCopyIn_nid_no_patch(&local, self, sizeof(local));
+    errno = savedErrno;
+    if (!ok) GuestFault_nid_no_patch(function);
+    return local;
+}
+
+void StoreContents(ArrayBufferContents* self, const ArrayBufferContents& local, const char* function) {
+    const int savedErrno = errno;
+    const bool ok = GuestCopyOut_nid_no_patch(self, &local, sizeof(local));
+    errno = savedErrno;
+    if (!ok) GuestFault_nid_no_patch(function);
 }
 
 void Destroy(ArrayBufferContents& self) {
     if (SharedTask* destructor = LoadPacked<SharedTask>(self.destructor)) destructor->vptr->run(destructor, self.data);
 }
 
-void Reset(ArrayBufferContents& self) {
-    self.data = nullptr;
-    Deref(ExchangePacked<SharedTask>(self.destructor, nullptr));
-    Deref(ExchangePacked<SharedArrayBufferContents>(self.shared, nullptr));
-    self.sizeInBytes = 0;
+void Clear(ArrayBufferContents* self, const char* function) {
+    ArrayBufferContents local = LoadContents(self, function);
+    Destroy(local);
+    local = LoadContents(self, function);
+    local.data = nullptr;
+    SharedTask* destructor = ExchangePacked<SharedTask>(local.destructor, nullptr);
+    SharedArrayBufferContents* shared = ExchangePacked<SharedArrayBufferContents>(local.shared, nullptr);
+    local.sizeInBytes = 0;
+    StoreContents(self, local, function);
+    Deref(destructor);
+    Deref(shared);
 }
 
-void Clear(ArrayBufferContents& self) {
-    Destroy(self);
-    Reset(self);
-}
-
-void TransferTo(ArrayBufferContents& self, ArrayBufferContents& other) {
-    Clear(other);
-    other.data = self.data;
-    other.sizeInBytes = self.sizeInBytes;
-    if (other.sizeInBytes > MaxArrayBufferSize) throw std::length_error("JSC::ArrayBufferContents: size exceeds MAX_ARRAY_BUFFER_SIZE");
-    SharedTask* moved = ExchangePacked<SharedTask>(self.destructor, nullptr);
-    Deref(ExchangePacked(other.destructor, moved));
-    SharedArrayBufferContents* shared = LoadPacked<SharedArrayBufferContents>(self.shared);
+void TransferTo(ArrayBufferContents* self, ArrayBufferContents* other, const char* function) {
+    Clear(other, function);
+    ArrayBufferContents source = LoadContents(self, function);
+    ArrayBufferContents target = LoadContents(other, function);
+    target.data = source.data;
+    target.sizeInBytes = source.sizeInBytes;
+    if (target.sizeInBytes > MaxArrayBufferSize) {
+        StoreContents(other, target, function);
+        throw std::length_error("JSC::ArrayBufferContents: size exceeds MAX_ARRAY_BUFFER_SIZE");
+    }
+    SharedTask* moved = ExchangePacked<SharedTask>(source.destructor, nullptr);
+    SharedTask* oldDestructor = ExchangePacked(target.destructor, moved);
+    SharedArrayBufferContents* shared = LoadPacked<SharedArrayBufferContents>(source.shared);
     Ref(shared);
-    Deref(ExchangePacked(other.shared, shared));
-    Reset(self);
+    SharedArrayBufferContents* oldShared = ExchangePacked(target.shared, shared);
+    StoreContents(self, source, function);
+    StoreContents(other, target, function);
+    Deref(oldDestructor);
+    Deref(oldShared);
+    source = LoadContents(self, function);
+    source.data = nullptr;
+    SharedTask* resetDestructor = ExchangePacked<SharedTask>(source.destructor, nullptr);
+    SharedArrayBufferContents* resetShared = ExchangePacked<SharedArrayBufferContents>(source.shared, nullptr);
+    source.sizeInBytes = 0;
+    StoreContents(self, source, function);
+    Deref(resetDestructor);
+    Deref(resetShared);
 }
 
 void Construct(ArrayBufferContents* self, const char* function) {
-    ArrayBufferContents& contents = Checked(self, function);
-    std::memset(&contents, 0, sizeof(contents));
-    Reset(contents);
+    ArrayBufferContents* contents = Checked(self, function);
+    ArrayBufferContents local{};
+    StoreContents(contents, local, function);
 }
 
 void MoveConstruct(ArrayBufferContents* self, ArrayBufferContents* other, const char* function) {
-    Construct(self, function);
-    TransferTo(Checked(other, function), *self);
+    ArrayBufferContents* target = Checked(self, function);
+    ArrayBufferContents* source = Checked(other, function);
+    LoadContents(source, function);
+    Construct(target, function);
+    TransferTo(source, target, function);
 }
 
 void Destruct(ArrayBufferContents* self, const char* function) {
-    ArrayBufferContents& contents = Checked(self, function);
-    Destroy(contents);
-    Deref(ExchangePacked<SharedArrayBufferContents>(contents.shared, nullptr));
-    Deref(ExchangePacked<SharedTask>(contents.destructor, nullptr));
+    ArrayBufferContents* contents = Checked(self, function);
+    ArrayBufferContents local = LoadContents(contents, function);
+    Destroy(local);
+    local = LoadContents(contents, function);
+    SharedArrayBufferContents* shared = ExchangePacked<SharedArrayBufferContents>(local.shared, nullptr);
+    SharedTask* destructor = ExchangePacked<SharedTask>(local.destructor, nullptr);
+    StoreContents(contents, local, function);
+    Deref(shared);
+    Deref(destructor);
 }
 
 } // namespace
@@ -155,7 +196,7 @@ void APS5_VABI _ZN3JSC19ArrayBufferContentsC2EOS0_(ArrayBufferContents* self, Ar
 }
 
 ArrayBufferContents* APS5_VABI _ZN3JSC19ArrayBufferContentsaSEOS0_(ArrayBufferContents* self, ArrayBufferContents* other) {
-    TransferTo(Checked(other, __func__), Checked(self, __func__));
+    TransferTo(Checked(other, __func__), Checked(self, __func__), __func__);
     return self;
 }
 
@@ -168,7 +209,7 @@ void APS5_VABI _ZN3JSC19ArrayBufferContentsD2Ev(ArrayBufferContents* self) {
 }
 
 void APS5_VABI _ZN3JSC19ArrayBufferContents5clearEv(ArrayBufferContents* self) {
-    Clear(Checked(self, __func__));
+    Clear(Checked(self, __func__), __func__);
 }
 
 const char* APS5_VABI _ZN3JSC23errorMesasgeForTransferEPNS_11ArrayBufferE(ArrayBuffer* buffer) {

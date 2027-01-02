@@ -521,20 +521,33 @@ std::int32_t parseStream(const Context* context, const JpegDecInputControlParam*
     const StreamUse use(created);
     {
         std::lock_guard lock(streamMutex);
-        streams[context] = std::move(created);
+        streams[context] = created;
     }
+    struct ParseCleanup {
+        const Context* context;
+        std::shared_ptr<InputStream> stream;
+        bool active = true;
+        ~ParseCleanup() {
+            if (!active) return;
+            std::lock_guard lock(streamMutex);
+            const auto found = streams.find(context);
+            if (found != streams.end() && found->second == stream) streams.erase(found);
+        }
+    } cleanup{context, std::move(created)};
     InputStream& stream = *use;
     stream.input = param->input;
     stream.argument = param->input_argument;
     while (stream.firstScan != FirstScan::Complete && stream.status == 0 && mayBecomeHeader(stream)) pull(stream, INPUT_BLOCK_SIZE, ReadUntil::Scan);
     if (stream.status < 0) return stream.status;
     if (stream.firstScan == FirstScan::Pending || stream.firstScan == FirstScan::Rejected) return SCE_JPEG_DEC_ERROR_DECODE_ERROR;
-    stream.header = Decoder::Jpeg::ParseHeader(stream.data);
-    if (!stream.header) return SCE_JPEG_DEC_ERROR_DECODE_ERROR;
-    stream.downScale = param->down_scale;
+    std::optional<Decoder::Jpeg::Header> header = Decoder::Jpeg::ParseHeader(stream.data);
+    if (!header) return SCE_JPEG_DEC_ERROR_DECODE_ERROR;
     JpegDecImageInfo localInfo{};
-    if (!fillImageInfo(*stream.header, stream.downScale, &localInfo)) return SCE_JPEG_DEC_ERROR_COEFFICIENT_MEMORY;
+    if (!fillImageInfo(*header, param->down_scale, &localInfo)) return SCE_JPEG_DEC_ERROR_COEFFICIENT_MEMORY;
     if (!GuestCopyOut_nid_no_patch(imageInfo, &localInfo, sizeof(localInfo))) return SCE_JPEG_DEC_ERROR_INVALID_ADDR;
+    stream.header = std::move(header);
+    stream.downScale = param->down_scale;
+    cleanup.active = false;
     return 0;
 }
 
