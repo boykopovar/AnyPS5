@@ -288,12 +288,13 @@ void DropsAtNextBind(bool requireWarning, bool unmapped) {
 std::uint8_t* lateSurface = nullptr;
 std::size_t lateOffset = 0;
 std::size_t lateBytes = LateBytes;
+std::uint8_t lateValue = LateByte;
 bool lateStored = false;
 
 void StoreLate(std::uint64_t address, std::size_t bytes) {
     const auto block = reinterpret_cast<std::uint64_t>(lateSurface);
     if (lateSurface == nullptr || address >= block + BlockBytes || address + bytes <= block) return;
-    std::memset(std::exchange(lateSurface, nullptr) + lateOffset, LateByte, lateBytes);
+    std::memset(std::exchange(lateSurface, nullptr) + lateOffset, lateValue, lateBytes);
     lateStored = true;
 }
 
@@ -422,6 +423,40 @@ bool OtherPagesSurvive(const Surface& image, NextUse use, const char* name, bool
     }
     Read(surface.Data(), bytes);
     return Report(std::string(image.name) + ", one page written, " + name, FirstDifference(surface.Data(), expected.data(), bytes, "is neither the CPU's nor the result"));
+}
+
+bool SameValuePageSurvives(const Surface& image, bool requireWatch) {
+    const auto name = std::string(image.name) + ", one page written, another page stored with its old value during the GPU's work";
+    const auto bytes = std::size_t{image.width} * image.height * TexelBytes;
+    GuestSurface reference;
+    Dispatch(reference.Data(), image);
+    StorageTexture::FlushAllPending("test");
+    Read(reference.Data(), bytes);
+    std::vector<std::uint8_t> expected(reference.Data(), reference.Data() + bytes);
+    Require(std::any_of(expected.begin() + LatePageOffset, expected.begin() + LatePageOffset + PageBytes, [](std::uint8_t byte) { return byte != 0; }), "storage kept beside a CPU write: the reference dispatch stored nothing in the late page");
+    std::fill_n(expected.begin() + WrittenPageOffset, PageBytes, CpuByte);
+    std::fill_n(expected.begin() + LatePageOffset, PageBytes, std::uint8_t{0});
+
+    GuestSurface surface;
+    Dispatch(surface.Data(), image);
+    const auto address = reinterpret_cast<std::uint64_t>(surface.Data());
+    if (!AgcDriver::GuestMemory::Watched(address, bytes)) {
+        Require(!requireWatch, "storage kept beside a CPU write: the image left the write watch, so no write into it is seen");
+        std::cout << "storage kept beside a CPU write, " << name << ": not run, the image is outside the write watch\n";
+        return true;
+    }
+    std::memset(surface.Data() + WrittenPageOffset, CpuByte, PageBytes);
+    lateOffset = LatePageOffset;
+    lateBytes = PageBytes;
+    lateValue = 0;
+    lateSurface = surface.Data();
+    StorageTexture::SetCpuStoreHookForTest(&StoreLate);
+    StorageTexture::FlushPending(address, bytes);
+    StorageTexture::SetCpuStoreHookForTest(nullptr);
+    lateValue = LateByte;
+    if (std::exchange(lateSurface, nullptr) != nullptr) return Report(name, "the other pages were not stored by the CPU, so nothing was written during the GPU's work");
+    Read(surface.Data(), bytes);
+    return Report(name, FirstDifference(surface.Data(), expected.data(), bytes, "is neither the CPU's nor the result"));
 }
 
 bool DeviceStoresCountAsCpuWrites() {
@@ -669,6 +704,7 @@ int main(int argc, char** argv) {
             passed = OtherPagesSurvive(surface, NextUse::Dispatch, "dispatched again", requireWatch) && passed;
             passed = OtherPagesSurvive(surface, NextUse::CpuRead, "written again there during the store", requireWatch, LateInWrittenPage) && passed;
             passed = OtherPagesSurvive(surface, NextUse::CpuRead, "another page written during the store", requireWatch, LateInOtherPage) && passed;
+            passed = SameValuePageSurvives(surface, requireWatch) && passed;
             passed = OrdersAgree(surface, requireWatch) && passed;
             constexpr std::array<std::size_t, 1> writtenPage{WrittenPageOffset};
             passed = ResultsSurviveNewImport(surface, nullptr, writtenPage, "one page written, imported again by the store", watchedImports) && passed;
