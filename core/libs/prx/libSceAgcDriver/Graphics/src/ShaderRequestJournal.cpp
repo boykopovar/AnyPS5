@@ -104,7 +104,7 @@ static_assert(fieldCount<ShaderRecompiler::BarycentricEmulation>() == 4, "Baryce
 static_assert(fieldCount<ShaderRecompiler::MeshBarycentricLayout>() == 2, "MeshBarycentricLayout changed: update ShaderRequestJournal codec");
 static_assert(fieldCount<ShaderRecompiler::GraphicsDrawParameters>() == 4, "GraphicsDrawParameters changed: update ShaderRequestJournal codec");
 static_assert(fieldCount<ShaderRecompiler::GuestContext>() == 13, "GuestContext changed: update ShaderRequestJournal codec");
-static_assert(fieldCount<ShaderRecompiler::GraphicsCompileContext>() == 9, "GraphicsCompileContext changed: update ShaderRequestJournal codec");
+static_assert(fieldCount<ShaderRecompiler::GraphicsCompileContext>() == 10, "GraphicsCompileContext changed: update ShaderRequestJournal codec");
 
 using Hash128 = std::array<std::uint64_t, 2>;
 
@@ -142,11 +142,12 @@ constexpr std::uint32_t FlagSpecializedImageSelectors = 1u << 9u;
 constexpr std::uint32_t FlagHasLiftedOffsets = 1u << 10u;
 constexpr std::uint32_t FlagInstanceStepRate = 1u << 11u;
 constexpr std::uint32_t FlagMeshLayerLocation = 1u << 12u;
+constexpr std::uint32_t FlagTessellationConstants = 1u << 13u;
 constexpr std::uint32_t AllRequestFlags =
     FlagHasCompute | FlagHasPixel | FlagHasVertex | FlagHasFloatMode |
     FlagHasGraphics | FlagConvertedSamples | FlagLayerRowSamples | FlagEmulateBarycentrics |
     FlagMeshVerticesPerPrimitive | FlagSpecializedImageSelectors | FlagHasLiftedOffsets |
-    FlagInstanceStepRate | FlagMeshLayerLocation;
+    FlagInstanceStepRate | FlagMeshLayerLocation | FlagTessellationConstants;
 
 constexpr std::array<std::uint64_t, 2> IdSeeds{0x5eed0001ull, 0x5eed0002ull};
 
@@ -890,6 +891,7 @@ bool prepareRequestRecord(const ShaderRecompiler::RecompileRequest& request, Pre
         if (request.graphics->emulateBarycentrics) flags |= FlagEmulateBarycentrics;
         if (request.graphics->specializedImageSelectors) flags |= FlagSpecializedImageSelectors;
         if (request.graphics->meshLayerLocation != ShaderRecompiler::BarycentricEmulationLayout::NoLocation) flags |= FlagMeshLayerLocation;
+        if (request.graphics->tessellationConstants) flags |= FlagTessellationConstants;
     }
     if (request.context.convertedSamples) flags |= FlagConvertedSamples;
     if (request.context.layerRowSamples) flags |= FlagLayerRowSamples;
@@ -925,6 +927,9 @@ bool prepareRequestRecord(const ShaderRecompiler::RecompileRequest& request, Pre
     }
     if ((flags & FlagInstanceStepRate) != 0u) writer.U32(request.context.vertex->instanceStepRate);
     if ((flags & FlagMeshLayerLocation) != 0u) writer.U32(request.graphics->meshLayerLocation);
+    if ((flags & FlagTessellationConstants) != 0u) {
+        for (const auto value : *request.graphics->tessellationConstants) writer.U32(value);
+    }
 
     out.requestId = ShaderRecompiler::HashBytes<2>(canonical, IdSeeds);
     out.requestPayload.clear();
@@ -1050,6 +1055,10 @@ bool decodeRequestRecordPayload(std::span<const std::byte> payload, JournaledSha
         if (!out.graphics) return false;
         out.graphics->meshLayerLocation = reader.U32();
         if (out.graphics->meshLayerLocation == ShaderRecompiler::BarycentricEmulationLayout::NoLocation) return false;
+    }
+    if ((flags & FlagTessellationConstants) != 0u) {
+        if (!out.graphics) return false;
+        for (auto& value : out.graphics->tessellationConstants.emplace()) value = reader.U32();
     }
     return reader.Done();
 }

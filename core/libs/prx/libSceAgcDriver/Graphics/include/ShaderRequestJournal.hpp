@@ -25,6 +25,7 @@ struct JournaledGraphicsContext {
     bool emulateBarycentrics = false;
     std::uint32_t meshLayerLocation = ShaderRecompiler::BarycentricEmulationLayout::NoLocation;
     bool specializedImageSelectors = false;
+    std::optional<std::array<std::uint32_t, ShaderRecompiler::TessellationConstantWords>> tessellationConstants;
 };
 
 struct JournaledShaderRequest {

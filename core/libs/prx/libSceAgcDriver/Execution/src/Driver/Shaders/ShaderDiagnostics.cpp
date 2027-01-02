@@ -5,6 +5,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/ShaderRequestJournal.hpp"
 #include "ControlFlow/RequestSerializer.hpp"
 #include "Optimization/ResourceProgram.hpp"
+#include "Optimization/TessellationLowering.hpp"
 #include <cctype>
 #include <charconv>
 #include <atomic>
@@ -170,6 +171,8 @@ std::shared_ptr<const ShaderRecompiler::SourceHandle> PrepareShaderWithDiagnosti
     }
     try {
         std::rethrow_exception(failure);
+    } catch (const ShaderRecompiler::TessellationConstantsRequired&) {
+        throw;
     } catch (const std::exception& error) {
         std::ostringstream where;
         where << "shader 0x" << std::hex << request.shader.codeAddress << " stage " << static_cast<unsigned>(request.shader.stage);
