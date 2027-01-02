@@ -1361,8 +1361,10 @@ void frameSegment(
     };
     std::vector<Domain::ProgramHeader> tableHolders = codeSegments;
     tableHolders.insert(tableHolders.end(), tableSegments.begin(), tableSegments.end());
+    std::set<std::uint64_t> tableStarts;
+    std::erase_if(tableLoads, [&](auto& load) { return !feedsTable(std::get<0>(load), std::get<3>(load)); });
+    for (const auto& load : tableLoads) tableStarts.insert(std::get<1>(load));
     for (auto [at, table, count, copies] : tableLoads) {
-        if (!feedsTable(at, copies)) continue;
         if (copies.empty()) count.reset();
         const auto holder = std::find_if(tableHolders.begin(), tableHolders.end(), [&](const Domain::ProgramHeader& header) {
             return table >= header.MappedAddress && table - header.MappedAddress < header.FileSize && header.Offset <= fileBytes.size() && header.FileSize <= fileBytes.size() - header.Offset;
@@ -1371,6 +1373,7 @@ void frameSegment(
         const auto from = static_cast<std::size_t>(holder->Offset + (table - holder->MappedAddress));
         const auto available = static_cast<std::size_t>(holder->Offset + holder->FileSize) - from;
         for (std::size_t entry = 0; entry < count.value_or(4096) && (entry + 1) * 4 <= available; ++entry) {
+            if (!count && entry > 0 && tableStarts.contains(table + entry * 4)) break;
             std::int32_t relative = 0;
             std::memcpy(&relative, fileBytes.data() + from + entry * 4, sizeof(relative));
             const auto target = static_cast<std::int64_t>(table) + relative - static_cast<std::int64_t>(ph.MappedAddress);
@@ -1501,6 +1504,7 @@ void frameSegment(
         const auto attempt = [&](const bool callMode, const char*& reasonOut) -> Outcome {
             bool leaf = true;
             bool redZone = false;
+            bool dispatches = false;
             const char* reason = nullptr;
             std::vector<ExitSite> exits;
             std::map<std::size_t, std::pair<std::size_t, std::vector<std::uint8_t>>> moves;
@@ -1529,7 +1533,7 @@ void frameSegment(
                 if (reason != nullptr) continue;
                 if (code[insn.Info.OpcodeOffset] == 0xc9 || code[insn.Info.OpcodeOffset] == 0xc8) { reason = "leave or enter"; continue; }
                 if (!rbpPrologue && pushed.empty() && allocation == 0 && pushesOrPops(code, insn)) { reason = "push or pop in a leaf without pushes"; continue; }
-                if (!rbpPrologue && pushesOrPops(code, insn)) stackMoves.push_back(k);
+                if (pushesOrPops(code, insn)) stackMoves.push_back(k);
                 if (rbpPrologue) {
                     if (use.UsesRsp) { reason = "other use of rsp"; continue; }
                 } else {
@@ -1543,7 +1547,11 @@ void frameSegment(
                         } else stubbed.push_back(k);
                     }
                 }
-                if (flow == ControlFlowKind::IndirectJump) { reason = "indirect jump"; continue; }
+                if (flow == ControlFlowKind::IndirectJump) {
+                    if (rbpPrologue && switchDispatch(seg, body, k)) dispatches = true;
+                    else reason = "indirect jump";
+                    continue;
+                }
                 bool tailJump = false;
                 if ((flow == ControlFlowKind::UnconditionalJump || flow == ControlFlowKind::ConditionalBranch) && insn.Info.HasBranchTarget) {
                     const auto target = static_cast<std::int64_t>(insn.Offset + insn.Length) + insn.Info.BranchDisp;
@@ -1591,7 +1599,7 @@ void frameSegment(
             if (!leaf || !redZone) return Outcome::NotRedZoneLeaf;
             if (reason == nullptr && limit != fdeEnd) reason = "data inside the function";
             const auto prologueEnd = p > 0 ? body[p - 1].Offset + body[p - 1].Length : start;
-            if (reason == nullptr && std::any_of(stackMoves.begin(), stackMoves.end(), [&](const std::size_t k) { return std::none_of(exits.begin(), exits.end(), [&](const ExitSite& exit) { return exit.Begin <= body[k].Offset && body[k].Offset < exit.End; }); })) reason = "push or pop inside the body";
+            if (reason == nullptr && (!rbpPrologue || dispatches) && std::any_of(stackMoves.begin(), stackMoves.end(), [&](const std::size_t k) { return std::none_of(exits.begin(), exits.end(), [&](const ExitSite& exit) { return exit.Begin <= body[k].Offset && body[k].Offset < exit.End; }); })) reason = "push or pop inside the body";
             auto entryEnd = prologueEnd;
             auto entryLast = p;
             std::vector<std::uint8_t> entryTail;
@@ -1609,6 +1617,7 @@ void frameSegment(
                 if (covered.Info.FlowKind != ControlFlowKind::Sequential) break;
             }
             if (reason == nullptr && entryEnd - start < kJumpBytes) reason = "prologue shorter than a jump";
+            if (reason == nullptr && dispatches && (entryEnd != prologueEnd || std::any_of(exits.begin(), exits.end(), [](const ExitSite& exit) { return exit.First != exit.Tail; }))) reason = "indirect jump";
             if (reason == nullptr && targetInside(start, entryEnd)) reason = entryEnd == prologueEnd ? "branch into the prologue" : "branch into the instructions after a short prologue";
             if (reason == nullptr && entryEnd != prologueEnd && std::any_of(body.begin(), body.end(), [&](const Insn& insn) { return insn.Info.HasBranchTarget && insn.Info.FlowKind != ControlFlowKind::Call && static_cast<std::int64_t>(insn.Offset + insn.Length) + insn.Info.BranchDisp == static_cast<std::int64_t>(start); })) reason = "branch to the start of a widened prologue";
             if (reason == nullptr) {
