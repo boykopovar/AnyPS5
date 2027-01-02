@@ -512,6 +512,73 @@ static void CheckMultibyteCharacterConversions() {
     Require(std::setlocale(LC_CTYPE, previous.c_str()) != nullptr);
 }
 
+struct StreamStorageBlock {
+    StreamStorageBlock* next;
+    std::uint64_t values[3];
+};
+
+struct StreamCallbackBlock {
+    StreamCallbackBlock* next;
+    std::int32_t id;
+    void (APS5_VABI *callback)(int, void*, std::int32_t);
+};
+
+struct ErasedStream {
+    std::vector<std::int32_t> ids;
+    void* stream = nullptr;
+    bool storageKept = true;
+    bool eventErase = true;
+    int localeReleases = 0;
+    int localeDeletes = 0;
+};
+
+static ErasedStream erasedStream;
+
+static void APS5_VABI RecordStreamErase(int event, void* stream, std::int32_t id) {
+    erasedStream.ids.push_back(id);
+    erasedStream.stream = stream;
+    erasedStream.eventErase = erasedStream.eventErase && event == 0;
+    erasedStream.storageKept = erasedStream.storageKept && static_cast<GuestLocale::IosBase*>(stream)->storage != nullptr;
+}
+
+static GuestLocale::Facet* APS5_VABI ReleaseStreamLocaleForTest(GuestLocale::Facet* self) {
+    ++erasedStream.localeReleases;
+    return --self->references == 0 ? self : nullptr;
+}
+
+static void APS5_VABI DeleteStreamLocaleForTest(GuestLocale::Facet*) {
+    ++erasedStream.localeDeletes;
+}
+
+static void CheckStreamStateDestruction() {
+    const GuestLocale::FacetVtable vtable{nullptr, &DeleteStreamLocaleForTest, nullptr, &ReleaseStreamLocaleForTest};
+    GuestLocale::Implementation shared{};
+    shared.base.vtable = &vtable;
+    shared.base.references = 2;
+    for (int round = 0; round < 2; ++round) {
+        erasedStream = {};
+        GuestLocale::IosBase stream{};
+        for (std::int32_t id = 1; id <= 2; ++id) {
+            auto* storage = static_cast<StreamStorageBlock*>(_Znwm_nid_postfix(sizeof(StreamStorageBlock)));
+            *storage = {static_cast<StreamStorageBlock*>(stream.storage), {1, 2, 3}};
+            stream.storage = storage;
+            auto* callback = static_cast<StreamCallbackBlock*>(_Znwm_nid_postfix(sizeof(StreamCallbackBlock)));
+            *callback = {static_cast<StreamCallbackBlock*>(stream.callbacks), id, &RecordStreamErase};
+            stream.callbacks = callback;
+        }
+        stream.locale = static_cast<GuestLocale::Implementation**>(_Znwm_nid_postfix(sizeof(GuestLocale::Implementation*)));
+        *stream.locale = &shared;
+        _ZNSt8ios_baseD2Ev_nid_postfix(&stream);
+        Require(erasedStream.ids == std::vector<std::int32_t>({2, 1}) && erasedStream.stream == &stream);
+        Require(erasedStream.eventErase && erasedStream.storageKept);
+        Require(stream.storage == nullptr && stream.callbacks == nullptr && stream.locale == nullptr);
+        Require(erasedStream.localeReleases == 1 && erasedStream.localeDeletes == round);
+    }
+    GuestLocale::IosBase withoutLocale{};
+    _ZNSt8ios_baseD2Ev_nid_postfix(&withoutLocale);
+    Require(withoutLocale.locale == nullptr);
+}
+
 static void CheckStreamDestruction() {
     struct GuardedStream {
         std::uint64_t before = 0x12345678;
@@ -523,9 +590,10 @@ static void CheckStreamDestruction() {
 
     Require(object.stream.locale == nullptr && object.before == 0x12345678 && object.after == 0x87654321);
     object.stream.locale = &_ZSt21_sceLibcClassicLocale_nid_postfix;
-    object.stream.callbacks = &object;
+    object.stream.standardStream = 9;
     RequireException([&] { _ZNSt8ios_baseD2Ev_nid_postfix(&object.stream); });
     Require(object.stream.locale == &_ZSt21_sceLibcClassicLocale_nid_postfix);
+    CheckStreamStateDestruction();
 }
 
 static void CheckStreamWidth() {

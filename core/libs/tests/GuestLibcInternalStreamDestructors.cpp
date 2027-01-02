@@ -107,6 +107,14 @@ struct Guarded {
     std::uint64_t after = 0x87654321;
 };
 
+void* NewStreamNode(std::size_t size) {
+    void* const node = _Znwm_nid_postfix(size);
+    std::memset(node, 0, size);
+    return node;
+}
+
+void APS5_VABI IgnoreStreamEvent(int, void*, std::int32_t) {}
+
 using Destructor = void (APS5_VABI*)(void*);
 
 struct Exports {
@@ -189,16 +197,28 @@ void CheckStream(const Exports& exports) {
     exports.deletingThunk(&heapStream->ios);
     Require(releases == 1 && lastReleased == heapStream, "the deleting destructor thunk frees the whole stream, not its virtual base");
 
-    GuestLocale::Implementation* otherLocale = nullptr;
     heapStream = NewStream<TStream>(primary, secondary);
-    heapStream->ios.base.locale = &otherLocale;
+    heapStream->ios.base.standardStream = 9;
     releases = 0;
     Require(Throws([&] { exports.deleting(heapStream); }), "an ios_base destructor failure reaches the caller of the deleting destructor");
     Require(Throws([&] { exports.deletingThunk(&heapStream->ios); }), "an ios_base destructor failure reaches the caller of the deleting destructor thunk");
     Require(releases == 0, "a stream whose destruction fails is not freed");
-    heapStream->ios.base.locale = &_ZSt21_sceLibcClassicLocale_nid_postfix;
+    heapStream->ios.base.standardStream = 0;
     exports.deleting(heapStream);
     Require(releases == 1 && lastReleased == heapStream, "the stream is freed once its destruction succeeds");
+
+    Guarded<TStream> owning;
+    Prepare(owning.stream, primary, secondary);
+    owning.stream.ios.base.storage = NewStreamNode(32);
+    owning.stream.ios.base.callbacks = NewStreamNode(24);
+    static_cast<void**>(owning.stream.ios.base.callbacks)[2] = reinterpret_cast<void*>(&IgnoreStreamEvent);
+    owning.stream.ios.base.locale = static_cast<GuestLocale::Implementation**>(NewStreamNode(sizeof(void*)));
+    void* const slot = owning.stream.ios.base.locale;
+    releases = 0;
+    exports.complete(&owning.stream);
+    Require(releases == 3 && lastReleased == slot, "the complete destructor frees the stored words, the callbacks and the locale slot");
+    Require(owning.stream.ios.base.storage == nullptr && owning.stream.ios.base.callbacks == nullptr && owning.stream.ios.base.locale == nullptr,
+        "a destroyed stream owns nothing");
 
     auto* const unmapped = reinterpret_cast<void*>(std::uintptr_t{0x10});
     Guarded<TStream> broken;

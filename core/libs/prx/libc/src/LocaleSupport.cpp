@@ -46,6 +46,47 @@ std::vector<GuestLocale::Facet*> g_registeredFacets;
 
 constexpr std::int64_t StandardStreamSlots = 8;
 std::mutex g_standardStreamMutex;
+
+struct StreamStorageNode {
+    StreamStorageNode* next;
+    unsigned char reserved[24];
+};
+
+struct StreamCallbackNode {
+    StreamCallbackNode* next;
+    std::int32_t id;
+    std::uint32_t reserved;
+    void (APS5_VABI *callback)(int, void*, std::int32_t);
+};
+
+static_assert(sizeof(StreamStorageNode) == 0x20);
+static_assert(sizeof(StreamCallbackNode) == 0x18);
+static_assert(offsetof(StreamCallbackNode, callback) == 0x10);
+
+template<typename TNode> void DeleteStreamNodes(void*& list) {
+    for (auto* node = static_cast<TNode*>(list); node != nullptr;) {
+        auto* next = node->next;
+        _ZdlPv_nid_postfix(node);
+        node = next;
+    }
+    list = nullptr;
+}
+
+void EraseStreamState(void* stream, void*& storage, void*& callbacks) {
+    constexpr int EraseEvent = 0;
+    for (auto* node = static_cast<StreamCallbackNode*>(callbacks); node != nullptr; node = node->next) {
+        node->callback(EraseEvent, stream, node->id);
+    }
+    DeleteStreamNodes<StreamStorageNode>(storage);
+    DeleteStreamNodes<StreamCallbackNode>(callbacks);
+}
+
+void ReleaseStreamLocale(GuestLocale::Implementation* implementation) {
+    if (implementation == nullptr) return;
+    const GuestLocale::FacetVtable* vtable = implementation->base.vtable;
+    GuestLocale::Facet* released = vtable != nullptr ? vtable->release(&implementation->base) : nullptr;
+    if (released != nullptr && released->vtable != nullptr) released->vtable->deleteObject(released);
+}
 GuestLocale::IosBase* g_standardStreams[StandardStreamSlots + 1] = {};
 int g_standardStreamOpens[StandardStreamSlots + 1] = {};
 
@@ -1924,13 +1965,16 @@ GuestLocale::Implementation* _ZSt21_sceLibcClassicLocale_nid_postfix = &g_classi
 
 void APS5_VABI _ZNSt8ios_baseD2Ev_nid_postfix(GuestLocale::IosBase* self) {
     if (self == nullptr) throw std::invalid_argument("ios_base destructor: null object");
-    std::lock_guard lock(g_standardStreamMutex);
     if (self->standardStream > 0) {
+        std::lock_guard lock(g_standardStreamMutex);
         if (self->standardStream > StandardStreamSlots) throw std::runtime_error("ios_base destructor: unknown standard stream slot");
         if (0 < --g_standardStreamOpens[self->standardStream]) return;
     }
-    if (self->storage != nullptr || self->callbacks != nullptr) throw std::runtime_error("ios_base destructor: unsupported stream storage or callbacks");
-    if (self->locale != &_ZSt21_sceLibcClassicLocale_nid_postfix) throw std::runtime_error("ios_base destructor: unsupported locale ownership");
+    EraseStreamState(self, self->storage, self->callbacks);
+    if (self->locale != nullptr && self->locale != &_ZSt21_sceLibcClassicLocale_nid_postfix) {
+        ReleaseStreamLocale(*self->locale);
+        _ZdlPv_nid_postfix(self->locale);
+    }
     self->locale = nullptr;
 }
 
@@ -2019,21 +2063,6 @@ constexpr std::int64_t SceV2StandardStreamSlots = 8;
 std::mutex g_sceV2StandardStreamMutex;
 GuestLocale::SceV2IosBase* g_sceV2StandardStreams[SceV2StandardStreamSlots + 1] = {};
 unsigned char g_sceV2StandardStreamOpens[SceV2StandardStreamSlots + 1] = {};
-
-struct SceV2StreamNode {
-    SceV2StreamNode* next;
-    unsigned char reserved[24];
-};
-
-struct SceV2CallbackNode {
-    SceV2CallbackNode* next;
-    std::int32_t id;
-    std::uint32_t reserved;
-    void (APS5_VABI *callback)(int, void*, std::int32_t);
-};
-
-static_assert(sizeof(SceV2StreamNode) == 0x20);
-static_assert(sizeof(SceV2CallbackNode) == 0x18);
 
 struct SceV2FacetNode {
     SceV2FacetNode* next;
@@ -2238,30 +2267,8 @@ void APS5_VABI _ZNSt8__sce_v28ios_base14_Ios_base_dtorEPS0__nid_postfix(GuestLoc
             if (0 < --g_sceV2StandardStreamOpens[self->standardStream]) return;
         }
     }
-    for (auto* node = static_cast<SceV2CallbackNode*>(self->callbackNodes); node != nullptr; node = node->next) {
-        node->callback(0, self, node->id);
-    }
-    for (auto* node = static_cast<SceV2StreamNode*>(self->streamNodes); node != nullptr;) {
-        auto* next = node->next;
-        _ZdlPv_nid_postfix(node);
-        node = next;
-    }
-    self->streamNodes = nullptr;
-    for (auto* node = static_cast<SceV2CallbackNode*>(self->callbackNodes); node != nullptr;) {
-        auto* next = node->next;
-        _ZdlPv_nid_postfix(node);
-        node = next;
-    }
-    self->callbackNodes = nullptr;
-    auto** locale = self->locale;
-    if (locale != nullptr && locale != &_ZNSt8__sce_v221_sceLibcClassicLocaleE_nid_postfix) {
-        GuestLocale::Implementation* implementation = *locale;
-        if (implementation != nullptr) {
-            const GuestLocale::FacetVtable* vtable = implementation->base.vtable;
-            GuestLocale::Facet* released = vtable != nullptr ? vtable->release(&implementation->base) : nullptr;
-            if (released != nullptr && released->vtable != nullptr) released->vtable->deleteObject(released);
-        }
-    }
+    EraseStreamState(self, self->streamNodes, self->callbackNodes);
+    if (self->locale != nullptr && self->locale != &_ZNSt8__sce_v221_sceLibcClassicLocaleE_nid_postfix) ReleaseStreamLocale(*self->locale);
     self->locale = nullptr;
 }
 
