@@ -41,8 +41,8 @@
  */
 
 #include "prx/libwebrtc/libwebrtc.hpp"
+#include "prx/libc/include/General.hpp"
 
-#include <cstring>
 #include <stdexcept>
 
 namespace {
@@ -50,11 +50,13 @@ namespace {
 template <typename TCallback>
 TCallback Callback(const WebRtcAudioDecoder* decoder, std::size_t slot) {
     if (!decoder) throw std::invalid_argument("null AudioDecoder");
-    const unsigned char* vtable;
-    std::memcpy(&vtable, decoder, sizeof(vtable));
+    const unsigned char* vtable = nullptr;
+    if (!GuestCopyIn_nid_no_patch(&vtable, decoder, sizeof(vtable)))
+        GuestFault_nid_no_patch("libwebrtc: unreadable AudioDecoder");
     if (!vtable) throw std::invalid_argument("null AudioDecoder vtable");
-    TCallback callback;
-    std::memcpy(&callback, vtable + slot * sizeof(callback), sizeof(callback));
+    TCallback callback = nullptr;
+    if (!GuestCopyIn_nid_no_patch(&callback, vtable + slot * sizeof(callback), sizeof(callback)))
+        GuestFault_nid_no_patch("libwebrtc: unreadable AudioDecoder vtable");
     if (!callback) throw std::invalid_argument("null AudioDecoder callback");
     return callback;
 }

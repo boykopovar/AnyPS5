@@ -37,6 +37,11 @@ class InvestigationTests(unittest.TestCase):
         self.assertNotIn(self.recipe["run"]["id"], json.dumps(out))
         self.assertEqual(out["runs"][0]["recording"], "supplied")
 
+    def test_malformed_red_zone_does_not_block_investigation(self):
+        self.report["run"]["redZone"] = {"leaves": "bad", "unframed": -1, "imagesWithoutBounds": None}
+        out = tool.report_matrix([self.inputs(1)])
+        self.assertEqual(len(out["runs"]), 1)
+
     def test_mismatch(self):
         for change in (dict(version=True), dict(version=2), dict(run=dict(id="b" * 32)), dict(anyps5=dict(commit=None))):
             with self.assertRaises(ValueError):
@@ -61,6 +66,17 @@ class InvestigationTests(unittest.TestCase):
         with self.assertRaises(EOFError):
             tool.read_capture(p)
 
+    def test_observation_accepts_reports_with_and_without_red_zone(self):
+        without = self.inputs(1)
+        public = tool.observation(without[:2])[1]
+        self.assertEqual(public["title"], self.report["game"]["titleId"])
+        self.report["run"]["id"] = "a" * 32
+        self.recipe["run"]["id"] = "a" * 32
+        self.report["run"]["redZone"] = {"leaves": 760, "unframed": 2, "imagesWithoutBounds": 1}
+        with_rz = self.inputs(2)
+        public_rz = tool.observation(with_rz[:2])[1]
+        self.assertEqual(public_rz["title"], self.report["game"]["titleId"])
+
     def test_no_implicit_input(self):
         paths = self.inputs(1)
         self.assertEqual(tool.observation(paths[:2])[1]["recording"], "missing")
@@ -81,6 +97,51 @@ class InvestigationTests(unittest.TestCase):
         self.assertEqual(group["inputs"], [1, 3, 4])
         self.assertEqual(group["titles"], 2)
         self.assertEqual(group["observations"], 3)
+
+    def test_guest_exit_code_change(self):
+        self.recipe["configFiles"] = []
+        a = self.inputs(1)
+        self.recipe["run"]["id"] = self.report["run"]["id"] = "b" * 32
+        self.recipe["anyps5"]["commit"] = self.report["anyps5"]["commit"] = "c" * 40
+        for code in (0, None, 1, -2147483648, 4294967295):
+            with self.subTest(code=code):
+                self.report["run"]["exitCode"] = code
+                output = tool.report_matrix([a, self.inputs(2)])
+                self.assertEqual([row["exit_code"] for row in output["runs"]], [0, code])
+                self.assertEqual(output["comparison_limits"], [])
+                with patch.object(tool.subprocess, "run") as run, patch.object(
+                        tool.subprocess, "check_output", return_value="d" * 40):
+                    if code in (None, 0):
+                        with self.assertRaisesRegex(ValueError, "no observed"):
+                            tool.regression_plan(output)
+                        run.assert_not_called()
+                    else:
+                        self.assertEqual(tool.regression_plan(output)["untested"], ["d" * 40])
+        for code in (True, "1", 1.5, -2147483649, 4294967296):
+            self.report["run"]["exitCode"] = code
+            with self.subTest(code=code), self.assertRaisesRegex(ValueError, "exitCode"):
+                tool.observation(self.inputs(2))
+
+    def test_changed_quit_provenance(self):
+        self.recipe["configFiles"] = []
+        a = self.inputs(1)
+        self.recipe["run"]["id"] = self.report["run"]["id"] = "b" * 32
+        self.recipe["anyps5"]["commit"] = self.report["anyps5"]["commit"] = "c" * 40
+        self.report["stop"]["reason"] = "quit-requested"
+        self.report["run"]["exitCode"] = 3
+        b = self.inputs(2)
+        output = tool.report_matrix([a, b])
+        self.assertEqual([row["stop_reason"] for row in output["runs"]], ["guest-exit", "quit-requested"])
+        self.assertEqual(output["comparison_limits"], ["host requested quit in only one run"])
+        with self.assertRaisesRegex(ValueError, "comparison gaps"):
+            tool.regression_plan(output)
+
+        self.report["run"]["exitCode"] = 0
+        self.recipe["run"]["id"] = self.report["run"]["id"] = "e" * 32
+        self.recipe["anyps5"]["commit"] = self.report["anyps5"]["commit"] = "f" * 40
+        output = tool.report_matrix([b, self.inputs(3)])
+        with self.assertRaisesRegex(ValueError, "no observed"):
+            tool.regression_plan(output)
 
     def test_midpoint(self):
         a = dict(stage="loads", exit="abort", stop="other", commit="a" * 40)

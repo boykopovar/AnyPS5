@@ -827,6 +827,26 @@ void TestPkcs12BioReadErrors() {
     bio->initialized = 1;
     Require(BIO_free_nid_postfix(bio) == 1, "free empty PKCS12 BIO");
 
+    Bio customBio{};
+    BioMethod customMethod{};
+    customMethod.read = [](Bio* target, char*, int) APS5_VABI -> int {
+        target->bytesRead = 100;
+        return 3;
+    };
+    customBio.method = &customMethod;
+    customBio.initialized = 0;
+    customBio.bytesRead = 5;
+    customBio.callback = [](Bio* target, int operation, const char*, int, std::int64_t, std::int64_t result) APS5_VABI -> std::int64_t {
+        if (operation == 2) target->initialized = 1;
+        if (operation == 0x82) return 0;
+        return result;
+    };
+    ERR_clear_error_nid_postfix();
+    Require(d2i_PKCS12_bio_nid_postfix(&customBio, nullptr) == nullptr, "short custom PKCS12 BIO returns null");
+    Require(customBio.initialized == 1, "callback can initialize BIO before read");
+    Require(customBio.bytesRead == 103, "bytesRead re-read after custom read returns");
+    Require(ERR_get_error_nid_postfix() == headerTooLong && ERR_get_error_nid_postfix() == 0, "short custom read publishes HEADER_TOO_LONG");
+
 }
 
 int passwordCallbackCalls = 0;
@@ -1320,22 +1340,38 @@ void TestPemReadX509FileWrapper() {
             "empty PEM file frees only the borrowed BIO and keeps the stream open");
     RequireError(0x09fff06c);
 
-    constexpr char record[] = "-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n";
-    Require(fwrite_nid_postfix(record, 1, sizeof(record) - 1, &stream) == sizeof(record) - 1,
-            "write a certificate record to the borrowed PEM file");
-    Require(fflush_nid_postfix(&stream) == 0, "flush the certificate record before reading it back");
-    Require(fseek_nid_postfix(&stream, 0, SEEK_SET) == 0, "rewind the certificate record file");
-    bool conversionThrew = false;
-    try {
-        static_cast<void>(PEM_read_X509_nid_postfix(&stream, &output, nullptr, nullptr));
-    } catch (const std::runtime_error&) {
-        conversionThrew = true;
-    }
-    Require(conversionThrew, "a certificate record reaches the unsupported conversion and propagates");
+    constexpr char beginLine[] = "-----BEGIN CERTIFICATE-----\n";
+    Require(fwrite_nid_postfix(beginLine, 1, sizeof(beginLine) - 1, &stream) == sizeof(beginLine) - 1,
+            "write a BEGIN line to the borrowed PEM file");
+    Require(fflush_nid_postfix(&stream) == 0, "flush the BEGIN line before reading it back");
+    Require(fseek_nid_postfix(&stream, 0, SEEK_SET) == 0, "rewind the BEGIN line file");
+    Require(PEM_read_X509_nid_postfix(&stream, &output, nullptr, nullptr) == nullptr,
+            "a BEGIN line with no END line returns null through the reader");
     Require(allocations == 0 && stream.IsOpen() && output == sentinel,
-            "reader exception frees only the borrowed BIO and preserves stream and output");
-    Require(ERR_get_error_nid_postfix() == 0, "the unsupported conversion queues no OpenSSL errors");
-    Require(fclose_nid_postfix(&stream) == 0, "close borrowed PEM file after the reader exception");
+            "a missing END line frees only the borrowed BIO and preserves stream and output");
+    RequireError(0x09fff066);
+    Require(fclose_nid_postfix(&stream) == 0, "close borrowed PEM file after the missing END line");
+
+    std::FILE* undecodable = std::tmpfile();
+    Require(undecodable != nullptr, "open a temporary PEM file holding an undecodable record");
+    FileStream undecodableStream(undecodable);
+    constexpr char record[] = "-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n";
+    Require(fwrite_nid_postfix(record, 1, sizeof(record) - 1, &undecodableStream) == sizeof(record) - 1,
+            "write a certificate record to the borrowed PEM file");
+    Require(fflush_nid_postfix(&undecodableStream) == 0, "flush the certificate record before reading it back");
+    Require(fseek_nid_postfix(&undecodableStream, 0, SEEK_SET) == 0, "rewind the certificate record file");
+    LibreSslX509* decoded = nullptr;
+    Require(PEM_read_X509_nid_postfix(&undecodableStream, &decoded, nullptr, nullptr) == nullptr,
+            "a record that is not a certificate returns null through the reader");
+    Require(allocations == 0 && undecodableStream.IsOpen() && output == sentinel,
+            "an undecodable record frees only the borrowed BIO and preserves stream and output");
+    Require(ERR_get_error_nid_postfix() == 0x0dfff07b, "the record header queues the ASN1 header reason");
+    Require(ERR_get_error_nid_postfix() == 0x0dfff066, "the record header queues the ASN1 object reason");
+    Require(ERR_get_error_nid_postfix() == 0x0dfff03a, "the record header queues the nested ASN1 reason");
+    Require(ERR_get_error_nid_postfix() == 0x09fff00d, "the undecodable record queues the PEM ASN1 reason");
+    Require(ERR_get_error_nid_postfix() == 0, "the undecodable record queues no further error");
+    Require(decoded == nullptr, "the undecodable record leaves the output null");
+    Require(fclose_nid_postfix(&undecodableStream) == 0, "close borrowed PEM file after the undecodable record");
 }
 
 std::uint64_t ErrorCode(int library, int reason) {

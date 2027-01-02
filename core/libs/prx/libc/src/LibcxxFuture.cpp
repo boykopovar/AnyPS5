@@ -8,9 +8,11 @@
 // https://github.com/llvm/llvm-project/blob/6009708b4367171ccdbf4b5905cb6a803753fe18/libcxx/src/future.cpp
 
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/exceptions/Runtime.hpp"
 
 #include <atomic>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <new>
@@ -54,10 +56,32 @@ public:
     GuestUniqueLock lock;
 };
 
+template<typename TValue>
+bool CopyIn(TValue& destination, const TValue* source) {
+    if (!source) return false;
+    const int savedErrno = errno;
+    const bool ok = GuestCopyIn_nid_no_patch(&destination, source, sizeof(destination));
+    errno = savedErrno;
+    return ok;
+}
+
+template<typename TValue>
+bool CopyOut(TValue* destination, const TValue& value) {
+    if (!destination) return false;
+    const int savedErrno = errno;
+    const bool ok = GuestCopyOut_nid_no_patch(destination, &value, sizeof(value));
+    errno = savedErrno;
+    return ok;
+}
+
 using StateSlot = void (APS5_VABI *)(LibcxxAssocSubState*);
 
 StateSlot Slot(const LibcxxAssocSubState* state, std::size_t index) {
-    return reinterpret_cast<StateSlot>(const_cast<void*>(static_cast<const void* const*>(state->vtable)[index]));
+    const void* vtable = nullptr;
+    if (!CopyIn(vtable, &state->vtable) || !vtable) GuestFault_nid_no_patch("std::__1::__assoc_sub_state");
+    void* entry = nullptr;
+    if (!CopyIn(entry, static_cast<void* const*>(vtable) + index) || !entry) GuestFault_nid_no_patch("std::__1::__assoc_sub_state");
+    return reinterpret_cast<StateSlot>(entry);
 }
 
 std::type_info* FutureErrorType() {
@@ -137,17 +161,13 @@ void APS5_VABI DeleteState_nid_no_patch(LibcxxAssocSubState* state) {
     _ZdlPv_nid_postfix(state);
 }
 
-[[noreturn]] void APS5_VABI ExecuteState_nid_no_patch(LibcxxAssocSubState*) {
-    ThrowFutureError(NoState);
-}
-
 }
 
 extern "C" {
 
 constinit const LibcException::LibcxxAssocSubStateVtable _ZTVNSt3__117__assoc_sub_stateE_nid_postfix {
     0, &_ZTINSt3__117__assoc_sub_stateE_nid_postfix, DestroyState_nid_no_patch, DeleteState_nid_no_patch,
-    _ZNSt3__117__assoc_sub_state16__on_zero_sharedEv_nid_postfix, ExecuteState_nid_no_patch,
+    _ZNSt3__117__assoc_sub_state16__on_zero_sharedEv_nid_postfix, _ZNSt3__117__assoc_sub_state9__executeEv_nid_postfix,
 };
 
 void APS5_VABI _ZNSt3__117__assoc_sub_state16__on_zero_sharedEv_nid_postfix(LibcxxAssocSubState* self) noexcept {
@@ -163,13 +183,15 @@ void APS5_VABI _ZNSt3__117__assoc_sub_state9set_valueEv_nid_postfix(LibcxxAssocS
 
 void APS5_VABI _ZNSt3__117__assoc_sub_state13set_exceptionESt13exception_ptr_nid_postfix(
     LibcxxAssocSubState* self, const GuestLibcxxExceptionPointer* exception) {
+    void* incoming = nullptr;
+    if (!CopyIn(incoming, exception ? &exception->object : nullptr)) GuestFault_nid_no_patch(__func__);
     StateLock guard(self);
     if (HasValue(self)) ThrowFutureError(PromiseAlreadySatisfied);
     void* previous = self->exception.object;
-    if (previous != exception->object) {
-        __cxa_increment_exception_refcount_nid_postfix(exception->object);
+    if (previous != incoming) {
+        __cxa_increment_exception_refcount_nid_postfix(incoming);
         __cxa_decrement_exception_refcount_nid_postfix(previous);
-        self->exception.object = exception->object;
+        self->exception.object = incoming;
     }
     self->state |= Ready;
     _ZNSt3__118condition_variable10notify_allEv_nid_postfix(&self->condition);
@@ -184,9 +206,19 @@ void APS5_VABI _ZNSt3__117__assoc_sub_state4waitEv_nid_postfix(LibcxxAssocSubSta
     SubWait(self, &guard.lock);
 }
 
+void APS5_VABI _ZNSt3__117__assoc_sub_state4copyEv_nid_postfix(LibcxxAssocSubState* self) {
+    StateLock guard(self);
+    SubWait(self, &guard.lock);
+    if (self->exception.object != nullptr) _ZSt17rethrow_exceptionSt13exception_ptr_nid_postfix(&self->exception);
+}
+
+[[noreturn]] void APS5_VABI _ZNSt3__117__assoc_sub_state9__executeEv_nid_postfix(LibcxxAssocSubState*) {
+    ThrowFutureError(NoState);
+}
+
 void APS5_VABI _ZNSt3__16futureIvEC1EPNS_17__assoc_sub_stateE_nid_postfix(LibcException::LibcxxFutureVoid* self, LibcxxAssocSubState* state) {
     if (!state) throw std::invalid_argument("std::__1::future<void>: null shared state");
-    self->state = state;
+    if (!CopyOut(&self->state, state)) GuestFault_nid_no_patch(__func__);
     StateLock guard(state);
     if ((state->state & FutureAttached) != 0) ThrowFutureError(FutureAlreadyRetrieved);
     AddShared(state);
@@ -194,16 +226,43 @@ void APS5_VABI _ZNSt3__16futureIvEC1EPNS_17__assoc_sub_stateE_nid_postfix(LibcEx
 }
 
 void APS5_VABI _ZNSt3__16futureIvED1Ev_nid_postfix(LibcException::LibcxxFutureVoid* self) noexcept {
-    if (self->state) ReleaseShared(self->state);
+    LibcxxAssocSubState* state = nullptr;
+    if (!CopyIn(state, self ? &self->state : nullptr)) GuestFault_nid_no_patch(__func__);
+    if (state) ReleaseShared(state);
+}
+
+void APS5_VABI _ZNSt3__16futureIvE3getEv_nid_postfix(LibcException::LibcxxFutureVoid* self) {
+    struct Release {
+        LibcxxAssocSubState* state;
+        ~Release() { ReleaseShared(state); }
+    };
+    LibcxxAssocSubState* state = nullptr;
+    if (!CopyIn(state, self ? &self->state : nullptr)) GuestFault_nid_no_patch(__func__);
+    if (!state) throw std::invalid_argument("std::__1::future<void>::get: null shared state");
+    LibcxxAssocSubState* cleared = nullptr;
+    if (!CopyOut(&self->state, cleared)) GuestFault_nid_no_patch(__func__);
+    const Release release {state};
+    _ZNSt3__117__assoc_sub_state4copyEv_nid_postfix(state);
+}
+
+void APS5_VABI _ZNSt3__113shared_futureIvED1Ev_nid_postfix(LibcException::LibcxxFutureVoid* self) noexcept {
+    LibcxxAssocSubState* state = nullptr;
+    if (!CopyIn(state, self ? &self->state : nullptr)) GuestFault_nid_no_patch(__func__);
+    if (state) ReleaseShared(state);
 }
 
 void APS5_VABI _ZNSt3__17promiseIvEC1Ev_nid_postfix(LibcException::LibcxxPromiseVoid* self) {
     void* storage = _Znwm_nid_postfix(sizeof(LibcxxAssocSubState));
-    self->state = new (storage) LibcxxAssocSubState {&_ZTVNSt3__117__assoc_sub_stateE_nid_postfix.destroy, 0, {nullptr}, nullptr, nullptr, 0};
+    auto* state = new (storage) LibcxxAssocSubState {&_ZTVNSt3__117__assoc_sub_stateE_nid_postfix.destroy, 0, {nullptr}, nullptr, nullptr, 0};
+    if (!CopyOut(&self->state, state)) {
+        DeleteState_nid_no_patch(state);
+        GuestFault_nid_no_patch(__func__);
+    }
 }
 
 void APS5_VABI _ZNSt3__17promiseIvED1Ev_nid_postfix(LibcException::LibcxxPromiseVoid* self) noexcept {
-    LibcxxAssocSubState* state = self->state;
+    LibcxxAssocSubState* state = nullptr;
+    if (!CopyIn(state, self ? &self->state : nullptr)) GuestFault_nid_no_patch(__func__);
     if (!state) return;
     if (!HasValue(state) && UseCount(state) > 1) {
         GuestLibcxxExceptionPointer broken = FutureErrorPointer(BrokenPromise);
@@ -215,20 +274,26 @@ void APS5_VABI _ZNSt3__17promiseIvED1Ev_nid_postfix(LibcException::LibcxxPromise
 
 LibcException::LibcxxFutureVoid* APS5_VABI _ZNSt3__17promiseIvE10get_futureEv_nid_postfix(
     LibcException::LibcxxFutureVoid* result, LibcException::LibcxxPromiseVoid* self) {
-    if (!self->state) ThrowFutureError(NoState);
-    _ZNSt3__16futureIvEC1EPNS_17__assoc_sub_stateE_nid_postfix(result, self->state);
+    LibcxxAssocSubState* state = nullptr;
+    if (!CopyIn(state, self ? &self->state : nullptr)) GuestFault_nid_no_patch(__func__);
+    if (!state) ThrowFutureError(NoState);
+    _ZNSt3__16futureIvEC1EPNS_17__assoc_sub_stateE_nid_postfix(result, state);
     return result;
 }
 
 void APS5_VABI _ZNSt3__17promiseIvE9set_valueEv_nid_postfix(LibcException::LibcxxPromiseVoid* self) {
-    if (!self->state) ThrowFutureError(NoState);
-    _ZNSt3__117__assoc_sub_state9set_valueEv_nid_postfix(self->state);
+    LibcxxAssocSubState* state = nullptr;
+    if (!CopyIn(state, self ? &self->state : nullptr)) GuestFault_nid_no_patch(__func__);
+    if (!state) ThrowFutureError(NoState);
+    _ZNSt3__117__assoc_sub_state9set_valueEv_nid_postfix(state);
 }
 
 void APS5_VABI _ZNSt3__17promiseIvE13set_exceptionESt13exception_ptr_nid_postfix(
     LibcException::LibcxxPromiseVoid* self, const GuestLibcxxExceptionPointer* exception) {
-    if (!self->state) ThrowFutureError(NoState);
-    _ZNSt3__117__assoc_sub_state13set_exceptionESt13exception_ptr_nid_postfix(self->state, exception);
+    LibcxxAssocSubState* state = nullptr;
+    if (!CopyIn(state, self ? &self->state : nullptr)) GuestFault_nid_no_patch(__func__);
+    if (!state) ThrowFutureError(NoState);
+    _ZNSt3__117__assoc_sub_state13set_exceptionESt13exception_ptr_nid_postfix(state, exception);
 }
 
 }

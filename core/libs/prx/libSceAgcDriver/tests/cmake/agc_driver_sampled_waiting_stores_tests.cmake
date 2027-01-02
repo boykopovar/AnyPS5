@@ -1,0 +1,8 @@
+if(BUILD_TESTING)
+    set_tests_properties(agc_driver_sampled_waiting_stores PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1" TIMEOUT 30)
+    add_test(NAME agc_driver_sampled_waiting_stores_unimported COMMAND agc_driver_sampled_waiting_stores_tests)
+    set_tests_properties(agc_driver_sampled_waiting_stores_unimported PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_NO_HOST_IMPORT=1" SKIP_RETURN_CODE 77 TIMEOUT 30)
+    if(WIN32)
+        set_tests_properties(agc_driver_sampled_waiting_stores_unimported PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+endif()

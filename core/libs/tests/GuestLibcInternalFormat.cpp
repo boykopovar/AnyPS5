@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <stdexcept>
 #include <string>
 
 static void Check(bool condition, int line) {
@@ -36,6 +37,17 @@ static int APS5_VABI WriteFormatted(FileStream* stream, const char* format, ...)
     va_end(args);
 #endif
     return result;
+}
+
+template <typename Fn>
+bool Faults(Fn&& fn) {
+    try {
+        fn();
+    } catch (const std::runtime_error& error) {
+        return std::strstr(error.what(), "__vfprintf_nid_postfix") != nullptr &&
+            std::strstr(error.what(), "faults on") != nullptr;
+    }
+    return false;
 }
 
 int main() {
@@ -64,11 +76,11 @@ int main() {
     closedStream.Close();
     *__error_nid_postfix() = 0;
     Require(WriteFormatted(&closedStream, "test") == -1);
-    Require(*__error_nid_postfix() == 9);
+    Require(*__error_nid_postfix() == 0);
 
     *__error_nid_postfix() = 0;
-    Require(WriteFormatted(nullptr, "test") == -1);
-    Require(*__error_nid_postfix() == 9);
+    Require(Faults([] { __vfprintf_nid_postfix(nullptr, "test", nullptr); }));
+    Require(*__error_nid_postfix() == 0);
 
     return 0;
 }

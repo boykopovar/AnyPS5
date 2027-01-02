@@ -83,11 +83,20 @@ void testWriteAddressAboveBit48() {
     check(storage.buffer.cursor_up == storage.words.data() + 9 && storage.words[9] == Sentinel, "COND_WRITE cursor advance for a write address above bit 48");
 }
 
+void testPollAddressAboveBit48() {
+    Storage storage;
+    const auto* packet = sceAgcCbCondWrite(&storage.buffer, 3, 1, at(0x0000112233445560u), 0xc1c2c3c4u, at(~std::uintptr_t{0}), ~0u, ~0u);
+    check(packet == storage.words.data(), "COND_WRITE refused a poll address above bit 48");
+    const std::array<std::uint32_t, 9> expected{0xc0074500u, 0x113u, 0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu, 0x33445560u, 0x00001122u, 0xc1c2c3c4u};
+    for (std::size_t index = 0; index < expected.size(); ++index) check(packet[index] == expected[index], "COND_WRITE packet mismatch for a poll address above bit 48");
+    check(storage.buffer.cursor_up == storage.words.data() + 9 && storage.words[9] == Sentinel, "COND_WRITE cursor advance for a poll address above bit 48");
+}
+
 void testInvalid() {
     Storage storage;
+    storage.buffer.cursor_down = storage.words.data() + 8;
     const auto before = storage.words;
-    const auto write = at(0x2000u);
-    expectFailure([&] { sceAgcCbCondWrite(&storage.buffer, 3, 1, write, 0, at(0x0001000000000000u), 0, 0); });
+    expectFailure([&] { sceAgcCbCondWrite(&storage.buffer, 3, 1, at(0x2000u), 0, at(0x3000u), 0, 0); });
     check(storage.words == before && storage.buffer.cursor_up == storage.words.data(), "failed COND_WRITE modified the buffer");
 }
 }
@@ -97,6 +106,7 @@ int main() {
         testPacket();
         testConsoleArguments();
         testWriteAddressAboveBit48();
+        testPollAddressAboveBit48();
         testInvalid();
         std::puts("AGC COND_WRITE tests passed");
         return 0;

@@ -164,6 +164,29 @@ void TestBigAppList(TList list) {
     Require(appIds[0] == Sentinel && appIds[1] == Sentinel && count == 0xdeadbeefu);
 }
 
+template<typename TStatus, typename TList>
+void TestLocalProcessStatusList(TList list) {
+    std::array<TStatus, 17> statuses{};
+    std::memset(statuses.data(), 0x5a, sizeof(statuses));
+    for (const std::uint32_t capacity : {0u, 1u, 16u}) {
+        std::uint32_t count = 0xdeadbeefu;
+        Require(list(statuses.data(), capacity, &count) == SYSTEM_SERVICE_OK && count == 0);
+    }
+    for (const std::uint32_t capacity : {17u, 64u, 0xffffffffu}) {
+        std::uint32_t count = 0xdeadbeefu;
+        Require(list(statuses.data(), capacity, &count) == LNC_UTIL_ERROR_INVALID_ARGUMENT && count == 0xdeadbeefu);
+    }
+    std::uint32_t count = 0xdeadbeefu;
+    Require(list(nullptr, 16, &count) == LNC_UTIL_ERROR_INVALID_ARGUMENT && count == 0xdeadbeefu);
+    Require(list(nullptr, 0, &count) == LNC_UTIL_ERROR_INVALID_ARGUMENT && count == 0xdeadbeefu);
+    Require(list(statuses.data(), 16, nullptr) == LNC_UTIL_ERROR_INVALID_ARGUMENT);
+    errno = 71;
+    Require(list(statuses.data(), 16, reinterpret_cast<std::uint32_t*>(0x10)) == LNC_UTIL_ERROR_INVALID_ARGUMENT);
+    Require(errno == 71);
+    const auto* bytes = reinterpret_cast<const unsigned char*>(statuses.data());
+    for (std::size_t index = 0; index < sizeof(statuses); ++index) Require(bytes[index] == 0x5a);
+}
+
 template<typename TValue, typename TQuery>
 void TestRunningAppAnswer(TQuery query, TValue expected, TValue sentinel, int nullOutputResult) {
     const std::int32_t runningAppId = sceSystemServiceGetAppIdOfRunningBigApp();
@@ -296,6 +319,11 @@ void TestLncUtilInitialize(const char* program) {
     Require(sceLncUtilGetAppIdListOfBigApp(nullptr, 1, &count) == LNC_UTIL_ERROR_INVALID_ARGUMENT);
     Require(sceSystemServiceGetAppIdListOfBigApp(appIds, 4, &count) == LNC_UTIL_ERROR_INVALID_ARGUMENT);
     Require(appIds[0] == Sentinel && appIds[1] == Sentinel && count == 0xdeadbeefu);
+    LncLocalProcessStatus statuses[1]{};
+    Require(sceLncUtilGetLocalProcessStatusList(statuses, 1, &count) == LNC_UTIL_ERROR_NOT_INITIALIZED);
+    Require(sceSystemServiceGetLocalProcessStatusList(reinterpret_cast<SystemServiceLocalProcessStatus*>(statuses), 1, &count) == LNC_UTIL_ERROR_NOT_INITIALIZED);
+    Require(sceLncUtilGetLocalProcessStatusList(statuses, 17, &count) == LNC_UTIL_ERROR_INVALID_ARGUMENT);
+    Require(count == 0xdeadbeefu);
     Require(sceLncUtilInitialize() == SYSTEM_SERVICE_OK);
     Require(sceLncUtilInitialize() == SYSTEM_SERVICE_OK);
     Require(sceLncUtilInitialize() == SYSTEM_SERVICE_OK);
@@ -372,6 +400,10 @@ void TestRunningBigApp() {
     Require(sceLncUtilGetAppIdOfRunningBigApp() == sceSystemServiceGetAppIdOfRunningBigApp());
     TestBigAppList(sceLncUtilGetAppIdListOfBigApp);
     TestBigAppList(sceSystemServiceGetAppIdListOfBigApp);
+    TestLocalProcessStatusList<LncLocalProcessStatus>(sceLncUtilGetLocalProcessStatusList);
+    TestLocalProcessStatusList<LncLocalProcessStatus>([](LncLocalProcessStatus* statuses, std::uint32_t capacity, std::uint32_t* count) {
+        return sceSystemServiceGetLocalProcessStatusList(reinterpret_cast<SystemServiceLocalProcessStatus*>(statuses), capacity, count);
+    });
 }
 
 void TestRemoteSharePlayCpuBudget() {

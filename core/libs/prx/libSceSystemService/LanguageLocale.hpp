@@ -148,6 +148,10 @@ inline constexpr Row IberianRows[] = {
     {"pt", "", "ST", PortuguesePortugal},
     {"pt", "", "TL", PortuguesePortugal},
     {"pt", "", "MO", PortuguesePortugal},
+    {"pt", "", "CH", PortuguesePortugal},
+    {"pt", "", "FR", PortuguesePortugal},
+    {"pt", "", "GQ", PortuguesePortugal},
+    {"pt", "", "LU", PortuguesePortugal},
 };
 
 inline constexpr Row ChineseRows[] = {

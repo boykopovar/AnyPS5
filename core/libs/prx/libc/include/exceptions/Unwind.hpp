@@ -261,6 +261,7 @@ struct Frame {
     std::intptr_t dataAlign {};
     unsigned returnRegister {};
     bool signal {};
+    Byte pointerEncoding {};
 #ifdef __APPLE__
     bool useCompact {};
     std::uint32_t compactEncoding {};
@@ -273,7 +274,7 @@ struct Frame {
 #endif
 };
 
-inline bool DecodeRange(Frame& frame, const Lookup& query, const Byte*& p, const char*& augmentation, Byte& lsdaEncoding) {
+inline bool DecodeRange(Frame& frame, const Lookup& query, const Byte*& p, const char*& augmentation, Byte& lsdaEncoding, bool resolveIndirect = true) {
     if (!query.fde) return false;
     p = query.fde;
     if (query.fdeBegin && p < query.fdeBegin) return false;
@@ -353,7 +354,7 @@ inline bool DecodeRange(Frame& frame, const Lookup& query, const Byte*& p, const
             case 'P': {
                 Byte encoding {};
                 if (!TryRead(c, end, encoding)) return false;
-                if (!TryEncoded(c, end, encoding, frame.personality, query.data, 0, query.text)) return false;
+                if (!TryEncoded(c, end, encoding, frame.personality, query.data, 0, query.text, resolveIndirect)) return false;
                 break;
             }
             case 'S': frame.signal = true; break;
@@ -363,7 +364,8 @@ inline bool DecodeRange(Frame& frame, const Lookup& query, const Byte*& p, const
         c = end;
     } else if (augmentation < augmentationEnd) return false;
     frame.cieBegin = c;
-    if (!TryEncoded(p, frame.end, pointerEncoding, frame.start, query.data, 0, query.text)) return false;
+    frame.pointerEncoding = pointerEncoding;
+    if (!TryEncoded(p, frame.end, pointerEncoding, frame.start, query.data, 0, query.text, resolveIndirect)) return false;
     if (!TryEncoded(p, frame.end, pointerEncoding & 15, frame.length)) return false;
     return true;
 }

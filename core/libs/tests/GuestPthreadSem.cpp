@@ -1,11 +1,13 @@
 #include "prx/libkernel/KernelErrors.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/GuestErrno.hpp"
 #include "SceTypes.hpp"
 #include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <limits>
 #include <stdexcept>
@@ -29,7 +31,7 @@ static void CheckValueLimit() {
     const unsigned int invalidValues[] = {maximum + 1u, std::numeric_limits<unsigned int>::max()};
     int value = -1;
     for (const unsigned int initial : invalidValues) {
-        Require(scePthreadSemInit(&sem, 0, initial, nullptr) == SCE_KERNEL_ERROR_EINVAL);
+        Require(scePthreadSemInit(&sem, 0, initial, nullptr) == static_cast<int>(0x8001ffffu));
         Require(sem == original);
         Require(scePthreadSemGetvalue(&sem, &value) == SCE_OK && value == 7);
     }
@@ -155,6 +157,53 @@ static void CheckBadPointers() {
     Require(scePthreadSemDestroy(readOnlySem) == SCE_KERNEL_ERROR_EINVAL);
 }
 
+template <typename Call>
+static bool Answers(const char* name, int result, int error, Call call) {
+    *__error_nid_postfix() = 77;
+    int actual = 0;
+    try {
+        actual = call();
+    } catch (const std::exception& exception) {
+        std::fprintf(stderr, "%s: threw \"%s\"; expected 0x%x errno %d\n", name, exception.what(), static_cast<unsigned>(result), error);
+        return false;
+    }
+    const int actualError = *__error_nid_postfix();
+    if (actual == result && actualError == error) return true;
+    std::fprintf(stderr, "%s: result 0x%x errno %d; expected 0x%x errno %d\n", name, static_cast<unsigned>(actual), actualError, static_cast<unsigned>(result), error);
+    return false;
+}
+
+static void CheckInvalidSemaphores() {
+    constexpr int invalid = SCE_KERNEL_ERROR_EINVAL;
+    bool passed = true;
+    int value = 0x5a5a;
+    PthreadSem zeroed = nullptr;
+    PthreadSem destroyed = nullptr;
+    Require(scePthreadSemInit(&destroyed, 0, 0, nullptr) == SCE_OK);
+    Require(scePthreadSemDestroy(&destroyed) == SCE_OK);
+    struct Slot { const char* state; PthreadSem* sem; };
+    for (const Slot& slot : {Slot{"zeroed", &zeroed}, Slot{"destroyed", &destroyed}}) {
+        std::fprintf(stderr, "%s slot\n", slot.state);
+        passed &= Answers("post", invalid, 22, [&] { return scePthreadSemPost(slot.sem); });
+        passed &= Answers("get value", invalid, 22, [&] { return scePthreadSemGetvalue(slot.sem, &value); });
+        passed &= Answers("wait", invalid, 22, [&] { return scePthreadSemWait(slot.sem); });
+        passed &= Answers("try wait", invalid, 22, [&] { return scePthreadSemTrywait(slot.sem); });
+        passed &= Answers("timed wait", invalid, 22, [&] { return scePthreadSemTimedwait(slot.sem, 1000); });
+        passed &= Answers("destroy", invalid, 22, [&] { return scePthreadSemDestroy(slot.sem); });
+    }
+    Require(value == 0x5a5a);
+    PthreadSem sem = nullptr;
+    passed &= Answers("init, value 0x80000000", static_cast<int>(0x8001ffffu), 22, [&] { return scePthreadSemInit(&sem, 0, 0x80000000u, nullptr); });
+    passed &= Answers("init, value 0xffffffff", static_cast<int>(0x8001ffffu), 22, [&] { return scePthreadSemInit(&sem, 0, 0xffffffffu, nullptr); });
+    passed &= Answers("init", SCE_OK, 77, [&] { return scePthreadSemInit(&sem, 0, 0, nullptr); });
+    passed &= Answers("timed wait, timeout", SCE_KERNEL_ERROR_ETIMEDOUT, 60, [&] { return scePthreadSemTimedwait(&sem, 1000); });
+    passed &= Answers("post", SCE_OK, 77, [&] { return scePthreadSemPost(&sem); });
+    passed &= Answers("get value", SCE_OK, 77, [&] { return scePthreadSemGetvalue(&sem, &value); });
+    passed &= Answers("timed wait", SCE_OK, 77, [&] { return scePthreadSemTimedwait(&sem, 1000); });
+    passed &= Answers("destroy", SCE_OK, 77, [&] { return scePthreadSemDestroy(&sem); });
+    Require(passed);
+}
+
 struct CancellableWaitContext {
     PthreadSem* sem = nullptr;
     std::atomic<bool> waiting{false};
@@ -168,6 +217,7 @@ static void* APS5_VABI CancellableWaiter(void* arg) {
 }
 
 int main() {
+    CheckInvalidSemaphores();
     CheckBadPointers();
     CheckValueLimit();
 
@@ -264,17 +314,13 @@ int main() {
         std::atomic<int> postResult{-1};
         std::thread concurrentPost([&] {
             postStarted.store(true, std::memory_order_release);
-            try {
-                postResult = scePthreadSemPost(&queuedSem);
-            } catch (const std::exception&) {
-                postResult = -2;
-            }
+            postResult = scePthreadSemPost(&queuedSem);
         });
         while (!postStarted.load(std::memory_order_acquire)) {
             std::this_thread::yield();
         }
         Require(scePthreadSemDestroy(&queuedSem) == SCE_OK);
         concurrentPost.join();
-        Require(postResult == SCE_OK || postResult == SCE_KERNEL_ERROR_EINVAL || postResult == -2);
+        Require(postResult == SCE_OK || postResult == SCE_KERNEL_ERROR_EINVAL);
     }
 }

@@ -25,6 +25,7 @@ from collections import defaultdict
 from pathlib import Path
 import zlib
 
+from ab_split import open_log
 from performance_compare import unique_json_object
 from trace_digest import load_trace
 
@@ -155,27 +156,48 @@ def linked_operations(rows):
     for index in sorted(range(len(rows)), key=lambda i: (rows[i]["start_us"], i)):
         row = rows[index]
         costs[index] = row["end_us"] - row["start_us"]
+        if not math.isfinite(costs[index]):
+            raise ValueError(f"operation {index} has a nonfinite duration")
         for token in dict.fromkeys(row.get("waits", [])):
             if token not in producers:
                 external.append(dict(waiter=index, token=token))
                 continue
             source = producers[token]
-            gap = row["start_us"] - rows[source]["end_us"]
-            if gap < 0:
+            producer_end = rows[source]["end_us"]
+            if row["start_us"] < producer_end:
                 raise ValueError("wait precedes producer completion")
+            gap = row["start_us"] - producer_end
+            if not math.isfinite(gap):
+                raise ValueError(f"operation {index} has a nonfinite synchronization gap")
             links.append(dict(source=source, target=index, token=token, gap_us=gap))
-            if index not in previous or costs[source] > costs[previous[index]]:
+            if (index not in previous or costs[source] > costs[previous[index]] or
+                    (costs[source] == costs[previous[index]] and source < previous[index])):
                 previous[index] = source
         if index in previous:
             costs[index] += costs[previous[index]]
+            if not math.isfinite(costs[index]):
+                raise ValueError(f"operation {index} has a nonfinite accumulated cost")
     path = []
     if costs:
         current = max(costs, key=lambda i: (costs[i], -i))
         while current is not None:
             path.append(current)
             current = previous.get(current)
-    return dict(operations=rows, links=links, external=external, critical_path=path[::-1],
-                path_work_us=max(costs.values(), default=0))
+    path.reverse()
+    if path:
+        path_elapsed = rows[path[-1]]["end_us"] - rows[path[0]]["start_us"]
+        path_gap = sum(rows[target]["start_us"] - rows[source]["end_us"]
+                       for source, target in zip(path, path[1:]))
+        if not math.isfinite(path_elapsed):
+            raise ValueError("critical path has a nonfinite elapsed span")
+        if not math.isfinite(path_gap):
+            raise ValueError("critical path has a nonfinite accumulated gap")
+    else:
+        path_elapsed = 0
+        path_gap = 0
+    return dict(operations=rows, links=links, external=external, critical_path=path,
+                path_work_us=max(costs.values(), default=0), path_elapsed_us=path_elapsed,
+                path_gap_us=path_gap)
 
 
 def dot(result):
@@ -188,6 +210,15 @@ def dot(result):
         lines.append(f"  op{i} [label={label},color={colour}];")
     for edge in graph.get("links", []):
         lines.append(f'  op{edge["source"]} -> op{edge["target"]} [label={json.dumps(edge["token"], ensure_ascii=False)}];')
+    external_nodes = {}
+    for edge in graph.get("external", []):
+        token = edge["token"]
+        if token not in external_nodes:
+            node = f"ext{len(external_nodes)}"
+            external_nodes[token] = node
+            label = json.dumps("external " + token, ensure_ascii=False)
+            lines.append(f"  {node} [label={label},shape=box,style=dashed];")
+        lines.append(f'  {external_nodes[token]} -> op{edge["waiter"]} [style=dashed];')
     for i, batch in enumerate(result["batches"]):
         label = "GPU batch " + str(batch["batch"]) + " at " + str(batch["start_us"]) + " us"
         lines.append(f'  b{i} [label={json.dumps(label, ensure_ascii=False)}];')
@@ -257,12 +288,17 @@ def main():
             operations = _load_json_array(args.operations, "operations")
             result["synchronization"] = linked_operations(operations)
         if args.wait_log:
-            with args.wait_log.open(encoding="utf-8", errors="replace") as source:
+            with open_log(args.wait_log) as source:
                 result["hotspots"] = hotspots(source)
+        serialized = json.dumps(result, indent=2, allow_nan=False) + "\n"
         if args.dot:
-            with args.dot.open("x", encoding="utf-8") as output:
-                output.write(dot(result))
-        write_stdout(json.dumps(result, indent=2) + "\n")
+            try:
+                dot_bytes = dot(result).encode("utf-8")
+            except UnicodeEncodeError as error:
+                raise ValueError(f"{args.dot}: DOT output cannot be encoded as UTF-8: {error}") from error
+            with args.dot.open("xb") as dot_output:
+                dot_output.write(dot_bytes)
+        write_stdout(serialized)
     except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError) as error:
         parser.error(str(error))
 

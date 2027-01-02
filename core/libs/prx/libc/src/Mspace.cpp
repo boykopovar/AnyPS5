@@ -1,7 +1,9 @@
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/MallocManagedSize.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cerrno>
 #include <cstdint>
@@ -207,16 +209,32 @@ void CopyGuestBlock(void* destination, const void* source, std::size_t bytes, co
     }
 }
 
-int FillStats(void* handle, MallocManagedSize* stats) {
-    if (!stats || stats->size < sizeof(MallocManagedSize)) return 22;
-    std::lock_guard lock(arenaMutex);
-    auto* arena = Find(handle, false);
-    if (!arena) return 22;
-    const auto system = arena->end - arena->base;
-    stats->maxSystemSize = system;
-    stats->currentSystemSize = system;
-    stats->maxInuseSize = arena->peakInUse;
-    stats->currentInuseSize = arena->inUse;
+int FillStats(const char* function, void* handle, MallocManagedSize* stats) {
+    constexpr int Rejected = 1;
+    const int savedErrno = errno;
+    std::array<std::size_t, 4> counters;
+    {
+        std::unique_lock lock(arenaMutex);
+        const auto* arena = Find(handle, false);
+        if (!arena) {
+            lock.unlock();
+            const bool readable = GuestReadable_nid_no_patch(handle, 1);
+            errno = savedErrno;
+            if (!readable) GuestFault_nid_no_patch(function);
+            return 22;
+        }
+        const auto system = arena->end - arena->base;
+        counters = {system, system, arena->peakInUse, arena->inUse};
+    }
+    if (!stats) return 0;
+    std::array<std::uint16_t, 2> header;
+    const bool read = GuestCopyIn_nid_no_patch(header.data(), stats, sizeof(header));
+    errno = savedErrno;
+    if (!read) GuestFault_nid_no_patch(function);
+    if (header[0] != sizeof(MallocManagedSize) || header[1] != 1) return Rejected;
+    const bool written = GuestCopyOut_nid_no_patch(&stats->maxSystemSize, counters.data(), sizeof(counters));
+    errno = savedErrno;
+    if (!written) GuestFault_nid_no_patch(function);
     return 0;
 }
 
@@ -428,7 +446,7 @@ void* APS5_VABI sceLibcMspaceReallocalign_nid_postfix(void* handle, void* pointe
 }
 
 int APS5_VABI sceLibcMspaceMallocStats_nid_no_patch(void* handle, MallocManagedSize* stats) {
-    return FillStats(handle, stats);
+    return FillStats("sceLibcMspaceMallocStats", handle, stats);
 }
 
 int APS5_VABI sceLibcMspaceMallocStats_nid_postfix(void* handle, MallocManagedSize* stats) {
@@ -436,7 +454,7 @@ int APS5_VABI sceLibcMspaceMallocStats_nid_postfix(void* handle, MallocManagedSi
 }
 
 int APS5_VABI sceLibcMspaceMallocStatsFast_nid_no_patch(void* handle, MallocManagedSize* stats) {
-    return FillStats(handle, stats);
+    return FillStats("sceLibcMspaceMallocStatsFast", handle, stats);
 }
 
 int APS5_VABI sceLibcMspaceMallocStatsFast_nid_postfix(void* handle, MallocManagedSize* stats) {

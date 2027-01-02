@@ -291,14 +291,32 @@ int LibreSslAddedObjectLongNameNid_nid_no_patch(const char* name) {
     return 0;
 }
 
+std::string CopyGuestText(const char* source, const char* function) {
+    std::string out;
+    constexpr std::size_t pageSize = 4096;
+    char chunk[pageSize];
+    auto address = reinterpret_cast<std::uintptr_t>(source);
+    while (true) {
+        const std::size_t step = pageSize - address % pageSize;
+        if (!GuestCopyIn_nid_no_patch(chunk, reinterpret_cast<const void*>(address), step)) GuestFault_nid_no_patch(function);
+        if (const void* end = std::memchr(chunk, 0, step)) {
+            out.append(chunk, static_cast<std::size_t>(static_cast<const char*>(end) - chunk));
+            return out;
+        }
+        out.append(chunk, step);
+        address += step;
+    }
+}
+
 int APS5_VABI OBJ_create_nid_postfix(const char* oid, const char* shortName, const char* longName) {
     if (!oid) throw std::invalid_argument("OBJ_create: null OID text");
-    std::vector<unsigned char> content = TextToContent(oid);
+    const std::string localOid = CopyGuestText(oid, __func__);
+    std::vector<unsigned char> content = TextToContent(localOid.c_str());
     if (content.empty()) return 0;
     auto added = std::make_unique<AddedObject>();
     added->data = std::move(content);
-    if (shortName) added->shortName = shortName;
-    if (longName) added->longName = longName;
+    if (shortName) added->shortName = CopyGuestText(shortName, __func__);
+    if (longName) added->longName = CopyGuestText(longName, __func__);
     std::lock_guard lock(mutex);
     EnsureCapacity(objects);
     EnsureCapacity(byNid);
