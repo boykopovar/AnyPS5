@@ -138,6 +138,7 @@ std::shared_ptr<StorageTexture> CachedStorageLayers(const Context& context, cons
 // Whether `image` is still the storage cache's image of its surface (what CachedStorageSurface
 // would return); a true answer counts as a use for the cache's eviction order, as a lookup would.
 bool StorageImageCached(const Context& context, const StorageTexture* image);
+bool SharesStorageSurface(const Context& context, const GuestTextureResource& a, const GuestTextureResource& b);
 struct StorageImageKeys {
     std::uint64_t dccAddress = 0;
     bool dccAlphaOnMsb = false;

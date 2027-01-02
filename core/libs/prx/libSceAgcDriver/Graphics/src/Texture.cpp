@@ -8296,7 +8296,7 @@ std::vector<std::shared_ptr<StorageTexture>> StorageTexture::overlappingPending(
 std::shared_ptr<StorageTexture> StorageTexture::StoreForQueuedReads(const GuestTextureResource& used, std::uint64_t usedBytes) {
     for (const auto& image : overlappingPending(used.baseAddress, static_cast<std::size_t>(usedBytes))) {
         const auto& own = image->descriptor;
-        const bool same = own.baseAddress == used.baseAddress && own.width == used.width && own.height == used.height && own.depthOrLastArray == used.depthOrLastArray && own.baseArray == used.baseArray && own.mipCount == used.mipCount && own.tileMode == used.tileMode && own.dimension == used.dimension && own.format == used.format;
+        const bool same = own.dimension == used.dimension && own.format == used.format && SharesStorageSurface(image->context, own, used);
         const auto bytes = static_cast<std::size_t>(image->guestBytes);
         if (same || !AgcDriver::DriverDetail::DrawPipeline::HeldReads(own.baseAddress, bytes)) continue;
         if (AgcDriver::DriverDetail::DrawPipeline::HeldReads(own.baseAddress, bytes, image->writePosition)) return image;

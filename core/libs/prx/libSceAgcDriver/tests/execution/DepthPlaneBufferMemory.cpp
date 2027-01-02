@@ -1036,6 +1036,7 @@ struct RowStep {
     std::uint32_t row = 0;
     std::uint32_t height = 256;
     std::uint32_t layer = 0;
+    std::uint32_t pipeBankXor = 0;
 };
 
 struct RowOrder {
@@ -1053,6 +1054,7 @@ const std::vector<RowOrder>& RowOrders() {
         {"512 rows before 255", {{Store, 22, 5, 512}, {Store, 22, 0, 255}, {Load, 22, 5, 255}, {Load, 22, 0, 512}}},
         {"255 rows before 512", {{Store, 22, 0, 255}, {Store, 22, 5, 512}, {Load, 22, 5, 255}, {Load, 22, 0, 512}}},
         {"one slice beside two arrays", {{Store}, {Store, 22, 0, 256, 1}, {Store, 20, 5, 256, 1}, {Load}, {Load, 22, 5, 256, 1}, {Load, 20, 0, 256, 1}}},
+        {"another pipe and bank XOR", {{Store}, {Store, 22, 5, 256, 0, 0x100}, {Load}, {Load, 22, 5, 256, 0, 0x100}}},
         {"a queued read in between", {{Store}, {ReadBehind}, {Store, 20, 5}, {Load}, {Load, 20, 5}}},
         {"a queued read before an image is written again", {{ReadBehind}, {Store, 20}, {Store, 22, 5}, {ReadBehind}, {Store, 20, 200}, {Load, 22, 200}}},
         {"two queued reads", {{ReadBehind}, {Store, 20}, {Store, 22, 5}, {Store, 22, 200}, {ReadBehind}, {Store, 20, 100}, {Load, 22, 100}, {Load, 20, 5}}},
@@ -1092,7 +1094,7 @@ void KeepRowsOfEveryImage(AgcDriver::VulkanDevice& device, const RowOrder& order
                 continue;
             }
             const std::span<const std::uint32_t> code = step.kind == Store ? (step.layer == 0u ? StoreDepthCode : StoreDepthLayerCode) : step.layer == 0u ? LoadCode : LoadLayerCode;
-            const auto seen = RunRow(device, code, address, 256u, step.height, swizzle, step.format, step.layer, step.row, true);
+            const auto seen = RunRow(device, code, address | step.pipeBankXor, 256u, step.height, swizzle, step.format, step.layer, step.row, true);
             if (step.kind == Store) ++stores;
             else Require(RowHolds(seen, 1.0f), "load " + std::to_string(at) + " does not see the store into row " + std::to_string(step.row) + name);
         }

@@ -3180,6 +3180,10 @@ std::uint64_t ReleaseTextureCaches(std::uint64_t bytes, bool newImage) {
     return freed;
 }
 
+bool SharesStorageSurface(const Context& context, const GuestTextureResource& a, const GuestTextureResource& b) {
+    return SurfaceKey(context, a) == SurfaceKey(context, b);
+}
+
 bool StorageImageCached(const Context& context, const StorageTexture* image) {
     auto& cache = StorageTextures();
     std::lock_guard lock(cache.mutex);
