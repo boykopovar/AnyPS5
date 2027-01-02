@@ -960,7 +960,8 @@ UEnumeration* APS5_VABI ures_openAvailableLocales_nid_postfix(const char*, std::
 int APS5_VABI sceIcuLegacyUnknown_jCEAhlQoJXY_nid_no_patch();
 void* APS5_VABI uprv_dl_open_nid_postfix(const char* libName, std::int32_t* status);
 int APS5_VABI sceIcuLegacyUnknown_jERsFgmcFp8_nid_no_patch();
-int APS5_VABI ubrk_openRules_nid_postfix();
+void* APS5_VABI ubrk_openRules_nid_postfix(const char16_t* rules, std::int32_t length, const char16_t* text,
+    std::int32_t textLength, void* parseError, std::int32_t* error);
 int APS5_VABI sceIcuLegacyUnknown_jPIjK59Zpy8_nid_no_patch();
 int APS5_VABI sceIcuLegacyUnknown_jVk_plus__plus_Hzhvi0_nid_no_patch();
 int APS5_VABI sceIcuLegacyUnknown_jWRVaFD48fY_nid_no_patch();

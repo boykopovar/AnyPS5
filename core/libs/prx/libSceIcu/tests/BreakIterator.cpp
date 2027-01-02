@@ -530,6 +530,18 @@ int main(int argc, char** argv) {
         UTextInput();
         ChunkedInput();
         SourceExamples();
+        std::int32_t ruleStatus = 0;
+        auto* custom = ubrk_openRules_nid_postfix(u"[a-z]+ {42}; .;", -1, u"ab!", 3, nullptr, &ruleStatus);
+        Expect(custom && ruleStatus <= 0, "open textual rules");
+        Equal(ubrk_next(custom), 2, "custom boundary");
+        Equal(ubrk_getRuleStatus(custom), 42, "custom tag");
+        ubrk_close(custom);
+        alignas(4) std::array<unsigned char, 72> diagnostic{};
+        ruleStatus = 0;
+        Expect(!ubrk_openRules_nid_postfix(u"[a", 2, nullptr, 0, diagnostic.data(), &ruleStatus) && ruleStatus > 0, "syntax error");
+        Expect(diagnostic[0] != 0 || diagnostic[4] != 0, "parse error location");
+        const auto previous = ruleStatus;
+        Expect(!ubrk_openRules_nid_postfix(u".;", 2, nullptr, 0, nullptr, &ruleStatus) && ruleStatus == previous, "incoming failure");
         Api();
         GuestDefault();
     }

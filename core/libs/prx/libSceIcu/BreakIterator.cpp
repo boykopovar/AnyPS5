@@ -1,4 +1,5 @@
 #include "prx/libSceIcu/BreakIterator.hpp"
+#include "prx/libSceIcu/include/LegacyExports.hpp"
 #include "prx/libSceIcu/DefaultLocaleName.hpp"
 #include "prx/libSceIcu/BreakText.hpp"
 #include "prx/libc/include/General.hpp"
@@ -129,6 +130,17 @@ void* APS5_VABI ubrk_open(std::int32_t type, const char* locale, const char16_t*
 
 void APS5_VABI ubrk_close(void* iterator) {
     ubrk_close_78(static_cast<UBreakIterator*>(iterator));
+}
+
+void* APS5_VABI ubrk_openRules_nid_postfix(const char16_t* rules, std::int32_t length, const char16_t* text,
+    std::int32_t textLength, void* parseError, std::int32_t* error) {
+    if (!error) return nullptr;
+    auto status = LoadStatus(error, __func__);
+    if (U_FAILURE(status)) return nullptr;
+    static_assert(sizeof(UParseError) == 72);
+    auto* result = ubrk_openRules(rules, length, text, textLength, static_cast<UParseError*>(parseError), &status);
+    StoreStatus(error, status, __func__);
+    return result;
 }
 
 void APS5_VABI ubrk_setText(void* iterator, const char16_t* text, std::int32_t length, std::int32_t* error) {
