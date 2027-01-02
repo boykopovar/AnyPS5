@@ -72,6 +72,9 @@ void CheckLineBreaksAndControls() {
     Open(param);
     Paste(std::string("a\r\nb\nc\td\x01" "e\x7f" "f", 13));
     Require(View().text == u"abcdef", "line breaks and controls are not removed from a paste");
+    Publish(ImeHostInputKind::Text, "g\xe2\x80\xa8" "h\xe2\x80\xa9" "i");
+    const auto view = View();
+    Require(view.text == u"abcdefghi" && view.caret == 9, "typed Unicode line breaks moved the dialog caret");
     Close();
 }
 

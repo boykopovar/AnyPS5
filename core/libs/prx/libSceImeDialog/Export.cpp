@@ -12,6 +12,7 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libSceIme/include/ImeComposition.hpp"
+#include "prx/libSceIme/include/ImeHostText.hpp"
 #include "prx/libSceIme/include/ImeInput.hpp"
 #include "prx/libSceIme/include/ImeKeyboardView.hpp"
 
@@ -104,7 +105,7 @@ void Finish(std::uint32_t endStatus) {
 void Insert(Dialog& dialog, const char16_t* units, std::size_t length) {
     std::u16string accepted;
     for (std::size_t i = 0; i < length; ++i) {
-        if (units[i] != u'\n' && units[i] != u'\r') accepted.push_back(units[i]);
+        if (!ImeHostText::IsLineBreak(units[i])) accepted.push_back(units[i]);
     }
     std::size_t count = std::min<std::size_t>(accepted.size(), dialog.maxLength - dialog.text.size());
     if (count > 0 && count < accepted.size() && IsHighSurrogate(accepted[count - 1])) --count;

@@ -116,6 +116,20 @@ void CheckInsertAtCaret() {
 }
 
 void CheckSingleLineAndMultiline() {
+    const char* commit = "a\xe2\x80\xa8" "b\xe2\x80\xa9" "c";
+    {
+        Session session(u"", 3);
+        Publish(ImeHostInputKind::Text, commit);
+        const auto events = Drain();
+        Require(session.Text() == u"abc", "single-line typing spent space on Unicode line breaks");
+        Require(events.size() == 1 && events[0].length == 3, "the edit counts only the retained letters");
+    }
+    {
+        Session session(u"", 5, 0x00000001);
+        Publish(ImeHostInputKind::Text, commit);
+        Drain();
+        Require(session.Text() == u"a\u2028b\u2029c", "multiline typing lost the original separators");
+    }
     {
         Session session(u"", 32);
         Paste("a\r\nb\nc\rd\fe\vf");
