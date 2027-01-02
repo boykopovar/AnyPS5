@@ -1417,9 +1417,9 @@ int32_t APS5_VABI UpdateOnJoinedBreak(char16_t* outText, uint32_t* outTextLength
     }
     if (text == u"a\r\n\r\nb") text = u"a\rZ\n\r\nb";
     if (text == u"ab\r\nb") text.remove_prefix(2);
-    if (text == u"abc\r\ny") {
+    if (text == u"abc\r\ny" || text == u"abc\r\n") {
         g_nestedUpdateRc = sceImeUpdate(Record);
-        text = u"abc\ny";
+        text = text.size() == 5 ? u"abc\n" : u"abc\ny";
     }
     std::memcpy(outText, text.data(), text.size() * sizeof(char16_t));
     *outTextLength = static_cast<uint32_t>(text.size());
@@ -1511,33 +1511,40 @@ void CheckDiscardedCrInsertion() {
     param.filter = reinterpret_cast<ImeTextFilter>(&UpdateOnJoinedBreak);
     Require(sceImeOpen_nid_postfix(&param, nullptr) == 0, "open for discarded insertion");
     Drain();
-    for (const auto move : {ImeHostInputKind::Right, ImeHostInputKind::Left}) {
-        Require(sceImeSetText(u"abc\ny", 5) == 0, "set text with LF");
+    using Input = ImeHostInputKind;
+    constexpr uint32_t left = 1;
+    constexpr uint32_t right = 2;
+    const auto check = [&](const std::u16string& original, const std::vector<Input>& moves,
+                           const std::vector<uint32_t>& steps, uint32_t index) {
+        Require(sceImeSetText(original.c_str(), static_cast<uint32_t>(original.size())) == 0, "set text with LF");
         Caret caret{};
         caret.index = 3;
         Require(sceImeSetCaret(&caret) == 0, "place caret before LF");
         g_nestedUpdateRc = -1;
-        Publish(ImeHostInputKind::Text, "\r");
-        Publish(move);
+        Publish(Input::Text, "\r");
+        for (const auto move : moves) Publish(move);
         const auto events = Drain();
         Require(g_nestedUpdateRc == 0, "navigate during filter");
-        const bool left = move == ImeHostInputKind::Left;
-        const uint32_t index = left ? 2 : 4;
         ImeKeyboardView view;
-        Require(ImeReadKeyboardView_nid_postfix(view) && view.text == u"abc\ny" && view.caret == index,
-                "discarded CR preserves one navigation step");
-        if (left) {
-            Require(events.size() == 3, "compensate the two steps across tentative CRLF");
-            RequireCaretSteps({events[0], events[1]}, 1, 2);
-            RequireCaretSteps({events[2]}, 2, 1);
-        } else {
-            RequireCaretSteps(events, 2, 1);
-        }
-        Publish(ImeHostInputKind::Text, "X");
+        Require(ImeReadKeyboardView_nid_postfix(view) && view.text == original && view.caret == index,
+                "discarded CR preserves navigation");
+        Require(events.size() == steps.size(), "discarded CR caret event count");
+        for (std::size_t i = 0; i < steps.size(); ++i)
+            Require(events[i].id == EventUpdateCaret && events[i].param.caret_move == steps[i], "discarded CR caret step");
+        Publish(Input::Text, "X");
         const auto marker = Drain();
         Require(marker.size() == 1, "only the marker updates text");
-        RequireText(marker[0], EventUpdateText, left ? u"abXc\ny" : u"abc\nXy", index + 1, index, 1);
-    }
+        auto marked = original;
+        marked.insert(index, u"X");
+        RequireText(marker[0], EventUpdateText, marked, index + 1, index, 1);
+    };
+    check(u"abc\ny", {Input::Right}, {right}, 4);
+    check(u"abc\ny", {Input::Left}, {left, left, right}, 2);
+    check(u"abc\ny", {Input::Left, Input::Left}, {left, left, left, right}, 1);
+    check(u"abc\n", {Input::Right}, {right}, 4);
+    check(u"abc\ny", {Input::End}, {right, right}, 5);
+    check(u"abc\ny", {Input::Right, Input::Right}, {right, right}, 5);
+    check(u"abc\ny", {Input::End, Input::Left}, {right, left, right}, 4);
     Require(sceImeClose_nid_postfix() == 0, "close after discarded insertion");
 }
 
