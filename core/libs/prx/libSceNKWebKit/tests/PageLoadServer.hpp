@@ -124,13 +124,18 @@ private:
 
     void Answer(Socket client) {
         const auto release = releases.load();
+        journal.Add("server: connection");
         std::string request;
         char buffer[4096];
         while (request.find("\r\n\r\n") == std::string::npos) {
             const auto received = recv(client, buffer, sizeof(buffer), 0);
-            if (received <= 0 || (request.empty() && buffer[0] == kTlsHandshake)) return CloseSocket(client);
+            if (received <= 0 || (request.empty() && buffer[0] == kTlsHandshake)) {
+                journal.Add("server: no request, recv " + std::to_string(received));
+                return CloseSocket(client);
+            }
             request.append(buffer, static_cast<std::size_t>(received));
         }
+        journal.Add("server: " + request.substr(0, request.find("\r\n")));
         const auto reply = Next(std::move(request));
 #ifdef MSG_NOSIGNAL
         constexpr int flags = MSG_NOSIGNAL;
@@ -148,6 +153,7 @@ private:
             --waitingAnswers;
         }
         CloseSocket(client);
+        journal.Add("server: closed");
     }
 
     Reply Next(std::string request) {

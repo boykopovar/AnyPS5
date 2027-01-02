@@ -5,6 +5,7 @@
 #include "prx/libSceNKWebKit/tests/ProgramSdk.hpp"
 #include "prx/libc/include/General.hpp"
 
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -12,6 +13,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -37,8 +39,33 @@ inline std::uint32_t Program() {
     return version;
 }
 
+class Journal {
+public:
+    void Add(const std::string& text) {
+        const std::lock_guard lock(mutex);
+        const auto time = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - begin).count();
+        lines += std::to_string(time) + " ms: " + text + "\n";
+        if (lines.size() > kLongest) lines.erase(0, lines.find('\n', lines.size() - kLongest) + 1);
+    }
+
+    std::string Text() {
+        const std::lock_guard lock(mutex);
+        return lines;
+    }
+
+private:
+    static constexpr std::size_t kLongest = 6000;
+
+    std::mutex mutex;
+    std::string lines;
+    const std::chrono::steady_clock::time_point begin = std::chrono::steady_clock::now();
+};
+
+inline Journal journal;
+
 inline void Check(bool value, int line) {
     if (value) return;
+    std::fprintf(stderr, "--- last events\n%s", journal.Text().c_str());
     std::fprintf(stderr, "libSceNKWebKit page load check failed at line %d for program %08x\n", line, Program());
     std::abort();
 }
@@ -121,6 +148,7 @@ struct Scene {
         view = WKViewCreate(configuration.Get());
         page = WKViewGetPage(view);
         Listen();
+        journal.Add("new scene");
     }
     Scene(const Scene&) = delete;
     Scene& operator=(const Scene&) = delete;
@@ -144,6 +172,7 @@ struct Scene {
     void Add(const std::string& text) {
         char progress[16];
         std::snprintf(progress, sizeof(progress), " %.2f", WKPageGetEstimatedProgress(page));
+        journal.Add(text);
         events += "\n" + text + " | " + AddressOf(Owned(WKPageCopyActiveURL(page))) + " " + AddressOf(Owned(WKPageCopyProvisionalURL(page))) + " "
             + AddressOf(Owned(WKPageCopyCommittedURL(page))) + " " + AddressOf(Owned(WKPageCopyPendingAPIRequestURL(page))) + progress;
     }
