@@ -147,6 +147,7 @@ void SetMultisampleDccMaterializeHookForTest(void (*hook)());
 void SetMultisampleDccRecreateHookForTest(void (*hook)());
 std::uint64_t MultisampleTargetRangeGeneration();
 std::uint64_t MultisampleClaimSerial();
+void AppendMultisampleColorReadState(std::uint64_t address, std::size_t bytes, std::vector<std::uint64_t>& state);
 std::optional<std::vector<ShaderRecompiler::BdaAbi::Range>> ExcludeMultisampleTargetRanges(
     VkDevice device, std::span<const ShaderRecompiler::BdaAbi::Range> ranges, std::uint64_t& generation);
 void InstallResidentImageReadGuard_nid_no_patch();

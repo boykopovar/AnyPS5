@@ -397,6 +397,10 @@ void DepthPlane(AgcDriver::VulkanDevice& device) {
     }
     drawDepth();
     const bool stale = AgcDriver::Graphics::DepthPlanesStale();
+    if (resources->SpaceReuse()) {
+        static_cast<void>(resources->ReleaseSpace());
+        Require(resources->RetakeSpace(), "depth plane: the table build did not retake its address space");
+    }
     before = reuses();
     const bool proved = resources->Revalidate(scene.shaders);
     const bool exited = reuses() != before;

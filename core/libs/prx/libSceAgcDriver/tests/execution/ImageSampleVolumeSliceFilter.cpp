@@ -10,12 +10,14 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <iostream>
 #include <limits>
 #include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -389,6 +391,12 @@ void DrawPixels(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> 
     state.blend.colorWriteMask = 15;
     state.blends = {state.blend};
     const AgcDriver::Pm4::DrawParameters draw{0, 3, 0, 1, 0, false};
+    const char* lazy = std::getenv("APS5_BINDLESS_LAZY");
+    if (pixelResult.bindlessHeap && lazy != nullptr && std::string_view(lazy) == "1") {
+        device.BindlessPresentWait();
+        device.Draw(state, draw, shaders);
+        device.WaitIdle();
+    }
     device.Draw(state, draw, shaders);
     device.WaitIdle();
     for (std::uint32_t y = 0; y < TargetHeight; ++y) {

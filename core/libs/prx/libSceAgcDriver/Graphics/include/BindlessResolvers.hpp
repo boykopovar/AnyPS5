@@ -7,6 +7,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <vector>
 
 namespace ShaderRecompiler {
 struct BindlessInterface;
@@ -37,6 +38,8 @@ public:
     std::optional<std::uint64_t> LookupSerial() override;
     bool Reuse(const BindlessResolution& resolution) override;
     bool RefreshGeneration(BindlessPrepared& prepared) override;
+    std::uint64_t RetrySerial() override;
+    std::vector<std::uint64_t> ReadBlockers(const BindlessPrepared& prepared) override;
 
 private:
     Context context;

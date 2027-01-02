@@ -805,6 +805,10 @@ public:
             return resolution;
         }
         if (producer && *producer == prepared.address && refuseWhilePending) throw std::runtime_error("test surface has unresolved producer results");
+        if (std::exchange(settleOnCommit, false)) {
+            producers.clear();
+            ++producerSerial;
+        }
         auto image = *std::static_pointer_cast<std::uint32_t>(prepared.state);
         if (samplerLimit != 0u && image == samplerImage) {
             std::erase_if(samplers, [](const auto& item) { return item.second.use_count() == 1; });
@@ -876,11 +880,13 @@ public:
         prepared.generation = memory.Collect(prepared.address, static_cast<std::size_t>(prepared.bytes));
         return true;
     }
+    std::uint64_t RetrySerial() override { return retrySerial.load(); }
     std::uint64_t Surface(std::uint32_t image) const { return surfaces + static_cast<std::uint64_t>(image) * TextureService::PageBytes; }
     static constexpr std::size_t KeyBytes = TextureService::PageBytes / 256u;
     static constexpr std::uint64_t Keys(std::uint32_t image) { return (std::uint64_t{1} << 62u) + static_cast<std::uint64_t>(image) * TextureService::PageBytes; }
     long References(std::uint32_t image) const { return owners.at(image).use_count(); }
 
+    std::atomic<std::uint64_t> retrySerial{0};
     static VkImage StorageImage(std::uint32_t image) { return reinterpret_cast<VkImage>(std::uintptr_t{image} + 1u); }
     void UnmapAfterPrepares(std::uint64_t count, std::uint64_t address, std::size_t bytes) {
         unmapAddress = address;
@@ -928,6 +934,7 @@ public:
     std::function<std::string(const DeviceImageKeys::Key&)> refusalText;
     bool refuseWhilePending = false;
     bool settleOnPrepare = false;
+    bool settleOnCommit = false;
     bool settleOnScan = false;
     std::set<std::uint32_t> keyed;
     std::set<std::uint32_t> released;
@@ -1278,6 +1285,22 @@ void serviceTests(const Device& device) {
     recorder.Sync();
     Require(fixture.Check("remapped surface", all) == 0u, "entries over a remapped surface were not resolved again");
     std::cout << "unmap/remap: " << usingSix << " entries retired on unmap, refused while unmapped, served again after the remap\n";
+
+    const auto beforeRetry = service.Totals();
+    const auto preparesBeforeRetry = fixture.resolver->prepares.load();
+    fixture.resolver->retrySerial.fetch_add(1u);
+    service.Revalidate(recorder);
+    const auto afterRetry = service.Totals();
+    Require(!service.Find(fixture.Key(Refused)).has_value(), "a refusal that may depend on the resolver's retry inputs was not retried after they changed");
+    Require(afterRetry.keptRefusals - beforeRetry.keptRefusals == 4u && service.Find(fixture.Key(Refused + 4u)).value_or(DeviceImageValue{}).fault != 0u, "a refusal fixed by its T# was retired when the resolver's retry inputs changed: kept " + std::to_string(afterRetry.keptRefusals - beforeRetry.keptRefusals));
+    service.Serve(served, recorder);
+    fixture.Dispatch(recorder, 0x502u);
+    recorder.Submit();
+    recorder.Sync();
+    Present(service, recorder);
+    Require(fixture.Check("refusals retried after the retry inputs changed", all) == 0u, "entries read wrong texels after refusals were retried");
+    Require(fixture.resolver->prepares.load() - preparesBeforeRetry >= 4u && service.Find(fixture.Key(Refused)).value_or(DeviceImageValue{}).fault != 0u, "a refusal retried after the retry inputs changed was not prepared again");
+    std::cout << "retry inputs: 4 refusals retried and prepared again, 4 refusals fixed by their T# kept\n";
     recorder.Sync();
     recorder.FlushDeferredReleases();
 }
@@ -2568,11 +2591,16 @@ void producerSettlesDuringServeTests(const Device& device) {
     fixture.resolver->producers = {fixture.resolver->Surface(0u), fixture.resolver->Surface(1u)};
     fixture.resolver->settleOnPrepare = true;
     service.Serve(served, recorder);
-    Require(!fixture.resolver->settleOnPrepare && service.Find(first).value().fault != 0u, "the first key was not refused while its producer was pending at the scan");
+    Require(!fixture.resolver->settleOnPrepare && service.Find(first).value().fault == 0u, "the first key was refused although its producer settled while it was prepared again");
     const auto settled = service.Find(second);
     Require(settled && settled->fault == 0u && fixture.table->Heap().Live(DescriptorHeap::Array::SampledImages, settled->slot), "a key whose producer settled during the serve was refused from the earlier scan");
     recorder.Sync();
-    std::cout << "producer settled during a serve: a later key was rechecked instead of refused from the earlier scan\n";
+    fixture.resolver->producers = {fixture.resolver->Surface(0u)};
+    fixture.resolver->settleOnCommit = true;
+    service.Serve(served, recorder);
+    const auto published = service.Find(first);
+    Require(!fixture.resolver->settleOnCommit && published && published->fault == 0u && fixture.table->Heap().Live(DescriptorHeap::Array::SampledImages, published->slot), "a key whose lookup published its pending producer was refused");
+    std::cout << "producer settled during a serve: a later key was rechecked instead of refused from the earlier scan, and a key whose lookup published its producer was served\n";
 }
 
 void serveSubmitTests(const Device& device) {

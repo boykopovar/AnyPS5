@@ -219,6 +219,7 @@ TextureService::Options TextureService::OptionsFromEnvironment(std::uint64_t def
 TextureService::TextureService(BindlessTable& table, std::shared_ptr<BindlessResolver> resolver, std::shared_ptr<BindlessMemory> memory, Options options) : table(table), resolver(std::move(resolver)), memory(std::move(memory)), options(options) {
     Require(this->resolver != nullptr && this->memory != nullptr, "the texture service needs a resolver and a guest memory view");
     mappingSerial = this->memory->MappingSerial();
+    retrySerial = this->resolver->RetrySerial();
     refusalMappingSerial = mappingSerial;
     budgetBytes = this->options.budgetBytes;
     fallbackBytes = this->options.budgetBytes;
@@ -513,7 +514,7 @@ std::uint32_t TextureService::refuse(const DeviceImageKeys::Key& key, const std:
     auto normalized = NormalizedReason(reason);
     const bool told = refusalReasons.size() < MaxRefusalReasons || refusalReasons.contains(normalized);
     const auto [known, first] = refusalReasons.try_emplace(told ? std::move(normalized) : std::string(RefusalKindNames[kind]), 0u);
-    if (first && BindlessStatsRequested()) std::fprintf(stderr, "[bindless] refusal reason (first of its kind, %s, %s): %s\n", RefusalKindNames[kind], permanent ? "kept" : "retried on mapping changes", reason.c_str());
+    if (first && BindlessStatsRequested()) std::fprintf(stderr, "[bindless] refusal reason (first of its kind, %s, %s): %s\n", RefusalKindNames[kind], permanent ? "kept" : "retried on mapping, depth-surface or multisample-target changes", reason.c_str());
     if (const auto found = rejectionIndex.find(key); found != rejectionIndex.end()) {
         rejections[found->second] = RejectionDetail(key, reason);
         return found->second + 1u;
@@ -812,6 +813,7 @@ BindlessResolution TextureService::take(const DeviceImageKeys::Key& key) {
     auto resolution = std::move(found->second.resolution);
     entries.erase(found);
     permanentRefusals.erase(key);
+    heldRefusals.erase(key);
     missedKeys.erase(key);
     ++surfaceEpoch;
     if (perUseKeys.erase(key) != 0u) ++perUseEpoch;
@@ -839,9 +841,11 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
     if (!reused) prepared = prepare(key);
     const auto prepareNanoseconds = Elapsed(started);
     BindlessResolution fresh;
-    std::string refusal = producerPending ? "a pending render producer has not published the sampled image" : prepared.refusal;
+    std::string refusal = prepared.refusal;
     const bool permanent = prepared.permanent;
+    std::vector<std::uint64_t> blockers;
     if (refusal.empty()) {
+        blockers = resolver->ReadBlockers(prepared);
         try {
             fresh = settle(prepared);
         } catch (const VulkanCallError& error) {
@@ -873,9 +877,21 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
         discard(fresh, recorder);
         return;
     }
+    bool retryProducer = false;
+    if (producerPending && refusal.empty() && fresh.bytes != 0u) {
+        BindlessProducerQuery query{&fresh, fresh.address, fresh.address + fresh.bytes};
+        resolver->ScanProducers(std::span(&query, 1));
+        if (query.pending) {
+            retryProducer = true;
+            refusal = "a pending render producer has not published the sampled image";
+            discard(fresh, recorder);
+        }
+    }
     if (refusal.empty() && fresh.view == found->second.resolution.view && fresh.sampler == found->second.resolution.sampler && fresh.owner == found->second.resolution.owner && fresh.value == found->second.resolution.value) {
         auto& kept = found->second.resolution;
         kept.generation = fresh.generation;
+        kept.depthSurfaces = fresh.depthSurfaces;
+        kept.depthSurface = fresh.depthSurface;
         kept.perUse = fresh.perUse;
         kept.dcc = fresh.dcc;
         kept.keyAddress = fresh.keyAddress;
@@ -898,7 +914,6 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
         Require(recorder.KeepWithOutstanding(found->second.resolution.samplerOwner), "could not retain an outstanding bindless sampler");
     const auto lastUsed = found->second.lastUsed;
     found->second.lastUsed = recorder.OpenSerial();
-    bool retryProducer = !refusal.empty() && producerPending;
     if (!refusal.empty() && !permanent && !retryProducer) {
         const auto& previous = found->second.resolution;
         if (previous.bytes != 0u) {
@@ -911,12 +926,15 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
     if (!refusal.empty()) {
         fresh = {};
         fresh.value.fault = refuse(key, refusal, permanent && !retryProducer);
+        holdRefusal(prepared, std::move(blockers));
         if (retryProducer) {
             producerWaits.insert(key);
             fresh.address = found->second.resolution.address;
             fresh.bytes = found->second.resolution.bytes;
             fresh.state = prepared.state != nullptr ? prepared.state : found->second.resolution.state;
         }
+    } else {
+        heldRefusals.erase(key);
     }
     auto value = fresh.value;
     const auto restoreUse = [&] {
@@ -1052,9 +1070,11 @@ void TextureService::commitPrepared(std::vector<BindlessPrepared>& prepared, Rec
             }
             BindlessResolution resolution;
             std::string refusal = item.refusal;
+            std::vector<std::uint64_t> blockers;
             bool again = false;
             bool samplersFull = false;
             if (refusal.empty()) {
+                blockers = resolver->ReadBlockers(item);
                 try {
                     resolution = settle(item);
                 } catch (const VulkanCallError& error) {
@@ -1137,6 +1157,7 @@ void TextureService::commitPrepared(std::vector<BindlessPrepared>& prepared, Rec
                 try {
                     installing = std::span<const BindlessPrepared>(prepared).subspan(index);
                     install(item.key, resolution, recorder, lock);
+                    if (!refusal.empty()) holdRefusal(item, blockers);
                     if (missed) missPendingKeys.erase(item.key);
                     if (retryProducer) {
                         auto& queued = entries.at(item.key);
@@ -1885,6 +1906,38 @@ void TextureService::retireNow(Recorder& recorder) {
     ++evictionEpoch;
 }
 
+void TextureService::checkRetry(Recorder& recorder) {
+    const auto serial = resolver->RetrySerial();
+    if (serial == retrySerial) return;
+    retrySerial = serial;
+    for (const auto& [key, entry] : entries) {
+        if (entry.value.fault == 0u) continue;
+        if (permanentRefusals.contains(key)) ++totals.keptRefusals;
+        else retiring.insert(key);
+    }
+    retireNow(recorder);
+}
+
+void TextureService::holdRefusal(const BindlessPrepared& prepared, std::vector<std::uint64_t> blockers) {
+    if (blockers.empty()) heldRefusals.erase(prepared.key);
+    else heldRefusals[prepared.key] = HeldRefusal{prepared, std::move(blockers)};
+}
+
+void TextureService::checkHeldRefusals(Recorder& recorder, Lock& lock) {
+    if (heldRefusals.empty()) return;
+    const auto held = heldRefusals;
+    lock.unlock();
+    std::vector<DeviceImageKeys::Key> lifted;
+    for (const auto& [key, refusal] : held) {
+        if (resolver->ReadBlockers(refusal.prepared) != refusal.blockers) lifted.push_back(key);
+    }
+    lock.lock();
+    for (const auto& key : lifted) {
+        if (heldRefusals.contains(key) && entries.contains(key)) retiring.insert(key);
+    }
+    retireNow(recorder);
+}
+
 void TextureService::checkRefusalMapping(Recorder& recorder) {
     const auto serial = memory->MappingSerial();
     if (serial == refusalMappingSerial) return;
@@ -2080,6 +2133,8 @@ void TextureService::Revalidate(Recorder& recorder) {
         prepared.clear();
     }
     checkMapping(recorder);
+    checkRetry(recorder);
+    checkHeldRefusals(recorder, lock);
     std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
     for (const auto& [key, entry] : entries) {
         if (entry.resolution.bytes != 0 && (entry.resolution.owner != nullptr || entry.retryProducer)) ranges.emplace_back(entry.resolution.address, entry.resolution.address + entry.resolution.bytes);

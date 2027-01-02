@@ -3167,6 +3167,15 @@ void checkMultisampleColorRead(std::uint64_t address, std::size_t bytes, const c
 
 }
 
+void AppendMultisampleColorReadState(std::uint64_t address, std::size_t bytes, std::vector<std::uint64_t>& state) {
+    if (bytes == 0 || !anyGuarded().load(std::memory_order_acquire) || !mayOverlapGuarded(address, bytes)) return;
+    std::shared_lock lock(guardedMutex());
+    for (const auto& range : guarded()) {
+        if (address >= range.address + range.bytes || range.address >= address + bytes || guardRetires(range, address, bytes)) continue;
+        state.insert(state.end(), {range.address, range.bytes, range.use->writes.load(std::memory_order_acquire)});
+    }
+}
+
 void RequireNoMultisampleColorTarget(std::uint64_t address, std::size_t bytes, const char* access) {
     checkMultisampleColorRead(address, bytes, access, true);
 }

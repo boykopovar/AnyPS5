@@ -100,6 +100,7 @@ constexpr std::uint32_t GapCommittedSlice = 5;
 constexpr std::uint32_t TableLanes = 64;
 constexpr std::uint32_t TableTextures = 1500;
 constexpr std::uint32_t TableStride = 32;
+constexpr std::uint32_t RawBufferBounds = 3u << 28u;
 constexpr std::size_t TableSurfaceBytes = 256;
 constexpr std::uint32_t Format8888UNorm = 56;
 constexpr std::size_t TableSrtOffset = 4096;
@@ -499,6 +500,44 @@ ShaderRecompiler::RecompileResult CompileTable(AgcDriver::VulkanDevice& device, 
     return ShaderRecompiler::Recompile(request);
 }
 
+void HeapTableCase(AgcDriver::VulkanDevice& device, GuestBlock& block) {
+    auto* srt = reinterpret_cast<std::uint32_t*>(block.At(TableSrtOffset));
+    for (const auto buffer : {8u, 12u}) srt[buffer + 3u] |= RawBufferBounds;
+    const auto result = CompileTable(device, block);
+    Require(std::none_of(result.bindings.begin(), result.bindings.end(), [](const auto& binding) { return binding.role == ShaderRecompiler::DescriptorRole::ImageTable; }), "table over the bound: the heap-lowered program also binds an image table");
+    auto* input = reinterpret_cast<std::uint32_t*>(block.At(TableInputOffset));
+    const auto* output = reinterpret_cast<const std::uint32_t*>(block.At(TableOutputOffset));
+    for (std::uint32_t lane = 0; lane < TableLanes; ++lane) input[lane] = lane << 16u;
+    const char* lazy = std::getenv("APS5_BINDLESS_LAZY");
+    const auto sample = [&](std::uint32_t expected, const std::string& what) {
+        const auto dispatch = [&] {
+            std::memset(block.At(TableOutputOffset), 0xa5, TableLanes * 4u);
+            device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(block.At(0)));
+            device.WaitIdle();
+        };
+        if (lazy != nullptr && std::string_view(lazy) == "1") {
+            device.BindlessPresentWait();
+            dispatch();
+        }
+        dispatch();
+        for (std::uint32_t lane = 0; lane < TableLanes; ++lane) {
+            Require(output[lane] == input[lane] + expected, "table over the bound: through the heap, lane " + std::to_string(lane) + " read " + std::to_string(output[lane] - input[lane]) + " from the depth plane instead of " + std::to_string(expected) + " " + what);
+        }
+    };
+    sample(DrawnD16Bits, "after its draw");
+    sample(DrawnD16Bits, "with its memory unchanged");
+    DrawDepth(device, reinterpret_cast<std::uintptr_t>(block.At(TableDepthOffset)), {256, 128}, VK_FORMAT_D16_UNORM, 0.6f);
+    sample(static_cast<std::uint32_t>(std::lround(0.6f * 65535.0f)), "after it was drawn again");
+    auto* tall = block.At(TableDepthOffset);
+    auto* second = tall + SliceBytes;
+    const auto part = TextureDescriptor(second, {Format32Uint, 128, 128, Type2D, 0, Swizzle64KbZX});
+    for (const float depth : {0.3f, 0.7f}) {
+        DrawDepth(device, reinterpret_cast<std::uintptr_t>(tall), {128, 256}, VK_FORMAT_D32_SFLOAT, depth, AgcDriver::Graphics::XorSwizzleMode(AgcDriver::Graphics::TextureTileMode::kZ64KBX));
+        std::memcpy(block.At(TableHeapOffset), part.data(), sizeof(part));
+        sample(Bits(depth), "in the second half of a taller plane drawn at " + std::to_string(depth));
+    }
+}
+
 void TableOverBoundCase(AgcDriver::VulkanDevice& device) {
     auto& block = *new GuestBlock(TableBlockBytes, true);
     auto& surfaces = *new GuestBlock(TableSurfaceBlockBytes, false);
@@ -524,6 +563,10 @@ void TableOverBoundCase(AgcDriver::VulkanDevice& device) {
     AgcDriver::GuestMemory::CollectWritesUncached(reinterpret_cast<std::uintptr_t>(block.At(0)), TableHeapOffset + std::size_t{TableTextures} * TableStride);
     AgcDriver::GuestMemory::CollectWritesUncached(reinterpret_cast<std::uintptr_t>(surfaces.At(0)), TableSurfaceBlockBytes);
     const auto result = CompileTable(device, block);
+    if (result.bindlessHeap) {
+        HeapTableCase(device, block);
+        return;
+    }
     const auto table = std::find_if(result.bindings.begin(), result.bindings.end(), [](const auto& binding) { return binding.role == ShaderRecompiler::DescriptorRole::ImageTable; });
     Require(table != result.bindings.end() && table->count == TableTextures, "table over the bound: the program does not bind an image table of " + std::to_string(TableTextures) + " textures");
     using AgcDriver::Graphics::ShaderResources;

@@ -300,6 +300,8 @@ BindlessResolution DriverBindlessResolver::Commit(const BindlessPrepared& prepar
         return resolution;
     }
     const auto state = std::static_pointer_cast<Prepared>(prepared.state);
+    const auto depthSurfaces = DepthSurfacesSerial();
+    const auto depthSurface = DepthSurfaceIncarnationAt(prepared.address);
     const auto lookupSerial = LookupSerial();
     const auto keyGeneration = SettledKeyGeneration(context, *state);
     auto texture = CachedTableTexture(context, state->words, state->resource, state->guestBytes, state->depthCompare);
@@ -313,10 +315,12 @@ BindlessResolution DriverBindlessResolver::Commit(const BindlessPrepared& prepar
     resolution.address = prepared.address;
     resolution.bytes = prepared.bytes;
     resolution.generation = prepared.generation;
+    resolution.depthSurfaces = depthSurfaces;
+    resolution.depthSurface = depthSurface;
     if (const auto* source = texture->StorageSource()) resolution.storageImage = source->Image();
     resolution.externalImage = texture->ViewsExternalImage();
     resolution.dcc = state->resource.dccAddress != 0u;
-    const bool copied = texture->IsDepthCopy() || texture->RefreshedPerUse();
+    const bool copied = texture->IsDepthCopy() || texture->RefreshedPerUse() || texture->HasReuseLookup();
     resolution.perUse = copied || resolution.dcc;
     if (!copied && keyGeneration != 0u && HoldsGuestContent(*texture, *state)) {
         resolution.keyAddress = state->resource.dccAddress;
@@ -363,6 +367,23 @@ bool DriverBindlessResolver::RefreshGeneration(BindlessPrepared& prepared) {
     if (prepared.state == nullptr || prepared.bytes == 0u) return false;
     prepared.generation = GuestMemory::CollectWrites(prepared.address, static_cast<std::size_t>(prepared.bytes));
     return true;
+}
+
+std::uint64_t DriverBindlessResolver::RetrySerial() {
+    return DepthSurfacesSerial() + MultisampleTargetRangeGeneration();
+}
+
+std::vector<std::uint64_t> DriverBindlessResolver::ReadBlockers(const BindlessPrepared& prepared) {
+    std::vector<std::uint64_t> state;
+    if (prepared.key[Abi::SamplerClassWord] == Heap::TableSamplerKeyClass) return state;
+    const auto append = [&](std::uint64_t address, std::uint64_t bytes) {
+        AppendNativeDepthReadState(address, static_cast<std::size_t>(bytes), state);
+        AppendMultisampleColorReadState(address, static_cast<std::size_t>(bytes), state);
+    };
+    append(prepared.address, prepared.bytes);
+    const auto held = std::static_pointer_cast<Prepared>(prepared.state);
+    if (held != nullptr && held->resource.dccAddress != 0u) append(held->resource.dccAddress, DccKeyBytes(held->guestBytes));
+    return state;
 }
 
 void DriverBindlessResolver::ScanProducers(std::span<BindlessProducerQuery> queries) {
@@ -413,7 +434,13 @@ std::optional<std::uint64_t> DriverBindlessResolver::ProducerSerial() {
 
 bool DriverBindlessResolver::Current(const BindlessResolution& resolution) {
     const auto texture = std::static_pointer_cast<Texture>(resolution.owner);
-    return texture == nullptr || !texture->Released();
+    if (texture == nullptr) return true;
+    if (texture->Released()) return false;
+    if (const auto serial = DepthSurfacesSerial(); resolution.depthSurfaces != serial) {
+        if (DepthSurfaceIncarnationAt(resolution.address) != resolution.depthSurface) return false;
+        resolution.depthSurfaces = serial;
+    }
+    return true;
 }
 
 std::optional<std::uint64_t> DriverBindlessResolver::LookupSerial() {

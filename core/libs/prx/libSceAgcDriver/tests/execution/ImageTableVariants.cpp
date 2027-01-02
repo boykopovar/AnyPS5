@@ -79,6 +79,7 @@ constexpr std::size_t ArgumentsWord = 4096;
 
 alignas(256) std::array<std::uint32_t, Records> Keys{};
 alignas(256) std::array<std::uint32_t, Lanes * 4> Output{};
+bool HeapPath = false;
 alignas(256) std::array<std::uint32_t, 32> Srt{};
 
 alignas(256) constexpr std::array<std::uint32_t, 28> TableCode{
@@ -288,7 +289,9 @@ ShaderRecompiler::RecompileResult Compile(AgcDriver::VulkanDevice& device, const
     };
     auto result = ShaderRecompiler::Recompile(request);
     const auto binding = std::find_if(result.bindings.begin(), result.bindings.end(), [](const ShaderRecompiler::DescriptorBinding& candidate) { return candidate.role == ShaderRecompiler::DescriptorRole::ImageTable; });
-    Require(binding != result.bindings.end() && binding->guestDescriptor.size() == static_cast<std::size_t>(Records) * 8u, "image table variants: the shader does not bind the whole table");
+    HeapPath = result.bindlessHeap;
+    if (HeapPath) Require(binding == result.bindings.end(), "image table variants: the heap-lowered shader also binds an image table");
+    else Require(binding != result.bindings.end() && binding->guestDescriptor.size() == static_cast<std::size_t>(Records) * 8u, "image table variants: the shader does not bind the whole table");
     return result;
 }
 
@@ -313,7 +316,16 @@ void Store(AgcDriver::VulkanDevice& device, const float* texels, std::uint32_t w
     Store(device, Image(texels, width, format), code);
 }
 
-std::vector<std::uint32_t> Dispatch(AgcDriver::VulkanDevice& device, const ShaderRecompiler::RecompileResult& result, std::uint32_t record, const void* code = TableCode.data(), std::uint32_t dword = 0u) {
+bool LazyHeapPath() {
+    const char* value = std::getenv("APS5_BINDLESS_LAZY");
+    return HeapPath && value != nullptr && std::string(value) == "1";
+}
+
+bool NullSampleWord(std::uint32_t word) {
+    return word == 0u || word == 1u || word == std::bit_cast<std::uint32_t>(1.0f);
+}
+
+std::vector<std::uint32_t> DispatchOnce(AgcDriver::VulkanDevice& device, const ShaderRecompiler::RecompileResult& result, std::uint32_t record, const void* code = TableCode.data(), std::uint32_t dword = 0u) {
     Keys[0] = record;
     std::fill(Output.begin(), Output.end(), 0xdeadbeefu);
     device.Dispatch(result, 1, 1, 1, {}, AddressOf(code));
@@ -321,6 +333,14 @@ std::vector<std::uint32_t> Dispatch(AgcDriver::VulkanDevice& device, const Shade
     std::vector<std::uint32_t> red(Lanes);
     for (std::uint32_t lane = 0; lane < Lanes; ++lane) red[lane] = Output[lane * 4u + dword];
     return red;
+}
+
+std::vector<std::uint32_t> Dispatch(AgcDriver::VulkanDevice& device, const ShaderRecompiler::RecompileResult& result, std::uint32_t record, const void* code = TableCode.data(), std::uint32_t dword = 0u) {
+    if (!LazyHeapPath()) return DispatchOnce(device, result, record, code, dword);
+    const auto first = DispatchOnce(device, result, record, code, dword);
+    const auto second = DispatchOnce(device, result, record, code, dword);
+    for (std::size_t word = 0; word < first.size(); ++word) Require(first[word] == second[word] || NullSampleWord(first[word]), "image table variants, lazy: the first dispatch read a word that is neither the null sample nor the resolved one");
+    return second;
 }
 
 std::vector<std::uint32_t> Row(const float* texels, std::uint32_t width) {
@@ -342,6 +362,7 @@ Variants Since(const AgcDriver::Graphics::ImageTableReuseCounts& before) {
 
 void Expect(const AgcDriver::Graphics::ImageTableReuseCounts& before, std::uint64_t surfaces, std::uint64_t substituted, std::uint64_t rejected, const std::string& what) {
     const auto step = Since(before);
+    if (HeapPath) surfaces = substituted = rejected = 0u;
     Require(step.surfaces == surfaces && step.substituted == substituted && step.rejected == rejected, "image table variants: " + what + ": " + std::to_string(step.surfaces) + " surfaces, " + std::to_string(step.substituted) + " substituted and " + std::to_string(step.rejected) + " rejected entries, expected " + std::to_string(surfaces) + ", " + std::to_string(substituted) + " and " + std::to_string(rejected));
 }
 
@@ -383,9 +404,9 @@ void RunReused(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
     Require(Dispatch(device, result, 1) == Row(block.Texels(Largest), Wide), "image table variants: the narrow variant did not borrow the largest one");
     Require(Dispatch(device, result, 1) == Row(block.Texels(Largest), Wide), "image table variants: the narrow variant of a reused table did not borrow the largest one");
     const auto reused = AgcDriver::Graphics::ImageTableReuses().reused - before.reused;
-    Require(reused != 0u, "image table variants: a table whose borrowing entry shares a cached representative was resolved again instead of reused");
+    Require(HeapPath ? reused == 0u : reused != 0u, HeapPath ? "image table variants: the heap path reused a per-draw table" : "image table variants: a table whose borrowing entry shares a cached representative was resolved again instead of reused");
     const auto step = Since(before);
-    Require(step.substituted == 2u && step.rejected == 0u, "image table variants: two dispatches of a reused table with a borrowing entry: " + std::to_string(step.substituted) + " substituted and " + std::to_string(step.rejected) + " rejected entries, expected 2 and 0");
+    Require(step.substituted == (HeapPath ? 0u : 2u) && step.rejected == 0u, "image table variants: two dispatches of a reused table with a borrowing entry: " + std::to_string(step.substituted) + " substituted and " + std::to_string(step.rejected) + " rejected entries, expected 2 and 0");
 }
 
 void RunReusedWritten(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
@@ -421,7 +442,8 @@ void RunTied(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
     AgcDriver::GuestMemory::BumpCollectEpoch();
     const auto before = AgcDriver::Graphics::ImageTableReuses();
     const auto wide = Row(block.Texels(Tied), Wide);
-    Require(Dispatch(device, result, 0) == wide, "image table variants: with the same guest bytes, the narrow variant ahead of the wide one did not borrow the wide one");
+    if (HeapPath) Require(Dispatch(device, result, 0) == Row(block.Texels(Tied), Narrow), "image table variants: with the same guest bytes, the heap's narrow entry did not sample its own extent");
+    else Require(Dispatch(device, result, 0) == wide, "image table variants: with the same guest bytes, the narrow variant ahead of the wide one did not borrow the wide one");
     Require(Dispatch(device, result, 1) == wide, "image table variants: with the same guest bytes, the wide variant behind the narrow one sampled the wrong texels");
     Expect(before, 1, 2, 0, "two dispatches of two variants with the same guest bytes");
 }
@@ -436,7 +458,8 @@ void RunWritten(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
     for (std::uint32_t x = 0; x < Narrow; ++x) stored[x] = -4.0f - static_cast<float>(x);
     AgcDriver::GuestMemory::BumpCollectEpoch();
     const auto before = AgcDriver::Graphics::ImageTableReuses();
-    Require(Dispatch(device, result, 0) == Row(stored.data(), Narrow), "image table variants: the wide variant did not borrow the narrow one written last");
+    if (HeapPath) Require(Dispatch(device, result, 0) == Row(block.Texels(Written), Wide), "image table variants: the heap's wide entry did not read the surface's memory after the narrow store");
+    else Require(Dispatch(device, result, 0) == Row(stored.data(), Narrow), "image table variants: the wide variant did not borrow the narrow one written last");
     Require(Dispatch(device, result, 1) == Row(stored.data(), Narrow), "image table variants: the narrow variant written last sampled the wrong texels");
     Expect(before, 1, 2, 0, "two dispatches of two variants, the narrow one written last");
 }
@@ -633,6 +656,7 @@ void RunSharedKeys(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
 
 void ExpectShared(const AgcDriver::Graphics::ImageTableReuseCounts& before, std::uint64_t substituted, const std::string& what) {
     const auto step = Since(before);
+    if (HeapPath) substituted = 0u;
     Require(step.substituted == substituted && step.rejected == 0u, "image table variants: " + what + ": " + std::to_string(step.substituted) + " substituted and " + std::to_string(step.rejected) + " rejected entries, expected " + std::to_string(substituted) + " and 0");
 }
 
@@ -729,7 +753,7 @@ void RunPendingStorageTail(AgcDriver::VulkanDevice& device, const GuestBlock& bl
     ExpectShared(before, 1, "a narrow variant under the same 0000 clear as the wide one");
     const auto clean = AgcDriver::Graphics::ImageTableReuses();
     Require(Dispatch(device, result, 1, FullDescriptorTableCode.data()) == clear, "image table variants: the narrow 1_5_5_5 variant of a reused table under a 0000 clear did not read the clear");
-    Require(AgcDriver::Graphics::ImageTableReuses().reused != clean.reused, "image table variants: a table whose narrow variant borrows under a 0000 clear was resolved again instead of reused");
+    Require(HeapPath || AgcDriver::Graphics::ImageTableReuses().reused != clean.reused, "image table variants: a table whose narrow variant borrows under a 0000 clear was resolved again instead of reused");
     Store(device, tail);
     const auto stored = AgcDriver::Graphics::ImageTableReuses();
     Require(Dispatch(device, result, 1, FullDescriptorTableCode.data()) == clear, "image table variants: the narrow 1_5_5_5 variant under a 0000 clear borrowed the stored texels of the wide variant, whose key tail a pending storage write made uncompressed");
@@ -1187,7 +1211,8 @@ void RunThreadDimensions(AgcDriver::VulkanDevice& device, const GuestBlock& bloc
     const auto result = Compile(device, block, TableCode, {~0u, ~0u, ~0u}, 0u);
     const auto table = std::find_if(result.bindings.begin(), result.bindings.end(), [](const ShaderRecompiler::DescriptorBinding& binding) { return binding.role == ShaderRecompiler::DescriptorRole::ImageTable; });
     const auto data = std::find_if(result.bindings.begin(), result.bindings.end(), [](const ShaderRecompiler::DescriptorBinding& binding) { return binding.role == ShaderRecompiler::DescriptorRole::ShaderData; });
-    Require(data != result.bindings.end() && table < data, "image table variants: the thread-dimension shader does not bind its ShaderData after its image table");
+    if (result.bindlessHeap) Require(data != result.bindings.end() && table == result.bindings.end(), "image table variants: the heap-lowered thread-dimension shader does not bind its ShaderData, or still binds an image table");
+    else Require(data != result.bindings.end() && table < data, "image table variants: the thread-dimension shader does not bind its ShaderData after its image table");
     auto* arguments = block.Table() + ArgumentsWord;
     std::fill(arguments, arguments + 4, 0u);
     for (const std::uint32_t threads : {Lanes, Lanes / 2u + 3u}) {

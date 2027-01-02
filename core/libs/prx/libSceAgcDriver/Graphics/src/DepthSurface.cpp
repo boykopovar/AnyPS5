@@ -1757,6 +1757,18 @@ public:
         return std::any_of(textures.begin(), textures.end(), sampled) || std::any_of(stencilCopy.textures.begin(), stencilCopy.textures.end(), sampled);
     }
 
+    void AppendReadState(std::vector<std::uint64_t>& state) const {
+        state.insert(state.end(), {
+            incarnation, clearGeneration, stencilClearGeneration, pendingClear,
+            (clearPending ? 1u : 0u) | (publicationFailed ? 2u : 0u) | (publicationFailure != nullptr ? 4u : 0u) | (sampling.refusal.empty() ? 0u : 8u) | (sampling.unprovenStencil.has_value() ? 16u : 0u)
+        });
+        for (const auto& plane : sampling.initial) {
+            const std::pair<std::uint64_t, std::uint64_t> range{plane.address, plane.address + plane.bytes};
+            static_cast<void>(collectMappedWrites(plane));
+            state.insert(state.end(), {GuestMemory::NewestStamp(plane.address, plane.bytes), StorageTexture::AnyPendingUnitsOverlap(std::span(&range, 1u)) ? 1u : 0u});
+        }
+    }
+
     void NoteHostWrite() {
         rendered.reset();
         if (samplingActive && !hostWritten->load(std::memory_order_acquire)) capturePublication();
@@ -1832,6 +1844,7 @@ public:
     std::shared_ptr<std::atomic<bool>> hostWritten = std::make_shared<std::atomic<bool>>(false);
     std::shared_ptr<std::atomic<bool>> hostEverWritten = std::make_shared<std::atomic<bool>>(false);
     bool retired = false;
+    std::uint64_t incarnation = 0;
     std::optional<RenderedSampleLocations> rendered;
     bool replacedHtile = false;
     VkImageAspectFlags replacementClear = 0;
@@ -2362,10 +2375,6 @@ public:
             if (staleUnits[static_cast<std::size_t>(unit)]) return true;
         }
         return false;
-    }
-
-    bool ViewsImage(const Texture* texture) const {
-        return texture != nullptr && std::any_of(textures.begin(), textures.end(), [&](const auto& entry) { return entry.second.get() == texture; });
     }
 
     VkImageAspectFlags PendingClearAspects() const {
@@ -6827,7 +6836,7 @@ void storeResultsOverPlane(const DepthTarget& target) {
 
 void bindSurface(const Context& context, DepthSurface* surface, const DepthTarget& target, bool created, bool cleared, VkImageAspectFlags htileCleared, bool depthWritten, bool stencilTested, bool stencilWritten, std::span<DepthSurface* const> drawing, bool retiled = false) {
     const bool wasRetired = surface->retired;
-    if (wasRetired) surfacesSerial.fetch_add(1, std::memory_order_release);
+    if (wasRetired) surface->incarnation = surfacesSerial.fetch_add(1, std::memory_order_release) + 1u;
     surface->retired = false;
     const auto owner = depthOwners().find({context.device, target.address});
     const bool inherits = owner != depthOwners().end() && owner->second.surface->active->load(std::memory_order_acquire) && !owner->second.surface->retired;
@@ -6965,8 +6974,11 @@ VkImageView layeredDepthView(const Context& context, const DepthTarget& target, 
             layers.push_back(owned.back().get());
         }
         auto group = std::make_unique<LayeredDepth>(context, target, std::move(layers));
-        surfacesSerial.fetch_add(1, std::memory_order_release);
-        for (auto& surface : owned) surfaces().push_back(std::move(surface));
+        const auto incarnation = surfacesSerial.fetch_add(1, std::memory_order_release) + 1u;
+        for (auto& surface : owned) {
+            surface->incarnation = incarnation;
+            surfaces().push_back(std::move(surface));
+        }
         ++mirrorEpoch;
         groups.push_back(std::move(group));
         found = std::prev(groups.end());
@@ -7053,10 +7065,11 @@ VkImageView DepthSurfaceViewWithStencilWriteIntent(const Context& context, const
         creationLease = target.samples == 1u || !sampling.refusal.empty() ? GuestAllocations::Lease{} : GuestAllocations::GuestAllocationsAcquireAll_nid_postfix();
         lock.lock();
         releaseRetired(context);
-        surfacesSerial.fetch_add(1, std::memory_order_release);
+        const auto incarnation = surfacesSerial.fetch_add(1, std::memory_order_release) + 1u;
         surfaces().push_back(std::make_unique<DepthSurface>(context, target, std::move(sampling)));
         ++mirrorEpoch;
         auto& fresh = *surfaces().back();
+        fresh.incarnation = incarnation;
         if (target.samples != 1u && fresh.sampleable && fresh.sampling.refusal.empty()) {
             std::unique_lock guardLock(depthGuardMutex());
             for (const auto& range : fresh.sampling.initial) depthGuards().push_back({context.device, range.address, range.bytes, fresh.active, {{range.address, range.bytes, 0u}}, fresh.hostWritten, fresh.hostEverWritten});
@@ -7295,7 +7308,7 @@ void DepthSurfacesPendingResultsOverlap(std::span<DepthResultsQuery> queries) {
         const bool clearing = liveSurface(*surface) && surface->PendingClearAspects() != 0u;
         const auto check = [&](DepthResultsQuery& query) {
             if (query.over || query.begin >= query.end) return;
-            if ((clearing && surface->ClearPendingIn(query.begin, query.end)) || (!surface->ViewsImage(query.sampled) && flushesResultsIn(*surface, query.begin, query.end))) query.over = true;
+            if ((clearing && surface->ClearPendingIn(query.begin, query.end)) || ((query.sampled == nullptr || !surface->Holds(query.sampled)) && flushesResultsIn(*surface, query.begin, query.end))) query.over = true;
         };
         if (clearing) {
             for (auto& query : queries) check(query);
@@ -9072,6 +9085,31 @@ bool DepthSurfaceStoreBack(const Context& context, const StorageTexture& storage
 bool DepthSurfaceAt(std::uint64_t address) {
     std::lock_guard lock(surfacesMutex());
     return std::ranges::any_of(livePlanes().At(address), [](const auto& plane) { return plane.surface->active->load(std::memory_order_acquire); });
+}
+
+std::uint64_t DepthSurfaceIncarnationAt(std::uint64_t address) {
+    std::lock_guard lock(surfacesMutex());
+    std::uint64_t found = 0;
+    for (const auto& surface : surfaces()) {
+        if (surface->active->load(std::memory_order_acquire) && !surface->retired && (surface->target.address == address || surface->target.stencilAddress == address)) found = std::max(found, surface->incarnation);
+    }
+    return found;
+}
+
+void AppendNativeDepthReadState(std::uint64_t address, std::size_t bytes, std::vector<std::uint64_t>& state) {
+    if (bytes == 0u || !anyDepthGuard().load(std::memory_order_acquire) || !mayOverlapDepthGuard(address, bytes)) return;
+    std::vector<std::shared_ptr<std::atomic<bool>>> written;
+    {
+        std::shared_lock lock(depthGuardMutex());
+        for (const auto& range : depthGuards()) {
+            if (address < range.address + range.bytes && range.address < address + bytes && range.active->load(std::memory_order_acquire) && range.hostWritten->load(std::memory_order_acquire) && std::ranges::find(written, range.hostWritten) == written.end()) written.push_back(range.hostWritten);
+        }
+    }
+    if (written.empty()) return;
+    std::lock_guard lock(surfacesMutex());
+    for (const auto& surface : surfaces()) {
+        if (std::ranges::find(written, surface->hostWritten) != written.end()) surface->AppendReadState(state);
+    }
 }
 
 bool Depth16SurfaceAt(std::uint64_t address) {

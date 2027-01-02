@@ -548,6 +548,8 @@ void TestPendingDepthClearKeepsOwnStencilView(const Context& context) {
         return query[0].over;
     };
     Require(over(target.stencilAddress, nullptr) && !over(target.stencilAddress, stencilView.get()), "the pending clear fixture needs a stale stencil plane that the surface's own stencil view reads");
+    const auto unormView = lookup(context, {target.stencilAddress, FormatR8Unorm, extent.width, extent.height});
+    Require(unormView != nullptr && unormView != stencilView && over(target.stencilAddress, nullptr) && !over(target.stencilAddress, unormView.get()), "a stale stencil plane refused the surface's own R8_UNORM copy of it, which every lookup refreshes");
     NoteHtileDepthClear(htile, bytes);
     Require(over(target.address, stencilView.get()), "a pending HTILE depth clear did not cover its depth plane");
     Require(!over(target.stencilAddress, stencilView.get()), "a pending depth-only clear refused the surface's own stencil view over its stale stencil plane");

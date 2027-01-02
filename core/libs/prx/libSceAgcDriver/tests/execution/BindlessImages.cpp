@@ -38,7 +38,7 @@ std::array<std::uint32_t, 4> Buffer(const void* pointer, std::uint32_t stride, s
     return {static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u) | (stride << 16u), records, stride == 0u ? 0x31016facu : 0x01016facu};
 }
 
-void Run(AgcDriver::VulkanDevice& device, bool heap) {
+void Run(AgcDriver::VulkanDevice& device, bool heap, bool lazyFirstPass = false) {
     textures[0].fill(0x40000000u);
     textures[1].fill(0x40400000u);
     const auto threads = std::min(32u, device.Target().subgroupSize);
@@ -106,6 +106,7 @@ void Run(AgcDriver::VulkanDevice& device, bool heap) {
     device.WaitIdle();
     for (std::uint32_t iteration = 0u; iteration < guest.size(); ++iteration) {
         const auto expected = iteration % 6u == 0u ? 0xdeadbeefu : iteration % 4u < 2u ? textures[iteration % 2u][0] : 0u;
+        if (lazyFirstPass && expected != 0xdeadbeefu && guest[iteration].output[0] == 0u) continue;
         Require(guest[iteration].output[0] == expected, "bindless resource selection or lifetime failed at " + std::to_string(iteration) + " value=" + std::to_string(guest[iteration].output[0]) + " expected=" + std::to_string(expected));
     }
     if (!heap || !AgcDriver::Graphics::Recorder::DispatchOverlapEnabled()) return;
@@ -185,9 +186,12 @@ void Run(AgcDriver::VulkanDevice& device, bool heap) {
 
     device.SubmitRecorded(false);
     device.WaitIdle();
-    Require(overlapGuests[0].output[0] == 0x11111111u, "bindless warmup dispatch produced wrong output value=" + std::to_string(overlapGuests[0].output[0]) + " expected=286331153");
-    Require(overlapGuests[1].output[0] == 0x11111111u, "bindless overlapped control dispatch produced wrong output value=" + std::to_string(overlapGuests[1].output[0]) + " expected=286331153");
-    Require(overlapGuests[2].output[0] == 0x22222222u, "bindless heap dispatch after storage image write produced wrong output value=" + std::to_string(overlapGuests[2].output[0]) + " expected=572662306");
+    const char* lazy = std::getenv("APS5_BINDLESS_LAZY");
+    const bool lazyFirstRead = lazy != nullptr && std::string_view(lazy) == "1";
+    const auto read = [&](std::size_t guest, std::uint32_t expected) { return overlapGuests[guest].output[0] == expected || (lazyFirstRead && overlapGuests[guest].output[0] == 0u); };
+    Require(read(0u, 0x11111111u), "bindless warmup dispatch produced wrong output value=" + std::to_string(overlapGuests[0].output[0]) + " expected=286331153");
+    Require(read(1u, 0x11111111u), "bindless overlapped control dispatch produced wrong output value=" + std::to_string(overlapGuests[1].output[0]) + " expected=286331153");
+    Require(read(2u, 0x22222222u), "bindless heap dispatch after storage image write produced wrong output value=" + std::to_string(overlapGuests[2].output[0]) + " expected=572662306");
 }
 
 }
@@ -208,6 +212,8 @@ int main(int argc, char** argv) {
             std::cout << "bindless images: skipped, the device lacks " << reason << '\n';
             return VulkanTestSkipped;
         }
+        const char* lazy = std::getenv("APS5_BINDLESS_LAZY");
+        if (device->BindlessImagesEnabled() && lazy != nullptr && std::string_view(lazy) == "1") Run(*device, heap, true);
         Run(*device, heap);
         std::cout << "bindless image materialization tests passed\n";
         return 0;

@@ -70,6 +70,8 @@ struct BindlessResolution {
     std::uint64_t address = 0;
     std::uint64_t bytes = 0;
     std::uint64_t generation = 0;
+    mutable std::uint64_t depthSurfaces = 0;
+    std::uint64_t depthSurface = 0;
     VkImage storageImage = VK_NULL_HANDLE;
     bool externalImage = false;
     bool perUse = false;
@@ -101,6 +103,11 @@ public:
     virtual bool RefreshGeneration(BindlessPrepared& prepared) {
         static_cast<void>(prepared);
         return false;
+    }
+    virtual std::uint64_t RetrySerial() { return 0u; }
+    virtual std::vector<std::uint64_t> ReadBlockers(const BindlessPrepared& prepared) {
+        static_cast<void>(prepared);
+        return {};
     }
 };
 
@@ -292,6 +299,10 @@ private:
         bool producerPending = false;
         bool HasSurface() const { return (resolution.owner != nullptr || retryProducer) && resolution.bytes != 0u; }
     };
+    struct HeldRefusal {
+        BindlessPrepared prepared;
+        std::vector<std::uint64_t> blockers;
+    };
     struct SlotRef {
         std::uint32_t slot = 0;
         std::uint32_t references = 0;
@@ -357,6 +368,9 @@ private:
     bool keepsPerUse(const BindlessResolution& resolution, std::span<const std::pair<std::uint64_t, std::uint64_t>> untracked);
     void refreshPerUse(std::span<const std::uint64_t> served, Recorder& recorder, Lock& lock);
     void checkMapping(Recorder& recorder);
+    void checkRetry(Recorder& recorder);
+    void checkHeldRefusals(Recorder& recorder, Lock& lock);
+    void holdRefusal(const BindlessPrepared& prepared, std::vector<std::uint64_t> blockers);
     void checkRefusalMapping(Recorder& recorder);
     void commitEviction(std::set<DeviceImageKeys::Key>& staged, Recorder& recorder);
     void retireNow(Recorder& recorder);
@@ -392,6 +406,7 @@ private:
     std::span<const BindlessPrepared> installing;
     std::set<DeviceImageKeys::Key> perUseKeys;
     std::set<DeviceImageKeys::Key> permanentRefusals;
+    std::map<DeviceImageKeys::Key, HeldRefusal> heldRefusals;
     std::map<std::string, std::uint32_t> refusalReasons;
     std::vector<std::string> rejections;
     std::map<DeviceImageKeys::Key, std::uint32_t> rejectionIndex;
@@ -406,6 +421,7 @@ private:
     std::uint64_t perUseEpoch = 0;
     std::uint64_t samplerEpoch = 0;
     std::uint64_t mappingSerial = 0;
+    std::uint64_t retrySerial = 0;
     std::uint64_t refusalMappingSerial = 0;
     std::uint64_t surfaceEpoch = 0;
     std::uint64_t pinnedBytes = 0;

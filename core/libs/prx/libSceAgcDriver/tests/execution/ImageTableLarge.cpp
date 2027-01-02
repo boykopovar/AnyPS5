@@ -188,7 +188,8 @@ ShaderRecompiler::RecompileResult Compile(AgcDriver::VulkanDevice& device, const
     };
     auto result = ShaderRecompiler::Recompile(request);
     const auto binding = std::find_if(result.bindings.begin(), result.bindings.end(), [](const ShaderRecompiler::DescriptorBinding& candidate) { return candidate.role == ShaderRecompiler::DescriptorRole::ImageTable; });
-    Require(binding != result.bindings.end() && binding->guestDescriptor.size() == static_cast<std::size_t>(Records) * 8u, "image table large: the shader does not bind the whole table");
+    if (result.bindlessHeap) Require(binding == result.bindings.end(), "image table large: the heap-lowered shader also binds an image table");
+    else Require(binding != result.bindings.end() && binding->guestDescriptor.size() == static_cast<std::size_t>(Records) * 8u, "image table large: the shader does not bind the whole table");
     return result;
 }
 
@@ -219,10 +220,16 @@ struct Step {
 Step Sample(AgcDriver::VulkanDevice& device, const ShaderRecompiler::RecompileResult& result, std::uint32_t record, const float* expected, const std::string& what) {
     const auto before = AgcDriver::Graphics::ImageTableReuses();
     double milliseconds = 0.0;
+    const char* lazy = std::getenv("APS5_BINDLESS_LAZY");
+    if (result.bindlessHeap && lazy != nullptr && std::string_view(lazy) == "1") {
+        device.BindlessPresentWait();
+        static_cast<void>(Dispatch(device, result, record, milliseconds));
+    }
     const auto red = Dispatch(device, result, record, milliseconds);
     const auto after = AgcDriver::Graphics::ImageTableReuses();
     Require(red == Row(expected), "image table large: " + what + " sampled the wrong texels");
     std::printf("image table large: %s: %.1f ms, %llu compared ahead, %llu used, %llu lookups skipped\n", what.c_str(), milliseconds, static_cast<unsigned long long>(after.precompared - before.precompared), static_cast<unsigned long long>(after.precompareUsed - before.precompareUsed), static_cast<unsigned long long>(after.lookupsSkipped - before.lookupsSkipped));
+    if (result.bindlessHeap) Require(after.reused == before.reused && after.resolved == before.resolved && after.precompared == before.precompared && after.lookupsSkipped == before.lookupsSkipped, "image table large: " + what + " went through per-draw reuse on the heap");
     return {after.precompared - before.precompared, after.precompareUsed - before.precompareUsed, after.lookupsSkipped - before.lookupsSkipped};
 }
 
@@ -248,16 +255,17 @@ void Run(AgcDriver::VulkanDevice& device, bool parallel, bool loose, bool skip) 
     std::printf("image table large: %s\n", mode.c_str());
     GuestBlock block(loose);
     const auto result = SetUpTable(device, block);
+    const bool perDraw = !result.bindlessHeap;
 
     AgcDriver::GuestMemory::BumpCollectEpoch();
     const auto first = Sample(device, result, 5, block.Texels(5), "the first dispatch over the table");
     AgcDriver::GuestMemory::BumpCollectEpoch();
     const auto second = Sample(device, result, 9, block.Texels(9), "the same table in the next epoch");
     if (!parallel) Require(first.used == 0u && second.used == 0u, "image table large: a parallel compare was used with the switch off");
-    if (parallel && loose) Require(second.compared != 0u && second.used != 0u, "image table large: the next epoch's build over unwatched memory did not compare its entries ahead and use the results");
+    if (perDraw && parallel && loose) Require(second.compared != 0u && second.used != 0u, "image table large: the next epoch's build over unwatched memory did not compare its entries ahead and use the results");
     Require(first.skipped == 0u && second.skipped == 0u, "image table large: a build that resolved the table skipped lookups");
 
-    const bool skipping = parallel && loose && skip;
+    const bool skipping = perDraw && parallel && loose && skip;
     const auto again = Sample(device, result, 11, block.Texels(11), "the same table in the same epoch");
     if (skipping) Require(again.compared != 0u && again.skipped >= again.compared / 2u && again.used == 0u, "image table large: the reused table did not skip the lookups its compares proved");
     else Require(again.skipped == 0u, "image table large: lookups were skipped with the skip off, the compare off or the memory watched");
@@ -274,7 +282,7 @@ void Run(AgcDriver::VulkanDevice& device, bool parallel, bool loose, bool skip) 
     Fill(block, 33, 0.75f);
     AgcDriver::GuestMemory::BumpCollectEpoch();
     const auto written = Sample(device, result, 33, block.Texels(33), "an entry the CPU wrote since the last build");
-    if (parallel && loose) Require(written.used != 0u, "image table large: the build after a CPU write did not use its compares");
+    if (perDraw && parallel && loose) Require(written.used != 0u, "image table large: the build after a CPU write did not use its compares");
     Sample(device, result, 35, block.Texels(35), "the table again after the write");
 
     const std::uint32_t moved = Records;
@@ -313,25 +321,26 @@ void RunMixed(AgcDriver::VulkanDevice& device, bool skip) {
     std::printf("image table large: watched and unwatched entries in one table used from other queues, %s\n", skip ? "lookups skipped on a proof" : "no skipped lookups");
     GuestBlock block(true, Watched);
     const auto result = SetUpTable(device, block);
+    const bool perDraw = !result.bindlessHeap;
 
     AgcDriver::GuestMemory::BumpCollectEpoch();
     Sample(device, result, 100, block.Texels(100), "the first dispatch over the mixed table");
     const auto shared = SampleOnQueue(device, result, 101, block.Texels(101), "the mixed table on another queue");
-    Require(shared.compared != 0u, "image table large: another queue did not compare the unwatched entries of the mixed table");
-    if (skip) Require(shared.skipped == shared.compared && shared.used == 0u, "image table large: another queue did not skip the lookups its own compares proved");
-    else Require(shared.skipped == 0u && shared.used != 0u, "image table large: another queue skipped lookups with the skip off");
+    if (perDraw) Require(shared.compared != 0u, "image table large: another queue did not compare the unwatched entries of the mixed table");
+    if (perDraw && skip) Require(shared.skipped == shared.compared && shared.used == 0u, "image table large: another queue did not skip the lookups its own compares proved");
+    else if (perDraw) Require(shared.skipped == 0u && shared.used != 0u, "image table large: another queue skipped lookups with the skip off");
 
     Fill(block, 200, 0.625f);
     const auto unwatched = SampleOnQueue(device, result, 200, block.Texels(200), "an unwatched entry the CPU wrote before another queue");
-    if (skip) Require(unwatched.skipped + 1u == shared.skipped, "image table large: another queue did not leave exactly the written entry to a full lookup");
+    if (perDraw && skip) Require(unwatched.skipped + 1u == shared.skipped, "image table large: another queue did not leave exactly the written entry to a full lookup");
 
     Fill(block, 7, 0.75f);
     const auto watched = SampleOnQueue(device, result, 7, block.Texels(7), "a watched entry the CPU wrote before another queue");
-    Require(watched.skipped == 0u, "image table large: a table was reused after the CPU wrote one of its watched entries");
+    if (perDraw) Require(watched.skipped == 0u, "image table large: a table was reused after the CPU wrote one of its watched entries");
     if (!skip) return;
 
     const auto settled = SampleOnQueue(device, result, 102, block.Texels(102), "the rebuilt mixed table on another queue");
-    Require(settled.skipped == shared.skipped, "image table large: the rebuilt mixed table did not skip its unwatched entries");
+    if (perDraw) Require(settled.skipped == shared.skipped, "image table large: the rebuilt mixed table did not skip its unwatched entries");
     auto* elsewhere = AllocateLoose(PageBytes);
     Require(elsewhere != nullptr, "image table large: cannot allocate memory outside the table");
     GuestAllocations::Mutation().Add(elsewhere, PageBytes, true, true, true);
@@ -342,8 +351,8 @@ void RunMixed(AgcDriver::VulkanDevice& device, bool skip) {
     GuestAllocations::Mutation().Remove(page);
     GuestAllocations::Mutation().Remove(elsewhere);
     ReleaseLoose(elsewhere, PageBytes);
-    Require(disjoint.skipped == settled.skipped, "image table large: a mapping change outside the table stopped the skip");
-    Require(remapped.skipped == 0u, "image table large: a lookup was skipped after a mapping change over its entry");
+    if (perDraw) Require(disjoint.skipped == settled.skipped, "image table large: a mapping change outside the table stopped the skip");
+    if (perDraw) Require(remapped.skipped == 0u, "image table large: a lookup was skipped after a mapping change over its entry");
 }
 
 }
