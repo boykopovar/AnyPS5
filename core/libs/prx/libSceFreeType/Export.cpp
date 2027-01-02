@@ -324,6 +324,19 @@ int APS5_VABI FreeTypeReferenceLibrary_nid_no_patch(GuestLibrary* library) {
     return error;
 }
 
+int APS5_VABI FreeTypeDoneLibrary_nid_no_patch(GuestLibrary* library) {
+    if (!library) return FT_Done_Library(nullptr);
+    if (library->references > 1) {
+        const FT_Error error = FT_Done_Library(library->host);
+        if (error == 0) --library->references;
+        return error;
+    }
+    if (!DestroyCacheManagers_nid_no_patch(library)) return FT_Err_Invalid_Library_Handle;
+    const FT_Error error = FT_Done_Library(library->host);
+    if (error == 0) delete library;
+    return error;
+}
+
 int APS5_VABI FT_Done_FreeType_nid_postfix(GuestLibrary* library) {
     if (!library) return FT_Done_FreeType(nullptr);
     const FT_Library host = ReadGuestLibraryHost(library, "FT_Done_FreeType");

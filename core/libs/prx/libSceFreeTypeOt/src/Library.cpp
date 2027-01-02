@@ -21,6 +21,10 @@ int APS5_VABI FT_New_Library_nid_postfix(FreeType::GuestMemoryRec* memory, FreeT
     return FreeTypeNewLibrary_nid_no_patch(memory, alibrary);
 }
 
+int APS5_VABI FT_Done_Library_nid_postfix(FreeType::GuestLibrary* library) {
+    return FreeTypeDoneLibrary_nid_no_patch(library);
+}
+
 }
 
 namespace {
