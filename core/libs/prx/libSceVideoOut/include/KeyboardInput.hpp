@@ -3,6 +3,9 @@
 
 #include "SDL_events.h"
 
+#include <cstdint>
+#include <optional>
+
 class KeyboardInput {
 public:
     void UpdateCapture();
@@ -11,6 +14,7 @@ public:
 private:
     bool focused = true;
     bool suspended = false;
+    std::optional<std::uint32_t> capturedLeds;
 };
 
 #endif

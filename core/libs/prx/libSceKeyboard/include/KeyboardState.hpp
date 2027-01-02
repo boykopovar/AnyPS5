@@ -10,6 +10,7 @@ struct KeyboardInputEvent {
     bool resetKeys = false;
     bool connectionChange = false;
     bool connected = true;
+    bool ledOnly = false;
 };
 
 namespace Keyboard {
