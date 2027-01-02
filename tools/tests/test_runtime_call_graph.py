@@ -80,6 +80,18 @@ class RuntimeCallGraphTests(unittest.TestCase):
         self.assertEqual(result["unresolved"]["current"], [])
         self.assertIn("1 unresolved edges", runtime_call_graph.comparison_report(result))
 
+    def test_equal_rank_edges_use_provider_address_for_full_and_limited_order(self):
+        high = edge(consumer=None, consumer_offset=None, address="0x9980", provider=None,
+                    provider_offset=None, provider_address="0x20")
+        low = {**high, "provider": {**high["provider"], "address": "0x10"}}
+        for records in ([high, low], [low, high]):
+            with self.subTest(order=[record["provider"]["address"] for record in records]):
+                value = {**document(), "edges": records}
+                graph = runtime_call_graph.validate_graph(value, "graph")
+                limited = runtime_call_graph.validate_graph(value, "graph", limit=1)
+                self.assertEqual([record["provider"]["address"] for record in graph["edges"]], ["0x10", "0x20"])
+                self.assertEqual([record["provider"]["address"] for record in limited["edges"]], ["0x10"])
+
     def test_loader_accepts_utf8_bom(self):
         self.path.write_bytes(json.dumps(document()).encode("utf-8-sig"))
         graph = runtime_call_graph.load_graph(self.path)

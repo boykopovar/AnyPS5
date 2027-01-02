@@ -65,7 +65,7 @@ def _matches(consumer, provider, library, selection):
 def _rank(edge):
     return (-edge["calls"], edge["consumer"]["module"] or "", edge["consumer"]["offset"] or "",
             edge["import"]["library"], edge["import"]["name"], edge["provider"]["module"] or "",
-            edge["provider"]["offset"] or "", edge["consumer"]["address"])
+            edge["provider"]["offset"] or "", edge["consumer"]["address"], edge["provider"]["address"])
 
 
 def load_graph(path, *, limit=None, consumer=None, provider=None, library=None, unresolved_only=False,
