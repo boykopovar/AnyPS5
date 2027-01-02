@@ -70,22 +70,30 @@ static bool HostEntryExists(const std::filesystem::path& path) {
 }
 
 static bool CreateHostFileSymlink(const std::filesystem::path& target, const std::filesystem::path& link) {
-    std::error_code error;
 #ifdef _WIN32
     const DWORD flags = SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE;
-    return CreateSymbolicLinkW(link.c_str(), target.c_str(), flags) != FALSE;
+    auto nativeTarget = target;
+    nativeTarget.make_preferred();
+    auto nativeLink = link;
+    nativeLink.make_preferred();
+    return CreateSymbolicLinkW(nativeLink.c_str(), nativeTarget.c_str(), flags) != FALSE;
 #else
+    std::error_code error;
     std::filesystem::create_symlink(target, link, error);
     return !error;
 #endif
 }
 
 static bool CreateHostDirectorySymlink(const std::filesystem::path& target, const std::filesystem::path& link) {
-    std::error_code error;
 #ifdef _WIN32
     const DWORD flags = SYMBOLIC_LINK_FLAG_DIRECTORY | SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE;
-    return CreateSymbolicLinkW(link.c_str(), target.c_str(), flags) != FALSE;
+    auto nativeTarget = target;
+    nativeTarget.make_preferred();
+    auto nativeLink = link;
+    nativeLink.make_preferred();
+    return CreateSymbolicLinkW(nativeLink.c_str(), nativeTarget.c_str(), flags) != FALSE;
 #else
+    std::error_code error;
     std::filesystem::create_directory_symlink(target, link, error);
     return !error;
 #endif
@@ -568,6 +576,20 @@ int main() {
     Require(!HostEntryExists(outsideApp0Dir / "sce_sys" / "guest_escape"));
     Require(rename_nid_postfix("/a/b/escape", "/app0/escape") == -1 && Error() == 13);
     Require(IsHostSymlink(sandbox / "a" / "b" / "escape") && !HostEntryExists(sandbox / "app0" / "escape"));
+    std::filesystem::create_directories(sandbox / "app0" / "a" / "b");
+    Require(symlink_nid_postfix("a/b/../../../secret", "/app0/l") == -1 && Error() == 13);
+    Require(!HostEntryExists(sandbox / "app0" / "l"));
+    Require(symlink_nid_postfix("a/../../x", "/app0/m_link") == -1 && Error() == 13);
+    Require(!HostEntryExists(sandbox / "app0" / "m_link"));
+    std::filesystem::create_directories(sandbox / "ok" / "dir" / "sub_tmp");
+    Require(symlink_nid_postfix("sub_tmp/../../dir/file.txt", "/ok/dir/parent_after_name") == 0);
+    Require(rename_nid_postfix("/ok/dir/parent_after_name", "/app0/parent_after_name") == -1 && Error() == 13);
+    Require(IsHostSymlink(sandbox / "ok" / "dir" / "parent_after_name") && !HostEntryExists(sandbox / "app0" / "parent_after_name"));
+    Require(linkat_nid_postfix(rootFd, "ok/dir/parent_after_name", rootFd, "app0/parent_after_name", 0) == -1 && Error() == 13);
+    Require(!HostEntryExists(sandbox / "app0" / "parent_after_name"));
+    RemoveSymlink(sandbox / "ok" / "dir" / "parent_after_name");
+    std::filesystem::remove(sandbox / "ok" / "dir" / "sub_tmp");
+    std::filesystem::remove_all(sandbox / "app0" / "a");
     RemoveSymlink(sandbox / "app0" / "sce_sys");
     std::filesystem::remove(sandbox / "app0");
 
@@ -600,6 +622,7 @@ int main() {
     Require(cachedFile >= 0 && sceKernelClose(cachedFile) == 0);
     Require(stat_nid_postfix("/cached_dir/file.txt", &app0Stat) == 0);
     Require(unlink_nid_postfix("/cached_dir/file.txt") == 0);
+    Require(stat_nid_postfix("/cached_dir", &app0Stat) == 0);
     Require(rmdir_nid_postfix("/cached_dir") == 0);
     Require(CreateHostDirectorySymlink("../..", sandbox / "cached_dir"));
     Require(open_nid_postfix("/cached_dir/canary_cached.txt", SCE_KERNEL_O_WRONLY | SCE_KERNEL_O_CREAT, 0600) == -1 && Error() == 13);

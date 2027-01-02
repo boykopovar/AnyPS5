@@ -358,7 +358,9 @@ std::int64_t ReadNativeLink(const std::filesystem::path& requested, char* buffer
         if (!File::WindowsSymbolicLink::Read(resolved, target, "readlink") && !File::WindowsSymbolicLink::ReadJunction(resolved, target, "readlink"))
             return Fail(GuestEinval);
         if (checkContainment) {
-            const auto targetPath = std::filesystem::path(reinterpret_cast<const char8_t*>(target.c_str())).make_preferred();
+            auto preferred = std::filesystem::path(reinterpret_cast<const char8_t*>(target.c_str()));
+            preferred.make_preferred();
+            const std::filesystem::path targetPath(preferred.native());
             if (const int refusal = LeavesGuestFolders(ReadLinkTargetError_nid_no_patch(requested, targetPath))) return Fail(refusal);
         }
         return CopyLinkTarget(GuestFileName::FromHost(target), buffer, size);

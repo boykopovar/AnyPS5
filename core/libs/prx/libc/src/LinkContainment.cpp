@@ -1,9 +1,10 @@
 #include "prx/libc/include/LinkContainment.hpp"
 #include <algorithm>
+#include <chrono>
 #include <deque>
 #include <mutex>
 #include <shared_mutex>
-#include <unordered_set>
+#include <unordered_map>
 #ifdef _WIN32
 #include "prx/libc/include/WindowsVerbatimPath.hpp"
 #include <windows.h>
@@ -25,10 +26,11 @@ using Path = std::filesystem::path;
 
 constexpr unsigned MaxHostLinks = 64;
 constexpr std::size_t MaxCachedDirectories = 4096;
+constexpr auto CacheLifetime = std::chrono::seconds(5);
 
 struct DirectoryCache {
     std::shared_mutex mutex;
-    std::unordered_set<Path::string_type> directories;
+    std::unordered_map<Path::string_type, std::chrono::steady_clock::time_point> directories;
 };
 
 DirectoryCache& Cache() {
@@ -38,17 +40,26 @@ DirectoryCache& Cache() {
 
 bool IsCachedPlainDirectory(const Path& path) {
     if (!path.is_absolute()) return false;
+    const auto now = std::chrono::steady_clock::now();
     auto& cache = Cache();
     std::shared_lock lock(cache.mutex);
-    return cache.directories.contains(path.native());
+    const auto found = cache.directories.find(path.native());
+    return found != cache.directories.end() && now < found->second;
 }
 
 void CachePlainDirectory(const Path& path) {
     if (!path.is_absolute()) return;
+    const auto expires = std::chrono::steady_clock::now() + CacheLifetime;
     auto& cache = Cache();
     std::unique_lock lock(cache.mutex);
     if (cache.directories.size() >= MaxCachedDirectories) cache.directories.clear();
-    cache.directories.insert(path.native());
+    cache.directories[path.native()] = expires;
+}
+
+Path PreferredPath(const Path& path) {
+    auto preferred = path;
+    preferred.make_preferred();
+    return Path(preferred.native());
 }
 
 std::vector<Path> Components(const Path& path) {
@@ -76,7 +87,7 @@ bool SameText(const std::wstring& left, const std::wstring& right) {
 Path WithoutVerbatimPrefix(std::wstring text) {
     if (text.starts_with(LR"(\\?\UNC\)")) text.replace(0, 8, LR"(\\)");
     else if (text.starts_with(LR"(\\?\)")) text.erase(0, 4);
-    return Path(std::move(text)).make_preferred();
+    return PreferredPath(Path(std::move(text)));
 }
 
 Path Queryable(const Path& path) {
@@ -183,7 +194,7 @@ LinkKind ParseLink(const std::byte* data, std::size_t size, Path& target) {
         const bool share = text.size() >= 3 && text[0] == L'\\' && text[1] == L'\\' && text[2] != L'\\' && text[2] != L'?' && text[2] != L'.';
         if (!drive && !share) return LinkKind::Unreadable;
     }
-    target = Path(std::move(text)).make_preferred();
+    target = PreferredPath(Path(std::move(text)));
     return LinkKind::Link;
 }
 #else
@@ -349,7 +360,7 @@ Path StripVerbatimPrefix(const Path& path) {
 #ifdef _WIN32
     return WithoutVerbatimPrefix(path.native());
 #else
-    return Path(path).make_preferred();
+    return PreferredPath(path);
 #endif
 }
 
@@ -410,8 +421,8 @@ bool Within(const Path& physical, const Path& root) {
 }
 
 std::error_code CheckBelow(const Path& rootPath, const Path& resolvedPath, std::span<const Path> otherRoots, FinalLink final) {
-    const auto root = Path(rootPath).make_preferred();
-    const auto resolved = Path(resolvedPath).make_preferred();
+    const auto root = PreferredPath(rootPath);
+    const auto resolved = PreferredPath(resolvedPath);
     if (!Within(resolved, root)) return std::make_error_code(std::errc::permission_denied);
     const auto parts = Components(resolved);
     if (HasTrailingSeparator(resolved)) final = FinalLink::Follow;
@@ -442,7 +453,7 @@ std::error_code CheckBelow(const Path& rootPath, const Path& resolvedPath, std::
 
 std::error_code CheckTarget(const Path& physicalParent, const Path& target, std::span<const Path> physicalRoots, const std::optional<Moved>& moved) {
     Walk walk(physicalParent, physicalRoots, moved);
-    walk.Enter(Path(target).make_preferred());
+    walk.Enter(PreferredPath(target));
     return walk.Run(FinalLink::Follow);
 }
 

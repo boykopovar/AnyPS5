@@ -1402,7 +1402,35 @@ static std::filesystem::path ResolveLocked(const char* path, ModuleLookup module
 static std::filesystem::path TraversedHostPath(const std::filesystem::path& path) {
     auto normalized = LinkContainment::StripVerbatimPrefix(path);
     if (!normalized.is_absolute()) normalized = Directories().root / normalized;
-    return normalized.make_preferred();
+    normalized.make_preferred();
+    return std::filesystem::path(normalized.native());
+}
+
+static bool IsAppHostPath(const std::filesystem::path& path) {
+    const auto traversed = TraversedHostPath(path);
+    if (const auto relative = HostRelative(traversed, Directories().root)) {
+        for (const auto& part : *relative) {
+            if (part.empty() || part == ".") continue;
+            return SameName(GuestFileName::FromHost(part.generic_string()), "app0");
+        }
+    }
+    return false;
+}
+
+static bool HasParentAfterName(const std::filesystem::path& target) {
+    auto normalized = target;
+    normalized.make_preferred();
+    const std::filesystem::path reparsed(normalized.native());
+    bool sawName = false;
+    for (const auto& part : reparsed.relative_path()) {
+        if (part.empty() || part == ".") continue;
+        if (part == "..") {
+            if (sawName) return true;
+        } else {
+            sawName = true;
+        }
+    }
+    return false;
 }
 
 static std::vector<std::filesystem::path> MutationRoots(const std::filesystem::path& traversedParent) {
@@ -1432,6 +1460,7 @@ extern "C" void InvalidateLinkCache_nid_no_patch() noexcept {
 
 extern "C" int LinkTargetError_nid_no_patch(const std::filesystem::path& link, const std::filesystem::path& target) {
     const RestoreErrno restore;
+    if (IsAppHostPath(link) && HasParentAfterName(target)) return 13;
     const auto parentPath = link.parent_path();
     const auto roots = MutationRoots(parentPath);
     if (roots.empty()) return 0;
@@ -1442,19 +1471,13 @@ extern "C" int LinkTargetError_nid_no_patch(const std::filesystem::path& link, c
 
 extern "C" int ReadLinkTargetError_nid_no_patch(const std::filesystem::path& link, const std::filesystem::path& target) {
     const RestoreErrno restore;
-    const auto traversed = TraversedHostPath(link);
-    if (const auto relative = HostRelative(traversed, Directories().root)) {
-        for (const auto& part : *relative) {
-            if (part.empty() || part == ".") continue;
-            if (SameName(GuestFileName::FromHost(part.generic_string()), "app0")) return 0;
-            break;
-        }
-    }
+    if (IsAppHostPath(link)) return 0;
     return LinkTargetError_nid_no_patch(link, target);
 }
 
 extern "C" int MovedLinksError_nid_no_patch(const std::filesystem::path& source, const std::filesystem::path& destination) {
     const RestoreErrno restore;
+    const bool intoApp0 = IsAppHostPath(destination);
     const auto parentPath = destination.parent_path();
     const auto roots = MutationRoots(parentPath);
     if (roots.empty()) return 0;
@@ -1463,6 +1486,7 @@ extern "C" int MovedLinksError_nid_no_patch(const std::filesystem::path& source,
     const auto kind = LinkContainment::ReadLink(source, target);
     if (kind != LinkContainment::LinkKind::None && kind != LinkContainment::LinkKind::Link) return 13;
     if (kind == LinkContainment::LinkKind::Link) {
+        if (intoApp0 && HasParentAfterName(target)) return 13;
         const auto error = LinkContainment::CheckTarget(parent, target, roots);
         return error ? FilesystemError(error) : 0;
     }
@@ -1479,6 +1503,7 @@ extern "C" int MovedLinksError_nid_no_patch(const std::filesystem::path& source,
             const auto entryKind = LinkContainment::ReadLink(path, target);
             if (entryKind != LinkContainment::LinkKind::None && entryKind != LinkContainment::LinkKind::Link) return 13;
             if (entryKind == LinkContainment::LinkKind::Link) {
+                if (intoApp0 && HasParentAfterName(target)) return 13;
                 if (const auto outside = LinkContainment::CheckTarget(future, target, roots, moved)) return FilesystemError(outside);
                 continue;
             }
