@@ -116,6 +116,7 @@ bool IsWhitespaceCode(std::uint32_t code) {
 bool IsFormatCode(std::uint32_t code) {
     switch (code) {
     case 0x00AD: case 0x061C: case 0x200B: case 0x200C: case 0x200D: case 0x200E: case 0x200F:
+    case 0x202A: case 0x202B: case 0x202C: case 0x202D: case 0x202E:
     case 0x2060: case 0x2061: case 0x2062: case 0x2063: case 0x2064: case 0x2066: case 0x2067:
     case 0x2068: case 0x2069: case 0xFE0E: case 0xFE0F: case 0xFEFF:
         return true;

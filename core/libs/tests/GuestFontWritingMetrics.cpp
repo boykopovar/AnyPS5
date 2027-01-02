@@ -132,23 +132,29 @@ int main() {
     Require(sceFontWritingGetRenderMetrics(&writing, &metrics) == SCE_FONT_OK && SameMetrics(metrics, first));
     Require(sceFontWritingSetMaskInvisible(&writing, 0) == SCE_FONT_OK);
 
-    ParsedCode formatCode{0x200B, font, false};
-    FontTextSource formatSource{};
-    FontString formatString = nullptr;
-    Require(sceFontTextSourceInit(&formatSource, &formatCode, 1, ParseCode, &formatCode) == SCE_FONT_OK);
-    Require(sceFontCreateString(&memory, &formatSource, nullptr, &formatString) == SCE_FONT_OK);
-    std::uint32_t formatCount = 0;
-    FontTextCharacter* formatCharacters = sceFontStringRefersTextCharacters(formatString, &formatCount);
-    Require(formatCharacters != nullptr && formatCount == 1);
-    FontWriting formatWriting{};
-    Require(sceFontWritingInit(&formatWriting, formatString, formatCharacters) == SCE_FONT_OK);
-    const FontWritingStep* formatStep = sceFontWritingRefersRenderStep(&formatWriting);
-    Require(formatStep != nullptr && formatStep->Profile.invisibleGlyph == 1);
-    Require(sceFontWritingInit(&formatWriting, formatString, formatCharacters) == SCE_FONT_OK);
-    Require(sceFontWritingSetMaskInvisible(&formatWriting, 1) == SCE_FONT_OK);
-    formatStep = sceFontWritingRefersRenderStep(&formatWriting);
-    Require(formatStep != nullptr && formatStep->Profile.invisibleGlyph == 0);
-    Require(sceFontDestroyString(&formatString) == SCE_FONT_OK);
+    const auto checkFormat = [&](std::uint32_t code, bool isFormat) {
+        ParsedCode formatCode{code, font, false};
+        FontTextSource formatSource{};
+        FontString formatString = nullptr;
+        Require(sceFontTextSourceInit(&formatSource, &formatCode, 1, ParseCode, &formatCode) == SCE_FONT_OK);
+        Require(sceFontCreateString(&memory, &formatSource, nullptr, &formatString) == SCE_FONT_OK);
+        std::uint32_t formatCount = 0;
+        FontTextCharacter* formatCharacters = sceFontStringRefersTextCharacters(formatString, &formatCount);
+        Require(formatCharacters != nullptr && formatCount == 1);
+        FontWriting formatWriting{};
+        Require(sceFontWritingInit(&formatWriting, formatString, formatCharacters) == SCE_FONT_OK);
+        const FontWritingStep* formatStep = sceFontWritingRefersRenderStep(&formatWriting);
+        Require(formatStep != nullptr && formatStep->Profile.invisibleGlyph == isFormat);
+        Require(sceFontCharacterLooksFormatCharacters(formatCharacters) == (isFormat ? code : 0));
+        Require(sceFontWritingInit(&formatWriting, formatString, formatCharacters) == SCE_FONT_OK);
+        Require(sceFontWritingSetMaskInvisible(&formatWriting, 1) == SCE_FONT_OK);
+        formatStep = sceFontWritingRefersRenderStep(&formatWriting);
+        Require(formatStep != nullptr && formatStep->Profile.invisibleGlyph == 0);
+        Require(sceFontDestroyString(&formatString) == SCE_FONT_OK);
+    };
+    checkFormat('A', false);
+    checkFormat(0x200B, true);
+    for (std::uint32_t code = 0x202A; code <= 0x202E; ++code) checkFormat(code, true);
 
     Require(sceFontDestroyString(&string) == SCE_FONT_OK);
     errno = 71;
