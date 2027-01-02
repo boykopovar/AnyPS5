@@ -429,6 +429,10 @@ void TestUnsupportedLayouts() {
     };
     WKPageSetPaginationMode(page.page, 1);
     Require(stop() == "WKViewPaint: a page in columns is not drawn yet not implemented");
+    WKPageSetUseFixedLayout(page.page, true);
+    Require(stop() == "WKViewPaint: a fixed layout is not drawn yet not implemented");
+    WKPageSetUseFixedLayout(page.page, false);
+    Require(stop() == "WKViewPaint: a page in columns is not drawn yet not implemented");
     WKPageSetPaginationMode(page.page, 0);
     Require(stop() == "no error");
     WKPageSetPageZoomFactor(page.page, 2.0);
@@ -474,6 +478,9 @@ void TestSizesThatAreNotDrawn() {
         Require(page.displays.size() == 1);
         RequireText(Stopped([&] { page.Paint(64, 48); }), "WKViewPaint: a view of this size is not drawn yet not implemented");
     }
+    page.Show("<!doctype html>a");
+    Require(Stopped([&] { page.Paint(64, 48); }) == "WKViewPaint: text is not drawn yet not implemented");
+    page.Show("<!doctype html><style>body{display:none}</style>");
     page.Resize(32767, 1);
     RunUntilIdle();
     Require(page.Paint(64, 1).IsAll(kWhite));
@@ -481,10 +488,17 @@ void TestSizesThatAreNotDrawn() {
     PaintedPage empty;
     WKPageSetUseFixedLayout(empty.page, true);
     Require(empty.Paint(64, 48).IsAll(kUntouched));
-    empty.Show(kWhitePage);
+    empty.Load(kWhitePage);
+    Require(empty.Paint(64, 48).IsAll(kUntouched));
+    RunUntilIdle();
     Require(Stopped([&] { empty.Paint(64, 48); }) == (Program() < 0x05000000 ? "WKViewPaint: a fixed layout is not drawn yet not implemented" : "no error"));
     WKPageSetUseFixedLayout(empty.page, false);
     Require(empty.Paint(64, 48).IsAll(kUntouched));
+    WKPageSetUseFixedLayout(empty.page, true);
+    empty.Resize(64, 48);
+    Require(empty.Paint(64, 48).IsAll(kUntouched));
+    RunUntilIdle();
+    Require(Stopped([&] { empty.Paint(64, 48); }) == "WKViewPaint: a fixed layout is not drawn yet not implemented");
 }
 
 void TestBackground() {
