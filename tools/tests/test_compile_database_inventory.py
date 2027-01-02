@@ -200,12 +200,16 @@ class Tests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         parsed = json.loads(result.stdout)
         self.assertEqual([r.get("ninja_duration_ms") for r in parsed["units"][0]["records"]], [6, 6, 17, None, None])
+        self.assertEqual([r.get("ninja_observations") for r in parsed["units"][0]["records"]], [2, 2, 1, None, None])
+        self.assertEqual([r.get("ninja_cumulative_duration_ms") for r in parsed["units"][0]["records"]], [36, 36, 17, None, None])
         self.assertEqual(parsed["ninja_timings"], {
             "compile_outputs": 3,
             "matched_compile_outputs": 2,
             "entries_without_output": 1,
             "summed_compile_duration_ms": 23,
-            "other_outputs": [{"output": "output.exe", "duration_ms": 9}],
+            "summed_compile_cumulative_duration_ms": 53,
+            "other_outputs": [{"output": "output.exe", "duration_ms": 9,
+                               "observations": 1, "cumulative_duration_ms": 9}],
         })
         self.assertEqual([(p.read_bytes(), p.stat().st_mtime_ns) for p in (db, log)], before)
 
@@ -225,6 +229,26 @@ class Tests(unittest.TestCase):
         self.assertEqual({row["output"]: row["ninja_duration_ms"] for row in records}, {"obj/A.o": 11, "obj/a.o": 7})
         self.assertEqual(data["ninja_timings"]["matched_compile_outputs"], 2)
         self.assertEqual(data["ninja_timings"]["summed_compile_duration_ms"], 18)
+        self.assertEqual(data["ninja_timings"]["summed_compile_cumulative_duration_ms"], 48)
+
+    def test_ninja_output_reports_latest_and_cumulative_repeated_cost(self):
+        db = self.root / "compile_commands.json"
+        log = self.root / ".ninja_log"
+        db.write_text(json.dumps([{
+            "directory": "/build", "file": "one.c", "command": "cc one.c", "output": "obj/one.o",
+        }]), encoding="utf-8")
+        log.write_text("# ninja log v7\n"
+                       "0\t12\t1\tobj/one.o\tfirst\n"
+                       "20\t28\t1\tobj/one.o\tsecond\n", encoding="utf-8")
+        result = self.run_tool(db, "--ninja-log", log)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        record = report["units"][0]["records"][0]
+        self.assertEqual(record["ninja_duration_ms"], 8)
+        self.assertEqual(record["ninja_observations"], 2)
+        self.assertEqual(record["ninja_cumulative_duration_ms"], 20)
+        self.assertEqual(report["ninja_timings"]["summed_compile_duration_ms"], 8)
+        self.assertEqual(report["ninja_timings"]["summed_compile_cumulative_duration_ms"], 20)
 
     def test_explicit_ninja_working_directory_for_nested_compile_directory(self):
         db = self.root / "compile_commands.json"
