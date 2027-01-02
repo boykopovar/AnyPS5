@@ -77,14 +77,18 @@ Dialog g_dialog;
 bool IsHighSurrogate(char16_t unit) { return unit >= 0xd800 && unit <= 0xdbff; }
 bool IsLowSurrogate(char16_t unit) { return unit >= 0xdc00 && unit <= 0xdfff; }
 
+bool IsEditPair(char16_t first, char16_t second) {
+    return (IsHighSurrogate(first) && IsLowSurrogate(second)) || (first == u'\r' && second == u'\n');
+}
+
 std::size_t UnitsBefore(const Dialog& dialog) {
     if (dialog.caret == 0) return 0;
-    return dialog.caret >= 2 && IsLowSurrogate(dialog.text[dialog.caret - 1]) && IsHighSurrogate(dialog.text[dialog.caret - 2]) ? 2 : 1;
+    return dialog.caret >= 2 && IsEditPair(dialog.text[dialog.caret - 2], dialog.text[dialog.caret - 1]) ? 2 : 1;
 }
 
 std::size_t UnitsAfter(const Dialog& dialog) {
     if (dialog.caret >= dialog.text.size()) return 0;
-    return dialog.caret + 1 < dialog.text.size() && IsHighSurrogate(dialog.text[dialog.caret]) && IsLowSurrogate(dialog.text[dialog.caret + 1]) ? 2 : 1;
+    return dialog.caret + 1 < dialog.text.size() && IsEditPair(dialog.text[dialog.caret], dialog.text[dialog.caret + 1]) ? 2 : 1;
 }
 
 void ReleaseInput() {
@@ -118,15 +122,18 @@ void Apply(Dialog& dialog, ImeHostInputKind kind, const char16_t* units, std::si
         case ImeHostInputKind::Text:
             Insert(dialog, units, length);
             return;
-        case ImeHostInputKind::Backspace: {
-            const std::size_t count = UnitsBefore(dialog);
-            dialog.caret -= count;
+        case ImeHostInputKind::Backspace:
+        case ImeHostInputKind::Delete: {
+            const bool backward = kind == ImeHostInputKind::Backspace;
+            const std::size_t count = backward ? UnitsBefore(dialog) : UnitsAfter(dialog);
+            if (backward) dialog.caret -= count;
             dialog.text.erase(dialog.caret, count);
+            if (dialog.caret > 0 && dialog.caret < dialog.text.size() &&
+                IsEditPair(dialog.text[dialog.caret - 1], dialog.text[dialog.caret])) {
+                --dialog.caret;
+            }
             return;
         }
-        case ImeHostInputKind::Delete:
-            dialog.text.erase(dialog.caret, UnitsAfter(dialog));
-            return;
         case ImeHostInputKind::Left:
             dialog.caret -= UnitsBefore(dialog);
             return;
