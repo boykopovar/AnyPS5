@@ -105,13 +105,16 @@ test('holding Enter neither chooses a picker option nor reopens the picker after
     const control = createDropdown({label: 'Screenshot key', choices: ['Q', 'V'], value: 'Q', text: {}});
     const search = document.getElementById('picker-search');
     const enter = repeat => {
+        const target = document.activeElement;
         const event = Object.assign(new Event('keydown', {cancelable: true}), {key: 'Enter', repeat});
-        if (document.activeElement === search) {
-            Object.defineProperty(event, 'target', {value: search});
+        if (target === control.trigger) {
+            target.dispatchEvent(event);
+        } else {
+            Object.defineProperty(event, 'target', {value: target});
             dialog.dispatchEvent(event);
-        } else if (control.trigger.dispatchEvent(event)) {
-            control.trigger.dispatchEvent(new Event('click'));
         }
+        if (target !== search && !event.defaultPrevented) target.dispatchEvent(new Event('click'));
+        return event;
     };
 
     control.trigger.focus();
@@ -123,6 +126,13 @@ test('holding Enter neither chooses a picker option nor reopens the picker after
     assert.equal(dialog.open, true);
     assert.equal(control.select.value, 'Q');
 
+    const option = document.getElementById('picker-options').children[0];
+    option.focus();
+    assert.equal(enter(true).defaultPrevented, true);
+    assert.equal(dialog.open, true);
+    assert.equal(control.select.value, 'Q');
+
+    search.focus();
     enter(false);
     assert.equal(control.select.value, 'V');
     dialog.dispatchEvent(new Event('close'));
