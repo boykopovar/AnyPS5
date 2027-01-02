@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "prx/libSceAvPlayer/include/AvPlayer.hpp"
+#include "common/VideoFrameCrop.hpp"
 #include "prx/libc/include/HostThread.hpp"
 #include "prx/libSceAvPlayer/include/HttpStream.hpp"
 #include "prx/libSceAvPlayer/include/FileReplacementStream.hpp"
@@ -848,6 +849,7 @@ private:
         if (avcodec_parameters_to_context(decoder.context, stream->codecpar) < 0) return SCE_AVPLAYER_ERROR_OPERATION_FAILED;
         decoder.context->pkt_timebase = stream->time_base;
         if (decoder.video) {
+            decoder.context->apply_cropping = 0;
             decoder.context->thread_count = static_cast<int>(std::clamp(std::thread::hardware_concurrency(), 1u, 4u));
             const auto entry = std::ranges::find(streams, index, &StreamEntry::stream);
             decoder.streamAspect = entry != streams.end() ? entry->info.details.video.aspect_ratio : 0.0f;
@@ -1274,6 +1276,11 @@ private:
             if (result == AVERROR(EAGAIN) || result == AVERROR_EOF) return true;
             if (result < 0) {
                 APS5_LOG_ERR("Could not receive a decoded frame: %d", result);
+                decoderError(decoder.epoch);
+                return false;
+            }
+            if (decoder.video && !VideoFrameCrop::Apply(frame)) {
+                av_frame_unref(frame);
                 decoderError(decoder.epoch);
                 return false;
             }

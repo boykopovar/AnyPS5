@@ -465,6 +465,37 @@ void CheckQueuedTimestamps() {
     Require(sceVdecCoreDeleteDecoder(decoder) == 0, "delete the queued timestamp decoder");
 }
 
+void CheckLeftCrop() {
+    constexpr std::array<std::uint8_t, 25> leftCropSps{
+        0x67, 0x64, 0x00, 0x0a, 0xac, 0xd9, 0x44, 0x7d, 0x65, 0xc0, 0x44, 0x00, 0x00,
+        0x03, 0x00, 0x04, 0x00, 0x00, 0x03, 0x00, 0xf0, 0x3c, 0x48, 0x96, 0x58,
+    };
+    const auto decode = [](const std::vector<std::uint8_t>& unit, std::uint32_t left) {
+        void* decoder = CreateAvc(H264Fixture::Width);
+        const VdecCoreInputData input{unit.data(), unit.size(), 10, 9, 8, 0, 0};
+        Require(sceVdecCoreSetDecodeInput(decoder, &input, nullptr, nullptr) == 0 && Flush(decoder) == 1, "decode the first AVC picture");
+        std::array<std::uint8_t, SlotSize> pixels{};
+        VdecCoreFrameBuffer buffer{pixels.data(), pixels.size()};
+        const auto output = Output(decoder, &buffer);
+        const auto& info = HwInfo(output, pixels.size());
+        Require(output.framePitch == OutputPitch && output.frameHeight == H264Fixture::CodedHeight, "left crop NV12 layout");
+        Require(info.cropRight * 2 == left, "the left crop must reduce the visible width");
+        Require(info.pts == 10 && info.dts == 9 && info.userData == 8, "the cropped picture lost its timestamps or user data");
+        Require(sceVdecCoreDeleteDecoder(decoder) == 0, "delete the left crop decoder");
+        return pixels;
+    };
+    auto first = Units().front();
+    const auto original = decode(first, 0);
+    constexpr std::size_t spsOffset = 10;
+    std::copy(leftCropSps.begin(), leftCropSps.end(), first.begin() + spsOffset);
+    constexpr std::uint32_t left = 2;
+    const auto cropped = decode(first, left);
+    for (std::size_t row = 0; row < H264Fixture::CodedHeight * 3 / 2; ++row) {
+        const auto* source = original.data() + row * OutputPitch;
+        Require(std::equal(source + left, source + OutputPitch, cropped.data() + row * OutputPitch), "the NV12 row did not shift with the left crop");
+    }
+}
+
 void CheckAspectRatioAndFullRange() {
     constexpr std::ptrdiff_t spsOffset = 10;
     constexpr std::ptrdiff_t spsSize = 25;
@@ -881,6 +912,7 @@ int main() {
     CheckDecodeIntoSlots();
     CheckInvalidPts();
     CheckQueuedTimestamps();
+    CheckLeftCrop();
     CheckAspectRatioAndFullRange();
     CheckFullRangeChromaFormats();
     CheckOddHeightChroma();
