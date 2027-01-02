@@ -71,6 +71,16 @@ class ComputedEnvironmentTests(unittest.TestCase):
         self.assertEqual(set(found), {"APS5_REAL"})
         self.assertEqual(found["APS5_REAL"][0][1], 4)
 
+    def test_python_reader_without_a_final_newline_is_read_at_its_line(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        (root / "core").mkdir()
+        (root / "core" / "sample.py").write_text('import os\nvalue = os.environ.get("APS5_REAL")', encoding="utf-8")
+        found = env_reference.reads([root / "core"], BOTH)
+        self.assertEqual(set(found), {"APS5_REAL"})
+        self.assertEqual(found["APS5_REAL"][0][1], 2)
+
     def test_a_name_built_from_literals_and_to_string_is_read_for_every_slot(self):
         root = self.fixture('for (std::size_t slot = 0; slot < 2; ++slot) {\n'
                             '    const std::string name = "ANYPS5_PAD_PLAYER_" + std::to_string(slot + 1) + "_SERIAL";\n'

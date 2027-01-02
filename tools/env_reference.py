@@ -406,11 +406,13 @@ def python_tokens(text):
     result = list(text)
     strings = []
     for token in tokenize.generate_tokens(io.StringIO(text).readline):
+        if token.type not in (tokenize.STRING, tokenize.COMMENT):
+            continue
         start = offsets[token.start[0] - 1] + token.start[1]
         end = offsets[token.end[0] - 1] + token.end[1]
         if token.type == tokenize.STRING:
             strings.append((start, end))
-        if token.type == tokenize.COMMENT:
+        else:
             result[start:end] = " " * (end - start)
     return "".join(result), strings
 
