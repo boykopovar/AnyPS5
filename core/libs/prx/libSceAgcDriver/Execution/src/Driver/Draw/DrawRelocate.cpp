@@ -40,7 +40,7 @@ bool Driver::drawRelocationEnabled() {
     return enabled;
 }
 
-std::uint64_t Driver::relocatedContentKey(const RelocatableUserWord& word, std::uint32_t value, bool& readable) {
+std::uint64_t Driver::relocatedContentKey(const RelocatableUserWord& word, std::uint32_t value, std::uint32_t high, bool& readable) {
     std::uint64_t hash = 0x9e3779b97f4a7c15ull;
     const auto mix = [&](std::uint64_t mixed) {
         hash ^= mixed;
@@ -58,7 +58,7 @@ std::uint64_t Driver::relocatedContentKey(const RelocatableUserWord& word, std::
         mix(words);
         for (std::size_t done = 0; done < words; done += MaxContentWords) {
             const auto count = std::min<std::size_t>(words - done, MaxContentWords);
-            const auto address = (static_cast<std::uint64_t>(word.high) << 32u) + AlignedWord(value) + static_cast<std::uint64_t>(offset) + done * sizeof(std::uint32_t);
+            const auto address = (static_cast<std::uint64_t>(high) << 32u) + AlignedWord(value) + static_cast<std::uint64_t>(offset) + done * sizeof(std::uint32_t);
             if (GuestMemory::CopyMapped(address, std::as_writable_bytes(std::span(content).first(count))) != GuestMemory::Compare::Equal) {
                 readable = false;
                 return hash;
@@ -252,9 +252,39 @@ void Driver::learnPendingRelocation(const DrawRelocationPending& pending) {
             for (const auto& [callee, length] : variant.calleeReads) {
                 if (callee != index) continue;
                 word.reads.emplace_back(0, length);
-                word.high = program.userData[index + 1];
+                if (index + 1 < program.userData.size()) {
+                    word.high = program.userData[index + 1];
+                    word.highMask = 0xffffffffu;
+                }
             }
-            if ((variant.decodePointerWords >> index & 1u) != 0 && index + 1 < program.userData.size()) word.high = program.userData[index + 1];
+            if ((variant.decodePointerWords >> index & 1u) != 0 && index + 1 < program.userData.size()) {
+                word.high = program.userData[index + 1];
+                word.highMask = 0xffffffffu;
+            }
+            if (word.highMask == 0u && !value && index + 1 < program.userData.size()) {
+                const auto lo = AlignedWord(program.userData[index]);
+                const auto next = program.userData[index + 1];
+                const auto fits = [&](std::uint32_t candidateHigh) {
+                    if (candidateHigh == 0u) return false;
+                    const auto candidate = (static_cast<std::uint64_t>(candidateHigh) << 32u) + lo;
+                    bool any = false;
+                    for (std::size_t run = 0; run < variant.runs.size() && run < variant.runBases.size(); ++run) {
+                        if (variant.runBases[run] != static_cast<std::int8_t>(index)) continue;
+                        any = true;
+                        const auto start = variant.runs[run].first;
+                        const auto within = start >= candidate ? (start - candidate) < (1ull << 30u) : (candidate - start) <= (1ull << 30u);
+                        if (!within) return false;
+                    }
+                    return any;
+                };
+                if (fits(next)) {
+                    word.high = next;
+                    word.highMask = 0xffffffffu;
+                } else if (fits(next & 0xffffu)) {
+                    word.high = next & 0xffffu;
+                    word.highMask = 0xffffu;
+                }
+            }
             const auto base = (static_cast<std::uint64_t>(word.high) << 32) + AlignedWord(program.userData[index]);
             for (std::size_t run = 0; run < variant.runs.size() && run < variant.runBases.size(); ++run) {
                 if (variant.runBases[run] != static_cast<std::int8_t>(index)) continue;
