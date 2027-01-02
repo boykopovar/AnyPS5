@@ -1735,6 +1735,11 @@ bool RaiseOn(Pthread thread) {
 }
 
 #ifdef _WIN32
+extern "C" void GuestExceptionQueueIoForTest_nid_no_patch(void (APS5_VABI* handler)(int, void*)) {
+    auto* queued = new QueuedDelivery{handler, 30, scePthreadSelf()};
+    WaitingEntry(reinterpret_cast<ULONG_PTR>(queued));
+    DeliverIoCallbacks();
+}
 extern "C" [[noreturn]] void Aps5RedirectedEntry(void* delivery) {
     RedirectedEntry(static_cast<Delivery*>(delivery));
 }
