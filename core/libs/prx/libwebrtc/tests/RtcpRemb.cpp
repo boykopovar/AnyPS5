@@ -362,6 +362,21 @@ std::size_t APS5_VABI DerivedBlockLength(const WebRtcRtcpRemb*) {
     return fakeDerivedBlockLength;
 }
 
+struct MutatingFlush {
+    WebRtcRtcpRemb* remb;
+    std::uint32_t* begin;
+    std::size_t newCount;
+    int calls = 0;
+};
+
+void APS5_VABI MutatingSend(void* function, const std::uint8_t*, std::size_t) {
+    auto* state = static_cast<MutatingFlush*>(function);
+    ++state->calls;
+    state->remb->ssrcBegin = state->newCount ? state->begin : nullptr;
+    state->remb->ssrcEnd = state->newCount ? state->begin + state->newCount : nullptr;
+    state->remb->ssrcCapacityEnd = state->remb->ssrcEnd;
+}
+
 void TestCreateBoundsAndSsrcRange() {
     std::vector<std::uint32_t> ssrcs(256, 0x01020304u);
     WebRtcRtcpRemb remb = Constructed();
@@ -404,7 +419,7 @@ void TestCreateBoundsAndSsrcRange() {
     std::memcpy(derivedVtable.data(), derived.vtable, sizeof(derivedVtable));
     derivedVtable[2] = reinterpret_cast<const void*>(&DerivedBlockLength);
     derived.vtable = derivedVtable.data();
-    for (const std::size_t badLength : {std::size_t {0}, std::size_t {16}, std::size_t {262148}, std::numeric_limits<std::size_t>::max()}) {
+    for (const std::size_t badLength : {std::size_t {0}, std::size_t {16}, std::size_t {21}, std::size_t {24}, std::size_t {262144}, std::size_t {262148}, std::numeric_limits<std::size_t>::max()}) {
         fakeDerivedBlockLength = badLength;
         index = 4;
         Require(ThrowsInvalidArgument([&] { Slot<Create>(derived, 3)(&derived, small.data(), &index, small.size(), &sent, &Send); }));
@@ -418,18 +433,30 @@ void TestCreateBoundsAndSsrcRange() {
     Require(ThrowsInvalidArgument([&] { Slot<Create>(derived, 3)(&derived, small.data(), &index, small.size(), &sent, &Send); }));
     Require(index == 0 && sent.packets.empty() && small[0] == 0xee);
 
-    derived.ssrcBegin = nullptr;
-    derived.ssrcEnd = nullptr;
-    derived.ssrcCapacityEnd = nullptr;
-    fakeDerivedBlockLength = 24;
-    index = 0;
-    Require(Slot<Create>(derived, 3)(&derived, small.data(), &index, small.size(), &sent, &Send));
-    Require(index == 20 && small[2] == 0 && small[3] == 5);
-    std::vector<std::uint8_t> maxPacket(262144, 0xee);
-    fakeDerivedBlockLength = maxPacket.size();
-    index = 0;
-    Require(Slot<Create>(derived, 3)(&derived, maxPacket.data(), &index, maxPacket.size(), &sent, &Send));
-    Require(index == 20 && maxPacket[2] == 0xff && maxPacket[3] == 0xff);
+    WebRtcRtcpRemb mutating = Constructed();
+    mutating.ssrcBegin = ssrcs.data();
+    mutating.ssrcEnd = ssrcs.data() + 1;
+    mutating.ssrcCapacityEnd = mutating.ssrcEnd;
+    MutatingFlush clearState {&mutating, ssrcs.data(), 0};
+    index = 4;
+    Require(Slot<Create>(mutating, 3)(&mutating, small.data(), &index, small.size(), &clearState, &MutatingSend));
+    Require(clearState.calls == 1 && index == 20 && small[2] == 0 && small[3] == 4 && small[16] == 0);
+
+    mutating.ssrcBegin = ssrcs.data();
+    mutating.ssrcEnd = ssrcs.data() + 1;
+    mutating.ssrcCapacityEnd = mutating.ssrcEnd;
+    MutatingFlush growState {&mutating, ssrcs.data(), 2};
+    index = 4;
+    Require(!Slot<Create>(mutating, 3)(&mutating, small.data(), &index, small.size(), &growState, &MutatingSend));
+    Require(growState.calls == 1 && index == 0);
+
+    mutating.ssrcBegin = ssrcs.data();
+    mutating.ssrcEnd = ssrcs.data() + 1;
+    mutating.ssrcCapacityEnd = mutating.ssrcEnd;
+    MutatingFlush overflowState {&mutating, ssrcs.data(), 256};
+    index = 4;
+    Require(ThrowsInvalidArgument([&] { Slot<Create>(mutating, 3)(&mutating, small.data(), &index, small.size(), &overflowState, &MutatingSend); }));
+    Require(overflowState.calls == 1 && index == 0);
 }
 
 void TestConstructorAndDestructorRejectInaccessibleObjects() {

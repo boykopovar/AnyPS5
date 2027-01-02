@@ -87,7 +87,6 @@ using PacketReady = void (APS5_VABI*)(void* function, const std::uint8_t* data, 
 
 constexpr std::size_t FixedPayloadBytes = 16;
 constexpr std::size_t MaxSsrcs = 255;
-constexpr std::size_t MaxLengthWords = 0xffffu;
 
 std::uint32_t ReadBigEndian(const std::uint8_t* bytes) {
     return (static_cast<std::uint32_t>(bytes[0]) << 24) | (static_cast<std::uint32_t>(bytes[1]) << 16) | (static_cast<std::uint32_t>(bytes[2]) << 8) | bytes[3];
@@ -124,16 +123,20 @@ std::size_t BlockLength(const WebRtcRtcpRemb* remb) {
 bool APS5_VABI RembCreate_nid_no_patch(const WebRtcRtcpRemb* remb, std::uint8_t* packet, std::size_t* index, std::size_t maxLength, void* function, PacketReady call) {
     if (!remb || !packet || !index)
         throw std::invalid_argument("Remb::Create requires a packet object, a buffer and an index");
-    const std::size_t count = SsrcCount(remb);
-    if (count > MaxSsrcs)
-        throw std::invalid_argument("Remb::Create holds more SSRCs than the header can count");
     if (*index > maxLength)
         throw std::invalid_argument("Remb::Create index is past the end of the buffer");
-    const std::size_t blockLength = BlockLength(remb);
-    const std::size_t minBlockLength = HeaderLength + CommonFeedbackLength + (2 + count) * 4;
-    if (blockLength < minBlockLength || (blockLength - HeaderLength) / 4 > MaxLengthWords)
-        throw std::invalid_argument("Remb::Create block length is out of range");
-    while (blockLength > maxLength - *index) {
+    std::size_t count = 0;
+    std::size_t blockLength = 0;
+    for (;;) {
+        count = SsrcCount(remb);
+        if (count > MaxSsrcs)
+            throw std::invalid_argument("Remb::Create holds more SSRCs than the header can count");
+        blockLength = BlockLength(remb);
+        const std::size_t expectedBlockLength = HeaderLength + CommonFeedbackLength + (2 + count) * 4;
+        if (blockLength != expectedBlockLength)
+            throw std::invalid_argument("Remb::Create reported an inconsistent block length");
+        if (blockLength <= maxLength - *index)
+            break;
         if (*index == 0)
             return false;
         if (!call)
