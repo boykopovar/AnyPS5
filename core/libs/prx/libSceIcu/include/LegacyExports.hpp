@@ -4,6 +4,7 @@
 #include <cstdint>
 
 namespace Icu {
+struct UnicodeString;
 struct Converter;
 struct LocaleByteSink;
 union Element {
@@ -90,7 +91,8 @@ int APS5_VABI sceIcuLegacyUnknown_1fje2PbqEEA_nid_no_patch();
 int APS5_VABI _ZN6icu_6813LocaleUtility21canonicalLocaleStringEPKNS_13UnicodeStringERS1__nid_postfix();
 int APS5_VABI sceIcuLegacyUnknown_1nek04WkGb0_nid_no_patch();
 int APS5_VABI ubrk_safeClone_nid_postfix();
-int APS5_VABI _ZNK6icu_6813UnicodeString7toUTF32EPiiR10UErrorCode_nid_postfix();
+std::int32_t APS5_VABI _ZNK6icu_6813UnicodeString7toUTF32EPiiR10UErrorCode_nid_postfix(const Icu::UnicodeString* self, std::int32_t* output,
+    std::int32_t capacity, std::int32_t* error);
 std::int32_t APS5_VABI _ZNK6icu_6813UnicodeString9doIndexOfEiii_nid_postfix(const void* self, std::int32_t point, std::int32_t start, std::int32_t length);
 int APS5_VABI _ZN6icu_6816LocaleKeyFactoryD0Ev_nid_postfix();
 int APS5_VABI _ZN6icu_6824ICUResourceBundleFactoryD2Ev_nid_postfix();

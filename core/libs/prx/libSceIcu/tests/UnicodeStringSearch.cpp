@@ -1,4 +1,5 @@
 #include "prx/libSceIcu/UnicodeStringSearch.hpp"
+#include "prx/libSceIcu/include/LegacyExports.hpp"
 #include "prx/libSceIcu/tests/RecoveredSignatureChecks.hpp"
 #include "tests/GuardedBuffer.hpp"
 #include "unicode/unistr.h"
@@ -153,4 +154,17 @@ int main() {
     MatchesIcu();
     SpecialStrings();
     GuestMemory();
+    constexpr auto convert = _ZNK6icu_6813UnicodeString7toUTF32EPiiR10UErrorCode_nid_postfix;
+    const icu::UnicodeString input(u"A\U0001f600");
+    std::int32_t status = 0;
+    std::int32_t output[] = {-1, -1, -1, -1};
+    Require(convert(Guest(input), nullptr, 0, &status) == 2 && status == U_BUFFER_OVERFLOW_ERROR);
+    status = 0;
+    Require(convert(Guest(input), output, 1, &status) == 2 && status == U_BUFFER_OVERFLOW_ERROR);
+    Require(output[0] == 65 && output[1] == -1);
+    status = 0;
+    Require(convert(Guest(input), output, 4, &status) == 2 && status == 0);
+    Require(output[1] == 0x1f600 && output[2] == 0 && output[3] == -1);
+    status = U_ILLEGAL_ARGUMENT_ERROR;
+    Require(convert(Guest(input), output, 4, &status) == 0 && status == U_ILLEGAL_ARGUMENT_ERROR);
 }
