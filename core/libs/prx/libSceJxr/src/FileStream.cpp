@@ -15,7 +15,10 @@ constexpr int FromStart = 0;
 
 FileStream* File(Jxr::Stream* stream, const char* function) {
     if (!stream) throw std::invalid_argument(std::string(function) + " requires a stream");
-    return reinterpret_cast<FileStream*>(stream->state[0]);
+    std::uint64_t handle = 0;
+    if (!GuestCopyIn_nid_no_patch(&handle, reinterpret_cast<const std::uint8_t*>(stream) + offsetof(Jxr::Stream, state), sizeof(handle)))
+        throw std::invalid_argument(std::string(function) + " requires a readable stream");
+    return reinterpret_cast<FileStream*>(handle);
 }
 
 }

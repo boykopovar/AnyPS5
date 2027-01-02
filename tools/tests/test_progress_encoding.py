@@ -9,6 +9,17 @@ from pathlib import Path
 PROGRESS = Path(__file__).resolve().parents[1] / "progress.py"
 
 
+def source_tree(directory, library):
+    root = Path(directory) / "source"
+    module = root / "core" / "libs" / "prx" / library
+    module.mkdir(parents=True)
+    (module / "Export.cpp").write_text("int APS5_VABI Ready() { return 0; }\n", encoding="utf-8")
+    opcodes = root / "core" / "shader" / "recompiler" / "RdnaDecoder" / "include" / "RdnaDecoder" / "RdnaOpcode.hpp"
+    opcodes.parent.mkdir(parents=True)
+    opcodes.write_text("enum class RdnaOpcode {\n    SEndpgm,\n};\n", encoding="utf-8")
+    return root
+
+
 def snapshot(implemented, library="libSceExample"):
     return {
         "libraries": {
@@ -60,13 +71,7 @@ class ProgressEncodingTests(unittest.TestCase):
     def test_site_generation_preserves_unicode_with_cp1252_stdout(self):
         library = "libSce\u6e2c\u8a66\U0001f3ae"
         with tempfile.TemporaryDirectory(prefix="progress site encoding ") as directory:
-            root = Path(directory) / "source"
-            module = root / "core" / "libs" / "prx" / library
-            module.mkdir(parents=True)
-            (module / "Export.cpp").write_text("int APS5_VABI Ready() { return 0; }\n", encoding="utf-8")
-            opcodes = root / "core" / "shader" / "recompiler" / "RdnaDecoder" / "include" / "RdnaDecoder" / "RdnaOpcode.hpp"
-            opcodes.parent.mkdir(parents=True)
-            opcodes.write_text("enum class RdnaOpcode {\n    SEndpgm,\n};\n", encoding="utf-8")
+            root = source_tree(directory, library)
             output = Path(directory) / "site"
             env = {**os.environ, "PYTHONIOENCODING": "cp1252", "PYTHONUTF8": "0"}
             result = subprocess.run(
@@ -89,7 +94,10 @@ class ProgressEncodingTests(unittest.TestCase):
         snapshots = [Path(directory.name) / name for name in ("base.json", "head.json")]
         for path, implemented in zip(snapshots, (False, True)):
             path.write_text(json.dumps(snapshot(implemented)), encoding="utf-8")
-        for arguments in (["--json"], ["--module", "libScePad"], ["--compare", *map(str, snapshots)]):
+        source = source_tree(directory.name, "libSceExample")
+        for arguments in (["--root", str(source), "--json"],
+                          ["--root", str(source), "--module", "libSceExample"],
+                          ["--compare", *map(str, snapshots)]):
             with self.subTest(arguments=arguments):
                 read_fd, write_fd = os.pipe()
                 os.close(read_fd)
@@ -99,7 +107,7 @@ class ProgressEncodingTests(unittest.TestCase):
                 finally:
                     os.close(write_fd)
                 try:
-                    _, stderr_bytes = process.communicate(timeout=120)
+                    _, stderr_bytes = process.communicate(timeout=30)
                 except subprocess.TimeoutExpired:
                     process.kill()
                     _, stderr_bytes = process.communicate()

@@ -33,7 +33,7 @@ static bool Faults(TAction&& action, const char* function) {
     return false;
 }
 
-int main() {
+static int RunTests() {
     VideoOutTestEnvironment environment;
     std::array<std::uint8_t, sizeof(VideoOutOutputOptions)> raw{};
     raw.fill(0xAA);
@@ -127,4 +127,9 @@ int main() {
     Require(sceVideoOutIsOutputSupported(handle, 1, &options, nullptr, 0) == INVALID_HANDLE);
     Require(sceVideoOutConfigureOutput(handle, 1, &options, nullptr, 0) == INVALID_HANDLE);
     LibcRunShutdown_nid_postfix();
+    return 0;
+}
+
+int main() {
+    return RunVideoOutTest<RunTests>();
 }

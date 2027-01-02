@@ -112,10 +112,12 @@ static int CopyNamedPath(const char* function, const char* name, int notAbsolute
     return 0;
 }
 
-static int NamedFileError(const char* function, const std::string& name) {
+static int NamedFileError(const char* function, const std::string& name, bool create) {
     const std::string_view file = std::string_view(name).substr(1);
-    if (file.find('/') != std::string_view::npos)
+    if (file.find('/') != std::string_view::npos) {
+        if (!create) return GUEST_ENOENT;
         throw std::runtime_error(std::string(function) + ": the name " + name + " would resolve below /tmp, which is not modelled");
+    }
     if (NAMED_SEMAPHORE_FILE_PREFIX.size() + file.size() > GUEST_NAME_MAX) return GUEST_ENAMETOOLONG;
     return 0;
 }
@@ -263,7 +265,7 @@ void* APS5_VABI sem_open_nid_postfix(const char* name, int flags, ...) {
         va_end(arguments);
 #endif
     }
-    if (const int error = NamedFileError("sem_open", nameCopy)) {
+    if (const int error = NamedFileError("sem_open", nameCopy, (flags & GUEST_O_CREAT) != 0)) {
         Fail(error);
         return nullptr;
     }
@@ -312,7 +314,7 @@ int APS5_VABI sem_close_nid_postfix(void* sem) {
 int APS5_VABI sem_unlink_nid_postfix(const char* name) {
     std::string nameCopy;
     if (const int error = CopyNamedPath("sem_unlink", name, GUEST_ENOENT, nameCopy)) return Fail(error);
-    if (const int error = NamedFileError("sem_unlink", nameCopy)) return Fail(error);
+    if (const int error = NamedFileError("sem_unlink", nameCopy, false)) return Fail(error);
     auto& named = Named();
     std::lock_guard lock(named.lock);
     if (named.linked.erase(nameCopy.substr(1)) == 0) return Fail(GUEST_ENOENT);

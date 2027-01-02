@@ -28,6 +28,9 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
 #endif
 
 namespace ShaderRecompiler {
@@ -73,7 +76,7 @@ inline DWORD PosixReplaceByHandle(HANDLE source, const std::filesystem::path& de
 }
 #endif
 
-inline bool WriteFileAtomically(const std::filesystem::path& path, std::span<const std::byte> bytes) {
+inline bool WriteFileAtomically(const std::filesystem::path& path, std::span<const std::byte> bytes, bool flushBeforeReplace = false) {
     std::error_code error;
 #ifdef _WIN32
     const auto destination = NativeCachePath_nid_no_patch(path, error);
@@ -107,8 +110,8 @@ inline bool WriteFileAtomically(const std::filesystem::path& path, std::span<con
 #ifdef _WIN32
     DWORD renameError = ERROR_SUCCESS;
     {
-        const auto openForDelete = [&temporary] {
-            return CreateFileW(temporary.c_str(), DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        const auto openForDelete = [&temporary, flushBeforeReplace] {
+            return CreateFileW(temporary.c_str(), flushBeforeReplace ? DELETE | GENERIC_WRITE : DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
         };
         auto handle = openForDelete();
@@ -121,12 +124,23 @@ inline bool WriteFileAtomically(const std::filesystem::path& path, std::span<con
             return false;
         }
         struct Close { HANDLE handle; ~Close() { CloseHandle(handle); } } close{handle};
-        renameError = PosixReplaceByHandle(handle, destination);
+        if (flushBeforeReplace && !FlushFileBuffers(handle)) renameError = ERROR_WRITE_FAULT;
+        else renameError = PosixReplaceByHandle(handle, destination);
     }
     if (renameError == ERROR_SUCCESS) return true;
     if (renameError != ERROR_INVALID_PARAMETER && renameError != ERROR_INVALID_FUNCTION && renameError != ERROR_NOT_SUPPORTED) {
         std::filesystem::remove(temporary, error);
         return false;
+    }
+#else
+    if (flushBeforeReplace) {
+        const int descriptor = ::open(temporary.c_str(), O_WRONLY | O_CLOEXEC);
+        const bool flushed = descriptor >= 0 && ::fsync(descriptor) == 0;
+        if (descriptor >= 0) ::close(descriptor);
+        if (!flushed) {
+            std::filesystem::remove(temporary, error);
+            return false;
+        }
     }
 #endif
     std::filesystem::rename(temporary, destination, error);

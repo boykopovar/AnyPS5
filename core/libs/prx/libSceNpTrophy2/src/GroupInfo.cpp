@@ -83,6 +83,10 @@ int APS5_VABI sceNpTrophy2GetGroupInfo(int context, int handle, int group_id, Np
         if (group == package->groups.end()) return SCE_NP_TROPHY2_ERROR_INVALID_GROUP_ID;
         fillGroup(*package, *owner, group->first, group->second, details != nullptr ? &localDetails : nullptr, data != nullptr ? &localData : nullptr);
     }
+    if ((details != nullptr && !GuestWritable_nid_no_patch(details, sizeof(*details))) ||
+        (data != nullptr && !GuestWritable_nid_no_patch(data, sizeof(*data)))) {
+        APS5_INVALID_ARG_EX;
+    }
     if (details != nullptr && !GuestCopyOut_nid_no_patch(details, &localDetails, sizeof(localDetails))) {
         APS5_INVALID_ARG_EX;
     }

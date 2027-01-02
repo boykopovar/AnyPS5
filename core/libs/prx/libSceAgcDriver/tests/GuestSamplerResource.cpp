@@ -148,6 +148,22 @@ VKAPI_ATTR VkResult VKAPI_CALL captureCreateSampler(VkDevice, const VkSamplerCre
 
 VKAPI_ATTR void VKAPI_CALL captureDestroySampler(VkDevice, VkSampler, const VkAllocationCallbacks*) {}
 
+struct LimitedSamplers {
+    static inline std::size_t live = 0;
+    static inline std::size_t limit = 0;
+    static VKAPI_ATTR VkResult VKAPI_CALL Create(VkDevice, const VkSamplerCreateInfo*, const VkAllocationCallbacks*, VkSampler* sampler) {
+        if (live >= limit) return VK_ERROR_TOO_MANY_OBJECTS;
+        *sampler = reinterpret_cast<VkSampler>(++live);
+        return VK_SUCCESS;
+    }
+    static VKAPI_ATTR void VKAPI_CALL Destroy(VkDevice, VkSampler, const VkAllocationCallbacks*) { --live; }
+    static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL Proc(VkDevice, const char* name) {
+        if (std::strcmp(name, "vkCreateSampler") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&Create);
+        if (std::strcmp(name, "vkDestroySampler") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&Destroy);
+        return nullptr;
+    }
+};
+
 PFN_vkVoidFunction VKAPI_CALL captureProc(VkDevice, const char* name) {
     if (std::strcmp(name, "vkCreateSampler") == 0) return reinterpret_cast<PFN_vkVoidFunction>(captureCreateSampler);
     if (std::strcmp(name, "vkDestroySampler") == 0) return reinterpret_cast<PFN_vkVoidFunction>(captureDestroySampler);
@@ -399,6 +415,38 @@ void RunCustomBorderCacheLimitTests(const Fields& base) {
         Require(live.load() == limit, "releasing a retained sampler did not make its cache slot reusable");
     }
     Require(live.load() == 0, "custom border cache leaked samplers after a capacity rejection");
+}
+
+void RunSamplerCacheLimitTests(const Fields& base) {
+    constexpr std::uint32_t Limit = 8u;
+    Context context{};
+    context.limits.maxSamplerAnisotropy = 1.0f;
+    context.deviceProc = LimitedSamplers::Proc;
+    LimitedSamplers::limit = Limit;
+    const auto get = [&](SamplerCache& cache, std::uint32_t index) {
+        auto words = pack(base);
+        words[1] = index << 12u;
+        return cache.Get(context, words, false);
+    };
+    {
+        SamplerCache cache;
+        std::vector<std::shared_ptr<Sampler>> held;
+        for (std::uint32_t index = 0; index < Limit; ++index) held.push_back(get(cache, index));
+        bool refused = false;
+        try {
+            get(cache, Limit);
+        } catch (const SamplerCreationError& error) {
+            refused = error.AllocationFailed();
+        }
+        Require(refused && LimitedSamplers::live == Limit && get(cache, 0u) == held[0], "a sampler created over the device limit did not fail or dropped a held sampler");
+        held.resize(3u);
+        const auto created = get(cache, Limit);
+        Require(created != nullptr && LimitedSamplers::live == 4u, "a failed creation did not drop exactly the samplers only the cache holds");
+        const auto hits = cache.Hits();
+        for (std::uint32_t index = 0; index < 3u; ++index) Require(get(cache, index) == held[index], "a failed creation dropped a held sampler from the cache");
+        Require(cache.Hits() == hits + 3u, "a held sampler was not served from the cache after a failed creation");
+    }
+    Require(LimitedSamplers::live == 0u, "the sampler cache leaked a sampler after a failed creation");
 }
 
 bool SameSwizzles(const VkComponentMapping& left, const VkComponentMapping& right) {
@@ -682,6 +730,18 @@ void RunGuestSamplerResourceTests() {
     Require(result.addressModeV == VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT, "clamp mode 1 must decode to mirrored repeat");
     Require(result.addressModeW == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER, "clamp mode 4 must decode to clamp-to-border");
 
+    Fields pointHalfBorder = nearest;
+    pointHalfBorder.clampX = 4;
+    pointHalfBorder.clampY = 4;
+    pointHalfBorder.clampZ = 4;
+    result = DecodeSamplerResource(pack(pointHalfBorder));
+    Require(result.addressModeU == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE && result.addressModeV == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, "clamp mode 4 with point XY filters must decode to clamp-to-edge");
+    Require(result.addressModeW == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER, "clamp mode 4 on Z keeps clamp-to-border");
+    Fields linearMagHalfBorder = pointHalfBorder;
+    linearMagHalfBorder.xyMagFilter = 1;
+    result = DecodeSamplerResource(pack(linearMagHalfBorder));
+    Require(result.addressModeU == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER && result.addressModeV == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER, "clamp mode 4 with a bilinear filter keeps clamp-to-border");
+
     Fields aniso = base;
     aniso.xyMagFilter = 2;
     aniso.xyMinFilter = 2;
@@ -847,7 +907,19 @@ void RunGuestSamplerResourceTests() {
     }
     auto truncatedBlend = pack(unnormalizedBase);
     truncatedBlend[0] |= 1u << 19u;
-    reject([&] { DecodeSamplerResource(truncatedBlend, true); }, "unnormalized coordinates with MC_COORD_TRUNC");
+    requireUnnormalized(DecodeSamplerResource(truncatedBlend, true), "unnormalized MC_COORD_TRUNC sampler");
+    for (const auto mode : {1u, 2u}) {
+        auto reduced = truncatedBlend;
+        reduced[2] &= ~(3u << 26u);
+        reduced[0] |= mode << 29u;
+        const auto decoded = DecodeSamplerResource(reduced, true);
+        requireUnnormalized(decoded, "unnormalized MC_COORD_TRUNC reduction sampler");
+        Require(decoded.reductionMode == (mode == 1u ? VK_SAMPLER_REDUCTION_MODE_MIN_EXT : VK_SAMPLER_REDUCTION_MODE_MAX_EXT), "MC sampler lost its reduction mode");
+        reduced[2] |= 2u << 26u;
+        const auto linearMip = DecodeSamplerResource(reduced, true);
+        requireUnnormalized(linearMip, "unnormalized MC_COORD_TRUNC reduction sampler with a linear mip filter");
+        Require(linearMip.reductionMode == decoded.reductionMode, "MC sampler with a linear mip filter lost its reduction mode");
+    }
     rejectUnnormalized(base, "bound as unnormalized without FORCE_UNNORMALIZED");
 
     Fields forcedSrgb = base;
@@ -858,6 +930,7 @@ void RunGuestSamplerResourceTests() {
     Require(forced.forceDegamma && !plain.forceDegamma, "FORCE_DEGAMMA must be decoded into forceDegamma");
     Require(forced.magFilter == plain.magFilter && forced.minFilter == plain.minFilter && forced.mipmapMode == plain.mipmapMode && forced.maxLod == plain.maxLod, "FORCE_DEGAMMA must not change the host sampler state");
     RunSamplerCacheDegammaTests(base);
+    RunSamplerCacheLimitTests(base);
     RunCustomBorderCacheLimitTests(base);
     RunBorderComponentMappingTests(base);
 

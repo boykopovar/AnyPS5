@@ -7,9 +7,9 @@
 #include <algorithm>
 #include <array>
 #include <iostream>
-#include <set>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace {
 
@@ -409,10 +409,10 @@ void overlapWithWriters() {
     reject({.RedZoneSites = frame}, "red-zone frame site");
     const std::vector<Codegen::TrampolineSite> frameBefore{{0x100b, 0x40100b, 5, {}, {}, 0}};
     CheckOverlaps("t", patched, {.RedZoneSites = frameBefore});
-    const std::vector<Codegen::RedZoneDisplacement> moved{{0x100f, {0x10, 0, 0, 0}}};
-    reject({.RedZoneDisplacements = moved}, "red-zone moved displacement");
-    const std::vector<Codegen::RedZoneDisplacement> movedBefore{{0x100f, {0x10}}};
-    CheckOverlaps("t", patched, {.RedZoneDisplacements = movedBefore});
+    const std::vector<Codegen::TrampolineSite> moved{{0x100f, 0x40100f, 4, {}, {0x10, 0, 0, 0}, 0, {}, true}};
+    reject({.RedZoneSites = moved}, "red-zone moved displacement");
+    const std::vector<Codegen::TrampolineSite> movedBefore{{0x100f, 0x40100f, 1, {}, {0x10}, 0, {}, true}};
+    CheckOverlaps("t", patched, {.RedZoneSites = movedBefore});
 }
 
 void conversion() {
@@ -553,10 +553,10 @@ void unwindRangeInsideInstruction() {
     rejects([&] { converter.Convert(conversionInput(withInitializer(unwindRangeFixture({{0x1200, 0x120f}, {0x1205, 0x1206}}), 0x1205)), options); }, "Instruction truncated after prefixes");
     converter.Convert(conversionInput(withInitializer(unwindRangeFixture({{0x1200, 0x120f}, {0x1205, 0x1206}}), 0x1200)), options);
     const auto bytes = unwindRangeFixture({{0x1200, 0x120f}, {0x1205, 0x120f}, {0x1209, 0x120f}});
-    std::set<Domain::VirtualAddress> roots;
+    std::vector<Domain::VirtualAddress> roots;
     CodeInstructionCollector().Collect(bytes, ElfReader(bytes).ReadProgramHeaders(), {}, &roots);
-    require(!roots.contains(0x1205), "an unwind entry inside an instruction was kept");
-    require(roots.contains(0x1209), "a valid unwind entry was lost to a dropped enclosing range");
+    require(!std::binary_search(roots.begin(), roots.end(), 0x1205), "an unwind entry inside an instruction was kept");
+    require(std::binary_search(roots.begin(), roots.end(), 0x1209), "a valid unwind entry was lost to a dropped enclosing range");
 }
 
 void framedLeafPatches() {
@@ -811,6 +811,11 @@ void relocationOverlap() {
     rejects([&] { CheckOverlaps("t", before, {.RelaPltData = table}); }, "RelaPltData");
     CheckOverlaps("t", adjacent, {.RelaData = table, .RelaPltData = table});
     CheckOverlaps("t", {{0x1010, 2, 0x200c}}, {.RelaData = table});
+    for (const auto& [type, extent] : {std::pair<std::uint64_t, std::uint64_t>{2, 4}, {10, 4}, {1, 8}, {8, 8}, {36, 16}}) {
+        Io::WriteU64(table, 8, type);
+        rejects([&] { CheckOverlaps("t", {{0x1010, 1, 0x2010 + extent - 1}}, {.RelaData = table}); }, "relocation target at va=0x2010");
+        CheckOverlaps("t", {{0x1010, 1, 0x2010 + extent}}, {.RelaData = table});
+    }
 }
 
 void manifestConfig() {

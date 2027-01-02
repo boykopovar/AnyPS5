@@ -26,6 +26,14 @@
 #include <thread>
 #include <vector>
 
+#if defined(__linux__)
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
+extern "C" bool GuestReadable_nid_no_patch(const void*, std::size_t);
+#endif
+
 namespace {
 
 void Check(bool condition, int line) {
@@ -976,6 +984,8 @@ void TestSetName() {
     Require(ThrowsInvalidArgument([&] { setName(nullptr, "x", 1, nullptr); }));
     Require(ThrowsInvalidArgument([&] { setName(other, "x", 1, nullptr); }));
     Require(ThrowsInvalidArgument([&] { setName(self, nullptr, 3, nullptr); }));
+    Require(ThrowsInvalidArgument([&] { setName(self, reinterpret_cast<const char*>(0x10), SIZE_MAX, nullptr); }));
+    Require(ThrowsInvalidArgument([&] { setName(self, reinterpret_cast<const char*>(0x10), 0x300000000000000ULL, nullptr); }));
     Require(TakeAllocations().empty() && heapFrees.load() == frees);
     Require(Text(NameOf(self)).empty());
     for (unsigned char byte : other) Require(byte == 0);
@@ -1255,6 +1265,49 @@ void* APS5_VABI UnexpectedAlign(std::size_t, std::size_t) { std::abort(); }
 void* APS5_VABI UnexpectedRealign(void*, std::size_t, std::size_t) { std::abort(); }
 int APS5_VABI UnexpectedPosixAlign(void**, std::size_t, std::size_t) { std::abort(); }
 
+#if defined(__linux__)
+void CheckSetNameProbeFailure() {
+    TestThread thread;
+    void* self = thread.get();
+    std::fflush(nullptr);
+    const pid_t child = fork();
+    Require(child >= 0);
+    if (child == 0) {
+        struct rlimit limit {};
+        if (getrlimit(RLIMIT_NOFILE, &limit) != 0) _exit(20);
+        constexpr rlim_t Ceiling = 64;
+        if (limit.rlim_cur > Ceiling) {
+            limit.rlim_cur = Ceiling;
+            if (setrlimit(RLIMIT_NOFILE, &limit) != 0) _exit(21);
+        }
+        for (;;) {
+            const int fd = open("/dev/null", O_RDONLY);
+            if (fd < 0) break;
+        }
+        if (errno != EMFILE) _exit(22);
+        bool threw = false;
+        try {
+            GuestReadable_nid_no_patch(reinterpret_cast<const void*>(1), 1);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        if (!threw) _exit(23);
+        try {
+            setName(self, reinterpret_cast<const char*>(0x10), 1, nullptr);
+        } catch (const std::invalid_argument&) {
+            _exit(0);
+        } catch (const std::runtime_error& error) {
+            std::fprintf(stderr, "rtc::Thread::SetName reported a host mapping error: %s\n", error.what());
+            _exit(24);
+        }
+        _exit(25);
+    }
+    int status = 0;
+    Require(waitpid(child, &status, 0) == child);
+    Require(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+#endif
+
 }  // namespace
 
 int main() {
@@ -1295,6 +1348,9 @@ int main() {
     TestCreate();
     TestCreateWithAnUnwritableResult();
     TestInvalidArguments();
+#if defined(__linux__)
+    CheckSetNameProbeFailure();
+#endif
     std::puts("libwebrtc rtc thread tests passed");
     return 0;
 }

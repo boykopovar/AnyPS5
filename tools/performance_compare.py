@@ -40,16 +40,7 @@ def unsigned_count(value, name, bits=64, minimum=0):
         raise ValueError(f"{name} must be an unsigned {bits}-bit integer of at least {minimum}")
 
 
-def validate(summary):
-    for key in ("commit", "trace", *CONTEXT):
-        if not isinstance(summary.get(key), str):
-            raise ValueError(f"{key} must be a string")
-    for key in OPTIONAL_STRINGS:
-        if key in summary and not isinstance(summary[key], str):
-            raise ValueError(f"{key} must be a string")
-    for key in OPTIONAL_INTEGERS:
-        if key in summary:
-            unsigned_count(summary[key], key, 32 if key == "cpu_threads" else 64)
+def validate_trace_drops(summary):
     if type(summary.get("trace_dropped")) is not bool:
         raise ValueError("trace_dropped must be a boolean")
     if "trace_dropped_threads" in summary:
@@ -65,6 +56,19 @@ def validate(summary):
                 raise ValueError(f"trace_dropped_threads.{name}.events_lost must be a non-negative integer")
             if not summary["trace_dropped"] and (thread.get("events_lost", 0) or thread.get("totals_full", False)):
                 raise ValueError(f"trace_dropped_threads.{name} disagrees with trace_dropped")
+
+
+def validate(summary):
+    for key in ("commit", "trace", *CONTEXT):
+        if not isinstance(summary.get(key), str):
+            raise ValueError(f"{key} must be a string")
+    for key in OPTIONAL_STRINGS:
+        if key in summary and not isinstance(summary[key], str):
+            raise ValueError(f"{key} must be a string")
+    for key in OPTIONAL_INTEGERS:
+        if key in summary:
+            unsigned_count(summary[key], key, 32 if key == "cpu_threads" else 64)
+    validate_trace_drops(summary)
     if "dirty" not in summary or (summary["dirty"] is not None and type(summary["dirty"]) is not bool):
         raise ValueError("dirty must be a boolean or null")
     env = summary.get("env")
@@ -84,6 +88,14 @@ def validate(summary):
     if values != sorted(values):
         raise ValueError("frame_ms must satisfy p50 <= p90 <= p99 <= max")
     number(summary.get("gpu_busy_ms_per_present"), "gpu_busy_ms_per_present")
+    if "process_cpu_ms_per_present" in summary:
+        number(summary["process_cpu_ms_per_present"], "process_cpu_ms_per_present")
+    if "thread_cpu_ms_per_present" in summary:
+        threads = summary["thread_cpu_ms_per_present"]
+        if not isinstance(threads, dict):
+            raise ValueError("thread_cpu_ms_per_present must be an object")
+        for name, value in threads.items():
+            number(value, f"thread_cpu_ms_per_present.{name}")
     workers = summary.get("worker_busy_pct")
     if not isinstance(workers, dict):
         raise ValueError("worker_busy_pct must be an object")
@@ -95,12 +107,14 @@ def validate(summary):
             raise ValueError(f"{field} must be an object")
         for name, value in phases.items():
             number(value, f"{field}.{name}")
-    for field in ("graphics_track", "owned_draw_counts"):
+    for field in ("graphics_track", "owned_draw_counts", "owned_storage_counts"):
         counters = summary.get(field, {})
         if not isinstance(counters, dict) or any(not isinstance(name, str) for name in counters):
             raise ValueError(f"{field} must map names to unsigned 64-bit integers")
         for name, value in counters.items():
             unsigned_count(value, f"{field}.{name}")
+    if not summary["trace_dropped"] and unbound_counts(summary):
+        raise ValueError("unbound counts disagree with trace_dropped")
     return summary
 
 
@@ -194,11 +208,30 @@ def graphics_metrics(summary):
 
 
 def phase_per_present(summary, name):
-    ranked = summary["top_phases_ms_per_frame"]
-    if name in ranked:
-        return ranked[name]
     total = summary.get("phase_totals_ms", {}).get(name)
-    return total / summary["presents"] if total is not None else None
+    return total / summary["presents"] if total is not None else summary["top_phases_ms_per_frame"].get(name)
+
+
+def unbound_counts(summary):
+    counts = {"draw": summary.get("owned_draw_counts", {}).get("OwnedDraw.unbound", 0),
+              "storage": summary.get("owned_storage_counts", {}).get("OwnedStorage.unbound", 0)}
+    return {kind: count for kind, count in counts.items() if count}
+
+
+def has_event_loss(summary):
+    threads = summary.get("trace_dropped_threads", {}).values()
+    explained = unbound_counts(summary) or any(thread.get("totals_full", False) for thread in threads)
+    return summary["trace_dropped"] and (not explained or any(thread.get("events_lost", 0) for thread in threads))
+
+
+def cpu_per_present(baseline, candidate):
+    if not any(field in summary for summary in (baseline, candidate)
+               for field in ("process_cpu_ms_per_present", "thread_cpu_ms_per_present")):
+        return None
+    before = baseline.get("thread_cpu_ms_per_present", {})
+    after = candidate.get("thread_cpu_ms_per_present", {})
+    return {"process": delta(baseline.get("process_cpu_ms_per_present"), candidate.get("process_cpu_ms_per_present")),
+            "threads": {name: delta(before.get(name), after.get(name)) for name in sorted(before.keys() | after.keys())}}
 
 
 def compare(baseline, candidate):
@@ -209,8 +242,12 @@ def compare(baseline, candidate):
     metrics["gpu_busy_ms_per_present"] = delta(baseline["gpu_busy_ms_per_present"], candidate["gpu_busy_ms_per_present"])
     before_phases = baseline["top_phases_ms_per_frame"]
     after_phases = candidate["top_phases_ms_per_frame"]
-    phases = {name: delta(phase_per_present(baseline, name), phase_per_present(candidate, name))
-              for name in sorted(before_phases.keys() | after_phases.keys())}
+    phases = {}
+    for name in sorted(before_phases.keys() | after_phases.keys()):
+        if name in before_phases and name in after_phases:
+            phases[name] = delta(before_phases[name], after_phases[name])
+        else:
+            phases[name] = delta(phase_per_present(baseline, name), phase_per_present(candidate, name))
     before_workers, after_workers = baseline["worker_busy_pct"], candidate["worker_busy_pct"]
     workers = {name: delta(before_workers.get(name), after_workers.get(name))
                for name in sorted(before_workers.keys() | after_workers.keys())}
@@ -232,7 +269,7 @@ def compare(baseline, candidate):
                    if contexts[0].get(key) != contexts[1].get(key)}
     notes = ["Compare captures from the same machine, title, content version and scene; matching recorded metadata cannot verify the physical machine or scene.",
              "Changes are candidate minus baseline. A negative frame-time change means a shorter frame interval.",
-             "Phases outside a capture's top list use its recorded total divided by presents when available.",
+             "When a phase appears in only one top list, both captures use their recorded totals divided by presents when available.",
              "Worker busy changes are percentage points; change (%) is relative to the baseline. "
              "Workers are matched by their recorded names; a missing worker is unreported, not idle."]
     if any(values["baseline"] is not None or values["candidate"] is not None for values in graphics.values()):
@@ -244,10 +281,9 @@ def compare(baseline, candidate):
         totals_full = any(thread.get("totals_full", False) for thread in threads.values())
         if totals_full:
             notes.append(f"{label}: phase totals are incomplete because a thread's totals table overflowed.")
-        unbound = summary.get("owned_draw_counts", {}).get("OwnedDraw.unbound", 0)
-        if unbound:
-            notes.append(f"{label}: {unbound} unbound draw counts could not be attributed.")
-        if summary["trace_dropped"] and ((not threads and not unbound) or any(thread.get("events_lost", 0) for thread in threads.values())):
+        for kind, count in unbound_counts(summary).items():
+            notes.append(f"{label}: {count} unbound {kind} counts could not be attributed.")
+        if has_event_loss(summary):
             if totals_full:
                 notes.append(f"{label}: trace events were dropped; the event trace is incomplete.")
             else:
@@ -257,12 +293,22 @@ def compare(baseline, candidate):
         missing = [key for key in (*CONTEXT, *OPTIONAL_STRINGS, *OPTIONAL_INTEGERS) if not summary.get(key)]
         if missing:
             notes.append(f"{label}: missing configuration: {', '.join(missing)}.")
-    return {"baseline": baseline, "candidate": candidate, "configuration_differences": differences,
-            "metrics_ms": metrics, "top_phases_ms_per_frame": phases, "worker_busy_pct": workers,
-            "graphics_track": graphics, "notes": notes}
+    report = {"baseline": baseline, "candidate": candidate, "configuration_differences": differences,
+              "metrics_ms": metrics, "top_phases_ms_per_frame": phases, "worker_busy_pct": workers,
+              "graphics_track": graphics, "notes": notes}
+    cpu = cpu_per_present(baseline, candidate)
+    if cpu is not None:
+        report["cpu_ms_per_present"] = cpu
+    return report
 
 
-FRAME_TIMING_INTERVAL = re.compile(r"\bflip_interval_ms=([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)")
+FRAME_TIMING_INTERVAL_FIELD = re.compile(r"\bflip_interval_ms=(\S*)")
+INTERVAL_TOKEN = re.compile(r"(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?")
+
+
+def is_frame_timing_record(line):
+    item = line.strip()
+    return "[FrameTiming]" in item and not item.startswith(("#", "{"))
 
 
 def load_frame_intervals(path):
@@ -271,8 +317,9 @@ def load_frame_intervals(path):
     if not stripped:
         raise ValueError(f"{path}: frame interval file is empty")
     raw_values = []
+    replay = False
     parsed_whole_json = False
-    if stripped[0] in "[{" and "[FrameTiming]" not in stripped:
+    if stripped[0] in "[{" and not stripped.startswith("[FrameTiming]"):
         try:
             payload = json.loads(stripped, object_pairs_hook=unique_json_object)
         except RecursionError as error:
@@ -292,6 +339,7 @@ def load_frame_intervals(path):
                             raw_values = field
                         elif key == "frame_ms" and isinstance(field, dict) and isinstance(field.get("each"), list):
                             raw_values = field["each"]
+                            replay = True
                         elif key in ("frame_ms", "interval_ms", "ms") and not isinstance(field, bool) and isinstance(field, (int, float)):
                             raw_values = [field]
                         else:
@@ -302,17 +350,17 @@ def load_frame_intervals(path):
             else:
                 raise ValueError(f"{path}: expected JSON array or object")
     if not parsed_whole_json:
-        for line_number, line in enumerate(stripped.splitlines(), 1):
+        lines = stripped.splitlines()
+        if not text.endswith("\n"):
+            physical = text.splitlines()
+            tail = physical[-1].strip()
+            cut_marker = tail and "[FrameTiming]".startswith(tail) and any(map(is_frame_timing_record, lines))
+            if is_frame_timing_record(tail) or cut_marker:
+                print(f"warning: {path}:{len(physical)}: skipped unterminated frame timing record", file=sys.stderr)
+                lines.pop()
+        for line_number, line in enumerate(lines, 1):
             item = line.strip()
             if not item or item.startswith("#"):
-                continue
-            if "[FrameTiming]" in item:
-                match = FRAME_TIMING_INTERVAL.search(item)
-                if match:
-                    try:
-                        raw_values.append(float(match.group(1)))
-                    except ValueError as error:
-                        raise ValueError(f"{path}:{line_number}: invalid flip_interval_ms {match.group(1)!r}") from error
                 continue
             if item.startswith("{"):
                 try:
@@ -327,6 +375,18 @@ def load_frame_intervals(path):
                         break
                 else:
                     raise ValueError(f"{path}:{line_number}: missing interval field")
+                continue
+            if "[FrameTiming]" in item:
+                fields = FRAME_TIMING_INTERVAL_FIELD.findall(item)
+                if len(fields) > 1:
+                    raise ValueError(f"{path}:{line_number}: more than one flip_interval_ms field")
+                if fields:
+                    token = fields[0]
+                    value = float(token) if INTERVAL_TOKEN.fullmatch(token) else math.nan
+                    if not math.isfinite(value) or value <= 0:
+                        raise ValueError(f"{path}:{line_number}: invalid flip_interval_ms {token!r}")
+                    raw_values.append(value)
+                continue
             else:
                 for token in re.split(r"[\s,]+", item):
                     if not token:
@@ -342,8 +402,9 @@ def load_frame_intervals(path):
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise ValueError(f"{path}: interval[{index}] must be a number")
         val = float(value)
-        if not math.isfinite(val) or val <= 0.0:
-            raise ValueError(f"{path}: interval[{index}] must be finite and positive")
+        if not math.isfinite(val) or val < 0 or (val == 0 and not replay):
+            bound = "non-negative" if replay else "positive"
+            raise ValueError(f"{path}: interval[{index}] must be finite and {bound}")
         intervals.append(val)
     return intervals
 
@@ -354,8 +415,8 @@ def summarize_frame_intervals(intervals_ms):
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise ValueError(f"interval[{index}] must be a number")
         val = float(value)
-        if not math.isfinite(val) or val <= 0.0:
-            raise ValueError(f"interval[{index}] must be finite and positive")
+        if not math.isfinite(val) or val < 0:
+            raise ValueError(f"interval[{index}] must be finite and non-negative")
         values.append(val)
     if not values:
         raise ValueError("intervals_ms must not be empty")
@@ -383,11 +444,12 @@ def summarize_frame_intervals(intervals_ms):
         "p99_ms": pct(99.0),
         "p99_9_ms": pct(99.9),
         "max_ms": ordered[-1],
-        "one_pct_low_fps": 1000.0 / slowest_mean_ms,
+        "one_pct_low_fps": 1000.0 / slowest_mean_ms if slowest_mean_ms else None,
+        "one_pct_low_samples": one_pct_count,
         "hitches_50ms": hitches_50ms,
         "hitches_100ms": hitches_100ms,
-        "hitches_50ms_per_min": hitches_50ms / minutes,
-        "hitches_100ms_per_min": hitches_100ms / minutes,
+        "hitches_50ms_per_min": hitches_50ms / minutes if minutes else None,
+        "hitches_100ms_per_min": hitches_100ms / minutes if minutes else None,
     }
 
 
@@ -439,6 +501,8 @@ def _load_bmp_rgb(data, path):
     dib_size = struct.unpack_from("<I", data, 14)[0]
     if dib_size < 40 or 14 + dib_size > len(data):
         raise ValueError(f"{path}: unsupported BMP DIB header size {dib_size}")
+    if pixel_offset < 14 + dib_size:
+        raise ValueError(f"{path}: BMP pixel data at offset {pixel_offset} starts inside the {14 + dib_size}-byte header")
     width, raw_height, planes, bpp, compression = struct.unpack_from("<iiHHI", data, 18)
     if width <= 0 or raw_height == 0 or planes != 1:
         raise ValueError(f"{path}: invalid BMP dimensions ({width}x{raw_height}, planes={planes})")
@@ -620,6 +684,15 @@ def markdown(report):
             columns = ["n/a" if values[field] is None else format(values[field], "+.3f" if field.startswith("change") else ".3f")
                        for field in ("baseline", "candidate", "change", "change_pct")]
             lines.append(f"| {cell(GRAPHICS_LABELS.get(name, name))} | {' | '.join(columns)} |")
+    if "cpu_ms_per_present" in report:
+        cpu = report["cpu_ms_per_present"]
+        rows = [("process", cpu["process"]), *(("thread " + name, values) for name, values in cpu["threads"].items())]
+        lines.extend(["", "## CPU time per present (ms)", "", "| Metric | Baseline | Candidate | Change | Change (%) |",
+                      "| --- | ---: | ---: | ---: | ---: |"])
+        for name, values in rows:
+            columns = ["n/a" if values[field] is None else format(values[field], "+.3f" if field.startswith("change") else ".3f")
+                       for field in ("baseline", "candidate", "change", "change_pct")]
+            lines.append(f"| {cell(name)} | {' | '.join(columns)} |")
     if "frame_intervals" in report:
         lines.extend(["", "## Frame interval tails & hitches", "", "| Metric | Baseline | Candidate | Change | Change (%) |",
                       "| --- | ---: | ---: | ---: | ---: |"])

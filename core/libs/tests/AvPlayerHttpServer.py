@@ -1,6 +1,8 @@
 import http.server
+import os
 import pathlib
 import re
+import ssl
 import subprocess
 import sys
 import threading
@@ -126,7 +128,35 @@ empty_ranges = {
 
 
 
+def tls_context():
+    fixture = pathlib.Path(__file__).with_name("SslCertificateFixture.hpp").read_text(encoding="utf-8")
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    paths = []
+    for name in ("ServerPem", "ServerKey"):
+        paths.append(pathlib.Path(f"{name}.pem"))
+        paths[-1].write_text(re.search(rf' {name}\[\] = R"FIXTURE\((.*?)\)FIXTURE"', fixture, re.S)[1], encoding="utf-8")
+    context.load_cert_chain(*paths)
+    return context
+
+
 class Server(http.server.ThreadingHTTPServer):
+    tls = None
+
+    def get_request(self):
+        connection, address = super().get_request()
+        if self.tls is not None:
+            connection.settimeout(5)
+            connection = self.tls.wrap_socket(connection, server_side=True, do_handshake_on_connect=False)
+        return connection, address
+
+    def shutdown_request(self, request):
+        if self.tls is not None:
+            try:
+                request.unwrap()
+            except (OSError, ValueError):
+                pass
+        super().shutdown_request(request)
+
     def handle_error(self, request, client_address):
         failures.append(repr(sys.exc_info()[1]))
         super().handle_error(request, client_address)
@@ -206,7 +236,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         try:
             self.respond()
-        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, ssl.SSLError):
             pass
 
     def respond(self):
@@ -226,7 +256,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.framing_status(path)
             return
         if path.startswith("/client-unsupported/"):
-            location = {"https": "https://{authority}/payload.bin", "scheme": "ftp://{authority}/payload.bin", "userinfo": "http://user@{authority}/payload.bin"}[path.removeprefix("/client-unsupported/")]
+            location = {"scheme": "ftp://{authority}/payload.bin", "userinfo": "http://user@{authority}/payload.bin"}[path.removeprefix("/client-unsupported/")]
             self.send_response(307)
             self.send_header("Location", location.format(authority=self.server.redirect_authority))
             self.send_header("Content-Length", "0")
@@ -328,7 +358,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def identity(self, path, transformed=False):
         name = path.split("/")[2]
-        if name == "late-target" or urllib.parse.urlsplit(self.path).query or self.headers.get("Host", "").startswith("localhost:"):
+        if name == "late-target" or urllib.parse.urlsplit(self.path).query or self.server.tls is None and self.headers.get("Host", "").startswith("localhost:"):
             identity_targets.append(self.path)
             content = bytes((offset * 13 + 71) % 251 for offset in range(100000))
             self.send_response(200)
@@ -685,8 +715,14 @@ with Server(("127.0.0.1", 0), Handler) as server, Server(("127.0.0.1", 0), Handl
     thread.start()
     destination_thread.start()
     mode = sys.argv[2] if len(sys.argv) > 2 else "avplayer"
-    arguments = [sys.argv[1], f"http://127.0.0.1:{server.server_port}", *sys.argv[3:]] if mode != "avplayer" else [sys.argv[1], "--http", f"http://127.0.0.1:{server.server_port}"]
-    result = subprocess.run(arguments)
+    environment = dict(os.environ)
+    base = f"http://127.0.0.1:{server.server_port}"
+    if mode == "transport-tls":
+        server.tls = tls_context()
+        environment["ANYPS5_DNS_OVERRIDE"] = "localhost=127.0.0.1"
+        base = f"https://localhost:{server.server_port}"
+    arguments = [sys.argv[1], base, *sys.argv[3:]] if mode != "avplayer" else [sys.argv[1], "--http", base]
+    result = subprocess.run(arguments, env=environment)
     server.shutdown()
     destination.shutdown()
     thread.join()
