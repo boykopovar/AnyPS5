@@ -73,6 +73,13 @@ struct Builder {
         return Compare(IrOpcode::INotEqual32, value, immediate);
     }
 
+    std::size_t Logical(IrOpcode opcode, IrValue& lhs, IrValue& rhs) {
+        auto& expression = Emit(opcode, IrType::U1, {&lhs, &rhs});
+        auto& user = Emit(IrOpcode::Reference, IrType::Void, {&expression});
+        kept.push_back(&user);
+        return kept.size() - 1u;
+    }
+
     std::size_t Less(IrValue& value, std::uint32_t immediate) {
         return Compare(IrOpcode::ULessThan32, value, immediate);
     }
@@ -100,6 +107,10 @@ struct Builder {
 
     bool Keeps(std::size_t index) const {
         return !Result(index).has_value();
+    }
+
+    bool RefersTo(std::size_t index, const IrValue& value) const {
+        return kept.at(index)->Argument(0)->Resolve() == value.Resolve();
     }
 };
 
@@ -416,6 +427,20 @@ int main() {
         for (const auto compare : reachable) matched &= b.Keeps(compare);
         for (const auto compare : unreachable) matched &= b.Folds(compare, false);
         return matched;
+    });
+
+    passed &= run("identical resolved Boolean operands fold while distinct predicates remain dynamic", [] {
+        Builder b;
+        auto& lane = b.Unknown();
+        auto& predicate = b.Emit(IrOpcode::IEqual32, IrType::Bool, {&lane, &b.Constant(0u)});
+        auto& identity = b.Emit(IrOpcode::Identity, IrType::Bool, {&predicate});
+        auto& distinct = b.Emit(IrOpcode::INotEqual32, IrType::Bool, {&lane, &b.Constant(1u)});
+        const auto andSame = b.Logical(IrOpcode::LogicalAnd, predicate, identity);
+        const auto orSame = b.Logical(IrOpcode::LogicalOr, predicate, identity);
+        const auto xorSame = b.Logical(IrOpcode::LogicalXor, predicate, identity);
+        const auto xorDistinct = b.Logical(IrOpcode::LogicalXor, predicate, distinct);
+        b.Fold();
+        return b.RefersTo(andSame, predicate) && b.RefersTo(orSame, predicate) && b.Folds(xorSame, false) && b.Keeps(xorDistinct);
     });
 
     passed &= run("value sets propagate through select, or and xor", [] {

@@ -693,6 +693,10 @@ template <typename TFunction> bool foldU64Compare(IrBuilder& builder, IrValue& i
 template <typename TFunction> bool foldLogical(IrBuilder& builder, IrValue& inst, TFunction function) {
     auto& lhs = resolveArg(inst, 0);
     auto& rhs = resolveArg(inst, 1);
+    if (lhs.Type() == IrType::U1 && &lhs == &rhs) {
+        replaceWith(inst, builder.ConstantBool(inst.Opcode() != IrOpcode::LogicalXor));
+        return true;
+    }
     if (!isImmediate(lhs, IrType::U1) || !isImmediate(rhs, IrType::U1)) {
         return false;
     }
