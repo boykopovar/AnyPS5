@@ -755,6 +755,33 @@ void CheckBackgroundThatNeverFitsIsSkipped() {
     Require(!admission.Admitted() && memory.Skipped() == 1 && memory.BackgroundInFlight() == 0, "a background compile that leaves no room for one like it at use with nothing in flight was not skipped");
 }
 
+void CheckAwaitedBackgroundUsesTheReserveAlone() {
+    const std::uint64_t reserve = ModuleCost * 2;
+    CompileMemory low([] { return std::optional<std::uint64_t>{ModuleCost}; }, 1ms, reserve);
+    {
+        const CompileMemory::Background speculative(low, Module);
+        Require(!speculative.Admitted() && low.Skipped() == 1, "a background compile that nothing waits for used the reserve");
+    }
+    {
+        const CompileMemory::Background awaited(low, Module, {}, {}, true);
+        Require(awaited.Admitted() && low.Skipped() == 1 && low.BackgroundInFlight() == 1, "a background compile that a dispatch waits for was refused although it fits alone in the free memory");
+        std::stop_source stop;
+        std::jthread cancel([&] {
+            std::this_thread::sleep_for(20ms);
+            stop.request_stop();
+        });
+        const CompileMemory::Background second(low, Module, stop.get_token(), {}, true);
+        Require(!second.Admitted(), "a second awaited background compile used the reserve beside the first");
+    }
+    CompileMemory full([] { return std::optional<std::uint64_t>{ModuleCost - 1}; }, 1ms, reserve, [] { return std::optional<std::uint64_t>{ModuleCost - 1}; });
+    {
+        const CompileMemory::Background speculative(full, Module);
+        Require(!speculative.Admitted() && full.Skipped() == 1, "a background compile larger than the free memory was admitted although nothing waits for it");
+    }
+    const CompileMemory::Background oversized(full, Module, {}, {}, true);
+    Require(oversized.Admitted() && full.Skipped() == 1, "a background compile that a dispatch waits for was left to the dispatch, which needs the same memory");
+}
+
 void CheckRefusedBuildDoesNotRaiseTheEstimate() {
     auto headroom = 3 * ModuleCost;
     CompileMemory memory([&] { return std::optional<std::uint64_t>{headroom}; }, 1ms, ModuleCost);
@@ -1139,6 +1166,7 @@ int main() {
         CheckUnknownHeadroomUsesWorkerLimit();
         CheckBackgroundThatFitsAlonePasses();
         CheckBackgroundThatNeverFitsIsSkipped();
+        CheckAwaitedBackgroundUsesTheReserveAlone();
         CheckRefusedBuildDoesNotRaiseTheEstimate();
         CheckBackgroundLeavesTheReserve();
         CheckBackgroundBesideForegroundLeavesTheReserve();

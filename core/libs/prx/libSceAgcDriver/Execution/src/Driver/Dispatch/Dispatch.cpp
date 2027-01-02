@@ -151,7 +151,7 @@ bool StartStagedBuild(const std::shared_ptr<VulkanDevice>& device, const std::sh
     const auto build = [device, staged, address, form] {
         const auto started = std::chrono::steady_clock::now();
         try {
-            device->PrebuildComputePipeline(*staged, address);
+            device->PrebuildComputePipeline(*staged, address, true, false);
             const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
             if (device->ComputePipelineReady(*staged)) std::fprintf(stderr, "[staged-form] 0x%llx: the %s form was built in %.0f ms; its dispatches switch to it\n", static_cast<unsigned long long>(address), form, ms);
             else std::fprintf(stderr, "[staged-form] 0x%llx: the %s form was not built after %.0f ms; its dispatches keep the plain form\n", static_cast<unsigned long long>(address), form, ms);

@@ -446,13 +446,13 @@ void CompileReserveTest(AgcDriver::VulkanDevice& device) {
     const auto shader = CompileCompute(device, code, AddressWords(output), 32);
     const auto address = reinterpret_cast<std::uintptr_t>(code.data());
     Require(device.ComputePipelineAhead(shader) == AgcDriver::VulkanDevice::PipelineAhead::Start, "the first compute prebuild was not queued");
+    device.PrebuildComputePipeline(shader, address, true, false);
+    Require(!device.HasComputePipeline(shader), "a pipeline that no dispatch waits for was built inside the configured reserve");
     device.PrebuildComputePipeline(shader, address);
-    Require(!device.HasComputePipeline(shader), "a background pipeline was built without enough host memory to leave the configured reserve");
-    Require(device.ComputePipelineAhead(shader) == AgcDriver::VulkanDevice::PipelineAhead::Unavailable, "the refused background pipeline was queued again instead of falling back to first use");
+    Require(device.HasComputePipeline(shader), "the configured reserve left a pipeline that a dispatch waits for to the dispatch");
     device.Dispatch(shader, 1, 1, 1, {}, address);
     device.WaitIdle();
-    Require(device.HasComputePipeline(shader), "the configured background reserve held up a foreground build");
-    ExpectConstantStore(output, "the foreground pipeline did not run");
+    ExpectConstantStore(output, "the pipeline built ahead did not run");
     AgcDriver::Graphics::FlushPipelineJournal();
 }
 

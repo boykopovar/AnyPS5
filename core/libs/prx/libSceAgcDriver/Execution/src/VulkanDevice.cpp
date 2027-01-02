@@ -4241,7 +4241,7 @@ PipelineBuildClockPause::~PipelineBuildClockPause() {
     if (paused) KernelResumeGuestClock_nid_no_patch();
 }
 
-void VulkanDevice::PrebuildComputePipeline(const ShaderRecompiler::RecompileResult& shader, std::uint64_t programAddress, bool background) {
+void VulkanDevice::PrebuildComputePipeline(const ShaderRecompiler::RecompileResult& shader, std::uint64_t programAddress, bool background, bool awaited) {
     std::optional<ComputePipelineKey> key;
     const auto settle = [&](bool failed) {
         if (!background || !key || key->identity.Empty()) return;
@@ -4285,7 +4285,7 @@ void VulkanDevice::PrebuildComputePipeline(const ShaderRecompiler::RecompileResu
                         state.computePipelinesAdmitting.erase(key);
                     }
                 } waiting{*state, *key};
-                admission.emplace(PipelineCompileMemory(), shader.spirv.size() * sizeof(std::uint32_t), stop, [&] { waiting.Blocked(); });
+                admission.emplace(PipelineCompileMemory(), shader.spirv.size() * sizeof(std::uint32_t), stop, [&] { waiting.Blocked(); }, awaited);
             }
             if (stop.stop_requested() || HasComputePipeline(shader)) {
                 settle(false);
