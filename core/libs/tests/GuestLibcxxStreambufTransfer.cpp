@@ -1,4 +1,5 @@
 #include "GuardedBuffer.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/LibcxxStreambufTransfer.hpp"
 #include <array>
 #include <cstdlib>
@@ -139,6 +140,36 @@ void TestUflowAtBufferEnd() {
     Require(stream.getCurrent == bytes.data() + bytes.size());
 }
 
+bool UflowFaults(LibcxxStreambuf* stream) {
+    try {
+        _ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE5uflowEv_nid_postfix(stream);
+    } catch (const GuestFaultError&) {
+        return true;
+    }
+    return false;
+}
+
+void TestUflowFaults() {
+    auto methods = Methods;
+    methods.underflow = UnderflowWithoutBuffer;
+    char input = 'r';
+    GuardedBuffer streamPage;
+    auto* const readOnly = new (streamPage.At<LibcxxStreambuf>(1)) LibcxxStreambuf{};
+    readOnly->vtable = &methods;
+    readOnly->getStart = readOnly->getCurrent = &input;
+    readOnly->getEnd = &input + 1;
+    streamPage.ReadOnly();
+    Require(UflowFaults(readOnly) && readOnly->getCurrent == &input);
+
+    GuardedBuffer inputPage;
+    LibcxxStreambuf unreadable{};
+    unreadable.vtable = &methods;
+    unreadable.getStart = unreadable.getCurrent = inputPage.At<char>(1);
+    unreadable.getEnd = unreadable.getStart + 1;
+    inputPage.NoAccess();
+    Require(UflowFaults(&unreadable));
+}
+
 void TestPartialTransferAtGuardPage() {
     GuardedBuffer buffer;
     auto* const byte = buffer.At<char>(1);
@@ -183,6 +214,7 @@ int main() {
     TestWrite();
     TestOverlappingBuffers();
     TestUflowAtBufferEnd();
+    TestUflowFaults();
     TestPartialTransferAtGuardPage();
     TestBufferedCopyRequiresWritableCursor();
     Require(_ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE6xsgetnEPcl_nid_postfix(nullptr, nullptr, 0) == 0);

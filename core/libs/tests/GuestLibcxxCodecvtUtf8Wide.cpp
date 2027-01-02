@@ -119,6 +119,59 @@ Decoded Decode(const Facet& facet, const std::string& input, std::size_t space =
     return {result, read, output.substr(0, written)};
 }
 
+using BaseState = std::array<unsigned char, 16>;
+
+const GuestLocale::LibcxxCodecvtVtable<char16_t>& BaseTable(const Facet& facet) {
+    const auto* const address = reinterpret_cast<const char*>(facet.base.vtable) - offsetof(GuestLocale::LibcxxCodecvtVtable<char16_t>, facet);
+    return *reinterpret_cast<const GuestLocale::LibcxxCodecvtVtable<char16_t>*>(address);
+}
+
+Facet MakeBaseFacet() {
+    Facet facet;
+    _ZNSt3__17codecvtIwc11__mbstate_tEC2Em_nid_postfix(&facet.base, 0);
+    return facet;
+}
+
+struct BaseEncoded {
+    int result;
+    std::size_t read;
+    std::string text;
+
+    bool operator==(const BaseEncoded&) const = default;
+};
+
+BaseEncoded BaseEncode(Facet& facet, BaseState& state, const std::u16string& input, std::size_t space = 64) {
+    std::string output(64, '.');
+    const char16_t* next = nullptr;
+    char* end = nullptr;
+    const int result = BaseTable(facet).out(&facet, state.data(), input.data(), input.data() + input.size(), &next, output.data(), output.data() + space, &end);
+    const auto written = static_cast<std::size_t>(end - output.data());
+    Require(written <= space && output.find_first_not_of('.', written) == std::string::npos);
+    return {result, static_cast<std::size_t>(next - input.data()), output.substr(0, written)};
+}
+
+struct BaseDecoded {
+    int result;
+    std::size_t read;
+    std::u16string text;
+
+    bool operator==(const BaseDecoded&) const = default;
+};
+
+BaseDecoded BaseDecode(Facet& facet, BaseState& state, const std::string& input, std::size_t space = 64) {
+    std::u16string output(64, u'.');
+    const char* next = nullptr;
+    char16_t* end = nullptr;
+    const int result = BaseTable(facet).in(&facet, state.data(), input.data(), input.data() + input.size(), &next, output.data(), output.data() + space, &end);
+    const auto written = static_cast<std::size_t>(end - output.data());
+    Require(written <= space && output.find_first_not_of(u'.', written) == std::u16string::npos);
+    return {result, static_cast<std::size_t>(next - input.data()), output.substr(0, written)};
+}
+
+int BaseLength(Facet& facet, BaseState& state, const std::string& input, std::size_t max) {
+    return BaseTable(facet).length(&facet, state.data(), input.data(), input.data() + input.size(), max);
+}
+
 void TestEncode() {
     const Facet facet;
     Require(Encode(facet, u"") == Encoded{Ok, 0, ""});
@@ -170,6 +223,122 @@ void TestDecode() {
     Require(Length(facet, "a\xc2\x80\xe2\x82\xac" "b", 3) == 6 && Length(facet, "abc", SIZE_MAX) == 3);
 }
 
+void TestPlainBase() {
+    Facet facet = MakeBaseFacet();
+    const auto& table = BaseTable(facet);
+    BaseState state{};
+    Require(table.encoding(&facet) == 1 && table.maxLength(&facet) == 1 && !table.alwaysNoconv(&facet));
+    char character = 'x';
+    char* next = nullptr;
+    Require(table.unshift(&facet, state.data(), &character, &character + 1, &next) == Ok);
+    Require(next == &character && character == 'x');
+    Require(table.unshift(&facet, state.data(), nullptr, nullptr, &next) == Ok && next == nullptr);
+
+    const std::u16string wide{u'a', u'z', 0x7f, 0x80, 0x7ff, 0x800, 0x20ac, 0xffff};
+    const std::string utf8("az\x7f\xc2\x80\xdf\xbf\xe0\xa0\x80\xe2\x82\xac\xef\xbf\xbf");
+    BaseState encodeState{};
+    Require(BaseEncode(facet, encodeState, wide) == BaseEncoded{Ok, wide.size(), utf8});
+    BaseState decodeState{};
+    Require(BaseDecode(facet, decodeState, utf8) == BaseDecoded{Ok, utf8.size(), wide});
+
+    const std::u16string withNul{u'a', 0, 0x00e9, 0, u'b'};
+    const std::string withNulBytes("a\0\xc3\xa9\0b", 6);
+    BaseState nulEncodeState{};
+    Require(BaseEncode(facet, nulEncodeState, withNul) == BaseEncoded{Ok, 5, withNulBytes});
+    BaseState nulDecodeState{};
+    Require(BaseDecode(facet, nulDecodeState, withNulBytes) == BaseDecoded{Ok, 6, withNul});
+    BaseState leadingNulState{};
+    Require(BaseDecode(facet, leadingNulState, std::string("\0a", 2)) == BaseDecoded{Ok, 2, std::u16string{0, u'a'}});
+
+    BaseState shortEncodeState{};
+    Require(BaseEncode(facet, shortEncodeState, u"abc", 2) == BaseEncoded{Partial, 2, "ab"});
+    BaseState shortTwoByteState{};
+    Require(BaseEncode(facet, shortTwoByteState, std::u16string{u'a', 0x00e9}, 1) == BaseEncoded{Partial, 1, "a"});
+    BaseState shortDecodeState{};
+    Require(BaseDecode(facet, shortDecodeState, "abc", 2) == BaseDecoded{Partial, 2, u"ab"});
+
+    BaseState splitState{};
+    Require(BaseDecode(facet, splitState, "\xe2") == BaseDecoded{Ok, 1, u""});
+    Require(splitState[10] == 2 && splitState[11] == 0);
+    Require(BaseDecode(facet, splitState, "\x82\xac") == BaseDecoded{Ok, 2, u"€"});
+    Require(splitState[10] == 0 && splitState[11] == 0);
+
+    BaseState lengthState{};
+    Require(BaseLength(facet, lengthState, std::string("a") + "\xc3\xa9" + "\xe2\x82\xac" + "b", 3) == 6);
+    BaseState incompleteLengthState{};
+    Require(BaseLength(facet, incompleteLengthState, "a\xe2\x82", 10) == 1);
+    BaseState nulLengthState{};
+    Require(BaseLength(facet, nulLengthState, std::string("a\0b", 3), 10) == 3);
+
+    BaseState emptyEncodeState{};
+    Require(BaseEncode(facet, emptyEncodeState, u"") == BaseEncoded{Ok, 0, ""});
+    BaseState emptyDecodeState{};
+    Require(BaseDecode(facet, emptyDecodeState, "") == BaseDecoded{Ok, 0, u""});
+    BaseState zeroOutputEncodeState{};
+    Require(BaseEncode(facet, zeroOutputEncodeState, u"a", 0) == BaseEncoded{Partial, 0, ""});
+    BaseState zeroOutputDecodeState{};
+    Require(BaseDecode(facet, zeroOutputDecodeState, "a", 0) == BaseDecoded{Partial, 0, u""});
+    BaseState emptyLengthState{};
+    Require(BaseLength(facet, emptyLengthState, "", 10) == 0);
+    Require(BaseLength(facet, emptyLengthState, "abc", 0) == 0);
+}
+
+void TestPlainInvalid() {
+    Facet facet = MakeBaseFacet();
+    const auto& table = BaseTable(facet);
+    BaseState state{};
+    const char16_t wideText[] = u"ab";
+    const char text[] = "ab";
+    char outputBytes[4] = {};
+    char16_t outputWide[4] = {};
+    const char16_t* wideRead = nullptr;
+    const char* byteRead = nullptr;
+    char16_t* wideEnd = nullptr;
+    char* byteEnd = nullptr;
+    const auto encode = [&](const void* self, const char16_t* first, const char16_t* last, const char16_t** read, char* destination, char* destinationEnd, char** next) {
+        return table.out(self, state.data(), first, last, read, destination, destinationEnd, next);
+    };
+    const auto decode = [&](const void* self, const char* first, const char* last, const char** read, char16_t* destination, char16_t* destinationEnd, char16_t** next) {
+        return table.in(self, state.data(), first, last, read, destination, destinationEnd, next);
+    };
+    RequireThrows<std::invalid_argument>([&] { encode(nullptr, wideText, wideText + 2, &wideRead, outputBytes, outputBytes + 4, &byteEnd); });
+    RequireThrows<std::invalid_argument>([&] { decode(nullptr, text, text + 2, &byteRead, outputWide, outputWide + 4, &wideEnd); });
+    RequireThrows<std::invalid_argument>([&] { table.encoding(nullptr); });
+    RequireThrows<std::invalid_argument>([&] { table.maxLength(nullptr); });
+    RequireThrows<std::invalid_argument>([&] { table.unshift(nullptr, state.data(), nullptr, nullptr, &byteEnd); });
+    RequireThrows<std::invalid_argument>([&] { table.length(nullptr, state.data(), text, text + 2, 1); });
+    RequireThrows<std::invalid_argument>([&] { encode(&facet, wideText + 1, wideText, &wideRead, outputBytes, outputBytes + 4, &byteEnd); });
+    RequireThrows<std::invalid_argument>([&] { decode(&facet, text + 1, text, &byteRead, outputWide, outputWide + 4, &wideEnd); });
+    RequireThrows<std::invalid_argument>([&] { table.length(&facet, state.data(), text + 1, text, 1); });
+    RequireThrows<std::invalid_argument>([&] { encode(&facet, wideText, wideText + 1, &wideRead, outputBytes, outputBytes + 4, nullptr); });
+    RequireThrows<std::invalid_argument>([&] { decode(&facet, text, text + 1, &byteRead, outputWide, outputWide + 1, nullptr); });
+    RequireThrows<std::invalid_argument>([&] { table.unshift(&facet, state.data(), nullptr, nullptr, nullptr); });
+    RequireThrows<std::invalid_argument>([&] { table.length(&facet, nullptr, text, text + 2, 1); });
+
+    GuardedBuffer sourceGuard;
+    auto* const lastSource = sourceGuard.At<char>(1);
+    *lastSource = 'z';
+    RequireThrows<std::invalid_argument>([&] { decode(&facet, lastSource + 1, lastSource + 2, &byteRead, outputWide, outputWide + 1, &wideEnd); });
+    GuardedBuffer wideSourceGuard;
+    auto* const lastWideSource = wideSourceGuard.At<char16_t>(1);
+    RequireThrows<std::invalid_argument>([&] { encode(&facet, lastWideSource + 1, lastWideSource + 2, &wideRead, outputBytes, outputBytes + 4, &byteEnd); });
+    GuardedBuffer destinationGuard;
+    auto* const lastDestination = destinationGuard.At<char>(1);
+    RequireThrows<std::invalid_argument>([&] { encode(&facet, wideText, wideText + 2, &wideRead, lastDestination, lastDestination + 2, &byteEnd); });
+    GuardedBuffer wideDestinationGuard;
+    auto* const lastWideDestination = wideDestinationGuard.At<char16_t>(1);
+    RequireThrows<std::invalid_argument>([&] { decode(&facet, text, text + 2, &byteRead, lastWideDestination, lastWideDestination + 2, &wideEnd); });
+
+    RequireThrows<std::invalid_argument>([&] { table.in(&facet, nullptr, text, text + 1, &byteRead, outputWide, outputWide + 1, &wideEnd); });
+    GuardedBuffer stateGuard;
+    stateGuard.ReadOnly();
+    auto* const readOnlyState = stateGuard.Front<unsigned char>();
+    const char incomplete[] = "\xe2";
+    RequireThrows<std::invalid_argument>([&] {
+        table.in(&facet, readOnlyState, incomplete, incomplete + 1, &byteRead, outputWide, outputWide + 1, &wideEnd);
+    });
+}
+
 void TestProperties() {
     const Facet facet;
     char character = 'x';
@@ -196,9 +365,6 @@ void TestLifecycle() {
     Require(std::strcmp(type->name, "NSt3__17codecvtIwc11__mbstate_tEE") == 0);
     _ZNSt3__17codecvtIwc11__mbstate_tEC2Em_nid_postfix(&facet.base, 3);
     Require(facet.base.sharedOwners == 2);
-
-    const auto* const conversions = reinterpret_cast<int (APS5_VABI* const*)(const void*)>(vtable) + 3;
-    for (int slot = 0; slot < 7; ++slot) RequireThrows<std::runtime_error>([&] { conversions[slot](&facet); });
 
     using ClassType = __cxxabiv1::__class_type_info;
     void* upcast = &facet;
@@ -269,6 +435,8 @@ int main() {
     TestNamedLocale();
     TestEncode();
     TestDecode();
+    TestPlainBase();
+    TestPlainInvalid();
     TestProperties();
     TestLifecycle();
     TestInvalid();

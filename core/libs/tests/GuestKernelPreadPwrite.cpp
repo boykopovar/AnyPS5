@@ -1,7 +1,9 @@
 #include "prx/libkernel/KernelErrors.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
+#include "prx/libkernel/File/include/File.hpp"
 #include "prx/libkernel/File/include/FileFlags.hpp"
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdint>
@@ -51,6 +53,32 @@ void CheckRandomDeviceNegativeOffset() {
         Require(pwrite_nid_disambig1_nid_postfix(random, "A", 1, -1) == -1 && *__error_nid_postfix() == PosixEbadf, "pwrite on a read-only random device must fail with EBADF");
         Require(close_nid_postfix(random) == 0, "closing a random device failed");
     }
+}
+
+void CheckRandomDeviceUnwritableBuffer() {
+    constexpr std::size_t Page = 0x4000;
+    constexpr int Efault = static_cast<int>(0x8002000eu);
+    auto* const pages = static_cast<unsigned char*>(mmap_nid_postfix(nullptr, 2 * Page, 3, 0x1002, -1, 0));
+    Require(pages != reinterpret_cast<unsigned char*>(-1), "mapping two pages failed");
+    Require(mprotect_nid_postfix(pages + Page, Page, 0) == 0, "protecting the second page failed");
+    for (const char* device : {"/dev/urandom", "/dev/random"}) {
+        const int random = open_nid_postfix(device, 0, 0);
+        Require(random >= 0, "opening a random device failed");
+        for (unsigned char* const buffer : {pages + Page, pages + Page - 16}) {
+            KernelIovec vector{buffer, 32};
+            Require(read_nid_postfix(random, buffer, 32) == -1 && *__error_nid_postfix() == PosixEfault, "read of a random device into an unwritable buffer must fail with EFAULT");
+            Require(sceKernelRead(random, buffer, 32) == Efault, "sceKernelRead of a random device into an unwritable buffer must fail with EFAULT");
+            Require(pread_nid_postfix(random, buffer, 32, 0) == -1 && *__error_nid_postfix() == PosixEfault, "pread of a random device into an unwritable buffer must fail with EFAULT");
+            Require(sceKernelPread(random, buffer, 32, 0) == Efault, "sceKernelPread of a random device into an unwritable buffer must fail with EFAULT");
+            Require(readv_nid_postfix(random, &vector, 1) == -1 && *__error_nid_postfix() == PosixEfault, "readv of a random device into an unwritable buffer must fail with EFAULT");
+            Require(sceKernelPreadv(random, &vector, 1, 0) == Efault, "sceKernelPreadv of a random device into an unwritable buffer must fail with EFAULT");
+        }
+        std::memset(pages, 0, Page);
+        Require(read_nid_postfix(random, pages, Page) == static_cast<std::int64_t>(Page), "read of a random device up to the end of a mapping must succeed");
+        Require(std::any_of(pages + Page - 64, pages + Page, [](unsigned char value) { return value != 0; }), "read of a random device must fill the end of the buffer");
+        Require(close_nid_postfix(random) == 0, "closing a random device failed");
+    }
+    Require(munmap_nid_postfix(pages, 2 * Page) == 0, "unmapping the pages failed");
 }
 
 void AuditNegativeOffsetRejection(int descriptor) {
@@ -341,6 +369,7 @@ void AuditWritesPastHostFileLimit(int descriptor, const std::filesystem::path& f
 
 int main() {
     CheckRandomDeviceNegativeOffset();
+    CheckRandomDeviceUnwritableBuffer();
     const auto root = std::filesystem::path("anyps5-pread-pwrite-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     Require(std::filesystem::create_directory(root), "create temporary test root failed");

@@ -19,6 +19,7 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libkernel_sys/include/Api.hpp"
 #include "prx/libkernel/Socket/include/SocketPoll.hpp"
+#include "prx/libkernel/Time/include/TimedWait.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include <nghttp2/nghttp2.h>
 #include <algorithm>
@@ -164,15 +165,14 @@ bool SupportedScheme(std::string_view url) {
     return Secure(url) || Plain(url);
 }
 
-Url Parse(std::string_view text) {
+const char* ReadUrl(std::string_view text, Url& url) {
     const bool secure = Secure(text);
-    Require(secure || Plain(text), "sceHttp2: unsupported URL scheme");
-    for (const unsigned char c : text) Require(c > 0x20 && c != 0x7f, "sceHttp2: invalid URL character");
+    if (!SupportedScheme(text)) return "sceHttp2: unsupported URL scheme";
+    for (const unsigned char c : text) if (c <= 0x20 || c == 0x7f) return "sceHttp2: invalid URL character";
     text.remove_prefix(secure ? 8 : 7);
     const auto end = text.find_first_of("/?#");
     const auto authority = text.substr(0, end);
-    Require(!authority.empty() && authority.find('@') == std::string_view::npos, "sceHttp2: empty authority or URL credentials");
-    Url url;
+    if (authority.empty() || authority.find('@') != std::string_view::npos) return "sceHttp2: empty authority or URL credentials";
     url.secure = secure;
     url.port = secure ? 443 : 80;
     url.authority = authority;
@@ -180,28 +180,34 @@ Url Parse(std::string_view text) {
     std::string_view port;
     if (host.starts_with('[')) {
         const auto closing = host.find(']');
-        Require(closing != std::string_view::npos, "sceHttp2: invalid IPv6 authority");
+        if (closing == std::string_view::npos) return "sceHttp2: invalid IPv6 authority";
         if (closing + 1 != host.size()) {
-            Require(host[closing + 1] == ':', "sceHttp2: invalid authority suffix");
+            if (host[closing + 1] != ':') return "sceHttp2: invalid authority suffix";
             port = host.substr(closing + 2);
-            Require(!port.empty(), "sceHttp2: empty URL port");
+            if (port.empty()) return "sceHttp2: empty URL port";
         }
         host = host.substr(1, closing - 1);
     } else if (const auto colon = host.find(':'); colon != std::string_view::npos) {
         port = host.substr(colon + 1);
-        Require(!port.empty() && port.find(':') == std::string_view::npos, "sceHttp2: invalid URL port");
+        if (port.empty()) return "sceHttp2: empty URL port";
         host = host.substr(0, colon);
     }
-    Require(!host.empty(), "sceHttp2: empty host");
+    if (host.empty()) return "sceHttp2: empty host";
     url.host = host;
     if (!port.empty()) {
-        const auto value = Number(port);
-        Require(value > 0 && value <= 65535, "sceHttp2: invalid URL port");
-        url.port = static_cast<std::uint16_t>(value);
+        const auto result = std::from_chars(port.data(), port.data() + port.size(), url.port);
+        if (result.ec != std::errc{} || result.ptr != port.data() + port.size() || url.port == 0) return "sceHttp2: invalid URL port";
     }
     text = end == std::string_view::npos ? std::string_view{} : text.substr(end);
     text = text.substr(0, text.find('#'));
     url.path = text.starts_with('/') ? std::string(text) : "/" + std::string(text);
+    return nullptr;
+}
+
+Url Parse(std::string_view text) {
+    Url url;
+    const char* refusal = ReadUrl(text, url);
+    Require(!refusal, refusal);
     return url;
 }
 
@@ -260,7 +266,7 @@ struct Lookup {
     std::string host;
     std::uint16_t port;
     std::mutex mutex;
-    std::condition_variable changed;
+    TimedWait::Condition changed;
     bool complete = false;
     int error = 0;
     std::vector<Address> addresses;
@@ -342,7 +348,7 @@ private:
                 std::lock_guard lock(job->mutex);
                 job->complete = true;
             }
-            job->changed.notify_all();
+            job->changed.NotifyAll();
         }
     }
     std::mutex mutex;
@@ -363,6 +369,11 @@ void CheckNg(int result) {
     Require(result >= 0, "sceHttp2: HTTP/2 protocol failure; console error mapping is unknown");
 }
 
+}
+
+bool AcceptsUrl(const std::string& url) {
+    Url accepted;
+    return ReadUrl(url, accepted) == nullptr;
 }
 
 int AddHeader(Settings& settings, const char* name, const char* value, std::uint32_t mode) {
@@ -396,6 +407,37 @@ int AddHeader(Settings& settings, const char* name, const char* value, std::uint
     return 0;
 }
 
+class OwnedMutex {
+public:
+    void lock() {
+        mutex.lock();
+        owner.store(std::this_thread::get_id());
+    }
+
+    bool try_lock() {
+        if (!mutex.try_lock()) return false;
+        owner.store(std::this_thread::get_id());
+        return true;
+    }
+
+    void unlock() {
+        owner.store({});
+        mutex.unlock();
+    }
+
+    bool HeldByThisThread() const { return owner.load() == std::this_thread::get_id(); }
+
+private:
+    std::mutex mutex;
+    std::atomic<std::thread::id> owner{};
+};
+
+struct CallbackLockGuard {
+    std::unique_lock<OwnedMutex>*& slot;
+    CallbackLockGuard(std::unique_lock<OwnedMutex>*& slot, std::unique_lock<OwnedMutex>& lock) : slot(slot) { slot = &lock; }
+    ~CallbackLockGuard() { slot = nullptr; }
+};
+
 enum class Outcome { Pending, Failed, Answered, Threw };
 
 struct Request::State {
@@ -409,7 +451,7 @@ struct Request::State {
     bool acquired = false;
     Settings settings;
     std::string method;
-    std::mutex mutex;
+    OwnedMutex mutex;
     std::atomic<bool> cancelled{false};
     std::atomic<bool> stopped{false};
     std::atomic<bool> deleted{false};
@@ -419,7 +461,7 @@ struct Request::State {
     std::atomic<bool> callbackActive{false};
     bool inParser = false;
     bool closeSession = false;
-    std::unique_lock<std::mutex>* callbackLock = nullptr;
+    std::unique_lock<OwnedMutex>* callbackLock = nullptr;
     bool ready = false;
     bool ended = false;
     int status = 0;
@@ -487,7 +529,8 @@ struct Request::State {
     void Acquire() {
         Require(capacity->maximum > 0, "sceHttp2: a context with a negative request maximum is not implemented");
         const auto deadline = Deadline(settings.connectionWaitTimeout, 0);
-        while (!capacity->Acquire(std::min(deadline.at, Clock::now() + std::chrono::milliseconds(5)))) Check(deadline);
+        const auto slice = [&] { return std::clamp<std::int64_t>(std::chrono::duration_cast<std::chrono::microseconds>(deadline.at - Clock::now()).count(), 0, 5000); };
+        while (!capacity->Acquire(TimedWait::DeadlineNanos(static_cast<std::uint64_t>(slice())))) Check(deadline);
         acquired = true;
     }
 
@@ -517,7 +560,7 @@ struct Request::State {
     }
 
     template<class TCallback>
-    int InvokeCallback(std::unique_lock<std::mutex>& lock, TCallback callback) {
+    int InvokeCallback(std::unique_lock<OwnedMutex>& lock, TCallback callback) {
         callbackActive = true;
         lock.unlock();
         try {
@@ -570,7 +613,7 @@ struct Request::State {
         return headers;
     }
 
-    void AskCredentials(std::unique_lock<std::mutex>& lock, const Challenge& challenge) {
+    void AskCredentials(std::unique_lock<OwnedMutex>& lock, const Challenge& challenge) {
         std::array<char, 1024> username{}, password{};
         std::uint8_t* entity = nullptr;
         std::size_t entitySize = 0;
@@ -584,7 +627,7 @@ struct Request::State {
         if (save != 0 && settings.authCache) settings.authCache->Store(Origin(), challenge.realm, *credentials);
     }
 
-    bool Authenticate(std::unique_lock<std::mutex>& lock, std::size_t payloadSize) {
+    bool Authenticate(std::unique_lock<OwnedMutex>& lock, std::size_t payloadSize) {
         if (status != 401 || !settings.auth || !settings.authInfoCallback) return false;
         const auto challenge = SelectChallenge(challenges);
         if (credentials && (!challenge || !challenge->stale || challenge->realm != credentialsRealm)) {
@@ -672,10 +715,12 @@ struct Request::State {
 #else
                 pollfd entry{static_cast<int>(native), static_cast<short>(both ? POLLOUT | POLLIN : write ? POLLOUT : POLLIN), 0};
                 result = ::poll(&entry, 1, 5);
+                if (result < 0 && errno == EINTR) result = 0;
 #endif
             }
             Require(result >= 0, "sceHttp2: host poll failed");
             if (result > 0) { Check(deadline); return; }
+            KernelReapRaisedDeliveries_nid_no_patch();
         }
     }
 
@@ -768,7 +813,7 @@ struct Request::State {
             std::unique_lock lock(job->mutex);
             while (!job->complete) {
                 Check(deadline);
-                job->changed.wait_for(lock, std::chrono::milliseconds(5));
+                job->changed.WaitUntil(lock, TimedWait::DeadlineNanos(5000));
             }
             Check(deadline);
             if (!job->failure && !job->error) break;
@@ -1336,7 +1381,7 @@ struct Request::State {
         }
     }
 
-    std::unique_lock<std::mutex> Lock() {
+    std::unique_lock<OwnedMutex> Lock() {
         std::unique_lock lock(mutex, std::try_to_lock);
         Require(lock.owns_lock(), "sceHttp2: concurrent operation on one request is not implemented");
         Require(!callbackActive, "sceHttp2: operation during request callback is not implemented");
@@ -1431,11 +1476,7 @@ int Request::SendImpl(const void* data, std::size_t size, std::vector<std::uint8
         for (unsigned redirects = 0;;) {
             if (state->cancelled.load()) state->Check(state->Total());
             state->Acquire();
-            struct CallbackLockGuard {
-                std::unique_lock<std::mutex>*& slot;
-                CallbackLockGuard(std::unique_lock<std::mutex>*& slot, std::unique_lock<std::mutex>& lock) : slot(slot) { slot = &lock; }
-                ~CallbackLockGuard() { slot = nullptr; }
-            } callbackGuard(state->callbackLock, lock);
+            const CallbackLockGuard callbackGuard(state->callbackLock, lock);
             if (const int result = state->Connect(); result < 0) return state->Finish(result);
             if (!state->useHttp2) state->SendHttp1(payload, payloadSize);
             else {
@@ -1502,6 +1543,33 @@ int Request::SendImpl(const void* data, std::size_t size, std::vector<std::uint8
     } catch (...) { state->Fail(); throw; }
 }
 
+void Request::ExpectWebSocket() {
+    state->ignoresTotalTimeout = true;
+    state->Finish(UnsupportedScheme);
+}
+
+void Request::BeginWebSocket() {
+    if (!state->started) state->outcome.store(Outcome::Pending, std::memory_order_release);
+}
+
+int Request::OpenWebSocket() {
+    auto lock = state->Lock();
+    if (state->started) return state->networkResult;
+    state->started = true;
+    state->totalDeadline = Clock::now() + std::chrono::microseconds(state->settings.timeout);
+    try {
+        if (!state->supportedScheme) state->Raise(UnsupportedScheme, "sceHttp2: unsupported URL scheme");
+        state->Check(state->Total());
+        if (std::getenv("APS5_NET_DISCONNECTED")) state->Raise(NetworkError, "sceHttp2: network disconnected");
+        state->Acquire();
+        const CallbackLockGuard callbackGuard(state->callbackLock, lock);
+        if (const int result = state->Connect(); result < 0) state->Raise(result, "sceHttp2: WebSocket connection failed");
+        state->Raise(UnsupportedScheme, "sceHttp2: WebSocket handshake is not implemented");
+    } catch (const RequestFailure& failure) {
+        return state->Finish(failure.code);
+    } catch (...) { state->Fail(); throw; }
+}
+
 int Request::Read(void* data, std::size_t size) {
     auto lock = state->Lock();
     if (state->networkResult) return ResponseUnavailable;
@@ -1525,11 +1593,7 @@ int Request::Read(void* data, std::size_t size) {
         state->Check(deadline);
         if (!state->useHttp2) state->FinishHttp1Gzip(deadline);
         else {
-            struct CallbackLockGuard {
-                std::unique_lock<std::mutex>*& slot;
-                CallbackLockGuard(std::unique_lock<std::mutex>*& slot, std::unique_lock<std::mutex>& lock) : slot(slot) { slot = &lock; }
-                ~CallbackLockGuard() { slot = nullptr; }
-            } callbackGuard(state->callbackLock, lock);
+            const CallbackLockGuard callbackGuard(state->callbackLock, lock);
             while (!state->ended && !state->streamFailure && (state->bodyOffset == state->body.size() || state->Inflating())) state->Pump(deadline);
             if (state->streamFailure) state->Raise(state->streamFailure, "sceHttp2: RST_STREAM");
         }
@@ -1611,7 +1675,9 @@ void Request::Stop(bool terminated) {
     state->stopped.store(terminated);
     state->deleted.store(true);
     Cancel();
-    std::lock_guard lock(state->mutex);
+    if (state->mutex.HeldByThisThread()) return;
+    std::unique_lock lock(state->mutex, std::defer_lock);
+    while (!lock.try_lock()) TimedWait::SleepNanos(1000000);
     state->Close();
 }
 

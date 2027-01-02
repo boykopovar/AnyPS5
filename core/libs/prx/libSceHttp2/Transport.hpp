@@ -2,10 +2,9 @@
 
 #include "Authentication.hpp"
 #include "prx/libSceHttp2/include/Http2.hpp"
+#include "prx/libkernel/Time/include/TimedWait.hpp"
 
 #include <atomic>
-#include <chrono>
-#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -90,9 +89,9 @@ struct Settings {
 class Capacity {
 public:
     explicit Capacity(int maximum) : maximum(maximum) {}
-    bool Acquire(std::chrono::steady_clock::time_point until) {
+    bool Acquire(std::uint64_t deadlineNanos) {
         std::unique_lock lock(mutex);
-        if (active >= maximum && (!changed.wait_until(lock, until, [&] { return active < maximum; }) || std::chrono::steady_clock::now() >= until)) return false;
+        if (active >= maximum && (!changed.WaitUntil(lock, deadlineNanos, [&] { return active < maximum; }) || TimedWait::NowNanos() >= deadlineNanos)) return false;
         ++active;
         return true;
     }
@@ -101,12 +100,12 @@ public:
             std::lock_guard lock(mutex);
             --active;
         }
-        changed.notify_one();
+        changed.NotifyOne();
     }
     const int maximum;
 private:
     std::mutex mutex;
-    std::condition_variable changed;
+    TimedWait::Condition changed;
     int active = 0;
 };
 
@@ -118,6 +117,9 @@ public:
     Request& operator=(const Request&) = delete;
     int Send(const void* data, std::size_t size);
     int SendOwned(std::vector<std::uint8_t> body);
+    void ExpectWebSocket();
+    void BeginWebSocket();
+    int OpenWebSocket();
     int Read(void* data, std::size_t size);
     int Status(int* status);
     int ContentLength(int* kind, std::uint64_t* length);
@@ -131,6 +133,7 @@ private:
     std::unique_ptr<State> state;
 };
 
+bool AcceptsUrl(const std::string& url);
 int AddHeader(Settings& settings, const char* name, const char* value, std::uint32_t mode);
 std::shared_ptr<Capacity> CreateCapacity_nid_no_patch(int maximum);
 std::shared_ptr<Request> CreateRequest_nid_no_patch(int id, int version, int sslContext, std::shared_ptr<Capacity> capacity, Settings settings, std::string method, std::string url, bool ignoresTotalTimeout = false);

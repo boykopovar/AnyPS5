@@ -1045,6 +1045,7 @@ void VideoOutDriver::processFlip(FlipRequest& req) {
 
 void VideoOutDriver::finishFlipLocked(FlipRequest& req) {
     require(req.cfg->flipStatus.count != std::numeric_limits<uint64_t>::max(), "flip counter overflow");
+    if (req.cfg->busType == VIDEO_OUT_BUS_TYPE_HMD2_MAIN) AgcDriverHmdFlip_nid_no_patch(req.index, static_cast<std::uint64_t>(req.flipArg));
     triggerEvents(*req.cfg, VIDEO_OUT_EVENT_FLIP, reinterpret_cast<void*>(req.flipArg));
     ++req.cfg->flipStatus.count;
     KernelGuestInstant instant;
@@ -1258,7 +1259,10 @@ void VideoOutDriver::presentLoop(std::stop_token token, std::promise<void>& star
 
             std::vector<HostPause::Change> pauseChanges;
             const bool quit = OnMainThread([&] {
-                if (window.Handle() != nullptr) keyboardInput->UpdateCapture();
+                if (window.Handle() != nullptr) {
+                    keyboardInput->UpdateCapture();
+                    mouseInput->UpdateDialogCapture();
+                }
                 SDL_Event event;
                 while (SDL_PollEvent(&event)) {
                     const std::unique_ptr<char, decltype(&SDL_free)> extendedText(event.type == SDL_TEXTEDITING_EXT ? event.editExt.text : nullptr, SDL_free);
