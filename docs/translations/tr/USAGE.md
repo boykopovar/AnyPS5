@@ -4,6 +4,10 @@
 
 Web dönüştürücü, `Media/Modules/` ve `Media/Plugins/` içindeki ELF ve fSELF modüllerini de doğrudan dönüştürür. Başlatma davranışı yerel relinker’ın `--module-dir` seçeneğiyle aynıdır.
 
+### Tarayıcıda klasör girişi
+
+Sayfaya tek bir uygulama klasörü bırakın veya **Choose folder** seçeneğini kullanın. Her ikisi de klasörün altındaki tüm dosyaları okur. Bir klasör başka klasörlerle veya ZIP arşivleriyle birleştirilemez.
+
 ### Tarayıcıda klasör çıktısı
 
 Çevrimiçi dönüştürücü, desteklenen tarayıcılarda Linux çıktısını sıkıştırılmamış bir klasör olarak kaydedebilir. Var olan bir hedef klasörün üzerine yazmaz. Dönüştürme başarısız olursa ya da iptal edilirse, etkin dosyayı durdurur ve yeni oluşturulan çıktı klasörünü silmeye çalışır. Tarayıcı temizliği engellerse, hata mesajı eksik dosyalar içerebilecek klasörü belirtir.
@@ -434,6 +438,31 @@ Linux’ta görünür bir Vulkan penceresi açmadan kare sunmak için `ANYPS5_HE
 
 Linux'ta, birlikte gelen SDL2, Wayland kompozitörü xdg-decoration duyurduğunda sunucu tarafı pencere süslemeleri ister. GNOME dahil xdg-decoration desteği olmayan kompozitörler, mevcutsa libdecor kullanır. libdecor pencereyi üç saniye içinde yapılandıramazsa AnyPS5 xdg-shell ile yeniden dener. Yeniden deneme süslemesiz açılabilir ve kompozitör o pencereyi de yapılandıramazsa açılış bir hata bildirir. libdecor'u devre dışı bırakmak için `SDL_VIDEO_WAYLAND_ALLOW_LIBDECOR=0`, önce onu denemek için `SDL_VIDEO_WAYLAND_PREFER_LIBDECOR=1` ya da X11 veya XWayland'i seçmek için `SDL_VIDEODRIVER=x11` ayarlayın.
 
+### Ayarlar dosyası
+
+Görüntü ayarlarını her başlatmada ortam değişkeni olarak ayarlamamak için dönüştürülmüş uygulamanın çalıştırılabilir dosyasının yanına `anyps5-settings.ini` oluşturun:
+
+```ini
+# FSR yükseltmeli tam ekran
+ANYPS5_FULLSCREEN=1
+ANYPS5_UPSCALE=fsr
+```
+
+Dosya her satırda en fazla bir kez olmak üzere `AD=değer` biçiminde `ANYPS5_FULLSCREEN`, `ANYPS5_WINDOW_MODE`, `ANYPS5_WINDOW_SIZE`, `ANYPS5_DISPLAY_INDEX`, `ANYPS5_ASPECT`, `ANYPS5_UPSCALE`, `ANYPS5_FSR_SHARPNESS` ve `APS5_OUTPUT_RESOLUTION` ayarlarını kabul eder. Değerler [ortam değişkenleri](#ekran-çözünürlüğü-ve-pencere-boyutu) ve [yükseltme ayarları](#yükseltme-ölçekleme-upscaling) ile aynıdır. `#` veya `;` yorum başlatır. Dosyayı UTF-8 olarak kaydedin.
+
+- Ortamda zaten ayarlı olan bir değişken dosyadaki değere üstündür.
+- Dosya uygulama başlarken bir kez okunur; değişiklik bir sonraki başlatmada uygulanır. Uygulamanın başlattığı bir program değerleri devralır, bu yüzden onları zaten ayarlı olarak bildirir ve çalışma sırasındaki düzenlemeyi görmez.
+- Bilinmeyen ad, yinelenen ad, eksik değer veya başka herhangi bir geçersiz satır, dosyayı ve satırı adlandıran bir hatayla uygulamayı başlatmada durdurur. Değerler o anda denetlenmez: yanlış bir değer ortam değişkenindekiyle aynı etkiye sahiptir.
+- `APS5_OUTPUT_RESOLUTION` yalnızca uygulamaya bildirilen ekran sınıfını ayarlar. Uygulama kendi işleme boyutunu seçer ve bunu yok sayabilir.
+
+Dosya yüklendiğinde uygulama standart hataya `[settings] anyps5-settings.ini: ANYPS5_FULLSCREEN=1 applied, ANYPS5_UPSCALE already set` gibi bir satır yazar; Gezgin'den başlatılan bir `--windows-gui` derlemesi bunu `anyps5.log` dosyasına yazar. Bu satır yoksa dosyanın çalıştırılabilir dosyanın yanında olduğunu ve Windows'un onu `anyps5-settings.ini.txt` olarak kaydetmediğini denetleyin.
+
+### Görüntüyü duraklatma
+
+Oyunu bir tuşla bekletmek için `ANYPS5_PAUSE_KEY` değişkenini `F9` veya `Pause` gibi bir SDL tuş adına ayarlayın (`anyps5-input.ini` dosyasının kullandığı adlar): duraklatmak için görüntü penceresinde tuşa basın, sürdürmek için yeniden basın. Görüntü penceresi odağı kaybettiğinde veya küçültüldüğünde duraklatıp odak geri geldiğinde sürdürmek için `ANYPS5_PAUSE_ON_FOCUS_LOSS=1` ayarlayın; ikisi birlikte kullanılabilir ve tuşla yapılan duraklatma odak kaybı ve dönüşünde korunur. Ayarlanmadıklarında ikisi de kapalıdır. Tuş eşlemeye yine ulaştığı için hiçbir kumanda eyleminin kullanmadığı bir tuş seçin. Geçersiz bir değer oyunu ilk video çıkışı kullanımında değişkeni adlandıran bir hatayla durdurur. Her değişiklik standart hataya bir satır yazar; sürdürmede duraklatma süresi gösterilir.
+
+Bu ana bilgisayar tarafında bir bekletmedir, oyunun tamamen dondurulması değildir. Duraklatma sırasında AnyPS5 kuyruktan flip almayı durdurur; bu yüzden flip bekleyen bir oyun kuyruk dolduğunda durur (`sceVideoOutSubmitFlip` yavaş bir ekranda olduğu gibi yer açılması için en fazla 60 sn bekler ve ardından kuyruk dolu hatası döndürür; duraklatma sırasında daha uzun beklemez) ve ana ses çıkışı ile AudioOut2 ana karışımı oyunun örnekleri yerine sessizlik oynatır. Oyunun iş parçacıkları çalışmaya devam eder: flip'lere bağlı olmayan bir simülasyon veya yükleme iş parçacığı çalışmayı sürdürür, vblank olayları gelmeye devam eder ve oyunun saatleri ilerler; bu yüzden geçen süreyi ölçen bir oyun sürdürmede tüm duraklatmayı tek bir uzun kare olarak görür. Kumandanın kendi hoparlörü, dokunsal geri bildirimi ve mikrofon etkilenmez. `APS5_STALL_WATCHDOG_SECS` ayarlıysa uzun bir duraklatma sırasında tetiklenebilir, çünkü yalnızca bekletilen bir flip'in serbest bırakacağı GPU beklemesi ilerlemez. Odaksız açılan bir pencere ilk odak olayına kadar duraklatılmaz. Bu sınırlar [libSceVideoOut teknik borcunda](../../dev/debt/libSceVideoOut.md) yer alır.
+
 ### VR uyumluluğu
 
 AnyPS5 şu anda PS VR2 başlıklarını ya da OpenXR çalışma zamanı üzerinden bağlanan PC VR başlıklarını desteklemez. Başlık takibi, stereoskopik çıktı veya yeniden projeksiyon sağlamaz. Bir VR oyunu, aygıt algılanmadığında başlık kurulumunu atlayabilir, ancak bu VR oynanışının desteklendiği anlamına gelmez.
@@ -524,7 +553,28 @@ Hem bir ana porttan hem de bir kumanda hoparlörü portundan ses çalan bir oyun
 
 ### Sistem yazı tipleri
 
-Konsolun sistem yazı tipi kümelerini açan oyunlar (`sceFontOpenFontSet`), çıktı çalıştırılabilir dosyasının yanındaki bir `anyps5-fonts/` dizininde yazı tipi dosyalarına ihtiyaç duyar; başka bir dizin kullanmak için `ANYPS5_SYSTEM_FONTS` ayarlayın. Konsoldan dökülen dosyalar kendi adlarıyla kullanılır (`SST-Roman.otf`, `SST-Bold.otf`, `SSTJpPro-Regular.otf`, ...). Onlar olmadan, bulunduklarında bu açık lisanslı yedekler kullanılır: `NotoSans-{Light,Regular,Medium,Bold}.ttf` ve `NotoSans-{LightItalic,Italic,MediumItalic,BoldItalic}.ttf` (Latin ve Vietnamca), `NotoSansMono-{Light,Regular,Medium,Bold}.ttf` (daktilo), `NotoSansThai-{Light,Regular,Medium,Bold}.ttf` (Tayca), `NotoSansArabic-{Light,Regular,Medium,Bold}.ttf` (Arapça) ve `NotoSansCJK-{Light,Regular,Medium,Bold}.ttc` (Japonca, Çince ve Korece). Birkaç yazı sistemini kapsayan bir küme, ana dosyasında bulunmayan karakterler için diğer yazı sistemlerinin dosyalarını da (`SSTThai-*.otf`, `SSTArabic-*.otf`, `SSTJpPro-*.otf`, `DFHEI5-SONY.ttf`, `SCEPS4Yoongd-*.otf` veya bunların yedekleri) açar; eksik olan bir dosya, o karakterleri glifsiz bırakır. İkisi de yoksa, bir sistem yazı tipi kümesini açmak başarısız olur (günlük `file=(none)` ile `sceFontOpenFontSet` gösterir) ve sonrasında ne olacağı oyuna bağlıdır: bazıları bu yazı tiplerinde hiç metin göstermez, bazıları ise açmanın başarılı olduğunu doğruladıkları için açılışta durur. Yedekler, SIL Open Font License altında [Noto projesinden](https://github.com/notofonts/notofonts.github.io) gelir (Noto Sans dosyaları `fonts/NotoSans/full/ttf` içinde, Arapça olanlar `fonts/NotoSansArabic/full/ttf` içindedir); yukarıda adı geçen dosyaları `anyps5-fonts/` içine kopyalayın. Kurulu olduğu yerde bir Linux dağıtımının Noto paketi de kopyalamadan kullanılabilir: `ANYPS5_SYSTEM_FONTS` değişkenini `NotoSans-Regular.ttf` dosyasını barındıran dizine yönlendirin (örneğin Arch Linux'un `noto-fonts` paketinden `/usr/share/fonts/noto`). O dizin yalnızca bir paketin dosyalarını barındırır ve `ANYPS5_SYSTEM_FONTS` tek bir dizini adlandırır: Arch, `NotoSansCJK-*.ttc` dosyalarını `noto-fonts-cjk` paketinden `/usr/share/fonts/noto-cjk` içine kurar, bu yüzden Japonca, Çince ve Korece kümelerin orada dosyası yoktur. Bunları kapsamak için iki paketin dosyalarını tek bir dizine bağlayın ya da kopyalayın ve `ANYPS5_SYSTEM_FONTS`'u ona yönlendirin.
+Sistem yazı tipi aramasını etkinleştirmek için `ANYPS5_SYSTEM_FONTS` değişkenini ayarlanmamış bırakın. Bir sistem yazı tipi kümesindeki her yazı tipi için AnyPS5 önce çıktı çalıştırılabilir dosyasının yanındaki `anyps5-fonts/` klasörünü kontrol eder. Önce kendi özgün adıyla konsol dosyasını (`SST-Roman.otf`, `SST-Bold.otf` veya `SSTJpPro-Regular.otf` gibi), ardından eşleşen Noto dosyasını tercih eder.
+
+İki dosya da yoksa AnyPS5 Windows ve macOS'ta Arial gibi belirli sistem yazı tiplerini kontrol eder. Bu platformlarda Noto kullanmak için dosyaları `anyps5-fonts/` klasörüne veya `ANYPS5_SYSTEM_FONTS` ile belirtilen dizine koyun. Linux'ta değişken ayarlanmadığında AnyPS5 ayrıca Noto dosyaları için standart paket dizinlerini arar.
+
+`ANYPS5_SYSTEM_FONTS` ayarlamak aramayı o dizinle sınırlar. `anyps5-fonts/` klasörünün yerini alır ve kurulu yazı tipi aramasını kapatır. AnyPS5 alt dizinleri aramaz.
+
+Arch Linux'ta `ANYPS5_SYSTEM_FONTS` değişkenini `noto-fonts` paketindeki `/usr/share/fonts/noto` dizinine yönlendirmek Japonca, Çince ve Korece yazı tiplerini dışarıda bırakır. `noto-fonts-cjk` paketi bunları `/usr/share/fonts/noto-cjk` içine koyar. İki dizini de aramak için değişkeni ayarlanmamış bırakın. Özel bir dizin için gerekli dosyaları her iki paketten oraya bağlayın veya kopyalayın.
+
+[Noto projesi](https://github.com/notofonts/notofonts.github.io) bu yedekleri SIL Open Font License altında dağıtır. Latin dosyaları `fonts/NotoSans/full/ttf` içinde, Arapça dosyaları `fonts/NotoSansArabic/full/ttf` içindedir.
+
+| Yazı sistemi veya stil | Yedek dosyalar |
+| --- | --- |
+| Latin ve Vietnamca | `NotoSans-{Light,Regular,Medium,Bold}.ttf` |
+| İtalik | `NotoSans-{LightItalic,Italic,MediumItalic,BoldItalic}.ttf` |
+| Daktilo | `NotoSansMono-{Light,Regular,Medium,Bold}.ttf` |
+| Tayca | `NotoSansThai-{Light,Regular,Medium,Bold}.ttf` |
+| Arapça | `NotoSansArabic-{Light,Regular,Medium,Bold}.ttf` |
+| Japonca, Çince ve Korece | `NotoSansCJK-{Light,Regular,Medium,Bold}.ttc` |
+
+`sceFontOpenFontSet`, `[libSceFont] no file for system font set` bildirirse birincil yazı tipi eksiktir. Bazı uygulamalar başlatmada durur. Dizini ve ağırlığı denetleyin. Örneğin yalnızca `NotoSansCJK-Regular.ttc` içeren özel bir dizin, `NotoSansCJK-Light.ttc` isteğini karşılayamaz.
+
+Küme açılır ancak bazı karakterler eksikse kümedeki diğer yazı sistemlerini denetleyin. Her biri `SSTThai-*.otf`, `SSTArabic-*.otf`, `SSTJpPro-*.otf`, `DFHEI5-SONY.ttf` veya `SCEPS4Yoongd-*.otf` gibi ayrı bir dosya ya da yedeğini gerektirebilir.
 
 ### DNS yanıtlarını geçersiz kılma
 
@@ -535,6 +585,8 @@ ANYPS5_DNS_OVERRIDE=api.example.test=192.0.2.10,cdn.example.test=192.0.2.11 ./ap
 ```
 
 Ana bilgisayar adı eksikse veya adres noktayla ayrılmış 0–255 arası dört ondalık sayıdan oluşmuyorsa girdi yok sayılır ve konsol günlüğünde bir kez bildirilir. Değişken ilk sorguda okunur.
+
+Metni GNM yazı tipi arka ucu (`sceFontSelectGraphicsGnm`) üzerinden çizen oyunlar, çıktı çalıştırılabilir dosyasının yanındaki `anyps5-modules/` dizininde kendi konsolunuzdan alınan `libSceFontGs.sprx` dosyasını gerektirir; başka bir dizin kullanmak için `ANYPS5_SYSTEM_MODULES` ayarlayın. AnyPS5 bu dosyayı dağıtmaz: arka uç bu modülde derlenmiş yazı tipi gölgelendiricilerini yükler. Modülü konsolunuzda düz bir ELF'e çözün (şifreli bir SELF reddedilir) ve oraya `libSceFontGs.sprx` adıyla kopyalayın; desteklenen sürüm PS4 yazılımı 10.71 sürümüdür. Bu dosya olmadan yazı tipi grafik hizmetini oluşturmak, oyunu gereken dosyayı adlandıran bir hatayla durdurur.
 
 ### Konsol dili
 
@@ -567,6 +619,10 @@ Yalnızca en fazla 2048 bayt uzunluğundaki `http://` ve `https://` adresleri a�
 ### Konsol tarih ve saat biçimi
 
 Oyunlar ayrıca konsolun tarih biçimini ve saat biçimini `sceSystemServiceParamGetInt` ile ister. Hiçbir ayar olmadan tarih biçimi gün, ay, yıl ve saat biçimi 24 saatliktir. `ANYPS5_DATE_FORMAT` tarih biçimini 0 (yıl, ay, gün), 1 (gün, ay, yıl) veya 2 (ay, gün, yıl) olarak ayarlar ve `ANYPS5_TIME_FORMAT` saat biçimini 0 (12 saatlik) veya 1 (24 saatlik) olarak ayarlar. Örneğin `ANYPS5_DATE_FORMAT=2` ile `ANYPS5_TIME_FORMAT=0`, ay, gün, yıl ve 12 saatlik bir saat verir. `ANYPS5_TIME_FORMAT` ayrıca `libc` ile uyumlu `host` değerini kabul eder. Her iki değişken de, seçimi ana bilgisayarın kısa tarih ve saat desenlerinden alan `auto` değerini (herhangi bir harf büyüklüğünde) kabul eder: Linux'ta `LC_ALL`, `LC_TIME` ve `LANG` içinden ayarlı ve boş olmayan ilkinin adlandırdığı yerel ayar (`LANGUAGE` ve `LC_MESSAGES` sayılmaz), Windows'ta Bölge ayarlarından kullanıcının kısa tarih ve saat biçimleri ve macOS'ta geçerli yerel ayar. Yalnızca gün, ay ve yılın sırası ve saatin 12 mi 24 saatlik mi olduğu kullanılır; ayırıcılar ve adlar kullanılmaz. Ana bilgisayarın bir tercihi olmadığında (hiçbir şey ayarlı değil, `C` ve `POSIX` yerel ayarları, kurulu olmayan bir yerel ayar) ya da tarih deseninin konsolun biçimi olmayan bir sırası olduğunda, değer 1 kalır ve stderr'e değişkeni adlandıran bir satır yazılır. Ana bilgisayar işlem başına bir kez okunur, bu yüzden her sorgu o zaman aynı yanıtı verir. Saat dilimi ve yaz saati zaten ana bilgisayarı izler. Boş bir değer, ayarlanmamış bir değerle aynıdır; başka herhangi bir değer, oyunu o parametrenin ilk sorgusunda değişkeni adlandıran bir hatayla durdurur.
+
+### Kullanıcı adı
+
+`ANYPS5_USER_NAME` ayarlanmadıkça (örneğin `ANYPS5_USER_NAME=Suery`), `sceUserServiceGetUserName` kullanıcı adı olarak `Player` bildirir. Ad değişkenin baytları olarak en fazla 16 bayt geçirilir; boş bir değer ayarlanmamış gibidir ve daha uzun bir değer oyunu ilk kullanıcı adı sorgusunda değişkeni adlandıran bir hatayla durdurur.
 
 ### Kupalar (Trophies)
 
@@ -610,7 +666,9 @@ Ekran penceresi odakta değilken sesi sessize almak ve odak geri döndüğünde 
 
 Tuşlar, ekran penceresi odaktayken çalışır. Gerçek bir ses aygıtında ya da bir konsolda ölçülmemiştir.
 
-Ekran penceresi odakta değilken guest'e sessiz mikrofon örnekleri döndürmek için `ANYPS5_AUDIO_IN_MUTE_ON_FOCUS_LOSS=1` ayarlayın. Yakalama SDL'de açık kalır, ancak sıraya alınmış örnekler odak değiştiğinde temizlenir; böylece sessizdeyken yakalanan konuşma odak geri döndükten sonra iletilmez. `0` veya ayarlanmamış, mikrofon girdisini değiştirmez; geçersiz bir değer oyunu değişkeni adlandıran bir hatayla durdurur.
+Ekran penceresi odakta değilken guest'e sessiz mikrofon örnekleri döndürmek için `ANYPS5_AUDIO_IN_MUTE_ON_FOCUS_LOSS=1` ayarlayın. Bu sırada `sceAudioInGetSilentState` sessize almayı bildirir. AudioIn odak değiştiğinde sıraya alınmış SDL örneklerini temizler. Başarısız veya ertelenmiş bir açılıştan kurtarılan varsayılan bir bağlantı noktası, odak geri döndüğünde yeni bir yakalama akışı başlatır. `0` veya ayarlanmamış, mikrofon girdisini değiştirmez; geçersiz bir değer oyunu değişkeni adlandıran bir hatayla durdurur.
+
+DualSense'in sessize alma düğmesi kumandanın mikrofonunu sessize alır ve turuncu ışığını yakar; ikinci bir basış ikisini de geri alır. 1. oyuncunun kumandası sessizdeyken oyun hangi ana bilgisayar mikrofonundan kayıt yaparsa yapsın sessiz mikrofon örnekleri alır ve `sceAudioInGetSilentState` sessize almayı bildirir. Kumanda her bağlandığında sessiz olmayan durumda başlar. Sessiz bir kumandanın bağlantısı kesilirse başka bir kumanda bağlanana kadar mikrofon sessiz kalır. Oyunun oynattığı ses etkilenmez. [Giriş eşlemesindeki](INPUT_MAPPING.md) bir `SDLButton:misc1` satırı bunun yerini alır: `SDLButton:misc1 = None` sessize alma düğmesini kapatır.
 
 ### GPU seçimi
 
@@ -641,7 +699,45 @@ Raporun sabit bir sırada sabit bölümleri vardır, bu yüzden bir makinedeki i
 
 Rapor kullanıcı adı, ana bilgisayar adı, seri numarası veya MAC adresi içermez. Yola benzeyen herhangi bir sözcük (`/` veya `~` ile başlayan, ters eğik çizgi içeren ya da sürücü harfiyle başlayan) `<path>` olarak, URL'ler `<url>` olarak, MAC adresleri `<redacted>` olarak yazdırılır ve hesap adı, ana bilgisayar adı ve ev dizini adı, tam sözcük olarak göründükleri her yerde değiştirilir. Yine de yayınlamadan önce metni kontrol edin, çünkü listelediği değişkenlerin değerleri ayarlandığı gibi yazdırılır.
 
-Seçilen GPU, oyunun gerektirdiği bir uzantıdan ya da özellikten yoksunsa (`VK_KHR_8bit_storage`, `VK_KHR_buffer_device_address`, `VK_KHR_shader_float_controls`, `storageBuffer8BitAccess`, `bufferDeviceAddress`, `shaderInt64`, `shaderSignedZeroInfNanPreserveFloat32`, `vertexPipelineStoresAndAtomics`, `fragmentStoresAndAtomics`, `samplerAnisotropy`, `textureCompressionBC`, `independentBlend` ve bir pencere için `VK_KHR_swapchain`), başlatma, GPU'yu, sürücüsünü ve Vulkan sürümünü adlandıran, eksik her öğeyi listeleyen ve `ANYPS5_GPU`'nun seçebileceği diğer Vulkan aygıtlarına işaret eden tek bir mesajla başarısız olur. `ANYPS5_HOST_REPORT=1` ile rapor önce yazdırılır, bu yüzden başarısız bir başlatmada da raporu vardır.
+Seçilen GPU, oyunun gerektirdiği bir uzantıdan ya da özellikten yoksunsa (`VK_KHR_buffer_device_address`, `VK_KHR_shader_float_controls`, `bufferDeviceAddress`, `shaderInt64`, `shaderSignedZeroInfNanPreserveFloat32`, `vertexPipelineStoresAndAtomics`, `fragmentStoresAndAtomics`, `samplerAnisotropy`, `textureCompressionBC`, `independentBlend` ve bir pencere için `VK_KHR_swapchain`), başlatma, GPU'yu, sürücüsünü ve Vulkan sürümünü adlandıran, eksik her öğeyi listeleyen ve `ANYPS5_GPU`'nun seçebileceği diğer Vulkan aygıtlarına işaret eden tek bir mesajla başarısız olur. `ANYPS5_HOST_REPORT=1` ile rapor önce yazdırılır, bu yüzden başarısız bir başlatmada da raporu vardır.
+
+### Profiller
+
+Profiller ayarları makineye göre seçer; böylece bir GPU, sürücü, işletim sistemi veya bellek miktarına uyan bir yapılandırmanın her çalıştırmada ortam değişkeni olarak yazılması gerekmez. Yalnızca ana bilgisayara göre eşleşirler, hiçbir zaman oyuna göre eşleşmezler ve depo hiçbir profil içermez. `ANYPS5_PROFILES` bir dizin belirtmedikçe kapalıdırlar; ayarlı değilse aşağıdakilerin hiçbiri olmaz.
+
+Bu dizindeki her `.profile` dosyasında en fazla üç bölüm bulunur:
+
+```ini
+[match]
+gpu_vendor = nvidia
+rebar = no
+cpu_threads <= 8
+
+[strategies]
+draw_inputs = in_place
+handoff_spin = off
+
+[settings]
+APS5_HANDOFF_SPIN_US = 50
+```
+
+`[match]`, dosyanın uygulanacağı koşulları listeler; her koşul sağlanmalıdır. Bir koşul, bir yeteneği `=` veya `!=` ile (virgülle ayrılmış bir liste, büyük/küçük harf önemsenmeden herhangi biri anlamına gelir) ya da sayılar için `>=`, `<=`, `>` veya `<` ile karşılaştırır. Yetenekler şunlardır: `os` (`windows`, `linux` veya `macos`), `cpu_threads`, `memory_mib`, `gpu_vendor` (`nvidia`, `amd`, `intel`, `apple` veya `other`), `gpu_device_id` (`0x1e81` gibi), `gpu_type`, `driver` (`VK_KHR_driver_properties` sürücü adı), `device_local_mib`, `host_visible_device_local_mib`, `rebar` (256 MiB'den fazla cihaz yerel belleği CPU tarafından eşlenebildiğinde `yes`), `host_import` ve `placed_maps` (`supported` veya `unsupported`); son beşi ana bilgisayar raporunun `[gpu]` ve `[memory]` bilgilerinden gelir. `host_import`, cihazın konuk belleği içe aktarıp aktarmayacağını söyler: `APS5_NO_HOST_IMPORT` ayarlıysa `unsupported`, Linux'ta `VK_EXT_external_memory_host` olmadan dma-buf içe aktarımı kullanıldığında `supported`. Okunamayan bir yetenek `unknown` olur ve hiçbir koşulu sağlamaz.
+
+`[strategies]`, her strateji grubu için bir seçenek belirler. Bir grup, aynı işi yapmanın yolları arasında adlandırılmış bir seçimdir; her seçenek sabit bir mevcut `APS5_` değişkenleri kümesidir ve bazı seçeneklerin doğru olması için yetenekler gerekir:
+
+| Grup | Seçenekler | Değişkenler | Gereksinim |
+|-------|---------|-----------|-------|
+| `address_staging` | `in_place` | `APS5_NO_BDA_STAGING=1`, `APS5_NO_ATOMIC_STAGING=1` | `host_import = supported` |
+| `draw_inputs` | `in_place`, `copied` | `APS5_DRAW_INPUTS_IN_PLACE=1`, `APS5_NO_DRAW_INPUTS_IN_PLACE=1` | `in_place`: `host_import = supported` |
+| `handoff_spin` | `on`, `off` | `APS5_HANDOFF_SPIN_US=150`, `APS5_HANDOFF_SPIN_US=0` | |
+| `image_slabs` | `on` | `APS5_IMAGE_SLABS=1` | `gpu_vendor != nvidia` (#22216) |
+| `resident_ranges` | `off` | `APS5_NO_RESIDENT_RANGES=1` | |
+
+Her grubun hiçbir şey ayarlamayan bir `default` seçeneği de vardır. Gereksinimi sağlanmayan bir seçenek reddedilir ve grup aşağıdaki katmanların seçimini korur. `[settings]` bu değişkenlerden birini doğrudan ayarlar veya bir çalışma zamanı anahtarını açar ([ENVIRONMENT.md](../../dev/ENVIRONMENT.md) içinde çalışma zamanı anahtarı olarak listelenen `APS5_` adları; herhangi bir değer açar); bu makinede uygulanıp uygulanmadığına bakılmaksızın dizindeki herhangi bir dosyadaki başka bir ad, profili ve satırı adlandıran bir hatayla başlatmayı durdurur. Profiller işlem ortamını değiştirmez: bu değişkenlerin okuyucuları ayarlıysa ortam değerini, değilse profil değerini alır; böylece yeniden derleyicinin anahtarları ve gölgelendirici disk önbelleği anahtarı hiç değişmez.
+
+Bir dosyanın katmanı `[match]` bölümünden gelir: koşul yoksa varsayılanlar katmanı, herhangi bir koşul varsa donanım katmanıdır. `ANYPS5_PROFILE_USER`, kendi `[match]` bölümü tuttuğunda hepsinin üstünde uygulanan bir kullanıcı katmanı dosyası daha adlandırır. Her grup ve her değişken için en yüksek katman kazanır, aynı dosyada doğrudan ayar bir stratejiyi yener ve aynı katmandaki dosyalar ad sırasına göre alınır, sonraki kazanır. Ortamda ayarlanan bir değişken her zaman kazanır; bu yüzden ortam değişkenleri en üst katman olarak kalır. Bir `APS5_AB` çalıştırmasının A aşaması bu çözülmüş yapılandırmadır: listelenen bir çalışma zamanı anahtarı ortam veya bir profil onu ayarladığında etkindir ve `[ab]` başlatma satırı bir profilin ayarladıklarını adlandırır. A/B çalıştırmalarını makineler arasında karşılaştırmak için `ANYPS5_PROFILES` ayarlanmamış bırakın; paylaşılan bir `ANYPS5_PROFILE_USER` donanım katmanının ayarladığını temizlemez, bu yüzden profiller açıkken çalıştırmaların profil raporlarını da karşılaştırın. Bir grup bir bütün olarak çözülür: doğrudan veya stratejiyle ayarlanan bir seçeneğin değişkeni, alt katmanların diğer seçenekler için ayarladığı değişkenleri kaldırır ve profil raporu kaldırılan her birini `dropped` olarak listeler. Ortamda ayarlanan bir grup değişkeni de grubu aynı şekilde belirler, bu yüzden diğer seçeneklerin profil değerleri de düşürülür; `draw_inputs` için iki değişkeninden herhangi birinin ortamda ayarlanması onu belirler ve ikisi de ayarlıysa kopyalanan kazanır.
+
+Profiller bir kez, Vulkan aygıtı seçildiğinde ve bu değişkenler ilk okunmadan önce çözülür ve sonuç standart hataya profil raporu olarak yazdırılır: yetenekler, her dosya ile katmanı ve uygulanıp uygulanmadığı (veya başarısız olan ilk koşul), her grubun seçeneği ile onu seçen dosya ve reddedilen seçenek ile nedeni, ayrıca her değişken ile değeri ve nereden geldiği. Daha sonra bir Vulkan aygıtı başka bir GPU kullandığında (örneğin pencere sunum yapabilen bir GPU gerektirdiğinde), profiller onun için yeniden çözülür: aynı ayarları seçerlerse başlatma devam eder, aksi halde her iki GPU'yu adlandıran bir hatayla durur çünkü zaten okunan değerler değişemez; tek GPU tutmak için `ANYPS5_GPU` ayarlayın. Profiller ana bilgisayar raporundan sonra ve GPU gereksinimleri denetlendikten sonra uygulanır; böylece eksik bir gereksinim kendi adıyla bildirilir ve ana bilgisayar raporu yine yazdırılır. Okunamayan veya ayrıştırılamayan bir dosya, dosyayı ve satırı adlandıran bir hatayla başlatmayı durdurur. AnyPS5 ile hiçbir profil gönderilmez.
 
 ### HDR çıkışı
 

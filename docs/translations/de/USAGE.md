@@ -557,7 +557,28 @@ Ein Spiel, das einen Ton sowohl auf einem Haupt-Port als auch auf einem Controll
 
 ### Systemschriften
 
-Apps, die die Systemschriftsätze der Konsole öffnen (`sceFontOpenFontSet`), brauchen Schriftdateien in einem Verzeichnis `anyps5-fonts/` neben der ausgegebenen Programmdatei; setze `ANYPS5_SYSTEM_FONTS`, um ein anderes Verzeichnis zu verwenden. Von der Konsole gedumpte Dateien werden unter ihren eigenen Namen verwendet (`SST-Roman.otf`, `SST-Bold.otf`, `SSTJpPro-Regular.otf`, ...). Ohne sie werden, sofern vorhanden, diese frei lizenzierten Ersatzschriften verwendet: `NotoSans-{Light,Regular,Medium,Bold}.ttf` und `NotoSans-{LightItalic,Italic,MediumItalic,BoldItalic}.ttf` (Lateinisch und Vietnamesisch), `NotoSansMono-{Light,Regular,Medium,Bold}.ttf` (Schreibmaschine), `NotoSansThai-{Light,Regular,Medium,Bold}.ttf` (Thai), `NotoSansArabic-{Light,Regular,Medium,Bold}.ttf` (Arabisch) und `NotoSansCJK-{Light,Regular,Medium,Bold}.ttc` (Japanisch, Chinesisch und Koreanisch). Ein Satz, der mehrere Schriftsysteme abdeckt, öffnet für die Zeichen, die seiner Hauptdatei fehlen, auch die Dateien seiner anderen Schriftsysteme (`SSTThai-*.otf`, `SSTArabic-*.otf`, `SSTJpPro-*.otf`, `DFHEI5-SONY.ttf`, `SCEPS4Yoongd-*.otf` oder deren Ersatz); fehlt eine davon, bleiben diese Zeichen ohne Glyphe. Ohne beides scheitert das Öffnen eines Systemschriftsatzes (das Log zeigt `sceFontOpenFontSet` mit `file=(none)`), und was dann passiert, hängt von der App ab: Manche zeigen in diesen Schriften keinen Text, andere enden beim Start, weil sie per Assertion prüfen, dass das Öffnen gelungen ist. Die Ersatzschriften stammen aus dem [Noto-Projekt](https://github.com/notofonts/notofonts.github.io) unter der SIL Open Font License (die Noto-Sans-Dateien liegen in `fonts/NotoSans/full/ttf`, die arabischen in `fonts/NotoSansArabic/full/ttf`); kopiere die oben genannten Dateien nach `anyps5-fonts/`. Wo das Noto-Paket einer Linux-Distribution installiert ist, lässt es sich auch ohne Kopieren verwenden: Richte `ANYPS5_SYSTEM_FONTS` auf das Verzeichnis, das `NotoSans-Regular.ttf` enthält (zum Beispiel `/usr/share/fonts/noto` aus `noto-fonts` von Arch Linux). Dieses Verzeichnis enthält nur die Dateien eines Pakets, und `ANYPS5_SYSTEM_FONTS` nennt ein einziges Verzeichnis: Arch installiert die `NotoSansCJK-*.ttc`-Dateien aus `noto-fonts-cjk` in `/usr/share/fonts/noto-cjk`, sodass die japanischen, chinesischen und koreanischen Sätze dort keine Datei haben. Um sie abzudecken, verlinke oder kopiere die Dateien beider Pakete in ein Verzeichnis und richte `ANYPS5_SYSTEM_FONTS` darauf.
+Lass `ANYPS5_SYSTEM_FONTS` ungesetzt, um die Suche nach Systemschriften zu aktivieren. Für jede Schrift in einem Systemschriftsatz prüft AnyPS5 zuerst `anyps5-fonts/` neben der ausgegebenen Programmdatei. Es bevorzugt die Konsolendatei unter ihrem Originalnamen (etwa `SST-Roman.otf`, `SST-Bold.otf` oder `SSTJpPro-Regular.otf`), dann die passende Noto-Datei.
+
+Ist keine der beiden Dateien vorhanden, prüft AnyPS5 bestimmte Systemschriften wie Arial unter Windows und macOS. Um auf diesen Plattformen Noto zu verwenden, lege die Dateien in `anyps5-fonts/` oder in das über `ANYPS5_SYSTEM_FONTS` angegebene Verzeichnis. Unter Linux durchsucht AnyPS5 außerdem Standard-Paketverzeichnisse nach Noto-Dateien, wenn die Variable nicht gesetzt ist.
+
+Wird `ANYPS5_SYSTEM_FONTS` gesetzt, beschränkt sich die Suche auf dieses Verzeichnis. Es ersetzt `anyps5-fonts/` und schaltet die Suche nach installierten Schriften ab. AnyPS5 durchsucht keine Unterverzeichnisse.
+
+Unter Arch Linux lässt ein auf `/usr/share/fonts/noto` aus `noto-fonts` gerichtetes `ANYPS5_SYSTEM_FONTS` japanische, chinesische und koreanische Schriften weg. Das Paket `noto-fonts-cjk` legt sie in `/usr/share/fonts/noto-cjk` ab. Lass die Variable ungesetzt, damit beide Verzeichnisse durchsucht werden. Für ein eigenes Verzeichnis verlinke oder kopiere die benötigten Dateien aus beiden Paketen hinein.
+
+Das [Noto-Projekt](https://github.com/notofonts/notofonts.github.io) verteilt diese Ersatzschriften unter der SIL Open Font License. Die lateinischen Dateien liegen in `fonts/NotoSans/full/ttf` und die arabischen in `fonts/NotoSansArabic/full/ttf`.
+
+| Schrift oder Stil | Ersatzdateien |
+| --- | --- |
+| Lateinisch und Vietnamesisch | `NotoSans-{Light,Regular,Medium,Bold}.ttf` |
+| Kursiv | `NotoSans-{LightItalic,Italic,MediumItalic,BoldItalic}.ttf` |
+| Schreibmaschine | `NotoSansMono-{Light,Regular,Medium,Bold}.ttf` |
+| Thai | `NotoSansThai-{Light,Regular,Medium,Bold}.ttf` |
+| Arabisch | `NotoSansArabic-{Light,Regular,Medium,Bold}.ttf` |
+| Japanisch, Chinesisch und Koreanisch | `NotoSansCJK-{Light,Regular,Medium,Bold}.ttc` |
+
+Meldet `sceFontOpenFontSet` `[libSceFont] no file for system font set`, fehlt die Hauptschrift. Manche Apps stoppen beim Start. Prüfe Verzeichnis und Schriftstärke. Ein eigenes Verzeichnis mit nur `NotoSansCJK-Regular.ttc` kann zum Beispiel eine Anfrage nach `NotoSansCJK-Light.ttc` nicht bedienen.
+
+Öffnet sich der Satz, aber einzelne Zeichen fehlen, prüfe die übrigen Schriften im Satz. Jede benötigt gegebenenfalls eine eigene Datei wie `SSTThai-*.otf`, `SSTArabic-*.otf`, `SSTJpPro-*.otf`, `DFHEI5-SONY.ttf` oder `SCEPS4Yoongd-*.otf` oder deren Ersatz.
 
 ### DNS-Überschreibungen des Hosts
 
@@ -568,6 +589,8 @@ ANYPS5_DNS_OVERRIDE=api.example.test=192.0.2.10,cdn.example.test=192.0.2.11 ./ap
 ```
 
 Ein Eintrag, dessen Adresse keine punktgetrennte IPv4-Adresse mit vier dezimalen Teilen von 0 bis 255 ist oder der keinen Hostnamen hat, wird ignoriert und einmal im Konsolenlog gemeldet. Die Variable wird bei der ersten Abfrage gelesen.
+
+Spiele, die Text über das GNM-Schrift-Backend (`sceFontSelectGraphicsGnm`) zeichnen, brauchen `libSceFontGs.sprx` von deiner eigenen Konsole in einem Verzeichnis `anyps5-modules/` neben der ausgegebenen Programmdatei; setze `ANYPS5_SYSTEM_MODULES`, um ein anderes Verzeichnis zu verwenden. AnyPS5 liefert sie nicht mit: Das Backend lädt die in diesem Modul kompilierten Schrift-Shader hoch. Entschlüssle das Modul auf deiner Konsole zu einer einfachen ELF-Datei (eine verschlüsselte SELF wird abgelehnt) und kopiere sie unter dem Namen `libSceFontGs.sprx` dorthin; der unterstützte Build ist der aus PS4-Firmware 10.71. Ohne sie stoppt das Erstellen des Schrift-Grafikdienstes das Spiel mit einem Fehler, der die benötigte Datei nennt.
 
 ### Konsolensprache
 
@@ -651,7 +674,9 @@ Setze `ANYPS5_MUTE_ON_FOCUS_LOSS=1`, um das Audio stummzuschalten, solange das A
 
 Die Tasten funktionieren, solange das Anzeigefenster den Fokus hat. Nicht an einem echten Audiogerät oder an einer Konsole gemessen.
 
-Setze `ANYPS5_AUDIO_IN_MUTE_ON_FOCUS_LOSS=1`, um dem Guest stille Mikrofon-Samples zu liefern, solange das Anzeigefenster keinen Fokus hat. AudioIn verwirft bei einem Fokuswechsel die SDL-Samples in der Warteschlange. Ein Standard-Port, der sich von einem gescheiterten oder aufgeschobenen Öffnen erholt hat, beginnt nach der Rückkehr des Fokus einen neuen Aufnahmestream. `0` oder nicht gesetzt lässt die Mikrofoneingabe unverändert; ein ungültiger Wert beendet die App mit einem Fehler, der die Variable nennt.
+Setze `ANYPS5_AUDIO_IN_MUTE_ON_FOCUS_LOSS=1`, um dem Guest stille Mikrofon-Samples zu liefern, solange das Anzeigefenster keinen Fokus hat. `sceAudioInGetSilentState` meldet die Stummschaltung währenddessen. AudioIn verwirft bei einem Fokuswechsel die SDL-Samples in der Warteschlange. Ein Standard-Port, der sich von einem gescheiterten oder aufgeschobenen Öffnen erholt hat, beginnt nach der Rückkehr des Fokus einen neuen Aufnahmestream. `0` oder nicht gesetzt lässt die Mikrofoneingabe unverändert; ein ungültiger Wert beendet die App mit einem Fehler, der die Variable nennt.
+
+Die Stummschalttaste eines DualSense schaltet das Mikrofon des Controllers stumm und schaltet dessen orangefarbene Leuchte ein; ein zweiter Druck macht beides rückgängig. Solange der Controller von Spieler 1 stummgeschaltet ist, erhält der Titel ebenfalls stille Mikrofon-Samples, unabhängig davon, von welchem Host-Mikrofon er aufnimmt, und `sceAudioInGetSilentState` meldet die Stummschaltung. Nach jedem Verbinden ist das Mikrofon eines Controllers zunächst nicht stummgeschaltet. Wird ein stummgeschalteter Controller getrennt, bleibt das Mikrofon stumm, bis wieder ein Controller verbunden wird. Der Ton, den der Titel abspielt, ist nicht betroffen. Eine `SDLButton:misc1`-Zeile in [der Eingabebelegung](INPUT_MAPPING.md) ersetzt dieses Verhalten: `SDLButton:misc1 = None` schaltet die Stummschalttaste aus.
 
 ### GPU-Auswahl
 
@@ -682,7 +707,7 @@ Der Bericht hat feste Abschnitte in fester Reihenfolge, sodass zwei Läufe auf e
 
 Der Bericht enthält keine Benutzernamen, Hostnamen, Seriennummern oder MAC-Adressen. Jedes Wort, das wie ein Pfad aussieht (beginnt mit `/` oder `~`, enthält einen Backslash oder beginnt mit einem Laufwerksbuchstaben), wird als `<path>` ausgegeben, URLs als `<url>`, MAC-Adressen als `<redacted>`, und Kontoname, Hostname und Name des Home-Verzeichnisses werden überall ersetzt, wo sie als ganzes Wort vorkommen. Prüfe den Text trotzdem vor dem Posten, da die Werte der aufgeführten Variablen so ausgegeben werden, wie sie gesetzt sind.
 
-Wenn der gewählten GPU eine Erweiterung oder ein Feature fehlt, das die App braucht (`VK_KHR_8bit_storage`, `VK_KHR_buffer_device_address`, `VK_KHR_shader_float_controls`, `storageBuffer8BitAccess`, `bufferDeviceAddress`, `shaderInt64`, `shaderSignedZeroInfNanPreserveFloat32`, `vertexPipelineStoresAndAtomics`, `fragmentStoresAndAtomics`, `samplerAnisotropy`, `textureCompressionBC`, `independentBlend` und `VK_KHR_swapchain` für ein Fenster), scheitert der Start mit einer Meldung, die die GPU, ihren Treiber und ihre Vulkan-Version nennt, jedes fehlende Element auflistet und auf die anderen Vulkan-Geräte verweist, die `ANYPS5_GPU` wählen kann. Mit `ANYPS5_HOST_REPORT=1` wird der Bericht zuerst ausgegeben, sodass auch ein gescheiterter Start ihn hat.
+Wenn der gewählten GPU eine Erweiterung oder ein Feature fehlt, das die App braucht (`VK_KHR_buffer_device_address`, `VK_KHR_shader_float_controls`, `bufferDeviceAddress`, `shaderInt64`, `shaderSignedZeroInfNanPreserveFloat32`, `vertexPipelineStoresAndAtomics`, `fragmentStoresAndAtomics`, `samplerAnisotropy`, `textureCompressionBC`, `independentBlend` und `VK_KHR_swapchain` für ein Fenster), scheitert der Start mit einer Meldung, die die GPU, ihren Treiber und ihre Vulkan-Version nennt, jedes fehlende Element auflistet und auf die anderen Vulkan-Geräte verweist, die `ANYPS5_GPU` wählen kann. Mit `ANYPS5_HOST_REPORT=1` wird der Bericht zuerst ausgegeben, sodass auch ein gescheiterter Start ihn hat.
 
 ### Profile
 
