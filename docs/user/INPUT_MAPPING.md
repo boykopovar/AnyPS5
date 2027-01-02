@@ -314,7 +314,7 @@ If you reload the same tab with unsaved edits, the input mapper offers to restor
 
 Open **Input settings** under **Configuration** to edit `MouseSensitivity`, `ToggleActions` and other settings. Leave a setting blank to inherit its value. The configurator validates settings and controller assignments and includes them in the preview, clipboard and downloaded file. On import, it reports the line number of each invalid or duplicate entry.
 
-Numeric fields accept the digits and decimal separator of the selected interface language. For example, with French selected, enter `1,5` for `MouseSensitivity` and the mapper exports `MouseSensitivity = 1.5`. In an INI file, use digits `0` through `9` and a decimal point; a decimal comma is an error.
+Numeric fields accept the digits of the selected interface language, and fields that take decimals also accept its decimal separator. For example, with French selected, enter `1,5` for `MouseSensitivity` and the mapper exports `MouseSensitivity = 1.5`. In an INI file, use digits `0` through `9` and a decimal point; a decimal comma is an error.
 
 From the repository root, with Node.js 22 or later:
 
