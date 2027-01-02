@@ -655,12 +655,9 @@ static void CheckWideCaseTranslation() {
 }
 
 static void CheckWideNumPutVtableObject() {
-    for (std::uintptr_t& slot : _ZTVSt7num_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE_nid_postfix) {
-        Require(slot == 0);
-        slot = 0x1111;
-        Require(slot == 0x1111);
-        slot = 0;
-    }
+    const auto& slots = _ZTVSt7num_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE_nid_postfix;
+    Require(slots[0] == 0 && slots[1] == 0);
+    for (std::size_t slot = 2; slot < std::size(slots); ++slot) Require(slots[slot] != 0);
 }
 
 struct TestStreambuf {

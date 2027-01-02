@@ -1,0 +1,12 @@
+if(BUILD_TESTING)
+    add_test_executable(guest_wide_num_put_table_tests ${LIBS_INCLUDE_DIR}/tests/GuestWideNumPutTable.cpp)
+    target_include_directories(guest_wide_num_put_table_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_wide_num_put_table_tests PRIVATE libc)
+    configure_windows_unwind(guest_wide_num_put_table_tests)
+    add_test(NAME guest_wide_num_put_table COMMAND guest_wide_num_put_table_tests)
+    set_tests_properties(guest_wide_num_put_table PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_wide_num_put_table PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+endif()
