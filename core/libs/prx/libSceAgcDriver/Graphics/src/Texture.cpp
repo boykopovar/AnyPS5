@@ -3317,25 +3317,16 @@ bool StorageTexture::refresh(std::uint32_t firstLayer, std::uint32_t lastLayer, 
     std::uint32_t aliasShift = 0;
     auto alias = scoped || !borrows ? std::shared_ptr<StorageTexture>{} : pendingAlias(&aliasShift, true);
     if (alias != nullptr && !(ProvedClearKeys(descriptor, guestBytes, keyProof) == DccKeys::Uncompressed && HostImportFor(context, descriptor.baseAddress, static_cast<std::size_t>(guestBytes)) != nullptr)) alias = nullptr;
-    if (alias != nullptr && alias->guestBytes > guestBytes && guestBytes % trackedLayerBytes != 0 && alias->layerPending[trackedLayers - 1]) {
-        const auto last = trackedLayers - 1;
-        if (!layerPending[last]) static_cast<void>(FlushPending(layerBegin(last), static_cast<std::size_t>(trackedLayerBytes), nullptr, "storage refresh", PublishScope::None));
-        if (alias->layerPending[last]) alias = nullptr;
-    }
-    if (alias != nullptr && blockUnits && alias->blockUnits && alias->guestBytes < guestBytes) {
-        auto edge = alias->trackedLayers;
-        while (edge > 0 && !unitInside(*alias, edge - 1)) --edge;
-        const auto pendingPastEdge = [&] {
-            for (auto unit = edge; unit < alias->trackedLayers; ++unit) {
-                if (alias->layerPending[unit]) return true;
-            }
-            return false;
-        };
+    if (alias != nullptr && blockUnits && alias->blockUnits && alias->guestBytes != guestBytes) {
+        const auto& taller = alias->guestBytes > guestBytes ? *alias : *this;
+        const auto& shorter = alias->guestBytes > guestBytes ? *this : *alias;
+        auto edge = shorter.trackedLayers;
+        while (edge > 0 && !taller.unitInside(shorter, edge - 1)) --edge;
         if (edge == 0) {
             alias = nullptr;
-        } else if (pendingPastEdge()) {
-            static_cast<void>(FlushPending(alias->layerBegin(edge), static_cast<std::size_t>(alias->guestBytes - static_cast<std::uint64_t>(edge) * trackedLayerBytes), nullptr, "storage refresh", PublishScope::None));
-            if (pendingPastEdge()) alias = nullptr;
+        } else if (alias->layerPending.AnyIn(edge, shorter.trackedLayers - edge)) {
+            if (!layerPending.AnyIn(edge, shorter.trackedLayers - edge)) static_cast<void>(FlushPending(shorter.layerBegin(edge), static_cast<std::size_t>(shorter.guestBytes - static_cast<std::uint64_t>(edge) * trackedLayerBytes), nullptr, "storage refresh", PublishScope::None));
+            if (alias->layerPending.AnyIn(edge, shorter.trackedLayers - edge)) alias = nullptr;
         }
     }
     if (alias != nullptr) {
@@ -9973,14 +9964,15 @@ void StorageTexture::forgetBorrowed(std::uint32_t first, std::uint32_t count) {
 bool StorageTexture::unitInside(const StorageTexture& source, std::uint32_t unit) const {
     const auto begin = static_cast<std::uint64_t>(unit) * trackedLayerBytes;
     const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> run{{{begin, begin + layerBytes(unit)}}};
-    for (const auto& window : sliceWindows(run)) {
+    const auto windows = sliceWindows(run);
+    for (const auto& window : windows) {
         if (window.level >= source.mips.size()) return false;
         const auto& mip = source.mips[window.level];
         for (const auto& region : window.regions) {
             if (static_cast<std::uint64_t>(region.imageOffset.x) + region.imageExtent.width > mip.width || static_cast<std::uint64_t>(region.imageOffset.y) + region.imageExtent.height > mip.height) return false;
         }
     }
-    return true;
+    return !windows.empty();
 }
 
 std::uint64_t StorageTexture::borrowUnits(StorageTexture& source, const std::vector<bool>& units, std::uint32_t shift) {
