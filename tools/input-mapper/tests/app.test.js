@@ -275,6 +275,51 @@ for (const outcome of ['valid', 'invalid', 'failed']) {
     });
 }
 
+test('repeated activation keys cannot reopen capture after a binding', async t => {
+    const app = await setup(t, 'capture-repeat', draftStorage());
+    await app.importFile('first.ini', 'Screenshot = KEY:Q\n');
+    const search = app.get('search');
+    search.value = 'Screenshot';
+    search.dispatchEvent(new Event('input'));
+    const action = app.get('mappings').querySelector('[data-action="Screenshot"]');
+    const capture = action.querySelectorAll('button').find(button => button.textContent === 'Capture');
+    for (const [code, key, value] of [['Enter', 'Enter', 'Return'], ['NumpadEnter', 'Enter', 'Keypad Enter'], ['Space', ' ', 'Space']]) {
+        const press = repeat => Object.assign(new Event('keydown', {cancelable: true}), {code, key, repeat});
+        capture.click();
+        window.dispatchEvent(press(false));
+        assert.equal(app.get('capture-dialog').open, false);
+        assert.equal(app.get('preview').value, `Screenshot = KEY:${value}\n`);
+        assert.ok(document.activeElement === capture);
+        assert.equal(capture.dispatchEvent(press(true)), false, code);
+        assert.equal(capture.dispatchEvent(press(false)), true, code);
+    }
+});
+
+for (const [code, key, value] of [['KeyA', 'a', 'A'], ['Backspace', 'Backspace', 'Backspace']]) {
+    test(`a captured key cannot repeat into search after filtering out its row (${code})`, async t => {
+        const app = await setup(t, 'capture-search-' + code, draftStorage());
+        await app.importFile('first.ini', 'Screenshot = KEY:V\n');
+        const search = app.get('search');
+        changeValue(search, 'KEY:V', 'input');
+        const action = app.get('mappings').querySelector('[data-action="Screenshot"]');
+        const capture = action.querySelectorAll('button').find(button => button.textContent === 'Capture');
+        const press = repeat => Object.assign(new Event('keydown', {cancelable: true}), {code, key, repeat});
+        capture.click();
+        window.dispatchEvent(press(false));
+        assert.equal(app.get('preview').value, `Screenshot = KEY:${value}\n`);
+        assert.equal(action.hidden, true);
+        assert.ok(document.activeElement === search);
+        assert.equal(search.dispatchEvent(press(true)), false);
+        assert.equal(search.dispatchEvent(Object.assign(press(true), {code: 'KeyZ', key: 'z'})), true);
+        search.dispatchEvent(new Event('blur'));
+        search.focus();
+        assert.equal(search.dispatchEvent(press(true)), false);
+        if (code === 'Backspace') window.dispatchEvent(Object.assign(new Event('keyup'), {code, key}));
+        else assert.equal(window.dispatchEvent(press(false)), true);
+        assert.equal(search.dispatchEvent(press(true)), true);
+    });
+}
+
 for (const outcome of ['replace', 'cancel', 'discard', 'invalid']) {
     test('capture during a delayed import: ' + outcome, async t => {
         const storage = draftStorage();
