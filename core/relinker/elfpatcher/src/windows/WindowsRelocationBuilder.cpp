@@ -3,6 +3,7 @@
 #include <io/BufferUtils.hpp>
 #include <algorithm>
 #include <bit>
+#include <bitset>
 #include <limits>
 #include <map>
 #include <string>
@@ -109,20 +110,24 @@ PeRelocations WindowsRelocationBuilder::Apply(WindowsLoadImage& image, const Dom
 
 std::vector<std::uint8_t> WindowsRelocationBuilder::BuildBaseRelocations(const std::vector<std::uint32_t>& targets) const {
     std::map<std::uint32_t, std::vector<std::uint16_t>> pages;
-    for (const auto target : targets) {
-        auto& entries = pages[target & ~0xfffu];
-        const auto entry = static_cast<std::uint16_t>(0xa000u | (target & 0xfffu));
-        if (std::find(entries.begin(), entries.end(), entry) == entries.end())
-            entries.push_back(entry);
-    }
+    for (const auto target : targets)
+        pages[target & ~0xfffu].push_back(static_cast<std::uint16_t>(target & 0xfffu));
     std::vector<std::uint8_t> result;
-    for (const auto& [page, entries] : pages) {
+    result.reserve(pages.size() * 12);
+    for (const auto& [page, offsets] : pages) {
+        const auto start = result.size();
         Io::AppendU32(result, page);
-        Io::AppendU32(result, CheckedRva(8 + (entries.size() + entries.size() % 2) * 2));
-        for (const auto entry : entries)
-            Io::AppendU16(result, entry);
-        if (entries.size() % 2 != 0)
+        Io::AppendU32(result, 0);
+        std::bitset<4096> seen;
+        for (const auto offset : offsets) {
+            if (seen[offset])
+                continue;
+            seen[offset] = true;
+            Io::AppendU16(result, static_cast<std::uint16_t>(0xa000u | offset));
+        }
+        if (result.size() % 4 != 0)
             Io::AppendU16(result, 0);
+        Io::WriteU32(result, start + 4, CheckedRva(result.size() - start));
     }
     return result;
 }

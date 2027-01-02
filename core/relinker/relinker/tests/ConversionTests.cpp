@@ -456,6 +456,10 @@ void baseRelocations() {
     const auto spanning = builder.BuildBaseRelocations({0x10ffc, 0x10fff});
     require(spanning.size() == 12 && Io::ReadU32(spanning, 0) == 0x10000, "A page-spanning base relocation was not placed in its first page");
     require(Io::ReadU16(spanning, 8) == 0xaffc && Io::ReadU16(spanning, 10) == 0xafff, "Wrong page-spanning base relocation entries");
+    const auto mixed = builder.BuildBaseRelocations({0x11fff, 0x10fff, 0x10001, 0x11fff, 0x10fff, 0x10000});
+    require(mixed.size() == 28 && Io::ReadU32(mixed, 0) == 0x10000 && Io::ReadU32(mixed, 4) == 16, "Wrong first relocation block");
+    require(Io::ReadU16(mixed, 8) == 0xafff && Io::ReadU16(mixed, 10) == 0xa001 && Io::ReadU16(mixed, 12) == 0xa000 && Io::ReadU16(mixed, 14) == 0, "Wrong relocation order or padding");
+    require(Io::ReadU32(mixed, 16) == 0x11000 && Io::ReadU32(mixed, 20) == 12 && Io::ReadU16(mixed, 24) == 0xafff && Io::ReadU16(mixed, 26) == 0, "Wrong second relocation block");
 }
 
 std::size_t fileOffset(const std::vector<std::uint8_t>& pe, std::uint32_t address) {
