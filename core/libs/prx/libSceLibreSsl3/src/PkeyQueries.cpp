@@ -90,7 +90,7 @@ int APS5_VABI EVP_PKEY_size_nid_postfix(const LibreSsl3EvpPkey* key) {
             if (!ec.group) return 0;
             if (!GuestEcGroupReadable(static_cast<const EcGroup*>(ec.group), true))
                 NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
-            return ECDSA_size_nid_postfix(reinterpret_cast<const EcKey*>(&ec));
+            return ECDSA_size_nid_disambig1_nid_postfix(reinterpret_cast<const EcKey*>(&ec));
         }
         return 0;
     }

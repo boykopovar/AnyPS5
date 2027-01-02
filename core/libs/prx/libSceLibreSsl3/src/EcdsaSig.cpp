@@ -228,7 +228,7 @@ int APS5_VABI ECDSA_SIG_set0_nid_postfix(LibreSsl3EcdsaSig* signature, Bignum* r
 
 LibreSsl3EcdsaSig* APS5_VABI ECDSA_do_sign_nid_postfix(const unsigned char* digest, int digestLength, EcKey* key) {
     if (!key) throw std::invalid_argument(std::string(__func__) + ": null key");
-    if (ECDSA_size_nid_postfix(key) <= 0) return nullptr;
+    if (ECDSA_size_nid_disambig1_nid_postfix(key) <= 0) return nullptr;
     HostNumber r;
     HostNumber s;
     if (!EcdsaSignNumbers_nid_no_patch(digest, digestLength, key, &r.value, &s.value, "ECDSA_sign")) return nullptr;
