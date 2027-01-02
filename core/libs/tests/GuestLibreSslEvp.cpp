@@ -790,5 +790,54 @@ int main() {
     unsigned int identityDigestSize = 0;
     Require(EVP_DigestFinal_ex_nid_postfix(&identityContext, identityDigest, &identityDigestSize) == 1 && identityDigestSize == 4);
     Require(EVP_MD_CTX_cleanup_nid_postfix(&identityContext) == 1);
+    HmacContext preservedKey{};
+    std::memset(&preservedKey, 0x5a, sizeof(preservedKey));
+    HMAC_CTX_init_nid_postfix(&preservedKey);
+    Require(Field<std::uint32_t>(&preservedKey, 152) == 0x5a5a5a5a);
+    Require(reinterpret_cast<const unsigned char*>(&preservedKey)[156] == 0x5a);
+
+    static HmacContext* expectedHmac = nullptr;
+    static int hmacCopyCalls = 0;
+    static int hmacCleanupCalls = 0;
+    EvpMd hmacIdentityMd{};
+    hmacIdentityMd.type = 22335;
+    hmacIdentityMd.mdSize = 4;
+    hmacIdentityMd.blockSize = 64;
+    hmacIdentityMd.contextSize = 8;
+    hmacIdentityMd.init = [](EvpMdContext* ctx) APS5_VABI -> int {
+        Require(ctx == &expectedHmac->innerContext || ctx == &expectedHmac->outerContext || ctx == &expectedHmac->mdContext);
+        if (ctx->mdData) std::memset(ctx->mdData, 0, 8);
+        return 1;
+    };
+    hmacIdentityMd.update = [](EvpMdContext* ctx, const void*, std::size_t) APS5_VABI -> int {
+        Require(ctx == &expectedHmac->innerContext || ctx == &expectedHmac->outerContext || ctx == &expectedHmac->mdContext);
+        return 1;
+    };
+    hmacIdentityMd.finalize = [](EvpMdContext* ctx, unsigned char* digest) APS5_VABI -> int {
+        Require(ctx == &expectedHmac->mdContext);
+        std::memset(digest, 0x77, 4);
+        return 1;
+    };
+    hmacIdentityMd.copy = [](EvpMdContext* to, const EvpMdContext* from) APS5_VABI -> int {
+        Require(to == &expectedHmac->mdContext);
+        Require(from == &expectedHmac->innerContext || from == &expectedHmac->outerContext);
+        ++hmacCopyCalls;
+        return 1;
+    };
+    hmacIdentityMd.cleanup = [](EvpMdContext* ctx) APS5_VABI -> int {
+        Require(ctx == &expectedHmac->innerContext || ctx == &expectedHmac->outerContext || ctx == &expectedHmac->mdContext);
+        ++hmacCleanupCalls;
+        return 1;
+    };
+    HmacContext hmacIdentity{};
+    expectedHmac = &hmacIdentity;
+    HMAC_CTX_init_nid_postfix(&hmacIdentity);
+    Require(HMAC_Init_ex_nid_postfix(&hmacIdentity, "k", 1, &hmacIdentityMd, nullptr) == 1);
+    Require(HMAC_Update_nid_postfix(&hmacIdentity, abc.data(), abc.size()) == 1);
+    unsigned char hmacIdentityMac[4]{};
+    unsigned int hmacIdentityMacSize = 0;
+    Require(HMAC_Final_nid_postfix(&hmacIdentity, hmacIdentityMac, &hmacIdentityMacSize) == 1 && hmacIdentityMacSize == 4);
+    HMAC_CTX_cleanup_nid_postfix(&hmacIdentity);
+    Require(hmacCopyCalls == 2 && hmacCleanupCalls >= 3);
     return 0;
 }
