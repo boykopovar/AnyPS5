@@ -1,7 +1,7 @@
 # libScePad
 
 ## change only the commands the trigger mask selects are checked
-- [scePadSetTriggerEffect](../../../core/libs/prx/libScePad/Export.cpp) (libScePad) - only the commands the trigger mask selects are checked: a selected command with a mode above 6 or a parameter out of range returns `INVALID_ARG` and changes neither trigger, an unselected one is ignored whatever it holds, and a mask of 0 or with a bit above 0x2 returns `INVALID_ARG`. Quake (PPSA01880) and Quake II (PPSA09477) pass mask 0x2 with the left command uninitialised. The ranges are read from the disassembly of the 13.60 module and Sony's Windows libScePad 1.9, not measured on a console. The 13.60 module also rejects modes above 3 for PS5 titles with an SDK below 4.00, which is not done here
+- [scePadSetTriggerEffect](../../../core/libs/prx/libScePad/Export.cpp) (libScePad) - only the commands the trigger mask selects are checked: a selected command with a mode above 6 or a parameter out of range returns `INVALID_ARG` and changes neither trigger, an unselected one is ignored whatever it holds, and a mask of 0 or with a bit above 0x2 returns `INVALID_ARG`. Quake (PPSA01880) and Quake II (PPSA09477) pass mask 0x2 with the left command uninitialised. The ranges are read from the disassembly of the 13.60 module and Sony's Windows libScePad 1.9, not measured on a console. Modes above 3 are also rejected for PS5 titles with an SDK below 4.00, as the 13.60 module does
 
 ## add Functional
 

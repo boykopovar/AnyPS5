@@ -50,27 +50,19 @@ namespace EmulatedCompare {
 inline constexpr std::uint32_t ConvertedSampleUnsupported = 1u << 27u;
 inline constexpr std::uint32_t ConvertedSampleRequiresSingleLevel = 1u << 28u;
 inline constexpr std::uint32_t NativeOffsetUnsupported = 1u << 29u;
-inline constexpr std::uint32_t Unsupported = 1u << 31u;
 inline constexpr std::uint32_t RequiresSingleLevel = 1u << 30u;
+inline constexpr std::uint32_t Unsupported = 1u << 31u;
 inline constexpr std::uint32_t Enabled = 1u << 0u;
-inline constexpr std::uint32_t FunctionShift = 1u;
+[[nodiscard]] inline constexpr bool IsConstantColorCompare(RdnaImageDimension dimension, std::uint32_t state) {
+    return dimension != RdnaImageDimension::Dim3D && (state & Enabled) != 0u;
+}
 inline constexpr std::uint32_t Linear = 1u << 4u;
 inline constexpr std::uint32_t ClampXShift = 5u;
 inline constexpr std::uint32_t ClampYShift = 7u;
-inline constexpr std::uint32_t ReferenceShift = 9u;
-inline constexpr std::uint32_t SingleLevel = 1u << 11u;
-inline constexpr std::uint32_t BorderWhite = 1u << 12u;
 inline constexpr std::uint32_t AddressWrap = 0u;
 inline constexpr std::uint32_t AddressEdge = 1u;
-inline constexpr std::uint32_t AddressBorder = 2u;
-inline constexpr std::uint32_t ReferenceFloat = 0u;
-inline constexpr std::uint32_t ReferenceUnorm = 1u;
-inline constexpr std::uint32_t ReferenceSnorm = 2u;
-inline constexpr std::uint32_t ReferenceZero = 3u;
-[[nodiscard]] inline std::uint32_t Function(std::uint32_t state) { return (state >> FunctionShift) & 0x7u; }
 [[nodiscard]] inline std::uint32_t AddressX(std::uint32_t state) { return (state >> ClampXShift) & 0x3u; }
 [[nodiscard]] inline std::uint32_t AddressY(std::uint32_t state) { return (state >> ClampYShift) & 0x3u; }
-[[nodiscard]] inline std::uint32_t Reference(std::uint32_t state) { return (state >> ReferenceShift) & 0x3u; }
 }
 
 namespace VolumeFilter {
@@ -91,6 +83,7 @@ inline constexpr std::uint32_t ClampXShift = 0u;
 inline constexpr std::uint32_t ClampYShift = 3u;
 inline constexpr std::uint32_t ClampZShift = 6u;
 inline constexpr std::uint32_t BorderShift = 9u;
+inline constexpr std::uint32_t BorderOnesShift = 9u;
 inline constexpr std::uint32_t BorderTransparentBlack = 0u;
 inline constexpr std::uint32_t BorderOpaqueBlack = 1u;
 inline constexpr std::uint32_t BorderOpaqueWhite = 2u;
@@ -161,6 +154,7 @@ struct ImageResource {
     std::uint32_t table = NoTable;
     TableOperation tableOperation = TableOperation::Supported;
     bool nestedTable = false;
+    bool laneTable = false;
     bool targetMerge = false;
     ImageOverwrite overwrite;
 

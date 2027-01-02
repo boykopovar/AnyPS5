@@ -636,6 +636,26 @@ void pageTwoComposeTests() {
     const auto empty = AgcDriver::ComposeOverlayDetails({});
     require(empty.below == std::vector<std::string>{"FPS: 0.0  FRAME: 0.0 MS"}, "page 2 of an empty sample shows " + std::to_string(empty.below.size()) + " lines, the last '" + empty.below.back() + "'");
 
+    AgcDriver::OverlayDetailSample pipelines;
+    pipelines.pipelinesCompiling = 120;
+    pipelines.pipelinesPerSecond = 60;
+    const auto exact = AgcDriver::ComposeOverlayDetails(pipelines);
+    require(exact.below.size() == 2 && exact.below.back() == "PIPELINES: COMPILING 120  NEW/S 60  LEFT 2.0 S", "a pipeline estimate that fills the row must stay on one line");
+    pipelines.pipelinesCompiling = 1234;
+    pipelines.pipelinesPerSecond = 100;
+    const auto wrapped = AgcDriver::ComposeOverlayDetails(pipelines);
+    require(wrapped.below.size() == 3 && wrapped.below[1] == "PIPELINES: COMPILING 1234  NEW/S 100" && wrapped.below[2] == "           LEFT 12.3 S", "a long pipeline row must keep the full time estimate and unit together");
+    requireDrawable(wrapped, "a wrapped pipeline estimate");
+    pipelines.pipelinesPerSecond = 0;
+    const auto idle = AgcDriver::ComposeOverlayDetails(pipelines);
+    require(idle.below.size() == 2 && idle.below.back() == "PIPELINES: COMPILING 1234  NEW/S 0", "a zero rate must leave out the estimate and its continuation row");
+
+    AgcDriver::OverlayDetailSample title;
+    title.title = "Example Title";
+    title.presentMode = "FIFO_LATEST_READY";
+    const auto pair = AgcDriver::ComposeOverlayDetails(title);
+    require(pair.below.size() == 3 && pair.below[1] == "TITLE: EXAMPLE TITLE" && pair.below[2] == "PRESENT: FIFO_LATEST_READY", "a continued pair without a shared label must start at the first column");
+
     auto partial = fullDetailSample();
     partial.flipsPerSecond.reset();
     partial.commit.reset();
@@ -682,6 +702,15 @@ void pageTwoLayoutTests() {
             for (std::size_t line = 0; line < content.below.size(); ++line) requireLineDrawn(layout, text, content.below[line], OverlayMetrics::Padding + static_cast<std::int32_t>(line) * OverlayMetrics::LinePitch);
         }
     }
+    auto sample = fullDetailSample();
+    sample.pipelinesCompiling = 1234;
+    sample.pipelinesPerSecond = 100;
+    const auto wrapped = AgcDriver::ComposeOverlayDetails(sample);
+    const auto small = AgcDriver::LayOutOverlay(wrapped, {640, 360}, OverlayCorner::TopLeft);
+    require(wrapped.below.size() == content.below.size() + 1 && small.bounds.y + small.bounds.height <= 360, "a continued pipeline estimate must keep the full panel inside 640x360");
+    const auto pixels = coverage(small, static_cast<std::uint32_t>(AgcDriver::OverlayColor::Text));
+    for (std::size_t line = 0; line < wrapped.below.size(); ++line) requireLineDrawn(small, pixels, wrapped.below[line], OverlayMetrics::Padding + static_cast<std::int32_t>(line) * OverlayMetrics::LinePitch);
+
     auto stretched = content;
     while (stretched.below.size() < 60) stretched.below.push_back("PIPELINES: COMPILING 3  NEW/S 12  LEFT 0.25 S");
     require(AgcDriver::OverlayScale({3840, 2160}, stretched) == 3, "a 60-line page 2 at 3840x2160 is not shrunk to scale 3");

@@ -1,3 +1,4 @@
+#include "tests/AppArchiveFixture.hpp"
 #include "FontFixture.hpp"
 #include "GuardedBuffer.hpp"
 #include "prx/libSceFreeType/include/Api.hpp"
@@ -18,7 +19,9 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
-#include <random>
+#ifdef _WIN32
+#include <process.h>
+#endif
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -253,19 +256,37 @@ static void CheckStreamSeeks(GuestLibrary& library, FT_Library native, const std
     }
 }
 
-int main() {
-    const auto root = std::filesystem::temp_directory_path() / ("anyps5-freetype-open-face-" + std::to_string(std::random_device{}()));
-    Require(std::filesystem::create_directory(root));
+int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
+    const auto previous = std::filesystem::current_path();
+#ifdef _WIN32
+    if (argc == 1) {
+        const auto executable = std::filesystem::absolute(argv[0]);
+        const auto directory = AppArchiveFixture::EnterFreshRoot("GuestFreeTypeOpenFace");
+        const wchar_t* arguments[] = {L"GuestFreeTypeOpenFace", L"--archive", nullptr};
+        const auto status = _wspawnv(_P_WAIT, executable.c_str(), arguments);
+        std::filesystem::current_path(previous);
+        std::filesystem::remove_all(directory);
+        return status == 0 ? 0 : 1;
+    }
+    if (argc != 2 || std::strcmp(argv[1], "--archive") != 0) return 2;
+    const auto root = previous / "fixture";
+    if (!std::filesystem::create_directory(root)) return 2;
     std::filesystem::create_directory(root / "app0");
+    std::filesystem::current_path(root);
+#else
+    const auto root = AppArchiveFixture::EnterFreshRoot("GuestFreeTypeOpenFace");
+#endif
     const std::vector<unsigned char> font = FontFixture::BuildFont(3, {});
     {
         std::ofstream file(root / "app0" / "open.ttf", std::ios::binary);
         file.write(reinterpret_cast<const char*>(font.data()), static_cast<std::streamsize>(font.size()));
         Require(static_cast<bool>(file));
     }
-    const auto previous = std::filesystem::current_path();
-    std::filesystem::current_path(root);
 
+    AppArchiveFixture::WriteArchive(root / "app0.zar", {
+        {"fonts/packed.ttf", {font.begin(), font.end()}},
+        {"open.ttf", {'x'}},
+    });
     GuestLibrary library{};
     FT_Library native = nullptr;
     Require(FT_Init_FreeType(&library.host) == 0 && FT_Init_FreeType(&native) == 0);
@@ -326,6 +347,16 @@ int main() {
     SameFace(face, expected);
     Require(FT_Done_Face_nid_postfix(face) == 0 && FT_Done_Face(expected) == 0);
 
+    char packed[] = "/app0/fonts/packed.ttf";
+    GuestOpenArgs byArchive{FT_OPEN_PATHNAME, nullptr, 0, packed, nullptr, nullptr, 0, nullptr};
+    Require(FT_Open_Face(native, &nativePath, 0, &expected) == 0);
+    Require(FT_Open_Face_nid_postfix(&library, &byArchive, 0, &face) == 0 && face);
+    SameFace(face, expected);
+    Require(FT_Done_Face_nid_postfix(face) == 0);
+    Require(FT_New_Face_nid_postfix(&library, packed, 0, &face) == 0 && face);
+    SameFace(face, expected);
+    Require(FT_Done_Face_nid_postfix(face) == 0 && FT_Done_Face(expected) == 0);
+
     char missing[] = "/app0/missing.ttf";
     GuestOpenArgs byMissingPath{FT_OPEN_PATHNAME, nullptr, 0, missing, nullptr, nullptr, 0, nullptr};
     face = reinterpret_cast<GuestFaceRec*>(1);
@@ -378,6 +409,8 @@ int main() {
     CheckUnsupportedOpen(library, font);
     CheckStreamSeeks(library, native, font);
     Require(FT_Done_FreeType(library.host) == 0 && FT_Done_FreeType(native) == 0);
+#ifndef _WIN32
     std::filesystem::current_path(previous);
     std::filesystem::remove_all(root);
+#endif
 }

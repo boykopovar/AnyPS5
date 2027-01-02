@@ -1,4 +1,6 @@
+#include "GuardedBuffer.hpp"
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/exceptions/Unwind.hpp"
 
 #include <array>
@@ -43,6 +45,8 @@ public:
 
     const void* Cie() const { return bytes.data(); }
     const void* Fde() const { return bytes.data() + fde; }
+    std::size_t FdeOffset() const { return fde; }
+    std::size_t Size() const { return used; }
 
 private:
     void Append(std::initializer_list<unsigned char> values) {
@@ -86,6 +90,74 @@ void TestLookup() {
         faulted = true;
     }
     Require(faulted);
+}
+
+void RequireFault(const void* fde, std::source_location location = std::source_location::current()) {
+    bool faulted = false;
+    try {
+        __register_frame_nid_postfix(fde);
+    } catch (const GuestFaultError&) {
+        faulted = true;
+    }
+    Require(faulted, location);
+}
+
+void TestRecordBounds() {
+    static std::array<unsigned char, CodeSize> code{};
+    const auto start = reinterpret_cast<std::uintptr_t>(code.data());
+    const FrameSection section(code.data(), CodeSize);
+    const std::size_t size = section.Size();
+    const std::size_t fde = section.FdeOffset();
+    const std::size_t fdeSize = size - fde;
+
+    GuardedBuffer whole;
+    auto* const records = whole.At(size);
+    std::memcpy(records, section.Cie(), size);
+    __register_frame_nid_postfix(records + fde);
+    Require(FunctionAt(code.data()) == start);
+    __deregister_frame_nid_postfix(records + fde);
+    Require(FunctionAt(code.data()) == 0);
+
+    auto* const augmentationSize = records + fde + 24;
+    *augmentationSize = 0x7f;
+    __register_frame_nid_postfix(records + fde);
+    Require(FunctionAt(code.data()) == 0);
+    __register_frame_nid_postfix(section.Fde());
+    Require(FunctionAt(code.data()) == start);
+    __deregister_frame_nid_postfix(section.Fde());
+    Require(FunctionAt(code.data()) == 0);
+
+    GuardedBuffer cut;
+    auto* const partial = cut.At(size - 8);
+    std::memcpy(partial, section.Cie(), size - 8);
+    RequireFault(partial + fde);
+
+    GuardedBuffer alone;
+    std::memcpy(alone.Front(), section.Fde(), fdeSize);
+    RequireFault(alone.Front());
+
+    GuardedBuffer end;
+    std::memset(end.At(4), 0, 4);
+    __register_frame_nid_postfix(end.At(4));
+    RequireFault(end.At(2));
+    Require(FunctionAt(code.data()) == 0);
+}
+
+void TestIndirect() {
+    static std::array<unsigned char, CodeSize> code{};
+    const auto start = reinterpret_cast<std::uintptr_t>(code.data());
+    auto slot = start;
+    const FrameSection section(&slot, CodeSize);
+    alignas(8) std::array<unsigned char, 96> records{};
+    std::memcpy(records.data(), section.Cie(), section.Size());
+    records[16] = 0x80;
+    auto* const fde = records.data() + section.FdeOffset();
+    __register_frame_nid_postfix(fde);
+    Require(FunctionAt(code.data()) == start);
+    __deregister_frame_nid_postfix(fde);
+    const std::uintptr_t unreadable = 0x10;
+    std::memcpy(fde + 8, &unreadable, sizeof(unreadable));
+    RequireFault(fde);
 }
 
 void TestStep() {
@@ -153,6 +225,8 @@ void TestThrow() {
 
 int main() {
     TestLookup();
+    TestRecordBounds();
+    TestIndirect();
     TestStep();
     TestThreads();
 #ifdef __linux__

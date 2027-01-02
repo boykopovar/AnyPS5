@@ -25,12 +25,15 @@
  * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
+#include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libSceNKWebKit/include/CursorExports.hpp"
 #include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 #include "prx/libSceNKWebKit/src/WebCoreLayoutUnit.hpp"
 
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <new>
@@ -77,10 +80,41 @@ constexpr unsigned ImageHotSpotSlot = 22;
 
 struct GuestImageHeader {
     const void* vtable;
-    std::atomic<std::uint32_t> refCount;
+    std::uint32_t refCount;
 };
 static_assert(offsetof(GuestImageHeader, refCount) == 8, "guest Image m_refCount sits right after the vtable pointer");
-static_assert(sizeof(std::atomic<std::uint32_t>) == sizeof(std::uint32_t) && std::atomic<std::uint32_t>::is_always_lock_free);
+static_assert(std::atomic_ref<std::uint32_t>::is_always_lock_free);
+
+struct ErrnoGuard {
+    int savedErrno = errno;
+    ~ErrnoGuard() noexcept { errno = savedErrno; }
+};
+
+template<typename T>
+T ReadGuest(const T* source, const char* caller) {
+    T value{};
+    const ErrnoGuard saved;
+    if (!GuestCopyIn_nid_no_patch(&value, source, sizeof(value)))
+        GuestFault_nid_no_patch(caller);
+    return value;
+}
+
+template<typename T>
+void WriteGuest(T* destination, const T& value, const char* caller) {
+    const ErrnoGuard saved;
+    if (!GuestCopyOut_nid_no_patch(destination, &value, sizeof(value)))
+        GuestFault_nid_no_patch(caller);
+}
+
+void AdjustRefCount(std::uint32_t* refCountPtr, bool increment, const char* caller) {
+    const ErrnoGuard saved;
+    const GuestArena::HostWrite guard(refCountPtr, sizeof(*refCountPtr));
+    if (!guard.Open() || !GuestWritable_nid_no_patch(refCountPtr, sizeof(*refCountPtr)))
+        GuestFault_nid_no_patch(caller);
+    std::atomic_ref<std::uint32_t> refCount(*refCountPtr);
+    if (increment) refCount.fetch_add(1, std::memory_order_relaxed);
+    else refCount.fetch_sub(1, std::memory_order_relaxed);
+}
 
 using ImageSizeFunction = WebCore::FloatSize (APS5_VABI*)(const void* self, ImageOrientation orientation);
 using ImageSizeFunction613 = ImageSize613 (APS5_VABI*)(const void* self, ImageOrientation orientation);
@@ -96,14 +130,14 @@ bool ImageIsOf613() {
 }
 
 const void* const* GuestImageVtable(const void* image, const char* caller) {
-    const void* const* vtable = *reinterpret_cast<void* const* const*>(image);
+    const void* const* vtable = ReadGuest(reinterpret_cast<const void* const* const*>(image), caller);
     if (!vtable) throw std::invalid_argument(std::string(caller) + ": image vtable is null");
     return vtable;
 }
 
 WebCore::FloatSize GuestImageSize(const void* image, const char* caller) {
     const void* const* vtable = GuestImageVtable(image, caller);
-    const void* entry = vtable[ImageIsOf610() ? ImageSizeSlot610 : ImageSizeSlot];
+    const void* entry = ReadGuest(&vtable[ImageIsOf610() ? ImageSizeSlot610 : ImageSizeSlot], caller);
     if (!entry) throw std::invalid_argument(std::string(caller) + ": image size slot is null");
     if (!ImageIsOf613()) return reinterpret_cast<ImageSizeFunction>(const_cast<void*>(entry))(image, ImageOrientation{0});
     const ImageSize613 size = reinterpret_cast<ImageSizeFunction613>(const_cast<void*>(entry))(image, ImageOrientation{0});
@@ -112,7 +146,7 @@ WebCore::FloatSize GuestImageSize(const void* image, const char* caller) {
 
 OptionalIntPoint GuestImageHotSpot(const void* image, const char* caller) {
     const void* const* vtable = GuestImageVtable(image, caller);
-    const void* entry = vtable[ImageIsOf610() ? ImageHotSpotSlot610 : ImageHotSpotSlot];
+    const void* entry = ReadGuest(&vtable[ImageIsOf610() ? ImageHotSpotSlot610 : ImageHotSpotSlot], caller);
     if (!entry) throw std::invalid_argument(std::string(caller) + ": image hot spot slot is null");
     if (!ImageIsOf610()) return reinterpret_cast<ImageHotSpotFunction>(const_cast<void*>(entry))(image);
     OptionalIntPoint610 hotSpot;
@@ -140,16 +174,18 @@ void ConstructCursor(Cursor* self, void* image, const WebCore::IntPoint* hotSpot
     if (!self) throw std::invalid_argument(std::string(caller) + ": null this");
     if (!image) throw std::invalid_argument(std::string(caller) + ": null image");
     if (!hotSpot) throw std::invalid_argument(std::string(caller) + ": null hot spot");
-    std::atomic<std::uint32_t>& refCount = static_cast<GuestImageHeader*>(image)->refCount;
-    refCount.fetch_add(1, std::memory_order_relaxed);
+    const WebCore::IntPoint specifiedHotSpot = ReadGuest(hotSpot, caller);
+    std::uint32_t* const refCount = &static_cast<GuestImageHeader*>(image)->refCount;
+    AdjustRefCount(refCount, true, caller);
     WebCore::IntPoint determined;
     try {
-        determined = DetermineHotSpot(image, *hotSpot, caller);
+        determined = DetermineHotSpot(image, specifiedHotSpot, caller);
+        const Cursor cursor{CursorType::Custom, image, determined, nullptr};
+        WriteGuest(self, cursor, caller);
     } catch (...) {
-        refCount.fetch_sub(1, std::memory_order_relaxed);
+        AdjustRefCount(refCount, false, caller);
         throw;
     }
-    new (self) Cursor{CursorType::Custom, image, determined, nullptr};
 }
 
 }

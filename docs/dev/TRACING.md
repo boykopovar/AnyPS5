@@ -112,6 +112,7 @@ flip completes, so a draw during the interval can appear on another log line.
 | `APS5_TRACE_IMAGE_TABLE` | Image-table resource materialization and descriptor selection. |
 | `APS5_TRACE_INDIRECT_DRAWS` | Indirect draw packets that pass the draw precheck. |
 | `APS5_TRACE_LABEL` | A matching `RELEASE_MEM` when recorded, and nearby `RELEASE_MEM`, `WRITE_DATA`, `COPY_DATA`, `DMA_DATA` and `WAIT_REG_MEM` packets when executed. Set the value to the guest address in hexadecimal. |
+| `APS5_TRACE_MEMTYPE` | Every 10 s on Windows, `[memtype]`: per PS5 direct-memory type, the allocated bytes and how many of them the CPU wrote, the GPU wrote, both wrote, the CPU wrote after the GPU had written the same page, the CPU may have written without proof (`cpu unproven`), and only the GPU wrote (`gpu only`), since start (physical bytes, so an alias counts once), and the written bytes outside direct memory. |
 | `APS5_TRACE_LATE_LABELS` | GPU label writes observed after their waiting submission was handled. |
 | `APS5_TRACE_QUERY` | Every sixteenth guest-memory page query, including cost and caller address. |
 | `APS5_TRACE_RESOURCE_KEY_MISSES` | Resource-content key changes that cause draw or dispatch resource-cache misses. |
@@ -136,7 +137,7 @@ python tools/symbolize_samples.py later.collapsed.txt --libs path/to/runtime --s
 Take both snapshots from the same process because these checks cannot establish that the snapshots came from one run.
 Add `--out window.stacks.txt` to write the symbolized stack counts for that interval. This needs collapsed-stack
 input. Keep the output path separate from both sample snapshots and the runtime modules. An interval with no
-new stacks produces no output file and can report `--out needs a collapsed-stack file` even with valid input.
+new stacks writes an empty file, which replaces an older file at that path.
 Omit `--out` to inspect the sample count for that interval.
 
 ## Performance captures
@@ -343,9 +344,10 @@ analysis succeeded. The app's exit is a separate field.
 
 **Open folder** takes one run directory. **Compare folder** selects the second run.
 **Refresh** rescans installed tools. Double-click a row in **Additional Diagnostics** to see its
-details. The Evidence and Raw JSON views show up to 250000 characters. Sanitization masks common
-path, token, identity and environment patterns. Free text and unknown fields may still contain
-personal data. Keep original logs and captures private.
+details. The Evidence and Raw JSON views show up to 250,000 characters. For longer results, a
+notice above the preview gives the full character count. This limit does not affect copying or
+exporting. Sanitization masks common path, token, identity and environment patterns. Free text and
+unknown fields may still contain personal data. Keep original logs and captures private.
 
 ### Built-in investigation guide
 
@@ -362,6 +364,12 @@ python tools/diagnostics.py guide performance --budget-ms 16.667 --compact
 ```
 
 Read `suggested_topics` as investigation leads. A crash workflow can also cover an abort.
+
+On Linux x86-64, C++ termination through the guest runtime prints the thread name and a
+best-effort stack to stderr before aborting. An address such as `app.elf+0x…` identifies
+a file offset in the relinked executable. The frame chain can end early when frame
+pointers are omitted; the separate stack candidates are code addresses, not confirmed
+call frames.
 For example, the missing-function report has a recorded stop and a missing call. Use
 `inspect_finding` for the highest-ranked finding or choose a step from
 `workflows["missing-function"].steps` to inspect recorded calls. Steps are argument arrays.
@@ -466,8 +474,9 @@ python tools/diagnostics.py compare before after --json
 
 Inspect waits and GPU activity over the same interval before attributing a delay to a scope.
 Use the same scene and machine for both captures. Check the recorded configuration and loss
-before interpreting deltas. For a speed claim, include the [required evidence](../../CONTRIBUTING.md)
-from `tools/trace_digest.py` on main and the change.
+before interpreting deltas. For a speed claim, include the [required evidence](../../CONTRIBUTING.md#branches-and-pull-requests):
+the `aps5-summary.jsonl` lines of `main` and of the change, both traces and the output of
+`tools/trace_digest.py` for each.
 
 ### Compare report collections
 

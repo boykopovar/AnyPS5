@@ -6,6 +6,7 @@
 #include "SpirvBackend/SpirvMemory/SpirvBufferAccess.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "RdnaDecoder/DiagnosticSink.hpp"
+#include <spirv/unified1/GLSL.std.450.h>
 #include <spirv/unified1/spirv.hpp>
 #include <spirv/unified1/GLSL.std.450.h>
 #include <algorithm>
@@ -19,6 +20,7 @@
 #include <optional>
 #include <stdexcept>
 #include <unordered_set>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -259,7 +261,11 @@ std::uint32_t GuestAddressBase(SpirvValueEmitContext& ctx, const IrValue& inst, 
     if (handle == nullptr || handle->Opcode() != IrOpcode::GetAddressResource || handle->ArgumentCount() != 2u) {
         ctx.Fail(inst, "has no address base pair");
     }
-    const auto base = DeviceAddressFromWords(state, ctx.Arg(*handle, 0), ctx.Arg(*handle, 1));
+    auto baseLow = ctx.Arg(*handle, 0);
+    if (mem.kind == ResourceKind::ScalarAddress) {
+        baseLow = Binary(state, spv::OpBitwiseAnd, TypeU32(state), baseLow, ConstantU32(state, ~3u));
+    }
+    const auto base = DeviceAddressFromWords(state, baseLow, ctx.Arg(*handle, 1));
     return AddBdaAddress(ctx, inst, base, Unary(state, spv::OpUConvert, TypeScalarU64(state), low), false);
 }
 
@@ -346,9 +352,84 @@ std::vector<std::pair<const IrValue*, std::uint32_t>> AdjacentBdaLoads(const Spi
     return members;
 }
 
+std::vector<const IrValue*> LoopGroupBdaLoads(const SpirvEmitterState& state, const IrValue& inst, const MemoryInfo& mem, std::uint32_t components, std::size_t limit = 7u) {
+    std::vector<const IrValue*> members;
+    const IrBlock* block = inst.Parent();
+    if (block == nullptr || state.laneCount != 1u || state.bdaProbeFunction == 0 || !state.bdaStopsInvocations) return members;
+    if (FindBdaAnchor(state, inst) != nullptr) return members;
+    const auto& instructions = block->Instructions();
+    auto next = std::find(instructions.begin(), instructions.end(), &inst);
+    if (next == instructions.end()) return members;
+    for (++next; next != instructions.end() && members.size() < limit; ++next) {
+        const IrValue* other = *next;
+        if (WritesMemory(other->Opcode())) break;
+        if (other->Opcode() != inst.Opcode() || other->ArgumentCount() != inst.ArgumentCount() || state.bdaLoopGroupedLoads.contains(other)) continue;
+        const auto& otherMemory = state.program.Resources().memoryInfo.at(other->Flags<MemoryFlags>().index);
+        if (otherMemory.planningOnly || otherMemory.kind != mem.kind || otherMemory.addressIsFull != mem.addressIsFull || otherMemory.coherent != mem.coherent || RoutesApertures(state, otherMemory)) continue;
+        bool sameArguments = true;
+        for (std::size_t index = 0; index < inst.ArgumentCount() && sameArguments; ++index) {
+            const IrValue* left = inst.Argument(index);
+            const IrValue* right = other->Argument(index);
+            sameArguments = left != nullptr && right != nullptr && SameAddressValue(left->Resolve(), right->Resolve());
+        }
+        if (!sameArguments || FindBdaAnchor(state, *other) != nullptr || (components != 0u && UsedBdaDwords(*other, components) == 0u) || (components == 0u && (otherMemory.offset & 3u) != 0u)) continue;
+        members.push_back(other);
+    }
+    return members;
+}
+
 std::uint32_t LoadBda(SpirvValueEmitContext& ctx, const IrValue& inst, const MemoryInfo& mem, std::uint32_t bits) {
     auto& state = ctx.state;
     if (bits == 32u) {
+        if (const auto grouped = state.bdaLoopGroupedLoads.find(&inst); grouped != state.bdaLoopGroupedLoads.end()) {
+            const auto value = state.module.AllocateId();
+            state.module.AddFunction(spv::OpCompositeExtract, TypeU32(state), value, grouped->second.first, grouped->second.second / 4u, grouped->second.second % 4u);
+            return value;
+        }
+        if (state.sharesReadSites && (mem.offset & 3u) == 0u && mem.offset < 0x80000000u && !state.bdaGroupedLoads.contains(&inst)) {
+            auto loads = LoopGroupBdaLoads(state, inst, mem, 0u, 31u);
+            loads.insert(loads.begin(), &inst);
+            const auto offsetOf = [&](const IrValue* load) { return state.program.Resources().memoryInfo.at(load->Flags<MemoryFlags>().index).offset; };
+            std::erase_if(loads, [&](const IrValue* load) { return offsetOf(load) >= 0x80000000u; });
+            std::vector<std::uint32_t> offsets;
+            for (const auto* load : loads) offsets.push_back(offsetOf(load));
+            std::sort(offsets.begin(), offsets.end());
+            offsets.erase(std::unique(offsets.begin(), offsets.end()), offsets.end());
+            std::vector<std::uint32_t> starts;
+            for (const auto offset : offsets) if (starts.empty() || offset >= starts.back() + 16u) starts.push_back(offset);
+            if (starts.size() >= 2u && starts.size() <= 8u) {
+                std::vector<BdaLoopRead> reads(starts.size());
+                for (std::size_t window = 0; window < starts.size(); ++window) reads[window].offset = starts[window];
+                std::vector<std::pair<const IrValue*, std::uint32_t>> places;
+                for (const auto* load : loads) {
+                    const auto offset = offsetOf(load);
+                    const auto window = static_cast<std::uint32_t>(std::upper_bound(starts.begin(), starts.end(), offset) - starts.begin() - 1);
+                    const auto dword = (offset - starts[window]) / 4u;
+                    if (reads[window].inst == nullptr) reads[window].inst = load;
+                    reads[window].used |= 1u << dword;
+                    places.emplace_back(load, window * 4u + dword);
+                }
+                const auto vector = TypeU32Vector(state, 4);
+                const auto arrayType = state.module.Type(spv::OpTypeArray, vector, ConstantU32(state, static_cast<std::uint32_t>(reads.size())));
+                const auto all = EmitValueOrDefaultIfCondition(state, ActiveArgument(ctx, inst), arrayType, state.module.Constant(spv::OpConstantNull, arrayType), [&]() {
+                    const auto results = EmitBdaDwordReadLoop(ctx, GuestAddressBase(ctx, inst, mem), reads);
+                    std::vector<std::uint32_t> words{spv::OpCompositeConstruct, arrayType, 0u};
+                    for (const auto& result : results) {
+                        const auto part = state.module.AllocateId();
+                        state.module.AddFunction(spv::OpCompositeConstruct, vector, part, result[0], result[1], result[2], result[3]);
+                        words.push_back(part);
+                    }
+                    words[2] = state.module.AllocateId();
+                    state.module.AddFunction(std::span<const std::uint32_t>(words));
+                    return words[2];
+                });
+                for (const auto& [load, place] : places) state.bdaLoopGroupedLoads[load] = {all, place};
+                const auto place = state.bdaLoopGroupedLoads.at(&inst).second;
+                const auto value = state.module.AllocateId();
+                state.module.AddFunction(spv::OpCompositeExtract, TypeU32(state), value, all, place / 4u, place % 4u);
+                return value;
+            }
+        }
         if (const auto grouped = state.bdaGroupedLoads.find(&inst); grouped != state.bdaGroupedLoads.end()) {
             const auto value = state.module.AllocateId();
             state.module.AddFunction(spv::OpCompositeExtract, TypeU32(state), value, grouped->second.first, grouped->second.second);
@@ -707,6 +788,41 @@ void LoadAddress(SpirvValueEmitContext& ctx, const IrValue& inst, std::uint32_t 
 
 std::uint32_t LoadBdaWide(SpirvValueEmitContext& ctx, const IrValue& inst, const MemoryInfo& mem, std::uint32_t components) {
     auto& state = ctx.state;
+    const auto fromGroup = [&](std::uint32_t all, std::uint32_t item) {
+        std::array<std::uint32_t, 4> values{};
+        for (std::uint32_t component = 0; component < components; ++component) {
+            values[component] = state.module.AllocateId();
+            state.module.AddFunction(spv::OpCompositeExtract, TypeU32(state), values[component], all, item, component);
+        }
+        return ConstructU32Composite(state, components, values);
+    };
+    if (const auto grouped = state.bdaLoopGroupedLoads.find(&inst); grouped != state.bdaLoopGroupedLoads.end()) return fromGroup(grouped->second.first, grouped->second.second);
+    const auto used = state.sharesReadSites ? UsedBdaDwords(inst, components) : 0u;
+    if (used != 0u) {
+        const auto members = LoopGroupBdaLoads(state, inst, mem, components);
+        if (!members.empty()) {
+            std::vector<BdaLoopRead> reads{{&inst, mem.offset, used}};
+            for (const auto* member : members) reads.push_back({member, state.program.Resources().memoryInfo.at(member->Flags<MemoryFlags>().index).offset, UsedBdaDwords(*member, components)});
+            const auto vector = TypeU32Vector(state, 4);
+            const auto arrayType = state.module.Type(spv::OpTypeArray, vector, ConstantU32(state, static_cast<std::uint32_t>(reads.size())));
+            const auto all = EmitValueOrDefaultIfCondition(state, ActiveArgument(ctx, inst), arrayType, state.module.Constant(spv::OpConstantNull, arrayType), [&]() {
+                const auto results = EmitBdaDwordReadLoop(ctx, GuestAddressBase(ctx, inst, mem), reads);
+                std::vector<std::uint32_t> parts;
+                for (const auto& result : results) {
+                    const auto part = state.module.AllocateId();
+                    state.module.AddFunction(spv::OpCompositeConstruct, vector, part, result[0], result[1], result[2], result[3]);
+                    parts.push_back(part);
+                }
+                const auto gathered = state.module.AllocateId();
+                std::vector<std::uint32_t> words{spv::OpCompositeConstruct, arrayType, gathered};
+                words.insert(words.end(), parts.begin(), parts.end());
+                state.module.AddFunction(std::span<const std::uint32_t>(words));
+                return gathered;
+            });
+            for (std::uint32_t item = 1; item < reads.size(); ++item) state.bdaLoopGroupedLoads[reads[item].inst] = {all, item};
+            return fromGroup(all, 0u);
+        }
+    }
     return EmitValueOrDefaultIfCondition(state, ActiveArgument(ctx, inst), TypeU32Composite(state, components), ConstantU32CompositeZero(state, components), [&]() {
         return ConstructU32Composite(state, components, ReadBdaDwords(ctx, inst, mem, components, 0u));
     });
@@ -1586,6 +1702,26 @@ std::uint32_t EmitOrderedTurn(SpirvEmitterState& state, const OrderedTurn& turn,
     return value;
 }
 
+std::uint32_t LoadEndedWave(SpirvEmitterState& state) {
+    if (!state.endedWavesStay) return 0u;
+    const auto ended = state.module.AllocateId();
+    state.module.AddFunction(spv::OpLoad, TypeBool(state), ended, state.endedWaveVariable);
+    return ended;
+}
+
+std::uint32_t WithoutSkippedLanes(SpirvEmitterState& state, std::uint32_t predicate, std::uint32_t half, std::uint32_t ended) {
+    auto result = predicate;
+    if (state.bdaFaultMasksWrites) {
+        const auto savedHalf = state.laneHalf;
+        state.laneHalf = half;
+        const auto faulted = BdaInvocationFaulted(state);
+        state.laneHalf = savedHalf;
+        result = Binary(state, spv::OpLogicalAnd, TypeBool(state), result, Unary(state, spv::OpLogicalNot, TypeBool(state), faulted));
+    }
+    if (ended != 0u) result = Binary(state, spv::OpLogicalAnd, TypeBool(state), result, Unary(state, spv::OpLogicalNot, TypeBool(state), ended));
+    return result;
+}
+
 std::uint32_t AppendConsume(SpirvValueEmitContext& ctx, const IrValue& inst, bool append, bool ordered = false, bool swap = false) {
     auto& state = ctx.state;
     if (ctx.half == 1u) {
@@ -1616,27 +1752,9 @@ std::uint32_t AppendConsume(SpirvValueEmitContext& ctx, const IrValue& inst, boo
     if (!maskCollective) {
         ballot = ctx.Ballot(inst.Argument(1));
     } else {
-        std::uint32_t ended = 0;
-        if (state.endedWavesStay) {
-            ended = state.module.AllocateId();
-            state.module.AddFunction(spv::OpLoad, TypeBool(state), ended, state.endedWaveVariable);
-        }
-        const auto healthy = [&](std::uint32_t predicate, std::uint32_t half) {
-            auto result = predicate;
-            if (state.bdaFaultMasksWrites) {
-                const auto savedHalf = state.laneHalf;
-                state.laneHalf = half;
-                const auto faulted = BdaInvocationFaulted(state);
-                state.laneHalf = savedHalf;
-                result = Binary(state, spv::OpLogicalAnd, TypeBool(state), result, Unary(state, spv::OpLogicalNot, TypeBool(state), faulted));
-            }
-            if (state.endedWavesStay) {
-                result = Binary(state, spv::OpLogicalAnd, TypeBool(state), result, Unary(state, spv::OpLogicalNot, TypeBool(state), ended));
-            }
-            return result;
-        };
+        const auto ended = LoadEndedWave(state);
         const auto low = state.module.AllocateId();
-        EmitSubgroupBallot(state, low, healthy(ctx.Arg(inst, 1), 0u));
+        EmitSubgroupBallot(state, low, WithoutSkippedLanes(state, ctx.Arg(inst, 1), 0u, ended));
         if (ctx.otherHalf == nullptr) {
             ballot = EmitWaveBallot(state, low);
         } else {
@@ -1644,7 +1762,7 @@ std::uint32_t AppendConsume(SpirvValueEmitContext& ctx, const IrValue& inst, boo
             const auto high = state.module.AllocateId();
             const auto lowWord = state.module.AllocateId();
             const auto highWord = state.module.AllocateId();
-            state.module.AddSubgroupBallot(ballotType, high, ConstantU32(state, spv::ScopeSubgroup), healthy(ctx.otherHalf->Arg(inst, 1), 1u));
+            state.module.AddSubgroupBallot(ballotType, high, ConstantU32(state, spv::ScopeSubgroup), WithoutSkippedLanes(state, ctx.otherHalf->Arg(inst, 1), 1u, ended));
             state.module.AddFunction(spv::OpCompositeExtract, TypeU32(state), lowWord, low, 0u);
             state.module.AddFunction(spv::OpCompositeExtract, TypeU32(state), highWord, high, 0u);
             ballot = state.module.AllocateId();
@@ -1983,6 +2101,272 @@ std::uint32_t SharedFloatMinMax64(SpirvValueEmitContext& ctx, const IrValue& ins
 
 std::uint32_t ScalarU64Constant(SpirvEmitterState& state, std::uint32_t value) {
     return state.module.Constant(spv::OpConstant, TypeScalarU64(state), value, 0u);
+}
+
+struct LaneOrderedReduction {
+    spv::Op atomic;
+    spv::Op scan;
+    std::uint32_t identity;
+};
+
+std::optional<LaneOrderedReduction> AggregatedLdsReduction(IrOpcode opcode) {
+    switch (opcode) {
+    case IrOpcode::SharedAtomicIAdd32: return LaneOrderedReduction{spv::OpAtomicIAdd, spv::OpGroupNonUniformIAdd, 0u};
+    case IrOpcode::SharedAtomicISub32: return LaneOrderedReduction{spv::OpAtomicISub, spv::OpGroupNonUniformIAdd, 0u};
+    case IrOpcode::SharedAtomicSMin32: return LaneOrderedReduction{spv::OpAtomicSMin, spv::OpGroupNonUniformSMin, 0x7fffffffu};
+    case IrOpcode::SharedAtomicUMin32: return LaneOrderedReduction{spv::OpAtomicUMin, spv::OpGroupNonUniformUMin, 0xffffffffu};
+    case IrOpcode::SharedAtomicSMax32: return LaneOrderedReduction{spv::OpAtomicSMax, spv::OpGroupNonUniformSMax, 0x80000000u};
+    case IrOpcode::SharedAtomicUMax32: return LaneOrderedReduction{spv::OpAtomicUMax, spv::OpGroupNonUniformUMax, 0u};
+    case IrOpcode::SharedAtomicAnd32: return LaneOrderedReduction{spv::OpAtomicAnd, spv::OpGroupNonUniformBitwiseAnd, 0xffffffffu};
+    case IrOpcode::SharedAtomicOr32: return LaneOrderedReduction{spv::OpAtomicOr, spv::OpGroupNonUniformBitwiseOr, 0u};
+    case IrOpcode::SharedAtomicXor32: return LaneOrderedReduction{spv::OpAtomicXor, spv::OpGroupNonUniformBitwiseXor, 0u};
+    default: return std::nullopt;
+    }
+}
+
+std::uint32_t CombineReduction(SpirvEmitterState& state, spv::Op scan, std::uint32_t left, std::uint32_t right) {
+    const auto u32 = TypeU32(state);
+    const auto pick = [&](spv::Op compare) { return Select(state, u32, Binary(state, compare, TypeBool(state), left, right), left, right); };
+    switch (scan) {
+    case spv::OpGroupNonUniformIAdd: return Binary(state, spv::OpIAdd, u32, left, right);
+    case spv::OpGroupNonUniformSMin: return pick(spv::OpSLessThan);
+    case spv::OpGroupNonUniformUMin: return pick(spv::OpULessThan);
+    case spv::OpGroupNonUniformSMax: return pick(spv::OpSGreaterThan);
+    case spv::OpGroupNonUniformUMax: return pick(spv::OpUGreaterThan);
+    case spv::OpGroupNonUniformBitwiseAnd: return Binary(state, spv::OpBitwiseAnd, u32, left, right);
+    case spv::OpGroupNonUniformBitwiseOr: return Binary(state, spv::OpBitwiseOr, u32, left, right);
+    case spv::OpGroupNonUniformBitwiseXor: return Binary(state, spv::OpBitwiseXor, u32, left, right);
+    default: FailEmit("lane-ordered LDS atomic has no reduction");
+    }
+}
+
+std::uint32_t SubgroupReduction(SpirvEmitterState& state, spv::Op scan, spv::GroupOperation operation, std::uint32_t value) {
+    const auto result = state.module.AllocateId();
+    state.module.AddFunction(scan, TypeU32(state), result, ConstantU32(state, spv::ScopeSubgroup), static_cast<std::uint32_t>(operation), value);
+    return result;
+}
+
+std::uint32_t BallotWord(SpirvEmitterState& state, std::uint32_t ballot, std::uint32_t component) {
+    const auto word = state.module.AllocateId();
+    state.module.AddFunction(spv::OpCompositeExtract, TypeU32(state), word, ballot, component);
+    return word;
+}
+
+std::uint32_t BallotAny(SpirvEmitterState& state, std::uint32_t ballot) {
+    std::uint32_t bits = ConstantU32(state, 0u);
+    for (std::uint32_t component = 0; component < 4u; ++component) bits = Binary(state, spv::OpBitwiseOr, TypeU32(state), bits, BallotWord(state, ballot, component));
+    return Binary(state, spv::OpINotEqual, TypeBool(state), bits, ConstantU32(state, 0u));
+}
+
+std::uint32_t HostBallot(SpirvEmitterState& state, std::uint32_t predicate) {
+    const auto ballot = state.module.AllocateId();
+    EmitHostSubgroupBallot(state, ballot, predicate);
+    return ballot;
+}
+
+std::uint32_t WaveBallotOf(SpirvEmitterState& state, std::uint32_t predicate) {
+    const auto ballot = state.module.AllocateId();
+    EmitSubgroupBallot(state, ballot, predicate);
+    return EmitWaveBallot(state, ballot);
+}
+
+std::uint32_t FindLowestBit(SpirvEmitterState& state, std::uint32_t word) {
+    const auto lowest = state.module.AllocateId();
+    state.module.AddFunction(spv::OpExtInst, TypeU32(state), lowest, GlslStd450(state), GLSLstd450FindILsb, word);
+    return lowest;
+}
+
+std::uint32_t HostLane(SpirvEmitterState& state) {
+    if (state.subgroupLocalInvocationIdVariable == 0u) FailEmit("lane-ordered LDS atomics need SubgroupLocalInvocationId");
+    const auto lane = state.module.AllocateId();
+    state.module.AddFunction(spv::OpLoad, TypeU32(state), lane, state.subgroupLocalInvocationIdVariable);
+    return lane;
+}
+
+std::uint32_t HostShuffle(SpirvEmitterState& state, std::uint32_t type, std::uint32_t value, std::uint32_t lane) {
+    const auto result = state.module.AllocateId();
+    state.module.AddFunction(spv::OpGroupNonUniformShuffle, type, result, ConstantU32(state, spv::ScopeSubgroup), value, lane);
+    return result;
+}
+
+std::uint32_t ExclusiveScanByShuffle(SpirvEmitterState& state, spv::Op scan, std::uint32_t identity, std::uint32_t key, std::uint32_t lane) {
+    const auto u32 = TypeU32(state);
+    const auto boolean = TypeBool(state);
+    auto inclusive = key;
+    for (std::uint32_t distance = 1; distance < state.hostSubgroupSize; distance <<= 1u) {
+        const auto reaches = Binary(state, spv::OpUGreaterThanEqual, boolean, lane, ConstantU32(state, distance));
+        const auto source = Select(state, u32, reaches, Binary(state, spv::OpISub, u32, lane, ConstantU32(state, distance)), lane);
+        inclusive = Select(state, u32, reaches, CombineReduction(state, scan, HostShuffle(state, u32, inclusive, source), inclusive), inclusive);
+    }
+    const auto first = Binary(state, spv::OpIEqual, boolean, lane, ConstantU32(state, 0u));
+    const auto previous = Select(state, u32, first, lane, Binary(state, spv::OpISub, u32, lane, ConstantU32(state, 1u)));
+    return Select(state, u32, first, identity, HostShuffle(state, u32, inclusive, previous));
+}
+
+struct LaneOrderedValues {
+    std::array<std::uint32_t, 2> pending{};
+    std::array<std::uint32_t, 2> results{};
+};
+
+template<typename TRound, typename TRemaining>
+LaneOrderedValues EmitLaneOrderedLoop(SpirvEmitterState& state, std::uint32_t halves, std::uint32_t type, std::uint32_t zero, const std::array<std::uint32_t, 2>& participating, TRound&& round, TRemaining&& remaining) {
+    const auto entry = state.currentLabel;
+    const auto header = state.module.AllocateId();
+    const auto body = state.module.AllocateId();
+    const auto cont = state.module.AllocateId();
+    const auto merge = state.module.AllocateId();
+    LaneOrderedValues current;
+    LaneOrderedValues next;
+    for (std::uint32_t half = 0; half < halves; ++half) {
+        current.pending[half] = state.module.AllocateId();
+        current.results[half] = state.module.AllocateId();
+        next.pending[half] = state.module.AllocateId();
+        next.results[half] = state.module.AllocateId();
+    }
+    state.module.AddFunction(spv::OpBranch, header);
+    EmitLabel(state, header);
+    for (std::uint32_t half = 0; half < halves; ++half) {
+        state.module.AddFunction(spv::OpPhi, TypeBool(state), current.pending[half], participating[half], entry, next.pending[half], cont);
+        state.module.AddFunction(spv::OpPhi, type, current.results[half], zero, entry, next.results[half], cont);
+    }
+    state.module.AddFunction(spv::OpLoopMerge, merge, cont, spv::LoopControlMaskNone);
+    state.module.AddFunction(spv::OpBranch, body);
+    EmitLabel(state, body);
+    const LaneOrderedValues served = round(current);
+    for (std::uint32_t half = 0; half < halves; ++half) {
+        state.module.AddFunction(spv::OpCopyObject, TypeBool(state), next.pending[half], served.pending[half]);
+        state.module.AddFunction(spv::OpCopyObject, type, next.results[half], served.results[half]);
+    }
+    state.module.AddFunction(spv::OpBranchConditional, remaining(next), cont, merge);
+    EmitLabel(state, cont);
+    state.module.AddFunction(spv::OpBranch, header);
+    EmitLabel(state, merge);
+    return next;
+}
+
+std::uint32_t AggregatedLdsAtomic(SpirvValueEmitContext& ctx, const IrValue& inst, const LaneOrderedReduction& reduction) {
+    auto& state = ctx.state;
+    const auto& mem = SharedMemory(ctx, inst);
+    const auto u32 = TypeU32(state);
+    const auto boolean = TypeBool(state);
+    const std::uint32_t halves = state.laneCount;
+    const auto resource = PrepareMemoryResourceAccess(state, mem);
+    RequireAlignedAtomic(ctx, resource);
+    std::array<std::uint32_t, 2> index{};
+    std::array<std::uint32_t, 2> value{};
+    std::array<std::uint32_t, 2> participating{};
+    const auto ended = LoadEndedWave(state);
+    for (std::uint32_t half = 0; half < halves; ++half) {
+        auto& lane = half == ctx.half ? ctx : *ctx.otherHalf;
+        index[half] = EmitMemoryElementIndex(state, resource, DwordIndex(lane, inst, mem));
+        value[half] = lane.Arg(inst, inst.ArgumentCount() - 2u);
+        participating[half] = AndCondition(state, WithoutSkippedLanes(state, ActiveArgument(lane, inst), half, ended), EmitMemoryElementInBounds(state, resource, index[half]));
+    }
+    state.module.EmitCapability(spv::CapabilityGroupNonUniformArithmetic);
+    const auto identity = ConstantU32(state, reduction.identity);
+    const auto hostLane = HostLane(state);
+    const auto served = EmitLaneOrderedLoop(state, halves, u32, ConstantU32(state, 0u), participating, [&](const LaneOrderedValues& current) {
+        const auto low = BallotWord(state, HostBallot(state, current.pending[0]), 0u);
+        std::uint32_t leader = 0;
+        std::uint32_t leaderHigh = ConstantBool(state, false);
+        if (halves == 2u) {
+            const auto high = BallotWord(state, HostBallot(state, current.pending[1]), 0u);
+            leaderHigh = Binary(state, spv::OpIEqual, boolean, low, ConstantU32(state, 0u));
+            leader = Select(state, u32, leaderHigh, FindLowestBit(state, high), FindLowestBit(state, low));
+        } else {
+            leader = state.module.AllocateId();
+            state.module.AddFunction(spv::OpGroupNonUniformBallotFindLSB, u32, leader, ConstantU32(state, spv::ScopeSubgroup), HostBallot(state, current.pending[0]));
+        }
+        leader = Binary(state, spv::OpBitwiseAnd, u32, leader, ConstantU32(state, state.hostSubgroupSize - 1u));
+        std::uint32_t address = HostShuffle(state, u32, index[0], leader);
+        if (halves == 2u) address = Select(state, u32, leaderHigh, HostShuffle(state, u32, index[1], leader), address);
+        std::array<std::uint32_t, 2> match{};
+        std::array<std::uint32_t, 2> exclusive{};
+        std::array<std::uint32_t, 2> total{};
+        for (std::uint32_t half = 0; half < halves; ++half) {
+            match[half] = AndCondition(state, current.pending[half], Binary(state, spv::OpIEqual, boolean, index[half], address));
+            const auto key = Select(state, u32, match[half], value[half], identity);
+            exclusive[half] = reduction.scan == spv::OpGroupNonUniformIAdd ? SubgroupReduction(state, reduction.scan, spv::GroupOperationExclusiveScan, key) : ExclusiveScanByShuffle(state, reduction.scan, identity, key, hostLane);
+            total[half] = SubgroupReduction(state, reduction.scan, spv::GroupOperationReduce, key);
+        }
+        const auto sum = halves == 2u ? CombineReduction(state, reduction.scan, total[0], total[1]) : total[0];
+        const auto leaderPending = halves == 2u ? Select(state, boolean, leaderHigh, current.pending[1], current.pending[0]) : current.pending[0];
+        const auto leads = AndCondition(state, leaderPending, Binary(state, spv::OpIEqual, boolean, hostLane, leader));
+        const auto own = EmitValueIfElse(state, leads, u32, [&] {
+            const auto update = [&] {
+                const auto old = state.module.AllocateId();
+                state.module.AddFunction(reduction.atomic, u32, old, EmitMemoryElementPointer(state, resource, address), ConstantU32(state, spv::ScopeWorkgroup), ConstantU32(state, spv::MemorySemanticsMaskNone), sum);
+                return old;
+            };
+            if (!state.requirements.ldsSharedInt64Atomics) return update();
+            return LdsSharedAtomic32OrFallback(state, address, [&](std::uint32_t old) { return reduction.atomic == spv::OpAtomicISub ? Binary(state, spv::OpISub, u32, old, sum) : CombineReduction(state, reduction.scan, old, sum); }, update);
+        }, [&] { return ConstantU32(state, 0u); });
+        const auto old = HostShuffle(state, u32, own, leader);
+        LaneOrderedValues next;
+        for (std::uint32_t half = 0; half < halves; ++half) {
+            const auto prefix = half == 0u ? exclusive[0] : CombineReduction(state, reduction.scan, total[0], exclusive[1]);
+            const auto returned = reduction.atomic == spv::OpAtomicISub ? Binary(state, spv::OpISub, u32, old, prefix) : CombineReduction(state, reduction.scan, old, prefix);
+            next.results[half] = Select(state, u32, match[half], returned, current.results[half]);
+            next.pending[half] = AndCondition(state, current.pending[half], Unary(state, spv::OpLogicalNot, boolean, match[half]));
+        }
+        return next;
+    }, [&](const LaneOrderedValues& next) {
+        auto pending = next.pending[0];
+        if (halves == 2u) pending = Binary(state, spv::OpLogicalOr, boolean, pending, next.pending[1]);
+        return BallotAny(state, HostBallot(state, pending));
+    });
+    state.module.AddFunction(spv::OpMemoryBarrier, ConstantU32(state, LdsMemoryBarrierScope(state)), ConstantU32(state, spv::MemorySemanticsAcquireReleaseMask | LdsMemorySemantics(state)));
+    if (halves == 2u) ctx.otherHalf->Define(inst, served.results[1]);
+    return served.results[0];
+}
+
+std::uint32_t SerializedLdsAtomic(SpirvValueEmitContext& ctx, const IrValue& inst, std::uint32_t (*emit)(SpirvValueEmitContext&, const IrValue&)) {
+    auto& state = ctx.state;
+    const auto boolean = TypeBool(state);
+    const std::uint32_t halves = state.laneCount;
+    const bool wide = inst.Type() == IrType::U64;
+    const auto type = TypeId(state, inst.Type());
+    const auto zero = wide ? ConstantU64(state, 0u) : ConstantU32(state, 0u);
+    std::array<std::uint32_t, 2> participating{};
+    std::array<std::uint32_t, 2> lanes{};
+    const auto ended = LoadEndedWave(state);
+    for (std::uint32_t half = 0; half < halves; ++half) participating[half] = WithoutSkippedLanes(state, ActiveArgument(half == ctx.half ? ctx : *ctx.otherHalf, inst), half, ended);
+    lanes[0] = EmitSubgroupLocalInvocationId(state);
+    if (halves == 2u) lanes[1] = EmitAddU32(state, lanes[0], ConstantU32(state, 32u));
+    const auto served = EmitLaneOrderedLoop(state, halves, type, zero, participating, [&](const LaneOrderedValues& current) {
+        std::uint32_t leader = 0;
+        if (halves == 2u) {
+            const auto low = BallotWord(state, WaveBallotOf(state, current.pending[0]), 0u);
+            const auto high = BallotWord(state, WaveBallotOf(state, current.pending[1]), 0u);
+            const auto lowActive = Binary(state, spv::OpINotEqual, boolean, low, ConstantU32(state, 0u));
+            leader = Select(state, TypeU32(state), lowActive, FindLowestBit(state, low), EmitAddU32(state, FindLowestBit(state, high), ConstantU32(state, 32u)));
+        } else {
+            leader = state.module.AllocateId();
+            EmitSubgroupBallotFindLsb(state, leader, WaveBallotOf(state, current.pending[0]));
+        }
+        LaneOrderedValues next;
+        for (std::uint32_t half = 0; half < halves; ++half) {
+            const auto leads = AndCondition(state, current.pending[half], Binary(state, spv::OpIEqual, boolean, lanes[half], leader));
+            next.results[half] = EmitValueIfElse(state, leads, type, [&] {
+                auto& lane = half == ctx.half ? ctx : *ctx.otherHalf;
+                state.laneHalf = half;
+                const auto old = emit(lane, inst);
+                state.laneHalf = 0;
+                return old;
+            }, [&] { return current.results[half]; });
+            next.pending[half] = AndCondition(state, current.pending[half], Unary(state, spv::OpLogicalNot, boolean, leads));
+        }
+        const auto scope = ConstantU32(state, state.waveLdsScope);
+        state.laneOrderRounds = true;
+        state.module.AddFunction(spv::OpControlBarrier, scope, scope, ConstantU32(state, spv::MemorySemanticsAcquireReleaseMask | LdsMemorySemantics(state)));
+        return next;
+    }, [&](const LaneOrderedValues& next) {
+        auto any = BallotAny(state, WaveBallotOf(state, next.pending[0]));
+        if (halves == 2u) any = Binary(state, spv::OpLogicalOr, boolean, any, BallotAny(state, WaveBallotOf(state, next.pending[1])));
+        return any;
+    });
+    if (halves == 2u) ctx.otherHalf->Define(inst, served.results[1]);
+    return served.results[0];
 }
 
 }
@@ -3038,6 +3422,34 @@ std::uint32_t EmitSharedAtomicMskor64(SpirvValueEmitContext& ctx, const IrValue&
         const auto kept = Binary(state, spv::OpBitwiseAnd, TypeScalarU64(state), old, Unary(state, spv::OpNot, TypeScalarU64(state), mask));
         return Binary(state, spv::OpBitwiseOr, TypeScalarU64(state), kept, source);
     });
+}
+
+bool LaneOrderedLdsAtomic(const SpirvEmitterState& state, const IrValue& inst) {
+    if (!state.laneOrderedLdsAtomics || !inst.HasUses() || state.requirements.ldsLock || state.pixelFunctionLdsBuffer || HostSubgroupSingleLane(state)) return false;
+    const auto& memory = state.program.Resources().memoryInfo.at(inst.Flags<MemoryFlags>().index);
+    return memory.kind == ResourceKind::Lds && !InFunctionStorage(state, memory.kind);
+}
+
+LaneOrder LdsAtomicLaneOrder(const SpirvEmitterState& state, const IrValue& inst) {
+    if (SharedAccessOf(inst.Opcode()) != SharedAccess::Atomic || !LaneOrderedLdsAtomic(state, inst)) return LaneOrder::Host;
+    const auto& capabilities = state.supportedCapabilities;
+    const bool arithmetic = std::find(capabilities.begin(), capabilities.end(), static_cast<std::uint32_t>(spv::CapabilityGroupNonUniformArithmetic)) != capabilities.end();
+    const auto reduction = AggregatedLdsReduction(inst.Opcode());
+    if (reduction && arithmetic && !state.spannedWave && !state.narrowWave && (reduction->scan == spv::OpGroupNonUniformIAdd || !state.splitSubgroup)) return LaneOrder::Aggregated;
+    if (state.waveLdsScope == 0u || state.splitSubgroup || (state.narrowWave && !state.narrowWaveExchange)) return LaneOrder::Host;
+    return LaneOrder::Serialized;
+}
+
+std::uint32_t EmitLaneOrderedSharedAtomic(SpirvValueEmitContext& ctx, const IrValue& inst, std::uint32_t (*emit)(SpirvValueEmitContext&, const IrValue&)) {
+    const auto order = LdsAtomicLaneOrder(ctx.state, inst);
+    if (order == LaneOrder::Host) return emit(ctx, inst);
+    if (ctx.half != 0u) {
+        const auto* found = ctx.definitions.Find(&inst);
+        if (found == nullptr) ctx.Fail(inst, "has no second half result from its lane-ordered loop");
+        return *found;
+    }
+    if (order == LaneOrder::Aggregated) return AggregatedLdsAtomic(ctx, inst, *AggregatedLdsReduction(inst.Opcode()));
+    return SerializedLdsAtomic(ctx, inst, emit);
 }
 
 std::uint32_t EmitBufferAtomicInc32(SpirvValueEmitContext& ctx, const IrValue& inst) {

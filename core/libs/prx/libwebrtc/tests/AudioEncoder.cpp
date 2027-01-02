@@ -1,5 +1,20 @@
 #include "prx/libwebrtc/libwebrtc.hpp"
+#include "prx/libc/include/General.hpp"
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
+#include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -23,6 +38,57 @@ template<typename TAction> void RequireInvalidArgument(TAction action, std::sour
     }
     Require(false, location);
 }
+
+template<typename TAction>
+void RequireFault(TAction action, const char* message, std::source_location location = std::source_location::current()) {
+    try {
+        action();
+    } catch (const GuestFaultError& error) {
+        Require(std::strstr(error.what(), message) != nullptr && std::strstr(error.what(), "faults on") != nullptr, location);
+        return;
+    }
+    Require(false, location);
+}
+
+struct GuardedPages {
+    unsigned char* base = nullptr;
+    std::size_t pageSize = 4096;
+
+    GuardedPages() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        pageSize = info.dwPageSize ? static_cast<std::size_t>(info.dwPageSize) : 4096;
+        base = static_cast<unsigned char*>(VirtualAlloc(nullptr, pageSize * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        Require(base != nullptr);
+        std::memset(base, 0x5a, pageSize * 2);
+        DWORD oldProtect = 0;
+        Require(VirtualProtect(base, pageSize, PAGE_READONLY, &oldProtect) != 0);
+        Require(VirtualProtect(base + pageSize, pageSize, PAGE_NOACCESS, &oldProtect) != 0);
+#else
+        const long size = sysconf(_SC_PAGESIZE);
+        pageSize = size > 0 ? static_cast<std::size_t>(size) : 4096;
+        void* mapped = mmap(nullptr, pageSize * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(mapped != MAP_FAILED);
+        base = static_cast<unsigned char*>(mapped);
+        std::memset(base, 0x5a, pageSize * 2);
+        Require(mprotect(base, pageSize, PROT_READ) == 0);
+        Require(mprotect(base + pageSize, pageSize, PROT_NONE) == 0);
+#endif
+    }
+
+    ~GuardedPages() {
+        if (!base) return;
+#ifdef _WIN32
+        VirtualFree(base, 0, MEM_RELEASE);
+#else
+        munmap(base, pageSize * 2);
+#endif
+    }
+
+    unsigned char* ReadOnly() const { return base; }
+    unsigned char* Guard() const { return base + pageSize; }
+};
 
 void Fill(WebRtcAnaStats& stats) {
     std::memset(&stats, 0x5A, sizeof(stats));
@@ -160,6 +226,48 @@ void TestNullPointers() {
     RequireInvalidArgument([] { _ZNK6webrtc12AudioEncoder11GetANAStatsEv_nid_postfix(nullptr, Encoder()); });
 }
 
+void TestGuestPointerFaults() {
+    GuardedPages pages;
+    g_first = {};
+    g_second = {};
+    errno = 71;
+    RequireFault([&] { _ZN6webrtc12AudioEncoder28OnReceivedTargetAudioBitrateEi_nid_postfix(reinterpret_cast<WebRtcAudioEncoder*>(0x10), 48000); }, "libwebrtc: unreadable AudioEncoder");
+    Require(errno == 71 && g_first.calls == 0 && g_second.calls == 0);
+    errno = 71;
+    RequireFault([&] { _ZN6webrtc12AudioEncoder28OnReceivedTargetAudioBitrateEi_nid_postfix(reinterpret_cast<WebRtcAudioEncoder*>(pages.Guard()), 48000); }, "libwebrtc: unreadable AudioEncoder");
+    Require(errno == 71 && g_first.calls == 0 && g_second.calls == 0);
+
+    WebRtcAudioEncoder unreadableVtable{reinterpret_cast<const void*>(0x10)};
+    errno = 71;
+    RequireFault([&] { _ZN6webrtc12AudioEncoder28OnReceivedTargetAudioBitrateEi_nid_postfix(&unreadableVtable, 48000); }, "libwebrtc: unreadable AudioEncoder vtable");
+    Require(errno == 71 && g_first.calls == 0 && g_second.calls == 0);
+
+    WebRtcAudioEncoder guardVtable{pages.Guard()};
+    errno = 71;
+    RequireFault([&] { _ZN6webrtc12AudioEncoder28OnReceivedTargetAudioBitrateEi_nid_postfix(&guardVtable, 48000); }, "libwebrtc: unreadable AudioEncoder vtable");
+    Require(errno == 71 && g_first.calls == 0 && g_second.calls == 0);
+
+    WebRtcAudioEncoder crossingVtable{pages.Guard() - 4 - 21 * sizeof(void*)};
+    errno = 71;
+    RequireFault([&] { _ZN6webrtc12AudioEncoder28OnReceivedTargetAudioBitrateEi_nid_postfix(&crossingVtable, 48000); }, "libwebrtc: unreadable AudioEncoder vtable");
+    Require(errno == 71 && g_first.calls == 0 && g_second.calls == 0);
+
+    WebRtcAudioEncoder* encoder = Encoder();
+    auto* const readOnlyResult = reinterpret_cast<WebRtcAnaStats*>(pages.ReadOnly());
+    errno = 71;
+    RequireFault([&] { _ZNK6webrtc12AudioEncoder11GetANAStatsEv_nid_postfix(readOnlyResult, encoder); }, "libwebrtc: unwritable ANAStats");
+    Require(errno == 71);
+    const auto* readOnlyBytes = pages.ReadOnly();
+    for (std::size_t i = 0; i < sizeof(WebRtcAnaStats); ++i)
+        Require(readOnlyBytes[i] == 0x5a);
+    errno = 71;
+    RequireFault([&] { _ZNK6webrtc12AudioEncoder11GetANAStatsEv_nid_postfix(reinterpret_cast<WebRtcAnaStats*>(0x10), encoder); }, "libwebrtc: unwritable ANAStats");
+    Require(errno == 71);
+    errno = 71;
+    RequireFault([&] { _ZNK6webrtc12AudioEncoder11GetANAStatsEv_nid_postfix(reinterpret_cast<WebRtcAnaStats*>(pages.Guard()), encoder); }, "libwebrtc: unwritable ANAStats");
+    Require(errno == 71);
+}
+
 }
 
 int main() {
@@ -169,5 +277,6 @@ int main() {
     TestUplinkAllocation();
     TestUplinkAllocationRounding();
     TestNullPointers();
+    TestGuestPointerFaults();
     return 0;
 }

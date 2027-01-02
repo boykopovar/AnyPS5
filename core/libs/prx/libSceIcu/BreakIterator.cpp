@@ -90,8 +90,20 @@ const UTextFuncs InputFunctions = {
     OffsetInput, IndexInput, ReleaseInput, nullptr, nullptr, nullptr
 };
 
-void SetInput(void* iterator, void* input, std::int32_t* error, bool refresh) {
-    auto status = static_cast<UErrorCode>(*error);
+UErrorCode LoadStatus(std::int32_t* error, const char* function) {
+    if (!error) GuestFault_nid_no_patch(function);
+    std::int32_t raw = 0;
+    if (!GuestCopyIn_nid_no_patch(&raw, error, sizeof(raw))) GuestFault_nid_no_patch(function);
+    return static_cast<UErrorCode>(raw);
+}
+
+void StoreStatus(std::int32_t* error, UErrorCode status, const char* function) {
+    const auto raw = static_cast<std::int32_t>(status);
+    if (!GuestCopyOut_nid_no_patch(error, &raw, sizeof(raw))) GuestFault_nid_no_patch(function);
+}
+
+void SetInput(void* iterator, void* input, std::int32_t* error, bool refresh, const char* function) {
+    auto status = LoadStatus(error, function);
     UText view = UTEXT_INITIALIZER;
     view.pFuncs = &InputFunctions;
     view.context = input;
@@ -99,7 +111,7 @@ void SetInput(void* iterator, void* input, std::int32_t* error, bool refresh) {
     auto* handle = static_cast<UBreakIterator*>(iterator);
     if (refresh) ubrk_refreshUText(handle, input ? &view : nullptr, &status);
     else ubrk_setUText_78(handle, &view, &status);
-    *error = status;
+    StoreStatus(error, status, function);
 }
 
 }
@@ -108,11 +120,10 @@ extern "C" {
 
 void* APS5_VABI ubrk_open(std::int32_t type, const char* locale, const char16_t* text, std::int32_t length,
                          std::int32_t* error) {
-    if (!error) GuestFault_nid_no_patch(__func__);
-    auto status = static_cast<UErrorCode>(*error);
+    auto status = LoadStatus(error, __func__);
     if (!locale && U_SUCCESS(status)) locale = Icu::DefaultLocaleName();
     auto* result = ubrk_open_78(static_cast<UBreakIteratorType>(type), locale, text, length, &status);
-    *error = status;
+    StoreStatus(error, status, __func__);
     return result;
 }
 
@@ -121,23 +132,23 @@ void APS5_VABI ubrk_close(void* iterator) {
 }
 
 void APS5_VABI ubrk_setText(void* iterator, const char16_t* text, std::int32_t length, std::int32_t* error) {
-    if (!iterator || !error) GuestFault_nid_no_patch(__func__);
-    auto status = static_cast<UErrorCode>(*error);
+    if (!iterator) GuestFault_nid_no_patch(__func__);
+    auto status = LoadStatus(error, __func__);
     ubrk_setText_78(static_cast<UBreakIterator*>(iterator), text, length, &status);
-    *error = status;
+    StoreStatus(error, status, __func__);
 }
 
 void APS5_VABI ubrk_setUText(void* iterator, UText* input, std::int32_t* error) {
-    if (!iterator || !error) GuestFault_nid_no_patch(__func__);
-    if (*error > 0) return;
+    if (!iterator) GuestFault_nid_no_patch(__func__);
+    if (LoadStatus(error, __func__) > 0) return;
     if (!input) GuestFault_nid_no_patch(__func__);
-    SetInput(iterator, input, error, false);
+    SetInput(iterator, input, error, false, __func__);
 }
 
 void APS5_VABI ubrk_refreshUText_nid_postfix(void* iterator, UText* input, std::int32_t* error) {
-    if (!iterator || !error) GuestFault_nid_no_patch(__func__);
-    if (*error > 0) return;
-    SetInput(iterator, input, error, true);
+    if (!iterator) GuestFault_nid_no_patch(__func__);
+    if (LoadStatus(error, __func__) > 0) return;
+    SetInput(iterator, input, error, true, __func__);
 }
 
 std::int32_t APS5_VABI ubrk_first(void* iterator) {

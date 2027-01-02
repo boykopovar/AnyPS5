@@ -6,6 +6,7 @@
 #ifndef _WIN32
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #endif
+#include "tests/AppArchiveFixture.hpp"
 #include "tests/FontFixture.hpp"
 #include <array>
 #include <cerrno>
@@ -611,6 +612,14 @@ static void CheckTextCodes(const FontMemory* memory, FontHandle font) {
     const std::uint32_t hebrewLinesVisual[]{0x05DC, 0x05E9, '\n', 0x05D1, 0x05D0};
     const unsigned lineOrder[]{1, 0, 2, 4, 3};
     checkVisual(hebrewLines, hebrewLinesVisual, lineOrder, 5, 0x10);
+    const std::uint32_t arabicLines[]{0x0628, 0x062A, '\n', 0x062C, 0x0645};
+    const std::uint32_t arabicLinesVisual[]{0xFE96, 0xFE91, '\n', 0xFEE2, 0xFE9F};
+    checkVisual(arabicLines, arabicLinesVisual, lineOrder, 5, 0x11);
+
+    const std::uint32_t mixedCrlf[]{0x05E9, 0x05DC, '\r', '\n', 0x0641, 0x062D, 0x0635};
+    const std::uint32_t mixedCrlfVisual[]{0x05DC, 0x05E9, '\r', '\n', 0xFEBA, 0xFEA4, 0xFED3};
+    const unsigned mixedCrlfOrder[]{1, 0, 2, 3, 6, 5, 4};
+    checkVisual(mixedCrlf, mixedCrlfVisual, mixedCrlfOrder, 7, 0x11);
     const std::uint32_t marked[]{0x05E9, 0x05B0, 0x05DC};
     const std::uint32_t markedVisual[]{0x05DC, 0x05E9, 0x05B0};
     const unsigned markedOrder[]{2, 0, 1};
@@ -619,6 +628,23 @@ static void CheckTextCodes(const FontMemory* memory, FontHandle font) {
     const std::uint32_t marksVisual[]{0x05DC, 0x05B7, 0x05E9, 0x05B0, 0x05C1};
     const unsigned marksOrder[]{3, 4, 0, 1, 2};
     checkVisual(marks, marksVisual, marksOrder, 5, 0x10);
+    const unsigned reverseFourMarks[]{3, 2, 1, 0};
+    const std::uint32_t presentationMark[]{0xFE8F, 0x0301, ' ', 0x062F};
+    const std::uint32_t presentationMarkVisual[]{0x062F, ' ', 0x0301, 0xFE8F};
+    checkVisual(presentationMark, presentationMarkVisual, reverseFourMarks, 4, 0x10);
+    const std::uint32_t transformedMark[]{0x05E9, 0x064E, ' ', 0x062F};
+    const std::uint32_t transformedMarkVisual[]{0x062F, ' ', 0xFE76, 0x05E9};
+    checkVisual(transformedMark, transformedMarkVisual, reverseFourMarks, 4, 0x10);
+
+    const std::uint32_t mixedMarks[]{0x05E9, 0x05B0, 0x05C1, 0x05DC, 0x05B7, ' ', 0x062F};
+    const std::uint32_t mixedMarksVisual[]{0x062F, ' ', 0x05DC, 0x05B7, 0x05E9, 0x05B0, 0x05C1};
+    const unsigned mixedMarksOrder[]{6, 5, 3, 4, 0, 1, 2};
+    checkVisual(mixedMarks, mixedMarksVisual, mixedMarksOrder, 7, 0x10);
+
+    const std::uint32_t shapedMark[]{0x05E9, 0x05B0, 0x05DC, ' ', 0x062F, 0x064E, 0x0630};
+    const std::uint32_t shapedMarkVisual[]{0x0630, 0xFE76, 0x062F, ' ', 0x05DC, 0x05E9, 0x05B0};
+    const unsigned shapedMarkOrder[]{6, 5, 4, 3, 2, 0, 1};
+    checkVisual(shapedMark, shapedMarkVisual, shapedMarkOrder, 7, 0x10);
     const std::uint32_t latinMark[]{'A', 0x0301, 0x05E9, 0x05DC};
     const std::uint32_t latinMarkVisual[]{'A', 0x0301, 0x05DC, 0x05E9};
     const unsigned latinMarkOrder[]{0, 1, 3, 2};
@@ -998,7 +1024,20 @@ static void CheckOutlineBuffer() {
     Require(sceFontMemoryTerm(&memory) == SCE_FONT_OK);
 }
 
-int main() {
+int main(int argc, char** argv) {
+    const bool archive = argc == 2 && std::strcmp(argv[1], "--archive") == 0;
+    if (archive) {
+        const auto font = KerningFont();
+        AppArchiveFixture::WriteArchive("app0.zar", {
+            {"fonts/packed.ttf", {font.begin(), font.end()}},
+            {"fonts/loose.ttf", {'x'}},
+            {"fonts/empty.ttf", {}},
+        });
+        std::filesystem::create_directories("app0/fonts");
+        std::ofstream file("app0/fonts/loose.ttf", std::ios::binary);
+        file.write(reinterpret_cast<const char*>(font.data()), static_cast<std::streamsize>(font.size()));
+        Require(static_cast<bool>(file));
+    }
     constexpr std::uint32_t SystemFontSet = 0x18070043u;
     const std::filesystem::path fontRoot = std::filesystem::temp_directory_path() / ("anyps5_guest_font-" + std::to_string(std::random_device{}()));
     std::filesystem::remove_all(fontRoot);
@@ -1246,6 +1285,24 @@ int main() {
     FontHandle fileHandle = nullptr;
     Require(sceFontOpenFontFile(library, reinterpret_cast<const char*>(fileFontText.c_str()), 1, nullptr, &fileHandle) == SCE_FONT_OK && fileHandle != nullptr);
     Require(sceFontCloseFont(fileHandle) == SCE_FONT_OK);
+    if (archive) {
+        FontHandleOpaque supplied{};
+        for (const auto mode : {1u, 2u, 3u}) {
+            fileHandle = mode == 2 ? &supplied : nullptr;
+            Require(sceFontOpenFontFile(library, "/app0/fonts/packed.ttf", mode, nullptr, &fileHandle) == SCE_FONT_OK && fileHandle);
+            if (mode == 2) Require(fileHandle == &supplied);
+            std::uint32_t count = 0;
+            std::uint32_t code = 0;
+            Require(sceFontGetFontGlyphsCount(fileHandle, &count) == SCE_FONT_OK && count == 3);
+            Require(sceFontGetCharGlyphCode(fileHandle, 'A', &code) == SCE_FONT_OK && code == 0x80000001u);
+            Require(sceFontCloseFont(fileHandle) == SCE_FONT_OK);
+        }
+        fileHandle = nullptr;
+        Require(sceFontOpenFontFile(library, "/app0/fonts/loose.ttf", 1, nullptr, &fileHandle) == SCE_FONT_OK && fileHandle);
+        Require(sceFontCloseFont(fileHandle) == SCE_FONT_OK);
+        fileHandle = &supplied;
+        Require(sceFontOpenFontFile(library, "/app0/fonts/empty.ttf", 1, nullptr, &fileHandle) == SCE_FONT_ERROR_FS_OPEN_FAILED && !fileHandle);
+    }
     RemovePathAlias_nid_no_patch("/font-test");
     Require(sceFontOpenFontMemory(library, fontData.data(), static_cast<std::uint32_t>(fontData.size()), nullptr, &font) == SCE_FONT_OK && font != nullptr);
     Require(sceFontGetLibrary(font, nullptr) == SCE_FONT_ERROR_INVALID_PARAMETER);

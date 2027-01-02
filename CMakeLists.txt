@@ -442,9 +442,20 @@ if(BUILD_TESTING)
     add_test(NAME shader_image_overwrite_proof COMMAND shader_image_overwrite_proof_tests)
     set_tests_properties(shader_image_overwrite_proof PROPERTIES TIMEOUT 20)
     file(GLOB shaderDecoderSources CONFIGURE_DEPENDS core/shader/recompiler/RdnaDecoder/src/*.cpp)
+    add_library(rdna_decoder_host_test_objects OBJECT EXCLUDE_FROM_ALL ${shaderDecoderSources})
+    target_include_directories(rdna_decoder_host_test_objects PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/core/libs
+        ${CMAKE_CURRENT_SOURCE_DIR}/core/shader/recompiler
+        ${CMAKE_CURRENT_SOURCE_DIR}/core/shader/recompiler/IntermediateRepresentation/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/core/shader/recompiler/RdnaDecoder/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/core/shader/recompiler/ControlFlow/include)
+    set_target_properties(rdna_decoder_host_test_objects PROPERTIES CXX_EXTENSIONS OFF)
+    if(MINGW)
+        target_compile_options(rdna_decoder_host_test_objects PRIVATE -fasynchronous-unwind-tables)
+    endif()
     add_test_executable(shader_decoder_llvm_reference_tests
         core/shader/recompiler/tests/DecoderLlvmReference.cpp
-        ${shaderDecoderSources})
+        $<TARGET_OBJECTS:rdna_decoder_host_test_objects>)
     target_include_directories(shader_decoder_llvm_reference_tests PRIVATE
         core/libs
         core/shader/recompiler
@@ -893,6 +904,11 @@ if(BUILD_TESTING)
         add_test(NAME check_test_registration_script COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_check_test_registration.py)
         set_tests_properties(check_test_registration_script PROPERTIES TIMEOUT 60)
+        if(NOT WIN32)
+            add_test(NAME tools_linux_job COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_linux_job.py)
+            set_tests_properties(tools_linux_job PROPERTIES TIMEOUT 30)
+        endif()
         add_test(NAME check_skips COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_check_skips.py
             SkipJsonTests RequiredTestsTests SkipReportTests NotRunTests)
@@ -1199,11 +1215,14 @@ if(BUILD_TESTING)
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_behavior_replay.py)
         set(diagnostics_test_source "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_diagnostics.py")
         set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${diagnostics_test_source}")
-        file(STRINGS "${diagnostics_test_source}" diagnostics_cases REGEX "^    def test_")
-        foreach(test_case IN LISTS diagnostics_cases)
-            string(REGEX MATCH "test_[a-z0-9_]+" case_name "${test_case}")
-            add_test(NAME diagnostics_${case_name} COMMAND ${Python3_EXECUTABLE}
-                "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_diagnostics.py" DiagnosticsTests.${case_name})
+        file(STRINGS "${diagnostics_test_source}" diagnostics_lines REGEX "^(class |    def test_)")
+        foreach(line IN LISTS diagnostics_lines)
+            if(line MATCHES "^class ([A-Za-z0-9_]+)")
+                set(case_class "${CMAKE_MATCH_1}")
+            elseif(line MATCHES "^    def (test_[a-z0-9_]+)")
+                add_test(NAME diagnostics_${CMAKE_MATCH_1} COMMAND ${Python3_EXECUTABLE}
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_diagnostics.py" ${case_class}.${CMAKE_MATCH_1})
+            endif()
         endforeach()
         add_test(NAME trace_digest COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_trace_digest.py)
@@ -1233,7 +1252,7 @@ if(BUILD_TESTING)
                 "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_check_conventions_env_reference.py" "EnvReferenceDiffTests.${test_case}")
             set_tests_properties(conventions_env_reference_${test_case} PROPERTIES TIMEOUT 30)
         endforeach()
-        foreach(ctest_bundle_compare_class IN ITEMS BundleValidationTests OutcomeTests ObservationTests FingerprintTests CliTests CTestIntegrationTests)
+        foreach(ctest_bundle_compare_class IN ITEMS BundleValidationTests OutcomeTests ObservationTests FingerprintTests CliTests CTestIntegrationTests WriteStdoutTests)
             add_test(NAME ctest_bundle_compare_${ctest_bundle_compare_class} COMMAND ${Python3_EXECUTABLE}
                 ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_ctest_bundle_compare.py ${ctest_bundle_compare_class})
             set_tests_properties(ctest_bundle_compare_${ctest_bundle_compare_class} PROPERTIES TIMEOUT 30)
@@ -1284,22 +1303,24 @@ if(BUILD_TESTING)
         set(trace_digest_test_source "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_trace_digest.py")
         set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${trace_digest_test_source}")
         file(STRINGS "${trace_digest_test_source}" trace_digest_cases REGEX "^class |^    def test_")
-        set(trace_digest_first TRUE)
+        set(trace_digest_selections)
         foreach(test_case IN LISTS trace_digest_cases)
             if(test_case MATCHES "^class ([A-Za-z0-9_]+)")
                 set(trace_digest_class "${CMAKE_MATCH_1}")
-            else()
+            elseif(trace_digest_class STREQUAL "TraceDigestTests")
                 string(REGEX REPLACE "^    def (test_[A-Za-z0-9_]+).*" "\\1" test_case "${test_case}")
-                if(trace_digest_first)
-                    set_tests_properties(trace_digest PROPERTIES
-                        ENVIRONMENT "TRACE_DIGEST_TEST=${trace_digest_class}.${test_case}" TIMEOUT 20)
-                    set(trace_digest_first FALSE)
-                else()
-                    add_test(NAME trace_digest_${trace_digest_class}_${test_case} COMMAND ${Python3_EXECUTABLE}
-                        "${trace_digest_test_source}" "${trace_digest_class}.${test_case}")
-                    set_tests_properties(trace_digest_${trace_digest_class}_${test_case} PROPERTIES TIMEOUT 20)
-                endif()
+                list(APPEND trace_digest_selections "${trace_digest_class}.${test_case}")
+            else()
+                list(APPEND trace_digest_selections "${trace_digest_class}")
             endif()
+        endforeach()
+        list(REMOVE_DUPLICATES trace_digest_selections)
+        list(POP_FRONT trace_digest_selections trace_digest_first)
+        set_tests_properties(trace_digest PROPERTIES ENVIRONMENT "TRACE_DIGEST_TEST=${trace_digest_first}" TIMEOUT 20)
+        foreach(selection IN LISTS trace_digest_selections)
+            string(REPLACE "." "_" test_name "${selection}")
+            add_test(NAME trace_digest_${test_name} COMMAND ${Python3_EXECUTABLE} "${trace_digest_test_source}" "${selection}")
+            set_tests_properties(trace_digest_${test_name} PROPERTIES TIMEOUT 20)
         endforeach()
         set(unwrap_self_test_source "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_unwrap_self.py")
         set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${unwrap_self_test_source}")
@@ -1363,6 +1384,9 @@ if(BUILD_TESTING)
         add_test(NAME title_run_identity COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_title_run_identity.py)
         set_tests_properties(title_run_identity PROPERTIES TIMEOUT 30)
+        add_test(NAME performance_pair COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_performance_pair.py)
+        set_tests_properties(performance_pair PROPERTIES TIMEOUT 120)
         add_test(NAME performance_compare COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_performance_compare.py)
         set_tests_properties(performance_compare PROPERTIES TIMEOUT 20)
@@ -1396,10 +1420,13 @@ if(BUILD_TESTING)
                 ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_performance_capture.py ${performance_capture_class})
             set_tests_properties(performance_capture_${performance_capture_class} PROPERTIES TIMEOUT 30)
         endforeach()
+        add_test(NAME performance_capture_AbScheduleWarnings COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_performance_capture.py AbScheduleWarnings)
+        set_tests_properties(performance_capture_AbScheduleWarnings PROPERTIES TIMEOUT 30)
         add_test(NAME performance_console COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_performance_console.py)
         set_tests_properties(performance_console PROPERTIES TIMEOUT 30)
-        foreach(performance_runner_class PerformancePhaseTests PerformanceRunTests PerformanceArgumentTests PerformanceMainTests)
+        foreach(performance_runner_class PerformancePhaseTests PerformanceRunTests PerformanceArgumentTests PerformanceMainTests PadPhaseReadinessTests)
             add_test(NAME performance_runner_${performance_runner_class} COMMAND ${Python3_EXECUTABLE}
                 ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_title_run_performance.py ${performance_runner_class})
             set_tests_properties(performance_runner_${performance_runner_class} PROPERTIES TIMEOUT 30)
@@ -1416,6 +1443,9 @@ if(BUILD_TESTING)
                 ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_ctest_bundle.py CTestBundle${ctest_bundle_class}Tests)
             set_tests_properties(ctest_bundle_${ctest_bundle_group} PROPERTIES TIMEOUT 30)
         endforeach()
+        add_test(NAME ctest_bundle_write_stdout COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_ctest_bundle.py WriteStdoutTests)
+        set_tests_properties(ctest_bundle_write_stdout PROPERTIES TIMEOUT 30)
         get_property(tooling_tests_after DIRECTORY PROPERTY TESTS)
         list(REMOVE_ITEM tooling_tests_after ${tooling_tests_before})
         function(configure_tooling_tests)

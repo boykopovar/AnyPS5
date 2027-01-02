@@ -109,17 +109,27 @@ std::vector<std::uint32_t> Pm4Packet(std::uint32_t opcode, std::initializer_list
 Graphics::Recorder* testRecorder = nullptr;
 Graphics::Recorder* driverRecorder = nullptr;
 
-void UseTestDevice(AgcDriver::VulkanDevice& device) {
-    testRecorder = AgcDriver::VulkanDeviceTestAccess::ContextOf(device).recorder;
-    Require(testRecorder != nullptr, "depth clear: the test device has no recorder");
-    testRecorder->Activate();
-}
+class TestDeviceScope {
+public:
+    explicit TestDeviceScope(AgcDriver::VulkanDevice& device) {
+        testRecorder = AgcDriver::VulkanDeviceTestAccess::ContextOf(device).recorder;
+        Require(testRecorder != nullptr, "depth clear: the test device has no recorder");
+        testRecorder->Activate();
+    }
+    ~TestDeviceScope() {
+        if (driverRecorder != nullptr) driverRecorder->Activate();
+    }
+    TestDeviceScope(const TestDeviceScope&) = delete;
+    TestDeviceScope& operator=(const TestDeviceScope&) = delete;
+
+private:
+    std::lock_guard<AgcDriver::GuestMemory::GpuMutexType> gpuLock{AgcDriver::GuestMemory::GpuMutex()};
+};
 
 void Submit(std::vector<std::vector<std::uint32_t>> packets) {
     std::vector<std::uint32_t> words;
     for (const auto& packet : packets) words.insert(words.end(), packet.begin(), packet.end());
     Packet dcb{words.data(), static_cast<std::uint32_t>(words.size()), 0, {}};
-    if (driverRecorder != nullptr) driverRecorder->Activate();
     Require(sceAgcDriverSubmitDcb(&dcb) == 0, "depth clear: DCB submission failed");
     AgcDriverWaitIdle_nid_postfix();
     if (driverRecorder == nullptr) {
@@ -322,7 +332,7 @@ void RequireDepthTexels(AgcDriver::VulkanDevice& device, const GuestBlock& plane
 }
 
 Graphics::DepthClearStatistics ClearSequence(AgcDriver::VulkanDevice& device, const Shaders& shaders, int mode, const std::array<std::uint32_t, 15>& kernel = ClearKernel) {
-    UseTestDevice(device);
+    const TestDeviceScope scope(device);
     Graphics::SetDepthPlaneClearForTest(mode != 0);
     const auto before = Graphics::DepthClearCounts();
     const std::string label = "mode " + std::to_string(mode) + ": ";
@@ -380,7 +390,7 @@ Graphics::DepthClearStatistics ClearSequence(AgcDriver::VulkanDevice& device, co
 }
 
 void IntegerViewCase(AgcDriver::VulkanDevice& device, const Shaders& shaders, int mode) {
-    UseTestDevice(device);
+    const TestDeviceScope scope(device);
     Graphics::SetDepthPlaneClearForTest(mode != 0);
     const auto before = Graphics::DepthClearCounts();
     const std::string label = "integer view, mode " + std::to_string(mode) + ": ";
@@ -402,7 +412,6 @@ void IntegerViewCase(AgcDriver::VulkanDevice& device, const Shaders& shaders, in
 }
 
 void DriverMatchCase(AgcDriver::VulkanDevice& device, const Shaders& shaders, int mode, const std::array<std::uint32_t, 15>& kernel = ClearKernel) {
-    UseTestDevice(device);
     Graphics::SetDepthPlaneClearForTest(mode != 0);
     const auto before = Graphics::DepthClearCounts();
     const std::string label = "driver submit, mode " + std::to_string(mode) + ": ";
@@ -411,7 +420,10 @@ void DriverMatchCase(AgcDriver::VulkanDevice& device, const Shaders& shaders, in
     auto& plane = NewBlock();
     auto& color = NewBlock();
     const Surface surface{plane.Address(), 0, 0, false, VK_FORMAT_D32_SFLOAT};
-    Require(Draw(device, shaders, surface, {.depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS}) == Covered, label + "the producer did not cover the plane");
+    {
+        const TestDeviceScope scope(device);
+        Require(Draw(device, shaders, surface, {.depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS}) == Covered, label + "the producer did not cover the plane");
+    }
     SetColor(color, 1.0f);
     DispatchClear(code, plane, color, Format32Float, 8, 4);
     const auto difference = Difference(Graphics::DepthClearCounts(), before);
@@ -420,7 +432,7 @@ void DriverMatchCase(AgcDriver::VulkanDevice& device, const Shaders& shaders, in
 }
 
 void SixteenBitCase(AgcDriver::VulkanDevice& device, const Shaders& shaders, int mode) {
-    UseTestDevice(device);
+    const TestDeviceScope scope(device);
     Graphics::SetDepthPlaneClearForTest(mode != 0);
     const auto before = Graphics::DepthClearCounts();
     const std::string label = "16-bit plane, mode " + std::to_string(mode) + ": ";
@@ -485,7 +497,7 @@ void SixteenBitCase(AgcDriver::VulkanDevice& device, const Shaders& shaders, int
 }
 
 void StencilCase(AgcDriver::VulkanDevice& device, const Shaders& shaders, int mode) {
-    UseTestDevice(device);
+    const TestDeviceScope scope(device);
     Graphics::SetDepthPlaneClearForTest(mode != 0);
     const auto before = Graphics::DepthClearCounts();
     const std::string label = "depth and stencil, mode " + std::to_string(mode) + ": ";
@@ -508,7 +520,7 @@ void StencilCase(AgcDriver::VulkanDevice& device, const Shaders& shaders, int mo
 }
 
 void PlaneFillCase(AgcDriver::VulkanDevice& device, const Shaders& shaders, int mode) {
-    UseTestDevice(device);
+    const TestDeviceScope scope(device);
     Graphics::SetDepthPlaneClearForTest(mode != 0);
     const auto before = Graphics::DepthClearCounts();
     const std::string label = "plane fill, mode " + std::to_string(mode) + ": ";

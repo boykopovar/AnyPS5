@@ -16,6 +16,7 @@ public:
 
     void ConstructTree(Token token);
     void KeepLeadingNewline() { shouldSkipLeadingNewline = false; }
+    const Dom::Element* OpenTextElement() { return insertionMode == InsertionMode::Text ? &tree.OpenElements().Top().Element() : nullptr; }
 
 private:
     enum class InsertionMode : std::uint8_t {
