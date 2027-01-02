@@ -454,9 +454,9 @@ void TestUnsupportedLayouts() {
     Require(stop() == "no error");
     page.Show("<!doctype html><body style='margin:49px'>");
     Require(stop() == "WKViewPaint: a page that can scroll is not drawn yet not implemented");
-    page.Show("<!doctype html><html style='margin:24px'><body style='margin:0'>");
+    page.Show("<!doctype html><html style='margin:20px'><body style='margin:0'>");
     Require(stop() == "no error");
-    page.Show("<!doctype html><html style='margin:25px'><body style='margin:0'>");
+    page.Show("<!doctype html><html style='margin:21px'><body style='margin:0'>");
     Require(stop() == "WKViewPaint: a page that can scroll is not drawn yet not implemented");
 }
 
