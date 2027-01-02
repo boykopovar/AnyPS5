@@ -766,23 +766,35 @@ std::optional<bool> KqueueReadable(int descriptor) {
 }
 
 void KqueueDescriptorClosed(int descriptor) {
-    KernelEqueueRef closed;
-    std::vector<KernelEqueueRef> queues;
+    struct Snapshot {
+        KernelEqueueRef closed;
+        std::vector<KernelEqueueRef> queues;
+        TimedWait::ThreadExitCleanup exitCleanup;
+        Snapshot() {
+            exitCleanup.Register(&ReleaseOnThreadExit, this);
+        }
+        static void ReleaseOnThreadExit(void* raw) {
+            auto* self = static_cast<Snapshot*>(raw);
+            TimedWait::ReleaseAbandonedWaits();
+            self->closed.reset();
+            std::vector<KernelEqueueRef>().swap(self->queues);
+        }
+    } snapshot;
     {
         std::lock_guard lock(Kqueues().mutex);
         const auto found = Kqueues().queues.find(descriptor);
         if (found != Kqueues().queues.end()) {
-            closed = std::move(found->second);
+            snapshot.closed = std::move(found->second);
             Kqueues().queues.erase(found);
         }
         for (const auto& [kqueueDescriptor, queue] : Kqueues().queues) {
-            queues.push_back(queue);
+            snapshot.queues.push_back(queue);
         }
     }
-    if (closed) {
-        closed->Close();
+    if (snapshot.closed) {
+        snapshot.closed->Close();
     }
-    for (const auto& queue : queues) {
+    for (const auto& queue : snapshot.queues) {
         queue->RemoveDescriptorEvents(static_cast<std::uintptr_t>(descriptor));
     }
 }

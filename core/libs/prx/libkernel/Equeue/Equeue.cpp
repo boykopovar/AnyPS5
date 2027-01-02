@@ -27,9 +27,14 @@
 
 static constexpr std::uint64_t FileRepollNs = 1000000;
 static std::atomic<void (*)(int descriptor)> g_measureFileEnteredForTests{nullptr};
+static std::atomic<void (*)(int descriptor)> g_measureWaitEnteredForTests{nullptr};
 
 extern "C" void EqueueMeasureFileEnteredForTests_nid_no_patch(void (*hook)(int descriptor)) {
     g_measureFileEnteredForTests.store(hook, std::memory_order_release);
+}
+
+extern "C" void EqueueMeasureWaitEnteredForTests_nid_no_patch(void (*hook)(int descriptor)) {
+    g_measureWaitEnteredForTests.store(hook, std::memory_order_release);
 }
 
 struct UnreadFile {
@@ -911,7 +916,16 @@ void KernelEqueuePrivate::RemoveDescriptorEvents(uintptr_t ident) {
             return;
         }
     }
-    m_measured.Wait(lock, [&] { return std::find(m_measuring.begin(), m_measuring.end(), static_cast<int>(ident)) == m_measuring.end(); });
+    struct WaitLock {
+        std::unique_lock<std::mutex>& inner;
+        int ident;
+        void lock() { inner.lock(); }
+        void unlock() {
+            inner.unlock();
+            if (const auto hook = g_measureWaitEnteredForTests.load(std::memory_order_acquire)) hook(ident);
+        }
+    } waitLock{lock, static_cast<int>(ident)};
+    m_measured.Wait(waitLock, [&] { return std::find(m_measuring.begin(), m_measuring.end(), static_cast<int>(ident)) == m_measuring.end(); });
 }
 
 void KernelEqueuePrivate::WakeReadWaiters(uintptr_t ident) {

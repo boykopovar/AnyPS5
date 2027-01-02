@@ -18,12 +18,12 @@
 #include <thread>
 
 extern "C" void EqueueMeasureFileEnteredForTests_nid_no_patch(void (*hook)(int descriptor));
+extern "C" void EqueueMeasureWaitEnteredForTests_nid_no_patch(void (*hook)(int descriptor));
 
 namespace {
 
 constexpr int SigUsr1 = 30;
 constexpr auto Limit = std::chrono::seconds(5);
-constexpr auto Settle = std::chrono::milliseconds(50);
 
 void Check(bool value, const char* what) {
     if (value) return;
@@ -45,11 +45,20 @@ std::atomic<bool> handlerEntered{false};
 std::atomic<bool> handlerMayExit{false};
 std::atomic<bool> measureEntered{false};
 std::atomic<bool> measureMayExit{false};
+std::atomic<int> measureWaitEntered{0};
 std::atomic<int> targetFd{-1};
 
 void Await(const std::atomic<bool>& flag, const char* what) {
     const auto deadline = std::chrono::steady_clock::now() + Limit;
     while (!flag.load()) {
+        Check(std::chrono::steady_clock::now() < deadline, what);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+}
+
+void AwaitCount(const std::atomic<int>& count, int expected, const char* what) {
+    const auto deadline = std::chrono::steady_clock::now() + Limit;
+    while (count.load() < expected) {
         Check(std::chrono::steady_clock::now() < deadline, what);
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
@@ -65,6 +74,11 @@ void MeasureHook(int descriptor) {
     if (descriptor != targetFd.load()) return;
     if (measureEntered.exchange(true)) return;
     while (!measureMayExit.load()) sceKernelUsleep_nid_postfix(1000);
+}
+
+void MeasureWaitHook(int descriptor) {
+    if (descriptor != targetFd.load()) return;
+    measureWaitEntered.fetch_add(1);
 }
 
 void* APS5_VABI Measurer(void* opaque) {
@@ -129,6 +143,7 @@ void ResetFlags(int fd) {
     handlerMayExit.store(false);
     measureEntered.store(false);
     measureMayExit.store(false);
+    measureWaitEntered.store(0);
     targetFd.store(fd);
 }
 
@@ -137,8 +152,11 @@ void TestCloseExit() {
     ResetFlags(file.fd);
     KernelEqueue eq = 0;
     Check(sceKernelCreateEqueue(&eq, "close exit") == 0, "create equeue");
+    const std::weak_ptr<KernelEqueuePrivate> weak = EqueuePin_nid_postfix(eq);
+    Check(!weak.expired(), "pin equeue");
     Check(sceKernelAddReadEvent(eq, file.fd, 1, nullptr) == 0, "add read event");
     EqueueMeasureFileEnteredForTests_nid_no_patch(&MeasureHook);
+    EqueueMeasureWaitEnteredForTests_nid_no_patch(&MeasureWaitHook);
 
     Worker measurer, exitingCloser, liveCloser;
     measurer.eq = exitingCloser.eq = liveCloser.eq = eq;
@@ -151,12 +169,13 @@ void TestCloseExit() {
 
     Check(scePthreadCreate(&exitingCloser.thread, nullptr, Closer, &exitingCloser, "exiting closer") == 0, "create exiting closer");
     Await(exitingCloser.started, "exiting closer did not start");
-    std::this_thread::sleep_for(Settle);
+    AwaitCount(measureWaitEntered, 1, "exiting closer did not enter m_measured wait");
     Check(!exitingCloser.done.load(), "exiting closer returned during measure");
 
     Check(scePthreadCreate(&liveCloser.thread, nullptr, Closer, &liveCloser, "live closer") == 0, "create live closer");
     Await(liveCloser.started, "live closer did not start");
-    std::this_thread::sleep_for(Settle);
+    AwaitCount(measureWaitEntered, 2, "live closer did not enter m_measured wait");
+    EqueueMeasureWaitEnteredForTests_nid_no_patch(nullptr);
     Check(!liveCloser.done.load(), "live closer returned during measure");
 
     RaiseAndExit(exitingCloser.thread, exitingCloser.done, "handler did not run in close wait");
@@ -169,6 +188,7 @@ void TestCloseExit() {
     Check(scePthreadJoin(liveCloser.thread, nullptr) == 0, "join live closer");
     Check(liveCloser.result.load() == 0, "live closer failed");
     Check(sceKernelDeleteEqueue(eq) == 0, "delete equeue");
+    Check(weak.expired(), "equeue was not destroyed after exiting closer");
 }
 
 void TestMeasureExit() {
@@ -178,6 +198,7 @@ void TestMeasureExit() {
     Check(sceKernelCreateEqueue(&eq, "measure exit") == 0, "create equeue");
     Check(sceKernelAddReadEvent(eq, file.fd, 1, nullptr) == 0, "add read event");
     EqueueMeasureFileEnteredForTests_nid_no_patch(&MeasureHook);
+    EqueueMeasureWaitEnteredForTests_nid_no_patch(&MeasureWaitHook);
 
     Worker measurer, liveCloser;
     measurer.eq = liveCloser.eq = eq;
@@ -190,7 +211,8 @@ void TestMeasureExit() {
 
     Check(scePthreadCreate(&liveCloser.thread, nullptr, Closer, &liveCloser, "live closer") == 0, "create live closer");
     Await(liveCloser.started, "live closer did not start");
-    std::this_thread::sleep_for(Settle);
+    AwaitCount(measureWaitEntered, 1, "live closer did not enter m_measured wait");
+    EqueueMeasureWaitEnteredForTests_nid_no_patch(nullptr);
     Check(!liveCloser.done.load(), "live closer returned during measure");
 
     RaiseAndExit(measurer.thread, measurer.done, "handler did not run in measure wait");
