@@ -1,0 +1,12 @@
+if(BUILD_TESTING)
+    add_test_executable(guest_rename_long_host_path_tests ${LIBS_INCLUDE_DIR}/tests/GuestRenameLongHostPath.cpp)
+    target_include_directories(guest_rename_long_host_path_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_rename_long_host_path_tests PRIVATE libkernel_sys libkernel libc)
+    configure_windows_unwind(guest_rename_long_host_path_tests)
+    add_test(NAME guest_rename_long_host_path COMMAND guest_rename_long_host_path_tests)
+    set_tests_properties(guest_rename_long_host_path PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_rename_long_host_path PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel_sys>")
+    endif()
+endif()

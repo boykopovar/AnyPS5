@@ -225,26 +225,6 @@ std::filesystem::path HostLongPath(const std::filesystem::path& native) {
     return verbatim;
 }
 
-bool DirectoryIsEmpty(const std::filesystem::path& directory, std::error_code& error) {
-#ifdef _WIN32
-    WIN32_FIND_DATAW entry{};
-    const HANDLE find = ::FindFirstFileW((directory.wstring() + L"\\*").c_str(), &entry);
-    if (find == INVALID_HANDLE_VALUE) {
-        error.assign(static_cast<int>(::GetLastError()), std::system_category());
-        return false;
-    }
-    bool empty = true;
-    do {
-        const std::wstring_view name(entry.cFileName);
-        if (name != L"." && name != L"..") empty = false;
-    } while (empty && ::FindNextFileW(find, &entry));
-    ::FindClose(find);
-    return empty;
-#else
-    return std::filesystem::is_empty(directory, error);
-#endif
-}
-
 bool HasNonDirectoryPrefix(const std::filesystem::path& native) {
     std::error_code error;
     for (auto prefix = native.parent_path(); prefix.has_relative_path(); prefix = prefix.parent_path()) {
@@ -415,7 +395,7 @@ std::error_code ReplaceEmptyDirectory(const std::filesystem::path& source, const
     const auto aside = destination.parent_path() / (".renameat-" + std::to_string(GetCurrentProcessId()) + "-" + std::to_string(next.fetch_add(1)));
     if (RenameNative_nid_no_patch(destination, aside, false)) return refused;
     std::error_code listing;
-    const bool empty = std::filesystem::is_empty(aside, listing);
+    const bool empty = DirectoryIsEmpty_nid_no_patch(aside, listing);
     if (!empty || RenameNative_nid_no_patch(source, destination, false)) {
         const auto restored = RenameNative_nid_no_patch(aside, destination, false);
         if (restored) return restored;
@@ -458,11 +438,11 @@ int RenamePath(const std::filesystem::path& source, const std::filesystem::path&
         if (!sameFile && sourceIsDirectory && !destinationIsDirectory) return GuestEnotdir;
         if (!sameFile && !sourceIsDirectory && destinationIsDirectory) return GuestEisdir;
     }
-    if (sourceIsDirectory && !sameFile) {
+    if (sourceIsDirectory && !sameFile && !IsWindowsLink_nid_no_patch(source)) {
         error.clear();
-        const auto canonicalSource = fs::weakly_canonical(source, error);
+        const auto canonicalSource = PhysicalPath_nid_no_patch(source, error);
         if (error) return FilesystemError(error);
-        const auto canonicalDestination = fs::weakly_canonical(destination, error);
+        const auto canonicalDestination = PhysicalPath_nid_no_patch(destination, error);
         if (error) return FilesystemError(error);
         const auto relative = canonicalDestination.lexically_relative(canonicalSource);
         if (!relative.empty() && *relative.begin() != "..") return GuestEinval;
@@ -471,7 +451,7 @@ int RenamePath(const std::filesystem::path& source, const std::filesystem::path&
     if (destinationExists && IsOtherHardLink_nid_no_patch(source, destination)) return 0;
     if (destinationExists && !sameFile && destinationIsDirectory) {
         error.clear();
-        if (!fs::is_empty(destination, error)) {
+        if (!DirectoryIsEmpty_nid_no_patch(destination, error)) {
             return error ? FilesystemError(error) : GuestEnotempty;
         }
     }
@@ -1260,7 +1240,8 @@ int APS5_VABI unlinkat_nid_postfix(int fd, const char* path, int flag) {
             return static_cast<int>(Fail(GuestEnoent));
         }
 #ifdef _WIN32
-        if (!DirectoryIsEmpty(native, statusError)) return static_cast<int>(Fail(GuestEnotempty));
+        statusError.clear();
+        if (!DirectoryIsEmpty_nid_no_patch(native, statusError)) return static_cast<int>(Fail(statusError ? FilesystemError(statusError) : GuestEnotempty));
         struct _stat64 status{};
         const bool unlocked = ::_wstat64(native.c_str(), &status) == 0 && !(status.st_mode & _S_IWRITE) &&
             ::_wchmod(native.c_str(), _S_IREAD | _S_IWRITE) == 0;
