@@ -849,6 +849,7 @@ struct Request::State {
         }
         if (result < 0) return result;
         if (!url.secure) return 0;
+        Require((settings.verifyFlags & ~0x3du) == 0, "sceHttp2: SSL verification options outside 0x3d are not modelled");
         ssl = sceSslCreateConnection(sslContext, socket, url.host.c_str());
         Require(ssl > 0, "sceHttp2: SSL context or connection unavailable");
         Require(SslTrustSystemRoots_nid_no_patch(ssl) == 0, "sceHttp2: system CA list unavailable");

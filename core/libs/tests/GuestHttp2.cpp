@@ -419,24 +419,30 @@ int main(int argc, char** argv) {
         Require(sceHttp2SslEnableOption(id, 0x3d) == 0);
         Require(sceHttp2SslDisableOption(id, 0x20) == 0);
         Require(Throws([&] { sceHttp2SetMinSslVersion(id, 99); }));
-        for (const std::uint32_t flags : {0x40u, 0x200u, 0x400u, 0x1000u, 0x4000u, 0x80000000u}) {
+        for (const std::uint32_t flags : {0x40u, 0x200u, 0x400u, 0x1000u, 0x4000u, 0x8000u, 0x10000u, 0x80000000u}) {
             Require(sceHttp2SslEnableOption(id, flags) == InvalidValue);
             Require(sceHttp2SslDisableOption(id, flags) == InvalidValue);
         }
         Require(sceHttp2SslDisableOption(id, 0x100) == InvalidValue);
         for (const std::uint32_t flags : {0x2u, 0x80u, 0x100u, 0x2000u}) {
-            Require(Throws([&] { sceHttp2SslEnableOption(id, flags); }));
+            Require(sceHttp2SslEnableOption(id, flags) == 0);
         }
         for (const std::uint32_t flags : {0x2u, 0x80u, 0x2000u}) {
-            Require(Throws([&] { sceHttp2SslDisableOption(id, flags); }));
+            Require(sceHttp2SslDisableOption(id, flags) == 0);
         }
+        Require(sceHttp2SslEnableOption(id, 0x21bfu) == 0);
+        Require(sceHttp2SslDisableOption(id, 0x20bfu) == static_cast<int>(0x817B5224u));
     }
     Require(sceHttp2SslEnableOption(context, 0x3d) == 0);
     Require(sceHttp2SslDisableOption(context, 0x20) == 0);
+    Require(sceHttp2SslEnableOption(context, 0x2182u) == 0);
+    Require(sceHttp2SslDisableOption(context, 0x2082u) == 0);
     Require(sceHttp2SslEnableOption(context, 0x80000000) == InvalidValue);
     Require(sceHttp2SslEnableOption(-1, 0x40) == InvalidValue);
     Require(sceHttp2SslDisableOption(-1, 0x100) == InvalidValue);
     Require(sceHttp2SslEnableOption(-1, 0x4) == InvalidId);
+    Require(sceHttp2SslEnableOption(-1, 0x2182u) == InvalidId);
+    Require(sceHttp2SslDisableOption(-1, 0x2082u) == InvalidId);
     Http2MemoryPoolStats stats{1, 2, 3, 4};
     std::memset(reinterpret_cast<unsigned char*>(&stats) + 28, 0x5a, 4);
     Require(sceHttp2GetMemoryPoolStats(context, &stats) == 0);

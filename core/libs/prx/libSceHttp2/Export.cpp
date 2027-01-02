@@ -40,6 +40,7 @@ static constexpr int ERROR_TIMEOUT = static_cast<int>(0x817B1079);
 static constexpr int ERROR_ABORTED = static_cast<int>(0x817B1080);
 static constexpr int ERROR_HTTP_INVALID_VALUE = static_cast<int>(0x804311FE);
 static constexpr int ERROR_SSL_POOL_TOO_SMALL = static_cast<int>(0x817B121C);
+static constexpr int ERROR_SSL_OPTION_STATE = static_cast<int>(0x817B5224);
 static constexpr int ERROR_POOL_TOO_SMALL = static_cast<int>(0x817B121D);
 static constexpr int ERROR_NOT_CONNECTED = static_cast<int>(0x817B1065);
 static constexpr int ERROR_UNSUPPORTED_SCHEME = static_cast<int>(0x817B1061);
@@ -789,15 +790,15 @@ int APS5_VABI sceHttp2SetTimeOut(int id, uint32_t usec) {
 int APS5_VABI sceHttp2SslDisableOption(int id, uint32_t ssl_flags) {
     if (ssl_flags & 0xffffdf40u) return ERROR_INVALID_VALUE;
     return Update(id, __func__, [&](auto& settings) {
-        if (ssl_flags & ~0x3du) NotImplemented_nid_no_patch("sceHttp2SslDisableOption");
+        if ((ssl_flags & 0x25u) != 0 && (settings.verifyFlags & 0x100u) != 0) return ERROR_SSL_OPTION_STATE;
         settings.verifyFlags &= ~ssl_flags;
+        return 0;
     }, true);
 }
 
 int APS5_VABI sceHttp2SslEnableOption(int id, uint32_t ssl_flags) {
     if (ssl_flags & 0xffffde40u) return ERROR_INVALID_VALUE;
     return Update(id, __func__, [&](auto& settings) {
-        if (ssl_flags & ~0x3du) NotImplemented_nid_no_patch("sceHttp2SslEnableOption");
         settings.verifyFlags |= ssl_flags;
     }, true);
 }
