@@ -1,5 +1,9 @@
+import io
 import sys
+import tempfile
 import unittest
+from contextlib import redirect_stdout
+from types import SimpleNamespace
 from pathlib import Path
 from unittest import mock
 
@@ -23,6 +27,116 @@ class FakeLlvm:
 
 
 class DecoderReferenceTests(unittest.TestCase):
+    def run_main_error(self, header, opcodes, version_output):
+        output = io.StringIO()
+        with mock.patch.object(tool, "HEADER", header), mock.patch.object(tool, "OPCODES", opcodes), \
+                mock.patch.object(tool.subprocess, "run", return_value=SimpleNamespace(stdout=version_output)), \
+                mock.patch.object(sys, "argv", ["decoder_reference.py", "--llvm-mc", "fake-llvm-mc"]), \
+                redirect_stdout(output), self.assertRaises(SystemExit) as raised:
+            tool.main()
+        self.assertEqual(output.getvalue(), "")
+        self.assertTrue(str(raised.exception).startswith("decoder_reference: "))
+        self.assertNotIn("Traceback", str(raised.exception))
+        return str(raised.exception)
+
+    def run_main_check_error(self, header, opcodes, generated):
+        output = io.StringIO()
+        with mock.patch.object(tool, "HEADER", header), mock.patch.object(tool, "OPCODES", opcodes), \
+                mock.patch.object(tool, "regenerate", return_value=generated), \
+                mock.patch.object(tool.subprocess, "run", return_value=SimpleNamespace(stdout="LLVM version 20.1.0")), \
+                mock.patch.object(sys, "argv", ["decoder_reference.py", "--check"]), \
+                redirect_stdout(output), self.assertRaises(SystemExit) as raised:
+            tool.main()
+        self.assertEqual(output.getvalue(), "")
+        self.assertNotIn("Traceback", str(raised.exception))
+        return str(raised.exception)
+
+    def test_missing_llvm_version_marker_is_reported_without_rewriting_header(self):
+        with self.subTest("version marker"):
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                header = root / "reference.hpp"
+                header.write_text("sentinel", encoding="utf-8")
+                opcodes = root / "opcodes.hpp"
+                opcodes.write_text("enum class RdnaOpcode { SNop };", encoding="utf-8")
+                error = self.run_main_error(header, opcodes, "llvm-mc: custom build without version")
+                self.assertIn("fake-llvm-mc", error)
+                self.assertIn("llvm-mc: custom build without version", error)
+                self.assertEqual(header.read_text(encoding="utf-8"), "sentinel")
+
+    def test_standard_llvm_version_banner_is_preserved(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            header = root / "reference.hpp"
+            header.write_text("sentinel", encoding="utf-8")
+            opcodes = root / "opcodes.hpp"
+            opcodes.write_text("enum class RdnaOpcode { SNop };", encoding="utf-8")
+            output = io.StringIO()
+            with mock.patch.object(tool, "HEADER", header), mock.patch.object(tool, "OPCODES", opcodes), \
+                    mock.patch.object(tool, "regenerate", return_value="sentinel"), \
+                    mock.patch.object(tool.subprocess, "run", return_value=SimpleNamespace(stdout="LLVM version 20.1.0")), \
+                    mock.patch.object(sys, "argv", ["decoder_reference.py", "--llvm-mc", "llvm-mc"]), \
+                    redirect_stdout(output):
+                tool.main()
+            self.assertEqual(output.getvalue(), "0 instructions, llvm-mc 20.1.0\n")
+            self.assertEqual(header.read_text(encoding="utf-8"), "sentinel")
+
+    def test_missing_reference_header_is_reported_without_traceback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            header = root / "missing.hpp"
+            opcodes = root / "opcodes.hpp"
+            opcodes.write_text("enum class RdnaOpcode { SNop };", encoding="utf-8")
+            error = self.run_main_error(header, opcodes, "LLVM version 20.1.0")
+            self.assertIn("missing.hpp", error)
+
+    def test_missing_opcode_enum_is_reported_without_rewriting_header(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            header = root / "reference.hpp"
+            header.write_text("sentinel", encoding="utf-8")
+            opcodes = root / "opcodes.hpp"
+            opcodes.write_text("enum class OtherOpcode { SNop };", encoding="utf-8")
+            error = self.run_main_error(header, opcodes, "LLVM version 20.1.0")
+            self.assertIn("missing RdnaOpcode enum", error)
+            self.assertEqual(header.read_text(encoding="utf-8"), "sentinel")
+
+    def test_missing_table_markers_raise_contextual_errors(self):
+        with self.assertRaisesRegex(tool.TableError, "missing LlvmReadings table start"):
+            tool.render('Source = "old"', "llvm", [])
+        with self.assertRaisesRegex(tool.TableError, "missing LlvmReadings table end"):
+            tool.render('Source = "old"\nLlvmReadings[] = {\n', "llvm", [])
+        with self.assertRaisesRegex(tool.TableError, "missing Source marker"):
+            tool.render("LlvmReadings[] = {\n};\n", "llvm", [])
+
+    def test_check_diff_names_reordered_rows_and_shows_original_line_numbers(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            header = root / "reference.hpp"
+            header.write_text(HEADER, encoding="utf-8")
+            opcodes = root / "opcodes.hpp"
+            opcodes.write_text("enum class RdnaOpcode { SNop };", encoding="utf-8")
+            lines = HEADER.splitlines()
+            rows = [index for index, line in enumerate(lines) if line.startswith("    {Op::")]
+            first, second = rows[:2]
+            old_names = [tool.parse(lines[index] + "\n")[0][0] for index in (first, second)]
+            lines[first], lines[second] = lines[second], lines[first]
+            error = self.run_main_check_error(header, opcodes, "\n".join(lines) + "\n")
+            self.assertIn("@@ -", error)
+            self.assertTrue(all(name in error for name in old_names), error)
+            self.assertEqual(header.read_text(encoding="utf-8"), HEADER)
+
+    def test_check_diff_reports_truncation_count_without_writing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            header = root / "reference.hpp"
+            header.write_text(HEADER, encoding="utf-8")
+            opcodes = root / "opcodes.hpp"
+            opcodes.write_text("enum class RdnaOpcode { SNop };", encoding="utf-8")
+            error = self.run_main_check_error(header, opcodes, "\n".join(f"generated {i}" for i in range(300)))
+            self.assertIn("additional diff lines omitted", error)
+            self.assertEqual(header.read_text(encoding="utf-8"), HEADER)
+
     def test_every_opcode_follows_from_the_mnemonic(self):
         entries = tool.parse(HEADER)
         self.assertGreater(len(entries), 1900)
