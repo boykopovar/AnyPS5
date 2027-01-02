@@ -4415,6 +4415,7 @@ void VulkanDevice::PrepareForReplacement() {
         state->journalReplay->Wait();
         state->journalReplay.reset();
     }
+    DriverDetail::DropIdleComputePrebuilds();
     CloseHandoverRequests();
     DriverDetail::AwaitLibraryPrebuilds();
     Graphics::FlushCachedTextures(state->device);

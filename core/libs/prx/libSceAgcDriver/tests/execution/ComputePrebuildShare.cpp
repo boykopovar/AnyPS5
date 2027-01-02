@@ -80,12 +80,44 @@ void CheckLibraryPrebuildRunsBesideBlockedComputePrebuilds() {
     Require(gate->most == limit, std::to_string(gate->most) + " compute prebuilds ran at once, more than " + std::to_string(limit));
 }
 
+void CheckDroppedIdlePrebuildsNeverRun() {
+    if (PrebuildThreads() < 3) return;
+    const auto gate = std::make_shared<Gate>();
+    const OpenOnExit release{gate};
+    AgcDriver::DriverDetail::SubmitComputePrebuild([gate] {
+        std::unique_lock lock(gate->mutex);
+        ++gate->running;
+        gate->changed.notify_all();
+        gate->changed.wait(lock, [&] { return gate->open; });
+    });
+    std::unique_lock lock(gate->mutex);
+    Require(gate->changed.wait_for(lock, std::chrono::seconds(10), [&] { return gate->running == 1; }), "the blocked compute prebuild did not start");
+    lock.unlock();
+    const auto order = std::make_shared<std::string>();
+    const auto submit = [&](char name) {
+        return AgcDriver::DriverDetail::SubmitIdleComputePrebuild([gate, order, name] {
+            std::lock_guard built(gate->mutex);
+            *order += name;
+            gate->changed.notify_all();
+        });
+    };
+    Require(submit('a') && submit('b') && order.use_count() == 3, "the pool did not queue two idle prebuilds behind a running compute prebuild");
+    AgcDriver::DriverDetail::DropIdleComputePrebuilds();
+    Require(order.use_count() == 1, "dropping the queued idle prebuilds kept their work");
+    Require(submit('c'), "the pool refused an idle prebuild after a drop");
+    lock.lock();
+    gate->open = true;
+    gate->changed.notify_all();
+    Require(gate->changed.wait_for(lock, std::chrono::seconds(10), [&] { return !order->empty(); }) && *order == "c", "after a drop the idle prebuilds ran as '" + *order + "', expected only the later one");
+}
+
 }
 
 int main() {
     try {
         AgcDriver::DriverDetail::Driver::Get();
         CheckLibraryPrebuildRunsBesideBlockedComputePrebuilds();
+        CheckDroppedIdlePrebuildsNeverRun();
         AgcDriver::DriverDetail::CloseRegistrationPreparation();
         std::puts("compute prebuild share tests passed");
         return 0;

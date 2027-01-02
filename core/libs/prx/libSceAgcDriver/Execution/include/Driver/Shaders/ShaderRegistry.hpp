@@ -356,6 +356,8 @@ void PrioritizeLibraryPrebuilds(std::span<const std::uint64_t> programs);
 void SubmitComputePrebuild(std::function<void()> task);
 bool TrySubmitComputePrebuild(std::function<void()> task);
 bool SubmitPipelinePrebuild(std::function<void()> task);
+bool SubmitIdleComputePrebuild(std::function<void()> task);
+void DropIdleComputePrebuilds();
 void AwaitLibraryPrebuilds();
 void CloseRegistrationPreparation();
 unsigned RegistrationPreparationThreads();
