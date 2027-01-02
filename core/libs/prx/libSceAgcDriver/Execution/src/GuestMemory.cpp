@@ -6134,14 +6134,18 @@ void WriteChanged(std::uint64_t address, std::span<const std::byte> current, std
 
 static bool exchangeHeldPage(std::byte* destination, std::span<const std::byte> current, std::span<const std::byte> original, const auto& exchanged) {
     if (std::memcmp(destination, original.data(), original.size()) != 0) return false;
-    const auto exchange = [&]<typename Unit>(std::size_t at, Unit wanted) {
-        Unit held;
-        std::memcpy(&wanted, current.data() + at, sizeof(Unit));
-        std::memcpy(&held, original.data() + at, sizeof(Unit));
-        const std::atomic_ref<Unit> guest(*reinterpret_cast<Unit*>(destination + at));
-        if (wanted == held) return guest.load(std::memory_order_acquire) == held;
-        if (!guest.compare_exchange_strong(held, wanted)) return false;
-        exchanged(at, at + sizeof(Unit));
+    constexpr std::size_t WordBytes = sizeof(std::uint64_t);
+    const auto exchange = [&](std::size_t at, std::size_t before, std::size_t length) {
+        const std::atomic_ref<std::uint64_t> guest(*reinterpret_cast<std::uint64_t*>(destination + at - before));
+        auto held = guest.load(std::memory_order_acquire);
+        for (;;) {
+            if (std::memcmp(reinterpret_cast<const std::byte*>(&held) + before, original.data() + at, length) != 0) return false;
+            auto wanted = held;
+            std::memcpy(reinterpret_cast<std::byte*>(&wanted) + before, current.data() + at, length);
+            if (wanted == held) return true;
+            if (guest.compare_exchange_strong(held, wanted)) break;
+        }
+        exchanged(at, at + length);
         return true;
     };
     constexpr std::size_t UnchangedRun = 64;
@@ -6151,9 +6155,10 @@ static bool exchangeHeldPage(std::byte* destination, std::span<const std::byte> 
             at += UnchangedRun;
             continue;
         }
-        const bool word = reinterpret_cast<std::uintptr_t>(destination + at) % sizeof(std::uint64_t) == 0 && current.size() - at >= sizeof(std::uint64_t);
-        if (!(word ? exchange(at, std::uint64_t{}) : exchange(at, std::uint8_t{}))) return false;
-        at += word ? sizeof(std::uint64_t) : 1u;
+        const auto before = reinterpret_cast<std::uintptr_t>(destination + at) % WordBytes;
+        const auto length = std::min(WordBytes - before, current.size() - at);
+        if (!exchange(at, before, length)) return false;
+        at += length;
     }
     return true;
 }
