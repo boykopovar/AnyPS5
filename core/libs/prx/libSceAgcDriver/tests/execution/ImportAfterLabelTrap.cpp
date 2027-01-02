@@ -44,7 +44,7 @@ namespace {
 using namespace AgcDriver::Graphics;
 namespace Memory = AgcDriver::GuestMemory;
 constexpr std::size_t Unit = 65536;
-constexpr std::size_t HalfBytes = 2 * Unit;
+constexpr std::size_t HalfBytes = 32 * Unit;
 constexpr std::size_t BlockBytes = 2 * HalfBytes;
 constexpr std::uint32_t Side = 32;
 constexpr std::size_t TexelBytes = Side * Side * 4;
@@ -582,7 +582,7 @@ bool RunLabelAfterRefusal(AgcDriver::VulkanDevice& device, bool unrelatedMap, bo
         auto aliasResource = resource;
         if (taller) aliasResource.height = 2 * blockSide;
         alias = StorageTexture::Create(context, detiler, aliasResource, 0);
-        Require(alias->GuestBytes() == (taller ? HalfBytes : bytes), Text("the alias has an unexpected size"));
+        Require(alias->GuestBytes() == (taller ? 2 * Unit : bytes), Text("the alias has an unexpected size"));
         alias->Refresh();
         Require(image->HasUnstoredResults() && trapped(), Text("the alias took the results of the trapped image through guest memory"));
         RecordClear(context, recorder, alias, 0x43);
@@ -627,7 +627,7 @@ bool RunLabelAfterRefusal(AgcDriver::VulkanDevice& device, bool unrelatedMap, bo
             recorder.Sync();
             Require(!trapped(), Text(taller ? "the label after a refused import did not store the larger alias that took the read trap" : "a read trap stayed after the alias that took it was stored"));
             Require(holds(0x43) && !alias->HasUnstoredResults(), Text("the results of the alias were not stored"));
-            if (taller) Require(static_cast<std::size_t>(std::count(block.Data() + Unit, block.Data() + HalfBytes, std::uint8_t{0x43})) >= TexelBytes, Text("the added block of the larger alias was not stored"));
+            if (taller) Require(static_cast<std::size_t>(std::count(block.Data() + Unit, block.Data() + 2 * Unit, std::uint8_t{0x43})) >= TexelBytes, Text("the added block of the larger alias was not stored"));
         } else {
             Require(StorageTexture::DiscardPendingInside(resource.baseAddress, bytes) == 1 && !alias->HasUnstoredResults(), Text("the results of the alias were not discarded"));
             Require(!trapped(), Text("a read trap stayed after the results of the alias that took it were discarded"));
