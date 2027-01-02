@@ -369,12 +369,14 @@ std::string Text(XmlString string) {
 std::string NodeName(const XmlNode* node) {
     XmlString result{reinterpret_cast<const char*>(1), 7};
     Require(_ZNK3sce3Xml3Dom4Node11getNodeNameEv(&result, node) == &result, "getNodeName returns its result pointer");
+    if (result.buffer == nullptr) Require(result.size == 0, "null getNodeName clears size");
     return Text(result);
 }
 
 std::string NodeValue(const XmlNode* node) {
     XmlString result{reinterpret_cast<const char*>(1), 7};
     Require(_ZNK3sce3Xml3Dom4Node12getNodeValueEv(&result, node) == &result, "getNodeValue returns its result pointer");
+    if (result.buffer == nullptr) Require(result.size == 0, "null getNodeValue clears size");
     return Text(result);
 }
 
@@ -653,6 +655,7 @@ void TestWritableNodeMutations() {
     _ZNK3sce3Xml3Dom8Document10getDocRootEv(&docRootId, &doc);
     XmlNode docRoot{};
     _ZN3sce3Xml3Dom4NodeC1ENS1_6NodeIdE(&docRoot, docRootId);
+    Require(_ZNK3sce3Xml3Dom4Node11getNodeTypeEv(&docRoot) == 0u && NodeName(&docRoot) == "xml", "writable docRoot type 0 and xml name");
 
     const XmlString rootName = MakeStr("items");
     const XmlString aName = MakeStr("a");
@@ -662,12 +665,21 @@ void TestWritableNodeMutations() {
 
     XmlNodeId rootId{};
     _ZN3sce3Xml3Dom8Document13createElementEPKNS0_6StringEPKNS0_13AttributeListES5_(&rootId, &doc, &rootName, nullptr, nullptr);
+    XmlNode root{};
+    _ZN3sce3Xml3Dom4NodeC1ENS1_6NodeIdE(&root, rootId);
+    Require(_ZNK3sce3Xml3Dom4Node11getNodeTypeEv(&root) == 5u && DocumentType(&doc, rootId) == 5, "unattached created root has type 5");
+    Require(NodeName(&root) == "<null>", "unattached created root element getNodeName is null");
+    Require(DocumentRead(&_ZNK3sce3Xml3Dom8Document11getNodeNameENS1_6NodeIdE, &doc, rootId) == "items", "unattached created root element document getNodeName");
+    Require(NodeValue(&root) == "<null>", "unattached created root element getNodeValue is null");
+
     XmlNodeId appendedRoot{};
     _ZN3sce3Xml3Dom4Node11appendChildENS1_6NodeIdE(&appendedRoot, &docRoot, rootId);
     Require(appendedRoot.second == rootId.second, "appendChild root onto docRoot");
 
-    XmlNode root{};
-    _ZN3sce3Xml3Dom4NodeC1ENS1_6NodeIdE(&root, rootId);
+    Require(_ZNK3sce3Xml3Dom4Node11getNodeTypeEv(&root) == 5u && DocumentType(&doc, rootId) == 5, "created root has type 5");
+    Require(NodeName(&root) == "<null>", "created root element getNodeName is null");
+    Require(DocumentRead(&_ZNK3sce3Xml3Dom8Document11getNodeNameENS1_6NodeIdE, &doc, rootId) == "items", "created root element document getNodeName");
+    Require(NodeValue(&root) == "<null>", "created root element getNodeValue is null");
 
     XmlNodeId aId{};
     XmlNodeId bId{};
@@ -690,6 +702,24 @@ void TestWritableNodeMutations() {
     _ZN3sce3Xml3Dom4NodeC1ENS1_6NodeIdE(&bNode, bId);
     _ZN3sce3Xml3Dom4Node11appendChildENS1_6NodeIdE(&res, &bNode, textId);
     Require(res.second == textId.second, "append text to b");
+    Require(_ZNK3sce3Xml3Dom4Node11getNodeTypeEv(&bNode) == 5u, "created child element has type 5");
+    Require(NodeName(&bNode) == "<null>", "created child element getNodeName is null");
+    Require(DocumentRead(&_ZNK3sce3Xml3Dom8Document11getNodeNameENS1_6NodeIdE, &doc, bId) == "b", "created child element document getNodeName");
+    Require(NodeValue(&bNode) == "<null>", "created child element getNodeValue is null");
+
+    const XmlString dName = MakeStr("d");
+    XmlNodeId dId{};
+    _ZN3sce3Xml3Dom8Document15addElementChildENS1_6NodeIdEPKNS0_6StringEPKNS0_13AttributeListES6_(&dId, &doc, rootId, &dName, nullptr, nullptr);
+    XmlNode dNode{};
+    _ZN3sce3Xml3Dom4NodeC1ENS1_6NodeIdE(&dNode, dId);
+    Require(_ZNK3sce3Xml3Dom4Node11getNodeTypeEv(&dNode) == 5u && DocumentType(&doc, dId) == 5, "addElementChild has type 5");
+    Require(NodeName(&dNode) == "<null>", "addElementChild getNodeName is null");
+    Require(DocumentRead(&_ZNK3sce3Xml3Dom8Document11getNodeNameENS1_6NodeIdE, &doc, dId) == "d", "addElementChild document getNodeName");
+    Require(NodeValue(&dNode) == "<null>", "addElementChild getNodeValue is null");
+    _ZN3sce3Xml3Dom4NodeD1Ev(&dNode);
+    _ZN3sce3Xml3Dom8Document11removeChildENS1_6NodeIdES3_(&res, &doc, dId, rootId);
+    Require(res.second == dId.second, "removeChild returns d");
+    Require(_ZN3sce3Xml3Dom8Document13recurseDeleteENS1_6NodeIdE(&doc, dId) == 0, "recurseDelete d");
 
     XmlSerializeParameter param{0, 0, 0};
     XmlString xml{};
@@ -723,6 +753,10 @@ void TestWritableNodeMutations() {
     XmlNodeId removed{};
     _ZN3sce3Xml3Dom4Node11removeChildENS1_6NodeIdE(&removed, &root, bId);
     Require(removed.second == bId.second, "removeChild returns removed node");
+    Require(_ZNK3sce3Xml3Dom4Node11getNodeTypeEv(&bNode) == 5u, "detached element keeps type 5");
+    Require(NodeName(&bNode) == "<null>", "detached element getNodeName is null");
+    Require(DocumentRead(&_ZNK3sce3Xml3Dom8Document11getNodeNameENS1_6NodeIdE, &doc, bId) == "b", "detached element document getNodeName");
+    Require(NodeValue(&bNode) == "<null>", "detached element getNodeValue is null");
     Require(_ZN3sce3Xml3Dom8Document9serializeEPKNS0_18SerializeParameterEPNS0_6StringE(&doc, &param, &xml) == 0, "serialize after removeChild");
     Require(AsString(xml) == "<items k=\"v\"><a/><c/></items>", "serialized order after removing b");
 
@@ -731,8 +765,62 @@ void TestWritableNodeMutations() {
     Require(IdIsNull(missingRemove), "removing already detached child returns null");
     Require(_ZNK3sce3Xml3Dom8Document9getStatusEv(&doc) == static_cast<int>(0x80850201), "missing child sets DomNodeNotFound");
 
-    _ZN3sce3Xml3Dom8Document13recurseDeleteENS1_6NodeIdE(&doc, bId);
+    Require(_ZN3sce3Xml3Dom8Document13recurseDeleteENS1_6NodeIdE(&doc, bId) == 0, "recurseDelete b");
+    Require(_ZNK3sce3Xml3Dom4Node11getNodeTypeEv(&bNode) == 0xffffffffu, "deleted element has invalid node type");
+    Require(NodeName(&bNode) == "<null>", "deleted element getNodeName is null");
+    Require(DocumentRead(&_ZNK3sce3Xml3Dom8Document11getNodeNameENS1_6NodeIdE, &doc, bId) == "<null>", "deleted element document getNodeName is null");
     _ZN3sce3Xml3Dom4NodeD1Ev(&bNode);
+    _ZN3sce3Xml3Dom4NodeD1Ev(&root);
+    _ZN3sce3Xml3Dom4NodeD1Ev(&docRoot);
+    _ZN3sce3Xml3Dom8DocumentD1Ev(&doc);
+}
+
+void TestSetWritableNodeNames() {
+    Fixture f;
+    Require(f.Parse("<root a=\"1\"><x>old</x></root>") == 0, "parse before setWritable");
+    XmlHandle doc{nullptr};
+    _ZN3sce3Xml3Dom15DocumentBuilder11getDocumentEv(&doc, &f.builder);
+    XmlNodeId docRootId{};
+    _ZN3sce3Xml3Dom8Document11setWritableEv(&docRootId, &doc);
+    Require(!IdIsNull(docRootId), "setWritable returns docRoot");
+
+    XmlNode docRoot{};
+    _ZN3sce3Xml3Dom4NodeC1ENS1_6NodeIdE(&docRoot, docRootId);
+    Require(_ZNK3sce3Xml3Dom4Node11getNodeTypeEv(&docRoot) == 0u, "converted docRoot has type 0");
+    Require(NodeName(&docRoot) == "xml" && NodeValue(&docRoot) == "version=\"1.0\"", "converted docRoot name and value");
+
+    const XmlNodeId rootId = Root(&doc);
+    XmlNode root{};
+    _ZN3sce3Xml3Dom4NodeC1ENS1_6NodeIdE(&root, rootId);
+    Require(_ZNK3sce3Xml3Dom4Node11getNodeTypeEv(&root) == 4u, "parsed root keeps type 4");
+    Require(NodeName(&root) == "root" && DocumentRead(&_ZNK3sce3Xml3Dom8Document11getNodeNameENS1_6NodeIdE, &doc, rootId) == "root", "converted type 4 element name");
+    Require(NodeValue(&root) == "<null>", "converted type 4 element value");
+
+    XmlNodeId attrId{};
+    _ZNK3sce3Xml3Dom8Document12getFirstAttrENS1_6NodeIdE(&attrId, &doc, rootId);
+    XmlNode attr{};
+    _ZN3sce3Xml3Dom4NodeC1ENS1_6NodeIdE(&attr, attrId);
+    Require(_ZNK3sce3Xml3Dom4Node11getNodeTypeEv(&attr) == 1u, "converted attribute keeps type 1");
+    Require(NodeName(&attr) == "a" && NodeValue(&attr) == "1", "converted attribute name and value");
+
+    XmlNode textNode{};
+    _ZN3sce3Xml3Dom4NodeC1ENS1_6NodeIdE(&textNode, FirstChild(&doc, FirstChild(&doc, rootId)));
+    Require(_ZNK3sce3Xml3Dom4Node11getNodeTypeEv(&textNode) == 8u, "converted text node keeps type 8");
+    Require(NodeName(&textNode) == "<null>" && NodeValue(&textNode) == "old", "converted text node name and value");
+
+    const XmlString addedName = MakeStr("added");
+    XmlNodeId addedId{};
+    _ZN3sce3Xml3Dom8Document15addElementChildENS1_6NodeIdEPKNS0_6StringEPKNS0_13AttributeListES6_(&addedId, &doc, rootId, &addedName, nullptr, nullptr);
+    XmlNode addedNode{};
+    _ZN3sce3Xml3Dom4NodeC1ENS1_6NodeIdE(&addedNode, addedId);
+    Require(_ZNK3sce3Xml3Dom4Node11getNodeTypeEv(&addedNode) == 5u && DocumentType(&doc, addedId) == 5, "added element after setWritable has type 5");
+    Require(NodeName(&addedNode) == "<null>", "added type 5 element getNodeName is null");
+    Require(DocumentRead(&_ZNK3sce3Xml3Dom8Document11getNodeNameENS1_6NodeIdE, &doc, addedId) == "added", "added type 5 element document getNodeName");
+    Require(NodeValue(&addedNode) == "<null>", "added type 5 element value is null");
+
+    _ZN3sce3Xml3Dom4NodeD1Ev(&addedNode);
+    _ZN3sce3Xml3Dom4NodeD1Ev(&textNode);
+    _ZN3sce3Xml3Dom4NodeD1Ev(&attr);
     _ZN3sce3Xml3Dom4NodeD1Ev(&root);
     _ZN3sce3Xml3Dom4NodeD1Ev(&docRoot);
     _ZN3sce3Xml3Dom8DocumentD1Ev(&doc);
@@ -745,6 +833,7 @@ int main() {
     TestNavigation();
     TestTraversalAndOwnerDocument();
     TestWritableNodeMutations();
+    TestSetWritableNodeNames();
     std::puts("guest_xml_node: all checks passed");
     return 0;
 }

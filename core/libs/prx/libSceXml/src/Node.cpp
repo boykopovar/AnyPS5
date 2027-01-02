@@ -2,6 +2,7 @@
 
 #include "prx/libSceXml/src/Document.hpp"
 #include "prx/libSceXml/src/NodeList.hpp"
+#include "prx/libSceXml/src/WritableTree.hpp"
 
 #include "prx/libc/include/General.hpp"
 
@@ -13,8 +14,6 @@
 namespace XmlDom {
 
 namespace {
-
-constexpr std::uint32_t InvalidNodeType = 0xffffffff;
 
 Generation* GenerationOf(const XmlNode* self) {
     if (self->id.first == nullptr) return nullptr;
@@ -81,7 +80,7 @@ void NodeDestroy(XmlNode*) {
 std::uint32_t NodeTypeOf(const XmlNode* self) {
     const XmlNode local = ReadGuestNode(self, "sce::Xml::Dom::Node::getNodeType");
     const Generation* generation = GenerationOf(&local);
-    if (generation == nullptr) return InvalidNodeType;
+    if (generation == nullptr) return InvalidNodeTypeValue;
     return GenerationNodeType(*generation, local.id);
 }
 
@@ -113,9 +112,6 @@ XmlNodeId* NodeRelative(XmlNodeId* result, const XmlNode* self, NodeQuery query,
 
 namespace {
 
-constexpr std::uint32_t DeclarationNode = 0;
-constexpr std::uint32_t AttributeNode = 1;
-constexpr std::uint32_t ElementNode = 4;
 constexpr char DeclarationName[] = "xml";
 constexpr char DeclarationValue[] = "version=\"1.0\"";
 
@@ -139,9 +135,9 @@ XmlString* NodeName(XmlString* result, const XmlNode* self, const char* function
     Generation* generation = LiveGeneration(result, local);
     if (generation == nullptr) return SetConstant(result, nullptr, 0, function);
     switch (GenerationNodeType(*generation, local.id)) {
-    case DeclarationNode: return SetConstant(result, DeclarationName, sizeof(DeclarationName) - 1, function);
-    case ElementNode: return GenerationString(result, *generation, StringQuery::NodeName, local.id, function);
-    case AttributeNode: return GenerationString(result, *generation, StringQuery::AttributeName, local.id, function);
+    case NodeTypeDocument: return SetConstant(result, DeclarationName, sizeof(DeclarationName) - 1, function);
+    case NodeTypeElement: return GenerationString(result, *generation, StringQuery::NodeName, local.id, function);
+    case NodeTypeAttribute: return GenerationString(result, *generation, StringQuery::AttributeName, local.id, function);
     default: return SetConstant(result, nullptr, 0, function);
     }
 }
@@ -152,8 +148,8 @@ XmlString* NodeValue(XmlString* result, const XmlNode* self, const char* functio
     Generation* generation = LiveGeneration(result, local);
     if (generation == nullptr) return SetConstant(result, nullptr, 0, function);
     switch (GenerationNodeType(*generation, local.id)) {
-    case DeclarationNode: return SetConstant(result, DeclarationValue, sizeof(DeclarationValue) - 1, function);
-    case AttributeNode: return GenerationString(result, *generation, StringQuery::AttributeValue, local.id, function);
+    case NodeTypeDocument: return SetConstant(result, DeclarationValue, sizeof(DeclarationValue) - 1, function);
+    case NodeTypeAttribute: return GenerationString(result, *generation, StringQuery::AttributeValue, local.id, function);
     default: return GenerationString(result, *generation, StringQuery::Text, local.id, function);
     }
 }
