@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <stdexcept>
 #include <unordered_map>
@@ -55,6 +56,27 @@ ResolvedSem resolveSem(PthreadSem* sem) {
     return {it->second, 0};
 }
 
+struct WaitStateLock {
+    std::mutex& mutex;
+#ifndef _WIN32
+    std::optional<TimedWait::DeliveryDeferral> deferral{};
+#endif
+
+    void lock() {
+#ifndef _WIN32
+        deferral.emplace();
+#endif
+        mutex.lock();
+    }
+
+    void unlock() {
+        mutex.unlock();
+#ifndef _WIN32
+        deferral.reset();
+#endif
+    }
+};
+
 struct SemaphoreWaitCleanupContext {
     std::shared_ptr<PthreadSemPrivate> owner;
     bool waiterRegistered = false;
@@ -66,9 +88,12 @@ static const auto CleanupSemaphoreWait = [](void* argument) APS5_VABI {
         return;
     auto* owner = context->owner.get();
     if (context->waiterRegistered) {
-        std::lock_guard lock(owner->_mutex);
+        WaitStateLock stateLock{owner->_mutex};
+        std::lock_guard lock(stateLock);
         if (owner->_waiters > 0)
             --owner->_waiters;
+        if (!owner->_destroyed && owner->_count > 0 && owner->_waiters > 0)
+            owner->_cv.NotifyOne();
         context->waiterRegistered = false;
     }
     context->owner.reset();
@@ -80,6 +105,14 @@ void finishSemaphoreWait(PthreadSemPrivate* sem, SemaphoreWaitCleanupContext& co
         context.waiterRegistered = false;
     }
     ThreadCancel::CleanupRestore(cleanupMark);
+}
+
+void releaseSemaphoreWait(std::unique_lock<WaitStateLock>& lock, SemaphoreWaitCleanupContext& cleanupContext) {
+    lock.unlock();
+    cleanupContext.owner.reset();
+#ifndef _WIN32
+    TimedWait::DeliverDeferred();
+#endif
 }
 
 }
@@ -154,9 +187,12 @@ int APS5_VABI scePthreadSemWait(PthreadSem* sem) {
         return resolved.error;
     SemaphoreWaitCleanupContext cleanupContext{std::move(resolved.owner), false};
     auto* current = cleanupContext.owner.get();
-    std::unique_lock lock(current->_mutex);
-    if (current->_destroyed)
+    WaitStateLock stateLock{current->_mutex};
+    std::unique_lock lock(stateLock);
+    if (current->_destroyed) {
+        releaseSemaphoreWait(lock, cleanupContext);
         return invalidSem();
+    }
     ++current->_waiters;
     cleanupContext.waiterRegistered = true;
     CleanupHandler cleanup{};
@@ -166,16 +202,20 @@ int APS5_VABI scePthreadSemWait(PthreadSem* sem) {
         ThreadCancel::WaitUntil(current->_cv, lock, std::nullopt, [&] { return current->_count > 0 || current->_destroyed; });
         if (current->_destroyed) {
             finishSemaphoreWait(current, cleanupContext, cleanupMark);
+            releaseSemaphoreWait(lock, cleanupContext);
             return invalidSem();
         }
         --current->_count;
         finishSemaphoreWait(current, cleanupContext, cleanupMark);
+        releaseSemaphoreWait(lock, cleanupContext);
         return 0;
     } catch (...) {
         if (cleanupContext.waiterRegistered) {
             if (!lock.owns_lock())
                 lock.lock();
             --current->_waiters;
+            if (!current->_destroyed && current->_count > 0 && current->_waiters > 0)
+                current->_cv.NotifyOne();
             cleanupContext.waiterRegistered = false;
         }
         ThreadCancel::CleanupRestore(cleanupMark);
@@ -204,9 +244,12 @@ int APS5_VABI scePthreadSemTimedwait(PthreadSem* sem, KernelUseconds usec) {
         return resolved.error;
     SemaphoreWaitCleanupContext cleanupContext{std::move(resolved.owner), false};
     auto* current = cleanupContext.owner.get();
-    std::unique_lock lock(current->_mutex);
-    if (current->_destroyed)
+    WaitStateLock stateLock{current->_mutex};
+    std::unique_lock lock(stateLock);
+    if (current->_destroyed) {
+        releaseSemaphoreWait(lock, cleanupContext);
         return invalidSem();
+    }
     ++current->_waiters;
     cleanupContext.waiterRegistered = true;
     CleanupHandler cleanup{};
@@ -216,20 +259,25 @@ int APS5_VABI scePthreadSemTimedwait(PthreadSem* sem, KernelUseconds usec) {
         const auto acquired = ThreadCancel::WaitUntil(current->_cv, lock, TimedWait::DeadlineNanos(usec), [&] { return current->_count > 0 || current->_destroyed; });
         if (current->_destroyed) {
             finishSemaphoreWait(current, cleanupContext, cleanupMark);
+            releaseSemaphoreWait(lock, cleanupContext);
             return failWithErrno(sceTimedOut, 60);
         }
         if (!acquired) {
             finishSemaphoreWait(current, cleanupContext, cleanupMark);
+            releaseSemaphoreWait(lock, cleanupContext);
             return failWithErrno(sceTimedOut, 60);
         }
         --current->_count;
         finishSemaphoreWait(current, cleanupContext, cleanupMark);
+        releaseSemaphoreWait(lock, cleanupContext);
         return 0;
     } catch (...) {
         if (cleanupContext.waiterRegistered) {
             if (!lock.owns_lock())
                 lock.lock();
             --current->_waiters;
+            if (!current->_destroyed && current->_count > 0 && current->_waiters > 0)
+                current->_cv.NotifyOne();
             cleanupContext.waiterRegistered = false;
         }
         ThreadCancel::CleanupRestore(cleanupMark);
