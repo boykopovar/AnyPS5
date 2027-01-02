@@ -71,6 +71,8 @@ struct TableColumn {
     std::vector<KeyDomain> keyDomains;
     bool unkeyed = false;
     bool indirect = false;
+    bool laneKey = false;
+    bool implicitDerivatives = false;
     std::uint32_t indirectOffset = 0;
     std::uint32_t indirectImmediate = 0;
     std::vector<PointerHop> pointerHops;
@@ -84,7 +86,7 @@ struct TableColumn {
     bool dynamic = false;
 
     bool operator==(const TableColumn& other) const {
-        return dynamic == other.dynamic && heapSource == other.heapSource && stride == other.stride && addend == other.addend && offset == other.offset && dwordCount == other.dwordCount && sampler == other.sampler && address == other.address && buffer == other.buffer && indirect == other.indirect && indirectOffset == other.indirectOffset && indirectImmediate == other.indirectImmediate && pointerHops == other.pointerHops && pointerChases == other.pointerChases && pointerChaseDepth == other.pointerChaseDepth && foldedAddend == other.foldedAddend && foldedCarry == other.foldedCarry && selected == other.selected && selection == other.selection && pointerKeyed == other.pointerKeyed;
+        return dynamic == other.dynamic && heapSource == other.heapSource && stride == other.stride && addend == other.addend && offset == other.offset && dwordCount == other.dwordCount && sampler == other.sampler && address == other.address && buffer == other.buffer && indirect == other.indirect && laneKey == other.laneKey && implicitDerivatives == other.implicitDerivatives && indirectOffset == other.indirectOffset && indirectImmediate == other.indirectImmediate && pointerHops == other.pointerHops && pointerChases == other.pointerChases && pointerChaseDepth == other.pointerChaseDepth && foldedAddend == other.foldedAddend && foldedCarry == other.foldedCarry && selected == other.selected && selection == other.selection && pointerKeyed == other.pointerKeyed;
     }
 };
 

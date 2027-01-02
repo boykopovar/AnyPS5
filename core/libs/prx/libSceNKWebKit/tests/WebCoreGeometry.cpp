@@ -1159,6 +1159,36 @@ static void TestAffineTransform() {
     Require(AlmostEqual(tm.m_matrix[1][1], 3.0));
 }
 
+static void TestRectanglesOutOfRange() {
+    const WebCore::AffineTransform quarterTurn{{0.0, 1.0, -1.0, 0.0, 0.0, 0.0}};
+    const WebCore::FloatRect endless{{0.0f, 0.0f}, {std::numeric_limits<float>::infinity(), 10.0f}};
+    const WebCore::FloatRect turned = _ZNK7WebCore15AffineTransform7mapRectERKNS_9FloatRectE(&quarterTurn, endless);
+    Require(turned.x() == 0.0f && turned.y() == 0.0f && turned.width() == 0.0f && std::isinf(turned.height()));
+    const WebCore::AffineTransform backTurn{{0.0, -1.0, 1.0, 0.0, 0.0, 0.0}};
+    const WebCore::FloatRect turnedBack = _ZNK7WebCore15AffineTransform7mapRectERKNS_9FloatRectE(&backTurn, endless);
+    Require(turnedBack.x() == 0.0f && turnedBack.width() == 0.0f && std::isinf(turnedBack.y()) && std::isinf(turnedBack.height()));
+
+    const WebCore::AffineTransform widen{{5.0, 0.0, 0.0, 1.0, 0.0, 0.0}};
+    const WebCore::IntSize size = _ZNK7WebCore15AffineTransform7mapSizeERKNS_7IntSizeE(&widen, WebCore::IntSize{1 << 30, 3});
+    Require(size.m_width == 1 << 30 && size.m_height == 3);
+    const WebCore::IntPoint point = _ZNK7WebCore15AffineTransform8mapPointERKNS_8IntPointE(&widen, WebCore::IntPoint{1 << 30, 3});
+    Require(point.m_x == 1 << 30 && point.m_y == 3);
+
+    const WebCore::IntRect centered{WebCore::IntPoint{-(1 << 30), 0}, WebCore::IntSize{std::numeric_limits<int>::max(), 2}};
+    const WebCore::IntRect rect = _ZNK7WebCore15AffineTransform7mapRectERKNS_7IntRectE(&widen, centered);
+    Require(rect.m_location.m_x == std::numeric_limits<int>::min() && rect.m_size.m_width == std::numeric_limits<int>::max());
+    Require(rect.m_location.m_y == 0 && rect.m_size.m_height == 2);
+}
+
+static void TestAspectRatioAddsEachSideAlone() {
+    const WebCore::FloatRect wide{{0.0f, 0.0f}, {2.1f, 10.0f}};
+    const WebCore::FloatRect inside = _ZN7WebCore36largestRectWithAspectRatioInsideRectEfRKNS_9FloatRectE(1.0f, wide);
+    Require(inside.width() == 2.1f && inside.height() == 0x1.0cccce0p+1f);
+    const WebCore::FloatRect tall{{0.0f, 0.0f}, {10.0f, 2.1f}};
+    const WebCore::FloatRect narrowed = _ZN7WebCore36largestRectWithAspectRatioInsideRectEfRKNS_9FloatRectE(1.0f, tall);
+    Require(narrowed.height() == 2.1f && narrowed.width() == 0x1.0cccce0p+1f);
+}
+
 static void TestTransformationMatrix() {
     WebCore::TransformationMatrix tm;
     Require(_ZNK7WebCore20TransformationMatrix12isInvertibleEv(&tm));
@@ -1448,6 +1478,8 @@ int main() {
     TestColor();
     TestColorGuestPointers();
     TestAffineTransform();
+    TestRectanglesOutOfRange();
+    TestAspectRatioAddsEachSideAlone();
     TestTransformationMatrix();
     TestApplyPerspective();
     TestMatrixTransformOperation();

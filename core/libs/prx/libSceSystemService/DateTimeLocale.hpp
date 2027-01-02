@@ -1,6 +1,7 @@
 #ifndef CORE_LIBS_PRX_LIBSCESYSTEMSERVICE_DATETIMELOCALE_HPP
 #define CORE_LIBS_PRX_LIBSCESYSTEMSERVICE_DATETIMELOCALE_HPP
 
+#include <cerrno>
 #include <charconv>
 #include <chrono>
 #include <cstdio>
@@ -353,7 +354,12 @@ inline bool EqualsAuto(std::string_view text) {
 inline int ParseSetting(const char* configured, std::string_view variable, std::string_view description, int last, int fallback, const std::function<int()>& host, std::string_view caller, bool acceptHost = false) {
     if (configured == nullptr || configured[0] == '\0') return fallback;
     const std::string_view text(configured);
-    if (EqualsAuto(text) || (acceptHost && EqualsIgnoreCase(text, "host"))) return host();
+    if (EqualsAuto(text) || (acceptHost && EqualsIgnoreCase(text, "host"))) {
+        const int savedErrno = errno;
+        const int format = host();
+        errno = savedErrno;
+        return format;
+    }
     int value = -1;
     const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
     if (error != std::errc{} || end != text.data() + text.size() || value < 0 || value > last) {

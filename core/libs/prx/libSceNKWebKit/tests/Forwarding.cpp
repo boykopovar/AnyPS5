@@ -110,6 +110,33 @@ static AllocationResult TestPlacement(Forward forward, const char* name) {
     }
 }
 
+static void TestImplementedDestructors() {
+    const NKWebKit::WtfAbi::String text = _ZN3WTF6String8fromUTF8EPKh(reinterpret_cast<const unsigned char*>("text"));
+    const unsigned references = text.impl->refCount;
+
+    alignas(NKWebKit::IsoAbi::WebVTTCue) std::byte cueStorage[sizeof(NKWebKit::IsoAbi::WebVTTCue)];
+    auto* const cue = reinterpret_cast<NKWebKit::IsoAbi::WebVTTCue*>(cueStorage);
+    const NKWebKit::MediaAbi::MediaTime time{};
+    _ZN7WebCore12ISOWebVTTCueC1ERKN3WTF9MediaTimeES4_(cue, time, time);
+    cue->cueText = text;
+    Require(text.impl->refCount == references + 2);
+    reinterpret_cast<Release>(&_ZN7WebCore12ISOWebVTTCueD1Ev)(cue);
+    Require(text.impl->refCount == references);
+
+    using NKWebKit::MimeTypeCacheAbi::MimeTypeCache;
+    alignas(MimeTypeCache) std::byte cacheStorage[sizeof(MimeTypeCache)];
+    auto* const cache = reinterpret_cast<MimeTypeCache*>(cacheStorage);
+    _ZN7WebCore13MIMETypeCacheC1Ev(cache);
+    {
+        NKWebKit::WtfAbi::Vector<NKWebKit::WtfAbi::String> types;
+        types.append(text);
+        _ZN7WebCore13MIMETypeCache17addSupportedTypesERKN3WTF6VectorINS1_6StringELm0ENS1_15CrashOnOverflowELm16ENS1_10FastMallocEEE(cache, types);
+    }
+    Require(text.impl->refCount == references + 2);
+    reinterpret_cast<Release>(&_ZN7WebCore13MIMETypeCacheD1Ev)(cache);
+    Require(text.impl->refCount == references);
+}
+
 static int FinishAllocationResults(const AllocationResult* results, std::size_t count) {
     std::size_t expectedStubs = 0;
     std::size_t implemented = 0;
@@ -131,7 +158,6 @@ static int FinishAllocationResults(const AllocationResult* results, std::size_t 
 }
 
 int main() {
-    RequireStub(&JSRemoteInspectorDisableAutoStart);
     RequireStub(&WKAccessibilityEnableEnhancedAccessibility);
     Require(WKContextGetApplicationCacheManager(nullptr) == WKWebsiteDataStoreGetDefaultDataStore());
     Require(WKContextGetKeyValueStorageManager(nullptr) == WKWebsiteDataStoreGetDefaultDataStore());
@@ -146,17 +172,10 @@ int main() {
     RequireStub(&_ZN3JSC22FullGCActivityCallbackD2Ev);
     RequireStub(&_ZN3JSC6JSLock12DropAllLocksC1ERNS_2VME);
     RequireStub(&_ZN3JSC6JSLock12DropAllLocksC2ERNS_2VME);
-    RequireStub(&_ZN7WebCore12ISOWebVTTCueD1Ev);
-    RequireStub(&_ZN7WebCore13MIMETypeCacheD1Ev);
     RequireStub(&_ZN7WebCore16HTMLMediaElement15clearMediaCacheERKN3WTF6StringENS1_8WallTimeE);
     RequireStub(&_ZN7WebCore26ISOProtectionSchemeInfoBoxD1Ev);
     RequireStub(&_ZN7WebCore30InspectorInstrumentationWebKit16interceptRequestERNS_14ResourceLoaderEON3WTF8FunctionIFvRKNS_15ResourceRequestEEEE);
     RequireStub(&_ZN7WebCore36ISOProtectionSystemSpecificHeaderBoxC1ERKS0_);
-    RequireStub(&_ZN9Inspector15RemoteInspectorD1Ev);
-    RequireStub(&_ZN9Inspector20InjectedScriptModuleD1Ev);
-    RequireStub(&_ZN9Inspector20InjectedScriptModuleD2Ev);
-    RequireStub(&_ZN9Inspector22RemoteInspectionTargetD2Ev);
-    RequireStub(&_ZNK9Inspector15ScriptCallFrameeqERKS0_);
 
     auto* object = static_cast<std::uint8_t*>(reinterpret_cast<Allocate>(&_ZN3JSC19HeapSnapshotBuildernwEm)(128));
     Require(object != nullptr);
@@ -185,6 +204,8 @@ int main() {
     Require(reinterpret_cast<Value>(&WKUserMediaPermissionRequestAudioDeviceUIDs)() != nullptr);
     Require(reinterpret_cast<Value>(&WKUserMediaPermissionRequestVideoDeviceUIDs)() != nullptr);
     Require(WKMutableArrayCreate() != nullptr);
+
+    TestImplementedDestructors();
 
     const AllocationResult allocationResults[] = {
         TestAllocation(&_ZN7WebCore9GLContextnwEm, &_ZN7WebCore9GLContextdlEPv, "_ZN7WebCore9GLContextnwEm"),

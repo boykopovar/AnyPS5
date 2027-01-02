@@ -65,6 +65,7 @@ std::string TakePunctString(GuestLocale::String* (APS5_VABI *method)(GuestLocale
     GuestLocale::String value{};
     method(&value, reinterpret_cast<const TPunct*>(facet));
     const GuestStringRelease release(value);
+    if (value.size > std::string().max_size()) throw std::length_error("numpunct grouping length exceeds host string limit");
     return std::string(value.capacity > GuestLocale::StringInlineCapacity ? value.pointer : value.buffer, value.size);
 }
 

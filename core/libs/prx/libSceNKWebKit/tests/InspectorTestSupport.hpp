@@ -206,7 +206,8 @@ inline void RegisterGuestHeap() {
 }
 
 inline void RunTests(std::initializer_list<void (*)()> tests, std::source_location location = std::source_location::current()) {
-    Require(CountLibraryHeap(), location);
+    if (CanCountLibraryHeap) Require(CountLibraryHeap(), location);
+    else std::puts("skipped: only the Windows test counts the blocks of the library");
     RegisterGuestHeap();
     unsigned number = 0;
     for (void (*const test)() : tests) {

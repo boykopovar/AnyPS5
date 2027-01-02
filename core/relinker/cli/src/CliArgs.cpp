@@ -44,7 +44,7 @@ const char* Usage() {
            "  --executable <path>            Also convert another executable of the title. Repeatable.\n"
            "  --windows-fixed-base <address> Map the lowest load page at a fixed Windows address instead of 0x400000.\n"
            "  --linux-fixed-base <address>   Load the Linux executable at a fixed address instead of 0x400000.\n"
-           "  --linux-page-zero-alias        Linux: when the input's lowest PT_LOAD has p_vaddr 0 and the image is\n"
+           "  --linux-page-zero-alias        Linux: if a PT_LOAD at address 0 has nonzero p_memsz and the image is\n"
            "                                 rebased to a non-zero fixed base, map one page of it at address 0 too.\n"
            "  --macos-fixed-base <address>   Map the lowest load page of the macOS executable at a fixed address instead of 0x400000.\n"
            "\n"

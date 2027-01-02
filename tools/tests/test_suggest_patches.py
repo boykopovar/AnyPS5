@@ -568,8 +568,8 @@ class PatchAdvisorTests(unittest.TestCase):
     def test_invalid_optional_metadata_does_not_hide_valid_entry(self, run):
         invalid = (("id", "Bad ID", "id must match"), ("name", "line\nbreak", "name must be"),
                    ("category", ["fps"], "invalid category"), ("description", 7, "description must be"),
-                   ("tested", [{"stage": "gameplay", "result": "passed"}], "invalid tested record fields"),
-                   ("tested", [{"stage": "gameplay", "result": "passed", "evidence": "ran", "date": "2026-02-30"}], "tested date must be a valid calendar date"),
+                   ("tested", [{"stage": "gameplay", "result": "passed"}], "tested[0].evidence: invalid tested record fields"),
+                   ("tested", [{"stage": "gameplay", "result": "passed", "evidence": "ran", "date": "2026-02-30"}], "tested[0].date: tested date must be a valid calendar date"),
                    ("notes", "", "notes must be"), ("contributors", ["Ada", "ada"], "duplicate contributor"),
                    ("contributors", ["Alice", " alice "], "duplicate contributor"),
                    ("source", "file:///tmp/patch", "source must be an HTTPS URL"),
@@ -588,6 +588,22 @@ class PatchAdvisorTests(unittest.TestCase):
                 self.assertIn("Verified catalog entries: 1", output.getvalue())
                 self.assertIn(f"Catalog entry 2: {self.catalog / 'patch.toml'}", output.getvalue())
                 run.assert_called_once()
+
+    @patch.object(suggest_patches.subprocess, "run")
+    def test_advisor_identifies_the_invalid_test_record_and_keeps_neighbor(self, run):
+        invalid = dict(self.entry, tested=[
+            {"stage": "launch", "result": "passed", "evidence": "Reached title screen"},
+            {"stage": "gameplay", "result": "passed", "evidence": "Saved", "date": "2026-02-30"},
+        ])
+        self.write_index([invalid, self.entry])
+        run.return_value = subprocess.CompletedProcess([], 0, VERIFIED, "")
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.assertEqual(self.advise("--list-verified"), 0)
+        rendered = output.getvalue()
+        self.assertIn("Catalog entry 1 ('patch.toml'): rejected: tested[1].date: tested date must be a valid calendar date", rendered)
+        self.assertIn("Verified catalog entries: 1", rendered)
+        run.assert_called_once()
 
     @patch.object(suggest_patches.subprocess, "run")
     def test_duplicate_verified_ids_are_rejected_without_blocking_other_ids(self, run):
@@ -988,6 +1004,23 @@ class ValidateMetadataTests(unittest.TestCase):
             with self.subTest(source=source):
                 self.assertEqual(suggest_patches.validate_metadata({"source": source}), {"source": source})
 
+    def test_tested_errors_identify_the_record_and_field(self):
+        valid = {"stage": "launch", "result": "passed", "evidence": "Reached title screen"}
+        for index in (0, 1):
+            records = [dict(valid), dict(valid)]
+            records[index]["date"] = "2026-02-30"
+            with self.subTest(index=index), self.assertRaisesRegex(
+                    ValueError, rf"tested\[{index}\]\.date: tested date must be a valid calendar date"):
+                suggest_patches.validate_metadata({"tested": records})
+        invalid_records = (
+            ({"result": "passed", "evidence": "ran"}, "stage"),
+            ({"stage": "launch", "evidence": "ran"}, "result"),
+            ({"stage": "launch", "result": "passed", "evidence": ""}, "evidence"),
+        )
+        for record, field in invalid_records:
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, rf"tested\[0\]\.{field}:"):
+                suggest_patches.validate_metadata({"tested": [record]})
+
 
 class ValidateEntryTests(unittest.TestCase):
     DIGEST = "A" * 64
@@ -1018,9 +1051,14 @@ class ValidateEntryTests(unittest.TestCase):
             del entry["targets"]
             with self.assertRaisesRegex(ValueError, "invalid fields"):
                 suggest_patches.validate_entry(Path(directory), entry)
+
+    def test_missing_and_unknown_fields_are_named_in_stable_order(self):
+        with tempfile.TemporaryDirectory() as directory:
             entry = self.setup(directory)
+            del entry["targets"]
             entry["surprise"] = 1
-            with self.assertRaisesRegex(ValueError, "invalid fields"):
+            entry["descripton"] = "typo"
+            with self.assertRaisesRegex(ValueError, r"invalid fields \(missing: targets; unknown: descripton, surprise\)"):
                 suggest_patches.validate_entry(Path(directory), entry)
 
     def test_targets_must_be_a_nonempty_object_of_sha256_digests(self):

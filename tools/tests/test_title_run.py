@@ -103,6 +103,16 @@ class TitlesTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 title_run.load_titles(self.write({"PPSA00001": {"pad": pad}}))
 
+    def test_explicit_replay_conflicts_with_catalog_pad(self):
+        entry = {"env": {"APS5_PAD_REPLAY": "replay.txt"}}
+        catalog = {"PPSA00001": entry}
+        self.assertEqual(title_run.load_titles(self.write(catalog)), catalog)
+        entry["pad"] = {"events": [{"at_ms": 0, "hold_ms": 200, "buttons": ["cross"]}]}
+        with self.assertRaisesRegex(ValueError, "PPSA00001: .*APS5_PAD_REPLAY.*pad"):
+            title_run.load_titles(self.write(catalog))
+        entry["env"]["APS5_PAD_REPLAY"] = ""
+        self.assertEqual(title_run.load_titles(self.write(catalog)), catalog)
+
     def test_pad_timeline_size_accounts_for_full_command_header(self):
         events = [{"at_ms": 0, "hold_ms": 1, "buttons": ["cross"],
                    "left_stick": [255, 255], "right_stick": [255, 255]}]
@@ -143,7 +153,7 @@ class TitlesTests(unittest.TestCase):
                 title_run.load_titles(path)
 
     def test_files_refuse_colons_in_every_path_component(self):
-        cases = [{f"{root}/asset.bin:note": {"text": ""}} for root in ("app0", "data", "download0", "_sd")]
+        cases = [{f"{root}/asset.bin:note": {"text": ""}} for root in ("app0", "data", "download0", "_sd", "_sd_mem")]
         cases += [
             {"app0/nested/asset.bin:note:$DATA": {"text": ""}},
             {"app0/nested/C:asset.bin": {"text": ""}},
@@ -828,6 +838,45 @@ class PreparationTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
 
+    def test_replay_conflicts_are_rejected_before_the_default_run_group(self):
+        package(self.root / "games/PPSA00001", "PPSA00001")
+        out = self.root / "out"
+        titles = self.root / "titles.json"
+        pad = {"events": [{"at_ms": 0, "hold_ms": 200, "buttons": ["cross"]}]}
+        titles.write_text(json.dumps({"PPSA00001": {"pad": pad}}), encoding="utf-8")
+        for replay in ("pad-record.txt", "pad-input.txt"):
+            with self.subTest(replay=replay), patch.dict(os.environ, {"APS5_PAD_REPLAY": replay, "APS5_PAD_RECORD": "pad-record.txt"}), \
+                    patch.object(title_run, "prepare", side_effect=AssertionError("unexpected preparation")), \
+                    self.assertRaisesRegex(SystemExit, "APS5_PAD_REPLAY"):
+                title_run.main(["--games", str(self.root / "games"), "--out", str(out), "--titles", str(titles), "PPSA00001"])
+        self.assertFalse(out.exists())
+
+    def test_replay_group_checks_surviving_links_and_successors_before_preparation(self):
+        package(self.root / "games/PPSA00001", "PPSA00001")
+        out = self.root / "out"
+        titles = self.root / "titles.json"
+        pad = {"events": [{"at_ms": 0, "hold_ms": 200, "buttons": ["cross"]}]}
+        titles.write_text(json.dumps({"PPSA00001": {"pad": pad}}), encoding="utf-8")
+        replay = self.root / "external"
+        saved = self.root / "saved.txt"
+        saved.write_bytes(b"previous")
+        for parent in (self.root, out):
+            (parent / "next").mkdir(parents=True)
+            (parent / "next/main").touch()
+        try:
+            replay.symlink_to(out / "work/PPSA00001/record.txt")
+            os.link(saved, self.root / "next/record.txt")
+        except OSError as error:
+            self.skipTest(f"links unavailable: {error}")
+        for source, executable in ((str(replay), ""), ("../saved.txt", "../../next/main")):
+            settings = {"APS5_PAD_REPLAY": source, "APS5_PAD_RECORD": "record.txt", "APS5_EBOOT": executable}
+            with self.subTest(replay=source), patch.dict(os.environ, settings), \
+                    patch.object(title_run, "prepare", side_effect=AssertionError("unexpected preparation")), \
+                    self.assertRaisesRegex(SystemExit, "APS5_PAD_REPLAY.*APS5_PAD_RECORD"):
+                title_run.main(["--games", str(self.root / "games"), "--out", str(out), "--titles", str(titles), "PPSA00001"])
+        self.assertEqual(list(out.iterdir()), [out / "next"])
+        self.assertEqual(saved.read_bytes(), b"previous")
+
     def test_reset_work_removes_a_read_only_file(self):
         work = self.root / "work"
         (work / "cert_cache").mkdir(parents=True)
@@ -853,6 +902,23 @@ class PreparationTests(unittest.TestCase):
         again = title_run.lock_work(out / "work/PPSA00001.lock")
         self.assertIsNotNone(again)
         again.close()
+
+    def test_busy_title_does_not_probe_recording_directory(self):
+        package(self.root / "games/PPSA00001", "PPSA00001")
+        out = self.root / "out"
+        titles = self.root / "titles.json"
+        pad = {"events": [{"at_ms": 0, "hold_ms": 200, "buttons": ["cross"]}]}
+        titles.write_text(json.dumps({"PPSA00001": {"pad": pad}}), encoding="utf-8")
+        settings = {"APS5_PAD_REPLAY": str(self.root / "Pad.txt"), "APS5_PAD_RECORD": str(self.root / "pad.txt")}
+        args = ["--games", str(self.root / "games"), "--out", str(out), "--titles", str(titles), "PPSA00001"]
+        with patch.dict(os.environ, settings), patch("stubgen.case_insensitive_directory", return_value=True) as probe:
+            with title_run.lock_work(out / "work/PPSA00001.lock"), self.assertRaisesRegex(SystemExit, "already running"):
+                title_run.main(args)
+            probe.assert_not_called()
+            with self.assertRaisesRegex(SystemExit, "APS5_PAD_REPLAY.*APS5_PAD_RECORD"):
+                title_run.main(args)
+            probe.assert_called_once_with(self.root.resolve())
+        self.assertFalse((out / "work/PPSA00001").exists())
 
     def test_work_lock_failure_reports_the_path_and_error(self):
         title_id = "PPSA00001"
@@ -1376,7 +1442,7 @@ class PreparationTests(unittest.TestCase):
 
     def make_directory_link(self, link, target):
         if os.name == "nt":
-            made = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], capture_output=True, text=True)
+            made = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], capture_output=True, encoding="oem", errors="replace")
             if made.returncode != 0:
                 self.skipTest("cannot create a junction: " + made.stderr.strip())
             self.addCleanup(link.rmdir)
@@ -2346,6 +2412,353 @@ class PadTests(unittest.TestCase):
         self.assertEqual(lines[1:], [f"0 200 {0x20 | 0x4000}", f"400 200 {0x20 | 0x4000}"])
         self.assertIsNotNone(result["pad_queued_s"])
 
+    def test_timeline_preserves_inherited_replay_before_launch(self):
+        pad = {"after_s": 0, "events": [{"at_ms": 0, "hold_ms": 200, "buttons": ["cross"]}]}
+        original = b"APS5_PAD_RECORDING 1\n0 10 128 128 128 128 0 0\n"
+        command = self.work / "pad-input.txt"
+        replay = self.work / "pad-record.txt"
+        replay.write_bytes(original)
+        self.environment["APS5_PAD_RECORD"] = replay.name
+        for source, settings in ((replay, {}), (replay, {"APS5_PAD_RECORD": "", "APS5_TRACE_DIR": "."}),
+                                 (command, {"APS5_PAD_RECORD": "other.txt"})):
+            with self.subTest(source=source, settings=settings):
+                self.environment["APS5_PAD_REPLAY"] = source.name
+                command.write_bytes(original)
+                with patch.object(title_run, "running", side_effect=AssertionError("unexpected launch")), \
+                        self.assertRaisesRegex(SystemExit, "APS5_PAD_REPLAY"):
+                    self.run_with(pad, extra_env=settings)
+                self.assertEqual(command.read_bytes(), original)
+                self.assertEqual(replay.read_bytes(), original)
+        self.environment["APS5_PAD_REPLAY"] = str(replay)
+        result, env = self.run_with(pad, extra_env={"APS5_PAD_RECORD": "other.txt"})
+        self.assertIsNotNone(result["pad_queued_s"])
+        self.assertNotIn("APS5_PAD_REPLAY", env)
+        self.assertEqual(replay.read_bytes(), original)
+
+    def test_timeline_rejects_recording_alias_of_inherited_replay(self):
+        replay = self.work / "saved.txt"
+        original = b"APS5_PAD_RECORDING 1\n0 10 128 128 128 128 0 0\n"
+        replay.write_bytes(original)
+        try:
+            os.link(replay, self.work / "alias.txt")
+        except OSError as error:
+            self.skipTest(f"hard links unavailable: {error}")
+        self.environment["APS5_PAD_REPLAY"] = str(replay)
+        pad = {"events": [{"at_ms": 0, "hold_ms": 200, "buttons": ["cross"]}]}
+        with self.assertRaisesRegex(SystemExit, "APS5_PAD_REPLAY.*APS5_PAD_RECORD"):
+            self.run_with(pad, extra_env={"APS5_PAD_RECORD": "alias.txt"})
+        self.assertEqual(replay.read_bytes(), original)
+
+    def test_timeline_rejects_dangling_replay_alias(self):
+        try:
+            (self.work / "link.txt").symlink_to("missing.txt")
+        except OSError as error:
+            self.skipTest(f"symlinks unavailable: {error}")
+        self.environment["APS5_PAD_REPLAY"] = "link.txt"
+        pad = {"events": [{"at_ms": 0, "hold_ms": 200, "buttons": ["cross"]}]}
+        with self.assertRaisesRegex(SystemExit, "APS5_PAD_REPLAY.*APS5_PAD_RECORD"):
+            self.run_with(pad, extra_env={"APS5_PAD_RECORD": "missing.txt"})
+        self.assertFalse((self.work / "missing.txt").exists())
+
+    def test_timeline_honors_empty_replay_override(self):
+        self.environment["APS5_PAD_REPLAY"] = "saved.txt"
+        saved = self.work / "saved.txt"
+        saved.write_bytes(b"previous")
+        pad = {"after_s": 0, "events": [{"at_ms": 0, "hold_ms": 200, "buttons": ["cross"]}]}
+        result, env = self.run_with(pad, extra_env={"APS5_PAD_REPLAY": "", "APS5_PAD_RECORD": "saved.txt"})
+        self.assertIsNotNone(result["pad_queued_s"])
+        self.assertNotIn("APS5_PAD_REPLAY", env)
+        self.assertNotEqual(saved.read_bytes(), b"previous")
+
+    def test_timeline_protects_relative_replay_in_eboot_directory(self):
+        directory = self.work / "successor"
+        directory.mkdir()
+        (directory / "main").touch()
+        saved = directory / "saved.txt"
+        saved.write_bytes(b"previous")
+        self.environment["APS5_PAD_REPLAY"] = saved.name
+        pad = {"events": [{"at_ms": 0, "hold_ms": 200, "buttons": ["cross"]}]}
+        with self.assertRaisesRegex(SystemExit, "APS5_PAD_REPLAY.*APS5_PAD_RECORD"):
+            self.run_with(pad, extra_env={"APS5_EBOOT": str(directory / "main"), "APS5_PAD_RECORD": str(saved)})
+        self.assertEqual(saved.read_bytes(), b"previous")
+
+    def test_timeline_checks_replay_across_successor_directories(self):
+        pad = {"events": [{"at_ms": 0, "hold_ms": 200, "buttons": ["cross"]}]}
+        saved = self.work.parent / "saved.txt"
+        saved.write_bytes(b"previous")
+        first = self.work / "next"
+        second = first / "next"
+        second.mkdir(parents=True)
+        (first / "main").touch()
+        (second / "main").touch()
+        try:
+            os.link(saved, first / "record.txt")
+            os.link(saved, second / "saved.txt")
+            os.link(saved, second / "later.txt")
+        except OSError as error:
+            self.skipTest(f"hard links unavailable: {error}")
+        for replay, record, executable in (("../saved.txt", "record.txt", str(first / "main")),
+                                           ("saved.txt", "later.txt", "next/main")):
+            with self.subTest(replay=replay), self.assertRaisesRegex(SystemExit, "APS5_PAD_REPLAY.*APS5_PAD_RECORD"):
+                self.environment["APS5_PAD_REPLAY"] = replay
+                self.run_with(pad, extra_env={"APS5_EBOOT": executable, "APS5_PAD_RECORD": record})
+        self.assertEqual(saved.read_bytes(), b"previous")
+
+    def test_replay_group_ignores_discarded_work_link(self):
+        saved = self.work.parent / "saved.txt"
+        saved.write_bytes(b"previous")
+        try:
+            os.link(saved, self.work / "record.txt")
+        except OSError as error:
+            self.skipTest(f"hard links unavailable: {error}")
+        self.environment.update(APS5_PAD_REPLAY=str(saved), APS5_PAD_RECORD="record.txt")
+        pad = {"after_s": 0, "events": [{"at_ms": 0, "hold_ms": 200, "buttons": ["cross"]}]}
+        with patch.object(os, "environ", self.environment):
+            title_run.check_pad_group({"pad": pad}, self.work, False)
+        title_run.reset_work(self.work)
+        result, _ = self.run_with(pad)
+        self.assertIsNotNone(result["pad_queued_s"])
+        self.assertEqual(saved.read_bytes(), b"previous")
+
+    def test_replay_reset_follows_case_alias_of_work(self):
+        alias = self.work.with_name("Work")
+        saved = self.work.parent / "saved.txt"
+        saved.write_bytes(b"previous")
+        target = self.work / "record.txt"
+        try:
+            if not alias.exists():
+                alias.symlink_to(self.work, target_is_directory=True)
+            target.symlink_to(saved)
+        except OSError as error:
+            self.skipTest(f"symlinks unavailable: {error}")
+        alternate = alias / target.name
+        child = {"APS5_PAD_REPLAY": str(saved), "APS5_PAD_RECORD": str(alternate)}
+        with self.assertRaisesRegex(SystemExit, "APS5_PAD_REPLAY.*APS5_PAD_RECORD"):
+            title_run.check_pad_replay(True, {}, child.copy(), self.work)
+        title_run.check_pad_replay(True, {}, child.copy(), self.work, before_reset=True)
+        child["APS5_PAD_REPLAY"] = str(target)
+        with patch("stubgen.case_insensitive_directory", return_value=False), self.assertRaisesRegex(SystemExit, "APS5_PAD_REPLAY.*APS5_PAD_RECORD"):
+            title_run.check_pad_replay(True, {}, child, self.work, before_reset=True)
+        title_run.reset_work(self.work)
+        self.assertFalse(title_run.pad_paths_match(saved, alternate))
+        self.assertEqual(saved.read_bytes(), b"previous")
+
+    def test_replay_checks_the_real_executable_directory(self):
+        real = self.work.parent / "real"
+        real.mkdir()
+        (real / "main").touch()
+        saved = real / "saved.txt"
+        saved.write_bytes(b"previous")
+        try:
+            (self.work / "main").symlink_to(real / "main")
+            os.link(saved, real / "record.txt")
+        except OSError as error:
+            self.skipTest(f"links unavailable: {error}")
+        self.environment.update(APS5_PAD_REPLAY="saved.txt", APS5_EBOOT=str(self.work / "main"))
+        pad = {"after_s": 0, "events": [{"at_ms": 0, "hold_ms": 200, "buttons": ["cross"]}]}
+        with self.assertRaisesRegex(SystemExit, "APS5_PAD_REPLAY.*APS5_PAD_RECORD"):
+            self.run_with(pad, extra_env={"APS5_PAD_RECORD": "record.txt"})
+        result, _ = self.run_with(pad, extra_env={"APS5_PAD_RECORD": "distinct.txt"})
+        self.assertIsNotNone(result["pad_queued_s"])
+        self.assertEqual(saved.read_bytes(), b"previous")
+
+    def test_replay_discards_only_links_inside_the_old_work_tree(self):
+        saved = self.work.parent / "saved.txt"
+        saved.write_bytes(b"previous")
+        external = self.work.parent / "external"
+        previous = self.work / "previous"
+        work = self.work.resolve()
+        try:
+            external.symlink_to(previous)
+            previous.symlink_to(saved)
+        except OSError as error:
+            self.skipTest(f"symlinks unavailable: {error}")
+        self.assertTrue(title_run.pad_paths_match(external, previous, work))
+        self.assertFalse(title_run.pad_paths_match(external, saved, work))
+        previous.unlink()
+        os.link(saved, previous)
+        self.assertFalse(title_run.pad_paths_match(external, saved, work))
+        self.assertTrue(title_run.pad_paths_match(external, saved))
+
+    def test_replay_reset_handles_prefixed_windows_link_targets(self):
+        from pathlib import PureWindowsPath
+
+        class WindowsPath(PureWindowsPath):
+            def is_symlink(self):
+                return self in links
+
+            def readlink(self):
+                return links[self]
+
+            def resolve(self):
+                return self
+
+        for root, extended in (
+            (WindowsPath("C:/runs"), WindowsPath("//?/C:/runs")),
+            (WindowsPath("//server/share/runs"), WindowsPath("//?/UNC/server/share/runs")),
+        ):
+            work = root / "work"
+            external = root / "external"
+            previous = work / "previous"
+            prefixed = extended / "work/previous"
+            saved = root / "saved.txt"
+            links = {external: prefixed, previous: saved, prefixed: saved}
+            for target, expected in ((previous, True), (saved, False)):
+                with self.subTest(root=root, target=target):
+                    self.assertEqual(title_run.pad_paths_match(external, target, work), expected)
+            self.assertTrue(title_run.pad_paths_match(external, saved))
+
+    def test_replay_reset_recognizes_short_windows_names(self):
+        from pathlib import PureWindowsPath
+
+        short, full = "C:/Users/RUNNER~1", "C:/Users/runneradmin"
+
+        class WindowsPath(PureWindowsPath):
+            def is_symlink(self):
+                return self.resolve() in links
+
+            def readlink(self):
+                return links[self.resolve()]
+
+            def resolve(self):
+                return type(self)(str(self).replace("RUNNER~1", "runneradmin"))
+
+            def samefile(self, other):
+                return self.resolve() == other.resolve()
+
+        work = WindowsPath(full, "work")
+        saved = WindowsPath(short, "saved.txt")
+        links = {work / "record.txt": saved, WindowsPath(full, "external"): WindowsPath(short, "work/record.txt")}
+        for name in ("work", "Work"):
+            record = WindowsPath(short, name, "record.txt")
+            with self.subTest(name=name):
+                self.assertTrue(title_run.pad_paths_match(saved, record))
+                self.assertFalse(title_run.pad_paths_match(saved, record, work))
+                self.assertTrue(title_run.pad_paths_match(work / "record.txt", record, work))
+        self.assertFalse(title_run.pad_paths_match(WindowsPath(short, "external"), saved, work))
+        self.assertFalse(title_run.pad_paths_match(WindowsPath(full, "work~1/other.txt"), work / "other.txt", work))
+
+    def test_replay_parent_traversal_follows_the_host(self):
+        work = self.work.resolve()
+        sibling = work.parent / "sibling"
+        external = work.parent / "external"
+        sibling.mkdir()
+        (external / "sub").mkdir(parents=True)
+        try:
+            (sibling / "link").symlink_to(external / "sub", target_is_directory=True)
+        except OSError as error:
+            self.skipTest(f"symlinks unavailable: {error}")
+        replay = work / "../sibling/link/../record.txt"
+        recordings = [directory / "record.txt" for directory in (external, sibling)]
+        for recording in recordings:
+            recording.write_bytes(b"previous")
+        for recording in recordings:
+            matches = replay.samefile(recording)
+            self.assertEqual(matches, recording.parent == (sibling if os.name == "nt" else external))
+            for reset in (work, None):
+                self.assertEqual(title_run.pad_paths_match(replay, recording, reset), matches)
+                self.assertEqual(title_run.pad_paths_match(recording, replay, reset), matches)
+            self.assertEqual(title_run.pad_paths_match(work / "app0/../../sibling/link/../record.txt", recording, work), matches)
+
+    def test_replay_reset_distinguishes_windows_directory_identities(self):
+        from pathlib import PureWindowsPath
+
+        class WindowsPath(PureWindowsPath):
+            def samefile(self, other):
+                return directories[self.parts].samefile(directories[other.parts])
+
+            def is_symlink(self):
+                return self.parts == alias.parts
+
+            def readlink(self):
+                return recording
+
+            def resolve(self):
+                return self
+
+        work = WindowsPath("C:/runs/PPSA00001")
+        sibling = WindowsPath("C:/runs/ppsa00001")
+        alias = sibling / "alias"
+        recording = work / "record.txt"
+        external = self.work.parent / "external"
+        external.mkdir()
+        for reset, other in ((self.work, external), (self.work, self.work), (self.work.parent / "missing", external)):
+            directories = {work.parts: reset, sibling.parts: other}
+            for replay in (alias, work / ".." / sibling.name / "alias"):
+                with self.subTest(reset=reset, other=other, replay=replay):
+                    self.assertEqual(title_run.pad_paths_match(replay, recording, work), other == external)
+
+    def test_replay_checks_case_distinct_windows_successors(self):
+        from pathlib import PureWindowsPath
+
+        class WindowsPath(PureWindowsPath):
+            def resolve(self):
+                return self
+
+            def is_symlink(self):
+                return False
+
+            def is_file(self):
+                return self.parts == executable.parts
+
+            def local(self):
+                if self.parts in directories:
+                    return directories[self.parts]
+                return directories[self.parent.parts] / self.name
+
+            def samefile(self, other):
+                return self.local().samefile(other.local())
+
+        work = WindowsPath("C:/runs/PPSA00001")
+        sibling = WindowsPath("C:/runs/ppsa00001")
+        executable = sibling / "main.exe"
+        external = self.work.parent / "external"
+        external.mkdir()
+        saved = external / "saved.txt"
+        saved.write_bytes(b"previous")
+        try:
+            os.link(saved, external / "record.txt")
+        except OSError as error:
+            self.skipTest(f"hard links unavailable: {error}")
+        directories = {work.parts: self.work, sibling.parts: external}
+        child = {"APS5_PAD_REPLAY": "saved.txt", "APS5_EBOOT": str(executable), "APS5_PAD_RECORD": "record.txt"}
+        with patch.object(title_run, "Path", WindowsPath):
+            for reset in (False, True):
+                with self.subTest(reset=reset), self.assertRaisesRegex(SystemExit, "APS5_PAD_REPLAY.*APS5_PAD_RECORD"):
+                    title_run.check_pad_replay(True, {}, child.copy(), work, reset)
+                title_run.check_pad_replay(True, {}, dict(child, APS5_PAD_RECORD="separate.txt"), work, reset)
+            with patch("stubgen.case_insensitive_directory", return_value=True):
+                for resetting in (None, work):
+                    with self.subTest(resetting=resetting):
+                        self.assertFalse(title_run.pad_paths_match(sibling / saved.name, work / "SAVED.txt", resetting))
+                        self.assertFalse(title_run.pad_paths_match(work / "SAVED.txt", sibling / saved.name, resetting))
+            directories[work.parts] = external
+            title_run.check_pad_replay(True, {}, child.copy(), work, before_reset=True)
+            with self.assertRaisesRegex(SystemExit, "APS5_PAD_REPLAY.*APS5_PAD_RECORD"):
+                title_run.check_pad_replay(True, {}, child, work)
+
+    def test_replay_case_variants_follow_the_volume(self):
+        replay = self.work / "Pad.txt"
+        recording = self.work / "pad.txt"
+        replay.write_bytes(b"previous")
+        aliases = recording.exists()
+        self.assertEqual(title_run.pad_paths_match(replay, recording), aliases)
+        replay.unlink()
+        self.assertEqual(title_run.pad_paths_match(replay, recording), aliases)
+        with patch.object(title_run.sys, "platform", "linux"):
+            self.assertEqual(title_run.pad_paths_match(replay, recording), aliases)
+
+    def test_ambient_replay_does_not_override_catalog_pad(self):
+        self.environment["APS5_PAD_REPLAY"] = "ambient.txt"
+        pad = {"after_s": 0, "events": [{"at_ms": 0, "hold_ms": 200, "buttons": ["cross"]}]}
+        result, env = self.run_with(pad)
+        self.assertIsNone(env.get("APS5_PAD_REPLAY"))
+        self.assertIsNotNone(result["pad_queued_s"])
+        _, env = self.run_with(None)
+        self.assertEqual(env["APS5_PAD_REPLAY"], "ambient.txt")
+        _, env = self.run_with(None, extra_env={"APS5_PAD_REPLAY": "catalog.txt"})
+        self.assertEqual(env["APS5_PAD_REPLAY"], "catalog.txt")
+
     def test_no_pad_leaves_the_input_file_alone(self):
         self.environment["APS5_PAD_INPUT_FILE"] = str(self.work / "outside.txt")
         result, env = self.run_with(None)
@@ -2562,7 +2975,7 @@ class SessionTests(unittest.TestCase):
         link = directory / "python"
         session = None
         try:
-            made = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], capture_output=True, text=True)
+            made = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], capture_output=True, encoding="oem", errors="replace")
             if made.returncode != 0:
                 self.skipTest("cannot create a junction: " + made.stderr.strip())
             child = "import subprocess, sys; subprocess.Popen([sys.executable, '-c', 'import time, sys; time.sleep(1); sys.exit(7)'])"

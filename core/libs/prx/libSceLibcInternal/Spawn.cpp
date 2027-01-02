@@ -25,6 +25,7 @@
 #include <utility>
 #include <vector>
 #ifdef _WIN32
+#include <io.h>
 #include <windows.h>
 #else
 #include <signal.h>
@@ -230,13 +231,24 @@ int ApplyChildRedirection(ChildStreams& streams, const PosixSpawnFileAction& act
         if (action.descriptor > 2)
             NotImplemented_nid_no_patch(("posix_spawn: a child descriptor " + std::to_string(action.descriptor) + " beyond the standard streams").c_str());
         ErrorGuard guard;
-        const int fd = open_nid_postfix(action.path.c_str(), action.openFlags, action.mode);
+        int fd = open_nid_postfix(action.path.c_str(), action.openFlags, action.mode);
         if (fd < 0) return *guard.slot;
-        const auto closeOpened = [&] { close_nid_postfix(fd); };
-        if (AppArchiveDescriptor_nid_no_patch(fd, nullptr, nullptr)) {
-            closeOpened();
-            NotImplemented_nid_no_patch(("posix_spawn: opening " + action.path + " from app0.zar").c_str());
+        AppArchiveNode node{};
+        const bool archived = AppArchiveDescriptor_nid_no_patch(fd, &node, nullptr);
+        if (archived) {
+            close_nid_postfix(fd);
+            try {
+                fd = AppArchiveMaterialize_nid_no_patch(node, 0, node.Size);
+            } catch (const std::system_error& error) {
+                return FilesystemError(error.code());
+            } catch (const std::runtime_error&) {
+                return 5;
+            }
         }
+        const auto closeOpened = [&] {
+            if (archived) _close(fd);
+            else close_nid_postfix(fd);
+        };
         const HANDLE source = WindowsDescriptorHandle_nid_no_patch(fd);
         if (source == INVALID_HANDLE_VALUE) {
             closeOpened();

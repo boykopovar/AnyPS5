@@ -1085,8 +1085,8 @@ void TestObjects(const DomainExports& domain) {
     for (std::size_t i = 1; i < commandCount; ++i) Require(copied.vtable[i] == copied.vtable[0]);
     Require(copied.vtable[commandCount] != copied.vtable[0] && copied.vtable[commandCount + 1] != copied.vtable[0] && copied.vtable[commandCount] != copied.vtable[commandCount + 1]);
     Require(copied.vtable[-1] == nullptr && copied.vtable[-2] == nullptr);
-    reinterpret_cast<DeleteHandler>(copied.vtable[commandCount])(&copied);
-    RequireGuestFault([&] { reinterpret_cast<DeleteHandler>(copied.vtable[commandCount + 1])(&copied); });
+    reinterpret_cast<DeleteHandler>(const_cast<void*>(copied.vtable[commandCount]))(&copied);
+    RequireGuestFault([&] { reinterpret_cast<DeleteHandler>(const_cast<void*>(copied.vtable[commandCount + 1]))(&copied); });
     if (domain.destroyHandler) RequireGuestFault([&] { domain.destroyHandler(&copied); });
 }
 

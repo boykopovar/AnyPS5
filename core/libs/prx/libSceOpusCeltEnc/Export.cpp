@@ -199,7 +199,7 @@ int APS5_VABI sceOpusCeltEncGetAjmContext(const OpusCeltEncoder* state, std::uin
 
 int APS5_VABI sceOpusCeltMultistreamEncCreate(OpusCeltMultistreamEncoder* state, int sampleRate, int streams, int coupledStreams, const std::uint8_t* mapping, int application) {
     if (const int result = multistreamCreateError(state, sampleRate, streams, coupledStreams, mapping, application); result != 0) return result;
-    NotImplemented_nid_no_patch(__func__);
+    return library.CreateMultistream(state, sampleRate, streams, coupledStreams, mapping);
 }
 
 int APS5_VABI sceOpusCeltMultistreamEncCtl(OpusCeltMultistreamEncoder* state, int request, ...) {
@@ -212,7 +212,7 @@ int APS5_VABI sceOpusCeltMultistreamEncCtl(OpusCeltMultistreamEncoder* state, in
 int APS5_VABI sceOpusCeltMultistreamEncCreateEx(const std::uint32_t* context, OpusCeltMultistreamEncoder* state, int sampleRate, int streams, int coupledStreams, const std::uint8_t* mapping, int application) {
     if (context == nullptr) return encoderError(codes.nullErrorOffset);
     if (const int result = multistreamCreateError(state, sampleRate, streams, coupledStreams, mapping, application); result != 0) return result;
-    NotImplemented_nid_no_patch(__func__);
+    return library.CreateMultistreamEx(context, state, sampleRate, streams, coupledStreams, mapping);
 }
 
 } // extern "C"

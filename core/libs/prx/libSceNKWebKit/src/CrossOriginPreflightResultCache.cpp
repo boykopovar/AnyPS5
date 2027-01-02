@@ -223,11 +223,12 @@ constexpr std::int32_t kWhiteSpaceNeutral = 9;
 constexpr std::size_t kHashTableMetadataFields = 4;
 constexpr std::size_t kHashTableSizeField = 3;
 constexpr unsigned kStringImplFlag8Bit = 4u;
+constexpr unsigned kStringImplFlagAtom = 16u;
+constexpr unsigned kStringImplFlagSymbol = 32u;
 constexpr unsigned kStringImplBufferOwnershipMask = 3u;
 constexpr unsigned kStringImplBufferExternal = 1u;
 constexpr unsigned kStringImplBufferSubstring = 2u;
 constexpr unsigned kStringImplBufferOwned = 3u;
-constexpr unsigned kStringImplTerminatingFlagsMask = 48u;
 constexpr std::size_t kSubstringHeaderBytes = 24u + sizeof(StringImpl*);
 
 struct PlannedRelease {
@@ -398,9 +399,14 @@ void PlanRelease(StringImpl* impl, const char* function, std::vector<PlannedRele
         return;
     }
     const unsigned flags = planned[index].hashAndFlags;
-    if ((flags & kStringImplTerminatingFlagsMask) != 0u || (flags & kStringImplBufferOwnershipMask) == kStringImplBufferOwned)
+    if ((flags & kStringImplFlagSymbol) != 0u || (flags & kStringImplBufferOwnershipMask) == kStringImplBufferOwned)
         NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
     RequireAllocation(impl, sizeof(StringImpl), function);
+    if ((flags & kStringImplFlagAtom) != 0u) {
+        StringImpl header{};
+        std::size_t byteLength = 0;
+        ValidateAndMeasureGuestString(impl, function, header, byteLength);
+    }
     if ((flags & kStringImplBufferOwnershipMask) == kStringImplBufferExternal) {
         const StringImpl header = ReadGuestValue<StringImpl>(impl, function);
         if (header.data) {

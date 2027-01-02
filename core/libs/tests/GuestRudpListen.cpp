@@ -132,7 +132,7 @@ void CheckVportWrap() {
     all.reserve(0x10000 - 0x2710);
     for (unsigned vport = 0x2710; vport <= 0xFFFF; ++vport) all.push_back(Bound(21, static_cast<std::uint16_t>(vport), 2));
     Require(BindResult(21, 0, 2) == VportExhausted, "vport 0 with every vport from 0x2710 to 0xFFFF bound did not return 0x80770018");
-    for (const int context : all) Require(sceRudpTerminate(context) == 0, "sceRudpTerminate failed");
+    for (auto context = all.rbegin(); context != all.rend(); ++context) Require(sceRudpTerminate(*context) == 0, "sceRudpTerminate failed");
     Require(BindResult(21, 0, 2) == 0, "vport 0 failed after the socket's contexts left");
 }
 

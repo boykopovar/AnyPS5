@@ -44,6 +44,23 @@ test('search accepts the same spacing as INI input sources', () => {
     assert.deepEqual(actionsForInput('Keypad :', entries), new Set(['Cross']));
 });
 
+test('full Turbo sources find only pulsed bindings while physical inputs still find both modes', () => {
+    const {entries, errors} = parseIni('Cross = TURBO KEY:V\nTriangle = KEY:V\nCircle = TURBO MOUSE:Right\nSquare = TURBO KEY:Keypad :\n');
+    assert.deepEqual(errors, []);
+    assert.deepEqual(actionsForInput('TURBO KEY:V', entries), new Set(['Cross']));
+    assert.deepEqual(actionsForInput(' turbo\t KEY : v ', entries), new Set(['Cross']));
+    assert.deepEqual(actionsForInput('Turbo Mouse : RIGHT', entries), new Set(['Circle']));
+    assert.deepEqual(actionsForInput('TURBO KEY:Keypad :', entries), new Set(['Square']));
+    assert.deepEqual(actionsForInput('KEY:V', entries), new Set(['Cross', 'Triangle']));
+    assert.deepEqual(actionsForInput('v', entries), new Set(['Cross', 'Triangle']));
+    assert.deepEqual(actionsForInput('MOUSE:Right', entries), new Set(['Circle', 'R2']));
+    assert.deepEqual(actionsForInput('TURBO KEY:Q', entries), new Set());
+    assert.deepEqual(actionsForInput('TURBO V', entries), new Set());
+    const unfinished = [{action: 'Cross', type: 'KEY', value: '', mode: 'TURBO'}];
+    assert.deepEqual(actionsForInput('TURBO KEY:', unfinished), new Set());
+    assert.deepEqual(actionsForInput('TURBO KEY:Space', unfinished), new Set());
+});
+
 test('search uses configured alternatives in place of built-ins', () => {
     const {entries} = parseIni('Square = KEY:J\nCross = KEY:Return\nCross = MOUSE:Left\nScreenshot = PAD:L1+R1\n');
     assert.deepEqual(actionsForInput('j', entries), new Set(['Square']));
@@ -193,6 +210,15 @@ test('controller-only files keep guide, paddles, touchpad and shared destination
     assert.deepEqual(imported.errors, []);
     assert.deepEqual(imported.entries, []);
     assert.equal(serialize(imported.entries, imported.settings, imported.controllerRemaps), source);
+});
+
+test('touchpad halves are destinations for controller buttons and triggers only', () => {
+    const parsed = parseIni('SDLButton:back = touchleft\nSDLAxis:P2:righttrigger = TOUCHRIGHT\n');
+    assert.deepEqual(parsed.errors, []);
+    assert.equal(serialize([], [], parsed.controllerRemaps, parsed.axisRemaps),
+        'SDLButton:back = TouchLeft\nSDLAxis:P2:righttrigger = TouchRight\n');
+    const invalid = parseIni('SDLAxis:leftx = TouchLeft\nScreenshot = PAD:TouchRight\nToggleActions = TouchLeft\n');
+    assert.deepEqual(invalid.errors.map(error => error.line), [1, 2, 3]);
 });
 
 test('unknown, malformed and duplicate controller remaps report their line', () => {

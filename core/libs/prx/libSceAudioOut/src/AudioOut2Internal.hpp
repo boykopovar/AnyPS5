@@ -43,8 +43,9 @@ bool AudioOut2TryInitialize_nid_no_patch();
     } while (0)
 
 static constexpr int SCE_AUDIO_OUT2_ERROR_INVALID_ARGUMENT = static_cast<int>(0x80260502);
-static constexpr int SCE_AUDIO_OUT2_ERROR_INVALID_HANDLE = static_cast<int>(0x80260503);
-// Not recovered from a title or SDK header: follows the 0x802605xx pattern of the codes above. Returned
+static constexpr int SCE_AUDIO_OUT2_ERROR_INVALID_HANDLE = static_cast<int>(0x80268001);
+static constexpr int SCE_AUDIO_OUT2_ERROR_PORT_ALREADY_DESTROYED = static_cast<int>(0x80268009);
+// Not recovered from a title or SDK header: follows the 0x802605xx pattern of the invalid-argument code. Returned
 // by a non-blocking push when the modelled hardware queue is full.
 static constexpr int SCE_AUDIO_OUT2_ERROR_QUEUE_FULL = static_cast<int>(0x80260507);
 
@@ -101,7 +102,7 @@ struct AudioOut2Port {
 struct AudioOut2Context {
     std::mutex lock;
     std::uint32_t grain = AUDIO_OUT2_DEFAULT_GRAIN;
-    std::uint32_t queueDepth = 1;
+    std::uint32_t queueCapacity = 2;
     // Fallback hardware queue model for a context without an SDL device: pushes that have not
     // finished playing, and the time the last of them finishes; playback is real time, so the queue
     // drains as the wall clock advances. With a device the unplayed grains are the hardware queue.
@@ -118,6 +119,7 @@ struct AudioOut2Context {
     std::vector<float> mix;
     // Mixed stereo frames the device has not played yet; it plays silence until the cushion is mixed.
     std::deque<float> output;
+    std::optional<std::chrono::steady_clock::time_point> fallbackOutputEnd;
     bool priming = true;
     std::chrono::steady_clock::time_point lastPush{};
     bool advancedMode = false;
@@ -149,6 +151,7 @@ struct AudioOut2Context {
     bool deviceBacked = false;
     bool destroyed = false;
     std::atomic<std::uint32_t> publishedQueueLevel{0};
+    std::atomic<std::uint32_t> fullAnswers{0};
     std::optional<std::chrono::steady_clock::time_point> clockForTest;
 };
 

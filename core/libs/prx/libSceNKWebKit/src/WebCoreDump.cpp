@@ -110,8 +110,10 @@
 #include "prx/libSceNKWebKit/include/WebCoreDumpExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/src/ProgramColor.hpp"
+#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 #include "prx/libSceNKWebKit/src/WebCoreLayoutUnit.hpp"
 #include "prx/libSceNKWebKit/src/WtfVector.hpp"
+#include "prx/libSceNKWebKit/src/FloatDump.hpp"
 
 #include <cstdint>
 #include <stdexcept>
@@ -290,6 +292,33 @@ void DumpAffinity(TextStream& stream, std::uint8_t affinity) {
 
 }  // namespace
 
+namespace WebCore {
+
+NKWebKit::WtfAbi::TextStream& DumpFloatSize(NKWebKit::WtfAbi::TextStream& stream, const FloatSize613& value) {
+    Text(stream, "width=");
+    RespectingIntegers(stream, value.m_width);
+    Text(stream, " height=");
+    return RespectingIntegers(stream, value.m_height);
+}
+
+NKWebKit::WtfAbi::TextStream& DumpFloatRect(NKWebKit::WtfAbi::TextStream& stream, const FloatRect613& value) {
+    if (HasFlag(stream, SVGStyleRect)) {
+        Text(stream, "at (");
+        RespectingIntegers(stream, value.m_location.m_x);
+        Text(stream, ",");
+        RespectingIntegers(stream, value.m_location.m_y);
+        Text(stream, ") size ");
+        RespectingIntegers(stream, value.m_size.m_width);
+        Text(stream, "x");
+        return RespectingIntegers(stream, value.m_size.m_height);
+    }
+    _ZN7WebCorelsERN3WTF10TextStreamERKNS_10FloatPointE(stream, value.m_location);
+    Text(stream, " ");
+    return DumpFloatSize(stream, value.m_size);
+}
+
+}  // namespace WebCore
+
 extern "C" {
 
 NKWebKit::WtfAbi::TextStream& APS5_VABI _ZN7WebCorelsERN3WTF10TextStreamERKNS_8IntPointE(TextStream& stream, const WebCore::IntPoint& value) {
@@ -332,26 +361,11 @@ NKWebKit::WtfAbi::TextStream& APS5_VABI _ZN7WebCorelsERN3WTF10TextStreamERKNS_10
 }
 
 NKWebKit::WtfAbi::TextStream& APS5_VABI _ZN7WebCorelsERN3WTF10TextStreamERKNS_9FloatSizeE(TextStream& stream, const WebCore::FloatSize& value) {
-    Text(stream, "width=");
-    RespectingIntegers(stream, value.m_width);
-    Text(stream, " height=");
-    return RespectingIntegers(stream, value.m_height);
+    return WebCore::DumpFloatSize(stream, WebCore::ReadProgramFloats(value));
 }
 
 NKWebKit::WtfAbi::TextStream& APS5_VABI _ZN7WebCorelsERN3WTF10TextStreamERKNS_9FloatRectE(TextStream& stream, const WebCore::FloatRect& value) {
-    if (HasFlag(stream, SVGStyleRect)) {
-        Text(stream, "at (");
-        RespectingIntegers(stream, value.m_location.m_x);
-        Text(stream, ",");
-        RespectingIntegers(stream, value.m_location.m_y);
-        Text(stream, ") size ");
-        RespectingIntegers(stream, value.m_size.m_width);
-        Text(stream, "x");
-        return RespectingIntegers(stream, value.m_size.m_height);
-    }
-    _ZN7WebCorelsERN3WTF10TextStreamERKNS_10FloatPointE(stream, value.m_location);
-    Text(stream, " ");
-    return _ZN7WebCorelsERN3WTF10TextStreamERKNS_9FloatSizeE(stream, value.m_size);
+    return WebCore::DumpFloatRect(stream, WebCore::ReadProgramFloats(value));
 }
 
 NKWebKit::WtfAbi::TextStream& APS5_VABI _ZN7WebCorelsERN3WTF10TextStreamERKNS_12FloatPoint3DE(TextStream& stream, const WebCore::FloatPoint3D& value) {
@@ -397,7 +411,7 @@ NKWebKit::WtfAbi::TextStream& APS5_VABI _ZN7WebCorelsERN3WTF10TextStreamERKNS_10
     WebCore::FloatRect rect{
         WebCore::FloatPoint{ToFloat(value.m_location.m_x), ToFloat(value.m_location.m_y)},
         WebCore::FloatSize{ToFloat(value.m_size.m_width), ToFloat(value.m_size.m_height)}};
-    return _ZN7WebCorelsERN3WTF10TextStreamERKNS_9FloatRectE(stream, rect);
+    return WebCore::DumpFloatRect(stream, WebCore::ToFloats613(rect));
 }
 
 NKWebKit::WtfAbi::TextStream& APS5_VABI _ZN7WebCorelsERN3WTF10TextStreamENS_17CompositeOperatorE(TextStream& stream, WebCore::CompositeOperator value) {
@@ -659,10 +673,13 @@ NKWebKit::WtfAbi::TextStream& APS5_VABI _ZN7WebCorelsERN3WTF10TextStreamENS_25Sc
 
 NKWebKit::WtfAbi::TextStream& APS5_VABI _ZN7WebCorelsERN3WTF10TextStreamERKNS_13GraphicsLayer16CustomAppearanceE(TextStream& stream, const WebCore::GraphicsLayer::CustomAppearance& value) {
     using WebCore::GraphicsLayer;
+    const bool hasBackdrops = NKWebKit::ProgramWebKitVersion() != NKWebKit::WebKitVersion::V616;
     switch (value) {
     case GraphicsLayer::CustomAppearance::None: return Text(stream, "none");
     case GraphicsLayer::CustomAppearance::ScrollingOverhang: return Text(stream, "scrolling-overhang");
     case GraphicsLayer::CustomAppearance::ScrollingShadow: return Text(stream, "scrolling-shadow");
+    case GraphicsLayer::CustomAppearance::LightBackdrop: return hasBackdrops ? Text(stream, "light-backdrop") : stream;
+    case GraphicsLayer::CustomAppearance::DarkBackdrop: return hasBackdrops ? Text(stream, "dark-backdrop") : stream;
     }
     return stream;
 }

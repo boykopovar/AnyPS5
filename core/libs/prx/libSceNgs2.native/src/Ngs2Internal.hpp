@@ -10,6 +10,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -41,7 +42,8 @@ struct Ngs2Block {
     std::size_t dataCursor = 0;
     bool started = false;
     std::uint32_t submittedRepeats = 0;
-    std::shared_ptr<const std::vector<std::int16_t>> pcm;
+    std::shared_ptr<std::vector<std::int16_t>> pcm;
+    std::size_t pcmCursor = 0;
 };
 
 struct Ngs2Vag {
@@ -255,6 +257,7 @@ struct Ngs2VoiceCustomConvolution {
     std::vector<float> accumReal;
     std::vector<float> accumImag;
     std::size_t fdlCursor = 0;
+    std::size_t partitionOffset = 0;
     std::size_t impulseTail = 0;
     std::size_t pendingTail = 0;
 };
@@ -348,6 +351,7 @@ struct Ngs2Voice {
     inline bool IsSampler() const;
     bool IsMultiBufferSampler() const { return IsSampler() && !customBuffers.empty(); }
     inline bool IsMixer() const;
+    inline bool IsReverb() const;
     inline bool IsMastering() const;
     std::uint32_t UserFxFlags(std::uint32_t flags) const;
     const std::uint8_t* WaveformData() const { return waveformData; }
@@ -399,6 +403,10 @@ inline bool Ngs2Voice::IsSampler() const {
 inline bool Ngs2Voice::IsMixer() const {
     return rack != nullptr && (rack->rackId == SCE_NGS2_RACK_ID_SUBMIXER || rack->rackId == SCE_NGS2_RACK_ID_CUSTOM_SUBMIXER ||
         rack->rackId == SCE_NGS2_RACK_ID_MASTERING || rack->rackId == SCE_NGS2_RACK_ID_CUSTOM_MASTERING);
+}
+
+inline bool Ngs2Voice::IsReverb() const {
+    return rack != nullptr && rack->rackId == SCE_NGS2_RACK_ID_REVERB;
 }
 
 inline bool Ngs2Voice::IsMastering() const {
@@ -484,7 +492,11 @@ const TParam& ParamAs(const Ngs2VoiceParamHeader& param) {
     return reinterpret_cast<const TParam&>(param);
 }
 
-std::vector<Ngs2Rack*>& Ngs2DetachedRacks();
+struct Ngs2DetachedRack {
+    Ngs2Rack* rack = nullptr;
+    std::span<Ngs2Voice> voices;
+};
+std::vector<Ngs2DetachedRack>& Ngs2DetachedRacks();
 Ngs2Rack* Ngs2FindRack(Ngs2Handle handle);
 Ngs2Voice* Ngs2FindVoice(Ngs2Handle handle);
 Ngs2Stream* Ngs2FindStream(Ngs2Handle handle);
@@ -512,8 +524,9 @@ void Ngs2DetachPendingPatches(Ngs2Voice& voice, const Ngs2Rack& rack);
 std::uint32_t Ngs2PendingChannels(const Ngs2Voice& voice);
 void Ngs2RestartAtrac9(Ngs2Voice& voice);
 std::size_t Ngs2VagBlockBytes(std::uint32_t channels, const Ngs2WaveformBlock& block);
-void Ngs2CheckVag(std::uint32_t channels, const std::uint8_t* data, const Ngs2WaveformBlock& block);
+void Ngs2CheckVag(std::uint32_t channels, const std::uint8_t* data, std::size_t size);
 void Ngs2DecodeVag(Ngs2Voice& voice, Ngs2Block& block);
+void Ngs2AppendVag(Ngs2Voice& voice, Ngs2Block& block, const std::uint8_t* data, std::size_t size);
 bool Ngs2FinishBlock(Ngs2Voice& voice);
 void Ngs2BindSamplerBlock(Ngs2Voice& voice, bool restartDecoder);
 int Ngs2CheckCustomRack(std::uint32_t rackId, const Ngs2CustomRackOption& option, std::uint32_t maxInputs);
@@ -527,17 +540,23 @@ std::uint32_t Ngs2ReadSamplerPcm(Ngs2Voice& voice, float* dest, std::uint32_t st
 std::uint32_t Ngs2ReadSamplerAtrac9(Ngs2Voice& voice, float* dest, std::uint32_t stride, std::uint32_t count);
 std::uint32_t Ngs2ReadSamplerVag(Ngs2Voice& voice, float* dest, std::uint32_t stride, std::uint32_t count);
 void Ngs2CleanupUserFx(Ngs2Rack& rack);
+std::uint32_t Ngs2CustomUserFxIndex(const Ngs2Voice& voice, std::uint32_t id);
 std::uint32_t Ngs2CustomGainIndex(const Ngs2Voice& voice, std::uint32_t id);
 void Ngs2ApplyCustomParam(Ngs2Voice& voice, const Ngs2VoiceParamHeader& param);
 Ngs2ConvolutionControl Ngs2CaptureConvolutionControl(const Ngs2Voice& voice, const Ngs2VoiceParamHeader& param);
 const Ngs2CustomVoiceDelayParam& Ngs2CheckDelayControl(const Ngs2Voice& voice, const Ngs2VoiceParamHeader& param);
 void Ngs2ApplyConvolutionControl(Ngs2Voice& voice, Ngs2ConvolutionControl control);
 int Ngs2CheckMasteringParamId(const Ngs2Rack& rack, std::uint32_t id);
+std::uint32_t Ngs2CustomChannelMixerIndex(const Ngs2Voice& voice, std::uint32_t id);
+bool Ngs2IsCustomModuleFilter(const Ngs2Voice& voice, std::uint32_t index);
+Ngs2SamplerVoiceFilterParam Ngs2CustomFilterParam(const Ngs2Voice& voice, const Ngs2VoiceParamHeader& param);
+const Ngs2ReverbI3DL2Param& Ngs2CustomReverbParam(const Ngs2Voice& voice, const Ngs2VoiceParamHeader& param);
 void Ngs2CheckMasteringModuleParam(const Ngs2VoiceParamHeader& param);
 bool Ngs2IsMasteringModuleParam(const Ngs2Voice& voice, std::uint32_t id);
 bool Ngs2HasCustomModule(const Ngs2Rack& rack, std::uint32_t moduleId);
 bool Ngs2MasteringOutputUnbound(const Ngs2Voice& voice, std::uint32_t numBuffers);
 void Ngs2ProcessUserFx(Ngs2Voice& voice, std::uint32_t grain, std::uint32_t sampleRate);
+void Ngs2CheckReverbParams(const Ngs2ReverbI3DL2Param& params);
 void Ngs2SetReverbParams(Ngs2Voice& voice, const Ngs2ReverbI3DL2Param& params);
 void Ngs2SetupReverb(Ngs2Voice& voice);
 Ngs2Reverb Ngs2CreateCustomReverb(std::uint32_t size);

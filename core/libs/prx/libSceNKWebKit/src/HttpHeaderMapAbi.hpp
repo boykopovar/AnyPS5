@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <type_traits>
 
 namespace NKWebKit::HttpAbi {
@@ -36,6 +37,7 @@ struct HTTPHeaderMap {
     UncommonHeadersVector uncommon;
 };
 
+std::optional<ProgramHeaderName> FindHeaderName_nid_no_patch(const String& name);
 void UpdateCommonHeader_nid_no_patch(HTTPHeaderMap& map, ProgramHeaderName name, const String& value, bool add);
 
 struct ASCIILiteral {
