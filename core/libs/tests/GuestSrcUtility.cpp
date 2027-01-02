@@ -514,10 +514,12 @@ void CheckProbeFailure() {
             if (fd < 0) break;
         }
         if (errno != EMFILE) _exit(22);
-        float input = 0.5f;
+        void* const inaccessible = mmap(nullptr, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (inaccessible == MAP_FAILED) _exit(23);
+        auto* const samples = static_cast<float*>(inaccessible);
         bool threw = false;
         try {
-            GuestReadable_nid_no_patch(&input, sizeof(input));
+            GuestReadable_nid_no_patch(samples, sizeof(*samples));
         } catch (const std::runtime_error&) {
             threw = true;
         }
@@ -526,11 +528,10 @@ void CheckProbeFailure() {
         const std::uint32_t channels = 1;
         std::memcpy(handle.data() + 0x00, &channels, sizeof(channels));
         std::memcpy(handle.data() + 0x9470, &MAGIC, sizeof(MAGIC));
-        float output = 0.0f;
         std::uint32_t produced = 0;
-        if (sceSrcUtilityFlush(handle.data(), 1, &output, &produced) != INVALID_POINTER) _exit(30);
-        if (sceSrcUtilityResample(handle.data(), 1, &input, 0, nullptr, &produced) != INVALID_POINTER) _exit(31);
-        if (sceSrcUtilityResample(handle.data(), 0, nullptr, 1, &output, &produced) != INVALID_POINTER) _exit(32);
+        if (sceSrcUtilityFlush(handle.data(), 1, samples, &produced) != INVALID_POINTER) _exit(30);
+        if (sceSrcUtilityResample(handle.data(), 1, samples, 0, nullptr, &produced) != INVALID_POINTER) _exit(31);
+        if (sceSrcUtilityResample(handle.data(), 0, nullptr, 1, samples, &produced) != INVALID_POINTER) _exit(32);
         _exit(0);
     }
     int status = 0;

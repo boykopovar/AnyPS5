@@ -1491,6 +1491,9 @@ extern "C" bool GuestReadable_nid_no_patch(const void* source, std::size_t bytes
     if (bytes == 0) return true;
     const auto start = reinterpret_cast<std::uintptr_t>(source);
     if (start == 0 || bytes > UINTPTR_MAX - start) return false;
+#ifdef __linux__
+    if (!HostMapping::QueryAvailable() && HostMapping::KnownAccessible(start, bytes, MADV_POPULATE_READ)) return true;
+#endif
     for (auto address = start; address < start + bytes;) {
 #ifdef _WIN32
         MEMORY_BASIC_INFORMATION memory{};
@@ -1575,6 +1578,9 @@ extern "C" bool GuestWritable_nid_no_patch(void* destination, std::size_t bytes)
     if (bytes == 0) return true;
     const auto start = reinterpret_cast<std::uintptr_t>(destination);
     if (start == 0 || bytes > UINTPTR_MAX - start) return false;
+#ifdef __linux__
+    if (!HostMapping::QueryAvailable() && !GuestWriteWatch::GuestWriteWatchOverlaps_nid_postfix(start, bytes) && HostMapping::KnownAccessible(start, bytes, MADV_POPULATE_WRITE)) return true;
+#endif
     for (auto address = start; address < start + bytes;) {
         auto end = start + bytes;
         if (!WritableRun(address, &end)) {

@@ -295,10 +295,9 @@ void CheckTokenizeProbeFailure() {
             if (fd < 0) break;
         }
         if (errno != EMFILE) _exit(22);
-        const char source = 'x';
         bool threw = false;
         try {
-            GuestReadable_nid_no_patch(&source, sizeof(source));
+            GuestReadable_nid_no_patch(reinterpret_cast<const char*>(1), 1);
         } catch (const std::runtime_error&) {
             threw = true;
         }

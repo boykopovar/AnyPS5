@@ -10,4 +10,8 @@ if(BUILD_TESTING)
         set_tests_properties(guest_writable_watch PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_test(NAME guest_writable_watch_maps_scan COMMAND guest_writable_watch_tests)
+        set_tests_properties(guest_writable_watch_maps_scan PROPERTIES TIMEOUT 40 SKIP_RETURN_CODE 77 ENVIRONMENT "APS5_NO_PROCMAP_QUERY=1")
+    endif()
 endif()

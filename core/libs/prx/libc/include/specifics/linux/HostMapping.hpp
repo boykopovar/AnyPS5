@@ -15,6 +15,7 @@
 #include <stdexcept>
 #include <string>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <unistd.h>
 #include <vector>
 #if __has_include(<linux/fs.h>)
@@ -47,6 +48,10 @@ enum : std::uint64_t {
     PROCMAP_QUERY_COVERING_OR_NEXT_VMA = 0x10,
 };
 #define PROCMAP_QUERY _IOWR('f', 17, struct procmap_query)
+#endif
+#if !defined(MADV_POPULATE_READ)
+#define MADV_POPULATE_READ 22
+#define MADV_POPULATE_WRITE 23
 #endif
 
 namespace HostMapping {
@@ -104,6 +109,14 @@ inline bool QueryAvailable() {
 
 inline int QueryFd() {
     return QueryAvailable() ? MapsFd() : -1;
+}
+
+inline bool KnownAccessible(std::uint64_t address, std::uint64_t bytes, int populate) {
+    constexpr std::uint64_t PageBytes = 4096;
+    constexpr std::uint64_t MostBytes = 16 * PageBytes;
+    const auto begin = address & ~(PageBytes - 1);
+    if (bytes > MostBytes || address + bytes - begin > MostBytes) return false;
+    return madvise(reinterpret_cast<void*>(begin), address + bytes - begin, populate) == 0;
 }
 
 inline std::mutex& ScanLock() {
