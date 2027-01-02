@@ -64,6 +64,9 @@ def copy_sources(output):
     source = ROOT / "demo/web"
     files = [file for file in source.iterdir() if file.is_file()]
     names = {file.name for file in files}
+    conflicts = [output / name for name in {*names, ".nojekyll"} if (output / name).is_dir()]
+    if conflicts:
+        raise ValueError(f"Web output path is a directory: {conflicts[0]}")
     for file in output.iterdir():
         if file.name not in names and not file.is_dir():
             file.unlink()

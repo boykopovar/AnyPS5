@@ -660,6 +660,41 @@ class LocalNativeArtifactTests(unittest.TestCase):
             self.assertEqual(wasm.read_bytes(), b"native")
             self.assertTrue((output / ".nojekyll").is_file())
 
+    def test_local_staging_preflights_source_and_nojekyll_directories(self):
+        for conflict_name in ("app.mjs", ".nojekyll"):
+            with self.subTest(path=conflict_name), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                source = root / "demo/web"
+                output = root / "build/web"
+                native = output / "native"
+                source.mkdir(parents=True)
+                native.mkdir(parents=True)
+                (source / "app.mjs").write_bytes(b"new app")
+                (native / "relinker_wasm.mjs").write_bytes(b"native js")
+                (native / "relinker_wasm.wasm").write_bytes(b"native wasm")
+                sentinel = output / "stale.txt"
+                sentinel.write_bytes(b"preserve until preflight passes")
+                unrelated = output / "unrelated"
+                unrelated.mkdir()
+                conflict = output / conflict_name
+                conflict.mkdir()
+                stdout, stderr = io.StringIO(), io.StringIO()
+                with patch.object(build_web, "ROOT", root), contextlib.redirect_stdout(stdout), \
+                        contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as raised:
+                    build_web.main(["--build", str(root / "build")])
+                self.assertEqual(raised.exception.code, 2)
+                self.assertEqual(stdout.getvalue(), "")
+                self.assertIn(f"Web output path is a directory: {conflict}", stderr.getvalue())
+                self.assertEqual(sentinel.read_bytes(), b"preserve until preflight passes")
+                self.assertTrue(unrelated.is_dir())
+                self.assertFalse((conflict / "app.mjs").exists())
+                conflict.rmdir()
+                with patch.object(build_web, "ROOT", root), contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(build_web.main(["--build", str(root / "build")]), 0)
+                self.assertEqual((output / "app.mjs").read_bytes(), b"new app")
+                self.assertTrue((output / ".nojekyll").is_file())
+                self.assertTrue(unrelated.is_dir())
+
 
 class WebReleaseValidationTests(unittest.TestCase):
     HISTORICAL_FILES = (
