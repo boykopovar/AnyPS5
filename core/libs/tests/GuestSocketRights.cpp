@@ -26,6 +26,7 @@ constexpr int Rights = 1;
 constexpr int ControlTruncated = 0x20;
 constexpr int ControlCloseOnExec = 0x40000;
 constexpr int Peek = 0x2;
+constexpr int ReceiveTimeout = 0x1006;
 constexpr int GetDescriptorFlags = 1;
 constexpr std::size_t Header = 16;
 
@@ -169,6 +170,37 @@ static void CheckPassedFreshStream(const int (&pair)[2]) {
     Require(sendto_nid_postfix(stream, "early", 5, 0, nullptr, 0) == -1 && *__error_nid_postfix() == 57);
     Require(write_nid_postfix(stream, "early", 5) == -1 && *__error_nid_postfix() == 57);
     Require(close_nid_postfix(stream) == 0);
+}
+
+static void CheckPassedStreamConnectedLater(const int (&pair)[2]) {
+    const int listener = socket_nid_postfix(2, Stream, 0);
+    Require(listener >= 0);
+    std::array<std::uint8_t, 16> address{16, 2, 0, 0, 127, 0, 0, 1};
+    Require(bind_nid_postfix(listener, address.data(), address.size()) == 0 && listen_nid_postfix(listener, 1) == 0);
+    std::uint32_t size = address.size();
+    Require(getsockname_nid_postfix(listener, address.data(), &size) == 0);
+    const int original = socket_nid_postfix(2, Stream, 0);
+    Require(original >= 0);
+    std::size_t length = 0;
+    auto control = RightsControl({original}, length);
+    Require(SendWith(pair[0], "late", control.data(), length) == 4);
+    const auto received = ReceiveWith(pair[1], Space(sizeof(int)));
+    Require(received.bytes == 4);
+    RequireRecord(received, 1);
+    const int stream = ReceivedDescriptor(received, 0);
+    Require(connect_nid_postfix(original, address.data(), address.size()) == 0);
+    const int accepted = accept_nid_postfix(listener, nullptr, nullptr);
+    Require(accepted >= 0);
+    const std::array<std::int64_t, 2> limit{0, 200000};
+    Require(setsockopt_nid_postfix(stream, SocketLevel, ReceiveTimeout, limit.data(), sizeof(limit)) == 0);
+    char byte = 0;
+    const auto start = std::chrono::steady_clock::now();
+    Require(recv_nid_postfix(stream, &byte, 1, 0) == -1 && *__error_nid_postfix() == 35);
+    Require(std::chrono::steady_clock::now() - start >= std::chrono::milliseconds(150));
+    Require(send_nid_postfix(accepted, "x", 1, 0) == 1);
+    Require(recv_nid_postfix(stream, &byte, 1, 0) == 1 && byte == 'x');
+    Require(close_nid_postfix(accepted) == 0 && close_nid_postfix(stream) == 0);
+    Require(close_nid_postfix(original) == 0 && close_nid_postfix(listener) == 0);
 }
 
 #ifdef __linux__
@@ -378,6 +410,7 @@ int main() {
     CheckPassedPipe(pair);
     CheckPassedSockets(pair);
     CheckPassedFreshStream(pair);
+    CheckPassedStreamConnectedLater(pair);
 #ifdef __linux__
     CheckPassedConnectingStreamPolls(pair);
 #endif
