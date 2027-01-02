@@ -58,10 +58,18 @@ void WakeSatisfiedWaiters(KernelSemaPrivate* sem) {
   KernelSemaWaiter* waiter = *it;
   if (waiter->need > sem->tokenCount) break;
   sem->tokenCount -= waiter->need;
-  waiter->released = true;
+  waiter->outcome = KernelSemaWaiter::Outcome::Acquired;
   it = sem->queue.erase(it);
   waiter->wake.NotifyOne();
  }
+}
+
+void ReleaseAllWaiters(KernelSemaPrivate* sem, KernelSemaWaiter::Outcome outcome) {
+ for (KernelSemaWaiter* waiter : sem->queue) {
+  waiter->outcome = outcome;
+  waiter->wake.NotifyOne();
+ }
+ sem->queue.clear();
 }
 
 struct SemaWaiterExit {
@@ -78,9 +86,9 @@ void ReleaseSemaWaiterOnThreadExit(void* raw) {
  KernelSemaWaiter* waiter = context->waiter;
  *context->cleaned = true;
  --sem->waiterCount;
- if (!waiter->released) {
+ if (waiter->outcome == KernelSemaWaiter::Outcome::Pending) {
   sem->queue.remove(waiter);
- } else if (!sem->deleted && sem->cancelGeneration == context->generation) {
+ } else if (waiter->outcome == KernelSemaWaiter::Outcome::Acquired && !sem->deleted && sem->cancelGeneration == context->generation) {
   if (sem->tokenCount <= sem->maxCount - waiter->need) sem->tokenCount += waiter->need;
   else sem->tokenCount = sem->maxCount;
  }
@@ -235,7 +243,7 @@ int APS5_VABI sceKernelWaitSema(KernelSema handle, int need, KernelUseconds* tim
   ~WaiterGuard() {
    if (*cleaned) return;
    --sem->waiterCount;
-   if (!waiter->released) {
+   if (waiter->outcome == KernelSemaWaiter::Outcome::Pending) {
     sem->queue.remove(waiter);
    }
    if (sem->deleted) sem->condition.NotifyAll();
@@ -250,7 +258,7 @@ int APS5_VABI sceKernelWaitSema(KernelSema handle, int need, KernelUseconds* tim
  const auto traceWait = [&](bool timedOut) {
   if (traceWaits) KernelTraceWait_nid_postfix("sema", caller, static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - waitStart).count()), timedOut);
  };
- const auto released = [&] { return waiter.released || sem->deleted || sem->cancelGeneration != generation; };
+ const auto released = [&] { return waiter.outcome != KernelSemaWaiter::Outcome::Pending; };
  bool acquired = true;
  if (time == nullptr) {
   waiter.wake.Wait(lock, released);
@@ -267,15 +275,15 @@ int APS5_VABI sceKernelWaitSema(KernelSema handle, int need, KernelUseconds* tim
   }
  }
  traceWait(!acquired);
- if (waiter.released) {
+ if (waiter.outcome == KernelSemaWaiter::Outcome::Acquired) {
   traceSyncWaitEnd(KERNEL_SEMA_OK);
   return KERNEL_SEMA_OK;
  }
- if (sem->deleted) {
+ if (waiter.outcome == KernelSemaWaiter::Outcome::Deleted) {
   traceSyncWaitEnd(SCE_KERNEL_ERROR_EACCES);
   return SCE_KERNEL_ERROR_EACCES;
  }
- if (sem->cancelGeneration != generation) {
+ if (waiter.outcome == KernelSemaWaiter::Outcome::Canceled) {
   traceSyncWaitEnd(SCE_KERNEL_ERROR_ECANCELED);
   return FailWithErrno(SCE_KERNEL_ERROR_ECANCELED);
  }
@@ -298,8 +306,7 @@ int APS5_VABI sceKernelCancelSema(KernelSema handle, int count, int* threads) {
   if (!GuestCopyOut_nid_no_patch(threads, &waiting, sizeof(waiting))) return SCE_KERNEL_ERROR_EFAULT;
  }
  sem->tokenCount = count < 0 ? sem->initCount : count;
- for (KernelSemaWaiter* waiter : sem->queue) waiter->wake.NotifyOne();
- sem->queue.clear();
+ ReleaseAllWaiters(sem.get(), KernelSemaWaiter::Outcome::Canceled);
  ++sem->cancelGeneration;
  if (TraceRing()) SyncTraceRecord_nid_no_patch(SyncTraceCancel, handle, sem->name.c_str(), static_cast<std::uint64_t>(static_cast<std::int64_t>(count)), KERNEL_SEMA_OK);
  return KERNEL_SEMA_OK;
@@ -319,7 +326,7 @@ int APS5_VABI sceKernelDeleteSema(KernelSema handle) {
 
  std::unique_lock<std::mutex> lock(sem->mutex);
  sem->deleted = true;
- for (KernelSemaWaiter* waiter : sem->queue) waiter->wake.NotifyOne();
+ ReleaseAllWaiters(sem.get(), KernelSemaWaiter::Outcome::Deleted);
  sem->condition.Wait(lock, [&] { return sem->waiterCount == 0; });
  if (TraceRing()) SyncTraceRecord_nid_no_patch(SyncTraceDelete, handle, sem->name.c_str(), 0, 0);
  return KERNEL_SEMA_OK;

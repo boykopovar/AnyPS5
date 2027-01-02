@@ -364,6 +364,30 @@ static void CheckCancelAndDeleteWakeEveryWaiter() {
     }
 }
 
+static void CheckCanceledWaitersKeepTheReasonWhenDeleted() {
+    for (int round = 0; round < 20; ++round) {
+        released = 0;
+        KernelSema sem = nullptr;
+        Require(sceKernelCreateSema(&sem, "handoff-cancel-delete", SemaFifo, 0, 2, nullptr) == SCE_OK);
+        constexpr int Count = 4;
+        QueuedWaiter waiters[Count];
+        Pthread threads[Count];
+        for (int index = 0; index < Count; ++index) {
+            waiters[index].sem = sem;
+            waiters[index].timed = index % 2 != 0;
+            threads[index] = StartQueued(waiters[index], index + 1);
+        }
+        int waiting = -1;
+        const int canceled = sceKernelCancelSema(sem, 0, &waiting);
+        Require(sceKernelDeleteSema(sem) == SCE_OK);
+        Require(canceled == SCE_OK && waiting == Count);
+        for (int index = 0; index < Count; ++index) {
+            Require(scePthreadJoin(threads[index], nullptr) == SCE_OK);
+            Require(waiters[index].result == SCE_KERNEL_ERROR_ECANCELED);
+        }
+    }
+}
+
 int main() {
     for (int i = 0; i < 20; ++i) {
         KernelSema sem = nullptr;
@@ -399,5 +423,6 @@ int main() {
     CheckTokensSurviveRacingWaiters();
     CheckReleasedWaiterSurvivesCancelAndDelete();
     CheckCancelAndDeleteWakeEveryWaiter();
+    CheckCanceledWaitersKeepTheReasonWhenDeleted();
     return 0;
 }
