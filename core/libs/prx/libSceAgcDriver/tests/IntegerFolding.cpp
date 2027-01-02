@@ -1,5 +1,6 @@
 #include "IntermediateRepresentation/IrProgram.hpp"
 #include "Optimization/ConstantFolder.hpp"
+#include <bit>
 #include <cstdint>
 #include <cstdio>
 #include <exception>
@@ -492,6 +493,28 @@ int main() {
         const auto noWrap = b.Equal(absoluteMaximum, 0xffffffffu);
         b.Fold();
         return b.Folds(absent, false) && b.Keeps(present) && b.Folds(belowHighRange, false) && b.Keeps(highEdge) && b.Folds(noWrap, true);
+    });
+
+    passed &= run("FPIsNan32 folds constant finite and NaN f32 values and keeps dynamic ones", [] {
+        Builder b;
+        auto fconst = [&](std::uint32_t bits) -> IrValue& {
+            auto& created = b.program.CreateValue(IrOpcode::Void, IrType::F32);
+            created.SetImmediateF32(std::bit_cast<float>(bits));
+            return created;
+        };
+        auto check = [&](IrValue& operand) {
+            auto& test = b.Emit(IrOpcode::FPIsNan32, IrType::Bool, {&operand});
+            auto& user = b.Emit(IrOpcode::Reference, IrType::Void, {&test});
+            b.kept.push_back(&user);
+            return b.kept.size() - 1u;
+        };
+        const auto finite = check(fconst(0x3f800000u));
+        const auto inf = check(fconst(0x7f800000u));
+        const auto qnan = check(fconst(0x7fc00000u));
+        const auto snan = check(fconst(0x7f800001u));
+        const auto dynamic = check(b.Emit(IrOpcode::BitCastF32U32, IrType::F32, {&b.Unknown()}));
+        b.Fold();
+        return b.Folds(finite, false) && b.Folds(inf, false) && b.Folds(qnan, true) && b.Folds(snan, true) && b.Keeps(dynamic);
     });
 
     return passed ? 0 : 1;

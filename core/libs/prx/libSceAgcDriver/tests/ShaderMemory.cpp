@@ -858,7 +858,7 @@ void verifyResultMemoTableSize() {
 void verifyResultMemoWays() {
     using namespace ShaderRecompiler;
     static constexpr std::array<std::uint32_t, 17> colliding{
-        38u, 164u, 181u, 241u, 283u, 335u, 376u, 385u, 438u, 461u, 498u, 539u, 588u, 710u, 792u, 836u, 914u
+        17u, 136u, 144u, 199u, 230u, 293u, 384u, 532u, 572u, 616u, 624u, 627u, 650u, 687u, 695u, 718u, 726u
     };
     for (std::size_t i = 0; i < 16u; ++i) {
         require(!compileResultMemoPixel(colliding[i]), "result memo ways: a distinct snapshot unexpectedly hit the memo");

@@ -291,6 +291,7 @@ struct ShaderPixelStageInfo {
     std::array<std::uint8_t, 8> targetOutputMode;
     std::array<std::uint8_t, 8> targetExportMapping;
     std::array<ColorExportPacking, 8> targetExportPacking;
+    std::uint8_t targetNanPayloadMask = 0xffu;
     bool dualSourceBlend;
     bool alphaToCoverage;
     bool stencilRefExportEnable;

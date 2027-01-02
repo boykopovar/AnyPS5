@@ -404,8 +404,6 @@ IrValue* TranslationContext::nanResultF32(std::initializer_list<IrValue*> source
         return result;
     }
     ++program.Metadata().nanSpeculationRepairedOps;
-    const auto isNan = [&](IrValue& value) -> IrValue& { return ir.Emit(IrOpcode::FPIsNan32, IrType::U1, {&value}); };
-    IrValue* candidate = nullptr;
     const bool normalFactor = multiplication && std::any_of(sources.begin(), sources.end(), [](const IrValue* source) {
         const IrValue* constant = constantF32Bits(*source);
         if (constant == nullptr) return false;
@@ -421,17 +419,32 @@ IrValue* TranslationContext::nanResultF32(std::initializer_list<IrValue*> source
         IrValue& invalid = invalidProduct != nullptr && count == 3u ? *invalidProduct : ir.ConstantBool(false);
         return &ir.Emit(IrOpcode::NanPropagateF32, IrType::F32, {result, &ir.Constant(flags), &invalid, operands[0], operands[1], operands[2]});
     }
-    for (auto source = sources.end(); source != sources.begin();) {
-        --source;
-        IrValue& sourceBits = ir.BitCastU32(**source);
-        if (candidate == nullptr) {
-            candidate = invalidProduct != nullptr && sources.size() == 3u ? &ir.Select(*invalidProduct, ir.Constant(0u), sourceBits) : &sourceBits;
-            continue;
+    if (!inlineNanRepairs) {
+        const auto isNan = [&](IrValue& value) -> IrValue& { return ir.Emit(IrOpcode::FPIsNan32, IrType::U1, {&value}); };
+        IrValue* candidate = nullptr;
+        for (auto source = sources.end(); source != sources.begin();) {
+            --source;
+            IrValue& sourceBits = ir.BitCastU32(**source);
+            if (candidate == nullptr) {
+                candidate = invalidProduct != nullptr && sources.size() == 3u ? &ir.Select(*invalidProduct, ir.Constant(0u), sourceBits) : &sourceBits;
+                continue;
+            }
+            candidate = &ir.Select(isNan(**source), sourceBits, *candidate);
         }
-        candidate = &ir.Select(isNan(**source), sourceBits, *candidate);
+        IrValue& fallback = ir.BitCastU32(*result);
+        return &ir.BitCastF32(ir.Select(isNan(ir.BitCastF32(*candidate)), quietNan32(IrU32(*candidate)).Value(), fallback));
     }
-    IrValue& fallback = normalFactor ? ir.BitCastU32(*result) : ir.Select(isNan(*result), ir.Constant(0xffc00000u), ir.BitCastU32(*result));
-    return &ir.BitCastF32(ir.Select(isNan(ir.BitCastF32(*candidate)), quietNan32(IrU32(*candidate)).Value(), fallback));
+    std::array<IrValue*, 3> operands{};
+    std::uint32_t count = 0u;
+    for (IrValue* source : sources) {
+        const IrValue* constant = constantF32Bits(*source);
+        if (constant != nullptr && (constant->ImmediateU32() & 0x7fffffffu) <= 0x7f800000u) continue;
+        operands.at(count++) = source;
+    }
+    if (count == 0u) return result;
+    for (auto index = count; index < operands.size(); ++index) operands[index] = operands[0];
+    const std::uint32_t flags = (ieeeMode ? 1u : 0u) | (count << 1u) | 0x8u;
+    return &ir.Emit(IrOpcode::NanPropagateF32, IrType::F32, {result, &ir.Constant(flags), &ir.ConstantBool(false), operands[0], operands[1], operands[2]});
 }
 
 IrValue* TranslationContext::propagatedNanResultF32(std::initializer_list<IrValue*> sources, IrValue* result) {
@@ -441,15 +454,40 @@ IrValue* TranslationContext::propagatedNanResultF32(std::initializer_list<IrValu
         return result;
     }
     ++program.Metadata().nanSpeculationRepairedOps;
-    const auto isNan = [&](IrValue& bits) -> IrValue& { return ir.UGreaterThan(ir.BitwiseAnd(bits, ir.Constant(0x7fffffffu)), ir.Constant(0x7f800000u)); };
-    IrValue* nan = &ir.Constant(0xffc00000u);
-    for (auto source = sources.end(); source != sources.begin();) {
-        --source;
-        IrValue& sourceBits = ir.BitCastU32(**source);
-        nan = &ir.Select(isNan(sourceBits), quietNan32(IrU32(sourceBits)).Value(), *nan);
+    if (!inlineNanRepairs) {
+        const auto isNan = [&](IrValue& bits) -> IrValue& { return ir.UGreaterThan(ir.BitwiseAnd(bits, ir.Constant(0x7fffffffu)), ir.Constant(0x7f800000u)); };
+        IrValue* nan = &ir.Constant(0xffc00000u);
+        for (auto source = sources.end(); source != sources.begin();) {
+            --source;
+            IrValue& sourceBits = ir.BitCastU32(**source);
+            nan = &ir.Select(isNan(sourceBits), quietNan32(IrU32(sourceBits)).Value(), *nan);
+        }
+        IrValue& bits = ir.BitCastU32(*result);
+        return &ir.BitCastF32(ir.Select(isNan(bits), *nan, bits));
     }
-    IrValue& bits = ir.BitCastU32(*result);
-    return &ir.BitCastF32(ir.Select(isNan(bits), *nan, bits));
+    bool anyFinite = false;
+    std::array<IrValue*, 3> kept{};
+    std::uint32_t count = 0u;
+    for (IrValue* source : sources) {
+        const IrValue* constant = constantF32Bits(*source);
+        const bool isConst = constant != nullptr;
+        const bool isFinite = isConst && (constant->ImmediateU32() & 0x7f800000u) != 0x7f800000u;
+        const bool isNan = isConst && (constant->ImmediateU32() & 0x7fffffffu) > 0x7f800000u;
+        if (isFinite) anyFinite = true;
+        if (!isConst || isNan) kept.at(count++) = source;
+    }
+    if (anyFinite) {
+        if (count == 0u) return result;
+        for (auto index = count; index < kept.size(); ++index) kept[index] = kept[0];
+        const std::uint32_t flags = (ieeeMode ? 1u : 0u) | (count << 1u) | 0x8u;
+        return &ir.Emit(IrOpcode::NanPropagateF32, IrType::F32, {result, &ir.Constant(flags), &ir.ConstantBool(false), kept[0], kept[1], kept[2]});
+    }
+    std::array<IrValue*, 3> operands{};
+    std::uint32_t total = 0u;
+    for (IrValue* source : sources) operands.at(total++) = source;
+    for (auto index = total; index < operands.size(); ++index) operands[index] = operands[0];
+    const std::uint32_t flags = (ieeeMode ? 1u : 0u) | (total << 1u);
+    return &ir.Emit(IrOpcode::NanPropagateF32, IrType::F32, {result, &ir.Constant(flags), &ir.ConstantBool(false), operands[0], operands[1], operands[2]});
 }
 
 IrValue& TranslationContext::invalidProductF32(IrValue* lhs, IrValue* rhs, bool flushInputs) {

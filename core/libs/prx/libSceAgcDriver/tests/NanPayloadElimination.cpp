@@ -174,8 +174,8 @@ struct Builder {
         static_cast<void>(emit(IrOpcode::ReferenceU32, IrType::Void, {&value}));
     }
 
-    NanPayloadEliminationStats eliminate() {
-        return NanPayloadEliminator{}.Eliminate(program);
+    NanPayloadEliminationStats eliminate(const ShaderPixelInputInfo* pixel = nullptr) {
+        return NanPayloadEliminator{}.Eliminate(program, pixel);
     }
 };
 
@@ -235,6 +235,7 @@ std::size_t NanTests(std::span<const std::uint32_t> words, std::uint32_t thresho
         if (count == 0 || count > words.size() - offset) throw std::runtime_error("the recompiler returned a malformed SPIR-V instruction");
         const auto opcode = words[offset] & spv::OpCodeMask;
         if (opcode == spv::OpConstant && count == 4 && words[offset + 3] == threshold) infinities.insert(words[offset + 2]);
+        if (opcode == spv::OpFUnordNotEqual && count == 5 && words[offset + 3] == words[offset + 4]) ++tests;
         if (opcode == spv::OpUGreaterThan && count == 5 && infinities.contains(words[offset + 4])) ++tests;
         offset += count;
     }
@@ -872,6 +873,193 @@ int main() {
             return repaired.Argument(0)->Opcode() != IrOpcode::NanPropagateF32;
         };
         return permuted(0u) && permuted(4u) && !permuted(1u) && !permuted(2u);
+    });
+
+    passed &= run("SetAttribute to Null, en==0, or mode==0 unconditionally drops NanPropagateF32", [] {
+        const auto drops = [](ExportTargetKind kind, std::uint32_t en, std::uint8_t mode) {
+            Builder b;
+            ExportInfo exp{};
+            exp.kind = kind;
+            exp.index = 0u;
+            exp.en = en;
+            b.program.Metadata().exportInfo.push_back(exp);
+            auto& repaired = b.conditionalNanRule(b.unknown(), b.unknown());
+            auto& vec = b.emit(IrOpcode::CompositeConstructU32x4, IrType::U32x4, {&repaired, &b.constant(0u), &b.constant(0u), &b.constant(0u)});
+            ExportFlags flags{0u, 0u};
+            std::uint64_t fbits = 0;
+            std::memcpy(&fbits, &flags, sizeof(flags));
+            auto& sa = b.program.CreateValue(IrOpcode::SetAttribute, IrType::Void, fbits);
+            sa.AddArgument(&vec);
+            sa.AddArgument(&b.constant(1u));
+            b.block->AppendInstruction(&sa);
+            ShaderPixelInputInfo pixel{};
+            pixel.targetOutputMode[0] = mode;
+            const auto stats = b.eliminate(&pixel);
+            return stats.removedSelects >= 1u && stats.guardedPropagations == 0u && repaired.Argument(0)->Opcode() != IrOpcode::NanPropagateF32;
+        };
+        return drops(ExportTargetKind::Null, 0xfu, 9u) && drops(ExportTargetKind::Mrt, 0u, 9u) && drops(ExportTargetKind::Mrt, 0xfu, 0u);
+    });
+
+    passed &= run("mixed Arbitrary and NanPayloadF32 into one float MRT tags only the innocent NanPropagateF32", [] {
+        Builder b;
+        ExportInfo exp{};
+        exp.kind = ExportTargetKind::Mrt;
+        exp.index = 1u;
+        exp.en = 0xfu;
+        exp.compr = false;
+        b.program.Metadata().exportInfo.push_back(exp);
+        auto& innocent = b.conditionalNanRule(b.unknown(), b.unknown());
+        auto& culprit = b.conditionalNanRule(b.unknown(), b.unknown());
+        auto& culpritBits = b.emit(IrOpcode::BitwiseAnd32, IrType::U32, {&culprit, &b.constant(0x0000ffffu)});
+        auto& vec = b.emit(IrOpcode::CompositeConstructU32x4, IrType::U32x4, {&innocent, &culpritBits, &b.constant(0u), &b.constant(0u)});
+        ExportFlags flags{0u, 0u};
+        std::uint64_t fbits = 0;
+        std::memcpy(&fbits, &flags, sizeof(flags));
+        auto& sa = b.program.CreateValue(IrOpcode::SetAttribute, IrType::Void, fbits);
+        sa.AddArgument(&vec);
+        sa.AddArgument(&b.constant(1u));
+        b.block->AppendInstruction(&sa);
+        ShaderPixelInputInfo pixel{};
+        pixel.targetOutputMode[1] = 9u;
+        const auto stats = b.eliminate(&pixel);
+        const auto innocentFlags = innocent.Argument(0)->Argument(1)->Resolve()->ImmediateU32();
+        const auto culpritFlags = culprit.Argument(0)->Argument(1)->Resolve()->ImmediateU32();
+        return stats.guardedPropagations == 1u && (innocentFlags & 0xff00u) == 0x0200u && (culpritFlags & 0xff00u) == 0u;
+    });
+
+    passed &= run("FPExp2, flushTinyProduct, BitFieldUExtract exponent, UMax32/UMin32, and BpermuteU32 drop unused NaN payloads", [] {
+        {
+            Builder b;
+            auto& repaired = b.conditionalNanRule(b.unknown(), b.unknown());
+            auto& exp2 = b.bits(b.emit(IrOpcode::FPExp2, IrType::F32, {&b.f32(repaired)}));
+            auto& mag = b.emit(IrOpcode::BitwiseAnd32, IrType::U32, {&repaired, &b.constant(0x7fffffffu)});
+            auto& guard = b.emit(IrOpcode::UGreaterThan32, IrType::Bool, {&mag, &b.constant(0x7f800000u)});
+            auto& guarded = b.select(guard, repaired, exp2);
+            b.keep(b.saturate(guarded));
+            b.eliminate();
+            if (repaired.Argument(0)->Opcode() == IrOpcode::NanPropagateF32) return false;
+        }
+        {
+            Builder b;
+            auto& lhs = b.conditionalNanRule(b.unknown(), b.unknown());
+            auto& rhs = b.conditionalNanRule(b.unknown(), b.unknown());
+            auto& prod = b.bits(b.emit(IrOpcode::FPMul32, IrType::F32, {&b.f32(lhs), &b.f32(rhs)}));
+            auto& mag = b.emit(IrOpcode::BitwiseAnd32, IrType::U32, {&prod, &b.constant(0x7fffffffu)});
+            auto& shifted = b.emit(IrOpcode::ISub32, IrType::U32, {&mag, &b.constant(1u)});
+            auto& tiny = b.emit(IrOpcode::ULessThan32, IrType::Bool, {&shifted, &b.constant(0x207fffffu)});
+            auto& signXor = b.emit(IrOpcode::BitwiseAnd32, IrType::U32, {&b.emit(IrOpcode::BitwiseXor32, IrType::U32, {&lhs, &rhs}), &b.constant(0x80000000u)});
+            auto& flushed = b.select(tiny, signXor, prod);
+            b.keep(b.saturate(flushed));
+            b.eliminate();
+            if (lhs.Argument(0)->Opcode() == IrOpcode::NanPropagateF32 || rhs.Argument(0)->Opcode() == IrOpcode::NanPropagateF32) return false;
+        }
+        {
+            Builder b;
+            auto& repaired = b.conditionalNanRule(b.unknown(), b.unknown());
+            auto& exponent = b.emit(IrOpcode::BitFieldUExtract, IrType::U32, {&repaired, &b.constant(23u), &b.constant(8u)});
+            auto& isInfNan = b.emit(IrOpcode::IEqual32, IrType::Bool, {&exponent, &b.constant(0xffu)});
+            auto& selected = b.select(isInfNan, repaired, b.constant(0u));
+            b.keep(b.saturate(selected));
+            b.eliminate();
+            if (repaired.Argument(0)->Opcode() == IrOpcode::NanPropagateF32) return false;
+        }
+        {
+            Builder b;
+            auto& maxVal = b.conditionalNanRule(b.unknown(), b.unknown());
+            auto& clampedMax = b.emit(IrOpcode::UMax32, IrType::U32, {&maxVal, &b.constant(0x00800000u)});
+            b.keep(b.saturate(clampedMax));
+            auto& minVal = b.conditionalNanRule(b.unknown(), b.unknown());
+            auto& clampedMin = b.emit(IrOpcode::UMin32, IrType::U32, {&minVal, &b.constant(0x00800000u)});
+            b.keep(clampedMin);
+            b.eliminate();
+            if (maxVal.Argument(0)->Opcode() == IrOpcode::NanPropagateF32 || minVal.Argument(0)->Opcode() == IrOpcode::NanPropagateF32) return false;
+        }
+        {
+            Builder b;
+            auto& data = b.conditionalNanRule(b.unknown(), b.unknown());
+            auto& index = b.conditionalNanRule(b.unknown(), b.unknown());
+            auto& active = b.program.CreateValue(IrOpcode::Void, IrType::U1);
+            active.SetImmediateBool(true);
+            auto& perm = b.emit(IrOpcode::BpermuteU32, IrType::U32, {&data, &index, &active});
+            b.keep(b.saturate(perm));
+            b.eliminate();
+            if (data.Argument(0)->Opcode() == IrOpcode::NanPropagateF32 || index.Argument(0)->Opcode() != IrOpcode::NanPropagateF32) return false;
+        }
+        return true;
+    });
+
+    passed &= run("compressed FP16 and uncompressed F32 MRTs reject mismatched NaN payload widths", [] {
+        const auto runCase = [](bool compr, std::uint8_t mode, bool f16Source) {
+            Builder b;
+            ExportInfo exp{};
+            exp.kind = ExportTargetKind::Mrt;
+            exp.index = 0u;
+            exp.en = 0xfu;
+            exp.compr = compr;
+            b.program.Metadata().exportInfo.push_back(exp);
+            auto& repaired = f16Source
+                ? b.convertF16BitsFromF32(b.f32(b.conditionalNanRule(b.unknown(), b.unknown())))
+                : b.conditionalNanRule(b.unknown(), b.unknown());
+            auto& vec = b.emit(IrOpcode::CompositeConstructU32x4, IrType::U32x4, {&repaired, &b.constant(0u), &b.constant(0u), &b.constant(0u)});
+            ExportFlags flags{0u, 0u};
+            std::uint64_t fbits = 0;
+            std::memcpy(&fbits, &flags, sizeof(flags));
+            auto& sa = b.program.CreateValue(IrOpcode::SetAttribute, IrType::Void, fbits);
+            sa.AddArgument(&vec);
+            sa.AddArgument(&b.constant(1u));
+            b.block->AppendInstruction(&sa);
+            ShaderPixelInputInfo pixel{};
+            pixel.targetOutputMode[0] = mode;
+            const auto stats = b.eliminate(&pixel);
+            return std::pair{stats.guardedPropagations, stats.removedSelects};
+        };
+        const auto f32IntoCompressed = runCase(true, 4u, false);
+        const auto f16IntoUncompressed = runCase(false, 9u, true);
+        const auto f16IntoCompressed = runCase(true, 4u, true);
+        const auto f32IntoUncompressed = runCase(false, 9u, false);
+        return f32IntoCompressed.first == 0u && f32IntoCompressed.second == 0u &&
+               f16IntoUncompressed.first == 0u && f16IntoUncompressed.second == 0u &&
+               f16IntoCompressed.first == 1u &&
+               f32IntoUncompressed.first == 1u;
+    });
+
+    passed &= run("through Recompile, a fragment shader guarded by ExportNanPayloadMask specializes out when its MRT bit is clear", [] {
+        const std::array<std::uint32_t, 6> code{
+            0x06020100u,
+            0xd5080002u, 0x00020301u,
+            0xf800080fu, 0x02020202u,
+            0xbf810000u,
+        };
+        const std::array<std::uint32_t, 4> caps{1u, 61u, spv::CapabilityDenormPreserve, spv::CapabilitySignedZeroInfNanPreserve};
+        const std::array<std::string_view, 1> exts{"SPV_KHR_storage_buffer_storage_class"};
+        const auto compileMask = [&](std::uint8_t mask) {
+            ShaderPixelStageInfo pixel{};
+            pixel.wave32 = true;
+            pixel.targetOutputMode[0] = 9u;
+            pixel.targetExportMapping.fill(0xe4u);
+            pixel.targetNanPayloadMask = mask;
+            RecompileRequest req{};
+            req.shader = {ShaderStage::Fragment, 0x40000u, code, 0, {}};
+            req.context.waveSize = 32;
+            req.context.floatMode = ShaderFloatMode{0xf0u, true, false, false};
+            req.context.pixel = pixel;
+            req.target.vulkanVersion = 0x00403000u;
+            req.target.spirvVersion = 0x00010600u;
+            req.target.subgroupSize = 32u;
+            req.target.float32DenormPreserve = true;
+            req.target.inlineNanRepairs = true;
+            req.target.bdaAbiVersion = ShaderRecompiler::BdaAbi::Version;
+            req.target.supportedCapabilities = caps;
+            req.target.supportedExtensions = exts;
+            req.layout = {0, 0, 0, 128};
+            req.useCache = false;
+            return Recompile(req);
+        };
+        const auto withBit = compileMask(0xffu);
+        const auto withoutBit = compileMask(0xfeu);
+        const auto nanOn = NanTests(withBit.spirv.Words());
+        const auto nanOff = NanTests(withoutBit.spirv.Words());
+        return nanOn > 0u && nanOff == 0u && withoutBit.spirv.Words().size() < withBit.spirv.Words().size();
     });
 
     return passed ? 0 : 1;

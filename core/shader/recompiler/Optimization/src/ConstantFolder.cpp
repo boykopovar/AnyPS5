@@ -1495,6 +1495,12 @@ bool tryFoldValue(IrProgram& program, IrValue& value, OperandFacts& facts) {
             }
             return false;
         }
+        case IrOpcode::FPIsNan32: {
+            auto& operand = resolveArg(value, 0);
+            if (!isImmediate(operand, IrType::F32)) return false;
+            replaceWith(value, builder.ConstantBool((std::bit_cast<std::uint32_t>(operand.ImmediateF32()) & 0x7fffffffu) > 0x7f800000u));
+            return true;
+        }
         default: return false;
     }
 }

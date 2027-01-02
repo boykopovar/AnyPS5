@@ -1495,6 +1495,26 @@ void VerifyMeshLayerLocationField() {
     Require(DecodeBase64(encoded)[4] != FieldListRequestVersion && replay.request.graphics->meshLayerLocation == 0xffffffffu);
 }
 
+void VerifyTargetNanPayloadMaskField() {
+    using namespace ShaderRecompiler;
+    const RequestSerializer serializer;
+    RecompileRequest request{};
+    request.shader.stage = ShaderStage::Fragment;
+    request.context.pixel.emplace();
+    request.context.pixel->targetNanPayloadMask = 0x5au;
+    const auto encoded = serializer.Serialize(request);
+    Require(DecodeBase64(encoded)[4] == FieldListRequestVersion);
+    const auto replay = serializer.Deserialize(encoded);
+    Require(replay.request.context.pixel.has_value() && replay.request.context.pixel->targetNanPayloadMask == 0x5au);
+
+    RecompileRequest unset{};
+    unset.shader.stage = ShaderStage::Fragment;
+    unset.context.pixel.emplace();
+    const auto unsetEncoded = serializer.Serialize(unset);
+    const auto unsetReplay = serializer.Deserialize(unsetEncoded);
+    Require(DecodeBase64(unsetEncoded)[4] != FieldListRequestVersion && unsetReplay.request.context.pixel.has_value() && unsetReplay.request.context.pixel->targetNanPayloadMask == 0xffu);
+}
+
 void VerifySingleSampleVersion63() {
     const ShaderRecompiler::RequestSerializer serializer;
     ShaderRecompiler::RecompileRequest request{};
@@ -2552,6 +2572,7 @@ int main(int argc, char** argv) {
     VerifyLiftedOffsets();
     VerifyLiftedOffsetsWithSplitState();
     VerifyMeshLayerLocationField();
+    VerifyTargetNanPayloadMaskField();
     VerifyCoupledF16F64Denorms();
     VerifyDescriptorLimits();
     VerifyBindlessGcnGuestShaders();
