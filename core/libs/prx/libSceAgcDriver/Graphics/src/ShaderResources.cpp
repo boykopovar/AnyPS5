@@ -2858,13 +2858,25 @@ bool StorageViewUsesImage(const Context& context, const StorageTexture& image, c
     return SurfaceKey(context, image.Descriptor()) == SurfaceKey(context, StorageSurface(context, storageViewWindow(context, requested)));
 }
 
+static bool ViewsAnOlderImage(const StorageTexture& image) {
+    std::vector<std::shared_ptr<StorageTexture>> viewed;
+    {
+        auto& cache = Textures();
+        std::lock_guard lock(cache.mutex);
+        for (const auto& [source, entry] : cache.views) {
+            if (source != &image && entry->address == image.Descriptor().baseAddress) viewed.push_back(entry->source);
+        }
+    }
+    return std::ranges::any_of(viewed, [&](const auto& source) { return source->IsPendingAlias(image); });
+}
+
 bool SampledViewUsesImage(const Context& context, const StorageTexture& image, const GuestTextureResource& requested, std::uint64_t guestBytes, bool depthCompare) {
     if (requested.dimension == TextureDimension::k2DMsaa || requested.dimension == TextureDimension::k1DArray || requested.fmaskCmaskAddress != 0u || requested.depthOrLastArray >= context.limits.maxImageArrayLayers) return false;
     if (image.Cached() && image.Descriptor().format == requested.format && SurfaceKey(context, image.Descriptor()) == SurfaceKey(context, requested)) return true;
     if (DepthSurfaceAt(requested.baseAddress) || Depth16SurfaceAt(requested.baseAddress) || ViewedArrayWindow(requested, true).baseAddress != requested.baseAddress) return false;
     if (requested.dccAddress != 0 && TextureClearKeys(requested, guestBytes) != DccKeys::Uncompressed) return false;
     const auto residency = depthCompare || SrgbExpandsToRgba8(context, requested.format) ? std::nullopt : MinLodResidentLevels(requested);
-    return PendingSourceServesSample(context, image, requested, residency.has_value() ? std::min(residency->bytes, guestBytes) : guestBytes, depthCompare);
+    return PendingSourceServesSample(context, image, requested, residency.has_value() ? std::min(residency->bytes, guestBytes) : guestBytes, depthCompare) && !ViewsAnOlderImage(image);
 }
 
 bool SampledTexturesShareEntry(std::span<const std::uint32_t> first, std::span<const std::uint32_t> second) {

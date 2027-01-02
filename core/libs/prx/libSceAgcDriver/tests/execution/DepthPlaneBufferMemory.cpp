@@ -1063,6 +1063,7 @@ const std::vector<RowOrder>& RowOrders() {
         {"another pipe and bank XOR", {{Store}, {Store, 22, 5, 256, 0, 0x100}, {Load}, {Load, 22, 5, 256, 0, 0x100}}},
         {"another linear pitch", {{Store, 22, 5, 256, 0, 0, 256}, {Store, 22, 5, 256, 0, 0, 512}, {Load, 22, 5, 256, 0, 0, 256}, {Load, 22, 5, 256, 0, 0, 512}}},
         {"a queued read in between", {{Store}, {ReadBehind}, {Store, 20, 5}, {Load}, {Load, 20, 5}}},
+        {"a cached view of an older image", {{Store}, {ReadBehind}, {Load, 22, 5}, {ReadBehind}, {Store, 20, 5}, {Load, 22, 5}}},
         {"a queued read before an image is written again", {{ReadBehind}, {Store, 20}, {Store, 22, 5}, {ReadBehind}, {Store, 20, 200}, {Load, 22, 200}}},
         {"two queued reads", {{ReadBehind}, {Store, 20}, {Store, 22, 5}, {Store, 22, 200}, {ReadBehind}, {Store, 20, 100}, {Load, 22, 100}, {Load, 20, 5}}},
     };
