@@ -574,11 +574,13 @@ TFloat ParseFloatHost(const char* text, char** end, TFloat (*parse)(const char*,
     if (*subject == '+' || *subject == '-') ++subject;
     const bool hexadecimal = subject[0] == '0' && (subject[1] == 'x' || subject[1] == 'X') && parsedEnd > subject + 2;
     if constexpr (std::is_same_v<TFloat, float>) {
-        const float magnitude = value < 0 ? -value : value;
-        if (value != 0 && magnitude < std::numeric_limits<float>::min()) {
-            const long double exact = std::strtold(text, nullptr);
-            const bool roundedUp = magnitude == std::numeric_limits<float>::denorm_min() && (exact < 0 ? -exact : exact) < magnitude;
-            errno = hexadecimal ? (roundedUp ? ERANGE : saved) : (static_cast<long double>(value) != exact ? ERANGE : saved);
+        constexpr auto minimumNormalBits = std::bit_cast<std::uint32_t>(std::numeric_limits<float>::min());
+        const std::uint32_t magnitude = std::bit_cast<std::uint32_t>(value) & 0x7fffffffu;
+        if (magnitude - 1u < minimumNormalBits - 1u) {
+            const long double exact = std::fabs(std::strtold(text, nullptr));
+            const long double parsed = std::ldexp(static_cast<long double>(magnitude), -149);
+            const bool roundedUp = magnitude == 1 && exact < parsed;
+            errno = hexadecimal ? (roundedUp ? ERANGE : saved) : (parsed != exact ? ERANGE : saved);
         }
         return value;
     }

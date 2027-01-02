@@ -13,6 +13,7 @@
 #endif
 
 #include <array>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -136,9 +137,41 @@ struct GuardedPages {
 #endif
     }
 
+    void WriteReadOnly(std::size_t offset, const void* data, std::size_t size) const {
+#ifdef _WIN32
+        DWORD oldProtect = 0;
+        Require(VirtualProtect(ReadOnly(), pageSize, PAGE_READWRITE, &oldProtect) != 0);
+        std::memcpy(ReadOnly() + offset, data, size);
+        Require(VirtualProtect(ReadOnly(), pageSize, PAGE_READONLY, &oldProtect) != 0);
+#else
+        Require(mprotect(ReadOnly(), pageSize, PROT_READ | PROT_WRITE) == 0);
+        std::memcpy(ReadOnly() + offset, data, size);
+        Require(mprotect(ReadOnly(), pageSize, PROT_READ) == 0);
+#endif
+    }
+
     unsigned char* ReadOnly() const { return base + pageSize; }
     unsigned char* Guard() const { return base + pageSize * 2; }
 };
+
+void TestGuardedDestructor() {
+    WebRtcRtpExtension extension = Extension(3);
+    std::memcpy(extension.uri.buffer, "urn:3gpp:video", 15);
+    extension.uri.size = 14;
+    extension.uri.capacity = 15;
+    GuardedPages pages;
+    pages.WriteReadOnly(0, &extension, sizeof(extension));
+    auto* readOnly = reinterpret_cast<WebRtcRtpExtension*>(pages.ReadOnly());
+    errno = 71;
+    const int before = frees;
+    RequireFault([&] { _ZN6webrtc12RtpExtensionD1Ev_nid_postfix(reinterpret_cast<WebRtcRtpExtension*>(pages.Guard())); });
+    Require(errno == 71);
+    RequireFault([&] { _ZN6webrtc12RtpExtensionD1Ev_nid_postfix(reinterpret_cast<WebRtcRtpExtension*>(pages.Guard() - (sizeof(WebRtcRtpExtension) - 8))); });
+    Require(errno == 71);
+    _ZN6webrtc12RtpExtensionD1Ev_nid_postfix(readOnly);
+    Require(frees == before && errno == 71);
+    Require(std::memcmp(readOnly, &extension, sizeof(extension)) == 0);
+}
 
 void Construct(WebRtcRtpExtension* extension, std::string_view uri, std::int32_t id) {
     _ZN6webrtc12RtpExtensionC1ENSt8__sce_v217basic_string_viewIcNS1_11char_traitsIcEEEEi_nid_postfix(extension, uri.data(), uri.size(), id);
@@ -203,6 +236,7 @@ int main() {
     TestInlineUri();
     TestHeapUri();
     TestLargeHeapUri();
+    TestGuardedDestructor();
     TestNullExtensionThrows();
     TestStringViewConstructor();
     return 0;

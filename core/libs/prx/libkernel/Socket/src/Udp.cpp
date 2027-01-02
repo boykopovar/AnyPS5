@@ -1500,8 +1500,9 @@ bool ReceiveWouldBlock(const Socket& socket) {
 }
 #endif
 bool NeverWaits(Socket& socket, int flags) {
+    if ((flags & GuestDontWait) != 0) return true;
     std::lock_guard lock(socket.modeMutex);
-    return socket.options.nonblocking || (flags & GuestDontWait) != 0;
+    return socket.options.nonblocking;
 }
 #ifdef _WIN32
 int AwaitConnection(Socket& socket, int flags, std::chrono::steady_clock::time_point started) {
@@ -2043,8 +2044,8 @@ std::int64_t ReceiveFirst(Socket& socket, int flags, int receiver, TReceive rece
         return result;
     };
     std::int64_t received = attempt();
-    while (received < 0 && LastWouldBlock() && WaitsAgain(socket, flags)) {
-        if (WaitForTransfer(socket, false, flags, receiver)) {
+    while (received < 0 && LastWouldBlock()) {
+        if (!WaitsAgain(socket, flags) || WaitForTransfer(socket, false, flags, receiver)) {
 #ifdef _WIN32
             WSASetLastError(WSAEWOULDBLOCK);
 #else

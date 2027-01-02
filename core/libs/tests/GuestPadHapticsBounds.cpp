@@ -1,4 +1,5 @@
 #include "SceTypes.hpp"
+#include "ProcessParametersFixture.hpp"
 #include "prx/libScePad/include/Pad.hpp"
 #include "prx/libScePad/include/PadState.hpp"
 #include <array>
@@ -20,6 +21,7 @@ void RequireFailed(const char* expr, const char* file, int line) {
 } // namespace
 
 int main() {
+    Require(ProcessParametersFixture::SetCompiledSdkVersion(0x08000000));
     PadVibrationParam vibParam{128, 64};
     PadTriggerEffectStateInformation triggerState{};
     std::array<std::uint8_t, 120> triggerBuffer{};
@@ -54,7 +56,7 @@ int main() {
         Require(scePadDisableTriggerEffect(handle, false) == PAD_ERROR_INVALID_HANDLE);
         Require(scePadGetTriggerEffectState(handle, &triggerState) == PAD_ERROR_INVALID_HANDLE);
         Require(scePadGetTriggerEffectState(handle, nullptr) == PAD_ERROR_INVALID_ARG);
-        Require(scePadSetTriggerEffect(handle, triggerBuffer.data()) == PAD_ERROR_INVALID_HANDLE);
+        Require(scePadSetTriggerEffect(handle, triggerBuffer.data()) == PAD_ERROR_INVALID_ARG);
         Require(scePadSetTriggerEffect(handle, nullptr) == PAD_ERROR_INVALID_ARG);
         Require(!scePadIsValidHandle(handle, PAD_PORT_TYPE_STANDARD));
         Require(!scePadIsValidHandle(handle, PAD_PORT_TYPE_SPECIAL));
