@@ -18,6 +18,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
 #include <future>
 #include <limits>
@@ -854,6 +855,145 @@ void PreservedHeaderValueAfterFailedCopy(int tmpl) {
     Require(keepCount == 1 && keepValue == "one");
 }
 
+void CopiedStringsReachServer(int context) {
+#ifdef _WIN32
+    const SOCKET listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    Require(listener != INVALID_SOCKET);
+#else
+    const int listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    Require(listener >= 0);
+#endif
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    address.sin_port = 0;
+    Require(bind(listener, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == 0);
+    Require(listen(listener, 8) == 0);
+#ifdef _WIN32
+    int size = sizeof(address);
+#else
+    socklen_t size = sizeof(address);
+#endif
+    Require(getsockname(listener, reinterpret_cast<sockaddr*>(&address), &size) == 0);
+    const std::string url = "http://127.0.0.1:" + std::to_string(ntohs(address.sin_port)) + "/edge-copy";
+    std::string received;
+    std::thread server([listener, &received] {
+#ifdef _WIN32
+        const SOCKET client = accept(listener, nullptr, nullptr);
+        if (client == INVALID_SOCKET) {
+            CloseSocket(listener);
+            return;
+        }
+#else
+        const int client = accept(listener, nullptr, nullptr);
+        if (client < 0) {
+            CloseSocket(listener);
+            return;
+        }
+#endif
+        std::array<char, 4096> input{};
+        while (received.find("\r\n\r\n") == std::string::npos) {
+            const auto got = recv(client, input.data(), static_cast<int>(input.size()), 0);
+            if (got <= 0) break;
+            received.append(input.data(), static_cast<std::size_t>(got));
+        }
+        const std::string response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+        std::size_t sent = 0;
+        while (sent < response.size()) {
+            const auto wrote = send(client, response.data() + sent, static_cast<int>(response.size() - sent), 0);
+            if (wrote <= 0) break;
+            sent += static_cast<std::size_t>(wrote);
+        }
+        CloseSocket(client);
+        CloseSocket(listener);
+    });
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    const std::size_t pageSize = info.dwPageSize ? info.dwPageSize : 4096;
+    auto* const base = static_cast<char*>(VirtualAlloc(nullptr, pageSize * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(base != nullptr);
+    DWORD previous = 0;
+    Require(VirtualProtect(base + pageSize, pageSize, PAGE_NOACCESS, &previous) != 0);
+#else
+    const long sysPage = sysconf(_SC_PAGESIZE);
+    const std::size_t pageSize = sysPage > 0 ? static_cast<std::size_t>(sysPage) : 4096;
+    auto* const base = static_cast<char*>(mmap(nullptr, pageSize * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Require(base != MAP_FAILED);
+    Require(mprotect(base + pageSize, pageSize, PROT_NONE) == 0);
+#endif
+    char* const pageEnd = base + pageSize;
+    constexpr char kAgent[] = "ua-edge";
+    char* const agentAtEnd = pageEnd - sizeof(kAgent);
+    std::memcpy(agentAtEnd, kAgent, sizeof(kAgent));
+    const int edgeTmpl = sceHttp2CreateTemplate(context, agentAtEnd, 2, 0);
+    Require(edgeTmpl > 0);
+    std::memset(agentAtEnd, 'X', sizeof(kAgent) - 1);
+
+    constexpr char kMethod[] = "POST";
+    char* const methodAtEnd = pageEnd - sizeof(kMethod);
+    std::memcpy(methodAtEnd, kMethod, sizeof(kMethod));
+    const std::size_t urlBytes = url.size() + 1;
+    char* const urlAtEnd = methodAtEnd - urlBytes;
+    std::memcpy(urlAtEnd, url.c_str(), urlBytes);
+    const int request = sceHttp2CreateRequestWithURL(edgeTmpl, methodAtEnd, urlAtEnd, 0);
+    Require(request > 0);
+    std::memset(methodAtEnd, 'X', sizeof(kMethod) - 1);
+    std::memset(urlAtEnd, 'X', url.size());
+
+    Require(sceHttp2AddRequestHeader(request, "X-Stay", "one", 0) == 0);
+    auto* const unmapped = reinterpret_cast<const char*>(0x10);
+    RequireErrno(sceHttp2RemoveRequestHeader(request, unmapped), invalidValue);
+    char* const splitName = pageEnd - 6;
+    std::memcpy(splitName, "X-Stay", 6);
+    RequireErrno(sceHttp2RemoveRequestHeader(request, splitName), invalidValue);
+#ifdef _WIN32
+    Require(VirtualFree(base, 0, MEM_RELEASE) != 0);
+#else
+    Require(munmap(base, pageSize * 2) == 0);
+#endif
+    Require(sceHttp2SendRequest(request, nullptr, 0) == 0);
+    std::array<char, 4> body{};
+    Require(sceHttp2ReadData(request, body.data(), body.size()) == 2);
+    Require(sceHttp2DeleteRequest(request) == 0);
+    Require(sceHttp2DeleteTemplate(edgeTmpl) == 0);
+    server.join();
+
+    Require(received.rfind("POST /edge-copy HTTP/1.1\r\n", 0) == 0);
+    int agentCount = 0;
+    std::string agentValue;
+    int stayCount = 0;
+    std::string stayValue;
+    const std::size_t headerEnd = received.find("\r\n\r\n");
+    Require(headerEnd != std::string::npos);
+    std::size_t start = received.find("\r\n");
+    while (start != std::string::npos && start < headerEnd) {
+        start += 2;
+        const std::size_t lineEnd = received.find("\r\n", start);
+        if (lineEnd == std::string::npos || lineEnd > headerEnd) break;
+        const std::string line = received.substr(start, lineEnd - start);
+        const std::size_t colon = line.find(':');
+        if (colon != std::string::npos) {
+            std::string key = line.substr(0, colon);
+            for (char& ch : key) {
+                if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+            }
+            std::size_t valueStart = colon + 1;
+            while (valueStart < line.size() && (line[valueStart] == ' ' || line[valueStart] == '\t')) ++valueStart;
+            if (key == "user-agent") {
+                ++agentCount;
+                agentValue = line.substr(valueStart);
+            } else if (key == "x-stay") {
+                ++stayCount;
+                stayValue = line.substr(valueStart);
+            }
+        }
+        start = lineEnd;
+    }
+    Require(agentCount == 1 && agentValue == "ua-edge");
+    Require(stayCount == 1 && stayValue == "one");
+}
+
 }
 
 int main() {
@@ -921,6 +1061,7 @@ int main() {
     BoundaryReadReturnsPrefixAndStaysUsable(tmpl);
     PartialCopyOutToleratesShortReads(tmpl);
     PreservedHeaderValueAfterFailedCopy(tmpl);
+    CopiedStringsReachServer(context);
 
     Require(sceHttp2DeleteCookieBox(box) == 0);
     Require(sceHttp2Term(context) == 0);
