@@ -482,16 +482,41 @@ void TestParsingAfterABreak() {
     Require(!DocumentOf(scene).bParsing && DocumentOf(scene).readyState == NKWebKit::WebCoreAbi::ReadyStateLoading);
 }
 
+std::string ContentsOf(const NetworkScene& scene) {
+    std::string contents = "none";
+    WKPageGetContentsAsString(scene.page, &contents, [](const void* string, const void*, void* context) APS5_VABI { *static_cast<std::string*>(context) = TextOf(Owned(WKRetain(string))); });
+    RunUntilIdle();
+    return contents;
+}
+
+void TestEmptyAnswers() {
+    struct Case {
+        const char* headers;
+        const char* defaultEncoding = "windows-1252";
+        bool usesDetector = false;
+        bool isText = false;
+    };
+    for (const auto& test : {Case{"Content-Type: text/html; charset=shift_jis\r\n"}, Case{"Content-Type: text/plain; charset=shift_jis\r\n", "windows-1252", false, true}, Case{"Content-Type: text/html\r\n", "shift_jis"}, Case{"Content-Type: text/html\r\n", "windows-1252", true}}) {
+        server->Serve("empty", {PageOf("", test.headers)});
+        NetworkScene scene;
+        scene.RunURL("a.html");
+        SetEncoding(scene, test.defaultEncoding, test.usesDetector);
+        const auto events = scene.RunURL("empty");
+        RequirePart(events, "\ncommit");
+        RequirePart(events, "\nfinish");
+        RequireText(TitleOf(scene), "");
+        RequireText(AnswersOf(scene), "source '' data '' ");
+        if (test.isText) RequireText(ContentsOf(scene), "");
+    }
+}
+
 void TestTextWithoutACharacter() {
     server->Serve("character", {{"HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 100\r\n\r\n\xe2", true}});
     NetworkScene scene;
     scene.LoadURL("character");
     scene.RunUntil({"\ncommit"});
     Require(!NKWebKit::Dom::DocumentElementOf(DocumentOf(scene)));
-    std::string contents = "none";
-    WKPageGetContentsAsString(scene.page, &contents, [](const void* string, const void*, void* context) APS5_VABI { *static_cast<std::string*>(context) = TextOf(Owned(WKRetain(string))); });
-    RunUntilIdle();
-    RequireText(contents, "");
+    RequireText(ContentsOf(scene), "");
 }
 
 void TestNeedInHeldText() {
@@ -580,5 +605,5 @@ void TestSettingsWhileArriving() {
 }  // namespace
 
 int main() {
-    RunNetworkTests({&TestCutOff, &TestSource, &TestStop, &TestStateChanges, &TestLateData, &TestLateRefusal, &TestLateTitle, &TestTitleInParts, &TestNeedsInParts, &TestHeldText, &TestPlainTextWithoutItsEncoding, &TestTreeWhileArriving, &TestParsingAfterABreak, &TestTextWithoutACharacter, &TestNeedInHeldText, &TestStopAfterANeed, &TestTitleThatIsRemoved, &TestSettingsWhileArriving});
+    RunNetworkTests({&TestCutOff, &TestSource, &TestStop, &TestStateChanges, &TestLateData, &TestLateRefusal, &TestLateTitle, &TestTitleInParts, &TestNeedsInParts, &TestHeldText, &TestPlainTextWithoutItsEncoding, &TestTreeWhileArriving, &TestParsingAfterABreak, &TestTextWithoutACharacter, &TestNeedInHeldText, &TestStopAfterANeed, &TestTitleThatIsRemoved, &TestSettingsWhileArriving, &TestEmptyAnswers});
 }

@@ -83,17 +83,20 @@ std::u16string SourceOf(const NKWebKit::PageLoader::AskedDocument& document, con
     const auto& [load, provisionalLoad, emptyEncoding, hasUserStyle, hasLostData] = document;
     if (!load && !provisionalLoad) return {};
     if (provisionalLoad ? provisionalLoad->readsAddress : hasLostData) return {};
+    const auto& bytes = (provisionalLoad ? provisionalLoad : load)->source.bytes;
+    if (bytes.empty()) return {};
     if (!provisionalLoad) {
         if (auto text = PlainAsciiOf(*load)) return std::move(*text);
     }
     const auto& encoding = load ? load->content->KnownEncoding() : emptyEncoding;
     NKWebKit::RequireEncoding(encoding, load ? load->settings : NKWebKit::DocumentSettings(), function);
-    return *NKWebKit::Decode((provisionalLoad ? provisionalLoad : load)->source.bytes, encoding.decodedAs);
+    return *NKWebKit::Decode(bytes, encoding.decodedAs);
 }
 
 std::u16string ContentsOf(const NKWebKit::DocumentLoad* document, bool hasUserStyle, const char* function) {
     if (!document) return {};
     NKWebKit::PageLoader::RequireTextDocument(*document, hasUserStyle, function);
+    if (document->source.bytes.empty()) return {};
     if (const auto text = PlainAsciiOf(*document)) return WithLineFeeds(*text);
     NKWebKit::RequireEncoding(document->content->KnownEncoding(), document->settings, function);
     const auto* root = NKWebKit::Dom::DocumentElementOf(document->content->Document());
