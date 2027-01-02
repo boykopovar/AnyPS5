@@ -46,6 +46,12 @@ static int OpenKqueue() {
     return kqueue_nid_postfix();
 }
 
+static int OpenPipeOrNull() {
+    static bool pipe = false;
+    pipe = !pipe;
+    return pipe ? OpenPipe() : open_nid_postfix("/dev/null", 0, 0);
+}
+
 static void Select(int descriptor) {
     std::array<std::uint64_t, 16> readers{};
     readers[static_cast<std::size_t>(descriptor / 64)] = std::uint64_t{1} << (descriptor % 64);
@@ -110,7 +116,8 @@ int main(int argc, char** argv) {
         std::_Exit(0);
     }
     int (*const open)() = std::strcmp(kind, "socket") == 0 ? OpenSocket : std::strcmp(kind, "net") == 0 ? OpenNetSocket
-        : std::strcmp(kind, "pipe") == 0 ? OpenPipe : OpenKqueue;
+        : std::strcmp(kind, "pipe") == 0 ? OpenPipe
+        : std::strcmp(kind, "mixed") == 0 ? OpenPipeOrNull : OpenKqueue;
     Reuse(open, Select);
     Reuse(open, Poll);
     std::_Exit(0);
