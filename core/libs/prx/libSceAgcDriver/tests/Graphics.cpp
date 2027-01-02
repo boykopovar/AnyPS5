@@ -11803,6 +11803,10 @@ public:
         return std::ranges::all_of(resources->SampledTextures(), [&](const auto& texture) { return texture->SharedStorageSource().get() == image; });
     }
 
+    bool ViewsOlderThanPending() const {
+        return std::ranges::any_of(resources->SampledTextures(), [&](const auto& texture) { return texture->SharedStorageSource() != nullptr && texture->SharedStorageSource()->OlderThanPending(texels, VariantExitMemory::Granule); });
+    }
+
     std::pair<bool, bool> Prove() {
         const auto before = AgcDriver::Graphics::EpochProofCounts().resourceReuses.Sum();
         const bool current = resources->Revalidate(shader);
@@ -11967,6 +11971,7 @@ void imageTableVariantExitTests(std::string_view only) {
                     const bool stale = last != nullptr && !table.ViewsOnly(last);
                     const auto [current, exited] = table.Prove();
                     Require(!stale || !exited, "the epoch exit was taken over a newer image, seed " + std::to_string(seed) + " order " + order);
+                    Require(!current || !table.ViewsOlderThanPending(), "a proof was accepted over a newer image, seed " + std::to_string(seed) + " order " + order);
                     taken += exited;
                     refused += stale;
                     if (!current) table.Rebuild();
@@ -11974,7 +11979,7 @@ void imageTableVariantExitTests(std::string_view only) {
                 }
             }
         }
-        Require(refused > 100u && (taken > 100u) == exits, "the write orders took the epoch exit " + std::to_string(taken) + " times and met " + std::to_string(refused) + " newer images");
+        Require(refused > 100u && (exits ? taken > 100u : taken == 0u), "the write orders took the epoch exit " + std::to_string(taken) + " times and met " + std::to_string(refused) + " newer images");
     }
     Require(mock.live == 0, "the variant table's write orders leaked Vulkan objects");
     if (runs("stale-plane")) {
