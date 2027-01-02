@@ -6135,7 +6135,7 @@ void WriteChanged(std::uint64_t address, std::span<const std::byte> current, std
 static bool exchangeHeldPage(std::byte* destination, std::span<const std::byte> current, std::span<const std::byte> original, const auto& exchanged) {
     if (std::memcmp(destination, original.data(), original.size()) != 0) return false;
     constexpr std::size_t WordBytes = sizeof(std::uint64_t);
-    const auto exchange = [&](std::size_t at, std::size_t before, std::size_t length) {
+    const auto exchange = [&](std::size_t at, auto before, auto length) {
         const std::atomic_ref<std::uint64_t> guest(*reinterpret_cast<std::uint64_t*>(destination + at - before));
         auto held = guest.load(std::memory_order_acquire);
         for (;;) {
@@ -6157,7 +6157,8 @@ static bool exchangeHeldPage(std::byte* destination, std::span<const std::byte> 
         }
         const auto before = reinterpret_cast<std::uintptr_t>(destination + at) % WordBytes;
         const auto length = std::min(WordBytes - before, current.size() - at);
-        if (!exchange(at, before, length)) return false;
+        const bool whole = length == WordBytes;
+        if (!(whole ? exchange(at, std::integral_constant<std::size_t, 0>{}, std::integral_constant<std::size_t, WordBytes>{}) : exchange(at, before, length))) return false;
         at += length;
     }
     return true;
