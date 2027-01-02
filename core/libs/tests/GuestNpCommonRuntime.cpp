@@ -3366,6 +3366,51 @@ void TestCommIdGuestPointers() {
         "a counted communication id that ends at the last mapped byte is parsed");
 }
 
+void TestTitleIdBuildGuestPointers() {
+    GuardedPage page;
+    char text[16];
+    std::memset(text, 'x', sizeof(text));
+    const auto* const unmapped = reinterpret_cast<const NpTitleIdObject*>(std::uintptr_t{0x10});
+    Require(_ZN3sce2np9NpTitleId5BuildERKS1_Pcm(unmapped, text, 12) == NpTitleIdBufferTooSmall && text[0] == 'x',
+        "a too-small buffer is refused before reading the title id object");
+
+    errno = 71;
+    std::memset(text, 'x', sizeof(text));
+    Require(_ZN3sce2np9NpTitleId5BuildERKS1_Pcm(nullptr, text, 14) == NpUtilInvalid && errno == 71
+            && std::all_of(text, text + 14, [](char c) { return c == '\0'; }) && text[14] == 'x',
+        "a null title id object is refused after clearing the buffer and keeps errno");
+
+    errno = 71;
+    std::memset(text, 'x', sizeof(text));
+    Require(_ZN3sce2np9NpTitleId5BuildERKS1_Pcm(unmapped, text, 14) == NpUtilInvalid && errno == 71
+            && std::all_of(text, text + 14, [](char c) { return c == '\0'; }) && text[14] == 'x',
+        "an unmapped title id object is refused after clearing the buffer and keeps errno");
+
+    constexpr std::size_t dataOffset = offsetof(NpTitleIdObject, titleId) + offsetof(NpTitleId, data);
+    const auto* const wrapped = reinterpret_cast<const NpTitleIdObject*>(std::numeric_limits<std::uintptr_t>::max() - dataOffset + 1);
+    errno = 71;
+    std::memset(text, 'x', sizeof(text));
+    Require(_ZN3sce2np9NpTitleId5BuildERKS1_Pcm(wrapped, text, 14) == NpUtilInvalid && errno == 71
+            && std::all_of(text, text + 14, [](char c) { return c == '\0'; }) && text[14] == 'x',
+        "a wrapping title id object pointer is refused after clearing the buffer and keeps errno");
+
+    std::memcpy(page.End() - 12, "WXYZ54321_00", 12);
+    const auto* const straddling = reinterpret_cast<const NpTitleIdObject*>(page.End() - 12 - dataOffset);
+    errno = 71;
+    std::memset(text, 'x', sizeof(text));
+    Require(_ZN3sce2np9NpTitleId5BuildERKS1_Pcm(straddling, text, 14) == NpUtilInvalid && errno == 71
+            && std::all_of(text, text + 14, [](char c) { return c == '\0'; }) && text[14] == 'x',
+        "a title id object straddling an unmapped page is refused after clearing the buffer and keeps errno");
+
+    std::memcpy(page.End() - 13, "WXYZ54321_00", 13);
+    const auto* const boundary = reinterpret_cast<const NpTitleIdObject*>(page.End() - 13 - dataOffset);
+    errno = 71;
+    std::memset(text, 'x', sizeof(text));
+    Require(_ZN3sce2np9NpTitleId5BuildERKS1_Pcm(boundary, text, 14) == 0 && errno == 71
+            && std::strcmp(text, "WXYZ54321_00") == 0 && text[13] == '\0' && text[14] == 'x',
+        "a title id object ending at the last mapped byte is built and keeps errno");
+}
+
 void TestGetNthCharGuestPointers() {
     const auto* unmapped = reinterpret_cast<const char*>(std::uintptr_t{0x10});
     const char* const sentinel = "sentinel";
@@ -3470,6 +3515,7 @@ int main(int argc, char** argv) {
     TestStreamGuestPointers();
     TestCommIdObjects();
     TestCommIdGuestPointers();
+    TestTitleIdBuildGuestPointers();
     TestGetNthCharGuestPointers();
     TestBase64();
     TestNumbers();
