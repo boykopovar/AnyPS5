@@ -207,6 +207,14 @@ class Tests(unittest.TestCase):
             "summed_compile_duration_ms": 23,
             "other_outputs": [{"output": "output.exe", "duration_ms": 9}],
         })
+        self.assertNotIn("unmatched_compile_outputs", parsed["ninja_timings"])
+        detailed = self.run_tool(db, "--ninja-log", log, "--include-unmatched-outputs")
+        self.assertEqual(detailed.returncode, 0, detailed.stderr)
+        detailed_timings = json.loads(detailed.stdout)["ninja_timings"]
+        self.assertEqual(detailed_timings["unmatched_compile_outputs"],
+                         [r"c:\original\build\cmakefiles\three.dir\one.c.obj"])
+        self.assertEqual(detailed_timings["entries_without_output"], 1)
+        self.assertEqual(detailed_timings["other_outputs"], [{"output": "output.exe", "duration_ms": 9}])
         self.assertEqual([(p.read_bytes(), p.stat().st_mtime_ns) for p in (db, log)], before)
 
     def test_posix_outputs_keep_case_after_normalization(self):

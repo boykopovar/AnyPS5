@@ -48,7 +48,7 @@ def latest_ninja_outputs(log, paths, build_directory):
     return outputs
 
 
-def add_ninja_timings(units, log, build_directory):
+def add_ninja_timings(units, log, build_directory, include_unmatched_outputs=False):
     directories = [directory for directory, _ in units]
     if build_directory is None:
         path_families = {path_module(directory) for directory in directories}
@@ -77,13 +77,16 @@ def add_ninja_timings(units, log, build_directory):
             if key in outputs:
                 record["ninja_duration_ms"] = outputs[key]["duration_ms"]
     matched = compile_outputs & outputs.keys()
-    return {
+    result = {
         "compile_outputs": len(compile_outputs),
         "matched_compile_outputs": len(matched),
         "entries_without_output": entries_without_output,
         "summed_compile_duration_ms": sum(outputs[key]["duration_ms"] for key in matched),
         "other_outputs": [outputs[key] for key in sorted(outputs.keys() - compile_outputs)],
     }
+    if include_unmatched_outputs:
+        result["unmatched_compile_outputs"] = sorted(compile_outputs - outputs.keys())
+    return result
 
 
 def write_output(text):
@@ -110,6 +113,8 @@ def main(argv=None):
     parser.add_argument("database", type=Path)
     parser.add_argument("--ninja-log", type=Path, help="add timings from this saved Ninja build log")
     parser.add_argument("--ninja-build-dir", help="original Ninja working directory for relative log paths")
+    parser.add_argument("--include-unmatched-outputs", action="store_true",
+                        help="list distinct compile outputs absent from the Ninja log")
     args = parser.parse_args(argv)
     if args.ninja_build_dir is not None and args.ninja_log is None:
         parser.error("--ninja-build-dir requires --ninja-log")
@@ -136,7 +141,8 @@ def main(argv=None):
             units.setdefault((item["directory"], item["file"]), []).append(record)
         timing = None
         if args.ninja_log is not None:
-            timing = add_ninja_timings(units, args.ninja_log, args.ninja_build_dir)
+            timing = add_ninja_timings(units, args.ninja_log, args.ninja_build_dir,
+                                       args.include_unmatched_outputs)
     except (OSError, ValueError, RecursionError) as error:
         parser.error(str(error))
     report = {"entries": len(entries), "units": [
