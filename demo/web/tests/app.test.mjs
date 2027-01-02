@@ -1726,6 +1726,36 @@ test("folder output accepts a ZIP name at the filesystem limit", async t => {
   assert.equal(created[0], created[0].toWellFormed());
 });
 
+for (const key of ["folderAlreadyExists", "outputPathCollision"]) {
+  test(`a visible ${key} error follows language changes without reopening the picker`, async t => {
+    let picks = 0;
+    const { get, workers } = await setup(t, `locale-${key}`, {
+      showDirectoryPicker: async () => {
+        picks++;
+        return {
+          async getDirectoryHandle() {
+            if (key === "outputPathCollision") throw new DOMException("File exists", "TypeMismatchError");
+            return {};
+          }
+        };
+      }
+    });
+    await selected(get, workers, "demo.zip");
+    get("save").value = "disk";
+    get("save").listeners.get("change")();
+    await get("convert").onclick();
+    const [headline, details] = get("error").children;
+    for (const code of ["en", "de", "es"]) {
+      selectLanguage(get, code);
+      const message = translate(code, key, { name: "demo-linux" });
+      assert.equal(headline.textContent, message);
+      assert.ok(details.children[1].textContent.includes(message));
+    }
+    assert.equal(picks, 1);
+    assert.equal(get("convert").disabled, false);
+  });
+}
+
 test("an existing output folder permits retrying with the same inspected input", async t => {
   let pickers = 0;
   const existingParent = {

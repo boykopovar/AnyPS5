@@ -215,7 +215,7 @@ let errorState = null;
 
 function messageText(value) {
   if (typeof value === "function") return value();
-  if (value instanceof Error) return value.localized ? value.localized() : value.message;
+  if (value instanceof Error) return value.localized ? value.localized(locale) : value.message;
   return value;
 }
 

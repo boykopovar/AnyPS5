@@ -1,5 +1,10 @@
 import { translate } from "./i18n.mjs";
 
+function collisionError(locale, key, name) {
+  const localized = language => translate(language, key, { name });
+  return Object.defineProperty(new Error(localized(locale)), "localized", { value: localized });
+}
+
 export class OutputDirectoryTransaction {
   #state = "open";
   #discard;
@@ -18,7 +23,7 @@ export class OutputDirectoryTransaction {
       try {
         await parent.getDirectoryHandle(name);
       } catch (error) {
-        if (error.name === "TypeMismatchError") throw new Error(translate(locale, "outputPathCollision", { name }));
+        if (error.name === "TypeMismatchError") throw collisionError(locale, "outputPathCollision", name);
         if (error.name !== "NotFoundError") throw error;
         if (!isCurrent()) return null;
         const directory = await parent.getDirectoryHandle(name, { create: true });
@@ -27,7 +32,7 @@ export class OutputDirectoryTransaction {
         await discard(transaction);
         return null;
       }
-      throw new Error(translate(locale, "folderAlreadyExists", { name }));
+      throw collisionError(locale, "folderAlreadyExists", name);
     });
   }
 
