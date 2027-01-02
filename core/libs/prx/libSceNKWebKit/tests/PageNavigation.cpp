@@ -7,6 +7,8 @@
 #include <cstdlib>
 #include <source_location>
 #include <stdexcept>
+#include <string>
+#include <vector>
 
 namespace {
 
@@ -47,46 +49,26 @@ int main() {
     Require(WKPageIsPinnedToTopSide(pageRef));
     Require(WKPageIsPinnedToBottomSide(pageRef));
 
-    page->canGoBack = true;
-    page->canGoForward = true;
+    const auto entry = NKWebKit::Retained<NKWebKit::BackForwardListItem>::Share(item.Get());
+    const auto list = NKWebKit::Make<NKWebKit::BackForwardList>(std::vector{entry, entry}, 0);
+    page->backForwardList = NKWebKit::Retained<NKWebKit::Object>::Share(list.Get());
+    Require(!WKPageCanGoBack(pageRef));
+    Require(WKPageCanGoForward(pageRef));
+    list->currentIndex = 1;
+    Require(WKPageCanGoBack(pageRef));
+    Require(!WKPageCanGoForward(pageRef));
+    list->Detach();
+    Require(!WKPageCanGoBack(pageRef));
+    page->backForwardList = nullptr;
+
     page->isPinnedToLeftSide = false;
     page->isPinnedToRightSide = false;
     page->isPinnedToTopSide = false;
     page->isPinnedToBottomSide = false;
-    Require(WKPageCanGoBack(pageRef));
-    Require(WKPageCanGoForward(pageRef));
     Require(!WKPageIsPinnedToLeftSide(pageRef));
     Require(!WKPageIsPinnedToRightSide(pageRef));
     Require(!WKPageIsPinnedToTopSide(pageRef));
     Require(!WKPageIsPinnedToBottomSide(pageRef));
-
-    Require(!page->navigatedBack);
-    WKPageGoBack(pageRef);
-    Require(page->navigatedBack);
-
-    Require(!page->navigatedForward);
-    WKPageGoForward(pageRef);
-    Require(page->navigatedForward);
-
-    Require(page->currentBackForwardListItem.Get() == nullptr);
-    WKPageGoToBackForwardListItem(pageRef, itemRef);
-    Require(page->currentBackForwardListItem.Get() == item.Get());
-
-    page->isClosed = true;
-    page->navigatedBack = false;
-    page->navigatedForward = false;
-    page->currentBackForwardListItem = nullptr;
-
-    WKPageGoBack(pageRef);
-    Require(!page->navigatedBack);
-
-    WKPageGoForward(pageRef);
-    Require(!page->navigatedForward);
-
-    WKPageGoToBackForwardListItem(pageRef, itemRef);
-    Require(page->currentBackForwardListItem.Get() == nullptr);
-
-    page->isClosed = false;
 
     RequireInvalidArgument([] { WKPageCanGoBack(nullptr); });
     RequireInvalidArgument([] { WKPageCanGoForward(nullptr); });
@@ -97,15 +79,18 @@ int main() {
 
     RequireInvalidArgument([] { WKPageGoBack(nullptr); });
     RequireInvalidArgument([&] { WKPageGoBack(frame.Get()); });
+    RequireInvalidArgument([&] { WKPageGoBack(pageRef); });
 
     RequireInvalidArgument([] { WKPageGoForward(nullptr); });
     RequireInvalidArgument([&] { WKPageGoForward(frame.Get()); });
+    RequireInvalidArgument([&] { WKPageGoForward(pageRef); });
 
     RequireInvalidArgument([] { WKPageGoToBackForwardListItem(nullptr, nullptr); });
     RequireInvalidArgument([&] { WKPageGoToBackForwardListItem(pageRef, nullptr); });
     RequireInvalidArgument([&] { WKPageGoToBackForwardListItem(nullptr, itemRef); });
     RequireInvalidArgument([&] { WKPageGoToBackForwardListItem(frame.Get(), itemRef); });
     RequireInvalidArgument([&] { WKPageGoToBackForwardListItem(pageRef, frame.Get()); });
+    RequireInvalidArgument([&] { WKPageGoToBackForwardListItem(pageRef, itemRef); });
 
     WKRelease(itemRef);
     WKRelease(pageRef);

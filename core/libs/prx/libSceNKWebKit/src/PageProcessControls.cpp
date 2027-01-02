@@ -1,4 +1,5 @@
 #include "prx/libSceNKWebKit/src/Configuration.hpp"
+#include "prx/libSceNKWebKit/src/PageLoader.hpp"
 #include "prx/libSceNKWebKit/src/Types.hpp"
 #include "prx/libSceNKWebKit/include/WebKitValueExports.hpp"
 
@@ -9,7 +10,9 @@ extern "C" {
 const void* APS5_VABI WKPageCopyRelatedPages(const void* pageRef) {
     const auto* page = NKWebKit::Cast<NKWebKit::Page>(pageRef, __func__);
     std::vector<NKWebKit::Retained<NKWebKit::Object>> elements;
-    if (!page->isClosed && !page->isTerminated) {
+    if (page->loader) {
+        for (auto* related : page->loader->RelatedPages()) elements.push_back(NKWebKit::Retained<NKWebKit::Object>::Share(related));
+    } else if (!page->isClosed && !page->isTerminated) {
         for (const auto& related : page->relatedPages) {
             if (related.Get() != page) {
                 if (related->Type() == NKWebKit::ObjectType::Page) {
@@ -27,6 +30,7 @@ const void* APS5_VABI WKPageCopyRelatedPages(const void* pageRef) {
 
 std::int32_t APS5_VABI WKPageGetProcessIdentifier(const void* pageRef) {
     const auto* page = NKWebKit::Cast<NKWebKit::Page>(pageRef, __func__);
+    if (page->loader) return page->loader->ProcessIdentifier();
     if (page->isClosed || page->isTerminated) {
         return 0;
     }
@@ -51,6 +55,7 @@ void APS5_VABI WKPageSetMockCameraOrientation(const void* pageRef, std::uint32_t
 
 void APS5_VABI WKPageTerminate(const void* pageRef) {
     auto* page = NKWebKit::Cast<NKWebKit::Page>(pageRef, __func__);
+    if (page->loader) return page->loader->Terminate();
     if (page->isClosed) {
         return;
     }

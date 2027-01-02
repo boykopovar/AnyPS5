@@ -6,7 +6,7 @@
 
 ## change [OCSP_BASICRESP_free](../../../core/libs/prx/libSceLibreSsl/Export.cpp#L261)
 
-- [OCSP_response_get1_basic responder ID by name](../../../core/libs/prx/libSceLibreSsl/src/OcspBasicResponseDer.cpp) (libSceLibreSsl) - a responder ID by name throws, because `X509_NAME` decoding ([x_name.c](https://github.com/libressl/openbsd/blob/2e2c612066aa993717528a0249c15c51128d61cb/src/lib/libcrypto/asn1/x_name.c)) is not implemented; adding it is the follow-up. Responder IDs by key decode. `OCSP_BASICRESP_free` releases a name the caller stored with the `X509_NAME` release `GENERAL_NAME_free` uses.
+- [OCSP_response_get1_basic responder ID by name](../../../core/libs/prx/libSceLibreSsl/src/OcspBasicResponseDer.cpp) (libSceLibreSsl) - nothing is checked on the console. The name, its cached bytes and its canonical encoding follow LibreSSL 2.5.4 [x_name.c](https://github.com/libressl/openbsd/blob/2e2c612066aa993717528a0249c15c51128d61cb/src/lib/libcrypto/asn1/x_name.c), `tasn_enc.c` and `buffer.c`. The canonical encoding is built in host memory, so on an exhausted guest heap only its UTF-8 conversions and final buffer fail, where LibreSSL also allocates copies of the entries. When the name cannot be allocated, its bytes cannot be cached or an entry cannot be stored, the decoded entries are freed where LibreSSL leaks them. A canonical encoding over `INT_MAX` bytes throws where LibreSSL overflows an `int`.
 
 ## add Functional
 

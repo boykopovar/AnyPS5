@@ -5,10 +5,12 @@
 #include <algorithm>
 #include <array>
 #include <cstdio>
+#include <cstdlib>
 #include <exception>
 #include <initializer_list>
 #include <iterator>
 #include <map>
+#include <new>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -24,6 +26,7 @@ using namespace ShaderRecompiler;
 namespace {
 
 int failures = 0;
+std::size_t allocations = 0;
 
 void check(bool condition, const char* what) {
     if (!condition) {
@@ -31,6 +34,20 @@ void check(bool condition, const char* what) {
         ++failures;
     }
 }
+
+}
+
+void* operator new(std::size_t bytes) {
+    ++allocations;
+    if (void* memory = std::malloc(bytes != 0u ? bytes : 1u)) return memory;
+    throw std::bad_alloc();
+}
+
+void operator delete(void* memory) noexcept { std::free(memory); }
+
+void operator delete(void* memory, std::size_t) noexcept { std::free(memory); }
+
+namespace {
 
 std::map<std::uint32_t, std::size_t> opcodeCounts(const std::vector<std::uint32_t>& words) {
     std::map<std::uint32_t, std::size_t> counts;
@@ -280,6 +297,151 @@ void testSelectTreeOverSpecializedFormatFolds() {
     }
 }
 
+void testUnusedWideConstantsLeaveWithTheirType() {
+    for (const bool used : {false, true}) {
+        SpirvModule module;
+        module.EmitCapability(spv::CapabilityShader);
+        module.EmitCapability(spv::CapabilityInt64);
+        const auto typeVoid = module.Type(spv::OpTypeVoid);
+        const auto typeU32 = module.Type(spv::OpTypeInt, 32u, 0u);
+        const auto typeU64 = module.Type(spv::OpTypeInt, 64u, 0u);
+        module.Type(spv::OpTypeInt, 64u, 1u);
+        const auto wide = module.Constant(spv::OpConstant, typeU64, 0xffffffffu, 0x7fffffffu);
+        const auto typePrivatePtr = module.Type(spv::OpTypePointer, spv::StorageClassPrivate, typeU32);
+        const auto typeFunction = module.Type(spv::OpTypeFunction, typeVoid);
+        const auto input = module.DefineGlobalVariable(typePrivatePtr, spv::StorageClassPrivate);
+        const auto output = module.DefineGlobalVariable(typePrivatePtr, spv::StorageClassPrivate);
+        const auto mainId = module.AllocateId();
+        module.AddFunction(spv::OpFunction, typeVoid, mainId, spv::FunctionControlMaskNone, typeFunction);
+        module.AddFunction(spv::OpLabel, module.AllocateId());
+        auto value = module.AllocateId();
+        module.AddFunction(spv::OpLoad, typeU32, value, input);
+        if (used) {
+            const auto widened = module.AllocateId();
+            module.AddFunction(spv::OpUConvert, typeU64, widened, value);
+            const auto sum = module.AllocateId();
+            module.AddFunction(spv::OpIAdd, typeU64, sum, widened, wide);
+            value = module.AllocateId();
+            module.AddFunction(spv::OpUConvert, typeU32, value, sum);
+        }
+        module.AddFunction(spv::OpStore, output, value);
+        module.AddFunction(spv::OpReturn);
+        module.AddFunction(spv::OpFunctionEnd);
+        const auto specialized = ShaderRecompiler::SpecializeSpirv(module.Finalize());
+        std::set<std::uint32_t> types;
+        std::size_t wideTypes = 0;
+        std::size_t wideConstants = 0;
+        bool capability = false;
+        for (std::size_t cursor = 5; cursor < specialized.size(); cursor += specialized[cursor] >> 16u) {
+            if ((specialized[cursor] >> 16u) == 0u) break;
+            const auto op = specialized[cursor] & 0xffffu;
+            if (op == spv::OpCapability && specialized[cursor + 1u] == spv::CapabilityInt64) capability = true;
+            if (op == spv::OpTypeInt) {
+                types.insert(specialized[cursor + 1u]);
+                if (specialized[cursor + 2u] == 64u) ++wideTypes;
+            }
+            if (op != spv::OpConstant) continue;
+            check(types.contains(specialized[cursor + 1u]), "a constant was kept without its type");
+            if ((specialized[cursor] >> 16u) == 5u) ++wideConstants;
+        }
+        check(wideTypes == (used ? 1u : 0u), "the 64-bit integer types do not match their uses");
+        check(wideConstants == (used ? 1u : 0u), "the 64-bit constants do not match their uses");
+        check(capability == used, "the Int64 capability does not match the 64-bit uses");
+    }
+}
+
+void testUncalledFunctionsAreRemoved() {
+    for (const bool entryPoint : {false, true}) {
+        for (const bool called : {false, true}) {
+            SpirvModule module;
+            module.EmitCapability(spv::CapabilityShader);
+            const auto typeVoid = module.Type(spv::OpTypeVoid);
+            const auto typeBool = module.Type(spv::OpTypeBool);
+            const auto typeU32 = module.Type(spv::OpTypeInt, 32u, 0u);
+            const auto typePrivatePtr = module.Type(spv::OpTypePointer, spv::StorageClassPrivate, typeU32);
+            const auto typeMain = module.Type(spv::OpTypeFunction, typeVoid);
+            const auto typeHelper = module.Type(spv::OpTypeFunction, typeU32, typeU32);
+            const auto condition = module.Constant(called ? spv::OpConstantTrue : spv::OpConstantFalse, typeBool);
+            const auto output = module.DefineGlobalVariable(typePrivatePtr, spv::StorageClassPrivate);
+            const auto mainId = module.AllocateId();
+            const auto outer = module.AllocateId();
+            const auto inner = module.AllocateId();
+            const auto global = module.AllocateId();
+            const auto globalCallee = module.AllocateId();
+            const std::set<std::uint32_t> helpers{outer, inner};
+            module.AddName(outer, "outer");
+            module.AddName(inner, "inner");
+            if (entryPoint) module.EmitEntryPoint(spv::ExecutionModelGLCompute, mainId, "main", {output});
+
+            const auto call = [&](std::uint32_t function, std::uint32_t argument) {
+                const auto result = module.AllocateId();
+                module.AddFunction(spv::OpFunctionCall, typeU32, result, function, argument);
+                return result;
+            };
+            const auto helper = [&](std::uint32_t function, auto&& body) {
+                module.AddFunction(spv::OpFunction, typeU32, function, spv::FunctionControlMaskNone, typeHelper);
+                const auto parameter = module.AllocateId();
+                module.AddFunction(spv::OpFunctionParameter, typeU32, parameter);
+                module.AddFunction(spv::OpLabel, module.AllocateId());
+                module.AddFunction(spv::OpReturnValue, body(parameter));
+                module.AddFunction(spv::OpFunctionEnd);
+            };
+            helper(inner, [&](std::uint32_t parameter) {
+                const auto result = module.AllocateId();
+                module.AddFunction(spv::OpIAdd, typeU32, result, parameter, parameter);
+                return result;
+            });
+            helper(outer, [&](std::uint32_t parameter) { return call(inner, parameter); });
+            helper(globalCallee, [&](std::uint32_t parameter) {
+                const auto result = module.AllocateId();
+                module.AddFunction(spv::OpISub, typeU32, result, parameter, parameter);
+                return result;
+            });
+            helper(global, [&](std::uint32_t parameter) {
+                module.AddFunction(spv::OpStore, output, parameter);
+                return call(globalCallee, parameter);
+            });
+
+            const auto then = module.AllocateId();
+            const auto merge = module.AllocateId();
+            module.AddFunction(spv::OpFunction, typeVoid, mainId, spv::FunctionControlMaskNone, typeMain);
+            module.AddFunction(spv::OpLabel, module.AllocateId());
+            const auto value = module.AllocateId();
+            module.AddFunction(spv::OpLoad, typeU32, value, output);
+            module.AddFunction(spv::OpSelectionMerge, merge, spv::SelectionControlMaskNone);
+            module.AddFunction(spv::OpBranchConditional, condition, then, merge);
+            module.AddFunction(spv::OpLabel, then);
+            module.AddFunction(spv::OpStore, output, call(outer, value));
+            module.AddFunction(spv::OpBranch, merge);
+            module.AddFunction(spv::OpLabel, merge);
+            module.AddFunction(spv::OpReturn);
+            module.AddFunction(spv::OpFunctionEnd);
+
+            const auto specialized = SpecializeSpirv(module.Finalize());
+            std::set<std::uint32_t> functions;
+            std::set<std::uint32_t> named;
+            std::size_t parameters = 0;
+            std::size_t ends = 0;
+            for (std::size_t cursor = 5; cursor < specialized.size(); cursor += specialized[cursor] >> 16u) {
+                if ((specialized[cursor] >> 16u) == 0u) break;
+                const auto op = specialized[cursor] & 0xffffu;
+                if (op == spv::OpFunction) functions.insert(specialized[cursor + 2u]);
+                if (op == spv::OpName && helpers.contains(specialized[cursor + 1u])) named.insert(specialized[cursor + 1u]);
+                if (op == spv::OpFunctionParameter) ++parameters;
+                if (op == spv::OpFunctionEnd) ++ends;
+            }
+            const bool kept = called || !entryPoint;
+            check(functions.contains(mainId), "the entry function was removed");
+            check(functions.contains(outer) == kept, kept ? "a function was removed that is called, or whose module has no entry point" : "a function that nothing calls was kept");
+            check(functions.contains(inner) == kept, kept ? "a function that a called function calls was removed, or one whose module has no entry point" : "a function that only an uncalled function calls was kept");
+            check(functions.contains(global) && functions.contains(globalCallee), "a function that nothing calls was removed with its use of a global variable");
+            check(named == (kept ? helpers : std::set<std::uint32_t>{}), "the names do not match the functions that are left");
+            check(ends == functions.size() && parameters + 1u == functions.size(), "a function was removed in part");
+            check(SpecializeSpirv(specialized) == specialized, "specializing a module without its uncalled functions changed it again");
+        }
+    }
+}
+
 void testEmittedWordsAreStable() {
     SpirvModule module;
     const auto typeU32 = module.Type(spv::OpTypeInt, 32u, 0u);
@@ -298,6 +460,59 @@ void testEmittedWordsAreStable() {
     check(counts.at(spv::OpNop) == 32, "the function body lost instructions");
 }
 
+}
+
+void testValueRoundsDoNotRebuildTheControlFlow() {
+    constexpr std::uint32_t Selections = 64u;
+    constexpr std::uint32_t FewSteps = 2u;
+    constexpr std::uint32_t ManySteps = 12u;
+    const auto allocationsFor = [](std::uint32_t steps) {
+        const auto op = [](std::uint32_t count, spv::Op code) { return (count << 16u) | static_cast<std::uint32_t>(code); };
+        std::uint32_t next = 64u;
+        std::vector<std::uint32_t> words{
+            spv::MagicNumber, 0x00010300u, 0u, 0u, 0u,
+            op(2, spv::OpCapability), spv::CapabilityShader,
+            op(3, spv::OpMemoryModel), spv::AddressingModelLogical, spv::MemoryModelGLSL450,
+            op(5, spv::OpEntryPoint), spv::ExecutionModelGLCompute, 6u, 0x6e69616du, 0u,
+            op(6, spv::OpExecutionMode), 6u, spv::ExecutionModeLocalSize, 1u, 1u, 1u,
+            op(2, spv::OpTypeVoid), 1u,
+            op(4, spv::OpTypeInt), 2u, 32u, 0u,
+            op(2, spv::OpTypeBool), 3u,
+            op(4, spv::OpTypePointer), 4u, spv::StorageClassPrivate, 2u,
+            op(3, spv::OpTypeFunction), 5u, 1u,
+            op(4, spv::OpConstant), 2u, 7u, 0u,
+            op(4, spv::OpVariable), 4u, 8u, spv::StorageClassPrivate,
+            op(5, spv::OpFunction), 1u, 6u, 0u, 5u,
+            op(2, spv::OpLabel), 9u,
+            op(4, spv::OpLoad), 2u, 10u, 8u,
+            op(5, spv::OpUGreaterThan), 3u, 11u, 10u, 7u,
+            op(5, spv::OpBitwiseOr), 2u, 12u, 10u, 7u,
+        };
+        auto value = 12u;
+        for (std::uint32_t step = 0; step < steps; ++step) {
+            words.insert(words.end(), {op(6, spv::OpSelect), 2u, next, 11u, value, 10u});
+            value = next++;
+        }
+        words.insert(words.end(), {op(3, spv::OpStore), 8u, value});
+        for (std::uint32_t selection = 0; selection < Selections; ++selection) {
+            const auto taken = next++;
+            const auto merge = next++;
+            words.insert(words.end(), {op(3, spv::OpSelectionMerge), merge, 0u, op(4, spv::OpBranchConditional), 11u, taken, merge, op(2, spv::OpLabel), taken,
+                op(3, spv::OpStore), 8u, 10u, op(2, spv::OpBranch), merge, op(2, spv::OpLabel), merge});
+        }
+        words.insert(words.end(), {op(1, spv::OpReturn), op(1, spv::OpFunctionEnd)});
+        words[3] = next;
+        const auto before = allocations;
+        const auto specialized = ShaderRecompiler::SpecializeSpirv(words);
+        const auto made = allocations - before;
+        const auto counts = opcodeCounts(specialized);
+        check(!counts.contains(spv::OpSelect) && !counts.contains(spv::OpBitwiseOr) && !counts.contains(spv::OpCopyObject), "a chain of selects between equal values was not folded");
+        check(counts.at(spv::OpLabel) == 2u * Selections + 1u && counts.at(spv::OpBranchConditional) == Selections, "folding values changed undecided selections");
+        return made;
+    };
+    const auto few = allocationsFor(FewSteps);
+    const auto many = allocationsFor(ManySteps);
+    check(many < few + (ManySteps - FewSteps) * Selections, "every round that only folded values rebuilt the blocks of the module");
 }
 
 void testStructExtractsAreNotShuffled() {
@@ -612,13 +827,17 @@ void testInternedSpirvSharesEqualWords() {
     const auto first = InternSpirv(words);
     const auto second = InternSpirv(words);
     const auto other = InternSpirv(changed);
-    check(std::ranges::equal(first.Words(), words) && std::ranges::equal(other.Words(), changed), "interned SPIR-V changed its words");
-    check(first.data() == second.data(), "two equal specialized modules kept separate copies of their words");
-    check(first.data() != other.data(), "different SPIR-V was interned into one copy");
+    const auto firstWords = first.Words();
+    const auto secondWords = second.Words();
+    const auto otherWords = other.Words();
+    check(std::ranges::equal(firstWords, words) && std::ranges::equal(otherWords, changed), "interned SPIR-V changed its words");
+    check(firstWords.data() == secondWords.data(), "two equal specialized modules kept separate copies of their words");
+    check(firstWords.data() != otherWords.data(), "different SPIR-V was interned into one copy");
     auto edited = second;
     edited[6] = spv::CapabilityFloat64;
     const auto again = InternSpirv(words);
-    check(edited[6] == spv::CapabilityFloat64 && first[6] == spv::CapabilityShader && again.data() == first.data(), "a write to one holder of interned SPIR-V changed the others");
+    const auto againWords = again.Words();
+    check(edited[6] == spv::CapabilityFloat64 && firstWords[6] == spv::CapabilityShader && againWords.data() == firstWords.data(), "a write to one holder of interned SPIR-V changed the others");
 }
 
 void testInternedSpirvReleasesUnusedWords() {
@@ -627,7 +846,9 @@ void testInternedSpirvReleasesUnusedWords() {
     {
         const auto first = InternSpirv(words);
         const auto second = InternSpirv(words);
-        check(first.data() == second.data(), "two equal specialized modules kept separate copies of their words");
+        const auto firstWords = first.Words();
+        const auto secondWords = second.Words();
+        check(firstWords.data() == secondWords.data(), "two equal specialized modules kept separate copies of their words");
         released = first.Weaken();
     }
     check(released.Expired(), "the SPIR-V interning table kept words no holder uses");
@@ -1606,6 +1827,181 @@ void testUntypedResultsAtTheBoundAreRejected() {
     check(!normalizedOrEmpty(module, "an OpTypeVoid at bound - 1 was not normalized").empty(), "an OpTypeVoid at bound - 1 was rejected");
 }
 
+enum class CoherentLoadCase { NoStore, DeadStore, LiveStore, DeadIndexStore, LiveIndexStore, PhysicalStore, LoopLoad, NestedLoopLoad };
+
+std::vector<std::uint32_t> coherentLoadModule(CoherentLoadCase shape, std::uint32_t& plain, std::uint32_t& coherent) {
+    SpirvModule module;
+    module.EmitCapability(spv::CapabilityShader);
+    module.AddMemoryModel(spv::AddressingModelLogical, spv::MemoryModelGLSL450);
+    const auto voidType = module.Type(spv::OpTypeVoid);
+    const auto boolType = module.Type(spv::OpTypeBool);
+    const auto wordType = module.Type(spv::OpTypeInt, 32u, 0u);
+    const auto longType = module.Type(spv::OpTypeInt, 64u, 0u);
+    const auto runtimeArray = module.Type(spv::OpTypeRuntimeArray, wordType);
+    const auto block = module.Type(spv::OpTypeStruct, runtimeArray);
+    module.AddAnnotation(spv::OpDecorate, block, spv::DecorationBlock);
+    module.AddAnnotation(spv::OpMemberDecorate, block, 0u, spv::DecorationOffset, 0u);
+    const auto two = module.Constant(spv::OpConstant, wordType, 2u);
+    const auto blocks = module.Type(spv::OpTypeArray, block, two);
+    const auto blocksPointer = module.Type(spv::OpTypePointer, spv::StorageClassStorageBuffer, blocks);
+    const auto blockPointer = module.Type(spv::OpTypePointer, spv::StorageClassStorageBuffer, block);
+    const auto wordPointer = module.Type(spv::OpTypePointer, spv::StorageClassStorageBuffer, wordType);
+    const auto physicalPointer = module.Type(spv::OpTypePointer, spv::StorageClassPhysicalStorageBuffer, wordType);
+    const auto privateWord = module.Type(spv::OpTypePointer, spv::StorageClassPrivate, wordType);
+    const auto privateBool = module.Type(spv::OpTypePointer, spv::StorageClassPrivate, boolType);
+    plain = module.DefineGlobalVariable(blocksPointer, spv::StorageClassStorageBuffer);
+    coherent = module.DefineGlobalVariable(blocksPointer, spv::StorageClassStorageBuffer);
+    for (const auto variable : {plain, coherent}) {
+        module.AddAnnotation(spv::OpDecorate, variable, spv::DecorationDescriptorSet, 1u);
+        module.AddAnnotation(spv::OpDecorate, variable, spv::DecorationBinding, 65u);
+        module.AddAnnotation(spv::OpDecorate, variable, spv::DecorationAliased);
+    }
+    module.AddAnnotation(spv::OpDecorate, coherent, spv::DecorationCoherent);
+    const auto output = module.DefineGlobalVariable(privateWord, spv::StorageClassPrivate);
+    const auto flag = module.DefineGlobalVariable(privateBool, spv::StorageClassPrivate);
+    const auto zero = module.Constant(spv::OpConstant, wordType, 0u);
+    const auto one = module.Constant(spv::OpConstant, wordType, 1u);
+    const auto outside = module.Constant(spv::OpConstant, wordType, 0xffffffffu);
+    const auto falseValue = module.Constant(spv::OpConstantFalse, boolType);
+    const auto address = module.Constant(spv::OpConstant, longType, 0x10000u, 0u);
+    const auto mainId = module.AllocateId();
+    module.EmitEntryPoint(spv::ExecutionModelGLCompute, mainId, "main", {});
+    module.AddExecutionMode(mainId, spv::ExecutionModeLocalSize, 1u, 1u, 1u);
+    module.AddFunction(spv::OpFunction, voidType, mainId, spv::FunctionControlMaskNone, module.Type(spv::OpTypeFunction, voidType));
+    module.AddFunction(spv::OpLabel, module.AllocateId());
+    const auto unknown = module.AllocateId();
+    module.AddFunction(spv::OpLoad, boolType, unknown, flag);
+    const auto element = [&](std::uint32_t slot, std::uint32_t index) {
+        const auto chain = module.AllocateId();
+        module.AddFunction(spv::OpAccessChain, blockPointer, chain, coherent, slot);
+        const auto word = module.AllocateId();
+        module.AddFunction(spv::OpAccessChain, wordPointer, word, chain, zero, index);
+        return word;
+    };
+    const auto load = [&] {
+        const auto value = module.AllocateId();
+        module.AddFunction(spv::OpLoad, wordType, value, element(zero, zero), spv::MemoryAccessVolatileMask);
+        module.AddFunction(spv::OpStore, output, value);
+    };
+    if (shape == CoherentLoadCase::LoopLoad) {
+        const auto header = module.AllocateId();
+        const auto body = module.AllocateId();
+        const auto next = module.AllocateId();
+        const auto merge = module.AllocateId();
+        module.AddFunction(spv::OpBranch, header);
+        module.AddFunction(spv::OpLabel, header);
+        module.AddFunction(spv::OpLoopMerge, merge, next, spv::LoopControlMaskNone);
+        module.AddFunction(spv::OpBranch, body);
+        module.AddFunction(spv::OpLabel, body);
+        load();
+        module.AddFunction(spv::OpBranch, next);
+        module.AddFunction(spv::OpLabel, next);
+        module.AddFunction(spv::OpBranchConditional, unknown, header, merge);
+        module.AddFunction(spv::OpLabel, merge);
+    } else if (shape == CoherentLoadCase::NestedLoopLoad) {
+        const auto innerHeader = module.AllocateId();
+        const auto innerNext = module.AllocateId();
+        const auto innerMerge = module.AllocateId();
+        const auto outerHeader = module.AllocateId();
+        const auto outerNext = module.AllocateId();
+        const auto outerMerge = module.AllocateId();
+        module.AddFunction(spv::OpBranch, outerHeader);
+        module.AddFunction(spv::OpLabel, outerHeader);
+        module.AddFunction(spv::OpLoopMerge, outerMerge, outerNext, spv::LoopControlMaskNone);
+        module.AddFunction(spv::OpBranch, innerHeader);
+        module.AddFunction(spv::OpLabel, innerHeader);
+        module.AddFunction(spv::OpLoopMerge, innerMerge, innerNext, spv::LoopControlMaskNone);
+        module.AddFunction(spv::OpBranch, innerNext);
+        module.AddFunction(spv::OpLabel, innerNext);
+        module.AddFunction(spv::OpBranchConditional, unknown, innerHeader, innerMerge);
+        module.AddFunction(spv::OpLabel, innerMerge);
+        load();
+        module.AddFunction(spv::OpBranch, outerNext);
+        module.AddFunction(spv::OpLabel, outerNext);
+        module.AddFunction(spv::OpBranchConditional, unknown, outerHeader, outerMerge);
+        module.AddFunction(spv::OpLabel, outerMerge);
+    } else {
+        load();
+    }
+    if (shape == CoherentLoadCase::DeadStore || shape == CoherentLoadCase::LiveStore) {
+        auto guard = unknown;
+        if (shape == CoherentLoadCase::DeadStore) {
+            guard = module.AllocateId();
+            module.AddFunction(spv::OpLogicalAnd, boolType, guard, unknown, falseValue);
+        }
+        const auto store = module.AllocateId();
+        const auto merge = module.AllocateId();
+        module.AddFunction(spv::OpSelectionMerge, merge, spv::SelectionControlMaskNone);
+        module.AddFunction(spv::OpBranchConditional, guard, store, merge);
+        module.AddFunction(spv::OpLabel, store);
+        module.AddFunction(spv::OpStore, element(one, zero), one, spv::MemoryAccessVolatileMask);
+        module.AddFunction(spv::OpBranch, merge);
+        module.AddFunction(spv::OpLabel, merge);
+    }
+    if (shape == CoherentLoadCase::DeadIndexStore || shape == CoherentLoadCase::LiveIndexStore) {
+        auto guard = unknown;
+        if (shape == CoherentLoadCase::DeadIndexStore) {
+            guard = module.AllocateId();
+            module.AddFunction(spv::OpLogicalAnd, boolType, guard, unknown, falseValue);
+        }
+        const auto index = module.AllocateId();
+        module.AddFunction(spv::OpSelect, wordType, index, guard, zero, outside);
+        module.AddFunction(spv::OpStore, element(one, index), one, spv::MemoryAccessVolatileMask);
+    }
+    if (shape == CoherentLoadCase::PhysicalStore) {
+        const auto pointer = module.AllocateId();
+        module.AddFunction(spv::OpConvertUToPtr, physicalPointer, pointer, address);
+        module.AddFunction(spv::OpStore, pointer, one, spv::MemoryAccessAlignedMask, 4u);
+    }
+    module.AddFunction(spv::OpReturn);
+    module.AddFunction(spv::OpFunctionEnd);
+    return module.Finalize();
+}
+
+void testIncoherentReadOnlyLoads() {
+    struct Shape {
+        CoherentLoadCase shape;
+        bool incoherent;
+        const char* what;
+    };
+    const std::array shapes{
+        Shape{CoherentLoadCase::NoStore, true, "a coherent load in a program without stores stayed coherent"},
+        Shape{CoherentLoadCase::DeadStore, true, "a coherent load stayed coherent although the only store is behind a false guard"},
+        Shape{CoherentLoadCase::LiveStore, false, "a coherent load became incoherent in a program that stores to a buffer"},
+        Shape{CoherentLoadCase::DeadIndexStore, true, "a coherent load stayed coherent although a false guard puts the only store at the index past every buffer"},
+        Shape{CoherentLoadCase::LiveIndexStore, false, "a coherent load became incoherent in a program whose store index has a live guard"},
+        Shape{CoherentLoadCase::PhysicalStore, false, "a coherent load became incoherent in a program that stores through a buffer address"},
+        Shape{CoherentLoadCase::LoopLoad, false, "a coherent load inside a loop became incoherent"},
+        Shape{CoherentLoadCase::NestedLoopLoad, false, "a coherent load after an inner loop whose header has the lower id became incoherent inside the outer loop"}};
+    for (const auto& shape : shapes) {
+        std::uint32_t plain = 0;
+        std::uint32_t coherent = 0;
+        const auto words = coherentLoadModule(shape.shape, plain, coherent);
+        const auto rewritten = UseIncoherentReadOnlyLoads(words);
+        if (!shape.incoherent) {
+            check(rewritten == words, shape.what);
+            continue;
+        }
+        bool coherentChain = false;
+        bool volatileLoad = false;
+        bool plainChain = false;
+        std::set<std::uint32_t> loadPointers;
+        std::map<std::uint32_t, std::uint32_t> chainBase;
+        for (std::size_t cursor = 5; cursor < rewritten.size(); cursor += rewritten[cursor] >> 16u) {
+            const auto op = rewritten[cursor] & 0xffffu;
+            if (op == spv::OpAccessChain) {
+                const auto base = chainBase.contains(rewritten[cursor + 3u]) ? chainBase.at(rewritten[cursor + 3u]) : rewritten[cursor + 3u];
+                chainBase[rewritten[cursor + 2u]] = base;
+                coherentChain = coherentChain || base == coherent;
+                plainChain = plainChain || base == plain;
+            }
+            if (op == spv::OpLoad && (rewritten[cursor] >> 16u) > 4u && chainBase.contains(rewritten[cursor + 3u])) volatileLoad = volatileLoad || (rewritten[cursor + 4u] & spv::MemoryAccessVolatileMask) != 0u;
+        }
+        check(plainChain && !coherentChain && !volatileLoad, shape.what);
+        check(rewritten.size() == words.size(), "making coherent loads incoherent changed the module size");
+    }
+}
+
 int main() {
     testNormalizedConstantsIgnoreDeadValuesAndDeclarationOrder();
     testNormalizedConstantsDeclineIncompleteSwitchCases();
@@ -1636,6 +2032,7 @@ int main() {
     testEarlyReturnNestedSelectionKeepsOuterMerge();
     testIdsBeyondTheBoundAreRejected();
     testStructExtractsAreNotShuffled();
+    testValueRoundsDoNotRebuildTheControlFlow();
     testPrivateCompositeTableLoadFolding();
     testSelectTreeOverSpecializedFormatFolds();
     testSpecializedIdentitiesFold();
@@ -1650,12 +2047,15 @@ int main() {
     testIdsSurviveInterleavedAllocation();
     testModulesAreIndependent();
     testIdsStayUniqueBeyondCacheCapacity();
+    testUnusedWideConstantsLeaveWithTheirType();
+    testUncalledFunctionsAreRemoved();
     testEmittedWordsAreStable();
     testBlockBallotsOfOnePredicateShareOneBallot();
     testInternedSpirvSharesEqualWords();
     testInternedSpirvReleasesUnusedWords();
     testInstructionLengthBounds();
     testDeferredPhiValidation();
+    testIncoherentReadOnlyLoads();
     if (failures != 0) {
         std::fprintf(stderr, "%d check(s) failed\n", failures);
         return 1;

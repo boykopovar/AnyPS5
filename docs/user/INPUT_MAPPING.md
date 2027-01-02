@@ -11,17 +11,17 @@ Supported input sources are:
 - `KEY:Return`, `KEY:Space`, or another key name accepted by SDL.
 - `MOUSE:Left`, `MOUSE:Middle`, `MOUSE:Right`, `MOUSE:X1`, or `MOUSE:X2`.
 - `WHEEL:Up`, `WHEEL:Down`, `WHEEL:Left` or `WHEEL:Right` for pad buttons. `Left` and `Right` are horizontal scroll steps, such as a tilting wheel's sideways clicks; no action uses them by default.
-- `PAD:Button` or `PAD:Button+Button+...` for emulator actions only: a chord of controller buttons that are all held at once. Button names are `Cross`, `Circle`, `Triangle`, `Square`, `L1`, `R1`, `L2`, `R2`, `L3`, `R3`, `Options`, `Up`, `Right`, `Down`, `Left` and `TouchPad`. The chord fires once, when its last button goes down, and the buttons still reach the title. `PAD:` is accepted for `ToggleFullscreen`, `TogglePerformanceOverlay`, `Screenshot`, `ShowPadStatus`, `VolumeUp`, `VolumeDown`, `ToggleMute` and `ReloadInputMapping`; other actions refuse it. Example: `ToggleFullscreen = PAD:Options+R1`.
+- `PAD:Button` or `PAD:Button+Button+...` for emulator actions only: a chord of controller buttons that are all held at once. Button names are `Cross`, `Circle`, `Triangle`, `Square`, `L1`, `R1`, `L2`, `R2`, `L3`, `R3`, `Options`, `Up`, `Right`, `Down`, `Left` and `TouchPad`. The chord fires once, when its last button goes down, and the buttons still reach the title. `PAD:` is accepted for `ToggleFullscreen`, `ToggleBorderless`, `TogglePerformanceOverlay`, `Screenshot`, `ShowPadStatus`, `VolumeUp`, `VolumeDown`, `ToggleMute` and `ReloadInputMapping`; other actions refuse it. Example: `ToggleFullscreen = PAD:Options+R1`.
 
 While a title has a mouse open (`sceMouseOpen`) and the window is focused, AnyPS5 hides and captures the host cursor, so the title's own cursor is the only one; the capture ends when the window loses focus or when the mouse-to-stick toggle (`ToggleMouse`) is on. While the title has the mouse, mouse clicks and the wheel go to the title instead of their pad bindings. Turning on `ToggleMouse` with its key (F7 by default) hands the whole mouse to the pad until it is turned off again: motion moves the stick, and clicks and the wheel press their pad bindings, while the title's mouse reports no movement, clicks or wheel turns. A title that opens the mouse but ignores it in play can be played this way. Mouse movement reaches the title scaled from the window's presented image to the title's display resolution, so the title's cursor moves as far as the host cursor would.
 
-The window hotkeys (`ToggleFullscreen`, `TogglePerformanceOverlay`, `Screenshot`, `ShowPadStatus`, `VolumeDown`, `VolumeUp` and `ToggleMute`) accept keyboard keys and `PAD:` chords. The buttons in a chord still reach the title when the hotkey fires. A key bound to a hotkey and to another action triggers both, as for every other action; the built-in keys of the actions above share none.
+The window hotkeys (`ToggleFullscreen`, `ToggleBorderless`, `TogglePerformanceOverlay`, `Screenshot`, `ShowPadStatus`, `VolumeDown`, `VolumeUp` and `ToggleMute`) accept keyboard keys and `PAD:` chords. The buttons in a chord still reach the title when the hotkey fires. A key bound to a hotkey and to another action triggers both, as for every other action; the built-in keys of the actions above share none.
 
 On Linux, the touchpad, light bar and trigger effects of a PlayStation controller need read and write access to its `/dev/hidraw` device. The udev rules that Steam installs give it.
 
 Game-controller bindings are enabled automatically. Keyboard and mouse overrides apply independently of [controller button remapping](#controller-button-remapping).
 
-Supported actions are `Cross`, `Circle`, `Triangle`, `Square`, `L1`, `R1`, `L2`, `R2`, `L3`, `R3`, `Options`, `Up`, `Right`, `Down`, `Left`, `LeftStickLeft`, `LeftStickRight`, `LeftStickUp`, `LeftStickDown`, `RightStickLeft`, `RightStickRight`, `RightStickUp`, `RightStickDown`, `TouchLeft`, `TouchRight`, `StickModifier`, `Shake`, `ToggleMouse`, `ToggleFullscreen` (F11), `ToggleBorderless` (F2, switches the display window between normal and borderless windowed, as described in [USAGE](USAGE.md)), `TogglePerformanceOverlay` (F10, the [performance overlay](USAGE.md#performance-overlay)), `Screenshot` (F12, saves the next displayed frame as described in [screenshots](USAGE.md#screenshots)), and `ShowPadStatus` (F9, shows the [controller status panel](USAGE.md#controller-status-panel) for a few seconds). `ToggleFullscreen`, `TogglePerformanceOverlay`, `Screenshot` and `ShowPadStatus` also accept `PAD:` chords. `ToggleBorderless` accepts keyboard keys only.
+Supported actions are `Cross`, `Circle`, `Triangle`, `Square`, `L1`, `R1`, `L2`, `R2`, `L3`, `R3`, `Options`, `Up`, `Right`, `Down`, `Left`, `LeftStickLeft`, `LeftStickRight`, `LeftStickUp`, `LeftStickDown`, `RightStickLeft`, `RightStickRight`, `RightStickUp`, `RightStickDown`, `TouchLeft`, `TouchRight`, `StickModifier`, `Shake`, `ToggleMouse`, `ToggleFullscreen` (F11), `ToggleBorderless` (F2, switches the display window between normal and borderless windowed, as described in [USAGE](USAGE.md)), `TogglePerformanceOverlay` (F10, the [performance overlay](USAGE.md#performance-overlay)), `Screenshot` (F12, saves the next displayed frame as described in [screenshots](USAGE.md#screenshots)), and `ShowPadStatus` (F9, shows the [controller status panel](USAGE.md#controller-status-panel) for a few seconds). `ToggleFullscreen`, `ToggleBorderless`, `TogglePerformanceOverlay`, `Screenshot` and `ShowPadStatus` also accept `PAD:` chords.
 
 ### SDL controller detection and layout
 
@@ -52,7 +52,16 @@ SDLButton:b = Cross
 SDLButton:back = None
 ```
 
-Each SDL button can appear once per file. An omitted button keeps its default or its shared-file assignment. These overrides apply to all controller slots. SDL button names are case-insensitive and include `a`, `b`, `x`, `y`, `back`, `start`, `leftshoulder`, `rightshoulder`, `leftstick`, `rightstick`, `dpup`, `dpdown`, `dpleft`, `dpright`, `guide`, `misc1`, `paddle1` through `paddle4`, and `touchpad`, depending on the device. The destination accepts the same button names as `PAD:` chords or `None`. Mapping a button to `L2` or `R2` produces a full trigger press. `PAD:` hotkeys follow the resulting PlayStation button assignments.
+Each SDL button can appear once per scope per file. An omitted button keeps its default or its shared-file assignment. Overrides without a player prefix apply to all controller slots. SDL button names are case-insensitive and include `a`, `b`, `x`, `y`, `back`, `start`, `leftshoulder`, `rightshoulder`, `leftstick`, `rightstick`, `dpup`, `dpdown`, `dpleft`, `dpright`, `guide`, `misc1`, `paddle1` through `paddle4`, and `touchpad`, depending on the device. The destination accepts the same button names as `PAD:` chords, plus `TouchLeft`, `TouchRight` and `None`. Mapping a button to `L2` or `R2` produces a full trigger press. `PAD:` hotkeys follow the resulting PlayStation button assignments.
+
+For games that use the left and right halves of the touchpad for Select and Start, put these lines in the [per-app profile](#per-app-profiles). They replace the usual View and Menu assignments on an Xbox controller.
+
+```ini
+SDLButton:back = TouchLeft
+SDLButton:start = TouchRight
+```
+
+Each press clicks the touchpad halfway down at one quarter or three quarters of its width. If both are held, the right half wins. A finger on a physical touchpad keeps its actual position.
 
 ### Controller stick and trigger remapping
 
@@ -69,7 +78,17 @@ SDLAxis:righttrigger = L2
 | `leftx`, `lefty`, `rightx`, `righty` | `LeftStickX`, `LeftStickY`, `RightStickX`, `RightStickY`, or `None`. A leading `-` inverts the stick axis. |
 | `lefttrigger`, `righttrigger` | The same button names as `SDLButton:`, or `None`. `L2` and `R2` keep the analog value. Other buttons are pressed from half travel. |
 
-To swap the sticks, assign all four stick axes. When several SDL axes share a destination, the one with the largest deflection wins. `LeftStickDeadzone` and `RightStickDeadzone` apply to the resulting PlayStation sticks. Each SDL axis can appear once per file. An omitted axis keeps its default or its shared-file assignment. These overrides apply to all controller slots, and names are case-insensitive.
+To swap the sticks, assign all four stick axes. When several SDL axes share a destination, the one with the largest deflection wins. `LeftStickDeadzone` and `RightStickDeadzone` apply to the resulting PlayStation sticks. Each SDL axis can appear once per scope per file. An omitted axis keeps its default or its shared-file assignment. Overrides without a player prefix apply to all controller slots, and names are case-insensitive.
+
+Use `P1` through `P4` after the first colon to customize one controller slot. These settings follow the assigned player slot, including [serial reservations](#stable-player-assignment). A slot-specific assignment takes priority over an assignment for all slots. A title profile can replace a shared-file assignment in the same scope.
+
+Older builds reject these player-scoped entries. Before rolling back, restore compatible copies of the shared INI and any active per-app profiles, or remove the player-scoped button and axis entries from those files.
+
+```ini
+SDLButton:a = Cross
+SDLButton:P2:a = Circle
+SDLAxis:P2:righty = -RightStickY
+```
 
 ### Reloading the mapping
 
@@ -133,6 +152,7 @@ The same file also accepts these settings, each at most once, in the form `Setti
 | Setting | Value | Default |
 |---------|-------|---------|
 | `LeftStickDeadzone`, `RightStickDeadzone` | Whole percentage from 0 to 90 of the controller stick's travel that reads as centered. Outside it the travel is rescaled, so the stick still reaches its full range. Keyboard and mouse stick bindings are not affected. | `0` |
+| `LeftStickSaturation`, `RightStickSaturation` | Percentage from 50 to 100 of the controller stick's range beyond its deadzone needed for full deflection. For example, 80 lets a stick reach full deflection after 80% of that range. Applies after controller axis remapping. | `100` |
 | `MouseSensitivity` | Number greater than 0 and at most 10. At 1, moving the mouse 3000 counts per second tilts the stick fully, about 5 cm per second at 1600 DPI; a larger number needs less movement. | `1` |
 | `MouseStickTarget` | `Left` or `Right`. Selects which analog stick is controlled by mouse movement when `ToggleMouse` is enabled. | `Right` |
 | `MouseVerticalScale` | Number from 0.1 to 10 that multiplies vertical mouse speed, for games that pitch slower or faster than they turn. | `1` |
@@ -290,7 +310,11 @@ On the Configuration page, enter the app's exact title ID to download a [per-app
 
 On the Configuration page, open **Controller buttons** to assign an SDL button to a PlayStation button. Choose `None` to disable it or **No override** to omit its `SDLButton:` line and keep the inherited mapping. Open **Controller sticks and triggers** to do the same for `SDLAxis:` lines. These assignments apply to all connected controllers.
 
-Use Native settings to edit values such as `MouseSensitivity` or `ToggleActions`. Leave a setting blank to inherit its value. The configurator validates settings and controller assignments and includes them in the preview, clipboard and downloaded file. Invalid or duplicate entries are reported with their line number.
+If you reload the same tab with unsaved edits, the input mapper offers to restore or discard its session draft. The draft stays in the browser tab and depends on session storage being available. Copy or download the INI to keep your configuration outside that tab.
+
+Open **Input settings** under **Configuration** to edit `MouseSensitivity`, `ToggleActions` and other settings. Leave a setting blank to inherit its value. The configurator validates settings and controller assignments and includes them in the preview, clipboard and downloaded file. On import, it reports the line number of each invalid or duplicate entry.
+
+Numeric fields accept the digits of the selected interface language, and fields that take decimals also accept its decimal separator. For example, with French selected, enter `1,5` for `MouseSensitivity` and the mapper exports `MouseSensitivity = 1.5`. In an INI file, use digits `0` through `9` and a decimal point; a decimal comma is an error.
 
 From the repository root, with Node.js 22 or later:
 
@@ -306,7 +330,7 @@ npm --prefix tools/input-mapper test
 
 Controls, Configuration and Help are separate views; switching views preserves bindings. Search covers all control groups. The group selector supports arrow keys, Home and End. Input and language menus support search, arrow keys and Enter; Escape cancels selection. Menus open beside their fields on larger screens and as bottom sheets on phones. The interface uses system fonts and respects reduced-motion preferences.
 
-The translation button selects one of 24 interface and FAQ languages. First visits use English; a saved language choice takes priority. Egyptian Arabic appears first in the language list. Arabic, Urdu and Persian use right-to-left layouts. Only the language preference is persisted; copy or download input changes before reloading.
+The translation button selects one of 24 interface and FAQ languages. First visits use English; a saved language choice takes priority. Egyptian Arabic appears first in the language list. Arabic, Urdu and Persian use right-to-left layouts. The language preference is saved across visits. For unsaved input edits, see the same-tab draft recovery described above.
 
 Keyboard capture converts physical browser key codes to SDL scancode names. Escape cancels capture; select Escape manually to assign it. Composition, ambiguous keys and some browser or system shortcuts require manual selection. Names containing `#` or `;` cannot be exported because those characters start INI comments. The key catalogue follows SDL commit `74be4c2836da0940f0144d0d97852606f9ab11e9`, the commit `3rdparty/SDL2` is pinned to. The source-contract tests compare actions, restrictions and defaults with the current native input code.
 

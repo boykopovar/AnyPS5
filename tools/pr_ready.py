@@ -14,12 +14,14 @@ QUEUE_SIZE = 30
 BLOCKING_LABELS = {"needs rebase", "perf numbers missing", "open PR limit"}
 CONVENTIONS_CHECK = "conventions"
 BOT_CHECKS = {"intake", "labels", "eligibility", "report", "pr"}
+IMPORT_CHECK = "Import resolution evidence"
 BUILD_CHECKS = {"linux", "windows", "relinker", "relinker-asan", "register-context", "write-watch", "pipe-write", "edge-watch"}
 FAILED = {"failure", "cancelled", "timed_out", "action_required", "startup_failure", "stale", "error"}
 PASSED = {"success", "neutral"}
 MARKER = "<!-- pr-review-queue -->"
 WRITE_PAUSE = 1.0
 PAGE_SIZE = 25
+HEAD_ATTEMPTS = 3
 HEAD_CHANGED = "GitHub lists the checks of another head commit"
 
 PULL_FIELDS = """
@@ -152,7 +154,8 @@ def latest_checks(checks):
         key = check["name"], check["source"]
         if key not in latest or check["id"] > latest[key]["id"]:
             latest[key] = check
-    return [check for check in latest.values() if check["name"] not in BOT_CHECKS]
+    return [check for check in latest.values() if check["name"] not in BOT_CHECKS
+            and (check["name"], check["conclusion"]) != (IMPORT_CHECK, "action_required")]
 
 
 def blockers(pr, base="main"):
@@ -231,6 +234,19 @@ def unique_pulls(prs):
     return prs
 
 
+def fetch_pull_page(args, source, repo=None):
+    for _ in range(HEAD_ATTEMPTS):
+        page = json.loads(pr_labels.gh(*args))
+        if page.get("errors"):
+            raise ValueError(str(page["errors"])[:300])
+        connection = page["data"][source]["pullRequests"]
+        entries = [pull(node) for node in listed(connection)
+                   if repo is None or node["repository"]["nameWithOwner"].casefold() == repo.casefold()]
+        if not any(pr["head_changed"] for pr in entries):
+            break
+    return connection, entries
+
+
 def fetch(repo, base="main"):
     owner, name = repo.split("/", 1)
     prs, after = [], None
@@ -240,14 +256,7 @@ def fetch(repo, base="main"):
                 "-f", f"base={base}", "-F", f"size={PAGE_SIZE}"]
         if after:
             args += ["-f", f"after={after}"]
-        for _ in range(3):
-            page = json.loads(pr_labels.gh(*args))
-            if page.get("errors"):
-                raise ValueError(str(page["errors"])[:300])
-            connection = page["data"]["repository"]["pullRequests"]
-            entries = [pull(node) for node in listed(connection)]
-            if not any(pr["head_changed"] for pr in entries):
-                break
+        connection, entries = fetch_pull_page(args, "repository")
         prs.extend(entries)
         if not connection["pageInfo"]["hasNextPage"]:
             return unique_pulls(prs)
@@ -255,14 +264,18 @@ def fetch(repo, base="main"):
 
 
 def fetch_one(repo, number, base="main"):
-    page = json.loads(pr_labels.gh("api", "graphql", "-f", f"query={EXPLAIN_QUERY}",
-                                   "-f", f"url=https://github.com/{repo}/pull/{number}"))
-    if page.get("errors"):
-        raise ValueError(str(page["errors"])[:300])
-    node = page["data"]["resource"]
-    if node and node["state"] == "OPEN" and node["baseRefName"] == base:
-        return pull(node)
-    return None
+    for _ in range(HEAD_ATTEMPTS):
+        page = json.loads(pr_labels.gh("api", "graphql", "-f", f"query={EXPLAIN_QUERY}",
+                                       "-f", f"url=https://github.com/{repo}/pull/{number}"))
+        if page.get("errors"):
+            raise ValueError(str(page["errors"])[:300])
+        node = page["data"]["resource"]
+        if not node or node["state"] != "OPEN" or node["baseRefName"] != base:
+            return None
+        pr = pull(node)
+        if not pr["head_changed"]:
+            break
+    return pr
 
 
 def missing_user(error):
@@ -285,16 +298,12 @@ def fetch_author(repo, login, base="main"):
         if after:
             args += ["-f", f"after={after}"]
         try:
-            page = json.loads(pr_labels.gh(*args))
+            connection, entries = fetch_pull_page(args, "user", repo)
         except subprocess.CalledProcessError as error:
             if missing_user(error):
                 return fetch(repo) if base == "main" else fetch(repo, base)
             raise
-        if page.get("errors"):
-            raise ValueError(str(page["errors"])[:300])
-        connection = page["data"]["user"]["pullRequests"]
-        prs += [pull(node) for node in listed(connection)
-                if node["repository"]["nameWithOwner"].casefold() == repo.casefold()]
+        prs.extend(entries)
         if not connection["pageInfo"]["hasNextPage"]:
             return unique_pulls(prs)
         after = pagination_cursor(connection, seen, "author pull request")
@@ -315,13 +324,13 @@ def closed_with_label(repo, base="main"):
         connection = page["data"]["repository"]["pullRequests"]
         closed += [node["number"] for node in listed(connection)]
         if not connection["pageInfo"]["hasNextPage"]:
-            return closed
+            return list(dict.fromkeys(closed))
         after = pagination_cursor(connection, seen, "closed pull request")
 
 
 def apply(repo, prs, queue, dry_run, closed=()):
     chosen = {pr["number"] for pr in queue}
-    changes = [(number, "--remove-label") for number in closed]
+    changes = [(number, "--remove-label") for number in dict.fromkeys(closed)]
     for pr in prs:
         if pr["number"] in chosen and QUEUE_LABEL not in pr["labels"]:
             changes.append((pr["number"], "--add-label"))
@@ -366,6 +375,11 @@ def main(argv=None):
         parser.error((error.stderr or str(error)).strip())
     except (ValueError, KeyError, TypeError, RecursionError) as error:
         parser.error(f"cannot read pull requests: {error}")
+    open_numbers = {pr["number"] for pr in prs}
+    inconsistent = sorted(open_numbers & set(closed))
+    if inconsistent:
+        numbers = ", ".join(f"#{number}" for number in inconsistent)
+        parser.error(f"open and closed pull request snapshots disagree for {numbers}; retry the queue update")
     if args.author is not None:
         mine = sorted((pr for pr in prs if pr["author"].casefold() == args.author.casefold()), key=lambda pr: pr["number"])
         for pr in mine:

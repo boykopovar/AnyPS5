@@ -89,16 +89,12 @@ bool IsTemporaryMountPoint(const AppContentMountPoint& mountPoint) {
     return std::strncmp(mountPoint.data, TEMPORARY_MOUNT_POINT, sizeof(mountPoint.data)) == 0;
 }
 
-std::atomic<std::uint64_t> download0QuotaMiB{0};
-std::once_flag download0QuotaOnce;
 std::atomic<std::uint64_t> download1QuotaBytes{0};
 std::atomic<std::uint64_t> download2QuotaBytes{0};
 
 std::atomic<std::uint64_t>& Download0QuotaMiB() {
-    std::call_once(download0QuotaOnce, [] {
-        download0QuotaMiB.store(GetAppDownloadDataSizeMiB_nid_postfix());
-    });
-    return download0QuotaMiB;
+    static std::atomic<std::uint64_t> quota{GetAppDownloadDataSizeMiB_nid_postfix()};
+    return quota;
 }
 
 int UpdateDownloadQuota(const char* mountPoint, std::atomic<std::uint64_t>& quota, std::uint64_t requested, bool expand) {
@@ -165,9 +161,79 @@ std::vector<AddonEntry>& AddonEntries() {
     return entries;
 }
 
+static const AddonEntry* FindAddon(const char* label) {
+    for (const auto& addon : AddonEntries()) {
+        if (std::strncmp(addon.info.entitlement_label.data, label, sizeof(addon.info.entitlement_label.data)) == 0) return &addon;
+    }
+    return nullptr;
+}
+
+static std::optional<std::string> CopyEntitlementId(const char* entitlementId) {
+    std::string copy;
+    const int savedErrno = errno;
+    const int status = CopyGuestString_nid_no_patch(entitlementId, sizeof(NpUnifiedEntitlementLabel::data), copy);
+    errno = savedErrno;
+    if (status == EFAULT) return std::nullopt;
+    return copy;
+}
+
+static int MountAddon(const char* label, AppContentMountPoint* mount_point) {
+    std::lock_guard lock(addcontMutex);
+    auto& addons = AddonEntries();
+    for (auto& addon : addons) {
+        if (std::strncmp(addon.info.entitlement_label.data, label, sizeof(addon.info.entitlement_label.data)) == 0) {
+            if (!addon.has_host_path) return SCE_APP_CONTENT_ERROR_NOT_FOUND;
+            if (std::any_of(addons.begin(), addons.end(), [&](const AddonEntry& other) {
+                    return other.mounted && other.alias_identity == addon.alias_identity;
+                })) return SCE_APP_CONTENT_ERROR_BUSY;
+            AppContentMountPoint output{};
+            std::memcpy(output.data, addon.mount_point.data(), addon.mount_point.size());
+            const bool copied = GuestCopyOut_nid_no_patch(mount_point, &output, sizeof(output));
+            if (!copied) return SCE_APP_CONTENT_ERROR_PARAMETER;
+            addon.mounted = true;
+            AddPathAlias_nid_no_patch(addon.mount_point.c_str(), addon.host_path.string().c_str());
+            return 0;
+        }
+    }
+    return SCE_APP_CONTENT_ERROR_NOT_FOUND;
+}
+
 static void ClearDirectory(const std::filesystem::path& directory) {
     for (const auto& entry : std::filesystem::directory_iterator(directory)) RemoveTree(entry.path());
     RecordWrittenPath_nid_no_patch(directory);
+}
+
+static void RejectHostFailure(const std::filesystem::path& path, const std::error_code& error) {
+    bool vanished = !error || error == std::errc::no_such_file_or_directory || error == std::errc::not_a_directory ||
+        error == std::errc::is_a_directory || error == std::errc::not_supported;
+#ifdef _WIN32
+    vanished = vanished || error == std::errc::permission_denied || error == std::errc::invalid_argument;
+#endif
+    if (!vanished) throw std::filesystem::filesystem_error("AppContent: cannot measure the download data", path, error);
+}
+
+static std::uint64_t UsedKb(const std::filesystem::path& root) {
+    std::uint64_t used = 0;
+    std::vector<std::filesystem::path> pending{root};
+    while (!pending.empty()) {
+        const auto directory = std::move(pending.back());
+        pending.pop_back();
+        std::error_code error;
+        for (std::filesystem::directory_iterator entry(directory, error), end; !error && entry != end; entry.increment(error)) {
+            std::error_code entryError;
+            const auto status = entry->symlink_status(entryError);
+            if (std::filesystem::is_directory(status)) {
+                pending.push_back(entry->path());
+                continue;
+            }
+            std::uintmax_t size = 0;
+            if (!entryError && entry->is_regular_file(entryError)) size = entry->file_size(entryError);
+            if (entryError) RejectHostFailure(entry->path(), entryError);
+            else used += (size + 1023u) / 1024u;
+        }
+        RejectHostFailure(directory, error);
+    }
+    return used;
 }
 
 extern "C" {
@@ -215,7 +281,13 @@ int APS5_VABI sceAppContentGetPlayableStatus(uint32_t serviceLabel, const NpUnif
     if (!playableStatus) return SCE_APP_CONTENT_ERROR_PARAMETER;
     const auto label = CopyEntitlementLabel(entitlementLabel);
     if (!label || !validEntitlementLabel(*label, 0x03500000)) return SCE_APP_CONTENT_ERROR_PARAMETER;
-    return SCE_APP_CONTENT_ERROR_NOT_FOUND;
+    std::lock_guard lock(addcontMutex);
+    if (!FindAddon(label->data)) return SCE_APP_CONTENT_ERROR_NOT_FOUND;
+    const std::uint32_t playable = 1;
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(playableStatus, &playable, sizeof(playable));
+    errno = savedErrno;
+    return copied ? 0 : SCE_APP_CONTENT_ERROR_PARAMETER;
 }
 
 
@@ -225,24 +297,7 @@ int APS5_VABI sceAppContentAddcontMount(uint32_t service_label, const NpUnifiedE
     if (!mount_point) return SCE_APP_CONTENT_ERROR_PARAMETER;
     const auto label = CopyEntitlementLabel(entitlement_label);
     if (!label || !validEntitlementLabel(*label, 0x01500000)) return SCE_APP_CONTENT_ERROR_PARAMETER;
-    std::lock_guard lock(addcontMutex);
-    auto& addons = AddonEntries();
-    for (auto& addon : addons) {
-        if (std::strncmp(addon.info.entitlement_label.data, label->data, sizeof(label->data)) == 0) {
-            if (!addon.has_host_path) return SCE_APP_CONTENT_ERROR_NOT_FOUND;
-            if (std::any_of(addons.begin(), addons.end(), [&](const AddonEntry& other) {
-                    return other.mounted && other.alias_identity == addon.alias_identity;
-                })) return SCE_APP_CONTENT_ERROR_BUSY;
-            AppContentMountPoint output{};
-            std::memcpy(output.data, addon.mount_point.data(), addon.mount_point.size());
-            const bool copied = GuestCopyOut_nid_no_patch(mount_point, &output, sizeof(output));
-            if (!copied) return SCE_APP_CONTENT_ERROR_PARAMETER;
-            addon.mounted = true;
-            AddPathAlias_nid_no_patch(addon.mount_point.c_str(), addon.host_path.string().c_str());
-            return 0;
-        }
-    }
-    return SCE_APP_CONTENT_ERROR_NOT_FOUND;
+    return MountAddon(label->data, mount_point);
 }
 
 int APS5_VABI sceAppContentAddcontUnmount(const AppContentMountPoint* mount_point) {
@@ -285,13 +340,20 @@ int APS5_VABI sceAppContentGetAddcontInfoList(uint32_t serviceLabel, AppContentA
     const auto& entries = AddonEntries();
     std::uint32_t hits = static_cast<std::uint32_t>(entries.size());
     const int savedErrno = errno;
+    if (!GuestWritable_nid_no_patch(hitNum, sizeof(hits))) {
+        return SCE_APP_CONTENT_ERROR_PARAMETER;
+    }
     if (list && listNum > 0) {
         const auto count = std::min<std::size_t>(listNum, entries.size());
         if (count > 0) {
+            const std::size_t listBytes = count * sizeof(AppContentAddcontInfo);
+            if (!GuestWritable_nid_no_patch(list, listBytes)) {
+                return SCE_APP_CONTENT_ERROR_PARAMETER;
+            }
             std::vector<AppContentAddcontInfo> infos;
             infos.reserve(count);
             for (std::size_t i = 0; i < count; ++i) infos.push_back(entries[i].info);
-            if (!GuestCopyOut_nid_no_patch(list, infos.data(), infos.size() * sizeof(AppContentAddcontInfo))) {
+            if (!GuestCopyOut_nid_no_patch(list, infos.data(), listBytes)) {
                 errno = savedErrno;
                 return SCE_APP_CONTENT_ERROR_PARAMETER;
             }
@@ -311,9 +373,17 @@ int APS5_VABI sceAppContentAppParamGetInt(uint32_t param_id, int32_t* value) {
     case APPPARAM_ID_SKU_FLAG:
         result = SKU_FLAG_FULL;
         break;
-    case 1: case 2: case 3: case 4:
-        result = GetAppUserDefinedParam_nid_postfix(param_id - 1);
+    case 1: case 2: case 3: case 4: {
+        const int savedErrno = errno;
+        try {
+            result = GetAppUserDefinedParam_nid_postfix(param_id - 1);
+        } catch (const AppMetadataNotFound&) {
+            errno = savedErrno;
+            return SCE_APP_CONTENT_ERROR_NOT_FOUND;
+        }
+        errno = savedErrno;
         break;
+    }
     default:
         return SCE_APP_CONTENT_ERROR_PARAMETER;
     }
@@ -360,10 +430,7 @@ int APS5_VABI sceAppContentDownloadDataGetAvailableSpaceKb(const AppContentMount
     }
     const auto directory = ResolvePath_nid_no_patch(mount->data);
     if (std::filesystem::create_directories(directory)) RecordWrittenPath_nid_no_patch(directory);
-    std::uint64_t usedKb = 0;
-    for (const auto& entry : std::filesystem::recursive_directory_iterator(directory)) {
-        if (entry.is_regular_file()) usedKb += (entry.file_size() + 1023u) / 1024u;
-    }
+    const std::uint64_t usedKb = UsedKb(directory);
     const std::uint64_t hostKb = std::filesystem::space(directory).available / 1024u;
     const auto result = static_cast<size_t>(std::min(quotaKb - std::min(quotaKb, usedKb), hostKb));
     return writeOut(result) ? 0 : SCE_APP_CONTENT_ERROR_PARAMETER;
@@ -492,7 +559,13 @@ int APS5_VABI sceAppContentGetAddcontDownloadProgress(uint32_t service_label, co
     if (!progress) return SCE_APP_CONTENT_ERROR_PARAMETER;
     const auto label = CopyEntitlementLabel(entitlement_label);
     if (!label || !validEntitlementLabel(*label, 0x03500000)) return SCE_APP_CONTENT_ERROR_PARAMETER;
-    return SCE_APP_CONTENT_ERROR_NOT_FOUND;
+    std::lock_guard lock(addcontMutex);
+    if (!FindAddon(label->data)) return SCE_APP_CONTENT_ERROR_NOT_FOUND;
+    const std::uint64_t complete[2]{1, 1};
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(progress, complete, sizeof(complete));
+    errno = savedErrno;
+    return copied ? 0 : SCE_APP_CONTENT_ERROR_PARAMETER;
 }
 int APS5_VABI sceAppContentAddcontEnqueueDownloadByEntitlemetId(const char* entitlementId) {
     if (!initialized.load()) return SCE_APP_CONTENT_ERROR_NOT_INITIALIZED;
@@ -512,7 +585,9 @@ int APS5_VABI sceAppContentAddcontEnqueueDownloadSp(uint32_t serviceLabel, const
 int APS5_VABI sceAppContentAddcontMountByEntitlemetId(const char* entitlementId, AppContentMountPoint* mountPoint) {
     if (!initialized.load()) return SCE_APP_CONTENT_ERROR_NOT_INITIALIZED;
     if (!entitlementId || !mountPoint) return SCE_APP_CONTENT_ERROR_PARAMETER;
-    return SCE_APP_CONTENT_ERROR_NOT_FOUND;
+    const auto id = CopyEntitlementId(entitlementId);
+    if (!id) return SCE_APP_CONTENT_ERROR_PARAMETER;
+    return MountAddon(id->c_str(), mountPoint);
 }
 
 int APS5_VABI sceAppContentAddcontShrink(uint32_t serviceLabel, const NpUnifiedEntitlementLabel* entitlementLabel) {
@@ -587,7 +662,15 @@ int APS5_VABI sceAppContentUnknown_SWVxsi_ZBlw(const void* mdid, bool* matches) 
 int APS5_VABI sceAppContentGetAddcontInfoByEntitlementId(const char* entitlementId, AppContentAddcontInfo* info) {
     if (!initialized.load()) return SCE_APP_CONTENT_ERROR_NOT_INITIALIZED;
     if (!entitlementId || !info) return SCE_APP_CONTENT_ERROR_PARAMETER;
-    return SCE_APP_CONTENT_ERROR_DRM_NO_ENTITLEMENT;
+    const auto id = CopyEntitlementId(entitlementId);
+    if (!id) return SCE_APP_CONTENT_ERROR_PARAMETER;
+    std::lock_guard lock(addcontMutex);
+    const auto* addon = FindAddon(id->c_str());
+    if (!addon) return SCE_APP_CONTENT_ERROR_DRM_NO_ENTITLEMENT;
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(info, &addon->info, sizeof(addon->info));
+    errno = savedErrno;
+    return copied ? 0 : SCE_APP_CONTENT_ERROR_PARAMETER;
 }
 
 int APS5_VABI sceAppContentGetAddcontInfoListByIroTag(uint32_t iroTag, AppContentAddcontInfo* list, uint32_t listNum, uint32_t* hitNum) {

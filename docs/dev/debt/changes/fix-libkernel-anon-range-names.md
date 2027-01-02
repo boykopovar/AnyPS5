@@ -1,0 +1,5 @@
+# libkernel
+
+## add Functional
+
+- [Names of unnamed mappings](../../../core/libs/prx/libkernel/DirectMemory/Export.cpp) (libkernel) - `sceKernelVirtualQuery` reports memory from `sceKernelMapDirectMemory` and `sceKernelMapFlexibleMemory`, and from `sceKernelMapNamedDirectMemory`, `sceKernelMapNamedFlexibleMemory` and `sceKernelMapNamedSystemFlexibleMemory` when they refuse the name, as `anon:` and the call's return address in 12 hex digits, and as `anon` alone after `sceKernelClearVirtualRangeName`. Measured on a PS5 payload (11.60), not a title process. It also reported the first form for `mmap` (private, anonymous) and `sceKernelReserveVirtualRange`, now named here; `mmap` names only private anonymous mappings, leaving shared anonymous and file-backed ranges unnamed (unmeasured); `sceKernelMmap` shares that path (unmeasured separately). No name: `sceKernelMapDirectMemory2`, batch maps and the memory pool (which keeps a committed range's name), unmeasured. It reports `(NoName)` for some ranges, which stay empty.

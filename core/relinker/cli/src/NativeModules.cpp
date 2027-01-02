@@ -1,5 +1,6 @@
 #include <NativeModules.hpp>
 #include <relinker/parsing/Self/SelfReader.hpp>
+#include <io/BufferUtils.hpp>
 #include <io/FileReader.hpp>
 #include <io/NativePath.hpp>
 #include <io/FileIdentity.hpp>
@@ -15,6 +16,7 @@
 #include <string_view>
 #include <system_error>
 #include <tuple>
+#include <vector>
 
 namespace Cli {
 
@@ -65,6 +67,13 @@ std::string_view ModuleStem(const std::string_view name) {
     return name.substr(0, name.size() - Domain::ModuleSuffix(name).size());
 }
 
+std::optional<std::uint16_t> NonModuleType(const std::filesystem::path& path, const std::vector<std::uint8_t>& bytes) {
+    if (bytes.size() < 18 || !Domain::ModuleSuffix(FoldedName(Io::Utf8Path(path.filename()), true)).empty()) return std::nullopt;
+    const auto type = Io::ReadU16(bytes, 16);
+    if (type == Elfpatcher::ET_DYN || type == 0xfe18) return std::nullopt;
+    return type;
+}
+
 }
 
 bool SameDirectory(const std::filesystem::path& first, const std::filesystem::path& second) {
@@ -99,7 +108,7 @@ NativeModules ReadModules(const std::filesystem::path& inputPath, const std::fil
         auto directory = Io::NormalizePath(root / relative);
         if (!directory.has_filename()) directory = directory.parent_path();
         if (!std::filesystem::is_directory(directory)) throw Domain::RelinkerException("Guest module path is not a directory: " + Io::Utf8Path(directory));
-        const auto actualRelative = Io::CanonicalPath(directory).lexically_relative(canonicalRoot);
+        const auto actualRelative = Io::LexicallyRelative(Io::CanonicalPath(directory), canonicalRoot);
         if (actualRelative.empty() || *actualRelative.begin() == "..")
             throw Domain::RelinkerException("--module-dir must be a directory inside the guest module parent directory: " + name);
         const auto duplicate = std::find_if(directories.begin(), directories.end(), [&](const auto& existing) { return SameDirectory(existing, directory); });
@@ -112,9 +121,12 @@ NativeModules ReadModules(const std::filesystem::path& inputPath, const std::fil
         runtimeDirectories.push_back(directory);
     }
     std::vector<std::pair<std::filesystem::path, bool>> paths;
+    std::map<std::filesystem::path, std::filesystem::path> replacements;
+    std::vector<std::filesystem::path> consumed;
     std::set<std::string> unmatchedExclusions = excludedModules;
     for (const auto& directory : directories) {
         if (!std::filesystem::is_directory(directory)) throw Domain::RelinkerException("Guest module path is not a directory: " + Io::Utf8Path(directory));
+        std::vector<std::filesystem::path> candidates;
         for (const auto& entry : std::filesystem::directory_iterator(directory)) {
             const auto filename = Io::Utf8Path(entry.path().filename());
             if (filename.ends_with(GuestModuleSuffix) || !entry.is_regular_file()) continue;
@@ -128,8 +140,37 @@ NativeModules ReadModules(const std::filesystem::path& inputPath, const std::fil
                 std::cout << "Skipping unreadable file: " << entry.path().lexically_relative(root).generic_string() << '\n';
                 continue;
             }
-            if (header->Elf || header->Self) paths.emplace_back(entry.path(), header->Self);
+            if (header->Elf) {
+                candidates.push_back(entry.path());
+                continue;
+            }
+            if (!header->Self) continue;
+            const auto backup = entry.path().parent_path() / (filename + ".esbak");
+            std::optional<CandidateHeader> backupHeader;
+            std::error_code backupError;
+            if (std::filesystem::is_regular_file(backup, backupError)) {
+                auto backupName = backup.filename();
+                for (const auto& sibling : std::filesystem::directory_iterator(directory)) {
+                    std::error_code siblingError;
+                    if (sibling.is_regular_file(siblingError) && !siblingError && Io::SameFile(sibling.path(), backup)) {
+                        backupName = sibling.path().filename();
+                        break;
+                    }
+                }
+                if (!excludedModules.contains(Io::Utf8Path(backupName))) backupHeader = TryReadCandidateHeader(backup);
+            }
+            if (backupHeader && backupHeader->Elf && !Io::SameFile(backup, inputPath)) {
+                paths.emplace_back(entry.path(), false);
+                replacements.emplace(entry.path(), backup);
+                consumed.push_back(backup);
+                std::cout << "Using " << backup.lexically_relative(root).generic_string() << " for SELF container "
+                          << entry.path().lexically_relative(root).generic_string() << "\n";
+            } else {
+                paths.emplace_back(entry.path(), true);
+            }
         }
+        for (const auto& candidate : candidates)
+            if (std::none_of(consumed.begin(), consumed.end(), [&](const auto& backup) { return Io::SameFile(backup, candidate); })) paths.emplace_back(candidate, false);
     }
     if (!unmatchedExclusions.empty()) throw Domain::RelinkerException("Excluded guest module file not found: " + *unmatchedExclusions.begin());
     std::sort(paths.begin(), paths.end());
@@ -137,9 +178,19 @@ NativeModules ReadModules(const std::filesystem::path& inputPath, const std::fil
     result.Root = root;
     result.Directories = std::move(directories);
     result.RuntimeDirectories = std::move(runtimeDirectories);
+    const auto addModule = [&](const std::filesystem::path& path, std::vector<std::uint8_t> bytes) {
+        if (const auto type = NonModuleType(path, bytes)) {
+            std::cout << "Skipping file that is not a module: " << path.lexically_relative(root).generic_string()
+                      << " (ELF type 0x" << std::hex << *type << std::dec << ")\n";
+            return;
+        }
+        result.Modules.push_back({path, std::move(bytes)});
+    };
     for (const auto& [path, self] : paths) {
         if (!self) {
-            result.Modules.push_back({path, Io::FileReader().Read(Io::Utf8Path(path))});
+            const auto replacement = replacements.find(path);
+            const auto source = replacement == replacements.end() ? path : replacement->second;
+            addModule(path, Io::FileReader().Read(Io::Utf8Path(source)));
             continue;
         }
         constexpr std::size_t limit = 512u << 20;
@@ -147,7 +198,7 @@ NativeModules ReadModules(const std::filesystem::path& inputPath, const std::fil
         try {
             const auto bytes = Io::FileReader().ReadLimited(Io::Utf8Path(path), limit);
             loaded = true;
-            result.Modules.push_back({path, SelfReader::Unwrap(bytes)});
+            addModule(path, SelfReader::Unwrap(bytes));
         } catch (const Domain::RelinkerException& error) {
             if (!loaded) result.UnavailableModules.push_back(Io::Utf8Path(path.filename()));
             std::cout << "Skipping SELF container: " << path.lexically_relative(root).generic_string()

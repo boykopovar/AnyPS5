@@ -10,19 +10,30 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdlib>
 #include <cstdint>
+#include <filesystem>
 #include <initializer_list>
 #include <iostream>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <vector>
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <spawn.h>
+#include <sys/wait.h>
+
+extern char** environ;
+#endif
 
 namespace {
 
@@ -168,11 +179,83 @@ void WaitDone(const Slot& slot, const char* what) {
     }
 }
 
+void SetEnvironment(const char* name, const std::string& value) {
+#ifdef _WIN32
+    _putenv_s(name, value.c_str());
+#else
+    setenv(name, value.c_str(), 1);
+#endif
+}
+
+struct OwnCacheRoot {
+    std::filesystem::path root;
+    OwnCacheRoot() : root(std::filesystem::temp_directory_path() / ("aps5-prebuild-cache-" + std::to_string(std::random_device{}()))) {
+        Require(std::filesystem::create_directory(root), "the prebuild fixture cache directory already exists");
+#ifdef _WIN32
+        _wputenv_s(L"ANYPS5_SHADER_CACHE_DIR", root.wstring().c_str());
+#else
+        SetEnvironment("ANYPS5_SHADER_CACHE_DIR", root.string());
+#endif
+    }
+    ~OwnCacheRoot() {
+        std::error_code error;
+        std::filesystem::remove_all(root, error);
+    }
+};
+
+bool RunPrebuildFixture(const std::filesystem::path& self) {
+#ifdef _WIN32
+    const auto executable = self.wstring();
+    const auto argument = L"\"" + executable + L"\"";
+    const wchar_t* arguments[]{argument.c_str(), nullptr};
+    return _wspawnv(_P_WAIT, executable.c_str(), arguments) == 0;
+#else
+    auto executable = self.string();
+    char* arguments[]{executable.data(), nullptr};
+    pid_t child = 0;
+    Require(posix_spawnp(&child, executable.c_str(), nullptr, nullptr, arguments, environ) == 0, "could not start the prebuild fixture");
+    int status = 0;
+    pid_t waited = 0;
+    do {
+        waited = waitpid(child, &status, 0);
+    } while (waited == -1 && errno == EINTR);
+    Require(waited == child, "could not wait for the prebuild fixture");
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+#endif
+}
+
+int WarmedRootTests(const char* self) {
+    SetEnvironment("ANYPS5_NO_SHADER_CACHE", "1");
+    {
+        const auto device = OpenVulkanTestDevice();
+        if (!device) return VulkanTestSkipped;
+    }
+    const OwnCacheRoot shared;
+    SetEnvironment("ANYPS5_NO_SHADER_CACHE", "0");
+    SetEnvironment("APS5_NO_PIPELINE_JOURNAL", "0");
+    SetEnvironment("APS5_PIPELINE_JOURNAL_WAIT", "1");
+    for (int run = 0; run < 2; ++run) {
+        Require(RunPrebuildFixture(self), "the prebuild fixture failed on a cache root an earlier run of it used");
+        Require(std::filesystem::is_empty(shared.root), "the prebuild fixture wrote into its inherited cache root");
+    }
+    std::cout << "graphics queue pipeline prebuild test passed (twice on one shared cache root)\n";
+    return 0;
+}
+
 }
 
 int main(int argc, char** argv) {
     using AgcDriver::VulkanDevice;
+    if (argc == 2 && std::string_view(argv[1]) == "warmed-root") {
+        try {
+            return WarmedRootTests(argv[0]);
+        } catch (const std::exception& error) {
+            std::cerr << error.what() << '\n';
+            return 1;
+        }
+    }
     try {
+        const OwnCacheRoot cacheRoot;
         auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         device.reset();
@@ -253,8 +336,12 @@ int main(int argc, char** argv) {
         }
         const auto start = std::chrono::steady_clock::now();
         const auto limit = prebuild ? std::chrono::seconds(60) : std::chrono::seconds(2);
-        while (VulkanDevice::ComputePipelineCounts().created < before.created + 1 && std::chrono::steady_clock::now() - start < limit) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        const auto waiting = VulkanDevice::ComputePipelineCounts();
+        const auto builtAhead = [&](const VulkanDevice::ComputePipelineCreation& counts, const VulkanDevice::ComputePipelineCreation& from) { return counts.created >= from.created + 1 && (!prebuild || counts.ahead > from.ahead); };
+        auto waiting = VulkanDevice::ComputePipelineCounts();
+        while (!builtAhead(waiting, before) && std::chrono::steady_clock::now() - start < limit) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            waiting = VulkanDevice::ComputePipelineCounts();
+        }
         Require(Slots[1].done == 0, "the dispatch behind the wait ran before the wait passed");
         if (prebuild) {
             Require(waiting.created == before.created + 1, "queue 0 did not build the pipeline of the dispatch behind a wait while the worker waited: " + std::to_string(waiting.created - before.created) + " pipelines created");
@@ -294,8 +381,11 @@ int main(int argc, char** argv) {
             Require(sceAgcDriverSubmitDcb(&againPacket) == 0, "the second graphics queue submit failed");
             WaitDone(Slots[0], "the dispatch before the second wait did not finish");
             const auto secondStart = std::chrono::steady_clock::now();
-            while (VulkanDevice::ComputePipelineCounts().created < second.created + 1 && std::chrono::steady_clock::now() - secondStart < limit) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            const auto held = VulkanDevice::ComputePipelineCounts();
+            auto held = VulkanDevice::ComputePipelineCounts();
+            while (!builtAhead(held, second) && std::chrono::steady_clock::now() - secondStart < limit) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                held = VulkanDevice::ComputePipelineCounts();
+            }
             Require(Slots[1].done == 0, "the dispatch behind the second wait ran before the wait passed");
             if (prebuild) {
                 Require(held.created == second.created + 1 && held.ahead > second.ahead, "queue 0 did not build ahead the pipeline of another program at an address it had walked before: " + std::to_string(held.created - second.created) + " pipelines created");

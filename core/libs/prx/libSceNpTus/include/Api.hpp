@@ -4,6 +4,8 @@
 
 extern "C" {
 
+int NpTusModuleStart_nid_no_patch(void);
+int NpTusModuleStop_nid_no_patch(void);
 int APS5_VABI sceNpTusCreateNpTitleCtxA(std::uint32_t serviceLabel, int userId);
 int APS5_VABI sceNpTusCreateRequest(int titleCtxId);
 int APS5_VABI sceNpTusDeleteNpTitleCtx(int titleCtxId);

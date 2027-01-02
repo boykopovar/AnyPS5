@@ -105,7 +105,7 @@ int main() {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         if (device->StorageBufferRangeLimit() < ViewBytes) {
-            std::puts("the device binds storage buffers of less than 2 GiB, skipping the large buffer view tests");
+            std::puts("skipped, the device lacks support for a 2 GiB storage buffer range");
             return VulkanTestSkipped;
         }
         const GuestBlock guest;

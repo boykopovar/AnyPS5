@@ -41,6 +41,32 @@ struct TimegmCase {
     int normalizedMday, normalizedMon, normalizedYear, wday, yday;
 };
 
+template<typename TCall>
+static void CheckWrittenSize(const char* name, TCall call) {
+    constexpr int fields[] = {40, 46, 1, 9, 8, 101, 0, 251, 0};
+    alignas(GuestTm) unsigned char buffer[64];
+    std::memset(buffer, 0xAA, sizeof(buffer));
+    std::memcpy(buffer, fields, sizeof(fields));
+    call(reinterpret_cast<GuestTm*>(buffer));
+    for (std::size_t index = sizeof(fields); index < sizeof(buffer); ++index) {
+        if (buffer[index] == 0xAA) continue;
+        std::fprintf(stderr, "%s wrote byte %zu of a 36-byte struct tm\n", name, index);
+        std::abort();
+    }
+}
+
+static void CheckWrittenSizes() {
+    static constexpr std::int64_t timer = 1000000000;
+    CheckWrittenSize("localtime_s", [](GuestTm* time) { Require(localtime_s_nid_postfix(&timer, time) == time, "localtime_s failed"); });
+    CheckWrittenSize("gmtime_s", [](GuestTm* time) { Require(gmtime_s_nid_postfix(&timer, time) == time, "gmtime_s failed"); });
+    CheckWrittenSize("localtime_r", [](GuestTm* time) { Require(localtime_r_nid_postfix(&timer, time) == time, "localtime_r failed"); });
+    CheckWrittenSize("gmtime_r", [](GuestTm* time) { Require(gmtime_r_nid_postfix(&timer, time) == time, "gmtime_r failed"); });
+    CheckWrittenSize("mktime", [](GuestTm* time) { Require(mktime_nid_postfix(time) == timer - 7200, "mktime failed"); });
+    CheckWrittenSize("timelocal", [](GuestTm* time) { Require(timelocal_nid_postfix(time) == timer - 7200, "timelocal failed"); });
+    CheckWrittenSize("timegm", [](GuestTm* time) { Require(timegm_nid_postfix(time) == timer, "timegm failed"); });
+    CheckWrittenSize("strptime", [](GuestTm* time) { Require(strptime_nid_postfix("2001-09-09", "%Y-%m-%d", time) != nullptr, "strptime failed"); });
+}
+
 static void CheckTimegm(const TimegmCase& test) {
     GuestTm time{};
     time.tm_sec = test.sec;
@@ -52,13 +78,12 @@ static void CheckTimegm(const TimegmCase& test) {
     time.tm_wday = 9;
     time.tm_yday = 999;
     time.tm_isdst = 5;
-    time.tm_gmtoff = 77;
     if (timegm_nid_postfix(&time) != test.expected) {
         std::fprintf(stderr, "timegm(%d-%d-%d) returned the wrong time\n", test.year, test.mon, test.mday);
         std::abort();
     }
     Require(time.tm_mday == test.normalizedMday && time.tm_mon == test.normalizedMon && time.tm_year == test.normalizedYear
-        && time.tm_wday == test.wday && time.tm_yday == test.yday && time.tm_isdst == 0 && time.tm_gmtoff == 0,
+        && time.tm_wday == test.wday && time.tm_yday == test.yday && time.tm_isdst == 0,
         "timegm did not normalize the calendar fields");
 }
 
@@ -72,7 +97,7 @@ static void CheckReentrantConversions() {
         expected.tm_isdst = 0;
         Require(gmtime_r_nid_postfix(&timer, &actual) == &actual && Equal(actual, expected), "gmtime_r differs from gmtime_s");
         Require(localtime_s_nid_postfix(&timer, &expected) == &expected, "localtime_s rejected a representable time");
-        Require(localtime_r_nid_postfix(&timer, &actual) == &actual && Equal(actual, expected) && actual.tm_gmtoff == 7200,
+        Require(localtime_r_nid_postfix(&timer, &actual) == &actual && Equal(actual, expected) && timegm_nid_postfix(&actual) == timer + 7200,
             "localtime_r differs from localtime_s");
     }
     const std::int64_t epoch = 0;
@@ -362,6 +387,7 @@ int main() {
     tzset_nid_postfix();
 
     CheckGuardedGuestPointers();
+    CheckWrittenSizes();
     CheckReentrantConversions();
     CheckTimegmCases();
     CheckCtimeR();

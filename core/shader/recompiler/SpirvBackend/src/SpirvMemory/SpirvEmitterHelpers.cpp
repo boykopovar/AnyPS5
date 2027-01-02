@@ -3,12 +3,15 @@
 #include "PipelineSpecialization.hpp"
 #include "StencilReplay.hpp"
 #include "SpirvBackend/SpirvEmitterHelpers.hpp"
+#include "SpirvBackend/SpirvMemory/SpirvBufferAccess.hpp"
 #include "SpirvBackend/SpirvMemory/SpirvTypes.hpp"
 #include "SpirvBackend/SpirvMemory/SpirvConstants.hpp"
 #include "SpirvBackend/SpirvMemory/SpirvDescriptors.hpp"
 #include "SpirvBackend/SpirvMemory/SpirvInputOutput.hpp"
 #include <spirv/unified1/spirv.hpp>
 #include <algorithm>
+#include <array>
+#include <tuple>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -55,11 +58,10 @@ const ShaderWorkgroupInputInfo* ShaderWorkgroupInput(const SpirvEmitterState& st
     }
 }
 
-std::array<std::uint32_t, 3> WorkgroupLocalSize(const ShaderWorkgroupInputInfo& workgroup, bool computeDerivatives, bool spannedWave, std::uint32_t laneCount, std::uint32_t splitWaves) {
-    const std::uint32_t derivativeDefault = computeDerivatives ? 2u : 1u;
+std::array<std::uint32_t, 3> WorkgroupLocalSize(const ShaderWorkgroupInputInfo& workgroup, bool, bool spannedWave, std::uint32_t laneCount, std::uint32_t splitWaves) {
     std::array<std::uint32_t, 3> size {
-        workgroup.threadsNum[0] != 0u ? workgroup.threadsNum[0] : derivativeDefault,
-        workgroup.threadsNum[1] != 0u ? workgroup.threadsNum[1] : derivativeDefault,
+        workgroup.threadsNum[0] != 0u ? workgroup.threadsNum[0] : 1u,
+        workgroup.threadsNum[1] != 0u ? workgroup.threadsNum[1] : 1u,
         workgroup.threadsNum[2] != 0u ? workgroup.threadsNum[2] : 1u};
     if (spannedWave) {
         size = splitWaves > 1u ? std::array<std::uint32_t, 3>{64u, 1u, 1u} : std::array<std::uint32_t, 3>{size[0] * size[1] * size[2], 1u, 1u};
@@ -87,6 +89,14 @@ bool OrderedLdsLanesActive(std::uint32_t waveSize, std::uint32_t hostSubgroupSiz
 
 bool OrderedLdsLanesActive(const SpirvEmitterState& state) {
     return OrderedLdsLanesActive(state.program.WaveSize(), state.hostSubgroupSize, state.laneCount);
+}
+
+bool OrderedWriteExchangeActive(const SpirvEmitterState& state) {
+    if (state.program.Resources().stage != IrShaderStage::Compute || state.waveLdsScope != spv::ScopeSubgroup) return false;
+    if (state.hostSubgroupSize == 0u) return false;
+    if (!state.waveLdsMemoryBarriers && state.program.WaveSize() >= state.hostSubgroupSize) return false;
+    const std::uint32_t hostPerWave = std::max(1u, state.program.WaveSize() / state.laneCount);
+    return state.hostSubgroupSize >= hostPerWave && state.hostSubgroupSize % hostPerWave == 0u;
 }
 
 std::uint32_t OrderedLdsScratchDwords(const ShaderWorkgroupInputInfo& workgroup, std::uint32_t waveSize, std::uint32_t hostSubgroupSize, std::uint32_t laneCount, bool computeDerivatives, bool spannedWave, bool hasOrderedExchange, IrShaderStage stage) {
@@ -203,10 +213,6 @@ void EmitBaseHeader(SpirvModule& module, const IrProgram& program, bool deviceAd
         module.EmitCapability(spv::CapabilityPhysicalStorageBufferAddresses);
         module.EmitExtension("SPV_KHR_physical_storage_buffer");
     }
-    if (program.Info().usesDma) {
-        module.EmitCapability(spv::CapabilityStorageBuffer8BitAccess);
-        module.EmitExtension("SPV_KHR_8bit_storage");
-    }
     module.AddMemoryModel(physical ? spv::AddressingModelPhysicalStorageBuffer64 : spv::AddressingModelLogical, spv::MemoryModelGLSL450);
 }
 
@@ -263,6 +269,9 @@ void DefineInputs(SpirvEmitterState& state) {
             addBuiltin(StageInputKind::WorkgroupId, 3u, "gl_WorkGroupID");
         }
     }
+    if (state.laneFromInvocationIndex) {
+        addBuiltin(StageInputKind::LocalInvocationIndex, 1u, "gl_LocalInvocationIndex");
+    }
     if (state.splitState) {
         addBuiltin(StageInputKind::LocalInvocationIndex, 1u, "gl_LocalInvocationIndex");
         addBuiltin(StageInputKind::WorkgroupId, 3u, "gl_WorkGroupID");
@@ -280,6 +289,17 @@ void DefineInputs(SpirvEmitterState& state) {
         }
         state.numWorkgroupsVariable = DefineInterfaceVariable(state, TypeU32Vector(state, 3u), spv::StorageClassInput, "gl_NumWorkGroups");
         state.module.AddAnnotation(spv::OpDecorate, state.numWorkgroupsVariable, spv::DecorationBuiltIn, spv::BuiltInNumWorkgroups);
+    }
+    if (state.requirements.orderedAppend) {
+        for (const auto& [kind, components, name] : {std::tuple{StageInputKind::WorkgroupId, 3u, "gl_WorkGroupID"}, std::tuple{StageInputKind::LocalInvocationIndex, 1u, "gl_LocalInvocationIndex"}}) {
+            if (std::none_of(state.inputs.begin(), state.inputs.end(), [kind](const SpirvInputBinding& input) { return input.kind == kind; })) {
+                state.inputs.push_back(SpirvInputBinding {{kind, 0u, components, name, false}});
+            }
+        }
+        if (state.numWorkgroupsVariable == 0u) {
+            state.numWorkgroupsVariable = DefineInterfaceVariable(state, TypeU32Vector(state, 3u), spv::StorageClassInput, "gl_NumWorkGroups");
+            state.module.AddAnnotation(spv::OpDecorate, state.numWorkgroupsVariable, spv::DecorationBuiltIn, spv::BuiltInNumWorkgroups);
+        }
     }
     const bool pixelStage = state.program.Resources().stage == IrShaderStage::Pixel;
     const bool emulated = pixelStage && state.program.Metadata().barycentricEmulation;
@@ -302,6 +322,31 @@ void DefineInputs(SpirvEmitterState& state) {
             state.module.AddAnnotation(spv::OpDecorate, state.barycentricReciprocalWVariable, spv::DecorationNoPerspective);
             state.module.AddAnnotation(spv::OpDecorate, state.barycentricReciprocalWVariable, spv::DecorationLocation, emulation.reciprocalWLocation);
         }
+    }
+    bool meshLayer = pixelStage && state.meshBarycentricPixel && std::any_of(state.inputs.begin(), state.inputs.end(), [](const SpirvInputBinding& input) { return input.kind == StageInputKind::Layer; });
+    if (meshLayer) {
+        std::array<bool, 32> used {};
+        const auto mark = [&](std::uint32_t location, std::uint32_t count) {
+            if (location == BarycentricEmulationLayout::NoLocation) return;
+            for (std::uint32_t slot = location; slot < location + count && slot < used.size(); ++slot) used[slot] = true;
+        };
+        for (const auto& input : state.inputs) {
+            if (input.kind != StageInputKind::Parameter) continue;
+            const auto location = PixelParameterLocation(state, input.location);
+            if (input.perVertex && emulated) {
+                const auto relocated = std::find_if(emulation.perVertexLocations.begin(), emulation.perVertexLocations.end(), [&](const auto& entry) { return entry.first == location; });
+                if (relocated != emulation.perVertexLocations.end()) mark(relocated->second, 3u);
+            } else {
+                mark(location, 1u);
+            }
+        }
+        mark(emulation.smoothLocation, 1u);
+        mark(emulation.linearLocation, 1u);
+        mark(emulation.positionsLocation, 3u);
+        mark(emulation.reciprocalWLocation, 1u);
+        const auto free = std::find(used.begin(), used.end(), false);
+        if (free == used.end()) meshLayer = false;
+        else state.meshLayerLocation = static_cast<std::uint32_t>(free - used.begin());
     }
     for (auto& input : state.inputs) {
         if (pixelStage && input.kind == StageInputKind::Parameter) {
@@ -397,6 +442,12 @@ void DefineInputs(SpirvEmitterState& state) {
                 state.module.AddAnnotation(spv::OpDecorate, input.variableId, spv::DecorationNoPerspective);
             }
             state.module.AddAnnotation(spv::OpDecorate, input.variableId, spv::DecorationLocation, linear ? emulation.linearLocation : emulation.smoothLocation);
+        } else if (meshLayer && input.kind == StageInputKind::Layer) {
+            state.meshLayerVariable = input.variableId;
+            state.module.AddAnnotation(spv::OpDecorate, input.variableId, spv::DecorationLocation, state.meshLayerLocation);
+            state.module.AddAnnotation(spv::OpDecorate, input.variableId, spv::DecorationPerPrimitiveEXT);
+            state.module.EmitCapability(spv::CapabilityMeshShadingEXT);
+            state.module.EmitExtension("SPV_EXT_mesh_shader");
         } else if (const auto builtin = BuiltInForInput(input.kind); builtin != NoBuiltIn) {
             state.module.AddAnnotation(spv::OpDecorate, input.variableId, spv::DecorationBuiltIn, builtin);
         }
@@ -523,21 +574,26 @@ void DefineOutputs(SpirvEmitterState& state) {
         case StageOutputKind::ViewportIndex:
             binding.variableId = BuiltIn(state.viewportIndexVariable, TypeU32(state), "gl_ViewportIndex", spv::BuiltInViewportIndex);
             break;
+        case StageOutputKind::StereoX:
+            binding.variableId = DefineInterfaceVariable(state, TypeF32(state), spv::StorageClassOutput, binding.debugName.c_str());
+            state.module.AddAnnotation(spv::OpDecorate, binding.variableId, spv::DecorationLocation, binding.location);
+            break;
         case StageOutputKind::Depth:
             binding.variableId = BuiltIn(state.depthVariable, TypeF32(state), "gl_FragDepth", spv::BuiltInFragDepth);
             break;
         case StageOutputKind::SampleMask:
             binding.variableId = BuiltIn(state.sampleMaskVariable, SampleMaskArrayType(state), "gl_SampleMask", spv::BuiltInSampleMask);
             break;
-        case StageOutputKind::StencilRef:
-            if (std::ranges::find(state.supportedCapabilities, static_cast<std::uint32_t>(spv::CapabilityStencilExportEXT)) == state.supportedCapabilities.end()) {
-                const auto values = StencilReferenceValues(state.program, PixelInfo(state).psStencilOperationValueExport ? 8u : 0u);
-                if (values.empty()) throw std::runtime_error("stencil reference export emulation found no stencil export");
-                if (!StencilReferenceDefinedForKeptInvocations(state.program)) throw std::runtime_error("stencil reference export emulation requires a stencil export on every kept path");
-                const bool lanesFixed = StencilReplayNeedsStore(state.program, state.supportedCapabilities);
-                if (PixelInfo(state).psEarlyZ || PixelInfo(state).psOrderedPixelShader || !StencilReplaySafe(state.program, lanesFixed)) throw std::runtime_error("stencil reference export emulation requires a replay-safe pixel shader with late tests");
+        case StageOutputKind::StencilRef: {
+            const auto& pixel = PixelInfo(state);
+            const auto mode = SelectStencilExportMode(state.program, state.supportedCapabilities, pixel.psStencilOperationValueExport, pixel.psEarlyZ, pixel.psOrderedPixelShader);
+            if (mode == StencilExportMode::Attachment) {
+                state.stencilAttachmentVariable = DefineInterfaceVariable(state, TypeU32(state), spv::StorageClassOutput, "out_stencilOperationValue");
+                state.module.AddAnnotation(spv::OpDecorate, state.stencilAttachmentVariable, spv::DecorationLocation, StencilAttachmentLocation);
+                binding.variableId = state.stencilAttachmentVariable;
+            } else if (mode == StencilExportMode::Replay) {
                 state.stencilReplay = true;
-                state.stencilReplayLateStore = lanesFixed;
+                state.stencilReplayLateStore = StencilReplayNeedsStore(state.program, state.supportedCapabilities);
                 state.stencilRefVariable = state.module.DefineGlobalVariable(TypePointer(state, spv::StorageClassPrivate, TypeI32(state)), spv::StorageClassPrivate);
                 if (state.spirvVersion >= 0x00010400u) state.interfaceVariables.push_back(state.stencilRefVariable);
                 binding.variableId = state.stencilRefVariable;
@@ -545,12 +601,14 @@ void DefineOutputs(SpirvEmitterState& state) {
                 binding.variableId = BuiltIn(state.stencilRefVariable, TypeU32(state), "gl_FragStencilRefARB", spv::BuiltInFragStencilRefEXT);
             }
             break;
+        }
         case StageOutputKind::Parameter:
         case StageOutputKind::Mrt: {
             const bool pixelMrt = binding.kind == StageOutputKind::Mrt && stage == IrShaderStage::Pixel;
             if (pixelMrt) {
                 const auto& merges = PixelInfo(state).merges;
                 if (std::ranges::find(merges, binding.index, &TargetMerge::target) != merges.end()) break;
+                if (binding.index != 0u && binding.index < std::size(PixelInfo(state).targetOutputMode) && PixelInfo(state).targetOutputMode[binding.index] == 0u) break;
             }
             const bool uintOutput = pixelMrt && binding.index < std::size(PixelInfo(state).targetOutputMode) && PixelInfo(state).targetOutputMode[binding.index] == 7u;
             const auto type = uintOutput ? TypeU32Vector(state, 4u) : TypeF32Vector(state, 4u);
@@ -597,7 +655,7 @@ void DefineDescriptors(SpirvEmitterState& state) {
         const auto ArrayType = [&](std::uint32_t type) {
             const bool heap = binding.kind == DescriptorBindingKind::Samplers || ImageBindingResourceClass(binding.kind) != ImageResourceClass::None;
             const auto count = static_cast<std::uint32_t>(binding.resources.size());
-            const auto length = heap && !state.registrationModules ? state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::HeapCountBase + static_cast<std::uint32_t>(binding.kind), count) : ConstantU32(state, count);
+            const auto length = heap && !state.runtimeImageHeaps ? state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::HeapCountBase + static_cast<std::uint32_t>(binding.kind), count) : ConstantU32(state, count);
             return state.module.Type(spv::OpTypeArray, type, length);
         };
         switch (binding.kind) {
@@ -772,8 +830,12 @@ void DefineScratchPool(SpirvEmitterState& state) {
     state.module.AddAnnotation(spv::OpDecorate, state.scratchPoolVariable, spv::DecorationDescriptorSet, ScratchPoolDescriptorSet);
     state.module.AddAnnotation(spv::OpDecorate, state.scratchPoolVariable, spv::DecorationBinding, 0u);
     state.module.AddAnnotation(spv::OpDecorate, state.scratchPoolVariable, spv::DecorationCoherent);
-    state.scratchPoolSlotVariable = state.module.DefineGlobalVariable(TypePointer(state, spv::StorageClassWorkgroup, TypeU32(state)), spv::StorageClassWorkgroup);
-    state.module.AddName(state.scratchPoolSlotVariable, "scratch_pool_slot");
+    if (state.requirements.ldsSharedInt64Atomics) {
+        state.scratchPoolSlotVariable = DefineWorkgroupU32Array(state, "scratch_pool_slot", 1u);
+    } else {
+        state.scratchPoolSlotVariable = state.module.DefineGlobalVariable(TypePointer(state, spv::StorageClassWorkgroup, TypeU32(state)), spv::StorageClassWorkgroup);
+        state.module.AddName(state.scratchPoolSlotVariable, "scratch_pool_slot");
+    }
     if (state.spirvVersion >= 0x00010400u) {
         state.interfaceVariables.push_back(state.scratchPoolVariable);
         state.interfaceVariables.push_back(state.scratchPoolSlotVariable);

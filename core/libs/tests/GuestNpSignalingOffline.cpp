@@ -46,6 +46,17 @@ bool Throws(TCall&& call) {
     return false;
 }
 
+template <typename TCall>
+bool Faults(TCall&& call, const char* function) {
+    try {
+        call();
+    } catch (const std::exception& error) {
+        const char* message = error.what();
+        return std::strstr(message, function) != nullptr && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
+}
+
 SignalingNpId MakeNpId(const char* handle) {
     SignalingNpId id{};
     std::memcpy(id.handle, handle, std::strlen(handle));
@@ -145,6 +156,9 @@ int main() {
     Require(peerAddr == 0xA5A5A5A5u && peerPort == 0xA5A5, "sceNpSignalingGetConnectionStatus", "an unknown connection wrote the peer address or port");
     connectionStatus = 0xA5A5A5A5u;
     Require(sceNpSignalingGetConnectionStatus(context, 7, &connectionStatus, nullptr, nullptr) == 0 && connectionStatus == 0, "sceNpSignalingGetConnectionStatus", "null peer outputs were refused");
+    errno = 71;
+    Require(Faults([&] { sceNpSignalingGetConnectionStatus(context, 7, reinterpret_cast<std::uint32_t*>(static_cast<std::uintptr_t>(0x10)), nullptr, nullptr); }, "sceNpSignalingGetConnectionStatus"), "sceNpSignalingGetConnectionStatus", "an unwritable status did not fault");
+    Require(errno == 71, "sceNpSignalingGetConnectionStatus", "errno was changed by an unwritable status fault");
     Require(sceNpSignalingGetConnectionStatistics(nullptr) == InvalidArgument, "sceNpSignalingGetConnectionStatistics", "a null output was taken");
     Require(sceNpSignalingGetConnectionFromPeerAddressA(context, nullptr, &connection) == InvalidArgument, "sceNpSignalingGetConnectionFromPeerAddressA", "a null peer was taken");
     Require(sceNpSignalingGetConnectionFromPeerAddressA(context, &account, nullptr) == InvalidArgument, "sceNpSignalingGetConnectionFromPeerAddressA", "a null output was taken");

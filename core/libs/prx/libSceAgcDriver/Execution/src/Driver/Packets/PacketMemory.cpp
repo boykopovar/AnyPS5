@@ -3,6 +3,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/SynchronizationStatistics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/DeferredLabels.hpp"
+#include "prx/libSceAgcDriver/Execution/include/FrameRecorder.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
 #include "prx/libkernel/Time/include/SleepWake.hpp"
@@ -25,14 +26,14 @@ namespace AgcDriver::DriverDetail {
 
 namespace {
 
-bool gdsWritesPending(std::span<const std::uint32_t> packet, const VulkanDevice* localDevice) {
+bool gdsWorkPending(std::span<const std::uint32_t> packet, const VulkanDevice* localDevice) {
     const auto address = Pm4::GdsAddress() + packet[4];
     const auto bytes = static_cast<std::size_t>(Pm4::DmaBytes(packet));
     const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> range{{{address, address + bytes}}};
     if (Graphics::Recorder::SnapshotWriteOverlaps(address, bytes) || Graphics::StorageTexture::AnyPendingOverlaps(range) || Graphics::AnyShadowedOverlaps(address, bytes)) return true;
     if (localDevice == nullptr || !Pm4::GdsImportable()) return false;
     std::lock_guard gpuLock(GuestMemory::GpuMutex());
-    return localDevice->StoresPendingOver(address, bytes);
+    return localDevice->StoresPendingOver(address, bytes) || localDevice->ReadsPendingOver(address, bytes);
 }
 
 std::uint64_t dmaAddress(std::uint32_t low, std::uint32_t high) {
@@ -86,15 +87,16 @@ bool Driver::preparePacketMemory(const Submission& submission, QueueState& queue
             std::lock_guard gpuLock(GuestMemory::GpuMutex());
             const auto localDevice = device.Load();
             recordDeferredLabels(localDevice.get(), submission.queue);
-            bool workOpen = Graphics::Recorder::RecordedWorkSinceSubmit() != 0;
+            bool workOpen = Graphics::Recorder::HasOpenWork();
             int reason = localDevice != nullptr ? 0 : 1;
             if (label.has_value()) {
                 const auto bytes = label->Bytes();
                 const auto stamp = ++eventSerial;
                 if (localDevice != nullptr && submission.queue == 0 && Graphics::StorageTexture::StoreDrawnLinear("label") != 0) workOpen = true;
                 const auto kind = opcode == 0x49 ? LabelWriteKind::Completion : LabelWriteKind::Store;
-                reason = localDevice != nullptr ? localDevice->WriteLabelOnGpu(label->address, bytes, stamp, submission.queue, true, kind) : 4;
-                if (reason == 1 || reason == 7) GuestMemory::Write(label->address, bytes, 4);
+                reason = localDevice != nullptr ? localDevice->WriteLabelOnGpu(label->address, bytes, label->Width(), stamp, submission.queue, true, kind) : 4;
+                if (reason == 1 || reason == 7) FrameRecorder::StoreGpuLabels(label->address, bytes, label->Width());
+                else if (reason == 0 || reason == 5) FrameRecorder::NoteGpuStore(label->address, bytes);
                 if (reason == 0 || reason == 1 || reason == 5 || reason == 7) {
                     noteLabelStore(label->address, bytes, stamp, submission.queue);
                     Graphics::Recorder::CloseLabelGroup(GuestMemory::TrackerGeneration());
@@ -142,7 +144,9 @@ bool Driver::preparePacketMemory(const Submission& submission, QueueState& queue
                 if (deferred.labels.empty()) deferred.since = std::chrono::steady_clock::now();
                 auto& entry = deferred.labels.emplace_back();
                 entry.address = label->address;
+                entry.issued = issueLabelStore(submission.queue, label->address, bytes.size());
                 entry.size = bytes.size();
+                entry.width = label->Width();
                 entry.completion = opcode == 0x49;
                 std::memcpy(entry.bytes.data(), bytes.data(), bytes.size());
                 ++queuedLabels;
@@ -155,11 +159,12 @@ bool Driver::preparePacketMemory(const Submission& submission, QueueState& queue
                 recordDeferredLabels(localDevice.get(), submission.queue);
                 const auto stamp = ++eventSerial;
                 const auto kind = opcode == 0x49 ? LabelWriteKind::Completion : LabelWriteKind::Store;
-                const auto reason = localDevice != nullptr ? localDevice->WriteLabelOnGpu(label->address, bytes, stamp, submission.queue, true, kind) : 4;
+                const auto reason = localDevice != nullptr ? localDevice->WriteLabelOnGpu(label->address, bytes, label->Width(), stamp, submission.queue, true, kind) : 4;
                 wroteOnGpu = reason == 0 || reason == 5;
+                if (wroteOnGpu) FrameRecorder::NoteGpuStore(label->address, bytes);
                 if (reason == 1 || reason == 7) {
 
-                    GuestMemory::Write(label->address, bytes, 4);
+                    FrameRecorder::StoreGpuLabels(label->address, bytes, label->Width());
                     wroteOnGpu = true;
                 }
                 if (wroteOnGpu) noteLabelStore(label->address, bytes, stamp, submission.queue);
@@ -190,7 +195,7 @@ bool Driver::preparePacketMemory(const Submission& submission, QueueState& queue
             ++copiesBehindPendingSources;
             wroteOnGpu = true;
             drained = false;
-        } else if (gdsDestination && !gdsWritesPending(packet, device.Load().get())) {
+        } else if (gdsDestination && !gdsWorkPending(packet, device.Load().get())) {
             orderedAlready = true;
             drained = false;
         } else if (const auto store = gdsDestination && !gdsOnGpu ? std::nullopt : Pm4::ResolveStore(packet, queue, gpuStoreLimit)) {
@@ -209,15 +214,16 @@ bool Driver::preparePacketMemory(const Submission& submission, QueueState& queue
 
                 recordDeferredLabels(localDevice.get(), submission.queue);
                 const auto stamp = ++eventSerial;
-                const auto reason = localDevice != nullptr ? localDevice->WriteLabelOnGpu(store->address, bytes, stamp, submission.queue) : 4;
+                const auto reason = localDevice != nullptr ? localDevice->WriteLabelOnGpu(store->address, bytes, GuestMemory::LabelStoreWidth(store->address, bytes.size()), stamp, submission.queue) : 4;
                 if (reason == 0 || reason == 1 || reason == 5 || reason == 7) noteLabelStore(store->address, bytes, stamp, submission.queue, false);
                 if (reason == 0 || reason == 5) {
+                    FrameRecorder::NoteGpuStore(store->address, bytes);
                     if (reason == 0) ++storesOnGpu;
                     else ++storesBehindCompletions;
                     wroteOnGpu = true;
                     drained = false;
                 } else if (reason == 1 || reason == 7 || (reason == 3 && opcode == 0x40 && Pm4::CopyDataSource(packet) == Pm4::CopyDataGpuClockSource && !localDevice->StoresPendingOver(store->address, bytes.size()))) {
-                    GuestMemory::Write(store->address, bytes, 1);
+                    FrameRecorder::StoreGpuBytes(store->address, bytes);
                     if (reason == 7) ++storesSyncedUnimported;
                     else ++storesOnCpu;
                     wroteOnGpu = true;
@@ -353,7 +359,8 @@ void Driver::dumpSampleCounters(std::uint64_t address, std::uint32_t blocks) {
     for (std::uint64_t db = 0; db < Pm4::SampleDumpBlocks; ++db) {
         if (((blocks >> db) & 1u) == 0) continue;
         const std::uint64_t value = ready | (db == first ? samples : 0u);
-        GuestMemory::Write(address + db * Pm4::SampleDumpStride, std::as_bytes(std::span(&value, 1)).first(Pm4::SampleDumpBlockBytes), 8);
+        const auto bytes = std::as_bytes(std::span(&value, 1)).first(Pm4::SampleDumpBlockBytes);
+        FrameRecorder::StoreGpuBytes(address + db * Pm4::SampleDumpStride, bytes, 8);
     }
 }
 
@@ -384,6 +391,7 @@ bool Driver::enqueueSampleDumpPacket(std::span<const std::uint32_t> packet, std:
 bool Driver::copyOnGpuBehindPendingSource(const Pm4::MemoryCopy& copy, std::uint32_t queue) {
     constexpr std::size_t gpuStoreLimit = 65536;
     if (copy.bytes > gpuStoreLimit || !GuestMemory::Accessible(reinterpret_cast<const void*>(copy.source), copy.bytes) || !GuestMemory::Accessible(reinterpret_cast<const void*>(copy.destination), copy.bytes, true)) return false;
+    static_cast<void>(Graphics::FlushDepthPlanes(copy.source, copy.bytes));
     const auto end = copy.source + copy.bytes;
     const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> range{{{copy.source, end}}};
     const auto& queued = deferredLabels().labels;
@@ -400,10 +408,29 @@ bool Driver::copyOnGpuBehindPendingSource(const Pm4::MemoryCopy& copy, std::uint
     return true;
 }
 
+std::vector<std::byte> Driver::knownCopySource(const Pm4::MemoryCopy& copy) {
+    static const bool enabled = std::getenv("APS5_PIPELINE_COPY_AT_COMMIT") == nullptr && std::getenv("APS5_CPU_STORES") == nullptr;
+    constexpr std::size_t knownCopyLimit = 65536;
+    if (!enabled || copy.bytes > knownCopyLimit) return {};
+    std::vector<std::byte> bytes(copy.bytes);
+    const auto queued = DrawPipeline::Queue0().StoredBytes(copy.source, copy.bytes, bytes);
+    if (queued == DrawPipeline::QueuedWrite::Stored) return bytes;
+    if (queued == DrawPipeline::QueuedWrite::Unknown) return {};
+    static_cast<void>(Graphics::FlushDepthPlanes(copy.source, copy.bytes));
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> range{{{copy.source, copy.source + copy.bytes}}};
+    if (Graphics::StorageTexture::AnyPendingOverlaps(range) || Graphics::AnyShadowedOverlaps(copy.source, copy.bytes)) return {};
+    if (!Graphics::Recorder::SnapshotWriteOverlaps(copy.source, copy.bytes)) {
+        GuestMemory::Read(copy.source, bytes, 1);
+        return bytes;
+    }
+    if (Graphics::Recorder::LookupStoredBytes(copy.source, bytes)) return bytes;
+    return {};
+}
+
 bool Driver::enqueueDmaPacket(std::span<const std::uint32_t> packet, std::uint32_t opcode, std::uint32_t queue, const QueueState& state) {
     if (opcode != 0x50 || queue != 0 || packet.size() < 7 || !DrawPipeline::Active() || !deferredLabels().labels.empty()) return false;
     const auto source = ((packet[1] >> 29u) & 3u) | ((packet[6] >> 24u) & 4u) | ((packet[6] >> 25u) & 8u);
-    if (Pm4::DmaDestination(packet) == Pm4::DmaSelectGds && gdsWritesPending(packet, device.Load().get())) return false;
+    if (Pm4::DmaDestination(packet) == Pm4::DmaSelectGds && gdsWorkPending(packet, device.Load().get())) return false;
     constexpr std::size_t immediateLimit = std::size_t{16} << 20u;
     constexpr std::size_t gpuStoreLimit = 65536;
     if (source == 2 && Pm4::DmaBytes(packet) > gpuStoreLimit && Pm4::DmaDestination(packet) != Pm4::DmaSelectGds) {
@@ -431,25 +458,34 @@ bool Driver::enqueueDmaPacket(std::span<const std::uint32_t> packet, std::uint32
         const auto fillAddress = packet[4] | (static_cast<std::uint64_t>(packet[5]) << 32u);
         const auto fillBytes = packet[6] & 0x3ffffffu;
         const auto pattern = packet[2];
-        DrawPipeline::Queue0().Enqueue(DrawPipeline::CommitKind::DmaWrite, [this, queue, address, bytes = std::move(bytes), gds, metadataFill, fillAddress, fillBytes, pattern] {
+        DrawPipeline::Queue0().Enqueue(DrawPipeline::CommitKind::DmaWrite, [this, queue, issued = gds ? 0 : issueLabelStore(queue, address, size), address, bytes = std::move(bytes), gds, metadataFill, fillAddress, fillBytes, pattern] {
             GuestMemory::SetCurrentPacket(0x50, queue);
             if (gds) {
-                GuestMemory::Write(address, bytes, 1);
+                FrameRecorder::StoreGpuBytes(address, bytes);
                 return;
             }
             if (metadataFill) {
                 Graphics::NoteDepthMetadataFill(fillAddress, fillBytes, pattern);
                 Graphics::NoteColorMetadataFill(fillAddress, fillBytes, pattern);
             }
-            commitStore(queue, address, bytes);
+            commitStore(queue, address, bytes, issued);
         }, {{address, address + size}});
         return true;
     }
     if (Pm4::DmaSource(packet) == 0 || Pm4::DmaSource(packet) == 3) Graphics::RequireNoMultisampleTarget(packet[2] | (static_cast<std::uint64_t>(packet[3]) << 32u), packet[6] & 0x3ffffffu, "a DMA copy");
     const auto copy = Pm4::DecodeMemoryCopy(packet);
     if (!copy.has_value() || copy->destination % 4 != 0 || copy->bytes % 4 != 0 || !GuestMemory::Accessible(reinterpret_cast<const void*>(copy->source), copy->bytes) || !GuestMemory::Accessible(reinterpret_cast<const void*>(copy->destination), copy->bytes, true)) return false;
-    DrawPipeline::Queue0().Enqueue(DrawPipeline::CommitKind::DmaCopy, [this, queue, copy = *copy] {
-        DrawPipeline::Queue0().ReleaseRunningReads();
+    if (auto known = knownCopySource(*copy); !known.empty()) {
+        auto queued = known;
+        DrawPipeline::Queue0().EnqueueStore([this, queue, issued = issueLabelStore(queue, copy->destination, copy->bytes), address = copy->destination, bytes = std::move(known)] {
+            GuestMemory::SetCurrentPacket(0x50, queue);
+            Graphics::NoteCopyDestination(address, bytes.size());
+            commitStore(queue, address, bytes, issued);
+        }, copy->destination, std::move(queued));
+        ++dmaCopiesOfKnownBytes;
+        return true;
+    }
+    DrawPipeline::Queue0().Enqueue(DrawPipeline::CommitKind::DmaCopy, [this, queue, issued = issueLabelStore(queue, copy->destination, copy->bytes), copy = *copy] {
         GuestMemory::SetCurrentPacket(0x50, queue);
         Graphics::NoteCopyDestination(copy.destination, copy.bytes);
         constexpr std::size_t gpuStoreLimit = 65536;
@@ -473,7 +509,7 @@ bool Driver::enqueueDmaPacket(std::span<const std::uint32_t> packet, std::uint32
         }
         std::vector<std::byte> bytes(copy.bytes);
         GuestMemory::Read(copy.source, bytes, 1);
-        commitStore(queue, copy.destination, bytes);
+        commitStore(queue, copy.destination, bytes, issued);
     }, {{copy->destination, copy->destination + copy->bytes}}, 0, {}, {{copy->source, copy->source + copy->bytes}});
     return true;
 }
@@ -490,14 +526,14 @@ bool Driver::enqueueConstantRamDump(std::span<const std::uint32_t> packet, std::
     const auto address = store->address;
     std::vector<std::byte> bytes(stored.begin(), stored.end());
     auto queued = bytes;
-    DrawPipeline::Queue0().EnqueueStore([this, queue, address, bytes = std::move(bytes)] {
+    DrawPipeline::Queue0().EnqueueStore([this, queue, issued = issueLabelStore(queue, address, stored.size()), address, bytes = std::move(bytes)] {
         GuestMemory::SetCurrentPacket(0x83, queue);
-        commitStore(queue, address, bytes);
+        commitStore(queue, address, bytes, issued);
     }, address, std::move(queued));
     return true;
 }
 
-void Driver::commitStore(std::uint32_t queue, std::uint64_t address, std::span<const std::byte> bytes) {
+void Driver::commitStore(std::uint32_t queue, std::uint64_t address, std::span<const std::byte> bytes, std::uint64_t issued) {
     constexpr std::size_t gpuStoreLimit = 65536;
     GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Label);
     std::lock_guard gpuLock(GuestMemory::GpuMutex());
@@ -508,16 +544,17 @@ void Driver::commitStore(std::uint32_t queue, std::uint64_t address, std::span<c
     std::uint64_t stamp = 0;
     if (bytes.size() <= gpuStoreLimit && localDevice != nullptr) {
         stamp = ++eventSerial;
-        reason = localDevice->WriteLabelOnGpu(address, bytes, stamp, queue);
+        reason = localDevice->WriteLabelOnGpu(address, bytes, GuestMemory::LabelStoreWidth(address, bytes.size()), stamp, queue);
     }
     if (reason == 0 || reason == 5 || reason == 6) {
-        noteLabelStore(address, bytes, stamp, queue, false);
+        FrameRecorder::NoteGpuStore(address, bytes);
+        noteLabelStore(address, bytes, stamp, queue, false, issued);
         if (reason == 0) ++storesOnGpu;
         else ++storesBehindCompletions;
     } else {
         if (reason != 1 && reason != 7 && localDevice != nullptr) localDevice->WaitIdle();
-        GuestMemory::Write(address, bytes, 1);
-        noteLabelStore(address, bytes, stamp != 0 ? stamp : ++eventSerial, queue, false);
+        FrameRecorder::StoreGpuBytes(address, bytes);
+        noteLabelStore(address, bytes, stamp != 0 ? stamp : ++eventSerial, queue, false, issued);
         if (reason == 7) ++storesSyncedUnimported;
         else ++storesOnCpu;
     }
@@ -548,11 +585,13 @@ bool Driver::enqueueLabelPacket(std::span<const std::uint32_t> packet, std::uint
         }
     }
     std::uint64_t address = 0;
+    std::size_t width = 0;
     std::vector<std::byte> bytes;
     std::vector<DrawPipeline::Range> writes;
     if (label.has_value()) {
         const auto stored = label->Bytes();
         address = label->address;
+        width = label->Width();
         bytes.assign(stored.begin(), stored.end());
         writes.emplace_back(address, address + bytes.size());
     }
@@ -562,10 +601,10 @@ bool Driver::enqueueLabelPacket(std::span<const std::uint32_t> packet, std::uint
     }
     auto stored = bytes;
     auto labelBytes = bytes;
-    auto enqueue =[this, queue, opcode, address, bytes = std::move(bytes), interrupt, writes, stored = std::move(stored)]() mutable {
-        DrawPipeline::Queue0().Enqueue(DrawPipeline::CommitKind::EndOfPipe, [this, queue, opcode, address, bytes = std::move(bytes), interrupt] {
+    auto enqueue =[this, queue, issued = issueLabelStore(queue, address, labelBytes.size()), opcode, address, width, bytes = std::move(bytes), interrupt, writes, stored = std::move(stored)]() mutable {
+        DrawPipeline::Queue0().Enqueue(DrawPipeline::CommitKind::EndOfPipe, [this, queue, issued, opcode, address, width, bytes = std::move(bytes), interrupt] {
             GuestMemory::SetCurrentPacket(opcode, queue);
-            commitLabel(queue, opcode, address, bytes, interrupt);
+            commitLabel(queue, issued, opcode, address, bytes, width, interrupt);
         }, std::move(writes), address, std::move(stored));
     };
     if (queue == 0 && DrawFinisher::Overlap() && DrawFinisher::Busy()) {
@@ -581,24 +620,26 @@ bool Driver::enqueueLabelPacket(std::span<const std::uint32_t> packet, std::uint
     return true;
 }
 
-void Driver::commitLabel(std::uint32_t queue, std::uint32_t opcode, std::uint64_t address, std::span<const std::byte> bytes, std::optional<std::uint32_t> interrupt) {
+void Driver::commitLabel(std::uint32_t queue, std::uint64_t issued, std::uint32_t opcode, std::uint64_t address, std::span<const std::byte> bytes, std::size_t width, std::optional<std::uint32_t> interrupt) {
     GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Label);
     std::lock_guard gpuLock(GuestMemory::GpuMutex());
     const auto localDevice = device.Load();
     recordDeferredLabels(localDevice.get(), queue);
-    bool workOpen = Graphics::Recorder::RecordedWorkSinceSubmit() != 0;
+    bool workOpen = Graphics::Recorder::HasOpenWork();
     int reason = localDevice != nullptr ? 0 : 1;
     if (!bytes.empty()) {
         const auto stamp = ++eventSerial;
         if (localDevice != nullptr && queue == 0 && Graphics::StorageTexture::StoreDrawnLinear("label") != 0) workOpen = true;
         const auto kind = opcode == 0x49 ? LabelWriteKind::Completion : LabelWriteKind::Store;
-        reason = localDevice != nullptr ? localDevice->WriteLabelOnGpu(address, bytes, stamp, queue, true, kind) : 4;
+        reason = localDevice != nullptr ? localDevice->WriteLabelOnGpu(address, bytes, width, stamp, queue, true, kind) : 4;
         if (reason != 0 && reason != 5 && reason != 6) {
             if (reason != 1 && reason != 7 && localDevice != nullptr) localDevice->WaitIdle();
-            GuestMemory::Write(address, bytes, 4);
+            FrameRecorder::StoreGpuLabels(address, bytes, width);
             KernelWakeSleepers_nid_no_patch();
+        } else {
+            FrameRecorder::NoteGpuStore(address, bytes);
         }
-        noteLabelStore(address, bytes, stamp, queue);
+        noteLabelStore(address, bytes, stamp, queue, true, issued);
         Graphics::Recorder::CloseLabelGroup(GuestMemory::TrackerGeneration());
         countLabelOutcome(reason);
         ++immediateLabels;
@@ -625,11 +666,15 @@ void Driver::submitDueAfterCommit(VulkanDevice* localDevice) {
     if (localDevice == nullptr) {
         return;
     }
+    const auto now = std::chrono::steady_clock::now();
     const auto pending = Graphics::Recorder::PendingLabelSince();
-    const auto age = pending.has_value() ? std::chrono::steady_clock::now() - *pending : std::chrono::steady_clock::duration::zero();
-    const bool due = pending.has_value() && age >= labelIdleDeadline() && (age >= labelFlushBusyDeadline() || !localDevice->SubmittedWorkRunning());
+    const auto age = pending.has_value() ? now - *pending : std::chrono::steady_clock::duration::zero();
+    const bool due = pendingLabelDue(now, labelIdleDeadline()) && (pendingLabelDue(now, labelFlushBusyDeadline()) || !localDevice->SubmittedWorkRunning());
     const bool capped = batchCap() != 0 && Graphics::Recorder::RecordedWorkSinceSubmit() >= batchCap();
-    if (!due && !capped) return;
+    if (!due && !capped) {
+        submitIfGpuIdle(*localDevice, true);
+        return;
+    }
     static const bool holdWhileQueued = std::getenv("APS5_LABEL_HOLD_WHILE_QUEUED") != nullptr;
     if (holdWhileQueued && !capped && age < labelFlushBusyDeadline() && DrawPipeline::DueCheckQueuedBehindCommit()) return;
     const PerformanceTrace::SubmitCauseScope cause(due ? SubmitCause::LabelDeadline : SubmitCause::BatchCap);

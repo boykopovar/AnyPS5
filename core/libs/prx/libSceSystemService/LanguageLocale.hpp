@@ -148,6 +148,10 @@ inline constexpr Row IberianRows[] = {
     {"pt", "", "ST", PortuguesePortugal},
     {"pt", "", "TL", PortuguesePortugal},
     {"pt", "", "MO", PortuguesePortugal},
+    {"pt", "", "CH", PortuguesePortugal},
+    {"pt", "", "FR", PortuguesePortugal},
+    {"pt", "", "GQ", PortuguesePortugal},
+    {"pt", "", "LU", PortuguesePortugal},
 };
 
 inline constexpr Row ChineseRows[] = {
@@ -208,6 +212,8 @@ inline constexpr std::span<const Row> RowGroups[] = {
 }
 
 inline bool ParseTag(std::string_view text, Tag& tag) {
+    if (Detail::EqualsIgnoringCase(text, "zh-CHT")) text = "zh-Hant";
+    if (Detail::EqualsIgnoringCase(text, "zh-CHS")) text = "zh-Hans";
     Tag parsed;
     std::size_t index = 0;
     bool seenScript = false;

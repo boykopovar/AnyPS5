@@ -10,6 +10,7 @@ from test_guest_intel_trampolines import main_fixture, pe_sections
 from test_guest_module_directories import module_with_symbol, needed_libraries
 from test_guest_needed_modules import executable_with_needed, module_with_needed
 from test_macos_output import MachO
+from test_self_input import wrap
 from test_windows_import_modules import executable, provider
 
 
@@ -117,11 +118,52 @@ def check_plugin_host_dependencies(relinker, work):
                     assert run.returncode != 0 and "libPresent.prx" in run.stderr, (run.returncode, run.stderr)
 
 
+def check_files_that_are_not_modules(relinker, work):
+    executable = main_fixture()
+    struct.pack_into("<H", executable, 16, 0xFE10)
+    container = bytes(wrap(executable))
+    executable = bytes(executable)
+    module = module_with_symbol(True)
+    struct.pack_into("<H", module, 16, 0xFE18)
+    for target in ("linux", "windows", "macos"):
+        for name, source, others in (
+                ("unwrapped-input", "eboot.elf", {"eboot.elf": executable, "eboot.bin": container}),
+                ("container-input", "eboot.bin", {"eboot.elf": executable, "eboot.bin": container}),
+                ("backup", "eboot.bin", {"eboot.bin": container, "eboot.bin.esbak": executable}),
+                ("second-title", "eboot.elf", {"eboot.elf": executable, "launcher.bin": container})):
+            case = work / f"not-modules-{target}-{name}"
+            case.mkdir()
+            (case / "root.prx").write_bytes(module)
+            (case / "plain").write_bytes(module.replace(b"shared#A#B", b"plain1#A#B"))
+            for file, data in others.items():
+                (case / file).write_bytes(data)
+            output = case / "out" / "app"
+            output.parent.mkdir()
+            command = [str(relinker), *([] if target == "linux" else [f"--{target}"]), "--module-dir", ".",
+                       str(case / source), str(output)]
+            result = subprocess.run(command, capture_output=True, text=True, timeout=30)
+            assert result.returncode == 0, (target, name, result.stdout, result.stderr)
+            assert output.is_file(), (target, name)
+            converted = sorted(path.name for path in (output.parent / "app0").rglob("*.guest.prx"))
+            assert converted == ["plain.guest.prx", "root.prx.guest.prx"], (target, name, converted)
+            skipped = next(file for file in others if file != source)
+            line = f"Skipping file that is not a module: {skipped} (ELF type 0xfe10)\n"
+            assert result.stdout.count(line) == 1, (target, name, result.stdout)
+            for file, data in others.items():
+                assert (case / file).read_bytes() == data, (target, name, file)
+            (case / skipped).rename(case / "broken.PRX")
+            output.unlink()
+            result = subprocess.run(command, capture_output=True, text=True, timeout=30)
+            assert result.returncode == 2 and not output.exists(), (target, name, result.stdout, result.stderr)
+            assert "broken.PRX" in result.stderr, (target, name, result.stderr)
+
+
 def main():
     relinker = Path(sys.argv[1]).resolve()
     with tempfile.TemporaryDirectory(prefix="anyps5-module-dir-") as directory:
         work = Path(directory)
         check_plugin_host_dependencies(relinker, work)
+        check_files_that_are_not_modules(relinker, work)
 
         def convert(case, windows, options, executable=None, cwd=None, standard=True):
             case.mkdir(parents=True, exist_ok=True)

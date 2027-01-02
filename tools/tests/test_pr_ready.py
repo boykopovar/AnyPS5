@@ -76,6 +76,13 @@ class BlockerTests(unittest.TestCase):
         checks = PASSING + [("intake", "completed", "failure"), ("labels", "in_progress", None), ("eligibility", "queued", None)]
         self.assertEqual(pr_ready.blockers(make(checks=checks)), [])
 
+    def test_only_a_failed_import_check_blocks(self):
+        for conclusion, reasons in (("action_required", []), ("neutral", []), ("success", []),
+                                    ("failure", ["failing: Import resolution evidence"])):
+            with self.subTest(conclusion=conclusion):
+                checks = PASSING + [("Import resolution evidence", "completed", conclusion)]
+                self.assertEqual(pr_ready.blockers(make(checks=checks)), reasons)
+
     def test_the_conflict_label_job_does_not_block(self):
         for state, conclusion in (("in_progress", None), ("completed", "cancelled"), ("completed", "failure")):
             with self.subTest(conclusion=conclusion):
@@ -426,6 +433,27 @@ class MainTests(unittest.TestCase):
         self.assertEqual(calls, [("pr", "edit", "5", "-R", "o/r", "--remove-label", "review queue")])
         self.assertIn("changed #5: -review queue", out)
 
+    def test_inconsistent_open_and_closed_snapshots_abort_before_any_write(self):
+        calls = []
+        code, out, err = self.run_main(["--issue", "3"], [node(number=7)], calls, closed=[7])
+        self.assertEqual(code, 2)
+        self.assertEqual(out, "")
+        self.assertIn("snapshots disagree for #7; retry the queue update", err)
+        self.assertEqual(calls, [])
+
+    def test_retry_after_a_conflicting_snapshot_works_with_stable_data(self):
+        calls = []
+        first = self.run_main([], [node(number=7)], calls, closed=[7])
+        second = self.run_main([], [node(number=7)], calls, closed=[])
+        self.assertEqual(first[0], 2)
+        self.assertEqual(second[0], 0)
+        self.assertEqual(calls, [("pr", "edit", "7", "-R", "o/r", "--add-label", "review queue")])
+
+    def test_duplicate_closed_numbers_schedule_one_label_removal(self):
+        calls = []
+        self.run_main([], [], calls, closed=[5, 5])
+        self.assertEqual(calls, [("pr", "edit", "5", "-R", "o/r", "--remove-label", "review queue")])
+
     def test_explain_prints_the_blockers_and_writes_nothing(self):
         calls = []
         _, out, _ = self.run_main(["--explain", "7"], [node(number=7, draft=True)], calls)
@@ -453,6 +481,40 @@ class MainTests(unittest.TestCase):
                 code, _, err = self.run_main(["--explain", "7"], [{**node(), **fields}], calls)
                 self.assertEqual((code, calls), (2, []))
                 self.assertIn("#7 is not an open pull request to main", err)
+
+    def test_explain_retries_stale_checks_and_rechecks_state_and_base(self):
+        def reply(oid, **fields):
+            resource = {**node(checks=[("conventions", "completed", "failure")]), "headRefOid": "new",
+                        "state": "OPEN", "baseRefName": "release", **fields}
+            resource["commits"]["nodes"][0]["commit"]["oid"] = oid
+            return json.dumps({"data": {"resource": resource}})
+
+        for fields in ({}, {"state": "CLOSED"}, {"baseRefName": "main"}):
+            replies = [reply("old"), reply("new", **fields)]
+            with self.subTest(fields=fields), patch("pr_ready.pr_labels.gh", side_effect=replies) as gh:
+                result = pr_ready.fetch_one("o/r", 7, "release")
+                if fields:
+                    self.assertIsNone(result)
+                else:
+                    self.assertEqual(pr_ready.blockers(result), ["failing: conventions"])
+                self.assertEqual(gh.call_args_list[0], gh.call_args_list[1])
+
+    def test_persistent_mismatches_are_capped_in_contributor_lookups(self):
+        stale = {**node(), "headRefOid": "new", "state": "OPEN", "baseRefName": "main",
+                 "repository": {"nameWithOwner": "o/r"}}
+        stale["commits"]["nodes"][0]["commit"]["oid"] = "old"
+        page = {"nodes": [stale], "pageInfo": {"hasNextPage": False}}
+        for argv, data in ((["--explain", "7"], {"resource": stale}),
+                           (["--author", "alice"], {"user": {"pullRequests": page}})):
+            with (
+                self.subTest(argv=argv),
+                patch("pr_ready.pr_labels.gh", return_value=json.dumps({"data": data})) as gh,
+                patch("pr_ready.pr_labels.repository", return_value="o/r"),
+                contextlib.redirect_stdout(io.StringIO()) as out,
+            ):
+                self.assertEqual(pr_ready.main(argv), 0)
+                self.assertIn(pr_ready.HEAD_CHANGED, out.getvalue())
+                self.assertEqual(gh.call_count, 3)
 
     def test_base_flag_queries_and_reports_custom_target_branch(self):
         calls = []
@@ -604,6 +666,14 @@ class MainTests(unittest.TestCase):
         self.assertEqual(len(seen), 2)
         self.assertIn("after=c1", seen[1])
 
+    def test_closed_label_numbers_are_deduplicated(self):
+        page = {"data": {"repository": {"pullRequests": {
+            "pageInfo": {"hasNextPage": False, "endCursor": None},
+            "nodes": [{"number": 5}, {"number": 5}, {"number": 3}],
+        }}}}
+        with patch("pr_ready.pr_labels.gh", return_value=json.dumps(page)):
+            self.assertEqual(pr_ready.closed_with_label("o/r"), [5, 3])
+
     def test_closed_label_page_without_next_cursor_fails_closed(self):
         page = {"data": {"repository": {"pullRequests": {
             "pageInfo": {"hasNextPage": True, "endCursor": None}, "nodes": [{"number": 5}]}}}}
@@ -624,6 +694,26 @@ class MainTests(unittest.TestCase):
 
 
 class AuthorFetchTests(unittest.TestCase):
+    def test_author_retries_only_pages_with_stale_checks_in_the_requested_repository(self):
+        def reply(nodes, cursor=None):
+            return json.dumps({"data": {"user": {"pullRequests": {
+                "nodes": nodes, "pageInfo": {"hasNextPage": cursor is not None, "endCursor": cursor}
+            }}}})
+
+        fields = {"headRefOid": "new", "repository": {"nameWithOwner": "O/R"}}
+        stale = {**node(), **fields}
+        stale["commits"]["nodes"][0]["commit"]["oid"] = "old"
+        foreign = {**stale, "repository": {"nameWithOwner": "o/other"}}
+        current = {**node(checks=[("conventions", "completed", "failure")]), **fields}
+        current["commits"]["nodes"][0]["commit"]["oid"] = "new"
+        pages = [reply([foreign], "next"), reply([stale], "discard"), reply([current])]
+        with patch("pr_ready.pr_labels.gh", side_effect=pages) as gh:
+            result = pr_ready.fetch_author("o/r", "alice")
+        self.assertEqual([pr["number"] for pr in result], [7])
+        self.assertEqual(pr_ready.blockers(result[0]), ["failing: conventions"])
+        self.assertIn("after=next", gh.call_args_list[1].args)
+        self.assertEqual(gh.call_args_list[1], gh.call_args_list[2])
+
     def test_repeated_pull_number_in_author_pages_is_rejected(self):
         matching = {"repository": {"nameWithOwner": "owner/repo"}, **node()}
         replies = [

@@ -44,6 +44,23 @@ test('search accepts the same spacing as INI input sources', () => {
     assert.deepEqual(actionsForInput('Keypad :', entries), new Set(['Cross']));
 });
 
+test('full Turbo sources find only pulsed bindings while physical inputs still find both modes', () => {
+    const {entries, errors} = parseIni('Cross = TURBO KEY:V\nTriangle = KEY:V\nCircle = TURBO MOUSE:Right\nSquare = TURBO KEY:Keypad :\n');
+    assert.deepEqual(errors, []);
+    assert.deepEqual(actionsForInput('TURBO KEY:V', entries), new Set(['Cross']));
+    assert.deepEqual(actionsForInput(' turbo\t KEY : v ', entries), new Set(['Cross']));
+    assert.deepEqual(actionsForInput('Turbo Mouse : RIGHT', entries), new Set(['Circle']));
+    assert.deepEqual(actionsForInput('TURBO KEY:Keypad :', entries), new Set(['Square']));
+    assert.deepEqual(actionsForInput('KEY:V', entries), new Set(['Cross', 'Triangle']));
+    assert.deepEqual(actionsForInput('v', entries), new Set(['Cross', 'Triangle']));
+    assert.deepEqual(actionsForInput('MOUSE:Right', entries), new Set(['Circle', 'R2']));
+    assert.deepEqual(actionsForInput('TURBO KEY:Q', entries), new Set());
+    assert.deepEqual(actionsForInput('TURBO V', entries), new Set());
+    const unfinished = [{action: 'Cross', type: 'KEY', value: '', mode: 'TURBO'}];
+    assert.deepEqual(actionsForInput('TURBO KEY:', unfinished), new Set());
+    assert.deepEqual(actionsForInput('TURBO KEY:Space', unfinished), new Set());
+});
+
 test('search uses configured alternatives in place of built-ins', () => {
     const {entries} = parseIni('Square = KEY:J\nCross = KEY:Return\nCross = MOUSE:Left\nScreenshot = PAD:L1+R1\n');
     assert.deepEqual(actionsForInput('j', entries), new Set(['Square']));
@@ -195,6 +212,15 @@ test('controller-only files keep guide, paddles, touchpad and shared destination
     assert.equal(serialize(imported.entries, imported.settings, imported.controllerRemaps), source);
 });
 
+test('touchpad halves are destinations for controller buttons and triggers only', () => {
+    const parsed = parseIni('SDLButton:back = touchleft\nSDLAxis:P2:righttrigger = TOUCHRIGHT\n');
+    assert.deepEqual(parsed.errors, []);
+    assert.equal(serialize([], [], parsed.controllerRemaps, parsed.axisRemaps),
+        'SDLButton:back = TouchLeft\nSDLAxis:P2:righttrigger = TouchRight\n');
+    const invalid = parseIni('SDLAxis:leftx = TouchLeft\nScreenshot = PAD:TouchRight\nToggleActions = TouchLeft\n');
+    assert.deepEqual(invalid.errors.map(error => error.line), [1, 2, 3]);
+});
+
 test('unknown, malformed and duplicate controller remaps report their line', () => {
     const source = 'SDLButton:a = Cross\nSDLButton:A = Circle\nSDLButton:leftx = Cross\nSDLButton:b = Cross+Circle\nSDLButton:x = ToggleFullscreen\nSDLButton:y =\nSDLButton: = None\n';
     const imported = parseIni(source);
@@ -223,6 +249,19 @@ test('controller axis remaps survive editing and exporting an imported INI', () 
     const exported = serialize([], [], imported.controllerRemaps, imported.axisRemaps);
     assert.equal(exported, 'SDLButton:a = Circle\nSDLAxis:leftx = RightStickX\nSDLAxis:righty = -RightStickY\nSDLAxis:rightx = None\nSDLAxis:lefttrigger = R2\nSDLAxis:righttrigger = Cross\n');
     assert.deepEqual(parseIni(exported).axisRemaps, imported.axisRemaps);
+});
+
+test('slot remaps are canonicalized and duplicates are rejected within a scope', () => {
+    const source = 'SDLButton:a = Cross\nSDLButton:p1: A = Circle\nSDLAxis:p2:righty = -RightStickY\nSDLAxis:P4:righty = None\n';
+    const parsed = parseIni(source);
+    assert.deepEqual(parsed.errors, []);
+    assert.equal(serialize([], [], parsed.controllerRemaps, parsed.axisRemaps),
+        'SDLButton:a = Cross\nSDLButton:P1:a = Circle\nSDLAxis:P2:righty = -RightStickY\nSDLAxis:P4:righty = None\n');
+    const invalid = parseIni(source + 'SDLAxis:P2:RIGHTY = None\nSDLButton:P5:a = Cross\n');
+    assert.deepEqual(invalid.errors, [
+        {line: 5, message: 'SDLAxis:P2:righty is set more than once.'},
+        {line: 6, message: 'Controller slot must be P1, P2, P3 or P4.'}
+    ]);
 });
 
 test('unknown, malformed and duplicate controller axis remaps report their line', () => {
@@ -628,4 +667,22 @@ test('PAD chords with the same buttons are one binding, as the native parser com
     assert.equal(result.warnings.length, 1);
     assert.match(validate([binding('Screenshot', 'PAD', 'L1+R1'), binding('VolumeUp', 'PAD', 'R1+L1')]).warnings[0].message,
         /^PAD:L1\+R1 controls Screenshot and VolumeUp\.$/u);
+});
+
+test('a larger PAD chord warns about actions on contained chords in either binding order', () => {
+    const {entries} = parseIni('Screenshot = PAD:R1+L1+l1\nToggleMute = PAD:L1\n');
+    for (const order of [entries, entries.toReversed()]) {
+        assert.deepEqual(validate(order).warnings, [{message: 'PAD:L1+R1 controls Screenshot and ToggleMute.'}]);
+        assert.equal(serialize(order), 'Screenshot = PAD:L1+R1\nToggleMute = PAD:L1\n');
+    }
+});
+
+test('shared PAD chords list each action once across exact and shorter alternatives', () => {
+    const {entries} = parseIni('Screenshot = PAD:L1+R1+TouchPad\nVolumeUp = PAD:TouchPad+R1+L1\nToggleMute = PAD:L1+TouchPad\nToggleMute = PAD:R1\n');
+    assert.deepEqual(validate(entries).warnings, [{message: 'PAD:L1+R1+TouchPad controls Screenshot and VolumeUp and ToggleMute.'}]);
+});
+
+test('PAD alternatives for one action and partially overlapping chords are not conflicts', () => {
+    const {entries} = parseIni('Screenshot = PAD:L1+R1\nScreenshot = PAD:L1\nToggleMute = PAD:R1+Options\n');
+    assert.deepEqual(validate(entries).warnings, []);
 });

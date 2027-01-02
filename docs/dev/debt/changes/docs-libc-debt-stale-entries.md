@@ -6,4 +6,4 @@
 
 ## change [_WStod, _WStof and _WStold]
 
-- [_WStod, _WStof and _WStold](../../../core/libs/prx/libc/src/Strings.cpp) (libc) run `_Stodx`, `_Stofx` and `_Stoldx` on the leading ASCII characters, as `wcstod` does, where the console's `libc.prx` parses the wide text itself, so the `_Stod` entry above applies to them.
+- [_WStod, _WStof and _WStold](../../../core/libs/prx/libc/src/Strings.cpp) (libc) parse only the leading ASCII characters. The console module parses wide text directly. The `_Stod` entry above also applies to the double wrapper.

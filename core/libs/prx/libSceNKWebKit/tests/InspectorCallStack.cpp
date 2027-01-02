@@ -1,43 +1,35 @@
+#include "InspectorTestSupport.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
+#include <new>
 #include <source_location>
 #include <stdexcept>
+#include <string>
 #include <type_traits>
 #include <utility>
 
 using NKWebKit::InspectorAbi::AsyncStackTrace;
 using NKWebKit::InspectorAbi::AsyncStackTraceState;
 using NKWebKit::InspectorAbi::ScriptCallFrame;
+using NKWebKit::InspectorAbi::ScriptCallFrame610;
+using NKWebKit::InspectorAbi::ScriptCallFrame613;
 using NKWebKit::InspectorAbi::ScriptCallStack;
+using NKWebKit::InspectorAbi::ScriptCallStackOf;
 using NKWebKit::InspectorAbi::ScriptCallStackRef;
 using NKWebKit::WtfAbi::String;
 using NKWebKit::WtfAbi::StringImpl;
+using namespace InspectorTest;
 
 namespace {
-
-void Require(bool condition, std::source_location location = std::source_location::current()) {
-    if (!condition) {
-        std::fprintf(stderr, "Inspector call stack check failed at line %u\n", location.line());
-        std::abort();
-    }
-}
-
-template<class Function>
-void RequireThrows(Function function) {
-    bool threw = false;
-    try {
-        function();
-    } catch (const std::exception&) {
-        threw = true;
-    }
-    Require(threw);
-}
 
 using TraceCall = void (APS5_VABI *)(AsyncStackTrace*);
 using TraceCallDepth = void (APS5_VABI *)(AsyncStackTrace*, std::size_t);
@@ -377,7 +369,7 @@ void TestStackAtAndSize() {
     Require(_ZNK9Inspector15ScriptCallStack4sizeEv(stack) == 3);
     for (unsigned i = 0; i < 3; ++i)
         Require(&_ZNK9Inspector15ScriptCallStack2atEm(stack, i) == &stack->frames.buffer[i]);
-    RequireThrows([&] { _ZNK9Inspector15ScriptCallStack2atEm(stack, 3); });
+    RequireThrows<std::out_of_range>([&] { _ZNK9Inspector15ScriptCallStack2atEm(stack, 3); });
     ReleaseStack(stack);
 }
 
@@ -652,7 +644,7 @@ void TestRemoveWithoutChildren() {
     fixture.parent->childCount = 0;
     const unsigned parentRefs = fixture.parent->refCount;
     const unsigned stackRefs = fixture.childStack->refCount;
-    RequireThrows([&] { _ZN9Inspector15AsyncStackTrace6removeEv(fixture.child); });
+    RequireThrows<std::logic_error>([&] { _ZN9Inspector15AsyncStackTrace6removeEv(fixture.child); });
     Require(fixture.child->parent == fixture.parent);
     Require(fixture.childStack->parentStackTrace == fixture.parent);
     Require(fixture.parent->refCount == parentRefs);
@@ -883,61 +875,316 @@ void TestNulls() {
     TextImpl preRedirect(Text8("redirect"));
     ScriptCallFrame frame = MakeFrame(functionName, scriptName, preRedirect, 0, 1, 2);
 
-    RequireThrows([] { _ZN9Inspector15AsyncStackTrace18didCancelAsyncCallEv(nullptr); });
-    RequireThrows([] { _ZN9Inspector15AsyncStackTrace20didDispatchAsyncCallEv(nullptr); });
-    RequireThrows([] { _ZN9Inspector15AsyncStackTrace21willDispatchAsyncCallEm(nullptr, 1); });
-    RequireThrows([] { _ZN9Inspector15AsyncStackTrace6removeEv(nullptr); });
-    RequireThrows([] { _ZN9Inspector15AsyncStackTrace8truncateEm(nullptr, 1); });
-    RequireThrows([] { _ZN9Inspector15AsyncStackTraceD1Ev(nullptr); });
-    RequireThrows([] { _ZN9Inspector15AsyncStackTraceD2Ev(nullptr); });
-    RequireThrows([&] { _ZN9Inspector15ScriptCallFrameC1ERKS0_(nullptr, &frame); });
-    RequireThrows([&] { _ZN9Inspector15ScriptCallFrameC1ERKS0_(&frame, nullptr); });
-    RequireThrows([&] { _ZN9Inspector15ScriptCallFrameC2ERKS0_(nullptr, &frame); });
-    RequireThrows([&] { _ZN9Inspector15ScriptCallFrameC2ERKS0_(&frame, nullptr); });
-    RequireThrows([] { _ZN9Inspector15ScriptCallFrameD1Ev(nullptr); });
-    RequireThrows([] { _ZN9Inspector15ScriptCallFrameD2Ev(nullptr); });
-    RequireThrows([&] { _ZN9Inspector15ScriptCallFrameaSERKS0_(nullptr, &frame); });
-    RequireThrows([&] { _ZN9Inspector15ScriptCallFrameaSERKS0_(&frame, nullptr); });
-    RequireThrows([] { _ZN9Inspector15ScriptCallStackC1Ev(nullptr); });
-    RequireThrows([] { _ZN9Inspector15ScriptCallStackC2Ev(nullptr); });
-    RequireThrows([] { _ZN9Inspector15ScriptCallStackD1Ev(nullptr); });
-    RequireThrows([] { _ZN9Inspector15ScriptCallStackD2Ev(nullptr); });
-    RequireThrows([] { _ZNK9Inspector15AsyncStackTrace8isLockedEv(nullptr); });
-    RequireThrows([] { _ZNK9Inspector15AsyncStackTrace9isPendingEv(nullptr); });
-    RequireThrows([] { _ZNK9Inspector15ScriptCallFrame8isNativeEv(nullptr); });
-    RequireThrows([] { _ZNK9Inspector15ScriptCallStack23firstNonNativeCallFrameEv(nullptr); });
-    RequireThrows([] { _ZNK9Inspector15ScriptCallStack2atEm(nullptr, 0); });
-    RequireThrows([&] { _ZNK9Inspector15ScriptCallStack7isEqualEPS0_(nullptr, nullptr); });
+    RequireThrows<std::invalid_argument>([] { _ZN9Inspector15AsyncStackTrace18didCancelAsyncCallEv(nullptr); });
+    RequireThrows<std::invalid_argument>([] { _ZN9Inspector15AsyncStackTrace20didDispatchAsyncCallEv(nullptr); });
+    RequireThrows<std::invalid_argument>([] { _ZN9Inspector15AsyncStackTrace21willDispatchAsyncCallEm(nullptr, 1); });
+    RequireThrows<std::invalid_argument>([] { _ZN9Inspector15AsyncStackTrace6removeEv(nullptr); });
+    RequireThrows<std::invalid_argument>([] { _ZN9Inspector15AsyncStackTrace8truncateEm(nullptr, 1); });
+    RequireThrows<std::invalid_argument>([] { _ZN9Inspector15AsyncStackTraceD1Ev(nullptr); });
+    RequireThrows<std::invalid_argument>([] { _ZN9Inspector15AsyncStackTraceD2Ev(nullptr); });
+    RequireThrows<std::invalid_argument>([&] { _ZN9Inspector15ScriptCallFrameC1ERKS0_(nullptr, &frame); });
+    RequireThrows<std::invalid_argument>([&] { _ZN9Inspector15ScriptCallFrameC1ERKS0_(&frame, nullptr); });
+    RequireThrows<std::invalid_argument>([&] { _ZN9Inspector15ScriptCallFrameC2ERKS0_(nullptr, &frame); });
+    RequireThrows<std::invalid_argument>([&] { _ZN9Inspector15ScriptCallFrameC2ERKS0_(&frame, nullptr); });
+    RequireThrows<std::invalid_argument>([] { _ZN9Inspector15ScriptCallFrameD1Ev(nullptr); });
+    RequireThrows<std::invalid_argument>([] { _ZN9Inspector15ScriptCallFrameD2Ev(nullptr); });
+    RequireThrows<std::invalid_argument>([&] { _ZN9Inspector15ScriptCallFrameaSERKS0_(nullptr, &frame); });
+    RequireThrows<std::invalid_argument>([&] { _ZN9Inspector15ScriptCallFrameaSERKS0_(&frame, nullptr); });
+    RequireThrows<std::invalid_argument>([] { _ZN9Inspector15ScriptCallStackC1Ev(nullptr); });
+    RequireThrows<std::invalid_argument>([] { _ZN9Inspector15ScriptCallStackC2Ev(nullptr); });
+    RequireThrows<std::invalid_argument>([] { _ZN9Inspector15ScriptCallStackD1Ev(nullptr); });
+    RequireThrows<std::invalid_argument>([] { _ZN9Inspector15ScriptCallStackD2Ev(nullptr); });
+    RequireThrows<std::invalid_argument>([] { _ZNK9Inspector15AsyncStackTrace8isLockedEv(nullptr); });
+    RequireThrows<std::invalid_argument>([] { _ZNK9Inspector15AsyncStackTrace9isPendingEv(nullptr); });
+    RequireThrows<std::invalid_argument>([] { _ZNK9Inspector15ScriptCallFrame8isNativeEv(nullptr); });
+    RequireThrows<std::invalid_argument>([] { _ZNK9Inspector15ScriptCallStack23firstNonNativeCallFrameEv(nullptr); });
+    RequireThrows<std::invalid_argument>([] { _ZNK9Inspector15ScriptCallStack2atEm(nullptr, 0); });
+    RequireThrows<std::invalid_argument>([&] { _ZNK9Inspector15ScriptCallStack7isEqualEPS0_(nullptr, nullptr); });
+}
+
+template<typename TReference>
+std::string Json(const TReference& value) {
+    return InspectorTest::Serialize(value.ptr);
+}
+
+template<typename Layout>
+struct Guarded {
+    static constexpr unsigned char Guard = 0xCD;
+    alignas(Layout) unsigned char bytes[64];
+    Guarded() { std::memset(bytes, Guard, sizeof(bytes)); }
+    Layout* Get() { return reinterpret_cast<Layout*>(bytes); }
+    bool IsUntouchedFrom(std::size_t offset) const { return std::all_of(bytes + offset, bytes + sizeof(bytes), [](unsigned char byte) { return byte == Guard; }); }
+};
+
+template<typename Frame>
+ScriptCallFrame* Exported(Frame* frame) {
+    return reinterpret_cast<ScriptCallFrame*>(frame);
+}
+
+template<typename Frame>
+ScriptCallStack* Exported(ScriptCallStackOf<Frame>* stack) {
+    return reinterpret_cast<ScriptCallStack*>(stack);
+}
+
+template<typename Frame>
+Frame MakeEarlierFrame(TextImpl& functionName, TextImpl& scriptName, unsigned number) {
+    return {MakeString(functionName), MakeString(scriptName), number, number + 1, number + 2};
+}
+
+template<typename Frame>
+void TestEarlierFrame() {
+    TextImpl functionName(Text8("function"));
+    TextImpl scriptName(Text8("script.js"));
+    TextImpl otherName(Text8("other.js"));
+    Frame source = MakeEarlierFrame<Frame>(functionName, scriptName, 7);
+    Require(_ZNK9Inspector15ScriptCallFrame8sourceIDEv(&source) == 7);
+    Require(_ZNK9Inspector15ScriptCallFrame10lineNumberEv(&source) == 8);
+    Require(_ZNK9Inspector15ScriptCallFrame12columnNumberEv(&source) == 9);
+    Require(!_ZNK9Inspector15ScriptCallFrame8isNativeEv(Exported(&source)));
+
+    for (const auto copyConstruct : {&_ZN9Inspector15ScriptCallFrameC1ERKS0_, &_ZN9Inspector15ScriptCallFrameC2ERKS0_}) {
+        Guarded<Frame> copy;
+        copyConstruct(Exported(copy.Get()), Exported(&source));
+        Require(copy.Get()->functionName.impl == &functionName.value && copy.Get()->scriptName.impl == &scriptName.value);
+        Require(copy.Get()->sourceID == 7 && copy.Get()->lineNumber == 8 && copy.Get()->column == 9);
+        Require(copy.IsUntouchedFrom(offsetof(Frame, column) + sizeof(unsigned)));
+        Require(functionName.value.refCount == 6 && scriptName.value.refCount == 6);
+        _ZN9Inspector15ScriptCallFrameD1Ev(Exported(copy.Get()));
+        Require(functionName.value.refCount == 4 && scriptName.value.refCount == 4);
+    }
+
+    Guarded<Frame> target;
+    ::new (target.bytes) Frame(MakeEarlierFrame<Frame>(functionName, otherName, 20));
+    Require(&_ZN9Inspector15ScriptCallFrameaSERKS0_(Exported(target.Get()), Exported(&source)) == Exported(target.Get()));
+    Require(target.Get()->scriptName.impl == &scriptName.value && otherName.value.refCount == 2);
+    Require(target.Get()->sourceID == 7 && target.Get()->lineNumber == 8 && target.Get()->column == 9);
+    Require(target.IsUntouchedFrom(sizeof(Frame)));
+    _ZN9Inspector15ScriptCallFrameD2Ev(Exported(target.Get()));
+    Require(functionName.value.refCount == 4 && scriptName.value.refCount == 4);
+}
+
+template<typename Frame>
+void TestEarlierInspectorObjects() {
+    TextImpl run(Text8("run"));
+    TextImpl page(Text8("page.js"));
+    TextImpl native(Text8("[native code]"));
+    Frame frame = MakeEarlierFrame<Frame>(run, page, 7);
+    Frame other = MakeEarlierFrame<Frame>(run, page, 7);
+    const auto areEqual = [&] { return _ZNK9Inspector15ScriptCallFrame7isEqualERKS0_(Exported(&frame), *Exported(&other)); };
+    Require(areEqual());
+    other.sourceID = std::numeric_limits<decltype(other.sourceID)>::max();
+    Require(areEqual());
+    ++other.lineNumber;
+    Require(!areEqual());
+    --other.lineNumber;
+    ++other.column;
+    Require(!areEqual());
+    --other.column;
+    std::swap(other.functionName, other.scriptName);
+    Require(!areEqual());
+
+    const std::string firstText = R"({"functionName":"[native code]","url":"[native code]","scriptId":"20","lineNumber":21,"columnNumber":22})";
+    const std::string secondText = R"({"functionName":"page.js","url":"run","scriptId":")" + std::to_string(other.sourceID) + R"(","lineNumber":8,"columnNumber":9})";
+    Require(Json(_ZNK9Inspector15ScriptCallFrame20buildInspectorObjectEv(Exported(&other))) == secondText);
+    auto* buffer = static_cast<Frame*>(_ZN3WTF10fastMallocEm(sizeof(Frame) * 2));
+    ::new (buffer) Frame(MakeEarlierFrame<Frame>(native, native, 20));
+    ::new (buffer + 1) Frame(other);
+    ScriptCallStackOf<Frame> stack{1, {buffer, 2, 2}};
+    const std::string frames = "[" + firstText + "," + secondText + "]";
+    Require(Json(_ZNK9Inspector15ScriptCallStack19buildInspectorArrayEv(Exported(&stack))) == frames);
+    AsyncStackTrace parent{1, Exported(&stack), nullptr, 1, AsyncStackTraceState::Pending, true, true};
+    AsyncStackTrace child{1, Exported(&stack), &parent, 0, AsyncStackTraceState::Pending, false, true};
+    const std::string parentText = R"({"callFrames":)" + frames + R"(,"truncated":true,"topCallFrameIsBoundary":true})";
+    Require(Json(_ZNK9Inspector15AsyncStackTrace20buildInspectorObjectEv(&child)) == R"({"callFrames":)" + frames + R"(,"topCallFrameIsBoundary":true,"parentStackTrace":)" + parentText + "}");
+    _ZN9Inspector15ScriptCallStackD1Ev(Exported(&stack));
+    Require(native.value.refCount == 2 && run.value.refCount == 6);
+}
+
+template<typename Frame>
+void FillEarlierStack(ScriptCallStackOf<Frame>& stack, TextImpl& functionName, TextImpl& firstScript, TextImpl& otherScript) {
+    auto* buffer = static_cast<Frame*>(_ZN3WTF10fastMallocEm(sizeof(Frame) * 200));
+    for (unsigned i = 0; i < 200; ++i) ::new (buffer + i) Frame(MakeEarlierFrame<Frame>(functionName, i ? otherScript : firstScript, i));
+    stack.frames = {buffer, 200, 200};
+}
+
+template<typename Frame>
+void TestEarlierStack() {
+    TextImpl functionName(Text8("function"));
+    TextImpl nativeName(Text8("[native code]"));
+    TextImpl scriptName(Text8("script.js"));
+    {
+        auto created = _ZN9Inspector15ScriptCallStack6createEv();
+        const auto& stack = *reinterpret_cast<const ScriptCallStackOf<Frame>*>(created.ptr);
+        Require(stack.refCount == 1 && !stack.frames.buffer && !stack.frames.capacity && !stack.frames.size);
+        FillEarlierStack(*reinterpret_cast<ScriptCallStackOf<Frame>*>(created.ptr), functionName, nativeName, scriptName);
+        Require(functionName.value.refCount == 402);
+    }
+    Require(functionName.value.refCount == 2 && nativeName.value.refCount == 2 && scriptName.value.refCount == 2);
+
+    Guarded<ScriptCallStackOf<Frame>> first;
+    Guarded<ScriptCallStackOf<Frame>> second;
+    _ZN9Inspector15ScriptCallStackC1Ev(Exported(first.Get()));
+    _ZN9Inspector15ScriptCallStackC2Ev(Exported(second.Get()));
+    Require(first.Get()->refCount == 1 && !first.Get()->frames.buffer && !first.Get()->frames.size);
+    Require(first.IsUntouchedFrom(24) && second.IsUntouchedFrom(24));
+    FillEarlierStack(*first.Get(), functionName, nativeName, scriptName);
+    FillEarlierStack(*second.Get(), functionName, nativeName, scriptName);
+    Frame* const frames = first.Get()->frames.buffer;
+    Require(_ZNK9Inspector15ScriptCallStack4sizeEv(first.Get()) == 200);
+    Require(&_ZNK9Inspector15ScriptCallStack2atEm(Exported(first.Get()), 199) == Exported(frames + 199));
+    Require(_ZNK9Inspector15ScriptCallStack23firstNonNativeCallFrameEv(Exported(first.Get())) == Exported(frames + 1));
+
+    const auto areEqual = [&] { return _ZNK9Inspector15ScriptCallStack7isEqualEPS0_(Exported(first.Get()), Exported(second.Get())); };
+    Require(areEqual());
+    frames[199].sourceID = 1;
+    Require(areEqual());
+    ++frames[199].column;
+    Require(!areEqual());
+    --frames[199].column;
+    ++frames[199].lineNumber;
+    Require(!areEqual());
+    --frames[199].lineNumber;
+    std::swap(frames[199].scriptName, frames[0].scriptName);
+    Require(!areEqual());
+    std::swap(frames[199].scriptName, frames[0].scriptName);
+    std::swap(frames[199].scriptName, frames[199].functionName);
+    Require(!areEqual());
+
+    _ZN9Inspector15ScriptCallStackD1Ev(Exported(first.Get()));
+    _ZN9Inspector15ScriptCallStackD2Ev(Exported(second.Get()));
+    Require(functionName.value.refCount == 2 && nativeName.value.refCount == 2 && scriptName.value.refCount == 2);
+    Require(first.IsUntouchedFrom(24) && second.IsUntouchedFrom(24));
+}
+
+template<typename Frame>
+void TestEarlierTrace() {
+    Guarded<ScriptCallStackOf<Frame>> stack;
+    _ZN9Inspector15ScriptCallStackC1Ev(Exported(stack.Get()));
+    for (ScriptCallStack* const childStack : {Exported(stack.Get()), static_cast<ScriptCallStack*>(nullptr)}) {
+        AsyncStackTrace parent{2, Exported(stack.Get()), nullptr, 1, AsyncStackTraceState::Pending, false, true};
+        AsyncStackTrace child{1, childStack, &parent, 0, AsyncStackTraceState::Pending, false, true};
+        _ZN9Inspector15AsyncStackTrace6removeEv(&child);
+        Require(!child.parent && child.callStack == childStack);
+        Require(parent.refCount == 1 && !parent.childCount);
+        Require(stack.Get()->refCount == 1 && stack.IsUntouchedFrom(24));
+    }
+}
+
+template<typename Frame>
+void TestEarlierLayout() {
+    TestEarlierFrame<Frame>();
+    TestEarlierInspectorObjects<Frame>();
+    TestEarlierStack<Frame>();
+    TestEarlierTrace<Frame>();
+}
+
+void TestFrameIsEqual() {
+    TextImpl name(Text8("name"));
+    TextImpl sameName(Text16(u"name", 4));
+    TextImpl other(Text8("other"));
+    const ScriptCallFrame frame = MakeFrame(name, name, name, 1, 2, 3);
+    const auto equals = [&frame](const ScriptCallFrame& candidate) {
+        const bool isEqual = _ZNK9Inspector15ScriptCallFrame7isEqualERKS0_(&frame, candidate);
+        Require(reinterpret_cast<bool (APS5_VABI *)(const ScriptCallFrame*, const ScriptCallFrame*)>(reinterpret_cast<void*>(&_ZNK9Inspector15ScriptCallFrameeqERKS0_))(&frame, &candidate) == isEqual);
+        return isEqual;
+    };
+    Require(equals(frame));
+    Require(equals(MakeFrame(sameName, sameName, sameName, 1, 2, 3)));
+    Require(equals(MakeFrame(name, name, name, 9, 2, 3)));
+    Require(!equals(MakeFrame(other, name, name, 1, 2, 3)));
+    Require(!equals(MakeFrame(name, other, name, 1, 2, 3)));
+    Require(!equals(MakeFrame(name, name, other, 1, 2, 3)));
+    Require(!equals(MakeFrame(name, name, name, 1, 9, 3)));
+    Require(!equals(MakeFrame(name, name, name, 1, 2, 9)));
+    Require(!equals(EmptyFrame()));
+    RequireThrows<std::invalid_argument>([&frame] { _ZNK9Inspector15ScriptCallFrame7isEqualERKS0_(nullptr, frame); });
+}
+
+void TestInspectorObjects() {
+    const std::string firstText = R"({"functionName":"run","url":"page.js","scriptId":"4294967295","lineNumber":7,"columnNumber":-1})";
+    const std::string emptyText = R"({"functionName":"","url":"","scriptId":"0","lineNumber":0,"columnNumber":0})";
+    const std::string nativeText = R"({"functionName":"","url":"[native code]","scriptId":"0","lineNumber":0,"columnNumber":0})";
+    TextImpl run(Text8("run"));
+    TextImpl page(Text8("page.js"));
+    TextImpl native(Text8("[native code]"));
+    const ScriptCallFrame frames[2] = {MakeFrame(run, page, run, 0xFFFFFFFFu, 7, 0xFFFFFFFFu), EmptyFrame()};
+    const ScriptCallFrame nativeFrame = MakeNativeFrame(native);
+    Require(Json(_ZNK9Inspector15ScriptCallFrame20buildInspectorObjectEv(&frames[0])) == firstText);
+    Require(Json(_ZNK9Inspector15ScriptCallFrame20buildInspectorObjectEv(&frames[1])) == emptyText);
+    Require(run.value.refCount == 6 && page.value.refCount == 4);
+
+    ScriptCallStack* const empty = NewStack(nullptr, 0);
+    ScriptCallStack* const leafStack = NewStack(frames, 2);
+    ScriptCallStack* const middleStack = NewStack(frames, 2);
+    ScriptCallStack* const rootStack = NewStack(&nativeFrame, 1);
+    const std::string leafFrames = "[" + firstText + "," + emptyText + "]";
+    Require(Json(_ZNK9Inspector15ScriptCallStack19buildInspectorArrayEv(empty)) == "[]");
+    Require(Json(_ZNK9Inspector15ScriptCallStack19buildInspectorArrayEv(leafStack)) == leafFrames);
+
+    AsyncStackTrace* const root = MakeTrace(rootStack, nullptr, AsyncStackTraceState::Pending, true);
+    AsyncStackTrace* const middle = MakeTrace(middleStack, root, AsyncStackTraceState::Pending, true);
+    AsyncStackTrace* const leaf = MakeTrace(leafStack, middle, AsyncStackTraceState::Pending, true);
+    const auto text = [](const AsyncStackTrace* trace) { return Json(_ZNK9Inspector15AsyncStackTrace20buildInspectorObjectEv(trace)); };
+    const std::string rootText = R"({"callFrames":[)" + nativeText + R"(],"topCallFrameIsBoundary":true})";
+    Require(text(root) == rootText);
+    middle->truncated = true;
+    const std::string middleText = R"({"callFrames":)" + leafFrames + R"(,"truncated":true,"parentStackTrace":)" + rootText + "}";
+    Require(text(middle) == middleText);
+    Require(text(leaf) == R"({"callFrames":)" + leafFrames + R"(,"parentStackTrace":)" + middleText + "}");
+    root->truncated = true;
+    Require(text(root) == R"({"callFrames":[)" + nativeText + R"(],"truncated":true,"topCallFrameIsBoundary":true})");
+    root->callStack = empty;
+    RequireThrows<std::out_of_range>([root] { _ZNK9Inspector15AsyncStackTrace20buildInspectorObjectEv(root); });
+    RequireThrows<std::invalid_argument>([] { _ZNK9Inspector15AsyncStackTrace20buildInspectorObjectEv(nullptr); });
+    RequireThrows<std::invalid_argument>([] { _ZNK9Inspector15ScriptCallStack19buildInspectorArrayEv(nullptr); });
+    RequireThrows<std::invalid_argument>([] { _ZNK9Inspector15ScriptCallFrame20buildInspectorObjectEv(nullptr); });
+    root->callStack = rootStack;
+    for (AsyncStackTrace* const trace : {leaf, middle, root}) ReleaseTrace(trace);
+    for (ScriptCallStack* const stack : {empty, leafStack, middleStack, rootStack}) ReleaseStack(stack);
+    Require(run.value.refCount == 6 && page.value.refCount == 4 && native.value.refCount == 4);
 }
 
 }
 
 int main() {
-    TestFrameCopies();
-    TestFrameAssignment();
-    TestFrameDestruction();
-    TestFrameAccessors();
-    TestIsNative();
-    TestStackCreate();
-    TestStackConstruct();
-    TestStackAtAndSize();
-    TestFirstNonNative();
-    TestStackIsEqual();
-    TestStackDestructionParentHeld();
-    TestStackDestructionLastParent();
-    TestTraceState();
-    TestDidDispatch();
-    TestDidCancel();
-    TestRemoveWithoutParent();
-    TestRemoveWithoutChildren();
-    TestTruncateDepthNotReached();
-    TestTruncateNewRootWithoutParent();
-    TestTruncateNoLockedAncestor();
-    TestTruncateLockedAncestor();
-    TestTruncateTwoClones();
-    TestWillDispatch();
-    TestTraceDestructionWithParent();
-    TestTraceDestructionWithoutParent();
-    TestNulls();
+    for (const std::uint32_t version : {0x03200000U, 0x05000000U}) {
+        ProgramSdkVersion::Set(version);
+        TestEarlierLayout<ScriptCallFrame610>();
+    }
+    for (const std::uint32_t version : {0U, 0x06000000U, 0x08000000U}) {
+        ProgramSdkVersion::Set(version);
+        TestEarlierLayout<ScriptCallFrame613>();
+    }
+    ProgramSdkVersion::Set(0x09000000);
+    RunTests({
+        &TestFrameCopies,
+        &TestFrameAssignment,
+        &TestFrameDestruction,
+        &TestFrameAccessors,
+        &TestIsNative,
+        &TestStackCreate,
+        &TestStackConstruct,
+        &TestStackAtAndSize,
+        &TestFirstNonNative,
+        &TestStackIsEqual,
+        &TestStackDestructionParentHeld,
+        &TestStackDestructionLastParent,
+        &TestTraceState,
+        &TestDidDispatch,
+        &TestDidCancel,
+        &TestRemoveWithoutParent,
+        &TestRemoveWithoutChildren,
+        &TestTruncateDepthNotReached,
+        &TestTruncateNewRootWithoutParent,
+        &TestTruncateNoLockedAncestor,
+        &TestTruncateLockedAncestor,
+        &TestTruncateTwoClones,
+        &TestWillDispatch,
+        &TestTraceDestructionWithParent,
+        &TestTraceDestructionWithoutParent,
+        &TestFrameIsEqual,
+        &TestInspectorObjects,
+        &TestNulls,
+    });
     std::printf("Inspector call frames, call stacks and async stack traces passed\n");
 }

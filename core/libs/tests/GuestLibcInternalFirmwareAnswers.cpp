@@ -163,6 +163,15 @@ static void TestGentime() {
     Require(GentimeCall(base, 'z', buffer, &text) == 5 && text == buffer && std::memcmp(buffer, expected, 6) == 0, "_Gentime gave a wrong zone offset");
 }
 
+static bool DaystoThrows(int year, int month) {
+    try {
+        _Daysto_nid_postfix(year, month);
+    } catch (const std::out_of_range&) {
+        return true;
+    }
+    return false;
+}
+
 static void TestDaysto() {
     Require(_Daysto_nid_postfix(1, 0) == 0, "_Daysto(1, 0)");
     Require(_Daysto_nid_postfix(1, 1) == 31, "_Daysto(1, 1)");
@@ -183,6 +192,10 @@ static void TestDaysto() {
     Require(_Daysto_nid_postfix(Lowest + 4, 0) == 536870913 && _Daysto_nid_postfix(Lowest + 4, 11) == 536871248, "the last wrapping year");
     Require(_Daysto_nid_postfix(Lowest + 5, 0) == 536870912 && _Daysto_nid_postfix(Lowest + 5, 11) == 536871246, "the first year whose 4 - year fits in int");
     Require(_Daysto_nid_postfix(Highest, 0) == 536870911 && _Daysto_nid_postfix(Highest, 11) == 536871245, "the highest year");
+    Require(_Daysto_nid_postfix(104, 0) == 25 && _Daysto_nid_postfix(104, 12) == 25 && _Daysto_nid_postfix(104, -1) == 25, "the entries beside the leap table add no days");
+    Require(_Daysto_nid_postfix(2024, 12) == 505 && _Daysto_nid_postfix(2024, -1) == 505, "every leap year reads the same entries beside the table");
+    Require(DaystoThrows(104, 13) && DaystoThrows(104, -2), "a month further outside the leap table did not throw");
+    Require(DaystoThrows(103, 12) && DaystoThrows(103, -1) && DaystoThrows(0, 12), "a month outside the common table did not throw");
 }
 
 static void TestTtotm() {

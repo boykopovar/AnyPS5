@@ -43,7 +43,7 @@ struct LayoutSizes {
 std::uint64_t ReadQuad(const void* source, std::size_t offset, const char* function) {
     std::uint64_t value = 0;
     if (!GuestCopyIn_nid_no_patch(&value, static_cast<const unsigned char*>(source) + offset, sizeof(value))) {
-        NotImplemented_nid_no_patch(function);
+        GuestFault_nid_no_patch(function);
     }
     return value;
 }
@@ -248,7 +248,7 @@ extern "C" {
 
 int APS5_VABI sceSdecCreateSwHevc(const void* param) {
     std::uint32_t first = 0;
-    if (!GuestCopyIn_nid_no_patch(&first, param, sizeof(first))) NotImplemented_nid_no_patch(__func__);
+    if (!GuestCopyIn_nid_no_patch(&first, param, sizeof(first))) GuestFault_nid_no_patch(__func__);
     if (first != 1) return SCE_SDEC_SW_HEVC_UNSUPPORTED_PARAM;
     NotImplemented_nid_no_patch(__func__);
     return 0;
@@ -260,7 +260,7 @@ int APS5_VABI sceSdecDestroySwHevc(void* handle) {
     if (ReadQuad(handle, 0x8, __func__) != 0) {
         const std::uint64_t cleared = 0;
         auto* field = static_cast<unsigned char*>(handle) + 0x8;
-        if (!GuestCopyOut_nid_no_patch(field, &cleared, sizeof(cleared))) NotImplemented_nid_no_patch(__func__);
+        if (!GuestCopyOut_nid_no_patch(field, &cleared, sizeof(cleared))) GuestFault_nid_no_patch(__func__);
     }
     return 0;
 }

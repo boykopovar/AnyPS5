@@ -16,6 +16,13 @@ enum class ColorType : std::uint8_t {
     Rgba = 6,
 };
 
+struct ColorInformation {
+    std::uint8_t primaries;
+    std::uint8_t transfer;
+    std::uint8_t matrix;
+    bool fullRange;
+};
+
 struct Header {
     std::uint32_t width;
     std::uint32_t height;
@@ -23,6 +30,7 @@ struct Header {
     ColorType colorType;
     bool interlaced;
     bool hasTransparency;
+    std::optional<ColorInformation> colorInformation;
 };
 
 struct Image {

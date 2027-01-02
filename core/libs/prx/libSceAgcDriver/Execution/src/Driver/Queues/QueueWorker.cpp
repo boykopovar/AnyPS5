@@ -76,6 +76,7 @@ void Driver::deferCompletion(const Submission& submission) {
         if (queue0Executing != 0) received = std::min(received, queue0Executing);
         queue0Uncommitted.push_back(received);
         queue0Deferred.insert(submission.serial);
+        queue0ExecutingSerial = 0;
     }
     completionDeferred() = true;
     static const bool traceGpu = std::getenv("APS5_TRACE_GPU") != nullptr;
@@ -86,7 +87,7 @@ void Driver::deferCompletion(const Submission& submission) {
 }
 
 void Driver::submitOpenWork(const std::shared_ptr<SubmissionProgress>& progress, SubmitCause cause) {
-    const bool work = !deferredLabels().labels.empty() || Graphics::Recorder::PendingLabelSince().has_value() || Graphics::Recorder::RecordedWorkSinceSubmit() != 0;
+    const bool work = !deferredLabels().labels.empty() || Graphics::Recorder::PendingLabelSince().has_value() || Graphics::Recorder::HasOpenWork();
     if (!work && !progress) return;
     ++submissionCosts(0).endSubmits;
     GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::End);
@@ -406,7 +407,7 @@ void Driver::run(std::uint32_t id) noexcept {
                 if (profile && submission.enqueuedAt != std::chrono::steady_clock::time_point{}) costs.dequeueNs += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - submission.enqueuedAt).count());
             }
             retireLabelTakes(id, submission.received);
-            execute(submission);
+            if (!executeRewrittenRoot(submission)) execute(submission);
             if (submission.progress && submission.rewindTail == nullptr && !completionDeferred()) submitOpenWork(submission.progress, SubmitCause::EndOfSubmission);
             if (traceGpu) std::fprintf(stderr, "[gpu] %.1f done serial=%llu queue=0x%x\n", TraceMs(), static_cast<unsigned long long>(submission.serial), id);
             const auto completeStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};

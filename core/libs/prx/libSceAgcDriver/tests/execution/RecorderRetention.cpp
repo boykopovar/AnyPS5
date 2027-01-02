@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/BdaResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/QueueSubmitter.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
 #ifdef APS5_AGC_ALLOCATION_COUNT
@@ -61,6 +62,11 @@ constexpr std::uint64_t InnerWrite = 0x7f0000020000ull;
 constexpr std::uint64_t HeldLabel = 0x7f0000050000ull;
 constexpr std::size_t HeldKeptBytes = 4096;
 
+VkResult WaitDeviceIdle(const Graphics::Context& context) {
+    const Graphics::QueueAccess access(context.queue);
+    return context.Function<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(context.device);
+}
+
 struct Hold {
     explicit Hold(const Graphics::Context& context) : context(context) {
         try {
@@ -75,7 +81,7 @@ struct Hold {
     }
     ~Hold() {
         Release();
-        static_cast<void>(context.Function<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(context.device));
+        static_cast<void>(WaitDeviceIdle(context));
         context.Function<PFN_vkDestroySemaphore>("vkDestroySemaphore")(context.device, semaphore, nullptr);
     }
     Hold(const Hold&) = delete;
@@ -200,7 +206,7 @@ Outcome HeldSubmit(const Graphics::Context& context, std::size_t failAfter) {
         outcome.keptOpen = recorder.Recording();
         outcome.lostWhileHeld = watch.expired();
         hold.Release();
-        if (context.Function<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(context.device) != VK_SUCCESS) Fail("a held submit, failing allocation " + std::to_string(failAfter) + ": the device idle before the marker read failed");
+        if (WaitDeviceIdle(context) != VK_SUCCESS) Fail("a held submit, failing allocation " + std::to_string(failAfter) + ": the device idle before the marker read failed");
         outcome.executed = marker.Executed();
         Drain(recorder, "a held submit");
     }
@@ -312,7 +318,7 @@ Outcome GrowingSubmit(const Graphics::Context& context, std::size_t submits, std
         outcome.lostWhileHeld = watch.expired();
         earlierLost = static_cast<std::size_t>(std::count_if(earlier.begin(), earlier.end(), [](const auto& object) { return object.expired(); }));
         hold.Release();
-        if (context.Function<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(context.device) != VK_SUCCESS) Fail("a submit growing the in-flight list, failing allocation " + std::to_string(failAfter) + ": the device idle before the marker read failed");
+        if (WaitDeviceIdle(context) != VK_SUCCESS) Fail("a submit growing the in-flight list, failing allocation " + std::to_string(failAfter) + ": the device idle before the marker read failed");
         outcome.executed = marker.Executed();
         Drain(recorder, "a submit growing the in-flight list");
     }
@@ -372,8 +378,10 @@ std::atomic<unsigned> failedWaits{0};
 std::atomic<unsigned> idleCalls{0};
 std::atomic<bool> idleProves{false};
 std::atomic<bool> idleSettled{false};
+std::atomic<bool> loseFenceStatus{false};
 std::atomic<unsigned> missingLookups{0};
 PFN_vkGetQueryPoolResults originalGetQueryPoolResults = nullptr;
+PFN_vkGetFenceStatus originalGetFenceStatus = nullptr;
 std::atomic<bool> failQueryResults{false};
 std::atomic<unsigned> failedQueryResults{0};
 std::atomic<std::thread::id> failingThread{};
@@ -424,6 +432,13 @@ VKAPI_ATTR VkResult VKAPI_CALL WaitForFences(VkDevice device, std::uint32_t coun
     return originalWaitForFences(device, count, fences, waitAll, timeout);
 }
 
+VKAPI_ATTR VkResult VKAPI_CALL GetFenceStatus(VkDevice device, VkFence fence) {
+    if (!loseFenceStatus.load()) return originalGetFenceStatus(device, fence);
+    const auto result = originalWaitForFences(device, 1, &fence, VK_TRUE, 5'000'000'000ull);
+    if (result != VK_SUCCESS) Fail("the wait before an injected device loss failed (Vulkan result " + std::to_string(static_cast<int>(result)) + ")");
+    return VK_ERROR_DEVICE_LOST;
+}
+
 VKAPI_ATTR void VKAPI_CALL DestroyImageView(VkDevice device, VkImageView view, const VkAllocationCallbacks* allocator) {
     if (view == watchedView) watchedViewDestroyed = true;
     originalDestroyImageView(device, view, allocator);
@@ -469,6 +484,7 @@ PFN_vkVoidFunction VKAPI_CALL Resolve(VkDevice device, const char* name) {
     if (std::strcmp(name, "vkDeviceWaitIdle") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&DeviceWaitIdle);
     if (std::strcmp(name, "vkGetQueryPoolResults") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&GetQueryPoolResults);
     if (std::strcmp(name, "vkDestroyImageView") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&DestroyImageView);
+    if (std::strcmp(name, "vkGetFenceStatus") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&GetFenceStatus);
     if (std::strcmp(name, "vkWaitForFences") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&WaitForFences);
     if (std::strcmp(name, "vkWaitSemaphoresKHR") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&WaitSemaphores);
     return originalProc(device, name);
@@ -481,6 +497,7 @@ Graphics::Context Probed(const Graphics::Context& context) {
     originalDestroyImageView = context.Function<PFN_vkDestroyImageView>("vkDestroyImageView");
     originalDeviceWaitIdle = context.Function<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle");
     originalGetQueryPoolResults = context.Function<PFN_vkGetQueryPoolResults>("vkGetQueryPoolResults");
+    originalGetFenceStatus = context.Function<PFN_vkGetFenceStatus>("vkGetFenceStatus");
     auto probed = context;
     probed.functions = nullptr;
     probed.deviceProc = &Resolve;
@@ -873,6 +890,21 @@ void IdleProvedWait(const Graphics::Context& probed) {
     }
     if (!first.expired()) Fail(what + ": the batch's objects outlived their recorder");
     std::printf("%s: finished with its completion run once\n", what.c_str());
+}
+
+void LossInCommandBatch(const Graphics::Context& context, const Graphics::Context& probed) {
+    Graphics::Recorder recorder(context, true);
+    recorder.Activate();
+    auto detached = probed;
+    detached.recorder = nullptr;
+    {
+        Graphics::CommandBatch batch(detached);
+        batch.Submit();
+        loseFenceStatus.store(true);
+    }
+    loseFenceStatus.store(false);
+    if (!recorder.DeviceLost()) Fail("a command batch without a recorder in its context: the active recorder did not note the device loss");
+    std::printf("a command batch: its device loss reached the active recorder\n");
 }
 
 void ProfiledWaitSweep(const Graphics::Context& context) {
@@ -1378,6 +1410,7 @@ int main(int argc, char** argv) {
             Timed("failed wait, no later batch", [&] { FailedWait(context, probed, false, false); });
             Timed("missing wait function", [&] { FailedWait(context, probed, true, true); });
             Timed("failed wait, idle proves completion", [&] { IdleProvedWait(probed); });
+            Timed("device loss in a command batch", [&] { LossInCommandBatch(context, probed); });
         }
         if (part == "profile") {
             ran = true;

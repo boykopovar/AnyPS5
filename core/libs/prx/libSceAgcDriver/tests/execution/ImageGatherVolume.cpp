@@ -16,6 +16,8 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -24,7 +26,13 @@ using AgcDriver::Graphics::Require;
 using ShaderRecompiler::ShaderStage;
 
 constexpr std::uint32_t Threads = 32;
+constexpr std::uint32_t Format32UInt = 20;
+constexpr std::uint32_t Format32SInt = 21;
+constexpr std::uint32_t Format10_11_11UInt = 34;
 constexpr std::uint32_t Format8888UNorm = 56;
+constexpr std::uint32_t Format8888UInt = 60;
+constexpr std::uint32_t Format8888SInt = 61;
+constexpr std::uint32_t Format8_24UNorm = 141;
 constexpr std::uint32_t Type3D = 10;
 constexpr std::uint32_t IdentitySwizzle = 0xfacu;
 constexpr std::uint32_t BlueGreenRedAlpha = 0xf2eu;
@@ -91,6 +99,7 @@ struct Volume {
     std::uint32_t baseLevel = 0;
     std::uint32_t lastLevel = 0;
     std::uint32_t swizzle = IdentitySwizzle;
+    std::uint32_t format = Format8888UNorm;
 };
 
 struct SamplerState {
@@ -122,7 +131,7 @@ std::array<std::uint32_t, 8> TextureDescriptor(const Volume& volume) {
     const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(Texels.data()));
     return {
         static_cast<std::uint32_t>(address >> 8u),
-        static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (Format8888UNorm << 20u) | (((volume.width - 1u) & 3u) << 30u),
+        static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (volume.format << 20u) | (((volume.width - 1u) & 3u) << 30u),
         ((volume.width - 1u) >> 2u) | ((volume.height - 1u) << 14u),
         volume.swizzle | (volume.baseLevel << 12u) | (volume.lastLevel << 16u) | (Type3D << 28u),
         volume.depth - 1u,
@@ -246,17 +255,36 @@ int Snapped(float coordinate, int extent, int offset, std::uint32_t clamp) {
     return static_cast<int>(steps >= 0 ? steps / 256 : -((-steps + 255) / 256));
 }
 
-std::uint32_t Channel(const Variant& variant, const std::array<std::uint8_t, 4>& texel) {
-    const auto select = (variant.volume.swizzle >> (3u * variant.channel)) & 7u;
-    return texel.at(select - 4u);
+std::uint32_t One(const Variant& variant) {
+    return variant.volume.format == Format8888UNorm ? 255u : 1u;
+}
+
+std::uint32_t Selector(const Variant& variant) {
+    return (variant.volume.swizzle >> (3u * variant.channel)) & 7u;
+}
+
+bool SingleChannel(const Variant& variant) {
+    return variant.volume.format == Format32UInt || variant.volume.format == Format32SInt;
+}
+
+std::optional<std::uint32_t> Channel(const Variant& variant, const std::array<std::uint8_t, 4>& texel) {
+    const auto select = Selector(variant);
+    if (select < 2u) return select * One(variant);
+    if (variant.volume.format == Format8_24UNorm) return std::nullopt;
+    if (variant.volume.format == Format10_11_11UInt) return select == 4u ? std::optional(std::bit_cast<std::uint32_t>(texel) & 0x7ffu) : std::nullopt;
+    if (SingleChannel(variant)) return select == 4u ? std::optional(std::bit_cast<std::uint32_t>(texel)) : std::nullopt;
+    const auto value = texel.at(select - 4u);
+    return variant.volume.format == Format8888SInt ? static_cast<std::uint32_t>(static_cast<std::int8_t>(value)) : value;
 }
 
 std::uint32_t BorderValue(const Variant& variant) {
-    if (variant.sampler.border == 2u) return 255u;
-    return variant.sampler.border == 1u && variant.channel == 3u ? 255u : 0u;
+    const auto select = Selector(variant);
+    if (select < 2u) return select * One(variant);
+    if (variant.sampler.border == 2u) return One(variant);
+    return variant.sampler.border == 1u && select == 7u && variant.volume.format >= Format8888UNorm && variant.volume.format <= Format8888SInt ? One(variant) : 0u;
 }
 
-std::array<std::uint32_t, 4> Expected(std::uint32_t tid, const Variant& variant) {
+std::array<std::optional<std::uint32_t>, 4> Expected(std::uint32_t tid, const Variant& variant) {
     const auto& volume = variant.volume;
     const auto level = volume.baseLevel;
     const auto width = static_cast<int>(std::max(volume.width >> level, 1u));
@@ -270,7 +298,7 @@ std::array<std::uint32_t, 4> Expected(std::uint32_t tid, const Variant& variant)
     const auto columns = Footprint(Snapped(u, width, 128, clamp[0]) + offset[0], width, clamp[0]);
     const auto rows = Footprint(Snapped(v, height, 128, clamp[1]) + offset[1], height, clamp[1]);
     const auto slice = Single(Snapped(r, depth, 0, clamp[2]) + offset[2], depth, (clamp[2] & 6u) == 4u ? (clamp[2] & 1u) | 2u : clamp[2]);
-    const auto value = [&](std::size_t column, std::size_t row) {
+    const auto value = [&](std::size_t column, std::size_t row) -> std::optional<std::uint32_t> {
         if (!columns[column] || !rows[row] || !slice) return BorderValue(variant);
         return Channel(variant, Texel(volume, level, static_cast<std::uint32_t>(*columns[column]), static_cast<std::uint32_t>(*rows[row]), static_cast<std::uint32_t>(*slice)));
     };
@@ -380,10 +408,30 @@ void Run(AgcDriver::VulkanDevice& device, const Variant& variant) {
     for (std::uint32_t tid = 0; tid < Threads; ++tid) {
         const auto expected = Expected(tid, variant);
         for (std::uint32_t component = 0; component < 4u; ++component) {
-            const float scaled = Output[tid * 4u + component] * 255.0f;
-            Require(std::fabs(scaled - std::round(scaled)) < 1e-3f && static_cast<std::uint32_t>(std::lround(scaled)) == expected[component], variant.name + ": thread " + std::to_string(tid) + " component " + std::to_string(component) + " is " + std::to_string(scaled) + "/255, expected " + std::to_string(expected[component]) + "/255");
+            const auto& value = expected[component];
+            if (!value) continue;
+            const float result = Output[tid * 4u + component];
+            const auto name = variant.name + ": thread " + std::to_string(tid) + " component " + std::to_string(component) + " is ";
+            if (variant.volume.format != Format8888UNorm) {
+                const auto bits = std::bit_cast<std::uint32_t>(result);
+                Require(bits == *value, name + std::to_string(bits) + ", expected " + std::to_string(*value));
+                continue;
+            }
+            const float scaled = result * 255.0f;
+            Require(std::fabs(scaled - std::round(scaled)) < 1e-3f && static_cast<std::uint32_t>(std::lround(scaled)) == *value, name + std::to_string(scaled) + "/255, expected " + std::to_string(*value) + "/255");
         }
     }
+}
+
+void RequireRefused(AgcDriver::VulkanDevice& device, const Variant& variant, std::string_view reason) {
+    FillInput(variant.volume, variant.inputs, variant.offset);
+    try {
+        static_cast<void>(Compile(device, variant));
+    } catch (const std::exception& error) {
+        Require(std::string_view(error.what()).find(reason) != std::string_view::npos, variant.name + " was refused for another reason: " + error.what());
+        return;
+    }
+    throw std::runtime_error(variant.name + " was accepted");
 }
 
 void RequireNoDivisionByImageSize(std::span<const std::uint32_t> words, const std::string& name) {
@@ -481,6 +529,28 @@ int main() {
             Run(*device, offsetVariant(OffsetVertexGatherRed, 0, odd, {clamps, 2}, "vertex shader 3D offset gather of red with per-axis modes " + suffix, true));
         }
         Run(*device, offsetVariant(OffsetGatherRed, 0, {8, 4, 4, 1, 1}, {Same(0)}, "3D offset gather of red steps in texels of the base level"));
+        constexpr std::array<std::pair<std::uint32_t, const char*>, 5> borderFormats{{{Format8888UNorm, "8_8_8_8_UNORM"}, {Format8888UInt, "8_8_8_8_UINT"}, {Format8888SInt, "8_8_8_8_SINT"}, {Format32UInt, "32_UINT"}, {Format32SInt, "32_SINT"}}};
+        constexpr std::array<std::uint32_t, 6> swizzles{IdentitySwizzle, BlueGreenRedAlpha, 0x977u, 0x3fcu, 0x92fu, 0xe05u};
+        for (std::uint32_t clamp = 4; clamp < 8u; ++clamp) {
+            for (std::uint32_t border = 0; border < 3u; ++border) {
+                for (const auto& [format, formatName] : borderFormats) {
+                    for (const auto swizzle : swizzles) {
+                        const Volume volume{7, 5, 3, 0, 0, swizzle, format};
+                        const auto suffix = std::string(formatName) + ", swizzle " + std::to_string(swizzle) + ", " + clampNames[clamp] + ", " + borderNames[border];
+                        Run(*device, {GatherRed, 0, volume, {Same(clamp), border}, "3D gather of the x channel of " + suffix});
+                        Run(*device, {GatherBlue, 2, volume, {Same(clamp), border}, "3D gather of the z channel of " + suffix});
+                        Run(*device, offsetVariant(OffsetGatherAlpha, 3, volume, {Same(clamp), border}, "3D offset gather of the w channel of " + suffix));
+                    }
+                    Run(*device, {VertexGatherRed, 0, {7, 5, 3, 0, 0, 0x977u, format}, {Same(clamp), border}, "vertex shader 3D gather of the x channel of " + std::string(formatName) + ", swizzled, " + clampNames[clamp] + ", " + borderNames[border], Inputs::Positions, true});
+                }
+            }
+        }
+        RequireRefused(*device, {GatherRed, 0, cube, {Same(6), 3}, "3D gather of red with a border color table"}, "border color table");
+        for (const auto& [format, formatName] : {std::pair{Format10_11_11UInt, "10_11_11_UINT"}, std::pair{Format8_24UNorm, "8_24_UNORM"}}) {
+            for (std::uint32_t border = 0; border < 2u; ++border) Run(*device, {GatherRed, 0, {7, 5, 3, 0, 0, IdentitySwizzle, format}, {Same(6), border}, std::string("3D gather of red from ") + formatName + ", " + borderNames[border]});
+            RequireRefused(*device, {GatherRed, 0, {8, 4, 4, 0, 0, IdentitySwizzle, format}, {Same(6), 2}, std::string("3D gather of red from ") + formatName + " with a white border"}, "a border other than zero");
+            RequireRefused(*device, {GatherRed, 0, {8, 4, 4, 0, 0, BlueGreenRedAlpha, format}, {Same(6), 0}, std::string("3D gather of red from swizzled ") + formatName + " with a border"}, "a border other than zero");
+        }
         RunNull(*device, offsetVariant(OffsetGatherRed, 0, cube, {Same(0)}, "3D offset gather of red from a null image descriptor"));
         RunNull(*device, {GatherRed, 0, cube, {Same(0)}, "3D gather of red from a null image descriptor, wrap"});
         RunNull(*device, {VertexGatherRed, 0, cube, {Same(1)}, "vertex shader 3D gather of red from a null image descriptor, mirror", Inputs::Positions, true});

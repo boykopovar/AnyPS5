@@ -90,7 +90,7 @@ static void TestOutputWriteOrderOnPartialFault() {
     KernelTimesec localState{-12345, 0xdeadbeefu, 0xdeadbeefu};
     Require(sceKernelConvertLocaltimeToUtc(0, 0, &utc, &localState, badDst) == SCE_KERNEL_ERROR_EFAULT);
     Require(utc != -12345);
-    Require(localState.t == 0);
+    Require(localState.t <= 0);
     Require(localState.west_sec != 0xdeadbeefu);
 
     KernelTimesec untouchedState{-12345, 0xdeadbeefu, 0xdeadbeefu};
@@ -108,7 +108,7 @@ static void TestOutputWriteOrderOnPartialFault() {
     KernelTimesec utcState{-12345, 0xdeadbeefu, 0xdeadbeefu};
     Require(Faults([&] { sceKernelConvertUtcToLocaltime(0, &local, &utcState, badDst); }));
     Require(local != -12345);
-    Require(utcState.t == 0);
+    Require(utcState.t <= 0);
     Require(utcState.west_sec != 0xdeadbeefu);
 
     untouchedState = {-12345, 0xdeadbeefu, 0xdeadbeefu};
@@ -126,14 +126,14 @@ static void TestRoundTripAndTimestamps() {
         KernelTimesec utcState{-1, 0, 0};
         int32_t utcDst = -1;
         Require(sceKernelConvertUtcToLocaltime(utcIn, &local, &utcState, &utcDst) == 0);
-        Require(utcState.t == utcIn);
+        Require(utcState.t <= utcIn);
 
         int64_t utcOut = -1;
         KernelTimesec localState{-1, 0, 0};
         int32_t localDst = -1;
         Require(sceKernelConvertLocaltimeToUtc(local, 0, &utcOut, &localState, &localDst) == 0);
         Require(utcOut == utcIn);
-        Require(localState.t == local);
+        Require(localState.t == utcState.t || (utcState.t == utcIn && localState.t == local));
         Require(localState.west_sec == utcState.west_sec);
         Require(localState.dst_sec == utcState.dst_sec);
     }

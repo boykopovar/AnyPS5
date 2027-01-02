@@ -3,6 +3,7 @@
 #include "SceTypes.hpp"
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <thread>
@@ -21,6 +22,11 @@ static std::atomic<int> resumed{0};
 static std::atomic<bool> entering{false};
 static std::atomic<bool> returned{false};
 static bool signalled = false;
+static std::uint64_t guard = 0;
+static int onceFlag = 0;
+static std::uint64_t libcxxOnceFlag = 0;
+static std::atomic<int> initializations{0};
+static std::atomic<bool> finishing{false};
 
 static void Require(bool value) { if (!value) std::abort(); }
 
@@ -107,6 +113,72 @@ static bool RaiseAtWaiter(const char* wait, void* (APS5_VABI* entry)(void*), boo
     return reached;
 }
 
+static void Initialize() {
+    initializations.fetch_add(1);
+    while (!finishing.load()) std::this_thread::yield();
+}
+
+static int APS5_VABI InitializeOnce(void*, void*, void**) {
+    Initialize();
+    return 1;
+}
+
+static void APS5_VABI InitializeLibcxxOnce(void*) {
+    Initialize();
+}
+
+static void EnterGuard() {
+    if (__cxa_guard_acquire_nid_postfix(&guard) == 0) return;
+    Initialize();
+    __cxa_guard_release_nid_postfix(&guard);
+}
+
+static void EnterExecuteOnce() {
+    Require(_ZSt13_Execute_onceRSt9once_flagPFiPvS1_PS1_ES1__nid_postfix(&onceFlag, InitializeOnce, nullptr) == 1);
+}
+
+static void EnterLibcxxCallOnce() {
+    _ZNSt3__111__call_onceERVmPvPFvS2_E_nid_postfix(&libcxxOnceFlag, nullptr, InitializeLibcxxOnce);
+}
+
+template <void (*Enter)()>
+static void* APS5_VABI Initializer(void*) {
+    Enter();
+    return nullptr;
+}
+
+template <void (*Enter)()>
+static void* APS5_VABI InitializationWaiter(void*) {
+    entering.store(true);
+    Enter();
+    returned.store(true);
+    return nullptr;
+}
+
+template <void (*Enter)()>
+static bool RaiseAtInitializationWaiter(const char* wait) {
+    entering.store(false);
+    returned.store(false);
+    finishing.store(false);
+    initializations.store(0);
+    Pthread initializer = nullptr;
+    Require(scePthreadCreate(&initializer, nullptr, Initializer<Enter>, nullptr, "initializer") == 0);
+    while (initializations.load() == 0) std::this_thread::yield();
+    Pthread waiter = nullptr;
+    Require(scePthreadCreate(&waiter, nullptr, InitializationWaiter<Enter>, nullptr, "initialization waiter") == 0);
+    while (!entering.load()) std::this_thread::yield();
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    bool reached = true;
+    for (int round = 1; round <= Rounds && reached; ++round) reached = StopAndResume(wait, waiter, round);
+    if (!reached) resumed.fetch_add(1);
+    finishing.store(true);
+    Require(scePthreadJoin(initializer, nullptr) == 0);
+    Require(scePthreadJoin(waiter, nullptr) == 0);
+    Require(returned.load() && initializations.load() == 1);
+    std::printf("%s: %s\n", wait, reached ? "every raise reached the waiting thread" : "FAILED");
+    return reached;
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::atomic<bool> done{false};
@@ -122,6 +194,9 @@ int main() {
     passed = RaiseAtWaiter("_Cnd_timedwait", TimedConditionWaiter, false) && passed;
     passed = RaiseAtWaiter("_Mtx_lock", MutexWaiter, true) && passed;
     passed = RaiseAtWaiter("_Mtx_timedlock", TimedMutexWaiter, true) && passed;
+    passed = RaiseAtInitializationWaiter<EnterGuard>("__cxa_guard_acquire") && passed;
+    passed = RaiseAtInitializationWaiter<EnterExecuteOnce>("std::_Execute_once") && passed;
+    passed = RaiseAtInitializationWaiter<EnterLibcxxCallOnce>("std::__1::__call_once") && passed;
     Require(sceKernelRemoveExceptionHandler(SigUsr1) == 0);
     _Cnd_destroy_nid_postfix(&condition);
     _Mtx_destroy_nid_postfix(&mutex);

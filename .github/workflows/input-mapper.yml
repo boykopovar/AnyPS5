@@ -3,6 +3,11 @@ name: Input mapper
 on:
   push:
     branches: [main]
+    paths:
+      - '.github/workflows/input-mapper.yml'
+      - 'tools/input-mapper/**'
+      - 'core/libs/prx/libScePad/include/**'
+      - 'core/libs/prx/libSceVideoOut/src/InputMapping.cpp'
   pull_request:
     branches: [main]
     paths:

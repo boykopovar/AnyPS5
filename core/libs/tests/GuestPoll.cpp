@@ -3,26 +3,34 @@
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
+#include <fcntl.h>
+#include <io.h>
 #else
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #endif
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include "prx/libkernel_sys/include/Api.hpp"
 #include "HighPriorityProcess.hpp"
 #include "SceTypes.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <future>
 #include <new>
+#include <source_location>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
+#include <vector>
 #ifdef __linux__
 #include <cstdarg>
 #include <dlfcn.h>
@@ -38,7 +46,12 @@ using NativeSocket = int;
 constexpr NativeSocket NativeInvalid = -1;
 static void CloseNative(NativeSocket socket) { close(socket); }
 #endif
-static void Require(bool value) { if (!value) std::abort(); }
+static void Require(bool value, const std::source_location where = std::source_location::current()) {
+    if (value) return;
+    const int host = errno;
+    std::fprintf(stderr, "guest_poll: the check at line %u failed (guest errno %d, host errno %d)\n", static_cast<unsigned>(where.line()), *__error_nid_postfix(), host);
+    std::abort();
+}
 #ifndef _WIN32
 static std::atomic<std::size_t> failAllocationOfSize{0};
 void* operator new(std::size_t bytes) {
@@ -499,16 +512,23 @@ static void PollsAHungUpSocketWithoutPollout() {
 }
 
 static void PollsAPipeClosedDuringTheWait() {
+#ifdef _WIN32
+    constexpr int Timeout = 10000;
+#else
+    constexpr int Timeout = 20;
+#endif
     for (int attempt = 0; attempt < 200; ++attempt) {
         int pair[2]{-1, -1};
         Require(pipe_nid_postfix(pair) == 0);
         int result = 0;
+        int error = 0;
         short revents = 0;
         std::atomic<bool> started{false};
         std::thread waiter([&] {
             GuestPollDescriptor entry{pair[0], In, 0};
             started = true;
-            result = poll_nid_postfix(&entry, 1, 20);
+            result = poll_nid_postfix(&entry, 1, Timeout);
+            if (result < 0) error = *__error_nid_postfix();
             revents = entry.revents;
         });
         while (!started) std::this_thread::yield();
@@ -516,9 +536,203 @@ static void PollsAPipeClosedDuringTheWait() {
         Require(close_nid_postfix(pair[0]) == 0);
         waiter.join();
         Require(close_nid_postfix(pair[1]) == 0);
-        Require(result == 0 || (result == 1 && (revents & Invalid) != 0));
+#ifdef _WIN32
+        const bool accepted = result == 1 && revents == Invalid;
+#else
+        const bool accepted = result == 0 || (result == 1 && (revents & Invalid) != 0);
+#endif
+        if (!accepted) std::fprintf(stderr, "poll on a pipe closed during the wait returned %d (errno %d) with revents 0x%x in round %d\n", result, error, static_cast<unsigned>(static_cast<unsigned short>(revents)), attempt);
+        Require(accepted);
     }
 }
+
+#ifdef _WIN32
+static void PollsAPipeReplacedDuringTheWait() {
+    const int null = open_nid_postfix("/dev/null", 2, 0);
+    Require(null >= 0);
+    int polledAgain = 0;
+    for (int attempt = 0; attempt < 20; ++attempt) {
+        int pair[2]{-1, -1};
+        Require(pipe_nid_postfix(pair) == 0);
+        GuestPollDescriptor entries[2]{{pair[0], In, 0}, {pair[0], In, 0}};
+        const std::uint32_t count = attempt % 2 == 0 ? 1 : 2;
+        int result = 0;
+        std::atomic<bool> started{false};
+        std::thread waiter([&] {
+            started = true;
+            result = poll_nid_postfix(entries, count, 10000);
+        });
+        while (!started) std::this_thread::yield();
+        std::this_thread::sleep_for(std::chrono::milliseconds(3));
+        Require(dup2_nid_postfix(null, pair[0]) == pair[0]);
+        waiter.join();
+        int reported = 0;
+        for (std::uint32_t i = 0; i < count; ++i) {
+            const short revents = entries[i].revents;
+            Require(revents == 0 || revents == In || revents == Invalid);
+            if (revents != 0) ++reported;
+        }
+        Require(result == reported && reported > 0);
+        if (reported == static_cast<int>(count) && entries[0].revents == In && entries[count - 1].revents == In) ++polledAgain;
+        Require(close_nid_postfix(pair[0]) == 0 && close_nid_postfix(pair[1]) == 0);
+    }
+    Require(polledAgain > 0);
+    Require(close_nid_postfix(null) == 0);
+}
+
+static void WaitsForAReplacementToBeRecorded() {
+    const int unrecorded = ::_open("NUL", _O_RDONLY | _O_BINARY);
+    Require(unrecorded > 2);
+    GuestPollDescriptor alone{unrecorded, In, -1};
+    Require(poll_nid_postfix(&alone, 1, 0) == 0 && alone.revents == 0);
+    auto start = std::chrono::steady_clock::now();
+    Require(poll_nid_postfix(&alone, 1, 30) == 0 && alone.revents == 0);
+    Require(std::chrono::steady_clock::now() - start >= std::chrono::milliseconds(25));
+
+    int written[2]{-1, -1};
+    Require(pipe_nid_postfix(written) == 0);
+    const char byte = 1;
+    Require(write_nid_postfix(written[1], &byte, 1) == 1);
+    GuestPollDescriptor mixed[2]{{unrecorded, In, -1}, {written[0], In, 0}};
+    start = std::chrono::steady_clock::now();
+    Require(poll_nid_postfix(mixed, 2, 10000) == 1 && mixed[0].revents == 0 && mixed[1].revents == In);
+    Require(std::chrono::steady_clock::now() - start < std::chrono::seconds(5));
+    Require(close_nid_postfix(written[0]) == 0 && close_nid_postfix(written[1]) == 0);
+
+    for (const int first : {0, 1}) {
+        int beside[2]{-1, -1};
+        Require(pipe_nid_postfix(beside) == 0);
+        GuestPollDescriptor both[2]{};
+        both[first] = {unrecorded, In, 0};
+        both[1 - first] = {beside[0], In, 0};
+        int count = 0;
+        std::atomic<bool> polling{false};
+        std::thread poller([&] {
+            polling = true;
+            count = poll_nid_postfix(both, 2, 5000);
+        });
+        while (!polling) std::this_thread::yield();
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        Require(close_nid_postfix(beside[0]) == 0);
+        poller.join();
+        Require(count == 1 && both[first].revents == 0 && both[1 - first].revents == Invalid);
+        Require(close_nid_postfix(beside[1]) == 0);
+    }
+
+    const int null = open_nid_postfix("/dev/null", 2, 0);
+    int pair[2]{-1, -1};
+    Require(null >= 0 && pipe_nid_postfix(pair) == 0);
+    GuestPollDescriptor entry{pair[0], In, 0};
+    int result = 0;
+    std::atomic<int> calls{0};
+    std::atomic<bool> returned{false};
+    std::thread waiter([&] {
+        do {
+            ++calls;
+            result = poll_nid_postfix(&entry, 1, -1);
+        } while (entry.revents == Invalid);
+        returned = true;
+    });
+    while (calls == 0) std::this_thread::yield();
+    std::this_thread::sleep_for(std::chrono::milliseconds(3));
+    Require(::_dup2(unrecorded, pair[0]) == 0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    const int settled = calls;
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    Require(calls == settled && !returned);
+    Require(dup2_nid_postfix(null, pair[0]) == pair[0]);
+    waiter.join();
+    Require(result == 1 && entry.revents == In);
+    Require(close_nid_postfix(pair[0]) == 0 && close_nid_postfix(pair[1]) == 0 && close_nid_postfix(null) == 0);
+    Require(::_close(unrecorded) == 0);
+}
+
+static bool RefusesDescriptor(int descriptor, int timeout) {
+    GuestPollDescriptor entry{descriptor, In, 0};
+    try {
+        do {
+            poll_nid_postfix(&entry, 1, timeout);
+        } while (entry.revents == Invalid);
+    } catch (const std::runtime_error& error) {
+        return std::string(error.what()).find("is neither a socket, a pipe") != std::string::npos;
+    }
+    return false;
+}
+
+static void RefusesAMessageQueue() {
+    constexpr int CreateReadWrite = 0x202;
+    const int queue = kmq_open_nid_postfix("/anyps5-poll", CreateReadWrite, 0600, nullptr);
+    Require(queue > 2 && kmq_unlink_nid_postfix("/anyps5-poll") == 0);
+    const int copy = dup_nid_postfix(queue);
+    const int above = fcntl_nid_postfix(queue, 0, 40);
+    Require(copy > 2 && above >= 40);
+    for (const int descriptor : {queue, copy, above}) {
+        for (const int timeout : {0, 20, -1}) Require(RefusesDescriptor(descriptor, timeout));
+    }
+    for (const int timeout : {5000, -1}) {
+        int pair[2]{-1, -1};
+        Require(pipe_nid_postfix(pair) == 0);
+        std::atomic<bool> started{false};
+        bool refused = false;
+        std::thread waiter([&] {
+            started = true;
+            refused = RefusesDescriptor(pair[0], timeout);
+        });
+        while (!started) std::this_thread::yield();
+        std::this_thread::sleep_for(std::chrono::milliseconds(3));
+        Require(dup2_nid_postfix(queue, pair[0]) == pair[0]);
+        waiter.join();
+        Require(refused && RefusesDescriptor(pair[0], 0));
+        Require(close_nid_postfix(pair[0]) == 0 && close_nid_postfix(pair[1]) == 0);
+    }
+    const int null = open_nid_postfix("/dev/null", 2, 0);
+    Require(null >= 0 && dup2_nid_postfix(null, copy) == copy);
+    GuestPollDescriptor entry{copy, In, 0};
+    Require(poll_nid_postfix(&entry, 1, 0) == 1 && entry.revents == In);
+    for (const int descriptor : {queue, copy, above, null}) Require(close_nid_postfix(descriptor) == 0);
+}
+
+static void PollsAPipeWhileItIsReplaced() {
+    constexpr int PollerCount = 3;
+    const int null = open_nid_postfix("/dev/null", 2, 0);
+    int pair[2]{-1, -1};
+    Require(null >= 0 && pipe_nid_postfix(pair) == 0);
+    const int target = dup_nid_postfix(pair[0]);
+    Require(target > 2);
+    std::atomic<int> round{0};
+    std::atomic<int> finished{0};
+    std::atomic<bool> done{false};
+    std::vector<std::thread> pollers;
+    for (int i = 0; i < PollerCount; ++i) {
+        pollers.emplace_back([&] {
+            for (int mine = 1;; ++mine) {
+                while (round < mine) {
+                    if (done) return;
+                    std::this_thread::yield();
+                }
+                GuestPollDescriptor entry{target, In, -1};
+                while (poll_nid_postfix(&entry, 1, 0) != 1 || entry.revents != In) {
+                    Require(entry.revents == 0 || entry.revents == Invalid);
+                }
+                ++finished;
+            }
+        });
+    }
+    const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+    while (std::chrono::steady_clock::now() < end) {
+        Require(dup2_nid_postfix(pair[0], target) == target);
+        finished = 0;
+        ++round;
+        const auto replace = std::chrono::steady_clock::now() + std::chrono::microseconds(round % 8);
+        while (std::chrono::steady_clock::now() < replace) {}
+        Require(dup2_nid_postfix(null, target) == target);
+        while (finished < PollerCount) std::this_thread::yield();
+    }
+    done = true;
+    for (auto& poller : pollers) poller.join();
+    for (const int descriptor : {target, pair[0], pair[1], null}) Require(close_nid_postfix(descriptor) == 0);
+}
+#endif
 
 #ifdef __linux__
 static void PollsAPipeClosedBeforeItsStatusQuery() {
@@ -760,13 +974,9 @@ static void PollsIgnoringEofByWhatIsQueued() {
     const int datagramLowWater = 2;
     Require(setsockopt_nid_postfix(receiver, SocketLevel, ReceiveLowWater, &datagramLowWater, sizeof(datagramLowWater)) == 0);
     Require(sendto_nid_postfix(sender, "y", 1, 0, address.data(), size) == 1);
-    bool threw = false;
-    try {
-        poll_nid_postfix(&datagram, 1, 1000);
-    } catch (const std::runtime_error&) {
-        threw = true;
-    }
-    Require(threw);
+    Require(poll_nid_postfix(&datagram, 1, 1000) == 1 && datagram.revents == (In | ReadNormal));
+    Require(recv_nid_postfix(receiver, &byte, 1, 0) == 1 && byte == 'y');
+    Require(poll_nid_postfix(&datagram, 1, 0) == 0 && datagram.revents == 0);
     for (const int descriptor : {receiver, sender}) Require(close_nid_postfix(descriptor) == 0);
 
     const int listener = socket_nid_postfix(2, Stream, 0);
@@ -795,6 +1005,281 @@ static void PollsIgnoringEofByWhatIsQueued() {
     for (const int descriptor : {server, listener}) Require(close_nid_postfix(descriptor) == 0);
 }
 
+static void PollsLowWaterOnRecordSockets() {
+    constexpr int Inet = 2, Datagram = 2;
+    constexpr int SocketLevel = 0xffff, ReceiveLowWater = 0x1004;
+    constexpr short IgnoreEof = 0x2000;
+    const short readable = static_cast<short>(In | ReadNormal | IgnoreEof);
+    auto setLowWater = [](int descriptor, int mark) {
+        Require(setsockopt_nid_postfix(descriptor, SocketLevel, ReceiveLowWater, &mark, sizeof(mark)) == 0);
+    };
+    const int receiver = socket_nid_postfix(Inet, Datagram, 0);
+    const int sender = socket_nid_postfix(Inet, Datagram, 0);
+    Require(receiver >= 0 && sender >= 0);
+    std::array<unsigned char, 16> address{16, Inet, 0, 0, 127, 0, 0, 1};
+    Require(bind_nid_postfix(receiver, address.data(), address.size()) == 0);
+    std::uint32_t size = address.size();
+    Require(getsockname_nid_postfix(receiver, address.data(), &size) == 0);
+    GuestPollDescriptor datagram{receiver, readable, -1};
+    char byte = 0;
+    setLowWater(receiver, 2);
+    Require(sendto_nid_postfix(sender, "a", 1, 0, address.data(), size) == 1);
+    Require(poll_nid_postfix(&datagram, 1, 1000) == 1 && datagram.revents == (In | ReadNormal));
+    Require(recv_nid_postfix(receiver, &byte, 1, 0) == 1 && byte == 'a');
+    Require(poll_nid_postfix(&datagram, 1, 0) == 0 && datagram.revents == 0);
+    setLowWater(receiver, 16);
+    Require(sendto_nid_postfix(sender, "", 0, 0, address.data(), size) == 0);
+    Require(poll_nid_postfix(&datagram, 1, 1000) == 1 && datagram.revents == (In | ReadNormal));
+    Require(recv_nid_postfix(receiver, &byte, 1, 0) == 0);
+    Require(poll_nid_postfix(&datagram, 1, 0) == 0 && datagram.revents == 0);
+#ifdef __linux__
+    setLowWater(receiver, 20);
+    Require(sendto_nid_postfix(sender, "a", 1, 0, address.data(), size) == 1);
+    Require(poll_nid_postfix(&datagram, 1, 0) == 0 && datagram.revents == 0);
+    const auto unreadyStart = std::chrono::steady_clock::now();
+    Require(poll_nid_postfix(&datagram, 1, 30) == 0 && datagram.revents == 0);
+    Require(std::chrono::steady_clock::now() - unreadyStart >= std::chrono::milliseconds(25));
+    Require(sendto_nid_postfix(sender, "b", 1, 0, address.data(), size) == 1);
+    Require(poll_nid_postfix(&datagram, 1, 1000) == 1 && datagram.revents == (In | ReadNormal));
+    Require(recv_nid_postfix(receiver, &byte, 1, 0) == 1 && byte == 'a');
+    Require(poll_nid_postfix(&datagram, 1, 0) == 0 && datagram.revents == 0);
+    Require(recv_nid_postfix(receiver, &byte, 1, 0) == 1 && byte == 'b');
+    Require(poll_nid_postfix(&datagram, 1, 0) == 0 && datagram.revents == 0);
+    setLowWater(receiver, 17);
+    Require(sendto_nid_postfix(sender, "", 0, 0, address.data(), size) == 0);
+    Require(poll_nid_postfix(&datagram, 1, 0) == 0 && datagram.revents == 0);
+    Require(poll_nid_postfix(&datagram, 1, 0) == 0 && datagram.revents == 0);
+    Require(sendto_nid_postfix(sender, "z", 1, 0, address.data(), size) == 1);
+    Require(poll_nid_postfix(&datagram, 1, 1000) == 1 && datagram.revents == (In | ReadNormal));
+    Require(recv_nid_postfix(receiver, &byte, 1, 0) == 0);
+    Require(poll_nid_postfix(&datagram, 1, 0) == 1 && datagram.revents == (In | ReadNormal));
+    Require(recv_nid_postfix(receiver, &byte, 1, 0) == 1 && byte == 'z');
+    Require(poll_nid_postfix(&datagram, 1, 0) == 0 && datagram.revents == 0);
+    Require(sendto_nid_postfix(sender, "p", 1, 0, address.data(), size) == 1);
+    void* page = nullptr;
+    Require(sceKernelMapFlexibleMemory(&page, 0x4000, 3, 0) == 0 && page != nullptr);
+    auto* readOnly = static_cast<GuestPollDescriptor*>(page);
+    *readOnly = {receiver, readable, 7};
+    Require(sceKernelMprotect(page, 0x4000, 1) == 0);
+    *__error_nid_postfix() = 0;
+    Require(poll_nid_postfix(readOnly, 1, 0) == -1 && *__error_nid_postfix() == 14);
+    Require(readOnly->descriptor == receiver && readOnly->events == readable && readOnly->revents == 7);
+    Require(recv_nid_postfix(receiver, &byte, 1, 0) == 1 && byte == 'p');
+#else
+    setLowWater(receiver, 17);
+    Require(sendto_nid_postfix(sender, "q", 1, 0, address.data(), size) == 1);
+    bool datagramThrew = false;
+    try {
+        poll_nid_postfix(&datagram, 1, 1000);
+    } catch (const std::runtime_error&) {
+        datagramThrew = true;
+    }
+    Require(datagramThrew);
+    Require(recv_nid_postfix(receiver, &byte, 1, 0) == 1 && byte == 'q');
+#endif
+    Require(close_nid_postfix(receiver) == 0 && close_nid_postfix(sender) == 0);
+#ifndef __APPLE__
+    constexpr int SequencedPacket = 5;
+    int pair[2];
+    Require(socketpair_nid_postfix(1, SequencedPacket, 0, pair) == 0);
+    setLowWater(pair[0], 2);
+    GuestPollDescriptor record{pair[0], readable, -1};
+    Require(send_nid_postfix(pair[1], "s", 1, 0) == 1);
+    Require(poll_nid_postfix(&record, 1, 1000) == 1 && record.revents == (In | ReadNormal));
+    Require(recv_nid_postfix(pair[0], &byte, 1, 0) == 1 && byte == 's');
+    Require(poll_nid_postfix(&record, 1, 0) == 0 && record.revents == 0);
+#ifdef __linux__
+    setLowWater(pair[0], 20);
+    Require(send_nid_postfix(pair[1], "n", 1, 0) == 1);
+    Require(poll_nid_postfix(&record, 1, 0) == 0 && record.revents == 0);
+    Require(send_nid_postfix(pair[1], "o", 1, 0) == 1);
+    Require(poll_nid_postfix(&record, 1, 1000) == 1 && record.revents == (In | ReadNormal));
+    Require(recv_nid_postfix(pair[0], &byte, 1, 0) == 1 && byte == 'n');
+    Require(poll_nid_postfix(&record, 1, 0) == 0 && record.revents == 0);
+    Require(recv_nid_postfix(pair[0], &byte, 1, 0) == 1 && byte == 'o');
+    Require(poll_nid_postfix(&record, 1, 0) == 0 && record.revents == 0);
+    setLowWater(pair[0], 17);
+    const char none = 0;
+    Require(send_nid_postfix(pair[1], &none, 0, 0) == 0);
+    Require(poll_nid_postfix(&record, 1, 0) == 0 && record.revents == 0);
+    Require(poll_nid_postfix(&record, 1, 0) == 0 && record.revents == 0);
+    Require(send_nid_postfix(pair[1], "t", 1, 0) == 1);
+    Require(poll_nid_postfix(&record, 1, 1000) == 1 && record.revents == (In | ReadNormal));
+    Require(recv_nid_postfix(pair[0], &byte, 1, 0) == 0);
+    Require(poll_nid_postfix(&record, 1, 0) == 1 && record.revents == (In | ReadNormal));
+    Require(recv_nid_postfix(pair[0], &byte, 1, 0) == 1 && byte == 't');
+    Require(poll_nid_postfix(&record, 1, 0) == 0 && record.revents == 0);
+    int ending[2];
+    Require(socketpair_nid_postfix(1, SequencedPacket, 0, ending) == 0);
+    setLowWater(ending[0], 20);
+    GuestPollDescriptor finalRecord{ending[0], readable, -1};
+    Require(send_nid_postfix(ending[1], "e", 1, 0) == 1);
+    Require(shutdown_nid_postfix(ending[1], 1) == 0);
+    Require(poll_nid_postfix(&finalRecord, 1, 0) == 0 && finalRecord.revents == 0);
+    Require(poll_nid_postfix(&finalRecord, 1, 30) == 0 && finalRecord.revents == 0);
+    Require(recv_nid_postfix(ending[0], &byte, 1, 0) == 1 && byte == 'e');
+    Require(poll_nid_postfix(&finalRecord, 1, 0) == 0 && finalRecord.revents == 0);
+    Require(close_nid_postfix(ending[0]) == 0 && close_nid_postfix(ending[1]) == 0);
+#elif defined(_WIN32)
+    setLowWater(pair[0], 17);
+    Require(send_nid_postfix(pair[1], "w", 1, 0) == 1);
+    bool recordThrew = false;
+    try {
+        poll_nid_postfix(&record, 1, 0);
+    } catch (const std::runtime_error&) {
+        recordThrew = true;
+    }
+    Require(recordThrew);
+    Require(recv_nid_postfix(pair[0], &byte, 1, 0) == 1 && byte == 'w');
+#endif
+    Require(close_nid_postfix(pair[0]) == 0 && close_nid_postfix(pair[1]) == 0);
+#endif
+}
+
+#ifdef __linux__
+extern "C" void GuestSocketPollRecordScanForTests_nid_no_patch(void (*hook)());
+extern "C" void GuestSocketReceiveHeldForTests_nid_no_patch(void (*hook)());
+extern "C" void GuestSocketPollScanBlockedForTests_nid_no_patch(void (*hook)());
+
+static void PeeksOnRecordSocketsDoNotBlockEachOther() {
+    constexpr int Peek = 0x2, DontWait = 0x80;
+    for (const int type : {2, 5}) {
+        int pair[2];
+        Require(socketpair_nid_postfix(1, type, 0, pair) == 0);
+        auto blocking = std::async(std::launch::async, [&pair] {
+            char byte = 0;
+            const std::int64_t result = recv_nid_postfix(pair[0], &byte, 1, Peek);
+            return std::pair<std::int64_t, char>{result, byte};
+        });
+        Require(blocking.wait_for(std::chrono::milliseconds(50)) == std::future_status::timeout);
+        auto nonblocking = std::async(std::launch::async, [&pair] {
+            char byte = 0;
+            const std::int64_t result = recv_nid_postfix(pair[0], &byte, 1, Peek | DontWait);
+            return std::pair<std::int64_t, int>{result, *__error_nid_postfix()};
+        });
+        Require(nonblocking.wait_for(std::chrono::milliseconds(500)) == std::future_status::ready);
+        const auto [nonblockingResult, error] = nonblocking.get();
+        Require(nonblockingResult == -1 && error == 35);
+        Require(send_nid_postfix(pair[1], "k", 1, 0) == 1);
+        Require(blocking.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+        const auto [peeked, byte] = blocking.get();
+        Require(peeked == 1 && byte == 'k');
+        Require(close_nid_postfix(pair[0]) == 0 && close_nid_postfix(pair[1]) == 0);
+    }
+}
+
+static int recordScanReceiver = -1;
+static int recordScanSender = -1;
+static std::atomic<int> recordScanConsumed{-2};
+static std::thread recordScanThread;
+
+static void StartRecordScanReceive() {
+    recordScanThread = std::thread([] {
+        std::array<char, 200> buffer{};
+        const std::int64_t received = recv_nid_postfix(recordScanReceiver, buffer.data(), buffer.size(), 0x80);
+        Require(received == 100 && buffer[0] == 'a');
+        recordScanConsumed.store(static_cast<int>(received));
+    });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+    while (recordScanConsumed.load() == -2 && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    if (recordScanConsumed.load() != -2) {
+        std::array<char, 101> second{};
+        second.fill('b');
+        Require(send_nid_postfix(recordScanSender, second.data(), second.size(), 0) == 101);
+    }
+}
+
+static void PollsRecordScanConsistently() {
+    constexpr short IgnoreEof = 0x2000;
+    const short readable = static_cast<short>(In | ReadNormal | IgnoreEof);
+    constexpr int SocketLevel = 0xffff, ReceiveLowWater = 0x1004;
+    int pair[2];
+    Require(socketpair_nid_postfix(1, 2, 0, pair) == 0);
+    const int lowWater = 130;
+    Require(setsockopt_nid_postfix(pair[0], SocketLevel, ReceiveLowWater, &lowWater, sizeof(lowWater)) == 0);
+    std::array<char, 100> first{};
+    first.fill('a');
+    Require(send_nid_postfix(pair[1], first.data(), first.size(), 0) == 100);
+    recordScanReceiver = pair[0];
+    recordScanSender = pair[1];
+    recordScanConsumed.store(-2);
+    GuestPollDescriptor entry{pair[0], readable, -1};
+    GuestSocketPollRecordScanForTests_nid_no_patch(&StartRecordScanReceive);
+    const int ready = poll_nid_postfix(&entry, 1, 0);
+    GuestSocketPollRecordScanForTests_nid_no_patch(nullptr);
+    recordScanThread.join();
+    Require(ready == 0 && entry.revents == 0);
+    Require(recordScanConsumed.load() == 100);
+    Require(close_nid_postfix(pair[0]) == 0 && close_nid_postfix(pair[1]) == 0);
+}
+
+static std::atomic<bool> receiveHeldEntered{false};
+static std::atomic<bool> receiveHeldRelease{false};
+static std::atomic<bool> scanBlockedEntered{false};
+
+static void PauseRecordReceive() {
+    if (receiveHeldEntered.exchange(true)) return;
+    while (!receiveHeldRelease.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+}
+
+static void RecordScanBlocked() {
+    scanBlockedEntered.store(true);
+}
+
+static void PollsRecordLowWaterDuringReceive() {
+    constexpr short IgnoreEof = 0x2000;
+    const short readable = static_cast<short>(In | ReadNormal | IgnoreEof);
+    constexpr int Inet = 2, Datagram = 2;
+    constexpr int SocketLevel = 0xffff, ReceiveLowWater = 0x1004;
+    const int receiver = socket_nid_postfix(Inet, Datagram, 0);
+    const int sender = socket_nid_postfix(Inet, Datagram, 0);
+    Require(receiver >= 0 && sender >= 0);
+    std::array<unsigned char, 16> address{16, Inet, 0, 0, 127, 0, 0, 1};
+    Require(bind_nid_postfix(receiver, address.data(), address.size()) == 0);
+    std::uint32_t size = address.size();
+    Require(getsockname_nid_postfix(receiver, address.data(), &size) == 0);
+    const int lowWater = 20;
+    Require(setsockopt_nid_postfix(receiver, SocketLevel, ReceiveLowWater, &lowWater, sizeof(lowWater)) == 0);
+    for (const char value : {'a', 'b', 'c'})
+        Require(sendto_nid_postfix(sender, &value, 1, 0, address.data(), size) == 1);
+    GuestPollDescriptor entry{receiver, readable, -1};
+    Require(poll_nid_postfix(&entry, 1, 0) == 1 && entry.revents == (In | ReadNormal));
+    receiveHeldEntered.store(false);
+    receiveHeldRelease.store(false);
+    scanBlockedEntered.store(false);
+    GuestSocketReceiveHeldForTests_nid_no_patch(&PauseRecordReceive);
+    GuestSocketPollScanBlockedForTests_nid_no_patch(&RecordScanBlocked);
+    std::int64_t received = -1;
+    char byte = 0;
+    std::thread receiving([&] {
+        received = recv_nid_postfix(receiver, &byte, 1, 0);
+    });
+    const auto entered = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!receiveHeldEntered.load() && std::chrono::steady_clock::now() < entered)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    Require(receiveHeldEntered.load());
+    auto scanning = std::async(std::launch::async, [&entry] {
+        return poll_nid_postfix(&entry, 1, 0);
+    });
+    const auto contended = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!scanBlockedEntered.load() && std::chrono::steady_clock::now() < contended)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    Require(scanBlockedEntered.load());
+    receiveHeldRelease.store(true);
+    receiving.join();
+    GuestSocketReceiveHeldForTests_nid_no_patch(nullptr);
+    GuestSocketPollScanBlockedForTests_nid_no_patch(nullptr);
+    const int ready = scanning.get();
+    Require(received == 1 && byte == 'a');
+    Require(ready == 1 && entry.revents == (In | ReadNormal));
+    Require(poll_nid_postfix(&entry, 1, 0) == 1 && entry.revents == (In | ReadNormal));
+    Require(recv_nid_postfix(receiver, &byte, 1, 0) == 1 && byte == 'b');
+    Require(recv_nid_postfix(receiver, &byte, 1, 0) == 1 && byte == 'c');
+    Require(close_nid_postfix(receiver) == 0 && close_nid_postfix(sender) == 0);
+}
+#endif
+
 int main() {
     Require(RaiseProcessPriority());
     for (const int descriptor : {0, 1, 2}) StandardDescriptorFile(descriptor);
@@ -802,6 +1287,12 @@ int main() {
     PollsAStreamWhosePeerClosed();
     PollsAResetStream();
     PollsAPipeClosedDuringTheWait();
+#ifdef _WIN32
+    PollsAPipeReplacedDuringTheWait();
+    WaitsForAReplacementToBeRecorded();
+    PollsAPipeWhileItIsReplaced();
+    RefusesAMessageQueue();
+#endif
 #ifdef __linux__
     PollsAPipeClosedBeforeItsStatusQuery();
 #endif
@@ -812,6 +1303,12 @@ int main() {
     IgnoresEventBitsSocketsPipesAndKqueuesDoNotKnow();
     PollsIgnoringEof();
     PollsIgnoringEofByWhatIsQueued();
+    PollsLowWaterOnRecordSockets();
+#ifdef __linux__
+    PeeksOnRecordSocketsDoNotBlockEachOther();
+    PollsRecordScanConsistently();
+    PollsRecordLowWaterDuringReceive();
+#endif
     const int listener = socket_nid_postfix(2, 1, 0);
     Require(listener >= 0 && listener < 1024);
     std::array<unsigned char, 16> address{16, 2, 0, 0, 127, 0, 0, 1};

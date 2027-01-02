@@ -29,7 +29,12 @@ function renderOptions() {
         if (item.lang) option.lang = item.lang;
         option.dir = item.direction || active.direction;
         option.addEventListener('click', () => choose(active, item.value));
-        option.addEventListener('focus', () => { focused = index; });
+        option.addEventListener('focus', () => {
+            if (focused === index) return;
+            list.children[focused].tabIndex = -1;
+            option.tabIndex = 0;
+            focused = index;
+        });
         list.append(option);
     });
     empty.hidden = visible.length !== 0;
@@ -45,10 +50,9 @@ export function choose(current, value) {
 
 function focusOption(index) {
     if (!visible.length) return;
-    focused = (index + visible.length) % visible.length;
-    [...list.children].forEach((option, position) => { option.tabIndex = position === focused ? 0 : -1; });
-    list.children[focused].focus({preventScroll: true});
-    list.children[focused].scrollIntoView({block: 'nearest'});
+    const option = list.children[(index + visible.length) % visible.length];
+    option.focus({preventScroll: true});
+    option.scrollIntoView({block: 'nearest'});
 }
 
 function positionPicker() {
@@ -113,7 +117,7 @@ dialog.addEventListener('close', () => {
     const current = active;
     active = undefined;
     current?.trigger.setAttribute('aria-expanded', 'false');
-    if (current?.trigger.isConnected) current.trigger.focus({preventScroll: true});
+    if (current?.trigger.isConnected && document.activeElement === document.body) current.trigger.focus({preventScroll: true});
 });
 window.addEventListener('resize', positionPicker);
 

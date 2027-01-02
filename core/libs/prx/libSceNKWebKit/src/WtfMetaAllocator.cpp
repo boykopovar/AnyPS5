@@ -28,17 +28,23 @@
 
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libSceNKWebKit/include/InventoryExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfMetaAllocatorExports.hpp"
+#include "prx/libSceNKWebKit/include/WtfObjectDumpExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfParkingLotExports.hpp"
+#include "prx/libSceNKWebKit/src/WtfPrintStream.hpp"
 
 #include <atomic>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <new>
 #include <stdexcept>
+#include <type_traits>
 #include <unordered_map>
 
 using NKWebKit::WtfAbi::MetaAllocator;
@@ -55,9 +61,42 @@ using OccupancyMap = std::unordered_map<std::uintptr_t, std::size_t>;
 
 constexpr std::uint8_t LockIsHeldBit = 1;
 
+struct ErrnoGuard {
+    int savedErrno = errno;
+    ~ErrnoGuard() noexcept { errno = savedErrno; }
+};
+
 template<typename T>
-T& Checked(T* ptr) {
+T ReadGuest(const T* source, const char* caller) {
+    T value{};
+    const ErrnoGuard saved;
+    if (!GuestCopyIn_nid_no_patch(&value, source, sizeof(value)))
+        GuestFault_nid_no_patch(caller);
+    return value;
+}
+
+void RequireReadable(const void* source, std::size_t size, const char* caller) {
+    if (!size) return;
+    const ErrnoGuard saved;
+    GuestArena::GuestArenaPrepareHostRead_nid_no_patch(source, size);
+    if (!GuestReadable_nid_no_patch(source, size))
+        GuestFault_nid_no_patch(caller);
+}
+
+void RequireWritable(void* destination, std::size_t size, const char* caller) {
+    const ErrnoGuard saved;
+    const GuestArena::HostWrite guard(destination, size);
+    if (!guard.Open() || !GuestWritable_nid_no_patch(destination, size))
+        GuestFault_nid_no_patch(caller);
+}
+
+template<typename T>
+T& Checked(T* ptr, const char* caller) {
     if (!ptr) throw std::invalid_argument("WTF::MetaAllocator requires an object");
+    if constexpr (std::is_const_v<T>)
+        RequireReadable(ptr, sizeof(*ptr), caller);
+    else
+        RequireWritable(ptr, sizeof(*ptr), caller);
     return *ptr;
 }
 
@@ -75,15 +114,27 @@ OccupancyMap& Occupancy(MetaAllocator& self) {
 
 class GuestLocker {
 public:
-    explicit GuestLocker(std::uint8_t* lock) : m_lock(lock) {
+    GuestLocker(std::uint8_t* lock, const char* caller) : m_lock(lock), m_caller(caller) {
         std::uint8_t expected = 0;
-        if (std::atomic_ref<std::uint8_t>(*m_lock).compare_exchange_strong(expected, LockIsHeldBit)) return;
+        {
+            const ErrnoGuard saved;
+            const GuestArena::HostWrite guard(m_lock, sizeof(*m_lock));
+            if (!guard.Open() || !GuestWritable_nid_no_patch(m_lock, sizeof(*m_lock)))
+                GuestFault_nid_no_patch(m_caller);
+            if (std::atomic_ref<std::uint8_t>(*m_lock).compare_exchange_strong(expected, LockIsHeldBit)) return;
+        }
         _ZN3WTF4Lock8lockSlowEv(reinterpret_cast<NKWebKit::WtfAbi::Lock*>(m_lock));
     }
 
     ~GuestLocker() {
         std::uint8_t expected = LockIsHeldBit;
-        if (std::atomic_ref<std::uint8_t>(*m_lock).compare_exchange_strong(expected, 0)) return;
+        {
+            const ErrnoGuard saved;
+            const GuestArena::HostWrite guard(m_lock, sizeof(*m_lock));
+            if (!guard.Open() || !GuestWritable_nid_no_patch(m_lock, sizeof(*m_lock)))
+                GuestFault_nid_no_patch(m_caller);
+            if (std::atomic_ref<std::uint8_t>(*m_lock).compare_exchange_strong(expected, 0)) return;
+        }
         _ZN3WTF4Lock10unlockSlowEv(reinterpret_cast<NKWebKit::WtfAbi::Lock*>(m_lock));
     }
 
@@ -96,6 +147,7 @@ public:
 
 private:
     std::uint8_t* m_lock;
+    const char* m_caller;
 };
 
 void APS5_VABI MetaAllocatorVtableD1(MetaAllocator* self) {
@@ -241,7 +293,7 @@ std::uintptr_t FindAndRemoveFreeSpace(MetaAllocator& self, std::size_t sizeInByt
     return result;
 }
 
-void IncrementPageOccupancy(MetaAllocator& self, std::uintptr_t address, std::size_t sizeInBytes) {
+void IncrementPageOccupancy(MetaAllocator& self, std::uintptr_t address, std::size_t sizeInBytes, const char* caller) {
     std::uintptr_t firstPage = address >> self.logPageSize;
     std::uintptr_t lastPage = (address + sizeInBytes - 1) >> self.logPageSize;
 
@@ -249,7 +301,9 @@ void IncrementPageOccupancy(MetaAllocator& self, std::uintptr_t address, std::si
     std::size_t count = 0;
     auto flushNeedPages = [&] {
         if (!currentPageStart) return;
-        self.vptr->notifyNeedPage(&self, reinterpret_cast<void*>(currentPageStart << self.logPageSize), count);
+        const auto* const vptr = ReadGuest(&self.vptr, caller);
+        const auto notify = ReadGuest(&vptr->notifyNeedPage, caller);
+        notify(&self, reinterpret_cast<void*>(currentPageStart << self.logPageSize), count);
         currentPageStart = 0;
         count = 0;
     };
@@ -268,7 +322,7 @@ void IncrementPageOccupancy(MetaAllocator& self, std::uintptr_t address, std::si
     flushNeedPages();
 }
 
-void DecrementPageOccupancy(MetaAllocator& self, std::uintptr_t address, std::size_t sizeInBytes) {
+void DecrementPageOccupancy(MetaAllocator& self, std::uintptr_t address, std::size_t sizeInBytes, const char* caller) {
     std::uintptr_t firstPage = address >> self.logPageSize;
     std::uintptr_t lastPage = (address + sizeInBytes - 1) >> self.logPageSize;
 
@@ -276,7 +330,9 @@ void DecrementPageOccupancy(MetaAllocator& self, std::uintptr_t address, std::si
     std::size_t count = 0;
     auto flushFreePages = [&] {
         if (!currentPageStart) return;
-        self.vptr->notifyPageIsFree(&self, reinterpret_cast<void*>(currentPageStart << self.logPageSize), count);
+        const auto* const vptr = ReadGuest(&self.vptr, caller);
+        const auto notify = ReadGuest(&vptr->notifyPageIsFree, caller);
+        notify(&self, reinterpret_cast<void*>(currentPageStart << self.logPageSize), count);
         currentPageStart = 0;
         count = 0;
     };
@@ -295,10 +351,12 @@ void DecrementPageOccupancy(MetaAllocator& self, std::uintptr_t address, std::si
     flushFreePages();
 }
 
-void DestroyHandle(MetaAllocatorHandle* self) {
-    MetaAllocator& allocator = Checked(Checked(self).allocator);
-    GuestLocker locker(allocator.lock);
-    allocator.vptr->release(&allocator, locker.holder(), *self);
+void DestroyHandle(MetaAllocatorHandle* self, const char* caller) {
+    MetaAllocator& allocator = Checked(ReadGuest(&Checked(self, caller).allocator, caller), caller);
+    GuestLocker locker(ReadGuest(&allocator.lock, caller), caller);
+    const auto* const vptr = ReadGuest(&allocator.vptr, caller);
+    const auto release = ReadGuest(&vptr->release, caller);
+    release(&allocator, locker.holder(), *self);
 }
 
 }  // namespace
@@ -306,7 +364,8 @@ void DestroyHandle(MetaAllocatorHandle* self) {
 extern "C" {
 
 void APS5_VABI _ZN3WTF13MetaAllocatorC2ERNS_4LockEmm(MetaAllocator* self, std::uint8_t* lock, std::size_t allocationGranule, std::size_t pageSize) {
-    MetaAllocator& allocator = Checked(self);
+    const char* const caller = __func__;
+    MetaAllocator& allocator = Checked(self, caller);
     allocator.vptr = &MetaAllocatorBaseVtable;
     allocator.allocationGranule = allocationGranule;
     allocator.pageSize = pageSize;
@@ -317,7 +376,7 @@ void APS5_VABI _ZN3WTF13MetaAllocatorC2ERNS_4LockEmm(MetaAllocator* self, std::u
     allocator.bytesAllocated = 0;
     allocator.bytesReserved = 0;
     allocator.bytesCommitted = 0;
-    allocator.lock = &Checked(lock);
+    allocator.lock = &Checked(lock, caller);
     allocator.tracker = nullptr;
 
     for (allocator.logPageSize = 0; allocator.logPageSize < 32; ++allocator.logPageSize) {
@@ -329,7 +388,7 @@ void APS5_VABI _ZN3WTF13MetaAllocatorC2ERNS_4LockEmm(MetaAllocator* self, std::u
 }
 
 void APS5_VABI _ZN3WTF13MetaAllocatorD2Ev(MetaAllocator* self) {
-    MetaAllocator& allocator = Checked(self);
+    MetaAllocator& allocator = Checked(self, __func__);
     allocator.vptr = &MetaAllocatorBaseVtable;
     for (MetaAllocatorFreeSpaceNode* node = allocator.freeSpaceSizeMap.first(); node;) {
         MetaAllocatorFreeSpaceNode* next = node->successor();
@@ -351,17 +410,20 @@ void APS5_VABI _ZN3WTF13MetaAllocatorD0Ev(MetaAllocator* self) {
 }
 
 void APS5_VABI _ZN3WTF13MetaAllocator7releaseERKNS_6LockerINS_4LockEEERNS_19MetaAllocatorHandleE(MetaAllocator* self, const void*, MetaAllocatorHandle& handle) {
-    MetaAllocator& allocator = Checked(self);
+    const char* const caller = __func__;
+    MetaAllocator& allocator = Checked(self, caller);
+    Checked(&handle, caller);
     if (std::size_t sizeInBytes = handle.sizeInBytes()) {
         std::uintptr_t start = handle.start;
-        DecrementPageOccupancy(allocator, start, sizeInBytes);
+        DecrementPageOccupancy(allocator, start, sizeInBytes, caller);
         AddFreeSpaceFromReleasedHandle(allocator, start, sizeInBytes);
     }
     if (allocator.tracker) allocator.tracker->allocations.remove(&handle);
 }
 
 MetaAllocatorHandleRef APS5_VABI _ZN3WTF13MetaAllocator8allocateERKNS_6LockerINS_4LockEEEm(MetaAllocator* self, const void*, std::size_t sizeInBytes) {
-    MetaAllocator& allocator = Checked(self);
+    const char* const caller = __func__;
+    MetaAllocator& allocator = Checked(self, caller);
     if (!sizeInBytes) return MetaAllocatorHandleRef{};
 
     sizeInBytes = RoundUp(allocator, sizeInBytes);
@@ -370,7 +432,9 @@ MetaAllocatorHandleRef APS5_VABI _ZN3WTF13MetaAllocator8allocateERKNS_6LockerINS
     if (!start) {
         std::size_t numberOfPages = (sizeInBytes + allocator.pageSize - 1) >> allocator.logPageSize;
 
-        start = allocator.vptr->allocateNewSpace(&allocator, numberOfPages);
+        const auto* const vptr = ReadGuest(&allocator.vptr, caller);
+        const auto allocateNewSpace = ReadGuest(&vptr->allocateNewSpace, caller);
+        start = allocateNewSpace(&allocator, numberOfPages);
         if (!start) return MetaAllocatorHandleRef{};
 
         std::size_t roundedUpSize = numberOfPages << allocator.logPageSize;
@@ -378,7 +442,7 @@ MetaAllocatorHandleRef APS5_VABI _ZN3WTF13MetaAllocator8allocateERKNS_6LockerINS
 
         if (roundedUpSize > sizeInBytes) AddFreeSpace(allocator, start + sizeInBytes, roundedUpSize - sizeInBytes);
     }
-    IncrementPageOccupancy(allocator, start, sizeInBytes);
+    IncrementPageOccupancy(allocator, start, sizeInBytes, caller);
     allocator.bytesAllocated += sizeInBytes;
 
     auto* handle = new (_ZN3WTF10fastMallocEm(sizeof(MetaAllocatorHandle))) MetaAllocatorHandle{};
@@ -392,27 +456,29 @@ MetaAllocatorHandleRef APS5_VABI _ZN3WTF13MetaAllocator8allocateERKNS_6LockerINS
 }
 
 MetaAllocatorStatistics APS5_VABI _ZN3WTF13MetaAllocator17currentStatisticsERKNS_6LockerINS_4LockEEE(MetaAllocator* self, const void*) {
-    MetaAllocator& allocator = Checked(self);
+    MetaAllocator& allocator = Checked(self, __func__);
     return MetaAllocatorStatistics{allocator.bytesAllocated, allocator.bytesReserved, allocator.bytesCommitted};
 }
 
 void APS5_VABI _ZN3WTF13MetaAllocator17addFreshFreeSpaceEPvm(MetaAllocator* self, void* start, std::size_t sizeInBytes) {
-    MetaAllocator& allocator = Checked(self);
-    GuestLocker locker(allocator.lock);
+    const char* const caller = __func__;
+    MetaAllocator& allocator = Checked(self, caller);
+    GuestLocker locker(ReadGuest(&allocator.lock, caller), caller);
     allocator.bytesReserved += sizeInBytes;
     AddFreeSpace(allocator, reinterpret_cast<std::uintptr_t>(start), sizeInBytes);
 }
 
 std::size_t APS5_VABI _ZN3WTF13MetaAllocator18debugFreeSpaceSizeEv(MetaAllocator* self) {
-    MetaAllocator& allocator = Checked(self);
-    GuestLocker locker(allocator.lock);
+    const char* const caller = __func__;
+    MetaAllocator& allocator = Checked(self, caller);
+    GuestLocker locker(ReadGuest(&allocator.lock, caller), caller);
     std::size_t result = 0;
     for (MetaAllocatorFreeSpaceNode* node = allocator.freeSpaceSizeMap.first(); node; node = node->successor()) result += node->sizeInBytes();
     return result;
 }
 
 bool APS5_VABI _ZN3WTF13MetaAllocator19isInAllocatedMemoryERKNS_14AbstractLockerEPv(MetaAllocator* self, const void*, void* address) {
-    MetaAllocator& allocator = Checked(self);
+    MetaAllocator& allocator = Checked(self, __func__);
     return Occupancy(allocator).contains(reinterpret_cast<std::uintptr_t>(address) >> allocator.logPageSize);
 }
 
@@ -421,20 +487,21 @@ void APS5_VABI _ZN3WTF13MetaAllocator17freeFreeSpaceNodeEPNS0_13FreeSpaceNodeE(M
 }
 
 void APS5_VABI _ZN3WTF19MetaAllocatorHandleD2Ev(MetaAllocatorHandle* self) {
-    DestroyHandle(self);
+    DestroyHandle(self, __func__);
 }
 
 void APS5_VABI _ZN3WTF19MetaAllocatorHandleD1Ev(MetaAllocatorHandle* self) {
-    DestroyHandle(self);
+    DestroyHandle(self, __func__);
 }
 
 void APS5_VABI _ZN3WTF19MetaAllocatorHandle6shrinkEm(MetaAllocatorHandle* self, std::size_t newSizeInBytes) {
-    MetaAllocatorHandle& handle = Checked(self);
+    const char* const caller = __func__;
+    MetaAllocatorHandle& handle = Checked(self, caller);
     std::size_t sizeInBytes = handle.sizeInBytes();
     if (newSizeInBytes > sizeInBytes) throw std::invalid_argument("WTF::MetaAllocatorHandle::shrink cannot grow an allocation");
 
-    MetaAllocator& allocator = Checked(handle.allocator);
-    GuestLocker locker(allocator.lock);
+    MetaAllocator& allocator = Checked(ReadGuest(&handle.allocator, caller), caller);
+    GuestLocker locker(ReadGuest(&allocator.lock, caller), caller);
 
     newSizeInBytes = RoundUp(allocator, newSizeInBytes);
     if (newSizeInBytes == sizeInBytes) return;
@@ -444,11 +511,19 @@ void APS5_VABI _ZN3WTF19MetaAllocatorHandle6shrinkEm(MetaAllocatorHandle* self, 
     std::uintptr_t freeEnd = freeStart + freeSize;
 
     std::uintptr_t firstCompletelyFreePage = (freeStart + allocator.pageSize - 1) & ~(allocator.pageSize - 1);
-    if (firstCompletelyFreePage < freeEnd) DecrementPageOccupancy(allocator, firstCompletelyFreePage, freeSize - (firstCompletelyFreePage - freeStart));
+    if (firstCompletelyFreePage < freeEnd) DecrementPageOccupancy(allocator, firstCompletelyFreePage, freeSize - (firstCompletelyFreePage - freeStart), caller);
 
     AddFreeSpaceFromReleasedHandle(allocator, freeStart, freeSize);
 
     handle.end = freeStart;
+}
+
+void APS5_VABI _ZNK3WTF19MetaAllocatorHandle4dumpERNS_11PrintStreamE(const MetaAllocatorHandle* self, NKWebKit::WtfDumpAbi::PrintStream* out) {
+    const char* const caller = __func__;
+    if (!self || !out) throw std::invalid_argument("WTF::MetaAllocatorHandle::dump: null argument");
+    RequireReadable(self, sizeof(*self), caller);
+    RequireReadable(out, sizeof(*out), caller);
+    NKWebKit::WtfDumpAbi::Print(*out, reinterpret_cast<const void*>(ReadGuest(&self->start, caller)), "...", reinterpret_cast<const void*>(ReadGuest(&self->end, caller)));
 }
 
 }

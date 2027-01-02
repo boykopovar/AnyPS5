@@ -14,6 +14,7 @@ import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import bug_report
+import run_report_summary
 
 
 class RedactTests(unittest.TestCase):
@@ -90,6 +91,18 @@ class RedactTests(unittest.TestCase):
         out = bug_report.redact(text, home="/home/ana", user="ana", host="box.corp.example")
         self.assertEqual(out, "resolved <host>. and <host>, then <host> and boxer")
 
+    def test_logged_controller_serials_are_replaced(self):
+        prefix = "[PadInput.cpp:162 openController] Pad: SDL controller "
+        for serial in ("ABC123", "a4:53:85:01:02:03", "serial with spaces", "<unavailable>1"):
+            for end in ("\n", "\r\n", ""):
+                with self.subTest(serial=serial, end=end):
+                    out = bug_report.redact(f"{prefix}0 serial: {serial}{end}", home="/home/ana", user="ana", host="x1")
+                    self.assertEqual(out, f"{prefix}0 serial: <serial>{end}")
+
+    def test_a_controller_without_a_serial_stays_unavailable(self):
+        text = "Pad: SDL controller 1 serial: <unavailable>\r\nPad: SDL controller 2 serial: <unavailable>\nPad: connected game controller (slot 0): Pad\n"
+        self.assertEqual(bug_report.redact(text, home="/home/ana", user="ana", host="x1"), text)
+
     def test_text_without_matches_is_unchanged(self):
         text = "frames=120 averageFps=59.9 version 1.2.3"
         self.assertEqual(bug_report.redact(text, home="/home/ana", user="ana", host="box"), "frames=120 averageFps=59.9 version 1.2.3")
@@ -107,6 +120,16 @@ class SettingsTests(unittest.TestCase):
         text = bug_report.settings_text(environ, self.identity)
         self.assertIn("ANYPS5_INPUT_CONFIG=~/cfg/<host>.ini", text)
         self.assertIn("ANYPS5_DNS_OVERRIDE=store.example=<ip>", text)
+
+    def test_controller_serials_are_replaced_and_stay_listed(self):
+        environ = {f"ANYPS5_PAD_PLAYER_{player}_SERIAL": f"10a2b3c4d5e{player}" for player in range(1, 4)}
+        environ |= {"ANYPS5_PAD_PLAYER_4_SERIAL": "", "ANYPS5_PAD_LOG_CONTROLLER_SERIAL": "1"}
+        self.assertEqual(bug_report.settings_text(environ, self.identity),
+                         "ANYPS5_PAD_LOG_CONTROLLER_SERIAL=1\n"
+                         "ANYPS5_PAD_PLAYER_1_SERIAL=<serial>\n"
+                         "ANYPS5_PAD_PLAYER_2_SERIAL=<serial>\n"
+                         "ANYPS5_PAD_PLAYER_3_SERIAL=<serial>\n"
+                         "ANYPS5_PAD_PLAYER_4_SERIAL=\n")
 
     def test_no_variables_says_so(self):
         self.assertEqual(bug_report.settings_text({"PATH": "/x"}, self.identity), "No ANYPS5_ or APS5_ variables were set.\n")
@@ -138,6 +161,29 @@ class BundleTests(unittest.TestCase):
         out = self.root / "bundle.zip"
         names = bug_report.make_bundle(self.report, out, log=kwargs.pop("log", self.log), input_config=kwargs.pop("input_config", self.ini), **self.identity)
         return out, names
+
+    def test_settings_file_is_included_and_redacted(self):
+        settings = self.root / "anyps5-settings.ini"
+        settings.write_text("# /home/ana/games\nANYPS5_FULLSCREEN=1\n", encoding="utf-8")
+        out = self.root / "bundle.zip"
+        names = bug_report.make_bundle(self.report, out, settings_file=settings, **self.identity)
+        self.assertIn("anyps5-settings.ini", names)
+        with zipfile.ZipFile(out) as bundle:
+            self.assertEqual(bundle.read("anyps5-settings.ini"), b"# ~/games\nANYPS5_FULLSCREEN=1\n")
+
+    def test_utf16_settings_file_is_redacted(self):
+        settings = self.root / "anyps5-settings.ini"
+        for bom, encoding in ((codecs.BOM_UTF16_LE, "utf-16-le"), (codecs.BOM_UTF16_BE, "utf-16-be")):
+            with self.subTest(encoding=encoding):
+                settings.write_bytes(bom + "# /home/ana/games on serverfestivo\r\nANYPS5_FULLSCREEN=1\r\n".encode(encoding))
+                out = self.root / f"{encoding}.zip"
+                bug_report.make_bundle(self.report, out, settings_file=settings, **self.identity)
+                with zipfile.ZipFile(out) as bundle:
+                    self.assertEqual(bundle.read("anyps5-settings.ini"), b"# ~/games on <host>\nANYPS5_FULLSCREEN=1\n")
+
+    def test_missing_settings_file_is_left_out(self):
+        names = bug_report.make_bundle(self.report, self.root / "bundle.zip", settings_file=self.root / "absent.ini", **self.identity)
+        self.assertNotIn("anyps5-settings.ini", names)
 
     def test_ambiguous_or_nonfinite_report_does_not_create_bundle(self):
         cases = (
@@ -202,6 +248,29 @@ class BundleTests(unittest.TestCase):
         with zipfile.ZipFile(out) as bundle:
             self.assertEqual(json.loads(bundle.read("anyps5-report.json")), {"run": {"note": "opened by <user>"}})
             self.assertEqual(bundle.read("anyps5.log").decode("utf-8"), "account <user>; sibling EXAMPLE-backup\n")
+
+    def test_bundle_preserves_report_keys_matching_hostname(self):
+        fixture = Path(__file__).resolve().parents[2] / "docs/run-report-fixtures/stop-none.json"
+        report = json.loads(fixture.read_text(encoding="utf-8"))
+        expected = run_report_summary.triage_record(report)
+        for host in ("game.local", "run", "system", "recovered", "count"):
+            with self.subTest(host=host), patch.object(bug_report, "host_text", return_value="synthetic"):
+                report["stop"]["message"] = f"Stopped on {host}"
+                self.report.write_text(json.dumps(report), encoding="utf-8")
+                out = self.root / f"{host}.zip"
+                bug_report.make_bundle(self.report, out, home="/home/player", user="player", host=host)
+                with zipfile.ZipFile(out) as bundle:
+                    redacted = json.loads(bundle.read("anyps5-report.json"))
+                self.assertEqual(run_report_summary.triage_record(redacted), expected)
+                self.assertEqual(redacted["stop"]["message"], "Stopped on <host>")
+                self.assertEqual(redacted["shaders"], report["shaders"])
+
+        identity = dict(self.identity, host="game.local")
+        report["extra"] = [{"game": "game.local"}]
+        self.assertEqual(bug_report.redact_report(report, identity)["extra"], [{"<host>": "<host>"}])
+        report["extra"][0]["game.local"] = "duplicate"
+        with self.assertRaisesRegex(ValueError, "duplicate JSON object keys after redaction"):
+            bug_report.redact_report(report, identity)
 
     def test_json_object_keys_are_redacted(self):
         report = {
@@ -332,8 +401,16 @@ class MainTests(unittest.TestCase):
     def run_main(self, argv):
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            code = bug_report.main(argv)
+            code = bug_report.main(["--settings-file", "", *argv])
         return code, out.getvalue(), err.getvalue()
+
+    def test_preview_lists_the_settings_file(self):
+        settings = self.root / "display.ini"
+        settings.write_text("ANYPS5_FULLSCREEN=1\n", encoding="utf-8")
+        code, out, err = self.run_main(["--report", str(self.report), "--log", "", "--input-config", "",
+                                        "--settings-file", str(settings), "--preview"])
+        self.assertEqual(code, 0, err)
+        self.assertIn("anyps5-settings.ini (20 bytes)", out.splitlines())
 
     def test_preview_matches_archive_members_and_uncompressed_sizes(self):
         self.report.write_text(json.dumps({"game": {"titleId": "PPSA00001", "name": "Mon titre"},
@@ -424,6 +501,22 @@ class MainTests(unittest.TestCase):
         self.assertEqual(code, 0, err)
         with zipfile.ZipFile(target) as bundle:
             self.assertEqual(bundle.read("anyps5-settings.txt"), b"ANYPS5_INPUT_CONFIG=~/<host>.ini\nAPS5_TEST=<user>@<ip>\n")
+
+    def test_bundle_holds_no_controller_serial(self):
+        target = self.root / "bundle.zip"
+        self.log.write_text("[PadInput.cpp:162 openController] Pad: SDL controller 0 serial: 10a2b3c4d5e6\n"
+                            "[PadInput.cpp:162 openController] Pad: SDL controller 1 serial: a4:53:85:01:02:03\n", encoding="utf-8")
+        environ = {"ANYPS5_PAD_PLAYER_1_SERIAL": "10a2b3c4d5e6", "ANYPS5_PAD_LOG_CONTROLLER_SERIAL": "1"}
+        with patch.dict(os.environ, environ):
+            code, _, err = self.run_main(["--report", str(self.report), "--log", str(self.log), "--input-config", "", "--out", str(target)])
+        self.assertEqual(code, 0, err)
+        with zipfile.ZipFile(target) as bundle:
+            contents = {name: bundle.read(name).decode("utf-8") for name in bundle.namelist()}
+        self.assertIn("ANYPS5_PAD_PLAYER_1_SERIAL=<serial>\n", contents["anyps5-settings.txt"])
+        self.assertEqual(contents["anyps5.log"].count("serial: <serial>\n"), 2)
+        for name, text in contents.items():
+            for serial in ("10a2b3c4d5e6", "a4:53:85:01:02:03"):
+                self.assertNotIn(serial, text, f"{serial} leaked into {name}")
 
     def test_colliding_redacted_keys_refuse_the_bundle(self):
         first, second = "192.0.2.1", "192.0.2.2"

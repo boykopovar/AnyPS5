@@ -256,6 +256,28 @@ void CheckWidePut() {
     Require(out.failed && full.accepted == u"hél" && full.offered == static_cast<int>(hello.size()), "_Put marks the iterator failed and keeps offering");
 }
 
+void CheckNarrowRepAndPut() {
+    const auto rep = _ZNKSt7num_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEE4_RepES3_cm_nid_postfix;
+    const auto put = _ZNKSt7num_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEE4_PutES3_PKcm_nid_postfix;
+    auto stream = MakeNarrow(1000);
+    GuestLocale::OutputIterator out = rep(nullptr, GuestLocale::OutputIterator{false, &stream.buffer}, '*', 3);
+    Require(!out.failed && out.buffer == &stream.buffer && stream.accepted == "***", "narrow _Rep writes the character count times");
+    out = rep(nullptr, out, 'x', 0);
+    out = put(nullptr, out, nullptr, 0);
+    Require(!out.failed && stream.offered == 3, "narrow _Rep and _Put with a zero count write nothing");
+    std::string many(700, '\0');
+    for (std::size_t index = 0; index < many.size(); ++index) many[index] = static_cast<char>(index % 251);
+    stream.accepted.clear();
+    out = put(nullptr, out, many.data(), many.size());
+    Require(!out.failed && stream.accepted == many, "narrow _Put keeps a long run in order");
+    auto full = MakeNarrow(2);
+    out = put(nullptr, GuestLocale::OutputIterator{false, &full.buffer}, "abcd", 4);
+    Require(out.failed && full.accepted == "ab" && full.offered == 4, "narrow _Put marks the iterator failed");
+    Require(ThrowsGuestFault([&] { put(nullptr, GuestLocale::OutputIterator{false, &stream.buffer}, nullptr, 1); },
+        "_ZNKSt7num_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEE4_PutES3_PKcm_nid_postfix"),
+        "narrow _Put rejects null characters");
+}
+
 void CheckGuardedGuestPointers() {
     struct GuardedPages {
         unsigned char* base = nullptr;
@@ -384,6 +406,7 @@ int main() {
     CheckIputFailure();
     CheckWideRep();
     CheckWidePut();
+    CheckNarrowRepAndPut();
     std::puts("num_put field checks passed");
     return 0;
 }

@@ -24,6 +24,7 @@
 #endif
 #endif
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -32,6 +33,8 @@
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <span>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -61,20 +64,20 @@ public:
     SharedFixtureBacking() {
         descriptor = memfd_create("anyps5-import-after-label-trap", MFD_CLOEXEC | MFD_ALLOW_SEALING);
         Require(descriptor >= 0, Text("cannot allocate the shared backing"));
-        if (ftruncate(descriptor, MappedBytes + Unit) != 0 || fcntl(descriptor, F_ADD_SEALS, F_SEAL_SHRINK) != 0) {
+        if (ftruncate(descriptor, MappedBytes + BlockBytes) != 0 || fcntl(descriptor, F_ADD_SEALS, F_SEAL_SHRINK) != 0) {
             close(descriptor);
             Require(false, Text("cannot size and seal the shared backing"));
         }
-        void* mapped = mmap(nullptr, MappedBytes + Unit, PROT_READ | PROT_WRITE, MAP_SHARED, descriptor, 0);
+        void* mapped = mmap(nullptr, MappedBytes + BlockBytes, PROT_READ | PROT_WRITE, MAP_SHARED, descriptor, 0);
         if (mapped == MAP_FAILED) {
             close(descriptor);
             Require(false, Text("cannot map the shared backing"));
         }
         const auto begin = reinterpret_cast<std::uintptr_t>(mapped);
-        const auto aligned = (begin + Unit - 1) & ~std::uintptr_t{Unit - 1};
+        const auto aligned = (begin + BlockBytes - 1) & ~std::uintptr_t{BlockBytes - 1};
         offset = aligned - begin;
         if (offset != 0) munmap(mapped, offset);
-        munmap(reinterpret_cast<void*>(aligned + MappedBytes), Unit - offset);
+        munmap(reinterpret_cast<void*>(aligned + MappedBytes), BlockBytes - offset);
         block = reinterpret_cast<std::uint8_t*>(aligned);
         GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(block, MappedBytes);
         current = this;
@@ -111,17 +114,17 @@ class GuestBlock {
 public:
     GuestBlock() {
 #ifdef _WIN32
-        block = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(MappedBytes, Unit));
+        block = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(MappedBytes, BlockBytes));
         if (block != nullptr) GuestArena::GuestArenaCommit_nid_postfix(block, MappedBytes, PAGE_READWRITE, MappedBytes);
 #elif defined(__linux__)
         block = backing.Data();
 #else
-        void* mapped = mmap(nullptr, MappedBytes + Unit, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        void* mapped = mmap(nullptr, MappedBytes + BlockBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (mapped != MAP_FAILED) {
             const auto begin = reinterpret_cast<std::uintptr_t>(mapped);
-            const auto aligned = (begin + Unit - 1) & ~std::uintptr_t{Unit - 1};
+            const auto aligned = (begin + BlockBytes - 1) & ~std::uintptr_t{BlockBytes - 1};
             if (aligned != begin) munmap(mapped, aligned - begin);
-            if (aligned != begin + Unit) munmap(reinterpret_cast<void*>(aligned + MappedBytes), begin + Unit - aligned);
+            if (aligned != begin + BlockBytes) munmap(reinterpret_cast<void*>(aligned + MappedBytes), begin + BlockBytes - aligned);
             block = reinterpret_cast<std::uint8_t*>(aligned);
             GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(block, MappedBytes);
         }
@@ -189,11 +192,11 @@ bool Trapped(std::uint64_t address, std::size_t bytes) {
     return found;
 }
 
-GuestTextureResource ImageResource(std::uint64_t address, TextureTileMode tileMode) {
+GuestTextureResource ImageResource(std::uint64_t address, TextureTileMode tileMode, std::uint32_t side = Side) {
     GuestTextureResource resource{};
     resource.baseAddress = address;
-    resource.width = Side;
-    resource.height = Side;
+    resource.width = side;
+    resource.height = side;
     resource.mipCount = 1;
     resource.tileMode = tileMode;
     resource.dimension = TextureDimension::k2D;
@@ -211,9 +214,117 @@ void RecordClear(const Context& context, Recorder& recorder, const std::shared_p
     RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
     VkClearColorValue color{};
     std::fill(std::begin(color.float32), std::end(color.float32), static_cast<float>(value) / 255.0f);
-    const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, VK_REMAINING_ARRAY_LAYERS};
     context.Function<PFN_vkCmdClearColorImage>("vkCmdClearColorImage")(commands, image->Image(), VK_IMAGE_LAYOUT_GENERAL, &color, 1, &range);
     RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+}
+
+enum class SharedTrap { SplitHandOver, ClearedKeys, IdleStore };
+
+bool RunSharedTrap(AgcDriver::VulkanDevice& device, SharedTrap mode) {
+    const bool clearedKeys = mode == SharedTrap::ClearedKeys;
+    auto context = device.graphicsContext();
+    if (context.hostImportAlignment == 0) {
+        std::puts("skipped, host imports are unavailable");
+        return false;
+    }
+    if (!AgcDriver::Graphics::LabelReadTrapsReady()) {
+        std::puts("skipped, read traps are unavailable");
+        return false;
+    }
+    GuestBlock block;
+    block.AddUpper();
+    block.AddRun(RunsOffset);
+    const auto address = block.Address();
+    if (HostImportJoinedFor(context, address, BlockBytes) == nullptr || !WatchedAfterSettle(context, address, BlockBytes)) {
+        std::puts("skipped, host imports are unavailable: the test block is not imported and watched");
+        return false;
+    }
+    if (!ReadTrappableHostImportCovers(context, address, BlockBytes, 4096)) {
+        std::puts("skipped, read traps are unavailable: this driver keeps label read traps off host pointer imports");
+        return false;
+    }
+    TextureDetiler detiler(context);
+    context.detiler = &detiler;
+    Recorder recorder(context);
+    recorder.Activate();
+    constexpr std::uint32_t blockSide = 128;
+    auto resource = ImageResource(clearedKeys ? address + Unit : address, clearedKeys ? TextureTileMode::kR64KBX : TextureTileMode::kLinear, blockSide);
+    auto larger = resource;
+    if (clearedKeys) {
+        std::memset(block.Data(), 0x00, Unit / 256);
+        larger.dccAddress = address;
+    } else {
+        resource.dimension = larger.dimension = TextureDimension::k2DArray;
+        resource.depthOrLastArray = 1;
+        larger.depthOrLastArray = 3;
+    }
+    const auto bytes = static_cast<std::size_t>(DescribeSurface(resource).guestBytes);
+    Require(bytes == (clearedKeys ? Unit : 2 * Unit), Text("the trapped image has an unexpected size"));
+    std::shared_ptr<StorageTexture> image;
+    std::shared_ptr<StorageTexture> alias;
+    struct Cleanup {
+        Recorder& recorder;
+        std::shared_ptr<StorageTexture>& image;
+        std::shared_ptr<StorageTexture>& alias;
+        ~Cleanup() {
+            std::lock_guard gpu(Memory::GpuMutex());
+            recorder.Sync();
+            if (alias) alias->Flush("import after label trap cleanup");
+            if (image) image->Flush("import after label trap cleanup");
+            recorder.Sync();
+            alias.reset();
+            image.reset();
+        }
+    } cleanup{recorder, image, alias};
+    std::lock_guard gpu(Memory::GpuMutex());
+    std::uint32_t stamp = 0;
+    const auto label = [&] {
+        const auto value = ++stamp;
+        static_cast<void>(device.WriteLabelOnGpu(address + RunsOffset, std::as_bytes(std::span(&value, 1)), 4, value, 0, false));
+    };
+    const auto trapped = [&] { return Trapped(resource.baseAddress, bytes); };
+    image = StorageTexture::Create(context, detiler, resource, 0);
+    image->SetCached(true);
+    image->Refresh();
+    RecordClear(context, recorder, image, 0x21);
+    image->MarkDirty();
+    label();
+    Require(image->HasUnstoredResults() && trapped(), Text("a label did not trap the reads of the pending image"));
+    const auto handOvers = StorageTexture::ClearHandOvers();
+    alias = StorageTexture::Create(context, detiler, larger, 0);
+    alias->Refresh();
+    if (clearedKeys && StorageTexture::ClearHandOvers() == handOvers) {
+        std::puts("skipped, the results were not handed over to the image with cleared keys");
+        return false;
+    }
+    Require(image->HasUnstoredResults() && trapped(), Text("the alias took the results of the trapped image through guest memory"));
+    RecordClear(context, recorder, alias, 0x43);
+    if (clearedKeys) alias->MarkDirty();
+    else alias->MarkSliceDirty(0, 1);
+    Require(alias->HasUnstoredResults() && image->HasUnstoredResults() != clearedKeys, Text("the alias did not take over the expected results"));
+    Require(trapped(), Text("the read trap went away while results it guards are pending"));
+    if (mode == SharedTrap::IdleStore) {
+        alias->MarkSliceDirty(2, 1);
+        Require(StorageTexture::FlushPending(address + 2 * Unit, Unit, nullptr, "idle", PublishScope::None), Text("the idle store found nothing to store"));
+        recorder.Sync();
+        Require(!image->HasUnstoredResults() || trapped(), Text("the idle store of one array released the read trap of the other, which stayed pending"));
+    } else if (!clearedKeys) {
+        image->Flush("import after label trap");
+        recorder.Sync();
+        Require(!image->HasUnstoredResults(), Text("the results left to the smaller array were not stored"));
+        Require(!alias->HasUnstoredResults() || trapped(), Text("the read trap went away before the larger array was stored"));
+    }
+    alias->Flush("import after label trap");
+    recorder.Sync();
+    Require(!alias->HasUnstoredResults() && !image->HasUnstoredResults(), Text("results stayed pending"));
+    Require(!trapped(), Text("a read trap stayed after every image that shared it was stored"));
+    for (unsigned frame = 0; frame < 2; ++frame) label();
+    Require(!trapped(), Text("a label trapped reads although nothing is pending"));
+    const auto count = [&](std::size_t from, std::uint8_t value) { return static_cast<std::size_t>(std::count(block.Data() + from, block.Data() + from + Unit, value)); };
+    if (clearedKeys) Require(count(Unit, 0x43) == Unit, Text("the results of the image with cleared keys were not stored"));
+    else Require(count(0, 0x43) == Unit && count(Unit, 0x21) == Unit, Text("the two arrays did not store their own layers"));
+    return true;
 }
 
 #ifdef _WIN32
@@ -317,6 +428,236 @@ bool RunFirstUse(AgcDriver::VulkanDevice& device) {
     return true;
 }
 #endif
+
+bool MergeAfterLabel(AgcDriver::VulkanDevice& device) {
+    auto context = device.graphicsContext();
+    if (context.hostImportAlignment == 0 || Unit % context.hostImportAlignment != 0) {
+        std::puts("skipped, host imports of 64 KiB are unavailable");
+        return false;
+    }
+    struct RestoreWindow {
+        ~RestoreWindow() { SetHostImportRangeWindow(std::uint64_t{64} << 20u); }
+    } restoreWindow;
+    SetHostImportRangeWindow(Unit);
+    GuestBlock block;
+    const auto address = block.Address();
+    TextureDetiler detiler(context);
+    context.detiler = &detiler;
+    Recorder recorder(context);
+    recorder.Activate();
+    const auto resource = ImageResource(address + Unit, TextureTileMode::kStandard4KB);
+    const auto bytes = static_cast<std::size_t>(DescribeSurface(resource).guestBytes);
+    Require(bytes <= StorageTexture::SmallStoreBytes && bytes <= Unit, Text("the image is not a small storage image"));
+    std::shared_ptr<StorageTexture> image;
+    struct Cleanup {
+        Recorder& recorder;
+        std::shared_ptr<StorageTexture>& image;
+        ~Cleanup() {
+            std::lock_guard gpu(Memory::GpuMutex());
+            recorder.Sync();
+            if (image) image->Flush("merge after label cleanup");
+            recorder.Sync();
+            image.reset();
+        }
+    } cleanup{recorder, image};
+    std::lock_guard gpu(Memory::GpuMutex());
+    if (HostImportFor(context, address, Unit) == nullptr || HostImportFor(context, address + Unit, Unit) == nullptr || !WatchedAfterSettle(context, address, HalfBytes)) {
+        std::puts("skipped, host imports are unavailable: the test block is not imported and watched");
+        return false;
+    }
+    if (!ReadTrappableHostImportCovers(context, address + Unit, Unit, 4096)) {
+        std::puts("skipped, read traps are unavailable: this driver keeps label read traps off host pointer imports");
+        return false;
+    }
+    Memory::CollectWritesUncached(address, HalfBytes);
+    const auto build = [&] {
+        GuestBufferMemory memory(context);
+        memory.AcquireRegistered();
+        memory.Upload(true);
+        memory.WriteBack();
+    };
+    const auto label = [&] { StorageTexture::StoreReadbackBeforeLabel("readback before label", context.device); };
+    const auto merged = [&] { return ExistingHostImportFor(context, address, HalfBytes) != nullptr; };
+    image = StorageTexture::Create(context, detiler, resource, 0);
+    image->Refresh();
+    recorder.Sync();
+    RecordClear(context, recorder, image, 0x21);
+    image->MarkDirty();
+    label();
+    Require(Trapped(resource.baseAddress, bytes) && !merged(), Text("a label did not trap the reads of an image over a piece of its range"));
+    build();
+    Require(!merged() && Trapped(resource.baseAddress, bytes), Text("a build imported a range whole over a read trap"));
+    build();
+    const auto refused = AddressSpaceCounters();
+    build();
+    Require(AddressSpaceCounters().hits == refused.hits + 1, Text("the address space was rebuilt while the trap that refused the range stands"));
+    label();
+    Require(!Trapped(resource.baseAddress, bytes) && !merged(), Text("the label after a refused build kept the trap that refused it"));
+    build();
+    Require(merged(), Text("the build after the label did not import the refused range whole"));
+    Require(AddressSpaceCounters().rebuiltGrowth == refused.rebuiltGrowth + 1, Text("the released trap did not wake the cached address space as one growth rebuild"));
+    recorder.Sync();
+    const auto* first = block.Data() + (resource.baseAddress - address);
+    Require(static_cast<std::size_t>(std::count(first, first + bytes, std::uint8_t{0x21})) >= TexelBytes, Text("the label after a refused build did not store the trapped image"));
+    return true;
+}
+
+enum class ResultsEnd { LabelStore, FillDiscard, CoveredDiscard, KeysFill, AliasStore, AliasDiscard, AliasStoreFailure, TallerAliasLabel, PartialHandOver };
+
+bool RunLabelAfterRefusal(AgcDriver::VulkanDevice& device, bool unrelatedMap, bool refusedAgain, ResultsEnd end = ResultsEnd::LabelStore) {
+    auto context = device.graphicsContext();
+    if (context.hostImportAlignment == 0) {
+        std::puts("skipped, host imports are unavailable");
+        return false;
+    }
+    GuestBlock block;
+    const auto address = block.Address();
+    if (HostImportFor(context, address, HalfBytes) == nullptr || !Memory::Watched(address, HalfBytes)) {
+        std::puts("skipped, host imports are unavailable: the test block is not imported and watched");
+        return false;
+    }
+    if (!ReadTrappableHostImportCovers(context, address, HalfBytes, 4096)) {
+        std::puts("skipped, read traps are unavailable: this driver keeps label read traps off host pointer imports");
+        return false;
+    }
+    Memory::CollectWritesUncached(address, HalfBytes);
+    TextureDetiler detiler(context);
+    context.detiler = &detiler;
+    Recorder recorder(context);
+    recorder.Activate();
+    const bool partial = end == ResultsEnd::PartialHandOver;
+    const bool taller = end == ResultsEnd::TallerAliasLabel || partial;
+    const bool aliased = end == ResultsEnd::AliasStore || end == ResultsEnd::AliasDiscard || end == ResultsEnd::AliasStoreFailure || taller;
+    const bool keyed = end == ResultsEnd::KeysFill;
+    constexpr std::uint32_t blockSide = 128;
+    constexpr std::size_t keyBytes = Unit / 256;
+    auto resource = aliased || keyed ? ImageResource(taller ? address : address + Unit, TextureTileMode::kR64KBX, blockSide) : ImageResource(address + Unit, TextureTileMode::kStandard4KB);
+    if (keyed) {
+        std::memset(block.Data(), 0xff, keyBytes);
+        resource.dccAddress = address;
+    }
+    const auto bytes = static_cast<std::size_t>(DescribeSurface(resource).guestBytes);
+    Require(bytes <= StorageTexture::SmallStoreBytes && bytes <= Unit, Text("the image is not a small storage image"));
+    std::shared_ptr<StorageTexture> image;
+    std::shared_ptr<StorageTexture> alias;
+    struct Cleanup {
+        Recorder& recorder;
+        std::shared_ptr<StorageTexture>& image;
+        std::shared_ptr<StorageTexture>& alias;
+        ~Cleanup() {
+            std::lock_guard gpu(Memory::GpuMutex());
+            recorder.Sync();
+            if (alias) alias->Flush("import after label trap cleanup");
+            if (image) image->Flush("import after label trap cleanup");
+            recorder.Sync();
+            alias.reset();
+            image.reset();
+        }
+    } cleanup{recorder, image, alias};
+    std::lock_guard gpu(Memory::GpuMutex());
+    image = StorageTexture::Create(context, detiler, resource, 0);
+    image->Refresh();
+    recorder.Sync();
+    const auto labelAt = address + RunsOffset;
+    std::uint32_t stamp = 0;
+    const auto label = [&] {
+        const auto value = ++stamp;
+        static_cast<void>(device.WriteLabelOnGpu(labelAt, std::as_bytes(std::span(&value, 1)), sizeof(value), value, 0, false));
+    };
+    const auto trapped = [&] { return Trapped(resource.baseAddress, bytes); };
+    const auto joined = [&] { return HostImportJoinedFor(context, address + HalfBytes - Unit, 2 * Unit); };
+    const auto holds = [&](std::uint8_t value) {
+        const auto* first = block.Data() + (resource.baseAddress - address);
+        return static_cast<std::size_t>(std::count(first, first + bytes, value)) >= TexelBytes;
+    };
+
+    RecordClear(context, recorder, image, 0x21);
+    image->MarkDirty();
+    label();
+    Require(trapped(), Text("a label did not trap the reads of the pending image"));
+    block.AddUpper();
+    Require(joined() == nullptr, Text("an import over a trapped image was made"));
+    if (aliased) {
+        image->SetCached(true);
+        auto aliasResource = resource;
+        if (taller) aliasResource.height = 2 * blockSide;
+        alias = StorageTexture::Create(context, detiler, aliasResource, 0);
+        Require(alias->GuestBytes() == (taller ? HalfBytes : bytes), Text("the alias has an unexpected size"));
+        alias->Refresh();
+        Require(image->HasUnstoredResults() && trapped(), Text("the alias took the results of the trapped image through guest memory"));
+        RecordClear(context, recorder, alias, 0x43);
+        alias->MarkDirty();
+        Require(alias->HasUnstoredResults() && !image->HasUnstoredResults(), Text("the alias did not take over the results of the trapped image"));
+        Require(trapped(), Text("the read trap went away while the alias holds the results it guards"));
+        if (partial) {
+            alias->SetCached(true);
+            image->Refresh();
+            Require(alias->HasUnstoredResults(), Text("the image took the results of the larger alias through guest memory"));
+            RecordClear(context, recorder, image, 0x65);
+            image->MarkDirty();
+            Require(image->HasUnstoredResults() && alias->HasUnstoredResults(), Text("the image did not take back only the first block of the larger alias"));
+            Require(StorageTexture::DiscardPendingInside(address + Unit, Unit) == 1 && !alias->HasUnstoredResults(), Text("the block left to the larger alias was not discarded"));
+            Require(image->HasUnstoredResults() && trapped(), Text("the read trap went away with the block left to the larger alias"));
+            Require(StorageTexture::FlushPending(resource.baseAddress, 4096, nullptr, "memory access", PublishScope::None), Text("a read of the trapped pages did not store the image"));
+            recorder.Sync();
+            Require(!trapped(), Text("a read trap stayed after the image that took part of it was stored"));
+            Require(holds(0x65), Text("the results of the image were not stored"));
+            return true;
+        }
+        if (end == ResultsEnd::AliasStoreFailure) {
+            StorageTexture::SetStoreFailureForTest(true);
+            bool failed = false;
+            try {
+                static_cast<void>(StorageTexture::FlushPending(resource.baseAddress, 4096, nullptr, "memory access", PublishScope::None));
+            } catch (const std::runtime_error&) {
+                failed = true;
+            }
+            StorageTexture::SetStoreFailureForTest(false);
+            Require(failed && alias->HasUnstoredResults(), Text("the failed store did not leave the results of the alias pending"));
+            Require(trapped(), Text("the read trap went away after a failed store of the alias that took it"));
+        }
+        if (taller) {
+            StorageTexture::NoteFlip();
+            RecordClear(context, recorder, alias, 0x43);
+            alias->MarkDirty();
+            label();
+        }
+        if (end != ResultsEnd::AliasDiscard) {
+            Require(taller || StorageTexture::FlushPending(resource.baseAddress, 4096, nullptr, "memory access", PublishScope::None), Text("a read of the trapped pages did not store the alias"));
+            recorder.Sync();
+            Require(!trapped(), Text(taller ? "the label after a refused import did not store the larger alias that took the read trap" : "a read trap stayed after the alias that took it was stored"));
+            Require(holds(0x43) && !alias->HasUnstoredResults(), Text("the results of the alias were not stored"));
+            if (taller) Require(static_cast<std::size_t>(std::count(block.Data() + Unit, block.Data() + HalfBytes, std::uint8_t{0x43})) >= TexelBytes, Text("the added block of the larger alias was not stored"));
+        } else {
+            Require(StorageTexture::DiscardPendingInside(resource.baseAddress, bytes) == 1 && !alias->HasUnstoredResults(), Text("the results of the alias were not discarded"));
+            Require(!trapped(), Text("a read trap stayed after the results of the alias that took it were discarded"));
+        }
+        const auto* import = joined();
+        Require(import != nullptr && import->base <= address && import->base + import->bytes >= address + BlockBytes, Text("the import was refused after the read trap an alias took was released"));
+        return true;
+    }
+    if (end != ResultsEnd::LabelStore) {
+        const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> covered{{{resource.baseAddress, resource.baseAddress + bytes}}};
+        const auto discarded = keyed ? StorageTexture::ClearByKeysFill(resource.dccAddress, keyBytes, 0x00) : end == ResultsEnd::FillDiscard ? StorageTexture::DiscardPendingInside(resource.baseAddress, bytes) : StorageTexture::DiscardPendingCovered(covered, nullptr);
+        Require(discarded == 1 && !image->HasUnstoredResults(), Text("the results of the trapped image were not discarded"));
+        for (unsigned frame = 0; frame < 2 && joined() == nullptr; ++frame) label();
+        Require(!trapped(), Text("a read trap stayed after the results it guards were discarded"));
+        const auto* import = joined();
+        Require(import != nullptr && import->base <= address && import->base + import->bytes >= address + BlockBytes, Text("the import was refused after the results of the trapped image were discarded"));
+        return true;
+    }
+    if (unrelatedMap) block.AddRun(RunsOffset + 2 * Unit);
+    if (refusedAgain) {
+        for (unsigned attempt = 0; attempt < 4; ++attempt) Require(joined() == nullptr, Text("an import over a trapped image was made"));
+    }
+    label();
+    Require(!trapped(), Text(unrelatedMap ? "the label after a refused import kept the trap that refused it, once memory away from the run was mapped" : "the label after a refused import kept the trap that refused it"));
+    recorder.Sync();
+    Require(holds(0x21), Text("the label after a refused import did not store the trapped image"));
+    const auto* import = joined();
+    Require(import != nullptr && import->base <= address && import->base + import->bytes >= address + BlockBytes, Text("the import was refused again after the label"));
+    return true;
+}
 
 bool Run(AgcDriver::VulkanDevice& device, bool mapTime) {
     auto context = device.graphicsContext();
@@ -463,6 +804,34 @@ int main(int argc, char** argv) {
             return 0;
         }
 #endif
+        if (mode == "--label-after-refusal" || mode == "--label-after-unrelated-map" || mode == "--label-after-refused-tries") {
+            if (!RunLabelAfterRefusal(*device, mode == "--label-after-unrelated-map", mode == "--label-after-refused-tries")) return VulkanTestSkipped;
+            std::puts("import after label trap label tests passed");
+            return 0;
+        }
+        const std::array<std::pair<const char*, ResultsEnd>, 8> ends{{{"--discard-by-fill", ResultsEnd::FillDiscard}, {"--discard-by-cover", ResultsEnd::CoveredDiscard}, {"--discard-by-keys-fill", ResultsEnd::KeysFill}, {"--alias-store", ResultsEnd::AliasStore}, {"--alias-discard", ResultsEnd::AliasDiscard}, {"--alias-store-failure", ResultsEnd::AliasStoreFailure}, {"--taller-alias-label", ResultsEnd::TallerAliasLabel}, {"--partial-hand-over", ResultsEnd::PartialHandOver}}};
+        if (const auto found = std::find_if(ends.begin(), ends.end(), [&](const auto& entry) { return mode == entry.first; }); found != ends.end()) {
+            const auto end = found->second;
+#ifdef _WIN32
+            if (end == ResultsEnd::KeysFill) _putenv_s("APS5_KEYS_FILL_CLEAR", "1");
+#else
+            if (end == ResultsEnd::KeysFill) setenv("APS5_KEYS_FILL_CLEAR", "1", 1);
+#endif
+            if (!RunLabelAfterRefusal(*device, false, false, end)) return VulkanTestSkipped;
+            std::puts("import after label trap discard tests passed");
+            return 0;
+        }
+        const std::array<std::pair<const char*, SharedTrap>, 3> shared{{{"--split-hand-over", SharedTrap::SplitHandOver}, {"--cleared-keys-hand-over", SharedTrap::ClearedKeys}, {"--shared-idle-store", SharedTrap::IdleStore}}};
+        if (const auto found = std::find_if(shared.begin(), shared.end(), [&](const auto& entry) { return mode == entry.first; }); found != shared.end()) {
+            if (!RunSharedTrap(*device, found->second)) return VulkanTestSkipped;
+            std::puts("import after label trap shared trap tests passed");
+            return 0;
+        }
+        if (mode == "--merge") {
+            if (!MergeAfterLabel(*device)) return VulkanTestSkipped;
+            std::puts("merge after label trap tests passed");
+            return 0;
+        }
         if (!Run(*device, mode == "--map-time")) return VulkanTestSkipped;
         std::puts("import after label trap tests passed");
         return 0;

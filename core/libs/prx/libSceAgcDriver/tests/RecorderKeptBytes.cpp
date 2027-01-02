@@ -289,6 +289,76 @@ void SharedOwnerCountsOncePerBatch() {
     recorder.Sync();
 }
 
+void ForgottenOwnerLeavesTheBudget() {
+    mock = MockDevice{};
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    Recorder recorder(mockContext());
+    auto submitted = std::make_shared<int>(0);
+    recorder.Keep(submitted);
+    recorder.KeepBytes(submitted.get(), Budget);
+    recorder.Submit();
+    Expect(recorder.InFlightKeptBytes() == Budget, "a submitted owner's budget was not counted in flight");
+    recorder.ForgetKeptBytes(submitted.get());
+    Expect(recorder.InFlightKeptBytes() == 0, "a forgotten owner still counts " + std::to_string(recorder.InFlightKeptBytes()) + " kept bytes in flight");
+    auto open = std::make_shared<int>(1);
+    recorder.Keep(open);
+    recorder.KeepBytes(open.get(), Budget + Budget / 2);
+    recorder.ForgetKeptBytes(open.get());
+    Expect(recorder.OpenKeptBytes() == 0, "a forgotten owner still counts " + std::to_string(recorder.OpenKeptBytes()) + " kept bytes in the open batch");
+    const auto submits = mock.submits;
+    recorder.BoundKeptBytes();
+    Expect(mock.submits == submits && mock.fenceWaits == 0 && recorder.Recording(), "forgotten owners made the bound submit or wait for a batch");
+    recorder.KeepBytes(open.get(), Budget / 2);
+    Expect(recorder.OpenKeptBytes() == Budget / 2, "an owner kept again after it was forgotten was not counted");
+    recorder.ForgetKeptBytes(nullptr);
+    recorder.ForgetKeptBytes(&mock);
+    Expect(recorder.OpenKeptBytes() == Budget / 2 && recorder.InFlightKeptBytes() == 0, "forgetting an owner the batches do not count changed the counts");
+    recorder.Sync();
+}
+
+void ParkedBatchFollowsItsOwners() {
+    mock = MockDevice{};
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    Recorder recorder(mockContext());
+    recorder.Keep(std::make_shared<int>(0));
+    recorder.Submit();
+    auto counted = std::make_shared<int>(1);
+    auto later = std::make_shared<int>(2);
+    recorder.Keep(counted);
+    recorder.KeepBytes(counted.get(), Budget);
+    recorder.Keep(later);
+    Recorder::FailNextSubmitsForTest(1);
+    bool threw = false;
+    try { recorder.Submit(); }
+    catch (const std::runtime_error&) { threw = true; }
+    Expect(threw && recorder.InFlightBatches() == 1 && recorder.InFlightKeptBytes() == Budget, "the discarded batch was not parked with its kept bytes");
+    recorder.CountRetainedBytes(later.get(), 64);
+    Expect(recorder.InFlightKeptBytes() == Budget + 64, "an owner charged after its batch was parked counts " + std::to_string(recorder.InFlightKeptBytes()) + " kept bytes in flight");
+    recorder.ForgetKeptBytes(counted.get());
+    Expect(recorder.InFlightKeptBytes() == 64, "an owner forgotten after its batch was parked leaves " + std::to_string(recorder.InFlightKeptBytes()) + " kept bytes in flight");
+    recorder.Sync();
+    Expect(recorder.InFlightKeptBytes() == 0, "the finish of a batch with a parked one left " + std::to_string(recorder.InFlightKeptBytes()) + " kept bytes in flight");
+}
+
+void ChargeFollowsRetainingBatches() {
+    mock = MockDevice{};
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    Recorder recorder(mockContext());
+    auto owner = std::make_shared<int>(0);
+    auto other = std::make_shared<int>(1);
+    recorder.Keep(owner);
+    recorder.Submit();
+    recorder.CountRetainedBytes(owner.get(), 128);
+    Expect(!recorder.Recording() && recorder.InFlightKeptBytes() == 128, "charging a submitted owner opened another batch or lost its bytes");
+    recorder.Keep(owner);
+    recorder.CountRetainedBytes(owner.get(), 128);
+    recorder.CountRetainedBytes(owner.get(), 128);
+    recorder.CountRetainedBytes(other.get(), 64);
+    Expect(recorder.OpenKeptBytes() == 128 && recorder.InFlightKeptBytes() == 128, "each retaining batch must count the owner once");
+    recorder.Sync();
+    Expect(recorder.OpenKeptBytes() == 0 && recorder.InFlightKeptBytes() == 0, "completed uploads retained their byte charges");
+}
+
 template<typename Condition>
 bool EventuallyTrue(Condition&& condition) {
     for (int attempt = 0; attempt < 5000 && !condition(); ++attempt) {
@@ -408,7 +478,7 @@ void FailedSubmission(VkResult endResult, VkResult submitResult, VkResult idleRe
         kept.reset();
         recorder.NoteLabel(address + 8, std::span<const std::byte>(memory).first(4), 2, 0);
         recorder.NoteLabel(address + 16, std::span<const std::byte>(memory).first(Recorder::LabelTableBytes + 4), 3, 0);
-        recorder.AfterCompletions(address + 96, std::span<const std::byte>(memory).first(4), 4, 0, false);
+        recorder.AfterCompletions(address + 96, std::span<const std::byte>(memory).first(4), 4, 4, 0, false);
         recorder.OnComplete([&] { completed = true; });
         Expect(recorder.AfterRecordedWork([&] { completed = true; }), "the failed batch did not accept its completion");
         mock.endResult = endResult;
@@ -492,6 +562,9 @@ int main() {
         RetentionGrowsWithoutDuplicates();
         RetentionAfterFailedSubmission();
         SubmittedWorkRunningFollowsTheLastBatch();
+        ForgottenOwnerLeavesTheBudget();
+        ParkedBatchFollowsItsOwners();
+        ChargeFollowsRetainingBatches();
         SeparateStoresOfOneRunAreOrdered();
         FailedSubmission(VK_ERROR_OUT_OF_HOST_MEMORY, VK_SUCCESS);
         FailedSubmission(VK_ERROR_OUT_OF_DEVICE_MEMORY, VK_SUCCESS);

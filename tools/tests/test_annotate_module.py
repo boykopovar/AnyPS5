@@ -580,6 +580,33 @@ class AnnotateModuleTests(unittest.TestCase):
             self.assertEqual(int(line.split(":")[0], 16), address)
             self.assertIn("nop", line)
 
+    def test_listing_restarts_at_exported_functions_after_data(self):
+        first, second = CODE_ADDRESS + 9, CODE_ADDRESS + 18
+        code = b"\xe8" + struct.pack("<i", second - CODE_ADDRESS - 5) + b"\xc3\x48\xb8\x01\xb8\x01\x00\x00\x00\xc3\x48\xb8\x01\x90\xc3"
+        for kind in (0x12, 0x1a):
+            with self.subTest(kind=kind):
+                symbols = [(EXPORT_NAME, 1, kind, first), (SECOND_IMPORT_NAME, 1, 0x12, second)]
+                self.annotate(build_module(code=code, symbols=symbols, relocations=()))
+                listing = self.read(".asm").splitlines()
+                for name, address, mnemonic in ((EXPORT_NAME, first, "mov"), (SECOND_IMPORT_NAME, second, "nop")):
+                    line = listing[listing.index("; ===== export " + name) + 1]
+                    self.assertEqual(int(line.split(":")[0], 16), address)
+                    self.assertIn(mnemonic, line)
+                self.assertTrue(instruction(listing, "call").endswith("; -> " + SECOND_IMPORT_NAME), listing)
+
+    def test_exported_data_does_not_restart_the_listing(self):
+        code = b"\xb8\x01\x00\x00\x00\xc3"
+        self.annotate(build_module(code=code, symbols=[(EXPORT_NAME, 1, 0x11, CODE_ADDRESS + 2)], relocations=()))
+        listing = self.read(".asm").splitlines()
+        addresses = [int(match.group(1), 16) for line in listing if (match := annotate_module.LINE_ADDRESS.match(line))]
+        self.assertEqual(addresses, [CODE_ADDRESS, CODE_ADDRESS + 5])
+
+    def test_aligned_exported_functions_need_one_disassembly_per_segment(self):
+        symbols = [(EXPORT_NAME, 1, 0x12, CODE_ADDRESS + 1), (SECOND_IMPORT_NAME, 1, 0x12, CODE_ADDRESS + 2)]
+        with mock.patch.object(annotate_module, "disassemble", wraps=annotate_module.disassemble) as disassemble:
+            self.annotate(build_module(code=b"\xc3\x90\xc3", symbols=symbols, relocations=()))
+        disassemble.assert_called_once()
+
     def test_listing_labels_tlsdesc_and_only_executable_preinit_arrays(self):
         image = build_module(code=b"\x90\xc3", symbols=(), relocations=())
         image = bytearray(append_dynamic_tags(image, [(annotate_module.DT_TLSDESC_PLT, CODE_ADDRESS),
@@ -742,6 +769,20 @@ class AnnotateModuleTests(unittest.TestCase):
         line = lines[lines.index("; ===== ELF entry point") + 1]
         self.assertEqual(int(line.split(":")[0], 16), entry)
         self.assertIn("nop", line)
+
+    def test_direct_jump_to_elf_entry_gets_fallback_name_without_overriding_export(self):
+        code = b"\xe9" + struct.pack("<i", 0) + b"\xc3"
+        image = bytearray(build_module(code=code, symbols=[], relocations=()))
+        struct.pack_into("<Q", image, 24, CODE_ADDRESS + 5)
+        self.annotate(image)
+        listing = self.read(".asm").splitlines()
+        self.assertEqual(listing.count("; ===== ELF entry point"), 1)
+        self.assertTrue(instruction(listing, "jmp").endswith("; -> elf_entry"))
+
+        exported = bytearray(build_module(code=code, symbols=[(EXPORT_NAME, 1, 0x12, CODE_ADDRESS + 5)], relocations=()))
+        struct.pack_into("<Q", exported, 24, CODE_ADDRESS + 5)
+        self.annotate(exported)
+        self.assertTrue(instruction(self.read(".asm").splitlines(), "jmp").endswith("; -> " + EXPORT_NAME))
 
     def test_mismatching_database_name_is_not_used(self):
         wrong = self.root / "wrong.csv"
@@ -1096,7 +1137,7 @@ class InputProtectionTests(unittest.TestCase):
             original = build_module()
             module.write_bytes(original)
             result = subprocess.run([sys.executable, annotate_module.__file__, str(module), "--out", str(root / "report"), "--no-names"],
-                                    capture_output=True, text=True, timeout=10)
+                                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("separate from the input", result.stderr)
             self.assertNotIn("Traceback", result.stderr)
@@ -1114,7 +1155,7 @@ class InputProtectionTests(unittest.TestCase):
             invalid = build_module(tags=(GNU_HASH, 5, 6, 10, 11, 23, 2, 20), kind="gnu", bloom_count=3)
             module.write_bytes(invalid)
             result = subprocess.run([sys.executable, annotate_module.__file__, str(module), "--out", str(root / "out"), "--no-names"],
-                                    capture_output=True, text=True, timeout=10)
+                                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("GNU hash Bloom filter count 3 is not a power of two", result.stderr)
             self.assertNotIn("Traceback", result.stderr)
@@ -1288,7 +1329,7 @@ class OutputProtectionTests(unittest.TestCase):
             exports = root / "report.exports.txt"
             os.link(imports, exports)
             result = subprocess.run([sys.executable, annotate_module.__file__, str(module), "--out", str(root / "report"), "--no-names"],
-                                    capture_output=True, text=True, timeout=10)
+                                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("outputs must name different files", result.stderr)
             self.assertNotIn("Traceback", result.stderr)
@@ -1340,7 +1381,7 @@ class PathResolutionTests(unittest.TestCase):
                     self.skipTest("Windows symbolic-link privileges unavailable")
                 raise
             result = subprocess.run([sys.executable, annotate_module.__file__, str(module), "--out", str(root / "report"), "--no-names"],
-                                    capture_output=True, text=True, timeout=10)
+                                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn(str(loop), result.stderr)
             self.assertNotIn("Traceback", result.stderr)
@@ -1381,6 +1422,18 @@ class FakeNamer:
 
 
 class ListingHelperTests(unittest.TestCase):
+    def test_entry_fallback_requires_a_matching_listing_address_and_preserves_existing_names(self):
+        targets = {}
+        listing = ["  1000:\tjmp 0x1005", "  1005:\tret"]
+        annotate_module.name_entry_branch(listing, targets, 0x1005)
+        self.assertEqual(targets, {0x1005: "elf_entry"})
+        targets = {0x1005: EXPORT_NAME}
+        annotate_module.name_entry_branch(listing, targets, 0x1005)
+        self.assertEqual(targets, {0x1005: EXPORT_NAME})
+        targets = {}
+        annotate_module.name_entry_branch(["  1000:\tjmp 0x1005"], targets, 0x1005)
+        self.assertEqual(targets, {})
+
     def test_export_lines_lists_exports_then_thread_local_offsets(self):
         self.assertEqual(annotate_module.export_lines({0x10: ["a"]}, {0x4: ["tl"]}, FakeNamer()),
                          ["0x10 a A", "tls+0x4 tl TL"])

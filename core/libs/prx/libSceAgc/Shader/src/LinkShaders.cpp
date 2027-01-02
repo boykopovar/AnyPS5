@@ -38,8 +38,8 @@ extern "C" int APS5_VABI sceAgcLinkShaders(ShaderRegister* context, ShaderRegist
     AgcDriver::ShaderPreparationScope transaction({vertex, pixel});
     std::array<ShaderRegister, 34> contextValues{};
     std::array<ShaderRegister, 3> primitiveValues{};
-    sceAgcCreatePrimState(contextValues.data(), primitiveValues.data(), nullptr, vertex, primitiveType);
-    sceAgcCreateInterpolantMapping_nid_postfix(contextValues.data() + 2, vertex, pixel);
+    sceAgcCreatePrimState(contextValues.data() + 32, primitiveValues.data(), nullptr, vertex, primitiveType);
+    sceAgcCreateInterpolantMapping_nid_postfix(contextValues.data(), vertex, pixel);
     if (pixel != nullptr) {
         const std::array<const Shader*, 2> stages{vertex, pixel};
         AgcDriverResolveGraphicsStagesAbi_nid_postfix(stages, contextValues, primitiveValues);

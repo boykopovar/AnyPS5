@@ -49,6 +49,7 @@ std::array<std::uint32_t, 3> ThinBlockLayout(TextureTileMode tileMode, std::uint
 // without the pitch padding when linear. A tail mip has none (its block also holds the other tail
 // levels and their padding). A retile of the mip writes every byte of these and no other.
 std::vector<std::pair<std::uint64_t, std::uint64_t>> CoveredMipBytes(TextureTileMode tileMode, std::uint32_t bytesPerElement, const TileMipLayout& mip);
+std::vector<std::uint64_t> PartlyCoveredBlockElements(TextureTileMode tileMode, std::uint32_t bytesPerElement, const TileMipLayout& mip, std::uint32_t slice, std::uint32_t pipeBankXor);
 
 // 3D surface. Each slab holds the whole mip chain: the mip tail block, if any, then the other levels from the
 // smallest to level 0. Depth slice z of a level is detiled from slab z / blockDepth (slabBytes apart) with the
@@ -87,6 +88,7 @@ struct SurfaceGeometry {
     bool HasLayer(std::uint32_t level, std::uint32_t layer) const { return imageDepth <= 1 || layer < std::max(imageDepth >> level, 1u); }
 };
 SurfaceGeometry DescribeSurface(const GuestTextureResource& descriptor);
+bool LevelsLieAsInChain(const GuestTextureResource& view, const GuestTextureResource& chain);
 std::uint64_t DescribeSurfaceGuestBytes(const GuestTextureResource& descriptor);
 std::uint64_t SurfaceGuestBytes(const GuestTextureResource& descriptor);
 struct MinLodResidency {
@@ -136,7 +138,12 @@ private:
     std::vector<std::uint32_t> yBits;
     std::vector<std::uint32_t> fragmentBits;
 };
-inline std::uint32_t GcnLayerBankXor(const GcnTileGeometry& geometry, std::uint32_t layer) { return ((geometry.layerBankStep * (layer / geometry.layerThickness)) & geometry.bankMask) << geometry.bankShift; }
+inline std::uint32_t GcnSwizzleMask(const GcnTileGeometry& geometry) { return ((geometry.bankMask + 1u) << geometry.bankShift) - 256u; }
+inline std::uint32_t GcnBaseSwizzle(const GcnTileGeometry& geometry, std::uint64_t address) { return static_cast<std::uint32_t>(address) & GcnSwizzleMask(geometry); }
+inline std::uint32_t GcnLayerBankXor(const GcnTileGeometry& geometry, std::uint32_t layer, std::uint32_t baseSwizzle = 0) {
+    const auto rotation = (geometry.layerBankStep * (layer / geometry.layerThickness)) << geometry.bankShift;
+    return (baseSwizzle + rotation) & GcnSwizzleMask(geometry);
+}
 inline TextureTileMode MipTileMode(TextureTileMode tileMode, const TileMipLayout& mip) { return mip.gcnMicroTiled ? (IsGcnThick(tileMode) ? TextureTileMode::kGcnThin1D : GcnMicroTileMode(tileMode)) : tileMode; }
 bool LevelsFitAllocation(const GuestTextureResource& surface, std::uint32_t levels);
 GuestTextureResource ViewedArrayWindow(const GuestTextureResource& viewed, bool keysReadAsStored);

@@ -280,6 +280,36 @@ void navigation() {
     check(stick.SelectedLabel() == u"h", "the stick moves once past the threshold");
     for (int i = 0; i < 20; ++i) stick.Step(0, 255, 128);
     check(stick.SelectedLabel() != u"h", "a held stick repeats");
+    for (double elapsed : {0.208, 0.210}) {
+        Driver turn;
+        turn.Step(0);
+        turn.Step(0, 224, 196);
+        check(turn.SelectedLabel() == u"h", "the diagonal starts moving right");
+        turn.Step(0, 196, 224, 0, elapsed);
+        check(turn.SelectedLabel() == u"n", "a diagonal turn moves down even when right was due to repeat");
+        turn.Step(0, 196, 224, 0, 0.18);
+        check(turn.Step(PadButtonCross).text == u"n", "the new direction gets its own initial repeat delay");
+    }
+    for (bool useStick : {false, true}) {
+        Driver held;
+        held.Step(0);
+        held.state.cursorColumn = 1;
+        const auto left = [&](double seconds) {
+            held.Step(useStick ? 0 : PadButtonLeft, useStick ? 0 : 128, 128, 0, seconds);
+        };
+        left(0.016);
+        left(0.32);
+        check(held.SelectedLabel() == u"a", "the first repeat waits at the left edge");
+        left(0.51);
+        check(held.SelectedLabel() == u"'", "the held direction wraps after the delay");
+        for (int i = 0; i < 9; ++i) left(0.125);
+        check(held.SelectedLabel() == u"a", "holding left crosses the row again");
+        left(0.125);
+        check(held.SelectedLabel() == u"a", "a continuous hold waits again at the next edge");
+        held.Step(0);
+        left(0.016);
+        check(held.SelectedLabel() == u"'", "pressing left again during the delay wraps immediately");
+    }
     Driver symbolsRight;
     symbolsRight.Step(0);
     symbolsRight.state.cursorRow = 4;
@@ -356,6 +386,48 @@ void initialPages() {
     check(locked.SelectedLabel() == u"1" && locked.state.caseState == PadKeyboardCase::CapsLock, "a shift-locked start uses the first key");
 }
 
+void shortcutStateAcrossCross() {
+    Driver triangle;
+    triangle.Step(0);
+    const auto chord = triangle.Step(PadButtonCross | PadButtonTriangle);
+    check(chord.edit == PadEdit::Insert && chord.text == u"g", "Cross beats Triangle in one step");
+    const auto heldNext = triangle.Step(PadButtonTriangle);
+    check(heldNext.edit == PadEdit::None, "Triangle held after Cross | Triangle must not emit an immediate space");
+    const auto heldLong = triangle.Hold(PadButtonTriangle, 0.35);
+    const auto spaces = count(heldLong, PadEdit::Insert);
+    check(spaces >= 1 && spaces <= 3, "Triangle repeats normally after its initial delay: " + std::to_string(spaces));
+
+    Driver shift;
+    shift.Step(0);
+    shift.Step(PadButtonL2, 128, 128, 255);
+    check(shift.state.caseState == PadKeyboardCase::Upper, "L2 shifts to upper case");
+    const auto typed = shift.Step(PadButtonCross, 128, 128, 0);
+    check(typed.edit == PadEdit::Insert && typed.text == u"G", "Cross types upper case while L2 is released");
+    PadKeyboardNoteInsert(shift.state, true);
+    check(shift.state.caseState == PadKeyboardCase::Lower, "one-shot upper case returns to lower case");
+    shift.Step(PadButtonL2, 128, 128, 255);
+    check(shift.state.caseState == PadKeyboardCase::Upper, "releasing L2 on a Cross step re-arms L2");
+
+    Driver square;
+    square.Step(0);
+    check(square.Step(PadButtonSquare).edit == PadEdit::Backspace, "Square emits backspace on its edge");
+    for (int i = 0; i < 17; ++i) check(square.Step(PadButtonSquare).edit == PadEdit::None, "Square waits during its initial delay");
+    const auto crossOnRepeat = square.Step(PadButtonSquare | PadButtonCross);
+    check(crossOnRepeat.edit == PadEdit::Insert && crossOnRepeat.text == u"g", "Cross beats a due Square repeat");
+    check(square.Step(PadButtonSquare).edit == PadEdit::None, "Square does not fire immediately on the step after Cross consumed its repeat window");
+    check(count(square.Hold(PadButtonSquare, 0.06), PadEdit::Backspace) == 1, "Square resumes repeating on its next interval");
+
+    Driver crossAndShortcuts;
+    crossAndShortcuts.Step(0);
+    check(crossAndShortcuts.Step(PadButtonCross | PadButtonSquare | PadButtonL1 | PadButtonR1).text == u"g", "Cross beats Square, L1 and R1 on the same step");
+    check(crossAndShortcuts.state.square.down && crossAndShortcuts.state.l1.down && crossAndShortcuts.state.r1.down, "Square, L1 and R1 press states update during a Cross step");
+    crossAndShortcuts.Step(0);
+    check(crossAndShortcuts.Step(PadButtonSquare | PadButtonL1 | PadButtonR1).edit == PadEdit::Clear, "shortcuts run when Cross is not active");
+    check(crossAndShortcuts.state.square.down && crossAndShortcuts.state.l1.down && crossAndShortcuts.state.r1.down, "Square, L1 and R1 are held before the Cross release step");
+    check(crossAndShortcuts.Step(PadButtonCross).text == u"g", "Cross activates when shortcuts are released");
+    check(!crossAndShortcuts.state.square.down && !crossAndShortcuts.state.l1.down && !crossAndShortcuts.state.r1.down, "Square, L1 and R1 release states update during a Cross step");
+}
+
 }
 
 int main() {
@@ -374,6 +446,7 @@ int main() {
         {"priority", priority},
         {"controller disabled", controllerDisabled},
         {"initial pages", initialPages},
+        {"shortcut state across cross", shortcutStateAcrossCross},
     };
     int failed = 0;
     for (const auto& [name, test] : tests) {

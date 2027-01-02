@@ -757,6 +757,10 @@ bool isNativeVop3AlignOpcode(RdnaOpcode opcode) {
     return opcode == RdnaOpcode::VAlignbitB32 || opcode == RdnaOpcode::VAlignbyteB32;
 }
 
+bool isNativeVop3ShiftAddOpcode(RdnaOpcode opcode) {
+    return opcode == RdnaOpcode::VLshlAddU32 || opcode == RdnaOpcode::VAddLshlU32;
+}
+
 bool usesIntegerSaturateClamp(RdnaOpcode opcode) {
     switch (opcode) {
         case RdnaOpcode::VAddNcU32:
@@ -1137,7 +1141,18 @@ bool ignoresVop1SdwaOutputModifiers(RdnaOpcode opcode) {
         case RdnaOpcode::VBfrevB32:
         case RdnaOpcode::VFfbhU32:
         case RdnaOpcode::VFfblB32:
-        case RdnaOpcode::VFfbhI32: return true;
+        case RdnaOpcode::VFfbhI32:
+        case RdnaOpcode::VCvtU32F32:
+        case RdnaOpcode::VCvtI32F32:
+        case RdnaOpcode::VCvtFlrI32F32:
+        case RdnaOpcode::VCvtRpiI32F32:
+        case RdnaOpcode::VCvtU16F16:
+        case RdnaOpcode::VCvtI16F16:
+        case RdnaOpcode::VCvtNormI16F16:
+        case RdnaOpcode::VCvtNormU16F16:
+        case RdnaOpcode::VFrexpExpI16F16:
+        case RdnaOpcode::VFrexpExpI32F32:
+        case RdnaOpcode::VSatPkU8I16: return true;
         default: return false;
     }
 }
@@ -1166,107 +1181,82 @@ bool hasSdwaSelector(std::uint32_t mask, std::uint32_t selector) {
     return selector <= 6u && (mask & sdwaSel(selector)) != 0u;
 }
 
-bool isValidFullSdwaDestinationUnused(std::uint32_t dstUnused) {
+bool isValidSdwaDestinationUnused(std::uint32_t dstUnused) {
     return dstUnused != 3u;
 }
 
-struct Vop1SdwaRule {
-    RdnaOpcode opcode = RdnaOpcode::Unknown;
-    std::uint32_t sourceSelectors = sdwaSelFull();
-    std::uint32_t partialDstSelectors = 0;
-    std::uint32_t partialDstSourceSelectors = 0;
-    bool sourceModifiers = false;
-};
-
-constexpr Vop1SdwaRule vop1SdwaRules[] = {
-    {RdnaOpcode::VMovB32, sdwaSelAll(), sdwaSelBytes() | sdwaSelWords(), sdwaSelAll(), false},
-    {RdnaOpcode::VCvtF32U32, sdwaSelAll(), sdwaSelBytes() | sdwaSelWords(), sdwaSelAll(), false},
-    {RdnaOpcode::VCvtF32I32, sdwaSelAll(), sdwaSelBytes() | sdwaSelWords(), sdwaSelAll(), false},
-    {RdnaOpcode::VCvtOffF32I4, sdwaSelAll(), sdwaSelBytes() | sdwaSelWords(), sdwaSelAll(), false},
-    {RdnaOpcode::VCvtF32Ubyte0, sdwaSelAll(), sdwaSelBytes() | sdwaSelWords(), sdwaSelAll(), false},
-    {RdnaOpcode::VCvtF32Ubyte1, sdwaSelAll(), sdwaSelBytes() | sdwaSelWords(), sdwaSelAll(), false},
-    {RdnaOpcode::VCvtF32Ubyte2, sdwaSelAll(), sdwaSelBytes() | sdwaSelWords(), sdwaSelAll(), false},
-    {RdnaOpcode::VCvtF32Ubyte3, sdwaSelAll(), sdwaSelBytes() | sdwaSelWords(), sdwaSelAll(), false},
-    {RdnaOpcode::VNotB32, sdwaSelAll(), sdwaSelBytes() | sdwaSelWords(), sdwaSelAll(), false},
-    {RdnaOpcode::VFfblB32, sdwaSelAll(), sdwaSelBytes() | sdwaSelWords(), sdwaSelAll(), false},
-    {RdnaOpcode::VFfbhI32, sdwaSelAll(), sdwaSelBytes() | sdwaSelWords(), sdwaSelAll(), false},
-    {RdnaOpcode::VFfbhU32, sdwaSelAll(), sdwaSelBytes() | sdwaSelWords(), sdwaSelAll(), false},
-    {RdnaOpcode::VBfrevB32, sdwaSelAll(), sdwaSelBytes() | sdwaSelWords(), sdwaSelAll(), false},
-    {RdnaOpcode::VCvtF32F16, sdwaSelWords() | sdwaSelFull(), sdwaSelBytes() | sdwaSelWords(), sdwaSelWords() | sdwaSelFull(), true},
-    {RdnaOpcode::VCvtF16F32, sdwaSelAll(), sdwaSelBytes() | sdwaSelWords(), sdwaSelAll(), true},
-    {RdnaOpcode::VCvtF16U16, sdwaSelAll(), sdwaSelBytes() | sdwaSelWords(), sdwaSelAll(), false},
-    {RdnaOpcode::VCvtU16F16, sdwaSelWords() | sdwaSelFull(), sdwaSelBytes() | sdwaSelWords(), sdwaSelWords() | sdwaSelFull(), true},
-    {RdnaOpcode::VCvtF16I16, sdwaSelAll(), sdwaSelBytes() | sdwaSelWords(), sdwaSelAll(), false},
-    {RdnaOpcode::VCvtI16F16, sdwaSelWords() | sdwaSelFull(), sdwaSelBytes() | sdwaSelWords(), sdwaSelWords() | sdwaSelFull(), true},
-    {RdnaOpcode::VCvtNormI16F16, sdwaSelWords() | sdwaSelFull(), sdwaSelBytes() | sdwaSelWords(), sdwaSelWords() | sdwaSelFull(), true},
-    {RdnaOpcode::VCvtNormU16F16, sdwaSelWords() | sdwaSelFull(), sdwaSelBytes() | sdwaSelWords(), sdwaSelWords() | sdwaSelFull(), true},
-    {RdnaOpcode::VRcpF16, sdwaSelAll(), sdwaSelBytes() | sdwaSelWords(), sdwaSelAll(), true},
-    {RdnaOpcode::VSqrtF16, sdwaSelAll(), sdwaSelBytes() | sdwaSelWords(), sdwaSelAll(), true},
-    {RdnaOpcode::VRsqF16, sdwaSelAll(), sdwaSelBytes() | sdwaSelWords(), sdwaSelAll(), true},
-    {RdnaOpcode::VLogF16, sdwaSelAll(), sdwaSelBytes() | sdwaSelWords(), sdwaSelAll(), true},
-    {RdnaOpcode::VExpF16, sdwaSelAll(), sdwaSelBytes() | sdwaSelWords(), sdwaSelAll(), true},
-    {RdnaOpcode::VFloorF16, sdwaSelAll(), sdwaSelBytes() | sdwaSelWords(), sdwaSelAll(), true},
-    {RdnaOpcode::VCeilF16, sdwaSelAll(), sdwaSelBytes() | sdwaSelWords(), sdwaSelAll(), true},
-    {RdnaOpcode::VTruncF16, sdwaSelAll(), sdwaSelBytes() | sdwaSelWords(), sdwaSelAll(), true},
-    {RdnaOpcode::VRndneF16, sdwaSelAll(), sdwaSelBytes() | sdwaSelWords(), sdwaSelAll(), true},
-    {RdnaOpcode::VFractF16, sdwaSelAll(), sdwaSelBytes() | sdwaSelWords(), sdwaSelAll(), true},
-    {RdnaOpcode::VSinF16, sdwaSelAll(), sdwaSelBytes() | sdwaSelWords(), sdwaSelAll(), true},
-    {RdnaOpcode::VCosF16, sdwaSelAll(), sdwaSelBytes() | sdwaSelWords(), sdwaSelAll(), true},
-    {RdnaOpcode::VFrexpMantF16, sdwaSelWords() | sdwaSelFull(), sdwaSelBytes() | sdwaSelWords(), sdwaSelWords() | sdwaSelFull(), true},
-    {RdnaOpcode::VFrexpExpI16F16, sdwaSelWords() | sdwaSelFull(), sdwaSelBytes() | sdwaSelWords(), sdwaSelWords() | sdwaSelFull(), true},
-    {RdnaOpcode::VSatPkU8I16, sdwaSelFull(), sdwaSelWords(), sdwaSelFull(), false},
-    {RdnaOpcode::VCvtU32F32, sdwaSelFull(), sdwaSelBytes() | sdwaSelWords(), sdwaSelFull(), false},
-    {RdnaOpcode::VCvtI32F32, sdwaSelFull(), sdwaSelBytes() | sdwaSelWords(), sdwaSelFull(), false},
-    {RdnaOpcode::VCvtRpiI32F32, sdwaSelFull(), sdwaSelBytes() | sdwaSelWords(), sdwaSelFull(), false},
-    {RdnaOpcode::VCvtFlrI32F32, sdwaSelFull(), sdwaSelBytes() | sdwaSelWords(), sdwaSelFull(), false},
-    {RdnaOpcode::VSinF32, sdwaSelFull(), sdwaSelBytes() | sdwaSelWords(), sdwaSelFull(), false},
-    {RdnaOpcode::VCosF32, sdwaSelFull(), sdwaSelBytes() | sdwaSelWords(), sdwaSelFull(), false},
-    {RdnaOpcode::VRcpF32, sdwaSelFull(), sdwaSelBytes() | sdwaSelWords(), sdwaSelFull(), false},
-    {RdnaOpcode::VSqrtF32, sdwaSelFull(), sdwaSelBytes() | sdwaSelWords(), sdwaSelFull(), false},
-    {RdnaOpcode::VRsqF32, sdwaSelFull(), sdwaSelBytes() | sdwaSelWords(), sdwaSelFull(), false},
-    {RdnaOpcode::VExpF32, sdwaSelFull(), sdwaSelBytes() | sdwaSelWords(), sdwaSelFull(), false},
-    {RdnaOpcode::VLogF32, sdwaSelFull(), sdwaSelBytes() | sdwaSelWords(), sdwaSelFull(), false},
-    {RdnaOpcode::VRcpIflagF32, sdwaSelFull(), sdwaSelBytes() | sdwaSelWords(), sdwaSelFull(), false},
-    {RdnaOpcode::VFractF32, sdwaSelFull(), sdwaSelBytes() | sdwaSelWords(), sdwaSelFull(), false},
-    {RdnaOpcode::VTruncF32, sdwaSelFull(), sdwaSelBytes() | sdwaSelWords(), sdwaSelFull(), false},
-    {RdnaOpcode::VCeilF32, sdwaSelFull(), sdwaSelBytes() | sdwaSelWords(), sdwaSelFull(), false},
-    {RdnaOpcode::VRndneF32, sdwaSelFull(), sdwaSelBytes() | sdwaSelWords(), sdwaSelFull(), false},
-    {RdnaOpcode::VFloorF32, sdwaSelFull(), sdwaSelBytes() | sdwaSelWords(), sdwaSelFull(), false},
-    {RdnaOpcode::VFrexpExpI32F32, sdwaSelFull(), sdwaSelBytes() | sdwaSelWords(), sdwaSelFull(), false},
-    {RdnaOpcode::VFrexpMantF32, sdwaSelFull(), sdwaSelBytes() | sdwaSelWords(), sdwaSelFull(), false},
-};
-
-const Vop1SdwaRule* findVop1SdwaRule(RdnaOpcode opcode) {
-    for (const auto& rule : vop1SdwaRules) {
-        if (rule.opcode == opcode) {
-            return &rule;
-        }
+bool supportsVop1SdwaSelection(RdnaOpcode opcode) {
+    switch (opcode) {
+        case RdnaOpcode::VMovB32:
+        case RdnaOpcode::VCvtF32U32:
+        case RdnaOpcode::VCvtF32I32:
+        case RdnaOpcode::VCvtOffF32I4:
+        case RdnaOpcode::VCvtF32Ubyte0:
+        case RdnaOpcode::VCvtF32Ubyte1:
+        case RdnaOpcode::VCvtF32Ubyte2:
+        case RdnaOpcode::VCvtF32Ubyte3:
+        case RdnaOpcode::VNotB32:
+        case RdnaOpcode::VFfblB32:
+        case RdnaOpcode::VFfbhI32:
+        case RdnaOpcode::VFfbhU32:
+        case RdnaOpcode::VBfrevB32:
+        case RdnaOpcode::VCvtF32F16:
+        case RdnaOpcode::VCvtF16F32:
+        case RdnaOpcode::VCvtF16U16:
+        case RdnaOpcode::VCvtU16F16:
+        case RdnaOpcode::VCvtF16I16:
+        case RdnaOpcode::VCvtI16F16:
+        case RdnaOpcode::VCvtNormI16F16:
+        case RdnaOpcode::VCvtNormU16F16:
+        case RdnaOpcode::VRcpF16:
+        case RdnaOpcode::VSqrtF16:
+        case RdnaOpcode::VRsqF16:
+        case RdnaOpcode::VLogF16:
+        case RdnaOpcode::VExpF16:
+        case RdnaOpcode::VFloorF16:
+        case RdnaOpcode::VCeilF16:
+        case RdnaOpcode::VTruncF16:
+        case RdnaOpcode::VRndneF16:
+        case RdnaOpcode::VFractF16:
+        case RdnaOpcode::VSinF16:
+        case RdnaOpcode::VCosF16:
+        case RdnaOpcode::VFrexpMantF16:
+        case RdnaOpcode::VFrexpExpI16F16:
+        case RdnaOpcode::VSatPkU8I16:
+        case RdnaOpcode::VCvtU32F32:
+        case RdnaOpcode::VCvtI32F32:
+        case RdnaOpcode::VCvtRpiI32F32:
+        case RdnaOpcode::VCvtFlrI32F32:
+        case RdnaOpcode::VSinF32:
+        case RdnaOpcode::VCosF32:
+        case RdnaOpcode::VRcpF32:
+        case RdnaOpcode::VSqrtF32:
+        case RdnaOpcode::VRsqF32:
+        case RdnaOpcode::VExpF32:
+        case RdnaOpcode::VLogF32:
+        case RdnaOpcode::VRcpIflagF32:
+        case RdnaOpcode::VFractF32:
+        case RdnaOpcode::VTruncF32:
+        case RdnaOpcode::VCeilF32:
+        case RdnaOpcode::VRndneF32:
+        case RdnaOpcode::VFloorF32:
+        case RdnaOpcode::VFrexpExpI32F32:
+        case RdnaOpcode::VFrexpMantF32: return true;
+        default: return false;
     }
-    return nullptr;
 }
 
 bool isVop1SdwaSourceSupported(RdnaOpcode opcode, std::uint32_t sourceSelector, bool sourceNegate, bool sourceAbsolute) {
-    const bool modifiersAccepted = isVop1IntegerSourceOpcode(opcode) || isVop1Integer16SourceOpcode(opcode) || (!sourceNegate && !sourceAbsolute);
-    if (sourceSelector == 6u) {
-        return isVop1FloatSourceOpcode(opcode) || modifiersAccepted;
-    }
-    const auto* rule = findVop1SdwaRule(opcode);
-    if (rule == nullptr || !hasSdwaSelector(rule->sourceSelectors, sourceSelector)) {
+    const bool partial = sourceSelector != 6u;
+    if (partial && !supportsVop1SdwaSelection(opcode)) {
         return false;
     }
-    return rule->sourceModifiers || modifiersAccepted;
+    const bool floatModifiers = isVop1FloatSourceOpcode(opcode) && !(partial && opcode == RdnaOpcode::VMovB32);
+    return floatModifiers || isVop1IntegerSourceOpcode(opcode) || isVop1Integer16SourceOpcode(opcode) || (!sourceNegate && !sourceAbsolute);
 }
 
-bool isVop1SdwaDestinationSupported(RdnaOpcode opcode, std::uint32_t destinationSelector, std::uint32_t destinationUnused, std::uint32_t sourceSelector) {
-    if (destinationSelector == 6u) {
-        return isValidFullSdwaDestinationUnused(destinationUnused);
-    }
-    const auto* rule = findVop1SdwaRule(opcode);
-    if (rule == nullptr || destinationUnused == 3u) {
-        return false;
-    }
-    return hasSdwaSelector(rule->partialDstSelectors, destinationSelector) &&
-        hasSdwaSelector(rule->partialDstSourceSelectors, sourceSelector);
+bool isVop1SdwaDestinationSupported(RdnaOpcode opcode, std::uint32_t destinationSelector, std::uint32_t destinationUnused) {
+    return isValidSdwaDestinationUnused(destinationUnused) && (destinationSelector == 6u || supportsVop1SdwaSelection(opcode));
 }
 
 void validateVop1Sdwa(const RdnaInstruction& instruction, std::uint32_t destinationSelector, std::uint32_t destinationUnused, std::uint32_t clamp, std::uint32_t omod, std::uint32_t sourceSelector, bool sourceNegate, bool sourceAbsolute) {
@@ -1276,7 +1266,7 @@ void validateVop1Sdwa(const RdnaInstruction& instruction, std::uint32_t destinat
     if (!ignoresVop1SdwaOutputModifiers(instruction.op) && ((clamp != 0u && !supportsVop1Clamp(instruction.op)) || (omod != 0u && !isVop1FloatResultOpcode(instruction.op)))) {
         throw std::invalid_argument("VOP1 SDWA output modifiers are not supported");
     }
-    if (!isVop1SdwaDestinationSupported(instruction.op, destinationSelector, destinationUnused, sourceSelector)) {
+    if (!isVop1SdwaDestinationSupported(instruction.op, destinationSelector, destinationUnused)) {
         char text[128];
         std::snprintf(text, sizeof(text), "VOP1 SDWA destination selector %u (unused %u, source selector %u) of opcode 0x%x at pc 0x%x is not supported", destinationSelector, destinationUnused, sourceSelector, instruction.opcodeId, instruction.programCounter);
         throw std::invalid_argument(text);
@@ -1447,7 +1437,7 @@ bool isVop2SdwaDestinationSupported(const Vop2SdwaRule& rule, const Vop2SdwaFiel
         return false;
     }
     if (fields.dstSel == 6u) {
-        return isValidFullSdwaDestinationUnused(fields.dstUnused);
+        return isValidSdwaDestinationUnused(fields.dstUnused);
     }
     return fields.dstUnused != 3u && rule.partialDst;
 }
@@ -2288,6 +2278,12 @@ void checkNativeVop3Modifiers(RdnaOpcode opcode, bool permlane, bool carryInOut,
         }
         return;
     }
+    if (isNativeVop3ShiftAddOpcode(opcode)) {
+        if (clamp != 0u || omod != 0u || opSel != 0u) {
+            throw std::invalid_argument("VOP3 source modifiers are not implemented");
+        }
+        return;
+    }
     if (isNativeVop3AlignOpcode(opcode)) {
         return;
     }
@@ -2723,6 +2719,8 @@ RdnaInstruction DecodeRdnaVop3(std::uint32_t programCounter, std::span<const std
         applyNativeVop3I16TernarySelectors(instruction, opSel);
     } else if (isNativeVop3AlignOpcode(instruction.op)) {
         applyNativeVop3AlignSelectors(instruction, opSel);
+        applyNativeVop3SourceModifiers(instruction, abs, neg);
+    } else if (isNativeVop3ShiftAddOpcode(instruction.op)) {
         applyNativeVop3SourceModifiers(instruction, abs, neg);
     } else if (isNativeVop3B16BinaryOpcode(instruction.op)) {
         applyNativeVop3B16BinaryModifiers(instruction, opSel);

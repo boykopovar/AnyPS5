@@ -3,6 +3,7 @@
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
 
 #include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -13,7 +14,20 @@
 #include <windows.h>
 #else
 #include <sys/mman.h>
+#include <unistd.h>
 #endif
+
+static std::size_t HostPageSize() {
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    return info.dwPageSize;
+#else
+    const long size = sysconf(_SC_PAGESIZE);
+    return size > 0 ? static_cast<std::size_t>(size) : 4096;
+#endif
+}
+
 
 static void Check(bool value, int line) {
     if (!value) {
@@ -35,14 +49,14 @@ static bool FaultsAsNotImplemented(Function function, const char* name) {
 
 static unsigned char* MapGuardedPage() {
 #ifdef _WIN32
-    void* pages = VirtualAlloc(nullptr, 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    void* pages = VirtualAlloc(nullptr, HostPageSize() * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     Require(pages != nullptr);
     DWORD previous = 0;
-    Require(VirtualProtect(static_cast<unsigned char*>(pages) + 4096, 4096, PAGE_NOACCESS, &previous) != 0);
+    Require(VirtualProtect(static_cast<unsigned char*>(pages) + HostPageSize(), HostPageSize(), PAGE_NOACCESS, &previous) != 0);
 #else
-    void* pages = mmap(nullptr, 8192, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    void* pages = mmap(nullptr, HostPageSize() * 2, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
     Require(pages != MAP_FAILED);
-    Require(mprotect(static_cast<unsigned char*>(pages) + 4096, 4096, PROT_NONE) == 0);
+    Require(mprotect(static_cast<unsigned char*>(pages) + HostPageSize(), HostPageSize(), PROT_NONE) == 0);
 #endif
     return static_cast<unsigned char*>(pages);
 }
@@ -50,9 +64,9 @@ static unsigned char* MapGuardedPage() {
 static void ProtectReadOnly(void* page) {
 #ifdef _WIN32
     DWORD previous = 0;
-    Require(VirtualProtect(page, 4096, PAGE_READONLY, &previous) != 0);
+    Require(VirtualProtect(page, HostPageSize(), PAGE_READONLY, &previous) != 0);
 #else
-    Require(mprotect(page, 4096, PROT_READ) == 0);
+    Require(mprotect(page, HostPageSize(), PROT_READ) == 0);
 #endif
 }
 
@@ -60,7 +74,7 @@ static void UnmapPages(void* pages) {
 #ifdef _WIN32
     Require(VirtualFree(pages, 0, MEM_RELEASE) != 0);
 #else
-    Require(munmap(pages, 8192) == 0);
+    Require(munmap(pages, HostPageSize() * 2) == 0);
 #endif
 }
 
@@ -128,18 +142,19 @@ static void TestTryMalloc() {
 static void TestFastStrDup() {
     unsigned char* page = MapGuardedPage();
     auto* text = reinterpret_cast<char*>(page);
-    std::memcpy(text + 4096 - 4, "abc", 4);
-    char* dup = _ZN3WTF10fastStrDupEPKc(text + 4096 - 4);
+    const std::size_t pageSize = HostPageSize();
+    std::memcpy(text + pageSize - 4, "abc", 4);
+    char* dup = _ZN3WTF10fastStrDupEPKc(text + pageSize - 4);
     Require(std::strcmp(dup, "abc") == 0);
     _ZN3WTF8fastFreeEPv(dup);
 
-    std::memset(text + 4096 - 300, 'x', 299);
-    dup = _ZN3WTF10fastStrDupEPKc(text + 4096 - 300);
+    std::memset(text + pageSize - 300, 'x', 299);
+    dup = _ZN3WTF10fastStrDupEPKc(text + pageSize - 300);
     Require(std::strlen(dup) == 299 && std::string(dup) == std::string(299, 'x'));
     _ZN3WTF8fastFreeEPv(dup);
 
-    std::memset(text + 4096 - 300, 'x', 300);
-    Require(FaultsAsNotImplemented([&] { return _ZN3WTF10fastStrDupEPKc(text + 4096 - 300); }, "_ZN3WTF10fastStrDupEPKc"));
+    std::memset(text + pageSize - 300, 'x', 300);
+    Require(FaultsAsNotImplemented([&] { return _ZN3WTF10fastStrDupEPKc(text + pageSize - 300); }, "_ZN3WTF10fastStrDupEPKc"));
     Require(FaultsAsNotImplemented([&] { return _ZN3WTF10fastStrDupEPKc(reinterpret_cast<const char*>(0x10)); }, "_ZN3WTF10fastStrDupEPKc"));
     Require(_ZN3WTF10fastStrDupEPKc(nullptr) == nullptr);
     UnmapPages(page);
