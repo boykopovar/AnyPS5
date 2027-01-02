@@ -553,6 +553,7 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
         info->meshLayerLocation = state.meshLayerVariable != 0u ? state.meshLayerLocation : 0xffffffffu;
     }
     VerifyScratchPoolReturns(state, words);
+    SpirvModule::CompactOversizedIds(words);
     return words;
 }
 
