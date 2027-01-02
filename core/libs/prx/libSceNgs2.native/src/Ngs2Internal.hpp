@@ -542,6 +542,7 @@ std::uint32_t Ngs2ReadSamplerVag(Ngs2Voice& voice, float* dest, std::uint32_t st
 void Ngs2CleanupUserFx(Ngs2Rack& rack);
 std::uint32_t Ngs2CustomUserFxIndex(const Ngs2Voice& voice, std::uint32_t id);
 std::uint32_t Ngs2CustomGainIndex(const Ngs2Voice& voice, std::uint32_t id);
+void Ngs2CheckCustomSubmixerSetup(const Ngs2Voice& voice, const Ngs2CustomSubmixerVoiceSetupParam& setup);
 void Ngs2ApplyCustomParam(Ngs2Voice& voice, const Ngs2VoiceParamHeader& param);
 Ngs2ConvolutionControl Ngs2CaptureConvolutionControl(const Ngs2Voice& voice, const Ngs2VoiceParamHeader& param);
 const Ngs2CustomVoiceDelayParam& Ngs2CheckDelayControl(const Ngs2Voice& voice, const Ngs2VoiceParamHeader& param);

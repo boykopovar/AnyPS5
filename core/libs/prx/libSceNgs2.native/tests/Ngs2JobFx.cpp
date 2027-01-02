@@ -3,6 +3,8 @@
 #include <array>
 #include <cmath>
 
+static constexpr unsigned ResetBeforeControl = 3;
+
 enum class Family { Legacy, Custom, UserFx2Mixer, UserFx2Sampler, Mixer, Master };
 struct FxCalls {
     unsigned count = 0;
@@ -88,6 +90,8 @@ static int APS5_VABI Send(Ngs2UserFxProcessContext* context) {
             Control(update.target, SCE_NGS2_CUSTOM_VOICE_PARAM_USER_FX,
                     Ngs2CustomVoiceUserFxParam{{}, update.remove ? nullptr : Process, reinterpret_cast<std::uintptr_t>(update.replacement), 1, 0});
         else {
+            if (update.controlMode == ResetBeforeControl)
+                Control(update.target, SCE_NGS2_CUSTOM_SUBMIXER_VOICE_PARAM_SETUP, Ngs2CustomSubmixerVoiceSetupParam{{}, 2, 2, 0});
             float gain = 0.25f;
             Ngs2CustomVoiceUserFx2Param param{{sizeof(param), 0, SCE_NGS2_CUSTOM_VOICE_PARAM_USER_FX2}, &gain, sizeof(gain)};
             Require(sceNgs2VoiceControl(update.target, &param.header) == (update.controlMode == 2 ? -55 : SCE_NGS2_OK));
@@ -226,7 +230,7 @@ static void TestFx(Family family, std::uint32_t event, unsigned order, bool comm
             const unsigned expectedCalls = replaced ? grain - 1 : replace && !fx2 ? std::min(grain + 1, 2u) : ending ? std::min(grain + 1, 3u) : grain + 1;
             Require(calls.count == expectedCalls);
             if (!ending || grain <= 2) {
-                const auto flags = grain == 0 || (!replace && event == SCE_NGS2_VOICE_EVENT_PLAY && grain == 2) ? 3u :
+                const auto flags = grain == 0 || (controlMode == ResetBeforeControl && grain == 2) || (!replace && event == SCE_NGS2_VOICE_EVENT_PLAY && grain == 2) ? 3u :
                     replace && ((grain == 2 && controlMode != 2) || (grain == 4 && controlMode == 2)) ? 2u : ending && grain == 2 ? (event == SCE_NGS2_VOICE_EVENT_KILL ? 32u : 8u) :
                     paused && grain >= 3 && grain <= 4 ? 4u : 0u;
                 Require(calls.flags[calls.count - 1] == flags);
@@ -261,7 +265,7 @@ static void TestFx(Family family, std::uint32_t event, unsigned order, bool comm
     }
     if (controlMode != 0) {
         Require(original.controls == (controlMode == 2 ? 3u : 2u));
-        Require(original.before[0] == 1.0f && original.before[1] == 2.0f);
+        Require(original.before[0] == 1.0f && original.before[1] == (controlMode == ResetBeforeControl ? 1.0f : 2.0f));
         if (controlMode == 2) Require(original.before[2] == 0.5f);
     }
     Require(update.tick == 8 && sceNgs2SystemDestroy(system, nullptr) == SCE_NGS2_OK);
@@ -349,6 +353,8 @@ int main() {
         TestFx(family, 0, 2, false, true, mode);
         ++cases;
     }
+    TestFx(Family::UserFx2Mixer, 0, 2, false, true, ResetBeforeControl);
+    ++cases;
     for (auto family : {Family::Legacy, Family::Custom}) {
         TestFx(family, 0, 2, false, true, 0, true);
         ++cases;

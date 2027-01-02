@@ -328,17 +328,26 @@ void Ngs2CleanupUserFx(Ngs2Rack& rack) {
 void Ngs2ResetUserFx2(Ngs2Voice& voice) {
     for (auto& fx : voice.userFx) {
         std::copy(fx.initialParam.begin(), fx.initialParam.end(), fx.param.begin());
-        fx.controlParam.clear();
-        fx.configured = false;
+        if (voice.rack->rackId != SCE_NGS2_RACK_ID_CUSTOM_SUBMIXER || voice.pendingControls.empty()) {
+            fx.controlParam.clear();
+            fx.configured = false;
+        }
         fx.active = false;
         fx.flags = USER_FX2_FLAG_FIRST_PROCESS;
     }
 }
 
-static void SetupCustomSubmixer(Ngs2Voice& voice, const Ngs2CustomSubmixerVoiceSetupParam& setup) {
+void Ngs2CheckCustomSubmixerSetup(const Ngs2Voice& voice, const Ngs2CustomSubmixerVoiceSetupParam& setup) {
+    for (const auto count : {setup.num_input_channels, setup.num_output_channels}) {
+        if (PS4_LIBRARY && ((count != 1 && count != 2 && count != 6 && count != 8) || count > voice.rack->maxChannels)) throw Ngs2ReturnCode{SCE_NGS2_ERROR_PS4_INVALID_NUM_CHANNELS};
+    }
     if (setup.flags != 0) throw std::runtime_error("NGS2: custom submixer setup flags are not implemented");
     if (setup.num_input_channels != setup.num_output_channels) throw std::runtime_error("NGS2: custom submixer channel conversion is not implemented");
     if (setup.num_input_channels == 0 || setup.num_input_channels > voice.rack->maxChannels || setup.num_input_channels > NGS2_MAX_CHANNELS) APS5_INVALID_ARG_EX;
+}
+
+static void SetupCustomSubmixer(Ngs2Voice& voice, const Ngs2CustomSubmixerVoiceSetupParam& setup) {
+    Ngs2CheckCustomSubmixerSetup(voice, setup);
     if (Ngs2HasPitchShift(voice)) voice.ResetSetup();
     else {
         Ngs2ResetUserFx2(voice);
