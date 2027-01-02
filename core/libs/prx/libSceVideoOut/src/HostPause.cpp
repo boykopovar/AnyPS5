@@ -1,11 +1,13 @@
 #include "prx/libSceVideoOut/include/HostPause.hpp"
+#include "prx/libSceVideoOut/include/HostInputIgnored.hpp"
 
 #include <utility>
 
 HostPause::HostPause(HostPauseSettings settings, Clock clock) : settings(settings), clock(std::move(clock)) {}
 
 HostPause::Change HostPause::HandleEvent(const SDL_Event& event, unsigned windowId) {
-    if (settings.key != SDL_SCANCODE_UNKNOWN && event.type == SDL_KEYDOWN && event.key.windowID == windowId && event.key.repeat == 0 && event.key.keysym.scancode == settings.key) {
+    if (settings.key != SDL_SCANCODE_UNKNOWN && event.type == SDL_KEYDOWN && event.key.windowID == windowId && event.key.repeat == 0 &&
+        event.key.keysym.scancode == settings.key && !HostInputIgnored()) {
         keyPaused = !keyPaused;
     }
     if (settings.onFocusLoss && event.type == SDL_WINDOWEVENT && event.window.windowID == windowId) {
