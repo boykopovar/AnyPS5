@@ -249,7 +249,6 @@ int APS5_VABI WKViewAccessibilityHitTest();
 int APS5_VABI WKViewAccessibilityRootObject();
 int APS5_VABI WKViewGetPunchHoles();
 int APS5_VABI WKViewSetViewAccessibilityClient();
-int APS5_VABI WKViewSetViewClient();
 int APS5_VABI WKViewSetViewPopupMenuClient();
 int APS5_VABI WKViewValueChangedForPopupMenu();
 int APS5_VABI WKWebsiteDataStoreClearAppBoundSession();

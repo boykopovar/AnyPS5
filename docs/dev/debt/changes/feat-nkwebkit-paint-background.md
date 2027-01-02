@@ -1,0 +1,4 @@
+# libSceNKWebKit
+
+## add Functional
+- [View painting](../../../core/libs/prx/libSceNKWebKit/src/ViewPainting.cpp) (libSceNKWebKit) - a page is drawn as one color over the whole view. `WKViewPaint` throws with the name of the first thing in the page that is not drawn yet and leaves the surface as it is; loading goes on. While AcceleratedCompositingEnabled and ForceCompositingMode are on, the defaults, a view client with `enterAcceleratedCompositingMode` throws and no picture is made. Right after a size change a paint shows the picture before it; upstream 610.2.8 and 613.1.17 wait up to 500 ms for the new one. Each picture covers the whole view, where upstream tells and sends only the changed part. Compared with PC builds of upstream 610.2.8, 613.1.17 and 616.1.27. Not compared with a console module. Closes when: pages are laid out and drawn in full, and compared with a console module.

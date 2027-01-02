@@ -4350,7 +4350,6 @@ void TestCallsThatStop() {
         WKPageSetPaginationMode(scene.page, 1);
         Require(Stopped([&] { WKPageGetPageCount(scene.page); }) == "WKPageGetPageCount not implemented");
         WKPageSetPaginationMode(scene.page, 0);
-        Require(Stopped([] { WKViewPaint(); }) == "WKViewPaint not implemented");
         Require(Stopped([&] { scene.Load("<p>x", "javascript:x()"); }) == "WKPageLoadHTMLString: a javascript base address not implemented");
         RequireEvents(scene, "");
         scene.Load("<p>x", "https://example.test/a#x");

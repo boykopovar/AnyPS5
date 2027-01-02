@@ -645,6 +645,7 @@ void PageLoader::webPageReadSheet(const Load& load, const PageFile& file, SheetU
 void PageLoader::webPageReadSheetText(const Load& load, const std::u16string& text, const WtfAbi::URL& base, const std::u16string& charset, const SheetUse& use) {
     const auto sheet = WtfAbi::MakeString(text);
     const auto named = FilesOfSheet(sheet);
+    load->files->sheets.push_back({use.owner, sheet, use.isInactive, !named.imports.empty()});
     if (use.isInactive && !use.isAlternate && MayChangeStyle(sheet, load->content->Document())) *use.mayChangeStyle = true;
     if (named.mayImportMore) Stop("a sheet whose @import follows a rule that may not be valid");
     const auto* const encoding = QueryEncodingOf(charset);
@@ -664,6 +665,7 @@ void PageLoader::webPageReadSheetText(const Load& load, const std::u16string& te
 
 void PageLoader::webPageCheckFiles(const Load& load) {
     auto& files = *load->files;
+    webPageMayHaveChanged();
     if (files.isFinished || (!files.isDocumentRead && !files.documentError)) return;
     const auto showLayout = [&] {
         if (!std::exchange(files.hasShownLayout, true)) webPageShowFirstLayout(load);

@@ -754,6 +754,7 @@ PageLoader& PageLoader::OfMutable(const void* pageRef, const char* function) {
 void PageLoader::InitializeWebPage() {
     if (!hasRunningProcess()) return;
     startSettings();
+    startDrawing();
     post([isFocused = page.view && page.view->isFocused, defaultEncoding = documentSettings().defaultEncoding](PageLoader& loader) {
         loader.didCreateMainFrame(isFocused, defaultEncoding);
     });
@@ -1033,6 +1034,7 @@ void PageLoader::Close() {
     page.inspector->page = nullptr;
     if (page.backForwardList) static_cast<BackForwardList&>(*page.backForwardList).Detach();
     disconnectFrame();
+    stopDrawing();
     error.Keep([this] { endQuestions(); });
     loaderClient.reset();
     navigationClient = {};
@@ -1349,6 +1351,7 @@ void PageLoader::launchProcess(const char* function) {
     auto& pool = PoolOf(page);
     const auto& bundlePath = pool.configuration->injectedBundlePath;
     if (bundlePath && !bundlePath->empty()) NotImplemented_nid_no_patch((std::string(function) + ": a context with an injected bundle").c_str());
+    if (page.view) requireNoCanvas(page.view->client, function);
 
     leaveProcess();
     const auto related = Retained<Page>::Share(static_cast<Page*>(page.configuration->relatedPage.Get()));
@@ -1407,6 +1410,7 @@ void PageLoader::resetStateAfterProcessExited() {
     page.mainFrame = nullptr;
     page.focusedFrame = nullptr;
     settings = nullptr;
+    stopDrawing();
     FirstError error;
     error.Keep([this] { endPresentation(); });
     page.inspector->page = nullptr;
@@ -2017,8 +2021,9 @@ void PageLoader::webPageEndProvisionalLoad(const LoadError& reason, bool isNetwo
     load->transfer = nullptr;
     if (load->usesNetwork && !isNetworkFailure) webPageTellNetworkRequests();
     post([load, reason](PageLoader& loader) { loader.didFailProvisionalLoad(load, reason); });
-    if (reason.ShowsPage()) webPageLoadErrorPage(*load, reason);
-    else post(&PageLoader::didFinishProgress);
+    if (reason.ShowsPage()) return webPageLoadErrorPage(*load, reason);
+    post(&PageLoader::didFinishProgress);
+    webPageSetFrozen(false);
 }
 
 void PageLoader::webPageLoadErrorPage(const DocumentLoad& failed, const LoadError& reason) {
@@ -2052,6 +2057,7 @@ void PageLoader::webPageReceivedPolicyDecision(const Load& load, bool use) {
     provisionalLoad = load;
     webPageLoadType = load->type;
     load->fields.firstPartyURL = load->CurrentURL();
+    webPageSetFrozen(true);
     if (!load->isErrorPage && !isReplacingOpenLoad) post(&PageLoader::didStartProgress);
     post([load](PageLoader& loader) { loader.didStartProvisionalLoad(load); });
     if (isReplacingOpenLoad && link->document->files->isDocumentRead && !link->document->files->hasShownLayout) webPageShowFirstLayout(link->document);
@@ -2138,6 +2144,7 @@ std::pair<DocumentFindings, DocumentFindings> PageLoader::webPageCommitDocument(
     webPageClearDomains();
     const bool isFirstPage = !link->document;
     link->Show(load);
+    if (drawingArea) drawingArea->WebPageSetNeedsDisplay();
     if (currentItem && (load->type == LoadType::BackForward || load->AddsItem())) webPageSaveScaleOfItem();
     if (provisionalItem && (load->type == LoadType::BackForward || (load->IsAlternate() && load->SavesScaleOfItem()))) currentItem = std::exchange(provisionalItem, nullptr);
     if (load->AddsItem()) {
@@ -2213,12 +2220,14 @@ void PageLoader::webPageFinishDocument(const Load& load) {
 
 void PageLoader::webPageShowFirstLayout(const Load& load) {
     load->progress.EndFirstLayout();
+    webPageSetFrozen(false);
     post(&PageLoader::didReachLayoutMilestone);
     if (load->type == LoadType::BackForward) webPageRestorePageScaleFactor(*load);
 }
 
 void PageLoader::webPageFinishLoad(const Load& load) {
     webPageRestorePageScaleFactor(*load);
+    webPageSetFrozen(false);
     post(&PageLoader::didFinishProgress);
     post([load](PageLoader& loader) { loader.didFinishLoad(load); });
 }
@@ -2228,6 +2237,7 @@ void PageLoader::webPageTellWhatParsingFinds(const Load& load, const DocumentFin
     for (const auto& title : found.titles) webPageChangeTitle(load, title);
     if (found.insecureContent == Dom::InsecureContent::ShownAfterTitle) post(&PageLoader::didDisplayInsecureContent);
     webPageFindFiles(load);
+    webPageMayHaveChanged();
 }
 
 void PageLoader::webPageChangeTitle(const Load& load, const DocumentTitle& title) {
@@ -2239,12 +2249,14 @@ void PageLoader::webPageChangeTitle(const Load& load, const DocumentTitle& title
 void PageLoader::webPageSetPageScaleFactor(double scale) {
     if (scale == webPageScaleFactor) return;
     webPageScaleFactor = static_cast<float>(scale);
+    webPageMayHaveChanged();
     post([scale](PageLoader& loader) { loader.page.pageScaleFactor = scale; });
 }
 
 void PageLoader::webPageRestorePageScaleFactor(const DocumentLoad& load) {
     if ((load.type != LoadType::BackForward && !IsReload(load.type)) || !currentItem || !currentItem->pageScaleFactor) return;
     webPageScaleFactor = *currentItem->pageScaleFactor;
+    webPageMayHaveChanged();
     post([scale = webPageScaleFactor](PageLoader& loader) { loader.page.pageScaleFactor = scale; });
 }
 

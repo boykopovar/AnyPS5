@@ -665,7 +665,6 @@ Inventory prose retains historical counts; use the [generated progress report](h
 | `WKViewSetFocus` | `eYcl-oTV7Ng` |
 | `WKViewSetSize` | `1DkPR0np8Xc` |
 | `WKViewSetViewAccessibilityClient` | `IMJ+G6b6cx0` |
-| `WKViewSetViewClient` | `7ptEBVx3d5g` |
 | `WKViewSetViewPopupMenuClient` | `T-iLbWI4WfU` |
 | `WKViewSetVisible` | `8j9ZB-vGetc` |
 | `WKViewValueChangedForPopupMenu` | `rr8g0GkA+GE` |

@@ -71,6 +71,7 @@
 #include "prx/libSceNKWebKit/src/PageLoadState.hpp"
 #include "prx/libSceNKWebKit/src/Types.hpp"
 #include "prx/libSceNKWebKit/src/UrlSchemes.hpp"
+#include "prx/libSceNKWebKit/src/ViewPainting.hpp"
 #include "prx/libSceNKWebKit/src/WebCoreSettings.hpp"
 
 #include <atomic>
@@ -284,6 +285,12 @@ public:
     void DidChangeBackForwardList(const Retained<BackForwardListItem>& added, std::vector<Retained<Object>> removed);
     void RestoreBackForwardList(SessionHistory history);
     void FocusMainFrame();
+    void ViewSizeDidChange();
+    void ViewVisibilityDidChange();
+    void DeviceScaleFactorDidChange();
+    void DrawingSettingsDidChange();
+    DrawingArea::Picture PictureToPaint() const { return finishedPicture.Get(); }
+    void ViewClientWillChange(const WKViewClientV0& client, const char* function) const;
     void Close();
     void Terminate();
     void RequireNoWebPage(const char* function) const;
@@ -380,6 +387,13 @@ private:
 
     UrlSchemes schemesOfProcess() const;
     DocumentSettings documentSettings() const;
+    bool usesCanvas() const;
+    void requireNoCanvas(const WKViewClientV0& client, const char* function) const;
+    void startDrawing();
+    void stopDrawing();
+    DrawingArea::Picture webPageDraw(ViewSize size, float deviceScale) const;
+    void webPageMayHaveChanged();
+    void webPageSetFrozen(bool isFrozen);
     void startSettings();
     void changeSettings(LaunchSettings::Change change);
     bool hasRunningProcess() const;
@@ -542,6 +556,8 @@ private:
     std::weak_ptr<DocumentLoad> alternateLoadForFailedLoad;
 
     std::shared_ptr<LaunchSettings> settings;
+    std::shared_ptr<DrawingArea> drawingArea;
+    FinishedPicture finishedPicture;
     bool supportsAsyncScrolling = false;
     Load policyLoad;
     Load provisionalLoad;

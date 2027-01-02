@@ -1,5 +1,6 @@
 #pragma once
 
+#include "prx/libSceNKWebKit/src/ComputedStyle.hpp"
 #include "prx/libSceNKWebKit/src/DocumentFiles.hpp"
 #include "prx/libSceNKWebKit/src/FileQueue.hpp"
 #include "prx/libSceNKWebKit/src/HttpResponse.hpp"
@@ -78,6 +79,7 @@ public:
     std::vector<DocumentFile> namedInHeader;
     std::optional<LoadError> documentError;
     std::vector<std::string> namedDomains;
+    std::vector<StyleSheet> sheets;
     std::optional<ShownText> shownText;
     bool isDocumentRead{};
     bool isReadEarly{};

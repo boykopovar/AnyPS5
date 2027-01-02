@@ -82,6 +82,7 @@ void APS5_VABI WKPageSetPaginationMode(const void* pageRef, std::uint32_t pagina
     auto* page = NKWebKit::Cast<NKWebKit::Page>(pageRef, __func__);
     if (paginationMode > 4) return;
     page->paginationMode = paginationMode;
+    if (page->loader) page->loader->DrawingSettingsDidChange();
 }
 
 bool APS5_VABI WKPageGetPaginationBehavesLikeColumns(const void* pageRef) {

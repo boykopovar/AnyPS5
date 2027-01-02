@@ -3284,10 +3284,6 @@ int APS5_VABI _ZN7WebCore24CoordinatedGraphicsLayer12replaceChildEPNS_13Graphics
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI WKViewPaint() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZNK7WebCore8Position26trailingWhitespacePositionENS_9EAffinityEb() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -7846,10 +7842,6 @@ int APS5_VABI WKViewGetPunchHoles() {
 }
 
 int APS5_VABI WKViewSetViewAccessibilityClient() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI WKViewSetViewClient() {
     NotImplemented_nid_no_patch(__func__);
 }
 
