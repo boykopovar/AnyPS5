@@ -101,6 +101,7 @@ int APS5_VABI sceErrorDialogGetStatus(void) {
 
 int APS5_VABI sceErrorDialogClose(void) {
  std::lock_guard g(g_lock);
+ if (g_status == kStatusInitialized) return kErrOk;
  if (g_status != kStatusRunning) return kErrInvalidState;
  if (g_presented) ModalDialogClose_nid_postfix(ModalDialogOwnerErrorDialog);
  g_status = kStatusFinished;

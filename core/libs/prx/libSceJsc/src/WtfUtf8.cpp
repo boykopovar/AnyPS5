@@ -70,9 +70,11 @@
  * Derived from Source/WTF/icu/unicode/utf16.h@c55364d53f971f63a709976f168d932d558b8909
  */
 
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceJsc/include/WtfUtf8Exports.hpp"
 
+#include <cerrno>
 #include <climits>
 #include <cstddef>
 #include <cstdint>
@@ -98,9 +100,34 @@ using Jsc::WtfAbi::UTF8ConversionError;
 constexpr unsigned MaxLength = 0x7FFFFFFFu;
 constexpr char32_t ReplacementCharacter = 0xFFFD;
 
-template<typename T> T& Require(T* value, const char* function) {
-    if (!value) throw std::invalid_argument(std::string(function) + ": null WTF argument");
-    return *value;
+struct ErrnoGuard {
+    int savedErrno = errno;
+    ~ErrnoGuard() noexcept { errno = savedErrno; }
+};
+
+template<typename T> T ReadGuest(const T* source, const char* function) {
+    if (!source) throw std::invalid_argument(std::string(function) + ": null WTF argument");
+    T value{};
+    const ErrnoGuard saved;
+    if (!GuestCopyIn_nid_no_patch(&value, source, sizeof(value)))
+        GuestFault_nid_no_patch(function);
+    return value;
+}
+
+void CopyGuestInBytes(void* destination, const void* source, std::size_t bytes, const char* function) {
+    if (bytes == 0) return;
+    if (!source) GuestFault_nid_no_patch(function);
+    const ErrnoGuard saved;
+    if (!GuestCopyIn_nid_no_patch(destination, source, bytes))
+        GuestFault_nid_no_patch(function);
+}
+
+void CopyGuestOutBytes(void* destination, const void* source, std::size_t bytes, const char* function) {
+    if (bytes == 0) return;
+    if (!destination) GuestFault_nid_no_patch(function);
+    const ErrnoGuard saved;
+    if (!GuestCopyOut_nid_no_patch(destination, source, bytes))
+        GuestFault_nid_no_patch(function);
 }
 
 bool IsSurrogate(std::int32_t character) {
@@ -235,36 +262,44 @@ ExpectedCString EmptyCString() {
     return ExpectedCString(CopyCString("", 0));
 }
 
-ExpectedCString Utf8ForLatin1(const unsigned char* characters, unsigned length) {
+ExpectedCString Utf8ForLatin1(const unsigned char* characters, unsigned length, const char* caller) {
     if (!length) return EmptyCString();
     if (length > MaxLength / 3) return ExpectedCString(UTF8ConversionError::OutOfMemory);
+    std::vector<unsigned char> sourceCopy(length);
+    CopyGuestInBytes(sourceCopy.data(), characters, sourceCopy.size(), caller);
     std::vector<char> bufferVector(std::size_t(length) * 3);
     char* buffer = bufferVector.data();
-    const unsigned char* source = characters;
+    const unsigned char* source = sourceCopy.data();
     if (!ConvertLatin1ToUTF8(&source, source + length, &buffer, buffer + bufferVector.size(), "WTF::StringImpl::utf8ForCharacters"))
         throw std::logic_error("WTF::StringImpl::utf8ForCharacters: Latin-1 conversion exceeded three bytes per character");
     return ExpectedCString(CopyCString(bufferVector.data(), static_cast<std::size_t>(buffer - bufferVector.data())));
 }
 
-ExpectedCString Utf8ForUTF16(const char16_t* characters, unsigned length, ConversionMode mode) {
+ExpectedCString Utf8ForUTF16(const char16_t* characters, unsigned length, ConversionMode mode, const char* caller) {
     if (!length) return EmptyCString();
     if (length > MaxLength / 3) return ExpectedCString(UTF8ConversionError::OutOfMemory);
+    std::vector<char16_t> sourceCopy(length);
+    CopyGuestInBytes(sourceCopy.data(), characters, sourceCopy.size() * sizeof(char16_t), caller);
     std::vector<char> bufferVector(std::size_t(length) * 3);
     char* buffer = bufferVector.data();
-    const UTF8ConversionError error = Utf8Impl(characters, length, buffer, bufferVector.size(), mode);
+    const UTF8ConversionError error = Utf8Impl(sourceCopy.data(), length, buffer, bufferVector.size(), mode);
     if (error != UTF8ConversionError::None) return ExpectedCString(error);
     return ExpectedCString(CopyCString(bufferVector.data(), static_cast<std::size_t>(buffer - bufferVector.data())));
 }
 
-ExpectedCString TryGetUtf8ForRange(const StringImpl& impl, unsigned offset, unsigned length, ConversionMode mode) {
+ExpectedCString TryGetUtf8ForRange(const StringImpl& impl, unsigned offset, unsigned length, ConversionMode mode, const char* caller) {
     if (offset > impl.length || length > impl.length - offset) throw std::out_of_range("WTF::StringImpl::tryGetUtf8ForRange: range outside the string");
     if (!length) return EmptyCString();
-    if (impl.hashAndFlags & Jsc::WtfAbi::StringImplFlag8Bit) return Utf8ForLatin1(static_cast<const unsigned char*>(impl.data) + offset, length);
-    return Utf8ForUTF16(static_cast<const char16_t*>(impl.data) + offset, length, mode);
+    if (impl.hashAndFlags & Jsc::WtfAbi::StringImplFlag8Bit) return Utf8ForLatin1(static_cast<const unsigned char*>(impl.data) + offset, length, caller);
+    return Utf8ForUTF16(static_cast<const char16_t*>(impl.data) + offset, length, mode, caller);
 }
 
-ExpectedCString StringTryGetUtf8(const String& string, ConversionMode mode) {
-    return string.impl ? TryGetUtf8ForRange(*string.impl, 0, string.impl->length, mode) : EmptyCString();
+ExpectedCString StringTryGetUtf8(const String* string, ConversionMode mode, const char* caller) {
+    if (!string) throw std::invalid_argument(std::string(caller) + ": null WTF argument");
+    StringImpl* implPtr = ReadGuest(&string->impl, caller);
+    if (!implPtr) return EmptyCString();
+    const StringImpl impl = ReadGuest(implPtr, caller);
+    return TryGetUtf8ForRange(impl, 0, impl.length, mode, caller);
 }
 
 }  // namespace
@@ -273,8 +308,15 @@ namespace Jsc::WtfAbi {
 
 Utf8CString::~Utf8CString() {
     if (!buffer) return;
-    if (buffer->refCount == 1) FreeBlock(buffer);
-    else --buffer->refCount;
+    unsigned refCount = ReadGuest(&buffer->refCount, __func__);
+    if (refCount == 1) {
+        FreeBlock(buffer);
+    } else {
+        --refCount;
+        const ErrnoGuard saved;
+        if (!GuestCopyOut_nid_no_patch(&buffer->refCount, &refCount, sizeof(refCount)))
+            GuestFault_nid_no_patch(__func__);
+    }
 }
 
 }  // namespace Jsc::WtfAbi
@@ -282,35 +324,47 @@ Utf8CString::~Utf8CString() {
 extern "C" {
 
 UTF8ConversionError APS5_VABI _ZN3WTF10StringImpl8utf8ImplEPKDsjRPcmNS_14ConversionModeE(const char16_t* characters, unsigned length, char*& buffer, std::size_t bufferSize, ConversionMode mode) {
-    return Utf8Impl(characters, length, buffer, bufferSize, mode);
+    std::vector<char16_t> sourceCopy(length);
+    if (length > 0)
+        CopyGuestInBytes(sourceCopy.data(), characters, sourceCopy.size() * sizeof(char16_t), __func__);
+    std::vector<char> outputCopy(bufferSize);
+    char* localOut = outputCopy.data();
+    const UTF8ConversionError error = Utf8Impl(sourceCopy.data(), length, localOut, bufferSize, mode);
+    const std::size_t written = static_cast<std::size_t>(localOut - outputCopy.data());
+    if (written > 0) {
+        CopyGuestOutBytes(buffer, outputCopy.data(), written, __func__);
+        buffer += written;
+    }
+    return error;
 }
 
 ExpectedCString APS5_VABI _ZNK3WTF10StringImpl10tryGetUtf8ENS_14ConversionModeE(const StringImpl* self, ConversionMode mode) {
-    const StringImpl& impl = Require(self, __func__);
-    return TryGetUtf8ForRange(impl, 0, impl.length, mode);
+    const StringImpl impl = ReadGuest(self, __func__);
+    return TryGetUtf8ForRange(impl, 0, impl.length, mode, __func__);
 }
 
 ExpectedCString APS5_VABI _ZNK3WTF10StringImpl18tryGetUtf8ForRangeEjjNS_14ConversionModeE(const StringImpl* self, unsigned offset, unsigned length, ConversionMode mode) {
-    return TryGetUtf8ForRange(Require(self, __func__), offset, length, mode);
+    const StringImpl impl = ReadGuest(self, __func__);
+    return TryGetUtf8ForRange(impl, offset, length, mode, __func__);
 }
 
 ExpectedCString APS5_VABI _ZNK3WTF10StringView10tryGetUtf8ENS_14ConversionModeE(const StringView* self, ConversionMode mode) {
-    const StringView& view = Require(self, __func__);
+    const StringView view = ReadGuest(self, __func__);
     if (!view.characters) return EmptyCString();
-    if (view.is8Bit) return Utf8ForLatin1(static_cast<const unsigned char*>(view.characters), view.length);
-    return Utf8ForUTF16(static_cast<const char16_t*>(view.characters), view.length, mode);
+    if (view.is8Bit) return Utf8ForLatin1(static_cast<const unsigned char*>(view.characters), view.length, __func__);
+    return Utf8ForUTF16(static_cast<const char16_t*>(view.characters), view.length, mode, __func__);
 }
 
 ExpectedCString APS5_VABI _ZNK3WTF6String10tryGetUtf8ENS_14ConversionModeE(const String* self, ConversionMode mode) {
-    return StringTryGetUtf8(Require(self, __func__), mode);
+    return StringTryGetUtf8(self, mode, __func__);
 }
 
 ExpectedCString APS5_VABI _ZNK3WTF6String10tryGetUtf8Ev(const String* self) {
-    return StringTryGetUtf8(Require(self, __func__), Jsc::WtfAbi::LenientConversion);
+    return StringTryGetUtf8(self, Jsc::WtfAbi::LenientConversion, __func__);
 }
 
 Utf8CString APS5_VABI _ZNK3WTF6String4utf8Ev(const String* self) {
-    ExpectedCString expected = StringTryGetUtf8(Require(self, __func__), Jsc::WtfAbi::LenientConversion);
+    ExpectedCString expected = StringTryGetUtf8(self, Jsc::WtfAbi::LenientConversion, __func__);
     if (!expected.hasValue) throw std::length_error("WTF::String::utf8: conversion failed where WebKit crashes");
     return Utf8CString(std::move(expected.value));
 }

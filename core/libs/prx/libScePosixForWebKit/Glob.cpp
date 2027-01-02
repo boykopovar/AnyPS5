@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -17,6 +18,7 @@
 namespace {
 
 constexpr int GlobAppend = 0x0001;
+constexpr int GlobBrace = 0x0080;
 constexpr int GlobDooffs = 0x0002;
 constexpr int GlobErr = 0x0004;
 constexpr int GlobMark = 0x0008;
@@ -29,7 +31,7 @@ constexpr int GlobNoescape = 0x2000;
 constexpr int GlobNospace = -1;
 constexpr int GlobAborted = -2;
 constexpr int GlobNomatch = -3;
-constexpr int GlobSupported = GlobAppend | GlobDooffs | GlobErr | GlobMark | GlobNocheck | GlobNosort | GlobNomagic | GlobQuote | GlobNoescape;
+constexpr int GlobSupported = GlobAppend | GlobBrace | GlobDooffs | GlobErr | GlobMark | GlobNocheck | GlobNosort | GlobNomagic | GlobQuote | GlobNoescape;
 
 constexpr int FnmNoescapeFlag = 0x01;
 constexpr int GuestEnoent = 2;
@@ -56,6 +58,12 @@ struct Segment {
     std::string text;
 };
 
+struct BraceGroup {
+    std::size_t open = 0;
+    std::size_t close = 0;
+    std::vector<std::string> choices;
+};
+
 struct Walk {
     std::vector<Segment> components;
     std::vector<std::string> matches;
@@ -63,9 +71,25 @@ struct Walk {
     bool noescape = false;
     bool mark = false;
     bool err = false;
+    bool magic = false;
     int (APS5_VABI *errfunc)(const char*, int) = nullptr;
     int status = 0;
 };
+
+std::size_t FindUnescaped(const std::string& text, char wanted, std::size_t start, bool noescape) {
+    for (std::size_t index = start; index < text.size(); ++index) {
+        if (!noescape && text[index] == '\\') ++index;
+        else if (text[index] == wanted) return index;
+    }
+    return std::string::npos;
+}
+
+bool HasClosedBracket(const std::string& text, std::size_t open, bool noescape) {
+    std::size_t start = open + 1;
+    if (start < text.size() && (text[start] == '!' || text[start] == '^')) ++start;
+    if (start < text.size() && text[start] == ']') ++start;
+    return FindUnescaped(text, ']', start, noescape) != std::string::npos;
+}
 
 bool HasMagic(const std::string& text, bool noescape) {
     for (std::size_t index = 0; index < text.size(); ++index) {
@@ -73,7 +97,8 @@ bool HasMagic(const std::string& text, bool noescape) {
             ++index;
             continue;
         }
-        if (text[index] == '*' || text[index] == '?' || text[index] == '[') return true;
+        if (text[index] == '*' || text[index] == '?') return true;
+        if (text[index] == '[' && HasClosedBracket(text, index, noescape)) return true;
     }
     return false;
 }
@@ -174,6 +199,58 @@ void Expand(Walk& walk, const std::string& prefix, std::size_t index) {
     }
 }
 
+std::optional<BraceGroup> FindBraceGroup(const std::string& pattern, bool noescape) {
+    BraceGroup group{};
+    group.open = FindUnescaped(pattern, '{', 0, noescape);
+    if (group.open == std::string::npos) return std::nullopt;
+    int depth = 0;
+    std::size_t start = group.open + 1;
+    for (std::size_t index = start; index < pattern.size(); ++index) {
+        if (!noescape && pattern[index] == '\\') index++;
+        else if (pattern[index] == '[') {
+            const std::size_t end = FindUnescaped(pattern, ']', index + 1, noescape);
+            if (end != std::string::npos) index = end;
+        }
+        else if (pattern[index] == '{') {
+            ++depth;
+        }
+        else if (depth > 0 && pattern[index] == '}') {
+            --depth;
+        }
+        else if (depth == 0 && (pattern[index] == ',' || pattern[index] == '}')) {
+            group.choices.push_back(pattern.substr(start, index - start));
+            start = index + 1;
+            if (depth == 0 && pattern[index] == '}') {
+                group.close = index;
+                return group;
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+void Search(Walk& walk, const std::string& pattern) {
+    if (pattern.empty()) return;
+    walk.dirOnly = pattern.back() == '/';
+    walk.components = Split(pattern);
+    for (const Segment& segment : walk.components) walk.magic = walk.magic || HasMagic(segment.text, walk.noescape);
+    Expand(walk, std::string(), 0);
+}
+
+void SearchBraces(Walk& walk, const std::string& pattern) {
+    const std::optional<BraceGroup> group = FindBraceGroup(pattern, walk.noescape);
+    if (!group) {
+        Search(walk, pattern);
+        return;
+    }
+    const std::string before = pattern.substr(0, group->open);
+    const std::string after = pattern.substr(group->close + 1);
+    for (const std::string& choice : group->choices) {
+        SearchBraces(walk, before + choice + after);
+        if (walk.status != 0) return;
+    }
+}
+
 int Publish(GuestGlob& guest, void* pglob, const std::vector<std::string>& matches, bool append, std::size_t offs, int flags, bool magic, int (APS5_VABI *errfunc)(const char*, int)) {
     std::vector<char*> texts;
     const auto release = [&texts] {
@@ -250,19 +327,16 @@ extern "C" int APS5_VABI glob_nid_postfix(const char* pattern, int flags, int (A
     walk.mark = (flags & GlobMark) != 0;
     walk.err = (flags & GlobErr) != 0;
     walk.errfunc = errfunc;
-    walk.dirOnly = !copy.empty() && copy.back() == '/';
-    walk.components = Split(copy);
-    bool magic = false;
-    for (const Segment& segment : walk.components) magic = magic || HasMagic(segment.text, walk.noescape);
+    if ((flags & GlobBrace) != 0 && copy != "{}") SearchBraces(walk, copy);
+    else Search(walk, copy);
 
-    if (!copy.empty()) Expand(walk, std::string(), 0);
     if (walk.status == 0 && !(flags & GlobNosort)) std::sort(walk.matches.begin(), walk.matches.end());
-    if (walk.status == 0 && walk.matches.empty() && ((flags & GlobNocheck) || ((flags & GlobNomagic) && !magic)))
+    if (walk.status == 0 && walk.matches.empty() && ((flags & GlobNocheck) || ((flags & GlobNomagic) && !walk.magic)))
         walk.matches.push_back(copy);
 
     const bool append = (flags & GlobAppend) != 0;
     const std::size_t offs = (append || (flags & GlobDooffs)) ? guest.offs : 0;
-    const int published = Publish(guest, pglob, walk.matches, append, offs, flags, magic, errfunc);
+    const int published = Publish(guest, pglob, walk.matches, append, offs, flags, walk.magic, errfunc);
     if (published != 0) return published;
     if (walk.status != 0) return walk.status;
     return walk.matches.empty() ? GlobNomatch : 0;

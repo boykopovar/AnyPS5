@@ -1278,7 +1278,7 @@ DecodedColorFormat DecodeColorFormatRaw(std::uint32_t format, std::uint32_t numb
     const auto rgbaMapping = static_cast<std::uint8_t>(alternate ? 0xc6u : swap == 2 ? 0x1bu : swap == 3 ? 0x93u : 0xe4u);
     const auto pairMapping = static_cast<std::uint8_t>(alternate ? 0xecu : swap == 2 ? 0xe1u : swap == 3 ? 0xe3u : 0xe4u);
     const auto single = [&](VkFormat vkFormat, std::uint32_t bytes) { return DecodedColorFormat{vkFormat, bytes, static_cast<std::uint8_t>((0xe4u & ~3u) | swap)}; };
-    if (swap > 1 && format != 1 && format != 2 && format != 3 && format != 4 && format != 5 && format != 6 && format != 7 && format != 8 && format != 10 && format != 11 && format != 12 && format != 14 && format != 16 && format != 19) return fail();
+    if (swap > 1 && format != 1 && format != 2 && format != 3 && format != 4 && format != 5 && format != 6 && format != 7 && format != 8 && format != 10 && format != 11 && format != 12 && format != 14 && format != 16 && format != 17 && format != 19) return fail();
     switch (format) {
         case 1:
             if (number == unorm) return single(VK_FORMAT_R8_UNORM, 1);
@@ -1357,9 +1357,11 @@ DecodedColorFormat DecodeColorFormatRaw(std::uint32_t format, std::uint32_t numb
         case 16:
             if ((swap != 0 && swap != 2) || number != unorm) return fail();
             return {VK_FORMAT_R5G6B5_UNORM_PACK16, 2, static_cast<std::uint8_t>(swap == 2 ? 0xe4u : 0xc6u)};
-        case 17:
-            if (swap > 1 || number != unorm) return fail();
-            return {VK_FORMAT_A1R5G5B5_UNORM_PACK16, 2, static_cast<std::uint8_t>(alternate ? 0xe4u : 0xc6u)};
+        case 17: {
+            if (number != unorm) return fail();
+            constexpr std::array<std::uint8_t, 4> mappings{0xc6u, 0xe4u, 0x39u, 0xb1u};
+            return {VK_FORMAT_A1R5G5B5_UNORM_PACK16, 2, mappings[swap]};
+        }
         case 19:
             if (swap > 3 || number != unorm) return fail();
             return {VK_FORMAT_R16_UINT, 2, rgbaMapping, ShaderRecompiler::ColorExportPacking::Unorm4_4_4_4};
@@ -1627,7 +1629,9 @@ ShaderStages DecodeShaderStages(const QueueState& queue, bool vertexWorkgroup) {
         validate((value & 0x2000u) != 0, "legacy vertex routing without PRIMGEN_EN is unsupported");
         validate((value & ~0x0247a010u) == 0 || value == 0x02002008u, "unsupported vertex routing, scheduling or wave-ID state");
     } else if (path == ShaderPath::Tessellation || path == ShaderPath::TessellationGeometry) {
-        if (path == ShaderPath::Tessellation) validate((value & ~0x0267ed0du) == 0 && (value & 0x02002000u) == 0x02002000u && (value & 3u) == 1u && ((value >> 3u) & 3u) == 1u, "unsupported tessellation routing");
+        const bool legacy = ShaderRecompiler::GcnGuestShaders() && (value & 0x2000u) == 0;
+        if (legacy) validate(path == ShaderPath::Tessellation && (value & ~0x100u) == 0x45u, "GCN tessellation routing other than LS, HS and a domain shader on the VS stage is unsupported");
+        else if (path == ShaderPath::Tessellation) validate((value & ~0x0267ed0du) == 0 && (value & 0x02002000u) == 0x02002000u && (value & 3u) == 1u && ((value >> 3u) & 3u) == 1u, "unsupported tessellation routing");
         else validate((value & ~0x0067ed3du) == 0 && (value & 0x02002000u) == 0x2000u && (value & 3u) == 1u && (((value >> 3u) & 3u) == 1u || ((value >> 3u) & 3u) == 2u), "unsupported tessellation and geometry routing");
         const auto config = read(queue.context, 0x2d6);
         const auto parameters = read(queue.context, 0x2db);
@@ -1635,11 +1639,26 @@ ShaderStages DecodeShaderStages(const QueueState& queue, bool vertexWorkgroup) {
         ShaderRecompiler::TessellationConfiguration tess{(config >> 8u) & 0x3fu, (config >> 14u) & 0x3fu, parameters & 3u, (parameters >> 2u) & 7u, (parameters >> 5u) & 7u, config & 0xffu, primitiveGroup == queue.userConfig.end() ? 0u : primitiveGroup->second & 0x1ffu, primitiveGroup != queue.userConfig.end() && (primitiveGroup->second & 0x40000u) != 0u};
         validate(tess.inputControlPoints != 0 && tess.inputControlPoints <= 32 && tess.outputControlPoints != 0 && tess.outputControlPoints <= 32, "invalid tessellation control-point counts");
         validate(tess.patchesPerGroup != 0, "VGT_LS_HS_CONFIG.NUM_PATCHES is zero");
-        if ((parameters & ~0x000600ffu) != 0) Require(false, zeroMessage(0x2db, parameters, "VGT_TF_PARAM donut, factor detection, memory type or reserved state"));
+        if ((parameters & ~(legacy ? 0x0001bcffu : 0x000600ffu)) != 0) Require(false, zeroMessage(0x2db, parameters, "VGT_TF_PARAM donut, factor detection, memory type or reserved state"));
         if (!((tess.domain == 1 || tess.domain == 2) && (tess.partitioning == 0 || tess.partitioning == 1 || tess.partitioning == 2 || tess.partitioning == 3) && (tess.outputTopology == 2 || tess.outputTopology == 3))) validate(false, tessellationMessage(config, parameters, tess).c_str());
         result.minTessellationLevel = readFloat(queue.context, 0x287);
         result.maxTessellationLevel = readFloat(queue.context, 0x286);
         Require(result.minTessellationLevel >= 0.0f && result.minTessellationLevel <= 63.0f && result.minTessellationLevel <= result.maxTessellationLevel && result.maxTessellationLevel >= 1.0f, "tessellation level clamps need 0 <= VGT_HOS_MIN_TESS_LEVEL <= 63, VGT_HOS_MAX_TESS_LEVEL >= 1 and the minimum at most the maximum");
+        if (legacy) {
+            const auto hull = read(queue.shader, 0x10b, RegisterBank::Shader);
+            const auto domain = read(queue.shader, 0x4b, RegisterBank::Shader);
+            validate((hull & 0x100u) == 0, "SPI_SHADER_PGM_RSRC2_HS.TG_SIZE_EN on a GCN hull shader is not implemented");
+            validate((domain & 0x1f00u) == 0, "stream-out from a GCN domain shader (SPI_SHADER_PGM_RSRC2_VS.SO_EN or SO_BASE*_EN) is not implemented");
+            validate(((hull ^ domain) & 0x80u) == 0, "the GCN hull and domain shaders disagree on SPI_SHADER_PGM_RSRC2.OC_LDS_EN");
+            const auto unitStepRate = [&](std::uint32_t offset) {
+                const auto rate = find(queue.context, offset);
+                return rate == queue.context.end() || rate->second == 1u;
+            };
+            const auto components = (read(queue.shader, 0x14a, RegisterBank::Shader) >> 24u) & 3u;
+            validate(components < 2u || (unitStepRate(0x2a8) && (components < 3u || unitStepRate(0x2a9))), "GCN local shader instance step rates other than 1 are not implemented");
+            tess.onChip = (hull & 0x80u) == 0;
+            result.legacyTessellation = true;
+        }
         result.tessellation = tess;
         if (path == ShaderPath::TessellationGeometry) result.tessellationGeometry = meshConfiguration(4u, false);
     } else {
@@ -2434,6 +2453,15 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
             state.blendEnable = VK_FALSE;
         }
         const bool reversed = mapping == 0x1bu || mapping == 0x93u;
+        if (state.blendEnable && !reversed && ((mapping >> 6u) & 3u) != 3u) {
+            const auto copies = [](std::uint32_t control) { return blendFactor(control & 0x1fu) == VK_BLEND_FACTOR_ONE && blendFactor((control >> 8u) & 0x1fu) == VK_BLEND_FACTOR_ZERO && blendOp((control >> 5u) & 7u) == VK_BLEND_OP_ADD; };
+            if (!copies(blend) || !copies((blend & 0x20000000u) != 0 ? blend >> 16u : blend)) {
+                char text[288];
+                std::snprintf(text, sizeof(text), "AGC graphics: blending into color target slot %u (CB_BLEND%u_CONTROL 0x%08x), whose component swap stores the export alpha outside the alpha channel (component mapping 0x%02x, VkFormat %d), is not implemented", slot, slot, blend, mapping, static_cast<int>(color.format));
+                throw std::runtime_error(text);
+            }
+            state.blendEnable = VK_FALSE;
+        }
         if (state.blendEnable) {
             const auto recordBlendConstant = [&](std::uint32_t channel, float value) {
                 Require((requiredBlendMask & (1u << channel)) == 0 || requiredBlendConstants[channel] == value, "color targets require conflicting blend constants after component swap");
@@ -2557,6 +2585,7 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
                 return std::string(detail);
             };
             if (!(color.samples == 1u && color.packing == ShaderRecompiler::ColorExportPacking::None)) Require(false, "blending unclamped normalized color into a multisampled or packed color target is not implemented" + where());
+            if (PackedStorageViewFormat(color.format) != VK_FORMAT_UNDEFINED) Require(false, "blending unclamped normalized color into a packed 16-bit color target, whose merge reads and writes float texels through the target's 16-bit unsigned integer storage view, is not implemented" + where());
             if (reversed || mapping == 0xecu || mapping == 0xe1u || mapping == 0xe3u) Require(false, "blending unclamped normalized color into a color target with a reversed or alternate component order is not implemented" + where());
             if (secondSource(state.srcColorBlendFactor) || secondSource(state.dstColorBlendFactor) || secondSource(state.srcAlphaBlendFactor) || secondSource(state.dstAlphaBlendFactor)) Require(false, "dual-source blending of unclamped normalized color is not implemented" + where());
             if (!std::ranges::none_of(result.colors, [&](const ColorTarget& other) { return &other != &color && other.partialWriteMask != 0 && !other.UnclampedBlend(); })) Require(false, "blending unclamped normalized color cannot join a partial write of a packed color target in one draw" + where());
@@ -3341,6 +3370,7 @@ std::optional<ColorMetadataPass> DecodeColorMetadataPass(const QueueState& queue
         if (NibblePacked(source.packing) || NibblePacked(destination.packing)) Require(source.packing == destination.packing && source.componentMapping == destination.componentMapping, "CB resolve between 4_4_4_4 unorm color targets of different layouts or ROUND_MODE is unsupported");
         Require(!NibblePacked(source.packing) || source.samples > 1u, "CB resolve of a 4_4_4_4 unorm color target that stores one sample is not implemented");
         Require(source.format != VK_FORMAT_R8G8B8A8_UINT || source.componentMapping == destination.componentMapping, "CB resolve between 8_8_8_8 UINT color targets of different component orders is unsupported");
+        if (source.format == VK_FORMAT_A1R5G5B5_UNORM_PACK16) Require(source.componentMapping == destination.componentMapping, "CB resolve between 1_5_5_5 color targets with different component swaps is unsupported");
         if (WordPacked(source.packing) && source.packing != ShaderRecompiler::ColorExportPacking::Float11_11_10 && !NibblePacked(source.packing)) throw std::runtime_error("AGC graphics: CB resolves of " + std::string(PackedColorTargetName(source.packing)) + " color targets are unsupported");
         requireCovered(destination);
         pass.source = source;

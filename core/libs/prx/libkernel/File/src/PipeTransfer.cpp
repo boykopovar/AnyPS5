@@ -1,6 +1,7 @@
 #include "prx/libkernel/File/include/PipeTransfer.hpp"
 
 #ifdef _WIN32
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/WindowsDescriptor.hpp"
 #include "prx/libkernel/Equeue/include/EdgeWatch.hpp"
 #include "prx/libkernel/File/include/DescriptorControl.hpp"
@@ -102,13 +103,17 @@ bool OpenPipe::WaitWhile(TBlocked blocked) {
 
 int OpenPipe::Transfer(void* buf, std::size_t nbytes, bool write) {
     const auto count = static_cast<unsigned int>(nbytes);
-    if (!_kept) return write ? ::_write(_descriptor, buf, count) : ::_read(_descriptor, buf, count);
+    if (!_kept) {
+        const int result = write ? ::_write(_descriptor, buf, count) : ::_read(_descriptor, buf, count);
+        if (result < 0 && GuestArena::HostRefusedBuffer(_doserrno)) errno = EFAULT;
+        return result;
+    }
     DWORD moved = 0;
     const BOOL succeeded = write ? ::WriteFile(_handle, buf, count, &moved, nullptr) : ::ReadFile(_handle, buf, count, &moved, nullptr);
     const DWORD error = succeeded ? ERROR_SUCCESS : ::GetLastError();
     if (!write && error == ERROR_BROKEN_PIPE) return 0;
     if (succeeded && (!write || moved != 0 || count == 0)) return static_cast<int>(moved);
-    errno = succeeded ? ENOSPC : EINVAL;
+    errno = succeeded ? ENOSPC : GuestArena::HostRefusedBuffer(error) ? EFAULT : EINVAL;
     _set_doserrno(error);
     return -1;
 }

@@ -168,7 +168,7 @@ void GcmInit(GcmState& state) {
     state.messageLength = 0;
     state.messageRemainder = 0;
     state.aadRemainder = 0;
-    AES_encrypt_nid_postfix(state.subkey, state.subkey, &state.key);
+    AesEncryptBlock_nid_no_patch(state.subkey, state.subkey, &state.key);
 }
 
 void GcmSetIv(GcmState& state, const unsigned char* iv, std::size_t length) {
@@ -199,7 +199,7 @@ void GcmSetIv(GcmState& state, const unsigned char* iv, std::size_t length) {
         Multiply(state.counter, state.subkey);
         counter = LoadBig32(state.counter + 12);
     }
-    AES_encrypt_nid_postfix(state.counter, state.mask, &state.key);
+    AesEncryptBlock_nid_no_patch(state.counter, state.mask, &state.key);
     StoreBig32(state.counter + 12, counter + 1);
 }
 
@@ -235,7 +235,7 @@ int GcmCrypt(GcmState& state, const unsigned char* in, unsigned char* out, std::
     TransformGuest(in, out, length, function, [&](unsigned char* chunk, std::size_t size) {
         for (std::size_t index = 0; index < size; ++index) {
             if (!position) {
-                AES_encrypt_nid_postfix(state.counter, state.keystream, &state.key);
+                AesEncryptBlock_nid_no_patch(state.counter, state.keystream, &state.key);
                 StoreBig32(state.counter + 12, ++counter);
             }
             const unsigned char input = chunk[index];
@@ -296,7 +296,7 @@ int APS5_VABI AesCfb8Cipher(LibreSslEvpCipherCtx* ctx, unsigned char* out, const
     TransformGuest(in, out, length, "aes_cfb8_cipher", [&](unsigned char* chunk, std::size_t size) {
         for (std::size_t index = 0; index < size; ++index) {
             unsigned char stream[AesBlockBytes];
-            AES_encrypt_nid_postfix(ctx->iv, stream, &key);
+            AesEncryptBlock_nid_no_patch(ctx->iv, stream, &key);
             const unsigned char input = chunk[index];
             const unsigned char output = input ^ stream[0];
             chunk[index] = output;
@@ -555,7 +555,7 @@ int APS5_VABI AesWrapCipher(LibreSslEvpCipherCtx* ctx, unsigned char* out, const
             for (std::size_t index = 1; index <= semiblocks; ++index) {
                 std::memcpy(block, a, WrapSemiblockBytes);
                 std::memcpy(block + WrapSemiblockBytes, result + index * WrapSemiblockBytes, WrapSemiblockBytes);
-                AES_encrypt_nid_postfix(block, block, &schedule);
+                AesEncryptBlock_nid_no_patch(block, block, &schedule);
                 StoreBig64(a, LoadBig64(block) ^ (static_cast<std::uint64_t>(semiblocks) * round + index));
                 std::memcpy(result + index * WrapSemiblockBytes, block + WrapSemiblockBytes, WrapSemiblockBytes);
             }
@@ -569,7 +569,7 @@ int APS5_VABI AesWrapCipher(LibreSslEvpCipherCtx* ctx, unsigned char* out, const
                 StoreBig64(a, LoadBig64(a) ^ (static_cast<std::uint64_t>(semiblocks) * round + index));
                 std::memcpy(block, a, WrapSemiblockBytes);
                 std::memcpy(block + WrapSemiblockBytes, result + (index - 1) * WrapSemiblockBytes, WrapSemiblockBytes);
-                AES_decrypt_nid_postfix(block, block, &schedule);
+                AesDecryptBlock_nid_no_patch(block, block, &schedule);
                 std::memcpy(a, block, WrapSemiblockBytes);
                 std::memcpy(result + (index - 1) * WrapSemiblockBytes, block + WrapSemiblockBytes, WrapSemiblockBytes);
             }

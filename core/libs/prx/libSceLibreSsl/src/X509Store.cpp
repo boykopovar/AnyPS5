@@ -575,9 +575,15 @@ void APS5_VABI LibreSslX509StoreFree_nid_no_patch(LibreSslX509Store* store,
     void (APS5_VABI* releaseCertificate)(LibreSslX509*)) {
     if (!store) return;
     constexpr const char* function = "X509_STORE_free_nid_postfix";
-    std::atomic_ref<std::int32_t> references(store->references);
-    if (references.fetch_sub(1) - 1 > 0) return;
-    auto* objects = static_cast<Stack*>(store->objects);
+    const auto addReferences = [store](std::int32_t delta) {
+        auto* const references = &store->references;
+        const GuestArena::HostWrite write(references, sizeof(*references));
+        if (!write.Open() || !GuestWritable_nid_no_patch(references, sizeof(*references))) GuestFault_nid_no_patch(function);
+        return std::atomic_ref<std::int32_t>(*references).fetch_add(delta);
+    };
+    if (addReferences(-1) - 1 > 0) return;
+    const LibreSslX509Store localStore = CopyGuestRecord(store, function);
+    auto* objects = static_cast<Stack*>(localStore.objects);
     char** elements = nullptr;
     try {
         if (objects && objects->num > 0) {
@@ -592,23 +598,24 @@ void APS5_VABI LibreSslX509StoreFree_nid_no_patch(LibreSslX509Store* store,
             }
         }
     } catch (...) {
-        references.fetch_add(1);
+        addReferences(1);
         throw;
     }
-    auto* lookupMethods = static_cast<Stack*>(store->lookupMethods);
+    auto* lookupMethods = static_cast<Stack*>(localStore.lookupMethods);
     if (lookupMethods && lookupMethods->num > 0) {
         char** const lookups = Elements(lookupMethods, function);
         for (int index = 0; index < lookupMethods->num; ++index)
             FreeLookup(reinterpret_cast<LibreSslX509Lookup*>(lookups[index]), true, function);
     }
+    const LibreSslX509Store afterLookups = CopyGuestRecord(store, function);
     FreeStack(lookupMethods);
     if (elements) {
         for (int index = 0; index < objects->num; ++index)
             if (elements[index]) FreeObject(reinterpret_cast<LibreSslX509Object*>(elements[index]), releaseCertificate);
     }
     FreeStack(objects);
-    FreeStack(static_cast<Stack*>(store->exData));
-    FreeVerifyParam(store->param, function);
+    FreeStack(static_cast<Stack*>(afterLookups.exData));
+    FreeVerifyParam(afterLookups.param, function);
     free_nid_postfix(store);
 }
 
