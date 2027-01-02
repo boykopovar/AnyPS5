@@ -410,12 +410,13 @@ void CheckSwap(GuardedPages& pages) {
     CHECK(std::memcmp(&integer, &before, sizeof(Value)) == 0);
 }
 
-void CheckSetterResult(const Value& result, ValueType expectedType, const String& expectedText) {
+void CheckSetterResult(const Value& result, ValueType expectedType, const char* expectedText) {
     CHECK(result.type == expectedType);
     if (expectedType == TypeString) {
+        const std::size_t expectedSize = std::strlen(expectedText);
         CHECK(result.payload.string != nullptr && result.payload.string->capacity > 15);
-        CHECK(result.payload.string->size == expectedText.size);
-        CHECK(std::memcmp(result.payload.string->storage.pointer, expectedText.storage.pointer, expectedText.size) == 0);
+        CHECK(result.payload.string->size == expectedSize);
+        CHECK(std::memcmp(result.payload.string->storage.pointer, expectedText, expectedSize) == 0);
     } else if (expectedType == TypeArray) {
         CHECK(result.payload.array != nullptr && result.payload.array->size == 2);
         CHECK(*_ZNK3sce4Json5Value10getIntegerEv_nid_no_patch(_ZNK3sce4Json5ValueixEm_nid_no_patch(&result, 0)) == 1);
@@ -427,6 +428,7 @@ void CheckSetterResult(const Value& result, ValueType expectedType, const String
 }
 
 void CheckValueSetters(GuardedPages& pages) {
+    const char* const expectedText = "payload string over fifteen";
     Value text {};
     Value array {};
     Value object {};
@@ -469,6 +471,7 @@ void CheckValueSetters(GuardedPages& pages) {
         Value target {};
         CHECK(_ZN3sce4Json6Parser5parseERNS0_5ValueEPKcm_nid_no_patch(&target, "\"keep existing payload beyond 15\"", 33) == 0);
         const String* const targetString = target.payload.string;
+        CHECK(targetString != nullptr && targetString->capacity > 15);
         const char* const targetData = targetString->storage.pointer;
         const Value targetBefore = target;
         const long targetCalls = allocatorCalls;
@@ -494,7 +497,7 @@ void CheckValueSetters(GuardedPages& pages) {
         Value target {};
         _ZN3sce4Json5ValueC1Ev_nid_no_patch(&target);
         setter.call(&target, pages.readOnly);
-        CheckSetterResult(target, expectedTypes[index], *text.payload.string);
+        CheckSetterResult(target, expectedTypes[index], expectedText);
         _ZN3sce4Json5ValueD1Ev_nid_no_patch(&target);
     }
 
@@ -502,23 +505,22 @@ void CheckValueSetters(GuardedPages& pages) {
     const Object* const objectBefore = object.payload.object;
     _ZN3sce4Json5Value3setERKS1__nid_no_patch(&object, &object);
     CHECK(object.payload.object == objectBefore);
-    CheckSetterResult(object, TypeObject, *text.payload.string);
+    CheckSetterResult(object, TypeObject, expectedText);
     CHECK(_ZN3sce4Json5ValueaSERKS1__nid_no_patch(&object, &object) == &object);
     CHECK(object.payload.object == objectBefore);
-    CheckSetterResult(object, TypeObject, *text.payload.string);
+    CheckSetterResult(object, TypeObject, expectedText);
     const String* const stringBefore = text.payload.string;
     const char* const stringDataBefore = stringBefore->storage.pointer;
-    const String textSnapshot = *stringBefore;
     _ZN3sce4Json5Value3setERKSbIcSt11char_traitsIcENS0_8StlAllocIcEEE_nid_no_patch(&text, stringBefore);
     CHECK(text.payload.string == stringBefore && text.payload.string->storage.pointer == stringDataBefore);
-    CheckSetterResult(text, TypeString, textSnapshot);
+    CheckSetterResult(text, TypeString, expectedText);
     const Array* const arrayBefore = array.payload.array;
     _ZN3sce4Json5Value3setERKSt4listIS1_NS0_8StlAllocIS1_EEE_nid_no_patch(&array, arrayBefore);
     CHECK(array.payload.array == arrayBefore);
-    CheckSetterResult(array, TypeArray, textSnapshot);
+    CheckSetterResult(array, TypeArray, expectedText);
     _ZN3sce4Json5Value3setERKSt3mapISbIcSt11char_traitsIcENS0_8StlAllocIcEEES1_St4lessIS7_ENS5_ISt4pairIS7_S1_EEEE_nid_no_patch(&object, objectBefore);
     CHECK(object.payload.object == objectBefore);
-    CheckSetterResult(object, TypeObject, textSnapshot);
+    CheckSetterResult(object, TypeObject, expectedText);
     CHECK(allocatorCalls == selfCalls);
 
     for (Value* value : {&text, &array, &object}) _ZN3sce4Json5ValueD1Ev_nid_no_patch(value);
@@ -584,12 +586,12 @@ void CheckTrappedPage(GuardedPages& pages) {
     for (std::size_t index = 0; index < std::size(valueSetters); ++index) {
         _ZN3sce4Json5Value5clearEv_nid_no_patch(value);
         trapped([&] { valueSetters[index].call(value, sources[index]); });
-        CheckSetterResult(*value, expectedTypes[index], *textSource.payload.string);
+        CheckSetterResult(*value, expectedTypes[index], "trapped string over fifteen");
         Value target {};
         _ZN3sce4Json5ValueC1Ev_nid_no_patch(&target);
         std::memcpy(page + 256, sources[index], sourceSizes[index]);
         trapped([&] { valueSetters[index].call(&target, page + 256); });
-        CheckSetterResult(target, expectedTypes[index], *textSource.payload.string);
+        CheckSetterResult(target, expectedTypes[index], "trapped string over fifteen");
         _ZN3sce4Json5ValueD1Ev_nid_no_patch(&target);
     }
     for (Value* source : {&textSource, &arraySource, &objectSource}) _ZN3sce4Json5ValueD1Ev_nid_no_patch(source);
