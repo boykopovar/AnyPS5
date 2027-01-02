@@ -113,19 +113,23 @@ void CheckSetters(const Faces& faces) {
     for (const std::uint32_t instance : {0u, 1u, 2u}) {
         rec.face_flags = 0;
         rec.ascender = 1234;
+        rec.size->metrics.height = -1;
         const auto error = FT_Set_Named_Instance_nid_postfix(&rec, instance);
         Require(error == FT_Set_Named_Instance(faces.native, instance));
         Require(rec.face_flags == host->face_flags && host->face_flags == faces.native->face_flags);
         Require(rec.style_name == host->style_name);
         Require(rec.face_index == host->face_index && host->face_index == faces.native->face_index);
         Require(rec.ascender == host->ascender && (error != 0 || !(rec.face_flags & FT_FACE_FLAG_VARIATION)));
+        Require(rec.size->metrics.height == host->size->metrics.height);
     }
     std::array<std::int64_t, 2> weights{0x8000, 0x8000};
     std::array<FT_Fixed, 2> native{0x8000, 0x8000};
     for (const std::uint32_t length : {0u, 2u}) {
         rec.ascender = 1234;
+        rec.size->metrics.height = -1;
         Require(FT_Set_MM_WeightVector_nid_postfix(&rec, length, weights.data()) == FT_Set_MM_WeightVector(faces.native, length, native.data()));
         Require(rec.ascender == host->ascender && rec.face_flags == host->face_flags);
+        Require(rec.size->metrics.height == host->size->metrics.height);
     }
     Require(FT_Set_MM_WeightVector_nid_postfix(&rec, UINT32_MAX, weights.data()) == FT_Err_Invalid_Argument);
     Require(FT_Set_MM_WeightVector_nid_postfix(&rec, 2, nullptr) == FT_Err_Invalid_Argument);
