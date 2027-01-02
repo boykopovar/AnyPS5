@@ -642,6 +642,10 @@ public:
     bool CopyFrom(StorageTexture& source, const char*& refusal);
     static const char* CopyRefusal(const Context& context, const StorageTexture* destination, const StorageTexture& source, std::uint64_t address);
     VkImage Image() const { return image; }
+    VkExtent2D HostExtent() const { return hostExtent; }
+    bool IsScaled() const { return hostScaled; }
+    void CopyBufferToHostImage(VkCommandBuffer commands, VkBuffer buffer, std::span<const VkBufferImageCopy> regions, bool partial, Recorder* recorder, CommandBatch* batch, VkImageLayout imageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) const;
+    void CopyHostImageToBuffer(VkCommandBuffer commands, VkBuffer buffer, std::span<const VkBufferImageCopy> regions, Recorder* recorder, CommandBatch* batch, VkImageLayout imageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) const;
     const GuestTextureResource& Descriptor() const { return descriptor; }
     std::size_t GuestCopyCapacity() const { return original.capacity(); }
     std::uint32_t ImageLayers() const { return geometry.imageLayers; }
@@ -1027,6 +1031,11 @@ private:
     Context context;
     TextureDetiler& detiler;
     GuestTextureResource descriptor;
+    VkExtent2D hostExtent{};
+    bool hostScaled = false;
+    std::shared_ptr<OwnedImage> fullSizeImage() const;
+    mutable std::shared_ptr<OwnedImage> fullSize;
+    VkFilter scaleBlitFilter = VK_FILTER_NEAREST;
     std::vector<TileMipLayout> mips;
     std::uint32_t arrayLayers = 1;
     std::uint64_t guestBytes = 0;

@@ -9,6 +9,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/RenderScale.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
@@ -486,13 +487,13 @@ ExpandImage CreateExpandImage(const Context& context, const GuestTextureResource
     return result;
 }
 
-void RecordExpandBlit(const Context& context, VkCommandBuffer commands, VkImage source, VkImageLayout sourceLayout, VkImage target, const GuestTextureResource& descriptor, VkExtent3D extent, std::uint32_t levels, std::uint32_t layers) {
+void RecordExpandBlit(const Context& context, VkCommandBuffer commands, VkImage source, VkImageLayout sourceLayout, VkImage target, const GuestTextureResource& descriptor, VkExtent3D extent, std::uint32_t levels, std::uint32_t layers, std::optional<VkExtent2D> scaledSource = std::nullopt) {
     std::vector<VkImageBlit> regions;
     for (std::uint32_t level = 0; level < levels; ++level) {
         const VkOffset3D end{static_cast<std::int32_t>(std::max(extent.width >> level, 1u)), static_cast<std::int32_t>(std::max(extent.height >> level, 1u)), static_cast<std::int32_t>(descriptor.dimension == TextureDimension::k3D ? std::max(extent.depth >> level, 1u) : 1u)};
         VkImageBlit region{};
         region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, 0, layers};
-        region.srcOffsets[1] = end;
+        region.srcOffsets[1] = scaledSource ? VkOffset3D{static_cast<std::int32_t>(scaledSource->width), static_cast<std::int32_t>(scaledSource->height), 1} : end;
         region.dstSubresource = region.srcSubresource;
         region.dstOffsets[1] = end;
         regions.push_back(region);
@@ -1429,7 +1430,7 @@ bool Texture::refreshSrgbExpand() {
     toTransferDst.image = image;
     toTransferDst.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, copyLevels, 0, copyLayers};
     barrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &produced, 0, nullptr, 1, &toTransferDst);
-    RecordExpandBlit(context, commands, storageSource->Image(), VK_IMAGE_LAYOUT_GENERAL, image, sourceDescriptor, {sourceDescriptor.width, sourceDescriptor.height, 1u}, sourceDescriptor.mipCount, copyLayers);
+    RecordExpandBlit(context, commands, storageSource->Image(), VK_IMAGE_LAYOUT_GENERAL, image, sourceDescriptor, {sourceDescriptor.width, sourceDescriptor.height, 1u}, sourceDescriptor.mipCount, copyLayers, storageSource->IsScaled() ? std::optional(storageSource->HostExtent()) : std::nullopt);
     VkImageMemoryBarrier toShaderRead = toTransferDst;
     toShaderRead.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     toShaderRead.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
@@ -1490,7 +1491,7 @@ bool Texture::RefreshDepthCopy() {
     toTransferDst.image = image;
     toTransferDst.subresourceRange = {static_cast<VkImageAspectFlags>(repackCopy ? VK_IMAGE_ASPECT_COLOR_BIT : VK_IMAGE_ASPECT_DEPTH_BIT), 0, copyLevels, 0, copyLayers};
     barrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &produced, 0, nullptr, 1, &toTransferDst);
-    context.Function<PFN_vkCmdCopyImageToBuffer>("vkCmdCopyImageToBuffer")(commands, storageSource->Image(), VK_IMAGE_LAYOUT_GENERAL, linear->Handle(), static_cast<std::uint32_t>(fromSource.size()), fromSource.data());
+    storageSource->CopyHostImageToBuffer(commands, linear->Handle(), fromSource, recorder, batch.get(), VK_IMAGE_LAYOUT_GENERAL);
     VkBufferMemoryBarrier linearReady{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
     linearReady.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     linearReady.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
@@ -1563,7 +1564,26 @@ bool Texture::refreshBlockCopy() {
     toTransferDst.image = image;
     toTransferDst.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, copyLevels, 0, copyLayers};
     barrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &produced, 0, nullptr, 1, &toTransferDst);
-    context.Function<PFN_vkCmdCopyImage>("vkCmdCopyImage")(commands, storageSource->Image(), VK_IMAGE_LAYOUT_GENERAL, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, static_cast<std::uint32_t>(regions.size()), regions.data());
+    if (storageSource->IsScaled()) {
+        const auto& source = storageSource->Descriptor();
+        auto linear = std::make_shared<DeviceBuffer>(context, static_cast<std::size_t>(source.width) * source.height * BytesPerElement(source.format), VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        const VkBufferImageCopy fromSource{0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {source.width, source.height, 1}};
+        storageSource->CopyHostImageToBuffer(commands, linear->Handle(), std::span(&fromSource, 1), recorder, batch.get(), VK_IMAGE_LAYOUT_GENERAL);
+        VkBufferMemoryBarrier linearReady{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+        linearReady.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        linearReady.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        linearReady.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        linearReady.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        linearReady.buffer = linear->Handle();
+        linearReady.size = VK_WHOLE_SIZE;
+        barrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 1, &linearReady, 0, nullptr);
+        const VkBufferImageCopy toCopy{0, source.width * copyTexelsPerElement, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {copyWidth, copyHeight, 1}};
+        context.Function<PFN_vkCmdCopyBufferToImage>("vkCmdCopyBufferToImage")(commands, linear->Handle(), image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &toCopy);
+        if (recorder != nullptr) recorder->Keep(linear, linear->Size());
+        else batch->Keep(linear);
+    } else {
+        context.Function<PFN_vkCmdCopyImage>("vkCmdCopyImage")(commands, storageSource->Image(), VK_IMAGE_LAYOUT_GENERAL, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, static_cast<std::uint32_t>(regions.size()), regions.data());
+    }
     VkImageMemoryBarrier toShaderRead = toTransferDst;
     toShaderRead.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     toShaderRead.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
@@ -2390,6 +2410,18 @@ StorageTexture::StorageTexture(const Context& context, TextureDetiler& detiler, 
         imageInfo.imageType = ImageTypeFor(descriptor.dimension);
         imageInfo.format = imageFormat;
         imageInfo.extent = {descriptor.width, descriptor.height, geometry.imageDepth};
+        hostExtent = {descriptor.width, descriptor.height};
+        if (attachable && rawUINTViewFormat == VK_FORMAT_UNDEFINED && descriptor.dimension == TextureDimension::k2D && EligibleForRenderScale(descriptor.width, descriptor.height, geometry.imageDepth, 1u, descriptor.mipCount, IsBlockCompressed(descriptor.format))) {
+            VkFormatProperties blitProps{};
+            context.formatProperties(context.physical, imageFormat, &blitProps);
+            if ((blitProps.optimalTilingFeatures & (VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT)) == (VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT)) {
+                hostScaled = true;
+                hostExtent = ScaleExtent({descriptor.width, descriptor.height}, RenderScale());
+                scaleBlitFilter = (blitProps.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0 ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+                imageInfo.extent = {hostExtent.width, hostExtent.height, 1u};
+                imageInfo.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+            }
+        }
         imageInfo.mipLevels = descriptor.mipCount;
         Require(geometry.imageLayers <= context.limits.maxImageArrayLayers, "a texture array with more layers than maxImageArrayLayers is not implemented");
         imageInfo.arrayLayers = geometry.imageLayers;
@@ -2975,6 +3007,7 @@ VkImageView StorageTexture::createView(std::uint32_t mip, bool firstLayer, VkFor
 }
 
 bool StorageTexture::singlePass() {
+    if (hostScaled) return false;
     if (singlePassState < 0) {
         const auto elementBytes = BytesPerElement(descriptor.format);
         const auto format = TextureDetiler::ImageElementFormat(elementBytes);
@@ -3039,7 +3072,7 @@ std::shared_ptr<SampleZeroColor> StorageTexture::SampleZeroAttachment(VkFormat f
     const auto elementFormat = TextureDetiler::ImageElementFormat(BytesPerElement(descriptor.format));
     const bool planar = descriptor.dimension == TextureDimension::k2D || descriptor.dimension == TextureDimension::k2DArray;
     if (!(attachable && planar && mip < descriptor.mipCount && elementFormat != VK_FORMAT_UNDEFINED && AllowsViewFormat(format) && AllowsViewFormat(elementFormat) && StorageFormatOrUndefined(context, elementFormat) == elementFormat)) RefuseSampleZeroColor("the copy needs a 2D image with a storage view of its elements");
-    const VkExtent2D extent{std::max(descriptor.width >> mip, 1u), std::max(descriptor.height >> mip, 1u)};
+    const VkExtent2D extent{std::max(hostExtent.width >> mip, 1u), std::max(hostExtent.height >> mip, 1u)};
     const auto copy = std::make_shared<SampleZeroColor>(context, format, elementFormat, extent, samples, elementLayerView(mip, layer));
     {
         auto& live = Live();
@@ -3061,7 +3094,7 @@ VkImageView StorageTexture::AttachmentProxyView() {
         imageInfo.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
         imageInfo.imageType = VK_IMAGE_TYPE_2D;
         imageInfo.format = VK_FORMAT_R8G8B8A8_UNORM;
-        imageInfo.extent = {descriptor.width, descriptor.height, 1};
+        imageInfo.extent = {hostExtent.width, hostExtent.height, 1};
         imageInfo.mipLevels = 1;
         imageInfo.arrayLayers = 1;
         imageInfo.samples = VK_SAMPLE_COUNT_1_BIT;
@@ -3121,7 +3154,7 @@ void StorageTexture::RecordAttachmentProxyLoad(VkCommandBuffer commands, VkImage
     const VkMemoryBarrier written{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT};
     const auto discard = proxyBarrier(proxyImage, 0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
     barrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &written, 0, nullptr, 1, &discard);
-    blitWhole(context, commands, image, proxyImage, descriptor.width, descriptor.height);
+    blitWhole(context, commands, image, proxyImage, hostExtent.width, hostExtent.height);
     const auto attach = proxyBarrier(proxyImage, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_IMAGE_LAYOUT_GENERAL, attachmentLayout);
     barrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, nullptr, 0, nullptr, 1, &attach);
 }
@@ -3131,7 +3164,7 @@ void StorageTexture::RecordAttachmentProxyStore(VkCommandBuffer commands, VkImag
     const auto barrier = context.Resolved(&DeviceFunctions::cmdPipelineBarrier, "vkCmdPipelineBarrier");
     const auto detach = proxyBarrier(proxyImage, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, attachmentLayout, VK_IMAGE_LAYOUT_GENERAL);
     barrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &detach);
-    blitWhole(context, commands, proxyImage, image, descriptor.width, descriptor.height);
+    blitWhole(context, commands, proxyImage, image, hostExtent.width, hostExtent.height);
     const VkMemoryBarrier stored{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT};
     barrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &stored, 0, nullptr, 0, nullptr);
 }
@@ -4787,7 +4820,7 @@ void StorageTexture::upload(const std::vector<bool>* layers) {
         toTransfer.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, descriptor.mipCount, 0, VK_REMAINING_ARRAY_LAYERS};
         context.Function<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier")(commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 1, &linearRead, 1, &toTransfer);
         const auto regions = CopyRegions(layers);
-        context.Function<PFN_vkCmdCopyBufferToImage>("vkCmdCopyBufferToImage")(commands, linear->Handle(), image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, static_cast<std::uint32_t>(regions.size()), regions.data());
+        CopyBufferToHostImage(commands, linear->Handle(), regions, layers != nullptr, recorder, batch.get());
         VkImageMemoryBarrier toGeneral = toTransfer;
         toGeneral.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
         toGeneral.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
@@ -4867,7 +4900,7 @@ void StorageTexture::upload(const std::vector<bool>* layers) {
             toTransfer.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, descriptor.mipCount, 0, VK_REMAINING_ARRAY_LAYERS};
             context.Function<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier")(commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | (selectedCpu ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : 0u), VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 1, &linearRead, 1, &toTransfer);
             const auto regions = CopyRegions(selectedCpu ? &cpuLayers : nullptr);
-            context.Function<PFN_vkCmdCopyBufferToImage>("vkCmdCopyBufferToImage")(commands, linear.Handle(), image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, static_cast<std::uint32_t>(regions.size()), regions.data());
+            CopyBufferToHostImage(commands, linear.Handle(), regions, selectedCpu, nullptr, &batch);
             VkImageMemoryBarrier toGeneral = toTransfer;
             toGeneral.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
             toGeneral.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
@@ -5415,7 +5448,7 @@ std::uint64_t StorageTexture::uploadWindows(std::span<const ImportSegment> segme
     toTransfer.image = image;
     toTransfer.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, descriptor.mipCount, 0, VK_REMAINING_ARRAY_LAYERS};
     context.Function<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier")(commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 1, &linearRead, 1, &toTransfer);
-    context.Function<PFN_vkCmdCopyBufferToImage>("vkCmdCopyBufferToImage")(commands, linear->Handle(), image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, static_cast<std::uint32_t>(regions.size()), regions.data());
+    CopyBufferToHostImage(commands, linear->Handle(), regions, !discard, recorder, batch.get());
     VkImageMemoryBarrier toGeneral = toTransfer;
     toGeneral.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     toGeneral.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
@@ -5757,7 +5790,7 @@ std::uint64_t StorageTexture::writeBackWindows(std::span<const ImportSegment> se
                 regions.push_back(region);
             }
         }
-        context.Function<PFN_vkCmdCopyImageToBuffer>("vkCmdCopyImageToBuffer")(commands, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, linear->Handle(), static_cast<std::uint32_t>(regions.size()), regions.data());
+        CopyHostImageToBuffer(commands, linear->Handle(), regions, recorder, batch.get());
         const auto linearRead = WholeBufferBarrier(linear->Handle(), VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
         context.Function<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier")(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &importReady, 1, &linearRead, 0, nullptr);
         for (std::size_t i = 0; i < windows.size(); ++i) {
@@ -6542,7 +6575,7 @@ std::uint64_t StorageTexture::storeDrawnRect(const DrawnArea& area, std::span<co
     region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     region.imageOffset = {static_cast<std::int32_t>(area.left), static_cast<std::int32_t>(area.top), 0};
     region.imageExtent = {width, height, 1u};
-    context.Function<PFN_vkCmdCopyImageToBuffer>("vkCmdCopyImageToBuffer")(commands, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, scratch->Handle(), 1, &region);
+    CopyHostImageToBuffer(commands, scratch->Handle(), std::span(&region, 1), recorder, batch.get());
     const auto scratchRead = WholeBufferBarrier(scratch->Handle(), VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
     context.Function<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier")(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 1, &scratchRead, 0, nullptr);
     const auto scratchOffset = [&](std::uint64_t address) {
@@ -7536,7 +7569,7 @@ void StorageTexture::FlushDumpSelected(const char* reason) {
                 barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, texture->descriptor.mipCount, 0, VK_REMAINING_ARRAY_LAYERS};
                 context.Function<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier")(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
                 const auto regions = texture->CopyRegions();
-                context.Function<PFN_vkCmdCopyImageToBuffer>("vkCmdCopyImageToBuffer")(commands, texture->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, host.Handle(), static_cast<std::uint32_t>(regions.size()), regions.data());
+                texture->CopyHostImageToBuffer(commands, host.Handle(), regions, nullptr, &batch);
                 barrier.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
                 barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
                 barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
@@ -8455,7 +8488,7 @@ std::uint64_t StorageTexture::PublishIntoMirror(const MirrorTarget& target, std:
     const VkBufferCopy seed{hullBegin - target.origin, hullBegin - descriptor.baseAddress, hullEnd - hullBegin};
     context.Function<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer")(commands, target.buffer, scratch->Handle(), 1, &seed);
     const auto regions = CopyRegions(storedLayers);
-    context.Function<PFN_vkCmdCopyImageToBuffer>("vkCmdCopyImageToBuffer")(commands, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, linear->Handle(), static_cast<std::uint32_t>(regions.size()), regions.data());
+    CopyHostImageToBuffer(commands, linear->Handle(), regions, recorder, nullptr);
     const VkMemoryBarrier retileReady{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
     context.Function<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier")(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &retileReady, 0, nullptr, 0, nullptr);
     for (std::uint32_t layer = 0; layer < arrayLayers; ++layer) {
@@ -9521,20 +9554,41 @@ bool StorageTexture::CopyFrom(StorageTexture& source, const char*& refusal) {
     barriers[1].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     barriers[1].image = image;
     context.Function<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier")(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 2, barriers);
-    std::vector<VkImageCopy> regions;
-    for (std::uint32_t layer = 0; layer < arrayLayers; ++layer) {
-        for (std::uint32_t level = 0; level < descriptor.mipCount; ++level) {
-            if (!geometry.HasLayer(level, layer)) continue;
+    if (hostScaled || source.hostScaled) {
+        if (hostExtent.width == source.hostExtent.width && hostExtent.height == source.hostExtent.height) {
             VkImageCopy region{};
-            region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, geometry.CopyLayer(layer), 1};
-            region.srcOffset = {0, 0, geometry.CopyDepth(layer)};
+            region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, geometry.CopyLayer(0), 1};
+            region.srcOffset = {0, 0, geometry.CopyDepth(0)};
             region.dstSubresource = region.srcSubresource;
             region.dstOffset = region.srcOffset;
-            region.extent = {std::max(descriptor.width >> level, 1u), std::max(descriptor.height >> level, 1u), 1u};
-            regions.push_back(region);
+            region.extent = {hostExtent.width, hostExtent.height, 1u};
+            context.Function<PFN_vkCmdCopyImage>("vkCmdCopyImage")(commands, source.image, VK_IMAGE_LAYOUT_GENERAL, image, VK_IMAGE_LAYOUT_GENERAL, 1u, &region);
+        } else {
+            VkImageBlit blit{};
+            blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, geometry.CopyLayer(0), 1};
+            blit.srcOffsets[0] = {0, 0, geometry.CopyDepth(0)};
+            blit.srcOffsets[1] = {static_cast<std::int32_t>(source.hostExtent.width), static_cast<std::int32_t>(source.hostExtent.height), geometry.CopyDepth(0) + 1};
+            blit.dstSubresource = blit.srcSubresource;
+            blit.dstOffsets[0] = {0, 0, geometry.CopyDepth(0)};
+            blit.dstOffsets[1] = {static_cast<std::int32_t>(hostExtent.width), static_cast<std::int32_t>(hostExtent.height), geometry.CopyDepth(0) + 1};
+            context.Function<PFN_vkCmdBlitImage>("vkCmdBlitImage")(commands, source.image, VK_IMAGE_LAYOUT_GENERAL, image, VK_IMAGE_LAYOUT_GENERAL, 1u, &blit, hostScaled ? scaleBlitFilter : source.scaleBlitFilter);
         }
+    } else {
+        std::vector<VkImageCopy> regions;
+        for (std::uint32_t layer = 0; layer < arrayLayers; ++layer) {
+            for (std::uint32_t level = 0; level < descriptor.mipCount; ++level) {
+                if (!geometry.HasLayer(level, layer)) continue;
+                VkImageCopy region{};
+                region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, geometry.CopyLayer(layer), 1};
+                region.srcOffset = {0, 0, geometry.CopyDepth(layer)};
+                region.dstSubresource = region.srcSubresource;
+                region.dstOffset = region.srcOffset;
+                region.extent = {std::max(descriptor.width >> level, 1u), std::max(descriptor.height >> level, 1u), 1u};
+                regions.push_back(region);
+            }
+        }
+        context.Function<PFN_vkCmdCopyImage>("vkCmdCopyImage")(commands, source.image, VK_IMAGE_LAYOUT_GENERAL, image, VK_IMAGE_LAYOUT_GENERAL, static_cast<std::uint32_t>(regions.size()), regions.data());
     }
-    context.Function<PFN_vkCmdCopyImage>("vkCmdCopyImage")(commands, source.image, VK_IMAGE_LAYOUT_GENERAL, image, VK_IMAGE_LAYOUT_GENERAL, static_cast<std::uint32_t>(regions.size()), regions.data());
     VkImageMemoryBarrier copied = barriers[1];
     copied.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     copied.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
@@ -9902,7 +9956,7 @@ std::shared_ptr<StorageTexture> StorageTexture::pendingAlias(std::uint32_t* laye
         auto& pending = Pending();
         std::lock_guard lock(pending.mutex);
         for (auto* texture : pending.textures) {
-            if (texture == this || texture->blockUnits != blockUnits) continue;
+            if (texture == this || texture->blockUnits != blockUnits || texture->hostScaled || hostScaled) continue;
             const auto base = texture->descriptor.baseAddress;
             if (blockUnits ? base != descriptor.baseAddress || (texture->guestBytes < guestBytes && !shorter) : base < descriptor.baseAddress || texture->guestBytes >= guestBytes || base - descriptor.baseAddress > guestBytes - texture->guestBytes) continue;
             if (auto alive = texture->weak_from_this().lock()) candidates.push_back(std::move(alive));
@@ -9984,6 +10038,7 @@ bool StorageTexture::unitInside(const StorageTexture& source, std::uint32_t unit
 }
 
 std::uint64_t StorageTexture::borrowUnits(StorageTexture& source, const std::vector<bool>& units, std::uint32_t shift) {
+    Require(!hostScaled && !source.hostScaled, "a render-scaled storage image cannot borrow alias units");
     const auto runs = unitRuns(units);
     std::vector<VkImageCopy> regions;
     if (blockUnits) {
@@ -10787,7 +10842,7 @@ void StorageTexture::storeUnits(const std::vector<bool>& layers, std::pair<std::
             }
         }
         const auto regions = CopyRegions(storedLayers);
-        context.Function<PFN_vkCmdCopyImageToBuffer>("vkCmdCopyImageToBuffer")(commands, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, linear->Handle(), static_cast<std::uint32_t>(regions.size()), regions.data());
+        CopyHostImageToBuffer(commands, linear->Handle(), regions, recorder, batch.get());
         const auto linearRead = WholeBufferBarrier(linear->Handle(), VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
         const VkMemoryBarrier importReady{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT};
         context.Function<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier")(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &importReady, 1, &linearRead, 0, nullptr);
@@ -10954,7 +11009,7 @@ void StorageTexture::storeUnits(const std::vector<bool>& layers, std::pair<std::
     toSource.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, descriptor.mipCount, 0, VK_REMAINING_ARRAY_LAYERS};
     context.Function<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier")(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &toSource);
     const auto regions = CopyRegions();
-    context.Function<PFN_vkCmdCopyImageToBuffer>("vkCmdCopyImageToBuffer")(commands, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, linear.Handle(), static_cast<std::uint32_t>(regions.size()), regions.data());
+    CopyHostImageToBuffer(commands, linear.Handle(), regions, nullptr, &batch);
     const VkBufferMemoryBarrier toShader[] = {WholeBufferBarrier(linear.Handle(), VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT), WholeBufferBarrier(tiled.Handle(), VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT)};
     context.Function<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier")(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 2, toShader, 0, nullptr);
     for (std::uint32_t layer = 0; layer < arrayLayers; ++layer) {
@@ -11067,7 +11122,142 @@ StorageTexture::~StorageTexture() {
     release();
 }
 
+std::shared_ptr<OwnedImage> StorageTexture::fullSizeImage() const {
+    if (fullSize != nullptr) return fullSize;
+    VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    info.imageType = VK_IMAGE_TYPE_2D;
+    info.format = imageFormat;
+    info.extent = {descriptor.width, descriptor.height, 1u};
+    info.mipLevels = 1u;
+    info.arrayLayers = 1u;
+    info.samples = VK_SAMPLE_COUNT_1_BIT;
+    info.tiling = VK_IMAGE_TILING_OPTIMAL;
+    info.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkImage created = VK_NULL_HANDLE;
+    Check(context.Function<PFN_vkCreateImage>("vkCreateImage")(context.device, &info, nullptr, &created), "vkCreateImage render scale transfer");
+    auto owned = std::make_shared<OwnedImage>(context, created, VK_NULL_HANDLE);
+    owned->Allocate(context, info, "vkAllocateMemory render scale transfer");
+    Check(context.Function<PFN_vkBindImageMemory>("vkBindImageMemory")(context.device, owned->image, owned->allocation.Memory(), owned->allocation.Offset()), "vkBindImageMemory render scale transfer");
+    fullSize = std::move(owned);
+    return fullSize;
+}
+
+void StorageTexture::CopyBufferToHostImage(VkCommandBuffer commands, VkBuffer buffer, std::span<const VkBufferImageCopy> regions, bool partial, Recorder* recorder, CommandBatch* batch, VkImageLayout imageLayout) const {
+    if (!hostScaled) {
+        context.Function<PFN_vkCmdCopyBufferToImage>("vkCmdCopyBufferToImage")(commands, buffer, image, imageLayout, static_cast<std::uint32_t>(regions.size()), regions.data());
+        return;
+    }
+    const auto staging = fullSizeImage();
+    if (recorder != nullptr) recorder->Keep(staging);
+    else if (batch != nullptr) batch->Keep(staging);
+    const auto barrier = context.Resolved(&DeviceFunctions::cmdPipelineBarrier, "vkCmdPipelineBarrier");
+    const auto blitImage = context.Function<PFN_vkCmdBlitImage>("vkCmdBlitImage");
+    VkImageMemoryBarrier toDst{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    toDst.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    toDst.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    toDst.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    toDst.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    toDst.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    toDst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    toDst.image = staging->image;
+    toDst.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1u, 0, 1u};
+    barrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &toDst);
+    if (partial) {
+        if (imageLayout == VK_IMAGE_LAYOUT_GENERAL) {
+            VkImageBlit preBlit{};
+            preBlit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1u};
+            preBlit.srcOffsets[1] = {static_cast<std::int32_t>(hostExtent.width), static_cast<std::int32_t>(hostExtent.height), 1};
+            preBlit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1u};
+            preBlit.dstOffsets[1] = {static_cast<std::int32_t>(descriptor.width), static_cast<std::int32_t>(descriptor.height), 1};
+            blitImage(commands, image, VK_IMAGE_LAYOUT_GENERAL, staging->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &preBlit, scaleBlitFilter);
+            VkImageMemoryBarrier stagingAgain = toDst;
+            stagingAgain.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            stagingAgain.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            stagingAgain.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            barrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &stagingAgain);
+        } else {
+            VkImageMemoryBarrier imageToSrc{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+            imageToSrc.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            imageToSrc.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            imageToSrc.oldLayout = imageLayout;
+            imageToSrc.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            imageToSrc.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            imageToSrc.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            imageToSrc.image = image;
+            imageToSrc.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1u, 0, 1u};
+            barrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &imageToSrc);
+            VkImageBlit preBlit{};
+            preBlit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1u};
+            preBlit.srcOffsets[1] = {static_cast<std::int32_t>(hostExtent.width), static_cast<std::int32_t>(hostExtent.height), 1};
+            preBlit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1u};
+            preBlit.dstOffsets[1] = {static_cast<std::int32_t>(descriptor.width), static_cast<std::int32_t>(descriptor.height), 1};
+            blitImage(commands, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, staging->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &preBlit, scaleBlitFilter);
+            VkImageMemoryBarrier stagingAgain = toDst;
+            stagingAgain.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            stagingAgain.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            stagingAgain.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            VkImageMemoryBarrier imageToDst = imageToSrc;
+            imageToDst.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            imageToDst.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            imageToDst.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            imageToDst.newLayout = imageLayout;
+            const std::array<VkImageMemoryBarrier, 2> both{stagingAgain, imageToDst};
+            barrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, static_cast<std::uint32_t>(both.size()), both.data());
+        }
+    }
+    context.Function<PFN_vkCmdCopyBufferToImage>("vkCmdCopyBufferToImage")(commands, buffer, staging->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, static_cast<std::uint32_t>(regions.size()), regions.data());
+    VkImageMemoryBarrier toSrc = toDst;
+    toSrc.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    toSrc.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    toSrc.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    toSrc.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    barrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &toSrc);
+    VkImageBlit blit{};
+    blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1u};
+    blit.srcOffsets[1] = {static_cast<std::int32_t>(descriptor.width), static_cast<std::int32_t>(descriptor.height), 1};
+    blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1u};
+    blit.dstOffsets[1] = {static_cast<std::int32_t>(hostExtent.width), static_cast<std::int32_t>(hostExtent.height), 1};
+    blitImage(commands, staging->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image, imageLayout, 1u, &blit, scaleBlitFilter);
+}
+
+void StorageTexture::CopyHostImageToBuffer(VkCommandBuffer commands, VkBuffer buffer, std::span<const VkBufferImageCopy> regions, Recorder* recorder, CommandBatch* batch, VkImageLayout imageLayout) const {
+    if (!hostScaled) {
+        context.Function<PFN_vkCmdCopyImageToBuffer>("vkCmdCopyImageToBuffer")(commands, image, imageLayout, buffer, static_cast<std::uint32_t>(regions.size()), regions.data());
+        return;
+    }
+    const auto staging = fullSizeImage();
+    if (recorder != nullptr) recorder->Keep(staging);
+    else if (batch != nullptr) batch->Keep(staging);
+    const auto barrier = context.Resolved(&DeviceFunctions::cmdPipelineBarrier, "vkCmdPipelineBarrier");
+    VkImageMemoryBarrier toDst{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    toDst.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    toDst.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    toDst.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    toDst.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    toDst.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    toDst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    toDst.image = staging->image;
+    toDst.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1u, 0, 1u};
+    barrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &toDst);
+    VkImageBlit blit{};
+    blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1u};
+    blit.srcOffsets[1] = {static_cast<std::int32_t>(hostExtent.width), static_cast<std::int32_t>(hostExtent.height), 1};
+    blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1u};
+    blit.dstOffsets[1] = {static_cast<std::int32_t>(descriptor.width), static_cast<std::int32_t>(descriptor.height), 1};
+    context.Function<PFN_vkCmdBlitImage>("vkCmdBlitImage")(commands, image, imageLayout, staging->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &blit, scaleBlitFilter);
+    VkImageMemoryBarrier toSrc = toDst;
+    toSrc.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    toSrc.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    toSrc.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    toSrc.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    barrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &toSrc);
+    context.Function<PFN_vkCmdCopyImageToBuffer>("vkCmdCopyImageToBuffer")(commands, staging->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer, static_cast<std::uint32_t>(regions.size()), regions.data());
+}
+
 void StorageTexture::release() noexcept {
+    fullSize.reset();
     for (const auto& [mip, extra] : extraViews) context.Function<PFN_vkDestroyImageView>("vkDestroyImageView")(context.device, extra, nullptr);
     extraViews.clear();
     for (const auto& [mip, extra] : firstLayerViews) context.Function<PFN_vkDestroyImageView>("vkDestroyImageView")(context.device, extra, nullptr);

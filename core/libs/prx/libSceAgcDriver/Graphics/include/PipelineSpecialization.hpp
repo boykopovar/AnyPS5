@@ -3,6 +3,7 @@
 
 #include "prx/libSceAgcDriver/Graphics/include/Shaders.hpp"
 #include <algorithm>
+#include <bit>
 #include <limits>
 #include <map>
 #include <set>
@@ -52,10 +53,11 @@ public:
         }
     }
 
-    PipelineSpecialization(const ShaderRecompiler::RecompileResult& shader, VkDeviceAddress atomicLockTable, VkDeviceAddress sampleCounter, std::uint32_t layerBase, std::uint32_t layerCount) : PipelineSpecialization(shader, atomicLockTable) {
+    PipelineSpecialization(const ShaderRecompiler::RecompileResult& shader, VkDeviceAddress atomicLockTable, VkDeviceAddress sampleCounter, std::uint32_t layerBase, std::uint32_t layerCount, float fragCoordScale) : PipelineSpecialization(shader, atomicLockTable) {
         for (auto& constant : values) {
             if (constant.id == ShaderRecompiler::PipelineSpecialization::MeshLayerBase) constant.value = layerBase;
             if (constant.id == ShaderRecompiler::PipelineSpecialization::MeshLayerCount) constant.value = layerCount;
+            if (constant.id == ShaderRecompiler::PipelineSpecialization::FragCoordScale) constant.value = std::bit_cast<std::uint32_t>(fragCoordScale);
             if (ShaderRecompiler::PipelineSpecialization::IsSampleCounter(constant.id)) constant.value = static_cast<std::uint32_t>(sampleCounter >> (32u * (constant.id - ShaderRecompiler::PipelineSpecialization::SampleCounterBase)));
         }
     }

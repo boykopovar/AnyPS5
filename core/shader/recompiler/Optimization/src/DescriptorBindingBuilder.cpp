@@ -20,6 +20,7 @@
 
 namespace ShaderRecompiler {
 
+static_assert(PipelineSpecialization::CompareReferenceFormatBase + ShaderInfo::MaxImages <= PipelineSpecialization::GuestExtentBase);
 static_assert(PipelineSpecialization::ImageBase + ShaderInfo::MaxImages * PipelineSpecialization::ImageWords <= PipelineSpecialization::VertexBase);
 static_assert(PipelineSpecialization::MipCountBase + ShaderInfo::MaxImages <= PipelineSpecialization::StoreQuantizeBase);
 static_assert(PipelineSpecialization::CubeFaceLimitBase + ShaderInfo::MaxImages <= PipelineSpecialization::DescriptorQueryBase);
@@ -295,6 +296,16 @@ const char* UnnormalizedUseReason(std::uint32_t uses) {
         case SamplerUseQueryLod: return "is used by image_get_lod";
         default: return "is used by an image_sample_*_a variant";
     }
+}
+
+std::uint32_t ScalableGuestExtent(std::span<const std::uint32_t> words) {
+    const auto type = words[3] >> 28u;
+    const auto levels = (words[3] >> 12u) & 0xffu;
+    const bool layer = type == static_cast<std::uint32_t>(ImageType::Color2DArray) && (words[4] & 0x1fff1fffu) == 0u;
+    if ((type != static_cast<std::uint32_t>(ImageType::Color2D) && !layer) || levels != 0u) return 0u;
+    const auto width = (((words[2] & 0xfffu) << 2u) | (words[1] >> 30u)) + 1u;
+    const auto height = ((words[2] >> 14u) & 0x3fffu) + 1u;
+    return width >= PipelineSpecialization::ScaledImageMinWidth && height >= PipelineSpecialization::ScaledImageMinHeight ? width | (height << 16u) : 0u;
 }
 
 std::array<std::uint32_t, 2> RelativeMinLod(std::span<const std::uint32_t> words) {
@@ -737,9 +748,9 @@ std::optional<std::uint32_t> volumeFilterState(const ShaderInfo& info, const Res
 
 }
 
-DescriptorBindingPlan DescriptorBindingBuilder::Prepare(const IrBindingLayout& layout, const ShaderInfo& info, IrShaderStage stage, const ResourceSnapshot& snapshot, std::span<const std::uint8_t> exportMappings, bool registrationModules, bool fragmentDescriptorSet, bool shaderImageMinLod, std::span<const std::uint64_t> storageReadFormats, bool nullDescriptor, std::optional<std::uint8_t> quadPixelMask) const {
+DescriptorBindingPlan DescriptorBindingBuilder::Prepare(const IrBindingLayout& layout, const ShaderInfo& info, IrShaderStage stage, const ResourceSnapshot& snapshot, std::span<const std::uint8_t> exportMappings, bool registrationModules, bool fragmentDescriptorSet, bool shaderImageMinLod, std::span<const std::uint64_t> storageReadFormats, bool nullDescriptor, std::optional<std::uint8_t> quadPixelMask, bool renderScaled) const {
     try {
-        auto plan = prepare(layout, info, stage, snapshot, exportMappings, registrationModules, fragmentDescriptorSet, shaderImageMinLod, storageReadFormats, true, registrationModules || nullDescriptor, quadPixelMask);
+        auto plan = prepare(layout, info, stage, snapshot, exportMappings, registrationModules, fragmentDescriptorSet, shaderImageMinLod, storageReadFormats, true, registrationModules || nullDescriptor, quadPixelMask, renderScaled);
         for (const auto& binding : plan.bindings) {
             if (binding.descriptor.role != DescriptorRole::GuestSamplers) continue;
             for (const auto element : binding.samplerFilterElements) {
@@ -749,11 +760,11 @@ DescriptorBindingPlan DescriptorBindingBuilder::Prepare(const IrBindingLayout& l
         }
         return plan;
     } catch (const std::exception&) {
-        return prepare(layout, info, stage, snapshot, exportMappings, registrationModules, fragmentDescriptorSet, shaderImageMinLod, storageReadFormats, false, false, quadPixelMask);
+        return prepare(layout, info, stage, snapshot, exportMappings, registrationModules, fragmentDescriptorSet, shaderImageMinLod, storageReadFormats, false, false, quadPixelMask, renderScaled);
     }
 }
 
-DescriptorBindingPlan DescriptorBindingBuilder::prepare(const IrBindingLayout& layout, const ShaderInfo& info, IrShaderStage stage, const ResourceSnapshot& snapshot, std::span<const std::uint8_t> exportMappings, bool registrationModules, bool fragmentDescriptorSet, bool shaderImageMinLod, std::span<const std::uint64_t> storageReadFormats, bool nullFields, bool nullImageModes, std::optional<std::uint8_t> quadPixelMask) const {
+DescriptorBindingPlan DescriptorBindingBuilder::prepare(const IrBindingLayout& layout, const ShaderInfo& info, IrShaderStage stage, const ResourceSnapshot& snapshot, std::span<const std::uint8_t> exportMappings, bool registrationModules, bool fragmentDescriptorSet, bool shaderImageMinLod, std::span<const std::uint64_t> storageReadFormats, bool nullFields, bool nullImageModes, std::optional<std::uint8_t> quadPixelMask, bool renderScaled) const {
     if (stage == IrShaderStage::Pixel && exportMappings.size() != 8u) fail("fragment runtime export mappings are missing");
     if (info.images.size() > ShaderInfo::MaxImages) fail("runtime image count exceeds the static capacity (" + std::to_string(info.images.size()) + " of " + std::to_string(ShaderInfo::MaxImages) + ")");
     DescriptorBindingPlan plan;
@@ -923,6 +934,7 @@ DescriptorBindingPlan DescriptorBindingBuilder::prepare(const IrBindingLayout& l
             plan.specialization.push_back({PipelineSpecialization::D16TowardZeroBase + index, texelFormat == 22u || texelFormat == 64u || texelFormat == 74u || texelFormat == 77u ? 1u : 0u});
         }
         plan.specialization.push_back({PipelineSpecialization::CubeFaceLimitBase + index, ResourceMaterializer::ShortCubeFaceLimit(snapshot.images.at(index))});
+        if (renderScaled) plan.specialization.push_back({PipelineSpecialization::GuestExtentBase + index, ScalableGuestExtent(snapshot.images.at(index).dwords)});
         const auto& words = snapshot.images.at(index).dwords;
         const auto clamp = RelativeMinLod(words)[0];
         bool pointRounded = false;

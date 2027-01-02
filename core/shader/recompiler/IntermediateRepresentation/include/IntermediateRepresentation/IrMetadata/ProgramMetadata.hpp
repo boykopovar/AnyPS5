@@ -43,6 +43,7 @@ struct IrProgramMetadata {
     bool barycentricEmulation = false;
     bool barycentricBuiltinsUnnormalized = false;
     bool barycentricBuiltinsReadFragCoord = false;
+    bool renderScaled = false;
     bool invalidatesCaches = false;
     bool scalarMemoryAtomics = false;
     bool scalarMemoryAtomics64 = false;

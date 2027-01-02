@@ -319,7 +319,12 @@ std::uint32_t EmitBuiltinU32(SpirvEmitterState& state, StageInputKind kind, std:
         const auto bits = state.module.AllocateId();
         state.module.AddFunction(spv::OpAccessChain, TypePointer(state, spv::StorageClassInput, TypeF32(state)), pointer, variable, ConstantU32(state, component));
         state.module.AddFunction(spv::OpLoad, TypeF32(state), value, pointer);
-        state.module.AddFunction(spv::OpBitcast, TypeU32(state), bits, value);
+        auto position = value;
+        if (kind == StageInputKind::FragCoord && component < 2u && state.program.Metadata().renderScaled) {
+            const auto scale = Unary(state, spv::OpBitcast, TypeF32(state), state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::FragCoordScale, 0x3f800000u));
+            position = Binary(state, spv::OpFMul, TypeF32(state), value, scale);
+        }
+        state.module.AddFunction(spv::OpBitcast, TypeU32(state), bits, position);
         return bits;
     }
     if ((kind == StageInputKind::BaryCoordSmooth || kind == StageInputKind::BaryCoordNoPerspective) && MeshBarycentricPixel(state)) {

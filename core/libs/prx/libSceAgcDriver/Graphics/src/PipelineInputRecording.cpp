@@ -1,3 +1,4 @@
+#include "prx/libSceAgcDriver/Graphics/include/RenderScale.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineInputs.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
@@ -595,7 +596,7 @@ std::size_t GraphicsPipelineStageInputBytes(const ShaderRecompiler::RecompileRes
 void RecordGraphicsPipelineInputs(const Context& context, const State& state, const VertexInputLayout& vertexInput,
                                   const PipelineSetLayouts& layouts, std::span<const CompiledShader> shaders,
                                   VkImageLayout attachmentLayout, const std::shared_ptr<Pipeline>& pipeline) {
-    if (!PipelineInputsEnabled() || PipelineJournalReplaying() || state.tessellationCapture != nullptr) return;
+    if (!PipelineInputsEnabled() || RenderScaleEnabled() || PipelineJournalReplaying() || state.tessellationCapture != nullptr) return;
     std::shared_ptr<GraphicsWrite> write;
     try {
         if (std::ranges::any_of(shaders, [](const CompiledShader& shader) { return shader.program == nullptr; })) return;

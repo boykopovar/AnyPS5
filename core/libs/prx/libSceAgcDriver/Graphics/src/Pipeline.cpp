@@ -6,6 +6,7 @@
 #include "prx/libSceAgcDriver/Execution/include/PerformanceOverlay.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/RenderScale.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineLibrary.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
@@ -205,7 +206,7 @@ bool HasStencil(VkFormat format) {
     return format == VK_FORMAT_D16_UNORM_S8_UINT || format == VK_FORMAT_D24_UNORM_S8_UINT || format == VK_FORMAT_D32_SFLOAT_S8_UINT || format == VK_FORMAT_S8_UINT;
 }
 
-Framebuffer::Framebuffer(const Context& context, VkRenderPass renderPass, std::span<const VkImageView> targets, VkExtent2D extent, std::uint32_t layers, std::uint64_t depthReleases) : context(context), depthReleases(depthReleases) {
+Framebuffer::Framebuffer(const Context& context, VkRenderPass renderPass, std::span<const VkImageView> targets, VkExtent2D extent, std::uint32_t layers, std::uint64_t depthReleases, float renderScale) : context(context), depthReleases(depthReleases), extent(extent), renderScale(renderScale) {
     // Cached objects outlive their device's teardown; they must not keep its buffer pool alive past it.
     this->context.bufferPool.reset();
     Require(extent.width != 0 && extent.height != 0 && extent.width <= context.limits.maxFramebufferWidth && extent.height <= context.limits.maxFramebufferHeight, "framebuffer extent exceeds device limits");
@@ -956,6 +957,7 @@ PipelineLibraryPath libraryKeys(PipelineLibraryKeys& keys, const Context& contex
         appendKey(key, KeyedPushOffset(shader));
         appendKey(key, state.meshLayerBase);
         appendKey(key, state.meshLayerCount);
+        if (shader.stage == Stage::Fragment) appendKey(key, state.fragCoordScale);
         if (shader.stage == Stage::Fragment) appendKey(key, !state.countsSamples && ShadersCountSamples(std::span<const CompiledShader>(&shader, 1u)));
         if (resources.split) {
             auto& sets = shader.stage == Stage::Fragment ? keys.fragmentSets : keys.preRasterizationSets;
@@ -1086,7 +1088,7 @@ GraphicsStageCreateInfos GraphicsStageInfos(const Context& context, const State&
     for (const auto& shader : shaders) {
         Require(shader.program != nullptr, "a graphics stage has no compiled program");
         const bool counts = context.shaderSampleCounter != nullptr && (state.countsSamples || shader.stage != ShaderRecompiler::ShaderStage::Fragment);
-        infos.specializations.emplace_back(*shader.program, context.atomicLockTable, counts ? context.shaderSampleCounter->DeviceAddress() : 0u, state.meshLayerBase, state.meshLayerCount);
+        infos.specializations.emplace_back(*shader.program, context.atomicLockTable, counts ? context.shaderSampleCounter->DeviceAddress() : 0u, state.meshLayerBase, state.meshLayerCount, state.fragCoordScale);
     }
     for (std::size_t i = 0; i < shaders.size(); ++i) {
         if (state.rasterizerDiscard && shaders[i].stage == ShaderRecompiler::ShaderStage::Fragment) continue;
@@ -1548,7 +1550,7 @@ VkPipelineLayout Pipeline::Layout() const {
     return layout;
 }
 
-std::shared_ptr<Framebuffer> Pipeline::AcquireFramebuffer(std::span<const VkImageView> targets, std::span<const std::shared_ptr<void>> owners, VkExtent2D extent, std::uint32_t layers) {
+std::shared_ptr<Framebuffer> Pipeline::AcquireFramebuffer(std::span<const VkImageView> targets, std::span<const std::shared_ptr<void>> owners, VkExtent2D extent, std::uint32_t layers, float renderScale) {
     Require(targets.size() == attachments && owners.size() == colorAttachments, "render targets do not match the pipeline's attachments");
     bool resident = true;
     for (const auto& owner : owners) resident = resident && owner != nullptr;
@@ -1563,7 +1565,7 @@ std::shared_ptr<Framebuffer> Pipeline::AcquireFramebuffer(std::span<const VkImag
             return false;
         });
         for (auto it = framebuffers.begin(); it != framebuffers.end(); ++it) {
-            if (it->extent.width != extent.width || it->extent.height != extent.height || it->layers != layers || it->framebuffer->DepthReleases() != depthReleases || !std::equal(it->views.begin(), it->views.end(), targets.begin(), targets.end())) continue;
+            if (it->extent.width != extent.width || it->extent.height != extent.height || it->layers != layers || it->framebuffer->RenderScale() != renderScale || it->framebuffer->DepthReleases() != depthReleases || !std::equal(it->views.begin(), it->views.end(), targets.begin(), targets.end())) continue;
             // View handles are recycled once a StorageTexture is destroyed, so the owners must be the
             // very objects the views were made for.
             bool same = true;
@@ -1577,7 +1579,7 @@ std::shared_ptr<Framebuffer> Pipeline::AcquireFramebuffer(std::span<const VkImag
     for (std::size_t i = 0; i < targets.size(); ++i) {
         if (boundAttachments[i]) boundViews.push_back(targets[i]);
     }
-    auto framebuffer = std::make_shared<Framebuffer>(context, renderPass, renderPass == VK_NULL_HANDLE ? targets : std::span<const VkImageView>(boundViews), extent, layers, depthReleases);
+    auto framebuffer = std::make_shared<Framebuffer>(context, renderPass, renderPass == VK_NULL_HANDLE ? targets : std::span<const VkImageView>(boundViews), extent, layers, depthReleases, renderScale);
     if (!resident) return framebuffer;
     // Beyond the bound the least recently used unreferenced entry goes.
     constexpr std::size_t bound = 8;
@@ -1633,7 +1635,7 @@ void Pipeline::Begin(CommandState& recording, const Framebuffer& framebuffer, Vk
         if (outputs && depthFormat != VK_FORMAT_UNDEFINED) rendering.pDepthAttachment = &depth;
         if (outputs && depthFormat != VK_FORMAT_UNDEFINED && HasStencil(depthFormat)) rendering.pStencilAttachment = &depth;
         context.Resolved(&DeviceFunctions::cmdBeginRendering, "vkCmdBeginRenderingKHR")(commands, &rendering);
-        if (!secondaryContents) Continue(recording, state, masked);
+        if (!secondaryContents) Continue(recording, state, masked, &framebuffer);
         return;
     }
     VkRenderPassBeginInfo begin{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
@@ -1641,27 +1643,39 @@ void Pipeline::Begin(CommandState& recording, const Framebuffer& framebuffer, Vk
     begin.framebuffer = framebuffer.Handle();
     begin.renderArea = {{0, 0}, extent};
     context.Resolved(&DeviceFunctions::cmdBeginRenderPass, "vkCmdBeginRenderPass")(commands, &begin, VK_SUBPASS_CONTENTS_INLINE);
-    Continue(recording, state, masked);
+    Continue(recording, state, masked, &framebuffer);
 }
 
-void Pipeline::setViewports(CommandState& recording, const State& state) const {
+void Pipeline::setViewports(CommandState& recording, const State& state, const Framebuffer* framebuffer) const {
+    const float renderScale = framebuffer != nullptr ? framebuffer->RenderScale() : 1.0f;
+    const bool scaled = renderScale < 1.0f;
+    const auto hostExtent = scaled ? framebuffer->Extent() : state.renderExtent;
     if (state.extraViewports.empty()) {
-        recording.SetViewport(context, state.viewport);
-        recording.SetScissor(context, state.scissor);
+        recording.SetViewport(context, scaled ? ScaleViewport(state.viewport, renderScale) : state.viewport);
+        recording.SetScissor(context, scaled ? ScaleScissor(state.scissor, renderScale, hostExtent) : state.scissor);
         return;
     }
     Require(state.viewportScissors.size() == ViewportCount(state), "every viewport needs a scissor");
     std::array<VkViewport, MaxViewports> viewports{};
-    viewports[0] = state.viewport;
-    std::copy(state.extraViewports.begin(), state.extraViewports.end(), viewports.begin() + 1);
-    recording.SetViewports(context, std::span(viewports.data(), ViewportCount(state)), state.viewportScissors);
+    viewports[0] = scaled ? ScaleViewport(state.viewport, renderScale) : state.viewport;
+    for (std::size_t index = 0; index < state.extraViewports.size(); ++index) {
+        viewports[index + 1] = scaled ? ScaleViewport(state.extraViewports[index], renderScale) : state.extraViewports[index];
+    }
+    if (!scaled) {
+        recording.SetViewports(context, std::span(viewports.data(), ViewportCount(state)), state.viewportScissors);
+        return;
+    }
+    std::array<VkRect2D, MaxViewports> scissors{};
+    const auto count = ViewportCount(state);
+    for (std::uint32_t index = 0; index < count; ++index) scissors[index] = ScaleScissor(state.viewportScissors[index], renderScale, hostExtent);
+    recording.SetViewports(context, std::span(viewports.data(), count), std::span(scissors.data(), count));
 }
 
-void Pipeline::Continue(CommandState& recording, const State& state, const State* masked) const {
+void Pipeline::Continue(CommandState& recording, const State& state, const State* masked, const Framebuffer* framebuffer) const {
     if (optimized != nullptr) optimized->Schedule();
     const auto best = optimized != nullptr ? optimized->handle.load() : VK_NULL_HANDLE;
     recording.BindPipeline(context, best != VK_NULL_HANDLE ? best : pipeline, dynamicSlots);
-    setViewports(recording, state);
+    setViewports(recording, state, framebuffer);
     setColorWriteMasks(recording, state, masked, false);
     if (state.stencilReplayReference && !staticDiscard) recording.SetStencilReference(context, VK_STENCIL_FACE_FRONT_AND_BACK, *state.stencilReplayReference);
     if (libraries) {
@@ -1741,11 +1755,11 @@ void Pipeline::setColorWriteMasks(CommandState& recording, const State& state, c
     recording.SetColorWriteMasks(context, std::span(masks).first(state.blends.size()));
 }
 
-void Pipeline::ContinueBackFaces(CommandState& recording, const State& state, const State* masked) const {
+void Pipeline::ContinueBackFaces(CommandState& recording, const State& state, const State* masked, const Framebuffer* framebuffer) const {
     Require(backFaces != VK_NULL_HANDLE, "the pipeline draws both faces in one pass");
     recording.BindPipeline(context, backFaces, dynamicSlots);
     setColorWriteMasks(recording, state, masked, false);
-    setViewports(recording, state);
+    setViewports(recording, state, framebuffer);
     const auto constant = HostDepthBiasConstant(context, state.depth->format, state.depthBiasUnits, state.backDepthBiasConstant, ClippedDepthBiasViewport(state));
     recording.SetDepthBias(context, constant.value, state.depthBiasClamp, state.backDepthBiasSlope, constant.representation);
     if (depthBounds) {
@@ -1831,6 +1845,7 @@ std::size_t pipelineKey(std::vector<std::byte>& storage, const Context& context,
     }
     append(key, state.meshLayerBase);
     append(key, state.meshLayerCount);
+    append(key, state.fragCoordScale);
     append(key, !state.countsSamples && ShadersCountSamples(shaders));
     append(key, DrawPushStages(PushConstantStages(shaders), state.tessellationCapture != nullptr && !state.stages.mesh));
     append(key, BindlessHeapStages(shaders));
@@ -2263,7 +2278,7 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
         return nullptr;
     };
     const auto record = [&] {
-        if (context.persistPipelineJournal && PipelineJournalEnabled() && !PipelineJournalReplaying() && state.tessellationCapture == nullptr) RecordGraphicsPipeline(MakeGraphicsPipelineRecipe(state, vertexInput, resources, shaders, attachmentLayout), shaders);
+        if (context.persistPipelineJournal && !RenderScaleEnabled() && PipelineJournalEnabled() && !PipelineJournalReplaying() && state.tessellationCapture == nullptr) RecordGraphicsPipeline(MakeGraphicsPipelineRecipe(state, vertexInput, resources, shaders, attachmentLayout), shaders);
     };
     std::shared_ptr<Pipeline> resident;
     const auto serveResident = [&] {
