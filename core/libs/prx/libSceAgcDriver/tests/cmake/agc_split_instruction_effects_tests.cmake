@@ -1,0 +1,12 @@
+add_test_executable(agc_split_instruction_effects_tests EXCLUDE_FROM_ALL tests/SplitInstructionEffects.cpp)
+target_include_directories(agc_split_instruction_effects_tests PRIVATE ${CMAKE_SOURCE_DIR}/core/shader/recompiler/tests)
+target_link_libraries(agc_split_instruction_effects_tests PRIVATE shader_recompiler_agc_driver libc)
+configure_windows_unwind(agc_split_instruction_effects_tests)
+
+if(BUILD_TESTING)
+    set_target_properties(agc_split_instruction_effects_tests PROPERTIES EXCLUDE_FROM_ALL OFF)
+    add_test(NAME agc_split_instruction_effects COMMAND agc_split_instruction_effects_tests)
+    if(WIN32)
+        set_tests_properties(agc_split_instruction_effects PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+endif()

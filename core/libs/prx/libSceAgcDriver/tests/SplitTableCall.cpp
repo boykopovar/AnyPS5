@@ -312,6 +312,7 @@ void CheckKeptMemory() {
     const std::vector<std::uint32_t> ldsWrite{0xd8340000u, 0x0000010bu};
     const std::vector<std::uint32_t> scratchStore{0xdc704004u, 0x007d010cu};
     const std::vector<std::uint32_t> bufferStore{0xe0701000u, 0x80010102u};
+    const std::vector<std::uint32_t> bufferLoadToLds{0xe0310000u, 0x80010000u};
     const auto stored = [&](std::vector<std::uint32_t> after) {
         after.insert(after.begin(), bufferStore.begin(), bufferStore.end());
         return caller(after, {});
@@ -319,7 +320,7 @@ void CheckKeptMemory() {
     std::string refusal;
     const auto plain = continues(caller({}, {}), refusal);
     Check(plain.has_value() && !plain->keepsMemory && plain->skipped.empty() && plain->guarded.empty(), "a caller without LDS, scratch or stores keeps memory, skips instructions or does not continue: " + refusal);
-    for (const auto& access : {ldsWrite, scratchStore}) {
+    for (const auto& access : {ldsWrite, scratchStore, bufferLoadToLds}) {
         const auto inside = continues(caller({}, access), refusal);
         Check(inside.has_value() && inside->keepsMemory && inside->skipped.empty(), "a caller that accesses LDS or scratch in its loop does not keep it: " + refusal);
         const auto before = continues(caller(access, {}), refusal);
@@ -328,6 +329,49 @@ void CheckKeptMemory() {
     const auto store = continues(stored({}), refusal);
     Check(store.has_value() && !store->keepsMemory && store->skipped == std::vector<std::uint32_t>{8u} && runsOnce(stored({}), *store, bufferStore[0]), "a store before the loop runs in more than the first round: " + refusal);
     Check(!saves(*store, scalar + 44u), "a scalar written only after the loop is restored");
+    struct ScalarAccess {
+        std::string_view name;
+        std::vector<std::uint32_t> code;
+        std::uint32_t returned;
+    };
+    const std::vector<ScalarAccess> scalarAccesses{
+        {"s_store_dword s40, s[12:13]", {0xf4400a06u, 0xfa000000u}, 0u},
+        {"s_buffer_store_dword s40, s[4:7]", {0xf4600a02u, 0xfa000000u}, 0u},
+        {"s_buffer_store_dwordx2 s[40:41], s[4:7]", {0xf4640a02u, 0xfa000000u}, 0u},
+        {"s_atomic_add s40, s[12:13]", {0xf6080a06u, 0xfa000000u}, 0u},
+        {"s_atomic_add s40, s[12:13] glc", {0xf6090a06u, 0xfa000000u}, 1u},
+        {"s_buffer_atomic_add s40, s[4:7]", {0xf5080a02u, 0xfa000000u}, 0u},
+        {"s_buffer_atomic_add s40, s[4:7] glc", {0xf5090a02u, 0xfa000000u}, 1u},
+    };
+    for (const auto& access : scalarAccesses) {
+        const auto code = caller(access.code, {});
+        const auto once = continues(code, refusal);
+        Check(once.has_value() && runsOnce(code, *once, access.code[0]), std::string(access.name) + " before the loop runs in more than the first round: " + refusal);
+        Check(saves(*once, scalar + 40u) == (access.returned != 0u), std::string(access.name) + " before the loop: its result is not restored exactly when it returns one");
+    }
+    struct VectorWrite {
+        std::string_view name;
+        std::vector<std::uint32_t> code;
+        std::uint32_t reg;
+    };
+    const std::vector<VectorWrite> vectorWrites{
+        {"v_swap_b32 v3, v0", {0x7e06cb00u}, 0u},
+        {"v_swaprel_b32 v3, v0", {0x7e06d100u}, 0u},
+        {"v_mqsad_u32_u8 v[0:3], v[4:5], v6, v[8:11]", {0xd5750000u, 0x04220d04u}, 3u},
+    };
+    for (const auto& write : vectorWrites) {
+        auto before = ldsWrite;
+        before.insert(before.end(), write.code.begin(), write.code.end());
+        const auto restored = continues(caller(before, {}), refusal);
+        Check(restored.has_value() && saves(*restored, write.reg), std::string(write.name) + " before the loop: v" + std::to_string(write.reg) + " is not restored: " + refusal);
+    }
+    const auto execZero = continues(stored({0xbea803fcu}), refusal);
+    Check(execZero.has_value() && saves(*execZero, scalar + 40u), "a scalar read from src_execz is not restored: " + refusal);
+    const auto waits = continues(caller({0xe0c45000u, 0x80010102u, 0x7d8a0501u, 0xbf87fffcu, 0xbeaa0381u}, {}), refusal);
+    Check(!waits.has_value() && refusal.find("can depend on the result") != std::string::npos, "a loop that waits for a skipped atomic continues: " + refusal);
+    const auto nested = continues(caller({0x7d8a0501u, 0xbf87fffeu, 0xd8d80000u, 0x0300000bu, 0xbf85fffbu, 0xbeaa0381u}, {}), refusal);
+    Check(!nested.has_value() && refusal.find("can depend on the result") != std::string::npos, "an inner loop before an LDS read of its outer loop continues: " + refusal);
+    Check(continues(stored({0x7d8a0501u, 0xbf87fffeu, 0xbeaa0381u}), refusal).has_value(), "a loop after a store that returns nothing does not continue: " + refusal);
     const auto lane = continues(stored({0x7e500501u, 0xbea90328u, 0xbeaa0381u}), refusal);
     Check(lane.has_value() && saves(*lane, scalar + 40u) && saves(*lane, scalar + 41u) && !saves(*lane, scalar + 42u) && lane->guarded.empty(), "the scalars a lane's value reaches are not the ones restored: " + refusal);
     const auto spills = continues(caller({0xe0701000u, 0x80010102u, 0xd7610003u, 0x00010004u}, {0xd7610003u, 0x00010416u}), refusal);
@@ -343,7 +387,8 @@ void CheckKeptMemory() {
     Check(!continues(caller({}, {0xbf8a0000u}), refusal).has_value() && refusal.find("s_barrier") != std::string::npos, "a caller with an s_barrier continues: " + refusal);
     auto calleeLds = callees;
     calleeLds[0].code.insert(calleeLds[0].code.begin(), ldsWrite.begin(), ldsWrite.end());
-    const auto program = RdnaInstructionDecoder{}.Decode(caller({}, {}));
+    const auto words = caller({}, {});
+    const auto program = RdnaInstructionDecoder{}.Decode(words);
     const auto calls = FindTableCalls(program, SwappcInfo{false, 0u, 14u, 64u});
     Check(!ContinueTableCall(program, calls[0], calleeLds, 4u, refusal).has_value() && refusal.find("accesses LDS") != std::string::npos, "a callee that accesses LDS continues: " + refusal);
     auto calleeScratch = callees;

@@ -29,13 +29,18 @@ constexpr std::uint32_t Vectors = 56;
 constexpr std::uint32_t UserData = 14;
 constexpr std::uint32_t TableEntries = 16;
 constexpr std::uint32_t TableOffset = 0x270;
+constexpr std::uint32_t TextureOffset = 0x280;
 constexpr std::uint32_t ScratchDwords = 16;
+constexpr std::uint32_t Regions = 9;
+constexpr std::uint32_t RegionDwords = MaxThreads * Groups;
+constexpr std::uint32_t ScalarStored = 64;
 constexpr std::uint64_t PartAddress = 0x740000u;
 
 alignas(256) std::array<std::uint32_t, MaxThreads * Groups> Input{};
-alignas(256) std::array<std::uint32_t, MaxThreads * Groups> Output{};
+alignas(256) std::array<std::uint32_t, RegionDwords * Regions> Output{};
+alignas(4096) std::array<std::uint32_t, MaxThreads * 8> Texels{};
 alignas(256) std::array<std::uint32_t, TableEntries * 4> Table{};
-alignas(256) std::array<std::uint32_t, TableOffset / 4 + 4> Block{};
+alignas(256) std::array<std::uint32_t, TextureOffset / 4 + 8> Block{};
 alignas(256) std::array<std::uint32_t, 4> Arguments{Groups, 1, 1, 0};
 
 const std::vector<ShaderRecompiler::TableCallee>& Callees() {
@@ -79,6 +84,72 @@ std::vector<std::uint32_t> Caller(std::uint32_t wave) {
     return code;
 }
 
+std::array<std::uint32_t, 2> Buffer(std::uint32_t opcode, std::uint32_t data, std::uint32_t resource, std::uint32_t offsetRegister) {
+    return {0xe0001000u | opcode << 18u, offsetRegister << 24u | resource << 16u | data << 8u | 2u};
+}
+
+std::vector<std::uint32_t> OnceCaller(std::uint32_t wave) {
+    constexpr std::uint32_t Load = 0x0cu, Store = 0x1cu, AtomicAdd = 0x32u, Zero = 0x80u;
+    const auto waveShift = wave == 64u ? 6u : 5u;
+    const auto wide = wave == 64u ? 0x100u : 0u;
+    std::vector<std::uint32_t> code{0x8f15000eu | ((129u + waveShift) << 8u), 0x4a060015u, 0x34040682u};
+    const auto add = [&](auto words) { code.insert(code.end(), words.begin(), words.end()); };
+    const auto words = [&](std::initializer_list<std::uint32_t> list) { code.insert(code.end(), list); };
+    for (std::uint32_t region = 1; region < Regions; ++region) code.push_back(0xb0000000u | (23u + region) << 16u | region * RegionDwords * 4u);
+    add(Buffer(Load, 1u, 0u, Zero));
+    words({0xbf8c3f70u, 0xbeaa037eu + wide, 0xbe960380u, 0x36080083u, 0x2c0a0080u | waveShift, 0x4a080905u, 0x4a080881u, 0x34160082u, 0xbefc03c1u, 0x7e180280u, 0x7e1e0281u, 0x7e100300u, 0x7e12020eu, 0xf40c0c06u, 0xfa000000u | TextureOffset, 0xbf8cc07fu});
+    words({0x7e640281u});
+    auto returning = Buffer(AtomicAdd, 50u, 1u, 24u);
+    returning[0] |= 1u << 14u;
+    add(returning);
+    words({0xbf8c3f70u, 0x7e64cb00u});
+    add(Buffer(Store, 1u, 1u, 25u));
+    words({0xd8340000u, 0x0e00010bu, 0xdc704004u, 0x007d010cu, 0xf0200108u, 0x000c0108u});
+    words({0x7e420502u, 0x8022211cu, 0x8023211du, 0xbea40381u, 0xf5090902u, 34u << 25u, 0xbf8cc07fu, 0xbea50300u | (128u + ScalarStored), 0xf4600942u, 35u << 25u, 0xbea60381u});
+    const auto loop = static_cast<std::int32_t>(code.size());
+    add(Buffer(AtomicAdd, 15u, 1u, 25u));
+    words({0xd8000000u, 0x0e000f0bu, 0xdc304004u, 0x0d7d000cu, 0xbf8c0000u, 0x4a1a1f0du, 0xdc704004u, 0x007d0d0cu, 0xf0440108u, 0x000c0f08u, 0xf5080982u, 35u << 25u});
+    words({0x8f148416u, 0xf4080406u, 0xfa000270u, 0xbf8cc07fu, 0xf4280208u, 0x28000000u, 0xbf8cc07fu, 0xbe8e0308u, 0xbe8f0309u, 0xbe8e210eu, 0x80168116u, 0x7da20816u});
+    code.push_back(0xbf890000u | (static_cast<std::uint32_t>(loop - static_cast<std::int32_t>(code.size() + 1u)) & 0xffffu));
+    words({0xbefe032au + wide, 0xd8d80000u, 0x0e00000bu, 0xdc304004u, 0x0d7d000cu, 0xf0000108u, 0x000c2908u, 0xbf8c0000u, 0x4a020215u, 0x4a6c0024u});
+    add(Buffer(Store, 1u, 1u, Zero));
+    add(Buffer(Store, 14u, 1u, 26u));
+    add(Buffer(Store, 13u, 1u, 27u));
+    add(Buffer(Store, 41u, 1u, 30u));
+    add(Buffer(Store, 54u, 1u, 31u));
+    code.push_back(0xbf810000u);
+    return code;
+}
+
+std::uint32_t Initial(std::uint32_t region, std::uint32_t index) {
+    return region << 16u | index;
+}
+
+void CheckOnce(std::uint32_t wave, const std::string& name) {
+    static constexpr std::array<const char*, Regions> names{"a callee's result and a scalar computed from the call's own target registers", "the buffer atomic", "the buffer store", "the LDS write", "the scratch store", "the scalar atomic", "the scalar store", "the image store", "the results of the two atomics"};
+    const auto threads = wave * 2u;
+    const auto calls = [&](std::uint32_t index) { return (index % threads & 3u) + index % threads / wave + 1u; };
+    for (std::uint32_t region = 0; region < Regions; ++region) {
+        for (std::uint32_t index = 0; index < threads * Groups; ++index) {
+            const auto first = index - index % wave;
+            auto expected = Input[index] + calls(index);
+            if (region == 0u) {
+                expected = Input[index];
+                for (std::uint32_t round = 0; round < calls(index); ++round) expected = Served(expected, round);
+                expected += index / threads * threads;
+            } else if (region == 1u) expected = Initial(1u, index) + 1u;
+            else if (region == 5u) expected = Initial(5u, index) + (index == first ? 1u : 0u);
+            else if (region == 6u) expected = index == first ? ScalarStored + calls(first + 3u) : Initial(6u, index);
+            else if (region == 8u) expected = Initial(1u, index) + Initial(5u, first);
+            const auto value = Output[region * RegionDwords + index];
+            if (value == expected) continue;
+            char text[256];
+            std::snprintf(text, sizeof(text), "%s: %s before the loop: invocation %u holds 0x%08x, expected 0x%08x", name.c_str(), names[region], index, value, expected);
+            throw std::runtime_error(text);
+        }
+    }
+}
+
 std::uint32_t Expected(std::uint32_t index, std::uint32_t wave) {
     const auto threads = wave * 2u;
     const auto group = index / threads;
@@ -102,7 +173,13 @@ void Prepare(std::uint32_t threads) {
     for (std::uint32_t entry = 0; entry < TableEntries; ++entry) Table[entry * 4u] = static_cast<std::uint32_t>(Callees()[entry % 3u].target);
     const auto table = BufferDescriptor(Table.data(), static_cast<std::uint32_t>(sizeof(Table)));
     std::copy(table.begin(), table.end(), Block.begin() + TableOffset / 4u);
-    Output.fill(0xdeadbeefu);
+    const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(Texels.data()));
+    const std::array<std::uint32_t, 8> texture{static_cast<std::uint32_t>(address >> 8u), static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (20u << 20u) | (((MaxThreads - 1u) & 3u) << 30u), ((MaxThreads - 1u) >> 2u) | (7u << 14u), 0xfacu | (9u << 28u), 0u, 0u, 0u, 0u};
+    std::copy(texture.begin(), texture.end(), Block.begin() + TextureOffset / 4u);
+    Texels.fill(0xdeadbeefu);
+    for (std::uint32_t region = 0; region < Regions; ++region) {
+        for (std::uint32_t index = 0; index < RegionDwords; ++index) Output[region * RegionDwords + index] = Initial(region, index);
+    }
 }
 
 ShaderRecompiler::RecompileResult Compile(const ShaderRecompiler::SplitTableCallProgram& part, std::uint64_t address, std::uint32_t wave, const ShaderRecompiler::SpirvTarget& target) {
@@ -132,16 +209,16 @@ ShaderRecompiler::RecompileResult Compile(const ShaderRecompiler::SplitTableCall
     return ShaderRecompiler::Recompile(request);
 }
 
-void Run(AgcDriver::VulkanDevice& device, std::uint32_t wave, bool indirect) {
+void Run(AgcDriver::VulkanDevice& device, std::uint32_t wave, bool indirect, bool once) {
     const auto threads = wave * 2u;
-    const auto name = "wave" + std::to_string(wave) + (indirect ? " indirect" : " direct");
+    const auto name = "wave" + std::to_string(wave) + (indirect ? " indirect" : " direct") + (once ? " once" : "");
     Prepare(threads);
-    const auto code = Caller(wave);
+    const auto code = once ? OnceCaller(wave) : Caller(wave);
     const auto program = ShaderRecompiler::RdnaInstructionDecoder{}.Decode(code);
     const auto calls = ShaderRecompiler::FindTableCalls(program, ShaderRecompiler::SwappcInfo{false, 0u, UserData, wave});
     Require(calls.size() == 1u, name + ": the caller holds " + std::to_string(calls.size()) + " table calls");
     std::string refusal;
-    const auto continuation = ShaderRecompiler::ContinueTableCall(program, calls[0], Callees(), Vectors, refusal);
+    const auto continuation = ShaderRecompiler::ContinueTableCall(program, calls[0], Callees(), Vectors, refusal, wave);
     Require(continuation.has_value(), name + ": the table call does not continue: " + refusal);
     const auto programs = ShaderRecompiler::BuildTableCallContinuation(program, calls[0], Callees(), *continuation);
     std::vector<const ShaderRecompiler::SplitTableCallProgram*> parts{&programs.entry};
@@ -187,6 +264,10 @@ void Run(AgcDriver::VulkanDevice& device, std::uint32_t wave, bool indirect) {
     }
     device.WaitIdle();
     Require(mostRounds > 2u, name + ": the groups took " + std::to_string(mostRounds) + " rounds");
+    if (once) {
+        CheckOnce(wave, name);
+        return;
+    }
     for (std::uint32_t index = 0; index < threads * Groups; ++index) {
         const auto expected = Expected(index, wave);
         if (Output[index] == expected) continue;
@@ -203,7 +284,9 @@ int main() {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         for (const std::uint32_t wave : {32u, 64u}) {
-            for (const bool indirect : {false, true}) Run(*device, wave, indirect);
+            for (const bool indirect : {false, true}) {
+                for (const bool once : {false, true}) Run(*device, wave, indirect, once);
+            }
         }
         std::puts("split table call memory test passed");
         return 0;

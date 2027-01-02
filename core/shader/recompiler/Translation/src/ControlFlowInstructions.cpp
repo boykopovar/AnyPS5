@@ -587,6 +587,9 @@ void TranslationContext::TranslateSplitState(const SplitStateAbi::Plan& plan, co
         ir.SetScalarReg(static_cast<ScalarReg>(plan.targetRegister), load(target));
         ir.SetScalarReg(static_cast<ScalarReg>(plan.targetRegister + 1u), load(target + 1u));
         return;
+    case Action::TestTarget:
+        ir.SetScc(ir.INotEqual(ir.BitwiseOr(load(target), load(target + 1u)), ir.Constant(0u)));
+        return;
     case Action::LoadState: {
         const auto set = [&](std::uint32_t slot, std::uint32_t mask) -> IrValue& { return ir.INotEqual(ir.BitwiseAnd(load(slot), ir.Constant(mask)), ir.Constant(0u)); };
         auto slot = base;

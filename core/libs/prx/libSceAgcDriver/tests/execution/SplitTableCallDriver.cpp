@@ -700,6 +700,8 @@ int main(int argc, char** argv) {
             }
         }
         if (mode == Mode::StoreBefore) {
+            const auto slices = AgcDriver::DriverDetail::SplitTableCallSlicesRun();
+            Require((slices > 1u) == (std::getenv("APS5_SPLIT_STATE_BYTES") != nullptr), "split table call driver: the dispatch ran in " + std::to_string(slices) + " slices");
             const auto* counters = output + Lanes * Groups;
             AgcDriver::GuestMemory::Read(Address(counters), std::as_writable_bytes(std::span(output + Lanes * Groups, Lanes * Groups)));
             for (std::uint32_t index = 0; index < Lanes * Groups; ++index) Require(counters[index] == 0x101u + index, "split table call driver: the store before the loop of invocation " + std::to_string(index) + " left " + std::to_string(counters[index]) + ", expected " + std::to_string(0x101u + index));

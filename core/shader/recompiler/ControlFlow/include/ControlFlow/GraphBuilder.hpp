@@ -4,6 +4,7 @@
 #include "ControlFlow/ControlFlowGraph.hpp"
 #include "RdnaDecoder/RdnaProgram.hpp"
 #include "SplitStateAbi.hpp"
+#include <bitset>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -111,6 +112,15 @@ struct TableCallContinuation {
     bool keepsMemory = false;
 };
 
+struct InstructionEffects {
+    std::bitset<256> vectors;
+    std::bitset<128> scalars;
+    std::bitset<128> overwritten;
+    bool runsOnce = false;
+    bool losesResult = false;
+};
+
+[[nodiscard]] InstructionEffects EffectsAcrossRounds(const RdnaInstruction& instruction, std::uint32_t waveSize);
 [[nodiscard]] std::optional<TableCallContinuation> ContinueTableCall(const RdnaProgram& program, const TableCall& call, std::span<const TableCallee> callees, std::uint32_t vectorCount, std::string& refusal, std::uint32_t waveSize = 0u);
 [[nodiscard]] SplitTableCallPrograms BuildTableCallContinuation(const RdnaProgram& program, const TableCall& call, std::span<const TableCallee> callees, const TableCallContinuation& continuation);
 

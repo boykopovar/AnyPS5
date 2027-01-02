@@ -19,7 +19,7 @@ inline constexpr std::uint32_t GroupListOffsetDword = 6u;
 inline constexpr std::uint32_t RoundDword = 7u;
 inline constexpr std::uint32_t HeaderDwords = 8u;
 
-enum class Action : std::uint32_t { ClearTarget, SaveTarget, Save, Load, SaveSelected, SaveState, LoadTarget, LoadState, StoreTarget, SavePick, LoadPick, SaveMarker, Repeat, KeepMemory };
+enum class Action : std::uint32_t { ClearTarget, SaveTarget, Save, Load, SaveSelected, SaveState, LoadTarget, LoadState, StoreTarget, SavePick, LoadPick, SaveMarker, Repeat, KeepMemory, TestTarget };
 enum class Area : std::uint32_t { Exit };
 
 inline constexpr std::uint32_t VectorRegisters = 256u;
@@ -146,7 +146,7 @@ struct DecodedPlan {
         decoded.lanes.push_back({words[word], words[word + 1u]});
     }
     for (std::size_t word = pointsAt; word < words.size(); word += PointWords) {
-        if (words[word + 1u] > 1u || words[word + 2u] > static_cast<std::uint32_t>(Action::KeepMemory) || words[word + 3u] > static_cast<std::uint32_t>(Area::Exit)) throw std::invalid_argument("split state plan holds an unknown point");
+        if (words[word + 1u] > 1u || words[word + 2u] > static_cast<std::uint32_t>(Action::TestTarget) || words[word + 3u] > static_cast<std::uint32_t>(Area::Exit)) throw std::invalid_argument("split state plan holds an unknown point");
         decoded.points.push_back({words[word], words[word + 1u] != 0u, static_cast<Action>(words[word + 2u]), static_cast<Area>(words[word + 3u])});
     }
     if (words[4] >= VectorRegisters) throw std::invalid_argument("split state plan picks register " + std::to_string(words[4]));

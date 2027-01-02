@@ -1697,6 +1697,16 @@ std::uint64_t SplitTableCallPartsPrepared() {
     return splitTableCallPartsPrepared.load(std::memory_order_relaxed);
 }
 
+static std::atomic<std::uint64_t> splitTableCallSlicesRun{0};
+
+std::uint64_t SplitTableCallSlicesRun() {
+    return splitTableCallSlicesRun.load(std::memory_order_relaxed);
+}
+
+void NoteSplitTableCallSlice() {
+    splitTableCallSlicesRun.fetch_add(1, std::memory_order_relaxed);
+}
+
 std::uint32_t SplitTableCallTargetSlot(const SplitTableCallParts& parts) {
     return ShaderRecompiler::SplitStateAbi::TargetSlot(parts.vectorCount);
 }
