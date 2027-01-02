@@ -8,6 +8,10 @@
 void DialogInput::HandleEvent(const SDL_Event& event, unsigned windowId) {
     ModalDialogInputKind kind;
     switch (event.type) {
+        case SDL_WINDOWEVENT:
+            if (event.window.windowID != windowId || event.window.event != SDL_WINDOWEVENT_FOCUS_LOST) return;
+            ImePublishPreedit_nid_postfix("", 0, 0, 0);
+            return;
         case SDL_TEXTEDITING:
         case SDL_TEXTEDITING_EXT:
         case SDL_TEXTINPUT:

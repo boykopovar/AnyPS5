@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <sstream>
 #include <stdexcept>
+#include <string>
 #undef main
 
 namespace {
@@ -51,6 +52,34 @@ SDL_Event Button(std::uint8_t button, unsigned window = Window) {
     event.button.windowID = window;
     event.button.button = button;
     return event;
+}
+
+void CheckPreeditFocus(DialogInput& input) {
+    static std::u16string preedit;
+    ImeSetHostPreeditSink_nid_no_patch([](const char16_t* text, std::size_t size, std::int32_t, std::int32_t) {
+        preedit.assign(text, size);
+    });
+    SDL_Event edit{};
+    edit.type = SDL_TEXTEDITING;
+    edit.edit.windowID = Window;
+    edit.edit.text[0] = 'k';
+    edit.edit.text[1] = 'a';
+    input.HandleEvent(edit, Window);
+    Require(preedit == u"ka", "the IME did not receive the preedit");
+
+    SDL_Event focus{};
+    focus.type = SDL_WINDOWEVENT;
+    focus.window.windowID = Window + 1;
+    focus.window.event = SDL_WINDOWEVENT_FOCUS_LOST;
+    input.HandleEvent(focus, Window);
+    focus.window.windowID = Window;
+    focus.window.event = SDL_WINDOWEVENT_FOCUS_GAINED;
+    input.HandleEvent(focus, Window);
+    Require(preedit == u"ka", "another window losing focus or this window gaining focus cleared the preedit");
+    focus.window.event = SDL_WINDOWEVENT_FOCUS_LOST;
+    input.HandleEvent(focus, Window);
+    Require(preedit.empty(), "the preedit survived focus loss");
+    ImeSetHostPreeditSink_nid_no_patch(nullptr);
 }
 
 std::size_t Focus() {
@@ -122,6 +151,7 @@ int main() {
     TestToggleBorderlessPadChord();
 
     DialogInput input;
+    CheckPreeditFocus(input);
     ModalDialogSetPresenter_nid_postfix(true);
 
     input.HandleEvent(Key(SDL_SCANCODE_RETURN), Window);
