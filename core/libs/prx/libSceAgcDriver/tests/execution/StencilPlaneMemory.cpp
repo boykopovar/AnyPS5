@@ -99,6 +99,85 @@ bool SampleStencil(AgcDriver::VulkanDevice& device, std::uint64_t stencilBase, s
     return AgcDriver::Graphics::DepthSurfaceTexture(device.graphicsContext(), words, resource, {}) != nullptr;
 }
 
+void CheckUndrawnStencilKept(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, std::uint32_t swizzle) {
+    constexpr std::uint8_t Guest = 0x77u;
+    auto* blocks = static_cast<std::byte*>(AllocateBlocks(2u * DepthBytes + StencilBytes));
+    auto* stencil = reinterpret_cast<std::uint8_t*>(blocks + 2u * DepthBytes);
+    Fill(stencil, Guest);
+    const auto stencilBase = reinterpret_cast<std::uintptr_t>(stencil);
+    const DrawOptions tests{.depthTest = false, .stencilTest = true, .stencil = Stencil(VK_COMPARE_OP_ALWAYS, VK_STENCIL_OP_KEEP, 0u)};
+    struct Bind { std::size_t depth; VkExtent2D extent; VkFormat format; };
+    constexpr Bind First{0, PlaneExtent, VK_FORMAT_D32_SFLOAT_S8_UINT};
+    for (const auto& [depth, extent, format] : {First, Bind{DepthBytes, PlaneExtent, VK_FORMAT_D32_SFLOAT_S8_UINT}, Bind{DepthBytes, {PlaneWidth, PlaneHeight / 2u}, VK_FORMAT_D32_SFLOAT_S8_UINT}, Bind{DepthBytes, PlaneExtent, VK_FORMAT_D16_UNORM_S8_UINT}, First}) {
+        const Surface surface{reinterpret_cast<std::uintptr_t>(blocks + depth), stencilBase, 0, false, format, 0, 0, swizzle};
+        const auto texels = static_cast<std::size_t>(extent.width) * extent.height;
+        Require(Draw(device, shaders, surface, tests, extent, std::span(Colors).first(texels * 4u)) == texels, "the draw that only tests stencil did not cover the plane");
+        const bool stored = !AgcDriver::Graphics::FlushDepthPlanes(stencilBase, StencilBytes).empty();
+        device.WaitIdle();
+        Require(Holding(stencil, Guest) == StencilBytes, "a surface whose stencil was never drawn overwrote " + std::to_string(StencilBytes - Holding(stencil, Guest)) + " stencil bytes of the guest");
+        Require(!stored, "a stencil plane that was never drawn was stored");
+    }
+}
+
+void CheckClearOfNewStencil(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, std::uint32_t swizzle) {
+    constexpr std::uint8_t Cleared = 0x44u;
+    auto* blocks = static_cast<std::byte*>(AllocateBlocks(DepthBytes + StencilBytes + Block));
+    auto* stencil = reinterpret_cast<std::uint8_t*>(blocks + DepthBytes);
+    Fill(stencil, 0x77u);
+    const auto stencilBase = reinterpret_cast<std::uintptr_t>(stencil);
+    const Surface surface{reinterpret_cast<std::uintptr_t>(blocks), stencilBase, stencilBase + StencilBytes, true, VK_FORMAT_D32_SFLOAT_S8_UINT, 0, Cleared, swizzle};
+    AgcDriver::Graphics::NoteDepthMetadataFill(surface.htile, AgcDriver::Graphics::HtileMetadataBytes(PlaneExtent), 0u);
+    Require(Draw(device, shaders, surface, {.depthTest = false, .stencilTest = true, .stencil = Stencil(VK_COMPARE_OP_EQUAL, VK_STENCIL_OP_KEEP, Cleared)}, PlaneExtent, Colors) == PlaneTexels, "a new surface over a cleared HTILE does not start at the stencil clear value");
+    Require(!AgcDriver::Graphics::FlushDepthPlanes(stencilBase, StencilBytes).empty(), "the stencil clear of a new surface was not stored");
+    device.WaitIdle();
+    Require(Holding(stencil, Cleared) == StencilBytes, "the stencil clear of a new surface did not reach guest memory");
+}
+
+void CheckCpuWriteAfterReadOnlyBind(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, std::uint32_t swizzle, bool leavesWatch) {
+    auto* blocks = static_cast<std::byte*>(AllocateBlocks(DepthBytes + StencilBytes));
+    auto* stencil = reinterpret_cast<std::uint8_t*>(blocks + DepthBytes);
+    Fill(stencil, 0x77u);
+    const auto stencilBase = reinterpret_cast<std::uintptr_t>(stencil);
+    const Surface surface{reinterpret_cast<std::uintptr_t>(blocks), stencilBase, 0, false, VK_FORMAT_D32_SFLOAT_S8_UINT, 0, 0, swizzle};
+    const auto covered = [&](VkCompareOp compare, std::uint32_t reference) { return Draw(device, shaders, surface, {.depthTest = false, .stencilTest = true, .stencil = Stencil(compare, VK_STENCIL_OP_KEEP, reference)}, PlaneExtent, Colors); };
+    if (!leavesWatch) AgcDriver::GuestMemory::Unwatch(stencilBase, StencilBytes);
+    Require(covered(VK_COMPARE_OP_ALWAYS, 0u) == PlaneTexels, "the read-only bind of a new stencil plane did not cover it");
+    if (leavesWatch) AgcDriver::GuestMemory::Unwatch(stencilBase, StencilBytes);
+    Require(!AgcDriver::GuestMemory::Watched(stencilBase, StencilBytes), "the stencil plane stayed write-watched");
+    Fill(stencil, 0x33u);
+    const auto passed = covered(VK_COMPARE_OP_EQUAL, 0x33u);
+    Require(passed == PlaneTexels, std::to_string(passed) + " texels see a guest write after a read-only bind of a stencil plane that " + (leavesWatch ? "left the write watch" : "was never watched"));
+}
+
+enum class WatchOfCompressed { Never, LeftBetween, LeftAfterWrite };
+
+void CheckCompressedStencilNotReadRaw(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, std::uint32_t swizzle, WatchOfCompressed watch) {
+    constexpr std::uint8_t Clear = 0x44u;
+    constexpr std::uint8_t Written = 0x55u;
+    constexpr std::uint32_t Compressed = 0xfffffdffu;
+    const auto htileBytes = AgcDriver::Graphics::HtileMetadataBytes(PlaneExtent);
+    Require(htileBytes <= Block, "the metadata does not fit its allocation");
+    auto* blocks = static_cast<std::byte*>(AllocateBlocks(DepthBytes + StencilBytes + Block));
+    auto* stencil = reinterpret_cast<std::uint8_t*>(blocks + DepthBytes);
+    auto* htile = reinterpret_cast<std::uint32_t*>(blocks + DepthBytes + StencilBytes);
+    std::fill(htile, htile + htileBytes / sizeof(*htile), Compressed);
+    Fill(stencil, 0x77u);
+    const auto stencilBase = reinterpret_cast<std::uintptr_t>(stencil);
+    const Surface surface{reinterpret_cast<std::uintptr_t>(blocks), stencilBase, reinterpret_cast<std::uintptr_t>(htile), true, VK_FORMAT_D32_SFLOAT_S8_UINT, 0, Clear, swizzle};
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    if (watch == WatchOfCompressed::Never) AgcDriver::GuestMemory::Unwatch(stencilBase, StencilBytes);
+    else if (!AgcDriver::GuestMemory::Watched(stencilBase, StencilBytes)) return;
+    const auto passing = [&](std::uint8_t value) { return Draw(device, shaders, surface, {.depthTest = false, .stencilTest = true, .stencil = Stencil(VK_COMPARE_OP_EQUAL, VK_STENCIL_OP_KEEP, value)}, PlaneExtent, Colors); };
+    const std::string plane = watch == WatchOfCompressed::Never ? "a compressed stencil plane that was never watched" : "a compressed stencil plane that leaves the write watch";
+    const auto first = passing(Clear);
+    Require(first == PlaneTexels, "the first bind of " + plane + " keeps " + std::to_string(first) + " texels at its clear value");
+    if (watch == WatchOfCompressed::LeftAfterWrite) Fill(stencil, Written);
+    if (watch != WatchOfCompressed::Never) AgcDriver::GuestMemory::Unwatch(stencilBase, StencilBytes);
+    const bool written = watch == WatchOfCompressed::LeftAfterWrite;
+    const auto second = passing(written ? Written : Clear);
+    Require(second == PlaneTexels, "the second bind of " + plane + (written ? " after a guest write sees " : " unwritten keeps ") + std::to_string(second) + " texels at " + (written ? "the written value" : "its clear value"));
+}
+
 enum class HtileWords { NotedFill, NamedByTexture, ReusedMemory };
 
 void CheckConsumedStencilClear(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, std::uint32_t swizzle, bool sampled, HtileWords words) {
@@ -801,11 +880,16 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string(argv[1]) == "--rewatch-only") {
             for (int mode = 0; mode != 3; ++mode) CheckRewatchAfterStencilWrite(*device, shaders, swizzle, mode);
             CheckStencilStoreLockOrder(*device, shaders, swizzle);
+            for (const bool leavesWatch : {false, true}) CheckCpuWriteAfterReadOnlyBind(*device, shaders, swizzle, leavesWatch);
             CheckSampledClearBesideDepthOnlyHtile(*device, shaders, swizzle);
             CheckSampledStencilClearBesideDepthOnlyBind(*device, shaders, swizzle);
             return 0;
         }
 
+        CheckUndrawnStencilKept(*device, shaders, swizzle);
+        CheckClearOfNewStencil(*device, shaders, swizzle);
+        for (const bool leavesWatch : {false, true}) CheckCpuWriteAfterReadOnlyBind(*device, shaders, swizzle, leavesWatch);
+        for (const auto watch : {WatchOfCompressed::Never, WatchOfCompressed::LeftBetween, WatchOfCompressed::LeftAfterWrite}) CheckCompressedStencilNotReadRaw(*device, shaders, swizzle, watch);
         CheckConsumedStencilClear(*device, shaders, swizzle, true, HtileWords::NotedFill);
         CheckConsumedStencilClear(*device, shaders, swizzle, false, HtileWords::NotedFill);
         CheckConsumedStencilClear(*device, shaders, swizzle, true, HtileWords::NamedByTexture);
