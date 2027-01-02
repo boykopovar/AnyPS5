@@ -1,4 +1,5 @@
 #include "prx/libSceIcu/UnicodeStringSearch.hpp"
+#include "prx/libSceIcu/include/LegacyExports.hpp"
 #include "prx/libSceIcu/tests/RecoveredSignatureChecks.hpp"
 #include "tests/GuardedBuffer.hpp"
 #include "unicode/unistr.h"
@@ -110,6 +111,20 @@ void SpecialStrings() {
         Require(LastTextIn(Guest(*self), Guest(text), 0, 3) == -1);
     }
     open.releaseBuffer(0);
+    constexpr auto pin = _ZNK6icu_6813UnicodeString8pinIndexERi_nid_postfix;
+    constexpr auto extract = _ZNK6icu_6813UnicodeString9doExtractEiiPDsi_nid_postfix;
+    const icu::UnicodeString source(u"a\0bc", 4);
+    for (auto index : {Minimum, -1, 0, 2, 4, Maximum}) {
+        const auto expected = index < 0 ? 0 : index > 4 ? 4 : index;
+        pin(Guest(source), &index);
+        Require(index == expected);
+    }
+    char16_t output[] = u"!!!!!";
+    extract(Guest(source), 1, Maximum, output, 1);
+    Require(std::u16string(output, 5) == std::u16string(u"!\0bc!", 5));
+    extract(Guest(source), Maximum, 1, nullptr, 0);
+    extract(Guest(source), -1, 1, output + 1, -1);
+    Require(output[0] == u'a');
     Require(LastUnits(Guest(text), nullptr, 1, 0) == -1);
     Require(LastUnits(Guest(text), nullptr, -1, 0) == -1);
 }

@@ -195,7 +195,7 @@ int APS5_VABI _ZN6icu_6813ResourceValueD1Ev_nid_postfix();
 std::int32_t APS5_VABI _ZNK6icu_6823UCharsDictionaryMatcher7getTypeEv_nid_postfix(const void* matcher);
 std::int32_t APS5_VABI _ZNK6icu_6813UnicodeString7indexOfEPKDsiiii_nid_postfix(const void* self, const char16_t* pattern, std::int32_t offset, std::int32_t count, std::int32_t start, std::int32_t length);
 int APS5_VABI sceIcuLegacyUnknown_6Y1aFRqHq7I_nid_no_patch();
-int APS5_VABI _ZNK6icu_6813UnicodeString8pinIndexERi_nid_postfix();
+void APS5_VABI _ZNK6icu_6813UnicodeString8pinIndexERi_nid_postfix(const void* self, std::int32_t* index);
 int APS5_VABI _ZN6icu_6814ResourceBundleC1EPKcRKNS_6LocaleER10UErrorCode_nid_postfix();
 int APS5_VABI _ZNK6icu_686Locale17getDisplayVariantERKS0_RNS_13UnicodeStringE_nid_postfix();
 int APS5_VABI _ZNK6icu_6813SimpleFactory6createERKNS_13ICUServiceKeyEPKNS_10ICUServiceER10UErrorCode_nid_postfix();
@@ -564,7 +564,8 @@ int APS5_VABI _ZN6icu_6812PatternProps20isSyntaxOrWhiteSpaceEi_nid_postfix();
 char16_t APS5_VABI _ZNK6icu_6813UnicodeString9getCharAtEi_nid_postfix(const void* self, std::int32_t offset);
 int APS5_VABI _ZN6icu_6813UnicodeStringC1ERKS0_i_nid_postfix();
 int APS5_VABI sceIcuLegacyUnknown_OYIsVY8rPo0_nid_no_patch();
-int APS5_VABI _ZNK6icu_6813UnicodeString9doExtractEiiPDsi_nid_postfix();
+void APS5_VABI _ZNK6icu_6813UnicodeString9doExtractEiiPDsi_nid_postfix(const void* self, std::int32_t start, std::int32_t length,
+    char16_t* destination, std::int32_t offset);
 int APS5_VABI _ZN6icu_6811ICU_Utility12appendToRuleERNS_13UnicodeStringERKS1_aaS2__nid_postfix();
 int APS5_VABI uprv_pathIsAbsolute_nid_postfix();
 int APS5_VABI sceIcuLegacyUnknown_Og5tvEt3WEA_nid_no_patch();

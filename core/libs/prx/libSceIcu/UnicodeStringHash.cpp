@@ -10,6 +10,7 @@
 #include "prx/libSceIcu/GuestUnicodeString.hpp"
 #include "prx/libSceIcu/include/LegacyExports.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libSceIcu/Utf16Search.hpp"
 #include "unicode/uchar.h"
 #include "unicode/utf16.h"
 #include <algorithm>
@@ -224,6 +225,18 @@ std::int32_t APS5_VABI _ZNK6icu_6813UnicodeString14getChar32LimitEi_nid_postfix(
     return offset + text.Interior(offset);
 }
 
+void APS5_VABI _ZNK6icu_6813UnicodeString9doExtractEiiPDsi_nid_postfix(const void* self, std::int32_t start, std::int32_t length,
+    char16_t* destination, std::int32_t offset) {
+    const auto text = ReadGuest(self, __func__);
+    start = std::clamp(start, 0, text.length());
+    length = std::clamp(length, 0, text.length() - start);
+    if (length == 0) return;
+    const auto address = reinterpret_cast<std::uintptr_t>(destination);
+    const auto delta = static_cast<std::int64_t>(offset) * 2;
+    if (!destination || (delta < 0 ? address < static_cast<std::uintptr_t>(-delta) : address > UINTPTR_MAX - delta)) APS5_INVALID_ARG_EX;
+    Icu::StoreGuestUnits(reinterpret_cast<char16_t*>(address + delta), text.getBuffer() + start, length, __func__);
+}
+
 std::int32_t APS5_VABI _ZNK6icu_6813UnicodeString11moveIndex32Eii_nid_postfix(const void* self, std::int32_t offset, std::int32_t delta) {
     return GuestText(self).Move(offset, delta);
 }
@@ -234,6 +247,13 @@ std::int32_t APS5_VABI _ZNK6icu_6813UnicodeString11countChar32Eii_nid_postfix(co
 
 std::int8_t APS5_VABI _ZNK6icu_6813UnicodeString17hasMoreChar32ThanEiii_nid_postfix(const void* self, std::int32_t start, std::int32_t size, std::int32_t number) {
     return GuestText(self).Count(start, size, number) > number;
+}
+
+void APS5_VABI _ZNK6icu_6813UnicodeString8pinIndexERi_nid_postfix(const void* self, std::int32_t* index) {
+    std::int32_t original = 0;
+    if (!CopyIn(&original, index, sizeof(original))) APS5_INVALID_ARG_EX;
+    const auto pinned = std::clamp(original, 0, GuestText(self).Length());
+    if (original != pinned && !GuestCopyOut_nid_no_patch(index, &pinned, sizeof(pinned))) APS5_INVALID_ARG_EX;
 }
 
 void APS5_VABI _ZNK6icu_6813UnicodeString10pinIndicesERiS1__nid_postfix(const void* self, std::int32_t* start, std::int32_t* size) {
