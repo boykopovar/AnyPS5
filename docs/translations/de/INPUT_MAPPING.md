@@ -314,6 +314,8 @@ Lädst du denselben Tab mit ungespeicherten Änderungen neu, bietet der Web-Konf
 
 Bearbeite unter Eingabeeinstellungen Werte wie `MouseSensitivity` oder `ToggleActions`. Lass eine Einstellung leer, um ihren Wert zu übernehmen. Der Konfigurator prüft Einstellungen und Controller-Zuordnungen und übernimmt sie in Vorschau, Zwischenablage und heruntergeladene Datei. Ungültige oder doppelte Einträge werden mit ihrer Zeilennummer gemeldet.
 
+Numerische Felder akzeptieren die Ziffern der gewählten Oberflächensprache, und Felder mit Dezimalwerten akzeptieren auch deren Dezimaltrennzeichen. Gib zum Beispiel bei gewähltem Französisch `1,5` für `MouseSensitivity` ein; der Mapper exportiert `MouseSensitivity = 1.5`. Verwende in einer INI-Datei die Ziffern `0` bis `9` und einen Dezimalpunkt; ein Dezimalkomma ist ein Fehler.
+
 Im Stammordner des Repositorys, mit Node.js 22 oder neuer:
 
 ```sh
