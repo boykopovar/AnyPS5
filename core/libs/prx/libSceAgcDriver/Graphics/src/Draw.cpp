@@ -4141,6 +4141,11 @@ bool WriteOnlyPasses() {
     return enabled;
 }
 
+bool AtomicPasses() {
+    static const bool enabled = std::getenv("APS5_NO_ATOMIC_PASSES") == nullptr;
+    return enabled;
+}
+
 bool ParallelAtlasEnabled() {
     static const bool enabled = [] {
         const char* text = std::getenv("APS5_PARALLEL_ATLAS");
@@ -4216,7 +4221,7 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
     auto& passReads = ShaderRecompiler::ThreadOwned(passReadsSlot);
     passReads.clear();
     if (!addressBased) resources.DeviceReads(passReads);
-    const auto deviceReads = passReads.size();
+    auto deviceReads = passReads.size();
     passReads.insert(passReads.end(), recordViews.begin(), recordViews.end());
     passReads.insert(passReads.end(), inputs.inPlaceReads.begin(), inputs.inPlaceReads.end());
     for (const auto& entry : record.moved) {
@@ -4260,7 +4265,9 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
         for (const auto& [begin, end] : writeOnly) wholeWriteOnly.emplace_back(begin & ~std::uint64_t{3}, (end + 3) & ~std::uint64_t{3});
         const auto listed = [](const auto& ranges, const auto& range) { return std::find(ranges.begin(), ranges.end(), range) != ranges.end(); };
         const auto ownReads = passReads.begin() + static_cast<std::ptrdiff_t>(deviceReads);
-        passReads.erase(std::remove_if(passReads.begin(), ownReads, [&](const auto& range) { return listed(wholeWriteOnly, range); }), ownReads);
+        const auto kept = std::remove_if(passReads.begin(), ownReads, [&](const auto& range) { return listed(wholeWriteOnly, range); });
+        deviceReads -= static_cast<std::size_t>(ownReads - kept);
+        passReads.erase(kept, ownReads);
         auto& hazardWrites = ShaderRecompiler::ThreadOwned(hazardWritesSlot);
         hazardWrites.clear();
         for (const auto& range : resources.GpuWrites()) {
@@ -4278,6 +4285,35 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
         wholeDwordWrites.insert(wholeDwordWrites.end(), passWrites.begin(), passWrites.end());
         passWrites = wholeDwordWrites;
     }
+    GuestRangeList passAtomics{};
+    thread_local std::vector<std::pair<std::uint64_t, std::uint64_t>>* plainWritesSlot = nullptr;
+    thread_local std::vector<std::pair<std::uint64_t, std::uint64_t>>* atomicOnlySlot = nullptr;
+    auto& atomicOnly = ShaderRecompiler::ThreadOwned(atomicOnlySlot);
+    atomicOnly.clear();
+    if (!unknownMemory && AtomicPasses()) {
+        for (const auto& range : resources.AtomicOnlyRanges()) {
+            if (resources.WrittenInPlace(range.first, static_cast<std::size_t>(range.second - range.first))) atomicOnly.push_back(range);
+        }
+    }
+    if (!atomicOnly.empty()) {
+        const auto listed = [&](const std::pair<std::uint64_t, std::uint64_t>& range, bool aligned) {
+            return std::any_of(atomicOnly.begin(), atomicOnly.end(), [&](const auto& only) {
+                if (!aligned) return only == range;
+                const auto begin = only.first & ~std::uint64_t{3};
+                const auto end = begin == only.first ? only.second : (only.second + 3) & ~std::uint64_t{3};
+                return range.first == begin && range.second == end;
+            });
+        };
+        const auto ownReads = passReads.begin() + static_cast<std::ptrdiff_t>(deviceReads);
+        passReads.erase(std::remove_if(passReads.begin(), ownReads, [&](const auto& range) { return listed(range, true); }), ownReads);
+        auto& plainWrites = ShaderRecompiler::ThreadOwned(plainWritesSlot);
+        plainWrites.clear();
+        for (const auto& range : passWrites) {
+            if (!listed(range, false)) plainWrites.push_back(range);
+        }
+        passWrites = plainWrites;
+        passAtomics = atomicOnly;
+    }
     resources.RequireGuestBuffers();
     if (UsesMeshWindow(shaders)) PrepareMeshWindow(context);
     const bool parallelThis = ParallelAtlasEnabled() && !DrawFaultTokens() && trace == nullptr && state.depth.has_value() && !state.hasColorTarget && state.samples == 1u && !state.rasterizerDiscard && record.pipeline->DynamicRendering() && !record.pipeline->BindsColor() && !recorder->CountingSamples() && !gpuIndirect && !meshIndirect && !captured;
@@ -4291,7 +4327,7 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
     });
     heapNeedsBarrier = heapNeedsBarrier || heapTargets != passImages.end();
     passImages.erase(heapTargets, passImages.end());
-    const PassAccess passAccess{passReads, passWrites, passImages, passAttachments.Span(), unknownMemory, unknownWrites, passWriteOnly};
+    const PassAccess passAccess{passReads, passWrites, passImages, passAttachments.Span(), unknownMemory, unknownWrites, passWriteOnly, passAtomics};
     const bool fenced = state.depth.has_value() || !record.proxies.empty() || heapNeedsBarrier;
     const auto indirectArguments = gpuIndirect ? PlanIndirectArguments(recorder, *record.indirect) : IndirectArgumentsPlan{};
     const bool meshArgumentsGpu = meshIndirect && MeshArgumentsNeedGpuCommands(recorder, *record.indirect);

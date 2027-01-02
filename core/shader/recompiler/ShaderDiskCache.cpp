@@ -104,7 +104,7 @@ static_assert(sizeof(ShaderInvocation) == 272, "ShaderInvocation changed: update
 #if defined(__cpp_lib_atomic_shared_ptr)
 static_assert(sizeof(RecompileResult) == 688, "RecompileResult changed: update EncodeResult and DecodeResult");
 #endif
-static_assert(sizeof(DescriptorBinding) == 1184, "DescriptorBinding changed: update the binding encoder");
+static_assert(sizeof(DescriptorBinding) == 1240, "DescriptorBinding changed: update the binding encoder");
 static_assert(sizeof(VertexAttribute) == 32, "VertexAttribute changed: update the attribute encoder");
 static_assert(sizeof(VertexInput) == 16, "VertexInput changed: update the vertex input encoder");
 static_assert(sizeof(FragmentParameter) == 16, "FragmentParameter changed: update the parameter encoder");
@@ -156,7 +156,7 @@ constexpr std::size_t fieldCount() {
 }
 
 static_assert(fieldCount<ShaderInfo>() == 24, "ShaderInfo changed: update the info encoder");
-static_assert(fieldCount<BufferResource>() == 18, "BufferResource changed: update the info encoder");
+static_assert(fieldCount<BufferResource>() == 19, "BufferResource changed: update the info encoder");
 static_assert(fieldCount<ImageResource>() == 58, "ImageResource changed: update the info encoder");
 static_assert(fieldCount<SamplerResource>() == 9, "SamplerResource changed: update the info encoder");
 static_assert(fieldCount<SampledResourcePair>() == 5, "SampledResourcePair changed: update the info encoder");
@@ -797,6 +797,7 @@ void encodeBinding(Writer& writer, const DescriptorBinding& binding) {
     writer.Flags(binding.samplerAnisotropyScaled);
     writer.Values(std::span<const std::uint64_t>(binding.imageSamplers));
     writer.Flags(binding.bufferRead);
+    writer.Flags(binding.bufferAtomicOnly);
     writer.Values(std::span<const std::uint32_t>(binding.bufferExtent));
     writer.Values(std::span<const std::uint32_t>(binding.bufferReadBound));
     writer.Values(std::span<const std::uint32_t>(binding.bufferReadExtent));
@@ -834,6 +835,7 @@ void decodeBinding(Reader& reader, DescriptorBinding& binding) {
     reader.Flags(binding.samplerAnisotropyScaled);
     reader.Values(binding.imageSamplers);
     reader.Flags(binding.bufferRead);
+    reader.Flags(binding.bufferAtomicOnly);
     reader.Values(binding.bufferExtent);
     reader.Values(binding.bufferReadBound);
     reader.Values(binding.bufferReadExtent);
@@ -1167,6 +1169,7 @@ void encodeShaderInfo(Writer& writer, const ShaderInfo& info) {
         out.Value(buffer.read);
         out.Value(buffer.written);
         out.Value(buffer.atomic);
+        out.Value(buffer.plain);
         out.Value(buffer.ignoresPrevious);
         out.Value(buffer.formatted);
         out.Value(buffer.descriptorFormatted);
@@ -1302,6 +1305,7 @@ void decodeShaderInfo(Reader& reader, ShaderInfo& info) {
         in.Value(buffer.read);
         in.Value(buffer.written);
         in.Value(buffer.atomic);
+        in.Value(buffer.plain);
         in.Value(buffer.ignoresPrevious);
         in.Value(buffer.formatted);
         in.Value(buffer.descriptorFormatted);

@@ -855,6 +855,7 @@ struct DescriptorBinding {
     ElementFlags imageUnnormalizedScaled;
     std::vector<std::uint64_t> imageSamplers;
     ElementFlags bufferRead;
+    ElementFlags bufferAtomicOnly;
     std::vector<std::uint32_t> bufferExtent;
     std::vector<std::uint32_t> bufferReadBound;
     std::vector<std::uint32_t> bufferReadExtent;
