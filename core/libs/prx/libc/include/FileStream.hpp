@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <cstddef>
 #include <type_traits>
+#include "prx/libc/include/DescriptorAccess.hpp"
 #ifdef _WIN32
 #include <io.h>
 #include <sys/stat.h>
@@ -53,6 +54,7 @@ extern "C" int _IO_switch_to_get_mode(std::FILE* stream);
 extern "C" void _IO_free_backup_area(std::FILE* stream);
 #endif
 extern "C" int DuplicateHostDescriptor_nid_no_patch(int descriptor);
+extern "C" bool TryLockNativeStream_nid_no_patch(std::FILE* stream);
 extern "C" void LibcRegisterClosedDescriptors_nid_no_patch(void* (*begin)(int descriptor), void (*end)(void* closing));
 extern "C" void* BeginClosingDescriptor_nid_no_patch(int descriptor);
 extern "C" void EndClosingDescriptor_nid_no_patch(void* closing);
@@ -61,9 +63,9 @@ class ClosingDescriptor {
 public:
     ClosingDescriptor([[maybe_unused]] std::FILE* stream, int descriptor)
 #ifdef _WIN32
-        : _stream(stream), _closing(BeginClosingDescriptor_nid_no_patch(descriptor)) {}
+        : _stream(stream), _access(descriptor, GuestDescriptorAccess::Mode::Change), _closing(BeginClosingDescriptor_nid_no_patch(descriptor)) {}
 #else
-        : _closing(BeginClosingDescriptor_nid_no_patch(descriptor)) {}
+        : _access(descriptor, GuestDescriptorAccess::Mode::Change), _closing(BeginClosingDescriptor_nid_no_patch(descriptor)) {}
 #endif
     ~ClosingDescriptor() { EndClosingDescriptor_nid_no_patch(_closing); }
     ClosingDescriptor(const ClosingDescriptor&) = delete;
@@ -79,17 +81,30 @@ private:
         std::FILE* stream;
     } _stream;
 #endif
+    GuestDescriptorAccess _access;
     void* _closing;
 };
 
 class NativeStreamLock {
 public:
-    explicit NativeStreamLock(std::FILE* stream) : _stream(stream) {
+    explicit NativeStreamLock(std::FILE* stream, bool closing = false) : _stream(stream) {
+        bool acquired = false;
+        if (closing && FileStreamCloseHookActive_nid_no_patch()) {
+            acquired = TryLockNativeStream_nid_no_patch(_stream);
 #ifdef _WIN32
-        ::_lock_file(_stream);
+            const int descriptor = ::_fileno(_stream);
 #else
-        ::flockfile(_stream);
+            const int descriptor = ::fileno(_stream);
 #endif
+            FileStreamCloseEventForTest_nid_no_patch(descriptor, acquired ? 3 : 2);
+        }
+        if (!acquired) {
+#ifdef _WIN32
+            ::_lock_file(_stream);
+#else
+            ::flockfile(_stream);
+#endif
+        }
     }
     ~NativeStreamLock() {
 #ifdef _WIN32
@@ -567,9 +582,10 @@ public:
             return true;
         }
 #ifdef _WIN32
-        ::_lock_file(previous);
-        ReleasePushbackBuffer(previous);
-        ::_unlock_file(previous);
+        {
+            const NativeStreamLock streamLock(previous, true);
+            ReleasePushbackBuffer(previous);
+        }
         ReleaseFileStreamAliasPushbackBuffers_nid_no_patch(this, previous);
 #endif
         _guest = {};
@@ -985,9 +1001,10 @@ public:
         const ClosingDescriptor closing(native, ::fileno(native));
 #endif
 #ifdef _WIN32
-        ::_lock_file(native);
-        ReleasePushbackBuffer(native);
-        ::_unlock_file(native);
+        {
+            const NativeStreamLock streamLock(native, true);
+            ReleasePushbackBuffer(native);
+        }
 #endif
         ClearPushbackFor(native);
 #ifdef __GLIBC__

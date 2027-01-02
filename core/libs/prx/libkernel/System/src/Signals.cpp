@@ -551,15 +551,11 @@ std::optional<GuestSignalSet> RunHandler(int guest, GuestHandler handler, int fl
     if (returned == InfoReturn::Unchanged) return std::nullopt;
     return ContextMask(context);
 }
-void Dispatch(int native) {
+void Dispatch(int native, bool asynchronous) {
     int guest = 0;
     for (int candidate : {2, 4, 6, 8, 11, 13, 15})
         if (NativeSignal(candidate) == native) { guest = candidate; break; }
     if (!guest) return;
-#ifdef _WIN32
-    // Preserve the guest's persistent registration across CRT delivery.
-    std::signal(native, Dispatch);
-#endif
     if (SignalBlocked(guest)) {
 #ifdef _WIN32
         MarkPending(guest, GuestSiLwp);
@@ -569,9 +565,24 @@ void Dispatch(int native) {
 #endif
         return;
     }
+    if (asynchronous && ThreadCancel::DeferIoSignal(native, (handlerFlags[guest].load() & SaRestart) != 0)) return;
     const auto callback = handlers[guest].load();
     if (reinterpret_cast<std::uintptr_t>(callback) > 1) RunHandler(guest, callback, handlerFlags[guest].load() & ~SaSiginfo);
 }
+void Dispatch(int native) {
+#ifdef _WIN32
+    // Preserve the guest's persistent registration across CRT delivery.
+    std::signal(native, Dispatch);
+    Dispatch(native, native == SIGINT || native == SIGTERM || native == SIGABRT);
+#else
+    Dispatch(native, false);
+#endif
+}
+#ifndef _WIN32
+void HostDispatch(int native, siginfo_t* information, void*) {
+    Dispatch(native, native == SIGINT || native == SIGTERM || (information != nullptr && information->si_code <= 0));
+}
+#endif
 bool CaughtWithInfo(const GuestSigaction& action) {
     return action.handler > 1 && (action.flags & SaSiginfo) != 0;
 }
@@ -595,17 +606,30 @@ bool Install(int guest, const GuestSigaction& action) {
     const int native = NativeSignal(guest);
     if (!native) return true;
     const auto previous = handlers[guest].exchange(Delivered(action) ? reinterpret_cast<GuestHandler>(action.handler) : nullptr);
-    auto hostHandler = action.handler == 1 ? SIG_IGN : Delivered(action) ? Dispatch : SIG_DFL;
+    const auto plainDispatch = static_cast<void (*)(int)>(Dispatch);
+    auto hostHandler = action.handler == 1 ? SIG_IGN : Delivered(action) ? plainDispatch : SIG_DFL;
 #ifndef _WIN32
-    if (hostHandler == Dispatch) {
+    if (hostHandler == plainDispatch) {
         EnsureWakeRelay();
         static_cast<void>(CurrentSignals());
     }
 #endif
 #ifdef __linux__
-    if (hostHandler == Dispatch && native == SIGSEGV) InstallPastObjectDelivery();
+    if (hostHandler == plainDispatch && native == SIGSEGV) InstallPastObjectDelivery();
 #endif
-    if (std::signal(native, hostHandler) == SIG_ERR) {
+#ifdef _WIN32
+    const bool installed = std::signal(native, hostHandler) != SIG_ERR;
+#else
+    struct sigaction host {};
+    sigemptyset(&host.sa_mask);
+    host.sa_flags = SA_RESTART;
+    if (hostHandler == plainDispatch) {
+        host.sa_sigaction = HostDispatch;
+        host.sa_flags |= SA_SIGINFO;
+    } else host.sa_handler = hostHandler;
+    const bool installed = ::sigaction(native, &host, nullptr) == 0;
+#endif
+    if (!installed) {
         handlers[guest].store(previous);
         return false;
     }

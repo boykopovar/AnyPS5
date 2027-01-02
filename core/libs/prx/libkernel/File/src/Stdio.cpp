@@ -1,4 +1,5 @@
 #include "prx/libkernel/include/Api.hpp"
+#include "prx/libkernel/Pthread/include/Cancel.hpp"
 #include "prx/libc/include/Api.hpp"
 #include <algorithm>
 #include <cstdint>
@@ -33,6 +34,7 @@
 #include "prx/libkernel/Socket/include/SocketPoll.hpp"
 #include <atomic>
 #include <cerrno>
+#include <condition_variable>
 #include <cstring>
 #include <cstdarg>
 #include <deque>
@@ -61,28 +63,81 @@ static constexpr std::uint64_t KERNEL_MNT_NOEXEC = 0x4;
 static constexpr std::uint64_t KERNEL_MNT_NOSUID = 0x8;
 
 #if defined(_WIN32) || defined(__APPLE__)
-struct PositionedLock {
+struct File::PositionedTransferState {
     std::mutex mutex;
+    std::condition_variable changed;
+    bool held = false;
 };
+
+File::PositionedTransferLock::~PositionedTransferLock() {
+    if (owns && state) unlock();
+}
+
+void File::PositionedTransferLock::unlock() {
+    if (!owns || !state) return;
+    owns = false;
+    {
+        std::lock_guard lock(state->mutex);
+        state->held = false;
+    }
+    state->changed.notify_all();
+}
+
+void File::PositionedTransferLock::lock() {
+    std::unique_lock lock(state->mutex);
+    state->changed.wait(lock, [this] { return !state->held; });
+    state->held = true;
+    owns = true;
+}
+
 std::mutex g_positionedTableLock;
-std::unordered_map<int, std::shared_ptr<PositionedLock>> g_positionedLocks;
-static std::shared_ptr<PositionedLock> PositionedLockOf(int descriptor) {
+std::unordered_map<int, std::shared_ptr<File::PositionedTransferState>> g_positionedLocks;
+static std::shared_ptr<File::PositionedTransferState> PositionedMutex(int descriptor) {
     std::lock_guard table(g_positionedTableLock);
     auto& slot = g_positionedLocks[descriptor];
-    if (!slot) slot = std::make_shared<PositionedLock>();
+    if (!slot) slot = std::make_shared<File::PositionedTransferState>();
     return slot;
 }
 File::PositionedTransferLock File::LockPositionedTransfer(int descriptor) {
     for (;;) {
-        const auto entry = PositionedLockOf(descriptor);
-        PositionedTransferLock locked(std::shared_ptr<std::mutex>(entry, &entry->mutex));
-        if (PositionedLockOf(descriptor) == entry) return locked;
+        const auto entry = PositionedMutex(descriptor);
+        std::unique_lock lock(entry->mutex);
+        if (entry->held && FileStreamCloseHookActive_nid_no_patch()) {
+            lock.unlock();
+            FileStreamCloseEventForTest_nid_no_patch(descriptor, 1);
+            lock.lock();
+        }
+        entry->changed.wait(lock, [&] { return !entry->held; });
+        if (PositionedMutex(descriptor) != entry) continue;
+        entry->held = true;
+        return PositionedTransferLock(entry);
+    }
+}
+std::optional<File::PositionedTransferLock> File::IoPositionedTransfer(int descriptor) {
+    if (!ThreadCancel::IoActive()) return LockPositionedTransfer(descriptor);
+    for (;;) {
+        const auto entry = PositionedMutex(descriptor);
+        ThreadCancel::IoWait wait([](void* argument) noexcept {
+            auto& entry = *static_cast<File::PositionedTransferState*>(argument);
+            std::lock_guard lock(entry.mutex);
+            entry.changed.notify_all();
+        }, entry.get());
+        std::unique_lock lock(entry->mutex);
+        if (entry->held) FileStreamCloseEventForTest_nid_no_patch(descriptor, 1);
+        entry->changed.wait(lock, [&] { return !entry->held || ThreadCancel::IoInterrupted(); });
+        if (ThreadCancel::IoInterrupted()) {
+            errno = EINTR;
+            return std::nullopt;
+        }
+        if (PositionedMutex(descriptor) != entry) continue;
+        entry->held = true;
+        return PositionedTransferLock(entry);
     }
 }
 void File::SharePositionedTransfer(int from, int to) {
     std::lock_guard table(g_positionedTableLock);
     auto& source = g_positionedLocks[from];
-    if (!source) source = std::make_shared<PositionedLock>();
+    if (!source) source = std::make_shared<File::PositionedTransferState>();
     g_positionedLocks[to] = source;
 }
 #endif
@@ -443,7 +498,7 @@ static std::int64_t NativePositionedTransfer(int descriptor, void* buf, std::siz
         auto* const data = static_cast<char*>(buf) + done;
         GuestArena::RetryWhileReplaced([&] {
             const BOOL succeeded = write ? ::WriteFile(handle, data, static_cast<DWORD>(part), &moved, &overlapped)
-                                         : ::ReadFile(handle, data, static_cast<DWORD>(part), &moved, &overlapped);
+                                         : ThreadCancel::Native([&] { return ::ReadFile(handle, data, static_cast<DWORD>(part), &moved, &overlapped) ? 0 : -1; }) == 0;
             error = succeeded ? ERROR_SUCCESS : ::GetLastError();
             return GuestArena::HostRefusedBuffer(error);
         });
@@ -457,13 +512,15 @@ static std::int64_t NativePositionedTransfer(int descriptor, void* buf, std::siz
     if (error != ERROR_SUCCESS && done == 0) {
         const bool pastLimit = error == ERROR_INVALID_PARAMETER && nbytes > static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max() - offset);
         if (!write && (error == ERROR_HANDLE_EOF || pastLimit)) return 0;
-        errno = write ? NativeWriteErrno(error) : GuestArena::HostRefusedBuffer(error) ? EFAULT : error == ERROR_ACCESS_DENIED ? EBADF : EIO;
+        errno = write ? NativeWriteErrno(error) : ThreadCancel::IoInterrupted() ? EINTR : GuestArena::HostRefusedBuffer(error) ? EFAULT : error == ERROR_ACCESS_DENIED ? EBADF : EIO;
         return -1;
     }
     return static_cast<std::int64_t>(done);
 }
 std::int64_t NativePositioned_nid_no_patch(int descriptor, void* buf, std::size_t nbytes, std::int64_t offset, bool write) {
-    const auto positioned = File::LockPositionedTransfer(descriptor);
+    const auto positioned = File::IoPositionedTransfer(descriptor);
+    if (!positioned) return -1;
+    if (write) FileStreamCloseEventForTest_nid_no_patch(descriptor, 0);
     return NativePositionedTransfer(descriptor, buf, nbytes, offset, write);
 }
 bool File::IsDiskHandle(void* handle) {
@@ -528,7 +585,10 @@ static std::int64_t NativeTransferBuffer(int descriptor, void* buf, std::size_t 
     }
     if (!write) {
         EdgeWatch::PipeRead read(handle);
-        const int result = File::TransferDescriptor(handle, [&] { return ::_read(descriptor, buf, static_cast<unsigned int>(nbytes)); });
+        const int result = File::TransferDescriptor(handle, [&] {
+            return ThreadCancel::Native([&] { return ::_read(descriptor, buf, static_cast<unsigned int>(nbytes)); });
+        });
+        if (result < 0 && _doserrno == ERROR_OPERATION_ABORTED) errno = EINTR;
         read.Took(result);
         return result;
     }
@@ -541,8 +601,14 @@ static std::int64_t NativeTransferBuffer(int descriptor, void* buf, std::size_t 
     return result;
 }
 static std::int64_t NativeTransfer(int descriptor, void* buf, std::size_t nbytes, bool write) {
-    auto positioned = File::LockPositionedTransfer(descriptor);
-    File::OpenPipe pipe(descriptor, positioned);
+    if (write) {
+        auto positioned = File::LockPositionedTransfer(descriptor);
+        File::OpenPipe pipe(descriptor, positioned);
+        return NativeTransferBuffer(descriptor, buf, nbytes, write, pipe);
+    }
+    auto positioned = File::IoPositionedTransfer(descriptor);
+    if (!positioned) return -1;
+    File::OpenPipe pipe(descriptor, *positioned);
     return NativeTransferBuffer(descriptor, buf, nbytes, write, pipe);
 }
 static bool NativeIsDisk(int descriptor) {
@@ -629,7 +695,9 @@ std::int64_t File::TransferInParts(int descriptor, const iovec* iov, int iovcnt,
     if (total <= singleCallBytes) return -2;
     if (offset != nullptr && (*offset < 0 || total > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max() - *offset))) return -2;
     struct stat status{};
-    if (::fstat(descriptor, &status) != 0 || !S_ISREG(status.st_mode)) return -2;
+    const auto statResult = write ? ::fstat(descriptor, &status)
+                                  : ThreadCancel::Native([&] { return ::fstat(descriptor, &status); });
+    if (statResult != 0 || !S_ISREG(status.st_mode)) return -2;
     std::vector<iovec> part;
     std::int64_t done = 0;
     int index = 0;
@@ -649,8 +717,12 @@ std::int64_t File::TransferInParts(int descriptor, const iovec* iov, int iovcnt,
         }
         const auto count = static_cast<int>(part.size());
         const auto at = static_cast<off_t>(offset != nullptr ? *offset + done : 0);
-        const auto moved = static_cast<std::int64_t>(offset == nullptr ? (write ? ::writev(descriptor, part.data(), count) : ::readv(descriptor, part.data(), count))
-                                                                       : (write ? ::pwritev(descriptor, part.data(), count, at) : ::preadv(descriptor, part.data(), count, at)));
+        const auto moved = write ? (offset == nullptr ? ::writev(descriptor, part.data(), count)
+                                                       : ::pwritev(descriptor, part.data(), count, at))
+                                 : ThreadCancel::Native([&] {
+                                       return offset == nullptr ? ::readv(descriptor, part.data(), count)
+                                                                : ::preadv(descriptor, part.data(), count, at);
+                                   });
         if (moved < 0) return done != 0 ? done : -1;
         done += moved;
         if (static_cast<std::size_t>(moved) < bytes) break;
@@ -660,7 +732,7 @@ std::int64_t File::TransferInParts(int descriptor, const iovec* iov, int iovcnt,
 static std::int64_t NativePread(int descriptor, void* buf, std::size_t nbytes, std::int64_t offset) {
     const iovec whole{buf, nbytes};
     const auto parts = File::TransferInParts(descriptor, &whole, 1, &offset, false);
-    return parts == -2 ? static_cast<std::int64_t>(::pread(descriptor, buf, nbytes, static_cast<off_t>(offset))) : parts;
+    return parts == -2 ? ThreadCancel::Native([&] { return ::pread(descriptor, buf, nbytes, static_cast<off_t>(offset)); }) : parts;
 }
 #ifdef __APPLE__
 std::int64_t File::WritevAtEnd(int descriptor, const iovec* iov, int iovcnt) {
@@ -708,6 +780,7 @@ static constexpr int GUEST_ENOTDIR = 20;
 static constexpr int GUEST_EISDIR = 21;
 static constexpr int GUEST_EWOULDBLOCK = 35;
 static constexpr int GUEST_EOPNOTSUPP = 45;
+static constexpr int GUEST_EINTR = 4;
 static constexpr int GUEST_ENOTEMPTY = 66;
 static constexpr int GUEST_EDEADLK = 11;
 static constexpr int GUEST_ELOOP = 62;
@@ -1309,8 +1382,64 @@ int APS5_VABI nmount_nid_postfix(const KernelIovec* iov, unsigned int niov, int 
     return PosixFailure(GUEST_EPERM);
 }
 
+}
+
+File::IoDescriptor::IoDescriptor(int descriptor)
+    : value(descriptor), access(descriptor, GuestDescriptorAccess::Mode::Read, std::defer_lock) {
+    if (descriptor < 0) {
+        *__error_nid_postfix() = GUEST_EBADF;
+        return;
+    }
+    if (!ThreadCancel::TrackIoDescriptor(descriptor)) {
+        value = -1;
+        *__error_nid_postfix() = GUEST_EINTR;
+        return;
+    }
+    if (access.TryLock()) {
+        if (!ThreadCancel::TrackIoDescriptor(descriptor)) {
+            value = -1;
+            *__error_nid_postfix() = GUEST_EINTR;
+            return;
+        }
+        if (!DescriptorIsOpen_nid_no_patch(descriptor)) {
+            value = -1;
+            *__error_nid_postfix() = GUEST_EBADF;
+        } else operation.emplace(access);
+        return;
+    }
+    ThreadCancel::IoWait wait([](void* argument) noexcept {
+        static_cast<GuestDescriptorAccess*>(argument)->Wake();
+    }, &access);
+    for (;;) {
+        if (ThreadCancel::IoInterrupted()) {
+            value = -1;
+            *__error_nid_postfix() = GUEST_EINTR;
+            return;
+        }
+        if (access.ReadOrWait()) {
+            if (!ThreadCancel::TrackIoDescriptor(descriptor)) {
+                value = -1;
+                *__error_nid_postfix() = GUEST_EINTR;
+                return;
+            }
+            if (!DescriptorIsOpen_nid_no_patch(descriptor)) {
+                value = -1;
+                *__error_nid_postfix() = GUEST_EBADF;
+            } else operation.emplace(access);
+            return;
+        }
+    }
+}
+
+File::IoDescriptor::~IoDescriptor() {
+    if (operation && operation->Interrupted()) ThreadCancel::IoNoRestart();
+}
+
+extern "C" {
+
 int APS5_VABI close_nid_postfix(int d) {
     if (File::IsHostStream(d)) return PosixFailure(GUEST_EPERM);
+    const GuestDescriptorAccess descriptorLock(d, GuestDescriptorAccess::Mode::Close);
     int socketError = 0;
     if (KernelCloseSocket_nid_no_patch(d, &socketError)) {
         if (socketError == 0) return 0;
@@ -1361,6 +1490,7 @@ int File::HostStandardError() {
 extern "C" {
 
 int APS5_VABI dup_nid_postfix(int d) {
+    const GuestDescriptorAccess descriptorLock(d, GuestDescriptorAccess::Mode::Read);
     if (GuestSockets::IsOpen(d)) return GuestSockets::Duplicate(d);
     if (d < 0) return PosixFailure(GUEST_EBADF);
     if (IsKqueueDescriptor_nid_no_patch(d)) throw std::runtime_error(std::string(__func__) + ": duplicating a kqueue descriptor is not supported");
@@ -1393,6 +1523,19 @@ int APS5_VABI sceKernelRdup(int pid, int fd) {
 
 int APS5_VABI dup2_nid_postfix(int from, int to) {
     if (from < 0 || to < 0) return PosixFailure(GUEST_EBADF);
+    {
+        const GuestDescriptorAccess validation(from, GuestDescriptorAccess::Mode::Read);
+        const bool socket = GuestSockets::IsOpen(from);
+        if (socket && from != to && to <= 2)
+            throw std::runtime_error(std::string(__func__) + ": moving a guest socket onto standard descriptor " + std::to_string(to) + " is not supported");
+        if (!socket && from != to && IsKqueueDescriptor_nid_no_patch(from))
+            throw std::runtime_error(std::string(__func__) + ": duplicating a kqueue descriptor is not supported");
+        if (!socket && !DescriptorIsOpen_nid_no_patch(from)) return PosixFailure(GUEST_EBADF);
+    }
+    GuestDescriptorAccess source(from, GuestDescriptorAccess::Mode::Read, std::defer_lock);
+    GuestDescriptorAccess target(to, GuestDescriptorAccess::Mode::Change, std::defer_lock);
+    if (from == to) source.Lock();
+    else GuestDescriptorAccess::LockTogether(source, target);
     if (GuestSockets::IsOpen(from)) {
         if (from != to && to <= 2)
             throw std::runtime_error(std::string(__func__) + ": moving a guest socket onto standard descriptor " + std::to_string(to) + " is not supported");
@@ -1727,17 +1870,21 @@ int APS5_VABI _open_nid_postfix(const char* path, int flags, ...) {
 }
 
 int64_t APS5_VABI pread_nid_postfix(int d, void* buf, size_t nbytes, int64_t offset) {
-    if (File::IsDirectoryDescriptor(d)) return PosixFailure(GUEST_EISDIR);
-    if (ExceedsTransferLimit(nbytes)) return PosixFailure(GUEST_EINVAL);
-    if (const int error = PositionedArgumentError(d, false, buf == nullptr && nbytes != 0, offset)) return PosixFailure(error);
-    if (FailPosixPositionedGuestSocket(d)) return -1;
-    const GuestArena::HostWrite destination(buf, nbytes);
-    if (!destination.Open()) return PosixFailure(GUEST_EFAULT);
-    if (const auto random = File::ReadRandomDevice(d, buf, nbytes)) return *random < 0 ? PosixFailure(static_cast<int>(-*random)) : *random;
-    if (const auto archived = File::ReadArchivedFile(d, buf, nbytes, &offset)) return *archived < 0 ? PosixFailure(SceErrorFromErrno(static_cast<int>(-*archived)) & 0xffff) : *archived;
-    char empty = 0;
-    const auto result = NativePread(d, buf == nullptr ? &empty : buf, nbytes, offset);
-    return result < 0 ? PosixFailure(SceErrorFromErrno(errno) & 0xffff) : result;
+    return ThreadCancel::Io([&]() -> std::int64_t {
+        if (File::IsDirectoryDescriptor(d)) return PosixFailure(GUEST_EISDIR);
+        if (ExceedsTransferLimit(nbytes)) return PosixFailure(GUEST_EINVAL);
+        return File::WithIoDescriptor(d, [&](int d) -> std::int64_t {
+            if (const int error = PositionedArgumentError(d, false, buf == nullptr && nbytes != 0, offset)) return PosixFailure(error);
+            if (FailPosixPositionedGuestSocket(d)) return -1;
+            const GuestArena::HostWrite destination(buf, nbytes);
+            if (!destination.Open()) return PosixFailure(GUEST_EFAULT);
+            if (const auto random = File::ReadRandomDevice(d, buf, nbytes)) return *random < 0 ? PosixFailure(static_cast<int>(-*random)) : *random;
+            if (const auto archived = File::ReadArchivedFile(d, buf, nbytes, &offset)) return *archived < 0 ? PosixFailure(SceErrorFromErrno(static_cast<int>(-*archived)) & 0xffff) : *archived;
+            char empty = 0;
+            const auto result = NativePread(d, buf == nullptr ? &empty : buf, nbytes, offset);
+            return result < 0 ? PosixFailure(SceErrorFromErrno(errno) & 0xffff) : result;
+        });
+    });
 }
 
 int64_t APS5_VABI pwrite_nid_disambig1_nid_postfix(int d, const void* buf, size_t nbytes, int64_t offset) {
@@ -1756,19 +1903,27 @@ std::int64_t PosixPwrite_nid_no_patch(int d, const void* buf, std::size_t nbytes
 }
 
 int64_t APS5_VABI read_nid_postfix(int d, void* buf, uint64_t nbytes) {
-    if (ExceedsTransferLimit(nbytes)) return PosixFailure(GUEST_EINVAL);
-    if (GuestSockets::Transfers(d)) return GuestSockets::Read(d, buf, static_cast<size_t>(nbytes));
-    if (const int error = TransferArgumentError(d, buf == nullptr && nbytes != 0)) return PosixFailure(error);
-    char emptyBuffer = 0;
-    return PosixResult(sceKernelRead(d, buf == nullptr ? &emptyBuffer : buf, static_cast<size_t>(nbytes)));
+    return ThreadCancel::Io([&]() -> std::int64_t {
+        if (ExceedsTransferLimit(nbytes)) return PosixFailure(GUEST_EINVAL);
+        return File::WithIoDescriptor(d, [&](int d) -> std::int64_t {
+            if (GuestSockets::Transfers(d)) return GuestSockets::Read(d, buf, static_cast<size_t>(nbytes));
+            if (const int error = TransferArgumentError(d, buf == nullptr && nbytes != 0)) return PosixFailure(error);
+            char emptyBuffer = 0;
+            return PosixResult(sceKernelRead(d, buf == nullptr ? &emptyBuffer : buf, static_cast<size_t>(nbytes)));
+        });
+    });
 }
 
 std::int64_t APS5_VABI _read_nid_postfix(int descriptor, void* buffer, std::size_t count) {
-    if (ExceedsTransferLimit(count)) return PosixFailure(GUEST_EINVAL);
-    if (GuestSockets::Transfers(descriptor)) return GuestSockets::Read(descriptor, buffer, count);
-    if (const int error = TransferArgumentError(descriptor, buffer == nullptr && count != 0)) return PosixFailure(error);
-    char emptyBuffer = 0;
-    return PosixResult(sceKernelRead(descriptor, buffer == nullptr ? &emptyBuffer : buffer, count));
+    return ThreadCancel::Io([&]() -> std::int64_t {
+        if (ExceedsTransferLimit(count)) return PosixFailure(GUEST_EINVAL);
+        return File::WithIoDescriptor(descriptor, [&](int descriptor) -> std::int64_t {
+            if (GuestSockets::Transfers(descriptor)) return GuestSockets::Read(descriptor, buffer, count);
+            if (const int error = TransferArgumentError(descriptor, buffer == nullptr && count != 0)) return PosixFailure(error);
+            char emptyBuffer = 0;
+            return PosixResult(sceKernelRead(descriptor, buffer == nullptr ? &emptyBuffer : buffer, count));
+        });
+    });
 }
 
 int64_t APS5_VABI write_nid_postfix(int d, const char* str, int64_t size) {
@@ -2270,9 +2425,10 @@ static std::int64_t TransferIovecs(int d, const KernelIovec* guestIov, int iovcn
     if (!write) {
         if (const auto archived = File::ReadArchivedIovecs(d, iov, iovcnt, offset)) return *archived < 0 ? SceErrorFromErrno(static_cast<int>(-*archived)) : *archived;
     }
-    auto positioned = File::LockPositionedTransfer(d);
+    auto positioned = File::IoPositionedTransfer(d);
+    if (!positioned) return SceErrorFromErrno(errno);
     const File::WriteSync sync(write ? d : -1);
-    File::OpenPipe pipe(d, positioned);
+    File::OpenPipe pipe(d, *positioned);
     if (total == 0) {
         char none = 0;
         const auto result = offset != nullptr ? NativePositionedTransfer(d, &none, 0, *offset, write) : NativeTransferBuffer(d, &none, 0, write, pipe);
@@ -2382,7 +2538,7 @@ static int64_t KernelReadv(int d, const KernelIovec* guestIov, int iovcnt) {
     const auto appending = File::LockAppendingTransfer(d);
 #endif
     const auto parts = File::TransferInParts(d, NativeIovecs(iov), iovcnt, nullptr, false);
-    const auto result = parts == -2 ? static_cast<std::int64_t>(::readv(d, NativeIovecs(iov), iovcnt)) : parts;
+    const auto result = parts == -2 ? ThreadCancel::Native([&] { return ::readv(d, NativeIovecs(iov), iovcnt); }) : parts;
     return result < 0 ? SceErrorFromErrno(errno) : result;
 }
 
@@ -2424,7 +2580,7 @@ static int64_t KernelPreadv(int d, const KernelIovec* guestIov, int iovcnt, int6
     if (iovcnt == 0) return EmptyIovecsResult(d, false, true);
 #endif
     const auto parts = File::TransferInParts(d, NativeIovecs(iov), iovcnt, &offset, false);
-    const auto result = parts == -2 ? static_cast<std::int64_t>(::preadv(d, NativeIovecs(iov), iovcnt, static_cast<off_t>(offset))) : parts;
+    const auto result = parts == -2 ? ThreadCancel::Native([&] { return ::preadv(d, NativeIovecs(iov), iovcnt, static_cast<off_t>(offset)); }) : parts;
     return result < 0 ? SceErrorFromErrno(errno) : result;
 }
 
@@ -2476,8 +2632,16 @@ int64_t APS5_VABI sceKernelPwritev(int d, const KernelIovec* iov, int iovcnt, in
 }
 
 int64_t APS5_VABI preadv_nid_postfix(int d, const KernelIovec* iov, int iovcnt, int64_t offset) {
-    const auto result = sceKernelPreadv(d, iov, iovcnt, offset);
-    return result < 0 ? PosixFailure(static_cast<int>(result) & 0xffff) : result;
+    return ThreadCancel::Io([&]() -> std::int64_t {
+        if (File::IsDirectoryDescriptor(d)) return PosixFailure(GUEST_EISDIR);
+        std::vector<KernelIovec> vectors;
+        if (const int error = CopyIovecs(iov, iovcnt, vectors)) return PosixFailure(error & 0xffff);
+        if (IsKqueueDescriptor_nid_no_patch(d)) return PosixFailure(GUEST_ESPIPE);
+        return File::WithIoDescriptor(d, [&](int d) -> std::int64_t {
+            const auto result = sceKernelPreadv(d, vectors.data(), iovcnt, offset);
+            return result < 0 ? PosixFailure(static_cast<int>(result) & 0xffff) : result;
+        });
+    });
 }
 
 int64_t APS5_VABI pwritev_nid_postfix(int d, const KernelIovec* iov, int iovcnt, int64_t offset) {
@@ -2757,8 +2921,15 @@ int APS5_VABI fdatasync_nid_postfix(int fd) {
 }
 
 int64_t APS5_VABI readv_nid_postfix(int d, const KernelIovec* iov, int iovcnt) {
-    const auto result = sceKernelReadv(d, iov, iovcnt);
-    return result < 0 ? PosixFailure(static_cast<int>(result) & 0xffff) : result;
+    return ThreadCancel::Io([&]() -> std::int64_t {
+        if (File::IsDirectoryDescriptor(d)) return PosixFailure(GUEST_EISDIR);
+        std::vector<KernelIovec> vectors;
+        if (const int error = CopyIovecs(iov, iovcnt, vectors)) return PosixFailure(error & 0xffff);
+        return File::WithIoDescriptor(d, [&](int d) -> std::int64_t {
+            const auto result = sceKernelReadv(d, vectors.data(), iovcnt);
+            return result < 0 ? PosixFailure(static_cast<int>(result) & 0xffff) : result;
+        });
+    });
 }
 
 int64_t APS5_VABI writev_nid_postfix(int d, const KernelIovec* iov, int iovcnt) {

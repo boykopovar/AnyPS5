@@ -298,6 +298,14 @@ void UnlockNative_nid_no_patch(std::FILE* native) {
 
 }
 
+bool TryLockNativeStream_nid_no_patch(std::FILE* stream) {
+#ifdef _WIN32
+    return TryEnterCriticalSection(&reinterpret_cast<UcrtStream*>(stream)->lock) != 0;
+#else
+    return ::ftrylockfile(stream) == 0;
+#endif
+}
+
 void NoteExplicitNativeLock_nid_no_patch(std::FILE* native) {
     std::lock_guard<std::mutex> lock(ExplicitNativeLocksMutex_nid_no_patch());
     auto& count = ExplicitNativeLocks_nid_no_patch()[native];
@@ -412,11 +420,7 @@ int APS5_VABI ftrylockfile_nid_postfix(FileStream* stream) {
     try {
         if (!native) throw std::runtime_error("ftrylockfile: closed stream");
         else {
-#ifdef _WIN32
-            nativeOk = TryEnterCriticalSection(&reinterpret_cast<UcrtStream*>(native)->lock);
-#else
-            nativeOk = ftrylockfile(native) == 0;
-#endif
+            nativeOk = TryLockNativeStream_nid_no_patch(native);
         }
     } catch (...) {
         gate->unlock();

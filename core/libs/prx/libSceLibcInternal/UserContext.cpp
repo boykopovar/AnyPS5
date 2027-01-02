@@ -4,6 +4,7 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestStacks.hpp"
+#include "prx/libc/include/JumpBuffer.hpp"
 #include "prx/libc/include/Shutdown.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libkernel/System/include/UserContext.hpp"
@@ -164,6 +165,8 @@ void APS5_VABI makecontext_nid_postfix(UserUcontext* context, void (APS5_VABI* s
     store(reinterpret_cast<std::uint64_t*>(registers + offsetof(UserMcontext, rbx)), reinterpret_cast<std::uint64_t>(stack));
     store(reinterpret_cast<std::uint64_t*>(registers + offsetof(UserMcontext, rsp)), reinterpret_cast<std::uint64_t>(stack));
     store(reinterpret_cast<std::uint64_t*>(registers + offsetof(UserMcontext, rip)), reinterpret_cast<std::uint64_t>(&Aps5MakecontextStart_nid_no_patch));
+    const auto identity = JumpBuffer::GuestContextCreate_nid_no_patch(reinterpret_cast<std::uint64_t>(stack));
+    GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(registers + offsetof(UserMcontext, spare)), &identity, sizeof(identity));
     GuestStacks::GuestStackRegister_nid_no_patch(stackPointer, stackSize);
 }
 

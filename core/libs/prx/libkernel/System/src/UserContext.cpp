@@ -2,6 +2,7 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestStacks.hpp"
+#include "prx/libc/include/JumpBuffer.hpp"
 #include "prx/libc/include/general/AsmMacros.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libkernel/System/include/UserContext.hpp"
@@ -254,6 +255,8 @@ int APS5_VABI Aps5GetcontextFinish_nid_no_patch(UserUcontext* context, const Reg
     machine.len = sizeof(UserMcontext);
     machine.fpformat = FpFormatXmm;
     machine.ownedfp = FpOwnedFpu;
+    const auto identity = JumpBuffer::GuestContextCapture_nid_no_patch(frame->rsp);
+    std::memcpy(machine.spare, &identity, sizeof(identity));
     std::memcpy(machine.fpstate, frame->fxsave, sizeof(frame->fxsave));
     if (!GuestCopyOut_nid_no_patch(context, &captured, offsetof(UserUcontext, link))) return Fail(GuestEfault);
     return 0;
@@ -299,6 +302,9 @@ enum class FpuSource { Context, Current, Initial };
     mxcsr &= HostMxcsrMask();
     std::memcpy(frame.fxsave + FxsaveMxcsr, &mxcsr, sizeof(mxcsr));
     sigprocmask_nid_postfix(GuestSigSetmask, context->sigmask, nullptr);
+    JumpBuffer::Context identity{};
+    std::memcpy(&identity, machine.spare, sizeof(identity));
+    JumpBuffer::GuestIoStackRestore_nid_no_patch(machine.rsp, JumpBuffer::GuestContextIdentify_nid_no_patch(identity, machine.rsp));
 
     Aps5ContextRestore_nid_no_patch(&frame);
 }

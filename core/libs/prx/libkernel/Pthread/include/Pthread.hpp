@@ -137,6 +137,8 @@ struct PthreadAttrPrivate {
 
 inline std::atomic<std::int64_t> nextThreadId{100000};
 
+namespace ThreadCancel { class IoWait; }
+
 struct PthreadPrivate {
     std::int64_t tid = nextThreadId.fetch_add(1, std::memory_order_relaxed);
 #ifdef _WIN32
@@ -196,6 +198,7 @@ struct PthreadPrivate {
 #endif
     std::atomic<bool> cancelPending{false};
     std::mutex cancelLock;
+    ThreadCancel::IoWait* cancelIo = nullptr;
     TimedWait::Condition* cancelWait = nullptr;
     bool cancelWaitInactive = false;
     std::uint32_t hostMxcsr = 0x1f80;
