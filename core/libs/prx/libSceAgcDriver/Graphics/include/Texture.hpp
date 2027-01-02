@@ -1095,7 +1095,7 @@ private:
     std::uint64_t partialWindowStart = 0;
     std::uint64_t storeWholeUntil = 0;
     std::weak_ptr<StorageTexture> borrowedFrom;
-    std::uint64_t borrowedOrder = 0;
+    std::vector<std::uint64_t> borrowedRecorded;
     // The alias's unit of this image's unit u is u - borrowedShift (0 for an alias of the surface).
     std::uint32_t borrowedShift = 0;
     UnitFlags borrowedUnits;

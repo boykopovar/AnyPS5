@@ -1,3 +1,4 @@
+#include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
@@ -33,6 +34,7 @@
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <semaphore>
 #include <span>
 #include <string>
 #include <vector>
@@ -981,6 +983,36 @@ void SharedPendingTargets(AgcDriver::VulkanDevice& device, std::uint8_t* texels)
     AgcDriver::Graphics::ClearCachedTextures(device.Device());
 }
 
+void SharedPendingThirdImage(AgcDriver::VulkanDevice& device, std::uint8_t* texels) {
+    using AgcDriver::DriverDetail::DrawPipeline;
+    constexpr auto linear = static_cast<std::uint32_t>(AgcDriver::Graphics::ColorTileMode::Linear);
+    const auto surface = AddressOf(texels);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const auto& context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    const auto resource = AgcDriver::Graphics::DecodeTextureResource(SurfaceDescriptor(surface, linear, Type2DArray, Layers - 1u, Side, Format32Float));
+    const auto array = AgcDriver::Graphics::CachedStorageSurface(context, resource);
+    const auto third = StorageTexture::Create(context, *context.detiler, AgcDriver::Graphics::DecodeTextureResource(SurfaceDescriptor(surface, linear, Type2D, 0u, Side, Format32Float)), 0);
+    DrawSlice(device, surface, 0, linear, true, Layers - 1u, Side, 0.75f, false);
+    const auto second = StorageTexture::FindPending(surface, LayerBytes);
+    Require(second != nullptr && second != third && second->ImageLayers() == 1, "the slice was not drawn as its own 2D image");
+    std::binary_semaphore finish{0};
+    DrawPipeline::Queue0().Enqueue([&finish] { finish.acquire(); }, {}, 0, {}, {{surface, surface + LayerBytes}});
+    third->MarkDirty();
+    const bool sameImage = AgcDriver::Graphics::CachedStorageSurface(context, resource) == array;
+    const bool held = third->AnyLayerPending();
+    const bool older = array->OlderThanPending(surface, LayerBytes);
+    finish.release();
+    gpu.unlock();
+    DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Flush);
+    gpu.lock();
+    Require(sameImage, "the array's image was replaced");
+    Require(held, "the refresh of the array stored a slice that a queued draw still reads");
+    Require(older, "results taken from the slice's second image count as newer than the third image's");
+    StorageTexture::FlushPending(surface, SurfaceBytes, nullptr, "test");
+    device.WaitIdle();
+    AgcDriver::Graphics::ClearCachedTextures(device.Device());
+}
+
 AgcDriver::Graphics::ColorTarget DecodeTall(std::uint64_t address, std::uint32_t height, std::uint32_t swizzleMode = TileR64KBX) {
     AgcDriver::Registers cx;
     cx[0x318] = static_cast<std::uint32_t>(address >> 8u);
@@ -1288,6 +1320,7 @@ int main(int argc, char** argv) {
             SharedPendingResults(*device, direct.Data(), true);
             SharedPendingReuse(*device, direct.Data());
             SharedPendingTargets(*device, direct.Data());
+            SharedPendingThirdImage(*device, direct.Data());
             std::puts("array beside another image's pending results tests passed");
             return 0;
         }

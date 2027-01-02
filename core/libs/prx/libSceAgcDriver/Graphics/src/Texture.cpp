@@ -3612,8 +3612,7 @@ bool StorageTexture::refresh(std::uint32_t firstLayer, std::uint32_t lastLayer, 
         }
         direct = keys == DccKeys::Uncompressed && (HostImportFor(context, descriptor.baseAddress, static_cast<std::size_t>(guestBytes)) != nullptr || (descriptor.tileMode != TextureTileMode::kLinear && !importSegments().empty()));
         if (alias != nullptr && direct) {
-            const bool recordedSince = std::any_of(alias->layerRecorded.begin(), alias->layerRecorded.end(), [&](std::uint64_t order) { return order > borrowedOrder; });
-            const bool sameBorrow = borrowedFrom.lock() == alias && !recordedSince && borrowedShift == aliasShift && borrowedUnits.size() == trackedLayers;
+            const bool sameBorrow = borrowedFrom.lock() == alias && borrowedShift == aliasShift && borrowedUnits.size() == trackedLayers;
             std::vector<std::uint8_t> aliasStamped(trackedLayers);
             const bool aliasTracked = aliasStamps(*alias, aliasShift, aliasStamped);
             borrowed.assign(trackedLayers, false);
@@ -3625,7 +3624,7 @@ bool StorageTexture::refresh(std::uint32_t firstLayer, std::uint32_t lastLayer, 
                     return refresh(firstLayer, lastLayer, false);
                 }
                 if (!aliasTracked || !alias->layerPending[theirs] || aliasStamped[unit] != 0 || alias->layerGeneration[theirs] == 0 || layerPending[unit]) continue;
-                if (sameBorrow && borrowedUnits[unit]) continue;
+                if (sameBorrow && borrowedUnits[unit] && borrowedRecorded[unit] == alias->layerRecorded[theirs]) continue;
                 borrowed[unit] = true;
                 anyBorrowed = true;
                 changed[unit] = false;
@@ -3829,7 +3828,7 @@ bool StorageTexture::OlderThanPending(std::uint64_t address, std::size_t bytes) 
         auto oldest = std::numeric_limits<std::uint64_t>::max();
         for (auto unit = first; unit <= last && unit < trackedLayers; ++unit) {
             const bool borrowed = unit < borrowedUnits.size() && borrowedUnits[unit];
-            oldest = std::min(oldest, std::max(layerRecorded[unit], borrowed ? borrowedOrder : 0));
+            oldest = std::min(oldest, std::max(layerRecorded[unit], borrowed ? borrowedRecorded[unit] : 0));
         }
         return oldest;
     };
@@ -6313,7 +6312,7 @@ void StorageTexture::markLayersPending(std::uint32_t first, std::uint32_t count,
         for (std::uint32_t unit = first; unit < first + count; ++unit) {
             if (!borrowedUnits[unit]) continue;
             borrowedUnits[unit] = false;
-            if (unit < borrowedShift || unit - borrowedShift >= source->trackedLayers || !source->layerPending[unit - borrowedShift] || source->layerRecorded[unit - borrowedShift] > borrowedOrder) continue;
+            if (unit < borrowedShift || unit - borrowedShift >= source->trackedLayers || !source->layerPending[unit - borrowedShift] || source->layerRecorded[unit - borrowedShift] != borrowedRecorded[unit]) continue;
             source->layerPending[unit - borrowedShift] = false;
             unitsSuperseded.fetch_add(1, std::memory_order_relaxed);
             const auto from = source->layerBegin(unit - borrowedShift);
@@ -10041,13 +10040,15 @@ std::uint64_t StorageTexture::borrowUnits(StorageTexture& source, const std::vec
     const auto noteBorrowed = [&] {
         if (borrowedFrom.lock() != source.weak_from_this().lock() || borrowedShift != shift || borrowedUnits.size() != trackedLayers) {
             borrowedUnits.assign(trackedLayers, false);
+            borrowedRecorded.assign(trackedLayers, 0);
             borrowedFrom = source.weak_from_this();
             borrowedShift = shift;
         }
-        borrowedOrder = NextRecordOrder();
         source.lent = true;
         for (std::uint32_t unit = 0; unit < trackedLayers; ++unit) {
-            if (units[unit]) borrowedUnits[unit] = true;
+            if (!units[unit]) continue;
+            borrowedUnits[unit] = true;
+            borrowedRecorded[unit] = source.layerRecorded[unit - shift];
         }
     };
     if (regions.empty()) {
