@@ -1,4 +1,5 @@
 #include "prx/libScePad/include/InputMapping.hpp"
+#include "SDL_keyboard.h"
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -12,6 +13,8 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+extern "C" void SDL_SetScancodeName(SDL_Scancode scancode, const char* name);
 
 namespace {
 
@@ -727,6 +730,30 @@ void reloadInputMappingAction() {
     require(rejects("ReloadInputMapping = WHEEL:Up\n"), "ReloadInputMapping refuses the mouse wheel");
 }
 
+void renamedKeys() {
+    const auto check = [](SDL_Scancode key, const char* name, const char* platformName) {
+        const auto* previous = SDL_GetScancodeName(key);
+        SDL_SetScancodeName(key, platformName);
+        useConfig(std::string("Cross = KEY:") + name + "\n");
+        auto configuration = defaultConfiguration();
+        std::string error;
+        const bool loaded = Pad::TryLoadInputMapping("", configuration, error);
+        const bool mapped = loaded && crossOnKey(configuration, key);
+        useConfig(std::string("Cross = KEY:") + platformName + "\n");
+        const bool alias = Pad::TryLoadInputMapping("", configuration, error) && crossOnKey(configuration, key);
+        SDL_SetScancodeName(key, previous);
+        require(mapped, "a key exported by the input mapper must reload after SDL renames it");
+        require(alias, "the current SDL key name must still load");
+    };
+    check(SDL_SCANCODE_LALT, "Left Alt", "Left Option");
+    check(SDL_SCANCODE_RALT, "right alt", "Right Option");
+    check(SDL_SCANCODE_LGUI, "Left GUI", "Left Command");
+    check(SDL_SCANCODE_RGUI, "Right GUI", "Right Command");
+    check(SDL_SCANCODE_LGUI, "left gui", "Left Windows");
+    check(SDL_SCANCODE_RGUI, "Right GUI", "Right Windows");
+    check(SDL_SCANCODE_APPLICATION, "Application", "Menu");
+}
+
 void reloadErrorNamesLine() {
     useConfig("Cross = KEY:F\nMouseCurve = 9\n");
     auto configuration = defaultConfiguration();
@@ -903,6 +930,7 @@ int main() try {
     parserInvalidText();
     parserPartialText();
     reloadInputMappingAction();
+    renamedKeys();
     reloadErrorNamesLine();
     padChordParse();
     controllerButtonOverrides();

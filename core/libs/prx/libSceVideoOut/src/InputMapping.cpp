@@ -1,4 +1,5 @@
 #include "prx/libScePad/include/InputMapping.hpp"
+#include "prx/libSceVideoOut/include/HostKey.hpp"
 #include "DecimalFloat.hpp"
 
 #include <algorithm>
@@ -18,7 +19,6 @@
 #include <unordered_set>
 #include <utility>
 
-#include "SDL_keyboard.h"
 #include "SDL_filesystem.h"
 
 namespace {
@@ -219,7 +219,7 @@ Pad::InputBinding parseSource(const InputAction& action, std::string_view source
 
     if (type == "KEY") {
         const std::string keyName(value);
-        const auto key = SDL_GetScancodeFromName(keyName.c_str());
+        const auto key = ResolveHostKey(keyName.c_str());
         if (key == SDL_SCANCODE_UNKNOWN) throw std::runtime_error("unknown SDL key name '" + keyName + "'");
         return {key, Pad::MouseButton::None, action.control, action.button, 0};
     }
