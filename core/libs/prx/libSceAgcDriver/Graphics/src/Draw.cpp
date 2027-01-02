@@ -13,6 +13,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/VertexPlanScratch.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureDetiler.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DccMetadata.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/DepthOverwrite.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/StagedMerge.hpp"
@@ -5795,7 +5796,7 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
     if (!repeatedColors && !prepared.attachmentsFromMemo) prepareColors();
     const auto prepareDepth = [&] {
         noteTargetMemo(TargetMemoEvent::DepthFallback);
-        return DepthSurfaceViewWithStencilWriteIntent(context, *state.depth, state.depthWrite, state.stencilTest, writesStencilTarget(state), overwrittenStencil(state));
+        return DepthSurfaceViewWithStencilWriteIntent(context, *state.depth, state.depthWrite, state.stencilTest, writesStencilTarget(state), overwrittenStencil(state), !DefersPipelineBuild(shaders) && OverwritesDepthPlane(state, draw, shaders));
     };
     auto depthView = memoServes ? repeatDepth(context, state, repeatedColors ? &targetProof : nullptr) : VkImageView{VK_NULL_HANDLE};
     bool repeatedDepth = state.depth && depthView != VK_NULL_HANDLE;
@@ -7079,7 +7080,7 @@ DrawRecipeOutcome DrawWithRecipe(const Context& context, const State& state, con
     };
     const auto prepareRecipeDepth = [&] {
         noteTargetMemo(TargetMemoEvent::DepthFallback);
-        return DepthSurfaceViewWithStencilWriteIntent(context, *state.depth, state.depthWrite, state.stencilTest, writesStencilTarget(state), overwrittenStencil(state));
+        return DepthSurfaceViewWithStencilWriteIntent(context, *state.depth, state.depthWrite, state.stencilTest, writesStencilTarget(state), overwrittenStencil(state), OverwritesDepthPlane(state, draw, shaders));
     };
     if (attachmentsFromMemo) {
         noteAttachments(AttachmentEvent::Hit);

@@ -2291,8 +2291,22 @@ static std::atomic<bool>& storageTexturesCreated() {
     return created;
 }
 
+bool StorageTexture::TracksBlocks() {
+    return LayerTrackingEnabled() && BlockTrackingEnabled();
+}
+
 std::shared_ptr<StorageTexture> StorageTexture::Create(const Context& context, TextureDetiler& detiler, const GuestTextureResource& descriptor, std::uint32_t mipLevel) {
     return CreateWithStorageFormat(context, detiler, descriptor, mipLevel, VK_FORMAT_UNDEFINED);
+}
+
+std::shared_ptr<StorageTexture> StorageTexture::CreateForDepthStore(const Context& context, TextureDetiler& detiler, const GuestTextureResource& descriptor, std::uint32_t mipLevel) {
+    Require(descriptor.dccAddress == 0, "depth store mirror cannot carry DCC metadata");
+    return CreateWithStorageFormat(context, detiler, descriptor, mipLevel, VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED, true);
+}
+
+std::shared_ptr<StorageTexture> StorageTexture::CreateForDepthLoad(const Context& context, TextureDetiler& detiler, const GuestTextureResource& descriptor, std::uint32_t mipLevel, const std::vector<bool>& units) {
+    Require(descriptor.dccAddress == 0, "depth load mirror cannot carry DCC metadata");
+    return CreateWithStorageFormat(context, detiler, descriptor, mipLevel, VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED, false, &units);
 }
 
 std::shared_ptr<StorageTexture> StorageTexture::CreateRaw16Depth(const Context& context, TextureDetiler& detiler, const GuestTextureResource& descriptor, std::uint32_t mipLevel) {
@@ -2304,7 +2318,7 @@ std::shared_ptr<StorageTexture> StorageTexture::CreateRaw16Depth(const Context& 
     return CreateWithStorageFormat(context, detiler, descriptor, mipLevel, backing, typedStorage ? typed : VK_FORMAT_UNDEFINED, VK_FORMAT_R16_UINT);
 }
 
-std::shared_ptr<StorageTexture> StorageTexture::CreateWithStorageFormat(const Context& context, TextureDetiler& detiler, const GuestTextureResource& descriptor, std::uint32_t mipLevel, VkFormat storageFormat, VkFormat guestTypedViewFormat, VkFormat rawUINTViewFormat) {
+std::shared_ptr<StorageTexture> StorageTexture::CreateWithStorageFormat(const Context& context, TextureDetiler& detiler, const GuestTextureResource& descriptor, std::uint32_t mipLevel, VkFormat storageFormat, VkFormat guestTypedViewFormat, VkFormat rawUINTViewFormat, bool skipUpload, const std::vector<bool>* initialUnits) {
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     PhaseTimer timer;
     InstallUnwatchHook();
@@ -2316,8 +2330,18 @@ std::shared_ptr<StorageTexture> StorageTexture::CreateWithStorageFormat(const Co
     static_cast<void>(created);
     const MapImportGate::PublishHold publication(descriptor.baseAddress, DescribeSurface(descriptor).guestBytes);
     auto texture = std::shared_ptr<StorageTexture>(new StorageTexture(context, detiler, descriptor, mipLevel, storageFormat, guestTypedViewFormat, rawUINTViewFormat));
-    uploadReason = "first";
-    texture->upload();
+    if (skipUpload) {
+        texture->initializeLayoutForWrite();
+    } else if (initialUnits != nullptr && texture->BlockUnits() && initialUnits->size() == texture->TrackedUnits() && !std::all_of(initialUnits->begin(), initialUnits->end(), [](bool value) { return value; })) {
+        texture->initializeLayoutForWrite();
+        if (std::any_of(initialUnits->begin(), initialUnits->end(), [](bool value) { return value; })) {
+            uploadReason = "first";
+            texture->upload(initialUnits);
+        }
+    } else {
+        uploadReason = "first";
+        texture->upload();
+    }
     texture->defaultMip = mipLevel;
     texture->view = texture->createView(mipLevel, false, texture->storageFormat);
     if (const auto hook = publishHookForTest.load(std::memory_order_acquire)) hook();
@@ -4487,6 +4511,38 @@ std::vector<bool> StorageTexture::cpuUploadLayers(const std::vector<bool>& units
     }
     if (std::none_of(selected.begin(), selected.end(), [](bool value) { return value; }) || std::all_of(selected.begin(), selected.end(), [](bool value) { return value; })) return {};
     return selected;
+}
+
+void StorageTexture::initializeLayoutForWrite() {
+    uploadedKeys = DccKeys::Uncompressed;
+    filledKeys = DccKeys::Uncompressed;
+    layerOriginal.assign(trackedLayers, false);
+    auto* recorder = Recorder::Active();
+    std::unique_ptr<CommandBatch> batch;
+    VkCommandBuffer commands = VK_NULL_HANDLE;
+    if (recorder != nullptr) {
+        commands = recorder->Commands(PassBreak::Copy);
+        if (auto self = weak_from_this().lock()) keepStorageTexture(*recorder, std::move(self));
+        Recorder::CountBarriers(Recorder::CommandClass::Copy, 1);
+        if (Recorder::BarrierValidate()) {
+            const std::pair<VkImage, bool> transitioned{image, true};
+            recorder->NoteAccess(Recorder::CommandClass::Copy, Recorder::Access{{}, {}, std::span(&transitioned, 1), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT});
+        }
+    } else {
+        batch = std::make_unique<CommandBatch>(context);
+        commands = batch->Handle();
+    }
+    VkImageMemoryBarrier toGeneral{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    toGeneral.srcAccessMask = 0;
+    toGeneral.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    toGeneral.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    toGeneral.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    toGeneral.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    toGeneral.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    toGeneral.image = image;
+    toGeneral.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, descriptor.mipCount, 0, VK_REMAINING_ARRAY_LAYERS};
+    context.Function<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier")(commands, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &toGeneral);
+    if (batch) batch->SubmitAndWait();
 }
 
 void StorageTexture::upload(const std::vector<bool>* layers) {
