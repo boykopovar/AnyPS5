@@ -1393,13 +1393,13 @@ int main(int argc, char** argv) {
         HandleQueuedEvents(padInput, window);
     };
     press(SDL_CONTROLLER_BUTTON_RIGHTSHOULDER, true);
+    std::ofstream(configPath) << "ReloadInputMapping = KEY:F1\nReloadInputMapping = PAD:R1\nSDLButton:a = Circle\n";
     detach(id0);
     Require(SDL_GameControllerFromInstanceID(waitingId) != nullptr);
     padInput.Update(window);
     constexpr auto r1 = static_cast<std::uint32_t>(Pad::PadButton::R1);
     Require(Pad::ReadState(0).buttons == r1);
 
-    std::ofstream(configPath) << "ReloadInputMapping = KEY:F1\nReloadInputMapping = PAD:R1\nSDLButton:a = Circle\n";
     press(SDL_CONTROLLER_BUTTON_A, true);
     Require(Pad::ReadState(0).buttons == (r1 | static_cast<std::uint32_t>(Pad::PadButton::Cross)));
     press(SDL_CONTROLLER_BUTTON_A, false);
