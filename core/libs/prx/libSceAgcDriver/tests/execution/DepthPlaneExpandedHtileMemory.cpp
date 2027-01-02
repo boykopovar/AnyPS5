@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/ColorTargetLayout.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureSwizzleEquations.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
@@ -453,9 +454,11 @@ void TestFailedLayer(AgcDriver::VulkanDevice& device, const DepthFastClearHarnes
         second.Write(53);
         failed = FailsInHtile(layer == 0u ? first : second, flushes, kind, [&] { first.BindWith(second); });
         first.BindWith(second);
+        const auto loads = AgcDriver::Graphics::StorageTexture::OwnRefreshWork();
         const auto when = "after a first binding of two layers that could not read the HTILE of layer " + std::to_string(layer);
         first.Expect("in layer 0 " + when);
         second.Expect("in layer 1 " + when);
+        Require(AgcDriver::Graphics::StorageTexture::OwnRefreshWork() == loads, "a draw into one layer loaded a plane that the binding of both layers had left out " + when);
     }
 }
 
