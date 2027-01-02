@@ -1099,6 +1099,25 @@ class FrameIntervalSummaryTests(unittest.TestCase):
                 with self.subTest(first=first), self.assertRaisesRegex(ValueError, r"invalid number '\['"):
                     performance_compare.load_frame_intervals(path)
 
+    def test_frame_interval_diagnostics_use_physical_line_numbers(self):
+        cases = (
+            ("bad", "invalid number 'bad'", ""),
+            ('{"ms":}', "Expecting value", ""),
+            ("[FrameTiming] flip_interval_ms=bad", "invalid flip_interval_ms 'bad'",
+             "[FrameTiming] flip_interval_ms="),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "after.log"
+            for malformed, message, tail in cases:
+                path.write_text(f"\n\n\n\n16\n{malformed}\n{tail}", encoding="utf-8")
+                errors = io.StringIO()
+                with self.subTest(malformed=malformed), patch("sys.stderr", errors):
+                    with self.assertRaisesRegex(ValueError, message) as raised:
+                        performance_compare.load_frame_intervals(path)
+                    self.assertTrue(str(raised.exception).startswith(f"{path}:6: "), str(raised.exception))
+                    warning = f"warning: {path}:7: skipped unterminated frame timing record\n"
+                    self.assertEqual(errors.getvalue(), warning if tail else "")
+
     def test_invalid_frame_intervals_rejected(self):
         with tempfile.TemporaryDirectory() as directory:
             empty_path = Path(directory) / "empty.txt"
