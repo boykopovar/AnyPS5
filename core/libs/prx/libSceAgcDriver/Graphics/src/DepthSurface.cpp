@@ -6877,7 +6877,10 @@ void retireCrossedSurfaces(const DepthSurface& surface) {
         crossed.push_back(&other);
         return false;
     });
-    for (auto* other : crossed) retireStoringStale(*other, plane);
+    for (auto* other : crossed) {
+        if (other->AnyStale() && !other->StoresUnits(*other->Mirror(mirrorResource(other->target)))) continue;
+        retireStoringStale(*other, plane);
+    }
 }
 
 void bindSurface(const Context& context, DepthSurface* surface, const DepthTarget& target, bool created, bool cleared, VkImageAspectFlags htileCleared, bool depthWritten, bool stencilTested, bool stencilWritten, std::span<DepthSurface* const> drawing, bool retiled = false) {

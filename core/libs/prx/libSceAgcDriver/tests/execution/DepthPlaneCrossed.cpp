@@ -31,6 +31,7 @@
 #include <semaphore>
 #include <span>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -446,6 +447,24 @@ void TestHeldStoreUnderALaterMap(Planes& planes) {
     for (std::size_t unit = 0; unit < Units; ++unit) planes.RequireBlock(5u + unit, Newer, Texels(unit), "the third map, drawn over the end of a crossed one whose store a queued draw held back");
 }
 
+void TestMirrorThatStoresTheWholePlane(Planes& planes) {
+    planes.Begin();
+    planes.ClearHtile(0);
+    Require(planes.Map(0, 0, Older) == PlaneTexels, "the older map's draw did not cover it");
+    planes.ClearHtile(1);
+    Require(planes.Map(1, 1, Newer) == PlaneTexels, "the newer map's draw did not cover it");
+    Require(DepthSurfaceAt(planes.At(0)), "a partly crossed map was retired although its mirror cannot store the rest alone");
+    planes.Bind(20, 2);
+    const auto held = planes.Map(0, 0, Older, false, VK_COMPARE_OP_EQUAL);
+    Require(held == PlaneTexels, std::to_string(held) + " of " + std::to_string(PlaneTexels) + " samples of a partly crossed map hold its depth when its mirror stores whole planes");
+    planes.Begin();
+    planes.ClearHtile(0);
+    Require(planes.Map(2, 0, Older, true, VK_COMPARE_OP_ALWAYS, SmallExtent) == SmallTexels, "the smaller map's draw did not cover it");
+    planes.ClearHtile(1);
+    Require(planes.Map(0, 1, Newer) == PlaneTexels, "the map over the smaller one did not cover its plane");
+    Require(!DepthSurfaceAt(planes.At(2)), "a map that a newer one covers completely stayed live because its mirror stores whole planes");
+}
+
 void TestReadingKeepsTheCrossedSurface(Planes& planes) {
     planes.Begin();
     planes.ClearHtile(0);
@@ -463,8 +482,12 @@ void TestNeighboursStay(Planes& planes) {
     for (const std::size_t block : {0u, 6u, 12u}) Require(DepthSurfaceAt(planes.At(block)), "the map at block " + std::to_string(block) + " was retired by a neighbour that only touches it");
 }
 
-void TestClearNotedOnTheCrossedSurface(Planes& planes, bool whileLive, bool releasedBefore) {
+void TestClearNotedOnTheCrossedSurface(Planes& planes, bool whileLive, bool releasedBefore, bool existing) {
     planes.Begin();
+    if (existing) {
+        planes.ClearHtile(3);
+        Require(planes.Map(30, 3, Newer) == PlaneTexels, "the map that takes over the cleared HTILE did not cover its plane");
+    }
     planes.ClearHtile(0);
     Require(planes.Map(0, 0, Older) == PlaneTexels, "the map whose HTILE is cleared again did not cover its plane");
     if (whileLive) planes.ClearHtile(0);
@@ -475,8 +498,10 @@ void TestClearNotedOnTheCrossedSurface(Planes& planes, bool whileLive, bool rele
         planes.ClearHtile(2);
         Require(planes.Map(20, 2, Newer) == PlaneTexels, "the unrelated map's draw did not cover it");
     }
-    const auto covered = planes.Map(30, 0, Older, true, VK_COMPARE_OP_LESS);
-    Require(covered == PlaneTexels, std::string("a clear of the HTILE noted ") + (whileLive ? "before" : "after") + " a crossing map retired its surface did not reach the next map with that HTILE" + (releasedBefore ? " once the surface was released" : ""));
+    const std::string clear = std::string("a clear of the HTILE noted ") + (whileLive ? "before" : "after") + " a crossing map retired its surface";
+    const std::string next = std::string(existing ? "one drawn before" : "a new one") + (releasedBefore ? ", once the surface was released" : "");
+    Require(planes.Map(30, 0, Older, true, VK_COMPARE_OP_LESS) == PlaneTexels, clear + " did not reach the next map with that HTILE, " + next);
+    Require(planes.Map(30, 0, Older, false, VK_COMPARE_OP_EQUAL) == PlaneTexels, clear + " reached the next map with that HTILE again after it was drawn, " + next);
 }
 
 void TestCrossedClearDoesNotRefuseTheNewestMap(Planes& planes) {
@@ -495,7 +520,7 @@ void TestCrossedClearDoesNotRefuseTheNewestMap(Planes& planes) {
 
 }
 
-int main() {
+int main(int argc, char** argv) {
     try {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
@@ -506,6 +531,12 @@ int main() {
         if (!AgcDriver::GuestMemory::WriteWatched() || !AgcDriver::GuestMemory::Watched(planes.At(0), Blocks * Block)) {
             std::puts("skipped, guest memory has no write watch");
             return VulkanTestSkipped;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--whole-stores") {
+            TestMirrorThatStoresTheWholePlane(planes);
+            AgcDriver::Graphics::ClearDepthSurfaces(planes.Context().device);
+            std::puts("crossed depth planes stored as a whole passed");
+            return 0;
         }
         TestCrossedSurfaceStoresWhatIsLeft(planes);
         TestNewSurfaceWhileTheRestIsStored(planes);
@@ -528,7 +559,9 @@ int main() {
         TestReadingKeepsTheCrossedSurface(planes);
         TestNeighboursStay(planes);
         for (const bool whileLive : {true, false}) {
-            for (const bool releasedBefore : {true, false}) TestClearNotedOnTheCrossedSurface(planes, whileLive, releasedBefore);
+            for (const bool releasedBefore : {true, false}) {
+                for (const bool existing : {true, false}) TestClearNotedOnTheCrossedSurface(planes, whileLive, releasedBefore, existing);
+            }
         }
         TestCrossedClearDoesNotRefuseTheNewestMap(planes);
         AgcDriver::Graphics::ClearDepthSurfaces(planes.Context().device);
