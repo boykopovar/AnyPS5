@@ -621,6 +621,37 @@ class ProgressHistoryTests(unittest.TestCase):
             data = json.loads((output / "history.json").read_text(encoding="utf-8"))
         self.assertEqual([item["shader_metric"] for item in data], ["legacy", "legacy", "decoded", "decoded"])
 
+    def test_shader_metric_gaps_break_fills_and_lines_without_breaking_libraries(self):
+        def point(day, metric, done):
+            return {"date": day, "commit": "a" * 40, "shader_metric": metric,
+                    "libraries": {"done": done, "total": 4, "percent": done * 25.0},
+                    "shaders": {"done": 10, "total": 10, "percent": 100.0}}
+
+        points = [point("2026-01-01", "decoded", 1),
+                  point("2026-01-02", "legacy", 2),
+                  point("2026-01-03", "decoded", 3)]
+        svg = progress_history.chart(points)
+        ET.fromstring(svg)
+        libraries = svg.split(">System library functions</text>", 1)[1].split(">RDNA2 reference shader forms</text>", 1)[0]
+        decoded = svg.split(">RDNA2 reference shader forms</text>", 1)[1].split(">Legacy shader opcode names</text>", 1)[0]
+        self.assertEqual([len(line.split()) for line in re.findall(r'<polyline points="([^"]*)"', libraries)], [3, 3])
+        self.assertEqual(len(re.findall(r'<polygon points="[^"]*"', libraries)), 1)
+        self.assertEqual(re.findall(r'<polyline points="([^"]*)"', decoded), [])
+        self.assertEqual(re.findall(r'<polygon points="[^"]*"', decoded), [])
+        self.assertEqual(len(re.findall(r'<circle cx=', decoded)), 2)
+
+    def test_shader_panel_names_an_older_last_measurement(self):
+        points = [
+            {"date": "2026-01-01", "commit": "a" * 40, "shader_metric": "decoded",
+             "libraries": {"done": 1, "total": 2, "percent": 50.0},
+             "shaders": {"done": 1, "total": 2, "percent": 50.0}},
+            {"date": "2026-01-02", "commit": "b" * 40, "shader_metric": "legacy",
+             "libraries": {"done": 1, "total": 2, "percent": 50.0},
+             "shaders": {"done": 2, "total": 2, "percent": 100.0}},
+        ]
+        decoded = progress_history.chart(points).split(">RDNA2 reference shader forms</text>", 1)[1].split(">Legacy shader opcode names</text>", 1)[0]
+        self.assertIn("Last measured 2026-01-01; report tip 2026-01-02", decoded)
+
     def test_gfx1013_points_have_a_separate_panel_and_table(self):
         points = [
             {"date": "2026-01-01", "commit": "a" * 40, "shader_metric": "legacy",

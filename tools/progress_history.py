@@ -334,7 +334,18 @@ def chart(points):
         top = index * (TITLE + PANEL + GAP) + TITLE
         base = top + PANEL
         counts = lambda p: p[name] if metric is None else shader_counts(p, metric)
-        shown = [(x, counts(p)) for x, p in zip(xs, points) if counts(p) is not None]
+        segments, active = [], []
+        for x, point in zip(xs, points):
+            measured = counts(point)
+            if measured is None:
+                if active:
+                    segments.append(active)
+                    active = []
+            else:
+                active.append((x, measured, point))
+        if active:
+            segments.append(active)
+        shown = [(x, measured) for segment in segments for x, measured, _ in segment]
         step, peak = scale(max(p[key] for _, p in shown for key in ("done", "total")))
         py = lambda v: base - v / peak * PANEL
         out.append(f'<text x="{LEFT}" y="{top - 12}" font-size="13" font-weight="bold">{title}</text>')
@@ -346,9 +357,16 @@ def chart(points):
         done = [(x, py(p["done"])) for x, p in shown]
         total = [(x, py(p["total"])) for x, p in shown]
         line = lambda coords: " ".join(f"{x:.1f},{y:.1f}" for x, y in coords)
-        out.append(f'<polygon points="{shown[0][0]:.1f},{base} {line(done)} {shown[-1][0]:.1f},{base}" fill="{color}" opacity="0.15"/>')
-        out.append(f'<polyline points="{line(total)}" fill="none" stroke="{MUTED}" stroke-width="2" stroke-dasharray="6 4"/>')
-        out.append(f'<polyline points="{line(done)}" fill="none" stroke="{color}" stroke-width="2"/>')
+        for segment in segments:
+            if len(segment) < 2:
+                continue
+            segment_done = [(x, py(counts["done"])) for x, counts, _ in segment]
+            segment_total = [(x, py(counts["total"])) for x, counts, _ in segment]
+            out.append(f'<polygon points="{segment[0][0]:.1f},{base} {line(segment_done)} '
+                       f'{segment[-1][0]:.1f},{base}" fill="{color}" opacity="0.15"/>')
+            out.append(f'<polyline points="{line(segment_total)}" fill="none" stroke="{MUTED}" '
+                       'stroke-width="2" stroke-dasharray="6 4"/>')
+            out.append(f'<polyline points="{line(segment_done)}" fill="none" stroke="{color}" stroke-width="2"/>')
         if len(shown) <= MAX_DOTS:
             out += [f'<circle cx="{x:.1f}" cy="{y:.1f}" r="3" fill="{color}"/>' for x, y in done]
         last = shown[-1][1]
@@ -356,6 +374,10 @@ def chart(points):
         out.append(f'<text x="{WIDTH - RIGHT + 8}" y="{declared_y + 4:.1f}" fill="{MUTED}">Declared {last["total"]:,}</text>'
                    f'<text x="{WIDTH - RIGHT + 8}" y="{implemented_y + 4:.1f}" fill="{TEXT}" font-weight="bold">'
                    f'<tspan fill="{color}">\u25cf</tspan> Implemented {last["done"]:,} ({last["percent"]:.0f}%)</text>')
+        latest_date = segments[-1][-1][2]["date"]
+        if metric is not None and latest_date != points[-1]["date"]:
+            out.append(f'<text x="{WIDTH - RIGHT + 8}" y="{top + 52}" fill="{MUTED}">'
+                       f'Last measured {latest_date}; report tip {points[-1]["date"]}</text>')
         for (left, right), (_, p) in zip(zip(edges, edges[1:]), zip(xs, points)):
             measured = counts(p)
             if measured is None:
