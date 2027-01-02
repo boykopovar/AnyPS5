@@ -4125,7 +4125,7 @@ void ShaderResources::buildPrepare(std::span<const CompiledShader> shaders, cons
         // collects cost the same wherever they run.
         if (precollectImages()) phase(BuildPhase::Precollect);
         if (drawBuild && !usesBda && std::all_of(allocations.begin(), allocations.end(), [&](const Allocation& allocation) { return !allocation.guest || allocation.pushByte >= 0 || (allocation.dataAllocation >= 0 && allocation.dataByte < allocations[static_cast<std::size_t>(allocation.dataAllocation)].size); })) guestMemory.AllowAdjustedRegions();
-        requireGuestBuffers({}, !unlockedPrepare);
+        requireGuestBuffers({}, unlockedPrepare ? BufferPhase::UnlockedPrepare : BufferPhase::Record);
         guestMemory.UploadPrepare(usesBda);
         timing.uploadMs = phase(BuildPhase::Upload);
         splitSets = SplitsSets(context, shaders);
@@ -6577,12 +6577,13 @@ void ShaderResources::reportVerifiedWork(const ProofWorkTrace& work) const {
     std::fprintf(stderr, "[epoch-proofs] verify: the full proof behind a reused proof did work the exit skipped: %llu CPU write syncs, %llu storage image uploads (the set's storage images: %s; %zu sampled textures)\n", static_cast<unsigned long long>(work.Count(ProofWork::CpuWriteSync)), static_cast<unsigned long long>(work.Count(ProofWork::StorageUpload)), images.empty() ? "none" : images.c_str(), textures.size());
 }
 
-bool ShaderResources::Revalidate(std::span<const CompiledShader> shaders, ProofReport* report) {
+bool ShaderResources::Revalidate(std::span<const CompiledShader> shaders, ProofReport* report, std::span<const MovedBuffer> moved) {
     if (!registeredImageViewsCurrent(registeredImageViews)) {
         if (report != nullptr) *report = {ProofPath::Full, ProofFailure::Other};
         proved.epoch = 0;
         return false;
     }
+    requireGuestBuffers(moved, BufferPhase::Revalidate);
     if (EpochProofs() && !perUseTextures) {
         static const bool noFastRevalidate = std::getenv("APS5_NO_FAST_REVALIDATE") != nullptr;
         const auto stamp = currentExitStamp();
@@ -10774,7 +10775,7 @@ void ShaderResources::prepareFaultSlot() const {
     }
 }
 
-void ShaderResources::requireGuestBuffers(std::span<const MovedBuffer> moved, bool claim) const {
+void ShaderResources::requireGuestBuffers(std::span<const MovedBuffer> moved, BufferPhase phase) const {
     const auto visit = [&](auto&& check) {
         for (std::size_t index = 0; index < allocations.size(); ++index) {
             const auto& item = allocations[index];
@@ -10786,12 +10787,13 @@ void ShaderResources::requireGuestBuffers(std::span<const MovedBuffer> moved, bo
     };
     bool claimed = false;
     visit([&](const Allocation& item, std::uint64_t address, std::size_t bytes) {
-        RequireNoResidentDepthRead_nid_no_patch(address, bytes, htileClear, true, item.written ? DepthReadCause::Write : DepthReadCause::Access);
+        const auto read = phase == BufferPhase::Revalidate ? DepthReadCause::CachedRead : DepthReadCause::Access;
+        RequireNoResidentDepthRead_nid_no_patch(address, bytes, htileClear, true, item.written ? DepthReadCause::Write : read);
         PublishMultisampleColorUnderGpuRead_nid_no_patch(address, bytes);
         if (item.stored && StoreClaimsMultisampleTargets(address, bytes)) claimed = true;
         else RequireNoMultisampleColorTarget(address, bytes, "a shader buffer access");
     });
-    if (!claimed || !claim) return;
+    if (!claimed || phase != BufferPhase::Record) return;
     visit([&](const Allocation& item, std::uint64_t address, std::size_t bytes) {
         if (!item.stored) return;
         ClaimMultisampleTargetsUnderStore(address, bytes);

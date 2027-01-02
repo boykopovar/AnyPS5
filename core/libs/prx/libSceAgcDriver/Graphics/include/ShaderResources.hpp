@@ -368,7 +368,6 @@ public:
     VkDescriptorSetLayout FragmentLayout() const { return fragment.layout; }
     bool SplitSets() const { return splitSets; }
     PipelineSetLayouts SetLayouts() const { return {_layout, fragment.layout, splitSets, layoutKey, fragmentLayoutKey}; }
-    void RequireGuestBuffers() const { requireGuestBuffers(); }
     void Bind(VkCommandBuffer commands, VkPipelineBindPoint bindPoint, VkPipelineLayout layout) const;
     struct DrawBindings {
         DrawBindings() = default;
@@ -438,6 +437,7 @@ public:
     void BindDrawUse(VkCommandBuffer commands, VkPipelineLayout layout, const DrawUse* use) const;
     void PrepareDrawUse(const DrawUse* use) const;
     void RecordDrawUse(VkCommandBuffer commands, VkPipelineLayout layout, const DrawUse* use) const;
+    void RequireGuestBuffers(std::span<const MovedBuffer> moved = {}) const { requireGuestBuffers(moved); }
     std::shared_ptr<DrawBindings> PrepareDrawBindings(Recorder& recorder, std::span<const MovedBuffer> moved = {}, bool movedOnly = false, const BdaResources* faultRecord = nullptr, DrawUse* use = nullptr) const;
     void RetainDrawBindings(Recorder& recorder, const std::shared_ptr<DrawBindings>& bindings, const DrawUse* use) const;
     std::optional<std::vector<MovedBuffer>> MovedReadOnlyBuffers(std::span<const CompiledShader> shaders, Recorder& recorder, const ColorTarget* target) const;
@@ -571,13 +571,13 @@ public:
         ProofFailure failure = ProofFailure::None;
         bool audited = false;
     };
-    bool Revalidate(std::span<const CompiledShader> shaders, ProofReport* report = nullptr);
+    bool Revalidate(std::span<const CompiledShader> shaders, ProofReport* report = nullptr, std::span<const MovedBuffer> moved = {});
     static bool EpochProofs();
     void AgeLastFullWalkForTest(std::chrono::steady_clock::duration age) { lastFullWalk = std::chrono::steady_clock::now() - age; }
-    bool Revalidate(const CompiledShader& shader, ProofReport* report = nullptr) { return Revalidate(std::span<const CompiledShader>(&shader, 1), report); }
+    bool Revalidate(const CompiledShader& shader, ProofReport* report = nullptr, std::span<const MovedBuffer> moved = {}) { return Revalidate(std::span<const CompiledShader>(&shader, 1), report, moved); }
     // The proof a recipe hit runs on its template (design_cpu_final M4): Revalidate by that name.
-    bool ProveCurrent(std::span<const CompiledShader> shaders, ProofReport* report = nullptr) { return Revalidate(shaders, report); }
-    bool ProveCurrent(const CompiledShader& shader, ProofReport* report = nullptr) { return Revalidate(shader, report); }
+    bool ProveCurrent(std::span<const CompiledShader> shaders, ProofReport* report = nullptr, std::span<const MovedBuffer> moved = {}) { return Revalidate(shaders, report, moved); }
+    bool ProveCurrent(const CompiledShader& shader, ProofReport* report = nullptr, std::span<const MovedBuffer> moved = {}) { return Revalidate(shader, report, moved); }
     // FNV over the ShaderData/FlattenedSrt words, in binding order: of this object's data buffers
     // as the recorded work will find them (maintained by addDataBuffer and RefreshData), and of a
     // compiled shader's descriptors. A recipe hit refreshes the template iff the two differ.
@@ -771,7 +771,8 @@ private:
     // is its bufferAtomic (see GuestBufferMemory::AddWritable).
     std::size_t addGuestBuffer(const ShaderRecompiler::DescriptorBinding& binding, std::uint32_t element, const ColorTarget* target, std::uint64_t indexAddress, std::size_t indexBytes, bool written, bool atomic, bool read, std::uint32_t extent);
     std::size_t addDataBuffer(std::span<const std::uint32_t> words);
-    void requireGuestBuffers(std::span<const MovedBuffer> moved = {}, bool claim = true) const;
+    enum class BufferPhase { Record, UnlockedPrepare, Revalidate };
+    void requireGuestBuffers(std::span<const MovedBuffer> moved = {}, BufferPhase phase = BufferPhase::Record) const;
     bool movedInPlace(Recorder& recorder, const Allocation& item, std::uint64_t address, std::uint64_t size, MovedBuffer& entry, bool counted = true) const;
     // Stage A: the layout entry of an image binding (samplers are taken at once, the sampler cache
     // locks itself); stage B looks the sampled textures and storage images up (resolveImageBinding).
