@@ -29,9 +29,12 @@ def main(argv=None):
         if start < end:
             leading_unmapped_ranges.append({"section_rva": start, "start": start, "end": end, "size": end - start})
     unmapped_byte_count = sum(section["size"] for section in leading_unmapped_ranges)
+    code_symbol_count = sum(len(section["symbols"]) for section in code)
+    empty_code_range_count = sum(not section["symbols"] for section in code)
     try:
         print(json.dumps({"image_base": module.image_base, "size": module.size, "timestamp": module.timestamp,
                           "symbol_source": "exports" if module.exported else "coff",
+                          "code_symbol_count": code_symbol_count, "empty_code_range_count": empty_code_range_count,
                           "leading_unmapped_ranges": leading_unmapped_ranges,
                           "unmapped_range_count": len(leading_unmapped_ranges),
                           "unmapped_byte_count": unmapped_byte_count, "code": code},
