@@ -1476,6 +1476,12 @@ static double AsinRational(double t) {
     return p / q;
 }
 
+static double TinyAngle(double x) {
+    const volatile double rounded = 0x1p60 + x;
+    (void)rounded;
+    return x;
+}
+
 double APS5_VABI asin_nid_no_patch(double x) {
     const double pio2_hi = 1.57079632679489655800e+00;
     const double pio2_lo = 6.12323399573676603587e-17;
@@ -1491,10 +1497,7 @@ double APS5_VABI asin_nid_no_patch(double x) {
         return (x - x) / (x - x);
     }
     if (ix < 0x3fe00000) {
-        if (ix < 0x3e500000) {
-            if ((bits << 1) != 0) std::feraiseexcept(FE_INEXACT);
-            return x;
-        }
+        if (ix < 0x3e500000) return TinyAngle(x);
         return x + x * AsinRational(x * x);
     }
     const double t = (1.0 - std::fabs(x)) * 0.5;
@@ -2001,10 +2004,7 @@ double APS5_VABI atan_nid_no_patch(double x) {
         return hx > 0 ? atanhi[3] + atanloInfinity : -atanhi[3] - atanloInfinity;
     }
     if (ix < 0x3fdc0000) {
-        if (ix < 0x3e400000) {
-            if ((bits << 1) != 0) std::feraiseexcept(FE_INEXACT);
-            return x;
-        }
+        if (ix < 0x3e400000) return TinyAngle(x);
         id = -1;
     } else {
         x = std::fabs(x);
