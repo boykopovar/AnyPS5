@@ -473,8 +473,7 @@ struct LaneValues {
 // Spilled SGPRs written with v_writelane inside divergent control flow reach their v_readlane through
 // per-lane exec selects and loop phis. Lane `lane` of such a vector can only hold what some WriteLane
 // stored to that lane, so the read is collected as the set of those stored values; operands that
-// enter through a phi without any lane write (the spill slot's initial contents) are never read back,
-// unless an earlier split part saved them.
+// enter through a phi without any lane write (the spill slot's initial contents) are never read back.
 // A stored value computed from the read itself (a spilled loop counter) is not a fixed value.
 // A scalar phi whose operands are all `read` itself or members of `candidates` adds nothing new.
 void collectLaneValues(IrValue* source, std::uint32_t lane, std::uint32_t waveSize, LaneValues& out) {
