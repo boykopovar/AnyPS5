@@ -1,4 +1,5 @@
 #include "prx/libkernel/include/Api.hpp"
+#include "prx/libkernel_sys/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libSceLibcInternal/include/Api.hpp"
 #include "AppArchiveFixture.hpp"
@@ -118,6 +119,8 @@ void Archive(const std::filesystem::path& root) {
         const auto suffix = std::string(1, static_cast<char>('a' + index / 10)) + static_cast<char>('0' + index % 10);
         files.emplace("sce_sys/Concurrent/" + suffix, std::vector<char>{static_cast<char>(index)});
     }
+    const std::string params = R"({"titleId":"PPSA00000","localizedParameters":{"en-US":{"titleName":"Example"}},"kernel":{"flexibleMemorySize":16777216}})";
+    files.emplace("sce_sys/param.json", std::vector<char>(params.begin(), params.end()));
     AppArchiveFixture::WriteArchive(root / "app0.zar", files, {"EmptyArchive"});
     std::ofstream eboot(root / "app0" / "eboot.bin", std::ios::binary);
     eboot << "disk";
@@ -255,6 +258,21 @@ void Directories() {
 
     const int fd = sceKernelOpen("/app0/Data", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
     Check(fd >= 0);
+    char linkBuffer[32] = "unchanged";
+    const std::string longName(256, 'n');
+    Check(pathconf_nid_postfix(("/app0/Data/" + longName).c_str(), 4) == -1 && *__error_nid_postfix() == 63);
+    Check(pathconf_nid_postfix(("/app0/Data/Missing/" + longName).c_str(), 4) == -1 && *__error_nid_postfix() == 2);
+    Check(pathconf_nid_postfix("/app0/data/SMALL.txt", 4) == 255);
+    Check(pathconf_nid_postfix("/app0/Data/", 5) == 1024);
+    Check(pathconf_nid_postfix("/app0/Data", -1) == -1 && *__error_nid_postfix() == 22);
+    Check(pathconf_nid_postfix("/app0/Data/Missing", 4) == -1 && *__error_nid_postfix() == 2);
+    Check(pathconf_nid_postfix("/app0/Data/Small.txt/child", 4) == -1 && *__error_nid_postfix() == 20);
+    Check(readlink_nid_postfix("/app0/Data/Small.txt", linkBuffer, sizeof(linkBuffer)) == -1 && *__error_nid_postfix() == 22);
+    Check(readlink_nid_postfix("/app0/Data", linkBuffer, sizeof(linkBuffer)) == -1 && *__error_nid_postfix() == 22);
+    Check(readlinkat_nid_postfix(fd, "Small.txt", linkBuffer, sizeof(linkBuffer)) == -1 && *__error_nid_postfix() == 22);
+    Check(readlinkat_nid_postfix(fd, "Missing", linkBuffer, sizeof(linkBuffer)) == -1 && *__error_nid_postfix() == 2);
+    Check(readlinkat_nid_postfix(fd, "Small.txt/child", linkBuffer, sizeof(linkBuffer)) == -1 && *__error_nid_postfix() == 20);
+    Check(std::strcmp(linkBuffer, "unchanged") == 0);
     FileStat pathStatus{};
     FileStat descriptorStatus{};
     Check(sceKernelStat("/app0/Data", &pathStatus) == 0 && sceKernelFstat(fd, &descriptorStatus) == 0);
@@ -375,6 +393,17 @@ void ArchivedDirectoryStream() {
     Check(freopen_nid_postfix("/app0/eboot.bin", "r", stream) == stream);
     errno = 0;
     Check(fgetc_nid_postfix(stream) == 'd' && ferror_nid_postfix(stream) == 0);
+    {
+        FileStream alias(stream->GetHandle());
+        Check(freopen_nid_postfix("/app0/Data", "r", stream) == stream);
+        for (FileStream* const reader : {stream, &alias}) {
+            errno = 0;
+            Check(fgetc_nid_postfix(reader) == EOF);
+            Check(errno == 21 && ferror_nid_postfix(reader) != 0 && feof_nid_postfix(reader) == 0);
+        }
+        Check(freopen_nid_postfix("/app0/eboot.bin", "r", stream) == stream);
+        Check(fgetc_nid_postfix(&alias) == 'd' && ferror_nid_postfix(&alias) == 0);
+    }
     Check(fclose_nid_postfix(stream) == 0);
 }
 
@@ -1022,11 +1051,7 @@ std::int64_t MappingPartialRead(const char* path) {
         Check(read == 77 && std::memcmp(bytes + MapPage - 77, AppArchiveFixture::Pattern(77).data(), 77) == 0);
         Check(sceKernelLseek(fd, 0, 1) == read);
     } else {
-#ifdef _WIN32
-        Check(read == static_cast<std::int64_t>(SCE_KERNEL_ERROR_EINVAL));
-#else
         Check(read == static_cast<std::int64_t>(SCE_KERNEL_ERROR_EFAULT));
-#endif
         Check(sceKernelLseek(fd, 0, 1) == 0);
     }
     Check(sceKernelClose(fd) == 0 && munmap_nid_postfix(mapping.address, MapPage * 2) == 0);
@@ -1465,7 +1490,7 @@ void Mappings(const std::filesystem::path& root) {
     const auto archivePartial = MappingPartialRead(("/app0/Mapped/" + std::to_string(BigSize) + ".bin").c_str());
     const auto plainPartial = MappingPartialRead(("/app0/Reference/" + std::to_string(BigSize) + ".bin").c_str());
 #ifdef _WIN32
-    Check(archivePartial == 77 && plainPartial == static_cast<std::int64_t>(SCE_KERNEL_ERROR_EINVAL));
+    Check(archivePartial == 77 && plainPartial == static_cast<std::int64_t>(SCE_KERNEL_ERROR_EFAULT));
 #else
     Check(archivePartial == plainPartial);
 #endif
@@ -1573,6 +1598,9 @@ int main(int argc, char** argv) {
     const auto root = AppArchiveFixture::EnterFreshRoot("anyps5-kernel-app-archive");
     if (mode == "archive") {
         Archive(root);
+        std::size_t configured = 0;
+        Check(sceKernelConfiguredFlexibleMemorySize(&configured) == 0 && configured == 16777216);
+        Check(!std::filesystem::exists(root / "app0/sce_sys/param.json"));
         ArchivedDirectoryDescriptorResolution();
         FileNumbers();
         ConcurrentArchiveDirectoryEntries();

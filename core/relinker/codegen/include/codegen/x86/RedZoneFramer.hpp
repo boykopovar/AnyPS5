@@ -49,6 +49,7 @@ struct RedZoneStoreGuards {
 
 struct RedZoneDisplacement {
     Domain::FileByteOffset Offset;
+    Domain::VirtualAddress Address;
     std::vector<std::uint8_t> Bytes;
 };
 

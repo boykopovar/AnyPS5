@@ -3,6 +3,7 @@
 #include <cstddef>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #include "prx/libc/include/HostFault.hpp"
@@ -323,10 +324,20 @@ struct QueuedDelivery {
     std::atomic<bool> posted{false};
     std::atomic<bool> closed{false};
     std::atomic<int> references{1};
+    QueuedDelivery* next = nullptr;
+    CONTEXT context{};
 };
 
+constinit std::atomic<QueuedDelivery*> retiredDeliveries{nullptr};
+
 void ReleaseQueued(QueuedDelivery* queued) {
-    if (queued != nullptr && queued->references.fetch_sub(1, std::memory_order_acq_rel) == 1) delete queued;
+    if (queued == nullptr || queued->references.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
+    queued->next = retiredDeliveries.load(std::memory_order_relaxed);
+    while (!retiredDeliveries.compare_exchange_weak(queued->next, queued, std::memory_order_release, std::memory_order_relaxed)) {}
+}
+
+void FreeRetiredDeliveries() {
+    for (auto* queued = retiredDeliveries.exchange(nullptr, std::memory_order_acquire); queued != nullptr;) delete std::exchange(queued, queued->next);
 }
 
 void SettleQueued(QueuedDelivery* queued) {
@@ -445,13 +456,19 @@ void PublishImageSlot(std::size_t slot, const ImageKinds::Entry& entry) {
 }
 
 CodeKind CachedKind(DWORD64 base) {
-    if (base == 0) return CodeKind::Guest;
     auto& images = Images();
     const auto count = std::min(images.count.load(std::memory_order_acquire), ImageKinds::Capacity);
     for (std::size_t index = 0; index < count; ++index) {
         if (const auto entry = ReadImageSlot(index); entry.base == base) return entry.kind;
     }
     return CodeKind::Unknown;
+}
+
+CodeKind CachedCodeKind(DWORD64 rip, DWORD64& image) {
+    image = ImageBase(rip);
+    if (image != 0) return CachedKind(image);
+    const bool guest = GuestArena::GuestArenaContains_nid_postfix(reinterpret_cast<const void*>(rip), 1) || GuestAllocations::GuestAllocationsTryContains_nid_no_patch(rip);
+    return guest ? CodeKind::Guest : CodeKind::Host;
 }
 
 std::atomic<DWORD64>& UnclassifiedFaultImage() {
@@ -507,8 +524,7 @@ CodeKind ClassifyImage(DWORD64 base) {
 }
 
 CodeKind RunningCode(DWORD64 rip, DWORD64& base) {
-    base = ImageBase(rip);
-    auto kind = CachedKind(base);
+    auto kind = CachedCodeKind(rip, base);
     if (kind == CodeKind::Unknown && ImageKindsFull()) kind = CodeKind::Host;
     return kind;
 }
@@ -606,14 +622,34 @@ bool InGuestImage(DWORD64 address) {
     return false;
 }
 
+bool InMappedGuestRange(DWORD64 address) {
+    return GuestArena::GuestArenaContains_nid_postfix(reinterpret_cast<const void*>(address), 1) || GuestAllocations::GuestAllocationsTryContains_nid_no_patch(address);
+}
+
+bool InRegion(const MEMORY_BASIC_INFORMATION& region, DWORD64 address) {
+    return address - reinterpret_cast<DWORD64>(region.BaseAddress) < region.RegionSize;
+}
+
+bool InMappedGuestCode(DWORD64 address, MEMORY_BASIC_INFORMATION& region) {
+    constexpr DWORD executable = PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    if (!InMappedGuestRange(address)) return false;
+    if (!InRegion(region, address) && VirtualQuery(reinterpret_cast<const void*>(address), &region, sizeof(region)) != sizeof(region)) {
+        region = {};
+        return false;
+    }
+    return region.State == MEM_COMMIT && region.Type != MEM_IMAGE && (region.Protect & executable) != 0;
+}
+
 bool ScanForGuestReturn(DWORD64 stack, DWORD64& at) {
     constexpr DWORD64 ScanBytes = 4096;
     MEMORY_BASIC_INFORMATION info{};
     if (VirtualQuery(reinterpret_cast<const void*>(stack), &info, sizeof(info)) != sizeof(info)) return false;
     const auto end = std::min(stack + ScanBytes, reinterpret_cast<DWORD64>(info.BaseAddress) + info.RegionSize);
+    MEMORY_BASIC_INFORMATION region{};
     for (; stack + sizeof(DWORD64) <= end; stack += sizeof(DWORD64)) {
         const auto value = *reinterpret_cast<const DWORD64*>(stack);
-        if (!InGuestImage(value) || !ReturnSite(value)) continue;
+        if (!InGuestImage(value) && (InRegion(info, value) || !InMappedGuestCode(value, region))) continue;
+        if (!ReturnSite(value)) continue;
         at = value;
         return true;
     }
@@ -622,16 +658,17 @@ bool ScanForGuestReturn(DWORD64 stack, DWORD64& at) {
 
 bool UnwindToGuest(CONTEXT& context, DWORD64& at, DWORD64& unknown) {
     for (int depth = 0; depth < 64; ++depth) {
-        const auto image = ImageBase(context.Rip);
-        const auto kind = CachedKind(image);
+        DWORD64 image = 0;
+        const auto kind = CachedCodeKind(context.Rip, image);
         if (kind == CodeKind::Guest) {
             at = context.Rip;
             return depth != 0 && ReturnSite(at);
         }
-        if (kind == CodeKind::Unknown && image != 0) unknown = image;
-        if (image == 0 || kind != CodeKind::Host) return false;
+        if (kind == CodeKind::Unknown) unknown = image;
+        if (kind != CodeKind::Host) return false;
         const auto rsp = context.Rsp;
         if (!StackWritable(rsp, rsp + sizeof(DWORD64))) return false;
+        if (image == 0) return ScanForGuestReturn(rsp, at);
         if (const auto* function = ImageFunction(image, context.Rip)) {
             if (PushesMachineFrame(image, function)) return false;
             void* handlerData = nullptr;
@@ -738,11 +775,11 @@ QueuedDelivery* ClaimOwnReturn(ReturnBreak& entry, DWORD self) {
     return nullptr;
 }
 
-[[noreturn]] void ReturnBreakEntry(Delivery* stored) {
-    CONTEXT context = stored->context;
-    const auto handler = stored->handler;
-    const int signum = stored->signum;
-    delete stored;
+[[noreturn]] void ReturnBreakEntry(QueuedDelivery* queued) {
+    CONTEXT context = queued->context;
+    const auto handler = queued->handler;
+    const int signum = queued->signum;
+    ReleaseQueued(queued);
     DeliverRaise(handler, signum, context);
     Aps5RedirectedExit(&context, nullptr, RtlRestoreContext);
 }
@@ -776,12 +813,14 @@ LONG CALLBACK ReturnBreakHandler(EXCEPTION_POINTERS* info) {
     ClearReturnBreak(*context);
     if (queued == nullptr) return EXCEPTION_CONTINUE_EXECUTION;
     if (context->Rip == at && !queued->taken.exchange(true, std::memory_order_acq_rel)) {
-        auto* stored = new Delivery{queued->handler, queued->signum, *context, {}, 0};
-        stored->context.ContextFlags = CONTEXT_FULL | CONTEXT_SEGMENTS;
-        stored->context.Dr0 = stored->context.Dr1 = stored->context.Dr2 = stored->context.Dr3 = stored->context.Dr6 = stored->context.Dr7 = 0;
+        auto& stored = queued->context;
+        std::memcpy(&stored, context, sizeof(CONTEXT));
+        stored.ContextFlags = CONTEXT_FULL | CONTEXT_SEGMENTS;
+        stored.Dr0 = stored.Dr1 = stored.Dr2 = stored.Dr3 = stored.Dr6 = stored.Dr7 = 0;
         context->Rsp = ((context->Rsp - RedZone - 64) & ~static_cast<DWORD64>(15)) - 8;
         context->Rip = reinterpret_cast<DWORD64>(&ReturnBreakEntry);
-        context->Rcx = reinterpret_cast<DWORD64>(stored);
+        context->Rcx = reinterpret_cast<DWORD64>(queued);
+        return EXCEPTION_CONTINUE_EXECUTION;
     }
     ReleaseQueued(queued);
     return EXCEPTION_CONTINUE_EXECUTION;
@@ -864,6 +903,7 @@ void DisarmReturnBreak(HANDLE native, ReturnArm& arm) {
 
 Attempt TryDeliver(Pthread thread, HANDLE native, GuestExceptionHandler handler, int signum, QueuedDelivery*& queued, ReturnArm* arm = nullptr) {
     alignas(16) Delivery delivery{handler, signum, {}, {}, SaveVectors ? 1u : 0u};
+    FreeRetiredDeliveries();
     if (queued == nullptr) queued = new QueuedDelivery{handler, signum, thread, GetThreadId(native)};
     UnwindGuard::Set(nullptr);
     if (const DWORD64 image = UnclassifiedFaultImage().exchange(0, std::memory_order_acq_rel); image != 0) static_cast<void>(ClassifyImage(image));
@@ -1259,8 +1299,8 @@ LONG CALLBACK FaultReturnHandler(EXCEPTION_POINTERS* info) {
     for (auto& entry : ReturnBreaks()) {
         if (entry.thread.load(std::memory_order_acquire) != self) continue;
         if ((context.EFlags & TrapFlag) != 0) break;
-        const DWORD64 image = ImageBase(context.Rip);
-        const auto kind = CachedKind(image);
+        DWORD64 image = 0;
+        const auto kind = CachedCodeKind(context.Rip, image);
         if (kind == CodeKind::Unknown) UnclassifiedFaultImage().store(image, std::memory_order_release);
         if (kind != CodeKind::Guest) break;
         if (OwnPendingFault() != nullptr) break;
@@ -1778,9 +1818,7 @@ CodeKind FrozenCode(HANDLE native, DWORD64& image) {
     CONTEXT context{};
     context.ContextFlags = CONTEXT_CONTROL;
     if (!GetThreadContext(native, &context) || RestoringContext(context.Rip)) return CodeKind::Host;
-    const auto kind = RunningCode(context.Rip, image);
-    if (kind == CodeKind::Guest && image == 0 && !GuestArena::GuestArenaContains_nid_postfix(reinterpret_cast<const void*>(context.Rip), 1)) return CodeKind::Host;
-    return kind;
+    return RunningCode(context.Rip, image);
 }
 
 }

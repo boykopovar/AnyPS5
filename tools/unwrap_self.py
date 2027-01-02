@@ -221,7 +221,7 @@ def place_segments(data, headers, records):
         last = max(recorded, key=lambda header: header["offset"])
         cursor = last["source"] + last["size"]
         trailing = [header for header in headers if header["index"] not in placed and header["vaddr"] == 0
-                    and header["type"] != PT_LOAD and header["size"] and header["offset"] > last["offset"]]
+                    and header["type"] not in (PT_LOAD, PT_PHDR, PT_TLS) and header["size"] and header["offset"] > last["offset"]]
         for header in sorted(trailing, key=lambda header: header["offset"]):
             placed.add(header["index"])
             if header["type"] == PT_NOTE:

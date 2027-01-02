@@ -307,9 +307,12 @@
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/src/DocumentMetadata.hpp"
 #include "prx/libSceNKWebKit/src/DomDocument.hpp"
+#include "prx/libSceNKWebKit/src/DomLiveRange.hpp"
 #include "prx/libSceNKWebKit/src/ElementAttributes.hpp"
 #include "prx/libSceNKWebKit/src/ElementRareData.hpp"
 #include "prx/libSceNKWebKit/src/GuardVirtualTable.hpp"
+#include "prx/libSceNKWebKit/src/HtmlFormOwner.hpp"
+#include "prx/libSceNKWebKit/src/MixedContent.hpp"
 #include "prx/libSceNKWebKit/src/UserGestureIndicatorAbi.hpp"
 #include "prx/libSceNKWebKit/src/WebCoreSettings.hpp"
 #include "prx/libSceNKWebKit/src/WtfAtomString.hpp"
@@ -344,6 +347,7 @@ struct NodeClass {
 struct DocumentStorage : HTMLDocument {
     ParserEnvironment environment;
     UnsupportedState unsupportedState;
+    FormIdObservers formIdObservers;
 };
 
 constexpr ElementName ElementsWithoutClass[] = {
@@ -557,6 +561,17 @@ void DestroyMaps(TreeScope& scope) {
     delete static_cast<OrderedMap*>(std::exchange(scope.elementsByName, nullptr));
 }
 
+void AddId(TreeScope& scope, const StringImpl& id, Element& element) {
+    AddToMap(scope.elementsById, id, element);
+    FormIdChanged(*scope.documentScope, id);
+}
+
+void RemoveId(TreeScope& scope, const StringImpl& id, Element& element) {
+    if (!scope.elementsById) return;
+    RemoveFromMap(scope.elementsById, id, element);
+    FormIdChanged(*scope.documentScope, id);
+}
+
 void SetTreeScopeRecursively(Node& root, TreeScope& newScope) {
     TreeScope& oldScope = *root.treeScope;
     if (&oldScope == &newScope) return;
@@ -574,6 +589,7 @@ void SetTreeScopeRecursively(Node& root, TreeScope& newScope) {
         ++RequireDocument(newDocument).referencingNodeCount;
         --oldDocument.referencingNodeCount;
     }
+    if (&oldDocument != &newDocument && !root.parentNode) MoveRangesOfDetachedTree(oldDocument, newDocument, root);
     DropDocumentReference(oldDocument);
 }
 
@@ -588,7 +604,7 @@ void InsertedIntoAncestor(Node& node, TreeChange change, ContainerNode& parentOf
     Element* element = As<Element>(&node);
     if (!element || !IsInTreeScope(parentOfInsertedTree) || !change.isTreeScopeChanged) return;
     TreeScope& scope = *parentOfInsertedTree.treeScope;
-    if (const StringImpl* id = AttributeValue(*element, NodeName::idAttr); id && id->length) AddToMap(scope.elementsById, *id, *element);
+    if (const StringImpl* id = AttributeValue(*element, NodeName::idAttr); id && id->length) AddId(scope, *id, *element);
     if (const StringImpl* name = AttributeValue(*element, NodeName::nameAttr); name && name->length) AddToMap(scope.elementsByName, *name, *element);
     if (change.isConnected) MetadataElementInserted(*element);
 }
@@ -597,7 +613,7 @@ void RemovedFromAncestor(Node& node, TreeChange change, ContainerNode& oldParent
     Element* element = As<Element>(&node);
     if (element && IsInTreeScope(oldParentOfRemovedTree) && change.isTreeScopeChanged) {
         TreeScope& scope = *oldParentOfRemovedTree.treeScope;
-        if (const StringImpl* id = AttributeValue(*element, NodeName::idAttr); id && id->length) RemoveFromMap(scope.elementsById, *id, *element);
+        if (const StringImpl* id = AttributeValue(*element, NodeName::idAttr); id && id->length) RemoveId(scope, *id, *element);
         if (const StringImpl* name = AttributeValue(*element, NodeName::nameAttr); name && name->length) RemoveFromMap(scope.elementsByName, *name, *element);
     }
     if (change.isConnected) node.nodeFlags &= ~NodeFlagIsConnected;
@@ -607,14 +623,21 @@ void RemovedFromAncestor(Node& node, TreeChange change, ContainerNode& oldParent
 
 void NotifyChildInserted(ContainerNode& parent, Node& child) {
     const TreeChange change{HasFlag(parent, NodeFlagIsConnected), IsInTreeScope(parent)};
-    for (const Node* node = &child; node; node = NextInTree(*node, &child))
+    for (const Node* node = &child; node; node = NextInTree(*node, &child)) {
         InsertedIntoAncestor(*const_cast<Node*>(node), change, parent);
+        auto* element = const_cast<Element*>(As<Element>(node));
+        if (element && IsFormAssociated(*element)) FormControlInserted(*element);
+    }
 }
 
 void NotifyChildRemoved(ContainerNode& oldParent, Node& child) {
     const TreeChange change{HasFlag(child, NodeFlagIsConnected), IsInTreeScope(oldParent)};
-    for (const Node* node = &child; node; node = NextInTree(*node, &child))
+    for (const Node* node = &child; node; node = NextInTree(*node, &child)) {
+        auto* element = const_cast<Element*>(As<Element>(node));
+        if (element && HasElementName(*element, ElementName::HTML_form)) FormRemoved(*element);
         RemovedFromAncestor(*const_cast<Node*>(node), change, oldParent);
+        if (element && IsFormAssociated(*element)) FormControlRemoved(*element);
+    }
 }
 
 void SetDocumentElement(Document& document, Element* element) {
@@ -688,6 +711,7 @@ void DestroyElementData(ElementData* data) {
 
 void DestroyElement(Node& node, DeletionQueue& queue) {
     auto& element = static_cast<Element&>(node);
+    ForgetFormOwner(element);
     RemoveDetachedChildren(element, queue);
     DestroyRareData(element);
     DestroyElementData(std::exchange(element.elementData, nullptr));
@@ -794,6 +818,7 @@ void AttributeAdded(Element& element, const Attribute& attribute) {
     if (!attribute.value) return;
     if (IsLinkAttribute(element, attribute)) element.nodeFlags |= NodeFlagIsLink;
     if (IsAttributeNamed(attribute, NodeName::classAttr)) ClassAttributeChanged(element);
+    if (IsAttributeNamed(attribute, NodeName::actionAttr) && HasElementName(element, ElementName::HTML_form)) CheckFormAction(element);
     const bool isWheelHandler = IsAttributeNamed(attribute, NodeName::onwheelAttr) || IsAttributeNamed(attribute, NodeName::onmousewheelAttr);
     if (isWheelHandler && (HasFlag(element, NodeFlagIsHTMLElement) || HasFlag(element, NodeFlagIsSVGElement))) UnsupportedStateOf(DocumentOf(element)).hasWheelEventHandler = true;
     if (IsAttributeNamed(attribute, NodeName::nameAttr)) {
@@ -806,7 +831,7 @@ void AttributeAdded(Element& element, const Attribute& attribute) {
     String id(attribute.value);
     if (InQuirksMode(DocumentOf(element))) id = WtfAbi::AtomLowercase(id);
     WtfAbi::Release(std::exchange(element.elementData->idForStyleResolution, LeakRef(std::move(id))));
-    if (IsInTreeScope(element) && attribute.value->length) AddToMap(element.treeScope->elementsById, *attribute.value, element);
+    if (IsInTreeScope(element) && attribute.value->length) AddId(*element.treeScope, *attribute.value, element);
 }
 
 template <typename TUnit>
@@ -877,7 +902,9 @@ const LoadedPage* LoadedPageOf(const Document& document) {
 }
 
 void LeavePage(Document& document) {
-    static_cast<DocumentStorage&>(RequireDocument(document)).environment.page->mimeType = String();
+    LoadedPage& page = *static_cast<DocumentStorage&>(RequireDocument(document)).environment.page;
+    page.mimeType = String();
+    page.lastModified.clear();
 }
 
 UnsupportedState& UnsupportedStateOf(Document& document) {
@@ -886,6 +913,10 @@ UnsupportedState& UnsupportedStateOf(Document& document) {
 
 const UnsupportedState& UnsupportedStateOf(const Document& document) {
     return UnsupportedStateOf(const_cast<Document&>(document));
+}
+
+FormIdObservers& FormIdObserversOf(Document& document) {
+    return static_cast<DocumentStorage&>(RequireDocument(document)).formIdObservers;
 }
 
 bool IsHtmlDocument(const Document& document) {
@@ -1186,6 +1217,7 @@ void ParserInsertBefore(ContainerNode& parent, Node& child, Node& nextChild) {
 
 void ParserRemoveChild(ContainerNode& parent, Node& child) {
     const Ref<Node> protectedChild(&child);
+    UpdateRangesBeforeRemoving(DocumentOf(parent), child);
     RemoveBetween(parent, child.previous, child.next, child);
     NotifyChildRemoved(parent, child);
     ChildChanged(parent, child);
@@ -1211,6 +1243,7 @@ void ParserAppendData(CharacterData& node, const String& data) {
 void TakeAllChildrenFrom(ContainerNode& newParent, ContainerNode& oldParent) {
     std::vector<Ref<Node>> children;
     for (Node* child = oldParent.firstChild; child; child = child->next) children.emplace_back(child);
+    UpdateRangesBeforeRemovingChildren(DocumentOf(oldParent), oldParent);
     while (Node* child = oldParent.firstChild) {
         const Ref<Node> protectedChild(child);
         RemoveBetween(oldParent, nullptr, child->next, *child);

@@ -113,6 +113,7 @@ static_assert(sizeof(StringViewWithUnderlyingString616) == 24);
 static_assert(offsetof(StringViewWithUnderlyingString616, underlyingString) == 0);
 static_assert(offsetof(StringViewWithUnderlyingString616, view) == 8);
 
+unsigned HashIgnoringASCIICase(const StringImpl& string);
 StringImpl* EmptyStringImpl();
 StringImpl* CreateUninitialized(unsigned length, bool is8Bit, void*& characters);
 StringImpl* TryCreateUninitialized(unsigned length, bool is8Bit, void*& characters);
