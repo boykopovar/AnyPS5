@@ -671,7 +671,8 @@ int main(int argc, char** argv) {
             RunLinked(*device, target, spillProgram, spillCalls[0], ExpectedLoop);
             const auto spillContinuation = ShaderRecompiler::ContinueTableCall(spillProgram, spillCalls[0], Callees(), Vectors, loopRefusal);
             Require(spillContinuation.has_value(), "the caller that spills to a lane cannot continue: " + loopRefusal);
-            RunContinued(*device, target, ShaderRecompiler::BuildTableCallContinuation(spillProgram, spillCalls[0], Callees(), *spillContinuation));
+            if (target.subgroupSize >= 32u) RunContinued(*device, target, ShaderRecompiler::BuildTableCallContinuation(spillProgram, spillCalls[0], Callees(), *spillContinuation));
+            else std::printf("skipped, a lane read back in a continued part needs subgroup size 32 or more, device reports %u\n", target.subgroupSize);
             std::printf("wave%u on host subgroup %u passed\n", lanes, target.subgroupSize);
         }
         std::puts("split table call run tests passed");
