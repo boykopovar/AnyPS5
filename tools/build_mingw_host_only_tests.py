@@ -75,6 +75,7 @@ def read_reply(build_dir):
     if len(configurations) != 1:
         raise ValueError(f"{index}: expected one CMake configuration, found {len(configurations)}")
     configuration = configurations[0]
+    directories = object_entries(configuration.get("directories", []), model_path, "CMake directories")
     targets = {}
     for target in object_entries(configuration.get("targets", []), model_path, "CMake target references"):
         target_id = target.get("id")
@@ -84,6 +85,11 @@ def read_reply(build_dir):
             raise ValueError(f"{model_path}: duplicate CMake target id {target_id!r}")
         target_path = reply_dir / target["jsonFile"]
         targets[target_id] = target_document(read_cmake_reply(target_path), target_path)
+        folders, index = [], target.get("directoryIndex") if directories else None
+        while index is not None:
+            folders.append(directories[index]["source"])
+            index = directories[index].get("parentIndex")
+        targets[target_id]["folders"] = folders
     return Path(model["paths"]["source"]).resolve(), targets
 
 

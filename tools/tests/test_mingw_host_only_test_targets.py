@@ -69,6 +69,16 @@ class HostOnlyTargets(unittest.TestCase):
     def tearDown(self):
         self.temporary.cleanup()
 
+    def test_a_target_names_the_folders_that_lead_to_it(self):
+        build = self.fixture([self.target("host_tests")])
+        path = build / ".cmake/api/v1/reply/codemodel.json"
+        model = json.loads(path.read_text(encoding="utf-8"))
+        model["configurations"][0]["targets"][0]["directoryIndex"] = 2
+        model["configurations"][0]["directories"] = [{"source": "."}, {"source": "core/libs", "parentIndex": 0}, {"source": "3rdparty/one", "parentIndex": 1}]
+        path.write_text(json.dumps(model), encoding="utf-8")
+        _, targets = build_mingw_host_only_tests.read_reply(build)
+        self.assertEqual([target["folders"] for target in targets.values()], [["3rdparty/one", "core/libs", "."]])
+
     def test_selects_current_reply_even_if_an_old_index_has_a_later_mtime(self):
         build = self.fixture([self.target("host_tests")])
         reply = build / ".cmake/api/v1/reply"
