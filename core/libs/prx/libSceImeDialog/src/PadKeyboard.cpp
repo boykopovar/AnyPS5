@@ -706,7 +706,8 @@ PadKeyboardResult PadKeyboardStep(PadKeyboardState& state, const PadSample& samp
         state.previousStick = {};
     }
     const double time = std::chrono::duration<double>(now - state.origin).count();
-    state.heldAtOpen &= sample.buttons;
+    const bool l2Released = (sample.buttons & PadButtonL2) == 0 && static_cast<double>(sample.l2) / 255.0 <= PadTriggerRelease;
+    state.heldAtOpen &= sample.buttons | (l2Released ? 0u : PadButtonL2);
     const std::uint32_t buttons = sample.buttons & ~state.heldAtOpen;
     if (state.stickHeldAtOpen && !deflected) state.stickHeldAtOpen = false;
     const bool stickUsable = !state.stickHeldAtOpen;
@@ -775,8 +776,7 @@ PadKeyboardResult PadKeyboardStep(PadKeyboardState& state, const PadSample& samp
     const bool r1Repeat = repeatButton(down(PadButtonR1), pressed(PadButtonR1), time, state.r1).pressed;
     const bool l2Down = down(PadButtonL2);
     const bool l2Edge = pressed(PadButtonL2);
-    const double l2Analog = std::max(static_cast<double>(sample.l2) / 255.0, l2Down ? 1.0 : 0.0);
-    if (!l2Down && l2Analog <= PadTriggerRelease) state.l2Armed = true;
+    if (l2Released) state.l2Armed = true;
     bool l2Pressed = false;
     if (state.l2Armed && l2Edge) {
         state.l2Armed = false;
