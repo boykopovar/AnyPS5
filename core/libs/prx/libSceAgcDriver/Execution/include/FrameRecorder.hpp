@@ -11,6 +11,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <exception>
@@ -103,6 +104,10 @@ public:
     };
     static void SetStartIdleWaitForTest(std::function<bool()> wait);
     static void SetBeforeSnapshotForTest(std::function<void()> observer);
+    static void SetBeforeSnapshotValidationForTest(std::function<void()> action);
+    static void SetSnapshotReadForTest(std::function<void(std::uint64_t, std::span<std::byte>)> action);
+    static void SetAdmissionWaitForTest(std::function<void()> wait);
+    static void SetStartDiscardForTest(std::function<void()> action);
     static void SetAliasReadableForTest(std::function<bool(std::uint64_t, std::uint64_t)> readable);
     static bool NotingGpuStoresForTest();
     static bool WaitWhileProgressing(const std::function<bool(std::chrono::milliseconds)>& wait, const std::function<std::pair<std::uint64_t, std::uint64_t>()>& progress, std::chrono::milliseconds stall);
@@ -110,6 +115,7 @@ public:
 
 private:
     enum class State { Waiting, Recording, Done };
+    enum class StartRefusal { None, Accepting, NotIdle, TitleWait, NotSettled, NotResumable, ChangedDuringSnapshot, SnapshotCommands, SnapshotWait };
 
     struct Range {
         std::uint64_t address = 0;
@@ -150,13 +156,16 @@ private:
     void writeRange(Range& range);
     static void collectShaderPages(std::span<const Shader* const> shaders, std::set<std::uint64_t>& blocks, std::set<std::uint64_t>& hostPages, const std::function<bool(const void*, void*, std::size_t)>& read);
     void writeDelta(std::span<Span> spans, std::span<const std::pair<std::uint64_t, std::uint64_t>> hostSpans, std::span<const std::size_t> added = {}, std::optional<std::uint32_t> releasing = std::nullopt);
-    void frameBoundaryLocked();
+    void refuseStart(StartRefusal kind, const std::string& reason);
+    std::pair<std::uint64_t, std::uint64_t> progress() const;
+    std::unique_lock<std::mutex> lockAdmissions();
+    bool frameBoundaryLocked(std::unique_lock<std::mutex>& lock, bool mayStart = true);
     bool triggered();
-    void start();
+    void start(std::unique_lock<std::mutex>& lock);
     void finish();
     void recordHostDepthPlanes();
-    void snapshot(Range& range);
-    void snapshotAliases(const AliasFragments& mappings);
+    void snapshot(Range& range, const std::function<void(std::uint64_t, std::span<const std::byte>)>& inspect);
+    void snapshotAliases(const AliasFragments& mappings, const std::function<void(std::uint64_t, std::span<const std::byte>)>& inspect);
     static bool aliasReadable(const Range& range);
     void seedComparedBytes(std::uint64_t address, std::span<const std::byte> bytes);
     void updateCapturedBytes(std::uint64_t address, std::span<const std::byte> bytes);
@@ -181,7 +190,10 @@ private:
     std::uint64_t atBoundary = 0;
     std::uint64_t frames = DefaultFrames;
     bool beforeFirstSubmit = false;
+    std::chrono::milliseconds busyStart{0};
     std::mutex mutex;
+    std::condition_variable admissionsChanged;
+    bool holdingAdmissions = false;
     State state = State::Waiting;
     std::unique_ptr<FrameCaptureWriter> writer;
     std::vector<FrameCall> prologue;
@@ -210,10 +222,17 @@ private:
     std::uint64_t recordedCalls = 0;
     std::uint64_t startAttempts = 0;
     std::chrono::milliseconds stall{DefaultStallMilliseconds};
-    std::atomic<std::uint64_t> unrecordedAccepts{0};
+    StartRefusal reportedRefusal = StartRefusal::None;
+    std::vector<std::uint64_t> finishedBeforeStart;
+    std::uint64_t inFlightAtStart = 0;
+    std::uint64_t unrecordedAccepts = 0;
     std::function<void()> settlementWaitObserver;
     inline static std::function<bool()> startIdleWaitForTest;
     inline static std::function<void()> beforeSnapshotForTest;
+    inline static std::function<void()> beforeSnapshotValidationForTest;
+    inline static std::function<void(std::uint64_t, std::span<std::byte>)> snapshotReadForTest;
+    inline static std::function<void()> admissionWaitForTest;
+    inline static std::function<void()> startDiscardForTest;
     inline static std::function<bool(std::uint64_t, std::uint64_t)> aliasReadableForTest;
     std::uint64_t unreadableBytes = 0;
     std::uint64_t hostOnlySampleBytes = 0;

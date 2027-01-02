@@ -130,6 +130,36 @@ private:
     std::map<std::uint64_t, Group> groups;
 };
 
+class FrameSnapshotPieces {
+public:
+    FrameSnapshotPieces(std::uint64_t address, std::uint64_t bytes) : next(address), end(address + bytes) {}
+
+    template <typename Visit>
+    void Add(std::uint64_t address, std::span<const std::byte> bytes, Visit&& visit) {
+        const auto first = std::max(address, next);
+        const auto stop = std::min(address + bytes.size(), end);
+        if (first >= stop) return;
+        const auto piece = bytes.subspan(first - address, stop - first);
+        if (first != next) {
+            ahead.try_emplace(first, piece.begin(), piece.end());
+            return;
+        }
+        visit(piece);
+        next = stop;
+        for (auto held = ahead.begin(); held != ahead.end() && held->first == next; held = ahead.erase(held)) {
+            visit(std::span<const std::byte>(held->second));
+            next += held->second.size();
+        }
+    }
+
+    bool Complete() const { return next == end; }
+
+private:
+    std::uint64_t next;
+    std::uint64_t end;
+    std::map<std::uint64_t, std::vector<std::byte>> ahead;
+};
+
 struct FrameRangeAccess {
     static constexpr std::uint32_t Readable = 1;
     static constexpr std::uint32_t Writable = 2;
@@ -188,7 +218,8 @@ public:
 
     static constexpr std::uint32_t CallsVersion = 6;
 
-    explicit FrameCaptureWriter(const std::filesystem::path& directory, int level = 1, std::uint64_t cacheBudget = CachedDeltaBytes, std::uint32_t callsFormat = CallsVersion);
+    explicit FrameCaptureWriter(const std::filesystem::path& directory, int level = 1, std::uint64_t cacheBudget = CachedDeltaBytes, std::uint32_t callsFormat = CallsVersion, bool stage = false);
+    ~FrameCaptureWriter();
     FrameCaptureWriter(const FrameCaptureWriter&) = delete;
     FrameCaptureWriter& operator=(const FrameCaptureWriter&) = delete;
 
@@ -197,6 +228,7 @@ public:
     std::uint64_t WriteSnapshot(std::uint64_t address, std::span<const std::byte> bytes);
     void WriteDelta(std::uint64_t group, std::uint64_t completed, std::uint64_t address, std::span<const std::byte> bytes);
     void WriteReference(std::uint64_t index, std::uint64_t address, std::span<const std::byte> pixels);
+    void Publish();
     void Finish(std::string_view header);
 
     std::uint64_t RawBytes() const;
@@ -218,8 +250,12 @@ private:
     std::vector<std::byte> compress(std::span<const std::byte> bytes) const;
     void cacheDelta(const DeltaKey& key, std::uint64_t offset, std::uint64_t compressedBytes, std::shared_ptr<const std::vector<std::byte>> bytes);
 
+    void removeStaging() noexcept;
+
     std::filesystem::path directory;
+    std::filesystem::path staging;
     int level;
+    bool createdDirectory = false;
     mutable std::mutex mutex;
     std::ofstream calls;
     std::ofstream memory;

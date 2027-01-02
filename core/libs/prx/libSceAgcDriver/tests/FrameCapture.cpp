@@ -1,10 +1,14 @@
 #include "prx/libSceAgcDriver/Execution/include/FrameCapture.hpp"
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
+#include <memory>
 #include <stdexcept>
 #include <span>
 #include <string>
@@ -421,6 +425,101 @@ void testResumedCalls(const std::filesystem::path& directory) {
     }
 }
 
+void testSnapshotPieces() {
+    constexpr std::uint64_t Base = 0x10000;
+    constexpr std::size_t Piece = 64;
+    std::vector<std::byte> memory(6 * Piece);
+    for (std::size_t index = 0; index < memory.size(); ++index) memory[index] = static_cast<std::byte>(index * 7u + 1u);
+    const auto read = [&](std::size_t first, std::size_t count, std::span<const std::size_t> order) {
+        AgcDriver::FrameSnapshotPieces pieces(Base + first, count);
+        std::vector<std::byte> result;
+        for (const auto piece : order) {
+            pieces.Add(Base + piece * Piece, std::span(memory).subspan(piece * Piece, Piece), [&](std::span<const std::byte> bytes) { result.insert(result.end(), bytes.begin(), bytes.end()); });
+        }
+        return std::pair(pieces.Complete(), result);
+    };
+    const std::array<std::size_t, 6> ascending{0, 1, 2, 3, 4, 5};
+    const std::array<std::size_t, 6> aliased{0, 2, 4, 1, 3, 5};
+    const std::array<std::size_t, 6> descending{5, 4, 3, 2, 1, 0};
+    for (const auto& order : {ascending, aliased, descending}) {
+        for (const auto& [first, count] : {std::pair<std::size_t, std::size_t>{0, memory.size()}, {Piece - 4, 8}, {Piece + 12, 3 * Piece}, {2 * Piece, Piece}, {5 * Piece + 8, 16}}) {
+            const auto [complete, bytes] = read(first, count, order);
+            check(complete && std::ranges::equal(bytes, std::span(memory).subspan(first, count)), "snapshot pieces do not give a range of " + std::to_string(count) + " bytes at " + std::to_string(first) + " back in address order");
+        }
+    }
+    const std::array<std::size_t, 5> missing{0, 2, 4, 3, 5};
+    check(!read(Piece - 4, 8, missing).first && !read(0, memory.size(), missing).first, "a range with an unread piece counts as complete");
+    check(read(2 * Piece, 2 * Piece, missing).first, "an unread piece outside a range keeps it incomplete");
+}
+
+std::string fileText(const std::filesystem::path& path) {
+    std::ifstream file(path, std::ios::binary);
+    check(file.is_open(), "cannot open " + path.string());
+    return {std::istreambuf_iterator<char>(file), {}};
+}
+
+std::unique_ptr<FrameCaptureWriter> stagedWriter(const std::filesystem::path& directory) {
+    return std::make_unique<FrameCaptureWriter>(directory, 1, FrameCaptureWriter::CachedDeltaBytes, FrameCaptureWriter::CallsVersion, true);
+}
+
+void testStagedCapture(const std::filesystem::path& directory) {
+    constexpr std::uint64_t Bytes = 2u * FrameCaptureWriter::BlockBytes;
+    constexpr auto Readable = AgcDriver::FrameRangeAccess::Readable;
+    constexpr auto Widened = AgcDriver::FrameRangeAccess::Readable | AgcDriver::FrameRangeAccess::Gpu;
+    const std::array names{FrameCaptureWriter::CallsName, FrameCaptureWriter::MemoryName, FrameCaptureWriter::HeaderName};
+    const auto entries = [&] { return std::distance(std::filesystem::directory_iterator(directory), std::filesystem::directory_iterator()); };
+    const auto old = filled(FrameCaptureWriter::BlockBytes, 20);
+    {
+        FrameCaptureWriter writer(directory);
+        writer.WriteDelta(1, 1, DeltaAddress, old);
+        writer.Finish("{\"previous\":1}");
+    }
+    std::array<std::string, names.size()> previous;
+    for (std::size_t index = 0; index < names.size(); ++index) previous[index] = fileText(directory / names[index]);
+    const auto unchanged = [&](const std::string& what) {
+        for (std::size_t index = 0; index < names.size(); ++index) check(fileText(directory / names[index]) == previous[index], what + " changed the previous " + std::string(names[index]));
+        check(entries() == static_cast<std::ptrdiff_t>(names.size()), what + " left files beside the previous capture");
+    };
+    {
+        const auto writer = stagedWriter(directory);
+        writer->WriteDelta(1, 1, DeltaAddress, filled(FrameCaptureWriter::BlockBytes, 21));
+    }
+    unchanged("an abandoned staged capture");
+    {
+        const auto writer = stagedWriter(directory);
+        writer->WriteDelta(1, 1, DeltaAddress, filled(FrameCaptureWriter::BlockBytes, 22));
+        writer->Finish("{\"failed\":1}");
+    }
+    unchanged("a staged capture that finished before it was published");
+
+    const auto first = filled(FrameCaptureWriter::BlockBytes, 23);
+    const auto second = filled(FrameCaptureWriter::BlockBytes, 24);
+    const auto calls = sampleCalls();
+    {
+        const auto writer = stagedWriter(directory);
+        const auto range = writer->WriteRange(DeltaAddress, Bytes, FrameRangeKind::Watched, 2, Readable);
+        writer->WriteDelta(1, 1, DeltaAddress, first);
+        writer->WriteCall(calls[0]);
+        writer->Publish();
+        writer->WriteRange(DeltaAddress, Bytes, FrameRangeKind::Watched, 2, Widened, range);
+        writer->WriteDelta(2, 2, DeltaAddress, first);
+        writer->WriteDelta(3, 3, DeltaAddress, second);
+        writer->WriteDelta(4, 4, DeltaAddress, second);
+        for (std::size_t index = 1; index < calls.size(); ++index) writer->WriteCall(calls[index]);
+        writer->Finish("{\"published\":1}");
+        check(writer->SharedBytes() == first.size() + second.size(), "a published capture shares " + std::to_string(writer->SharedBytes()) + " bytes, not the two repeated deltas");
+    }
+    check(entries() == static_cast<std::ptrdiff_t>(names.size()), "a published capture left its staging files");
+    const FrameCaptureReader reader(directory);
+    check(!reader.Truncated() && reader.Version() == FrameCaptureWriter::CallsVersion && reader.Header() == "{\"published\":1}", "a published capture does not read back whole");
+    check(reader.Calls().size() == calls.size(), "a published capture reads back " + std::to_string(reader.Calls().size()) + " calls, not " + std::to_string(calls.size()));
+    for (std::size_t index = 0; index < calls.size(); ++index) check(sameCall(reader.Calls()[index], calls[index]), "call " + std::to_string(index) + " of a published capture does not round-trip");
+    check(reader.Chunks().size() == 5 && reader.Chunks().front().kind == FrameMemoryKind::Range && reader.Chunks().front().access == Widened, "a range updated after publication was not replaced in place");
+    const auto deltas = deltaChunks(reader);
+    check(deltas.size() == 4 && deltas[1].offset == deltas[0].offset && deltas[3].offset == deltas[2].offset && deltas[2].offset != deltas[0].offset, "deltas written after publication do not share the payloads of the ones before them");
+    check(reader.Read(deltas[0]) == first && reader.Read(deltas[1]) == first && reader.Read(deltas[2]) == second && reader.Read(deltas[3]) == second, "a delta of a published capture does not read back");
+}
+
 void testWriter(const std::filesystem::path& directory) {
     FrameCaptureWriter writer(directory);
     writer.Finish("{}");
@@ -579,6 +678,7 @@ int main(int argc, char** argv) {
     }
     testAllZero();
     testReadAroundRanges();
+    testSnapshotPieces();
     testRoundTrip(root / "capture");
     testTruncated(root / "capture", root / "truncated");
     testOlderVersion(root / "capture", root / "version-one", "aps5-frame-calls 1\n", 1);
@@ -587,6 +687,7 @@ int main(int argc, char** argv) {
     testCorrupt(root / "capture", root / "corrupt");
     testResumedCalls(root / "resumed");
     testWriter(root / "writer");
+    testStagedCapture(root / "staged");
     testSharedDeltas(root / "shared");
     testChangedDeltas(root / "changed");
     testEvictedDeltas(root / "evicted");
