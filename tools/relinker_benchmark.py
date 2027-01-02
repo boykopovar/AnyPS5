@@ -436,6 +436,30 @@ def summary(name, values, unit, scale):
     return "%-10s median %10.3f %s  min %10.3f  max %10.3f  spread %5.1f%%" % (name, middle / scale, unit, min(values) / scale, max(values) / scale, spread(values))
 
 
+def output_differences(results):
+    reference = results[0][0].outputs
+    differences = []
+    rounds = max(map(len, results.values()), default=0)
+    for round_index in range(rounds):
+        for arm, measurements in sorted(results.items()):
+            if (arm == 0 and round_index == 0) or round_index >= len(measurements):
+                continue
+            observed = measurements[round_index].outputs
+            for name in sorted(reference.keys() | observed.keys()):
+                expected = reference.get(name)
+                actual = observed.get(name)
+                if expected == actual:
+                    continue
+                if expected is None:
+                    detail = "added %s sha256 %s" % (name, actual)
+                elif actual is None:
+                    detail = "missing %s sha256 %s" % (name, expected)
+                else:
+                    detail = "changed %s sha256 %s -> %s" % (name, expected, actual)
+                differences.append("output mismatch round %d arm %d %s" % (round_index + 1, arm, detail))
+    return differences
+
+
 def benchmark(relinkers, image, runs, arguments, work):
     source = work / "large.elf"
     source.write_bytes(image)
@@ -473,6 +497,8 @@ def report(relinkers, results, identical):
             print("arm %d / arm 0 %-17s median x%.3f  min x%.3f  max x%.3f" % (index, name, statistics.median(ratios), min(ratios), max(ratios)))
     for name, digest in sorted(results[0][0].outputs.items()):
         print("output %s sha256 %s" % (name, digest))
+    for difference in output_differences(results):
+        print(difference)
     print("outputs identical across runs and arms: %s" % ("yes" if identical else "NO"))
 
 
