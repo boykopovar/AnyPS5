@@ -63,7 +63,6 @@ constexpr std::uint32_t M4aacConfigAdts = 0;
 constexpr std::uint32_t M4aacConfigRaw = 1;
 constexpr std::int32_t M4aacResultDecodeError = static_cast<std::int32_t>(0x80000001u);
 constexpr std::int32_t M4aacResultInsufficientData = static_cast<std::int32_t>(0x80000004u);
-constexpr std::size_t MaxInputBytes = 1024 * 1024;
 using ContextIds = std::array<std::uint32_t, 2>;
 
 union ParamBuffer {
@@ -276,6 +275,17 @@ Audiodec::DecodeResult DecodeChunk(NativeInstance& instance, const std::uint8_t*
     return instance.retry.DecodeReplacing(*instance.decoder, au, auSize, pcm, pcmSize);
 }
 
+bool LoadAccessUnit(const Audiodec::Decoder& decoder, const std::uint8_t* source, std::size_t declared, std::vector<std::uint8_t>& data) {
+    constexpr std::size_t MaxCopyStep = 64 * 1024;
+    data.clear();
+    for (std::size_t wanted; (wanted = decoder.InputBytes(data.data(), data.size(), declared)) > data.size();) {
+        const std::size_t old = data.size();
+        data.resize(old + std::min(wanted - old, MaxCopyStep));
+        if (!CopyInBytes(data.data() + old, source + old, data.size() - old)) return false;
+    }
+    return true;
+}
+
 int DecodeInternal(const void* context, std::uint32_t handle, AudiodecCtrl* ctrl, std::int32_t priority, std::uint32_t decode2) {
     if (context == nullptr) return AudiodecErrorArgument;
     if (ctrl == nullptr) return AudiodecErrorInvalidCtrlPointer;
@@ -312,27 +322,19 @@ int DecodeInternal(const void* context, std::uint32_t handle, AudiodecCtrl* ctrl
     InfoBuffer info{};
     if (const int status = LoadDecodeInfo(localCtrl, instance.codecType, info); status != 0) return status;
 
-    constexpr std::size_t MaxCopyStep = 64 * 1024;
     const auto* au = static_cast<const std::uint8_t*>(auInfo.p_au_addr);
-    std::vector<std::uint8_t> auData;
     if (decode2 != 0) {
-        if (auInfo.ui_au_size > MaxInputBytes) NotImplemented_nid_no_patch(__func__);
         const int savedErrno = errno;
         const bool readable = GuestReadable_nid_no_patch(au, auInfo.ui_au_size);
         errno = savedErrno;
         if (!readable) return AudiodecErrorInvalidAuPointer;
-        auData.resize(auInfo.ui_au_size);
-        if (!CopyInBytes(auData.data(), au, auData.size())) return AudiodecErrorInvalidAuPointer;
+    }
+    std::vector<std::uint8_t> auData;
+    if (!LoadAccessUnit(*instance.decoder, au, auInfo.ui_au_size, auData)) return AudiodecErrorInvalidAuPointer;
+    if (decode2 != 0) {
         lock.lock();
         const auto current = g_instances.find(handle);
         if (current == g_instances.end() || current->second != entry) return AudiodecErrorInvalidHandle;
-    } else {
-        for (std::size_t wanted; (wanted = instance.decoder->InputBytes(auData.data(), auData.size(), auInfo.ui_au_size)) > auData.size();) {
-            if (wanted > MaxInputBytes) NotImplemented_nid_no_patch(__func__);
-            const std::size_t old = auData.size();
-            auData.resize(old + std::min(wanted - old, MaxCopyStep));
-            if (!CopyInBytes(auData.data() + old, au + old, auData.size() - old)) return AudiodecErrorInvalidAuPointer;
-        }
     }
 
     const std::size_t bsiSize = instance.codecType == TypeAt9 ? sizeof(info.at9)
@@ -348,10 +350,10 @@ int DecodeInternal(const void* context, std::uint32_t handle, AudiodecCtrl* ctrl
     Audiodec::DecodeStatus stopStatus = Audiodec::DecodeStatus::Ok;
     bool producedAny = false;
     do {
-        const std::size_t remainingIn = auData.size() - totalConsumed;
+        if (totalConsumed != 0 && !LoadAccessUnit(*instance.decoder, au + totalConsumed, auInfo.ui_au_size - totalConsumed, auData)) break;
         const std::size_t remainingOut = pcmItem.ui_pcm_size - totalPcm.size();
         std::vector<std::uint8_t> chunkPcm;
-        const Audiodec::DecodeResult decoded = DecodeChunk(instance, auData.data() + totalConsumed, remainingIn, chunkPcm, remainingOut);
+        const Audiodec::DecodeResult decoded = DecodeChunk(instance, auData.data(), auData.size(), chunkPcm, remainingOut);
         if (decoded.status == Audiodec::DecodeStatus::Ok) {
             lastDecoded = decoded;
             totalConsumed += decoded.consumed;
@@ -359,7 +361,7 @@ int DecodeInternal(const void* context, std::uint32_t handle, AudiodecCtrl* ctrl
                 totalPcm.insert(totalPcm.end(), chunkPcm.begin(), chunkPcm.begin() + static_cast<std::ptrdiff_t>(decoded.produced));
             }
             producedAny = true;
-            if (decode2 == 0 || decoded.consumed == 0 || totalConsumed >= auData.size() || totalPcm.size() >= pcmItem.ui_pcm_size) break;
+            if (decode2 == 0 || decoded.consumed == 0 || totalConsumed >= auInfo.ui_au_size || totalPcm.size() >= pcmItem.ui_pcm_size) break;
         } else {
             stopStatus = decoded.status;
             if (!producedAny) lastDecoded = decoded;
