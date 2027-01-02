@@ -123,6 +123,16 @@ bool OnHostStack(std::uintptr_t start, std::size_t bytes) {
     if (start < low || start >= high || bytes > high - start) return false;
     return !GuestArena::GuestArenaContains_nid_postfix(reinterpret_cast<const void*>(start), bytes) || GuestArena::GuestArenaHostRegionOverlaps_nid_postfix(start, bytes);
 }
+
+bool InModuleImage(std::uintptr_t start, std::size_t bytes) {
+    void* first = nullptr;
+    void* last = nullptr;
+    return RtlPcToFileHeader(reinterpret_cast<void*>(start), &first) != nullptr && RtlPcToFileHeader(reinterpret_cast<void*>(start + bytes - 1), &last) == first;
+}
+
+bool GuardedCopyReaches(std::uintptr_t start, std::size_t bytes) {
+    return OnHostStack(start, bytes) || InModuleImage(start, bytes);
+}
 #endif
 
 bool CopyGuestBytes(void* destination, const void* source, std::size_t bytes, bool prepare = true) {
@@ -130,7 +140,7 @@ bool CopyGuestBytes(void* destination, const void* source, std::size_t bytes, bo
     if (prepare) GuestArena::GuestArenaPrepareHostRead_nid_no_patch(source, bytes);
 #ifdef _WIN32
     if (GuestArena::GuestArenaCopyOwned_nid_no_patch(reinterpret_cast<std::uintptr_t>(source), destination, bytes)) return true;
-    if (OnHostStack(reinterpret_cast<std::uintptr_t>(source), bytes) && GuestArena::GuestArenaCopyGuarded_nid_no_patch(reinterpret_cast<std::uintptr_t>(source), destination, bytes)) return true;
+    if (GuardedCopyReaches(reinterpret_cast<std::uintptr_t>(source), bytes) && GuestArena::GuestArenaCopyGuarded_nid_no_patch(reinterpret_cast<std::uintptr_t>(source), destination, bytes)) return true;
     SIZE_T copied = 0;
     return ReadProcessMemory(GetCurrentProcess(), source, destination, bytes, &copied) != 0 && copied == bytes;
 #elif defined(__linux__)
@@ -1622,7 +1632,7 @@ extern "C" bool GuestCopyOut_nid_no_patch(void* destination, const void* source,
     if (!guard.Open()) return false;
 #ifdef _WIN32
     if (GuestArena::GuestArenaStoreOwned_nid_no_patch(start, source, bytes)) return true;
-    if (OnHostStack(start, bytes) && GuestArena::GuestArenaStoreGuarded_nid_no_patch(start, source, bytes)) return true;
+    if (GuardedCopyReaches(start, bytes) && GuestArena::GuestArenaStoreGuarded_nid_no_patch(start, source, bytes)) return true;
     auto* target = static_cast<std::uint8_t*>(destination);
     const auto* from = static_cast<const std::uint8_t*>(source);
     for (auto address = start; address < start + bytes;) {
