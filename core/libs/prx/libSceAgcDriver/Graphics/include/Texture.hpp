@@ -11,6 +11,8 @@
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/UnitShadow.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/UnitFlags.hpp"
+#include <new>
+#include <cstdlib>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -273,6 +275,25 @@ private:
 
 VkFormat AttachmentProxyFormat(const Context& context, VkFormat format);
 VkFormat SrgbTwinFormat(const Context& context, VkFormat format, bool unormView = false);
+
+template <typename Value>
+struct ZeroPageAllocator {
+    using value_type = Value;
+    ZeroPageAllocator() noexcept = default;
+    template <typename Other>
+    ZeroPageAllocator(const ZeroPageAllocator<Other>&) noexcept {}
+    Value* allocate(std::size_t count) {
+        auto* memory = std::calloc(count, sizeof(Value));
+        if (memory == nullptr) throw std::bad_alloc();
+        return static_cast<Value*>(memory);
+    }
+    void deallocate(Value* memory, std::size_t) noexcept { std::free(memory); }
+    void construct(Value*) noexcept {}
+    template <typename... Arguments>
+    void construct(Value* at, Arguments&&... arguments) { ::new (static_cast<void*>(at)) Value(std::forward<Arguments>(arguments)...); }
+    template <typename Other>
+    bool operator==(const ZeroPageAllocator<Other>&) const noexcept { return true; }
+};
 
 // A guest texture a shader writes through a storage image. It is uploaded like a sampled texture;
 // after the GPU work completes its results are stored to guest memory (retiled, changed bytes only),
@@ -1032,7 +1053,7 @@ private:
     std::uint64_t guestBytes = 0;
     std::uint64_t sliceLinearBytes = 0;
     SurfaceGeometry geometry;
-    std::vector<std::byte> original;
+    std::vector<std::byte, ZeroPageAllocator<std::byte>> original;
     struct ComparedRange {
         std::uint64_t address = 0;
         std::size_t bytes = 0;

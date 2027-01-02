@@ -4595,7 +4595,7 @@ void StorageTexture::upload(const std::vector<bool>* layers) {
         forgetBorrowed(0, trackedLayers);
         stampLayers(false);
         if (filled) {
-            const auto holdPattern = [&](std::vector<std::byte>& bytes) {
+            const auto holdPattern = [&](std::span<std::byte> bytes) {
                 if (bytes.size() != guestBytes) return;
                 for (std::size_t offset = 0; offset < bytes.size(); offset += sizeof(filledPattern)) std::memcpy(bytes.data() + offset, filledPattern.data(), sizeof(filledPattern));
             };
@@ -7424,7 +7424,7 @@ void StorageTexture::cancelStoredSaves() {
 
 void StorageTexture::releaseUnheldOriginal() {
     if (original.capacity() == 0 || std::any_of(layerOriginal.begin(), layerOriginal.end(), [](bool held) { return held; })) return;
-    std::vector<std::byte>().swap(original);
+    decltype(original)().swap(original);
     comparedRanges = {};
 }
 
