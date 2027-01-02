@@ -1749,6 +1749,12 @@ void CheckUnwatchedStoreIsToldFromWatchedStore() {
     Rewatch(PageSpan(import, 4096));
     Require(!OnlyRewatchedSince(import, 4096, since), "a page stored to outside the watch reads as only rewatched");
     Require(StoredOnlyUnwatchedSince(import, 4096, since), "a page stored to outside the watch does not read as stored only there");
+    {
+        const std::array<std::uint64_t, 1> generated{since};
+        std::array<std::uint8_t, 1> rewatched{};
+        RewatchedBlocks(import, Block, generated, rewatched);
+        Require(rewatched[0] == 1, "a block stored to only outside the watch is not offered for comparison after a rewatch");
+    }
     since = TrackerGeneration();
     *reinterpret_cast<volatile std::uint8_t*>(import) = 0x33;
     BumpCollectEpoch();

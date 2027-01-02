@@ -4124,7 +4124,7 @@ void RewatchedBlocks(std::uint64_t address, std::size_t bytes, std::span<const s
             const auto stored = stamps.find(block);
             return stored != stamps.end() && stored->second > since[k];
         };
-        if (since[k] == 0 || (stamp > since[k] && stamp == found->second && !storedSince(tracker.genuineStamps) && !storedSince(tracker.unwatchedStamps))) rewatched[k] = 1;
+        if (since[k] == 0 || (stamp > since[k] && stamp == found->second && !storedSince(tracker.genuineStamps))) rewatched[k] = 1;
     }
 }
 
