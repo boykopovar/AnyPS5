@@ -35,11 +35,16 @@ jobs:
           identity=$(gh pr view "$pr" --json headRefOid,headRefName,headRepositoryOwner,headRepository --jq '[.headRefOid, .headRefName, .headRepositoryOwner.login + "/" + .headRepository.name] | @tsv') || identity=""
           [ "$identity" = "$(printf '%s\t%s\t%s' "$RUN_SHA" "$RUN_REF" "$RUN_REPO")" ] || exit 0
           marker='<!-- progress-report -->'
-          id=$(gh api "repos/$GH_REPO/issues/$pr/comments" --paginate \
-            --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"$marker\"))) | .id" | head -n1)
+          comment=$(gh api "repos/$GH_REPO/issues/$pr/comments" --paginate \
+            --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"$marker\"))) | {id, body}" | head -n1)
+          comment=${comment:-'{}'}
+          id=$(jq -r '.id // empty' <<< "$comment")
           if [ -f report.md ]; then
             printf '%s\n%s' "$marker" "$(cat report.md)" > body.md
             if [ -n "$id" ]; then
+              current=$(jq -r '.body // empty' <<< "$comment")
+              generated=$(cat body.md)
+              [ "$current" = "$generated" ] && exit 0
               gh api -X PATCH "repos/$GH_REPO/issues/comments/$id" -F body=@body.md > /dev/null
             else
               gh pr comment "$pr" --body-file body.md
