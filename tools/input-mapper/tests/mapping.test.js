@@ -61,7 +61,9 @@ test('action names and pad button categories agree with the current native parse
     const definitions = [...source.matchAll(/InputAction\{"(\w+)", Pad::InputControl::(\w+),/gu)];
     assert.deepEqual([...actions].sort(), definitions.map(match => match[1]).sort());
     assert.deepEqual([...padButtons].sort(), definitions.filter(match => match[2] === 'Button').map(match => match[1]).sort());
-    assert.match(source, /SDL_GetScancodeFromName\(keyName\.c_str\(\)\)/u);
+    const resolver = readFileSync(new URL('../../../core/libs/prx/libSceVideoOut/include/HostKey.hpp', import.meta.url), 'utf8');
+    assert.match(source, /ResolveHostKey\(keyName\.c_str\(\)\)/u);
+    assert.match(resolver, /return SDL_GetScancodeFromName\(name\);/u);
     const keyboardOnly = [...source.matchAll(/if \(action\.control == Pad::InputControl::(\w+)\) \{\s*throw std::runtime_error\("\w+ can only use a keyboard key"\);/gu)].map(match => match[1]);
     assert.deepEqual(actions.filter(action => !typesForAction(action).includes('MOUSE')).sort(), keyboardOnly.sort());
     const chordActions = source.match(/bool isEmulatorAction[\s\S]*?return true;/u)[0];

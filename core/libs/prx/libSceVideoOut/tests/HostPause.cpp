@@ -10,6 +10,8 @@
 #include <string>
 #undef main
 
+extern "C" void SDL_SetScancodeName(SDL_Scancode scancode, const char* name);
+
 namespace {
 
 void Require(bool condition, const char* reason) {
@@ -81,6 +83,18 @@ struct FakeClock {
     std::chrono::steady_clock::time_point now{std::chrono::seconds(100)};
     HostPause::Clock Get() { return [this] { return now; }; }
 };
+
+void RenamedKeyToggles() {
+    constexpr auto key = SDL_SCANCODE_APPLICATION;
+    const auto* previous = SDL_GetScancodeName(key);
+    SDL_SetScancodeName(key, "Menu");
+    const auto settings = ReadHostPauseSettings("application", nullptr);
+    SDL_SetScancodeName(key, previous);
+    HostPause pause(settings);
+    Require(!pause.HandleEvent(Key(3, SDL_SCANCODE_F9, true), 3).changed, "an unrelated key paused");
+    Require(pause.HandleEvent(Key(3, key, true), 3).paused, "the renamed Application key did not pause");
+    Require(!pause.HandleEvent(Key(3, key, true), 3).paused, "the renamed Application key did not resume");
+}
 
 void KeyToggles() {
     FakeClock clock;
@@ -189,6 +203,7 @@ int main() {
     SettingsDefault();
     SettingsKey();
     SettingsFocus();
+    RenamedKeyToggles();
     KeyToggles();
     KeyIgnored();
     NoKeyNoPause();
