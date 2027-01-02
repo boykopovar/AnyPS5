@@ -1750,7 +1750,7 @@ void EmitControlNop(SpirvValueEmitContext& context) {
 void EmitWaitcnt(SpirvValueEmitContext& ctx, const IrValue& inst) {
     auto& state = ctx.state;
     if (!inst.Flags<WaitcntFlags>().stores) return;
-    if (state.atomicReleaseFences) EmitDeviceAtomicMemoryBarrier(state, spv::MemorySemanticsUniformMemoryMask | spv::MemorySemanticsImageMemoryMask);
+    if (state.atomicReleaseFences && state.laneHalf == 0u) EmitDeviceAtomicMemoryBarrier(state, spv::MemorySemanticsUniformMemoryMask | spv::MemorySemanticsImageMemoryMask);
     if (!state.waveStoreBarriers) return;
     const auto semantics = spv::MemorySemanticsAcquireReleaseMask | spv::MemorySemanticsUniformMemoryMask | spv::MemorySemanticsImageMemoryMask;
     state.module.AddFunction(spv::OpControlBarrier, ConstantU32(state, spv::ScopeWorkgroup), ConstantU32(state, spv::ScopeWorkgroup), ConstantU32(state, semantics));

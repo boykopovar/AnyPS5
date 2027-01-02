@@ -51,14 +51,14 @@ std::uint32_t Value(const std::uint8_t* data, std::uint32_t node) {
     return Word(data, std::size_t{node} * 64u);
 }
 
-bool FencedBeforeAtomic(std::span<const std::uint32_t> words, std::uint32_t semantics) {
+std::uint32_t FencesBeforeAtomic(std::span<const std::uint32_t> words, std::uint32_t semantics) {
     std::unordered_map<std::uint32_t, std::uint32_t> constants;
-    bool fenced = false;
+    std::uint32_t fences = 0;
     for (std::size_t at = 5; at < words.size() && (words[at] >> 16u) != 0; at += words[at] >> 16u) {
         const auto op = words[at] & 0xffffu;
         if (op == spv::OpConstant) constants[words[at + 2]] = words[at + 3];
-        if (op == spv::OpMemoryBarrier) fenced |= constants.at(words[at + 1]) == spv::ScopeDevice && constants.at(words[at + 2]) == semantics;
-        if (op == spv::OpAtomicIAdd) return fenced;
+        if (op == spv::OpMemoryBarrier) fences += constants.at(words[at + 1]) == spv::ScopeDevice && constants.at(words[at + 2]) == semantics;
+        if (op == spv::OpAtomicIAdd) return fences;
     }
     throw std::runtime_error("store before atomic: the program has no atomic add");
 }
@@ -98,7 +98,10 @@ void Run(AgcDriver::VulkanDevice& device, std::uint8_t* data, bool spanned) {
     std::printf("%s: %u stale sibling loads in %u rounds\n", mode.c_str(), stale, Rounds);
     Require(stale == 0, mode + ": " + std::to_string(stale) + " lanes saw their sibling's count and then loaded the value from before its store");
     const std::uint32_t memory = device.Target().deviceAtomicWorkgroupMemoryBarriers ? spv::MemorySemanticsWorkgroupMemoryMask : spv::MemorySemanticsUniformMemoryMask | spv::MemorySemanticsImageMemoryMask;
-    if (!result.fullSubgroups) Require(FencedBeforeAtomic(result.spirv.Words(), spv::MemorySemanticsAcquireReleaseMask | memory), mode + ": no device-scope release barrier for buffers and images at s_waitcnt_vscnt before the atomic");
+    if (result.fullSubgroups) return;
+    const auto fences = FencesBeforeAtomic(result.spirv.Words(), spv::MemorySemanticsAcquireReleaseMask | memory);
+    Require(device.Target().deviceAtomicWorkgroupMemoryBarriers || fences <= 1, mode + ": " + std::to_string(fences) + " release barriers at one s_waitcnt_vscnt");
+    Require(fences != 0, mode + ": no device-scope release barrier for buffers and images at s_waitcnt_vscnt before the atomic");
 }
 
 }
