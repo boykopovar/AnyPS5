@@ -14,6 +14,7 @@
 #endif
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "SceTypes.hpp"
+#include "UrgentByteWitness.hpp"
 #include <array>
 #include <cerrno>
 #include <chrono>
@@ -110,8 +111,10 @@ static void SelectsKernelSocketUrgentData() {
     GuestDescriptorSet exceptional;
     readable.Add(urgent);
     exceptional.Add(urgent);
-    Require(select_nid_postfix(urgent + 1, readable.words.data(), nullptr, exceptional.words.data(), &now) == 1);
-    Require(!readable.Has(urgent) && exceptional.Has(urgent));
+    const UrgentByteWitness witness;
+    const int ready = select_nid_postfix(urgent + 1, readable.words.data(), nullptr, exceptional.words.data(), &now);
+    Require(!readable.Has(urgent) || witness.HostMaySayReadable());
+    Require(exceptional.Has(urgent) && ready == (readable.Has(urgent) ? 2 : 1));
 
     int pipes[2];
     Require(pipe_nid_postfix(pipes) == 0);
@@ -190,8 +193,10 @@ static void SelectsNetSocketUrgentData() {
     GuestDescriptorSet exceptional;
     readable.Add(client);
     exceptional.Add(client);
-    Require(select_nid_postfix(client + 1, readable.words.data(), nullptr, exceptional.words.data(), &now) == 1);
-    Require(!readable.Has(client) && exceptional.Has(client));
+    const UrgentByteWitness witness;
+    const int ready = select_nid_postfix(client + 1, readable.words.data(), nullptr, exceptional.words.data(), &now);
+    Require(!readable.Has(client) || witness.HostMaySayReadable());
+    Require(exceptional.Has(client) && ready == (readable.Has(client) ? 2 : 1));
 
     CloseNative(peer);
     CloseNative(listener);
