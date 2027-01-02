@@ -24,6 +24,7 @@
 #include "prx/libSceIme/include/ImeHostText.hpp"
 #include "prx/libSceIme/include/ImeInput.hpp"
 #include "prx/libSceIme/include/ImeKeyboardView.hpp"
+#include "prx/libSceIme/include/ModalDialog.hpp"
 #include "prx/libSceImeDialog/include/PadKeyboard.hpp"
 
 static_assert(sizeof(ImeEditText) == 64);
@@ -338,7 +339,7 @@ void RestoreRefusedFilteredEdit(Session& session, const std::u16string& oldText,
 }
 
 bool CommitFilteredEdit(Session& session, const std::u16string* filtered, const std::u16string& oldText,
-                        std::uint32_t oldCaret, std::uint32_t tentativeCaret, std::uint64_t committedRevision) {
+                        std::uint32_t oldCaret, std::uint32_t tentativeCaret) {
     const std::uint32_t currentCaret = session.caret;
     if (filtered) {
         if (!TextDestinationsWritable(session, filtered->size() + 1)) {
@@ -349,8 +350,7 @@ bool CommitFilteredEdit(Session& session, const std::u16string* filtered, const 
         NormalizeCaret(session);
     }
     if (session.text == oldText) {
-        if (session.committedRevision == committedRevision)
-            RestoreRefusedFilteredEdit(session, oldText, oldCaret, tentativeCaret, currentCaret);
+        RestoreRefusedFilteredEdit(session, oldText, oldCaret, tentativeCaret, currentCaret);
         return true;
     }
     if (!SyncBuffers(session)) {
@@ -1019,7 +1019,12 @@ bool ImeCapturesPad_nid_postfix() {
 }
 
 void ImePublishPad_nid_postfix(const ImeHostPad& pad) {
-    if (const ImeHostPadSink sink = g_padSink.load()) sink(pad);
+    if (const ImeHostPadSink sink = g_padSink.load()) {
+#ifdef libSceIme_EXPORTS
+        DisarmModalPad(pad);
+#endif
+        sink(pad);
+    }
 }
 
 void ImeSetHostPadSink_nid_no_patch(ImeHostPadSink sink) {
@@ -1119,6 +1124,10 @@ int APS5_VABI sceImeGetPanelSize(const Param* param, uint32_t* width, uint32_t* 
     uint32_t localWidth = 0;
     uint32_t localHeight = 0;
     PanelSize(localParam, &localWidth, &localHeight);
+    if (!GuestWritable_nid_no_patch(width, sizeof(localWidth)) ||
+        !GuestWritable_nid_no_patch(height, sizeof(localHeight))) {
+        return ErrorInvalidAddress;
+    }
     if (!GuestCopyOut_nid_no_patch(width, &localWidth, sizeof(localWidth))) return ErrorInvalidAddress;
     if (!GuestCopyOut_nid_no_patch(height, &localHeight, sizeof(localHeight))) return ErrorInvalidAddress;
     return 0;
@@ -1312,9 +1321,9 @@ int APS5_VABI sceImeUpdate(EventHandler handler) {
             const bool accepted = RunTextFilter(filter, filterText, filterMaxLength, filterMultiline, &filtered);
             std::lock_guard lock(g_imeMutex);
             if (g_session && g_session->id == sessionId) {
-                if (g_session->revision == sessionRevision) {
+                if (g_session->revision == sessionRevision && g_session->committedRevision == sessionCommittedRevision) {
                     if (!CommitFilteredEdit(*g_session, accepted ? &filtered : nullptr, filterOldText, filterOldCaret,
-                                            filterTentativeCaret, sessionCommittedRevision)) {
+                                            filterTentativeCaret)) {
                         ReconcileOneShotShift(*g_session, filterOneShotShift, filterShiftEpoch, false);
                         RefreshProjectedAfterMutation(*g_session);
                         return ErrorInvalidAddress;
@@ -1325,7 +1334,9 @@ int APS5_VABI sceImeUpdate(EventHandler handler) {
                         g_session->text = filterOldText;
                         NormalizeCaret(*g_session);
                     }
-                    ReconcileOneShotShift(*g_session, filterOneShotShift, filterShiftEpoch, false);
+                    const bool nestedCommit = g_session->revision == sessionRevision;
+                    ReconcileOneShotShift(*g_session, filterOneShotShift, filterShiftEpoch,
+                                          nestedCommit && g_session->text != filterOldText);
                 }
                 RefreshProjectedAfterMutation(*g_session);
             }

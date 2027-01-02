@@ -55,7 +55,7 @@ private:
     using Key = std::pair<std::int32_t, std::uint32_t>;
     using Unlocks = std::map<std::int32_t, std::uint64_t>;
 
-    Unlocks& record(const Key& key);
+    Unlocks& record(const Key& key, bool refresh = false);
     void save(const Key& key, const Unlocks& unlocks) const;
 
     std::filesystem::path directory;
@@ -71,6 +71,7 @@ public:
 
     void Set(std::int32_t userId, std::uint32_t serviceLabel, std::uint64_t statId, std::uint64_t value);
     std::uint64_t Raise(std::int32_t userId, std::uint32_t serviceLabel, std::uint64_t statId, std::uint64_t value);
+    std::uint64_t UpdateBits(std::int32_t userId, std::uint32_t serviceLabel, std::uint64_t statId, std::uint64_t initial, std::uint64_t mask, bool clear);
     std::uint64_t Increment(std::int32_t userId, std::uint32_t serviceLabel, std::uint64_t statId, std::uint64_t initial, std::uint64_t maximum);
     std::optional<std::uint64_t> Value(std::int32_t userId, std::uint32_t serviceLabel, std::uint64_t statId);
     std::map<std::uint64_t, std::uint64_t> Values(std::int32_t userId, std::uint32_t serviceLabel);
@@ -80,7 +81,7 @@ private:
     using Key = std::pair<std::int32_t, std::uint32_t>;
     using Stats = std::map<std::uint64_t, std::uint64_t>;
 
-    Stats& record(const Key& key);
+    Stats& record(const Key& key, bool refresh = false);
 
     std::filesystem::path directory;
     std::mutex mutex;

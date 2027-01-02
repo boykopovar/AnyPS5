@@ -1,6 +1,9 @@
 add_test_executable(agc_pipeline_input_codec_tests
     tests/PipelineInputCodec.cpp)
-target_include_directories(agc_pipeline_input_codec_tests PRIVATE ${LIBS_INCLUDE_DIR} ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR})
+target_include_directories(agc_pipeline_input_codec_tests PRIVATE
+    ${LIBS_INCLUDE_DIR}
+    $<TARGET_PROPERTY:shader_recompiler_agc_driver,INTERFACE_INCLUDE_DIRECTORIES>
+    ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR})
 target_link_libraries(agc_pipeline_input_codec_tests PRIVATE libSceAgcDriver libc libzstd_static)
 set_target_properties(agc_pipeline_input_codec_tests PROPERTIES CXX_EXTENSIONS OFF)
 configure_windows_unwind(agc_pipeline_input_codec_tests)

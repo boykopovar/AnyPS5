@@ -1,6 +1,7 @@
 import contextlib
 import errno
 import io
+import os
 import sys
 import tempfile
 import unittest
@@ -272,6 +273,19 @@ class ComputedEnvironmentTests(unittest.TestCase):
 
 
 class EnvReferenceTests(unittest.TestCase):
+    def test_adjacent_narrow_literals_form_a_direct_getenv_name(self):
+        root = self.fixture()
+        source = root / "core" / "Sample.cpp"
+        source.write_text('auto first = std::getenv("APS5_" "X");\n'
+                          'auto second = std::getenv("APS5_" /* joined */\n'
+                          '    "Y");\n'
+                          'auto dynamic = std::getenv("APS5_" ENV_SUFFIX);\n'
+                          '// auto ignored = std::getenv("APS5_COMMENT");\n', encoding="utf-8")
+        found = env_reference.reads([root / "core"])
+        self.assertEqual(set(found), {"APS5_X", "APS5_Y"})
+        self.assertEqual(found["APS5_X"][0][1], 1)
+        self.assertEqual(found["APS5_Y"][0][1], 2)
+
     def test_python_comments_do_not_create_reads(self):
         root = self.fixture()
         (root / "core" / "Sample.cpp").unlink()
@@ -301,6 +315,40 @@ class EnvReferenceTests(unittest.TestCase):
                           'auto c = std::getenv("APS5_REAL");\n'
                           'auto d = os.getenv("APS5_PYTHON");\n', encoding="utf-8")
         self.assertEqual(set(env_reference.reads([root / "core"])), {"APS5_REAL", "APS5_PYTHON"})
+
+    def test_tool_scripts_are_read_through_environ_get(self):
+        root = self.fixture()
+        (root / "tools").mkdir()
+        source = root / "tools" / "nid_names.py"
+        source.write_text('parser.add_argument("--db", default=os.environ.get("ANYPS5_NID_DB"))\n'
+                          'other = os.environ.get(NAME)\n', encoding="utf-8")
+        found = env_reference.reads([root / "tools"])
+        self.assertEqual(found, {"ANYPS5_NID_DB": [(source.as_posix(), 1, "string", "")]})
+
+    def test_environ_get_accepts_single_quotes(self):
+        root = self.fixture()
+        (root / "tools").mkdir()
+        source = root / "tools" / "single.py"
+        source.write_text("value = os.environ.get('ANYPS5_SINGLE', '1')\n", encoding="utf-8")
+        found = env_reference.reads([root / "tools"])
+        self.assertEqual({name: [site[:3] for site in sites] for name, sites in found.items()},
+                         {"ANYPS5_SINGLE": [(source.as_posix(), 1, "string")]})
+
+    def test_tool_fixtures_are_skipped_for_relative_and_absolute_roots(self):
+        root = self.fixture()
+        (root / "tools" / "tests").mkdir(parents=True)
+        (root / "tools" / "real.py").write_text('os.environ.get("ANYPS5_REAL")\n', encoding="utf-8")
+        (root / "tools" / "tests" / "test_real.py").write_text('os.environ.get("ANYPS5_FIXTURE")\n', encoding="utf-8")
+        previous = os.getcwd()
+        os.chdir(root)
+        try:
+            for scan_root in ("tools", "./tools", ".", root / "tools", root):
+                with self.subTest(root=str(scan_root)):
+                    names = set(env_reference.reads([scan_root]))
+                    self.assertIn("ANYPS5_REAL", names)
+                    self.assertNotIn("ANYPS5_FIXTURE", names)
+        finally:
+            os.chdir(previous)
 
     def test_switch_on_reads_a_constant_and_a_literal_name(self):
         root = self.fixture()
@@ -448,6 +496,46 @@ class EnvReferenceTests(unittest.TestCase):
                 name = line[line.index('"') + 1:line.index('"', line.index('"') + 1)]
                 self.assertEqual(found.get(name), [(source.as_posix(), index + 1, kind, default)])
 
+    def test_number_readers_with_a_fallback_argument_are_reads(self):
+        root = self.fixture()
+        source = root / "core" / "Sample.cpp"
+        lines = (('EnvironmentNumber("ANYPS5_A", options.chunk)', "integer", ""),
+                 ('std::max<std::uint64_t>(1u, EnvironmentNumber("ANYPS5_B", 64u))', "integer", "64"),
+                 ('environmentCount("ANYPS5_C", DefaultWords, Maximum, "message")', "integer", ""),
+                 ('environmentCount("ANYPS5_D", 16u, Maximum, "message")', "integer", "16"),
+                 ('EnvironmentNumber("ANYPS5_G", 1u << 20u)', "integer", ""),
+                 ('EnvironmentNumber("ANYPS5_H", 64 * DefaultPageCount)', "integer", ""),
+                 ('EnvironmentNumber("ANYPS5_I", 0x40 )', "integer", "0x40"),
+                 ('environmentCount("ANYPS5_J", 8u * Kib, Maximum, "message")', "integer", ""),
+                 ('environmentCount("ANYPS5_K", 4 - 1, Maximum, "message")', "integer", ""),
+                 ('MyEnvironmentNumber("ANYPS5_E", 1)', None, None),
+                 ('EnvironmentNumberOf("ANYPS5_F", 1)', None, None))
+        source.write_text("".join(f"static auto value{index} = {line[0]};\n" for index, line in enumerate(lines)), encoding="utf-8")
+        found = env_reference.reads([root / "core"])
+        for index, (line, kind, default) in enumerate(lines):
+            with self.subTest(line=line):
+                name = line[line.index('"') + 1:line.index('"', line.index('"') + 1)]
+                expected = [(source.as_posix(), index + 1, kind, default)] if kind is not None else None
+                self.assertEqual(found.get(name), expected)
+
+    def test_a_generated_header_must_list_exactly_the_names_read(self):
+        found = {"APS5_A": [("core/A.cpp", 1, "string", "")], "ANYPS5_B": [("core/B.cpp", 2, "string", "")]}
+        with tempfile.TemporaryDirectory() as directory:
+            header = Path(directory) / "Names.hpp"
+            for rows, code, text in (
+                    (['    {"ANYPS5_B", "string"},', '\t{"APS5_A", "presence"},', '    "APS5_BARE",'], 0, "2 name(s), all listed\n"),
+                    (['    {"APS5_A", "string"},'], 1, f"error: ANYPS5_B is read at core/B.cpp:2 but is not listed in {header}\n"
+                                         "1 name(s) unlisted, 0 listed but not read\n"),
+                    (['    {"APS5_A", "string"},', '    {"ANYPS5_B", "integer"},', '    {"APS5_GONE", "path"},'], 1,
+                     f"error: APS5_GONE is listed in {header} but the code does not read it\n"
+                     "0 name(s) unlisted, 1 listed but not read\n")):
+                with self.subTest(rows=rows):
+                    header.write_text("inline constexpr BootFeatureSwitch Names[] = {\n" + "\n".join(rows) + "\n};\n", encoding="utf-8")
+                    out = io.StringIO()
+                    self.assertEqual((env_reference.check_header(found, header, BOTH, out), out.getvalue()), (code, text))
+            out = io.StringIO()
+            self.assertEqual(env_reference.check_header(found, Path(directory) / "missing.hpp", BOTH, out), 1)
+
     def test_long_multiline_reads_are_checked_and_keep_their_locations(self):
         root = self.fixture()
         source = root / "core" / "Sample.cpp"
@@ -564,6 +652,34 @@ class EnvReferenceTests(unittest.TestCase):
             env_reference.main(["--check", "--table", "--root", "nonexistent"])
         self.assertEqual(raised.exception.code, 2)
         self.assertIn("not allowed with argument", errors.getvalue())
+
+    def test_check_and_header_run_together_and_share_one_scan(self):
+        found = {"APS5_A": [("core/A.cpp", 1, "string", "")]}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "core"
+            root.mkdir()
+            doc = Path(directory) / "ENVIRONMENT.md"
+            header = Path(directory) / "Names.hpp"
+            header.write_text('inline constexpr BootFeatureSwitch Names[] = {\n    {"APS5_A", "string"},\n};\n', encoding="utf-8")
+            cases = (("", '    {"APS5_A", "string"},', 1, "APS5_A is read at core/A.cpp:1 but has no row"),
+                     ("| Name | Kind |\n|------|------|\n| `APS5_A` | string |\n", "", 1, "APS5_A is read at core/A.cpp:1 but is not listed"),
+                     ("| Name | Kind |\n|------|------|\n| `APS5_A` | string |\n", '    {"APS5_A", "string"},', 0, "1 name(s), all listed"))
+            for doc_text, header_row, code, message in cases:
+                with self.subTest(doc_text=bool(doc_text), header_row=bool(header_row)):
+                    doc.write_text(doc_text, encoding="utf-8")
+                    header.write_text("inline constexpr BootFeatureSwitch Names[] = {\n" + header_row + "\n};\n", encoding="utf-8")
+                    with mock.patch.object(env_reference, "reads", return_value=found) as scan, contextlib.redirect_stdout(io.StringIO()) as output:
+                        result = env_reference.main(["--check", "--header", str(header), "--doc", str(doc), "--root", str(root)])
+                    self.assertEqual(result, code)
+                    self.assertIn(message, output.getvalue())
+                    scan.assert_called_once()
+
+    def test_table_and_header_are_rejected_explicitly(self):
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors), self.assertRaises(SystemExit) as raised:
+            env_reference.main(["--table", "--header", "Names.hpp"])
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn("--header cannot be combined with --table", errors.getvalue())
 
     def test_main_check_rejects_an_undocumented_spaced_read(self):
         root = self.fixture()
@@ -718,6 +834,17 @@ class EnvReferenceTests(unittest.TestCase):
             "error: APS5_GONE has a row in %s but the code no longer reads it" % doc,
         ])
 
+    def test_check_ignores_environment_rows_inside_markdown_fences(self):
+        found = {"APS5_A": [("core/A.cpp", 1, "string", "")], "APS5_B": [("core/B.cpp", 2, "string", "")]}
+        with tempfile.TemporaryDirectory() as directory:
+            doc = Path(directory) / "ENVIRONMENT.md"
+            doc.write_text("~~~markdown\n| `APS5_A` | string |\n~~~~\n| `APS5_B` | string |\n", encoding="utf-8")
+            out = io.StringIO()
+            self.assertEqual(env_reference.check(found, doc, BOTH, out), 1)
+            self.assertIn("APS5_A is read at core/A.cpp:1 but has no row", out.getvalue())
+            self.assertIn("1 name(s) undocumented, 0 stale", out.getvalue())
+            self.assertNotIn("APS5_B is read", out.getvalue())
+
     def test_a_name_followed_by_a_line_break_is_not_a_row(self):
         pattern = env_reference.documented_pattern(env_reference.PREFIXES)
         self.assertEqual(pattern.findall("| `APS5_A` |\n|\t`APS5_B`\t| x |\n| `APS5_C`\n| x |\n|\n`APS5_D` |\n"),
@@ -752,6 +879,18 @@ class EnvReferenceTests(unittest.TestCase):
                 found = env_reference.reads([root / "core"])
                 self.assertIn(name, found)
                 self.assertEqual([read[:2] for read in found[name]], [((root / "core" / "Array.cpp").as_posix(), 2)])
+
+    def test_reads_resolve_a_constant_passed_to_read_variable(self):
+        root = self.fixture()
+        (root / "core" / "LogLimits.cpp").write_text(
+            'constexpr const char KeepName[] = "APS5_LOG_LIMIT_KEEP";\n'
+            "bool keep(std::string& text) {\n"
+            "    const bool set = ReadVariable(KeepName, text);\n"
+            "    return set;\n"
+            "}\n", encoding="utf-8")
+        found = env_reference.reads([root / "core"])
+        self.assertEqual(found.get("APS5_LOG_LIMIT_KEEP"), [(
+            (root / "core" / "LogLimits.cpp").as_posix(), 3, "string", "")])
 
     def test_a_parameter_with_a_constant_name_is_not_a_read_of_that_constant(self):
         root = self.fixture()
@@ -1093,6 +1232,20 @@ class SourceFilesTests(unittest.TestCase):
 
 
 class SourceFileFilterTests(unittest.TestCase):
+    def test_reads_opens_a_source_once_across_overlapping_roots(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        source = Path(temporary.name) / "core" / "foo" / "a.cpp"
+        source.parent.mkdir(parents=True)
+        source.write_text('getenv("APS5_FIRST");\ngetenv("APS5_SECOND");\n', encoding="utf-8")
+        original_read_text = Path.read_text
+        with mock.patch.object(Path, "read_text", autospec=True, side_effect=original_read_text) as read_text:
+            found = env_reference.reads([source.parents[1], source.parent])
+        self.assertEqual(read_text.call_count, 1)
+        self.assertEqual(read_text.call_args.args[0], source)
+        self.assertEqual([site[1] for site in found["APS5_FIRST"]], [1])
+        self.assertEqual([site[1] for site in found["APS5_SECOND"]], [2])
+
     def test_source_files_keeps_sources_outside_skipped_folders(self):
         import env_reference
         with tempfile.TemporaryDirectory() as directory:
@@ -1312,6 +1465,46 @@ class ConstantTableTests(unittest.TestCase):
             )
             found = env_reference.reads([root], BOTH)
         self.assertEqual(set(found), {"APS5_WRAPPER_A", "APS5_WRAPPER_B"})
+
+
+class EnvironmentConflictTests(unittest.TestCase):
+    def test_conflicts_cli_reports_different_explicit_defaults_with_locations(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        first = root / "core" / "libs" / "prx" / "libSceFirst" / "One.cpp"
+        second = root / "core" / "libs" / "prx" / "libSceSecond" / "Two.cpp"
+        first.parent.mkdir(parents=True)
+        second.parent.mkdir(parents=True)
+        first.write_text('kibSetting("APS5_SHARED", 1);\n', encoding="utf-8")
+        second.write_text('kibSetting("APS5_SHARED", 4);\n', encoding="utf-8")
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            code = env_reference.main(["--conflicts", "--root", str(root / "core")])
+        self.assertEqual(code, 1)
+        text = output.getvalue()
+        self.assertIn(f"{first.as_posix()}:1 (1)", text)
+        self.assertIn(f"{second.as_posix()}:1 (4)", text)
+        self.assertIn("APS5_SHARED has conflicting explicit defaults", text)
+
+    def test_conflicts_cli_ignores_equal_and_unknown_defaults(self):
+        found = {"APS5_SHARED": [
+            ("core/One.cpp", 1, "integer", "1"),
+            ("core/Two.cpp", 2, "integer", "1"),
+            ("core/Three.cpp", 3, "integer", ""),
+        ]}
+        output = io.StringIO()
+        self.assertEqual(env_reference.report_conflicts(found, output), 0)
+        self.assertEqual(output.getvalue(), "No conflicting environment kinds or explicit defaults\n")
+
+    def test_conflicts_cli_reports_kind_differences(self):
+        found = {"APS5_SHARED": [
+            ("core/One.cpp", 1, "integer", ""),
+            ("core/Two.cpp", 2, "presence", ""),
+        ]}
+        output = io.StringIO()
+        self.assertEqual(env_reference.report_conflicts(found, output), 1)
+        self.assertIn("core/One.cpp:1 (integer)", output.getvalue())
+        self.assertIn("core/Two.cpp:2 (presence)", output.getvalue())
 
 
 if __name__ == "__main__":

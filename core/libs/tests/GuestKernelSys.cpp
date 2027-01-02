@@ -480,6 +480,20 @@ void CheckUnreadablePaths(const std::string& renameSource, int directory) {
     Require(!std::filesystem::exists("unused-link") && !std::filesystem::exists("unused-symlink") && !std::filesystem::exists("unused-rename"));
 }
 
+void CheckReservedNameInDirectoryDescriptor(const std::filesystem::path& root) {
+    constexpr const char* name = "\xC3\x9C" "bung:1?.sav";
+    constexpr std::int64_t seconds = 1000000000;
+    const int directory = sceKernelOpen(root.string().c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    const int file = openat_nid_postfix(directory, name, SCE_KERNEL_O_CREAT | SCE_KERNEL_O_EXCL | SCE_KERNEL_O_WRONLY, 0666);
+    Require(directory >= 0 && file >= 0 && sceKernelClose(file) == 0);
+    const KernelTimeval times[2] = {{seconds, 0}, {seconds, 0}};
+    Require(futimesat_nid_postfix(directory, name, times) == 0);
+    FileStat status{};
+    const auto path = root.string() + "/" + name;
+    Require(sceKernelStat(path.c_str(), &status) == 0 && status.st_mtim.tv_sec == seconds);
+    Require(sceKernelUnlink(path.c_str()) == 0 && sceKernelClose(directory) == 0);
+}
+
 void CheckSymlinkTargetRestrictions(const std::filesystem::path& root) {
     const auto created = (root / "rejected").string();
     for (const auto& target : {std::string("a/../b"), std::string("a/../../x"), std::string("/abs")})
@@ -519,6 +533,12 @@ void CheckSymlinkTargetRestrictions(const std::filesystem::path& root) {
         Require(symlink_nid_postfix("..", parent.c_str()) == 0 && links(parent, "..") && readsFile((climb / "parent" / "file.txt").string()));
         const auto parentDangling = (climb / "dangling").string();
         Require(symlink_nid_postfix("../missing/x", parentDangling.c_str()) == 0 && links(parentDangling, "../missing/x"));
+        const auto reservedTarget = (climb / "deeper").string() + "/re:a?l.txt";
+        const int reservedFile = sceKernelOpen(reservedTarget.c_str(), SCE_KERNEL_O_CREAT | SCE_KERNEL_O_EXCL | SCE_KERNEL_O_WRONLY, 0666);
+        Require(reservedFile >= 0 && sceKernelWrite(reservedFile, "x", 1) == 1 && sceKernelClose(reservedFile) == 0);
+        const auto reserved = (climb / "reserved").string();
+        Require(symlink_nid_postfix("deeper/re:a?l.txt", reserved.c_str()) == 0 && links(reserved, "deeper/re:a?l.txt") && readsFile(reserved));
+        Require(RemoveSymlink(reserved) && sceKernelUnlink(reservedTarget.c_str()) == 0);
         const auto mount = "/anyps5-symlink-climb-mount";
         AddPathAlias_nid_no_patch(mount, std::filesystem::absolute(climb).string().c_str());
         Require(symlink_nid_postfix("deeper/../up", (std::string(mount) + "/kept").c_str()) == 0 && readsFile((climb / "kept").string()));
@@ -1302,6 +1322,16 @@ void DirectoryRenameTests(const std::filesystem::path& parent) {
     Require(std::filesystem::remove(original / "marker") && std::filesystem::remove(original / "new-only"));
     Require(std::filesystem::remove(moved / "different"));
     Require(std::filesystem::remove(original) && std::filesystem::remove(moved) && std::filesystem::remove(fixture));
+    const auto links = parent / "rename-links";
+    Require(std::filesystem::create_directory(links));
+    { std::ofstream(links / "first").put('l'); }
+    std::filesystem::create_hard_link(links / "first", links / "second");
+    const int linksDirectory = sceKernelOpen(links.string().c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    Require(linksDirectory >= 0);
+    Require(renameat_nid_postfix(linksDirectory, "first", linksDirectory, "second") == 0);
+    Require(std::filesystem::exists(links / "first") && std::filesystem::exists(links / "second"));
+    Require(sceKernelClose(linksDirectory) == 0);
+    Require(std::filesystem::remove(links / "first") && std::filesystem::remove(links / "second") && std::filesystem::remove(links));
 #ifndef _WIN32
     if (::geteuid() != 0) {
 #ifndef __APPLE__
@@ -3088,6 +3118,7 @@ int main() {
     Require(symlink_nid_postfix("original.bin", (root / "missing" / "symbolic").string().c_str()) == -1 && Error() == 2);
     Require(symlink_nid_postfix(nullptr, symbolic.c_str()) == -1 && Error() == 14);
     Require(symlink_nid_postfix("original.bin", "") == -1 && Error() == 2);
+    CheckReservedNameInDirectoryDescriptor(root);
     CheckSymlinkTargetRestrictions(root);
     const int base = sceKernelOpen(root.string().c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
     Require(base >= 0);
@@ -3200,9 +3231,14 @@ int main() {
     Require(unlinkat_nid_postfix(base, "file.txt", 0x800) == -1 && Error() == 20);
     Require(unlinkat_nid_postfix(base, ".", 0x800) == -1 && Error() == 22);
     Require(unlinkat_nid_postfix(base, "..", 0x800) == -1 && Error() == 22);
-    Require(unlinkat_nid_postfix(base, ".", 0) == -1 && Error() == 22);
-    Require(unlinkat_nid_postfix(base, "..", 0) == -1 && Error() == 22);
+    Require(unlinkat_nid_postfix(base, ".", 0) == -1 && Error() == 1);
+    Require(unlinkat_nid_postfix(base, "..", 0) == -1 && Error() == 1);
     std::filesystem::create_directory(root / "usub");
+    Require(unlinkat_nid_postfix(base, "usub/.", 0) == -1 && Error() == 1);
+    Require(unlinkat_nid_postfix(base, "usub/..", 0) == -1 && Error() == 1);
+    Require(unlinkat_nid_postfix(base, "usub/.", 0x800) == -1 && Error() == 22);
+    Require(unlinkat_nid_postfix(base, "missing/.", 0) == -1 && Error() == 2);
+    Require(unlinkat_nid_postfix(base, "file.txt/.", 0) == -1 && Error() == 20);
     Require(unlinkat_nid_postfix(base, "usub", 0) == -1 && Error() == 1);
     std::filesystem::create_directory(root / "nonempty");
     { std::ofstream out(root / "nonempty" / "f.bin"); out << 'x'; }
@@ -3339,17 +3375,36 @@ int main() {
     Require(lchmod_nid_postfix((root / longName).string().c_str(), 0600) == -1 && Error() == 63);
     const auto modeLink = (root / "mode-link.txt").string();
     Require(symlink_nid_postfix("file.txt", modeLink.c_str()) == 0);
-#ifdef __APPLE__
     Require(lchmod_nid_postfix(modeLink.c_str(), 0600) == 0);
-    Require((std::filesystem::symlink_status(modeLink).permissions() & std::filesystem::perms::all) == ownerOnly);
-#else
-    bool lchmodThrew = false;
-    try { lchmod_nid_postfix(modeLink.c_str(), 0600); } catch (const std::exception&) { lchmodThrew = true; }
-    Require(lchmodThrew);
-#endif
     Require((std::filesystem::status(modeFile).permissions() & std::filesystem::perms::all) == readable);
     Require(RemoveSymlink(modeLink));
 #endif
+    const auto ownLink = (root / "own-mode-link.txt").string();
+    const auto movedLink = (root / "moved-mode-link.txt").string();
+    if (symlink_nid_postfix("file.txt", ownLink.c_str()) == 0) {
+        const auto linkMode = [](const std::string& path) {
+            FileStat status{};
+            Require(lstat_nid_postfix(path.c_str(), &status) == 0);
+            return static_cast<unsigned>(status.st_mode);
+        };
+        FileStat target{};
+        Require(stat_nid_postfix(modeFile.c_str(), &target) == 0);
+        const auto initial = linkMode(ownLink);
+        Require(lchmod_nid_postfix(ownLink.c_str(), 07640) == 0 && linkMode(ownLink) == 0120640);
+        Require(fchmodat_nid_postfix(base, "own-mode-link.txt", 0400, 0x0200) == 0 && linkMode(ownLink) == 0120400);
+        FileStat listed{};
+        Require(fstatat_nid_postfix(base, "own-mode-link.txt", &listed, 0x0200) == 0 && listed.st_mode == 0120400);
+        FileStat followed{};
+        Require(stat_nid_postfix(ownLink.c_str(), &followed) == 0 && followed.st_mode == target.st_mode);
+        std::filesystem::rename(ownLink, movedLink);
+        Require(linkMode(movedLink) == 0120400);
+        const KernelTimeval past[2]{{1000000000, 0}, {1000000000, 0}};
+        Require(lutimes_nid_postfix(movedLink.c_str(), past) == 0 && linkMode(movedLink) == 0120400);
+        Require(RemoveSymlink(movedLink));
+        Require(symlink_nid_postfix("file.txt", ownLink.c_str()) == 0 && linkMode(ownLink) == initial);
+        Require(lutimes_nid_postfix(ownLink.c_str(), past) == 0 && linkMode(ownLink) == initial);
+        Require(RemoveSymlink(ownLink));
+    }
     const auto chmodTarget = (root / "chmod-target.txt").string();
     { std::ofstream file(chmodTarget); file << "x"; }
     const auto chmodLink = (root / "chmod-link.txt").string();

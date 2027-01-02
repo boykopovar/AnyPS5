@@ -22,7 +22,7 @@ env:
 
 jobs:
   address-undefined:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 330
     steps:
       - uses: actions/checkout@v7
@@ -61,12 +61,14 @@ jobs:
       - name: Install the build and test dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ninja-build libx11-dev libxext-dev libxrandr-dev libasound2-dev libpulse-dev mesa-vulkan-drivers
+          sudo apt-get install -y --no-install-recommends ninja-build libx11-dev libxext-dev libxrandr-dev libudev-dev libasound2-dev libpulse-dev libvulkan1
       - name: Free disk space for the sanitizer build
         run: |
           df -h /
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
           df -h /
+      - name: Build and verify lavapipe
+        run: bash tools/ci_lavapipe.sh --build
       - uses: hendrikmuhs/ccache-action@v1.2.28
         with:
           key: sanitizers
@@ -108,7 +110,7 @@ jobs:
         run: >-
           python3 tools/sanitizer_report.py build/ctest.xml --title "ASan and UBSan"
           --known .github/sanitizer-known-failures.txt --sanitizer address --sanitizer undefined
-          --summary "$GITHUB_STEP_SUMMARY"
+          --summary "$GITHUB_STEP_SUMMARY" --json > build/sanitizer-report.json
       - uses: actions/upload-artifact@v7
         if: ${{ !cancelled() }}
         with:
@@ -116,4 +118,5 @@ jobs:
           path: |
             build/ctest.log
             build/ctest.xml
+            build/sanitizer-report.json
           if-no-files-found: ignore

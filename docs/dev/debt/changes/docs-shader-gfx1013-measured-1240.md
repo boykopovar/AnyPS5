@@ -1,0 +1,5 @@
+# shader
+
+## change [ds_swizzle_b32 FFT mode]
+
+- [ds_swizzle_b32 FFT mode](../../../core/shader/recompiler/SpirvBackend/src/SpirvMemory/SpirvFormatConvert.cpp) (shader recompiler) - offsets 0xe000-0xffff make lane `i` read lane `reverse_bits(i & 0x1f) >> count_ones(mask) | (i & mask) | (i & 0x20)` with `mask = offset[4:0]` and a 5-bit reversal; offset bits 12:5 change nothing, a masked-off lane keeps its value and an active lane reading a masked source gets 0. This is the DS_SWIZZLE_B32 pseudocode of AMD's RDNA 2 (section 12.13.1) and RDNA 4 ISA guides, whose examples cover only masks 0x00, 0x10 and 0x1f. Measured on gfx1036: ten masks at wave32 (driver 31.0.22044.1), and all 8,192 offsets at wave32 and wave64 (driver 32.0.21045.16010, Nawid3333) with no wrong lane. The PS5 (gfx1013, firmware 12.40) returns what [DsSwizzle.cpp](../../../core/libs/prx/libSceAgcDriver/tests/execution/DsSwizzle.cpp) expects in wave32 and wave64: those ten masks, two offsets with high bits and four masked-off cases; the rest is not measured.

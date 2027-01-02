@@ -27,7 +27,7 @@ std::shared_ptr<Generation> NewGeneration();
 int DocumentInitialize(XmlHandle* document, const XmlHandle* initializer);
 void DocumentCreate(XmlHandle* document, XmlMemAllocator* allocator, void* userData, std::shared_ptr<Generation> generation);
 void DocumentCopy(XmlHandle* document, const XmlHandle* other);
-XmlHandle* DocumentAssign(XmlHandle* document, const XmlHandle* other);
+XmlHandle* DocumentAssign(XmlHandle* document, const XmlHandle* other, const char* function);
 void DocumentDestroy(XmlHandle* document);
 int DocumentTerminate(XmlHandle* document);
 bool DocumentIsAvailable(const XmlHandle* document);

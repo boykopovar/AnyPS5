@@ -1,7 +1,6 @@
 #pragma once
 
 #include <codegen/CodegenTypes.hpp>
-#include <codegen/x86/RedZoneFramer.hpp>
 #include <relinker/domain/RelinkResult.hpp>
 #include <relinker/parsing/ElfReader.hpp>
 #include <cstdint>
@@ -87,7 +86,6 @@ struct WriterSites {
     std::span<const std::uint8_t> RelaData;
     std::span<const std::uint8_t> RelaPltData;
     std::span<const Codegen::TrampolineSite> RedZoneSites = {};
-    std::span<const Codegen::RedZoneDisplacement> RedZoneDisplacements = {};
 };
 
 enum class VerifyStatus { Applicable, Applied, NotChecked, Mismatch };
@@ -114,6 +112,7 @@ std::vector<AppliedPatch> ApplyPatches(std::vector<std::uint8_t>& bytes, const s
 
 PatchedTarget PatchTarget(std::vector<std::uint8_t>& bytes, const std::string& target, const std::vector<PatchEntry>& entries);
 
+[[nodiscard]] std::vector<Domain::CodeRange> PatchedCode(const std::vector<PatchedRange>& patched);
 void CheckOverlaps(const std::string& target, const std::vector<PatchedRange>& patched, const WriterSites& writers);
 
 void MatchTargets(const std::vector<PatchEntry>& entries, const std::vector<std::string>& targetNames);

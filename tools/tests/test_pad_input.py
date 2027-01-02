@@ -277,6 +277,29 @@ class PadInputTests(unittest.TestCase):
         self.assertEqual(self.queue(1000, "cross", "--left-stick", "0", "255", "--touch", "0", "0", "0", "1"),
                          [1003, 16384, 300, 0, 255, 128, 128, "touch(0,0,0,1)"])
 
+    def test_touch_confirmation_reports_active_and_lifted_contacts_and_preserves_omitted_output(self):
+        cases = (
+            (["release", "--touch", "117", "205", "8", "1"],
+             "1000 0 300 touch(117,205,8,1)\n",
+             f"Queued release for 300 ms with touch contact 8 at (117, 205) active in {self.path}\n"),
+            (["release", "--left-stick", "0", "255", "--touch", "117", "205", "8", "0"],
+             "1001 0 300 0 255 128 128 touch(117,205,8,0)\n",
+             f"Queued release with sticks 0 255 128 128 for 300 ms with touch contact 8 at (117, 205) lifted in {self.path}\n"),
+            (["release"], "1002 0 300\n", f"Queued release for 300 ms in {self.path}\n"),
+            (["release", "--left-stick", "0", "255"], "1003 0 300 0 255 128 128\n",
+             f"Queued release with sticks 0 255 128 128 for 300 ms in {self.path}\n"),
+        )
+        for index, (arguments, command, confirmation) in enumerate(cases):
+            with self.subTest(arguments=arguments):
+                self.path.unlink(missing_ok=True)
+                output = io.StringIO()
+                with mock.patch.object(sys, "argv", ["pad_input.py", str(self.path), *arguments]), \
+                        mock.patch.object(pad_input.time, "monotonic_ns", return_value=1000 + index), \
+                        contextlib.redirect_stdout(output):
+                    pad_input.main()
+                self.assertEqual(self.path.read_bytes().decode("utf-8"), command)
+                self.assertEqual(output.getvalue(), confirmation)
+
     def test_full_dualsense_touch_height_preserves_sequence(self):
         for y in (942, 943, 1079):
             with self.subTest(y=y):
@@ -568,6 +591,50 @@ class ClosedPipeTests(unittest.TestCase):
             pad_input.sys.stdout.flush()
         finally:
             pad_input.sys.stdout = original
+
+
+class CliFileErrorTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.path = self.root / "command"
+        self.original = b"2000 16384 300\n"
+        self.path.write_bytes(self.original)
+
+    def run_cli(self):
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            result = pad_input.cli([str(self.path), "cross"])
+        return result, stdout.getvalue(), stderr.getvalue()
+
+    def test_cli_reports_read_failure_without_traceback_and_preserves_file(self):
+        with mock.patch.object(pad_input, "next_sequence", side_effect=PermissionError("read denied")):
+            result, stdout, stderr = self.run_cli()
+        self.assertEqual(result, 2)
+        self.assertEqual(stdout, "")
+        self.assertIn("failed to read or replace controller pulse file", stderr)
+        self.assertIn(str(self.path), stderr)
+        self.assertNotIn("Traceback", stderr)
+        self.assertEqual(self.path.read_bytes(), self.original)
+        self.assertEqual(list(self.root.iterdir()), [self.path])
+
+    def test_cli_reports_replace_failure_and_cleans_temporary_file(self):
+        with mock.patch.object(pad_input, "replace_command", side_effect=PermissionError("replace denied")):
+            result, stdout, stderr = self.run_cli()
+        self.assertEqual(result, 2)
+        self.assertEqual(stdout, "")
+        self.assertIn("failed to read or replace controller pulse file", stderr)
+        self.assertIn(str(self.path), stderr)
+        self.assertNotIn("Traceback", stderr)
+        self.assertEqual(self.path.read_bytes(), self.original)
+        self.assertEqual(list(self.root.iterdir()), [self.path])
+
+    def test_main_keeps_direct_file_errors_for_callers(self):
+        with mock.patch.object(pad_input, "next_sequence", side_effect=PermissionError("read denied")):
+            with self.assertRaisesRegex(PermissionError, "read denied"):
+                pad_input.main([str(self.path), "cross"])
 
 
 if __name__ == "__main__":

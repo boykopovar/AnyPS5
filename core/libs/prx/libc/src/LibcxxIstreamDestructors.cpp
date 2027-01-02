@@ -15,7 +15,15 @@ struct Istream {
     const void* iosVtable;
 };
 
+struct Iostream {
+    const void* vtable;
+    std::int64_t lastCount;
+    const void* ostreamVtable;
+    const void* iosVtable;
+};
+
 static_assert(offsetof(Istream, iosVtable) == 0x10);
+static_assert(offsetof(Iostream, ostreamVtable) == 0x10 && offsetof(Iostream, iosVtable) == 0x18);
 
 template <typename T>
 T Read(const T* address) {
@@ -24,10 +32,14 @@ T Read(const T* address) {
     return value;
 }
 
-void* IstreamOf(void* ios) {
+void* StreamOfIos(void* ios) {
     const auto table = reinterpret_cast<std::uintptr_t>(Read(static_cast<const std::byte* const*>(ios)));
     const auto offset = Read(reinterpret_cast<const std::int64_t*>(table - 3 * sizeof(void*)));
     return reinterpret_cast<void*>(reinterpret_cast<std::uintptr_t>(ios) + static_cast<std::uintptr_t>(offset));
+}
+
+void* IostreamOfOstream(void* ostream) {
+    return reinterpret_cast<std::byte*>(ostream) - offsetof(Iostream, ostreamVtable);
 }
 
 }
@@ -59,11 +71,36 @@ void APS5_VABI _ZNSt3__113basic_istreamIcNS_11char_traitsIcEEED0Ev_nid_postfix(v
 }
 
 void APS5_VABI _ZTv0_n24_NSt3__113basic_istreamIcNS_11char_traitsIcEEED1Ev_nid_postfix(void* self) {
-    _ZNSt3__113basic_istreamIcNS_11char_traitsIcEEED1Ev_nid_postfix(IstreamOf(self));
+    _ZNSt3__113basic_istreamIcNS_11char_traitsIcEEED1Ev_nid_postfix(StreamOfIos(self));
 }
 
 void APS5_VABI _ZTv0_n24_NSt3__113basic_istreamIcNS_11char_traitsIcEEED0Ev_nid_postfix(void* self) {
-    _ZNSt3__113basic_istreamIcNS_11char_traitsIcEEED0Ev_nid_postfix(IstreamOf(self));
+    _ZNSt3__113basic_istreamIcNS_11char_traitsIcEEED0Ev_nid_postfix(StreamOfIos(self));
+}
+
+void APS5_VABI _ZNSt3__114basic_iostreamIcNS_11char_traitsIcEEED1Ev_nid_postfix(void* self) {
+    _ZNSt3__19basic_iosIcNS_11char_traitsIcEEED2Ev_nid_postfix(reinterpret_cast<std::byte*>(self) + offsetof(Iostream, iosVtable));
+}
+
+void APS5_VABI _ZNSt3__114basic_iostreamIcNS_11char_traitsIcEEED0Ev_nid_postfix(void* self) {
+    _ZNSt3__114basic_iostreamIcNS_11char_traitsIcEEED1Ev_nid_postfix(self);
+    _ZdlPv_nid_postfix(self);
+}
+
+void APS5_VABI _ZThn16_NSt3__114basic_iostreamIcNS_11char_traitsIcEEED1Ev_nid_postfix(void* self) {
+    _ZNSt3__114basic_iostreamIcNS_11char_traitsIcEEED1Ev_nid_postfix(IostreamOfOstream(self));
+}
+
+void APS5_VABI _ZThn16_NSt3__114basic_iostreamIcNS_11char_traitsIcEEED0Ev_nid_postfix(void* self) {
+    _ZNSt3__114basic_iostreamIcNS_11char_traitsIcEEED0Ev_nid_postfix(IostreamOfOstream(self));
+}
+
+void APS5_VABI _ZTv0_n24_NSt3__114basic_iostreamIcNS_11char_traitsIcEEED1Ev_nid_postfix(void* self) {
+    _ZNSt3__114basic_iostreamIcNS_11char_traitsIcEEED1Ev_nid_postfix(StreamOfIos(self));
+}
+
+void APS5_VABI _ZTv0_n24_NSt3__114basic_iostreamIcNS_11char_traitsIcEEED0Ev_nid_postfix(void* self) {
+    _ZNSt3__114basic_iostreamIcNS_11char_traitsIcEEED0Ev_nid_postfix(StreamOfIos(self));
 }
 
 }

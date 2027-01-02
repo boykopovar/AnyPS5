@@ -224,6 +224,33 @@ Each trace selector must match exactly one row. For periodic summaries with an e
 row with `--baseline-line` or `--candidate-line`. Line numbers start at 1 and count blank lines. Use one
 selector per input.
 
+### Numbers for a perf pull request
+
+`tools/performance_pair.py` builds a pull request and the `main` commit it is based on, captures the same scene with both, and writes the numbers that remove the `perf numbers missing` label:
+
+```sh
+python tools/performance_pair.py PPSA00001 --games games --pull 1234 --trace-seconds 30:10 --seconds 120 --scene "Level and position, fixed camera, default settings" --out pair
+```
+
+It builds and runs the code of the pull request, so review it first. Before the build it checks the package, the window, the needed programs and files, and the terminal. The sources and builds take about 6 GB, stay under `--out` and are reused by the next run; remove one with `git worktree remove`. The build uses the options from [BUILD.md](BUILD.md); add others with `--cmake-arg`. On Windows, use a short `--out` such as `C:\pair`: the full build path is limited to 260 characters. `--builds <main> <change>` uses two finished build directories instead. In a clone of a fork, add the project repository as a remote named `upstream`.
+
+Each build is captured `--rounds` times (default 4) with the performance profile above, starting with main, change, change, main. Bring the title to the same scene each time, or use a pad recipe. With the default of eight captures the title starts 16 times, twice for each capture. Every capture starts from an empty runtime directory, so saves of earlier runs are not there. `--saves <directory>` takes a directory that holds `_sd/` or `_sd_mem/`, such as the runtime directory of an earlier run, and starts every capture from a copy of them. The recorded start then sees what the title saved during the warm-up.
+
+An incomplete capture is repeated once (`--retries`), and the report names it. The tool stops when it fails again, or when a capture ran another commit, had local changes, or differs from the first in its recorded configuration. Each run writes to a new `result-*` directory. Its `report.md` holds a table and one summary line of each build, and is meant to be pasted into the description. Attach `summaries.txt`, which holds every line, and the traces the tool lists. It also writes a digest of each trace. A row marked `overlap` does not show a difference. A row marked `separate` can still be chance: for two equally fast builds, each row is separate 33.3% of the time with two captures each, 10.0% with three and 2.9% with four.
+
+## Reading a saturated benchmark interval
+
+Inspect the same retained intervals you plan to compare for each capture. For example,
+`python tools/benchmark_compare.py summarize capture.json.gz --intervals 0:1 --json`
+checks only the first retained interval. Replace `0:1` with the run's `START:COUNT` selection
+or omit `--intervals` if the comparison uses all retained intervals.
+Check `metrics.saturated_frames` alongside `metrics.frame_ms`. For example, if the last two
+values in a sorted sample of 100 frames are saturated, p50 and p90 still have recorded durations.
+The p99 sample falls in the saturated tail, so p99, max and `mean_frame_ms` are `null`.
+
+FPS still uses the frame count and elapsed wall time. Keep the saturation warning with any
+reported FPS and recapture before drawing conclusions about the missing tail durations.
+
 ## External PresentMon comparisons
 
 Use this offline comparison when builds use different renderers or cannot both emit AnyPS5 performance traces. On Windows, record the same gameplay scene for each attempt with the same PresentMon console version. With a console release that supports `--v1_metrics`, use a command such as the following, replacing `1234` with the title process ID and changing the output file for each attempt.
@@ -265,3 +292,21 @@ python tools/benchmark_compare.py compare-presentmon series.json --sha256 MANIFE
 ```
 
 Add `--json` for a machine-readable report. Each run counts application presents in `[start_s, start_s + duration_s)`, including rows marked dropped. The report counts those rows separately and gives median and nearest-rank p99 for intervals with both presents inside the window. Check the attempt results and paired changes together. The hashes verify the manifest and CSV bytes. Build identity, host, save, input and scene are operator declarations. Use the native trace workflow above for the project's performance report requirements.
+
+## Frame-interval tails and A/A2/B visual triplet gate
+
+`tools/performance_compare.py` accepts optional flags for tail/hitch summaries and a local-tile visual regression gate alongside two `aps5-summary.jsonl` captures:
+
+```sh
+python3 tools/performance_compare.py base.jsonl cand.jsonl \
+  --frame-intervals-base base-frame-timing.log \
+  --frame-intervals-candidate cand-frame-timing.log \
+  --visual-triplet base-a.bmp base-a2.bmp cand-b.bmp \
+  --tile-size 16
+```
+
+- **Flags:** `--frame-intervals-base` and `--frame-intervals-candidate` (must be passed together), `--visual-triplet BASE_A BASE_A2 CANDIDATE_B`, `--tile-size` (default `16`), and `--json`.
+- **Interval inputs:** `[FrameTiming]` lines from `frame-timing.log` (reads `flip_interval_ms=<value>`, skipping lines without it such as frame 1), JSON arrays, JSON objects with `frame_intervals_ms`/`intervals_ms`/`frame_ms`/`interval_ms`/`ms` (including replay JSON with `frame_ms.each`), JSONL records (one or more lines with `frame_ms`/`interval_ms`/`ms`), or plain whitespace/comma-separated positive numbers.
+  Native replay truncates `frame_ms.each` to whole milliseconds. Zero values still count as samples. If all samples are zero, 1% low FPS and hitches per minute are unavailable.
+- **Image inputs:** 24-bit or 32-bit uncompressed BMP (as written by `APS5_DUMP_FRAMES` or frame replay `--frames`) or binary `P6` PPM. To capture three frames of the same moment, run the baseline build twice (`BASE_A`, `BASE_A2`) to measure run-to-run noise and the candidate build once (`CANDIDATE_B`) on the same scene, frame index, and resolution.
+- **Exit codes:** `0` when the report succeeds and the visual triplet gate passes (or is omitted), `1` when `--visual-triplet` reports **FAIL**, and `2` on invalid arguments or input errors.

@@ -11,6 +11,7 @@
 #endif
 
 #include "prx/libSceFont/include/FontInternal.hpp"
+#include "prx/libc/include/WindowsVerbatimPath.hpp"
 
 namespace {
 
@@ -117,7 +118,8 @@ std::optional<Font::SystemFontFile> FirstExisting(const std::filesystem::path& d
     for (const Font::SystemFontFile& candidate : candidates) {
         std::error_code error;
         const std::filesystem::path path = directory / candidate.path;
-        if (std::filesystem::is_regular_file(path, error)) return Font::SystemFontFile{path, candidate.subFontIndex};
+        const auto nativePath = NativeVerbatimPath_nid_no_patch(path, error);
+        if (!error && std::filesystem::is_regular_file(nativePath, error)) return Font::SystemFontFile{path, candidate.subFontIndex};
     }
     return std::nullopt;
 }
@@ -221,7 +223,8 @@ std::filesystem::path Font::SystemFontDirectory() {
     if (!configured || configured[0] == 0) return ExecutableDirectory() / "anyps5-fonts";
     const std::filesystem::path directory(configured);
     std::error_code error;
-    if (!std::filesystem::is_directory(directory, error)) throw std::runtime_error("libSceFont: ANYPS5_SYSTEM_FONTS is not a directory: " + directory.string());
+    const auto nativeDirectory = NativeVerbatimPath_nid_no_patch(directory, error);
+    if (error || !std::filesystem::is_directory(nativeDirectory, error)) throw std::runtime_error("libSceFont: ANYPS5_SYSTEM_FONTS is not a directory: " + directory.string());
     return directory;
 }
 

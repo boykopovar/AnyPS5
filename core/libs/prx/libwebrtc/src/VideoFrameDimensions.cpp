@@ -41,9 +41,9 @@
  */
 
 #include "prx/libwebrtc/libwebrtc.hpp"
+#include "prx/libc/include/General.hpp"
 
 #include <cstddef>
-#include <cstring>
 #include <stdexcept>
 #include <string>
 
@@ -52,16 +52,23 @@ namespace {
 int BufferDimension(const WebRtcVideoFrameDimensions* frame, std::size_t slot, const char* name) {
     if (!frame)
         throw std::invalid_argument(std::string("VideoFrame::") + name + " requires a frame");
-    const void* buffer;
-    std::memcpy(&buffer, reinterpret_cast<const unsigned char*>(frame) + offsetof(WebRtcVideoFrameDimensions, buffer), sizeof(buffer));
+    const void* buffer = nullptr;
+    if (!GuestCopyIn_nid_no_patch(&buffer, reinterpret_cast<const unsigned char*>(frame) + offsetof(WebRtcVideoFrameDimensions, buffer), sizeof(buffer)))
+        GuestFault_nid_no_patch(name);
     if (!buffer)
         return 0;
-    const void* const* vtable;
-    std::memcpy(&vtable, buffer, sizeof(vtable));
-    if (!vtable || !vtable[slot])
+    const void* const* vtable = nullptr;
+    if (!GuestCopyIn_nid_no_patch(&vtable, buffer, sizeof(vtable)))
+        GuestFault_nid_no_patch(name);
+    if (!vtable)
+        throw std::invalid_argument(std::string("VideoFrame::") + name + " requires a buffer virtual function");
+    const void* entry = nullptr;
+    if (!GuestCopyIn_nid_no_patch(&entry, vtable + slot, sizeof(entry)))
+        GuestFault_nid_no_patch(name);
+    if (!entry)
         throw std::invalid_argument(std::string("VideoFrame::") + name + " requires a buffer virtual function");
     using Dimension = int(APS5_VABI*)(const void*);
-    return reinterpret_cast<Dimension>(const_cast<void*>(vtable[slot]))(buffer);
+    return reinterpret_cast<Dimension>(const_cast<void*>(entry))(buffer);
 }
 
 }

@@ -63,7 +63,7 @@ bool RuntimeValidator::Validate(IrValue* raw, bool requireUniform) {
         }
         return finish(Validate(inst.Argument(1)));
     }
-    if (op == IrOpcode::UndefU1 || op == IrOpcode::UndefU8 || op == IrOpcode::UndefU16 || op == IrOpcode::UndefU32 || op == IrOpcode::UndefU64 || op == IrOpcode::Void) {
+    if (IsUndefinedOpcode(op) || op == IrOpcode::Void) {
         return finish(false);
     }
     if (op == IrOpcode::GetUserData) {

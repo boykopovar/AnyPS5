@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <string>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -170,6 +171,15 @@ int main() {
     UserMessage longMessage{MsgDialog::ButtonTypeOk, 0, longText};
     param.setUserMessage(&longMessage);
     Require(MsgDialog::ParseParam(&param).text.size() == MsgDialog::MaxMessageBytes, "a long message was not capped");
+    for (const std::string character : {"\xC3\xA9", "\xE7\xA8\xAE", "\xF0\x9F\x93\x82"}) {
+        for (std::size_t room = 1; room <= character.size(); ++room) {
+            const std::string prefix(MsgDialog::MaxMessageBytes - room, 'a');
+            const std::string text = prefix + character + "!";
+            longMessage.message = text.c_str();
+            const auto clipped = MsgDialog::ParseParam(&param);
+            Require(clipped.text == (room == character.size() ? prefix + character : prefix), "the dialog limit split or dropped a UTF-8 character");
+        }
+    }
 
     const std::string logged = MsgDialog::LogText(std::string("a\tb\nc") + std::string(200, 'x'));
     Require(logged.size() == 160, "the logged text is not capped at 160");

@@ -8,6 +8,13 @@
 #include <cstring>
 #include <source_location>
 #include <stdexcept>
+#include <string>
+#ifdef _WIN32
+#include <windows.h>
+#include <psapi.h>
+#elif defined(__GLIBC__)
+#include <malloc.h>
+#endif
 
 namespace {
 
@@ -23,6 +30,40 @@ T Read(const std::uint8_t* object, const std::size_t offset) {
     T value;
     std::memcpy(&value, object + offset, sizeof(value));
     return value;
+}
+
+std::int64_t AllocatedBytes() {
+#ifdef _WIN32
+    PROCESS_MEMORY_COUNTERS_EX counters{};
+    counters.cb = sizeof(counters);
+    Require(K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&counters), sizeof(counters)) != 0);
+    return static_cast<std::int64_t>(counters.PrivateUsage);
+#elif defined(__GLIBC__)
+    return static_cast<std::int64_t>(mallinfo2().uordblks);
+#else
+    return 0;
+#endif
+}
+
+template <typename Create, typename SetCustomData>
+void RequireCustomDataOwned(const std::size_t offset, void* context, const Create& create, const SetCustomData& setCustomData) {
+    const std::string text(64 * 1024, 'x');
+    const auto cycle = [&] {
+        IntrusivePtr request{};
+        Require(create(&request) == 0);
+        auto* const object = static_cast<std::uint8_t*>(request.object);
+        Require(setCustomData(object, text.c_str()) == 0);
+        Require(text == Read<const char*>(object, offset + 0x08));
+        request.deleter(request.object);
+    };
+    cycle();
+    const std::int64_t before = AllocatedBytes();
+    for (int i = 0; i < 512; ++i) cycle();
+    Require(AllocatedBytes() - before < 8 * 1024 * 1024);
+    IntrusivePtr request{};
+    Require(create(&request) == 0);
+    Require(Read<const void*>(static_cast<const std::uint8_t*>(request.object), offset + 0x18) == context);
+    request.deleter(request.object);
 }
 
 template <typename T>
@@ -616,6 +657,13 @@ int main(int argc, char** argv) {
     created.deleter(created.object);
     Require(Read<std::int32_t>(updateRosterObject.data(), 0) == 1);
     created = {};
+
+    RequireCustomDataOwned(0x70, context.value(), [&](IntrusivePtr* out) {
+        return _ZN3sce2Np9CppWebApi7Matches2V125CreateMatchRequestFactory6createEPNS1_6Common10LibContextEPKcPNS5_12IntrusivePtrINS3_18CreateMatchRequestEEE(context.value(), "room", out);
+    }, _ZN3sce2Np9CppWebApi7Matches2V118CreateMatchRequest13setCustomDataEPKc);
+    RequireCustomDataOwned(0x48, context.value(), [&](IntrusivePtr* out) {
+        return _ZN3sce2Np9CppWebApi7Matches2V131UpdateMatchDetailRequestFactory6createEPNS1_6Common10LibContextEPNS5_12IntrusivePtrINS3_24UpdateMatchDetailRequestEEE(context.value(), out);
+    }, _ZN3sce2Np9CppWebApi7Matches2V124UpdateMatchDetailRequest13setCustomDataEPKc);
 
     return 0;
 }

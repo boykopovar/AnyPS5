@@ -213,6 +213,32 @@ void CheckGuestPointers() {
     RequireRejected([&] { uloc_getParent("en_US", output.data(), -1, readOnlyStatus); });
     assert(status == 0 && *readOnlyStatus == 0);
 
+    const struct {
+        LocaleFunction function;
+        std::string_view value;
+    } components[] = {{uloc_getLanguage, "en"}, {uloc_getScript, "Latn"}, {uloc_getCountry, "US"}};
+    char* const shortResult = guard.Unmapped() - 8;
+    for (const auto& [function, value] : components) {
+        const auto length = static_cast<std::int32_t>(value.size());
+        output.fill('Q');
+        assert(function("en_Latn_US", output.data(), 16, readOnlyStatus) == length && *readOnlyStatus == 0);
+        assert(std::string_view(output.data()) == value);
+        output.fill('Q');
+        assert(function("en_Latn_US", output.data(), length - 1, &status) == length && status == 15);
+        assert(output[0] == 'Q');
+        status = 0;
+        assert(function("en_Latn_US", shortResult, length - 1, &status) == length && status == 15);
+        status = 0;
+        RequireRejected([&] { function(unmapped, output.data(), 16, &status); });
+        RequireRejected([&] { function(straddling, output.data(), 16, &status); });
+        RequireRejected([&] { function("en_Latn_US", guard.Unmapped(), 16, &status); });
+        RequireRejected([&] { function("en_Latn_US", guard.ReadOnlyPage(), 16, &status); });
+        RequireRejected([&] { function("en_Latn_US", output.data(), 16, unmappedStatus); });
+        RequireRejected([&] { function("en_Latn_US", output.data(), length, readOnlyStatus); });
+        RequireRejected([&] { function("en_Latn_US", output.data(), -1, readOnlyStatus); });
+        assert(status == 0 && *readOnlyStatus == 0);
+    }
+
     RequireRejected([&] { uloc_getKeywordValue(unmapped, "x", output.data(), 16, &status); });
     RequireRejected([&] { uloc_getKeywordValue(straddling, "x", output.data(), 16, &status); });
     RequireRejected([&] { uloc_getKeywordValue("de@x=y", unmapped, output.data(), 16, &status); });
@@ -221,6 +247,29 @@ void CheckGuestPointers() {
     RequireRejected([&] { uloc_getKeywordValue("de@x=y", "x", output.data(), 16, unmappedStatus); });
     RequireRejected([&] { uloc_getKeywordValue("de@x=y", "x", output.data(), 1, readOnlyStatus); });
     assert(status == 0 && *readOnlyStatus == 0);
+
+    output.fill('Q');
+    assert(uloc_getBaseName("en_US", output.data(), 16, readOnlyStatus) == 5 && *readOnlyStatus == 0);
+    assert(std::string_view(output.data()) == "en_US");
+    output.fill('Q');
+    assert(uloc_canonicalize("en_US", output.data(), 16, readOnlyStatus) == 5 && *readOnlyStatus == 0);
+    assert(std::string_view(output.data()) == "en_US");
+    RequireRejected([&] { uloc_getBaseName(unmapped, output.data(), 16, &status); });
+    RequireRejected([&] { uloc_getBaseName("en_US", output.data(), 16, unmappedStatus); });
+    RequireRejected([&] { uloc_getBaseName("en_US", output.data(), 1, readOnlyStatus); });
+    RequireRejected([&] { uloc_canonicalize(unmapped, output.data(), 16, &status); });
+    RequireRejected([&] { uloc_canonicalize("en_US", output.data(), 16, unmappedStatus); });
+    RequireRejected([&] { uloc_canonicalize("en_US", output.data(), 1, readOnlyStatus); });
+    assert(status == 0 && *readOnlyStatus == 0);
+
+    RequireRejected([&] { uloc_getBaseName("en_US", guard.ReadOnlyPage(), 16, &status); });
+    RequireRejected([&] { uloc_canonicalize("en@a=", guard.ReadOnlyPage(), 16, &status); });
+    assert(status == 0 && *readOnlyStatus == 0);
+
+    status = 15;
+    assert(uloc_getBaseName(unmapped, guard.Unmapped(), 16, &status) == 0 && status == 15);
+    assert(uloc_canonicalize(unmapped, guard.Unmapped(), 16, &status) == 0 && status == 15);
+    status = 0;
 
     status = 15;
     assert(uloc_getParent(unmapped, guard.Unmapped(), 16, &status) == 0 && status == 15);
@@ -243,6 +292,8 @@ int main() {
         {"x-foo", "x-foo"}, {"I_Enochian", "i-enochian"}, {"x-foo_US", "x-foo"}, {"X-", "x-"},
         {"i-klingon-Latn-DE", "i-klingon"}, {"x", "x"}, {"i.utf8", "i"},
         {"i-hakka_MT_XEMXIJA", "i-hakka"}, {"I-hakka_MX", "i-hakka"}, {"X-KLINGON_us_SANJOSE", "x-klingon"},
+        {"ROOT", ""}, {"root@kw=foo", "root"}, {"root_US", "root"}, {"Root-Latn", "root"}, {"root.utf8", "root"},
+        {"UND", ""}, {"und_US", ""}, {"Und-Latn", ""}, {"und@kw=foo", ""}, {"und.utf8", "und"}, {"undx", "undx"},
     });
     Check(uloc_getCountry, true, {
         {"en", ""}, {"en_US", "US"}, {"en-US", "US"}, {"zh_Hant_TW", "TW"},
@@ -250,7 +301,7 @@ int main() {
         {"en__POSIX", ""}, {"sr_Latn_RS@currency=EUR", "RS"}, {"eng_USA", "US"},
         {"de-deu", "DE"}, {"zho_Hant_TWN", "TW"}, {"sr_Latn_SRB", "RS"}, {"en_XYZ", "XYZ"},
         {"en_XEA", "XEA"}, {"en_a1", "A1"}, {"en_12", "12"}, {"en_1ab", "1AB"},
-        {"en__US", ""}, {"en_Latn__US", ""}, {"x-foo_US", "US"}, {"i-klingon-Latn-DE", "DE"},
+        {"en__US", ""}, {"en_Latn__US", ""}, {"x-foo_US", "US"}, {"i-klingon-Latn-DE", "DE"}, {"root_US", "US"}, {"und_US", "US"},
         {"I-hakka_MX", "MX"}, {"X-KLINGON_us_SANJOSE", "US"},
     });
     Check(uloc_getScript, true, {
@@ -271,6 +322,11 @@ int main() {
         {"x-elmer", ""}, {"en-a-bbb-x-foo", "en"}, {"i-klingon@currency=EUR", "i-klingon"},
         {"x-private@currency=EUR", "x-private"}, {"x_foo", "x-foo"}, {"i-klingon.utf8", "i-klingon.utf8"},
         {"zh_YUE", "zh_YUE"}, {"art_LOJBAN", "art__LOJBAN"},
+        {"root@kw=foo", "root"}, {"root_US", "root_US"}, {"root.utf8", "root.utf8"}, {"und.utf8", "und.utf8"},
+        {"und_US", "_US"}, {"und@kw=foo", ""},
+        {"en_", "en__"}, {"en_US_", "en_US_"}, {"fr_FR_foo_", "fr_FR_FOO_"}, {"en_US_FOO__BAR", "en_US_FOO__BAR"},
+        {"_", "__"}, {"en_Latn_", "en_Latn__"}, {"en_US__POSIX", "en_US_POSIX"}, {"x-foo_", "x-foo__"},
+        {"en_US_FOO___", "en_US_FOO___"}, {"en___POSIX", "en___POSIX"},
         {"no@ny", "no@ny"}, {"no-no.utf32@B", "no_NO.utf32@B"}, {"qz-qz@Euro", "qz_QZ@Euro"},
         {"en_GB@EURO", "en_GB@EURO"}, {"no-no-ny.utf8@B", "no_NO_NY.utf8@B"}, {"mr@", "mr@"},
         {"en@a;b", "en@a;b"}, {"en@a;b=c", "en"}, {"en@currency=EUR", "en"},
@@ -290,6 +346,11 @@ int main() {
         {"en@a=1;  ", "en@a=1"}, {"en@a;b=c", "en"}, {"en@a=b=c;d==", "en@a=b=c;d=="},
         {"en@abcdefghijklmnopqrstuvwx=1", "en@abcdefghijklmnopqrstuvwx=1"},
         {"no@ny", "no__NY"}, {"no-no.utf32@B", "no_NO_B"}, {"qz-qz@Euro", "qz_QZ_EURO"},
+        {"root@kw=foo", "root@kw=foo"}, {"ROOT@kw=foo", "root@kw=foo"}, {"root_US", "root_US"}, {"root.utf8", "root"},
+        {"und.utf8", "und"}, {"und_US", "_US"}, {"und@kw=foo", "@kw=foo"}, {"@calendar=gregorian", "@calendar=gregorian"},
+        {"en_", "en__"}, {"en_US_", "en_US_"}, {"fr_FR_foo_", "fr_FR_FOO_"}, {"en_US_FOO__BAR", "en_US_FOO__BAR"},
+        {"_", "__"}, {"en_Latn_", "en_Latn__"}, {"en_US__POSIX", "en_US_POSIX"}, {"en_.utf8", "en__"},
+        {"en_US_@", "en_US_"}, {"en_US_@foo", "en_US_FOO"},
         {"en_GB@EURO", "en_GB_EURO"}, {"no-no-ny.utf8@B", "no_NO_NY_B"}, {"en@", "en__"},
         {"en_Latn@FOO", "en_Latn_FOO"}, {"en_Latn_US@FOO", "en_Latn_US_FOO"},
         {"art@lojban", "jbo"}, {"zh@yue", "zh__YUE"}, {"en@a;b", "en__A;B"},
@@ -317,11 +378,14 @@ int main() {
     const std::string defaultWithEncoding = defaultName + ".utf8";
     const std::string defaultWithKeyword = defaultName + "@currency=EUR";
     const std::string defaultWithKeywords = defaultName + "@collation=phonebook;currency=EUR";
+    const std::string defaultWithVariant = defaultName + "@foo";
+    const std::string defaultCanonicalVariant = defaultName + "__FOO";
     Check(uloc_getBaseName, false, {
         {"i-default_US", defaultName.c_str()},
         {"i-default-extra", "en"},
         {"i-default.utf8", defaultWithEncoding.c_str()},
         {"i-default@currency=EUR", defaultName.c_str()},
+        {"i-default@foo", defaultWithVariant.c_str()},
         {"i-default-extra@currency=EUR", defaultName.c_str()},
         {"i-default_US.utf8@currency=EUR", defaultWithEncoding.c_str()},
     });
@@ -330,6 +394,7 @@ int main() {
         {"i-default-extra", "en@x=i-default-extra"},
         {"i-default.utf8", defaultName.c_str()},
         {"i-default@currency=EUR", defaultWithKeyword.c_str()},
+        {"i-default@foo", defaultCanonicalVariant.c_str()},
         {"i-default-extra@currency=EUR", defaultWithKeyword.c_str()},
         {"i-default@currency=EUR;collation=phonebook", defaultWithKeywords.c_str()},
     });

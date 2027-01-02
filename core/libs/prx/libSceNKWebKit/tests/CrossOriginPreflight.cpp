@@ -1,7 +1,11 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramOrigin.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramResponse.hpp"
+#include "prx/libSceNKWebKit/tests/ResourceRequestPrograms.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -34,9 +38,7 @@ using NKWebKit::WebCoreAbi::CrossOriginAccessControlCheckDisablerVtable;
 using NKWebKit::WebCoreAbi::CrossOriginPreflightResultCache;
 using NKWebKit::WebCoreAbi::CrossOriginPreflightResultCacheItem;
 using NKWebKit::WebCoreAbi::LegacyResourceRequestBase;
-using NKWebKit::WebCoreAbi::ResourceResponseStatusLayout;
-using NKWebKit::WebCoreAbi::SecurityOrigin;
-using NKWebKit::WebCoreAbi::SecurityOriginTuple;
+using NKWebKit::WebCoreAbi::OpaqueOriginIdentifier;
 using NKWebKit::WebCoreAbi::StoredCredentialsPolicy;
 using NKWebKit::WtfAbi::ExpectedVoidString;
 using NKWebKit::WtfAbi::String;
@@ -143,22 +145,14 @@ struct Request {
     }
 };
 
-struct Response {
-    ResourceResponseStatusLayout layout{};
-
+struct Response : ProgramResponse {
     explicit Response(std::string_view allowOrigin = kOrigin, int status = 200) {
-        layout.httpStatusCode = static_cast<short>(status);
+        SetStatus(status);
         Set(HTTPHeaderName::AccessControlAllowOrigin, allowOrigin);
-    }
-    Response(const Response&) = delete;
-    Response& operator=(const Response&) = delete;
-    ~Response() {
-        ReleaseHeaders(layout.head.httpHeaderFields.common);
-        ReleaseHeaders(layout.head.httpHeaderFields.uncommon);
     }
 
     Response& Set(HTTPHeaderName name, std::string_view value) {
-        _ZN7WebCore20ResourceResponseBase18setHTTPHeaderFieldENS_14HTTPHeaderNameERKN3WTF6StringE(&layout.head, name, Text(value));
+        _ZN7WebCore20ResourceResponseBase18setHTTPHeaderFieldENS_14HTTPHeaderNameERKN3WTF6StringE(&Head(), name, Text(value));
         return *this;
     }
     Response& Methods(std::string_view value) {
@@ -175,19 +169,9 @@ struct Response {
     }
 };
 
-struct Origin {
-    SecurityOrigin origin{};
-
-    Origin(std::string_view protocol = "https", std::string_view host = "example.com") {
-        new (&origin.data.storage.tuple) SecurityOriginTuple{Text(protocol), Text(host), {0, false}};
-        origin.data.index = NKWebKit::WebCoreAbi::kSecurityOriginTupleIndex;
-    }
-    Origin(const Origin&) = delete;
-    Origin& operator=(const Origin&) = delete;
-    ~Origin() {
-        origin.data.storage.tuple.~SecurityOriginTuple();
-    }
-};
+static ProgramOrigin Origin() {
+    return ProgramOrigin(Text("https"), Text("example.com"));
+}
 
 static bool enabledAnswer = true;
 
@@ -209,10 +193,9 @@ static void Clear() {
 }
 
 static ExpectedVoidString Validate(const Request& request, const Response& response, StoredCredentialsPolicy policy = doNotUse,
-                                   const CrossOriginAccessControlCheckDisabler* disabler = nullptr) {
-    Origin origin;
+                                   const CrossOriginAccessControlCheckDisabler* disabler = nullptr, const ProgramOrigin& origin = Origin()) {
     return _ZN7WebCore25validatePreflightResponseERKNS_15ResourceRequestERKNS_16ResourceResponseENS_23StoredCredentialsPolicyERKNS_14SecurityOriginEPKNS_37CrossOriginAccessControlCheckDisablerE(
-        &request.base, &response.layout.head, policy, &origin.origin, disabler);
+        &request.base, &response.Head(), policy, origin.Get(), disabler);
 }
 
 static bool Passes(const ExpectedVoidString& result) {
@@ -367,6 +350,20 @@ static void TestStatusAndAccessCheck() {
         enabledAnswer = true;
         Require(Fails(Validate(request, star, use, &disabled), "Cannot use wildcard in Access-Control-Allow-Origin when credentials flag is true."));
     }
+}
+
+static void TestOrigins() {
+    const ProgramOrigin withPort(Text("https"), Text("example.com"), std::uint16_t{8443});
+    const ProgramOrigin opaque(OpaqueOriginIdentifier{1, 2});
+    for (const auto& [origin, text] : {std::pair<const ProgramOrigin*, std::string>{&withPort, "https://example.com:8443"}, {&opaque, "null"}}) {
+        Clear();
+        Request request;
+        Require(Fails(Validate(request, Response(), doNotUse, nullptr, *origin), "Origin " + text + " is not allowed by Access-Control-Allow-Origin."));
+        Require(!CanSkip("GET", doNotUse, HTTPHeaderMap{}, text));
+        Require(Passes(Validate(request, Response(text), doNotUse, nullptr, *origin)));
+        Require(CanSkip("GET", doNotUse, HTTPHeaderMap{}, text) && !CanSkip());
+    }
+    Clear();
 }
 
 static void TestAllowLists() {
@@ -551,7 +548,20 @@ static bool IsSafe(std::string_view name, std::string_view value) {
     return result.hasValue;
 }
 
+static void TestFormTypesOfPrograms() {
+    const auto parameters = ProgramSdkVersion::processParameters;
+    for (const auto& [sdkVersion, allowsTabBeforeParameters] : {std::pair{0x03200000u, false}, {0x05500000u, false}, {0x06000000u, true}, {0x08600000u, true}, {0u, true}, {0x09000000u, true}}) {
+        ProgramSdkVersion::Set(sdkVersion);
+        for (const char* value : {"text/plain\t;charset=utf-8", "text/plain\t;", "multipart/form-data \t;a", "application/x-www-form-urlencoded\t ;a"})
+            Require(IsSafe("Content-Type", value) == allowsTabBeforeParameters);
+        for (const char* value : {"text/plain ;a", "\ttext/plain\t", "text/plain;\ta"}) Require(IsSafe("Content-Type", value));
+        for (const char* value : {"text/plain\v;a", "text/plain\r;a", "text\t/plain", "text/\tplain", "text/html\t;a"}) Require(!IsSafe("Content-Type", value));
+    }
+    ProgramSdkVersion::processParameters = parameters;
+}
+
 static void TestSafeRequestHeaders() {
+    TestFormTypesOfPrograms();
     for (const char* value : {"", "text/html", "text/html, */*;q=0.8", "a b\tc", "a*b!#$%&'+-.^_`|~", "\x80\xff"}) Require(IsSafe("Accept", value));
     for (const char* value : {"a\"b", "(a)", "a:b", "a<b", "a>b", "a?b", "a@b", "a[b", "a\\b", "a]b", "a{b", "a}b", "a\x7f", "a\x01", "a\x1f", "a\nb"})
         Require(!IsSafe("Accept", value));
@@ -569,7 +579,7 @@ static void TestSafeRequestHeaders() {
                               "text/plain;", "text/plain;;a", "text/plain; a=b; c", "multipart/form-data; boundary=x", "Multipart/Form-Data",
                               "application/x-www-form-urlencoded", "APPLICATION/X-WWW-FORM-URLENCODED;a=b"})
         Require(IsSafe("Content-Type", value));
-    for (const char* value : {"", " ", "text", "text/", "/plain", "text/ plain", "text /plain", "text/plain\t;charset=utf-8", "text/plain\t;", "text/plain\r\n", "text/plain\n;a","text/plain x",
+    for (const char* value : {"", " ", "text", "text/", "/plain", "text/ plain", "text /plain", "text/plain\r\n", "text/plain\n;a","text/plain x",
                               "application/json", "text/html", "text/plainx", "xtext/plain", "text/plain; a=\"b\"", "text/plain; a=(b)", "text/plain; a=b:c",
                               "text/plain,text/html", "text//plain", "text/pl ain", "text/plain\x01", "text/plain;\x7f"})
         Require(!IsSafe("Content-Type", value));
@@ -647,6 +657,19 @@ static void TestExpiry() {
     AppendGuest(-std::numeric_limits<double>::infinity(), doNotUse);
     Require(!CanSkip());
     Require(!CanSkip());
+}
+
+static void TestAtomItems() {
+    Clear();
+    const auto* method = reinterpret_cast<const unsigned char*>("ATOM");
+    std::vector<String> watched;
+    String atom = _ZN3WTF14AtomStringImpl3addEPKhj(method, 4);
+    StringImpl** methods = MakeTable(watched, {});
+    methods[2] = std::exchange(atom.impl, nullptr);
+    reinterpret_cast<unsigned*>(methods)[-3] = 1;
+    AppendGuest(Now() + 100, doNotUse, methods, nullptr);
+    Require(CanSkip("ATOM"));
+    Require(!_ZN3WTF14AtomStringImpl6lookUpEPKhj(method, 4).impl);
 }
 
 static void TestGuestItems() {
@@ -786,6 +809,9 @@ static void TestGuestItems() {
         unknown.map.common.buffer[0].key = static_cast<HTTPHeaderName>(-1);
         Require(Throws([&] { CanSkip("GET", doNotUse, unknown.map); }));
         unknown.map.common.buffer[0].key = HTTPHeaderName::Authorization;
+        Require(!CanSkip("GET", doNotUse, unknown.map));
+        AppendGuest(Now() + 100, doNotUse, nullptr, MakeTable(watched, {"authorization"}));
+        Require(CanSkip("GET", doNotUse, unknown.map));
 
         HTTPHeaderMap broken = unknown.map;
         broken.common.size = broken.common.capacity + 1;
@@ -823,22 +849,26 @@ static void TestNullArguments() {
     Clear();
     Request request;
     Response response;
-    Origin origin;
+    const ProgramOrigin origin = Origin();
     Require(Throws([&] {
         _ZN7WebCore25validatePreflightResponseERKNS_15ResourceRequestERKNS_16ResourceResponseENS_23StoredCredentialsPolicyERKNS_14SecurityOriginEPKNS_37CrossOriginAccessControlCheckDisablerE(
-            nullptr, &response.layout.head, doNotUse, &origin.origin, nullptr);
+            nullptr, &response.Head(), doNotUse, origin.Get(), nullptr);
     }));
     Require(Throws([&] {
         _ZN7WebCore25validatePreflightResponseERKNS_15ResourceRequestERKNS_16ResourceResponseENS_23StoredCredentialsPolicyERKNS_14SecurityOriginEPKNS_37CrossOriginAccessControlCheckDisablerE(
-            &request.base, nullptr, doNotUse, &origin.origin, nullptr);
+            &request.base, nullptr, doNotUse, origin.Get(), nullptr);
     }));
     Require(Throws([&] {
         _ZN7WebCore25validatePreflightResponseERKNS_15ResourceRequestERKNS_16ResourceResponseENS_23StoredCredentialsPolicyERKNS_14SecurityOriginEPKNS_37CrossOriginAccessControlCheckDisablerE(
-            &request.base, &response.layout.head, doNotUse, nullptr, nullptr);
+            &request.base, &response.Head(), doNotUse, nullptr, nullptr);
     }));
     request.base.url.impl = nullptr;
     Require(Throws([&] { Validate(request, response); }));
     request.base.url.impl = request.urlText.impl;
+    Require(Throws([&] {
+        _ZN7WebCore25validatePreflightResponseERKNS_15ResourceRequestERKNS_16ResourceResponseENS_23StoredCredentialsPolicyERKNS_14SecurityOriginEPKNS_37CrossOriginAccessControlCheckDisablerE(
+            ResourceRequestPrograms::MarkedRequest<LegacyResourceRequestBase>(), &response.Head(), doNotUse, origin.Get(), nullptr);
+    }));
     Require(!CanSkip());
 }
 
@@ -983,7 +1013,7 @@ static void TestGuestPointers() {
     fakeMeta[2] = 1;
     fakeMeta[3] = 2;
     auto** fakeTable = reinterpret_cast<StringImpl**>(fakeMeta + 4);
-    StringImpl terminatingEntry{2, 0, nullptr, 16};
+    StringImpl terminatingEntry{2, 0, nullptr, 32};
     fakeTable[0] = &terminatingEntry;
     CrossOriginPreflightResultCacheItem terminatingTableItem{Now() + 60, doNotUse, fakeTable, nullptr};
     auto* terminatingTablePtr = &terminatingTableItem;
@@ -1027,6 +1057,19 @@ static void TestGuestPointers() {
             Cache(), &origin, &url, &forgedTablePtr);
     }, kAppendSymbol));
     Require(forgedTablePtr == &externalTableItem && externalEntry->refCount == 2);
+    auto* const substringEntry = static_cast<StringImpl*>(_ZN8Gigacage6mallocENS_4KindEm(0, sizeof(StringImpl) + sizeof(StringImpl*)));
+    *substringEntry = StringImpl{2, 1, "a", 4 | 2};
+    std::memcpy(substringEntry + 1, &externalEntry, sizeof(externalEntry));
+    fakeTable[0] = substringEntry;
+    for (const StringImpl& stoppingOwner : {StringImpl{2, 3, pages.Guard(), 4 | 16}, StringImpl{2, 1, "a", 4 | 32}}) {
+        *externalEntry = stoppingOwner;
+        Require(ThrowsNotImplemented([&] {
+            _ZN7WebCore31CrossOriginPreflightResultCache11appendEntryERKN3WTF6StringERKNS1_3URLESt10unique_ptrINS_35CrossOriginPreflightResultCacheItemESt14default_deleteIS9_EE(
+                Cache(), &origin, &url, &externalTablePtr);
+        }, kAppendSymbol));
+        Require(externalTablePtr == &externalTableItem && substringEntry->refCount == 2 && externalEntry->refCount == 2);
+    }
+    _ZN8Gigacage4freeENS_4KindEPv(0, substringEntry);
     _ZN8Gigacage4freeENS_4KindEPv(0, externalEntry);
 
     Require(ThrowsNotImplemented([&] {
@@ -1101,20 +1144,63 @@ static void TestGuestPointers() {
     Clear();
 }
 
+static void TestHeaderNumbersOfProgram(std::uint32_t sdkVersion, int contentType) {
+    ProgramSdkVersion::Set(sdkVersion);
+    Clear();
+    Headers headers;
+    headers.Set("Accept", "text/html").Set("Content-Type", "text/xml");
+    Require(headers.map.common.size == 2 && std::bit_cast<int>(headers.map.common.buffer[1].key) == contentType);
+    std::vector<String> watched;
+    AppendGuest(Now() + 100, doNotUse, nullptr, MakeTable(watched, {"content-type"}));
+    Require(CanSkip("GET", doNotUse, headers.map));
+    AppendGuest(Now() + 100, doNotUse, nullptr, MakeTable(watched, {"accept", "accept-charset", "content-security-policy-report-only", "cookie"}));
+    Require(!CanSkip("GET", doNotUse, headers.map));
+    Headers form;
+    form.Set("Content-Type", "text/plain");
+    AppendGuest(Now() + 100, doNotUse);
+    Require(CanSkip("GET", doNotUse, form.map));
+    Clear();
+}
+
+static void TestRangeOfProgram(std::uint32_t sdkVersion, bool isSafe) {
+    ProgramSdkVersion::Set(sdkVersion);
+    for (const char* value : {"bytes=0-499", "BYTES=500-"}) Require(IsSafe("Range", value) == isSafe);
+    Require(IsSafe("Range", "bytes=" + std::string(121, '0') + "-") == isSafe);
+    Require(!IsSafe("Range", "bytes=" + std::string(122, '0') + "-"));
+    for (const char* value : {"", "bytes=-500", "bytes=0-1,3-4", "bytes=2-1", "bytes=0-1 ", "items=0-1"}) Require(!IsSafe("Range", value));
+
+    Clear();
+    Headers headers;
+    headers.Set("Range", "bytes=0-1");
+    AppendGuest(Now() + 100, doNotUse);
+    Require(CanSkip("GET", doNotUse, headers.map) == isSafe);
+    Clear();
+}
+
 int main() {
-    TestSingleton();
-    TestLifetime();
-    TestStatusAndAccessCheck();
-    TestAllowLists();
-    TestMethods();
-    TestHeaders();
-    TestSafeRequestHeaders();
-    TestCacheKeys();
-    TestExpiry();
-    TestGuestItems();
-    TestStaticStringEntries();
-    TestNullArguments();
-    TestGuestPointers();
+    for (const auto version : {0x03000000u, 0x08000000u, 0x09000000u}) {
+        ProgramSdkVersion::Set(version);
+        TestSingleton();
+        TestLifetime();
+        TestStatusAndAccessCheck();
+        TestOrigins();
+        TestAllowLists();
+        TestMethods();
+        TestHeaders();
+        TestSafeRequestHeaders();
+        TestCacheKeys();
+        TestExpiry();
+        TestAtomItems();
+        TestGuestItems();
+        TestStaticStringEntries();
+        TestNullArguments();
+        TestGuestPointers();
+    }
+    TestHeaderNumbersOfProgram(0x03200000, 25);
+    TestHeaderNumbersOfProgram(0x08000000, 25);
+    TestHeaderNumbersOfProgram(0x09000000, 26);
+    for (const std::uint32_t sdkVersion : {0x03200000u, 0x05500000u, 0x08600000u, 0u}) TestRangeOfProgram(sdkVersion, false);
+    TestRangeOfProgram(0x09000000u, true);
     std::puts("libSceNKWebKit CORS preflight tests passed");
     return 0;
 }

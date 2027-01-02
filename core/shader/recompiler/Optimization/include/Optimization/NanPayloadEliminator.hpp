@@ -10,6 +10,7 @@ struct NanPayloadEliminationStats {
     std::uint32_t candidates = 0;
     std::uint32_t removedSelects = 0;
     std::uint32_t budgetExhausted = 0;
+    std::uint64_t conditionSteps = 0;
 };
 
 class NanPayloadEliminator {

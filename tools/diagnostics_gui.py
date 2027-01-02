@@ -50,7 +50,7 @@ class Window:
             ttk.Label(bar, text=key).pack(side="left", padx=5)
             value = self.fields[key] = tk.StringVar(value=default)
             ttk.Entry(bar, textvariable=value, width=8).pack(side="left")
-        self.buttons(bar, [("Launch and Record", self.launch), ("Stop / Cancel", self.cancel)])
+        self.buttons(bar, [("Check setup", lambda: self.launch(True)), ("Launch and Record", self.launch), ("Stop / Cancel", self.cancel)])
         line = self.row()
         ttk.Entry(line, textvariable=self.path).pack(side="left", fill="x", expand=True)
         self.buttons(line, [("Open file", lambda: self.open(False)), ("Open folder", lambda: self.open(True)),
@@ -72,6 +72,14 @@ class Window:
         self.section.bind("<<ComboboxSelected>>", lambda _: self.show_section())
         self.buttons(line, [("Open output folder", self.open_output)])
         ttk.Label(line, text="Double-click any result row for details. Additional tools are inspection only.").pack(side="left")
+        line = self.row()
+        self.topic = ttk.Combobox(line, values=["auto", *engine.WORKFLOWS], state="readonly", width=18)
+        self.topic.current(0)
+        self.topic.pack(side="left")
+        self.buttons(line, [("Guide", self.show_guide)])
+        self.step = ttk.Combobox(line, state="readonly", width=20)
+        self.step.pack(side="left", padx=5)
+        self.buttons(line, [("View evidence", self.run_guide_step)])
         self.tabs = ttk.Notebook(root)
         self.tabs.pack(fill="both", expand=True, padx=8, pady=5)
         self.overview = self.viewer("Overview")
@@ -79,6 +87,7 @@ class Window:
         self.details = self.viewer("Evidence")
         self.extra = self.grid("Additional Diagnostics", ("name", "status", "description", "parameters"))
         self.raw = self.viewer("Raw JSON")
+        self.guide = self.viewer("Guide")
         self.filter.trace_add("write", lambda *_: self.populate())
         self.progress = ttk.Progressbar(root, mode="indeterminate")
         self.progress.pack(fill="x", padx=8)
@@ -106,30 +115,47 @@ class Window:
         frame = ttk.Frame(self.tabs)
         self.tabs.add(frame, text=name)
         tree = ttk.Treeview(frame, columns=columns, show="headings")
+        tree.data = {}
+        tree.order = None
         scroll = ttk.Scrollbar(frame, command=tree.yview)
         scroll.pack(side="right", fill="y")
         tree.configure(yscrollcommand=scroll.set)
         tree.pack(fill="both", expand=True)
         for column in columns:
             tree.heading(column, text=column.title(), command=lambda c=column: self.sort(tree, c))
-        tree.bind("<Double-1>", lambda _: self.show_selection())
+        tree.bind("<Double-1>", self.show_selection)
         tree.bind("<Control-c>", lambda _: self.copy_row())
         return tree
 
-    def sort(self, tree, column):
-        reverse = getattr(tree, "order", None) == column
-        tree.order = None if reverse else column
-        for n, key in enumerate(sorted(tree.get_children(), key=lambda k: tree.set(k, column), reverse=reverse)):
-            tree.move(key, "", n)
+    def sort(self, tree, column=None):
+        if column is not None:
+            tree.order = column, tree.order == (column, False)
+        if tree.order is None:
+            return
+        column, reverse = tree.order
+        keys = sorted(tree.get_children(), key=lambda k: str(tree.data[k].get(column, "")), reverse=reverse)
+        tree.set_children("", *keys)
 
     def populate(self):
+        query = self.filter.get().casefold()
         for tree, rows in ((self.table, self.report.get("findings", [])), (self.extra, self.tools)):
+            selected = {id(tree.data[k]) for k in tree.selection()}
+            focused = tree.data.get(tree.focus())
             tree.delete(*tree.get_children())
             tree.data = {}
+            columns = tree["columns"]
             for row in rows:
-                if self.filter.get().casefold() in json.dumps(row, ensure_ascii=False).casefold():
-                    key = tree.insert("", "end", values=[str(row.get(c, ""))[:500] for c in tree["columns"]])
-                    tree.data[key] = row
+                values = [str(row.get(c, "")) for c in columns]
+                if query and not any(query in value.casefold() for value in values):
+                    if query not in json.dumps(row, ensure_ascii=False).casefold():
+                        continue
+                key = tree.insert("", "end", values=[value[:500] for value in values])
+                tree.data[key] = row
+                if id(row) in selected:
+                    tree.selection_add(key)
+                if row is focused:
+                    tree.focus(key)
+            self.sort(tree)
 
     def selection(self):
         if self.tabs.index("current") == 2:
@@ -137,7 +163,14 @@ class Window:
         tree = self.extra if self.tabs.index("current") == 3 else self.table
         return [tree.data[k] for k in tree.selection()]
 
-    def show_selection(self):
+    def show_selection(self, event=None):
+        if event is not None:
+            tree = event.widget
+            key = tree.identify_row(event.y)
+            if not key or tree.identify_region(event.x, event.y) != "cell":
+                return
+            tree.selection_set(key)
+            tree.focus(key)
         self.evidence_rows = self.selection()
         self.display(self.details, self.evidence_rows)
         self.tabs.select(2)
@@ -145,7 +178,11 @@ class Window:
     def display(self, widget, data):
         widget.configure(state="normal")
         widget.delete("1.0", "end")
-        widget.insert("end", json.dumps(data, indent=2, ensure_ascii=False)[:250000])
+        text = json.dumps(data, indent=2, ensure_ascii=False)
+        limit = 250_000
+        if len(text) > limit:
+            text = f"Showing the first {limit:,} of {len(text):,} characters.\n\n{text[:limit]}"
+        widget.insert("end", text)
         widget.configure(state="disabled")
 
     def copy(self, data):
@@ -231,19 +268,44 @@ class Window:
         if path and self.path.get() and Path(path).suffix.lower() == ".html":
             self.start("timeline", self.path.get(), "--output", path)
 
-    def launch(self):
+    def show_guide(self):
+        if not self.path.get():
+            self.status.set("Open a report or capture first.")
+            return
+        if self.child:
+            self.status.set("Wait for the current operation.")
+            return
+        self.guide_input = self.path.get(), self.budget()
+        self.step.set("")
+        self.step.configure(values=[])
+        topic = [] if self.topic.get() == "auto" else [self.topic.get()]
+        self.start("guide", *topic, "--input", self.path.get(), *self.budget())
+
+    def run_guide_step(self):
+        section = self.step.get()
+        if section not in engine.SECTIONS:
+            self.status.set("Run Guide and choose an available section.")
+            return
+        if self.guide_input != (self.path.get(), self.budget()):
+            self.status.set("Input changed. Run Guide again.")
+            return
+        self.start("analyze", self.path.get(), "--section", section, *self.budget())
+
+    def launch(self, check=False):
         values = {k: v.get() for k, v in self.fields.items()}
         try:
             args = json.loads(values["Arguments (JSON array)"] or "[]")
             if not isinstance(args, list) or not all(isinstance(x, str) for x in args):
                 raise ValueError("Expected an array of strings")
+            if any("\x00" in arg for arg in args):
+                raise ValueError("Arguments cannot contain a null character")
             if not values["Executable"] or not values["Output (new)"]:
                 raise ValueError("Select an executable and a new output directory")
         except ValueError as error:
             self.status.set(str(error))
             return
         cwd = values["Working directory"]
-        self.start("capture", "--exe", values["Executable"], "--output", values["Output (new)"],
+        self.start("readiness" if check else "capture", "--exe", values["Executable"], "--output", values["Output (new)"],
                    "--profile", self.profile.get(), "--delay", values["Delay"], "--duration", values["Seconds / frames"],
                    "--timeout", values["Timeout s"], *(["--cwd", cwd] if cwd else []), *("--arg=" + x for x in args))
 
@@ -251,9 +313,13 @@ class Window:
         if self.child:
             self.status.set("Operation in progress. Cancel or wait for completion.")
             return
-        self.operation = command
+        self.operation = "guide-section" if command == "analyze" and "--section" in args else command
         self.source = (args[0], [arg for arg in args[1:] if arg != "--full"]) if command == "analyze" else None
-        if command == "analyze" and not getattr(self, "automatic", False):
+        if self.operation == "analyze":
+            self.step.set("")
+            self.step.configure(values=[])
+            self.display(self.guide, {})
+        if self.operation in ("analyze", "compare") and not getattr(self, "automatic", False):
             self.analyzed = None
             self.report = {}
             self.tools = [x for x in self.tools if x["status"] != "output"]
@@ -314,7 +380,11 @@ class Window:
         if self.closing:
             self.root.destroy()
             return
-        self.status.set(str(data.get("errors") or data.get("reason") or data["status"])[:180])
+        capture = self.report if self.operation == "analyze" else data
+        notice = ""
+        if capture.get("process_left_running"):
+            notice = f"Process {capture['pid']} was running when recording ended. "
+        self.status.set(notice + str(data.get("errors") or data.get("reason") or data["status"])[:180])
         if data["status"] == "error":
             self.evidence_rows = []
             self.display(self.details, data)
@@ -323,6 +393,28 @@ class Window:
         if self.operation == "discover":
             self.tools = [x for x in data["tools"] if x["status"] != "integrated"] + [
                 x for x in self.tools if x["status"] == "output"]
+        elif self.operation == "guide-section":
+            self.evidence_rows = []
+            self.display(self.details, data)
+            self.tabs.select(2)
+        elif self.operation == "readiness":
+            self.evidence_rows = []
+            self.display(self.details, data)
+            self.tabs.select(2)
+        elif self.operation == "guide":
+            sections = list(dict.fromkeys(step[3] for flow in data["workflows"].values()
+                                          for step in flow["steps"] if step[:3] == ["analyze", "INPUT", "--section"]
+                                          and step[3] in engine.SECTIONS))
+            self.step.configure(values=sections)
+            if sections:
+                self.step.current(0)
+            data = {"investigations": [{"topic": topic, **{k: flow[k] for k in ("question", "check", "unavailable")}}
+                                       for topic, flow in data["workflows"].items()],
+                    "coverage_advice": data["coverage_advice"], "errors": data["errors"],
+                    "status": data["status"], "errors_omitted": data["errors_omitted"],
+                    "advice_omitted": data["advice_omitted"]}
+            self.display(self.guide, data)
+            self.tabs.select(5)
         elif self.operation == "summary":
             self.copy(data)
         elif self.operation == "timeline":
@@ -336,8 +428,6 @@ class Window:
             for item in data.get("artifacts", []):
                 for name, value in item.get("additional", {}).items():
                     self.tools.append({"name": name, "status": "output", "description": item["artifact"], "value": value})
-            if data.get("process_left_running"):
-                self.status.set(f"Recording ended. Process {data['pid']} is still running.")
             self.display(self.raw, data)
             self.display(self.details, data.get("artifacts", data))
             self.display(self.overview, engine.overview(data))
@@ -352,8 +442,8 @@ class Window:
                         self.analyze()
                     finally:
                         self.automatic = False
-                    if self.child and data.get("process_left_running"):
-                        self.status.set(f"Analyzing. Process {data['pid']} is still running.")
+                    if notice:
+                        self.status.set(notice + self.status.get())
         self.populate()
 
     def cancel(self):

@@ -98,6 +98,7 @@ public:
     virtual void SetHoldAudioEofForTest(bool hold) = 0;
     virtual bool AudioEofHeldForTest() = 0;
     virtual bool AudioEndedForTest() = 0;
+    virtual bool HasDeferredLoopErrorForTest() = 0;
     virtual int QueuedAudioForTest() = 0;
     virtual bool NextQueuedAudioTimestampForTest(std::uint64_t& timestamp) = 0;
 };
@@ -116,6 +117,7 @@ std::int32_t GetAvPlayerTrickSpeedForTest_nid_no_patch(AvPlayerInternal* h);
 void HoldAvPlayerAudioEofForTest_nid_no_patch(AvPlayerInternal* h, bool hold);
 bool AvPlayerAudioEofHeldForTest_nid_no_patch(AvPlayerInternal* h);
 bool AvPlayerAudioEndedForTest_nid_no_patch(AvPlayerInternal* h);
+bool AvPlayerHasDeferredLoopErrorForTest_nid_no_patch(AvPlayerInternal* h);
 int QueuedAvPlayerAudioForTest_nid_no_patch(AvPlayerInternal* h);
 bool NextQueuedAvPlayerAudioTimestampForTest_nid_no_patch(AvPlayerInternal* h, std::uint64_t* timestamp);
 
@@ -155,6 +157,7 @@ public:
     void SetHoldAudioEofForTest(bool hold);
     bool AudioEofHeldForTest();
     bool AudioEndedForTest();
+    bool HasDeferredLoopErrorForTest();
     int QueuedAudioForTest();
     bool NextQueuedAudioTimestampForTest(std::uint64_t& timestamp);
 
@@ -167,6 +170,7 @@ private:
         bool autoStart;
         bool error;
         std::uint64_t ticket = 0;
+        std::uint64_t playback = 0;
     };
 
     std::uint64_t OnWarning(std::int32_t code) override;
@@ -180,6 +184,7 @@ private:
     bool readyLocked() const;
     int startLocked(std::uint64_t startTime = 0);
     int stopLocked();
+    bool takePicture(AvPlayerFrameInfoEx& info);
     std::uint32_t guestStreamType(std::uint32_t type) const;
 
     AvPlayerFileReplacement file{};
@@ -194,6 +199,7 @@ private:
     std::unique_ptr<ISource> source;
     State state = State::Initial;
     State previous = State::Initial;
+    std::uint64_t playback = 0;
     bool looping = false;
     std::int32_t speed = NormalSpeed;
     std::uint32_t activeSourceType = SourceTypeUnknown;

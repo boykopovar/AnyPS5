@@ -3,6 +3,7 @@
 #include "prx/libSceAgc/Shader/include/PrimState.hpp"
 #include "prx/libSceAgc/Shader/include/InterpolantMapping.hpp"
 #include "prx/libSceAgc/Shader/include/ShaderConstants.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/Shutdown.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <algorithm>
@@ -101,6 +102,14 @@ void RequireRejected(TAction action) {
     Require(rejected);
 }
 
+template <typename TAction>
+void RequireFault(TAction action) {
+    bool faulted = false;
+    try { action(); }
+    catch (const GuestFaultError&) { faulted = true; }
+    Require(faulted);
+}
+
 void UnmappedPrimStatePointers(const Shader& vertex) {
     using namespace ShaderRegs;
     auto* unmappedShader = reinterpret_cast<const Shader*>(std::uintptr_t{0x10});
@@ -108,7 +117,11 @@ void UnmappedPrimStatePointers(const Shader& vertex) {
     std::array<ShaderRegister, 2> context{ShaderRegister{0xdeadbeef, 0xdeadbeef}, ShaderRegister{0xdeadbeef, 0xdeadbeef}};
     std::array<ShaderRegister, 3> primitive{ShaderRegister{0xdeadbeef, 0xdeadbeef}, ShaderRegister{0xdeadbeef, 0xdeadbeef}, ShaderRegister{0xdeadbeef, 0xdeadbeef}};
     preparations = 0;
-    RequireRejected([&] { sceAgcCreatePrimState(context.data(), primitive.data(), nullptr, unmappedShader, 7); });
+    for (const Shader* gs : {static_cast<const Shader*>(nullptr), unmappedShader}) {
+        RequireFault([&] { sceAgcCreatePrimState(context.data(), primitive.data(), nullptr, gs, 7); });
+        RequireFault([&] { sceAgcCreatePrimState(context.data(), nullptr, nullptr, gs, 7); });
+        RequireFault([&] { sceAgcCreatePrimState(nullptr, primitive.data(), nullptr, gs, 7); });
+    }
     RequireRejected([&] { sceAgcCreatePrimState(context.data(), primitive.data(), unmappedShader, &vertex, 7); });
     Shader unreadableSpecials = vertex;
     unreadableSpecials.specials = reinterpret_cast<ShaderSpecialRegs*>(std::uintptr_t{0x10});

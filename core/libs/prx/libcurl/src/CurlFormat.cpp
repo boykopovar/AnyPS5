@@ -42,13 +42,16 @@
 #include "prx/libc/include/WindowsFormatting.hpp"
 
 #include <array>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <new>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 extern "C" {
@@ -111,36 +114,45 @@ public:
 
 class BoundedOutput final : public IOutput {
 public:
-    BoundedOutput(char* buffer, std::size_t maxLength) : buffer(buffer), maxLength(maxLength) {}
+    explicit BoundedOutput(std::size_t maxLength) : maxLength(maxLength) {}
 
     bool Put(unsigned char value) override {
-        if (length >= maxLength) return false;
-        buffer[length++] = static_cast<char>(value);
+        if (bytes.size() >= maxLength) return false;
+        bytes.push_back(static_cast<char>(value));
         return true;
     }
 
-    std::size_t Length() const { return length; }
+    std::size_t Length() const { return bytes.size(); }
+    std::vector<char>& Bytes() { return bytes; }
 
 private:
-    char* buffer;
+    std::vector<char> bytes;
     std::size_t maxLength;
-    std::size_t length = 0;
 };
 
 class UnboundedOutput final : public IOutput {
 public:
-    explicit UnboundedOutput(char* buffer) : buffer(buffer) {}
-
     bool Put(unsigned char value) override {
-        buffer[length++] = static_cast<char>(value);
+        bytes.push_back(static_cast<char>(value));
         return true;
     }
 
-    std::size_t Length() const { return length; }
+    std::size_t Length() const { return bytes.size(); }
+    std::vector<char>& Bytes() { return bytes; }
 
 private:
-    char* buffer;
-    std::size_t length = 0;
+    std::vector<char> bytes;
+};
+
+class StreamOutput final : public IOutput {
+public:
+    explicit StreamOutput(FileStream* stream) : stream(stream) {}
+    bool Put(unsigned char value) override {
+        return fputc_nid_postfix(value, stream) != -1;
+    }
+
+private:
+    FileStream* stream;
 };
 
 class AllocatedOutput final : public IOutput {
@@ -738,27 +750,71 @@ private:
     }
 };
 
+bool CopyFormat(const char* format, std::string& copied) {
+    copied.clear();
+    if (format == nullptr) return false;
+    constexpr std::uintptr_t pageSize = 4096;
+    auto address = reinterpret_cast<std::uintptr_t>(format);
+    for (;;) {
+        char piece[256];
+        std::size_t count = sizeof(piece);
+        const std::size_t pageLeft = static_cast<std::size_t>(pageSize - address % pageSize);
+        if (count > pageLeft) count = pageLeft;
+        if (!GuestCopyIn_nid_no_patch(piece, reinterpret_cast<const void*>(address), count)) return false;
+        if (const char* end = static_cast<const char*>(std::memchr(piece, 0, count))) {
+            copied.append(piece, static_cast<std::size_t>(end - piece));
+            return true;
+        }
+        copied.append(piece, count);
+        if (address > std::numeric_limits<std::uintptr_t>::max() - count) return false;
+        address += count;
+    }
+}
+
+void WriteGuest(char* buffer, const char* source, std::size_t bytes) {
+    const int savedErrno = errno;
+    const bool writable = GuestWritable_nid_no_patch(buffer, bytes);
+    errno = savedErrno;
+    if (!writable || !GuestCopyOut_nid_no_patch(buffer, source, bytes)) GuestFault_nid_no_patch(__func__);
+}
+
 }
 
 int FormatBounded(char* buffer, std::size_t maxLength, const char* format, const void* args) {
-    BoundedOutput output(buffer, maxLength);
-    int result = Formatter(output, args).Run(format);
-    if (result != -1 && maxLength) {
-        if (output.Length() == maxLength) {
-            buffer[maxLength - 1] = '\0';
-            --result;
-        } else {
-            buffer[output.Length()] = '\0';
+    try {
+        std::string copied;
+        if (!CopyFormat(format, copied)) GuestFault_nid_no_patch(__func__);
+        BoundedOutput output(maxLength);
+        int result = Formatter(output, args).Run(copied.c_str());
+        if (result != -1 && maxLength) {
+            std::vector<char>& bytes = output.Bytes();
+            if (bytes.size() == maxLength) {
+                bytes.back() = '\0';
+                --result;
+            } else {
+                bytes.push_back('\0');
+            }
+            WriteGuest(buffer, bytes.data(), bytes.size());
         }
+        return result;
+    } catch (const std::bad_alloc&) {
+        return -1;
     }
-    return result;
 }
 
 int FormatUnbounded(char* buffer, const char* format, const void* args) {
-    UnboundedOutput output(buffer);
-    const int result = Formatter(output, args).Run(format);
-    buffer[output.Length()] = '\0';
-    return result;
+    try {
+        std::string copied;
+        if (!CopyFormat(format, copied)) GuestFault_nid_no_patch(__func__);
+        UnboundedOutput output;
+        const int result = Formatter(output, args).Run(copied.c_str());
+        std::vector<char>& bytes = output.Bytes();
+        bytes.push_back('\0');
+        WriteGuest(buffer, bytes.data(), bytes.size());
+        return result;
+    } catch (const std::bad_alloc&) {
+        return -1;
+    }
 }
 
 char* FormatAllocated(const char* format, const void* args) {
@@ -770,6 +826,11 @@ char* FormatAllocated(const char* format, const void* args) {
     }
     if (output.Length()) return output.Detach();
     return Curl_cstrdup("");
+}
+
+int FormatStream(FileStream* stream, const char* format, const void* args) {
+    StreamOutput output(stream);
+    return Formatter(output, args).Run(format);
 }
 
 }

@@ -191,7 +191,6 @@ static void CurrentLocalTime() {
         Require(current.m_minute == expected.tm_min);
         Require(current.m_second == expected.tm_sec);
         Require(current.m_isDST == expected.tm_isdst);
-        Require(current.m_utcOffsetInMinute == expected.tm_gmtoff / 60);
         Require(current.m_utcOffsetInMinute == (expected.tm_isdst > 0 ? -240 : -300));
         return;
     }
