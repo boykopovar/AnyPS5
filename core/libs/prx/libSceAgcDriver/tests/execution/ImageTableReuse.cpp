@@ -667,8 +667,12 @@ bool RunMirroredDepthSurface(AgcDriver::VulkanDevice& device, const GuestBlock& 
         std::puts("guest memory has no write watch: a Z64KBX depth surface taken again under a kept image table is not tested");
         return false;
     }
-    const auto result = CompileTable(device, block);
-    const auto words = EntryWords(block, RetakenEntry);
+    static_cast<void>(CompileTable(device, block));
+    auto* const image = block.Table() + RetakenEntry * (Stride / 4u) + 4u;
+    image[3] |= 0x18u << 20u;
+    const auto result = Compile(device, block);
+    std::array<std::uint32_t, 8> words{};
+    std::copy_n(image, 4, words.begin());
     const auto resource = AgcDriver::Graphics::DecodeTextureResource(words);
     AgcDriver::Graphics::DepthTarget target{address, 0, extent, VK_FORMAT_D32_SFLOAT, RetakenClearDepth, 0};
     target.htileAddress = address + planeBytes;

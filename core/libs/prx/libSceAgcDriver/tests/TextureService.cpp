@@ -6398,7 +6398,9 @@ void driverTests(const Device& device) {
         AgcDriver::Graphics::DepthTarget depth{block.Surface(6u), block.Surface(7u), {GuestBlock::SurfaceSide, GuestBlock::SurfaceSide}, VK_FORMAT_D32_SFLOAT_S8_UINT, 1.0f, 0};
         depth.depthSwizzle = AgcDriver::Graphics::XorSwizzleMode(AgcDriver::Graphics::TextureTileMode::kZ64KBX);
         Require(AgcDriver::Graphics::DepthSurfaceView(cached, depth, true, true) != VK_NULL_HANDLE, "the depth surface has no attachment view");
-        const auto stencil = resolver.Commit(resolver.Prepare(Abi::MakeImageKey(GuestDescriptor(block.Surface(7u), GuestBlock::SurfaceSide, 5u), {Interface, Abi::TableSamplerClass, {}})));
+        auto stencilPlane = GuestDescriptor(block.Surface(7u), GuestBlock::SurfaceSide, 5u);
+        stencilPlane[3] = (stencilPlane[3] & ~(0x1fu << 20u)) | (24u << 20u);
+        const auto stencil = resolver.Commit(resolver.Prepare(Abi::MakeImageKey(stencilPlane, {Interface, Abi::TableSamplerClass, {}})));
         const auto stencilVariant = stencil.value.samplerSlot;
         Require(std::static_pointer_cast<AgcDriver::Graphics::Texture>(stencil.owner)->ViewFormat() == VK_FORMAT_D32_SFLOAT_S8_UINT, "the 8_UINT T# of a stencil plane did not resolve to its native depth surface");
         Require((stencilVariant & Variant::NumericMismatch) != 0u && (stencilVariant & Variant::IntegerView) == 0u, "the image half of a native stencil plane read as integers carries sampler variant " + std::to_string(stencilVariant));

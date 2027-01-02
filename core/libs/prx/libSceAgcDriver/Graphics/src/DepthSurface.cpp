@@ -4556,7 +4556,7 @@ bool readsPlaneLayout(const DepthSurface& surface, const GuestTextureResource& r
     const bool stencil = aspect == VK_IMAGE_ASPECT_STENCIL_BIT;
     if (surface.target.gcnTileMode.has_value() || (stencil ? !surface.StencilMirrorable() : !mirrorable(surface.target))) return true;
     const auto plane = stencil ? stencilResource(surface.target) : mirrorResource(surface.target);
-    return plane.pipeBankXor == (resource.pipeBankXor ^ planeSliceXor(plane, layer));
+    return plane.tileMode == resource.tileMode && plane.pipeBankXor == (resource.pipeBankXor ^ planeSliceXor(plane, layer));
 }
 
 void settlePendingHtileClear(const Context& context, std::uint64_t address) {
