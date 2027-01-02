@@ -113,6 +113,7 @@ public:
 
     const std::string& Name() const { return format.name; }
     std::uint64_t Address() const { return reinterpret_cast<std::uintptr_t>(memory); }
+    std::uint64_t StencilAddress(std::size_t stencil) const { return reinterpret_cast<std::uintptr_t>(stencils.at(stencil - 1)); }
     VkDevice Device() const { return device.Device(); }
 
     VkExtent2D Blocks(std::uint32_t across, std::uint32_t down) const { return {format.block.width * across, format.block.height * down}; }
@@ -310,6 +311,17 @@ void TestStencilFillWhileDisplaced(AgcDriver::VulkanDevice& device, const DepthF
     plane.ExpectStored(std::string("after a clear, a draw into the smaller target and a fill of only the stencil plane while the larger one is displaced (") + (smallFirst ? "small-first" : "large-first") + ")");
 }
 
+void TestStencilWriteWhileDisplaced(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, const PlaneFormat& format) {
+    SharedPlane plane{device, shaders, format};
+    const auto large = plane.Blocks(2, 2);
+    const auto small = plane.Blocks(1, 1);
+    plane.Draw(large, All(large), Near, 1);
+    plane.ExpectDepth(small, "before a write of the stencil plane", 1);
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> written{{{plane.StencilAddress(1), plane.StencilAddress(1) + Units * Unit}}};
+    AgcDriver::Graphics::RetireCoveredDepthSurfaces(plane.Device(), written, {});
+    plane.ExpectStored("after a write of only the stencil plane while the larger target is displaced");
+}
+
 void TestDisplacedExtentAndRelease(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, const PlaneFormat& format) {
     SharedPlane plane{device, shaders, format};
     const auto large = plane.Blocks(2, 2);
@@ -429,6 +441,7 @@ int main() {
             TestHtileClearWhileDisplaced(*device, shaders, format, false, false, Unit);
             TestStencilFillWhileDisplaced(*device, shaders, format, false);
             TestStencilFillWhileDisplaced(*device, shaders, format, true);
+            TestStencilWriteWhileDisplaced(*device, shaders, format);
             TestDisplacedExtentAndRelease(*device, shaders, format);
             TestHtileInsideLargerDepthTail(*device, shaders, format);
             TestStencilInsideLargerDepthTail(*device, shaders, format);
