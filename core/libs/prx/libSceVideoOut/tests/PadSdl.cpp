@@ -801,6 +801,48 @@ void ControllerAxisRemapping(PadInput& padInput, DisplayWindow& window, int devi
     requireTriggers(0, 0, 0);
     move(SDL_CONTROLLER_AXIS_TRIGGERRIGHT, Low);
     apply("");
+
+    const auto view = [&](bool pressed) {
+        Require(SDL_JoystickSetVirtualButton(joystick, SDL_CONTROLLER_BUTTON_BACK, pressed) == 0);
+        UpdateWithReports(padInput, window);
+    };
+    const auto requireTouch = [](int x, int y, int rightX, int rightY, std::source_location where = std::source_location::current()) {
+        const auto state = Pad::ReadState(0);
+        Require(state.buttons == TouchPad && state.touch_data_touch_num == 1, where);
+        Require(state.touch_data_touch0_x == x && state.touch_data_touch0_y == y, where);
+        Require(state.right_stick_x == rightX && state.right_stick_y == rightY, where);
+        Require(state.analog_buttons_l2 == 0 && state.analog_buttons_r2 == 0, where);
+        return state.touch_data_touch0_id;
+    };
+    constexpr int CenterX = kTouchPadWidth / 2;
+    constexpr int CenterY = kTouchPadHeight / 2;
+    move(SDL_CONTROLLER_AXIS_RIGHTY, Low);
+    view(true);
+    requireTouch(CenterX, CenterY, 128, 0);
+    view(false);
+
+    apply("SDLButton:P1:back = TouchRightStick\n");
+    view(true);
+    const auto id = requireTouch(CenterX, 0, 128, 0);
+    move(SDL_CONTROLLER_AXIS_RIGHTY, 0);
+    Require(requireTouch(CenterX, CenterY, 128, 128) == id);
+    move(SDL_CONTROLLER_AXIS_RIGHTY, High);
+    Require(requireTouch(CenterX, kTouchPadHeight - 1, 128, 255) == id);
+    view(false);
+    requireTriggers(0, 0, 0);
+    Require(Pad::ReadState(0).touch_data_touch_num == 0);
+    move(SDL_CONTROLLER_AXIS_RIGHTY, 0);
+
+    apply("SDLAxis:lefttrigger = TouchRightStick\nSDLAxis:rightx = -RightStickX\n");
+    move(SDL_CONTROLLER_AXIS_RIGHTX, High);
+    move(SDL_CONTROLLER_AXIS_TRIGGERLEFT, High);
+    requireTouch(0, CenterY, 0, 128);
+    move(SDL_CONTROLLER_AXIS_RIGHTX, Low);
+    requireTouch(kTouchPadWidth - 1, CenterY, 255, 128);
+    move(SDL_CONTROLLER_AXIS_TRIGGERLEFT, Low);
+    Require(Pad::ReadState(0).touch_data_touch_num == 0);
+    move(SDL_CONTROLLER_AXIS_RIGHTX, 0);
+    apply("");
 }
 
 void MappingsOutsideTheUsual(PadInput& padInput, DisplayWindow& window) {

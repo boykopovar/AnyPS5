@@ -204,6 +204,15 @@ test('touchpad halves are destinations for controller buttons and triggers only'
     assert.deepEqual(invalid.errors.map(error => error.line), [1, 2, 3]);
 });
 
+test('a controller button or trigger can position a touch with the right stick', () => {
+    const parsed = parseIni('SDLButton:back = touchrightstick\nSDLAxis:P2:righttrigger = TOUCHRIGHTSTICK\n');
+    assert.deepEqual(parsed.errors, []);
+    assert.equal(serialize([], [], parsed.controllerRemaps, parsed.axisRemaps),
+        'SDLButton:back = TouchRightStick\nSDLAxis:P2:righttrigger = TouchRightStick\n');
+    const invalid = parseIni('SDLAxis:righty = TouchRightStick\nScreenshot = PAD:TouchRightStick\nToggleActions = TouchRightStick\n');
+    assert.deepEqual(invalid.errors.map(error => error.line), [1, 2, 3]);
+});
+
 test('unknown, malformed and duplicate controller remaps report their line', () => {
     const source = 'SDLButton:a = Cross\nSDLButton:A = Circle\nSDLButton:leftx = Cross\nSDLButton:b = Cross+Circle\nSDLButton:x = ToggleFullscreen\nSDLButton:y =\nSDLButton: = None\n';
     const imported = parseIni(source);

@@ -152,6 +152,7 @@ Pad::ControllerButtonTarget parseControllerButtonTarget(std::string_view value) 
     if (normalized == "NONE") return Pad::PadButton::None;
     if (normalized == "TOUCHLEFT") return {Pad::PadButton::TouchPad, Pad::TouchPosition::Left};
     if (normalized == "TOUCHRIGHT") return {Pad::PadButton::TouchPad, Pad::TouchPosition::Right};
+    if (normalized == "TOUCHRIGHTSTICK") return {Pad::PadButton::TouchPad, Pad::TouchPosition::RightStick};
     return parsePadButton(value);
 }
 
