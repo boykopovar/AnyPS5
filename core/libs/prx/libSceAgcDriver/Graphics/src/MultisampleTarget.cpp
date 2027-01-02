@@ -1558,7 +1558,26 @@ void retireUnmapped(std::uintptr_t address, std::size_t bytes) {
     static_cast<void>(retireGuarded(address, bytes, false));
 }
 
+template<class Visit>
+void visitGuardedRanges(const ColorTarget& target, Visit visit) {
+    visit(target.address, guardedColorBytes(target));
+    if (target.eqaaFragments != 0) visit(target.fmaskAddress, fmaskBytes(target));
+    if (target.dccAddress == 0) return;
+    visit(target.dccAddress, MultisampledDccBytes(target));
+    if (target.cmaskAddress == 0) return;
+    visit(target.cmaskAddress, target.cmaskBytes);
+    if (nativeFmaskSamples(target.samples) && target.fmaskAddress != 0u) visit(target.fmaskAddress, SurfaceGuestBytes(fmaskResource(target)));
+}
+
+void storeEarlierDepthPlanes(const ColorTarget& target) {
+    if (!DepthPlanesStale()) return;
+    visitGuardedRanges(target, [](std::uint64_t address, std::uint64_t bytes) {
+        static_cast<void>(FlushDepthPlanes(address, static_cast<std::size_t>(bytes), DepthPlaneScope::Whole, PublishScope::None));
+    });
+}
+
 void storeEarlierStorageResults(const ColorTarget& target) {
+    storeEarlierDepthPlanes(target);
     static_cast<void>(StorageTexture::FlushPending(target.address, static_cast<std::size_t>(guardedColorBytes(target)), nullptr, "multisampled color target", PublishScope::None));
 }
 
@@ -2230,6 +2249,7 @@ void PrepareMultisampleTargetForDraw_nid_no_patch(const Context& context, const 
     };
     if (ResidentDepthGuardOverlaps_nid_no_patch(target.address, static_cast<std::size_t>(bytes))) requireNoColorOwner();
     Require(GuestMemory::Accessible(reinterpret_cast<const void*>(target.address), static_cast<std::size_t>(bytes)), "initial multisample color contents are not fully mapped");
+    storeEarlierDepthPlanes(target);
     RequireNoResidentDepthRead_nid_no_patch(target.address, static_cast<std::size_t>(bytes), std::nullopt, true, DepthReadCause::Attachment);
     MultisampleStoreClaims claims;
     if (drawn) claimCompressedOwners(context, target, static_cast<std::size_t>(bytes), claims);
