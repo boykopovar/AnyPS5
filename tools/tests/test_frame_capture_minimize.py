@@ -418,6 +418,35 @@ if command == 'inspect':
             self.assertFalse(matched)
             self.assertIn("timed out", detail)
 
+    def test_failure_pattern_cannot_span_replay_streams(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            workdir = root / "run"
+            workdir.mkdir()
+            args = SimpleNamespace(filter="filter", replay=root / "replay", capture=root / "capture",
+                                   output=root / "output", replay_arg=[], replay_timeout=1,
+                                   expect_exit_code=7)
+            minimizer = frame_capture_minimize.Minimizer(args, re.compile("BEGIN\nEND"))
+
+            def split_streams(command, stdout, stderr, timeout):
+                stdout.write(b"BEGIN")
+                stderr.write(b"END")
+                return 7
+
+            with patch.object(frame_capture_minimize, "run_replay", side_effect=split_streams):
+                matched, detail = minimizer.replay_once(root / "capture", workdir)
+            self.assertFalse(matched)
+            self.assertIn("predicate=not matched", detail)
+
+            def same_stream(command, stdout, stderr, timeout):
+                stderr.write(b"BEGIN\nEND")
+                return 7
+
+            with patch.object(frame_capture_minimize, "run_replay", side_effect=same_stream):
+                matched, detail = minimizer.replay_once(root / "capture", workdir)
+            self.assertTrue(matched)
+            self.assertIn("predicate=matched in stderr", detail)
+
     def test_write_plan_sorts_indexes(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "plan"

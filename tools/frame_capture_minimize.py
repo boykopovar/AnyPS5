@@ -353,8 +353,15 @@ class Minimizer:
             return False, f"replay timed out after {self.args.replay_timeout:g}s"
         stdout_text = stdout_path.read_text(encoding="utf-8", errors="replace")
         stderr_text = stderr_path.read_text(encoding="utf-8", errors="replace")
-        matched = returncode == self.args.expect_exit_code and self.pattern.search(stdout_text + "\n" + stderr_text) is not None
-        return matched, f"exit={returncode}, predicate={'matched' if matched else 'not matched'}"
+        matched_stream = None
+        if returncode == self.args.expect_exit_code:
+            for stream, text in (("stdout", stdout_text), ("stderr", stderr_text)):
+                if self.pattern.search(text) is not None:
+                    matched_stream = stream
+                    break
+        matched = matched_stream is not None
+        predicate = f"matched in {matched_stream}" if matched else "not matched"
+        return matched, f"exit={returncode}, predicate={predicate}"
 
     def check_replay(self, capture, workdir):
         if self.reference_replay is None:
