@@ -332,8 +332,11 @@ bool RunTextFilter(ImeTextFilter filter, const std::u16string& text, std::uint32
     return true;
 }
 
-void MoveCaretOutOfCrLf(const std::u16string& text, std::uint32_t& caret) {
-    if (caret > 0 && caret < text.size() && text[caret - 1] == u'\r' && text[caret] == u'\n') --caret;
+void MoveCaretOutOfCrLf(const std::u16string& text, std::uint32_t& caret, std::uint32_t direction = CaretMoveLeft) {
+    if (caret > 0 && caret < text.size() && text[caret - 1] == u'\r' && text[caret] == u'\n') {
+        if (direction == CaretMoveRight) ++caret;
+        else --caret;
+    }
 }
 
 void ReconcileReportedCaret(Session& session) {
@@ -367,7 +370,7 @@ bool CommitFilteredEdit(Session& session, const std::u16string* filtered, const 
             return false;
         }
         session.text = *filtered;
-        if (erased && currentCaret == tentativeCaret) session.caret = editCaret;
+        if (currentCaret == tentativeCaret) session.caret = editCaret;
         NormalizeCaret(session);
     }
     if (session.text == oldText) {
@@ -378,7 +381,7 @@ bool CommitFilteredEdit(Session& session, const std::u16string* filtered, const 
         RestoreRefusedFilteredEdit(session, oldText, oldCaret, tentativeCaret, currentCaret);
         return false;
     }
-    if (erased) MoveCaretOutOfCrLf(session.text, session.caret);
+    MoveCaretOutOfCrLf(session.text, session.caret, erased ? CaretMoveLeft : CaretMoveRight);
     const EditDelta edit = ComputeEditDelta(oldText, session.text);
     QueueText(session, EventUpdateText, edit.index, edit.length);
     return true;
@@ -395,7 +398,7 @@ EditOutcome CommitEdit(Session& session, const std::u16string& oldText, std::uin
         NormalizeCaret(session);
         return {std::nullopt, true};
     }
-    if (plainDelta < 0) MoveCaretOutOfCrLf(session.text, session.caret);
+    MoveCaretOutOfCrLf(session.text, session.caret, plainDelta < 0 ? CaretMoveLeft : CaretMoveRight);
     QueueText(session, EventUpdateText, plainIndex, plainDelta);
     return {std::nullopt, false};
 }
@@ -465,6 +468,7 @@ void StepProjected(ProjectedSession& state, const PendingInput& pending, std::ui
         if (accepted.empty()) return;
         state.text.insert(state.caret, accepted);
         state.caret += static_cast<std::uint32_t>(accepted.size());
+        MoveCaretOutOfCrLf(state.text, state.caret, CaretMoveRight);
     };
     switch (input.kind) {
         case ImeHostInputKind::Text: {
@@ -1323,7 +1327,7 @@ int APS5_VABI sceImeUpdate(EventHandler handler) {
                     if (g_session->filterDepth == 0) g_session->reportedCaret = filterOldCaret;
                     ++g_session->filterDepth;
                     filterEditCaret = g_session->caret;
-                    if (filterText.size() < filterOldText.size()) MoveCaretOutOfCrLf(filterText, g_session->caret);
+                    MoveCaretOutOfCrLf(filterText, g_session->caret, filterText.size() < filterOldText.size() ? CaretMoveLeft : CaretMoveRight);
                     filterTentativeCaret = g_session->caret;
                     filterMaxLength = g_session->param.max_text_length;
                     filterMultiline = (g_session->param.option & OptionMultiline) != 0;

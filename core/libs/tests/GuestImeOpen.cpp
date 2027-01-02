@@ -601,6 +601,22 @@ void CheckEditing() {
     Require(sceImeSetText(reinterpret_cast<const char16_t*>(0x10), 1) == NotOpened, "unmapped set text checks open panel first");
 }
 
+int32_t APS5_VABI NormalizeLfFilter(char16_t* outText, uint32_t* outTextLength,
+                                    const char16_t* sourceText, uint32_t sourceTextLength) {
+    const uint32_t capacity = *outTextLength;
+    uint32_t written = 0;
+    for (uint32_t i = 0; i < sourceTextLength; ++i) {
+        if (sourceText[i] == u'\n' && (i == 0 || sourceText[i - 1] != u'\r')) {
+            if (written >= capacity) return -1;
+            outText[written++] = u'\r';
+        }
+        if (written >= capacity) return -1;
+        outText[written++] = sourceText[i];
+    }
+    *outTextLength = written;
+    return 0;
+}
+
 void CheckMultiline() {
     Buffers buffers;
     Param param = MakeParam(buffers, 16);
@@ -616,7 +632,32 @@ void CheckMultiline() {
     RequireText(events[1], EventUpdateText, u"a\n", 2, 1, 1);
     RequireText(events[2], EventUpdateText, u"a\nb\nc", 5, 2, 3);
     Require(sceImeSetText(u"x\ny", 3) == 0, "multiline set text");
+    Caret caret{};
+    caret.index = 1;
+    Require(sceImeSetCaret(&caret) == 0, "place caret before LF");
+    Publish(ImeHostInputKind::Text, "\r");
+    Publish(ImeHostInputKind::Text, "X");
+    const auto joined = Drain();
+    Require(joined.size() == 2, "joined line break events");
+    RequireText(joined[0], EventUpdateText, u"x\r\ny", 3, 1, 1);
+    RequireText(joined[1], EventUpdateText, u"x\r\nXy", 4, 3, 1);
     Require(sceImeClose_nid_postfix() == 0, "multiline close");
+
+    buffers = Buffers{};
+    param = MakeParam(buffers, 16);
+    param.option = 1;
+    param.filter = reinterpret_cast<ImeTextFilter>(&NormalizeLfFilter);
+    Require(sceImeOpen_nid_postfix(&param, nullptr) == 0, "filtered multiline open");
+    Drain();
+    Publish(ImeHostInputKind::Text, "a");
+    Publish(ImeHostInputKind::Enter);
+    Publish(ImeHostInputKind::Text, "X");
+    const auto filtered = Drain();
+    Require(filtered.size() == 3, "filtered multiline events");
+    RequireText(filtered[0], EventUpdateText, u"a", 1, 0, 1);
+    RequireText(filtered[1], EventUpdateText, u"a\r\n", 3, 1, 2);
+    RequireText(filtered[2], EventUpdateText, u"a\r\nX", 4, 3, 1);
+    Require(sceImeClose_nid_postfix() == 0, "filtered multiline close");
 }
 
 void CheckCaretSurrogateBoundary() {
