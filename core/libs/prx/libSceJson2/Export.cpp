@@ -2352,19 +2352,33 @@ struct ScopedValue {
     ~ScopedValue() { Destroy(value); }
 };
 
+bool HoldsElement(const Value& source, const Value* element) {
+    if (source.type == TypeArray) {
+        for (const auto& value : *source.array->items)
+            if (&value == element) return true;
+    } else {
+        for (const auto& pair : *source.object->items)
+            if (&pair.value == element) return true;
+    }
+    return false;
+}
+
 bool AssignAncestorCopy(Value& destination, const Value& source) {
     if (destination.type == source.type || (source.type != TypeArray && source.type != TypeObject) || !HasPayloadStorage(source))
         return false;
-    for (auto* parent = destination.parent; parent; parent = parent->parent) {
-        if (parent->type != source.type) continue;
-        if (source.type == TypeArray ? parent->array != source.array : parent->object != source.object) continue;
-        AllocationOperation operation;
-        ScopedValue snapshot;
-        AssignNode(snapshot.value, *parent);
-        if (!operation.Finish()) AssignNode(destination, snapshot.value);
-        return true;
+    const Value* ancestor = nullptr;
+    const Value* root = &destination;
+    for (auto* parent = destination.parent; parent && !ancestor; parent = parent->parent) {
+        root = parent;
+        if (parent->type == source.type && (source.type == TypeArray ? parent->array == source.array : parent->object == source.object))
+            ancestor = parent;
     }
-    return false;
+    if (!ancestor && !HoldsElement(source, root)) return false;
+    AllocationOperation operation;
+    ScopedValue snapshot;
+    AssignNode(snapshot.value, ancestor ? *ancestor : source);
+    if (!operation.Finish()) AssignNode(destination, snapshot.value);
+    return true;
 }
 
 void AssignValueCopy(Value& destination, const Value& source) {

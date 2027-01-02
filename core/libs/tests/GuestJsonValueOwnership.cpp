@@ -153,6 +153,35 @@ int main() {
                     "Assignment into a descendant must copy the ancestor before converting the receiver");
         }
     }
+    Value seven{};
+    _ZN3sce4Json5ValueC1El(&seven, 7);
+    Value eight{};
+    _ZN3sce4Json5ValueC1El(&eight, 8);
+    Array loose{};
+    _ZN3sce4Json5ArrayC1Ev(&loose);
+    _ZN3sce4Json5Array9push_backERKNS0_5ValueE(&loose, &seven);
+    _ZN3sce4Json5Array9push_backERKNS0_5ValueE(&loose, &eight);
+    auto* looseElement = const_cast<Value*>(_ZNK3sce4Json5Array5frontEv(&loose));
+    _ZN3sce4Json5Value3setERKNS0_5ArrayE(looseElement, &loose);
+    Require(looseElement->type == TypeArray && Front(*looseElement).payload == 7 && _ZNK3sce4Json5ValueixEm(looseElement, 1)->payload == 8,
+            "Setting an element to its standalone array must copy the array before converting the element");
+    _ZN3sce4Json5ArrayD1Ev(&loose);
+    String firstKey{};
+    _ZN3sce4Json6StringC1EPKc(&firstKey, "child");
+    String secondKey{};
+    _ZN3sce4Json6StringC1EPKc(&secondKey, "second");
+    Object members{};
+    _ZN3sce4Json6ObjectC1Ev(&members);
+    auto* looseMember = _ZN3sce4Json6ObjectixERKNS0_6StringE(&members, &firstKey);
+    _ZN3sce4Json5Value3setEl(looseMember, 7);
+    _ZN3sce4Json5Value3setEl(_ZN3sce4Json6ObjectixERKNS0_6StringE(&members, &secondKey), 8);
+    _ZN3sce4Json5Value3setERKNS0_6ObjectE(looseMember, &members);
+    Require(looseMember->type == TypeObject && _ZNK3sce4Json5ValueixEPKc(looseMember, "child")->payload == 7 &&
+            _ZNK3sce4Json5ValueixEPKc(looseMember, "second")->payload == 8,
+            "Setting a member to its standalone object must copy the object before converting the member");
+    _ZN3sce4Json6ObjectD1Ev(&members);
+    _ZN3sce4Json6StringD1Ev(&firstKey);
+    _ZN3sce4Json6StringD1Ev(&secondKey);
     _ZN3sce4Json5ValueD1Ev(&cross);
     _ZN3sce4Json5Value4swapERS1_(&root, &text);
     Require(root.type == 5 && text.type == 6, "Swap must exchange payloads");
