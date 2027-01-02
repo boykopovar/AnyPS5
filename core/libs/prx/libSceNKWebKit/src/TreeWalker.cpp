@@ -52,11 +52,15 @@
  *
  */
 
+#include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libSceNKWebKit/include/NodeTraversalExports.hpp"
 #include "prx/libSceNKWebKit/include/TreeWalkerExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/src/DomTree.hpp"
 
+#include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <stdexcept>
@@ -85,6 +89,34 @@ constexpr std::int32_t InvalidStateError = 8;
 constexpr std::int32_t ExistingExceptionError = 36;
 constexpr std::int32_t CallbackExceptionThrown = 1;
 
+struct ErrnoGuard {
+    int savedErrno = errno;
+    ~ErrnoGuard() noexcept { errno = savedErrno; }
+};
+
+template<typename T>
+T ReadGuest(const T* source, const char* caller) {
+    T value{};
+    const ErrnoGuard saved;
+    if (!GuestCopyIn_nid_no_patch(&value, source, sizeof(value)))
+        GuestFault_nid_no_patch(caller);
+    return value;
+}
+
+template<typename T>
+void WriteGuest(T* destination, const T& value, const char* caller) {
+    const ErrnoGuard saved;
+    if (!GuestCopyOut_nid_no_patch(destination, &value, sizeof(value)))
+        GuestFault_nid_no_patch(caller);
+}
+
+void RequireWritable(void* destination, std::size_t size, const char* caller) {
+    const ErrnoGuard saved;
+    const GuestArena::HostWrite guard(destination, size);
+    if (!guard.Open() || !GuestWritable_nid_no_patch(destination, size))
+        GuestFault_nid_no_patch(caller);
+}
+
 class NodePtr {
     Node* node;
 
@@ -110,24 +142,27 @@ public:
     Node* Release() { return std::exchange(node, nullptr); }
 };
 
-Node* ParentNode(const Node* node) {
-    return node->parentNode;
+Node* ParentNode(const Node* node, const char* caller) {
+    return ReadGuest(&node->parentNode, caller);
 }
 
-Node* FirstChild(const Node* node) {
-    if (!(node->nodeFlags & NodeFlagIsContainerNode)) return nullptr;
-    return static_cast<const ContainerNode*>(node)->firstChild;
+Node* FirstChild(const Node* node, const char* caller) {
+    if (!(ReadGuest(&node->nodeFlags, caller) & NodeFlagIsContainerNode)) return nullptr;
+    return ReadGuest(&static_cast<const ContainerNode*>(node)->firstChild, caller);
 }
 
-Node* NextSkippingChildren(const Node* current, const Node* stayWithin) {
+Node* NextSkippingChildren(const Node* current, const Node* stayWithin, const char* caller) {
     if (current == stayWithin) return nullptr;
-    if (current->next) return current->next;
+    if (Node* const next = ReadGuest(&current->next, caller)) return next;
     return _ZN7WebCore13NodeTraversal19nextAncestorSiblingERKNS_4NodeEPS2_(current, stayWithin);
 }
 
-std::int32_t NodeType(const Node* node) {
-    const auto* vtable = static_cast<const NodeVtable*>(node->vtable);
-    return vtable->nodeType(node);
+std::int32_t NodeType(const Node* node, const char* caller) {
+    const auto* const vtable = static_cast<const NodeVtable*>(ReadGuest(&node->vtable, caller));
+    if (!vtable) GuestFault_nid_no_patch(caller);
+    const auto nodeType = ReadGuest(&vtable->nodeType, caller);
+    if (!nodeType) GuestFault_nid_no_patch(caller);
+    return nodeType(node);
 }
 
 StringImpl* CreateMessage(const char* text) {
@@ -148,101 +183,114 @@ FilterResult Value(std::uint16_t value) {
 
 class ActiveScope {
     TreeWalker& walker;
+    const char* caller;
     bool previous;
 
 public:
-    explicit ActiveScope(TreeWalker& value) : walker(value), previous(value.isActive) {
-        walker.isActive = true;
+    ActiveScope(TreeWalker& value, const char* function) : walker(value), caller(function), previous(ReadGuest(&value.isActive, function)) {
+        WriteGuest(&walker.isActive, true, caller);
     }
 
     ActiveScope(const ActiveScope&) = delete;
     ActiveScope& operator=(const ActiveScope&) = delete;
 
     ~ActiveScope() {
-        walker.isActive = previous;
+        WriteGuest(&walker.isActive, previous, caller);
     }
 };
 
-FilterResult AcceptNode(TreeWalker& walker, Node* node) {
-    if (walker.isActive) return {true, InvalidStateError, CreateMessage("Recursive filters are not allowed"), 0};
+FilterResult AcceptNode(TreeWalker& walker, Node* node, const char* caller) {
+    if (ReadGuest(&walker.isActive, caller)) return {true, InvalidStateError, CreateMessage("Recursive filters are not allowed"), 0};
 
-    const std::int32_t nodeType = NodeType(node);
+    const std::int32_t nodeType = NodeType(node, caller);
     if (nodeType < 1 || nodeType > 32) throw std::invalid_argument("TreeWalker: unexpected node type");
-    if (!((1u << (nodeType - 1)) & walker.whatToShow)) return Value(FilterSkip);
+    if (!((1u << (nodeType - 1)) & ReadGuest(&walker.whatToShow, caller))) return Value(FilterSkip);
 
-    if (!walker.filter) return Value(FilterAccept);
+    auto* const filter = ReadGuest(&walker.filter, caller);
+    if (!filter) return Value(FilterAccept);
+
+    const auto* const vtable = ReadGuest(&filter->vtable, caller);
+    if (!vtable) GuestFault_nid_no_patch(caller);
+    const auto acceptNode = ReadGuest(&vtable->acceptNode, caller);
+    if (!acceptNode) GuestFault_nid_no_patch(caller);
 
     NodeFilterAcceptResult callbackResult;
     {
-        ActiveScope isActive(walker);
-        callbackResult = walker.filter->vtable->acceptNode(walker.filter, node);
+        ActiveScope isActive(walker, caller);
+        callbackResult = acceptNode(filter, node);
     }
     if (!callbackResult.hasValue && callbackResult.type == CallbackExceptionThrown) return {true, ExistingExceptionError, nullptr, 0};
     if (!callbackResult.hasValue) throw std::runtime_error("TreeWalker: node filter could not be invoked");
     return Value(callbackResult.value);
 }
 
-void SetNode(ExceptionOrNode& result, Node* node) {
-    result.value = node;
-    result.hasValue = true;
+void SetNode(ExceptionOrNode& result, Node* node, const char* caller) {
+    WriteGuest(&result.value, node, caller);
+    WriteGuest(&result.hasValue, true, caller);
 }
 
-void SetException(ExceptionOrNode& result, const FilterResult& filterResult) {
-    result.exception.code = filterResult.code;
-    result.exception.message = filterResult.message;
-    result.hasValue = false;
+void SetException(ExceptionOrNode& result, const FilterResult& filterResult, const char* caller) {
+    WriteGuest(&result.exception.code, filterResult.code, caller);
+    WriteGuest(&result.exception.message, filterResult.message, caller);
+    WriteGuest(&result.hasValue, false, caller);
 }
 
-void RequireReleasable(const Node* old, const Node* replacement) {
-    if (old != replacement && old->refCountAndParentBit == NodeRefCountIncrement) Dom::RequireDestructible(*old);
+void RequireReleasable(const Node* old, const Node* replacement, const char* caller) {
+    if (old != replacement && ReadGuest(&old->refCountAndParentBit, caller) == NodeRefCountIncrement) Dom::RequireDestructible(*old);
 }
 
-void ReplaceCurrent(TreeWalker& walker, NodePtr& node) {
-    Node* old = walker.current;
-    RequireReleasable(old, node.Get());
-    walker.current = node.Release();
+void ReplaceCurrent(TreeWalker& walker, NodePtr& node, const char* caller) {
+    Node* old = ReadGuest(&walker.current, caller);
+    RequireReleasable(old, node.Get(), caller);
+    Node* const replacement = node.Release();
+    WriteGuest(&walker.current, replacement, caller);
     Dom::Release(*old);
 }
 
-TreeWalker& Walker(TreeWalker* self, ExceptionOrNode* result, const char* function) {
+TreeWalker& Walker(TreeWalker* self, ExceptionOrNode* result, const char* function, const char* caller) {
     if (!self) throw std::invalid_argument(std::string(function) + ": null TreeWalker");
     if (!result) throw std::invalid_argument(std::string(function) + ": null result");
+    RequireWritable(self, sizeof(*self), caller);
+    RequireWritable(result, sizeof(*result), caller);
     return *self;
 }
 
-void ParentNodeImpl(TreeWalker& walker, ExceptionOrNode& result) {
-    NodePtr node(walker.current);
-    while (node.Get() != walker.root) {
-        node.Assign(ParentNode(node.Get()));
-        if (!node.Get()) return SetNode(result, nullptr);
+void ParentNodeImpl(TreeWalker& walker, ExceptionOrNode& result, const char* caller) {
+    NodePtr node(ReadGuest(&walker.current, caller));
+    Node* const root = ReadGuest(&walker.root, caller);
+    while (node.Get() != root) {
+        node.Assign(ParentNode(node.Get(), caller));
+        if (!node.Get()) return SetNode(result, nullptr, caller);
 
-        const FilterResult filterResult = AcceptNode(walker, node.Get());
-        if (filterResult.hasException) return SetException(result, filterResult);
+        const FilterResult filterResult = AcceptNode(walker, node.Get(), caller);
+        if (filterResult.hasException) return SetException(result, filterResult, caller);
 
         if (filterResult.value == FilterAccept) {
-            ReplaceCurrent(walker, node);
-            return SetNode(result, walker.current);
+            ReplaceCurrent(walker, node, caller);
+            return SetNode(result, ReadGuest(&walker.current, caller), caller);
         }
     }
-    SetNode(result, nullptr);
+    SetNode(result, nullptr, caller);
 }
 
 template<bool First>
-void ChildImpl(TreeWalker& walker, ExceptionOrNode& result) {
-    auto childOf = [](const Node* node) { return First ? FirstChild(node) : LastChild(*node); };
-    auto siblingOf = [](const Node* node) { return First ? node->next : node->previous; };
+void ChildImpl(TreeWalker& walker, ExceptionOrNode& result, const char* caller) {
+    auto childOf = [caller](const Node* node) { return First ? FirstChild(node, caller) : LastChild(*node); };
+    auto siblingOf = [caller](const Node* node) { return First ? ReadGuest(&node->next, caller) : ReadGuest(&node->previous, caller); };
+    Node* const current = ReadGuest(&walker.current, caller);
+    Node* const root = ReadGuest(&walker.root, caller);
 
-    for (NodePtr node(childOf(walker.current)); node.Get();) {
-        const FilterResult filterResult = AcceptNode(walker, node.Get());
-        if (filterResult.hasException) return SetException(result, filterResult);
+    for (NodePtr node(childOf(current)); node.Get();) {
+        const FilterResult filterResult = AcceptNode(walker, node.Get(), caller);
+        if (filterResult.hasException) return SetException(result, filterResult, caller);
 
         switch (filterResult.value) {
         case FilterAccept:
-            ReplaceCurrent(walker, node);
-            return SetNode(result, walker.current);
+            ReplaceCurrent(walker, node, caller);
+            return SetNode(result, ReadGuest(&walker.current, caller), caller);
         case FilterSkip:
-            if (childOf(node.Get())) {
-                node.Assign(childOf(node.Get()));
+            if (Node* const child = childOf(node.Get())) {
+                node.Assign(child);
                 continue;
             }
             break;
@@ -250,122 +298,125 @@ void ChildImpl(TreeWalker& walker, ExceptionOrNode& result) {
             break;
         }
         do {
-            if (siblingOf(node.Get())) {
-                node.Assign(siblingOf(node.Get()));
+            if (Node* const sibling = siblingOf(node.Get())) {
+                node.Assign(sibling);
                 break;
             }
-            Node* parent = ParentNode(node.Get());
-            if (!parent || parent == walker.root || parent == walker.current) return SetNode(result, nullptr);
+            Node* parent = ParentNode(node.Get(), caller);
+            if (!parent || parent == root || parent == current) return SetNode(result, nullptr, caller);
             node.Assign(parent);
         } while (node.Get());
     }
-    SetNode(result, nullptr);
+    SetNode(result, nullptr, caller);
 }
 
 template<bool Next>
-void SiblingImpl(TreeWalker& walker, ExceptionOrNode& result) {
-    auto siblingOf = [](const Node* node) { return Next ? node->next : node->previous; };
-    auto childOf = [](const Node* node) { return Next ? FirstChild(node) : LastChild(*node); };
+void SiblingImpl(TreeWalker& walker, ExceptionOrNode& result, const char* caller) {
+    auto siblingOf = [caller](const Node* node) { return Next ? ReadGuest(&node->next, caller) : ReadGuest(&node->previous, caller); };
+    auto childOf = [caller](const Node* node) { return Next ? FirstChild(node, caller) : LastChild(*node); };
 
-    NodePtr node(walker.current);
-    if (node.Get() == walker.root) return SetNode(result, nullptr);
+    NodePtr node(ReadGuest(&walker.current, caller));
+    Node* const root = ReadGuest(&walker.root, caller);
+    if (node.Get() == root) return SetNode(result, nullptr, caller);
 
     while (true) {
         for (NodePtr sibling(siblingOf(node.Get())); sibling.Get();) {
-            const FilterResult filterResult = AcceptNode(walker, sibling.Get());
-            if (filterResult.hasException) return SetException(result, filterResult);
+            const FilterResult filterResult = AcceptNode(walker, sibling.Get(), caller);
+            if (filterResult.hasException) return SetException(result, filterResult, caller);
 
             if (filterResult.value == FilterAccept) {
-                ReplaceCurrent(walker, sibling);
-                return SetNode(result, walker.current);
+                ReplaceCurrent(walker, sibling, caller);
+                return SetNode(result, ReadGuest(&walker.current, caller), caller);
             }
             node.Assign(sibling.Get());
             sibling.Assign(childOf(sibling.Get()));
             if (filterResult.value == FilterReject || !sibling.Get()) sibling.Assign(siblingOf(node.Get()));
         }
-        node.Assign(ParentNode(node.Get()));
-        if (!node.Get() || node.Get() == walker.root) return SetNode(result, nullptr);
+        node.Assign(ParentNode(node.Get(), caller));
+        if (!node.Get() || node.Get() == root) return SetNode(result, nullptr, caller);
 
-        const FilterResult filterResult = AcceptNode(walker, node.Get());
-        if (filterResult.hasException) return SetException(result, filterResult);
+        const FilterResult filterResult = AcceptNode(walker, node.Get(), caller);
+        if (filterResult.hasException) return SetException(result, filterResult, caller);
 
-        if (filterResult.value == FilterAccept) return SetNode(result, nullptr);
+        if (filterResult.value == FilterAccept) return SetNode(result, nullptr, caller);
     }
 }
 
-void PreviousNodeImpl(TreeWalker& walker, ExceptionOrNode& result) {
-    NodePtr node(walker.current);
-    while (node.Get() != walker.root) {
-        while (Node* previousSibling = node.Get()->previous) {
+void PreviousNodeImpl(TreeWalker& walker, ExceptionOrNode& result, const char* caller) {
+    NodePtr node(ReadGuest(&walker.current, caller));
+    Node* const root = ReadGuest(&walker.root, caller);
+    while (node.Get() != root) {
+        while (Node* previousSibling = ReadGuest(&node.Get()->previous, caller)) {
             node.Assign(previousSibling);
 
-            const FilterResult filterResult = AcceptNode(walker, node.Get());
-            if (filterResult.hasException) return SetException(result, filterResult);
+            const FilterResult filterResult = AcceptNode(walker, node.Get(), caller);
+            if (filterResult.hasException) return SetException(result, filterResult, caller);
 
             std::uint16_t acceptNodeResult = filterResult.value;
             if (acceptNodeResult == FilterReject) continue;
             while (Node* lastChild = LastChild(*node.Get())) {
                 node.Assign(lastChild);
 
-                const FilterResult childResult = AcceptNode(walker, node.Get());
-                if (childResult.hasException) return SetException(result, childResult);
+                const FilterResult childResult = AcceptNode(walker, node.Get(), caller);
+                if (childResult.hasException) return SetException(result, childResult, caller);
 
                 acceptNodeResult = childResult.value;
                 if (acceptNodeResult == FilterReject) break;
             }
             if (acceptNodeResult == FilterAccept) {
-                ReplaceCurrent(walker, node);
-                return SetNode(result, walker.current);
+                ReplaceCurrent(walker, node, caller);
+                return SetNode(result, ReadGuest(&walker.current, caller), caller);
             }
         }
-        if (node.Get() == walker.root) return SetNode(result, nullptr);
-        Node* parent = ParentNode(node.Get());
-        if (!parent) return SetNode(result, nullptr);
+        if (node.Get() == root) return SetNode(result, nullptr, caller);
+        Node* parent = ParentNode(node.Get(), caller);
+        if (!parent) return SetNode(result, nullptr, caller);
         node.Assign(parent);
 
-        const FilterResult filterResult = AcceptNode(walker, node.Get());
-        if (filterResult.hasException) return SetException(result, filterResult);
+        const FilterResult filterResult = AcceptNode(walker, node.Get(), caller);
+        if (filterResult.hasException) return SetException(result, filterResult, caller);
 
         if (filterResult.value == FilterAccept) {
-            ReplaceCurrent(walker, node);
-            return SetNode(result, walker.current);
+            ReplaceCurrent(walker, node, caller);
+            return SetNode(result, ReadGuest(&walker.current, caller), caller);
         }
     }
-    SetNode(result, nullptr);
+    SetNode(result, nullptr, caller);
 }
 
-void NextNodeImpl(TreeWalker& walker, ExceptionOrNode& result) {
-    NodePtr node(walker.current);
+void NextNodeImpl(TreeWalker& walker, ExceptionOrNode& result, const char* caller) {
+    NodePtr node(ReadGuest(&walker.current, caller));
+    Node* const root = ReadGuest(&walker.root, caller);
     while (true) {
         bool descend = false;
-        while (Node* firstChild = FirstChild(node.Get())) {
+        while (Node* firstChild = FirstChild(node.Get(), caller)) {
             node.Assign(firstChild);
 
-            const FilterResult filterResult = AcceptNode(walker, node.Get());
-            if (filterResult.hasException) return SetException(result, filterResult);
+            const FilterResult filterResult = AcceptNode(walker, node.Get(), caller);
+            if (filterResult.hasException) return SetException(result, filterResult, caller);
 
             if (filterResult.value == FilterAccept) {
-                ReplaceCurrent(walker, node);
-                return SetNode(result, walker.current);
+                ReplaceCurrent(walker, node, caller);
+                return SetNode(result, ReadGuest(&walker.current, caller), caller);
             }
             if (filterResult.value == FilterReject) break;
         }
-        while (Node* nextSibling = NextSkippingChildren(node.Get(), walker.root)) {
+        while (Node* nextSibling = NextSkippingChildren(node.Get(), root, caller)) {
             node.Assign(nextSibling);
 
-            const FilterResult filterResult = AcceptNode(walker, node.Get());
-            if (filterResult.hasException) return SetException(result, filterResult);
+            const FilterResult filterResult = AcceptNode(walker, node.Get(), caller);
+            if (filterResult.hasException) return SetException(result, filterResult, caller);
 
             if (filterResult.value == FilterAccept) {
-                ReplaceCurrent(walker, node);
-                return SetNode(result, walker.current);
+                ReplaceCurrent(walker, node, caller);
+                return SetNode(result, ReadGuest(&walker.current, caller), caller);
             }
             if (filterResult.value == FilterSkip) {
                 descend = true;
                 break;
             }
         }
-        if (!descend) return SetNode(result, nullptr);
+        if (!descend) return SetNode(result, nullptr, caller);
     }
 }
 
@@ -374,54 +425,64 @@ void NextNodeImpl(TreeWalker& walker, ExceptionOrNode& result) {
 extern "C" {
 
 void APS5_VABI _ZN7WebCore10TreeWalker14setCurrentNodeERNS_4NodeE(TreeWalker* self, Node* node) {
+    const char* const caller = __func__;
     if (!self) throw std::invalid_argument("TreeWalker::setCurrentNode: null TreeWalker");
     if (!node) throw std::invalid_argument("TreeWalker::setCurrentNode: null node");
-    Node* old = self->current;
-    RequireReleasable(old, node);
+    RequireWritable(self, sizeof(*self), caller);
+    RequireWritable(node, sizeof(*node), caller);
+    Node* old = ReadGuest(&self->current, caller);
+    RequireReleasable(old, node, caller);
     Dom::Retain(*node);
-    self->current = node;
+    WriteGuest(&self->current, node, caller);
     Dom::Release(*old);
 }
 
 ExceptionOrNode* APS5_VABI _ZN7WebCore10TreeWalker10parentNodeEv(ExceptionOrNode* result, TreeWalker* self) {
-    TreeWalker& walker = Walker(self, result, "TreeWalker::parentNode");
-    ParentNodeImpl(walker, *result);
+    const char* const caller = __func__;
+    TreeWalker& walker = Walker(self, result, "TreeWalker::parentNode", caller);
+    ParentNodeImpl(walker, *result, caller);
     return result;
 }
 
 ExceptionOrNode* APS5_VABI _ZN7WebCore10TreeWalker10firstChildEv(ExceptionOrNode* result, TreeWalker* self) {
-    TreeWalker& walker = Walker(self, result, "TreeWalker::firstChild");
-    ChildImpl<true>(walker, *result);
+    const char* const caller = __func__;
+    TreeWalker& walker = Walker(self, result, "TreeWalker::firstChild", caller);
+    ChildImpl<true>(walker, *result, caller);
     return result;
 }
 
 ExceptionOrNode* APS5_VABI _ZN7WebCore10TreeWalker9lastChildEv(ExceptionOrNode* result, TreeWalker* self) {
-    TreeWalker& walker = Walker(self, result, "TreeWalker::lastChild");
-    ChildImpl<false>(walker, *result);
+    const char* const caller = __func__;
+    TreeWalker& walker = Walker(self, result, "TreeWalker::lastChild", caller);
+    ChildImpl<false>(walker, *result, caller);
     return result;
 }
 
 ExceptionOrNode* APS5_VABI _ZN7WebCore10TreeWalker15previousSiblingEv(ExceptionOrNode* result, TreeWalker* self) {
-    TreeWalker& walker = Walker(self, result, "TreeWalker::previousSibling");
-    SiblingImpl<false>(walker, *result);
+    const char* const caller = __func__;
+    TreeWalker& walker = Walker(self, result, "TreeWalker::previousSibling", caller);
+    SiblingImpl<false>(walker, *result, caller);
     return result;
 }
 
 ExceptionOrNode* APS5_VABI _ZN7WebCore10TreeWalker11nextSiblingEv(ExceptionOrNode* result, TreeWalker* self) {
-    TreeWalker& walker = Walker(self, result, "TreeWalker::nextSibling");
-    SiblingImpl<true>(walker, *result);
+    const char* const caller = __func__;
+    TreeWalker& walker = Walker(self, result, "TreeWalker::nextSibling", caller);
+    SiblingImpl<true>(walker, *result, caller);
     return result;
 }
 
 ExceptionOrNode* APS5_VABI _ZN7WebCore10TreeWalker12previousNodeEv(ExceptionOrNode* result, TreeWalker* self) {
-    TreeWalker& walker = Walker(self, result, "TreeWalker::previousNode");
-    PreviousNodeImpl(walker, *result);
+    const char* const caller = __func__;
+    TreeWalker& walker = Walker(self, result, "TreeWalker::previousNode", caller);
+    PreviousNodeImpl(walker, *result, caller);
     return result;
 }
 
 ExceptionOrNode* APS5_VABI _ZN7WebCore10TreeWalker8nextNodeEv(ExceptionOrNode* result, TreeWalker* self) {
-    TreeWalker& walker = Walker(self, result, "TreeWalker::nextNode");
-    NextNodeImpl(walker, *result);
+    const char* const caller = __func__;
+    TreeWalker& walker = Walker(self, result, "TreeWalker::nextNode", caller);
+    NextNodeImpl(walker, *result, caller);
     return result;
 }
 
