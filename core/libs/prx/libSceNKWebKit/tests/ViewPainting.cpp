@@ -1,6 +1,7 @@
 #include "prx/libSceNKWebKit/include/WebKitConfigExports.hpp"
 #include "prx/libSceNKWebKit/src/Preferences.hpp"
 #include "prx/libSceNKWebKit/src/Types.hpp"
+#include "prx/libSceNKWebKit/tests/GuestPages.hpp"
 #include "prx/libSceNKWebKit/tests/PageLoadScene.hpp"
 
 #include <algorithm>
@@ -180,6 +181,63 @@ void TestRects() {
     Require(Stopped([&] { WKViewPaint(page.view, reinterpret_cast<unsigned char*>(std::uintptr_t{0x1000}), {64, 48}, {{0, 0}, {64, 48}}); }).starts_with("WKViewPaint"));
 }
 
+void TestWritableRows() {
+    PaintedPage page;
+    page.Resize(64, 48);
+    page.Show(kWhitePage);
+    constexpr int width = 256, height = 8;
+    constexpr std::size_t stride = width * 4;
+    GuestPages pages;
+    auto* const end = pages.LastBytes(0);
+    const auto stops = [&](auto paint, unsigned char* surface, double top, double rows) {
+        return Stopped([&] { paint(surface, SizeValue{width, height}, RectValue{{0.0, top}, {static_cast<double>(width), rows}}); }) != "no error";
+    };
+    const auto paintView = [&](auto... arguments) { WKViewPaint(page.view, arguments...); };
+    Require(!stops(paintView, end - 4 * stride, 0.0, 4.0) && !stops(paintView, end - 4 * stride, 4.0, -2.0) && !stops(paintView, end - 4 * stride, 8.0, 2.0));
+    Require(stops(paintView, end - 4 * stride, 0.0, 5.0) && stops(paintView, end - 4 * stride, 4.0, 1.0) && stops(paintView, end - 4 * stride, 5.0, -2.0));
+    Require(!stops(paintView, end - height * stride, 4.0, 4.0));
+    WKPageSetCustomBackingScaleFactor(page.page, 2.0);
+    RunUntilIdle();
+    const auto paintPage = [&](auto... arguments) { WKPagePaint(page.page, arguments...); };
+    Require(!stops(paintPage, end - 4 * stride, 0.0, 2.0) && stops(paintPage, end - 4 * stride, 0.0, 3.0) && stops(paintPage, end - 4 * stride, 2.0, 1.0));
+}
+
+void RunTurns(int count) {
+    struct Step {
+        static void APS5_VABI Run(void* context) {
+            auto& left = *static_cast<int*>(context);
+            if (--left > 0) WKRunLoopCallOnMainThread(&Run, context);
+            else WKRunLoopStopMain();
+        }
+    };
+    if (!count) return;
+    WKRunLoopCallOnMainThread(&Step::Run, &count);
+    WKRunLoopRunMain();
+}
+
+void TestChangesOnTheWay() {
+    for (int turns = 0; turns < 16; ++turns) {
+        PaintedPage page;
+        page.Resize(64, 48);
+        page.Show(kWhitePage);
+        WKViewSetDrawsBackground(page.view, false);
+        RunTurns(turns);
+        page.displays.clear();
+        page.Resize(80, 50);
+        RunUntilIdle();
+        Require(Program() < ProgramSdk::Sdk900 || std::ranges::find(page.displays, "64x48") == page.displays.end());
+        Require(page.Paint(80, 50).IsAll(0));
+        for (const bool drawsBackground : {true, false}) {
+            WKViewSetDrawsBackground(page.view, drawsBackground);
+            page.onDisplay = [&] { WKViewSetDrawsBackground(page.view, !drawsBackground); };
+            RunUntilIdle();
+            Require(!page.onDisplay && page.Paint(80, 50).IsAll(drawsBackground ? 0 : kWhite));
+            WKViewSetDrawsBackground(page.view, drawsBackground);
+            RunUntilIdle();
+        }
+    }
+}
+
 void TestVisibility() {
     PaintedPage page;
     WKViewSetVisible(page.view, true);
@@ -303,6 +361,9 @@ void TestClientVersions() {
     old.didChangeTitle = &NeverCalled;
     const auto stopped = Stopped([&] { WKViewSetViewClient(page.view, &old.base); });
     Require(stopped == (Program() < 0x05000000 ? "WKViewSetViewClient: didChangeTitle not implemented" : "no error"));
+    old.didChangeTitle = nullptr;
+    old.didSwapWebProcesses = &NeverCalled;
+    Require(Stopped([&] { WKViewSetViewClient(page.view, &old.base); }) == (Program() < 0x05000000 ? "WKViewSetViewClient: didSwapWebProcesses not implemented" : "no error"));
     page.Resize(64, 48);
     page.Show(kWhitePage);
     Require(!page.displays.empty());
@@ -379,6 +440,7 @@ void TestUnsupportedLayouts() {
     requireStop([&](bool isFixed) { WKPageSetUseFixedLayout(page.page, isFixed); }, true, false, "a fixed layout");
     requireStop([&](bool isOn) { WKPreferencesSetAuthorAndUserStylesEnabled(preferences, isOn); }, false, true, "a page with its styles switched off");
     requireStop([&](bool isOn) { WKPreferencesSetSuppressesIncrementalRendering(preferences, isOn); }, true, false, "a page with incremental rendering switched off");
+    requireStop([&](bool isOn) { WKPreferencesSetCaretBrowsingEnabled(preferences, isOn); }, true, false, "a page with a caret");
     requireStop([&](bool isOn) { WKPreferencesSetResourceUsageOverlayVisible(preferences, isOn); }, true, false, "a debug overlay");
     requireStop([&](auto regions) { WKPreferencesSetVisibleDebugOverlayRegions(preferences, regions); }, 1, 0, "a debug overlay");
     const auto* const group = WKPageGetPageGroup(page.page);
@@ -476,6 +538,16 @@ void TestPictures() {
         {"<!doctype html><style>body{background:red;margin-left:5000px}</style>", "ffff0000"},
         {"<!doctype html><style>html{display:flex;margin:9px;background:red}</style>", "ffff0000"},
         {"<!doctype html><style>html:has(body){background:red}</style>", "a selector of a sheet"},
+        {"<!doctype html><style>@media screen{<!-- body{background:red}}</style>", "ffffffff"},
+        {"<!doctype html><style>@media screen{--> body{background:red}}</style>", "ffffffff"},
+        {"<!doctype html><style>html{color:transparent;background:currentcolor}body{background:inherit;color:blue}</style>", "ff0000ff"},
+        {"<!doctype html><style>html{color:lime;background:currentcolor}body{background:inherit;color:blue;display:none}</style>", "ff00ff00"},
+        {"<!doctype html><html contenteditable><body>", "an element that can be edited"},
+        {"<!doctype html><body contenteditable>", "an element that can be edited"},
+        {"<!doctype html><body><div contenteditable=true></div>", "an element that can be edited"},
+        {"<!doctype html><body><div style='display:none' contenteditable autofocus></div>", "ffffffff"},
+        {"<!doctype html><body autofocus tabindex=0>", "an element with the focus"},
+        {"<!doctype html><body tabindex=0 bgcolor=red>", "ffff0000"},
         {"<!doctype html>text", "text"},
         {"<!doctype html><br>", "the element br"},
         {"<!doctype html><p></p>", "the element p"},
@@ -497,8 +569,15 @@ void TestPictures() {
         {"<!doctype html><style>html:hover{background:red}</style>", "a selector of a sheet"},
         {"<!doctype html><style>html{a{color:red}}</style>", "a block inside a rule"},
     };
+    const bool matchesRoot = Program() >= ProgramSdk::Sdk900;
     PaintedPage page;
     page.Resize(64, 48);
+    for (const std::string name : {"first-child", "last-child", "only-child", "first-of-type", "last-of-type", "only-of-type"}) {
+        page.Show(("<!doctype html><style>html:" + name + "{background:red}</style>").c_str());
+        Require(PictureOf(page) == (matchesRoot ? "ffff0000" : "ffffffff"));
+        page.Show(("<!doctype html><style>html:not(:" + name + "){background:red}</style>").c_str());
+        Require(PictureOf(page) == (matchesRoot ? "ffffffff" : "ffff0000"));
+    }
     for (const auto& [html, picture] : cases) {
         page.Show(html);
         const auto actual = PictureOf(page);
@@ -521,6 +600,8 @@ int main() {
         TestSizes();
         TestPaintRightAfterResize();
         TestRects();
+        TestWritableRows();
+        TestChangesOnTheWay();
         TestVisibility();
         TestNewPage();
         TestCallbacks();

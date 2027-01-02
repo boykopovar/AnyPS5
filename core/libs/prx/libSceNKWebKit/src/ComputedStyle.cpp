@@ -410,16 +410,16 @@ public:
 
     void Add(const WtfAbi::String& text) {
         tokenizers.push_back(std::make_unique<Css::Tokenizer>(text));
-        read(tokenizers.back()->Range());
+        read(tokenizers.back()->Range(), true);
     }
 
     std::vector<Rule>& All() { return rules; }
 
 private:
-    void read(TokenRange range) {
+    void read(TokenRange range, bool isTopLevel) {
         while (!range.AtEnd()) {
             const auto type = range.Peek().Type();
-            if (type == TokenType::Whitespace || type == TokenType::CommentOpen || type == TokenType::CommentClose) {
+            if (type == TokenType::Whitespace || (isTopLevel && (type == TokenType::CommentOpen || type == TokenType::CommentClose))) {
                 range.Consume();
                 continue;
             }
@@ -442,7 +442,7 @@ private:
         if (!hasBlock || !EqualsIgnoringAsciiCase(name, "media")) Refuse("the rule @" + TextOf(name));
         const auto answer = AnswerForMediaRule(prelude);
         if (answer == MediaAnswer::Unknown) Refuse("a condition of @media");
-        if (answer == MediaAnswer::Yes) read(block);
+        if (answer == MediaAnswer::Yes) read(block, false);
     }
 
     void readStyleRule(const TokenRange& prelude, const TokenRange& block) {
@@ -486,6 +486,7 @@ struct Cascade {
 struct Style {
     std::uint32_t color{kBlack};
     std::uint32_t background{};
+    bool isBackgroundCurrentColor{};
     Value::Kind display{Value::Kind::Inline};
     Margins margins;
 };
@@ -618,9 +619,20 @@ private:
         style.color = isOwnColor ? color.color.argb : color.kind == Value::Kind::Initial ? kBlack : parent.color;
 
         const auto background = cascade.ValueOf(Property::BackgroundColor).value_or(Value{});
-        if (background.kind == Value::Kind::Inherit) style.background = parent.background;
-        else if (background.kind == Value::Kind::Color) style.background = background.color.kind == Css::ColorValue::Kind::CurrentColor ? style.color : background.color.argb;
+        const bool isInherited = background.kind == Value::Kind::Inherit;
+        style.isBackgroundCurrentColor = isInherited ? parent.isBackgroundCurrentColor : background.kind == Value::Kind::Color && background.color.kind == Css::ColorValue::Kind::CurrentColor;
+        if (style.isBackgroundCurrentColor) style.background = style.color;
+        else if (isInherited) style.background = parent.background;
+        else if (background.kind == Value::Kind::Color) style.background = background.color.argb;
         return style;
+    }
+
+    void requireNoFocus(const Dom::Element& element) const {
+        const auto has = [&](const char* name) { return Dom::FindAttribute(element, WtfAbi::String(WtfAbi::AtomFrom(name))) != nullptr; };
+        if (has("contenteditable") || document.designMode == WebCoreAbi::DesignMode::On) Refuse("an element that can be edited");
+        const auto& url = document.url;
+        const bool hasFragment = url.impl && url.impl->length > url.queryEnd + 1;
+        if (document.focusedElement || has("autofocus") || (hasFragment && has("tabindex"))) Refuse("an element with the focus");
     }
 
     void requireNothingVisible(Dom::Element& root, const Style& rootStyle) {
@@ -629,6 +641,7 @@ private:
         const auto pushChildren = [&](const Dom::Node& node, const Style& style) {
             for (auto* child = Dom::FirstChild(node); child; child = child->next) open.push_back({child, style});
         };
+        requireNoFocus(root);
         rootMargins = rootStyle.margins.height;
         hasFlexBoxes = rootStyle.display == Value::Kind::Flex;
         pushChildren(root, rootStyle);
@@ -640,6 +653,7 @@ private:
             if (!element) continue;
             const auto style = styleOf(*element, parent);
             if (style.display == Value::Kind::Hidden) continue;
+            requireNoFocus(*element);
             const bool isBody = element == Dom::BodyOf(document) && Dom::HasElementName(*element, HTML_body);
             if (!isBody && !IsPlainBox(*element)) Refuse("the element " + EncodeUtf8(Dom::UnitsOf(element->tagName->m_localName)));
             if (style.display == Value::Kind::Inline && style.margins.hasAny) Refuse("the margins of the inline element " + EncodeUtf8(Dom::UnitsOf(element->tagName->m_localName)));

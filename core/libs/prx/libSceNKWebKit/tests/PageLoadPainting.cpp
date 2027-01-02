@@ -37,10 +37,11 @@ struct PaintedScene : NetworkScene {
         displays = 0;
     }
 
-    void RequireZoomed() {
-        Require(displays > 0 && Stopped([&] { Paint(); }) == "WKViewPaint: a zoomed page is not drawn yet not implemented");
+    void RequireStop(const std::string& reason) {
+        Require(displays > 0 && Stopped([&] { Paint(); }) == "WKViewPaint: " + reason + " is not drawn yet not implemented");
         displays = 0;
     }
+    void RequireZoomed() { RequireStop("a zoomed page"); }
 
     void Scale(double factor) const {
         WKViewSetPageScaleFactor(view, factor);
@@ -97,14 +98,33 @@ void TestBack() {
     scene.RequireRepaint(kRed);
 }
 
+void TestUndrawnPages() {
+    PaintedScene scene;
+    scene.RunURL("import.html");
+    scene.RequireStop("the rule @import");
+    scene.RunURL("image.html");
+    scene.RequireStop("the background image of body");
+    scene.RunURL("focus.html");
+    scene.RequireRepaint(kRed);
+    scene.RunURL("blue.html");
+    scene.RequireRepaint(kBlue);
+    scene.RunURL("focus.html#a");
+    scene.RequireStop("an element with the focus");
+}
+
 }  // namespace
 
 int main() {
     RunNetworkTests({[] {
         server->Serve("red.html", {PageOf("<!doctype html><body bgcolor=red>")});
         server->Serve("blue.html", {PageOf("<!doctype html><body bgcolor=blue>")});
+        server->Serve("sheet.css", {PageOf("body{background:lime}", "Content-Type: text/css\r\n")});
+        server->Serve("import.html", {PageOf("<!doctype html><style>@import url(sheet.css);</style><body bgcolor=red>")});
+        server->Serve("image.html", {PageOf("<!doctype html><body background=red.png>")});
+        server->Serve("focus.html", {PageOf("<!doctype html><body bgcolor=red><div id=a tabindex=0></div>")});
         TestReload();
         TestScale();
         TestBack();
+        TestUndrawnPages();
     }});
 }

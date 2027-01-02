@@ -116,6 +116,7 @@ const char* PageLoader::undrawnSetting() const {
     if (isZoomed) return "a zoomed page is not drawn yet";
     if (!preferences.GetBool(u"AuthorAndUserStylesEnabled")) return "a page with its styles switched off is not drawn yet";
     if (preferences.GetBool(u"SuppressesIncrementalRendering")) return "a page with incremental rendering switched off is not drawn yet";
+    if (preferences.GetBool(u"CaretBrowsingEnabled")) return "a page with a caret is not drawn yet";
     if (preferences.GetUInt32(u"VisibleDebugOverlayRegions") || preferences.GetBool(u"ResourceUsageOverlayVisible")) return "a debug overlay is not drawn yet";
     return nullptr;
 }
