@@ -355,8 +355,16 @@ static void SetUserFxParam(Ngs2Voice& voice, std::uint32_t index, const Ngs2Cust
     if (module.control_handler != nullptr) throw std::runtime_error("NGS2: UserFx2 control handlers require immediate dispatch");
     auto& fx = voice.userFx[index];
     if (param.data_size != fx.param.size() || (param.data == nullptr && param.data_size != 0)) APS5_INVALID_ARG_EX;
-    if (param.data_size != 0) std::memcpy(fx.param.data(), param.data, param.data_size);
-    fx.controlParam = fx.param;
+    if (param.data_size != 0) {
+        std::vector<std::uint8_t> localParam(param.data_size);
+        if (!ReadGuestBytes(localParam.data(), param.data, param.data_size)) {
+            throw Ngs2ReturnCode{SCE_NGS2_ERROR_INVALID_OUT_ADDRESS};
+        }
+        fx.controlParam = std::move(localParam);
+        std::memcpy(fx.param.data(), fx.controlParam.data(), param.data_size);
+    } else {
+        fx.controlParam.clear();
+    }
     fx.configured = true;
     fx.active = true;
     fx.flags |= USER_FX2_FLAG_PARAM_CHANGED;

@@ -900,8 +900,10 @@ static Ngs2PendingControl CaptureParamControl(Ngs2Voice& voice, const Ngs2VoiceP
         if (value.data_size != voice.userFx[index].param.size() || (value.data == nullptr && value.data_size != 0)) APS5_INVALID_ARG_EX;
         Ngs2UserFxControl result{index, {}};
         if (value.data_size != 0) {
-            const auto* data = static_cast<const std::uint8_t*>(value.data);
-            result.param.assign(data, data + value.data_size);
+            result.param.resize(value.data_size);
+            if (!ReadGuestBytes(result.param.data(), value.data, value.data_size)) {
+                throw Ngs2ReturnCode{SCE_NGS2_ERROR_INVALID_OUT_ADDRESS};
+            }
         }
         voice.userFx[index].controlParam = result.param;
         voice.userFx[index].configured = true;
