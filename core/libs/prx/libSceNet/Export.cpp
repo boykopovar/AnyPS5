@@ -1333,6 +1333,26 @@ int native_message_flags(int flags) {
 
 constexpr int RECEIVE_NOTHING = -1;
 
+int receive_error(int s, const Sock& socket, int flags) {
+#ifdef _WIN32
+    const int error = WSAGetLastError();
+    if (receive_shut_down(socket)) return RECEIVE_NOTHING;
+    if (socket.type == NET_SOCK_DGRAM && error == WSAECONNRESET) return NET_ECONNREFUSED;
+    if (socket.type != NET_SOCK_STREAM || !GuestSockets::IsStreamReset(error)) return net_error(error);
+    std::lock_guard lk(g_mutex);
+    const auto it = g_socks.find(s);
+    if (it == g_socks.end() || it->second.native != socket.native) return net_error(WSAECONNRESET);
+    if (it->second.reported_error != 0) return RECEIVE_NOTHING;
+    if ((flags & NET_MSG_PEEK) == 0) it->second.reported_error = WSAECONNRESET;
+    return net_error(WSAECONNRESET);
+#else
+    static_cast<void>(s);
+    static_cast<void>(socket);
+    static_cast<void>(flags);
+    return native_error();
+#endif
+}
+
 #ifndef __APPLE__
 int empty_stream_receive(const Sock& socket) {
     sockaddr_storage peer{};
@@ -2653,10 +2673,10 @@ static int64_t ReceiveStream(int s, void* buf, size_t len, int flags) {
     }, true, 0, started);
 #ifdef _WIN32
     if (result < 0 && socket.type == NET_SOCK_DGRAM && WSAGetLastError() == WSAEMSGSIZE) return static_cast<int64_t>(len);
-    if (result < 0 && receive_shut_down(socket)) return 0;
-    if (result < 0 && socket.type == NET_SOCK_DGRAM && WSAGetLastError() == WSAECONNRESET) return fail(NET_ECONNREFUSED);
 #endif
-    return result >= 0 ? result : fail(native_error());
+    if (result >= 0) return result;
+    const int error = receive_error(s, socket, flags);
+    return error == RECEIVE_NOTHING ? 0 : fail(error);
 }
 
 int64_t APS5_VABI sceNetRecv(int s, void* buf, size_t len, int flags) {
@@ -2716,14 +2736,14 @@ static int64_t ReceiveFrom(int s, void* buf, size_t len, int flags, void* from, 
                                  : native_transfer(*socket.native, flags, false, receive, true, 0, started);
 #ifdef _WIN32
     if (result < 0 && socket.type == NET_SOCK_DGRAM && WSAGetLastError() == WSAEMSGSIZE) result = static_cast<int>(len);
-    if (result < 0 && receive_shut_down(socket)) {
+#endif
+    if (result < 0) {
+        const int error = receive_error(s, socket, waitForRemainder ? flags | NET_MSG_PEEK : flags);
+        if (error != RECEIVE_NOTHING) return fail(error);
         constexpr std::uint32_t empty = 0;
         if (from && !GuestCopyOut_nid_no_patch(fromlen, &empty, sizeof(empty))) return fail(NET_EFAULT);
         return 0;
     }
-    if (result < 0 && socket.type == NET_SOCK_DGRAM && WSAGetLastError() == WSAECONNRESET) return fail(NET_ECONNREFUSED);
-#endif
-    if (result < 0) return fail(native_error());
     if (from) {
         std::array<std::uint8_t, 28> bytes{};
         if (!returnAddress) capacity = 0;
@@ -3452,21 +3472,17 @@ static int64_t ReceiveMessage(int s, NetMsghdr* msg, int flags) {
         if (more <= 0) break;
         received += more;
     }
-    if (received < 0) {
 #ifdef _WIN32
-        if (receive_shut_down(socket)) {
-            header.flags = 0;
-            if (header.name) header.name_length = 0;
-            header.control_length = 0;
-            if (!GuestCopyOut_nid_no_patch(msg, &header, sizeof(header))) return fail(NET_EFAULT);
-            return 0;
-        }
-        if (datagram && WSAGetLastError() == WSAECONNRESET) return fail(NET_ECONNREFUSED);
-        if (!datagram || WSAGetLastError() != WSAEMSGSIZE) return fail(native_error());
-        received = static_cast<std::int64_t>(buffer.size());
-#else
-        return fail(native_error());
+    if (received < 0 && datagram && WSAGetLastError() == WSAEMSGSIZE) received = static_cast<std::int64_t>(buffer.size());
 #endif
+    if (received < 0) {
+        const int error = receive_error(s, socket, flags);
+        if (error != RECEIVE_NOTHING) return fail(error);
+        header.flags = 0;
+        if (header.name) header.name_length = 0;
+        header.control_length = 0;
+        if (!GuestCopyOut_nid_no_patch(msg, &header, sizeof(header))) return fail(NET_EFAULT);
+        return 0;
     }
     if (const auto peerOverride = g_receivePeerOverrideForTests.load(std::memory_order_acquire)) peerOverride(peer);
     header.flags = 0;
@@ -3991,7 +4007,8 @@ int APS5_VABI sceNetGetsockopt(int s, int level, int optname, void* optval, uint
 #ifdef _WIN32
             std::lock_guard lk(g_mutex);
             auto it = g_socks.find(s);
-            if (it == g_socks.end()) return fail(NET_EBADF);
+            if (it == g_socks.end() || it->second.native != socket.native) return fail(NET_EBADF);
+            if (socket.type == NET_SOCK_STREAM && (pending == 0 ? GuestSockets::StreamWasReset(socket.native->value) : GuestSockets::IsStreamReset(pending))) pending = WSAECONNRESET;
             if (pending != 0 && pending == it->second.reported_error) pending = 0;
             else if (pending != 0) it->second.reported_error = pending;
 #endif

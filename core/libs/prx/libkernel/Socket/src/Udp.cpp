@@ -1967,6 +1967,16 @@ bool FailsWithKeptError(Socket& socket, int flags) {
     return true;
 }
 #endif
+#ifdef _WIN32
+bool ResetAlreadyReported(Socket& socket, int flags) {
+    if (socket.type != 1 || !GuestSockets::IsStreamReset(WSAGetLastError())) return false;
+    std::lock_guard lock(socket.modeMutex);
+    if (socket.options.reportedError != 0) return true;
+    if ((flags & GuestPeek) == 0) socket.options.reportedError = WSAECONNRESET;
+    WSASetLastError(WSAECONNRESET);
+    return false;
+}
+#endif
 bool AtUrgentMark(const Socket& socket) {
 #ifdef _WIN32
     static_cast<void>(socket);
@@ -2009,6 +2019,9 @@ std::int64_t ReceiveFirst(Socket& socket, int flags, int receiver, TReceive rece
         }
         received = ReceiveEnded(socket) ? 0 : attempt();
     }
+#ifdef _WIN32
+    if (received < 0 && ResetAlreadyReported(socket, flags)) return 0;
+#endif
     return received;
 }
 bool HungUp(const Socket& socket) {
