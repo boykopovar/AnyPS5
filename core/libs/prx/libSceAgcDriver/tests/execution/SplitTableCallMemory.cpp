@@ -6,6 +6,7 @@
 #include "SplitStateAbi.hpp"
 #include "VulkanTestDevice.hpp"
 #include "ExecutionHelpers.hpp"
+#include "tests/TemporaryFile.hpp"
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -15,7 +16,13 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -209,11 +216,26 @@ ShaderRecompiler::RecompileResult Compile(const ShaderRecompiler::SplitTableCall
     return ShaderRecompiler::Recompile(request);
 }
 
-void Run(AgcDriver::VulkanDevice& device, std::uint32_t wave, bool indirect, bool once) {
+enum class Program { Plain, Once, SameLoad, ChangedLoad, ChangedEnd };
+
+std::vector<std::uint32_t> Code(std::uint32_t wave, Program program) {
+    if (program == Program::Once) return OnceCaller(wave);
+    auto code = Caller(wave);
+    if (program == Program::Plain) return code;
+    constexpr std::uint32_t Offset = 0xfa000000u | RegionDwords * 4u;
+    std::vector<std::uint32_t> before{0xf4200c82u, Offset, 0xbf8cc07fu};
+    if (program == Program::ChangedEnd) before.insert(before.end(), {0xbf0aff32u, Initial(1u, 0u) + SliceGroups * 2u, 0xbf850001u, 0xbf810000u, 0xbf068080u, 0xbf850001u, 0xbf810000u});
+    before.insert(before.end(), {program == Program::SameLoad ? 0xbeb30380u : 0xbeb30381u, 0xf5080cc2u, Offset, 0xbf8cc07fu});
+    code.insert(code.begin() + 1, before.begin(), before.end());
+    return code;
+}
+
+void Run(AgcDriver::VulkanDevice& device, std::uint32_t wave, bool indirect, Program kind) {
+    const bool once = kind == Program::Once;
     const auto threads = wave * 2u;
     const auto name = "wave" + std::to_string(wave) + (indirect ? " indirect" : " direct") + (once ? " once" : "");
     Prepare(threads);
-    const auto code = once ? OnceCaller(wave) : Caller(wave);
+    const auto code = Code(wave, kind);
     const auto program = ShaderRecompiler::RdnaInstructionDecoder{}.Decode(code);
     const auto calls = ShaderRecompiler::FindTableCalls(program, ShaderRecompiler::SwappcInfo{false, 0u, UserData, wave});
     Require(calls.size() == 1u, name + ": the caller holds " + std::to_string(calls.size()) + " table calls");
@@ -277,15 +299,77 @@ void Run(AgcDriver::VulkanDevice& device, std::uint32_t wave, bool indirect, boo
     }
 }
 
+class StderrCapture {
+public:
+    StderrCapture() {
+        std::fflush(stderr);
+        file = TemporaryFile::Open();
+        Require(file != nullptr, "cannot open a temporary file for stderr");
+#ifdef _WIN32
+        saved = _dup(_fileno(stderr));
+        _dup2(_fileno(file), _fileno(stderr));
+#else
+        saved = dup(fileno(stderr));
+        dup2(fileno(file), fileno(stderr));
+#endif
+    }
+    std::string Finish() {
+        std::fflush(stderr);
+#ifdef _WIN32
+        _dup2(saved, _fileno(stderr));
+        _close(saved);
+#else
+        dup2(saved, fileno(stderr));
+        close(saved);
+#endif
+        std::rewind(file);
+        std::string text;
+        char buffer[4096];
+        for (std::size_t read = 0; (read = std::fread(buffer, 1, sizeof(buffer), file)) != 0;) text.append(buffer, read);
+        std::fclose(file);
+        std::fwrite(text.data(), 1, text.size(), stderr);
+        return text;
+    }
+
+private:
+    std::FILE* file = nullptr;
+    int saved = -1;
+};
+
+void RequireFault(AgcDriver::VulkanDevice& device, std::uint32_t wave, Program program, std::string_view expected) {
+    std::string fault;
+    StderrCapture log;
+    try {
+        Run(device, wave, false, program);
+        device.WaitIdle();
+    } catch (const std::exception& error) {
+        fault = error.what();
+    }
+    fault += log.Finish();
+    Require(fault.find(expected) != std::string::npos, "wave" + std::to_string(wave) + ": expected the fault '" + std::string(expected) + "', got '" + fault + "'");
 }
 
-int main() {
+}
+
+int main(int argc, char** argv) {
     try {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
+        if (const auto lanes = std::min(device->ComputeTarget(32u).subgroupSize, device->ComputeTarget(64u).subgroupSize); lanes < 32u) {
+            std::printf("skipped, a continued call that skips stores or keeps LDS needs subgroup size 32 or more, device reports %u\n", lanes);
+            return VulkanTestSkipped;
+        }
+        if (argc == 3) {
+            const std::string_view kind(argv[1]);
+            Require(kind == "--changed-load" || kind == "--changed-end", "usage: [--changed-load | --changed-end] [32 | 64]");
+            const bool load = kind == "--changed-load";
+            RequireFault(*device, std::string_view(argv[2]) == "32" ? 32u : 64u, load ? Program::ChangedLoad : Program::ChangedEnd, load ? "loaded other scalars before the loop" : "left the program at program counter");
+            std::puts("split table call memory fault test passed");
+            return 0;
+        }
         for (const std::uint32_t wave : {32u, 64u}) {
             for (const bool indirect : {false, true}) {
-                for (const bool once : {false, true}) Run(*device, wave, indirect, once);
+                for (const auto program : {Program::Plain, Program::Once, Program::SameLoad}) Run(*device, wave, indirect, program);
             }
         }
         std::puts("split table call memory test passed");

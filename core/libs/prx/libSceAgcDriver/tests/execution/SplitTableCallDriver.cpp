@@ -565,6 +565,10 @@ int main(int argc, char** argv) {
             const auto probe = OpenVulkanTestDevice();
             if (!probe) return VulkanTestSkipped;
             driver = probe->DriverId();
+            if (const auto lanes = probe->ComputeTarget(wave32 ? 32u : 64u).subgroupSize; mode == Mode::StoreBefore && lanes < 32u) {
+                std::printf("skipped, a continued call that skips stores or keeps LDS needs subgroup size 32 or more, device reports %u\n", lanes);
+                return VulkanTestSkipped;
+            }
         }
         if (twoQueues || sampledQueues) {
             if (sampledQueues) RunSampledQueues();

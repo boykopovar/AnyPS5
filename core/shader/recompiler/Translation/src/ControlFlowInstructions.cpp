@@ -495,7 +495,7 @@ void TranslationContext::vPermlane16B32(const RdnaInstruction& inst, bool x16) {
     writeRawU32(inst.destination, result);
 }
 
-void TranslationContext::TranslateSplitState(const SplitStateAbi::Plan& plan, const SplitStateAbi::Point& point) {
+void TranslationContext::TranslateSplitState(const SplitStateAbi::Plan& plan, const SplitStateAbi::Point& point, const RdnaInstruction& instruction) {
     using namespace SplitStateAbi;
     const auto base = AreaBase(point.area, plan.vectorCount);
     const auto target = TargetSlot(plan.vectorCount);
@@ -590,6 +590,24 @@ void TranslationContext::TranslateSplitState(const SplitStateAbi::Plan& plan, co
     case Action::TestTarget:
         ir.SetScc(ir.INotEqual(ir.BitwiseOr(load(target), load(target + 1u)), ir.Constant(0u)));
         return;
+    case Action::StartWitness:
+        ir.SetScalarReg(static_cast<ScalarReg>(plan.witnessRegister), ir.Constant(0u));
+        return;
+    case Action::Witness: {
+        constexpr std::uint32_t Mix = 0x01000193u;
+        constexpr std::uint32_t VccLow = 106u;
+        const auto first = instruction.destination.kind == RdnaOperandKind::ScalarRegister ? instruction.destination.reg : VccLow;
+        IrValue* witness = &ir.GetScalarReg(static_cast<ScalarReg>(plan.witnessRegister));
+        for (std::uint32_t reg = first; reg < first + instruction.dataDwordCount; ++reg) {
+            IrValue& value = reg < VccLow ? ir.GetScalarReg(static_cast<ScalarReg>(reg)) : reg == VccLow ? ir.GetVccLo() : ir.GetVccHi();
+            witness = &ir.IMul(ir.BitwiseXor(*witness, value), ir.Constant(Mix));
+        }
+        ir.SetScalarReg(static_cast<ScalarReg>(plan.witnessRegister), *witness);
+        return;
+    }
+    case Action::Ended:
+        (void)ir.Emit(IrOpcode::SplitStateGuard, IrType::Void, {&always, &ir.Constant(0u), &ir.Constant(instruction.programCounter), &ir.Constant(EndedGuard)});
+        return;
     case Action::LoadState: {
         const auto set = [&](std::uint32_t slot, std::uint32_t mask) -> IrValue& { return ir.INotEqual(ir.BitwiseAnd(load(slot), ir.Constant(mask)), ir.Constant(0u)); };
         auto slot = base;
@@ -610,7 +628,7 @@ void TranslationContext::TranslateSplitState(const SplitStateAbi::Plan& plan, co
                 if (std::ranges::find(plan.assumed, reg) != plan.assumed.end()) {
                     IrValue& saved = load(slot);
                     IrValue& current = ir.GetScalarReg(scalar);
-                    (void)ir.Emit(IrOpcode::SplitStateGuard, IrType::Void, {&ir.INotEqual(saved, current), &saved, &current, &ir.Constant(reg - ScalarBase)});
+                    (void)ir.Emit(IrOpcode::SplitStateGuard, IrType::Void, {&ir.INotEqual(saved, current), &saved, &current, &ir.Constant(reg - ScalarBase == plan.witnessRegister ? WitnessGuard : reg - ScalarBase)});
                     slot += RegisterSlots(reg);
                     continue;
                 }
