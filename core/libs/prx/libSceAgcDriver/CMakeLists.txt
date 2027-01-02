@@ -569,6 +569,8 @@ set(agcDriverSources
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/PerformanceOverlay.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/KeyboardOverlay.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/PadStatusOverlay.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/TrophyOverlay.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/TrophyText.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Screenshot.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/BarycentricGeometryCache.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/Draw.cpp
@@ -763,6 +765,8 @@ target_include_directories(libSceAgcDriver INTERFACE
 )
 
 target_link_libraries(libSceAgcDriver PRIVATE
+        ${agcDriverGuestLibraries}
+        freetype
         shader_recompiler_agc_driver
         decoder_png
         SDL2-static
@@ -798,6 +802,13 @@ if(APS5_ENABLE_TRACY)
 endif()
 if(MINGW OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_options(libSceAgcDriver PRIVATE LINKER:--exclude-libs,$<TARGET_FILE_NAME:decoder_png>)
+endif()
+if(NOT ANYPS5_USE_SYSTEM_DEPS)
+    if(MINGW OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        target_link_options(libSceAgcDriver PRIVATE LINKER:--exclude-libs,$<TARGET_FILE_NAME:freetype>)
+    elseif(APPLE)
+        target_link_options(libSceAgcDriver PRIVATE LINKER:-load_hidden,$<TARGET_FILE:freetype>)
+    endif()
 endif()
 
 set_target_properties(libSceAgcDriver PROPERTIES CXX_EXTENSIONS OFF)

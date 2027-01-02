@@ -112,12 +112,12 @@ def fixture():
 
 
 def main():
-    relinker, fixture_library, kernel, libc, driver = (Path(value).resolve() for value in sys.argv[2:])
+    relinker, *runtime = (Path(value).resolve() for value in sys.argv[2:])
     with tempfile.TemporaryDirectory(prefix="anyps5-guest-memory-lifetime-") as directory:
         work = Path(directory)
         libraries = work / "libs"
         libraries.mkdir()
-        for path in (fixture_library, kernel, libc, driver):
+        for path in runtime:
             (libraries / path.name).symlink_to(path)
         source = work / "guest.elf"
         source.write_bytes(fixture())

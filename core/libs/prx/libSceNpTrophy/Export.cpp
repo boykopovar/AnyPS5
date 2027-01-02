@@ -95,6 +95,8 @@ struct Context {
 };
 
 std::mutex g_mutex;
+TrophyNoticeListener g_notice = nullptr;
+void* g_noticeOwner = nullptr;
 std::unordered_map<int, Context> g_contexts;
 std::unordered_set<int> g_handles;
 std::unordered_set<int> g_abortedHandles;
@@ -368,6 +370,13 @@ int APS5_VABI sceNpTrophyGetTrophyUnlockState(int contextId, int handle, TrophyF
     return 0;
 }
 
+void NpTrophySetNoticeListener_nid_no_patch(TrophyNoticeListener listener, void* owner) {
+    std::lock_guard lock(g_mutex);
+    if (!listener && owner != g_noticeOwner) return;
+    g_notice = listener;
+    g_noticeOwner = listener ? owner : nullptr;
+}
+
 int APS5_VABI sceNpTrophyUnlockTrophy(int contextId, int handle, int trophyId, int* platinumId) {
     if (!platinumId) return NP_TROPHY_ERROR_INVALID_ARGUMENT;
     std::lock_guard lock(g_mutex);
@@ -383,6 +392,10 @@ int APS5_VABI sceNpTrophyUnlockTrophy(int contextId, int handle, int trophyId, i
     SaveState(*context, updated);
     context->unlockedFlags = updated;
     ++context->unlockedCount;
+    if (g_notice) {
+        const auto icon = context->trophyIcons[trophyId].value_or(TrpEntry{});
+        g_notice(g_noticeOwner, trophyId, context->package, icon.offset, icon.size);
+    }
     return 0;
 }
 

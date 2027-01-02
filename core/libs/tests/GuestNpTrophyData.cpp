@@ -145,6 +145,9 @@ struct Unlocks {
 };
 
 static void Remember(void* context, const NpTrophy2Unlock& unlock) {
+    Require(unlock.gameTitle == "Synthetic Game", "the unlock did not carry the localized game title");
+    if (unlock.trophyId == 1) Require(unlock.trophyName == "Ten" && unlock.grade == 2 && unlock.icon == "trophy 1 icon", "the gold unlock has the wrong metadata");
+    if (unlock.trophyId == 0) Require(unlock.trophyName == "All of them" && unlock.grade == 1 && unlock.icon.empty(), "the platinum unlock has the wrong metadata");
     Require(unlock.titleId == "PPSA00000" && unlock.userId == InitialUser && unlock.serviceLabel == 0 && unlock.tick != 0, "an unlock does not carry its title, user, label and time");
     static_cast<Unlocks*>(context)->trophies.push_back(unlock.trophyId);
 }

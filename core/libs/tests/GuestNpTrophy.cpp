@@ -227,8 +227,14 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
     Require(sceNpTrophyUnlockTrophy(context, handle, 2, &platinum) == InvalidTrophyId, "unlock a trophy past the count");
     errno = 71;
     Require(sceNpTrophyUnlockTrophy(context, handle, 1, reinterpret_cast<int*>(0x10)) == InvalidArgument && errno == 71, "an unwritable platinum id was taken");
+    int notices = 0;
+    NpTrophySetNoticeListener_nid_no_patch([](void* owner, int id, const std::filesystem::path& path, std::uint64_t, std::uint64_t) noexcept {
+        *static_cast<int*>(owner) += id == 1 && !path.empty() ? 1 : 100;
+    }, &notices);
     Require(sceNpTrophyUnlockTrophy(context, handle, 1, &platinum) == 0 && platinum == -1, "unlock trophy 1");
     Require(sceNpTrophyUnlockTrophy(context, handle, 1, &platinum) == AlreadyUnlocked, "unlock trophy 1 twice");
+    NpTrophySetNoticeListener_nid_no_patch(nullptr, &notices);
+    Require(notices == 1, "legacy unlock did not send exactly one notice");
     Require(sceNpTrophyGetTrophyUnlockState(context, handle, reinterpret_cast<TrophyFlagArray*>(flags), &count) == 0 && flags[0] == 2u, "trophy 1 unlocked");
     size = sizeof(icon);
     Require(sceNpTrophyGetTrophyIcon(context, handle, 1, icon, &size) == 0 && size == 6 && std::memcmp(icon, "second", 6) == 0, "icon of the unlocked trophy");

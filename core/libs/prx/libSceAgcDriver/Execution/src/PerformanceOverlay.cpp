@@ -56,6 +56,8 @@ static_assert(sizeof(OverlayRect) == 20, "overlay rectangles are read as one ive
 struct OverlayParameters {
     std::array<std::array<float, 4>, OverlayColorCount> palette;
     std::array<float, 2> extent;
+    std::uint32_t linear;
+    float pqWhite;
 };
 
 std::atomic<std::uint64_t> toggleCount{0};
@@ -1218,7 +1220,18 @@ OverlayRect PerformanceOverlay::RecordRects(VkCommandBuffer commands, std::size_
         slot.rects = std::make_unique<Graphics::Buffer>(context, capacity * sizeof(OverlayRect), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
         slot.capacity = capacity;
     }
-    std::memcpy(slot.rects->Bytes().data(), layout.rects.data(), layout.rects.size() * sizeof(OverlayRect));
+    auto* destinationBytes = slot.rects->Bytes().data();
+    if (layout.offsetX == 0 && layout.opacity == 1.0f) {
+        std::memcpy(destinationBytes, layout.rects.data(), layout.rects.size() * sizeof(OverlayRect));
+    } else {
+        for (auto rect : layout.rects) {
+            rect.x += layout.offsetX;
+            const auto alpha = std::max(1u, static_cast<std::uint32_t>((rect.color >> 24) * layout.opacity + 0.5f));
+            rect.color = (rect.color & 0xffffffu) | (alpha << 24);
+            std::memcpy(destinationBytes, &rect, sizeof(rect));
+            destinationBytes += sizeof(rect);
+        }
+    }
     const auto pass = renderPass(format, initialLayout, finalLayout);
     const auto drawing = pipeline(pass);
     VkImageViewCreateInfo viewInfo{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
@@ -1247,9 +1260,11 @@ OverlayRect PerformanceOverlay::RecordRects(VkCommandBuffer commands, std::size_
     const auto created = context.Function<PFN_vkCreateFramebuffer>("vkCreateFramebuffer")(context.device, &framebufferInfo, nullptr, &framebuffer);
     slot.transient.emplace_back(view, framebuffer);
     Graphics::Check(created, "vkCreateFramebuffer performance overlay");
-    const auto right = std::min<std::int32_t>(layout.bounds.x + layout.bounds.width, static_cast<std::int32_t>(extent.width));
-    const auto bottom = std::min<std::int32_t>(layout.bounds.y + layout.bounds.height, static_cast<std::int32_t>(extent.height));
-    const VkRect2D area{{layout.bounds.x, layout.bounds.y}, {static_cast<std::uint32_t>(std::max(1, right - layout.bounds.x)), static_cast<std::uint32_t>(std::max(1, bottom - layout.bounds.y))}};
+    auto bounds = layout.bounds;
+    bounds.x += layout.offsetX;
+    const auto right = std::min<std::int32_t>(bounds.x + bounds.width, static_cast<std::int32_t>(extent.width));
+    const auto bottom = std::min<std::int32_t>(bounds.y + bounds.height, static_cast<std::int32_t>(extent.height));
+    const VkRect2D area{{bounds.x, bounds.y}, {static_cast<std::uint32_t>(std::max(1, right - bounds.x)), static_cast<std::uint32_t>(std::max(1, bottom - bounds.y))}};
     VkRenderPassBeginInfo begin{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
     begin.renderPass = pass;
     begin.framebuffer = framebuffer;
@@ -1260,14 +1275,15 @@ OverlayRect PerformanceOverlay::RecordRects(VkCommandBuffer commands, std::size_
     state.BindPipeline(context, drawing, 0);
     state.SetViewport(context, {0.0f, 0.0f, static_cast<float>(extent.width), static_cast<float>(extent.height), 0.0f, 1.0f});
     state.SetScissor(context, area);
-    const OverlayParameters parameters{OverlayPalette(format, colorSpace), {static_cast<float>(extent.width), static_cast<float>(extent.height)}};
+    const OverlayParameters parameters{OverlayPalette(format, colorSpace), {static_cast<float>(extent.width), static_cast<float>(extent.height)},
+                                       srgbFormat(format) ? 1u : 0u, colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT ? PqReferenceWhiteNits : 0.0f};
     context.Function<PFN_vkCmdPushConstants>("vkCmdPushConstants")(commands, pipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(parameters), &parameters);
     const VkBuffer buffer = slot.rects->Handle();
     const VkDeviceSize offset = 0;
     context.Function<PFN_vkCmdBindVertexBuffers>("vkCmdBindVertexBuffers")(commands, 0, 1, &buffer, &offset);
     context.Function<PFN_vkCmdDraw>("vkCmdDraw")(commands, 4, static_cast<std::uint32_t>(layout.rects.size()), 0, 0);
     context.Function<PFN_vkCmdEndRenderPass>("vkCmdEndRenderPass")(commands);
-    return layout.bounds;
+    return bounds;
 }
 
 }

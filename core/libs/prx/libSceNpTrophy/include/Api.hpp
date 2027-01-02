@@ -1,6 +1,7 @@
 #pragma once
 
 #include "SceTypes.hpp"
+#include <filesystem>
 
 inline constexpr int NP_TROPHY_NUM_MAX = 128;
 
@@ -73,7 +74,11 @@ struct TrophyFlagArray {
     std::uint32_t bits[NP_TROPHY_NUM_MAX / 32];
 };
 
+using TrophyNoticeListener = void (*)(void*, int, const std::filesystem::path&, std::uint64_t, std::uint64_t) noexcept;
+
 extern "C" {
+
+void NpTrophySetNoticeListener_nid_no_patch(TrophyNoticeListener listener, void* owner);
 
 int APS5_VABI sceNpTrophyCreateContext(int* context, int userId, std::uint32_t serviceLabel, std::uint64_t options);
 int APS5_VABI sceNpTrophyDestroyContext(int context);

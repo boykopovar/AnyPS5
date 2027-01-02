@@ -33,6 +33,8 @@
 #include "prx/libScePad/include/PadState.hpp"
 #include "prx/libScePad/include/PadRumbleIntensity.hpp"
 
+#include "prx/libSceAudioOut/include/TrophyChime.hpp"
+
 static constexpr int PORT_TYPE_MAIN = 0;
 static constexpr int PORT_TYPE_BGM = 1;
 static constexpr int PORT_TYPE_VOICE = 2;
@@ -520,6 +522,16 @@ static void queueAudio(Port& port, const void* data, std::unique_lock<std::mutex
         queueData = padFramesScratch.buf.data();
     } else {
         queueData = prepareBuffer(port, data, prepareScratch.buf);
+        if (port.type == PORT_TYPE_MAIN && trophyChime.Active()) {
+            auto& buffer = prepareScratch.buf;
+            if (queueData != buffer.data()) {
+                buffer.resize(checkedBufferSize(port.samplesNum, port.channels, bytesPerSample(port.format)));
+                std::memcpy(buffer.data(), queueData, buffer.size());
+                queueData = buffer.data();
+            }
+            if (formatIsFloat(port.format)) trophyChime.Mix(&port, reinterpret_cast<float*>(buffer.data()), port.freq, port.samplesNum, port.channels);
+            else trophyChime.Mix(&port, reinterpret_cast<std::int16_t*>(buffer.data()), port.freq, port.samplesNum, port.channels);
+        }
         queueData = HostGainFilter(port.hostGain, HostVolumeGain_nid_no_patch(), queueData, formatIsFloat(port.format), port.samplesNum, static_cast<unsigned>(port.channels), prepareScratch.buf);
         queueSize = checkedBufferSize(port.samplesNum, static_cast<std::uint32_t>(port.channels), bytesPerSample(port.format));
     }

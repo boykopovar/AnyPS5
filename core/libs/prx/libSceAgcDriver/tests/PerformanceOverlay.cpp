@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Execution/include/PerformanceOverlay.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GpuIndex.hpp"
 #include "prx/libSceAgcDriver/Execution/include/KeyboardOverlay.hpp"
+#include "prx/libSceAgcDriver/Execution/include/TrophyOverlay.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PresentationPass.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PresentationScaler.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PresentationUpscaler.hpp"
@@ -369,7 +370,7 @@ ImeKeyboardView sampleKeyboard() {
     return view;
 }
 
-std::vector<std::uint32_t> clearAndKeyboard(const Context& context, PerformanceOverlay* keyboard, PerformanceOverlay* overlay, VkFormat format, VkColorSpaceKHR colorSpace, VkExtent2D extent, const VkClearColorValue& clear, const ImeKeyboardView& view, OverlayRect* keyboardBounds, OverlayRect* overlayBounds) {
+std::vector<std::uint32_t> clearAndKeyboard(const Context& context, PerformanceOverlay* keyboard, PerformanceOverlay* overlay, VkFormat format, VkColorSpaceKHR colorSpace, VkExtent2D extent, const VkClearColorValue& clear, const ImeKeyboardView& view, OverlayRect* keyboardBounds, OverlayRect* overlayBounds, const AgcDriver::OverlayLayout* notice = nullptr) {
     Image destination(context, format, extent, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
     Buffer readback(context, static_cast<std::size_t>(extent.width) * extent.height * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
     {
@@ -378,7 +379,7 @@ std::vector<std::uint32_t> clearAndKeyboard(const Context& context, PerformanceO
         transition(context, commands, destination.Handle(), VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
         const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         context.Function<PFN_vkCmdClearColorImage>("vkCmdClearColorImage")(commands, destination.Handle(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &clear, 1, &range);
-        if (keyboard != nullptr) *keyboardBounds = keyboard->RecordRects(commands, 0, destination.Handle(), format, colorSpace, extent, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, overlay != nullptr ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, AgcDriver::LayOutKeyboard(view, extent));
+        if (keyboard != nullptr) *keyboardBounds = keyboard->RecordRects(commands, 0, destination.Handle(), format, colorSpace, extent, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, overlay != nullptr ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, notice ? *notice : AgcDriver::LayOutKeyboard(view, extent));
         if (overlay != nullptr) *overlayBounds = overlay->Record(commands, 0, destination.Handle(), format, colorSpace, extent, keyboard != nullptr ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, sixtyFps(), OverlayCorner::BottomLeft);
         if (keyboard == nullptr && overlay == nullptr) transition(context, commands, destination.Handle(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
         readImage(context, commands, destination, readback);
@@ -857,6 +858,12 @@ void keyboardTest(const Context& context, PerformanceOverlay& keyboard) {
     const auto view = sampleKeyboard();
     OverlayRect bounds{};
     const auto reference = clearAndKeyboard(context, nullptr, nullptr, VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR, extent, clear, view, nullptr, nullptr);
+    auto notice = AgcDriver::DrawTrophy({}, extent);
+    notice.offsetX = 40 - notice.bounds.x;
+    notice.opacity = 0.5f;
+    const auto moved = clearAndKeyboard(context, &keyboard, nullptr, VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR, extent, clear, view, &bounds, nullptr, &notice);
+    Require(bounds.x == 40, "the trophy notice returned its original position");
+    onlyInside(reference, moved, extent, bounds, "translated trophy notice", false);
     const auto drawn = clearAndKeyboard(context, &keyboard, nullptr, VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR, extent, clear, view, &bounds, nullptr);
     const auto layout = AgcDriver::LayOutKeyboard(view, extent);
     Require(bounds.x == layout.bounds.x && bounds.y == layout.bounds.y && bounds.width == layout.bounds.width && bounds.height == layout.bounds.height, "the keyboard drew another panel than its layout");
@@ -908,6 +915,46 @@ void keyboardHdrTest(const Context& context, PerformanceOverlay& keyboard) {
         Require(std::abs(code - expected) <= 1, "the HDR10 accent border is PQ code " + std::to_string(code) + ", not " + std::to_string(expected));
     }
     std::printf("keyboard HDR10: accent border at PQ codes %d/%d/%d, nothing changed outside the %dx%d panel\n", static_cast<int>(word & 0x3ffu), static_cast<int>((word >> 10u) & 0x3ffu), static_cast<int>((word >> 20u) & 0x3ffu), bounds.width, bounds.height);
+}
+
+void noticeColorTest(const Context& context, PerformanceOverlay& notices) {
+    constexpr std::array<int, 3> source{64, 128, 192};
+    const auto linear = [](double value) { return value <= 0.04045 ? value / 12.92 : std::pow((value + 0.055) / 1.055, 2.4); };
+    const auto pq = [](double nits) {
+        const double p = std::pow(nits / 10000.0, 0.1593017578125);
+        return std::pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375);
+    };
+    const std::array light{linear(source[0] / 255.0), linear(source[1] / 255.0), linear(source[2] / 255.0)};
+    const std::array hdr{
+        pq(203.0 * (0.627404 * light[0] + 0.329283 * light[1] + 0.043313 * light[2])),
+        pq(203.0 * (0.069097 * light[0] + 0.919540 * light[1] + 0.011362 * light[2])),
+        pq(203.0 * (0.016391 * light[0] + 0.088013 * light[1] + 0.895595 * light[2])),
+    };
+    const VkExtent2D extent{64, 64};
+    const VkClearColorValue clear{};
+    AgcDriver::OverlayLayout notice;
+    notice.bounds = {16, 16, 32, 32};
+    notice.rects = {{16, 16, 16, 32, 0xffc08040u}, {32, 16, 16, 32, 0xffffffffu}};
+    for (const auto format : {VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_SRGB, VK_FORMAT_A2B10G10R10_UNORM_PACK32}) {
+        const bool hdr10 = format == VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+        VkFormatProperties properties{};
+        context.formatProperties(context.physical, format, &properties);
+        if ((properties.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT) == 0) {
+            std::printf("format %d cannot be blended into here; notice colours not exercised\n", static_cast<int>(format));
+            continue;
+        }
+        OverlayRect bounds{};
+        const auto drawn = clearAndKeyboard(context, &notices, nullptr, format, hdr10 ? VK_COLOR_SPACE_HDR10_ST2084_EXT : VK_COLOR_SPACE_SRGB_NONLINEAR_KHR, extent, clear, {}, &bounds, nullptr, &notice);
+        const auto colour = drawn[32 * extent.width + 24];
+        const auto white = drawn[32 * extent.width + 40];
+        for (int index = 0; index < 3; ++index) {
+            const auto read = [&](std::uint32_t word) { return hdr10 ? static_cast<int>((word >> (10 * index)) & 0x3ffu) : channel(word, 16 - 8 * index); };
+            const int expected = hdr10 ? static_cast<int>(std::lround(hdr[index] * 1023.0)) : source[index];
+            Require(std::abs(read(colour) - expected) <= 1, "a notice colour in format " + std::to_string(format) + " is " + std::to_string(read(colour)) + ", not " + std::to_string(expected));
+            Require(std::abs(read(white) - (hdr10 ? 594 : 255)) <= 1, "a white notice in format " + std::to_string(format) + " is " + std::to_string(read(white)));
+        }
+        std::printf("notice colours: format %d matches within 1 code\n", static_cast<int>(format));
+    }
 }
 
 void keyboardUnderOverlayTest(const Context& context, PerformanceOverlay& keyboard, PerformanceOverlay& overlay) {
@@ -1195,6 +1242,7 @@ int main(int argc, char** argv) {
             PerformanceOverlay overlay(context, 1);
             keyboardTest(context, keyboard);
             keyboardHdrTest(context, keyboard);
+            noticeColorTest(context, keyboard);
             keyboardUnderOverlayTest(context, keyboard, overlay);
         }
         {

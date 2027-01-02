@@ -324,11 +324,12 @@ std::size_t ContextUnlockCount(int context) {
 bool RecordUnlock(std::int32_t userId, std::uint32_t serviceLabel, std::int32_t trophyId) {
     const auto title = GetAppTitleId_nid_postfix();
     const std::string_view titleId(title.value, static_cast<std::size_t>(std::find(std::begin(title.value), std::end(title.value), '\0') - std::begin(title.value)));
-    const NpTrophy2Unlock unlock{std::string(titleId), userId, serviceLabel, trophyId, CurrentTick()};
+    NpTrophy2Unlock unlock{std::string(titleId), userId, serviceLabel, trophyId, CurrentTick(), {}, {}, 0, {}};
     const bool newlyUnlocked = TitleStore().Unlock(userId, serviceLabel, trophyId, unlock.tick);
     if (newlyUnlocked) {
         std::fprintf(stderr, "[trophy] %s unlocked trophy %d for user %d\n", unlock.titleId.c_str(), trophyId, userId);
     }
+    const auto* package = Package(serviceLabel);
     auto& registry = listeners();
     std::lock_guard dispatching(registry.dispatch);
     if (newlyUnlocked) {
@@ -337,11 +338,23 @@ bool RecordUnlock(std::int32_t userId, std::uint32_t serviceLabel, std::int32_t 
             std::lock_guard lock(registry.mutex);
             current = registry.entries;
         }
+        if (!current.empty() && package) {
+            unlock.gameTitle = package->title;
+            if (const auto trophy = package->trophies.find(trophyId); trophy != package->trophies.end()) {
+                unlock.trophyName = trophy->second.name;
+                unlock.grade = trophy->second.grade;
+            }
+            if (const auto icon = package->trophyIcons.find(trophyId); icon != package->trophyIcons.end()) unlock.icon = icon->second;
+        }
+        if (!current.empty() && unlock.gameTitle.empty()) {
+            static const auto app = GetAppTitle_nid_postfix();
+            unlock.gameTitle = std::string_view(app.value, static_cast<std::size_t>(std::find(std::begin(app.value), std::end(app.value), '\0') - std::begin(app.value)));
+        }
         for (const auto& entry : current) {
             if (registered(registry, entry.id)) entry.callback(entry.context, unlock);
         }
     }
-    if (const auto* package = Package(serviceLabel)) {
+    if (package) {
         if (const auto platinum = PlatinumToUnlock(*package, trophyId, UnlockedBy(userId, serviceLabel))) RecordUnlock(userId, serviceLabel, *platinum);
     }
     return newlyUnlocked;
