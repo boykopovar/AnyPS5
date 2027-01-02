@@ -205,6 +205,12 @@ void ConstructionSite::insert(Task& task) {
     else Dom::ParserAppendChild(*task.parent, *task.child);
 }
 
+void ConstructionSite::tellPlaced(Dom::Node& node) {
+    Dom::Element* element = Dom::As<Dom::Element>(&node);
+    if (!element) return;
+    if (const auto& didPlaceElement = Dom::ParserEnvironmentOf(document).didPlaceElement) didPlaceElement(*element);
+}
+
 void ConstructionSite::executeTask(Task& task) {
     const auto detachChild = [&] {
         if (Dom::ContainerNode* parent = task.child->parentNode) Dom::ParserRemoveChild(*parent, *task.child);
@@ -216,19 +222,23 @@ void ConstructionSite::executeTask(Task& task) {
         if (Dom::Element* element = Dom::As<Dom::Element>(task.child.Get())) {
             Dom::BeginParsingChildren(*element);
             if (task.isSelfClosing) Dom::FinishParsingChildren(*element);
+            tellPlaced(*element);
         }
         return;
     case Task::Operation::InsertAlreadyParsedChild:
         if (detachChild() && (!task.nextChild || task.nextChild->parentNode == task.parent.Get())) insert(task);
+        tellPlaced(*task.child);
         return;
     case Task::Operation::Reparent:
         if (detachChild()) Dom::ParserAppendChild(*task.parent, *task.child);
+        tellPlaced(*task.child);
         return;
     case Task::Operation::TakeAllChildrenAndReparent: {
         auto& furthestBlock = static_cast<Dom::ContainerNode&>(*task.child);
         Dom::TakeAllChildrenFrom(*task.parent, furthestBlock);
         if (task.parent->parentNode) throw std::logic_error("new formatting element already has a parent");
         Dom::ParserAppendChild(furthestBlock, *task.parent);
+        tellPlaced(*task.parent);
         return;
     }
     }
@@ -310,11 +320,11 @@ void ConstructionSite::InsertHtmlElementBeforeHtml(Token token) {
 }
 
 void ConstructionSite::MergeHtmlAttributes(const Token& token) {
-    Dom::MergeAttributes(openElements.HtmlElement(), token.Attributes());
+    if (Dom::MergeAttributes(openElements.HtmlElement(), token.Attributes())) tellPlaced(openElements.HtmlElement());
 }
 
 void ConstructionSite::MergeBodyAttributes(const Token& token) {
-    Dom::MergeAttributes(openElements.BodyElement(), token.Attributes());
+    if (Dom::MergeAttributes(openElements.BodyElement(), token.Attributes())) tellPlaced(openElements.BodyElement());
 }
 
 void ConstructionSite::InsertHead(Token token) {

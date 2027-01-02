@@ -306,6 +306,7 @@
 #include "prx/libSceNKWebKit/include/TreeWalkerExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/src/DocumentMetadata.hpp"
+#include "prx/libSceNKWebKit/src/DocumentPolicy.hpp"
 #include "prx/libSceNKWebKit/src/DomDocument.hpp"
 #include "prx/libSceNKWebKit/src/DomLiveRange.hpp"
 #include "prx/libSceNKWebKit/src/ElementAttributes.hpp"
@@ -313,6 +314,7 @@
 #include "prx/libSceNKWebKit/src/GuardVirtualTable.hpp"
 #include "prx/libSceNKWebKit/src/HtmlFormOwner.hpp"
 #include "prx/libSceNKWebKit/src/MixedContent.hpp"
+#include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
 #include "prx/libSceNKWebKit/src/UserGestureIndicatorAbi.hpp"
 #include "prx/libSceNKWebKit/src/WebCoreSettings.hpp"
 #include "prx/libSceNKWebKit/src/WtfAtomString.hpp"
@@ -339,6 +341,8 @@ namespace {
 
 class DeletionQueue;
 
+void HideNonce(Element& element);
+
 struct NodeClass {
     NodeType type;
     void (*destroy)(Node&, DeletionQueue&);
@@ -347,6 +351,7 @@ struct NodeClass {
 struct DocumentStorage : HTMLDocument {
     ParserEnvironment environment;
     UnsupportedState unsupportedState;
+    DocumentPolicy policy;
     FormIdObservers formIdObservers;
 };
 
@@ -606,7 +611,14 @@ void InsertedIntoAncestor(Node& node, TreeChange change, ContainerNode& parentOf
     TreeScope& scope = *parentOfInsertedTree.treeScope;
     if (const StringImpl* id = AttributeValue(*element, NodeName::idAttr); id && id->length) AddId(scope, *id, *element);
     if (const StringImpl* name = AttributeValue(*element, NodeName::nameAttr); name && name->length) AddToMap(scope.elementsByName, *name, *element);
-    if (change.isConnected) MetadataElementInserted(*element);
+    if (!change.isConnected) return;
+    HideNonce(*element);
+    if (HasElementName(*element, ElementName::HTML_base)) ProcessBaseElement(DocumentOf(*element));
+}
+
+void FinishInsertion(Element& element) {
+    if (HasElementName(element, ElementName::HTML_link)) DecideLinkedSheet(element);
+    else if (HasElementName(element, ElementName::HTML_meta)) ProcessMetaElement(element);
 }
 
 void RemovedFromAncestor(Node& node, TreeChange change, ContainerNode& oldParentOfRemovedTree) {
@@ -618,7 +630,7 @@ void RemovedFromAncestor(Node& node, TreeChange change, ContainerNode& oldParent
     }
     if (change.isConnected) node.nodeFlags &= ~NodeFlagIsConnected;
     if (HasFlag(node, NodeFlagIsInShadowTree) && !HasFlag(*node.treeScope->rootNode, NodeFlagIsShadowRoot)) node.nodeFlags &= ~NodeFlagIsInShadowTree;
-    if (element && change.isConnected) MetadataElementRemoved(*element, DocumentOf(oldParentOfRemovedTree));
+    if (element && change.isConnected && HasElementName(*element, ElementName::HTML_base)) ProcessBaseElement(DocumentOf(oldParentOfRemovedTree));
 }
 
 void NotifyChildInserted(ContainerNode& parent, Node& child) {
@@ -628,6 +640,8 @@ void NotifyChildInserted(ContainerNode& parent, Node& child) {
         auto* element = const_cast<Element*>(As<Element>(node));
         if (element && IsFormAssociated(*element)) FormControlInserted(*element);
     }
+    for (const Node* node = &child; change.isConnected && node; node = NextInTree(*node, &child))
+        if (auto* element = const_cast<Element*>(As<Element>(node))) FinishInsertion(*element);
 }
 
 void NotifyChildRemoved(ContainerNode& oldParent, Node& child) {
@@ -807,6 +821,20 @@ UniqueElementData* CreateUniqueElementData(const Element& element, std::size_t e
     return data;
 }
 
+void HideNonce(Element& element) {
+    const bool hasOwnNonce = HasFlag(element, NodeFlagIsHTMLElement) || HasFlag(element, NodeFlagIsSVGElement);
+    if (ProgramWebKitVersion() == WebKitVersion::V610 || !hasOwnNonce || !PolicyOf(DocumentOf(element)).isHeaderDelivered) return;
+    const Attribute* const written = FindAttribute(element, *Markup::NameForNode(NodeName::nonceAttr).Get());
+    if (!written || !written->value || !written->value->length) return;
+
+    const auto index = written - AttributesOf(element).data();
+    const bool isNonceUsable = NonceOf(element);
+    UniqueElementData* data = CreateUniqueElementData(element, 0);
+    DestroyElementData(std::exchange(element.elementData, data));
+    WtfAbi::Release(std::exchange(data->attributeVector.buffer[index].value, WtfAbi::EmptyStringImpl()));
+    if (!isNonceUsable) SetNonce(element, *WtfAbi::EmptyStringImpl());
+}
+
 bool IsLinkAttribute(const Element& element, const Attribute& attribute) {
     const bool isXLink = IsAttributeNamed(attribute, NodeName::XLink_hrefAttr);
     if (!isXLink && !IsAttributeNamed(attribute, NodeName::hrefAttr)) return false;
@@ -816,6 +844,7 @@ bool IsLinkAttribute(const Element& element, const Attribute& attribute) {
 
 void AttributeAdded(Element& element, const Attribute& attribute) {
     if (!attribute.value) return;
+    DecideAttribute(element, attribute);
     if (IsLinkAttribute(element, attribute)) element.nodeFlags |= NodeFlagIsLink;
     if (IsAttributeNamed(attribute, NodeName::classAttr)) ClassAttributeChanged(element);
     if (IsAttributeNamed(attribute, NodeName::actionAttr) && HasElementName(element, ElementName::HTML_form)) CheckFormAction(element);
@@ -901,6 +930,10 @@ const LoadedPage* LoadedPageOf(const Document& document) {
     return page ? &*page : nullptr;
 }
 
+void SetPageEncoding(Document& document, std::u16string_view name) {
+    static_cast<DocumentStorage&>(RequireDocument(document)).environment.page->encoding = WtfAbi::MakeString(name);
+}
+
 void LeavePage(Document& document) {
     LoadedPage& page = *static_cast<DocumentStorage&>(RequireDocument(document)).environment.page;
     page.mimeType = String();
@@ -913,6 +946,14 @@ UnsupportedState& UnsupportedStateOf(Document& document) {
 
 const UnsupportedState& UnsupportedStateOf(const Document& document) {
     return UnsupportedStateOf(const_cast<Document&>(document));
+}
+
+void DisableScripting(Document& document) {
+    static_cast<DocumentStorage&>(RequireDocument(document)).environment.isScriptingEnabled = false;
+}
+
+DocumentPolicy& PolicyOf(Document& document) {
+    return static_cast<DocumentStorage&>(RequireDocument(document)).policy;
 }
 
 FormIdObservers& FormIdObserversOf(Document& document) {
@@ -1171,12 +1212,12 @@ void ParserSetAttributes(Element& element, std::span<const NewAttribute> attribu
     for (const Attribute& attribute : AttributesOf(element)) AttributeAdded(element, attribute);
 }
 
-void MergeAttributes(Element& element, std::span<const NewAttribute> attributes) {
+bool MergeAttributes(Element& element, std::span<const NewAttribute> attributes) {
     std::vector<const NewAttribute*> missing;
     for (const NewAttribute& attribute : attributes) {
         if (!FindAttribute(element, *attribute.name.Get())) missing.push_back(&attribute);
     }
-    if (missing.empty()) return;
+    if (missing.empty()) return false;
     UniqueElementData* data = CreateUniqueElementData(element, missing.size());
     DestroyElementData(std::exchange(element.elementData, data));
     for (const NewAttribute* attribute : missing) {
@@ -1184,6 +1225,7 @@ void MergeAttributes(Element& element, std::span<const NewAttribute> attributes)
         auto* added = new (&vector.buffer[vector.size++]) Attribute{Name(attribute->name).Leak(), LeakRef(attribute->value)};
         AttributeAdded(element, *added);
     }
+    return true;
 }
 
 void ParserAppendChild(ContainerNode& parent, Node& child) {
@@ -1259,6 +1301,8 @@ void BeginParsingChildren(Element& element) {
 
 void FinishParsingChildren(Element& element) {
     element.nodeFlags |= NodeFlagIsParsingChildrenFinished;
+    const bool isStyle = HasElementName(element, ElementName::HTML_style) || HasElementName(element, ElementName::SVG_style);
+    if (isStyle && HasFlag(element, NodeFlagIsConnected)) DecideStyleElement(element);
 }
 
 DocumentType* DoctypeOf(const Document& document) {

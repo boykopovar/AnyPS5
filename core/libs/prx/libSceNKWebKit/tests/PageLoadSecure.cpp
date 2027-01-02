@@ -275,12 +275,13 @@ void TestInsecureForms() {
     RequireText(run(html, "<title>x</title>", form), asked + "commit, rest, " + (tellsTitleEarly ? title + insecure + end : lateTitle));
     RequireText(run(html, "<title>x</title><form action=x></form>", ""), asked + "commit, " + (tellsTitleEarly ? title + end : end + title));
 
-    const std::string base = "<base href=http://a.test/><form action=x></form>", uncertain = asked + "NKWebKit page load: a document with a form action that may be insecure not implemented";
+    const std::string base = "<base href=http://a.test/><form action=x></form>";
     RequireText(run(html, base, ""), asked + "commit, " + insecure + end);
     RequireText(run(html + "Content-Security-Policy-Report-Only: base-uri 'none'\r\n", base, ""), asked + "commit, " + insecure + end);
-    RequireText(run(html + policy, base, ""), uncertain);
-    RequireText(run(html + policy, form, ""), Program() < ProgramSdk::Sdk900 ? uncertain : asked + "commit, " + insecure + end);
-    RequireText(run(html + "Content-Security-Policy: sandbox\r\n", form, ""), Program() < ProgramSdk::Sdk900 ? uncertain : asked + "commit, " + insecure + end);
+    RequireText(run(html + policy, base, ""), asked + "commit, " + end);
+    RequireText(run(html + policy, form, ""), asked + "commit, " + insecure + end);
+    RequireText(run(html + "Content-Security-Policy: sandbox allow-same-origin\r\n", form, ""), asked + "commit, " + insecure + end);
+    RequireText(run(html + "Content-Security-Policy: sandbox\r\n", form, ""), asked + "commit, " + (Program() < ProgramSdk::Sdk900 ? "" : insecure) + end);
     RequireText(run(html + policy, "<form action=https://a.test/></form>", ""), asked + "commit, " + end);
 }
 

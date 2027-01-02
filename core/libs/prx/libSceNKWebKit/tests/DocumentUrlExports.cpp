@@ -156,6 +156,9 @@ void TestBaseElement() {
         {u"<table><base href=http://foster/>", "http://foster/a?b"},
         {u"<meta http-equiv=content-security-policy content=\"base-uri 'none'\"><p>", "http://host/dir/a?b"},
         {u"<base href=http://first/><meta http-equiv=content-security-policy content=\"base-uri 'none'\"><base href=http://second/>", "http://first/a?b"},
+        {u"<meta http-equiv=Content-Security-Policy content=\"base-uri 'none'\"><base href=http://x/>", "http://host/dir/a?b"},
+        {u"<meta http-equiv=content-security-policy content='base-uri http://second'><base href=http://first/><base href=http://second/>", "http://host/dir/a?b"},
+        {u"<meta http-equiv=content-security-policy content='base-uri http://second'><base href=http://second/>", "http://second/a?b"},
         {u"<body><meta http-equiv=content-security-policy content=\"base-uri 'none'\"><base href=http://late/>", "http://late/a?b"},
     };
     for (const BaseCase& test : Cases) {
@@ -165,7 +168,6 @@ void TestBaseElement() {
         std::abort();
     }
     Require(CompleteOn(u"<base href='x/'>", u"about:blank") == "a?b");
-    RequireThrows<std::runtime_error>([] { CompleteOn(u"<meta http-equiv=Content-Security-Policy content=\"base-uri 'none'\"><base href=http://x/>"); });
 
     const auto document = NewDocument(u"http://host/dir/page.html");
     Html::DocumentParser parser(*document);

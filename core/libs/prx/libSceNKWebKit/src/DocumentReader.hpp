@@ -4,10 +4,14 @@
 #include "prx/libSceNKWebKit/src/DocumentDecoder.hpp"
 #include "prx/libSceNKWebKit/src/DocumentNeeds.hpp"
 #include "prx/libSceNKWebKit/src/DomTree.hpp"
+#include "prx/libSceNKWebKit/src/HtmlDocumentParser.hpp"
 
 #include <cstdint>
+#include <memory>
 #include <optional>
+#include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace NKWebKit {
@@ -19,20 +23,45 @@ struct DocumentSource {
     bool isMarkup = false;
     std::u16string mimeType;
     std::u16string contentLanguage{};
-    bool hasContentSecurityPolicy = false;
+    std::u16string policy{};
+    std::u16string reportOnlyPolicy{};
     std::string lastModified{};
-    bool isComplete = true;
 };
 
-struct LoadedDocument {
-    DecodedDocument decoded;
-    Dom::Ref<Dom::Document> document;
-    std::optional<std::u16string> title;
-    bool isTitleOpen = false;
+using DocumentTitle = std::optional<std::u16string>;
+
+struct DocumentFindings {
+    std::vector<DocumentTitle> titles;
     Dom::InsecureContent insecureContent{};
 };
 
-LoadedDocument ReadDocument(const DocumentSource& source, const DocumentSettings& settings, WebCoreAbi::Settings* pageSettings, const std::string& caller);
-void RequireEncoding(const DecodedDocument& decoded, const DocumentSettings& settings, const std::string& caller);
+class DocumentReader {
+public:
+    DocumentReader(const DocumentSource& source, const DocumentSettings& settings, WebCoreAbi::Settings* pageSettings, std::string caller);
+
+    DocumentFindings Read(std::span<const std::uint8_t> bytes, bool isComplete);
+    void Break();
+    void Stop();
+
+    Dom::Document& Document() const { return *document; }
+    const DocumentEncoding& KnownEncoding() const { return decoder.KnownEncoding(); }
+    bool HoldsText() const { return !decoder.HasDecided(); }
+    bool IsReading() const { return static_cast<bool>(parser); }
+
+private:
+    void noteTitle();
+
+    DocumentSettings settings;
+    std::string caller;
+    DocumentDecoder decoder;
+    bool isMarkup;
+    std::shared_ptr<UncheckedElements> unchecked = std::make_shared<UncheckedElements>();
+    Dom::Ref<Dom::Document> document;
+    std::unique_ptr<Html::DocumentParser> parser;
+    DocumentTitle lastTitle;
+    DocumentFindings findings;
+};
+
+void RequireEncoding(const DocumentEncoding& encoding, const DocumentSettings& settings, const std::string& caller);
 
 }  // namespace NKWebKit

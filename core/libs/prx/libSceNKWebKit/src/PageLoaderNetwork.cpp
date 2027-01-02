@@ -307,10 +307,10 @@ void PageLoader::networkReceiveResponse(const Load& load, HttpResponse response)
     postToWebPage([load, received = std::move(response)](PageLoader& loader) {
         load->response = received;
         load->mimeType = received.MimeType();
-        load->source.isComplete = false;
         load->source.encoding = received.Encoding();
         load->source.contentLanguage = received.ContentLanguage();
-        load->source.hasContentSecurityPolicy = !received.Header("content-security-policy").empty();
+        load->source.policy = Latin1Text(received.Header("content-security-policy"));
+        load->source.reportOnlyPolicy = Latin1Text(received.Header("content-security-policy-report-only"));
         load->source.lastModified = EncodeUtf8(Latin1Text(received.Header("last-modified")));
         load->progress.Expect(received.expectedLength);
         loader.webPageReceiveResponse(load);
@@ -378,20 +378,30 @@ void PageLoader::webPageReceiveData(const Load& load, const std::vector<std::uin
     if (provisionalLoad != load && arrivingLoad != load) return;
     load->source.bytes.insert(load->source.bytes.end(), bytes.begin(), bytes.end());
     if (const auto progress = load->progress.Receive(bytes.size())) post([value = *progress](PageLoader& loader) { loader.didChangeProgress(value); });
-    if (provisionalLoad == load) webPageCommitArrivingDocument(load);
+    if (provisionalLoad == load) return webPageCommitArrivingDocument(load);
+    if (load->content->IsReading()) webPageReadArrivingDocument(load, false);
+}
+
+void PageLoader::webPageReadArrivingDocument(const Load& load, bool isComplete) {
+    try {
+        webPageTellWhatParsingFinds(load, load->content->Read(load->source.bytes, isComplete));
+    } catch (...) {
+        load->content->Break();
+        throw;
+    }
 }
 
 void PageLoader::webPageFinishTransfer(const Load& load, const std::optional<LoadError>& error) {
     if (provisionalLoad != load && arrivingLoad != load) return;
-    load->source.isComplete = !error;
     if (provisionalLoad == load) {
         if (error) return webPageEndProvisionalLoad(*error, true);
         webPageCommitArrivingDocument(load);
     }
-    if (arrivingLoad != load) return;
+    if (arrivingLoad != load || !load->content->IsReading()) return;
+    if (!error) webPageReadArrivingDocument(load, true);
     arrivingLoad = nullptr;
-    webPageReadArrived(load);
     if (error) {
+        load->content->Break();
         load->hasLostData = true;
         load->isStillParsing = true;
         webPageRestorePageScaleFactor(*load);
@@ -404,12 +414,15 @@ void PageLoader::webPageFinishTransfer(const Load& load, const std::optional<Loa
 }
 
 void PageLoader::webPageCancelArrivingLoad() {
-    if (const auto shown = link->document; shown && std::exchange(shown->isStillParsing, false)) post([shown](PageLoader& loader) { loader.didFinishDocumentLoad(shown); });
+    if (const auto shown = link->document; shown && std::exchange(shown->isStillParsing, false)) {
+        shown->content->Stop();
+        post([shown](PageLoader& loader) { loader.didFinishDocumentLoad(shown); });
+    }
     const auto load = std::exchange(arrivingLoad, nullptr);
     if (!load) return;
     load->transfer = nullptr;
     load->hasLostData = true;
-    webPageReadArrived(load);
+    load->content->Stop();
     post([load](PageLoader& loader) { loader.didFinishDocumentLoad(load); });
     post([](PageLoader& loader) { loader.setNetworkRequestsInProgress(false); });
     webPageRestorePageScaleFactor(*load);
@@ -420,31 +433,9 @@ void PageLoader::webPageCancelArrivingLoad() {
 void PageLoader::webPageCommitArrivingDocument(const Load& load) {
     if (!load->response.Header("refresh").empty()) Stop("a Refresh header");
     if (const auto encoding = load->response.ContentEncoding(); !encoding.empty() && !load->source.bytes.empty()) Stop("a body with the Content-Encoding \"" + encoding + "\"");
-    webPageReadSource(*load);
-    webPageCommitDocument(load);
+    const auto found = webPageCommitDocument(load, false).first;
     arrivingLoad = load;
-    load->isTitleArriving = load->content.isTitleOpen;
-    if (load->content.decoded.isReadAtEnd) return;
-    webPageTellWhatParsingFinds(load);
-    webPageTellTitle(load);
-}
-
-void PageLoader::webPageReadArrived(const Load& load) {
-    if (load->readLength != load->source.bytes.size()) webPageReadSource(*load);
-    else if (load->source.isComplete && load->content.document) CheckDocument(*load->content.document, load->settings, kPageLoad);
-    if (!load->source.isComplete && load->content.decoded.isReadAtEnd) return webPageDropHeldText(*load);
-    if (load->source.isMarkup) RequireEncoding(load->content.decoded, load->settings, kPageLoad);
-    load->isTitleArriving = false;
-    webPageTellWhatParsingFinds(load);
-    webPageTellTitle(load);
-}
-
-void PageLoader::webPageDropHeldText(DocumentLoad& load) const {
-    if (load.content.document) Dom::LeavePage(*load.content.document);
-    auto source = load.source;
-    source.bytes.clear();
-    load.content.document = ReadDocument(source, load.settings, load.pageSettings ? &load.pageSettings->Started() : nullptr, kPageLoad).document;
-    load.content.title.reset();
+    webPageTellWhatParsingFinds(load, found);
 }
 
 }  // namespace NKWebKit

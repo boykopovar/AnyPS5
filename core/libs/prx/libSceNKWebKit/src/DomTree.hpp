@@ -100,7 +100,9 @@ struct LoadedPage {
     bool isHttpEquivEnabled{true};
     std::vector<std::string> secureSchemes{};
     String contentLanguage{};
-    bool hasContentSecurityPolicy{};
+    String policy{};
+    String reportOnlyPolicy{};
+    std::vector<std::string> policyBypassingSchemes{};
     std::string lastModified{};
 };
 
@@ -111,12 +113,12 @@ struct ParserEnvironment {
     std::optional<LoadedPage> page{};
     WebCoreAbi::Settings* settings{};
     std::function<void(const Document& document)> willRemoveBody{};
+    std::function<void(Element& element)> didPlaceElement{};
 };
 
 enum class InsecureContent : std::uint8_t { None, ShownBeforeTitle, ShownAfterTitle };
 
 struct UnsupportedState {
-    bool hasContentSecurityPolicy{};
     bool isBaseUrlUnknown{};
     bool isOriginUnknown{};
     bool hasWheelEventHandler{};
@@ -129,7 +131,9 @@ Document& RequireDocument(Document& document);
 const Document& RequireDocument(const Document& document);
 const ParserEnvironment& ParserEnvironmentOf(const Document& document);
 const LoadedPage* LoadedPageOf(const Document& document);
+void SetPageEncoding(Document& document, std::u16string_view name);
 void LeavePage(Document& document);
+void DisableScripting(Document& document);
 UnsupportedState& UnsupportedStateOf(Document& document);
 const UnsupportedState& UnsupportedStateOf(const Document& document);
 bool IsHtmlDocument(const Document& document);
@@ -200,7 +204,7 @@ void SetCompatibilityMode(Document& document, CompatibilityMode mode);
 bool InQuirksMode(const Document& document);
 
 void ParserSetAttributes(Element& element, std::span<const NewAttribute> attributes);
-void MergeAttributes(Element& element, std::span<const NewAttribute> attributes);
+bool MergeAttributes(Element& element, std::span<const NewAttribute> attributes);
 void ParserAppendChild(ContainerNode& parent, Node& child);
 void ParserInsertBefore(ContainerNode& parent, Node& child, Node& nextChild);
 void ParserRemoveChild(ContainerNode& parent, Node& child);

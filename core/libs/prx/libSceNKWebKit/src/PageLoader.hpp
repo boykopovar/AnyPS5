@@ -69,6 +69,7 @@
 #include "prx/libSceNKWebKit/src/Object.hpp"
 #include "prx/libSceNKWebKit/src/PageLoadState.hpp"
 #include "prx/libSceNKWebKit/src/Types.hpp"
+#include "prx/libSceNKWebKit/src/UrlSchemes.hpp"
 #include "prx/libSceNKWebKit/src/WebCoreSettings.hpp"
 
 #include <atomic>
@@ -85,6 +86,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace NKWebKit {
@@ -121,6 +123,7 @@ struct WebProcess {
     std::optional<std::string> site;
     std::set<std::string> readableDirectories;
     Retained<Connection> connection;
+    UrlSchemes schemesAtLaunch;
 
     std::size_t synchronousMessages = 0;
     std::deque<NumberedMessage> waitingMessages;
@@ -195,7 +198,7 @@ struct DocumentLoad {
     DocumentSource source;
     DocumentSettings settings;
     std::shared_ptr<LaunchSettings> pageSettings;
-    LoadedDocument content;
+    std::unique_ptr<DocumentReader> content;
     bool usesNetwork = false;
     bool readsAddress = false;
     bool readsFile = false;
@@ -216,9 +219,9 @@ struct DocumentLoad {
     bool hasSignIn = false;
     RequestFields fields;
     std::string userAgent;
-    bool hasToldTitle = false;
-    bool isTitleArriving = false;
-    std::size_t readLength = 0;
+    DocumentTitle title;
+    DocumentTitle toldTitle;
+    bool isTitleWaiting = false;
     bool hasOpenQuestion = false;
     bool hasLostData = false;
     bool isStillParsing = false;
@@ -234,7 +237,7 @@ public:
     struct AskedDocument {
         std::shared_ptr<const DocumentLoad> load;
         std::shared_ptr<const DocumentLoad> provisionalLoad;
-        DecodedDocument emptyDocument;
+        DocumentEncoding emptyEncoding;
         bool hasUserStyle = false;
         bool hasLostData = false;
     };
@@ -302,7 +305,7 @@ private:
 
         Page* page;
         Load document;
-        DecodedDocument emptyDocument;
+        DocumentEncoding emptyEncoding;
         std::size_t messageHolds = 0;
         std::deque<NumberedMessage> heldMessages;
         std::size_t pendingDeliveries = 0;
@@ -355,6 +358,7 @@ private:
         bool endsWithCommit;
     };
 
+    UrlSchemes schemesOfProcess() const;
     DocumentSettings documentSettings() const;
     void startSettings();
     void changeSettings(LaunchSettings::Change change);
@@ -375,8 +379,6 @@ private:
     void endQuestions();
     void endQuestionsWithCommit();
     Load loadOfData(const std::vector<std::uint8_t>& data, const std::string& mimeType, const std::optional<std::u16string>& encoding, const std::string& baseURL, const char* function) const;
-    void readBeforeStart(DocumentLoad& load, const std::string& address, const char* function);
-    Message startOf(const Load& load, const std::string& address, const char* function) const;
     void setPendingReload(std::uint64_t navigationID, const std::string& address);
     void postLoadOfItem(const Load& load);
     void launchProcess(const char* function);
@@ -422,7 +424,7 @@ private:
     void requireNoWebPageDiagnostics() const;
     void didNavigateWithNavigationData(const Load& load);
     void didPerformServerRedirect(const Load& load);
-    void didUpdateHistoryTitle(const Load& load);
+    void didUpdateHistoryTitle(const Load& load, const std::u16string& title);
     void didReceiveTitle(const std::u16string& title);
 
     void webPageLoad(const Load& load);
@@ -445,22 +447,20 @@ private:
     void webPageReceivedResponsePolicyDecision(const Load& load, bool use);
     void webPageReceiveFile(const Load& load, const std::optional<LoadError>& error);
     void webPageReceiveData(const Load& load, const std::vector<std::uint8_t>& bytes);
+    void webPageReadArrivingDocument(const Load& load, bool isComplete);
     void webPageFinishTransfer(const Load& load, const std::optional<LoadError>& error);
-    void webPageReadSource(DocumentLoad& load) const;
-    void webPageReadArrived(const Load& load);
-    void webPageDropHeldText(DocumentLoad& load) const;
     void webPageShowDocument(const Load& load);
-    void webPageCommitDocument(const Load& load);
+    std::pair<DocumentFindings, DocumentFindings> webPageCommitDocument(const Load& load, bool isComplete);
     void webPageSavePolicyOfItem();
     void webPageSaveScaleOfItem();
     void webPageCommitArrivingDocument(const Load& load);
     void webPageFinishDocument(const Load& load);
-    void webPageTellWhatParsingFinds(const Load& load);
-    void webPageTellTitle(const Load& load);
+    void webPageTellWhatParsingFinds(const Load& load, const DocumentFindings& found);
+    void webPageChangeTitle(const Load& load, const DocumentTitle& title);
     void webPageSetPageScaleFactor(double scale);
     void webPageRestorePageScaleFactor(const DocumentLoad& load);
     void webPageUpdateTitle(const Load& load);
-    void webPageTellWaitingTitle();
+    void webPageTellWaitingTitle(const Load& load);
 
     void networkStartTransfer(const Load& load);
     void networkReceiveResponse(const Load& load, HttpResponse response);
@@ -497,7 +497,6 @@ private:
     Load policyLoad;
     Load provisionalLoad;
     Load arrivingLoad;
-    Load loadWithWaitingTitle;
     Retained<BackForwardListItem> currentItem;
     Retained<BackForwardListItem> provisionalItem;
     LoadType askedLoadType = LoadType::Standard;

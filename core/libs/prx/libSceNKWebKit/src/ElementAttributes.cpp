@@ -174,18 +174,18 @@ String CrossOriginOf(const Element& element) {
 }
 
 struct Direction {
-    explicit Direction(std::string_view name) : name(name), value{WtfAbi::AtomFrom(name)} {}
+    explicit Direction(std::string_view text) : name(text), value{WtfAbi::AtomFrom(text)} {}
 
     std::string_view name;
     WtfAbi::AtomString value;
 };
 
 struct Directions {
-    std::array<Direction, 3> all{Direction("ltr"), Direction("rtl"), Direction("auto")};
+    std::array<Direction, 3> values{Direction("ltr"), Direction("rtl"), Direction("auto")};
 };
 
 const WtfAbi::AtomString& ValidDirectionValue(const WtfAbi::StringImpl* value) {
-    for (const auto& direction : HostThreadLocal<Directions, Directions>().all) {
+    for (const Direction& direction : HostThreadLocal<Directions, Directions>().values) {
         if (WtfAbi::EqualsLettersIgnoringAsciiCase(value, direction.name)) return direction.value;
     }
     return NullAtom();

@@ -62,20 +62,23 @@ void AskForText(const NKWebKit::Page& page, void* context, WKResultErrorFunction
 }
 
 std::u16string SourceOf(const NKWebKit::PageLoader::AskedDocument& document, const char* function) {
-    const auto& [load, provisionalLoad, emptyDocument, hasUserStyle, hasLostData] = document;
+    const auto& [load, provisionalLoad, emptyEncoding, hasUserStyle, hasLostData] = document;
     if (!load && !provisionalLoad) return {};
     if (provisionalLoad ? provisionalLoad->readsAddress : hasLostData) return {};
-    const auto& decoded = load ? load->content.decoded : emptyDocument;
-    NKWebKit::RequireEncoding(decoded, load ? load->settings : NKWebKit::DocumentSettings(), function);
-    if (provisionalLoad) return *NKWebKit::Decode(provisionalLoad->source.bytes, decoded.decodedAs);
-    return decoded.hasByteOrderMark ? u"\ufeff" + *decoded.text : *decoded.text;
+    const auto& bytes = (provisionalLoad ? provisionalLoad : load)->source.bytes;
+    if (bytes.empty()) return {};
+    const auto& encoding = load ? load->content->KnownEncoding() : emptyEncoding;
+    NKWebKit::RequireEncoding(encoding, load ? load->settings : NKWebKit::DocumentSettings(), function);
+    return *NKWebKit::Decode(bytes, encoding.decodedAs);
 }
 
 std::u16string ContentsOf(const NKWebKit::DocumentLoad* document, bool hasUserStyle, const char* function) {
     if (!document) return {};
     NKWebKit::PageLoader::RequireTextDocument(*document, hasUserStyle, function);
-    NKWebKit::RequireEncoding(document->content.decoded, document->settings, function);
-    return NKWebKit::Dom::UnitsOf(NKWebKit::Dom::TextContent(*NKWebKit::Dom::DocumentElementOf(*document->content.document), false).impl);
+    if (document->source.bytes.empty()) return {};
+    NKWebKit::RequireEncoding(document->content->KnownEncoding(), document->settings, function);
+    const auto* root = NKWebKit::Dom::DocumentElementOf(document->content->Document());
+    return root ? NKWebKit::Dom::UnitsOf(NKWebKit::Dom::TextContent(*root, false).impl) : std::u16string();
 }
 
 }  // namespace

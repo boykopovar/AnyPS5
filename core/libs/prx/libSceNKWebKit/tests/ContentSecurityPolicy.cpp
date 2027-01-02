@@ -527,6 +527,39 @@ void TestReporting() {
     Require(other.ResponseHeaders().headers.Size() == 3 && failing.messages.size() == 3);
 }
 
+void TestDamagedHeaders() {
+    for (const std::uint32_t sdk : ServedSdks) {
+        UseSdk(sdk);
+        Client client;
+        Policy policy(client.Get());
+        const auto stops = [&](const ContentPolicyHeaders& headers) {
+            String referrer;
+            const bool hasStopped = StopsWithName([&] {
+                _ZN7WebCore21ContentSecurityPolicy17didReceiveHeadersERKNS_36ContentSecurityPolicyResponseHeadersEON3WTF6StringENS0_19ReportParsingErrorsE(policy.Get(), &headers, &referrer, 1);
+            }, "didReceiveHeaders");
+            return hasStopped && client.messages.empty() && !policy.ResponseHeaders().headers.Size();
+        };
+        void* const unreadable = reinterpret_cast<void*>(16);
+        auto headers = MakeHeaders(Text("unknown-directive"), Text("sandbox"));
+        void* buffer = nullptr;
+        std::memcpy(&buffer, &headers, sizeof(buffer));
+        std::memcpy(static_cast<void*>(&headers), &unreadable, sizeof(unreadable));
+        Require(stops(headers));
+        std::memcpy(static_cast<void*>(&headers), &buffer, sizeof(buffer));
+
+        StringImpl*& reported = headers.headers[1].text.impl;
+        StringImpl* const readable = std::exchange(reported, static_cast<StringImpl*>(unreadable));
+        Require(stops(headers));
+        reported = readable;
+        const void* const characters = std::exchange(readable->data, unreadable);
+        Require(stops(headers));
+        readable->data = characters;
+        policy.Receive(headers, 1);
+        Require(client.messages == MessagesOf(headers) && client.messages.front() == "Unrecognized Content-Security-Policy directive 'unknown-directive'.\n");
+        Require(policy.ResponseHeaders().headers.Size() == 2);
+    }
+}
+
 void TestInvalidArguments() {
     UseSdk(Sdk800);
     const auto headers = MakeHeaders(Text("sandbox"));
@@ -560,6 +593,7 @@ int main() {
     TestSandbox();
     TestSources();
     TestReporting();
+    TestDamagedHeaders();
     TestInvalidArguments();
     std::puts("content security policy: all checks passed");
 }

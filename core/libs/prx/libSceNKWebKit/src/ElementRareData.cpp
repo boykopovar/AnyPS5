@@ -54,9 +54,12 @@
 
 #include "prx/libc/include/General.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
+#include "prx/libSceNKWebKit/src/WtfLettersLiteral.hpp"
 
 #include <algorithm>
 #include <new>
+#include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -74,6 +77,8 @@ struct RareDataStorage : ElementRareData {
     }
 
     std::vector<Ref<Attr>> attributeNodes{};
+    std::vector<Name> refusedAttributes{};
+    std::optional<bool> isSheetRefused{};
     Name className{Markup::NameForNode(NodeName::classAttr)};
     NamedNodeMap attributes;
     DOMTokenList classes{};
@@ -98,6 +103,18 @@ void DetachAttributeNode(const Element& element, Attr& node) {
         node.standaloneValue = attribute->value;
     }
     node.element = nullptr;
+}
+
+bool MentionsMarkup(const StringImpl* text) {
+    std::u16string units = UnitsOf(text);
+    std::ranges::transform(units, units.begin(), [](char16_t unit) { return WtfAbi::ToASCIILower(unit); });
+    return units.find(u"<script") != std::u16string::npos || units.find(u"<style") != std::u16string::npos;
+}
+
+bool MayUseNonce(const Element& element) {
+    if (element.hasDuplicateAttribute) return false;
+    if (!HasElementName(element, ElementName::HTML_script) && !HasElementName(element, ElementName::SVG_script)) return true;
+    return std::ranges::none_of(AttributesOf(element), [](const Attribute& attribute) { return MentionsMarkup(attribute.name->m_localName) || MentionsMarkup(attribute.value); });
 }
 
 }
@@ -125,6 +142,40 @@ Ref<Attr> EnsureAttributeNode(Element& element, const Attribute& attribute) {
     nodes.push_back(CreateAttributeNode(element, Name(attribute.name)));
     element.nodeFlags |= NodeFlagHasSyntheticAttrChildNodes;
     return nodes.back();
+}
+
+const StringImpl* NonceOf(const Element& element) {
+    const RareDataStorage* storage = StorageOf(element);
+    return storage && storage->nonce.string.impl && MayUseNonce(element) ? storage->nonce.string.impl : nullptr;
+}
+
+void SetNonce(Element& element, StringImpl& nonce) {
+    if (!nonce.length && !StorageOf(element)) return;
+    nonce.refCount += 2;
+    EnsureStorage(element).nonce = {String(&nonce)};
+}
+
+void RefuseAttribute(Element& element, const Attribute& attribute) {
+    EnsureStorage(element).refusedAttributes.emplace_back(attribute.name);
+}
+
+bool IsAttributeRefused(const Element& element, const Attribute& attribute) {
+    const RareDataStorage* storage = StorageOf(element);
+    return storage && std::ranges::any_of(storage->refusedAttributes, [&](const Name& name) { return Markup::NamesMatch(*name.Get(), *attribute.name); });
+}
+
+void RefuseSheet(Element& element) {
+    std::optional<bool>& isRefused = EnsureStorage(element).isSheetRefused;
+    isRefused = isRefused.value_or(true);
+}
+
+void AcceptSheet(Element& element) {
+    EnsureStorage(element).isSheetRefused = false;
+}
+
+bool IsSheetRefused(const Element& element) {
+    const RareDataStorage* storage = StorageOf(element);
+    return storage && storage->isSheetRefused.value_or(false);
 }
 
 void RequireDestructibleRareData(const Element& element) {
