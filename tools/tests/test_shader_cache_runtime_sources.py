@@ -41,6 +41,7 @@ class Fixture:
         slot = root / 'core/libs/prx/libc/include/HostThreadSlot.hpp'
         slot.write_text('struct FixtureThreadSlot {};\n', encoding='utf-8')
         (header.parent / 'HostThread.hpp').write_text('struct FixtureHostThread {};\n', encoding='utf-8')
+        (header.parent / 'PrimedSharedMutex.hpp').write_text('struct FixturePrimedSharedMutex {};\n', encoding='utf-8')
         shared = root / 'core/libs/prx/libc/include/general/AtomicSharedPtr.hpp'
         shared.parent.mkdir(parents=True)
         shared.write_text('struct FixtureAtomicSharedPtr {};\n', encoding='utf-8')

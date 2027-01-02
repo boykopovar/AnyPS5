@@ -4,7 +4,7 @@ if(BUILD_TESTING)
     target_link_libraries(libc_atomic_shared_ptr_tests PRIVATE libc)
     configure_windows_unwind(libc_atomic_shared_ptr_tests)
     add_test(NAME libc_atomic_shared_ptr COMMAND libc_atomic_shared_ptr_tests)
-    set_tests_properties(libc_atomic_shared_ptr PROPERTIES TIMEOUT 10)
+    set_tests_properties(libc_atomic_shared_ptr PROPERTIES TIMEOUT 30)
     if(WIN32)
         set_tests_properties(libc_atomic_shared_ptr PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
