@@ -123,7 +123,7 @@ Compare CompareMapped(std::uint64_t address, std::span<const std::byte> bytes);
 void SetCompareMappedHook(void (*hook)(std::uint64_t address, std::size_t bytes));
 void NoteCompareMapped(std::uint64_t address, std::size_t bytes);
 Compare CopyMapped(std::uint64_t address, std::span<std::byte> out);
-void WriteChangedCommitted(std::uint64_t address, std::span<const std::byte> current, std::span<const std::byte> original, bool keepGuest = false);
+void WriteChangedCommitted(std::uint64_t address, std::span<const std::byte> current, std::span<const std::byte> original);
 constexpr std::size_t LabelStoreWidth(std::uint64_t address, std::size_t bytes) noexcept {
     if (bytes == sizeof(std::uint64_t) && address % sizeof(std::uint64_t) == 0) return sizeof(std::uint64_t);
     if ((bytes == sizeof(std::uint32_t) || bytes == sizeof(std::uint64_t)) && address % sizeof(std::uint32_t) == 0) return sizeof(std::uint32_t);
@@ -351,6 +351,7 @@ Observation Observe(std::uint64_t address, std::size_t bytes);
 void SetObservationHookForTest(void (*hook)(int point));
 void SetObservationFailureForTest(bool fail);
 void SetWriteChangedIfHeldHookForTest(void (*hook)(std::uint64_t address, std::size_t bytes));
+void SetWriteChangedHookForTest(void (*hook)(std::uint64_t address, std::size_t bytes, bool stored));
 // The tracker's current generation (every collect and MarkWritten bumps it): a stamp taken after
 // a set of driver stores, for UnchangedSinceCollected to compare against later. Read under the
 // tracker mutex, so every collect that bumped before it has finished its walk and every later

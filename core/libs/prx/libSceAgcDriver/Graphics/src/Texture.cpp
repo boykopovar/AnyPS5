@@ -374,6 +374,7 @@ std::atomic<void (*)()> publishHookForTest{nullptr};
 std::atomic<void (*)()> flushSelectedHookForTest{nullptr};
 std::atomic<void (*)()> flushingHookForTest{nullptr};
 std::atomic<void (*)(std::uint64_t, std::size_t)> pendingHookForTest{nullptr};
+std::array<std::atomic<void (*)(std::uint64_t, std::size_t)>, 3> storeHooksForTest{};
 std::atomic<void (*)(std::uint64_t, std::size_t)> flushingRangeHookForTest{nullptr};
 std::atomic<void (*)(std::uint64_t, std::size_t)> flushingCheckHookForTest{nullptr};
 
@@ -2373,7 +2374,11 @@ StorageTexture::StorageTexture(const Context& context, TextureDetiler& detiler, 
         unwatchHash.assign(trackedLayers, {});
         pendingMiss.assign(trackedLayers, BaselineMiss::None);
         layerRecorded.assign(trackedLayers, 0);
+        layerCovers.assign(trackedLayers, 0);
+        layerBeneath.assign(trackedLayers, false);
+        layerWritePosition.assign(trackedLayers, 0);
         layerPending.assign(trackedLayers, false);
+        layerStored.assign(trackedLayers, false);
         if (trackedLayers == 1 && !blockUnits && descriptor.dccAddress == 0 && guestBytes != 0) blocksResolved.assign(static_cast<std::size_t>((descriptor.baseAddress + guestBytes - 1) / 65536 - descriptor.baseAddress / 65536 + 1), false);
         layerOriginal.assign(trackedLayers, true);
         layerUnmapped.assign(trackedLayers, false);
@@ -2795,6 +2800,17 @@ bool FillClearColor(VkFormat format, std::uint32_t elementBytes, std::span<const
 // so the comparison with guest memory must not flush them.
 struct RefreshingTag;
 using Refreshing = HostThreadSlot<const StorageTexture*, RefreshingTag>;
+struct StoredBehindTag;
+using StoredBehind = HostThreadSlot<const std::vector<const StorageTexture*>*, StoredBehindTag>;
+
+struct StoresBehind {
+    const std::vector<const StorageTexture*>* previous = StoredBehind::Get();
+    std::vector<const StorageTexture*> images;
+    StoresBehind() { StoredBehind::Set(&images); }
+    ~StoresBehind() { StoredBehind::Set(previous); }
+    StoresBehind(const StoresBehind&) = delete;
+    StoresBehind& operator=(const StoresBehind&) = delete;
+};
 
 void FlushHook(std::uint64_t address, std::size_t bytes) {
     StorageTexture::FlushPending(address, bytes);
@@ -3597,7 +3613,7 @@ bool StorageTexture::refresh(std::uint32_t firstLayer, std::uint32_t lastLayer, 
             if (!scoped) outside.clear();
         }
         for (auto unit = firstLayer; unit < lastLayer; ++unit) {
-            if (changed[unit] || !unitChangedOutsideWatch(unit)) continue;
+            if (changed[unit] || !((layerPending[unit] && layerBeneath[unit]) || unitChangedOutsideWatch(unit))) continue;
             changed[unit] = true;
             unchanged = false;
             cpuWrote = true;
@@ -4805,6 +4821,8 @@ void StorageTexture::upload(const std::vector<bool>* layers) {
     const auto cpuLayers = uploadedKeys == DccKeys::Uncompressed && layers != nullptr ? cpuUploadLayers(*layers) : std::vector<bool>{};
     const bool selectedCpu = !cpuLayers.empty();
     std::uint64_t uploadedBytes = guestBytes;
+    for (const auto& [begin, end] : unitRuns(selectedCpu ? *layers : std::vector<bool>(trackedLayers, true))) GuestMemory::FlushGpuWrites(descriptor.baseAddress + begin, static_cast<std::size_t>(end - begin));
+    now = GuestMemory::CollectWrites(descriptor.baseAddress, static_cast<std::size_t>(guestBytes));
     if (selectedCpu) {
         captureGuestBytes(layers);
         for (std::uint32_t unit = 0; unit < trackedLayers; ++unit) {
@@ -5101,6 +5119,10 @@ StorageTexture::PaddingSeeds StorageTexture::paddingSeeds(std::span<const Import
         merged.importReads.insert(merged.importReads.end(), seeds.importReads.begin(), seeds.importReads.end());
     }
     return merged;
+}
+
+bool StorageTexture::StoresThroughImport() const {
+    return HostImportFor(context, descriptor.baseAddress, static_cast<std::size_t>(guestBytes)) != nullptr || (descriptor.tileMode != TextureTileMode::kLinear && !importSegments().empty());
 }
 
 std::vector<StorageTexture::ImportSegment> StorageTexture::importSegments() const {
@@ -5930,13 +5952,14 @@ void StorageTexture::refreshGeneration() {
 
 std::uint64_t StorageTexture::GenerationFor(std::uint64_t address, std::uint64_t bytes) const {
     const bool discarding = storesMayDiscard.load(std::memory_order_acquire);
-    if (layerBehind.empty() && !discarding && generation != 0) return generation;
+    if (layerBehind.empty() && !discarding && !layerBeneath.Any() && generation != 0) return generation;
     std::optional<std::uint64_t> oldest;
     for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) {
         const auto begin = layerBegin(layer);
         if (address >= begin + layerBytes(layer) || begin >= address + bytes) continue;
         if (!layerBehind.empty() && layerBehind[layer]) return 0;
         if (discarding && discardingUnits[layer]) return 0;
+        if (layerPending[layer] && layerBeneath[layer]) return 0;
         oldest = std::min(oldest.value_or(layerGeneration[layer]), layerGeneration[layer]);
     }
     return oldest.value_or(generation);
@@ -6200,7 +6223,11 @@ void StorageTexture::markLayersPending(std::uint32_t first, std::uint32_t count,
     CaptureTrace::Log("image-write image=%llx first=%u count=%u generation=%llu", static_cast<unsigned long long>(descriptor.baseAddress), first, count, static_cast<unsigned long long>(generation));
     ++writes;
     const auto recorded = NextRecordOrder();
-    if (first < layerRecorded.size()) std::fill_n(layerRecorded.begin() + first, std::min<std::size_t>(count, layerRecorded.size() - first), recorded);
+    if (first < layerRecorded.size()) {
+        const auto units = std::min<std::size_t>(count, layerRecorded.size() - first);
+        for (std::size_t unit = 0; unit < units; ++unit) std::atomic_ref(layerRecorded[first + unit]).store(recorded, std::memory_order_relaxed);
+        std::fill_n(layerStored.begin() + first, units, false);
+    }
     static const bool eager = std::getenv("APS5_EAGER_WRITEBACK") != nullptr || std::getenv("APS5_NO_TEXTURE_CACHE") != nullptr;
     if (countForFlip) {
         const auto flip = flipSerial.load(std::memory_order_relaxed);
@@ -6264,6 +6291,7 @@ void StorageTexture::markLayersPending(std::uint32_t first, std::uint32_t count,
                 for (auto at = layerBegin(layer) & ~std::uint64_t{65535}; at < end; at += 65536) completionKept[static_cast<std::size_t>(at / 65536 - descriptor.baseAddress / 65536)] = 0;
             }
         }
+        for (std::uint32_t layer = first; layer < first + count; ++layer) layerBeneath[layer] = layerBeneath[layer] && layerPending[layer];
         layerPending.SetRange(first, count, true);
     }
     if (count != 0) GuestMemory::NoteGpuWrite(layerBegin(first), static_cast<std::size_t>(layerBegin(first + count - 1) + layerBytes(first + count - 1) - layerBegin(first)));
@@ -6300,6 +6328,7 @@ void StorageTexture::markLayersPending(std::uint32_t first, std::uint32_t count,
     auto& pending = Pending();
     std::lock_guard lock(pending.mutex);
     writePosition = position;
+    for (auto layer = first; layer < std::min(first + count, trackedLayers); ++layer) layerWritePosition[layer] = position;
     if (!drawingTarget) {
         pendingFromOthers = true;
         if (drawnListed) drawnWhole = true;
@@ -6834,6 +6863,7 @@ bool StorageTexture::flushPending(std::uint64_t address, std::size_t bytes, cons
     std::optional<bool> readByQueuedDraw;
     const auto held = [&](const StorageTexture* texture) {
         using AgcDriver::DriverDetail::DrawPipeline;
+        if (const auto* behind = StoredBehind::Get(); behind != nullptr && std::find(behind->begin(), behind->end(), texture) != behind->end()) return true;
         if (!readByQueuedDraw.has_value()) readByQueuedDraw = DrawPipeline::HeldReads(address, bytes);
         if (!*readByQueuedDraw) return false;
         std::vector<std::pair<std::uint64_t, std::uint64_t>> stored;
@@ -6973,9 +7003,7 @@ bool StorageTexture::flushPending(std::uint64_t address, std::size_t bytes, cons
         const auto last = end > top - block ? end : (end + block - 1) / block * block;
         return active.PendingLeaseSerial(first, static_cast<std::size_t>(last - first)) == 0;
     };
-    const auto hasBacking = [](const std::shared_ptr<StorageTexture>& texture) {
-        return HostImportFor(texture->context, texture->descriptor.baseAddress, static_cast<std::size_t>(texture->guestBytes)) != nullptr || (texture->descriptor.tileMode != TextureTileMode::kLinear && !texture->importSegments().empty());
-    };
+    const auto hasBacking = [](const std::shared_ptr<StorageTexture>& texture) { return texture->StoresThroughImport(); };
     const bool orderedSkip = GpuOrderedFlush() && orderedRecorder != nullptr && !Recorder::InCompletion() && !flush.empty() && std::all_of(flush.begin(), flush.end(), [orderedRecorder, &hasBacking](const std::shared_ptr<StorageTexture>& texture) { return texture->context.device == orderedRecorder->Device() && hasBacking(texture); }) && publishesNothing(*orderedRecorder);
     if (trace) {
         const char* why = orderedSkip ? "skipped" : !GpuOrderedFlush() ? "ordered flush off" : orderedRecorder == nullptr ? "no recorder" : Recorder::InCompletion() ? "in completion" : flush.empty() ? "nothing to flush" : !std::all_of(flush.begin(), flush.end(), [orderedRecorder](const std::shared_ptr<StorageTexture>& texture) { return texture->context.device == orderedRecorder->Device(); }) ? "other device" : !std::all_of(flush.begin(), flush.end(), hasBacking) ? "no host import" : scope != PublishScope::None && !LiveShadowedRanges(address, bytes, scope).empty() ? "live shadowed ranges" : "pending lease writer";
@@ -7051,9 +7079,32 @@ bool StorageTexture::flushPending(std::uint64_t address, std::size_t bytes, cons
     for (const auto& texture : flush) {
         if (texture->guardsReads()) trapped.push_back(texture.get());
     }
+    StoresBehind behind;
+    if (behind.previous != nullptr) behind.images = *behind.previous;
+    if (flush.size() > 1) {
+        std::lock_guard lock(pending.mutex);
+        for (auto it = std::next(flush.begin()); it != flush.end(); ++it) {
+            auto& texture = **it;
+            if (!texture.dirty && texture.anyLayerPending() && std::any_of(flush.begin(), it, [&](const auto& earlier) { return earlier->overlaps(texture.descriptor.baseAddress, static_cast<std::size_t>(texture.guestBytes)); })) {
+                texture.listPending();
+                behind.images.push_back(&texture);
+            }
+        }
+        BumpPendingSerial();
+    }
     const auto previousReason = std::exchange(flushReason, reason);
     for (const auto& texture : flush) {
         try {
+            std::erase(behind.images, texture.get());
+            {
+                std::lock_guard lock(pending.mutex);
+                if (std::exchange(texture->dirty, false)) {
+                    pending.textures.remove(texture.get());
+                    texture->holdsSlot = true;
+                    ++pending.heldSlots;
+                    BumpPendingSerial();
+                }
+            }
             // Only the pending layers the access overlaps are stored; the others stay pending (the
             // store re-registers the image for them).
             const bool whole = std::find(trapped.begin(), trapped.end(), texture.get()) != trapped.end();
@@ -7181,6 +7232,10 @@ void StorageTexture::SetFlushingHookForTest(void (*hook)()) {
 
 void StorageTexture::SetPendingHookForTest(void (*hook)(std::uint64_t address, std::size_t bytes)) {
     pendingHookForTest.store(hook, std::memory_order_release);
+}
+
+void StorageTexture::SetStoreHookForTest(StoreStep step, void (*hook)(std::uint64_t address, std::size_t bytes)) {
+    storeHooksForTest[static_cast<std::size_t>(step)].store(hook, std::memory_order_release);
 }
 
 void StorageTexture::SetFlushingRangeHookForTest(void (*hook)(std::uint64_t address, std::size_t bytes)) {
@@ -7426,6 +7481,18 @@ void StorageTexture::releaseUnheldOriginal() {
     if (original.capacity() == 0 || std::any_of(layerOriginal.begin(), layerOriginal.end(), [](bool held) { return held; })) return;
     std::vector<std::byte>().swap(original);
     comparedRanges = {};
+}
+
+void StorageTexture::forgetOriginal(std::uint32_t first, std::uint32_t count) {
+    if (uploadedKeys != DccKeys::Uncompressed) {
+        first = 0;
+        count = trackedLayers;
+    }
+    for (auto unit = first; unit < first + count; ++unit) {
+        layerOriginal[unit] = false;
+        cancelStoredSave(unit);
+    }
+    releaseUnheldOriginal();
 }
 
 void StorageTexture::awaitStoredSave(const std::vector<bool>* layers) {
@@ -7892,18 +7959,31 @@ std::uint64_t StorageTexture::EightBitWrites() {
     return eightBitWrites().load(std::memory_order_acquire);
 }
 
-std::shared_ptr<StorageTexture> StorageTexture::FindPending(std::uint64_t address, std::uint64_t bytes) {
+std::shared_ptr<StorageTexture> StorageTexture::FindPending(std::uint64_t address, std::uint64_t bytes, bool newest) {
     auto& pending = Pending();
     std::lock_guard lock(pending.mutex);
+    StorageTexture* exact = nullptr;
     StorageTexture* containing = nullptr;
+    const auto recorded = [](StorageTexture& texture) {
+        std::uint64_t latest = 0;
+        for (std::uint32_t unit = 0; unit < texture.layerRecorded.size(); ++unit) {
+            if (texture.layerPending[unit]) latest = std::max(latest, std::atomic_ref(texture.layerRecorded[unit]).load(std::memory_order_relaxed));
+        }
+        return latest;
+    };
     for (auto* texture : pending.textures) {
         if (texture->descriptor.baseAddress != address || texture->guestBytes < bytes) continue;
         if (!texture->pendingOverlapsRange(address, static_cast<std::size_t>(bytes))) continue;
-        if (texture->guestBytes == bytes) return texture->weak_from_this().lock();
+        if (texture->guestBytes == bytes) {
+            if (!newest) return texture->weak_from_this().lock();
+            if (exact == nullptr || recorded(*exact) <= recorded(*texture)) exact = texture;
+            continue;
+        }
         // Containment, not equality: a descriptor of a chain's first mips (its own guestBytes are
         // shorter) is served by the chain's image; CanCopyFrom then checks the geometry.
         if (containing == nullptr) containing = texture;
     }
+    if (exact != nullptr) return exact->weak_from_this().lock();
     return containing != nullptr ? containing->weak_from_this().lock() : nullptr;
 }
 
@@ -8322,7 +8402,7 @@ std::optional<StorageTexture::MirrorFallback> StorageTexture::mirrorPublishRefus
     if (drawnArea().rect) return MirrorFallback::DrawnRect;
     if (!GuestMemory::Watched(descriptor.baseAddress, static_cast<std::size_t>(guestBytes))) return MirrorFallback::Unwatched;
     for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) {
-        if (layerPending[layer] && layerGeneration[layer] == 0) return MirrorFallback::NoGeneration;
+        if (layerPending[layer] && (layerGeneration[layer] == 0 || layerBeneath[layer])) return MirrorFallback::NoGeneration;
     }
     return std::nullopt;
 }
@@ -9187,17 +9267,14 @@ bool StorageTexture::FillClear(std::span<const std::uint32_t, 4> pattern, std::u
     // walk, the write-back's own walk would stamp them above this generation and keep their
     // blocks, and the fill's pattern would be lost in them.
     const bool watched = GuestMemory::Watched(descriptor.baseAddress, static_cast<std::size_t>(guestBytes));
-    if (watched) {
-        layerOriginal.assign(trackedLayers, false);
-        cancelStoredSaves();
-        releaseUnheldOriginal();
-    }
+    const bool ofUnits = layer != WholeImage && trackedLayers > 1;
+    const auto first = !ofUnits ? 0u : blockUnits ? static_cast<std::uint32_t>((begin - descriptor.baseAddress) / trackedLayerBytes) : layer;
+    const auto count = !ofUnits ? trackedLayers : blockUnits ? static_cast<std::uint32_t>(bytes / trackedLayerBytes) : 1u;
+    if (watched) forgetOriginal(first, count);
     uploadedKeys = DccKeys::Uncompressed;
-    if (layer != WholeImage && trackedLayers > 1) {
+    if (ofUnits) {
         // The cleared layer's units alone: their stamps above lie below this generation, the other
         // units keep theirs (their pages are consumed by their own collects).
-        const auto first = blockUnits ? static_cast<std::uint32_t>((begin - descriptor.baseAddress) / trackedLayerBytes) : layer;
-        const auto count = blockUnits ? static_cast<std::uint32_t>(bytes / trackedLayerBytes) : 1u;
         if (!watched) {
             std::vector<bool> filled(trackedLayers, false);
             std::fill_n(filled.begin() + first, count, true);
@@ -9208,6 +9285,7 @@ bool StorageTexture::FillClear(std::span<const std::uint32_t, 4> pattern, std::u
         refreshGeneration();
         forgetBorrowed(first, count);
         markLayersPending(first, count);
+        noteWholeWrite(first, count);
         return true;
     }
     if (!watched) captureGuestBytes(nullptr);
@@ -9216,6 +9294,7 @@ bool StorageTexture::FillClear(std::span<const std::uint32_t, 4> pattern, std::u
     refreshGeneration();
     forgetBorrowed(0, trackedLayers);
     MarkDirty();
+    noteWholeWrite(0, trackedLayers);
     return true;
 }
 
@@ -9291,14 +9370,10 @@ bool StorageTexture::ClearMip(const std::array<std::byte, 16>& texel, std::uint3
     context.Function<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier")(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &toGeneral);
     recorder->EndGpuTiming(timing, bytes);
     const bool watched = GuestMemory::Watched(descriptor.baseAddress, static_cast<std::size_t>(guestBytes));
-    if (watched) {
-        layerOriginal.assign(trackedLayers, false);
-        cancelStoredSaves();
-        releaseUnheldOriginal();
-    }
+    const auto first = blockUnits ? static_cast<std::uint32_t>((begin - descriptor.baseAddress) / trackedLayerBytes) : 0u;
+    const auto count = blockUnits ? static_cast<std::uint32_t>((bytes + trackedLayerBytes - 1) / trackedLayerBytes) : trackedLayers;
+    if (watched) forgetOriginal(first, count);
     if (blockUnits) {
-        const auto first = static_cast<std::uint32_t>((begin - descriptor.baseAddress) / trackedLayerBytes);
-        const auto count = static_cast<std::uint32_t>((bytes + trackedLayerBytes - 1) / trackedLayerBytes);
         if (!watched) {
             std::vector<bool> filled(trackedLayers, false);
             std::fill_n(filled.begin() + first, count, true);
@@ -9561,6 +9636,14 @@ void StorageTexture::MarkWholeWritten(std::optional<std::uint64_t> streamPositio
     refreshGeneration();
     forgetBorrowed(0, trackedLayers);
     MarkDirty(streamPosition);
+    noteWholeWrite(0, trackedLayers);
+}
+
+void StorageTexture::noteWholeWrite(std::uint32_t first, std::uint32_t count) {
+    for (auto layer = first; layer < first + count; ++layer) {
+        layerCovers[layer] = layerRecorded[layer];
+        layerBeneath[layer] = false;
+    }
 }
 
 void StorageTexture::MarkUnitsWritten(const std::vector<bool>& units, std::optional<std::uint64_t> streamPosition) {
@@ -9594,12 +9677,13 @@ void StorageTexture::MarkUnitsWritten(const std::vector<bool>& units, std::optio
         const auto count = static_cast<std::uint32_t>((end - begin + trackedLayerBytes - 1) / trackedLayerBytes);
         forgetBorrowed(first, count);
         markLayersPending(first, count, countForFlip, streamPosition);
+        noteWholeWrite(first, count);
         countForFlip = false;
     }
 }
 
 // See AdjacentGenerationEnabled above.
-std::vector<StorageTexture::Adjacent> StorageTexture::adjacentPendingUnchanged(std::uint64_t firstBlock, std::uint64_t lastBlock) const {
+std::vector<StorageTexture::Adjacent> StorageTexture::adjacentPendingUnchanged(std::uint64_t firstBlock, std::uint64_t lastBlock, std::span<const PendingRange> under) const {
     std::vector<Adjacent> adjacent;
     if (!AdjacentGenerationEnabled() || guestBytes == 0) return adjacent;
     constexpr std::uint64_t block = 65536;
@@ -9620,6 +9704,9 @@ std::vector<StorageTexture::Adjacent> StorageTexture::adjacentPendingUnchanged(s
         };
         for (auto* texture : pending.textures) consider(texture);
         for (auto* texture : pending.flushing) consider(texture);
+    }
+    for (const auto& [texture, layer, bytes, held, partly] : under) {
+        if (texture->layerPending[layer] && (adjacent.empty() || adjacent.back().texture != texture || adjacent.back().layer != layer)) adjacent.push_back({texture, layer, texture->layerGeneration[layer]});
     }
     // Only a layer whose memory has not changed since its generation can be advanced: the collect
     // stamps the CPU's writes so far, and a later one lands at a newer generation either way.
@@ -10346,6 +10433,60 @@ void StorageTexture::writeBackLayers(const std::vector<bool>& layers, std::pair<
     }));
 }
 
+std::vector<std::pair<std::uint64_t, std::uint64_t>> StorageTexture::newerPendingRanges(const std::vector<bool>& layers, std::vector<PendingRange>& under) {
+    std::vector<std::shared_ptr<StorageTexture>> others;
+    {
+        auto& pending = Pending();
+        std::lock_guard lock(pending.mutex);
+        for (auto* texture : pending.textures) {
+            if (texture == this || !texture->overlaps(descriptor.baseAddress, static_cast<std::size_t>(guestBytes))) continue;
+            if (auto alive = texture->weak_from_this().lock()) others.push_back(std::move(alive));
+        }
+    }
+    const auto unitOf = [](const StorageTexture& texture, std::uint64_t at) { return static_cast<std::uint32_t>(std::min<std::uint64_t>(texture.trackedLayers - 1, (at - texture.descriptor.baseAddress) / texture.trackedLayerBytes)); };
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> newer;
+    for (const auto& other : others) {
+        const auto area = other->drawnArea();
+        bool older = false;
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+        for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) {
+            if (!layers[layer]) continue;
+            const auto begin = std::max(layerBegin(layer), other->descriptor.baseAddress);
+            const auto end = std::min(layerBegin(layer) + layerBytes(layer), other->descriptor.baseAddress + other->guestBytes);
+            if (begin >= end) continue;
+            for (auto unit = static_cast<std::uint32_t>((begin - other->descriptor.baseAddress) / other->trackedLayerBytes); unit < other->trackedLayers && other->layerBegin(unit) < end; ++unit) {
+                if (!other->layerPending[unit]) continue;
+                const std::pair range{std::max(begin, other->layerBegin(unit)), std::min(end, other->layerBegin(unit) + other->layerBytes(unit))};
+                if (other->layerRecorded[unit] <= layerRecorded[layer]) {
+                    older = true;
+                    if (layerCovers[layer] <= other->layerRecorded[unit]) layerBeneath[layer] = true;
+                } else if (!area.rect && other->layerOriginal[unit] && other->layerCovers[unit] <= layerRecorded[layer]) under.push_back({other, unit, range, false, true});
+                else ranges.push_back(range);
+            }
+        }
+        if (ranges.empty()) continue;
+        if (area.rect) {
+            ranges = other->drawnSpans(area, ranges);
+        } else if (!older) {
+            const auto base = other->descriptor.baseAddress;
+            for (auto& range : ranges) range = {range.first - base, range.second - base};
+            for (const auto& range : ranges) {
+                for (const auto& [begin, end] : other->uncoveredBytes({&range, 1})) under.push_back({other, unitOf(*other, begin + base), {begin + base, end + base}, false});
+            }
+            ranges = other->coveredBytes(ranges);
+            for (auto& range : ranges) range = {range.first + base, range.second + base};
+        }
+        std::erase_if(ranges, [&](const auto& range) {
+            if (!AgcDriver::DriverDetail::DrawPipeline::HeldReads(range.first, static_cast<std::size_t>(range.second - range.first), other->writePosition, layerWritePosition[unitOf(*this, range.first)], true)) return false;
+            under.push_back({other, unitOf(*other, range.first), range, true});
+            return true;
+        });
+        newer.insert(newer.end(), ranges.begin(), ranges.end());
+    }
+    std::sort(newer.begin(), newer.end());
+    return newer;
+}
+
 void StorageTexture::storeLayers(const std::vector<bool>& layers, std::pair<std::uint64_t, std::uint64_t> accessBlocks) {
     const GuestMemory::ImageSaveScope saving;
     // Whatever the outcome, the registration follows the pending flags (a throw leaves the
@@ -10355,6 +10496,7 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers, std::pair<std:
         ~Reconcile() { texture.reconcilePending(); }
     } reconcile{*this};
     bool dropped = false;
+    guestWroteInStore = false;
     storeUnits(layers, accessBlocks, dropped);
     if (dropped) NoteResultWarning(ResultWarning::ImageResultsDropped);
 }
@@ -10577,7 +10719,7 @@ void StorageTexture::storeUnits(const std::vector<bool>& layers, std::pair<std::
     // its stamps cover.
     const auto firstBlock = stampBegin / block;
     const auto lastBlock = (stampEnd - 1) / block;
-    const auto adjacent = adjacentPendingUnchanged(firstBlock, lastBlock);
+    auto adjacent = adjacentPendingUnchanged(firstBlock, lastBlock);
     // After the store: the stored layers are in sync at a fresh generation unless blocks were kept
     // for the CPU (then the layer is stale there, keeps its old generation and re-uploads at its
     // next use); their results are no longer pending either way. The collect covers the stored
@@ -10598,6 +10740,14 @@ void StorageTexture::storeUnits(const std::vector<bool>& layers, std::pair<std::
             if (!ranges.empty()) MarkShadowed(*segment.import, ranges, generation);
         }
     };
+    const auto guestHolds = [&](std::uint64_t from, std::uint64_t to) {
+        const auto bytes = static_cast<std::size_t>(to - from);
+        return (!writeBackObserver && !GuestMemory::Watched(from, bytes)) || (original.size() == guestBytes && GuestMemory::EqualsCommittedUnsynced(from, std::span<const std::byte>(original).subspan(static_cast<std::size_t>(from - descriptor.baseAddress), bytes)));
+    };
+    const auto sharedWith = [&](const Adjacent& entry) {
+        const auto begin = entry.texture->layerBegin(entry.layer);
+        return std::pair{std::max(begin, descriptor.baseAddress), std::min(begin + entry.texture->layerBytes(entry.layer), descriptor.baseAddress + guestBytes)};
+    };
     const auto settle = [&](bool memoizedCollect) {
         if (leftPending) {
             const auto first = blockOf(std::max(firstStored, accessBlocks.first));
@@ -10612,17 +10762,28 @@ void StorageTexture::storeUnits(const std::vector<bool>& layers, std::pair<std::
         if (!advances && adjacent.empty() && shadowed.empty() && !storedBesideLeft) return;
         const auto now = memoizedCollect ? GuestMemory::CollectWrites(firstStored, static_cast<std::size_t>(lastStored - firstStored)) : GuestMemory::CollectWritesUncached(firstStored, static_cast<std::size_t>(lastStored - firstStored));
         if (storedBesideLeft) {
-            std::lock_guard lock(Pending().mutex);
-            if (completionKept.empty()) completionKept.assign(blocksResolved.size(), 0);
+            std::vector<std::size_t> storedWhole;
             for (const auto& [from, to] : keep) {
                 for (auto at = from / block * block; at < to; at += block) {
-                    if (from <= std::max(at, firstStored) && std::min(at + block, lastStored) <= to) completionKept[blockOf(at)] = now;
+                    const auto begin = std::max(at, firstStored);
+                    const auto end = std::min(at + block, lastStored);
+                    if (from <= begin && end <= to && (memoizedCollect || guestHolds(begin, end))) storedWhole.push_back(blockOf(at));
                 }
             }
+            std::lock_guard lock(Pending().mutex);
+            if (completionKept.empty()) completionKept.assign(blocksResolved.size(), 0);
+            for (const auto index : storedWhole) completionKept[index] = now;
         }
         for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) {
             if (layers[layer] && !skippedLayer[layer]) {
-                layerGeneration[layer] = collectedLayerGeneration(layer, now, !memoizedCollect);
+                const auto collected = collectedLayerGeneration(layer, now, !memoizedCollect);
+                if (!memoizedCollect && !guestHolds(layerBegin(layer), layerBegin(layer) + layerBytes(layer))) {
+                    layerOriginal[layer] = false;
+                    guestWroteInStore = true;
+                    continue;
+                }
+                layerGeneration[layer] = collected;
+                layerStored[layer] = true;
                 forgetUnwatchHash(layer, 1);
                 if (memoizedCollect && baselineHeld()) {
                     baselineDue[layer] = true;
@@ -10632,6 +10793,10 @@ void StorageTexture::storeUnits(const std::vector<bool>& layers, std::pair<std::
             }
         }
         refreshGeneration();
+        std::erase_if(adjacent, [&](const Adjacent& entry) {
+            const auto [begin, end] = sharedWith(entry);
+            return begin < end && !guestHolds(begin, end);
+        });
         advanceAdjacent(adjacent, now, firstBlock, lastBlock);
         if (!shadowed.empty()) markShadowed(now);
     };
@@ -10896,8 +11061,40 @@ void StorageTexture::storeUnits(const std::vector<bool>& layers, std::pair<std::
     // stale unit (dropped, or kept for the CPU) still differs from them, so `original` vouches for
     // the content again only where it did before, or once every unit is stored.
     Require(!unsavedOutsideWatch, unsavedCause);
+    std::vector<PendingRange> under;
+    auto newer = newerPendingRanges(layers, under);
+    const auto* recorder = Recorder::Active();
+    std::vector<bool> merged(trackedLayers, false);
+    for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) {
+        if (!layers[layer]) continue;
+        const auto bytes = static_cast<std::size_t>(layerBytes(layer));
+        const bool written = recorder != nullptr && recorder->PendingWriteOverlaps(layerBegin(layer), bytes);
+        merged[layer] = !drawn.rect && layerOriginal[layer] && (layerBeneath[layer] || (written && layerCovers[layer] < layerRecorded[layer]));
+        if (merged[layer] || !(written || AnyPendingInside(layerBegin(layer), bytes, this))) continue;
+        layerOriginal[layer] = false;
+        if (drawn.rect) skippedLayer[layer] = true;
+    }
+    if (const auto hook = storeHooksForTest[static_cast<std::size_t>(StoreStep::Prepared)].load(std::memory_order_acquire)) hook(descriptor.baseAddress, static_cast<std::size_t>(guestBytes));
+    StoresBehind behind;
+    for (const auto& range : under) {
+        if (!range.held) behind.images.push_back(range.image.get());
+    }
+    std::vector<std::byte> beneath;
+    for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) {
+        if (!merged[layer]) continue;
+        beneath.resize(original.size());
+        GuestMemory::ReadCommitted(layerBegin(layer), std::span(beneath).subspan(static_cast<std::size_t>(layerBegin(layer) - descriptor.baseAddress), static_cast<std::size_t>(layerBytes(layer))));
+        skippedLayer[layer] = true;
+    }
+    const auto loadMergedAgain = [&] {
+        for (std::uint32_t layer = 0; layer < trackedLayers && !leftPending; ++layer) {
+            if (merged[layer]) layerGeneration[layer] = 0;
+        }
+        refreshGeneration();
+    };
     std::vector<bool> unsaved = layerOriginal;
     unsaved.flip();
+    std::transform(unsaved.begin(), unsaved.end(), merged.begin(), unsaved.begin(), std::greater<>{});
     for (const auto& [begin, end] : unitRuns(unsaved)) {
         if (drawn.rect) {
             GuestMemory::ReadCommitted(descriptor.baseAddress + begin, std::span(original).subspan(static_cast<std::size_t>(begin), static_cast<std::size_t>(end - begin)));
@@ -10909,22 +11106,62 @@ void StorageTexture::storeUnits(const std::vector<bool>& layers, std::pair<std::
             if (first < last) GuestMemory::ReadCommitted(first, std::span(original).subspan(static_cast<std::size_t>(first - descriptor.baseAddress), static_cast<std::size_t>(last - first)));
         }
     }
-    if (besideCpuWrites) {
+    GuestRanges late;
+    GuestRanges leftToGuest;
+    const auto reportGuest = [&](const GuestRanges& ranges) {
+        for (const auto& [from, to] : writeBackObserver ? ranges : GuestRanges{}) {
+            std::vector<std::byte> seen(static_cast<std::size_t>(to - from));
+            GuestMemory::CollectWatchedParts(from, seen.size());
+            GuestMemory::ReadCommittedCheckedUnsynced(from, seen);
+            writeBackObserver->Store(from, seen);
+        }
+    };
+    if (byPage) {
+        constexpr std::uint64_t page = GuestMemory::DigestPageBytes;
+        const auto from = besideCpuWrites ? firstStored : (firstStored + page - 1) / page * page;
+        const auto to = besideCpuWrites ? lastStored : std::max(from, lastStored / page * page);
         GuestRanges written;
-        GuestMemory::CollectWrittenBlocks(firstStored, static_cast<std::size_t>(lastStored - firstStored), walked, written);
-        const auto late = storedPages(written, walked);
-        keep = outsideOf(keep, late);
-        spans = outsideOf(spans, late);
+        GuestMemory::CollectWrittenBlocks(from, static_cast<std::size_t>(to - from), walked, written);
+        late = storedPages(written, walked);
+        leftToGuest = outsideOf(stores, outsideOf(stores, late));
+        dropped = dropped || !leftToGuest.empty();
+    }
+    const auto leave = [&](const GuestRanges& left) {
+        keep = outsideOf(keep, left);
+        spans = outsideOf(spans, left);
         for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) {
             const auto begin = layerBegin(layer);
             const auto end = begin + layerBytes(layer);
-            if (std::any_of(late.begin(), late.end(), [&](const auto& range) { return range.first < end && range.second > begin; })) skippedLayer[layer] = true;
+            if (std::any_of(left.begin(), left.end(), [&](const auto& range) { return range.first < end && range.second > begin; })) skippedLayer[layer] = true;
         }
-        if (stores.empty()) {
-            forgetStored();
-            settle(true);
-            return;
+    };
+    leave(late);
+    adjacent = adjacentPendingUnchanged(firstBlock, lastBlock, under);
+    std::erase_if(adjacent, [&](const Adjacent& entry) {
+        const auto shared = sharedWith(entry);
+        if (shared.first >= shared.second) return false;
+        if (!outsideOf({shared}, keep).empty()) return true;
+        if (std::any_of(under.begin(), under.end(), [&](const PendingRange& range) { return range.partly && range.image == entry.texture && range.layer == entry.layer; })) return false;
+        entry.texture->layerOriginal[entry.layer] = false;
+        entry.texture->cancelStoredSave(entry.layer);
+        return false;
+    });
+    for (const auto& range : under) {
+        if (range.partly) {
+            range.image->layerBeneath[range.layer] = true;
+            continue;
         }
+        const bool advances = std::any_of(adjacent.begin(), adjacent.end(), [&](const Adjacent& entry) { return entry.texture == range.image && entry.layer == range.layer; });
+        if (!advances && !(range.held && range.image->layerPending[range.layer])) newer.push_back(range.bytes);
+    }
+    std::sort(newer.begin(), newer.end());
+    leave(newer);
+    if (stores.empty()) {
+        reportGuest(leftToGuest);
+        forgetStored();
+        loadMergedAgain();
+        settle(true);
+        return;
     }
     DeviceBuffer linear(context, static_cast<std::size_t>(sliceLinearBytes * arrayLayers), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
     DeviceBuffer tiled(context, original.size(), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
@@ -10986,6 +11223,7 @@ void StorageTexture::storeUnits(const std::vector<bool>& layers, std::pair<std::
     APS5_LOG_CHARS_OUT_DEBUG("StorageTexture writeback submit");
     batch.SubmitAndWait();
     APS5_LOG_CHARS_OUT_DEBUG("StorageTexture writeback done");
+    if (const auto hook = storeHooksForTest[static_cast<std::size_t>(StoreStep::RoundTrip)].load(std::memory_order_acquire)) hook(descriptor.baseAddress, static_cast<std::size_t>(guestBytes));
     std::uint64_t storedBytes = 0;
     for (const auto& [from, to] : stores) storedBytes += to - from;
     countStorageWriteBack(drawn.rect ? storedBytes : guestBytes, false, drawn.drawn);
@@ -11003,13 +11241,27 @@ void StorageTexture::storeUnits(const std::vector<bool>& layers, std::pair<std::
     // Store only the kept ranges' blocks that changed, so concurrent CPU writes to untouched texels
     // survive; `original` follows for the stored layers (the others' guest bytes are unchanged).
     const auto current = host.Bytes();
+    for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) {
+        if (!merged[layer]) continue;
+        for (const auto& [from, to] : keep) {
+            const auto begin = std::max(from, layerBegin(layer)) - descriptor.baseAddress;
+            const auto end = std::min(to, layerBegin(layer) + layerBytes(layer)) - descriptor.baseAddress;
+            for (auto at = begin; at < end; at += elementBytes) {
+                const auto bytes = static_cast<std::size_t>(std::min<std::uint64_t>(elementBytes, end - at));
+                if (std::memcmp(current.data() + at, original.data() + at, bytes) == 0) std::memcpy(current.data() + at, beneath.data() + at, bytes);
+                std::memcpy(original.data() + at, beneath.data() + at, bytes);
+            }
+        }
+    }
     for (const auto& [from, to] : discardedRanges.empty() ? stores : withoutDiscarded(stores)) {
         const auto offset = static_cast<std::size_t>(from - descriptor.baseAddress);
         const auto length = static_cast<std::size_t>(to - from);
-        GuestMemory::WriteChangedCommitted(from, current.subspan(offset, length), std::span<const std::byte>(original).subspan(offset, length), besideCpuWrites);
-        if (writeBackObserver) writeBackObserver->Store(from, current.subspan(offset, length));
-        std::memcpy(original.data() + offset, current.data() + offset, length);
+        GuestMemory::WriteChangedCommitted(from, current.subspan(offset, length), std::span<const std::byte>(original).subspan(offset, length));
+        reportGuest({{from, to}});
+        for (const auto& [begin, end] : GuestMemory::CommittedRanges(from, length, true)) std::memcpy(original.data() + (begin - descriptor.baseAddress), current.data() + (begin - descriptor.baseAddress), static_cast<std::size_t>(end - begin));
     }
+    reportGuest(leftToGuest);
+    loadMergedAgain();
     // The texels now hold the whole image, so later reads must see them rather than a fast clear
     // (the keys may be host-imported although the texels were not: then a recorded fill, else a CPU store).
     traceKeyStore("cpu write-back", descriptor, guestBytes);
@@ -11019,23 +11271,16 @@ void StorageTexture::storeUnits(const std::vector<bool>& layers, std::pair<std::
     // generation, unless blocks were kept for the CPU: then the image is stale there.
     for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) {
         if (!layers[layer]) continue;
-        layerOriginal[layer] = !skippedLayer[layer];
+        layerOriginal[layer] = !skippedLayer[layer] || (merged[layer] && leftPending);
         cancelStoredSave(layer);
     }
     // As in the GPU-direct path, but the store's memcpy dirtied this surface's pages in the write
     // watch: a memoized collect would leave them for the next walk to stamp newer than this value
     // (the shared edge block included, undoing the advance), so the walk is made here and
     // consumes them.
-    const auto generationBefore = layerGeneration;
+    if (const auto hook = storeHooksForTest[static_cast<std::size_t>(StoreStep::Stored)].load(std::memory_order_acquire)) hook(descriptor.baseAddress, static_cast<std::size_t>(guestBytes));
+    if (writeBackObserver) GuestMemory::CollectWatchedParts(firstStored, static_cast<std::size_t>(lastStored - firstStored));
     settle(false);
-    for (std::uint32_t layer = 0; besideCpuWrites && layer < trackedLayers; ++layer) {
-        if (!layers[layer] || skippedLayer[layer]) continue;
-        const auto stored = std::span<const std::byte>(original).subspan(static_cast<std::size_t>(layerBegin(layer) - descriptor.baseAddress), static_cast<std::size_t>(layerBytes(layer)));
-        if (GuestMemory::EqualsCommittedUnsynced(layerBegin(layer), stored)) continue;
-        layerOriginal[layer] = false;
-        layerGeneration[layer] = generationBefore[layer];
-    }
-    if (besideCpuWrites) refreshGeneration();
     if (profile) Profile().storageStore += timer.lap();
 }
 

@@ -1465,7 +1465,7 @@ PendingLookup pendingLookupSource(const Context& context, const GuestTextureReso
     PendingLookup lookup;
     lookup.depthCopy = depthCompare && guestBytes >= DepthCopyMinBytes() && Texture::DepthCopyFormat(ResolveTextureFormat(resource.format)) != VK_FORMAT_UNDEFINED && resource.dimension != TextureDimension::k3D;
     lookup.srgbExpand = !depthCompare && SrgbExpandsToRgba8(context, resource.format);
-    lookup.source = StorageTexture::FindPending(resource.baseAddress, guestBytes);
+    lookup.source = StorageTexture::FindPending(resource.baseAddress, guestBytes, true);
     if (layerRows) lookup.source.reset();
     auto& source = lookup.source;
     const auto sampledFormat = resource.dimension == TextureDimension::k3D ? SampledTextureFormat(context, resource.format) : VK_FORMAT_UNDEFINED;
@@ -5721,7 +5721,7 @@ bool ShaderResources::fastRevalidateEach() {
         // A view made under fast-clear keys stays one only while its image still has results pending
         // over the surface (the lookup prefers them to the clear); once they are flushed the clear
         // the image cannot see wins and the lookup makes a snapshot (cachedTexture's hit rule).
-        if (surface.source != nullptr && surface.keys != DccKeys::Uncompressed && StorageTexture::FindPending(address, surface.bytes).get() != surface.source) return false;
+        if (surface.source != nullptr && surface.keys != DccKeys::Uncompressed && StorageTexture::FindPending(address, surface.bytes, true).get() != surface.source) return false;
     }
     for (std::size_t i = 0; i < storageTextures.size(); ++i) {
         if (storageTextures[i] != nullptr && (i >= storageKeys.size() || (storageKeys[i].dccAddress != 0 && storageKeys[i].dccAddress != storageTextures[i]->Descriptor().dccAddress) || !StorageImageServesKeys(*storageTextures[i], storageKeys[i]))) return false;
@@ -8503,7 +8503,7 @@ std::shared_ptr<Texture> ShaderResources::fastTexture(ImageRecord& record) {
         if (record.resource.dccAddress != 0 && IsDccClear(record.source->FilledKeys())) return nullptr;
         // Under fast-clear keys the view holds only while its image's results are still pending over
         // the surface; flushed, the clear the image cannot see makes the lookup take a snapshot.
-        if (keys != DccKeys::Uncompressed && StorageTexture::FindPending(address, record.guestBytes) != record.source) return nullptr;
+        if (keys != DccKeys::Uncompressed && StorageTexture::FindPending(address, record.guestBytes, true) != record.source) return nullptr;
     } else if ((keys == DccKeys::Uncompressed || keys == DccKeys::ClearSingle) && !GuestMemory::UnchangedSince(address, bytes, record.entryGeneration)) {
         return nullptr;
     }

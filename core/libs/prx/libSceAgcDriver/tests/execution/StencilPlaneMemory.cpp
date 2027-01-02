@@ -1,12 +1,14 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #include "DepthFastClearHarness.hpp"
+#include "StoreGap.hpp"
 #include "VulkanTestDevice.hpp"
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -26,11 +28,14 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <functional>
 #include <iostream>
 #include <mutex>
 #include <semaphore>
 #include <span>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 
@@ -83,11 +88,11 @@ VkStencilOpState Stencil(VkCompareOp compare, VkStencilOp pass, std::uint32_t re
     return {VK_STENCIL_OP_KEEP, pass, VK_STENCIL_OP_KEEP, compare, 0xffu, 0xffu, reference};
 }
 
-bool SampleStencil(AgcDriver::VulkanDevice& device, std::uint64_t stencilBase, std::uint64_t htile = 0) {
+bool SampleStencil(AgcDriver::VulkanDevice& device, std::uint64_t stencilBase, VkExtent2D extent = PlaneExtent, std::uint64_t htile = 0) {
     AgcDriver::Graphics::GuestTextureResource resource{};
     resource.baseAddress = stencilBase;
-    resource.width = PlaneWidth;
-    resource.height = PlaneHeight;
+    resource.width = extent.width;
+    resource.height = extent.height;
     resource.format = 5u;
     resource.dimension = AgcDriver::Graphics::TextureDimension::k2D;
     resource.tileMode = AgcDriver::Graphics::TextureTileMode::kZ64KBX;
@@ -125,7 +130,7 @@ void CheckConsumedStencilClear(AgcDriver::VulkanDevice& device, const DepthFastC
     AgcDriver::GuestMemory::BumpCollectEpoch();
     if (words == HtileWords::NotedFill) AgcDriver::Graphics::NoteDepthMetadataFill(surface.htile, htileBytes, 0u);
     if (sampled) {
-        Require(SampleStencil(device, stencilBase, words == HtileWords::NamedByTexture ? surface.htile : 0u), "the stencil clear could not be sampled");
+        Require(SampleStencil(device, stencilBase, PlaneExtent, words == HtileWords::NamedByTexture ? surface.htile : 0u), "the stencil clear could not be sampled");
     } else {
         Require(!AgcDriver::Graphics::FlushDepthPlanes(surface.depth, DepthBytes).empty(), "the depth-only flush did not consume the pending clear");
     }
@@ -772,12 +777,441 @@ void CheckReusedStencilPlane(AgcDriver::VulkanDevice& device, const DepthFastCle
     Require(Holding(stencil, 0x18u) == StencilBytes, "the stencil drawn after the guest wrote records did not reach guest memory over them");
 }
 
+std::uint8_t* guestWrittenStencil = nullptr;
+
+void GuestWritesStencilDuringStore(std::uint64_t address, std::size_t) {
+    if (guestWrittenStencil == nullptr || address != reinterpret_cast<std::uintptr_t>(guestWrittenStencil)) return;
+    std::fill(guestWrittenStencil, guestWrittenStencil + StencilBytes, std::uint8_t{0x05});
+    guestWrittenStencil = nullptr;
+}
+
+int CheckGuestWriteDuringStore(AgcDriver::VulkanDevice& device) {
+    auto* blocks = static_cast<std::byte*>(AllocateBlocks(DepthBytes + StencilBytes));
+    auto* stencil = reinterpret_cast<std::uint8_t*>(blocks + DepthBytes);
+    std::fill(reinterpret_cast<float*>(blocks), reinterpret_cast<float*>(blocks + DepthBytes), 1.0f);
+    Fill(stencil, 0u);
+    const auto stencilBase = reinterpret_cast<std::uintptr_t>(stencil);
+    if (!AgcDriver::GuestMemory::Watched(stencilBase, StencilBytes)) return VulkanTestSkipped;
+    const auto shaders = Compile(device);
+    const Surface surface{reinterpret_cast<std::uintptr_t>(blocks), stencilBase, 0, false, VK_FORMAT_D32_SFLOAT_S8_UINT, 0, 0, AgcDriver::Graphics::XorSwizzleMode(AgcDriver::Graphics::TextureTileMode::kZ64KBX)};
+    const auto draw = [&](const DrawOptions& options) { return Draw(device, shaders, surface, options, PlaneExtent, Colors); };
+    Require(draw({.depthTest = false, .stencilTest = true, .stencil = Stencil(VK_COMPARE_OP_ALWAYS, VK_STENCIL_OP_REPLACE, 0x18u)}) == PlaneTexels, "the draw writing stencil before a guest write during its store did not cover the plane");
+    guestWrittenStencil = stencil;
+    AgcDriver::Graphics::StorageTexture::SetStoreHookForTest(AgcDriver::Graphics::StorageTexture::StoreStep::RoundTrip, GuestWritesStencilDuringStore);
+    Require(!AgcDriver::Graphics::FlushDepthPlanes(stencilBase, StencilBytes).empty(), "a read of the drawn stencil plane stored nothing");
+    AgcDriver::Graphics::StorageTexture::SetStoreHookForTest(AgcDriver::Graphics::StorageTexture::StoreStep::RoundTrip, nullptr);
+    Require(guestWrittenStencil == nullptr, "the stencil store made no round trip through the CPU");
+    device.WaitIdle();
+    Require(Holding(stencil, 0x05u) == StencilBytes, "a stencil store replaced the guest's write made during it");
+    Require(draw({.depthTest = false, .stencilTest = true, .stencil = Stencil(VK_COMPARE_OP_EQUAL, VK_STENCIL_OP_KEEP, 0x05u)}) == PlaneTexels, "a draw after a stencil store does not see what the guest wrote during it");
+    std::puts("stencil plane guest write during store test passed");
+    return 0;
+}
+
+constexpr VkExtent2D LeftExtent{512, 256};
+constexpr std::size_t LeftTexels = static_cast<std::size_t>(LeftExtent.width) * LeftExtent.height;
+constexpr std::size_t LeftStencilBytes = 2u * Block;
+constexpr std::size_t LeftDepthBytes = 8u * Block;
+constexpr std::size_t LateGuestBytes = 256;
+constexpr std::uint8_t LateGuestStencil = 0x01;
+constexpr std::uint8_t ClearedStencil = 0x7f;
+constexpr std::uint8_t NewerStencil = 0x2b;
+constexpr std::uint32_t ExpandedHtile = 0xffffffffu;
+alignas(256) std::array<std::byte, LeftTexels * 4u> LeftColors{};
+std::function<void()> duringLeftStore;
+
+void RunDuringLeftStore(std::uint64_t, std::size_t) {
+    if (const auto run = std::exchange(duringLeftStore, nullptr)) run();
+}
+
+void RunBeforeLeftBytes(std::uint64_t address, std::size_t bytes, bool stored) {
+    if (!stored) RunDuringLeftStore(address, bytes);
+}
+
+void RunBehindLeftBytes(std::uint64_t address, std::size_t bytes, bool stored) {
+    if (stored) RunDuringLeftStore(address, bytes);
+}
+
+struct LeftPlane {
+    AgcDriver::VulkanDevice& device;
+    const DepthFastClearHarness::Shaders& shaders;
+    std::byte* blocks = static_cast<std::byte*>(AllocateBlocks(2u * LeftDepthBytes + LeftStencilBytes + 2u * Block));
+    std::uint8_t* stencil = reinterpret_cast<std::uint8_t*>(blocks + 2u * LeftDepthBytes);
+    std::uint32_t* htile = reinterpret_cast<std::uint32_t*>(blocks + 2u * LeftDepthBytes + LeftStencilBytes);
+    std::size_t htileBytes = AgcDriver::Graphics::HtileMetadataBytes(LeftExtent);
+    std::uintptr_t stencilBase = reinterpret_cast<std::uintptr_t>(stencil);
+    Surface surface{reinterpret_cast<std::uintptr_t>(blocks), stencilBase, reinterpret_cast<std::uintptr_t>(htile), true, VK_FORMAT_D32_SFLOAT_S8_UINT, 0, ClearedStencil, AgcDriver::Graphics::XorSwizzleMode(AgcDriver::Graphics::TextureTileMode::kZ64KBX)};
+
+    LeftPlane(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, bool partlyWatched) : device(device), shaders(shaders) {
+        Require(htileBytes <= Block, "the clear metadata of the plane left to the guest does not fit its allocation");
+        std::fill(reinterpret_cast<float*>(blocks), reinterpret_cast<float*>(blocks + 2u * LeftDepthBytes), 1.0f);
+        std::fill(htile, htile + 2u * Block / sizeof(*htile), ExpandedHtile);
+        GuestFills(0u, LeftStencilBytes);
+        if (partlyWatched) AgcDriver::GuestMemory::Unwatch(stencilBase + Block, Block);
+        Require(AgcDriver::GuestMemory::Watched(stencilBase, Block) && AgcDriver::GuestMemory::Watched(stencilBase, LeftStencilBytes) != partlyWatched, "the stencil plane is not write-watched as the test needs it");
+        WritesStencil();
+    }
+
+    void GuestFills(std::uint8_t value, std::size_t bytes) const {
+        std::fill(stencil, stencil + bytes, value);
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+    }
+
+    std::size_t Holds(std::uint8_t value) const { return static_cast<std::size_t>(std::count(stencil, stencil + LeftStencilBytes, value)); }
+
+    std::uint32_t Draws(const VkStencilOpState& state) const {
+        return Draw(device, shaders, surface, {.depthTest = false, .stencilTest = true, .stencil = state}, LeftExtent, LeftColors);
+    }
+
+    void WritesStencil(bool depthWrite = false) const {
+        const auto covered = Draw(device, shaders, surface, {.depthTest = depthWrite, .depthWrite = depthWrite, .depthCompare = VK_COMPARE_OP_ALWAYS, .stencilTest = true, .stencil = Stencil(VK_COMPARE_OP_ALWAYS, VK_STENCIL_OP_REPLACE, DrawnStencil)}, LeftExtent, LeftColors);
+        Require(covered == LeftTexels, "a draw writing stencil did not cover the plane");
+    }
+
+    std::uint32_t Shows(std::uint8_t value) const { return Draws(Stencil(VK_COMPARE_OP_EQUAL, VK_STENCIL_OP_KEEP, value)); }
+
+    void Flushes(std::uint64_t address, std::size_t bytes) const {
+        static_cast<void>(AgcDriver::Graphics::FlushDepthPlanes(address, bytes));
+        device.WaitIdle();
+    }
+
+    void FlushesStencil() const { Flushes(stencilBase, LeftStencilBytes); }
+
+    void FillsHtile(std::uint32_t pattern, std::size_t bytes) const {
+        std::fill(htile, htile + bytes / sizeof(*htile), pattern);
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        AgcDriver::Graphics::NoteDepthMetadataFill(surface.htile, bytes, pattern);
+    }
+
+    void Clears() const { FillsHtile(0u, htileBytes); }
+
+    void StoresBesideGuestWrite(const std::function<void()>& store, const std::function<void()>& then = {}) const {
+        duringLeftStore = [&] {
+            std::fill(stencil, stencil + LateGuestBytes, LateGuestStencil);
+            if (then) then();
+        };
+        AgcDriver::Graphics::StorageTexture::SetStoreHookForTest(AgcDriver::Graphics::StorageTexture::StoreStep::RoundTrip, RunDuringLeftStore);
+        store();
+        AgcDriver::Graphics::StorageTexture::SetStoreHookForTest(AgcDriver::Graphics::StorageTexture::StoreStep::RoundTrip, nullptr);
+        Require(!duringLeftStore, "the stencil store made no round trip through the CPU");
+        device.WaitIdle();
+        Require(Holds(LateGuestStencil) == LateGuestBytes && Holds(DrawnStencil) >= Block, "a stencil store did not keep the guest's write made during it beside its own results");
+    }
+
+    void StoresBesideGuestWrite() const {
+        StoresBesideGuestWrite([this] { FlushesStencil(); });
+    }
+
+    void ShowsGuestWriteInsideStore(void (*hook)(std::uint64_t, std::size_t, bool)) const {
+        duringLeftStore = [this] { std::fill(stencil, stencil + LateGuestBytes, LateGuestStencil); };
+        AgcDriver::GuestMemory::SetWriteChangedHookForTest(hook);
+        FlushesStencil();
+        AgcDriver::GuestMemory::SetWriteChangedHookForTest(nullptr);
+        Require(!duringLeftStore, "the stencil store stored no bytes from the CPU");
+        Require(Holds(LateGuestStencil) == LateGuestBytes && Holds(DrawnStencil) == LeftStencilBytes - LateGuestBytes, "a stencil store did not keep the guest's write made inside it beside its own results");
+        const auto shown = Shows(LateGuestStencil);
+        Require(shown == LateGuestBytes, "a draw sees " + std::to_string(shown) + " of the " + std::to_string(LateGuestBytes) + " bytes the guest wrote");
+    }
+
+    void StoresAround(const LeftPlane& gap, const std::function<void()>& work) const {
+        const auto begin = std::min(stencilBase, gap.stencilBase);
+        const auto bytes = std::max(stencilBase, gap.stencilBase) + LeftStencilBytes - begin;
+        duringLeftStore = [this] { std::fill(stencil, stencil + LateGuestBytes, LateGuestStencil); };
+        AgcDriver::Graphics::StorageTexture::SetStoreHookForTest(AgcDriver::Graphics::StorageTexture::StoreStep::RoundTrip, RunDuringLeftStore);
+        StoreGap::Around(gap.stencilBase, work, [&] { Flushes(begin, bytes); });
+        AgcDriver::Graphics::StorageTexture::SetStoreHookForTest(AgcDriver::Graphics::StorageTexture::StoreStep::RoundTrip, nullptr);
+        Require(!duringLeftStore, "the stencil store made no round trip through the CPU");
+    }
+
+    void KeepsGuestWriteBehindStore(const LeftPlane& gap, bool newerDraw) const {
+        const auto begin = std::min(stencilBase, gap.stencilBase);
+        const auto bytes = std::max(stencilBase, gap.stencilBase) + LeftStencilBytes - begin;
+        StoreGap::Around(gap.stencilBase, [&] {
+            Require(Holds(DrawnStencil) == LeftStencilBytes, "the plane was not stored before the other one");
+            if (newerDraw) Require(Draws(Stencil(VK_COMPARE_OP_ALWAYS, VK_STENCIL_OP_REPLACE, NewerStencil)) == LeftTexels, "the newer draw did not cover the plane");
+            GuestFills(LateGuestStencil, LeftStencilBytes);
+            AgcDriver::GuestMemory::CollectWritesUncached(stencilBase, LeftStencilBytes);
+        }, [&] { Flushes(begin, bytes); });
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        const auto shown = Shows(LateGuestStencil);
+        Require(shown == LeftTexels, "a draw sees " + std::to_string(shown) + " bytes of a guest write behind the store");
+        FlushesStencil();
+        Require(Holds(LateGuestStencil) == LeftStencilBytes, "a stencil store took a guest write behind the store before");
+    }
+
+    void KeepsNewerDraw(const LeftPlane& gap) const {
+        StoresAround(gap, [this] { Require(Draws(Stencil(VK_COMPARE_OP_ALWAYS, VK_STENCIL_OP_REPLACE, NewerStencil)) == LeftTexels, "the newer draw did not cover the plane"); });
+        FlushesStencil();
+        Require(Holds(NewerStencil) == LeftStencilBytes, "a stencil store took " + std::to_string(LeftStencilBytes - Holds(NewerStencil)) + " bytes of a newer draw");
+    }
+
+    void KeepsNewerClear(const LeftPlane& gap) const {
+        StoresAround(gap, [this] {
+            Clears();
+            Require(Shows(ClearedStencil) == LeftTexels, "a draw does not see the newer clear");
+        });
+        HoldsClear();
+    }
+
+    void KeepsDrawReadingPlane() const {
+        const auto vertices = std::as_bytes(std::span(DepthFastClearHarness::Triangles()));
+        auto* before = reinterpret_cast<std::byte*>(stencil) - vertices.size();
+        std::memcpy(before, vertices.data(), vertices.size());
+        const auto reader = Compile(device, before, 2u * static_cast<std::uint32_t>(DepthFastClearHarness::Triangles().size()));
+        StoresBesideGuestWrite([&] {
+            Require(Draw(device, reader, surface, {.depthTest = false, .stencilTest = true, .stencil = Stencil(VK_COMPARE_OP_ALWAYS, VK_STENCIL_OP_REPLACE, NewerStencil)}, LeftExtent, LeftColors) == LeftTexels, "a draw with a vertex buffer that reaches into the plane did not cover it");
+        });
+        FlushesStencil();
+        Require(Holds(NewerStencil) == LeftStencilBytes, "a store inside a draw took " + std::to_string(LeftStencilBytes - Holds(NewerStencil)) + " bytes of that draw");
+    }
+
+    void KeepsGuestWrite(std::uint8_t value) const {
+        FlushesStencil();
+        Require(Holds(value) == LateGuestBytes, "a flush replaced the guest's write");
+        Require(Shows(value) == LateGuestBytes, "a draw does not see the guest's write");
+    }
+
+    void IsRecordedAs(std::uint8_t value, std::size_t expected) const {
+        std::size_t recorded = 0;
+        std::size_t matching = 0;
+        static_cast<void>(AgcDriver::Graphics::ReadHostDepthPlanes([&](std::uint64_t address, std::span<const std::byte> bytes) {
+            if (address < stencilBase || address >= stencilBase + LeftStencilBytes) return;
+            recorded += bytes.size();
+            matching += static_cast<std::size_t>(std::count(bytes.begin(), bytes.end(), std::byte{value}));
+        }));
+        Require(recorded == expected && matching == expected, "a frame capture recorded " + std::to_string(recorded) + " stencil bytes, " + std::to_string(matching) + " of them as expected, instead of " + std::to_string(expected));
+    }
+
+    void ShowsGuestWriteThroughBothSlices() {
+        for (const std::uint32_t slice : {1u, 0u}) {
+            surface.slice = slice;
+            Require(Shows(LateGuestStencil) == LateGuestBytes, "a draw through slice " + std::to_string(slice) + " does not see the guest's write");
+        }
+    }
+
+    void KeepsGuestWriteOverClear(std::uint8_t value) const {
+        FlushesStencil();
+        Require(std::all_of(stencil, stencil + LateGuestBytes, [&](std::uint8_t byte) { return byte == value; }) && Holds(ClearedStencil) == 0u, "a clear replaced the guest's write");
+    }
+
+    void HoldsClear() const {
+        FlushesStencil();
+        Require(Holds(ClearedStencil) == LeftStencilBytes, "a stencil clear did not reach guest memory");
+        Require(Shows(ClearedStencil) == LeftTexels, "a draw does not see the stencil clear");
+    }
+};
+
+struct LeftCase {
+    const char* name;
+    void (*run)(LeftPlane&);
+    bool whollyWatched = false;
+};
+
+constexpr LeftCase LeftCases[]{
+    {"draw", [](LeftPlane& plane) {
+        plane.StoresBesideGuestWrite();
+        Require(plane.Shows(LateGuestStencil) == LateGuestBytes, "a draw does not see the guest's write");
+    }},
+    {"draw after a guest write before the stored bytes", [](LeftPlane& plane) { plane.ShowsGuestWriteInsideStore(RunBeforeLeftBytes); }},
+    {"draw after a guest write behind the stored bytes", [](LeftPlane& plane) { plane.ShowsGuestWriteInsideStore(RunBehindLeftBytes); }},
+    {"draw writing stencil", [](LeftPlane& plane) {
+        plane.StoresBesideGuestWrite();
+        plane.WritesStencil();
+        plane.FlushesStencil();
+        Require(plane.Holds(DrawnStencil) == LeftStencilBytes, "a draw writing stencil did not reach guest memory");
+    }},
+    {"draw through another surface", [](LeftPlane& plane) {
+        plane.StoresBesideGuestWrite();
+        plane.surface.depth += LeftDepthBytes;
+        Require(plane.Shows(LateGuestStencil) == LateGuestBytes, "a draw does not see the guest's write");
+    }},
+    {"draw through another slice", [](LeftPlane& plane) {
+        plane.StoresBesideGuestWrite();
+        plane.ShowsGuestWriteThroughBothSlices();
+    }},
+    {"store by a draw through another slice", [](LeftPlane& plane) {
+        plane.StoresBesideGuestWrite([&] {
+            plane.surface.slice = 1u;
+            static_cast<void>(plane.Shows(DrawnStencil));
+        });
+        plane.ShowsGuestWriteThroughBothSlices();
+    }},
+    {"guest clear", [](LeftPlane& plane) {
+        plane.StoresBesideGuestWrite();
+        plane.GuestFills(0u, LeftStencilBytes);
+        Require(plane.Shows(0u) == LeftTexels, "a draw does not see the guest's clear");
+    }},
+    {"guest clear after a retire", [](LeftPlane& plane) {
+        plane.StoresBesideGuestWrite([&] { AgcDriver::Graphics::RetireDepthSurfaces(plane.device.graphicsContext().device, plane.surface.depth, LeftDepthBytes); });
+        plane.GuestFills(0u, LeftStencilBytes);
+        Require(plane.Shows(0u) == LeftTexels, "a draw does not see the guest's clear");
+    }},
+    {"clear", [](LeftPlane& plane) {
+        plane.StoresBesideGuestWrite();
+        plane.Clears();
+        plane.HoldsClear();
+    }},
+    {"frame capture", [](LeftPlane& plane) {
+        plane.IsRecordedAs(DrawnStencil, LeftStencilBytes);
+        plane.StoresBesideGuestWrite();
+        plane.IsRecordedAs(DrawnStencil, 0u);
+        Require(plane.Shows(LateGuestStencil) == LateGuestBytes, "a draw behind a frame capture does not see the guest's write");
+    }},
+    {"frame capture of a clear", [](LeftPlane& plane) {
+        plane.StoresBesideGuestWrite();
+        plane.Clears();
+        plane.IsRecordedAs(ClearedStencil, LeftStencilBytes);
+        plane.HoldsClear();
+    }},
+    {"clear and draw", [](LeftPlane& plane) {
+        plane.StoresBesideGuestWrite();
+        plane.Clears();
+        Require(plane.Shows(ClearedStencil) == LeftTexels, "a draw does not see the stencil clear");
+        plane.HoldsClear();
+    }},
+    {"clear and draw through another surface", [](LeftPlane& plane) {
+        plane.StoresBesideGuestWrite();
+        plane.Clears();
+        plane.surface.depth += LeftDepthBytes;
+        plane.surface.htile += Block;
+        Require(plane.Shows(ClearedStencil) == LeftTexels, "a draw does not see the stencil clear");
+        plane.HoldsClear();
+    }},
+    {"clear and draw through another surface with the same HTILE", [](LeftPlane& plane) {
+        plane.StoresBesideGuestWrite();
+        plane.Clears();
+        plane.surface.depth += LeftDepthBytes;
+        Require(plane.Shows(ClearedStencil) == LeftTexels, "a draw does not see the stencil clear");
+        plane.HoldsClear();
+    }},
+    {"clear taken by a depth store", [](LeftPlane& plane) {
+        plane.WritesStencil(true);
+        plane.StoresBesideGuestWrite();
+        plane.Clears();
+        Require(AgcDriver::Graphics::DepthPlanesStaleOver(plane.surface.depth, LeftDepthBytes), "the depth plane has nothing to store");
+        plane.Flushes(plane.surface.depth, LeftDepthBytes);
+        Require(!AgcDriver::Graphics::DepthPlanesStaleOver(plane.surface.depth, LeftDepthBytes) && AgcDriver::Graphics::DepthPlanesStaleOver(plane.stencilBase, LeftStencilBytes), "the depth plane was not stored on its own");
+        plane.HoldsClear();
+    }},
+    {"clear and retire", [](LeftPlane& plane) {
+        plane.StoresBesideGuestWrite();
+        plane.Clears();
+        AgcDriver::Graphics::RetireDepthSurfaces(plane.device.graphicsContext().device, plane.surface.depth, LeftDepthBytes);
+        plane.device.WaitIdle();
+        Require(plane.Holds(ClearedStencil) == LeftStencilBytes, "a retire did not store the stencil clear");
+        Require(plane.Shows(ClearedStencil) == LeftTexels, "a draw does not see the stencil clear");
+    }},
+    {"newer draw before the store", [](LeftPlane& plane) { plane.KeepsNewerDraw(plane); }},
+    {"newer draw after the store", [](LeftPlane& plane) { plane.KeepsNewerDraw(LeftPlane(plane.device, plane.shaders, false)); }},
+    {"guest write after the store", [](LeftPlane& plane) { plane.KeepsGuestWriteBehindStore(LeftPlane(plane.device, plane.shaders, false), false); }},
+    {"guest write behind a newer draw after the store", [](LeftPlane& plane) { plane.KeepsGuestWriteBehindStore(LeftPlane(plane.device, plane.shaders, false), true); }},
+    {"newer clear before the store", [](LeftPlane& plane) { plane.KeepsNewerClear(plane); }, true},
+    {"newer clear after the store", [](LeftPlane& plane) { plane.KeepsNewerClear(LeftPlane(plane.device, plane.shaders, false)); }},
+    {"sampled before the store", [](LeftPlane& plane) {
+        plane.StoresAround(plane, [&] { Require(SampleStencil(plane.device, plane.stencilBase, LeftExtent), "the plane could not be sampled"); });
+        plane.KeepsGuestWrite(LateGuestStencil);
+    }},
+    {"store inside a draw writing stencil", [](LeftPlane& plane) { plane.KeepsDrawReadingPlane(); }},
+    {"clear during the store", [](LeftPlane& plane) {
+        plane.StoresBesideGuestWrite([&] { plane.FlushesStencil(); }, [&] { plane.Clears(); });
+        plane.HoldsClear();
+    }},
+    {"guest write before a clear", [](LeftPlane& plane) {
+        plane.StoresBesideGuestWrite();
+        plane.GuestFills(0u, LateGuestBytes);
+        plane.Clears();
+        plane.KeepsGuestWriteOverClear(0u);
+    }},
+    {"guest write after a clear", [](LeftPlane& plane) {
+        plane.StoresBesideGuestWrite();
+        plane.Clears();
+        plane.GuestFills(0u, LateGuestBytes);
+        plane.KeepsGuestWriteOverClear(0u);
+    }},
+    {"clear taken back", [](LeftPlane& plane) {
+        plane.StoresBesideGuestWrite();
+        plane.Clears();
+        plane.FillsHtile(ExpandedHtile, plane.htileBytes);
+        plane.KeepsGuestWrite(LateGuestStencil);
+    }},
+    {"clear of half the HTILE", [](LeftPlane& plane) {
+        plane.StoresBesideGuestWrite();
+        plane.FillsHtile(0u, plane.htileBytes / 2u);
+        plane.KeepsGuestWrite(LateGuestStencil);
+    }},
+    {"clear of depth only", [](LeftPlane& plane) {
+        plane.StoresBesideGuestWrite();
+        plane.FillsHtile(0x300u, plane.htileBytes);
+        plane.KeepsGuestWrite(LateGuestStencil);
+    }},
+    {"repeated draw", [](LeftPlane& plane) {
+        const auto context = plane.device.graphicsContext();
+        AgcDriver::Graphics::DepthTarget target{plane.surface.depth, plane.surface.stencil, LeftExtent, plane.surface.format, 1.0f, plane.surface.clearStencil, plane.surface.htile, plane.surface.htileStencil};
+        target.depthSwizzle = plane.surface.swizzle;
+        plane.FlushesStencil();
+        Require(AgcDriver::Graphics::RepeatDepthSurfaceView(context, target, false, true) != VK_NULL_HANDLE, "a draw cannot repeat a depth surface whose store left nothing to the guest");
+        plane.StoresBesideGuestWrite();
+        Require(AgcDriver::Graphics::RepeatDepthSurfaceView(context, target, false, true) == VK_NULL_HANDLE, "a draw repeats a depth surface that has not loaded the guest's write");
+        plane.KeepsGuestWrite(LateGuestStencil);
+    }},
+    {"expand", [](LeftPlane& plane) {
+        plane.StoresBesideGuestWrite();
+        AgcDriver::Graphics::DepthExpandPass pass{};
+        pass.source = AgcDriver::Graphics::DepthTarget{plane.surface.depth, plane.surface.stencil, LeftExtent, plane.surface.format, 1.0f, plane.surface.clearStencil, plane.surface.htile, plane.surface.htileStencil};
+        pass.source.depthSwizzle = plane.surface.swizzle;
+        pass.stencilDestination = plane.surface.depth + LeftDepthBytes;
+        {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            AgcDriver::Graphics::RunDepthExpandPass(plane.device.graphicsContext(), pass);
+        }
+        AgcDriver::Graphics::StorageTexture::FlushPending(pass.stencilDestination, LeftStencilBytes, nullptr, "test");
+        plane.device.WaitIdle();
+        const auto* expanded = reinterpret_cast<const std::uint8_t*>(pass.stencilDestination);
+        Require(static_cast<std::size_t>(std::count(expanded, expanded + LeftStencilBytes, LateGuestStencil)) == LateGuestBytes, "an expand does not see the guest's write");
+    }},
+    {"second store", [](LeftPlane& plane) {
+        plane.StoresBesideGuestWrite();
+        plane.Clears();
+        plane.HoldsClear();
+        plane.WritesStencil();
+        plane.FlushesStencil();
+        Require(plane.Holds(DrawnStencil) == LeftStencilBytes, "a draw after a published clear did not reach guest memory");
+    }},
+};
+
+int CheckGuestWriteLeftByStore(AgcDriver::VulkanDevice& device, bool partlyWatched) {
+    if (!AgcDriver::GuestMemory::WriteWatched()) return VulkanTestSkipped;
+    const auto shaders = Compile(device);
+    int failed = 0;
+    for (const auto& [name, run, whollyWatched] : LeftCases) {
+        if (partlyWatched && whollyWatched) continue;
+        try {
+            LeftPlane plane(device, shaders, partlyWatched);
+            run(plane);
+            std::printf("%s: passed\n", name);
+        } catch (const std::exception& error) {
+            std::printf("%s: %s\n", name, error.what());
+            ++failed;
+        }
+        AgcDriver::Graphics::StorageTexture::SetStoreHookForTest(AgcDriver::Graphics::StorageTexture::StoreStep::RoundTrip, nullptr);
+        AgcDriver::GuestMemory::SetWriteChangedHookForTest(nullptr);
+        StoreGap::Reset();
+        duringLeftStore = nullptr;
+    }
+    Require(failed == 0, "a stencil plane lost a guest write or a clear after a store that left a guest write alone");
+    std::puts("stencil plane guest write left by a store test passed");
+    return 0;
+}
+
 }
 
 int main(int argc, char** argv) {
     try {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
+        if (argc == 2 && std::string_view(argv[1]) == "--guest-write-during-store") return CheckGuestWriteDuringStore(*device);
+        if (argc == 2 && std::string_view(argv[1]) == "--guest-write-left-partly-watched") return CheckGuestWriteLeftByStore(*device, true);
+        if (argc == 2 && std::string_view(argv[1]) == "--guest-write-left-wholly-watched") return CheckGuestWriteLeftByStore(*device, false);
         Require(AgcDriver::Graphics::DepthSliceBytes(PlaneExtent, 4u) == DepthBytes && AgcDriver::Graphics::DepthSliceBytes(PlaneExtent, 1u) == StencilBytes, "the 256x256 planes are not four and one 64 KiB tiles");
         auto* blocks = static_cast<std::byte*>(AllocateBlocks(DepthBytes + StencilBytes));
         auto* depthPlane = reinterpret_cast<float*>(blocks);

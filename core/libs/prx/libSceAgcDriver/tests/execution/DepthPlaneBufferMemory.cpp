@@ -9,6 +9,7 @@
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #include "DepthFastClearHarness.hpp"
+#include "HostImportWatch.hpp"
 #include "VulkanDeviceContext.hpp"
 #include "VulkanTestDevice.hpp"
 #ifdef _WIN32
@@ -54,6 +55,9 @@ alignas(256) std::array<std::uint32_t, HtileBytes / 4u> ViewedHtile{};
 alignas(256) constexpr std::array<std::uint32_t, 11> LoadCode{
     0x7e02020du, 0x7e04020cu, 0xf0001108u, 0x00010300u, 0xbf8c3f70u, 0x34080082u, 0xe0701000u, 0x80000304u, 0xbf810000u, 0xbf810000u, 0xbf810000u,
 };
+alignas(256) constexpr std::array<std::uint32_t, 11> LoadSecondRowCode{
+    0x7e020281u, 0x7e04020cu, 0xf0001108u, 0x00010300u, 0xbf8c3f70u, 0x34080082u, 0xe0701000u, 0x80000304u, 0xbf810000u, 0xbf810000u, 0xbf810000u,
+};
 alignas(256) constexpr std::array<std::uint32_t, 11> LoadLayerCode{
     0x7e02020du, 0x7e04020cu, 0xf0001128u, 0x00010300u, 0xbf8c3f70u, 0x34080082u, 0xe0701000u, 0x80000304u, 0xbf810000u, 0xbf810000u, 0xbf810000u,
 };
@@ -66,10 +70,16 @@ alignas(256) constexpr std::array<std::uint32_t, 11> StoreDepthLayerCode{
 alignas(256) constexpr std::array<std::uint32_t, 11> StoreStencilCode{
     0x7e02020du, 0x7e04020cu, 0x7e060284u, 0xf0201108u, 0x00010300u, 0xbf810000u, 0xbf810000u, 0xbf810000u, 0xbf810000u, 0xbf810000u, 0xbf810000u,
 };
+alignas(256) constexpr std::array<std::uint32_t, 11> StoreSecondStencilCode{
+    0x7e02020du, 0x7e04020cu, 0x7e060285u, 0xf0201108u, 0x00010300u, 0xbf810000u, 0xbf810000u, 0xbf810000u, 0xbf810000u, 0xbf810000u, 0xbf810000u,
+};
+alignas(256) constexpr std::array<std::uint32_t, 11> StoreSecondDepthCode{
+    0x7e02020du, 0x7e04020cu, 0x7e0602f0u, 0xf0201108u, 0x00010300u, 0xbf810000u, 0xbf810000u, 0xbf810000u, 0xbf810000u, 0xbf810000u, 0xbf810000u,
+};
 constexpr std::uint32_t LoadThreads = 32;
 constexpr std::size_t ColorBytes = static_cast<std::size_t>(Width) * Height * 4u;
 
-void* AllocateWatched(std::size_t bytes) {
+void* AllocateWatched(std::size_t bytes, std::size_t mappings = 1) {
 #ifdef _WIN32
     void* block = GuestArena::GuestArenaAllocate_nid_postfix(bytes, Block);
     GuestArena::GuestArenaCommit_nid_postfix(block, bytes, PAGE_READWRITE, bytes);
@@ -83,7 +93,7 @@ void* AllocateWatched(std::size_t bytes) {
     void* block = reinterpret_cast<void*>(aligned);
     GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(block, bytes);
 #endif
-    GuestAllocations::Mutation().Add(block, bytes, true, true, true);
+    for (std::size_t mapping = 0; mapping < mappings; ++mapping) GuestAllocations::Mutation().Add(static_cast<std::byte*>(block) + bytes / mappings * mapping, bytes / mappings, true, true, true);
     return block;
 }
 
@@ -617,6 +627,212 @@ void ReadBetweenStoreAndDraw(AgcDriver::VulkanDevice& device, const DepthFastCle
     Require(stored == LoadThreads, "a draw queued between a plain store into the stencil plane of slice " + std::to_string(slice) + " and a newer draw read " + std::to_string(stored) + " of " + std::to_string(LoadThreads) + " stored bytes");
 }
 
+struct StoreOverDraw {
+    VkExtent2D drawn;
+    VkExtent2D stored;
+};
+constexpr std::array<StoreOverDraw, 5> StoresOverDraw{{{{256, 255}, {256, 256}}, {{256, 256}, {256, 255}}, {{256, 255}, {256, 255}}, {{256, 256}, {128, 128}}, {{128, 100}, {128, 128}}}};
+
+enum class LoadBehindDraw { None, Drawn, StoredAfterQueuedFlush };
+
+void StoreOverHeldDraw(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, const Surface& any, const StoreOverDraw& extents, LoadBehindDraw load) {
+    constexpr std::size_t depthBytes = 4u * Block;
+    alignas(256) static std::array<std::byte, 256u * 256u * 4u> pixels{};
+    auto* depths = static_cast<float*>(AllocateWatched(depthBytes));
+    const std::span<const float> plane(depths, depthBytes / sizeof(float));
+    std::fill_n(depths, plane.size(), 0.25f);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const Surface target{static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(depths)), 0, 0, false, VK_FORMAT_D32_SFLOAT, 0, 0, any.swizzle};
+    const auto covered = extents.drawn.width * extents.drawn.height;
+    const auto name = "a store into " + std::to_string(extents.stored.width) + "x" + std::to_string(extents.stored.height) + " texels over a draw of " + std::to_string(extents.drawn.width) + "x" + std::to_string(extents.drawn.height) + " that a queued read held back";
+    {
+        const QueuedRead read(target.depth, depthBytes);
+        Require(Draw(device, shaders, target, {.depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS}, extents.drawn, std::span(pixels).first(std::size_t{covered} * 4u)) == covered, "the draw before " + name + " did not cover the target");
+        if (load == LoadBehindDraw::StoredAfterQueuedFlush) AgcDriver::DriverDetail::DrawPipeline::Queue0().Enqueue([&] { static_cast<void>(AgcDriver::Graphics::StorageTexture::FlushPending(target.depth, depthBytes)); }, {}, 0, {}, {{target.depth, target.depth + depthBytes}});
+        static_cast<void>(RunRow(device, StoreDepthCode, target.depth, extents.stored.width, extents.stored.height, any.swizzle, 22u, 0u));
+    }
+    if (load != LoadBehindDraw::None) {
+        const auto& loaded = load == LoadBehindDraw::Drawn ? extents.drawn : extents.stored;
+        Require(RowHolds(RunRow(device, LoadSecondRowCode, target.depth, loaded.width, loaded.height, any.swizzle, 22u, 0u), 0.5f), "a load of " + std::to_string(loaded.width) + "x" + std::to_string(loaded.height) + " texels does not see the draw behind " + name);
+    }
+    static_cast<void>(AgcDriver::Graphics::StorageTexture::FlushPending(target.depth, depthBytes));
+    device.WaitIdle();
+    const auto drawn = static_cast<std::uint32_t>(std::ranges::count(plane, 0.5f));
+    const auto stored = static_cast<std::uint32_t>(std::ranges::count(plane, 1.0f));
+    Require(drawn == covered - LoadThreads && stored == LoadThreads, std::to_string(drawn) + " of " + std::to_string(covered - LoadThreads) + " drawn and " + std::to_string(stored) + " of " + std::to_string(LoadThreads) + " stored texels are in memory after " + name);
+}
+
+void DrawTwiceOverHeldStores(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, const Surface& any) {
+    constexpr std::size_t depthBytes = 4u * Block;
+    alignas(256) static std::array<std::byte, 256u * 256u * 4u> pixels{};
+    auto* depths = static_cast<float*>(AllocateWatched(depthBytes));
+    const std::span<const float> plane(depths, depthBytes / sizeof(float));
+    std::fill_n(depths, plane.size(), 0.25f);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const Surface target{static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(depths)), 0, 0, false, VK_FORMAT_D32_SFLOAT, 0, 0, any.swizzle};
+    {
+        const QueuedRead read(target.depth, depthBytes);
+        for (const std::uint32_t size : {128u, 256u}) static_cast<void>(RunRow(device, StoreDepthCode, target.depth, size, size, any.swizzle, 22u, 0u));
+        for (const auto& [height, depth] : {std::pair{255u, 0.5f}, std::pair{256u, 0.75f}}) Require(Draw(device, shaders, target, {.depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS, .minDepth = depth, .maxDepth = depth}, {256u, height}, std::span(pixels).first(256u * 4u * height)) == 256u * height, "a draw over two held stores did not cover the target");
+    }
+    static_cast<void>(AgcDriver::Graphics::StorageTexture::FlushPending(target.depth, depthBytes));
+    device.WaitIdle();
+    const auto last = std::ranges::count(plane, 0.75f);
+    const auto first = std::ranges::count(plane, 0.5f);
+    Require(static_cast<std::size_t>(last) == plane.size(), "after two draws over two stores that a queued read held back, " + std::to_string(last) + " of " + std::to_string(plane.size()) + " texels are in memory from the last draw and " + std::to_string(first) + " from the first");
+}
+
+void DrawHalfOverHeldDraw(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, const Surface& any) {
+    constexpr std::size_t depthBytes = 4u * Block;
+    alignas(256) static std::array<std::byte, 256u * 256u * 4u> pixels{};
+    auto* depths = static_cast<float*>(AllocateWatched(depthBytes));
+    const std::span<const float> plane(depths, depthBytes / sizeof(float));
+    std::fill_n(depths, plane.size(), 0.25f);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const Surface target{static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(depths)), 0, 0, false, VK_FORMAT_D32_SFLOAT, 0, 0, any.swizzle};
+    {
+        const QueuedRead read(target.depth, depthBytes);
+        for (const auto& [height, depth] : {std::pair{256u, 0.5f}, std::pair{128u, 0.75f}}) Require(Draw(device, shaders, target, {.depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS, .minDepth = depth, .maxDepth = depth}, {256u, height}, std::span(pixels).first(256u * 4u * height)) == 256u * height, "a draw beside a queued read did not cover its " + std::to_string(height) + " rows");
+        static_cast<void>(RunRow(device, StoreDepthCode, target.depth, 256, 256, any.swizzle, 22u, 0u));
+        Require(RowHolds(LoadRow(device, target.depth, 256, 256, any.swizzle), 1.0f), "a load beside a queued read did not see the store over two draws");
+    }
+    static_cast<void>(AgcDriver::Graphics::StorageTexture::FlushPending(target.depth, depthBytes));
+    device.WaitIdle();
+    const auto first = std::ranges::count(plane, 0.5f);
+    const auto last = std::ranges::count(plane, 0.75f) + std::ranges::count(plane, 1.0f);
+    Require(static_cast<std::size_t>(first) == plane.size() / 2u && first == last, "after a draw of 256 rows and one of 128 rows that a queued read held back, " + std::to_string(first) + " and " + std::to_string(last) + " of " + std::to_string(plane.size() / 2u) + " texels each are in memory");
+}
+
+void DrawSmallerAroundHeldDraw(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, const Surface& any, std::size_t mappings) {
+    constexpr std::size_t depthBytes = 4u * Block;
+    constexpr VkExtent2D whole{256, 256};
+    constexpr VkExtent2D smaller{128, 100};
+    alignas(256) static std::array<std::byte, 256u * 256u * 4u> pixels{};
+    auto* depths = static_cast<float*>(AllocateWatched(depthBytes, mappings));
+    const std::span<const float> plane(depths, depthBytes / sizeof(float));
+    std::fill_n(depths, plane.size(), 0.25f);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const Surface target{static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(depths)), 0, 0, false, VK_FORMAT_D32_SFLOAT, 0, 0, any.swizzle};
+    const auto draw = [&](VkExtent2D extent, float depth) {
+        const auto covered = extent.width * extent.height;
+        Require(Draw(device, shaders, target, {.depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS, .minDepth = depth, .maxDepth = depth}, extent, std::span(pixels).first(std::size_t{covered} * 4u)) == covered, "a draw of " + std::to_string(extent.width) + "x" + std::to_string(extent.height) + " did not cover");
+    };
+    {
+        const QueuedRead read(target.depth, depthBytes);
+        draw(smaller, 0.5f);
+        draw(whole, 0.75f);
+    }
+    draw(smaller, 1.0f);
+    static_cast<void>(AgcDriver::Graphics::StorageTexture::FlushPending(target.depth, depthBytes));
+    device.WaitIdle();
+    const auto last = static_cast<std::size_t>(std::ranges::count(plane, 1.0f));
+    const auto held = static_cast<std::size_t>(std::ranges::count(plane, 0.75f));
+    Require(last == smaller.width * smaller.height && last + held == plane.size(), "after a smaller draw on both sides of a held whole draw over " + std::to_string(mappings) + " mappings, " + std::to_string(last) + " texels of the last and " + std::to_string(held) + " of the held draw are in memory");
+}
+
+struct DrawnRows {
+    std::uint32_t width;
+    std::uint32_t rows;
+    std::uint32_t block = 0;
+    bool writes = true;
+};
+
+void DrawAfterHeldDraws(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, const Surface& any, std::span<const DrawnRows> held, std::span<const DrawnRows> after) {
+    constexpr std::size_t depthBytes = 4u * Block;
+    alignas(256) static std::array<std::byte, 256u * 256u * 4u> pixels{};
+    auto* depths = static_cast<float*>(AllocateWatched(depthBytes));
+    const std::span<const float> plane(depths, depthBytes / sizeof(float));
+    std::fill_n(depths, plane.size(), 0.25f);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(depths));
+    float depth = 0.25f;
+    std::string order;
+    const auto draw = [&](const DrawnRows& drawn) {
+        depth += drawn.writes ? 0.0625f : 0.0f;
+        order += std::string(drawn.writes ? " " : " test ") + std::to_string(drawn.width) + "x" + std::to_string(drawn.rows) + "+" + std::to_string(drawn.block);
+        const Surface target{address + drawn.block * Block, 0, 0, false, VK_FORMAT_D32_SFLOAT, 0, 0, any.swizzle};
+        const auto covered = drawn.width * drawn.rows;
+        Require(Draw(device, shaders, target, {.depthWrite = drawn.writes, .depthCompare = VK_COMPARE_OP_ALWAYS, .minDepth = depth, .maxDepth = depth}, {drawn.width, drawn.rows}, std::span(pixels).first(std::size_t{covered} * 4u)) == covered, "a draw did not cover:" + order);
+    };
+    {
+        const QueuedRead read(address, depthBytes);
+        for (const auto& drawn : held) draw(drawn);
+        order += " |";
+    }
+    for (const auto& drawn : after) draw(drawn);
+    static_cast<void>(AgcDriver::Graphics::StorageTexture::FlushPending(address, depthBytes));
+    device.WaitIdle();
+    const auto& written = *std::find_if(after.rbegin(), after.rend(), [](const DrawnRows& drawn) { return drawn.writes; });
+    const auto expected = std::size_t{written.width} * written.rows;
+    const auto last = static_cast<std::size_t>(std::ranges::count(plane, depth));
+    Require(last == expected, "of the last draw after held draws," + order + ", " + std::to_string(last) + " of " + std::to_string(expected) + " texels are in memory");
+}
+
+void RepeatTestedSurface(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, const Surface& any) {
+    constexpr VkExtent2D whole{256, 256};
+    constexpr VkExtent2D part{128, 128};
+    alignas(256) static std::array<std::byte, 256u * 256u * 4u> pixels{};
+    auto* depths = static_cast<float*>(AllocateWatched(4u * Block));
+    std::fill_n(depths, 4u * Block / sizeof(float), 0.25f);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const Surface first{static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(depths)), 0, 0, false, VK_FORMAT_D32_SFLOAT, 0, 0, any.swizzle};
+    auto second = first;
+    second.depth += Block;
+    const auto draw = [&](const Surface& target, VkExtent2D extent, bool writes) {
+        static_cast<void>(Draw(device, shaders, target, {.depthWrite = writes, .depthCompare = VK_COMPARE_OP_ALWAYS, .minDepth = 0.5f, .maxDepth = 0.5f}, extent, std::span(pixels).first(std::size_t{extent.width} * extent.height * 4u)));
+    };
+    const auto repeats = [&] {
+        AgcDriver::Graphics::DepthTarget target{second.depth, second.stencil, part, second.format, 1.0f, second.clearStencil, second.htile, second.htileStencil};
+        target.depthSwizzle = second.swizzle;
+        return AgcDriver::Graphics::RepeatDepthSurfaceView(AgcDriver::VulkanDeviceTestAccess::ContextOf(device), target, true, false) != VK_NULL_HANDLE;
+    };
+    draw(first, whole, true);
+    draw(second, part, false);
+    Require(!repeats(), "a writing draw repeats a surface that was only tested over another surface's pending draw");
+    draw(second, part, true);
+    Require(repeats(), "a writing draw cannot repeat the surface of the last writing draw");
+    static_cast<void>(AgcDriver::Graphics::StorageTexture::FlushPending(first.depth, 4u * Block));
+    device.WaitIdle();
+}
+
+void StoreAroundHeldDraw(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, const Surface& any, std::uint32_t slice, bool stencil, bool sameSurface) {
+    constexpr VkExtent2D extent{256, 256};
+    constexpr std::uint32_t whole = extent.width * extent.height;
+    alignas(256) static std::array<std::byte, whole * 4u> pixels{};
+    const auto allocate = [&] {
+        auto* plane = static_cast<float*>(AllocateWatched(4u * Block));
+        std::fill_n(plane, whole, 0.25f);
+        return static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(plane));
+    };
+    const auto plane = allocate();
+    const std::size_t planeBytes = stencil ? Block : 4u * Block;
+    const auto surface = [&] { return stencil ? Surface{allocate(), plane, 0, false, VK_FORMAT_D32_SFLOAT_S8_UINT, slice, 0, any.swizzle} : Surface{plane, 0, 0, false, VK_FORMAT_D32_SFLOAT, slice, 0, any.swizzle}; };
+    const auto first = surface();
+    const auto second = sameSurface ? first : surface();
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const auto draw = [&](const Surface& target, std::uint32_t value, float depth, bool writes) {
+        const auto compare = writes ? VK_COMPARE_OP_ALWAYS : VK_COMPARE_OP_EQUAL;
+        DepthFastClearHarness::DrawOptions options{.depthTest = !stencil, .depthWrite = !stencil && writes, .depthCompare = compare, .stencilTest = stencil, .minDepth = depth, .maxDepth = depth};
+        if (stencil) options.stencil = {VK_STENCIL_OP_KEEP, writes ? VK_STENCIL_OP_REPLACE : VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, compare, 0xffu, writes ? 0xffu : 0u, value};
+        return Draw(device, shaders, target, options, extent, pixels);
+    };
+    const auto store = [&](std::span<const std::uint32_t> code) { static_cast<void>(RunRow(device, code, plane, extent.width, extent.height, any.swizzle, stencil ? 5u : 22u, 0u)); };
+    const auto where = " after a store, a held draw and a store of another value into the " + std::string(stencil ? "stencil" : "depth") + " plane of slice " + std::to_string(slice) + (sameSurface ? ", read through the same surface" : ", read through another surface");
+    store(stencil ? StoreStencilCode : StoreDepthCode);
+    {
+        const QueuedRead read(plane, planeBytes);
+        Require(draw(second, 11u, 0.75f, true) == whole, "the held draw did not cover" + where);
+        store(stencil ? StoreSecondStencilCode : StoreSecondDepthCode);
+    }
+    const auto stored = draw(first, 5u, 0.5f, false);
+    const auto drawn = draw(first, 11u, 0.75f, false);
+    Require(stored == LoadThreads && drawn == whole - LoadThreads, std::to_string(stored) + " samples hold the store and " + std::to_string(drawn) + " the draw" + where);
+    static_cast<void>(AgcDriver::Graphics::StorageTexture::FlushPending(plane, planeBytes));
+    device.WaitIdle();
+    const auto held = [&](std::uint8_t value, float depth) { return stencil ? std::ranges::count(std::span(reinterpret_cast<const std::uint8_t*>(plane), whole), value) : std::ranges::count(std::span(reinterpret_cast<const float*>(plane), whole), depth); };
+    Require(held(5u, 0.5f) == LoadThreads && held(11u, 0.75f) == whole - LoadThreads, std::to_string(held(5u, 0.5f)) + " texels in memory hold the store and " + std::to_string(held(11u, 0.75f)) + " the draw" + where);
+}
+
 struct StoreAtRead {
     std::uint8_t* plane = nullptr;
     std::size_t bytes = 0;
@@ -671,6 +887,49 @@ bool DrawDuringLoad(AgcDriver::VulkanDevice& device, const DepthFastClearHarness
     std::size_t held = 0;
     for (std::size_t texel = 0; texel < whole; ++texel) held += (stencil ? static_cast<float>(stencils[texel]) / 11.0f : reinterpret_cast<const float*>(depths)[texel] / 0.75f) == 1.0f ? 1u : 0u;
     Require(samples + stores >= whole && held + stores >= whole, std::to_string(samples) + " samples and " + std::to_string(held) + " texels in memory of " + std::to_string(whole) + " hold a draw into the " + name + " whose load met a CPU store of one texel in " + std::to_string(stores) + " blocks");
+    return true;
+}
+
+bool StencilStoreBehindQueuedRead(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, const Surface& any, std::uint32_t slice, std::uint32_t reads) {
+    constexpr VkExtent2D extent{256, 256};
+    constexpr std::uint32_t whole = extent.width * extent.height;
+    alignas(256) static std::array<std::byte, whole * 4u> pixels{};
+    auto* stencils = static_cast<std::uint8_t*>(AllocateWatched(Block));
+    std::fill_n(stencils, Block, std::uint8_t{3});
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const auto address = [](const void* plane) { return static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(plane)); };
+    const Surface target{address(AllocateWatched(4u * Block)), address(stencils), 0, false, VK_FORMAT_D32_SFLOAT_S8_UINT, slice, 0, any.swizzle};
+    auto other = target;
+    other.depth = address(AllocateWatched(4u * Block));
+    if (reads == 0u) other.slice = 0u;
+    const auto draw = [&](const Surface& surface, std::uint8_t value, bool writes) {
+        DepthFastClearHarness::DrawOptions options{.depthTest = false, .stencilTest = true};
+        options.stencil = {VK_STENCIL_OP_KEEP, writes ? VK_STENCIL_OP_REPLACE : VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, writes ? VK_COMPARE_OP_ALWAYS : VK_COMPARE_OP_EQUAL, 0xffu, writes ? 0xffu : 0u, value};
+        return Draw(device, shaders, surface, options, extent, pixels);
+    };
+    Require(draw(other, 11u, true) == whole, "the draw before a queued read did not cover the stencil plane");
+    {
+        const QueuedRead read(target.stencil, Block);
+        if (reads == 0u) Require(draw(target, 11u, false) == whole, "a test beside a queued read does not see the older draw");
+        static_cast<void>(RunRow(device, StoreStencilCode, target.stencil, extent.width, extent.height, any.swizzle, 5u, 0u));
+    }
+    const auto value = static_cast<std::uint8_t>(reads == 0u ? 11u : 12u);
+    if (reads != 0u) {
+        storeAtRead = {stencils, Block, reads};
+        AgcDriver::GuestMemory::SetReadGuards(&StoreBeforePlaneRead, &StoreBeforePlaneRead);
+        static_cast<void>(draw(target, value, true));
+        AgcDriver::GuestMemory::SetReadGuards(nullptr, nullptr);
+        if (storeAtRead.reads != 0u) return false;
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+    }
+    const auto samples = draw(target, value, false);
+    static_cast<void>(AgcDriver::Graphics::FlushDepthPlanes(target.stencil, Block));
+    device.WaitIdle();
+    const auto drawn = static_cast<std::uint32_t>(std::count(stencils, stencils + Block, value));
+    const auto stored = static_cast<std::uint32_t>(std::count(stencils, stencils + Block, std::uint8_t{4}));
+    const auto name = " in the stencil plane of slice " + std::to_string(slice) + " after a queued read";
+    if (reads == 0u) Require(samples == whole - LoadThreads && drawn == whole - LoadThreads && stored == LoadThreads, std::to_string(samples) + " samples and " + std::to_string(drawn) + " bytes hold the draw and " + std::to_string(stored) + " of " + std::to_string(LoadThreads) + " bytes hold the store made over it" + name);
+    else Require(samples + sizeof(float) >= whole && drawn + sizeof(float) >= whole, std::to_string(samples) + " samples and " + std::to_string(drawn) + " bytes hold the last whole draw, a CPU store came before read " + std::to_string(reads) + name);
     return true;
 }
 
@@ -955,6 +1214,36 @@ int main(int argc, char** argv) {
             }
         }
         drawBesideQueuedReads();
+        if (std::getenv("APS5_NO_HOST_IMPORT") != nullptr || HostImportStoresKeepWriteWatch(AgcDriver::VulkanDeviceTestAccess::ContextOf(*device))) DrawTwiceOverHeldStores(*device, shaders, depth);
+        if (std::getenv("APS5_NO_HOST_IMPORT") != nullptr) DrawHalfOverHeldDraw(*device, shaders, depth);
+        for (const std::size_t mappings : {1u, 2u}) DrawSmallerAroundHeldDraw(*device, shaders, depth, mappings);
+        for (const std::uint32_t first : {256u, 255u}) {
+            for (const std::uint32_t last : {256u, 255u}) DrawAfterHeldDraws(*device, shaders, depth, std::array{DrawnRows{256, first}, DrawnRows{256, 128}}, std::array{DrawnRows{256, last}});
+        }
+        DrawAfterHeldDraws(*device, shaders, depth, std::array{DrawnRows{256, 128}, DrawnRows{128, 128, 1}, DrawnRows{128, 128}}, std::array{DrawnRows{256, 128}});
+        DrawAfterHeldDraws(*device, shaders, depth, std::array{DrawnRows{128, 128, 1}, DrawnRows{128, 100}, DrawnRows{256, 128}, DrawnRows{256, 256}}, std::array{DrawnRows{128, 128, 1}, DrawnRows{256, 256}});
+        RepeatTestedSurface(*device, shaders, depth);
+        for (const std::uint32_t block : {0u, 1u}) {
+            const DrawnRows whole{256, 256};
+            const DrawnRows tested{128, 128, block, false};
+            DrawAfterHeldDraws(*device, shaders, depth, {}, std::array{whole, tested});
+            DrawAfterHeldDraws(*device, shaders, depth, {}, std::array{tested, whole, tested, whole, tested});
+            DrawAfterHeldDraws(*device, shaders, depth, {}, std::array{whole, tested, DrawnRows{128, 128, block}});
+        }
+        for (const std::uint32_t slice : {0u, 1u, 3u}) {
+            if (slice != 0u && std::getenv("APS5_NO_HOST_IMPORT") == nullptr) continue;
+            for (const bool stencil : {true, false}) {
+                for (const bool sameSurface : {true, false}) StoreAroundHeldDraw(*device, shaders, depth, slice, stencil, sameSurface);
+            }
+        }
+        if (std::getenv("APS5_NO_HOST_IMPORT") != nullptr) {
+            for (const std::uint32_t slice : {0u, 1u}) {
+                for (const std::uint32_t reads : {0u, 1u, 2u}) Require(StencilStoreBehindQueuedRead(*device, shaders, depth, slice, reads), "no CPU store came before read " + std::to_string(reads) + " of the stencil plane of slice " + std::to_string(slice));
+            }
+            for (const auto& extents : StoresOverDraw) {
+                for (const auto load : {LoadBehindDraw::None, LoadBehindDraw::Drawn, LoadBehindDraw::StoredAfterQueuedFlush}) StoreOverHeldDraw(*device, shaders, depth, extents, load);
+            }
+        }
         for (const auto& entry : SliceXors) ResizedDrawAfterPlainStore(*device, shaders, depth, entry.first);
         for (const auto& entry : SliceXors) {
             for (const bool stencil : {false, true}) {
