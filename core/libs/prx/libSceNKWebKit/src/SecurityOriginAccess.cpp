@@ -266,7 +266,10 @@ bool APS5_VABI _ZNK7WebCore14SecurityOrigin10canDisplayERKN3WTF3URLE(const Secur
     const auto& url = LoadURL(target, urlStorage, __func__);
     if (origin.universalAccess) return true;
     if (url.pathEnd > MaximumURLSize) return false;
-    if (EqualsLiteral(origin.data.protocol, "file", __func__) && IsLocalFile(url)) NotImplemented_nid_no_patch(__func__);
+    if (EqualsLiteral(origin.data.protocol, "file", __func__) && IsLocalFile(url)) {
+        const auto path = _ZNK3WTF3URL14fileSystemPathEv(&url);
+        if (!_ZN3WTF14FileSystemImpl19filesHaveSameVolumeERKNS_6StringES3_(origin.filePath, path)) return false;
+    }
     if (IsFeedWithNestedProtocolInHTTPFamily(url, __func__)) return true;
     const auto protocol = ToString(_ZNK3WTF3URL8protocolEv(&url));
     if (NKWebKit::WebCoreAbi::CanDisplayOnlyIfCanRequest(protocol.impl)) return CanRequest(self, url, __func__);

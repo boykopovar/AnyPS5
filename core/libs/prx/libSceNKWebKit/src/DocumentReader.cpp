@@ -28,7 +28,6 @@
 
 #include "prx/libSceNKWebKit/src/DocumentReader.hpp"
 
-#include "prx/libSceNKWebKit/src/HtmlDocumentParser.hpp"
 #include "prx/libSceNKWebKit/src/Types.hpp"
 #include "prx/libSceNKWebKit/src/WtfAtomString.hpp"
 #include "prx/libc/include/General.hpp"
@@ -43,12 +42,6 @@ const Dom::Element* TitleElementOf(const Dom::Document& document) {
     for (const Dom::Node* node = document.firstChild; node; node = Dom::NextInTree(*node, nullptr))
         if (Dom::HasElementName(*node, Dom::ElementName::HTML_title)) return static_cast<const Dom::Element*>(node);
     return nullptr;
-}
-
-bool IsInBody(const Dom::Node& node) {
-    for (const Dom::Node* parent = node.parentNode; parent; parent = parent->parentNode)
-        if (Dom::HasElementName(*parent, Dom::ElementName::HTML_body)) return true;
-    return false;
 }
 
 std::u16string WithCollapsedSpaces(const std::u16string& text) {
@@ -67,42 +60,78 @@ std::u16string WithCollapsedSpaces(const std::u16string& text) {
 
 std::optional<std::u16string> TitleOf(const Dom::Document& document) {
     const auto* element = TitleElementOf(document);
-    const auto text = element ? Dom::UnitsOf(Dom::TextContent(*element, false).impl) : std::u16string();
+    auto text = element ? Dom::UnitsOf(Dom::TextContent(*element, false).impl) : std::u16string();
     if (text.empty()) return std::nullopt;
-    return WithCollapsedSpaces(text);
+    return text;
+}
+
+Dom::Ref<Dom::Document> CreateDocumentOf(const DocumentSource& source, const DocumentSettings& settings, WebCoreAbi::Settings* pageSettings, const std::string& caller, const std::shared_ptr<UncheckedElements>& unchecked, const std::shared_ptr<std::vector<Dom::Ref<Dom::Element>>>& placed) {
+    const Dom::LoadedPage page{WtfAbi::MakeString(source.mimeType), {}, settings.origin, settings.isHttpEquivEnabled, settings.secureSchemes,
+        source.contentLanguage.empty() ? WtfAbi::String() : WtfAbi::MakeString(source.contentLanguage), WtfAbi::MakeString(source.policy), WtfAbi::MakeString(source.reportOnlyPolicy), settings.policyBypassingSchemes, source.lastModified};
+    if (!source.isMarkup) return Html::CreateTextDocument({true, false, caller, page, pageSettings}, source.url);
+    const std::weak_ptr<UncheckedElements> known = unchecked;
+    const auto willRemoveBody = [settings, caller, known](const Dom::Document& document) {
+        if (const auto elements = known.lock()) CheckDocument(document, *elements, settings, caller);
+    };
+    const auto didPlaceElement = [known, placedElements = std::weak_ptr(placed)](Dom::Element& element) {
+        if (const auto elements = known.lock()) elements->Add(element);
+        if (const auto elements = placedElements.lock()) elements->emplace_back(&element);
+    };
+    return Dom::CreateDocument(true, {true, settings.isScriptingEnabled, caller, page, pageSettings, willRemoveBody, didPlaceElement}, source.url);
 }
 
 }  // namespace
 
-LoadedDocument ReadDocument(const DocumentSource& source, const DocumentSettings& settings, WebCoreAbi::Settings* pageSettings, const std::string& caller) {
-    LoadedDocument result{DecodeDocument(source.bytes, source.encoding, settings.defaultEncoding, source.isMarkup), nullptr, std::nullopt};
-    if (!result.decoded.text) return result;
-    const Dom::LoadedPage page{WtfAbi::MakeString(source.mimeType), WtfAbi::MakeString(KnownNameOf(result.decoded.decodedAs)), settings.origin, settings.isHttpEquivEnabled, settings.secureSchemes,
-        source.contentLanguage.empty() ? WtfAbi::String() : WtfAbi::MakeString(source.contentLanguage), source.hasContentSecurityPolicy, source.lastModified};
-    if (!source.isMarkup) {
-        result.document = Html::ParseTextDocument(*result.decoded.text, {true, false, caller, page, pageSettings}, source.url);
-        return result;
-    }
-    const auto check = [settings, caller](const Dom::Document& document) {
-        CheckDocument(document, settings, caller);
-        if (TitleOf(document) && IsInBody(*TitleElementOf(document))) NotImplemented_nid_no_patch((caller + ": a document with a title that a frameset removes").c_str());
-    };
-    result.document = Dom::CreateDocument(true, {true, settings.isScriptingEnabled, caller, page, pageSettings, check}, source.url);
-    Html::DocumentParser parser(*result.document);
-    parser.Append(*result.decoded.text);
-    const auto* openText = parser.OpenTextElement();
-    if (source.isComplete) parser.Finish();
-    CheckDocument(*result.document, settings, caller);
-    parser.Finish();
-    result.title = TitleOf(*result.document);
-    result.isTitleOpen = openText && openText == TitleElementOf(*result.document);
-    result.insecureContent = Dom::UnsupportedStateOf(*result.document).insecureContent;
-    return result;
+DocumentReader::DocumentReader(const DocumentSource& source, const DocumentSettings& settings, WebCoreAbi::Settings* pageSettings, std::string callerName)
+    : settings(settings), caller(std::move(callerName)), decoder(source.encoding, settings.defaultEncoding, source.isMarkup), isMarkup(source.isMarkup),
+      document(CreateDocumentOf(source, settings, pageSettings, caller, unchecked, placed)), parser(std::make_unique<Html::DocumentParser>(*document)) {
+    document->bParsing = true;
+    document->readyState = WebCoreAbi::ReadyStateLoading;
+    Dom::SetPageEncoding(*document, KnownNameOf(KnownEncoding().decodedAs));
+    parser->SetTitleObserver([this] { noteTitle(); });
 }
 
-void RequireEncoding(const DecodedDocument& decoded, const DocumentSettings& settings, const std::string& caller) {
-    if (!decoded.text) NotImplemented_nid_no_patch((caller + ": the encoding \"" + EncodeUtf8(decoded.encoding) + "\"").c_str());
-    if (decoded.usesDefaultEncoding && settings.usesEncodingDetector) NotImplemented_nid_no_patch((caller + ": the encoding detector").c_str());
+DocumentFindings DocumentReader::Read(std::span<const std::uint8_t> bytes, bool isComplete) {
+    const auto insecureContent = Dom::UnsupportedStateOf(*document).insecureContent;
+    const bool hadDecided = decoder.HasDecided();
+    const auto knownBefore = KnownEncoding().decodedAs;
+    const auto text = decoder.Read(bytes, isComplete);
+    if (hadDecided != decoder.HasDecided() || knownBefore != KnownEncoding().decodedAs) {
+        if (isMarkup && !bytes.empty()) RequireEncoding(KnownEncoding(), settings, caller);
+        Dom::SetPageEncoding(*document, KnownNameOf(KnownEncoding().decodedAs));
+    }
+    if (!isMarkup && !text.empty()) parser->BeginPlainText();
+    parser->Append(text);
+    if (isComplete) parser->Finish();
+    if (isMarkup) CheckDocument(*document, *unchecked, settings, caller);
+    if (isComplete) {
+        Stop();
+        document->readyState = WebCoreAbi::ReadyStateComplete;
+    }
+    if (insecureContent == Dom::InsecureContent::None) findings.insecureContent = Dom::UnsupportedStateOf(*document).insecureContent;
+    return std::exchange(findings, {});
+}
+
+void DocumentReader::Break() {
+    parser.reset();
+    *unchecked = {};
+}
+
+void DocumentReader::Stop() {
+    Break();
+    document->bParsing = false;
+}
+
+void DocumentReader::noteTitle() {
+    auto title = TitleOf(*document);
+    if (title == lastTitle) return;
+    lastTitle = std::move(title);
+    findings.titles.push_back(lastTitle ? DocumentTitle(WithCollapsedSpaces(*lastTitle)) : std::nullopt);
+}
+
+void RequireEncoding(const DocumentEncoding& encoding, const DocumentSettings& settings, const std::string& caller) {
+    if (!encoding.isSupported) NotImplemented_nid_no_patch((caller + ": the encoding \"" + EncodeUtf8(encoding.name) + "\"").c_str());
+    if (encoding.isDefault && settings.usesEncodingDetector) NotImplemented_nid_no_patch((caller + ": the encoding detector").c_str());
 }
 
 }  // namespace NKWebKit

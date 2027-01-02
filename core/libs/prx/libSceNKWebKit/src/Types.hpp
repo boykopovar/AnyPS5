@@ -1,6 +1,7 @@
 #pragma once
 
 #include "prx/libSceNKWebKit/include/ContextClientExports.hpp"
+#include "prx/libSceNKWebKit/include/ViewPaintingExports.hpp"
 #include "prx/libSceNKWebKit/src/Object.hpp"
 #include <cstddef>
 #include <cstdint>
@@ -610,6 +611,7 @@ public:
     bool isFocused = false;
     bool isVisible = false;
     SizeValue size{ 0.0, 0.0 };
+    WKViewClientV0 client{};
 };
 
 struct WKGeolocationProviderBase {

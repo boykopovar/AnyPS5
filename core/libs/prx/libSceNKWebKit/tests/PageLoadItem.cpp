@@ -49,7 +49,14 @@ std::string AskedOver(const std::string& shown, const std::string& address) {
 
 void ServeThree(const std::string& path, Reply second) { server->Serve(path, {PageOf("<title>One</title>"), std::move(second), PageOf("<title>Three</title>")}); }
 
+void OnAnotherThread(const std::function<void()>& call) { std::thread(call).join(); }
+
 void ShowPageFor(Scene& scene, const std::string& unreachable) { static_cast<ItemScene&>(scene).LoadAlternate("<title>x</title>", "about:blank", unreachable); }
+
+void LoadPageFor(Scene& scene, const std::string& unreachable, bool isOnAnotherThread) {
+    if (isOnAnotherThread) OnAnotherThread([&] { ShowPageFor(scene, unreachable); });
+    else ShowPageFor(scene, unreachable);
+}
 
 void TestLostProcess() {
     for (const auto reload : {&WKPageReload, &WKPageReloadFromOrigin, &WKPageReloadExpiredOnly, &WKPageReloadWithoutContentBlockers}) {
@@ -184,14 +191,14 @@ void TestFailures() {
         scene.Reload();
         scene.Expect("Three", "0 gone from gone", 0);
     }
-    for (const bool isLost : {true, false}) {
+    for (const auto& [isLost, isOnAnotherThread] : {std::pair{true, false}, std::pair{true, true}, std::pair{false, false}, std::pair{false, true}}) {
         ServeThree("gone", {});
         ItemScene scene;
         scene.RunURL("gone");
         if (!isLost) scene.RunURL("b.html");
         scene.EndProcess();
         if (!isLost) scene.Reload();
-        scene.onFail = [](Scene& at) { ShowPageFor(at, "gone"); };
+        scene.onFail = [isOnAnotherThread = isOnAnotherThread](Scene& at) { LoadPageFor(at, "gone", isOnAnotherThread); };
         if (isLost) scene.Reload();
         else RequireText(scene.GoAndWait(-1), AskedOver("b.html", "gone") + kEmpty + "gone | b.html - b.html - 0.10\nstart | gone gone b.html - 0.10" + ShownAs("gone", "0.10")
             + "\nstart | gone about:blank gone - 0.10\ncommit | gone - about:blank - 0.10\nparsed | gone - about:blank - 0.10\nfinish | gone - about:blank - 1.00");
@@ -244,6 +251,18 @@ void TestStops() {
         RunUntilIdle();
         RequireText(scene.Take(), kCancelled + late + " | b.html - b.html - 0.10");
         scene.Expect("B", "1 b.html from b.html", 0);
+    }
+    for (const auto& [isOnAnotherThread, isForFailedAddress] : {std::pair{false, true}, std::pair{true, true}, std::pair{false, false}, std::pair{true, false}}) {
+        serve();
+        ItemScene scene({late, "b.html"});
+        scene.Go(-1);
+        scene.RunUntil({"\nstart"});
+        const auto unreachable = isForFailedAddress ? late : std::string("a.html");
+        scene.onFail = [&unreachable, isOnAnotherThread = isOnAnotherThread](Scene& at) { LoadPageFor(at, unreachable, isOnAnotherThread); };
+        WKPageStopLoading(scene.page);
+        scene.RunUntil({"\nfinish"});
+        if (isForFailedAddress) scene.Expect("x", "0 " + late + " from " + late, 1);
+        else scene.Expect("x", "1 a.html from a.html", 0);
     }
     {
         serve();

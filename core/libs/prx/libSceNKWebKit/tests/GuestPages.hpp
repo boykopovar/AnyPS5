@@ -40,6 +40,15 @@ public:
 
     unsigned char* LastBytes(std::size_t size) { return m_pages + m_size - size; }
     void MakeReadOnly() { Protect(m_pages, true); }
+    void MakeOnlySecondPageWritable() {
+        Protect(m_pages, false);
+#ifdef _WIN32
+        DWORD previous = 0;
+        if (!VirtualProtect(m_pages + m_size, m_size, PAGE_READWRITE, &previous)) throw std::runtime_error("VirtualProtect failed");
+#else
+        if (mprotect(m_pages + m_size, m_size, PROT_READ | PROT_WRITE)) throw std::runtime_error("mprotect failed");
+#endif
+    }
 
 private:
     void Protect(unsigned char* page, bool isReadable) {

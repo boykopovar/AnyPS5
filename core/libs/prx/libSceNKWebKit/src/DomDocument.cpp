@@ -112,6 +112,34 @@
  * THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
+/*
+ * Copyright (C) 2011 Google Inc. All Rights Reserved.
+ *
+ * Derived from Source/WebCore/dom/SecurityContext.cpp@b71d8cc46d0dada06db3311cf4c56933fd561138
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in the
+ *    documentation and/or other materials provided with the distribution.
+ *
+ * THIS SOFTWARE IS PROVIDED BY GOOGLE, INC. ``AS IS'' AND ANY
+ * EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+ * PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL APPLE INC. OR
+ * CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+ * EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+ * PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+ * PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY
+ * OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ *
+ */
+
 #include "prx/libSceNKWebKit/src/DomDocument.hpp"
 
 #include "prx/libc/include/General.hpp"
@@ -120,6 +148,7 @@
 #include "prx/libSceNKWebKit/include/WebCoreExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/src/DocumentDecoder.hpp"
+#include "prx/libSceNKWebKit/src/DocumentPolicy.hpp"
 #include "prx/libSceNKWebKit/src/GuardVirtualTable.hpp"
 #include "prx/libSceNKWebKit/src/SecurityOriginView.hpp"
 #include "prx/libSceNKWebKit/src/UserGestureIndicatorAbi.hpp"
@@ -188,12 +217,6 @@ bool IsEmpty(const WtfAbi::URL& url) {
     return !url.impl || !url.impl->length;
 }
 
-OwnedUrl ParseUrl(const WtfAbi::URL& base, const String& relative, const void* queryEncoding = nullptr) {
-    OwnedUrl result;
-    _ZN3WTF3URLC2ERKS0_RKNS_6StringEPKNS_15URLTextEncodingE(&result, &base, &relative, queryEncoding);
-    return result;
-}
-
 const void* UrlEncodingOf(const Document& document) {
     if (document.decoder) NotImplemented_nid_no_patch("WebCore::TextResourceDecoder::encodingForURLParsing");
     const LoadedPage* page = LoadedPageOf(document);
@@ -226,15 +249,18 @@ void ApplySettings(SecurityOrigin& object, const OriginSettings& settings) {
     });
 }
 
+SecurityOriginPolicy* CreateOriginPolicy(WebCore::Ref<SecurityOrigin> origin) {
+    return new (_ZN3WTF10fastMallocEm(sizeof(SecurityOriginPolicy))) SecurityOriginPolicy{1, std::exchange(origin.m_ptr, nullptr)};
+}
+
 void InitializeSecurityContext(Document& document) {
     const LoadedPage* page = LoadedPageOf(document);
     document.cookieURL = page ? CopyOf(document.url) : ParseUrl(WtfAbi::URL{}, String(WtfAbi::EmptyStringImpl()));
     const bool isBlob = page && _ZNK3WTF3URL10protocolIsEPKc(&document.url, "blob");
     UnsupportedStateOf(document).isOriginUnknown = isBlob;
-    UnsupportedStateOf(document).hasContentSecurityPolicy = page && page->hasContentSecurityPolicy;
     auto origin = page && !isBlob ? _ZN7WebCore14SecurityOrigin6createERKN3WTF3URLE(&document.url) : _ZN7WebCore14SecurityOrigin12createUniqueEv();
     if (page) ApplySettings(*origin.m_ptr, page->originSettings);
-    document.context.securityOriginPolicy = new (_ZN3WTF10fastMallocEm(sizeof(SecurityOriginPolicy))) SecurityOriginPolicy{1, std::exchange(origin.m_ptr, nullptr)};
+    document.context.securityOriginPolicy = CreateOriginPolicy(std::move(origin));
     document.context.haveInitializedSecurityOrigin = !page || !ShouldInheritOriginFromOwner(document.url);
 }
 
@@ -323,6 +349,7 @@ void InitializeDocument(Document& document, const WtfAbi::URL& url, std::uint16_
     AllDocumentsMap().Add(document.context.identifier).entry->document = &document;
     if (!IsEmpty(url)) SetDocumentUrl(document, url);
     InitializeSecurityContext(document);
+    ApplyResponsePolicies(document);
     if (const LoadedPage* page = LoadedPageOf(document)) document.contentLanguage = page->contentLanguage;
 }
 
@@ -349,6 +376,12 @@ void SetDocumentUrl(Document& document, const WtfAbi::URL& url) {
     UpdateBaseUrl(document);
 }
 
+OwnedUrl ParseUrl(const WtfAbi::URL& base, const String& relative, const void* queryEncoding) {
+    OwnedUrl result;
+    _ZN3WTF3URLC2ERKS0_RKNS_6StringEPKNS_15URLTextEncodingE(&result, &base, &relative, queryEncoding);
+    return result;
+}
+
 void UpdateBaseUrl(Document& document) {
     RequireNoFrame(document, "WebCore::Document::fallbackBaseURL");
     if (!IsEmpty(document.baseElementURL)) document.baseURL = document.baseElementURL;
@@ -362,8 +395,9 @@ void SetBaseElementUrl(Document& document, const String& href) {
     OwnedUrl url;
     if (href.impl && href.impl->length) url = ParseUrl(ParseUrl(WtfAbi::URL{}, document.documentURI), href);
     if (WtfAbi::EqualStrings(url.impl, document.baseElementURL.impl) || !IsBaseUrlSchemeAllowed(url)) return;
-    UnsupportedState& unsupportedState = UnsupportedStateOf(document);
-    if (unsupportedState.hasContentSecurityPolicy) unsupportedState.isBaseUrlUnknown = true;
+    const auto answer = AllowsBaseUrl(document, url);
+    if (answer == ContentPolicy::Answer::Blocked) return;
+    if (answer == ContentPolicy::Answer::Unknown) UnsupportedStateOf(document).isBaseUrlUnknown = true;
     document.baseElementURL = std::move(url);
     UpdateBaseUrl(document);
 }
@@ -376,14 +410,24 @@ OwnedUrl CompleteUrl(const Document& document, const String& url, bool isUtf8For
     return ParseUrl(document.baseURL, url, encoding);
 }
 
-OwnedUrl CompleteFallbackUrl(const Document& document, const String& url) {
+OwnedUrl CompleteFallbackUrl(const Document& document, const String& url, bool isUtf8Forced) {
     RequireNoFrame(document, "WebCore::Document::fallbackBaseURL");
-    return ParseUrl(ParseUrl(WtfAbi::URL{}, document.documentURI), url, UrlEncodingOf(document));
+    return ParseUrl(ParseUrl(WtfAbi::URL{}, document.documentURI), url, isUtf8Forced ? nullptr : UrlEncodingOf(document));
 }
 
 SecurityOrigin& SecurityOriginOf(const Document& document) {
     if (UnsupportedStateOf(document).isOriginUnknown) NotImplemented_nid_no_patch("WebCore::ThreadableBlobRegistry::getCachedOrigin");
     return *document.context.securityOriginPolicy->securityOrigin;
+}
+
+void EnforceSandbox(Document& document, std::uint32_t flags) {
+    ScriptExecutionContext& context = document.context;
+    context.sandboxFlags |= static_cast<std::int32_t>(flags);
+    if (flags & ContentPolicy::SandboxScripts) DisableScripting(document);
+    bool& isOriginUnknown = UnsupportedStateOf(document).isOriginUnknown;
+    if (!(flags & ContentPolicy::SandboxOrigin) || (!isOriginUnknown && ViewSecurityOrigin(SecurityOriginOf(document)).isUnique)) return;
+    isOriginUnknown = false;
+    ReleasePolicy(std::exchange(context.securityOriginPolicy, CreateOriginPolicy(_ZN7WebCore14SecurityOrigin12createUniqueEv())));
 }
 
 String CreateUniqueOriginIdentifier() {

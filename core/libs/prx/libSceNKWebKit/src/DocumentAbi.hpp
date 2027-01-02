@@ -146,6 +146,7 @@ constexpr std::uint16_t DocumentClassXHTML = 1u << 1;
 constexpr std::uint16_t DocumentClassSVG = 1u << 5;
 constexpr std::uint16_t DocumentClassText = 1u << 6;
 constexpr std::int32_t NoReasonForSuspension = -1;
+constexpr std::int32_t ReadyStateLoading = 0;
 constexpr std::int32_t ReadyStateComplete = 2;
 
 constexpr WebCore::Color InlineColor(std::uint8_t red, std::uint8_t green, std::uint8_t blue) {

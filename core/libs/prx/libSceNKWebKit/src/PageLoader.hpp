@@ -67,8 +67,11 @@
 #include "prx/libSceNKWebKit/src/LoadError.hpp"
 #include "prx/libSceNKWebKit/src/NetworkTransfer.hpp"
 #include "prx/libSceNKWebKit/src/Object.hpp"
+#include "prx/libSceNKWebKit/src/PageFiles.hpp"
 #include "prx/libSceNKWebKit/src/PageLoadState.hpp"
 #include "prx/libSceNKWebKit/src/Types.hpp"
+#include "prx/libSceNKWebKit/src/UrlSchemes.hpp"
+#include "prx/libSceNKWebKit/src/ViewPainting.hpp"
 #include "prx/libSceNKWebKit/src/WebCoreSettings.hpp"
 
 #include <atomic>
@@ -85,6 +88,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace NKWebKit {
@@ -121,6 +125,7 @@ struct WebProcess {
     std::optional<std::string> site;
     std::set<std::string> readableDirectories;
     Retained<Connection> connection;
+    UrlSchemes schemesAtLaunch;
 
     std::size_t synchronousMessages = 0;
     std::deque<NumberedMessage> waitingMessages;
@@ -146,14 +151,29 @@ private:
 
 class LoadProgress {
 public:
-    void Expect(std::int64_t length);
-    std::optional<double> Receive(std::size_t length);
+    using Item = std::uint64_t;
+
+    static constexpr Item kDocument = 0;
+
+    void Expect(Item item, std::int64_t length);
+    std::optional<double> Receive(Item item, std::size_t length);
+    void Complete(Item item);
+    void SetRequests(std::size_t count) { requests = static_cast<std::int64_t>(count); }
+    void EndFirstLayout() { isFirstLayoutDone = true; }
+    void ContinueFrom(const LoadProgress& previous, bool isFirstLayoutAhead);
 
 private:
+    struct Part {
+        std::int64_t expected = 0;
+        std::int64_t received = 0;
+    };
+
     double value = 0.1;
-    std::int64_t expected = 0;
+    std::map<Item, Part> parts;
     std::int64_t total = 0;
     std::int64_t received = 0;
+    std::int64_t requests = 0;
+    bool isFirstLayoutDone = false;
     std::optional<std::chrono::steady_clock::time_point> lastNotice;
 };
 
@@ -195,7 +215,7 @@ struct DocumentLoad {
     DocumentSource source;
     DocumentSettings settings;
     std::shared_ptr<LaunchSettings> pageSettings;
-    LoadedDocument content;
+    std::unique_ptr<DocumentReader> content;
     bool usesNetwork = false;
     bool readsAddress = false;
     bool readsFile = false;
@@ -210,15 +230,16 @@ struct DocumentLoad {
     bool isErrorPage = false;
     HttpResponse response;
     LoadProgress progress;
+    std::unique_ptr<PageFiles> files;
     std::unique_ptr<NetworkTransfer> transfer;
     int redirects = 0;
     bool isRedirecting = false;
     bool hasSignIn = false;
     RequestFields fields;
     std::string userAgent;
-    bool hasToldTitle = false;
-    bool isTitleArriving = false;
-    std::size_t readLength = 0;
+    DocumentTitle title;
+    DocumentTitle toldTitle;
+    bool isTitleWaiting = false;
     bool hasOpenQuestion = false;
     bool hasLostData = false;
     bool isStillParsing = false;
@@ -234,7 +255,7 @@ public:
     struct AskedDocument {
         std::shared_ptr<const DocumentLoad> load;
         std::shared_ptr<const DocumentLoad> provisionalLoad;
-        DecodedDocument emptyDocument;
+        DocumentEncoding emptyEncoding;
         bool hasUserStyle = false;
         bool hasLostData = false;
     };
@@ -264,6 +285,13 @@ public:
     void DidChangeBackForwardList(const Retained<BackForwardListItem>& added, std::vector<Retained<Object>> removed);
     void RestoreBackForwardList(SessionHistory history);
     void FocusMainFrame();
+    void ViewSizeDidChange();
+    void ViewVisibilityDidChange();
+    void DeviceScaleFactorDidChange();
+    void DrawingSettingsDidChange();
+    DrawingArea::Picture PictureToPaint() const { return finishedPicture.Get(); }
+    bool HasFixedLayoutWithoutSize() const;
+    void ViewClientWillChange(const WKViewClientV0& client, const char* function) const;
     void Close();
     void Terminate();
     void RequireNoWebPage(const char* function) const;
@@ -273,6 +301,8 @@ public:
     bool HasReadableWebPage() const;
     const DocumentLoad* ShownDocument() const { return link->document.get(); }
     bool HasUserStyle() const;
+    void AskForLoadedDomains(std::function<void(const std::vector<std::string>&)> answer, const char* function);
+    void ClearLoadedDomains();
     void AskWebPageForText(std::function<void()> answerEmpty, const char* function);
     void RequireNoDocument(const char* function) const;
     void RequireNoRenderTree(const char* function) const;
@@ -295,6 +325,7 @@ public:
 
 private:
     using Load = std::shared_ptr<DocumentLoad>;
+    using File = PageFiles::File;
     using Message = std::function<void(PageLoader&)>;
 
     struct Link {
@@ -302,7 +333,7 @@ private:
 
         Page* page;
         Load document;
-        DecodedDocument emptyDocument;
+        DocumentEncoding emptyEncoding;
         std::size_t messageHolds = 0;
         std::deque<NumberedMessage> heldMessages;
         std::size_t pendingDeliveries = 0;
@@ -355,7 +386,16 @@ private:
         bool endsWithCommit;
     };
 
+    UrlSchemes schemesOfProcess() const;
     DocumentSettings documentSettings() const;
+    bool usesCanvas() const;
+    void requireNoCanvas(const WKViewClientV0& client, const char* function) const;
+    void startDrawing();
+    void stopDrawing();
+    const char* undrawnSetting() const;
+    ViewPicture webPageDescribe(ViewSize size, float deviceScale) const;
+    void webPageMayHaveChanged();
+    void webPageSetFrozen(bool isFrozen);
     void startSettings();
     void changeSettings(LaunchSettings::Change change);
     bool hasRunningProcess() const;
@@ -366,6 +406,7 @@ private:
     void runInOrder(std::function<void()> task);
     void updateCanGoBackAndForward();
     std::function<void()> deliveryOf(Message message) const;
+    static Message stepOf(const Load& load, Message step);
     void post(Message message);
     void dispatchToWebPage(std::function<void()> message);
     void postToWebPage(Message message);
@@ -375,8 +416,6 @@ private:
     void endQuestions();
     void endQuestionsWithCommit();
     Load loadOfData(const std::vector<std::uint8_t>& data, const std::string& mimeType, const std::optional<std::u16string>& encoding, const std::string& baseURL, const char* function) const;
-    void readBeforeStart(DocumentLoad& load, const std::string& address, const char* function);
-    Message startOf(const Load& load, const std::string& address, const char* function) const;
     void setPendingReload(std::uint64_t navigationID, const std::string& address);
     void postLoadOfItem(const Load& load);
     void launchProcess(const char* function);
@@ -422,7 +461,7 @@ private:
     void requireNoWebPageDiagnostics() const;
     void didNavigateWithNavigationData(const Load& load);
     void didPerformServerRedirect(const Load& load);
-    void didUpdateHistoryTitle(const Load& load);
+    void didUpdateHistoryTitle(const Load& load, const std::u16string& title);
     void didReceiveTitle(const std::u16string& title);
 
     void webPageLoad(const Load& load);
@@ -445,27 +484,52 @@ private:
     void webPageReceivedResponsePolicyDecision(const Load& load, bool use);
     void webPageReceiveFile(const Load& load, const std::optional<LoadError>& error);
     void webPageReceiveData(const Load& load, const std::vector<std::uint8_t>& bytes);
+    void webPageReadArrivingDocument(const Load& load, bool isComplete);
     void webPageFinishTransfer(const Load& load, const std::optional<LoadError>& error);
-    void webPageReadSource(DocumentLoad& load) const;
-    void webPageReadArrived(const Load& load);
-    void webPageDropHeldText(DocumentLoad& load) const;
     void webPageShowDocument(const Load& load);
-    void webPageCommitDocument(const Load& load);
+    std::pair<DocumentFindings, DocumentFindings> webPageCommitDocument(const Load& load, bool isComplete);
     void webPageSavePolicyOfItem();
     void webPageSaveScaleOfItem();
     void webPageCommitArrivingDocument(const Load& load);
     void webPageFinishDocument(const Load& load);
-    void webPageTellWhatParsingFinds(const Load& load);
-    void webPageTellTitle(const Load& load);
+    void webPageShowFirstLayout(const Load& load);
+    void webPageFinishLoad(const Load& load);
+    void webPageCheckFiles(const Load& load);
+    void webPageReadLinkHeader(DocumentLoad& load, Dom::Document& document);
+    void webPageFindFiles(const Load& load);
+    void webPageRequestFile(const Load& load, DocumentFile request, SheetUse use);
+    void webPageUseFile(const Load& load, const File& file, SheetUse use);
+    bool webPageMayRequestFile(const Load& load, const DocumentFile& request, const WtfAbi::URL& url, bool isRedirected);
+    void webPageClearDomains();
+    void webPageAddDomain(const Load& load, const WtfAbi::URL& url);
+    void webPageStartFile(const Load& load, const File& file);
+    void webPageQueueFile(const Load& load, const File& file);
+    void webPageReceiveFileResponse(const Load& load, const File& file, HttpResponse response);
+    void webPageRedirectFile(const Load& load, const File& file, const HttpResponse& response);
+    void webPageReceiveFileData(const Load& load, const File& file, const std::vector<std::uint8_t>& bytes);
+    void webPageReceiveMultipartData(const Load& load, const File& file, const std::vector<std::uint8_t>& bytes);
+    void webPageTellFileData(const Load& load, const File& file);
+    void webPageEndFile(const Load& load, const File& file, bool hasFailed);
+    void webPageReadSheet(const Load& load, const PageFile& file, SheetUse use);
+    void webPageReadSheetText(const Load& load, const std::u16string& text, const WtfAbi::URL& base, const std::u16string& charset, const SheetUse& use);
+    void webPageStopBrokenDocument();
+    void webPageCancelFiles(const Load& load);
+    void webPageLeaveOpenLoad(const Load& load, DocumentLoad& next);
+    void webPageTellNetworkRequests();
+    void webPageTellWhatParsingFinds(const Load& load, const DocumentFindings& found);
+    void webPageChangeTitle(const Load& load, const DocumentTitle& title);
     void webPageSetPageScaleFactor(double scale);
     void webPageRestorePageScaleFactor(const DocumentLoad& load);
     void webPageUpdateTitle(const Load& load);
-    void webPageTellWaitingTitle();
+    void webPageTellWaitingTitle(const Load& load);
 
     void networkStartTransfer(const Load& load);
     void networkReceiveResponse(const Load& load, HttpResponse response);
     void networkFinishTransfer(const Load& load, std::optional<LoadError> error);
+    void networkStartFile(const Load& load, const File& file);
+    void networkReceiveFileResponse(const Load& load, const File& file, HttpResponse response);
     void networkRequireNoChallenge(const std::string& subject) const;
+    static std::chrono::seconds networkTimeout();
     std::function<std::string(const std::string& address)> userAgentOfPage() const;
 
     Page& page;
@@ -491,13 +555,15 @@ private:
     bool isHandlingFailedLoad = false;
     std::string failingURL;
     bool isLoadingAlternateHTMLForFailedLoad = false;
+    std::weak_ptr<DocumentLoad> alternateLoadForFailedLoad;
 
     std::shared_ptr<LaunchSettings> settings;
+    std::shared_ptr<DrawingArea> drawingArea;
+    FinishedPicture finishedPicture;
     bool supportsAsyncScrolling = false;
     Load policyLoad;
     Load provisionalLoad;
     Load arrivingLoad;
-    Load loadWithWaitingTitle;
     Retained<BackForwardListItem> currentItem;
     Retained<BackForwardListItem> provisionalItem;
     LoadType askedLoadType = LoadType::Standard;

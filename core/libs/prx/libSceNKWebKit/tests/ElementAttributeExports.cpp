@@ -53,9 +53,9 @@ bool Is(const StringImpl* string, std::string_view text) {
     return WtfAbi::EqualsLiteral(string, text);
 }
 
-Ref<Document> Parse(std::u16string_view text, const Dom::ParserEnvironment& environment = {true, false}) {
+Ref<Document> Parse(std::u16string_view text, const Dom::ParserEnvironment& environment = {true, false}, std::u16string_view base = u"http://host/dir/page.html") {
     const WtfAbi::URL none{};
-    const String address = WtfAbi::MakeString(u"http://host/dir/page.html");
+    const String address = WtfAbi::MakeString(base);
     OwnedUrl url;
     _ZN3WTF3URLC2ERKS0_RKNS_6StringEPKNS_15URLTextEncodingE(&url, &none, &address, nullptr);
     return Html::ParseDocument(text, environment, url);
@@ -309,7 +309,7 @@ void TestUrls() {
     Require(Is(_ZNK7WebCore7Element15absoluteLinkURLEv(ById(*encoded, "a")).impl, "http://host/base/x?%E4"));
     Require(Is(addressIn(*encoded, "a", NodeName::hrefAttr).impl, "http://host/base/x?%E4"));
 
-    const auto restricted = Parse(u"<meta http-equiv=content-security-policy content=\"base-uri 'none'\"><base href=/other/><a id=a href=x name=y>");
+    const auto restricted = Parse(u"<meta http-equiv=content-security-policy content=\"base-uri 'self'\"><base href=http://host/other/><a id=a href=x name=y>", {true, false, {}, Dom::LoadedPage{WtfAbi::MakeString(u"text/html"), WtfAbi::MakeString(u"UTF-8"), {}}}, u"blob:http://host/1");
     RequireThrows<std::runtime_error>([&] { _ZNK7WebCore7Element15absoluteLinkURLEv(ById(*restricted, "a")); });
     RequireThrows<std::runtime_error>([&] { addressIn(*restricted, "a", NodeName::nameAttr); });
     Require(!addressIn(*restricted, "a", NodeName::srcAttr).impl);

@@ -1,3 +1,5 @@
+#include "prx/libSceNKWebKit/src/LocalFile.hpp"
+#include "prx/libSceNKWebKit/src/RequestAddress.hpp"
 #include "prx/libSceNKWebKit/tests/PageLoadScene.hpp"
 
 #include <array>
@@ -288,6 +290,59 @@ void TestNamesThatStayInside() {
     }
 }
 
+void TestFilesByHostPath(const Folder& folder) {
+    const auto stopFor = [&](const std::string& address) {
+        folder.Write("sheets.html", "<link rel=stylesheet href='" + address + "'>");
+        Scene scene;
+        scene.Load("file:///page/sheets.html");
+        const auto stop = Stopped(&RunUntilIdle);
+        if (stop == "no error") RequirePart(scene.Take(), "\nfinish");
+        return stop;
+    };
+    folder.Write("sheet.css", "@charset \"shift_jis\"; /* \x82 */");
+    RequireText(stopFor("sheet.css"), "NKWebKit page load: a sheet in the encoding \"shift_jis\" not implemented");
+    RequireText(stopFor("file:///page/sheet.css"), "NKWebKit page load: a sheet in the encoding \"shift_jis\" not implemented");
+    RequireText(stopFor(folder.HostAddressOf("sheet.css")), "no error");
+    RequireText(stopFor("../../sheet.css"), "no error");
+    folder.Write("import.css", "@import 'sheet.css';");
+    RequireText(stopFor("import.css"), "NKWebKit page load: a sheet in the encoding \"shift_jis\" not implemented");
+    folder.Write("import.css", "@import '" + folder.HostAddressOf("sheet.css") + "';");
+    RequireText(stopFor("import.css"), "no error");
+    const auto image = [](const std::string& address) { return NKWebKit::ReadLocalFile(NKWebKit::ParseURL(address).url, "Page load tests"); };
+    Require(!image("file:///page/a.png").error && image("file:///page/a.png").bytes.size() == 1);
+    Require(image(folder.HostAddressOf("a.png")).error && image(folder.HostAddressOf("a.png")).bytes.empty());
+}
+
+void TestAlternatePagesThatStop(const Folder& folder) {
+    folder.Write("unreadable.css", kUnreadableSheet);
+    folder.Write("importing.css", "@import 'unreadable.css';");
+    for (const std::string page : kPagesThatStop) {
+        Scene scene;
+        LoadAlternateOfFailedLoad(scene, "<title>1</title>" + page, "file:///page/");
+        if (Stopped(&RunUntilIdle) == "no error") RequireText(page + scene.Take(), "a page that stops");
+        LoadAlternate(scene, "<title>2</title>", "file:///page/");
+        RunUntilIdle();
+        RequireText(TitleOf(scene), "2");
+        LoadAlternateOfFailedLoad(scene, "<title>3</title>", "file:///page/");
+        RunUntilIdle();
+        RequireText(TitleOf(scene), "3");
+    }
+    if (Program() == ProgramSdk::Sdk900) return;
+    Scene scene;
+    LoadAlternateOfFailedLoad(scene, "", "file:///page/");
+    scene.onFail = [fail = scene.onFail](Scene& failed) {
+        fail(failed);
+        WKPageStopLoading(failed.page);
+    };
+    RunUntilIdle();
+    folder.Write("sheets.html", "<title>1</title><link rel=stylesheet href=unreadable.css>");
+    scene.Load("file:///page/sheets.html");
+    Require(Stopped(&RunUntilIdle) != "no error");
+    LoadAlternate(scene, "<title>2</title>", "file:///page/");
+    RunUntilIdle();
+    RequireText(TitleOf(scene), "1");
+}
+
 void TestEveryWayToTheParent() {
     int stops = 0;
     for (const std::string first : {"..", "%2e%2E", "...", "x"}) {
@@ -445,6 +500,8 @@ int main() {
         TestLateAnswers();
         TestAddressesThatAreRefused();
         TestNamesThatStayInside();
+        TestFilesByHostPath(folder);
+        TestAlternatePagesThatStop(folder);
         TestEveryWayToTheParent();
         TestAccessThatIsKept();
         TestSameAddress();

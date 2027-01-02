@@ -6,6 +6,7 @@
 #include <cmath>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace {
 
@@ -54,6 +55,7 @@ void APS5_VABI WKViewSetActive(const void* viewRef, bool active) {
 void APS5_VABI WKViewSetDrawsBackground(const void* viewRef, bool drawsBackground) {
     auto* view = NKWebKit::Cast<NKWebKit::View>(viewRef, __func__);
     view->drawsBackground = drawsBackground;
+    if (view->page) static_cast<NKWebKit::Page&>(*view->page).loader->DrawingSettingsDidChange();
 }
 
 void APS5_VABI WKViewSetFocus(const void* viewRef, bool focused) {
@@ -75,17 +77,20 @@ void APS5_VABI WKViewSetSize(const void* viewRef, NKWebKit::SizeValue size) {
         throw std::invalid_argument(std::string(__func__) + ": invalid size");
     }
     view->size = size;
+    if (view->page) static_cast<NKWebKit::Page&>(*view->page).loader->ViewSizeDidChange();
 }
 
 void APS5_VABI WKViewSetViewScaleFactor(const void* viewRef, double scale) {
     auto* view = NKWebKit::Cast<NKWebKit::View>(viewRef, __func__);
     if (!std::isfinite(scale) || scale <= 0.0) throw std::invalid_argument(std::string(__func__) + ": invalid scale factor");
     view->viewScaleFactor = scale;
+    if (view->page) static_cast<NKWebKit::Page&>(*view->page).loader->DrawingSettingsDidChange();
 }
 
 void APS5_VABI WKViewSetVisible(const void* viewRef, bool visible) {
     auto* view = NKWebKit::Cast<NKWebKit::View>(viewRef, __func__);
-    view->isVisible = visible;
+    if (std::exchange(view->isVisible, visible) == visible || !view->page) return;
+    static_cast<NKWebKit::Page&>(*view->page).loader->ViewVisibilityDidChange();
 }
 
 void APS5_VABI WKViewWillEnterFullScreen(const void* viewRef) {

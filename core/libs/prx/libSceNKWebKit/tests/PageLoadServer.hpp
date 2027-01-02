@@ -98,8 +98,10 @@ public:
         replies["/" + path] = std::move(list);
     }
 
+    void Release() { ++releases; }
+
     void SendRest() {
-        ++releases;
+        Release();
         std::this_thread::sleep_for(200ms);
     }
 
@@ -202,7 +204,7 @@ struct NetworkScene : Scene {
         while (!isReached()) {
             if (std::chrono::steady_clock::now() > end) ExpectText(events, *parts.begin(), __LINE__);
             RunUntilIdle();
-            std::this_thread::sleep_for(1ms);
+            std::this_thread::yield();
         }
         RunUntilIdle();
     }
@@ -221,7 +223,7 @@ struct NetworkScene : Scene {
         const auto end = std::chrono::steady_clock::now() + kLongestWait;
         while (std::chrono::steady_clock::now() < end) {
             if (auto reason = Stopped(&RunUntilIdle); reason != "no error") return reason;
-            std::this_thread::sleep_for(1ms);
+            std::this_thread::yield();
         }
         return "no stop";
     }

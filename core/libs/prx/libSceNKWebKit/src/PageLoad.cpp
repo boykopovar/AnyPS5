@@ -59,6 +59,7 @@
 #include "prx/libSceNKWebKit/src/Configuration.hpp"
 #include "prx/libSceNKWebKit/src/PageLoader.hpp"
 #include "prx/libSceNKWebKit/src/ProgramWebKitVersion.hpp"
+#include "prx/libSceNKWebKit/src/ViewPainting.hpp"
 #include "prx/libc/include/General.hpp"
 
 #include <cstddef>
@@ -175,15 +176,6 @@ NKWebKit::ProcessPool& FillConfiguration(NKWebKit::PageConfiguration& configurat
     return pool;
 }
 
-bool ViewsStartInUse() {
-    constexpr std::size_t prosperoSdkVersionOffset = 0x14;
-    constexpr std::uint32_t firstSdkVersionWithViewsInUse = 0x05000000;
-    static const auto* const parameters = NKWebKit::ProgramParameters();
-    std::uint32_t sdkVersion;
-    std::memcpy(&sdkVersion, parameters + prosperoSdkVersionOffset, sizeof(sdkVersion));
-    return !sdkVersion || sdkVersion >= firstSdkVersionWithViewsInUse;
-}
-
 }  // namespace
 
 extern "C" {
@@ -200,7 +192,7 @@ const void* APS5_VABI WKViewCreate(const void* configurationRef) {
     page->allowsRemoteInspection = ProgramWebKitVersion() != WebKitVersion::V616 || JSRemoteInspectorGetInspectionEnabledByDefault();
     page->isControlledByAutomation = related && related->isControlledByAutomation;
     auto view = Make<View>(Retained<Object>::Share(page.Get()));
-    const bool startsInUse = ViewsStartInUse();
+    const bool startsInUse = ViewsAreOfSdk5();
     view->isActive = startsInUse;
     view->isFocused = startsInUse;
     view->isVisible = startsInUse;

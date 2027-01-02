@@ -791,7 +791,13 @@ void TestTextDocuments() {
         {u"\n<b>&amp;\r\n"sv, "quirks html(head body(pre[style=word-wrap:\\u0020break-word;\\u0020white-space:\\u0020pre-wrap;]('\\n<b>&amp;\\n')))"},
     };
     for (const auto& [input, tree] : documents) {
-        const auto document = Html::ParseTextDocument(input, {}, {});
+        const auto document = Html::CreateTextDocument({}, {});
+        Html::DocumentParser parser(*document);
+        for (const auto character : input) {
+            parser.BeginPlainText();
+            parser.Append({&character, 1});
+        }
+        parser.Finish();
         Require(DescribeDocument(*document) == tree && document->compatibilityModeLocked);
         Require(document->documentClasses == (WebCoreAbi::DocumentClassHTML | WebCoreAbi::DocumentClassText));
     }

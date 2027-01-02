@@ -10,6 +10,9 @@ enum class InputType : std::uint8_t { Button, Checkbox, Email, File, Hidden, Ima
 
 InputType InputTypeOf(const Element& input);
 bool IsHiddenInput(const Element& element);
+bool IsSubmitButton(const Element& element);
+bool IsDisabledByFieldset(const Element& control);
 bool IsDisabledOrReadOnly(const Element& control);
+bool WillValidate(const Element& control);
 
 }

@@ -96,7 +96,7 @@ void TestLanguage() {
         server->Serve("language", {PageOf(html, "Content-Type: text/html\r\n" + headers)});
         NetworkScene scene;
         scene.RunURL("language");
-        const auto& document = *NKWebKit::PageLoader::Of(scene.page, __func__).ShownDocument()->content.document;
+        const auto& document = NKWebKit::PageLoader::Of(scene.page, __func__).ShownDocument()->content->Document();
         const auto language = _ZNK7WebCore7Element24computeInheritedLanguageEv(NKWebKit::Dom::BodyOf(document));
         return language.string.impl ? NKWebKit::EncodeUtf8(NKWebKit::Dom::UnitsOf(language.string.impl)) : std::string("none");
     };
@@ -138,7 +138,7 @@ void TestLastModified() {
     const auto documentOf = [&scene](const std::string& headers, const std::string& type = "text/html") {
         server->Serve("dated", {PageOf("x", "Content-Type: " + type + "\r\n" + headers)});
         scene.RunURL("dated");
-        return NKWebKit::PageLoader::Of(scene.page, __func__).ShownDocument()->content.document;
+        return NKWebKit::Dom::Ref<NKWebKit::Dom::Document>(&NKWebKit::PageLoader::Of(scene.page, __func__).ShownDocument()->content->Document());
     };
     const auto document = documentOf(gmt);
     RequireText(ModifiedOf(*document), TimeText(784'111'777));
@@ -150,7 +150,7 @@ void TestLastModified() {
     RequireText(ModifiedOf(*documentOf("Last-Modified: Sun, 06 Nov 1994 08:49:37 GMT+01:2147483646\r\n")), TimeText(129'633'127'177));
     for (const auto* value : {"", "yesterday", "Sun, 06 Nov 1994 25:49:37 GMT", "2000/12/9223372036854775800"}) Require(IsModifiedNow(*documentOf("Last-Modified: " + std::string(value) + "\r\n")));
     scene.Run("file:///page/a.html");
-    Require(IsModifiedNow(*NKWebKit::PageLoader::Of(scene.page, __func__).ShownDocument()->content.document));
+    Require(IsModifiedNow(NKWebKit::PageLoader::Of(scene.page, __func__).ShownDocument()->content->Document()));
 }
 
 void TestCookies() {
@@ -232,8 +232,67 @@ void TestUserAgent() {
     for (std::size_t index = 0; index < requests.size(); ++index) ExpectText(agentOf(requests[index]), index < 2 || index == 6 ? "Second" : "First", static_cast<int>(index));
 }
 
+void TestSecurityPolicies() {
+    const std::string type = "Content-Type: text/html\r\n", header = "Content-Security-Policy: ", reportOnly = "Content-Security-Policy-Report-Only: ";
+    const std::string script = "NKWebKit page load: a document with the element script not implemented";
+    const auto loadsIn = [](NetworkScene& scene, std::string_view body, const std::string& headers) {
+        server->Serve("policy", {PageOf(body, headers)});
+        scene.Take();
+        scene.LoadURL("policy");
+        const auto end = std::chrono::steady_clock::now() + kLongestWait;
+        while (scene.events.find("\nfinish") == std::string::npos && std::chrono::steady_clock::now() < end) {
+            if (auto reason = Stopped(&RunUntilIdle); reason != "no error") return reason;
+            std::this_thread::sleep_for(1ms);
+        }
+        if (scene.events.find("\nfinish") == std::string::npos) return "no finish: " + scene.events;
+        if (auto reason = Stopped(&RunUntilIdle); reason != "no error") return reason;
+        return TitleOf(scene);
+    };
+    const auto bypass = [](const Scene& scene, const std::string& scheme) {
+        WKContextRegisterURLSchemeAsBypassingContentSecurityPolicy(scene.context.Get(), Owned(WKStringCreateWithUTF8CString(scheme.c_str())).Get());
+    };
+    const auto loads = [&](std::string_view body, const std::string& headers, const std::string& bypassingScheme = {}) {
+        NetworkScene scene;
+        if (!bypassingScheme.empty()) bypass(scene, bypassingScheme);
+        return loadsIn(scene, body, headers);
+    };
+    constexpr std::string_view scripts = "<title>Shown</title><script>1</script><script src=/a.js></script>";
+    const std::string number = std::to_string(Program() >> 24), opening = "<title>Shown</title><script src=", stars = type + header + "script-src *\r\n";
+    RequireText(loads(scripts, type), script);
+    RequireText(loads(scripts, type + header + "script-src 'none'\r\n"), "Shown");
+    RequireText(loads(scripts, type + header + "script-src *\r\n"), script);
+    RequireText(loads(scripts, type + header + "default-src 'none', script-src *\r\n"), "Shown");
+    RequireText(loads(scripts, type + header + "script-src *\r\n" + header + "default-src 'none'\r\n"), "Shown");
+    RequireText(loads(scripts, type + header + "default-src 'none'\r\n" + header + "script-src *\r\n"), script);
+    RequireText(loads(scripts, type + header + "sandbox\r\n"), "Shown");
+    RequireText(loads(scripts, type + reportOnly + "script-src 'none'\r\n"), script);
+    RequireText(loads("<title>Shown</title><body onload=go()>", type), "NKWebKit page load: a document with the attribute onload not implemented");
+    RequireText(loads("<title>Shown</title><body onload=go()>", type + header + "script-src 'self'\r\n"), "Shown");
+    RequireText(loads("<title>Shown</title><body onload=go()>", type + header + "sandbox\r\n"), "Shown");
+    RequireText(loads("<title>Shown</title><style>@import 'x'</style><p style='background:url(x)'>", type + header + "style-src 'self'\r\n"), "Shown");
+    RequireText(loads(opening + "own" + number + ":x></script>", type), script);
+    RequireText(loads(opening + "own" + number + ":x></script>", stars), "Shown");
+    RequireText(loads(opening + "own" + number + ":x></script>", stars, "own" + number), script);
+    RequireText(loads(opening + "cap" + number + ":x></script>", stars, "Cap" + number), Program() < ProgramSdk::Sdk900 ? script : "Shown");
+
+    const std::string ofAnother = opening + "another" + number + ":x></script>", late = opening + "late" + number + ":x></script>";
+    NetworkScene registering;
+    {
+        NetworkScene running;
+        RequireText(loadsIn(running, ofAnother, stars), "Shown");
+        bypass(registering, "another" + number);
+        RequireText(loadsIn(running, ofAnother, stars), "Shown");
+        RequireText(loads(ofAnother, stars), script);
+        WKPageTerminate(running.page);
+        RequireText(loadsIn(running, ofAnother, stars), script);
+    }
+    RequireText(loadsIn(registering, late, stars), "Shown");
+    bypass(registering, "late" + number);
+    RequireText(loadsIn(registering, late, stars), script);
+}
+
 }  // namespace
 
 int main() {
-    RunNetworkTests({&TestResponse, &TestSuggestedFilename, &TestEncoding, &TestContentEncoding, &TestLanguage, &TestLastModified, &TestCookies, &TestHeaders, &TestUserAgent});
+    RunNetworkTests({&TestResponse, &TestSuggestedFilename, &TestEncoding, &TestContentEncoding, &TestLanguage, &TestLastModified, &TestCookies, &TestHeaders, &TestUserAgent, &TestSecurityPolicies});
 }

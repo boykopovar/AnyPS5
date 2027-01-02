@@ -80,9 +80,9 @@ void EnsureOnMainRunLoop(std::function<void()> task) {
     else DispatchOnMainRunLoop(std::move(task));
 }
 
-void FireTimerOnMainRunLoop(std::function<void()> timer) {
+void FireTimerOnMainRunLoop(std::function<void()> timer, double delay) {
     OwnedFunction owned(std::move(timer));
-    WtfAbi::StartMainRunLoopTimer(owned.function);
+    WtfAbi::StartMainRunLoopTimer(owned.function, delay);
 }
 
 }  // namespace NKWebKit
