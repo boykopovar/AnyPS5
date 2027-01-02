@@ -146,16 +146,6 @@ int APS5_VABI _ZNSt13basic_filebufIwSt11char_traitsIwEED0Ev_nid_no_patch() {
 }
 APS5_EXPORT("JJ-mkOhdook", _ZNSt13basic_filebufIwSt11char_traitsIwEED0Ev_nid_no_patch);
 
-int APS5_VABI _ZNSt13basic_ostreamIwSt11char_traitsIwEE6sentryC2ERS2__nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("4GbIwW5u5us", _ZNSt13basic_ostreamIwSt11char_traitsIwEE6sentryC2ERS2__nid_no_patch);
-
-int APS5_VABI _ZNSt13basic_ostreamIwSt11char_traitsIwEE6sentryD2Ev_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("MB1VCygerRU", _ZNSt13basic_ostreamIwSt11char_traitsIwEE6sentryD2Ev_nid_no_patch);
-
 std::streamsize APS5_VABI _ZNSt15basic_streambufIcSt11char_traitsIcEE9showmanycEv_nid_no_patch(std::basic_streambuf<char>*) {
     return 0;
 }
@@ -458,16 +448,6 @@ void APS5_VABI _ZNSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEED1Ev
     _ZNSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEED2Ev_nid_postfix(static_cast<GuestLocale::Facet*>(self));
 }
 APS5_EXPORT("QTgRx1NTp6o", _ZNSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEED1Ev_nid_no_patch);
-
-int APS5_VABI _ZNSt9basic_iosIcSt11char_traitsIcEE4initEPSt15basic_streambufIcS1_Eb_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("UQPicLg8Sx8", _ZNSt9basic_iosIcSt11char_traitsIcEE4initEPSt15basic_streambufIcS1_Eb_nid_no_patch);
-
-int APS5_VABI _ZNSt9basic_iosIwSt11char_traitsIwEE4initEPSt15basic_streambufIwS1_Eb_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("uqLGWOX7-YE", _ZNSt9basic_iosIwSt11char_traitsIwEE4initEPSt15basic_streambufIwS1_Eb_nid_no_patch);
 
 void APS5_VABI _ZNSt9money_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE5_InitERKSt8_Locinfo_nid_no_patch(void* self, const void* locinfo) {
     (void)self;

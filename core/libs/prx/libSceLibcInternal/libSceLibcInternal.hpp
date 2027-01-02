@@ -16,6 +16,7 @@
 #include "prx/libSceLibcInternal/include/ExceptionVirtuals.hpp"
 #include "prx/libSceLibcInternal/include/IosBase.hpp"
 #include "prx/libSceLibcInternal/include/StreamDestructors.hpp"
+#include "prx/libSceLibcInternal/include/StreamInit.hpp"
 #include "prx/libSceLibcInternal/include/InventoryExports6.hpp"
 #include "prx/libSceLibcInternal/include/Moneypunct.hpp"
 #include "prx/libSceLibcInternal/include/MathInternals.hpp"
