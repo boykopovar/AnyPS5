@@ -3,6 +3,7 @@
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestHeap.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <cstddef>
@@ -150,26 +151,36 @@ void TestModeSettersAndCallbacks() {
     Require(errno == EAGAIN, "sceAvSettingCallbackFuncsInitForLnc modified errno");
     Require(callbacks[0] == 0x10 && callbacks[1] == 0, "sceAvSettingCallbackFuncsInitForLnc size prefix mismatch");
 
-    alignas(16) std::array<std::uint8_t, 16> mode{};
-    errno = EAGAIN;
-    sceAvSettingSetAudioOutModeAny_(mode.data(), 16);
-    Require(errno == EAGAIN, "sceAvSettingSetAudioOutModeAny_ modified errno");
-    Require(mode[0] == 16 && mode[4] == 0xff, "sceAvSettingSetAudioOutModeAny_ payload mismatch");
-
-    errno = EAGAIN;
-    sceAvSettingSetAudioOutModeInvalid_(mode.data(), 16);
-    Require(errno == EAGAIN, "sceAvSettingSetAudioOutModeInvalid_ modified errno");
-    Require(mode[0] == 16 && mode[4] == 0x00, "sceAvSettingSetAudioOutModeInvalid_ payload mismatch");
-
-    errno = EAGAIN;
-    sceAvSettingSetVideoOutModeAny_(mode.data(), 16);
-    Require(errno == EAGAIN, "sceAvSettingSetVideoOutModeAny_ modified errno");
-    Require(mode[0] == 16 && mode[4] == 0xff, "sceAvSettingSetVideoOutModeAny_ payload mismatch");
-
-    errno = EAGAIN;
-    sceAvSettingSetVideoOutModeInvalid_(mode.data(), 16);
-    Require(errno == EAGAIN, "sceAvSettingSetVideoOutModeInvalid_ modified errno");
-    Require(mode[0] == 16 && mode[4] == 0x00, "sceAvSettingSetVideoOutModeInvalid_ payload mismatch");
+    using ModeSetter = void (*)(void*, std::int32_t);
+    struct ModeSetterCase {
+        ModeSetter setter;
+        std::uint8_t fill;
+    };
+    constexpr std::array<ModeSetterCase, 4> setters{{
+        {sceAvSettingSetAudioOutModeAny_, 0xff},
+        {sceAvSettingSetAudioOutModeInvalid_, 0x00},
+        {sceAvSettingSetVideoOutModeAny_, 0xff},
+        {sceAvSettingSetVideoOutModeInvalid_, 0x00},
+    }};
+    constexpr std::array<std::int32_t, 4> lengths{0, 3, 4, 17};
+    for (const auto& test : setters) {
+        for (const auto length : lengths) {
+            alignas(16) std::array<std::uint8_t, 24> mode{};
+            mode.fill(0xa5);
+            const auto payloadBytes = std::max<std::size_t>(sizeof(length), static_cast<std::size_t>(length));
+            errno = EAGAIN;
+            test.setter(mode.data() + 2, length);
+            Require(errno == EAGAIN, "mode setter modified errno");
+            std::int32_t writtenLength = -1;
+            std::memcpy(&writtenLength, mode.data() + 2, sizeof(writtenLength));
+            Require(writtenLength == length, "mode setter size prefix mismatch");
+            Require(mode[1] == 0xa5 && mode[2 + payloadBytes] == 0xa5,
+                    "mode setter wrote outside its payload");
+            for (std::size_t offset = sizeof(length); offset < payloadBytes; ++offset) {
+                Require(mode[2 + offset] == test.fill, "mode setter fill byte mismatch");
+            }
+        }
+    }
 
     errno = EAGAIN;
     sceAvSettingSetVideoOutModeAny_(reinterpret_cast<void*>(std::uintptr_t{0x10}), 16);
