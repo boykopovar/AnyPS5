@@ -39,6 +39,7 @@ let storedDraft = pendingDraft?.raw;
 let replacementRequest = 0;
 let captureTarget;
 let captureButton;
+let capturedSearchCode;
 let selectedGroup = groups[0].name;
 let locale = initialLocale();
 let languageControl;
@@ -648,9 +649,14 @@ dialog.addEventListener('cancel', event => {
     cancelCapture('captureCancelled');
 });
 window.addEventListener('blur', () => {
+    capturedSearchCode = undefined;
     if (captureTarget) cancelCapture('captureBlur');
 });
+window.addEventListener('keyup', event => {
+    if (event.code === capturedSearchCode) capturedSearchCode = undefined;
+}, true);
 window.addEventListener('keydown', event => {
+    if (!event.repeat && event.code === capturedSearchCode) capturedSearchCode = undefined;
     if (!captureTarget) return;
     event.preventDefault();
     event.stopImmediatePropagation();
@@ -669,6 +675,7 @@ window.addEventListener('keydown', event => {
     cancelCapture();
     bindingControls.get(target)?.setValue(result.value);
     updateOutput();
+    if (document.activeElement === byId('search')) capturedSearchCode = event.code;
     setStatus('captured', {value: result.value, action: target.action});
 }, true);
 
@@ -678,6 +685,9 @@ byId('skip-content').addEventListener('click', event => {
     const content = byId('content');
     content.focus({preventScroll: true});
     content.scrollIntoView();
+});
+byId('search').addEventListener('keydown', event => {
+    if (event.repeat && event.code === capturedSearchCode) event.preventDefault();
 });
 byId('search').addEventListener('input', filterActions);
 byId('profile-title-id').addEventListener('input', updateOutput);
