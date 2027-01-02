@@ -188,6 +188,7 @@ void RequireChineseRows() {
         {"cmn-HK", ChineseTraditional}, {"cmn-MO", ChineseTraditional},
         {"cmn-Hans-TW", ChineseSimplified}, {"cmn-Hans-HK", ChineseSimplified},
         {"yue", ChineseTraditional}, {"yue-HK", ChineseTraditional}, {"yue-Hans-CN", ChineseSimplified},
+        {"yue-CN", ChineseSimplified}, {"yue-Hant-CN", ChineseTraditional}, {"zh-yue-CN", ChineseSimplified},
         {"zh-cmn-Hant", ChineseTraditional}, {"zh_cmn_Hant_TW.UTF-8", ChineseTraditional},
         {"zh_cmn_Hant_TW.UTF-8@latin", ChineseTraditional}, {"zh_yue_Hant_HK.UTF-8@cyrillic", ChineseTraditional},
         {"zh-cmn-Hans-TW", ChineseSimplified}, {"zh-cmn-TW", ChineseTraditional},
