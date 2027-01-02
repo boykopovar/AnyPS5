@@ -278,6 +278,34 @@ int main() {
         Pad::InputCommandFile overlongFirst(path);
         write(std::string(113, ' ') + "2001 16384 300\n");
         Check(overlongFirst.Buttons(100000) == 0);
+        for (unsigned next : {0u, 16384u}) {
+            write("1 0 300\n");
+            Pad::InputCommandFile dialog(path);
+            write("APS5_PAD_TIMELINE 1 2 2\n10 30 16384\n40 100 16384\n");
+            dialog.Poll(0);
+            dialog.TakeTransitions(45000, 0);
+            dialog.Capture(50000);
+            Check(dialog.Buttons(50000) == 16384);
+            write("3 " + std::to_string(next) + " 50\n");
+            Check(dialog.Buttons(100000) == next);
+            const auto changes = dialog.TakeTransitions(100001);
+            Check(changes.size() == 2);
+            Check(changes[0].first == 10000 && changes[0].second.buttons == 0);
+            Check(changes[1].first == 100000 && changes[1].second.buttons == next);
+        }
+        {
+            write("1 0 300\n");
+            Pad::InputCommandFile dialog(path);
+            write("2 16384 250\n");
+            Check(dialog.Buttons(100000) == 16384);
+            write("3 16384 50\n");
+            Check(dialog.Buttons(200000) == 16384);
+            dialog.Capture(200000);
+            const auto changes = dialog.TakeTransitions(200001);
+            Check(changes.size() == 2);
+            Check(changes[0].second.buttons == 16384);
+            Check(changes[1].first == 200000 && changes[1].second.buttons == 0);
+        }
         for (unsigned y : {942u, 943u, 1079u}) {
             write("1 0 300\n");
             Pad::InputCommandFile touch(path);

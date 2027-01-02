@@ -306,7 +306,7 @@ int main() {
             while (DrawPipeline::Queue0().Outstanding() < 2 && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
             check(DrawPipeline::Queue0().Outstanding() >= 2, "the HTILE copy was not queued behind the depth draw");
             gate.release->store(true, std::memory_order_release);
-            AgcDriverWaitIdle_nid_postfix();
+            WaitForEmptyQueue();
             check(std::ranges::all_of(elsewhere, [](std::uint32_t word) { return word == expandedWord; }), "a copy of the HTILE behind a queued depth draw landed the words from before the draw");
         }
 

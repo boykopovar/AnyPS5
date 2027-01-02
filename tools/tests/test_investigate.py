@@ -37,6 +37,11 @@ class InvestigationTests(unittest.TestCase):
         self.assertNotIn(self.recipe["run"]["id"], json.dumps(out))
         self.assertEqual(out["runs"][0]["recording"], "supplied")
 
+    def test_malformed_red_zone_does_not_block_investigation(self):
+        self.report["run"]["redZone"] = {"leaves": "bad", "unframed": -1, "imagesWithoutBounds": None}
+        out = tool.report_matrix([self.inputs(1)])
+        self.assertEqual(len(out["runs"]), 1)
+
     def test_mismatch(self):
         for change in (dict(version=True), dict(version=2), dict(run=dict(id="b" * 32)), dict(anyps5=dict(commit=None))):
             with self.assertRaises(ValueError):
@@ -60,6 +65,17 @@ class InvestigationTests(unittest.TestCase):
         p.write_bytes(p.read_bytes()[:-1])
         with self.assertRaises(EOFError):
             tool.read_capture(p)
+
+    def test_observation_accepts_reports_with_and_without_red_zone(self):
+        without = self.inputs(1)
+        public = tool.observation(without[:2])[1]
+        self.assertEqual(public["title"], self.report["game"]["titleId"])
+        self.report["run"]["id"] = "a" * 32
+        self.recipe["run"]["id"] = "a" * 32
+        self.report["run"]["redZone"] = {"leaves": 760, "unframed": 2, "imagesWithoutBounds": 1}
+        with_rz = self.inputs(2)
+        public_rz = tool.observation(with_rz[:2])[1]
+        self.assertEqual(public_rz["title"], self.report["game"]["titleId"])
 
     def test_no_implicit_input(self):
         paths = self.inputs(1)

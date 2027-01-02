@@ -376,6 +376,24 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> CoveredMipBytes(TextureTile
     return covered;
 }
 
+std::vector<std::uint64_t> PartlyCoveredBlockElements(TextureTileMode tileMode, std::uint32_t bytesPerElement, const TileMipLayout& mip, std::uint32_t slice, std::uint32_t pipeBankXor) {
+    std::vector<std::uint64_t> elements;
+    if (tileMode == TextureTileMode::kLinear || IsGcnTiled(tileMode) || mip.tail) return elements;
+    const bool standard = tileMode == TextureTileMode::kStandard256B || tileMode == TextureTileMode::kStandard4KB || tileMode == TextureTileMode::kStandard64KB;
+    const auto* equation = standard ? nullptr : FindTextureSwizzleEquation(EquationSwizzleMode(tileMode), bytesPerElement);
+    if (!standard && equation == nullptr) return elements;
+    const auto block = ThinBlockLayout(tileMode, bytesPerElement);
+    const auto wholeColumns = mip.width / block[1];
+    const auto wholeRows = mip.height / block[2];
+    for (std::uint32_t row = 0; row * block[2] < mip.height; ++row) {
+        for (std::uint32_t column = row < wholeRows ? wholeColumns : 0u; column * block[1] < mip.width; ++column) {
+            const auto offset = standard ? 0u : SwizzleElementOffset(*equation, column * block[1], row * block[2], slice) ^ pipeBankXor;
+            elements.push_back((static_cast<std::uint64_t>(row) * mip.blocksPerRow + column) * block[0] + offset);
+        }
+    }
+    return elements;
+}
+
 ThickLayout ComputeThickLayout(TextureTileMode tileMode, std::uint32_t format, std::uint32_t width, std::uint32_t height, std::uint32_t depth, std::uint32_t mipCount) {
     Require(width != 0 && height != 0 && depth != 0, "cannot compute layout for a zero-sized 3D texture");
     Require(mipCount != 0 && mipCount <= 16u, "3D texture mip count is out of range");
@@ -460,10 +478,8 @@ ThickLayout ComputeThickLayout(TextureTileMode tileMode, std::uint32_t format, s
 namespace {
 
 std::uint32_t GcnLevelSlices(std::uint32_t slices, std::uint32_t level, std::uint32_t mipCount, bool pow2Pad, bool volume) {
-    if (!volume) return pow2Pad && mipCount > 1u ? std::bit_ceil(slices) : slices;
-    if (level == 0) return slices;
-    const auto levelSlices = std::max(slices >> level, 1u);
-    return pow2Pad ? std::bit_ceil(levelSlices) : levelSlices;
+    const auto levelSlices = volume ? std::max(slices >> level, 1u) : slices;
+    return pow2Pad && mipCount > 1u ? std::bit_ceil(levelSlices) : levelSlices;
 }
 
 bool GcnMultisampleTiled(TextureTileMode tileMode) {
@@ -723,8 +739,8 @@ SurfaceGeometry describeGcnVolume(const GuestTextureResource& descriptor) {
         auto levelWidth = std::max(descriptor.gcnPitch >> level, 1u);
         auto levelHeight = std::max(descriptor.height >> level, 1u);
         auto levelDepth = std::max(depth >> level, 1u);
-        if (descriptor.gcnPow2Pad && level != 0) {
-            levelWidth = std::bit_ceil(levelWidth);
+        if (descriptor.gcnPow2Pad && descriptor.mipCount > 1u) {
+            if (level != 0) levelWidth = std::bit_ceil(levelWidth);
             levelHeight = std::bit_ceil(levelHeight);
             levelDepth = std::bit_ceil(levelDepth);
         }

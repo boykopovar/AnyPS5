@@ -13,6 +13,8 @@
 #include <ft2build.h>
 #include FT_FREETYPE_H
 
+#include "prx/libSceFreeType/include/ClassicTrueType.hpp"
+
 namespace Font {
 
 constexpr float ONE_OVER_64 = 1.0f / 64.0f;
@@ -96,6 +98,7 @@ inline FT_Error SetCharSizeCompat(FT_Face face, FT_F26Dot6 charW, FT_F26Dot6 cha
     }
     FT_Error error = FT_Set_Char_Size(face, charW, charH, dpiX, dpiY);
     if (error == 0) {
+        FreeType::RoundTrueTypeScale(face);
         writeUsed(charW, charH);
         return 0;
     }
@@ -104,6 +107,7 @@ inline FT_Error SetCharSizeCompat(FT_Face face, FT_F26Dot6 charW, FT_F26Dot6 cha
     if (clampedW != charW || clampedH != charH) {
         error = FT_Set_Char_Size(face, clampedW, clampedH, dpiX, dpiY);
         if (error == 0) {
+            FreeType::RoundTrueTypeScale(face);
             writeUsed(clampedW, clampedH);
             return 0;
         }

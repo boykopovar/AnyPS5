@@ -30,6 +30,7 @@
 #endif
 
 #ifdef _WIN32
+#define NOMINMAX
 #include <windows.h>
 #include "prx/libc/include/GuestArena.hpp"
 #else
@@ -525,6 +526,14 @@ static bool AcquireForResume(Fiber* target) {
     }
 }
 
+static bool ClaimForRelease(Fiber* target) {
+    auto state = target->state.load(std::memory_order_acquire);
+    while (state != FiberState::Running && state != FiberState::Suspending) {
+        if (target->state.compare_exchange_weak(state, FiberState::Running, std::memory_order_acq_rel)) return true;
+    }
+    return false;
+}
+
 static int32_t ValidateContext(const void* addr_context, uint64_t size_context) {
     if (addr_context == nullptr && size_context != 0) return SCE_FIBER_ERROR_INVALID;
     if ((reinterpret_cast<std::uintptr_t>(addr_context) & 15) != 0 || (size_context & 15) != 0) return SCE_FIBER_ERROR_ALIGNMENT;
@@ -606,19 +615,18 @@ static int32_t InitializeFiber(FiberObject* object, const char* name, GuestFiber
     if (!GuestWritable_nid_no_patch(object, FIBER_OBJECT_SIZE)) return SCE_FIBER_ERROR_INVALID;
     auto* fiber = reinterpret_cast<Fiber*>(object);
     if (fiber->magic == FIBER_MAGIC) {
-        const auto state = fiber->state.load(std::memory_order_acquire);
-        if (state == FiberState::Running || state == FiberState::Suspending) return SCE_FIBER_ERROR_STATE;
+        if (!ClaimForRelease(fiber)) return SCE_FIBER_ERROR_STATE;
         DetachStack(fiber);
     }
     std::memset(object, 0, FIBER_OBJECT_SIZE);
     fiber->magic = FIBER_MAGIC;
-    fiber->state.store(FiberState::Idle, std::memory_order_relaxed);
     fiber->entry = entry;
     fiber->argOnInitialize = arg_on_initialize;
     std::memcpy(fiber->name, localName, sizeof(fiber->name));
     fiber->contextSizeCheck = g_contextSizeCheck.load(std::memory_order_relaxed) || (flags & FIBER_FLAG_CONTEXT_SIZE_CHECK) != 0;
     fiber->setFpuRegisters = (flags & FIBER_FLAG_SET_FPU_REGISTERS) != 0;
     if (addr_context) AttachStack(fiber, addr_context, size_context);
+    fiber->state.store(FiberState::Idle, std::memory_order_release);
     if (TraceFibers()) std::fprintf(stderr, "[fiber] init %s object=%p context=%p+0x%llx entry=%p flags=0x%x\n", fiber->name, static_cast<void*>(object), addr_context, static_cast<unsigned long long>(size_context), reinterpret_cast<void*>(entry), flags);
     return SCE_OK;
 }
@@ -628,6 +636,26 @@ static bool CopyGuestOut(void* dst, const void* src, std::size_t size) {
     const bool ok = GuestCopyOut_nid_no_patch(dst, src, size);
     errno = preserved;
     return ok;
+}
+
+static bool ContextMargin(const Fiber* fiber, std::uint64_t& margin) {
+    const auto* words = SizedWindow(fiber);
+    const auto count = fiber->contextSize / sizeof(std::uint64_t);
+    std::uint64_t chunk[64];
+    std::uint64_t scanned = 0;
+    while (scanned < count) {
+        const auto batch = std::min<std::uint64_t>(64, count - scanned);
+        if (!CopyGuestIn(chunk, words + scanned, static_cast<std::size_t>(batch * sizeof(chunk[0])))) return false;
+        for (std::uint64_t i = 0; i < batch; ++i) {
+            if (chunk[i] != FIBER_CONTEXT_FILL) {
+                margin = (scanned + i) * sizeof(chunk[0]);
+                return true;
+            }
+        }
+        scanned += batch;
+    }
+    margin = fiber->contextSize;
+    return true;
 }
 
 static int32_t RunFiber(FiberObject* object, void* addr_context, uint64_t size_context, uint64_t arg_on_run, uint64_t* arg_on_return, std::uint64_t threadFramePointer) {
@@ -690,8 +718,7 @@ int32_t APS5_VABI _sceFiberInitializeImpl_nid_postfix(FiberObject* object, const
 int32_t APS5_VABI sceFiberFinalize(FiberObject* object) {
     auto* fiber = AsFiber(object);
     if (!fiber) return object ? SCE_FIBER_ERROR_INVALID : SCE_FIBER_ERROR_NULL;
-    const auto state = fiber->state.load(std::memory_order_acquire);
-    if (state == FiberState::Running || state == FiberState::Suspending) return SCE_FIBER_ERROR_STATE;
+    if (!ClaimForRelease(fiber)) return SCE_FIBER_ERROR_STATE;
     fiber->magic = 0;
     DetachStack(fiber);
     return SCE_OK;
@@ -740,6 +767,9 @@ int32_t APS5_VABI sceFiberGetInfo(FiberObject* object, FiberInfo* fiber_info) {
     uint64_t infoSize = 0;
     if (!CopyGuestIn(&infoSize, fiber_info, sizeof(infoSize))) return SCE_FIBER_ERROR_INVALID;
     if (infoSize != sizeof(FiberInfo)) return SCE_FIBER_ERROR_INVALID;
+    alignas(Fiber) std::uint8_t fiberBytes[FIBER_OBJECT_SIZE];
+    if (!CopyGuestIn(fiberBytes, object, FIBER_OBJECT_SIZE)) return SCE_FIBER_ERROR_INVALID;
+    fiber = reinterpret_cast<Fiber*>(fiberBytes);
     FiberInfo localInfo{};
     localInfo.size = sizeof(FiberInfo);
     localInfo.entry = fiber->entry;
@@ -749,9 +779,7 @@ int32_t APS5_VABI sceFiberGetInfo(FiberObject* object, FiberInfo* fiber_info) {
     std::memcpy(localInfo.name, fiber->name, sizeof(localInfo.name));
     localInfo.size_context_margin = static_cast<uint64_t>(-1);
     if (fiber->contextSizeCheck && fiber->context) {
-        const auto* words = SizedWindow(fiber);
-        const auto* end = words + fiber->contextSize / sizeof(std::uint64_t);
-        localInfo.size_context_margin = static_cast<uint64_t>(std::find_if(words, end, [](std::uint64_t word) { return word != FIBER_CONTEXT_FILL; }) - words) * sizeof(std::uint64_t);
+        if (!ContextMargin(fiber, localInfo.size_context_margin)) return SCE_FIBER_ERROR_INVALID;
     }
     return CopyGuestOut(fiber_info, &localInfo, sizeof(localInfo)) ? SCE_OK : SCE_FIBER_ERROR_INVALID;
 }
@@ -759,9 +787,9 @@ int32_t APS5_VABI sceFiberGetInfo(FiberObject* object, FiberInfo* fiber_info) {
 int32_t APS5_VABI sceFiberRename(FiberObject* object, const char* name) {
     auto* fiber = AsFiber(object);
     if (!fiber || !name) return object && name ? SCE_FIBER_ERROR_INVALID : SCE_FIBER_ERROR_NULL;
-    char localName[sizeof(fiber->name)];
+    char localName[FIBER_MAX_NAME_LENGTH + 1];
     if (!CopyFiberName(localName, name)) return SCE_FIBER_ERROR_INVALID;
-    std::memcpy(fiber->name, localName, sizeof(fiber->name));
+    if (!CopyGuestOut(fiber->name, localName, sizeof(localName))) return SCE_FIBER_ERROR_INVALID;
     return SCE_OK;
 }
 

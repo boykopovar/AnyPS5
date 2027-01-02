@@ -1,6 +1,7 @@
 #include "SpirvInstructionOperands.hpp"
 #include "SpirvBackend/SpirvSpannedUniformity.hpp"
 #include <algorithm>
+#include <cstdint>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -249,6 +250,44 @@ bool PerInvocationResult(spv::Op op) {
     }
 }
 
+std::size_t SubgroupResultOperand(const std::vector<std::uint32_t>& instruction) {
+    switch (Opcode(instruction)) {
+    case spv::OpGroupNonUniformAll:
+    case spv::OpGroupNonUniformAny:
+    case spv::OpGroupNonUniformAllEqual:
+    case spv::OpGroupNonUniformBroadcastFirst:
+    case spv::OpGroupNonUniformBallot:
+        return 0u;
+    case spv::OpGroupNonUniformBallotFindLSB:
+    case spv::OpGroupNonUniformBallotFindMSB:
+        return instruction.size() > 4u ? 4u : SIZE_MAX;
+    case spv::OpGroupNonUniformBroadcast:
+    case spv::OpGroupNonUniformShuffle:
+        return instruction.size() > 5u ? 5u : SIZE_MAX;
+    case spv::OpGroupNonUniformBallotBitCount:
+        return instruction.size() > 5u && instruction[4] == spv::GroupOperationReduce ? 5u : SIZE_MAX;
+    case spv::OpGroupNonUniformIAdd:
+    case spv::OpGroupNonUniformFAdd:
+    case spv::OpGroupNonUniformIMul:
+    case spv::OpGroupNonUniformFMul:
+    case spv::OpGroupNonUniformSMin:
+    case spv::OpGroupNonUniformUMin:
+    case spv::OpGroupNonUniformFMin:
+    case spv::OpGroupNonUniformSMax:
+    case spv::OpGroupNonUniformUMax:
+    case spv::OpGroupNonUniformFMax:
+    case spv::OpGroupNonUniformBitwiseAnd:
+    case spv::OpGroupNonUniformBitwiseOr:
+    case spv::OpGroupNonUniformBitwiseXor:
+    case spv::OpGroupNonUniformLogicalAnd:
+    case spv::OpGroupNonUniformLogicalOr:
+    case spv::OpGroupNonUniformLogicalXor:
+        return instruction.size() > 4u && instruction[4] == spv::GroupOperationReduce ? 0u : SIZE_MAX;
+    default:
+        return SIZE_MAX;
+    }
+}
+
 bool PrivateStorage(std::uint32_t storageClass) {
     return storageClass == spv::StorageClassFunction || storageClass == spv::StorageClassPrivate;
 }
@@ -275,7 +314,7 @@ bool ImageRead(spv::Op op) {
 
 class Analysis {
 public:
-    Analysis(const Module& module, std::span<const std::uint32_t> snapshotVariables, bool unreachableExits) : module(module), unreachableExits(unreachableExits) {
+    Analysis(const Module& module, bool subgroupCollectives, std::span<const std::uint32_t> snapshotVariables, bool unreachableExits, std::optional<std::uint32_t> barrierScope = std::nullopt) : module(module), subgroupCollectives(subgroupCollectives), unreachableExits(unreachableExits), barrierScope(barrierScope) {
         for (const auto variable : snapshotVariables) {
             if (module.nonWritable.contains(variable)) snapshots.insert(variable);
         }
@@ -283,7 +322,7 @@ public:
             for (const auto& block : function.blocks) {
                 for (const auto& instruction : block.body) {
                     const auto op = Opcode(instruction);
-                    if (op == spv::OpControlBarrier) barriers.insert(function.id);
+                    if (CheckedBarrier(instruction)) barriers.insert(function.id);
                     bool hasResult = false;
                     bool hasType = false;
                     spv::HasResultAndType(op, &hasResult, &hasType);
@@ -334,6 +373,13 @@ private:
         std::unordered_map<std::uint32_t, std::uint32_t> idom;
         std::unordered_map<std::uint32_t, std::vector<std::uint32_t>> children;
     };
+
+    bool CheckedBarrier(const Instruction& instruction) const {
+        if (Opcode(instruction) != spv::OpControlBarrier) return false;
+        if (!barrierScope || instruction.size() < 2u) return true;
+        const auto scope = module.constants.find(instruction[1]);
+        return scope == module.constants.end() || scope->second == *barrierScope;
+    }
 
     static std::uint32_t WrittenPointer(const Instruction& instruction) {
         const auto op = Opcode(instruction);
@@ -520,6 +566,14 @@ private:
         return blocks;
     }
 
+    bool SubgroupUniform(const Instruction& instruction, bool inDivergentFlow) const {
+        if (!subgroupCollectives || inDivergentFlow || instruction.size() < 4u) return false;
+        const auto scope = module.constants.find(instruction[3]);
+        if (scope == module.constants.end() || scope->second != spv::ScopeSubgroup) return false;
+        const auto operand = SubgroupResultOperand(instruction);
+        return operand == 0u || (operand != SIZE_MAX && !NonUniform(instruction[operand]));
+    }
+
     std::uint32_t BaseVariable(std::uint32_t pointer, const std::unordered_map<std::uint32_t, std::uint32_t>& chains) const {
         for (std::size_t depth = 0u; depth < 64u; ++depth) {
             const auto found = chains.find(pointer);
@@ -630,7 +684,7 @@ private:
                     }
                     continue;
                 }
-                if (inDivergentFlow && !report && (op == spv::OpControlBarrier || (op == spv::OpFunctionCall && instruction.size() > 3u && barriers.contains(instruction[3])))) {
+                if (inDivergentFlow && !report && (CheckedBarrier(instruction) || (op == spv::OpFunctionCall && instruction.size() > 3u && barriers.contains(instruction[3])))) {
                     report = std::string(op == spv::OpControlBarrier ? "an OpControlBarrier" : "a call reaching an OpControlBarrier") + " in block %" + std::to_string(label) + " of function %" + std::to_string(function.id) + " sits in control flow a per-invocation value decides";
                     if (const auto found = decidedBy.find(label); found != decidedBy.end()) {
                         const auto [branch, condition] = found->second;
@@ -686,6 +740,7 @@ private:
                     for (std::size_t operand = 4u; operand < instruction.size(); ++operand) inherit(instruction[operand]);
                     break;
                 default:
+                    if (SubgroupUniform(instruction, inDivergentFlow)) break;
                     if (PerInvocationResult(op)) {
                         varying = true;
                         root = "an atomic or subgroup instruction (opcode " + std::to_string(static_cast<std::uint32_t>(op)) + ")";
@@ -712,7 +767,9 @@ private:
     static constexpr std::uint32_t UnknownClass = 0xffffffffu;
 
     const Module& module;
+    const bool subgroupCollectives;
     bool unreachableExits = true;
+    std::optional<std::uint32_t> barrierScope;
     std::unordered_map<std::uint32_t, std::uint32_t> types;
     std::unordered_set<std::uint32_t> written;
     std::unordered_set<std::uint32_t> barriers;
@@ -742,7 +799,13 @@ std::optional<std::string> SpannedBarrierInDivergentFlow(std::span<const std::ui
     if (!barrier) return std::nullopt;
     auto module = Parse(words);
     InlineCalls(module, inlinedFunctions);
-    return Analysis(module, snapshotVariables, unreachableExits).Run();
+    return Analysis(module, false, snapshotVariables, unreachableExits).Run();
+}
+
+std::optional<std::string> SubgroupBarrierInDivergentFlow(std::span<const std::uint32_t> words, std::uint32_t barrierScope, std::span<const std::uint32_t> snapshotVariables, std::span<const std::uint32_t> inlinedFunctions) {
+    auto module = Parse(words);
+    InlineCalls(module, inlinedFunctions);
+    return Analysis(module, true, snapshotVariables, true, barrierScope).Run();
 }
 
 std::optional<std::string> SpannedUnreachableOutsideSpecializedSwitch(std::span<const std::uint32_t> words) {

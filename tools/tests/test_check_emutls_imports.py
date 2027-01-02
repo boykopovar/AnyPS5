@@ -214,6 +214,30 @@ class StaleNoteTests(unittest.TestCase):
                 self.assertEqual(check_emutls_imports.main([directory]), 0)
             self.assertIn("no longer import __emutls_get_address: clean.prx\n", output.getvalue())
 
+    def test_new_and_stale_imports_are_reported_together(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in ("current.prx", "clean.prx", "new.prx"):
+                (root / name).write_bytes(b"MZ")
+            output = io.StringIO()
+            errors = io.StringIO()
+            imports = {"current.prx": "libgcc_s_seh-1.dll", "clean.prx": None,
+                       "new.prx": "libgcc_s_seh-1.dll"}
+            with patch.object(check_emutls_imports, "ALLOWED",
+                              {"current.prx", "clean.prx", "unbuilt.prx"}), \
+                    patch.object(check_emutls_imports, "find_objdump", return_value="objdump"), \
+                    patch.object(check_emutls_imports, "module_imports",
+                                 side_effect=lambda path, _: imports[path.name]), \
+                    patch.object(check_emutls_imports.sys, "stdout", output), \
+                    patch.object(check_emutls_imports.sys, "stderr", errors):
+                self.assertEqual(check_emutls_imports.main([directory]), 1)
+            self.assertEqual(output.getvalue(),
+                             "note: allow-listed modules that no longer import __emutls_get_address: clean.prx\n")
+            self.assertIn("new.prx imports __emutls_get_address from libgcc_s_seh-1.dll", errors.getvalue())
+            self.assertNotIn("current.prx", errors.getvalue())
+            self.assertNotIn("unbuilt.prx", output.getvalue())
+            self.assertNotIn("all are allow-listed", output.getvalue())
+
 
 def minimal_pe():
     dos = bytearray(0x80)

@@ -1,5 +1,7 @@
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include "tests/GuardedBuffer.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -37,6 +39,49 @@ static std::uint32_t Word(const char* table, std::size_t index) {
 
 static bool SeedIs(const std::uint16_t* seed, std::uint16_t low, std::uint16_t middle, std::uint16_t high) {
     return seed[0] == low && seed[1] == middle && seed[2] == high;
+}
+
+template<typename TCall> static bool Faults(TCall call) {
+    try {
+        call();
+    } catch (const GuestFaultError&) {
+        return true;
+    } catch (const std::exception&) {
+        return false;
+    }
+    return false;
+}
+
+static void CheckInaccessibleInputs() {
+    auto* const unmapped = reinterpret_cast<std::uint16_t*>(std::uintptr_t{0x10});
+    *__error_nid_postfix() = 73;
+    Require(Faults([&] { erand48_nid_postfix(unmapped); }), "erand48 faults on an unmapped seed");
+    Require(Faults([&] { nrand48_nid_postfix(unmapped); }), "nrand48 faults on an unmapped seed");
+    Require(Faults([&] { jrand48_nid_postfix(unmapped); }), "jrand48 faults on an unmapped seed");
+
+    GuardedBuffer seeds;
+    auto* const edge = seeds.At<std::uint16_t>(3);
+    const std::uint16_t start[3] = {0x330e, 0xabcd, 0x1234};
+    std::memcpy(edge, start, sizeof(start));
+    Require(erand48_nid_postfix(edge) == 0x657eb725p-32 && SeedIs(edge, 0x5101, 0xb725, 0x657e), "erand48 updates a seed before a guard page");
+    Require(Faults([&] { nrand48_nid_postfix(edge + 1); }), "nrand48 faults on a seed that runs into a guard page");
+    seeds.ReadOnly();
+    Require(Faults([&] { jrand48_nid_postfix(edge); }) && SeedIs(edge, 0x5101, 0xb725, 0x657e), "jrand48 faults on a read-only seed");
+
+    std::array<char, 128> table{};
+    char* const previous = initstate_nid_postfix(7, table.data(), table.size());
+    const Sequence expected = Draw();
+    srandom_nid_postfix(7);
+    Require(Faults([&] { setstate_nid_postfix(reinterpret_cast<char*>(unmapped)); }), "setstate faults on an unmapped state");
+    Require(Faults([&] { initstate_nid_postfix(1, reinterpret_cast<char*>(unmapped), 128); }), "initstate faults on an unmapped state");
+    GuardedBuffer states;
+    char* const shortState = states.At<char>(64);
+    Require(Faults([&] { initstate_nid_postfix(1, shortState, 128); }), "initstate faults on a state that runs into a guard page");
+    Require(static_cast<unsigned char>(shortState[0]) == 0xa5, "a faulting initstate writes nothing");
+    Require(Draw() == expected, "faulting calls leave the active state");
+    Require(initstate_nid_postfix(7, shortState, 64) == table.data(), "initstate fills a state before a guard page");
+    setstate_nid_postfix(previous);
+    Require(*__error_nid_postfix() == 73, "the random state functions keep errno");
 }
 
 static void CheckRand48() {
@@ -283,6 +328,8 @@ int main() {
         Require(random_nid_postfix() == expected, "srandomdev seeds the shared library's active state from host entropy");
         setstate_nid_postfix(previous);
     }
+
+    CheckInaccessibleInputs();
 
     return failures == 0 ? 0 : 1;
 }

@@ -52,6 +52,7 @@ namespace ShaderRecompiler {
     inline constexpr std::uint32_t SharedInt64AtomicsRequestVersion = 89u;
     inline constexpr std::uint32_t CoupledDenormsRequestVersion = 92u;
     inline constexpr std::uint32_t LiftedOffsetsRequestVersion = 112u;
+    inline constexpr std::uint32_t FieldListRequestVersion = 106u;
 
     struct RequestTargetFlag {
         std::uint32_t bit;

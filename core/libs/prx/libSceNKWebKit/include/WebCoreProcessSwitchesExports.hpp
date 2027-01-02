@@ -1,6 +1,7 @@
 #pragma once
 
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include "prx/libSceNKWebKit/src/ReturnedPair.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -40,6 +41,6 @@ void APS5_VABI _ZN7WebCore20ResourceLoadObserver9setSharedERS0_(NKWebKit::WebCor
 NKWebKit::WebCoreAbi::ResourceLoadObserver* APS5_VABI _ZN7WebCore20ResourceLoadObserver14sharedIfExistsEv();
 void APS5_VABI _ZN7WebCore31MediaEngineConfigurationFactory10enableMockEv();
 void APS5_VABI _ZN7WebCore31MediaEngineConfigurationFactory11disableMockEv();
-NKWebKit::WebCoreAbi::OptionalUInt64 APS5_VABI _ZN7WebCore18PerformanceLogging17physicalFootprintEv();
+NKWebKit::WebCoreAbi::ReturnedPair APS5_VABI _ZN7WebCore18PerformanceLogging17physicalFootprintEv(void* result);
 
 }

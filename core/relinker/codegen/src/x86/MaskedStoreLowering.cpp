@@ -54,14 +54,19 @@ std::optional<MaskedStoreOperands> DecodeMaskedStore(const std::uint8_t* data, c
     const bool w = (data[vex + 2] & 0x80) != 0;
     const char* name = nullptr;
     std::uint8_t elementSize = 4;
-    if (data[vex + 3] == 0x2E && !w) {
+    bool load = false;
+    const auto opcode = data[vex + 3];
+    if ((opcode == 0x2C || opcode == 0x2E) && !w) {
         name = "VMASKMOVPS";
-    } else if (data[vex + 3] == 0x2F && !w) {
+        load = opcode == 0x2C;
+    } else if ((opcode == 0x2D || opcode == 0x2F) && !w) {
         name = "VMASKMOVPD";
         elementSize = 8;
-    } else if (data[vex + 3] == 0x8E) {
+        load = opcode == 0x2D;
+    } else if (opcode == 0x8C || opcode == 0x8E) {
         name = w ? "VPMASKMOVQ" : "VPMASKMOVD";
         elementSize = w ? 8 : 4;
+        load = opcode == 0x8C;
     } else {
         return std::nullopt;
     }
@@ -72,7 +77,7 @@ std::optional<MaskedStoreOperands> DecodeMaskedStore(const std::uint8_t* data, c
         throw CodegenException("Masked store memory operand has trailing bytes");
     const auto displacementOffset = vex + 5 + (memory.Rm == 4 ? 1 : 0);
     return MaskedStoreOperands{name, elementSize, (data[vex + 2] & 4) != 0, static_cast<std::uint8_t>((~data[vex + 2] >> 3) & 15),
-        std::move(memory), std::vector<std::uint8_t>(data, data + length), displacementOffset};
+        std::move(memory), std::vector<std::uint8_t>(data, data + length), displacementOffset, load};
 }
 
 void EmitMaskedStore(StubBodyBuilder& body, const MaskedStoreOperands& operands) {
@@ -91,7 +96,10 @@ void EmitMaskedStore(StubBodyBuilder& body, const MaskedStoreOperands& operands)
         std::vector<std::uint8_t> probes;
         for (const auto offset : {element * operands.ElementSize, element * operands.ElementSize + operands.ElementSize - 1u}) {
             probes.insert(probes.end(), probePrefixes.begin(), probePrefixes.end());
-            probes.insert(probes.end(), {0xF0, 0x80, 0x48, static_cast<std::uint8_t>(offset), 0x00});
+            if (operands.Load)
+                probes.insert(probes.end(), {0x80, 0x78, static_cast<std::uint8_t>(offset), 0x00});
+            else
+                probes.insert(probes.end(), {0xF0, 0x80, 0x48, static_cast<std::uint8_t>(offset), 0x00});
         }
         body.Raw(std::array<std::uint8_t, 5>{0xF6, 0xC1, static_cast<std::uint8_t>(1u << element), 0x74, static_cast<std::uint8_t>(probes.size())});
         body.Raw(probes);

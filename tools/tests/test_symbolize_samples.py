@@ -731,6 +731,42 @@ class SymbolizeSamplesTests(unittest.TestCase):
         self.assertIn("13 260.0%  libSceAgcDriver.prx!short", inclusive[0])
         self.assertIn("5 100.0%  libSceAgcDriver.prx!AgcDriver_long_function_name", inclusive[1])
 
+    def test_summary_rejects_mixed_unheaded_and_process_thread_addresses(self):
+        samples = self.root / "mixed-threads.txt"
+        samples.write_text("module.prx 0x1010 5 5\n"
+                           "thread 1 samples 10\n  module.prx 0x1010 10 10\n", encoding="utf-8")
+        command = [sys.executable, symbolize_samples.__file__, str(samples), "--libs", str(self.libs)]
+        for options in ([], ["--json"]):
+            with self.subTest(options=options):
+                result = subprocess.run(command + options, capture_output=True, text=True, timeout=5)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("mixes single-thread and process-thread address records", result.stderr)
+
+        samples.write_text("thread 1 samples 10\n  module.prx 0x1010 10 10\n", encoding="utf-8")
+        result = subprocess.run(command, capture_output=True, text=True, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("10 samples", result.stdout)
+        self.assertIn("100.0%", result.stdout)
+
+    def test_summary_rejects_mixed_unheaded_and_process_thread_addresses(self):
+        samples = self.root / "mixed-threads.txt"
+        samples.write_text("module.prx 0x1010 5 5\n"
+                           "thread 1 samples 10\n  module.prx 0x1010 10 10\n", encoding="utf-8")
+        command = [sys.executable, symbolize_samples.__file__, str(samples), "--libs", str(self.libs)]
+        for options in ([], ["--json"]):
+            with self.subTest(options=options):
+                result = subprocess.run(command + options, capture_output=True, text=True, timeout=5)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("mixes single-thread and process-thread address records", result.stderr)
+
+        samples.write_text("thread 1 samples 10\n  module.prx 0x1010 10 10\n", encoding="utf-8")
+        result = subprocess.run(command, capture_output=True, text=True, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("10 samples", result.stdout)
+        self.assertIn("100.0%", result.stdout)
+
     def test_address_file_rejects_nonhexadecimal_offsets(self):
         samples = self.root / "bad-address.txt"
         for offset in ("0xNOTHEX", "0x", "0x101g", "1011"):
@@ -1074,8 +1110,7 @@ class SymbolizeSamplesTests(unittest.TestCase):
 
         address = self.root / "unicode-address.txt"
         address.write_text(
-            "# 9 samples\n"
-            + header
+            header
             + "thread 7 samples 9\n"
             + f"  {unicode_name} 0x1011 4 9\n"
             + f"  {unicode_name} 0x1045 0 5\n",
@@ -2001,6 +2036,22 @@ class WindowHelperTests(unittest.TestCase):
         self.assertEqual(report["samples"], 4)
         self.assertEqual(report["self"], [{"symbol": "WORK", "count": 3}])
         self.assertEqual(report["modules"], [])
+
+    def test_top_sample_report_exposes_omitted_self_symbol_coverage(self):
+        samples = symbolize_samples.Samples()
+        samples.total["samples"] = 100
+        samples.self_counts = collections.Counter({("a.dll", "0x10"): 50,
+                                                   ("b.dll", "0x20"): 25,
+                                                   ("c.dll", "0x30"): 5})
+        samples.inclusive = samples.self_counts.copy()
+
+        lines = symbolize_samples.summarize(FakeSymbolizer(), samples, top=1)
+        report = symbolize_samples.json_report(FakeSymbolizer(), samples, top=1)
+
+        self.assertIn("self ranking omitted: 2 symbols (30 samples)", lines)
+        self.assertEqual(report["samples"], 100)
+        self.assertEqual(report["self_omitted"], {"symbols": 2, "samples": 30})
+        self.assertEqual(sum(row["count"] for row in report["self"]) + report["self_omitted"]["samples"], 80)
 class HeaderWindowTests(unittest.TestCase):
     def test_read_headers_marks_a_repeated_module_name_as_ambiguous(self):
         for repeated in (

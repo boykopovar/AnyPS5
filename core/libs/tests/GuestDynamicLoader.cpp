@@ -1,5 +1,6 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
+#include "prx/libc/include/GuestErrno.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <array>
 #include <cerrno>
@@ -255,7 +256,13 @@ int main(int argc, char** argv) {
     using MainFunction = int (APS5_VABI *)(int, int);
     Require(reinterpret_cast<MainFunction>(mainSymbol)(6, 7) == 42);
     Require(sceKernelDlsym(0, "GuestDefaultScopeOnly", reinterpret_cast<void**>(static_cast<std::uintptr_t>(0x10))) == static_cast<int>(0x8002000eu));
-    Require(sceKernelDlsym(0, "anyps5_missing_main_symbol", &mainSymbol) == static_cast<int>(0x80020003u));
+    for (const int handle : {0, -1}) {
+        void* untouched = &mainSymbol;
+        *__error_nid_postfix() = 77;
+        Require(sceKernelDlsym(handle, "anyps5_missing_main_symbol", &untouched) == static_cast<int>(0x80020003u));
+        Require(*__error_nid_postfix() == 3);
+        Require(untouched == &mainSymbol);
+    }
     dlerror_nid_postfix();
 
     void* executable = dlopen_nid_postfix(nullptr, 2);

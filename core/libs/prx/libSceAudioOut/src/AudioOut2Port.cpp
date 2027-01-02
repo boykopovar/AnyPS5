@@ -223,13 +223,9 @@ AudioOut2Grain AudioOut2CaptureGrain(const AudioOut2Context& context, bool snaps
         }
         if (data != nullptr) {
             AudioOut2CapturedPort captured{index, port.generation, data, {}, {}, port.objectGain};
-            if (setPcm != nullptr) {
-                captured.pcm = *setPcm;
-                std::copy_n(port.volume, port.channels, captured.volume.begin());
-            } else if (snapshot) {
-                if (!ReadPortGrain(captured.pcm, port, data, context.grain)) continue;
-                std::copy_n(port.volume, port.channels, captured.volume.begin());
-            }
+            if (setPcm != nullptr) captured.pcm = *setPcm;
+            else if (snapshot && !ReadPortGrain(captured.pcm, port, data, context.grain)) continue;
+            std::copy_n(port.volume, port.channels, captured.volume.begin());
             grain.push_back(std::move(captured));
         }
     }
@@ -252,7 +248,7 @@ std::uint32_t AudioOut2MixPorts(const AudioOut2Context& context, const AudioOut2
             data = pcm.data();
         }
         const auto route = AudioOut2RouteForPort(port.type, port.channels);
-        const float* volume = captured.pcm.empty() ? port.volume : captured.volume.data();
+        const float* volume = captured.volume.data();
         if (IsMonoObjectPort(port)) AccumulateObject(port, data, out, frames, volume[0], captured.objectGain);
         else if (route == AudioOut2Route::Main) AccumulatePort(port, data, out, frames, volume, 1.0f);
         else if (context.padDevice == 0 && route == AudioOut2Route::PadSpeaker) AccumulatePort(port, data, out, frames, volume, context.padSpeakerFallbackGain);
@@ -280,13 +276,13 @@ static bool MarkBufferReused(const AudioOut2Port& setter) {
     if (setter.data == nullptr) return false;
     bool shared = false;
     for (auto& port : g_ports) {
-        if (!port.used || &port == &setter || port.context != setter.context) continue;
+        if (!port.used || port.context != setter.context) continue;
         for (auto& queued : port.queuedData) {
             if (queued.data != setter.data) continue;
             queued.reused = true;
-            shared = true;
+            if (&port != &setter) shared = true;
         }
-        if (port.repeatedData == setter.data) port.repeatedReused = true;
+        if (&port != &setter && port.repeatedData == setter.data) port.repeatedReused = true;
     }
     return shared;
 }
@@ -343,8 +339,13 @@ int APS5_VABI sceAudioOut2PortCreate(AudioOut2ContextHandle ctx, const AudioOut2
     }
     std::lock_guard lock(g_portsLock);
     if (AudioOut2FindContext(ctx) != context) return SCE_AUDIO_OUT2_ERROR_INVALID_HANDLE;
+    if (fold == nullptr || sampleType > 1 || (local.port_type != PORT_TYPE_MAIN && (local.data_format & ~FORMAT_FIELDS_MASK) != 0)) {
+        throw std::runtime_error("sceAudioOut2PortCreate: data format 0x" + [&] { char text[16]; std::snprintf(text, sizeof(text), "%x", local.data_format); return std::string(text); }() + " is not implemented");
+    }
     std::size_t index = 0;
     while (index < g_ports.size() && g_ports[index].used) index++;
+    const auto handle = static_cast<AudioOut2PortHandle>(index) + 1;
+    if (!writePort(handle)) return SCE_AUDIO_OUT2_ERROR_INVALID_ARGUMENT;
     if (index == g_ports.size()) g_ports.emplace_back();
     auto& entry = g_ports[index];
     entry = AudioOut2Port{};
@@ -357,16 +358,7 @@ int APS5_VABI sceAudioOut2PortCreate(AudioOut2ContextHandle ctx, const AudioOut2
     entry.flags = local.flags;
     entry.channels = channels;
     entry.fold = fold;
-    if (entry.fold == nullptr || sampleType > 1 || (local.port_type != PORT_TYPE_MAIN && (local.data_format & ~FORMAT_FIELDS_MASK) != 0)) {
-        entry = AudioOut2Port{};
-        throw std::runtime_error("sceAudioOut2PortCreate: data format 0x" + [&] { char text[16]; std::snprintf(text, sizeof(text), "%x", local.data_format); return std::string(text); }() + " is not implemented");
-    }
     entry.int16 = sampleType == 1;
-    const auto handle = static_cast<AudioOut2PortHandle>(index) + 1;
-    if (!writePort(handle)) {
-        entry = AudioOut2Port{};
-        return SCE_AUDIO_OUT2_ERROR_INVALID_ARGUMENT;
-    }
     AUDIOOUT2_TRACE("t=%.3f PortCreate ctx=%llx -> port %llu: type=0x%x data_format=0x%x (%u float ch) sampling_freq=%u flags=0x%x user=%llx\n",
         AudioOut2TraceSeconds(), static_cast<unsigned long long>(ctx), static_cast<unsigned long long>(handle), local.port_type, local.data_format,
         entry.channels, local.sampling_freq, local.flags, static_cast<unsigned long long>(local.user_handle));
@@ -383,7 +375,7 @@ int APS5_VABI sceAudioOut2PortDestroy(AudioOut2PortHandle port) try {
     const AudioOutCall call;
     std::lock_guard lock(g_portsLock);
     auto* entry = FromHandle(port);
-    if (!entry) return SCE_AUDIO_OUT2_ERROR_INVALID_HANDLE;
+    if (!entry) return port != 0 && port <= g_ports.size() ? SCE_AUDIO_OUT2_ERROR_PORT_ALREADY_DESTROYED : SCE_AUDIO_OUT2_ERROR_INVALID_HANDLE;
     AUDIOOUT2_TRACE("t=%.3f PortDestroy port %llu (data sets %llu)\n", AudioOut2TraceSeconds(), static_cast<unsigned long long>(port), static_cast<unsigned long long>(entry->dataSets));
     *entry = AudioOut2Port{};
     return 0;
@@ -411,10 +403,11 @@ int APS5_VABI sceAudioOut2PortGetState(AudioOut2PortHandle port, AudioOut2PortSt
 
 int APS5_VABI sceAudioOut2PortSetAttributes(AudioOut2PortHandle port, const AudioOut2Attribute* attributes, uint32_t num) try {
     const AudioOutCall call;
+    constexpr int ErrorInvalidParam = static_cast<int>(0x80268001);
+    if (num == 0 || attributes == nullptr) return ErrorInvalidParam;
     std::lock_guard lock(g_portsLock);
     auto* entry = FromHandle(port);
     if (!entry) return SCE_AUDIO_OUT2_ERROR_INVALID_HANDLE;
-    if (!attributes && num != 0) return SCE_AUDIO_OUT2_ERROR_INVALID_ARGUMENT;
     for (uint32_t index = 0; index < num; index++) {
         AudioOut2Attribute attribute{};
         if (!ReadGuestPortBytes(&attribute, attributes + index, sizeof(attribute))) return SCE_AUDIO_OUT2_ERROR_INVALID_ARGUMENT;

@@ -14,7 +14,7 @@ namespace AgcDriver::DriverDetail {
 void Driver::flushBetweenPackets(std::uint32_t queue, std::uint32_t header, bool labelPacket) {
     static const bool packetFlush = !LabelBatchSubmit() && std::getenv("APS5_NO_LABEL_PACKET_FLUSH") == nullptr;
     static const bool ownLock = std::getenv("APS5_LABEL_OWN_LOCK") != nullptr;
-    static std::atomic<std::uint64_t> packetFlushes{0}, deadlineFlushes{0}, capFlushes{0}, boundaryReaps{0}, overdueLocks{0};
+    static std::atomic<std::uint64_t> packetFlushes{0}, deadlineFlushes{0}, capFlushes{0}, idleFlushes{0}, boundaryReaps{0}, overdueLocks{0};
     auto& deferred = deferredLabels();
     const bool queued = !deferred.labels.empty();
     const bool queuedTable = queued && QueuedLabelTable();
@@ -50,7 +50,8 @@ void Driver::flushBetweenPackets(std::uint32_t queue, std::uint32_t header, bool
     const auto work = Graphics::Recorder::RecordedWorkSinceSubmit();
     const bool capped = !submit && !record && batchCap() != 0 && work >= batchCap();
     const bool reap = !submit && !record && !capped && reapDue && (reapEachPacket() || now - LastReapTry::Get() >= ReapInterval);
-    if (!submit && !record && !capped && !reap) {
+    const bool probe = !submit && !record && !recordAtLock && !capped && batchIdleCap() != 0 && !(DrawPipeline::Active() && DrawPipeline::Queue0().Busy()) && Graphics::Recorder::IdleProbeDue(batchIdleCap());
+    if (!submit && !record && !capped && !reap && !probe) {
         if (recordAtLock) ++recordTriesSkipped;
         return;
     }
@@ -63,7 +64,7 @@ void Driver::flushBetweenPackets(std::uint32_t queue, std::uint32_t header, bool
     std::unique_lock gpuLock(GuestMemory::GpuMutex(), std::defer_lock);
 
     if (record) GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Label);
-    else if (submit || capped) GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Flush);
+    else if (submit || capped || probe) GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Flush);
 
     bool outright = needsRecord;
     if (LabelBatchSubmit()) {
@@ -77,7 +78,7 @@ void Driver::flushBetweenPackets(std::uint32_t queue, std::uint32_t header, bool
     if (outright) {
         gpuLock.lock();
     } else if (!gpuLock.try_lock()) {
-        ++triesFailed[record ? TryLabel : submit || capped ? TryFlush : TryReap];
+        ++triesFailed[record ? TryLabel : submit || capped || probe ? TryFlush : TryReap];
         if (selfLocking && record) ++packetLockDeferred;
         else if (selfLocking && submit) ++packetSubmitDeferred;
         return;
@@ -90,24 +91,26 @@ void Driver::flushBetweenPackets(std::uint32_t queue, std::uint32_t header, bool
         if ((!labelPacket && packetFlush) || deferredDue) submit = true;
     }
     if (localDevice == nullptr) return;
-    if (submit || capped) {
+    if (reap) {
+        localDevice->ReapRecorded();
+        ++boundaryReaps;
+    }
+    if (submit || capped || probe) {
         const auto currentPending = Graphics::Recorder::PendingLabelSince();
         const bool currentCap = batchCap() != 0 && Graphics::Recorder::RecordedWorkSinceSubmit() >= batchCap();
         const bool currentDeadline = currentPending.has_value() && pendingLabelDue(std::chrono::steady_clock::now(), labelIdleDeadline());
         const bool currentPacket = currentPending.has_value() && !labelPacket && packetFlush;
         const bool labelDeadline = currentDeadline || (currentPending.has_value() && deferredDue);
-        if (!currentCap && !currentPacket && !labelDeadline) return;
-        const auto submitCause = currentPacket ? SubmitCause::Other : labelDeadline ? SubmitCause::LabelDeadline : SubmitCause::BatchCap;
-        {
-            const PerformanceTrace::SubmitCauseScope cause(submitCause);
+        const bool idle = probe && !currentCap && !currentPacket && !labelDeadline && submitIfGpuIdle(*localDevice, queue == 0);
+        if (!currentCap && !currentPacket && !labelDeadline && !idle) return;
+        if (!idle) {
+            const PerformanceTrace::SubmitCauseScope cause(currentPacket ? SubmitCause::Other : labelDeadline ? SubmitCause::LabelDeadline : SubmitCause::BatchCap);
             localDevice->SubmitRecorded(queue == 0);
         }
         if (currentPacket) ++packetFlushes;
         else if (labelDeadline) ++deadlineFlushes;
+        else if (idle) ++idleFlushes;
         else ++capFlushes;
-    } else if (reap) {
-        localDevice->ReapRecorded();
-        ++boundaryReaps;
     }
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
 
@@ -118,7 +121,7 @@ void Driver::flushBetweenPackets(std::uint32_t queue, std::uint32_t header, bool
     lastReport = reportNow;
     const auto stores = Graphics::Recorder::StoreCounts();
     const auto failed = [](TrySite site) { return static_cast<unsigned long long>(triesFailed[site].load()); };
-    AgcDriver::ProfilePrint_nid_no_patch("[labels] batch flushes between packets: %llu at the next packet, %llu by deadline, %llu by size cap (%llu well overdue, waited for the mutex); %llu boundary reaps; record tries skipped (self-locking next) %llu; failed tries: label %llu, flush %llu, reap %llu, poll %llu, idle %llu, capture %llu, poll-record %llu; at the packet's own lock: %llu label groups (%.0f ms), %llu submits (%.0f ms incl. queue 0's reaps), left to it by a failed try: %llu groups, %llu submits; after a capture: %llu groups recorded by a try, %llu packets redone for a queued label over the capture, %llu for captured memory that changed before recording; capture checks %llu run, %llu skipped (no unlanded wait); %llu suspend points; stores: %llu in %llu runs (%llu joined, %llu replaced, %llu WAW barriers, %llu joins refused; %llu runs recorded at submit, %llu in place before a writer or reader); DCC key stores: %llu queued in %llu runs (%llu before a writer, %llu joined a queued range, %llu guarded, %llu key blocks left to a later CPU store); queued labels: %llu noted (%llu over a recorded entry), %llu same-queue wait hits, %llu groups recorded from a poll loop, %llu from the flush hook (%llu hook accesses, %llu inside a completion skipped)\n", static_cast<unsigned long long>(packetFlushes.load()), static_cast<unsigned long long>(deadlineFlushes.load()), static_cast<unsigned long long>(capFlushes.load()), static_cast<unsigned long long>(overdueLocks.load()), static_cast<unsigned long long>(boundaryReaps.load()), static_cast<unsigned long long>(recordTriesSkipped.load()), failed(TryLabel), failed(TryFlush), failed(TryReap), failed(TryPoll), failed(TryIdle), failed(TryCapture), failed(TryPollRecord), static_cast<unsigned long long>(packetLockRecords.load()), packetLockRecordUs.load() / 1000.0, static_cast<unsigned long long>(packetLockSubmits.load()), packetLockSubmitUs.load() / 1000.0, static_cast<unsigned long long>(packetLockDeferred.load()), static_cast<unsigned long long>(packetSubmitDeferred.load()), static_cast<unsigned long long>(captureTryRecords.load()), static_cast<unsigned long long>(captureRetries.load()), static_cast<unsigned long long>(captureChangeRetries.load()), static_cast<unsigned long long>(captureChecks.load()), static_cast<unsigned long long>(captureChecksSkipped.load()), static_cast<unsigned long long>(suspendPoints.load()), static_cast<unsigned long long>(stores.stores), static_cast<unsigned long long>(stores.runs), static_cast<unsigned long long>(stores.joined), static_cast<unsigned long long>(stores.replaced), static_cast<unsigned long long>(stores.wawBarriers), static_cast<unsigned long long>(stores.joinsRefused), static_cast<unsigned long long>(stores.runsAtSubmit), static_cast<unsigned long long>(stores.runsForced), static_cast<unsigned long long>(stores.keyStores), static_cast<unsigned long long>(stores.keyStoreRuns), static_cast<unsigned long long>(stores.keyStoreRunsForWriter), static_cast<unsigned long long>(stores.keyStoresJoined), static_cast<unsigned long long>(stores.keyStoresGuarded), static_cast<unsigned long long>(stores.keyBlocksLeftToCpu), static_cast<unsigned long long>(stores.queuedNoted), static_cast<unsigned long long>(stores.queuedOverRecorded), static_cast<unsigned long long>(stores.queuedHits), static_cast<unsigned long long>(pollLabelRecords.load()), static_cast<unsigned long long>(hookLabelRecords.load()), static_cast<unsigned long long>(stores.queuedHookRecords), static_cast<unsigned long long>(stores.queuedHookInCompletion));
+    AgcDriver::ProfilePrint_nid_no_patch("[labels] batch flushes between packets: %llu at the next packet, %llu by deadline, %llu by size cap, %llu on an idle GPU (%llu well overdue, waited for the mutex); %llu boundary reaps; record tries skipped (self-locking next) %llu; failed tries: label %llu, flush %llu, reap %llu, poll %llu, idle %llu, capture %llu, poll-record %llu; at the packet's own lock: %llu label groups (%.0f ms), %llu submits (%.0f ms incl. queue 0's reaps), left to it by a failed try: %llu groups, %llu submits; after a capture: %llu groups recorded by a try, %llu packets redone for a queued label over the capture, %llu for captured memory that changed before recording; capture checks %llu run, %llu skipped (no unlanded wait); %llu suspend points; stores: %llu in %llu runs (%llu joined, %llu replaced, %llu WAW barriers, %llu joins refused; %llu runs recorded at submit, %llu in place before a writer or reader); DCC key stores: %llu queued in %llu runs (%llu before a writer, %llu joined a queued range, %llu guarded, %llu key blocks left to a later CPU store); queued labels: %llu noted (%llu over a recorded entry), %llu same-queue wait hits, %llu groups recorded from a poll loop, %llu from the flush hook (%llu hook accesses, %llu inside a completion skipped)\n", static_cast<unsigned long long>(packetFlushes.load()), static_cast<unsigned long long>(deadlineFlushes.load()), static_cast<unsigned long long>(capFlushes.load()), static_cast<unsigned long long>(idleFlushes.load()), static_cast<unsigned long long>(overdueLocks.load()), static_cast<unsigned long long>(boundaryReaps.load()), static_cast<unsigned long long>(recordTriesSkipped.load()), failed(TryLabel), failed(TryFlush), failed(TryReap), failed(TryPoll), failed(TryIdle), failed(TryCapture), failed(TryPollRecord), static_cast<unsigned long long>(packetLockRecords.load()), packetLockRecordUs.load() / 1000.0, static_cast<unsigned long long>(packetLockSubmits.load()), packetLockSubmitUs.load() / 1000.0, static_cast<unsigned long long>(packetLockDeferred.load()), static_cast<unsigned long long>(packetSubmitDeferred.load()), static_cast<unsigned long long>(captureTryRecords.load()), static_cast<unsigned long long>(captureRetries.load()), static_cast<unsigned long long>(captureChangeRetries.load()), static_cast<unsigned long long>(captureChecks.load()), static_cast<unsigned long long>(captureChecksSkipped.load()), static_cast<unsigned long long>(suspendPoints.load()), static_cast<unsigned long long>(stores.stores), static_cast<unsigned long long>(stores.runs), static_cast<unsigned long long>(stores.joined), static_cast<unsigned long long>(stores.replaced), static_cast<unsigned long long>(stores.wawBarriers), static_cast<unsigned long long>(stores.joinsRefused), static_cast<unsigned long long>(stores.runsAtSubmit), static_cast<unsigned long long>(stores.runsForced), static_cast<unsigned long long>(stores.keyStores), static_cast<unsigned long long>(stores.keyStoreRuns), static_cast<unsigned long long>(stores.keyStoreRunsForWriter), static_cast<unsigned long long>(stores.keyStoresJoined), static_cast<unsigned long long>(stores.keyStoresGuarded), static_cast<unsigned long long>(stores.keyBlocksLeftToCpu), static_cast<unsigned long long>(stores.queuedNoted), static_cast<unsigned long long>(stores.queuedOverRecorded), static_cast<unsigned long long>(stores.queuedHits), static_cast<unsigned long long>(pollLabelRecords.load()), static_cast<unsigned long long>(hookLabelRecords.load()), static_cast<unsigned long long>(stores.queuedHookRecords), static_cast<unsigned long long>(stores.queuedHookInCompletion));
 }
 
 }

@@ -138,6 +138,30 @@ int main() {
         gds.bindings.push_back(gdsBinding);
         const auto gdsRanges = AgcDriver::DriverDetail::DispatchWriteRanges(gds, bounded);
         Require(bounded && Contains(gdsRanges, AgcDriver::Pm4::GdsAddress(), AgcDriver::Pm4::GdsAddress() + AgcDriver::Pm4::GdsBytes), "a GDS dispatch is unbounded or misses the GDS range");
+        struct Buffer {
+            std::uint64_t base;
+            std::uint32_t bytes;
+            Range whole;
+        };
+        constexpr std::uint64_t stored = 0x600000000ull;
+        for (const auto& buffer : {Buffer{stored, 5u, {stored, stored + 8u}}, Buffer{stored + 2u, 5u, {stored, stored + 8u}}, Buffer{stored + 4u, 8u, {stored + 4u, stored + 12u}}}) {
+            const auto name = std::to_string(buffer.bytes) + " bytes at +" + std::to_string(buffer.base - stored);
+            ShaderRecompiler::DescriptorBinding bufferBinding;
+            bufferBinding.kind = ShaderRecompiler::DescriptorKind::StorageBuffer;
+            bufferBinding.role = ShaderRecompiler::DescriptorRole::GuestBuffers;
+            bufferBinding.count = 1;
+            bufferBinding.guestDescriptor = {static_cast<std::uint32_t>(buffer.base), static_cast<std::uint32_t>(buffer.base >> 32u), buffer.bytes, 0u};
+            bufferBinding.bufferWritten = {true};
+            ShaderRecompiler::RecompileResult buffers;
+            buffers.bindings.push_back(bufferBinding);
+            const std::array<AgcDriver::Graphics::CompiledShader, 1> users{{{ShaderRecompiler::ShaderStage::Fragment, &buffers, 0}}};
+            const Ranges expected{buffer.whole};
+            Require(DrawWriteRanges(state, users, true) == expected, "a draw storing to a buffer of " + name + " does not write its whole DWORDs");
+            Require(AgcDriver::DriverDetail::DispatchWriteRanges(buffers, bounded) == expected && bounded, "a dispatch storing to a buffer of " + name + " does not write its whole DWORDs");
+            buffers.bindings[0].bufferWritten = {false};
+            Require(DrawWriteRanges(state, users, true).empty(), "a draw reading a buffer of " + name + " writes it");
+            Require(AgcDriver::DriverDetail::QueuedDrawReadRanges({}, users) == expected, "a queued draw reading a buffer of " + name + " does not read its whole DWORDs");
+        }
         AgcDriver::Graphics::State targets{};
         targets.hasColorTarget = true;
         auto& color = targets.color;
@@ -254,6 +278,126 @@ int main() {
         drawGds.bindings.push_back(bound(ShaderRecompiler::DescriptorRole::Gds));
         auto missingWords = imageWriter;
         missingWords.bindings[0].count = 3;
+        const auto dispatchReads = AgcDriver::DriverDetail::DispatchReadRanges(program);
+        Require(Contains(dispatchReads, written, written + surfaceBytes), "an image a dispatch binds is not a dispatch read range");
+        for (const std::uint32_t format : {0u, 0x1ffu}) {
+            for (const auto kind : {ShaderRecompiler::DescriptorKind::SampledImage, ShaderRecompiler::DescriptorKind::StorageImage}) {
+                auto empty = program;
+                empty.bindings[0].kind = kind;
+                empty.bindings[0].count = 1;
+                empty.bindings[0].guestDescriptor[1] = (empty.bindings[0].guestDescriptor[1] & ~(0x1ffu << 20u)) | format << 20u;
+                Require(AgcDriver::DriverDetail::DispatchReadRanges(empty).empty(), "an image without a usable format is a dispatch read range");
+            }
+        }
+        auto partly = program;
+        partly.bindings[0].count = 1;
+        partly.bindings[0].guestDescriptor[1] &= ~(0x1ffu << 20u);
+        partly.bindings.push_back(bound(ShaderRecompiler::DescriptorRole::Gds));
+        const auto located = AgcDriver::DriverDetail::LocatedDispatchWriteRanges(partly);
+        Require(!Contains(located, written, written + surfaceBytes), "a written image without a usable format has a write range");
+        Require(Contains(located, AgcDriver::Pm4::GdsAddress(), AgcDriver::Pm4::GdsAddress() + AgcDriver::Pm4::GdsBytes), "a written image without a usable format hides the other writes of its dispatch");
+        AgcDriver::DriverDetail::SkippedWrites skipped;
+        constexpr std::uint64_t writer = 0x3000;
+        constexpr std::uint64_t reader = 0x2000;
+        constexpr std::uint64_t other = 0x1000;
+        constexpr std::uint64_t later = 0x4000;
+        using Reads = AgcDriver::DriverDetail::SkippedWrites::Ranges;
+        const auto holder = [&](std::uint64_t program, const Reads& reads, std::uint64_t frame) -> std::uint64_t {
+            const auto missing = skipped.Writer(program, reads, reads, frame);
+            return missing ? missing->output.first : 0u;
+        };
+        const auto attempt = [&](std::uint64_t program, const Reads& reads, const Reads& writes) {
+            const auto missing = skipped.Writer(program, reads, writes, 5);
+            if (missing) skipped.Note(program, writes, missing->frame, missing);
+            return missing.has_value();
+        };
+        const auto hold = [&](std::uint64_t program, const Reads& ranges) { return attempt(program, ranges, ranges); };
+        skipped.Note(writer, {{0x100, 0x200}}, 5);
+        Require(holder(reader, {{0x1ff, 0x300}}, 5) == writer, "a reader of a skipped dispatch's output is not held");
+        Require(holder(reader, {{0x200, 0x300}}, 5) == 0u, "a reader next to a skipped dispatch's output is held");
+        Require(holder(writer, {{0x100, 0x200}}, 5) == 0u, "a dispatch is held by its own skipped output");
+        Require(holder(reader, {{0x100, 0x200}}, 6) == 0u && skipped.Empty(), "a reader that comes before the skipped dispatch in the next frame is held");
+        skipped.Note(writer, {{0x100, 0x200}}, 5);
+        skipped.Note(writer, {{0x400, 0x500}}, 5);
+        skipped.Forget(writer, {{0x100, 0x200}});
+        Require(holder(reader, {{0x400, 0x500}}, 5) == writer, "running a dispatch releases an output it did not write");
+        Require(holder(reader, {{0x100, 0x200}}, 5) == 0u, "a reader stays held once the skipped dispatch ran");
+        skipped.Forget(writer, {{0x480, 0x600}});
+        Require(holder(reader, {{0x400, 0x500}}, 5) == writer, "a write over a part of a missing output releases all of it");
+        skipped.Forget(writer, {{0x300, 0x600}});
+        Require(holder(reader, {{0x400, 0x500}}, 5) == 0u && skipped.Empty(), "a write that covers a missing output does not release it");
+
+        const Reads shared{{0x100, 0x200}};
+        skipped.Note(writer, shared, 5);
+        Require(hold(reader, shared) && hold(other, shared), "dispatches that read a skipped dispatch's output are not held");
+        Require(!hold(writer, shared), "a dispatch whose pipeline is ready is held by the dispatches that wait for it");
+        Require(hold(later, shared), "a dispatch runs before the held dispatches it reads");
+        skipped.Forget(writer, shared);
+        Require(hold(other, shared) && !hold(reader, shared), "the dispatches held by one that ran are not released in the order they were held");
+        skipped.Forget(reader, shared);
+        Require(!hold(other, shared), "a dispatch stays held once every dispatch before it ran");
+        skipped.Forget(other, shared);
+        skipped.Forget(later, shared);
+        Require(skipped.Empty(), "a missing output outlives the dispatches that missed it");
+
+        skipped.Note(reader, {{0x100, 0x200}, {0x600, 0x700}}, 5);
+        skipped.Note(writer, {{0x400, 0x500}}, 5);
+        Require(hold(other, {{0x100, 0x200}, {0x400, 0x500}}), "a dispatch that reads two skipped dispatches is not held");
+        skipped.Forget(reader, shared);
+        Require(hold(other, {{0x100, 0x200}, {0x400, 0x500}}) && holder(reader, shared, 5) == other, "a dispatch reads the missing output of one that waits for another pipeline");
+        skipped.Forget(writer, {{0x400, 0x500}});
+        Require(hold(reader, shared), "a dispatch reads the missing output of a held one once the dispatch it waited for ran");
+        Require(!hold(other, {{0x100, 0x200}, {0x400, 0x500}}), "a held dispatch stays held once every output it reads is written");
+        skipped.Forget(other, {{0x100, 0x200}, {0x400, 0x500}});
+        skipped.Forget(reader, {{0x100, 0x200}, {0x600, 0x700}});
+        Require(skipped.Empty(), "a missing output outlives the dispatches that missed it");
+
+        skipped.Note(writer, shared, 5);
+        skipped.Note(reader, shared, 5);
+        Require(hold(writer, shared), "a dispatch runs before the later skipped dispatch it reads had a chance to");
+        Require(hold(reader, shared), "a dispatch runs before the earlier skipped dispatch it reads");
+        Require(!hold(writer, shared), "two dispatches that wait for each other both stay held");
+        skipped.Forget(writer, shared);
+        Require(!hold(reader, shared), "the later of two dispatches that waited for each other stays held");
+        skipped.Forget(reader, shared);
+
+        const Reads first{{0x100, 0x200}};
+        const Reads second{{0x300, 0x400}};
+        const Reads third{{0x500, 0x600}};
+        skipped.Note(writer, first, 5);
+        skipped.Note(reader, first, 5);
+        Require(attempt(other, first, second), "a dispatch that reads two skipped dispatches is not held");
+        Require(attempt(writer, second, first), "a dispatch reads the missing output of a held dispatch");
+        Require(attempt(reader, first, first), "a dispatch runs before an earlier one that waits for it through a third");
+        skipped.Forget(writer, first);
+        skipped.Forget(reader, first);
+        skipped.Forget(other, second);
+        Require(skipped.Empty(), "a missing output outlives the dispatches that missed it");
+
+        skipped.Note(writer, first, 5);
+        skipped.Note(reader, second, 5);
+        Require(attempt(writer, second, third), "a dispatch reads the missing output of a skipped one");
+        Require(attempt(reader, first, second), "another output of a skipped dispatch hides the one it still has to write");
+        Require(!attempt(writer, {}, first), "a dispatch that reads nothing is held");
+        skipped.Forget(writer, first);
+        Require(!attempt(reader, first, second), "a dispatch is held by an output that was written");
+        skipped.Forget(reader, second);
+        Require(!attempt(writer, second, third), "a dispatch is held by an output that was written");
+        skipped.Forget(writer, third);
+
+        skipped.Note(writer, first, 5);
+        Require(attempt(reader, first, second) && attempt(writer, second, third), "a dispatch reads the output of one held by another dispatch of its own shader");
+        skipped.Forget(writer, {{0x100, 0x600}});
+        skipped.Forget(reader, second);
+
+        skipped.Note(writer, first, 5);
+        Require(attempt(reader, first, second), "a reader of a skipped dispatch's output is not held");
+        skipped.Forget(writer, first);
+        Require(attempt(other, second, third), "a dispatch reads the missing output of a held one once the dispatch it waited for ran");
+        Require(!attempt(other, second, third), "a dispatch waits more than one turn for a dispatch that nothing builds");
+        skipped.Forget(other, third);
+        skipped.Forget(reader, second);
+        Require(skipped.Empty(), "a missing output outlives the dispatches that missed it");
         missingWords.bindings[0].imageWritten = {true, false, true};
         auto missingReadOnly = missingWords;
         missingReadOnly.bindings[0].imageWritten = {true, false, false};

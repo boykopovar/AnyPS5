@@ -459,6 +459,11 @@ std::vector<Leaf> relocatedLeaves() {
             0x55, 0x48, 0x89, 0xe5, 0x56, 0x48, 0x89, 0x7d, 0x80, 0x48, 0x8b, 0x45, 0xf8, 0x48, 0x03, 0x45,
             0x80, 0xc9, 0xc3,
         }, kA + kB},
+        {"leaf setting its frame pointer after an early return and summing two spills below it", {
+            0x48, 0x85, 0xff, 0x74, 0x21, 0x55, 0x48, 0x89, 0xe5, 0x48, 0x89, 0x7d, 0xf0, 0x48, 0x89, 0x75,
+            0xf8, 0x31, 0xc0, 0xb9, 0x08, 0x00, 0x00, 0x00, 0x48, 0x03, 0x45, 0xf0, 0x48, 0x03, 0x45, 0xf8,
+            0xff, 0xc9, 0x75, 0xf4, 0x5d, 0xc3, 0x31, 0xc0, 0xc3,
+        }, 8 * (kA + kB)},
     };
 }
 
@@ -680,6 +685,20 @@ std::vector<Leaf> switchLeaves() {
     };
 }
 
+std::vector<Leaf> hoistedPackedSwitchLeaves() {
+    return {
+        {"switch with a hoisted lea past a clobber block and adjacent packed jump tables", withScratch({
+            0x48, 0x89, 0x74, 0x24, 0xe0, 0x48, 0xbf, 0, 0, 0, 0, 0, 0, 0, 0,
+            0x48, 0x85, 0xff, 0x75, 0x06, 0x45, 0x31, 0xc9, 0x31, 0xc0, 0xc3,
+            0x4c, 0x8d, 0x0d, 0x2b, 0x00, 0x00, 0x00, 0xeb, 0x05, 0x49, 0x83, 0xc1, 0x08, 0xc3,
+            0x89, 0xd0, 0x83, 0xe0, 0x01, 0x83, 0xf8, 0x01, 0x77, 0x0f,
+            0x49, 0x63, 0x0c, 0x81, 0x4c, 0x01, 0xc9, 0xff, 0xe1,
+            0x89, 0x37, 0xeb, 0x02, 0x89, 0x17,
+            0x48, 0x8b, 0x44, 0x24, 0xe0, 0x8b, 0x0f, 0x48, 0x01, 0xc8, 0xc3,
+        }, 7), kB + (kC & 0xffffffffu)},
+    };
+}
+
 std::vector<std::uintptr_t> storesOf(const std::vector<std::pair<std::size_t, std::size_t>>& ranges) {
     const Codegen::X64InstructionDecoder decoder;
     std::vector<std::uintptr_t> stores;
@@ -734,7 +753,7 @@ Codegen::RedZoneFrameReport runGuardedLeaves(const std::vector<Leaf>& leaves, co
 
 void verifyUnrelocatedLeaves(const std::vector<Leaf>& leaves) {
     const auto image = place(leaves);
-    const auto framing = load(image, true, true);
+    const auto framing = load(image, true, false, true);
     for (std::size_t index = 0; index < leaves.size(); ++index) {
         const auto executed = run(image.Starts[index], false);
         require(executed.Result == leaves[index].Expected,
@@ -790,6 +809,8 @@ int main() {
         require(shrinkWrapped.GuardStubs == 1, "the shrink-wrapped leaf was guarded with " + std::to_string(shrinkWrapped.GuardStubs) + " stubs, not 1");
         const auto switches = runGuardedLeaves(switchLeaves(), {0xef, 0xff, 0xff, 0xff, 0xf3, 0xff, 0xff, 0xff});
         require(switches.ResolvedJumpTables == 2 && switches.IslandStubs == 4, "the switches were guarded after reading " + std::to_string(switches.ResolvedJumpTables) + " jump tables with " + std::to_string(switches.IslandStubs) + " stores reached through padding, not 2 and 4");
+        const auto hoisted = runGuardedLeaves(hoistedPackedSwitchLeaves(), {0xef, 0xff, 0xff, 0xff, 0xf3, 0xff, 0xff, 0xff, 0xe7, 0xff, 0xff, 0xff, 0xeb, 0xff, 0xff, 0xff});
+        require(hoisted.Guarded == 1 && hoisted.Skipped.empty(), "the hoisted packed-table switch leaf was not guarded");
         verifyUnrelocatedLeaves(runTimeAllocationLeaves());
         std::cout << "red-zone framer execution tests passed\n";
         return 0;

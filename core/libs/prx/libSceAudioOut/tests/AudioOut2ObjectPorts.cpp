@@ -233,6 +233,24 @@ void TestPlacementBelongsToItsGrain() {
     }
 }
 
+void TestVolumeBelongsToItsGrain() {
+    for (const bool advance : {true, false}) {
+        for (const auto format : {formatMonoFloat, formatMonoInt16}) {
+            const std::string mode = advance ? " at advance" : " at push";
+            const std::string buffers = format == formatMonoFloat ? " with a shared buffer" : " with separate buffers";
+            Placement left{.position = AudioOut2Position{-1, 0, 0}};
+            Placement right{.position = AudioOut2Position{1, 0, 0}, .volume = 0.25f, .format = format};
+            std::vector<std::vector<Placement>> grains{{left, right}};
+            left.volume = 0.25f;
+            right.volume = 1.0f;
+            grains.push_back({left, right});
+            const auto played = Play(grains, advance);
+            RequireGains("first grain volume" + mode + buffers, played[0], {1, 0.25});
+            RequireGains("second grain volume" + mode + buffers, played[1], {0.25, 1});
+        }
+    }
+}
+
 }
 
 int main() {
@@ -244,5 +262,6 @@ int main() {
     TestAmbisonics(0, 5);
     TestAmbisonics(1, 3);
     TestPlacementBelongsToItsGrain();
+    TestVolumeBelongsToItsGrain();
     return 0;
 }

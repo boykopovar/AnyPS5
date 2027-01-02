@@ -55,6 +55,68 @@ static void CheckPosixFailure(Operation operation, int expectedError, int line) 
 
 #define RequirePosixFailure(operation, error) CheckPosixFailure((operation), (error), __LINE__)
 
+static void CheckInaccessibleBuffer(int reader, int writer, bool positioned) {
+    constexpr std::size_t Page = 0x4000;
+    constexpr std::int32_t KernelEfault = static_cast<std::int32_t>(0x8002000eu);
+    auto* const pages = static_cast<char*>(mmap_nid_postfix(nullptr, 2 * Page, 3, 0x1002, -1, 0));
+    Require(pages != reinterpret_cast<char*>(-1) && mprotect_nid_postfix(pages + Page, Page, 0) == 0);
+#ifdef _WIN32
+    const std::array<char*, 2> buffers{pages + Page, pages + Page - 2};
+#else
+    const std::array<char*, 1> buffers{pages + Page};
+#endif
+    for (char* const buffer : buffers) {
+        const KernelIovec vector{buffer, 4};
+        RequirePosixFailure([&] { return write_nid_postfix(writer, buffer, 4); }, EFAULT);
+        RequirePosixFailure([&] { return writev_nid_postfix(writer, &vector, 1); }, EFAULT);
+        Require(sceKernelWrite(writer, buffer, 4) == KernelEfault && sceKernelWritev(writer, &vector, 1) == KernelEfault);
+        if (reader >= 0) {
+            RequirePosixFailure([&] { return read_nid_postfix(reader, buffer, 4); }, EFAULT);
+            RequirePosixFailure([&] { return readv_nid_postfix(reader, &vector, 1); }, EFAULT);
+            Require(sceKernelRead(reader, buffer, 4) == KernelEfault && sceKernelReadv(reader, &vector, 1) == KernelEfault);
+        }
+        if (!positioned) continue;
+        RequirePosixFailure([&] { return pwrite_nid_disambig1_nid_postfix(writer, buffer, 4, 0); }, EFAULT);
+        RequirePosixFailure([&] { return pwritev_nid_postfix(writer, &vector, 1, 0); }, EFAULT);
+        Require(sceKernelPwrite(writer, buffer, 4, 0) == KernelEfault && sceKernelPwritev(writer, &vector, 1, 0) == KernelEfault);
+        RequirePosixFailure([&] { return pread_nid_postfix(reader, buffer, 4, 0); }, EFAULT);
+        RequirePosixFailure([&] { return preadv_nid_postfix(reader, &vector, 1, 0); }, EFAULT);
+        Require(sceKernelPread(reader, buffer, 4, 0) == KernelEfault && sceKernelPreadv(reader, &vector, 1, 0) == KernelEfault);
+    }
+    Require(munmap_nid_postfix(pages, 2 * Page) == 0);
+}
+
+static void CheckInaccessibleBuffers(const char* path) {
+    char data[8]{};
+    for (const int flags : {SCE_KERNEL_O_RDWR | SCE_KERNEL_O_CREAT | SCE_KERNEL_O_TRUNC, SCE_KERNEL_O_RDWR | SCE_KERNEL_O_APPEND}) {
+        const int file = sceKernelOpen(path, flags, 0600);
+        Require(file >= 0 && sceKernelPwrite(file, "12345678", 8, 0) == 8 && lseek_nid_postfix(file, 0, SEEK_SET) == 0);
+        CheckInaccessibleBuffer(file, file, true);
+        Require(lseek_nid_postfix(file, 0, SEEK_CUR) == 0 && read_nid_postfix(file, data, 8) == 8 && std::memcmp(data, "12345678", 8) == 0);
+        Require(close_nid_postfix(file) == 0);
+    }
+    Require(unlink_nid_postfix(path) == 0);
+    const int shared = shm_open_nid_postfix(reinterpret_cast<const char*>(1), 2, 0600);
+    Require(shared >= 0 && ftruncate_nid_postfix(shared, 0x4000) == 0);
+    CheckInaccessibleBuffer(shared, shared, true);
+    Require(close_nid_postfix(shared) == 0);
+    int ends[2]{};
+    Require(pipe_nid_postfix(ends) == 0 && write_nid_postfix(ends[1], "12345678", 8) == 8);
+    CheckInaccessibleBuffer(ends[0], ends[1], false);
+    Require(read_nid_postfix(ends[0], data, 8) == 8 && std::memcmp(data, "12345678", 8) == 0);
+    Require(close_nid_postfix(ends[0]) == 0 && close_nid_postfix(ends[1]) == 0);
+    const int null = sceKernelOpen("/dev/null", SCE_KERNEL_O_RDWR, 0);
+    auto* const page = static_cast<char*>(mmap_nid_postfix(nullptr, 0x4000, 0, 0x1002, -1, 0));
+    const KernelIovec discarded{page, 4};
+    Require(null >= 0 && page != reinterpret_cast<char*>(-1));
+    Require(write_nid_postfix(null, page, 4) == 4 && sceKernelWrite(null, page, 4) == 4 && writev_nid_postfix(null, &discarded, 1) == 4);
+    Require(munmap_nid_postfix(page, 0x4000) == 0 && close_nid_postfix(null) == 0);
+#ifdef _WIN32
+    CheckInaccessibleBuffer(-1, 1, false);
+    CheckInaccessibleBuffer(-1, 2, false);
+#endif
+}
+
 static constexpr int SeekData = 3;
 static constexpr int SeekHole = 4;
 static constexpr int GuestEnxio = 6;
@@ -162,6 +224,7 @@ int main() {
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     Require(std::filesystem::create_directory(root));
     SeeksDataAndHoles(root);
+    CheckInaccessibleBuffers((root / "inaccessible.txt").string().c_str());
     const auto file = root / "scalar.txt";
     { std::ofstream stream(file, std::ios::binary); stream << "posix"; }
     const auto fileName = file.string();
@@ -225,6 +288,27 @@ int main() {
     RequirePosixFailure([&] { return pwrite_nid_disambig1_nid_postfix(descriptor, payload, oversized, 0); }, EINVAL);
     RequirePosixFailure([&] { return read_nid_postfix(-1, buffer, oversized); }, EINVAL);
     RequirePosixFailure([&] { return write_nid_postfix(-1, payload, -1); }, EINVAL);
+    {
+        constexpr auto kernelEinval = static_cast<std::int32_t>(0x80020016u);
+        int ends[2]{};
+        const int null = sceKernelOpen("/dev/null", SCE_KERNEL_O_RDWR, 0);
+        Require(pipe_nid_postfix(ends) == 0 && null >= 0);
+        for (const auto count : {oversized, std::numeric_limits<std::size_t>::max()}) {
+            for (const int source : {descriptor, ends[0], null, 0, -1}) {
+                *guestErrno = EACCES;
+                Require(sceKernelRead(source, buffer, count) == kernelEinval && *guestErrno == EINVAL);
+                *guestErrno = EACCES;
+                Require(sceKernelPread(source, buffer, count, 0) == kernelEinval && *guestErrno == EINVAL);
+            }
+            for (const int target : {descriptor, ends[1], null, 1, -1}) {
+                *guestErrno = EACCES;
+                Require(sceKernelWrite(target, payload, count) == kernelEinval && *guestErrno == EINVAL);
+                *guestErrno = EACCES;
+                Require(sceKernelPwrite(target, payload, count, 0) == kernelEinval && *guestErrno == EINVAL);
+            }
+        }
+        Require(close_nid_postfix(ends[0]) == 0 && close_nid_postfix(ends[1]) == 0 && close_nid_postfix(null) == 0);
+    }
     RequirePosixFailure([&] { return pread_nid_postfix(-1, buffer, 1, 0); }, EBADF);
     RequirePosixFailure([&] { return pwrite_nid_disambig1_nid_postfix(-1, payload, 1, 0); }, EBADF);
     RequirePosixFailure([&] { return pread_nid_postfix(descriptor, buffer, 1, -1); }, EINVAL);

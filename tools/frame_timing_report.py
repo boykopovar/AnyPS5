@@ -9,8 +9,8 @@ import os
 import re
 import sys
 
-METRIC = re.compile(r' ((?:Async\.)?[A-Za-z0-9_:.\-]+)=\(([0-9]+),([0-9.]+),([0-9.]+)(?:,([0-9]+))?\)')
-FLIP = re.compile(r' flip_complete_at_ms=([0-9.]+)')
+METRIC = re.compile(r' ((?:Async\.)?[A-Za-z0-9_:.\-]+)=\(([0-9]+),([0-9.]+),([0-9.]+)(?:,([0-9]+))?\)(?=\s|$)')
+FLIP = re.compile(r' flip_complete_at_ms=(\S*)')
 FLIP_INTERVAL = re.compile(r' flip_interval_ms=(\S*)')
 FRAME_FIELDS = re.compile(r' (frame|output)=([0-9]+)(?=\s|$)')
 
@@ -66,6 +66,8 @@ def summarize(lines, start=0.0, end=None, *, outlier_limit=None, output_handle=N
         flip = FLIP.search(line)
         if flip is None:
             continue
+        if not re.fullmatch(r'[0-9]+(?:\.[0-9]*)?|\.[0-9]+', flip.group(1)):
+            raise ValueError(f'line {line_number}: invalid flip_complete_at_ms')
         at = Decimal(flip.group(1))
         if first is None:
             first = at
@@ -83,7 +85,9 @@ def summarize(lines, start=0.0, end=None, *, outlier_limit=None, output_handle=N
         if outlier_limit:
             record_outlier(outliers, outlier_limit, line_number, line, offset, metrics)
         for name, count, total, maximum, size in metrics:
-            stage = stages.setdefault(name, {'count': 0, 'total_ms': 0.0, 'max_ms': 0.0, 'bytes': 0})
+            stage = stages.get(name)
+            if stage is None:
+                stage = stages[name] = {'count': 0, 'total_ms': 0.0, 'max_ms': 0.0, 'bytes': 0}
             stage['count'] += int(count)
             stage['total_ms'] += float(total)
             stage['max_ms'] = max(stage['max_ms'], float(maximum))
@@ -150,7 +154,7 @@ def main(argv=None):
     if args.end is not None and args.end < args.start:
         parser.error("--to must be greater than or equal to --from")
     try:
-        with open(args.log, encoding='utf-8', errors='replace') as handle:
+        with open(args.log, encoding='utf-8-sig', errors='replace') as handle:
             report = summarize(handle, args.start, args.end, outlier_limit=args.outliers,
                                output_handle=args.output_handle)
     except OSError as error:

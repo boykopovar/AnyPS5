@@ -64,7 +64,7 @@ class TestShardTests(unittest.TestCase):
 def run_git(root, *arguments, input_bytes=None, raw=False):
     environment = {**os.environ, "GIT_CONFIG_NOSYSTEM": "1"}
     output = subprocess.run(["git", "-C", str(root), "-c", "user.name=Rebase Test", "-c", "user.email=test@example.com",
-                             "-c", "commit.gpgsign=false", *arguments], input=input_bytes, capture_output=True,
+                             "-c", "commit.gpgsign=false", "-c", "maintenance.auto=false", *arguments], input=input_bytes, capture_output=True,
                             text=input_bytes is None and not raw, check=True, env=environment).stdout
     if raw:
         return output
@@ -1551,6 +1551,73 @@ class BinaryRebase(unittest.TestCase):
             self.assertEqual(rebase_verify.main(["old", "new"]), 1)
         self.assertIn("require review", output.getvalue())
         self.assertNotIn("other than conflict resolution", output.getvalue())
+
+
+class DefaultOntoTests(unittest.TestCase):
+    def test_missing_component_before_parent_is_not_resolved_away(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "repo"
+            root.mkdir()
+            run_git(root, "init", "-q", "-b", "feature")
+            missing = root / "missing" / ".."
+            with self.assertRaises(ValueError) as raised:
+                rebase_verify.default_onto(missing)
+            message = str(raised.exception)
+            self.assertIn(str(missing), message)
+            self.assertNotIn("no base branch found", message)
+
+    def test_cli_passes_the_resolved_repository_to_verify(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            physical = root / "physical"
+            (physical / "child").mkdir(parents=True)
+            (physical / "repo").mkdir()
+            run_git(physical / "repo", "init", "-q", "-b", "main")
+            (physical / "repo" / "f.txt").write_text("base\n", encoding="utf-8")
+            run_git(physical / "repo", "add", "f.txt")
+            run_git(physical / "repo", "commit", "-q", "-m", "base")
+            link = root / "link"
+            if os.name == "nt":
+                subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(physical / "child")],
+                               check=True, capture_output=True)
+            else:
+                os.symlink(physical / "child", link, target_is_directory=True)
+            seen = {}
+            def fake_verify(repository, old, new, onto, require_onto_ancestor=False):
+                seen["repository"] = repository
+                return ("a" * 40, 1, 1, [])
+            with patch.object(rebase_verify, "verify", side_effect=fake_verify), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                status = rebase_verify.main(["old", "new", "--repo", str(link / ".." / "repo")])
+            self.assertEqual(status, 0)
+            self.assertEqual(seen["repository"], (physical / "repo").resolve())
+
+    def test_parent_after_a_directory_link_follows_the_link_target(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            physical = root / "physical"
+            (physical / "child").mkdir(parents=True)
+            (physical / "repo").mkdir()
+            run_git(physical / "repo", "init", "-q", "-b", "main")
+            (physical / "repo" / "f.txt").write_text("base\n", encoding="utf-8")
+            run_git(physical / "repo", "add", "f.txt")
+            run_git(physical / "repo", "commit", "-q", "-m", "base")
+            link = root / "link"
+            if os.name == "nt":
+                subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(physical / "child")],
+                               check=True, capture_output=True)
+            else:
+                os.symlink(physical / "child", link, target_is_directory=True)
+            self.assertEqual(rebase_verify.default_onto(link / ".." / "repo"), "refs/heads/main")
+
+    def test_missing_default_base_names_the_repository(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            run_git(root, "init", "-q", "-b", "feature")
+            with self.assertRaises(ValueError) as raised:
+                rebase_verify.default_onto(root)
+            self.assertIn(str(root.resolve()), str(raised.exception))
+            self.assertIn("no base branch found", str(raised.exception))
 
 
 if __name__ == "__main__":

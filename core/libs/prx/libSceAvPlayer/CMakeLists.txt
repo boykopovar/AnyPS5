@@ -28,7 +28,12 @@ if(BUILD_TESTING)
     add_test(NAME guest_avplayer_buffer_wait_accuracy COMMAND guest_avplayer_tests --buffer-wait-accuracy)
     set_tests_properties(guest_avplayer_buffer_wait_accuracy PROPERTIES
         WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/guest_avplayer_buffer_wait_accuracy TIMEOUT 15 RUN_SERIAL TRUE)
+    file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/guest_avplayer_callback_close)
     add_test(NAME guest_avplayer_callback_close COMMAND guest_avplayer_tests --callback-close)
+    file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/guest_avplayer_audio_joins_loop)
+    add_test(NAME guest_avplayer_audio_joins_loop COMMAND guest_avplayer_tests --audio-joins-loop)
+    set_tests_properties(guest_avplayer_audio_joins_loop PROPERTIES
+        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/guest_avplayer_audio_joins_loop TIMEOUT 60)
     add_test(NAME guest_avplayer_paused_first_video COMMAND guest_avplayer_tests --paused-first-video)
     file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/guest_avplayer_ps4)
     add_test(NAME guest_avplayer_ps4_process COMMAND guest_avplayer_tests --ps4-process
@@ -107,8 +112,8 @@ if(BUILD_TESTING)
         WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/guest_avplayer
         TIMEOUT 60)
     set_tests_properties(guest_avplayer_callback_close PROPERTIES
-        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/guest_avplayer
-        TIMEOUT 20 RUN_SERIAL TRUE)
+        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/guest_avplayer_callback_close
+        TIMEOUT 20)
     if(WIN32)
         if(TEST guest_avplayer_http)
             set_tests_properties(guest_avplayer_http avplayer_http_transport avplayer_https_transport PROPERTIES ENVIRONMENT_MODIFICATION
@@ -116,7 +121,7 @@ if(BUILD_TESTING)
         endif()
         set_tests_properties(guest_avplayer_buffer_wait_accuracy guest_avplayer PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAvPlayer>")
-        set_tests_properties(guest_avplayer_paused_first_video PROPERTIES ENVIRONMENT_MODIFICATION
+        set_tests_properties(guest_avplayer_paused_first_video guest_avplayer_audio_joins_loop PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAvPlayer>")
         set_tests_properties(guest_avplayer_trick_speed PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAvPlayer>")

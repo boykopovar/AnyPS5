@@ -486,6 +486,17 @@ class RejectionTests(ReportTests):
         document["run"]["milestones"]["firstDraw"] = "8.9"
         self.assertRejected(document)
 
+    def test_red_zone_is_optional_nullable_and_strict(self):
+        document = load("stop-none")
+        document["run"]["redZone"] = {"leaves": 760, "unframed": 0, "imagesWithoutBounds": 0}
+        self.assertEqual(self.errors(document), [])
+        document["run"]["redZone"] = None
+        self.assertEqual(self.errors(document), [])
+        document["run"]["redZone"] = {"leaves": 760, "unframed": 0}
+        self.assertRejected(document)
+        document["run"]["redZone"] = {"leaves": 760, "unframed": 0, "imagesWithoutBounds": 0, "extra": 1}
+        self.assertRejected(document)
+
 
 SCHEMA_REQUIRED = {}
 

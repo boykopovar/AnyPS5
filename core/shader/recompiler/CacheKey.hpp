@@ -143,6 +143,7 @@ private:
         if (mesh == nullptr) return;
         for (const auto value : {mesh->inputPrimitive, mesh->primitivesPerGroup, mesh->verticesPerGroup, mesh->maxVertices, mesh->maxPrimitives, mesh->threadsPerGroup, mesh->ldsSizeDwords, mesh->provokingVertex, mesh->esgsItemSize, mesh->outputPrimitiveSize, mesh->verticesPerPrimitive}) append(key, value);
         if (request.graphics->tessellation) append(key, 0x63617074ull);
+        append(key, request.graphics->meshLayerLocation);
         const auto& barycentrics = request.graphics->meshBarycentrics;
         append(key, barycentrics.has_value());
         if (!barycentrics.has_value()) return;
@@ -168,6 +169,7 @@ private:
         if (tessellation == nullptr) return;
         for (const auto value : {tessellation->inputControlPoints, tessellation->outputControlPoints, tessellation->domain, tessellation->partitioning, tessellation->outputTopology}) append(key, value);
         if (request.shader.stage != ShaderStage::TessellationEvaluation) append(key, tessellation->mergedHull);
+        append(key, tessellation->onChip);
         if (request.shader.stage == ShaderStage::Local) return;
         append(key, tessellation->patchesPerGroup);
         append(key, tessellation->primitiveGroupSize);
@@ -305,6 +307,7 @@ private:
         append(key, std::bit_cast<std::uint32_t>(value.pointSize));
         append(key, std::bit_cast<std::uint32_t>(value.pointSizeMin));
         append(key, std::bit_cast<std::uint32_t>(value.pointSizeMax));
+        append(key, value.instanceStepRate);
         if (value.resourcesNum > value.resources.size()) throw std::runtime_error("Shader cache: invalid vertex resource count");
         append(key, value.resourcesNum);
         for (std::uint32_t i = 0; i < value.resourcesNum; ++i) {
@@ -388,6 +391,10 @@ private:
         append(key, value.mesh);
         append(key, value.tessellation);
         append(key, value.nonConstantImageOffsets);
+        if (value.texelOffsetLimits != TexelOffsetLimits{}) {
+            for (const auto limit : {value.texelOffsetLimits.minSample, value.texelOffsetLimits.maxSample, value.texelOffsetLimits.minGather, value.texelOffsetLimits.maxGather}) append(key, static_cast<std::uint32_t>(limit));
+            append(key, std::bit_cast<std::uint32_t>(value.texelOffsetLimits.maxLodBias));
+        }
         append(key, value.srgbDecodeFormats);
         append(key, value.storageReadFormats);
         append(key, value.maxImageArrayLayers);
@@ -413,11 +420,15 @@ private:
         append(key, value.float32DenormPreserve);
         append(key, value.exactRobustLoads);
         append(key, value.fusedExactArithmetic);
+        append(key, value.fmaFloat16);
+        append(key, value.fmaFloat32);
         append(key, value.largePixelFunctionLdsBuffer);
         append(key, value.pixelFunctionStorageDwords);
         append(key, value.deviceScopeLdsMemoryBarriers);
         append(key, value.ldsLockFences);
+        append(key, value.laneOrderedLdsAtomics);
         append(key, value.deviceAtomicWorkgroupMemoryBarriers);
+        append(key, value.coherentLoopLoadBarriers);
         append(key, value.meshWindowBuffer);
         append(key, value.hostInterpolationFirst);
         append(key, value.shaderImageMinLod);
@@ -425,6 +436,7 @@ private:
         append(key, value.float16WidenNans);
         append(key, value.float16NarrowNans);
         append(key, value.float16HostNans);
+        append(key, value.float16FusedFma);
         append(key, value.meshInlineFunctions);
         append(key, value.spannedShuffleThroughMemory);
         append(key, value.spannedUnreachableStays);

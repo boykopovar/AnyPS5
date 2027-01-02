@@ -5,6 +5,7 @@ add_library(libScePad SHARED EXCLUDE_FROM_ALL
     ${CMAKE_CURRENT_SOURCE_DIR}/src/HostVolumeState.cpp
 )
 target_include_directories(libScePad PRIVATE ${LIBS_INCLUDE_DIR})
+target_link_libraries(libScePad PRIVATE libkernel_sys libSceAgcDriver)
 set_target_properties(libScePad PROPERTIES CXX_EXTENSIONS OFF)
 configure_windows_unwind(libScePad)
 
@@ -237,6 +238,16 @@ if(BUILD_TESTING)
         set_tests_properties(guest_pad_controller_info_capabilities_bounds PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libScePad>")
     endif()
+    add_test_executable(guest_pad_light_bar_rgb_user_color_bounds_tests ${LIBS_INCLUDE_DIR}/tests/GuestPadLightBarRgbUserColorBounds.cpp)
+    target_include_directories(guest_pad_light_bar_rgb_user_color_bounds_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_pad_light_bar_rgb_user_color_bounds_tests PRIVATE libScePad libc)
+    configure_windows_unwind(guest_pad_light_bar_rgb_user_color_bounds_tests)
+    add_test(NAME guest_pad_light_bar_rgb_user_color_bounds COMMAND guest_pad_light_bar_rgb_user_color_bounds_tests)
+    set_tests_properties(guest_pad_light_bar_rgb_user_color_bounds PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_pad_light_bar_rgb_user_color_bounds PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libScePad>")
+    endif()
 endif()
 
 if(BUILD_TESTING)
@@ -319,6 +330,11 @@ if(BUILD_TESTING)
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libScePad>")
     endif()
 
+    add_test_executable(pad_vr_controller_state_tests ${LIBS_INCLUDE_DIR}/tests/PadVrControllerState.cpp)
+    target_include_directories(pad_vr_controller_state_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    configure_windows_unwind(pad_vr_controller_state_tests)
+    add_test(NAME pad_vr_controller_state COMMAND pad_vr_controller_state_tests)
+
     add_test_executable(guest_pad_vr_controller_tests ${LIBS_INCLUDE_DIR}/tests/GuestPadVrController.cpp)
     target_include_directories(guest_pad_vr_controller_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_pad_vr_controller_tests PRIVATE libScePad libc)
@@ -326,6 +342,28 @@ if(BUILD_TESTING)
     add_test(NAME guest_pad_vr_controller COMMAND guest_pad_vr_controller_tests)
     if(WIN32)
         set_tests_properties(guest_pad_vr_controller PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libScePad>")
+    endif()
+
+    add_test_executable(guest_pad_close_and_reconnect_tests ${LIBS_INCLUDE_DIR}/tests/GuestPadCloseAndReconnect.cpp)
+    target_include_directories(guest_pad_close_and_reconnect_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_pad_close_and_reconnect_tests PRIVATE libScePad libc)
+    configure_windows_unwind(guest_pad_close_and_reconnect_tests)
+    add_test(NAME guest_pad_close_and_reconnect COMMAND guest_pad_close_and_reconnect_tests)
+    set_tests_properties(guest_pad_close_and_reconnect PROPERTIES TIMEOUT 60)
+    if(WIN32)
+        set_tests_properties(guest_pad_close_and_reconnect PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libScePad>")
+    endif()
+
+    add_test_executable(guest_pad_ps4_process_tests ${LIBS_INCLUDE_DIR}/tests/GuestPadPs4Process.cpp)
+    target_include_directories(guest_pad_ps4_process_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_pad_ps4_process_tests PRIVATE libScePad libkernel_sys libc)
+    configure_windows_unwind(guest_pad_ps4_process_tests)
+    add_test(NAME guest_pad_ps4_process COMMAND guest_pad_ps4_process_tests)
+    set_tests_properties(guest_pad_ps4_process PROPERTIES TIMEOUT 30)
+    if(WIN32)
+        set_tests_properties(guest_pad_ps4_process PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libScePad>")
     endif()
 
@@ -341,6 +379,17 @@ if(BUILD_TESTING)
 endif()
 
 if(BUILD_TESTING)
+    add_test_executable(guest_pad_open_ext_tests ${LIBS_INCLUDE_DIR}/tests/GuestPadOpenExt.cpp)
+    target_include_directories(guest_pad_open_ext_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_pad_open_ext_tests PRIVATE libScePad libc)
+    configure_windows_unwind(guest_pad_open_ext_tests)
+    add_test(NAME guest_pad_open_ext COMMAND guest_pad_open_ext_tests)
+    set_tests_properties(guest_pad_open_ext PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_pad_open_ext PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libScePad>")
+    endif()
+
     add_test_executable(guest_pad_initial_user_handle_tests ${LIBS_INCLUDE_DIR}/tests/GuestPadInitialUserHandle.cpp)
     target_include_directories(guest_pad_initial_user_handle_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_pad_initial_user_handle_tests PRIVATE libScePad libc)
@@ -389,9 +438,53 @@ if(BUILD_TESTING)
 endif()
 
 if(BUILD_TESTING)
+    add_test_executable(pad_gyro_bias_tests tests/PadGyroBias.cpp)
+    target_include_directories(pad_gyro_bias_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    configure_host_test_executable(pad_gyro_bias_tests)
+    add_test(NAME pad_gyro_bias COMMAND pad_gyro_bias_tests)
+    set_tests_properties(pad_gyro_bias PROPERTIES TIMEOUT 20)
+endif()
+
+if(BUILD_TESTING)
     add_test_executable(pad_press_expiry_tests tests/PadPressExpiry.cpp src/PadState.cpp)
     target_include_directories(pad_press_expiry_tests PRIVATE ${LIBS_INCLUDE_DIR} ${ANYPS5_SDL2_INCLUDE_DIR})
     configure_host_test_executable(pad_press_expiry_tests)
     add_test(NAME pad_press_expiry COMMAND pad_press_expiry_tests)
     set_tests_properties(pad_press_expiry PROPERTIES TIMEOUT 20)
+
+    file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/pad-origin.replay" "APS5_PAD_RECORDING 1\n0 4000 128 128 128 128 0 0\n150 0 128 128 128 128 0 0\n")
+    add_test(NAME pad_replay_origin COMMAND pad_press_expiry_tests replay)
+    set_tests_properties(pad_replay_origin PROPERTIES TIMEOUT 20 ENVIRONMENT
+        "APS5_PAD_SCRIPT=;APS5_PAD_INPUT_FILE=;APS5_PAD_SCRIPT_LIVE=;APS5_PAD_SCRIPT_LOOP_MS=0;APS5_PAD_RECORD=;APS5_PAD_REPLAY=${CMAKE_CURRENT_BINARY_DIR}/pad-origin.replay")
+
+    file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/pad-dialog.script" "100 cross 250\n300 cross+circle 100\n450 cross 100\n")
+    add_test(NAME pad_script_dialog COMMAND pad_press_expiry_tests script)
+    set_tests_properties(pad_script_dialog PROPERTIES TIMEOUT 20 ENVIRONMENT
+        "APS5_PAD_SCRIPT=${CMAKE_CURRENT_BINARY_DIR}/pad-dialog.script;APS5_PAD_INPUT_FILE=;APS5_PAD_SCRIPT_LIVE=;APS5_PAD_SCRIPT_LOOP_MS=0;APS5_PAD_RECORD=;APS5_PAD_REPLAY=")
+
+    file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/pad-mixed.script" "100 cross+circle 150\n400 cross 100\n530 cross 100\n")
+    add_test(NAME pad_mixed_dialog COMMAND pad_press_expiry_tests script mixed)
+    set_tests_properties(pad_mixed_dialog PROPERTIES TIMEOUT 20 ENVIRONMENT
+        "APS5_PAD_SCRIPT=${CMAKE_CURRENT_BINARY_DIR}/pad-mixed.script;APS5_PAD_INPUT_FILE=pad-mixed.commands;APS5_PAD_SCRIPT_LIVE=;APS5_PAD_SCRIPT_LOOP_MS=0;APS5_PAD_RECORD=;APS5_PAD_REPLAY=")
+
+    add_test(NAME pad_physical_timeline COMMAND pad_press_expiry_tests script mixed physical)
+    set_tests_properties(pad_physical_timeline PROPERTIES TIMEOUT 20 ENVIRONMENT
+        "APS5_PAD_SCRIPT=${CMAKE_CURRENT_BINARY_DIR}/pad-dialog.script;APS5_PAD_INPUT_FILE=;APS5_PAD_SCRIPT_LIVE=;APS5_PAD_SCRIPT_LOOP_MS=0;APS5_PAD_RECORD=;APS5_PAD_REPLAY=")
+
+    file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/pad-variation.script" "100 cross+circle 250\n450 cross 100\n")
+    add_test(NAME pad_physical_variation COMMAND pad_press_expiry_tests script mixed physical)
+    set_tests_properties(pad_physical_variation PROPERTIES TIMEOUT 20 ENVIRONMENT
+        "APS5_PAD_SCRIPT=${CMAKE_CURRENT_BINARY_DIR}/pad-variation.script;APS5_PAD_INPUT_FILE=;APS5_PAD_SCRIPT_LIVE=;APS5_PAD_SCRIPT_LOOP_MS=0;APS5_PAD_RECORD=;APS5_PAD_REPLAY=")
+
+    add_test(NAME pad_physical_cap2 COMMAND pad_press_expiry_tests script mixed physical cap2)
+    set_tests_properties(pad_physical_cap2 PROPERTIES TIMEOUT 20 ENVIRONMENT
+        "APS5_PAD_SCRIPT=${CMAKE_CURRENT_BINARY_DIR}/pad-variation.script;APS5_PAD_INPUT_FILE=;APS5_PAD_SCRIPT_LIVE=;APS5_PAD_SCRIPT_LOOP_MS=0;APS5_PAD_RECORD=;APS5_PAD_REPLAY=")
+
+    add_test(NAME pad_physical_cap1 COMMAND pad_press_expiry_tests script mixed physical cap1)
+    set_tests_properties(pad_physical_cap1 PROPERTIES TIMEOUT 20 ENVIRONMENT
+        "APS5_PAD_SCRIPT=${CMAKE_CURRENT_BINARY_DIR}/pad-variation.script;APS5_PAD_INPUT_FILE=;APS5_PAD_SCRIPT_LIVE=;APS5_PAD_SCRIPT_LOOP_MS=0;APS5_PAD_RECORD=;APS5_PAD_REPLAY=")
+
+    add_test(NAME pad_command_timestamps COMMAND pad_press_expiry_tests commands)
+    set_tests_properties(pad_command_timestamps PROPERTIES TIMEOUT 20 ENVIRONMENT
+        "APS5_PAD_SCRIPT=;APS5_PAD_INPUT_FILE=pad-cmd-times.commands;APS5_PAD_SCRIPT_LIVE=;APS5_PAD_SCRIPT_LOOP_MS=0;APS5_PAD_RECORD=;APS5_PAD_REPLAY=")
 endif()

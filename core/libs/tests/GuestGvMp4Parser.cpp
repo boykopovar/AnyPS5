@@ -47,8 +47,14 @@ struct GuestString {
 std::vector<std::size_t> allocations;
 std::vector<void*> allocated;
 std::vector<void*> released;
+std::vector<std::size_t> reinitializeAllocations;
+std::vector<void*> reinitializeAllocated;
+std::vector<void*> reinitializeReleased;
 std::size_t refuseAt = 0;
 std::size_t finalizeAt = 0;
+std::array<std::uintptr_t, 11> reinitializeConfig{};
+bool reinitializeOnRelease = false;
+int reinitializeResult = kNotInitialized;
 
 void* APS5_VABI Allocate(std::size_t size) {
     allocations.push_back(size);
@@ -62,6 +68,25 @@ void* APS5_VABI Allocate(std::size_t size) {
 void APS5_VABI Release(void* address) {
     released.push_back(address);
     std::free(address);
+}
+
+void* APS5_VABI ReinitializeAllocate(std::size_t size) {
+    reinitializeAllocations.push_back(size);
+    void* address = std::malloc(size);
+    reinitializeAllocated.push_back(address);
+    return address;
+}
+
+void APS5_VABI ReinitializeRelease(void* address) {
+    reinitializeReleased.push_back(address);
+    std::free(address);
+}
+
+void APS5_VABI ReleaseAndReinitialize(void* address) {
+    Release(address);
+    if (!reinitializeOnRelease) return;
+    reinitializeOnRelease = false;
+    reinitializeResult = libSceGvMp4ParserUnknown_sSswLa3vxMA_nid_no_patch(reinitializeConfig.data());
 }
 
 GuestString Path(const std::string& text) {
@@ -191,6 +216,29 @@ int main() {
     finalizeAt = 0;
     Require(libSceGvMp4ParserUnknown_sSswLa3vxMA_nid_no_patch(config.data()) == 0, "Initialize after a refused allocation did not return 0");
     Require(_ZN23sceMetadataReaderWriter11gvMp4Parser19gvMp4ParserFinalizeEv() == 0, "the last Finalize did not return 0");
+
+    reinitializeConfig[0] = reinterpret_cast<std::uintptr_t>(ReinitializeAllocate);
+    reinitializeConfig[3] = reinterpret_cast<std::uintptr_t>(ReinitializeRelease);
+    const auto originalOwnedBefore = allocated.size();
+    const auto originalReleasedBefore = released.size();
+    config[3] = reinterpret_cast<std::uintptr_t>(ReleaseAndReinitialize);
+    Require(libSceGvMp4ParserUnknown_sSswLa3vxMA_nid_no_patch(config.data()) == 0, "the callback-owned parser did not initialize");
+    const auto originalPairStart = allocated.size() - 2u;
+    reinitializeOnRelease = true;
+    reinitializeResult = kNotInitialized;
+    Require(_ZN23sceMetadataReaderWriter11gvMp4Parser19gvMp4ParserFinalizeEv() == 0, "Finalize with a reinitializing release callback failed");
+    Require(reinitializeResult == 0, "initialization from the first release callback failed");
+    Require(allocated.size() == originalOwnedBefore + 2 && released.size() == originalReleasedBefore + 2, "the original parser and helper were not released through their original table");
+    Require(released[originalReleasedBefore] == allocated[originalPairStart] && released[originalReleasedBefore + 1] == allocated[originalPairStart + 1], "the original pair did not use the original release callback");
+    Require(reinitializeAllocations == std::vector<std::size_t>{0x7b8, 0x28} && reinitializeAllocated.size() == 2, "the callback did not initialize a separate parser and helper pair");
+    const auto secondAllocationCount = reinitializeAllocations.size();
+    Require(libSceGvMp4ParserUnknown_sSswLa3vxMA_nid_no_patch(config.data()) == kNotInitialized, "a duplicate initialization replaced the callback-created parser");
+    Require(libSceGvMp4ParserUnknown_sSswLa3vxMA_nid_no_patch(reinitializeConfig.data()) == kNotInitialized, "a duplicate initialization through the second allocator table was accepted");
+    Require(libSceGvMp4ParserUnknown_sSswLa3vxMA_nid_no_patch(nullptr) == kNotInitialized, "a duplicate initialization read a null table before refusing");
+    Require(reinitializeAllocations.size() == secondAllocationCount, "a refused duplicate initialization allocated through the second table");
+    Require(_ZN23sceMetadataReaderWriter11gvMp4Parser19gvMp4ParserFinalizeEv() == 0, "Finalize after callback reinitialization failed");
+    Require(released.size() == originalReleasedBefore + 2 && reinitializeReleased == reinitializeAllocated, "the next Finalize did not release only the callback-created pair");
+    config[3] = reinterpret_cast<std::uintptr_t>(Release);
     Require(allocated.size() == released.size(), "allocations and releases do not balance");
     Require(errno == 71, "the lifecycle changed errno");
     std::puts("GvMp4Parser tests passed");

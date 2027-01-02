@@ -499,7 +499,14 @@ def window(later, earlier, require_matching=False):
     return result
 
 
+def validate_capture_consistency(samples, path=None):
+    if samples.threads and ("samples" in samples.total or samples.unheaded_addresses):
+        location = f"{path}: " if path is not None else ""
+        raise ValueError(f"{location}mixes single-thread and process-thread address records")
+
+
 def sample_counts(symbolizer, samples, frame_key=None):
+    validate_capture_consistency(samples)
     if frame_key is None:
         frame_key = symbolizer.frame
     self_counts = collections.Counter()
@@ -526,6 +533,12 @@ def ranked_counts(counts, top):
     return sorted(counts.items(), key=lambda item: (-item[1], item[0]))[:top]
 
 
+def self_omitted_coverage(self_counts, top):
+    shown = {name for name, _ in ranked_counts(self_counts, top)}
+    omitted = [(name, count) for name, count in self_counts.items() if name not in shown]
+    return {"symbols": len(omitted), "samples": sum(count for _, count in omitted)}
+
+
 def summarize(symbolizer, samples, top):
     total, self_counts, inclusive = sample_counts(symbolizer, samples)
     lines = [f"{total} samples"]
@@ -535,6 +548,9 @@ def summarize(symbolizer, samples, top):
         lines.append(f"hottest by {title}:")
         for name, count in ranked_counts(counter, top):
             lines.append(f"  {count:8d} {100.0 * count / total if total else 0.0:5.1f}%  {name}")
+    omitted = self_omitted_coverage(self_counts, top)
+    if omitted["symbols"]:
+        lines.append(f"self ranking omitted: {omitted['symbols']} symbols ({omitted['samples']} samples)")
     return lines
 
 
@@ -543,6 +559,7 @@ def json_report(symbolizer, samples, top):
     return {"samples": total,
             "self": [{"symbol": name, "count": count} for name, count in ranked_counts(self_counts, top)],
             "inclusive": [{"symbol": name, "count": count} for name, count in ranked_counts(inclusive, top)],
+            "self_omitted": self_omitted_coverage(self_counts, top),
             "modules": [{"name": name, "candidate_accepted": module is not None, "identity_recorded": name.lower() in samples.headers,
                          "identity_matches": module is not None and samples.headers.get(name.lower()) == (module.size, module.timestamp)}
                         for name, module in sorted(symbolizer.modules.items())]}
@@ -550,12 +567,11 @@ def json_report(symbolizer, samples, top):
 
 def comparison_capture(path, libs, label):
     samples = load(path)
+    validate_capture_consistency(samples, path)
     if samples.capture_format == "collapsed":
         kind = "collapsed"
         total = sum(samples.stacks.values())
     elif samples.threads:
-        if "samples" in samples.total or samples.unheaded_addresses:
-            raise ValueError(f"{path}: mixes single-thread and process-thread address records")
         kind = "process-thread-address"
         total = samples.total["threads"]
     else:
