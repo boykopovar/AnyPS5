@@ -769,6 +769,7 @@ void PageLoader::SetPreferences(Retained<Object> preferences) {
 }
 
 void PageLoader::PreferencesDidChange() {
+    DrawingSettingsDidChange();
     changeSettings([preferences = PreferencesOf(page).ExactCopy(), supportsAsyncScrolling = supportsAsyncScrolling](WebCoreAbi::Settings& changed) {
         WebCoreAbi::ApplyPreferences(changed, *preferences, supportsAsyncScrolling);
     });
@@ -779,6 +780,7 @@ void PageLoader::BackgroundExtendsBeyondPageDidChange() {
 }
 
 void PageLoader::UseFixedLayoutDidChange() {
+    DrawingSettingsDidChange();
     changeSettings([isFixed = page.useFixedLayout](WebCoreAbi::Settings& changed) { changed.values.fixedElementsLayoutRelativeToFrame = isFixed; });
 }
 

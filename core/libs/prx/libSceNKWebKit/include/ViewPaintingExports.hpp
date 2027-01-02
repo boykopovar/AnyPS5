@@ -76,6 +76,10 @@ struct WKViewClientV1Before5 : WKViewClientV0 {
     WKViewUnusedCallback didSwapWebProcesses;
 };
 
+struct WKViewClientV2Before5 : WKViewClientV1Before5 {
+    WKViewUnusedCallback launchOpenGLServerProcess;
+};
+
 extern "C" {
 
 void APS5_VABI WKPagePaint(const void* pageRef, unsigned char* surface, NKWebKit::SizeValue surfaceSize, NKWebKit::RectValue paintRect);

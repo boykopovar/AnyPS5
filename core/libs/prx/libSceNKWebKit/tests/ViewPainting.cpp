@@ -1,3 +1,4 @@
+#include "prx/libSceNKWebKit/include/WebKitConfigExports.hpp"
 #include "prx/libSceNKWebKit/src/Preferences.hpp"
 #include "prx/libSceNKWebKit/src/Types.hpp"
 #include "prx/libSceNKWebKit/tests/PageLoadScene.hpp"
@@ -10,6 +11,7 @@
 #include <cstdlib>
 #include <format>
 #include <functional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -252,6 +254,30 @@ void TestCallbacks() {
     Require(silent.displays.empty());
 }
 
+void TestCallbackThatThrows() {
+    PaintedPage page;
+    page.Resize(64, 48);
+    page.Show(kWhitePage);
+    const auto throwNext = [&] {
+        page.onDisplay = [] { throw std::runtime_error("display"); };
+        Require(Stopped(&RunUntilIdle) == "display");
+        RunUntilIdle();
+        page.displays.clear();
+    };
+    page.Load("<body bgcolor=red>");
+    throwNext();
+    Require(page.Paint(64, 48).IsAll(0xffff0000));
+    page.Show("<body bgcolor=lime>");
+    Require(!page.displays.empty() && page.Paint(64, 48).IsAll(0xff00ff00));
+    page.Resize(80, 50);
+    throwNext();
+    page.Resize(100, 60);
+    RunUntilIdle();
+    Require(!page.displays.empty() && page.Paint(100, 60).IsAll(0xff00ff00));
+    page.Show("<body bgcolor=blue>");
+    Require(page.Paint(100, 60).IsAll(0xff0000ff));
+}
+
 void TestCanvas() {
     PaintedPage page(Client::Displays, true);
     page.Resize(64, 48);
@@ -280,12 +306,21 @@ void TestClientVersions() {
     page.Resize(64, 48);
     page.Show(kWhitePage);
     Require(!page.displays.empty());
-    page.displays.clear();
-    old.base.version = 2;
-    WKViewSetViewClient(page.view, &old.base);
-    page.Resize(80, 50);
-    RunUntilIdle();
-    Require(page.displays.empty());
+    WKViewClientV2Before5 latest{};
+    latest.base = {2, &page};
+    latest.setViewNeedsDisplay = &PaintedPage::NeedsDisplay;
+    const bool knowsV2 = Program() >= 0x04000000 && Program() < 0x05000000;
+    for (const int version : {2, 3}) {
+        page.displays.clear();
+        latest.base.version = version;
+        WKViewSetViewClient(page.view, &latest.base);
+        page.Resize(80 + version, 50);
+        RunUntilIdle();
+        Require(page.displays.empty() != (version == 2 && knowsV2));
+    }
+    latest.base.version = 2;
+    latest.didSwapWebProcesses = &NeverCalled;
+    Require(Stopped([&] { WKViewSetViewClient(page.view, &latest.base); }) == (knowsV2 ? "WKViewSetViewClient: didSwapWebProcesses not implemented" : "no error"));
 }
 
 void TestDeviceScale() {
@@ -333,6 +368,22 @@ void TestUnsupportedLayouts() {
     Require(stop() == "WKViewPaint: a zoomed page is not drawn yet not implemented");
     WKPageSetTextZoomFactor(page.page, 1.0);
     Require(stop() == "no error");
+    const auto requireStop = [&](auto set, auto on, auto off, const std::string& reason) {
+        set(on);
+        Require(stop() == "WKViewPaint: " + reason + " is not drawn yet not implemented");
+        set(off);
+        Require(stop() == "no error");
+    };
+    const auto* const preferences = page.preferences.Get();
+    requireStop([&](double scale) { WKViewSetViewScaleFactor(page.view, scale); }, 2.0, 1.0, "a zoomed page");
+    requireStop([&](bool isFixed) { WKPageSetUseFixedLayout(page.page, isFixed); }, true, false, "a fixed layout");
+    requireStop([&](bool isOn) { WKPreferencesSetAuthorAndUserStylesEnabled(preferences, isOn); }, false, true, "a page with its styles switched off");
+    requireStop([&](bool isOn) { WKPreferencesSetSuppressesIncrementalRendering(preferences, isOn); }, true, false, "a page with incremental rendering switched off");
+    requireStop([&](bool isOn) { WKPreferencesSetResourceUsageOverlayVisible(preferences, isOn); }, true, false, "a debug overlay");
+    requireStop([&](auto regions) { WKPreferencesSetVisibleDebugOverlayRegions(preferences, regions); }, 1, 0, "a debug overlay");
+    const auto* const group = WKPageGetPageGroup(page.page);
+    const Owned userStyle(WKStringCreateWithUTF8CString("body { background: lime }"));
+    requireStop([&](bool isOn) { isOn ? WKPageGroupAddUserStyleSheet(group, userStyle.Get(), nullptr, nullptr, nullptr, 0) : WKPageGroupRemoveAllUserStyleSheets(group); }, true, false, "a user style sheet");
     page.Show("<!doctype html><body style='margin:48px'>");
     Require(stop() == "no error");
     page.Show("<!doctype html><body style='margin:49px'>");
@@ -462,7 +513,7 @@ void TestPictures() {
 int main() {
     ProgramSdk::Install();
     WKRunLoopInitializeMain();
-    for (const auto version : {std::uint32_t{0x04000000}, std::uint32_t{0x07000000}, ProgramSdk::Sdk900, std::uint32_t{0x04000000}}) {
+    for (const auto version : {std::uint32_t{0x04000000}, std::uint32_t{0x03000000}, std::uint32_t{0x07000000}, ProgramSdk::Sdk900, std::uint32_t{0x04000000}}) {
         RunUntilIdle();
         ProgramSdk::Use(version);
         TestFirstPicture();
@@ -473,6 +524,7 @@ int main() {
         TestVisibility();
         TestNewPage();
         TestCallbacks();
+        TestCallbackThatThrows();
         TestCanvas();
         TestClientVersions();
         TestDeviceScale();

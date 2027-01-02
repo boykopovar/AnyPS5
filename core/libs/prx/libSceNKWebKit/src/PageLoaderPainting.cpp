@@ -108,10 +108,20 @@ void PageLoader::webPageSetFrozen(bool isFrozen) {
     if (drawingArea) drawingArea->WebPageSetFrozen(isFrozen);
 }
 
+const char* PageLoader::undrawnSetting() const {
+    const auto& preferences = static_cast<const Preferences&>(*page.preferences);
+    const bool isZoomed = page.pageZoomFactor != 1.0 || page.textZoomFactor != 1.0 || webPageScaleFactor != 1.0f || (page.view && page.view->viewScaleFactor != 1.0);
+    if (page.useFixedLayout) return "a fixed layout is not drawn yet";
+    if (page.paginationMode) return "a page in columns is not drawn yet";
+    if (isZoomed) return "a zoomed page is not drawn yet";
+    if (!preferences.GetBool(u"AuthorAndUserStylesEnabled")) return "a page with its styles switched off is not drawn yet";
+    if (preferences.GetBool(u"SuppressesIncrementalRendering")) return "a page with incremental rendering switched off is not drawn yet";
+    if (preferences.GetUInt32(u"VisibleDebugOverlayRegions") || preferences.GetBool(u"ResourceUsageOverlayVisible")) return "a debug overlay is not drawn yet";
+    return nullptr;
+}
+
 DrawingArea::Picture PageLoader::webPageDraw(ViewSize size, float deviceScale) const {
-    if (page.useFixedLayout) return std::make_shared<ViewPicture>(ViewPicture{size, deviceScale, {}, "a fixed layout is not drawn yet"});
-    if (page.paginationMode) return std::make_shared<ViewPicture>(ViewPicture{size, deviceScale, {}, "a page in columns is not drawn yet"});
-    if (page.pageZoomFactor != 1.0 || page.textZoomFactor != 1.0 || webPageScaleFactor != 1.0f) return std::make_shared<ViewPicture>(ViewPicture{size, deviceScale, {}, "a zoomed page is not drawn yet"});
+    if (const auto* const undrawn = undrawnSetting()) return std::make_shared<ViewPicture>(ViewPicture{size, deviceScale, {}, undrawn});
     const auto* const document = link->document.get();
     auto style = document && document->content ? StyleOfPage(document->content->Document(), document->files->sheets) : PageStyle{};
     const bool drawsBackground = !page.view || page.view->drawsBackground;

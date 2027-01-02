@@ -109,6 +109,7 @@
 #include "prx/libSceNKWebKit/include/ViewPaintingExports.hpp"
 #include "prx/libSceNKWebKit/src/ClientReader.hpp"
 #include "prx/libSceNKWebKit/src/Configuration.hpp"
+#include "prx/libSceNKWebKit/src/FirstError.hpp"
 #include "prx/libSceNKWebKit/src/PageLoader.hpp"
 #include "prx/libSceNKWebKit/src/ProgramBuiltBefore.hpp"
 #include "prx/libcairo/include/Context.hpp"
@@ -213,8 +214,10 @@ void DrawingArea::didUpdateGeometry() {
 
 void DrawingArea::update(const Picture& picture) {
     const bool isOutdated = is616 && view.isWaiting && picture->size != view.lastSentSize;
-    if (!isOutdated) incorporate(picture);
+    FirstError error;
+    if (!isOutdated) error.Keep([&] { incorporate(picture); });
     toWebPage(&DrawingArea::webPageDidUpdate);
+    error.Throw();
 }
 
 void DrawingArea::incorporate(const Picture& picture) {
@@ -298,9 +301,11 @@ void DrawingArea::webPageUpdateGeometry(ViewSize size) {
     webPage.isDirty = !size.IsEmpty();
     const auto picture = webPage.isSuspended ? nullptr : webPageTakePicture();
     host.toView([area = shared_from_this(), picture] {
-        if (picture) area->update(picture);
+        FirstError error;
+        if (picture) error.Keep([&] { area->update(picture); });
         else area->toWebPage(&DrawingArea::webPageDidUpdate);
         area->didUpdateGeometry();
+        error.Throw();
     });
 }
 
@@ -335,6 +340,7 @@ void Paint(const Page& page, unsigned char* surface, SizeValue surfaceSize, Rect
     const auto picture = page.loader ? page.loader->PictureToPaint() : nullptr;
     if (!picture || rect.width == 0 || rect.height == 0) return;
     if (!picture->undrawn.empty()) NotImplemented_nid_no_patch((std::string(function) + ": " + picture->undrawn).c_str());
+    if (page.loader->HasUserStyle()) NotImplemented_nid_no_patch((std::string(function) + ": a user style sheet is not drawn yet").c_str());
 
     const auto pixels = picture->PixelSize();
     if (pixels.IsEmpty()) return;
@@ -354,7 +360,9 @@ void Paint(const Page& page, unsigned char* surface, SizeValue surfaceSize, Rect
 
 WKViewClientV0 ReadViewClient(const WKViewClientBase* client, const char* function) {
     if (ViewsAreOfSdk5()) return ReadClient<WKViewClientV1, WKViewClientV0>(client, function);
-    const auto read = ReadClient<WKViewClientV1Before5, WKViewClientV0>(client, function);
+    constexpr std::uint32_t firstSdkVersionWithV2 = 0x04000000;
+    const WKViewClientV1Before5 read = ProgramBuiltBefore(firstSdkVersionWithV2) ? ReadClient<WKViewClientV1Before5, WKViewClientV0>(client, function)
+                                                                               : ReadClient<WKViewClientV2Before5, WKViewClientV0, WKViewClientV1Before5>(client, function);
     const auto require = [&](WKViewUnusedCallback callback, const char* name) {
         if (callback) NotImplemented_nid_no_patch((std::string(function) + ": " + name).c_str());
     };

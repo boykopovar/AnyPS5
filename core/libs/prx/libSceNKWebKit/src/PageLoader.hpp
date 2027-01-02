@@ -391,6 +391,7 @@ private:
     void requireNoCanvas(const WKViewClientV0& client, const char* function) const;
     void startDrawing();
     void stopDrawing();
+    const char* undrawnSetting() const;
     DrawingArea::Picture webPageDraw(ViewSize size, float deviceScale) const;
     void webPageMayHaveChanged();
     void webPageSetFrozen(bool isFrozen);
