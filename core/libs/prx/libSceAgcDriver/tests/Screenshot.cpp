@@ -67,8 +67,17 @@ void triggerRequests(const std::filesystem::path& trigger) {
         rejected = true;
     }
     require(rejected && std::filesystem::is_directory(trigger), "a directory trigger is rejected without removal");
+    AgcDriver::Screenshot::Request();
+    rejected = false;
+    try {
+        static_cast<void>(AgcDriver::Screenshot::Take());
+    } catch (const std::runtime_error&) {
+        rejected = true;
+    }
+    require(rejected && std::filesystem::is_directory(trigger), "an invalid trigger preserves a pending hotkey request");
     std::filesystem::remove(trigger);
-    require(!AgcDriver::Screenshot::Take(), "removing an invalid trigger restores normal requests");
+    require(AgcDriver::Screenshot::Take(), "a pending hotkey succeeds after the invalid trigger is removed");
+    require(!AgcDriver::Screenshot::Take(), "a recovered hotkey request is consumed once");
 #ifdef _WIN32
     create();
     const HANDLE held = ::CreateFileW(trigger.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
