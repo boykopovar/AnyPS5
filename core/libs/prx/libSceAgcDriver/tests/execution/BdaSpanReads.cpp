@@ -20,6 +20,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <list>
 #include <span>
 #include <string>
 #include <vector>
@@ -31,6 +32,7 @@ using ShaderRecompiler::ShaderStage;
 
 constexpr std::uint32_t Threads = 64;
 constexpr std::size_t BlockBytes = 65536;
+constexpr std::size_t TailBytes = 2 * BlockBytes;
 constexpr std::uint32_t InputDwords = 768;
 constexpr std::uint32_t Fill = 0xcdcdcdcdu;
 constexpr std::uint32_t LoadBase = 0x100;
@@ -51,9 +53,9 @@ class GuestBlock {
 public:
     GuestBlock() {
 #ifdef _WIN32
-        block = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, BlockBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        block = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, BlockBytes + TailBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
 #else
-        block = static_cast<std::uint8_t*>(std::aligned_alloc(BlockBytes, BlockBytes));
+        block = static_cast<std::uint8_t*>(std::aligned_alloc(BlockBytes, BlockBytes + TailBytes));
 #endif
         Require(block != nullptr, "BDA span reads: cannot allocate the guest block");
         GuestAllocations::Mutation().Add(block, BlockBytes, true, true, true);
@@ -228,21 +230,28 @@ int main() {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         GuestBlock guest;
-        const auto native = device->Target();
-        const auto split = device->ComputeTarget(32);
+        auto native = device->Target();
+        auto split = device->ComputeTarget(32);
+        std::list<GuestBlock> mixedBlocks;
         std::uint32_t faultingWrites = 0u;
-        for (const bool coherent : {false, true}) {
-            for (const bool barrier : {false, true}) {
-                Run(*device, guest, coherent, barrier, 32, native, "wave32");
-                Run(*device, guest, coherent, barrier, 64, native, "wave64");
-                if (split.subgroupSize != native.subgroupSize) Run(*device, guest, coherent, barrier, 64, split, "wave64 split");
-                faultingWrites += RunFault(*device, guest, coherent, barrier, 32, native, "wave32") ? 1u : 0u;
-                faultingWrites += RunFault(*device, guest, coherent, barrier, 64, native, "wave64") ? 1u : 0u;
-                if (split.subgroupSize != native.subgroupSize) faultingWrites += RunFault(*device, guest, coherent, barrier, 64, split, "wave64-split") ? 1u : 0u;
-                if (barrier && native.subgroupSize >= 32u) {
-                    faultingWrites += RunFault(*device, guest, coherent, barrier, 32, native, "wave32", true) ? 1u : 0u;
-                    faultingWrites += RunFault(*device, guest, coherent, barrier, 64, native, "wave64", true) ? 1u : 0u;
-                    if (split.subgroupSize != native.subgroupSize) faultingWrites += RunFault(*device, guest, coherent, barrier, 64, split, "wave64-split", true) ? 1u : 0u;
+        for (const bool sharedLookup : {false, true}) {
+            if (sharedLookup && device->DriverId() == VK_DRIVER_ID_NVIDIA_PROPRIETARY) continue;
+            native.sharedBdaSpanLookupReads = sharedLookup ? 1u : 0u;
+            split.sharedBdaSpanLookupReads = sharedLookup ? 1u : 0u;
+            for (const bool coherent : {false, true}) {
+                if (sharedLookup && coherent) continue;
+                for (const bool barrier : {false, true}) {
+                    Run(*device, guest, coherent, barrier, 32, native, "wave32");
+                    Run(*device, guest, coherent, barrier, 64, native, "wave64");
+                    if (split.subgroupSize != native.subgroupSize) Run(*device, guest, coherent, barrier, 64, split, "wave64 split");
+                    faultingWrites += RunFault(*device, guest, coherent, barrier, 32, native, "wave32") ? 1u : 0u;
+                    faultingWrites += RunFault(*device, guest, coherent, barrier, 64, native, "wave64") ? 1u : 0u;
+                    if (split.subgroupSize != native.subgroupSize) faultingWrites += RunFault(*device, guest, coherent, barrier, 64, split, "wave64-split") ? 1u : 0u;
+                    if (barrier && native.subgroupSize >= 32u) {
+                        faultingWrites += RunFault(*device, mixedBlocks.emplace_back(), coherent, barrier, 32, native, "wave32", true) ? 1u : 0u;
+                        faultingWrites += RunFault(*device, mixedBlocks.emplace_back(), coherent, barrier, 64, native, "wave64", true) ? 1u : 0u;
+                        if (split.subgroupSize != native.subgroupSize) faultingWrites += RunFault(*device, mixedBlocks.emplace_back(), coherent, barrier, 64, split, "wave64-split", true) ? 1u : 0u;
+                    }
                 }
             }
         }

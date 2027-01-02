@@ -443,6 +443,7 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
     if (state.narrowWave) state.requirements.subgroupLocalInvocationId = true;
     state.narrowWaveExchange = state.narrowWave && target.narrowWaveExchange && (meshStage || (!faults && workgroupThreads <= program.WaveSize())) && workgroupThreads > state.hostSubgroupSize;
     state.bdaSpanReadInline = state.laneCount == 2u && target.twoLaneSpanReadInline;
+    state.sharedBdaSpanLookupReads = target.sharedBdaSpanLookupReads;
     state.laneReadShuffle = target.laneReadShuffle;
     state.allowBdaLookupUnroll = target.allowBdaLookupUnroll;
     state.inlineNanRepairs = target.inlineNanRepairs;

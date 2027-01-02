@@ -444,6 +444,7 @@ private:
         append(key, value.bindlessImages);
         append(key, value.bindlessFragmentSubgroups);
         append(key, value.twoLaneSpanReadInline);
+        append(key, value.sharedBdaSpanLookupReads);
         if (value.bindlessImages || PipelineSpecialization::RuntimeDescriptorFields(true)) append(key, value.descriptorLimits);
         append(key, value.laneReadShuffle);
         if (value.runtimeBufferDescriptors) append(key, 0x72746276ull);

@@ -179,6 +179,7 @@ struct SpirvEmitterState {
     bool usedNarrowReadFirstLaneExchange = false;
     std::uint32_t narrowReadFirstLaneVariable = 0;
     bool bdaSpanReadInline = false;
+    std::uint32_t sharedBdaSpanLookupReads = 0;
     bool laneReadShuffle = false;
     std::uint32_t splitWaves = 1;
     bool allowBdaLookupUnroll = false;
@@ -285,6 +286,7 @@ struct SpirvEmitterState {
     // The lookup without fault recording that wide reads try first (see EmitBdaDwordReads); 0 when
     // every read takes the byte path.
     std::uint32_t bdaProbeFunction = 0;
+    std::uint32_t bdaReasonFunction = 0;
     std::uint32_t bdaWritePointerFunction = 0;
     std::uint32_t bdaWriteProbeFunction = 0;
     std::uint32_t bdaAtomicPointerFunction = 0;

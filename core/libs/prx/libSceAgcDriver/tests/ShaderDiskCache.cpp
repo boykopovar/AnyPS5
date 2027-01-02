@@ -1415,6 +1415,7 @@ void verifyKeySensitivity() {
     changes("spanned waves kept past an OpUnreachable", [](SampleRequest& sample) { sample.request.target.spannedUnreachableStays = true; });
     changes("the check of spanned waves kept past an OpUnreachable", [](SampleRequest& sample) { sample.request.target.spannedUnreachableVerify = true; });
     changes("inlined span reads in two-lane modules", [](SampleRequest& sample) { sample.request.target.twoLaneSpanReadInline = true; });
+    changes("span reads that share one address lookup", [](SampleRequest& sample) { sample.request.target.sharedBdaSpanLookupReads = 1u; });
     changes("unrolled address lookup exits", [](SampleRequest& sample) { sample.request.target.allowBdaLookupUnroll = true; });
     changes("native fused f16 fma", [](SampleRequest& sample) { sample.request.target.float16FusedFma = true; });
     changes("NaN repairs kept inline", [](SampleRequest& sample) { sample.request.target.inlineNanRepairs = true; });

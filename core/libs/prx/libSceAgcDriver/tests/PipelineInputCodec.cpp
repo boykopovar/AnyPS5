@@ -1116,6 +1116,19 @@ void CheckRecordedOptionalTarget(const std::string& name, bool ShaderRecompiler:
             "a malformed " + name + " field was accepted");
 }
 
+void CheckRecordedSharedSpanReads() {
+    ShaderRecompiler::SpirvTarget target{};
+    const auto without = PipelineInputTargetFields(target);
+    target.sharedBdaSpanLookupReads = 96u;
+    auto fields = PipelineInputTargetFields(target);
+    Require(fields.size() == without.size() + 1u && fields.back() == PipelineInputTarget::value_type("sharedBdaSpanLookupReads", 96u), "the recorded target dropped the limit of shared span reads, or records it when it is not set");
+    bool gcnGuestShaders = false;
+    Require(ApplyPipelineInputTarget(without, target, gcnGuestShaders).empty() && target.sharedBdaSpanLookupReads == 0u, "a record without the limit of shared span reads kept it from the target it was applied to");
+    Require(ApplyPipelineInputTarget(fields, target, gcnGuestShaders).empty() && target.sharedBdaSpanLookupReads == 96u, "a recorded limit of shared span reads was not restored");
+    fields.back().second = std::uint64_t{1} << 32u;
+    Require(ApplyPipelineInputTarget(fields, target, gcnGuestShaders) == "unreadable: malformed target sharedBdaSpanLookupReads", "a malformed limit of shared span reads was accepted");
+}
+
 void CheckTargetRecordedBeforeFusedFma() {
     using ShaderRecompiler::SpirvTarget;
     bool gcnGuestShaders = false;
@@ -1365,6 +1378,7 @@ int main() try {
     CheckReservedKindsRejected(root / "reserved-kinds");
     CheckPortableBatchAndBudget(root);
     CheckRecordedOptionalTarget("inlineNanRepairs", &ShaderRecompiler::SpirvTarget::inlineNanRepairs);
+    CheckRecordedSharedSpanReads();
     CheckRecordedOptionalTarget("barycentricBuiltinsReadFragCoord", &ShaderRecompiler::SpirvTarget::barycentricBuiltinsReadFragCoord);
     CheckRecordedOptionalTarget("laneOrderedLdsAtomics", &ShaderRecompiler::SpirvTarget::laneOrderedLdsAtomics);
     CheckRecordedOptionalTarget("coherentLoopLoadBarriers", &ShaderRecompiler::SpirvTarget::coherentLoopLoadBarriers);

@@ -226,7 +226,7 @@ std::uint32_t DefineBdaTableCountFunction(SpirvEmitterState& state) {
 }
 
 // (u64 address, u32 bytes, u32 instruction) -> u64 device address of the range holding all the bytes,
-std::uint32_t DefineBdaLookup(SpirvEmitterState& state, const char* name, bool recordFaults, std::uint32_t permission = BdaAbi::Read, bool rangeResult = false) {
+std::uint32_t DefineBdaLookup(SpirvEmitterState& state, const char* name, bool recordFaults, std::uint32_t permission = BdaAbi::Read, bool rangeResult = false, bool reasonResult = false) {
     if (state.bdaPagetableVariable == 0) throw std::runtime_error("BDA lookup needs a page table");
     if (state.bdaTableCountFunction == 0) state.bdaTableCountFunction = DefineBdaTableCountFunction(state);
     const auto u32 = TypeU32(state);
@@ -269,10 +269,10 @@ std::uint32_t DefineBdaLookup(SpirvEmitterState& state, const char* name, bool r
         state.module.AddFunction(spv::OpBranchConditional, condition, failed, next);
         EmitLabel(state, failed);
         if (recordFaults) RecordBdaFaultReason(state, address, bytes, instruction, reason);
-        leave(zero);
+        leave(reasonResult ? Unary(state, spv::OpUConvert, u64, reason) : zero);
         EmitLabel(state, next);
     };
-    const auto fail = [&](std::uint32_t condition, BdaAbi::FaultReason reason) { leaveIf(condition, recordFaults ? constant(static_cast<std::uint32_t>(reason)) : 0u); };
+    const auto fail = [&](std::uint32_t condition, BdaAbi::FaultReason reason) { leaveIf(condition, recordFaults || reasonResult ? constant(static_cast<std::uint32_t>(reason)) : 0u); };
     const auto failFirst = [&](std::initializer_list<std::pair<std::uint32_t, BdaAbi::FaultReason>> checks) {
         auto reason = constant(0u);
         for (auto check = std::rbegin(checks); check != std::rend(checks); ++check) {
@@ -388,6 +388,7 @@ void DefineGetBdaPointer(SpirvEmitterState& state) {
     }
     state.bdaPointerFunction = DefineBdaLookup(state, "get_bda_pointer", true);
     if (!BdaByteReadsForced()) state.bdaProbeFunction = DefineBdaLookup(state, "probe_bda_pointer", false);
+    if (SharesBdaSpanLookup(state)) state.bdaReasonFunction = DefineBdaLookup(state, "find_bda_pointer", false, BdaAbi::Read, false, true);
     DefineBdaDwordReadFunctions(state);
     DefineBdaSpanReadFunctions(state);
     CollectBdaAnchors(state);

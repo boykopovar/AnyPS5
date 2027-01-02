@@ -1597,6 +1597,19 @@ void VerifyCoherentLoopLoadBarriers() {
     Require(serializer.Serialize(replay.request) == encoded);
 }
 
+void VerifySharedBdaSpanLookup() {
+    const ShaderRecompiler::RequestSerializer serializer;
+    ShaderRecompiler::RecompileRequest request{};
+    const auto without = serializer.Serialize(request);
+    Require(serializer.Deserialize(without).request.target.sharedBdaSpanLookupReads == 0u);
+    request.target.sharedBdaSpanLookupReads = 96u;
+    const auto encoded = serializer.Serialize(request);
+    Require(encoded != without);
+    const auto replay = serializer.Deserialize(encoded);
+    Require(replay.request.target.sharedBdaSpanLookupReads == 96u);
+    Require(serializer.Serialize(replay.request) == encoded);
+}
+
 void VerifySplitState() {
     const ShaderRecompiler::RequestSerializer serializer;
     const std::vector<std::uint32_t> state{3u, 7u, 11u};
@@ -2559,6 +2572,7 @@ int main(int argc, char** argv) {
     VerifyBindlessTargetFlags();
     VerifyGcnGuestShadersOption();
     VerifyCoherentLoopLoadBarriers();
+    VerifySharedBdaSpanLookup();
     VerifySplitState();
     VerifyTexelOffsetLimits();
     VerifySampleContexts();
