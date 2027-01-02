@@ -29,10 +29,15 @@ public:
     void Take(std::uint32_t queue, std::uint64_t dword) {
         const auto key = queueDword(queue, dword);
         const auto found = entries.find(key);
-        if (found == entries.end() || found->second.passed == 0) return;
-        found->second.taken = found->second.passed;
-        found->second.passed = 0;
-        passCounts[slot(key)].fetch_sub(1, std::memory_order_relaxed);
+        if (found != entries.end()) take(key, found->second);
+    }
+
+    void TakeWithin(std::uint32_t queue, std::uint64_t begin, std::uint64_t end) {
+        const auto first = queueDword(queue, begin & ~std::uint64_t{3});
+        const auto last = queueDword(queue, end);
+        for (auto& [key, entry] : entries) {
+            if (key >= first && key < last) take(key, entry);
+        }
     }
 
     std::uint64_t Taken(std::uint32_t queue, std::uint64_t dword) const {
@@ -99,6 +104,13 @@ private:
 
     static std::uint64_t queueDword(std::uint32_t queue, std::uint64_t dword) {
         return dword | (static_cast<std::uint64_t>(queue) << 56u);
+    }
+
+    void take(std::uint64_t key, Entry& entry) {
+        if (entry.passed == 0) return;
+        entry.taken = entry.passed;
+        entry.passed = 0;
+        passCounts[slot(key)].fetch_sub(1, std::memory_order_relaxed);
     }
 
     static std::size_t slot(std::uint64_t key) {

@@ -2253,13 +2253,14 @@ Recorder::OwnLabel Recorder::UnlandedOwnLabel(std::uint64_t address, std::size_t
 
 Recorder::OwnLabel Recorder::unlandedOwnLabel(std::uint64_t address, std::size_t bytes, std::uint32_t queue) const {
     OwnLabel own;
-    if ((labels.empty() && queuedLabels.empty() && wideLabels.empty()) || (bytes != 4 && bytes != 8) || address % 4 != 0) return own;
+    if ((labels.empty() && queuedLabels.empty() && wideLabels.empty() && queueFills.empty()) || (bytes != 4 && bytes != 8) || address % 4 != 0) return own;
     for (std::size_t offset = 0; offset < bytes; offset += 4) {
         const auto dword = address + offset;
         std::optional<LabelEntry> entry;
         if (const auto found = labels.find(dword); found != labels.end()) entry = found->second;
         else entry = wideLabelDword(dword);
         if (const auto queued = queuedLabels.find(dword); queued != queuedLabels.end() && (!entry.has_value() || queued->second.stamp > entry->stamp)) entry = queued->second;
+        if (const auto fill = queueFillDword(dword); fill.has_value() && (!entry.has_value() || fill->stamp > entry->stamp)) entry = fill;
         if (!entry.has_value() || entry->overwritten) continue;
         if (entry->queue != queue) {
             own.sinceCovered[offset / 4u] = valuesSinceOwn(dword, queue);
@@ -2276,6 +2277,7 @@ std::vector<std::uint32_t> Recorder::valuesSinceOwn(std::uint64_t dword, std::ui
         for (auto [it, last] = coveredLabels.equal_range(dword); it != last; ++it) visit(it->second);
         if (const auto found = labels.find(dword); found != labels.end()) visit(found->second);
         if (const auto found = queuedLabels.find(dword); found != queuedLabels.end()) visit(found->second);
+        if (const auto fill = queueFillDword(dword)) visit(*fill);
         for (auto it = wideLabels.lower_bound(dword >= wideLabelBytes ? dword - wideLabelBytes + 1 : 0); it != wideLabels.end() && it->first <= dword; ++it) {
             if (it->second.end >= dword + 4) visit(wideLabelEntry(*it, dword));
         }
@@ -2290,6 +2292,14 @@ std::vector<std::uint32_t> Recorder::valuesSinceOwn(std::uint64_t dword, std::ui
         if (store.stamp >= own->stamp) values.push_back(store.value);
     });
     return values;
+}
+
+std::optional<Recorder::LabelEntry> Recorder::queueFillDword(std::uint64_t dword) const {
+    const auto behind = queueFills.upper_bound(dword);
+    if (behind == queueFills.begin()) return std::nullopt;
+    const auto& fill = std::prev(behind)->second;
+    if (dword + 4 > fill.end) return std::nullopt;
+    return fill.entry;
 }
 
 void Recorder::coverLabel(const std::pair<const std::uint64_t, LabelEntry>& label) {
@@ -5553,7 +5563,7 @@ void Recorder::noteWriteOn(Batch& batch, std::uint64_t address, std::size_t byte
 }
 
 void Recorder::markOverwritten(std::uint64_t address, std::uint64_t end) {
-    if (recordedLabels.load(std::memory_order_relaxed) == 0 && recordedWideLabels.load(std::memory_order_relaxed) == 0) return;
+    if (recordedLabels.load(std::memory_order_relaxed) == 0 && recordedWideLabels.load(std::memory_order_relaxed) == 0 && recordedQueueFills.load(std::memory_order_relaxed) == 0) return;
     std::lock_guard tableLock(labelTableMutex);
     // A dword overlaps the range when it starts before the end and ends after the start.
     for (auto it = labels.lower_bound(address >= 3 ? address - 3 : 0); it != labels.end() && it->first < end; ++it) it->second.overwritten = true;
@@ -5561,6 +5571,15 @@ void Recorder::markOverwritten(std::uint64_t address, std::uint64_t end) {
         if (it->second.end > address) it->second.overwritten = true;
     }
     coveredLabels.erase(coveredLabels.lower_bound(address >= 3 ? address - 3 : 0), coveredLabels.lower_bound(end));
+    auto fill = queueFills.upper_bound(address);
+    if (fill != queueFills.begin() && std::prev(fill)->second.end > address) --fill;
+    while (fill != queueFills.end() && fill->first < end) {
+        const auto [begin, covered] = *fill;
+        fill = queueFills.erase(fill);
+        if (begin < address) queueFills.emplace(begin, QueueFill{address, covered.entry});
+        if (covered.end > end) queueFills.emplace(end, covered);
+    }
+    recordedQueueFills.store(queueFills.size(), std::memory_order_relaxed);
 }
 
 void Recorder::NotePendingWrite(std::uint64_t address, std::size_t bytes) {
@@ -5580,11 +5599,28 @@ void Recorder::NotePendingFill(std::uint64_t address, std::size_t bytes, std::ui
 }
 
 void Recorder::NotePendingWordFill(std::uint64_t address, std::size_t bytes, std::uint32_t word) {
+    notePendingWordFill(address, bytes, word, false);
+}
+
+void Recorder::notePendingWordFill(std::uint64_t address, std::size_t bytes, std::uint32_t word, bool ownLabel) {
     const int value = word == (word & 0xffu) * 0x01010101u ? static_cast<int>(word & 0xffu) : -1;
-    if (!noteWrite(address, bytes, false, value, word)) return;
+    if (!noteWrite(address, bytes, ownLabel, value, word)) return;
     const std::array ranges{std::pair{address, address + bytes}};
     publishPendingWrites(ranges);
     std::atomic_thread_fence(std::memory_order_seq_cst);
+}
+
+void Recorder::NotePendingQueueFill(std::uint64_t address, std::size_t bytes, std::uint32_t word, const StoreOrigin& origin) {
+    if (bytes == 0) return;
+    ensureOpen();
+    markOverwritten(address, address + bytes);
+    {
+        std::lock_guard tableLock(labelTableMutex);
+        queueFills.emplace(address, QueueFill{address + bytes, LabelEntry{word, origin.queue, origin.stamp, open.get()}});
+        recordedQueueFills.store(queueFills.size(), std::memory_order_relaxed);
+    }
+    open->queueFills.emplace_back(address, address + bytes);
+    notePendingWordFill(address, bytes, word, true);
 }
 
 void Recorder::NotePendingWrites(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
@@ -7633,8 +7669,12 @@ void Recorder::park(std::unique_ptr<Batch> batch) noexcept {
 }
 
 void Recorder::removeLabels(Batch& batch) {
-    if (!batch.labelDwords.empty() || !batch.wideLabels.empty()) {
+    if (!batch.labelDwords.empty() || !batch.wideLabels.empty() || !batch.queueFills.empty()) {
         std::lock_guard tableLock(labelTableMutex);
+        for (const auto& [begin, end] : batch.queueFills) {
+            for (auto fill = queueFills.lower_bound(begin); fill != queueFills.end() && fill->first < end;) fill = fill->second.entry.batch == &batch ? queueFills.erase(fill) : std::next(fill);
+        }
+        recordedQueueFills.store(queueFills.size(), std::memory_order_relaxed);
         for (const auto dword : batch.labelDwords) {
             const auto found = labels.find(dword);
             if (found != labels.end() && found->second.batch == &batch) labels.erase(found);
@@ -7646,6 +7686,7 @@ void Recorder::removeLabels(Batch& batch) {
     }
     batch.labelDwords.clear();
     batch.wideLabels.clear();
+    batch.queueFills.clear();
 }
 
 void Recorder::release(Batch& batch) noexcept {

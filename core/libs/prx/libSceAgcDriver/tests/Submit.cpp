@@ -533,6 +533,24 @@ void testLabelTakenAndResetByEarlierSubmission() {
     AgcDriverWaitIdle_nid_postfix();
 }
 
+void testLabelTakesWithin() {
+    auto takes = std::make_unique<AgcDriver::DriverDetail::LabelTakes>();
+    constexpr std::uint64_t first = 0x200000100ull;
+    for (std::uint64_t dword = first; dword < first + 16; dword += 4) {
+        takes->Pass(0x20u, dword, 7);
+        takes->Pass(0x21u, dword, 8);
+    }
+    takes->TakeWithin(0x20u, first + 5, first + 10);
+    for (std::uint64_t dword = first; dword < first + 16; dword += 4) {
+        const bool inside = dword == first + 4 || dword == first + 8;
+        check(takes->Taken(0x20u, dword) == (inside ? 7u : 0u), inside ? "a large store did not take a label its queue had passed" : "a large store took a label outside its range");
+        check(takes->Taken(0x21u, dword) == 0, "a large store took a label another queue had passed");
+    }
+    takes->Retire(0x20u, 7);
+    takes->Retire(0x21u, 8);
+    check(takes->Empty(), "labels taken by a large store were not retired");
+}
+
 void testLabelTakesRetire() {
     using AgcDriver::DriverDetail::LabelTakes;
     auto takes = std::make_unique<LabelTakes>();
@@ -951,6 +969,93 @@ void labelResetByItsQueueBeforeItLanded(bool wide, std::size_t resetWord) {
     waitFor(&second, 1, "the consumer did not resume after a new producer label");
     AgcDriverWaitIdle_nid_postfix();
     GuestHeap::GuestHeapFree_nid_postfix(block);
+}
+
+bool waitHoldsBehindLandedReset(std::uint32_t queue, bool fill, std::uint32_t resetBytes) {
+    alignas(64) static volatile std::uint32_t gate = 0, landed = 0, again = 0, second = 0;
+    gate = 0;
+    landed = 0;
+    again = 0;
+    second = 0;
+    auto* block = static_cast<std::uint32_t*>(GuestHeap::GuestHeapAlignForGpu_nid_postfix(65536, resetBytes));
+    std::memset(block, 0, resetBytes);
+    auto* label = static_cast<volatile std::uint32_t*>(block + resetBytes / 8);
+    std::vector<std::uint32_t> reset;
+    if (fill) {
+        const auto packet = dataFill(block, 0, resetBytes);
+        reset.assign(packet.begin(), packet.end());
+    } else {
+        const auto address = reinterpret_cast<std::uint64_t>(block);
+        reset.assign(4 + resetBytes / 4, 0);
+        reset[0] = 0xc0003700u | ((resetBytes / 4 + 2) << 16u);
+        reset[1] = 0x00100200;
+        reset[2] = static_cast<std::uint32_t>(address);
+        reset[3] = static_cast<std::uint32_t>(address >> 32u);
+    }
+    auto words = commands(waitEqual(&gate, 1), waitEqual(label, 1));
+    words.insert(words.end(), reset.begin(), reset.end());
+    const auto rest = commands(writeData(&landed, 1), waitEqual(&again, 1), waitEqual(label, 1), writeData(&second, 1));
+    words.insert(words.end(), rest.begin(), rest.end());
+    submit(queue, words);
+    submit(queue == 0 ? 0x20u : 0u, commands(writeData(label, 1)));
+    waitFor(label, 1, "producer label never landed");
+    gate = 1;
+    waitFor(&landed, 1, "the consumer's large reset of the label never landed");
+    waitFor(label, 0, "the consumer's store behind its reset of the label landed without the reset");
+    again = 1;
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    const bool held = second == 0;
+    submit(queue == 0 ? 0x20u : 0u, commands(writeData(label, 1)));
+    waitFor(&second, 1, "the consumer did not resume after a new producer label");
+    AgcDriverWaitIdle_nid_postfix();
+    GuestHeap::GuestHeapFree_nid_postfix(block);
+    return held;
+}
+
+void testLabelTakenAndResetByALargeStore() {
+    std::string early;
+    for (const std::uint32_t queue : {0x20u, 0u}) {
+        if (!waitHoldsBehindLandedReset(queue, false, 128)) early += " WRITE_DATA of 128 bytes on queue " + std::to_string(queue) + ";";
+        for (const std::uint32_t bytes : {256u, 131072u}) {
+            if (!waitHoldsBehindLandedReset(queue, true, bytes)) early += " DMA_DATA of " + std::to_string(bytes) + " bytes on queue " + std::to_string(queue) + ";";
+        }
+    }
+    check(early.empty(), ("a label its own queue had taken and reset with a large store satisfied the queue's next wait, or the wait expired:" + early).c_str());
+}
+
+bool waitHoldsBehindFillOfItsLabel(std::uint32_t queue, std::uint32_t resetBytes) {
+    alignas(64) static volatile std::uint32_t gate = 0, second = 0;
+    gate = 0;
+    second = 0;
+    constexpr std::uint32_t fillBytes = 4u << 20u, blockBytes = fillBytes + (1u << 20u);
+    auto* block = static_cast<std::uint32_t*>(GuestHeap::GuestHeapAlignForGpu_nid_postfix(65536, blockBytes));
+    auto* label = static_cast<volatile std::uint32_t*>(block + (fillBytes + resetBytes / 2) / 4);
+    auto reset = dataFill(block + fillBytes / 4, 0, resetBytes);
+    reset[1] |= 0x80000000u;
+    submit(queue, commands(dataFill(block, 0, blockBytes)));
+    AgcDriverWaitIdle_nid_postfix();
+    submit(queue, commands(waitEqual(&gate, 1), waitEqual(label, 1), dataFill(block, 0x5a5a5a5au, fillBytes), reset, waitEqual(label, 1), writeData(&second, 1)));
+    submit(queue == 0 ? 0x20u : 0u, commands(writeData(label, 1)));
+    waitFor(label, 1, "producer label never landed");
+    gate = 1;
+    waitFor(label, 0, "the consumer's reset of the label by a fill never landed");
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    const bool held = second == 0;
+    submit(queue == 0 ? 0x20u : 0u, commands(writeData(label, 1)));
+    waitFor(&second, 1, "the consumer did not resume after a new producer label");
+    AgcDriverWaitIdle_nid_postfix();
+    GuestHeap::GuestHeapFree_nid_postfix(block);
+    return held;
+}
+
+void testLabelResetByAFillBeforeItLanded() {
+    std::string early;
+    for (const std::uint32_t queue : {0x20u, 0u}) {
+        for (const std::uint32_t bytes : {256u, 65536u, 131072u}) {
+            if (!waitHoldsBehindFillOfItsLabel(queue, bytes)) early += (early.empty() ? "" : ", ") + std::to_string(bytes) + " bytes on queue " + std::to_string(queue);
+        }
+    }
+    check(early.empty(), ("a wait passed on a label value a DMA_DATA fill of its own queue had already reset, or the wait expired: " + early).c_str());
 }
 
 void testLabelResetByItsQueueBeforeItLanded() {
@@ -1572,11 +1677,13 @@ int main(int argc, char** argv) {
         testLabelHeldAtSubmission();
         testLabelTakenAndResetInOneSubmission();
         testLabelTakenAndResetByEarlierSubmission();
+        testLabelTakenAndResetByALargeStore();
         testOwnLabelTakenAndReset();
         testOwnLabelTakenBeforeItWasRecorded();
         testStoreWithoutSerialKeepsTakes();
         testOwnLabelResetByTheCpu();
         testLabelTakesRetire();
+        testLabelTakesWithin();
         testLabelTakeRetiredByLaterSubmission();
         testWideLabelStoredSinceSubmission();
         testWaitFreeSubmissionAfterEarlierQueue0Work();
@@ -1593,6 +1700,7 @@ int main(int argc, char** argv) {
         testLargeDataFill();
         testLabelResetByItsQueueBeforeItLanded();
         testWideLabelPartlyResetByItsQueueBeforeItLanded();
+        testLabelResetByAFillBeforeItLanded();
         testSmallCopyBehindPendingSource();
         testGpuClockCopyBehindGpuWork();
         testRegisterList();
