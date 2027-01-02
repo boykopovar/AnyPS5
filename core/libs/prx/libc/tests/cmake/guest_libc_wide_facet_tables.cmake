@@ -1,0 +1,12 @@
+if(BUILD_TESTING)
+    add_test_executable(guest_libc_wide_facet_tables_tests ${LIBS_INCLUDE_DIR}/tests/GuestLibcWideFacetTables.cpp)
+    target_include_directories(guest_libc_wide_facet_tables_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_libc_wide_facet_tables_tests PRIVATE libc)
+    configure_windows_unwind(guest_libc_wide_facet_tables_tests)
+    add_test(NAME guest_libc_wide_facet_tables COMMAND guest_libc_wide_facet_tables_tests)
+    set_tests_properties(guest_libc_wide_facet_tables PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_libc_wide_facet_tables PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+endif()
