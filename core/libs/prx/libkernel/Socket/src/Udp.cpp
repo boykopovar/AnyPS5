@@ -1586,9 +1586,10 @@ int AwaitConnection(Socket& socket, int flags, std::chrono::steady_clock::time_p
     }
 }
 #endif
+bool Ledgered(const Socket& socket);
 int WaitForTransfer(Socket& socket, bool send, int flags, int receiver = -1, bool remainder = false) {
 #ifdef _WIN32
-    if (!send && socket.type != 1 && ThreadCancel::IoActive()) return 0;
+    if (!send && socket.type != 1 && !Ledgered(socket) && ThreadCancel::IoActive()) return 0;
 #endif
     if (send && LocalDatagram(socket)) return 0;
     const auto started = std::chrono::steady_clock::now();
