@@ -32,6 +32,7 @@
 namespace AgcDriver::Graphics {
 
 class Buffer;
+class GuestBufferMemory;
 class ResidentColor;
 class CommandBatch;
 class FlushExclusion {
@@ -568,6 +569,16 @@ public:
     };
     static FillCoverage ClassifyFill(std::uint64_t address, std::size_t bytes);
     static std::size_t NoteKeysFill(std::uint64_t address, std::size_t bytes, std::uint8_t key);
+    struct KeyWrite {
+        std::weak_ptr<StorageTexture> image;
+        std::size_t offset;
+        VkDescriptorBufferInfo source;
+        std::shared_ptr<Buffer> snapshots;
+    };
+    static std::vector<KeyWrite> PendingKeyWrites(const GuestBufferMemory& memory);
+    static void RecordKeyWrites(const Context& context, Recorder& recorder, VkCommandBuffer commands, std::vector<KeyWrite>& writes);
+    static void CompleteKeyWrites(const Context& context, Recorder& recorder, VkCommandBuffer commands, std::vector<KeyWrite> writes);
+    bool ComputeClearedKeys(std::uint64_t address, std::uint64_t surfaceBytes, DccKeys keys) const;
     struct DccKeyWriterHit {
         std::uint64_t surfaceAddress;
         std::uint64_t surfaceBytes;
@@ -1052,6 +1063,8 @@ private:
     // DCC keys the image content was uploaded under: a fast-cleared surface starts as its clear value.
     DccKeys uploadedKeys = DccKeys::Uncompressed;
     mutable DccKeys filledKeys = DccKeys::Uncompressed;
+    std::uint64_t keysFillOrder = 0;
+    std::vector<std::byte> computeKeys;
     bool holdsClearFill = false;
     mutable DccKeyProof keyProof;
     mutable DccRangeProof targetKeyProof;

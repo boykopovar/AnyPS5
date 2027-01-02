@@ -93,6 +93,12 @@ alignas(256) constexpr std::array<std::uint32_t, 6> ClearKeysCode{
     0x34020083, 0x7e040280, 0x7e060280, 0xe0741000, 0x80000201, 0xbf810000,
 };
 
+alignas(256) constexpr auto ClearAdjacentCode = [] {
+    auto code = ClearKeysCode;
+    code[3] |= KeyBytes;
+    return code;
+}();
+
 alignas(256) constexpr std::array<std::uint32_t, 11> SampleSecondTexelCode{
     0x34060084, 0x7e2802ff, 0x3c400000, 0x7e2a02ff, 0x3b800000, 0xf09c0f08, 0x00610a14, 0xbf8c3f70,
     0xe0781000, 0x80000a03, 0xbf810000,
@@ -1653,6 +1659,78 @@ void RunSingleKeysOverPendingImage(AgcDriver::VulkanDevice& device, std::uint8_t
     }
 }
 
+void RunComputeClearSampledRead(AgcDriver::VulkanDevice& device, std::uint8_t* block) {
+    auto* keys = block + KeysOffset;
+    std::memset(block, 0x55, SurfaceBytes);
+    std::memset(keys, 0xff, KeyBytes);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const auto texture = TextureDescriptor(block, keys);
+    std::vector<std::uint32_t> writeData(16);
+    std::copy(texture.begin(), texture.end(), writeData.begin() + 4);
+    std::array<std::uint32_t, Threads * 4> output{};
+    const auto results = BufferDescriptor(output.data(), sizeof(output));
+    std::vector<std::uint32_t> sampleData(24);
+    std::copy(results.begin(), results.end(), sampleData.begin());
+    std::copy(texture.begin(), texture.end(), sampleData.begin() + 4);
+    std::copy(PointSampler.begin(), PointSampler.end(), sampleData.begin() + 12);
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    const auto sample = [&](std::uint32_t ones, const char* what) {
+        output.fill(0xdeadbeefu);
+        Dispatch(device, SampleSecondTexelCode, sampleData);
+        for (std::size_t i = 0; i < output.size(); ++i) {
+            const auto expected = (ones & (1u << (i % 4))) != 0 ? 0x3f800000u : 0u;
+            if (output[i] == expected) continue;
+            char message[200];
+            std::snprintf(message, sizeof(message), "%s: component %zu sampled 0x%08x, expected 0x%08x", what, i, output[i], expected);
+            Require(false, message);
+        }
+    };
+    const auto clear = [&](std::uint8_t* address, std::uint32_t bytes, bool finish, std::span<const std::uint32_t> code = ClearKeysCode) {
+        const auto buffer = BufferDescriptor(address, bytes);
+        std::vector<std::uint32_t> data(16);
+        std::copy(buffer.begin(), buffer.end(), data.begin());
+        Dispatch(device, code, data, finish);
+    };
+    for (const bool finish : {false, true}) {
+        Dispatch(device, WriteCode, writeData, finish);
+        clear(keys, KeyBytes, finish);
+        Require(StorageTexture::FindPending(AddressOf(block), SurfaceBytes) != nullptr, "no pending image behind the compute clear");
+        sample(0u, finish ? "finished compute clear" : "recorded compute clear");
+        sample(0u, "second read of the compute clear");
+        Dispatch(device, WriteCode, writeData, finish);
+        sample(0xfu, "write after the compute clear");
+        clear(keys, KeyBytes / 2, finish);
+        clear(keys + KeyBytes / 2, KeyBytes / 2, finish);
+        sample(0u, "two kernels clearing half the keys each");
+        auto* copied = block + CopiedKeysOffset;
+        std::memset(copied, 0x40, KeyBytes);
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        std::vector<std::uint32_t> copyData(16);
+        const auto source = BufferDescriptor(copied, KeyBytes);
+        const auto destination = BufferDescriptor(keys, KeyBytes);
+        std::copy(source.begin(), source.end(), copyData.begin());
+        std::copy(destination.begin(), destination.end(), copyData.begin() + 4);
+        Dispatch(device, CopyKeysCode, copyData, finish);
+        sample(0x1u, "a kernel copying a different clear code over the first clear");
+        Dispatch(device, WriteCode, writeData);
+        std::memset(keys, 0x00, KeyBytes);
+        std::memset(keys + KeyBytes, 0xff, KeyBytes);
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        clear(keys, 2 * KeyBytes, finish, ClearAdjacentCode);
+        sample(0xfu, "CPU-staged clear and a kernel writing adjacent bytes");
+        RequireKeys(keys + KeyBytes, 0u, "the kernel did not clear the adjacent range");
+        std::memset(keys, 0xff, KeyBytes);
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        Dispatch(device, WriteCode, writeData);
+        std::memset(keys, 0x00, KeyBytes / 2);
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        clear(keys + KeyBytes / 2, KeyBytes / 2, finish);
+        sample(0xfu, "the CPU and a kernel clearing half the keys each");
+    }
+    AgcDriver::Graphics::FlushCachedTextures(device.Device());
+    device.WaitIdle();
+}
+
 void RunSampledKeysBehindKernel(AgcDriver::VulkanDevice& device, std::uint8_t* block) {
     auto* texels = block;
     auto* keys = block + KeysOffset;
@@ -2324,6 +2402,11 @@ int main(int argc, char** argv) {
         std::optional<GuestBlock> hinted;
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
+        if (argc == 2 && std::string_view(argv[1]) == "--compute-clear-sampled-read") {
+            watched.emplace(true);
+            RunComputeClearSampledRead(*device, watched->Data());
+            return 0;
+        }
         if (argc == 4 && std::string_view(argv[1]) == "--epoch-proof-gate") {
             const bool memo = std::string_view(argv[3]) == "memo-on";
             Require(AgcDriver::Graphics::PassAttachmentMemoEnabled() == memo, memo ? "the pass attachment memo is off where APS5_DRAW_PIPELINE and epoch proofs turn it on" : "the pass attachment memo is on where it stays off: it needs APS5_DRAW_PIPELINE as well as epoch proofs");
