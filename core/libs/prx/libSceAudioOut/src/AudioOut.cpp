@@ -12,6 +12,7 @@
 #include <cstring>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -143,7 +144,7 @@ struct Port {
     AudioOut2PadLayout padLayout;
     SDL_AudioDeviceID device = 0;
     SDL_AudioSpec spec = {};
-    std::string defaultOutput;
+    std::optional<std::string> defaultOutput;
     std::uint64_t nextDefaultOutputCheck = 0;
     HostGainRamp hostGain;
     std::vector<std::uint8_t> prepareBuf;
@@ -204,7 +205,7 @@ static DeviceSettings deviceSettings(const Port& port) {
     return {port.type, port.freq, port.format, port.channels, port.samplesNum};
 }
 
-static SDL_AudioDeviceID openOutputDevice(const DeviceSettings& settings, SDL_AudioSpec& obtained, std::string& defaultOutput) {
+static SDL_AudioDeviceID openOutputDevice(const DeviceSettings& settings, SDL_AudioSpec& obtained, std::optional<std::string>& defaultOutput) {
     if (SdlAudioReportsNoOutputEndpoint(SDL_GetCurrentAudioDriver(), SDL_GetNumAudioDevices(0))) return 0;
     SDL_AudioSpec desired{};
     desired.freq = static_cast<int>(settings.freq);
@@ -216,7 +217,7 @@ static SDL_AudioDeviceID openOutputDevice(const DeviceSettings& settings, SDL_Au
     const auto name = SdlSelectedOutputDeviceName(requested);
     const SDL_AudioDeviceID device = SDL_OpenAudioDevice(name.empty() ? nullptr : name.c_str(), 0, &desired, &obtained, 0);
     if (device != 0) SDL_PauseAudioDevice(device, 0);
-    defaultOutput = device != 0 && !(requested != nullptr && name == requested) ? name : std::string();
+    if (device != 0) defaultOutput = SdlTrackedDefaultOutput(requested, name);
     return device;
 }
 
@@ -257,20 +258,20 @@ static void closeHostDevice(SDL_AudioDeviceID device) {
 }
 
 static bool defaultOutputChanged(Port& port, std::unique_lock<std::mutex>& lock) {
-    if (port.defaultOutput.empty()) return false;
+    if (!port.defaultOutput) return false;
     const auto now = sceKernelGetProcessTime();
     if (now < port.nextDefaultOutputCheck) return false;
     port.nextDefaultOutputCheck = now + DEFAULT_OUTPUT_CHECK_US;
     lock.unlock();
     const auto current = SdlDefaultOutputDeviceName();
     lock.lock();
-    return !current.empty() && current != port.defaultOutput;
+    return SdlDefaultOutputChanged(*port.defaultOutput, current);
 }
 
 static void replaceDeviceInBackground(std::size_t index, std::uint64_t generation, DeviceSettings settings, SDL_AudioDeviceID stopped) {
     closeHostDevice(stopped);
     SDL_AudioSpec obtained{};
-    std::string defaultOutput;
+    std::optional<std::string> defaultOutput;
     AudioOut2PadLayout padLayout{};
     SDL_AudioDeviceID device = 0;
     std::string failure;
@@ -315,7 +316,7 @@ static void reopenStoppedDevice(Port& port, std::unique_lock<std::mutex>& lock, 
         stopped = port.device;
         port.device = 0;
         port.spec = {};
-        port.defaultOutput.clear();
+        port.defaultOutput.reset();
     }
     if (!ensureSdlAudio()) {
         port.nextDeviceRetry = sceKernelGetProcessTime() + DEVICE_RETRY_US;
