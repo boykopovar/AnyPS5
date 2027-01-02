@@ -16,6 +16,7 @@ constexpr std::uint32_t MountCreate2 = 32;
 constexpr int SaveDataOk = 0;
 constexpr int SaveDataErrorParameter = -2137063424;
 constexpr int SaveDataErrorNotMounted = -2137063420;
+constexpr int SaveDataErrorNotInitialized = -2137063423;
 
 constexpr std::uint32_t ParamTypeAll = 0;
 constexpr std::uint32_t ParamTypeTitle = 1;
@@ -34,7 +35,7 @@ void TestUninitializedBounds() {
     SaveDataMountPoint point{};
     std::memcpy(point.data, "uninit_cont", sizeof("uninit_cont"));
     SaveDataMountInfo info{};
-    Require(sceSaveDataGetMountInfo(&point, &info) == SaveDataErrorNotMounted);
+    Require(sceSaveDataGetMountInfo(&point, &info) == SaveDataErrorNotInitialized);
     Require(sceSaveDataGetMountInfo(nullptr, &info) == SaveDataErrorParameter);
     Require(sceSaveDataGetMountInfo(&point, nullptr) == SaveDataErrorParameter);
 
@@ -45,7 +46,7 @@ void TestUninitializedBounds() {
     Require(sceSaveDataGetParam(&point, ParamTypeTitle, buf, sizeof(buf), &gotSize) == SaveDataErrorNotMounted);
     Require(sceSaveDataSetParam(nullptr, ParamTypeTitle, buf, sizeof(buf)) == SaveDataErrorParameter);
     Require(sceSaveDataSetParam(&point, ParamTypeTitle, nullptr, sizeof(buf)) == SaveDataErrorParameter);
-    Require(sceSaveDataSetParam(&point, ParamTypeTitle, buf, sizeof(buf)) == SaveDataErrorNotMounted);
+    Require(sceSaveDataSetParam(&point, ParamTypeTitle, buf, sizeof(buf)) == SaveDataErrorNotInitialized);
 }
 
 void TestUnmountedNullAndParameterBounds() {

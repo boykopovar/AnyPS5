@@ -80,7 +80,9 @@ void TestDirNameSearchPs4() {
     result.dir_names = names;
     result.dir_names_num = 4;
 
+    Check(sceSaveDataInitialize3(nullptr) == 0, "SaveData initializes for the PS5 search");
     Check(sceSaveDataDirNameSearch(&cond, &result) == 0 && result.hit_num == 1 && result.set_num == 1, "the PS5 search finds the PS5 save");
+    Check(sceSaveDataTerminate() == 0, "Terminate after the PS5 search");
 
     std::memset(names, 0x5A, sizeof(names));
     result.hit_num = 7;
@@ -301,6 +303,7 @@ void TestInitialize2() {
 }
 
 void TestMountPs4() {
+    Check(sceSaveDataInitialize(nullptr) == 0, "v1 Initialize before the PS4 mounts");
     SaveDataMountResult result{};
     Check(sceSaveDataMount(nullptr, &result) == SaveDataErrorParameter, "null mount is PARAMETER");
     SaveDataMountPs4 mount{};
@@ -356,6 +359,7 @@ void TestMountPs4() {
         if (i == 4) continue;
         Check(sceSaveDataUmount(&ps4Mounted[i].mount_point) == 0, "sceSaveDataUmount remaining slots succeed");
     }
+    Check(sceSaveDataTerminate() == 0, "Terminate after the PS4 mounts");
 }
 
 }

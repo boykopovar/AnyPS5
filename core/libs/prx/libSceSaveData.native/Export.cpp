@@ -676,6 +676,7 @@ int APS5_VABI sceSaveDataCommit(const SaveDataCommitParam* param) {
     if (param != nullptr && !readGuest(param, local)) return SAVE_DATA_ERROR_PARAMETER;
     if ((local.commit_mode & ~SAVE_DATA_COMMIT_MODE_BACKUP) != 0) NotImplemented_nid_no_patch(__func__);
     std::lock_guard lock(g_slots_mutex);
+    if (g_initializations == 0) return SAVE_DATA_ERROR_NOT_INITIALIZED;
     std::vector<const MountSlot*> mounts;
     for (const auto& slot : g_slots) {
         if (!slot.transaction_dir.empty() && slot.resource == local.resource) mounts.push_back(&slot);
@@ -1709,6 +1710,7 @@ static int dirNameSearch(const SaveDataDirNameSearchCond* cond, SaveDataDirNameS
         trace->readable = true;
         trace->user_id = localCond.user_id;
     }
+    if (g_initializations == 0) return SAVE_DATA_ERROR_NOT_INITIALIZED;
     localResult.hit_num = 0;
     localResult.set_num = 0;
     if (!GuestCopyOut_nid_no_patch(result, &localResult, sizeof(localResult))) {
@@ -1858,6 +1860,7 @@ static int getMountInfo(const SaveDataMountPoint* mount_point, SaveDataMountInfo
     }
     if (tracePoint != nullptr) *tracePoint = localPoint.data;
     std::lock_guard lock(g_slots_mutex);
+    if (g_initializations == 0) return SAVE_DATA_ERROR_NOT_INITIALIZED;
     const int slot = find_slot_by_mount_point(localPoint.data);
     if (slot == -1) {
         return SAVE_DATA_ERROR_NOT_MOUNTED;
@@ -2085,6 +2088,7 @@ static int mount3(const SaveDataMount3* mount, SaveDataMountResult* mount_result
     dirName = player_prefix(localMount.user_id) + dirName;
     const std::string real_path = save_root() + "/" + dirName;
     std::lock_guard lock(g_slots_mutex);
+    if (g_initializations == 0) return SAVE_DATA_ERROR_NOT_INITIALIZED;
     const int recovery = recover_publication_if_needed();
     if (recovery != SAVE_DATA_OK) return recovery;
     std::error_code error;
@@ -2350,6 +2354,7 @@ static int setParam(const SaveDataMountPoint* mount_point, uint32_t param_type, 
     }
     if (tracePoint != nullptr) *tracePoint = localPoint.data;
     std::lock_guard lock(g_slots_mutex);
+    if (g_initializations == 0) return SAVE_DATA_ERROR_NOT_INITIALIZED;
     const int slot = find_slot_by_mount_point(localPoint.data);
     if (slot == -1) {
         return SAVE_DATA_ERROR_NOT_MOUNTED;
@@ -2701,6 +2706,7 @@ static int unmountMountPoint(const SaveDataMountPoint* mount_point, std::string*
     SaveDataEvent event{};
     {
         std::lock_guard lock(g_slots_mutex);
+        if (g_initializations == 0) return SAVE_DATA_ERROR_NOT_INITIALIZED;
         const int slot = find_slot_by_mount_point(localPoint.data);
         if (slot == -1) {
             return SAVE_DATA_ERROR_NOT_MOUNTED;

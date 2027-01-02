@@ -99,7 +99,7 @@ void CheckUnmountedCalls() {
     Check(sceSaveDataMount3(&nullMount, &mountResult) == SaveDataErrorParameter, "mount3 null dir_name is PARAMETER");
     Check(sceSaveDataUmount2(0, nullptr) == SaveDataErrorParameter, "umount2 null point is PARAMETER");
     Check(sceSaveDataUmount2(0, reinterpret_cast<const SaveDataMountPoint*>(0x10)) == SaveDataErrorParameter, "umount2 unmapped point is PARAMETER");
-    Check(sceSaveDataUmount2(0, &point) == SaveDataErrorNotMounted, "umount2 unmounted point is NOT_MOUNTED");
+    Check(sceSaveDataUmount2(0, &point) == SaveDataErrorNotInitialized, "umount2 unmounted point before initialize is NOT_INITIALIZED");
     Check(sceSaveDataLoadIcon(nullptr, &icon) == SaveDataErrorParameter, "loadIcon null point is PARAMETER");
     Check(sceSaveDataLoadIcon(&point, &icon) == SaveDataErrorNotMounted, "loadIcon unmounted point is NOT_MOUNTED");
     Check(sceSaveDataSaveIcon(nullptr, &icon) == SaveDataErrorParameter, "saveIcon null point is PARAMETER");
@@ -108,7 +108,7 @@ void CheckUnmountedCalls() {
     Check(sceSaveDataGetMountInfo(nullptr, &info) == SaveDataErrorParameter, "getMountInfo null point is PARAMETER");
     Check(sceSaveDataGetMountInfo(reinterpret_cast<const SaveDataMountPoint*>(0x10), &info) == SaveDataErrorParameter, "getMountInfo unmapped point is PARAMETER");
     Check(sceSaveDataGetMountInfo(&point, nullptr) == SaveDataErrorParameter, "getMountInfo null info is PARAMETER");
-    Check(sceSaveDataGetMountInfo(&point, &info) == SaveDataErrorNotMounted, "getMountInfo unmounted point is NOT_MOUNTED");
+    Check(sceSaveDataGetMountInfo(&point, &info) == SaveDataErrorNotInitialized, "getMountInfo unmounted point before initialize is NOT_INITIALIZED");
     Check(sceSaveDataGetParam(nullptr, 1, buf, sizeof(buf), &gotSize) == SaveDataErrorParameter, "getParam null point is PARAMETER");
     Check(sceSaveDataGetParam(reinterpret_cast<const SaveDataMountPoint*>(0x10), 1, buf, sizeof(buf), &gotSize) == SaveDataErrorParameter, "getParam unmapped point is PARAMETER");
     Check(sceSaveDataGetParam(&point, 1, nullptr, sizeof(buf), &gotSize) == SaveDataErrorParameter, "getParam null buf is PARAMETER");
@@ -116,7 +116,7 @@ void CheckUnmountedCalls() {
     Check(sceSaveDataSetParam(nullptr, 1, buf, sizeof(buf)) == SaveDataErrorParameter, "setParam null point is PARAMETER");
     Check(sceSaveDataSetParam(reinterpret_cast<const SaveDataMountPoint*>(0x10), 1, buf, sizeof(buf)) == SaveDataErrorParameter, "setParam unmapped point is PARAMETER");
     Check(sceSaveDataSetParam(&point, 1, nullptr, sizeof(buf)) == SaveDataErrorParameter, "setParam null buf is PARAMETER");
-    Check(sceSaveDataSetParam(&point, 1, buf, sizeof(buf)) == SaveDataErrorNotMounted, "setParam unmounted point is NOT_MOUNTED");
+    Check(sceSaveDataSetParam(&point, 1, buf, sizeof(buf)) == SaveDataErrorNotInitialized, "setParam unmounted point before initialize is NOT_INITIALIZED");
     SaveDataMountPoint unterminatedPoint{};
     std::memset(unterminatedPoint.data, 'a', sizeof(unterminatedPoint.data));
     Check(sceSaveDataUmount2(0, &unterminatedPoint) == SaveDataErrorParameter, "umount2 unterminated point is PARAMETER");
@@ -127,7 +127,7 @@ void CheckUnmountedCalls() {
     Check(sceSaveDataGetParam(&unterminatedPoint, 1, buf, sizeof(buf), &gotSize) == SaveDataErrorParameter, "getParam unterminated point is PARAMETER");
     Check(sceSaveDataSetParam(&unterminatedPoint, 1, buf, sizeof(buf)) == SaveDataErrorParameter, "setParam unterminated point is PARAMETER");
     unterminatedPoint.data[sizeof(unterminatedPoint.data) - 1] = '\0';
-    Check(sceSaveDataUmount2(0, &unterminatedPoint) == SaveDataErrorNotMounted, "umount2 terminated unmounted point is NOT_MOUNTED");
+    Check(sceSaveDataUmount2(0, &unterminatedPoint) == SaveDataErrorNotInitialized, "umount2 terminated unmounted point before initialize is NOT_INITIALIZED");
     Check(sceSaveDataBackup(nullptr) == SaveDataErrorParameter, "backup null backup is PARAMETER");
     Check(sceSaveDataBackup(reinterpret_cast<const SaveDataBackup*>(0x10)) == SaveDataErrorParameter, "backup unmapped backup is PARAMETER");
     SaveDataBackup nullDirBackup{};
@@ -161,6 +161,49 @@ void CheckUnmountedCalls() {
     restore.dir_name = &dirName;
     Check(sceSaveDataRestoreBackupData(&restore) == SaveDataErrorNotInitialized, "restoreBackupData before initialize is NOT_INITIALIZED");
     Check(sceSaveDataUmountWithBackup(&point) == SaveDataErrorNotInitialized, "umountWithBackup before initialize is NOT_INITIALIZED");
+}
+
+void CheckCallsWithoutInitialize(const std::string& when) {
+    SceSaveDataDirName dirName{};
+    std::memcpy(dirName.data, "uninitialized", sizeof("uninitialized"));
+    SaveDataMount3 mount{};
+    mount.dir_name = &dirName;
+    mount.mount_mode = MountReadWrite | MountCreate2;
+    SaveDataMountPs4 mountPs4{};
+    mountPs4.dir_name = &dirName;
+    mountPs4.mount_mode = MountReadWrite | MountCreate2;
+    SaveDataMountResult result{};
+    std::memset(&result, 0x5A, sizeof(result));
+    SaveDataMountResult untouched{};
+    std::memcpy(&untouched, &result, sizeof(result));
+    Check(sceSaveDataMount3(&mount, &result) == SaveDataErrorNotInitialized, "mount3 " + when + " is NOT_INITIALIZED");
+    Check(std::memcmp(&result, &untouched, sizeof(result)) == 0, "mount3 " + when + " leaves the result");
+    Check(sceSaveDataMount(&mountPs4, &result) == SaveDataErrorNotInitialized, "mount " + when + " is NOT_INITIALIZED");
+    Check(std::memcmp(&result, &untouched, sizeof(result)) == 0, "mount " + when + " leaves the result");
+    Check(!std::filesystem::exists(std::filesystem::path("_sd") / "uninitialized"), "a mount " + when + " creates no save");
+
+    SaveDataDirNameSearchCond cond{};
+    SaveDataDirNameSearchResult search{};
+    search.hit_num = 7;
+    search.set_num = 5;
+    SaveDataDirNameSearchResult unsearched{};
+    std::memcpy(&unsearched, &search, sizeof(search));
+    Check(sceSaveDataDirNameSearch(&cond, &search) == SaveDataErrorNotInitialized, "search " + when + " is NOT_INITIALIZED");
+    Check(std::memcmp(&search, &unsearched, sizeof(search)) == 0, "search " + when + " leaves the result");
+    Check(sceSaveDataDirNameSearch2(&cond, &search) == SaveDataErrorNotInitialized, "search2 " + when + " is NOT_INITIALIZED");
+    Check(std::memcmp(&search, &unsearched, sizeof(search)) == 0, "search2 " + when + " leaves the result");
+
+    SaveDataMountPoint point{};
+    std::memcpy(point.data, "/savedata0", sizeof("/savedata0"));
+    Check(sceSaveDataUmount(&point) == SaveDataErrorNotInitialized, "umount " + when + " is NOT_INITIALIZED");
+    SaveDataMountInfo info{};
+    std::memset(&info, 0x5A, sizeof(info));
+    SaveDataMountInfo unfilled{};
+    std::memcpy(&unfilled, &info, sizeof(info));
+    Check(sceSaveDataGetMountInfo(&point, &info) == SaveDataErrorNotInitialized, "getMountInfo " + when + " is NOT_INITIALIZED");
+    Check(std::memcmp(&info, &unfilled, sizeof(info)) == 0, "getMountInfo " + when + " leaves the result");
+    SaveDataCommitParam commit{};
+    Check(sceSaveDataCommit(&commit) == SaveDataErrorNotInitialized, "commit " + when + " is NOT_INITIALIZED");
 }
 
 void CheckMountInfoAndParam(const SaveDataMountPoint* point) {
@@ -1448,6 +1491,7 @@ void CheckStartupPublicationRecovery() {
     WriteText(second / "state", std::string(1, char{0x09}));
     FailStep("transaction.rollback", 1);
     Check(sceSaveDataInitialize3(nullptr) == SaveDataErrorInternal, "startup reports an interrupted recovery that cannot finish");
+    CheckCallsWithoutInitialize("after a failed initialize");
     Check(std::filesystem::exists(pending), "startup preserves the incomplete publication after a failed recovery");
     ClearFailingStep();
     FailStep("transaction.recovery.flush", 1);
@@ -1699,6 +1743,7 @@ int main() {
     }
     Check(sceSaveDataGetMountedSaveDataCount(0, nullptr) == SaveDataErrorNotInitialized, "mounted count pre-init is NOT_INITIALIZED");
     CheckUnmountedCalls();
+    CheckCallsWithoutInitialize("before initialize");
     Check(sceSaveDataSyncSaveDataMemory(nullptr) == static_cast<int>(0x809F0000), "null param rejected in memory sync");
     Check(sceSaveDataInitialize3(nullptr) == 0, "SaveData initializes");
     std::uint32_t mounted = 0;
@@ -1751,6 +1796,7 @@ int main() {
     CheckStartupPublicationRecovery();
     Check(sceSaveDataAbort() == SaveDataErrorNotInitialized, "abort post-terminate returns NOT_INITIALIZED");
     Check(sceSaveDataClearProgress() == SaveDataErrorNotInitialized, "clearProgress post-terminate returns NOT_INITIALIZED");
+    CheckCallsWithoutInitialize("after terminate");
     std::filesystem::current_path(previous);
     std::error_code error;
     std::filesystem::remove_all(root, error);
