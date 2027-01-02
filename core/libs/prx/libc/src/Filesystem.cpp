@@ -169,8 +169,9 @@ extern "C" int APS5_VABI remove_nid_postfix(const char* path) {
     if (const int error = CopyGuestPath_nid_no_patch(path, copy)) { errno = error; return -1; }
     if (copy.empty()) { errno = 2; return -1; }
     try {
-        const auto resolved = ResolvePath_nid_no_patch(copy.c_str());
-        if (FinalPathComponentIsDot_nid_no_patch(copy.c_str())) {
+        const bool finalDot = FinalPathComponentIsDot_nid_no_patch(copy.c_str());
+        const auto resolved = finalDot ? ResolvePath_nid_no_patch(copy.c_str()) : ResolveLinkPath_nid_no_patch(copy.c_str(), false, false);
+        if (finalDot) {
             std::error_code statusError;
             const auto status = std::filesystem::status(resolved, statusError);
             if (statusError) { errno = FilesystemError(statusError); return -1; }
@@ -213,6 +214,7 @@ extern "C" int APS5_VABI remove_nid_postfix(const char* path) {
             if (errno == 2) errno = NotFoundError_nid_no_patch(resolved);
             return -1;
         }
+        InvalidateLinkCache_nid_no_patch();
         RecordWrittenPath_nid_no_patch(resolved);
         return 0;
     } catch (const std::bad_alloc&) { errno = 12; return -1; }

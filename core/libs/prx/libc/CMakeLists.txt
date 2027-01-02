@@ -342,6 +342,7 @@ target_sources(libc PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxOstream.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxIfstream.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxIstreamDestructors.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/LinkContainment.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Rename.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Errors.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Syslog.cpp

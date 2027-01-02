@@ -410,12 +410,11 @@ int main() {
     Require(std::filesystem::create_directory(unmappedDirectory), "create unmapped fixture");
     { std::ofstream file(unmappedDirectory / "hidden.txt"); file << "host target"; }
     const auto unmappedTime = std::filesystem::last_write_time(unmappedDirectory / "hidden.txt");
-    const auto unmappedLink = std::filesystem::path("anyps5-futimesat-unmapped-link-" + stamp);
-    std::error_code unmappedError;
-    std::filesystem::create_directory_symlink(unmappedDirectory, unmappedLink, unmappedError);
-    Require(!unmappedError, "link the unmapped fixture");
-    const int unmappedDescriptor = sceKernelOpen(unmappedLink.string().c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    const auto unmappedMount = "/anyps5-futimesat-unmapped-mount-" + stamp;
+    AddPathAlias_nid_no_patch(unmappedMount.c_str(), unmappedDirectory.string().c_str());
+    const int unmappedDescriptor = sceKernelOpen(unmappedMount.c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
     Require(unmappedDescriptor >= 0, "open the unmapped descriptor");
+    RemovePathAlias_nid_no_patch(unmappedMount.c_str());
     const KernelTimeval unmappedTimes[2]{{2000000000, 0}, {2000000001, 0}};
     Require(futimesat_nid_postfix(unmappedDescriptor, "hidden.txt", unmappedTimes) == 0, "an unmapped descriptor updates its own file");
     Require(std::filesystem::last_write_time(unmappedDirectory / "hidden.txt") != unmappedTime, "an unmapped descriptor updates the file in its host directory");
@@ -429,7 +428,6 @@ int main() {
         "an unmapped descriptor does not update a host parent file");
     Require(std::filesystem::remove(unmappedDirectory.parent_path() / unmappedEscape), "remove the unmapped escape fixture");
     Require(close_nid_postfix(unmappedDescriptor) == 0, "close the unmapped descriptor");
-    Require(unlink_nid_postfix(unmappedLink.string().c_str()) == 0, "remove the unmapped link");
     Require(std::filesystem::remove_all(unmappedDirectory) != 0, "remove the unmapped fixture");
 
     const auto confinedDirectory = std::filesystem::canonical(std::filesystem::current_path()).parent_path() / ("anyps5-futimesat-confined-" + stamp);
@@ -448,11 +446,11 @@ int main() {
     Require(!confinedError, "link the confined inner directory to itself");
     std::filesystem::create_directory_symlink("inner", confinedDirectory / "childlink", confinedError);
     Require(!confinedError, "link the confined child directory");
-    const auto confinedLink = std::filesystem::path("anyps5-futimesat-confined-link-" + stamp);
-    std::filesystem::create_directory_symlink(confinedDirectory, confinedLink, confinedError);
-    Require(!confinedError, "link the confined fixture");
-    const int confinedDescriptor = sceKernelOpen(confinedLink.string().c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    const auto confinedMount = "/anyps5-futimesat-confined-mount-" + stamp;
+    AddPathAlias_nid_no_patch(confinedMount.c_str(), confinedDirectory.string().c_str());
+    const int confinedDescriptor = sceKernelOpen(confinedMount.c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
     Require(confinedDescriptor >= 0, "open the confined descriptor");
+    RemovePathAlias_nid_no_patch(confinedMount.c_str());
     const KernelTimeval confinedTimes[2]{{2700000000, 0}, {2700000001, 0}};
     const std::string confinedEscape = "self/../" + confinedSecretName;
     *__error_nid_postfix() = 0;
@@ -487,7 +485,6 @@ int main() {
     Require(std::filesystem::last_write_time(confinedDirectory.parent_path() / confinedSecretName) == confinedSecretTime,
         "a confined descriptor never updates the host parent file");
     Require(sceKernelClose(confinedDescriptor) == 0, "close the confined descriptor");
-    Require(unlink_nid_postfix(confinedLink.string().c_str()) == 0, "remove the confined link");
     Require(std::filesystem::remove(confinedSecret), "remove the confined secret fixture");
     Require(std::filesystem::remove_all(confinedDirectory) != 0, "remove the confined fixture");
 

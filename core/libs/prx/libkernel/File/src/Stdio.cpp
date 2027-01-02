@@ -1154,7 +1154,7 @@ int ChangeFileFlags_nid_no_patch(const char* function, const char* path, std::ui
     if (const int error = PathError(path, copy)) return PosixFailure(error);
     path = copy.c_str();
     std::filesystem::path native;
-    if (const int error = ResolvePathError_nid_no_patch(path, native)) return PosixFailure(error);
+    if (const int error = ResolvePathError_nid_no_patch(path, native, false, false, follow)) return PosixFailure(error);
     FileStat linkStatus{};
     const bool link = !follow && native.has_filename() && File::FillLinkStat(native, &linkStatus) && (linkStatus.st_mode & 0170000) == 0120000;
     if (const int error = link ? 0 : LookupError(native)) return PosixFailure(error);
@@ -1803,7 +1803,7 @@ int APS5_VABI lstat_nid_postfix(const char* path, FileStat* sb) {
     path = copy.c_str();
     if (File::IsDevicePath(copy)) return stat_nid_postfix(path, sb);
     std::filesystem::path native;
-    if (const int error = ResolvePathError_nid_no_patch(path, native, true, true)) return PosixFailure(error);
+    if (const int error = ResolvePathError_nid_no_patch(path, native, true, true, false)) return PosixFailure(error);
     FileStat result{};
     if (!File::FillArchivedStat(native, &result) && !File::FillLinkStat(native, &result))
         return PosixResult(SceErrorFromErrno(errno == ENOENT ? NotFoundError_nid_no_patch(native) : errno));
@@ -2500,7 +2500,7 @@ static int KernelRmdir(const char* path) {
     if (copy.empty()) return SceErrorFromErrno(GUEST_ENOENT);
     if (const int dot = RenameDotError_nid_no_patch(path)) return SceKernelError(dot);
     std::filesystem::path native;
-    if (const int error = ResolvePathError_nid_no_patch(path, native)) return SceKernelError(error);
+    if (const int error = ResolvePathError_nid_no_patch(path, native, false, false, false)) return SceKernelError(error);
 #ifdef _WIN32
     std::error_code pathError;
     const auto verbatimNative = NativeVerbatimPath_nid_no_patch(native, pathError, WindowsMaxDirectoryPathLength);
@@ -2537,6 +2537,7 @@ static int KernelRmdir(const char* path) {
 #else
     if (NativeRmdir(targetNative) != 0) return SceErrorFromErrno(errno);
 #endif
+    InvalidateLinkCache_nid_no_patch();
     RecordWrittenPath_nid_no_patch(native);
     return 0;
 }
@@ -2576,7 +2577,7 @@ static int KernelLchmod(const char* path, std::uint16_t mode) {
     if (const int error = CopyGuestPath_nid_no_patch(path, copy)) return SceKernelError(error);
     if (copy.empty()) return SceErrorFromErrno(GUEST_ENOENT);
     std::filesystem::path native;
-    if (const int error = ResolvePathError_nid_no_patch(copy.c_str(), native)) return SceKernelError(error);
+    if (const int error = ResolvePathError_nid_no_patch(copy.c_str(), native, false, false, false)) return SceKernelError(error);
     if (ChmodNativeLink_nid_no_patch(native, mode & 0777) != 0) return SceErrorFromErrno(errno == ENOENT ? NotFoundError_nid_no_patch(native) : errno);
     return 0;
 }
@@ -2713,7 +2714,7 @@ int APS5_VABI lutimes_nid_postfix(const char* path, const KernelTimeval* times) 
     if (const int error = PathError(path, copy)) return PosixFailure(error);
     path = copy.c_str();
     std::filesystem::path native;
-    if (const int error = ResolvePathError_nid_no_patch(path, native)) return PosixFailure(error);
+    if (const int error = ResolvePathError_nid_no_patch(path, native, false, false, false)) return PosixFailure(error);
     const auto change = [&] { return NativeUtimes(native, times, false); };
 #if defined(_WIN32) || defined(__APPLE__)
     const int result = change();

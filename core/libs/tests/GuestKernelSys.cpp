@@ -2825,6 +2825,12 @@ int main() {
         FileStat surrogateStatus{};
         Require(lstat_nid_postfix(surrogate.string().c_str(), &surrogateStatus) == 0);
         Require(surrogateStatus.st_mode == 0100666 && surrogateStatus.st_nlink == 1);
+        const int surrogateDirectory = sceKernelOpen(root.string().c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+        Require(surrogateDirectory >= 0);
+        Require(openat_nid_postfix(surrogateDirectory, "surrogate.bin", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_NOFOLLOW) == -1 && Error() == 13);
+        Require(openat_nid_postfix(surrogateDirectory, "surrogate.bin", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_NOFOLLOW | SCE_KERNEL_O_DIRECTORY) == -1 && Error() == 13);
+        Require(sceKernelOpen(surrogate.string().c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_NOFOLLOW, 0) == static_cast<int>(0x8002000du));
+        Require(sceKernelClose(surrogateDirectory) == 0);
         clearReparseTag(surrogate, 0x20000ABC);
     }
 #endif
