@@ -206,6 +206,33 @@ static void CheckYcbcrSamples(void* handle) {
     }
 }
 
+static void CheckLargeYuyvUpload(void* handle) {
+    constexpr std::uint32_t width = 1025;
+    constexpr std::uint32_t height = 1025;
+    constexpr std::uint32_t rowBytes = (width + 1) / 2 * 4;
+    const auto encode = [&](std::uint32_t pitch, std::uint8_t sampling) {
+        std::vector<unsigned char> image(pitch * height, 0xee);
+        for (std::uint32_t y = 0; y < height; ++y) {
+            for (std::uint32_t x = 0; x < rowBytes; ++x)
+                image[y * pitch + x] = static_cast<unsigned char>((x * 7 + y * 31) % 251);
+        }
+        std::vector<unsigned char> encoded(width * height * 4);
+        auto param = YuyvParam(image.data(), image.size(), pitch);
+        param.image_width = width;
+        param.image_height = height;
+        param.sampling_type = sampling;
+        param.jpeg = encoded.data();
+        param.jpeg_size = static_cast<std::uint32_t>(encoded.size());
+        JpegEncOutputInfo info{};
+        const auto rc = sceJpegEncEncode(handle, &param, &info);
+        Require(rc == static_cast<std::int32_t>(info.size) && IsJpeg(encoded.data(), info.size) && info.height == height);
+        encoded.resize(info.size);
+        return encoded;
+    };
+    for (const std::uint8_t sampling : {1, 2})
+        Require(encode(rowBytes, sampling) == encode(rowBytes + 4, sampling));
+}
+
 int main() {
     constexpr std::int32_t invalidParam = static_cast<std::int32_t>(0x80650103);
 
@@ -271,6 +298,7 @@ int main() {
     Require(std::equal(wideBefore.begin(), wideBefore.end(), rgbaOddWide));
 
     CheckYcbcrSamples(handle);
+    CheckLargeYuyvUpload(handle);
     Require(sceJpegEncDelete(handle) == 0);
 
     return 0;

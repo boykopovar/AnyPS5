@@ -248,9 +248,13 @@ void TestLengthLimits() {
     ExpectError(intermediateBarelyOver.c_str(), intermediateBarelyOver.size() + 1, SCE_KERNEL_ERROR_ENAMETOOLONG, 2048);
 
     std::string longCollapsible;
-    for (int i = 0; i < 600; ++i) longCollapsible += "/ab/..";
+    for (int i = 0; i < 8192; ++i) longCollapsible += "/abc/..";
     longCollapsible += "/end";
     ExpectSuccess(longCollapsible, "/end");
+
+    const std::string longComponent = "/" + std::string(16384, 'x');
+    ExpectError(longComponent.c_str(), longComponent.size(), SCE_KERNEL_ERROR_EINVAL);
+    ExpectError(longComponent.c_str(), longComponent.size() + 1, SCE_KERNEL_ERROR_ENAMETOOLONG);
 }
 
 void TestArgumentValidationAndOverlap() {
@@ -322,6 +326,12 @@ void TestGuestMemorySafety() {
     Require(Faults([&] { sceKernelNormalizePath("/a", 3, reinterpret_cast<char*>(0x10), 16); }));
 
     GuardedPages guarded;
+    auto* oversized = reinterpret_cast<char*>(guarded.base);
+    std::memset(oversized, 'x', guarded.pageSize);
+    oversized[0] = '/';
+    Require(Faults([&] { sceKernelNormalizePath(oversized, guarded.pageSize + 1, output.data(), output.size()); }));
+    for (const char byte : output) Require(byte == OutputSentinel);
+
     char* nearEnd = reinterpret_cast<char*>(guarded.base + guarded.pageSize - 4);
     std::memcpy(nearEnd, "/a/", 4);
     output.fill(OutputSentinel);

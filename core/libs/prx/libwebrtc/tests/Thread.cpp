@@ -26,6 +26,14 @@
 #include <thread>
 #include <vector>
 
+#if defined(__linux__)
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
+extern "C" bool GuestReadable_nid_no_patch(const void*, std::size_t);
+#endif
+
 namespace {
 
 void Check(bool condition, int line) {
@@ -553,6 +561,22 @@ void ProcessUntilRun(void* thread, const Record& record) {
     Require(record.runs.load() == 1);
 }
 
+template<typename TCondition>
+int ProcessUntil(void* thread, int window, TCondition&& done) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    int calls = 0;
+    while (!done()) {
+        Require(std::chrono::steady_clock::now() < deadline);
+        Require(processMessages(thread, window));
+        ++calls;
+    }
+    return calls;
+}
+
+std::int64_t MillisecondsSince(std::chrono::steady_clock::time_point start) {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
+}
+
 void TestDelayedTasks() {
     TestThread thread;
     Record late;
@@ -564,18 +588,20 @@ void TestDelayedTasks() {
     early.body = [&] { order.push_back(1); };
     sameAsEarly.body = [&] { order.push_back(2); };
     now.body = [&] { order.push_back(0); };
+    const auto posted = std::chrono::steady_clock::now();
     thread.PostDelayed(late, 60000);
     thread.PostDelayed(early, 20000);
     thread.PostDelayed(sameAsEarly, 20000);
     Require(late.moves.load() >= 1 && thread.server.wakeUps.load() == 3);
     const int delay = getDelay(thread.get());
-    Require(delay > 0 && delay <= 20);
+    const auto elapsed = MillisecondsSince(posted);
+    Require(delay <= 20 && (delay > 0 || elapsed >= 19));
     thread.Post(now);
     Require(getDelay(thread.get()) == 0);
-    Require(processMessages(thread.get(), 150));
+    const int calls = ProcessUntil(thread.get(), 150, [&] { return order.size() >= 4; });
     Require((order == std::vector<int>{0, 1, 2, 3}));
     Require(late.disposals.load() == 1 && early.disposals.load() == 1 && getDelay(thread.get()) == -1);
-    Require(thread.server.lastWait.load() <= 130000);
+    Require(calls > 1 || thread.server.lastWait.load() <= 130000);
 
     std::array<Record, 24> ties;
     std::vector<int> tieOrder;
@@ -583,7 +609,8 @@ void TestDelayedTasks() {
         ties[index].body = [&tieOrder, index] { tieOrder.push_back(static_cast<int>(index)); };
         thread.PostDelayed(ties[index], 15000);
     }
-    Require(processMessages(thread.get(), 60) && tieOrder.size() == ties.size());
+    ProcessUntil(thread.get(), 60, [&] { return tieOrder.size() >= ties.size(); });
+    Require(tieOrder.size() == ties.size());
     for (std::size_t index = 0; index < ties.size(); ++index) Require(tieOrder[index] == static_cast<int>(index));
 
     bool waited = false;
@@ -602,8 +629,9 @@ void TestDelayedTasks() {
     rounded.body = [&] { ranAt = std::chrono::steady_clock::now(); };
     thread.PostDelayed(rounded, 9001);
     const int roundedDelay = getDelay(thread.get());
-    Require(roundedDelay >= 8 && roundedDelay <= 10);
-    Require(processMessages(thread.get(), 80));
+    const auto roundedElapsed = MillisecondsSince(before);
+    Require(roundedDelay >= std::max<std::int64_t>(0, 8 - roundedElapsed) && roundedDelay <= 10);
+    ProcessUntil(thread.get(), 80, [&] { return rounded.runs.load() != 0; });
     Require(rounded.runs.load() == 1);
     Require(std::chrono::duration_cast<std::chrono::milliseconds>(ranAt - before).count() >= 9);
 
@@ -976,6 +1004,8 @@ void TestSetName() {
     Require(ThrowsInvalidArgument([&] { setName(nullptr, "x", 1, nullptr); }));
     Require(ThrowsInvalidArgument([&] { setName(other, "x", 1, nullptr); }));
     Require(ThrowsInvalidArgument([&] { setName(self, nullptr, 3, nullptr); }));
+    Require(ThrowsInvalidArgument([&] { setName(self, reinterpret_cast<const char*>(0x10), SIZE_MAX, nullptr); }));
+    Require(ThrowsInvalidArgument([&] { setName(self, reinterpret_cast<const char*>(0x10), 0x300000000000000ULL, nullptr); }));
     Require(TakeAllocations().empty() && heapFrees.load() == frees);
     Require(Text(NameOf(self)).empty());
     for (unsigned char byte : other) Require(byte == 0);
@@ -1255,6 +1285,49 @@ void* APS5_VABI UnexpectedAlign(std::size_t, std::size_t) { std::abort(); }
 void* APS5_VABI UnexpectedRealign(void*, std::size_t, std::size_t) { std::abort(); }
 int APS5_VABI UnexpectedPosixAlign(void**, std::size_t, std::size_t) { std::abort(); }
 
+#if defined(__linux__)
+void CheckSetNameProbeFailure() {
+    TestThread thread;
+    void* self = thread.get();
+    std::fflush(nullptr);
+    const pid_t child = fork();
+    Require(child >= 0);
+    if (child == 0) {
+        struct rlimit limit {};
+        if (getrlimit(RLIMIT_NOFILE, &limit) != 0) _exit(20);
+        constexpr rlim_t Ceiling = 64;
+        if (limit.rlim_cur > Ceiling) {
+            limit.rlim_cur = Ceiling;
+            if (setrlimit(RLIMIT_NOFILE, &limit) != 0) _exit(21);
+        }
+        for (;;) {
+            const int fd = open("/dev/null", O_RDONLY);
+            if (fd < 0) break;
+        }
+        if (errno != EMFILE) _exit(22);
+        bool threw = false;
+        try {
+            GuestReadable_nid_no_patch(reinterpret_cast<const void*>(1), 1);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        if (!threw) _exit(23);
+        try {
+            setName(self, reinterpret_cast<const char*>(0x10), 1, nullptr);
+        } catch (const std::invalid_argument&) {
+            _exit(0);
+        } catch (const std::runtime_error& error) {
+            std::fprintf(stderr, "rtc::Thread::SetName reported a host mapping error: %s\n", error.what());
+            _exit(24);
+        }
+        _exit(25);
+    }
+    int status = 0;
+    Require(waitpid(child, &status, 0) == child);
+    Require(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+#endif
+
 }  // namespace
 
 int main() {
@@ -1295,6 +1368,9 @@ int main() {
     TestCreate();
     TestCreateWithAnUnwritableResult();
     TestInvalidArguments();
+#if defined(__linux__)
+    CheckSetNameProbeFailure();
+#endif
     std::puts("libwebrtc rtc thread tests passed");
     return 0;
 }

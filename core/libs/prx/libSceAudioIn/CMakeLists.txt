@@ -9,7 +9,7 @@ target_link_libraries(libSceAudioIn PRIVATE libScePad libkernel libkernel_sys)
 
 if(BUILD_TESTING)
     add_test_executable(audio_in_default_input_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/AudioInDefaultInput.cpp ${CMAKE_CURRENT_SOURCE_DIR}/Export.cpp)
-    target_compile_definitions(audio_in_default_input_tests PRIVATE SDL_MAIN_HANDLED)
+    target_compile_definitions(audio_in_default_input_tests PRIVATE SDL_MAIN_HANDLED ANYPS5_AUDIO_IN_TEST_CLOCK)
     target_include_directories(audio_in_default_input_tests PRIVATE ${LIBS_INCLUDE_DIR} ${ANYPS5_SDL2_INCLUDE_DIR})
     target_link_libraries(audio_in_default_input_tests PRIVATE libc libkernel libkernel_sys)
     configure_windows_unwind(audio_in_default_input_tests)

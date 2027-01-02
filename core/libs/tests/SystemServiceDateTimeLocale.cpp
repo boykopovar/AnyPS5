@@ -1,4 +1,5 @@
 #include "prx/libSceSystemService/DateTimeLocale.hpp"
+#include <cerrno>
 #include <cstdio>
 #include <map>
 #include <optional>
@@ -429,9 +430,13 @@ void RequireSetting(const char* configured, int expected, const std::string& wha
     int hostCalls = 0;
     const auto host = [&hostCalls] {
         ++hostCalls;
+        errno = ENOENT;
         return 7;
     };
+    errno = 71;
     const int value = SystemServiceDateTime::ParseSetting(configured, "ANYPS5_TEST", "test value", 2, 1, host, "caller");
+    const int resultErrno = errno;
+    Require(resultErrno == 71, what + ": preserved errno");
     Require(value == expected, what + ": gave " + std::to_string(value));
     Require(hostCalls == (expected == 7 ? 1 : 0), what + ": host calls " + std::to_string(hostCalls));
 }

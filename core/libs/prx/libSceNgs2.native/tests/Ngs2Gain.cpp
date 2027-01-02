@@ -10,6 +10,15 @@ static std::int32_t APS5_VABI Generate(Ngs2UserFxProcessContext* context) {
     const auto* signal = reinterpret_cast<const float*>(context->user_data0);
     for (std::uint32_t c = 0; c < context->num_channels; c++)
         std::fill_n(context->channel_data[c], context->num_grain_samples, signal[c]);
+    if (context->user_data1 != 0) {
+        auto& gain = *reinterpret_cast<Ngs2CustomVoiceGainParam*>(context->user_data2);
+        if (gain.header.id != 0) {
+            Require(sceNgs2VoiceControl(context->user_data1, &gain.header) == SCE_NGS2_OK);
+            gain.header.id |= 0xffu;
+            Require(sceNgs2VoiceControl(context->user_data1, &gain.header) == SCE_NGS2_ERROR_INVALID_PARAM_ID);
+            gain = {};
+        }
+    }
     return SCE_NGS2_OK;
 }
 
@@ -19,7 +28,7 @@ struct GainGraph {
     std::array<uintptr_t, 2> voices{};
     std::array<float, 8> signal{0.5f, -0.25f, 0.125f, -0.0625f, 0.03125f, -0.015625f, 0.0078125f, -0.00390625f};
 
-    GainGraph(std::uint32_t channelCount = 2, std::uint32_t voiceCount = 1)
+    GainGraph(std::uint32_t channelCount = 2, std::uint32_t voiceCount = 1, Ngs2CustomVoiceGainParam* change = nullptr)
         : channels(channelCount) {
         const auto master = Mastering(system, channels);
         Ngs2CustomSubmixerRackOption mixerOption{};
@@ -48,7 +57,8 @@ struct GainGraph {
             const auto source = Voice(CreateRack(system, SCE_NGS2_RACK_ID_SUBMIXER));
             Control(source, SCE_NGS2_SUBMIXER_VOICE_PARAM_SETUP, Ngs2SubmixerVoiceSetupParam{{}, channels, 0});
             Control(source, SCE_NGS2_SUBMIXER_VOICE_PARAM_USER_FX,
-                    Ngs2SubmixerVoiceUserFxParam{{}, Generate, reinterpret_cast<std::uintptr_t>(signal.data()), 0, 0});
+                    Ngs2SubmixerVoiceUserFxParam{{}, Generate, reinterpret_cast<std::uintptr_t>(signal.data()),
+                                                change ? voices[v] : 0, reinterpret_cast<std::uintptr_t>(change)});
             Patch(source, voices[v]);
             Event(source, SCE_NGS2_VOICE_EVENT_PLAY);
             Patch(voices[v], master);
@@ -109,6 +119,19 @@ static void TestRamps() {
     graph.Set({0, 0});
     ExpectRamp(graph.Render(), {-40, -24}, {0, 0});
     ExpectConstant(graph.Render(), {0, 0});
+}
+
+static void TestGainDuringRendering() {
+    Ngs2CustomVoiceGainParam change{};
+    change.header = {sizeof(change), 0, SCE_NGS2_CUSTOM_VOICE_PARAM_GAIN};
+    change.gain[0] = 4.0f;
+    change.gain[1] = -8.0f;
+    GainGraph graph(2, 1, &change);
+    graph.Set({2.0f, 4.0f});
+    ExpectRamp(graph.Render(), {0, 0}, {1, -1});
+    Require(change.header.id == 0);
+    ExpectRamp(graph.Render(), {1, -1}, {2, 2});
+    ExpectConstant(graph.Render(), {2, 2});
 }
 
 static void TestEightChannels() {
@@ -225,6 +248,7 @@ static void TestIntegerOutput() {
 
 int main() {
     TestRamps();
+    TestGainDuringRendering();
     TestEightChannels();
     TestVoicesAndPause();
     TestGrainChanges();

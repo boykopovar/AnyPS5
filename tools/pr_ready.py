@@ -21,6 +21,7 @@ PASSED = {"success", "neutral"}
 MARKER = "<!-- pr-review-queue -->"
 WRITE_PAUSE = 1.0
 PAGE_SIZE = 25
+HEAD_ATTEMPTS = 3
 HEAD_CHANGED = "GitHub lists the checks of another head commit"
 
 PULL_FIELDS = """
@@ -233,6 +234,19 @@ def unique_pulls(prs):
     return prs
 
 
+def fetch_pull_page(args, source, repo=None):
+    for _ in range(HEAD_ATTEMPTS):
+        page = json.loads(pr_labels.gh(*args))
+        if page.get("errors"):
+            raise ValueError(str(page["errors"])[:300])
+        connection = page["data"][source]["pullRequests"]
+        entries = [pull(node) for node in listed(connection)
+                   if repo is None or node["repository"]["nameWithOwner"].casefold() == repo.casefold()]
+        if not any(pr["head_changed"] for pr in entries):
+            break
+    return connection, entries
+
+
 def fetch(repo, base="main"):
     owner, name = repo.split("/", 1)
     prs, after = [], None
@@ -242,14 +256,7 @@ def fetch(repo, base="main"):
                 "-f", f"base={base}", "-F", f"size={PAGE_SIZE}"]
         if after:
             args += ["-f", f"after={after}"]
-        for _ in range(3):
-            page = json.loads(pr_labels.gh(*args))
-            if page.get("errors"):
-                raise ValueError(str(page["errors"])[:300])
-            connection = page["data"]["repository"]["pullRequests"]
-            entries = [pull(node) for node in listed(connection)]
-            if not any(pr["head_changed"] for pr in entries):
-                break
+        connection, entries = fetch_pull_page(args, "repository")
         prs.extend(entries)
         if not connection["pageInfo"]["hasNextPage"]:
             return unique_pulls(prs)
@@ -257,14 +264,18 @@ def fetch(repo, base="main"):
 
 
 def fetch_one(repo, number, base="main"):
-    page = json.loads(pr_labels.gh("api", "graphql", "-f", f"query={EXPLAIN_QUERY}",
-                                   "-f", f"url=https://github.com/{repo}/pull/{number}"))
-    if page.get("errors"):
-        raise ValueError(str(page["errors"])[:300])
-    node = page["data"]["resource"]
-    if node and node["state"] == "OPEN" and node["baseRefName"] == base:
-        return pull(node)
-    return None
+    for _ in range(HEAD_ATTEMPTS):
+        page = json.loads(pr_labels.gh("api", "graphql", "-f", f"query={EXPLAIN_QUERY}",
+                                       "-f", f"url=https://github.com/{repo}/pull/{number}"))
+        if page.get("errors"):
+            raise ValueError(str(page["errors"])[:300])
+        node = page["data"]["resource"]
+        if not node or node["state"] != "OPEN" or node["baseRefName"] != base:
+            return None
+        pr = pull(node)
+        if not pr["head_changed"]:
+            break
+    return pr
 
 
 def missing_user(error):
@@ -287,16 +298,12 @@ def fetch_author(repo, login, base="main"):
         if after:
             args += ["-f", f"after={after}"]
         try:
-            page = json.loads(pr_labels.gh(*args))
+            connection, entries = fetch_pull_page(args, "user", repo)
         except subprocess.CalledProcessError as error:
             if missing_user(error):
                 return fetch(repo) if base == "main" else fetch(repo, base)
             raise
-        if page.get("errors"):
-            raise ValueError(str(page["errors"])[:300])
-        connection = page["data"]["user"]["pullRequests"]
-        prs += [pull(node) for node in listed(connection)
-                if node["repository"]["nameWithOwner"].casefold() == repo.casefold()]
+        prs.extend(entries)
         if not connection["pageInfo"]["hasNextPage"]:
             return unique_pulls(prs)
         after = pagination_cursor(connection, seen, "author pull request")

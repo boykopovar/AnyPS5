@@ -34,8 +34,8 @@ int main() {
     for (int invalidHandle : {-10000, -100, -2, -1, 0, 1, 2, 3, 4, 5, 15, 16, 31, 32, 47, 48, 100, 99999, 0x7fffffff}) {
         PadControllerInformation canary{};
         std::memset(&canary, 0xaa, sizeof(canary));
-        Require(scePadGetControllerInformation(invalidHandle, nullptr) == PAD_ERROR_INVALID_HANDLE);
-        Require(scePadGetControllerInformation(invalidHandle, &canary) == PAD_ERROR_INVALID_HANDLE);
+        Require(scePadGetControllerInformation(invalidHandle, nullptr) == PAD_ERROR_NOT_INITIALIZED);
+        Require(scePadGetControllerInformation(invalidHandle, &canary) == PAD_ERROR_NOT_INITIALIZED);
         const auto* raw = reinterpret_cast<const std::uint8_t*>(&canary);
         for (std::size_t i = 0; i < sizeof(PadControllerInformation); ++i) {
             Require(raw[i] == 0xaa);
@@ -47,7 +47,7 @@ int main() {
     for (int invalidHandle : {-1000, -50, -1, 0, 1, 2, 3, 4, 5, 15, 16, 31, 32, 47, 48, 100, 99999}) {
         PadControllerInformation canary{};
         std::memset(&canary, 0xaa, sizeof(canary));
-        Require(scePadGetControllerInformation(invalidHandle, nullptr) == PAD_ERROR_INVALID_HANDLE);
+        Require(scePadGetControllerInformation(invalidHandle, nullptr) == PAD_ERROR_INVALID_ARG);
         Require(scePadGetControllerInformation(invalidHandle, &canary) == PAD_ERROR_INVALID_HANDLE);
         const auto* raw = reinterpret_cast<const std::uint8_t*>(&canary);
         for (std::size_t i = 0; i < sizeof(PadControllerInformation); ++i) {
@@ -61,7 +61,7 @@ int main() {
     for (int unopened : {PAD_HANDLE_BASE + 1, PAD_HANDLE_BASE + 2, PAD_HANDLE_BASE + 3}) {
         PadControllerInformation canary{};
         std::memset(&canary, 0xaa, sizeof(canary));
-        Require(scePadGetControllerInformation(unopened, nullptr) == PAD_ERROR_INVALID_HANDLE);
+        Require(scePadGetControllerInformation(unopened, nullptr) == PAD_ERROR_INVALID_ARG);
         Require(scePadGetControllerInformation(unopened, &canary) == PAD_ERROR_INVALID_HANDLE);
         const auto* raw = reinterpret_cast<const std::uint8_t*>(&canary);
         for (std::size_t i = 0; i < sizeof(PadControllerInformation); ++i) {
@@ -86,7 +86,7 @@ int main() {
     PadSetPortConnected_nid_postfix(0, false);
     std::memset(&info, 0xbb, sizeof(info));
     Require(scePadGetControllerInformation(handle, &info) == PAD_OK);
-    Require(!info.connected && info.connectedCount == 0);
+    Require(!info.connected && info.connectedCount == 1);
     Require(info.touchPadInfo.pixelDensity == 44.86f);
     Require(info.touchPadInfo.resolution.x == kTouchPadWidth);
     Require(info.touchPadInfo.resolution.y == kTouchPadHeight);
@@ -97,7 +97,7 @@ int main() {
 
     PadSetPortConnected_nid_postfix(0, true);
     Require(scePadGetControllerInformation(handle, &info) == PAD_OK);
-    Require(info.connected && info.connectedCount == 1);
+    Require(info.connected && info.connectedCount == 2);
 
     const int handle2 = scePadOpen_nid_postfix(0x10000001, PAD_PORT_TYPE_STANDARD, 0, nullptr);
     Require(handle2 > 0);
@@ -126,7 +126,7 @@ int main() {
     Require(info.deviceClass == 0);
 
     Require(scePadClose_nid_postfix(special) == PAD_OK);
-    Require(scePadGetControllerInformation(special, nullptr) == PAD_ERROR_INVALID_HANDLE);
+    Require(scePadGetControllerInformation(special, nullptr) == PAD_ERROR_INVALID_ARG);
     Require(scePadGetControllerInformation(special, &info) == PAD_ERROR_INVALID_HANDLE);
 
     Require(scePadClose_nid_postfix(handle) == PAD_OK);

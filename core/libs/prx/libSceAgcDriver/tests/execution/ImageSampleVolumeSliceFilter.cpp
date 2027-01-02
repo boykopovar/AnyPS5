@@ -59,6 +59,12 @@ alignas(256) constexpr std::array<std::uint32_t, 17> VolumeAndPlane{
 alignas(256) constexpr std::array<std::uint32_t, 13> ExplicitLod{
     0x34020084, 0xe0381000, 0x80000201, 0xbf8c3f70, 0x7e0c0302, 0xf0900110, 0x00820603, 0xbf8c3f70, 0xe0701000, 0x80010601, 0xbf810000, 0xbf810000, 0xbf810000,
 };
+alignas(256) constexpr std::array<std::uint32_t, 12> ImplicitCompute{
+    0x34020084, 0xe0381000, 0x80000201, 0xbf8c3f70, 0xf0800110, 0x00820603, 0xbf8c3f70, 0xe0701000, 0x80010601, 0xbf810000, 0xbf810000, 0xbf810000,
+};
+alignas(256) constexpr std::array<std::uint32_t, 13> ClampedCompute{
+    0x34020084, 0xe0381000, 0x80000201, 0xbf8c3f70, 0x7e0c0302, 0xf0840110, 0x00820603, 0xbf8c3f70, 0xe0701000, 0x80010601, 0xbf810000, 0xbf810000, 0xbf810000,
+};
 alignas(256) constexpr std::array<std::uint32_t, 21> Derivatives{
     0x34020084, 0xe0381000, 0x80000201, 0xbf8c3f70, 0x7e140302, 0x7e160280, 0x7e180280, 0x7e1a0280, 0x7e1c0280, 0x7e1e0280, 0x7e200303, 0x7e220304, 0x7e240305,
     0xf0880110, 0x0082060a, 0xbf8c3f70, 0xe0701000, 0x80010601, 0xbf810000, 0xbf810000, 0xbf810000,
@@ -431,6 +437,8 @@ int main() {
                 check([&] { Run(*device, {LevelZero, {filter, filter, slice, 0, 0, 0, 0u, 0u}, 8, "image_sample_lz without mip filter on two levels, " + suffix, 0, true, 2}); });
                 check([&] { Run(*device, {LevelZero, {filter, filter, slice, 0}, 8, "image_sample_lz on two levels, " + suffix, 0, true, 2}); });
                 check([&] { Run(*device, {Derivatives, {filter, filter, slice, 0}, 8, "image_sample_d, " + suffix, std::bit_cast<std::uint32_t>(0.01f)}); });
+                check([&] { Run(*device, {ImplicitCompute, {filter, filter, slice, 0}, 8, "compute image_sample, " + suffix}); });
+                check([&] { Run(*device, {ClampedCompute, {filter, filter, slice, 2}, 7, "compute image_sample_cl, " + suffix}); });
                 check([&] { DrawPixels(*device, ImplicitPixel, {filter, filter, slice}, 0.0f, true, "pixel image_sample, " + suffix); });
                 check([&] { DrawPixels(*device, BiasPixel, {filter, filter, slice, 6}, 2.0f, true, "pixel image_sample_b, " + suffix); });
                 if (!device->SamplerFilterMinmax()) continue;

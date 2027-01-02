@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <source_location>
 #include <stdexcept>
@@ -50,6 +51,17 @@ static constexpr int POSIX_EDEADLK = 11;
 
 static void Require(bool value, std::source_location where = std::source_location::current()) {
     if (!value) Fail("check", where);
+}
+
+template <typename TCall>
+static bool Faults(TCall call, const char* function) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        return std::strstr(message, function) != nullptr && std::strstr(message, "faults on") != nullptr;
+    }
+    return false;
 }
 
 static void WaitForEventFlagWaiters(KernelEventFlag handle, int expected, std::source_location where = std::source_location::current()) {
@@ -148,12 +160,21 @@ static void CheckMutexInitDestroyFaults() {
     void* const badSlots[] = {reinterpret_cast<void*>(0x10), pages.ReadOnly(), pages.Unreadable()};
     for (void* pointer : badSlots) {
         auto* slot = static_cast<PthreadMutex*>(pointer);
+        const bool readable = pointer == pages.ReadOnly();
         PthreadMutexattr attr = nullptr;
-        Require(pthread_mutex_init_nid_postfix(slot, nullptr) == posixEfault);
-        if (pointer != pages.ReadOnly()) Require(pthread_mutex_destroy_nid_postfix(slot) == posixEfault);
-        Require(scePthreadMutexDestroy(slot) == SCE_KERNEL_ERROR_EFAULT);
+        errno = 71;
+        if (readable) {
+            Require(pthread_mutex_init_nid_postfix(slot, nullptr) == posixEfault);
+            Require(scePthreadMutexDestroy(slot) == SCE_KERNEL_ERROR_EFAULT);
+        } else {
+            Require(Faults([&] { pthread_mutex_init_nid_postfix(slot, nullptr); }, "pthread_mutex_init_nid_postfix"));
+            Require(Faults([&] { pthread_mutex_destroy_nid_postfix(slot); }, "pthread_mutex_destroy_nid_postfix"));
+            Require(Faults([&] { scePthreadMutexDestroy(slot); }, "scePthreadMutexDestroy"));
+        }
+        Require(errno == 71);
         Require(pthread_mutexattr_init_nid_postfix(&attr) == 0);
-        Require(pthread_mutex_init_nid_postfix(slot, &attr) == posixEfault);
+        if (readable) Require(pthread_mutex_init_nid_postfix(slot, &attr) == posixEfault);
+        else Require(Faults([&] { pthread_mutex_init_nid_postfix(slot, &attr); }, "pthread_mutex_init_nid_postfix"));
         Require(pthread_mutexattr_setkind_np_nid_postfix(&attr, 9) == 0);
         Require(pthread_mutex_init_nid_postfix(slot, &attr) == 22);
         Require(pthread_mutexattr_destroy_nid_postfix(&attr) == 0);
@@ -163,8 +184,9 @@ static void CheckMutexInitDestroyFaults() {
     void* const badAttributes[] = {reinterpret_cast<void*>(0x10), pages.Unreadable()};
     for (void* pointer : badAttributes) {
         PthreadMutex mutex = nullptr;
-        Require(pthread_mutex_init_nid_postfix(&mutex, static_cast<const PthreadMutexattr*>(pointer)) == posixEfault);
-        Require(mutex == nullptr);
+        errno = 71;
+        Require(Faults([&] { pthread_mutex_init_nid_postfix(&mutex, static_cast<const PthreadMutexattr*>(pointer)); }, "pthread_mutex_init_nid_postfix"));
+        Require(mutex == nullptr && errno == 71);
     }
 
     PthreadMutex mutex = nullptr;
@@ -260,17 +282,21 @@ int main() {
     KernelEvent event{};
     int count = -1;
     const KernelUseconds timeout = 1000;
-    Require(sceKernelWaitEqueue(eq, &event, 1, &count, &timeout) == SCE_KERNEL_ERROR_ETIMEDOUT);
+    constexpr int untouched = 77;
+    errno = untouched;
+    Require(sceKernelWaitEqueue(eq, &event, 1, &count, &timeout) == SCE_KERNEL_ERROR_ETIMEDOUT && errno == untouched);
     Require(count == 0);
-    Require(sceKernelWaitEqueue(eq, nullptr, 1, &count, &timeout) == SCE_KERNEL_ERROR_EFAULT);
-    Require(sceKernelWaitEqueue(eq, &event, 0, &count, &timeout) == SCE_KERNEL_ERROR_EINVAL);
-    Require(sceKernelWaitEqueue(eq, &event, -1, &count, &timeout) == SCE_KERNEL_ERROR_EINVAL);
+    Require(sceKernelWaitEqueue(eq, nullptr, 1, &count, &timeout) == SCE_KERNEL_ERROR_EFAULT && errno == 14);
+    errno = untouched;
+    Require(sceKernelWaitEqueue(eq, &event, 0, &count, &timeout) == SCE_KERNEL_ERROR_EINVAL && errno == untouched);
+    Require(sceKernelWaitEqueue(eq, &event, -1, &count, &timeout) == SCE_KERNEL_ERROR_EINVAL && errno == untouched);
     Require(sceKernelDeleteUserEvent(eq, 7) == SCE_KERNEL_ERROR_ENOENT);
     Require(sceKernelDeleteEqueue(eq) == SCE_OK);
     Require(sceKernelDeleteEqueue(eq) == SCE_KERNEL_ERROR_EBADF);
-    Require(sceKernelWaitEqueue(eq, &event, 1, &count, &timeout) == SCE_KERNEL_ERROR_EBADF);
-    Require(sceKernelWaitEqueue(0, &event, 1, &count, &timeout) == SCE_KERNEL_ERROR_EBADF);
-    Require(sceKernelWaitEqueue(1, &event, 1, &count, &timeout) == SCE_KERNEL_ERROR_EBADF);
+    for (const KernelEqueue invalid : {eq, KernelEqueue{0}, KernelEqueue{1}}) {
+        errno = 0;
+        Require(sceKernelWaitEqueue(invalid, &event, 1, &count, &timeout) == SCE_KERNEL_ERROR_EBADF && errno == 9);
+    }
     Require(sceKernelCreateEqueue(nullptr, "errors") == SCE_KERNEL_ERROR_EINVAL);
     Require(sceKernelCreateEqueue(&eq, nullptr) == SCE_KERNEL_ERROR_EINVAL);
 

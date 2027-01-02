@@ -32,14 +32,20 @@ class Tests(unittest.TestCase):
         data=json.loads(r.stdout)
         self.assertEqual((data["image_base"],data["size"],data["timestamp"],data["symbol_source"]),(0x140000000,SIZE_OF_IMAGE,TIMESTAMP,"coff"))
         self.assertFalse(data["export_directory_present"])
+        self.assertEqual((data["code_symbol_count"], data["empty_code_range_count"]), (3, 0))
         self.assertEqual(data["code"],[{"rva":0x1000,"end":0x1100,"symbols":[
             {"rva":0x1010,"name":"short"},{"rva":0x1040,"name":"AgcDriver_long_function_name"},{"rva":0x1080,"name":"static_f"}]}])
         self.assertEqual(before,(path.read_bytes(),path.stat().st_mtime_ns))
         build_pe(path,with_symbols=False,with_exports=True)
-        data=json.loads(self.run_tool(path).stdout)
+        before=path.read_bytes(),path.stat().st_mtime_ns
+        result=self.run_tool(path)
+        self.assertEqual(result.returncode,0,result.stderr)
+        data=json.loads(result.stdout)
         self.assertEqual(data["symbol_source"],"exports")
         self.assertTrue(data["export_directory_present"])
+        self.assertEqual((data["code_symbol_count"], data["empty_code_range_count"]), (2, 0))
         self.assertEqual([x["name"] for x in data["code"][0]["symbols"]],["first_func","second_func"])
+        self.assertEqual(before,(path.read_bytes(),path.stat().st_mtime_ns))
 
     def test_export_directory_presence_is_independent_of_coff_precedence(self):
         sys.path.insert(0,str(Path(__file__).parent))
@@ -101,17 +107,38 @@ class Tests(unittest.TestCase):
         self.assertEqual(r.stdout,"")
         self.assertIn("usage",r.stderr)
 
+    def test_leading_unmapped_ranges_follow_symbolizer_lookup_rules(self):
+        sys.path.insert(0,str(Path(__file__).parent))
+        from test_symbolize_samples import build_pe
+        path=self.root/"leading.prx"
+        build_pe(path)
+        image=bytearray(path.read_bytes())
+        struct.pack_into("<I", image, 0x800 + 36 + 8, 0x40)
+        path.write_bytes(image)
+        before=path.read_bytes(),path.stat().st_mtime_ns
+        result=self.run_tool(path)
+        self.assertEqual(result.returncode,0,result.stderr)
+        data=json.loads(result.stdout)
+        self.assertEqual(data["leading_unmapped_ranges"],[{"section_rva":0x1000,"start":0x1000,"end":0x1040,"size":64}])
+        self.assertEqual((data["unmapped_range_count"],data["unmapped_byte_count"]),(1,64))
+        self.assertEqual(before,(path.read_bytes(),path.stat().st_mtime_ns))
+
     def test_image_without_symbols_or_exports(self):
         sys.path.insert(0,str(Path(__file__).parent))
         from test_symbolize_samples import build_pe
         path=self.root/"plain.prx"
         build_pe(path,with_symbols=False,with_exports=False)
+        before=path.read_bytes(),path.stat().st_mtime_ns
         r=self.run_tool(path)
         self.assertEqual(r.returncode,0,r.stderr)
         data=json.loads(r.stdout)
         self.assertEqual(data["symbol_source"],"exports")
         self.assertFalse(data["export_directory_present"])
+        self.assertEqual((data["code_symbol_count"], data["empty_code_range_count"]), (0, 1))
+        self.assertEqual(data["leading_unmapped_ranges"],[{"section_rva":0x1000,"start":0x1000,"end":0x1100,"size":0x100}])
+        self.assertEqual((data["unmapped_range_count"],data["unmapped_byte_count"]),(1,0x100))
         self.assertTrue(all(x["symbols"]==[] for x in data["code"]))
+        self.assertEqual(before,(path.read_bytes(),path.stat().st_mtime_ns))
 
 
     def test_output_into_a_closed_pipe_exits_cleanly_without_traceback(self):

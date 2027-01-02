@@ -176,10 +176,11 @@ private:
 
 class DirectSurface {
 public:
-    explicit DirectSurface(bool twice) {
+    DirectSurface(bool twice, bool compared) {
         Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, Block, Block, 0, &physical) == 0, "cannot allocate direct memory");
         Require(sceKernelMapDirectMemory(&first, Block, 0x33, 0, physical, Block) == 0, "cannot map the direct memory");
         if (twice) Require(sceKernelMapDirectMemory(&second, Block, 0x33, 0, physical, Block) == 0 && second != first, "cannot map the direct memory a second time");
+        if (compared) GuestArena::GuestArenaCompareWhenShared_nid_no_patch(static_cast<std::uintptr_t>(AddressOf(first)), Block);
         std::fill(Texels(), Texels() + TexelCount, Untouched);
     }
 
@@ -240,14 +241,20 @@ void CpuStoreKeepsItsBytes(const std::vector<std::size_t>& stored) {
     Require(after[written] == Written && after[untouched] == Written, "a label after a CPU store into a trapped image stored the image's results over the CPU's bytes");
 }
 
-void DirectMemoryTwiceStoresAtLabel(std::size_t expected) {
+void DirectMemoryStoresAtLabel(std::size_t expected) {
     {
-        DirectSurface once(false);
-        StoreThenLabel(once.Texels(), "direct memory mapped once");
-        Require(Trapped(once.Texels()), "a label did not trap a lone small storage image in direct memory mapped once");
+        DirectSurface once(false, true);
+        StoreThenLabel(once.Texels(), "direct memory imported in place");
+        Require(Trapped(once.Texels()), "a label did not trap a lone small storage image in direct memory imported in place");
         Require(StoredAt(Read(once.Texels())).size() == expected, "a read of a trapped image in direct memory did not see the dispatch's results");
     }
-    DirectSurface twice(true);
+    {
+        DirectSurface fenced(false, false);
+        StoreThenLabel(fenced.Texels(), "direct memory imported through an alias");
+        Require(Untrapped(fenced.Texels()), "a label trapped a small storage image in direct memory imported through an alias instead of storing it");
+        Require(StoredAt(Read(fenced.Texels())).size() == expected, "the label store of an image in direct memory imported through an alias did not publish the dispatch's results");
+    }
+    DirectSurface twice(true, false);
     StoreThenLabel(twice.Texels(), "direct memory mapped twice");
     Require(Untrapped(twice.Texels()) && !PageInaccessible(twice.Alias()), "a label trapped a small storage image in direct memory mapped twice instead of storing it");
     Require(StoredAt(Read(twice.Alias())).size() == expected, "the label store of an image in direct memory mapped twice is not seen through its other mapping");
@@ -295,7 +302,7 @@ int main() {
             const auto stored = FirstReadStores();
             UnreadStaysUnstored(stored.size());
             CpuStoreKeepsItsBytes(stored);
-            DirectMemoryTwiceStoresAtLabel(stored.size());
+            DirectMemoryStoresAtLabel(stored.size());
         }
         AgcDriverShutdown_nid_postfix();
         std::puts(off ? "label read trap store tests passed with the traps off" : "label read trap store tests passed");

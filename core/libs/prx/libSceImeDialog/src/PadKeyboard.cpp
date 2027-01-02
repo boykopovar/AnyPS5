@@ -504,17 +504,17 @@ StickPulse stickPulse(PadKeyboardState& state, double x, double y, const std::ar
 }
 
 bool delayWrap(PadKeyboardState& state, int stepRow, int stepColumn, bool repeatHint, bool wraps, double now) {
-    if (state.wrapHold && (state.wrapRow != stepRow || state.wrapColumn != stepColumn)) state.wrapHold = false;
-    if (!wraps) return false;
-    const bool sameDirection = state.wrapHold && state.wrapRow == stepRow && state.wrapColumn == stepColumn;
-    if (!repeatHint && !sameDirection) return false;
-    if (!sameDirection) {
-        state.wrapHold = true;
+    if (!wraps || !repeatHint) {
+        state.wrapHold = false;
+        return false;
+    }
+    if (!state.wrapHold || state.wrapRow != stepRow || state.wrapColumn != stepColumn) {
         state.wrapRow = stepRow;
         state.wrapColumn = stepColumn;
         state.wrapRelease = now + PadEdgeWrapHold;
     }
-    return now < state.wrapRelease;
+    state.wrapHold = now < state.wrapRelease;
+    return state.wrapHold;
 }
 
 void move(PadKeyboardState& state, int stepRow, int stepColumn, bool repeatHint, double now) {

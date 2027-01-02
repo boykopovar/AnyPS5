@@ -114,6 +114,7 @@ struct SysVDynamicSection {
     std::vector<std::uint8_t> RelaPltData;
     std::vector<GuestRuntime> GuestModules;
     std::map<VirtualAddress, std::string> ImportModules;
+    std::map<VirtualAddress, std::string> UnmatchedImports;
     std::set<VirtualAddress> FunctionImports;
     std::set<VirtualAddress> NamedImports;
     std::set<std::uint64_t> GuestTlsImportSymbols;
@@ -121,6 +122,7 @@ struct SysVDynamicSection {
     std::optional<ExecutablePreinitArray> PreinitArray;
     std::vector<std::string> NeededLibraries;
     std::set<std::string> ModulesOnExecutable;
+    std::optional<std::vector<VirtualAddress>> TailEntries;
 };
 
 struct CallRegistryEntry {

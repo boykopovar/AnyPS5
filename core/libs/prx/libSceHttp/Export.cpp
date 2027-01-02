@@ -4,10 +4,6 @@
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
-#ifdef _WIN32
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
-#endif
 #include "SceTypes.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/General.hpp"
@@ -15,11 +11,10 @@
 #include "prx/libSceHttp/src/GuestAccess.hpp"
 #include "prx/libSceHttp/src/HttpErrors.hpp"
 #include "prx/libSceHttp/src/Options.hpp"
+#include "prx/libkernel/Time/include/TimedWait.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <chrono>
-#include <condition_variable>
 #include <limits>
 #include <map>
 #include <memory>
@@ -48,71 +43,9 @@ static_assert(offsetof(HttpMemoryPoolStats, usedSize) == 16);
 static_assert(sizeof(HttpRequestHeader) == 16);
 static_assert(offsetof(HttpRequestHeader, value) == 8);
 
-#ifdef _WIN32
-struct HostMutex {
-    SRWLOCK native = SRWLOCK_INIT;
-
-    HostMutex() = default;
-    HostMutex(const HostMutex&) = delete;
-    HostMutex& operator=(const HostMutex&) = delete;
-
-    void lock() { AcquireSRWLockExclusive(&native); }
-    void unlock() { ReleaseSRWLockExclusive(&native); }
-};
-#else
-using HostMutex = std::mutex;
-#endif
-
-class HostCondition {
-public:
-    HostCondition() = default;
-    HostCondition(const HostCondition&) = delete;
-    HostCondition& operator=(const HostCondition&) = delete;
-
-    void NotifyAll() {
-#ifdef _WIN32
-        WakeAllConditionVariable(&native);
-#else
-        native.notify_all();
-#endif
-    }
-
-    void Wait(std::unique_lock<HostMutex>& lock) {
-#ifdef _WIN32
-        if (!SleepConditionVariableSRW(&native, &lock.mutex()->native, INFINITE, 0))
-            throw std::runtime_error("libSceHttp: native condition wait failed");
-#else
-        native.wait(lock);
-#endif
-    }
-
-    void WaitUntil(std::unique_lock<HostMutex>& lock, std::chrono::steady_clock::time_point deadline) {
-#ifdef _WIN32
-        const auto now = std::chrono::steady_clock::now();
-        if (deadline <= now) return;
-        const auto milliseconds = std::chrono::ceil<std::chrono::milliseconds>(deadline - now).count();
-        const DWORD waitMs = milliseconds >= static_cast<decltype(milliseconds)>(INFINITE - 1)
-            ? INFINITE - 1
-            : static_cast<DWORD>(milliseconds);
-        if (!SleepConditionVariableSRW(&native, &lock.mutex()->native, waitMs, 0) &&
-            GetLastError() != ERROR_TIMEOUT)
-            throw std::runtime_error("libSceHttp: native condition wait failed");
-#else
-        native.wait_until(lock, deadline);
-#endif
-    }
-
-private:
-#ifdef _WIN32
-    CONDITION_VARIABLE native = CONDITION_VARIABLE_INIT;
-#else
-    std::condition_variable native;
-#endif
-};
-
 struct HttpEpoll {
-    HostMutex mutex;
-    HostCondition wake;
+    std::mutex mutex;
+    TimedWait::Condition wake;
     bool aborted = false;
     bool destroyed = false;
 };
@@ -476,12 +409,8 @@ int APS5_VABI sceHttpWaitRequest(HttpEpollHandle eh, HttpNBEvent* nbev, int maxe
     }
     std::unique_lock lock(epoll->mutex);
     const auto woken = [&] { return epoll->aborted || epoll->destroyed; };
-    if (timeout < 0) {
-        while (!woken()) epoll->wake.Wait(lock);
-    } else {
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(timeout);
-        while (!woken() && std::chrono::steady_clock::now() < deadline) epoll->wake.WaitUntil(lock, deadline);
-    }
+    if (timeout < 0) epoll->wake.Wait(lock, woken);
+    else epoll->wake.WaitUntil(lock, TimedWait::DeadlineNanos(static_cast<std::uint64_t>(timeout)), woken);
     return epoll->aborted ? ERROR_ABORTED : 0;
 }
 

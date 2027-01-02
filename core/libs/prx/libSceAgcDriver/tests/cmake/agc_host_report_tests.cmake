@@ -1,5 +1,6 @@
 add_test_executable(agc_host_report_tests EXCLUDE_FROM_ALL
         tests/HostReport.cpp
+        ${agcBootFeatureSwitchesHeader}
 )
 target_include_directories(agc_host_report_tests PRIVATE ${LIBS_INCLUDE_DIR} ${agcTextureDetileGeneratedRoot})
 set_target_properties(agc_host_report_tests PROPERTIES CXX_EXTENSIONS OFF)

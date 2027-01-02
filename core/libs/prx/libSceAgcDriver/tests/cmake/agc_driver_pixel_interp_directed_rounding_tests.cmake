@@ -1,6 +1,6 @@
 if(BUILD_TESTING)
     foreach(wave IN ITEMS 32 64)
-        foreach(rounding IN ITEMS 1 2 3)
+        foreach(rounding IN ITEMS 0 1 2 3)
             foreach(integer IN ITEMS 0 1)
                 set(testName agc_driver_pixel_interp_directed_rounding_wave${wave}_round${rounding}_integer${integer})
                 add_test(NAME ${testName} COMMAND agc_driver_pixel_interp_directed_rounding_tests ${wave} ${rounding} ${integer})

@@ -1,16 +1,52 @@
-import os
 import subprocess
 import sys
-import tempfile
 import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import check_conventions
 from nid_names import compute_nid
+if __package__:
+    from .test_check_conventions_comments import create_template_repo, git_test_env, run_checker_in_process
+else:
+    from test_check_conventions_comments import create_template_repo, git_test_env, run_checker_in_process
 
-CHECKER = Path(__file__).resolve().parents[1] / "check_conventions.py"
 HELPER_NID = compute_nid("Helper")
+
+
+def import_commit_pair(root, base_ref, head_ref, base_files, head_files, base_message, head_message):
+    chunks = []
+
+    def append_commit(ref, files, message, parent=None):
+        encoded_message = (message + "\n").encode("utf-8")
+        chunks.append(f"commit {ref}\n".encode("utf-8"))
+        if parent is None:
+            chunks.append(b"mark :1\n")
+        chunks.append(b"committer Conventions Test <test@example.com> 1700000000 +0000\n")
+        chunks.append(f"data {len(encoded_message)}\n".encode("utf-8"))
+        chunks.append(encoded_message)
+        if parent is not None:
+            chunks.append(f"from {parent}\n".encode("utf-8"))
+        for name, text in files.items():
+            if text is None:
+                chunks.append(f"D {name}\n".encode("utf-8"))
+                continue
+            payload = text.encode("utf-8")
+            chunks.append(f"M 100644 inline {name}\ndata {len(payload)}\n".encode("utf-8"))
+            chunks.append(payload)
+            chunks.append(b"\n")
+        chunks.append(b"\n")
+
+    append_commit(base_ref, base_files, base_message)
+    append_commit(head_ref, head_files, head_message, parent=":1")
+    subprocess.run(
+        ["git", "fast-import", "--quiet"],
+        cwd=root,
+        input=b"".join(chunks),
+        capture_output=True,
+        check=True,
+        env=git_test_env(root),
+    )
 
 
 UNKNOWN_NIDS_TEST_SHARDS = 4
@@ -53,35 +89,29 @@ def unknown_export(nid):
 
 
 class UnknownNidTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.template_dir, cls.template_root = create_template_repo()
+        cls.case_index = 0
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.template_dir.cleanup()
+
     def check(self, base_files, head_files):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-
-            def git(*args):
-                return subprocess.run(
-                    ["git", "-c", f"safe.directory={root}", "-c", "user.name=Conventions Test",
-                     "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", *args],
-                    cwd=root, capture_output=True, text=True, check=True,
-                )
-
-            def commit(files, message):
-                for name, text in files.items():
-                    path = root / name
-                    path.parent.mkdir(parents=True, exist_ok=True)
-                    path.write_text(text, encoding="utf-8")
-                git("add", ".")
-                git("commit", "-qm", message)
-
-            git("init", "-q")
-            commit(base_files, "feat: add the base libraries")
-            commit(head_files, "feat: change a library")
-            env = {key: value for key, value in os.environ.items()
-                   if key not in ("GITHUB_EVENT_PATH", "GITHUB_STEP_SUMMARY", "GITHUB_ACTIONS")}
-            env.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="safe.directory", GIT_CONFIG_VALUE_0=str(root))
-            return subprocess.run(
-                [sys.executable, "-I", str(CHECKER), "--base", "HEAD~1", "--head", "HEAD"],
-                cwd=root, capture_output=True, text=True, env=env, timeout=20,
-            )
+        type(self).case_index += 1
+        base_ref = f"refs/heads/case-{self.case_index}-base"
+        head_ref = f"refs/heads/case-{self.case_index}-head"
+        import_commit_pair(
+            self.template_root,
+            base_ref,
+            head_ref,
+            base_files,
+            head_files,
+            "feat: add the base libraries",
+            "feat: change a library",
+        )
+        return run_checker_in_process(self.template_root, base=base_ref, head=head_ref)
 
     def assertUnknownNid(self, result, symbol):
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)

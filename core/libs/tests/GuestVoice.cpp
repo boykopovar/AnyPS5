@@ -76,6 +76,145 @@ std::uint32_t CreatePort(std::int32_t type, float volume) {
     return id;
 }
 
+void TestGetPortInfoOutputBounds() {
+    constexpr std::int32_t InvalidArgument = static_cast<std::int32_t>(0x804e0805u);
+    constexpr std::int32_t NeverStarted = static_cast<std::int32_t>(0x804e080au);
+    constexpr std::uint8_t Sentinel = 0xa5u;
+    constexpr std::size_t MetricsOffset = offsetof(VoicePortInfo, byte_count);
+    constexpr std::size_t MetricsEnd = MetricsOffset + sizeof(std::uint32_t) * 2;
+    static_assert(sizeof(VoicePortInfo) == 32);
+    static_assert(MetricsOffset == 16);
+
+    struct MappedPages {
+        std::byte* base = nullptr;
+        std::size_t pageBytes = 0;
+
+        explicit MappedPages(bool readOnly) {
+#ifdef _WIN32
+            SYSTEM_INFO info{};
+            GetSystemInfo(&info);
+            pageBytes = info.dwPageSize;
+            base = static_cast<std::byte*>(VirtualAlloc(nullptr, 2 * pageBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+            Require(base != nullptr);
+            DWORD oldProtect = 0;
+            Require(VirtualProtect(base + pageBytes, pageBytes, PAGE_NOACCESS, &oldProtect) != 0);
+            if (readOnly) {
+                std::memset(base, Sentinel, pageBytes);
+                Require(VirtualProtect(base, pageBytes, PAGE_READONLY, &oldProtect) != 0);
+            }
+#else
+            const long pageSize = sysconf(_SC_PAGESIZE);
+            Require(pageSize > 0);
+            pageBytes = static_cast<std::size_t>(pageSize);
+            void* mapping = mmap(nullptr, 2 * pageBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            Require(mapping != MAP_FAILED);
+            base = static_cast<std::byte*>(mapping);
+            Require(mprotect(base + pageBytes, pageBytes, PROT_NONE) == 0);
+            if (readOnly) {
+                std::memset(base, Sentinel, pageBytes);
+                Require(mprotect(base, pageBytes, PROT_READ) == 0);
+            }
+#endif
+        }
+
+        ~MappedPages() {
+#ifdef _WIN32
+            Require(VirtualFree(base, 0, MEM_RELEASE) != 0);
+#else
+            Require(munmap(base, 2 * pageBytes) == 0);
+#endif
+        }
+
+        bool IsFilled(std::size_t offset, std::size_t length, std::uint8_t value) const {
+            for (std::size_t i = 0; i < length; ++i) {
+                if (static_cast<std::uint8_t>(base[offset + i]) != value) return false;
+            }
+            return true;
+        }
+    };
+
+    MappedPages guarded(false);
+    MappedPages readOnly(true);
+
+    VoiceInitParam init{};
+    init.app_type = 0x10000000;
+    Require(sceVoiceInit(&init, 100) == 0);
+    const auto port = CreatePort(2, 0.5f);
+
+    for (const std::size_t visible : {std::size_t{1}, std::size_t{16}, sizeof(VoicePortInfo) - 1}) {
+        const std::size_t offset = guarded.pageBytes - visible;
+        std::memset(guarded.base + offset, Sentinel, visible);
+        errno = 71;
+        Require(sceVoiceGetPortInfo(port, reinterpret_cast<VoicePortInfo*>(guarded.base + offset)) == InvalidArgument);
+        Require(errno == 71);
+        Require(guarded.IsFilled(offset, visible, Sentinel));
+    }
+
+    errno = 71;
+    Require(sceVoiceGetPortInfo(port, reinterpret_cast<VoicePortInfo*>(readOnly.base)) == InvalidArgument);
+    Require(errno == 71);
+    Require(readOnly.IsFilled(0, sizeof(VoicePortInfo), Sentinel));
+
+    const std::size_t exactOffset = guarded.pageBytes - sizeof(VoicePortInfo);
+    std::memset(guarded.base + exactOffset, Sentinel, sizeof(VoicePortInfo));
+    errno = 71;
+    Require(sceVoiceGetPortInfo(port, reinterpret_cast<VoicePortInfo*>(guarded.base + exactOffset)) == NeverStarted);
+    Require(errno == 71);
+    Require(guarded.IsFilled(exactOffset, sizeof(VoicePortInfo), 0));
+
+    std::vector<std::byte> memory(0x40000);
+    VoiceStartParam start{};
+    start.container = memory.data();
+    start.mem_size = static_cast<std::uint32_t>(memory.size());
+    Require(sceVoiceStart(&start) == 0);
+
+    for (const std::size_t visible : {std::size_t{4}, std::size_t{12}, std::size_t{16}, std::size_t{20}}) {
+        const std::size_t offset = guarded.pageBytes - visible;
+        std::memset(guarded.base + offset, Sentinel, visible);
+        errno = 71;
+        Require(sceVoiceGetPortInfo(port, reinterpret_cast<VoicePortInfo*>(guarded.base + offset)) == InvalidArgument);
+        Require(errno == 71);
+        Require(guarded.IsFilled(offset, visible, Sentinel));
+    }
+
+    errno = 71;
+    Require(sceVoiceGetPortInfo(port, reinterpret_cast<VoicePortInfo*>(readOnly.base)) == InvalidArgument);
+    Require(errno == 71);
+    Require(readOnly.IsFilled(0, sizeof(VoicePortInfo), Sentinel));
+
+    errno = 71;
+    Require(sceVoiceGetPortInfo(port, reinterpret_cast<VoicePortInfo*>(std::numeric_limits<std::uintptr_t>::max() - 8)) == InvalidArgument);
+    Require(errno == 71);
+
+    const std::size_t partialFitOffset = guarded.pageBytes - MetricsEnd;
+    std::memset(guarded.base + partialFitOffset, Sentinel, MetricsEnd);
+    errno = 71;
+    Require(sceVoiceGetPortInfo(port, reinterpret_cast<VoicePortInfo*>(guarded.base + partialFitOffset)) == 0);
+    Require(errno == 71);
+    std::int32_t portType = 0;
+    std::int32_t state = 0;
+    std::uint32_t byteCount = 1;
+    std::uint32_t frameSize = 0;
+    std::memcpy(&portType, guarded.base + partialFitOffset, sizeof(portType));
+    std::memcpy(&state, guarded.base + partialFitOffset + sizeof(portType), sizeof(state));
+    std::memcpy(&byteCount, guarded.base + partialFitOffset + MetricsOffset, sizeof(byteCount));
+    std::memcpy(&frameSize, guarded.base + partialFitOffset + MetricsOffset + sizeof(byteCount), sizeof(frameSize));
+    Require(portType == 2 && state == 1 && byteCount == 0 && frameSize == 20);
+    Require(guarded.IsFilled(partialFitOffset + offsetof(VoicePortInfo, edge), sizeof(std::uint32_t*), Sentinel));
+
+    std::memset(guarded.base + exactOffset, Sentinel, sizeof(VoicePortInfo));
+    errno = 71;
+    Require(sceVoiceGetPortInfo(port, reinterpret_cast<VoicePortInfo*>(guarded.base + exactOffset)) == 0);
+    Require(errno == 71);
+    VoicePortInfo exactInfo{};
+    std::memcpy(&exactInfo, guarded.base + exactOffset, sizeof(exactInfo));
+    Require(exactInfo.port_type == 2 && exactInfo.state == 1 && exactInfo.byte_count == 0 && exactInfo.frame_size == 20);
+    Require(guarded.IsFilled(exactOffset + offsetof(VoicePortInfo, edge), sizeof(exactInfo.edge), Sentinel));
+    Require(guarded.IsFilled(exactOffset + offsetof(VoicePortInfo, edge_count), sizeof(exactInfo.edge_count) + sizeof(exactInfo.reserved), Sentinel));
+
+    Require(sceVoiceEnd_nid_postfix() == 0);
+}
+
 } // namespace
 
 int main() {
@@ -672,4 +811,5 @@ int main() {
     Require(sceVoiceConnectIPortToOPort(reusePorts[0], replacement) == 0);
     Require(sceVoiceDisconnectIPortFromOPort(reusePorts[0], replacement) == 0);
     Require(sceVoiceEnd_nid_postfix() == 0);
+    TestGetPortInfoOutputBounds();
 }

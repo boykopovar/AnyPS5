@@ -24,6 +24,7 @@
 #include "prx/libSceIme/include/ImeHostText.hpp"
 #include "prx/libSceIme/include/ImeInput.hpp"
 #include "prx/libSceIme/include/ImeKeyboardView.hpp"
+#include "prx/libSceIme/include/ModalDialog.hpp"
 #include "prx/libSceImeDialog/include/PadKeyboard.hpp"
 
 static_assert(sizeof(ImeEditText) == 64);
@@ -114,6 +115,8 @@ struct Session {
     std::u16string committedText;
     bool hasCommittedText = false;
     std::uint32_t caret = 0;
+    std::uint32_t reportedCaret = 0;
+    std::size_t filterDepth = 0;
     std::deque<ImeEvent> events;
     std::deque<PendingInput> hostInputs;
     ImeComposition composition;
@@ -256,6 +259,7 @@ bool SyncBuffers(Session& session, const std::u16string& text) {
     }
     session.committedText = text;
     session.hasCommittedText = true;
+    session.filterDepth = 0;
     ++session.committedRevision;
     errno = savedErrno;
     return true;
@@ -282,6 +286,8 @@ void QueueCaretSteps(Session& session, uint32_t direction, std::size_t steps) {
         ImeEvent event{};
         event.id = EventUpdateCaret;
         event.param.caret_move = direction;
+        if (direction == CaretMoveLeft && session.reportedCaret > 0) --session.reportedCaret;
+        if (direction == CaretMoveRight && session.reportedCaret < session.committedText.size()) ++session.reportedCaret;
         session.events.push_back(event);
     }
 }
@@ -326,6 +332,18 @@ bool RunTextFilter(ImeTextFilter filter, const std::u16string& text, std::uint32
     return true;
 }
 
+void MoveCaretOutOfCrLf(const std::u16string& text, std::uint32_t& caret) {
+    if (caret > 0 && caret < text.size() && text[caret - 1] == u'\r' && text[caret] == u'\n') --caret;
+}
+
+void ReconcileReportedCaret(Session& session) {
+    const auto reported = session.reportedCaret;
+    if (session.filterDepth == 0 && reported != session.caret) {
+        if (reported > session.caret) QueueCaretSteps(session, CaretMoveLeft, reported - session.caret);
+        else QueueCaretSteps(session, CaretMoveRight, session.caret - reported);
+    }
+}
+
 void RestoreRefusedFilteredEdit(Session& session, const std::u16string& oldText, std::uint32_t oldCaret,
                                 std::uint32_t tentativeCaret, std::uint32_t currentCaret) {
     const std::int64_t navigated =
@@ -334,18 +352,22 @@ void RestoreRefusedFilteredEdit(Session& session, const std::u16string& oldText,
         static_cast<std::int64_t>(oldCaret) + navigated, 0, static_cast<std::int64_t>(oldText.size()));
     session.text = oldText;
     session.caret = static_cast<std::uint32_t>(restored);
+    if (navigated != 0) MoveCaretOutOfCrLf(session.text, session.caret);
     NormalizeCaret(session);
+    ReconcileReportedCaret(session);
 }
 
 bool CommitFilteredEdit(Session& session, const std::u16string* filtered, const std::u16string& oldText,
-                        std::uint32_t oldCaret, std::uint32_t tentativeCaret) {
+                        std::uint32_t oldCaret, std::uint32_t tentativeCaret, std::uint32_t editCaret) {
     const std::uint32_t currentCaret = session.caret;
+    const bool erased = session.text.size() < oldText.size();
     if (filtered) {
         if (!TextDestinationsWritable(session, filtered->size() + 1)) {
             RestoreRefusedFilteredEdit(session, oldText, oldCaret, tentativeCaret, currentCaret);
             return false;
         }
         session.text = *filtered;
+        if (erased && currentCaret == tentativeCaret) session.caret = editCaret;
         NormalizeCaret(session);
     }
     if (session.text == oldText) {
@@ -356,6 +378,7 @@ bool CommitFilteredEdit(Session& session, const std::u16string* filtered, const 
         RestoreRefusedFilteredEdit(session, oldText, oldCaret, tentativeCaret, currentCaret);
         return false;
     }
+    if (erased) MoveCaretOutOfCrLf(session.text, session.caret);
     const EditDelta edit = ComputeEditDelta(oldText, session.text);
     QueueText(session, EventUpdateText, edit.index, edit.length);
     return true;
@@ -372,6 +395,7 @@ EditOutcome CommitEdit(Session& session, const std::u16string& oldText, std::uin
         NormalizeCaret(session);
         return {std::nullopt, true};
     }
+    if (plainDelta < 0) MoveCaretOutOfCrLf(session.text, session.caret);
     QueueText(session, EventUpdateText, plainIndex, plainDelta);
     return {std::nullopt, false};
 }
@@ -402,9 +426,13 @@ EditOutcome Insert(Session& session, std::u16string units) {
     return CommitEdit(session, oldText, oldCaret, oldCaret, static_cast<int32_t>(accepted.size()));
 }
 
+bool IsEditPair(char16_t first, char16_t second) {
+    return (IsHighSurrogate(first) && IsLowSurrogate(second)) || (first == u'\r' && second == u'\n');
+}
+
 std::size_t UnitsBefore(const std::u16string& text, uint32_t caret) {
     if (caret == 0) return 0;
-    return caret >= 2 && IsLowSurrogate(text[caret - 1]) && IsHighSurrogate(text[caret - 2]) ? 2 : 1;
+    return caret >= 2 && IsEditPair(text[caret - 2], text[caret - 1]) ? 2 : 1;
 }
 
 std::size_t UnitsBefore(const Session& session) {
@@ -413,7 +441,7 @@ std::size_t UnitsBefore(const Session& session) {
 
 std::size_t UnitsAfter(const std::u16string& text, uint32_t caret) {
     if (caret >= text.size()) return 0;
-    return caret + 1 < text.size() && IsHighSurrogate(text[caret]) && IsLowSurrogate(text[caret + 1]) ? 2 : 1;
+    return caret + 1 < text.size() && IsEditPair(text[caret], text[caret + 1]) ? 2 : 1;
 }
 
 std::size_t UnitsAfter(const Session& session) {
@@ -445,17 +473,15 @@ void StepProjected(ProjectedSession& state, const PendingInput& pending, std::ui
             insertUnits(DecodeUtf8(input.text, size));
             return;
         }
-        case ImeHostInputKind::Backspace: {
-            const std::size_t units = UnitsBefore(state.text, state.caret);
-            if (units == 0) return;
-            state.caret -= static_cast<std::uint32_t>(units);
-            state.text.erase(state.caret, units);
-            return;
-        }
+        case ImeHostInputKind::Backspace:
         case ImeHostInputKind::Delete: {
-            const std::size_t units = UnitsAfter(state.text, state.caret);
+            const std::size_t units = input.kind == ImeHostInputKind::Backspace
+                                          ? UnitsBefore(state.text, state.caret)
+                                          : UnitsAfter(state.text, state.caret);
             if (units == 0) return;
+            if (input.kind == ImeHostInputKind::Backspace) state.caret -= static_cast<std::uint32_t>(units);
             state.text.erase(state.caret, units);
+            MoveCaretOutOfCrLf(state.text, state.caret);
             return;
         }
         case ImeHostInputKind::Left:
@@ -565,22 +591,14 @@ EditOutcome Apply(Session& session, const PendingInput& pending) {
             while (size < sizeof(input.text) && input.text[size] != '\0') ++size;
             return Insert(session, DecodeUtf8(input.text, size));
         }
-        case ImeHostInputKind::Backspace: {
-            const std::size_t units = UnitsBefore(session);
-            if (units == 0) return {};
-            if (!TextDestinationsWritable(session, session.text.size() - units + 1)) return {std::nullopt, true};
-            const std::u16string oldText = session.text;
-            const uint32_t oldCaret = session.caret;
-            session.caret -= static_cast<uint32_t>(units);
-            session.text.erase(session.caret, units);
-            return CommitEdit(session, oldText, oldCaret, session.caret, -static_cast<int32_t>(units));
-        }
+        case ImeHostInputKind::Backspace:
         case ImeHostInputKind::Delete: {
-            const std::size_t units = UnitsAfter(session);
+            const std::size_t units = input.kind == ImeHostInputKind::Backspace ? UnitsBefore(session) : UnitsAfter(session);
             if (units == 0) return {};
             if (!TextDestinationsWritable(session, session.text.size() - units + 1)) return {std::nullopt, true};
             const std::u16string oldText = session.text;
             const uint32_t oldCaret = session.caret;
+            if (input.kind == ImeHostInputKind::Backspace) session.caret -= static_cast<uint32_t>(units);
             session.text.erase(session.caret, units);
             return CommitEdit(session, oldText, oldCaret, session.caret, -static_cast<int32_t>(units));
         }
@@ -959,9 +977,9 @@ void ImePublishInput_nid_postfix(const ImeHostInput& input) {
 
 void ImePublishPreedit_nid_postfix(const char* text, std::size_t size, std::int32_t start, std::int32_t length) {
     if (text == nullptr) return;
-    std::u16string units = ImeHostText::PreeditUnits(text, size);
+    auto preedit = ImeHostText::PreeditUnits(text, size, start, length);
     if (const ImeHostPreeditSink sink = g_preeditSink.load(); sink != nullptr) {
-        sink(units.data(), units.size(), start, length);
+        sink(preedit.units.data(), preedit.units.size(), preedit.start, preedit.length);
         return;
     }
     if (g_textSink.load() != nullptr) return;
@@ -969,9 +987,9 @@ void ImePublishPreedit_nid_postfix(const char* text, std::size_t size, std::int3
     if (g_session && g_preeditSink.load() == nullptr && g_textSink.load() == nullptr) {
         ImeHostInput input;
         input.kind = ImeHostInputKind::Preedit;
-        input.start = start;
-        input.length = length;
-        QueueHostInput(*g_session, {input, std::move(units)});
+        input.start = preedit.start;
+        input.length = preedit.length;
+        QueueHostInput(*g_session, {input, std::move(preedit.units)});
     }
 }
 
@@ -1018,7 +1036,12 @@ bool ImeCapturesPad_nid_postfix() {
 }
 
 void ImePublishPad_nid_postfix(const ImeHostPad& pad) {
-    if (const ImeHostPadSink sink = g_padSink.load()) sink(pad);
+    if (const ImeHostPadSink sink = g_padSink.load()) {
+#ifdef libSceIme_EXPORTS
+        DisarmModalPad(pad);
+#endif
+        sink(pad);
+    }
 }
 
 void ImeSetHostPadSink_nid_no_patch(ImeHostPadSink sink) {
@@ -1118,6 +1141,10 @@ int APS5_VABI sceImeGetPanelSize(const Param* param, uint32_t* width, uint32_t* 
     uint32_t localWidth = 0;
     uint32_t localHeight = 0;
     PanelSize(localParam, &localWidth, &localHeight);
+    if (!GuestWritable_nid_no_patch(width, sizeof(localWidth)) ||
+        !GuestWritable_nid_no_patch(height, sizeof(localHeight))) {
+        return ErrorInvalidAddress;
+    }
     if (!GuestCopyOut_nid_no_patch(width, &localWidth, sizeof(localWidth))) return ErrorInvalidAddress;
     if (!GuestCopyOut_nid_no_patch(height, &localHeight, sizeof(localHeight))) return ErrorInvalidAddress;
     return 0;
@@ -1203,6 +1230,7 @@ int APS5_VABI sceImeSetCaret(const Caret* caret) {
     if (localCaret.index > g_session->text.size()) return ErrorInvalidParam;
     g_session->caret = localCaret.index;
     NormalizeCaret(*g_session);
+    g_session->reportedCaret = std::min(g_session->caret, static_cast<std::uint32_t>(g_session->committedText.size()));
     RefreshProjectedAfterMutation(*g_session);
     ++g_session->revision;
     return 0;
@@ -1262,6 +1290,7 @@ int APS5_VABI sceImeUpdate(EventHandler handler) {
         std::u16string filterOldText;
         std::uint32_t filterOldCaret = 0;
         std::uint32_t filterTentativeCaret = 0;
+        std::uint32_t filterEditCaret = 0;
         std::uint32_t filterMaxLength = 0;
         bool filterMultiline = false;
         std::uint64_t sessionId = 0;
@@ -1291,6 +1320,10 @@ int APS5_VABI sceImeUpdate(EventHandler handler) {
                     filterText = g_session->text;
                     filterOldText = outcome.deferred->oldText;
                     filterOldCaret = outcome.deferred->oldCaret;
+                    if (g_session->filterDepth == 0) g_session->reportedCaret = filterOldCaret;
+                    ++g_session->filterDepth;
+                    filterEditCaret = g_session->caret;
+                    if (filterText.size() < filterOldText.size()) MoveCaretOutOfCrLf(filterText, g_session->caret);
                     filterTentativeCaret = g_session->caret;
                     filterMaxLength = g_session->param.max_text_length;
                     filterMultiline = (g_session->param.option & OptionMultiline) != 0;
@@ -1311,9 +1344,10 @@ int APS5_VABI sceImeUpdate(EventHandler handler) {
             const bool accepted = RunTextFilter(filter, filterText, filterMaxLength, filterMultiline, &filtered);
             std::lock_guard lock(g_imeMutex);
             if (g_session && g_session->id == sessionId) {
+                if (g_session->committedRevision == sessionCommittedRevision) --g_session->filterDepth;
                 if (g_session->revision == sessionRevision && g_session->committedRevision == sessionCommittedRevision) {
                     if (!CommitFilteredEdit(*g_session, accepted ? &filtered : nullptr, filterOldText, filterOldCaret,
-                                            filterTentativeCaret)) {
+                                            filterTentativeCaret, filterEditCaret)) {
                         ReconcileOneShotShift(*g_session, filterOneShotShift, filterShiftEpoch, false);
                         RefreshProjectedAfterMutation(*g_session);
                         return ErrorInvalidAddress;
@@ -1323,6 +1357,7 @@ int APS5_VABI sceImeUpdate(EventHandler handler) {
                     if (g_session->committedRevision == sessionCommittedRevision && g_session->text == filterText) {
                         g_session->text = filterOldText;
                         NormalizeCaret(*g_session);
+                        ReconcileReportedCaret(*g_session);
                     }
                     const bool nestedCommit = g_session->revision == sessionRevision;
                     ReconcileOneShotShift(*g_session, filterOneShotShift, filterShiftEpoch,

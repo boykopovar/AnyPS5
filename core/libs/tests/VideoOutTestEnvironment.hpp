@@ -2,12 +2,16 @@
 
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <random>
 #include <stdexcept>
 #include <string>
 #include <system_error>
+#ifdef __APPLE__
+#include <crt_externs.h>
+#endif
 
 class VideoOutTestEnvironment final {
     std::filesystem::path previous;
@@ -62,3 +66,27 @@ public:
     VideoOutTestEnvironment(const VideoOutTestEnvironment&) = delete;
     VideoOutTestEnvironment& operator=(const VideoOutTestEnvironment&) = delete;
 };
+
+#ifdef __APPLE__
+extern "C" [[noreturn]] void Aps5StartGuest_nid_no_patch(void (*entry)(void*, void*), void* block);
+#endif
+
+template<int (*Run)()>
+int RunVideoOutTest() {
+#ifdef __APPLE__
+    Aps5StartGuest_nid_no_patch([](void*, void*) { std::exit(Run()); }, nullptr);
+#else
+    return Run();
+#endif
+}
+
+template<int (*Run)(int, char**)>
+int RunVideoOutTest(int argc, char** argv) {
+#ifdef __APPLE__
+    static_cast<void>(argc);
+    static_cast<void>(argv);
+    Aps5StartGuest_nid_no_patch([](void*, void*) { std::exit(Run(*_NSGetArgc(), *_NSGetArgv())); }, nullptr);
+#else
+    return Run(argc, argv);
+#endif
+}

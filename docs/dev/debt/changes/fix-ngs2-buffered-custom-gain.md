@@ -1,0 +1,5 @@
+# libSceNgs2.native
+
+## change [NGS2 mixer and custom UserFx worker controls]
+
+- [NGS2 mixer and custom UserFx worker controls](../../../core/libs/prx/libSceNgs2.native/src/Voice.cpp) - Custom Gain timing during rendering is unverified on hardware. The host copies the levels for the next grain. Some custom module controls and raw worker command encodings still throw. Custom mastering modules and additional callback dependency positions remain unverified. Oversized inactive-master output buffers are cleared for one grain here and for the full capacity in the reference. Supported mixer events, handler replacement and UserFx2 parameters preserve the current render snapshot. Submixer STOP fades its final grain. KILL suppresses current output and sends a final callback next grain. Paused callbacks continue. Mastering keeps its distinct envelope behavior. Failed UserFx2 edits remain in control storage without publishing to rendering. Later controls see them. Native comparisons use host kernel adapters. Full custom-FX and stream support remain unverified.

@@ -188,11 +188,15 @@ protected:
 
     bool hasOpenContext() const { return context && avcodec_is_open(context); }
 
-    bool tryReopen(std::vector<std::uint8_t> replacement) {
+    void reopen(std::vector<std::uint8_t> replacement) {
         avcodec_free_context(&context);
         extradata = std::move(replacement);
+        open();
+    }
+
+    bool tryReopen(std::vector<std::uint8_t> replacement) {
         try {
-            open();
+            reopen(std::move(replacement));
             return true;
         } catch (const std::runtime_error& error) {
             APS5_LOG_ERR("%s", error.what());
@@ -245,6 +249,8 @@ public:
         result.mp3 = header;
         return result;
     }
+
+    bool HasFrameHeader() const override { return true; }
 
     std::size_t InputBytes(const std::uint8_t* data, std::size_t size, std::size_t declared) const override {
         if (size < 4) return std::min<std::size_t>(declared, 4);
@@ -410,10 +416,10 @@ public:
     void Reset() override {
         if (layoutUncertain && hasOpenContext()) return FfmpegDecoder::Reset();
         const Sbr createdSbr = highEfficiency ? Sbr::Implicit : Sbr::Absent;
-        if (layouts == createdLayouts && sbr == createdSbr && hasOpenContext()) return FfmpegDecoder::Reset();
+        if (adts && layouts == createdLayouts && sbr == createdSbr && hasOpenContext()) return FfmpegDecoder::Reset();
         layouts = createdLayouts;
         sbr = createdSbr;
-        tryReopen(layouts.empty() ? std::vector<std::uint8_t>{} : audioSpecificConfig(layouts.front(), sbr, 0));
+        reopen(layouts.empty() ? std::vector<std::uint8_t>{} : audioSpecificConfig(layouts.front(), sbr, 0));
     }
 
     DecodeResult Decode(const std::uint8_t* data, std::size_t size, std::vector<std::uint8_t>& pcm, std::size_t pcmSize) override {
@@ -466,6 +472,8 @@ public:
         result.consumed = frameBytes;
         return result;
     }
+
+    bool HasFrameHeader() const override { return adts; }
 
     std::size_t InputBytes(const std::uint8_t* data, std::size_t size, std::size_t declared) const override {
         if (!adts) return declared;
@@ -683,7 +691,13 @@ void CapacityRetry::Clear() {
     pendingPcm.clear();
 }
 
-void CapacityRetry::ClearUnlessRetried(const std::uint8_t* au, std::size_t auSize) {
-    if (auSize < pendingAu.size() || !std::equal(pendingAu.begin(), pendingAu.end(), au)) Clear();
+DecodeResult CapacityRetry::DecodeReplacing(Decoder& decoder, const std::uint8_t* au, std::size_t auSize, std::vector<std::uint8_t>& pcm, std::size_t pcmSize) {
+    if (!pendingAu.empty()) {
+        if (auSize < pendingAu.size() && decoder.HasFrameHeader() && std::equal(au, au + auSize, pendingAu.begin())) {
+            return decoder.Decode(au, auSize, pcm, pcmSize);
+        }
+        if (auSize < pendingAu.size() || !std::equal(pendingAu.begin(), pendingAu.end(), au)) Clear();
+    }
+    return Decode(decoder, au, auSize, pcm, pcmSize);
 }
 }

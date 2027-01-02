@@ -10,7 +10,7 @@ import sys
 import subprocess
 import tarfile
 import tempfile
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from html import escape
 from pathlib import Path
 
@@ -23,7 +23,7 @@ SHADER_SERIES = (
     ("legacy", "Legacy shader opcode names", "#d29922"),
 )
 SHADER_METRICS = {"decoded", "legacy"}
-WIDTH, LEFT, RIGHT, TITLE, PANEL, GAP, AXIS = 900, 56, 190, 34, 150, 16, 32
+WIDTH, LEFT, RIGHT, TITLE, PANEL, GAP, AXIS = 930, 56, 220, 34, 150, 16, 32
 MAX_DOTS = 45
 BACKGROUND, GRID, TEXT, MUTED = "#0d1117", "#30363d", "#c9d1d9", "#8b949e"
 THEME = (
@@ -84,23 +84,31 @@ def measure(sha, require_shaders=True):
     ]
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
-        archive = tarfile.open(fileobj=io.BytesIO(git("archive", sha, "--", *paths)))
-        if hasattr(tarfile, "data_filter"):
-            archive.extractall(root, filter="data")
-        else:
-            archive.extractall(root)
+        try:
+            archive = tarfile.open(fileobj=io.BytesIO(git("archive", sha, "--", *paths)))
+            if hasattr(tarfile, "data_filter"):
+                archive.extractall(root, filter="data")
+            else:
+                archive.extractall(root)
+        except OSError as error:
+            raise ValueError(f"{sha}: could not extract source archive: {error}") from error
         saved = progress.PRX, progress.OPCODES
         progress.PRX, progress.OPCODES = root / paths[0], root / candidate_paths[1]
         legacy = None
         try:
-            libraries = progress.collect_libraries()
+            try:
+                libraries = progress.collect_libraries()
+            except OSError as error:
+                raise ValueError(f"{sha}: could not scan library sources: {error}") from error
             try:
                 shader_source = progress.collect_shader_source(root)
-            except (OSError, AttributeError, progress.shader_scan.ScanError):
+            except (AttributeError, progress.shader_scan.ScanError):
                 shader_source = None
             if not shader_source and (require_shaders or progress.OPCODES.exists()):
                 legacy = progress.collect_shaders()
-        except (OSError, AttributeError):
+        except OSError as error:
+            raise ValueError(f"{sha}: could not scan shaders: {error}") from error
+        except AttributeError:
             return None
         finally:
             progress.PRX, progress.OPCODES = saved
@@ -248,12 +256,31 @@ def collect(ref, cache=None, since=None, until=None):
     return points
 
 
-def labelled(day, span):
+def latest_tick(day, span):
     if span <= 14:
-        return f"{day:%b} {day.day}"
-    if span <= 150:
-        return f"{day:%b} {day.day}" if day.weekday() == 0 else ""
-    return f"{day:%b %Y}" if day.day <= 7 and day.weekday() == 0 else ""
+        return day
+    monday = day - timedelta(day.weekday())
+    return monday if span <= 150 else monday.replace(day=(monday.day - 1) % 7 + 1)
+
+
+def labelled(day, span):
+    if latest_tick(day, span) != day:
+        return ""
+    return f"{day:%b} {day.day}" if span <= 150 else f"{day:%b %Y}"
+
+
+def axis_labels(ticks, span):
+    labels, right, year = [], 0, None
+    show_year = span > 150 or (ticks and ticks[0][1].year != ticks[-1][1].year)
+    for x, day in ticks:
+        label = f"{day:%b} {day.day}" if span <= 150 else f"{day:%b}"
+        if show_year and day.year != year:
+            label += f" {day.year}"
+        half = progress.label_width(label, 11) / 2 + 2
+        if x - half >= right:
+            labels.append((x, label))
+            right, year = x + half, day.year
+    return labels
 
 
 def scale(peak):
@@ -292,7 +319,8 @@ def chart(points):
     px = lambda d: LEFT + (d - first) / span * (WIDTH - LEFT - RIGHT)
     xs = [px(d) for d in days]
     edges = [LEFT] + [(a + b) / 2 for a, b in zip(xs, xs[1:])] + [WIDTH - RIGHT]
-    labels = [(px(d), labelled(date.fromordinal(d), span)) for d in range(first, days[-1] + 1)]
+    calendar = ((px(d), date.fromordinal(d)) for d in range(first, days[-1] + 1))
+    labels = axis_labels([(x, day) for x, day in calendar if labelled(day, span)], span)
     metrics = used_shader_metrics(points)
     panels = [(LIBRARY_SERIES[0], LIBRARY_SERIES[1], LIBRARY_SERIES[2], None)]
     panels += [("shaders", title, color, metric) for metric, title, color in SHADER_SERIES if metric in metrics]
@@ -313,9 +341,8 @@ def chart(points):
         for tick in range(0, peak + 1, step):
             out.append(f'<line x1="{LEFT}" x2="{WIDTH - RIGHT}" y1="{py(tick):.1f}" y2="{py(tick):.1f}" stroke="{GRID}"/>'
                        f'<text x="{LEFT - 6}" y="{py(tick) + 4:.1f}" text-anchor="end" fill="{MUTED}">{tick:,}</text>')
-        for x, label in labels:
-            if label:
-                out.append(f'<line x1="{x:.1f}" x2="{x:.1f}" y1="{top}" y2="{base}" stroke="{GRID}" stroke-width="0.5"/>')
+        for x, _ in labels:
+            out.append(f'<line x1="{x:.1f}" x2="{x:.1f}" y1="{top}" y2="{base}" stroke="{GRID}" stroke-width="0.5"/>')
         done = [(x, py(p["done"])) for x, p in shown]
         total = [(x, py(p["total"])) for x, p in shown]
         line = lambda coords: " ".join(f"{x:.1f},{y:.1f}" for x, y in coords)
@@ -338,7 +365,7 @@ def chart(points):
                        f'({measured["percent"]}%)</title></rect>')
     axis = height - AXIS + 18
     out += [f'<text class="x" x="{x:.1f}" y="{axis}" text-anchor="middle" font-size="11" fill="{MUTED}">{label}</text>'
-            for x, label in labels if label]
+            for x, label in labels]
     out.append(SVG_STYLE)
     out.append("</svg>")
     return "\n".join(out)
@@ -371,11 +398,14 @@ def daily(points):
             for q, p in zip(points, points[1:])]
     if not bars:
         return ""
-    step, peak = scale(max(max(change for _, _, change, _ in bars), 1))
-    lowest = min(min(change for _, _, change, _ in bars), 0)
+    highest, lowest = max(change for _, _, change, _ in bars), min(change for _, _, change, _ in bars)
+    step, magnitude = scale(max(highest, -lowest, 1))
+    axis_min = -((abs(lowest) + step - 1) // step * step) if lowest < 0 else 0
+    axis_max = ((highest + step - 1) // step * step) if highest > 0 else (0 if lowest < 0 else magnitude)
     height, top, plot_height = 214, 34, 150
-    base = top + plot_height * peak / (peak - lowest)
-    py = lambda v: base - v / (peak - lowest) * plot_height
+    axis_span = axis_max - axis_min
+    py = lambda v: top + (axis_max - v) / axis_span * plot_height
+    base = py(0)
     slot = (WIDTH - LEFT - RIGHT) / len(bars)
     period = "per day" if all(days == 1 for _, _, _, days in bars) else "between measurements"
     heading = f"System library functions implemented {period}"
@@ -384,19 +414,23 @@ def daily(points):
            f'font-family="sans-serif" font-size="12" fill="{TEXT}">',
            f'<rect width="{WIDTH}" height="{height}" rx="6" fill="{BACKGROUND}"/>',
            f'<text x="{LEFT}" y="{top - 12}" font-size="13" font-weight="bold">{heading}</text>']
-    for tick in range(0, peak + 1, step):
+    for tick in range(axis_min, axis_max + 1, step):
         out.append(f'<line x1="{LEFT}" x2="{WIDTH - RIGHT}" y1="{py(tick):.1f}" y2="{py(tick):.1f}" stroke="{GRID}"/>'
                    f'<text x="{LEFT - 6}" y="{py(tick) + 4:.1f}" text-anchor="end" fill="{MUTED}">{tick:,}</text>')
+    ticks = []
     for index, (start, day, change, days) in enumerate(bars):
-        span = day if days == 1 else f"{start} to {day}"
+        interval = day if days == 1 else f"{start} to {day}"
         x, y = LEFT + index * slot, py(max(change, 0))
         out.append(f'<rect x="{x + slot * 0.15:.1f}" y="{y:.1f}" width="{slot * 0.7:.1f}" height="{abs(py(change) - base):.1f}" '
                    f'fill="{LIBRARY_SERIES[2]}"/>')
         out.append(f'<rect x="{x}" y="{top}" width="{slot}" height="{plot_height}" fill="transparent">'
-                   f'<title>{span}: {change:+,} implemented</title></rect>')
-        label = labelled(date.fromisoformat(day), len(bars))
-        if label:
-            out.append(f'<text x="{x + slot / 2:.1f}" y="{top + 168}" text-anchor="middle" font-size="11" fill="{MUTED}">{label}</text>')
+                   f'<title>{interval}: {change:+,} implemented</title></rect>')
+        measured = date.fromisoformat(day)
+        tick = latest_tick(measured, len(bars))
+        if tick > date.fromisoformat(start):
+            ticks.append((x + slot / 2, measured if len(bars) <= 150 else tick))
+    out += [f'<text x="{x:.1f}" y="{top + 168}" text-anchor="middle" font-size="11" fill="{MUTED}">{label}</text>'
+            for x, label in axis_labels(ticks, len(bars))]
     days, gain = gain_window(points, 7)
     _, _, last_gain, last_days = bars[-1]
     last_label = "Last day" if last_days == 1 else f"Last {last_days}-day interval"

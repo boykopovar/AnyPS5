@@ -1,6 +1,7 @@
 #include "prx/libSceVideoOut/include/DualSenseHaptics.hpp"
 #include "prx/libScePad/include/PadHapticBuffer.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -46,7 +47,7 @@ void ReportLayout() {
 }
 
 void PowerReportLayout() {
-    const auto report = DualSenseHaptics::PowerReport(3);
+    const auto report = DualSenseHaptics::PowerReport(3, false);
     std::array<std::uint8_t, DualSenseHaptics::PowerReportBytes> expected{};
     expected[0] = 0x31;
     expected[1] = 0x30;
@@ -183,8 +184,12 @@ void CheckHapticsSignBounds() {
     DualSenseHaptics::Sign(report5);
     Require(report5[0] == 0x31 && HasValidCrcTrailer(report5), "Sign writes valid CRC trailer for 5-byte buffer");
 
-    const auto power = DualSenseHaptics::PowerReport(1);
+    const auto power = DualSenseHaptics::PowerReport(1, false);
     Require(power[0] == 0x31 && power[1] == 0x10 && HasValidCrcTrailer(power), "PowerReport produces valid CRC trailer");
+    auto muted = DualSenseHaptics::PowerReport(1, true);
+    Require(muted[12] == 0x10 && HasValidCrcTrailer(muted), "a power report keeps a muted microphone muted");
+    muted[12] = 0;
+    Require(std::equal(muted.begin(), muted.end() - 4, power.begin()), "the microphone mute changes nothing else");
 
     std::array<std::int8_t, DualSenseHaptics::SamplesBytes> samples{};
     samples[0] = 12;

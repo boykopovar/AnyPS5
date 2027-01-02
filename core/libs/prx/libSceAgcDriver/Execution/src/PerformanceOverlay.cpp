@@ -526,6 +526,11 @@ OverlayContent ComposeOverlayDetails(const OverlayDetailSample& sample) {
         bool any = false;
         for (const auto& part : parts) {
             if (!part) continue;
+            if (any && line.size() + 2 + part->size() > width) {
+                add(std::move(line));
+                line = std::string(label.size(), ' ');
+                any = false;
+            }
             line += (line.empty() ? "" : any ? "  " : " ") + *part;
             any = true;
         }
@@ -656,7 +661,7 @@ OverlayCpuTemperature::OverlayCpuTemperature(Source source) : state(std::make_sh
 std::optional<int> OverlayCpuTemperature::Sample() {
     if (!state->reading.exchange(true, std::memory_order_acq_rel)) {
         try {
-            Libc::StartHostThread([shared = state] {
+            Libc::StartDetachedHostThread([shared = state] {
                 std::optional<int> read;
                 try {
                     read = shared->source();
@@ -664,7 +669,7 @@ std::optional<int> OverlayCpuTemperature::Sample() {
                 }
                 shared->celsius.store(read.value_or(-1), std::memory_order_relaxed);
                 shared->reading.store(false, std::memory_order_release);
-            }).detach();
+            });
         } catch (const std::system_error&) {
             state->reading.store(false, std::memory_order_release);
         }

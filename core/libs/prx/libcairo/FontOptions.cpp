@@ -18,10 +18,6 @@ struct CairoFontOptionsStorage {
 
 const CairoFontOptionsStorage nilOptions{};
 
-CairoFontOptionsStorage* Storage(cairo_font_options_t* options) {
-    return reinterpret_cast<CairoFontOptionsStorage*>(options);
-}
-
 const CairoFontOptionsStorage* Storage(const cairo_font_options_t* options) {
     return reinterpret_cast<const CairoFontOptionsStorage*>(options);
 }
@@ -32,6 +28,23 @@ bool Invalid(const cairo_font_options_t* options) {
 
 cairo_font_options_t* Nil() {
     return reinterpret_cast<cairo_font_options_t*>(const_cast<CairoFontOptionsStorage*>(&nilOptions));
+}
+
+CairoFontOptionsStorage ReadOptions(const cairo_font_options_t* options, const char* function) {
+    CairoFontOptionsStorage storage{};
+    const int savedErrno = errno;
+    const bool ok = GuestCopyIn_nid_no_patch(&storage, options, sizeof(storage));
+    errno = savedErrno;
+    if (!ok) GuestFault_nid_no_patch(function);
+    return storage;
+}
+
+void WriteOptions(cairo_font_options_t* options, const CairoFontOptionsStorage& storage, const char* function) {
+    const int savedErrno = errno;
+    const bool writable = GuestWritable_nid_no_patch(options, sizeof(storage));
+    const bool ok = writable && GuestCopyOut_nid_no_patch(options, &storage, sizeof(storage));
+    errno = savedErrno;
+    if (!ok) GuestFault_nid_no_patch(function);
 }
 
 }
@@ -52,8 +65,9 @@ cairo_font_options_t* APS5_VABI cairo_font_options_create() {
 
 cairo_font_options_t* APS5_VABI cairo_font_options_copy(const cairo_font_options_t* original) {
     if (Invalid(original)) return Nil();
+    const auto storage = ReadOptions(original, __func__);
     auto* options = cairo_font_options_create();
-    if (options != Nil()) *Storage(options) = *Storage(original);
+    if (options != Nil()) WriteOptions(options, storage, __func__);
     return options;
 }
 
@@ -62,23 +76,35 @@ void APS5_VABI cairo_font_options_destroy(cairo_font_options_t* options) {
 }
 
 void APS5_VABI cairo_font_options_set_antialias(cairo_font_options_t* options, cairo_antialias_t antialias) {
-    if (!Invalid(options)) Storage(options)->antialias = antialias;
+    if (Invalid(options)) return;
+    auto storage = ReadOptions(options, __func__);
+    storage.antialias = antialias;
+    WriteOptions(options, storage, __func__);
 }
 
 cairo_antialias_t APS5_VABI cairo_font_options_get_antialias(const cairo_font_options_t* options) {
-    return Invalid(options) ? CAIRO_ANTIALIAS_DEFAULT : Storage(options)->antialias;
+    return Invalid(options) ? CAIRO_ANTIALIAS_DEFAULT : ReadOptions(options, __func__).antialias;
 }
 
 void APS5_VABI cairo_font_options_set_hint_style(cairo_font_options_t* options, cairo_hint_style_t hint_style) {
-    if (!Invalid(options)) Storage(options)->hint_style = hint_style;
+    if (Invalid(options)) return;
+    auto storage = ReadOptions(options, __func__);
+    storage.hint_style = hint_style;
+    WriteOptions(options, storage, __func__);
 }
 
 void APS5_VABI cairo_font_options_set_hint_metrics(cairo_font_options_t* options, cairo_hint_metrics_t hint_metrics) {
-    if (!Invalid(options)) Storage(options)->hint_metrics = hint_metrics;
+    if (Invalid(options)) return;
+    auto storage = ReadOptions(options, __func__);
+    storage.hint_metrics = hint_metrics;
+    WriteOptions(options, storage, __func__);
 }
 
 void APS5_VABI cairo_font_options_set_subpixel_order(cairo_font_options_t* options, cairo_subpixel_order_t subpixel_order) {
-    if (!Invalid(options)) Storage(options)->subpixel_order = subpixel_order;
+    if (Invalid(options)) return;
+    auto storage = ReadOptions(options, __func__);
+    storage.subpixel_order = subpixel_order;
+    WriteOptions(options, storage, __func__);
 }
 
 void APS5_VABI cairo_set_font_options(CairoContext* context, const cairo_font_options_t* options) {
@@ -87,9 +113,9 @@ void APS5_VABI cairo_set_font_options(CairoContext* context, const cairo_font_op
     } else if (Invalid(options)) {
         CairoContextSetFontOptionsError(context);
     } else {
-        const auto* storage = Storage(options);
+        const auto storage = ReadOptions(options, __func__);
         const CairoContextFontOptions values{
-            storage->antialias, storage->subpixel_order, storage->hint_style, storage->hint_metrics};
+            storage.antialias, storage.subpixel_order, storage.hint_style, storage.hint_metrics};
         CairoContextSetFontOptions(context, &values);
     }
 }
@@ -105,8 +131,8 @@ CairoScaledFont* APS5_VABI cairo_scaled_font_create(CairoFontFace* face, const C
     errno = previousErrno;
     CairoContextFontOptions values{};
     if (!Invalid(options)) {
-        const auto* storage = Storage(options);
-        values = {storage->antialias, storage->subpixel_order, storage->hint_style, storage->hint_metrics};
+        const auto storage = ReadOptions(options, __func__);
+        values = {storage.antialias, storage.subpixel_order, storage.hint_style, storage.hint_metrics};
     }
     return CairoScaledFontCreate_nid_no_patch(face, fontMatrix ? &matrix : nullptr, ctm ? &transform : nullptr,
         options ? &values : nullptr, options && Invalid(options), !readable);
@@ -115,9 +141,10 @@ CairoScaledFont* APS5_VABI cairo_scaled_font_create(CairoFontFace* face, const C
 void APS5_VABI cairo_scaled_font_get_font_options(CairoScaledFont* scaledFont, cairo_font_options_t* options) {
     if (Invalid(options)) return;
     const auto values = CairoScaledFontOptions_nid_no_patch(scaledFont);
-    *Storage(options) = {static_cast<cairo_antialias_t>(values.antialias),
+    WriteOptions(options, {static_cast<cairo_antialias_t>(values.antialias),
         static_cast<cairo_subpixel_order_t>(values.subpixelOrder),
-        static_cast<cairo_hint_style_t>(values.hintStyle), static_cast<cairo_hint_metrics_t>(values.hintMetrics)};
+        static_cast<cairo_hint_style_t>(values.hintStyle), static_cast<cairo_hint_metrics_t>(values.hintMetrics)},
+        __func__);
 }
 
 }

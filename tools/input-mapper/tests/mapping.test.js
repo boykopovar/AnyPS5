@@ -195,6 +195,15 @@ test('controller-only files keep guide, paddles, touchpad and shared destination
     assert.equal(serialize(imported.entries, imported.settings, imported.controllerRemaps), source);
 });
 
+test('touchpad halves are destinations for controller buttons and triggers only', () => {
+    const parsed = parseIni('SDLButton:back = touchleft\nSDLAxis:P2:righttrigger = TOUCHRIGHT\n');
+    assert.deepEqual(parsed.errors, []);
+    assert.equal(serialize([], [], parsed.controllerRemaps, parsed.axisRemaps),
+        'SDLButton:back = TouchLeft\nSDLAxis:P2:righttrigger = TouchRight\n');
+    const invalid = parseIni('SDLAxis:leftx = TouchLeft\nScreenshot = PAD:TouchRight\nToggleActions = TouchLeft\n');
+    assert.deepEqual(invalid.errors.map(error => error.line), [1, 2, 3]);
+});
+
 test('unknown, malformed and duplicate controller remaps report their line', () => {
     const source = 'SDLButton:a = Cross\nSDLButton:A = Circle\nSDLButton:leftx = Cross\nSDLButton:b = Cross+Circle\nSDLButton:x = ToggleFullscreen\nSDLButton:y =\nSDLButton: = None\n';
     const imported = parseIni(source);
@@ -641,4 +650,22 @@ test('PAD chords with the same buttons are one binding, as the native parser com
     assert.equal(result.warnings.length, 1);
     assert.match(validate([binding('Screenshot', 'PAD', 'L1+R1'), binding('VolumeUp', 'PAD', 'R1+L1')]).warnings[0].message,
         /^PAD:L1\+R1 controls Screenshot and VolumeUp\.$/u);
+});
+
+test('a larger PAD chord warns about actions on contained chords in either binding order', () => {
+    const {entries} = parseIni('Screenshot = PAD:R1+L1+l1\nToggleMute = PAD:L1\n');
+    for (const order of [entries, entries.toReversed()]) {
+        assert.deepEqual(validate(order).warnings, [{message: 'PAD:L1+R1 controls Screenshot and ToggleMute.'}]);
+        assert.equal(serialize(order), 'Screenshot = PAD:L1+R1\nToggleMute = PAD:L1\n');
+    }
+});
+
+test('shared PAD chords list each action once across exact and shorter alternatives', () => {
+    const {entries} = parseIni('Screenshot = PAD:L1+R1+TouchPad\nVolumeUp = PAD:TouchPad+R1+L1\nToggleMute = PAD:L1+TouchPad\nToggleMute = PAD:R1\n');
+    assert.deepEqual(validate(entries).warnings, [{message: 'PAD:L1+R1+TouchPad controls Screenshot and VolumeUp and ToggleMute.'}]);
+});
+
+test('PAD alternatives for one action and partially overlapping chords are not conflicts', () => {
+    const {entries} = parseIni('Screenshot = PAD:L1+R1\nScreenshot = PAD:L1\nToggleMute = PAD:R1+Options\n');
+    assert.deepEqual(validate(entries).warnings, []);
 });
