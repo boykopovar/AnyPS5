@@ -10,7 +10,6 @@
 #include "prx/libSceAgcDriver/Graphics/include/LabelDemand.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
 #include "prx/libc/include/HostThreadSlot.hpp"
-#include "prx/libkernel/Time/include/SleepWake.hpp"
 #include "ThreadOwned.hpp"
 #include <algorithm>
 #include <cstdlib>
@@ -214,7 +213,6 @@ void Driver::recordDeferredLabels(VulkanDevice* localDevice, std::uint32_t queue
         if (reason != 0 && reason != 5) {
             if (reason != 1 && reason != 7 && localDevice != nullptr) localDevice->WaitIdle();
             FrameRecorder::StoreGpuLabels(label.address, bytes, label.width);
-            KernelWakeSleepers_nid_no_patch();
         } else {
             FrameRecorder::NoteGpuStore(label.address, bytes);
         }

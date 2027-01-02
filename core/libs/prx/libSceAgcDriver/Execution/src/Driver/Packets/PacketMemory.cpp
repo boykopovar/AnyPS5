@@ -6,7 +6,6 @@
 #include "prx/libSceAgcDriver/Execution/include/FrameRecorder.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
-#include "prx/libkernel/Time/include/SleepWake.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "prx/libSceAgcDriver/Eq/include/Event.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
@@ -635,7 +634,6 @@ void Driver::commitLabel(std::uint32_t queue, std::uint64_t issued, std::uint32_
         if (reason != 0 && reason != 5 && reason != 6) {
             if (reason != 1 && reason != 7 && localDevice != nullptr) localDevice->WaitIdle();
             FrameRecorder::StoreGpuLabels(address, bytes, width);
-            KernelWakeSleepers_nid_no_patch();
         } else {
             FrameRecorder::NoteGpuStore(address, bytes);
         }

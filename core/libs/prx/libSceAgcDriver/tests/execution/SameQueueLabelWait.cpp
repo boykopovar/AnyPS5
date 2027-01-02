@@ -29,6 +29,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -159,6 +160,12 @@ void WriteData(std::vector<std::uint32_t>& words, volatile std::uint32_t* target
     words.insert(words.end(), {0xc0033700u, 0x00100200u, Low(target), High(target), value});
 }
 
+void LongWriteData(std::vector<std::uint32_t>& words, volatile std::uint32_t* target, std::uint32_t value) {
+    constexpr std::uint32_t count = 16;
+    words.insert(words.end(), {0xc0003700u | (count + 2u) << 16u, 0x00100200u, Low(target), High(target)});
+    words.insert(words.end(), count, value);
+}
+
 void WaitEqual(std::vector<std::uint32_t>& words, volatile std::uint32_t* target, std::uint32_t value) {
     words.insert(words.end(), {0xc0053c00u, 0x13u, Low(target), High(target), value, 0xffffffffu, 0x19u});
 }
@@ -269,10 +276,12 @@ private:
     Hook before;
 };
 
-void CpuLabelWake(Slot& slot, const std::string& queue, int (*submitPacket)(const Packet&)) {
+using LabelPacket = void (*)(std::vector<std::uint32_t>&, volatile std::uint32_t*, std::uint32_t);
+
+void CpuLabelWake(Slot& slot, const std::string& queue, int (*submitPacket)(const Packet&), LabelPacket label) {
     const auto submit = [&](std::uint32_t value) {
         std::vector<std::uint32_t> words;
-        WriteData(words, &slot.done, value);
+        label(words, &slot.done, value);
         return submitPacket(Packet{words.data(), static_cast<std::uint32_t>(words.size()), 0, {}});
     };
     Require(submit(1) == 0, queue + ": CPU label wake warmup submit failed");
@@ -318,8 +327,11 @@ int main(int argc, char** argv) {
         GuestBlock block;
         auto& slot = block.Data();
         if (argc == 2 && std::string_view(argv[1]) == "--cpu-label-wake-only") {
-            CpuLabelWake(slot, "compute queue", [](const Packet& packet) { return sceAgcDriverSubmitAcb(0x20, &packet); });
-            CpuLabelWake(slot, "graphics queue", [](const Packet& packet) { return sceAgcDriverSubmitDcb(&packet); });
+            const std::initializer_list<std::pair<const char*, LabelPacket>> labels{{"WRITE_DATA", WriteData}, {"WRITE_DATA of 64 bytes", LongWriteData}, {"RELEASE_MEM with an interrupt", ReleaseLabel}};
+            for (const auto& [name, label] : labels) {
+                CpuLabelWake(slot, std::string("compute queue, ") + name, [](const Packet& packet) { return sceAgcDriverSubmitAcb(0x20, &packet); }, label);
+                CpuLabelWake(slot, std::string("graphics queue, ") + name, [](const Packet& packet) { return sceAgcDriverSubmitDcb(&packet); }, label);
+            }
             AgcDriverShutdown_nid_postfix();
             return 0;
         }

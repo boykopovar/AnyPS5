@@ -5,6 +5,7 @@
 #include "prx/libSceAgcDriver/Execution/include/FrameCapture.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VideoOutput.hpp"
+#include "prx/libkernel/Time/include/SleepWake.hpp"
 #include "SceShaders.hpp"
 #include "SceTypes.hpp"
 #include <algorithm>
@@ -64,6 +65,7 @@ public:
     }
     static void StoreGpuLabels(std::uint64_t address, std::span<const std::byte> bytes, std::size_t width) {
         GuestMemory::WriteLabels(address, bytes, width, [&] { NoteGpuStore(address, bytes); });
+        KernelWakeSleepers_nid_no_patch();
     }
     void RewindTailFlips(std::uint64_t flips);
     void RewindReleased(std::uint32_t queue);
