@@ -488,6 +488,40 @@ static void CheckFencedImportsLeavePinnedPagesWritable() {
     CloseHandle(section);
 }
 
+static void CheckArmedBlocksCleanPages() {
+    struct GateGuard {
+        GateGuard() { GuestArena::WindowsMappings::SetArmGate([] { return true; }); }
+        ~GateGuard() { GuestArena::WindowsMappings::SetArmGate(nullptr); }
+    } gate;
+    constexpr std::size_t blockBytes = 65536;
+    constexpr std::size_t bytes = 4 * blockBytes;
+    auto& mappings = GuestArena::WindowsMappings::Get();
+    const auto section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, bytes, nullptr);
+    Require(section != nullptr);
+    std::uintptr_t start = 0;
+    std::uint64_t tick = 0;
+    {
+        SharedView view(mappings, section, bytes, true);
+        start = view.start;
+        reinterpret_cast<unsigned char*>(start)[0] = 1;
+        Collected(mappings, start, bytes);
+        for (int round = 0; round < 3; ++round) Require(Collected(mappings, start, bytes).empty());
+        Require(mappings.CleanTracked(start, bytes));
+        tick = mappings.CleanTick();
+        Require(mappings.CleanSince(start, bytes, tick));
+        Require(Collected(mappings, start, bytes).empty());
+        Require(mappings.BeginHostWrite(start + blockBytes, 64));
+        mappings.EndHostWrite(start + blockBytes, 64);
+        Require(!mappings.CleanTracked(start + blockBytes, blockBytes));
+        Require(!mappings.CleanSince(start + blockBytes, blockBytes, tick));
+        Require(mappings.CleanTracked(start, blockBytes));
+    }
+    Require(!mappings.CleanTracked(start, blockBytes));
+    Require(!mappings.CleanSince(start, blockBytes, tick));
+    mappings.ForgetSection(section);
+    CloseHandle(section);
+}
+
 int main() {
     try {
         CheckConcurrentCollect();
@@ -495,6 +529,7 @@ int main() {
         CheckStoreBeforeChainedImports();
         CheckFencedImportsAgainstGuestStores();
         CheckFencedImportsLeavePinnedPagesWritable();
+        CheckArmedBlocksCleanPages();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
         return 1;
