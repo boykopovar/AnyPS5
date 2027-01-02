@@ -102,7 +102,7 @@ bool TranslationContext::bufferLoad(const RdnaInstruction& inst) {
         IrU32 widened = widenSubdword(&loaded, memory.dataBits, memory.dataSigned);
         if (!memory.ignoresPrevious && !GcnGuestShaders()) {
             IrValue& type = ir.BitwiseAnd(ir.ShiftRightLogical(*resource->Argument(3u), ir.Constant(30u)), ir.Constant(3u));
-            widened = IrU32(ir.Select(ir.IEqual(type, ir.Constant(2u)), *previous, widened.Value()));
+            widened = IrU32(ir.Select(ir.UGreaterThan(type, ir.Constant(1u)), *previous, widened.Value()));
         }
         writeOperand(inst.destination, &widened.Value());
     } else if (memory.dataDwords == 1u) {

@@ -532,7 +532,7 @@ void TypeMatrix(Differential& differential, const GuestBlock& guest, std::span<c
             descriptor.records = 64u;
             descriptor.format = program.formatted ? Formats : RawFormat;
             descriptor.type = type;
-            differential.Run("TYPE " + std::to_string(type), descriptor, 0u, type == 1u || (type == 3u && !program.store) ? Expect::BaselineRefuses : program.store ? Expect::Equal : Expect::Preserved);
+            differential.Run("TYPE " + std::to_string(type), descriptor, 0u, type == 1u ? Expect::BaselineRefuses : program.store ? Expect::Equal : Expect::Preserved);
         }
     }
 }

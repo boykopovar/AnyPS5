@@ -104,7 +104,7 @@ static_assert(sizeof(ShaderInvocation) == 272, "ShaderInvocation changed: update
 #if defined(__cpp_lib_atomic_shared_ptr)
 static_assert(sizeof(RecompileResult) == 688, "RecompileResult changed: update EncodeResult and DecodeResult");
 #endif
-static_assert(sizeof(DescriptorBinding) == 1184, "DescriptorBinding changed: update the binding encoder");
+static_assert(sizeof(DescriptorBinding) == 1240, "DescriptorBinding changed: update the binding encoder");
 static_assert(sizeof(VertexAttribute) == 32, "VertexAttribute changed: update the attribute encoder");
 static_assert(sizeof(VertexInput) == 16, "VertexInput changed: update the vertex input encoder");
 static_assert(sizeof(FragmentParameter) == 16, "FragmentParameter changed: update the parameter encoder");
@@ -802,6 +802,7 @@ void encodeBinding(Writer& writer, const DescriptorBinding& binding) {
     writer.Values(std::span<const std::uint32_t>(binding.bufferReadExtent));
     writer.List(binding.imageOverwrites, [](Writer& out, const ImageOverwrite& proof) { encodeOverwrite(out, proof); });
     writer.Values(std::span<const std::uint32_t>(binding.imageMips));
+    writer.Flags(binding.bufferScalar);
 }
 
 void decodeBinding(Reader& reader, DescriptorBinding& binding) {
@@ -839,6 +840,7 @@ void decodeBinding(Reader& reader, DescriptorBinding& binding) {
     reader.Values(binding.bufferReadExtent);
     reader.List(binding.imageOverwrites, 133, [](Reader& in, ImageOverwrite& proof) { decodeOverwrite(in, proof); });
     reader.Values(binding.imageMips);
+    reader.Flags(binding.bufferScalar);
 }
 
 void encodeArtifact(Writer& writer, const CompiledShaderArtifact& result, bool compressSpirv) {

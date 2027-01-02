@@ -33,6 +33,7 @@ constexpr std::uint32_t Vectors = 56;
 constexpr std::uint32_t UserData = 14;
 constexpr std::uint32_t TableOffset = 0x270;
 constexpr std::uint32_t ReadCopies = 2;
+std::uint32_t DiscardedType = 2;
 
 constexpr std::uint32_t TexelWidth = 64;
 
@@ -235,7 +236,7 @@ void Prepare() {
             ((TexelWidth - 1u) >> 2u) | (3u << 14u), 0xfacu | (9u << 28u), 0u, 0u, 0u, 0u};
     }
     auto discarded = BufferDescriptor(Input.data(), Lanes * Groups * 4u);
-    discarded[3] = (2u << 30u) | (discarded[3] & 0x3fffffffu);
+    discarded[3] = (DiscardedType << 30u) | (discarded[3] & 0x3fffffffu);
     std::copy(discarded.begin(), discarded.end(), Block.begin() + 4u);
     const auto images = BufferDescriptor(Images.data(), static_cast<std::uint32_t>(sizeof(Images)));
     std::copy(images.begin(), images.end(), Block.begin());
@@ -473,7 +474,10 @@ void RunReads(AgcDriver::VulkanDevice& device, ShaderRecompiler::SpirvTarget tar
     };
     const auto programs = build(ReadCopies);
     GuestAllocations::Mutation().Add(Guest, GuestBytes, true, true, true, true);
-    RunSplit(device, target, programs, false, false, ExpectedReads);
+    for (const std::uint32_t type : {3u, 2u}) {
+        DiscardedType = type;
+        RunSplit(device, target, programs, false, false, ExpectedReads);
+    }
     GuestAllocations::Mutation().Remove(Guest);
     Prepare();
     const auto calls = [&](const ShaderRecompiler::SplitTableCallPrograms& built) {

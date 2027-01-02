@@ -8019,9 +8019,10 @@ std::size_t ShaderResources::addGuestBuffer(const ShaderRecompiler::DescriptorBi
     const bool targetIndependent = !descriptor.SwizzleEnabled() && (written || descriptor.Type() == 3u || descriptor.Stride() == 0);
     const std::uint64_t targetAddress = target != nullptr ? target->MemoryAddress() : 0;
     const bool indexedType3 = descriptor.Type() == 3u && !descriptor.SwizzleEnabled() && descriptor.OutOfBounds() >= 2u;
-    const bool discardedType = !ShaderRecompiler::GcnGuestShaders() && descriptor.Type() == 2u;
-    Require(descriptor.Type() == 0u || indexedType3 || (discardedType && read && !written && !atomic), "buffer descriptor uses an unsupported type");
-    if (discardedType) {
+    const bool scalar = element < binding.bufferScalar.size() && binding.bufferScalar[element];
+    const bool discardedLoad = !ShaderRecompiler::GcnGuestShaders() && (descriptor.Type() == 2u || descriptor.Type() == 3u) && read && !scalar && !written && !atomic;
+    Require(descriptor.Type() == 0u || discardedLoad || indexedType3, "buffer descriptor uses an unsupported type");
+    if (discardedLoad) {
         allocations.push_back({0, EmptyBufferBytes, false, nullptr, ShaderRecompiler::DescriptorRole::GuestBuffers, false});
         return allocations.size() - 1;
     }

@@ -519,7 +519,7 @@ bool StorageReadAtomicFormat(const DescriptorValue& descriptor) {
 }
 
 const char* BufferFieldsRejection(const BufferResource& buffer, const BufferFields& fields) {
-    if (!GcnGuestShaders() && ((fields.word3 >> 30u) & 0x3u) == 2u) return nullptr;
+    if (!GcnGuestShaders() && ((fields.word3 >> 30u) & 0x3u) >= 2u && buffer.read && !buffer.scalar && !buffer.written && !buffer.atomic) return nullptr;
     const auto format = (fields.word3 >> 12u) & 0x7fu;
     if (buffer.descriptorFormatted && format > static_cast<std::uint32_t>(IrBufferFormat::Format32_32_32_32Float)) return "buffer specialization has an unsupported format";
     auto alignment = static_cast<std::uint32_t>(buffer.typedAlignment);
@@ -1039,10 +1039,11 @@ DescriptorBindingPlan DescriptorBindingBuilder::prepare(const IrBindingLayout& l
             for (const auto resource : compact.resources) {
                 const auto& buffer = info.buffers.at(resource);
                 const auto& descriptor = snapshot.buffers.at(resource);
-                if (buffer.ignoresPrevious && !GcnGuestShaders() && ((descriptor.dwords[3] >> 30u) & 3u) == 2u) fail("buffer descriptor uses an unsupported type for a load that does not keep its destination");
+                if (buffer.ignoresPrevious && !GcnGuestShaders() && ((descriptor.dwords[3] >> 30u) & 3u) >= 2u) fail("buffer descriptor uses an unsupported type for a load that does not keep its destination");
                 physical.bufferAtomic.push_back(buffer.atomic);
                 physical.bufferWritten.push_back(buffer.written || buffer.atomic);
                 physical.bufferRead.push_back(buffer.read);
+                physical.bufferScalar.push_back(buffer.scalar);
                 physical.bufferExtent.push_back(buffer.maxByteExtent);
                 physical.bufferReadBound.push_back(buffer.dynamicAccess || buffer.written || buffer.atomic ? 0u : buffer.staticReadExtent);
                 physical.bufferReadExtent.push_back(BaseFormattedReadExtent(buffer, BufferSpecializationFields(snapshot.buffers.at(resource)).word3, snapshot));

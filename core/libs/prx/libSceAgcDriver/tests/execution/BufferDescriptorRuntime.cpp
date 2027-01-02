@@ -197,7 +197,7 @@ void ScalarReads(AgcDriver::VulkanDevice& device) {
         }
         Require(rejected, "a vector or mixed buffer access accepted a type-1 descriptor");
     }
-    for (const std::uint32_t type : {0u, 2u}) {
+    for (const std::uint32_t type : {0u, 2u, 3u}) {
         request.shader.code = Code;
         request.shader.codeAddress = reinterpret_cast<std::uintptr_t>(Code.data());
         request.useCache = false;
@@ -239,6 +239,23 @@ void ScalarReads(AgcDriver::VulkanDevice& device) {
         const auto result = ShaderRecompiler::Recompile(request);
         device.Dispatch(result, 1, 1, 1);
         device.WaitIdle();
+        const auto wanted = code.data() == mixedCode.data() ? expected : 0u;
+        Require(std::all_of(Output.begin(), Output.end(), [wanted](std::uint32_t value) { return value == wanted; }), "a type-3 V# with every bit set returned " + Hex(Output[0]) + ", expected " + Hex(wanted));
+    }
+    constexpr std::uint32_t Kept = 0xa1b2c3d4u;
+    constexpr std::array<std::uint32_t, 13> combinedCode{0xf4200200u, 0xfa000004u, 0xbf8cc07fu, 0x34020082u, 0x7e0402ffu, Kept, 0xe0301000u, 0x80000201u, 0xbf8c3f70u, 0x3a040408u, 0xe0701000u, 0x80010201u, 0xbf810000u};
+    for (const std::uint32_t word3 : {0xe1016facu, 0xf1016facu, 0xffffffffu}) {
+        request.shader.code = combinedCode;
+        request.shader.codeAddress = reinterpret_cast<std::uintptr_t>(combinedCode.data());
+        auto input = BufferDescriptor(Input.data(), InputBytes);
+        input[3] = word3;
+        std::copy(input.begin(), input.end(), userData.begin());
+        Output.fill(Fill);
+        const auto result = ShaderRecompiler::Recompile(request);
+        device.Dispatch(result, 1, 1, 1);
+        device.WaitIdle();
+        const auto combined = expected ^ Kept;
+        Require(std::all_of(Output.begin(), Output.end(), [combined](std::uint32_t value) { return value == combined; }), "a scalar and a vector load sharing the type-3 V# " + Hex(word3) + " combined to " + Hex(Output[0]) + ", expected the scalar value and the kept destination " + Hex(combined));
     }
     for (const auto code : {std::span<const std::uint32_t>(Code), std::span<const std::uint32_t>(mixedCode)}) {
         request.shader.code = code;
@@ -356,7 +373,7 @@ void DiscardedFormattedLoad(AgcDriver::VulkanDevice& device) {
     request.shader.code = formattedCode;
     request.shader.codeAddress = reinterpret_cast<std::uintptr_t>(formattedCode.data());
     request.useCache = false;
-    for (const std::uint32_t type : {2u}) {
+    for (const std::uint32_t type : {2u, 3u}) {
         auto input = BufferDescriptor(Input.data(), InputBytes);
         input[3] = (type << 30u) | 0x02u;
         std::copy(input.begin(), input.end(), userData.begin());
@@ -417,16 +434,41 @@ void LdsRuntimeType2Faults(AgcDriver::VulkanDevice& device) {
     request.useCache = false;
     request.shader.code = ldsLoad;
     request.shader.codeAddress = reinterpret_cast<std::uintptr_t>(ldsLoad.data());
-    auto input = BufferDescriptor(Input.data(), InputBytes);
-    input[3] = (2u << 30u) | (0x16u << 12u) | 0x02acu;
-    std::copy(input.begin(), input.end(), userData.begin());
-    const auto result = ShaderRecompiler::Recompile(request);
-    StderrCapture log;
-    device.Dispatch(result, 1, 1, 1);
-    device.WaitIdle();
-    const auto text = log.Finish();
-    const auto reason = std::string("reason=") + std::to_string(static_cast<std::uint32_t>(ShaderRecompiler::BdaAbi::FaultReason::InvalidDescriptor));
-    Require(text.find("BDA access failed") != std::string::npos && text.find(reason) != std::string::npos, "an LDS-target load through a runtime type-2 V# did not fault as an invalid descriptor");
+    for (const std::uint32_t type : {2u, 3u}) {
+        auto input = BufferDescriptor(Input.data(), InputBytes);
+        input[3] = (type << 30u) | (0x16u << 12u) | 0x02acu;
+        std::copy(input.begin(), input.end(), userData.begin());
+        const auto result = ShaderRecompiler::Recompile(request);
+        StderrCapture log;
+        device.Dispatch(result, 1, 1, 1);
+        device.WaitIdle();
+        const auto text = log.Finish();
+        const auto reason = std::string("reason=") + std::to_string(static_cast<std::uint32_t>(ShaderRecompiler::BdaAbi::FaultReason::InvalidDescriptor));
+        Require(text.find("BDA access failed") != std::string::npos && text.find(reason) != std::string::npos, "an LDS-target load through a runtime type-" + std::to_string(type) + " V# did not fault as an invalid descriptor");
+    }
+}
+
+void RuntimeStoreAfterDiscardedLoadFaults(AgcDriver::VulkanDevice& device) {
+    auto code = Code;
+    code[5] = 0x80000201u;
+    std::array<std::uint32_t, 8> userData{};
+    auto request = Request(userData, device.ComputeTarget(Lanes), {});
+    request.target.runtimeBufferDescriptors = true;
+    request.useCache = false;
+    request.shader.code = code;
+    request.shader.codeAddress = reinterpret_cast<std::uintptr_t>(code.data());
+    for (const std::uint32_t type : {2u, 3u}) {
+        auto input = BufferDescriptor(Input.data(), InputBytes);
+        input[3] = (type << 30u) | (0x16u << 12u) | 0x02acu;
+        std::copy(input.begin(), input.end(), userData.begin());
+        const auto result = ShaderRecompiler::Recompile(request);
+        StderrCapture log;
+        device.Dispatch(result, 1, 1, 1);
+        device.WaitIdle();
+        const auto text = log.Finish();
+        const auto reason = std::string("reason=") + std::to_string(static_cast<std::uint32_t>(ShaderRecompiler::BdaAbi::FaultReason::InvalidDescriptor));
+        Require(text.find("BDA access failed") != std::string::npos && text.find(reason) != std::string::npos, "a store through a runtime type-" + std::to_string(type) + " V# did not fault as an invalid descriptor after a load through the same V#");
+    }
 }
 
 void RuntimeDiscardedLoads(AgcDriver::VulkanDevice& device) {
@@ -444,7 +486,7 @@ void RuntimeDiscardedLoads(AgcDriver::VulkanDevice& device) {
     auto request = Request(userData, device.ComputeTarget(Lanes), {});
     request.target.runtimeBufferDescriptors = true;
     request.useCache = false;
-    for (const std::uint32_t type : {0u, 2u}) {
+    for (const std::uint32_t type : {0u, 2u, 3u}) {
         request.shader.code = Code;
         request.shader.codeAddress = reinterpret_cast<std::uintptr_t>(Code.data());
         auto input = BufferDescriptor(block, InputBytes);
@@ -462,15 +504,18 @@ void RuntimeDiscardedLoads(AgcDriver::VulkanDevice& device) {
     }
     request.shader.code = formattedCode;
     request.shader.codeAddress = reinterpret_cast<std::uintptr_t>(formattedCode.data());
-    auto input = BufferDescriptor(block, InputBytes);
-    input[3] = (2u << 30u) | 0x02u;
-    std::copy(input.begin(), input.end(), userData.begin());
-    std::fill(outputPtr, outputPtr + Lanes, Fill);
-    const auto result = ShaderRecompiler::Recompile(request);
-    device.Dispatch(result, 1, 1, 1);
-    device.WaitIdle();
-    for (std::uint32_t lane = 0; lane < Lanes; ++lane) {
-        Require(outputPtr[lane] == 0x12345678u, "runtime formatted load through a type-2 V# returned " + Hex(outputPtr[lane]) + " at lane " + std::to_string(lane) + ", expected the destination value 0x12345678");
+    for (const std::uint32_t word3 : {(2u << 30u) | 0x02u, (3u << 30u) | 0x02u, 0xc1016002u, 0xd1016002u, 0xe1016002u, 0xf1016002u}) {
+        auto input = BufferDescriptor(block, InputBytes);
+        if ((word3 >> 30u) == 3u) input[1] |= 0x80000000u | (16u << 16u);
+        input[3] = word3;
+        std::copy(input.begin(), input.end(), userData.begin());
+        std::fill(outputPtr, outputPtr + Lanes, Fill);
+        const auto result = ShaderRecompiler::Recompile(request);
+        device.Dispatch(result, 1, 1, 1);
+        device.WaitIdle();
+        for (std::uint32_t lane = 0; lane < Lanes; ++lane) {
+            Require(outputPtr[lane] == 0x12345678u, "runtime formatted load through V# word 3 " + Hex(word3) + " returned " + Hex(outputPtr[lane]) + " at lane " + std::to_string(lane) + ", expected the destination value 0x12345678");
+        }
     }
     GuestAllocations::Mutation().Remove(block);
     ::operator delete(block, std::align_val_t{BlockBytes});
@@ -494,20 +539,67 @@ void DisabledMultiwordLoads(AgcDriver::VulkanDevice& device) {
         request.useCache = false;
         request.shader.code = code;
         request.shader.codeAddress = reinterpret_cast<std::uintptr_t>(code.data());
-        for (const auto word3 : {0x31016facu, 0x31000facu, 0x91016facu, 0x91000facu, 0xa1016facu}) {
-            auto source = BufferDescriptor(input.data(), sizeof(input));
+        for (const auto word3 : {0x31016facu, 0x31000facu, 0x91016facu, 0x91000facu, 0xa1016facu, 0xc1016facu, 0xd1000facu, 0xd1016facu, 0xe1016facu, 0xf1016facu}) {
+            for (const bool swizzled : {false, true}) {
+                if (swizzled && word3 >> 30u != 3u) continue;
+                auto source = BufferDescriptor(input.data(), sizeof(input));
+                if (swizzled) source[1] |= 0x80000000u | (16u << 16u);
+                source[3] = word3;
+                std::copy(source.begin(), source.end(), userData.begin());
+                output.fill(Fill);
+                const auto result = ShaderRecompiler::Recompile(request);
+                device.Dispatch(result, 1u, 1u, 1u);
+                device.WaitIdle();
+                for (std::uint32_t lane = 0u; lane < Lanes; ++lane) {
+                    for (std::uint32_t component = 0u; component < 4u; ++component) {
+                        const auto offset = lane * 4u + component;
+                        const auto expected = component >= width || word3 >> 30u != 0u ? previous[component] : word3 == 0x31000facu ? 0u : input[offset];
+                        Require(output[offset] == expected, "load of " + std::to_string(width) + " dwords through V# word 3 " + Hex(word3) + (swizzled ? " swizzled" : "") + " lane " + std::to_string(lane) + " component " + std::to_string(component) + " returned " + Hex(output[offset]) + ", expected " + Hex(expected));
+                    }
+                }
+            }
+        }
+    }
+}
+
+void DisabledSubdwordLoads(AgcDriver::VulkanDevice& device) {
+    constexpr std::uint32_t Previous = 0xa1b2c3d4u;
+    constexpr std::array<std::uint32_t, 4> loads{0xe0201000u, 0xe0241000u, 0xe0281000u, 0xe02c1000u};
+    for (std::size_t index = 0; index < loads.size(); ++index) {
+        alignas(256) const std::array<std::uint32_t, 9> code{
+            0x34020082u, 0x7e0802ffu, Previous, loads[index], 0x80000401u, 0xbf8c3f70u, 0xe0701000u, 0x80010401u, 0xbf810000u,
+        };
+        std::array<std::uint32_t, 8> userData{};
+        const auto destination = BufferDescriptor(Output.data(), sizeof(Output));
+        std::copy(destination.begin(), destination.end(), userData.begin() + 4u);
+        auto request = Request(userData, device.ComputeTarget(Lanes), {});
+        request.useCache = false;
+        request.shader.code = code;
+        request.shader.codeAddress = reinterpret_cast<std::uintptr_t>(code.data());
+        for (const auto word3 : {0x31016facu, 0x91016facu, 0xc1016facu, 0xd1016facu, 0xe1016facu, 0xf1016facu}) {
+            auto source = BufferDescriptor(Input.data(), InputBytes);
             source[3] = word3;
             std::copy(source.begin(), source.end(), userData.begin());
-            output.fill(Fill);
+            Output.fill(Fill);
             const auto result = ShaderRecompiler::Recompile(request);
             device.Dispatch(result, 1u, 1u, 1u);
             device.WaitIdle();
             for (std::uint32_t lane = 0u; lane < Lanes; ++lane) {
-                for (std::uint32_t component = 0u; component < 4u; ++component) {
-                    const auto offset = lane * 4u + component;
-                    const auto expected = component >= width || word3 >> 30u != 0u ? previous[component] : word3 == 0x31000facu ? 0u : input[offset];
-                    Require(output[offset] == expected, "load of " + std::to_string(width) + " dwords through V# word 3 " + Hex(word3) + " lane " + std::to_string(lane) + " component " + std::to_string(component) + " returned " + Hex(output[offset]) + ", expected " + Hex(expected));
+                std::uint32_t expected = Previous;
+                if (word3 >> 30u == 0u) {
+                    if (index == 0u) expected = Input[lane * 4u];
+                    else if (index == 1u) expected = static_cast<std::uint32_t>(static_cast<std::int32_t>(static_cast<std::int8_t>(Input[lane * 4u])));
+                    else if (index == 2u) {
+                        std::uint16_t value = 0;
+                        std::memcpy(&value, Input.data() + lane * 4u, sizeof(value));
+                        expected = value;
+                    } else {
+                        std::int16_t value = 0;
+                        std::memcpy(&value, Input.data() + lane * 4u, sizeof(value));
+                        expected = static_cast<std::uint32_t>(static_cast<std::int32_t>(value));
+                    }
                 }
+                Require(Output[lane] == expected, "subdword load " + std::to_string(index) + " through V# word 3 " + Hex(word3) + " lane " + std::to_string(lane) + " returned " + Hex(Output[lane]) + ", expected " + Hex(expected));
             }
         }
     }
@@ -526,7 +618,7 @@ void CachedKeptDestinationOrder(AgcDriver::VulkanDevice& device) {
     request.useCache = true;
     request.shader.code = code;
     request.shader.codeAddress = reinterpret_cast<std::uintptr_t>(code.data());
-    for (const auto& order : {std::array{0u, 0x91016facu, 0u, 0xa1016facu}, std::array{0x91016facu, 0u, 0xa1016facu, 0u}}) {
+    for (const auto& order : {std::array{0u, 0x91016facu, 0u, 0xa1016facu, 0u, 0xc1016facu, 0u, 0xf1016facu}, std::array{0xf1016facu, 0u, 0xc1016facu, 0u, 0x91016facu, 0u, 0xa1016facu, 0u}}) {
         for (const auto word3 : order) {
             auto source = BufferDescriptor(input.data(), sizeof(input));
             if (word3 == 0u) source.fill(0u);
@@ -642,7 +734,7 @@ void DisabledDescriptors(AgcDriver::VulkanDevice& device) {
     Require(Output == input, "raw load through a TYPE 0 V# after a register move did not read the buffer");
     dispatch(keptFormattedLoad, strided(Input.data(), 0x31014facu));
     Require(Output == input, "formatted load through a TYPE 0 V# after a register move did not read the buffer");
-    for (const auto word3 : {0x91000facu, 0x91016facu}) {
+    for (const auto word3 : {0x91000facu, 0x91016facu, 0xc1016facu, 0xd1000facu, 0xd1016facu, 0xe1016facu, 0xf1016facu}) {
         dispatch(keptRawLoad, raw(Input.data(), InputBytes, word3));
         Require(Output == laneOffsets, "raw load through V# word 3 " + Hex(word3) + " did not keep its destination");
         dispatch(keptFormattedLoad, strided(Input.data(), word3));
@@ -675,19 +767,25 @@ void DisabledDescriptors(AgcDriver::VulkanDevice& device) {
         descriptor[3] = 0xf107ffacu;
         return descriptor;
     };
-    dispatch(Code, indexed(Input.data(), InputBytes));
-    Require(Output == input, "indexed load through a TYPE 3 V# with a nonzero stride did not read the buffer");
+    dispatch(keptRawLoad, indexed(Input.data(), InputBytes));
+    Require(Output == laneOffsets, "load through a TYPE 3 V# with a nonzero stride did not keep its destination");
+    auto unmappedType3 = indexed(reinterpret_cast<const void*>(std::uintptr_t{0x10000000000u}), InputBytes);
+    unmappedType3[1] |= 0x80000000u;
+    for (const auto word3 : {0xc1016facu, 0xd1016facu, 0xe1016facu, 0xf1016facu}) {
+        unmappedType3[3] = word3;
+        dispatch(keptRawLoad, unmappedType3);
+        Require(Output == laneOffsets, "load through an unmapped swizzled TYPE 3 V# word 3 " + Hex(word3) + " did not keep its destination");
+    }
     auto stridedControl = indexed(Input.data(), InputBytes);
     stridedControl[3] = 0x31016facu;
     dispatch(Code, stridedControl);
     Require(Output == input, "type 0 load through a V# with a nonzero stride did not read the buffer");
-    std::array<std::uint32_t, Lanes> wordLanes{};
-    for (std::uint32_t lane = 0; lane < Lanes; lane += 4u) std::memcpy(&wordLanes[lane], Input.data() + lane, sizeof(std::uint32_t));
     constexpr std::array<std::uint32_t, 6> tidLoad{0x34040082u, 0xe0000000u, 0x80000100u, 0xe0701000u, 0x80010102u, 0xbf810000u};
+    alignas(256) static constexpr std::array<std::uint32_t, 8> keptTidLoad{0x34040082u, 0x7e020302u, 0xe0000000u, 0x80000100u, 0xbf8c3f70u, 0xe0701000u, 0x80010102u, 0xbf810000u};
     auto indexedTid = indexed(Input.data(), InputBytes);
     indexedTid[3] = 0xf1814004u;
-    dispatch(tidLoad, indexedTid);
-    Require(Output == wordLanes, "indexed load through a TYPE 3 V# with a per-lane index did not select index plus offset");
+    dispatch(keptTidLoad, indexedTid);
+    Require(Output == laneOffsets, "load through a TYPE 3 V# with a per-lane index did not keep its destination");
     auto stridedTid = indexedTid;
     stridedTid[3] = 0x11814004u;
     dispatch(tidLoad, stridedTid);
@@ -713,9 +811,11 @@ int main(int argc, char** argv) {
         ScalarReads(*device);
         DiscardedFormattedLoad(*device);
         LdsRuntimeType2Faults(*device);
+        RuntimeStoreAfterDiscardedLoadFaults(*device);
         RuntimeDiscardedLoads(*device);
         DisabledDescriptors(*device);
         DisabledMultiwordLoads(*device);
+        DisabledSubdwordLoads(*device);
         CachedKeptDestinationOrder(*device);
         std::puts("buffer descriptor runtime tests passed");
         return 0;

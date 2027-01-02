@@ -542,7 +542,7 @@ int main(int argc, char** argv) {
         for (std::size_t index = 0; index < Callees().size(); ++index) {
             const auto offset = CalleeOffset + index * 0x100u;
             auto code = Callees()[index].code;
-            if (typedLoads && index < 2u) code.insert(code.begin(), {0xbe8303ffu, index == 0u ? 0x91016facu : 0xa1016facu, 0xe0301000u, 0x80000102u, 0xbf8c3f70u, 0xbe8303ffu, 0x31016facu});
+            if (typedLoads) code.insert(code.begin(), {0xbe8303ffu, index == 0u ? 0x91016facu : index == 1u ? 0xa1016facu : 0xf1016facu, 0xe0301000u, 0x80000102u, 0xbf8c3f70u, 0xbe8303ffu, 0x31016facu});
             std::memcpy(block + offset, code.data(), code.size() * sizeof(std::uint32_t));
             targets[index] = Address(block + offset);
         }
