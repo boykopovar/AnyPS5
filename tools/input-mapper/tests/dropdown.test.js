@@ -101,6 +101,36 @@ test('Tab returns to the option focused without selecting it', () => {
     assert.equal(control.select.value, 'J');
 });
 
+test('holding Enter neither chooses a picker option nor reopens the picker after selection', () => {
+    const control = createDropdown({label: 'Screenshot key', choices: ['Q', 'V'], value: 'Q', text: {}});
+    const search = document.getElementById('picker-search');
+    const enter = repeat => {
+        const event = Object.assign(new Event('keydown', {cancelable: true}), {key: 'Enter', repeat});
+        if (document.activeElement === search) {
+            Object.defineProperty(event, 'target', {value: search});
+            dialog.dispatchEvent(event);
+        } else if (control.trigger.dispatchEvent(event)) {
+            control.trigger.dispatchEvent(new Event('click'));
+        }
+    };
+
+    control.trigger.focus();
+    enter(false);
+    assert.equal(document.activeElement, search);
+    search.value = 'V';
+    search.dispatchEvent(new Event('input'));
+    enter(true);
+    assert.equal(dialog.open, true);
+    assert.equal(control.select.value, 'Q');
+
+    enter(false);
+    assert.equal(control.select.value, 'V');
+    dialog.dispatchEvent(new Event('close'));
+    assert.equal(document.activeElement, control.trigger);
+    enter(true);
+    assert.equal(dialog.open, false);
+});
+
 test('the picker lets an IME handle keys during composition', () => {
     const japanese = '日本語';
     const control = createDropdown({label: 'Language', choices: [japanese, 'English'], value: 'English', text: {}});
