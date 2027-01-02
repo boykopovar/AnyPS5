@@ -385,30 +385,53 @@ int main() {
     SceFiosFH corruptArchive = 0;
     REQUIRE(sceFiosArchiveMountWithOrderSync(nullptr, &corruptArchive, corrupt.c_str(), "/bad", corruptBuf.data(), corruptBuf.size(), nullptr, 0) == SCE_FIOS_ERROR_BAD_ARCHIVE);
 
-    std::vector<std::uint8_t> lzmaBytes = BuildPsarc({{"alpha.txt", {'o', 'k'}, false}}, 65536, 0);
-    lzmaBytes[8] = 'l';
-    lzmaBytes[9] = 'z';
-    lzmaBytes[10] = 'm';
-    lzmaBytes[11] = 'a';
-    const std::filesystem::path lzmaPath = tempRoot / "lzma.psarc";
-    WriteFile(lzmaPath, lzmaBytes);
+    const std::vector<std::uint8_t> compressedBlock{
+        0x5d, 0x00, 0x00, 0x80, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0x00, 0x20, 0xef, 0xfb, 0xbf, 0xfe, 0xa3, 0xb1, 0x5e, 0xe5, 0xf8,
+        0x3f, 0xb2, 0xaa, 0x26, 0x55, 0xf8, 0x68, 0x70, 0x41, 0x70, 0x15, 0x0e,
+        0xe4, 0x09, 0x30, 0xff, 0xff, 0xb5, 0x2c, 0x00, 0x00
+    };
+    std::vector<std::uint8_t> payload(4096, 'A');
+    payload.insert(payload.end(), {'o', 'k'});
+    auto lzmaBytes = BuildPsarc({{"alpha.txt", payload, false}}, 4096, 0);
+    std::memcpy(lzmaBytes.data() + 8, "lzma", 4);
+    constexpr std::size_t dataBlockSize = 32 + 2 * 30 + 2;
+    lzmaBytes[dataBlockSize] = 0;
+    lzmaBytes[dataBlockSize + 1] = static_cast<std::uint8_t>(compressedBlock.size());
+    lzmaBytes.resize(lzmaBytes.size() - payload.size());
+    const auto blockOffset = lzmaBytes.size();
+    lzmaBytes.insert(lzmaBytes.end(), compressedBlock.begin(), compressedBlock.end());
+    lzmaBytes.insert(lzmaBytes.end(), {'o', 'k'});
+    const auto lzmaPath = tempRoot / "lzma.psarc";
     const std::string lzma = lzmaPath.generic_string();
-    std::string lzmaFailure;
-    try {
-        (void)sceFiosArchiveGetMountBufferSizeSync(nullptr, lzma.c_str(), nullptr);
-    } catch (const std::exception& error) {
-        lzmaFailure = error.what();
-    }
-    REQUIRE(!lzmaFailure.empty());
-    bool lzmaMountThrew = false;
     SceFiosFH lzmaArchive = 0;
     std::vector<std::uint8_t> lzmaBuf(256);
-    try {
-        (void)sceFiosArchiveMountWithOrderSync(nullptr, &lzmaArchive, lzma.c_str(), "/lzma", lzmaBuf.data(), lzmaBuf.size(), nullptr, 0);
-    } catch (const std::exception&) {
-        lzmaMountThrew = true;
+    const auto mountLzma = [&] {
+        WriteFile(lzmaPath, lzmaBytes);
+        REQUIRE(sceFiosArchiveGetMountBufferSizeSync(nullptr, lzma.c_str(), nullptr) == 98);
+        REQUIRE(sceFiosArchiveMountSync(nullptr, &lzmaArchive, lzma.c_str(), "/lzma", lzmaBuf.data(), lzmaBuf.size(), nullptr) == SCE_FIOS_OK);
+    };
+    mountLzma();
+    std::vector<std::uint8_t> result(payload.size());
+    REQUIRE(sceFiosFileReadSync(nullptr, "/lzma/alpha.txt", result.data(), result.size(), 0) == static_cast<SceFiosSize>(payload.size()));
+    REQUIRE(result == payload);
+    std::array<char, 4> boundary{};
+    REQUIRE(sceFiosFileReadSync(nullptr, "/lzma/alpha.txt", boundary.data(), boundary.size(), 4094) == 4);
+    REQUIRE(std::memcmp(boundary.data(), "AAok", 4) == 0);
+    REQUIRE(sceFiosArchiveUnmountSync(nullptr, lzmaArchive) == SCE_FIOS_OK);
+    std::fill_n(lzmaBytes.begin() + blockOffset + 5, 8, 0);
+    lzmaBytes[blockOffset + 6] = 16;
+    mountLzma();
+    REQUIRE(sceFiosFileReadSync(nullptr, "/lzma/alpha.txt", boundary.data(), 4, 0) == 4);
+    REQUIRE(std::memcmp(boundary.data(), "AAAA", 4) == 0);
+    REQUIRE(sceFiosArchiveUnmountSync(nullptr, lzmaArchive) == SCE_FIOS_OK);
+    for (const auto index : {blockOffset + 5, blockOffset + 13}) {
+        lzmaBytes[index] ^= 1;
+        mountLzma();
+        REQUIRE(sceFiosFileReadSync(nullptr, "/lzma/alpha.txt", boundary.data(), 4, 0) == SCE_FIOS_ERROR_DECOMPRESSION);
+        REQUIRE(sceFiosArchiveUnmountSync(nullptr, lzmaArchive) == SCE_FIOS_OK);
+        lzmaBytes[index] ^= 1;
     }
-    REQUIRE(lzmaMountThrew);
 
     std::vector<std::uint8_t> unknownBytes = lzmaBytes;
     unknownBytes[8] = 'b';
@@ -421,13 +444,7 @@ int main() {
     REQUIRE(sceFiosArchiveGetMountBufferSizeSync(nullptr, unknown.c_str(), nullptr) == SCE_FIOS_ERROR_BAD_ARCHIVE);
     REQUIRE(sceFiosArchiveMountWithOrderSync(nullptr, &lzmaArchive, unknown.c_str(), "/unknown", lzmaBuf.data(), lzmaBuf.size(), nullptr, 0) == SCE_FIOS_ERROR_BAD_ARCHIVE);
 
-    bool retainedFailure = false;
-    try {
-        sceFiosTerminate();
-    } catch (const std::exception& error) {
-        retainedFailure = lzmaFailure == error.what();
-    }
-    REQUIRE(retainedFailure);
+    sceFiosTerminate();
     std::filesystem::remove_all(tempRoot);
     return 0;
 }

@@ -1,5 +1,7 @@
 add_library(libSceFios2 SHARED EXCLUDE_FROM_ALL Export.cpp src/Runtime.cpp src/Archive.cpp src/Control.cpp src/PathQueries.cpp src/PathOperations.cpp src/FileHandles.cpp src/DirectoryHandles.cpp src/Time.cpp src/Diagnostics.cpp)
 target_include_directories(libSceFios2 PRIVATE ${LIBS_INCLUDE_DIR})
+target_sources(libSceFios2 PRIVATE ${CMAKE_SOURCE_DIR}/3rdparty/7zip/C/LzmaDec.c)
+target_include_directories(libSceFios2 PRIVATE ${CMAKE_SOURCE_DIR}/3rdparty/7zip/C)
 target_link_libraries(libSceFios2 PRIVATE zlibstatic)
 configure_windows_unwind(libSceFios2)
 

@@ -122,3 +122,6 @@
 [submodule "3rdparty/OpenXR-SDK"]
 	path = 3rdparty/OpenXR-SDK
 	url = https://github.com/KhronosGroup/OpenXR-SDK.git
+[submodule "3rdparty/7zip"]
+	path = 3rdparty/7zip
+	url = https://github.com/ip7z/7zip.git
