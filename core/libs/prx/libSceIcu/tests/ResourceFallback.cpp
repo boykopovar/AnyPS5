@@ -237,6 +237,71 @@ void CheckGetByKey() {
         "a missing resource touched fillIn");
 }
 
+void CheckDirectKeys() {
+    auto* const german = Open("de");
+    std::int32_t status = UsingFallback;
+    auto* const numbers = ures_getByKey_nid_postfix(german, "NumberElements", nullptr, &status);
+    Require(numbers && numbers != german && status == UsingFallback && numbers->fIndex == -1 &&
+        ures_getType_nid_postfix(numbers) == URES_TABLE && ures_hasNext_nid_postfix(numbers), "allocated table child");
+    const char* locale = ures_getLocaleByType_nid_postfix(numbers, 0, &status);
+    Require(locale && std::strcmp(locale, "de") == 0 && status == UsingFallback, "the child lost its actual locale");
+    StackBundle stack;
+    auto* const slot = stack.Get();
+    Require(ures_getByKey_nid_postfix(numbers, "latn", slot, &status) == slot && status == UsingFallback, "table fillIn");
+    StackBundle symbols;
+    Require(ures_getByKey_nid_postfix(slot, "symbols", symbols.Get(), &status) == symbols.Get() && status == UsingFallback,
+        "nested table lookup");
+    char key[] = "decimal";
+    Require(ures_getByKey_nid_postfix(symbols.Get(), key, slot, &status) == slot && status == UsingFallback &&
+        Text(slot) == u",", "reused fillIn");
+    key[0] = 'x';
+    const char* actualKey = ures_getKey_nid_postfix(slot);
+    Require(actualKey && std::strcmp(actualKey, "decimal") == 0, "the resource retained the caller's key");
+    std::int32_t length = Untouched;
+    errno = 77;
+    const auto* text = ures_getStringByKey_nid_postfix(symbols.Get(), "decimal", &length, &status);
+    Require(errno == 77 && text && length == 1 && text[0] == u',' && status == UsingFallback, "string lookup with a warning");
+    Require(ures_getStringByKey_nid_postfix(symbols.Get(), "decimal", nullptr, &status) == text && status == UsingFallback,
+        "string lookup without a length");
+
+    length = Untouched;
+    Require(!ures_getStringByKey_nid_postfix(german, "NumberElements", &length, &status) &&
+        status == TypeMismatch && length == Untouched, "a table was returned as text");
+    status = 0;
+    Require(ures_getByKey_nid_postfix(german, "NumberElements/latn", slot, &status) == slot &&
+        status == MissingResource && Text(slot) == u",", "direct lookup treated a key as a path or changed fillIn");
+    status = 0;
+    Require(!ures_getStringByKey_nid_postfix(symbols.Get(), "missing", &length, &status) &&
+        status == MissingResource && length == Untouched, "a missing key wrote the length");
+    status = 0;
+    Require(ures_getByKey_nid_postfix(slot, Unmapped<char>(), slot, &status) == slot && status == TypeMismatch,
+        "a string resource read a table key");
+    status = 0;
+    Require(!ures_getStringByKey_nid_postfix(slot, Unmapped<char>(), &length, &status) &&
+        status == TypeMismatch && length == Untouched, "string lookup read a key on a non-table");
+    status = 0;
+    Require(ures_getByKey_nid_postfix(german, nullptr, slot, &status) == slot && status == IllegalArgument &&
+        Text(slot) == u",", "a null key changed the child or had the wrong status");
+    status = 0;
+    Require(!ures_getStringByKey_nid_postfix(german, nullptr, &length, &status) &&
+        status == IllegalArgument && length == Untouched, "a null string key wrote the length or had the wrong status");
+    status = 0;
+    Require(!ures_getStringByKey_nid_postfix(nullptr, Unmapped<char>(), &length, &status) && status == IllegalArgument,
+        "a null bundle read a key");
+    Require(ures_getByKey_nid_postfix(Unmapped<UResourceBundle>(), nullptr, slot, &status) == slot && status == IllegalArgument &&
+        !ures_getStringByKey_nid_postfix(Unmapped<UResourceBundle>(), nullptr, &length, &status) && length == Untouched,
+        "direct lookup ran after failure");
+    Require(ures_getByKey_nid_postfix(german, Unmapped<char>(), slot, nullptr) == slot &&
+        !ures_getStringByKey_nid_postfix(german, Unmapped<char>(), &length, nullptr), "direct lookup ran without a status");
+    status = 0;
+    RequireFault([&] { ures_getByKey_nid_postfix(german, Unmapped<char>(), slot, &status); }, "unreadable direct key");
+    RequireFault([&] { ures_getByKey_nid_postfix(german, "NumberElements", Unmapped<UResourceBundle>(), &status); },
+        "unwritable direct fillIn");
+    RequireFault([&] { ures_getStringByKey_nid_postfix(symbols.Get(), "decimal", Unmapped<std::int32_t>(), &status); },
+        "unwritable direct length");
+    Require(status == 0, "a faulting direct lookup changed the status");
+}
+
 void CheckReusedSource() {
     std::int32_t status = 0;
     constexpr const char* Container = "NumberElements/latn/patternsLong/decimalFormat";
@@ -907,6 +972,7 @@ int main(int argc, char** argv) {
         RegisterData(argv[1], argv[2]);
         CheckOpenDirect();
         CheckGetByKey();
+        CheckDirectKeys();
         CheckReusedSource();
         CheckIteration();
         CheckVersion();

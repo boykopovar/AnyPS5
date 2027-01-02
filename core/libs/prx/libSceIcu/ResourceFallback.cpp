@@ -199,6 +199,19 @@ UResourceBundle* Fill(UResourceBundle* fillIn, const char* caller, TLookup looku
     return fillIn;
 }
 
+bool CheckTableKey(const UResourceBundle* bundle, const char* key, Status& status, const char* caller) {
+    if (!bundle || !key) {
+        status.Fail(U_ILLEGAL_ARGUMENT_ERROR);
+        return false;
+    }
+    const auto state = Read<UResourceBundle>(bundle, caller);
+    if (URES_IS_TABLE(RES_GET_TYPE(state.fRes))) {
+        if (!state.fData) GuestFault_nid_no_patch(caller);
+        RequireString(key, caller);
+    }
+    return true;
+}
+
 UResourceBundle* LookUp(const UResourceBundle* bundle, const char* key, UResourceBundle* fillIn, UErrorCode& status,
     const char* caller) {
     if (bundle) {
@@ -585,6 +598,34 @@ const char16_t* APS5_VABI ures_getNextString_nid_postfix(UResourceBundle* bundle
     const char* foundKey = nullptr;
     const char16_t* const text = ures_getNextString(bundle, &foundLength, &foundKey, &status.Host());
     if (key && foundKey) Write(key, foundKey, __func__);
+    if (length && foundLength != Unwritten) Write(length, foundLength, __func__);
+    status.Store();
+    return text;
+}
+
+UResourceBundle* APS5_VABI ures_getByKey_nid_postfix(const UResourceBundle* bundle, const char* key,
+    UResourceBundle* fillIn, std::int32_t* guestStatus) {
+    const PreservedErrno preserved;
+    if (!guestStatus) return fillIn;
+    Status status(guestStatus, __func__);
+    if (status.Failed()) return fillIn;
+    if (!CheckTableKey(bundle, key, status, __func__)) return fillIn;
+    UResourceBundle* const result = Fill(fillIn, __func__, [&](UResourceBundle* target) {
+        return ures_getByKey(bundle, key, target, &status.Host());
+    });
+    status.Store();
+    return result;
+}
+
+const char16_t* APS5_VABI ures_getStringByKey_nid_postfix(const UResourceBundle* bundle, const char* key,
+    std::int32_t* length, std::int32_t* guestStatus) {
+    const PreservedErrno preserved;
+    if (!guestStatus) return nullptr;
+    Status status(guestStatus, __func__);
+    if (status.Failed()) return nullptr;
+    if (!CheckTableKey(bundle, key, status, __func__)) return nullptr;
+    std::int32_t foundLength = Unwritten;
+    const char16_t* const text = ures_getStringByKey(bundle, key, &foundLength, &status.Host());
     if (length && foundLength != Unwritten) Write(length, foundLength, __func__);
     status.Store();
     return text;
