@@ -367,6 +367,9 @@ void TestAllStageRoundtrip(const std::filesystem::path& dir) {
     meshReq.graphics->meshLayerLocation = 5u;
     Require(writer.Record(meshReq), "mesh layer location variant was not recorded");
     psReq.context.pixel->targetMerges[0].blendConstants = {1u, 2u, 3u, 4u};
+    Require(!writer.Record(psReq), "merge blend constants without a constant factor were recorded");
+    psReq.context.pixel->targetMerges[0].packing = ColorExportPacking::Float11_11_10;
+    psReq.context.pixel->targetMerges[0].blendControl = 0x40000d01u;
     Require(writer.Record(psReq), "merge blend constants variant was not recorded");
 
     Require(IsShaderRequestJournalFile(path), "journal magic not detected");
@@ -741,6 +744,14 @@ void TestCorruptAndOutOfRangeRejection(const std::filesystem::path& dir) {
     const auto badReqPayload = makeStageRequestPayload(goodCodeId, 99u);
     const auto controlReqPayload = makeStageRequestPayload(goodCodeId, static_cast<std::uint8_t>(ShaderRecompiler::ShaderStage::Compute));
 
+    std::vector<std::byte> longCanonical(controlReqPayload.begin() + 16, controlReqPayload.end());
+    longCanonical.resize(longCanonical.size() + 16u, std::byte{1});
+    const auto longId = ShaderRecompiler::HashBytes<2>(longCanonical, {0x5eed0001ull, 0x5eed0002ull});
+    std::vector<std::byte> longPayload;
+    AppendValue(longPayload, longId[0]);
+    AppendValue(longPayload, longId[1]);
+    longPayload.insert(longPayload.end(), longCanonical.begin(), longCanonical.end());
+
     std::vector<std::byte> badInterpCanonical;
     AppendValue(badInterpCanonical, goodCodeId[0]);
     AppendValue(badInterpCanonical, goodCodeId[1]);
@@ -765,12 +776,13 @@ void TestCorruptAndOutOfRangeRejection(const std::filesystem::path& dir) {
     WriteRawJournal(badEnumsPath, FileHeaderRaw{ShaderRequestJournalMagic, ShaderRequestJournalFormat, 0u, 0u, {0u, 0u}}, {
         {1u, goodCodePayload},
         {1u, badCodePayload},
+        {2u, longPayload},
         {2u, controlReqPayload},
         {2u, badReqPayload},
         {2u, badInterpPayload},
     });
     Require(LoadShaderRequestJournal(badEnumsPath, loaded, &stats), "framed corrupt records should still parse header");
-    Require(loaded.size() == 1u && stats.codeRecords == 1u && stats.requestRecords == 1u && stats.droppedRecords == 3u, "control request was not accepted or out-of-range encoding, stage, and interpolator records were not dropped");
+    Require(loaded.size() == 1u && stats.codeRecords == 1u && stats.requestRecords == 1u && stats.droppedRecords == 4u, "control request was not accepted or trailing-byte, encoding, stage, and interpolator records were not dropped");
     Require(loaded[0].codeId == goodCodeId && loaded[0].stage == ShaderRecompiler::ShaderStage::Compute && loaded[0].codeAddress == 0x1000ull, "control stage request payload mismatch");
 }
 

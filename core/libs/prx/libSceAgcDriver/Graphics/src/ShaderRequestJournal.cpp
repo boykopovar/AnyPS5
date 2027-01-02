@@ -142,12 +142,11 @@ constexpr std::uint32_t FlagSpecializedImageSelectors = 1u << 9u;
 constexpr std::uint32_t FlagHasLiftedOffsets = 1u << 10u;
 constexpr std::uint32_t FlagInstanceStepRate = 1u << 11u;
 constexpr std::uint32_t FlagMeshLayerLocation = 1u << 12u;
-constexpr std::uint32_t FlagPackedBlendConstants = 1u << 14u;
 constexpr std::uint32_t AllRequestFlags =
     FlagHasCompute | FlagHasPixel | FlagHasVertex | FlagHasFloatMode |
     FlagHasGraphics | FlagConvertedSamples | FlagLayerRowSamples | FlagEmulateBarycentrics |
     FlagMeshVerticesPerPrimitive | FlagSpecializedImageSelectors | FlagHasLiftedOffsets |
-    FlagInstanceStepRate | FlagMeshLayerLocation | FlagPackedBlendConstants;
+    FlagInstanceStepRate | FlagMeshLayerLocation;
 
 constexpr std::array<std::uint64_t, 2> IdSeeds{0x5eed0001ull, 0x5eed0002ull};
 
@@ -448,6 +447,11 @@ bool validPixelPositionLocation(std::uint8_t value) {
 
 bool validWaveSize(std::uint32_t value) {
     return value == 32u || value == 64u;
+}
+
+bool storesBlendConstants(const ShaderRecompiler::TargetMerge& merge) {
+    const auto constant = [](std::uint32_t factor) { return factor == 13u || factor == 14u || factor == 19u || factor == 20u; };
+    return merge.packing == ShaderRecompiler::ColorExportPacking::Float11_11_10 && (constant(merge.blendControl & 0x1fu) || constant((merge.blendControl >> 8u) & 0x1fu));
 }
 
 void encodeCompute(Writer& writer, const ShaderRecompiler::ShaderComputeStageInfo& compute) {
@@ -852,6 +856,7 @@ bool prepareRequestRecord(const ShaderRecompiler::RecompileRequest& request, Pre
         }
         for (const auto& merge : request.context.pixel->targetMerges) {
             if (!validColorExportPacking(static_cast<std::uint8_t>(merge.packing))) return false;
+            if (!storesBlendConstants(merge) && merge.blendConstants != decltype(merge.blendConstants){}) return false;
         }
     }
     if (request.context.vertex && request.context.vertex->resourcesNum > ShaderRecompiler::ShaderVertexStageInfo::MaxResources) return false;
@@ -892,7 +897,6 @@ bool prepareRequestRecord(const ShaderRecompiler::RecompileRequest& request, Pre
         if (request.graphics->specializedImageSelectors) flags |= FlagSpecializedImageSelectors;
         if (request.graphics->meshLayerLocation != ShaderRecompiler::BarycentricEmulationLayout::NoLocation) flags |= FlagMeshLayerLocation;
     }
-    if (request.context.pixel && std::ranges::any_of(request.context.pixel->targetMerges, [](const auto& merge) { return merge.blendConstants != decltype(merge.blendConstants){}; })) flags |= FlagPackedBlendConstants;
     if (request.context.convertedSamples) flags |= FlagConvertedSamples;
     if (request.context.layerRowSamples) flags |= FlagLayerRowSamples;
     if (!request.context.liftedOffsets.empty()) flags |= FlagHasLiftedOffsets;
@@ -927,8 +931,9 @@ bool prepareRequestRecord(const ShaderRecompiler::RecompileRequest& request, Pre
     }
     if ((flags & FlagInstanceStepRate) != 0u) writer.U32(request.context.vertex->instanceStepRate);
     if ((flags & FlagMeshLayerLocation) != 0u) writer.U32(request.graphics->meshLayerLocation);
-    if ((flags & FlagPackedBlendConstants) != 0u) {
+    if (request.context.pixel) {
         for (const auto& merge : request.context.pixel->targetMerges) {
+            if (!storesBlendConstants(merge)) continue;
             for (const auto value : merge.blendConstants) writer.U32(value);
         }
     }
@@ -1058,16 +1063,11 @@ bool decodeRequestRecordPayload(std::span<const std::byte> payload, JournaledSha
         out.graphics->meshLayerLocation = reader.U32();
         if (out.graphics->meshLayerLocation == ShaderRecompiler::BarycentricEmulationLayout::NoLocation) return false;
     }
-    if ((flags & FlagPackedBlendConstants) != 0u) {
-        if (!out.pixel) return false;
-        bool any = false;
+    if (out.pixel) {
         for (auto& merge : out.pixel->targetMerges) {
-            for (auto& value : merge.blendConstants) {
-                value = reader.U32();
-                any = any || value != 0u;
-            }
+            if (!storesBlendConstants(merge)) continue;
+            for (auto& value : merge.blendConstants) value = reader.U32();
         }
-        if (!any) return false;
     }
     return reader.Done();
 }
