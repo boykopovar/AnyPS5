@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureSwizzleEquations.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
@@ -1064,6 +1065,12 @@ const std::vector<RowOrder>& RowOrders() {
         {"another linear pitch", {{Store, 22, 5, 256, 0, 0, 256}, {Store, 22, 5, 256, 0, 0, 512}, {Load, 22, 5, 256, 0, 0, 256}, {Load, 22, 5, 256, 0, 0, 512}}},
         {"a queued read in between", {{Store}, {ReadBehind}, {Store, 20, 5}, {Load}, {Load, 20, 5}}},
         {"a cached view of an older image", {{Store}, {ReadBehind}, {Load}, {ReadBehind}, {Store, 20, 5}, {Load, 22, 5}}},
+        {"a view cached before its own image exists", {{ReadBehind}, {Store, 20}, {ReadBehind}, {Load}, {ReadBehind}, {Store, 22, 5}, {Load, 22, 5}}},
+        {"a view of the second format cached first", {{ReadBehind}, {Store}, {ReadBehind}, {Load, 20}, {ReadBehind}, {Store, 20, 5}, {Load, 20, 5}}},
+        {"a view cached first and a queued read at the end", {{ReadBehind}, {Store, 20}, {ReadBehind}, {Load}, {ReadBehind}, {Store, 22, 5}, {Load, 22, 5}, {ReadBehind}}},
+        {"a view cached from another format", {{ReadBehind}, {Store, 21}, {ReadBehind}, {Load}, {ReadBehind}, {Store, 22, 5}, {Load, 22, 5}}},
+        {"a view of a third format cached first", {{ReadBehind}, {Store, 20}, {ReadBehind}, {Load, 21}, {ReadBehind}, {Store, 21, 5}, {Load, 21, 5}}},
+        {"both rows through a view cached first", {{ReadBehind}, {Store, 20}, {ReadBehind}, {Load}, {ReadBehind}, {Store, 22, 5}, {Load}, {Load, 22, 5}}},
         {"a queued read before an image is written again", {{ReadBehind}, {Store, 20}, {Store, 22, 5}, {ReadBehind}, {Store, 20, 200}, {Load, 22, 200}}},
         {"two queued reads", {{ReadBehind}, {Store, 20}, {Store, 22, 5}, {Store, 22, 200}, {ReadBehind}, {Store, 20, 100}, {Load, 22, 100}, {Load, 20, 5}}},
     };
@@ -1155,6 +1162,33 @@ void LoadHeldImageWithFewerMips(AgcDriver::VulkanDevice& device) {
     static_cast<void>(RunRow(device, StoreDepthCode, address, 64u, 64u, swizzle, 22u, 0u, 5u, true, 0u, 3u));
     Require(RowHolds(RunRow(device, LoadCode, address, 64u, 64u, swizzle, 22u, 0u, 5u, true, 0u, 2u), 1.0f), "a load through two of three mips does not see the store behind a queued read");
     Require(AwaitedStores == awaited, "a load through two of the three mips of a storage image waited for a queued read");
+}
+
+void HeldImageServesOnlyWhatTheLookupServes(AgcDriver::VulkanDevice& device) {
+    constexpr std::uint32_t swizzle = 27;
+    constexpr std::size_t bytes = 4u * Block;
+    const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(AllocateWatched(bytes)));
+    auto* keys = static_cast<std::byte*>(AllocateWatched(Block));
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const QueuedRead queued(address, bytes);
+    std::lock_guard gpuLock(AgcDriver::GuestMemory::GpuMutex());
+    static_cast<void>(RunRow(device, StoreDepthCode, address, 256u, 256u, swizzle, 22u, 0u));
+    const auto image = AgcDriver::Graphics::StorageTexture::FindPending(address, bytes, true);
+    Require(image != nullptr, "a store behind a queued read leaves no pending image");
+    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    const auto stored = [&](const auto& view) { return AgcDriver::Graphics::StorageViewUsesImage(context, *image, view); };
+    const auto sampled = [&](const auto& view, bool compared) { return AgcDriver::Graphics::SampledViewUsesImage(context, *image, view, image->GuestBytes(), compared); };
+    auto view = image->Descriptor();
+    Require(stored(view) && sampled(view, false), "the view of a pending image does not use it");
+    Require(!sampled(view, true), "a depth compare of a surface too small for a depth copy uses the pending image");
+    view.dccAddress = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(keys));
+    for (const bool cleared : {false, true}) {
+        std::fill_n(keys, Block, cleared ? std::byte{0} : std::byte{0xff});
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        const auto name = std::string(cleared ? "clear" : "uncompressed") + " DCC keys of its own";
+        Require(stored(view) != cleared, "a storage view with " + name + (cleared ? " uses the pending image" : " does not use the pending image"));
+        Require(sampled(view, false) != cleared, "a sampled view with " + name + (cleared ? " uses the pending image" : " does not use the pending image"));
+    }
 }
 
 void ScanNamesNewestPendingImage(AgcDriver::VulkanDevice& device) {
@@ -1480,6 +1514,7 @@ int main(int argc, char** argv) {
         for (const auto& order : RowOrders()) KeepRowsOfEveryImage(*device, order);
         UseHeldImageThroughOtherFormats(*device);
         LoadHeldImageWithFewerMips(*device);
+        HeldImageServesOnlyWhatTheLookupServes(*device);
         ScanNamesNewestPendingImage(*device);
         if (std::getenv("APS5_NO_HOST_IMPORT") != nullptr) {
             for (const std::uint32_t slice : {0u, 1u}) {
