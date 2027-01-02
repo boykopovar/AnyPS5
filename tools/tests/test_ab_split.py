@@ -557,6 +557,9 @@ class AbSplitTests(unittest.TestCase):
             self.assertIn("unfinished", text.stdout)
             data = json.loads(run(str(path), "--json").stdout)
             self.assertEqual(len(data["phases"]), 4)
+            diagnostic = json.loads(run(str(path), "--program", "0x01000", "--program-diagnostics", "--json").stdout)
+            self.assertEqual(diagnostic["program_diagnostics"][0]["program"], "0x1000")
+            self.assertEqual(run(str(path), "--program-diagnostics").returncode, 2)
             self.assertEqual(run(str(path), "--program", "1000").returncode, 2)
             empty = Path(directory) / "empty.log"
             empty.write_text("[gpu] nothing\n", encoding="utf-8")
@@ -646,6 +649,33 @@ class AbSplitTests(unittest.TestCase):
                         self.assertIn("settled does not match active phase", run.stderr)
                         self.assertNotIn("Traceback", run.stderr)
 
+    def test_program_diagnostics_distinguish_truncated_and_complete_rankings(self):
+        full = " ".join(f"0x{index:x} x1 1ms" for index in range(1, 13))
+        line = gputime(400.0, 40.0, 8.0)
+        truncated = ab_split.parse_report("gputime", line.split("by program:")[0] + "by program: " + full + "; by class:")
+        short = ab_split.parse_report("gputime", gputime(400.0, 40.0, 8.0))
+        phase = {"index": 7, "reports": {name: [] for name, _ in ab_split.KINDS}}
+        phase["reports"]["gputime"] = [truncated]
+        missing = ab_split.program_diagnostic(phase, "0x000ff")
+        self.assertEqual(missing, {"phase_index": 7, "program": "0xff", "value": None,
+                                   "truncated": True, "status": "truncated_ranking"})
+        phase["reports"]["gputime"] = [short]
+        absent = ab_split.program_diagnostic(phase, "0x000ff")
+        self.assertEqual(absent, {"phase_index": 7, "program": "0xff", "value": 0.0,
+                                  "truncated": False, "status": "absent_from_complete_ranking"})
+
+    def test_program_diagnostics_identify_no_reports_and_zero_present_samples(self):
+        phase = {"index": 3, "reports": {name: [] for name, _ in ab_split.KINDS}}
+        self.assertEqual(ab_split.program_diagnostic(phase, "0x1")["status"], "no_clean_reports")
+        phase["reports"]["gputime"] = [ab_split.parse_report("gputime", gputime(0.0, 0.0, 0.0, presents=0))]
+        self.assertEqual(ab_split.program_diagnostic(phase, "0x1")["status"], "zero_sampled_presents")
+
+    def test_program_diagnostics_are_opt_in_for_json_and_text(self):
+        plain = ab_split.split(log(), ["0x1000"])
+        self.assertNotIn("program_diagnostics", plain)
+        result = ab_split.split(log(), ["0x01000"], include_program_diagnostics=True)
+        self.assertEqual(result["program_diagnostics"][0]["program"], "0x1000")
+        self.assertIn("Requested GPU program measurements:", ab_split.text_report(result))
 
 class FiniteHelperTests(unittest.TestCase):
     def test_finite_returns_finite_values_unchanged(self):
@@ -860,15 +890,61 @@ class AbRotationTests(unittest.TestCase):
         result, _ = busy_rows(["A", "X", "Y"], True, 3, {"X": 10.0})
         text = ab_split.text_report(result)
         self.assertIn("the arm order rotates by one at every cycle of 3 phases", text)
+        self.assertIn("candidate-A", text)
+        self.assertIn("candidate/A-1", text)
         self.assertIn("arm vs A of its cycle", text)
         self.assertIn("GPU busy ms/frame [X]", text)
         two, _ = busy_rows(["A", "B"], False, 2, {})
-        self.assertIn("B vs neighbouring A", ab_split.text_report(two))
+        two_text = ab_split.text_report(two)
+        self.assertIn("B-A", two_text)
+        self.assertIn("B vs neighbouring A", two_text)
+        multi, _ = busy_rows(["A", "X", "Y"], False, 3, {"X": 10.0})
+        multi_text = ab_split.text_report(multi)
+        self.assertIn("candidate-A", multi_text)
+        self.assertIn("arm vs A of its cycle", multi_text)
 
     def test_log_without_a_header_pairs_the_neighbours(self):
         lines = [line for line in plan_log(["A", "B"], True, 2, {"B": 10.0}) if not line.startswith("[ab] in-run A/B:")]
         rows = {row["metric"]: row for row in ab_split.split(lines)["metrics"]}
         self.assertEqual(rows["GPU busy ms/frame"]["noise"]["n"], 2)
+
+class SampleCountTests(unittest.TestCase):
+    def test_metric_counts_use_independent_means_and_paired_noise_samples(self):
+        lines = log()
+        lines = [line.replace("[ab] phase A 2 begins", "[ab] phase A 4 begins") for line in lines]
+        lines = [line.replace("[ab] phase A 2 settled", "[ab] phase A 4 settled") for line in lines]
+        lines = [line.replace("[ab] phase B 3 begins", "[ab] phase B 5 begins") for line in lines]
+        result = ab_split.split(lines, ["0x1000"], include_sample_counts=True)
+        row = next(row for row in result["metrics"] if row["metric"] == "0x1000 ms/present")
+        self.assertEqual(row["sample_counts"], {"baseline": 2, "candidate": 1, "paired_differences": 1})
+        self.assertIn("n A/B/paired", ab_split.text_report(result))
+
+        removed = []
+        in_a4 = False
+        for line in lines:
+            if line.startswith("[ab] phase A 4 begins"):
+                in_a4 = True
+            elif line.startswith("[ab] phase B 5 begins"):
+                in_a4 = False
+            removed.append(gputime(0.0, 0.0, 0.0, presents=0) + "\n" if in_a4 and line.startswith("[gputime]") else line)
+        result = ab_split.split(removed, ["0x1000"], include_sample_counts=True)
+        row = next(row for row in result["metrics"] if row["metric"] == "0x1000 ms/present")
+        self.assertEqual(row["sample_counts"]["baseline"], 1)
+
+    def test_sample_counts_are_opt_in_on_cli_json_and_text(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "run.log"
+            path.write_text("".join(log()), encoding="utf-8")
+            run = lambda *args: subprocess.run([sys.executable, str(Path(ab_split.__file__)), str(path), *args],
+                                               capture_output=True, text=True, encoding="utf-8", timeout=10)
+            default = json.loads(run("--program", "0x1000", "--json").stdout)
+            self.assertNotIn("sample_counts", default["metrics"][0])
+            data = json.loads(run("--program", "0x1000", "--sample-counts", "--json").stdout)
+            self.assertEqual(data["metrics"][0]["sample_counts"]["paired_differences"], 1)
+            text = run("--sample-counts")
+            self.assertEqual(text.returncode, 0, text.stderr)
+            self.assertIn("n A/B/paired", text.stdout)
+
 
 class ClosedOutputPipeTests(unittest.TestCase):
     def test_closed_output_pipe_keeps_the_exit_status_without_a_traceback(self):

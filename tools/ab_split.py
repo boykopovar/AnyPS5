@@ -233,6 +233,23 @@ def metrics(phase, programs, classes):
     return {name: value for name, value in out.items() if value is not None}
 
 
+def program_diagnostic(phase, key):
+    rows = phase["reports"]["gputime"]
+    diagnostic = {"phase_index": phase["index"], "program": program_key(key), "value": None,
+                  "truncated": any(row["programs_truncated"] for row in rows)}
+    if not rows:
+        diagnostic["status"] = "no_clean_reports"
+    elif not finite_sum(row["presents"] for row in rows):
+        diagnostic["status"] = "zero_sampled_presents"
+    elif any(key not in row["programs"] and row["programs_truncated"] for row in rows):
+        diagnostic["status"] = "truncated_ranking"
+    else:
+        presents = finite_sum(row["presents"] for row in rows)
+        diagnostic["value"] = finite_sum(row["programs"].get(key, 0.0) for row in rows) / presents
+        diagnostic["status"] = "absent_from_complete_ranking" if all(key not in row["programs"] for row in rows) else "value_available"
+    return diagnostic
+
+
 def cycle_length(config):
     if not config:
         return None
@@ -266,7 +283,7 @@ def noise(values, phases, arm="B", cycle=None):
     return {"mean": mean, "se": sd / math.sqrt(len(differences)), "sd": sd, "n": len(differences)}
 
 
-def split_report(lines, programs, classes):
+def split_report(lines, programs, classes, include_program_diagnostics=False, include_sample_counts=False):
     programs, classes = tuple(programs), tuple(classes)
     reserved = {"gputime", *programs}
     for name in classes:
@@ -289,27 +306,37 @@ def split_report(lines, programs, classes):
                 mean_a, mean_b = finite_sum(a) / len(a), finite_sum(b) / len(b)
                 row = {"metric": name, "a": mean_a, "b": mean_b, "change": mean_b - mean_a,
                        "change_pct": (mean_b / mean_a - 1) * 100 if mean_a else None, "noise": noise(values, phases, arm, cycle)}
+                if include_sample_counts:
+                    row["sample_counts"] = {"baseline": len(a), "candidate": len(b),
+                                             "paired_differences": row["noise"]["n"] if row["noise"] else 0}
                 if arm != "B" or len(arms) > 1 or (cycle is not None and cycle > 2):
                     row["metric"], row["arm"] = f"{name} [{arm}]", arm
                 rows.append(row)
-    return {"config": config,
+    result = {"config": config,
             "phases": [{"kind": phase["kind"], "index": phase["index"], "begin_present": phase["begin"][0],
                         "settled_present": phase["settled"][0] if phase["settled"] else None,
                         "end_present": phase["end"][0] if phase["end"] else None,
                         "clean_reports": {name: len(reports) for name, reports in phase["reports"].items()},
                         "metrics": row} for phase, row in zip(phases, table)],
             "metrics": rows}
+    if include_program_diagnostics:
+        result["program_diagnostics"] = [program_diagnostic(phase, key) for phase in phases for key in programs]
+    return result
 
 
-def split(lines, programs=(), classes=()):
+def split(lines, programs=(), classes=(), include_program_diagnostics=False, include_sample_counts=False):
     try:
-        return finite(split_report(lines, programs, classes))
+        return finite(split_report(lines, programs, classes, include_program_diagnostics, include_sample_counts))
     except OverflowError as error:
         raise ValueError("A/B statistic exceeds the finite numeric range") from error
 
 
 def text_report(result):
     cycled = cycle_length(result["config"]) is not None
+    neutral = cycled or any("arm" in row for row in result["metrics"])
+    candidate = "candidate" if neutral else "B"
+    counts = any("sample_counts" in row for row in result["metrics"])
+    comparison = f"{'n A/B/paired':>13}   " if counts else ""
     lines = [result["config"] or "[ab] configuration line missing", "",
              "phase  begin / settled / end   clean reports (present/gputime/draw/syncwait)  presents/10s"]
     for phase in result["phases"]:
@@ -319,7 +346,7 @@ def text_report(result):
         rate = phase["metrics"].get("presents/10s")
         lines.append(f"{phase['kind']} {phase['index']:<3} {phase['begin_present']:>7} / {settled:>7} / {end:>7}   {reports:<45}  "
                      + ("unfinished" if rate is None else f"{rate:.2f}"))
-    lines.extend(["", f"{'metric':<30} {'A':>10} {'B':>10} {'B-A':>10} {'B/A-1':>8}   " + ("arm vs A of its cycle" if cycled else "B vs neighbouring A") + ": mean +- SE (SD, n)"])
+    lines.extend(["", f"{'metric':<30} {'A':>10} {candidate:>10} {candidate + '-A':>10} {candidate + '/A-1':>8}   {comparison}" + ("arm vs A of its cycle" if cycled else f"{candidate} vs neighbouring A") + ": mean +- SE (SD, n)"])
     for row in result["metrics"]:
         spread = row["noise"]
         if spread is None:
@@ -329,7 +356,15 @@ def text_report(result):
         else:
             text = f"{spread['mean']:+.2f} +- {spread['se']:.2f} (SD {spread['sd']:.2f}, n {spread['n']})"
         percent = "n/a" if row["change_pct"] is None else f"{row['change_pct']:+.1f}%"
-        lines.append(f"{row['metric']:<30} {row['a']:>10.2f} {row['b']:>10.2f} {row['change']:>+10.2f} {percent:>8}   {text}")
+        counts_text = (f"{row['sample_counts']['baseline']}/{row['sample_counts']['candidate']}/"
+                       f"{row['sample_counts']['paired_differences']:>6}   " if counts else "")
+        lines.append(f"{row['metric']:<30} {row['a']:>10.2f} {row['b']:>10.2f} {row['change']:>+10.2f} {percent:>8}   {counts_text}{text}")
+    if "program_diagnostics" in result:
+        lines.extend(["", "Requested GPU program measurements:"])
+        for item in result["program_diagnostics"]:
+            value = "unknown" if item["value"] is None else f"{item['value']:.6g} ms/present"
+            lines.append(f"phase {item['phase_index']} {item['program']}: {item['status']} ({value}; "
+                         f"ranking {'truncated' if item['truncated'] else 'complete'})")
     return "\n".join(lines) + "\n"
 
 
@@ -362,10 +397,14 @@ def main(arguments=None):
     parser.add_argument("--program", action="append", type=program_key, default=[], help="also report this [gputime] program key per present (repeatable)")
     parser.add_argument("--class", dest="classes", action="append", default=[], help="also report this [gputime] command class per present (repeatable)")
     parser.add_argument("--json", action="store_true", help="print the phases and metrics as JSON")
+    parser.add_argument("--program-diagnostics", action="store_true", help="explain requested program measurements omitted from phases")
+    parser.add_argument("--sample-counts", action="store_true", help="show A, candidate and paired-difference sample counts per metric")
     options = parser.parse_args(arguments)
+    if options.program_diagnostics and not options.program:
+        parser.error("--program-diagnostics requires at least one --program")
     with open_log(options.log) as source:
         try:
-            result = split(source, options.program, options.classes)
+            result = split(source, options.program, options.classes, options.program_diagnostics, options.sample_counts)
         except ValueError as error:
             raise ValueError(f"{error} (input: {options.log})") from error
     output = json.dumps(result, indent=1) + "\n" if options.json else text_report(result)
