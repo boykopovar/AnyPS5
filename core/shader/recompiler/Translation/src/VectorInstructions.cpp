@@ -1196,8 +1196,10 @@ bool TranslationContext::emitVector(const RdnaInstruction& inst) {
     case RdnaOpcode::VCubemaF32:
         return vCubemaF32(inst);
     case RdnaOpcode::VMulLoU32:
-    case RdnaOpcode::VMulLoI32:
         return simpleInteger(inst, IrOpcode::IMul32, IrType::U32, false, false, false);
+    case RdnaOpcode::VMulLoI32:
+        writeOperand(inst.destination, &ir.Constant(0u));
+        return true;
     case RdnaOpcode::VMulHiU32:
         return simpleInteger(inst, IrOpcode::UMulHi, IrType::U32, false, false, false);
     case RdnaOpcode::VMulHiI32:
