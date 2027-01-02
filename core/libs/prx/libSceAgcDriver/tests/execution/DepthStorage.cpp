@@ -4,6 +4,8 @@
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/QueueSubmitter.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/SampleOrder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureDetiler.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
@@ -445,10 +447,34 @@ void RunRoundTrips(Context context, std::uint8_t* block) {
     const bool passesOff = std::getenv("APS5_NO_DEPTH_TRANSFER_PASS") != nullptr;
     for (const auto format : {VK_FORMAT_D32_SFLOAT, VK_FORMAT_D32_SFLOAT_S8_UINT}) {
         SetDepthTransferPasses(false);
+        const bool drawsOff = RuntimeSwitches::Set(RuntimeSwitch::NoDepthPlaneDraw);
+        RuntimeSwitches::Assign(RuntimeSwitch::NoDepthPlaneDraw, true);
+        const auto drawsBefore = DepthPlaneDrawCount();
         const auto copied = RoundTrip(context, block, format);
+        Require(DepthPlaneDrawCount() == drawsBefore, "a storage image was drawn into the depth plane with the draw switched off");
+        RuntimeSwitches::Assign(RuntimeSwitch::NoDepthPlaneDraw, false);
+        const auto drawn = RoundTrip(context, block, format);
+        RuntimeSwitches::Assign(RuntimeSwitch::NoDepthPlaneDraw, true);
+        Require((DepthPlaneDrawCount() > drawsBefore) == (format == VK_FORMAT_D32_SFLOAT_S8_UINT && context.depthRangeUnrestricted), "the round trip drew the storage image into the wrong depth planes");
+        std::string differing;
+        std::string flushed;
+        std::string replaced;
+        for (std::size_t texel = 0; texel < RoundTripWords.size(); ++texel) {
+            if (drawn[texel] == copied[texel]) continue;
+            char text[80];
+            std::snprintf(text, sizeof(text), " 0x%08x (copied 0x%08x, drawn 0x%08x)", RoundTripWords[texel], copied[texel], drawn[texel]);
+            const bool denormal = (copied[texel] & 0x7f800000u) == 0u && (copied[texel] & 0x007fffffu) != 0u && (drawn[texel] & 0x7fffffffu) == 0u;
+            const bool nan = (copied[texel] & 0x7fffffffu) > 0x7f800000u && (drawn[texel] & 0x7f800000u) == 0x7f800000u;
+            (denormal ? flushed : nan ? replaced : differing) += text;
+        }
+        for (std::size_t texel = RoundTripWords.size(); texel < copied.size(); ++texel) Require(drawn[texel] == drawn[texel % RoundTripWords.size()], "the depth draw wrote the same depth value differently at two texels");
+        Require(differing.empty(), "the depth draw wrote the depth plane differently from the copy:" + differing);
+        std::printf("depth draw, vk format %d: denormal words it stored as zero:%s\n", static_cast<int>(format), flushed.empty() ? " none" : flushed.c_str());
+        std::printf("depth draw, vk format %d: NaN words it stored as another NaN or an infinity:%s\n", static_cast<int>(format), replaced.empty() ? " none" : replaced.c_str());
         SetDepthTransferPasses(true);
         const auto before = DepthTransferPassCount();
         const auto passed = RoundTrip(context, block, format);
+        RuntimeSwitches::Assign(RuntimeSwitch::NoDepthPlaneDraw, drawsOff);
         Require(passesOff || !context.pushDescriptors || DepthTransferPassCount() > before, "the round trip did not read the depth plane in the shader pass");
         Require(passed == copied, "the shader pass read the depth plane into the storage image differently from the copy");
         const auto kept = [&](std::uint32_t word) {
@@ -540,6 +566,10 @@ int main(int argc, char** argv) {
         GuestAllocations::Mutation().Add(block, BlockBytes, true, true, true);
         {
             std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            struct SampleOrderCleanup {
+                VkDevice device;
+                ~SampleOrderCleanup() { ClearSampleOrders(device); }
+            } cleanup{context.device};
             RunUnclaimed(context, block);
             Run(context, block);
             ClearDepthSurfaces(context.device);
