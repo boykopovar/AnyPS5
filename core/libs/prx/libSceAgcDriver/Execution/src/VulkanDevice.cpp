@@ -3548,7 +3548,7 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
 #endif
             const bool cached = !ShaderRecompiler::ShaderCacheDirectory().empty();
             const auto manifest = FormatBootFeatureManifest(environment, BootFeatureSwitches, redactions,
-                    {APS5_TRACE_COMMIT, APS5_TRACE_DIRTY, ShaderRecompiler::ShaderDiskCache::Generated::SourceVersion,
+                    {APS5_TRACE_COMMIT, APS5_TRACE_DIRTY, ShaderRecompiler::ShaderDiskCache::Generated::FinalStepVersion ^ ShaderRecompiler::ShaderDiskCache::Generated::FrontVersion,
                      cached ? std::optional(ShaderRecompiler::ShaderDiskCache::SourceVersion()) : std::nullopt});
             std::fwrite(manifest.data(), 1, manifest.size(), stderr);
         } catch (const std::exception& error) {
@@ -3673,7 +3673,7 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
         probeDevice.driverId = static_cast<std::uint32_t>(state->driverId);
         probeDevice.subgroupSize = state->subgroup.subgroupSize;
         probeDevice.subgroupControlBarriers = state->subgroupControlBarriers;
-        probeDevice.sourceVersion = ShaderRecompiler::ShaderDiskCache::SourceVersion();
+        probeDevice.sourceVersion = ShaderRecompiler::ShaderDiskCache::BuildVersion();
         probeDevice.probeSourceVersion = StartupProbeSourceVersion();
         std::copy_n(state->properties.pipelineCacheUUID, probeDevice.pipelineCacheUuid.size(), probeDevice.pipelineCacheUuid.begin());
         probeDevice.deviceName = state->properties.deviceName;

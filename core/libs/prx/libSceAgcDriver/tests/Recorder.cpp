@@ -65,7 +65,6 @@
 #include "VertexRangeProducer_frag_spv.h"
 #include "prx/libSceAgcDriver/Graphics/include/ColorTargetTransfer.hpp"
 #include "BdaAbi.hpp"
-#include "ShaderCacheSourceVersion.hpp"
 #include "WatchedBlock.hpp"
 #include "ShaderDiskCache.hpp"
 #include <SDL_loadso.h>
@@ -23650,7 +23649,7 @@ int pipelineCacheFileTests(const Device& device) {
     const auto cacheFile = [&] {
         for (const auto& entry : std::filesystem::directory_iterator(directory)) Require(entry.is_directory(), "a pipeline cache file lives in the shader cache root");
         char version[17];
-        std::snprintf(version, sizeof(version), "%016llx", static_cast<unsigned long long>(ShaderRecompiler::ShaderDiskCache::Generated::SourceVersion));
+        std::snprintf(version, sizeof(version), "%016llx", static_cast<unsigned long long>(ShaderRecompiler::ShaderDiskCache::SourceVersion()));
         const auto versionDirectory = directory / version;
         Require(std::filesystem::is_directory(versionDirectory), "the current shader cache version has no directory");
         return pipelineCacheFileIn(versionDirectory);
@@ -23696,7 +23695,7 @@ int pipelineCacheFileTests(const Device& device) {
     }
     {
         char version[17];
-        std::snprintf(version, sizeof(version), "%016llx", static_cast<unsigned long long>(ShaderRecompiler::ShaderDiskCache::Generated::SourceVersion));
+        std::snprintf(version, sizeof(version), "%016llx", static_cast<unsigned long long>(ShaderRecompiler::ShaderDiskCache::SourceVersion()));
         const auto setSeeding = [](const char* value) {
 #ifdef _WIN32
             _putenv_s("APS5_NO_PIPELINE_CACHE_SEED", value);

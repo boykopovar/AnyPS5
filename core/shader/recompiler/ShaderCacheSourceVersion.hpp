@@ -7,7 +7,8 @@
 
 namespace ShaderRecompiler::ShaderDiskCache::Generated {
 
-extern const std::uint64_t SourceVersion;
+extern const std::uint64_t FinalStepVersion;
+extern const std::uint64_t FrontVersion;
 extern const std::span<const std::string_view> RecompilerSwitches;
 
 }

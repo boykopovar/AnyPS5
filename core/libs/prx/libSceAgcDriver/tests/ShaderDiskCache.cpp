@@ -3,6 +3,7 @@
 #include "ImageTableAbi.hpp"
 #include "CacheKey.hpp"
 #include "ShaderCachePack.hpp"
+#include "ShaderCacheSourceVersion.hpp"
 #include "VertexInputSpecialization.hpp"
 #include "SpirvBackend/SpirvSpecialization.hpp"
 #include "Optimization/ResourceMaterializer.hpp"
@@ -166,7 +167,7 @@ void removeCacheDirectory(const std::filesystem::path& directory) {
 }
 
 bool sameBinding(const DescriptorBinding& left, const DescriptorBinding& right) {
-    return left.kind == right.kind && left.role == right.role && left.descriptorSet == right.descriptorSet && left.binding == right.binding && left.count == right.count && left.guestDescriptor == right.guestDescriptor && left.readOnly == right.readOnly && left.imageShape == right.imageShape && left.samplerDepthCompare == right.samplerDepthCompare && left.imageWritten == right.imageWritten && left.imageUintStorage == right.imageUintStorage && left.imageDepthCompare == right.imageDepthCompare && left.imageAtomic == right.imageAtomic && left.imageShapes == right.imageShapes && left.bufferAtomic == right.bufferAtomic && left.bufferWritten == right.bufferWritten && left.bufferRead == right.bufferRead && left.bufferExtent == right.bufferExtent && left.bufferReadBound == right.bufferReadBound && left.bufferReadExtent == right.bufferReadExtent && left.imageOverwrites == right.imageOverwrites && left.samplerUnnormalized == right.samplerUnnormalized && left.samplerIntegerBorder == right.samplerIntegerBorder && left.samplerCoordinatesIgnored == right.samplerCoordinatesIgnored && left.samplerAnisotropyScaled == right.samplerAnisotropyScaled && left.imageUnnormalized == right.imageUnnormalized && left.imageUnnormalizedBaseLevel == right.imageUnnormalizedBaseLevel && left.imageMips == right.imageMips && left.imageSamplers == right.imageSamplers;
+    return left.kind == right.kind && left.role == right.role && left.descriptorSet == right.descriptorSet && left.binding == right.binding && left.count == right.count && left.guestDescriptor == right.guestDescriptor && left.readOnly == right.readOnly && left.imageShape == right.imageShape && left.samplerDepthCompare == right.samplerDepthCompare && left.imageWritten == right.imageWritten && left.imageUintStorage == right.imageUintStorage && left.imageDepthCompare == right.imageDepthCompare && left.imageAtomic == right.imageAtomic && left.imageShapes == right.imageShapes && left.bufferAtomic == right.bufferAtomic && left.bufferWritten == right.bufferWritten && left.bufferRead == right.bufferRead && left.bufferExtent == right.bufferExtent && left.bufferReadBound == right.bufferReadBound && left.bufferReadExtent == right.bufferReadExtent && left.imageOverwrites == right.imageOverwrites && left.samplerUnnormalized == right.samplerUnnormalized && left.samplerIntegerBorder == right.samplerIntegerBorder && left.samplerCoordinatesIgnored == right.samplerCoordinatesIgnored && left.imageUnnormalized == right.imageUnnormalized && left.imageUnnormalizedBaseLevel == right.imageUnnormalizedBaseLevel && left.samplerScaledUnnormalized == right.samplerScaledUnnormalized && left.imageUnnormalizedScaled == right.imageUnnormalizedScaled && left.samplerAnisotropyScaled == right.samplerAnisotropyScaled && left.imageMips == right.imageMips && left.imageSamplers == right.imageSamplers;
 }
 
 bool sameBindings(const SharedList<DescriptorBinding>& left, const SharedList<DescriptorBinding>& right) {
@@ -175,6 +176,53 @@ bool sameBindings(const SharedList<DescriptorBinding>& left, const SharedList<De
         if (!sameBinding(left[i], right[i])) return false;
     }
     return true;
+}
+
+constexpr std::size_t HeaderMagicOffset = 0;
+constexpr std::size_t HeaderLayoutOffset = 4;
+constexpr std::size_t HeaderFormatOffset = 8;
+constexpr std::size_t HeaderSourceVersionOffset = 16;
+
+constexpr std::size_t HeaderFrontVersionOffset = 24;
+constexpr std::size_t HeaderKeyBytesOffset = 32;
+constexpr std::size_t HeaderFixedBytesOffset = 40;
+constexpr std::size_t HeaderKeyHashOffset = 56;
+constexpr std::size_t HeaderFixedHashOffset = 64;
+constexpr std::size_t HeaderBytes = ShaderDiskCache::EntryHeaderBytes;
+
+std::size_t entryFixedOffset(std::size_t keyBytes) {
+    return (HeaderBytes + keyBytes + 7u) / 8u * 8u;
+}
+
+void resealHeader(std::vector<std::byte>& file, std::span<const std::byte> key) {
+    std::array<std::byte, HeaderBytes> header{};
+    std::memcpy(header.data(), file.data(), HeaderBytes);
+    std::fill(header.begin() + HeaderKeyHashOffset, header.begin() + HeaderKeyHashOffset + 8, std::byte{0});
+    const auto keyHash = HashBytes(key, HashBytes(header));
+    std::memcpy(file.data() + HeaderKeyHashOffset, &keyHash, sizeof(keyHash));
+}
+
+std::size_t entryFixedBytes(std::span<const std::byte> file) {
+    std::uint64_t bytes = 0;
+    std::memcpy(&bytes, file.data() + HeaderFixedBytesOffset, sizeof(bytes));
+    return static_cast<std::size_t>(bytes);
+}
+
+std::size_t entryMetadataOffset(std::span<const std::byte> file, std::size_t keyBytes) {
+    return (entryFixedOffset(keyBytes) + entryFixedBytes(file) + 7u) / 8u * 8u;
+}
+
+void resealFixed(std::vector<std::byte>& file, std::span<const std::byte> key) {
+    const auto fixedHash = HashBytes(std::span<const std::byte>(file).subspan(entryFixedOffset(key.size()), entryFixedBytes(file)));
+    std::memcpy(file.data() + HeaderFixedHashOffset, &fixedHash, sizeof(fixedHash));
+    resealHeader(file, key);
+}
+
+template <typename Field>
+void restampHeaderField(std::vector<std::byte>& file, std::span<const std::byte> key, std::size_t offset, Field value) {
+    require(file.size() >= HeaderBytes + key.size(), "the entry is shorter than its header and key");
+    std::memcpy(file.data() + offset, &value, sizeof(value));
+    resealHeader(file, key);
 }
 
 void requireSameArtifact(const CompiledShaderArtifact& left, const CompiledShaderArtifact& right, const char* what) {
@@ -249,6 +297,7 @@ void requireSameVariant(const CompiledVariant& left, const CompiledVariant& righ
     require(a.stage == b.stage && a.shaderHash == b.shaderHash && a.waveSize == b.waveSize && a.userDataBase == b.userDataBase && a.userDataCount == b.userDataCount && a.scratchDwords == b.scratchDwords && a.paramExportMask == b.paramExportMask, prefix + "compiled info differs");
     require(a.info == b.info, prefix + "shader info differs");
     require(a.bindings == b.bindings, prefix + "info binding layout differs");
+    require(left.finalStepInput == right.finalStepInput, prefix + "final step input differs");
     require(left.bindings.layout == right.bindings.layout, prefix + "allocation layout differs");
     require(left.bindings.pushConstantOffsetBytes == right.bindings.pushConstantOffsetBytes && left.bindings.pushConstantSizeBytes == right.bindings.pushConstantSizeBytes, prefix + "push constant range differs");
 }
@@ -278,6 +327,8 @@ DescriptorBinding sampleBinding(std::uint32_t seed) {
     binding.samplerAnisotropyScaled = {seed % 2 == 1, false, true};
     binding.imageUnnormalized = {true, false, seed % 2 == 0};
     binding.imageUnnormalizedBaseLevel = {false, true, seed % 3 == 0};
+    binding.samplerScaledUnnormalized = {false, false, true, seed % 2 == 0};
+    binding.imageUnnormalizedScaled = {true, true, false, seed % 2 == 1};
     binding.imageSamplers = {0x5u, 0u, 0x8000000080000000u};
     binding.bufferRead = {true, false, false, true, true, false};
     binding.bufferExtent = {32, 0, 16, 4096, 8, 0};
@@ -649,27 +700,29 @@ void verifyEntryRoundTrip() {
         CompiledVariant partial;
         require(ShaderDiskCache::DecodeEntry(std::span(file).first(size), key, partial) == ShaderDiskCache::LoadStatus::Rejected, "an entry truncated to " + std::to_string(size) + " bytes is not rejected");
     }
+    const auto metadataOffset = entryMetadataOffset(file, key.size());
+    CompiledVariant intact;
+    require(ShaderDiskCache::DecodeEntry(file, key, intact) == ShaderDiskCache::LoadStatus::Loaded, "the undamaged entry does not load");
     for (std::size_t offset = 0; offset < file.size(); offset += offset < 512 ? 1 : 61) {
         auto damaged = file;
         damaged[offset] ^= std::byte{0x10};
         CompiledVariant partial;
         const auto status = ShaderDiskCache::DecodeEntry(damaged, key, partial);
-        require(status == ShaderDiskCache::LoadStatus::Rejected, "an entry with byte " + std::to_string(offset) + " damaged is not rejected");
+        if (offset < metadataOffset) require(status == ShaderDiskCache::LoadStatus::Rejected, "an entry with byte " + std::to_string(offset) + " damaged is not rejected");
+        else require(status == ShaderDiskCache::LoadStatus::Stale && partial.artifact.spirv == intact.artifact.spirv, "an entry with metadata byte " + std::to_string(offset) + " damaged is not offered as stale with its words");
     }
     auto longer = file;
     longer.push_back(std::byte{0});
-    require(ShaderDiskCache::DecodeEntry(longer, key, decoded) == ShaderDiskCache::LoadStatus::Rejected, "an entry with a trailing byte is not rejected");
+    require(ShaderDiskCache::DecodeEntry(longer, key, decoded) == ShaderDiskCache::LoadStatus::Loaded, "an entry with unused bytes after its metadata does not load");
+    requireSameVariant(variant, decoded, "entry with unused bytes after its metadata");
     auto otherKey = key;
     otherKey.back() ^= std::byte{1};
     require(ShaderDiskCache::DecodeEntry(file, otherKey, decoded) == ShaderDiskCache::LoadStatus::KeyMismatch, "an entry for another key loads");
-    auto previousVersion = file;
-    previousVersion[4] = static_cast<std::byte>(ShaderDiskCache::FormatVersion - 1u);
+    const auto previousVersion = ShaderDiskCache::EncodeEntryAt(key, variant, ShaderDiskCache::FrontVersion(), ShaderDiskCache::FormatVersion - 1u);
     require(ShaderDiskCache::DecodeEntry(previousVersion, key, decoded) == ShaderDiskCache::LoadStatus::Rejected, "an entry with the previous format version loads");
-    auto priorStencilVersion = file;
-    priorStencilVersion[4] = std::byte{32};
+    const auto priorStencilVersion = ShaderDiskCache::EncodeEntryAt(key, variant, ShaderDiskCache::FrontVersion(), 32u);
     require(ShaderDiskCache::DecodeEntry(priorStencilVersion, key, decoded) == ShaderDiskCache::LoadStatus::Rejected, "an artifact with the prior stencil format loads");
-    auto upstreamVersion = file;
-    upstreamVersion[4] = std::byte{33};
+    const auto upstreamVersion = ShaderDiskCache::EncodeEntryAt(key, variant, ShaderDiskCache::FrontVersion(), 33u);
     require(ShaderDiskCache::DecodeEntry(upstreamVersion, key, decoded) == ShaderDiskCache::LoadStatus::Rejected, "a stencil artifact with the upstream resource plan format loads");
     for (const auto version : {69u, 85u, 88u, 90u, 91u, 95u, 96u, 103u, 104u, 106u}) {
         auto previousStencilVersion = file;
@@ -787,34 +840,31 @@ void verifyZstdRoundTrip() {
     RecompileResult journalDecoded;
     require(ShaderDiskCache::DecodeResult(journalBytes, journalDecoded) && !journalDecoded.spirv.Compressed(), "the pipeline journal SPIR-V codec is compressed instead of raw");
     require(std::ranges::equal(journalDecoded.spirv.Words(), journal.spirv.Words()), "the pipeline journal SPIR-V changed");
+    const auto fixedOffset = entryFixedOffset(key.size());
+    const auto metadataOffset = entryMetadataOffset(compressed, key.size());
     auto corrupt = compressed;
-    corrupt[corrupt.size() - 5u] ^= std::byte{0x40};
+    corrupt[fixedOffset + entryFixedBytes(compressed) - 5u] ^= std::byte{0x40};
     require(ShaderDiskCache::DecodeEntry(corrupt, key, decoded) == ShaderDiskCache::LoadStatus::Rejected, "a corrupt compressed entry loads");
     for (std::size_t offset = 48u; offset < compressed.size(); offset += 97u) {
         auto changedCode = compressed;
         changedCode[offset] ^= std::byte{0x04};
-        require(ShaderDiskCache::DecodeEntry(changedCode, key, decoded) == ShaderDiskCache::LoadStatus::Rejected, "a compressed entry marked as complete loads after byte " + std::to_string(offset) + " changed");
+        const auto expected = offset < metadataOffset ? ShaderDiskCache::LoadStatus::Rejected : ShaderDiskCache::LoadStatus::Stale;
+        require(ShaderDiskCache::DecodeEntry(changedCode, key, decoded) == expected, "a compressed entry marked as complete loads after byte " + std::to_string(offset) + " changed");
     }
     require(ShaderDiskCache::DecodeEntry(std::span(compressed).first(compressed.size() / 2u), key, decoded) == ShaderDiskCache::LoadStatus::Rejected, "a truncated compressed entry loads");
-    auto oversized = compressed;
-    constexpr std::size_t fileHeaderBytes = 48;
-    constexpr std::size_t payloadBytesOffset = 24;
-    constexpr std::size_t payloadHashOffset = 40;
-    constexpr std::size_t spirvWordCountOffset = sizeof(std::uint32_t) * 2u;
+    constexpr std::size_t spirvWordCountOffset = sizeof(std::uint64_t) * 3u + sizeof(std::uint32_t) * 2u;
     constexpr std::size_t spirvHeaderOffset = spirvWordCountOffset + sizeof(std::uint64_t) * 3u;
     constexpr std::size_t spirvByteCountOffset = spirvHeaderOffset + sizeof(std::uint32_t) * 2u;
-    const auto payloadOffset = (fileHeaderBytes + key.size() + 7u) / 8u * 8u;
+    auto oversized = compressed;
     const std::uint64_t tooManyWords = ShaderDiskCache::MaxCachedSpirvWords + 1u;
-    std::memcpy(oversized.data() + payloadOffset + spirvWordCountOffset, &tooManyWords, sizeof(tooManyWords));
-    const auto payloadHash = HashBytes(std::span(oversized).subspan(payloadOffset));
-    std::memcpy(oversized.data() + payloadHashOffset, &payloadHash, sizeof(payloadHash));
+    std::memcpy(oversized.data() + fixedOffset + spirvWordCountOffset, &tooManyWords, sizeof(tooManyWords));
+    resealFixed(oversized, key);
     require(ShaderDiskCache::DecodeEntry(oversized, key, decoded) == ShaderDiskCache::LoadStatus::Rejected, "a cached SPIR-V count above the word limit loads");
     {
-        auto badHeader = compressed;
         const std::uint32_t spoofedMagic = 0xdeadbeefu;
-        std::memcpy(badHeader.data() + payloadOffset + spirvHeaderOffset, &spoofedMagic, sizeof(spoofedMagic));
-        const auto badHeaderHash = HashBytes(std::span(badHeader).subspan(payloadOffset));
-        std::memcpy(badHeader.data() + payloadHashOffset, &badHeaderHash, sizeof(badHeaderHash));
+        auto badHeader = compressed;
+        std::memcpy(badHeader.data() + fixedOffset + spirvHeaderOffset, &spoofedMagic, sizeof(spoofedMagic));
+        resealFixed(badHeader, key);
         CompiledVariant spoofedDecoded;
         require(ShaderDiskCache::DecodeEntry(badHeader, key, spoofedDecoded) == ShaderDiskCache::LoadStatus::Loaded, "spoofed header fixture failed to decode outer envelope");
         bool threw = false;
@@ -824,19 +874,27 @@ void verifyZstdRoundTrip() {
             threw = true;
         }
         require(threw, "decompression accepted a zstd SPIR-V whose header metadata differed from decompressed words");
+        const auto older = ShaderDiskCache::FrontVersion() ^ 0x5au;
+        auto stale = ShaderDiskCache::EncodeEntry(key, variant, older);
+        require(ShaderDiskCache::DecodeEntry(stale, key, spoofedDecoded) == ShaderDiskCache::LoadStatus::Stale && spoofedDecoded.artifact.spirv.Compressed() && std::ranges::equal(spoofedDecoded.artifact.spirv.Words(), variant.artifact.spirv.Words()), "a compressed entry of another front end does not offer its words");
+        std::memcpy(stale.data() + fixedOffset + spirvHeaderOffset, &spoofedMagic, sizeof(spoofedMagic));
+        resealFixed(stale, key);
+        require(ShaderDiskCache::DecodeEntry(stale, key, spoofedDecoded) == ShaderDiskCache::LoadStatus::Rejected, "a compressed entry of another front end whose words do not decompress is offered for reuse");
     }
     {
-        auto trailing = compressed;
         std::uint64_t byteCount = 0;
-        std::memcpy(&byteCount, trailing.data() + payloadOffset + spirvByteCountOffset, sizeof(byteCount));
-        const std::size_t frameEnd = payloadOffset + spirvByteCountOffset + sizeof(byteCount) + static_cast<std::size_t>(byteCount);
-        trailing.insert(trailing.begin() + static_cast<std::ptrdiff_t>(frameEnd), std::byte{0x5au});
+        std::memcpy(&byteCount, compressed.data() + fixedOffset + spirvByteCountOffset, sizeof(byteCount));
+        const auto frameEnd = fixedOffset + spirvByteCountOffset + sizeof(byteCount) + static_cast<std::size_t>(byteCount);
+        require(frameEnd == fixedOffset + entryFixedBytes(compressed), "the compressed words do not end the fixed part");
+        std::vector<std::byte> trailing(compressed.begin(), compressed.begin() + static_cast<std::ptrdiff_t>(frameEnd));
+        trailing.push_back(std::byte{0x5au});
         ++byteCount;
-        std::memcpy(trailing.data() + payloadOffset + spirvByteCountOffset, &byteCount, sizeof(byteCount));
-        const std::uint64_t newPayloadBytes = trailing.size() - payloadOffset;
-        std::memcpy(trailing.data() + payloadBytesOffset, &newPayloadBytes, sizeof(newPayloadBytes));
-        const auto trailingHash = HashBytes(std::span(trailing).subspan(payloadOffset));
-        std::memcpy(trailing.data() + payloadHashOffset, &trailingHash, sizeof(trailingHash));
+        std::memcpy(trailing.data() + fixedOffset + spirvByteCountOffset, &byteCount, sizeof(byteCount));
+        const std::uint64_t fixedBytes = entryFixedBytes(compressed) + 1u;
+        std::memcpy(trailing.data() + HeaderFixedBytesOffset, &fixedBytes, sizeof(fixedBytes));
+        trailing.resize((trailing.size() + 7u) / 8u * 8u);
+        trailing.insert(trailing.end(), compressed.begin() + static_cast<std::ptrdiff_t>(metadataOffset), compressed.end());
+        resealFixed(trailing, key);
         require(ShaderDiskCache::DecodeEntry(trailing, key, decoded) == ShaderDiskCache::LoadStatus::Rejected, "a zstd SPIR-V payload with trailing bytes was accepted");
     }
 }
@@ -1022,6 +1080,7 @@ OpFunctionEnd
     auto variant = sampleVariant();
     variant.info.stage = IrShaderStage::Pixel;
     variant.artifact.spirv = std::move(words);
+    variant.finalStepInput = {0x2718u, 0x2818u};
     const auto entry = EncodeEntry(key, variant);
     const auto path = directory / "dynamic-offsets.pack";
     require(WriteFileAtomically(path, packBytes({{key, entry}})), "cannot write the dynamic-offset pack");
@@ -1034,6 +1093,7 @@ OpFunctionEnd
     requireSameVariant(variant, decoded, "packed dynamic-offset shader");
     require(DecodePrebuiltEntry(entry, key, decoded, false) == LoadStatus::Rejected, "a loose dynamic-offset entry loads without maintenance8");
     require(DecodePrebuiltEntry(entry, key, decoded, sample.request.target.nonConstantImageOffsets) == LoadStatus::Loaded, "valid loose dynamic-offset shader was rejected");
+    requireSameVariant(variant, decoded, "loose dynamic-offset shader");
 }
 
 void verifyPrebuiltPackOwnership(const std::filesystem::path& directory) {
@@ -1715,7 +1775,7 @@ void verifyStore() {
     require(WriteFileAtomically(path, std::span(file).first(file.size() / 2)), "cannot truncate the entry");
     require(!ShaderDiskCache::Load(key, loaded), "a truncated entry loads");
     auto corrupt = file;
-    corrupt[corrupt.size() - 5] ^= std::byte{0x40};
+    corrupt[entryFixedOffset(key.size()) + 40u] ^= std::byte{0x40};
     require(WriteFileAtomically(path, corrupt), "cannot damage the entry");
     require(!ShaderDiskCache::Load(key, loaded), "a corrupt entry loads");
     require(ShaderDiskCache::Totals().loadFailures == before.loadFailures + 2, "the rejected entries were not counted");
@@ -1789,10 +1849,7 @@ void verifySpecializedStore() {
     require(after.specializedHits == before.specializedHits + 1 && after.specializedMisses == before.specializedMisses + 2, "the specialized loads were not counted");
     require(after.writes == before.writes && after.planWrites == before.planWrites, "a specialized module was counted as another entry kind");
 
-    auto stored = key;
-    const auto switches = ShaderDiskCache::SwitchKey([](const char* name) -> const char* { return std::getenv(name); });
-    stored.insert(stored.end(), switches.begin(), switches.end());
-    const auto path = ShaderDiskCache::EntryDirectory() / ShaderDiskCache::EntryName(stored);
+    const auto path = ShaderDiskCache::EntryDirectory() / ShaderDiskCache::EntryName(ShaderDiskCache::StoredSpecializedKey(key));
     std::vector<std::byte> file;
     require(ReadWholeFile(path, file), "cannot read the specialized entry back");
 #ifdef _WIN32
@@ -2011,7 +2068,7 @@ void verifyLongHostPaths() {
     requireSameVariant(variant, loaded, "long-path load round trip");
     const std::vector<std::byte> specializedKey{std::byte{0x6c}, std::byte{0x6f}, std::byte{0x6e}, std::byte{0x67}};
     const std::vector<std::uint32_t> specializedWords{0x07230203u, 0x00010600u, 0u, 16u, 0u, 0x00020011u, 1u};
-    files.push_back(entries / EntryName(specializedKey));
+    files.push_back(entries / EntryName(StoredSpecializedKey(specializedKey)));
     ShaderDiskCache::StoreSpecialized(specializedKey, specializedWords);
     ShaderDiskCache::Flush();
     SharedSpirv specializedLoaded;
@@ -3634,15 +3691,15 @@ void verifyPlanEntryDamage(const std::vector<std::byte>& key, const IrResourcePl
     }
     auto longer = file;
     longer.push_back(std::byte{0});
-    require(ShaderDiskCache::DecodePlanEntry(longer, key, decoded) == ShaderDiskCache::LoadStatus::Rejected, what + ": a plan entry with a trailing byte is not rejected");
+    require(ShaderDiskCache::DecodePlanEntry(longer, key, decoded) == ShaderDiskCache::LoadStatus::Loaded, what + ": a plan entry with unused bytes after its payload does not load");
     auto otherKey = key;
     otherKey.back() ^= std::byte{1};
     require(ShaderDiskCache::DecodePlanEntry(file, otherKey, decoded) == ShaderDiskCache::LoadStatus::KeyMismatch, what + ": a plan entry for another key loads");
     auto previousFormat = file;
-    previousFormat[4] = static_cast<std::byte>(ShaderDiskCache::FormatVersion - 1u);
+    restampHeaderField(previousFormat, key, HeaderFormatOffset, static_cast<std::uint32_t>(ShaderDiskCache::FormatVersion - 1u));
     require(ShaderDiskCache::DecodePlanEntry(previousFormat, key, decoded) == ShaderDiskCache::LoadStatus::Rejected, what + ": a plan entry of the previous format loads");
     auto otherSource = file;
-    otherSource[8] ^= std::byte{1};
+    restampHeaderField(otherSource, key, HeaderSourceVersionOffset, ShaderDiskCache::SourceVersion() ^ 1u);
     require(ShaderDiskCache::DecodePlanEntry(otherSource, key, decoded) == ShaderDiskCache::LoadStatus::Rejected, what + ": a plan entry of another source version loads");
     CompiledVariant variant;
     require(ShaderDiskCache::DecodeEntry(file, key, variant) == ShaderDiskCache::LoadStatus::Rejected, what + ": a plan entry decodes as a compiled variant");
@@ -4392,6 +4449,706 @@ void verifyPlanAcrossProcesses(const std::filesystem::path& self) {
     run("--load-plan-switch");
 }
 
+void restampFrontVersion(std::vector<std::byte>& file, std::span<const std::byte> key, std::uint64_t frontVersion) {
+    require(file.size() >= HeaderBytes + key.size(), "the entry is shorter than its header and key");
+    std::memcpy(file.data() + HeaderFrontVersionOffset, &frontVersion, sizeof(frontVersion));
+    resealHeader(file, key);
+}
+
+void damageFixedWord(std::vector<std::byte>& file, std::span<const std::byte> key, bool refreshHash) {
+    file[entryFixedOffset(key.size()) + entryFixedBytes(file) - 1u] ^= std::byte{1};
+    if (refreshHash) resealFixed(file, key);
+}
+
+void verifyFrontEndVersions() {
+    using namespace ShaderRecompiler::ShaderDiskCache;
+    require(SourceVersion() == SourceVersionFor(Generated::FinalStepVersion, NanSpeculation(), ExactF32Arithmetic()), "the folder version is not derived from the final step's version alone");
+    require(SourceVersionFor(Generated::FinalStepVersion ^ 1u, NanSpeculation(), ExactF32Arithmetic()) != SourceVersion(), "a final step version change keeps the folder");
+    require(EntryDirectory().filename().string() == [] { char text[17]; std::snprintf(text, sizeof(text), "%016llx", static_cast<unsigned long long>(SourceVersion())); return std::string(text); }(), "the entry folder is not named by the final step's version");
+    require(FrontVersion() == Generated::FrontVersion && BuildVersion() != SourceVersion() && BuildVersion() != FrontVersion(), "the front-end and journal versions are not distinct from the folder version");
+
+    SampleRequest sample;
+    const auto key = sample.Key();
+    auto variant = sampleVariant();
+    variant.finalStepInput = {0x1111u, 0x2222u};
+    const auto current = EncodeEntry(key, variant);
+    CompiledVariant decoded;
+    require(DecodeEntry(current, key, decoded) == LoadStatus::Loaded && decoded.finalStepInput == variant.finalStepInput, "an entry does not keep its final step input");
+    const auto older = EncodeEntry(key, variant, FrontVersion() ^ 0x5au);
+    CompiledVariant stale;
+    require(DecodeEntry(older, key, stale) == LoadStatus::Stale, "an entry from another front end is not stale");
+    require(stale.finalStepInput == variant.finalStepInput && stale.artifact.spirv == variant.artifact.spirv, "a stale entry does not offer its final SPIR-V and input");
+    auto restamped = current;
+    restampFrontVersion(restamped, key, FrontVersion() ^ 0x5au);
+    require(DecodeEntry(restamped, key, stale) == LoadStatus::Stale, "restamping the front-end version does not make an entry stale");
+    auto forged = current;
+    const auto other = FrontVersion() ^ 0x5au;
+    std::memcpy(forged.data() + HeaderFrontVersionOffset, &other, sizeof(other));
+    require(DecodeEntry(forged, key, stale) == LoadStatus::Rejected, "an entry whose front-end version was damaged is not rejected");
+    auto resealed = older;
+    damageFixedWord(resealed, key, true);
+    require(DecodeEntry(resealed, key, stale) == LoadStatus::Rejected, "a stale entry whose words do not match its seal is offered for reuse");
+    auto damagedFixed = older;
+    damageFixedWord(damagedFixed, key, false);
+    require(DecodeEntry(damagedFixed, key, stale) == LoadStatus::Rejected, "a stale entry with a damaged fixed part is offered for reuse");
+    auto truncatedFixed = older;
+    truncatedFixed.resize(entryFixedOffset(key.size()) + 20u);
+    require(DecodeEntry(truncatedFixed, key, stale) == LoadStatus::Rejected, "a stale entry cut inside its fixed part is offered for reuse");
+    auto otherLayout = older;
+    restampHeaderField(otherLayout, key, HeaderLayoutOffset, static_cast<std::uint32_t>(EntryLayoutVersion + 1u));
+    require(DecodeEntry(otherLayout, key, stale) == LoadStatus::Rejected, "an entry of another fixed layout is read");
+    auto beforeSplit = current;
+    restampHeaderField(beforeSplit, key, HeaderMagicOffset, static_cast<std::uint32_t>(0x43535041u));
+    require(DecodeEntry(beforeSplit, key, stale) == LoadStatus::Rejected, "an entry with the magic of the format before the split is read");
+    const auto otherFormat = EncodeEntryAt(key, variant, FrontVersion(), FormatVersion - 1u);
+    require(DecodeEntry(otherFormat, key, stale) == LoadStatus::Rejected, "an entry of another metadata format is read");
+
+    auto fixture = planFixtures().front();
+    fixture.code.insert(fixture.code.begin(), 0xbf800001u);
+    std::vector<std::byte> planKey;
+    BuildPlanKey(fixture.Request(true), 32u, planKey);
+    planKey.push_back(std::byte{0x7e});
+    const auto plan = GetResourcePlan(fixture.Request(true));
+    const auto planEntry = EncodePlanEntry(planKey, *plan);
+    require(!planEntry.empty(), "an empty plan does not encode");
+    IrResourcePlan loadedPlan;
+    require(DecodePlanEntry(planEntry, planKey, loadedPlan) == LoadStatus::Loaded, "a current plan entry does not load");
+    auto stalePlan = planEntry;
+    restampFrontVersion(stalePlan, planKey, FrontVersion() ^ 0x5au);
+    require(DecodePlanEntry(stalePlan, planKey, loadedPlan) == LoadStatus::Stale, "a plan entry from another front end is not stale");
+    const auto planPath = EntryDirectory() / EntryName(planKey);
+    require(WriteFileAtomically(planPath, stalePlan), "cannot write the stale plan entry");
+    const auto beforePlan = Totals();
+    require(!LoadPlan(planKey, loadedPlan), "a plan entry from another front end loads");
+    require(Totals().planMisses == beforePlan.planMisses + 1 && Totals().planLoadFailures == beforePlan.planLoadFailures, "a plan entry from another front end was not a miss");
+
+    const std::vector<std::byte> specializedKey{std::byte{0x73}, std::byte{0x70}, std::byte{0x65}, std::byte{0x63}, std::byte{0x7e}};
+    const std::vector<std::uint32_t> specializedWords{0x07230203u, 0x00010600u, 0u, 16u, 0u, 0x00020011u, 3u};
+    StoreSpecialized(specializedKey, specializedWords);
+    Flush();
+    SharedSpirv loadedWords;
+    require(LoadSpecialized(specializedKey, loadedWords) && loadedWords == specializedWords, "the specialized fixture does not load");
+    loadedWords = SharedSpirv{};
+    const auto fullKey = StoredSpecializedKey(specializedKey);
+    const auto specializedPath = EntryDirectory() / EntryName(fullKey);
+    std::vector<std::byte> specializedFile;
+    require(ReadWholeFile(specializedPath, specializedFile), "cannot read the specialized fixture back");
+    restampFrontVersion(specializedFile, fullKey, FrontVersion() ^ 0x5au);
+    require(WriteFileAtomically(specializedPath, specializedFile), "cannot write the stale specialized entry");
+    const auto beforeSpecialized = Totals();
+    require(!LoadSpecialized(specializedKey, loadedWords), "a specialized module from another front end loads");
+    require(Totals().specializedLoadFailures == beforeSpecialized.specializedLoadFailures, "a specialized module from another front end was rejected");
+    SpirvContentHash storedInput;
+    require(FindSpecialized(specializedKey, loadedWords, storedInput) == LoadStatus::Stale && loadedWords == specializedWords, "a specialized module from another front end does not offer its words");
+    loadedWords = SharedSpirv{};
+    StoreSpecialized(specializedKey, specializedWords, {0x77u, 0x88u});
+    Flush();
+    require(ReadWholeFile(specializedPath, specializedFile), "cannot read the specialized entry with an input hash back");
+    restampFrontVersion(specializedFile, fullKey, FrontVersion() ^ 0x5au);
+    require(WriteFileAtomically(specializedPath, specializedFile), "cannot write the specialized entry with an input hash");
+    require(FindSpecialized(specializedKey, loadedWords, storedInput) == LoadStatus::Stale && storedInput == SpirvContentHash{0x77u, 0x88u} && loadedWords == specializedWords, "a stale specialized module does not offer its input hash");
+    loadedWords = SharedSpirv{};
+    damageFixedWord(specializedFile, fullKey, true);
+    require(WriteFileAtomically(specializedPath, specializedFile), "cannot write the damaged specialized entry");
+    require(FindSpecialized(specializedKey, loadedWords, storedInput) == LoadStatus::Rejected, "a stale specialized module whose words do not match its seal is offered");
+}
+
+class ScopedEnvironment {
+public:
+    ScopedEnvironment(const char* name, const char* value) : name(name) {
+        if (const char* old = std::getenv(name)) previous = old;
+        if (value != nullptr) setEnvironment(name, value);
+        else clearEnvironment(name);
+    }
+    ScopedEnvironment(const ScopedEnvironment&) = delete;
+    ScopedEnvironment& operator=(const ScopedEnvironment&) = delete;
+    ~ScopedEnvironment() {
+        if (previous) setEnvironment(name, *previous);
+        else clearEnvironment(name);
+    }
+
+private:
+    const char* name;
+    std::optional<std::string> previous;
+};
+
+std::vector<std::byte> computeDiskKey() {
+    ComputeRequest request(true);
+    std::vector<std::byte> key;
+    ShaderDiskCache::BuildKey(request.request, 32u, key);
+    return key;
+}
+
+CompiledVariant currentEntry(const std::vector<std::byte>& key) {
+    const auto path = ShaderDiskCache::EntryDirectory() / ShaderDiskCache::EntryName(key);
+    std::vector<std::byte> file;
+    require(ReadWholeFile(path, file), "the variant entry is not at " + path.string());
+    CompiledVariant variant;
+    require(ShaderDiskCache::DecodeEntry(file, key, variant) == ShaderDiskCache::LoadStatus::Loaded, "the variant entry is not current");
+    variant.artifact.spirv = variant.artifact.spirv.Copy();
+    require(variant.finalStepInput != SpirvContentHash{}, "the compiled variant did not record its final step input");
+    return variant;
+}
+
+CompiledVariant currentComputeEntry() {
+    return currentEntry(computeDiskKey());
+}
+
+void writeOlderComputeEntry(const CompiledVariant& variant) {
+    const auto key = computeDiskKey();
+    require(WriteFileAtomically(ShaderDiskCache::EntryDirectory() / ShaderDiskCache::EntryName(key), ShaderDiskCache::EncodeEntry(key, variant, ShaderDiskCache::FrontVersion() ^ 0x5au)), "cannot write the compute entry of an older front end");
+}
+
+SharedSpirv staleComputeWords() {
+    const auto key = computeDiskKey();
+    std::vector<std::byte> file;
+    require(ReadWholeFile(ShaderDiskCache::EntryDirectory() / ShaderDiskCache::EntryName(key), file), "the stale compute entry is missing");
+    CompiledVariant variant;
+    require(ShaderDiskCache::DecodeEntry(file, key, variant) == ShaderDiskCache::LoadStatus::Stale, "the compute entry is not from another front end");
+    return SharedSpirv(variant.artifact.spirv.Copy());
+}
+
+int runFrontEndProcess(std::string_view mode) {
+    const auto expected = staleComputeWords();
+    ComputeRequest cached(true);
+    const auto loaded = Recompile(cached.request);
+    ShaderDiskCache::Flush();
+    const auto totals = ShaderDiskCache::Totals();
+    const auto counts = "hits " + std::to_string(totals.hits) + ", misses " + std::to_string(totals.misses) + ", reused " + std::to_string(totals.frontReused) + ", rebuilt " + std::to_string(totals.frontRebuilt) + ", specialized hits " + std::to_string(totals.specializedHits) + ", misses " + std::to_string(totals.specializedMisses) + ", reused " + std::to_string(totals.specializedReused) + ", rebuilt " + std::to_string(totals.specializedRebuilt) + ", checks " + std::to_string(totals.reuseChecks) + ", mismatches " + std::to_string(totals.reuseMismatches);
+    require(totals.hits == 0 && totals.misses == 0 && totals.loadFailures == 0, std::string(mode) + ": the stale entry was not looked up as stale (" + counts + ")");
+    ComputeRequest fresh(false);
+    const auto compiled = Recompile(fresh.request);
+    if (mode == "--front-end-unchecked") {
+        require(totals.frontReused == 1 && totals.frontRebuilt == 0 && totals.reuseChecks == 0, std::string(mode) + ": " + counts);
+        require(std::ranges::equal(currentComputeEntry().artifact.spirv.Words(), expected.Words()), std::string(mode) + ": the kept final SPIR-V is not the cached one");
+        std::cout << "a matching input keeps the cached final SPIR-V even when it is wrong; only APS5_VERIFY_SHADER_REUSE finds that\n";
+        return 0;
+    }
+    requireSameResult(compiled, loaded, "reused against compiled");
+    require(std::ranges::equal(loaded.spirv.Words(), compiled.spirv.Words()), std::string(mode) + ": the final SPIR-V is not byte-identical to a fresh compile");
+    if (mode == "--front-end-reuse") require(totals.frontReused == 1 && totals.frontRebuilt == 0 && totals.reuseChecks == 0, std::string(mode) + ": " + counts);
+    if (mode == "--front-end-checked") require(totals.frontReused == 1 && totals.frontRebuilt == 0 && totals.reuseChecks == 1 && totals.reuseMismatches == 0, std::string(mode) + ": " + counts);
+    if (mode == "--front-end-rebuild") require(totals.frontReused == 0 && totals.frontRebuilt == 1 && totals.reuseChecks == 0, std::string(mode) + ": " + counts);
+    if (mode == "--front-end-verify") require(totals.frontReused == 0 && totals.frontRebuilt == 1 && totals.reuseChecks == 1 && totals.reuseMismatches == 1, std::string(mode) + ": " + counts);
+    const auto rewritten = currentComputeEntry();
+    require(std::ranges::equal(rewritten.artifact.spirv.Words(), expected.Words()) == (mode != "--front-end-verify"), std::string(mode) + ": the rewritten entry does not hold the expected final SPIR-V");
+    std::cout << mode << ": " << counts << "\n";
+    return 0;
+}
+
+struct EmbeddedVertexRequest {
+    std::vector<std::uint32_t> code{0xbe822100u, 0xf80008cfu, 0x0b0a0908u, 0xbf810000u};
+    std::array<std::uint32_t, 4> userData{0x10000000u, 1u, 0u, 0u};
+    std::array<std::uint32_t, 5> capabilities{spv::CapabilityShader, spv::CapabilityInt64, spv::CapabilityPhysicalStorageBufferAddresses, spv::CapabilityStorageBuffer8BitAccess, spv::CapabilityClipDistance};
+    std::array<std::string_view, 2> extensions{"SPV_KHR_physical_storage_buffer", "SPV_KHR_8bit_storage"};
+    RecompileRequest request{};
+
+    EmbeddedVertexRequest() {
+        request.shader = {ShaderStage::Vertex, 0x30000u, code, 0, {}};
+        request.context.waveSize = 64;
+        request.context.userData = userData;
+        auto& vertex = request.context.vertex.emplace();
+        vertex.resourcesNum = 1u;
+        vertex.resources[0].fields = {0x10000u, 16u << 16u, 64u, (22u << 12u) | 0xfacu};
+        vertex.resourcesDst[0] = {8u, 4u, 0u, 0u};
+        vertex.fetchAttribReg = 8;
+        vertex.fetchBufferReg = 10;
+        vertex.fetchEmbedded = true;
+        request.target.vulkanVersion = 0x00401000u;
+        request.target.spirvVersion = 0x00010300u;
+        request.target.subgroupSize = 32;
+        request.target.supportedCapabilities = capabilities;
+        request.target.supportedExtensions = extensions;
+        request.target.bdaAbiVersion = ShaderRecompiler::BdaAbi::Version;
+        request.layout.pushConstantSizeBytes = 128;
+        request.useCache = true;
+    }
+};
+
+struct ReuseCase {
+    std::string_view name;
+    bool vertex;
+    bool preparation;
+};
+
+constexpr std::array ReuseCases{ReuseCase{"vertex", true, false}, ReuseCase{"vertex-prepared", true, true}, ReuseCase{"compute-prepared", false, true}};
+
+template<typename TVisit>
+auto visitReuseRequest(const ReuseCase& reuse, const TVisit& visit) {
+    if (reuse.vertex) return visit(EmbeddedVertexRequest{}.request);
+    return visit(ComputeRequest(true).request);
+}
+
+std::vector<std::byte> reuseKey(const ReuseCase& reuse) {
+    return visitReuseRequest(reuse, [](const RecompileRequest& request) {
+        std::vector<std::byte> key;
+        ShaderDiskCache::BuildKey(request, 32u, key);
+        return key;
+    });
+}
+
+std::vector<std::uint32_t> prepareReuseCase(const ReuseCase& reuse) {
+    return visitReuseRequest(reuse, [&](const RecompileRequest& request) {
+        ShaderPreparationContext preparation;
+        const auto handle = PrepareShader(request, reuse.preparation ? &preparation : nullptr);
+        const auto& artifact = GetPreparedArtifact(*handle);
+        require(!artifact.vertexInputs.empty() == reuse.vertex, std::string(reuse.name) + ": the fixture does not take the embedded vertex step only for the vertex shader");
+        return artifact.spirv.Copy();
+    });
+}
+
+int runReuseCaseProcess(std::string_view argument) {
+    argument.remove_prefix(std::string_view("--reuse-case-").size());
+    const bool rebuild = argument.ends_with("-rebuild");
+    if (rebuild) argument.remove_suffix(std::string_view("-rebuild").size());
+    const auto reuse = std::ranges::find(ReuseCases, argument, &ReuseCase::name);
+    require(reuse != ReuseCases.end(), "unknown reuse case " + std::string(argument));
+    const auto words = prepareReuseCase(*reuse);
+    ShaderDiskCache::Flush();
+    const auto totals = ShaderDiskCache::Totals();
+    const auto counts = std::string(argument) + ": reused " + std::to_string(totals.frontReused) + ", rebuilt " + std::to_string(totals.frontRebuilt) + ", checks " + std::to_string(totals.reuseChecks) + ", mismatches " + std::to_string(totals.reuseMismatches);
+    require(totals.hits == 0 && totals.frontReused == (rebuild ? 0u : 1u) && totals.frontRebuilt == (rebuild ? 1u : 0u) && totals.reuseChecks == (rebuild ? 0u : 1u) && totals.reuseMismatches == 0, counts);
+    require(std::ranges::equal(currentEntry(reuseKey(*reuse)).artifact.spirv.Words(), words), counts + ": the entry written back holds other words");
+    std::cout << counts << "\n";
+    return 0;
+}
+
+void verifyReuseCases(const std::filesystem::path& self) {
+    ScopedEnvironment checks("APS5_VERIFY_SHADER_REUSE", "1");
+    for (const auto& reuse : ReuseCases) {
+        const auto key = reuseKey(reuse);
+        const auto path = ShaderDiskCache::EntryDirectory() / ShaderDiskCache::EntryName(key);
+        const auto words = prepareReuseCase(reuse);
+        ShaderDiskCache::Flush();
+        const auto original = currentEntry(key);
+        require(std::ranges::equal(original.artifact.spirv.Words(), words), std::string(reuse.name) + ": the stored entry holds other words");
+        const auto run = [&](const CompiledVariant& entry, const char* suffix) {
+            require(WriteFileAtomically(path, ShaderDiskCache::EncodeEntry(key, entry, ShaderDiskCache::FrontVersion() ^ 0x5au)), std::string(reuse.name) + ": cannot write the entry of an older front end");
+            const auto mode = "--reuse-case-" + std::string(reuse.name) + suffix;
+            require(RunSelf(self, mode.c_str()) == 0, "the process " + mode + " failed");
+            require(std::ranges::equal(currentEntry(key).artifact.spirv.Words(), words) && currentEntry(key).finalStepInput == original.finalStepInput, mode + ": the entry written back differs from the original");
+        };
+        run(original, "");
+        auto input = original;
+        input.finalStepInput.high ^= 1u;
+        run(input, "-rebuild");
+    }
+}
+
+void verifyReusablePartLayout() {
+    using namespace ShaderRecompiler::ShaderDiskCache;
+    require(EntryLayoutVersion == 2u && EntryHeaderBytes == 80u, "the entry layout version changed: update this expectation of the reusable part");
+    const SpirvContentHash input{0x0123456789abcdefull, 0xfedcba9876543210ull};
+    const auto expect = [&](std::span<const std::byte> file, std::size_t keyBytes, std::span<const std::uint32_t> words, bool variant) {
+        const auto hash = HashSpirvContent(words);
+        std::array<std::uint32_t, 8> sealed{};
+        const std::array<std::uint64_t, 4> bound{input.low, input.high, hash.low, hash.high};
+        for (std::size_t index = 0; index < bound.size(); ++index) {
+            sealed[index * 2u] = static_cast<std::uint32_t>(bound[index]);
+            sealed[index * 2u + 1u] = static_cast<std::uint32_t>(bound[index] >> 32u);
+        }
+        std::vector<std::byte> expected;
+        const auto put = [&](const auto& value) {
+            const auto bytes = std::as_bytes(std::span(&value, 1));
+            expected.insert(expected.end(), bytes.begin(), bytes.end());
+        };
+        put(input.low);
+        put(input.high);
+        put(HashSpirvWords(sealed, 0x5eed5ea100000001ull));
+        if (variant) {
+            put(std::uint32_t{1u});
+            put(std::uint32_t{0u});
+        }
+        put(static_cast<std::uint64_t>(words.size()));
+        if (variant) {
+            put(hash.low);
+            put(hash.high);
+            put(static_cast<std::uint64_t>(words.size_bytes()));
+        }
+        const auto bytes = std::as_bytes(words);
+        expected.insert(expected.end(), bytes.begin(), bytes.end());
+        require(entryFixedBytes(file) == expected.size() && std::ranges::equal(file.subspan(entryFixedOffset(keyBytes), expected.size()), expected),
+                "the reusable part of an entry changed its layout: raise EntryLayoutVersion and update this expectation");
+    };
+    SampleRequest sample;
+    const auto key = sample.Key();
+    auto variant = sampleVariant();
+    variant.finalStepInput = input;
+    variant.atomicLockTable = false;
+    {
+        ScopedZstdEnabled raw(false);
+        expect(EncodeEntry(key, variant), key.size(), variant.artifact.spirv.Words(), true);
+    }
+    const std::vector<std::byte> specializedKey{std::byte{0x73}, std::byte{0x70}, std::byte{0x65}, std::byte{0x63}, std::byte{0x4c}};
+    const std::vector<std::uint32_t> specializedWords{0x07230203u, 0x00010600u, 0u, 16u, 0u, 0x00020011u, 9u};
+    StoreSpecialized(specializedKey, specializedWords, input);
+    Flush();
+    const auto stored = StoredSpecializedKey(specializedKey);
+    std::vector<std::byte> file;
+    require(ReadWholeFile(EntryDirectory() / EntryName(stored), file), "cannot read the specialized layout entry");
+    expect(file, stored.size(), specializedWords, false);
+}
+
+void verifyFrontEndReuse(const std::filesystem::path& self) {
+#ifdef _WIN32
+    if (PosixReplaceUnsupported(ShaderDiskCache::EntryDirectory())) {
+        std::fprintf(stderr, "shader disk cache: %s has no POSIX rename (ERROR_INVALID_PARAMETER), so a mapped entry cannot be rewritten as from another front end there; skipping the front-end reuse checks\n", ShaderDiskCache::EntryDirectory().string().c_str());
+        return;
+    }
+#endif
+    const auto original = currentComputeEntry();
+    const auto run = [&](const char* mode, const CompiledVariant& entry, const char* verify) {
+        writeOlderComputeEntry(entry);
+        ScopedEnvironment checks("APS5_VERIFY_SHADER_REUSE", verify != nullptr ? verify : "0");
+        require(RunSelf(self, mode) == 0, std::string("the process ") + mode + " failed");
+    };
+    auto metadata = original;
+    metadata.artifact.descriptorFaults += 5u;
+    metadata.artifact.windowLaneGuards += 3u;
+    metadata.info.shaderHash ^= 0xabcdef00u;
+    run("--front-end-reuse", metadata, nullptr);
+    run("--front-end-checked", metadata, "1");
+    auto input = original;
+    input.finalStepInput.low ^= 1u;
+    run("--front-end-rebuild", input, nullptr);
+    auto corrupt = original;
+    auto words = corrupt.artifact.spirv.Copy();
+    words.at(2) ^= 0x5a5au;
+    corrupt.artifact.spirv = std::move(words);
+    run("--front-end-verify", corrupt, "1");
+    CompiledVariant verified;
+    require(ShaderDiskCache::Load(computeDiskKey(), verified) && std::ranges::equal(verified.artifact.spirv.Words(), original.artifact.spirv.Words()) && verified.finalStepInput == original.finalStepInput, "the checked mismatch did not replace the entry with the fresh final SPIR-V");
+    verified = CompiledVariant{};
+    run("--front-end-unchecked", corrupt, nullptr);
+    run("--front-end-reuse", original, nullptr);
+    CompiledVariant loaded;
+    require(ShaderDiskCache::Load(computeDiskKey(), loaded) && std::ranges::equal(loaded.artifact.spirv.Words(), original.artifact.spirv.Words()), "the reused entry was not written back as a plain hit");
+    loaded = CompiledVariant{};
+    verifyReuseCases(self);
+}
+
+std::vector<std::vector<std::byte>> specializedEntryKeys() {
+    constexpr std::string_view tag = "specialized-spirv";
+    std::vector<std::vector<std::byte>> keys;
+    for (const auto& entry : std::filesystem::directory_iterator(ShaderDiskCache::EntryDirectory())) {
+        if (entry.path().extension() != ".bin") continue;
+        std::vector<std::byte> file;
+        if (!ReadWholeFile(entry.path(), file) || file.size() < HeaderBytes) continue;
+        std::uint64_t keyBytes = 0;
+        std::memcpy(&keyBytes, file.data() + HeaderKeyBytesOffset, sizeof(keyBytes));
+        if (keyBytes < tag.size() || keyBytes > file.size() - HeaderBytes) continue;
+        if (std::memcmp(file.data() + HeaderBytes, tag.data(), tag.size()) != 0) continue;
+        keys.emplace_back(file.begin() + HeaderBytes, file.begin() + HeaderBytes + static_cast<std::ptrdiff_t>(keyBytes));
+    }
+    return keys;
+}
+
+std::vector<std::byte> bareSpecializedKey(const std::vector<std::byte>& stored) {
+    const auto suffix = ShaderDiskCache::StoredSpecializedKey({});
+    require(stored.size() >= suffix.size() && std::equal(suffix.begin(), suffix.end(), stored.end() - static_cast<std::ptrdiff_t>(suffix.size())), "a specialized entry's key does not end with this run's switches");
+    return {stored.begin(), stored.end() - static_cast<std::ptrdiff_t>(suffix.size())};
+}
+
+void writeOlderSpecialized(const std::vector<std::byte>& key, std::vector<std::uint32_t> words, SpirvContentHash input) {
+    ShaderDiskCache::StoreSpecialized(key, std::move(words), input);
+    ShaderDiskCache::Flush();
+    const auto stored = ShaderDiskCache::StoredSpecializedKey(key);
+    const auto path = ShaderDiskCache::EntryDirectory() / ShaderDiskCache::EntryName(stored);
+    std::vector<std::byte> file;
+    require(ReadWholeFile(path, file), "cannot read the specialized entry back");
+    restampFrontVersion(file, stored, ShaderDiskCache::FrontVersion() ^ 0x5au);
+    require(WriteFileAtomically(path, file), "cannot write the specialized entry of an older front end");
+}
+
+std::filesystem::path specializedReferencePath() {
+    return ShaderDiskCache::EntryDirectory().parent_path() / "specialized-reference.words";
+}
+
+int runSpecializedProcess(std::string_view mode) {
+    ComputeRequest cached(true);
+    const auto loaded = Recompile(cached.request);
+    ShaderDiskCache::Flush();
+    if (mode == "--specialized-module-seed") return 0;
+    if (mode == "--specialized-module-reference") {
+        require(WriteFileAtomically(specializedReferencePath(), std::as_bytes(std::span<const std::uint32_t>(loaded.spirv.Words()))), "cannot write the specialized reference");
+        return 0;
+    }
+    const auto totals = ShaderDiskCache::Totals();
+    const auto counts = "variant hits " + std::to_string(totals.hits) + ", specialized hits " + std::to_string(totals.specializedHits) + ", misses " + std::to_string(totals.specializedMisses) + ", load failures " + std::to_string(totals.specializedLoadFailures) + ", reused " + std::to_string(totals.specializedReused) + ", rebuilt " + std::to_string(totals.specializedRebuilt) + ", checks " + std::to_string(totals.reuseChecks) + ", mismatches " + std::to_string(totals.reuseMismatches);
+    require(totals.hits == 1 && totals.misses == 0, std::string(mode) + ": the variant was not a plain hit (" + counts + ")");
+    std::vector<std::byte> reference;
+    require(ReadWholeFile(specializedReferencePath(), reference), "the specialized reference is missing");
+    require(reference.size() == loaded.spirv.Words().size_bytes() && std::memcmp(reference.data(), loaded.spirv.Words().data(), reference.size()) == 0, std::string(mode) + ": the specialized SPIR-V is not byte-identical to a build without the specialized cache");
+    ComputeRequest fresh(false);
+    const auto compiled = Recompile(fresh.request);
+    requireSameResult(compiled, loaded, "specialized reuse against compiled");
+    const auto lookups = totals.specializedHits + totals.specializedMisses + totals.specializedLoadFailures + totals.specializedReused + totals.specializedRebuilt;
+    if (mode == "--specialized-module-reuse") require(totals.specializedReused >= 1 && totals.specializedRebuilt == 0 && totals.reuseChecks == 0, std::string(mode) + ": " + counts);
+    if (mode == "--specialized-module-rebuild") require(totals.specializedReused == 0 && totals.specializedRebuilt >= 1, std::string(mode) + ": " + counts);
+    if (mode == "--specialized-module-verify") require(totals.specializedReused == 0 && totals.specializedRebuilt >= 1 && totals.reuseMismatches >= 1 && totals.reuseChecks == totals.reuseMismatches, std::string(mode) + ": " + counts);
+    if (mode == "--specialized-module-bypass") require(lookups == 0, std::string(mode) + ": " + counts);
+    std::cout << mode << ": " << counts << "\n";
+    return 0;
+}
+
+void verifySpecializedReuse(const std::filesystem::path& self) {
+    const auto run = [&](const char* mode, const char* name, const char* value) {
+        ScopedEnvironment verify("APS5_VERIFY_SHADER_REUSE", "0");
+        ScopedEnvironment bypass("APS5_NO_SPECIALIZED_CACHE", nullptr);
+        std::optional<ScopedEnvironment> extra;
+        if (name != nullptr) extra.emplace(name, value);
+        require(RunSelf(self, mode) == 0, std::string("the process ") + mode + " failed");
+    };
+    for (const auto& key : specializedEntryKeys()) {
+        std::error_code error;
+        std::filesystem::remove(ShaderDiskCache::EntryDirectory() / ShaderDiskCache::EntryName(key), error);
+    }
+    run("--specialized-module-reference", "APS5_NO_SPECIALIZED_CACHE", "1");
+    require(specializedEntryKeys().empty(), "the reference build without the specialized cache wrote a specialized module");
+    run("--specialized-module-seed", nullptr, nullptr);
+    const auto keys = specializedEntryKeys();
+    require(!keys.empty(), "the compute request left no specialized module in the cache");
+    struct Original {
+        std::vector<std::byte> key;
+        std::vector<std::uint32_t> words;
+        SpirvContentHash input;
+    };
+    std::vector<Original> originals;
+    for (const auto& key : keys) {
+        Original original{bareSpecializedKey(key), {}, {}};
+        SharedSpirv words;
+        require(ShaderDiskCache::FindSpecialized(original.key, words, original.input) == ShaderDiskCache::LoadStatus::Loaded && original.input != SpirvContentHash{}, "a specialized module did not record its final step input");
+        original.words = words.Copy();
+        originals.push_back(std::move(original));
+    }
+    const auto requireRepaired = [&](const char* what) {
+        for (const auto& original : originals) {
+            SharedSpirv words;
+            SpirvContentHash input;
+            require(ShaderDiskCache::FindSpecialized(original.key, words, input) == ShaderDiskCache::LoadStatus::Loaded && words == original.words && input == original.input, std::string(what) + ": a specialized module was not left as a plain hit with its original words");
+        }
+    };
+    for (const auto& original : originals) writeOlderSpecialized(original.key, original.words, original.input);
+    run("--specialized-module-reuse", nullptr, nullptr);
+    requireRepaired("reuse");
+    for (const auto& original : originals) writeOlderSpecialized(original.key, original.words, {original.input.low ^ 1u, original.input.high});
+    run("--specialized-module-rebuild", nullptr, nullptr);
+    requireRepaired("rebuild");
+    for (const auto& original : originals) {
+        auto words = original.words;
+        words.at(2) ^= 0x5a5au;
+        writeOlderSpecialized(original.key, std::move(words), original.input);
+    }
+    run("--specialized-module-verify", "APS5_VERIFY_SHADER_REUSE", "1");
+    requireRepaired("checked mismatch");
+    run("--specialized-module-bypass", "APS5_NO_SPECIALIZED_CACHE", "1");
+}
+
+std::vector<std::byte> fixedRegion(const std::vector<std::byte>& file, std::size_t keyBytes) {
+    std::uint64_t fixedBytes = 0;
+    std::memcpy(&fixedBytes, file.data() + HeaderFixedBytesOffset, sizeof(fixedBytes));
+    const auto offset = entryFixedOffset(keyBytes);
+    return {file.begin() + static_cast<std::ptrdiff_t>(offset), file.begin() + static_cast<std::ptrdiff_t>(offset + fixedBytes)};
+}
+
+std::vector<std::byte> readEntry(const std::filesystem::path& path) {
+    std::vector<std::byte> file;
+    require(ReadWholeFile(path, file), "cannot read " + path.string());
+    return file;
+}
+
+void verifyEntryRefresh() {
+    using namespace ShaderRecompiler::ShaderDiskCache;
+    SampleRequest sample;
+    sample.code[1] ^= 0x13579bdfu;
+    const auto key = sample.Key();
+    const auto path = EntryDirectory() / EntryName(key);
+    auto variant = sampleVariant();
+    variant.finalStepInput = {0x3141u, 0x5926u};
+    const auto older = EncodeEntry(key, variant, FrontVersion() ^ 0x5au);
+    const auto oldFixed = fixedRegion(older, key.size());
+
+    require(WriteFileAtomically(path, older), "cannot write the stale entry");
+    auto before = Totals();
+    {
+        const auto refreshed = Refresh(key, variant);
+        require(refreshed != nullptr, "an entry with unchanged metadata was not refreshed in place");
+        require(refreshed->artifact.spirv.Mapped(), "a refreshed entry does not report its SPIR-V as mapped");
+    }
+    auto after = Totals();
+    auto file = readEntry(path);
+    CompiledVariant decoded;
+    require(file.size() == older.size() && fixedRegion(file, key.size()) == oldFixed && std::equal(file.begin() + HeaderBytes, file.end(), older.begin() + HeaderBytes), "a refresh with unchanged metadata changed more than the header");
+    require(after.bytesWritten - before.bytesWritten == HeaderBytes && after.refreshes == before.refreshes + 1 && after.writes == before.writes, "a refresh with unchanged metadata wrote more than the header");
+    require(DecodeEntry(file, key, decoded) == LoadStatus::Loaded, "a refreshed entry is not a plain hit");
+    requireSameVariant(variant, decoded, "refresh with unchanged metadata");
+
+    auto changed = variant;
+    changed.artifact.descriptorFaults += 1u;
+    const auto fixedEnd = entryFixedOffset(key.size()) + oldFixed.size();
+    const auto payloadOffset = (fixedEnd + 7u) / 8u * 8u;
+    const auto changedPayload = EncodeEntry(key, changed).size() - payloadOffset;
+    require(WriteFileAtomically(path, older), "cannot write the stale entry for changed metadata");
+    before = Totals();
+    require(Refresh(key, changed) != nullptr, "an entry with changed metadata was not refreshed in place");
+    after = Totals();
+    file = readEntry(path);
+    require(fixedRegion(file, key.size()) == oldFixed && after.bytesWritten - before.bytesWritten == HeaderBytes + changedPayload, "a refresh with changed metadata wrote more than the header and the metadata");
+    require(DecodeEntry(file, key, decoded) == LoadStatus::Loaded, "an entry refreshed with changed metadata is not a plain hit");
+    requireSameVariant(changed, decoded, "refresh with changed metadata");
+
+    auto longer = variant;
+    longer.artifact.parameterExports.insert(longer.artifact.parameterExports.end(), {11u, 12u, 13u, 14u, 15u, 16u});
+    require(WriteFileAtomically(path, older), "cannot write the stale entry for longer metadata");
+    require(Refresh(key, longer) != nullptr, "an entry with longer metadata was not refreshed in place");
+    file = readEntry(path);
+    require(file.size() > older.size() && fixedRegion(file, key.size()) == oldFixed && DecodeEntry(file, key, decoded) == LoadStatus::Loaded, "an entry refreshed with longer metadata is wrong");
+    requireSameVariant(longer, decoded, "refresh with longer metadata");
+
+    auto otherWords = variant;
+    auto words = otherWords.artifact.spirv.Copy();
+    words.at(4) ^= 1u;
+    otherWords.artifact.spirv = std::move(words);
+    const auto otherFile = EncodeEntry(key, otherWords, FrontVersion() ^ 0x5au);
+    require(WriteFileAtomically(path, otherFile), "cannot write the entry with other words");
+    require(Refresh(key, variant) == nullptr && readEntry(path) == otherFile, "a refresh patched an entry whose final SPIR-V is not the reused one");
+
+    auto damaged = older;
+    damaged[fixedEnd - 2u] ^= std::byte{0x10};
+    require(WriteFileAtomically(path, damaged), "cannot write the entry with damaged words");
+    require(Refresh(key, variant) == nullptr && readEntry(path) == damaged, "a refresh patched an entry whose final SPIR-V was damaged on disk");
+
+    auto first = variant;
+    first.artifact.descriptorFaults += 2u;
+    auto second = variant;
+    second.artifact.descriptorFaults += 3u;
+    require(WriteFileAtomically(path, older), "cannot write the stale entry two runs refresh");
+    bool interleaved = false;
+    std::shared_ptr<const CompiledVariant> secondRefresh;
+    SetRefreshProbe([&](const std::filesystem::path&) {
+        if (std::exchange(interleaved, true)) return;
+        secondRefresh = Refresh(key, second);
+    });
+    const auto firstRefresh = Refresh(key, first);
+    SetRefreshProbe({});
+    require(interleaved && secondRefresh != nullptr, "the second run did not refresh the entry between the first run's metadata and header writes");
+    CompiledVariant stale;
+    file = readEntry(path);
+    require(DecodeEntry(file, key, stale) == LoadStatus::Stale && stale.artifact.spirv == variant.artifact.spirv && stale.finalStepInput == variant.finalStepInput, "an entry left with one run's header over another run's metadata is not offered as stale with its words");
+    secondRefresh.reset();
+    require(firstRefresh == nullptr, "the run whose header ended over the other run's metadata reported a plain hit");
+    require(Persist(key, first) != nullptr && DecodeEntry(readEntry(path), key, decoded) == LoadStatus::Loaded, "the run that saw the mixed entry did not write it whole");
+    requireSameVariant(first, decoded, "whole write after two refreshes");
+
+    const auto current = EncodeEntry(key, changed);
+    require(current.size() == older.size(), "the changed metadata is not the same length");
+    auto oldHeaderNewPayload = older;
+    std::copy(current.begin() + static_cast<std::ptrdiff_t>(payloadOffset), current.end(), oldHeaderNewPayload.begin() + static_cast<std::ptrdiff_t>(payloadOffset));
+    require(DecodeEntry(oldHeaderNewPayload, key, stale) == LoadStatus::Stale && stale.artifact.spirv == variant.artifact.spirv, "an entry whose header write was lost is not offered as stale with its words");
+    auto newHeaderOldPayload = current;
+    std::copy(older.begin() + static_cast<std::ptrdiff_t>(payloadOffset), older.end(), newHeaderOldPayload.begin() + static_cast<std::ptrdiff_t>(payloadOffset));
+    require(DecodeEntry(newHeaderOldPayload, key, stale) == LoadStatus::Stale && stale.artifact.spirv == variant.artifact.spirv, "an entry whose header does not match its metadata is not offered as stale with its words");
+    auto newHeaderBrokenWords = newHeaderOldPayload;
+    newHeaderBrokenWords[fixedEnd - 2u] ^= std::byte{0x10};
+    require(DecodeEntry(newHeaderBrokenWords, key, stale) == LoadStatus::Rejected, "an entry whose metadata and words both disagree with its header is offered for reuse");
+    for (std::size_t split = 4; split < HeaderBytes; split += 4) {
+        auto torn = older;
+        std::copy(current.begin(), current.begin() + static_cast<std::ptrdiff_t>(split), torn.begin());
+        auto tornNewPayload = current;
+        std::copy(older.begin() + static_cast<std::ptrdiff_t>(split), older.begin() + HeaderBytes, tornNewPayload.begin() + static_cast<std::ptrdiff_t>(split));
+        for (const auto* candidate : {&torn, &tornNewPayload}) {
+            const auto status = DecodeEntry(*candidate, key, stale);
+            require(status == LoadStatus::Rejected || (status == LoadStatus::Stale && stale.artifact.spirv == variant.artifact.spirv), "a header torn at byte " + std::to_string(split) + " is accepted as current");
+        }
+    }
+
+    const auto longerOlder = EncodeEntry(key, longer, FrontVersion() ^ 0x5au);
+    const auto longerFixed = fixedRegion(longerOlder, key.size());
+    require(WriteFileAtomically(path, longerOlder), "cannot write the longer stale entry");
+    CompiledVariant held;
+    require(Find(key, held) == LoadStatus::Stale, "the longer stale entry is not stale");
+    const auto heldWords = held.artifact.spirv.Copy();
+    const auto shorterPayload = EncodeEntry(key, variant).size() - payloadOffset;
+    before = Totals();
+    require(Refresh(key, variant) != nullptr, "a refresh with shorter metadata under a mapping was not done in place");
+    after = Totals();
+    auto slack = readEntry(path);
+    require(slack.size() == longerOlder.size() && fixedRegion(slack, key.size()) == longerFixed && after.bytesWritten - before.bytesWritten == HeaderBytes + shorterPayload, "a refresh with shorter metadata changed the file length or the final SPIR-V");
+    require(DecodeEntry(slack, key, decoded) == LoadStatus::Loaded, "an entry refreshed with shorter metadata is not a plain hit");
+    requireSameVariant(variant, decoded, "refresh with shorter metadata");
+    require(std::ranges::equal(held.artifact.spirv.Words(), heldWords), "a refresh changed the words of an open mapping");
+    held = CompiledVariant{};
+    auto garbage = slack;
+    for (auto index = payloadOffset + shorterPayload; index < garbage.size(); ++index) garbage[index] = static_cast<std::byte>(index * 29u + 3u);
+    require(DecodeEntry(garbage, key, decoded) == LoadStatus::Loaded, "an entry with garbage after its metadata does not load");
+    auto longest = variant;
+    longest.artifact.parameterExports.insert(longest.artifact.parameterExports.end(), 24u, 7u);
+    restampFrontVersion(slack, key, FrontVersion() ^ 0x5au);
+    require(WriteFileAtomically(path, slack), "cannot write the stale entry with slack");
+    require(Refresh(key, longest) != nullptr, "a refresh with longer metadata over slack was not done in place");
+    auto grown = readEntry(path);
+    require(grown.size() == std::max(slack.size(), EncodeEntry(key, longest).size()) && fixedRegion(grown, key.size()) == longerFixed && DecodeEntry(grown, key, decoded) == LoadStatus::Loaded, "a refresh over slack shrank the file, rewrote the final SPIR-V or does not load");
+    requireSameVariant(longest, decoded, "refresh over slack");
+    require(Persist(key, variant) != nullptr && readEntry(path).size() == EncodeEntry(key, variant).size(), "a whole write did not remove the slack");
+
+    bool replacesOpenEntries = true;
+#ifdef _WIN32
+    if (PosixReplaceUnsupported(path.parent_path())) {
+        std::fprintf(stderr, "shader disk cache: %s has no POSIX rename (ERROR_INVALID_PARAMETER), so an entry cannot be replaced while a refresh patches it; skipping those cases\n", path.parent_path().string().c_str());
+        replacesOpenEntries = false;
+    }
+#endif
+    if (replacesOpenEntries) {
+        require(WriteFileAtomically(path, older), "cannot write the stale entry to be replaced");
+        auto replacement = variant;
+        replacement.artifact.descriptorFaults += 7u;
+        const auto replacementFile = EncodeEntry(key, replacement);
+        SetRefreshProbe([&](const std::filesystem::path& patched) { require(WriteFileAtomically(patched, replacementFile), "cannot replace the entry during its refresh"); });
+        const auto raced = Refresh(key, variant);
+        SetRefreshProbe({});
+        require(raced == nullptr && readEntry(path) == replacementFile, "a refresh of an entry replaced while it was patched reported success");
+    }
+
+    const std::vector<std::byte> specializedKey{std::byte{0x73}, std::byte{0x70}, std::byte{0x65}, std::byte{0x63}, std::byte{0x52}};
+    const std::vector<std::uint32_t> specializedWords{0x07230203u, 0x00010600u, 0u, 16u, 0u, 0x00020011u, 5u};
+    StoreSpecialized(specializedKey, specializedWords, {0x99u, 0xaau});
+    Flush();
+    const auto specializedPath = EntryDirectory() / EntryName(StoredSpecializedKey(specializedKey));
+    auto specializedFile = readEntry(specializedPath);
+    restampFrontVersion(specializedFile, StoredSpecializedKey(specializedKey), FrontVersion() ^ 0x5au);
+    require(WriteFileAtomically(specializedPath, specializedFile), "cannot write the stale specialized entry");
+    SharedSpirv offered;
+    SpirvContentHash offeredInput;
+    require(FindSpecialized(specializedKey, offered, offeredInput) == LoadStatus::Stale && offered.Mapped(), "a stale specialized module was copied instead of mapped from its entry");
+    before = Totals();
+    require(RefreshSpecialized(specializedKey, offered.Words(), {0x99u, 0xaau}), "a reused specialized module was not refreshed in place");
+    after = Totals();
+    require(offered == specializedWords, "refreshing the entry of a live specialized module changed its words");
+    offered = SharedSpirv{};
+    const auto refreshedSpecialized = readEntry(specializedPath);
+    require(after.bytesWritten - before.bytesWritten == HeaderBytes && std::equal(refreshedSpecialized.begin() + HeaderBytes, refreshedSpecialized.end(), specializedFile.begin() + HeaderBytes), "a specialized refresh wrote more than the header");
+    SharedSpirv loadedWords;
+    require(LoadSpecialized(specializedKey, loadedWords) && loadedWords == specializedWords, "a refreshed specialized module is not a plain hit");
+    loadedWords = SharedSpirv{};
+
+    auto damagedSpecialized = specializedFile;
+    damagedSpecialized[entryFixedOffset(StoredSpecializedKey(specializedKey).size()) + 4u * sizeof(std::uint64_t) + sizeof(std::uint32_t)] ^= std::byte{0x10};
+    require(WriteFileAtomically(specializedPath, damagedSpecialized), "cannot write the specialized entry with damaged words");
+    require(!RefreshSpecialized(specializedKey, specializedWords, {0x99u, 0xaau}) && readEntry(specializedPath) == damagedSpecialized, "a specialized refresh patched the header over words damaged on disk");
+
+    if (!replacesOpenEntries) return;
+    auto otherSpecializedWords = specializedWords;
+    otherSpecializedWords.back() = 6u;
+    StoreSpecialized(specializedKey, otherSpecializedWords, {0x99u, 0xabu});
+    Flush();
+    const auto replacementSpecialized = readEntry(specializedPath);
+    require(WriteFileAtomically(specializedPath, specializedFile), "cannot write the stale specialized entry to be replaced");
+    SetRefreshProbe([&](const std::filesystem::path& patched) { require(WriteFileAtomically(patched, replacementSpecialized), "cannot replace the specialized entry during its refresh"); });
+    const bool racedSpecialized = RefreshSpecialized(specializedKey, specializedWords, {0x99u, 0xaau});
+    SetRefreshProbe({});
+    require(!racedSpecialized && readEntry(specializedPath) == replacementSpecialized, "a specialized refresh of an entry replaced while it was patched reported success");
+}
+
 void verifyCachedDepthFormats(const SpirvTarget& target, const ShaderComputeStageInfo& compute, bool warm) {
     constexpr std::array code{0x34020087u, 0xe0301000u, 0x80000201u, 0xe0301004u, 0x80000301u, 0xe0301018u, 0x80000801u, 0xbf8c3f70u,
                               0x7e280308u, 0x7e2a0302u, 0x7e2c0303u, 0xf0bc0108u, 0x00610c14u, 0xbf8c3f70u, 0xe0701020u, 0x80000c01u, 0xbf810000u};
@@ -4654,6 +5411,9 @@ int main(int argc, char** argv) {
         }
         if (argc == 2 && std::string_view(argv[1]) == "--large-file") return runLargeFileWrite();
         if (argc == 2 && std::string_view(argv[1]) == "--load") return runLoadingProcess();
+        if (argc == 2 && std::string_view(argv[1]).starts_with("--front-end-")) return runFrontEndProcess(argv[1]);
+        if (argc == 2 && std::string_view(argv[1]).starts_with("--reuse-case-")) return runReuseCaseProcess(argv[1]);
+        if (argc == 2 && std::string_view(argv[1]).starts_with("--specialized-module-")) return runSpecializedProcess(argv[1]);
         if (argc == 2 && std::string_view(argv[1]) == "--load-prebuilt") return runPrebuiltLoadingProcess();
         if (argc == 2 && std::string_view(argv[1]) == "--no-failure-memo") return runWithoutFailureMemo();
         if (argc == 3 && std::string_view(argv[1]) == "--specialized-switch") return runSwitchedSpecialized(argv[2]);
@@ -4700,6 +5460,11 @@ int main(int argc, char** argv) {
         require(RunSelf(ArgumentPath(argv, 0), "--seed-image-components") == 0, "could not seed the image component cache");
         require(RunSelf(ArgumentPath(argv, 0), "--load-image-components") == 0, "could not reuse the image component cache");
         verifyAcrossProcesses(ArgumentPath(argv, 0));
+        verifyFrontEndVersions();
+        verifyReusablePartLayout();
+        verifyFrontEndReuse(ArgumentPath(argv, 0));
+        verifySpecializedReuse(ArgumentPath(argv, 0));
+        verifyEntryRefresh();
         verifySpecializedSwitchesNeutral(ArgumentPath(argv, 0));
         verifyPrebuiltAcrossProcesses(ArgumentPath(argv, 0), directory);
         verifyPlanAcrossProcesses(ArgumentPath(argv, 0));
