@@ -555,7 +555,7 @@ private:
         case ArgumentType::Pointer:
             return pointer(p, width, precision);
         case ArgumentType::Double:
-            return floating(p);
+            return floating(p, width, precision);
         case ArgumentType::IntegerPointer:
             count(p);
             return true;
@@ -683,23 +683,17 @@ private:
         return true;
     }
 
-    bool floating(const Parameter& p) {
+    bool floating(const Parameter& p, std::int64_t width, std::int64_t precision) {
         std::array<char, 32> formatBuffer{};
         formatBuffer[0] = '%';
         std::size_t position = 1;
         std::size_t left = formatBuffer.size() - 1;
-        std::int64_t width = -1;
-        if (p.flags & FlagWidth) width = p.width;
-        else if (p.flags & FlagWidthParam) width = Signed(referenced(p.width).data);
-        std::int64_t precision = -1;
-        if (p.flags & FlagPrecision) precision = p.precision;
-        else if (p.flags & FlagPrecisionParam) precision = Signed(referenced(p.precision).data);
         if (p.flags & FlagLeft) formatBuffer[position++] = '-';
         if (p.flags & FlagShowSign) formatBuffer[position++] = '+';
         if (p.flags & FlagSpace) formatBuffer[position++] = ' ';
         if (p.flags & FlagAlt) formatBuffer[position++] = '#';
         left -= position - 1;
-        if (width >= 0) {
+        if (width > 0) {
             if (width >= static_cast<std::int64_t>(WorkSize)) width = static_cast<std::int64_t>(WorkSize) - 1;
             const int length = std::snprintf(&formatBuffer[position], left, "%lld", static_cast<long long>(width));
             position += static_cast<std::size_t>(length);
