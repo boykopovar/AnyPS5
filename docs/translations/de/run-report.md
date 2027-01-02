@@ -97,7 +97,7 @@ Dasselbe Beispiel zeigt `Rendering: 12580 frames, 41.50 average FPS` ohne Zeile 
 | `recovered` | True für einen Bericht, der rekonstruiert wurde, nachdem der Lauf endete, ohne einen zu schreiben. In diesem Fall verlangt das Schema in Version 1, dass `exit` gleich `killed`, `exitCode` gleich `null` und `stop.reason` gleich `unclean-unknown` ist. |
 | `incomplete` | Die Laufzeitumgebung setzt dieses Flag, wenn sie eine Beobachtung verwirft. Das Schema verlangt außerdem, dass es für jeden wiederhergestellten Bericht true ist. |
 
-Die aktuelle Laufzeitumgebung schreibt keinen Bericht, wenn ein Lauf beendet wird oder abstürzt. Das synthetische Beispiel `killed-recovered.json` veranschaulicht einen wiederhergestellten Bericht, den das Schema in Version 1 akzeptiert. Das Zusammenfassungswerkzeug liest dieses Beispiel und gibt `Result: killed` sowie eine Wiederherstellungswarnung aus.
+Die aktuelle Laufzeitumgebung schreibt keinen Bericht, wenn ein Lauf zwangsweise beendet wird oder abstürzt. Das synthetische Beispiel `killed-recovered.json` veranschaulicht einen wiederhergestellten Bericht, den das Schema in Version 1 akzeptiert. Das Zusammenfassungswerkzeug liest dieses Beispiel und gibt `Result: killed` sowie eine Wiederherstellungswarnung aus.
 
 ## Laufrezept
 
