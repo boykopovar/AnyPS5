@@ -88,12 +88,16 @@ void TestZoomAtTheFirstLayout() {
         NetworkScene scene;
         scene.RunURL("zoom.html");
         WKViewSetPageScaleFactor(scene.view, 2);
-        if (goesBack) scene.RunURL("next.html");
+        if (goesBack) {
+            scene.RunURL("next.html");
+            WKPageTerminate(scene.page);
+            scene.Reload();
+        }
         server->TakeRequests();
         (goesBack ? WKPageGoBack : WKPageReload)(scene.page);
         scene.RunUntil({"\nparsed"});
         WKViewSetPageScaleFactor(scene.view, 3);
-        WaitForRequests(3);
+        WaitUntil([] { return std::ranges::count(server->TakeRequests(), std::string("zoom.css"), &PathOf) != 0; }, __LINE__);
         server->Release();
         WaitUntil([] { return OpenConnections() == 3 && server->waitingAnswers == 3; }, __LINE__);
         RunUntilIdle();
@@ -101,8 +105,8 @@ void TestZoomAtTheFirstLayout() {
         WKPageStopLoading(scene.page);
         RunUntilIdle();
         Require(WKPageGetScaleFactor(scene.page) == 2);
+        WaitUntil([] { return server->waitingAnswers == 0; }, __LINE__);
     }
-    WaitUntil([] { return server->waitingAnswers == 0; }, __LINE__);
 }
 
 void TestPreloadsAfterTheLoad() {
