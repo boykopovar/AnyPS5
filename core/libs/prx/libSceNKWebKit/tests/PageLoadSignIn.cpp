@@ -63,10 +63,9 @@ void TestReloads() {
             RequireText(visit(), again);
             requireHeader(scene, "Cache-Control", header, isKept ? 1 : 2);
         };
-        const bool sendsMore = Program() >= ProgramSdk::Sdk900;
         requireVisit([&] { return scene.VisitAgain(&WKPageReload, answers); }, "-");
         requireVisit([&] { return scene.Visit(path, answers); }, "max-age=0");
-        requireVisit([&] { return scene.VisitAgain(&WKPageReloadFromOrigin, answers); }, sendsMore ? "no-cache" : "-");
+        requireVisit([&] { return scene.VisitAgain(&WKPageReloadFromOrigin, answers); }, "max-age=0");
         requireVisit([&] { return scene.Visit(path, answers); }, "no-cache");
         scene.Visit("a.html");
         serve();
