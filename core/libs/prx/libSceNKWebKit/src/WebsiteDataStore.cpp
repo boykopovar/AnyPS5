@@ -4,7 +4,7 @@
 namespace NKWebKit {
 
 const Retained<Object>& DefaultWebsiteDataStore() {
-    static const Retained<Object> store = Make<WebsiteDataStore>();
+    static const auto& store = *new const Retained<Object>(Make<WebsiteDataStore>());
     return store;
 }
 

@@ -67,9 +67,11 @@
 #include "prx/libSceNKWebKit/include/JsonExports.hpp"
 #include "prx/libSceNKWebKit/src/WtfJsonAccess.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <cstddef>
 #include <limits>
 #include <memory>
@@ -84,6 +86,28 @@ using NKWebKit::InspectorAbi::ScriptCallFrame;
 using NKWebKit::InspectorAbi::ScriptCallStack;
 using NKWebKit::InspectorAbi::ScriptCallStackRef;
 using NKWebKit::InspectorAbi::WithScriptCallStackLayout;
+using NKWebKit::WtfAbi::StringImpl;
+
+struct ErrnoGuard {
+    int savedErrno = errno;
+    ~ErrnoGuard() noexcept { errno = savedErrno; }
+};
+
+template<typename T>
+T ReadGuest(const T* source, const char* caller) {
+    T value{};
+    const ErrnoGuard saved;
+    if (!GuestCopyIn_nid_no_patch(&value, source, sizeof(value)))
+        GuestFault_nid_no_patch(caller);
+    return value;
+}
+
+void RequireWritable(void* destination, std::size_t size, const char* caller) {
+    const ErrnoGuard saved;
+    const GuestArena::HostWrite guard(destination, size);
+    if (!guard.Open() || !GuestWritable_nid_no_patch(destination, size))
+        GuestFault_nid_no_patch(caller);
+}
 
 ScriptCallStack& Checked(ScriptCallStack* stack) {
     if (!stack) throw std::invalid_argument("null Inspector::ScriptCallStack");
@@ -104,8 +128,9 @@ const ScriptCallFrame* FrameAt(const ScriptCallStack& stack, std::size_t index) 
     return WithScriptCallStackLayout([&]<typename Stack>(std::type_identity<Stack>) { return reinterpret_cast<const ScriptCallFrame*>(&reinterpret_cast<const Stack&>(stack).frames.buffer[index]); });
 }
 
-void Construct(ScriptCallStack& self) {
-    WithScriptCallStackLayout([&self]<typename Stack>(std::type_identity<Stack>) {
+void Construct(ScriptCallStack& self, const char* caller) {
+    WithScriptCallStackLayout([&self, caller]<typename Stack>(std::type_identity<Stack>) {
+        RequireWritable(&self, sizeof(Stack), caller);
         auto& stack = reinterpret_cast<Stack&>(self);
         stack.refCount = 1;
         stack.frames = {};
@@ -116,10 +141,13 @@ void Construct(ScriptCallStack& self) {
     });
 }
 
-void Destroy(ScriptCallStack& self) {
-    WithScriptCallStackLayout([&self]<typename Stack>(std::type_identity<Stack>) {
+void Destroy(ScriptCallStack& self, const char* caller) {
+    WithScriptCallStackLayout([&self, caller]<typename Stack>(std::type_identity<Stack>) {
+        const Stack snapshot = ReadGuest(reinterpret_cast<const Stack*>(&self), caller);
+        CheckFrames(snapshot);
+        RequireWritable(&self, sizeof(Stack), caller);
+        if (snapshot.frames.size) RequireWritable(snapshot.frames.buffer, snapshot.frames.size * sizeof(*snapshot.frames.buffer), caller);
         auto& stack = reinterpret_cast<Stack&>(self);
-        CheckFrames(stack);
         if constexpr (std::is_same_v<Stack, ScriptCallStack>) NKWebKit::InspectorAbi::Release(std::exchange(stack.parentStackTrace, nullptr));
         auto& frames = stack.frames;
         std::destroy_n(frames.buffer, frames.size);
@@ -129,6 +157,7 @@ void Destroy(ScriptCallStack& self) {
 
 template<typename Stack>
 bool LoadStack(Stack& stack, const ScriptCallStack* source) {
+    const ErrnoGuard saved;
     if (!GuestCopyIn_nid_no_patch(&stack, source, sizeof(stack))) return false;
     CheckFrames(stack);
     return true;
@@ -136,6 +165,7 @@ bool LoadStack(Stack& stack, const ScriptCallStack* source) {
 
 template<typename Frame>
 bool LoadFrames(unsigned char* destination, const Frame* source, std::size_t count) {
+    const ErrnoGuard saved;
     return GuestCopyIn_nid_no_patch(destination, source, count * sizeof(Frame));
 }
 
@@ -192,7 +222,7 @@ void Release(ScriptCallStack* stack) {
         if (refCount.compare_exchange_weak(count, 0, std::memory_order_acq_rel, std::memory_order_relaxed))
             break;
     }
-    Destroy(*stack);
+    Destroy(*stack, __func__);
     _ZN3WTF8fastFreeEPv(stack);
 }
 
@@ -207,50 +237,65 @@ extern "C" {
 ScriptCallStackRef APS5_VABI _ZN9Inspector15ScriptCallStack6createEv() {
     const std::size_t size = WithScriptCallStackLayout([]<typename Stack>(std::type_identity<Stack>) { return sizeof(Stack); });
     auto* stack = static_cast<ScriptCallStack*>(_ZN3WTF10fastMallocEm(size));
-    Construct(*stack);
+    Construct(*stack, __func__);
     return ScriptCallStackRef(stack);
 }
 
 void APS5_VABI _ZN9Inspector15ScriptCallStackC1Ev(ScriptCallStack* self) {
-    Construct(Checked(self));
+    Construct(Checked(self), __func__);
 }
 
 void APS5_VABI _ZN9Inspector15ScriptCallStackC2Ev(ScriptCallStack* self) {
-    Construct(Checked(self));
+    Construct(Checked(self), __func__);
 }
 
 void APS5_VABI _ZN9Inspector15ScriptCallStackD1Ev(ScriptCallStack* self) {
-    Destroy(Checked(self));
+    Destroy(Checked(self), __func__);
 }
 
 void APS5_VABI _ZN9Inspector15ScriptCallStackD2Ev(ScriptCallStack* self) {
-    Destroy(Checked(self));
+    Destroy(Checked(self), __func__);
 }
 
 const ScriptCallFrame& APS5_VABI _ZNK9Inspector15ScriptCallStack2atEm(const ScriptCallStack* self, std::size_t index) {
-    const auto& stack = Checked(self);
-    CheckFrames(stack);
-    if (index >= stack.frames.size) throw std::out_of_range("Inspector::ScriptCallStack::at");
-    return *FrameAt(stack, index);
+    Checked(self);
+    const char* const caller = __func__;
+    return *WithScriptCallStackLayout([self, index, caller]<typename Stack>(std::type_identity<Stack>) -> const ScriptCallFrame* {
+        const Stack stack = ReadGuest(reinterpret_cast<const Stack*>(self), caller);
+        CheckFrames(stack);
+        if (index >= stack.frames.size) throw std::out_of_range("Inspector::ScriptCallStack::at");
+        return reinterpret_cast<const ScriptCallFrame*>(&stack.frames.buffer[index]);
+    });
 }
 
 NKWebKit::JsonAbi::Ref<NKWebKit::JsonAbi::Array> APS5_VABI _ZNK9Inspector15ScriptCallStack19buildInspectorArrayEv(const ScriptCallStack* self) {
-    const auto& stack = Checked(self);
-    CheckFrames(stack);
+    Checked(self);
+    const char* const caller = __func__;
     auto frames = _ZN3WTF8JSONImpl5Array6createEv();
-    for (unsigned i = 0; i < stack.frames.size; ++i)
-        NKWebKit::JsonAbi::PushValue(*frames, _ZNK9Inspector15ScriptCallFrame20buildInspectorObjectEv(FrameAt(stack, i)));
+    WithScriptCallStackLayout([self, &frames, caller]<typename Stack>(std::type_identity<Stack>) {
+        const Stack stack = ReadGuest(reinterpret_cast<const Stack*>(self), caller);
+        CheckFrames(stack);
+        for (unsigned i = 0; i < stack.frames.size; ++i)
+            NKWebKit::JsonAbi::PushValue(*frames, _ZNK9Inspector15ScriptCallFrame20buildInspectorObjectEv(reinterpret_cast<const ScriptCallFrame*>(&stack.frames.buffer[i])));
+    });
     return frames;
 }
 
 const ScriptCallFrame* APS5_VABI _ZNK9Inspector15ScriptCallStack23firstNonNativeCallFrameEv(const ScriptCallStack* self) {
-    const auto& stack = Checked(self);
-    CheckFrames(stack);
-    for (unsigned i = 0; i < stack.frames.size; ++i) {
-        const auto* frame = FrameAt(stack, i);
-        if (!NKWebKit::InspectorAbi::IsNative(frame->scriptName)) return frame;
-    }
-    return nullptr;
+    Checked(self);
+    const char* const caller = __func__;
+    static constexpr unsigned char nativeCode[] = "[native code]";
+    return WithScriptCallStackLayout([self, caller]<typename Stack>(std::type_identity<Stack>) -> const ScriptCallFrame* {
+        const Stack stack = ReadGuest(reinterpret_cast<const Stack*>(self), caller);
+        CheckFrames(stack);
+        for (unsigned i = 0; i < stack.frames.size; ++i) {
+            const auto* const frame = &stack.frames.buffer[i];
+            StringImpl* const impl = ReadGuest(&frame->scriptName.impl, caller);
+            if (!_ZN3WTF5equalEPKNS_10StringImplEPKhj(impl, nativeCode, 13))
+                return reinterpret_cast<const ScriptCallFrame*>(frame);
+        }
+        return nullptr;
+    });
 }
 
 bool APS5_VABI _ZNK9Inspector15ScriptCallStack7isEqualEPS0_(const ScriptCallStack* self, ScriptCallStack* other) {

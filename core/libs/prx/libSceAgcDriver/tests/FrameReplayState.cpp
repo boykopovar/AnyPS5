@@ -80,7 +80,7 @@ std::byte* allocate(std::size_t size, bool gpu = true) {
 
 void collectGroups(Replay& replay) {
     for (const auto& chunk : replay.reader.Chunks()) {
-        if (chunk.kind == FrameMemoryKind::Delta) replay.groups[chunk.group].push_back(&chunk);
+        if (chunk.kind == FrameMemoryKind::Delta) replay.addDelta(chunk);
     }
 }
 
@@ -1705,6 +1705,26 @@ constexpr std::size_t FilledBytes = 4096;
 std::atomic<std::byte*> pendingFill{nullptr};
 std::atomic<int> landedFills{0};
 
+struct DirectViews {
+    static constexpr std::size_t Bytes = 65536;
+    std::int64_t physical = -1;
+    void* first = nullptr;
+    void* second = nullptr;
+
+    void Map() {
+        check(sceKernelAllocateMainDirectMemory(Bytes, Bytes, 0, &physical) == 0, "could not allocate shared direct memory");
+        check(sceKernelMapDirectMemory(&first, Bytes, 0x33, 0, physical, Bytes) == 0, "could not map the first view");
+        check(sceKernelMapDirectMemory(&second, Bytes, 0x33, 0, physical, Bytes) == 0, "could not map the second view");
+        check(first != second, "the direct-memory views have the same guest address");
+    }
+
+    ~DirectViews() {
+        if (second != nullptr) sceKernelMunmap(address(second), Bytes);
+        if (first != nullptr) sceKernelMunmap(address(first), Bytes);
+        if (physical >= 0) sceKernelReleaseDirectMemory(physical, Bytes);
+    }
+};
+
 void landPendingFill(std::uint64_t begin, std::size_t bytes) {
     auto* const fill = pendingFill.load();
     if (fill == nullptr || begin >= address(fill) + FilledBytes || address(fill) >= begin + bytes) return;
@@ -1713,21 +1733,31 @@ void landPendingFill(std::uint64_t begin, std::size_t bytes) {
     ++landedFills;
 }
 
-void testGpuWriteBeforeDelta(const std::filesystem::path& directory) {
-    auto* bytes = allocate(FrameCaptureWriter::BlockBytes);
-    std::fill_n(bytes, FrameCaptureWriter::BlockBytes, std::byte{0x11});
-    auto* page = bytes + FilledBytes;
+void testGpuWriteBeforeDelta(const std::filesystem::path& directory, bool aliased, bool pace) {
+    DirectViews views;
+    if (aliased) views.Map();
+    auto* const bytes = aliased ? static_cast<std::byte*>(views.first) : allocate(FrameCaptureWriter::BlockBytes);
+    auto* const page = bytes + FilledBytes;
+    auto* const destination = aliased ? static_cast<std::byte*>(views.second) + FilledBytes : page;
+    std::fill_n(page, FilledBytes, std::byte{0x11});
+    check(*destination == std::byte{0x11}, "the delta view cannot see the initial contents");
     const std::vector<std::byte> cleared(FilledBytes);
     {
         FrameCaptureWriter writer(directory);
-        writer.WriteDelta(1, 0, address(page), cleared);
+        writer.WriteDelta(1, 0, address(destination), cleared);
         writer.Finish("{}");
     }
     const FrameCaptureReader reader(directory);
     Options options;
-    options.pace = false;
+    options.pace = pace;
     options.release = false;
+    options.strict = pace;
     Replay replay{options, reader};
+    replay.recording = true;
+    if (aliased) {
+        replay.aliases.Add(address(views.first), DirectViews::Bytes, address(views.first));
+        replay.aliases.Add(address(views.second), DirectViews::Bytes, address(views.first));
+    }
     collectGroups(replay);
     struct ActiveRecorder {
         std::unique_ptr<AgcDriver::Graphics::Recorder> recorder;
@@ -1752,6 +1782,108 @@ void testGpuWriteBeforeDelta(const std::filesystem::path& directory) {
     check(landedFills.load() == 1, "the GPU write pending over the page never landed, so the test did not exercise the replay's order");
     const auto stale = std::find_if(replayed.begin(), replayed.end(), [](std::byte value) { return value != std::byte{0}; });
     if (stale != replayed.end()) throw std::runtime_error("the replay restored a memory delta while a GPU write over its range was still pending, and the next read landed that write over it: the page holds byte " + std::to_string(static_cast<int>(*stale)) + ", not the 0 the capture recorded after the write");
+    if (aliased) {
+        constexpr std::size_t WordBytes = sizeof(std::uint32_t);
+        pendingFill = page;
+        replay.releaseStaged({{address(destination), std::vector<std::byte>(WordBytes)}});
+        AgcDriver::GuestMemory::ReadCommitted(address(page), replayed);
+        check(landedFills.load() == 2 && std::ranges::all_of(std::span(replayed).first(WordBytes), [](auto byte) { return byte == std::byte{0}; }),
+            "a pending write through the peer view overwrote the staged word");
+    }
+}
+
+std::uint64_t snapshotPeer = 0;
+std::byte* snapshotSource = nullptr;
+
+void changeBackingBeforePeerRead(std::uint64_t begin, std::size_t bytes) {
+    if (begin <= snapshotPeer && snapshotPeer - begin < bytes) *snapshotSource = std::byte{0x22};
+}
+
+void testDirectMemoryAliasSnapshots(const std::filesystem::path& directory) {
+    DirectViews views;
+    views.Map();
+    auto* const first = static_cast<std::byte*>(views.first);
+    auto* const second = static_cast<std::byte*>(views.second);
+    *first = std::byte{0x11};
+    *second = std::byte{0x11};
+    snapshotSource = std::min(first, second, std::less<>{});
+    snapshotPeer = std::max(address(first), address(second));
+    AgcDriver::FrameRecorder::SetBeforeSnapshotForTest([] {
+        AgcDriver::GuestMemory::SetFlushHook(&changeBackingBeforePeerRead);
+    });
+    auto* const recorder = AgcDriver::FrameRecorder::Active();
+    check(recorder != nullptr, "frame recorder is disabled");
+    recorder->FrameBoundary();
+    AgcDriver::FrameRecorder::SetBeforeSnapshotForTest({});
+    AgcDriver::GuestMemory::SetFlushHook(nullptr);
+    recorder->FrameBoundary();
+
+    const FrameCaptureReader reader(directory);
+    for (const auto* view : {first, second}) {
+        const auto start = address(view);
+        const auto snapshot = std::ranges::find_if(reader.Chunks(), [&](const auto& chunk) {
+            return chunk.kind == FrameMemoryKind::Snapshot && chunk.address == start;
+        });
+        check(snapshot != reader.Chunks().end(), "an alias view has no snapshot");
+        check(reader.Read(*snapshot).front() == std::byte{0x22}, "an alias snapshot disagrees with the settled shared backing");
+    }
+}
+
+void testDirectMemoryAliasInspection(const std::filesystem::path& directory) {
+    constexpr std::uint64_t First = 0x20000, Second = 0x50000;
+    constexpr auto Access = FrameRangeAccess::Readable | FrameRangeAccess::Writable | FrameRangeAccess::Gpu | FrameRangeAccess::GpuWritable;
+    {
+        FrameCaptureWriter writer(directory);
+        writer.WriteRange(First, DirectViews::Bytes, FrameRangeKind::DirectAlias, ReadWrite, Access);
+        writer.WriteRange(Second - 1, 1, FrameRangeKind::Unwatched, ReadWrite, Access);
+        writer.WriteRange(Second, DirectViews::Bytes, FrameRangeKind::DirectAlias, ReadWrite, Access);
+        writer.WriteSnapshot(Second - 1, std::array{std::byte{0x77}});
+        writer.WriteSnapshot(First, std::array{std::byte{0x22}});
+        writer.WriteSnapshot(First + 1, std::array{std::byte{0x33}});
+        writer.WriteSnapshot(Second + 1, std::array{std::byte{0x55}});
+        writer.WriteDelta(1, 0, First, std::array{std::byte{1}, std::byte{2}, std::byte{3}});
+        writer.WriteDelta(2, 0, Second + 1, std::array{std::byte{4}, std::byte{5}});
+        writer.WriteDelta(3, 0, First + 2, std::array{std::byte{6}});
+        writer.Finish("{}");
+    }
+    const FrameCaptureReader reader(directory);
+    CapturedMemory memory(reader);
+    check(memory.Read(Second - 1, 3) == std::vector{std::byte{0x77}, std::byte{0x22}, std::byte{0x55}},
+        "offline inspection did not use both views' snapshots in record order");
+    for (const auto& chunk : reader.Chunks()) {
+        if (chunk.kind == FrameMemoryKind::Delta) {
+            const auto* record = &chunk;
+            memory.Apply(std::span(&record, 1));
+        }
+    }
+    check(memory.Read(First, 3) == std::vector{std::byte{1}, std::byte{4}, std::byte{6}},
+        "offline inspection did not apply alias deltas in record order");
+    check(memory.Read(Second - 1, 4) == std::vector{std::byte{0x77}, std::byte{1}, std::byte{4}, std::byte{6}},
+        "offline inspection did not apply a peer delta to the aliased part of a read");
+}
+
+void testDirectMemoryAliasDeltaOrder(const std::filesystem::path& directory) {
+    DirectViews views;
+    views.Map();
+    const auto first = address(views.first);
+    const auto second = address(views.second);
+    const std::array expected{std::byte{1}, std::byte{9}, std::byte{3}, std::byte{4}};
+    {
+        FrameCaptureWriter writer(directory);
+        writer.WriteDelta(1, 0, first, std::array{std::byte{1}, std::byte{2}, std::byte{3}, std::byte{4}});
+        writer.WriteDelta(1, 0, second + 1, std::array{std::byte{9}});
+        writer.Finish("{}");
+    }
+    const FrameCaptureReader reader(directory);
+    Options options;
+    options.pace = false;
+    Replay replay{options, reader};
+    replay.aliases.Add(first, DirectViews::Bytes, first);
+    replay.aliases.Add(second, DirectViews::Bytes, first);
+    collectGroups(replay);
+    replay.execute(memoryCall(1, 1));
+    check(std::ranges::equal(expected, std::span(static_cast<const std::byte*>(views.second), expected.size())),
+        "a deferred dword overwrote a later delta through its peer");
 }
 
 void testHeldLabelSeededAfterPendingWrite(const std::filesystem::path& directory) {
@@ -3025,6 +3157,76 @@ bool testReadTrappedPages(const std::filesystem::path& directory, bool deferred)
     return true;
 }
 
+bool testReadTrappedAlias(const std::filesystem::path& directory, bool both) {
+#if defined(__linux__) || defined(__APPLE__)
+    if (!GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) return false;
+#endif
+    const auto [first, second] = [&] {
+        DirectViews views;
+        views.Map();
+        const auto first = std::min(address(views.first), address(views.second));
+        const auto second = std::max(address(views.first), address(views.second));
+        *reinterpret_cast<std::byte*>(first) = std::byte{0x42};
+        check(GuestWriteWatch::GuestWriteWatchSetReadTrapResolver_nid_postfix([](std::uintptr_t begin, std::uintptr_t end) { AgcDriver::GuestMemory::FlushGpuWrites(begin, end - begin); }), "the write watch has no read trap resolver");
+        bool peerReadable = !both;
+        struct ResetHooks {
+            std::uint64_t first;
+            std::uint64_t second;
+            ~ResetHooks() {
+                AgcDriver::FrameRecorder::SetAliasReadableForTest({});
+                AgcDriver::GuestMemory::SetFlushHook(nullptr);
+                GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(first, DirectViews::Bytes);
+                GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(second, DirectViews::Bytes);
+            }
+        } reset{first, second};
+        AgcDriver::GuestMemory::SetFlushHook([](std::uint64_t, std::size_t) {});
+        GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(first, DirectViews::Bytes);
+        if (both) GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(second, DirectViews::Bytes);
+        AgcDriver::FrameRecorder::SetAliasReadableForTest([&](std::uint64_t address, std::uint64_t) {
+            return address >= second && address < second + DirectViews::Bytes && peerReadable;
+        });
+        auto* const recorder = AgcDriver::FrameRecorder::Active();
+        check(recorder != nullptr, "frame recorder is disabled");
+        recorder->FrameBoundary();
+        if (both) {
+            GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(second, DirectViews::Bytes);
+            peerReadable = true;
+            *reinterpret_cast<std::byte*>(second) = std::byte{0x65};
+        }
+        recorder->FrameBoundary();
+        return std::pair{first, second};
+    }();
+    const FrameCaptureReader reader(directory);
+    for (const auto view : {first, second}) {
+        const auto snapshot = [&](std::uint64_t address) -> std::optional<std::byte> {
+            for (const auto& chunk : reader.Chunks()) {
+                if (chunk.kind == FrameMemoryKind::Snapshot && chunk.address <= address && address - chunk.address < chunk.bytes) {
+                    return reader.Read(chunk)[address - chunk.address];
+                }
+            }
+            return std::nullopt;
+        };
+        check(both ? !snapshot(view) : snapshot(view) == std::byte{0x42}, "the snapshot did not use the accessible view of the shared page");
+    }
+    const auto unread = unreadContents(reader, {});
+    check(unread.unread == (both ? DirectViews::Bytes : 0), "the capture did not mark the shared view's unread state");
+    if (both) {
+        const auto skipped = restoreMemory(reader);
+        for (const auto view : {first, second}) {
+            check(*reinterpret_cast<const std::byte*>(view) == std::byte{0x65},
+                "initial replay did not restore the first later bytes through both alias views");
+        }
+        const auto plan = planReset(reader, skipped);
+        Staged staged;
+        std::vector<std::byte> desired;
+        for (const auto view : {first, second}) {
+            desiredBytes(reader, plan.start, view, view + 1, desired, staged);
+            check(desired == std::vector{std::byte{0x65}}, "the first later delta did not seed both views at reset");
+        }
+    }
+    return true;
+}
+
 void testStoreWindow(const std::filesystem::path& directory) {
     constexpr std::size_t Size = 1u << 20;
     constexpr std::size_t Page = 4096;
@@ -3180,7 +3382,11 @@ int main(int argc, char** argv) {
         else if (mode == "fresh_note") testFreshNote(directory);
         else if (mode == "host_order") testHostOrder(directory);
 #endif
-        else if (mode == "gpu_write_before_delta") testGpuWriteBeforeDelta(directory);
+        else if (mode == "gpu_write_before_delta") testGpuWriteBeforeDelta(directory, false, false);
+        else if (mode == "direct_memory_alias_gpu_write" || mode == "direct_memory_alias_gpu_write_no_pace") testGpuWriteBeforeDelta(directory, true, !mode.ends_with("_no_pace"));
+        else if (mode == "direct_memory_alias_snapshots") testDirectMemoryAliasSnapshots(directory);
+        else if (mode == "direct_memory_alias_inspection") testDirectMemoryAliasInspection(directory);
+        else if (mode == "direct_memory_alias_delta_order") testDirectMemoryAliasDeltaOrder(directory);
         else if (mode == "unwritten_delta") testUnwrittenDeltaBesideBusyQueue(directory);
         else if (mode == "calls_older") testOlderVersionsRefused(directory);
         else if (mode == "trace_window") testTraceWindow(directory);
@@ -3205,6 +3411,9 @@ int main(int argc, char** argv) {
         else if (mode == "held_label_pending_write") testHeldLabelSeededAfterPendingWrite(directory);
         else if (mode == "read_trapped" || mode == "read_trapped_deferred") {
             if (!testReadTrappedPages(directory, mode == "read_trapped_deferred")) return 77;
+        }
+        else if (mode == "read_trapped_alias" || mode == "read_trapped_alias_both") {
+            if (!testReadTrappedAlias(directory, mode == "read_trapped_alias_both")) return 77;
         }
         else if (mode == "environment") testColdPipelines();
         else if (mode == "shader" || mode == "shader_host") testShaderCode(directory, mode == "shader_host");

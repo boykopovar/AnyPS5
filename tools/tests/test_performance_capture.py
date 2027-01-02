@@ -106,6 +106,14 @@ class CaptureEnvironment(unittest.TestCase):
         self.assertEqual(environment["APS5_BDA_EXECUTION_TRACE"], "1")
         self.assertTrue(performance_capture.instrumentation_name("aps5_bda_write_stats"))
 
+    def test_graphics_diagnostics_are_removed_without_disabling_bindless_images(self):
+        base = {"APS5_BINDLESS_IMAGES": "1", "APS5_BINDLESS_STATS": "1"}
+        recipe = {"APS5_LOG_PIPELINE_BUILD_START": "0"}
+        child, removed = performance_capture.clean_environment(base, recipe, ".", "frames", (3, 2))
+        self.assertEqual(removed, ["APS5_BINDLESS_STATS", "APS5_LOG_PIPELINE_BUILD_START"])
+        self.assertTrue(child.keys().isdisjoint(removed))
+        self.assertEqual(child["APS5_BINDLESS_IMAGES"], "1")
+
     def test_logging_overrides_are_removed_from_inherited_and_recipe_settings(self):
         base = {"APS5_LOG_SYNC": "0", "APS5_SAVEDATA_TRACE": "1"}
         recipe = {"aps5_log_timestamps": "1", "aps5_log_sync": "1"}
@@ -273,6 +281,7 @@ class InvalidSummaries(CaptureFixture):
                             ("APS5_DUMP_FRAMES", "0"), ("APS5_SAMPLE_WORKER", "0"), ("APS5_FRAME_CAPTURE", "0"),
                             ("APS5_PIPELINE_INPUTS", "1"), ("APS5_SKIP_REQUEST_DUMPS", "-1"),
                             ("APS5_PIPELINE_STATS", "0"), ("ANYPS5_LOG_FILE", "0"),
+                            ("APS5_BINDLESS_STATS", "1"), ("APS5_LOG_PIPELINE_BUILD_START", "0"),
                             ("APS5_LOG_SYNC", "0"), ("APS5_LOG_TIMESTAMPS", "1"), ("APS5_SAVEDATA_TRACE", "1"),
                             ("APS5_VIDEOOUT_TELEMETRY_DIR", "<path>"), ("APS5_VIDEOOUT_FLIP_TIMING", "601:600")):
             with self.subTest(name=name):
