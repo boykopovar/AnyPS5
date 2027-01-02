@@ -87,6 +87,7 @@ using PacketReady = void (APS5_VABI*)(void* function, const std::uint8_t* data, 
 
 constexpr std::size_t FixedPayloadBytes = 16;
 constexpr std::size_t MaxSsrcs = 255;
+constexpr std::size_t MaxLengthWords = 0xffffu;
 
 std::uint32_t ReadBigEndian(const std::uint8_t* bytes) {
     return (static_cast<std::uint32_t>(bytes[0]) << 24) | (static_cast<std::uint32_t>(bytes[1]) << 16) | (static_cast<std::uint32_t>(bytes[2]) << 8) | bytes[3];
@@ -100,7 +101,13 @@ void WriteBigEndian(std::uint8_t* bytes, std::uint32_t value) {
 }
 
 std::size_t SsrcCount(const WebRtcRtcpRemb* remb) {
-    return remb->ssrcBegin ? remb->ssrcEnd - remb->ssrcBegin : 0;
+    if (!remb->ssrcBegin && !remb->ssrcEnd)
+        return 0;
+    const auto begin = reinterpret_cast<std::uintptr_t>(remb->ssrcBegin);
+    const auto end = reinterpret_cast<std::uintptr_t>(remb->ssrcEnd);
+    if (!remb->ssrcBegin || !remb->ssrcEnd || end < begin || (end - begin) % sizeof(std::uint32_t) != 0)
+        throw std::invalid_argument("Remb has an invalid SSRC range");
+    return (end - begin) / sizeof(std::uint32_t);
 }
 
 std::size_t APS5_VABI RembBlockLength_nid_no_patch(const WebRtcRtcpRemb* remb) {
@@ -117,7 +124,16 @@ std::size_t BlockLength(const WebRtcRtcpRemb* remb) {
 bool APS5_VABI RembCreate_nid_no_patch(const WebRtcRtcpRemb* remb, std::uint8_t* packet, std::size_t* index, std::size_t maxLength, void* function, PacketReady call) {
     if (!remb || !packet || !index)
         throw std::invalid_argument("Remb::Create requires a packet object, a buffer and an index");
-    while (*index + BlockLength(remb) > maxLength) {
+    const std::size_t count = SsrcCount(remb);
+    if (count > MaxSsrcs)
+        throw std::invalid_argument("Remb::Create holds more SSRCs than the header can count");
+    if (*index > maxLength)
+        throw std::invalid_argument("Remb::Create index is past the end of the buffer");
+    const std::size_t blockLength = BlockLength(remb);
+    const std::size_t minBlockLength = HeaderLength + CommonFeedbackLength + (2 + count) * 4;
+    if (blockLength < minBlockLength || (blockLength - HeaderLength) / 4 > MaxLengthWords)
+        throw std::invalid_argument("Remb::Create block length is out of range");
+    while (blockLength > maxLength - *index) {
         if (*index == 0)
             return false;
         if (!call)
@@ -125,7 +141,7 @@ bool APS5_VABI RembCreate_nid_no_patch(const WebRtcRtcpRemb* remb, std::uint8_t*
         call(function, packet, *index);
         *index = 0;
     }
-    const std::size_t words = (BlockLength(remb) - HeaderLength) / 4;
+    const std::size_t words = (blockLength - HeaderLength) / 4;
     packet[*index] = static_cast<std::uint8_t>((2 << 6) | AfbMessageType);
     packet[*index + 1] = PacketType;
     packet[*index + 2] = static_cast<std::uint8_t>((words >> 8) & 0xff);
@@ -142,7 +158,6 @@ bool APS5_VABI RembCreate_nid_no_patch(const WebRtcRtcpRemb* remb, std::uint8_t*
         mantissa >>= 1;
         ++exponent;
     }
-    const std::size_t count = SsrcCount(remb);
     packet[(*index)++] = static_cast<std::uint8_t>(count);
     packet[(*index)++] = static_cast<std::uint8_t>((exponent << 2) | (mantissa >> 16));
     packet[(*index)++] = static_cast<std::uint8_t>(mantissa >> 8);
