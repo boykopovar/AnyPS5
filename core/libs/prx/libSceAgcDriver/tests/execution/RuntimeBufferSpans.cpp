@@ -144,7 +144,7 @@ constexpr Case Cases[]{
     {"offset wrap canceled by index", 1024, 0xffffffffu, false, false, 0, false, false, true}};
 
 std::vector<std::uint32_t> Code(std::uint32_t components, bool coherent, bool barrier, const Case& test) {
-    const auto opcode = components == 4u ? 2u : components == 3u ? 3u : 1u;
+    const auto opcode = components == 4u ? 2u : components == 3u ? 3u : components - 1u;
     std::vector<std::uint32_t> code{0xe0340000u, 0x80010200u, 0xbf8c3f70u, 0x7e140502u, 0x7e160503u, 0x34280084u};
     if (test.wrappedIndex) code.insert(code.end(), {0x7e020281u, 0x7e0402ffu, 0xfffffff8u});
     else if (test.wrap) code.insert(code.end(), {0x7e0202ffu, 0xfffffffcu});
@@ -209,7 +209,8 @@ void Run(AgcDriver::VulkanDevice& device, GuestBlock& guest, std::uint32_t compo
             const bool structuredInBounds = test.oob == 2u ? test.records != 0u : lane < test.records && (test.oob == 1u || offset + 4u <= test.stride);
             const bool inBounds = test.stride != 0u ? structuredInBounds : test.records >= 4u && offset <= test.records - 4u;
             if (inBounds) {
-                const auto physical = test.base + (test.wrappedIndex ? offset + 8u : test.stride != 0u ? lane * test.stride + offset : offset);
+                const auto kept = components == 1u ? ~3u : ~0u;
+                const auto physical = (test.base & kept) + ((test.wrappedIndex ? offset + 8u : test.stride != 0u ? lane * test.stride + offset : offset) & kept);
                 std::memcpy(&value, reinterpret_cast<const std::byte*>(expected.data()) + physical, 4u);
             }
             expected[OutputBase / 4u + lane * 4u + component] = value;
@@ -227,7 +228,7 @@ void Run(AgcDriver::VulkanDevice& device, GuestBlock& guest, std::uint32_t compo
 int main(int argc, char** argv) {
     try {
         const auto components = argc > 1 ? static_cast<std::uint32_t>(std::strtoul(argv[1], nullptr, 10)) : 4u;
-        Require(components >= 2u && components <= 4u, "runtime buffer spans: invalid component count");
+        Require(components >= 1u && components <= 4u, "runtime buffer spans: invalid component count");
         const bool defaults = argc == 1 || (argc > 2 && std::string_view(argv[2]) == "--defaults");
         const bool checkSpan = argc > 2 && std::string_view(argv[2]) == "--check-spans";
         const auto device = OpenVulkanTestDevice();

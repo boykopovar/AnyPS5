@@ -27,7 +27,7 @@ struct LoadRow {
     std::uint32_t records;
     std::uint32_t word3;
     std::uint32_t packed;
-    std::array<std::uint32_t, 4> hardware;
+    std::array<std::uint32_t, 4> expected;
     std::uint32_t pastRange;
 };
 
@@ -234,6 +234,16 @@ constexpr std::array<LoadRow, 193> LoadRows{{
     {Op::LoadDword, 0x40080000u, 64u, 0x11014facu, 0x00009004u, {0x4f4e4d4cu, 0x00000000u, 0x00000000u, 0x00000000u}, 0x0u},
     {Op::LoadDword, 0x80080000u, 64u, 0x11014facu, 0x04009000u, {0x4b4a4948u, 0x00000000u, 0x00000000u, 0x00000000u}, 0x0u},
 }};
+constexpr std::array<LoadRow, 8> RawSoffsetRows{{
+    {Op::LoadDword, 0x80080000u, 64u, 0x31014facu, 0x0403b000u, {0xa5000074u, 0x00000000u, 0x00000000u, 0x00000000u}, 0x0u},
+    {Op::LoadDword, 0x80080000u, 64u, 0x31014facu, 0x0403c000u, {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u}, 0x0u},
+    {Op::LoadDwordx4, 0x80080000u, 64u, 0x31014facu, 0x0403b000u, {0xa5000074u, 0xa5000075u, 0x00000000u, 0x00000000u}, 0x0u},
+    {Op::LoadDword, 0x80080000u, 4u, 0x31014facu, 0x04000000u, {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u}, 0x0u},
+    {Op::LoadDword, 0x80080000u, 4u, 0x31014facu, 0x08000000u, {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u}, 0x0u},
+    {Op::LoadDwordx4, 0x80080000u, 64u, 0x31014facu, 0x0403c000u, {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u}, 0x0u},
+    {Op::LoadDwordx4, 0x80080000u, 4u, 0x31014facu, 0x04000000u, {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u}, 0x0u},
+    {Op::LoadDwordx4, 0x80080000u, 4u, 0x31014facu, 0x08000000u, {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u}, 0x0u},
+}};
 constexpr std::array<StoreRow, 40> StoreRows{{
     {Op::StoreDwordx4, 0x0104dfacu, 0u, 0x0u, 0x0u},
     {Op::StoreDwordx4, 0x0104dfacu, 4u, 0x0u, 0x0u},
@@ -379,9 +389,9 @@ void Dispatch(AgcDriver::VulkanDevice& device, Op op, const std::array<std::uint
     device.WaitIdle();
 }
 
-void Loads(AgcDriver::VulkanDevice& device) {
+void Loads(AgcDriver::VulkanDevice& device, std::span<const LoadRow> table) {
     std::map<std::tuple<Op, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t>, std::vector<const LoadRow*>> groups;
-    for (const auto& row : LoadRows) groups[{row.op, row.word1, row.records, row.word3, row.packed >> 24u}].push_back(&row);
+    for (const auto& row : table) groups[{row.op, row.word1, row.records, row.word3, row.packed >> 24u}].push_back(&row);
     for (const auto& [key, rows] : groups) {
         const auto& [op, word1, records, word3, soffset] = key;
         Require(rows.size() <= Lanes, "too many rows for one dispatch");
@@ -397,8 +407,8 @@ void Loads(AgcDriver::VulkanDevice& device) {
             for (std::uint32_t component = 0; component < (op == Op::LoadDword || op == Op::LoadFormatX ? 1u : 4u); ++component) {
                 if (((row.pastRange >> component) & 1u) != 0u) continue;
                 const auto value = Output[lane * 4u + component];
-                if (value == row.hardware[component]) continue;
-                Mismatches.push_back(std::string(Name(op)) + " " + Fields(word1, records, word3) + " index " + std::to_string((row.packed >> 12u) & 0xfffu) + " offset " + std::to_string(row.packed & 0xfffu) + " soffset " + std::to_string(soffset) + " component " + std::to_string(component) + " is " + Hex(value) + ", expected " + Hex(row.hardware[component]));
+                if (value == row.expected[component]) continue;
+                Mismatches.push_back(std::string(Name(op)) + " " + Fields(word1, records, word3) + " index " + std::to_string((row.packed >> 12u) & 0xfffu) + " offset " + std::to_string(row.packed & 0xfffu) + " soffset " + std::to_string(soffset) + " component " + std::to_string(component) + " is " + Hex(value) + ", expected " + Hex(row.expected[component]));
             }
         }
     }
@@ -425,7 +435,8 @@ int main() {
         for (std::uint32_t dword = 0; dword < Data.size(); ++dword) Data[dword] = dword < head.size() ? head[dword] : dword < 64u ? dword * 0x04040404u + 0x03020100u : 0xa5000000u | dword;
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
-        Loads(*device);
+        Loads(*device, LoadRows);
+        Loads(*device, RawSoffsetRows);
         Stores(*device);
         for (const auto& mismatch : Mismatches) std::cerr << mismatch << '\n';
         Require(Mismatches.empty(), std::to_string(Mismatches.size()) + " buffer descriptor bounds mismatches");

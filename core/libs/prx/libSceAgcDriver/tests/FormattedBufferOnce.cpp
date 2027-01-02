@@ -181,6 +181,16 @@ int main() {
             request.target.robustBufferAccess2 = robust;
             return Count(Recompile(request).spirv.Words());
         };
+        constexpr std::array<std::uint32_t, 5> copyOne{0xe0301000u, 0x80000100u, 0xe0781000u, 0x80010100u, 0xbf810000u};
+        constexpr std::array<std::uint32_t, 5> copyTwo{0xe0341000u, 0x80000100u, 0xe0781000u, 0x80010100u, 0xbf810000u};
+        constexpr std::array<std::uint32_t, 3> storeOnly{0xe0781000u, 0x80010100u, 0xbf810000u};
+        constexpr std::array<std::uint32_t, 5> copyFour{0xe0381000u, 0x80000100u, 0xe0781000u, 0x80010100u, 0xbf810000u};
+        const auto fourDwords = compileStores(copyFour, true);
+        const auto dwordOrderings = fourDwords.orderings - compileStores(copyTwo, true).orderings;
+        Check(dwordOrderings == 4u, "two more dwords of a buffer load emitted " + std::to_string(dwordOrderings) + " comparisons (expected 4: one with the descriptor's bound and one with the binding's length for each)");
+        const auto oneOrderings = compileStores(copyOne, true).orderings - compileStores(storeOnly, true).orderings;
+        Check(oneOrderings == 6u, "a buffer load of one dword emitted " + std::to_string(oneOrderings) + " comparisons (expected 6: the index, two each with the stride and the record count, and one with the binding's length)");
+        Check(fourDwords.lengthSelects == 0u, "a buffer load and store emitted " + std::to_string(fourDwords.lengthSelects) + " OpSelect on OpArrayLength, which NVIDIA's compute compiler does not survive");
         constexpr std::array<std::uint32_t, 11> guardedStores{
             0x34040082u, 0x7d8800ffu, 32u, 0xbf8a0000u, 0xe0701000u, 0x80010002u, 0xbf860003u, 0xbf8a0000u, 0xe0701100u, 0x80010002u, 0xbf810000u,
         };
