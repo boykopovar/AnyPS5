@@ -2352,18 +2352,23 @@ struct ScopedValue {
     ~ScopedValue() { Destroy(value); }
 };
 
-void AssignValueCopy(Value& destination, const Value& source) {
-    if (destination.type != source.type && HasPayloadStorage(source)) {
-        for (auto* parent = destination.parent; parent; parent = parent->parent) {
-            if (parent != &source) continue;
-            AllocationOperation operation;
-            ScopedValue snapshot;
-            AssignNode(snapshot.value, source);
-            if (!operation.Finish()) AssignNode(destination, snapshot.value);
-            return;
-        }
+bool AssignAncestorCopy(Value& destination, const Value& source) {
+    if (destination.type == source.type || (source.type != TypeArray && source.type != TypeObject) || !HasPayloadStorage(source))
+        return false;
+    for (auto* parent = destination.parent; parent; parent = parent->parent) {
+        if (parent->type != source.type) continue;
+        if (source.type == TypeArray ? parent->array != source.array : parent->object != source.object) continue;
+        AllocationOperation operation;
+        ScopedValue snapshot;
+        AssignNode(snapshot.value, *parent);
+        if (!operation.Finish()) AssignNode(destination, snapshot.value);
+        return true;
     }
-    AssignNode(destination, source);
+    return false;
+}
+
+void AssignValueCopy(Value& destination, const Value& source) {
+    if (!AssignAncestorCopy(destination, source)) AssignNode(destination, source);
 }
 
 struct TemporaryTreeEntry {
@@ -4216,7 +4221,7 @@ void APS5_VABI _ZN3sce4Json5Value3setERKNS0_5ArrayE(Value* self, const Array* ar
     Value source{};
     source.type = TypeArray;
     source.array = const_cast<Array*>(array);
-    AssignPayload(*self, source);
+    if (!AssignAncestorCopy(*self, source)) AssignPayload(*self, source);
 }
 void APS5_VABI _ZN3sce4Json5Value3setERKNS0_6ObjectE(Value* self, const Object* object) {
     const auto loaded = LoadGuest<Object>(object, __func__);
@@ -4227,7 +4232,7 @@ void APS5_VABI _ZN3sce4Json5Value3setERKNS0_6ObjectE(Value* self, const Object* 
     Value source{};
     source.type = TypeObject;
     source.object = const_cast<Object*>(object);
-    AssignPayload(*self, source);
+    if (!AssignAncestorCopy(*self, source)) AssignPayload(*self, source);
 }
 void APS5_VABI _ZN3sce4Json5Value3setERKS1_(Value* self, const Value* other) {
     RequireGuestValueReadableWritable(self, __func__);

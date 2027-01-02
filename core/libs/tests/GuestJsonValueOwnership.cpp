@@ -124,22 +124,28 @@ int main() {
                 "String assignment from an owned object key must copy text before releasing its tree");
         _ZN3sce4Json6Object8iteratorD1Ev(&iterator);
     }
+    enum class Operation { Assign, SetValue, SetCollection };
     for (bool object : {false, true}) {
-        for (bool assignment : {false, true}) {
+        for (auto operation : {Operation::Assign, Operation::SetValue, Operation::SetCollection}) {
             _ZN3sce4Json5Value5clearEv(&cross);
             const char* document = object ? "{\"child\":7,\"second\":8}" : "[7,8]";
             Require(_ZN3sce4Json6Parser5parseERNS0_5ValueEPKcm(&cross, document, std::strlen(document)) == 0, "Parse ancestor assignment source");
             auto* receiver = object ? const_cast<Value*>(_ZNK3sce4Json5ValueixEPKc(&cross, "child"))
                                     : const_cast<Value*>(&Front(cross));
+            const auto assign = [&] {
+                if (operation == Operation::Assign)
+                    Require(_ZN3sce4Json5ValueaSERKS1_(receiver, &cross) == receiver, "Assignment must return the receiver");
+                else if (operation == Operation::SetValue) _ZN3sce4Json5Value3setERKS1_(receiver, &cross);
+                else if (object) _ZN3sce4Json5Value3setERKNS0_6ObjectE(receiver, _ZNK3sce4Json5Value9getObjectEv(&cross));
+                else _ZN3sce4Json5Value3setERKNS0_5ArrayE(receiver, _ZNK3sce4Json5Value8getArrayEv(&cross));
+            };
             const auto priorFailures = snapshotFailures;
             allocator.vtable = SnapshotFailureVtable;
-            if (assignment) Require(_ZN3sce4Json5ValueaSERKS1_(receiver, &cross) == receiver, "Assignment must return the receiver");
-            else _ZN3sce4Json5Value3setERKS1_(receiver, &cross);
+            assign();
             allocator.vtable = JsonTest::AllocatorVtable;
             Require(snapshotFailures == priorFailures + 1 && receiver->payload == 7 && receiver->parent == &cross,
                     "A failure to snapshot the ancestor must preserve the receiver");
-            if (assignment) Require(_ZN3sce4Json5ValueaSERKS1_(receiver, &cross) == receiver, "Assignment must return the receiver");
-            else _ZN3sce4Json5Value3setERKS1_(receiver, &cross);
+            assign();
             const auto* originalChild = object ? _ZNK3sce4Json5ValueixEPKc(receiver, "child") : &Front(*receiver);
             const auto* originalSecond = object ? _ZNK3sce4Json5ValueixEPKc(receiver, "second") : _ZNK3sce4Json5ValueixEm(receiver, 1);
             Require(receiver->parent == &cross && originalChild->payload == 7 && originalChild->parent == receiver &&
