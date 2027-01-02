@@ -254,6 +254,45 @@ class DiffTests(unittest.TestCase):
         self.assertIn("| side | untraced ms/frame | folded ms/frame | threads |", rendered)
         self.assertNotIn("missing", rendered)
 
+    def test_strict_loss_refuses_a_lossy_side_before_any_output(self):
+        lossy = events(10000)
+        lossy.append({"ph": "i", "name": "trace buffer full", "ts": 1, "pid": 1, "tid": 1, "args": {"events_lost": 7}})
+        a = write_trace(self.tmp.name, "a.json.gz", events(10000))
+        b = write_trace(self.tmp.name, "b.json.gz", lossy)
+        self.assertTrue(trace_diff.compare(a, b, top=10)["event_loss"]["b"])
+        with self.assertRaisesRegex(trace_diff.CaptureLossError, "B capture .*b.json.gz 7 events lost"):
+            trace_diff.compare(a, b, top=10, strict_loss=True)
+        with self.assertRaisesRegex(trace_diff.CaptureLossError, "A capture"):
+            trace_diff.compare(b, a, top=10, strict_loss=True)
+        clean = trace_diff.compare(a, a, top=10, strict_loss=True)
+        self.assertNotIn("event_loss", clean)
+
+    def test_pacing_reports_median_mean_and_max_frame_durations(self):
+        def paced(gaps_ms):
+            times = [0]
+            for gap in gaps_ms:
+                times.append(times[-1] + round(gap * 1000))
+            items = [
+                {"name": "thread_name", "ph": "M", "ts": 0, "pid": 7, "tid": 1, "args": {"name": "queue worker 0x0"}},
+                {"name": "thread_name", "ph": "M", "ts": 0, "pid": 7, "tid": 2, "args": {"name": "presenter"}},
+            ]
+            for index, ts in enumerate(times):
+                items.append({"name": "present", "ph": "i", "ts": ts, "pid": 7, "tid": 2, "s": "g",
+                              "args": {"present": 600 + index}})
+                items.append(complete(1, f"S{index:02d}", ts, 1000))
+            return items
+        a = write_trace(self.tmp.name, "a.json.gz", paced([10, 10, 10, 10, 10]))
+        b = write_trace(self.tmp.name, "b.json.gz", paced([10, 20, 10, 10, 30]))
+        result = trace_diff.compare(a, b, top=10, pacing=True)
+        self.assertEqual(result["pacing"]["a"], {"frames": 5, "median_ms": 10.0, "mean_ms": 10.0, "max_ms": 10.0})
+        self.assertEqual(result["pacing"]["b"]["frames"], 5)
+        self.assertEqual(result["pacing"]["b"]["median_ms"], 10.0)
+        self.assertEqual(result["pacing"]["b"]["mean_ms"], 16.0)
+        self.assertEqual(result["pacing"]["b"]["max_ms"], 30.0)
+        self.assertEqual(result["pacing"]["delta"], {"median_ms": 0.0, "mean_ms": 6.0, "max_ms": 20.0})
+        self.assertNotIn("pacing", trace_diff.compare(a, b, top=10))
+        self.assertIn("| delta |", trace_diff.markdown(result))
+
     def test_slice_limit_ranks_absolute_changes_then_names(self):
         a = write_trace(self.tmp.name, "a.json.gz", stepped({}))
         b = write_trace(self.tmp.name, "b.json.gz", stepped({0: 11, 2: 5, 3: 12.5}))

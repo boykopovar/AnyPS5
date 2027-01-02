@@ -2,7 +2,9 @@ import argparse
 import errno
 import gzip
 import json
+import math
 import os
+import statistics
 import sys
 import zlib
 from pathlib import Path
@@ -45,12 +47,29 @@ def digest_capture(path, window):
     bounds = trace.frame_boundaries()
     if any(left >= right for left, right in zip(bounds, bounds[1:])):
         raise FrameWindowError(f"{path}: compared frames need strictly increasing present timestamps")
-    return trace_digest.digest(trace, None, None, 0, None), selected
+    durations = [(right - left) / 1000 for left, right in zip(bounds, bounds[1:])]
+    return trace_digest.digest(trace, None, None, 0, None), selected, durations
 
 
-def compare(a_path, b_path, top=10, *, a_frames=None, b_frames=None, direction="both", coverage=False):
-    a, a_window = digest_capture(a_path, a_frames)
-    b, b_window = digest_capture(b_path, b_frames)
+class CaptureLossError(ValueError):
+    pass
+
+
+def refuse_lost_events(side, path, digest):
+    if not digest.get("trace_incomplete"):
+        return
+    lost = sum(loss["events_lost"] for loss in digest.get("event_loss", []))
+    detail = f"{lost} events lost" if lost else "reports dropped events"
+    raise CaptureLossError(f"{side} capture {path} {detail}; --strict-loss refuses timings from incomplete captures")
+
+
+def compare(a_path, b_path, top=10, *, a_frames=None, b_frames=None, direction="both", coverage=False,
+            strict_loss=False, pacing=False):
+    a, a_window, a_durations = digest_capture(a_path, a_frames)
+    b, b_window, b_durations = digest_capture(b_path, b_frames)
+    if strict_loss:
+        refuse_lost_events("A", a_path, a)
+        refuse_lost_events("B", b_path, b)
     windowed = a_window is not None or b_window is not None
     for path, digest in ((a_path, a), (b_path, b)):
         if not digest["frames"]:
@@ -93,7 +112,18 @@ def compare(a_path, b_path, top=10, *, a_frames=None, b_frames=None, direction="
         result["event_loss"] = event_loss
     if coverage:
         result["coverage"] = coverage_section(a, b)
+    if pacing:
+        result["pacing"] = pacing_section(a_durations, b_durations)
     return result
+
+
+def pacing_section(a_durations, b_durations):
+    sides = {}
+    for side, durations in (("a", a_durations), ("b", b_durations)):
+        sides[side] = {"frames": len(durations), "median_ms": statistics.median(durations),
+                       "mean_ms": math.fsum(durations) / len(durations), "max_ms": max(durations)}
+    delta = {key: sides["b"][key] - sides["a"][key] for key in ("median_ms", "mean_ms", "max_ms")}
+    return {"a": sides["a"], "b": sides["b"], "delta": delta}
 
 
 def coverage_section(a, b):
@@ -136,6 +166,15 @@ def markdown(result):
                 lines.append(f"  - {name}: {loss['events_lost']} events lost; buffer full at {loss['at_ms']:g} ms in the capture.")
         if any(event_loss.values()):
             lines += ["", "Timings describe retained events only. Loss markers refer to the original captures."]
+    if "pacing" in result:
+        pacing = result["pacing"]
+        lines += ["", "| side | frames | median ms | mean ms | max ms |", "| --- | ---: | ---: | ---: | ---: |"]
+        for side in ("a", "b"):
+            entry = pacing[side]
+            lines.append(f"| {side.upper()} | {entry['frames']} | {entry['median_ms']:.3f} | {entry['mean_ms']:.3f} | "
+                         f"{entry['max_ms']:.3f} |")
+        delta = pacing["delta"]
+        lines.append(f"| delta | | {delta['median_ms']:+.3f} | {delta['mean_ms']:+.3f} | {delta['max_ms']:+.3f} |")
     if "coverage" in result:
         coverage = result["coverage"]
         lines += ["", "| side | untraced ms/frame | folded ms/frame | threads |", "| --- | ---: | ---: | ---: |"]
@@ -194,14 +233,20 @@ def main(arguments=None):
     parser.add_argument("--direction", choices=("both", "increase", "decrease"), default="both",
                         help="rank slices that grew, shrank or both (zero changes are left out unless both; "
                              "the thread table is always complete)")
+    parser.add_argument("--pacing", action="store_true",
+                        help="add the median, mean and maximum frame duration per side and the signed B - A differences")
+    parser.add_argument("--strict-loss", action="store_true",
+                        help="refuse either whole source capture that reports lost or dropped events, naming the side, "
+                             "path and dropped count, before writing any output")
     parser.add_argument("--coverage", action="store_true",
                         help="add untraced and folded time per side, their deltas and the contributing thread counts")
     parser.add_argument("--json", action="store_true", help="print the comparison as JSON")
     options = parser.parse_args(arguments)
     try:
         result = compare(options.a, options.b, options.top, a_frames=options.a_frames, b_frames=options.b_frames,
-                         direction=options.direction, coverage=options.coverage)
-    except FrameWindowError as error:
+                         direction=options.direction, coverage=options.coverage, strict_loss=options.strict_loss,
+                         pacing=options.pacing)
+    except (FrameWindowError, CaptureLossError) as error:
         parser.error(str(error))
     if sys.stdout is None:
         return 0
