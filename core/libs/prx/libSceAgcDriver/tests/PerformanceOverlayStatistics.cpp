@@ -666,6 +666,16 @@ void pageTwoComposeTests() {
     const auto has = [&](const std::string& line) { return std::find(some.below.begin(), some.below.end(), line) != some.below.end(); };
     require(has("PRESENTS/S: 59.9") && has("DROPPED/S: 1") && has("FAULTS/S: 1234") && has("PRESENT: FIFO_LATEST_READY") && has("CPU COPIES: CAP: 3.0%"), "a line with a missing source does not show the rest of its values alone");
 
+    AgcDriver::OverlayDetailSample rates;
+    rates.droppedFrames = 0.25;
+    rates.repeatedPresents = 0.5;
+    const auto slowEvents = AgcDriver::ComposeOverlayDetails(rates);
+    require(slowEvents.below.size() == 2 && slowEvents.below.back() == "DROPPED/S: 0.25  REPEATED/S: 0.50", "a drop every four seconds and a repeat every two seconds must show their rates");
+    rates.droppedFrames = 0;
+    rates.repeatedPresents = 0;
+    const auto zero = AgcDriver::ComposeOverlayDetails(rates);
+    require(zero.below.size() == 2 && zero.below.back() == "DROPPED/S: 0  REPEATED/S: 0", "zero dropped and repeated rates must display as whole counts");
+
     AgcDriver::OverlayDetailSample odd;
     odd.busy = {{"queue worker 0x57", 1e9}, {"q(1)", 1}};
     odd.phases = {{"Weird<name>#with,symbols/and lower case and a very long tail beyond the panel", 1e9}};
