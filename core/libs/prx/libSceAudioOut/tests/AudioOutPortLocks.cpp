@@ -16,6 +16,16 @@
 namespace {
 
 constexpr std::uint32_t Grain = 256;
+constexpr int DrainFrames = 4096;
+constexpr unsigned DrainBlock = DrainFrames * 2 * sizeof(float);
+struct Drain {
+    unsigned queuedBytes = 0;
+    unsigned polls = 0;
+    unsigned elapsedMs = 0;
+    unsigned playMs = 0;
+    bool playing = false;
+};
+Drain* drain = nullptr;
 std::atomic<SDL_AudioDeviceID> nextDevice{2};
 std::atomic<bool> blocked{false};
 std::atomic<bool> released{false};
@@ -32,6 +42,32 @@ void Require(bool condition, const char* message) {
     std::abort();
 }
 
+void TestProgressingDrain(int port) {
+    Drain state;
+    drain = &state;
+    std::array<float, DrainFrames * 2> samples{};
+    for (int i = 0; i < 3; ++i) Require(sceAudioOutOutput(port, samples.data()) == DrainFrames, "queue failed");
+    Require(state.queuedBytes == 3 * DrainBlock, "expected three queued blocks");
+    state.playing = true;
+    state.playMs = 384;
+    Require(sceAudioOutOutput(port, nullptr) == DrainFrames, "drain failed");
+    Require(clears == 0 && state.queuedBytes == 0 && state.polls == 385, "progressing drain discarded audio");
+    drain = nullptr;
+}
+
+void TestStalledDrain(int port, unsigned playback) {
+    Drain state;
+    drain = &state;
+    std::array<float, DrainFrames * 2> samples{};
+    state.playMs = playback;
+    clears = 0;
+    Require(sceAudioOutOutput(port, samples.data()) == DrainFrames, "queue failed");
+    state.playing = true;
+    Require(sceAudioOutOutput(port, nullptr) == DrainFrames, "stalled drain failed");
+    Require(clears == 1 && state.elapsedMs == playback + 201, "wrong timeout after playback stopped");
+    drain = nullptr;
+}
+
 bool WaitFor(const std::atomic<bool>& condition, std::chrono::milliseconds timeout) {
     std::unique_lock lock(stateMutex);
     return changed.wait_for(lock, timeout, [&] { return condition.load(std::memory_order_acquire); });
@@ -40,6 +76,10 @@ bool WaitFor(const std::atomic<bool>& condition, std::chrono::milliseconds timeo
 }
 
 extern "C" std::uint64_t APS5_VABI sceKernelGetProcessTime(void) {
+    if (drain != nullptr) {
+        if (drain->polls != 0) drain->elapsedMs = drain->polls - 1;
+        return 1 + drain->elapsedMs * 1000;
+    }
     clockQueries.fetch_add(1, std::memory_order_relaxed);
     return 1;
 }
@@ -55,6 +95,14 @@ extern "C" SDL_AudioDeviceID SDLCALL SDL_OpenAudioDevice(const char*, int, const
 }
 
 extern "C" Uint32 SDLCALL SDL_GetQueuedAudioSize(SDL_AudioDeviceID device) {
+    if (drain != nullptr) {
+        if (!drain->playing) return drain->queuedBytes;
+        const unsigned ms = drain->polls++;
+        Require(ms < 500, "drain did not terminate");
+        if (ms > 0 && ms <= drain->playMs) drain->queuedBytes -= 32 * 2 * sizeof(float);
+        if (drain->playMs != 0 && ms > drain->playMs && ms % 2) return drain->queuedBytes + 8;
+        return drain->queuedBytes;
+    }
     Require(device == 2 || device == 3, "unknown device polled");
     if (device == 2 && !released.load(std::memory_order_acquire)) {
         blocked.store(true, std::memory_order_release);
@@ -65,6 +113,11 @@ extern "C" Uint32 SDLCALL SDL_GetQueuedAudioSize(SDL_AudioDeviceID device) {
 }
 
 extern "C" void SDLCALL SDL_ClearQueuedAudio(SDL_AudioDeviceID device) {
+    if (drain != nullptr) {
+        drain->queuedBytes = 0;
+        ++clears;
+        return;
+    }
     if (device == 2 && !released.load(std::memory_order_acquire)) {
         clears.fetch_add(1, std::memory_order_relaxed);
         released.store(true, std::memory_order_release);
@@ -74,6 +127,11 @@ extern "C" void SDLCALL SDL_ClearQueuedAudio(SDL_AudioDeviceID device) {
 extern "C" int SDLCALL SDL_QueueAudio(SDL_AudioDeviceID device, const void* data, Uint32 bytes) {
     Require(device == 2 || device == 3, "unknown device queued");
     Require(!closed[device].load(std::memory_order_acquire), "output used a closed device");
+    if (drain != nullptr) {
+        Require(bytes == DrainBlock, "unexpected block size");
+        drain->queuedBytes += bytes;
+        return 0;
+    }
     Require(bytes == Grain * sizeof(std::int16_t), "output size changed");
     const auto* samples = static_cast<const std::int16_t*>(data);
     const auto expected = device == 2 ? 1000 : 2000;
@@ -90,6 +148,15 @@ extern "C" void SDLCALL SDL_CloseAudioDevice(SDL_AudioDeviceID device) {
 int main(int argc, char** argv) {
     Require(argc == 2, "expected a test mode");
     const std::string_view mode(argv[1]);
+    if (mode == "drain") {
+        const int port = sceAudioOutOpen(0, 0, 0, DrainFrames, 32000, 4);
+        Require(port > 0, "port creation failed");
+        TestProgressingDrain(port);
+        TestStalledDrain(port, 0);
+        TestStalledDrain(port, 64);
+        Require(sceAudioOutClose(port) == 0, "close failed");
+        return 0;
+    }
     const bool unrelatedOutput = mode == "output";
     const bool unrelatedClose = mode == "close";
     const bool samePortClose = mode == "same-close";

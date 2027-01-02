@@ -31,5 +31,6 @@ struct ImageInfo {
 
 int ReadImage_nid_no_patch(const char* path, ImageInfo& image);
 int ReadFields_nid_no_patch(const char* path, void* request, void* output, Allocate allocate, ZeroAllocate zero, Free release);
+int WriteFields_nid_no_patch(const char* path, const void* metadata, Allocate allocate, Free release);
 
 }

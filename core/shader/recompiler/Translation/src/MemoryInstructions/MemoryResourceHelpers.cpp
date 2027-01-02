@@ -5,6 +5,7 @@
 #include <array>
 #include <bit>
 #include <stdexcept>
+#include <utility>
 
 namespace ShaderRecompiler {
 
@@ -63,7 +64,24 @@ bool TranslationContext::floatAtomicFlush(IrOpcode opcode) const {
     }
 }
 
+TranslationContext::AddressOperands TranslationContext::readBufferAddr64(const RdnaInstruction& inst) {
+    constexpr std::uint32_t BaseHighMask = 0xfffu;
+    const auto add = [&](IrValue& low, IrValue& high, IrValue& addendLow, IrValue& addendHigh) {
+        IrValue& sum = ir.Emit(IrOpcode::IAddCarry32, IrType::U32x2, {&low, &addendLow});
+        return std::pair<IrValue*, IrValue*>{&ir.CompositeExtract(sum, 0u), &ir.IAdd(ir.IAdd(high, addendHigh), ir.CompositeExtract(sum, 1u))};
+    };
+    const IrU32 baseLow = readU32(inst.source1);
+    const IrU32 baseHigh = readU32(offsetOperand(inst.source1, 1u));
+    const IrU32 offsetLow = readU32(inst.source0);
+    const IrU32 offsetHigh = readU32(offsetOperand(inst.source0, 1u));
+    const IrU32 soffset = readU32(inst.source2);
+    const auto [vectorLow, vectorHigh] = add(baseLow.Value(), ir.BitwiseAnd(baseHigh.Value(), ir.Constant(BaseHighMask)), offsetLow.Value(), offsetHigh.Value());
+    const auto [low, high] = add(*vectorLow, *vectorHigh, soffset.Value(), ir.Constant(0u));
+    return AddressOperands{getAddressResource(low, high), low, high};
+}
+
 TranslationContext::AddressOperands TranslationContext::readAddressOperands(const RdnaInstruction& inst, std::uint32_t firstSource) {
+    if (inst.addr64) return readBufferAddr64(inst);
     const ResourceKind kind = flatSegmentResourceKind(inst);
     const IrU32 low = readU32(sourceAt(inst, firstSource));
     const RdnaOperand& highOrBase = sourceAt(inst, firstSource + 1u);
@@ -124,7 +142,7 @@ IrValue* TranslationContext::getSamplerResource(const MemoryInfo& memory) {
     return &ir.Emit(IrOpcode::GetSamplerResource, IrOpcodeType(IrOpcode::GetSamplerResource), {&dword0.Value(), &dword1.Value(), &dword2.Value(), &dword3.Value()});
 }
 
-IrValue* TranslationContext::makeImageAddress(const RdnaInstruction& inst, const RdnaOperand& base, std::uint32_t fragmentOffset) {
+IrValue* TranslationContext::makeImageAddress(const RdnaInstruction& inst, const RdnaOperand& base, std::uint32_t groupFragment) {
     std::array<IrValue*, 13> components{};
     IrValue& zero = ir.Constant(0u);
     components.fill(&zero);
@@ -145,10 +163,11 @@ IrValue* TranslationContext::makeImageAddress(const RdnaInstruction& inst, const
             components[index] = &readRawU32(offsetOperand(plainBase, index)).Value();
         }
     }
-    if (fragmentOffset != 0u) {
+    if (inst.op == RdnaOpcode::ImageMsaaLoad) {
         const RdnaImageAddressComponent fragment = GetRdnaImageAddressComponentLayout(inst.imageSampleFlags, inst.imageAddressComponents - 1u);
         IrValue*& word = components[fragment.bitOffset / 32u];
-        word = &ir.IAdd(*word, ir.Constant(fragmentOffset << (fragment.bitOffset % 32u)));
+        const std::uint32_t shift = fragment.bitOffset % 32u;
+        word = &ir.BitwiseOr(ir.BitwiseAnd(*word, ir.Constant(~(3u << shift))), ir.Constant(groupFragment << shift));
     }
     if ((inst.imageSampleFlags & RdnaImageSampleFlagCd) != 0u) {
         const auto mask = ballotMask(IrU1(ir.GetExec()));

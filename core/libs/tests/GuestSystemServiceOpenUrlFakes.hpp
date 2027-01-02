@@ -35,12 +35,13 @@ public:
 
 class CountingConfirmation final : public IUrlConfirmation {
 public:
-    bool Confirm(const std::string& url) override {
+    UrlConfirmationAnswer Confirm(const std::string& url) override {
         std::unique_lock lock(guard);
         asked.push_back(url);
         entered.notify_all();
         if (blocking) released.wait(lock, [this] { return !blocking; });
-        return answer;
+        if (!available) return UrlConfirmationAnswer::Unavailable;
+        return answer ? UrlConfirmationAnswer::Open : UrlConfirmationAnswer::Cancel;
     }
     std::size_t Count() {
         const std::lock_guard lock(guard);
@@ -60,5 +61,6 @@ public:
     std::condition_variable released;
     std::vector<std::string> asked;
     bool answer = true;
+    bool available = true;
     bool blocking = false;
 };

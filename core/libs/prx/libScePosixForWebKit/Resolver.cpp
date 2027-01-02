@@ -283,16 +283,16 @@ GuestResolver::HostEntry* ResolveHost(const char* name) {
     try {
         std::string nameCopy;
         if (!CopyResolverString(name, nameCopy)) APS5_INVALID_ARG_EX;
-        name = nameCopy.c_str();
+        const char* localName = nameCopy.c_str();
         std::array<unsigned char, 4> numericAddress{};
         char* numericAliases[]{nullptr};
         char* numericAddresses[]{reinterpret_cast<char*>(numericAddress.data()), nullptr};
-        hostent nativeEntry{const_cast<char*>(name), numericAliases, AF_INET, 4, numericAddresses};
+        hostent nativeEntry{const_cast<char*>(localName), numericAliases, AF_INET, 4, numericAddresses};
         hostent* native = &nativeEntry;
-        bool numeric = NumericAddress(name, numericAddress);
-        if (!numeric && DnsOverride::LookupOverride(name, numericAddress)) numeric = true;
+        bool numeric = NumericAddress(localName, numericAddress);
+        if (!numeric && DnsOverride::LookupOverride(localName, numericAddress)) numeric = true;
 #ifdef _WIN32
-        if (!numeric) native = ::gethostbyname(name);
+        if (!numeric) native = ::gethostbyname(localName);
         if (!native) {
             const auto error = WSAGetLastError();
             *sceNetErrnoLoc() = error == WSAHOST_NOT_FOUND ? 1 : error == WSATRY_AGAIN ? 2 : error == WSANO_DATA ? 4 : 3;
@@ -304,14 +304,14 @@ GuestResolver::HostEntry* ResolveHost(const char* name) {
         int error = 0;
         if (!numeric) {
 #ifdef __APPLE__
-            native = ::gethostbyname(name);
+            native = ::gethostbyname(localName);
             if (native == nullptr) {
                 hostError = h_errno;
                 error = hostError == TRY_AGAIN ? EAGAIN : 0;
             }
 #else
             buffer.resize(1024);
-            while ((error = ::gethostbyname_r(name, &nativeEntry, buffer.data(), buffer.size(), &native, &hostError)) == ERANGE)
+            while ((error = ::gethostbyname_r(localName, &nativeEntry, buffer.data(), buffer.size(), &native, &hostError)) == ERANGE)
                 buffer.resize(buffer.size() * 2);
 #endif
         }
@@ -619,6 +619,8 @@ int APS5_VABI scePosixForWebKit_gethostbyname_r(const char* name, GuestResolver:
     return error == -1 && errno != 0 ? errno : -1;
 }
 
+APS5_EXPORT("dt8ermYp-Wc", scePosixForWebKit_gethostbyname_r);
+
 GuestResolver::ServiceEntry* APS5_VABI getservbyname_nid_postfix(const char* guestName, const char* guestProtocol) {
     if (!guestName) return nullptr;
     std::string nameText;
@@ -705,47 +707,47 @@ int APS5_VABI getaddrinfo_nid_postfix(const char* node, const char* service,
     } catch (const std::bad_alloc&) {
         return 6;
     }
-    if (node) node = nodeCopy.c_str();
-    if (service) service = serviceCopy.c_str();
+    const char* localNode = node ? nodeCopy.c_str() : nullptr;
+    const char* localService = service ? serviceCopy.c_str() : nullptr;
     std::uint32_t port = 0;
-    const bool numericService = service && NumericService(service, port);
+    const bool numericService = localService && NumericService(localService, port);
     if (numericService && port > std::numeric_limits<std::uint16_t>::max()) return 9;
-    if (service && !numericService && hints && (hints->flags & 8)) return 8;
+    if (localService && !numericService && hints && (hints->flags & 8)) return 8;
     const char* numericName = nullptr;
     std::array<unsigned char, 4> v4{};
     std::array<char, INET6_ADDRSTRLEN> normalized{};
     const bool mapped = nativeHints.ai_family == AF_INET6 && (nativeHints.ai_flags & AI_V4MAPPED);
-    const bool numericV4 = node && (nativeHints.ai_family != AF_INET6 || mapped) &&
-        NumericAddress(node, v4) && (mapped || !std::strpbrk(node, " \t\n\r\f\v"));
-    const bool invalidNumericHost = node && (nativeHints.ai_flags & AI_NUMERICHOST) && !numericV4 && !std::strchr(node, ':');
+    const bool numericV4 = localNode && (nativeHints.ai_family != AF_INET6 || mapped) &&
+        NumericAddress(localNode, v4) && (mapped || !std::strpbrk(localNode, " \t\n\r\f\v"));
+    const bool invalidNumericHost = localNode && (nativeHints.ai_flags & AI_NUMERICHOST) && !numericV4 && !std::strchr(localNode, ':');
     if (numericV4) {
-        if (nativeHints.ai_flags & AI_CANONNAME) numericName = node;
+        if (nativeHints.ai_flags & AI_CANONNAME) numericName = localNode;
         std::snprintf(normalized.data(), normalized.size(), "%s%d.%d.%d.%d", mapped ? "::ffff:" : "", v4[0], v4[1], v4[2], v4[3]);
-        node = normalized.data();
+        localNode = normalized.data();
         nativeHints.ai_flags |= AI_NUMERICHOST;
         nativeHints.ai_flags &= ~(AI_ADDRCONFIG | AI_V4MAPPED | AI_ALL);
-    } else if (node && hints && (hints->flags & 2)) {
+    } else if (localNode && hints && (hints->flags & 2)) {
         std::array<unsigned char, 16> v6{};
-        const char* scope = std::strchr(node, '%');
-        const std::size_t length = scope ? static_cast<std::size_t>(scope - node) : std::strlen(node);
+        const char* scope = std::strchr(localNode, '%');
+        const std::size_t length = scope ? static_cast<std::size_t>(scope - localNode) : std::strlen(localNode);
         std::array<char, 64> address{};
         bool numericV6 = false;
         if (length < address.size()) {
-            std::memcpy(address.data(), node, length);
+            std::memcpy(address.data(), localNode, length);
             numericV6 = inet_pton(AF_INET6, address.data(), v6.data()) == 1;
         }
-        if ((hints->flags & 4) || numericV6) numericName = node;
+        if ((hints->flags & 4) || numericV6) numericName = localNode;
     }
     std::array<char, 16> overriddenNode{};
-    const char* queryNode = node;
+    const char* queryNode = localNode;
     bool overriddenFamilyMissing = false;
-    if (node && !(hints && (hints->flags & 4))) {
+    if (localNode && !(hints && (hints->flags & 4))) {
         DnsOverride::Address overridden{};
-        if (DnsOverride::LookupOverride(node, overridden)) {
+        if (DnsOverride::LookupOverride(localNode, overridden)) {
             std::snprintf(overriddenNode.data(), overriddenNode.size(), "%u.%u.%u.%u",
                 overridden[0], overridden[1], overridden[2], overridden[3]);
             queryNode = overriddenNode.data();
-            numericName = node;
+            numericName = localNode;
             overriddenFamilyMissing = nativeHints.ai_family == AF_INET6 && !mapped;
         }
     }
@@ -774,11 +776,11 @@ int APS5_VABI getaddrinfo_nid_postfix(const char* node, const char* service,
     for (std::size_t query = 0; query < queryCount; ++query) {
         std::array<char, 6> numericPort{};
         const char* nativeService = nullptr;
-        if (service) {
+        if (localService) {
             auto resolvedPort = static_cast<std::uint16_t>(port);
             if (!numericService) {
                 try {
-                    if (!NamedServicePort(service, queries[query].ai_protocol, resolvedPort)) {
+                    if (!NamedServicePort(localService, queries[query].ai_protocol, resolvedPort)) {
                         lookupFailure = 9;
                         continue;
                     }

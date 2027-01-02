@@ -342,7 +342,11 @@ std::pair<unsigned, Videodec2Hevc::Sps> ParseSps(Bits& bits) {
     if (bits.Read(1) != 0) Vui(bits, sublayers, info);
     if (bits.Read(1) != 0 && bits.Read(8) != 0) sps.unsupported = "HEVC SPS extension metadata is unsupported";
     if (sublayers != 0) sps.unsupported = "HEVC sub-layer metadata projection is unsupported";
-    if (info.conformanceWindow || info.defaultDisplayWindow) sps.unsupported = "HEVC crop/window metadata projection is unsupported";
+    info.cropping = static_cast<std::uint8_t>(info.conformanceWindow);
+    info.cropLeft = info.confLeft;
+    info.cropRight = info.confRight;
+    info.cropTop = info.confTop;
+    info.cropBottom = info.confBottom;
     return {id, std::move(sps)};
 }
 
@@ -385,7 +389,7 @@ std::vector<std::uint8_t> PictureTiming(std::span<const std::uint8_t> bytes, Vid
             }
             flags.alternativeTransferPresent = 1;
             flags.preferredTransfer = bytes[position];
-        } else if (type != 4 && type != 5) {
+        } else if (type == 133 || type == 138 || type == 168) {
             throw std::runtime_error("HEVC SEI metadata payload type " + std::to_string(type) + " is unsupported");
         }
         position += size;
@@ -519,10 +523,7 @@ Metadata Parse_nid_no_patch(State& state, std::span<const std::uint8_t> annexB) 
                     flags.spsPresent = 1;
                     auto [id, sps] = ParseSps(bits);
                     sps.bytes = bytes;
-                    if (state.sps[id]) {
-                        if (!state.sps[id]->unsupported.empty()) sps.unsupported = state.sps[id]->unsupported;
-                        if (state.sps[id]->bytes != bytes) sps.unsupported = "HEVC SPS replacement metadata is unsupported until decoder recreation";
-                    }
+                    if (state.activeSps == id && state.sps[id]->bytes != bytes) state.activeSps.reset();
                     state.sps[id] = std::move(sps);
                 } else if (type == 34) {
                     flags.ppsPresent = 1;
@@ -559,8 +560,11 @@ Metadata Parse_nid_no_patch(State& state, std::span<const std::uint8_t> annexB) 
     metadata.info = sps.info;
     const bool newSequence = !state.hadPicture || (*pictureType >= 16 && *pictureType <= 20) || (*pictureType == 21 && state.afterEnd);
     if (newSequence) {
+        state.activeSps = pictureSps;
         state.preferredTransfer.reset();
         state.transferUnsupported.clear();
+    } else if (state.activeSps != pictureSps && metadata.unsupported.empty()) {
+        metadata.unsupported = "HEVC SPS changed within a coded video sequence";
     }
     if ((state.afterEnd || !state.hadPicture) && !flags.irap)
         state.transferUnsupported = "HEVC non-IRAP continuation after reset/flush is unsupported";

@@ -1,4 +1,6 @@
+#include "prx/libc/include/GuestErrno.hpp"
 #include "prx/libkernel/include/Api.hpp"
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -6,6 +8,7 @@
 #include <filesystem>
 #include <source_location>
 #include <string>
+#include <thread>
 
 static constexpr std::int16_t EvfiltVnode = -4;
 static constexpr std::uint16_t EvAdd = 0x0001;
@@ -15,6 +18,7 @@ static constexpr std::uint32_t NoteWrite = 0x0002;
 static constexpr std::uint32_t NoteExtend = 0x0004;
 static constexpr std::uint32_t NoteAttrib = 0x0008;
 static constexpr std::uint32_t NoteLink = 0x0010;
+static constexpr std::uint32_t AllNotes = 0x003f;
 static constexpr int ReadWrite = 0x0002;
 static constexpr int Create = 0x0200;
 static constexpr int Directory = 0x00020000;
@@ -68,16 +72,17 @@ static int OpenFile(const std::string& path) {
     return file;
 }
 
+static void CloseWatch(int kq, int descriptor) {
+    Require(close_nid_postfix(kq) == 0);
+    Require(close_nid_postfix(descriptor) == 0);
+}
+
+#ifdef __APPLE__
 static int OpenDirectory(const std::string& path) {
     Require(mkdir_nid_postfix(path.c_str(), 0755) == 0);
     const int directory = open_nid_postfix(path.c_str(), Directory, 0);
     Require(directory >= 0);
     return directory;
-}
-
-static void CloseWatch(int kq, int descriptor) {
-    Require(close_nid_postfix(kq) == 0);
-    Require(close_nid_postfix(descriptor) == 0);
 }
 
 static void RemovedFileReportsDeleteWithoutLink() {
@@ -189,3 +194,133 @@ int main() {
     MovesBetweenDirectoriesLackExtend();
     return 0;
 }
+#else
+static void RequireQuiet(int kq) {
+    KernelEvent event{};
+    const KernelTimespec timeout{0, 150000000};
+    const int count = kevent_nid_postfix(kq, nullptr, 0, &event, 1, &timeout);
+    if (count != 0) std::fprintf(stderr, "vnode notes: extra fflags 0x%x\n", event.fflags);
+    Require(count == 0);
+}
+
+static void RequireOnly(int kq, int descriptor, std::uint32_t expected, std::source_location location = std::source_location::current()) {
+    RequireNotes(kq, descriptor, expected, location);
+    RequireQuiet(kq);
+}
+
+static constexpr int GuestEinval = 22;
+
+static void SetattrCallsReportAttribAlone() {
+    const auto path = TemporaryName("setattr");
+    const int file = OpenFile(path);
+    const int kq = Watch(file, AllNotes);
+    for (const std::int64_t length : {8192, 8192, 100, 100, 0}) {
+        Require(ftruncate_nid_postfix(file, length) == 0);
+        RequireOnly(kq, file, NoteAttrib);
+    }
+    Require(truncate_nid_postfix(path.c_str(), 64) == 0);
+    RequireOnly(kq, file, NoteAttrib);
+    Require(utimes_nid_postfix(path.c_str(), nullptr) == 0);
+    RequireOnly(kq, file, NoteAttrib);
+    const KernelTimeval times[2]{{1000000000, 0}, {1000000000, 0}};
+    Require(futimes_nid_postfix(file, times) == 0);
+    RequireOnly(kq, file, NoteAttrib);
+    for (const int mode : {0644, 0644, 0444, 0644}) {
+        Require(fchmod_nid_postfix(file, mode) == 0);
+        RequireOnly(kq, file, NoteAttrib);
+    }
+    Require(chmod_nid_postfix(path.c_str(), 0644) == 0);
+    RequireOnly(kq, file, NoteAttrib);
+    Require(sceKernelChmod_nid_postfix(path.c_str(), 0644) == 0);
+    RequireOnly(kq, file, NoteAttrib);
+    const int writer = OpenFile(path);
+    Require(ftruncate_nid_postfix(writer, 4096) == 0);
+    RequireOnly(kq, file, NoteAttrib);
+    const int reader = open_nid_postfix(path.c_str(), 0, 0);
+    Require(reader >= 0);
+    Require(ftruncate_nid_postfix(reader, 0) == -1 && *__error_nid_postfix() == GuestEinval);
+    RequireQuiet(kq);
+    Require(close_nid_postfix(reader) == 0 && close_nid_postfix(writer) == 0);
+    CloseWatch(kq, file);
+    Require(std::filesystem::remove(path));
+}
+
+static void WritesAroundSetattrKeepTheirNotes() {
+    const auto path = TemporaryName("setattr-write");
+    const int file = OpenFile(path);
+    const int writer = OpenFile(path);
+    const int kq = Watch(file, AllNotes);
+    for (int round = 0; round < 4; ++round) {
+        Require(sceKernelPwrite(writer, "abcd", 4, 0) == 4);
+        Require(ftruncate_nid_postfix(file, 4) == 0);
+        RequireOnly(kq, file, NoteWrite | NoteExtend | NoteAttrib);
+        Require(sceKernelPwrite(writer, "abcd", 4, 4) == 4);
+        RequireOnly(kq, file, NoteWrite | NoteExtend);
+        Require(ftruncate_nid_postfix(file, 0) == 0);
+        RequireOnly(kq, file, NoteAttrib);
+    }
+    Require(close_nid_postfix(writer) == 0);
+    CloseWatch(kq, file);
+    Require(std::filesystem::remove(path));
+}
+
+static void WritesDuringPermissionChangesKeepTheirNote() {
+    const auto path = TemporaryName("chmod-race");
+    const int file = OpenFile(path);
+    const int writer = OpenFile(path);
+    Require(sceKernelPwrite(writer, "abcd", 4, 0) == 4);
+    const int kq = Watch(file, NoteWrite);
+    for (int round = 0; round < 200; ++round) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        std::atomic<bool> go{false};
+        std::thread other([&] {
+            while (!go) {}
+            const auto start = std::chrono::steady_clock::now() + std::chrono::microseconds(round % 50 * 4);
+            while (std::chrono::steady_clock::now() < start) {}
+            Require(sceKernelPwrite(writer, "abcd", 4, 0) == 4);
+        });
+        go = true;
+        Require(fchmod_nid_postfix(file, 0644) == 0);
+        other.join();
+        RequireNotes(kq, file, NoteWrite);
+    }
+    Require(close_nid_postfix(writer) == 0);
+    CloseWatch(kq, file);
+    Require(std::filesystem::remove(path));
+}
+
+static void SetattrWithoutAttribInterestIsSilent() {
+    const auto path = TemporaryName("setattr-quiet");
+    const int file = OpenFile(path);
+    const int kq = Watch(file, AllNotes & ~NoteAttrib);
+    Require(ftruncate_nid_postfix(file, 4096) == 0);
+    Require(utimes_nid_postfix(path.c_str(), nullptr) == 0);
+    RequireQuiet(kq);
+    CloseWatch(kq, file);
+    Require(std::filesystem::remove(path));
+}
+
+static void LockedTruncatingOpenIsToldFromHost() {
+    constexpr int WriteOnly = 0x0001;
+    constexpr int Exclusive = 0x0020;
+    constexpr int Truncate = 0x0400;
+    const auto path = TemporaryName("locked-truncate");
+    const int file = OpenFile(path);
+    const int kq = Watch(file, NoteAttrib);
+    const int locked = open_nid_postfix(path.c_str(), WriteOnly | Truncate | Exclusive, 0);
+    Require(locked >= 0);
+    RequireQuiet(kq);
+    Require(close_nid_postfix(locked) == 0);
+    CloseWatch(kq, file);
+    Require(std::filesystem::remove(path));
+}
+
+int main() {
+    LockedTruncatingOpenIsToldFromHost();
+    SetattrCallsReportAttribAlone();
+    WritesAroundSetattrKeepTheirNotes();
+    WritesDuringPermissionChangesKeepTheirNote();
+    SetattrWithoutAttribInterestIsSilent();
+    return 0;
+}
+#endif

@@ -37,7 +37,21 @@ int main() {
 
     Require(WKPageGetPageZoomFactor(pageRef) == 1.0);
     Require(WKPageGetTextZoomFactor(pageRef) == 1.0);
-    Require(WKPageSupportsTextZoom(pageRef));
+    Require(!WKPageSupportsTextZoom(pageRef));
+
+    Require(WKPageGetScaleFactor(pageRef) == 1.0 && WKPageGetBackingScaleFactor(pageRef) == 1.0);
+    WKPageSetCustomBackingScaleFactor(pageRef, 1.1);
+    Require(WKPageGetBackingScaleFactor(pageRef) == static_cast<double>(1.1f));
+    WKPageSetCustomBackingScaleFactor(pageRef, -1.0);
+    Require(WKPageGetBackingScaleFactor(pageRef) == -1.0);
+    WKPageSetCustomBackingScaleFactor(pageRef, 1e-50);
+    Require(WKPageGetBackingScaleFactor(pageRef) == 1.0);
+    WKPageSetCustomBackingScaleFactor(pageRef, 2.0);
+    WKPageSetCustomBackingScaleFactor(pageRef, -0.0);
+    Require(WKPageGetBackingScaleFactor(pageRef) == 1.0 && WKPageGetScaleFactor(pageRef) == 1.0);
+    RequireInvalidArgument([] { WKPageGetScaleFactor(nullptr); });
+    RequireInvalidArgument([] { WKPageGetBackingScaleFactor(nullptr); });
+    RequireInvalidArgument([] { WKPageSetCustomBackingScaleFactor(nullptr, 2.0); });
 
     WKPageSetPageZoomFactor(pageRef, 1.5);
     Require(WKPageGetPageZoomFactor(pageRef) == 1.5);

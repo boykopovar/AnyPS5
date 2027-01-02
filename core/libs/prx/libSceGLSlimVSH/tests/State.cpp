@@ -12,6 +12,7 @@
 #include <windows.h>
 #else
 #include <sys/mman.h>
+#include <unistd.h>
 #endif
 
 static void Check(bool value, int line) {
@@ -22,6 +23,17 @@ static void Check(bool value, int line) {
 }
 
 #define Require(value) Check((value), __LINE__)
+
+static std::size_t HostPageSize() {
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    return info.dwPageSize;
+#else
+    const long size = sysconf(_SC_PAGESIZE);
+    return size > 0 ? static_cast<std::size_t>(size) : 4096;
+#endif
+}
 
 static void Error(GLenum expected) {
     Require(glGetError_nid_postfix() == expected);
@@ -209,15 +221,16 @@ static void Pixels() {
 }
 
 static unsigned char* PageBeforeHole() {
+    const std::size_t pageSize = HostPageSize();
 #ifdef _WIN32
-    auto* pages = static_cast<unsigned char*>(VirtualAlloc(nullptr, 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    auto* pages = static_cast<unsigned char*>(VirtualAlloc(nullptr, pageSize * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
     DWORD old = 0;
-    Require(pages != nullptr && VirtualProtect(pages + 4096, 4096, PAGE_NOACCESS, &old));
+    Require(pages != nullptr && VirtualProtect(pages + pageSize, pageSize, PAGE_NOACCESS, &old));
 #else
-    void* mapped = mmap(nullptr, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    void* mapped = mmap(nullptr, pageSize * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     Require(mapped != MAP_FAILED);
     auto* pages = static_cast<unsigned char*>(mapped);
-    Require(mprotect(pages + 4096, 4096, PROT_NONE) == 0);
+    Require(mprotect(pages + pageSize, pageSize, PROT_NONE) == 0);
 #endif
     return pages;
 }
@@ -225,6 +238,7 @@ static unsigned char* PageBeforeHole() {
 static void PixelFaults() {
     void* unmapped = reinterpret_cast<void*>(0x10);
     unsigned char* pages = PageBeforeHole();
+    const std::size_t pageSize = HostPageSize();
     GLuint texture, framebuffer;
     glGenTextures_nid_postfix(1, &texture);
     glBindTexture_nid_postfix(0x0de1, texture);
@@ -232,7 +246,7 @@ static void PixelFaults() {
     glBindFramebuffer_nid_postfix(0x8d40, framebuffer);
 
     glPixelStorei_nid_postfix(0x0cf5, 8);
-    unsigned char* source = pages + 4096 - 28;
+    unsigned char* source = pages + pageSize - 28;
     for (unsigned i = 0; i < 28; ++i) source[i] = static_cast<unsigned char>(i + 1);
     glTexImage2D_nid_postfix(0x0de1, 0, 0x1908, 3, 2, 0, 0x1908, 0x1401, source);
     Error(0);
@@ -258,7 +272,7 @@ static void PixelFaults() {
     glReadPixels_nid_postfix(0, 0, 3, 2, 0x1908, 0x1401, read.data());
     Require(read == expected);
 
-    unsigned char* destination = pages + 4096 - 24;
+    unsigned char* destination = pages + pageSize - 24;
     glReadPixels_nid_postfix(0, 0, 3, 2, 0x1908, 0x1401, destination);
     Error(0);
     Require(std::memcmp(destination, expected.data(), expected.size()) == 0);
@@ -271,9 +285,9 @@ static void PixelFaults() {
     errno = 71;
     glReadPixels_nid_postfix(0, 0, 3, 2, 0x1908, 0x1401, unmapped);
     Error(0x0501);
-    glReadPixels_nid_postfix(0, 0, 3, 2, 0x1908, 0x1401, pages + 4096 - 12);
+    glReadPixels_nid_postfix(0, 0, 3, 2, 0x1908, 0x1401, pages + pageSize - 12);
     Error(0x0501);
-    glReadPixels_nid_postfix(-1, 0, 3, 2, 0x1908, 0x1401, pages + 4096 - 12);
+    glReadPixels_nid_postfix(-1, 0, 3, 2, 0x1908, 0x1401, pages + pageSize - 12);
     Error(0x0501);
     Require(errno == 71);
 
@@ -285,7 +299,7 @@ static void PixelFaults() {
 #ifdef _WIN32
     VirtualFree(pages, 0, MEM_RELEASE);
 #else
-    munmap(pages, 8192);
+    munmap(pages, pageSize * 2);
 #endif
 }
 

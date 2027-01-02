@@ -37,6 +37,8 @@ using ShaderRecompiler::ShaderStage;
 constexpr std::uint32_t Threads = 32;
 constexpr std::uint32_t Side = 128;
 constexpr std::uint32_t Format8888Unorm = 56;
+constexpr std::uint32_t Format16161616Float = 71;
+constexpr std::uint32_t WideHeight = 64;
 constexpr std::uint32_t TileRenderTarget64KB = 0x1b;
 constexpr std::uint32_t Type2D = 9;
 constexpr std::size_t SurfaceBytes = 65536;
@@ -46,7 +48,7 @@ constexpr std::size_t KeyBytes = SurfaceBytes / 256;
 constexpr std::size_t KeyExtent = 4096;
 // Each scenario's images sit in their own region, so no fill of one overlaps the other's images.
 constexpr std::size_t Region = 0x40000;
-constexpr std::size_t BlockBytes = 2 * Region;
+constexpr std::size_t BlockBytes = 3 * Region;
 
 alignas(256) constexpr std::array<std::uint32_t, 8> WriteCode{
     0x7e020280, 0x7e0402f2, 0x7e0602f2, 0x7e0802f2, 0x7e0a02f2, 0xf0201f08, 0x00010200, 0xbf810000,
@@ -120,13 +122,13 @@ void ExpectCover(std::uint64_t address, std::size_t bytes, Cover expected, const
 
 // The 128x128 RGBA8 surface at `address` with its DCC keys at `keys` (none when 0), with the words
 // DccKeysFirstWrite.cpp lays out; the keys are pipe-aligned so their extent is KeyExtent.
-std::array<std::uint32_t, 8> SurfaceWords(std::uint64_t address, std::uint64_t keys) {
+std::array<std::uint32_t, 8> SurfaceWords(std::uint64_t address, std::uint64_t keys, std::uint32_t format, std::uint32_t height) {
     const auto meta = keys >> 8u;
     const std::uint32_t metaBits = keys != 0 ? (1u << 19u) | (1u << 20u) | (1u << 21u) : 0u;
     return {
         static_cast<std::uint32_t>(address >> 8u),
-        static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (Format8888Unorm << 20u) | (((Side - 1u) & 3u) << 30u),
-        ((Side - 1u) >> 2u) | ((Side - 1u) << 14u),
+        static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (format << 20u) | (((Side - 1u) & 3u) << 30u),
+        ((Side - 1u) >> 2u) | ((height - 1u) << 14u),
         0xfacu | (TileRenderTarget64KB << 20u) | (Type2D << 28u),
         0u,
         0u,
@@ -153,9 +155,9 @@ void Dispatch(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> co
 // The storage image the title's first write creates for the surface at `address`: a dispatch that
 // stores into it, flushed at once so that no later write-back of it covers memory another image is
 // checked over. The GPU mutex is taken here, not held by the caller.
-std::shared_ptr<StorageTexture> Create(AgcDriver::VulkanDevice& device, std::uint64_t address, std::uint64_t keys) {
+std::shared_ptr<StorageTexture> Create(AgcDriver::VulkanDevice& device, std::uint64_t address, std::uint64_t keys, std::uint32_t format = Format8888Unorm, std::uint32_t height = Side) {
     std::vector<std::uint32_t> userData(16, 0u);
-    const auto words = SurfaceWords(address, keys);
+    const auto words = SurfaceWords(address, keys, format, height);
     std::copy(words.begin(), words.end(), userData.begin() + 4);
     std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
     Dispatch(device, WriteCode, userData);
@@ -191,6 +193,14 @@ void Run(AgcDriver::VulkanDevice& device, std::uint8_t* block) {
     images.push_back(Create(device, base + Region, dKeys));
     const auto alone = images.back();
 
+    std::memset(block + 2 * Region, 0x55, 2 * SurfaceBytes);
+    images.push_back(Create(device, base + 2 * Region, 0));
+    std::memset(block + 2 * Region + 0x8000, 0xff, KeyExtent);
+    const auto wideKeys = base + 2 * Region + 0x8000;
+    images.push_back(Create(device, base + 2 * Region + SurfaceBytes, wideKeys, Format16161616Float, WideHeight));
+    const auto wide = images.back();
+    Require(wide->GuestBytes() == SurfaceBytes, "fill cover test: the 8-byte image does not fill one 64 KiB block");
+
     std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
     // (a) a key-sized fill (and one up to the whole key extent) at the keys of an image whose keys
     // lie in another live image: the key fill the bloom target's keys get over dead aliased images.
@@ -210,6 +220,9 @@ void Run(AgcDriver::VulkanDevice& device, std::uint8_t* block) {
     ExpectCover(dKeys, KeyBytes, Cover::Keys, "a key-sized fill at the keys of an image nothing else overlaps");
     ExpectCover(dKeys, 2 * extent, Cover::Keys, "a fill past the key extent at the keys of an image nothing else overlaps");
     Expect(StorageTexture::NoteKeysFill(dKeys, 2 * extent, 0x00) == 1 && alone->FilledKeys() == DccKeys::Clear0000, "NoteKeysFill refused a fill past the key extent with nothing overlapping");
+    ExpectCover(wideKeys, KeyExtent, Cover::Keys, "a fill of the whole key extent of an 8-byte image inside another live image");
+    ExpectCover(wideKeys, KeyExtent + 1, Cover::Inside, "a fill one byte past the key extent of an 8-byte image, over another live image");
+    Expect(StorageTexture::NoteKeysFill(wideKeys, KeyExtent, 0x40) == 1 && wide->FilledKeys() == DccKeys::Clear0001, "NoteKeysFill did not note a fill of the whole key extent of an 8-byte image inside another live image");
 }
 
 }

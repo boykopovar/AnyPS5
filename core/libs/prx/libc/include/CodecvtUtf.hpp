@@ -57,18 +57,21 @@ struct MultipleTypeRecord;
 
 namespace GuestLocale {
 
-struct LibcxxUtf32CodecvtVtable {
+template <typename TElement>
+struct LibcxxCodecvtVtable {
     std::intptr_t offsetToTop;
     const LibcException::MultipleTypeRecord<2>* type;
     LibcxxFacetVtable facet;
-    int (APS5_VABI *out)(const void*, void*, const char32_t*, const char32_t*, const char32_t**, char*, char*, char**);
-    int (APS5_VABI *in)(const void*, void*, const char*, const char*, const char**, char32_t*, char32_t*, char32_t**);
+    int (APS5_VABI *out)(const void*, void*, const TElement*, const TElement*, const TElement**, char*, char*, char**);
+    int (APS5_VABI *in)(const void*, void*, const char*, const char*, const char**, TElement*, TElement*, TElement**);
     int (APS5_VABI *unshift)(const void*, void*, char*, char*, char**);
     int (APS5_VABI *encoding)(const void*);
     bool (APS5_VABI *alwaysNoconv)(const void*);
     int (APS5_VABI *length)(const void*, void*, const char*, const char*, std::size_t);
     int (APS5_VABI *maxLength)(const void*);
 };
+
+using LibcxxUtf32CodecvtVtable = LibcxxCodecvtVtable<char32_t>;
 
 static_assert(offsetof(LibcxxUtf32CodecvtVtable, facet) == 0x10);
 static_assert(offsetof(LibcxxUtf32CodecvtVtable, out) == 0x28);

@@ -114,15 +114,32 @@ void CheckDeclineCooldown() {
     Require(gate.Run(OpenUrlMode::Ask, "https://example.com/b", launcher, confirmation) == OpenUrlGateOutcome::Launched);
 }
 
+void CheckUnavailableConfirmation() {
+    FakeClock clock;
+    OpenUrlGate gate(clock);
+    CountingLauncher launcher;
+    CountingConfirmation confirmation;
+    confirmation.available = false;
+    Require(gate.Run(OpenUrlMode::Ask, "https://example.com/a", launcher, confirmation) == OpenUrlGateOutcome::Failed);
+    Require(confirmation.Count() == 1 && launcher.Count() == 0);
+    confirmation.available = true;
+    Require(gate.Run(OpenUrlMode::Ask, "https://example.com/a", launcher, confirmation) == OpenUrlGateOutcome::Launched);
+    Require(confirmation.Count() == 2 && launcher.Count() == 1);
+    confirmation.available = false;
+    Require(gate.Run(OpenUrlMode::Ask, "https://example.com/a", launcher, confirmation) == OpenUrlGateOutcome::Failed);
+    Require(gate.Run(OpenUrlMode::Ask, "https://example.com/a", launcher, confirmation) == OpenUrlGateOutcome::Limited);
+    Require(confirmation.Count() == 3 && launcher.Count() == 1);
+}
+
 class AdvancingConfirmation final : public IUrlConfirmation {
 public:
     AdvancingConfirmation(FakeClock& clock, std::chrono::seconds delay, bool answer)
         : clock(clock), delay(delay), answer(answer) {}
 
-    bool Confirm(const std::string&) override {
+    UrlConfirmationAnswer Confirm(const std::string&) override {
         ++calls;
         clock.Advance(delay);
-        return answer;
+        return answer ? UrlConfirmationAnswer::Open : UrlConfirmationAnswer::Cancel;
     }
 
     FakeClock& clock;
@@ -222,6 +239,7 @@ int main() {
     CheckRateCap();
     CheckRejectedAndFailedCount();
     CheckDeclineCooldown();
+    CheckUnavailableConfirmation();
     CheckPostDialogDeclineCooldown();
     CheckRepeatedCancel();
     CheckSuppressedDoesNotUseAttempts();

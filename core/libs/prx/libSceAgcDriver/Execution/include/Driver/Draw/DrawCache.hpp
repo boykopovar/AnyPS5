@@ -5,6 +5,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Dispatch/DispatchCache.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderInputState.hpp"
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -86,6 +87,13 @@ struct DrawEntry {
 
 using DrawDataCandidates = std::vector<std::vector<std::pair<std::shared_ptr<DispatchVariant>, std::vector<ShaderRecompiler::MemoryRegion>>>>;
 
+template<typename TCandidates, typename TVariant, typename TEligible>
+bool AdmitsDataCandidate(const TCandidates& candidates, const TVariant& variant, bool firstStage, TEligible&& eligible) {
+    if (!eligible(variant)) return false;
+    if (firstStage && variant.pushOffset != 0) return false;
+    return std::none_of(candidates.begin(), candidates.end(), [&](const auto& candidate) { return candidate.first->pushOffset == variant.pushOffset; });
+}
+
 struct StageDataHit {
     std::vector<std::uint32_t> words;
     std::shared_ptr<const ShaderRecompiler::RecompileResult> compiled;
@@ -100,7 +108,7 @@ struct DrawEntryCounters {
     std::array<std::uint64_t, MaxDispatchVariants> variantHitsByRank{};
     double validateUs = 0;
 
-    std::uint64_t registerKeyLookups = 0, registerKeyHits = 0, decodeSkipped = 0, decodePartial = 0, facadeMismatches = 0, verifyDecodes = 0, verifyDecodeMismatches = 0, restartPatchSkipped = 0;
+    std::uint64_t registerKeyLookups = 0, registerKeyHits = 0, decodeSkipped = 0, decodePartial = 0, facadeMismatches = 0, verifyDecodes = 0, verifyDecodeMismatches = 0, restartPatchSkipped = 0, deferredLookups = 0;
     double keyUs = 0;
     std::uint64_t absentNewRegisters = 0, absentUserWords = 0, absentEvicted = 0, absentNeverInserted = 0, evictions = 0, byteEvictions = 0;
     std::uint64_t oversized = 0, oversizedBytes = 0;
@@ -109,6 +117,7 @@ struct DrawEntryCounters {
     std::uint64_t dataHits = 0, dataStagesReused = 0, dataStagesCompiled = 0, dataVerified = 0;
     std::uint64_t stageDataHits = 0, stageDataWords = 0, stageDataVerified = 0, stageDataInserts = 0, stageDataPositions = 0;
     std::uint64_t recordWordsForwarded = 0, recordStagesRecompiled = 0, recordWordsRefused = 0, recordWordsVerified = 0;
+    std::uint64_t selectorRestarts = 0, recordSelectorRebuilds = 0, recordDescriptorChecks = 0, recordsOverLimit = 0;
     std::chrono::steady_clock::time_point lastReport = std::chrono::steady_clock::now();
 };
 
@@ -131,6 +140,7 @@ struct DrawSplit {
     std::uint32_t targets = 0;
     std::uint32_t width = 0;
     std::uint32_t height = 0;
+    bool synchronousCompile = false;
 };
 
 struct StageCapture {
@@ -143,7 +153,10 @@ struct StageCapture {
     std::uint32_t pushOffset = 0;
     ShaderRecompiler::SrtUserDataUse userDataUse;
     std::uint64_t userDataMask = ~std::uint64_t{0};
+    std::uint64_t forwardedWords = 0;
 };
+
+std::uint64_t ForwardedUserWords(const ShaderRecompiler::RecompileResult& compiled, std::uint64_t interpreted);
 
 struct RelocatableUserWord {
     std::uint32_t reg;

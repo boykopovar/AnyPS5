@@ -391,6 +391,14 @@ KnownBits commonBits(const KnownBits& lhs, const KnownBits& rhs) {
     return {lhs.zero & rhs.zero, lhs.one & rhs.one};
 }
 
+std::uint32_t reverseBits(std::uint32_t value) {
+    value = ((value & 0x55555555u) << 1u) | ((value >> 1u) & 0x55555555u);
+    value = ((value & 0x33333333u) << 2u) | ((value >> 2u) & 0x33333333u);
+    value = ((value & 0x0f0f0f0fu) << 4u) | ((value >> 4u) & 0x0f0f0f0fu);
+    value = ((value & 0x00ff00ffu) << 8u) | ((value >> 8u) & 0x00ff00ffu);
+    return (value << 16u) | (value >> 16u);
+}
+
 KnownBits knownBits(const IrValue& value, std::uint32_t depth, std::uint32_t& budget) {
     if (isImmediate(value, IrType::U32)) return {~value.ImmediateU32(), value.ImmediateU32()};
     if (value.Type() != IrType::U32 || depth == 0u || budget == 0u) return {};
@@ -435,6 +443,14 @@ KnownBits knownBits(const IrValue& value, std::uint32_t depth, std::uint32_t& bu
             const KnownBits lhs = argument(0);
             const KnownBits rhs = argument(1);
             return {(lhs.zero & rhs.zero) | (lhs.one & rhs.one), (lhs.zero & rhs.one) | (lhs.one & rhs.zero)};
+        }
+        case IrOpcode::BitwiseNot32: {
+            const KnownBits source = argument(0);
+            return {source.one, source.zero};
+        }
+        case IrOpcode::BitReverse32: {
+            const KnownBits source = argument(0);
+            return {reverseBits(source.zero), reverseBits(source.one)};
         }
         case IrOpcode::IAdd32: {
             const KnownBits lhs = argument(0);
@@ -553,10 +569,20 @@ ValueSet possibleValues(const IrValue& value, std::uint32_t depth, std::uint32_t
         case IrOpcode::IAdd32: {
             const ValueSet lhs = possibleValues(resolveArg(value, 0), depth - 1u, budget);
             const ValueSet rhs = lhs ? possibleValues(resolveArg(value, 1), depth - 1u, budget) : std::nullopt;
-            if (!rhs || lhs->size() + rhs->size() - 1u > ValueSetLimit) return std::nullopt;
+            if (!rhs || lhs->empty() || rhs->empty() || lhs->size() + rhs->size() - 1u > ValueSetLimit) return std::nullopt;
             std::vector<std::uint32_t> values;
             for (const std::uint32_t left : *lhs) {
                 for (const std::uint32_t right : *rhs) values.push_back(left + right);
+            }
+            return normalizedSet(std::move(values));
+        }
+        case IrOpcode::ISub32: {
+            const ValueSet lhs = possibleValues(resolveArg(value, 0), depth - 1u, budget);
+            const ValueSet rhs = lhs ? possibleValues(resolveArg(value, 1), depth - 1u, budget) : std::nullopt;
+            if (!rhs || lhs->empty() || rhs->empty() || lhs->size() + rhs->size() - 1u > ValueSetLimit) return std::nullopt;
+            std::vector<std::uint32_t> values;
+            for (const std::uint32_t left : *lhs) {
+                for (const std::uint32_t right : *rhs) values.push_back(left - right);
             }
             return normalizedSet(std::move(values));
         }
@@ -566,6 +592,18 @@ ValueSet possibleValues(const IrValue& value, std::uint32_t depth, std::uint32_t
             if (ValueSet source = possibleValues(*other, depth - 1u, budget)) return mappedSet(source, [limit](std::uint32_t v) { return std::min(v, limit); });
             if (limit >= ValueSetLimit) return std::nullopt;
             return rangeSet(limit + 1u);
+        }
+        case IrOpcode::UMax32: {
+            if (!immediateOperand(value, other, immediate)) return std::nullopt;
+            const std::uint32_t limit = immediate;
+            if (ValueSet source = possibleValues(*other, depth - 1u, budget)) return mappedSet(source, [limit](std::uint32_t v) { return std::max(v, limit); });
+            constexpr std::uint32_t maxValues = static_cast<std::uint32_t>(ValueSetLimit);
+            if (limit < UINT32_MAX - (maxValues - 1u)) return std::nullopt;
+            const std::uint32_t count = UINT32_MAX - limit + 1u;
+            std::vector<std::uint32_t> values;
+            values.reserve(count);
+            for (std::uint32_t index = 0u; index < count; ++index) values.push_back(limit + index);
+            return values;
         }
         case IrOpcode::SelectU32: {
             ValueSet lhs = possibleValues(resolveArg(value, 1), depth - 1u, budget);
@@ -620,20 +658,22 @@ bool foldEqualityByValueSet(IrBuilder& builder, IrValue& inst, bool equal, Opera
 bool foldULessThanByRange(IrBuilder& builder, IrValue& inst, OperandFacts& facts) {
     auto& lhs = resolveArg(inst, 0);
     auto& rhs = resolveArg(inst, 1);
-    if (!isImmediate(rhs, IrType::U32) || isImmediate(lhs, IrType::U32)) return false;
-    const std::uint32_t limit = rhs.ImmediateU32();
-    const KnownBits bits = facts.Bits(lhs);
+    const bool constantOnLeft = isImmediate(lhs, IrType::U32) && !isImmediate(rhs, IrType::U32);
+    if (!constantOnLeft && (!isImmediate(rhs, IrType::U32) || isImmediate(lhs, IrType::U32))) return false;
+    const std::uint32_t limit = constantOnLeft ? lhs.ImmediateU32() : rhs.ImmediateU32();
+    const IrValue& variable = constantOnLeft ? rhs : lhs;
+    const KnownBits bits = facts.Bits(variable);
     std::uint32_t lowest = bits.one;
     std::uint32_t highest = ~bits.zero;
-    if (const ValueSet& values = facts.Values(lhs); values && !values->empty()) {
+    if (const ValueSet& values = facts.Values(variable); values && !values->empty()) {
         lowest = std::max(lowest, values->front());
         highest = std::min(highest, values->back());
     }
-    if (highest < limit) {
+    if (constantOnLeft ? lowest > limit : highest < limit) {
         replaceWith(inst, builder.ConstantBool(true));
         return true;
     }
-    if (lowest >= limit) {
+    if (constantOnLeft ? highest <= limit : lowest >= limit) {
         replaceWith(inst, builder.ConstantBool(false));
         return true;
     }
@@ -706,14 +746,20 @@ bool foldSelect(IrValue& inst) {
     bool folded = false;
     for (std::size_t arm = 1; arm <= 2; arm++) {
         auto& nested = resolveArg(inst, arm);
-        if (nested.Opcode() == inst.Opcode() && nested.ArgumentCount() == 3u && &resolveArg(nested, 0) == &condition) {
-            inst.ReplaceArgument(arm, &resolveArg(nested, arm));
-            folded = true;
+        if (nested.Opcode() != inst.Opcode() || nested.ArgumentCount() != 3u) continue;
+        auto& nestedCondition = resolveArg(nested, 0);
+        std::size_t nestedArm = arm;
+        if (&nestedCondition != &condition) {
+            if (nestedCondition.Opcode() != IrOpcode::LogicalNot || nestedCondition.ArgumentCount() != 1u ||
+                &resolveArg(nestedCondition, 0) != &condition) continue;
+            nestedArm = 3u - arm;
         }
+        inst.ReplaceArgument(arm, &resolveArg(nested, nestedArm));
+        folded = true;
     }
     auto& trueValue = resolveArg(inst, 1);
     auto& falseValue = resolveArg(inst, 2);
-    if (trueValue == falseValue) {
+    if (&trueValue == &falseValue || (trueValue.HasImmediate() && falseValue.HasImmediate() && trueValue == falseValue)) {
         replaceWith(inst, trueValue);
         return true;
     }

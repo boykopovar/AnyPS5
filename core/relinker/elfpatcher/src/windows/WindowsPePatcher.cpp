@@ -38,6 +38,8 @@ WindowsPePatcher::WindowsPePatcher(const bool windowsGui, std::optional<std::vec
 
 const std::string& WindowsPePatcher::GetDiagnostics() const { return diagnostics; }
 
+void WindowsPePatcher::SetRedZoneRecord(std::vector<std::uint8_t> record) { redZoneRecord = std::move(record); }
+
 std::vector<std::uint8_t> WindowsPePatcher::Patch(std::vector<std::uint8_t> sourceElf, const std::vector<Domain::ProgramHeader>& originalHeaders, const Domain::SysVDynamicSection& dynamicSection, const std::uint64_t originalPltGotVaddr, const std::string& runPath, const bool lazyBinding, const bool dependencyDiagnostics, const std::vector<Codegen::TrampolineSite>& trampolines) {
     const auto report = [&](std::uint64_t completed) { if (progress) progress(completed, 10000); };
     report(0);
@@ -66,7 +68,7 @@ std::vector<std::uint8_t> WindowsPePatcher::Patch(std::vector<std::uint8_t> sour
         }
     }
     report(1000);
-    auto sections = image.BuildSections();
+    auto sections = image.TakeSections();
     report(1500);
     std::array<PeDirectory, 16> directories{};
     auto nextRva = image.GetEndRva();
@@ -85,15 +87,20 @@ std::vector<std::uint8_t> WindowsPePatcher::Patch(std::vector<std::uint8_t> sour
         sections.push_back({".procpar", nextRva, SectionRead | 0x40u, std::vector<std::uint8_t>(8)});
         nextRva = AlignRva(nextRva + sections.back().Data.size());
     }
+    if (redZoneRecord) {
+        sections.push_back({".rzframe", nextRva, SectionRead | 0x40u, *redZoneRecord});
+        nextRva = AlignRva(nextRva + sections.back().Data.size());
+    }
     for (const auto& header : originalHeaders) {
-        if (header.Type != 0x6474e550) continue;
+        if (header.Type != 0x6474e550 || header.FileSize == 0) continue;
         std::vector<std::uint8_t> metadata(4);
         Io::WriteU32(metadata, 0, image.GetRva(header.MappedAddress, header.FileSize));
         sections.push_back({".ehmeta", nextRva, SectionRead | 0x40u, std::move(metadata)});
         nextRva = AlignRva(nextRva + sections.back().Data.size());
     }
     WindowsTlsLayout tlsLayout;
-    directories[9] = WindowsTlsBuilder().Build(sourceElf, originalHeaders, image, sections, relocations.BaseRelocations, nextRva, &tlsLayout, [&](auto completed, auto total) { report(1500 + 6500 * completed / total); }, message, functionSymbolRoots);
+    directories[9] = WindowsTlsBuilder().Build(sourceElf, originalHeaders, image, sections, relocations.BaseRelocations, nextRva, &tlsLayout, [&](auto completed, auto total) { report(1500 + 6500 * completed / total); }, message, functionSymbolRoots, dynamicSection.TailEntries);
+    std::vector<std::uint8_t>().swap(sourceElf);
     for (const auto rva : relocations.TlsModuleRelocations) {
         if (tlsLayout.IndexRva == 0) throw Domain::RelinkerException("Executable TLS relocation has no TLS block", rva);
         bool written = false;
@@ -137,8 +144,9 @@ std::vector<std::uint8_t> WindowsPePatcher::Patch(std::vector<std::uint8_t> sour
     }
     if (dependencyDiagnostics)
         for (const auto& import : relocations.Imports) diagnostics += import.Name + '\n';
+    const auto relroRanges = lazyBinding ? std::vector<PeRelroRange>{} : image.CollectRelroRanges(originalHeaders);
     report(8500);
-    auto entry = WindowsEntryStubBuilder().Build(nextRva, image.GetEntryRva(), nativeImports, libraries, relocations.Imports, runPath, lazyBinding, dependencyDiagnostics, dynamicSection.GuestModules, dynamicSection.UnmatchedImportModules, traceImports, executableModules, tlsLayout);
+    auto entry = WindowsEntryStubBuilder().Build(nextRva, image.GetEntryRva(), nativeImports, libraries, relocations.Imports, runPath, lazyBinding, dependencyDiagnostics, dynamicSection.GuestModules, dynamicSection.UnmatchedImportModules, traceImports, executableModules, tlsLayout, relroRanges);
     report(9000);
     directories[3] = entry.ExceptionDirectory;
     const auto entryRva = entry.Code.Rva;
@@ -158,6 +166,7 @@ std::vector<std::uint8_t> WindowsPePatcher::Patch(std::vector<std::uint8_t> sour
     }
     directories[2] = WindowsIconResourceBuilder().Build(icon, iconName, sections, nextRva);
     report(9500);
+    FitPeSectionLimit(sections);
     auto result = WindowsPeWriter().Write(sections, entryRva, directories, windowsGui, image.GetImageBase(), fixedBase.has_value(), false);
     report(10000);
     return result;

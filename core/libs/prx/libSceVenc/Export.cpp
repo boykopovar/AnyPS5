@@ -261,10 +261,9 @@ int APS5_VABI sceVencUnmapMemory(void* encoder, const void* region) {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI libSceVencUnknown_6nGfjRPqCUM_nid_no_patch(void* encoder, const void* config) {
+int APS5_VABI sceVencSetSliceSizeControlConfig(void* encoder, const void* config) {
     return SetEncoderConfig(encoder, config, 0x0D, __func__);
 }
-APS5_EXPORT("6nGfjRPqCUM", libSceVencUnknown_6nGfjRPqCUM_nid_no_patch);
 
 int APS5_VABI libSceVencUnknown_B5iyzWMm_plus_DY_nid_no_patch(void* encoder, const void* config) {
     return SetEncoderConfig(encoder, config, 0x0B, __func__);
@@ -276,28 +275,24 @@ int APS5_VABI libSceVencUnknown_Vm5uPoERWmg_nid_no_patch(void* encoder, const vo
 }
 APS5_EXPORT("Vm5uPoERWmg", libSceVencUnknown_Vm5uPoERWmg_nid_no_patch);
 
-int APS5_VABI libSceVencUnknown_JoBLKJB_minus_Nck_nid_no_patch(void* encoder, const void* config) {
+int APS5_VABI sceVencSetLongTermReferenceConfig(void* encoder, const void* config) {
     return SetEncoderConfig(encoder, config, 0x13, __func__);
 }
-APS5_EXPORT("JoBLKJB-Nck", libSceVencUnknown_JoBLKJB_minus_Nck_nid_no_patch);
 
-int APS5_VABI libSceVencUnknown_766UkIIwtxU_nid_no_patch(void* encoder, const void* config) {
+int APS5_VABI sceVencSetTemporalSvcConfig(void* encoder, const void* config) {
     return SetEncoderConfig(encoder, config, 0x14, __func__);
 }
-APS5_EXPORT("766UkIIwtxU", libSceVencUnknown_766UkIIwtxU_nid_no_patch);
 
-int APS5_VABI libSceVencUnknown_2FTI1YJYNBw_nid_no_patch(void* encoder, void* argument) {
-    (void)argument;
+int APS5_VABI sceVencGetCoded(void* encoder, void* output) {
+    (void)output;
     return RequireEncoder(encoder, __func__);
 }
-APS5_EXPORT("2FTI1YJYNBw", libSceVencUnknown_2FTI1YJYNBw_nid_no_patch);
 
-bool APS5_VABI libSceVencUnknown_39_plus_oWg0ZObY_nid_no_patch(int type) {
+bool APS5_VABI sceVencHasCapability(int type) {
     if (type != 100 && type != 200) {
         return false;
     }
     return static_cast<std::uint32_t>(sceKernelGetMainSocId()) >= SocIdThreshold;
 }
-APS5_EXPORT("39+oWg0ZObY", libSceVencUnknown_39_plus_oWg0ZObY_nid_no_patch);
 
 }

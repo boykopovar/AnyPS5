@@ -24,6 +24,7 @@ inline constexpr BarrierMask StagedBufferCopyBarrier{
 };
 
 bool Covers(const BarrierMask& outer, const BarrierMask& inner);
+bool OrderedByTrailing(VkAccessFlags covered, VkPipelineStageFlags coveredStages, const BarrierMask& wanted);
 bool OrderedByTrailing(VkAccessFlags covered, const BarrierMask& wanted);
 
 }

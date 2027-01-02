@@ -21,6 +21,34 @@ STUB_SOURCE = "int APS5_VABI {name}(int value) {{ NotImplemented_nid_no_patch(__
 DONE_SOURCE = "int APS5_VABI {name}(int value) {{ return value; }}\n"
 MESSAGE_NID = "wTpfglkmv34"
 MESSAGE_NAME = "sceMsgDialogProgressBarSetValue"
+IMPORT_AUDIT_TEST_SHARDS = 3
+
+
+def iter_test_cases(suite):
+    for test in suite:
+        if isinstance(test, unittest.TestSuite):
+            yield from iter_test_cases(test)
+        else:
+            yield test
+
+
+def discovered_test_cases():
+    suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
+    return list(iter_test_cases(suite))
+
+
+def import_audit_test_shard(shard, shard_count=IMPORT_AUDIT_TEST_SHARDS):
+    if shard_count <= 0 or shard < 0 or shard >= shard_count:
+        raise ValueError("shard index must be within the shard count")
+    return unittest.TestSuite(test for index, test in enumerate(discovered_test_cases()) if index % shard_count == shard)
+
+
+class TestShardTests(unittest.TestCase):
+    def test_shards_discover_each_case_once(self):
+        discovered = [test.id() for test in discovered_test_cases()]
+        shards = [[test.id() for test in import_audit_test_shard(shard)] for shard in range(IMPORT_AUDIT_TEST_SHARDS)]
+        self.assertTrue(all(shards))
+        self.assertEqual(sorted(name for shard in shards for name in shard), sorted(discovered))
 
 
 def build_dual_metadata_elf(symbols, needed=(), gnu_hash=False, conflict=None):
@@ -460,7 +488,7 @@ class ImportAuditTests(unittest.TestCase):
                 code, _, err = work.run(registry, "--strict-providers", "--json", str(result))
                 self.assertEqual((code, err), (1 if expected_missing else 0, ""))
                 data = json.loads(result.read_text())
-                self.assertEqual(data["missing_libraries"], {name: 2} if expected_missing else {})
+                self.assertEqual(data["missing_libraries"], {name: 1} if expected_missing else {})
                 self.assertEqual(data["library_mismatch"], int(expected_missing))
                 self.assertEqual(data["imports"][0]["providers"], ["LibSceA.prx"])
 
@@ -1357,7 +1385,7 @@ class ImportAuditTests(unittest.TestCase):
         self.assertEqual(data["references"], 7)
         self.assertEqual(records[("AAAAAAAAAAA", "libSceA.prx", None)]["references"], 2)
         self.assertEqual(records[("MMMMMMMMMMM", "main.prx", None)]["providers"], ["main.prx"])
-        self.assertEqual(data["missing_libraries"], {"libSceMissing.prx": 1})
+        self.assertEqual(data["missing_libraries"], {"libSceMissing.prx": 0})
         code, out, err = work.run(registries[0], "--json", str(result), registries=registries[1:])
         self.assertEqual(json.loads(result.read_text())["references"], 2 + 2 + len(files))
 
@@ -1980,7 +2008,7 @@ class ImportAuditTests(unittest.TestCase):
                 module.write_bytes(build_elf([], [needed]))
                 code, _, err = work.run(registry, "--json", str(result))
                 self.assertEqual((code, err), (1, ""))
-                self.assertEqual(json.loads(result.read_text())["missing_libraries"], {needed: 1})
+                self.assertEqual(json.loads(result.read_text())["missing_libraries"], {needed: 0})
                 module.unlink()
         import_audit.needed_registry_path(registry).write_text(json.dumps(["ld-linux-x86-64.so.2"]))
         code, _, err = work.run(registry, "--json", str(result))
@@ -2234,7 +2262,7 @@ class ImportAuditTests(unittest.TestCase):
                 code, _, err = work.run(registry, "--json", str(report))
                 self.assertEqual((code, err), (0 if resolved else 1, ""))
                 data = json.loads(report.read_text(encoding="utf-8"))
-                self.assertEqual(data["missing_libraries"], {} if resolved else {needed: 1})
+                self.assertEqual(data["missing_libraries"], {} if resolved else {needed: 0})
                 record, = data["imports"]
                 self.assertEqual((record["module"], record["providers"]),
                                  ("consumer.prx", ["libc.prx", "plugin.prx"] if resolved else ["libc.prx"]))
@@ -2544,8 +2572,48 @@ class ImportAuditTests(unittest.TestCase):
         self.assertEqual((code, err), (1, ""))
         data = json.loads(result.read_text())
         self.assertEqual((data["references"], data["imports"]), (0, []))
-        self.assertEqual(data["missing_libraries"], {"libSceMissing.prx": 1})
-        self.assertIn("libSceMissing.prx", out)
+        self.assertEqual(data["missing_libraries"], {"libSceMissing.prx": 0})
+        self.assertIn("libSceMissing.prx: 0 imports", out)
+
+    def test_module_dependency_is_not_counted_as_an_import(self):
+        work = self.work
+        note = "Libraries with 0 imports are declared dependencies"
+        (work.libs / "libSceA.prx").write_bytes(exporting("AAAAAAAAAAA"))
+        registry, result = work.root / "game.registry.json", work.root / "audit.json"
+        write_registry(registry, [("AAAAAAAAAAA", "libSceA.prx")])
+        work.root.joinpath("game.needed.json").write_text('["libSceA.prx", "Party.prx"]')
+        modules, registries = ("first.prx", "second.prx"), []
+        for name in modules:
+            (work.modules / name).write_bytes(build_elf([("AAAAAAAAAAA", 0, GLOBAL_FUNCTION)], ["libSceA.prx", "Party.prx"]))
+            registries.append(work.root / f"game.{name}.guest.prx.registry.json")
+            write_registry(registries[-1], [("AAAAAAAAAAA", "libSceA.prx")])
+        for passed in ([], registries):
+            with self.subTest(registries=len(passed)):
+                code, out, err = work.run(registry, "--json", str(result), registries=passed)
+                self.assertEqual((code, err), (1, ""))
+                self.assertEqual(json.loads(result.read_text())["missing_libraries"], {"Party.prx": 0})
+                self.assertIn("Party.prx: 0 imports", out)
+                self.assertIn(note, out)
+        write_registry(registries[0], [("AAAAAAAAAAA", "libSceA.prx"), ("BBBBBBBBBBB", "Party.prx"), ("CCCCCCCCCCC", "Party.prx")])
+        code, out, err = work.run(registry, "--json", str(result), registries=registries)
+        self.assertEqual((code, err), (1, ""))
+        self.assertEqual(json.loads(result.read_text())["missing_libraries"], {"Party.prx": 2})
+        self.assertNotIn(note, out)
+
+    def test_module_without_a_registry_keeps_the_library_its_absent_imports_may_need(self):
+        work = self.work
+        (work.libs / "libc.prx").write_bytes(exporting("AAAAAAAAAAA"))
+        registry, result = work.root / "game.registry.json", work.root / "audit.json"
+        write_registry(registry, [])
+        (work.modules / "first.prx").write_bytes(build_elf(
+            [("BBBBBBBBBBB", 0, GLOBAL_FUNCTION), ("CCCCCCCCCCC", 0, GLOBAL_FUNCTION)], ["Party.prx"]))
+        (work.modules / "second.prx").write_bytes(build_elf([], ["Party.prx"]))
+        code, out, err = work.run(registry, "--json", str(result))
+        self.assertEqual((code, err), (1, ""))
+        data = json.loads(result.read_text())
+        self.assertEqual([record["class"] for record in data["imports"]], ["absent", "absent"])
+        self.assertEqual(data["missing_libraries"], {"Party.prx": 1})
+        self.assertNotIn("Libraries with 0 imports", out)
 
     def test_missing_library_is_located_next_to_the_registry(self):
         work = self.work
@@ -3272,6 +3340,25 @@ class ImportAuditTests(unittest.TestCase):
         data = json.loads(result.read_text())
         self.assertEqual(data["stops"], [{"registry": str(registry), "nid": None, "library": None, "name": None}])
         self.assertIn(f"  {registry}: none", out)
+
+    def test_current_stop_preserves_name_verification(self):
+        work = self.work
+        (work.libs / "libSceA.prx").write_bytes(exporting("AAAAAAAAAAA"))
+        registry, names, report = work.root / "game.json", work.root / "aerolib.csv", work.root / "audit.json"
+        names.write_text(f"{MESSAGE_NID} {MESSAGE_NAME}\nDDDDDDDDDDD wrongname\n", encoding="utf-8")
+        write_registry(registry, [("DDDDDDDDDDD", "libSceA.prx")])
+        code, _, err = work.run(registry, "--names", str(names), "--json", str(report))
+        self.assertEqual((code, err), (1, ""))
+        stop, = json.loads(report.read_text())["stops"]
+        self.assertEqual(stop["name"], "wrongname")
+        self.assertIs(stop["name_verified"], False)
+
+        write_registry(registry, [(MESSAGE_NID, "libSceA.prx")])
+        code, _, err = work.run(registry, "--names", str(names), "--json", str(report))
+        self.assertEqual((code, err), (1, ""))
+        stop, = json.loads(report.read_text())["stops"]
+        self.assertEqual(stop["name"], MESSAGE_NAME)
+        self.assertIs(stop["name_verified"], True)
 
     def test_duplicate_import_strength_is_order_independent(self):
         for strengths in ((False, True), (True, False), (False, False), (True, True)):
@@ -5009,15 +5096,23 @@ class StrictProviderTests(unittest.TestCase):
         (work.libs / "libSceExpected.prx").write_bytes(build_pe(["BBBBBBBBBBB"]))
         (work.libs / "libSceOther.prx").write_bytes(build_pe(["AAAAAAAAAAA"]))
         registry = work.root / "registry.json"
-        write_registry(registry, [("AAAAAAAAAAA", "libSceExpected.prx")])
+        write_registry(registry, [("AAAAAAAAAAA", "libSceExpected.prx"), ("BBBBBBBBBBB", "libSceExpected.prx")])
         result = work.root / "audit.json"
         self.assertEqual(work.run(registry)[0], 0)
         code, out, err = work.run(registry, "--strict-providers", "--json", str(result))
         self.assertEqual((code, err), (1, ""))
         report = json.loads(result.read_text())
         self.assertEqual(report["library_mismatch"], 1)
-        self.assertEqual(report["imports"][0]["providers"], ["libSceOther.prx"])
+        mismatched = next(record for record in report["imports"] if record["nid"] == "AAAAAAAAAAA")
+        matching = next(record for record in report["imports"] if record["nid"] == "BBBBBBBBBBB")
+        self.assertEqual(mismatched["providers"], ["libSceOther.prx"])
+        self.assertFalse(matching["library_mismatch"])
         self.assertIn("only by a library other than", out)
+        mismatch_lines = [line for line in out.splitlines() if "AAAAAAAAAAA" in line]
+        self.assertEqual(len(mismatch_lines), 1)
+        self.assertIn("libSceExpected.prx", mismatch_lines[0])
+        self.assertIn("libSceOther.prx", mismatch_lines[0])
+        self.assertNotIn("BBBBBBBBBBB", out)
 
     def test_matching_provider_passes(self):
         work = Workspace()
@@ -5512,4 +5607,16 @@ class FastScanTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "--shard":
+        if len(sys.argv) != 3 or "/" not in sys.argv[2]:
+            print("usage: test_import_audit.py --shard INDEX/COUNT", file=sys.stderr)
+            raise SystemExit(2)
+        try:
+            shard_index, shard_count = (int(part) for part in sys.argv[2].split("/", 1))
+            suite = import_audit_test_shard(shard_index, shard_count)
+        except ValueError as error:
+            print(f"invalid shard: {error}", file=sys.stderr)
+            raise SystemExit(2)
+        result = unittest.TextTestRunner().run(suite)
+        raise SystemExit(0 if result.wasSuccessful() else 1)
     unittest.main()

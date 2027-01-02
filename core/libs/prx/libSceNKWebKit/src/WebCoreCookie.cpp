@@ -26,9 +26,11 @@
  * Derived from Source/WebCore/platform/network/Cookie.cpp@e12a212a531aeddc11259e8515671cf5188e038d
  */
 
+#include "prx/libc/include/General.hpp"
 #include "prx/libSceNKWebKit/include/WebCoreCookieExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 
+#include <cerrno>
 #include <stdexcept>
 
 namespace {
@@ -38,14 +40,23 @@ using NKWebKit::WtfAbi::StringImpl;
 
 constexpr unsigned HashFlagCount = 8;
 
-const Cookie& Checked(const Cookie* cookie, const char* message) {
-    if (!cookie) throw std::invalid_argument(message);
-    return *cookie;
+struct ErrnoGuard {
+    int savedErrno = errno;
+    ~ErrnoGuard() noexcept { errno = savedErrno; }
+};
+
+template<typename T>
+T ReadGuest(const T* source, const char* caller) {
+    T value{};
+    const ErrnoGuard saved;
+    if (!GuestCopyIn_nid_no_patch(&value, source, sizeof(value)))
+        GuestFault_nid_no_patch(caller);
+    return value;
 }
 
-unsigned StringHash(const StringImpl* impl) {
+unsigned StringHash(const StringImpl* impl, const char* caller) {
     if (!impl) throw std::invalid_argument("WebCore::Cookie::hash requires a non-null name, domain and path");
-    unsigned hash = impl->hashAndFlags >> HashFlagCount;
+    const unsigned hash = ReadGuest(&impl->hashAndFlags, caller) >> HashFlagCount;
     return hash ? hash : _ZNK3WTF10StringImpl12hashSlowCaseEv(impl);
 }
 
@@ -54,17 +65,28 @@ unsigned StringHash(const StringImpl* impl) {
 extern "C" {
 
 bool APS5_VABI _ZNK7WebCore6CookieeqERKS0_(const Cookie* self, const Cookie* other) {
-    const Cookie& a = Checked(self, "WebCore::Cookie::operator== requires a cookie");
-    const Cookie& b = Checked(other, "WebCore::Cookie::operator== requires a cookie");
-    return _ZN3WTF5equalEPKNS_10StringImplES2_(a.name.impl, b.name.impl)
-        && _ZN3WTF5equalEPKNS_10StringImplES2_(a.domain.impl, b.domain.impl)
-        && _ZN3WTF5equalEPKNS_10StringImplES2_(a.path.impl, b.path.impl)
-        && a.secure == b.secure;
+    if (!self || !other) throw std::invalid_argument("WebCore::Cookie::operator== requires a cookie");
+    StringImpl* const aName = ReadGuest(&self->name.impl, __func__);
+    StringImpl* const bName = ReadGuest(&other->name.impl, __func__);
+    StringImpl* const aDomain = ReadGuest(&self->domain.impl, __func__);
+    StringImpl* const bDomain = ReadGuest(&other->domain.impl, __func__);
+    StringImpl* const aPath = ReadGuest(&self->path.impl, __func__);
+    StringImpl* const bPath = ReadGuest(&other->path.impl, __func__);
+    const auto aSecure = ReadGuest(&self->secure, __func__);
+    const auto bSecure = ReadGuest(&other->secure, __func__);
+    return _ZN3WTF5equalEPKNS_10StringImplES2_(aName, bName)
+        && _ZN3WTF5equalEPKNS_10StringImplES2_(aDomain, bDomain)
+        && _ZN3WTF5equalEPKNS_10StringImplES2_(aPath, bPath)
+        && aSecure == bSecure;
 }
 
 unsigned APS5_VABI _ZNK7WebCore6Cookie4hashEv(const Cookie* self) {
-    const Cookie& cookie = Checked(self, "WebCore::Cookie::hash requires a cookie");
-    return StringHash(cookie.name.impl) + StringHash(cookie.domain.impl) + StringHash(cookie.path.impl) + cookie.secure;
+    if (!self) throw std::invalid_argument("WebCore::Cookie::hash requires a cookie");
+    StringImpl* const name = ReadGuest(&self->name.impl, __func__);
+    StringImpl* const domain = ReadGuest(&self->domain.impl, __func__);
+    StringImpl* const path = ReadGuest(&self->path.impl, __func__);
+    const auto secure = ReadGuest(&self->secure, __func__);
+    return StringHash(name, __func__) + StringHash(domain, __func__) + StringHash(path, __func__) + secure;
 }
 
 }

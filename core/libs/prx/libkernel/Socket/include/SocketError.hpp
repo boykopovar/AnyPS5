@@ -109,4 +109,19 @@ constexpr int GuestErrorFromHost(int hostError) {
     }
 }
 
+#ifdef _WIN32
+constexpr bool IsStreamReset(int hostError) {
+    return hostError == WSAECONNRESET || hostError == WSAECONNABORTED;
+}
+
+inline bool StreamWasReset(SOCKET socket) {
+    WSAPOLLFD entry{};
+    entry.fd = socket;
+    entry.events = POLLRDNORM;
+    char probe = 0;
+    return ::WSAPoll(&entry, 1, 0) > 0 && (entry.revents & (POLLERR | POLLHUP)) != 0 &&
+        ::recv(socket, &probe, sizeof(probe), MSG_PEEK) < 0 && IsStreamReset(::WSAGetLastError());
+}
+#endif
+
 }

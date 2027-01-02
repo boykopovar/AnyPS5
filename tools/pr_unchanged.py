@@ -45,9 +45,9 @@ def comment(base, target="main"):
             f"still missing; the `{LABEL}` label goes away once merging would change `{target}` again.")
 
 
-def listed(connection):
+def listed(connection, context="a connection"):
     if not isinstance(connection, dict) or not isinstance(connection.get("nodes"), list):
-        raise ValueError("expected a connection with nodes")
+        raise ValueError(f"expected {context} with nodes")
     return connection["nodes"]
 
 
@@ -62,16 +62,36 @@ def graphql(query, **variables):
 
 
 def candidate(node):
+    if not isinstance(node, dict):
+        raise ValueError("pull request node must be an object")
+    number = node.get("number")
+    if type(number) is not int or number <= 0:
+        raise ValueError("pull request needs a positive integer number")
+    labels = set()
+    for label in listed(node.get("labels"), "pull request labels connection"):
+        if not isinstance(label, dict) or not isinstance(label.get("name"), str):
+            raise ValueError(f"pull request #{number} has a malformed label node")
+        labels.add(label["name"])
     merge = node.get("potentialMergeCommit")
-    if not isinstance(node.get("number"), int):
-        raise ValueError("pull request needs a number")
-    labels = {item["name"] for item in listed(node.get("labels"))}
-    if not merge:
-        return {"number": node["number"], "labels": labels, "base": None}
-    parents = listed(merge.get("parents"))
-    if not parents or merge["tree"]["oid"] != parents[0]["tree"]["oid"]:
-        return {"number": node["number"], "labels": labels, "base": None}
-    return {"number": node["number"], "labels": labels, "base": parents[0]["oid"]}
+    if merge is None:
+        return {"number": number, "labels": labels, "base": None}
+    if not isinstance(merge, dict):
+        raise ValueError(f"pull request #{number} has a malformed potential merge commit")
+    merge_tree = merge.get("tree")
+    if not isinstance(merge_tree, dict) or not isinstance(merge_tree.get("oid"), str):
+        raise ValueError(f"pull request #{number} potential merge commit has no tree oid")
+    parents = listed(merge.get("parents"), f"pull request #{number} merge parents connection")
+    if not parents:
+        return {"number": number, "labels": labels, "base": None}
+    first_parent = parents[0]
+    if not isinstance(first_parent, dict) or not isinstance(first_parent.get("oid"), str):
+        raise ValueError(f"pull request #{number} has a malformed first merge parent")
+    parent_tree = first_parent.get("tree")
+    if not isinstance(parent_tree, dict) or not isinstance(parent_tree.get("oid"), str):
+        raise ValueError(f"pull request #{number} first merge parent has no tree oid")
+    if merge_tree["oid"] != parent_tree["oid"]:
+        return {"number": number, "labels": labels, "base": None}
+    return {"number": number, "labels": labels, "base": first_parent["oid"]}
 
 
 def pagination_cursor(connection, seen, label):

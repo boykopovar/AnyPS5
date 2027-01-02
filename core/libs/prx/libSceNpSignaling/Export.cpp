@@ -275,8 +275,11 @@ int APS5_VABI sceNpSignalingGetConnectionStatus(int ctxId, int connId, std::uint
     if (!outStatus) return SCE_NP_SIGNALING_ERROR_INVALID_ARGUMENT;
     if (!FindContext(ctxId)) NotImplemented_nid_no_patch(__func__);
     const std::uint32_t inactive = 0;
+    const int savedErrno = errno;
     const bool copied = GuestCopyOut_nid_no_patch(outStatus, &inactive, sizeof(inactive));
-    return copied ? 0 : SCE_NP_SIGNALING_ERROR_INVALID_ARGUMENT;
+    errno = savedErrno;
+    if (!copied) GuestFault_nid_no_patch(__func__);
+    return 0;
 }
 
 int APS5_VABI sceNpSignalingGetConnectionInfoA(int ctxId, int connId, int infoCode, void* outInfo) {

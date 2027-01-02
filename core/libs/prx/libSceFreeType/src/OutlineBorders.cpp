@@ -35,20 +35,29 @@
  */
 
 #include "prx/libSceFreeType/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
 #include <algorithm>
 #include <bit>
 #include <cstdint>
 #include <stdexcept>
+#include <vector>
 
 namespace {
 
 bool Clockwise(const FreeType::GuestOutline* outline) {
-    if (!outline || outline->n_points == 0) return true;
-    if (!outline->points) throw std::invalid_argument("FreeType outline border: null points");
-    auto minimum = outline->points[0];
+    if (!outline) return true;
+    FreeType::GuestOutline local{};
+    if (!GuestCopyIn_nid_no_patch(&local, outline, sizeof(local)))
+        throw std::invalid_argument("FreeType outline border: unreadable outline");
+    if (local.n_points == 0) return true;
+    if (!local.points) throw std::invalid_argument("FreeType outline border: null points");
+    std::vector<FreeType::GuestVector> points(local.n_points);
+    if (!GuestCopyIn_nid_no_patch(points.data(), local.points, points.size() * sizeof(FreeType::GuestVector)))
+        throw std::invalid_argument("FreeType outline border: unreadable points");
+    auto minimum = points[0];
     auto maximum = minimum;
-    for (unsigned i = 1; i < outline->n_points; ++i) {
-        const auto point = outline->points[i];
+    for (unsigned i = 1; i < local.n_points; ++i) {
+        const auto point = points[i];
         minimum.x = std::min(minimum.x, point.x);
         minimum.y = std::min(minimum.y, point.y);
         maximum.x = std::max(maximum.x, point.x);
@@ -57,12 +66,15 @@ bool Clockwise(const FreeType::GuestOutline* outline) {
     if (minimum.x == maximum.x || minimum.y == maximum.y) return false;
     constexpr std::int64_t limit = 0x1000000;
     if (minimum.x < -limit || minimum.y < -limit || maximum.x > limit || maximum.y > limit) return false;
-    if (outline->n_contours == 0) return false;
-    if (!outline->contours) throw std::invalid_argument("FreeType outline border: null contours");
+    if (local.n_contours == 0) return false;
+    if (!local.contours) throw std::invalid_argument("FreeType outline border: null contours");
+    std::vector<std::uint16_t> contours(local.n_contours);
+    if (!GuestCopyIn_nid_no_patch(contours.data(), local.contours, contours.size() * sizeof(std::uint16_t)))
+        throw std::invalid_argument("FreeType outline border: unreadable contours");
     unsigned first = 0;
-    for (unsigned contour = 0; contour < outline->n_contours; ++contour) {
-        const unsigned last = outline->contours[contour];
-        if (last < first || last >= outline->n_points)
+    for (unsigned contour = 0; contour < local.n_contours; ++contour) {
+        const unsigned last = contours[contour];
+        if (last < first || last >= local.n_points)
             throw std::invalid_argument("FreeType outline border: invalid contour endpoint");
         first = last + 1;
     }
@@ -72,13 +84,13 @@ bool Clockwise(const FreeType::GuestOutline* outline) {
     const auto yShift = shift(static_cast<std::uint32_t>(maximum.y - minimum.y));
     std::int64_t area = 0;
     first = 0;
-    for (unsigned contour = 0; contour < outline->n_contours; ++contour) {
-        const unsigned last = outline->contours[contour];
-        auto previous = outline->points[last];
+    for (unsigned contour = 0; contour < local.n_contours; ++contour) {
+        const unsigned last = static_cast<unsigned>(contours[contour]);
+        auto previous = points[last];
         previous.x >>= xShift;
         previous.y >>= yShift;
         for (unsigned i = first; i <= last; ++i) {
-            auto current = outline->points[i];
+            auto current = points[i];
             current.x >>= xShift;
             current.y >>= yShift;
             area += (current.y - previous.y) * (current.x + previous.x);

@@ -124,6 +124,7 @@ std::string_view PipelineLibraryPathName(PipelineLibraryPath path) {
         "tessellation-without-cache",
         "depth-bias-per-face",
         "rect-list",
+        "line-primitives",
         "barycentric-patches",
         "alternate-alpha",
         "function-lds-buffer",

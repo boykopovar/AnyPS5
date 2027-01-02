@@ -1,4 +1,6 @@
+#include "prx/libSceAgc/Acb/include/Sync.hpp"
 #include "prx/libSceAgc/Cb/include/Sync.hpp"
+#include "prx/libSceAgc/DcbFlow/include/Sync.hpp"
 #include "prx/libSceAgc/DcbState/include/Marker.hpp"
 #include "prx/libSceAgc/Patch/include/Nop.hpp"
 #include "prx/libSceAgc/Command/include/Packet.hpp"
@@ -7,6 +9,7 @@
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
 #include "prx/libSceAgcDriver/include/AgcDriver.hpp"
 #include "SceTypes.hpp"
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdlib>
@@ -62,7 +65,7 @@ int main() {
     AgcDriver::Pm4::Validate({pair, 2}, 0x20);
     AgcDriver::Pm4::Execute({pair, 2}, queue);
 
-    auto* triple = sceAgcSetNop(&buffer, 3);
+    auto* triple = sceAgcCbNop_nid_postfix(&buffer, 3);
     Require(triple == words.data() + 3);
     Require(triple[0] == 0xc0011000u);
     Require(triple[1] == 0 && triple[2] == 0);
@@ -72,13 +75,40 @@ int main() {
     AgcDriver::Pm4::Validate({triple, 3}, 0x20);
     AgcDriver::Pm4::Execute({triple, 3}, queue);
 
-    auto* quad = sceAgcSetNop(&buffer, 4);
+    auto* quad = sceAgcCbNop_nid_postfix(&buffer, 4);
     Require(quad == words.data() + 6);
     Require(quad[0] == 0xc0021000u);
     Require(AgcDriver::Pm4::PacketWords(quad[0]) == 4);
 
     AgcDriver::Pm4::Validate({quad, 4}, 0);
     AgcDriver::Pm4::Execute({quad, 4}, queue);
+
+    alignas(4) std::uint32_t condition = 0;
+    auto* emptyCondExec = sceAgcDcbCondExec(&buffer, &condition, 0);
+    auto* cursorAfterCondExec = buffer.cursor_up;
+    Require(emptyCondExec == words.data() + 10 && emptyCondExec[0] == 0xc0032200u && cursorAfterCondExec == emptyCondExec + 5);
+    const std::array<std::uint32_t, 4> condPayload{emptyCondExec[1], emptyCondExec[2], emptyCondExec[3], emptyCondExec[4]};
+    Require(sceAgcSetNop(emptyCondExec) == 0);
+    Require(emptyCondExec[0] == 0xc0031000u && buffer.cursor_up == cursorAfterCondExec);
+    Require(emptyCondExec[1] == 0u && std::equal(condPayload.begin() + 1, condPayload.end(), emptyCondExec + 2));
+    Require(AgcDriver::Pm4::PacketWords(emptyCondExec[0]) == 5);
+    AgcDriver::Pm4::Validate({emptyCondExec, 5}, 0);
+    AgcDriver::Pm4::Validate({emptyCondExec, 5}, 0x20);
+    AgcDriver::Pm4::Execute({emptyCondExec, 5}, queue);
+
+    for (const auto emitCondExec : {sceAgcDcbCondExec, sceAgcAcbCondExec}) {
+        for (const auto address : {std::uintptr_t{0x1068740000ull}, std::uintptr_t{0x1068750000ull}, std::uintptr_t{0x106875fffcull}, std::uintptr_t{0x1068760000ull}}) {
+            std::array<std::uint32_t, 5> condWords{};
+            CommandBuffer condBuffer{condWords.data(), condWords.data() + condWords.size(), condWords.data(), condWords.data() + condWords.size(), nullptr, nullptr, 0};
+            const auto* guestCondition = reinterpret_cast<const volatile std::uint32_t*>(address);
+            auto* pkt = emitCondExec(&condBuffer, guestCondition, 0);
+            Require(pkt == condWords.data() && pkt[1] == static_cast<std::uint32_t>(address));
+            Require(sceAgcSetNop(pkt) == 0 && pkt[0] == 0xc0031000u && pkt[1] == 0u);
+            AgcDriver::Pm4::Validate({pkt, 5}, 0);
+            AgcDriver::Pm4::Validate({pkt, 5}, 0x20);
+            AgcDriver::Pm4::Execute({pkt, 5}, queue);
+        }
+    }
 
     Require(AgcDriver::Pm4::PacketWords(0x80000000u) == 1);
     Require(AgcDriver::Pm4::FillerPacket(0x80000000u));
@@ -88,7 +118,7 @@ int main() {
     Require(AgcDriver::Pm4::PacketWords(0xc0031000u) == 5);
     Require(AgcDriver::Pm4::PacketWords(0xc3ff1000u) == 0x401u);
     Require(AgcDriver::Pm4::PacketWords(0xdfff1000u) == 0x2001u);
-    Require(AgcDriver::Pm4::PacketWords(0xffff1001u) == 0x4001u);
+    Require(AgcDriver::Pm4::PacketWords(0xffff1001u) == 1);
     Require(AgcDriver::Pm4::PacketWords(0xffff1002u) == 0x4001u);
 
     Reject([&] { AgcDriver::Pm4::Validate({}, 0); });
@@ -133,7 +163,7 @@ int main() {
     Reject([&] { AgcDriver::Pm4::Validate(type1Nop, 0); });
 
     const std::array<std::uint32_t, 2> nopBit0Flag{0xc0001001u, 0u};
-    Reject([&] { AgcDriver::Pm4::Validate(nopBit0Flag, 0); });
+    AgcDriver::Pm4::Validate(nopBit0Flag, 0);
 
     const std::array<std::uint32_t, 2> nopBit1Flag{0xc0001002u, 0u};
     Reject([&] { AgcDriver::Pm4::Validate(nopBit1Flag, 0); });
@@ -193,23 +223,21 @@ int main() {
     auto* savedCursor = buffer.cursor_up;
     Reject([&] { sceAgcCbNop_nid_postfix(&buffer, 0); });
     Require(buffer.cursor_up == savedCursor);
-    Reject([&] { sceAgcSetNop(&buffer, 0); });
-    Require(buffer.cursor_up == savedCursor);
     Reject([&] { sceAgcCbNop_nid_postfix(&buffer, 0x4002u); });
-    Require(buffer.cursor_up == savedCursor);
-    Reject([&] { sceAgcSetNop(&buffer, 0x4002u); });
     Require(buffer.cursor_up == savedCursor);
     Reject([&] { sceAgcCbNop_nid_postfix(&buffer, 0xffffffffu); });
     Require(buffer.cursor_up == savedCursor);
-    Reject([&] { sceAgcSetNop(&buffer, 0xffffffffu); });
-    Require(buffer.cursor_up == savedCursor);
     Reject([&] { sceAgcCbNop_nid_postfix(nullptr, 1); });
-    Reject([&] { sceAgcSetNop(nullptr, 1); });
+    Reject([&] { sceAgcSetNop(nullptr); });
+    Reject([&] { sceAgcSetNop(reinterpret_cast<std::uint32_t*>(reinterpret_cast<unsigned char*>(emptyCondExec) + 1)); });
+    for (const auto badHeader : {0x80000000u, 0xffff2200u, 0xffff1002u}) {
+        std::uint32_t badPacket = badHeader;
+        Reject([&] { sceAgcSetNop(&badPacket); });
+        Require(badPacket == badHeader);
+    }
 
     buffer.cursor_down = buffer.cursor_up + 2;
     Reject([&] { sceAgcCbNop_nid_postfix(&buffer, 3); });
-    Require(buffer.cursor_up == savedCursor);
-    Reject([&] { sceAgcSetNop(&buffer, 3); });
     Require(buffer.cursor_up == savedCursor);
     buffer.cursor_down = words.data() + words.size();
 

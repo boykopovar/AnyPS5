@@ -1,5 +1,6 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceJsc/libSceJsc.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramSdk.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -196,40 +197,93 @@ void TestTime() {
     Require(moved.value == -0.75 && moved.type == ClockType::Approximate);
 }
 
-void TestStringBuilderASCII() {
-    StringBuilder empty{};
-    Require(_ZNK3WTF13StringBuilder10isAllASCIIEv(&empty));
+struct PaddedStringBuilder {
+    StringBuilder builder{};
+    std::uint64_t end[2]{};
+};
+
+bool IsAllASCII(const LegacyStringBuilder& builder) {
+    return _ZNK3WTF13StringBuilder10isAllASCIIEv(reinterpret_cast<const StringBuilder*>(&builder));
+}
+
+void TestLegacyStringBuilderASCII() {
     StringImpl ascii = Make8("abc");
     StringImpl latin = Make8("ab\x80");
-    StringBuilder fromString{&ascii, &latin, nullptr, false, false, 3, true};
+    const std::u16string wideText = u"a\u0100";
+    StringImpl wide = Make16(wideText);
+    LegacyStringBuilder builder{nullptr, nullptr, nullptr, {0, 1, {}, 0, 1}};
+    Require(IsAllASCII(builder));
+    builder = {&ascii, nullptr, nullptr, {0, 1, {}, 3, 1}};
+    Require(IsAllASCII(builder));
+    builder = {&latin, nullptr, latin.data, {0, 1, {}, 3, 1}};
+    Require(!IsAllASCII(builder));
+    builder = {nullptr, &latin, latin.data, {0, 0, {}, 3, 1}};
+    Require(!IsAllASCII(builder));
+    builder.tail.length = 2;
+    Require(IsAllASCII(builder));
+    builder = {nullptr, &wide, wide.data, {0, 1, {}, 2, 0}};
+    Require(!IsAllASCII(builder));
+    builder.tail.length = 1;
+    Require(IsAllASCII(builder));
+    builder.tail.overflowed = 1;
+    Require(ThrowsInvalidArgument([&] { IsAllASCII(builder); }));
+}
+
+void TestEmptyStringBuilderBySdk() {
+    const LegacyStringBuilder wideOverflowed{nullptr, nullptr, nullptr, {1, 0, {}, 0, 0}};
+    Require(IsAllASCII(wideOverflowed));
+    ProgramSdk::Use(ProgramSdk::Sdk300);
+    Require(ThrowsInvalidArgument([&] { IsAllASCII(wideOverflowed); }));
+    const LegacyStringBuilder overflowed{nullptr, nullptr, nullptr, {1, 1, {}, 0, 1}};
+    for (const std::uint32_t version : {ProgramSdk::Sdk800, ProgramSdk::Sdk900}) {
+        ProgramSdk::Use(version);
+        Require(IsAllASCII(overflowed));
+    }
+    ProgramSdk::Use(0);
+    Require(ThrowsInvalidArgument([&] { IsAllASCII(overflowed); }));
+}
+
+void TestStringBuilderASCII() {
+    PaddedStringBuilder empty;
+    Require(_ZNK3WTF13StringBuilder10isAllASCIIEv(&empty.builder));
+    StringImpl ascii = Make8("abc");
+    StringImpl latin = Make8("ab\x80");
+    StringBuilder fromString{&ascii, &latin, 3, false};
     Require(_ZNK3WTF13StringBuilder10isAllASCIIEv(&fromString));
-    StringBuilder fromBuffer{nullptr, &latin, latin.data, false, false, 3, true};
+    StringBuilder fromBuffer{nullptr, &latin, 3, false};
     Require(!_ZNK3WTF13StringBuilder10isAllASCIIEv(&fromBuffer));
     fromBuffer.length = 2;
     Require(_ZNK3WTF13StringBuilder10isAllASCIIEv(&fromBuffer));
     const std::u16string wideText = u"a\u0100";
     StringImpl wide = Make16(wideText);
-    StringBuilder wideBuilder{nullptr, &wide, wide.data, false, false, 2, false};
+    StringBuilder wideBuilder{nullptr, &wide, 2, false};
     Require(!_ZNK3WTF13StringBuilder10isAllASCIIEv(&wideBuilder));
     const std::u16string narrowText = u"az";
     StringImpl narrow = Make16(narrowText);
     wideBuilder.buffer = &narrow;
     Require(_ZNK3WTF13StringBuilder10isAllASCIIEv(&wideBuilder));
-    StringBuilder overflowed{&ascii, nullptr, nullptr, true, false, 3, true};
+    StringBuilder overflowed{&ascii, nullptr, 0xFFFFFFFF, false};
     Require(ThrowsInvalidArgument([&] { _ZNK3WTF13StringBuilder10isAllASCIIEv(&overflowed); }));
-    StringBuilder missing{nullptr, nullptr, nullptr, false, false, 1, true};
-    Require(ThrowsInvalidArgument([&] { _ZNK3WTF13StringBuilder10isAllASCIIEv(&missing); }));
+    overflowed.string = nullptr;
+    overflowed.buffer = &ascii;
+    overflowed.length = 0x80000000;
+    Require(ThrowsInvalidArgument([&] { _ZNK3WTF13StringBuilder10isAllASCIIEv(&overflowed); }));
+    PaddedStringBuilder missing{{nullptr, nullptr, 1, false}};
+    Require(ThrowsInvalidArgument([&] { _ZNK3WTF13StringBuilder10isAllASCIIEv(&missing.builder); }));
     Require(ThrowsInvalidArgument([] { _ZNK3WTF13StringBuilder10isAllASCIIEv(nullptr); }));
 }
 
 }
 
 int main() {
+    ProgramSdk::Install();
     TestPortAndQuery();
     TestPortParsing();
     TestProtocols();
     TestDefaultPorts();
     TestTime();
     TestStringBuilderASCII();
+    TestLegacyStringBuilderASCII();
+    TestEmptyStringBuilderBySdk();
     return 0;
 }

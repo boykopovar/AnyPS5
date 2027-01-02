@@ -656,7 +656,7 @@ OverlayCpuTemperature::OverlayCpuTemperature(Source source) : state(std::make_sh
 std::optional<int> OverlayCpuTemperature::Sample() {
     if (!state->reading.exchange(true, std::memory_order_acq_rel)) {
         try {
-            Libc::StartHostThread([shared = state] {
+            Libc::StartDetachedHostThread([shared = state] {
                 std::optional<int> read;
                 try {
                     read = shared->source();
@@ -664,7 +664,7 @@ std::optional<int> OverlayCpuTemperature::Sample() {
                 }
                 shared->celsius.store(read.value_or(-1), std::memory_order_relaxed);
                 shared->reading.store(false, std::memory_order_release);
-            }).detach();
+            });
         } catch (const std::system_error&) {
             state->reading.store(false, std::memory_order_release);
         }
@@ -1277,4 +1277,11 @@ extern "C" void AgcDriverPipelineBuildProgress_nid_no_patch(std::uint64_t* build
     *built = AgcDriver::PerformanceCounters::Pipelines();
     *replayDone = replay.running != 0 ? replay.done : 0;
     *replayTotal = replay.running != 0 ? replay.total : 0;
+}
+
+extern "C" bool AgcDriverShaderPreparationPending_nid_no_patch(bool& pending) {
+    const auto count = AgcDriver::DriverDetail::RegistrationPreparationsPending();
+    if (!count) return false;
+    pending = *count != 0;
+    return true;
 }

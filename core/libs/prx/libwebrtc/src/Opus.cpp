@@ -41,11 +41,14 @@
  */
 
 #include "prx/libwebrtc/libwebrtc.hpp"
+#include "prx/libc/include/General.hpp"
 
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <opus.h>
 #include <stdexcept>
+#include <vector>
 
 struct WebRtcOpusEncInst {
     OpusEncoder* encoder;
@@ -60,15 +63,34 @@ constexpr std::size_t SamplesPerMillisecondAt48Khz = 48;
 constexpr std::size_t MaxFrameMillisecondsWithout120Ms = 60;
 constexpr std::size_t MaxFrameMillisecondsWith120Ms = 120;
 
+bool CopyIn(void* destination, const void* source, std::size_t bytes) {
+    const int savedErrno = errno;
+    const bool ok = GuestCopyIn_nid_no_patch(destination, source, bytes);
+    errno = savedErrno;
+    return ok;
+}
+
+bool CopyOut(void* destination, const void* source, std::size_t bytes) {
+    const int savedErrno = errno;
+    const bool ok = GuestCopyOut_nid_no_patch(destination, source, bytes);
+    errno = savedErrno;
+    return ok;
+}
+
+bool LoadState(const WebRtcOpusEncInst* inst, WebRtcOpusEncInst& state) {
+    return inst && CopyIn(&state, inst, sizeof(state));
+}
+
 }
 
 extern "C" {
 
 std::int16_t APS5_VABI WebRtcOpus_EncoderFree_nid_postfix(WebRtcOpusEncInst* inst) {
-    if (!inst)
+    WebRtcOpusEncInst state{};
+    if (!LoadState(inst, state))
         return -1;
-    if (inst->encoder)
-        opus_encoder_destroy(inst->encoder);
+    if (state.encoder)
+        opus_encoder_destroy(state.encoder);
     delete inst;
     return 0;
 }
@@ -99,12 +121,16 @@ std::int16_t APS5_VABI WebRtcOpus_EncoderCreate_nid_postfix(WebRtcOpusEncInst** 
     state->inDtxMode = 0;
     state->channels = channels;
     state->sampleRateHz = sampleRateHz;
-    *inst = state;
+    if (!CopyOut(inst, &state, sizeof(state))) {
+        WebRtcOpus_EncoderFree_nid_postfix(state);
+        return -1;
+    }
     return 0;
 }
 
 int APS5_VABI WebRtcOpus_Encode_nid_postfix(WebRtcOpusEncInst* inst, const std::int16_t* audioIn, std::size_t samples, std::size_t lengthEncodedBuffer, std::uint8_t* encoded) {
-    if (!inst)
+    WebRtcOpusEncInst state{};
+    if (!LoadState(inst, state))
         throw std::invalid_argument("WebRtcOpus_Encode requires an encoder");
     if (samples > SamplesPerMillisecondAt48Khz * MaxFrameMillisecondsWith120Ms)
         return -1;
@@ -112,33 +138,45 @@ int APS5_VABI WebRtcOpus_Encode_nid_postfix(WebRtcOpusEncInst* inst, const std::
         throw std::runtime_error("WebRtcOpus_Encode: frames over 60 ms depend on WEBRTC_OPUS_SUPPORT_120MS_PTIME, which is unknown for this module");
     if (!audioIn || !encoded)
         throw std::invalid_argument("WebRtcOpus_Encode requires input and output buffers");
-    const int result = opus_encode(inst->encoder, audioIn, static_cast<int>(samples), encoded, static_cast<opus_int32>(lengthEncodedBuffer));
+    const std::size_t sampleCount = samples * state.channels;
+    std::vector<std::int16_t> input(sampleCount);
+    if (sampleCount > 0 && !CopyIn(input.data(), audioIn, sampleCount * sizeof(std::int16_t)))
+        throw std::invalid_argument("WebRtcOpus_Encode requires a readable input buffer");
+    std::vector<std::uint8_t> output(lengthEncodedBuffer);
+    const int result = opus_encode(state.encoder, input.data(), static_cast<int>(samples), output.data(), static_cast<opus_int32>(lengthEncodedBuffer));
     if (result <= 0)
         return -1;
+    if (!CopyOut(encoded, output.data(), static_cast<std::size_t>(result)))
+        throw std::invalid_argument("WebRtcOpus_Encode requires a writable output buffer");
     if (result <= 2) {
-        if (inst->inDtxMode)
+        if (state.inDtxMode)
             return 0;
-        inst->inDtxMode = 1;
+        const int dtxMode = 1;
+        CopyOut(&inst->inDtxMode, &dtxMode, sizeof(dtxMode));
         return result;
     }
-    inst->inDtxMode = 0;
+    const int dtxMode = 0;
+    CopyOut(&inst->inDtxMode, &dtxMode, sizeof(dtxMode));
     return result;
 }
 
 std::int16_t APS5_VABI WebRtcOpus_SetBitRate_nid_postfix(WebRtcOpusEncInst* inst, std::int32_t rate) {
-    if (!inst)
+    WebRtcOpusEncInst state{};
+    if (!LoadState(inst, state))
         return -1;
-    return static_cast<std::int16_t>(opus_encoder_ctl(inst->encoder, OPUS_SET_BITRATE(rate)));
+    return static_cast<std::int16_t>(opus_encoder_ctl(state.encoder, OPUS_SET_BITRATE(rate)));
 }
 
 std::int16_t APS5_VABI WebRtcOpus_SetPacketLossRate_nid_postfix(WebRtcOpusEncInst* inst, std::int32_t lossRate) {
-    if (!inst)
+    WebRtcOpusEncInst state{};
+    if (!LoadState(inst, state))
         return -1;
-    return static_cast<std::int16_t>(opus_encoder_ctl(inst->encoder, OPUS_SET_PACKET_LOSS_PERC(lossRate)));
+    return static_cast<std::int16_t>(opus_encoder_ctl(state.encoder, OPUS_SET_PACKET_LOSS_PERC(lossRate)));
 }
 
 std::int16_t APS5_VABI WebRtcOpus_SetMaxPlaybackRate_nid_postfix(WebRtcOpusEncInst* inst, std::int32_t frequencyHz) {
-    if (!inst)
+    WebRtcOpusEncInst state{};
+    if (!LoadState(inst, state))
         return -1;
     opus_int32 bandwidth = OPUS_BANDWIDTH_FULLBAND;
     if (frequencyHz <= 8000)
@@ -149,73 +187,83 @@ std::int16_t APS5_VABI WebRtcOpus_SetMaxPlaybackRate_nid_postfix(WebRtcOpusEncIn
         bandwidth = OPUS_BANDWIDTH_WIDEBAND;
     else if (frequencyHz <= 24000)
         bandwidth = OPUS_BANDWIDTH_SUPERWIDEBAND;
-    return static_cast<std::int16_t>(opus_encoder_ctl(inst->encoder, OPUS_SET_MAX_BANDWIDTH(bandwidth)));
+    return static_cast<std::int16_t>(opus_encoder_ctl(state.encoder, OPUS_SET_MAX_BANDWIDTH(bandwidth)));
 }
 
 std::int16_t APS5_VABI WebRtcOpus_EnableFec_nid_postfix(WebRtcOpusEncInst* inst) {
-    if (!inst)
+    WebRtcOpusEncInst state{};
+    if (!LoadState(inst, state))
         return -1;
-    return static_cast<std::int16_t>(opus_encoder_ctl(inst->encoder, OPUS_SET_INBAND_FEC(1)));
+    return static_cast<std::int16_t>(opus_encoder_ctl(state.encoder, OPUS_SET_INBAND_FEC(1)));
 }
 
 std::int16_t APS5_VABI WebRtcOpus_DisableFec_nid_postfix(WebRtcOpusEncInst* inst) {
-    if (!inst)
+    WebRtcOpusEncInst state{};
+    if (!LoadState(inst, state))
         return -1;
-    return static_cast<std::int16_t>(opus_encoder_ctl(inst->encoder, OPUS_SET_INBAND_FEC(0)));
+    return static_cast<std::int16_t>(opus_encoder_ctl(state.encoder, OPUS_SET_INBAND_FEC(0)));
 }
 
 std::int16_t APS5_VABI WebRtcOpus_EnableDtx_nid_postfix(WebRtcOpusEncInst* inst) {
-    if (!inst)
+    WebRtcOpusEncInst state{};
+    if (!LoadState(inst, state))
         return -1;
-    return static_cast<std::int16_t>(opus_encoder_ctl(inst->encoder, OPUS_SET_DTX(1)));
+    return static_cast<std::int16_t>(opus_encoder_ctl(state.encoder, OPUS_SET_DTX(1)));
 }
 
 std::int16_t APS5_VABI WebRtcOpus_DisableDtx_nid_postfix(WebRtcOpusEncInst* inst) {
-    if (!inst)
+    WebRtcOpusEncInst state{};
+    if (!LoadState(inst, state))
         return -1;
-    return static_cast<std::int16_t>(opus_encoder_ctl(inst->encoder, OPUS_SET_DTX(0)));
+    return static_cast<std::int16_t>(opus_encoder_ctl(state.encoder, OPUS_SET_DTX(0)));
 }
 
 std::int16_t APS5_VABI WebRtcOpus_EnableCbr_nid_postfix(WebRtcOpusEncInst* inst) {
-    if (!inst)
+    WebRtcOpusEncInst state{};
+    if (!LoadState(inst, state))
         return -1;
-    return static_cast<std::int16_t>(opus_encoder_ctl(inst->encoder, OPUS_SET_VBR(0)));
+    return static_cast<std::int16_t>(opus_encoder_ctl(state.encoder, OPUS_SET_VBR(0)));
 }
 
 std::int16_t APS5_VABI WebRtcOpus_DisableCbr_nid_postfix(WebRtcOpusEncInst* inst) {
-    if (!inst)
+    WebRtcOpusEncInst state{};
+    if (!LoadState(inst, state))
         return -1;
-    return static_cast<std::int16_t>(opus_encoder_ctl(inst->encoder, OPUS_SET_VBR(1)));
+    return static_cast<std::int16_t>(opus_encoder_ctl(state.encoder, OPUS_SET_VBR(1)));
 }
 
 std::int16_t APS5_VABI WebRtcOpus_SetComplexity_nid_postfix(WebRtcOpusEncInst* inst, std::int32_t complexity) {
-    if (!inst)
+    WebRtcOpusEncInst state{};
+    if (!LoadState(inst, state))
         return -1;
-    return static_cast<std::int16_t>(opus_encoder_ctl(inst->encoder, OPUS_SET_COMPLEXITY(complexity)));
+    return static_cast<std::int16_t>(opus_encoder_ctl(state.encoder, OPUS_SET_COMPLEXITY(complexity)));
 }
 
 std::int32_t APS5_VABI WebRtcOpus_GetBandwidth_nid_postfix(WebRtcOpusEncInst* inst) {
-    if (!inst)
+    WebRtcOpusEncInst state{};
+    if (!LoadState(inst, state))
         return -1;
     opus_int32 bandwidth = 0;
-    if (opus_encoder_ctl(inst->encoder, OPUS_GET_BANDWIDTH(&bandwidth)) == OPUS_OK)
+    if (opus_encoder_ctl(state.encoder, OPUS_GET_BANDWIDTH(&bandwidth)) == OPUS_OK)
         return bandwidth;
     return -1;
 }
 
 std::int16_t APS5_VABI WebRtcOpus_SetBandwidth_nid_postfix(WebRtcOpusEncInst* inst, std::int32_t bandwidth) {
-    if (!inst)
+    WebRtcOpusEncInst state{};
+    if (!LoadState(inst, state))
         return -1;
-    return static_cast<std::int16_t>(opus_encoder_ctl(inst->encoder, OPUS_SET_BANDWIDTH(bandwidth)));
+    return static_cast<std::int16_t>(opus_encoder_ctl(state.encoder, OPUS_SET_BANDWIDTH(bandwidth)));
 }
 
 std::int16_t APS5_VABI WebRtcOpus_SetForceChannels_nid_postfix(WebRtcOpusEncInst* inst, std::size_t numChannels) {
-    if (!inst)
+    WebRtcOpusEncInst state{};
+    if (!LoadState(inst, state))
         return -1;
     if (numChannels == 0)
-        return static_cast<std::int16_t>(opus_encoder_ctl(inst->encoder, OPUS_SET_FORCE_CHANNELS(OPUS_AUTO)));
+        return static_cast<std::int16_t>(opus_encoder_ctl(state.encoder, OPUS_SET_FORCE_CHANNELS(OPUS_AUTO)));
     if (numChannels == 1 || numChannels == 2)
-        return static_cast<std::int16_t>(opus_encoder_ctl(inst->encoder, OPUS_SET_FORCE_CHANNELS(static_cast<opus_int32>(numChannels))));
+        return static_cast<std::int16_t>(opus_encoder_ctl(state.encoder, OPUS_SET_FORCE_CHANNELS(static_cast<opus_int32>(numChannels))));
     return -1;
 }
 

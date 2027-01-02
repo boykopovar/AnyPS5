@@ -46,6 +46,19 @@ static void CheckRdtscElapsed(std::uint64_t sleptMicros, double scale, bool dela
     Require(readMicros >= minimumMicros && readMicros < maximumMicros, "sceKernelReadTsc ticks over the reported TSC frequency do not follow the time scale");
 }
 
+static void CheckCounterTicks() {
+    for (const std::uint64_t frequency : {1593844360ULL, 3400000000ULL, 18446744074ULL, 103030303030ULL, 3400000000000ULL}) {
+        std::uint64_t last = 0;
+        for (std::uint64_t nanos = 0; nanos <= 3000000000ULL; nanos += 9999999ULL) {
+            const std::uint64_t ticks = TicksFromNanos(nanos, frequency);
+            const auto expected = static_cast<long double>(nanos) * static_cast<long double>(frequency) / 1000000000.0L;
+            Require(ticks >= last, "process time counter goes backwards at a raised TSC frequency");
+            Require(static_cast<long double>(ticks) <= expected + 0.001L && static_cast<long double>(ticks) >= expected - 1.001L, "process time counter does not count the elapsed time at the TSC frequency");
+            last = ticks;
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     constexpr std::uint64_t minuteMicros = 60ULL * 1000 * 1000;
     constexpr std::uint64_t sleptMicros = 50ULL * 1000;
@@ -74,6 +87,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (argc > 1 && std::strcmp(argv[1], "counter") == 0) {
+        CheckCounterTicks();
         const std::uint64_t counter = sceKernelGetProcessTimeCounter();
         const std::uint64_t frequency = sceKernelGetProcessTimeCounterFrequency();
         Require(frequency == sceKernelGetTscFrequency(), "process time counter frequency differs from the TSC frequency");

@@ -1,5 +1,6 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
+#include "prx/libSceNKWebKit/tests/ProgramSdkVersion.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -69,6 +70,7 @@ static bool Affine(const WebCore::AffineTransform& t, double a, double b, double
 }
 
 int main() {
+    ProgramSdkVersion::Set(0x09000000);
     WebCore::AffineTransform affine;
     Require(&_ZN7WebCore15AffineTransform15scaleNonUniformEdd(&affine, 2.0, 3.0) == &affine && Affine(affine, 2.0, 0.0, 0.0, 3.0, 0.0, 0.0));
     Require(&_ZN7WebCore15AffineTransform9translateEdd(&affine, 1.0, 1.0) == &affine && Affine(affine, 2.0, 0.0, 0.0, 3.0, 2.0, 3.0));

@@ -350,7 +350,7 @@ static void* APS5_VABI Finished(void*) {
     return nullptr;
 }
 
-static std::uint32_t nestedWord = 0;
+static std::uint64_t nestedWord = 0;
 static KernelUseconds nestedTimeout = 0;
 static std::atomic<bool> nestedEntered{false};
 static std::atomic<int> nestedResult{0};
@@ -439,7 +439,7 @@ static void NestedWaitKeepsOuterWake() {
 }
 
 static constexpr int AddressRounds = 50;
-static std::uint32_t addressWord = 0;
+static std::uint64_t addressWord = 0;
 static std::uint32_t otherAddressWord = 0;
 static std::atomic<bool> holdingEntered{false};
 static std::atomic<bool> holdingRelease{false};
@@ -517,7 +517,7 @@ static void HandlerLeavesAddressLock(PthreadEntry entry, const char* name) {
     Require(scePthreadJoin(thread, nullptr) == 0);
 }
 
-static std::uint32_t idleWord = 0;
+static std::uint64_t idleWord = 0;
 
 static void* APS5_VABI AddressIdle(void* arg) {
     auto& worker = *static_cast<Worker*>(arg);
@@ -541,7 +541,7 @@ static void HandlerRunsInUnboundedAddressWait() {
     RequireInRound(holdingThread.load() == worker.id, "address idle", 0, "the handler ran on another thread");
     holdingRelease.store(true);
     RequireInRound(AwaitWithin(holdingLeft, std::chrono::seconds(5)), "address idle", 0, "the handler did not return within 5 s of its release");
-    std::atomic_ref<std::uint32_t>(idleWord).store(1);
+    std::atomic_ref<std::uint64_t>(idleWord).store(1);
     Require(sceKernelSyncOnAddressWake(&idleWord, 1) >= 0);
     Require(scePthreadJoin(thread, nullptr) == 0);
     Require(worker.waitResult == 0);

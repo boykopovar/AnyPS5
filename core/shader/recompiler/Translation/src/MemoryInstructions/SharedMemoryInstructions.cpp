@@ -55,6 +55,7 @@ bool TranslationContext::dsWrxchg2(const RdnaInstruction& inst) {
     const std::uint32_t width = first.dataDwords / 2u;
     first.dataDwords = width;
     first.componentCount = width;
+    first.orderedWriteExchange = true;
     MemoryInfo second = first;
     second.offset = first.secondaryOffset;
     const IrU32 address = dsAddress(inst);
@@ -295,7 +296,7 @@ bool TranslationContext::dsCondxchg32(const RdnaInstruction& inst) {
     memory.componentCount = 1u;
     memory.orderedConditionalExchange = true;
     const auto data = readU32Pair(inst.source1);
-    const IrU32 address = readU32(inst.source0);
+    const IrU32 address = dsAddress(inst);
     IrValue& active = ir.GetExec();
     std::array<IrValue*, 2> enabled{};
     std::array<IrValue*, 2> mask{};
@@ -340,7 +341,7 @@ bool TranslationContext::dsOrderedCount(const RdnaInstruction& inst) {
     IrValue& activeLo = ir.GetExecLo();
     IrValue& activeHi = ir.GetExecHi();
     const auto opcode = (flags & 0x10u) != 0u ? IrOpcode::DataOrderedSwap : IrOpcode::DataOrderedCount;
-    IrValue& result = ir.Emit(opcode, IrOpcodeType(opcode), {&address, &active, &activeLo, &activeHi, &amount.Value()}, addMemoryInfo(memory, inst.programCounter));
+    IrValue& result = ir.Emit(opcode, IrOpcodeType(opcode), {&address, &active, &activeLo, &activeHi, &amount.Value(), &ir.Constant(flags)}, addMemoryInfo(memory, inst.programCounter));
     writeOperand(inst.destination, &result);
     return true;
 }

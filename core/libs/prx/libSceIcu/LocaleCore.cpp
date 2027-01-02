@@ -451,6 +451,7 @@ struct Parts {
     std::string variant;
     std::string encoding;
     std::string keywords;
+    std::string name;
     int fields = 0;
     bool posixVariant = false;
 };
@@ -484,21 +485,36 @@ Parts Parse(const char* locale) {
         parts.language += "-" + ChangeCase(tokens[1], false);
         index = 2;
     }
-    if (parts.language == "und" || parts.language == "root") parts.language.clear();
+    const bool undetermined = parts.language == "und" && (tokens.size() > 1 || encoding == std::string_view::npos);
+    if (undetermined || ChangeCase(input, false) == "root") parts.language.clear();
     if (parts.language.size() == 3) parts.language = ShortCode(Languages, parts.language);
-    if (index < tokens.size()) ++parts.fields;
+    parts.name = parts.language;
+    if (index < tokens.size()) {
+        ++parts.fields;
+        parts.name += '_';
+    }
     if (index < tokens.size() && IsScript(tokens[index])) {
         parts.script = ChangeCase(tokens[index], false);
         parts.script.front() = Upper(parts.script.front());
         ++index;
         ++parts.fields;
+        parts.name += parts.script;
+        if (index < tokens.size()) parts.name += '_';
     }
     const bool region = index < tokens.size() && IsRegion(tokens[index]);
     if (region) {
         parts.country = Region(tokens[index]);
         ++index;
+        parts.name += parts.country;
     }
-    if (index < tokens.size() && !tokens[index].empty()) ++parts.fields;
+    if (index < tokens.size() && (!tokens[index].empty() || index + 1 == tokens.size())) ++parts.fields;
+    if (index < tokens.size()) {
+        if (!tokens[index].empty() || index + 1 == tokens.size()) parts.name += '_';
+        for (std::size_t item = index; item < tokens.size(); ++item) {
+            if (item != index) parts.name += '_';
+            parts.name += ChangeCase(tokens[item], true);
+        }
+    }
     if (!region && index < tokens.size() && tokens[index].empty()) {
         ++index;
         if (index < tokens.size()) parts.variant += "_";
@@ -512,14 +528,7 @@ Parts Parse(const char* locale) {
 }
 
 std::string BaseName(const Parts& parts) {
-    std::string result = parts.language;
-    if (!parts.script.empty()) result += "_" + parts.script;
-    if (!parts.country.empty()) result += "_" + parts.country;
-    if (!parts.variant.empty()) {
-        if (parts.country.empty()) result += "_";
-        result += parts.variant.front() == '_' ? parts.variant : "_" + parts.variant;
-    }
-    return result + parts.encoding;
+    return parts.name + parts.encoding;
 }
 
 std::int32_t Write(std::string_view value, char* destination, std::int32_t capacity,
@@ -594,21 +603,25 @@ void WriteResult(char* destination, const std::string& host, const char* caller)
 }
 
 std::int32_t WriteGuest(std::string_view value, char* destination, std::int32_t capacity,
-                        std::int32_t* status, const char* caller) {
+                        std::int32_t* status, const char* caller, bool fullOnly = false) {
     std::string host = ResultBuffer(destination, capacity, value.size());
     const auto length = Write(value, destination ? host.data() : nullptr,
-                              host.empty() ? capacity : static_cast<std::int32_t>(host.size()), status, false);
-    if (*status != kIllegalArgument) WriteResult(destination, host, caller);
+                              host.empty() ? capacity : static_cast<std::int32_t>(host.size()), status, fullOnly);
+    if (*status != kIllegalArgument && !(fullOnly && *status == kBufferOverflow)) WriteResult(destination, host, caller);
     return length;
 }
 
 std::int32_t Component(const char* locale, char* result, std::int32_t capacity,
-                       std::int32_t* status, int which) {
-    if (!status || *status > 0) return 0;
-    if (!locale) locale = Icu::DefaultLocaleName();
-    Parts parts = Parse(locale);
-    const std::string& value = which == 0 ? parts.language : which == 1 ? parts.country : parts.script;
-    return Write(value, result, capacity, status, true);
+                       std::int32_t* status, std::string Parts::*part, const char* caller) {
+    if (!status) return 0;
+    const std::int32_t incoming = ReadStatus(status, caller);
+    if (incoming > 0) return 0;
+    const std::string text = locale ? ReadText(locale, caller, "locale") : Icu::DefaultLocaleName();
+    const Parts parts = Parse(text.c_str());
+    std::int32_t local = incoming;
+    const std::int32_t length = WriteGuest(parts.*part, result, capacity, &local, caller, true);
+    WriteStatus(status, incoming, local, caller);
+    return length;
 }
 
 std::string FromLanguageTag(const char* locale, std::int32_t* status) {
@@ -620,13 +633,15 @@ std::string FromLanguageTag(const char* locale, std::int32_t* status) {
     return length > 0 && *status <= 0 ? std::string(buffer.data(), static_cast<std::size_t>(length)) : std::string(locale);
 }
 
-std::int32_t WriteUnterminated(std::string_view value, char* destination, std::int32_t capacity) {
-    if (destination && capacity > 0)
-        std::memcpy(destination, value.data(), std::min(value.size(), static_cast<std::size_t>(capacity)));
+std::int32_t WriteUnterminated(std::string_view value, char* result, std::int32_t capacity, const char* caller) {
+    if (result && capacity > 0) {
+        const std::size_t bytes = std::min(value.size(), static_cast<std::size_t>(capacity));
+        if (!CopyOut(result, value.data(), bytes)) throw std::invalid_argument(std::string(caller) + ": unwritable result");
+    }
     return static_cast<std::int32_t>(value.size());
 }
 
-std::int32_t WriteUnconverted(std::string_view id, char* destination, std::int32_t capacity) {
+std::int32_t WriteUnconverted(std::string_view id, char* result, std::int32_t capacity, const char* caller) {
     std::size_t position = 0;
     if (ChangeCase(id, false) == "root") position = 4;
     else if (ChangeCase(id.substr(0, 3), false) == "und" && (id.size() == 3 || id[3] == '-' || id[3] == '_')) position = 3;
@@ -638,7 +653,7 @@ std::int32_t WriteUnconverted(std::string_view id, char* destination, std::int32
         for (++position; position < id.size() && id[position] != '.'; ++position)
             remainder.push_back(id[position] == '-' ? '_' : Upper(id[position]));
     }
-    return WriteUnterminated(remainder, destination, capacity);
+    return WriteUnterminated(remainder, result, capacity, caller);
 }
 
 std::int32_t SortedKeywords(std::string_view text, std::string& output) {
@@ -686,15 +701,15 @@ Parts DefaultParts(const std::string& id) {
     return parts;
 }
 
-std::string CanonicalName(Parts parts, std::int32_t& failure) {
+std::string CanonicalName(Parts parts, const Parts& own, std::int32_t& failure) {
     failure = 0;
     parts.encoding.clear();
     std::string canonical = BaseName(parts);
     if (parts.posixVariant) {
-        if (parts.fields < 2 || (parts.fields < 3 && !parts.script.empty()))
-            canonical.append(parts.fields < 2 ? static_cast<std::size_t>(2 - parts.fields) : 1, '_');
+        if (own.fields < 2 || (own.fields < 3 && !own.script.empty()))
+            canonical.append(own.fields < 2 ? static_cast<std::size_t>(2 - own.fields) : 1, '_');
         const std::string_view variant = std::string_view(parts.keywords).substr(0, parts.keywords.find_first_of(".@"));
-        if (!variant.empty() && !parts.variant.empty()) canonical += '_';
+        if (!variant.empty() && !own.variant.empty()) canonical += '_';
         for (const char part : variant) canonical += part == '-' || part == ',' ? '_' : Upper(part);
     }
     const auto mapped = std::find_if(CanonicalIds.begin(), CanonicalIds.end(),
@@ -713,16 +728,6 @@ std::string CanonicalName(Parts parts, std::int32_t& failure) {
     return canonical;
 }
 
-std::int32_t Canonicalize(const Parts& parts, char* result, std::int32_t capacity, std::int32_t* status) {
-    std::int32_t failure = 0;
-    const std::string canonical = CanonicalName(parts, failure);
-    if (failure > 0) {
-        *status = failure;
-        return WriteUnterminated(canonical, result, capacity);
-    }
-    return Write(canonical, result, capacity, status, false);
-}
-
 }
 
 const char* Icu::DefaultLocaleName() {
@@ -733,7 +738,8 @@ std::string Icu::CanonicalLocaleName(const char* locale) {
     std::int32_t status = 0;
     const std::string id = FromLanguageTag(locale, &status);
     if (status > 0) return id;
-    std::string canonical = CanonicalName(Parse(id.c_str()), status);
+    const Parts parts = Parse(id.c_str());
+    std::string canonical = CanonicalName(parts, parts, status);
     return status > 0 ? id : canonical;
 }
 
@@ -741,7 +747,7 @@ std::string Icu::ResolveDefaultLocaleId(const char* locale, std::int32_t* status
     const std::string id = FromLanguageTag(locale, status);
     if (*status > 0 || !Icu::DefaultLocaleId(id.c_str())) return id;
     std::int32_t failure = 0;
-    std::string canonical = CanonicalName(DefaultParts(id), failure);
+    std::string canonical = CanonicalName(DefaultParts(id), Parse(id.c_str()), failure);
     if (failure > 0) *status = failure;
     return canonical;
 }
@@ -750,37 +756,53 @@ extern "C" {
 
 std::int32_t APS5_VABI uloc_getLanguage(const char* locale, char* result,
                                        std::int32_t capacity, std::int32_t* status) {
-    return Component(locale, result, capacity, status, 0);
+    return Component(locale, result, capacity, status, &Parts::language, __func__);
 }
 
 std::int32_t APS5_VABI uloc_getCountry(const char* locale, char* result,
                                       std::int32_t capacity, std::int32_t* status) {
-    return Component(locale, result, capacity, status, 1);
+    return Component(locale, result, capacity, status, &Parts::country, __func__);
 }
 
 std::int32_t APS5_VABI uloc_getScript(const char* locale, char* result,
                                      std::int32_t capacity, std::int32_t* status) {
-    return Component(locale, result, capacity, status, 2);
+    return Component(locale, result, capacity, status, &Parts::script, __func__);
 }
 
 std::int32_t APS5_VABI uloc_getBaseName(const char* locale, char* result,
                                        std::int32_t capacity, std::int32_t* status) {
-    if (!status || *status > 0) return 0;
-    if (!locale) return Write(BaseName(Parse(Icu::DefaultLocaleName())), result, capacity, status, false);
-    const std::string id = FromLanguageTag(locale, status);
-    if (*status > 0) return WriteUnconverted(id, result, capacity);
+    if (!status) return 0;
+    const std::int32_t incoming = ReadStatus(status, __func__);
+    if (incoming > 0) return 0;
+    std::int32_t local = incoming;
+    if (!locale) {
+        const std::int32_t length = WriteGuest(BaseName(Parse(Icu::DefaultLocaleName())), result, capacity, &local, __func__);
+        WriteStatus(status, incoming, local, __func__);
+        return length;
+    }
+    const std::string text = ReadText(locale, __func__, "locale");
+    const std::string id = FromLanguageTag(text.c_str(), &local);
+    if (local > 0) {
+        const std::int32_t length = WriteUnconverted(id, result, capacity, __func__);
+        WriteStatus(status, incoming, local, __func__);
+        return length;
+    }
     if (Icu::DefaultLocaleId(id.c_str())) {
         Parts parts = Parse(Icu::DefaultLocaleName());
         const Parts input = Parse(id.c_str());
         if (!input.encoding.empty()) parts.encoding = input.encoding;
         std::string name = BaseName(parts);
         if (input.posixVariant) name += "@" + input.keywords;
-        return Write(name, result, capacity, status, false);
+        const std::int32_t length = WriteGuest(name, result, capacity, &local, __func__);
+        WriteStatus(status, incoming, local, __func__);
+        return length;
     }
     const Parts parts = Parse(id.c_str());
     std::string name = BaseName(parts);
     if (parts.posixVariant) name += "@" + parts.keywords;
-    return Write(name, result, capacity, status, false);
+    const std::int32_t length = WriteGuest(name, result, capacity, &local, __func__);
+    WriteStatus(status, incoming, local, __func__);
+    return length;
 }
 
 static std::int32_t KeywordValue(const char* guestLocale, const char* guestKeyword, char* result,
@@ -848,11 +870,29 @@ std::int32_t APS5_VABI uloc_getKeywordValue(const char* locale, const char* keyw
 
 std::int32_t APS5_VABI uloc_canonicalize(const char* locale, char* result,
                                         std::int32_t capacity, std::int32_t* status) {
-    if (!status || *status > 0) return 0;
-    const std::string id = locale ? FromLanguageTag(locale, status) : std::string(Icu::DefaultLocaleName());
-    if (*status > 0) return WriteUnconverted(id, result, capacity);
-    if (Icu::DefaultLocaleId(id.c_str())) return Canonicalize(DefaultParts(id), result, capacity, status);
-    return Canonicalize(Parse(id.c_str()), result, capacity, status);
+    if (!status) return 0;
+    const std::int32_t incoming = ReadStatus(status, __func__);
+    if (incoming > 0) return 0;
+    std::int32_t local = incoming;
+    const std::string text = locale ? ReadText(locale, __func__, "locale") : std::string(Icu::DefaultLocaleName());
+    const std::string id = FromLanguageTag(text.c_str(), &local);
+    if (local > 0) {
+        const std::int32_t length = WriteUnconverted(id, result, capacity, __func__);
+        WriteStatus(status, incoming, local, __func__);
+        return length;
+    }
+    const Parts own = Parse(id.c_str());
+    std::int32_t failure = 0;
+    const std::string canonical = CanonicalName(Icu::DefaultLocaleId(id.c_str()) ? DefaultParts(id) : own, own, failure);
+    if (failure > 0) {
+        local = failure;
+        const std::int32_t length = WriteUnterminated(canonical, result, capacity, __func__);
+        WriteStatus(status, incoming, local, __func__);
+        return length;
+    }
+    const std::int32_t length = WriteGuest(canonical, result, capacity, &local, __func__);
+    WriteStatus(status, incoming, local, __func__);
+    return length;
 }
 
 std::int32_t APS5_VABI uloc_getParent(const char* guestLocale, char* result,
