@@ -1,0 +1,5 @@
+add_test(NAME agc_driver_image_table_attachment_set_layouts COMMAND agc_driver_image_table_cache_bounds_tests --attachment-set-layouts)
+set_tests_properties(agc_driver_image_table_attachment_set_layouts PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+if(WIN32)
+    set_tests_properties(agc_driver_image_table_attachment_set_layouts PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+endif()

@@ -17,7 +17,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/VertexInput.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RenderOverride.hpp"
-#include "prx/libSceAgcDriver/Graphics/include/BindlessTable.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/DescriptorHeap.hpp"
 #include "BindlessImageAbi.hpp"
 #include "ShaderDiskCache.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
@@ -939,7 +939,7 @@ PipelineLibraryPath libraryKeys(PipelineLibraryKeys& keys, const Context& contex
     constexpr auto heapSets = ((1u << (ShaderRecompiler::BindlessImageAbi::HeapDescriptorSet + 1u)) - 1u) & ~3u;
     const auto heapStages = BindlessHeapStages(shaders);
     const auto heapKey = [&](std::vector<std::byte>& key) {
-        const auto& heap = context.bindlessTable->Heap();
+        const auto& heap = *context.descriptorHeap;
         appendKey(key, heapStages);
         appendKey(key, heap.Capacity(DescriptorHeap::Array::Samplers));
         appendKey(key, heap.Capacity(DescriptorHeap::Array::SampledImages));
@@ -1111,6 +1111,8 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
     overrideNoCull = renderOverride.disableCull;
     overrideNoDepthTest = renderOverride.disableDepthTest;
     overrideDepthWrite = renderOverride.forceDepthWrite;
+    const bool alternateAlpha = SplitsAlternateAlpha(state);
+    Require(!alternateAlpha || !state.countsSamples || !ShadersCountSamples(shaders), "shader sample counting with a split second color channel is not implemented");
     PerformanceTimer timing("Vulkan.GraphicsPipeline");
     if (!prebuilding) pipelinesConstructed.fetch_add(1, std::memory_order_relaxed);
     if (!prebuilding && buildingRequest) pipelinesConstructedForRequests.fetch_add(1, std::memory_order_relaxed);
@@ -1203,8 +1205,8 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
         layoutInfo.setLayoutCount = meshWindow ? 4u : pixelLds ? 3u : resources.split ? 2u : 1u;
         heapStages = BindlessHeapStages(shaders);
         if (heapStages != 0u) {
-            Require(context.bindlessTable != nullptr, "a bindless image draw needs the device's descriptor heap (APS5_BINDLESS_IMAGES=1 on a device that supports it)");
-            auto& heap = context.bindlessTable->Heap();
+            Require(context.descriptorHeap != nullptr, "a bindless image draw needs the device's descriptor heap (APS5_BINDLESS_IMAGES=1 on a device that supports it)");
+            auto& heap = *context.descriptorHeap;
             for (std::uint32_t set = 0; set < ShaderRecompiler::BindlessImageAbi::HeapDescriptorSet; ++set) {
                 if (setLayouts[set] == VK_NULL_HANDLE || set >= layoutInfo.setLayoutCount) setLayouts[set] = heap.EmptyLayout();
             }
@@ -1385,7 +1387,6 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
         const VkSampleMask sampleMask = HostSampleMask(state);
         if (PartialSampleMask(state) && UniformSampleMask(state) && !SampleMaskInShader(state, sampleOrder, context.staticSampleMaskStopsShading)) samples.pSampleMask = &sampleMask;
         VkPipelineColorBlendStateCreateInfo blend{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
-        const bool alternateAlpha = SplitsAlternateAlpha(state);
         std::vector<VkPipelineColorBlendAttachmentState> firstChannels(state.blends.begin(), state.blends.end());
         std::vector<VkPipelineColorBlendAttachmentState> secondChannels(state.blends.begin(), state.blends.end());
         for (const auto& merged : state.colors) {

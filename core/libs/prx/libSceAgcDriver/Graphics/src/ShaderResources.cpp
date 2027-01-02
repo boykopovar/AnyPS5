@@ -4301,8 +4301,9 @@ SetLayoutPlan PlanSetLayouts(const Context& context, std::span<const CompiledSha
     for (const auto& shader : shaders) {
         Require(shader.program != nullptr, "missing compiled shader");
         const VkShaderStageFlags flags = VulkanStage(shader.stage);
-        std::uint64_t stageStorageBuffers = 0;
-        std::uint64_t stageResources = shader.stage == ShaderRecompiler::ShaderStage::Fragment ? colorAttachments : 0u;
+        const std::uint64_t heapHeader = shader.program->bindlessHeap ? 1u : 0u;
+        std::uint64_t stageStorageBuffers = heapHeader;
+        std::uint64_t stageResources = heapHeader + (shader.stage == ShaderRecompiler::ShaderStage::Fragment ? colorAttachments : 0u);
         plan.builderFits &= stageResources <= limits.maxPerStageResources;
         for (const auto& binding : shader.program->bindings) {
             const auto set = ResourceBindingSet(split, binding.binding);
@@ -4438,6 +4439,17 @@ bool DrawDescriptorsFit(const Context& context, std::span<const CompiledShader> 
     if (direct.storageBuffers > limits.maxDescriptorSetStorageBuffers || direct.samplers > limits.maxDescriptorSetSamplers || direct.sampledImages > limits.maxDescriptorSetSampledImages || direct.storageImages > limits.maxDescriptorSetStorageImages) return false;
     if (!updateAfterBindLimits) return true;
     return all.storageBuffers <= UpdateAfterBindPoolLimit(limits.maxDescriptorSetStorageBuffers, indexed.maxDescriptorSetUpdateAfterBindStorageBuffers) && all.samplers <= UpdateAfterBindPoolLimit(limits.maxDescriptorSetSamplers, indexed.maxDescriptorSetUpdateAfterBindSamplers) && all.sampledImages <= UpdateAfterBindPoolLimit(limits.maxDescriptorSetSampledImages, indexed.maxDescriptorSetUpdateAfterBindSampledImages) && all.storageImages <= UpdateAfterBindPoolLimit(limits.maxDescriptorSetStorageImages, indexed.maxDescriptorSetUpdateAfterBindStorageImages);
+}
+
+std::string AttachmentSetLayoutRefusal(const Context& context, std::span<const CompiledShader> shaders, std::uint32_t colorAttachments) {
+    if (colorAttachments == 0) return {};
+    const auto described = PlanSetLayouts(context, shaders, 0u);
+    const auto drawn = PlanSetLayouts(context, shaders, colorAttachments);
+    if (described.updateAfterBind == drawn.updateAfterBind && described.bindingFlags == drawn.bindingFlags) return {};
+    const auto crossed = "the fragment stage's resources and " + std::to_string(colorAttachments) +
+        " colour attachments cross the device's per-stage limit of " + std::to_string(context.limits.maxPerStageResources) + " resources";
+    if (described.updateAfterBind == drawn.updateAfterBind) return crossed + " and change the storage-buffer update-after-bind flags";
+    return crossed + " and require an update-after-bind descriptor pool";
 }
 
 std::array<std::vector<CompiledShader>, 2> TessellationGeometryPasses(std::span<const CompiledShader> shaders) {
